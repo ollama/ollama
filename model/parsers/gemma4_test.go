@@ -1569,3 +1569,87 @@ func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 		})
 	}
 }
+
+func TestGemma4ClosedToolCallMissingObjectClose(t *testing.T) {
+	tools := []api.Tool{gemma4TestStringTool("read_files", "files")}
+
+	tests := []struct {
+		name     string
+		content  string
+		wantName string
+	}{
+		{
+			// captured from a live session: the model emitted the closing tag
+			// but not the brace before it, and the whole call was dropped
+			name:     "a closed call missing only its final brace is recovered",
+			content:  `call:read_files{files:[{path:<|"|>c:\Users\bob\assets.json<|"|>,start_line:1}]`,
+			wantName: "read_files",
+		},
+		{
+			name:     "a well formed call is unaffected",
+			content:  `call:read_files{files:[{path:<|"|>c:\Users\bob\assets.json<|"|>}]}`,
+			wantName: "read_files",
+		},
+		{
+			// a brace is not the only thing wrong here, so nothing is invented
+			name:    "a call broken in other ways still fails",
+			content: `call:read_files{files:[{path:`,
+		},
+		{
+			name:    "content with no arguments at all still fails",
+			content: `call:read_files`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseGemma4ClosedToolCall(tt.content, tools)
+			if tt.wantName == "" {
+				if err == nil {
+					t.Fatalf("parsed %+v, want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.Function.Name != tt.wantName {
+				t.Errorf("tool = %q, want %q", got.Function.Name, tt.wantName)
+			}
+		})
+	}
+}
+
+func TestGemma4UnclosedToolCallIsStillLeftAlone(t *testing.T) {
+	// the flush-on-done path has no closing tag, so the call may have been cut
+	// short by a token limit; closing the brace there would turn a truncated
+	// call into a plausible one with arguments missing
+	got := gemma4RepairCandidates(`{n:1`, "count", []api.Tool{gemma4TestStringTool("count", "name")})
+	if len(got) != 1 || got[0] != `{n:1` {
+		t.Fatalf("candidates = %q, want the input unchanged", got)
+	}
+}
+
+func TestGemma4ParserAddRecoversOnlyAClosedCallMissingItsBrace(t *testing.T) {
+	const call = `call:read_files{files:[{path:<|"|>c:\Users\bob\assets.json<|"|>,start_line:1}]`
+	tools := []api.Tool{gemma4TestStringTool("read_files", "files")}
+
+	// the model closed the call itself: the missing brace is repaired
+	closed := &Gemma4Parser{hasThinkingSupport: true}
+	closed.Init(tools, nil, &api.ThinkValue{Value: false})
+	_, _, calls, err := closed.Add("<|tool_call>"+call+"<tool_call|>", true)
+	if err != nil {
+		t.Fatalf("closed call: Add() error = %v", err)
+	}
+	if len(calls) != 1 || calls[0].Function.Name != "read_files" {
+		t.Fatalf("closed call: calls = %+v, want one read_files call", calls)
+	}
+
+	// no closing tag (flushed at done): it may be truncated, so it is not
+	// repaired into a call
+	cut := &Gemma4Parser{hasThinkingSupport: true}
+	cut.Init(tools, nil, &api.ThinkValue{Value: false})
+	if _, _, calls, _ := cut.Add("<|tool_call>"+call, true); len(calls) != 0 {
+		t.Fatalf("unclosed call: calls = %+v, want none", calls)
+	}
+}
