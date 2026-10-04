@@ -2,8 +2,6 @@ package transfer
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -311,34 +309,13 @@ func TestIsPublicIPRejectsSpecialUseRanges(t *testing.T) {
 // unchanged — otherwise a registry can strip TLS and rebinding DNS steers
 // the cleartext request at an internal address.
 func TestDownloadSameHostDowngradeRedirectDenied(t *testing.T) {
-	blob, _ := createTestBlob(t, t.TempDir(), 1024)
-
-	var serverURL string
-	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Redirect to the same host:port, but cleartext.
-		u, _ := url.Parse(serverURL)
-		u.Scheme = "http"
-		http.Redirect(w, r, u.String()+r.URL.Path, http.StatusTemporaryRedirect)
-	}))
-	defer registry.Close()
-	serverURL = registry.URL
-
-	// The checked dialer wouldn't trust the test cert, so use the server's
-	// own TLS config; but mirror checkedClient's no-auto-follow policy so
-	// resolve() sees the 307 and the redirect policy is under test.
-	client := registry.Client()
-	client.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-
-	err := Download(context.Background(), DownloadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: registry.URL,
-		DestDir: t.TempDir(),
-		Client:  client,
-	})
-	if !errors.Is(err, errRedirectNotAllowed) {
-		t.Fatalf("expected errRedirectNotAllowed, got %v", err)
+	base, _ := url.Parse("https://registry.example.com")
+	req := httptest.NewRequest(http.MethodGet, "http://registry.example.com/v2/library/_/blobs/x", nil)
+	// --insecure relaxes address checks, never the scheme.
+	for _, allowPrivate := range []bool{false, true} {
+		if err := checkRedirect(base, allowPrivate)(req, nil); !errors.Is(err, errRedirectNotAllowed) {
+			t.Errorf("allowPrivate=%v: got %v, want errRedirectNotAllowed", allowPrivate, err)
+		}
 	}
 }
 
@@ -543,75 +520,59 @@ func TestValidateRedirectTargetDefaultRegistryHostsSkipLocalDNS(t *testing.T) {
 	}
 }
 
-// TestDownloadThroughProxyCONNECT verifies that behind a proxy, a registry
-// 307 to an https CDN URL that cannot resolve locally still completes the
-// pull: discovery redirect and blob bytes both traverse the proxy via CONNECT.
-func TestDownloadThroughProxyCONNECT(t *testing.T) {
+// TestDownloadThroughProxy verifies that behind a proxy, a registry redirect
+// to a CDN host that can't resolve locally still completes the pull: both
+// hops go through the proxy, which resolves the CDN itself.
+func TestDownloadThroughProxy(t *testing.T) {
 	blob, data := createTestBlob(t, t.TempDir(), 1024)
 
-	cdn := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write(data)
 	}))
 	defer cdn.Close()
 
-	// CONNECT proxy: tunnel to the real CDN listener, record what was asked;
-	// serve the http registry hop as a plain forward proxy.
-	var connectHost atomic.Value
+	// A forward proxy that knows where cdn.example.invalid lives.
+	var proxied atomic.Value
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			resp, err := http.DefaultTransport.RoundTrip(r)
-			if err != nil {
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			defer resp.Body.Close()
-			for k := range resp.Header {
-				w.Header()[k] = resp.Header[k]
-			}
-			w.WriteHeader(resp.StatusCode)
-			io.Copy(w, resp.Body)
-			return
+		target := *r.URL
+		if target.Hostname() == "cdn.example.invalid" {
+			proxied.Store(target.Host)
+			target.Host = cdn.Listener.Addr().String()
 		}
-		connectHost.Store(r.Host)
-		client, _, err := w.(http.Hijacker).Hijack()
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), nil)
 		if err != nil {
-			t.Error(err)
+			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		upstream, err := net.Dial("tcp", cdn.Listener.Addr().String())
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultTransport.RoundTrip(req)
 		if err != nil {
-			client.Close()
-			t.Error(err)
+			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		fmt.Fprint(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		go func() { io.Copy(upstream, client); upstream.Close() }()
-		go func() { io.Copy(client, upstream); client.Close() }()
+		defer resp.Body.Close()
+		for k := range resp.Header {
+			w.Header()[k] = resp.Header[k]
+		}
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(w, resp.Body)
 	}))
 	defer proxy.Close()
 	proxyURL, _ := url.Parse(proxy.URL)
 	withProxy(t, proxyURL)
 
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "https://cdn.example.com/"+digestToPath(blob.Digest), http.StatusTemporaryRedirect)
+		http.Redirect(w, r, "http://cdn.example.invalid/"+digestToPath(blob.Digest), http.StatusTemporaryRedirect)
 	}))
 	defer registry.Close()
 
-	client := checkedClient(registry.URL, false)
-	defer client.CloseIdleConnections()
-	// Trust the CDN test cert on the cached proxy transport.
-	pool := x509.NewCertPool()
-	pool.AddCert(cdn.Certificate())
-	tr := client.Transport.(*checkedTransport).proxyTransport(proxyTransportKey{proxy: proxyURL.String()}, proxyURL)
-	tr.TLSClientConfig = &tls.Config{RootCAs: pool}
-
 	dest := t.TempDir()
-	if err := Download(t.Context(), DownloadOptions{Blobs: []Blob{blob}, BaseURL: registry.URL, DestDir: dest, Client: client}); err != nil {
+	if err := Download(t.Context(), DownloadOptions{Blobs: []Blob{blob}, BaseURL: registry.URL, DestDir: dest}); err != nil {
 		t.Fatalf("Download through proxy: %v", err)
 	}
 	verifyBlob(t, dest, blob, data)
-	if connectHost.Load() != "cdn.example.com:443" {
-		t.Errorf("CONNECT = %v, want cdn.example.com:443", connectHost.Load())
+	if proxied.Load() != "cdn.example.invalid" {
+		t.Errorf("proxy saw %v, want cdn.example.invalid", proxied.Load())
 	}
 }
 

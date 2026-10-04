@@ -4,490 +4,860 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
+	"math"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+)
 
-	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
+const (
+	smallSlots  = 64 // workers for small blobs, which are bound by round trips
+	minStreams  = 4  // workers for the rest to start with; the ramp adds more
+	maxStreams  = 64
+	maxBlobSize = 4 << 40 // larger sizes in a manifest are taken as bogus
 )
 
 var (
-	errStalled = errors.New("download stalled")
-	errSlow    = errors.New("download too slow")
+	chunkSize    int64 = 64 << 20         // blobs download as ranges of this size
+	smallSize    int64 = 1 << 20          // blobs below this are bound by round trips, not bandwidth
+	stallTimeout       = 10 * time.Second // how long a request may go without data
+	retryDelay         = time.Second
+	retryWindow        = 5 * time.Minute // how long a range is retried without progress
 )
 
-type downloader struct {
-	client       *http.Client
-	baseURL      string
-	destDir      string
-	repository   string // Repository path for blob URLs (e.g., "library/model")
-	tokenMu      sync.RWMutex
-	token        string
-	getToken     func(context.Context, AuthChallenge) (string, error)
-	userAgent    string
-	stallTimeout time.Duration
-	progress     *progressTracker
-	speeds       *speedTracker
-	logger       *slog.Logger
-	allowPrivate bool
-	// bodySem caps the number of simultaneous body-bearing transfers so a
-	// modest home downlink isn't saturated. Always set by download(); nil
-	// only when tests build downloader directly (in which case holdBody is
-	// a no-op).
-	bodySem *semaphore.Weighted
-}
+// ErrDigestMismatch reports downloaded content that doesn't match its digest.
+var ErrDigestMismatch = errors.New("digest mismatch")
 
-// authToken returns the current bearer token. Safe to call concurrently with
-// refreshToken.
-func (d *downloader) authToken() string {
-	d.tokenMu.RLock()
-	defer d.tokenMu.RUnlock()
-	return d.token
-}
+var (
+	errStalled     = errors.New("download stalled")
+	errSlow        = errors.New("download far slower than the others")
+	errNoRange     = errors.New("server does not support range requests")
+	errUnavailable = errors.New("blob unavailable")
+	errResponse    = errors.New("unexpected response")
+)
 
-// refreshToken coalesces token fetches so concurrent 401s don't all hit the
-// auth server. prev is the token the caller used in the request that got
-// rejected: if the stored token has already moved past prev, another
-// goroutine has refreshed and we just observe its result; otherwise the
-// caller holds the lock and performs the fetch.
-func (d *downloader) refreshToken(ctx context.Context, ch AuthChallenge, prev string) error {
-	d.tokenMu.Lock()
-	defer d.tokenMu.Unlock()
-	if d.token != prev {
-		return nil
+// Download fetches blobs into opts.DestDir, verifying each against its digest.
+//
+// Blobs go into a queue as chunkSize ranges, which workers write at their
+// offsets; whoever completes a blob's next unhashed range hashes forward, so a
+// blob is verified moments after its last byte arrives. Small blobs, bound by
+// round trips, have a queue of their own. Workers on the rest start at
+// minStreams and double while that raises throughput.
+func Download(ctx context.Context, opts DownloadOptions) error {
+	if err := validateBlobs(opts.Blobs); err != nil {
+		return err
 	}
-	if d.getToken == nil {
-		return errors.New("no token refresh callback")
-	}
-	t, err := d.getToken(ctx, ch)
+	d, err := newDownloader(opts)
 	if err != nil {
 		return err
 	}
-	d.token = t
-	return nil
-}
+	defer d.client.CloseIdleConnections()
+	d.ctx, d.cancel = context.WithCancelCause(ctx)
+	defer d.cancel(nil)
 
-// holdBody acquires a body-transfer slot. The returned release must be
-// called exactly once after the body-bearing request completes (defer is fine).
-func (d *downloader) holdBody(ctx context.Context) (func(), error) {
-	if d.bodySem == nil {
-		return func() {}, nil
-	}
-	if err := d.bodySem.Acquire(ctx, 1); err != nil {
-		return nil, err
-	}
-	return func() { d.bodySem.Release(1) }, nil
-}
-
-func download(ctx context.Context, opts DownloadOptions) error {
-	if len(opts.Blobs) == 0 {
-		return nil
-	}
-
-	// Calculate total from all blobs (for accurate progress reporting on resume)
-	var total int64
-	for _, b := range opts.Blobs {
-		total += b.Size
-	}
-
-	// Filter out already-downloaded blobs and track completed bytes
-	var blobs []Blob
-	var alreadyCompleted int64
-	for _, b := range opts.Blobs {
-		if fi, _ := os.Stat(filepath.Join(opts.DestDir, digestToPath(b.Digest))); fi != nil && fi.Size() == b.Size {
-			if opts.Logger != nil {
-				opts.Logger.Debug("blob already exists", "digest", b.Digest, "size", b.Size)
-			}
-			alreadyCompleted += b.Size
-			continue
+	// Blobs may name a digest twice, as when the config is also a layer.
+	entries := make([]*blob, len(opts.Blobs))
+	var unique []*blob
+	byDigest := make(map[string]*blob)
+	for i, b := range opts.Blobs {
+		if b.Size < 0 || b.Size > maxBlobSize {
+			return fmt.Errorf("blob %s: invalid size %d", b.Digest, b.Size)
 		}
-		blobs = append(blobs, b)
+		if byDigest[b.Digest] == nil {
+			byDigest[b.Digest] = &blob{Blob: b, path: filepath.Join(opts.DestDir, digestToPath(b.Digest))}
+			unique = append(unique, byDigest[b.Digest])
+		}
+		entries[i] = byDigest[b.Digest]
 	}
-	if len(blobs) == 0 {
-		return nil
+	d.pending, d.done = len(unique), make(chan struct{})
+	if d.pending == 0 {
+		close(d.done)
 	}
-
-	progress := newProgressTracker(total, opts.Progress)
-	progress.add(alreadyCompleted) // Report already-downloaded bytes upfront
-
-	d := &downloader{
-		client:       cmp.Or(opts.Client, checkedClient(opts.BaseURL, opts.AllowPrivateHosts)),
-		baseURL:      opts.BaseURL,
-		destDir:      opts.DestDir,
-		repository:   cmp.Or(opts.Repository, "library/_"),
-		token:        opts.Token,
-		getToken:     opts.GetToken,
-		userAgent:    cmp.Or(opts.UserAgent, defaultUserAgent),
-		stallTimeout: cmp.Or(opts.StallTimeout, defaultStallTimeout),
-		progress:     progress,
-		speeds:       &speedTracker{},
-		logger:       opts.Logger,
-		allowPrivate: opts.AllowPrivateHosts,
+	for _, b := range unique {
+		d.claim(b)
 	}
-	// 0 or negative serializes; never unbounded.
-	d.bodySem = semaphore.NewWeighted(int64(max(1, opts.BodyConcurrency)))
+	d.wg.Go(d.ramp)
 
-	concurrency := cmp.Or(opts.Concurrency, DefaultDownloadConcurrency)
-	sem := semaphore.NewWeighted(int64(concurrency))
-
-	start := time.Now()
-	g, ctx := errgroup.WithContext(ctx)
-	for _, blob := range blobs {
-		g.Go(func() error {
-			if err := sem.Acquire(ctx, 1); err != nil {
-				return err
+	report := func() {
+		if opts.Progress != nil {
+			completed := make([]int64, len(entries))
+			for i, b := range entries {
+				completed[i] = b.received.Load()
 			}
-			defer sem.Release(1)
-			return d.download(ctx, blob)
-		})
+			opts.Progress(completed)
+		}
 	}
-	err := g.Wait()
-	elapsed := time.Since(start)
-	done := d.progress.completed.Load() - alreadyCompleted
-	mbps := float64(done) / 1e6 / max(0.001, elapsed.Seconds())
-	slog.Debug("download summary",
-		"blobs", len(blobs),
-		"bytes", done,
-		"duration", elapsed.Round(time.Millisecond),
-		"mb_per_sec", fmt.Sprintf("%.1f", mbps),
-		"max_transfers", max(1, opts.BodyConcurrency),
-	)
+	start := time.Now()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+wait:
+	for {
+		select {
+		case <-tick.C:
+			report()
+		case <-d.done:
+			break wait
+		case <-d.ctx.Done():
+			err = context.Cause(d.ctx)
+			break wait
+		}
+	}
+
+	d.cancel(nil) // stops the ramp, workers and waiters
+	d.wg.Wait()
+	for _, b := range unique {
+		b.close()
+	}
+	report()
+
+	n, elapsed := d.received.Load(), time.Since(start)
+	level := slog.LevelDebug // a manifest or a config
+	if n >= smallSize || err != nil {
+		level = slog.LevelInfo
+	}
+	slog.Log(ctx, level, "download finished", "repository", opts.Repository, "blobs", len(unique), "bytes", n,
+		"duration", elapsed.Round(time.Millisecond), "mb_per_sec", math.Round(float64(n)/elapsed.Seconds()/1e5)/10,
+		"streams", d.limit[large], "retries", d.retries.Load(), "restarts", d.restarts.Load(), "error", err)
 	return err
 }
 
-func (d *downloader) download(ctx context.Context, blob Blob) error {
-	var lastErr error
-	var slowRetries, stallRetries, retries int
-	attempt := 0
+// downloader holds the state of one Download.
+type downloader struct {
+	base       *url.URL
+	repository string
+	userAgent  string
+	client     *http.Client
+	max        int  // most workers the ramp may allow on large blobs
+	capped     bool // max also bounds the workers on both queues together
 
-	for attempt < maxRetries {
-		// Keyed to every retry, not just the ones that count against the limit,
-		// so repeated stalls cannot spin without pausing.
-		if retries > 0 {
-			if err := backoff(ctx, retries, time.Second<<uint(min(retries, maxRetries)-1)); err != nil {
-				return err
-			}
-		}
+	tokenMu  sync.Mutex
+	token    string
+	getToken func(context.Context, AuthChallenge) (string, error)
 
-		start := time.Now()
-		n, err := d.downloadOnce(ctx, blob)
-		if err == nil {
-			// Skip speed recording for tiny blobs — their transfer time is
-			// dominated by HTTP overhead, not throughput, and would pollute
-			// the median used for stall detection.
-			if blob.Size >= smallBlobSpeedThreshold {
-				if s := time.Since(start).Seconds(); s > 0 {
-					d.speeds.record(float64(blob.Size) / s)
-				}
-			}
-			return nil
-		}
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	wg       sync.WaitGroup
+	received atomic.Int64 // bytes received, for the ramp
+	typical  atomic.Int64 // bytes per second a request gets, on average
+	retries  atomic.Int64
+	restarts atomic.Int64 // requests given up on for being slow
 
-		d.progress.add(-n) // rollback
-
-		// Preserve partial .tmp files for large blobs to enable resume
-		if blob.Size < resumeThreshold {
-			dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
-			os.Remove(dest + ".tmp")
-		}
-
-		retries++
-
-		switch {
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			return err
-		case errors.Is(err, errStalled):
-			if stallRetries++; stallRetries >= maxTransientRetries {
-				attempt++
-			}
-		case errors.Is(err, errSlow):
-			if slowRetries++; slowRetries >= maxTransientRetries {
-				attempt++
-			}
-		default:
-			attempt++
-		}
-		lastErr = err
-	}
-	return fmt.Errorf("%w: %w", errMaxRetriesExceeded, lastErr)
+	mu      sync.Mutex
+	queues  [2][]work // ranges not yet started, in order: small blobs, then the rest
+	running [2]int    // workers on each queue
+	limit   [2]int    // workers allowed on each queue; the ramp sets the second
+	pending int       // blobs not yet in place
+	done    chan struct{}
 }
 
-func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error) {
-	if d.logger != nil {
-		d.logger.Debug("downloading blob", "digest", blob.Digest, "size", blob.Size)
-	}
+const (
+	small = iota
+	large
+)
 
-	// Hold a body slot for the duration of the GET — released when the body
-	// has been read and the response closed.
-	release, err := d.holdBody(ctx)
+// work is one range of a blob: a range index, or -1 when every range is on
+// disk already and only hashing is left.
+type work struct {
+	b *blob
+	i int
+}
+
+func newDownloader(opts DownloadOptions) (*downloader, error) {
+	base, err := url.Parse(opts.BaseURL)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	defer release()
-
-	baseURL, _ := url.Parse(d.baseURL)
-	u, err := d.resolve(ctx, fmt.Sprintf("%s/v2/%s/blobs/%s", d.baseURL, d.repository, blob.Digest))
-	if err != nil {
-		return 0, err
+	d := &downloader{
+		base:       base,
+		repository: opts.Repository,
+		userAgent:  cmp.Or(opts.UserAgent, defaultUserAgent),
+		client:     newClient(base, opts.AllowPrivateHosts),
+		max:        max(1, cmp.Or(opts.MaxStreams, maxStreams)),
+		capped:     opts.MaxStreams > 0,
+		token:      opts.Token,
+		getToken:   opts.GetToken,
 	}
+	d.limit = [2]int{smallSlots, min(minStreams, d.max)}
+	return d, nil
+}
 
-	// Check for existing partial .tmp file for resume
-	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
-	tmp := dest + ".tmp"
-	var existingSize int64
-	if blob.Size >= resumeThreshold {
-		if fi, statErr := os.Stat(tmp); statErr == nil {
-			if fi.Size() < blob.Size {
-				existingSize = fi.Size()
-			} else if fi.Size() > blob.Size {
-				// .tmp larger than expected — discard
-				os.Remove(tmp)
-			}
-			// fi.Size() == blob.Size handled in save (hash check + rename)
+// claims maps each blob a pull in this process is downloading to a channel
+// that's closed when that pull lets go of it.
+var claims sync.Map
+
+// claim queues b once no other pull in this process is downloading it.
+func (d *downloader) claim(b *blob) {
+	mine := make(chan struct{})
+	theirs, busy := claims.LoadOrStore(b.path, mine)
+	if !busy {
+		b.release = sync.OnceFunc(func() {
+			claims.Delete(b.path)
+			close(mine)
+		})
+		d.add(b)
+		return
+	}
+	// Wait for the other pull to finish the blob, or to give up on it so
+	// this one can resume it.
+	d.wg.Go(func() {
+		select {
+		case <-theirs.(chan struct{}):
+			d.claim(b)
+		case <-d.ctx.Done():
+		}
+	})
+}
+
+// add queues the ranges b still needs. A blob already on disk needs none.
+func (d *downloader) add(b *blob) {
+	if fi, err := os.Stat(b.path); err == nil && fi.Size() == b.Size {
+		b.received.Store(b.Size)
+		d.finished(b)
+		return
+	}
+	b.load()
+
+	q := b.queue()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := len(d.queues[q])
+	for i := range b.written {
+		if !b.full(i) {
+			d.queues[q] = append(d.queues[q], work{b, i})
+		}
+	}
+	if len(d.queues[q]) == n {
+		d.queues[q] = append(d.queues[q], work{b, -1})
+	}
+	d.kick()
+}
+
+// kick starts workers while the limits allow and there's work for them. The
+// caller holds d.mu.
+func (d *downloader) kick() {
+	if d.ctx.Err() != nil {
+		return
+	}
+	for q := range d.queues {
+		for d.running[q] < d.limit[q] && d.running[q] < len(d.queues[q]) &&
+			(!d.capped || d.running[small]+d.running[large] < d.max) {
+			d.running[q]++
+			d.wg.Go(func() { d.work(q) })
+		}
+	}
+}
+
+// work takes ranges off the front of queue q until it's empty, the download
+// stops, or the queue has more workers than its limit.
+func (d *downloader) work(q int) {
+	for {
+		d.mu.Lock()
+		if len(d.queues[q]) == 0 || d.running[q] > d.limit[q] || d.ctx.Err() != nil {
+			d.running[q]--
+			d.kick() // the other queue may use the room
+			d.mu.Unlock()
+			return
+		}
+		w := d.queues[q][0]
+		d.queues[q] = d.queues[q][1:]
+		d.mu.Unlock()
+
+		if err := d.process(w); err != nil {
+			d.cancel(fmt.Errorf("pulling %s: %w", w.b.Digest[7:19], err))
+		}
+	}
+}
+
+// queued returns the number of ranges waiting in b's queue.
+func (d *downloader) queued(b *blob) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.queues[b.queue()])
+}
+
+// process fetches one range of a blob, then hashes forward from it.
+func (d *downloader) process(w work) error {
+	b := w.b
+	if err := b.open(); err != nil {
+		return err
+	}
+	if w.i >= 0 {
+		err := d.retry(b, w.i)
+		b.save()
+		if err != nil {
+			return err
 		}
 	}
 
-	// The body read is cancelled through this context, so the stall watchdog in
-	// copy can actually interrupt a request that has stopped delivering bytes.
+	done, err := b.advance()
+	if errors.Is(err, ErrDigestMismatch) {
+		b.remove()
+	}
+	if err != nil || !done {
+		return err
+	}
+	if err := b.finish(); err != nil {
+		return err
+	}
+	d.finished(b)
+	return nil
+}
+
+// finished counts b as done and lets other pulls have it.
+func (d *downloader) finished(b *blob) {
+	b.release()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pending--; d.pending == 0 {
+		close(d.done)
+	}
+}
+
+func (d *downloader) setLimit(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	slog.Debug("download streams", "repository", d.repository, "from", d.limit[large], "to", n)
+	d.limit[large] = n
+	d.kick() // a lower limit takes effect as workers finish their ranges
+}
+
+// ramp doubles the workers on large blobs while each doubling raises total
+// throughput by at least 10%. One that doesn't is undone and tried again
+// later, waiting longer each time, in case the measurement was off or the
+// network has changed.
+func (d *downloader) ramp() {
+	t := time.NewTicker(250 * time.Millisecond)
+	defer t.Stop()
+	// measure returns the bytes received over the next n ticks.
+	measure := func(n int) int64 {
+		start := d.received.Load()
+		for range n {
+			select {
+			case <-d.ctx.Done():
+				return 0
+			case <-t.C:
+			}
+		}
+		return d.received.Load() - start
+	}
+
+	base := measure(3)
+	for backoff := 4; d.ctx.Err() == nil; { // in ticks: 1s, doubling up to a minute
+		d.mu.Lock()
+		limit := d.limit[large]
+		d.mu.Unlock()
+		if limit >= d.max {
+			return
+		}
+		d.setLimit(min(2*limit, d.max))
+		measure(1) // let the new workers get going
+		n := measure(3)
+		switch {
+		case d.ctx.Err() != nil:
+			return // the download is over, which says nothing about the doubling
+		case float64(n) >= 1.1*float64(base):
+			base, backoff = n, 4
+		default:
+			d.setLimit(limit)
+			measure(backoff)
+			backoff = min(2*backoff, 240)
+			base = measure(3)
+		}
+	}
+}
+
+// retry fetches range i of b until it's done, fails permanently, or makes no
+// progress for retryWindow.
+func (d *downloader) retry(b *blob, i int) error {
+	progress := time.Now()
+	for fails := 0; ; {
+		n, err := d.fetch(d.ctx, b, i)
+		switch {
+		case err == nil:
+			return nil
+		case d.ctx.Err() != nil:
+			return d.ctx.Err()
+		case permanent(err):
+			return err
+		case n > 0:
+			progress, fails = time.Now(), 0
+		}
+		if time.Since(progress) > retryWindow {
+			return fmt.Errorf("no progress for %s: %w", retryWindow, err)
+		}
+
+		wait := retryDelay << min(fails, 5)
+		wait = wait/2 + rand.N(wait)
+		fails++
+		var ra *retryAfter
+		switch {
+		case errors.Is(err, errSlow):
+			wait = 0 // a new connection is the fix
+			d.restarts.Add(1)
+		case errors.As(err, &ra):
+			wait = max(wait, min(ra.wait, retryWindow))
+			d.retries.Add(1)
+		default:
+			d.retries.Add(1)
+		}
+		slog.Debug("download retrying", "digest", b.Digest, "range", i, "wait", wait.Round(time.Millisecond), "error", err)
+		select {
+		case <-d.ctx.Done():
+			return d.ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
+// fetch downloads what range i of b is missing and returns the number of
+// bytes it wrote.
+func (d *downloader) fetch(ctx context.Context, b *blob, i int) (int64, error) {
+	start, end := b.bounds(i)
+	off := start + b.written[i] // only the worker on a range changes its count
+
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	req.Header.Set("User-Agent", d.userAgent)
-	// Add auth only for same-host (not CDN)
-	if u.Host == baseURL.Host {
-		if t := d.authToken(); t != "" {
-			req.Header.Set("Authorization", "Bearer "+t)
+	stall := time.AfterFunc(stallTimeout, func() { cancel(errStalled) })
+	defer stall.Stop()
+	stalled := func(err error) error {
+		if errors.Is(context.Cause(ctx), errStalled) {
+			return errStalled
 		}
-	}
-	if existingSize > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingSize))
+		return err
 	}
 
-	resp, err := d.client.Do(req)
+	resp, err := d.get(ctx, b, fmt.Sprintf("bytes=%d-%d", off, end-1))
 	if err != nil {
-		return 0, err
+		return 0, stalled(err)
 	}
-	defer func() { io.Copy(io.Discard, resp.Body); resp.Body.Close() }()
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-		// Full response — reset any partial state
-		existingSize = 0
-	case http.StatusPartialContent:
-		// Resume succeeded
-	default:
-		return 0, fmt.Errorf("status %d", resp.StatusCode)
+	defer resp.Body.Close()
+	// Make sure this is what was asked for before writing it: wrong bytes from
+	// a broken proxy or server would cost the whole blob at the digest check.
+	switch rng := resp.Header.Get("Content-Range"); {
+	case resp.StatusCode == http.StatusOK && resp.ContentLength >= 0 && resp.ContentLength != b.Size,
+		resp.StatusCode == http.StatusPartialContent && (resp.ContentLength > end-off || !strings.HasPrefix(rng, fmt.Sprintf("bytes %d-", off))):
+		return 0, fmt.Errorf("%w: %s answered bytes %d-%d with %s, %d bytes, Content-Range %q",
+			errResponse, resp.Request.URL.Host, off, end-1, resp.Status, resp.ContentLength, rng)
+	case resp.StatusCode == http.StatusOK && off > 0:
+		return 0, errNoRange // the server ignored the range and sent the blob from its start
 	}
 
-	return d.save(ctx, cancel, blob, resp.Body, existingSize)
+	// Once nothing is left to start, a request at under a quarter of the
+	// typical rate is likely on a bad connection, which some servers hand out
+	// now and then, and holds up the end of the download; a retry continues on
+	// a new one. Before that, other requests keep the link busy.
+	began, got := time.Now(), 0.0
+	body := readFunc(func(p []byte) (int, error) {
+		if el := time.Since(began); el > stallTimeout && 4*got < float64(d.typical.Load())*el.Seconds() && d.queued(b) == 0 {
+			d.observe(got, el)
+			return 0, errSlow
+		}
+		k, err := resp.Body.Read(p)
+		if k > 0 {
+			stall.Reset(stallTimeout)
+		}
+		got += float64(k)
+		return k, err
+	})
+	// Write in large pieces: writes of a TLS record (16 KB) each into a sparse
+	// file make the filesystem, not the network, the bottleneck.
+	buf := make([]byte, min(end-off, 1<<20))
+	var n int64
+	for off+n < end {
+		k, err := io.ReadFull(body, buf[:min(int64(len(buf)), end-off-n)])
+		if _, err := b.f.WriteAt(buf[:k], off+n); err != nil {
+			return n, err
+		}
+		n += int64(k)
+		b.wrote(i, int64(k))
+		d.received.Add(int64(k))
+		if err != nil {
+			return n, stalled(err)
+		}
+	}
+	resp.Body.Read(buf[:1]) // reach EOF so the connection can be reused
+	d.observe(got, time.Since(began))
+	return n, nil
 }
 
-func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, blob Blob, r io.Reader, existingSize int64) (int64, error) {
-	dest := filepath.Join(d.destDir, digestToPath(blob.Digest))
-	tmp := dest + ".tmp"
-	os.MkdirAll(filepath.Dir(dest), 0o755)
-
-	h := sha256.New()
-
-	var f *os.File
-	var err error
-
-	if existingSize > 0 {
-		// Resume — re-hash existing partial data, then append
-		f, err = os.OpenFile(tmp, os.O_RDWR, 0o644)
-		if err != nil {
-			// Can't open partial file, start fresh
-			existingSize = 0
-		} else {
-			// Hash the existing data
-			if _, hashErr := io.CopyN(h, f, existingSize); hashErr != nil {
-				f.Close()
-				os.Remove(tmp)
-				existingSize = 0
-			} else {
-				// Report resumed bytes as progress
-				d.progress.add(existingSize)
-			}
-		}
+// observe folds the rate of a request that ran long enough to tell into
+// typical.
+func (d *downloader) observe(bytes float64, elapsed time.Duration) {
+	if elapsed < stallTimeout/10 {
+		return
 	}
-
-	if existingSize == 0 {
-		f, err = os.Create(tmp)
-		if err != nil {
-			return 0, err
-		}
-		setSparse(f)
+	rate := int64(bytes / elapsed.Seconds())
+	old := d.typical.Load()
+	if old == 0 {
+		old = rate
 	}
-	defer f.Close()
-
-	n, err := d.copy(ctx, cancel, f, r, h)
-	if err != nil {
-		// Don't remove .tmp here — download() handles cleanup based on blob size
-		return existingSize + n, err
-	}
-	f.Close()
-
-	if got := fmt.Sprintf("sha256:%x", h.Sum(nil)); got != blob.Digest {
-		os.Remove(tmp)
-		return existingSize + n, fmt.Errorf("digest mismatch")
-	}
-	totalWritten := existingSize + n
-	if totalWritten != blob.Size {
-		os.Remove(tmp)
-		return totalWritten, fmt.Errorf("size mismatch")
-	}
-	return totalWritten, os.Rename(tmp, dest)
+	d.typical.Store((7*old + rate) / 8)
 }
 
-// copy streams src to dst, cancelling the caller's request context when the
-// transfer stalls or falls far behind the median speed.
-func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, dst io.Writer, src io.Reader, h io.Writer) (int64, error) {
-	var n atomic.Int64
-	var lastRead atomic.Int64
-	lastRead.Store(time.Now().UnixNano())
-	start := time.Now()
+type readFunc func([]byte) (int, error)
 
-	// The watchdog cancels the caller's context, so it has to stop when this
-	// copy ends rather than when that context does.
-	done := make(chan struct{})
-	defer close(done)
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 
-	go func() {
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				if time.Since(time.Unix(0, lastRead.Load())) > d.stallTimeout {
-					cancel(errStalled)
-					return
-				}
-				if e := time.Since(start); e > 5*time.Second {
-					if m := d.speeds.median(); m > 0 && float64(n.Load())/e.Seconds() < m*0.1 {
-						cancel(errSlow)
-						return
-					}
-				}
-			}
+// get requests a byte range of the blob and returns the response that carries
+// it. Once a blob is served from somewhere, later requests go straight there.
+func (d *downloader) get(ctx context.Context, b *blob, rng string) (*http.Response, error) {
+	for refreshed := false; ; refreshed = true {
+		u := b.location.Load()
+		if u == nil {
+			u = d.base.JoinPath("v2", d.repository, "blobs", b.Digest)
 		}
-	}()
-
-	buf := make([]byte, 32*1024)
-	for {
-		if err := ctx.Err(); err != nil {
-			if c := context.Cause(ctx); c != nil {
-				return n.Load(), c
-			}
-			return n.Load(), err
-		}
-
-		nr, err := src.Read(buf)
-		if nr > 0 {
-			lastRead.Store(time.Now().UnixNano())
-			dst.Write(buf[:nr])
-			h.Write(buf[:nr])
-			d.progress.add(int64(nr))
-			n.Add(int64(nr))
-		}
-		if err == io.EOF {
-			return n.Load(), nil
-		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return n.Load(), err
+			return nil, err
 		}
-	}
-}
-
-// resolve follows redirects to find the final download URL.
-// Uses GET (not HEAD) because registries may return 200 for HEAD without
-// redirecting to CDN, while GET triggers the actual CDN redirect.
-func (d *downloader) resolve(ctx context.Context, rawURL string) (*url.URL, error) {
-	u, _ := url.Parse(rawURL)
-	for range 10 {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		req.Header.Set("User-Agent", d.userAgent)
-		prev := d.authToken()
-		if prev != "" {
-			req.Header.Set("Authorization", "Bearer "+prev)
+		req.Header.Set("Range", rng)
+		token := d.authToken()
+		if token != "" && u.Host == d.base.Host {
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
 
 		resp, err := d.client.Do(req)
 		if err != nil {
 			return nil, err
 		}
-		// Drain body before close to enable HTTP connection reuse
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+		final, code := resp.Request.URL, resp.StatusCode
+		switch {
+		case code == http.StatusOK || code == http.StatusPartialContent:
+			b.location.Store(final)
+			return resp, nil
+		case code == http.StatusUnauthorized && final.Host == d.base.Host && !refreshed:
+			resp.Body.Close()
+			if err := d.refreshToken(ctx, parseAuthChallenge(resp.Header.Get("WWW-Authenticate")), token); err != nil {
+				return nil, err
+			}
+			continue
+		}
 
-		switch resp.StatusCode {
-		case http.StatusOK:
-			return u, nil
-		case http.StatusUnauthorized:
-			if d.getToken == nil {
-				return nil, fmt.Errorf("unauthorized")
-			}
-			ch := parseAuthChallenge(resp.Header.Get("WWW-Authenticate"))
-			if err := d.refreshToken(ctx, ch, prev); err != nil {
-				return nil, err
-			}
-		case http.StatusTemporaryRedirect, http.StatusFound, http.StatusMovedPermanently:
-			loc, _ := resp.Location()
-			if err := ValidateRedirectScheme(loc, d.baseURL); err != nil {
-				return nil, err
-			}
-			if loc.Host != u.Host {
-				if err := ValidateRedirectTarget(ctx, loc, d.baseURL, d.allowPrivate); err != nil {
-					return nil, err
-				}
-				return loc, nil
-			}
-			u = loc
-		default:
-			return nil, fmt.Errorf("status %d", resp.StatusCode)
+		resp.Body.Close()
+		b.location.Store(nil) // a redirect target may have expired; ask the registry again
+		err = fmt.Errorf("%s: %s", final.Host, resp.Status)
+		switch {
+		case code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable:
+			return nil, &retryAfter{err, parseRetryAfter(resp.Header.Get("Retry-After"))}
+		// Retrying won't make a missing blob appear, or the registry change its
+		// mind; elsewhere, a refusal is likely an expired link.
+		case code == http.StatusNotFound || code == http.StatusRequestedRangeNotSatisfiable,
+			final.Host == d.base.Host && code >= 400 && code < 500 && code != http.StatusRequestTimeout:
+			return nil, fmt.Errorf("%w: %w", errUnavailable, err)
+		}
+		return nil, err
+	}
+}
+
+// retryAfter is a server's request to wait before trying again.
+type retryAfter struct {
+	err  error
+	wait time.Duration
+}
+
+func (e *retryAfter) Error() string { return e.err.Error() }
+func (e *retryAfter) Unwrap() error { return e.err }
+
+func parseRetryAfter(v string) time.Duration {
+	if s, err := strconv.Atoi(v); err == nil {
+		return time.Duration(s) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return time.Until(t)
+	}
+	return 0
+}
+
+func (d *downloader) authToken() string {
+	d.tokenMu.Lock()
+	defer d.tokenMu.Unlock()
+	return d.token
+}
+
+// refreshToken fetches a new token unless another request already replaced
+// prev, the rejected one. Other requests wait for a fetch in progress.
+func (d *downloader) refreshToken(ctx context.Context, challenge AuthChallenge, prev string) error {
+	d.tokenMu.Lock()
+	defer d.tokenMu.Unlock()
+	if d.token != prev {
+		return nil
+	}
+	if d.getToken == nil {
+		return fmt.Errorf("%w: unauthorized", errUnavailable)
+	}
+	token, err := d.getToken(ctx, challenge)
+	if err != nil {
+		return err
+	}
+	d.token = token
+	return nil
+}
+
+// newClient returns a client that, unless allowPrivate is set, connects only
+// to public addresses, apart from the registry and proxies the user chose.
+// The check runs on the address being dialed, so DNS rebinding can't get
+// around it.
+func newClient(base *url.URL, allowPrivate bool) *http.Client {
+	trusted := map[string]bool{base.Hostname(): true}
+	for _, scheme := range []string{"http", "https"} {
+		if u, _ := proxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: scheme, Host: "example.com"}}); u != nil {
+			trusted[u.Hostname()] = true
 		}
 	}
-	return nil, fmt.Errorf("too many redirects")
-}
-
-type speedTracker struct {
-	mu     sync.Mutex
-	speeds []float64
-}
-
-func (s *speedTracker) record(v float64) {
-	s.mu.Lock()
-	s.speeds = append(s.speeds, v)
-	if len(s.speeds) > 30 {
-		s.speeds = s.speeds[1:]
+	var dialer net.Dialer
+	checked := net.Dialer{ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
+		host, _, _ := net.SplitHostPort(address)
+		if ip := net.ParseIP(host); ip == nil || !isPublicIP(ip) {
+			return fmt.Errorf("%w: %s is not a public address", errRedirectNotAllowed, host)
+		}
+		return nil
+	}}
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy: proxyFromEnvironment,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if host, _, _ := net.SplitHostPort(addr); allowPrivate || trusted[host] {
+					return dialer.DialContext(ctx, network, addr)
+				}
+				return checked.DialContext(ctx, network, addr)
+			},
+			ForceAttemptHTTP2:   true,
+			MaxIdleConnsPerHost: maxStreams,
+		},
+		CheckRedirect: checkRedirect(base, allowPrivate),
 	}
-	s.mu.Unlock()
 }
 
-func (s *speedTracker) median() float64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.speeds) < 5 {
-		return 0
+// checkRedirect rejects redirects from https to http and, unless allowPrivate
+// is set, to other hosts ValidateRedirectTarget refuses. Credentials stay with
+// the registry.
+func checkRedirect(base *url.URL, allowPrivate bool) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if err := ValidateRedirectScheme(req.URL, base.String()); err != nil {
+			return err
+		}
+		if req.URL.Host == base.Host {
+			return nil
+		}
+		req.Header.Del("Authorization")
+		return ValidateRedirectTarget(req.Context(), req.URL, base.String(), allowPrivate)
 	}
-	sorted := make([]float64, len(s.speeds))
-	copy(sorted, s.speeds)
-	slices.Sort(sorted)
-	return sorted[len(sorted)/2]
 }
 
-const defaultStallTimeout = 10 * time.Second
+// permanent reports whether retrying can't help: bad content, a refusal, an
+// untrusted certificate, or a local file error such as a full disk. A
+// redirect refused only because its host didn't resolve is worth another try.
+func permanent(err error) bool {
+	var pathErr *os.PathError
+	var certErr *tls.CertificateVerificationError
+	var dnsErr *net.DNSError
+	return errors.Is(err, ErrDigestMismatch) || errors.Is(err, errNoRange) || errors.Is(err, errUnavailable) ||
+		errors.Is(err, errResponse) || errors.As(err, &pathErr) || errors.As(err, &certErr) ||
+		(errors.Is(err, errRedirectNotAllowed) && !errors.As(err, &dnsErr))
+}
+
+// blob is a blob being downloaded. A record next to its partial file keeps
+// how much of each range is written, for the next pull to resume from.
+type blob struct {
+	Blob
+	path     string
+	received atomic.Int64            // bytes on disk, for progress
+	location atomic.Pointer[url.URL] // where the blob was last served from
+	release  func()                  // lets other pulls have the blob
+
+	mu       sync.Mutex
+	f        *os.File // open from the first range worked on until the blob settles
+	written  []int64  // bytes written from the start of each range
+	hashed   int      // ranges hashed
+	hashing  bool     // a worker is hashing
+	h        hash.Hash
+	verified bool
+}
+
+type partialRecord struct {
+	Chunk   int64   `json:"chunk"`
+	Written []int64 `json:"written"`
+}
+
+func (b *blob) partial() string { return b.path + "-partial" }
+func (b *blob) record() string  { return b.path + "-partial.json" }
+
+// queue returns the queue b's ranges go in.
+func (b *blob) queue() int {
+	if b.Size < smallSize {
+		return small
+	}
+	return large
+}
+
+// bounds returns the byte range [start, end) of range i.
+func (b *blob) bounds(i int) (start, end int64) {
+	start = int64(i) * chunkSize
+	return start, min(start+chunkSize, b.Size)
+}
+
+// full reports whether range i is all written. The caller holds b.mu, or no
+// worker has b yet.
+func (b *blob) full(i int) bool {
+	start, end := b.bounds(i)
+	return b.written[i] == end-start
+}
+
+// load restores how much of each range an earlier download wrote, from a
+// record that still fits the partial file. Otherwise the blob starts over.
+// Hashing starts over either way: a saved hash state could vouch for data a
+// crash lost.
+func (b *blob) load() {
+	n := (b.Size + chunkSize - 1) / chunkSize
+	var r partialRecord
+	data, err := os.ReadFile(b.record())
+	fi, statErr := os.Stat(b.partial())
+	ok := err == nil && statErr == nil && json.Unmarshal(data, &r) == nil &&
+		r.Chunk == chunkSize && int64(len(r.Written)) == n
+	for i, w := range r.Written {
+		start, end := b.bounds(i)
+		ok = ok && w >= 0 && start+w <= end && (w == 0 || start+w <= fi.Size())
+	}
+	if !ok {
+		os.Remove(b.partial())
+		os.Remove(b.record())
+		r.Written = make([]int64, n)
+	}
+	b.written = r.Written
+	for _, w := range b.written {
+		b.received.Add(w)
+	}
+}
+
+// open opens the partial file the first time a range of b is worked on.
+func (b *blob) open() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.f != nil {
+		return nil
+	}
+	f, err := os.OpenFile(b.partial(), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	setSparse(f)
+	b.f, b.h = f, sha256.New()
+	return nil
+}
+
+func (b *blob) wrote(i int, n int64) {
+	b.mu.Lock()
+	b.written[i] += n
+	b.mu.Unlock()
+	b.received.Add(n)
+}
+
+// advance hashes the completed ranges after b's hashed prefix, re-reading
+// them from the file (usually the page cache). A worker that finds another
+// hashing leaves it to them, as they check for more before they stop. It
+// reports done to the one caller that hashes the last range.
+func (b *blob) advance() (done bool, err error) {
+	b.mu.Lock()
+	if b.hashing {
+		b.mu.Unlock()
+		return false, nil
+	}
+	b.hashing = true
+	for b.hashed < len(b.written) && b.full(b.hashed) {
+		start, end := b.bounds(b.hashed)
+		b.mu.Unlock()
+		_, err = io.CopyBuffer(b.h, io.NewSectionReader(b.f, start, end-start), make([]byte, min(end-start, 1<<20)))
+		b.mu.Lock()
+		if err != nil {
+			break
+		}
+		b.hashed++
+	}
+	b.hashing = false
+	last := err == nil && b.hashed == len(b.written) && !b.verified
+	b.verified = b.verified || last
+	b.mu.Unlock()
+
+	if !last {
+		return false, err
+	}
+	if got := fmt.Sprintf("sha256:%x", b.h.Sum(nil)); got != b.Digest {
+		return false, fmt.Errorf("%w: got %s", ErrDigestMismatch, got)
+	}
+	return true, nil
+}
+
+// save records how much of each range is written. A blob of one range just
+// starts over.
+func (b *blob) save() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.written) < 2 || b.f == nil {
+		return // not worth resuming, or already in place or deleted
+	}
+	data, _ := json.Marshal(partialRecord{Chunk: chunkSize, Written: b.written})
+	if err := os.WriteFile(b.record(), data, 0o644); err != nil {
+		slog.Warn("couldn't save download progress", "path", b.record(), "error", err)
+	}
+}
+
+// finish moves the verified blob into place.
+func (b *blob) finish() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ours, err := b.f.Stat()
+	if cerr := b.f.Close(); err == nil {
+		err = cerr
+	}
+	b.f = nil
+	if err != nil {
+		return err
+	}
+	// Another process pulling the same blob may have replaced the partial
+	// file; only the one that was verified may go into place.
+	if fi, err := os.Stat(b.partial()); err != nil || !os.SameFile(ours, fi) {
+		return fmt.Errorf("%s was replaced during the download", filepath.Base(b.partial()))
+	}
+	os.Remove(b.record())
+	return os.Rename(b.partial(), b.path)
+}
+
+// remove deletes a blob whose content didn't match its digest.
+func (b *blob) remove() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.f.Close()
+	b.f = nil
+	os.Remove(b.partial())
+	os.Remove(b.record())
+}
+
+// close lets go of what b still holds once its download stops.
+func (b *blob) close() {
+	if b.f != nil {
+		b.f.Close()
+	}
+	if b.release != nil {
+		b.release()
+	}
+}

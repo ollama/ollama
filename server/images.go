@@ -1498,12 +1498,16 @@ func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.L
 		totalSize += blob.Size
 	}
 
-	progress := func(completed, total int64) {
+	progress := func(completed []int64) {
+		var sum int64
+		for _, c := range completed {
+			sum += c
+		}
 		fn(api.ProgressResponse{
 			Status:    "pulling model",
 			Digest:    "sha256:model",
-			Total:     total,
-			Completed: completed,
+			Total:     totalSize,
+			Completed: sum,
 		})
 	}
 
@@ -1520,11 +1524,9 @@ func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.L
 		BaseURL:           baseURL,
 		DestDir:           destDir,
 		Repository:        n.DisplayNamespaceModel(),
-		BodyConcurrency:   max(1, int(envconfig.MaxTransferStreams())),
 		Progress:          progress,
 		Token:             regOpts.Token,
 		GetToken:          getToken,
-		Logger:            slog.Default(),
 		AllowPrivateHosts: regOpts != nil && regOpts.Insecure,
 	}); err != nil {
 		return err

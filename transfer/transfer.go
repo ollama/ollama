@@ -1,30 +1,9 @@
-// Package transfer provides minimal, fast blob transfer for tensor-based models.
+// Package transfer moves blobs between the local blob store and a registry.
 //
-// This package is in x/ because the tensor model storage format is under development.
-// It provides optimized transfer for models with many small blobs (tensor models)
-// rather than few large blobs (typical LLMs).
-//
-// TODO (jmorganca): Integrate into server/download.go and server/upload.go when stable.
-//
-// Design Philosophy:
-// This package is intentionally simpler than the main server's download/upload
-// code. Key simplifications for many-small-blob workloads:
-//
-//   - Whole-blob downloads: Each blob downloads as one unit, with HTTP Range
-//     resume for blobs >= 64MB on retry; small blobs restart from scratch.
-//   - Whole-blob uploads by default: A single PUT per blob. When the server
-//     returns a direct-upload URL the body goes straight to the storage
-//     backend; otherwise the body goes to the registry in one shot.
-//   - Multi-part upload fallback: If the server requires it, blobs are split
-//     into parts and sent via PATCH with a finalize PUT carrying a composite
-//     etag. This is a server-side compatibility path, not the fast path.
-//   - Inline hashing: digests computed during streaming.
-//   - Stall and speed detection (downloads): cancels on no data (stall) or
-//     speed below 10% of median.
-//
-// For large models (multi-GB), use the server's download/upload code which
-// has resumable downloads with JSON state files, async hashing from OS page
-// cache, and per-part speed tracking with rolling median.
+// Download fetches the blobs of a pull as parallel ranges, verifying each
+// against its digest as it streams. Upload pushes each blob in one request,
+// straight to storage when the registry hands out a direct-upload URL, and
+// falls back to parts when the registry requires them.
 package transfer
 
 import (
@@ -59,21 +38,22 @@ type Blob struct {
 	From string
 }
 
-// DownloadOptions configures a parallel download operation.
+// DownloadOptions configures Download.
 type DownloadOptions struct {
-	Blobs             []Blob                                                             // Blobs to download
-	BaseURL           string                                                             // Registry base URL
-	DestDir           string                                                             // Destination directory for blobs
-	Repository        string                                                             // Repository path for blob URLs (e.g., "library/model")
-	Concurrency       int                                                                // Max parallel downloads (default DefaultDownloadConcurrency)
-	BodyConcurrency   int                                                                // Max simultaneous body-bearing transfers; 0 or negative serializes (capacity 1)
-	Progress          func(completed, total int64)                                       // Progress callback (optional)
-	Client            *http.Client                                                       // HTTP client (optional, uses default)
+	Blobs      []Blob // Blobs to download
+	BaseURL    string // Registry base URL
+	DestDir    string // Destination directory for blobs
+	Repository string // Repository path for blob URLs (e.g., "library/model")
+
+	// Progress, if set, is called about ten times a second, and once more
+	// before Download returns, with the bytes received so far for each entry
+	// of Blobs.
+	Progress func(completed []int64)
+
+	MaxStreams        int                                                                // Ceiling on parallel bandwidth streams (default 64)
 	Token             string                                                             // Auth token (optional)
 	GetToken          func(ctx context.Context, challenge AuthChallenge) (string, error) // Token refresh callback
-	Logger            *slog.Logger                                                       // Optional structured logger
 	UserAgent         string                                                             // User-Agent header (optional, has default)
-	StallTimeout      time.Duration                                                      // Timeout for stall detection (default 10s)
 	AllowPrivateHosts bool                                                               // Permits cross-host redirects to local addresses
 }
 
@@ -108,38 +88,12 @@ type AuthChallenge struct {
 
 // Default concurrency limits and settings
 const (
-	DefaultDownloadConcurrency = 64
-	DefaultUploadConcurrency   = 64
-	maxRetries                 = 6
-	defaultUserAgent           = "ollama-transfer/1.0"
-
-	// maxTransientRetries is how many stalled or slow transfers a blob may
-	// absorb before they start counting against maxRetries. Both are usually
-	// recoverable, but a connection that only ever stalls still has to give up.
-	maxTransientRetries = 3
-
-	// resumeThreshold is the minimum blob size for resume support.
-	// Only blobs above this size keep partial .tmp files on failure.
-	resumeThreshold = 64 << 20 // 64 MB
-
-	// smallBlobSpeedThreshold is the size below which speed samples are skipped,
-	// since their transfer time is dominated by HTTP overhead, not throughput.
-	smallBlobSpeedThreshold = 100 << 10 // 100 KB
+	DefaultUploadConcurrency = 64
+	maxRetries               = 6
+	defaultUserAgent         = "ollama-transfer/1.0"
 )
 
 var errMaxRetriesExceeded = errors.New("max retries exceeded")
-
-// defaultClient is a shared HTTP client with connection pooling.
-var defaultClient = &http.Client{
-	Transport: &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 100,
-		IdleConnTimeout:     90 * time.Second,
-	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
 
 // progressTracker aggregates progress across concurrent operations.
 type progressTracker struct {
@@ -166,14 +120,6 @@ func (p *progressTracker) add(n int64) {
 		}
 	}()
 	p.callback(completed, p.total)
-}
-
-// Download downloads blobs in parallel with streaming hash verification.
-func Download(ctx context.Context, opts DownloadOptions) error {
-	if err := validateBlobs(opts.Blobs); err != nil {
-		return err
-	}
-	return download(ctx, opts)
 }
 
 // Upload uploads blobs in parallel.
