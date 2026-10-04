@@ -234,32 +234,9 @@ func checkedDialer(d *net.Dialer, allowPrivate bool) func(ctx context.Context, n
 // proxyFromEnvironment is http.ProxyFromEnvironment; tests replace it.
 var proxyFromEnvironment = http.ProxyFromEnvironment
 
-// NewRedirectClient returns a client for download URLs supplied by a registry.
-func NewRedirectClient(baseURL string, allowPrivate bool) *http.Client {
-	// Redirect destinations do not get the registry host's exemption.
-	client := newCheckedClient(baseURL, allowPrivate, false)
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		if err := ValidateRedirectScheme(req.URL, baseURL); err != nil {
-			return err
-		}
-		return ValidateRedirectTarget(req.Context(), req.URL, baseURL, allowPrivate)
-	}
-	return client
-}
-
 // checkedClient exempts the exact registry origin selected by the caller.
 func checkedClient(baseURL string, allowPrivate bool) *http.Client {
-	return newCheckedClient(baseURL, allowPrivate, true)
-}
-
-func newCheckedClient(baseURL string, allowPrivate, exemptBase bool) *http.Client {
-	var base *url.URL
-	if exemptBase {
-		base, _ = url.Parse(baseURL)
-	}
+	base, _ := url.Parse(baseURL)
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 3 * time.Minute}
 	rt := &checkedTransport{
 		baseURL: baseURL, base: base, allowPrivate: allowPrivate,
