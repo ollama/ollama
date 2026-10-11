@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,6 +102,35 @@ func TestPruneLayersSkipsRecentOrphans(t *testing.T) {
 	}
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
 		t.Fatalf("old orphan still exists: %v", err)
+	}
+}
+
+func TestPruneLayersKeepsRecentPartialDownloads(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	dir, err := manifest.BlobsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recent := filepath.Join(dir, "sha256-"+strings.Repeat("a", 64)+"-partial")
+	stale := filepath.Join(dir, "sha256-"+strings.Repeat("b", 64)+"-partial")
+	for p, age := range map[string]time.Duration{recent: 24 * time.Hour, stale: partialPruneGracePeriod + time.Hour} {
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := PruneLayers(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(recent); err != nil {
+		t.Errorf("a day-old partial download was pruned: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("a stale partial download was kept: %v", err)
 	}
 }
 

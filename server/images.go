@@ -41,6 +41,10 @@ import (
 // manifest yet. They become eligible for the normal mark-and-sweep pass later.
 const layerPruneGracePeriod = time.Hour
 
+// partialPruneGracePeriod keeps interrupted downloads for a later pull to
+// resume, even after a restart.
+const partialPruneGracePeriod = 7 * 24 * time.Hour
+
 var (
 	errCapabilities         = errors.New("does not support")
 	errCapabilityCompletion = errors.New("completion")
@@ -992,6 +996,9 @@ func PruneLayers() error {
 		}
 
 		name := blob.Name()
+		if strings.Contains(name, "-partial") && time.Since(info.ModTime()) < partialPruneGracePeriod {
+			continue
+		}
 		name = strings.ReplaceAll(name, "-", ":")
 
 		_, err = manifest.BlobsPath(name)
