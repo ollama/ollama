@@ -83,10 +83,13 @@ func newSpeculation(r *Runner, slotID int, draft model.DraftModel, targets, draf
 	s := &speculation{r: r, slotID: slotID, draft: draft, targets: targets, draftKV: draftKV, depth: newDepthController()}
 	if bd, ok := draft.(model.BlockDraft); ok {
 		s.drafter = newDFlashDrafter(s, bd)
-		if selector, ok := bd.(interface {
+		switch selector := bd.(type) {
+		case blockSelector:
+			s.depth = newBlockDepthController()
+		case interface {
 			model.BlockSelector
 			AdaptiveDraftDepth() bool
-		}); ok {
+		}:
 			if selector.AdaptiveDraftDepth() {
 				s.depth = newBlockDepthController()
 			}

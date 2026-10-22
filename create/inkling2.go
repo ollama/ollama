@@ -88,6 +88,6 @@ func inkling2ExpertBank(name string, inv Inventory) (BlobSpec, bool) {
 	return BlobSpec{
 		Name:     name,
 		Tensors:  []TensorSpec{w, s},
-		Metadata: prequantMetadata(inv, mode, strconv.Itoa(groupSize)),
+		Metadata: prequantMetadata(inv, name, mode, strconv.Itoa(groupSize)),
 	}, true
 }

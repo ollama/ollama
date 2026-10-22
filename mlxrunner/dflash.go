@@ -147,6 +147,12 @@ func (d *dflashDraftSession) flush() {
 	})
 }
 
+// A correlated draft scores the full trained block before choosing a prefix.
+// It reports its actual proposal probabilities for rejection sampling.
+type blockSelector interface {
+	SelectBlock(hidden, logits, context *mlx.Array) (tokens, ids, probs *mlx.Array)
+}
+
 // propose drafts a block after the not-yet-validated current token, one
 // forward filling every mask position.
 func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCandidates {
@@ -161,6 +167,7 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 
 	// Changing the mask count changes a bidirectional draft's predictions.
 	// An adaptive selector consumes a prefix after the full draft forward.
+	selector, correlated := spec.draft.(blockSelector)
 	rows := n
 	if spec.depth.block {
 		rows = blockSize - 1
@@ -179,13 +186,27 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 		scheduleSpeculation(spec.draftKV, d.ctxOffset, 1)
 		d.blockOutstanding = true
 
-		hidden, _ := spec.draft.Forward(&batch.Batch{
+		hidden, context := spec.draft.Forward(&batch.Batch{
 			InputIDs:     block,
 			SeqOffsets:   []int32{int32(offset)},
 			SeqQueryLens: []int32{int32(rows + 1)},
 			Hidden:       features,
 			Layout:       d.layout,
 		}, cache.Layers(spec.targets), cache.Layers(spec.draftKV))
+
+		if correlated {
+			hidden = hidden.Slice(mlx.Slice(), mlx.Slice(1, rows+1), mlx.Slice())
+			tokens, ids, probs := selector.SelectBlock(hidden, spec.draft.Unembed(hidden), context)
+			candidates = &draftCandidates{
+				tokens: tokens.Slice(mlx.Slice(), mlx.Slice(0, n)),
+				dist: sample.Distribution{
+					IDs:   ids.Squeeze(0).Slice(mlx.Slice(0, n), mlx.Slice()),
+					Probs: probs.Squeeze(0).Slice(mlx.Slice(0, n), mlx.Slice()),
+				},
+			}
+			return candidates.Arrays()
+		}
+
 		candidates = d.selectBlock(hidden, current, n)
 		return candidates.Arrays()
 	})

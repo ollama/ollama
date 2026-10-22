@@ -29,7 +29,7 @@ func FreeTensorKeys(tensors map[string]*mlx.Array, keys ...string) {
 func SupportsGatherQMM(mode string, bits int) bool {
 	switch mode {
 	case "affine":
-		return bits == 4 || bits == 8
+		return bits == 3 || bits == 4 || bits == 8
 	case "mxfp8":
 		return bits == 8
 	case "nvfp4", "mxfp4":
