@@ -315,6 +315,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/me", ollamaProxy)
 	mux.Handle("POST /api/signout", ollamaProxy)
 	mux.Handle("GET /api/experimental/model-recommendations", ollamaProxy)
+	// Per-model multi-token prediction toggle. The Ollama server writes the
+	// model's draft_num_predict parameter; this proxy does not touch models.
+	mux.Handle("POST /api/model/mtp", ollamaProxy)
 
 	// React app - catch all non-API routes and serve the React app
 	mux.Handle("GET /", s.appHandler())
