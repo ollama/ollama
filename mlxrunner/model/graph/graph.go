@@ -1,0 +1,423 @@
+package graph
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	contract "github.com/ollama/ollama/model/graph"
+)
+
+func init() {
+	model.Register("SerializedGraphModel", New)
+}
+
+type Model struct {
+	Weights []*mlx.Array
+
+	descriptor  contract.Descriptor
+	functions   map[string]*mlx.Function
+	parameters  map[string]*mlx.Array
+	prepared    map[string]*mlx.Array
+	preparation *mlx.Scope
+	loaded      bool
+	tok         *tokenizer.Tokenizer
+}
+
+func New(root *model.Root) (_ model.Model, err error) {
+	layer, err := member(root, "graph.json")
+	if err != nil {
+		return nil, fmt.Errorf("graph descriptor: %w", err)
+	}
+	data, err := readMember(layer, contract.MaxDescriptorBytes)
+	if err != nil {
+		return nil, fmt.Errorf("graph descriptor: %w", err)
+	}
+	var header struct {
+		NativeLibrarySHA256 string `json:"native_library_sha256"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return nil, fmt.Errorf("graph descriptor: %w", err)
+	}
+	d, err := contract.Read(bytes.NewReader(data), header.NativeLibrarySHA256)
+	if err != nil {
+		return nil, fmt.Errorf("graph descriptor: %w", err)
+	}
+	assets := make(map[string][]byte, len(d.Assets))
+	for _, asset := range d.Assets {
+		name := asset.File
+		if name == "config.json" {
+			name = "graph-source-config.json"
+		}
+		l, err := member(root, name)
+		if err != nil {
+			return nil, err
+		}
+		if l.Digest != "sha256:"+asset.SHA256 {
+			return nil, fmt.Errorf("graph asset digest differs: %s", name)
+		}
+		if l.MediaType != manifest.MediaTypeImageJSON {
+			return nil, fmt.Errorf("invalid graph asset type: %s", name)
+		}
+		assets[asset.File], err = readMember(l, 128<<20)
+		if err != nil {
+			return nil, err
+		}
+	}
+	profiles := append(slices.Clone(d.Forward), d.Head)
+	if p := d.Preparation; p != nil {
+		profiles = append(profiles, contract.Profile{File: p.File, SHA256: p.SHA256})
+	}
+	paths := make(map[string]string, len(profiles))
+	for _, p := range profiles {
+		l, err := member(root, p.File)
+		if err != nil {
+			return nil, err
+		}
+		if l.MediaType != "application/vnd.ollama.image.graph" || l.Digest != "sha256:"+p.SHA256 {
+			return nil, fmt.Errorf("invalid graph member %s", p.File)
+		}
+		if _, err := readMember(l, 128<<20); err != nil {
+			return nil, err
+		}
+		paths[p.File], err = manifest.BlobsPath(l.Digest)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tokConfig := &tokenizer.TokenizerConfig{
+		ConfigJSON:           assets["config.json"],
+		GenerationConfigJSON: assets["generation_config.json"],
+		TokenizerConfigJSON:  assets["tokenizer_config.json"],
+	}
+	tok, err := tokenizer.LoadFromBytesWithConfig(assets["tokenizer.json"], tokConfig)
+	if err != nil {
+		return nil, err
+	}
+	library, err := mlx.LoadedLibraryPath()
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(library)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(h, f)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if fmt.Sprintf("%x", h.Sum(nil)) != d.NativeLibrarySHA256 {
+		return nil, fmt.Errorf("graph requires a different native library build")
+	}
+	m := &Model{descriptor: d, functions: make(map[string]*mlx.Function), parameters: make(map[string]*mlx.Array), tok: tok}
+	defer func() {
+		if err != nil {
+			m.Close()
+		}
+	}()
+	for _, p := range profiles {
+		fn, e := mlx.Import(paths[p.File])
+		if e != nil {
+			return nil, fmt.Errorf("import %s: %w", p.File, e)
+		}
+		m.functions[p.File] = fn
+		if p.Shapeless {
+			err = fn.Compile()
+		} else {
+			err = fn.CompileFixed()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("compile %s: %w", p.File, err)
+		}
+	}
+	slog.Info("Loaded serialized graph", "graphs", len(profiles), "context", d.ContextLength, "native", d.NativeLibrarySHA256)
+	return m, nil
+}
+
+func member(root *model.Root, name string) (manifest.Layer, error) {
+	var found *manifest.Layer
+	for i := range root.Manifest.Layers {
+		l := &root.Manifest.Layers[i]
+		if l.Name == name {
+			if found != nil {
+				return manifest.Layer{}, fmt.Errorf("duplicate graph member %s", name)
+			}
+			found = l
+		}
+	}
+	if found == nil {
+		return manifest.Layer{}, fmt.Errorf("missing graph member %s", name)
+	}
+	return *found, nil
+}
+
+func readMember(l manifest.Layer, limit int64) ([]byte, error) {
+	if l.Size < 0 || l.Size > limit {
+		return nil, fmt.Errorf("graph member size limit: %s", l.Name)
+	}
+	path, err := manifest.BlobsPath(l.Digest)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != l.Size {
+		return nil, fmt.Errorf("invalid graph member file: %s", l.Name)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != l.Size || fmt.Sprintf("sha256:%x", sha256.Sum256(data)) != l.Digest {
+		return nil, fmt.Errorf("graph member digest mismatch: %s", l.Name)
+	}
+	return data, nil
+}
+
+func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
+	if m.loaded || m.functions == nil {
+		return fmt.Errorf("graph weights already loaded or model closed")
+	}
+	parameters := make(map[string]*mlx.Array, len(m.descriptor.Weights))
+	weights := make([]*mlx.Array, 0, len(m.descriptor.Weights))
+	for _, w := range m.descriptor.Weights {
+		a := tensors[w.Tensor]
+		if a == nil || a.DType().String() != w.DType || !slices.Equal(a.Dims(), w.Shape) {
+			return fmt.Errorf("graph weight binding mismatch: %s", w.Tensor)
+		}
+		parameters[w.Name] = a
+		weights = append(weights, a)
+	}
+	if p := m.descriptor.Preparation; p != nil {
+		start := time.Now()
+		args := make([]*mlx.Array, len(p.Inputs))
+		for i, port := range p.Inputs {
+			args[i] = parameters[port.Name]
+		}
+		var callErr error
+		prepared := mlx.ScopedArrays(func() []*mlx.Array {
+			out, err := m.functions[p.File].CallCompiled(args...)
+			if err != nil {
+				callErr = fmt.Errorf("run preparation: %w", err)
+				return nil
+			}
+			if len(out) != len(p.Outputs) {
+				callErr = fmt.Errorf("preparation output count differs from descriptor")
+				return nil
+			}
+			for i, expected := range p.Outputs {
+				if out[i] == nil || out[i].DType().String() != expected.DType || !slices.Equal(out[i].Dims(), expected.Shape) {
+					callErr = fmt.Errorf("invalid preparation output: %s", expected.Name)
+					return nil
+				}
+			}
+			return out
+		})
+		if callErr != nil {
+			return callErr
+		}
+		holder := mlx.NewScope()
+		holder.Attach(prepared...)
+		defer func() {
+			if !m.loaded {
+				holder.Close()
+			}
+		}()
+		mlx.Eval(prepared...)
+		m.prepared = make(map[string]*mlx.Array, len(prepared))
+		for i, expected := range p.Outputs {
+			m.prepared[expected.Name] = prepared[i]
+		}
+		m.preparation = holder
+		slog.Info("Prepared serialized graph weights", "tensors", len(prepared), "duration", time.Since(start))
+	}
+	m.parameters, m.Weights, m.loaded = parameters, weights, true
+	return nil
+}
+
+func (m *Model) NewCaches() []cache.Cache {
+	return []cache.Cache{cache.NewGraphCache(func() []*mlx.Array {
+		state := make([]*mlx.Array, len(m.descriptor.States))
+		for i, s := range m.descriptor.States {
+			dtype := map[string]mlx.DType{"BF16": mlx.DTypeBFloat16, "F16": mlx.DTypeFloat16, "F32": mlx.DTypeFloat32, "I32": mlx.DTypeInt32}[s.DType]
+			state[i] = mlx.Zeros(dtype, s.Shape...)
+		}
+		return state
+	})}
+}
+
+func (m *Model) PrefillChunkSize(position, limit int, caches []cache.Cache) int {
+	c := caches[0].(*cache.GraphCache)
+	if next, ok := c.NextSnapshotOffset(); ok {
+		limit = min(limit, next-position)
+	}
+	limit = min(limit, m.descriptor.ContextLength-position)
+	best := 0
+	for _, p := range m.descriptor.Forward {
+		if p.QueryLength <= limit && p.QueryLength > best {
+			best = p.QueryLength
+		}
+	}
+	if best == 0 {
+		panic("graph has no prefill profile for the current boundary")
+	}
+	return best
+}
+
+func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.Array) {
+	if len(caches) != 1 || len(b.SeqOffsets) != 1 || b.InputIDs == nil || b.InputIDs.NumDims() != 2 || b.InputIDs.Dim(0) != 1 || b.InputIDs.DType() != mlx.DTypeInt32 || b.Layout != nil || len(b.Media) != 0 {
+		panic("graph supports single-sequence text batches only")
+	}
+	c := caches[0].(*cache.GraphCache)
+	position, length := int(b.SeqOffsets[0]), b.InputIDs.Dim(1)
+	if position != c.Offset() {
+		panic("graph cache position differs from batch")
+	}
+	p, err := m.descriptor.SelectForward(length, position)
+	if err != nil {
+		panic(err)
+	}
+	out := mlx.ScopedArrays(func() []*mlx.Array {
+		state := c.State()
+		values := make(map[contract.Port]*mlx.Array)
+		values[contract.Port{Role: "tokens", Name: "tokens"}] = b.InputIDs
+		positions := make([]int32, length)
+		for i := range positions {
+			positions[i] = int32(position + i)
+		}
+		values[contract.Port{Role: "positions", Name: "positions"}] = mlx.FromValues(positions, length)
+		for name, a := range m.parameters {
+			values[contract.Port{Role: "weight", Name: name}] = a
+		}
+		for name, a := range m.prepared {
+			values[contract.Port{Role: "prepared", Name: name}] = a
+		}
+		for i, s := range m.descriptor.States {
+			a := state[i]
+			if s.HistoryAxis != nil {
+				starts, stops := make([]int32, a.NumDims()), make([]int32, a.NumDims())
+				for j, size := range a.Dims() {
+					stops[j] = int32(size)
+				}
+				stops[*s.HistoryAxis] = int32(position + length)
+				a = mlx.SliceStartStop(a, starts, stops)
+				indices := make([]int32, position+length)
+				for j := range indices {
+					indices[j] = int32(j)
+				}
+				values[contract.Port{Role: "history_positions", Name: s.Name}] = mlx.FromValues(indices, len(indices))
+				values[contract.Port{Role: "history_write", Name: s.Name}] = mlx.FromValues([]int32{int32(position)}, 1)
+			}
+			values[contract.Port{Role: "state", Name: s.Name}] = a
+		}
+		args := make([]*mlx.Array, len(p.Inputs))
+		for i, port := range p.Inputs {
+			args[i] = values[port]
+			if args[i] == nil {
+				panic("missing graph input: " + port.Name)
+			}
+		}
+		result, err := m.functions[p.File].CallCompiled(args...)
+		if err != nil {
+			panic(err)
+		}
+		if len(result) != len(p.Outputs) {
+			panic("graph output count differs from descriptor")
+		}
+		outputs := make(map[contract.Port]*mlx.Array, len(result))
+		for i, port := range p.Outputs {
+			outputs[port] = result[i]
+		}
+		hidden := outputs[contract.Port{Role: "hidden", Name: "hidden"}]
+		if hidden == nil || hidden.DType() != mlx.DTypeBFloat16 || !slices.Equal(hidden.Dims(), []int{length, m.descriptor.HiddenSize}) {
+			panic("invalid graph hidden output")
+		}
+		next := make([]*mlx.Array, len(state))
+		for i, s := range m.descriptor.States {
+			a := outputs[contract.Port{Role: "state", Name: s.Name}]
+			shape := slices.Clone(s.Shape)
+			if s.HistoryAxis != nil {
+				shape[*s.HistoryAxis] = position + length
+			}
+			if a == nil || a.DType().String() != s.DType || !slices.Equal(a.Dims(), shape) {
+				panic("invalid graph state output: " + s.Name)
+			}
+			if s.HistoryAxis != nil {
+				starts, stops := make([]int32, a.NumDims()), make([]int32, a.NumDims())
+				for j, size := range a.Dims() {
+					stops[j] = int32(size)
+				}
+				starts[*s.HistoryAxis] = int32(position)
+				query := mlx.SliceStartStop(a, starts, stops)
+				a = mlx.SliceUpdateDynamic(state[i], query, mlx.FromValues([]int32{int32(position)}, 1), int32(*s.HistoryAxis))
+			}
+			next[i] = a
+		}
+		c.Update(next, position+length)
+		return []*mlx.Array{hidden.ExpandDims(0)}
+	})
+	return out[0], out[0]
+}
+
+func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
+	if hidden.Size() != m.descriptor.HiddenSize {
+		panic("graph head supports a single hidden row")
+	}
+	p := m.descriptor.Head
+	args := make([]*mlx.Array, len(p.Inputs))
+	for i, port := range p.Inputs {
+		if port.Role == "hidden" {
+			args[i] = hidden.Reshape(1, m.descriptor.HiddenSize)
+		} else {
+			args[i] = m.parameters[port.Name]
+		}
+	}
+	out, err := m.functions[p.File].CallCompiled(args...)
+	if err != nil {
+		panic(err)
+	}
+	if len(out) != 1 || !slices.Equal(out[0].Dims(), []int{1, m.descriptor.VocabSize}) {
+		panic("invalid graph head output")
+	}
+	shape := append(slices.Clone(hidden.Dims()[:hidden.NumDims()-1]), m.descriptor.VocabSize)
+	return out[0].Reshape(shape...)
+}
+
+func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
+func (m *Model) MaxContextLength() int           { return m.descriptor.ContextLength }
+
+func (m *Model) Close() {
+	for _, f := range m.functions {
+		f.Close()
+	}
+	m.functions = nil
+	m.preparation.Close()
+	m.preparation = nil
+	m.prepared, m.parameters, m.Weights = nil, nil, nil
+}
+
+var _ model.Model = (*Model)(nil)

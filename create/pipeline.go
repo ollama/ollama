@@ -38,6 +38,11 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
+	if _, err := os.Lstat(filepath.Join(modelDir, "graph.json")); err == nil {
+		return createGraph(ctx, modelName, modelDir, opts, store, writeManifest, fn)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat graph.json: %w", err)
+	}
 	inv, err := ReadInventory(modelDir)
 	if err != nil {
 		return fmt.Errorf("read model: %w", err)

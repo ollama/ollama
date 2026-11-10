@@ -158,11 +158,13 @@ func New(root *Root) (Model, error) {
 		return nil, fmt.Errorf("failed to parse config.json: %w", err)
 	}
 
-	if len(archConfig.Architectures) == 0 {
-		return nil, fmt.Errorf("no architectures found in config.json")
+	arch := "SerializedGraphModel"
+	if _, graph := root.Manifest.ConfigLayer("graph.json"); !graph {
+		if len(archConfig.Architectures) == 0 {
+			return nil, fmt.Errorf("no architectures found in config.json")
+		}
+		arch = archConfig.Architectures[0]
 	}
-
-	arch := archConfig.Architectures[0]
 	slog.Info("Model architecture", "arch", arch)
 
 	mu.Lock()

@@ -159,6 +159,14 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 			err = e
 			return nil
 		}
+		loaded := false
+		defer func() {
+			if !loaded {
+				if closer, ok := m.(interface{ Close() }); ok {
+					closer.Close()
+				}
+			}
+		}()
 
 		var skippedTensors []string
 		if s, ok := m.(model.SkippedTensorsModel); ok {
@@ -220,6 +228,7 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		// Speech-only models have no tokenizer; models that also chat need
 		// the text pipeline.
 		if _, ok := m.(model.SpeechModel); ok && m.Tokenizer() == nil {
+			loaded = true
 			return w
 		}
 		r.Tokenizer = m.Tokenizer()
@@ -227,9 +236,11 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		// Decision and embedding models read hidden states directly. They do
 		// not need a text sampler or a synthetic generation forward for grammar.
 		if _, ok := m.(model.Scorer); ok {
+			loaded = true
 			return w
 		}
 		if _, ok := m.(interface{ EmbeddingDim() int }); ok {
+			loaded = true
 			return w
 		}
 		caches := m.NewCaches()
@@ -245,6 +256,7 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		r.fullContextBytes = fullContextBytes
 		r.grammarEngine = newGrammarEngine(width, r.Tokenizer)
 
+		loaded = true
 		return w
 	})
 	return weights, err
@@ -255,6 +267,9 @@ func (r *Runner) Close() {
 	r.checkpoints = nil
 	r.cache.close()
 	r.cache = nil
+	if closer, ok := r.Model.(interface{ Close() }); ok {
+		closer.Close()
+	}
 	if r.grammarEngine != nil {
 		r.grammarEngine.close()
 		r.grammarEngine = nil
@@ -374,8 +389,14 @@ func configureWiredMemory() {
 		"previous", mlx.PrettyBytes(previous))
 }
 
+<<<<<<< HEAD
 // loadTensorsFromManifest loads tensor blobs into a flat map, excluding specified
 // tensors, deduplicating by digest and remapping key suffixes.
+=======
+// loadTensorsFromManifest loads all tensor blobs from the manifest into a
+// flat map, deduplicating by digest. Graph bindings retain physical names;
+// other models use the legacy suffix remapping.
+>>>>>>> 4b9588c0a (mlxrunner: run serialized graphs with load-time preparation)
 //
 // Uses a two-phase approach: first loads all raw tensors, then remaps
 // .bias → _qbias with complete knowledge of which base names have .scale
@@ -410,6 +431,10 @@ func loadTensorsFromManifest(root *model.Root, skippedTensors []string) (map[str
 			}
 			rawTensors[name] = arr
 		}
+	}
+	if _, declared := root.Manifest.ConfigLayer("graph.json"); declared {
+		slog.Info("Loaded graph tensors from manifest", "count", len(rawTensors))
+		return rawTensors, nil
 	}
 
 	// Phase 2: Identify all base names that have .scale tensors and remap them
