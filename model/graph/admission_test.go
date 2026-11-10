@@ -206,6 +206,64 @@ func TestAdmitRejectsBeforeImport(t *testing.T) {
 	}
 }
 
+func TestScalarWeightAdmissionV3(t *testing.T) {
+	for _, tc := range []struct{ name, header, want string }{
+		{"valid", `{"dtype":"F32","shape":[],"data_offsets":[0,4]}`, ""},
+		{"missing", `{"dtype":"F32","data_offsets":[0,4]}`, "physical tensor mismatch"},
+		{"null", `{"dtype":"F32","shape":null,"data_offsets":[0,4]}`, "null"},
+		{"short", `{"dtype":"F32","shape":[],"data_offsets":[0,3]}`, "physical tensor mismatch"},
+		{"long", `{"dtype":"F32","shape":[],"data_offsets":[0,8]}`, "physical tensor mismatch"},
+		{"dtype", `{"dtype":"BF16","shape":[],"data_offsets":[0,4]}`, "physical tensor mismatch"},
+		{"vector", `{"dtype":"F32","shape":[1],"data_offsets":[0,4]}`, "physical tensor mismatch"},
+		{"negative", `{"dtype":"F32","shape":[],"data_offsets":[-1,3]}`, "physical tensor mismatch"},
+		{"offset count", `{"dtype":"F32","shape":[],"data_offsets":[0]}`, "physical tensor mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, base := writeFixture(t)
+			d := cacheFixture(t)
+			d.Assets, d.Head.SHA256, d.Forward[0].SHA256 = base.Assets, base.Head.SHA256, base.Forward[0].SHA256
+			d.Weights = append(d.Weights, Weight{Name: "global", Tensor: "model.global_scale", DType: "F32", Shape: []int{}})
+			setStatePorts(&d)
+			write := func(name string, data []byte) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			header := []byte(`{"model.global_scale":` + tc.header + `}`)
+			data := binary.LittleEndian.AppendUint64(nil, uint64(len(header)))
+			data = append(data, header...)
+			data = append(data, make([]byte, 4)...)
+			write("scalar.safetensors", data)
+			index := []byte(`{"weight_map":{"model.embed_tokens.weight":"weights.safetensors","model.global_scale":"scalar.safetensors"}}`)
+			write("model.safetensors.index.json", index)
+			for i := range d.Assets {
+				if d.Assets[i].File == "model.safetensors.index.json" {
+					d.Assets[i].SHA256 = fmt.Sprintf("%x", sha256.Sum256(index))
+				}
+			}
+			data, err := Encode(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write("graph.json", data)
+			a, err := Admit(dir, testHash)
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("want %s: %v", tc.want, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if filepath.Base(a.WeightPaths["global"]) != "scalar.safetensors" {
+				t.Fatal("missing scalar binding")
+			}
+		})
+	}
+}
+
 func TestAdmitPackedPhysicalHeaders(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

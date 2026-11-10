@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -27,11 +28,8 @@ func Admit(dir, nativeLibrarySHA256 string) (*Admission, error) {
 	if err != nil {
 		return nil, err
 	}
-	var d Descriptor
-	if err := strictJSON(data, &d); err != nil {
-		return nil, err
-	}
-	if err := d.Validate(nativeLibrarySHA256); err != nil {
+	d, err := Read(bytes.NewReader(data), nativeLibrarySHA256)
+	if err != nil {
 		return nil, err
 	}
 	a := &Admission{Descriptor: d, GraphPaths: map[string]string{}, WeightPaths: map[string]string{}, identities: map[string]os.FileInfo{}}
@@ -165,7 +163,7 @@ func (a *Admission) admitWeights(dir string) error {
 		if err := strictJSON(headers[shard][w.Tensor], &h); err != nil {
 			return fmt.Errorf("physical tensor %s: %w", w.Tensor, err)
 		}
-		size, err := tensorSize(h.Shape, h.DType)
+		size, err := a.Descriptor.weightSize(h.Shape, h.DType)
 		if err != nil || h.DType != w.DType || !slices.Equal(h.Shape, w.Shape) || len(h.Offsets) != 2 || h.Offsets[0] < 0 || h.Offsets[1] < h.Offsets[0] || h.Offsets[1] > payloads[shard] || h.Offsets[1]-h.Offsets[0] != size {
 			return fmt.Errorf("physical tensor mismatch: %s", w.Tensor)
 		}

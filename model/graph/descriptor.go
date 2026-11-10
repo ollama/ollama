@@ -15,6 +15,7 @@ import (
 const (
 	Version            = 2
 	LegacyVersion      = 1
+	CacheVersion       = 3
 	ArchiveLayout      = "mlxfn-64le-query-replay-v1"
 	MaxDescriptorBytes = 8 << 20
 )
@@ -34,7 +35,9 @@ type Weight struct {
 
 type State struct {
 	Tensor
-	HistoryAxis *int `json:"history_axis,omitempty"`
+	HistoryAxis *int   `json:"history_axis,omitempty"`
+	Init        string `json:"init,omitempty"`
+	Cursor      string `json:"cursor,omitempty"`
 }
 
 type File struct {
@@ -80,6 +83,7 @@ type Descriptor struct {
 	Weights             []Weight     `json:"weights"`
 	Preparation         *Preparation `json:"preparation,omitempty"`
 	States              []State      `json:"states"`
+	Caches              []Cache      `json:"caches,omitempty"`
 	Forward             []Profile    `json:"forward"`
 	Head                Profile      `json:"head"`
 	Assets              []File       `json:"assets"`
@@ -108,6 +112,9 @@ func Read(r io.Reader, nativeLibrarySHA256 string) (Descriptor, error) {
 		return d, fmt.Errorf("graph metadata exceeds size limit")
 	}
 	if err := strictJSON(data, &d); err != nil {
+		return d, err
+	}
+	if err := rejectLegacyCacheJSON(data, d.Version); err != nil {
 		return d, err
 	}
 	return d, d.Validate(nativeLibrarySHA256)
@@ -151,8 +158,15 @@ func tensorSize(shape []int, dtype string) (int64, error) {
 	return size, nil
 }
 
+func (d Descriptor) weightSize(shape []int, dtype string) (int64, error) {
+	if d.Version == CacheVersion && shape != nil && len(shape) == 0 && dtype == "F32" {
+		return 4, nil
+	}
+	return tensorSize(shape, dtype)
+}
+
 func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
-	if d.Version != Version && d.Version != LegacyVersion {
+	if d.Version != Version && d.Version != LegacyVersion && d.Version != CacheVersion {
 		return fmt.Errorf("unsupported graph version %d", d.Version)
 	}
 	if d.Version == LegacyVersion && d.Preparation != nil {
@@ -177,7 +191,7 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 		if !validName(w.Name) || !validName(w.Tensor) || weights[w.Name].Name != "" {
 			return fmt.Errorf("invalid/duplicate weight name %q", w.Name)
 		}
-		if _, err := tensorSize(w.Shape, w.DType); err != nil {
+		if _, err := d.weightSize(w.Shape, w.DType); err != nil {
 			return fmt.Errorf("weight %s: %w", w.Name, err)
 		}
 		if w.DType != "BF16" && w.DType != "F32" && w.DType != "U32" && w.DType != "U8" {
@@ -227,6 +241,9 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 			return fmt.Errorf("invalid history axis %s", s.Name)
 		}
 		states[s.Name] = s
+	}
+	if err := d.validateCaches(states); err != nil {
+		return err
 	}
 	members := map[string]bool{"graph.json": true}
 	file := func(f File) error {
@@ -289,7 +306,23 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 		}
 	}
 	h := d.Head
-	if h.QueryLength != 1 || h.Shapeless || h.Selector != nil || len(h.Inputs) != 2 || !samePorts(h.Outputs, []Port{{Role: "logits", Name: "logits"}}) {
+	if h.QueryLength != 1 || h.Shapeless || h.Selector != nil || !samePorts(h.Outputs, []Port{{Role: "logits", Name: "logits"}}) {
+		return fmt.Errorf("unsupported head contract")
+	}
+	if d.Version == CacheVersion {
+		seen := map[Port]bool{}
+		for _, p := range h.Inputs {
+			if seen[p] || (p != (Port{Role: "hidden", Name: "hidden"}) && (p.Role != "weight" || weights[p.Name].Name == "")) {
+				return fmt.Errorf("invalid head ports")
+			}
+			seen[p] = true
+		}
+		if !seen[Port{Role: "hidden", Name: "hidden"}] || len(seen) < 2 {
+			return fmt.Errorf("invalid head ports: require hidden and source weights")
+		}
+		return d.validateCoverage()
+	}
+	if len(h.Inputs) != 2 {
 		return fmt.Errorf("unsupported head contract")
 	}
 	var headWeight Weight
@@ -305,6 +338,9 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 }
 
 func (d Descriptor) validateCoverage() error {
+	if d.Version == CacheVersion {
+		return d.validateCacheCoverage()
+	}
 	groups := map[int][][2]int{}
 	for _, p := range d.Forward {
 		interval := [2]int{p.QueryLength, d.ContextLength}
@@ -335,6 +371,9 @@ func (d Descriptor) validateCoverage() error {
 // SelectForward uses the post-update active extent, never backing capacity.
 // Call on a validated descriptor; query lengths remain exact.
 func (d Descriptor) SelectForward(queryLength, position int) (Profile, error) {
+	if d.Version == CacheVersion {
+		return Profile{}, fmt.Errorf("version 3 requires planned history extents")
+	}
 	if queryLength < 1 || position < 0 || queryLength > d.ContextLength || position > d.ContextLength-queryLength {
 		return Profile{}, fmt.Errorf("invalid forward geometry")
 	}

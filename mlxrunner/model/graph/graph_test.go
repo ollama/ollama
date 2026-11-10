@@ -16,6 +16,62 @@ import (
 	contract "github.com/ollama/ollama/model/graph"
 )
 
+func TestCacheBindingsRequireRuntime(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	layer, err := manifest.NewLayer(bytes.NewReader([]byte(`{"version":3}`)), manifest.MediaTypeImageJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer.Name = "graph.json"
+	root := &model.Root{Manifest: &manifest.Manifest{Layers: []manifest.Layer{layer}}}
+	if _, err := New(root); err == nil || !strings.Contains(err.Error(), "cache bindings are not enabled") {
+		t.Fatalf("expected runtime capability rejection before reading members, got %v", err)
+	}
+}
+
+func TestCacheBindingsValidPackageRequiresRuntime(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	axis := 2
+	d := contract.Descriptor{
+		Version: contract.CacheVersion, ArchiveLayout: contract.ArchiveLayout,
+		NativeLibrarySHA256: digest, ContextLength: 8, HiddenSize: 4, VocabSize: 8,
+		Weights: []contract.Weight{{Name: "w", Tensor: "w", Shape: []int{8, 4}, DType: "BF16"}},
+		Caches:  []contract.Cache{{Name: "attention", Kind: "kv", Key: "k", Value: "v"}},
+		Forward: []contract.Profile{{
+			File: "forward.mlxfn", SHA256: digest, QueryLength: 1, Shapeless: true,
+			Inputs:  []contract.Port{{Role: "tokens", Name: "tokens"}, {Role: "positions", Name: "positions"}, {Role: "weight", Name: "w"}},
+			Outputs: []contract.Port{{Role: "hidden", Name: "hidden"}},
+		}},
+		Head: contract.Profile{
+			File: "head.mlxfn", SHA256: digest, QueryLength: 1,
+			Inputs:  []contract.Port{{Role: "hidden", Name: "hidden"}, {Role: "weight", Name: "w"}},
+			Outputs: []contract.Port{{Role: "logits", Name: "logits"}},
+		},
+	}
+	for _, name := range []string{"k", "v"} {
+		d.States = append(d.States, contract.State{Tensor: contract.Tensor{Name: name, Shape: []int{1, 1, 8, 2}, DType: "BF16"}, HistoryAxis: &axis, Init: "zero"})
+		d.Forward[0].Inputs = append(d.Forward[0].Inputs, contract.Port{Role: "state", Name: name}, contract.Port{Role: "history_write", Name: name}, contract.Port{Role: "history_positions", Name: name})
+		d.Forward[0].Outputs = append(d.Forward[0].Outputs, contract.Port{Role: "state", Name: name})
+	}
+	for _, name := range []string{"config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors.index.json"} {
+		d.Assets = append(d.Assets, contract.File{File: name, SHA256: digest})
+	}
+	data, err := contract.Encode(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer, err := manifest.NewLayer(bytes.NewReader(data), manifest.MediaTypeImageJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer.Name = "graph.json"
+	root := &model.Root{Manifest: &manifest.Manifest{Layers: []manifest.Layer{layer}}}
+	if _, err := New(root); err == nil || !strings.Contains(err.Error(), "cache bindings are not enabled") {
+		t.Fatalf("expected runtime capability rejection for valid V3 metadata, got %v", err)
+	}
+}
+
 func TestTokenizerUsesBoundGraphAssets(t *testing.T) {
 	for _, tc := range []struct {
 		name, mediaType string

@@ -46,10 +46,14 @@ func New(root *model.Root) (_ model.Model, err error) {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
 	var header struct {
+		Version             int    `json:"version"`
 		NativeLibrarySHA256 string `json:"native_library_sha256"`
 	}
 	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
+	}
+	if header.Version > contract.Version {
+		return nil, fmt.Errorf("graph version %d: cache bindings are not enabled", header.Version)
 	}
 	d, err := contract.Read(bytes.NewReader(data), header.NativeLibrarySHA256)
 	if err != nil {

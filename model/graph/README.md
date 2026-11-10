@@ -1,38 +1,90 @@
-# Experimental serialized graphs (v2, with v1 read support)
+# Experimental serialized graphs
 
 Pure-Go admission; no MLX or author imports. The runner supplies the SHA-256
 of its actual native library, resolves external weight files, and owns arrays.
 This is an exact-binary experimental contract, not a compatibility policy.
 
+The metadata reader accepts versions 1, 2, and 3. The current exporter default
+and runner capability remain version 2. Version 3 cache declarations and layout
+planning are a metadata checkpoint; the runner rejects them before loading assets
+or importing native programs until the engine-cache bridge is connected.
+
 `graph.json` declares `version`, `archive_layout`, `native_library_sha256`,
 `context_length`, `hidden_size`, `vocab_size`, `weights`, `states`, `forward`,
-`head`, and `assets`, with optional v2 `preparation`. Version 1 remains readable
-but rejects preparation; version 2 may omit it without changing ordinary bindings.
+`head`, and `assets`, with optional v2/v3 `preparation` and v3 `caches`. Version 1
+rejects preparation; versions 2 and 3 may omit it. Versions 1 and 2 reject cache
+declarations and state `init`/`cursor` fields, including explicitly empty fields.
 Weight `name` is a logical slot; `tensor` is the original
 physical safetensors key. Both carry the same physical `shape` and `dtype`.
 Weights admit BF16/F32 and packed U32/U8 storage without conversion or renaming.
-States retain BF16/F16/F32/I32 only. All shapes require rank 1–8; scalar, missing,
-and null shapes remain unsupported. The selected Qwen3.6 NVFP4 weights have no
-scalar global scales. Packed physical weights do not change the BF16 head contract.
-State `history_axis` is optional; absent means opaque zero-initialized state,
-present means linear history with backing capacity on that axis. No rotation.
+States retain BF16/F16/F32/I32 only. State and preparation-output shapes require
+rank 1–8. Version 3 additionally admits source weights with dtype F32 and an
+explicit scalar shape `[]`; physical header admission requires exactly four bytes.
+Missing/null shapes and scalar weights of other dtypes remain invalid. Versions
+1 and 2 still reject all scalar weights.
+
+In versions 1 and 2, absent `history_axis` means opaque zero-initialized state;
+present means linear history with backing capacity on that axis. Those versions
+retain the existing generic state-holder path, without rotating cache support.
 
 Profiles have portable `file`, `sha256`, exact `query_length`, `shapeless`,
 optional `selector` (`state`, inclusive `min_extent`/`max_extent`), and ordered
 `inputs`/`outputs`. Ports are `{role,name}`. Weight/state/history ports reference
 slots by name; tokens/positions/hidden/logits use those literal names. Forward
 returns normalized BF16 `[T,H]` hidden plus every updated state. Head projects
-BF16 `[1,H]` to `[1,V]`; both versions admit only this single-row head.
+BF16 `[1,H]` to `[1,V]`; all versions retain a single-row head. Versions 1 and 2
+require one BF16 projection weight. Version 3 allows a unique, nonempty subset
+of declared source-weight operands, including packed weights, scales, and a scalar
+global scale. It still rejects state/prepared head inputs and extra outputs.
 
 Canonical forward input order: `tokens` I32 `[1,T]`, `positions` I32 `[T]`,
 all source `weight` ports, optional `prepared` ports, then `state`,
-`history_write` I32 `[1]`, `history_positions` I32 `[position+T]`.
-Every linear-history state has both history operands. The state input/output
+`history_write` I32 `[1]`, `history_positions` I32 `[active_extent]`.
+Every attention-history state has both history operands. For versions 1 and 2,
+the state input/output
 active axis is `position+T`, not backing capacity. History write is `position`;
 history positions enumerate `[0,position+T)`. Output state ports bind by name.
 Opaque state shapes never change. The caller merges returned active histories
 into its full backing and retains exact full-state snapshots only at reached
 boundaries. Shapeless export permits history changes, NOT query-length changes.
+
+## Version 3 cache attachments
+
+Each `caches` entry declares a unique `name`, `kind`, and component state names:
+
+- `kv`: `key` and `value`.
+- `rotating_kv`: `key`, `value`, and a positive `window` within context capacity.
+- `recurrent`: `conv` and `recurrent`.
+
+These are logical owner declarations, not Go type names or model architectures.
+Each component has one owner. Shared graph consumers reuse the same state ports;
+they do not declare another writer. Every state must resolve to a component or
+derived cursor. A zero-state graph may declare no owners.
+
+Component states require `init: "zero"`. Attention K/V use batch size one and
+history axis 2, matching batch/head/history dimensions and dtype; their final
+dimensions may differ. Convolution state has rank 3; the recurrent accumulator
+has rank 4 and dtype F32. Recurrent components have no history axis or cursor.
+
+Each rotating K/V state references a `cursor` state with dtype I32, shape
+`[context_length+2]`, and `init: "history_cursor"`. The pair may reference one
+shared cursor or separate cursor ports; different owners cannot share cursors.
+The representation is `[index, dimension, absolute_position_per_slot...]`, with
+unused positions initialized to -1. The future bridge derives these controls
+from the actual engine owner, including after restore. Existing graph cursor
+outputs are pass-throughs, not a second authoritative layout.
+
+`HistoryLayout.Plan` describes physical source slots, absolute positions, the
+local query write index, and the next layout without advancing a cache. A source
+slot of -1 reserves a query/padding row. Full-KV growth and rotating decode/chunk
+layouts follow the engine storage rules; a rotating chunk may temporarily exceed
+the window. The planner allocates no native arrays and performs no inference.
+
+`SelectForwardExtents` requires the planned extent of every attention history,
+checks paired extents, and selects an exact query profile. Selector coverage is
+bounded by the referenced cache's reachable extents, not always context capacity.
+The caller must also check that owner offsets match the request position.
+`SelectForward(query, position)` remains the legacy selector and rejects version 3.
 
 ## Preparation
 
@@ -40,12 +92,12 @@ boundaries. Shapeless export permits history changes, NOT query-length changes.
 fixed-shape graph, not a query profile: no query length, selector, or shapeless
 flag. Inputs must be every source weight in descriptor order, role `weight`.
 Outputs are 1–8192 `{name,shape,dtype}` tensors with unique valid names that do
-not collide with logical source weights. They use the same bounded rank-1–8
-shapes and BF16/F32/U32/U8 dtypes as weights; scalars remain unsupported.
+not collide with logical source weights. They require bounded rank-1–8
+shapes and BF16/F32/U32/U8 dtypes; scalar preparation outputs remain unsupported.
 
 Every forward profile must bind each output by name with role `prepared`.
-Forward and head output contracts are unchanged; the head still binds its
-original source weight, not a preparation output. Preparation does not replace
+Forward and head output contracts are unchanged; the head still binds original
+source weights, not preparation outputs. Preparation does not replace
 the physical source-weight bindings or store its results in mutable state.
 
 The runtime contract is to execute preparation once at model load, validate and

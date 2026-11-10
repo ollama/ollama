@@ -31,7 +31,7 @@ func fixture(t *testing.T) Descriptor {
 
 func TestRejectInvalidDescriptor(t *testing.T) {
 	cases := []struct{ name, old, replacement, want string }{
-		{"version", `"version":1`, `"version":3`, "version"},
+		{"version", `"version":1`, `"version":99`, "version"},
 		{"layout", `mlxfn-64le-query-replay-v1`, `unknown`, "archive"},
 		{"native", `"native_library_sha256":"` + testHash + `"`, `"native_library_sha256":"` + strings.Repeat("b", 64) + `"`, "native library"},
 		{"unknown", `"version":1`, `"version":1,"rotation":true`, "unknown field"},
