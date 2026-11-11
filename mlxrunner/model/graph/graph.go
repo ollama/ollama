@@ -28,6 +28,7 @@ type Model struct {
 	Weights []*mlx.Array
 
 	descriptor  contract.Descriptor
+	bindings    *cache.GraphBindings
 	functions   map[string]*mlx.Function
 	parameters  map[string]*mlx.Array
 	prepared    map[string]*mlx.Array
@@ -52,12 +53,19 @@ func New(root *model.Root) (_ model.Model, err error) {
 	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
-	if header.Version > contract.Version {
-		return nil, fmt.Errorf("graph version %d: cache bindings are not enabled", header.Version)
+	if header.Version > contract.CacheVersion {
+		return nil, fmt.Errorf("unsupported graph version %d", header.Version)
 	}
 	d, err := contract.Read(bytes.NewReader(data), header.NativeLibrarySHA256)
 	if err != nil {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
+	}
+	var bindings *cache.GraphBindings
+	if d.Version == contract.CacheVersion {
+		bindings, err = cache.NewGraphBindings(d)
+		if err != nil {
+			return nil, fmt.Errorf("graph cache bindings: %w", err)
+		}
 	}
 	assets := make(map[string][]byte, len(d.Assets))
 	for _, asset := range d.Assets {
@@ -130,7 +138,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 	if fmt.Sprintf("%x", h.Sum(nil)) != d.NativeLibrarySHA256 {
 		return nil, fmt.Errorf("graph requires a different native library build")
 	}
-	m := &Model{descriptor: d, functions: make(map[string]*mlx.Function), parameters: make(map[string]*mlx.Array), tok: tok}
+	m := &Model{descriptor: d, bindings: bindings, functions: make(map[string]*mlx.Function), parameters: make(map[string]*mlx.Array), tok: tok}
 	defer func() {
 		if err != nil {
 			m.Close()
@@ -264,6 +272,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 }
 
 func (m *Model) NewCaches() []cache.Cache {
+	if m.bindings != nil {
+		return m.bindings.NewCaches()
+	}
 	return []cache.Cache{cache.NewGraphCache(func() []*mlx.Array {
 		state := make([]*mlx.Array, len(m.descriptor.States))
 		for i, s := range m.descriptor.States {
@@ -275,9 +286,19 @@ func (m *Model) NewCaches() []cache.Cache {
 }
 
 func (m *Model) PrefillChunkSize(position, limit int, caches []cache.Cache) int {
-	c := caches[0].(*cache.GraphCache)
-	if next, ok := c.NextSnapshotOffset(); ok {
-		limit = min(limit, next-position)
+	if m.bindings != nil {
+		next, ok, err := m.bindings.NextSnapshotOffset(caches)
+		if err != nil {
+			panic(err)
+		}
+		if ok {
+			limit = min(limit, next-position)
+		}
+	} else {
+		c := caches[0].(*cache.GraphCache)
+		if next, ok := c.NextSnapshotOffset(); ok {
+			limit = min(limit, next-position)
+		}
 	}
 	limit = min(limit, m.descriptor.ContextLength-position)
 	best := 0
@@ -293,20 +314,40 @@ func (m *Model) PrefillChunkSize(position, limit int, caches []cache.Cache) int 
 }
 
 func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.Array) {
-	if len(caches) != 1 || len(b.SeqOffsets) != 1 || b.InputIDs == nil || b.InputIDs.NumDims() != 2 || b.InputIDs.Dim(0) != 1 || b.InputIDs.DType() != mlx.DTypeInt32 || b.Layout != nil || len(b.Media) != 0 {
+	if len(b.SeqOffsets) != 1 || b.InputIDs == nil || b.InputIDs.NumDims() != 2 || b.InputIDs.Dim(0) != 1 || b.InputIDs.DType() != mlx.DTypeInt32 || b.Layout != nil || len(b.Media) != 0 {
 		panic("graph supports single-sequence text batches only")
 	}
-	c := caches[0].(*cache.GraphCache)
 	position, length := int(b.SeqOffsets[0]), b.InputIDs.Dim(1)
-	if position != c.Offset() {
-		panic("graph cache position differs from batch")
-	}
-	p, err := m.descriptor.SelectForward(length, position)
-	if err != nil {
-		panic(err)
-	}
 	out := mlx.ScopedArrays(func() []*mlx.Array {
-		state := c.State()
+		var legacy *cache.GraphCache
+		var bound *cache.GraphCall
+		var state []*mlx.Array
+		var p contract.Profile
+		var err error
+		if m.bindings != nil {
+			bound, err = m.bindings.Prepare(b, caches)
+			if err != nil {
+				panic(err)
+			}
+			defer bound.Close()
+			p, err = m.descriptor.SelectForwardExtents(length, bound.Extents)
+			state = bound.States
+		} else {
+			if len(caches) != 1 {
+				panic("graph supports one legacy cache only")
+			}
+			legacy = caches[0].(*cache.GraphCache)
+			if position != legacy.Offset() {
+				panic("graph cache position differs from batch")
+			}
+			p, err = m.descriptor.SelectForward(length, position)
+		}
+		if err != nil {
+			panic(err)
+		}
+		if legacy != nil {
+			state = legacy.State()
+		}
 		values := make(map[contract.Port]*mlx.Array)
 		values[contract.Port{Role: "tokens", Name: "tokens"}] = b.InputIDs
 		positions := make([]int32, length)
@@ -322,7 +363,12 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 		}
 		for i, s := range m.descriptor.States {
 			a := state[i]
-			if s.HistoryAxis != nil {
+			if bound != nil {
+				if s.HistoryAxis != nil {
+					values[contract.Port{Role: "history_positions", Name: s.Name}] = bound.Positions[s.Name]
+					values[contract.Port{Role: "history_write", Name: s.Name}] = bound.Writes[s.Name]
+				}
+			} else if s.HistoryAxis != nil {
 				starts, stops := make([]int32, a.NumDims()), make([]int32, a.NumDims())
 				for j, size := range a.Dims() {
 					stops[j] = int32(size)
@@ -363,6 +409,10 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 		next := make([]*mlx.Array, len(state))
 		for i, s := range m.descriptor.States {
 			a := outputs[contract.Port{Role: "state", Name: s.Name}]
+			if bound != nil {
+				next[i] = a
+				continue
+			}
 			shape := slices.Clone(s.Shape)
 			if s.HistoryAxis != nil {
 				shape[*s.HistoryAxis] = position + length
@@ -381,7 +431,13 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 			}
 			next[i] = a
 		}
-		c.Update(next, position+length)
+		if bound != nil {
+			if err := bound.Publish(next); err != nil {
+				panic(err)
+			}
+		} else {
+			legacy.Update(next, position+length)
+		}
 		return []*mlx.Array{hidden.ExpandDims(0)}
 	})
 	return out[0], out[0]

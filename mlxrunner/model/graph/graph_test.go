@@ -3,6 +3,7 @@ package graph
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,24 +13,26 @@ import (
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
+	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	contract "github.com/ollama/ollama/model/graph"
 )
 
-func TestCacheBindingsRequireRuntime(t *testing.T) {
+func TestGraphRejectsFutureVersionBeforeMembers(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
-	layer, err := manifest.NewLayer(bytes.NewReader([]byte(`{"version":3}`)), manifest.MediaTypeImageJSON)
+	layer, err := manifest.NewLayer(bytes.NewReader([]byte(`{"version":4}`)), manifest.MediaTypeImageJSON)
 	if err != nil {
 		t.Fatal(err)
 	}
 	layer.Name = "graph.json"
 	root := &model.Root{Manifest: &manifest.Manifest{Layers: []manifest.Layer{layer}}}
-	if _, err := New(root); err == nil || !strings.Contains(err.Error(), "cache bindings are not enabled") {
+	if _, err := New(root); err == nil || !strings.Contains(err.Error(), "unsupported graph version 4") {
 		t.Fatalf("expected runtime capability rejection before reading members, got %v", err)
 	}
 }
 
-func TestCacheBindingsValidPackageRequiresRuntime(t *testing.T) {
+func TestCacheBindingsValidateBeforeMembers(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	axis := 2
@@ -57,18 +60,80 @@ func TestCacheBindingsValidPackageRequiresRuntime(t *testing.T) {
 	for _, name := range []string{"config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors.index.json"} {
 		d.Assets = append(d.Assets, contract.File{File: name, SHA256: digest})
 	}
-	data, err := contract.Encode(d)
-	if err != nil {
+	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
 		t.Fatal(err)
 	}
-	layer, err := manifest.NewLayer(bytes.NewReader(data), manifest.MediaTypeImageJSON)
-	if err != nil {
+	for _, invalid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invalid=%t", invalid), func(t *testing.T) {
+			want := "missing graph member graph-source-config.json"
+			if invalid {
+				d.Caches[0].Value = d.Caches[0].Key
+				want = "duplicate component ownership"
+			}
+			data, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			layer, err := manifest.NewLayer(bytes.NewReader(data), manifest.MediaTypeImageJSON)
+			if err != nil {
+				t.Fatal(err)
+			}
+			layer.Name = "graph.json"
+			root := &model.Root{Manifest: &manifest.Manifest{Layers: []manifest.Layer{layer}}}
+			if _, err := New(root); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected %q, got %v", want, err)
+			}
+		})
+	}
+}
+
+func TestLegacyGraphCacheVersions(t *testing.T) {
+	if err := mlx.CheckInit(); err != nil {
 		t.Fatal(err)
 	}
-	layer.Name = "graph.json"
-	root := &model.Root{Manifest: &manifest.Manifest{Layers: []manifest.Layer{layer}}}
-	if _, err := New(root); err == nil || !strings.Contains(err.Error(), "cache bindings are not enabled") {
-		t.Fatalf("expected runtime capability rejection for valid V3 metadata, got %v", err)
+	for _, version := range []int{contract.LegacyVersion, contract.Version} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			dir := t.TempDir()
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				mlx.Scoped(func() {
+					root, d := tokenizerFixture(t, dir)
+					d.Version = version
+					data, err := contract.Encode(d)
+					if err != nil {
+						t.Fatal(err)
+					}
+					addFixtureLayer(t, root, "graph.json", data, manifest.MediaTypeImageJSON)
+					loaded, err := New(root)
+					if err != nil {
+						t.Fatal(err)
+					}
+					m := loaded.(*Model)
+					defer m.Close()
+					if err := m.LoadWeights(map[string]*mlx.Array{"w": mlx.FromValues([]float32{1, 2, 3, 4, 5, 6}, 3, 2).AsType(mlx.DTypeBFloat16)}); err != nil {
+						t.Fatal(err)
+					}
+					owners := m.NewCaches()
+					if len(owners) != 1 {
+						t.Fatal("legacy owner count changed")
+					}
+					c, ok := owners[0].(*cache.GraphCache)
+					if !ok {
+						t.Fatalf("legacy cache type changed to %T", owners[0])
+					}
+					defer c.Free()
+					for position := range 2 {
+						if q := m.PrefillChunkSize(position, 4-position, owners); q != 1 {
+							t.Fatal("legacy chunk selection changed")
+						}
+						hidden, _ := m.Forward(&batch.Batch{InputIDs: mlx.FromValues([]int32{0}, 1, 1), SeqOffsets: []int32{int32(position)}}, owners)
+						if got := mlx.Contiguous(hidden.AsType(mlx.DTypeFloat32), false).Floats(); len(got) != 2 || got[0] != 1 || got[1] != 2 || c.Offset() != position+1 {
+							t.Fatal("legacy forward values or offset changed")
+						}
+					}
+				})
+			})
+		})
 	}
 }
 

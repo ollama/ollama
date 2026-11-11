@@ -4,10 +4,11 @@ Pure-Go admission; no MLX or author imports. The runner supplies the SHA-256
 of its actual native library, resolves external weight files, and owns arrays.
 This is an exact-binary experimental contract, not a compatibility policy.
 
-The metadata reader accepts versions 1, 2, and 3. The current exporter default
-and runner capability remain version 2. Version 3 cache declarations and layout
-planning are a metadata checkpoint; the runner rejects them before loading assets
-or importing native programs until the engine-cache bridge is connected.
+The metadata reader and runner support versions 1, 2, and 3. The exporter default
+remains version 2. Version 3 uses declared engine cache owners; versions 1 and 2
+retain their generic state-holder path. The V3 loader/forward path is exercised
+with tiny synthetic packages. Fresh model exports and normal create/run acceptance
+remain separate gates; existing model tags are unchanged.
 
 `graph.json` declares `version`, `archive_layout`, `native_library_sha256`,
 `context_length`, `hidden_size`, `vocab_size`, `weights`, `states`, `forward`,
@@ -70,7 +71,7 @@ Each rotating K/V state references a `cursor` state with dtype I32, shape
 `[context_length+2]`, and `init: "history_cursor"`. The pair may reference one
 shared cursor or separate cursor ports; different owners cannot share cursors.
 The representation is `[index, dimension, absolute_position_per_slot...]`, with
-unused positions initialized to -1. The future bridge derives these controls
+unused positions initialized to -1. The bridge derives these controls
 from the actual engine owner, including after restore. Existing graph cursor
 outputs are pass-throughs, not a second authoritative layout.
 
@@ -85,6 +86,15 @@ checks paired extents, and selects an exact query profile. Selector coverage is
 bounded by the referenced cache's reachable extents, not always context capacity.
 The caller must also check that owner offsets match the request position.
 `SelectForward(query, position)` remains the legacy selector and rejects version 3.
+
+The graph model builds an immutable `GraphBindings` description at load and creates
+real `KVCache`, `RotatingKVCache`, and `RecurrentCache` instances in `NewCaches`.
+Each forward prepares operands from the supplied cache set, selects the profile
+using those extents, and executes the imported program. Hidden-output validation
+and complete state-output validation precede publication. Attention owners receive
+only new query rows; recurrent owners receive endpoint state. Temporary graph views
+close after publication, while the engine keeps its normal cache/snapshot ownership.
+Prefill clips exact query profiles at the earliest pending snapshot boundary.
 
 ## Preparation
 
