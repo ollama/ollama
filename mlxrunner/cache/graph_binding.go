@@ -23,8 +23,8 @@ type graphOwner struct {
 }
 
 func NewGraphBindings(d contract.Descriptor) (*GraphBindings, error) {
-	if d.Version != contract.CacheVersion {
-		return nil, fmt.Errorf("cache bindings require version 3")
+	if d.Version != contract.CacheVersion && d.Version != contract.ModelContextVersion {
+		return nil, fmt.Errorf("cache bindings require version 3 or 4")
 	}
 	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
 		return nil, err

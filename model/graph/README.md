@@ -4,23 +4,24 @@ Pure-Go admission; no MLX or author imports. The runner supplies the SHA-256
 of its actual native library, resolves external weight files, and owns arrays.
 This is an exact-binary experimental contract, not a compatibility policy.
 
-The metadata reader and runner support versions 1, 2, and 3. The Go exporter now
-emits version 3 with declared engine cache owners. Versions 1 and 2 retain their
-generic state-holder path. Tiny synthetic packages exercise the V3 loader and runner.
-Fresh Qwen and Gemma V3 packages pass normal create/run, bounded real-checkpoint
-comparisons, and prefix/lifecycle checks in a separate store. Existing user-facing
+The metadata reader and runner support versions 1–4. The Go exporter now emits
+version 4 with model-derived context and cursor-free engine cache bindings.
+Versions 1 and 2 retain their generic state-holder path; version 3 retains its
+original capacity and cursor contract. Fresh Qwen and Gemma V4 packages pass
+normal create/run, bounded 4K checkpoint comparisons, and prefix/lifecycle checks
+in a separate store. Existing user-facing
 model tags are unchanged. See `docs/mlx-graph-prototype.md` for the exact scope and limits.
 
 `graph.json` declares `version`, `archive_layout`, `native_library_sha256`,
 `context_length`, `hidden_size`, `vocab_size`, `weights`, `states`, `forward`,
-`head`, and `assets`, with optional v2/v3 `preparation` and v3 `caches`. Version 1
-rejects preparation; versions 2 and 3 may omit it. Versions 1 and 2 reject cache
+`head`, and `assets`, with optional v2–v4 `preparation` and v3/v4 `caches`. Version 1
+rejects preparation; versions 2–4 may omit it. Versions 1 and 2 reject cache
 declarations and state `init`/`cursor` fields, including explicitly empty fields.
 Weight `name` is a logical slot; `tensor` is the original
 physical safetensors key. Both carry the same physical `shape` and `dtype`.
 Weights admit BF16/F32 and packed U32/U8 storage without conversion or renaming.
 States retain BF16/F16/F32/I32 only. State and preparation-output shapes require
-rank 1–8. Version 3 additionally admits source weights with dtype F32 and an
+rank 1–8. Versions 3 and 4 additionally admit source weights with dtype F32 and an
 explicit scalar shape `[]`; physical header admission requires exactly four bytes.
 Missing/null shapes and scalar weights of other dtypes remain invalid. Versions
 1 and 2 still reject all scalar weights.
@@ -35,7 +36,7 @@ optional `selector` (`state`, inclusive `min_extent`/`max_extent`), and ordered
 slots by name; tokens/positions/hidden/logits use those literal names. Forward
 returns normalized BF16 `[T,H]` hidden plus every updated state. Head projects
 BF16 `[1,H]` to `[1,V]`; all versions retain a single-row head. Versions 1 and 2
-require one BF16 projection weight. Version 3 allows a unique, nonempty subset
+require one BF16 projection weight. Versions 3 and 4 allow a unique, nonempty subset
 of declared source-weight operands, including packed weights, scales, and a scalar
 global scale. It still rejects state/prepared head inputs and extra outputs.
 
@@ -50,7 +51,7 @@ Opaque state shapes never change. The caller merges returned active histories
 into its full backing and retains exact full-state snapshots only at reached
 boundaries. Shapeless export permits history changes, NOT query-length changes.
 
-## Version 3 cache attachments
+## Versions 3 and 4 cache attachments
 
 Each `caches` entry declares a unique `name`, `kind`, and component state names:
 
@@ -60,21 +61,37 @@ Each `caches` entry declares a unique `name`, `kind`, and component state names:
 
 These are logical owner declarations, not Go type names or model architectures.
 Each component has one owner. Shared graph consumers reuse the same state ports;
-they do not declare another writer. Every state must resolve to a component or
-derived cursor. A zero-state graph may declare no owners.
+they do not declare another writer. Every V3 state must resolve to a component or
+derived cursor; every V4 state must be an owned component. A zero-state graph may
+declare no owners.
 
 Component states require `init: "zero"`. Attention K/V use batch size one and
 history axis 2, matching batch/head/history dimensions and dtype; their final
 dimensions may differ. Convolution state has rank 3; the recurrent accumulator
 has rank 4 and dtype F32. Recurrent components have no history axis or cursor.
 
-Each rotating K/V state references a `cursor` state with dtype I32, shape
+In V3, each rotating K/V state references a `cursor` state with dtype I32, shape
 `[context_length+2]`, and `init: "history_cursor"`. The pair may reference one
 shared cursor or separate cursor ports; different owners cannot share cursors.
 The representation is `[index, dimension, absolute_position_per_slot...]`, with
 unused positions initialized to -1. The bridge derives these controls
 from the actual engine owner, including after restore. Existing graph cursor
 outputs are pass-throughs, not a second authoritative layout.
+
+V4 removes these pass-through cursors entirely: no cursor references, cursor
+states, or extra state ports are allowed. `context_length` is the normalized
+model maximum, not an export-time capacity. The ordinary exporter has no
+`--capacity` flag. History dimensions in metadata are bounds; active trace and
+runtime operands may be much shorter. Full KV owners grow on demand, rotating
+owners keep their existing window/query storage, and neither allocates a cursor
+vector or full KV buffer at the declared model maximum. This does not claim
+that all other runner allocations are independent of model context.
+
+Trace examples use the engine history planner below. Existing standalone/MTP
+author constructors keep their prior behavior through a separate binding mode.
+V1–V3 artifacts are not widened or relabeled; V4 needs a fresh export once, not
+a new export for each serving-context setting. Configured maxima are not evidence
+of numerical execution at those lengths.
 
 `HistoryLayout.Plan` describes physical source slots, absolute positions, the
 local query write index, and the next layout without advancing a cache. A source
@@ -86,7 +103,7 @@ the window. The planner allocates no native arrays and performs no inference.
 checks paired extents, and selects an exact query profile. Selector coverage is
 bounded by the referenced cache's reachable extents, not always context capacity.
 The caller must also check that owner offsets match the request position.
-`SelectForward(query, position)` remains the legacy selector and rejects version 3.
+`SelectForward(query, position)` remains the legacy selector and rejects versions 3 and 4.
 
 The graph model builds an immutable `GraphBindings` description at load and creates
 real `KVCache`, `RotatingKVCache`, and `RecurrentCache` instances in `NewCaches`.

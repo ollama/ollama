@@ -207,6 +207,15 @@ func TestAdmitRejectsBeforeImport(t *testing.T) {
 }
 
 func TestScalarWeightAdmissionV3(t *testing.T) {
+	testScalarWeightAdmission(t, cacheFixture)
+}
+
+func TestScalarWeightAdmissionV4(t *testing.T) {
+	testScalarWeightAdmission(t, modelContextFixture)
+}
+
+func testScalarWeightAdmission(t *testing.T, fixture func(*testing.T) Descriptor) {
+	t.Helper()
 	for _, tc := range []struct{ name, header, want string }{
 		{"valid", `{"dtype":"F32","shape":[],"data_offsets":[0,4]}`, ""},
 		{"missing", `{"dtype":"F32","data_offsets":[0,4]}`, "physical tensor mismatch"},
@@ -220,7 +229,7 @@ func TestScalarWeightAdmissionV3(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, base := writeFixture(t)
-			d := cacheFixture(t)
+			d := fixture(t)
 			d.Assets, d.Head.SHA256, d.Forward[0].SHA256 = base.Assets, base.Head.SHA256, base.Forward[0].SHA256
 			d.Weights = append(d.Weights, Weight{Name: "global", Tensor: "model.global_scale", DType: "F32", Shape: []int{}})
 			setStatePorts(&d)
@@ -259,6 +268,66 @@ func TestScalarWeightAdmissionV3(t *testing.T) {
 			}
 			if filepath.Base(a.WeightPaths["global"]) != "scalar.safetensors" {
 				t.Fatal("missing scalar binding")
+			}
+		})
+	}
+}
+
+func TestModelContextAdmissionRejectsBeforeAssetsV4(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	for _, tc := range []struct {
+		name, want string
+		change     func(*Descriptor)
+	}{
+		{"zero maximum", "model dimensions", func(d *Descriptor) { d.ContextLength = 0 }},
+		{"negative maximum", "model dimensions", func(d *Descriptor) { d.ContextLength = -1 }},
+		{"oversize maximum", "model dimensions", func(d *Descriptor) { d.ContextLength = 1<<20 + 1 }},
+		{"overflow maximum", "model dimensions", func(d *Descriptor) { d.ContextLength = maxInt }},
+		{"unknown version", "unsupported graph version", func(d *Descriptor) { d.Version = 5 }},
+		{"no owners", "unbound state", func(d *Descriptor) { d.Caches = nil }},
+		{"duplicate writer", "component ownership", func(d *Descriptor) {
+			c := d.Caches[0]
+			c.Name = "second"
+			d.Caches = append(d.Caches, c)
+		}},
+		{"duplicate component", "component ownership", func(d *Descriptor) { d.Caches[0].Value = d.Caches[0].Key }},
+		{"orphan recurrence", "unbound state", func(d *Descriptor) { d.Caches = append(d.Caches[:1], d.Caches[2:]...) }},
+		{"unknown component", "unknown component", func(d *Descriptor) { d.Caches[0].Key = "missing" }},
+		{"missing init", "component init", func(d *Descriptor) { d.States[0].Init = "" }},
+		{"cursor init", "component init", func(d *Descriptor) { d.States[4].Init = "history_cursor" }},
+		{"cursor reference", "version 4 forbids cursor", func(d *Descriptor) { d.States[4].Cursor = "cursor" }},
+		{"cursor state", "unbound state", func(d *Descriptor) {
+			d.States = append(d.States, State{Tensor: Tensor{Name: "cursor", DType: "I32", Shape: []int{d.ContextLength + 2}}, Init: "history_cursor"})
+			setStatePorts(d)
+		}},
+		{"cursor input", "forward ports", func(d *Descriptor) {
+			d.Forward[0].Inputs = append(d.Forward[0].Inputs, Port{Role: "state", Name: "cursor"})
+		}},
+		{"cursor output", "forward ports", func(d *Descriptor) {
+			d.Forward[0].Outputs = append(d.Forward[0].Outputs, Port{Role: "state", Name: "cursor"})
+		}},
+		{"trace history bound", "history axis", func(d *Descriptor) { d.States[0].Shape[2] = 16 }},
+		{"oversize window", "invalid window", func(d *Descriptor) { d.Caches[2].Window = d.ContextLength + 1 }},
+		{"uncovered model maximum", "incomplete forward coverage", func(d *Descriptor) {
+			d.Forward[0].Selector = &HistorySelector{State: "key", MinExtent: 1, MaxExtent: 2048}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := modelContextFixture(t)
+			if err := d.Validate(testHash); err != nil {
+				t.Fatal(err)
+			}
+			tc.change(&d)
+			data, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "graph.json"), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Admit(dir, testHash); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %s before asset access: %v", tc.want, err)
 			}
 		})
 	}

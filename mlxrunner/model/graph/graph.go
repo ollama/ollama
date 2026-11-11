@@ -53,7 +53,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
-	if header.Version > contract.CacheVersion {
+	if header.Version > contract.ModelContextVersion {
 		return nil, fmt.Errorf("unsupported graph version %d", header.Version)
 	}
 	d, err := contract.Read(bytes.NewReader(data), header.NativeLibrarySHA256)
@@ -61,7 +61,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
 	var bindings *cache.GraphBindings
-	if d.Version == contract.CacheVersion {
+	if d.Version == contract.CacheVersion || d.Version == contract.ModelContextVersion {
 		bindings, err = cache.NewGraphBindings(d)
 		if err != nil {
 			return nil, fmt.Errorf("graph cache bindings: %w", err)

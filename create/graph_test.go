@@ -94,6 +94,56 @@ func TestCreateGraphPreservesCacheBindings(t *testing.T) {
 	}
 }
 
+func TestCreateGraphModelContext(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprint(prepared), func(t *testing.T) {
+			dir, d := writeGraphImportFixture(t)
+			if prepared {
+				addGraphImportPreparation(t, dir, &d)
+			}
+			addGraphImportCaches(t, dir, &d)
+			d.Version, d.ContextLength = graph.ModelContextVersion, 4096
+			d.States = slices.DeleteFunc(d.States, func(s graph.State) bool { return s.Init == "history_cursor" })
+			for i := range d.States {
+				d.States[i].Cursor = ""
+				if d.States[i].HistoryAxis != nil {
+					d.States[i].Shape[*d.States[i].HistoryAxis] = d.ContextLength
+				}
+			}
+			cursor := func(p graph.Port) bool { return p.Role == "state" && p.Name == "cursor" }
+			for i := range d.Forward {
+				d.Forward[i].Inputs = slices.DeleteFunc(d.Forward[i].Inputs, cursor)
+				d.Forward[i].Outputs = slices.DeleteFunc(d.Forward[i].Outputs, cursor)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config map[string]any
+			if err := json.Unmarshal(data, &config); err != nil {
+				t.Fatal(err)
+			}
+			config["max_position_embeddings"] = d.ContextLength
+			data, err = json.Marshal(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeGraphImportFile(t, dir, "config.json", data)
+			for i := range d.Assets {
+				if d.Assets[i].File == "config.json" {
+					d.Assets[i].SHA256 = graphImportHash(data)
+				}
+			}
+			data, err = graph.Encode(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeGraphImportFile(t, dir, "graph.json", data)
+			testCreateGraphPreservesPackage(t, dir, d)
+		})
+	}
+}
+
 func addGraphImportCaches(t *testing.T, dir string, d *graph.Descriptor) {
 	t.Helper()
 	d.Version = graph.CacheVersion

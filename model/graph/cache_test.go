@@ -72,6 +72,70 @@ func setStatePorts(d *Descriptor) {
 	}
 }
 
+func modelContextFixture(t *testing.T) Descriptor {
+	t.Helper()
+	var d Descriptor
+	if err := json.Unmarshal(cacheFixtureJSON(t), &d); err != nil {
+		t.Fatal(err)
+	}
+	d.Version = 4
+	d.ContextLength = 262144
+	d.States = d.States[:6]
+	for i := range d.States {
+		d.States[i].Cursor = ""
+		if axis := d.States[i].HistoryAxis; axis != nil {
+			d.States[i].Shape[*axis] = d.ContextLength
+		}
+	}
+	setStatePorts(&d)
+	return d
+}
+
+func TestModelContextCursorFreeV4(t *testing.T) {
+	d := modelContextFixture(t)
+	data, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read(bytes.NewReader(data), testHash)
+	if err != nil {
+		t.Fatalf("cursor-free model-context descriptor: %v", err)
+	}
+	encoded, err := Encode(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip, err := Read(bytes.NewReader(encoded), testHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(d, roundTrip) || roundTrip.ContextLength != 262144 {
+		t.Fatal("model maximum or engine-owned bindings changed on round trip")
+	}
+	if bytes.Contains(encoded, []byte("cursor")) {
+		t.Fatalf("cursor-free descriptor contains a cursor: %s", encoded)
+	}
+}
+
+func TestModelContextRejectsCursorReferencesV4(t *testing.T) {
+	for _, name := range []string{"key", "value", "conv", "recurrent", "window_key", "window_value"} {
+		t.Run(name, func(t *testing.T) {
+			d := modelContextFixture(t)
+			if err := d.Validate(testHash); err != nil {
+				t.Fatal(err)
+			}
+			for i := range d.States {
+				if d.States[i].Name == name {
+					d.States[i].Cursor = "cursor"
+				}
+			}
+			if err := d.Validate(testHash); err == nil || !strings.Contains(err.Error(), "version 4 forbids cursor") {
+				t.Fatalf("want V4 cursor rejection, got %v", err)
+			}
+		})
+	}
+}
+
 func TestCacheBindingsWireV3(t *testing.T) {
 	data := cacheFixtureJSON(t)
 	d, err := Read(bytes.NewReader(data), testHash)
@@ -180,7 +244,7 @@ func TestCacheBindingsRejectInvalid(t *testing.T) {
 }
 
 func TestCacheBindingsLegacy(t *testing.T) {
-	if Version != 2 || LegacyVersion != 1 || CacheVersion != 3 {
+	if Version != 2 || LegacyVersion != 1 || CacheVersion != 3 || ModelContextVersion != 4 {
 		t.Fatal("changed version defaults")
 	}
 	for _, version := range []int{LegacyVersion, Version} {
@@ -242,7 +306,15 @@ func TestCacheBindingsLegacyShadowedStates(t *testing.T) {
 }
 
 func TestScalarWeightDescriptorV3(t *testing.T) {
-	d := cacheFixture(t)
+	testScalarWeightDescriptor(t, cacheFixture(t))
+}
+
+func TestScalarWeightDescriptorV4(t *testing.T) {
+	testScalarWeightDescriptor(t, modelContextFixture(t))
+}
+
+func testScalarWeightDescriptor(t *testing.T, d Descriptor) {
+	t.Helper()
 	d.Weights = append(d.Weights, Weight{Name: "global", Tensor: "model.global_scale", DType: "F32", Shape: []int{}})
 	setStatePorts(&d)
 	encoded, err := Encode(d)
@@ -299,8 +371,17 @@ func TestScalarWeightDescriptorV3(t *testing.T) {
 }
 
 func TestMultiWeightHeadV3(t *testing.T) {
+	testMultiWeightHead(t, cacheFixture)
+}
+
+func TestMultiWeightHeadV4(t *testing.T) {
+	testMultiWeightHead(t, modelContextFixture)
+}
+
+func testMultiWeightHead(t *testing.T, fixture func(*testing.T) Descriptor) {
+	t.Helper()
 	build := func() Descriptor {
-		d := cacheFixture(t)
+		d := fixture(t)
 		d.Weights = append(d.Weights,
 			Weight{Name: "packed", Tensor: "model.head", DType: "U32", Shape: []int{8, 1}},
 			Weight{Name: "scale", Tensor: "model.head.scale", DType: "U8", Shape: []int{8, 1}},
@@ -341,8 +422,17 @@ func TestMultiWeightHeadV3(t *testing.T) {
 }
 
 func TestCacheBindingsV3(t *testing.T) {
+	testCacheBindingsStateless(t, CacheVersion)
+}
+
+func TestCacheBindingsV4(t *testing.T) {
+	testCacheBindingsStateless(t, ModelContextVersion)
+}
+
+func testCacheBindingsStateless(t *testing.T, version int) {
+	t.Helper()
 	d := fixture(t)
-	d.Version = 3
+	d.Version = version
 	d.States = []State{}
 	d.Forward[0].Inputs = []Port{{Role: "tokens", Name: "tokens"}, {Role: "positions", Name: "positions"}, {Role: "weight", Name: "embedding"}}
 	d.Forward[0].Outputs = []Port{{Role: "hidden", Name: "hidden"}}
@@ -352,15 +442,23 @@ func TestCacheBindingsV3(t *testing.T) {
 	}
 	got, err := Read(bytes.NewReader(data), testHash)
 	if err != nil {
-		t.Fatalf("valid zero-state V3: %v", err)
+		t.Fatalf("valid zero-state V%d: %v", version, err)
 	}
-	if got.Version != 3 || len(got.States) != 0 {
-		t.Fatalf("V3 round trip: %+v", got)
+	if got.Version != version || len(got.States) != 0 {
+		t.Fatalf("V%d round trip: %+v", version, got)
 	}
 }
 
 func TestCacheBindingsPreparedV3(t *testing.T) {
-	d := cacheFixture(t)
+	testCacheBindingsPrepared(t, cacheFixture(t))
+}
+
+func TestCacheBindingsPreparedV4(t *testing.T) {
+	testCacheBindingsPrepared(t, modelContextFixture(t))
+}
+
+func testCacheBindingsPrepared(t *testing.T, d Descriptor) {
+	t.Helper()
 	d.Preparation = &Preparation{
 		File: "prepare.mlxfn", SHA256: testHash,
 		Inputs:  []Port{{Role: "weight", Name: "embedding"}},

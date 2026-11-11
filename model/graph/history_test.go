@@ -8,7 +8,15 @@ import (
 
 func windowProfiles(t *testing.T) Descriptor {
 	t.Helper()
-	d := cacheFixture(t)
+	return historyProfiles(cacheFixture(t))
+}
+
+func modelContextProfiles(t *testing.T) Descriptor {
+	t.Helper()
+	return historyProfiles(modelContextFixture(t))
+}
+
+func historyProfiles(d Descriptor) Descriptor {
 	base := d.Forward[0]
 	d.Forward = nil
 	for _, spec := range []struct {
@@ -19,7 +27,7 @@ func windowProfiles(t *testing.T) Descriptor {
 		{"decode-low.mlxfn", "window_key", 1, 1, 2},
 		{"chunk-high.mlxfn", "window_key", 3, 5, 6},
 		{"chunk-low.mlxfn", "window_key", 3, 3, 4},
-		{"full-high.mlxfn", "key", 8, 128, 512},
+		{"full-high.mlxfn", "key", 8, 128, d.ContextLength},
 		{"full-low.mlxfn", "key", 8, 8, 127},
 	} {
 		p := base
@@ -31,7 +39,15 @@ func windowProfiles(t *testing.T) Descriptor {
 }
 
 func TestSelectForwardExtentsV3(t *testing.T) {
-	d := windowProfiles(t)
+	testSelectForwardExtents(t, windowProfiles(t))
+}
+
+func TestSelectForwardExtentsV4(t *testing.T) {
+	testSelectForwardExtents(t, modelContextProfiles(t))
+}
+
+func testSelectForwardExtents(t *testing.T, d Descriptor) {
+	t.Helper()
 	if err := d.Validate(testHash); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +95,7 @@ func TestSelectForwardExtentsV3(t *testing.T) {
 		})
 	}
 	if _, err := d.SelectForward(1, 500); err == nil || !strings.Contains(err.Error(), "planned history extents") {
-		t.Fatalf("V3 position inference: %v", err)
+		t.Fatalf("V%d position inference: %v", d.Version, err)
 	}
 	d.Forward = d.Forward[:1]
 	d.Forward[0].Selector = nil
@@ -274,8 +290,67 @@ func TestRotatingHistoryPlanBounds(t *testing.T) {
 	}
 }
 
+func TestModelContextHistoryBoundsV4(t *testing.T) {
+	for _, maximum := range []int{65536, 262144, 1 << 20} {
+		d := modelContextFixture(t)
+		d.ContextLength = maximum
+		for i := range d.States {
+			if axis := d.States[i].HistoryAxis; axis != nil {
+				d.States[i].Shape[*axis] = maximum
+			}
+		}
+		d = historyProfiles(d)
+		if err := d.Validate(testHash); err != nil {
+			t.Fatal(err)
+		}
+		for _, query := range []int{1, 8} {
+			p, err := (HistoryLayout{}).Plan(maximum, 0, query)
+			if err != nil || len(p.SourceSlots) != query || len(p.Positions) != query || p.Next.Dimension != 256 {
+				t.Fatalf("maximum %d short trace %d: %+v %v", maximum, query, p, err)
+			}
+		}
+		for _, extent := range []int{2049, maximum} {
+			p, err := d.SelectForwardExtents(8, map[string]int{"key": extent, "value": extent, "window_key": 11, "window_value": 11})
+			if err != nil || p.File != "full-high.mlxfn" {
+				t.Fatalf("maximum %d active extent %d: %s %v", maximum, extent, p.File, err)
+			}
+		}
+		for _, tc := range []struct {
+			window int
+			layout HistoryLayout
+			extent int
+		}{
+			{0, HistoryLayout{Offset: maximum - 1, Dimension: maximum}, maximum},
+			{4, HistoryLayout{Offset: maximum - 1, Dimension: 4, Index: 3}, 4},
+		} {
+			p, err := tc.layout.Plan(maximum, tc.window, 1)
+			if err != nil || len(p.SourceSlots) != tc.extent || len(p.Positions) != tc.extent || p.Next.Offset != maximum || p.Positions[p.Write] != int32(maximum-1) {
+				t.Fatalf("maximum %d window %d last legal position: %v", maximum, tc.window, err)
+			}
+			if _, err := p.Next.Plan(maximum, tc.window, 1); err == nil || !strings.Contains(err.Error(), "history geometry") {
+				t.Fatalf("maximum %d window %d accepted next position: %v", maximum, tc.window, err)
+			}
+		}
+		for _, extent := range []int{0, maximum + 1, int(^uint(0) >> 1)} {
+			_, err := d.SelectForwardExtents(8, map[string]int{"key": extent, "value": extent, "window_key": 11, "window_value": 11})
+			if err == nil || !strings.Contains(err.Error(), "unreachable history") {
+				t.Fatalf("maximum %d accepted extent %d: %v", maximum, extent, err)
+			}
+		}
+	}
+}
+
 func TestWindowHistoryCoverage(t *testing.T) {
-	if err := windowProfiles(t).Validate(testHash); err != nil {
+	testWindowHistoryCoverage(t, windowProfiles)
+}
+
+func TestWindowHistoryCoverageV4(t *testing.T) {
+	testWindowHistoryCoverage(t, modelContextProfiles)
+}
+
+func testWindowHistoryCoverage(t *testing.T, fixture func(*testing.T) Descriptor) {
+	t.Helper()
+	if err := fixture(t).Validate(testHash); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -294,7 +369,7 @@ func TestWindowHistoryCoverage(t *testing.T) {
 		{"opaque selector", "history selector", func(d *Descriptor) { d.Forward[0].Selector.State = "conv" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := windowProfiles(t)
+			d := fixture(t)
 			tc.change(&d)
 			if err := d.Validate(testHash); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("want %s: %v", tc.want, err)
@@ -302,7 +377,7 @@ func TestWindowHistoryCoverage(t *testing.T) {
 		})
 	}
 	// A single unselected exact-query graph covers every reachable layout.
-	d := windowProfiles(t)
+	d := fixture(t)
 	d.Forward = d.Forward[:1]
 	d.Forward[0].Selector = nil
 	if err := d.Validate(testHash); err != nil {

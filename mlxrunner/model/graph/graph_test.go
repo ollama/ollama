@@ -21,13 +21,14 @@ import (
 
 func TestGraphRejectsFutureVersionBeforeMembers(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
-	layer, err := manifest.NewLayer(bytes.NewReader([]byte(`{"version":4}`)), manifest.MediaTypeImageJSON)
+	version := contract.ModelContextVersion + 1
+	layer, err := manifest.NewLayer(strings.NewReader(fmt.Sprintf(`{"version":%d}`, version)), manifest.MediaTypeImageJSON)
 	if err != nil {
 		t.Fatal(err)
 	}
 	layer.Name = "graph.json"
 	root := &model.Root{Manifest: &manifest.Manifest{Layers: []manifest.Layer{layer}}}
-	if _, err := New(root); err == nil || !strings.Contains(err.Error(), "unsupported graph version 4") {
+	if _, err := New(root); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("unsupported graph version %d", version)) {
 		t.Fatalf("expected runtime capability rejection before reading members, got %v", err)
 	}
 }

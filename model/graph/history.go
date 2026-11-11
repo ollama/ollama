@@ -155,10 +155,10 @@ func (d Descriptor) historyBounds(state string, queryLength int) (int, int, erro
 }
 
 // SelectForwardExtents selects an exact query using every planned history's active extent.
-// Call on a validated V3 descriptor, after planning the current cache owners.
+// Call on a validated V3/V4 descriptor, after planning the current cache owners.
 func (d Descriptor) SelectForwardExtents(queryLength int, extents map[string]int) (Profile, error) {
-	if d.Version != CacheVersion {
-		return Profile{}, fmt.Errorf("planned history extents require version 3")
+	if d.Version != CacheVersion && d.Version != ModelContextVersion {
+		return Profile{}, fmt.Errorf("planned history extents require version 3 or 4")
 	}
 	if queryLength < 1 || queryLength > d.ContextLength {
 		return Profile{}, fmt.Errorf("invalid forward query length")

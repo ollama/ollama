@@ -49,7 +49,7 @@ func rejectLegacyCacheJSON(data []byte, version int) error {
 }
 
 func (d Descriptor) validateCaches(states map[string]State) error {
-	if d.Version != CacheVersion {
+	if d.Version != CacheVersion && d.Version != ModelContextVersion {
 		if d.Caches != nil {
 			return fmt.Errorf("cache bindings require version 3")
 		}
@@ -102,7 +102,7 @@ func (d Descriptor) validateCaches(states map[string]State) error {
 		}
 	}
 	for _, c := range d.Caches {
-		if c.Kind != "rotating_kv" {
+		if d.Version != CacheVersion || c.Kind != "rotating_kv" {
 			continue
 		}
 		for _, name := range []string{c.Key, c.Value} {
@@ -121,6 +121,9 @@ func (d Descriptor) validateCaches(states map[string]State) error {
 		}
 	}
 	for _, s := range d.States {
+		if d.Version == ModelContextVersion && s.Cursor != "" {
+			return fmt.Errorf("version 4 forbids cursor references: %s", s.Name)
+		}
 		if components[s.Name] == "" && cursors[s.Name] == "" {
 			return fmt.Errorf("unbound state %q", s.Name)
 		}
