@@ -4,11 +4,11 @@ Pure-Go admission; no MLX or author imports. The runner supplies the SHA-256
 of its actual native library, resolves external weight files, and owns arrays.
 This is an exact-binary experimental contract, not a compatibility policy.
 
-The metadata reader and runner support versions 1, 2, and 3. The exporter default
-remains version 2. Version 3 uses declared engine cache owners; versions 1 and 2
-retain their generic state-holder path. The V3 loader/forward path is exercised
-with tiny synthetic packages. Fresh model exports and normal create/run acceptance
-remain separate gates; existing model tags are unchanged.
+The metadata reader and runner support versions 1, 2, and 3. The Go exporter now
+emits version 3 with declared engine cache owners. Versions 1 and 2 retain their
+generic state-holder path. Tiny synthetic packages exercise the V3 loader and runner.
+Fresh Qwen and Gemma V3 packages have been exported; normal create/run acceptance
+remains a separate gate. Existing model tags are unchanged.
 
 `graph.json` declares `version`, `archive_layout`, `native_library_sha256`,
 `context_length`, `hidden_size`, `vocab_size`, `weights`, `states`, `forward`,
@@ -136,4 +136,5 @@ without changing its bytes, and preserves whole physical Safetensors shards.
 Missing or corrupt preparation is rejected before any blob write. The original
 config is preserved as `graph-source-config.json`; the entry config selects
 `SerializedGraphModel` so older runners cannot fall back to a model author.
-Native export and inference are separate, unexecuted acceptance gates here.
+Admission alone does not prove native execution. The prototype records its export
+and runtime evidence separately; see `docs/mlx-graph-prototype.md`.
