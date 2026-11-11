@@ -7,8 +7,9 @@ This is an exact-binary experimental contract, not a compatibility policy.
 The metadata reader and runner support versions 1, 2, and 3. The Go exporter now
 emits version 3 with declared engine cache owners. Versions 1 and 2 retain their
 generic state-holder path. Tiny synthetic packages exercise the V3 loader and runner.
-Fresh Qwen and Gemma V3 packages have been exported; normal create/run acceptance
-remains a separate gate. Existing model tags are unchanged.
+Fresh Qwen and Gemma V3 packages pass normal create/run, bounded real-checkpoint
+comparisons, and prefix/lifecycle checks in a separate store. Existing user-facing
+model tags are unchanged. See `docs/mlx-graph-prototype.md` for the exact scope and limits.
 
 `graph.json` declares `version`, `archive_layout`, `native_library_sha256`,
 `context_length`, `hidden_size`, `vocab_size`, `weights`, `states`, `forward`,

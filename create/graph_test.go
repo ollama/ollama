@@ -60,6 +60,112 @@ func TestCreateGraphPreservesPackage(t *testing.T) {
 	}
 }
 
+func TestCreateGraphPreservesCacheBindings(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprint(prepared), func(t *testing.T) {
+			dir, d := writeGraphImportFixture(t)
+			if prepared {
+				addGraphImportPreparation(t, dir, &d)
+			}
+			addGraphImportCaches(t, dir, &d)
+			testCreateGraphPreservesPackage(t, dir, d)
+
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			writer := NewSafetensorsManifestWriter(SafetensorsManifestOptions{MinVersion: SafetensorsMinOllamaVersion})
+			if err := Create(context.Background(), "graph-cache", dir, PipelineOptions{}, ManifestBlobStore{}, writer, func(string) {}); err != nil {
+				t.Fatal(err)
+			}
+			m, err := manifest.ParseNamedManifest(model.ParseName("graph-cache"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := m.ReadConfig("graph.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := graph.Encode(d)
+			if err != nil || !bytes.Equal(data, want) {
+				t.Fatalf("stored descriptor changed: %v", err)
+			}
+			if _, err := graph.Read(bytes.NewReader(data), d.NativeLibrarySHA256); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func addGraphImportCaches(t *testing.T, dir string, d *graph.Descriptor) {
+	t.Helper()
+	d.Version = graph.CacheVersion
+	axis := 2
+	d.States = []graph.State{
+		{Tensor: graph.Tensor{Name: "key", Shape: []int{1, 1, d.ContextLength, 2}, DType: "BF16"}, HistoryAxis: &axis, Init: "zero"},
+		{Tensor: graph.Tensor{Name: "value", Shape: []int{1, 1, d.ContextLength, 2}, DType: "BF16"}, HistoryAxis: &axis, Init: "zero"},
+		{Tensor: graph.Tensor{Name: "window_key", Shape: []int{1, 1, d.ContextLength, 2}, DType: "BF16"}, HistoryAxis: &axis, Init: "zero", Cursor: "cursor"},
+		{Tensor: graph.Tensor{Name: "window_value", Shape: []int{1, 1, d.ContextLength, 2}, DType: "BF16"}, HistoryAxis: &axis, Init: "zero", Cursor: "cursor"},
+		{Tensor: graph.Tensor{Name: "cursor", Shape: []int{d.ContextLength + 2}, DType: "I32"}, Init: "history_cursor"},
+		{Tensor: graph.Tensor{Name: "conv", Shape: []int{1, 2, 2}, DType: "BF16"}, Init: "zero"},
+		{Tensor: graph.Tensor{Name: "recurrent", Shape: []int{1, 1, 2, 2}, DType: "F32"}, Init: "zero"},
+	}
+	d.Caches = []graph.Cache{
+		{Name: "full", Kind: "kv", Key: "key", Value: "value"},
+		{Name: "window", Kind: "rotating_kv", Key: "window_key", Value: "window_value", Window: 4},
+		{Name: "state", Kind: "recurrent", Conv: "conv", Recurrent: "recurrent"},
+	}
+	for i := range d.Forward {
+		p := &d.Forward[i]
+		for _, s := range d.States {
+			p.Inputs = append(p.Inputs, graph.Port{Role: "state", Name: s.Name})
+			p.Outputs = append(p.Outputs, graph.Port{Role: "state", Name: s.Name})
+		}
+		for _, s := range d.States {
+			if s.HistoryAxis != nil {
+				p.Inputs = append(p.Inputs, graph.Port{Role: "history_write", Name: s.Name}, graph.Port{Role: "history_positions", Name: s.Name})
+			}
+		}
+	}
+	data, err := graph.Encode(*d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeGraphImportFile(t, dir, "graph.json", data)
+	if _, err := graph.Admit(dir, d.NativeLibrarySHA256); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCreateGraphRejectsInvalidCacheBindings(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		mutate     func(*graph.Descriptor)
+	}{
+		{"duplicate writer", "duplicate component ownership", func(d *graph.Descriptor) { d.Caches[1].Key = d.Caches[0].Key }},
+		{"missing cursor", "invalid cursor state", func(d *graph.Descriptor) { d.States[2].Cursor = "missing" }},
+		{"unknown kind", "unsupported cache kind", func(d *graph.Descriptor) { d.Caches[2].Kind = "unknown" }},
+		{"invalid initializer", "invalid component init", func(d *graph.Descriptor) { d.States[6].Init = "" }},
+		{"legacy declaration", "cache bindings require version 3", func(d *graph.Descriptor) { d.Version = graph.Version }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, d := writeGraphImportFixture(t)
+			addGraphImportCaches(t, dir, &d)
+			tc.mutate(&d)
+			data, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeGraphImportFile(t, dir, "graph.json", data)
+			store := newCaptureStore()
+			err = Create(context.Background(), "graph-cache", dir, testPipelineOptions(), store, func(context.Context, string, ManifestInfo) error {
+				t.Fatal("published invalid cache bindings")
+				return nil
+			}, func(string) {})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(store.blobs) != 0 {
+				t.Fatalf("Create() = %v, want %q before writes (got %d)", err, tc.want, len(store.blobs))
+			}
+		})
+	}
+}
+
 func testCreateGraphPreservesPackage(t *testing.T, dir string, d graph.Descriptor) {
 	t.Helper()
 	store := newCaptureStore()
