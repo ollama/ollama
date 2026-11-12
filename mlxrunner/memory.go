@@ -35,7 +35,7 @@ func modelGPUBytes(m *manifest.Manifest) (uint64, error) {
 	switch config.Architectures[0] {
 	case "DeepseekV41ForCausalLM":
 		selectHostTensors = deepseek_v41.HostBackedTensorNames
-	case "Qwen4ExpForConditionalGeneration":
+	case "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration":
 		selectHostTensors = qwen4_exp.HostBackedTensorNames
 	default:
 		return total, nil

@@ -72,6 +72,14 @@ func TestEngramHashKeepsBatchedHistoriesSeparate(t *testing.T) {
 			return state
 		}
 		one, two := seed([]int32{1, 2}), seed([]int32{3})
+		// The first row has been restored from a checkpoint before joining a
+		// different-length row in the decode batch.
+		restored := cache.NewKVCache()
+		if !restored.RestoreData(one.SnapshotData(nil), one.Offset()) {
+			t.Fatal("restore engram token history")
+		}
+		mlx.Eval(restored.State()...)
+		one = restored
 		layers, err := cache.Batch([][]cache.Cache{{one}, {two}})
 		if err != nil {
 			t.Fatal(err)
