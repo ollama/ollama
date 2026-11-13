@@ -52,7 +52,7 @@ func TestGraphMTPCheckpoint(t *testing.T) {
 			}
 			graphCheckpointIndependent(t, cc, rc)
 			graphCheckpointIndependent(t, cdc, rdc)
-			if newSpeculation(candidate, cd, cc, cdc).drafter.draftLimit() != 0 {
+			if newSpeculation(candidate, pipelineSlot, cd, cc, cdc).drafter.draftLimit() != 0 {
 				t.Fatal("inline graph MTP imposed a draft-depth cap")
 			}
 			position, comparisons := 0, 0
@@ -76,8 +76,8 @@ func TestGraphMTPCheckpoint(t *testing.T) {
 				}
 				mlx.Scoped(func() {
 					b := graphCheckpointBatch(position, graphCheckpointTokens(position, query))
-					want, wa := reference.Model.Forward(b, rc)
-					got, ga := candidate.Model.Forward(b, cc)
+					want, wa := reference.Model.Forward(b, cache.Layers(rc))
+					got, ga := candidate.Model.Forward(b, cache.Layers(cc))
 					name := fmt.Sprintf("query=%d position=%d", query, position)
 					assertPreparedArrayEqual(t, name+" target hidden", want, got)
 					assertPreparedArrayEqual(t, name+" target conditioning", wa, ga)
@@ -85,9 +85,9 @@ func TestGraphMTPCheckpoint(t *testing.T) {
 					comparisons += 3
 					db := graphCheckpointBatch(position, graphCheckpointTokens(position+1, query))
 					db.Hidden = wa
-					wd, wda := rd.Forward(db, rc, rdc)
+					wd, wda := rd.Forward(db, cache.Layers(rc), cache.Layers(rdc))
 					db.Hidden = ga
-					gd, gda := cd.Forward(db, cc, cdc)
+					gd, gda := cd.Forward(db, cache.Layers(cc), cache.Layers(cdc))
 					assertPreparedArrayEqual(t, name+" draft hidden", wd, gd)
 					assertPreparedArrayEqual(t, name+" draft conditioning", wda, gda)
 					assertPreparedArrayEqual(t, name+" draft head", rd.Unembed(wd), cd.Unembed(gd))
@@ -130,8 +130,8 @@ func TestGraphMTPCheckpoint(t *testing.T) {
 			comparisons += graphCheckpointCompareOwners(t, "restored target", rc, cc, cutPosition)
 			mlx.Scoped(func() {
 				b := graphCheckpointBatch(cutPosition, []int32{71})
-				want, _ := reference.Model.Forward(b, rc)
-				got, _ := candidate.Model.Forward(b, cc)
+				want, _ := reference.Model.Forward(b, cache.Layers(rc))
+				got, _ := candidate.Model.Forward(b, cache.Layers(cc))
 				comparisons += graphCheckpointOutputs(t, "divergent continuation", reference.Model, candidate.Model, want, got)
 			})
 			comparisons += graphCheckpointCompareOwners(t, "continued target", rc, cc, cutPosition+1)

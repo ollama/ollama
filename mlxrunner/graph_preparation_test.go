@@ -41,7 +41,7 @@ func TestPreparedGraphMatchesOriginalCheckpoint(t *testing.T) {
 		if !slices.Equal(tensorDigests(originalRoot), tensorDigests(preparedRoot)) {
 			t.Fatal("prepared model changed physical weight blobs")
 		}
-		tensors, err := loadTensorsFromManifest(originalRoot)
+		tensors, err := loadTensorsFromManifest(originalRoot, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,9 +75,9 @@ func TestPreparedGraphMatchesOriginalCheckpoint(t *testing.T) {
 				for i := range ids {
 					ids[i] = int32(position + i + 1)
 				}
-				b := &batch.Batch{InputIDs: mlx.FromValues(ids, 1, length), SeqOffsets: []int32{int32(position)}}
-				want, _ := original.Forward(b, originalCaches)
-				got, _ := prepared.Forward(b, preparedCaches)
+				b := &batch.Batch{InputIDs: mlx.FromValues(ids, 1, length), SeqOffsets: []int32{int32(position)}, SeqQueryLens: []int32{int32(length)}}
+				want, _ := original.Forward(b, cache.Layers(originalCaches))
+				got, _ := prepared.Forward(b, cache.Layers(preparedCaches))
 				wantHead := original.Unembed(want.Slice(mlx.Slice(), mlx.Slice(length-1, length), mlx.Slice()))
 				gotHead := prepared.Unembed(got.Slice(mlx.Slice(), mlx.Slice(length-1, length), mlx.Slice()))
 				wantState := originalCaches[0].(*cache.GraphCache).State()

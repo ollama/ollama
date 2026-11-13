@@ -191,6 +191,18 @@ func (b *batchDrafting) next(c *depthController) {
 	})
 }
 
+func newBatchScheduler(r *Runner) *batchScheduler {
+	parallel := max(1, r.parallel)
+	if limited, ok := r.Model.(interface{ MaxConcurrentRequests() int }); ok {
+		limit := limited.MaxConcurrentRequests()
+		if limit < 1 {
+			panic("model concurrency limit must be positive")
+		}
+		parallel = min(parallel, limit)
+	}
+	return &batchScheduler{r: r, slots: make([]*batchSlot, parallel)}
+}
+
 func (r *Runner) onMLX(ctx context.Context, f func() error) error {
 	if r.mlxThread != nil {
 		return r.mlxThread.Do(ctx, f)
@@ -202,7 +214,7 @@ func (r *Runner) onMLX(ctx context.Context, f func() error) error {
 // for the leader round stream's lifetime instead. Only the top of a round
 // accepts local shutdown; an in-flight forward completes as one unit.
 func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) error {
-	s := &batchScheduler{r: r, slots: make([]*batchSlot, max(1, r.parallel))}
+	s := newBatchScheduler(r)
 	defer func() {
 		if s.snapshotTimer != nil {
 			s.snapshotTimer.Stop()
@@ -257,7 +269,7 @@ func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) err
 			return nil
 		})
 	})
-	slog.Info("MLX request scheduler", "parallel", r.parallel, "drafting", "shared-verification", "attention", "per-request")
+	slog.Info("MLX request scheduler", "parallel", len(s.slots), "requested_parallel", r.parallel, "drafting", "shared-verification", "attention", "per-request")
 rounds:
 	for {
 		select {

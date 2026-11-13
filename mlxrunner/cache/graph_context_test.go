@@ -61,7 +61,7 @@ func TestGraphModelContextHistoryNative(t *testing.T) {
 						owners := g.NewCaches()
 						owner := owners[0]
 						defer owner.Free()
-						var reference Attention = NewKVCache()
+						var reference Cache = NewKVCache()
 						if window > 0 {
 							reference.Free()
 							reference = NewRotatingKVCache(window)
@@ -126,7 +126,7 @@ func TestGraphModelContextHistoryNative(t *testing.T) {
 								if owner.Offset() != start {
 									t.Fatal("evaluating graph output advanced owner")
 								}
-								reference.Update(newKVBatch(start, query), rows[0].Clone(), rows[1].Clone())
+								reference.(Attention).Update(newKVBatch(start, query), rows[0].Clone(), rows[1].Clone())
 								state := reference.State()
 								positions := make([]int32, state[0].Dim(2))
 								for slot := range positions {

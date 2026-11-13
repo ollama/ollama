@@ -44,8 +44,8 @@ func TestGraphCacheBindingsLazyRestore(t *testing.T) {
 			}
 			g := graphBindingLifecycleBindings(t, d)
 			graphBindingLifecycleRun(t, func(t *mlxtest.T) {
-				c := g.NewCaches()[0].(Attention)
-				var reference Attention = NewKVCache()
+				c := g.NewCaches()[0]
+				var reference Cache = NewKVCache()
 				if kind == "rotating_kv" {
 					reference.Free()
 					reference = NewRotatingKVCache(4)
@@ -53,9 +53,9 @@ func TestGraphCacheBindingsLazyRestore(t *testing.T) {
 				defer c.Free()
 				defer reference.Free()
 				var snap Snapshot
-				for _, owner := range []Attention{c, reference} {
+				for _, owner := range []Cache{c, reference} {
 					owner.PrepareSnapshots([]int{3})
-					owner.Update(newKVBatch(0, 6), mlx.FromValues(graphBindingRows(0, 6, 2), 1, 1, 6, 2), mlx.FromValues(graphBindingRows(0, 6, 3), 1, 1, 6, 3))
+					owner.(Attention).Update(newKVBatch(0, 6), mlx.FromValues(graphBindingRows(0, 6, 2), 1, 1, 6, 2), mlx.FromValues(graphBindingRows(0, 6, 3), 1, 1, 6, 3))
 					s := owner.TakeSnapshots()[0]
 					defer s.Close()
 					if !owner.Restore(s, 1) {
@@ -85,7 +85,7 @@ func TestGraphCacheBindingsLazyRestore(t *testing.T) {
 				if err := call.Publish(out); err != nil {
 					t.Fatal(err)
 				}
-				reference.Update(newKVBatch(1, 3), mlx.FromValues(graphBindingRows(100, 3, 2), 1, 1, 3, 2), mlx.FromValues(graphBindingRows(100, 3, 3), 1, 1, 3, 3))
+				reference.(Attention).Update(newKVBatch(1, 3), mlx.FromValues(graphBindingRows(100, 3, 2), 1, 1, 3, 2), mlx.FromValues(graphBindingRows(100, 3, 3), 1, 1, 3, 3))
 				call.Close()
 				graphBindingAssertCache(t, c, 4, graphBindingValues(reference.State()))
 				if hooks != 1 || charged != 3*(2+3)*4 || snap.Size() != charged {
@@ -228,7 +228,7 @@ func TestGraphCacheBindingsPublishAdmission(t *testing.T) {
 			h := borrower.View(newKVBatch(3, 1))
 			graphBindingAssertArray(t, "shared keys", h.K(), []int{1, 1, 3, 2}, []float32{1, 1, 1, 1, 1, 1})
 			graphBindingAssertArray(t, "shared values", h.V(), []int{1, 1, 3, 3}, []float32{2, 2, 2, 2, 2, 2, 2, 2, 2})
-			if borrower.Offset() != 3 {
+			if caches[0].Offset() != 3 {
 				t.Fatal("shared borrower duplicated a write")
 			}
 		}

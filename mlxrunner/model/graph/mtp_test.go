@@ -138,7 +138,7 @@ func TestGraphMTPModelContract(t *testing.T) {
 			}
 			owners[0].PrepareSnapshots([]int{1, 2, 3})
 			b := &batch.Batch{InputIDs: mlx.FromValues([]int32{0, 1, 0}, 1, 3), SeqOffsets: []int32{0}, SeqQueryLens: []int32{3}}
-			hidden, aux := m.Forward(b, combined)
+			hidden, aux := m.Forward(b, cache.Layers(combined))
 			check := func(a *mlx.Array, shape []int, expected []float32) {
 				if !slices.Equal(a.Dims(), shape) || !slices.Equal(mlx.Contiguous(a.AsType(mlx.DTypeFloat32), false).Floats(), expected) {
 					t.Fatalf("output differs, shape=%v want=%v", a.Dims(), shape)
@@ -148,7 +148,7 @@ func TestGraphMTPModelContract(t *testing.T) {
 			check(aux, []int{1, 3, 2}, []float32{1, 0, 0, 1, 1, 0})
 			check(m.Unembed(hidden), []int{1, 3, 3}, []float32{1, 0, 0, 0, 1, 0, 1, 0, 0})
 			b.Hidden, b.InputIDs = hidden, mlx.FromValues([]int32{1, 0, 1}, 1, 3)
-			dh, da := dm.Forward(b, owners, dc)
+			dh, da := dm.Forward(b, cache.Layers(owners), cache.Layers(dc))
 			check(dh, []int{1, 3, 2}, []float32{1, 1, 1, 1, 1, 1})
 			check(da, []int{1, 3, 2}, []float32{1, 1, 1, 1, 1, 1})
 			check(dm.Unembed(dh), []int{1, 3, 3}, []float32{1, 1, 0, 1, 1, 0, 1, 1, 0})
@@ -170,7 +170,7 @@ func TestGraphMTPModelContract(t *testing.T) {
 			}
 			check(owners[0].State()[0], []int{1, 1, 2}, []float32{1, 1})
 			b = &batch.Batch{InputIDs: mlx.FromValues([]int32{2}, 1, 1), SeqOffsets: []int32{1}, SeqQueryLens: []int32{1}}
-			hidden, _ = m.Forward(b, owners)
+			hidden, _ = m.Forward(b, cache.Layers(owners))
 			check(hidden, []int{1, 1, 2}, []float32{0, 0})
 			check(owners[0].State()[0], []int{1, 1, 2}, []float32{2, 2})
 		})

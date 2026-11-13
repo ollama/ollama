@@ -57,7 +57,7 @@ func TestPreparationEvaluatesOnceAndRetainsOutputs(t *testing.T) {
 		defer caches[0].Free()
 		for position := range 2 {
 			mlx.Scoped(func() {
-				hidden, _ := m.Forward(&batch.Batch{InputIDs: mlx.FromValues([]int32{0}, 1, 1), SeqOffsets: []int32{int32(position)}}, caches)
+				hidden, _ := m.Forward(&batch.Batch{InputIDs: mlx.FromValues([]int32{0}, 1, 1), SeqOffsets: []int32{int32(position)}, SeqQueryLens: []int32{1}}, cache.Layers(caches))
 				if got := hidden.AsType(mlx.DTypeFloat32).Floats(); !slices.Equal(got, []float32{0, 1}) {
 					t.Fatalf("prepared forward values %v", got)
 				}

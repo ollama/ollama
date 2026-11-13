@@ -102,7 +102,7 @@ func TestGraphModelContextNative(t *testing.T) {
 						t.Fatalf("query clipped at old export capacity: got %d, want %d", got, query)
 					}
 					b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, query), SeqOffsets: []int32{int32(position)}, SeqQueryLens: []int32{int32(query)}}
-					hidden, _ := m.Forward(b, owners)
+					hidden, _ := m.Forward(b, cache.Layers(owners))
 					want := make([]float32, 2*query)
 					for i := range query {
 						want[2*i], want[2*i+1] = float32(position+i), float32(position+i+1)

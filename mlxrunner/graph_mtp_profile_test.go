@@ -271,7 +271,7 @@ func graphMTPProfileSeed(t *mlxtest.T, sides []*graphMTPProfileSide) {
 		outputs := make([][]*mlx.Array, len(sides))
 		for i, s := range sides {
 			outputs[i], _ = graphMTPProfileCall(func() []*mlx.Array {
-				h, aux := s.runner.Model.Forward(graphCheckpointBatch(0, graphCheckpointTokens(0, graphMTPProfileHistory)), s.target)
+				h, aux := s.runner.Model.Forward(graphCheckpointBatch(0, graphCheckpointTokens(0, graphMTPProfileHistory)), cache.Layers(s.target))
 				return append([]*mlx.Array{h, aux}, graphMTPProfileRoots(s.target)...)
 			}, false)
 		}
@@ -281,7 +281,7 @@ func graphMTPProfileSeed(t *mlxtest.T, sides []*graphMTPProfileSide) {
 			outputs[i], _ = graphMTPProfileCall(func() []*mlx.Array {
 				b := graphCheckpointBatch(0, graphCheckpointTokens(1, graphMTPProfileHistory))
 				b.Hidden = conditioning
-				h, aux := s.draft.Forward(b, s.target, s.draftCaches)
+				h, aux := s.draft.Forward(b, cache.Layers(s.target), cache.Layers(s.draftCaches))
 				return append([]*mlx.Array{h, aux}, graphMTPProfileRoots(s.draftCaches)...)
 			}, false)
 		}
@@ -305,7 +305,7 @@ func graphMTPProfileRunRole(t *mlxtest.T, sides []*graphMTPProfileSide, role gra
 				if role.capture {
 					scheduleSpeculation(s.target, graphMTPProfileHistory+1, role.query-1)
 				}
-				h, aux := s.runner.Model.Forward(inputs[i], s.target)
+				h, aux := s.runner.Model.Forward(inputs[i], cache.Layers(s.target))
 				return append([]*mlx.Array{h, aux}, graphMTPProfileRoots(s.target)...)
 			}, false)
 			defer graphMTPProfileDrain(nil, s.target, -1)
@@ -339,12 +339,12 @@ func graphMTPProfileRunRole(t *mlxtest.T, sides []*graphMTPProfileSide, role gra
 		}
 		var h, aux *mlx.Array
 		if role.kind == "draft" {
-			h, aux = s.draft.Forward(inputs[i], s.target, s.draftCaches)
+			h, aux = s.draft.Forward(inputs[i], cache.Layers(s.target), cache.Layers(s.draftCaches))
 		} else {
 			if role.capture {
 				scheduleSpeculation(s.target, graphMTPProfileHistory+1, role.query-1)
 			}
-			h, aux = s.runner.Model.Forward(inputs[i], s.target)
+			h, aux = s.runner.Model.Forward(inputs[i], cache.Layers(s.target))
 		}
 		if role.kind == "draft" && role.query > 1 && !complete {
 			// Match flushPending's completion roots; compare full outputs first.

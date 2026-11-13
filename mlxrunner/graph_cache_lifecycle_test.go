@@ -69,7 +69,7 @@ func TestGraphCacheRunnerCancelledPrefill(t *testing.T) {
 			calls := 0
 			r.Model = &graphCacheLifecycleObserver{Model: m, after: func(*mlx.Array) { calls++; cancel() }}
 			defer func() { r.Model = m }()
-			_, _, _, err := r.prefill(ctx, session, nil, nil)
+			_, _, _, err := runGraphPrefill(ctx, r, session, nil, nil)
 			if !errors.Is(err, context.Canceled) || calls != 1 {
 				t.Fatalf("interrupted prefill: calls=%d error=%v", calls, err)
 			}
@@ -102,7 +102,7 @@ type graphCacheLifecycleObserver struct {
 	after func(*mlx.Array)
 }
 
-func (m *graphCacheLifecycleObserver) Forward(b *batch.Batch, owners []cache.Cache) (*mlx.Array, *mlx.Array) {
+func (m *graphCacheLifecycleObserver) Forward(b *batch.Batch, owners []cache.Layer) (*mlx.Array, *mlx.Array) {
 	hidden, aux := m.Model.Forward(b, owners)
 	m.after(hidden)
 	return hidden, aux
@@ -126,7 +126,7 @@ func graphCacheLifecyclePrefill(t *mlxtest.T, r *Runner, m *graphmodel.Model, to
 		keep.Attach(hidden)
 	}}
 	defer func() { r.Model = m }()
-	seed, position, _, err := r.prefill(context.Background(), session, nil, nil)
+	seed, position, _, err := runGraphPrefill(context.Background(), r, session, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func graphCacheLifecycleRun(t *testing.T, run func(*mlxtest.T, *Runner, *graphmo
 				defer func() { failure = recover() }()
 				m.Unembed(mlx.Zeros(mlx.DTypeBFloat16, 1, 1, 2))
 			}()
-			if failure == nil || !strings.Contains(fmt.Sprint(failure), "graph function is closed") {
+			if failure == nil || !strings.Contains(fmt.Sprint(failure), "graph function head.mlxfn missing or input count mismatch") {
 				t.Fatalf("closed model head rejection=%v", failure)
 			}
 		})

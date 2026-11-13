@@ -127,7 +127,7 @@ func TestLegacyGraphCacheVersions(t *testing.T) {
 						if q := m.PrefillChunkSize(position, 4-position, owners); q != 1 {
 							t.Fatal("legacy chunk selection changed")
 						}
-						hidden, _ := m.Forward(&batch.Batch{InputIDs: mlx.FromValues([]int32{0}, 1, 1), SeqOffsets: []int32{int32(position)}}, owners)
+						hidden, _ := m.Forward(&batch.Batch{InputIDs: mlx.FromValues([]int32{0}, 1, 1), SeqOffsets: []int32{int32(position)}, SeqQueryLens: []int32{1}}, cache.Layers(owners))
 						if got := mlx.Contiguous(hidden.AsType(mlx.DTypeFloat32), false).Floats(); len(got) != 2 || got[0] != 1 || got[1] != 2 || c.Offset() != position+1 {
 							t.Fatal("legacy forward values or offset changed")
 						}

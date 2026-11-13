@@ -389,14 +389,9 @@ func configureWiredMemory() {
 		"previous", mlx.PrettyBytes(previous))
 }
 
-<<<<<<< HEAD
 // loadTensorsFromManifest loads tensor blobs into a flat map, excluding specified
-// tensors, deduplicating by digest and remapping key suffixes.
-=======
-// loadTensorsFromManifest loads all tensor blobs from the manifest into a
-// flat map, deduplicating by digest. Graph bindings retain physical names;
+// tensors and deduplicating by digest. Graph bindings retain physical names;
 // other models use the legacy suffix remapping.
->>>>>>> 4b9588c0a (mlxrunner: run serialized graphs with load-time preparation)
 //
 // Uses a two-phase approach: first loads all raw tensors, then remaps
 // .bias → _qbias with complete knowledge of which base names have .scale

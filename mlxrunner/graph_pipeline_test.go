@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
@@ -43,12 +44,27 @@ func (m *graphPipelineModel) PrefillChunkSize(position, limit int, caches []cach
 	return 1
 }
 
-func (m *graphPipelineModel) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.Array) {
+func (m *graphPipelineModel) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.Array) {
 	n := b.InputIDs.Dim(1)
 	m.chunks = append(m.chunks, n)
 	caches[0].(*cache.GraphCache).Update([]*mlx.Array{mlx.FromValues([]float32{float32(int(b.SeqOffsets[0]) + n)}, 1)}, int(b.SeqOffsets[0])+n)
 	h := mlx.Zeros(mlx.DTypeBFloat16, 1, n, 2)
 	return h, h
+}
+
+// runGraphPrefill drives the native cursor; it alone schedules and attaches snapshots.
+func runGraphPrefill(ctx context.Context, r *Runner, session *cacheSession, spec *speculationSession, media *requestMedia) (*mlx.Array, int, time.Duration, error) {
+	p := r.newPrefill(session, spec, media)
+	for {
+		done, err := p.step(ctx)
+		if err != nil {
+			return nil, p.position, time.Since(p.started), err
+		}
+		if done {
+			seed := p.seed()
+			return seed, p.position, time.Since(p.started), nil
+		}
+	}
 }
 
 func TestPrefillRespectsGraphProfilesAndSnapshots(t *testing.T) {
@@ -62,7 +78,7 @@ func TestPrefillRespectsGraphProfilesAndSnapshots(t *testing.T) {
 		}
 		session := pc.begin(tokens, nil)
 		r := &Runner{Model: m, cache: pc}
-		seed, position, _, err := r.prefill(context.Background(), session, nil, nil)
+		seed, position, _, err := runGraphPrefill(context.Background(), r, session, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,7 +131,7 @@ func TestGraphTensorLoaderPreservesPhysicalBindings(t *testing.T) {
 			t.Fatal(err)
 		}
 		root := &model.Root{Manifest: &manifest.Manifest{Layers: []manifest.Layer{layer}}}
-		legacy, err := loadTensorsFromManifest(root)
+		legacy, err := loadTensorsFromManifest(root, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -128,7 +144,7 @@ func TestGraphTensorLoaderPreservesPhysicalBindings(t *testing.T) {
 		}
 		marker.Name = "graph.json"
 		root.Manifest.Layers = append(root.Manifest.Layers, marker)
-		loaded, err := loadTensorsFromManifest(root)
+		loaded, err := loadTensorsFromManifest(root, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

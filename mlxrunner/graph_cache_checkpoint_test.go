@@ -63,8 +63,8 @@ func TestGraphCacheCheckpointQwen(t *testing.T) {
 			for step, query := range []int{256, 64, 16, 1, 1, 1} {
 				mlx.Scoped(func() {
 					b := graphCheckpointBatch(position, graphCheckpointTokens(position, query))
-					want, _ := reference.Model.Forward(b, old)
-					got, _ := candidate.Model.Forward(b, owners)
+					want, _ := reference.Model.Forward(b, cache.Layers(old))
+					got, _ := candidate.Model.Forward(b, cache.Layers(owners))
 					comparisons += graphCheckpointOutputs(t, fmt.Sprintf("Qwen step=%d query=%d", step, query), reference.Model, candidate.Model, want, got)
 				})
 				position += query
@@ -159,13 +159,13 @@ func TestGraphCacheCheckpointGemma(t *testing.T) {
 				mlx.Scoped(func() {
 					b := graphCheckpointBatch(position, graphCheckpointTokens(position, expected.query))
 					// The legacy Forward computes its own K/V and advances its own concrete writers.
-					want, _ := reference.Model.Forward(b, original)
+					want, _ := reference.Model.Forward(b, cache.Layers(original))
 					for i, c := range owners {
 						if c.Offset() != position {
 							t.Fatalf("legacy forward advanced candidate owner %d", i)
 						}
 					}
-					got, _ := candidate.Model.Forward(b, owners)
+					got, _ := candidate.Model.Forward(b, cache.Layers(owners))
 					comparisons += graphCheckpointOutputs(t, fmt.Sprintf("Gemma step=%d query=%d", step, expected.query), reference.Model, candidate.Model, want, got)
 				})
 				position += expected.query
@@ -247,7 +247,7 @@ func TestGraphCacheCheckpointPrefixLifecycle(t *testing.T) {
 					cancel()
 				}}
 				defer func() { r.Model = m }()
-				_, _, _, err := r.prefill(ctx, session, nil, nil)
+				_, _, _, err := runGraphPrefill(ctx, r, session, nil, nil)
 				if !errors.Is(err, context.Canceled) || calls != 1 {
 					t.Fatalf("interrupted real prefill: calls=%d error=%v", calls, err)
 				}
@@ -523,7 +523,7 @@ func graphCheckpointLoad(t *mlxtest.T, root *model.Root) *Runner {
 		}
 		r.Model = m
 		// Invoke each root's actual loader: graph physical keys and legacy suffixes differ.
-		tensors, err := loadTensorsFromManifest(root)
+		tensors, err := loadTensorsFromManifest(root, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -747,7 +747,7 @@ type graphCheckpointObserver struct {
 	after func(*batch.Batch, *mlx.Array)
 }
 
-func (m *graphCheckpointObserver) Forward(b *batch.Batch, owners []cache.Cache) (*mlx.Array, *mlx.Array) {
+func (m *graphCheckpointObserver) Forward(b *batch.Batch, owners []cache.Layer) (*mlx.Array, *mlx.Array) {
 	hidden, aux := m.Model.Forward(b, owners)
 	m.after(b, hidden)
 	return hidden, aux
@@ -789,7 +789,7 @@ func graphCheckpointPrefill(t *mlxtest.T, r *Runner, m *graphmodel.Model, tokens
 		calls = append(calls, graphCheckpointHidden{position: int(b.SeqOffsets[0]), shape: hidden.Dims(), dtype: hidden.DType(), values: slices.Clone(graphCacheModelValues(hidden))})
 	}}
 	defer func() { r.Model = m }()
-	seed, position, _, err := r.prefill(context.Background(), session, nil, nil)
+	seed, position, _, err := runGraphPrefill(context.Background(), r, session, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

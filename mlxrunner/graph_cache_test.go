@@ -108,7 +108,7 @@ func TestGraphCacheModelPrefill(t *testing.T) {
 			}
 			session := r.cache.begin(tokens, nil)
 			defer session.close()
-			seed, position, _, err := r.prefill(context.Background(), session, nil, nil)
+			seed, position, _, err := runGraphPrefill(context.Background(), r, session, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -156,7 +156,7 @@ func TestGraphCacheModelRejectsLastOutput(t *testing.T) {
 			var failure any
 			func() {
 				defer func() { failure = recover() }()
-				m.Forward(&batch.Batch{InputIDs: mlx.FromValues([]int32{0}, 1, 1), SeqOffsets: []int32{0}, SeqQueryLens: []int32{1}}, owners)
+				m.Forward(&batch.Batch{InputIDs: mlx.FromValues([]int32{0}, 1, 1), SeqOffsets: []int32{0}, SeqQueryLens: []int32{1}}, cache.Layers(owners))
 			}()
 			if failure == nil || !strings.Contains(fmt.Sprint(failure), `state "cursor": graph cache shape/dtype mismatch`) {
 				t.Fatalf("wrong output rejection: %v", failure)
@@ -221,7 +221,7 @@ func graphCacheModelDrive(t *mlxtest.T, m model.Model, owners []cache.Cache, que
 			conv := mlx.FromValues(cumulative[:], 1, 1, 2).AsType(mlx.DTypeBFloat16)
 			delta := mlx.FromValues([]float32{2 * cumulative[0], 2 * cumulative[1]}, 1, 1, 1, 2)
 			reference[2].(*cache.RecurrentCache).Put(b, []*mlx.Array{conv}, []*mlx.Array{delta})
-			hidden, aux := m.Forward(b, owners)
+			hidden, aux := m.Forward(b, cache.Layers(owners))
 			marker := float32(32)
 			if query == 1 {
 				marker = 0

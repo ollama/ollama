@@ -164,7 +164,7 @@ func TestGraphContextCheckpointPrefixLifecycleV4(t *testing.T) {
 					cancel()
 				}}
 				defer func() { r.Model = m }()
-				_, _, _, err := r.prefill(ctx, session, nil, nil)
+				_, _, _, err := runGraphPrefill(ctx, r, session, nil, nil)
 				if !errors.Is(err, context.Canceled) || calls != 1 {
 					t.Fatalf("interrupted real prefill: calls=%d error=%v", calls, err)
 				}
@@ -312,13 +312,13 @@ func graphContextCheckpointTrajectory(t *mlxtest.T, candidate, reference *Runner
 		layouts = graphContextCheckpointPlan(t, d, layouts, position, query)
 		mlx.Scoped(func() {
 			b := graphCheckpointBatch(position, graphCheckpointTokens(position, query))
-			want, _ := reference.Model.Forward(b, original)
+			want, _ := reference.Model.Forward(b, cache.Layers(original))
 			for i, owner := range owners {
 				if owner.Offset() != position {
 					t.Fatalf("reference Forward advanced candidate owner %d", i)
 				}
 			}
-			got, _ := candidate.Model.Forward(b, owners)
+			got, _ := candidate.Model.Forward(b, cache.Layers(owners))
 			comparisons += graphCheckpointOutputs(t, fmt.Sprintf("V4 step=%d query=%d position=%d", step, query, position), reference.Model, candidate.Model, want, got)
 		})
 		position += query
@@ -419,7 +419,7 @@ func graphContextCheckpointCheckLayouts(t *mlxtest.T, d contract.Descriptor, own
 }
 
 func graphContextCheckpointQueueBoundaries(session *cacheSession) {
-	// Runner.prefill alone arms owners. Add boundaries, never schedule twice.
+	// The native prefill cursor alone arms owners. Add boundaries, never schedule twice.
 	base := session.cache.minCacheOffset()
 	for _, offset := range []int{2048, 2049, 2050, 2051, 2052, 2055} {
 		if offset <= base || offset > len(session.inputs) {
@@ -465,7 +465,7 @@ func graphContextCheckpointPrefill(t *mlxtest.T, r *Runner, m *graphmodel.Model,
 		calls = append(calls, graphCheckpointHidden{position: position, shape: hidden.Dims(), dtype: hidden.DType(), values: slices.Clone(graphCacheModelValues(hidden))})
 	}}
 	defer func() { r.Model = m }()
-	seed, position, _, err := r.prefill(context.Background(), session, nil, nil)
+	seed, position, _, err := runGraphPrefill(context.Background(), r, session, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -327,8 +327,8 @@ func (m *Model) PrefillChunkSize(position, limit int, caches []cache.Cache) int 
 	return best
 }
 
-func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.Array) {
-	return m.forward(b, m.targetCaches(caches), false)
+func (m *Model) Forward(b *batch.Batch, layers []cache.Layer) (*mlx.Array, *mlx.Array) {
+	return m.forward(b, m.targetCaches(requestCaches(layers)), false)
 }
 
 func (m *Model) forward(b *batch.Batch, caches []cache.Cache, draft bool) (*mlx.Array, *mlx.Array) {
@@ -537,6 +537,7 @@ func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 
 func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 func (m *Model) MaxContextLength() int           { return m.descriptor.ContextLength }
+func (m *Model) MaxConcurrentRequests() int      { return 1 }
 
 type inlineDraft Model
 
@@ -555,8 +556,8 @@ func (m *inlineDraft) Unembed(hidden *mlx.Array) *mlx.Array {
 	return (*Model)(m).Unembed(hidden)
 }
 
-func (m *inlineDraft) Forward(b *batch.Batch, _ []cache.Cache, draftCaches []cache.Cache) (*mlx.Array, *mlx.Array) {
-	return (*Model)(m).forward(b, draftCaches, true)
+func (m *inlineDraft) Forward(b *batch.Batch, _ []cache.Layer, draftLayers []cache.Layer) (*mlx.Array, *mlx.Array) {
+	return (*Model)(m).forward(b, requestCaches(draftLayers), true)
 }
 
 func (m *Model) Close() {
