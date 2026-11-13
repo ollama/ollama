@@ -1,0 +1,277 @@
+package graph
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Program wires archived functions with append-only SSA array slots.
+type Program struct {
+	Steps   []Step `json:"steps"`
+	Outputs []int  `json:"outputs"`
+}
+
+type Step struct {
+	Inputs []int      `json:"inputs"`
+	Call   *Function  `json:"call,omitempty"`
+	Select *Selection `json:"select,omitempty"`
+	Scan   *Scan      `json:"scan,omitempty"`
+}
+
+// Function is one archived leaf's ordered array signature.
+type Function struct {
+	File        string `json:"file"`
+	SHA256      string `json:"sha256"`
+	Shapeless   bool   `json:"shapeless,omitempty"`
+	InputCount  int    `json:"input_count"`
+	OutputCount int    `json:"output_count"`
+}
+
+type Selection struct {
+	Input int    `json:"input"`
+	Axis  int    `json:"axis"`
+	Cases []Case `json:"cases"`
+}
+
+type Case struct {
+	Min  int       `json:"min"`
+	Max  int       `json:"max"`
+	Call *Function `json:"call,omitempty"`
+	Scan *Scan     `json:"scan,omitempty"`
+}
+
+// Scan prepares full sequences, slices length-one rows, and carries one state.
+// Its outputs are concatenated values, final state, and initial+updated states.
+type Scan struct {
+	Prepare     Function `json:"prepare"`
+	Body        Function `json:"body"`
+	Axis        int      `json:"axis"`
+	StateInput  int      `json:"state_input"`
+	ValueOutput int      `json:"value_output"`
+	StateOutput int      `json:"state_output"`
+}
+
+// GraphFunctions returns unique leaves in first-use order. Validate first to
+// reject conflicting definitions of a filename rather than hiding a conflict.
+func (d Descriptor) GraphFunctions() []Function {
+	var result []Function
+	seen := map[string]bool{}
+	for _, f := range d.graphFunctions() {
+		if !seen[f.File] {
+			result = append(result, f)
+			seen[f.File] = true
+		}
+	}
+	return result
+}
+
+func (d Descriptor) graphFunctions() []Function {
+	var result []Function
+	if p := d.Preparation; p != nil {
+		result = append(result, Function{File: p.File, SHA256: p.SHA256, InputCount: len(p.Inputs), OutputCount: len(p.Outputs)})
+	}
+	for _, p := range d.profiles() {
+		result = append(result, p.functions()...)
+	}
+	return result
+}
+
+func (d Descriptor) profiles() []Profile {
+	profiles := slices.Clone(d.Forward)
+	profiles = append(profiles, d.Verify...)
+	profiles = append(profiles, d.Head)
+	if d.Draft != nil {
+		profiles = append(profiles, d.Draft.Forward...)
+	}
+	return profiles
+}
+
+func (p Profile) functions() []Function {
+	if p.Program == nil {
+		return []Function{{File: p.File, SHA256: p.SHA256, Shapeless: p.Shapeless, InputCount: len(p.Inputs), OutputCount: len(p.Outputs)}}
+	}
+	var result []Function
+	leaf := func(call *Function, scan *Scan) {
+		if call != nil {
+			result = append(result, *call)
+		}
+		if scan != nil {
+			result = append(result, scan.Prepare, scan.Body)
+		}
+	}
+	for _, step := range p.Program.Steps {
+		leaf(step.Call, step.Scan)
+		if step.Select != nil {
+			for _, c := range step.Select.Cases {
+				leaf(c.Call, c.Scan)
+			}
+		}
+	}
+	return result
+}
+
+const (
+	maxProgramSteps  = 8192
+	maxFunctionPorts = 32768 // Weights, preparation outputs, and state/control ports.
+	maxProgramSlots  = 65536
+	maxProgramRefs   = 1 << 20
+)
+
+func (p Profile) validateProgram(context int) error {
+	if err := p.validateQuery(context); err != nil {
+		return err
+	}
+	if p.Program == nil {
+		if p.File == "" || p.SHA256 == "" {
+			return fmt.Errorf("profile requires exactly one file or program")
+		}
+		lo, hi := p.queryBounds()
+		if lo != hi && !p.Shapeless {
+			return fmt.Errorf("ranged file requires shapeless")
+		}
+		return nil
+	}
+	if p.File != "" || p.SHA256 != "" {
+		return fmt.Errorf("profile requires exactly one file or program")
+	}
+	if len(p.Program.Steps) == 0 || len(p.Program.Steps) > maxProgramSteps {
+		return fmt.Errorf("program step count limit")
+	}
+	if len(p.Inputs) > maxFunctionPorts || len(p.Outputs) > maxFunctionPorts {
+		return fmt.Errorf("program port count limit")
+	}
+	slots, refs, operations := len(p.Inputs), len(p.Program.Outputs), len(p.Program.Steps)
+	for i, s := range p.Program.Steps {
+		refs += len(s.Inputs)
+		if len(s.Inputs) > maxFunctionPorts || refs > maxProgramRefs {
+			return fmt.Errorf("program reference count limit")
+		}
+		for _, ref := range s.Inputs {
+			if ref < 0 || ref >= slots {
+				return fmt.Errorf("step %d: invalid backward reference %d", i, ref)
+			}
+		}
+		if s.Select != nil {
+			operations += len(s.Select.Cases)
+		}
+		if operations > maxProgramSteps {
+			return fmt.Errorf("program operation count limit")
+		}
+		count, err := p.validateStep(s)
+		if err != nil {
+			return fmt.Errorf("step %d: %w", i, err)
+		}
+		slots += count
+		if slots > maxProgramSlots {
+			return fmt.Errorf("program slot count limit")
+		}
+	}
+	if len(p.Program.Outputs) != len(p.Outputs) {
+		return fmt.Errorf("program output count mismatch")
+	}
+	for _, ref := range p.Program.Outputs {
+		if ref < 0 || ref >= slots {
+			return fmt.Errorf("program output reference %d out of bounds", ref)
+		}
+	}
+	return nil
+}
+
+func (f Function) validate(inputs int) error {
+	if !validMember(f.File) {
+		return fmt.Errorf("invalid function member %q", f.File)
+	}
+	if !strings.HasSuffix(f.File, ".mlxfn") {
+		return fmt.Errorf("invalid graph member suffix")
+	}
+	if !validDigest(f.SHA256) {
+		return fmt.Errorf("invalid digest for %s", f.File)
+	}
+	if f.InputCount < 0 || f.InputCount > maxFunctionPorts || f.InputCount != inputs {
+		return fmt.Errorf("function input count mismatch/limit")
+	}
+	if f.OutputCount < 1 || f.OutputCount > maxFunctionPorts {
+		return fmt.Errorf("function output count limit")
+	}
+	return nil
+}
+
+func (p Profile) validateStep(s Step) (int, error) {
+	if s.Select == nil {
+		return validateLeaf(s.Call, s.Scan, len(s.Inputs))
+	}
+	if s.Call != nil || s.Scan != nil {
+		return 0, fmt.Errorf("step requires exactly one operation")
+	}
+	sel := s.Select
+	if sel.Input < 0 || sel.Input >= len(s.Inputs) {
+		return 0, fmt.Errorf("invalid selection input")
+	}
+	if sel.Axis < 0 || sel.Axis >= 8 {
+		return 0, fmt.Errorf("invalid selection axis")
+	}
+	if len(sel.Cases) == 0 || len(sel.Cases) > maxProgramSteps {
+		return 0, fmt.Errorf("selection case count limit")
+	}
+	cases := slices.Clone(sel.Cases)
+	slices.SortFunc(cases, func(a, b Case) int { return a.Min - b.Min })
+	lo, hi := p.queryBounds()
+	next, previous, count := lo, 0, 0
+	for _, c := range cases {
+		if c.Min < 1 || c.Min > c.Max || c.Max > 1<<24 {
+			return 0, fmt.Errorf("invalid selection interval")
+		}
+		if c.Min <= previous {
+			return 0, fmt.Errorf("selection interval overlap")
+		}
+		previous = c.Max
+		n, err := validateLeaf(c.Call, c.Scan, len(s.Inputs))
+		if err != nil {
+			return 0, err
+		}
+		if count != 0 && count != n {
+			return 0, fmt.Errorf("selection output count mismatch")
+		}
+		count = n
+		a, b := max(lo, c.Min), min(hi, c.Max)
+		if a <= b {
+			if a != next {
+				return 0, fmt.Errorf("selection coverage gap")
+			}
+			next = b + 1
+		}
+	}
+	if next != hi+1 {
+		return 0, fmt.Errorf("incomplete selection coverage")
+	}
+	return count, nil
+}
+
+func validateLeaf(call *Function, scan *Scan, inputs int) (int, error) {
+	if (call == nil) == (scan == nil) {
+		return 0, fmt.Errorf("require exactly one call or scan")
+	}
+	if call != nil {
+		return call.OutputCount, call.validate(inputs)
+	}
+	if scan.Axis < 0 || scan.Axis >= 8 {
+		return 0, fmt.Errorf("invalid scan axis")
+	}
+	if scan.StateInput < 0 || scan.StateInput >= inputs {
+		return 0, fmt.Errorf("invalid scan state input")
+	}
+	if scan.ValueOutput < 0 || scan.ValueOutput >= 2 || scan.StateOutput < 0 || scan.StateOutput >= 2 || scan.ValueOutput == scan.StateOutput {
+		return 0, fmt.Errorf("invalid scan output indices")
+	}
+	if err := scan.Prepare.validate(inputs); err != nil {
+		return 0, fmt.Errorf("scan prepare: %w", err)
+	}
+	if err := scan.Body.validate(scan.Prepare.OutputCount + 1); err != nil {
+		return 0, fmt.Errorf("scan body: %w", err)
+	}
+	if scan.Body.OutputCount != 2 {
+		return 0, fmt.Errorf("scan body requires exactly two outputs")
+	}
+	return 3, nil
+}

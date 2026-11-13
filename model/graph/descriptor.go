@@ -17,6 +17,7 @@ const (
 	LegacyVersion       = 1
 	CacheVersion        = 3
 	ModelContextVersion = 4
+	MTPVersion          = 5
 	ArchiveLayout       = "mlxfn-64le-query-replay-v1"
 	MaxDescriptorBytes  = 8 << 20
 )
@@ -58,13 +59,16 @@ type HistorySelector struct {
 }
 
 type Profile struct {
-	File        string           `json:"file"`
-	SHA256      string           `json:"sha256"`
-	QueryLength int              `json:"query_length"`
-	Shapeless   bool             `json:"shapeless,omitempty"`
-	Selector    *HistorySelector `json:"selector,omitempty"`
-	Inputs      []Port           `json:"inputs"`
-	Outputs     []Port           `json:"outputs"`
+	File           string           `json:"file"`
+	SHA256         string           `json:"sha256"`
+	QueryLength    int              `json:"query_length"`
+	MinQueryLength int              `json:"min_query_length,omitempty"`
+	MaxQueryLength int              `json:"max_query_length,omitempty"`
+	Shapeless      bool             `json:"shapeless,omitempty"`
+	Selector       *HistorySelector `json:"selector,omitempty"`
+	Program        *Program         `json:"program,omitempty"`
+	Inputs         []Port           `json:"inputs"`
+	Outputs        []Port           `json:"outputs"`
 }
 
 type Preparation struct {
@@ -86,20 +90,20 @@ type Descriptor struct {
 	States              []State      `json:"states"`
 	Caches              []Cache      `json:"caches,omitempty"`
 	Forward             []Profile    `json:"forward"`
+	Verify              []Profile    `json:"verify,omitempty"`
+	Draft               *Draft       `json:"draft,omitempty"`
 	Head                Profile      `json:"head"`
 	Assets              []File       `json:"assets"`
 }
 
-// GraphFiles returns preparation, forward, and head members in execution order.
+// GraphFiles returns the complete unique executable member closure.
 func (d Descriptor) GraphFiles() []File {
-	files := make([]File, 0, len(d.Forward)+2)
-	if d.Preparation != nil {
-		files = append(files, File{File: d.Preparation.File, SHA256: d.Preparation.SHA256})
+	functions := d.GraphFunctions()
+	files := make([]File, 0, len(functions))
+	for _, f := range functions {
+		files = append(files, File{File: f.File, SHA256: f.SHA256})
 	}
-	for _, p := range d.Forward {
-		files = append(files, File{File: p.File, SHA256: p.SHA256})
-	}
-	return append(files, File{File: d.Head.File, SHA256: d.Head.SHA256})
+	return files
 }
 
 // Read rejects malformed declared graphs; callers must not fall back to a model author.
@@ -118,10 +122,16 @@ func Read(r io.Reader, nativeLibrarySHA256 string) (Descriptor, error) {
 	if err := rejectLegacyCacheJSON(data, d.Version); err != nil {
 		return d, err
 	}
+	if err := rejectLegacyMTPJSON(data, d.Version); err != nil {
+		return d, err
+	}
 	return d, d.Validate(nativeLibrarySHA256)
 }
 
 func Encode(d Descriptor) ([]byte, error) {
+	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(d)
 	if err != nil {
 		return nil, err
@@ -160,18 +170,28 @@ func tensorSize(shape []int, dtype string) (int64, error) {
 }
 
 func (d Descriptor) weightSize(shape []int, dtype string) (int64, error) {
-	if (d.Version == CacheVersion || d.Version == ModelContextVersion) && shape != nil && len(shape) == 0 && dtype == "F32" {
+	if (d.Version == CacheVersion || d.Version == ModelContextVersion || d.Version == MTPVersion) && shape != nil && len(shape) == 0 && dtype == "F32" {
 		return 4, nil
 	}
 	return tensorSize(shape, dtype)
 }
 
 func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
-	if d.Version != Version && d.Version != LegacyVersion && d.Version != CacheVersion && d.Version != ModelContextVersion {
+	if d.Version != Version && d.Version != LegacyVersion && d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion {
 		return fmt.Errorf("unsupported graph version %d", d.Version)
 	}
 	if d.Version == LegacyVersion && d.Preparation != nil {
 		return fmt.Errorf("graph version 1 does not support preparation")
+	}
+	if d.Version != MTPVersion {
+		if d.Draft != nil || d.Verify != nil {
+			return fmt.Errorf("MTP fields require version 5")
+		}
+		for _, p := range d.profiles() {
+			if p.Program != nil || p.MinQueryLength != 0 || p.MaxQueryLength != 0 {
+				return fmt.Errorf("MTP fields require version 5")
+			}
+		}
 	}
 	if d.ArchiveLayout != ArchiveLayout {
 		return fmt.Errorf("unsupported archive layout %q", d.ArchiveLayout)
@@ -182,12 +202,11 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 	if d.ContextLength < 1 || d.ContextLength > 1<<20 || d.HiddenSize < 1 || d.HiddenSize > 1<<20 || d.VocabSize < 1 || d.VocabSize > 1<<24 {
 		return fmt.Errorf("invalid model dimensions")
 	}
-	if len(d.Weights) == 0 || len(d.Weights) > 8192 || len(d.States) > 2048 || len(d.Forward) == 0 || len(d.Forward) > 128 || len(d.Assets) > 32 {
+	if len(d.Weights) == 0 || len(d.Weights) > 8192 || len(d.States) > 2048 || len(d.Forward) == 0 || len(d.Forward) > 128 || len(d.Verify) > 128 || len(d.Assets) > 32 {
 		return fmt.Errorf("graph binding count limit")
 	}
 	weights := map[string]Weight{}
 	physical := map[string]Weight{}
-	states := map[string]State{}
 	for _, w := range d.Weights {
 		if !validName(w.Name) || !validName(w.Tensor) || weights[w.Name].Name != "" {
 			return fmt.Errorf("invalid/duplicate weight name %q", w.Name)
@@ -198,7 +217,7 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 		if w.DType != "BF16" && w.DType != "F32" && w.DType != "U32" && w.DType != "U8" {
 			return fmt.Errorf("unsupported weight dtype %s", w.DType)
 		}
-		if old, ok := physical[w.Tensor]; ok && (old.DType != w.DType || !slices.Equal(old.Shape, w.Shape)) {
+		if old, ok := physical[w.Tensor]; ok && (d.Version == MTPVersion || old.DType != w.DType || !slices.Equal(old.Shape, w.Shape)) {
 			return fmt.Errorf("conflicting physical weight %s", w.Tensor)
 		}
 		weights[w.Name], physical[w.Tensor] = w, w
@@ -208,7 +227,15 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 		for i, w := range d.Weights {
 			inputs[i] = Port{Role: "weight", Name: w.Name}
 		}
-		if !slices.Equal(p.Inputs, inputs) {
+		if d.Version == MTPVersion {
+			allowed := map[Port]bool{}
+			for _, port := range inputs {
+				allowed[port] = true
+			}
+			if len(p.Inputs) == 0 || !validPorts(p.Inputs, allowed, nil) {
+				return fmt.Errorf("invalid preparation inputs")
+			}
+		} else if !slices.Equal(p.Inputs, inputs) {
 			return fmt.Errorf("invalid preparation inputs: require all weights in descriptor order")
 		}
 		if len(p.Outputs) == 0 || len(p.Outputs) > 8192 {
@@ -228,22 +255,8 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 			seen[output.Name] = true
 		}
 	}
-	for _, s := range d.States {
-		if !validName(s.Name) || states[s.Name].Name != "" {
-			return fmt.Errorf("invalid/duplicate state name %q", s.Name)
-		}
-		if s.DType != "BF16" && s.DType != "F16" && s.DType != "F32" && s.DType != "I32" {
-			return fmt.Errorf("state %s: unsupported dtype %q", s.Name, s.DType)
-		}
-		if _, err := tensorSize(s.Shape, s.DType); err != nil {
-			return fmt.Errorf("state %s: %w", s.Name, err)
-		}
-		if s.HistoryAxis != nil && (*s.HistoryAxis < 0 || *s.HistoryAxis >= len(s.Shape) || s.Shape[*s.HistoryAxis] != d.ContextLength) {
-			return fmt.Errorf("invalid history axis %s", s.Name)
-		}
-		states[s.Name] = s
-	}
-	if err := d.validateCaches(states); err != nil {
+	states, err := d.validateStates()
+	if err != nil {
 		return err
 	}
 	members := map[string]bool{"graph.json": true}
@@ -267,13 +280,31 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 			return fmt.Errorf("missing asset %s", name)
 		}
 	}
-	for _, f := range d.GraphFiles() {
-		if err := file(f); err != nil {
+	if d.Version == MTPVersion {
+		for _, p := range d.profiles() {
+			if err := p.validateProgram(d.ContextLength); err != nil {
+				return err
+			}
+		}
+	}
+	definitions := map[string]Function{}
+	for _, f := range d.graphFunctions() {
+		if old, ok := definitions[f.File]; ok && d.Version == MTPVersion {
+			if old != f {
+				return fmt.Errorf("conflicting graph function %s", f.File)
+			}
+			continue
+		}
+		definitions[f.File] = f
+		if err := file(File{File: f.File, SHA256: f.SHA256}); err != nil {
 			return err
 		}
 		if !strings.HasSuffix(f.File, ".mlxfn") {
 			return fmt.Errorf("invalid graph member suffix")
 		}
+	}
+	if d.Version == MTPVersion {
+		return d.validateMTP(weights, states)
 	}
 	for _, p := range d.Forward {
 		if p.QueryLength < 1 || p.QueryLength > d.ContextLength || !p.Shapeless {
@@ -372,7 +403,7 @@ func (d Descriptor) validateCoverage() error {
 // SelectForward uses the post-update active extent, never backing capacity.
 // Call on a validated descriptor; query lengths remain exact.
 func (d Descriptor) SelectForward(queryLength, position int) (Profile, error) {
-	if d.Version == CacheVersion || d.Version == ModelContextVersion {
+	if d.Version == CacheVersion || d.Version == ModelContextVersion || d.Version == MTPVersion {
 		return Profile{}, fmt.Errorf("version %d requires planned history extents", d.Version)
 	}
 	if queryLength < 1 || position < 0 || queryLength > d.ContextLength || position > d.ContextLength-queryLength {

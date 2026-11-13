@@ -1,0 +1,280 @@
+package graph
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Draft declares an inline MTP component; physical weights and head are shared.
+type Draft struct {
+	Method       string    `json:"method"`
+	Conditioning string    `json:"conditioning"`
+	States       []State   `json:"states"`
+	Caches       []Cache   `json:"caches"`
+	Forward      []Profile `json:"forward"`
+}
+
+// SelectVerification selects a target capture using the target's planned histories.
+func (d Descriptor) SelectVerification(query int, extents map[string]int) (Profile, error) {
+	if d.Version != MTPVersion {
+		return Profile{}, fmt.Errorf("verification requires version 5")
+	}
+	d.Forward = d.Verify
+	p, err := d.SelectForwardExtents(query, extents)
+	if err != nil {
+		return Profile{}, fmt.Errorf("verification: %w", err)
+	}
+	return p, nil
+}
+
+// SelectDraft uses the draft's independent planned histories, not target caches.
+func (d Descriptor) SelectDraft(query int, extents map[string]int) (Profile, error) {
+	if d.Version != MTPVersion || d.Draft == nil {
+		return Profile{}, fmt.Errorf("draft requires version 5 and a draft declaration")
+	}
+	d.Forward, d.States, d.Caches = d.Draft.Forward, d.Draft.States, d.Draft.Caches
+	p, err := d.SelectForwardExtents(query, extents)
+	if err != nil {
+		return Profile{}, fmt.Errorf("draft: %w", err)
+	}
+	return p, nil
+}
+
+func (d Descriptor) validateMTP(weights map[string]Weight, states map[string]State) error {
+	if err := d.validateMTPProfiles(d.Forward, "forward", states, weights, false); err != nil {
+		return err
+	}
+	if len(d.Verify) > 0 {
+		if err := d.validateMTPProfiles(d.Verify, "verification", states, weights, d.Draft != nil); err != nil {
+			return err
+		}
+	}
+	h := d.Head
+	if h.QueryLength != 1 || h.Selector != nil || !samePorts(h.Outputs, []Port{{Role: "logits", Name: "logits"}}) {
+		return fmt.Errorf("unsupported head contract")
+	}
+	allowed := map[Port]bool{{Role: "hidden", Name: "hidden"}: true}
+	for name := range weights {
+		allowed[Port{Role: "weight", Name: name}] = true
+	}
+	if len(h.Inputs) < 2 || !validPorts(h.Inputs, allowed, []Port{{Role: "hidden", Name: "hidden"}}) {
+		return fmt.Errorf("invalid head ports")
+	}
+	if d.Draft == nil {
+		return nil
+	}
+	if d.Draft.Method != "mtp" {
+		return fmt.Errorf("unsupported draft method %q", d.Draft.Method)
+	}
+	if d.Draft.Conditioning != "normalized_hidden" {
+		return fmt.Errorf("unsupported draft conditioning %q", d.Draft.Conditioning)
+	}
+	if len(d.Verify) == 0 {
+		return fmt.Errorf("draft requires complete target verification coverage")
+	}
+	lo, hi := h.queryBounds()
+	if lo != 1 || hi != d.ContextLength {
+		return fmt.Errorf("incomplete head coverage")
+	}
+	d.Forward, d.States, d.Caches = d.Draft.Forward, d.Draft.States, d.Draft.Caches
+	states, err := d.validateStates()
+	if err != nil {
+		return fmt.Errorf("draft: %w", err)
+	}
+	return d.validateMTPProfiles(d.Forward, "draft", states, weights, true)
+}
+
+func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states map[string]State, weights map[string]Weight, complete bool) error {
+	if len(profiles) == 0 || len(profiles) > 128 {
+		return fmt.Errorf("%s binding count limit", role)
+	}
+	required := []Port{{Role: "tokens", Name: "tokens"}, {Role: "positions", Name: "positions"}}
+	outputs := []Port{{Role: "hidden", Name: "hidden"}}
+	if role == "draft" {
+		required = append(required, Port{Role: "conditioning", Name: "hidden"})
+	}
+	for _, s := range d.States {
+		required = append(required, Port{Role: "state", Name: s.Name})
+		outputs = append(outputs, Port{Role: "state", Name: s.Name})
+		if s.HistoryAxis != nil {
+			required = append(required, Port{Role: "history_write", Name: s.Name}, Port{Role: "history_positions", Name: s.Name})
+		}
+	}
+	if role == "verification" {
+		for _, c := range d.Caches {
+			if c.Kind == "recurrent" {
+				outputs = append(outputs, Port{Role: "boundary", Name: c.Conv}, Port{Role: "boundary", Name: c.Recurrent})
+			}
+		}
+	}
+	allowed := map[Port]bool{}
+	for _, p := range required {
+		allowed[p] = true
+	}
+	for name := range weights {
+		allowed[Port{Role: "weight", Name: name}] = true
+	}
+	if d.Preparation != nil {
+		for _, p := range d.Preparation.Outputs {
+			allowed[Port{Role: "prepared", Name: p.Name}] = true
+		}
+	}
+	for _, p := range profiles {
+		if p.Program == nil && !p.Shapeless {
+			return fmt.Errorf("%s requires shapeless file", role)
+		}
+		if !validPorts(p.Inputs, allowed, required) || !samePorts(p.Outputs, outputs) {
+			return fmt.Errorf("invalid %s ports", role)
+		}
+		if sel := p.Selector; sel != nil {
+			if states[sel.State].HistoryAxis == nil || sel.MinExtent < 1 || sel.MinExtent > sel.MaxExtent || sel.MaxExtent > d.ContextLength {
+				return fmt.Errorf("invalid %s history selector", role)
+			}
+			lo, hi := p.queryBounds()
+			_, upper, err := d.historyBounds(sel.State, hi)
+			if err != nil {
+				return err
+			}
+			if sel.MinExtent < lo || sel.MaxExtent > upper {
+				return fmt.Errorf("%s selector interval outside reachable extent", role)
+			}
+		}
+	}
+	if err := d.validateRangeCoverage(profiles, complete, role != "verification"); err != nil {
+		return fmt.Errorf("%s: %w", role, err)
+	}
+	return nil
+}
+
+func rejectLegacyMTPJSON(data []byte, version int) error {
+	if version < LegacyVersion || version >= MTPVersion {
+		return nil
+	}
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return err
+	}
+	var visit func(any) error
+	visit = func(value any) error {
+		switch v := value.(type) {
+		case map[string]any:
+			for key, child := range v {
+				switch strings.ToLower(key) {
+				case "verify", "draft", "program", "min_query_length", "max_query_length":
+					return fmt.Errorf("MTP fields require version 5")
+				}
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, child := range v {
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return visit(root)
+}
+
+func validPorts(ports []Port, allowed map[Port]bool, required []Port) bool {
+	seen := map[Port]bool{}
+	for _, p := range ports {
+		if seen[p] || !allowed[p] {
+			return false
+		}
+		seen[p] = true
+	}
+	for _, p := range required {
+		if !seen[p] {
+			return false
+		}
+	}
+	return true
+}
+
+// AcceptsQuery tests the declared query interval, or the exact trace length.
+// The profile must belong to a validated descriptor.
+func (p Profile) AcceptsQuery(query int) bool {
+	lo, hi := p.queryBounds()
+	return query > 0 && query >= lo && query <= hi
+}
+
+func (p Profile) queryBounds() (int, int) {
+	if p.MinQueryLength == 0 && p.MaxQueryLength == 0 {
+		return p.QueryLength, p.QueryLength
+	}
+	return p.MinQueryLength, p.MaxQueryLength
+}
+
+func (p Profile) validateQuery(context int) error {
+	lo, hi := p.queryBounds()
+	if lo < 1 || lo > p.QueryLength || p.QueryLength > hi || hi > context {
+		return fmt.Errorf("invalid query range/trace length")
+	}
+	return nil
+}
+
+// Sweep query endpoints, not every possible depth. Within each slab the
+// reachable history union is an interval, so one interval check suffices.
+func (d Descriptor) validateRangeCoverage(profiles []Profile, complete, requireDecode bool) error {
+	bounds := []int{1, d.ContextLength + 1}
+	for _, p := range profiles {
+		lo, hi := p.queryBounds()
+		bounds = append(bounds, lo, hi+1)
+	}
+	slices.Sort(bounds)
+	bounds = slices.Compact(bounds)
+	for i := 0; i+1 < len(bounds); i++ {
+		lo, hi := bounds[i], bounds[i+1]-1
+		var group []Profile
+		for _, p := range profiles {
+			if p.AcceptsQuery(lo) {
+				group = append(group, p)
+			}
+		}
+		if len(group) == 0 {
+			if complete || requireDecode && lo == 1 {
+				return fmt.Errorf("query coverage gap at %d", lo)
+			}
+			continue
+		}
+		if len(group) == 1 && group[0].Selector == nil {
+			continue
+		}
+		first := group[0].Selector
+		if first == nil {
+			return fmt.Errorf("coverage overlap/inconsistent selector identity at query %d", lo)
+		}
+		_, upper, err := d.historyBounds(first.State, hi)
+		if err != nil {
+			return err
+		}
+		var intervals [][2]int
+		for _, p := range group {
+			if p.Selector == nil || p.Selector.State != first.State {
+				return fmt.Errorf("coverage overlap/inconsistent selector identity at query %d", lo)
+			}
+			a, b := max(lo, p.Selector.MinExtent), min(upper, p.Selector.MaxExtent)
+			if a <= b {
+				intervals = append(intervals, [2]int{a, b})
+			}
+		}
+		slices.SortFunc(intervals, func(a, b [2]int) int { return a[0] - b[0] })
+		next := lo
+		for _, interval := range intervals {
+			if interval[0] != next {
+				return fmt.Errorf("history coverage gap/overlap at query %d", lo)
+			}
+			next = interval[1] + 1
+		}
+		if next != upper+1 {
+			return fmt.Errorf("incomplete history coverage at query %d", lo)
+		}
+	}
+	return nil
+}

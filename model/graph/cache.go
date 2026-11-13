@@ -49,7 +49,7 @@ func rejectLegacyCacheJSON(data []byte, version int) error {
 }
 
 func (d Descriptor) validateCaches(states map[string]State) error {
-	if d.Version != CacheVersion && d.Version != ModelContextVersion {
+	if d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion {
 		if d.Caches != nil {
 			return fmt.Errorf("cache bindings require version 3")
 		}
@@ -121,8 +121,8 @@ func (d Descriptor) validateCaches(states map[string]State) error {
 		}
 	}
 	for _, s := range d.States {
-		if d.Version == ModelContextVersion && s.Cursor != "" {
-			return fmt.Errorf("version 4 forbids cursor references: %s", s.Name)
+		if (d.Version == ModelContextVersion || d.Version == MTPVersion) && s.Cursor != "" {
+			return fmt.Errorf("version %d forbids cursor references: %s", d.Version, s.Name)
 		}
 		if components[s.Name] == "" && cursors[s.Name] == "" {
 			return fmt.Errorf("unbound state %q", s.Name)
@@ -159,6 +159,29 @@ func (d Descriptor) validateCaches(states map[string]State) error {
 		}
 	}
 	return nil
+}
+
+func (d Descriptor) validateStates() (map[string]State, error) {
+	if len(d.States) > 2048 {
+		return nil, fmt.Errorf("state binding count limit")
+	}
+	states := map[string]State{}
+	for _, s := range d.States {
+		if !validName(s.Name) || states[s.Name].Name != "" {
+			return nil, fmt.Errorf("invalid/duplicate state name %q", s.Name)
+		}
+		if s.DType != "BF16" && s.DType != "F16" && s.DType != "F32" && s.DType != "I32" {
+			return nil, fmt.Errorf("state %s: unsupported dtype %q", s.Name, s.DType)
+		}
+		if _, err := tensorSize(s.Shape, s.DType); err != nil {
+			return nil, fmt.Errorf("state %s: %w", s.Name, err)
+		}
+		if s.HistoryAxis != nil && (*s.HistoryAxis < 0 || *s.HistoryAxis >= len(s.Shape) || s.Shape[*s.HistoryAxis] != d.ContextLength) {
+			return nil, fmt.Errorf("invalid history axis %s", s.Name)
+		}
+		states[s.Name] = s
+	}
+	return states, d.validateCaches(states)
 }
 
 func cacheFloat(dtype string) bool { return dtype == "BF16" || dtype == "F16" || dtype == "F32" }

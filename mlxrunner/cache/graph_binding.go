@@ -23,13 +23,27 @@ type graphOwner struct {
 }
 
 func NewGraphBindings(d contract.Descriptor) (*GraphBindings, error) {
-	if d.Version != contract.CacheVersion && d.Version != contract.ModelContextVersion {
-		return nil, fmt.Errorf("cache bindings require version 3 or 4")
+	if d.Version != contract.CacheVersion && d.Version != contract.ModelContextVersion && d.Version != contract.MTPVersion {
+		return nil, fmt.Errorf("cache bindings require version 3, 4 or 5")
 	}
 	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
 		return nil, err
 	}
-	g := &GraphBindings{capacity: d.ContextLength, states: slices.Clone(d.States)}
+	return newGraphBindings(d.ContextLength, d.States, d.Caches), nil
+}
+
+func NewGraphDraftBindings(d contract.Descriptor) (*GraphBindings, error) {
+	if d.Version != contract.MTPVersion || d.Draft == nil {
+		return nil, fmt.Errorf("draft cache bindings require a version 5 draft")
+	}
+	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
+		return nil, err
+	}
+	return newGraphBindings(d.ContextLength, d.Draft.States, d.Draft.Caches), nil
+}
+
+func newGraphBindings(capacity int, states []contract.State, caches []contract.Cache) *GraphBindings {
+	g := &GraphBindings{capacity: capacity, states: slices.Clone(states)}
 	indices := make(map[string]int, len(g.states))
 	for i := range g.states {
 		s := &g.states[i]
@@ -40,7 +54,7 @@ func NewGraphBindings(d contract.Descriptor) (*GraphBindings, error) {
 		}
 		indices[s.Name] = i
 	}
-	for _, owner := range d.Caches {
+	for _, owner := range caches {
 		o := graphOwner{declaration: owner, first: indices[owner.Key], second: indices[owner.Value]}
 		if owner.Kind == "recurrent" {
 			o.first, o.second = indices[owner.Conv], indices[owner.Recurrent]
@@ -52,7 +66,7 @@ func NewGraphBindings(d contract.Descriptor) (*GraphBindings, error) {
 		}
 		g.owners = append(g.owners, o)
 	}
-	return g, nil
+	return g
 }
 
 func (g *GraphBindings) NewCaches() []Cache {
@@ -71,15 +85,30 @@ func (g *GraphBindings) NewCaches() []Cache {
 	return caches
 }
 
+// NeedsVerification reports whether the batch crosses a recurrent snapshot boundary.
+func (g *GraphBindings) NeedsVerification(b *batch.Batch, caches []Cache) (bool, error) {
+	if _, err := g.plan(b, caches, true); err != nil {
+		return false, err
+	}
+	for i, owner := range g.owners {
+		if owner.declaration.Kind == "recurrent" && len(caches[i].(*RecurrentCache).SnapshotSplits(int(b.SeqQueryLens[0]))) != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// PrepareVerification prepares a call with packed recurrent boundary outputs.
+func (g *GraphBindings) PrepareVerification(b *batch.Batch, caches []Cache) (*GraphCall, error) {
+	return g.prepare(b, caches, true)
+}
+
 func (g *GraphBindings) Prepare(b *batch.Batch, caches []Cache) (*GraphCall, error) {
-	if b == nil || b.InputIDs == nil || len(b.SeqOffsets) != 1 || len(b.SeqQueryLens) != 1 {
-		return nil, fmt.Errorf("graph cache bindings require one sequence")
-	}
-	position, query := int(b.SeqOffsets[0]), int(b.SeqQueryLens[0])
-	if position < 0 || query < 1 || position > g.capacity-query || b.InputIDs.DType() != mlx.DTypeInt32 || !slices.Equal(b.InputIDs.Dims(), []int{1, query}) {
-		return nil, fmt.Errorf("invalid graph cache batch")
-	}
-	plans, err := g.plan(caches, position, query)
+	return g.prepare(b, caches, false)
+}
+
+func (g *GraphBindings) prepare(b *batch.Batch, caches []Cache, verification bool) (*GraphCall, error) {
+	plans, err := g.plan(b, caches, verification)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +149,14 @@ func (g *GraphBindings) Prepare(b *batch.Batch, caches []Cache) (*GraphCall, err
 	return c, nil
 }
 
-func (g *GraphBindings) plan(caches []Cache, position, query int) ([]contract.HistoryPlan, error) {
+func (g *GraphBindings) plan(b *batch.Batch, caches []Cache, verification bool) ([]contract.HistoryPlan, error) {
+	if b == nil || b.InputIDs == nil || len(b.SeqOffsets) != 1 || len(b.SeqQueryLens) != 1 {
+		return nil, fmt.Errorf("graph cache bindings require one sequence")
+	}
+	position, query := int(b.SeqOffsets[0]), int(b.SeqQueryLens[0])
+	if position < 0 || query < 1 || position > g.capacity-query || b.InputIDs.DType() != mlx.DTypeInt32 || !slices.Equal(b.InputIDs.Dims(), []int{1, query}) {
+		return nil, fmt.Errorf("invalid graph cache batch")
+	}
 	if len(caches) != len(g.owners) {
 		return nil, fmt.Errorf("graph cache owner count mismatch")
 	}
@@ -140,7 +176,7 @@ func (g *GraphBindings) plan(caches []Cache, position, query int) ([]contract.Hi
 		}
 		if owner.declaration.Kind == "recurrent" {
 			c := caches[i].(*RecurrentCache)
-			if len(c.SnapshotSplits(query)) != 0 {
+			if !verification && len(c.SnapshotSplits(query)) != 0 {
 				return nil, fmt.Errorf("cache %q: forward crosses an interior snapshot boundary", owner.declaration.Name)
 			}
 			conv, delta := g.states[owner.first].Shape, g.states[owner.second].Shape
@@ -340,7 +376,16 @@ type GraphCall struct {
 	published, closed bool
 }
 
+// PublishVerification consumes [query+1]+state.Shape boundary tensors by state name.
+func (c *GraphCall) PublishVerification(states []*mlx.Array, boundaries map[string]*mlx.Array) error {
+	return c.publish(states, boundaries, true)
+}
+
 func (c *GraphCall) Publish(states []*mlx.Array) error {
+	return c.publish(states, nil, false)
+}
+
+func (c *GraphCall) publish(states []*mlx.Array, boundaries map[string]*mlx.Array, verification bool) error {
 	if c.closed || c.published {
 		return fmt.Errorf("graph cache call is closed or published")
 	}
@@ -348,8 +393,8 @@ func (c *GraphCall) Publish(states []*mlx.Array) error {
 	if len(states) != len(g.states) {
 		return fmt.Errorf("graph cache output count mismatch")
 	}
-	position, query := int(c.batch.SeqOffsets[0]), int(c.batch.SeqQueryLens[0])
-	if _, err := g.plan(c.caches, position, query); err != nil {
+	query := int(c.batch.SeqQueryLens[0])
+	if _, err := g.plan(c.batch, c.caches, verification); err != nil {
 		return err
 	}
 	for i, owner := range g.owners {
@@ -364,9 +409,43 @@ func (c *GraphCall) Publish(states []*mlx.Array) error {
 			}
 		}
 	}
+	if verification {
+		names := make(map[string]bool)
+		for _, owner := range g.owners {
+			if owner.declaration.Kind != "recurrent" {
+				continue
+			}
+			for _, index := range []int{owner.first, owner.second} {
+				state := g.states[index]
+				packed := boundaries[state.Name]
+				shape := append([]int{query + 1}, state.Shape...)
+				if packed == nil || packed.DType() != graphStateType(state.DType) || !slices.Equal(packed.Dims(), shape) {
+					return fmt.Errorf("boundary %q: graph cache shape/dtype mismatch", state.Name)
+				}
+				names[state.Name] = true
+			}
+		}
+		for name := range boundaries {
+			if !names[name] {
+				return fmt.Errorf("unknown graph cache boundary %q", name)
+			}
+		}
+	}
 	for i, owner := range g.owners {
 		if owner.declaration.Kind == "recurrent" {
-			c.caches[i].(*RecurrentCache).Put(c.batch, []*mlx.Array{states[owner.first]}, []*mlx.Array{states[owner.second]})
+			cache := c.caches[i].(*RecurrentCache)
+			var conv, delta []*mlx.Array
+			if verification {
+				// Read the current schedule: it may have changed since preparation.
+				for _, split := range cache.SnapshotSplits(query) {
+					index := mlx.FromValue(split)
+					convState := boundaries[g.states[owner.first].Name].TakeAxis(index, 0)
+					deltaState := boundaries[g.states[owner.second].Name].TakeAxis(index, 0)
+					c.scope.Attach(index, convState, deltaState)
+					conv, delta = append(conv, convState), append(delta, deltaState)
+				}
+			}
+			cache.Put(c.batch, append(conv, states[owner.first]), append(delta, states[owner.second]))
 			continue
 		}
 		write := c.plans[i].Write

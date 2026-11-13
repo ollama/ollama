@@ -46,6 +46,99 @@ func writeFixture(t *testing.T) (string, Descriptor) {
 	return dir, d
 }
 
+func TestMTPCompleteMemberAdmission(t *testing.T) {
+	d := mtpFixture(t)
+	d.Forward = selectionProgramFixture(t).Forward
+	dir, base := writeFixture(t)
+	d.Assets = base.Assets
+	write := func(name string, data []byte) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	header := []byte(`{"mtp.weight":{"dtype":"BF16","shape":[4,4],"data_offsets":[0,32]}}`)
+	data := binary.LittleEndian.AppendUint64(nil, uint64(len(header)))
+	data = append(data, header...)
+	data = append(data, make([]byte, 32)...)
+	write("mtp.safetensors", data)
+	index := []byte(`{"weight_map":{"model.embed_tokens.weight":"weights.safetensors","mtp.weight":"mtp.safetensors"}}`)
+	for i := range d.Assets {
+		if d.Assets[i].File == "model.safetensors.index.json" {
+			d.Assets[i].SHA256 = write(d.Assets[i].File, index)
+		}
+	}
+	stamp := func(f *Function) { f.SHA256 = write(f.File, []byte("CPU-only metadata fixture: "+f.File)) }
+	d.Preparation.SHA256 = write(d.Preparation.File, []byte("CPU-only preparation fixture"))
+	profiles := []*Profile{&d.Forward[0], &d.Verify[0], &d.Head, &d.Draft.Forward[0]}
+	for _, p := range profiles {
+		if p.Program == nil {
+			p.SHA256 = write(p.File, []byte("CPU-only metadata fixture: "+p.File))
+			continue
+		}
+		leaf := func(f *Function, s *Scan) {
+			if f != nil {
+				stamp(f)
+			}
+			if s != nil {
+				stamp(&s.Prepare)
+				stamp(&s.Body)
+			}
+		}
+		for i := range p.Program.Steps {
+			s := &p.Program.Steps[i]
+			leaf(s.Call, s.Scan)
+			if s.Select != nil {
+				for j := range s.Select.Cases {
+					c := &s.Select.Cases[j]
+					leaf(c.Call, c.Scan)
+				}
+			}
+		}
+	}
+	data, err := Encode(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("graph.json", data)
+	a, err := Admit(dir, testHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"prepare.mlxfn", "stage0.mlxfn", "scan-prepare.mlxfn", "scan-body.mlxfn", "short.mlxfn", "stage1.mlxfn", "verify.mlxfn", "head.mlxfn", "draft.mlxfn"}
+	if len(a.GraphPaths) != len(want) || len(a.WeightPaths) != 2 {
+		t.Fatalf("incomplete admission: %v %v", a.GraphPaths, a.WeightPaths)
+	}
+	for _, name := range want {
+		if filepath.Base(a.GraphPaths[name]) != name {
+			t.Fatalf("missing member %s", name)
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, name)
+			saved, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(name, []byte("corrupt"))
+			if _, err := Admit(dir, testHash); err == nil || !strings.Contains(err.Error(), "digest mismatch for "+name) {
+				t.Fatalf("unvalidated member: %v", err)
+			}
+			if err := a.Recheck(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("untracked member: %v", err)
+			}
+			write(name, saved)
+			// Restoring bytes changes the identity timestamp; take a new baseline.
+			a, err = Admit(dir, testHash)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestScalarWeightAdmissionV5(t *testing.T) { testScalarWeightAdmission(t, mtpRangeFixture) }
+
 func TestAdmitFilesAndPhysicalWeights(t *testing.T) {
 	dir, d := writeFixture(t)
 	a, err := Admit(dir, testHash)
@@ -283,7 +376,7 @@ func TestModelContextAdmissionRejectsBeforeAssetsV4(t *testing.T) {
 		{"negative maximum", "model dimensions", func(d *Descriptor) { d.ContextLength = -1 }},
 		{"oversize maximum", "model dimensions", func(d *Descriptor) { d.ContextLength = 1<<20 + 1 }},
 		{"overflow maximum", "model dimensions", func(d *Descriptor) { d.ContextLength = maxInt }},
-		{"unknown version", "unsupported graph version", func(d *Descriptor) { d.Version = 5 }},
+		{"unknown version", "unsupported graph version", func(d *Descriptor) { d.Version = 99 }},
 		{"no owners", "unbound state", func(d *Descriptor) { d.Caches = nil }},
 		{"duplicate writer", "component ownership", func(d *Descriptor) {
 			c := d.Caches[0]

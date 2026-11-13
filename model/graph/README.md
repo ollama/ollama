@@ -4,7 +4,7 @@ Pure-Go admission; no MLX or author imports. The runner supplies the SHA-256
 of its actual native library, resolves external weight files, and owns arrays.
 This is an exact-binary experimental contract, not a compatibility policy.
 
-The metadata reader and runner support versions 1–4. The Go exporter now emits
+The metadata reader and runner support versions 1–5. The default Go exporter emits
 version 4 with model-derived context and cursor-free engine cache bindings.
 Versions 1 and 2 retain their generic state-holder path; version 3 retains its
 original capacity and cursor contract. Fresh Qwen and Gemma V4 packages pass
@@ -35,7 +35,7 @@ optional `selector` (`state`, inclusive `min_extent`/`max_extent`), and ordered
 `inputs`/`outputs`. Ports are `{role,name}`. Weight/state/history ports reference
 slots by name; tokens/positions/hidden/logits use those literal names. Forward
 returns normalized BF16 `[T,H]` hidden plus every updated state. Head projects
-BF16 `[1,H]` to `[1,V]`; all versions retain a single-row head. Versions 1 and 2
+BF16 `[1,H]` to `[1,V]` in versions 1–4. Versions 1 and 2
 require one BF16 projection weight. Versions 3 and 4 allow a unique, nonempty subset
 of declared source-weight operands, including packed weights, scales, and a scalar
 global scale. It still rejects state/prepared head inputs and extra outputs.
@@ -118,7 +118,7 @@ Prefill clips exact query profiles at the earliest pending snapshot boundary.
 
 `preparation` declares `file`, `sha256`, `inputs`, and `outputs`. It is a
 fixed-shape graph, not a query profile: no query length, selector, or shapeless
-flag. Inputs must be every source weight in descriptor order, role `weight`.
+flag. In V1–V4, inputs must be every source weight in descriptor order, role `weight`.
 Outputs are 1–8192 `{name,shape,dtype}` tensors with unique valid names that do
 not collide with logical source weights. They require bounded rank-1–8
 shapes and BF16/F32/U32/U8 dtypes; scalar preparation outputs remain unsupported.
@@ -134,6 +134,46 @@ calls. Preparation failures fail load; failed load and model close release owned
 preparation resources. This package validates metadata and files only; it never
 executes preparation or verifies numerical equivalence.
 
+## Version 5 programs and MTP
+
+V5 retains V4 cursor-free cache ownership and model-derived context. Earlier
+versions reject V5 fields even when explicitly empty or zero. `Version` remains
+2; producers must opt into `MTPVersion` (5).
+
+A profile may declare an inclusive `min_query_length`/`max_query_length` interval
+containing its trace `query_length`. Without the pair, the query is exact.
+History selection uses planned extents through `SelectForwardExtents`,
+`SelectVerification`, or `SelectDraft`; the position-only legacy selector is not
+valid for engine-owned caches.
+
+Each profile contains either a file/hash or a `program`. Programs use append-only
+SSA array slots: profile inputs come first, each step appends its results, and
+program outputs reference the final profile outputs. A step calls an archived
+function, selects a call/scan by an input dimension, or scans prepared sequences.
+Selections cover the profile query range; producers nominate the dimension that
+carries that query. Each leaf declares its filename, hash, compilation mode,
+and input/output counts.
+
+A scan calls its preparation graph once, slices every prepared output to length
+one along the declared axis, and calls its body with those slices and the carried
+state. Its results are concatenated values, final state, and a leading-axis stack
+of the initial and all updated states. Only structural operations live outside
+the archives; model numerical operations remain in archived functions.
+
+Optional `verify` profiles return normalized hidden, final target states, and
+`boundary` outputs for every recurrent component, shaped `[Q+1]+state.Shape`.
+An optional `draft` declares method `mtp`, conditioning `normalized_hidden`, its
+own states/caches, and forward profiles. Draft inputs include the `conditioning`
+port named `hidden`. Draft weights share the parent's physical weight catalog
+and projection head. Declared MTP requires complete verification, draft, and
+whole-block head query coverage. Physical weight/preparation inputs may be
+declared subsets rather than the entire shared catalog.
+
+`GraphFunctions` and `GraphFiles` enumerate every unique executable leaf,
+including selection branches and scan preparation/body members. Conflicting
+definitions are rejected; admission and identity rechecks cover all members.
+Metadata acceptance alone does not establish native numerical or serving parity.
+
 ## Admission and packaging
 
 Assets bind original config/tokenizer/index bytes by portable filename and hash.
@@ -143,9 +183,9 @@ the directory requires preserving or recreating those external shard references.
 
 Validation gates: bounded strict JSON, contract/version/hash, dimensions/names,
 ports/profile coverage, graph/companion hashes, and selected physical tensor
-headers/index bindings. `Descriptor.GraphFiles()` enumerates optional preparation,
-forward members in descriptor order, then head (not assets). Admission hashes and
-resolves every executable member and includes it in identity `Recheck` checks.
+headers/index bindings. `Descriptor.GraphFiles()` enumerates the complete executable
+closure, including optional preparation and all V5 program leaves (not assets).
+Admission hashes and resolves every executable member and includes it in identity `Recheck` checks.
 Keep the package immutable while admitted: rechecks detect accidental replacement,
 not hostile concurrent writes. Tensor payloads are never read during admission.
 

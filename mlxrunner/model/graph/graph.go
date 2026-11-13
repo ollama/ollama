@@ -27,14 +27,15 @@ func init() {
 type Model struct {
 	Weights []*mlx.Array
 
-	descriptor  contract.Descriptor
-	bindings    *cache.GraphBindings
-	functions   map[string]*mlx.Function
-	parameters  map[string]*mlx.Array
-	prepared    map[string]*mlx.Array
-	preparation *mlx.Scope
-	loaded      bool
-	tok         *tokenizer.Tokenizer
+	descriptor    contract.Descriptor
+	bindings      *cache.GraphBindings
+	draftBindings *cache.GraphBindings
+	functions     map[string]*mlx.Function
+	parameters    map[string]*mlx.Array
+	prepared      map[string]*mlx.Array
+	preparation   *mlx.Scope
+	loaded        bool
+	tok           *tokenizer.Tokenizer
 }
 
 func New(root *model.Root) (_ model.Model, err error) {
@@ -53,7 +54,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
-	if header.Version > contract.ModelContextVersion {
+	if header.Version > contract.MTPVersion {
 		return nil, fmt.Errorf("unsupported graph version %d", header.Version)
 	}
 	d, err := contract.Read(bytes.NewReader(data), header.NativeLibrarySHA256)
@@ -61,10 +62,17 @@ func New(root *model.Root) (_ model.Model, err error) {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
 	var bindings *cache.GraphBindings
-	if d.Version == contract.CacheVersion || d.Version == contract.ModelContextVersion {
+	if d.Version == contract.CacheVersion || d.Version == contract.ModelContextVersion || d.Version == contract.MTPVersion {
 		bindings, err = cache.NewGraphBindings(d)
 		if err != nil {
 			return nil, fmt.Errorf("graph cache bindings: %w", err)
+		}
+	}
+	var draftBindings *cache.GraphBindings
+	if d.Draft != nil {
+		draftBindings, err = cache.NewGraphDraftBindings(d)
+		if err != nil {
+			return nil, fmt.Errorf("graph draft cache bindings: %w", err)
 		}
 	}
 	assets := make(map[string][]byte, len(d.Assets))
@@ -88,10 +96,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 			return nil, err
 		}
 	}
-	profiles := append(slices.Clone(d.Forward), d.Head)
-	if p := d.Preparation; p != nil {
-		profiles = append(profiles, contract.Profile{File: p.File, SHA256: p.SHA256})
-	}
+	profiles := d.GraphFunctions()
 	paths := make(map[string]string, len(profiles))
 	for _, p := range profiles {
 		l, err := member(root, p.File)
@@ -138,7 +143,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 	if fmt.Sprintf("%x", h.Sum(nil)) != d.NativeLibrarySHA256 {
 		return nil, fmt.Errorf("graph requires a different native library build")
 	}
-	m := &Model{descriptor: d, bindings: bindings, functions: make(map[string]*mlx.Function), parameters: make(map[string]*mlx.Array), tok: tok}
+	m := &Model{descriptor: d, bindings: bindings, draftBindings: draftBindings, functions: make(map[string]*mlx.Function), parameters: make(map[string]*mlx.Array), tok: tok}
 	defer func() {
 		if err != nil {
 			m.Close()
@@ -285,7 +290,16 @@ func (m *Model) NewCaches() []cache.Cache {
 	})}
 }
 
+func (m *Model) targetCaches(caches []cache.Cache) []cache.Cache {
+	// Prefix sessions append the inline draft's slots after the target's.
+	if d := m.descriptor.Draft; d != nil && len(caches) == len(m.descriptor.Caches)+len(d.Caches) {
+		return caches[:len(m.descriptor.Caches)]
+	}
+	return caches
+}
+
 func (m *Model) PrefillChunkSize(position, limit int, caches []cache.Cache) int {
+	caches = m.targetCaches(caches)
 	if m.bindings != nil {
 		next, ok, err := m.bindings.NextSnapshotOffset(caches)
 		if err != nil {
@@ -314,23 +328,56 @@ func (m *Model) PrefillChunkSize(position, limit int, caches []cache.Cache) int 
 }
 
 func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.Array) {
+	return m.forward(b, m.targetCaches(caches), false)
+}
+
+func (m *Model) forward(b *batch.Batch, caches []cache.Cache, draft bool) (*mlx.Array, *mlx.Array) {
 	if len(b.SeqOffsets) != 1 || b.InputIDs == nil || b.InputIDs.NumDims() != 2 || b.InputIDs.Dim(0) != 1 || b.InputIDs.DType() != mlx.DTypeInt32 || b.Layout != nil || len(b.Media) != 0 {
 		panic("graph supports single-sequence text batches only")
 	}
 	position, length := int(b.SeqOffsets[0]), b.InputIDs.Dim(1)
+	bindings, states := m.bindings, m.descriptor.States
+	if draft {
+		bindings, states = m.draftBindings, m.descriptor.Draft.States
+		if b.Hidden == nil || b.Hidden.DType() != mlx.DTypeBFloat16 || !slices.Equal(b.Hidden.Dims(), []int{1, length, m.descriptor.HiddenSize}) {
+			panic("invalid graph draft conditioning")
+		}
+	}
 	out := mlx.ScopedArrays(func() []*mlx.Array {
 		var legacy *cache.GraphCache
 		var bound *cache.GraphCall
 		var state []*mlx.Array
 		var p contract.Profile
 		var err error
-		if m.bindings != nil {
-			bound, err = m.bindings.Prepare(b, caches)
+		verification := false
+		if bindings != nil {
+			if !draft && len(m.descriptor.Verify) != 0 {
+				verification, err = bindings.NeedsVerification(b, caches)
+				if err != nil {
+					panic(err)
+				}
+			}
+			if verification {
+				bound, err = bindings.PrepareVerification(b, caches)
+			} else {
+				bound, err = bindings.Prepare(b, caches)
+			}
 			if err != nil {
 				panic(err)
 			}
 			defer bound.Close()
-			p, err = m.descriptor.SelectForwardExtents(length, bound.Extents)
+			switch {
+			case draft:
+				p, err = m.descriptor.SelectDraft(length, bound.Extents)
+			case verification:
+				p, err = m.descriptor.SelectVerification(length, bound.Extents)
+			default:
+				p, err = m.descriptor.SelectForwardExtents(length, bound.Extents)
+				if err != nil && len(m.descriptor.Verify) != 0 {
+					p, err = m.descriptor.SelectVerification(length, bound.Extents)
+					verification = err == nil
+				}
+			}
 			state = bound.States
 		} else {
 			if len(caches) != 1 {
@@ -355,13 +402,16 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 			positions[i] = int32(position + i)
 		}
 		values[contract.Port{Role: "positions", Name: "positions"}] = mlx.FromValues(positions, length)
+		if draft {
+			values[contract.Port{Role: "conditioning", Name: "hidden"}] = b.Hidden.Reshape(length, m.descriptor.HiddenSize)
+		}
 		for name, a := range m.parameters {
 			values[contract.Port{Role: "weight", Name: name}] = a
 		}
 		for name, a := range m.prepared {
 			values[contract.Port{Role: "prepared", Name: name}] = a
 		}
-		for i, s := range m.descriptor.States {
+		for i, s := range states {
 			a := state[i]
 			if bound != nil {
 				if s.HistoryAxis != nil {
@@ -391,7 +441,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 				panic("missing graph input: " + port.Name)
 			}
 		}
-		result, err := m.functions[p.File].CallCompiled(args...)
+		result, err := m.callProfile(p, args)
 		if err != nil {
 			panic(err)
 		}
@@ -407,7 +457,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 			panic("invalid graph hidden output")
 		}
 		next := make([]*mlx.Array, len(state))
-		for i, s := range m.descriptor.States {
+		for i, s := range states {
 			a := outputs[contract.Port{Role: "state", Name: s.Name}]
 			if bound != nil {
 				next[i] = a
@@ -432,7 +482,18 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 			next[i] = a
 		}
 		if bound != nil {
-			if err := bound.Publish(next); err != nil {
+			if verification {
+				boundaries := make(map[string]*mlx.Array)
+				for port, a := range outputs {
+					if port.Role == "boundary" {
+						boundaries[port.Name] = a
+					}
+				}
+				err = bound.PublishVerification(next, boundaries)
+			} else {
+				err = bound.Publish(next)
+			}
+			if err != nil {
 				panic(err)
 			}
 		} else {
@@ -444,23 +505,30 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (*mlx.Array, *mlx.
 }
 
 func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
-	if hidden.Size() != m.descriptor.HiddenSize {
+	if hidden == nil || hidden.NumDims() == 0 || hidden.Dims()[hidden.NumDims()-1] != m.descriptor.HiddenSize {
+		panic("invalid graph head hidden shape")
+	}
+	if m.descriptor.Version != contract.MTPVersion && hidden.Size() != m.descriptor.HiddenSize {
 		panic("graph head supports a single hidden row")
 	}
 	p := m.descriptor.Head
+	rows := hidden.Size() / m.descriptor.HiddenSize
+	if !p.AcceptsQuery(rows) {
+		panic("graph head does not cover hidden row count")
+	}
 	args := make([]*mlx.Array, len(p.Inputs))
 	for i, port := range p.Inputs {
 		if port.Role == "hidden" {
-			args[i] = hidden.Reshape(1, m.descriptor.HiddenSize)
+			args[i] = hidden.Reshape(rows, m.descriptor.HiddenSize)
 		} else {
 			args[i] = m.parameters[port.Name]
 		}
 	}
-	out, err := m.functions[p.File].CallCompiled(args...)
+	out, err := m.callProfile(p, args)
 	if err != nil {
 		panic(err)
 	}
-	if len(out) != 1 || !slices.Equal(out[0].Dims(), []int{1, m.descriptor.VocabSize}) {
+	if len(out) != 1 || !slices.Equal(out[0].Dims(), []int{rows, m.descriptor.VocabSize}) {
 		panic("invalid graph head output")
 	}
 	shape := append(slices.Clone(hidden.Dims()[:hidden.NumDims()-1]), m.descriptor.VocabSize)
@@ -470,6 +538,27 @@ func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 func (m *Model) MaxContextLength() int           { return m.descriptor.ContextLength }
 
+type inlineDraft Model
+
+func (m *Model) SelfDraft() model.DraftModel {
+	if !m.loaded || m.draftBindings == nil || m.functions == nil {
+		return nil
+	}
+	return (*inlineDraft)(m)
+}
+
+func (m *inlineDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
+
+func (m *inlineDraft) NewCaches() []cache.Cache { return m.draftBindings.NewCaches() }
+
+func (m *inlineDraft) Unembed(hidden *mlx.Array) *mlx.Array {
+	return (*Model)(m).Unembed(hidden)
+}
+
+func (m *inlineDraft) Forward(b *batch.Batch, _ []cache.Cache, draftCaches []cache.Cache) (*mlx.Array, *mlx.Array) {
+	return (*Model)(m).forward(b, draftCaches, true)
+}
+
 func (m *Model) Close() {
 	for _, f := range m.functions {
 		f.Close()
@@ -478,6 +567,11 @@ func (m *Model) Close() {
 	m.preparation.Close()
 	m.preparation = nil
 	m.prepared, m.parameters, m.Weights = nil, nil, nil
+	m.loaded = false
 }
 
-var _ model.Model = (*Model)(nil)
+var (
+	_ model.Model      = (*Model)(nil)
+	_ model.SelfDraft  = (*Model)(nil)
+	_ model.DraftModel = (*inlineDraft)(nil)
+)
