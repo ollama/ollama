@@ -746,11 +746,11 @@ func (s *cacheSession) close() {
 
 // reclaimColdHistory responds to observed pressure with released owned storage.
 // Removing only a lazy snapshot's possible future copy does not repay pressure.
-func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[*trieNode]int) int64 {
-	before := mlx.ActiveMemory()
+func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[*trieNode]int, soft bool, activeBytes func() int64) int64 {
+	before := activeBytes()
 	changed := false
-	for int64(before-mlx.ActiveMemory()) < bytes {
-		owner, node, frontier := oldestColdHistory(caches, idle, preferred, true)
+	for before-activeBytes() < bytes {
+		owner, node, frontier := oldestColdHistory(caches, idle, preferred, soft)
 		// Compression feedback yields checkpoints, but only the physical
 		// headroom target may discard an idle slot's final restore point.
 		// Do not skip that frontier to evict a better incoming match instead.
@@ -763,7 +763,23 @@ func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[
 	if changed {
 		mlx.ClearCache()
 	}
-	return int64(before - mlx.ActiveMemory())
+	return before - activeBytes()
+}
+
+// pendingHistoryBytes estimates the deferred snapshot copies reserved by CUDA.
+func pendingHistoryBytes(caches []*prefixCache) int64 {
+	var bytes int64
+	for _, c := range caches {
+		walkNodes(c.root, func(n *trieNode) bool {
+			for _, snap := range n.snapshots {
+				if snap != nil {
+					bytes += int64(cache.PendingCopyBytes(snap))
+				}
+			}
+			return true
+		})
+	}
+	return bytes
 }
 
 // oldestColdHistory selects the oldest eligible checkpoint or inactive leaf.

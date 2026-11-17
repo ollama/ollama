@@ -3,7 +3,14 @@ package mlx
 // #include "generated.h"
 import "C"
 
-import "log/slog"
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+
+	"github.com/ollama/ollama/ml"
+)
 
 type Device struct {
 	ctx C.mlx_device
@@ -37,6 +44,33 @@ func DefaultDevice() Device {
 	}
 
 	return defaultDevice
+}
+
+// ID identifies this GPU in the backend's visible-device order.
+// Device properties and memory observations belong to discover.
+// Non-GPU devices and unknown backends return errors.ErrUnsupported.
+func (d Device) ID() (ml.DeviceID, error) {
+	var kind C.mlx_device_type
+	if err := mlxError(C.mlx_device_get_type(&kind, d.ctx)); err != nil {
+		return ml.DeviceID{}, err
+	}
+	if kind != C.MLX_GPU {
+		return ml.DeviceID{}, fmt.Errorf("%w: selected MLX device is not a GPU", errors.ErrUnsupported)
+	}
+	var index C.int
+	if err := mlxError(C.mlx_device_get_index(&index, d.ctx)); err != nil {
+		return ml.DeviceID{}, err
+	}
+	device := ml.DeviceID{ID: strconv.Itoa(int(index))}
+	switch {
+	case MetalIsAvailable():
+		device.Library = "Metal"
+	case CUDAIsAvailable():
+		device.Library = "CUDA"
+	default:
+		return ml.DeviceID{}, fmt.Errorf("%w: selected MLX GPU backend is unknown", errors.ErrUnsupported)
+	}
+	return device, nil
 }
 
 // GPUIsAvailable returns true if a GPU device is available.

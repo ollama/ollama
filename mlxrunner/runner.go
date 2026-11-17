@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
@@ -126,7 +127,18 @@ type Runner struct {
 }
 
 func (r *Runner) Load(modelName string) error {
-	weights, err := r.loadModel(modelName)
+	var monitor *discover.MemoryMonitor
+	if r.parallel <= 0 {
+		// Only automatic parallelism needs a projected full-context cache size.
+		// Qualify its monitor before building that graph; unsupported devices
+		// keep one-slot sizing. Runtime retention owns a separate monitor,
+		// including when the caller explicitly sets parallelism.
+		monitor, _ = newParallelMemoryMonitor()
+		if monitor != nil {
+			defer monitor.Close()
+		}
+	}
+	weights, err := r.loadModel(modelName, monitor != nil)
 	if err != nil {
 		return err
 	}
@@ -135,11 +147,11 @@ func (r *Runner) Load(modelName string) error {
 	r.weights = mlx.NewScope()
 	r.weights.Attach(weights...)
 	configureWiredMemory()
-	r.configureParallelism()
+	r.configureParallelism(monitor)
 	return nil
 }
 
-func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
+func (r *Runner) loadModel(modelName string, estimateParallelCapacity bool) (weights []*mlx.Array, err error) {
 	weights = mlx.ScopedArrays(func() []*mlx.Array {
 		root, e := model.Open(modelName)
 		if e != nil {
@@ -227,7 +239,7 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		r.Sampler = sample.New(r.contextLength)
 		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
 		var capacity int
-		if r.parallel <= 0 && mlx.MetalIsAvailable() {
+		if estimateParallelCapacity {
 			capacity = parallelContextLength(r.contextLength, r.parallelContext)
 		}
 		width, fullContextBytes := modelShapes(m, draftModel, capacity)
@@ -293,9 +305,11 @@ func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, 
 			b.Hidden = aux
 			draft.Forward(b, cache.Layers(caches), cache.Layers(draftCaches))
 		}
-		checkpoints := (tokens + prefillSnapshotInterval - 1) / prefillSnapshotInterval
+		periodic := (tokens - 1) / prefillSnapshotInterval
 		for _, c := range caches {
-			bytes, ok := cache.EstimateMemory(c, tokens, checkpoints)
+			// Generation can keep near-end, last-full-batch and branch-point
+			// captures in addition to its periodic checkpoints.
+			bytes, ok := cache.EstimateMemory(c, tokens, periodic+3)
 			if !ok || bytes > math.MaxInt64-fullContextBytes {
 				fullContextBytes = 0
 				return
@@ -314,7 +328,7 @@ func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, 
 		}
 		scoreBytes := fullContextBytes + 2*hiddenBytes*int64(tokens)
 		for _, c := range draftCaches {
-			bytes, ok := cache.EstimateMemory(c, tokens, checkpoints)
+			bytes, ok := cache.EstimateMemory(c, tokens, periodic+3)
 			if !ok || bytes > math.MaxInt64-fullContextBytes {
 				fullContextBytes = 0
 				return

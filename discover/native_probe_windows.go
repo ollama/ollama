@@ -142,6 +142,7 @@ func probeCUDADriverWindows() ([]nativeProbeDevice, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer cuda.Release()
 	cuInit, err := findProc(cuda, "cuInit")
 	if err != nil {
 		return nil, err
@@ -195,15 +196,20 @@ func probeCUDADriverWindows() ([]nativeProbeDevice, error) {
 	}
 
 	devices := make([]nativeProbeDevice, 0, int(count))
+	// Discovery can use partial metadata. The memory monitor requires a complete list.
+	var deviceErr error
 	for i := range int(count) {
 		var device int32
 		if ret, _, _ := cuDeviceGet.Call(uintptr(unsafe.Pointer(&device)), uintptr(i)); ret != cuSuccessWindows {
+			deviceErr = errors.Join(deviceErr, fmt.Errorf("cuDeviceGet(%d) failed: %d", i, ret))
 			continue
 		}
 
 		major := cudaDeviceAttributeWindows(cuDeviceGetAttribute, cuDeviceAttributeComputeCapabilityMajorW, device)
 		minor := cudaDeviceAttributeWindows(cuDeviceGetAttribute, cuDeviceAttributeComputeCapabilityMinorW, device)
-		integrated := cudaDeviceAttributeWindows(cuDeviceGetAttribute, cuDeviceAttributeIntegratedW, device) == 1
+		var integrated int32
+		ret, _, _ := cuDeviceGetAttribute.Call(uintptr(unsafe.Pointer(&integrated)), cuDeviceAttributeIntegratedW, uintptr(device))
+		integratedKnown := ret == cuSuccessWindows
 
 		name := make([]byte, 128)
 		cuDeviceGetName.Call(uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)), uintptr(device))
@@ -225,8 +231,8 @@ func probeCUDADriverWindows() ([]nativeProbeDevice, error) {
 			IndexMatchesBackend: true,
 			Description:         byteCString(name),
 			DeviceID:            pci,
-			Integrated:          integrated,
-			IntegratedKnown:     true,
+			Integrated:          integrated == 1,
+			IntegratedKnown:     integratedKnown,
 			TotalMemory:         uint64(total),
 			ComputeMajor:        major,
 			ComputeMinor:        minor,
@@ -236,7 +242,7 @@ func probeCUDADriverWindows() ([]nativeProbeDevice, error) {
 		})
 	}
 
-	return devices, nil
+	return devices, deviceErr
 }
 
 func probeHIPRuntimeWindows(libDirs []string) ([]nativeProbeDevice, error) {
@@ -313,6 +319,7 @@ func probeNVIDIADriverMajorWindows() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer nvml.Release()
 	initFn, err := findProc(nvml, "nvmlInit_v2")
 	if err != nil {
 		return 0, err

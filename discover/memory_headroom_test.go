@@ -1,11 +1,11 @@
-//go:build !darwin
+//go:build !darwin && !linux && !windows
 
 package discover
 
 import "testing"
 
 func TestMemoryMonitorPreservesCPUFallback(t *testing.T) {
-	m, err := NewMemoryMonitor()
+	m, err := NewMemoryMonitor(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

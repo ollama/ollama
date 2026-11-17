@@ -333,26 +333,7 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			Integrated:   isIntegratedLlamaServerDevice(library, deviceIndex, integratedByIndex),
 		}
 		if hasNativeDevice {
-			if nativeDevice.DeviceID != "" {
-				dev.PCIID = nativeDevice.DeviceID
-			}
-			if nativeDevice.IntegratedKnown {
-				dev.Integrated = nativeDevice.Integrated
-			} else {
-				dev.Integrated = dev.Integrated || nativeDevice.Integrated
-			}
-			if dev.ComputeMajor == 0 && nativeDevice.ComputeMajor > 0 {
-				dev.ComputeMajor = nativeDevice.ComputeMajor
-				dev.ComputeMinor = nativeDevice.ComputeMinor
-			}
-			if nativeDevice.CUDADriverMajor > 0 {
-				dev.DriverMajor = nativeDevice.CUDADriverMajor
-				dev.DriverMinor = nativeDevice.CUDADriverMinor
-			}
-			if nativeDevice.NVIDIADriverMajor > 0 {
-				dev.NVIDIADriverMajor = nativeDevice.NVIDIADriverMajor
-			}
-			setROCmGFXTarget(&dev, nativeDevice.GFXTarget)
+			enrichDeviceInfo(&dev, nativeDevice)
 		}
 		setROCmGFXTarget(&dev, rocmGFXOverride)
 		if library == "CUDA" && dev.DriverMajor == 0 && hasCUDARuntime {

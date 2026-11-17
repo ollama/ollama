@@ -30,12 +30,7 @@ func TestAdmissionReclaimsIdleHistory(t *testing.T) {
 		defer r.Sampler.Free()
 		s := &batchScheduler{r: r, slots: make([]*batchSlot, 1)}
 		defer func() {
-			if s.snapshotTimer != nil {
-				s.snapshotTimer.Stop()
-			}
-			if s.memory != nil {
-				s.memory.Close()
-			}
+			s.retention.close()
 			if slot := s.slots[0]; slot != nil {
 				if slot.request != nil {
 					s.finish(slot, context.Canceled)
@@ -50,14 +45,14 @@ func TestAdmissionReclaimsIdleHistory(t *testing.T) {
 				}
 				// Simulate a workspace requirement exceeding host capacity without
 				// allocating it or depending on other processes to create pressure.
-				s.snapshotWorkspace = math.MaxInt64 / 2
+				s.retention.workspace = math.MaxInt64 / 2
 			}
 			req := request{
 				Ctx: ctx, Tokens: tokens, Responses: make(chan CompletionResponse, 8),
 				CompletionRequest: CompletionRequest{Options: api.Options{NumPredict: 2}},
 			}
 			mlx.Scoped(func() { s.admit(req) })
-			if s.snapshotTimer == nil || s.memory == nil {
+			if s.retention == nil || s.retention.checkTimer(true) == nil {
 				t.Fatal("admission did not initialize memory observation")
 			}
 			// Only the unrelated third request finds the history released.
@@ -83,6 +78,45 @@ func TestAdmissionReclaimsIdleHistory(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestMetalRetentionFailureKeepsBoundedFallback(t *testing.T) {
+	for _, parallel := range []int{2, int(maxPagedOutBytes)} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("parallel=%d", parallel), func(t *mlxtest.T) {
+			c := nativeRetentionHistory()
+			defer c.close()
+			beforeBytes, beforeActive := c.pagedOutBytes, mlx.ActiveMemory()
+			mlx.ResetPeakMemory()
+			// A missing monitor represents initialization failure. The large
+			// parallel count forces a one-byte allowance with a tiny fixture.
+			var policy historyRetention = &metalRetention{parallel: parallel}
+			matches := 0
+			limit := policy.trim(retainedHistory{
+				caches: []*prefixCache{c}, idle: []*prefixCache{c},
+				matchingHistory: func() map[*trieNode]int { matches++; return nil },
+			})
+			if want := maxPagedOutBytes / int64(parallel); limit != want || c.limitBytes != want {
+				t.Fatalf("fallback allowance: returned=%d cache=%d want=%d", limit, c.limitBytes, want)
+			}
+			if mlx.PeakMemory() > beforeActive || c.minCacheOffset() != 12 {
+				t.Fatal("fallback allocated or discarded the reusable frontier")
+			}
+			if parallel == 2 && c.pagedOutBytes != beforeBytes {
+				t.Fatal("fallback evicted history within its allowance")
+			}
+			if parallel == 2 && matches != 0 || parallel != 2 && matches != 1 {
+				t.Fatalf("fallback matched history %d times", matches)
+			}
+			if parallel != 2 && c.pagedOutBytes >= beforeBytes {
+				t.Fatal("fallback failed to discard older checkpoints above its allowance")
+			}
+			session := c.beginScore([]int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, nil)
+			defer session.close()
+			if len(session.remaining) != 0 {
+				t.Fatal("fallback frontier lost prefix reuse")
+			}
+		})
+	}
 }
 
 func TestPressureEvictionPreservesSharedPrefix(t *testing.T) {
@@ -190,11 +224,11 @@ func TestRetainedHistoryPressureReleasesLazyBacking(t *testing.T) {
 		}
 		// Saved history shares the live buffers, so room for one copy keeps it.
 		mlx.ClearCache()
-		trimHistory([]*prefixCache{pc}, []*prefixCache{pc}, map[*trieNode]int{}, discover.MemoryHeadroom{AvailableRAM: int64(pc.liveBytes())}, 0)
+		trimMetalHistory([]*prefixCache{pc}, []*prefixCache{pc}, map[*trieNode]int{}, discover.MemoryHeadroom{AvailableRAM: int64(pc.liveBytes())}, 0)
 		if len(pc.root.children) != 1 {
 			t.Fatal("history evicted despite sufficient headroom")
 		}
-		trimHistory([]*prefixCache{pc}, []*prefixCache{pc}, map[*trieNode]int{}, discover.MemoryHeadroom{}, math.MaxInt64/2)
+		trimMetalHistory([]*prefixCache{pc}, []*prefixCache{pc}, map[*trieNode]int{}, discover.MemoryHeadroom{}, math.MaxInt64/2)
 		mlx.DefaultStream().Synchronize()
 		if len(pc.root.children) != 0 || kv.Offset() != 0 {
 			t.Fatal("idle history did not yield under pressure")
@@ -317,13 +351,15 @@ func TestPressureCompactsOldCheckpointsWithoutLosingLatestPrefix(t *testing.T) {
 		before, retained := mlx.ActiveMemory(), c.pagedOutBytes
 		t.Logf("before active=%d retained=%d old=%d", before, retained, saved)
 		mlx.ResetPeakMemory()
-		trimHistory([]*prefixCache{c}, nil, nil, discover.MemoryHeadroom{}, int64(mlx.CacheMemory())+saved)
+		trimMetalHistory([]*prefixCache{c}, nil, nil, discover.MemoryHeadroom{}, int64(mlx.CacheMemory())+saved)
 		if got := mlx.PeakMemory(); got > before {
 			t.Fatalf("pressure compaction allocated: peak %d > %d", got, before)
 		}
 		t.Logf("after active=%d retained=%d path=%d", mlx.ActiveMemory(), c.pagedOutBytes, len(c.activePath))
-		if freed := int64(before - mlx.ActiveMemory()); freed != saved {
-			t.Fatalf("native bytes released=%d, want old checkpoint %d", freed, saved)
+		// Native storage released with a snapshot can exceed its logical tensor
+		// bytes. Check the exact retained-history reduction separately below.
+		if freed := int64(before) - int64(mlx.ActiveMemory()); freed < saved {
+			t.Fatalf("native bytes released=%d, want at least old checkpoint %d", freed, saved)
 		}
 		if c.pagedOutBytes != retained-saved || len(c.activePath) != 3 || c.activePath[2] != frontier {
 			t.Fatal("pressure compaction lost the latest frontier or miscounted saved state")
@@ -358,7 +394,7 @@ func TestRetainedHistoryStopsAfterMeetingLimit(t *testing.T) {
 		storageBefore := int64(before + mlx.CacheMemory())
 		memory := discover.MemoryHeadroom{}
 		reserve := int64(mlx.CacheMemory()) + 1
-		trimHistory([]*prefixCache{c}, nil, nil, memory, reserve)
+		trimMetalHistory([]*prefixCache{c}, nil, nil, memory, reserve)
 		if freed := int64(before - mlx.ActiveMemory()); freed < old {
 			t.Fatalf("released %d bytes, want at least the first checkpoint's %d", freed, old)
 		}
@@ -368,7 +404,7 @@ func TestRetainedHistoryStopsAfterMeetingLimit(t *testing.T) {
 		after := mlx.ActiveMemory()
 		// A later host observation credits the storage returned by the first trim.
 		memory.AvailableRAM += storageBefore - int64(after+mlx.CacheMemory())
-		trimHistory([]*prefixCache{c}, nil, nil, memory, reserve)
+		trimMetalHistory([]*prefixCache{c}, nil, nil, memory, reserve)
 		if mlx.ActiveMemory() != after || len(c.activePath) != 3 {
 			t.Fatal("rechecking the same limit discarded more history")
 		}
@@ -418,7 +454,7 @@ func TestRetentionUpdatesIdleCopyReserve(t *testing.T) {
 				memory.FreeMemoryAboveTarget = &immediate
 			}
 			// An unrelated request is arriving.
-			trimHistory(caches, caches, map[*trieNode]int{}, memory, reserve)
+			trimMetalHistory(caches, caches, map[*trieNode]int{}, memory, reserve)
 			if large.minCacheOffset() != 0 {
 				t.Fatal("oldest, larger history was not released")
 			}
@@ -479,17 +515,17 @@ func TestCompressionReclaimsOwnedHistory(t *testing.T) {
 		defer c.close()
 		frontier := c.activePath[len(c.activePath)-1]
 		old := c.activePath[1].snapshotBytes()
-		if got := reclaimColdHistory([]*prefixCache{c}, nil, 0, nil); got != 0 || len(c.activePath) != 4 {
+		if got := reclaimColdHistory([]*prefixCache{c}, nil, 0, nil, true, func() int64 { return int64(mlx.ActiveMemory()) }); got != 0 || len(c.activePath) != 4 {
 			t.Fatal("unchanged compressor triggered reclamation")
 		}
-		if got := reclaimColdHistory([]*prefixCache{c}, nil, old, nil); got < old {
+		if got := reclaimColdHistory([]*prefixCache{c}, nil, old, nil, true, func() int64 { return int64(mlx.ActiveMemory()) }); got < old {
 			t.Fatalf("owned bytes released = %d, want at least %d", got, old)
 		}
 		if c.activePath[len(c.activePath)-1] != frontier {
 			t.Fatal("pressure discarded current frontier")
 		}
 		// Soft pressure keeps the checkpoint before the frontier.
-		trimHistory([]*prefixCache{c}, nil, nil, discover.MemoryHeadroom{ReclaimBytes: math.MaxInt64}, math.MaxInt64/2)
+		trimMetalHistory([]*prefixCache{c}, nil, nil, discover.MemoryHeadroom{ReclaimBytes: math.MaxInt64}, math.MaxInt64/2)
 		session := c.beginScore([]int32{1, 2, 3, 4, 5, 6, 7, 8, 21, 22}, nil)
 		defer session.close()
 		if len(session.remaining) != 2 {
@@ -726,7 +762,7 @@ func TestPressureReclamationWithPendingWork(t *testing.T) {
 		mlx.AsyncEval(outputs...)
 		// Force reclamation without stressing the host. Submitted consumers must
 		// finish before all idle snapshots and live cache buffers are discarded.
-		trimHistory([]*prefixCache{c}, []*prefixCache{c}, map[*trieNode]int{}, discover.MemoryHeadroom{}, math.MaxInt64/2)
+		trimMetalHistory([]*prefixCache{c}, []*prefixCache{c}, map[*trieNode]int{}, discover.MemoryHeadroom{}, math.MaxInt64/2)
 		if c.minCacheOffset() != 0 || c.pagedOutBytes != 0 {
 			t.Fatal("pressure did not release idle history")
 		}
@@ -777,17 +813,17 @@ func TestCompressionPreservesIdleFrontier(t *testing.T) {
 			preferred[n] = 12
 		}
 		caches := []*prefixCache{incoming, unrelated}
-		if freed := reclaimColdHistory(caches, caches, 1, preferred); freed != 0 {
+		if freed := reclaimColdHistory(caches, caches, 1, preferred, true, func() int64 { return int64(mlx.ActiveMemory()) }); freed != 0 {
 			t.Fatalf("compression reclaimed %d bytes past the idle frontier", freed)
 		}
 		if !slices.Equal(before, incoming.activePath) || unrelated.minCacheOffset() == 0 {
 			t.Fatal("compression discarded the frontier or skipped it to evict incoming history")
 		}
-		if freed := reclaimColdHistory([]*prefixCache{unrelated}, []*prefixCache{unrelated}, 1, nil); freed != 0 {
+		if freed := reclaimColdHistory([]*prefixCache{unrelated}, []*prefixCache{unrelated}, 1, nil, true, func() int64 { return int64(mlx.ActiveMemory()) }); freed != 0 {
 			t.Fatalf("idle compression check reclaimed the last restore point: %d bytes", freed)
 		}
 		memory := discover.MemoryHeadroom{AvailableRAM: idleCopyBytes(caches)}
-		trimHistory(caches, caches, preferred, memory, int64(mlx.CacheMemory())+1)
+		trimMetalHistory(caches, caches, preferred, memory, int64(mlx.CacheMemory())+1)
 		if !slices.Equal(before, incoming.activePath) || unrelated.minCacheOffset() != 0 {
 			t.Fatal("physical shortfall did not reclaim the unrelated idle frontier first")
 		}

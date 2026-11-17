@@ -7,6 +7,7 @@ import "C"
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"unsafe"
 )
@@ -90,24 +91,32 @@ func MeasurePeakMemory(f func()) int {
 // for resident Metal allocations.
 func MaxRecommendedWorkingSetSize() (int, error) {
 	info := mlxCheck(C.mlx_device_info_new())
+	defer func() { freeDeviceInfo(info) }() // get populates the initially empty handle.
 	if err := mlxError(C.mlx_device_info_get(&info, DefaultDevice().ctx)); err != nil {
 		return 0, err
 	}
-	defer freeDeviceInfo(info)
-
-	key := C.CString("max_recommended_working_set_size")
+	const name = "max_recommended_working_set_size"
+	key := C.CString(name)
 	defer C.free(unsafe.Pointer(key))
 
 	var size C.size_t
-	rc := C.mlx_device_info_get_size(&size, info, key)
-	if err := lastError(); err != nil {
-		return 0, err
+	if err := mlxError(C.mlx_device_info_get_size(&size, info, key)); err != nil {
+		return 0, fmt.Errorf("MLX device info %q: %w", name, err)
 	}
-	if rc != 0 {
-		// mlx-c reports a missing key with a non-zero return and no message.
-		return 0, fmt.Errorf("mlx: no max_recommended_working_set_size in device info")
+	if uint64(size) > math.MaxInt {
+		return 0, fmt.Errorf("MLX device info %q exceeds signed byte range", name)
 	}
 	return int(size), nil
+}
+
+// MemoryLimit returns MLX's current allocation budget, a guideline for graph
+// evaluation rather than a hard limit. An unlimited budget saturates at MaxInt.
+func MemoryLimit() (int, error) {
+	var limit C.size_t
+	if err := mlxError(C.mlx_get_memory_limit(&limit)); err != nil {
+		return 0, err
+	}
+	return int(min(uint64(limit), uint64(math.MaxInt))), nil
 }
 
 // SetWiredLimit sets the maximum amount of Metal memory MLX keeps resident and

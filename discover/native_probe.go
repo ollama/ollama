@@ -261,3 +261,28 @@ func logNativeProbeFailure(err error, stderr string, libDirs []string) {
 	}
 	slog.Debug("native GPU discovery failed", "error", err, "libDirs", libDirs)
 }
+
+// enrichDeviceInfo applies native identity and capability evidence without
+// replacing the backend's memory estimates or its visible-device identity.
+func enrichDeviceInfo(dev *ml.DeviceInfo, nativeDevice nativeProbeDevice) {
+	if nativeDevice.DeviceID != "" {
+		dev.PCIID = nativeDevice.DeviceID
+	}
+	if nativeDevice.IntegratedKnown {
+		dev.Integrated = nativeDevice.Integrated
+	} else {
+		dev.Integrated = dev.Integrated || nativeDevice.Integrated
+	}
+	if dev.ComputeMajor == 0 && nativeDevice.ComputeMajor > 0 {
+		dev.ComputeMajor = nativeDevice.ComputeMajor
+		dev.ComputeMinor = nativeDevice.ComputeMinor
+	}
+	if nativeDevice.CUDADriverMajor > 0 {
+		dev.DriverMajor = nativeDevice.CUDADriverMajor
+		dev.DriverMinor = nativeDevice.CUDADriverMinor
+	}
+	if nativeDevice.NVIDIADriverMajor > 0 {
+		dev.NVIDIADriverMajor = nativeDevice.NVIDIADriverMajor
+	}
+	setROCmGFXTarget(dev, nativeDevice.GFXTarget)
+}

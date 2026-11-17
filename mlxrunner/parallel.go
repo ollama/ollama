@@ -1,6 +1,8 @@
 package mlxrunner
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/ollama/ollama/discover"
@@ -33,32 +35,53 @@ func defaultParallelism(fullContextBytes, headroom int64) int {
 	return 1
 }
 
-func (r *Runner) configureParallelism() {
+func (r *Runner) configureParallelism(monitor *discover.MemoryMonitor) {
 	if r.parallel > 0 {
 		return
 	}
 	r.parallel = 1
-	// Automatic capacity is qualified on Metal. Other backends retain the
-	// existing serial default until their device budgets are qualified too.
-	if !mlx.MetalIsAvailable() || r.fullContextBytes <= 0 {
+	if r.fullContextBytes <= 0 || monitor == nil {
 		return
 	}
-	limit, err := mlx.MaxRecommendedWorkingSetSize()
+	memory, err := readGPUMemory(monitor)
+	if err == nil && memory.GPU.Integrated && memory.Pressure == discover.PressureUnknown {
+		// Cumulative OS counters need a baseline before reporting activity.
+		// A known first observation, including Metal's, needs no second read.
+		memory, err = readGPUMemory(monitor)
+	}
 	if err != nil {
 		return
 	}
-	monitor, err := discover.NewMemoryMonitor()
+	headroom, err := parallelMemoryHeadroom(memory)
 	if err != nil {
 		return
 	}
-	defer monitor.Close()
-	memory, err := monitor.Read()
-	if err != nil || memory.Pressure >= discover.PressureElevated || memory.FreeMemoryAboveTarget != nil && *memory.FreeMemoryAboveTarget < 0 {
-		return
-	}
-	headroom := min(int64(limit)-int64(mlx.ActiveMemory()), memory.AvailableRAM)
 	r.parallel = defaultParallelism(r.fullContextBytes, headroom)
 	slog.Info("MLX automatic parallelism", "parallel", r.parallel, "context_length", r.contextLength,
 		"projected_context_length", parallelContextLength(r.contextLength, r.parallelContext),
 		"full_context_bytes", r.fullContextBytes, "workspace", parallelWorkspace, "headroom", headroom)
+}
+
+// Startup sizing owns a short-lived monitor, separate from runtime retention's
+// pressure baseline. No observation is consumed before the weights are loaded.
+func newParallelMemoryMonitor() (*discover.MemoryMonitor, error) {
+	device, err := mlx.DefaultDevice().ID()
+	if err != nil {
+		return nil, err
+	}
+	return discover.NewMemoryMonitor(&device)
+}
+
+func parallelMemoryHeadroom(memory discover.MemoryHeadroom) (int64, error) {
+	if memory.GPU == nil {
+		return 0, fmt.Errorf("GPU memory observation unavailable")
+	}
+	switch memory.GPU.Library {
+	case "Metal":
+		return metalParallelHeadroom(memory)
+	case "CUDA":
+		return cudaParallelHeadroom(memory)
+	default:
+		return 0, fmt.Errorf("%w: MLX parallel sizing for %s", errors.ErrUnsupported, memory.GPU.Library)
+	}
 }

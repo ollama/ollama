@@ -52,6 +52,17 @@ type DeviceInfo struct {
 	// FreeMemory is the amount of memory currently available on the device for loading models
 	FreeMemory uint64 `json:"free_memory,omitempty"`
 
+	// RecommendedMemory is the GPU's recommended working-set size in bytes:
+	// the total allocation size expected to perform well. It is not additional
+	// free memory or a hard limit. Nil means no recommendation was sampled.
+	RecommendedMemory *int64 `json:"recommended_memory,omitempty"`
+
+	// MemoryBudget is the OS allowance and usage for GPU memory, in bytes.
+	// On Windows it applies to the calling application, so it must be sampled
+	// in the allocating runner, not the discovery helper. It is separate from
+	// TotalMemory and FreeMemory. Nil means no budget was sampled.
+	MemoryBudget *DeviceMemoryBudget `json:"memory_budget,omitempty"`
+
 	// ComputeMajor is the major version of capabilities of the device
 	// if unsupported by the backend, -1 will be returned
 	ComputeMajor int
@@ -79,6 +90,15 @@ type DeviceInfo struct {
 	// overrides discovered during bootstrap. This is internal server state and
 	// is not serialized.
 	RunnerEnvOverrides map[string]string `json:"-"`
+}
+
+// DeviceMemoryBudget is the OS allowance for keeping GPU allocations in memory.
+// All values are bytes; zero is a real observation, not an unknown value.
+type DeviceMemoryBudget struct {
+	// Limit is the allowance before the OS may need to page allocations out.
+	Limit int64 `json:"limit"`
+	// Used is memory charged against the allowance. It can exceed Limit.
+	Used int64 `json:"used"`
 }
 
 type SystemInfo struct {

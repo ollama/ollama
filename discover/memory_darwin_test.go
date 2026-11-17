@@ -3,7 +3,7 @@ package discover
 import "testing"
 
 func TestMemoryMonitorFirstReadEstablishesBaseline(t *testing.T) {
-	m, err := NewMemoryMonitor()
+	m, err := NewMemoryMonitor(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,8 +30,8 @@ func TestCompressionObservationTracksChanges(t *testing.T) {
 }
 
 func TestMemoryMonitorsHaveIndependentBaselines(t *testing.T) {
-	a, _ := NewMemoryMonitor()
-	b, _ := NewMemoryMonitor()
+	a, _ := NewMemoryMonitor(nil)
+	b, _ := NewMemoryMonitor(nil)
 	defer a.Close()
 	defer b.Close()
 	if a.observeCompression(100) != 0 || b.observeCompression(150) != 0 {
