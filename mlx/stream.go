@@ -79,6 +79,14 @@ func (s Stream) LogValue() slog.Value {
 	return slog.StringValue(C.GoString(mlxCheck(C.mlx_string_data(str))))
 }
 
+// streamCount observes registration without creating a default stream.
+func streamCount() int {
+	streams := mlxCheck(C.mlx_vector_stream_new())
+	defer func() { mlxCheck(C.mlx_vector_stream_free(streams)) }()
+	mlxCheck(C.mlx_get_streams(&streams))
+	return int(mlxCheck(C.mlx_vector_stream_size(streams)))
+}
+
 func DefaultStream() Stream {
 	if !defaultStreamSet {
 		s := mlxCheck(C.mlx_stream_new())

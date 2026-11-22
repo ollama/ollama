@@ -2,8 +2,10 @@ package mlx
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
@@ -65,6 +67,70 @@ func TestGraphExternalInputs(t *testing.T) {
 			t.Fatal("closed compiled import accepted a call")
 		}
 	})
+}
+
+func TestGraphColdImport(t *testing.T) {
+	const fixtureEnv = "OLLAMA_TEST_GRAPH_COLD_IMPORT"
+	if path, child := os.LookupEnv(fixtureEnv); child {
+		withMLXThread(t, func(t *mlxthreadtest.T) {
+			if !GPUIsAvailable() {
+				t.Fatal("cold import requires a GPU")
+			}
+			if got := streamCount(); got != 0 {
+				t.Fatalf("cold import started with %d streams, want none", got)
+			}
+			f, err := Import(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			DefaultStream()
+			if got := streamCount(); got != 1 {
+				t.Fatalf("cold import created %d streams, want one shared default stream", got)
+			}
+			if err := f.Compile(); err != nil {
+				t.Fatal(err)
+			}
+			for _, compiled := range []bool{false, true} {
+				call := f.Call
+				if compiled {
+					call = f.CallCompiled
+				}
+				out, err := call(FromValues([]float32{1, 2}, 2), FromValues([]float32{3, 4}, 2))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(out) != 1 {
+					t.Fatalf("compiled=%t: got %d outputs, want one", compiled, len(out))
+				}
+				Eval(out...)
+				if got := out[0].Floats(); !slices.Equal(got, []float32{4, 6}) {
+					t.Fatalf("compiled=%t: got %v, want [4 6]", compiled, got)
+				}
+			}
+		})
+		return
+	}
+
+	path := filepath.Join(t.TempDir(), "cold.mlxfn")
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		if !GPUIsAvailable() {
+			t.Skip("cold import requires a GPU")
+		}
+		if err := ExportShapeless(path, func(in ...*Array) []*Array {
+			return []*Array{Add(in[0], in[1])}
+		}, Zeros(DTypeFloat32, 2), Zeros(DTypeFloat32, 2)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Export in the parent so the importer has no pre-existing streams.
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestGraphColdImport$", "-test.v", "-test.timeout=30s")
+	cmd.Env = append(os.Environ(), fixtureEnv+"="+path)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: TestGraphColdImport") {
+		t.Fatalf("cold import subprocess: %v\n%s", err, out)
+	}
 }
 
 func TestGraphInvalidFile(t *testing.T) {
