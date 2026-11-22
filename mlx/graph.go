@@ -45,6 +45,7 @@ type Function struct {
 }
 
 func Import(path string) (*Function, error) {
+	DefaultStream()
 	file := C.CString(path)
 	defer C.free(unsafe.Pointer(file))
 	f := C.mlx_imported_function_new(file)

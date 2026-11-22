@@ -23,8 +23,8 @@ type graphOwner struct {
 }
 
 func NewGraphBindings(d contract.Descriptor) (*GraphBindings, error) {
-	if d.Version != contract.CacheVersion && d.Version != contract.ModelContextVersion && d.Version != contract.MTPVersion {
-		return nil, fmt.Errorf("cache bindings require version 3, 4 or 5")
+	if d.Version != contract.CacheVersion && d.Version != contract.ModelContextVersion && d.Version != contract.MTPVersion && d.Version != contract.NativeVersion {
+		return nil, fmt.Errorf("cache bindings require version 3, 4, 5 or 6")
 	}
 	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
 		return nil, err
@@ -33,8 +33,8 @@ func NewGraphBindings(d contract.Descriptor) (*GraphBindings, error) {
 }
 
 func NewGraphDraftBindings(d contract.Descriptor) (*GraphBindings, error) {
-	if d.Version != contract.MTPVersion || d.Draft == nil {
-		return nil, fmt.Errorf("draft cache bindings require a version 5 draft")
+	if (d.Version != contract.MTPVersion && d.Version != contract.NativeVersion) || d.Draft == nil {
+		return nil, fmt.Errorf("draft cache bindings require a version 5 or 6 draft")
 	}
 	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
 		return nil, err

@@ -31,6 +31,10 @@ type Model struct {
 	bindings      *cache.GraphBindings
 	draftBindings *cache.GraphBindings
 	functions     map[string]*mlx.Function
+	calls         map[string]arrayCall
+	nativeTarget  *nativeRegion
+	nativeDraft   *nativeRegion
+	nativeHead    *boundProgram
 	parameters    map[string]*mlx.Array
 	prepared      map[string]*mlx.Array
 	preparation   *mlx.Scope
@@ -54,7 +58,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
-	if header.Version > contract.MTPVersion {
+	if header.Version > contract.NativeVersion {
 		return nil, fmt.Errorf("unsupported graph version %d", header.Version)
 	}
 	d, err := contract.Read(bytes.NewReader(data), header.NativeLibrarySHA256)
@@ -62,7 +66,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
 	var bindings *cache.GraphBindings
-	if d.Version == contract.CacheVersion || d.Version == contract.ModelContextVersion || d.Version == contract.MTPVersion {
+	if d.Version == contract.CacheVersion || d.Version == contract.ModelContextVersion || d.Version == contract.MTPVersion || d.Version == contract.NativeVersion {
 		bindings, err = cache.NewGraphBindings(d)
 		if err != nil {
 			return nil, fmt.Errorf("graph cache bindings: %w", err)
@@ -144,6 +148,9 @@ func New(root *model.Root) (_ model.Model, err error) {
 		return nil, fmt.Errorf("graph requires a different native library build")
 	}
 	m := &Model{descriptor: d, bindings: bindings, draftBindings: draftBindings, functions: make(map[string]*mlx.Function), parameters: make(map[string]*mlx.Array), tok: tok}
+	if d.Version == contract.NativeVersion {
+		m.calls = make(map[string]arrayCall, len(profiles))
+	}
 	defer func() {
 		if err != nil {
 			m.Close()
@@ -155,13 +162,29 @@ func New(root *model.Root) (_ model.Model, err error) {
 			return nil, fmt.Errorf("import %s: %w", p.File, e)
 		}
 		m.functions[p.File] = fn
+		policy := "fixed"
 		if p.Shapeless {
+			policy = "shapeless"
+		}
+		if d.Version == contract.NativeVersion {
+			policy = p.Compile
+		}
+		call := fn.CallCompiled
+		switch policy {
+		case "raw":
+			call = fn.Call
+		case "shapeless":
 			err = fn.Compile()
-		} else {
+		case "fixed":
 			err = fn.CompileFixed()
+		default:
+			err = fmt.Errorf("invalid compilation policy %q", policy)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("compile %s: %w", p.File, err)
+		}
+		if m.calls != nil {
+			m.calls[p.File] = call
 		}
 	}
 	slog.Info("Loaded serialized graph", "graphs", len(profiles), "context", d.ContextLength, "native", d.NativeLibrarySHA256)
@@ -236,8 +259,12 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 			args[i] = parameters[port.Name]
 		}
 		var callErr error
+		call := m.functions[p.File].CallCompiled
+		if m.descriptor.Version == contract.NativeVersion {
+			call = m.calls[p.File]
+		}
 		prepared := mlx.ScopedArrays(func() []*mlx.Array {
-			out, err := m.functions[p.File].CallCompiled(args...)
+			out, err := call(args...)
 			if err != nil {
 				callErr = fmt.Errorf("run preparation: %w", err)
 				return nil
@@ -272,6 +299,12 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		m.preparation = holder
 		slog.Info("Prepared serialized graph weights", "tensors", len(prepared), "duration", time.Since(start))
 	}
+	if m.descriptor.Version == contract.NativeVersion {
+		if err := m.bindNative(parameters); err != nil {
+			m.prepared, m.preparation = nil, nil
+			return err
+		}
+	}
 	m.parameters, m.Weights, m.loaded = parameters, weights, true
 	return nil
 }
@@ -299,6 +332,9 @@ func (m *Model) targetCaches(caches []cache.Cache) []cache.Cache {
 }
 
 func (m *Model) PrefillChunkSize(position, limit int, caches []cache.Cache) int {
+	if m.descriptor.Version == contract.NativeVersion {
+		return min(limit, m.descriptor.ContextLength-position)
+	}
 	caches = m.targetCaches(caches)
 	if m.bindings != nil {
 		next, ok, err := m.bindings.NextSnapshotOffset(caches)
@@ -332,6 +368,9 @@ func (m *Model) Forward(b *batch.Batch, layers []cache.Layer) (*mlx.Array, *mlx.
 }
 
 func (m *Model) forward(b *batch.Batch, caches []cache.Cache, draft bool) (*mlx.Array, *mlx.Array) {
+	if m.descriptor.Version == contract.NativeVersion {
+		return m.forwardNative(b, caches, draft)
+	}
 	if len(b.SeqOffsets) != 1 || b.InputIDs == nil || b.InputIDs.NumDims() != 2 || b.InputIDs.Dim(0) != 1 || b.InputIDs.DType() != mlx.DTypeInt32 || b.Layout != nil || len(b.Media) != 0 {
 		panic("graph supports single-sequence text batches only")
 	}
@@ -505,6 +544,9 @@ func (m *Model) forward(b *batch.Batch, caches []cache.Cache, draft bool) (*mlx.
 }
 
 func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
+	if m.descriptor.Version == contract.NativeVersion {
+		return m.unembedNative(hidden)
+	}
 	if hidden == nil || hidden.NumDims() == 0 || hidden.Dims()[hidden.NumDims()-1] != m.descriptor.HiddenSize {
 		panic("invalid graph head hidden shape")
 	}
@@ -565,6 +607,8 @@ func (m *Model) Close() {
 		f.Close()
 	}
 	m.functions = nil
+	m.calls = nil
+	m.nativeTarget, m.nativeDraft, m.nativeHead = nil, nil, nil
 	m.preparation.Close()
 	m.preparation = nil
 	m.prepared, m.parameters, m.Weights = nil, nil, nil

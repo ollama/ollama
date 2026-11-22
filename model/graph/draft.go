@@ -18,8 +18,8 @@ type Draft struct {
 
 // SelectVerification selects a target capture using the target's planned histories.
 func (d Descriptor) SelectVerification(query int, extents map[string]int) (Profile, error) {
-	if d.Version != MTPVersion {
-		return Profile{}, fmt.Errorf("verification requires version 5")
+	if d.Version != MTPVersion && d.Version != NativeVersion {
+		return Profile{}, fmt.Errorf("verification requires version 5 or 6")
 	}
 	d.Forward = d.Verify
 	p, err := d.SelectForwardExtents(query, extents)
@@ -31,8 +31,8 @@ func (d Descriptor) SelectVerification(query int, extents map[string]int) (Profi
 
 // SelectDraft uses the draft's independent planned histories, not target caches.
 func (d Descriptor) SelectDraft(query int, extents map[string]int) (Profile, error) {
-	if d.Version != MTPVersion || d.Draft == nil {
-		return Profile{}, fmt.Errorf("draft requires version 5 and a draft declaration")
+	if (d.Version != MTPVersion && d.Version != NativeVersion) || d.Draft == nil {
+		return Profile{}, fmt.Errorf("draft requires version 5 or 6 and a draft declaration")
 	}
 	d.Forward, d.States, d.Caches = d.Draft.Forward, d.Draft.States, d.Draft.Caches
 	p, err := d.SelectForwardExtents(query, extents)
@@ -43,7 +43,7 @@ func (d Descriptor) SelectDraft(query int, extents map[string]int) (Profile, err
 }
 
 func (d Descriptor) validateMTP(weights map[string]Weight, states map[string]State) error {
-	if err := d.validateMTPProfiles(d.Forward, "forward", states, weights, false); err != nil {
+	if err := d.validateMTPProfiles(d.Forward, "forward", states, weights, d.Version == NativeVersion); err != nil {
 		return err
 	}
 	if len(d.Verify) > 0 {
@@ -52,12 +52,24 @@ func (d Descriptor) validateMTP(weights map[string]Weight, states map[string]Sta
 		}
 	}
 	h := d.Head
+	if d.Version == NativeVersion {
+		for _, s := range h.Program.Steps {
+			if s.Effect != nil || s.Recurrent != nil {
+				return fmt.Errorf("head forbids cache effects")
+			}
+		}
+	}
 	if h.QueryLength != 1 || h.Selector != nil || !samePorts(h.Outputs, []Port{{Role: "logits", Name: "logits"}}) {
 		return fmt.Errorf("unsupported head contract")
 	}
 	allowed := map[Port]bool{{Role: "hidden", Name: "hidden"}: true}
 	for name := range weights {
 		allowed[Port{Role: "weight", Name: name}] = true
+	}
+	if d.Version == NativeVersion && d.Preparation != nil {
+		for _, p := range d.Preparation.Outputs {
+			allowed[Port{Role: "prepared", Name: p.Name}] = true
+		}
 	}
 	if len(h.Inputs) < 2 || !validPorts(h.Inputs, allowed, []Port{{Role: "hidden", Name: "hidden"}}) {
 		return fmt.Errorf("invalid head ports")
@@ -91,18 +103,25 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 		return fmt.Errorf("%s binding count limit", role)
 	}
 	required := []Port{{Role: "tokens", Name: "tokens"}, {Role: "positions", Name: "positions"}}
+	if d.Version == NativeVersion {
+		// The runtime binds offset as I32[1] and preserves [1,Q,H] hidden/conditioning.
+		required[1] = Port{Role: "offset", Name: "offset"}
+	}
 	outputs := []Port{{Role: "hidden", Name: "hidden"}}
 	if role == "draft" {
 		required = append(required, Port{Role: "conditioning", Name: "hidden"})
 	}
 	for _, s := range d.States {
+		if d.Version == NativeVersion {
+			continue
+		}
 		required = append(required, Port{Role: "state", Name: s.Name})
 		outputs = append(outputs, Port{Role: "state", Name: s.Name})
 		if s.HistoryAxis != nil {
 			required = append(required, Port{Role: "history_write", Name: s.Name}, Port{Role: "history_positions", Name: s.Name})
 		}
 	}
-	if role == "verification" {
+	if role == "verification" && d.Version != NativeVersion {
 		for _, c := range d.Caches {
 			if c.Kind == "recurrent" {
 				outputs = append(outputs, Port{Role: "boundary", Name: c.Conv}, Port{Role: "boundary", Name: c.Recurrent})
@@ -110,6 +129,9 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 		}
 	}
 	allowed := map[Port]bool{}
+	if d.Version == NativeVersion {
+		allowed[Port{Role: "shape", Name: "tokens"}] = true
+	}
 	for _, p := range required {
 		allowed[p] = true
 	}
@@ -128,6 +150,11 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 		if !validPorts(p.Inputs, allowed, required) || !samePorts(p.Outputs, outputs) {
 			return fmt.Errorf("invalid %s ports", role)
 		}
+		if d.Version == NativeVersion {
+			if err := p.validateEffects(d.Caches, d.ContextLength); err != nil {
+				return fmt.Errorf("%s: %w", role, err)
+			}
+		}
 		if sel := p.Selector; sel != nil {
 			if states[sel.State].HistoryAxis == nil || sel.MinExtent < 1 || sel.MinExtent > sel.MaxExtent || sel.MaxExtent > d.ContextLength {
 				return fmt.Errorf("invalid %s history selector", role)
@@ -144,6 +171,79 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 	}
 	if err := d.validateRangeCoverage(profiles, complete, role != "verification"); err != nil {
 		return fmt.Errorf("%s: %w", role, err)
+	}
+	return nil
+}
+
+func (p Profile) validateEffects(caches []Cache, context int) error {
+	owners := make(map[string]string, len(caches))
+	for _, c := range caches {
+		owners[c.Name] = c.Kind
+	}
+	phase, priorDelta := map[string]int{}, map[string]int{}
+	slots := len(p.Inputs)
+	for i, s := range p.Program.Steps {
+		count, err := p.validateStep(s, context)
+		if err != nil {
+			return fmt.Errorf("step %d: %w", i, err)
+		}
+		start := slots
+		slots += count
+		if s.Recurrent != nil {
+			name := s.Recurrent.Cache
+			if owners[name] != "recurrent" {
+				return fmt.Errorf("step %d: recurrent requires recurrent cache %q", i, name)
+			}
+			if phase[name] != 1 {
+				return fmt.Errorf("step %d: recurrent requires one preceding recurrent_read for cache %q", i, name)
+			}
+			if s.Inputs[5] != priorDelta[name] {
+				return fmt.Errorf("step %d: recurrent prior delta must be matching recurrent_read output for cache %q", i, name)
+			}
+			phase[name] = 2
+			continue
+		}
+		if s.Effect == nil {
+			continue
+		}
+		name := s.Effect.Cache
+		switch s.Effect.Kind {
+		case "attention_update":
+			if owners[name] == "" {
+				return fmt.Errorf("step %d: unknown attention cache %q", i, name)
+			}
+			if owners[name] != "kv" {
+				return fmt.Errorf("step %d: attention_update requires kv cache %q", i, name)
+			}
+			if phase[name] != 0 {
+				return fmt.Errorf("step %d: duplicate attention_update for cache %q", i, name)
+			}
+			phase[name] = 3
+		case "recurrent_read":
+			if owners[name] != "recurrent" {
+				return fmt.Errorf("step %d: recurrent_read requires recurrent cache %q", i, name)
+			}
+			if phase[name] != 0 {
+				return fmt.Errorf("step %d: duplicate/out-of-order recurrent_read for cache %q", i, name)
+			}
+			phase[name], priorDelta[name] = 1, start+1
+		case "recurrent_write":
+			if owners[name] != "recurrent" {
+				return fmt.Errorf("step %d: recurrent_write requires recurrent cache %q", i, name)
+			}
+			if phase[name] != 2 {
+				return fmt.Errorf("step %d: recurrent_write requires one preceding recurrent for cache %q", i, name)
+			}
+			phase[name] = 3
+		}
+	}
+	for _, c := range caches {
+		if phase[c.Name] != 3 {
+			if c.Kind == "recurrent" {
+				return fmt.Errorf("missing recurrent_read/recurrent/recurrent_write for cache %q", c.Name)
+			}
+			return fmt.Errorf("missing attention_update for cache %q", c.Name)
+		}
 	}
 	return nil
 }

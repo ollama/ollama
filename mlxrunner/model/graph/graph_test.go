@@ -21,7 +21,7 @@ import (
 
 func TestGraphRejectsFutureVersionBeforeMembers(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
-	version := contract.MTPVersion + 1
+	version := contract.NativeVersion + 1
 	layer, err := manifest.NewLayer(strings.NewReader(fmt.Sprintf(`{"version":%d}`, version)), manifest.MediaTypeImageJSON)
 	if err != nil {
 		t.Fatal(err)

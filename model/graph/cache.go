@@ -49,7 +49,7 @@ func rejectLegacyCacheJSON(data []byte, version int) error {
 }
 
 func (d Descriptor) validateCaches(states map[string]State) error {
-	if d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion {
+	if d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion && d.Version != NativeVersion {
 		if d.Caches != nil {
 			return fmt.Errorf("cache bindings require version 3")
 		}
@@ -69,6 +69,9 @@ func (d Descriptor) validateCaches(states map[string]State) error {
 			return fmt.Errorf("invalid/duplicate cache name %q", c.Name)
 		}
 		names[c.Name] = true
+		if d.Version == NativeVersion && c.Kind != "kv" && c.Kind != "recurrent" {
+			return fmt.Errorf("version 6 does not support cache kind %q", c.Kind)
+		}
 		var slots []string
 		switch c.Kind {
 		case "kv", "rotating_kv":

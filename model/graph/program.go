@@ -1,22 +1,39 @@
 package graph
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 )
 
-// Program wires archived functions with append-only SSA array slots.
+// Program orders archived functions and engine effects in append-only SSA slots.
 type Program struct {
 	Steps   []Step `json:"steps"`
 	Outputs []int  `json:"outputs"`
 }
 
 type Step struct {
-	Inputs []int      `json:"inputs"`
-	Call   *Function  `json:"call,omitempty"`
-	Select *Selection `json:"select,omitempty"`
-	Scan   *Scan      `json:"scan,omitempty"`
+	Inputs    []int      `json:"inputs"`
+	Call      *Function  `json:"call,omitempty"`
+	Select    *Selection `json:"select,omitempty"`
+	Scan      *Scan      `json:"scan,omitempty"`
+	Effect    *Effect    `json:"effect,omitempty"`
+	Recurrent *Recurrent `json:"recurrent,omitempty"`
+	Range     *Range     `json:"range,omitempty"`
+}
+
+// Range produces U32[dimension, width] indices from an input's current shape.
+type Range struct {
+	Axis  int `json:"axis"`
+	Width int `json:"width"`
+}
+
+// Effect references a declared cache name, never a captured owner or callback.
+// attention_update consumes new K/V and appends exactly two active K/V slots.
+type Effect struct {
+	Kind  string `json:"kind"`
+	Cache string `json:"cache"`
 }
 
 // Function is one archived leaf's ordered array signature.
@@ -24,6 +41,7 @@ type Function struct {
 	File        string `json:"file"`
 	SHA256      string `json:"sha256"`
 	Shapeless   bool   `json:"shapeless,omitempty"`
+	Compile     string `json:"compile,omitempty"` // V6 execution policy, independent of archive Shapeless.
 	InputCount  int    `json:"input_count"`
 	OutputCount int    `json:"output_count"`
 }
@@ -69,7 +87,11 @@ func (d Descriptor) GraphFunctions() []Function {
 func (d Descriptor) graphFunctions() []Function {
 	var result []Function
 	if p := d.Preparation; p != nil {
-		result = append(result, Function{File: p.File, SHA256: p.SHA256, InputCount: len(p.Inputs), OutputCount: len(p.Outputs)})
+		f := Function{File: p.File, SHA256: p.SHA256, InputCount: len(p.Inputs), OutputCount: len(p.Outputs)}
+		if d.Version == NativeVersion {
+			f.Compile = "raw"
+		}
+		result = append(result, f)
 	}
 	for _, p := range d.profiles() {
 		result = append(result, p.functions()...)
@@ -102,6 +124,9 @@ func (p Profile) functions() []Function {
 	}
 	for _, step := range p.Program.Steps {
 		leaf(step.Call, step.Scan)
+		if step.Recurrent != nil {
+			result = append(result, step.Recurrent.functions()...)
+		}
 		if step.Select != nil {
 			for _, c := range step.Select.Cases {
 				leaf(c.Call, c.Scan)
@@ -117,6 +142,50 @@ const (
 	maxProgramSlots  = 65536
 	maxProgramRefs   = 1 << 20
 )
+
+func rejectLegacyNativeJSON(data []byte, version int) error {
+	if version < LegacyVersion || version >= NativeVersion {
+		return nil
+	}
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return err
+	}
+	var visit func(any) error
+	visit = func(value any) error {
+		switch v := value.(type) {
+		case map[string]any:
+			for key, child := range v {
+				if strings.EqualFold(key, "range") {
+					return fmt.Errorf("shape ranges require version 6")
+				}
+				if strings.EqualFold(key, "compile") {
+					return fmt.Errorf("compilation policy requires version 6")
+				}
+				if strings.EqualFold(key, "effect") {
+					return fmt.Errorf("cache effects require version 6")
+				}
+				if strings.EqualFold(key, "recurrent") {
+					// Cache.Recurrent is a legacy state name, not a recipe.
+					if _, stateName := child.(string); !stateName {
+						return fmt.Errorf("recurrent recipes require version 6")
+					}
+				}
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, child := range v {
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return visit(root)
+}
 
 func (p Profile) validateProgram(context int) error {
 	if err := p.validateQuery(context); err != nil {
@@ -155,12 +224,23 @@ func (p Profile) validateProgram(context int) error {
 		if s.Select != nil {
 			operations += len(s.Select.Cases)
 		}
+		if r := s.Recurrent; r != nil {
+			operations += len(r.Short) + len(r.Capture) + len(r.Long) + 2
+		}
 		if operations > maxProgramSteps {
 			return fmt.Errorf("program operation count limit")
 		}
-		count, err := p.validateStep(s)
+		count, err := p.validateStep(s, context)
 		if err != nil {
 			return fmt.Errorf("step %d: %w", i, err)
+		}
+		if s.Recurrent != nil {
+			for _, f := range s.Recurrent.functions() {
+				refs += f.InputCount + f.OutputCount
+			}
+			if refs > maxProgramRefs {
+				return fmt.Errorf("program reference count limit")
+			}
 		}
 		slots += count
 		if slots > maxProgramSlots {
@@ -197,7 +277,47 @@ func (f Function) validate(inputs int) error {
 	return nil
 }
 
-func (p Profile) validateStep(s Step) (int, error) {
+func (p Profile) validateStep(s Step, context int) (int, error) {
+	if s.Range != nil {
+		if s.Call != nil || s.Select != nil || s.Scan != nil || s.Effect != nil || s.Recurrent != nil {
+			return 0, fmt.Errorf("step requires exactly one operation")
+		}
+		if len(s.Inputs) != 1 || s.Range.Axis < 0 || s.Range.Axis >= 8 || s.Range.Width < 1 || s.Range.Width > maxFunctionPorts || int64(context)*int64(s.Range.Width) > 1<<31-1 {
+			return 0, fmt.Errorf("invalid shape range operands or bounds")
+		}
+		return 1, nil
+	}
+	if s.Recurrent != nil {
+		if s.Call != nil || s.Select != nil || s.Scan != nil || s.Effect != nil {
+			return 0, fmt.Errorf("step requires exactly one operation")
+		}
+		if len(s.Inputs) != 6 {
+			return 0, fmt.Errorf("recurrent requires exactly six inputs")
+		}
+		return 1, s.Recurrent.validate(context)
+	}
+	if s.Effect != nil {
+		if s.Call != nil || s.Select != nil || s.Scan != nil {
+			return 0, fmt.Errorf("step requires exactly one operation")
+		}
+		switch s.Effect.Kind {
+		case "attention_update":
+			if len(s.Inputs) != 2 {
+				return 0, fmt.Errorf("attention_update requires exactly two inputs")
+			}
+			return 2, nil
+		case "recurrent_read", "recurrent_write":
+			if len(s.Inputs) != 1 {
+				return 0, fmt.Errorf("%s requires exactly one input", s.Effect.Kind)
+			}
+			if s.Effect.Kind == "recurrent_write" {
+				return 1, nil
+			}
+			return 2, nil
+		default:
+			return 0, fmt.Errorf("unsupported effect kind %q", s.Effect.Kind)
+		}
+	}
 	if s.Select == nil {
 		return validateLeaf(s.Call, s.Scan, len(s.Inputs))
 	}

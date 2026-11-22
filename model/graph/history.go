@@ -154,11 +154,11 @@ func (d Descriptor) historyBounds(state string, queryLength int) (int, int, erro
 	return 0, 0, fmt.Errorf("invalid history selector %q", state)
 }
 
-// SelectForwardExtents selects an exact query using every planned history's active extent.
-// Call on a validated V3/V4 descriptor, after planning the current cache owners.
+// SelectForwardExtents uses every planned history's post-update active extent.
+// V3/V4 queries are exact; V5/V6 may declare query ranges. Validate first.
 func (d Descriptor) SelectForwardExtents(queryLength int, extents map[string]int) (Profile, error) {
-	if d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion {
-		return Profile{}, fmt.Errorf("planned history extents require version 3, 4 or 5")
+	if d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion && d.Version != NativeVersion {
+		return Profile{}, fmt.Errorf("planned history extents require version 3, 4, 5 or 6")
 	}
 	if queryLength < 1 || queryLength > d.ContextLength {
 		return Profile{}, fmt.Errorf("invalid forward query length")
@@ -186,9 +186,10 @@ func (d Descriptor) SelectForwardExtents(queryLength int, extents map[string]int
 		}
 	}
 	var selected *Profile
+	ranged := d.Version == MTPVersion || d.Version == NativeVersion
 	for i := range d.Forward {
 		p := &d.Forward[i]
-		if d.Version == MTPVersion && !p.AcceptsQuery(queryLength) || d.Version != MTPVersion && p.QueryLength != queryLength {
+		if ranged && !p.AcceptsQuery(queryLength) || !ranged && p.QueryLength != queryLength {
 			continue
 		}
 		if p.Selector != nil {
