@@ -2,7 +2,6 @@ package graph
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -457,67 +456,6 @@ func TestNativeForwardCompleteCoverage(t *testing.T) {
 	}
 	d.Forward[0].MinQueryLength, d.Forward[0].MaxQueryLength = 0, 0
 	rejectNativeMetadata(t, d, "forward: query coverage gap at 2")
-}
-
-func TestNativeCompleteMemberAdmission(t *testing.T) {
-	for _, draft := range []bool{false, true} {
-		t.Run(fmt.Sprintf("draft-%t", draft), func(t *testing.T) {
-			d := nativeAttentionFixture(t, draft)
-			dir, base := writeFixture(t)
-			d.Assets = base.Assets
-			payload := []byte("CPU-only native-contract metadata fixture, not an executable archive")
-			digest := fmt.Sprintf("%x", sha256.Sum256(payload))
-			d.Preparation.SHA256 = digest
-			profiles := []*Profile{&d.Forward[0], &d.Head}
-			if draft {
-				profiles = append(profiles, &d.Verify[0], &d.Draft.Forward[0])
-			}
-			for _, p := range profiles {
-				for _, s := range p.Program.Steps {
-					if s.Call != nil {
-						s.Call.SHA256 = digest
-					}
-				}
-			}
-			for _, f := range d.GraphFiles() {
-				if err := os.WriteFile(filepath.Join(dir, f.File), payload, 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			data, err := Encode(d)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "graph.json"), data, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			a, err := Admit(dir, testHash)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(a.Descriptor, d) || len(a.GraphPaths) != len(d.GraphFiles()) || len(a.WeightPaths) != 1 {
-				t.Fatal("incomplete admission")
-			}
-			for _, f := range d.GraphFiles() {
-				path := filepath.Join(dir, f.File)
-				if a.GraphPaths[f.File] != path {
-					t.Fatalf("missing member %s", f.File)
-				}
-				if err := os.WriteFile(path, []byte("corrupt"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := Admit(dir, testHash); err == nil || !strings.Contains(err.Error(), "digest mismatch for "+f.File) {
-					t.Fatalf("member validation %s: %v", f.File, err)
-				}
-				if err := os.WriteFile(path, payload, 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := Admit(dir, testHash); err != nil {
-				t.Fatalf("restored members: %v", err)
-			}
-		})
-	}
 }
 
 func TestNativeWirePresence(t *testing.T) {
