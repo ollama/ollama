@@ -127,24 +127,15 @@ func New(root *model.Root) (_ model.Model, err error) {
 	if err != nil {
 		return nil, err
 	}
-	library, err := mlx.LoadedLibraryPath()
+	library, core, err := mlx.LoadedLibraryPaths()
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(library)
+	fingerprint, err := contract.NativeLibraryFingerprint(library, core)
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.New()
-	_, copyErr := io.Copy(h, f)
-	closeErr := f.Close()
-	if copyErr != nil {
-		return nil, copyErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if fmt.Sprintf("%x", h.Sum(nil)) != d.NativeLibrarySHA256 {
+	if fingerprint != d.NativeLibrarySHA256 {
 		return nil, fmt.Errorf("graph requires a different native library build")
 	}
 	m := &Model{descriptor: d, bindings: bindings, draftBindings: draftBindings, functions: make(map[string]*mlx.Function), parameters: make(map[string]*mlx.Array), tok: tok}

@@ -287,6 +287,39 @@ func TestNativeAttentionEffects(t *testing.T) {
 	}
 }
 
+func TestNativeEffectValidationProfiles(t *testing.T) {
+	for _, role := range []string{"forward", "verification", "draft"} {
+		t.Run(role, func(t *testing.T) {
+			d := nativeAttentionFixture(t, true)
+			profiles, state, owner := &d.Forward, "key", "full"
+			switch role {
+			case "verification":
+				profiles = &d.Verify
+			case "draft":
+				profiles, state, owner = &d.Draft.Forward, "draft-key", "draft-full"
+			}
+			low, high := cloneNativeProfile(t, (*profiles)[0]), cloneNativeProfile(t, (*profiles)[0])
+			low.Selector = &HistorySelector{State: state, MinExtent: 1, MaxExtent: 127}
+			high.Selector = &HistorySelector{State: state, MinExtent: 128, MaxExtent: d.ContextLength}
+			*profiles = []Profile{low, high}
+			if _, err := Encode(d); err != nil {
+				t.Fatalf("independent profile effects: %v", err)
+			}
+			s := &(*profiles)[1].Program.Steps[1]
+			s.Effect = nil
+			s.Call = &Function{File: "no-update.mlxfn", SHA256: testHash, Compile: "raw", InputCount: 2, OutputCount: 2}
+			rejectNativeMetadata(t, d, fmt.Sprintf("%s: missing attention_update for cache %q", role, owner))
+		})
+	}
+}
+
+func TestNativeEffectValidationOrder(t *testing.T) {
+	d := nativeAttentionFixture(t, false)
+	d.Forward[0].Inputs[0] = Port{Role: "weight", Name: "absent"}
+	d.Forward[0].Program.Steps[1].Effect.Cache = "absent"
+	rejectNativeMetadata(t, d, "invalid forward ports")
+}
+
 func nativeSelectionFixture(t *testing.T) Descriptor {
 	t.Helper()
 	d := nativeAttentionFixture(t, false)

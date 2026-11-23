@@ -31,9 +31,12 @@ const nativeRecipeContext = 20 // Fixture bound, not serving capacity.
 
 func nativeRecipeInput(t *testing.T) (string, attentionImportFixture, [][]contract.Tensor, Config) {
 	t.Helper()
-	root := os.Getenv("OLLAMA_GRAPH_ATTENTION_FIXTURE_INPUT")
+	root, enabled := os.LookupEnv("OLLAMA_GRAPH_ATTENTION_FIXTURE_INPUT")
+	if !enabled {
+		t.Skip("set OLLAMA_GRAPH_ATTENTION_FIXTURE_INPUT to run this fixture test")
+	}
 	if root == "" {
-		t.Fatal("set OLLAMA_GRAPH_ATTENTION_FIXTURE_INPUT to the verified attention fixture")
+		t.Fatal("OLLAMA_GRAPH_ATTENTION_FIXTURE_INPUT is explicitly empty")
 	}
 	data, err := os.ReadFile(filepath.Join(root, "attention-fixture.json"))
 	if err != nil {

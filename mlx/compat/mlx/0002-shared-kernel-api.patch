@@ -1,0 +1,12 @@
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -500,7 +500,7 @@
+ 
+ using ScalarArg = std::variant<bool, int, float>;
+ 
+-class CustomKernel : public Primitive {
++class MLX_API CustomKernel : public Primitive {
+  public:
+   CustomKernel(
+       Stream stream,

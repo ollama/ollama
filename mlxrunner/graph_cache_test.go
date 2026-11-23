@@ -3,7 +3,6 @@ package mlxrunner
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -299,13 +298,17 @@ func graphCacheModelFixtureOutput(t *mlxtest.T, dir string, invalidOutput bool) 
 		}
 		return data
 	}
-	library, err := mlx.LoadedLibraryPath()
+	library, core, err := mlx.LoadedLibraryPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := contract.NativeLibraryFingerprint(library, core)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := contract.Descriptor{
 		Version: contract.CacheVersion, ArchiveLayout: contract.ArchiveLayout,
-		NativeLibrarySHA256: fmt.Sprintf("%x", sha256.Sum256(read(library))),
+		NativeLibrarySHA256: fingerprint,
 		ContextLength:       32, HiddenSize: 2, VocabSize: 3,
 		Weights: []contract.Weight{{Name: "w", Tensor: "w", Shape: []int{3, 2}, DType: "BF16"}},
 		Caches: []contract.Cache{

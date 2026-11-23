@@ -44,4 +44,8 @@ int mlx_dynamic_load(
 void mlx_dynamic_unload(
     mlx_dynamic_handle* handle);
 
+// Caller frees both paths, including on error. The error string is static.
+const char* mlx_dynamic_library_paths(
+    mlx_dynamic_handle handle, char** wrapper, char** core);
+
 #endif // MLX_DYNAMIC_H

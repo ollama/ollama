@@ -138,6 +138,39 @@ func TestLegacyGraphCacheVersions(t *testing.T) {
 	}
 }
 
+func TestGraphRejectsWrapperOnlyFingerprint(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	dir := t.TempDir()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		root, d := tokenizerFixture(t, dir)
+		wrapper, _, err := mlx.LoadedLibraryPaths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(wrapper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapperHash := fmt.Sprintf("%x", sha256.Sum256(data))
+		if d.NativeLibrarySHA256 == wrapperHash {
+			t.Skip("requires a separate core library")
+		}
+		d.NativeLibrarySHA256 = wrapperHash
+		data, err = contract.Encode(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addFixtureLayer(t, root, "graph.json", data, manifest.MediaTypeImageJSON)
+		loaded, err := New(root)
+		if loaded != nil {
+			defer loaded.(*Model).Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "graph requires a different native library build") {
+			t.Fatalf("expected wrapper-only identity rejection, got %v", err)
+		}
+	})
+}
+
 func TestTokenizerUsesBoundGraphAssets(t *testing.T) {
 	for _, tc := range []struct {
 		name, mediaType string
@@ -204,18 +237,18 @@ func addFixtureLayer(t *mlxtest.T, root *model.Root, name string, data []byte, m
 
 func tokenizerFixture(t *mlxtest.T, dir string) (*model.Root, contract.Descriptor) {
 	t.Helper()
-	library, err := mlx.LoadedLibraryPath()
+	library, core, err := mlx.LoadedLibraryPaths()
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(library)
+	fingerprint, err := contract.NativeLibraryFingerprint(library, core)
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := &model.Root{Manifest: &manifest.Manifest{}}
 	d := contract.Descriptor{
 		Version: contract.Version, ArchiveLayout: contract.ArchiveLayout,
-		NativeLibrarySHA256: fmt.Sprintf("%x", sha256.Sum256(data)),
+		NativeLibrarySHA256: fingerprint,
 		ContextLength:       4, HiddenSize: 2, VocabSize: 3,
 		Weights: []contract.Weight{{Name: "w", Tensor: "w", Shape: []int{3, 2}, DType: "BF16"}},
 		States:  []contract.State{{Tensor: contract.Tensor{Name: "s", Shape: []int{1}, DType: "F32"}}},

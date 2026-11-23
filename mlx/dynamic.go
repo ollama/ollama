@@ -22,6 +22,10 @@ var (
 	initError      error
 	initLoadError  string
 	initLoadedPath string
+
+	loadedWrapperPath string
+	loadedCorePath    string
+	loadedPathsError  error
 )
 
 // CheckInit returns any error that occurred during MLX dynamic library initialization.
@@ -44,6 +48,26 @@ func LoadedLibraryPath() (string, error) {
 		return "", initError
 	}
 	return "", fmt.Errorf("MLX dynamic library not loaded")
+}
+
+// LoadedLibraryPaths returns the resolved wrapper and core module paths.
+// An empty core with no error means the optional identity bridge is absent.
+func LoadedLibraryPaths() (wrapper, core string, err error) {
+	if _, err := LoadedLibraryPath(); err != nil {
+		return "", "", err
+	}
+	return loadedWrapperPath, loadedCorePath, loadedPathsError
+}
+
+func resolveLoadedLibraryPaths(handle C.mlx_dynamic_handle) (wrapper, core string, err error) {
+	var cWrapper, cCore *C.char
+	cError := C.mlx_dynamic_library_paths(handle, &cWrapper, &cCore)
+	defer C.free(unsafe.Pointer(cWrapper))
+	defer C.free(unsafe.Pointer(cCore))
+	if cError != nil {
+		err = fmt.Errorf("resolve MLX loaded library paths: %s", C.GoString(cError))
+	}
+	return C.GoString(cWrapper), C.GoString(cCore), err
 }
 
 // mlxLibraryCandidates returns the mlxc shared library in dir, if present.
@@ -85,6 +109,7 @@ func tryLoadFromDir(dir string) bool {
 			continue
 		}
 
+		loadedWrapperPath, loadedCorePath, loadedPathsError = resolveLoadedLibraryPaths(handle)
 		initLoadedPath = path
 		return true
 	}

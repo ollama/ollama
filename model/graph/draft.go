@@ -143,6 +143,13 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 			allowed[Port{Role: "prepared", Name: p.Name}] = true
 		}
 	}
+	var owners map[string]string
+	if d.Version == NativeVersion {
+		owners = make(map[string]string, len(d.Caches))
+		for _, c := range d.Caches {
+			owners[c.Name] = c.Kind
+		}
+	}
 	for _, p := range profiles {
 		if p.Program == nil && !p.Shapeless {
 			return fmt.Errorf("%s requires shapeless file", role)
@@ -151,7 +158,7 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 			return fmt.Errorf("invalid %s ports", role)
 		}
 		if d.Version == NativeVersion {
-			if err := p.validateEffects(d.Caches, d.ContextLength); err != nil {
+			if err := p.validateEffects(d.Caches, owners, d.ContextLength); err != nil {
 				return fmt.Errorf("%s: %w", role, err)
 			}
 		}
@@ -175,11 +182,7 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 	return nil
 }
 
-func (p Profile) validateEffects(caches []Cache, context int) error {
-	owners := make(map[string]string, len(caches))
-	for _, c := range caches {
-		owners[c.Name] = c.Kind
-	}
+func (p Profile) validateEffects(caches []Cache, owners map[string]string, context int) error {
 	phase, priorDelta := map[string]int{}, map[string]int{}
 	slots := len(p.Inputs)
 	for i, s := range p.Program.Steps {

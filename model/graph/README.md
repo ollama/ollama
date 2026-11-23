@@ -1,27 +1,32 @@
 # Experimental serialized graphs
 
-Pure-Go admission; no MLX or author imports. The runner supplies the SHA-256
-of its actual native library, resolves external weight files, and owns arrays.
-This is an exact-binary experimental contract, not a compatibility policy.
+Pure-Go admission; no MLX or author imports. The runner compares the fingerprint
+of its actual loaded wrapper/core libraries, resolves external weights, and owns
+arrays. This is an exact-binary experimental contract, not an upgrade policy.
 
-The metadata reader and runner support versions 1–5. The default Go exporter emits
-version 4 with model-derived context and cursor-free engine cache bindings.
-Versions 1 and 2 retain their generic state-holder path; version 3 retains its
-original capacity and cursor contract. Fresh Qwen and Gemma V4 packages pass
-normal create/run, bounded 4K checkpoint comparisons, and prefix/lifecycle checks
-in a separate store. Existing user-facing
-model tags are unchanged. See `docs/mlx-graph-prototype.md` for the exact scope and limits.
+The metadata reader and runner retain versions 1–6 with the declared
+`mlxfn-64le-query-replay-v1` archive layout. This does not promise that every old
+bundle runs on a new native payload. In `ollama-models`, `--native` selects V6
+Qwen3.5-family dense/MoE recipes, optionally with inline `--mtp`. Omitting both
+flags still selects V4 Qwen/Gemma exports; `--mtp` alone selects V5 Qwen programs.
+Versions 1/2 retain generic state holders; V3 retains its capacity/cursor contract.
+
+See the [current package workflow](../../docs/serialized-graphs.md) for the support
+table, matching builds and exporter commands. Metadata, numerical and serving
+checks have separate prerequisites; see [testing](../../docs/serialized-graph-tests.md).
 
 `graph.json` declares `version`, `archive_layout`, `native_library_sha256`,
 `context_length`, `hidden_size`, `vocab_size`, `weights`, `states`, `forward`,
-`head`, and `assets`, with optional v2–v4 `preparation` and v3/v4 `caches`. Version 1
-rejects preparation; versions 2–4 may omit it. Versions 1 and 2 reject cache
+`head`, and `assets`, with optional V2–V6 `preparation` and V3–V6 `caches`.
+V5/V6 add `verify`, inline `draft`, query intervals and numerical programs;
+V6 requires programs and adds the recipes/effects described below. Version 1
+rejects preparation; versions 2–6 may omit it. Versions 1 and 2 reject cache
 declarations and state `init`/`cursor` fields, including explicitly empty fields.
 Weight `name` is a logical slot; `tensor` is the original
 physical safetensors key. Both carry the same physical `shape` and `dtype`.
 Weights admit BF16/F32 and packed U32/U8 storage without conversion or renaming.
 States retain BF16/F16/F32/I32 only. State and preparation-output shapes require
-rank 1–8. Versions 3 and 4 additionally admit source weights with dtype F32 and an
+rank 1–8. Versions 3–6 additionally admit source weights with dtype F32 and an
 explicit scalar shape `[]`; physical header admission requires exactly four bytes.
 Missing/null shapes and scalar weights of other dtypes remain invalid. Versions
 1 and 2 still reject all scalar weights.
@@ -30,7 +35,7 @@ In versions 1 and 2, absent `history_axis` means opaque zero-initialized state;
 present means linear history with backing capacity on that axis. Those versions
 retain the existing generic state-holder path, without rotating cache support.
 
-Profiles have portable `file`, `sha256`, exact `query_length`, `shapeless`,
+In V1–V4, profiles have portable `file`, `sha256`, exact `query_length`, `shapeless`,
 optional `selector` (`state`, inclusive `min_extent`/`max_extent`), and ordered
 `inputs`/`outputs`. Ports are `{role,name}`. Weight/state/history ports reference
 slots by name; tokens/positions/hidden/logits use those literal names. Forward
@@ -40,7 +45,7 @@ require one BF16 projection weight. Versions 3 and 4 allow a unique, nonempty su
 of declared source-weight operands, including packed weights, scales, and a scalar
 global scale. It still rejects state/prepared head inputs and extra outputs.
 
-Canonical forward input order: `tokens` I32 `[1,T]`, `positions` I32 `[T]`,
+V1–V4 forward input order: `tokens` I32 `[1,T]`, `positions` I32 `[T]`,
 all source `weight` ports, optional `prepared` ports, then `state`,
 `history_write` I32 `[1]`, `history_positions` I32 `[active_extent]`.
 Every attention-history state has both history operands. For versions 1 and 2,
@@ -103,7 +108,7 @@ the window. The planner allocates no native arrays and performs no inference.
 checks paired extents, and selects an exact query profile. Selector coverage is
 bounded by the referenced cache's reachable extents, not always context capacity.
 The caller must also check that owner offsets match the request position.
-`SelectForward(query, position)` remains the legacy selector and rejects versions 3 and 4.
+`SelectForward(query, position)` remains the legacy selector and rejects versions 3–6.
 
 The graph model builds an immutable `GraphBindings` description at load and creates
 real `KVCache`, `RotatingKVCache`, and `RecurrentCache` instances in `NewCaches`.
@@ -118,15 +123,17 @@ Prefill clips exact query profiles at the earliest pending snapshot boundary.
 
 `preparation` declares `file`, `sha256`, `inputs`, and `outputs`. It is a
 fixed-shape graph, not a query profile: no query length, selector, or shapeless
-flag. In V1–V4, inputs must be every source weight in descriptor order, role `weight`.
+flag. In V2–V4, inputs must be every source weight in descriptor order, role `weight`.
+V5/V6 may select a nonempty subset of physical weight operands.
 Outputs are 1–8192 `{name,shape,dtype}` tensors with unique valid names that do
 not collide with logical source weights. They require bounded rank-1–8
 shapes and BF16/F32/U32/U8 dtypes; scalar preparation outputs remain unsupported.
 
-Every forward profile must bind each output by name with role `prepared`.
-Forward and head output contracts are unchanged; the head still binds original
-source weights, not preparation outputs. Preparation does not replace
-the physical source-weight bindings or store its results in mutable state.
+Every V2–V4 forward profile must bind each output by name with role `prepared`;
+V5/V6 profiles may select the operands they use. Through V5, the head binds
+original source weights, not preparation outputs. V6 also permits prepared head
+inputs. Preparation does not replace the physical source-weight declarations or
+store its results in mutable state.
 
 The runtime contract is to execute preparation once at model load, validate and
 fully evaluate its outputs, then retain them as model-owned arrays for forward
@@ -151,7 +158,7 @@ SSA array slots: profile inputs come first, each step appends its results, and
 program outputs reference the final profile outputs. A step calls an archived
 function, selects a call/scan by an input dimension, or scans prepared sequences.
 Selections cover the profile query range; producers nominate the dimension that
-carries that query. Each leaf declares its filename, hash, compilation mode,
+carries that query. Each leaf declares its filename, hash, archive shapeless flag,
 and input/output counts.
 
 A scan calls its preparation graph once, slices every prepared output to length
@@ -174,25 +181,62 @@ including selection branches and scan preparation/body members. Conflicting
 definitions are rejected; admission and identity rechecks cover all members.
 Metadata acceptance alone does not establish native numerical or serving parity.
 
+## Version 6 native recipes
+
+V6 (`NativeVersion`) requires a program for each forward, verification, draft and
+head profile. Each archived leaf has an explicit `compile` policy: `raw`, `fixed`
+or `shapeless`, independent of the archive's `shapeless` flag. Preparation is raw
+and runs once at load. The runner binds these programs at load, not by importing
+model-author callbacks at serving time.
+
+Programs add shape-derived `range` indices, declared cache `effect` steps and
+recurrent recipe banks. Effects name engine-owned caches; archives do not capture
+cache owners. V6 supports full KV and recurrent owners only, not rotating KV.
+All recurrent-bank leaves belong to the hashed executable closure. This path is
+distinct from V3–V5 state/history ports and returned-state publication.
+
+Forward inputs include `tokens` I32 `[1,Q]`, scalar-vector `offset` I32 `[1]`,
+optional `shape`, required draft `conditioning`, and selected `weight`/`prepared`
+operands.
+Hidden output and normalized-hidden draft conditioning retain BF16 `[1,Q,H]`.
+State reads/updates belong to cache effects and recurrent recipes, not profile
+state outputs. Head programs may consume prepared operands but forbid cache effects.
+
+Forward profiles must cover the full declared query range. Optional inline MTP
+requires target verification, independent draft caches and complete draft/head
+coverage. Exported context comes from model configuration; coverage admission is
+not proof of numerical execution at every length or adaptive serving-policy parity.
+See `descriptor.go`, `program.go`, `draft.go`, and the exporter repository's
+`cmd/export-ollama/native_plan.go` for the current contract.
+
 ## Admission and packaging
 
-Assets bind original config/tokenizer/index bytes by portable filename and hash.
-The export directory contains copied companions and shard symlinks to the
-read-only checkpoint. Graph metadata contains no absolute runtime paths; moving
-the directory requires preserving or recreating those external shard references.
+Assets bind original config/tokenizer/index and protocol bytes by portable filename
+and hash. The `ollama-models` exporter copies companions but links checkpoint shards.
+Materialize a fresh package with `cp -RL "$EXPORT_DIR" "$PACKAGE_DIR"` before moving
+it. Keep its source files independent of destination-store blobs; shared inodes can
+fail the final identity recheck when blob reuse changes mtimes. Package portability
+does not relax exact native identity. See the [workflow](../../docs/serialized-graphs.md).
 
 Validation gates: bounded strict JSON, contract/version/hash, dimensions/names,
 ports/profile coverage, graph/companion hashes, and selected physical tensor
 headers/index bindings. `Descriptor.GraphFiles()` enumerates the complete executable
-closure, including optional preparation and all V5 program leaves (not assets).
+closure, including optional preparation, V5 program leaves and V6 recurrent banks
+(not assets).
 Admission hashes and resolves every executable member and includes it in identity `Recheck` checks.
 Keep the package immutable while admitted: rechecks detect accidental replacement,
 not hostile concurrent writes. Tensor payloads are never read during admission.
 
 Create imports every executable member as `application/vnd.ollama.image.graph`
-without changing its bytes, and preserves whole physical Safetensors shards.
+without changing its bytes, and preserves whole selected physical Safetensors shards.
+It rejects quantization and separate `DRAFT` imports; inline MTP stays in `graph.json`.
+This imports a directory package, not a graph overlay on an existing tag or a copy
+of every old manifest layer/parameter.
 Missing or corrupt preparation is rejected before any blob write. The original
 config is preserved as `graph-source-config.json`; the entry config selects
 `SerializedGraphModel` so older runners cannot fall back to a model author.
-Admission alone does not prove native execution. The prototype records its export
-and runtime evidence separately; see `docs/mlx-graph-prototype.md`.
+Create checks the package's declared fingerprint. Only runtime compares it with
+the actual loaded wrapper/core pair through `NativeLibraryFingerprint`; neither
+an MLX version string nor a matching wrapper alone is sufficient for a split build.
+Admission alone does not prove native execution. Export, numerical and serving
+checks remain separate; see [testing](../../docs/serialized-graph-tests.md).

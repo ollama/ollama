@@ -22,8 +22,6 @@ import (
 	modeltypes "github.com/ollama/ollama/types/model"
 )
 
-const nativeExportedBundleLibrarySHA256 = "442c86e667844cc5fc6c4d9b72e771dd2d30af420aba321227741cba0e0c39e9"
-
 // Consumes an ordinary export verbatim; no graph author or numerical fallback.
 func TestNativeExportedBundle(t *testing.T) {
 	dir, enabled := os.LookupEnv("OLLAMA_GRAPH_NATIVE_BUNDLE_INPUT")
@@ -43,7 +41,15 @@ func TestNativeExportedBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := contract.Read(bytes.NewReader(data), nativeExportedBundleLibrarySHA256)
+	library, core, err := mlx.LoadedLibraryPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := contract.NativeLibraryFingerprint(library, core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := contract.Read(bytes.NewReader(data), fingerprint)
 	if err != nil {
 		t.Fatalf("ordinary descriptor Read: %v", err)
 	}
@@ -51,7 +57,7 @@ func TestNativeExportedBundle(t *testing.T) {
 	if d.Version != contract.NativeVersion || d.ContextLength < 33 || len(d.Caches) < 2 || d.VocabSize < 3 || !full && (len(d.Caches) > 3 || d.HiddenSize > 128 || d.VocabSize > 256) {
 		t.Fatal("expected a bounded V6 two/three-layer bundle, context >= 33, hidden <= 128, vocabulary 3..256")
 	}
-	admitted, err := contract.Admit(dir, nativeExportedBundleLibrarySHA256)
+	admitted, err := contract.Admit(dir, fingerprint)
 	if err != nil {
 		t.Fatalf("ordinary bundle Admit: %v", err)
 	}

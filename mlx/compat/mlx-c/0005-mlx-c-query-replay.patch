@@ -1,0 +1,84 @@
+--- a/mlx/c/fast.cpp
++++ b/mlx/c/fast.cpp
+@@ -7,6 +7,10 @@
+ #include "mlx/c/error.h"
+ #include "mlx/c/private/mlx.h"
+ #include "mlx/fast.h"
++#include "mlx/fast_primitives.h"
++
++#include <tuple>
++#include <utility>
+ 
+ extern "C" int mlx_fast_cross_entropy(
+     mlx_array* res,
+@@ -570,6 +574,70 @@
+   return 0;
+ }
+ 
++// Apply per-launch shape rules without changing the factory state.
++extern "C" int
++mlx_probe_metal_kernel_apply_replay(
++    mlx_vector_array* outputs,
++    mlx_fast_metal_kernel cls,
++    const mlx_vector_array inputs,
++    const mlx_fast_metal_kernel_config config,
++    const mlx_stream stream,
++    const int* spec,
++    size_t count) {
++  try {
++    if (!spec || count == 0 || count > 4096) {
++      throw std::invalid_argument("custom replay: metadata size");
++    }
++    auto config_ctx = mlx_fast_metal_kernel_config_get_(config);
++    const auto& input_arrays = mlx_vector_array_get_(inputs);
++    auto original = mlx_fast_metal_kernel_get_(cls)(
++        input_arrays,
++        config_ctx.output_shapes,
++        config_ctx.output_dtypes,
++        config_ctx.grid,
++        config_ctx.thread_group,
++        config_ctx.template_args,
++        config_ctx.init_value,
++        config_ctx.verbose,
++        mlx_stream_get_(stream));
++    if (original.empty() || !original.front().has_primitive()) {
++      throw std::invalid_argument("custom replay: missing primitive");
++    }
++    auto* old_primitive = dynamic_cast<mlx::core::fast::CustomKernel*>(
++        &original.front().primitive());
++    if (!old_primitive) {
++      throw std::invalid_argument("custom replay: expected CustomKernel");
++    }
++    auto state = old_primitive->state();
++    std::get<std::tuple_size_v<decltype(state)> - 1>(state) =
++        std::vector<int>(spec, spec + count);
++    auto primitive = std::apply(
++        [&](auto&&... fields) {
++          return std::make_shared<mlx::core::fast::CustomKernel>(
++              old_primitive->stream(), std::forward<decltype(fields)>(fields)...);
++        },
++        std::move(state));
++    const auto& primitive_inputs = original.front().inputs();
++    std::vector<mlx::core::Shape> shapes;
++    std::vector<mlx::core::Dtype> dtypes;
++    for (const auto& out : original) {
++      shapes.push_back(out.shape());
++      dtypes.push_back(out.dtype());
++    }
++    if (primitive->output_shapes(primitive_inputs) != shapes) {
++      throw std::invalid_argument("custom replay: output shape mismatch");
++    }
++    auto replay_outputs = mlx::core::array::make_arrays(
++        shapes, dtypes, primitive, primitive_inputs);
++    primitive->replay_grid(primitive_inputs, replay_outputs);
++    mlx_vector_array_set_(*outputs, std::move(replay_outputs));
++  } catch (std::exception& e) {
++    mlx_error(e.what());
++    return 1;
++  }
++  return 0;
++}
++
+ extern "C" int mlx_fast_rms_norm(
+     mlx_array* res,
+     const mlx_array x,

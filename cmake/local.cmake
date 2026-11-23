@@ -191,19 +191,10 @@ endif()
 
 set(_mlx_source_targets)
 if(OLLAMA_MLX_BACKENDS)
-    file(READ "${CMAKE_SOURCE_DIR}/MLX_VERSION" OLLAMA_MLX_GIT_TAG)
-    string(STRIP "${OLLAMA_MLX_GIT_TAG}" OLLAMA_MLX_GIT_TAG)
-    file(READ "${CMAKE_SOURCE_DIR}/MLX_C_VERSION" OLLAMA_MLX_C_GIT_TAG)
-    string(STRIP "${OLLAMA_MLX_C_GIT_TAG}" OLLAMA_MLX_C_GIT_TAG)
+    include("${CMAKE_SOURCE_DIR}/mlx/compat/compat.cmake")
 
     # Apply carried MLX and MLX-C patches to fetched sources and local overrides.
     find_package(Git REQUIRED)
-    set(OLLAMA_MLX_COMPAT_PATCH_COMMAND
-        ${CMAKE_COMMAND}
-            -DPATCH_DIR=${CMAKE_SOURCE_DIR}/mlx/compat/mlx
-            -DPATCH_LABEL=mlx/compat/mlx
-            -P ${CMAKE_SOURCE_DIR}/cmake/apply-git-patches.cmake
-        CACHE INTERNAL "MLX carry patches")
 
     set(_mlx_source_override FALSE)
     if(DEFINED FETCHCONTENT_SOURCE_DIR_MLX AND NOT "${FETCHCONTENT_SOURCE_DIR_MLX}" STREQUAL "")
@@ -230,6 +221,8 @@ if(OLLAMA_MLX_BACKENDS)
             PATCH_COMMAND ${OLLAMA_MLX_COMPAT_PATCH_COMMAND}
             USES_TERMINAL_DOWNLOAD TRUE
             USES_TERMINAL_PATCH TRUE)
+        ExternalProject_Add_StepDependencies(ollama-mlx-source patch
+            "${OLLAMA_MLX_COMPAT_PATCH_INPUT}")
         list(APPEND _mlx_source_targets ollama-mlx-source)
     endif()
 
@@ -241,13 +234,6 @@ if(OLLAMA_MLX_BACKENDS)
             VERBATIM)
         list(APPEND _mlx_source_targets ollama-mlx-override-patch)
     endif()
-
-    set(OLLAMA_MLX_C_COMPAT_PATCH_COMMAND
-        ${CMAKE_COMMAND}
-            -DPATCH_DIR=${CMAKE_SOURCE_DIR}/mlx/compat/mlx-c
-            -DPATCH_LABEL=mlx/compat/mlx-c
-            -P ${CMAKE_SOURCE_DIR}/cmake/apply-git-patches.cmake
-        CACHE INTERNAL "MLX-C carry patches")
 
     set(_mlx_c_source_override FALSE)
     if(DEFINED "FETCHCONTENT_SOURCE_DIR_MLX-C" AND NOT "${FETCHCONTENT_SOURCE_DIR_MLX-C}" STREQUAL "")
@@ -274,6 +260,8 @@ if(OLLAMA_MLX_BACKENDS)
             PATCH_COMMAND ${OLLAMA_MLX_C_COMPAT_PATCH_COMMAND}
             USES_TERMINAL_DOWNLOAD TRUE
             USES_TERMINAL_PATCH TRUE)
+        ExternalProject_Add_StepDependencies(ollama-mlx-c-source patch
+            "${OLLAMA_MLX_C_COMPAT_PATCH_INPUT}")
         list(APPEND _mlx_source_targets ollama-mlx-c-source)
     endif()
     if(_mlx_c_source_override)
@@ -584,6 +572,7 @@ function(ollama_add_mlx_build name)
         -DOLLAMA_SOURCE_DIR=${CMAKE_SOURCE_DIR}
         -DFETCHCONTENT_SOURCE_DIR_MLX=${OLLAMA_MLX_SOURCE_DIR}
         -DFETCHCONTENT_SOURCE_DIR_MLX-C=${OLLAMA_MLX_C_SOURCE_DIR}
+        -DOLLAMA_MLX_SKIP_COMPAT_PATCH=ON
         -DOLLAMA_MLX_GENERATE_WRAPPERS=OFF
         -DOLLAMA_MLX_OVERLAY_PACKAGE=${_ollama_mlx_overlay_package}
         ${ARG_CMAKE_ARGS}

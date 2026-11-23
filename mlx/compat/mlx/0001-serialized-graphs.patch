@@ -1,0 +1,2115 @@
+diff --git a/mlx/CMakeLists.txt b/mlx/CMakeLists.txt
+index f1b1a7b67..a02247ce1 100644
+--- a/mlx/CMakeLists.txt
++++ b/mlx/CMakeLists.txt
+@@ -15,6 +15,7 @@ target_sources(
+           ${CMAKE_CURRENT_SOURCE_DIR}/graph_utils.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/primitives.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/random.cpp
++          ${CMAKE_CURRENT_SOURCE_DIR}/replay_slice.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/scheduler.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/stream.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/transforms.cpp
+diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
+index 8d80ce1e2..eadaa4937 100644
+--- a/mlx/backend/common/custom_kernel.cpp
++++ b/mlx/backend/common/custom_kernel.cpp
+@@ -1,7 +1,9 @@
+ // Copyright © 2024 Apple Inc.
+ 
++#include <cstdint>
+ #include <fmt/format.h>
+ #include <iostream>
++#include <limits>
+ #include <sstream>
+ 
+ #include "mlx/backend/common/compiled.h"
+@@ -18,6 +20,172 @@ namespace {
+ // Inputs with fewer elements are passed in the constant address space
+ constexpr int max_constant_array_size = 8;
+ 
++void replay_require(bool valid, const char* message) {
++  if (!valid) {
++    throw std::invalid_argument(std::string("custom replay: ") + message);
++  }
++}
++
++int replay_positive(int64_t value) {
++  replay_require(
++      value > 0 && value <= std::numeric_limits<int>::max(), "size overflow");
++  return static_cast<int>(value);
++}
++
++int replay_product(int64_t a, int64_t b) {
++  return replay_positive(a * b);
++}
++
++struct ReplayPlan {
++  std::vector<Shape> shapes;
++  std::tuple<int, int, int> grid;
++};
++
++// Version 2 also admits scalars and equalities between input dimensions.
++ReplayPlan parse_replay(
++    const std::vector<int>& spec,
++    const std::vector<array>& inputs,
++    std::tuple<int, int, int> fixed_grid) {
++  replay_require(!spec.empty() && spec.size() <= 4096, "metadata size");
++  size_t pos = 0;
++  auto next = [&]() {
++    replay_require(pos < spec.size(), "truncated metadata");
++    return spec[pos++];
++  };
++  int version = next();
++  replay_require(version == 1 || version == 2, "version");
++  int ni = next();
++  replay_require(ni > 0 && ni <= 16 && inputs.size() == ni, "input count");
++  std::vector<Shape> lower(ni), upper(ni);
++  int axes = 0;
++  for (int i = 0; i < ni; ++i) {
++    int rank = next();
++    replay_require(
++        rank >= (version == 1 ? 1 : 0) && rank <= 8 &&
++            inputs[i].ndim() == rank,
++        "input rank");
++    lower[i].resize(rank, 0);
++    upper[i].resize(rank, 0);
++    axes += rank;
++  }
++  int nc = next();
++  replay_require(nc == axes, "constraint count");
++  for (int c = 0; c < nc; ++c) {
++    int i = next();
++    int axis = next();
++    int lo = next();
++    int hi = next();
++    replay_require(
++        i >= 0 && i < ni && axis >= 0 && axis < lower[i].size(),
++        "constraint axis");
++    replay_require(lo > 0 && hi >= lo && lower[i][axis] == 0, "bounds");
++    int dim = inputs[i].shape(axis);
++    replay_require(dim >= lo && dim <= hi, "input outside bounds");
++    lower[i][axis] = lo;
++    upper[i][axis] = hi;
++  }
++  for (int i = 0; i < ni; ++i) {
++    int min_size = 1, max_size = 1;
++    for (int axis = 0; axis < lower[i].size(); ++axis) {
++      replay_require(lower[i][axis] > 0, "missing constraint");
++      min_size = replay_product(min_size, lower[i][axis]);
++      max_size = replay_product(max_size, upper[i][axis]);
++    }
++    replay_require(
++        min_size >= max_constant_array_size ||
++            max_size < max_constant_array_size,
++        "input address space changes");
++  }
++  if (version == 2) {
++    int relations = next();
++    replay_require(relations >= 0 && relations <= axes, "relation count");
++    for (int c = 0; c < relations; ++c) {
++      int left = next();
++      int left_axis = next();
++      int right = next();
++      int right_axis = next();
++      replay_require(
++          left >= 0 && left < ni && right >= 0 && right < ni &&
++              left_axis >= 0 && left_axis < lower[left].size() &&
++              right_axis >= 0 && right_axis < lower[right].size(),
++          "relation axis");
++      replay_require(
++          inputs[left].shape(left_axis) == inputs[right].shape(right_axis),
++          "input dimension mismatch");
++    }
++  }
++  int no = next();
++  replay_require(no > 0 && no <= 16, "output count");
++  ReplayPlan plan;
++  std::vector<int> sizes, max_sizes;
++  for (int o = 0; o < no; ++o) {
++    int rank = next();
++    replay_require(rank > 0 && rank <= 8, "output rank");
++    Shape shape;
++    int size = 1, max_size = 1;
++    for (int axis = 0; axis < rank; ++axis) {
++      int i = next();
++      int a = next();
++      int offset = next();
++      int dim, max_dim;
++      if (i == -1 && a == -1) {
++        dim = max_dim = replay_positive(offset);
++      } else {
++        replay_require(
++            i >= 0 && i < ni && a >= 0 && a < lower[i].size(),
++            "output axis");
++        replay_positive(int64_t(lower[i][a]) + offset);
++        max_dim = replay_positive(int64_t(upper[i][a]) + offset);
++        dim = replay_positive(int64_t(inputs[i].shape(a)) + offset);
++      }
++      shape.push_back(dim);
++      size = replay_product(size, dim);
++      max_size = replay_product(max_size, max_dim);
++    }
++    plan.shapes.push_back(std::move(shape));
++    sizes.push_back(size);
++    max_sizes.push_back(max_size);
++  }
++  int output = next();
++  int alignment = next();
++  replay_require(output >= -1 && output < no && alignment > 0, "grid rule");
++  replay_require(pos == spec.size(), "trailing metadata");
++  if (output == -1) {
++    const auto [x, y, z] = fixed_grid;
++    replay_positive(x);
++    replay_positive(y);
++    replay_positive(z);
++    replay_product(replay_product(x, y), z);
++    plan.grid = fixed_grid;
++  } else {
++    auto rounded = [alignment](int size) {
++      return replay_positive(
++          ((int64_t(size) + alignment - 1) / alignment) * alignment);
++    };
++    rounded(max_sizes[output]);
++    plan.grid = {rounded(sizes[output]), 1, 1};
++  }
++  return plan;
++}
++
++void validate_replay_outputs(
++    const ReplayPlan& plan,
++    const std::vector<Shape>& shapes,
++    const std::vector<Dtype>& dtypes) {
++  replay_require(plan.shapes == shapes, "output shape mismatch");
++  replay_require(dtypes.size() == shapes.size(), "output dtype count");
++  for (size_t i = 0; i < shapes.size(); ++i) {
++    int size = 1;
++    for (int dim : shapes[i]) {
++      size = replay_product(size, dim);
++    }
++    auto bytes = size_of(dtypes[i]);
++    replay_require(
++        bytes > 0 && size <= std::numeric_limits<size_t>::max() / bytes,
++        "output byte overflow");
++  }
++}
++
+ Stream resolve_metal_kernel_stream(StreamOrDevice s) {
+   if (metal::is_available()) {
+     // Default an unspecified stream to the GPU rather than the global default
+@@ -201,6 +369,36 @@ std::string write_template(
+ 
+ } // namespace
+ 
++std::vector<Shape> CustomKernel::output_shapes(
++    const std::vector<array>& inputs) {
++  if (replay_.empty()) {
++    return Primitive::output_shapes(inputs);
++  }
++  return parse_replay(replay_, inputs, grid_).shapes;
++}
++
++std::tuple<int, int, int> CustomKernel::replay_grid(
++    const std::vector<array>& inputs, const std::vector<array>& outputs) {
++  if (replay_.empty()) {
++    return grid_;
++  }
++  replay_require(shape_infos_.size() == inputs.size(), "shape metadata count");
++  auto plan = parse_replay(replay_, inputs, grid_);
++  std::vector<Shape> shapes;
++  std::vector<Dtype> dtypes;
++  for (const auto& out : outputs) {
++    shapes.push_back(out.shape());
++    dtypes.push_back(out.dtype());
++  }
++  validate_replay_outputs(plan, shapes, dtypes);
++  const auto [tx, ty, tz] = threadgroup_;
++  replay_positive(tx);
++  replay_positive(ty);
++  replay_positive(tz);
++  replay_product(replay_product(tx, ty), tz);
++  return plan.grid;
++}
++
+ std::string template_arguments_hash(
+     const std::vector<std::pair<std::string, TemplateArg>>& template_args) {
+   if (template_args.empty()) {
+@@ -239,7 +437,8 @@ CustomKernelFunction metal_kernel(
+     const std::string& header /* = "" */,
+     bool ensure_row_contiguous /* = true */,
+     bool atomic_outputs /* = false */,
+-    const CompileOptions& compile_options /* = {} */) {
++    const CompileOptions& compile_options /* = {} */,
++    const std::vector<int>& replay /* = {} */) {
+   if (output_names.empty()) {
+     throw std::invalid_argument(
+         "[metal_kernel] Must specify at least one output.");
+@@ -309,6 +508,16 @@ CustomKernelFunction metal_kernel(
+     check_size(output_shapes.size(), output_names.size(), "output_shapes");
+     check_size(output_dtypes.size(), output_names.size(), "output_dtypes");
+ 
++    if (!replay.empty()) {
++      auto plan = parse_replay(replay, inputs, grid);
++      validate_replay_outputs(plan, output_shapes, output_dtypes);
++      const auto [tx, ty, tz] = threadgroup;
++      replay_positive(tx);
++      replay_positive(ty);
++      replay_positive(tz);
++      replay_product(replay_product(tx, ty), tz);
++    }
++
+     auto s = resolve_metal_kernel_stream(s_);
+ 
+     std::string kernel_name =
+@@ -381,7 +590,8 @@ CustomKernelFunction metal_kernel(
+             std::vector<ScalarArg>{},
+             false,
+             0,
+-            compile_options.serialize()),
++            compile_options.serialize(),
++            replay),
+         std::move(inputs));
+   };
+ }
+diff --git a/mlx/backend/metal/custom_kernel.cpp b/mlx/backend/metal/custom_kernel.cpp
+index 06162a99c..a9387278e 100644
+--- a/mlx/backend/metal/custom_kernel.cpp
++++ b/mlx/backend/metal/custom_kernel.cpp
+@@ -17,6 +17,7 @@ void CustomKernel::eval_gpu(
+   (void)is_precompiled_;
+   (void)shared_memory_;
+ 
++  const auto grid = replay_grid(inputs, outputs);
+   auto& s = stream();
+ 
+   std::vector<array> copies;
+@@ -92,7 +93,7 @@ void CustomKernel::eval_gpu(
+     throw std::invalid_argument(msg.str());
+   }
+ 
+-  const auto [gx, gy, gz] = grid_;
++  const auto [gx, gy, gz] = grid;
+   MTL::Size group_dims =
+       MTL::Size(std::min(tx, gx), std::min(ty, gy), std::min(tz, gz));
+   MTL::Size grid_dims = MTL::Size(gx, gy, gz);
+diff --git a/mlx/compile.cpp b/mlx/compile.cpp
+index e6bb2953b..6aa371ee2 100644
+--- a/mlx/compile.cpp
++++ b/mlx/compile.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <atomic>
+ #include <cstdlib>
++#include <limits>
+ #include <map>
+ #include <optional>
+ #include <shared_mutex>
+@@ -1045,8 +1046,13 @@ std::vector<array> compile_replace(
+     const std::vector<array>& trace_inputs,
+     const std::vector<array>& trace_outputs,
+     const std::vector<array>& inputs,
+-    bool shapeless) {
++    bool shapeless,
++    const ImportedRangeMap* ranges /* = nullptr */,
++    const ImportedConstantMap* constants /* = nullptr */) {
+   std::unordered_map<uintptr_t, array> trace_to_real;
++  if (constants) {
++    trace_to_real.insert(constants->begin(), constants->end());
++  }
+   for (int i = 0; i < inputs.size(); ++i) {
+     trace_to_real.insert({trace_inputs[i].id(), inputs[i]});
+   }
+@@ -1054,6 +1060,33 @@ std::vector<array> compile_replace(
+   auto is_load = [](const Primitive& p) { return typeid(p) == typeid(Load); };
+ 
+   for (auto& a : tape) {
++    if (ranges) {
++      if (auto it = ranges->find(a.id()); it != ranges->end()) {
++        const auto& range = it->second;
++        const auto& q = trace_to_real.at(range.query_peer);
++        const auto& k = trace_to_real.at(range.key_peer);
++        if (range.query_rank < 2 || range.key_rank < 2 ||
++            q.ndim() != range.query_rank || k.ndim() != range.key_rank) {
++          throw std::invalid_argument("[import_function] Invalid range peer rank.");
++        }
++        int64_t q_size = q.shape(-2);
++        int64_t k_size = k.shape(-2);
++        int64_t start = range.query ? k_size - q_size : 0;
++        auto limit = std::numeric_limits<int32_t>::max();
++        if (q_size < 0 || k_size < 0 || q_size > limit || k_size > limit ||
++            start < std::numeric_limits<int32_t>::min() || start > limit) {
++          throw std::invalid_argument("[import_function] Invalid range bounds.");
++        }
++        trace_to_real.emplace(
++            a.id(),
++            array(
++                Shape{static_cast<ShapeElem>(range.query ? q_size : k_size)},
++                int32,
++                std::make_shared<Arange>(a.primitive().stream(), start, k_size, 1),
++                std::vector<array>{}));
++        continue;
++      }
++    }
+     // Arrays in the tape without primitives are either:
+     // - inputs, which are already in the map
+     // - constants, which can be used directly
+@@ -1064,12 +1097,17 @@ std::vector<array> compile_replace(
+     } else {
+       // Find real inputs
+       std::vector<array> real_inputs;
++      bool shapes_changed = false;
+       for (auto& in : a.inputs()) {
+-        real_inputs.push_back(trace_to_real.at(in.id()));
++        auto& real_in = trace_to_real.at(in.id());
++        shapes_changed |= in.shape() != real_in.shape();
++        real_inputs.push_back(real_in);
+       }
++      bool infer_shapes = shapeless && shapes_changed;
+       if (a.siblings().empty()) {
+-        auto shape =
+-            shapeless ? a.primitive().output_shapes(real_inputs)[0] : a.shape();
++        auto shape = infer_shapes
++            ? a.primitive().output_shapes(real_inputs)[0]
++            : a.shape();
+         auto real_a = array(
+             std::move(shape),
+             a.dtype(),
+@@ -1084,7 +1122,7 @@ std::vector<array> compile_replace(
+           types.push_back(o.dtype());
+         }
+         std::vector<Shape> shapes;
+-        if (shapeless) {
++        if (infer_shapes) {
+           shapes = a.primitive().output_shapes(real_inputs);
+         } else {
+           for (auto& o : trace_out) {
+diff --git a/mlx/compile_impl.h b/mlx/compile_impl.h
+index 1afe07b93..ed7025ffa 100644
+--- a/mlx/compile_impl.h
++++ b/mlx/compile_impl.h
+@@ -65,12 +65,25 @@ void compile_simplify(
+     std::vector<array>& outputs,
+     int passes);
+ 
++// Private, load-bound replacements for closed relative attention indices.
++struct ImportedRange {
++  std::uintptr_t query_peer;
++  std::uintptr_t key_peer;
++  int query_rank;
++  int key_rank;
++  bool query;
++};
++using ImportedRangeMap = std::unordered_map<std::uintptr_t, ImportedRange>;
++using ImportedConstantMap = std::unordered_map<std::uintptr_t, array>;
++
+ std::vector<array> compile_replace(
+     const std::vector<array>& tape,
+     const std::vector<array>& trace_inputs,
+     const std::vector<array>& trace_outputs,
+     const std::vector<array>& inputs,
+-    bool shapeless);
++    bool shapeless,
++    const ImportedRangeMap* ranges = nullptr,
++    const ImportedConstantMap* constants = nullptr);
+ 
+ void compile_validate_shapeless(const std::vector<array>& tape);
+ 
+diff --git a/mlx/export.cpp b/mlx/export.cpp
+index 9c90f7086..c8b18366f 100644
+--- a/mlx/export.cpp
++++ b/mlx/export.cpp
+@@ -1,10 +1,15 @@
+ // Copyright © 2024 Apple Inc.
+ #include "mlx/export.h"
++#include <algorithm>
++#include <limits>
+ #include <map>
++#include <optional>
++#include <unordered_set>
+ #include "mlx/compile_impl.h"
+ #include "mlx/fast_primitives.h"
+ #include "mlx/graph_utils.h"
+ #include "mlx/primitives.h"
++#include "mlx/replay_slice.h"
+ #include "mlx/transforms_impl.h"
+ #include "mlx/utils.h"
+ #include "mlx/version.h"
+@@ -366,6 +371,7 @@ struct PrimitiveFactory {
+       SERIALIZE_PRIMITIVE(Ceil),
+       SERIALIZE_PRIMITIVE(Concatenate),
+       SERIALIZE_PRIMITIVE(Conjugate),
++      SERIALIZE_PRIMITIVE(Contiguous),
+       SERIALIZE_PRIMITIVE(Convolution),
+       SERIALIZE_PRIMITIVE(Copy),
+       SERIALIZE_PRIMITIVE(Cos),
+@@ -437,6 +443,7 @@ struct PrimitiveFactory {
+       SERIALIZE_PRIMITIVE(Sign),
+       SERIALIZE_PRIMITIVE(Sin),
+       SERIALIZE_PRIMITIVE(Sinh),
++      SERIALIZE_PRIMITIVE(ReplaySlice),
+       SERIALIZE_PRIMITIVE(Slice),
+       SERIALIZE_PRIMITIVE(SliceUpdate),
+       SERIALIZE_PRIMITIVE(Softmax),
+@@ -465,6 +472,7 @@ struct PrimitiveFactory {
+       SERIALIZE_PRIMITIVE(LayerNormVJP),
+       SERIALIZE_PRIMITIVE(RoPE),
+       SERIALIZE_PRIMITIVE(ScaledDotProductAttention),
++      SERIALIZE_PRIMITIVE(GatedDeltaUpdate),
+       SERIALIZE_PRIMITIVE(CustomKernel)};
+   std::unordered_map<std::string, std::string> name_remap;
+   std::unordered_map<int, Stream> stream_map;
+@@ -550,6 +558,360 @@ void write_header(
+   serialize(os, metadata);
+ }
+ 
++namespace {
++
++using ArrayIds = std::unordered_set<std::uintptr_t>;
++using ArrayUsers = std::unordered_map<std::uintptr_t, std::vector<array>>;
++
++struct ImportedReplay {
++  std::vector<array> tape;
++  detail::ImportedRangeMap ranges;
++  detail::ImportedConstantMap constants;
++};
++
++// Recognize only the closed, inclusive-count construction of relative indices.
++class RelativeRangeMatcher {
++ public:
++  RelativeRangeMatcher(
++      Stream stream,
++      const ArrayIds& scalar_ones,
++      const ArrayUsers& users,
++      const ArrayIds& outputs)
++      : stream_(stream), ones_(scalar_ones), users_(users), outputs_(outputs) {}
++
++  bool match(
++      const array& query,
++      const std::vector<array>& tape,
++      detail::ImportedRangeMap& ranges) {
++    auto q_args = binary_inputs<Add>(query);
++    if (!q_args || query.ndim() != 1 || !scan(q_args->first)) {
++      return false;
++    }
++    auto sizes = binary_inputs<Subtract>(q_args->second);
++    if (!sizes || q_args->second.ndim() != 0) {
++      return false;
++    }
++    auto k_counts = size_counts(sizes->first);
++    auto q_counts = size_counts(sizes->second);
++    if (!q_counts || !k_counts ||
++        q_args->first.inputs()[0].id() != q_counts->id()) {
++      return false;
++    }
++    auto q_peer = count_peer(*q_counts);
++    auto k_peer = count_peer(*k_counts);
++    if (!q_peer || !k_peer) {
++      return false;
++    }
++    std::optional<array> key;
++    for (const auto& user : users(*k_counts)) {
++      if (scan(user)) {
++        if (key) {
++          return false;
++        }
++        key = user;
++      }
++    }
++    if (!key || ranges.count(query.id()) || ranges.count(key->id())) {
++      return false;
++    }
++    keep_binary(query);
++    keep_binary(q_args->second);
++    closed_.insert(q_args->first.id());
++    closed_.insert(key->id());
++    auto q_expand = expansion(query, 1);
++    auto k_expand = expansion(*key, 0);
++    if (!q_expand || !k_expand) {
++      return false;
++    }
++
++    // A common shift cancels only at these paired comparisons/differences.
++    ArrayIds terminals;
++    for (const auto& a : tape) {
++      auto args = binary_inputs<GreaterEqual>(a, bool_);
++      if (!args) {
++        args = binary_inputs<Subtract>(a);
++      }
++      if (args && args->first.id() == q_expand->id() &&
++          args->second.id() == k_expand->id()) {
++        terminals.insert(a.id());
++        for (const auto& in : a.inputs()) {
++          closed_.insert(in.id());
++        }
++      }
++    }
++    if (terminals.empty()) {
++      return false;
++    }
++    for (auto id : closed_) {
++      if (outputs_.count(id)) {
++        return false;
++      }
++      if (auto it = users_.find(id); it != users_.end()) {
++        for (const auto& user : it->second) {
++          if (!closed_.count(user.id()) && !terminals.count(user.id())) {
++            return false;
++          }
++        }
++      }
++    }
++
++    // Virtual shape dependencies must precede both replacement roots.
++    ArrayIds available;
++    for (const auto& a : tape) {
++      if ((a.id() == query.id() || a.id() == key->id()) &&
++          (!available.count(q_peer->id()) || !available.count(k_peer->id()))) {
++        return false;
++      }
++      for (const auto& out : a.outputs()) {
++        available.insert(out.id());
++      }
++    }
++    detail::ImportedRange range{
++        q_peer->id(),
++        k_peer->id(),
++        static_cast<int>(q_peer->ndim()),
++        static_cast<int>(k_peer->ndim()),
++        true};
++    ranges.emplace(query.id(), range);
++    range.query = false;
++    ranges.emplace(key->id(), range);
++    return true;
++  }
++
++ private:
++  static bool has_dtype(const array& a, Dtype dtype) {
++    return a.dtype() == dtype && a.dtype().size() == dtype.size();
++  }
++
++  template <typename P>
++  const P* primitive(const array& a, size_t arity, Dtype dtype = int32) const {
++    if (!a.has_primitive() || a.inputs().size() != arity ||
++        !a.siblings().empty() || !has_dtype(a, dtype)) {
++      return nullptr;
++    }
++    auto& p = a.primitive();
++    if (typeid(p) != typeid(P) || p.stream() != stream_) {
++      return nullptr;
++    }
++    return &static_cast<const P&>(p);
++  }
++
++  const std::vector<array>& users(const array& a) const {
++    static const std::vector<array> empty;
++    auto it = users_.find(a.id());
++    return it == users_.end() ? empty : it->second;
++  }
++
++  bool broadcast_pair(const array& a) const {
++    if (auto p = primitive<Broadcast>(a, 2)) {
++      if (p->state() != a.shape()) {
++        return false;
++      }
++    } else if (auto p = primitive<BroadcastAxes>(a, 2)) {
++      if (!p->state().empty()) {
++        return false;
++      }
++    } else {
++      return false;
++    }
++    for (const auto& in : a.inputs()) {
++      if (!has_dtype(in, int32) || in.ndim() > 2) {
++        return false;
++      }
++    }
++    try {
++      return a.shape() == Broadcast::output_shape(a.inputs());
++    } catch (const std::invalid_argument&) {
++      return false;
++    }
++  }
++
++  template <typename P>
++  std::optional<std::pair<array, array>> binary_inputs(
++      const array& a,
++      Dtype dtype = int32) const {
++    if (!primitive<P>(a, 2, dtype)) {
++      return std::nullopt;
++    }
++    const auto& left = a.inputs()[0];
++    const auto& right = a.inputs()[1];
++    if (!broadcast_pair(left) || !broadcast_pair(right) ||
++        left.shape() != a.shape() || right.shape() != a.shape() ||
++        left.inputs()[0].id() != right.inputs()[1].id() ||
++        left.inputs()[1].id() != right.inputs()[0].id()) {
++      return std::nullopt;
++    }
++    return std::make_pair(left.inputs()[0], right.inputs()[0]);
++  }
++
++  void keep_binary(const array& a) {
++    closed_.insert(a.id());
++    for (const auto& in : a.inputs()) {
++      closed_.insert(in.id());
++    }
++  }
++
++  bool scan(const array& a) const {
++    auto p = primitive<Scan>(a, 1);
++    return p && p->state() == std::make_tuple(Scan::Sum, 0, false, true) &&
++        a.ndim() == 1 && has_dtype(a.inputs()[0], int32) &&
++        a.shape() == a.inputs()[0].shape();
++  }
++
++  std::optional<array> size_counts(const array& a) {
++    auto squeeze = primitive<Squeeze>(a, 1);
++    if (!squeeze || a.ndim() != 0 || squeeze->state() != std::vector<int>{0}) {
++      return std::nullopt;
++    }
++    const auto& sum = a.inputs()[0];
++    auto reduce = primitive<Reduce>(sum, 1);
++    if (!reduce || sum.shape() != Shape{1} ||
++        reduce->state() != std::make_pair(Reduce::Sum, std::vector<int>{0}) ||
++        sum.inputs()[0].ndim() != 1 || !has_dtype(sum.inputs()[0], int32)) {
++      return std::nullopt;
++    }
++    closed_.insert(a.id());
++    closed_.insert(sum.id());
++    return sum.inputs()[0];
++  }
++
++  std::optional<array> count_peer(const array& a) {
++    auto squeeze = primitive<Squeeze>(a, 1);
++    if (!squeeze || a.ndim() != 1) {
++      return std::nullopt;
++    }
++    const auto& counts = a.inputs()[0];
++    auto broadcast = primitive<BroadcastAxes>(counts, 2);
++    if (!broadcast) {
++      return std::nullopt;
++    }
++    const auto& one = counts.inputs()[0];
++    const auto& peer = counts.inputs()[1];
++    if (peer.ndim() < 2 || peer.ndim() > std::numeric_limits<int>::max() ||
++        std::any_of(peer.shape().begin(), peer.shape().end(), [](auto dim) {
++          return dim < 0;
++        })) {
++      return std::nullopt;
++    }
++    int rank = peer.ndim();
++    if (!primitive<Full>(one, 1) || one.shape() != Shape(rank, 1)) {
++      return std::nullopt;
++    }
++    std::vector<int> ignore_axes, squeeze_axes;
++    for (int axis = 0; axis < rank; ++axis) {
++      if (axis != rank - 2) {
++        ignore_axes.push_back(axis - rank);
++        squeeze_axes.push_back(axis);
++      }
++    }
++    auto shape = Shape(rank, 1);
++    shape[rank - 2] = peer.shape(-2);
++    if (broadcast->state() != ignore_axes || squeeze->state() != squeeze_axes ||
++        counts.shape() != shape || a.shape() != Shape{peer.shape(-2)}) {
++      return std::nullopt;
++    }
++    const auto& singleton = one.inputs()[0];
++    auto fill = primitive<Broadcast>(singleton, 1);
++    if (!fill || singleton.shape() != one.shape() ||
++        fill->state() != one.shape()) {
++      return std::nullopt;
++    }
++    const auto& scalar = singleton.inputs()[0];
++    if (scalar.ndim() != 0 || !has_dtype(scalar, int32) ||
++        !ones_.count(scalar.id())) {
++      return std::nullopt;
++    }
++    closed_.insert({a.id(), counts.id(), one.id(), singleton.id()});
++    return peer;
++  }
++
++  std::optional<array> expansion(const array& a, int axis) {
++    std::optional<array> result;
++    for (const auto& user : users(a)) {
++      auto p = primitive<ExpandDims>(user, 1);
++      auto shape = a.shape();
++      shape.insert(shape.begin() + axis, 1);
++      if (p && p->state() == std::vector<int>{axis} && user.shape() == shape) {
++        if (result) {
++          return std::nullopt;
++        }
++        result = user;
++      }
++    }
++    if (result) {
++      closed_.insert(result->id());
++    }
++    return result;
++  }
++
++  Stream stream_;
++  const ArrayIds& ones_;
++  const ArrayUsers& users_;
++  const ArrayIds& outputs_;
++  ArrayIds closed_;
++};
++
++std::shared_ptr<const ImportedReplay> make_imported_replay(
++    const std::vector<array>& tape,
++    const std::vector<array>& outputs,
++    const ArrayIds& scalar_ones) {
++  ArrayUsers users;
++  ArrayIds output_ids;
++  for (const auto& a : tape) {
++    for (const auto& in : a.inputs()) {
++      users[in.id()].push_back(a);
++    }
++  }
++  for (const auto& out : outputs) {
++    output_ids.insert(out.id());
++  }
++  auto replay = std::make_shared<ImportedReplay>();
++  for (const auto& a : tape) {
++    if (!a.has_primitive() || a.dtype() != int32 || a.ndim() != 1) {
++      continue;
++    }
++    auto& p = a.primitive();
++    if (typeid(p) == typeid(Add)) {
++      RelativeRangeMatcher(p.stream(), scalar_ones, users, output_ids)
++          .match(a, tape, replay->ranges);
++    }
++  }
++  if (replay->ranges.empty()) {
++    return nullptr;
++  }
++  // Keep proven constants available when a later transform uses the full tape.
++  for (const auto& a : tape) {
++    if (scalar_ones.count(a.id())) {
++      replay->constants.emplace(a.id(), array(1, int32));
++    }
++  }
++
++  // Prune against replacement dependencies, not the original scan inputs.
++  auto needed = output_ids;
++  for (auto it = tape.rbegin(); it != tape.rend(); ++it) {
++    auto outs = it->outputs();
++    if (!std::any_of(outs.begin(), outs.end(), [&](const auto& out) {
++          return needed.count(out.id());
++        })) {
++      continue;
++    }
++    replay->tape.push_back(*it);
++    if (auto range = replay->ranges.find(it->id());
++        range != replay->ranges.end()) {
++      needed.insert(range->second.query_peer);
++      needed.insert(range->second.key_peer);
++    } else {
++      for (const auto& in : it->inputs()) {
++        needed.insert(in.id());
++      }
++    }
++  }
++  std::reverse(replay->tape.begin(), replay->tape.end());
++  return replay;
++}
++
++} // namespace
++
+ // A struct to hold and retrieve the graphs that are exported / imported
+ struct FunctionTable {
+   FunctionTable(bool shapeless = false) : shapeless(shapeless) {};
+@@ -558,16 +920,19 @@ struct FunctionTable {
+         std::vector<std::string> kwarg_keys,
+         std::vector<array> inputs,
+         std::vector<array> outputs,
+-        std::vector<array> tape)
++        std::vector<array> tape,
++        std::shared_ptr<const ImportedReplay> replay)
+         : kwarg_keys(std::move(kwarg_keys)),
+           inputs(std::move(inputs)),
+           outputs(std::move(outputs)),
+-          tape(std::move(tape)) {}
++          tape(std::move(tape)),
++          replay(std::move(replay)) {}
+ 
+     std::vector<std::string> kwarg_keys;
+     std::vector<array> inputs;
+     std::vector<array> outputs;
+     std::vector<array> tape;
++    std::shared_ptr<const ImportedReplay> replay;
+     Function(const Function&) = delete;
+     Function& operator=(const Function&) = delete;
+     Function(Function&&) = default;
+@@ -583,13 +948,15 @@ struct FunctionTable {
+       std::vector<std::string> kwarg_keys,
+       std::vector<array> inputs,
+       std::vector<array> outputs,
+-      std::vector<array> tape) {
++      std::vector<array> tape,
++      std::shared_ptr<const ImportedReplay> replay) {
+     auto [it, _] = table.emplace(inputs.size(), std::vector<Function>{});
+     it->second.emplace_back(
+         std::move(kwarg_keys),
+         std::move(inputs),
+         std::move(outputs),
+-        std::move(tape));
++        std::move(tape),
++        std::move(replay));
+   }
+ 
+   void print_functions(std::ostream& os) {
+@@ -1068,8 +1435,25 @@ std::vector<array> ImportedFunction::operator()(
+   for (auto& [_, v] : sorted_kwargs) {
+     inputs.push_back(v);
+   }
++  // Transforms must see the original graph, even for fixed-shape tracing.
++  bool tracing = detail::in_tracing() || detail::in_export_tracing() ||
++      detail::retain_graph() ||
++      std::any_of(inputs.begin(), inputs.end(), [](const auto& in) {
++        return in.is_tracer();
++      });
++  if (fun->replay && !tracing) {
++    return detail::compile_replace(
++        fun->replay->tape,
++        fun->inputs,
++        fun->outputs,
++        inputs,
++        ftable->shapeless,
++        &fun->replay->ranges,
++        &fun->replay->constants);
++  }
+   return detail::compile_replace(
+-      fun->tape, fun->inputs, fun->outputs, inputs, ftable->shapeless);
++      fun->tape, fun->inputs, fun->outputs, inputs, ftable->shapeless, nullptr,
++      fun->replay ? &fun->replay->constants : nullptr);
+ }
+ 
+ ImportedFunction import_function(const std::string& file) {
+@@ -1090,6 +1474,7 @@ ImportedFunction::ImportedFunction(const std::string& file)
+   ftable->shapeless = deserialize<bool>(is);
+   metadata_ = deserialize<std::string>(is);
+   std::unordered_map<std::uintptr_t, array> constants;
++  ArrayIds scalar_ones;
+ 
+   auto import_one = [&]() {
+     auto kwarg_keys = deserialize<std::vector<std::string>>(is);
+@@ -1157,6 +1542,13 @@ ImportedFunction::ImportedFunction(const std::string& file)
+             auto shape = deserialize<Shape>(is);
+             auto type = deserialize<Dtype>(is);
+             size_t offset = is.tell();
++            bool scalar_one = false;
++            if (shape.empty() && type == int32 &&
++                type.size() == sizeof(int32_t)) {
++              int32_t value;
++              is.read(reinterpret_cast<char*>(&value), sizeof(value), offset);
++              scalar_one = value == 1;
++            }
+             tape.push_back(array(
+                 std::move(shape),
+                 type,
+@@ -1165,6 +1557,9 @@ ImportedFunction::ImportedFunction(const std::string& file)
+                 {}));
+             is.seek(offset + tape.back().nbytes());
+             constants.insert({id, tape.back()});
++            if (scalar_one) {
++              scalar_ones.insert(tape.back().id());
++            }
+           }
+           array_map.emplace(id, tape.back());
+         } else {
+@@ -1179,11 +1574,13 @@ ImportedFunction::ImportedFunction(const std::string& file)
+     for (auto id : trace_output_ids) {
+       trace_outputs.push_back(array_map.at(id));
+     }
++    auto replay = make_imported_replay(tape, trace_outputs, scalar_ones);
+     ftable->insert(
+         std::move(kwarg_keys),
+         std::move(trace_inputs),
+         std::move(trace_outputs),
+-        std::move(tape));
++        std::move(tape),
++        std::move(replay));
+   };
+ 
+   for (int i = 0; i < function_count; ++i) {
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 5d44b0962..8df7fc1d9 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -852,6 +852,33 @@ array scaled_dot_product_attention(
+           int offset = kL - qL;
+           auto q_idx = arange(offset, qL + offset, s);
+           auto k_idx = arange(0, kL, s);
++          if (detail::in_dynamic_tracing()) {
++            auto indices = [s](const array& x) {
++              std::vector<int> axes;
++              for (int axis = -x.ndim(); axis < 0; ++axis) {
++                if (axis != -2) {
++                  axes.push_back(axis);
++                }
++              }
++              Shape shape(x.ndim(), 1);
++              auto one = ones(shape, int32, s);
++              shape[x.ndim() - 2] = x.shape(-2);
++              auto counts = squeeze(
++                  array(
++                      shape,
++                      int32,
++                      std::make_shared<BroadcastAxes>(to_stream(s), axes),
++                      {one, stop_gradient(x, s)}),
++                  axes,
++                  s);
++              auto positions = cumsum(counts, 0, false, true, s);
++              return std::make_pair(positions, sum(counts, s));
++            };
++            auto [q_positions, q_size] = indices(q);
++            auto [k_positions, k_size] = indices(k);
++            q_idx = add(q_positions, subtract(k_size, q_size, s), s);
++            k_idx = k_positions;
++          }
+           q_idx = expand_dims(q_idx, 1, s);
+           k_idx = expand_dims(k_idx, 0, s);
+ 
+@@ -1202,6 +1229,11 @@ std::vector<array> gated_delta_update(
+       /* inputs */ {q, k, v, g, beta, h0});
+ }
+ 
++std::vector<Shape> GatedDeltaUpdate::output_shapes(
++    const std::vector<array>& inputs) {
++  return {inputs[2].shape(), inputs[5].shape()};
++}
++
+ std::vector<array> GatedDeltaUpdate::vjp(
+     const std::vector<array>& primals,
+     const std::vector<array>& cotangents,
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 7e6819c8c..56a2983f1 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -95,7 +95,8 @@ MLX_API CustomKernelFunction metal_kernel(
+     const std::string& header = "",
+     bool ensure_row_contiguous = true,
+     bool atomic_outputs = false,
+-    const CompileOptions& compile_options = {});
++    const CompileOptions& compile_options = {},
++    const std::vector<int>& replay = {});
+ 
+ /** Creates a callable for a custom CUDA kernel. */
+ MLX_API CustomKernelFunction cuda_kernel(
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 84db76588..ac335f4cc 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -426,9 +426,9 @@ class GatedDeltaUpdate : public Custom {
+       const std::vector<array>& outputs) override;
+ 
+   DEFINE_NAME(GatedDeltaUpdate);
+-  DEFINE_INPUT_OUTPUT_SHAPE()
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   auto state() const {
+-    return std::make_tuple(nullptr); /* TODO */
++    return std::make_tuple(nullptr);
+   }
+ 
+  private:
+@@ -515,7 +515,8 @@ class CustomKernel : public Primitive {
+       std::vector<ScalarArg> scalar_arguments,
+       bool is_precompiled,
+       int shared_memory,
+-      CompileOptions::Data compile_options = {})
++      CompileOptions::Data compile_options = {},
++      std::vector<int> replay = {})
+       : Primitive(stream),
+         name_(std::move(name)),
+         source_(std::move(source)),
+@@ -528,7 +529,8 @@ class CustomKernel : public Primitive {
+         scalar_arguments_(std::move(scalar_arguments)),
+         is_precompiled_(is_precompiled),
+         shared_memory_(shared_memory),
+-        compile_options_(compile_options) {}
++        compile_options_(compile_options),
++        replay_(std::move(replay)) {}
+ 
+   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override {
+@@ -538,6 +540,10 @@ class CustomKernel : public Primitive {
+   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override;
+ 
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
++  std::tuple<int, int, int> replay_grid(
++      const std::vector<array>& inputs, const std::vector<array>& outputs);
++
+   DEFINE_NAME(CustomKernel);
+   auto state() const {
+     return std::make_tuple(
+@@ -552,7 +558,8 @@ class CustomKernel : public Primitive {
+         scalar_arguments_,
+         is_precompiled_,
+         shared_memory_,
+-        compile_options_);
++        compile_options_,
++        replay_);
+   }
+ 
+  private:
+@@ -568,6 +575,8 @@ class CustomKernel : public Primitive {
+   bool is_precompiled_;
+   int shared_memory_;
+   CompileOptions::Data compile_options_;
++  // Isolated prototype state schema; not backward compatible with old archives.
++  std::vector<int> replay_;
+ };
+ 
+ } // namespace mlx::core::fast
+diff --git a/mlx/ops.cpp b/mlx/ops.cpp
+index 97ff8ae88..fdf9998cc 100644
+--- a/mlx/ops.cpp
++++ b/mlx/ops.cpp
+@@ -104,6 +104,35 @@ array indices_or_default(
+       std::reduce(
+           shape.begin(), shape.end(), int64_t{1}, std::multiplies<int64_t>{}),
+       "gather");
++  if (detail::in_dynamic_tracing()) {
++    // Depend on batch shape, not operand values or the traced batch extents.
++    std::vector<array> inputs = {
++        array({uint32_t{1}}, {1, 1}, uint32), stop_gradient(x, s)};
++    const std::vector<int> ignore_axes = {-2, -1};
++    auto batch_shape = BroadcastAxes::output_shape(inputs, ignore_axes);
++    auto ones = squeeze(
++        array(
++            std::move(batch_shape),
++            uint32,
++            std::make_shared<BroadcastAxes>(to_stream(s), ignore_axes),
++            std::move(inputs)),
++        ignore_axes,
++        s);
++    auto one = array(uint32_t{1});
++    // Flatten retains the eager ShapeElem batch-product limit on replay.
++    auto count = sum(flatten(ones, s), s);
++    auto out = subtract(ones, minimum(count, one, s), s);
++    for (int axis = 0; axis < ones.ndim(); ++axis) {
++      // Inclusive scans avoid the exclusive scan's in-place large-axis path.
++      auto coordinate = subtract(
++          cumsum(ones, axis, false, true, uint32, s), one, s);
++      out = add(
++          multiply(out, number_of_elements(x, {axis}, false, uint32, s), s),
++          coordinate,
++          s);
++    }
++    return out;
++  }
+   return reshape(arange(total, uint32, s), std::move(shape), s);
+ }
+ 
+diff --git a/mlx/primitives.cpp b/mlx/primitives.cpp
+index 415db4e3f..5b9a77f1a 100644
+--- a/mlx/primitives.cpp
++++ b/mlx/primitives.cpp
+@@ -941,6 +941,9 @@ std::vector<array> Broadcast::jvp(
+ std::pair<std::vector<array>, std::vector<int>> Broadcast::vmap(
+     const std::vector<array>& inputs,
+     const std::vector<int>& axes) {
++  if (inputs.size() > 1) {
++    return BroadcastAxes(stream()).vmap(inputs, axes);
++  }
+   auto ax = axes[0];
+   auto& in = inputs[0];
+   if (ax >= 0) {
+@@ -1004,13 +1007,13 @@ std::pair<std::vector<array>, std::vector<int>> BroadcastAxes::vmap(
+   bool have_batch = false;
+   for (int i = 0; i < inputs.size(); i++) {
+     have_batch |= axes[i] >= 0;
+-    ndim = std::max(inputs[i].ndim(), ndim);
++    ndim = std::max(inputs[i].ndim() - (axes[i] >= 0), ndim);
+   }
+ 
+   std::vector<int> expand;
+   expand.reserve(ndim);
+   for (int i = 0; i < inputs.size(); i++) {
+-    int extra = ndim - inputs[i].ndim();
++    int extra = ndim + (axes[i] >= 0) - inputs[i].ndim();
+     if (axes[i] >= 0 && extra > 0) {
+       new_axes[i] += extra;
+       expand.resize(extra);
+diff --git a/mlx/primitives.h b/mlx/primitives.h
+index 68995b750..b54009c17 100644
+--- a/mlx/primitives.h
++++ b/mlx/primitives.h
+@@ -718,6 +718,10 @@ class Contiguous : public UnaryPrimitive {
+   DEFINE_NAME(Contiguous)
+   DEFINE_INPUT_OUTPUT_SHAPE()
+ 
++  auto state() const {
++    return allow_col_major_;
++  }
++
+   bool is_equivalent(const Primitive& other) const override;
+ 
+  private:
+diff --git a/mlx/replay_slice.cpp b/mlx/replay_slice.cpp
+new file mode 100644
+index 000000000..7170f7824
+--- /dev/null
++++ b/mlx/replay_slice.cpp
+@@ -0,0 +1,190 @@
++#include "mlx/replay_slice.h"
++
++#include <climits>
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <stdexcept>
++
++#include "mlx/backend/common/slicing.h"
++#include "mlx/backend/gpu/slicing.h"
++
++namespace mlx::core {
++namespace {
++
++int64_t endpoint(int kind, int value, int64_t dim) {
++  return (kind == 1 ? dim : 0) + static_cast<int64_t>(value);
++}
++
++void validate_rules(const std::vector<int>& rules) {
++  if (rules.size() < 2 || rules[0] != 1 || rules[1] < 1 || rules[1] > 8 ||
++      rules.size() != 2 + 6 * static_cast<size_t>(rules[1])) {
++    throw std::invalid_argument("[ReplaySlice] Invalid version, rank, or schema.");
++  }
++  for (int axis = 0; axis < rules[1]; ++axis) {
++    const auto i = 2 + 6 * axis;
++    if (rules[i] <= 0 || rules[i + 1] < rules[i] ||
++        (rules[i + 2] != 0 && rules[i + 2] != 1) ||
++        (rules[i + 4] != 0 && rules[i + 4] != 1)) {
++      throw std::invalid_argument("[ReplaySlice] Invalid bounds or endpoint kind.");
++    }
++    // Every constraint is linear in dim, so its interval endpoints suffice.
++    for (int64_t dim : {rules[i], rules[i + 1]}) {
++      const auto start = endpoint(rules[i + 2], rules[i + 3], dim);
++      const auto end = endpoint(rules[i + 4], rules[i + 5], dim);
++      if (start < 0 || start >= end || end > dim) {
++        throw std::invalid_argument(
++            "[ReplaySlice] Endpoints must satisfy 0 <= start < end <= dim "
++            "throughout the declared range.");
++      }
++    }
++  }
++}
++
++size_t validate_size(const Shape& shape, size_t itemsize) {
++  size_t size = 1;
++  for (auto dim : shape) {
++    if (dim <= 0 || size > static_cast<size_t>(INT_MAX) / dim) {
++      throw std::invalid_argument("[ReplaySlice] Invalid or overflowing shape.");
++    }
++    size *= dim;
++  }
++  if (itemsize == 0 || size > std::numeric_limits<size_t>::max() / itemsize ||
++      size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) /
++          itemsize) {
++    throw std::invalid_argument("[ReplaySlice] Byte size overflow.");
++  }
++  return size;
++}
++
++struct ResolvedSlice {
++  Shape starts;
++  Shape shape;
++};
++
++ResolvedSlice resolve(
++    const std::vector<array>& inputs,
++    const std::vector<int>& rules) {
++  validate_rules(rules);
++  if (inputs.size() != 1 || inputs[0].ndim() != rules[1]) {
++    throw std::invalid_argument("[ReplaySlice] Expected one input of declared rank.");
++  }
++  const auto& x = inputs[0];
++  ResolvedSlice result{Shape(x.ndim(), 0), Shape(x.ndim(), 0)};
++  for (size_t axis = 0; axis < x.ndim(); ++axis) {
++    const auto i = 2 + 6 * axis;
++    const int64_t dim = x.shape()[axis];
++    if (dim < rules[i] || dim > rules[i + 1]) {
++      throw std::invalid_argument("[ReplaySlice] Input dimension outside range.");
++    }
++    const auto start = endpoint(rules[i + 2], rules[i + 3], dim);
++    const auto end = endpoint(rules[i + 4], rules[i + 5], dim);
++    if (start < 0 || start >= end || end > dim) {
++      throw std::invalid_argument("[ReplaySlice] Invalid resolved endpoints.");
++    }
++    result.starts[axis] = static_cast<ShapeElem>(start);
++    result.shape[axis] = static_cast<ShapeElem>(end - start);
++  }
++  if (validate_size(x.shape(), x.itemsize()) != x.size()) {
++    throw std::invalid_argument("[ReplaySlice] Input size does not match shape.");
++  }
++  validate_size(result.shape, x.itemsize());
++  return result;
++}
++
++int64_t checked_add(int64_t a, int64_t b) {
++  if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
++      (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
++    throw std::invalid_argument("[ReplaySlice] Strided element offset overflow.");
++  }
++  return a + b;
++}
++
++int64_t checked_scale(int64_t stride, int64_t count) {
++  if (count == 0) {
++    return 0;
++  }
++  if (stride > std::numeric_limits<int64_t>::max() / count ||
++      stride < std::numeric_limits<int64_t>::min() / count) {
++    throw std::invalid_argument("[ReplaySlice] Strided element offset overflow.");
++  }
++  return stride * count;
++}
++
++void validate_layout(const array& x, const ResolvedSlice& slice) {
++  int64_t offset = 0;
++  int64_t low = 0;
++  int64_t high = 0;
++  for (size_t axis = 0; axis < x.ndim(); ++axis) {
++    offset = checked_add(
++        offset, checked_scale(x.strides()[axis], slice.starts[axis]));
++    auto delta = checked_scale(x.strides()[axis], slice.shape[axis] - 1);
++    if (delta < 0) {
++      low = checked_add(low, delta);
++    } else {
++      high = checked_add(high, delta);
++    }
++  }
++  // Guard the stock helper's signed span and byte-offset arithmetic.
++  if (low == std::numeric_limits<int64_t>::min()) {
++    throw std::invalid_argument("[ReplaySlice] Strided span overflow.");
++  }
++  auto span = checked_add(checked_add(high, -low), 1);
++  const auto byte_limit = std::numeric_limits<int64_t>::max() / x.itemsize();
++  const auto first = checked_add(offset, low);
++  const auto last = checked_add(offset, high);
++  if (static_cast<uint64_t>(span) > byte_limit ||
++      first < -static_cast<int64_t>(byte_limit) ||
++      last > static_cast<int64_t>(byte_limit) ||
++      static_cast<uint64_t>(span) >
++          std::numeric_limits<size_t>::max() / x.itemsize()) {
++    throw std::invalid_argument("[ReplaySlice] Strided byte size overflow.");
++  }
++}
++
++ResolvedSlice validate_eval(
++    const std::vector<array>& inputs,
++    const array& out,
++    const std::vector<int>& rules) {
++  auto local = resolve(inputs, rules);
++  if (out.shape() != local.shape || out.dtype() != inputs[0].dtype() ||
++      validate_size(out.shape(), out.itemsize()) != out.size()) {
++    throw std::invalid_argument("[ReplaySlice] Output shape or dtype mismatch.");
++  }
++  validate_layout(inputs[0], local);
++  return local;
++}
++
++} // namespace
++
++ReplaySlice::ReplaySlice(Stream stream, const std::vector<int>& rules)
++    : UnaryPrimitive(stream), rules_(rules) {
++  validate_rules(rules_);
++}
++
++std::vector<Shape> ReplaySlice::output_shapes(const std::vector<array>& inputs) {
++  return {resolve(inputs, rules_).shape};
++}
++
++bool ReplaySlice::is_equivalent(const Primitive& other) const {
++  const auto* slice = dynamic_cast<const ReplaySlice*>(&other);
++  return slice != nullptr && rules_ == slice->rules_;
++}
++
++void ReplaySlice::eval_cpu(const std::vector<array>& inputs, array& out) {
++  const auto local = validate_eval(inputs, out, rules_);
++  slice(inputs[0], out, local.starts, Shape(local.shape.size(), 1));
++}
++
++void ReplaySlice::eval_gpu(const std::vector<array>& inputs, array& out) {
++  const auto local = validate_eval(inputs, out, rules_);
++  slice_gpu(inputs[0], out, local.starts, Shape(local.shape.size(), 1), stream());
++}
++
++array replay_slice(const array& x, const std::vector<int>& rules, Stream s) {
++  auto primitive = std::make_shared<ReplaySlice>(s, rules);
++  auto shape = primitive->output_shapes({x})[0];
++  return array(shape, x.dtype(), std::move(primitive), {x});
++}
++
++} // namespace mlx::core
+diff --git a/mlx/replay_slice.h b/mlx/replay_slice.h
+new file mode 100644
+index 000000000..3612786de
+--- /dev/null
++++ b/mlx/replay_slice.h
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include <tuple>
++#include <vector>
++
++#include "mlx/primitives.h"
++
++namespace mlx::core {
++
++// Version 1: [1, rank, (minDim, maxDim, startKind, startValue,
++// endKind, endValue)...]. Kind 1 adds the current same-axis dimension.
++class MLX_API ReplaySlice : public UnaryPrimitive {
++ public:
++  explicit ReplaySlice(Stream stream, const std::vector<int>& rules);
++
++  void eval_cpu(const std::vector<array>& inputs, array& out) override;
++  void eval_gpu(const std::vector<array>& inputs, array& out) override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
++  bool is_equivalent(const Primitive& other) const override;
++  DEFINE_NAME(ReplaySlice)
++
++  auto state() const {
++    return std::make_tuple(rules_);
++  }
++
++ private:
++  const std::vector<int> rules_;
++};
++
++MLX_API array replay_slice(
++    const array& x,
++    const std::vector<int>& rules,
++    Stream s);
++
++} // namespace mlx::core
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 7005b119b..54c6ae1a1 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -45,6 +45,9 @@ target_sources(
+           device_tests.cpp
+           einsum_tests.cpp
+           export_import_tests.cpp
++          replay_range_tests.cpp
++          replay_range_control_tests.cpp
++          replay_scalar_tests.cpp
+           eval_tests.cpp
+           fft_tests.cpp
+           load_tests.cpp
+diff --git a/tests/replay_range_control_tests.cpp b/tests/replay_range_control_tests.cpp
+new file mode 100644
+index 000000000..ce481fe22
+--- /dev/null
++++ b/tests/replay_range_control_tests.cpp
+@@ -0,0 +1,464 @@
++// Copyright © 2026 Apple Inc.
++
++#include <cstdlib>
++#include <filesystem>
++#include <functional>
++#include <stdexcept>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++#include "doctest/doctest.h"
++#include "mlx/export.h"
++#include "mlx/mlx.h"
++#include "mlx/primitives.h"
++
++using namespace mlx::core;
++
++namespace {
++using RangeControlFunction =
++    std::function<std::vector<array>(const std::vector<array>&)>;
++
++class RangeControlArchives {
++ public:
++  RangeControlArchives() {
++    auto pattern = (std::filesystem::temp_directory_path() /
++                    "range-replay-controls-XXXXXX")
++                       .string();
++    auto directory = ::mkdtemp(pattern.data());
++    if (directory == nullptr) {
++      throw std::runtime_error("could not create range control archive directory");
++    }
++    path_ = directory;
++  }
++
++  ~RangeControlArchives() {
++    std::error_code error;
++    std::filesystem::remove_all(path_, error);
++  }
++
++  std::string file(const std::string& name) const {
++    return (path_ / (name + ".mlxfn")).string();
++  }
++
++ private:
++  std::filesystem::path path_;
++};
++
++enum class RangeControlVariant {
++  closed,
++  closed_window,
++  literal_zero,
++  literal_two,
++  formal_count,
++  cast_counts,
++  float_counts,
++  reverse_scan,
++  exclusive_scan,
++  axis_one_scan,
++  product_scan,
++  product_size,
++  expose_q_positions,
++  expose_q_index,
++  expose_k_index,
++  expose_q_counts,
++  expose_k_counts,
++  expose_q_size,
++  expose_k_size,
++  expose_offset,
++  unrelated_consumer,
++};
++
++struct RangeControlGeometry {
++  int query;
++  int key;
++  int count;
++};
++
++const std::vector<RangeControlGeometry> range_control_geometries{
++    {3, 3, 1}, {3, 6, 0}, {5, 9, 2}, {3, 3, 1}};
++
++std::vector<array> range_control_inputs(
++    int query,
++    int key,
++    bool formal_count = false,
++    int count = 1) {
++  auto make = [](int length, int seed) {
++    std::vector<float> data(length);
++    for (int i = 0; i < length; ++i) {
++      data[i] = ((i * seed) % 19 - 9) * 0.25f;
++    }
++    return array(data.begin(), {1, 1, length, 1});
++  };
++  std::vector<array> inputs{make(query, 3), make(key, 7)};
++  if (formal_count) {
++    inputs.push_back(array(count, int32));
++  }
++  return inputs;
++}
++
++int range_control_primitive_count(
++    const std::vector<array>& roots,
++    const std::string& name) {
++  std::unordered_set<uintptr_t> seen;
++  int count = 0;
++  std::function<void(const array&)> visit = [&](const array& a) {
++    if (!seen.insert(a.id()).second || !a.has_primitive()) {
++      return;
++    }
++    count += a.primitive().name() == name;
++    for (const auto& input : a.inputs()) {
++      visit(input);
++    }
++  };
++  for (const auto& root : roots) {
++    visit(root);
++  }
++  return count;
++}
++
++void range_control_check_equal(
++    const std::vector<array>& expected,
++    const std::vector<array>& actual) {
++  REQUIRE(actual.size() == expected.size());
++  for (size_t i = 0; i < expected.size(); ++i) {
++    CAPTURE(i);
++    REQUIRE(actual[i].shape() == expected[i].shape());
++    REQUIRE(actual[i].dtype() == expected[i].dtype());
++    CHECK(array_equal(expected[i], actual[i]).item<bool>());
++  }
++}
++
++array range_control_counts(const array& peer, const array& singleton) {
++  std::vector<int> axes;
++  for (int axis = -peer.ndim(); axis < 0; ++axis) {
++    if (axis != -2) {
++      axes.push_back(axis);
++    }
++  }
++  Shape shape(peer.ndim(), 1);
++  shape[peer.ndim() - 2] = peer.shape(-2);
++  return squeeze(
++      array(
++          shape,
++          singleton.dtype(),
++          std::make_shared<BroadcastAxes>(to_stream({}), axes),
++          {singleton, stop_gradient(peer)}),
++      axes);
++}
++
++RangeControlFunction range_control_source(RangeControlVariant variant) {
++  return [variant](const std::vector<array>& inputs) {
++    auto dtype = variant == RangeControlVariant::cast_counts ? int64
++        : variant == RangeControlVariant::float_counts      ? float32
++                                                           : int32;
++    Shape singleton_shape(inputs[0].ndim(), 1);
++    auto q_one = ones(singleton_shape, dtype);
++    if (variant == RangeControlVariant::literal_zero ||
++        variant == RangeControlVariant::literal_two) {
++      int value = variant == RangeControlVariant::literal_zero ? 0 : 2;
++      q_one = full(singleton_shape, array(value, dtype), dtype);
++    } else if (variant == RangeControlVariant::formal_count) {
++      q_one = full(singleton_shape, inputs[2], dtype);
++    }
++    auto q_counts = range_control_counts(inputs[0], q_one);
++    if (variant == RangeControlVariant::cast_counts) {
++      // Cast the shape-dependent counts, not a foldable scalar constant.
++      q_counts = astype(q_counts, int32);
++    }
++    auto k_counts = range_control_counts(
++        inputs[1], ones(Shape(inputs[1].ndim(), 1), int32));
++    auto q_positions = cumsum(
++        q_counts,
++        0,
++        variant == RangeControlVariant::reverse_scan,
++        variant != RangeControlVariant::exclusive_scan);
++    if (variant == RangeControlVariant::axis_one_scan) {
++      // Axis 1 of [Q, 1] is valid and genuinely differs from the sequence axis.
++      q_positions = squeeze(cumsum(expand_dims(q_counts, 1), 1), 1);
++    } else if (variant == RangeControlVariant::product_scan) {
++      q_positions = cumprod(q_counts, 0);
++    }
++    auto k_positions = cumsum(k_counts, 0, false, true);
++    auto q_size = variant == RangeControlVariant::product_size ? prod(q_counts)
++                                                             : sum(q_counts);
++    auto k_size = sum(k_counts);
++    auto offset = subtract(k_size, q_size);
++    auto q_index = add(q_positions, offset);
++    auto q_grid = expand_dims(q_index, 1);
++    auto k_grid = expand_dims(k_positions, 0);
++    auto mask = greater_equal(q_grid, k_grid);
++    if (variant == RangeControlVariant::closed_window) {
++      mask = logical_and(mask, less(abs(subtract(q_grid, k_grid)), array(3)));
++    }
++    std::vector<array> outputs{mask};
++    switch (variant) {
++      case RangeControlVariant::expose_q_positions:
++        outputs.push_back(q_positions);
++        break;
++      case RangeControlVariant::expose_q_index:
++        outputs.push_back(q_index);
++        break;
++      case RangeControlVariant::expose_k_index:
++        outputs.push_back(k_positions);
++        break;
++      case RangeControlVariant::expose_q_counts:
++        outputs.push_back(q_counts);
++        break;
++      case RangeControlVariant::expose_k_counts:
++        outputs.push_back(k_counts);
++        break;
++      case RangeControlVariant::expose_q_size:
++        outputs.push_back(q_size);
++        break;
++      case RangeControlVariant::expose_k_size:
++        outputs.push_back(k_size);
++        break;
++      case RangeControlVariant::expose_offset:
++        outputs.push_back(offset);
++        break;
++      case RangeControlVariant::unrelated_consumer:
++        outputs.push_back(square(q_index));
++        break;
++      default:
++        break;
++    }
++    return outputs;
++  };
++}
++
++void range_control_check_exposed(
++    RangeControlVariant variant,
++    int query,
++    int key,
++    const std::vector<array>& outputs) {
++  if (outputs.size() != 2) {
++    return;
++  }
++  if (variant == RangeControlVariant::expose_q_size ||
++      variant == RangeControlVariant::expose_k_size ||
++      variant == RangeControlVariant::expose_offset) {
++    int value = variant == RangeControlVariant::expose_q_size ? query
++        : variant == RangeControlVariant::expose_k_size      ? key
++                                                            : key - query;
++    range_control_check_equal({array(value, int32)}, {outputs[1]});
++    return;
++  }
++  bool key_output = variant == RangeControlVariant::expose_k_index ||
++      variant == RangeControlVariant::expose_k_counts;
++  int length = key_output ? key : query;
++  std::vector<int> values(length);
++  for (int i = 0; i < length; ++i) {
++    int value = i + 1;
++    if (variant == RangeControlVariant::expose_q_counts ||
++        variant == RangeControlVariant::expose_k_counts) {
++      value = 1;
++    } else if (variant == RangeControlVariant::expose_q_index ||
++               variant == RangeControlVariant::unrelated_consumer) {
++      value += key - query;
++      if (variant == RangeControlVariant::unrelated_consumer) {
++        value *= value;
++      }
++    }
++    values[i] = value;
++  }
++  range_control_check_equal(
++      {array(values.begin(), {static_cast<int>(values.size())}, int32)},
++      {outputs[1]});
++}
++
++std::vector<array> range_control_masked_values(const std::vector<array>& inputs) {
++  auto mask = range_control_source(RangeControlVariant::closed)(inputs)[0];
++  auto q = squeeze(inputs[0], {0, 1, 3});
++  auto k = squeeze(inputs[1], {0, 1, 3});
++  auto values = square(add(expand_dims(q, 1), expand_dims(k, 0)));
++  return {where(mask, values, array(0.0f))};
++}
++} // namespace
++
++TEST_CASE("test range replay control closed masks retain full values") {
++  RangeControlArchives archives;
++  for (auto variant :
++       {RangeControlVariant::closed, RangeControlVariant::closed_window}) {
++    CAPTURE(static_cast<int>(variant));
++    auto source = range_control_source(variant);
++    auto sample = range_control_inputs(3, 3);
++    auto authored = source(sample);
++    REQUIRE(range_control_primitive_count(authored, "CumSum") == 2);
++    REQUIRE(range_control_primitive_count(authored, "BroadcastAxes") == 2);
++    auto path = archives.file("closed-" + std::to_string(static_cast<int>(variant)));
++    export_function(path, source, sample, true);
++    auto imported = import_function(path);
++    for (auto [query, key, count] : range_control_geometries) {
++      CAPTURE(query);
++      CAPTURE(key);
++      auto inputs = range_control_inputs(query, key);
++      auto expected = source(inputs);
++      auto actual = imported(inputs);
++      range_control_check_equal(expected, actual);
++      std::vector<int> mask(query * key);
++      for (int q = 0; q < query; ++q) {
++        for (int k = 0; k < key; ++k) {
++          int distance = q + key - query - k;
++          mask[q * key + k] = distance >= 0 &&
++              (variant != RangeControlVariant::closed_window || distance < 3);
++        }
++      }
++      range_control_check_equal(
++          {array(mask.begin(), {query, key}, bool_)}, actual);
++    }
++  }
++}
++
++TEST_CASE("test range replay control rejects nonclosed or nonunit scans") {
++  RangeControlArchives archives;
++  const std::vector<std::pair<const char*, RangeControlVariant>> cases{
++      {"literal-zero", RangeControlVariant::literal_zero},
++      {"literal-two", RangeControlVariant::literal_two},
++      {"formal-count", RangeControlVariant::formal_count},
++      {"cast-counts-i64-i32", RangeControlVariant::cast_counts},
++      {"float-counts", RangeControlVariant::float_counts},
++      {"reverse-scan", RangeControlVariant::reverse_scan},
++      {"exclusive-scan", RangeControlVariant::exclusive_scan},
++      {"axis-one-scan", RangeControlVariant::axis_one_scan},
++      {"product-scan", RangeControlVariant::product_scan},
++      {"product-size", RangeControlVariant::product_size},
++      {"expose-q-positions", RangeControlVariant::expose_q_positions},
++      {"expose-q-index", RangeControlVariant::expose_q_index},
++      {"expose-k-index", RangeControlVariant::expose_k_index},
++      {"expose-q-counts", RangeControlVariant::expose_q_counts},
++      {"expose-k-counts", RangeControlVariant::expose_k_counts},
++      {"expose-q-size", RangeControlVariant::expose_q_size},
++      {"expose-k-size", RangeControlVariant::expose_k_size},
++      {"expose-offset", RangeControlVariant::expose_offset},
++      {"unrelated-consumer", RangeControlVariant::unrelated_consumer}};
++  for (auto [name, variant] : cases) {
++    CAPTURE(name);
++    bool formal = variant == RangeControlVariant::formal_count;
++    auto source = range_control_source(variant);
++    auto path = archives.file(name);
++    export_function(path, source, range_control_inputs(3, 3, formal, 1), true);
++    auto imported = import_function(path);
++    for (auto [query, key, count] : range_control_geometries) {
++      CAPTURE(query);
++      CAPTURE(key);
++      CAPTURE(count);
++      auto inputs = range_control_inputs(query, key, formal, count);
++      auto expected = source(inputs);
++      auto actual = imported(inputs);
++      CHECK(range_control_primitive_count(expected, "Arange") == 0);
++      CHECK(range_control_primitive_count(actual, "Arange") == 0);
++      CHECK(
++          range_control_primitive_count(actual, "CumSum") ==
++          range_control_primitive_count(expected, "CumSum"));
++      if (variant == RangeControlVariant::cast_counts) {
++        CHECK(range_control_primitive_count(actual, "AsType") > 0);
++      }
++      range_control_check_equal(expected, actual);
++      range_control_check_exposed(variant, query, key, actual);
++    }
++  }
++}
++
++TEST_CASE("test range replay control import reexport retains changing shapes") {
++  RangeControlArchives archives;
++  auto sample = range_control_inputs(3, 3);
++  export_function(archives.file("source"), range_control_masked_values, sample, true);
++  auto imported = import_function(archives.file("source"));
++  // The current exporter cannot serialize unevaluated archive Load nodes.
++  eval(imported(sample));
++  RangeControlFunction replay = [imported](const auto& inputs) {
++    return imported(inputs);
++  };
++  export_function(archives.file("reexported"), replay, sample, true);
++  auto reimported = import_function(archives.file("reexported"));
++  for (auto [query, key, count] : range_control_geometries) {
++    CAPTURE(query);
++    CAPTURE(key);
++    auto inputs = range_control_inputs(query, key);
++    auto expected = range_control_masked_values(inputs);
++    range_control_check_equal(expected, imported(inputs));
++    range_control_check_equal(expected, reimported(inputs));
++  }
++}
++
++TEST_CASE("test range replay control fixed and shapeless compile values") {
++  RangeControlArchives archives;
++  export_function(
++      archives.file("compile-source"),
++      range_control_masked_values,
++      range_control_inputs(3, 3),
++      true);
++  auto imported = import_function(archives.file("compile-source"));
++  RangeControlFunction replay = [imported](const auto& inputs) {
++    return imported(inputs);
++  };
++  // Keep the process's compiler mode and device unchanged; CPU may bypass compile.
++  for (bool shapeless : {false, true}) {
++    CAPTURE(shapeless);
++    auto compiled_source = compile(range_control_masked_values, shapeless);
++    auto compiled_import = compile(replay, shapeless);
++    for (auto [query, key, count] : range_control_geometries) {
++      CAPTURE(query);
++      CAPTURE(key);
++      auto inputs = range_control_inputs(query, key);
++      auto expected = range_control_masked_values(inputs);
++      range_control_check_equal(expected, compiled_source(inputs));
++      range_control_check_equal(expected, compiled_import(inputs));
++    }
++  }
++}
++
++TEST_CASE("test range replay control gradient context retains original mask") {
++  RangeControlArchives archives;
++  export_function(
++      archives.file("grad-source"),
++      range_control_masked_values,
++      range_control_inputs(3, 3),
++      true);
++  auto imported = import_function(archives.file("grad-source"));
++  eval(imported(range_control_inputs(3, 3)));
++  for (auto [query, key, count] : range_control_geometries) {
++    CAPTURE(query);
++    CAPTURE(key);
++    auto inputs = range_control_inputs(query, key);
++    auto expected = sum(range_control_masked_values(inputs)[0]);
++    auto imported_grad = grad([imported, inputs](const array& factor) {
++      // Captured peers are not tracers; the enclosing gradient still is.
++      auto values = imported(inputs);
++      CHECK(range_control_primitive_count(values, "CumSum") == 2);
++      CHECK(range_control_primitive_count(values, "Arange") == 0);
++      return multiply(sum(stop_gradient(values[0])), factor);
++    });
++    range_control_check_equal({expected}, {imported_grad(array(0.5f))});
++  }
++}
++
++TEST_CASE("test range replay control vmap preserves original values") {
++  RangeControlArchives archives;
++  export_function(
++      archives.file("vmap-source"),
++      range_control_masked_values,
++      range_control_inputs(3, 3),
++      true);
++  auto imported = import_function(archives.file("vmap-source"));
++  auto mapped_source = vmap(range_control_masked_values, {0, 0}, {0});
++  RangeControlFunction replay = [imported](const auto& inputs) {
++    return imported(inputs);
++  };
++  auto mapped_import = vmap(replay, {0, 0}, {0});
++  for (auto [query, key, count] : range_control_geometries) {
++    CAPTURE(query);
++    CAPTURE(key);
++    auto first = range_control_inputs(query, key);
++    std::vector<array> second{
++        add(first[0], array(0.5f)), subtract(first[1], array(0.25f))};
++    std::vector<array> batched{
++        stack({first[0], second[0]}), stack({first[1], second[1]})};
++    std::vector<array> expected{stack(
++        {range_control_masked_values(first)[0],
++         range_control_masked_values(second)[0]})};
++    range_control_check_equal(expected, mapped_source(batched));
++    range_control_check_equal(expected, mapped_import(batched));
++  }
++}
+diff --git a/tests/replay_range_tests.cpp b/tests/replay_range_tests.cpp
+new file mode 100644
+index 000000000..7a6899613
+--- /dev/null
++++ b/tests/replay_range_tests.cpp
+@@ -0,0 +1,101 @@
++// Copyright © 2026 Apple Inc.
++
++#include <algorithm>
++#include <filesystem>
++#include <map>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++#include "doctest/doctest.h"
++#include "mlx/export.h"
++#include "mlx/mlx.h"
++#include "mlx/primitives.h"
++
++using namespace mlx::core;
++
++namespace {
++std::vector<array> graph_arrays(const std::vector<array>& roots) {
++  std::vector<array> arrays;
++  std::unordered_set<uintptr_t> seen;
++  std::function<void(const array&)> visit = [&](const array& a) {
++    if (!seen.insert(a.id()).second || !a.has_primitive()) {
++      return;
++    }
++    arrays.push_back(a);
++    for (const auto& input : a.inputs()) {
++      visit(input);
++    }
++  };
++  for (const auto& root : roots) {
++    visit(root);
++  }
++  return arrays;
++}
++
++std::map<std::string, int> primitive_counts(const std::vector<array>& roots) {
++  std::map<std::string, int> counts;
++  for (const auto& a : graph_arrays(roots)) {
++    ++counts[a.primitive().name()];
++  }
++  return counts;
++}
++
++std::vector<std::tuple<double, double, double>> range_states(
++    const std::vector<array>& roots) {
++  std::vector<std::tuple<double, double, double>> states;
++  for (const auto& a : graph_arrays(roots)) {
++    if (auto* range = dynamic_cast<Arange*>(&a.primitive())) {
++      CHECK(a.inputs().empty());
++      CHECK(a.dtype() == int32);
++      states.push_back(range->state());
++    }
++  }
++  std::sort(states.begin(), states.end());
++  return states;
++}
++
++std::vector<array> attention_inputs(int query, int history) {
++  auto make = [](int length, int seed) {
++    std::vector<float> values(length * 8);
++    for (int i = 0; i < length * 8; ++i) {
++      values[i] = ((i * seed) % 31 - 15) * 0.0625f;
++    }
++    return array(values.begin(), {1, 1, length, 8});
++  };
++  return {make(query, 3), make(query + history, 7), make(query + history, 11)};
++}
++} // namespace
++
++TEST_CASE("test shapeless attention replay keeps native ranges") {
++  auto fun = [](const std::vector<array>& inputs) -> std::vector<array> {
++    return {fast::scaled_dot_product_attention(
++        inputs[0], inputs[1], inputs[2], 0.25f, -1, "causal", {}, {}, false,
++        Device::cpu)};
++  };
++  auto path = std::filesystem::temp_directory_path() / "replay-attention-ranges.mlxfn";
++  export_function(path.string(), fun, attention_inputs(9, 0), true);
++  auto imported = import_function(path.string());
++  std::vector<array> expected_outputs;
++  std::vector<array> actual_outputs;
++  for (auto [query, history] :
++       std::vector<std::pair<int, int>>{{9, 0}, {9, 16}, {20, 16}, {9, 0}}) {
++    CAPTURE(query);
++    CAPTURE(history);
++    auto inputs = attention_inputs(query, history);
++    auto expected = fun(inputs);
++    auto actual = imported(inputs);
++    auto native_counts = primitive_counts(expected);
++    auto replay_counts = primitive_counts(actual);
++    REQUIRE(native_counts["Arange"] == 2);
++    CHECK(replay_counts["Arange"] == native_counts["Arange"]);
++    CHECK(replay_counts["CumSum"] == 0);
++    CHECK(replay_counts["Sum"] == 0);
++    CHECK(range_states(actual) == range_states(expected));
++    expected_outputs.push_back(expected[0]);
++    actual_outputs.push_back(actual[0]);
++  }
++  for (int i = 0; i < actual_outputs.size(); ++i) {
++    CHECK(array_equal(expected_outputs[i], actual_outputs[i]).item<bool>());
++  }
++}
+diff --git a/tests/replay_scalar_tests.cpp b/tests/replay_scalar_tests.cpp
+new file mode 100644
+index 000000000..0f89cef3b
+--- /dev/null
++++ b/tests/replay_scalar_tests.cpp
+@@ -0,0 +1,131 @@
++#include <limits>
++#include <string>
++#include <vector>
++
++#include "doctest/doctest.h"
++#include "mlx/fast_primitives.h"
++#include "mlx/mlx.h"
++
++using namespace mlx::core;
++
++namespace {
++std::vector<int> scalar_rules() {
++  return {
++      2, 3, 2, 2, 0, 4,
++      0, 0, 12, 64,
++      0, 1, 8, 8,
++      1, 0, 12, 64,
++      1, 1, 8, 8,
++      1, 0, 0, 1, 0,
++      1, 2, 0, 0, 0, 0, 1, 0,
++      -1, 1};
++}
++
++std::vector<array> scalar_inputs(int length, int peer = -1) {
++  if (peer < 0) peer = length;
++  return {zeros({length, 8}, float32, Device::cpu),
++          zeros({peer, 8}, float32, Device::cpu), array(length, int32)};
++}
++
++fast::CustomKernel primitive(const std::vector<int>& rules, size_t inputs = 3) {
++  return fast::CustomKernel(
++      default_stream(Device::cpu), "scalar_replay_test", "", 0,
++      {8, 1, 1}, {8, 1, 1},
++      std::vector<std::tuple<bool, bool, bool>>(inputs), true, std::nullopt,
++      {}, false, 0, {}, rules);
++}
++} // namespace
++
++TEST_CASE("scalar replay infers current shapes without shared mutation") {
++  auto kernel = primitive(scalar_rules());
++  const auto saved = kernel.state();
++  for (int length : {12, 13, 20, 12}) {
++    auto inputs = scalar_inputs(length);
++    CHECK(kernel.output_shapes(inputs) == std::vector<Shape>{{length, 8}});
++    auto outputs = std::vector<array>{zeros({length, 8}, float32, Device::cpu)};
++    CHECK(kernel.replay_grid(inputs, outputs) == std::tuple<int, int, int>{8, 1, 1});
++  }
++  CHECK(kernel.state() == saved);
++}
++
++TEST_CASE("scalar replay rejects unequal sequence axes") {
++  auto kernel = primitive(scalar_rules());
++  CHECK_THROWS_WITH_AS(kernel.output_shapes(scalar_inputs(13, 12)),
++                      "custom replay: input dimension mismatch", std::invalid_argument);
++  CHECK(kernel.output_shapes(scalar_inputs(13)) == std::vector<Shape>{{13, 8}});
++}
++
++TEST_CASE("scalar replay validates relation fields and operand ranks") {
++  const auto inputs = scalar_inputs(12);
++  SUBCASE("negative relation count") {
++    auto rules = scalar_rules(); rules[22] = -1;
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: relation count", std::invalid_argument);
++  }
++  SUBCASE("excess relation count") {
++    auto rules = scalar_rules(); rules[22] = 5;
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: relation count", std::invalid_argument);
++  }
++  SUBCASE("unknown operand") {
++    auto rules = scalar_rules(); rules[23] = 3;
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: relation axis", std::invalid_argument);
++  }
++  SUBCASE("scalar has no axis") {
++    auto rules = scalar_rules(); rules[23] = 2;
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: relation axis", std::invalid_argument);
++  }
++  SUBCASE("negative axis") {
++    auto rules = scalar_rules(); rules[24] = -1;
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: relation axis", std::invalid_argument);
++  }
++  SUBCASE("negative rank") {
++    auto rules = scalar_rules(); rules[4] = -1;
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: input rank", std::invalid_argument);
++  }
++  SUBCASE("wrong scalar rank") {
++    auto bad = inputs; bad[2] = array({12}, {1}, int32);
++    CHECK_THROWS_WITH_AS(primitive(scalar_rules()).output_shapes(bad),
++                        "custom replay: input rank", std::invalid_argument);
++  }
++  SUBCASE("outside admitted shape") {
++    CHECK_THROWS_WITH_AS(primitive(scalar_rules()).output_shapes(scalar_inputs(65)),
++                        "custom replay: input outside bounds", std::invalid_argument);
++  }
++  SUBCASE("trailing data") {
++    auto rules = scalar_rules(); rules.push_back(0);
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: trailing metadata", std::invalid_argument);
++  }
++  SUBCASE("truncated relation") {
++    auto rules = scalar_rules(); rules.resize(25);
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: truncated metadata", std::invalid_argument);
++  }
++  SUBCASE("future version") {
++    auto rules = scalar_rules(); rules[0] = 3;
++    CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(inputs),
++                        "custom replay: version", std::invalid_argument);
++  }
++}
++
++TEST_CASE("scalar replay preserves version one validation") {
++  std::vector<int> rules = {
++      1, 1, 2, 2, 0, 0, 12, 64, 0, 1, 8, 8,
++      1, 2, 0, 0, 0, 0, 1, 0, 0, 256};
++  auto kernel = primitive(rules, 1);
++  for (int length : {12, 13}) {
++    auto inputs = std::vector<array>{zeros({length, 8}, float32, Device::cpu)};
++    auto outputs = inputs;
++    CHECK(kernel.output_shapes(inputs) == std::vector<Shape>{{length, 8}});
++    CHECK(kernel.replay_grid(inputs, outputs) == std::tuple<int, int, int>{256, 1, 1});
++  }
++  rules = scalar_rules();
++  rules[0] = 1;
++  CHECK_THROWS_WITH_AS(primitive(rules).output_shapes(scalar_inputs(12)),
++                      "custom replay: input rank", std::invalid_argument);
++}
