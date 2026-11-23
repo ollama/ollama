@@ -98,7 +98,7 @@ func referenceFeedForward(t *mlxtest.T, f feedForwardNativeFixture, source *mlx.
 		if p.Scale != "" {
 			tensors[p.Logical+"_scale"] = attentionArray(t, source, p.Scale)
 			cfg.TensorQuant[p.Logical] = &modelpkg.TensorQuantInfo{QuantType: p.Mode, GroupSize: p.GroupSize}
-			useQuantizedExperts = useQuantizedExperts || supportsGatherQMM(p.Mode, p.Bits)
+			useQuantizedExperts = useQuantizedExperts || modelpkg.SupportsGatherQMM(p.Mode, p.Bits)
 		}
 		if p.Global != "" {
 			tensors[p.Logical+".global_scale"] = attentionArray(t, source, p.Global)

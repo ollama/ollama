@@ -93,7 +93,7 @@ func TestGraphCacheModelPrefill(t *testing.T) {
 			if err := m.LoadWeights(map[string]*mlx.Array{"w": mlx.FromValues([]float32{1, 0, 0, 1, 0, 0}, 3, 2).AsType(mlx.DTypeBFloat16)}); err != nil {
 				t.Fatal(err)
 			}
-			if width := logitsWidth(m); width != 3 {
+			if width, _ := modelShapes(m, nil, 0); width != 3 {
 				t.Fatalf("startup probe width = %d", width)
 			}
 			for _, c := range r.cache.caches {

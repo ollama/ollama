@@ -48,3 +48,19 @@ func TestPrefillCursorUsesGraphProfiles(t *testing.T) {
 		t.Fatalf("native cursor chunk = %d, want 19", got)
 	}
 }
+
+func TestPrefillCursorUsesSnapshotPlan(t *testing.T) {
+	p := &prefillCursor{
+		r: &Runner{},
+		session: &cacheSession{
+			inputs: make([]int32, 20), remaining: make([]int32, 20),
+			prefill: prefillPlan{5, 12, 19},
+		},
+	}
+	for _, tc := range []struct{ position, want int }{{0, 5}, {5, 7}, {7, 5}} {
+		p.position, p.processed = tc.position, tc.position
+		if got := p.chunkSize(); got != tc.want {
+			t.Fatalf("position %d: chunk = %d, want %d", tc.position, got, tc.want)
+		}
+	}
+}
