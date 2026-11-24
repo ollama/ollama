@@ -378,6 +378,8 @@ int (*mlx_function_exporter_apply_kwargs_)(
     const mlx_vector_array args,
     const mlx_map_string_to_array kwargs) = NULL;
 mlx_imported_function (*mlx_imported_function_new_)(const char* file) = NULL;
+mlx_imported_function (*mlx_imported_function_new_range_)(
+    const char* file, int64_t offset, int64_t length) = NULL;
 int (*mlx_imported_function_free_)(mlx_imported_function xfunc) = NULL;
 int (*mlx_imported_function_apply_)(
     mlx_vector_array* res,
@@ -2771,6 +2773,7 @@ int mlx_dynamic_load_symbols(mlx_dynamic_handle handle) {
     CHECK_LOAD(handle, mlx_function_exporter_apply);
     CHECK_LOAD(handle, mlx_function_exporter_apply_kwargs);
     CHECK_LOAD(handle, mlx_imported_function_new);
+    OPTIONAL_LOAD(handle, mlx_imported_function_new_range);
     CHECK_LOAD(handle, mlx_imported_function_free);
     CHECK_LOAD(handle, mlx_imported_function_apply);
     CHECK_LOAD(handle, mlx_imported_function_apply_kwargs);

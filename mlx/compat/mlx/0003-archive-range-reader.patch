@@ -1,0 +1,170 @@
+diff --git a/mlx/export.cpp b/mlx/export.cpp
+index c8b1836..c7e75ab 100644
+--- a/mlx/export.cpp
++++ b/mlx/export.cpp
+@@ -13,6 +13,7 @@
+ #include "mlx/transforms_impl.h"
+ #include "mlx/utils.h"
+ #include "mlx/version.h"
++#include "mlx/io/range_reader.h"
+ 
+ // clang-format off
+ #define SERIALIZE_PRIMITIVE(primitive, ...)  \
+@@ -35,7 +36,7 @@ namespace mlx::core {
+ 
+ using namespace mlx::core::fast;
+ 
+-using Reader = io::ParallelFileReader;
++using Reader = io::Reader;
+ using Writer = io::FileWriter;
+ 
+ struct PrimitiveSerializer {
+@@ -1460,9 +1461,20 @@ ImportedFunction import_function(const std::string& file) {
+   return ImportedFunction{file};
+ }
+ 
++ImportedFunction import_function(
++    const std::string& file, int64_t offset, int64_t length) {
++  return ImportedFunction{
++      std::make_shared<io::RangeReader>(
++          std::make_shared<io::ParallelFileReader>(file), offset, length),
++      file};
++}
++
+ ImportedFunction::ImportedFunction(const std::string& file)
++    : ImportedFunction(std::make_shared<io::ParallelFileReader>(file), file) {}
++
++ImportedFunction::ImportedFunction(
++    std::shared_ptr<io::Reader> is_ptr, const std::string& file)
+     : ftable(std::make_shared<FunctionTable>()) {
+-  auto is_ptr = std::make_shared<Reader>(file);
+   auto& is = *is_ptr;
+   if (!is.is_open()) {
+     throw std::runtime_error("[import_function] Failed to open " + file);
+diff --git a/mlx/export.h b/mlx/export.h
+index 8135919..7761370 100644
+--- a/mlx/export.h
++++ b/mlx/export.h
+@@ -2,6 +2,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <optional>
+ #include <set>
+ #include <unordered_map>
+@@ -97,6 +98,10 @@ struct ImportedFunction;
+  */
+ MLX_API ImportedFunction import_function(const std::string& file);
+ 
++/** Import an archive directly from a bounded byte range of a file. */
++MLX_API ImportedFunction import_function(
++    const std::string& file, int64_t offset, int64_t length);
++
+ /**
+  * Make an exporter to export multiple traces of a given function with the same
+  * callback.
+diff --git a/mlx/export_impl.h b/mlx/export_impl.h
+index 7fd053a..c04d156 100644
+--- a/mlx/export_impl.h
++++ b/mlx/export_impl.h
+@@ -100,7 +100,10 @@ struct MLX_API ImportedFunction {
+ 
+  private:
+   ImportedFunction(const std::string& file);
++  ImportedFunction(std::shared_ptr<io::Reader> reader, const std::string& file);
+   friend MLX_API ImportedFunction import_function(const std::string&);
++  friend MLX_API ImportedFunction import_function(
++      const std::string&, int64_t, int64_t);
+   ImportedFunction();
+ 
+   std::shared_ptr<FunctionTable> ftable;
+diff --git a/mlx/io/range_reader.h b/mlx/io/range_reader.h
+new file mode 100644
+index 0000000..43c9616
+--- /dev/null
++++ b/mlx/io/range_reader.h
+@@ -0,0 +1,83 @@
++#pragma once
++
++#include "mlx/io/load.h"
++#include <limits>
++
++namespace mlx::core::io {
++
++// A member-relative view retained by the lazy Load primitives in an import.
++class RangeReader : public Reader {
++ public:
++  RangeReader(std::shared_ptr<Reader> source, int64_t offset, int64_t length)
++      : source_(std::move(source)), offset_(0), length_(0) {
++    if (!source_ || !source_->is_open() || offset < 0 || length <= 0 ||
++        offset > std::numeric_limits<int64_t>::max() - length) {
++      throw std::runtime_error("[import_function] Invalid archive range.");
++    }
++    // Measure the same opened source used for all later reads, not the path.
++    source_->seek(0, std::ios_base::end);
++    auto size = source_->tell();
++    if (size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
++        static_cast<uint64_t>(offset) > size ||
++        static_cast<uint64_t>(length) > size - static_cast<uint64_t>(offset)) {
++      throw std::runtime_error("[import_function] Archive range exceeds file.");
++    }
++    offset_ = static_cast<size_t>(offset);
++    length_ = static_cast<size_t>(length);
++  }
++
++  bool is_open() const override { return source_->is_open(); }
++  bool good() const override { return source_->good(); }
++  size_t tell() override { return position_; }
++
++  void seek(int64_t off, std::ios_base::seekdir way = std::ios_base::beg)
++      override {
++    size_t base;
++    if (way == std::ios_base::beg) {
++      base = 0;
++    } else if (way == std::ios_base::end) {
++      base = length_;
++    } else if (way == std::ios_base::cur) {
++      base = position_;
++    } else {
++      throw std::runtime_error("[import_function] Invalid archive seek origin.");
++    }
++    if (off >= 0) {
++      if (static_cast<uint64_t>(off) > length_ - base) {
++        throw std::runtime_error("[import_function] Seek outside archive range.");
++      }
++      position_ = base + static_cast<size_t>(off);
++    } else {
++      // Avoid negating INT64_MIN.
++      auto distance = static_cast<uint64_t>(-(off + 1)) + 1;
++      if (distance > base) {
++        throw std::runtime_error("[import_function] Seek outside archive range.");
++      }
++      position_ = base - static_cast<size_t>(distance);
++    }
++  }
++
++  void read(char* data, size_t n) override {
++    read(data, n, position_);
++    position_ += n;
++  }
++
++  // Positional reads are independent of the parser cursor, including when
++  // lazy constants are evaluated concurrently after parsing has finished.
++  void read(char* data, size_t n, size_t offset) override {
++    if (offset > length_ || n > length_ - offset) {
++      throw std::runtime_error("[import_function] Read outside archive range.");
++    }
++    source_->read(data, n, offset_ + offset);
++  }
++
++  std::string label() const override { return source_->label() + " (range)"; }
++
++ private:
++  std::shared_ptr<Reader> source_;
++  size_t offset_;
++  size_t length_;
++  size_t position_{0};
++};
++
++} // namespace mlx::core::io

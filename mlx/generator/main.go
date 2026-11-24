@@ -20,10 +20,11 @@ var fsys embed.FS
 // optionalSymbols lists symbols that may not be present in all builds
 // (e.g., float16/bfloat16 are unavailable in CUDA builds of MLX).
 var optionalSymbols = map[string]bool{
-	"mlx_array_item_float16":  true,
-	"mlx_array_item_bfloat16": true,
-	"mlx_array_data_float16":  true,
-	"mlx_array_data_bfloat16": true,
+	"mlx_imported_function_new_range": true,
+	"mlx_array_item_float16":          true,
+	"mlx_array_item_bfloat16":         true,
+	"mlx_array_data_float16":          true,
+	"mlx_array_data_bfloat16":         true,
 }
 
 type Function struct {

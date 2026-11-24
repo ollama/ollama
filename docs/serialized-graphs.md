@@ -1,10 +1,27 @@
 # Experimental serialized graph packages
 
-A package contains `graph.json` and every declared `.mlxfn` alongside the original
-Safetensors shards, index, config, tokenizer and protocol assets. Import that
+A package contains `graph.json` and one indexed `graphs.mlxpack` alongside the
+original Safetensors shards, index, config, tokenizer and protocol assets. Import that
 **directory** with a FROM-only Modelfile. This is not graph attachment to an
 existing model tag. The runner owns caches, tokenization, sampling and streaming;
 serving does not require the exporter, Python, or model-author code.
+
+The container holds the original `.mlxfn` bytes without compression or graph
+fusion. Its index maps logical graph names to byte offsets, lengths and hashes.
+The runtime reads each needed graph directly from its range in that file; it
+does not extract member files. Imported functions stay cached until model unload.
+Weights remain separate, and graph boundaries and compilation policies do not change.
+
+Package import and model construction still check the complete container and
+every member's integrity. On-demand loading avoids importing unused graphs, not
+this startup hashing. Native import work and errors move to each graph's first
+use; preparation graphs are needed during weight loading.
+
+Existing loose-file packages remain supported. Use `--loose-graphs` when exporting
+that layout. The optional `graph_container` descriptor field selects packed
+storage without changing the V1–V7 numerical schemas; older strict readers reject
+the new field. Packed loading requires the matching rebuilt native range-reader
+API. It does not silently extract files when that API is unavailable.
 
 ## Supported routes
 
@@ -131,7 +148,7 @@ not every descriptor or parameter from an old tag's manifest.
 
 Use the installed binary on the server host, a fresh tag, an unused loopback port,
 and the **same `OLLAMA_MODELS` for server and local create**. Remote create's file
-collector omits `.mlxfn`; it is not the documented route. Keep
+collector omits graph archives and containers; it is not the documented route. Keep
 `OLLAMA_CREATE_REMOTE` unset. Graph import rejects quantization and separate
 `DRAFT` options; MTP or DFlash2 is already inside the package. DFlash2 exposes one
 packaged target plus a `SelfDraft` implementing `BlockSelector`, with no native

@@ -14,12 +14,22 @@ loading a native backend:
 The excluded test checks an optional retained native library selected through
 `OLLAMA_TEST_LEGACY_NATIVE_LIBRARY`. A skip does not establish compatibility.
 
+Packed local-create and fake-loader lifecycle checks do not execute native code:
+
+    go test -count=1 ./create -run '^TestCreateGraph'
+    go test -race -count=1 ./mlxrunner/model/graph -run '^TestPacked(SourceRanges|SourceRecheck|ConstructorRejectsStorage|LegacyCalls|PreparationUsesLazyCallable|BoundCallsRetainLazyBindings|CallsConcurrentReuse|CallsClose|CallsCloseDuringImport|CallsFailedImportCleanup|CallsImportOnDemand)$'
+
+The fake-loader checks cover selective import, compile policy, reuse, source
+replacement, failed-handle cleanup and close. They do not prove native range reads.
+
 ## Native test preparation
 
 Build the matching native payload using [development.md](development.md). These
 commands compile test binaries without executing their package initialization:
 
     mkdir -p build/graph-tests
+    go test -c -o build/graph-tests/mlx.test ./mlx
+    go test -c -o build/graph-tests/graph.test ./mlxrunner/model/graph
     go test -c -o build/graph-tests/qwen.test ./mlxrunner/model/qwen3_5
     go test -c -o build/graph-tests/runner.test ./mlxrunner
 
@@ -32,6 +42,17 @@ Keep their complete verbose output and exit status. Require every selected test
 and subtest to execute and pass. Inspect isolated-child output too: an outer PASS
 can otherwise conceal a skipped child. Go's zero exit status alone does not
 reject skipped tests or an unmatched test selector.
+
+On the GPU host, run the direct range-reader and packed lifecycle tests serially:
+
+    go test -count=1 -v ./mlx -run '^TestGraphImportRange(Constants|InvalidBounds)$'
+    go test -count=1 -v ./mlxrunner/model/graph -run '^TestPackedNativePreparedLifecycle$'
+
+The first checks archive-relative constant reads and reader lifetime after closing
+the function. The second checks ordinary construction, preparation-only initial
+imports, target/head/draft selection, compiled reuse, complete output/cache values,
+snapshot restore and close. Run existing loose numerical controls with the same
+rebuilt payload. These small fixtures do not replace full-checkpoint acceptance.
 
 ## Full-checkpoint numerical comparison
 

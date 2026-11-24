@@ -1,0 +1,11 @@
+--- a/mlx/c/export.h
++++ b/mlx/c/export.h
+@@ -56,6 +56,8 @@
+   void* ctx;
+ } mlx_imported_function;
+ mlx_imported_function mlx_imported_function_new(const char* file);
++mlx_imported_function mlx_imported_function_new_range(
++    const char* file, int64_t offset, int64_t length);
+ int mlx_imported_function_free(mlx_imported_function xfunc);
+ int mlx_imported_function_apply(
+     mlx_vector_array* res,

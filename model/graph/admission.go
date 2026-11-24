@@ -15,10 +15,11 @@ import (
 // Admission contains resolved paths. Keep the directory immutable while loaded.
 // Recheck detects accidental replacement, not a hostile concurrent writer.
 type Admission struct {
-	Descriptor  Descriptor
-	GraphPaths  map[string]string
-	WeightPaths map[string]string
-	identities  map[string]os.FileInfo
+	Descriptor     Descriptor
+	GraphPaths     map[string]string // Physical storage names, not packed logical members.
+	GraphLocations map[string]GraphLocation
+	WeightPaths    map[string]string
+	identities     map[string]os.FileInfo
 }
 
 // Admit checks all metadata and selected physical headers before native import.
@@ -32,16 +33,24 @@ func Admit(dir, nativeLibrarySHA256 string) (*Admission, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Admission{Descriptor: d, GraphPaths: map[string]string{}, WeightPaths: map[string]string{}, identities: map[string]os.FileInfo{}}
+	a := &Admission{Descriptor: d, GraphPaths: map[string]string{}, GraphLocations: map[string]GraphLocation{}, WeightPaths: map[string]string{}, identities: map[string]os.FileInfo{}}
 	if _, err := a.remember(filepath.Join(dir, "graph.json")); err != nil {
 		return nil, err
 	}
-	graphs := d.GraphFiles()
+	graphs := d.GraphStorageFiles()
 	files := append(slices.Clone(d.Assets), graphs...)
 	for _, f := range files {
 		path, err := a.remember(filepath.Join(dir, f.File))
 		if err != nil {
 			return nil, err
+		}
+		if d.GraphContainer != nil && f.File == d.GraphContainer.File {
+			a.GraphLocations, err = VerifyContainer(path, f, d.GraphFiles())
+			if err != nil {
+				return nil, err
+			}
+			a.GraphPaths[f.File] = path
+			continue
 		}
 		data, err := readBounded(path, 128<<20)
 		if err != nil {
@@ -52,6 +61,7 @@ func Admit(dir, nativeLibrarySHA256 string) (*Admission, error) {
 		}
 		if slices.ContainsFunc(graphs, func(g File) bool { return g.File == f.File }) {
 			a.GraphPaths[f.File] = path
+			a.GraphLocations[f.File] = GraphLocation{Path: path, Length: int64(len(data)), SHA256: f.SHA256}
 		}
 	}
 	if err := a.admitWeights(dir); err != nil {

@@ -68,8 +68,13 @@ func programInputs(slots []*mlx.Array, refs []int) ([]*mlx.Array, error) {
 }
 
 func (m *Model) callFunction(f contract.Function, inputs []*mlx.Array) ([]*mlx.Array, error) {
-	fn := m.functions[f.File]
-	if fn == nil || len(inputs) != f.InputCount {
+	var call arrayCall
+	if m.packed != nil {
+		call = m.calls[f.File]
+	} else if fn := m.functions[f.File]; fn != nil {
+		call = fn.CallCompiled
+	}
+	if call == nil || len(inputs) != f.InputCount {
 		return nil, fmt.Errorf("graph function %s missing or input count mismatch", f.File)
 	}
 	for _, input := range inputs {
@@ -77,7 +82,7 @@ func (m *Model) callFunction(f contract.Function, inputs []*mlx.Array) ([]*mlx.A
 			return nil, fmt.Errorf("graph function %s has nil input", f.File)
 		}
 	}
-	result, err := fn.CallCompiled(inputs...)
+	result, err := call(inputs...)
 	if err != nil {
 		return nil, fmt.Errorf("graph function %s: %w", f.File, err)
 	}

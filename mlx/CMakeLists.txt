@@ -70,7 +70,9 @@ if(NOT OLLAMA_MLX_SKIP_COMPAT_PATCH)
         COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
-target_sources(mlxc PRIVATE "${CMAKE_CURRENT_LIST_DIR}/compat/replay_slice_bridge.cpp")
+target_sources(mlxc PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/compat/replay_slice_bridge.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/compat/import_range_bridge.cpp")
 
 # Stamp libmlx with the pinned commit's git describe so the built library
 # identifies its exact MLX commit, not just mlx/version.h's MAJOR.MINOR.PATCH.

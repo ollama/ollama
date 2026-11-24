@@ -8,6 +8,7 @@ import "C"
 
 import (
 	"fmt"
+	"math"
 	"runtime/cgo"
 	"unsafe"
 )
@@ -54,6 +55,27 @@ func Import(path string) (*Function, error) {
 	}
 	if f.ctx == nil {
 		return nil, fmt.Errorf("import produced an empty function")
+	}
+	return &Function{ctx: f}, nil
+}
+
+// ImportRange imports an archive stored in a bounded range of a file.
+func ImportRange(path string, offset, length int64) (*Function, error) {
+	if offset < 0 || length <= 0 || offset > math.MaxInt64-length {
+		return nil, fmt.Errorf("invalid graph archive range: offset=%d length=%d", offset, length)
+	}
+	if C.mlx_imported_function_new_range_ == nil {
+		return nil, fmt.Errorf("MLX runtime does not support graph archive range import; rebuild the native libraries")
+	}
+	DefaultStream()
+	file := C.CString(path)
+	defer C.free(unsafe.Pointer(file))
+	f := C.mlx_imported_function_new_range(file, C.int64_t(offset), C.int64_t(length))
+	if err := mlxError(f); err != nil {
+		return nil, err
+	}
+	if f.ctx == nil {
+		return nil, fmt.Errorf("range import produced an empty function")
 	}
 	return &Function{ctx: f}, nil
 }

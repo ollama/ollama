@@ -32,6 +32,7 @@ type Model struct {
 	draftBindings *cache.GraphBindings
 	functions     map[string]*mlx.Function
 	calls         map[string]arrayCall
+	packed        *packedFunctions
 	nativeTarget  *nativeRegion
 	nativeDraft   *nativeRegion
 	nativeHead    *boundProgram
@@ -115,20 +116,30 @@ func New(root *model.Root) (_ model.Model, err error) {
 	}
 	profiles := d.GraphFunctions()
 	paths := make(map[string]string, len(profiles))
-	for _, p := range profiles {
-		l, err := member(root, p.File)
+	var loadPacked func(contract.Function) (importedFunction, error)
+	if d.GraphContainer != nil {
+		loadPacked, err = packedLoader(root, d, func(path string, offset, length int64) (importedFunction, error) {
+			return mlx.ImportRange(path, offset, length)
+		})
 		if err != nil {
 			return nil, err
 		}
-		if l.MediaType != "application/vnd.ollama.image.graph" || l.Digest != "sha256:"+p.SHA256 {
-			return nil, fmt.Errorf("invalid graph member %s", p.File)
-		}
-		if _, err := readMember(l, 128<<20); err != nil {
-			return nil, err
-		}
-		paths[p.File], err = manifest.BlobsPath(l.Digest)
-		if err != nil {
-			return nil, err
+	} else {
+		for _, p := range profiles {
+			l, err := member(root, p.File)
+			if err != nil {
+				return nil, err
+			}
+			if l.MediaType != "application/vnd.ollama.image.graph" || l.Digest != "sha256:"+p.SHA256 {
+				return nil, fmt.Errorf("invalid graph member %s", p.File)
+			}
+			if _, err := readMember(l, 128<<20); err != nil {
+				return nil, err
+			}
+			paths[p.File], err = manifest.BlobsPath(l.Digest)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	tokConfig := &tokenizer.TokenizerConfig{
@@ -160,35 +171,41 @@ func New(root *model.Root) (_ model.Model, err error) {
 			m.Close()
 		}
 	}()
-	for _, p := range profiles {
-		fn, e := mlx.Import(paths[p.File])
-		if e != nil {
-			return nil, fmt.Errorf("import %s: %w", p.File, e)
+	if loadPacked != nil {
+		if err := m.installPackedFunctions(profiles, loadPacked); err != nil {
+			return nil, err
 		}
-		m.functions[p.File] = fn
-		policy := "fixed"
-		if p.Shapeless {
-			policy = "shapeless"
-		}
-		if usesNativePrograms(d.Version) {
-			policy = p.Compile
-		}
-		call := fn.CallCompiled
-		switch policy {
-		case "raw":
-			call = fn.Call
-		case "shapeless":
-			err = fn.Compile()
-		case "fixed":
-			err = fn.CompileFixed()
-		default:
-			err = fmt.Errorf("invalid compilation policy %q", policy)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("compile %s: %w", p.File, err)
-		}
-		if m.calls != nil {
-			m.calls[p.File] = call
+	} else {
+		for _, p := range profiles {
+			fn, e := mlx.Import(paths[p.File])
+			if e != nil {
+				return nil, fmt.Errorf("import %s: %w", p.File, e)
+			}
+			m.functions[p.File] = fn
+			policy := "fixed"
+			if p.Shapeless {
+				policy = "shapeless"
+			}
+			if usesNativePrograms(d.Version) {
+				policy = p.Compile
+			}
+			call := fn.CallCompiled
+			switch policy {
+			case "raw":
+				call = fn.Call
+			case "shapeless":
+				err = fn.Compile()
+			case "fixed":
+				err = fn.CompileFixed()
+			default:
+				err = fmt.Errorf("invalid compilation policy %q", policy)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("compile %s: %w", p.File, err)
+			}
+			if m.calls != nil {
+				m.calls[p.File] = call
+			}
 		}
 	}
 	slog.Info("Loaded serialized graph", "graphs", len(profiles), "context", d.ContextLength, "native", d.NativeLibrarySHA256)
@@ -272,7 +289,7 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		}
 		var callErr error
 		var call arrayCall
-		if usesNativePrograms(m.descriptor.Version) {
+		if m.packed != nil || usesNativePrograms(m.descriptor.Version) {
 			call = m.calls[p.File]
 		} else if fn := m.functions[p.File]; fn != nil {
 			call = fn.CallCompiled
@@ -620,6 +637,7 @@ func (m *inlineDraft) Forward(b *batch.Batch, _ []cache.Layer, draftLayers []cac
 }
 
 func (m *Model) Close() {
+	m.packed.close()
 	for _, f := range m.functions {
 		f.Close()
 	}

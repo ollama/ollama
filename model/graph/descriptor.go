@@ -96,6 +96,7 @@ type Descriptor struct {
 	Draft               *Draft       `json:"draft,omitempty"`
 	Head                Profile      `json:"head"`
 	Assets              []File       `json:"assets"`
+	GraphContainer      *File        `json:"graph_container,omitempty"`
 }
 
 // GraphFiles returns the complete unique executable member closure.
@@ -106,6 +107,14 @@ func (d Descriptor) GraphFiles() []File {
 		files = append(files, File{File: f.File, SHA256: f.SHA256})
 	}
 	return files
+}
+
+// GraphStorageFiles returns the physical files storing the logical graph closure.
+func (d Descriptor) GraphStorageFiles() []File {
+	if d.GraphContainer != nil {
+		return []File{*d.GraphContainer}
+	}
+	return d.GraphFiles()
 }
 
 // Read rejects malformed declared graphs; callers must not fall back to a model author.
@@ -331,6 +340,14 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 	for _, f := range d.Assets {
 		if err := file(f); err != nil {
 			return err
+		}
+	}
+	if f := d.GraphContainer; f != nil {
+		if err := file(*f); err != nil {
+			return fmt.Errorf("graph container: %w", err)
+		}
+		if !strings.HasSuffix(f.File, ".mlxpack") {
+			return fmt.Errorf("invalid graph container suffix")
 		}
 	}
 	for _, name := range []string{"config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors.index.json"} {

@@ -56,6 +56,8 @@ typedef struct mlx_imported_function_ {
   void* ctx;
 } mlx_imported_function;
 mlx_imported_function mlx_imported_function_new(const char* file);
+mlx_imported_function mlx_imported_function_new_range(
+    const char* file, int64_t offset, int64_t length);
 int mlx_imported_function_free(mlx_imported_function xfunc);
 int mlx_imported_function_apply(
     mlx_vector_array* res,

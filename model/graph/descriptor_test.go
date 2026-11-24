@@ -281,6 +281,71 @@ func TestPreparationValidation(t *testing.T) {
 	}
 }
 
+func TestGraphStorageFiles(t *testing.T) {
+	for _, build := range []func(*testing.T) Descriptor{fixture, preparationFixture, cacheFixture, modelContextFixture, selectionProgramFixture, nativeNumericalFixture, blockAttentionFixture} {
+		d := build(t)
+		t.Run(fmt.Sprint(d.Version), func(t *testing.T) {
+			logical, functions := d.GraphFiles(), d.GraphFunctions()
+			loose, err := Encode(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(loose, []byte(`"graph_container"`)) || !slices.Equal(d.GraphStorageFiles(), logical) {
+				t.Fatal("loose storage compatibility changed")
+			}
+			packed := File{File: "graphs.mlxpack", SHA256: testHash}
+			d.GraphContainer = &packed
+			data, err := Encode(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := Read(bytes.NewReader(data), testHash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.GraphContainer == nil || *got.GraphContainer != packed || !slices.Equal(got.GraphStorageFiles(), []File{packed}) || !slices.Equal(got.GraphFiles(), logical) || !slices.Equal(got.GraphFunctions(), functions) {
+				t.Fatal("physical storage changed logical declarations")
+			}
+			storage := got.GraphStorageFiles()
+			storage[0].File = "changed.mlxpack"
+			if *got.GraphContainer != packed {
+				t.Fatal("storage enumeration aliases descriptor")
+			}
+		})
+	}
+}
+
+func TestRejectInvalidGraphContainerDescriptor(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Descriptor)
+	}{
+		{"empty", func(d *Descriptor) { d.GraphContainer = &File{} }},
+		{"traversal", func(d *Descriptor) { d.GraphContainer.File = "../graphs.mlxpack" }},
+		{"absolute", func(d *Descriptor) { d.GraphContainer.File = "/graphs.mlxpack" }},
+		{"suffix", func(d *Descriptor) { d.GraphContainer.File = "graphs.mlxfn" }},
+		{"reserved", func(d *Descriptor) { d.GraphContainer.File = "graph.json" }},
+		{"bad hash", func(d *Descriptor) { d.GraphContainer.SHA256 = "bad" }},
+		{"asset collision", func(d *Descriptor) { d.Assets = append(d.Assets, *d.GraphContainer) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := fixture(t)
+			d.GraphContainer = &File{File: "graphs.mlxpack", SHA256: testHash}
+			if err := d.Validate(testHash); err != nil {
+				t.Fatalf("positive control: %v", err)
+			}
+			tc.change(&d)
+			data, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Read(bytes.NewReader(data), testHash); err == nil || !strings.Contains(err.Error(), "graph container") {
+				t.Fatalf("want graph container rejection, got %v", err)
+			}
+		})
+	}
+}
+
 func TestGraphFiles(t *testing.T) {
 	for _, prepared := range []bool{false, true} {
 		t.Run(fmt.Sprint(prepared), func(t *testing.T) {

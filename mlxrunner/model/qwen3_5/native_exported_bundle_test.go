@@ -295,7 +295,7 @@ func nativeExportedBundleRoots(t *testing.T, dir string, descriptor []byte, admi
 	}
 	graphLayers = append(graphLayers, newLayer("config.json", manifest.MediaTypeImageJSON, []byte(`{"architectures":["SerializedGraphModel"]}`)))
 	graphLayers = append(graphLayers, newLayer("graph.json", manifest.MediaTypeImageJSON, descriptor))
-	for _, member := range admitted.Descriptor.GraphFiles() {
+	for _, member := range admitted.Descriptor.GraphStorageFiles() {
 		layer := fromFile(member.File, admitted.GraphPaths[member.File], "application/vnd.ollama.image.graph")
 		if layer.Digest != "sha256:"+member.SHA256 {
 			t.Fatalf("archive changed while copying: %s", member.File)

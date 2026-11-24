@@ -165,6 +165,7 @@
 #define mlx_function_exporter_apply mlx_function_exporter_apply_mlx_gen_orig_
 #define mlx_function_exporter_apply_kwargs mlx_function_exporter_apply_kwargs_mlx_gen_orig_
 #define mlx_imported_function_new mlx_imported_function_new_mlx_gen_orig_
+#define mlx_imported_function_new_range mlx_imported_function_new_range_mlx_gen_orig_
 #define mlx_imported_function_free mlx_imported_function_free_mlx_gen_orig_
 #define mlx_imported_function_apply mlx_imported_function_apply_mlx_gen_orig_
 #define mlx_imported_function_apply_kwargs mlx_imported_function_apply_kwargs_mlx_gen_orig_
@@ -849,6 +850,7 @@
 #undef mlx_function_exporter_apply
 #undef mlx_function_exporter_apply_kwargs
 #undef mlx_imported_function_new
+#undef mlx_imported_function_new_range
 #undef mlx_imported_function_free
 #undef mlx_imported_function_apply
 #undef mlx_imported_function_apply_kwargs
@@ -1743,6 +1745,8 @@ extern int (*mlx_function_exporter_apply_kwargs_)(
     const mlx_vector_array args,
     const mlx_map_string_to_array kwargs);
 extern mlx_imported_function (*mlx_imported_function_new_)(const char* file);
+extern mlx_imported_function (*mlx_imported_function_new_range_)(
+    const char* file, int64_t offset, int64_t length);
 extern int (*mlx_imported_function_free_)(mlx_imported_function xfunc);
 extern int (*mlx_imported_function_apply_)(
     mlx_vector_array* res,
@@ -4668,6 +4672,10 @@ static inline int mlx_function_exporter_apply_kwargs(
 }
 static inline mlx_imported_function mlx_imported_function_new(const char* file) {
     return mlx_imported_function_new_(file);
+}
+static inline mlx_imported_function mlx_imported_function_new_range(
+    const char* file, int64_t offset, int64_t length) {
+    return mlx_imported_function_new_range_(file, offset, length);
 }
 static inline int mlx_imported_function_free(mlx_imported_function xfunc) {
     return mlx_imported_function_free_(xfunc);

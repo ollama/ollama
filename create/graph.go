@@ -119,13 +119,16 @@ func createGraph(ctx context.Context, modelName, modelDir string, opts PipelineO
 		}
 		files = append(files, struct{ path, mediaType, name string }{filepath.Join(modelDir, asset.File), mediaTypeImageJSON, name})
 	}
-	for _, f := range d.GraphFiles() {
+	for _, f := range d.GraphStorageFiles() {
 		files = append(files, struct{ path, mediaType, name string }{admission.GraphPaths[f.File], mediaTypeImageGraph, f.File})
 	}
 	for _, file := range files {
 		layer, err := writeGraphFile(ctx, file.path, file.mediaType, file.name, store)
 		if err != nil {
 			return err
+		}
+		if d.GraphContainer != nil && file.name == d.GraphContainer.File && layer.Digest != "sha256:"+d.GraphContainer.SHA256 {
+			return fmt.Errorf("graph container digest mismatch: %s", file.name)
 		}
 		layers = append(layers, layer)
 	}

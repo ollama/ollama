@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,6 +93,138 @@ func TestCreateGraphPreservesCacheBindings(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateGraphContainer(t *testing.T) {
+	for _, mode := range []string{"preserve", "corrupt", "wrong stored digest", "cancel", "write error", "source changed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, d := writeGraphImportFixture(t)
+			addGraphImportPreparation(t, dir, &d)
+			pack := writeGraphImportContainer(t, dir, d)
+			original, err := os.ReadFile(filepath.Join(dir, pack.File))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "corrupt" {
+				changed := bytes.Clone(original)
+				changed[24] ^= 1
+				writeGraphImportFile(t, dir, pack.File, changed)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store := newCaptureStore()
+			written := false
+			storeWithDigests := blobStoreFunc(func(r io.Reader, mediaType, name string) (LayerInfo, error) {
+				layer, err := store.WriteBlob(r, mediaType, name)
+				if err != nil {
+					return layer, err
+				}
+				layer.Digest = "sha256:" + graphImportHash(store.blobs[name])
+				if name == pack.File {
+					written = true
+					switch mode {
+					case "wrong stored digest":
+						layer.Digest = "sha256:" + strings.Repeat("0", 64)
+					case "cancel":
+						cancel()
+					case "write error":
+						return LayerInfo{}, errors.New("container write failed")
+					case "source changed":
+						writeGraphImportFile(t, dir, pack.File, []byte("replaced container"))
+					}
+				}
+				return layer, nil
+			})
+			var info *ManifestInfo
+			err = Create(ctx, "graph-container", dir, PipelineOptions{}, storeWithDigests, func(_ context.Context, _ string, got ManifestInfo) error {
+				info = &got
+				return nil
+			}, func(string) {})
+			if mode != "preserve" {
+				if err == nil || info != nil {
+					t.Fatalf("invalid import: error=%v published=%v", err, info != nil)
+				}
+				if mode == "corrupt" {
+					if len(store.blobs) != 0 || !strings.Contains(err.Error(), "digest") {
+						t.Fatalf("corruption not rejected before writes: %v, %v", err, store.names())
+					}
+				} else if !written {
+					t.Fatalf("did not reach container write: %v", err)
+				}
+				return
+			}
+			if err != nil || info == nil {
+				t.Fatalf("packed Create() = %v, published=%v", err, info != nil)
+			}
+			var graphs, tensors []string
+			for _, layer := range info.Layers {
+				switch layer.MediaType {
+				case mediaTypeImageGraph:
+					graphs = append(graphs, layer.Name)
+				case manifest.MediaTypeImageTensor:
+					tensors = append(tensors, layer.Name)
+				}
+			}
+			if !slices.Equal(graphs, []string{pack.File}) || !slices.Equal(tensors, []string{"weights.safetensors"}) {
+				t.Fatalf("physical graph/tensor layers = %v / %v", graphs, tensors)
+			}
+			if !bytes.Equal(store.blobs[pack.File], original) {
+				t.Fatal("container bytes changed during import")
+			}
+			for _, name := range []string{"weights.safetensors", "graph.json"} {
+				want, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil || !bytes.Equal(store.blobs[name], want) {
+					t.Fatalf("changed %s: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+func writeGraphImportContainer(t *testing.T, dir string, d graph.Descriptor) graph.File {
+	t.Helper()
+	data := binary.LittleEndian.AppendUint64([]byte("MLXPACK1"), 0)
+	data = binary.LittleEndian.AppendUint64(data, 0)
+	type entry struct {
+		Name   string `json:"name"`
+		Offset int64  `json:"offset"`
+		Length int64  `json:"length"`
+		SHA256 string `json:"sha256"`
+	}
+	var entries []entry
+	files := d.GraphFiles()
+	slices.SortFunc(files, func(a, b graph.File) int { return strings.Compare(a.File, b.File) })
+	for _, f := range files {
+		member, err := os.ReadFile(filepath.Join(dir, f.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, entry{f.File, int64(len(data)), int64(len(member)), f.SHA256})
+		data = append(data, member...)
+		if err := os.Remove(filepath.Join(dir, f.File)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	index, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint64(data[8:16], uint64(len(data)))
+	binary.LittleEndian.PutUint64(data[16:24], uint64(len(index)))
+	data = append(data, index...)
+	pack := graph.File{File: "graphs.mlxpack", SHA256: graphImportHash(data)}
+	writeGraphImportFile(t, dir, pack.File, data)
+	// Encode the wire field independently of the container implementation.
+	metadata := struct {
+		graph.Descriptor
+		Container graph.File `json:"graph_container"`
+	}{d, pack}
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeGraphImportFile(t, dir, "graph.json", encoded)
+	return pack
 }
 
 func TestCreateGraphModelContext(t *testing.T) {

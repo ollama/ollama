@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -156,6 +158,187 @@ func TestAdmitFilesAndPhysicalWeights(t *testing.T) {
 	}
 	if err := a.Recheck(); err == nil {
 		t.Fatal("did not detect replaced graph")
+	}
+}
+
+func TestAdmitGraphContainer(t *testing.T) {
+	dir, d := writePreparationFixture(t)
+	loose, err := Admit(dir, testHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := d.GraphFiles()
+	path := filepath.Join(dir, "graphs.mlxpack")
+	packed, err := WriteContainer(path, files, loose.GraphPaths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.GraphContainer = &packed
+	data, err := Encode(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "graph.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if err := os.Remove(filepath.Join(dir, f.File)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := Admit(dir, testHash)
+	if err != nil {
+		t.Fatalf("packed admission without loose members: %v", err)
+	}
+	if !slices.Equal(a.Descriptor.GraphStorageFiles(), []File{packed}) || !slices.Equal(a.Descriptor.GraphFiles(), files) {
+		t.Fatal("physical storage changed the logical graph closure")
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.GraphPaths) != 1 || a.GraphPaths[packed.File] != resolved || len(a.GraphLocations) != len(files) {
+		t.Fatalf("wrong physical/logical maps: %v %v", a.GraphPaths, a.GraphLocations)
+	}
+	for _, f := range files {
+		location := a.GraphLocations[f.File]
+		if location.Path != resolved || location.Offset < 24 || location.Length <= 0 || location.SHA256 != f.SHA256 {
+			t.Fatalf("invalid graph location: %+v", location)
+		}
+		legacy := loose.GraphLocations[f.File]
+		if legacy.Path != loose.GraphPaths[f.File] || legacy.Offset != 0 || legacy.Length != location.Length || legacy.SHA256 != f.SHA256 {
+			t.Fatalf("invalid loose location: %+v", legacy)
+		}
+	}
+	if a.WeightPaths["embedding"] != loose.WeightPaths["embedding"] {
+		t.Fatal("packing changed physical weights")
+	}
+	if err := a.Recheck(); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := filepath.Join(dir, "replacement.mlxpack")
+	if err := os.WriteFile(replacement, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recheck(); err == nil || !strings.Contains(err.Error(), "changed after admission") || !strings.Contains(err.Error(), packed.File) {
+		t.Fatalf("packed source identity was not retained: %v", err)
+	}
+}
+
+func TestAdmitGraphContainerRejectsCorruption(t *testing.T) {
+	for _, mode := range []string{"whole digest", "member digest", "missing", "directory"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, d := writeFixture(t)
+			paths := map[string]string{}
+			for _, f := range d.GraphFiles() {
+				paths[f.File] = filepath.Join(dir, f.File)
+			}
+			path := filepath.Join(dir, "graphs.mlxpack")
+			packed, err := WriteContainer(path, d.GraphFiles(), paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.GraphContainer = &packed
+			want := "digest mismatch for " + packed.File
+			if mode == "missing" || mode == "directory" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				want = packed.File
+				if mode == "directory" {
+					if err := os.Mkdir(path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					want = "member must be regular"
+				}
+			} else {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data[24] ^= 1
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "member digest" {
+					d.GraphContainer.SHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+					want = "digest mismatch for " + d.Forward[0].File
+				}
+			}
+			data, err := Encode(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "graph.json"), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// The valid loose sources still exist: none may be used as a fallback.
+			if a, err := Admit(dir, testHash); err == nil || !strings.Contains(err.Error(), want) || a != nil {
+				t.Fatalf("want %q with no admission: %v %v", want, a, err)
+			}
+		})
+	}
+}
+
+func TestAdmitGraphContainerBeyondMemberLimit(t *testing.T) {
+	dir, d := writeFixture(t)
+	source := filepath.Join(dir, d.Forward[0].File)
+	if err := os.Truncate(source, 128<<20); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(h, f)
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil {
+		t.Fatalf("hash source: %v %v", copyErr, closeErr)
+	}
+	d.Forward[0].SHA256 = fmt.Sprintf("%x", h.Sum(nil))
+	paths := map[string]string{}
+	for _, f := range d.GraphFiles() {
+		paths[f.File] = filepath.Join(dir, f.File)
+	}
+	path := filepath.Join(dir, "graphs.mlxpack")
+	packed, err := WriteContainer(path, d.GraphFiles(), paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() <= 128<<20 {
+		t.Fatal("fixture does not exceed the individual member limit")
+	}
+	d.GraphContainer = &packed
+	data, err := Encode(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "graph.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range d.GraphFiles() {
+		if err := os.Remove(filepath.Join(dir, f.File)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := Admit(dir, testHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.GraphLocations[d.Forward[0].File].Length != 128<<20 {
+		t.Fatal("maximum-size member was truncated")
 	}
 }
 

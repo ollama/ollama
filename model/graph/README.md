@@ -10,12 +10,35 @@ bundle runs on a new native payload. In `ollama-models`, `--native` selects V6
 Qwen3.5-family dense/MoE recipes, optionally with inline `--mtp`. The separate
 `--native --dflash2` route selects V7 for a packaged target/DFlash2 pair.
 Omitting all three flags still selects V4 Qwen/Gemma exports; `--mtp` alone
-selects V5 Qwen programs. V1–V6 readers and target-only/MTP exports are unchanged.
+selects V5 Qwen programs. The execution schemas and loose-file readers are unchanged.
 Versions 1/2 retain generic state holders; V3 retains its capacity/cursor contract.
 
 See the [current package workflow](../../docs/serialized-graphs.md) for the support
 table, matching builds and exporter commands. Metadata, numerical and serving
 checks have separate prerequisites; see [testing](../../docs/serialized-graph-tests.md).
+
+## Graph storage
+
+New exports store all logical `.mlxfn` members in `graphs.mlxpack`. The optional
+`graph_container` field declares its filename and SHA-256; its absence selects
+loose files. `GraphFiles` enumerates logical members, while `GraphStorageFiles`
+enumerates physical files. Safetensors shards and assets stay separate.
+
+The container starts with `MLXPACK1`, followed by little-endian uint64 index offset
+and length fields. Verbatim members follow the 24-byte header in filename order.
+The final strict JSON array records each member's `name`, `offset`, `length` and
+`sha256`. Entries must cover the payload contiguously, with no duplicates or gaps.
+Admission limits the index to 8 MiB and each member to 128 MiB, without imposing
+that member limit on the whole container. It checks both whole-file and member
+hashes against the complete descriptor closure before native import.
+
+The matching runtime imports packed members directly on first use and keeps their
+handles until model close. Loose packages keep their eager loading behavior.
+Storage versioning does not change the execution schema or native fingerprint
+requirement. Older strict readers reject `graph_container`; use `--loose-graphs`
+when the matching older reader requires loose storage.
+
+## Descriptor
 
 `graph.json` declares `version`, `archive_layout`, `native_library_sha256`,
 `context_length`, `hidden_size`, `vocab_size`, `weights`, `states`, `forward`,
