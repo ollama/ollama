@@ -8,21 +8,27 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/nn"
 	contract "github.com/ollama/ollama/model/graph"
 )
 
 type arrayCall func(...*mlx.Array) ([]*mlx.Array, error)
 
 type boundContext struct {
-	batch  *batch.Batch
-	caches []cache.Cache
+	batch                    *batch.Batch
+	caches                   []cache.Cache
+	histories                map[string]*nn.KVHistory
+	writeOffset, writeLength int
 }
 
 type effectCall func(*boundContext, []*mlx.Array) ([]*mlx.Array, error)
 
 type boundInputs struct {
-	tokens, offset, hidden, conditioning *mlx.Array
-	shape                                *mlx.Array
+	tokens, offset, hidden, conditioning                 *mlx.Array
+	shape                                                *mlx.Array
+	features, blockOffset, logits, anchor                *mlx.Array
+	candidates, chooseIDs, chosen, probabilities, scores *mlx.Array
+	featureShape                                         *mlx.Array
 }
 
 // A bound program borrows static arrays and callables from the model owner.
@@ -41,6 +47,7 @@ type boundFrame struct {
 	slots, args, scanArgs []*mlx.Array
 	values, states        []*mlx.Array
 	recurrent             []boundRecurrentState
+	histories             map[string]*nn.KVHistory
 }
 
 type boundPort struct {
@@ -58,6 +65,7 @@ type boundStep struct {
 	recurrent       *boundRecurrent
 	recurrentEffect string
 	indexRange      *contract.Range
+	attention       *boundAttention
 }
 
 type boundLeaf struct {
@@ -124,7 +132,27 @@ func bindProgramWithOwners(profile contract.Profile, weights, prepared map[strin
 			case "shape":
 				if port.Name == "tokens" {
 					input = 4
+				} else if port.Name == "features" {
+					input = 14
 				}
+			case "features":
+				input = 5
+			case "block_offset":
+				input = 6
+			case "logits":
+				input = 7
+			case "anchor":
+				input = 8
+			case "candidates":
+				input = 9
+			case "choose_ids":
+				input = 10
+			case "chosen":
+				input = 11
+			case "probabilities":
+				input = 12
+			case "scores":
+				input = 13
 			}
 			if input < 0 {
 				return nil, fmt.Errorf("unsupported bound input role %q", port.Role)
@@ -140,6 +168,13 @@ func bindProgramWithOwners(profile contract.Profile, weights, prepared map[strin
 		bound := boundStep{inputs: slices.Clone(step.Inputs), start: p.slotCount}
 		count := 0
 		switch {
+		case step.Attention != nil:
+			var err error
+			bound.attention, err = bindAttention(step.Attention, functions)
+			if err != nil {
+				return nil, fmt.Errorf("graph step %d: %w", i, err)
+			}
+			count = 1
 		case step.Range != nil:
 			r := *step.Range
 			bound.indexRange = &r
@@ -197,6 +232,7 @@ func bindProgramWithOwners(profile contract.Profile, weights, prepared map[strin
 	p.pool.New = func() any {
 		f := &boundFrame{slots: make([]*mlx.Array, p.slotCount), args: make([]*mlx.Array, p.argCount), scanArgs: make([]*mlx.Array, p.scanArgCount)}
 		f.recurrent = make([]boundRecurrentState, p.recurrentCount)
+		f.histories = make(map[string]*nn.KVHistory)
 		copy(f.slots, p.initial)
 		return f
 	}
@@ -240,6 +276,7 @@ func (p *boundProgram) call(context *boundContext, inputs boundInputs) ([]*mlx.A
 		clear(f.slots[len(p.initial):])
 		clear(f.args)
 		clear(f.scanArgs)
+		clear(f.histories)
 		clear(f.values[:cap(f.values)])
 		clear(f.states[:cap(f.states)])
 		for i := range f.recurrent[:cap(f.recurrent)] {
@@ -247,13 +284,28 @@ func (p *boundProgram) call(context *boundContext, inputs boundInputs) ([]*mlx.A
 		}
 		p.pool.Put(f)
 	}()
-	dynamic := [...]*mlx.Array{inputs.tokens, inputs.offset, inputs.hidden, inputs.conditioning, inputs.shape}
+	if context != nil {
+		local := *context
+		local.histories = f.histories
+		context = &local
+	}
+	dynamic := [...]*mlx.Array{
+		inputs.tokens, inputs.offset, inputs.hidden, inputs.conditioning, inputs.shape,
+		inputs.features, inputs.blockOffset, inputs.logits, inputs.anchor, inputs.candidates,
+		inputs.chooseIDs, inputs.chosen, inputs.probabilities, inputs.scores, inputs.featureShape,
+	}
 	for _, port := range p.dynamic {
 		if port.input == 4 && dynamic[4] == nil {
 			if inputs.tokens == nil || inputs.tokens.NumDims() != 2 {
 				return nil, fmt.Errorf("token shape requires a rank-two input")
 			}
 			dynamic[4] = mlx.FromValues([]int32{int32(inputs.tokens.Dim(0)), int32(inputs.tokens.Dim(1))}, 2)
+		}
+		if port.input == 14 && dynamic[14] == nil {
+			if inputs.features == nil || inputs.features.NumDims() != 3 {
+				return nil, fmt.Errorf("feature shape requires a rank-three input")
+			}
+			dynamic[14] = mlx.FromValues([]int32{int32(inputs.features.Dim(0)), int32(inputs.features.Dim(1)), int32(inputs.features.Dim(2))}, 3)
 		}
 		f.slots[port.slot] = dynamic[port.input]
 		if f.slots[port.slot] == nil {
@@ -280,6 +332,9 @@ func (p *boundProgram) call(context *boundContext, inputs boundInputs) ([]*mlx.A
 }
 
 func (s *boundStep) invoke(context *boundContext, frame *boundFrame, args []*mlx.Array) ([]*mlx.Array, error) {
+	if s.attention != nil {
+		return s.attention.invoke(context, args)
+	}
 	if r := s.indexRange; r != nil {
 		if len(args) != 1 || args[0] == nil || r.Axis < 0 || r.Axis >= args[0].NumDims() || r.Width < 1 {
 			return nil, fmt.Errorf("invalid bound shape range")

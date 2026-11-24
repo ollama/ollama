@@ -7,19 +7,20 @@ import (
 	"strings"
 )
 
-// Draft declares an inline MTP component; physical weights and head are shared.
+// Draft declares an inline component; Block separates DFlash2 from MTP forwarding.
 type Draft struct {
-	Method       string    `json:"method"`
-	Conditioning string    `json:"conditioning"`
-	States       []State   `json:"states"`
-	Caches       []Cache   `json:"caches"`
-	Forward      []Profile `json:"forward"`
+	Method       string     `json:"method"`
+	Conditioning string     `json:"conditioning"`
+	States       []State    `json:"states"`
+	Caches       []Cache    `json:"caches"`
+	Forward      []Profile  `json:"forward"`
+	Block        *BlockSpec `json:"block,omitempty"`
 }
 
 // SelectVerification selects a target capture using the target's planned histories.
 func (d Descriptor) SelectVerification(query int, extents map[string]int) (Profile, error) {
-	if d.Version != MTPVersion && d.Version != NativeVersion {
-		return Profile{}, fmt.Errorf("verification requires version 5 or 6")
+	if d.Version != MTPVersion && !d.nativePrograms() {
+		return Profile{}, fmt.Errorf("verification requires version 5, 6 or 7")
 	}
 	d.Forward = d.Verify
 	p, err := d.SelectForwardExtents(query, extents)
@@ -31,8 +32,8 @@ func (d Descriptor) SelectVerification(query int, extents map[string]int) (Profi
 
 // SelectDraft uses the draft's independent planned histories, not target caches.
 func (d Descriptor) SelectDraft(query int, extents map[string]int) (Profile, error) {
-	if (d.Version != MTPVersion && d.Version != NativeVersion) || d.Draft == nil {
-		return Profile{}, fmt.Errorf("draft requires version 5 or 6 and a draft declaration")
+	if (d.Version != MTPVersion && !d.nativePrograms()) || d.Draft == nil {
+		return Profile{}, fmt.Errorf("draft requires version 5, 6 or 7 and a draft declaration")
 	}
 	d.Forward, d.States, d.Caches = d.Draft.Forward, d.Draft.States, d.Draft.Caches
 	p, err := d.SelectForwardExtents(query, extents)
@@ -43,7 +44,7 @@ func (d Descriptor) SelectDraft(query int, extents map[string]int) (Profile, err
 }
 
 func (d Descriptor) validateMTP(weights map[string]Weight, states map[string]State) error {
-	if err := d.validateMTPProfiles(d.Forward, "forward", states, weights, d.Version == NativeVersion); err != nil {
+	if err := d.validateMTPProfiles(d.Forward, "forward", states, weights, d.nativePrograms()); err != nil {
 		return err
 	}
 	if len(d.Verify) > 0 {
@@ -52,9 +53,9 @@ func (d Descriptor) validateMTP(weights map[string]Weight, states map[string]Sta
 		}
 	}
 	h := d.Head
-	if d.Version == NativeVersion {
+	if d.nativePrograms() {
 		for _, s := range h.Program.Steps {
-			if s.Effect != nil || s.Recurrent != nil {
+			if s.Effect != nil || s.Recurrent != nil || s.Attention != nil {
 				return fmt.Errorf("head forbids cache effects")
 			}
 		}
@@ -66,7 +67,7 @@ func (d Descriptor) validateMTP(weights map[string]Weight, states map[string]Sta
 	for name := range weights {
 		allowed[Port{Role: "weight", Name: name}] = true
 	}
-	if d.Version == NativeVersion && d.Preparation != nil {
+	if d.nativePrograms() && d.Preparation != nil {
 		for _, p := range d.Preparation.Outputs {
 			allowed[Port{Role: "prepared", Name: p.Name}] = true
 		}
@@ -76,6 +77,9 @@ func (d Descriptor) validateMTP(weights map[string]Weight, states map[string]Sta
 	}
 	if d.Draft == nil {
 		return nil
+	}
+	if d.Draft.Block != nil {
+		return d.validateBlock(weights)
 	}
 	if d.Draft.Method != "mtp" {
 		return fmt.Errorf("unsupported draft method %q", d.Draft.Method)
@@ -103,16 +107,19 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 		return fmt.Errorf("%s binding count limit", role)
 	}
 	required := []Port{{Role: "tokens", Name: "tokens"}, {Role: "positions", Name: "positions"}}
-	if d.Version == NativeVersion {
+	if d.nativePrograms() {
 		// The runtime binds offset as I32[1] and preserves [1,Q,H] hidden/conditioning.
 		required[1] = Port{Role: "offset", Name: "offset"}
 	}
 	outputs := []Port{{Role: "hidden", Name: "hidden"}}
+	if d.Version == BlockDraftVersion && d.Draft != nil && d.Draft.Block != nil && role != "draft" {
+		outputs = append(outputs, Port{Role: "aux_hidden", Name: "aux_hidden"})
+	}
 	if role == "draft" {
 		required = append(required, Port{Role: "conditioning", Name: "hidden"})
 	}
 	for _, s := range d.States {
-		if d.Version == NativeVersion {
+		if d.nativePrograms() {
 			continue
 		}
 		required = append(required, Port{Role: "state", Name: s.Name})
@@ -121,7 +128,7 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 			required = append(required, Port{Role: "history_write", Name: s.Name}, Port{Role: "history_positions", Name: s.Name})
 		}
 	}
-	if role == "verification" && d.Version != NativeVersion {
+	if role == "verification" && !d.nativePrograms() {
 		for _, c := range d.Caches {
 			if c.Kind == "recurrent" {
 				outputs = append(outputs, Port{Role: "boundary", Name: c.Conv}, Port{Role: "boundary", Name: c.Recurrent})
@@ -129,7 +136,7 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 		}
 	}
 	allowed := map[Port]bool{}
-	if d.Version == NativeVersion {
+	if d.nativePrograms() {
 		allowed[Port{Role: "shape", Name: "tokens"}] = true
 	}
 	for _, p := range required {
@@ -144,7 +151,7 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 		}
 	}
 	var owners map[string]string
-	if d.Version == NativeVersion {
+	if d.nativePrograms() {
 		owners = make(map[string]string, len(d.Caches))
 		for _, c := range d.Caches {
 			owners[c.Name] = c.Kind
@@ -157,8 +164,12 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 		if !validPorts(p.Inputs, allowed, required) || !samePorts(p.Outputs, outputs) {
 			return fmt.Errorf("invalid %s ports", role)
 		}
-		if d.Version == NativeVersion {
+		if d.nativePrograms() {
 			if err := p.validateEffects(d.Caches, owners, d.ContextLength); err != nil {
+				return fmt.Errorf("%s: %w", role, err)
+			}
+			lo, hi := p.queryBounds()
+			if err := p.validateAttentionCases(d.Caches, d.ContextLength, lo, hi, lo, hi); err != nil {
 				return fmt.Errorf("%s: %w", role, err)
 			}
 		}
@@ -184,6 +195,7 @@ func (d Descriptor) validateMTPProfiles(profiles []Profile, role string, states 
 
 func (p Profile) validateEffects(caches []Cache, owners map[string]string, context int) error {
 	phase, priorDelta := map[string]int{}, map[string]int{}
+	history := map[string]int{}
 	slots := len(p.Inputs)
 	for i, s := range p.Program.Steps {
 		count, err := p.validateStep(s, context)
@@ -192,6 +204,18 @@ func (p Profile) validateEffects(caches []Cache, owners map[string]string, conte
 		}
 		start := slots
 		slots += count
+		if a := s.Attention; a != nil {
+			if owners[a.Cache] != "kv" && owners[a.Cache] != "rotating_kv" {
+				return fmt.Errorf("step %d: unknown attention cache %q", i, a.Cache)
+			}
+			if phase[a.Cache] != 3 {
+				return fmt.Errorf("step %d: attention requires preceding attention_update for cache %q", i, a.Cache)
+			}
+			if s.Inputs[1] != history[a.Cache] || s.Inputs[2] != history[a.Cache]+1 {
+				return fmt.Errorf("step %d: attention K/V must be matching attention_update outputs for cache %q", i, a.Cache)
+			}
+			continue
+		}
 		if s.Recurrent != nil {
 			name := s.Recurrent.Cache
 			if owners[name] != "recurrent" {
@@ -215,13 +239,14 @@ func (p Profile) validateEffects(caches []Cache, owners map[string]string, conte
 			if owners[name] == "" {
 				return fmt.Errorf("step %d: unknown attention cache %q", i, name)
 			}
-			if owners[name] != "kv" {
+			if owners[name] != "kv" && owners[name] != "rotating_kv" {
 				return fmt.Errorf("step %d: attention_update requires kv cache %q", i, name)
 			}
 			if phase[name] != 0 {
 				return fmt.Errorf("step %d: duplicate attention_update for cache %q", i, name)
 			}
 			phase[name] = 3
+			history[name] = start
 		case "recurrent_read":
 			if owners[name] != "recurrent" {
 				return fmt.Errorf("step %d: recurrent_read requires recurrent cache %q", i, name)

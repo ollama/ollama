@@ -4,11 +4,13 @@ Pure-Go admission; no MLX or author imports. The runner compares the fingerprint
 of its actual loaded wrapper/core libraries, resolves external weights, and owns
 arrays. This is an exact-binary experimental contract, not an upgrade policy.
 
-The metadata reader and runner retain versions 1–6 with the declared
+The metadata reader and runner support versions 1–7 with the declared
 `mlxfn-64le-query-replay-v1` archive layout. This does not promise that every old
 bundle runs on a new native payload. In `ollama-models`, `--native` selects V6
-Qwen3.5-family dense/MoE recipes, optionally with inline `--mtp`. Omitting both
-flags still selects V4 Qwen/Gemma exports; `--mtp` alone selects V5 Qwen programs.
+Qwen3.5-family dense/MoE recipes, optionally with inline `--mtp`. The separate
+`--native --dflash2` route selects V7 for a packaged target/DFlash2 pair.
+Omitting all three flags still selects V4 Qwen/Gemma exports; `--mtp` alone
+selects V5 Qwen programs. V1–V6 readers and target-only/MTP exports are unchanged.
 Versions 1/2 retain generic state holders; V3 retains its capacity/cursor contract.
 
 See the [current package workflow](../../docs/serialized-graphs.md) for the support
@@ -17,16 +19,16 @@ checks have separate prerequisites; see [testing](../../docs/serialized-graph-te
 
 `graph.json` declares `version`, `archive_layout`, `native_library_sha256`,
 `context_length`, `hidden_size`, `vocab_size`, `weights`, `states`, `forward`,
-`head`, and `assets`, with optional V2–V6 `preparation` and V3–V6 `caches`.
-V5/V6 add `verify`, inline `draft`, query intervals and numerical programs;
-V6 requires programs and adds the recipes/effects described below. Version 1
-rejects preparation; versions 2–6 may omit it. Versions 1 and 2 reject cache
+`head`, and `assets`, with optional V2–V7 `preparation` and V3–V7 `caches`.
+V5–V7 support `verify`, inline `draft`, query intervals and numerical programs;
+V6/V7 require programs and use the recipes/effects described below. Version 1
+rejects preparation; versions 2–7 may omit it. Versions 1 and 2 reject cache
 declarations and state `init`/`cursor` fields, including explicitly empty fields.
 Weight `name` is a logical slot; `tensor` is the original
 physical safetensors key. Both carry the same physical `shape` and `dtype`.
 Weights admit BF16/F32 and packed U32/U8 storage without conversion or renaming.
 States retain BF16/F16/F32/I32 only. State and preparation-output shapes require
-rank 1–8. Versions 3–6 additionally admit source weights with dtype F32 and an
+rank 1–8. Versions 3–7 additionally admit source weights with dtype F32 and an
 explicit scalar shape `[]`; physical header admission requires exactly four bytes.
 Missing/null shapes and scalar weights of other dtypes remain invalid. Versions
 1 and 2 still reject all scalar weights.
@@ -108,7 +110,7 @@ the window. The planner allocates no native arrays and performs no inference.
 checks paired extents, and selects an exact query profile. Selector coverage is
 bounded by the referenced cache's reachable extents, not always context capacity.
 The caller must also check that owner offsets match the request position.
-`SelectForward(query, position)` remains the legacy selector and rejects versions 3–6.
+`SelectForward(query, position)` remains the legacy selector and rejects versions 3–7.
 
 The graph model builds an immutable `GraphBindings` description at load and creates
 real `KVCache`, `RotatingKVCache`, and `RecurrentCache` instances in `NewCaches`.
@@ -124,14 +126,14 @@ Prefill clips exact query profiles at the earliest pending snapshot boundary.
 `preparation` declares `file`, `sha256`, `inputs`, and `outputs`. It is a
 fixed-shape graph, not a query profile: no query length, selector, or shapeless
 flag. In V2–V4, inputs must be every source weight in descriptor order, role `weight`.
-V5/V6 may select a nonempty subset of physical weight operands.
+V5–V7 may select a nonempty subset of physical weight operands.
 Outputs are 1–8192 `{name,shape,dtype}` tensors with unique valid names that do
 not collide with logical source weights. They require bounded rank-1–8
 shapes and BF16/F32/U32/U8 dtypes; scalar preparation outputs remain unsupported.
 
 Every V2–V4 forward profile must bind each output by name with role `prepared`;
-V5/V6 profiles may select the operands they use. Through V5, the head binds
-original source weights, not preparation outputs. V6 also permits prepared head
+V5–V7 profiles may select the operands they use. Through V5, the head binds
+original source weights, not preparation outputs. V6/V7 also permit prepared head
 inputs. Preparation does not replace the physical source-weight declarations or
 store its results in mutable state.
 
@@ -209,6 +211,32 @@ not proof of numerical execution at every length or adaptive serving-policy pari
 See `descriptor.go`, `program.go`, `draft.go`, and the exporter repository's
 `cmd/export-ollama/native_plan.go` for the current contract.
 
+## Version 7 paired DFlash2
+
+V7 (`BlockDraftVersion`) extends native recipes with `draft.method: "dflash2"`,
+`conditioning: "aux_hidden"` and `draft.block`. Target forward/verification return
+normalized hidden plus ordered raw post-layer taps. The block declaration binds
+the draft config asset, tap geometry, block size, mask token, top-k and head source.
+The current export uses the exact existing `qwen3.8:27b-dflash2-nvfp4` target and
+draft weights through a source-backed combined view; see the
+[export workflow](../../docs/serialized-graphs.md#export-and-materialize-the-package).
+
+Block profiles separate pending context rows C from proposal rows Q: context-only,
+block-only and combined calls retain independent draft cache owners. V7 admits
+rotating KV and archived `attention` dispatch selected from the engine's retained
+KV history/mask. All attention branches, block heads and `before_choose` /
+`after_choose` selector leaves belong to the hashed executable closure.
+The existing sampler's `choose` callback stays between those archived selector
+halves; model numerical operations do not fall back to native author code.
+
+After successful weight loading, `SelfDraft` exposes a `BlockSelector` from the
+same package. There is no external `DRAFT` model. The selected checkpoint keeps
+the existing fixed-depth-7 controller, maximum block size 8 and 2048-row draft
+windows. V6 remains unchanged and still rejects rotating KV. See [block.go](block.go),
+[attention.go](attention.go) and the separate
+[numerical/controller gates](../../docs/serialized-graph-tests.md#dflash2-full-pair-and-controller-gates)
+for the completed bounded acceptance and its limits.
+
 ## Admission and packaging
 
 Assets bind original config/tokenizer/index and protocol bytes by portable filename
@@ -221,15 +249,15 @@ does not relax exact native identity. See the [workflow](../../docs/serialized-g
 Validation gates: bounded strict JSON, contract/version/hash, dimensions/names,
 ports/profile coverage, graph/companion hashes, and selected physical tensor
 headers/index bindings. `Descriptor.GraphFiles()` enumerates the complete executable
-closure, including optional preparation, V5 program leaves and V6 recurrent banks
-(not assets).
+closure, including optional preparation, V5 program leaves, V6 recurrent banks
+and V7 block/selector/attention leaves (not assets).
 Admission hashes and resolves every executable member and includes it in identity `Recheck` checks.
 Keep the package immutable while admitted: rechecks detect accidental replacement,
 not hostile concurrent writes. Tensor payloads are never read during admission.
 
 Create imports every executable member as `application/vnd.ollama.image.graph`
 without changing its bytes, and preserves whole selected physical Safetensors shards.
-It rejects quantization and separate `DRAFT` imports; inline MTP stays in `graph.json`.
+It rejects quantization and separate `DRAFT` imports; inline MTP/DFlash2 stays in `graph.json`.
 This imports a directory package, not a graph overlay on an existing tag or a copy
 of every old manifest layer/parameter.
 Missing or corrupt preparation is rejected before any blob write. The original

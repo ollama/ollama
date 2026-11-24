@@ -11,16 +11,18 @@ serving does not require the exporter, Python, or model-author code.
 | Route | Format and scope | Evidence boundary |
 |---|---|---|
 | `--native`, optionally `--mtp` | V6; Qwen3.5-family dense/MoE; model-derived context; inline MTP when requested and available | Requires matching native libraries, fresh exports and separate numerical and serving checks. Declared context capacity is not proof of execution at every length. |
-| Neither `--native` nor `--mtp` | V4; Qwen/Gemma author paths; exact `--chunks` profiles | Actual CLI default; retained evidence, not a fresh model matrix. |
+| `--native --dflash2` | V7; paired target and DFlash2 from the existing `qwen3.8:27b-dflash2-nvfp4` weights | Export/import, full-pair numerical, controller and bounded CLI/API acceptance passed. |
+| None of `--native`, `--mtp`, `--dflash2` | V4; Qwen/Gemma author paths; exact `--chunks` profiles | Actual CLI default; retained evidence, not a fresh model matrix. |
 | `--mtp` without `--native` | V5; Qwen target/draft and verification programs | Retained route; no Gemma MTP claim. |
-| Consumer reader/runtime | Descriptor versions 1–6; declared `mlxfn-64le-query-replay-v1` archive layout | Retained code paths, not a promise that old bundles run on a new payload. |
+| Consumer reader/runtime | Descriptor versions 1–7; declared `mlxfn-64le-query-replay-v1` archive layout | V1–V6 readers and target-only/MTP routes remain unchanged; not a promise that old bundles run on a new payload. |
 | `graphdump` | Raw archives with an explicit layout; retained prototype bundle schemas | Read-only inspection, not `graph.json` admission or execution. Its bundle version numbers are a separate schema. |
 
 These are trusted local, single-sequence text graphs. V6 supports full KV and
-recurrent cache owners, **not rotating KV**. No batched sequences or image/audio
+recurrent cache owners, **not rotating KV**; V7 also supports rotating KV for the
+packaged DFlash2 draft. No batched sequences or image/audio
 inputs are supported. Archives can contain executable custom kernels: hashes do
 not make an untrusted package safe. There is no stable cross-version, public
-model-distribution, CUDA acceptance, full-context, or performance claim here.
+model-distribution, Windows/CUDA acceptance, full-context, or performance claim here.
 
 ## Build matching consumer and exporter
 
@@ -88,6 +90,17 @@ Set `MODEL_DIR` to a supported read-only checkpoint directory, not a model tag.
 Both output paths must be fresh. Omit `--mtp` in both commands for target-only
 export. Do not pass `--chunks` with `--native`.
 
+For DFlash2, use `--native --dflash2` instead of `--native --mtp` in both
+commands below. Set `MODEL_DIR` to a **combined view of the exact existing Ollama
+`qwen3.8:27b-dflash2-nvfp4` target and draft**, not a publisher checkpoint or a
+different quantization. The view needs the combined Safetensors index,
+`draft/config.json`, and `combined-source.json` provenance from the exporter's
+`CombineView` helper in `internal/checkpoint`. Keep the recorded target view available;
+target operands, including the head, must link to its original shards. Detached
+copies are not accepted as source-backed export inputs. Materialize the exported
+package afterward, not this input view. `--dflash2` requires `--native` and cannot
+be combined with `--mtp`.
+
 ```sh
 MODEL_DIR=/absolute/path/to/checkpoint
 EXPORT_DIR="$WORK_DIR/export"
@@ -120,7 +133,10 @@ Use the installed binary on the server host, a fresh tag, an unused loopback por
 and the **same `OLLAMA_MODELS` for server and local create**. Remote create's file
 collector omits `.mlxfn`; it is not the documented route. Keep
 `OLLAMA_CREATE_REMOTE` unset. Graph import rejects quantization and separate
-`DRAFT` options; MTP is already inside the package. No experimental flag is needed.
+`DRAFT` options; MTP or DFlash2 is already inside the package. DFlash2 exposes one
+packaged target plus a `SelfDraft` implementing `BlockSelector`, with no native
+model-math fallback. It uses the existing controller and sampler: fixed depth 7,
+maximum block size 8 for this checkpoint. No experimental flag is needed.
 
 ```sh
 HOST=127.0.0.1:11439 # Check that this loopback port is unused.
@@ -164,6 +180,12 @@ request. A response alone does not prove MTP proposals or adaptive-policy
 parity. Preserve original protocol assets exactly; directory import does not
 inherit an existing tag's custom parameters. Once imported successfully, serving
 uses store blobs rather than the export directory.
+
+The November 23, 2026 DFlash2 CLI/API gate passed generation and prefix reuse with
+GPU, serialized-loader and draft-proposal evidence, followed by unload and owned
+process/listener cleanup. A dedicated HTTP sink-error test is outside this bounded
+acceptance scope; the shared handler is unchanged. See the separate
+[DFlash2 test gates](serialized-graph-tests.md#dflash2-full-pair-and-controller-gates).
 
 ## Further detail
 

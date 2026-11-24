@@ -49,7 +49,7 @@ func rejectLegacyCacheJSON(data []byte, version int) error {
 }
 
 func (d Descriptor) validateCaches(states map[string]State) error {
-	if d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion && d.Version != NativeVersion {
+	if d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion && !d.nativePrograms() {
 		if d.Caches != nil {
 			return fmt.Errorf("cache bindings require version 3")
 		}
@@ -124,7 +124,7 @@ func (d Descriptor) validateCaches(states map[string]State) error {
 		}
 	}
 	for _, s := range d.States {
-		if (d.Version == ModelContextVersion || d.Version == MTPVersion) && s.Cursor != "" {
+		if (d.Version == ModelContextVersion || d.Version == MTPVersion || d.Version == BlockDraftVersion) && s.Cursor != "" {
 			return fmt.Errorf("version %d forbids cursor references: %s", d.Version, s.Name)
 		}
 		if components[s.Name] == "" && cursors[s.Name] == "" {

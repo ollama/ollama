@@ -23,8 +23,8 @@ type graphOwner struct {
 }
 
 func NewGraphBindings(d contract.Descriptor) (*GraphBindings, error) {
-	if d.Version != contract.CacheVersion && d.Version != contract.ModelContextVersion && d.Version != contract.MTPVersion && d.Version != contract.NativeVersion {
-		return nil, fmt.Errorf("cache bindings require version 3, 4, 5 or 6")
+	if d.Version != contract.CacheVersion && d.Version != contract.ModelContextVersion && d.Version != contract.MTPVersion && d.Version != contract.NativeVersion && d.Version != contract.BlockDraftVersion {
+		return nil, fmt.Errorf("cache bindings require version 3, 4, 5, 6 or 7")
 	}
 	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
 		return nil, err
@@ -33,8 +33,8 @@ func NewGraphBindings(d contract.Descriptor) (*GraphBindings, error) {
 }
 
 func NewGraphDraftBindings(d contract.Descriptor) (*GraphBindings, error) {
-	if (d.Version != contract.MTPVersion && d.Version != contract.NativeVersion) || d.Draft == nil {
-		return nil, fmt.Errorf("draft cache bindings require a version 5 or 6 draft")
+	if (d.Version != contract.MTPVersion && d.Version != contract.NativeVersion && d.Version != contract.BlockDraftVersion) || d.Draft == nil {
+		return nil, fmt.Errorf("draft cache bindings require a version 5, 6 or 7 draft")
 	}
 	if err := d.Validate(d.NativeLibrarySHA256); err != nil {
 		return nil, err
@@ -83,6 +83,37 @@ func (g *GraphBindings) NewCaches() []Cache {
 		}
 	}
 	return caches
+}
+
+// PreflightNative checks owner metadata before any archived program can write.
+// It never prepares or republishes legacy array state.
+func (g *GraphBindings) PreflightNative(caches []Cache, offset int) error {
+	if g == nil || offset < 0 || offset > g.capacity || len(caches) != len(g.owners) {
+		return fmt.Errorf("native cache count/offset mismatch")
+	}
+	seen := make(map[*pendingSnapshots]bool, len(caches))
+	for i, owner := range g.owners {
+		position, snapshots, err := owner.snapshots(caches[i])
+		if err != nil {
+			return err
+		}
+		if position != offset || seen[snapshots] {
+			return fmt.Errorf("cache %q: native owner offset/identity mismatch", owner.declaration.Name)
+		}
+		seen[snapshots] = true
+		switch c := caches[i].(type) {
+		case *RotatingKVCache:
+			if c.ordered {
+				return fmt.Errorf("cache %q: ordered window is not a native graph owner", owner.declaration.Name)
+			}
+		case *RecurrentCache:
+			conv, delta := g.states[owner.first].Shape, g.states[owner.second].Shape
+			if len(conv) != 3 || len(delta) != 4 || c.convTail != conv[1] || c.convDim != conv[2] || c.numVHeads != delta[1] || c.headVDim != delta[2] || c.headKDim != delta[3] {
+				return fmt.Errorf("cache %q: incompatible recurrent geometry", owner.declaration.Name)
+			}
+		}
+	}
+	return nil
 }
 
 // NeedsVerification reports whether the batch crosses a recurrent snapshot boundary.

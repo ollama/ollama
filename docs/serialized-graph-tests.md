@@ -78,6 +78,65 @@ Require all five subtests: `PrefillPrefixReuse`, `CancelledPrefillRetry`,
 `CompleteAndPartialAcceptance`, `DeclaredEOSAndBudget` and `SchedulerLifecycle`.
 Numerical comparison belongs to the separate full-checkpoint test.
 
+## DFlash2 full-pair and controller gates
+
+These opt-in gates use the exact existing `qwen3.8:27b-dflash2-nvfp4` native pair
+and its ordinary `--native --dflash2` V7 export/import. They are not the V6 MTP
+gates above. Preserve the original native manifest, configs, tensor bytes and
+quantization; the serialized model must have no external `DRAFT`.
+
+Both gates take an existing absolute JSON fixture path with exactly four fields:
+
+```json
+{
+  "native_store": "/absolute/path/to/native-store",
+  "native_model": "qwen3.8:27b-dflash2-nvfp4",
+  "graph_store": "/absolute/path/to/graph-store",
+  "graph_model": "graph-dflash2:local"
+}
+```
+
+Replace the example paths and graph tag with existing inputs. Stores may coincide;
+the tests neither import nor publish models. Unset opt-in variables skip the gate;
+empty/relative paths, invalid fixtures and enabled native-initialization skips fail.
+Run the numerical gate first, then the controller gate, on the approved GPU host:
+
+```sh
+: "${OLLAMA_GRAPH_DFLASH_CHECKPOINT:?absolute fixture JSON path required}"
+: "${OLLAMA_LLM_LIBRARY:?GPU backend required}"
+export OLLAMA_GRAPH_DFLASH_CHECKPOINT OLLAMA_LLM_LIBRARY
+go test -count=1 -timeout=10m -v ./mlxrunner \
+  -run '^TestGraphDFlashCheckpoint$' &&
+OLLAMA_GRAPH_DFLASH_CONTROLLER="$OLLAMA_GRAPH_DFLASH_CHECKPOINT" \
+  go test -count=1 -timeout=10m -v ./mlxrunner \
+  -run '^TestGraphDFlashController$'
+```
+
+The November 23, 2026 full-pair run passed 2187 complete-array comparisons:
+5 target calls, 16 draft calls and 2 selector pairs. It checked actual target taps
+and a separate 2048-row draft-window fixture with wrap, restore and divergent
+continuation. The controller run passed real prefill/prefix reuse, EOS, budget,
+scheduler, cancellation and cleanup checks with fixed depth 7 / maximum block 8.
+Its injected failure calls the scheduler finalizer, **not the HTTP writer**.
+The separate CLI/API gate also passed generation, prefix reuse, GPU/serialized
+loading, actual draft proposals and unload/cleanup. The dedicated HTTP sink-error
+test was dropped from this acceptance scope; no handler extraction was made.
+These runs do not establish HTTP sink-error propagation, full-context breadth, performance,
+Windows/CUDA or multimodal acceptance.
+
+The author-side attention-mask regression is a separate GPU test, run from
+`ollama-models` with the matching wrapper selected:
+
+```sh
+: "${MLXGRAPH_LIBRARY_PATH:?matching native wrapper required}"
+export MLXGRAPH_LIBRARY_PATH
+go test -count=1 -timeout=10m -v ./internal/models/dflash \
+  -run '^TestNativeAttentionMaskHistory$'
+```
+
+Require all 24 logged cases, including changed history extents and return to a
+previous extent. This regression does not replace either gate above.
+
 ## Exporter smoke tests
 
 From the matching `ollama-models` checkout on the GPU host:
@@ -94,6 +153,12 @@ Require both tests and their isolated cases to execute without skips. These
 synthetic tests check export, admission and import, not full-checkpoint parity.
 
 ## Component diagnostics
+
+The DFlash2 native reference generators live in the matching `ollama-models`
+checkout under `tools/native-oracle`, outside this repository's regular tests.
+Follow that directory's README to compile them through a Go overlay. Their saved
+catalogs feed the exporter's numerical comparisons; the full-pair and controller
+gates above remain ordinary opt-in consumer tests.
 
 Use anchored test selectors and the matching external fixtures:
 

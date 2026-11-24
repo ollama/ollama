@@ -35,11 +35,16 @@ type Model struct {
 	nativeTarget  *nativeRegion
 	nativeDraft   *nativeRegion
 	nativeHead    *boundProgram
+	nativeBlock   *blockDraft
 	parameters    map[string]*mlx.Array
 	prepared      map[string]*mlx.Array
 	preparation   *mlx.Scope
 	loaded        bool
 	tok           *tokenizer.Tokenizer
+}
+
+func usesNativePrograms(version int) bool {
+	return version == contract.NativeVersion || version == contract.BlockDraftVersion
 }
 
 func New(root *model.Root) (_ model.Model, err error) {
@@ -58,15 +63,18 @@ func New(root *model.Root) (_ model.Model, err error) {
 	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
-	if header.Version > contract.NativeVersion {
+	if header.Version > contract.BlockDraftVersion {
 		return nil, fmt.Errorf("unsupported graph version %d", header.Version)
 	}
 	d, err := contract.Read(bytes.NewReader(data), header.NativeLibrarySHA256)
 	if err != nil {
 		return nil, fmt.Errorf("graph descriptor: %w", err)
 	}
+	if d.Draft != nil && root.Draft != nil {
+		return nil, fmt.Errorf("serialized package draft conflicts with external draft metadata")
+	}
 	var bindings *cache.GraphBindings
-	if d.Version == contract.CacheVersion || d.Version == contract.ModelContextVersion || d.Version == contract.MTPVersion || d.Version == contract.NativeVersion {
+	if d.Version == contract.CacheVersion || d.Version == contract.ModelContextVersion || d.Version == contract.MTPVersion || usesNativePrograms(d.Version) {
 		bindings, err = cache.NewGraphBindings(d)
 		if err != nil {
 			return nil, fmt.Errorf("graph cache bindings: %w", err)
@@ -98,6 +106,11 @@ func New(root *model.Root) (_ model.Model, err error) {
 		assets[asset.File], err = readMember(l, 128<<20)
 		if err != nil {
 			return nil, err
+		}
+	}
+	if d.Draft != nil && d.Draft.Block != nil {
+		if err := validateBlockAssets(d, assets); err != nil {
+			return nil, fmt.Errorf("graph block config binding: %w", err)
 		}
 	}
 	profiles := d.GraphFunctions()
@@ -139,7 +152,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 		return nil, fmt.Errorf("graph requires a different native library build")
 	}
 	m := &Model{descriptor: d, bindings: bindings, draftBindings: draftBindings, functions: make(map[string]*mlx.Function), parameters: make(map[string]*mlx.Array), tok: tok}
-	if d.Version == contract.NativeVersion {
+	if usesNativePrograms(d.Version) {
 		m.calls = make(map[string]arrayCall, len(profiles))
 	}
 	defer func() {
@@ -157,7 +170,7 @@ func New(root *model.Root) (_ model.Model, err error) {
 		if p.Shapeless {
 			policy = "shapeless"
 		}
-		if d.Version == contract.NativeVersion {
+		if usesNativePrograms(d.Version) {
 			policy = p.Compile
 		}
 		call := fn.CallCompiled
@@ -233,6 +246,14 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	if m.loaded || m.functions == nil {
 		return fmt.Errorf("graph weights already loaded or model closed")
 	}
+	defer func() {
+		if !m.loaded {
+			m.nativeTarget, m.nativeDraft, m.nativeHead, m.nativeBlock = nil, nil, nil, nil
+			m.preparation.Close()
+			m.preparation = nil
+			m.prepared, m.parameters, m.Weights = nil, nil, nil
+		}
+	}()
 	parameters := make(map[string]*mlx.Array, len(m.descriptor.Weights))
 	weights := make([]*mlx.Array, 0, len(m.descriptor.Weights))
 	for _, w := range m.descriptor.Weights {
@@ -250,9 +271,14 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 			args[i] = parameters[port.Name]
 		}
 		var callErr error
-		call := m.functions[p.File].CallCompiled
-		if m.descriptor.Version == contract.NativeVersion {
+		var call arrayCall
+		if usesNativePrograms(m.descriptor.Version) {
 			call = m.calls[p.File]
+		} else if fn := m.functions[p.File]; fn != nil {
+			call = fn.CallCompiled
+		}
+		if call == nil {
+			return fmt.Errorf("missing graph preparation function %q", p.File)
 		}
 		prepared := mlx.ScopedArrays(func() []*mlx.Array {
 			out, err := call(args...)
@@ -277,22 +303,16 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		}
 		holder := mlx.NewScope()
 		holder.Attach(prepared...)
-		defer func() {
-			if !m.loaded {
-				holder.Close()
-			}
-		}()
+		m.preparation = holder
 		mlx.Eval(prepared...)
 		m.prepared = make(map[string]*mlx.Array, len(prepared))
 		for i, expected := range p.Outputs {
 			m.prepared[expected.Name] = prepared[i]
 		}
-		m.preparation = holder
 		slog.Info("Prepared serialized graph weights", "tensors", len(prepared), "duration", time.Since(start))
 	}
-	if m.descriptor.Version == contract.NativeVersion {
+	if usesNativePrograms(m.descriptor.Version) {
 		if err := m.bindNative(parameters); err != nil {
-			m.prepared, m.preparation = nil, nil
 			return err
 		}
 	}
@@ -323,7 +343,7 @@ func (m *Model) targetCaches(caches []cache.Cache) []cache.Cache {
 }
 
 func (m *Model) PrefillChunkSize(position, limit int, caches []cache.Cache) int {
-	if m.descriptor.Version == contract.NativeVersion {
+	if usesNativePrograms(m.descriptor.Version) {
 		return min(limit, m.descriptor.ContextLength-position)
 	}
 	caches = m.targetCaches(caches)
@@ -359,7 +379,7 @@ func (m *Model) Forward(b *batch.Batch, layers []cache.Layer) (*mlx.Array, *mlx.
 }
 
 func (m *Model) forward(b *batch.Batch, caches []cache.Cache, draft bool) (*mlx.Array, *mlx.Array) {
-	if m.descriptor.Version == contract.NativeVersion {
+	if usesNativePrograms(m.descriptor.Version) {
 		return m.forwardNative(b, caches, draft)
 	}
 	if len(b.SeqOffsets) != 1 || b.InputIDs == nil || b.InputIDs.NumDims() != 2 || b.InputIDs.Dim(0) != 1 || b.InputIDs.DType() != mlx.DTypeInt32 || b.Layout != nil || len(b.Media) != 0 {
@@ -535,7 +555,7 @@ func (m *Model) forward(b *batch.Batch, caches []cache.Cache, draft bool) (*mlx.
 }
 
 func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
-	if m.descriptor.Version == contract.NativeVersion {
+	if usesNativePrograms(m.descriptor.Version) {
 		return m.unembedNative(hidden)
 	}
 	if hidden == nil || hidden.NumDims() == 0 || hidden.Dims()[hidden.NumDims()-1] != m.descriptor.HiddenSize {
@@ -578,6 +598,12 @@ func (m *Model) SelfDraft() model.DraftModel {
 	if !m.loaded || m.draftBindings == nil || m.functions == nil {
 		return nil
 	}
+	if d := m.descriptor.Draft; d != nil && d.Block != nil {
+		if m.nativeBlock == nil {
+			return nil
+		}
+		return m.nativeBlock
+	}
 	return (*inlineDraft)(m)
 }
 
@@ -600,6 +626,11 @@ func (m *Model) Close() {
 	m.functions = nil
 	m.calls = nil
 	m.nativeTarget, m.nativeDraft, m.nativeHead = nil, nil, nil
+	if m.nativeBlock != nil {
+		m.nativeBlock.forward, m.nativeBlock.head = nil, nil
+		m.nativeBlock.before, m.nativeBlock.after = nil, nil
+		m.nativeBlock = nil
+	}
 	m.preparation.Close()
 	m.preparation = nil
 	m.prepared, m.parameters, m.Weights = nil, nil, nil

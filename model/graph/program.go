@@ -21,6 +21,7 @@ type Step struct {
 	Effect    *Effect    `json:"effect,omitempty"`
 	Recurrent *Recurrent `json:"recurrent,omitempty"`
 	Range     *Range     `json:"range,omitempty"`
+	Attention *Attention `json:"attention,omitempty"`
 }
 
 // Range produces U32[dimension, width] indices from an input's current shape.
@@ -88,7 +89,7 @@ func (d Descriptor) graphFunctions() []Function {
 	var result []Function
 	if p := d.Preparation; p != nil {
 		f := Function{File: p.File, SHA256: p.SHA256, InputCount: len(p.Inputs), OutputCount: len(p.Outputs)}
-		if d.Version == NativeVersion {
+		if d.nativePrograms() {
 			f.Compile = "raw"
 		}
 		result = append(result, f)
@@ -105,6 +106,14 @@ func (d Descriptor) profiles() []Profile {
 	profiles = append(profiles, d.Head)
 	if d.Draft != nil {
 		profiles = append(profiles, d.Draft.Forward...)
+		if b := d.Draft.Block; b != nil {
+			profiles = append(profiles, b.Head)
+			for _, p := range b.Forward {
+				profiles = append(profiles, p.profile())
+			}
+			profiles = append(profiles, b.BeforeChoose...)
+			profiles = append(profiles, b.AfterChoose...)
+		}
 	}
 	return profiles
 }
@@ -124,6 +133,11 @@ func (p Profile) functions() []Function {
 	}
 	for _, step := range p.Program.Steps {
 		leaf(step.Call, step.Scan)
+		if step.Attention != nil {
+			for _, c := range step.Attention.Cases {
+				result = append(result, c.Call)
+			}
+		}
 		if step.Recurrent != nil {
 			result = append(result, step.Recurrent.functions()...)
 		}
@@ -224,6 +238,15 @@ func (p Profile) validateProgram(context int) error {
 		if s.Select != nil {
 			operations += len(s.Select.Cases)
 		}
+		if s.Attention != nil {
+			operations += len(s.Attention.Cases)
+			for _, c := range s.Attention.Cases {
+				refs += c.Call.InputCount + c.Call.OutputCount
+			}
+			if refs > maxProgramRefs {
+				return fmt.Errorf("program reference count limit")
+			}
+		}
 		if r := s.Recurrent; r != nil {
 			operations += len(r.Short) + len(r.Capture) + len(r.Long) + 2
 		}
@@ -278,6 +301,12 @@ func (f Function) validate(inputs int) error {
 }
 
 func (p Profile) validateStep(s Step, context int) (int, error) {
+	if s.Attention != nil {
+		if s.Call != nil || s.Select != nil || s.Scan != nil || s.Effect != nil || s.Recurrent != nil || s.Range != nil {
+			return 0, fmt.Errorf("step requires exactly one operation")
+		}
+		return 1, s.Attention.validate(len(s.Inputs), context)
+	}
 	if s.Range != nil {
 		if s.Call != nil || s.Select != nil || s.Scan != nil || s.Effect != nil || s.Recurrent != nil {
 			return 0, fmt.Errorf("step requires exactly one operation")

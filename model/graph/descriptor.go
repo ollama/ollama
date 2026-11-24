@@ -19,6 +19,7 @@ const (
 	ModelContextVersion = 4
 	MTPVersion          = 5
 	NativeVersion       = 6
+	BlockDraftVersion   = 7
 	ArchiveLayout       = "mlxfn-64le-query-replay-v1"
 	MaxDescriptorBytes  = 8 << 20
 )
@@ -120,6 +121,9 @@ func Read(r io.Reader, nativeLibrarySHA256 string) (Descriptor, error) {
 	if err := strictJSON(data, &d); err != nil {
 		return d, err
 	}
+	if err := rejectLegacyBlockJSON(data, d.Version); err != nil {
+		return d, err
+	}
 	if err := rejectLegacyNativeJSON(data, d.Version); err != nil {
 		return d, err
 	}
@@ -174,20 +178,39 @@ func tensorSize(shape []int, dtype string) (int64, error) {
 }
 
 func (d Descriptor) weightSize(shape []int, dtype string) (int64, error) {
-	if (d.Version == CacheVersion || d.Version == ModelContextVersion || d.Version == MTPVersion || d.Version == NativeVersion) && shape != nil && len(shape) == 0 && dtype == "F32" {
+	if (d.Version == CacheVersion || d.Version == ModelContextVersion || d.Version == MTPVersion || d.nativePrograms()) && shape != nil && len(shape) == 0 && dtype == "F32" {
 		return 4, nil
 	}
 	return tensorSize(shape, dtype)
 }
 
+func (d Descriptor) nativePrograms() bool {
+	return d.Version == NativeVersion || d.Version == BlockDraftVersion
+}
+
 func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
-	if d.Version != Version && d.Version != LegacyVersion && d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion && d.Version != NativeVersion {
+	if d.Version != Version && d.Version != LegacyVersion && d.Version != CacheVersion && d.Version != ModelContextVersion && d.Version != MTPVersion && !d.nativePrograms() {
 		return fmt.Errorf("unsupported graph version %d", d.Version)
 	}
-	if d.Version == NativeVersion {
+	if d.Version != BlockDraftVersion {
+		if d.Draft != nil && d.Draft.Block != nil {
+			return fmt.Errorf("block fields require version 7")
+		}
 		for _, p := range d.profiles() {
 			if p.Program == nil {
-				return fmt.Errorf("version 6 requires numerical programs")
+				continue
+			}
+			for _, s := range p.Program.Steps {
+				if s.Attention != nil {
+					return fmt.Errorf("archived attention requires version 7")
+				}
+			}
+		}
+	}
+	if d.nativePrograms() {
+		for _, p := range d.profiles() {
+			if p.Program == nil {
+				return fmt.Errorf("version %d requires numerical programs", d.Version)
 			}
 		}
 	} else {
@@ -208,7 +231,7 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 			}
 		}
 	}
-	if d.Version != NativeVersion {
+	if !d.nativePrograms() {
 		for _, f := range d.graphFunctions() {
 			if f.Compile != "" {
 				return fmt.Errorf("compilation policy requires version 6")
@@ -218,7 +241,7 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 	if d.Version == LegacyVersion && d.Preparation != nil {
 		return fmt.Errorf("graph version 1 does not support preparation")
 	}
-	if d.Version != MTPVersion && d.Version != NativeVersion {
+	if d.Version != MTPVersion && !d.nativePrograms() {
 		if d.Draft != nil || d.Verify != nil {
 			return fmt.Errorf("MTP fields require version 5")
 		}
@@ -252,7 +275,7 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 		if w.DType != "BF16" && w.DType != "F32" && w.DType != "U32" && w.DType != "U8" {
 			return fmt.Errorf("unsupported weight dtype %s", w.DType)
 		}
-		if old, ok := physical[w.Tensor]; ok && (d.Version == MTPVersion || d.Version == NativeVersion || old.DType != w.DType || !slices.Equal(old.Shape, w.Shape)) {
+		if old, ok := physical[w.Tensor]; ok && (d.Version == MTPVersion || d.nativePrograms() || old.DType != w.DType || !slices.Equal(old.Shape, w.Shape)) {
 			return fmt.Errorf("conflicting physical weight %s", w.Tensor)
 		}
 		weights[w.Name], physical[w.Tensor] = w, w
@@ -262,7 +285,7 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 		for i, w := range d.Weights {
 			inputs[i] = Port{Role: "weight", Name: w.Name}
 		}
-		if d.Version == MTPVersion || d.Version == NativeVersion {
+		if d.Version == MTPVersion || d.nativePrograms() {
 			allowed := map[Port]bool{}
 			for _, port := range inputs {
 				allowed[port] = true
@@ -315,7 +338,12 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 			return fmt.Errorf("missing asset %s", name)
 		}
 	}
-	if d.Version == MTPVersion || d.Version == NativeVersion {
+	if d.Draft != nil && d.Draft.Block != nil {
+		if err := d.Draft.Block.validateGeometry(d.ContextLength); err != nil {
+			return err
+		}
+	}
+	if d.Version == MTPVersion || d.nativePrograms() {
 		for _, p := range d.profiles() {
 			if err := p.validateProgram(d.ContextLength); err != nil {
 				return err
@@ -324,10 +352,10 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 	}
 	definitions := map[string]Function{}
 	for _, f := range d.graphFunctions() {
-		if d.Version == NativeVersion && f.Compile != "raw" && f.Compile != "fixed" && f.Compile != "shapeless" {
+		if d.nativePrograms() && f.Compile != "raw" && f.Compile != "fixed" && f.Compile != "shapeless" {
 			return fmt.Errorf("invalid compilation policy %q for %s", f.Compile, f.File)
 		}
-		if old, ok := definitions[f.File]; ok && (d.Version == MTPVersion || d.Version == NativeVersion) {
+		if old, ok := definitions[f.File]; ok && (d.Version == MTPVersion || d.nativePrograms()) {
 			if old != f {
 				return fmt.Errorf("conflicting graph function %s", f.File)
 			}
@@ -341,7 +369,7 @@ func (d Descriptor) Validate(nativeLibrarySHA256 string) error {
 			return fmt.Errorf("invalid graph member suffix")
 		}
 	}
-	if d.Version == MTPVersion || d.Version == NativeVersion {
+	if d.Version == MTPVersion || d.nativePrograms() {
 		return d.validateMTP(weights, states)
 	}
 	for _, p := range d.Forward {
@@ -441,7 +469,7 @@ func (d Descriptor) validateCoverage() error {
 // SelectForward uses the post-update active extent, never backing capacity.
 // Call on a validated descriptor; query lengths remain exact.
 func (d Descriptor) SelectForward(queryLength, position int) (Profile, error) {
-	if d.Version == CacheVersion || d.Version == ModelContextVersion || d.Version == MTPVersion || d.Version == NativeVersion {
+	if d.Version == CacheVersion || d.Version == ModelContextVersion || d.Version == MTPVersion || d.nativePrograms() {
 		return Profile{}, fmt.Errorf("version %d requires planned history extents", d.Version)
 	}
 	if queryLength < 1 || position < 0 || queryLength > d.ContextLength || position > d.ContextLength-queryLength {
