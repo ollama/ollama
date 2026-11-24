@@ -152,10 +152,35 @@ func TestRelativeAttentionMatchesSerialAfterCacheRestore(t *testing.T) {
 					logicalValues := func(x *mlx.Array) []float32 {
 						return mlx.Contiguous(x.AsType(mlx.DTypeFloat32), false).Floats()
 					}
-					got := logicalValues(decode(blockCache, 0, block))
-					if !slices.Equal(got, logicalValues(mlx.Concatenate(want, 2))) {
-						t.Error("block attention differs from serial decode")
+					// Each query must score as serial decode scores it, so which
+					// drafts are accepted cannot depend on the block width. Metal's
+					// split kernels match serial decode bit for bit; the CUDA tile
+					// rounds the unnormalized probabilities to BF16, which its flash
+					// kernel takes, so it agrees within that rounding.
+					tolerance := 0.0
+					if mlx.CUDAIsAvailable() && !mlx.MetalIsAvailable() {
+						tolerance = 5e-3
 					}
+					same := func(name string, got, want []float32) {
+						if tolerance == 0 {
+							if !slices.Equal(got, want) {
+								t.Errorf("%s differs from serial decode", name)
+							}
+							return
+						}
+						worst := 0.0
+						for i := range want {
+							if d := math.Abs(float64(got[i] - want[i])); !(d <= worst) {
+								worst = d
+							}
+						}
+						t.Logf("%s: max abs difference %.3g", name, worst)
+						if !(worst <= tolerance) {
+							t.Errorf("%s differs from serial decode by %.3g", name, worst)
+						}
+					}
+					got := logicalValues(decode(blockCache, 0, block))
+					same("block attention", got, logicalValues(mlx.Concatenate(want, 2)))
 					snapshots := blockCache.TakeSnapshots()
 					if len(snapshots) != 1 || snapshots[0] == nil {
 						t.Fatal("speculative block did not capture its rollback boundary")
@@ -165,9 +190,7 @@ func TestRelativeAttentionMatchesSerialAfterCacheRestore(t *testing.T) {
 						t.Fatal("cache could not restore the accepted prefix")
 					}
 					got = logicalValues(decode(blockCache, accepted, block))
-					if !slices.Equal(got, logicalValues(mlx.Concatenate(want[accepted:], 2))) {
-						t.Error("attention after rollback differs from serial decode")
-					}
+					same("attention after rollback", got, logicalValues(mlx.Concatenate(want[accepted:], 2)))
 				})
 			})
 		})
@@ -547,6 +570,168 @@ func TestAttendFallsBackFromFusedInputs(t *testing.T) {
 					want := a.attend(qp, kp, vp, mlx.DTypeBFloat16, b, fused[0], fused[1], fused[2])
 					got := a.attend(wide(qp), wide(kp), wide(vp), mlx.DTypeBFloat16, b, fallback[0], fallback[1], fallback[2])
 					requireDrift(t, fmt.Sprintf("window %d, %d tokens at %d", window, step[1], step[0]), got, want, 2e-2)
+				}
+			}
+		})
+	})
+}
+
+func TestRelativeCachedAttentionMask(t *testing.T) {
+	for _, tc := range []struct{ keys, window, queries, offset int }{
+		{3, 0, 3, 0},
+		{8, 1024, 8, 0},
+		{17, 0, 3, 14},
+		{17, 0, 8, 9},
+		{17, 1024, 3, 14},
+		{17, 1024, 8, 9},
+		{1031, 0, 3, 1028},
+		{1031, 0, 8, 1023},
+		{1031, 1024, 3, 1028},
+		{1031, 1024, 8, 1023},
+		{17, 0, 3, 0},
+		{1031, 1024, 8, 0},
+	} {
+		keys, window, queries := tc.keys, tc.window, tc.queries
+		for _, live := range []int{0, queries - 1, queries} {
+			t.Run(fmt.Sprintf("keys%d/window%d/queries%d/offset%d/live%d", keys, window, queries, tc.offset, live), func(t *testing.T) {
+				mlxtest.Run(t, func(t *mlxtest.T) {
+					if !mlx.CUDAIsAvailable() {
+						t.Skip("requires CUDA")
+					}
+					mlx.Scoped(func() {
+						rng := rand.New(rand.NewPCG(123, 456))
+						q := draftTestValues(rng, 1, 1, 24, queries, 128).AsType(mlx.DTypeFloat32)
+						k, v := draftTestValues(rng, 1, 1, 8, keys, 128), draftTestValues(rng, 1, 1, 8, keys, 128)
+						table, sink := draftTestValues(rng, 1, 1, 24, queries, 1024), draftTestValues(rng, 1, 1, 24, queries, 1)
+						b := &batch.Batch{
+							InputIDs:   mlx.Zeros(mlx.DTypeInt32, 1, queries),
+							SeqOffsets: []int32{int32(tc.offset)}, SeqQueryLens: []int32{int32(live)},
+						}
+						got := relativeCachedSDPA(b, q, table, sink, nn.NewKVHistory(k, v, nil), window, 0, 0.08838835)
+						k, v = k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32)
+						want := make([]*mlx.Array, queries)
+						for i := range queries {
+							end, start := keys-queries+i+1, 0
+							if window > 0 {
+								start = max(0, end-window)
+							}
+							selectQuery := func(x *mlx.Array) *mlx.Array {
+								return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(i, i+1), mlx.Slice())
+							}
+							selectKeys := func(x *mlx.Array) *mlx.Array {
+								return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
+							}
+							row := &batch.Batch{
+								InputIDs:   mlx.Zeros(mlx.DTypeInt32, 1, 1),
+								SeqOffsets: []int32{int32(tc.offset + i)}, SeqQueryLens: []int32{int32(min(max(live-i, 0), 1))},
+							}
+							want[i] = relativeWindowSDPA(row, selectQuery(q), selectQuery(table), selectQuery(sink),
+								end-start, 0, 0.08838835, nn.WithKV(selectKeys(k), selectKeys(v), nil))
+						}
+						expected := mlx.Concatenate(want, 2)
+						if expected.Size() != 24*queries*128 {
+							t.Fatalf("reference has %d values, want %d", expected.Size(), 24*queries*128)
+						}
+						for _, v := range mlx.Contiguous(expected, false).Floats() {
+							if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+								t.Fatal("masked FP32 reference contains a nonfinite value")
+							}
+						}
+						requireIdentical(t, "cached attention", got, expected)
+					})
+				})
+			})
+		}
+	}
+}
+
+// The CUDA verification block runs one tiled bias and one flash attention call
+// over the cached history in place of the FP32 graph's mask, softmax and two
+// GEMVs per query. It covers a local window and a global history, from the
+// first block after the prompt to blocks past the window, and must stay within
+// BF16 rounding of the graph the FP32 route still builds.
+func TestFusedBlockAttentionMatchesGraph(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.CUDAIsAvailable() || mlx.MetalIsAvailable() {
+			t.Skip("requires CUDA")
+		}
+		const queries, width, distances = 8, 128, 1024
+		scale := float32(1 / math.Sqrt(width))
+		for _, window := range []int{1024, 0} {
+			for _, prefix := range []int{0, 41, 1100, 2048} {
+				mlx.Scoped(func() {
+					rng := rand.New(rand.NewPCG(uint64(prefix)+7, 23))
+					q := draftTestValues(rng, 0.3, 1, gateTestHeads, queries, width)
+					table := draftTestValues(rng, 1, 1, gateTestHeads, queries, distances)
+					sink := draftTestValues(rng, 1, 1, gateTestHeads, queries, 1)
+					var store cache.Cache = cache.NewKVCache()
+					if window > 0 {
+						store = cache.NewOrderedWindowKVCache(window)
+					}
+					defer store.Free()
+					attention := store.(cache.Attention)
+					kv := func(n int) *mlx.Array { return draftTestValues(rng, 1, 1, gateTestKVHeads, n, width) }
+					if prefix > 0 {
+						first := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, prefix), SeqOffsets: []int32{0}, SeqQueryLens: []int32{int32(prefix)}}
+						attention.Update(first, kv(prefix), kv(prefix))
+					}
+					b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, queries), SeqOffsets: []int32{int32(prefix)}, SeqQueryLens: []int32{queries}}
+					history := attention.Update(b, kv(queries), kv(queries))
+					name := fmt.Sprintf("window %d, prefix %d", window, prefix)
+					got := fusedBlockSDPA(b, q, table, sink, history, window, scale)
+					if got == nil {
+						t.Fatalf("%s: fused block declined", name)
+					}
+					want := relativeCachedSDPA(b, q.AsType(mlx.DTypeFloat32), table, sink, history, window, 0, scale)
+					requireDrift(t, name, got, want, 1e-2)
+				})
+			}
+		}
+	})
+}
+
+// Every shape another route owns keeps that route: a single query, a padded
+// block, an FP32 query, per-request histories and a history that does not end
+// at the block.
+func TestFusedBlockAttentionDeclines(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.CUDAIsAvailable() || mlx.MetalIsAvailable() {
+			t.Skip("requires CUDA")
+		}
+		const prefix, queries, width = 1100, 8, 128
+		rng := rand.New(rand.NewPCG(11, 13))
+		mlx.Scoped(func() {
+			q := draftTestValues(rng, 0.3, 1, gateTestHeads, queries, width)
+			table := draftTestValues(rng, 1, 1, gateTestHeads, queries, 1024)
+			sink := draftTestValues(rng, 1, 1, gateTestHeads, queries, 1)
+			store := cache.NewOrderedWindowKVCache(1024)
+			defer store.Free()
+			kv := func(n int) *mlx.Array { return draftTestValues(rng, 1, 1, gateTestKVHeads, n, width) }
+			first := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, prefix), SeqOffsets: []int32{0}, SeqQueryLens: []int32{prefix}}
+			store.Update(first, kv(prefix), kv(prefix))
+			b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, queries), SeqOffsets: []int32{prefix}, SeqQueryLens: []int32{queries}}
+			history := store.Update(b, kv(queries), kv(queries))
+			scale := float32(1 / math.Sqrt(width))
+			if out := fusedBlockSDPA(b, q, table, sink, history, 1024, scale); out == nil {
+				t.Fatal("the verification block declined")
+			}
+			firstOnly := func(x *mlx.Array) *mlx.Array { return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, 1), mlx.Slice()) }
+			padded := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, queries), SeqOffsets: []int32{prefix}, SeqQueryLens: []int32{queries - 1}}
+			early := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, queries), SeqOffsets: []int32{0}, SeqQueryLens: []int32{queries}}
+			for _, tc := range []struct {
+				name           string
+				batch          *batch.Batch
+				q, table, sink *mlx.Array
+				history        *nn.KVHistory
+			}{
+				{"single query", b, firstOnly(q), firstOnly(table), firstOnly(sink), history},
+				{"padded block", padded, q, table, sink, history},
+				{"FP32 query", b, q.AsType(mlx.DTypeFloat32), table, sink, history},
+				{"per-request histories", b, q, table, sink, nn.NewRowKVHistory([]*nn.KVHistory{history})},
+				{"block not at the end", early, q, table, sink, history},
+			} {
+				if out := fusedBlockSDPA(tc.batch, tc.q, tc.table, tc.sink, tc.history, 1024, scale); out != nil {
+					t.Fatalf("%s: fused block ran", tc.name)
 				}
 			}
 		})
