@@ -403,17 +403,18 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					runnerToExpire.expireTimer = nil
 				}
 				runnerToExpire.sessionDuration = 0
+				waitUnload := runnerToExpire.unloadDoneChLocked()
 				if runnerToExpire.refCount <= 0 {
 					s.expiredCh <- runnerToExpire
 				}
 				runnerToExpire.refMu.Unlock()
-				// Wait for the unload to happen
+				// Wait for the specific runner's unload to complete
 				slog.Debug("waiting for pending requests to complete and unload to occur", "runner", runnerToExpire)
 				select {
 				case <-ctx.Done():
 					slog.Debug("shutting down scheduler pending loop")
 					return
-				case <-s.unloadedCh:
+				case <-waitUnload:
 					slog.Debug("unload completed", "runner", runnerToExpire)
 					continue
 				}
@@ -497,6 +498,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				// that requires this one to be evicted, or the settings change
 				// and require a reload
 				s.loadedMu.Unlock()
+				runner.markUnloadedLocked()
 				runner.refMu.Unlock()
 				slog.Debug("duplicate expired event, ignoring", "runner", runner)
 			} else if runner.pid != runnerToUnload.pid {
@@ -509,6 +511,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				slog.Debug("orphaned runner shutting down", "orphan", runner, "loaded", runnerToUnload)
 				s.loadedMu.Unlock()
 				runner.unload()
+				runner.markUnloadedLocked()
 				runner.refMu.Unlock()
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
@@ -528,10 +531,14 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				s.loadedMu.Unlock()
 				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 				<-finished
+				runner.markUnloadedLocked()
 				runner.refMu.Unlock()
 				slog.Debug("sending an unloaded event", "runner", runner)
 				s.pruneCache()
-				s.unloadedCh <- struct{}{}
+				select {
+				case s.unloadedCh <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -795,6 +802,7 @@ iGPUScan:
 		slog.Warn("model was still loaded", "old_runner", oldRunner, "new_runner", runner)
 		oldRunner.refMu.Lock()
 		oldRunner.unload()
+		oldRunner.markUnloadedLocked()
 		oldRunner.refMu.Unlock()
 	}
 	s.loadedMu.Lock()
@@ -1421,6 +1429,8 @@ type runnerRef struct {
 	sessionDuration time.Duration
 	expireTimer     *time.Timer
 	expiresAt       time.Time
+	unloadDone      chan struct{}
+	unloadClosed    bool
 
 	// model is atomic so lookups can read it without contending on refMu.
 	model        atomic.Pointer[Model]
@@ -1433,6 +1443,28 @@ type runnerRef struct {
 	contextShift bool
 	trainContext int
 	*api.Options
+}
+
+// The refMu must already be held when calling unloadDoneChLocked.
+func (runner *runnerRef) unloadDoneChLocked() <-chan struct{} {
+	if runner.unloadDone == nil {
+		runner.unloadDone = make(chan struct{})
+		if runner.unloadClosed {
+			close(runner.unloadDone)
+		}
+	}
+	return runner.unloadDone
+}
+
+// The refMu must already be held when calling markUnloadedLocked.
+func (runner *runnerRef) markUnloadedLocked() {
+	if runner.unloadClosed {
+		return
+	}
+	runner.unloadClosed = true
+	if runner.unloadDone != nil {
+		close(runner.unloadDone)
+	}
 }
 
 // The refMu must already be held when calling unload
@@ -1689,6 +1721,7 @@ func (s *Scheduler) evictAllAndWait(ctx context.Context, keepKey string) bool {
 		return true
 	}
 
+	waitChs := make([]<-chan struct{}, 0, len(runnersToExpire))
 	slog.Info("evicting all other loaded models for OOM retry", "count", len(runnersToExpire))
 	for _, runner := range runnersToExpire {
 		runner.refMu.Lock()
@@ -1697,20 +1730,20 @@ func (s *Scheduler) evictAllAndWait(ctx context.Context, keepKey string) bool {
 			runner.expireTimer = nil
 		}
 		runner.sessionDuration = 0
+		waitChs = append(waitChs, runner.unloadDoneChLocked())
 		if runner.refCount <= 0 {
 			s.expiredCh <- runner
 		}
 		runner.refMu.Unlock()
 	}
 
-	// Wait for every unload event. Each runner produces exactly one
-	// unloadedCh signal when its cleanup finishes.
-	for range runnersToExpire {
+	// Wait for every runner's explicit unload barrier to close.
+	for _, waitCh := range waitChs {
 		select {
 		case <-ctx.Done():
 			slog.Debug("shutting down scheduler during evict-all wait")
 			return false
-		case <-s.unloadedCh:
+		case <-waitCh:
 		}
 	}
 	return true
