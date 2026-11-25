@@ -35,6 +35,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/cache"
@@ -42,7 +43,16 @@ import (
 
 const prefillSnapshotInterval = 8192
 
-const maxPagedOutBytes int64 = 8 << 30 // 8 GiB eviction threshold for paged-out snapshot memory
+const maxPagedOutBytes int64 = 8 << 30 // 8 GiB default eviction threshold for paged-out snapshot memory
+
+// prefixCacheBudget returns the configured paged-out snapshot budget, or the
+// default when the variable is unset.
+func prefixCacheBudget() int64 {
+	if n := envconfig.PrefixCacheBytes(); n > 0 {
+		return int64(n)
+	}
+	return maxPagedOutBytes
+}
 
 type prefixCache struct {
 	root          *trieNode   // root of the prefix trie
@@ -866,7 +876,7 @@ func (c *prefixCache) liveBytes() int {
 func (c *prefixCache) enforceEvictionPolicy() {
 	limit := c.limitBytes
 	if limit == 0 {
-		limit = maxPagedOutBytes
+		limit = prefixCacheBudget()
 	}
 	if c.pagedOutBytes <= limit {
 		return
