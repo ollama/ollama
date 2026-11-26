@@ -73,6 +73,9 @@ type cacheSession struct {
 	items     []mediaItem
 	outputs   []int32
 	prefill   prefillPlan
+	// boundaries are message-prefix ends included in prefill. Snapshotted
+	// so the next turn can resume at the previous turn's end.
+	boundaries []int
 
 	caches    []cache.Cache
 	remaining []int32
@@ -101,19 +104,19 @@ func (c *prefixCache) ensureRoot() {
 // matching cache or creates new caches if none match. Peers belong to the same
 // runner and request kind, with identical cache layouts and draft lookahead.
 func (c *prefixCache) begin(inputs []int32, items []mediaItem, peers ...*prefixCache) *cacheSession {
-	return c.beginAt(inputs, items, max(0, len(inputs)-1), peers...)
+	return c.beginAt(inputs, items, max(0, len(inputs)-1), nil, peers...)
 }
 
 // Scoring retains backbone outputs, so an exact hit needs no decode seed.
 func (c *prefixCache) beginScore(inputs []int32, items []mediaItem, peers ...*prefixCache) *cacheSession {
-	return c.beginAt(inputs, items, len(inputs), peers...)
+	return c.beginAt(inputs, items, len(inputs), nil, peers...)
 }
 
-func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, peers ...*prefixCache) *cacheSession {
+func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, boundaries []int, peers ...*prefixCache) *cacheSession {
 	c.ensureRoot()
 
 	effInputs := effectiveKeyTokens(inputs, items)
-	plan := c.prefillPlan(len(inputs), items)
+	plan := c.prefillPlan(len(inputs), items, boundaries)
 	keys := plan.tag(c.key(effInputs))
 	matchPath, matched := findBestMatch(c.root, keys)
 	originalMatched := matched
@@ -169,13 +172,14 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 	remaining := inputs[prefix:]
 
 	session := &cacheSession{
-		cache:     c,
-		inputs:    inputs,
-		effInputs: effInputs,
-		items:     items,
-		prefill:   plan,
-		caches:    c.caches,
-		remaining: remaining,
+		cache:      c,
+		inputs:     inputs,
+		effInputs:  effInputs,
+		items:      items,
+		prefill:    plan,
+		boundaries: boundaries,
+		caches:     c.caches,
+		remaining:  remaining,
 	}
 
 	// Schedule a snapshot at the branch point during prefill so future
@@ -221,14 +225,14 @@ func effectiveKeyTokens(tokens []int32, items []mediaItem) []uint32 {
 	return eff
 }
 
-func (c *prefixCache) prefillPlan(length int, items []mediaItem) prefillPlan {
+func (c *prefixCache) prefillPlan(length int, items []mediaItem, boundaries []int) prefillPlan {
 	if !c.alignPrefill {
 		return nil
 	}
 	if c.draftLookahead != 0 {
 		panic("prefill alignment requires a draft without look-ahead")
 	}
-	return planPrefill(length, items)
+	return planPrefill(length, items, boundaries)
 }
 
 // tag encodes each prefill batch width in the first key of that batch. The

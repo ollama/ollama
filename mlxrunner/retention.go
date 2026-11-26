@@ -90,9 +90,10 @@ func (s *batchScheduler) matchingHistory(incoming queuedRequest, destination int
 	var tokens []int32
 	var items []mediaItem
 	score := false
+	var boundaries []int
 	switch req := incoming.(type) {
 	case request:
-		tokens, items = req.Tokens, req.MediaItems
+		tokens, items, boundaries = req.Tokens, req.MediaItems, req.BatchBoundaries
 	case *evaluationRequest:
 		tokens, items, score = req.tokens, req.items, true
 	default:
@@ -115,7 +116,7 @@ func (s *batchScheduler) matchingHistory(incoming queuedRequest, destination int
 		if c == nil || c.root == nil {
 			continue
 		}
-		plan := c.prefillPlan(len(tokens), items)
+		plan := c.prefillPlan(len(tokens), items, boundaries)
 		cacheKeys := plan.tag(c.key(keys))
 		var path []*trieNode
 		var matched int

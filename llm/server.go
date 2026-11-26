@@ -226,6 +226,12 @@ type CompletionRequest struct {
 
 	// TopLogprobs specifies the number of most likely alternative tokens to return (0-20)
 	TopLogprobs int
+
+	// MessagePrefixes are rendered message prefixes of Prompt. The MLX
+	// runner tokenizes them in-process and ends a prefill batch at each
+	// prefix that is also a token prefix, so a later turn can resume at
+	// the previous turn's end. Ignored by other runners.
+	MessagePrefixes []string
 }
 
 type ChatRequest struct {

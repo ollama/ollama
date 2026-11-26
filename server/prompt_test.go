@@ -670,3 +670,49 @@ func TestRenderPromptResolvesDynamicGemma4Renderer(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageBoundaryPrefixes(t *testing.T) {
+	tmpl, err := template.Parse("{{ range .Messages }}[{{ .Role }}] {{ .Content }}\n{{ end }}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Model{Template: tmpl}
+	msgs := []api.Message{
+		{Role: "user", Content: "one"},
+		{Role: "assistant", Content: "two"},
+		{Role: "user", Content: "three"},
+	}
+	full, err := renderPrompt(m, msgs, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := messageBoundaryPrefixes(m, msgs, nil, nil, full)
+	if len(got) != 2 {
+		t.Fatalf("prefixes = %v, want 2", got)
+	}
+	for i, end := range []int{1, 2} {
+		prefix, err := renderPrompt(m, msgs[:end], nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[i] != prefix {
+			t.Fatalf("prefix %d = %q, want %q", i, got[i], prefix)
+		}
+		if !strings.HasPrefix(full, prefix) {
+			t.Fatalf("prefix %q is not a prefix of %q", prefix, full)
+		}
+	}
+
+	// A template that rewrites earlier messages must not produce a prefix.
+	rewriting, err := template.Parse("{{ if eq (len .Messages) 1 }}ONLY{{ else }}ALL{{ end }}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten, err := renderPrompt(&Model{Template: rewriting}, msgs[:2], nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := messageBoundaryPrefixes(&Model{Template: rewriting}, msgs[:2], nil, nil, rewritten); len(got) != 0 {
+		t.Fatalf("unstable template prefixes = %v, want none", got)
+	}
+}

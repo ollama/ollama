@@ -269,7 +269,7 @@ func TestSharedPrefixMediaIdentity(t *testing.T) {
 			defer destination.pc.close()
 			media := slices.Clone(items)
 			media[0].fold = tc.fold
-			session := destination.pc.beginAt(inputs, media, tc.maxReuse, source.pc)
+			session := destination.pc.beginAt(inputs, media, tc.maxReuse, nil, source.pc)
 			if got := len(inputs) - len(session.remaining); got != tc.want {
 				t.Fatalf("reused %d, want %d", got, tc.want)
 			}
