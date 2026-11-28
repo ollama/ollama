@@ -1,0 +1,169 @@
+package mlxrunner
+
+import (
+	"slices"
+
+	"github.com/ollama/ollama/mlxrunner/cache"
+)
+
+// maxBranchCheckpointBytes caps the recurrent state retained by one marker
+// in each prefix cache.
+const maxBranchCheckpointBytes int64 = 160 << 20
+
+// Test caches stand in for native layers and snapshot backing.
+var (
+	checkpointLayerKind = func(c cache.Cache) (attentionKV, recurrent, rotating bool) {
+		_, attentionKV = c.(*cache.KVCache)
+		_, rotating = c.(*cache.RotatingKVCache)
+		return attentionKV, cache.IsRecurrent(c), rotating
+	}
+	checkpointCopyFreeMerge = cache.CanMergeWithoutCopy
+	checkpointSharesBacking = cache.SharesBacking
+)
+
+func (c *prefixCache) supportsBranchCheckpoints() bool {
+	hasKV, hasRecurrent := false, false
+	for _, layer := range c.caches {
+		if layer == nil {
+			continue
+		}
+		attentionKV, recurrent, rotating := checkpointLayerKind(layer)
+		if rotating {
+			return false
+		}
+		hasKV = hasKV || attentionKV
+		hasRecurrent = hasRecurrent || recurrent
+	}
+	return hasKV && hasRecurrent
+}
+
+// canProtectCheckpoint requires independently owned snapshots for every
+// recurrent layer and complete sliceable history from the root.
+func (c *prefixCache) canProtectCheckpoint(node *trieNode) bool {
+	if node.user || !c.supportsBranchCheckpoints() {
+		return false
+	}
+	var bytes int64
+	for i, layer := range c.caches {
+		if layer == nil {
+			continue
+		}
+		if _, recurrent, _ := checkpointLayerKind(layer); recurrent {
+			if i >= len(node.snapshots) || node.snapshots[i] == nil || checkpointSharesBacking(node.snapshots[i]) {
+				return false
+			}
+			bytes += int64(node.snapshots[i].Size())
+		} else {
+			for n := node; n.parent != nil; n = n.parent {
+				if i >= len(n.snapshots) || n.snapshots[i] == nil {
+					return false
+				}
+			}
+		}
+	}
+	return bytes <= maxBranchCheckpointBytes
+}
+
+// checkpointMergeWithoutCopy checks the merge of a unary node with its child.
+func (c *prefixCache) checkpointMergeWithoutCopy(node *trieNode) bool {
+	child := node.children[0]
+	for i, layer := range c.caches {
+		var parentSnap, childSnap cache.Snapshot
+		if i < len(node.snapshots) {
+			parentSnap = node.snapshots[i]
+		}
+		if i < len(child.snapshots) {
+			childSnap = child.snapshots[i]
+		}
+		if !checkpointCopyFreeMerge(layer, parentSnap, childSnap) {
+			return false
+		}
+	}
+	return true
+}
+
+// protectCheckpoint moves the cache's single marker to a completed branch
+// capture. A unary predecessor that compaction would otherwise have retired
+// can merge without a copy or yield its recurrent state while keeping its KV.
+func (c *prefixCache) protectCheckpoint(node *trieNode) {
+	if node == nil || node == c.root {
+		return
+	}
+	if node.protected {
+		c.revalidateCheckpoint(node)
+		return
+	}
+	if !c.canProtectCheckpoint(node) {
+		return
+	}
+
+	var previous *trieNode
+	walkNodes(c.root, func(n *trieNode) bool {
+		if n.protected {
+			previous = n
+			return false
+		}
+		return true
+	})
+
+	mergePrevious := false
+	if previous != nil {
+		if previous.parent != nil && !previous.user && len(previous.children) == 1 {
+			if len(c.activePath) == 0 || previous == c.activePath[len(c.activePath)-1] {
+				return
+			}
+			mergePrevious = c.checkpointMergeWithoutCopy(previous)
+			if !mergePrevious {
+				c.shedCheckpoint(previous)
+			}
+		}
+		previous.protected = false
+	}
+	node.protected = true
+	if mergePrevious {
+		// If node is the child being merged, its marker moves to the survivor.
+		c.evictNode(previous)
+	}
+}
+
+func (c *prefixCache) revalidateCheckpoint(node *trieNode) {
+	if node.protected && !c.canProtectCheckpoint(node) {
+		node.protected = false
+	}
+}
+
+// shedCheckpoint drops the recurrent state and marker while retaining the
+// edge's KV snapshots and their materialization accounting.
+func (c *prefixCache) shedCheckpoint(node *trieNode) {
+	kept := slices.Clone(node.snapshots)
+	for i, layer := range c.caches {
+		if i >= len(kept) || kept[i] == nil {
+			continue
+		}
+		if _, recurrent, _ := checkpointLayerKind(layer); recurrent {
+			kept[i] = nil
+		}
+	}
+	for i, old := range node.swapSnapshots(kept, &c.pagedOutBytes) {
+		if old != nil && kept[i] == nil {
+			old.Close()
+		}
+	}
+	node.protected = false
+}
+
+func checkpointRank(node *trieNode) int {
+	if node.protected {
+		return 1
+	}
+	return 0
+}
+
+// staticEvictionRank prefers ordinary victims, then protected checkpoints.
+// In checkpoint-capable caches, copy-requiring merges go last.
+func (c *prefixCache) staticEvictionRank(node *trieNode) int {
+	if !node.protected && len(node.children) == 1 && c.supportsBranchCheckpoints() && !c.checkpointMergeWithoutCopy(node) {
+		return 2
+	}
+	return checkpointRank(node)
+}

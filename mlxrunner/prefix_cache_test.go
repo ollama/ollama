@@ -377,6 +377,7 @@ type fakeRecurrentCache struct {
 	tokens  []int32
 	tracker *snapshotTracker
 	pending fakePending
+	rowSize int
 }
 
 func (c *fakeRecurrentCache) feed(tokens []int32) {
@@ -401,9 +402,10 @@ func (c *fakeRecurrentCache) Snapshot(fromOffset int) cache.Snapshot {
 		return nil
 	}
 	s := &fakeSnapshot{
-		tokens: slices.Clone(c.tokens),
-		from:   0,
-		to:     len(c.tokens),
+		tokens:   slices.Clone(c.tokens),
+		from:     0,
+		to:       len(c.tokens),
+		byteSize: c.rowSize,
 	}
 	c.tracker.track(s)
 	return s

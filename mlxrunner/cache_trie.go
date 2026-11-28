@@ -22,6 +22,8 @@ type trieNode struct {
 	lastUsed  time.Time        // for LRU eviction
 	snapshots []cache.Snapshot // per-layer paged-out snapshot data (nil if not paged out)
 	user      bool             // true = explicit restore point (resist auto-merge)
+	// protected preserves a recurrent branch checkpoint during routine compaction.
+	protected bool
 }
 
 // startOffset returns the cumulative token offset at the start of this node's edge.
@@ -291,6 +293,8 @@ func mergeWithChild(node *trieNode, caches []cache.Cache, counter *int64) {
 
 	// Inherit user flag from child if child was a user-created snapshot node.
 	node.user = child.user
+	node.protected = child.protected
+	child.protected = false
 
 	// Update lastUsed to the more recent of the two.
 	if child.lastUsed.After(node.lastUsed) {

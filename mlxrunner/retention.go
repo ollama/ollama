@@ -165,7 +165,7 @@ func trimHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, memor
 	}
 	// Rising host compression asks each runner to yield cold owned history.
 	// This is bounded feedback, not a prediction of which process caused pressure.
-	reclaimed := reclaimColdHistory(caches, idle, pressure, preferred)
+	reclaimed := reclaimColdHistory(caches, idle, pressure, preferred, true)
 	active, pool = int64(mlx.ActiveMemory()), int64(mlx.CacheMemory())
 	// Keep this physical-headroom baseline fixed: evicted buffers enter the
 	// allocator pool until ClearCache below. Only usage and the copy reserve vary.

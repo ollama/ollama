@@ -215,6 +215,19 @@ type recurrentSnapshot struct {
 	mayShareBacking       bool
 }
 
+// IsRecurrent reports whether c requires an exact saved offset to resume.
+func IsRecurrent(c Cache) bool {
+	_, ok := c.(*RecurrentCache)
+	return ok
+}
+
+// SharesBacking reports whether a recurrent snapshot may hold a view into a
+// larger capture buffer than its Size reports.
+func SharesBacking(s Snapshot) bool {
+	r, ok := s.(*recurrentSnapshot)
+	return ok && r.mayShareBacking
+}
+
 func (s *recurrentSnapshot) Size() int { return s.convState.NumBytes() + s.deltaState.NumBytes() }
 func (s *recurrentSnapshot) Close()    { s.scope.Close() }
 
