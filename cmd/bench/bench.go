@@ -752,6 +752,20 @@ func nativeChat(ctx context.Context, client *api.Client, req *api.ChatRequest, d
 }
 
 func warmupChat(opts flagOptions, model string, one func(context.Context, int) chatSample) error {
+	if chatConcurrency(opts) == 1 {
+		for request := range *opts.warmup {
+			run := runChatRequests(context.Background(), 1, 1, 0, 0,
+				time.Duration(*opts.timeout)*time.Second, 0, func(ctx context.Context, _, _ int) chatSample {
+					return one(ctx, request)
+				})
+			if run.Err != nil {
+				fmt.Fprintf(os.Stderr, "WARNING: Warmup %d/%d for %s failed: %v\n", request+1, *opts.warmup, model, run.Err)
+			} else if *opts.debug {
+				fmt.Fprintf(os.Stderr, "Warmup %d/%d for %s complete\n", request+1, *opts.warmup, model)
+			}
+		}
+		return nil
+	}
 	run := runChatRequests(context.Background(), *opts.warmup, chatConcurrency(opts), 0, 0,
 		time.Duration(*opts.timeout)*time.Second, 0, func(ctx context.Context, request, attempt int) chatSample {
 			return one(ctx, request)
@@ -868,6 +882,7 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 	metrics := &openaiMetrics{Started: start}
 	var textOutput strings.Builder
 	var ttftOnce sync.Once
+	chunkTokens := 0
 	var hasUsage, done bool
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -941,6 +956,7 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 			}
 			text := cmp.Or(chunk.Choices[0].Delta.Content, chunk.Choices[0].Delta.Reasoning, chunk.Choices[0].Delta.ReasoningContent)
 			if text != "" {
+				chunkTokens++
 				ttftOnce.Do(func() {
 					metrics.TTFT = time.Since(start)
 				})
@@ -1003,7 +1019,7 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 		return nil, errors.New("incomplete response stream")
 	}
 	if !hasUsage {
-		return nil, errors.New("server reported no token usage")
+		metrics.CompletionTokens = chunkTokens
 	}
 
 	return metrics, nil

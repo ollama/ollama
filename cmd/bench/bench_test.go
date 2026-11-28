@@ -503,6 +503,57 @@ func TestBenchmarkChatWarmupPhases(t *testing.T) {
 	}
 }
 
+func TestBenchmarkChatWarmupContinuesAfterFailure(t *testing.T) {
+	for _, transport := range []string{"native", "openai"} {
+		t.Run(transport, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/chat" && r.URL.Path != "/chat/completions" {
+					fmt.Fprintln(w, `{}`)
+					return
+				}
+				if calls.Add(1) == 1 {
+					http.Error(w, "transient warmup failure", http.StatusInternalServerError)
+					return
+				}
+				if transport == "native" {
+					for _, response := range defaultChatResponses() {
+						writeJSON(w, response)
+					}
+				} else {
+					fmt.Fprintln(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":50}}\n\ndata: [DONE]")
+				}
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("OLLAMA_HOST", server.URL)
+			opts := createTestFlagOptions()
+			*opts.warmup = 2
+			*opts.retries = 0
+			*opts.debug = true
+			if transport == "openai" {
+				*opts.openaiURL = server.URL
+			}
+			output := captureOutput(func() {
+				if err := BenchmarkModel(opts); err != nil {
+					t.Errorf("warmup failure stopped benchmark: %v", err)
+				}
+			})
+			if calls.Load() != 3 {
+				t.Errorf("requests=%d, want two warmups and one measured request", calls.Load())
+			}
+			if !strings.Contains(output, "WARNING: Warmup 1/2 for test-model failed:") {
+				t.Errorf("missing warmup failure warning: %s", output)
+			}
+			if !strings.Contains(output, "Warmup 2/2 for test-model complete") {
+				t.Errorf("remaining warmup did not run: %s", output)
+			}
+			if !strings.Contains(output, `"complete":true`) {
+				t.Errorf("measured request did not complete: %s", output)
+			}
+		})
+	}
+}
+
 func TestBenchCLI(t *testing.T) {
 	if os.Getenv("OLLAMA_BENCH_TEST_MAIN") == "1" {
 		separator := slices.Index(os.Args, "--")
@@ -1888,7 +1939,7 @@ func TestOpenAIGenerateStreamValidation(t *testing.T) {
 	}{
 		{"stream error", "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: {\"error\":{\"message\":\"runner failed\"}}\n\ndata: [DONE]\n", "runner failed", 0},
 		{"malformed event", "data: not-json\n\ndata: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: [DONE]\n", "decode response", 0},
-		{"missing usage", "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n", "usage", 0},
+		{"missing usage", "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n", "", 1},
 		{"missing count", "data: {\"usage\":{\"prompt_tokens\":12}}\n\ndata: [DONE]\n", "usage", 0},
 		{"unfinished", "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n", "incomplete", 0},
 		{"negative count", "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":-1}}\n\ndata: [DONE]\n", "usage", 0},
@@ -2166,6 +2217,39 @@ func TestBenchmarkOpenAI(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestBenchmarkOpenAIMissingUsage(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"hel"}}]}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"lo"}}]}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "data: [DONE]")
+	}))
+	defer server.Close()
+
+	opts := createTestFlagOptions()
+	*opts.openaiURL = server.URL
+	*opts.format = "csv"
+	*opts.retries = 0
+	output := captureOutput(func() {
+		if err := BenchmarkModel(opts); err != nil {
+			t.Errorf("missing usage stopped benchmark: %v", err)
+		}
+	})
+	if calls.Load() != 1 {
+		t.Errorf("requests=%d, want 1", calls.Load())
+	}
+	if !strings.Contains(output, "test-model,generate,2,") {
+		t.Errorf("missing chunk-count fallback: %s", output)
+	}
+	if !strings.Contains(output, `"output_tokens":2`) || !strings.Contains(output, `"complete":true`) {
+		t.Errorf("missing usage fallback summary: %s", output)
 	}
 }
 

@@ -95,14 +95,17 @@ together and each sends another request when its previous one finishes.
 it must be at least concurrency. `-warmup` remains a total request count and uses
 the same concurrency limit. All warmups finish before timing starts. Use at least
 one warmup per worker when measuring scaling. Models run sequentially.
+Serial warmup failures print a warning and do not stop later warmups or measured
+requests. Concurrent warmup failures cancel the remaining warmups and return an
+error.
 
 Prompt sizing happens before warmup. Each request gets a fresh nonce to reduce
 prefix reuse; inspect cached-token counts rather than assuming zero cache hits.
 `-retries` controls retries after a normally completed short response. Its default
 is 3, preserving serial behavior. Set it to 0 for scaling comparisons, including
 the concurrency-1 baseline. Aggregate counts include every successful physical
-attempt when retries are enabled. Transport/stream failures cancel peers and
-return a nonzero exit; they are never retried as short responses.
+attempt when retries are enabled. Measured transport/stream failures cancel peers
+and return a nonzero exit; they are never retried as short responses.
 
 Keep these quantities separate:
 
@@ -122,9 +125,10 @@ leave residency to the endpoint: they send no `keep_alive` extension and make no
 Ollama-specific unload calls. Serial `-openai` retains its existing keep-alive
 extension (`-1` until the final logical request, then `0`); `-k` has no cold-load
 effect and adds no pause in this mode. Configure the OpenAI server's context
-separately; `-num-ctx` is sent only by the native transport. OpenAI servers must
-return token usage with both prompt and completion counts; streaming chunks are
-not token counts.
+separately; `-num-ctx` is sent only by the native transport. OpenAI servers should
+return token usage with both prompt and completion counts. Without usage, bench
+counts streamed content chunks as approximate completion tokens and reports zero
+prompt tokens.
 
 ### Advanced Example
 
@@ -266,10 +270,11 @@ uses blank fields, not invented zero measurements. Model metadata remains a
 Every measured chat run writes one JSON object with `type: "chat_summary"` to
 stderr, alongside any diagnostics. It records the model/API, requested and peak
 client concurrency, expected/completed/failed/canceled/unstarted requests,
-physical attempts, actual token totals, finish reasons, and completion status.
+physical attempts, reported token totals, finish reasons, and completion status.
 
-`output_tokens_per_second` divides authoritative output tokens from all successful
-attempts by the run's wall time. `requests_per_second` counts completed logical
+`output_tokens_per_second` divides output tokens from all successful attempts by
+the run's wall time. Without OpenAI usage, the chunk-count fallback makes this
+rate approximate. `requests_per_second` counts completed logical
 requests against that same clock. Calibration, warmup, reporting, and native
 unload are outside the interval. Queueing, HTTP overhead, retries, and any serial
 cold-load pauses are inside it. These are end-to-end throughput figures, not
