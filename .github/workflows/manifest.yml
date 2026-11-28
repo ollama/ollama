@@ -1,0 +1,32 @@
+name: manifest
+on:
+  push:
+    paths:
+      - 'manifest/**'
+      - 'envconfig/**'
+      - 'types/model/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/manifest.yml'
+  pull_request:
+    paths:
+      - 'manifest/**'
+      - 'envconfig/**'
+      - 'types/model/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/manifest.yml'
+  workflow_dispatch:
+jobs:
+  manifest:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -count=1 -v ./manifest
