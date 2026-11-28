@@ -47,6 +47,7 @@ type flagOptions struct {
 	decisionMode *string
 	decisionURL  *string
 	concurrency  *int
+	retries      *int
 }
 
 type Metrics struct {
@@ -581,32 +582,58 @@ func OutputMetrics(w io.Writer, format string, metrics []Metrics, verbose bool) 
 	}
 }
 
+func validateChatOptions(opts flagOptions) error {
+	if *opts.epochs < 1 || *opts.warmup < 0 || *opts.timeout <= 0 || chatConcurrency(opts) < 1 || chatRetries(opts) < 0 {
+		return errors.New("chat benchmark requires positive epochs, timeout, concurrency and nonnegative warmup, retries")
+	}
+	if *opts.epochs < chatConcurrency(opts) {
+		return errors.New("-epochs must be at least -concurrency")
+	}
+	if *opts.keepAlive > 0 && chatConcurrency(opts) > 1 {
+		return errors.New("cold-load measurements (-k > 0) require -concurrency 1")
+	}
+	if chatRetries(opts) == math.MaxInt || *opts.epochs > (math.MaxInt-*opts.warmup)/(chatRetries(opts)+1) {
+		return errors.New("epochs and retries exceed the maximum request count")
+	}
+	return nil
+}
+
+func chatConcurrency(opts flagOptions) int {
+	if opts.concurrency == nil {
+		return 1
+	}
+	return *opts.concurrency
+}
+
+func chatRetries(opts flagOptions) int {
+	if opts.retries == nil {
+		return maxShortResponseRetries
+	}
+	return *opts.retries
+}
+
 func BenchmarkModel(fOpt flagOptions) error {
 	models := strings.Split(*fOpt.models, ",")
-	useOpenAI := fOpt.openaiURL != nil && *fOpt.openaiURL != ""
 	if fOpt.decisionFile != nil && *fOpt.decisionFile != "" {
 		return benchmarkDecision(fOpt, models, os.Stdout)
+	}
+	if err := validateChatOptions(fOpt); err != nil {
+		return err
 	}
 
 	var out io.Writer = os.Stdout
 	if fOpt.outputFile != nil && *fOpt.outputFile != "" {
-		f, err := os.OpenFile(*fOpt.outputFile, os.O_CREATE|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(*fOpt.outputFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: cannot open output file %s: %v\n", *fOpt.outputFile, err)
 			return err
 		}
 		defer f.Close()
 		out = f
 	}
-
-	outputFormatHeader(out, *fOpt.format, *fOpt.verbose)
-
-	// Log prompt-tokens info in debug mode
-	if *fOpt.debug && *fOpt.promptTokens > 0 {
-		fmt.Fprintf(os.Stderr, "Generated code prompt of exactly %d tokens (unique per request)\n", *fOpt.promptTokens)
+	if err := outputChatHeader(out, fOpt); err != nil {
+		return err
 	}
-
-	if useOpenAI {
+	if fOpt.openaiURL != nil && *fOpt.openaiURL != "" {
 		return benchmarkOpenAI(fOpt, models, out)
 	}
 
@@ -619,230 +646,151 @@ func BenchmarkModel(fOpt flagOptions) error {
 			return err
 		}
 	}
-
-	if *fOpt.debug && imgData != nil {
-		fmt.Fprintf(os.Stderr, "Read file '%s'\n", *fOpt.imageFile)
-	}
-
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: Couldn't create ollama client: %v\n", err)
 		return err
 	}
-
 	for _, model := range models {
-		// Fetch model info
-		infoCtx, infoCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		info := fetchModelInfo(infoCtx, client, model)
-		infoCancel()
-
-		// Resolve the generated prompt to the target token count against the
-		// live model (count includes the chat template).
-		var plan promptPlan
-		if *fOpt.promptTokens > 0 {
-			calCtx, calCancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
-			plan, err = calibratePrompt(func(p promptPlan) (int, error) {
-				return measurePromptTokens(calCtx, client, model, fOpt, imgData, p)
-			}, model, fOpt)
-			calCancel()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
-				return err
-			}
-			if *fOpt.debug {
-				fmt.Fprintf(os.Stderr, "Prompt resolved to %d tokens for %s: %d problems plus %d pad tokens\n",
-					*fOpt.promptTokens, model, len(codePromptProblems(plan.words, 0)), plan.pad)
-			}
+		err := benchmarkNativeModel(fOpt, client, model, imgData, out)
+		unloadErr := unloadModel(client, model, *fOpt.timeout)
+		if err != nil || unloadErr != nil {
+			return errors.Join(err, unloadErr)
 		}
-
-		// Warmup phase
-		for i := range *fOpt.warmup {
-			req := buildChatRequest(model, fOpt, imgData, i, plan)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
-
-			err = client.Chat(ctx, req, func(resp api.ChatResponse) error {
-				return nil
-			})
-			cancel()
-
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "WARNING: Warmup %d/%d for %s failed: %v\n", i+1, *fOpt.warmup, model, err)
-			} else if *fOpt.debug {
-				fmt.Fprintf(os.Stderr, "Warmup %d/%d for %s complete\n", i+1, *fOpt.warmup, model)
-			}
-		}
-
-		// Fetch memory/context info once after warmup (model is loaded and stable)
-		memCtx, memCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		info.SizeBytes, info.VRAMBytes = fetchMemoryUsage(memCtx, client, model)
-		if fOpt.numCtx != nil && *fOpt.numCtx > 0 {
-			info.NumCtx = int64(*fOpt.numCtx)
-		} else {
-			info.NumCtx = fetchContextLength(memCtx, client, model)
-		}
-		memCancel()
-
-		outputModelInfo(out, *fOpt.format, info)
-
-		// Timed epoch loop
-		shortCount := 0
-		offTargetCount, offTargetExample := 0, 0
-		for epoch := range *fOpt.epochs {
-			var responseMetrics *api.Metrics
-			var ttft time.Duration
-			short := false
-
-			// Retry loop: if the model hits a stop token before max-tokens,
-			// retry with a different HumanEval window.
-			for attempt := range maxShortResponseRetries + 1 {
-				responseMetrics = nil
-				ttft = 0
-				var ttftOnce sync.Once
-
-				variation := benchmarkPromptVariation(*fOpt.warmup, *fOpt.epochs, epoch, attempt)
-				req := buildChatRequest(model, fOpt, imgData, variation, plan)
-				requestStart := time.Now()
-
-				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
-
-				err = client.Chat(ctx, req, func(resp api.ChatResponse) error {
-					if *fOpt.debug {
-						fmt.Fprintf(os.Stderr, "%s", cmp.Or(resp.Message.Thinking, resp.Message.Content))
-					}
-
-					// Capture TTFT on first content
-					ttftOnce.Do(func() {
-						if resp.Message.Content != "" || resp.Message.Thinking != "" {
-							ttft = time.Since(requestStart)
-						}
-					})
-
-					if resp.Done {
-						responseMetrics = &resp.Metrics
-					}
-					return nil
-				})
-				cancel()
-
-				if *fOpt.debug {
-					fmt.Fprintln(os.Stderr)
-				}
-
-				if err != nil {
-					if ctx.Err() == context.DeadlineExceeded {
-						fmt.Fprintf(os.Stderr, "ERROR: Request timed out with model '%s' after %vs\n", model, *fOpt.timeout)
-					} else {
-						fmt.Fprintf(os.Stderr, "ERROR: Couldn't generate with model '%s': %v\n", model, err)
-					}
-					break
-				}
-
-				if responseMetrics == nil {
-					fmt.Fprintf(os.Stderr, "ERROR: No metrics received for model '%s'\n", model)
-					break
-				}
-
-				// Check if the response was shorter than requested
-				short = *fOpt.maxTokens > 0 && responseMetrics.EvalCount < *fOpt.maxTokens
-				if !short || attempt == maxShortResponseRetries {
-					break
-				}
-
-				if *fOpt.debug {
-					fmt.Fprintf(os.Stderr, "Short response (%d/%d tokens), retrying with different prompt (attempt %d/%d)\n",
-						responseMetrics.EvalCount, *fOpt.maxTokens, attempt+1, maxShortResponseRetries)
-				}
-			}
-
-			if err != nil || responseMetrics == nil {
-				continue
-			}
-
-			if short {
-				shortCount++
-				if *fOpt.debug {
-					fmt.Fprintf(os.Stderr, "WARNING: Short response (%d/%d tokens) after %d retries for epoch %d\n",
-						responseMetrics.EvalCount, *fOpt.maxTokens, maxShortResponseRetries, epoch+1)
-				}
-			}
-
-			cachedPromptCount := 0
-			if responseMetrics.PromptEvalCachedCount != nil {
-				cachedPromptCount = *responseMetrics.PromptEvalCachedCount
-			}
-			metrics := []Metrics{
-				{
-					Model:             model,
-					Step:              "prefill",
-					Count:             max(0, responseMetrics.PromptEvalCount-cachedPromptCount),
-					CachedPromptCount: responseMetrics.PromptEvalCachedCount,
-					Duration:          responseMetrics.PromptEvalDuration,
-				},
-				{
-					Model:    model,
-					Step:     "generate",
-					Count:    responseMetrics.EvalCount,
-					Duration: responseMetrics.EvalDuration,
-				},
-				{
-					Model:    model,
-					Step:     "ttft",
-					Count:    1,
-					Duration: ttft,
-				},
-				{
-					Model:    model,
-					Step:     "load",
-					Count:    1,
-					Duration: responseMetrics.LoadDuration,
-				},
-				{
-					Model:    model,
-					Step:     "total",
-					Count:    1,
-					Duration: responseMetrics.TotalDuration,
-				},
-			}
-
-			OutputMetrics(out, *fOpt.format, metrics, *fOpt.verbose)
-
-			if *fOpt.debug && *fOpt.promptTokens > 0 {
-				if responseMetrics.PromptEvalCachedCount == nil {
-					fmt.Fprintf(os.Stderr, "Generated prompt targeting ~%d tokens (actual: %d, cached: unavailable)\n",
-						*fOpt.promptTokens, responseMetrics.PromptEvalCount)
-				} else {
-					fmt.Fprintf(os.Stderr, "Generated prompt targeting ~%d tokens (actual: %d, cached: %d)\n",
-						*fOpt.promptTokens, responseMetrics.PromptEvalCount, cachedPromptCount)
-				}
-			}
-
-			// The plan is calibrated once, so hold every timed request to it
-			// rather than trusting that it held.
-			if *fOpt.promptTokens > 0 && responseMetrics.PromptEvalCount != *fOpt.promptTokens {
-				offTargetCount++
-				offTargetExample = responseMetrics.PromptEvalCount
-			}
-
-			if *fOpt.keepAlive > 0 {
-				time.Sleep(time.Duration(*fOpt.keepAlive*float64(time.Second)) + 200*time.Millisecond)
-			}
-		}
-
-		if shortCount > 0 {
-			fmt.Fprintf(os.Stderr, "WARNING: %d/%d epochs for '%s' had short responses (<%d tokens). Generation metrics may be unreliable.\n",
-				shortCount, *fOpt.epochs, model, *fOpt.maxTokens)
-		}
-
-		if offTargetCount > 0 {
-			fmt.Fprintf(os.Stderr, "WARNING: %d/%d epochs for '%s' ran at a prompt size other than the requested %d tokens (e.g. %d). Prefill comparisons across prompt sizes are not valid.\n",
-				offTargetCount, *fOpt.epochs, model, *fOpt.promptTokens, offTargetExample)
-		}
-
-		// Unload model before moving to the next one
-		unloadModel(client, model, *fOpt.timeout)
 	}
-
 	return nil
+}
+
+func benchmarkNativeModel(fOpt flagOptions, client *api.Client, model string, imgData api.ImageData, out io.Writer) error {
+	infoCtx, infoCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	info := fetchModelInfo(infoCtx, client, model)
+	infoCancel()
+
+	var plan promptPlan
+	if *fOpt.promptTokens > 0 {
+		calCtx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
+		var err error
+		plan, err = calibratePrompt(func(p promptPlan) (int, error) {
+			return measurePromptTokens(calCtx, client, model, fOpt, imgData, p)
+		}, model, fOpt)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			return err
+		}
+	}
+	one := func(ctx context.Context, variation int) chatSample {
+		req := buildChatRequest(model, fOpt, imgData, variation, plan)
+		if *fOpt.keepAlive <= 0 {
+			req.KeepAlive = &api.Duration{Duration: -1}
+		}
+		return nativeChat(ctx, client, req, *fOpt.debug)
+	}
+	if err := warmupChat(fOpt, model, one); err != nil {
+		return err
+	}
+	memCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	info.SizeBytes, info.VRAMBytes = fetchMemoryUsage(memCtx, client, model)
+	if fOpt.numCtx != nil && *fOpt.numCtx > 0 {
+		info.NumCtx = int64(*fOpt.numCtx)
+	} else {
+		info.NumCtx = fetchContextLength(memCtx, client, model)
+	}
+	cancel()
+	outputModelInfo(out, *fOpt.format, info)
+	return benchmarkChatRequests(fOpt, model, out, one)
+}
+
+func nativeChat(ctx context.Context, client *api.Client, req *api.ChatRequest, debug bool) chatSample {
+	s := chatSample{Started: time.Now()}
+	var final *api.ChatResponse
+	var text strings.Builder
+	s.Err = client.Chat(ctx, req, func(resp api.ChatResponse) error {
+		if resp.Message.Content != "" || resp.Message.Thinking != "" {
+			if s.TTFT == 0 {
+				s.TTFT = time.Since(s.Started)
+			}
+			if debug {
+				text.WriteString(resp.Message.Thinking)
+				text.WriteString(resp.Message.Content)
+			}
+		}
+		if resp.Done {
+			final = &resp
+		}
+		return nil
+	})
+	s.Finished, s.Text = time.Now(), text.String()
+	if s.Err != nil {
+		return s
+	}
+	if final == nil {
+		s.Err = errors.New("No metrics received: incomplete response stream")
+		return s
+	}
+	if final.PromptEvalCount <= 0 || final.EvalCount < 0 {
+		s.Err = errors.New("missing or invalid token usage")
+		return s
+	}
+	s.PromptTokens, s.OutputTokens = final.PromptEvalCount, final.EvalCount
+	s.CachedPromptTokens, s.FinishReason = final.PromptEvalCachedCount, final.DoneReason
+	cached := 0
+	if s.CachedPromptTokens != nil {
+		cached = *s.CachedPromptTokens
+	}
+	s.Metrics = []Metrics{
+		{Model: req.Model, Step: "prefill", Count: max(0, s.PromptTokens-cached), CachedPromptCount: s.CachedPromptTokens, Duration: final.PromptEvalDuration},
+		{Model: req.Model, Step: "generate", Count: s.OutputTokens, Duration: final.EvalDuration},
+	}
+	if s.TTFT > 0 {
+		s.Metrics = append(s.Metrics, Metrics{Model: req.Model, Step: "ttft", Count: 1, Duration: s.TTFT})
+	}
+	s.Metrics = append(s.Metrics,
+		Metrics{Model: req.Model, Step: "load", Count: 1, Duration: final.LoadDuration},
+		Metrics{Model: req.Model, Step: "total", Count: 1, Duration: final.TotalDuration},
+	)
+	return s
+}
+
+func warmupChat(opts flagOptions, model string, one func(context.Context, int) chatSample) error {
+	if chatConcurrency(opts) == 1 {
+		for request := range *opts.warmup {
+			run := runChatRequests(context.Background(), 1, 1, 0, 0,
+				time.Duration(*opts.timeout)*time.Second, 0, func(ctx context.Context, _, _ int) chatSample {
+					return one(ctx, request)
+				})
+			if run.Err != nil {
+				fmt.Fprintf(os.Stderr, "WARNING: Warmup %d/%d for %s failed: %v\n", request+1, *opts.warmup, model, run.Err)
+			} else if *opts.debug {
+				fmt.Fprintf(os.Stderr, "Warmup %d/%d for %s complete\n", request+1, *opts.warmup, model)
+			}
+		}
+		return nil
+	}
+	run := runChatRequests(context.Background(), *opts.warmup, chatConcurrency(opts), 0, 0,
+		time.Duration(*opts.timeout)*time.Second, 0, func(ctx context.Context, request, attempt int) chatSample {
+			return one(ctx, request)
+		})
+	if run.Err != nil {
+		return fmt.Errorf("%s warmup: %w", model, run.Err)
+	}
+	if *opts.debug {
+		for _, s := range run.Samples {
+			fmt.Fprintf(os.Stderr, "Warmup %d/%d for %s complete\n", s.Request+1, *opts.warmup, model)
+		}
+	}
+	return nil
+}
+
+func benchmarkChatRequests(opts flagOptions, model string, out io.Writer, one func(context.Context, int) chatSample) error {
+	var pause time.Duration
+	if *opts.keepAlive > 0 && (opts.openaiURL == nil || *opts.openaiURL == "") {
+		pause = time.Duration(*opts.keepAlive*float64(time.Second)) + 200*time.Millisecond
+	}
+	run := runChatRequests(context.Background(), *opts.epochs, chatConcurrency(opts), chatRetries(opts), *opts.maxTokens,
+		time.Duration(*opts.timeout)*time.Second, pause, func(ctx context.Context, request, attempt int) chatSample {
+			return one(ctx, benchmarkPromptVariation(*opts.warmup, *opts.epochs, request, attempt))
+		})
+	return outputChatRun(out, os.Stderr, model, opts, run)
 }
 
 func unloadModel(client *api.Client, model string, timeout int) error {
@@ -865,6 +813,9 @@ type openaiMetrics struct {
 	CompletionTokens int
 	TTFT             time.Duration
 	TotalDuration    time.Duration
+	FinishReason     string
+	Started          time.Time
+	Text             string
 
 	// Server-reported timings (when available). Zero if not provided.
 	ServerPromptMS    float64
@@ -928,11 +879,14 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 
-	metrics := &openaiMetrics{}
+	metrics := &openaiMetrics{Started: start}
+	var textOutput strings.Builder
 	var ttftOnce sync.Once
 	chunkTokens := 0
+	var hasUsage, done bool
 
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data: ") {
@@ -940,12 +894,15 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 		}
 		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
+			done = true
 			break
 		}
 
 		var chunk struct {
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
-				Delta struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
 					Content string `json:"content"`
 					// vLLM spells it "reasoning", Splash "reasoning_content".
 					Reasoning        string `json:"reasoning"`
@@ -953,11 +910,11 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 				} `json:"delta"`
 			} `json:"choices"`
 			Usage *struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
+				PromptTokens     *int `json:"prompt_tokens"`
+				CompletionTokens *int `json:"completion_tokens"`
 				// Stock OpenAI; Splash and vLLM both report it.
 				PromptTokensDetails *struct {
-					CachedTokens int `json:"cached_tokens"`
+					CachedTokens *int `json:"cached_tokens"`
 				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 			// Splash. start_to_first_token excludes queueing; prefill.tokens
@@ -974,12 +931,12 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 					FirstTokenToDoneMS  float64 `json:"first_token_to_done_ms"`
 				} `json:"request_latency"`
 				Cache *struct {
-					MatchedTokens int `json:"matched_tokens"`
+					MatchedTokens *int `json:"matched_tokens"`
 				} `json:"cache"`
 			} `json:"metrics"`
 			// llama.cpp and Ollama. prompt_n excludes what cache_n served.
 			Timings *struct {
-				CacheN      int     `json:"cache_n"`
+				CacheN      *int    `json:"cache_n"`
 				PromptN     int     `json:"prompt_n"`
 				PromptMS    float64 `json:"prompt_ms"`
 				PredictedN  int     `json:"predicted_n"`
@@ -987,27 +944,37 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 			} `json:"timings"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+			return nil, fmt.Errorf("decode response: %w", err)
+		}
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+			return nil, fmt.Errorf("server stream error: %s", chunk.Error)
 		}
 
 		if len(chunk.Choices) > 0 {
+			if reason := chunk.Choices[0].FinishReason; reason != "" {
+				metrics.FinishReason = reason
+			}
 			text := cmp.Or(chunk.Choices[0].Delta.Content, chunk.Choices[0].Delta.Reasoning, chunk.Choices[0].Delta.ReasoningContent)
 			if text != "" {
+				chunkTokens++
 				ttftOnce.Do(func() {
 					metrics.TTFT = time.Since(start)
 				})
-				chunkTokens++
 				if *fOpt.debug {
-					fmt.Fprint(os.Stderr, text)
+					textOutput.WriteString(text)
 				}
 			}
 		}
 
 		if chunk.Usage != nil {
-			metrics.PromptTokens = chunk.Usage.PromptTokens
-			metrics.CompletionTokens = chunk.Usage.CompletionTokens
-			if d := chunk.Usage.PromptTokensDetails; d != nil {
-				metrics.CachedTokens = d.CachedTokens
+			if chunk.Usage.PromptTokens == nil || chunk.Usage.CompletionTokens == nil || *chunk.Usage.PromptTokens < 0 || *chunk.Usage.CompletionTokens < 0 {
+				return nil, errors.New("missing or invalid token usage")
+			}
+			hasUsage = true
+			metrics.PromptTokens = *chunk.Usage.PromptTokens
+			metrics.CompletionTokens = *chunk.Usage.CompletionTokens
+			if d := chunk.Usage.PromptTokensDetails; d != nil && d.CachedTokens != nil {
+				metrics.CachedTokens = *d.CachedTokens
 				metrics.HasCachedTokens = true
 			}
 		}
@@ -1019,8 +986,10 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 			metrics.ServerPromptMS = chunk.Timings.PromptMS
 			metrics.ServerPredictedTokens = chunk.Timings.PredictedN
 			metrics.ServerPredictedMS = chunk.Timings.PredictedMS
-			metrics.CachedTokens = chunk.Timings.CacheN
-			metrics.HasCachedTokens = true
+			if chunk.Timings.CacheN != nil {
+				metrics.CachedTokens = *chunk.Timings.CacheN
+				metrics.HasCachedTokens = true
+			}
 			metrics.HasTimings = true
 		case chunk.Metrics != nil && chunk.Metrics.RequestLatency != nil:
 			if p := chunk.Metrics.Prefill; p != nil {
@@ -1031,8 +1000,8 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 				metrics.ServerPredictedTokens = d.Tokens
 			}
 			metrics.ServerPredictedMS = chunk.Metrics.RequestLatency.FirstTokenToDoneMS
-			if c := chunk.Metrics.Cache; c != nil {
-				metrics.CachedTokens = c.MatchedTokens
+			if c := chunk.Metrics.Cache; c != nil && c.MatchedTokens != nil {
+				metrics.CachedTokens = *c.MatchedTokens
 				metrics.HasCachedTokens = true
 			}
 			metrics.HasTimings = true
@@ -1041,11 +1010,15 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 
 	metrics.TotalDuration = time.Since(start)
 
-	if *fOpt.debug {
-		fmt.Fprintln(os.Stderr)
-	}
+	metrics.Text = textOutput.String()
 
-	if metrics.CompletionTokens == 0 {
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if !done {
+		return nil, errors.New("incomplete response stream")
+	}
+	if !hasUsage {
 		metrics.CompletionTokens = chunkTokens
 	}
 
@@ -1067,163 +1040,73 @@ func measureOpenAIPromptTokens(ctx context.Context, baseURL, apiKey, model strin
 }
 
 func benchmarkOpenAI(fOpt flagOptions, models []string, out io.Writer) error {
+	if err := validateChatOptions(fOpt); err != nil {
+		return err
+	}
 	apiKey := *fOpt.apiKey
 	if apiKey == "" {
 		apiKey = os.Getenv("OPENAI_API_KEY")
 	}
-
-	keepAliveForever := float64(-1)
-	keepAliveUnload := float64(0)
-
 	for _, model := range models {
-		// Size the generated prompt against this server, over the same API the
-		// timed requests use, so no Ollama endpoint is required.
 		var plan promptPlan
 		if *fOpt.promptTokens > 0 {
-			calCtx, calCancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
-			p, err := calibratePrompt(func(p promptPlan) (int, error) {
+			calCtx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
+			var err error
+			plan, err = calibratePrompt(func(p promptPlan) (int, error) {
 				return measureOpenAIPromptTokens(calCtx, *fOpt.openaiURL, apiKey, model, fOpt, p)
 			}, model, fOpt)
-			calCancel()
+			cancel()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 				return err
 			}
-			plan = p
-			if *fOpt.debug {
-				fmt.Fprintf(os.Stderr, "Prompt resolved to %d tokens for %s: %d problems plus %d pad tokens\n",
-					*fOpt.promptTokens, model, len(codePromptProblems(plan.words, 0)), plan.pad)
-			}
 		}
-
-		info := ModelInfo{Name: model}
-		outputModelInfo(out, *fOpt.format, info)
-
-		for i := range *fOpt.warmup {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
-			_, err := openaiGenerate(ctx, *fOpt.openaiURL, apiKey, model, fOpt, i, plan, &keepAliveForever)
-			cancel()
+		one := func(ctx context.Context, variation int) chatSample {
+			// Serial requests retain the existing lifecycle extension. Concurrent
+			// endpoints manage residency; no worker may unload another's model.
+			var keepAlive *float64
+			if chatConcurrency(fOpt) == 1 {
+				value := float64(-1)
+				if variation >= *fOpt.warmup && (variation-*fOpt.warmup)%*fOpt.epochs == *fOpt.epochs-1 {
+					value = 0
+				}
+				keepAlive = &value
+			}
+			s := chatSample{Started: time.Now()}
+			m, err := openaiGenerate(ctx, *fOpt.openaiURL, apiKey, model, fOpt, variation, plan, keepAlive)
+			s.Finished, s.Err = time.Now(), err
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "WARNING: Warmup %d/%d for %s failed: %v\n", i+1, *fOpt.warmup, model, err)
-			} else if *fOpt.debug {
-				fmt.Fprintf(os.Stderr, "Warmup %d/%d for %s complete\n", i+1, *fOpt.warmup, model)
+				return s
 			}
-		}
-
-		hasTimings := false
-		shortCount := 0
-		for epoch := range *fOpt.epochs {
-			var oaiMetrics *openaiMetrics
-			var err error
-			short := false
-
-			isLast := epoch == *fOpt.epochs-1
-			ka := &keepAliveForever
-			if isLast {
-				ka = &keepAliveUnload
+			s.Started, s.Finished = m.Started, m.Started.Add(m.TotalDuration)
+			s.TTFT, s.PromptTokens, s.OutputTokens = m.TTFT, m.PromptTokens, m.CompletionTokens
+			s.FinishReason, s.Text = m.FinishReason, m.Text
+			if m.HasCachedTokens {
+				s.CachedPromptTokens = &m.CachedTokens
 			}
-
-			for attempt := range maxShortResponseRetries + 1 {
-				variation := benchmarkPromptVariation(*fOpt.warmup, *fOpt.epochs, epoch, attempt)
-				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
-				oaiMetrics, err = openaiGenerate(ctx, *fOpt.openaiURL, apiKey, model, fOpt, variation, plan, ka)
-				cancel()
-
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "ERROR: Couldn't generate with model '%s': %v\n", model, err)
-					break
-				}
-
-				short = *fOpt.maxTokens > 0 && oaiMetrics.CompletionTokens < *fOpt.maxTokens
-				if !short || attempt == maxShortResponseRetries {
-					break
-				}
-
-				if *fOpt.debug {
-					fmt.Fprintf(os.Stderr, "Short response (%d/%d tokens), retrying with different prompt (attempt %d/%d)\n",
-						oaiMetrics.CompletionTokens, *fOpt.maxTokens, attempt+1, maxShortResponseRetries)
-				}
+			if m.TTFT > 0 {
+				s.Metrics = append(s.Metrics, Metrics{Model: model, Step: "generate", Count: m.CompletionTokens, Duration: m.TotalDuration - m.TTFT})
 			}
-
-			if err != nil || oaiMetrics == nil {
-				continue
-			}
-
-			if short {
-				shortCount++
-				if *fOpt.debug {
-					fmt.Fprintf(os.Stderr, "WARNING: Short response (%d/%d tokens) after %d retries for epoch %d\n",
-						oaiMetrics.CompletionTokens, *fOpt.maxTokens, maxShortResponseRetries, epoch+1)
-				}
-			}
-
-			// Client-derived everywhere; within 0.1% of llama-server's own figure.
-			metrics := []Metrics{
-				{
-					Model:    model,
-					Step:     "generate",
-					Count:    oaiMetrics.CompletionTokens,
-					Duration: oaiMetrics.TotalDuration - oaiMetrics.TTFT,
-				},
-			}
-
-			// Server-only: time-to-first-token also carries setup, queueing
-			// and load. A silent server gets no prefill row, just ttft.
-			if oaiMetrics.HasTimings {
-				hasTimings = true
-				prefill := Metrics{
-					Model:    model,
-					Step:     "prefill",
-					Count:    oaiMetrics.ServerPromptTokens,
-					Duration: time.Duration(oaiMetrics.ServerPromptMS * float64(time.Millisecond)),
-				}
-				if oaiMetrics.HasCachedTokens {
-					cached := oaiMetrics.CachedTokens
-					prefill.CachedPromptCount = &cached
-				}
-				metrics = append(metrics, prefill,
-					Metrics{
-						Model:    model,
-						Step:     "generate_server",
-						Count:    oaiMetrics.ServerPredictedTokens,
-						Duration: time.Duration(oaiMetrics.ServerPredictedMS * float64(time.Millisecond)),
-					},
+			if m.HasTimings {
+				s.Metrics = append(s.Metrics,
+					Metrics{Model: model, Step: "prefill", Count: m.ServerPromptTokens, CachedPromptCount: s.CachedPromptTokens, Duration: time.Duration(m.ServerPromptMS * float64(time.Millisecond))},
+					Metrics{Model: model, Step: "generate_server", Count: m.ServerPredictedTokens, Duration: time.Duration(m.ServerPredictedMS * float64(time.Millisecond))},
 				)
 			}
-
-			metrics = append(metrics,
-				Metrics{
-					Model:    model,
-					Step:     "ttft",
-					Count:    1,
-					Duration: oaiMetrics.TTFT,
-				},
-				Metrics{
-					Model:    model,
-					Step:     "total",
-					Count:    1,
-					Duration: oaiMetrics.TotalDuration,
-				},
-			)
-
-			OutputMetrics(out, *fOpt.format, metrics, *fOpt.verbose)
-
-			if *fOpt.debug && *fOpt.promptTokens > 0 {
-				fmt.Fprintf(os.Stderr, "Generated prompt targeting ~%d tokens (actual prompt_tokens: %d)\n",
-					*fOpt.promptTokens, oaiMetrics.PromptTokens)
+			if m.TTFT > 0 {
+				s.Metrics = append(s.Metrics, Metrics{Model: model, Step: "ttft", Count: 1, Duration: m.TTFT})
 			}
+			s.Metrics = append(s.Metrics, Metrics{Model: model, Step: "total", Count: 1, Duration: m.TotalDuration})
+			return s
 		}
-
-		if !hasTimings {
-			fmt.Fprintf(os.Stderr, "# NOTE: Server reported no timings; no prefill rate available (see ttft)\n")
+		if err := warmupChat(fOpt, model, one); err != nil {
+			return err
 		}
-
-		if shortCount > 0 {
-			fmt.Fprintf(os.Stderr, "WARNING: %d/%d epochs for '%s' had short responses (<%d tokens). Generation metrics may be unreliable.\n",
-				shortCount, *fOpt.epochs, model, *fOpt.maxTokens)
+		outputModelInfo(out, *fOpt.format, ModelInfo{Name: model})
+		if err := benchmarkChatRequests(fOpt, model, out, one); err != nil {
+			return err
 		}
 	}
-
 	return nil
 }
 
@@ -1265,7 +1148,8 @@ func main() {
 		decisionURL:  flag.String("decision-url", "", "External System One endpoint (server manages model loading)"),
 		decisionFile: flag.String("decision", "", "Decision JSONL corpus for /v1/systemone (instead of chat)"),
 		decisionMode: flag.String("decision-mode", "score", "Decision label policy: score reports accuracy; regression requires 100%"),
-		concurrency:  flag.Int("concurrency", 1, "Maximum in-flight requests (currently requires -decision; 1 = serial)"),
+		concurrency:  flag.Int("concurrency", 1, "Maximum in-flight requests (1 = serial)"),
+		retries:      flag.Int("retries", maxShortResponseRetries, "Retries for short chat responses (0 = no retries)"),
 	}
 
 	flag.Usage = func() {
@@ -1283,14 +1167,14 @@ func main() {
 	if *fOpt.decisionFile != "" {
 		flag.Visit(func(f *flag.Flag) {
 			switch f.Name {
-			case "p", "max-tokens", "temperature", "seed", "api-key":
+			case "p", "max-tokens", "temperature", "seed", "api-key", "retries":
 				fmt.Fprintf(os.Stderr, "ERROR: -%s does not apply to -decision\n", f.Name)
 				os.Exit(1)
 			}
 		})
 	} else {
 		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "concurrency" || f.Name == "decision-mode" || f.Name == "decision-url" {
+			if f.Name == "decision-mode" || f.Name == "decision-url" {
 				fmt.Fprintf(os.Stderr, "ERROR: -%s requires -decision\n", f.Name)
 				os.Exit(1)
 			}
