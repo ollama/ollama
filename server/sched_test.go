@@ -2232,6 +2232,7 @@ type mockLlm struct {
 	vramSize          uint64
 	totalSize         uint64
 	contextLength     int
+	numParallel       int
 	vramByGPU         map[ml.DeviceID]uint64
 
 	// loadErr, if non-nil, is returned from Load() to simulate a post-spawn
@@ -2305,6 +2306,7 @@ func (s *mockLlm) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo { return n
 func (s *mockLlm) HasExited() bool                                    { return false }
 func (s *mockLlm) GetActiveDeviceIDs() []ml.DeviceID                  { return nil }
 func (s *mockLlm) ContextLength() int                                 { return s.contextLength }
+func (s *mockLlm) NumParallel() int                                   { return s.numParallel }
 
 func TestRunnerCanBeEvicted(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)

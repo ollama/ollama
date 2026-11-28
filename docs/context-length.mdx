@@ -36,6 +36,8 @@ For best performance, use the maximum context length for a model, and avoid offl
 ollama ps
 ```
 ```
-NAME             ID              SIZE      PROCESSOR    CONTEXT    UNTIL
-gemma4:latest    c6eb396dbd59    9.6 GB    100% GPU     131072     2 minutes from now
+NAME             ID              SIZE      PROCESSOR    CONTEXT    PARALLEL    RUNNER    UNTIL
+gemma4:latest     c6eb396dbd59    9.6 GB    100% GPU     131072     1           mlx       2 minutes from now
 ```
+
+`PARALLEL` shows how many requests the loaded runner can process concurrently, whether selected automatically or set with `OLLAMA_NUM_PARALLEL`.

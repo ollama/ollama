@@ -38,6 +38,7 @@ type Client struct {
 	port                int
 	modelName           string
 	contextLength       atomic.Int64
+	numParallel         atomic.Int64
 	softContextLength   int // recommended limit to avoid poor performance
 	numCtxAuto          bool
 	memory              atomic.Uint64
@@ -313,6 +314,10 @@ func (c *Client) ContextLength() int {
 	return int(c.contextLength.Load())
 }
 
+func (c *Client) NumParallel() int {
+	return int(c.numParallel.Load())
+}
+
 func (c *Client) reportedContextLength(modelContextLength int) int {
 	if c.softContextLength > 0 && (modelContextLength == 0 || c.softContextLength < modelContextLength) {
 		return c.softContextLength
@@ -580,6 +585,7 @@ type statusResponse struct {
 	Status        int
 	Progress      int
 	ContextLength int
+	NumParallel   int
 	Memory        uint64
 
 	// EmbeddingDimensions lists the model's trained matryoshka truncation
@@ -619,6 +625,7 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 
 	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
+	c.numParallel.Store(int64(status.NumParallel))
 	c.memory.Store(status.Memory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 

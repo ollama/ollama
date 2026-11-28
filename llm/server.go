@@ -75,6 +75,8 @@ type LlamaServer interface {
 	GetDeviceInfos(ctx context.Context) []ml.DeviceInfo
 	HasExited() bool
 	ContextLength() int
+	// NumParallel returns the maximum concurrent requests, or zero if unknown.
+	NumParallel() int
 }
 
 type LlamaServerConfig struct {

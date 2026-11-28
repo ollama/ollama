@@ -731,6 +731,9 @@ components:
         context_length:
           type: integer
           description: Context length for the running model
+        num_parallel:
+          type: integer
+          description: Maximum number of requests the runner can process concurrently, whether selected automatically or configured explicitly. Zero if unknown.
     PsResponse:
       type: object
       properties:
@@ -1739,6 +1742,7 @@ paths:
                     expires_at: "2025-10-17T16:47:07.93355-07:00"
                     size_vram: 5333539264
                     context_length: 4096
+                    num_parallel: 4
   /api/show:
     post:
       summary: Show model details

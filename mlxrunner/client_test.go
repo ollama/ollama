@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
@@ -14,6 +17,36 @@ import (
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestClientPingNumParallel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"automatic", `{"NumParallel":8}`, 8},
+		{"explicit", `{"NumParallel":3}`, 3},
+		{"serial", `{"NumParallel":1}`, 1},
+		{"older runner", `{}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/status" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c := Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+			if err := c.Ping(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.NumParallel(); got != tc.want {
+				t.Fatalf("NumParallel = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestRequestGrammar(t *testing.T) {
 	schema := `{"type":"object","properties":{"answer":{"type":"string"}}}`

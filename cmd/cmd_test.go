@@ -835,47 +835,72 @@ func TestRunEmbeddingModel(t *testing.T) {
 }
 
 func TestListRunningHandlerShowsRunner(t *testing.T) {
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/ps" || r.Method != http.MethodGet {
-			http.NotFound(w, r)
-			return
-		}
+	for _, tt := range []struct {
+		name     string
+		parallel int
+		want     string
+	}{
+		{"serial", 1, "1"},
+		{"parallel", 4, "4"},
+		{"unknown", 0, "-"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/ps" || r.Method != http.MethodGet {
+					http.NotFound(w, r)
+					return
+				}
 
-		if err := json.NewEncoder(w).Encode(api.ProcessResponse{
-			Models: []api.ProcessModelResponse{
-				{
-					Name:          "test-model:latest",
-					Model:         "test-model:latest",
-					Digest:        "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
-					Size:          1024,
-					SizeVRAM:      1024,
-					ContextLength: 4096,
-					Runner:        "mlx",
-					ExpiresAt:     time.Now().Add(time.Hour),
-				},
-			},
-		}); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	}))
-	t.Setenv("OLLAMA_HOST", mockServer.URL)
-	t.Cleanup(mockServer.Close)
+				if err := json.NewEncoder(w).Encode(api.ProcessResponse{
+					Models: []api.ProcessModelResponse{
+						{
+							Name:          "test-model:latest",
+							Model:         "test-model:latest",
+							Digest:        "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+							Size:          1024,
+							SizeVRAM:      1024,
+							ContextLength: 4096,
+							NumParallel:   tt.parallel,
+							Runner:        "mlx",
+							ExpiresAt:     time.Now().Add(time.Hour),
+						},
+					},
+				}); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+				}
+			}))
+			t.Setenv("OLLAMA_HOST", mockServer.URL)
+			t.Cleanup(mockServer.Close)
 
-	cmd := &cobra.Command{}
-	cmd.SetContext(t.Context())
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
 
-	var err error
-	got := captureStdout(t, func() {
-		err = ListRunningHandler(cmd, nil)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+			var err error
+			got := captureStdout(t, func() {
+				err = ListRunningHandler(cmd, nil)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	for _, want := range []string{"CONTEXT", "RUNNER", "abcdef123456", "mlx"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("output missing %q:\n%s", want, got)
-		}
+			for _, want := range []string{"CONTEXT", "PARALLEL", "RUNNER", "abcdef123456", "mlx"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("output missing %q:\n%s", want, got)
+				}
+			}
+			lines := strings.Split(strings.TrimSpace(got), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("expected a header and one model, got:\n%s", got)
+			}
+			header := strings.Join(strings.Fields(lines[0]), " ")
+			if want := "NAME ID SIZE PROCESSOR CONTEXT PARALLEL RUNNER UNTIL"; header != want {
+				t.Fatalf("header = %q, want %q", header, want)
+			}
+			row := strings.Join(strings.Fields(lines[1]), " ")
+			if want := "100% GPU 4096 " + tt.want + " mlx"; !strings.Contains(row, want) {
+				t.Fatalf("row missing %q: %s", want, row)
+			}
+		})
 	}
 }
 
