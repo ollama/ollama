@@ -32,9 +32,11 @@ func inkling2Audio(data []byte) bool {
 	return len(data) >= 2 && data[0] == 0xff && data[1]&0xe0 == 0xe0
 }
 
+// Inkling has no off level: reasoning_effort 0 still writes a level-0 thought
+// frame, so an explicit off resolves to the lowest usable level instead.
 func (*inkling2Renderer) Thinking() *model.Thinking {
 	return &model.Thinking{
-		Values:  []any{false, true, "none", "minimal", "low", "medium", "high", "xhigh", "max"},
+		Values:  []any{"minimal", "low", "medium", "high", "xhigh", "max"},
 		Default: "high",
 	}
 }

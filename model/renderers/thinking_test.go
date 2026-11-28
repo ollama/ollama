@@ -31,6 +31,9 @@ func TestResolveThinking(t *testing.T) {
 		{"off default is not lost", &model.Thinking{Values: []any{false, true}, Default: false}, "low", false},
 		{"fixed thinking uses minimum for explicit off", &model.Thinking{Values: []any{true}, Default: true}, false, true},
 		{"named thinking uses lowest level for explicit off", &model.Thinking{Values: []any{"low", "medium", "high"}, Default: "medium"}, false, "low"},
+		{"inkling2 explicit off uses lowest level", ThinkingForRenderer("inkling2"), false, "minimal"},
+		{"inkling2 keeps a named level", ThinkingForRenderer("inkling2"), "high", "high"},
+		{"inkling2 does not advertise off", ThinkingForRenderer("inkling2"), "none", "high"},
 		{"unknown retains explicit off", nil, false, false},
 		{"known nonthinking default", &model.Thinking{Values: []any{false}, Default: false}, nil, false},
 	} {
