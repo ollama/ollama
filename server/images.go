@@ -1750,6 +1750,14 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 // structured in a way that makes this easy, so this will have to do for now.
 var testMakeRequestDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
+var registryTransport = func() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Retire silent HTTP/2 connections so a retried pull can reach the registry
+	// on a new connection. Healthy blob transfers can run indefinitely.
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second}
+	return tr
+}()
+
 var errBlockedRedirect = errors.New("blocked redirect to a different host")
 
 // isAllowedHost reports whether host may receive cross-host redirects.
@@ -1823,9 +1831,10 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 
 	c := &http.Client{
 		CheckRedirect: checkRedirect,
+		Transport:     registryTransport,
 	}
 	if testMakeRequestDialContext != nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr := registryTransport.Clone()
 		tr.DialContext = testMakeRequestDialContext
 		c.Transport = tr
 	}
