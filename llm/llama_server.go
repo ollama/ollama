@@ -1599,6 +1599,55 @@ func (s *llamaServerRunner) schemaGrammar(ctx context.Context, schema json.RawMe
 	return lsRes.Grammar, nil
 }
 
+// breakSplitPreservedTags keeps a preserved tag (for example "</think>")
+// that the model wrote with ordinary tokens from being parsed as the special
+// token. llama-server streams one token per chunk and renders a preserved
+// special token as its whole text in one chunk, so a tag that only appears
+// once previous chunks are joined to this one was written as plain text (for
+// example while the model explains its own tags).
+//
+// A zero-width space at the chunk boundary hides the decoration from the
+// builtin parsers while leaving the visible text unchanged. tail holds the
+// trailing bytes of the text already emitted so a tag split across a chunk
+// boundary can be detected.
+const zeroWidthSpace = "\u200b"
+
+func breakSplitPreservedTags(tail *string, content string, tags []string) string {
+	if content == "" || len(tags) == 0 {
+		return content
+	}
+
+	joined := *tail + content
+	for _, tag := range tags {
+		if tag == "" {
+			continue
+		}
+		for from := 0; ; {
+			i := strings.Index(joined[from:], tag)
+			if i < 0 {
+				break
+			}
+			i += from
+			if i < len(*tail) && i+len(tag) > len(*tail) {
+				content = zeroWidthSpace + content
+				joined = *tail + content
+				break
+			}
+			from = i + 1
+		}
+	}
+
+	keep := 0
+	for _, tag := range tags {
+		keep = max(keep, len(tag)-1)
+	}
+	if len(joined) > keep {
+		joined = joined[len(joined)-keep:]
+	}
+	*tail = joined
+	return content
+}
+
 func llamaServerPreservedTokens(parserTokens []string, toolCallTag string) []string {
 	tokens := append([]string{}, parserTokens...)
 	tokens = append(tokens, llamaServerPreservedTokensForToolTag(toolCallTag)...)
@@ -1864,6 +1913,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	var tokenRepeat int
 	var finalResp CompletionResponse
 	var hasFinalResp bool
+	var splitTagTail string
 
 	for scanner.Scan() {
 		select {
@@ -1900,6 +1950,8 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 				slog.Debug("prediction aborted, token repeat limit reached")
 				return fmt.Errorf("prediction aborted, token repeat limit reached")
 			}
+
+			lsResp.Content = breakSplitPreservedTags(&splitTagTail, lsResp.Content, lsReq.PreservedTokens)
 
 			if lsResp.Content != "" && !lsResp.Stop {
 				fn(CompletionResponse{
