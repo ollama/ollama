@@ -1623,6 +1623,69 @@ func TestGenerateChat(t *testing.T) {
 			t.Errorf("mismatch (-got +want):\n%s", diff)
 		}
 	})
+
+	t.Run("zero eval duration ensures metrics in json", func(t *testing.T) {
+		mock.CompletionFn = nil
+		mock.CompletionResponse = llm.CompletionResponse{
+			Done:               true,
+			DoneReason:         llm.DoneReasonStop,
+			PromptEvalCount:    2,
+			PromptEvalDuration: 0,
+			EvalCount:          1,
+			EvalDuration:       0,
+			Content:            "",
+		}
+
+		// non-streaming
+		streamFalse := false
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model: "test",
+			Messages: []api.Message{
+				{Role: "user", Content: "say nothing"},
+			},
+			Stream: &streamFalse,
+		})
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", w.Code)
+		}
+
+		var raw map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := raw["eval_duration"]; !ok {
+			t.Errorf("expected eval_duration in JSON response when eval_count > 0, got body: %s", w.Body.String())
+		}
+		if _, ok := raw["prompt_eval_duration"]; !ok {
+			t.Errorf("expected prompt_eval_duration in JSON response when prompt_eval_count > 0, got body: %s", w.Body.String())
+		}
+
+		// streaming
+		wStream := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model: "test",
+			Messages: []api.Message{
+				{Role: "user", Content: "say nothing"},
+			},
+		})
+
+		if wStream.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", wStream.Code)
+		}
+
+		var rawStream map[string]any
+		lines := strings.Split(strings.TrimSpace(wStream.Body.String()), "\n")
+		lastLine := lines[len(lines)-1]
+		if err := json.Unmarshal([]byte(lastLine), &rawStream); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := rawStream["eval_duration"]; !ok {
+			t.Errorf("expected eval_duration in streaming JSON response when eval_count > 0, got line: %s", lastLine)
+		}
+		if _, ok := rawStream["prompt_eval_duration"]; !ok {
+			t.Errorf("expected prompt_eval_duration in streaming JSON response when prompt_eval_count > 0, got line: %s", lastLine)
+		}
+	})
 }
 
 func TestGenerate(t *testing.T) {
@@ -2061,6 +2124,65 @@ func TestGenerate(t *testing.T) {
 
 		if diff := cmp.Diff(w.Body.String(), `{"error":"rate limit exceeded"}`); diff != "" {
 			t.Errorf("mismatch (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("zero eval duration ensures metrics in json", func(t *testing.T) {
+		mock.CompletionFn = nil
+		mock.CompletionResponse = llm.CompletionResponse{
+			Done:               true,
+			DoneReason:         llm.DoneReasonStop,
+			PromptEvalCount:    2,
+			PromptEvalDuration: 0,
+			EvalCount:          1,
+			EvalDuration:       0,
+			Content:            "",
+		}
+
+		// non-streaming
+		streamFalse := false
+		w := createRequest(t, s.GenerateHandler, api.GenerateRequest{
+			Model:  "test",
+			Prompt: "say nothing",
+			Stream: &streamFalse,
+		})
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", w.Code)
+		}
+
+		var raw map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := raw["eval_duration"]; !ok {
+			t.Errorf("expected eval_duration in JSON response when eval_count > 0, got body: %s", w.Body.String())
+		}
+		if _, ok := raw["prompt_eval_duration"]; !ok {
+			t.Errorf("expected prompt_eval_duration in JSON response when prompt_eval_count > 0, got body: %s", w.Body.String())
+		}
+
+		// streaming
+		wStream := createRequest(t, s.GenerateHandler, api.GenerateRequest{
+			Model:  "test",
+			Prompt: "say nothing",
+		})
+
+		if wStream.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", wStream.Code)
+		}
+
+		var rawStream map[string]any
+		lines := strings.Split(strings.TrimSpace(wStream.Body.String()), "\n")
+		lastLine := lines[len(lines)-1]
+		if err := json.Unmarshal([]byte(lastLine), &rawStream); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := rawStream["eval_duration"]; !ok {
+			t.Errorf("expected eval_duration in streaming JSON response when eval_count > 0, got line: %s", lastLine)
+		}
+		if _, ok := rawStream["prompt_eval_duration"]; !ok {
+			t.Errorf("expected prompt_eval_duration in streaming JSON response when prompt_eval_count > 0, got line: %s", lastLine)
 		}
 	})
 }
