@@ -1185,7 +1185,1249 @@ components:
         error:
           type: string
           description: Error message describing what went wrong
+    LegacyEmbeddingRequest:
+      type: object
+      required:
+        - model
+        - prompt
+      properties:
+        model:
+          type: string
+        prompt:
+          type: string
+          description: Text to embed. Use `/api/embed` to embed several inputs at once.
+        options:
+          $ref: "#/components/schemas/ModelOptions"
+        keep_alive:
+          type: string
+          description: How long to keep the model loaded after the request, for example `5m`.
+    LegacyEmbeddingResponse:
+      type: object
+      properties:
+        embedding:
+          type: array
+          items:
+            type: number
+            format: float
+    UserResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+        name:
+          type: string
+        bio:
+          type: string
+        avatarurl:
+          type: string
+        firstname:
+          type: string
+        lastname:
+          type: string
+        plan:
+          type: string
+          description: Account plan, for example `free` or `pro`.
+    ModelRecommendation:
+      type: object
+      additionalProperties: true
+      description: A recommended model together with the metadata used to rank it.
+    ModelRecommendationMappings:
+      type: object
+      additionalProperties: true
+      description: App-specific model preferences keyed by app name.
+    ModelRecommendationsResponse:
+      type: object
+      properties:
+        recommendations:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelRecommendation"
+        mappings:
+          $ref: "#/components/schemas/ModelRecommendationMappings"
+    OpenAIUsage:
+      type: object
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+        prompt_tokens_details:
+          type: object
+          properties:
+            cached_tokens:
+              type: integer
+    OpenAIFunctionCall:
+      type: object
+      properties:
+        name:
+          type: string
+        arguments:
+          type: string
+          description: JSON-encoded arguments for the function.
+    OpenAIToolCall:
+      type: object
+      properties:
+        id:
+          type: string
+        index:
+          type: integer
+        type:
+          type: string
+          enum:
+            - function
+        function:
+          $ref: "#/components/schemas/OpenAIFunctionCall"
+    OpenAITool:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - function
+        function:
+          type: object
+          properties:
+            name:
+              type: string
+            description:
+              type: string
+            parameters:
+              type: object
+              additionalProperties: true
+    OpenAIMessage:
+      type: object
+      required:
+        - role
+      properties:
+        role:
+          type: string
+          enum:
+            - system
+            - developer
+            - user
+            - assistant
+            - tool
+        content:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                additionalProperties: true
+        reasoning:
+          type: string
+        name:
+          type: string
+        tool_call_id:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenAIToolCall"
+    OpenAIChatCompletionRequest:
+      type: object
+      required:
+        - model
+        - messages
+      properties:
+        model:
+          type: string
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenAIMessage"
+        stream:
+          type: boolean
+          default: false
+        stream_options:
+          type: object
+          properties:
+            include_usage:
+              type: boolean
+        max_tokens:
+          type: integer
+        seed:
+          type: integer
+        stop:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        temperature:
+          type: number
+        top_p:
+          type: number
+        frequency_penalty:
+          type: number
+        presence_penalty:
+          type: number
+        response_format:
+          type: object
+          properties:
+            type:
+              type: string
+              enum:
+                - text
+                - json_object
+                - json_schema
+            json_schema:
+              type: object
+              additionalProperties: true
+        tools:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenAITool"
+        reasoning_effort:
+          type: string
+        logprobs:
+          type: boolean
+        top_logprobs:
+          type: integer
+        keep_alive:
+          type: string
+          description: Ollama extension that controls how long the model stays loaded.
+    OpenAIChoice:
+      type: object
+      properties:
+        index:
+          type: integer
+        message:
+          $ref: "#/components/schemas/OpenAIMessage"
+        finish_reason:
+          type: string
+          nullable: true
+          enum:
+            - stop
+            - length
+            - tool_calls
+            - null
+        logprobs:
+          type: object
+          additionalProperties: true
+    OpenAIChatCompletion:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: chat.completion
+        created:
+          type: integer
+        model:
+          type: string
+        system_fingerprint:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenAIChoice"
+        usage:
+          $ref: "#/components/schemas/OpenAIUsage"
+        timings:
+          type: object
+          additionalProperties: true
+    OpenAIChunkChoice:
+      type: object
+      properties:
+        index:
+          type: integer
+        delta:
+          $ref: "#/components/schemas/OpenAIMessage"
+        finish_reason:
+          type: string
+          nullable: true
+        logprobs:
+          type: object
+          additionalProperties: true
+    OpenAIChatCompletionChunk:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: chat.completion.chunk
+        created:
+          type: integer
+        model:
+          type: string
+        system_fingerprint:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenAIChunkChoice"
+        usage:
+          $ref: "#/components/schemas/OpenAIUsage"
+        timings:
+          type: object
+          additionalProperties: true
+    OpenAICompletionRequest:
+      type: object
+      required:
+        - model
+        - prompt
+      properties:
+        model:
+          type: string
+        prompt:
+          type: string
+        stream:
+          type: boolean
+          default: false
+        max_tokens:
+          type: integer
+        temperature:
+          type: number
+        top_p:
+          type: number
+        stop:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        suffix:
+          type: string
+        seed:
+          type: integer
+    OpenAICompletionChoice:
+      type: object
+      properties:
+        text:
+          type: string
+        index:
+          type: integer
+        finish_reason:
+          type: string
+          nullable: true
+        logprobs:
+          type: object
+          additionalProperties: true
+    OpenAICompletion:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: text_completion
+        created:
+          type: integer
+        model:
+          type: string
+        system_fingerprint:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenAICompletionChoice"
+        usage:
+          $ref: "#/components/schemas/OpenAIUsage"
+        timings:
+          type: object
+          additionalProperties: true
+    OpenAIEmbeddingRequest:
+      type: object
+      required:
+        - model
+        - input
+      properties:
+        model:
+          type: string
+        input:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+            - type: array
+              items:
+                type: integer
+        dimensions:
+          type: integer
+        encoding_format:
+          type: string
+          enum:
+            - float
+            - base64
+          default: float
+    OpenAIEmbedding:
+      type: object
+      properties:
+        object:
+          type: string
+          example: embedding
+        embedding:
+          oneOf:
+            - type: array
+              items:
+                type: number
+                format: float
+            - type: string
+              description: Base64-encoded float32 values when `encoding_format` is `base64`.
+        index:
+          type: integer
+    OpenAIEmbeddingList:
+      type: object
+      properties:
+        object:
+          type: string
+          example: list
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenAIEmbedding"
+        model:
+          type: string
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+    OpenAIModel:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: model
+        created:
+          type: integer
+        owned_by:
+          type: string
+    OpenAIModelList:
+      type: object
+      properties:
+        object:
+          type: string
+          example: list
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenAIModel"
+    OpenAIResponsesRequest:
+      type: object
+      required:
+        - model
+        - input
+      properties:
+        model:
+          type: string
+        input:
+          description: A string or an array of Responses API input items.
+        instructions:
+          type: string
+        stream:
+          type: boolean
+          default: false
+        tools:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        previous_response_id:
+          type: string
+        store:
+          type: boolean
+        max_output_tokens:
+          type: integer
+      additionalProperties: true
+    OpenAIResponse:
+      type: object
+      additionalProperties: true
+      description: A Responses API object, or a `response.*` server-sent event when streaming.
+    AnthropicMessagesRequest:
+      type: object
+      required:
+        - model
+        - messages
+      properties:
+        model:
+          type: string
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        system:
+          description: A string or an array of content blocks.
+        max_tokens:
+          type: integer
+        stream:
+          type: boolean
+          default: false
+        temperature:
+          type: number
+        top_p:
+          type: number
+        stop_sequences:
+          type: array
+          items:
+            type: string
+        tools:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        thinking:
+          type: object
+          additionalProperties: true
+      additionalProperties: true
+    AnthropicMessagesResponse:
+      type: object
+      additionalProperties: true
+      description: An Anthropic Messages object, or a stream of `message_*` server-sent events.
+    AudioTranscriptionRequest:
+      type: object
+      required:
+        - file
+        - model
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Audio file to transcribe.
+        model:
+          type: string
+        language:
+          type: string
+          description: ISO-639-1 code of the spoken language. Detected when omitted.
+        prompt:
+          type: string
+        response_format:
+          type: string
+          enum:
+            - json
+            - text
+            - verbose_json
+          default: json
+        temperature:
+          type: number
+        stream:
+          type: boolean
+          default: false
+    AudioTranslationRequest:
+      type: object
+      required:
+        - file
+        - model
+      properties:
+        file:
+          type: string
+          format: binary
+          description: Audio file to translate.
+        model:
+          type: string
+        language:
+          type: string
+          description: ISO-639-1 code of the spoken language. Detected when omitted.
+        to_language:
+          type: string
+          description: Target language. Defaults to English.
+        prompt:
+          type: string
+        response_format:
+          type: string
+          enum:
+            - json
+            - text
+            - verbose_json
+          default: json
+        temperature:
+          type: number
+        stream:
+          type: boolean
+          default: false
+    AudioSpeechRequest:
+      type: object
+      required:
+        - model
+        - input
+      properties:
+        model:
+          type: string
+        input:
+          type: string
+          maxLength: 4096
+        voice:
+          type: string
+        response_format:
+          type: string
+          enum:
+            - wav
+            - pcm
+          default: wav
+        stream_format:
+          type: string
+          enum:
+            - audio
+          default: audio
+        speed:
+          type: number
+          description: Only `1` is supported.
 paths:
+  /:
+    get:
+      summary: Check that the server is running
+      description: Returns a plain-text health check response.
+      operationId: root
+      x-mint:
+        href: /
+        metadata:
+          sidebarTitle: /
+      responses:
+        "200":
+          description: The server is running.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: Ollama is running
+  /api/status:
+    get:
+      summary: Report cloud status
+      description: Reports whether cloud models are disabled on this server and where that setting comes from.
+      operationId: status
+      x-mint:
+        href: /api/status
+        metadata:
+          sidebarTitle: /api/status
+      responses:
+        "200":
+          description: Cloud status for this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+  /api/me:
+    post:
+      summary: Show the signed-in account
+      description: Returns the account signed into this server. Requires a signed-in server; cloud credentials supplied by the caller are ignored.
+      operationId: me
+      x-mint:
+        href: /api/me
+        metadata:
+          sidebarTitle: /api/me
+      responses:
+        "200":
+          description: The signed-in account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserResponse"
+        "401":
+          description: No account is signed in.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  signin_url:
+                    type: string
+        "503":
+          description: Account or plan verification is temporarily unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/signout:
+    post:
+      summary: Sign out
+      description: Disconnects the account signed into this server.
+      operationId: signout
+      x-mint:
+        href: /api/signout
+        metadata:
+          sidebarTitle: /api/signout
+      responses:
+        "200":
+          description: The account was signed out.
+        "401":
+          description: No account is currently signed in.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Signing out failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/user/keys/{encodedKey}:
+    delete:
+      summary: Revoke a user key
+      description: Revokes the public key used to sign in to this server.
+      operationId: deleteUserKey
+      x-mint:
+        href: /api/user/keys/{encodedKey}
+        metadata:
+          sidebarTitle: /api/user/keys/{encodedKey}
+      parameters:
+        - name: encodedKey
+          in: path
+          required: true
+          description: Base64url-encoded public key.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The key was revoked.
+        "401":
+          description: No account is currently signed in.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/embeddings:
+    post:
+      summary: Generate an embedding
+      description: |
+        Legacy single-input embedding endpoint. Prefer `/api/embed`, which accepts several inputs at once and reports usage metrics.
+      operationId: embeddings
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /api/embeddings
+        metadata:
+          sidebarTitle: /api/embeddings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LegacyEmbeddingRequest"
+      responses:
+        "200":
+          description: The embedding for the supplied prompt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyEmbeddingResponse"
+        "400":
+          description: The request body is invalid or the model does not support embeddings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Model not found. Download a local model before making a request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Model loading or embedding failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/experimental/web_search:
+    post:
+      summary: Search the web
+      description: Runs a web search through Ollama's cloud. Experimental; the request and response shapes may change.
+      operationId: webSearchExperimental
+      security:
+        - bearerAuth: []
+      x-mint:
+        href: /api/experimental/web_search
+        metadata:
+          sidebarTitle: /api/experimental/web_search
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebSearchRequest"
+      responses:
+        "200":
+          description: Search results.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebSearchResponse"
+        "400":
+          description: The request body is missing or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: The server is not signed in.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/experimental/web_fetch:
+    post:
+      summary: Fetch a web page
+      description: Fetches and extracts the text of a web page through Ollama's cloud. Experimental; the request and response shapes may change.
+      operationId: webFetchExperimental
+      security:
+        - bearerAuth: []
+      x-mint:
+        href: /api/experimental/web_fetch
+        metadata:
+          sidebarTitle: /api/experimental/web_fetch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebFetchRequest"
+      responses:
+        "200":
+          description: The extracted page content.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebFetchResponse"
+        "400":
+          description: The request body is missing or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: The server is not signed in.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/experimental/model-recommendations:
+    get:
+      summary: List recommended models
+      description: Returns the models this server recommends, plus app-specific model preferences. Experimental; the response shape may change.
+      operationId: modelRecommendationsExperimental
+      x-mint:
+        href: /api/experimental/model-recommendations
+        metadata:
+          sidebarTitle: /api/experimental/model-recommendations
+      responses:
+        "200":
+          description: Recommended models and app mappings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelRecommendationsResponse"
+  /v1/models:
+    get:
+      summary: List models (OpenAI-compatible)
+      description: Lists locally available models in the OpenAI `/v1/models` format.
+      operationId: listOpenAIModels
+      x-mint:
+        href: /v1/models
+        metadata:
+          sidebarTitle: /v1/models
+      responses:
+        "200":
+          description: The available models.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelList"
+  /v1/models/{model}:
+    get:
+      summary: Show a model (OpenAI-compatible)
+      description: Returns one model in the OpenAI `/v1/models` format.
+      operationId: retrieveOpenAIModel
+      x-mint:
+        href: /v1/models/{model}
+        metadata:
+          sidebarTitle: /v1/models/{model}
+      parameters:
+        - name: model
+          in: path
+          required: true
+          description: Model name, optionally including a tag.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The requested model.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModel"
+        "404":
+          description: Model not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/chat/completions:
+    post:
+      summary: Chat (OpenAI-compatible)
+      description: |
+        Chat with a model using the OpenAI Chat Completions format. Supports streaming, tools, structured outputs, and reasoning controls. Set `stream` to `true` to receive `text/event-stream` chunks terminated by `data: [DONE]`.
+      operationId: chatCompletions
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/chat/completions
+        metadata:
+          sidebarTitle: /v1/chat/completions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAIChatCompletionRequest"
+      responses:
+        "200":
+          description: A chat completion, or a stream of completion chunks when `stream` is `true`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIChatCompletion"
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/OpenAIChatCompletionChunk"
+        "400":
+          description: The request is invalid or the model does not support chat.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Model not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Model loading or generation failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/completions:
+    post:
+      summary: Generate text (OpenAI-compatible)
+      description: Generates text using the OpenAI Completions format. Set `stream` to `true` to receive `text/event-stream` chunks.
+      operationId: completions
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/completions
+        metadata:
+          sidebarTitle: /v1/completions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAICompletionRequest"
+      responses:
+        "200":
+          description: A completion, or a stream of completion chunks when `stream` is `true`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAICompletion"
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/OpenAICompletionChoice"
+        "400":
+          description: The request is invalid or the model does not support generation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Model not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/embeddings:
+    post:
+      summary: Generate embeddings (OpenAI-compatible)
+      description: Generates embeddings using the OpenAI Embeddings format.
+      operationId: embeddingsOpenAI
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/embeddings
+        metadata:
+          sidebarTitle: /v1/embeddings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAIEmbeddingRequest"
+      responses:
+        "200":
+          description: One embedding per input.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIEmbeddingList"
+        "400":
+          description: The request is invalid or the model does not support embeddings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Model not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/responses:
+    post:
+      summary: Create a response (OpenAI-compatible)
+      description: |
+        Runs a request using the OpenAI Responses API. Set `stream` to `true` to receive `response.*` server-sent events.
+      operationId: responses
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/responses
+        metadata:
+          sidebarTitle: /v1/responses
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAIResponsesRequest"
+      responses:
+        "200":
+          description: A response object, or a stream of `response.*` server-sent events when `stream` is `true`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIResponse"
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: The request is invalid or the model does not support chat.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Model not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/responses/compact:
+    post:
+      summary: Compact a response history
+      description: "Compacts a Responses API conversation so it fits a smaller context window. Accepts an optional `Content-Encoding: zstd` body."
+      operationId: responsesCompact
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/responses/compact
+        metadata:
+          sidebarTitle: /v1/responses/compact
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAIResponse"
+      responses:
+        "200":
+          description: The compacted response history.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIResponse"
+        "400":
+          description: The request body is invalid or cannot be compacted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/messages:
+    post:
+      summary: Messages (Anthropic-compatible)
+      description: |
+        Chat with a model using the Anthropic Messages format. Set `stream` to `true` to receive `message_*` server-sent events.
+      operationId: messages
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/messages
+        metadata:
+          sidebarTitle: /v1/messages
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnthropicMessagesRequest"
+      responses:
+        "200":
+          description: A Messages object, or a stream of `message_*` server-sent events when `stream` is `true`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesResponse"
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: The request is invalid or the model does not support chat.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Model not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/audio/transcriptions:
+    post:
+      summary: Transcribe audio (OpenAI-compatible)
+      description: Transcribes an audio file to text using the OpenAI transcription format. Uploads are limited to 512 MB and two hours of audio.
+      operationId: audioTranscriptions
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/audio/transcriptions
+        metadata:
+          sidebarTitle: /v1/audio/transcriptions
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/AudioTranscriptionRequest"
+      responses:
+        "200":
+          description: The transcript, in the requested format.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  text:
+                    type: string
+            text/plain:
+              schema:
+                type: string
+        "400":
+          description: The upload is invalid or the model does not support audio input.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: The audio upload exceeds the size limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/audio/translations:
+    post:
+      summary: Translate audio (OpenAI-compatible)
+      description: Translates speech to text in the target language using the OpenAI translation format. Defaults to English.
+      operationId: audioTranslations
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/audio/translations
+        metadata:
+          sidebarTitle: /v1/audio/translations
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/AudioTranslationRequest"
+      responses:
+        "200":
+          description: The translation, in the requested format.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  text:
+                    type: string
+            text/plain:
+              schema:
+                type: string
+        "400":
+          description: The upload is invalid or the model does not support audio input.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: The audio upload exceeds the size limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/audio/speech:
+    post:
+      summary: Generate speech (OpenAI-compatible)
+      description: Generates speech audio from text using the OpenAI speech format.
+      operationId: audioSpeech
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/audio/speech
+        metadata:
+          sidebarTitle: /v1/audio/speech
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AudioSpeechRequest"
+      responses:
+        "200":
+          description: The generated audio.
+          content:
+            audio/wav:
+              schema:
+                type: string
+                format: binary
+            audio/pcm:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: The request is invalid or the model does not support speech output.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/systemone:
     post:
       summary: Answer typed questions
