@@ -38,20 +38,50 @@ func TestFusedShortMatmulRows(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
 		requireMetal(t)
 		// Eight rows in one launch match each row computed alone, for narrow
-		// and wide products; nine rows are declined.
+		// and wide products; more than 64 rows are declined.
 		for _, columns := range []int{128, 2304} {
 			for _, weightType := range []DType{DTypeFloat32, DTypeBFloat16} {
 				const rows, width = 8, 2304
 				w := patternArray(weightType, []int{columns, width}, 0, 0.01, 7, 97)
 				x := patternArray(DTypeBFloat16, []int{rows, width}, 0.1, 0.02, 11, 89)
-				if ShortMatmul(patternArray(DTypeBFloat16, []int{rows + 1, width}, 0, 0.01, 3, 7), w) != nil {
-					t.Fatal("selected the short product for nine rows")
+				if ShortMatmul(patternArray(DTypeBFloat16, []int{65, width}, 0, 0.01, 3, 7), w) != nil {
+					t.Fatal("selected the short product for more than 64 rows")
 				}
 				all := ShortMatmul(x, w).AsType(DTypeFloat32)
 				for m := range rows {
 					alone := ShortMatmul(x.Slice(Slice(m, m+1), Slice()), w).AsType(DTypeFloat32)
 					if err := requireExact("row", alone, all.Slice(Slice(m, m+1), Slice())); err != nil {
 						t.Fatalf("%d columns %v: %v", columns, weightType, err)
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestFusedShortMatmulTiled(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		requireMetal(t)
+		const width, cap = 2304, 30
+		for _, columns := range []int{128, 40000} {
+			w := patternArray(DTypeBFloat16, []int{columns, width}, 0, 0.02, 7, 97)
+			for _, dtype := range []DType{DTypeBFloat16, DTypeFloat32} {
+				for _, rows := range []int{9, 16, 17, 64} {
+					x := patternArray(dtype, []int{rows, width}, 0.1, 0.03, 11, 89)
+					plain := ShortMatmul(x, w)
+					capped := ShortMatmulSoftcap(x, w, cap)
+					if plain == nil || capped == nil {
+						t.Fatalf("tiled kernel did not run for %d rows and %d columns", rows, columns)
+					}
+					for start := 0; start < rows; start += 8 {
+						end := min(start+8, rows)
+						tile := x.Slice(Slice(start, end), Slice())
+						if err := requireExact("plain tile", ShortMatmul(tile, w), plain.Slice(Slice(start, end), Slice())); err != nil {
+							t.Fatal(err)
+						}
+						if err := requireExact("capped tile", ShortMatmulSoftcap(tile, w, cap), capped.Slice(Slice(start, end), Slice())); err != nil {
+							t.Fatal(err)
+						}
 					}
 				}
 			}
@@ -396,6 +426,34 @@ func TestFusedGroupedShortMatmulRejects(t *testing.T) {
 			if run(c) != nil {
 				t.Errorf("%s: accepted", tc.name)
 			}
+		}
+	})
+}
+
+func BenchmarkTiledShortMatmulEager(b *testing.B) {
+	benchmarkTiledShortMatmul(b, false)
+}
+
+func BenchmarkTiledShortMatmulKernel(b *testing.B) {
+	benchmarkTiledShortMatmul(b, true)
+}
+
+func benchmarkTiledShortMatmul(b *testing.B, tiled bool) {
+	benchmarkInklingMetalKernel(b, false, func() func() *Array {
+		const rows, width, columns = 24, 2304, 40000
+		x := patternArray(DTypeBFloat16, []int{rows, width}, 0.1, 0.02, 11, 89)
+		weight := patternArray(DTypeBFloat16, []int{columns, width}, 0, 0.02, 7, 97)
+		Eval(x, weight)
+		return func() *Array {
+			if tiled {
+				return ShortMatmulSoftcap(x, weight, 30)
+			}
+			var projections []*Array
+			for start := 0; start < rows; start += shortMatmulRows {
+				tile := x.Slice(Slice(start, start+shortMatmulRows), Slice())
+				projections = append(projections, ShortMatmulSoftcap(tile, weight, 30))
+			}
+			return Concatenate(projections, 0)
 		}
 	})
 }

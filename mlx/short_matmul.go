@@ -7,10 +7,10 @@ import "math"
 // read of the weight.
 const shortMatmulRows = 8
 
-// ShortMatmul multiplies a few rows x [rows, K] by weight [N, K] transposed,
-// reading the weight once. Each row accumulates in FP32 in the same order
-// whatever the number of rows, so a row's result does not depend on the rows
-// computed with it. The result has the promoted dtype of x and weight.
+// ShortMatmul multiplies x [rows, K] by weight [N, K] transposed in tiles
+// of up to eight rows, reading the weight once per tile. Each row accumulates
+// in FP32 in the same order regardless of the other rows computed with it.
+// The result has the promoted dtype of x and weight.
 // It returns nil when the Metal kernel cannot run.
 func ShortMatmul(x, weight *Array) *Array {
 	return shortMatmulLaunch(x, weight, false, 0)
@@ -27,7 +27,7 @@ func shortMatmulLaunch(x, weight *Array, wide bool, cap float32) *Array {
 		return nil
 	}
 	rows, width, columns := x.Dim(0), x.Dim(1), weight.Dim(0)
-	if rows < 1 || rows > shortMatmulRows || width%8 != 0 || weight.Dim(1) != width || columns < 1 ||
+	if rows < 1 || rows > 64 || width%8 != 0 || weight.Dim(1) != width || columns < 1 ||
 		uint64(weight.Size()) > math.MaxUint32 {
 		return nil
 	}
@@ -49,18 +49,20 @@ func shortMatmulLaunch(x, weight *Array, wide bool, cap float32) *Array {
 		simdgroups = 2
 	}
 	span := simdgroups * perSimdgroup
+	tileRows := min(rows, shortMatmulRows)
 	result, ok := shortMatmul.applyMetal(gpuLaunch{
 		inputs: []*Array{x, weight},
 		dtypes: []gpuDTypeArg{{"OutT", out}},
 		ints: []gpuIntArg{
-			{"Rows", rows},
+			{"Rows", tileRows},
+			{"Total", rows},
 			{"Width", width},
 			{"Columns", perSimdgroup},
 			{"Staged", staged},
 			{"CapBits", int(math.Float32bits(cap))},
 		},
 		outputs:     []gpuOutputSpec{{"short_matmul", []int32{int32(rows), int32(columns)}, out}},
-		grid:        [3]int{(columns + span - 1) / span * 32 * simdgroups, 1, 1},
+		grid:        [3]int{(columns + span - 1) / span * 32 * simdgroups, (rows + tileRows - 1) / tileRows, 1},
 		threadGroup: [3]int{32 * simdgroups, 1, 1},
 	})
 	if !ok {
@@ -93,6 +95,10 @@ var shortMatmul = &gpuKernel{
 // Each lane reduces 8 consecutive values of every 256 in the same order
 // whether or not the rows are staged, for any row count.
 const uint columns = weight_shape[0];
+const uint rowStart = threadgroup_position_in_grid.y * Rows;
+const uint validRows = Total % Rows == 0 ? uint(Rows) : min(uint(Rows), uint(Total) - rowStart);
+auto input = x + size_t(rowStart) * Width;
+device OutT* output = y + size_t(rowStart) * columns;
 const uint lane = thread_index_in_simdgroup, threads = threads_per_threadgroup.x;
 const uint first = (threadgroup_position_in_grid.x * (threads / 32) + simdgroup_index_in_threadgroup) * Columns;
 threadgroup float staged[Staged ? Rows * 256 : 1];
@@ -102,7 +108,7 @@ for (uint k0 = 0; k0 < Width; k0 += 256) {
     if (Staged) {
         for (uint i = thread_index_in_threadgroup; i < Rows * 256; i += threads) {
             uint k = k0 + i % 256;
-            staged[i] = k < Width ? float(x[(i / 256) * Width + k]) : 0.0f;
+            staged[i] = i / 256 < validRows && k < Width ? float(input[(i / 256) * Width + k]) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -111,12 +117,12 @@ for (uint k0 = 0; k0 < Width; k0 += 256) {
         if (first + c >= columns) break;
         float wv[8];
         load8(weight + size_t(first + c) * Width + k, wv);
-        for (uint m = 0; m < Rows; ++m) {
+        for (uint m = 0; m < validRows; ++m) {
             float xv[8];
             if (Staged) {
                 for (uint j = 0; j < 8; ++j) xv[j] = staged[m * 256 + lane * 8 + j];
             } else {
-                load8(x + m * Width + k, xv);
+                load8(input + m * Width + k, xv);
             }
             for (uint j = 0; j < 8; ++j) acc[c][m] = fma(xv[j], wv[j], acc[c][m]);
         }
@@ -125,9 +131,9 @@ for (uint k0 = 0; k0 < Width; k0 += 256) {
 }
 if (CapBits == 0) {
     for (uint c = 0; c < Columns; ++c) {
-        for (uint m = 0; m < Rows; ++m) {
+        for (uint m = 0; m < validRows; ++m) {
             float sum = simd_sum(acc[c][m]);
-            if (lane == 0 && first + c < columns) y[m * columns + first + c] = OutT(sum);
+            if (lane == 0 && first + c < columns) output[m * columns + first + c] = OutT(sum);
         }
     }
     return;
@@ -135,15 +141,15 @@ if (CapBits == 0) {
 // A capped result's tanh is costly; lane c * Rows + m finishes result (c, m).
 float mine = 0.0f;
 for (uint c = 0; c < Columns; ++c) {
-    for (uint m = 0; m < Rows; ++m) {
+    for (uint m = 0; m < validRows; ++m) {
         float sum = simd_sum(acc[c][m]);
         if (lane == c * Rows + m) mine = sum;
     }
 }
 const uint c = lane / Rows, m = lane % Rows;
-if (c < Columns && first + c < columns) {
+if (c < Columns && m < validRows && first + c < columns) {
     float cap = as_type<float>(CapBits);
-    y[m * columns + first + c] = OutT(metal::precise::tanh(mine / cap) * cap);
+    output[m * columns + first + c] = OutT(metal::precise::tanh(mine / cap) * cap);
 }
 `},
 }

@@ -221,9 +221,9 @@ func (m *targetModel) shortVocabularyProjection(hidden *mlx.Array) *mlx.Array {
 	return projectTarget(m.ShortOutput, hidden.AsType(mlx.DTypeFloat32))
 }
 
-// shortVocabularyLogits is Unembed for short forwards in launches that read
-// the BF16 rows and apply the FP32 softcap to their sums, one per
-// shortTargetRows flattened rows. It returns nil where they cannot run.
+// shortVocabularyLogits applies the BF16 head and FP32 softcap to short
+// forwards. Eligible batches share a tiled launch; larger batches keep
+// eight-row launches. It returns nil where these kernels cannot run.
 func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 	if m.ShortOutput == nil || hidden.NumDims() != 3 || hidden.Dim(1) > shortTargetRows {
 		return nil
@@ -231,6 +231,11 @@ func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 	rows, tokens := hidden.Dim(0), hidden.Dim(1)
 	total := rows * tokens
 	flat := hidden.Reshape(total, hidden.Dim(2))
+	if total > shortTargetRows {
+		if logits := mlx.ShortMatmulSoftcap(flat, m.ShortOutput.Weight, m.config.LogitCap); logits != nil {
+			return logits.Reshape(rows, tokens, logits.Dim(1))
+		}
+	}
 	var tiles []*mlx.Array
 	for begin := 0; begin < total; begin += shortTargetRows {
 		tile := flat

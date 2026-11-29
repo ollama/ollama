@@ -100,11 +100,11 @@ func (e routedExperts) forward(x *mlx.Array) *mlx.Array {
 	flat := x.Reshape(batch*tokens, width)
 	indices, weights := routeExperts(e.routerLogits(x), e.Bias, e.topK, e.routeScale)
 	// The Metal grouped gather reuses each expert when there are at least
-	// four routes per expert on average. Keep short target verification rows
-	// on the width-stable path even if multiple requests share a batch.
+	// four routes per expert on average. Short verification batches keep
+	// their original route order and may share a vector or matrix tile.
 	grouped := e.GateUp.BlockScales != nil && e.Down.BlockScales != nil &&
 		tokens >= 64 && batch*tokens*e.topK/e.Router.Dim(0) >= 4 && mlx.MetalIsAvailable()
-	return e.combine(flat, indices, weights, grouped).Reshape(batch, tokens, width)
+	return e.combine(flat, indices, weights, batch, grouped).Reshape(batch, tokens, width)
 }
 
 // routerLogits returns FP32 router scores, [batch*tokens, experts]. Short
@@ -125,8 +125,8 @@ func (e routedExperts) routerLogits(x *mlx.Array) *mlx.Array {
 
 // combine evaluates the selected experts and sums them for each token.
 // Grouped routes are sorted by expert for the Metal path.
-func (e routedExperts) combine(flat, indices, weights *mlx.Array, grouped bool) *mlx.Array {
-	if out := e.combineQuantized(flat, indices, weights, grouped); out != nil {
+func (e routedExperts) combine(flat, indices, weights *mlx.Array, batch int, grouped bool) *mlx.Array {
+	if out := e.combineQuantized(flat, indices, weights, batch, grouped); out != nil {
 		return out
 	}
 	weighted := e.gateUpInput(flat, indices, weights)
@@ -137,7 +137,7 @@ func (e routedExperts) combine(flat, indices, weights *mlx.Array, grouped bool) 
 // combineQuantized runs NVFP4 or MXFP8 experts with fused Metal epilogues:
 // the gate/up scaling, SwiGLU and down quantization, then the down scaling
 // and the sum over routes. It returns nil where those kernels cannot run.
-func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, grouped bool) *mlx.Array {
+func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch int, grouped bool) *mlx.Array {
 	if !mlx.MetalIsAvailable() || e.GateUp.BlockScales == nil || e.Down.BlockScales == nil ||
 		(e.GateUp.Maxima == nil) != (e.Down.Maxima == nil) || flat.DType() != mlx.DTypeBFloat16 {
 		return nil
@@ -173,6 +173,11 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, group
 		}
 		xmaxStride = 1
 	}
+	if nvfp4 && !grouped && batch >= 4 && rows <= batch*shortTargetRows {
+		if out := e.combineHybridNVFP4(values, xmax, indices, weights); out != nil {
+			return out
+		}
+	}
 	var down, downMax *mlx.Array
 	if nvfp4 && !grouped {
 		// The short gate/up gather finishes the SwiGLU in its epilogue, so
@@ -202,6 +207,26 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, group
 	}
 	inner := e.Down.gather(down, indices, grouped).Reshape(routes, width)
 	return mlx.ExpertSum(inner, downMax, e.Down.Maxima, e.Down.Denominator, indices, inverse, e.topK, nvfp4ActivationDenominator)
+}
+
+func (e routedExperts) combineHybridNVFP4(values, xmax, indices, weights *mlx.Array) *mlx.Array {
+	plan := mlx.NewInklingNVFP4ExpertPlan(indices)
+	if plan == nil {
+		return nil
+	}
+	gate := plan.GateUp(values, e.GateUp.Weight, e.GateUp.BlockScales, xmax, e.GateUp.Maxima, e.GateUp.Denominator,
+		weights, e.gateCap, e.upCap, nvfp4ActivationDenominator)
+	if gate == nil {
+		return nil
+	}
+	down, downMax := mlx.QuantizeNVFP4Activation4Over6(gate, nvfp4ActivationDenominator)
+	down = down.Reshape(indices.Dim(0), e.topK, 1, -1)
+	dots := plan.Down(down, e.Down.Weight, e.Down.BlockScales)
+	if dots == nil {
+		return nil
+	}
+	return mlx.ExpertSum(dots.Reshape(indices.Size(), -1), downMax, e.Down.Maxima, e.Down.Denominator,
+		indices, nil, e.topK, nvfp4ActivationDenominator)
 }
 
 func (e routedExperts) gateUpInput(flat, indices, scores *mlx.Array) *mlx.Array {

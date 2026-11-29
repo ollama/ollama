@@ -3,6 +3,7 @@ package inkling2
 import (
 	"math"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -96,8 +97,14 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 						topK:   topK, gateCap: 4, upCap: 25,
 					}
 					mode := name
+					maxRows := 16
+					// Cross the route-table boundary on devices that support it.
+					if mlx.ShortGatherQMM(mlx.Zeros(mlx.DTypeFloat32, 17, 1, 1, hidden), e.GateUp.Weight, e.GateUp.BlockScales,
+						mlx.Zeros(mlx.DTypeInt32, 17, topK), mode) != nil {
+						maxRows = 17
+					}
 					epilogue := 0
-					for rows := 1; rows <= 16; rows++ {
+					for rows := 1; rows <= maxRows; rows++ {
 						input := make([]float32, rows*hidden)
 						for i := range input {
 							input[i] = float32(random.NormFloat64())
@@ -133,7 +140,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 								epilogue++
 							}
 						}
-						got := e.combine(flat, indices, weights, false).AsType(mlx.DTypeFloat32).Floats()
+						got := e.combine(flat, indices, weights, 1, false).AsType(mlx.DTypeFloat32).Floats()
 						want := stockShortExperts(e, flat, indices, weights).AsType(mlx.DTypeFloat32).Floats()
 						var diff, scale float64
 						same := 0
@@ -154,13 +161,71 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					if nvfp4 {
 						// The epilogue's device gate does not depend on the row count
 						// past one row, so it runs for every multi-row forward or none.
-						t.Logf("the SwiGLU epilogue ran for %d of 15 multi-row forwards", epilogue)
-						if epilogue != 0 && epilogue != 15 {
-							t.Fatalf("the SwiGLU epilogue ran for only %d of 15 multi-row forwards", epilogue)
+						t.Logf("the SwiGLU epilogue ran for %d of %d multi-row forwards", epilogue, maxRows-1)
+						if epilogue != 0 && epilogue != maxRows-1 {
+							t.Fatalf("the SwiGLU epilogue ran for only %d of %d multi-row forwards", epilogue, maxRows-1)
 						}
 					}
 				})
 			})
 		})
 	}
+}
+
+func TestHybridNVFP4ExpertsMatchStockGather(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			// A capability skip is explicit; supported devices must run the
+			// hybrid helper below, not silently pass through the stock path.
+			if mlx.NewInklingNVFP4ExpertPlan(mlx.Zeros(mlx.DTypeInt32, 16, 8)) == nil {
+				t.Skip("hybrid plan unavailable; require the primitive fallback test on this device")
+			}
+			const topK, width = 8, 2304
+			random := rand.New(rand.NewPCG(53, 59))
+			e := routedExperts{
+				Router: mlx.Zeros(mlx.DTypeFloat32, 128, width),
+				GateUp: shortExpertBank(random, true, 128, 2304, width),
+				Down:   shortExpertBank(random, true, 128, width, 1152),
+				topK:   topK, routeScale: 1, gateCap: 4, upCap: 25,
+			}
+			for _, shape := range []struct{ batch, tokens int }{{4, 4}, {16, 5}, {16, 8}} {
+				mlx.Scoped(func() {
+					rows := shape.batch * shape.tokens
+					input := make([]float32, rows*width)
+					for i := range input {
+						input[i] = float32(random.NormFloat64())
+					}
+					x := mlx.FromValues(input, shape.batch, shape.tokens, width).AsType(mlx.DTypeBFloat16)
+					indices, weights := routeExperts(e.routerLogits(x), nil, topK, e.routeScale)
+					flat := x.Reshape(rows, width)
+					values, xmax := mlx.QuantizeNVFP4Activation4Over6(flat.ExpandDims(1).ExpandDims(1), nvfp4ActivationDenominator)
+					hybrid := e.combineHybridNVFP4(values, xmax, indices, weights)
+					if hybrid == nil {
+						t.Fatalf("B%d×%d: 128-bank hybrid helper did not run", shape.batch, shape.tokens)
+					}
+					got := hybrid.AsType(mlx.DTypeFloat32).Floats()
+					forward := e.forward(x).AsType(mlx.DTypeFloat32).Floats()
+					if !slices.Equal(got, forward) {
+						t.Fatalf("B%d×%d: forward and explicit hybrid result differ", shape.batch, shape.tokens)
+					}
+					want := stockShortExperts(e, flat, indices, weights).AsType(mlx.DTypeFloat32).Floats()
+					var diff, magnitude, maxDiff float64
+					mismatches := 0
+					for i, value := range got {
+						d := math.Abs(float64(value) - float64(want[i]))
+						diff += d
+						magnitude += math.Abs(float64(want[i]))
+						maxDiff = max(maxDiff, d)
+						if math.Float32bits(value) != math.Float32bits(want[i]) {
+							mismatches++
+						}
+					}
+					t.Logf("B%d×%d hybrid vs stock: %d/%d different FP32 encodings, max abs %g, L1 %g of %g", shape.batch, shape.tokens, mismatches, len(got), maxDiff, diff, magnitude)
+					if !(diff <= magnitude/1000) {
+						t.Fatalf("B%d×%d: hybrid L1 difference %g of %g exceeds existing short-expert tolerance", shape.batch, shape.tokens, diff, magnitude)
+					}
+				})
+			}
+		})
+	})
 }
