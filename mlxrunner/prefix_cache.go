@@ -51,6 +51,12 @@ type prefixCache struct {
 	limitBytes    int64 // zero uses the default snapshot budget
 	pagedOutBytes int64 // total bytes in paged-out snapshots across the trie
 
+	// Armed when a completed branch capture becomes the marker. The next
+	// admitted lookup consumes it when this cache is the destination or a peer.
+	// Closing the cache clears it. The static snapshot limit, memory-observation
+	// failure fallback, and free-page shortfall override the guard.
+	guardCheckpointUntilLookup bool
+
 	// draftLookahead is how far the draft caches' entries reference past
 	// their own slot; trie keys pack each token with its look-ahead (see key).
 	draftLookahead int
@@ -115,6 +121,7 @@ func (c *prefixCache) beginScore(inputs []int32, items []mediaItem, peers ...*pr
 }
 
 func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, peers ...*prefixCache) *cacheSession {
+	c.guardCheckpointUntilLookup = false
 	c.ensureRoot()
 
 	effInputs := effectiveKeyTokens(inputs, items)
@@ -146,6 +153,7 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 	var source *prefixCache
 	var shared []*trieNode
 	for _, peer := range peers {
+		peer.guardCheckpointUntilLookup = false
 		path, end := peer.sharedPrefix(keys, min(maxReuse, len(keys)), items, plan)
 		if end > prefix {
 			source, shared, prefix = peer, path, end
@@ -670,6 +678,7 @@ func (c *prefixCache) close() {
 	}
 	c.freeAll()
 	c.root, c.activePath, c.pagedOutBytes = nil, nil, 0
+	c.guardCheckpointUntilLookup = false
 }
 
 func (c *prefixCache) minCacheOffset() int {
@@ -797,10 +806,17 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 	// Discarding that would not lower the request's peak.
 	keep := func(c *prefixCache, n *trieNode) bool {
 		if preferred != nil {
-			return preferred[n] > 0
+			if preferred[n] > 0 {
+				return true
+			}
+		} else {
+			last := len(c.activePath) - 1
+			if n == c.activePath[last] || last > 0 && n == c.activePath[last-1] {
+				return true
+			}
 		}
-		last := len(c.activePath) - 1
-		return n == c.activePath[last] || last > 0 && n == c.activePath[last-1]
+		// A branch checkpoint supplies the recurrent row until lookup.
+		return c.guardsCheckpoint(n)
 	}
 	var owner *prefixCache
 	var oldest *trieNode

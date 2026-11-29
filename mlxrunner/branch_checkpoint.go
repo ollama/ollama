@@ -90,6 +90,7 @@ func (c *prefixCache) protectCheckpoint(node *trieNode) {
 		return
 	}
 	if node.protected {
+		// Revalidating the current marker intentionally does not re-arm the guard.
 		c.revalidateCheckpoint(node)
 		return
 	}
@@ -120,10 +121,27 @@ func (c *prefixCache) protectCheckpoint(node *trieNode) {
 		previous.protected = false
 	}
 	node.protected = true
+	c.guardCheckpointUntilLookup = true
 	if mergePrevious {
 		// If node is the child being merged, its marker moves to the survivor.
 		c.evictNode(previous)
 	}
+}
+
+// guardsCheckpoint reports whether node is the armed marker inside the active
+// path or at its frontier below the live cache offset. A completed branch capture
+// arms the guard when it becomes the marker. The next admitted lookup consumes it
+// when this cache is the destination or a peer, and closing the cache clears it.
+// The static snapshot limit, memory-observation failure fallback, and free-page
+// shortfall override the guard.
+func (c *prefixCache) guardsCheckpoint(node *trieNode) bool {
+	if !node.protected || !c.guardCheckpointUntilLookup {
+		return false
+	}
+	i := slices.Index(c.activePath, node)
+	// An idle trim can remove the newer leaves without rewinding the live
+	// caches. A marked boundary below the live offset still needs its row.
+	return i >= 0 && (i < len(c.activePath)-1 || node.endOffset < c.minCacheOffset())
 }
 
 func (c *prefixCache) revalidateCheckpoint(node *trieNode) {
