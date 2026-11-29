@@ -924,7 +924,10 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 		rounds []draftRound
 	}
 	controller := s.drafting.begin(ready)
-	batchedProposals := s.proposeDFlash(ready)
+	batchedProposals := s.proposeDFlash(ready, controller)
+	if batchedProposals == nil {
+		batchedProposals = s.proposeMTP(ready, controller)
+	}
 	var groups []group
 	var plain []*batchSlot
 	for _, slot := range ready {
@@ -1010,25 +1013,34 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 	return err
 }
 
-// proposeDFlash batches full DFlash2 blocks without changing their trained
-// width or the per-request depth policy. Pipeline handoffs, short remaining
+// proposeDFlash shares proposal forwards without changing their trained
+// width or the shared verification depth. Pipeline handoffs, short remaining
 // budgets and singletons continue through the ordinary proposal path. Large
 // prefill tails also run alone rather than padding every peer's feature input.
-func (s *batchScheduler) proposeDFlash(ready []*batchSlot) map[*batchSlot]*draftCandidates {
+func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthController) map[*batchSlot]*draftCandidates {
 	if _, ok := s.r.spec.draft.(dflashBatchModel); !ok {
 		return nil
+	}
+	depth := dflash2Depth
+	if controller != nil {
+		if !controller.block || controller.scheduled == 0 {
+			return nil
+		}
+		depth = controller.scheduled
 	}
 	var slots []*batchSlot
 	var sessions []*dflashDraftSession
 	var current []*mlx.Array
 	for _, slot := range ready {
 		d, ok := slot.request.decoder.(*speculativeDecoder)
-		if !ok || d.inner != nil || !d.s.fixedDepth || d.s.limit != dflash2Depth ||
-			slot.request.output.limit-slot.request.output.generated <= dflash2Depth {
+		if !ok || d.inner != nil || !d.s.enabled ||
+			(!d.s.fixedDepth && (controller == nil || !d.s.depth.block)) ||
+			(d.s.fixedDepth && d.s.limit != dflash2Depth) ||
+			slot.request.output.limit-slot.request.output.generated <= depth {
 			continue
 		}
 		session, ok := d.s.drafter.(*dflashDraftSession)
-		if !ok || session.drafter.blockSize-1 < dflash2Depth || session.ctxOffset+session.pendingCount == 0 || session.pendingCount > dflash2Depth+1 {
+		if !ok || session.drafter.blockSize-1 < depth || session.ctxOffset+session.pendingCount == 0 || session.pendingCount > session.drafter.blockSize {
 			continue
 		}
 		slots = append(slots, slot)
@@ -1038,8 +1050,39 @@ func (s *batchScheduler) proposeDFlash(ready []*batchSlot) map[*batchSlot]*draft
 	if len(slots) < 2 {
 		return nil
 	}
-	candidates := proposeDFlashBatch(sessions, current, dflash2Depth)
-	logutil.Trace("mlx batch draft", "rows", len(slots), "depth", dflash2Depth)
+	candidates := proposeDFlashBatch(sessions, current, depth)
+	logutil.Trace("mlx batch draft", "rows", len(slots), "depth", depth)
+	bySlot := make(map[*batchSlot]*draftCandidates, len(slots))
+	for i, slot := range slots {
+		bySlot[slot] = candidates[i]
+	}
+	return bySlot
+}
+
+// proposeMTP shares autoregressive draft steps using the existing row caches.
+func (s *batchScheduler) proposeMTP(ready []*batchSlot, controller *depthController) map[*batchSlot]*draftCandidates {
+	if controller == nil || controller.block || controller.scheduled == 0 {
+		return nil
+	}
+	depth := controller.scheduled
+	var slots []*batchSlot
+	var sessions []*mtpDraftSession
+	var current []*mlx.Array
+	for _, slot := range ready {
+		d, ok := slot.request.decoder.(*speculativeDecoder)
+		if !ok || d.inner != nil || !d.s.enabled || slot.request.output.limit-slot.request.output.generated <= depth {
+			continue
+		}
+		session, ok := d.s.drafter.(*mtpDraftSession)
+		if !ok || session.frontierHidden == nil {
+			continue
+		}
+		slots, sessions, current = append(slots, slot), append(sessions, session), append(current, d.current.Token)
+	}
+	if len(sessions) < 2 {
+		return nil
+	}
+	candidates := proposeMTPBatch(sessions, current, depth)
 	bySlot := make(map[*batchSlot]*draftCandidates, len(slots))
 	for i, slot := range slots {
 		bySlot[slot] = candidates[i]

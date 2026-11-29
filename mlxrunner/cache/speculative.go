@@ -145,18 +145,19 @@ func (s *SpeculativeBatch) Resolve(offsets []int) {
 				replay = c.inputs.Replay(prefixes)
 			}
 			for i, row := range c.rows {
-				owner := row.(*RecurrentCache)
-				conv, delta := owner.convState, owner.deltaState
-				if n := int(prefixes[i]); n > 0 {
-					index := mlx.FromValues([]int32{int32(i)}, 1)
-					at, _ := slices.BinarySearch(c.boundaries, n)
-					conv = c.conv[at].TakeAxis(index, 0)
-					state := replay
-					if n == L {
-						state = c.end
-					}
-					delta = state.TakeAxis(index, 0)
+				n := int(prefixes[i])
+				if n == 0 {
+					continue // Keep the original state and its compaction requirement.
 				}
+				owner := row.(*RecurrentCache)
+				index := mlx.FromValues([]int32{int32(i)}, 1)
+				at, _ := slices.BinarySearch(c.boundaries, n)
+				conv := c.conv[at].TakeAxis(index, 0)
+				state := replay
+				if n == L {
+					state = c.end
+				}
+				delta := state.TakeAxis(index, 0)
 				states = append(states, selected{owner, conv, delta, offsets[i]})
 			}
 		}

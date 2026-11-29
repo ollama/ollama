@@ -125,3 +125,58 @@ func TestSpeculativeBatchOrdinaryPut(t *testing.T) {
 		}
 	})
 }
+
+func TestSpeculativeBatchRetainsUnchangedRows(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			owners := []*RecurrentCache{NewRecurrentCache(1, 3, 1, 1, 1), NewRecurrentCache(1, 3, 1, 1, 1)}
+			defer owners[0].Free()
+			defer owners[1].Free()
+			for _, owner := range owners {
+				owner.Get(newKVBatch(0, 1), mlx.DTypeFloat32)
+				owner.PrepareSnapshots([]int{1, 2, 3})
+				packedStates := mlx.Zeros(mlx.DTypeFloat32, 4, 1, 1, 1, 1)
+				conv, delta := make([]*mlx.Array, 4), make([]*mlx.Array, 4)
+				for i := range 4 {
+					conv[i] = mlx.Zeros(mlx.DTypeFloat32, 1, 1, 3)
+					delta[i] = packedStates.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice()).Squeeze(0)
+				}
+				owner.Put(newKVBatch(0, 4), conv, delta)
+				snapshots := owner.TakeSnapshots()
+				if !owner.Restore(snapshots[1], 2) {
+					t.Fatal("restore failed")
+				}
+				for _, snapshot := range snapshots {
+					if snapshot != nil {
+						snapshot.Close()
+					}
+				}
+				if owner.PrepareCompaction() == nil {
+					t.Fatal("fixture failed to retain shared state")
+				}
+				owner.PrepareSnapshots([]int{3, 4, 5})
+			}
+			layers, err := Batch([][]Cache{{owners[0]}, {owners[1]}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx := NewSpeculativeBatch(layers)
+			defer tx.Close()
+			b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 2, 4), SeqOffsets: []int32{2, 2}, SeqQueryLens: []int32{4, 4}}
+			layer := tx.Layers[0].(RecurrentReplay)
+			history := layer.Get(b, mlx.DTypeFloat32)
+			inputs := nn.GatedDeltaReplay{
+				Packed: mlx.Zeros(mlx.DTypeFloat32, 2, 4, 3), BA: mlx.Zeros(mlx.DTypeFloat32, 2, 4, 2),
+				DtBias: mlx.Zeros(mlx.DTypeFloat32, 1), AExp: mlx.Zeros(mlx.DTypeFloat32, 1),
+				Prior: history.DeltaState(), ValidLengths: []int32{4, 4},
+			}
+			layer.PutReplay(b, []*mlx.Array{history.ConvState(), history.ConvState(), history.ConvState(), history.ConvState()}, history.DeltaState(), inputs)
+			tx.Resolve([]int{2, 2})
+			for i, owner := range owners {
+				if owner.PrepareCompaction() == nil {
+					t.Fatalf("row %d lost compaction requirement without replacing its state", i)
+				}
+			}
+		})
+	})
+}
