@@ -65,10 +65,19 @@ type prefixCache struct {
 
 // pendingSnapshot is a snapshot scheduled to be taken during prefill.
 type pendingSnapshot struct {
-	offset int
-	user   bool
-	branch bool // generation branch capture eligible for checkpoint protection
+	offset   int
+	user     bool
+	branch   bool // generation branch capture eligible for checkpoint protection
+	periodic periodicCapture
 }
+
+type periodicCapture uint8
+
+const (
+	periodicCaptureNone periodicCapture = iota
+	periodicCaptureLater
+	periodicCaptureFirst // takes precedence when scheduled offsets coalesce
+)
 
 // cacheSession manages caches for one generation or scoring run.
 // Generation appends generated tokens to outputs; both paths defer close
@@ -538,6 +547,10 @@ func (s *cacheSession) attachPrefillSnapshots() {
 		if p.user {
 			frontier.user = true
 		}
+		if p.periodic != periodicCaptureNone && frontier.endOffset == p.offset &&
+			slices.ContainsFunc(rows[i], func(snap cache.Snapshot) bool { return snap != nil }) {
+			frontier.periodic = max(frontier.periodic, p.periodic)
+		}
 		s.attachCapturedSnapshots(frontier, rows[i])
 		if p.branch {
 			c.protectCheckpoint(frontier)
@@ -815,8 +828,8 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 				return true
 			}
 		}
-		// A branch checkpoint supplies the recurrent row until lookup.
-		return c.guardsCheckpoint(n)
+		// These boundaries also supply exact recurrent state for lookup.
+		return c.guardsCheckpoint(n) || c.guardsPeriodicCheckpoint(n)
 	}
 	var owner *prefixCache
 	var oldest *trieNode
@@ -955,6 +968,7 @@ func (c *prefixCache) evictNode(node *trieNode) {
 		slog.Debug("evicting leaf", "offset", node.startOffset(), "tokens", len(node.tokens), "freed", mlx.PrettyBytes(int(node.snapshotBytes())))
 		removeNode(node, &c.pagedOutBytes)
 		node.protected = false
+		node.periodic = periodicCaptureNone
 	} else if len(node.children) == 1 {
 		// Interior node with one child: merge with child.
 		before := c.pagedOutBytes

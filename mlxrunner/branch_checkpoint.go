@@ -37,10 +37,14 @@ func (c *prefixCache) supportsBranchCheckpoints() bool {
 	return hasKV && hasRecurrent
 }
 
-// canProtectCheckpoint requires independently owned snapshots for every
-// recurrent layer and complete sliceable history from the root.
 func (c *prefixCache) canProtectCheckpoint(node *trieNode) bool {
-	if node.user || !c.supportsBranchCheckpoints() {
+	return !node.user && c.hasCheckpointState(node)
+}
+
+// hasCheckpointState requires independently owned snapshots for every
+// recurrent layer and complete sliceable history from the root.
+func (c *prefixCache) hasCheckpointState(node *trieNode) bool {
+	if !c.supportsBranchCheckpoints() {
 		return false
 	}
 	var bytes int64
@@ -62,6 +66,24 @@ func (c *prefixCache) canProtectCheckpoint(node *trieNode) bool {
 		}
 	}
 	return bytes <= maxBranchCheckpointBytes
+}
+
+// supportsPeriodicCheckpoints requires both attention and recurrent state
+// with sliceable history for any companion layers.
+func (c *prefixCache) supportsPeriodicCheckpoints() bool {
+	hasKV, hasRecurrent := false, false
+	for _, layer := range c.caches {
+		switch layer.(type) {
+		case *cache.KVCache:
+			hasKV = true
+		case *cache.RecurrentCache:
+			hasRecurrent = true
+		case nil, *cache.HiddenCache:
+		default:
+			return false
+		}
+	}
+	return hasKV && hasRecurrent
 }
 
 // checkpointMergeWithoutCopy checks the merge of a unary node with its child.
@@ -139,9 +161,37 @@ func (c *prefixCache) guardsCheckpoint(node *trieNode) bool {
 		return false
 	}
 	i := slices.Index(c.activePath, node)
+	return i >= 0 && c.checkpointOnLivePath(i)
+}
+
+// guardsPeriodicCheckpoint keeps the first scheduled periodic boundary and
+// the deepest eligible periodic boundary on the live path.
+func (c *prefixCache) guardsPeriodicCheckpoint(node *trieNode) bool {
+	if node.periodic == periodicCaptureNone {
+		return false
+	}
+	i := slices.Index(c.activePath, node)
+	if i < 0 || !c.checkpointOnLivePath(i) || !c.hasCheckpointState(node) {
+		return false
+	}
+	if node.periodic == periodicCaptureFirst && i == slices.IndexFunc(c.activePath, func(n *trieNode) bool {
+		return n.periodic == periodicCaptureFirst
+	}) {
+		return true
+	}
+	for j := len(c.activePath) - 1; j > i; j-- {
+		deeper := c.activePath[j]
+		if deeper.periodic != periodicCaptureNone && c.checkpointOnLivePath(j) && c.hasCheckpointState(deeper) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *prefixCache) checkpointOnLivePath(i int) bool {
 	// An idle trim can remove the newer leaves without rewinding the live
-	// caches. A marked boundary below the live offset still needs its row.
-	return i >= 0 && (i < len(c.activePath)-1 || node.endOffset < c.minCacheOffset())
+	// caches. A checkpoint below the live offset still needs its row.
+	return i < len(c.activePath)-1 || c.activePath[i].endOffset < c.minCacheOffset()
 }
 
 func (c *prefixCache) revalidateCheckpoint(node *trieNode) {
