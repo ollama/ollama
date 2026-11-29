@@ -117,6 +117,15 @@ DRAFT .
 	require.ErrorContains(t, err, "DRAFT must not reference the same local path as FROM")
 }
 
+func TestModelfileStringTripleQuotesRoundTrip(t *testing.T) {
+	want := "first line\n\"\"\"code\"\"\"\nlast line"
+	f := Modelfile{Commands: []Command{{Name: "model", Args: "base"}, {Name: "template", Args: want}}}
+
+	got, err := ParseFile(strings.NewReader(f.String()))
+	require.NoError(t, err)
+	require.Equal(t, want, got.Commands[1].Args)
+}
+
 func TestParseFileTrimSpace(t *testing.T) {
 	input := `
 FROM "     model 1"
