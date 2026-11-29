@@ -2907,7 +2907,10 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	slog.Debug("llama-server buffer sizes not available, falling back to file size estimate", "model", s.modelPath)
 	if modelSize := modelFileSize(s.modelPath, s.metadata); modelSize > 0 {
 		total = modelSize
-		vram = total
+		// CPU-only runners cannot consume VRAM, even when buffer sizes are missing.
+		if len(s.gpus) > 0 && s.options.NumGPU != 0 {
+			vram = total
+		}
 	}
 	return total, vram
 }
