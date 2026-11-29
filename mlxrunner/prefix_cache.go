@@ -750,7 +750,7 @@ func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[
 	before := mlx.ActiveMemory()
 	changed := false
 	for int64(before-mlx.ActiveMemory()) < bytes {
-		owner, node, frontier := oldestColdHistory(caches, idle, preferred)
+		owner, node, frontier := oldestColdHistory(caches, idle, preferred, true)
 		// Compression feedback yields checkpoints, but only the physical
 		// headroom target may discard an idle slot's final restore point.
 		// Do not skip that frontier to evict a better incoming match instead.
@@ -766,33 +766,27 @@ func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[
 	return int64(before - mlx.ActiveMemory())
 }
 
-func pendingHistoryBytes(caches []*prefixCache) int64 {
-	var bytes int64
-	for _, c := range caches {
-		walkNodes(c.root, func(n *trieNode) bool {
-			for _, snap := range n.snapshots {
-				if snap != nil {
-					bytes += int64(cache.PendingCopyBytes(snap))
-				}
-			}
-			return true
-		})
-	}
-	return bytes
-}
-
 // oldestColdHistory selects the oldest eligible checkpoint or inactive leaf.
 // Checkpoint merges must preserve the child's state without allocating. Only
 // after candidates with the same match length are exhausted may an idle slot
 // give up its frontier.
-// Prefer shorter incoming-prefix matches, then older history, without pinning
-// any idle state against pressure.
-func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int) (*prefixCache, *trieNode, bool) {
+// Prefer shorter incoming-prefix matches, then older history.
+func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, soft bool) (*prefixCache, *trieNode, bool) {
+	// Soft pressure keeps what the next request resumes from: its matches or,
+	// between requests, each slot's frontier and the checkpoint before it.
+	// Discarding that would not lower the request's peak.
+	keep := func(c *prefixCache, n *trieNode) bool {
+		if preferred != nil {
+			return preferred[n] > 0
+		}
+		last := len(c.activePath) - 1
+		return n == c.activePath[last] || last > 0 && n == c.activePath[last-1]
+	}
 	var owner *prefixCache
 	var oldest *trieNode
 	for _, c := range caches {
 		walkNodes(c.root, func(n *trieNode) bool {
-			if n.parent == nil || len(n.children) > 1 || len(c.activePath) == 0 || n == c.activePath[len(c.activePath)-1] {
+			if n.parent == nil || len(n.children) > 1 || len(c.activePath) == 0 || n == c.activePath[len(c.activePath)-1] || soft && keep(c, n) {
 				return true
 			}
 			if len(n.children) == 1 {
@@ -824,7 +818,7 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int)
 			continue
 		}
 		n := c.activePath[len(c.activePath)-1]
-		if len(n.children) != 0 {
+		if len(n.children) != 0 || soft && keep(c, n) {
 			continue
 		}
 		if oldest != nil {
@@ -840,8 +834,8 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int)
 	return owner, oldest, idleSelected
 }
 
-func evictColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int) bool {
-	owner, oldest, _ := oldestColdHistory(caches, idle, preferred)
+func evictColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, soft bool) bool {
+	owner, oldest, _ := oldestColdHistory(caches, idle, preferred, soft)
 	if oldest == nil {
 		return false
 	}
