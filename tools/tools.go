@@ -131,13 +131,27 @@ func (p *Parser) parseToolCall() *api.ToolCall {
 		return nil
 	}
 
-	var argsMap map[string]any
-	if found, i := findArguments(tool, p.buffer); found == nil {
+	argsMap, declared, i := findArgumentsAndName(tool, p.buffer)
+	if argsMap == nil {
 		return nil
-	} else {
-		argsMap = found
-		if i > end {
-			end = i
+	}
+	if i > end {
+		end = i
+	}
+
+	// findTool matches the first tool name anywhere in the buffer, which can
+	// be text before the call or a value inside the arguments. When the call
+	// object names its tool, that name decides which tool is called.
+	if declared != "" && declared != tool.Function.Name {
+		tool = nil
+		for j := range p.tools {
+			if p.tools[j].Function.Name == declared {
+				tool = &p.tools[j]
+				break
+			}
+		}
+		if tool == nil {
+			return nil
 		}
 	}
 
@@ -232,8 +246,15 @@ func findTool(tools []api.Tool, buf []byte) (*api.Tool, int) {
 // e.g. `{"name": "get_conditions", "arguments": {}}` will work but
 // `{"name": "get_conditions"}` will not currently work
 func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
+	args, _, end := findArgumentsAndName(tool, buffer)
+	return args, end
+}
+
+// findArgumentsAndName is findArguments that also returns the tool name
+// declared by the call object's "name" field, or "" if it has none.
+func findArgumentsAndName(tool *api.Tool, buffer []byte) (map[string]any, string, int) {
 	if len(buffer) == 0 {
-		return nil, 0
+		return nil, "", 0
 	}
 
 	start := -1
@@ -279,6 +300,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 					continue
 				}
 
+				var declared string
 				var findObject func(obj map[string]any) (map[string]any, bool)
 				findObject = func(obj map[string]any) (map[string]any, bool) {
 					findMap := func(name string, obj map[string]any) (map[string]any, bool) {
@@ -293,7 +315,8 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 						}
 						return nil, false
 					}
-					if _, hasName := obj["name"]; hasName {
+					if name, hasName := obj["name"]; hasName {
+						declared, _ = name.(string)
 						if args, ok := findMap("arguments", obj); ok {
 							return args, true
 						}
@@ -327,10 +350,10 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 				}
 
 				if args, found := findObject(data); found {
-					return args, i
+					return args, declared, i
 				}
 
-				return data, i
+				return data, declared, i
 			}
 
 			if braces < 0 {
@@ -339,7 +362,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 		}
 	}
 
-	return nil, 0
+	return nil, "", 0
 }
 
 // done checks if the parser is done parsing by looking
