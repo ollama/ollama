@@ -184,6 +184,41 @@ func TestChatPrompt(t *testing.T) {
 			},
 		},
 		{
+			name:     "truncate keeps system message image",
+			model:    visionModel,
+			limit:    1,
+			truncate: true,
+			msgs: []api.Message{
+				{Role: "system", Content: "system instructions", Images: []api.ImageData{[]byte("system image")}},
+				{Role: "user", Content: "old question", Images: []api.ImageData{[]byte("old image")}},
+				{Role: "user", Content: "latest question", Images: []api.ImageData{[]byte("latest image")}},
+			},
+			expect: expect{
+				prompt: "[img-0]system instructions [img-1]latest question ",
+				images: [][]byte{
+					[]byte("system image"),
+					[]byte("latest image"),
+				},
+			},
+		},
+		{
+			name:     "truncate counts system message image toward context",
+			model:    visionModel,
+			limit:    772,
+			truncate: true,
+			msgs: []api.Message{
+				{Role: "system", Content: "system instructions", Images: []api.ImageData{[]byte("system image")}},
+				{Role: "user", Content: "old question"},
+				{Role: "user", Content: "latest question"},
+			},
+			expect: expect{
+				prompt: "[img-0]system instructions latest question ",
+				images: [][]byte{
+					[]byte("system image"),
+				},
+			},
+		},
+		{
 			name:     "message with system prompt",
 			model:    visionModel,
 			limit:    2048,
