@@ -921,7 +921,9 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	opts.WordWrap = !nowrap
+	// Wrapping rewrites the line with cursor escapes, which only a terminal
+	// can interpret; piped or redirected output stays plain text.
+	opts.WordWrap = !nowrap && term.IsTerminal(int(os.Stdout.Fd()))
 
 	// Fill out the rest of the options based on information about the
 	// model.
@@ -956,8 +958,10 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	applyShowResponseToRunOptions(&opts, info)
 
 	// prepend stdin to the prompt if provided; speech models read it as it
-	// arrives instead
-	speech := slices.Contains(info.Capabilities, model.CapabilitySpeech)
+	// arrives instead. Models that also chat speak when --voice is given and
+	// chat otherwise.
+	speech := slices.Contains(info.Capabilities, model.CapabilitySpeech) &&
+		(!slices.Contains(info.Capabilities, model.CapabilityCompletion) || cmd.Flags().Changed("voice"))
 	if stdinPiped && !speech {
 		in, err := io.ReadAll(os.Stdin)
 		if err != nil {
@@ -1619,13 +1623,18 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		})
 	}
 
-	if len(resp.Tensors) > 0 && verbose {
-		tableRender("Tensors", func() (rows [][]string) {
-			for _, t := range resp.Tensors {
-				rows = append(rows, []string{"", t.Name, t.Type, fmt.Sprint(t.Shape)})
+	if verbose && len(resp.Tensors) > 0 {
+		var rows [][]string
+		for _, t := range resp.Tensors {
+			if resp.Details.Format == manifest.FormatSafetensors && len(t.Shape) == 1 &&
+				(strings.HasSuffix(t.Name, ".bias") || strings.HasSuffix(t.Name, ".gamma")) {
+				continue
 			}
-			return
-		})
+			rows = append(rows, []string{"", t.Name, t.Type, fmt.Sprint(t.Shape)})
+		}
+		if len(rows) > 0 {
+			tableRender("Tensors", func() [][]string { return rows })
+		}
 	}
 
 	head := func(s string, n int) (rows [][]string) {
@@ -2550,19 +2559,23 @@ func NewCLI() *cobra.Command {
 		CompletionOptions: cobra.CompletionOptions{
 			DisableDefaultCmd: true,
 		},
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if version, _ := cmd.Flags().GetBool("version"); version {
 				versionHandler(cmd, args)
-				return
+				return nil
+			}
+			if !isInteractiveTerminal() {
+				return cmd.Help()
 			}
 
 			if err := runWelcome(); err != nil {
 				if !errors.Is(err, launch.ErrCancelled) {
 					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				}
-				return
+				return nil
 			}
 			runInteractiveTUI(cmd)
+			return nil
 		},
 	}
 
