@@ -352,6 +352,7 @@ type proxyError struct {
 	status  int
 	message string
 	result  string
+	code    string
 }
 
 func (e *proxyError) Error() string { return e.message }
@@ -415,8 +416,9 @@ func (h *CodexDesktop) modifyResponse(resp *http.Response) error {
 		h.upstreamErrors.Add(1)
 		return &proxyError{
 			status:  http.StatusBadGateway,
-			message: "invalid Codex Auto-review response from Ollama: " + err.Error(),
+			message: "Ollama returned an invalid Codex Auto-review response. Expected a valid Guardian decision.",
 			result:  "response_error",
+			code:    "invalid_auto_review_response",
 		}
 	}
 	// Recompute framing after rewriting the response.
@@ -436,6 +438,14 @@ func (h *CodexDesktop) upstreamError(w http.ResponseWriter, r *http.Request, err
 	if errors.As(err, &handled) {
 		if state != nil {
 			state.result = handled.result
+		}
+		if handled.code != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(handled.status)
+			_ = json.NewEncoder(w).Encode(map[string]map[string]string{
+				"error": {"message": handled.message, "type": "server_error", "code": handled.code},
+			})
+			return
 		}
 		writeJSONError(w, handled.status, handled.message)
 		return
