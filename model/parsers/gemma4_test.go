@@ -456,6 +456,36 @@ Do not enable "mxfp8" by default.
 			thinkingEnabled: false,
 		},
 		{
+			// Seen in a server log: the model closed its thought, then opened
+			// a commentary channel it never closed, and the whole reply came
+			// back as thinking with empty content.
+			name:             "commentary_channel_after_thought_is_content",
+			input:            "<|channel>thought\nI will look up the forecast.<channel|><|channel>commentary\nChecking the forecast first.",
+			expectedContent:  "Checking the forecast first.",
+			expectedThinking: "I will look up the forecast.",
+			thinkingEnabled:  true,
+		},
+		{
+			name:             "closed_commentary_channel_then_content",
+			input:            "<|channel>thought\nPlan.<channel|><|channel>commentary\nFirst part.<channel|>Second part.",
+			expectedContent:  "First part.Second part.",
+			expectedThinking: "Plan.",
+			thinkingEnabled:  true,
+		},
+		{
+			name:            "commentary_channel_with_thinking_disabled_is_content",
+			input:           "<|channel>commentary\nThe answer is 42.",
+			expectedContent: "The answer is 42.",
+			thinkingEnabled: false,
+		},
+		{
+			name:             "unnamed_channel_line_stays_thinking",
+			input:            "<|channel>Thinking, with no name line\nmore<channel|>Answer.",
+			expectedContent:  "Answer.",
+			expectedThinking: "Thinking, with no name line\nmore",
+			thinkingEnabled:  true,
+		},
+		{
 			name:            "prefill_content_only",
 			input:           "Continuing content.",
 			expectedContent: "Continuing content.",
@@ -1499,5 +1529,68 @@ func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
 
 	if diff := cmp.Diff(want, got, argsComparer); diff != "" {
 		t.Fatalf("tool call mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4Parser_StreamingNamedChannels(t *testing.T) {
+	tests := []struct {
+		name             string
+		input            string
+		thinkingEnabled  bool
+		expectedContent  string
+		expectedThinking string
+	}{
+		{
+			name:             "unclosed_commentary_after_thought",
+			input:            "<|channel>thought\nPlan the call.<channel|><|channel>commentary\nChecking the forecast first.\n```json\n{}\n```",
+			thinkingEnabled:  true,
+			expectedContent:  "Checking the forecast first.\n```json\n{}\n```",
+			expectedThinking: "Plan the call.",
+		},
+		{
+			name:             "closed_commentary_then_content",
+			input:            "<|channel>thought\nPlan.<channel|><|channel>commentary\nFirst part.<channel|>Second part.",
+			thinkingEnabled:  true,
+			expectedContent:  "First part.Second part.",
+			expectedThinking: "Plan.",
+		},
+		{
+			name:             "thought_channel_still_thinking",
+			input:            "<|channel>thought\nLet me think...<channel|>The answer is 42.",
+			thinkingEnabled:  true,
+			expectedContent:  "The answer is 42.",
+			expectedThinking: "Let me think...",
+		},
+		{
+			name:            "commentary_with_thinking_disabled",
+			input:           "<|channel>commentary\nThe answer is 42.",
+			expectedContent: "The answer is 42.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// One byte at a time, so every name, newline and tag is split.
+			parser := &Gemma4Parser{hasThinkingSupport: true}
+			parser.Init(nil, nil, &api.ThinkValue{Value: tt.thinkingEnabled})
+
+			var finalContent, finalThinking strings.Builder
+			for i := range len(tt.input) {
+				done := i == len(tt.input)-1
+				content, thinking, _, err := parser.Add(tt.input[i:i+1], done)
+				if err != nil {
+					t.Fatalf("Add() error at byte %d: %v", i, err)
+				}
+				finalContent.WriteString(content)
+				finalThinking.WriteString(thinking)
+			}
+
+			if diff := cmp.Diff(tt.expectedContent, finalContent.String()); diff != "" {
+				t.Errorf("content mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.expectedThinking, finalThinking.String()); diff != "" {
+				t.Errorf("thinking mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

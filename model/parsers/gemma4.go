@@ -19,6 +19,9 @@ const (
 	Gemma4CollectingThinking
 	Gemma4CollectingToolCall
 	Gemma4IgnoringPostToolCallNoise
+	// Gemma4CollectingChannelContent collects the body of a channel other than
+	// "thought" (for example "commentary"), which is part of the answer.
+	Gemma4CollectingChannelContent
 )
 
 const (
@@ -28,6 +31,11 @@ const (
 	gemma4ToolCallCloseTag = "<tool_call|>"
 	gemma4ToolResponseTag  = "<|tool_response>"
 	gemma4StringDelimiter  = `<|"|>`
+
+	gemma4ThoughtChannel = "thought"
+	// gemma4MaxChannelNameLen bounds how long the parser waits for a channel
+	// name's newline before treating the block as an unnamed thought.
+	gemma4MaxChannelNameLen = 32
 )
 
 var gemma4QuotedStringRe = regexp.MustCompile(`(?s)<\|"\|>(.*?)<\|"\|>`)
@@ -242,21 +250,26 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		return events, false
 
 	case Gemma4CollectingThinking:
-		// Strip channel name (e.g., "thought\n") after <|channel>.
-		// Gemma 4 format: <|channel>thought\n...content...<channel|>
-		// In streaming mode, "thought" and "\n" may arrive in separate chunks.
+		// Strip the channel name line after <|channel>. Gemma 4 writes its
+		// reasoning as <|channel>thought\n...<channel|>, but it sometimes opens
+		// another channel, such as <|channel>commentary\n, for text meant for
+		// the user. Only "thought" is reasoning; any other named channel is
+		// answer content. A block with no name line stays thinking. In
+		// streaming mode the name and its newline may arrive in separate chunks.
 		if p.needsChannelNameStrip {
-			if strings.HasPrefix(bufStr, "thought\n") {
-				bufStr = bufStr[len("thought\n"):]
+			name, rest, status := gemma4ChannelName(bufStr, done)
+			if status == gemma4ChannelNamePending {
+				return events, false
+			}
+			p.needsChannelNameStrip = false
+			if status == gemma4ChannelNameFound {
+				bufStr = rest
 				p.buffer.Reset()
 				p.buffer.WriteString(bufStr)
-				p.needsChannelNameStrip = false
-			} else if !done && (bufStr == "thought" || strings.HasPrefix("thought\n", bufStr)) {
-				// Partial match — wait for more data.
-				return events, false
-			} else {
-				// No match (different channel name or no newline) — don't strip.
-				p.needsChannelNameStrip = false
+				if name != gemma4ThoughtChannel {
+					p.state = Gemma4CollectingChannelContent
+					return events, true
+				}
 			}
 		}
 
@@ -311,6 +324,42 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 				events = append(events, gemma4EventThinkingContent{content: bufStr})
 			}
 		}
+		return events, false
+
+	case Gemma4CollectingChannelContent:
+		if idx := strings.Index(bufStr, gemma4ThinkingCloseTag); idx != -1 {
+			content := strings.TrimRightFunc(bufStr[:idx], unicode.IsSpace)
+			remaining := strings.TrimLeftFunc(bufStr[idx+len(gemma4ThinkingCloseTag):], unicode.IsSpace)
+
+			p.buffer.Reset()
+			p.buffer.WriteString(remaining)
+			p.state = Gemma4CollectingContent
+
+			if len(content) > 0 {
+				events = append(events, gemma4EventContent{content: content})
+			}
+			return events, true
+		}
+
+		// Hold back a partial close tag and trailing whitespace, which is
+		// trimmed if the close tag follows.
+		if !done {
+			heldBack := overlap(bufStr, gemma4ThinkingCloseTag)
+			heldBack += trailingWhitespaceLen(bufStr[:len(bufStr)-heldBack])
+			unambiguous := bufStr[:len(bufStr)-heldBack]
+
+			p.buffer.Reset()
+			p.buffer.WriteString(bufStr[len(unambiguous):])
+			if len(unambiguous) > 0 {
+				events = append(events, gemma4EventContent{content: unambiguous})
+			}
+			return events, false
+		}
+
+		// The model stopped without closing the channel: the body is still
+		// the answer.
+		p.buffer.Reset()
+		events = append(events, gemma4EventContent{content: bufStr})
 		return events, false
 
 	case Gemma4CollectingToolCall:
@@ -394,6 +443,39 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	}
 
 	return events, false
+}
+
+type gemma4ChannelNameStatus int
+
+const (
+	gemma4ChannelNamePending gemma4ChannelNameStatus = iota
+	gemma4ChannelNameFound
+	gemma4ChannelNameAbsent
+)
+
+// gemma4ChannelName reads the channel name line at the start of a channel
+// block: a lowercase word followed by a newline, such as "thought\n". It
+// returns the name and the text after the newline. It reports pending while
+// the text so far could still become a name line, and absent when the block
+// does not start with one.
+func gemma4ChannelName(s string, done bool) (name, rest string, status gemma4ChannelNameStatus) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\n' && i > 0:
+			return s[:i], s[i+1:], gemma4ChannelNameFound
+		case c >= 'a' && c <= 'z' || c == '_':
+			if i >= gemma4MaxChannelNameLen {
+				return "", s, gemma4ChannelNameAbsent
+			}
+		default:
+			return "", s, gemma4ChannelNameAbsent
+		}
+	}
+	if done || len(s) > gemma4MaxChannelNameLen {
+		return "", s, gemma4ChannelNameAbsent
+	}
+	return "", s, gemma4ChannelNamePending
 }
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
