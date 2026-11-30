@@ -74,7 +74,7 @@ func TestWholeForwardRows(t *testing.T) {
 				}
 			}
 		}
-		if s.snapshotTimer != nil || s.memory != nil {
+		if s.retention != nil {
 			t.Fatal("cacheless evaluation started history maintenance")
 		}
 		if !slices.Equal(m.batches, []int{2, 2}) {

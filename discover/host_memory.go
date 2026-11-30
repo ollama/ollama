@@ -1,9 +1,15 @@
 package discover
 
-import "time"
+import (
+	"fmt"
+	"math"
+	"time"
 
-// MemoryHeadroom describes host memory available to the calling process.
-// All memory quantities are bytes; device budgets are separate constraints.
+	"github.com/ollama/ollama/ml"
+)
+
+// MemoryHeadroom describes host memory available to the calling process and,
+// when requested, the selected GPU. All memory quantities are bytes.
 type MemoryHeadroom struct {
 	SampledAt time.Time // When the OS query completed; its counters may update less often.
 
@@ -36,6 +42,12 @@ type MemoryHeadroom struct {
 	// OS pressure after interpreting notifications, compression and paging.
 	// GPU budgets and the runner's workspace requirements remain separate.
 	Pressure PressureLevel
+
+	// GPU is the selected device with current total and free memory, before
+	// caller reserves. Nil for a host-only monitor. Integrated devices share
+	// RAMLimit/AvailableRAM; these are overlapping bounds, not separate pools.
+	// Resident recommendations and process budgets remain separate constraints.
+	GPU *ml.DeviceInfo
 }
 
 type PressureLevel uint8
@@ -52,10 +64,74 @@ const (
 // Failed reads preserve the last successful baseline. Platform state is private.
 type MemoryMonitor struct {
 	memoryPlatform
+	gpu gpuMemoryReader
 }
 
 // NewMemoryMonitor initializes OS resources without consuming a sample.
 // The first successful Read establishes the pressure baseline.
-func NewMemoryMonitor() (*MemoryMonitor, error) {
-	return newMemoryMonitor()
+// Pass nil for host observations alone. A device ID identifies the device in
+// this process's visible-device order. Unsupported devices return an error;
+// they never silently fall back to host memory as a substitute for VRAM.
+// errors.Is(err, errors.ErrUnsupported) distinguishes unsupported devices from
+// failures to obtain required observations on a supported device.
+func NewMemoryMonitor(device *ml.DeviceID) (*MemoryMonitor, error) {
+	var gpu gpuMemoryReader
+	if device != nil {
+		var err error
+		gpu, err = newGPUMemoryMonitor(*device)
+		if err != nil {
+			return nil, err
+		}
+	}
+	m, err := newMemoryMonitor()
+	if err != nil {
+		if gpu != nil {
+			gpu.Close()
+		}
+		return nil, err
+	}
+	m.gpu = gpu
+	return m, nil
+}
+
+// Read samples the selected GPU before consuming host pressure feedback. On a
+// host-query failure, only GPU and its SampledAt are returned alongside the
+// error. A consumer using discrete VRAM can still use those device facts;
+// shared-RAM consumers need a successful host query. GPU-query failures return
+// no observation. Failed host queries preserve their last successful baseline.
+func (m *MemoryMonitor) Read() (MemoryHeadroom, error) {
+	var gpu *ml.DeviceInfo
+	var sampledAt time.Time
+	if m.gpu != nil {
+		// Query the stateless GPU counters first: a failed required query must
+		// not consume the host's compression/paging baseline.
+		observation, err := m.gpu.Read()
+		if err != nil {
+			return MemoryHeadroom{}, err
+		}
+		// A discrete provider must supply current device capacity. Zero free
+		// bytes is valid; missing capacity must not fall back to host RAM.
+		if !observation.Integrated && (observation.TotalMemory == 0 || observation.TotalMemory > math.MaxInt64 || observation.FreeMemory > observation.TotalMemory) {
+			return MemoryHeadroom{}, fmt.Errorf("invalid device memory capacity for %v", observation.DeviceID)
+		}
+		gpu = &observation
+		sampledAt = time.Now()
+	}
+	memory, err := m.memoryPlatform.Read()
+	if err != nil {
+		return MemoryHeadroom{GPU: gpu, SampledAt: sampledAt}, err
+	}
+	if gpu != nil && gpu.Integrated {
+		gpu.TotalMemory = uint64(max(0, memory.RAMLimit))
+		gpu.FreeMemory = uint64(max(0, memory.AvailableRAM))
+	}
+	memory.GPU = gpu
+	return memory, nil
+}
+
+func (m *MemoryMonitor) Close() {
+	if m.gpu != nil {
+		m.gpu.Close()
+	}
+	m.memoryPlatform.Close()
 }

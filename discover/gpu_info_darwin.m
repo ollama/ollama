@@ -2,11 +2,24 @@
 #import <mach/mach.h>
 #include "gpu_info_darwin.h"
 
-uint64_t getRecommendedMaxVRAM() {
-  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-  uint64_t result = device.recommendedMaxWorkingSetSize;
-  CFRelease(device);
-  return result;
+// MLX selects the first enumerated Metal device, falling back to the system
+// default. Restrict monitoring to one unified-memory device until selection
+// across multiple Metal devices is supported by the runner.
+int getUnifiedGPUMemory(uint64_t *recommended) {
+  NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+  if (devices.count > 1) {
+    [devices release];
+    return -1;
+  }
+  id<MTLDevice> device = devices.count ? [devices[0] retain] : MTLCreateSystemDefaultDevice();
+  [devices release];
+  if (!device) {
+    return 0;
+  }
+  int unified = device.hasUnifiedMemory;
+  *recommended = device.recommendedMaxWorkingSetSize;
+  [device release];
+  return unified ? 1 : -1;
 }
 
 // getPhysicalMemory returns the total physical memory in bytes

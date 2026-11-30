@@ -251,6 +251,7 @@ func probeCUDADriverLinux() ([]nativeProbeDevice, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer C.dlclose(cuda.ptr)
 
 	cuInit, err := dlsym(cuda, "cuInit")
 	if err != nil {
@@ -306,15 +307,19 @@ func probeCUDADriverLinux() ([]nativeProbeDevice, error) {
 
 	deviceCount := int(count)
 	devices := make([]nativeProbeDevice, 0, deviceCount)
+	// Discovery can use partial metadata. The memory monitor requires a complete list.
+	var deviceErr error
 	for i := range deviceCount {
 		var device C.int
 		if ret := C.ollama_call_cu_device_get(cuDeviceGet, &device, C.int(i)); ret != cuSuccess {
+			deviceErr = errors.Join(deviceErr, fmt.Errorf("cuDeviceGet(%d) failed: %d", i, int(ret)))
 			continue
 		}
 
 		major := cudaDeviceAttribute(cuDeviceGetAttribute, cuDeviceAttributeComputeCapabilityMajor, device)
 		minor := cudaDeviceAttribute(cuDeviceGetAttribute, cuDeviceAttributeComputeCapabilityMinor, device)
-		integrated := cudaDeviceAttribute(cuDeviceGetAttribute, cuDeviceAttributeIntegrated, device) == 1
+		var integrated C.int
+		integratedKnown := C.ollama_call_cu_device_get_attribute(cuDeviceGetAttribute, &integrated, cuDeviceAttributeIntegrated, device) == cuSuccess
 
 		var name [128]C.char
 		_ = C.ollama_call_cu_device_get_name(cuDeviceGetName, &name[0], C.int(len(name)), device)
@@ -336,8 +341,8 @@ func probeCUDADriverLinux() ([]nativeProbeDevice, error) {
 			IndexMatchesBackend: true,
 			Description:         C.GoString(&name[0]),
 			DeviceID:            pci,
-			Integrated:          integrated,
-			IntegratedKnown:     true,
+			Integrated:          integrated == 1,
+			IntegratedKnown:     integratedKnown,
 			TotalMemory:         uint64(total),
 			ComputeMajor:        major,
 			ComputeMinor:        minor,
@@ -347,7 +352,7 @@ func probeCUDADriverLinux() ([]nativeProbeDevice, error) {
 		})
 	}
 
-	return devices, nil
+	return devices, deviceErr
 }
 
 func probeROCmSysfsLinux() ([]nativeProbeDevice, error) {
@@ -393,6 +398,7 @@ func probeNVIDIADriverMajorLinux() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer C.dlclose(nvml.ptr)
 	initFn, err := dlsym(nvml, "nvmlInit_v2")
 	if err != nil {
 		return 0, err

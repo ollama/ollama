@@ -58,7 +58,7 @@ func TestSpeechBatchCancellationAndReuse(t *testing.T) {
 			requests[0].ctx = cancelCtx
 			s.admit(requests[0])
 			s.admit(requests[1])
-			if s.snapshotTimer != nil || s.memory != nil {
+			if s.retention != nil {
 				t.Fatal("cacheless speech started history maintenance")
 			}
 			s.step()

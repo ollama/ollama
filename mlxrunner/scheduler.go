@@ -6,7 +6,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -64,14 +63,12 @@ type batchRequest struct {
 }
 
 type batchScheduler struct {
-	r                 *Runner
-	slots             []*batchSlot
-	nextPrefill       int
-	keepScratch       bool
-	drafting          batchDrafting
-	snapshotWorkspace int64
-	snapshotTimer     *time.Timer
-	memory            *discover.MemoryMonitor
+	r           *Runner
+	slots       []*batchSlot
+	nextPrefill int
+	keepScratch bool
+	drafting    batchDrafting
+	retention   *cacheRetention
 }
 
 type draftBatchSize struct {
@@ -190,12 +187,7 @@ func (r *Runner) onMLX(ctx context.Context, f func() error) error {
 func (r *Runner) runBatchRequests(ctx context.Context) error {
 	s := &batchScheduler{r: r, slots: make([]*batchSlot, max(1, r.parallel))}
 	defer func() {
-		if s.snapshotTimer != nil {
-			s.snapshotTimer.Stop()
-		}
-		if s.memory != nil {
-			s.memory.Close()
-		}
+		s.retention.close()
 		r.snapshotLimitBytes = 0
 	}()
 	defer skipCleanupOnPanic(func() {
@@ -228,7 +220,7 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 	})
 	slog.Info("MLX request scheduler", "parallel", r.parallel, "drafting", "shared-verification", "attention", "per-request")
 	for {
-		snapshotChanged := false
+		recheckRetention := false
 		var pending queuedRequest
 		var incoming chan queuedRequest
 		active := false
@@ -239,32 +231,32 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 				active = true
 			}
 		}
-		var maintenance <-chan time.Time
-		if s.snapshotTimer != nil {
-			maintenance = s.snapshotTimer.C
-		}
+		retentionCheck := s.retention.checkTimer(active)
+		pressureChanged := s.retention.pressureChanges()
 		if !active {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case pending = <-incoming:
-			case <-maintenance:
-				snapshotChanged = true
+			case <-retentionCheck:
+				recheckRetention = true
+			case <-pressureChanged:
+				recheckRetention = true
 			}
 		} else {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case pending = <-incoming:
-			case <-maintenance:
-				snapshotChanged = true
+			case <-retentionCheck:
+				recheckRetention = true
+			case <-pressureChanged:
+				recheckRetention = true
 			default:
 			}
 		}
 		progressed := false
 		err := r.onMLX(ctx, func() error {
-			measure := false
-			var before, peak int
 			mlx.Scoped(func() {
 				admitted := false
 				if pending != nil {
@@ -278,26 +270,19 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 				// Admission trims with the incoming prefix in view. Do not let a
 				// simultaneous timer wake discard it before lookup.
 				admitted = s.admitPending() || admitted
-				if snapshotChanged && !admitted {
+				if recheckRetention && !admitted {
 					s.trimSnapshots(nil, -1)
 				}
 				step := func() {
 					worked := s.step()
 					progressed = progressed || worked
 				}
-				measure = s.hasPrefixCache() && s.memory != nil
-				if measure {
-					before = mlx.ActiveMemory()
-					peak = mlx.MeasurePeakMemory(step)
+				if s.hasPrefixCache() {
+					s.retention.measureWorkspace(step)
 				} else {
 					step()
 				}
 			})
-			if measure {
-				// Reserve transient workspace and growth of live cache buffers.
-				// Prefill buffers can be larger than their decode-time state.
-				s.snapshotWorkspace = max(s.snapshotWorkspace, int64(peak-before))
-			}
 			// Release unused allocator buffers after the round's temporaries
 			// are freed, once all responses have drained.
 			for _, slot := range s.slots {
@@ -305,13 +290,7 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 					return nil
 				}
 			}
-			if s.keepScratch && mlx.MetalIsAvailable() {
-				mlx.DefaultStream().Synchronize()
-				if mlx.CacheMemory() <= scoreScratchLimit {
-					return nil
-				}
-			}
-			mlx.ClearCache()
+			releaseBatchScratch(s.keepScratch)
 			return nil
 		})
 		if err != nil {
@@ -354,7 +333,7 @@ func (s *batchScheduler) admit(pending queuedRequest) bool {
 	}
 	// The first prefix cache is created during admission. Seed the observation
 	// before its first forward so that any resulting compression remains visible.
-	if s.snapshotTimer == nil {
+	if s.retention == nil {
 		s.trimSnapshots(pending, index)
 	}
 	return true
