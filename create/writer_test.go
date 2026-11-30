@@ -133,13 +133,24 @@ func TestWriteBlobsCompressedNVFP4(t *testing.T) {
 	if g, ok := hdr["linear.weight.global_scale"]; !ok || g.Dtype != "F32" {
 		t.Errorf("fused global_scale = %+v ok=%v, want F32", g, ok)
 	}
-	// compressed-tensors stores the global scale inverted.
-	gs := readPackedTensorRaw(t, fused, "linear.weight.global_scale")
-	if got := math.Float32frombits(binary.LittleEndian.Uint32(gs)); got != 0.25 {
-		t.Errorf("global_scale = %v, want 0.25 (reciprocal of 4.0)", got)
+	// compressed-tensors stores both global scales inverted.
+	for name, want := range map[string]float32{
+		"linear.weight.global_scale": 0.25,
+		"linear.weight.input_scale":  0.125,
+	} {
+		raw := readPackedTensorRaw(t, fused, name)
+		if got := math.Float32frombits(binary.LittleEndian.Uint32(raw)); got != want {
+			t.Errorf("%s = %v, want %v (stored inverted)", name, got, want)
+		}
 	}
-	if len(hdr) != 3 {
-		t.Errorf("fused tensors = %v, want only weight, block scale and global scale", hdr)
+	if got := blobMetadata(t, fused)["activation_quant"]; got != "nvfp4" {
+		t.Errorf("activation_quant metadata = %q, want nvfp4", got)
+	}
+	if len(hdr) != 4 {
+		t.Errorf("fused tensors = %v, want weight, block scale, global scale and input scale", hdr)
+	}
+	if _, ok := store.blobs["linear.input_scale"]; ok {
+		t.Error("non-FP4 input_scale leaked as its own blob")
 	}
 	if got := store.names(); !slices.Equal(got, []string{"linear.weight", "norm.weight"}) {
 		t.Errorf("blob names = %v, want only fused weight and norm", got)
@@ -160,14 +171,15 @@ func TestWriteBlobsCompressedNVFP4(t *testing.T) {
 	}
 }
 
-func TestWriteBlobsModelOptSkipsActivationScale(t *testing.T) {
+func TestWriteBlobsModelOptRetainsActivationScale(t *testing.T) {
 	dir := t.TempDir()
-	writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+	writeConfigJSON(t, dir, `{"architectures":["TestModel"],"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}`)
+	activationBytes := f32le(8.0)
 	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
 		st.NewTensorDataFromBytes("linear.weight", "U8", []int32{16, 8}, make([]byte, 16*8)),
 		st.NewTensorDataFromBytes("linear.weight_scale", "F8_E4M3", []int32{16, 1}, make([]byte, 16)),
 		st.NewTensorDataFromBytes("linear.weight_scale_2", "F32", []int32{}, f32le(4.0)),
-		st.NewTensorDataFromBytes("linear.input_scale", "BF16", []int32{}, make([]byte, 2)),
+		st.NewTensorDataFromBytes("linear.input_scale", "F32", []int32{}, activationBytes),
 		st.NewTensorDataFromBytes("attention.k_scale", "F32", []int32{}, f32le(0.25)),
 		st.NewTensorDataFromBytes("attention.v_scale", "F32", []int32{}, f32le(0.5)),
 	})
@@ -187,11 +199,20 @@ func TestWriteBlobsModelOptSkipsActivationScale(t *testing.T) {
 
 	fused := store.blobs["linear.weight"]
 	hdr := blobHeader(t, fused)
-	if len(hdr) != 3 {
-		t.Errorf("fused tensors = %v, want only weight, block scale and global scale", hdr)
+	if got := blobMetadata(t, fused)["activation_quant"]; got != "nvfp4" {
+		t.Fatalf("activation_quant metadata = %q, want nvfp4", got)
+	}
+	if scale, ok := hdr["linear.weight.input_scale"]; !ok || scale.Dtype != "F32" || len(scale.Shape) != 0 {
+		t.Errorf("input_scale = %+v ok=%v, want scalar F32 in fused blob", scale, ok)
+	}
+	if got := readPackedTensorRaw(t, fused, "linear.weight.input_scale"); !bytes.Equal(got, activationBytes) {
+		t.Errorf("input_scale bytes = %v, want unchanged source bytes %v", got, activationBytes)
+	}
+	if len(hdr) != 4 {
+		t.Errorf("fused tensors = %v, want weight, block scale, global scale and input scale", hdr)
 	}
 	if _, ok := store.blobs["linear.input_scale"]; ok {
-		t.Error("unused activation scale should not be emitted")
+		t.Error("activation scale emitted as a standalone blob")
 	}
 	for name, want := range map[string]float32{
 		"attention.k_scale": 0.25,
@@ -204,17 +225,52 @@ func TestWriteBlobsModelOptSkipsActivationScale(t *testing.T) {
 	}
 }
 
+func TestWriteBlobsModelOptActivationScaleWithoutGlobal(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("linear.weight", "U8", []int32{16, 8}, make([]byte, 16*8)),
+		st.NewTensorDataFromBytes("linear.weight_scale", "F8_E4M3", []int32{16, 1}, make([]byte, 16)),
+		st.NewTensorDataFromBytes("linear.input_scale", "F32", []int32{}, f32le(8.0)),
+	})
+
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatalf("ReadInventory() error = %v", err)
+	}
+	specs, err := Plan(inv, Classification{Kind: SourcePrequantized}, defaultQuantPolicy{})
+	if err != nil {
+		t.Fatalf("Plan() error = %v", err)
+	}
+	store := newCaptureStore()
+	if _, err := WriteBlobs(context.Background(), specs, dir, store); err != nil {
+		t.Fatalf("WriteBlobs() error = %v", err)
+	}
+
+	fused := store.blobs["linear.weight"]
+	if got := blobMetadata(t, fused)["activation_quant"]; got != "" {
+		t.Fatalf("activation_quant metadata = %q, want absent without a global scale", got)
+	}
+	if _, ok := blobHeader(t, fused)["linear.weight.input_scale"]; ok {
+		t.Errorf("input_scale kept without a global scale")
+	}
+	if _, ok := store.blobs["linear.input_scale"]; ok {
+		t.Errorf("activation scale emitted as a standalone blob")
+	}
+}
+
 func TestWriteBlobsNVFP4ExpertScaleBanks(t *testing.T) {
 	for _, tc := range []struct {
-		name, weight, global, input string
-		wantGlobal                  []float32
+		name, config, weight, global, input string
+		wantGlobal                          []float32
+		wantInput                           []float32
 	}{
-		{"modelopt", ".weight", ".weight_scale_2", ".input_scale", []float32{2, 4}},
-		{"compressed-tensors", ".weight_packed", ".weight_global_scale", ".input_global_scale", []float32{0.5, 0.25}},
+		{"modelopt", `{"architectures":["TestModel"],"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}`, ".weight", ".weight_scale_2", ".input_scale", []float32{2, 4}, []float32{8, 16}},
+		{"compressed-tensors", `{"architectures":["TestModel"]}`, ".weight_packed", ".weight_global_scale", ".input_global_scale", []float32{0.5, 0.25}, []float32{0.125, 0.0625}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+			writeConfigJSON(t, dir, tc.config)
 			createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
 				st.NewTensorDataFromBytes("experts"+tc.weight, "U32", []int32{2, 16, 2}, make([]byte, 2*16*2*4)),
 				st.NewTensorDataFromBytes("experts.weight_scale", "U8", []int32{2, 16, 1}, make([]byte, 2*16)),
@@ -235,16 +291,28 @@ func TestWriteBlobsNVFP4ExpertScaleBanks(t *testing.T) {
 				t.Fatalf("WriteBlobs() error = %v", err)
 			}
 
-			hdr := blobHeader(t, store.blobs["experts.weight"])
+			blob := store.blobs["experts.weight"]
+			hdr := blobHeader(t, blob)
 			name := "experts.weight.global_scale"
 			if scale, ok := hdr[name]; !ok || scale.Dtype != "F32" || !slices.Equal(scale.Shape, []int32{2}) {
 				t.Errorf("%s = %+v ok=%v, want F32 [2]", name, scale, ok)
 			}
-			if got, want := readPackedTensorRaw(t, store.blobs["experts.weight"], name), encodeFloat32s(tc.wantGlobal...); !bytes.Equal(got, want) {
+			if got, want := readPackedTensorRaw(t, blob, name), encodeFloat32s(tc.wantGlobal...); !bytes.Equal(got, want) {
 				t.Errorf("%s bytes = %v, want %v", name, got, want)
 			}
-			if len(hdr) != 3 || len(store.blobs) != 1 {
-				t.Errorf("tensors = %v, blobs = %v, want only fused weight, block scale and global scale", hdr, store.names())
+			wantCount := 3
+			if tc.wantInput != nil {
+				name = "experts.weight.input_scale"
+				if scale, ok := hdr[name]; !ok || scale.Dtype != "F32" || !slices.Equal(scale.Shape, []int32{2}) {
+					t.Errorf("%s = %+v ok=%v, want F32 [2]", name, scale, ok)
+				}
+				if got, want := readPackedTensorRaw(t, blob, name), encodeFloat32s(tc.wantInput...); !bytes.Equal(got, want) {
+					t.Errorf("%s bytes = %v, want unchanged source bytes %v", name, got, want)
+				}
+				wantCount = 4
+			}
+			if len(hdr) != wantCount || len(store.blobs) != 1 {
+				t.Errorf("tensors = %v, blobs = %v, want %d fused tensors and no standalone scales", hdr, store.names(), wantCount)
 			}
 		})
 	}
@@ -306,7 +374,7 @@ func TestWriteBlobsFlintModelOptExpertBank(t *testing.T) {
 	} {
 		t.Run(tc.weightDtype+"/"+tc.scaleDtype, func(t *testing.T) {
 			dir := t.TempDir()
-			writeConfigJSON(t, dir, `{"architectures":["FlintForCausalLM"]}`)
+			writeConfigJSON(t, dir, `{"architectures":["FlintForCausalLM"],"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}`)
 			const prefix = "model.layers.2.mlp.experts"
 			var tensors []*st.TensorData
 			for expert := range 2 {
@@ -315,7 +383,7 @@ func TestWriteBlobsFlintModelOptExpertBank(t *testing.T) {
 					st.NewTensorDataFromBytes(stem+".weight", tc.weightDtype, tc.weightShape, bytes.Repeat([]byte{byte(expert + 1)}, 16)),
 					st.NewTensorDataFromBytes(stem+".weight_scale", tc.scaleDtype, []int32{2, 1}, []byte{byte(expert + 3), byte(expert + 4)}),
 					st.NewTensorDataFromBytes(stem+".weight_scale_2", "F32", []int32{1}, f32le(float32(expert+1)/4)),
-					st.NewTensorDataFromBytes(stem+".input_scale", "F32", []int32{1}, f32le(8)),
+					st.NewTensorDataFromBytes(stem+".input_scale", "F32", []int32{1}, f32le(float32(expert+1)*8)),
 				)
 			}
 			createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), tensors)
@@ -349,6 +417,7 @@ func TestWriteBlobsFlintModelOptExpertBank(t *testing.T) {
 				{name, "U32", []int32{2, 2, 2}},
 				{name + ".scale", "U8", []int32{2, 2, 1}},
 				{name + ".global_scale", "F32", []int32{2}},
+				{name + ".input_scale", "F32", []int32{2}},
 			} {
 				got, ok := header[tt.name]
 				if !ok || got.Dtype != tt.dtype || !slices.Equal(got.Shape, tt.shape) {
@@ -363,6 +432,9 @@ func TestWriteBlobsFlintModelOptExpertBank(t *testing.T) {
 			}
 			if got := readPackedTensorRaw(t, blob, name+".global_scale"); !bytes.Equal(got, append(f32le(0.25), f32le(0.5)...)) {
 				t.Error("ModelOpt global scales changed or were stacked out of order")
+			}
+			if got := readPackedTensorRaw(t, blob, name+".input_scale"); !bytes.Equal(got, append(f32le(8), f32le(16)...)) {
+				t.Error("ModelOpt activation scales changed or were stacked out of weight-bank order")
 			}
 		})
 	}

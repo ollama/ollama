@@ -6,9 +6,9 @@ import "github.com/ollama/ollama/mlx"
 // ModelOpt's own name, reached when a checkpoint skips import.
 var globalScaleSuffixes = []string{".global_scale", "_scale_2"}
 
-// Older imports and raw checkpoints may include activation scales. Release
-// them with the weight's companions; weight-only inference does not use them.
-var activationScaleSuffixes = []string{".input_global_scale", ".input_scale"}
+// Activation companions are released with their weight. Only ModelOpt's
+// ".input_scale" is read; compressed-tensors stores the reciprocal.
+var activationScaleSuffixes = []string{".input_scale", ".input_global_scale"}
 
 // ReadGlobalScale returns a weight's NVFP4 global scale in MLX's
 // representation, and the companion keys the caller should release. Candidate
@@ -30,13 +30,36 @@ func ReadGlobalScale(tensors map[string]*mlx.Array, weightKeys ...string) (*mlx.
 			}
 			consumed = append(consumed, key+suffix)
 		}
+	}
+	consumed = append(consumed, activationScaleKeys(tensors, weightKeys...)...)
+	return ToMLXGlobalScale(found), consumed
+}
+
+func activationScaleKeys(tensors map[string]*mlx.Array, weightKeys ...string) []string {
+	var consumed []string
+	for _, key := range weightKeys {
+		if key == "" {
+			continue
+		}
 		for _, suffix := range activationScaleSuffixes {
-			if _, ok := tensors[key+suffix]; ok {
+			if tensors[key+suffix] != nil {
 				consumed = append(consumed, key+suffix)
 			}
 		}
 	}
-	return ToMLXGlobalScale(found), consumed
+	return consumed
+}
+
+// readActivationScale returns a ModelOpt activation scale in MLX's amax
+// representation, and the companion keys the caller should release.
+func readActivationScale(tensors map[string]*mlx.Array, weightKeys ...string) (*mlx.Array, []string) {
+	consumed := activationScaleKeys(tensors, weightKeys...)
+	for _, key := range weightKeys {
+		if scale := tensors[key+".input_scale"]; key != "" && scale != nil {
+			return ToMLXGlobalScale(scale), consumed
+		}
+	}
+	return nil, consumed
 }
 
 // ToMLXGlobalScale converts a checkpoint multiplier into the representation

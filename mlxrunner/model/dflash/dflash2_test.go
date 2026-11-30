@@ -23,6 +23,67 @@ func rounded(x float32, bf16 bool) float32 {
 	return math.Float32frombits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
 }
 
+// Stacking then slicing a marked pair must hand each part back its activation
+// scale and its output, on whichever path the device dispatches.
+func TestStackLinearsInputScale(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const rows, cols = 128, 64
+		newLinear := func(input float32, offset int) *nn.QuantizedLinear {
+			values := make([]float32, rows*cols)
+			for i := range values {
+				values[i] = float32((i+offset)%17-8) * 0.01
+			}
+			ql := nn.NewQuantizedLinear(mlx.FromValues(values, rows, cols).AsType(mlx.DTypeBFloat16), nil, 16, 4, "nvfp4")
+			ql.GlobalScale = mlx.FromValue(float32(0.5 * mlx.Nvfp4MaxProduct))
+			ql.InputScale = mlx.FromValue(input * mlx.Nvfp4MaxProduct)
+			ql.PrepareW4A4()
+			return ql
+		}
+		qa, qb := newLinear(0.25, 0), newLinear(0.25, 5)
+		stacked, err := stackLinears(qa, qb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ql := stacked.(*nn.QuantizedLinear)
+		if ql.InputScale == nil {
+			t.Fatalf("equal-input stack did not remain W4A4-ready: %+v", ql)
+		}
+		inputs := make([]float32, rows*cols)
+		for i := range inputs {
+			inputs[i] = float32(i%19-9) * 0.03125
+		}
+		x := mlx.FromValues(inputs, rows, cols).AsType(mlx.DTypeBFloat16)
+		for i, part := range []*nn.QuantizedLinear{qa, qb} {
+			slice := sliceLinearRows(ql, int32(i*rows), int32((i+1)*rows)).(*nn.QuantizedLinear)
+			if !model.SameGlobalScales(slice.InputScale, part.InputScale) {
+				t.Fatalf("slice %d input scale = %v, want %v", i, slice.InputScale, part.InputScale)
+			}
+			got, want := slice.Forward(x).AsType(mlx.DTypeFloat32), part.Forward(x).AsType(mlx.DTypeFloat32)
+			mlx.Eval(got, want)
+			gotValues, wantValues := got.Floats(), want.Floats()
+			if len(gotValues) != rows*rows || len(wantValues) != len(gotValues) {
+				t.Fatalf("slice %d output lengths %d/%d", i, len(gotValues), len(wantValues))
+			}
+			for j := range gotValues {
+				g, w := float64(gotValues[j]), float64(wantValues[j])
+				if delta := math.Abs(g - w); !(delta <= 0.02+0.01*math.Abs(w)) {
+					t.Fatalf("slice %d output[%d] = %v, want %v", i, j, g, w)
+				}
+			}
+		}
+
+		qb = newLinear(0.5, 5)
+		stacked, err = stackLinears(qa, qb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ql = stacked.(*nn.QuantizedLinear)
+		if ql.InputScale != nil {
+			t.Fatalf("incompatible input scale survived stack: %v", ql.InputScale)
+		}
+	})
+}
+
 // Independently indexed scalar convolution covers every batch, row, channel,
 // and tap, including one-token blocks shorter than the trained two-tap kernel.
 func TestConvolutionOracle(t *testing.T) {

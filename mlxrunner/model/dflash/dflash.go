@@ -509,6 +509,11 @@ func stackLinears(a, b nn.LinearLayer) (nn.LinearLayer, error) {
 			perRowGlobal(qb.GlobalScale, int32(qb.Scales.Dim(0))),
 		}, 0)
 	}
+	out.InputScale = qa.InputScale
+	if !model.SameGlobalScales(qa.InputScale, qb.InputScale) {
+		out.InputScale = nil
+	}
+	out.PrepareW4A4()
 	return out, nil
 }
 
@@ -569,16 +574,23 @@ func sliceLinearRows(l nn.LinearLayer, start, stop int32) nn.LinearLayer {
 		if g != nil && len(g.Dims()) == 1 && g.Dim(0) == q.Scales.Dim(0) {
 			g = rows(g)
 		}
-		return &nn.QuantizedLinear{
+		inputScale := q.InputScale
+		if inputScale != nil && inputScale.Size() != 1 {
+			inputScale = nil
+		}
+		out := &nn.QuantizedLinear{
 			Weight:      rows(q.Weight),
 			Scales:      rows(q.Scales),
 			QBiases:     rows(q.QBiases),
 			Bias:        rows(q.Bias),
 			GlobalScale: g,
+			InputScale:  inputScale,
 			GroupSize:   q.GroupSize,
 			Bits:        q.Bits,
 			Mode:        q.Mode,
 		}
+		out.PrepareW4A4()
+		return out
 	}
 	return nil
 }

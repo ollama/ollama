@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
+	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
@@ -126,6 +127,7 @@ type Runner struct {
 }
 
 func (r *Runner) Load(modelName string) error {
+	nn.ResetW4A4Log()
 	weights, err := r.loadModel(modelName)
 	if err != nil {
 		return err

@@ -75,17 +75,30 @@ func MakeLinearLayer(
 		)
 
 		globalScale, _ := ReadGlobalScale(tensors, path+".weight")
+		var inputScale *mlx.Array
+		inputScaleKeys := activationScaleKeys(tensors, path+".weight")
+		info := tensorQuant[path+".weight"]
+		if info != nil && info.ActivationQuant == "nvfp4" && mlx.QQMMAccelerated() {
+			inputScale, inputScaleKeys = readActivationScale(tensors, path+".weight")
+			if inputScale != nil && inputScale.Size() != 1 {
+				inputScale = nil
+			}
+		}
+		FreeTensorKeys(tensors, inputScaleKeys...)
 
-		return &nn.QuantizedLinear{
+		linear := &nn.QuantizedLinear{
 			Weight:      w,
 			Scales:      scales,
 			QBiases:     qbiases,
 			Bias:        bias,
 			GlobalScale: globalScale,
+			InputScale:  inputScale,
 			GroupSize:   groupSize,
 			Bits:        bits,
 			Mode:        mode,
 		}
+		linear.PrepareW4A4()
+		return linear
 	}
 
 	bias := tensors[path+".bias"]

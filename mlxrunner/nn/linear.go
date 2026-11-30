@@ -1,6 +1,10 @@
 package nn
 
-import "github.com/ollama/ollama/mlx"
+import (
+	"math"
+
+	"github.com/ollama/ollama/mlx"
+)
 
 // LinearLayer is an interface for linear layers (both regular and quantized).
 type LinearLayer interface {
@@ -35,14 +39,58 @@ func (l *Linear) OutputDim() int32 {
 
 // QuantizedLinear applies an affine transformation using quantized weights.
 type QuantizedLinear struct {
-	Weight      *mlx.Array // Quantized weight data
-	Scales      *mlx.Array // Scale factors for dequantization
-	QBiases     *mlx.Array // Quantization biases (nil for nvfp4)
-	Bias        *mlx.Array // Layer bias [output_dims] or nil
-	GlobalScale *mlx.Array // Per-tensor or per-row global scale for double-scale nvfp4 (nil for standard)
-	GroupSize   int
-	Bits        int
-	Mode        string
+	Weight        *mlx.Array // Quantized weight data
+	Scales        *mlx.Array // Scale factors for dequantization
+	QBiases       *mlx.Array // Quantization biases (nil for nvfp4)
+	Bias          *mlx.Array // Layer bias [output_dims] or nil
+	GlobalScale   *mlx.Array // Per-tensor or per-row global scale for double-scale nvfp4 (nil for standard)
+	InputScale    *mlx.Array // Optional scalar activation amax in MLX representation
+	W4A4UnitScale *mlx.Array // Derived unit weight scale for marked per-row linears; retained by mlx.Collect
+	GroupSize     int
+	Bits          int
+	Mode          string
+
+	w4a4Ready bool
+}
+
+// PrepareW4A4 caches the complete linear readiness decision after loading.
+func (ql *QuantizedLinear) PrepareW4A4() {
+	ql.prepareW4A4(ql.InputScale != nil && mlx.QQMMAccelerated())
+}
+
+func (ql *QuantizedLinear) prepareW4A4(active bool) {
+	ql.w4a4Ready = false
+	ql.W4A4UnitScale = nil
+	if !active || ql.InputScale == nil || ql.InputScale.Size() != 1 || ql.Mode != "nvfp4" || ql.QBiases != nil ||
+		ql.Weight == nil || ql.Weight.NumDims() != 2 || ql.Bits != 4 {
+		return
+	}
+	// A layer that was never calibrated can still ship a placeholder scale; quantizing
+	// against a zero or non-finite amax would poison every activation it touches.
+	if ql.InputScale.DType() != mlx.DTypeFloat32 {
+		return
+	}
+	if amax := ql.InputScale.Float(); !(amax > 0) || math.IsInf(float64(amax), 0) {
+		return
+	}
+	if ql.GlobalScale == nil || ql.GlobalScale.Size() != 1 &&
+		(ql.GlobalScale.NumDims() != 1 || ql.GlobalScale.Dim(0) != ql.Weight.Dim(0)) {
+		return
+	}
+	k := ql.Weight.Dim(1) * 32 / ql.Bits
+	// VEC16 scales use four-column tiles, while data stays unpadded.
+	kAligned := k%64 == 0
+	// cuBLASLt's block-scaled FP4 heuristic returns NOT_SUPPORTED for N not a
+	// multiple of 8 (the packed 8-value FP4 word; probed on cc=12). cc 10/11
+	// are untested. A 128-row multiple is not required.
+	nAligned := ql.Weight.Dim(0)%8 == 0
+	if !kAligned || !nAligned {
+		return
+	}
+	ql.w4a4Ready = true
+	if ql.GlobalScale.Size() > 1 {
+		ql.W4A4UnitScale = mlx.FromValue(float32(mlx.Nvfp4MaxProduct))
+	}
 }
 
 func NewQuantizedLinear(weight *mlx.Array, bias *mlx.Array, groupSize, bits int, mode string) *QuantizedLinear {
@@ -55,7 +103,7 @@ func NewQuantizedLinear(weight *mlx.Array, bias *mlx.Array, groupSize, bits int,
 	if bias != nil && bias.DType() != weight.DType() {
 		bias = bias.AsType(weight.DType())
 	}
-	return &QuantizedLinear{
+	linear := &QuantizedLinear{
 		Weight:    qw,
 		Scales:    scales,
 		QBiases:   qbiases,
@@ -64,10 +112,12 @@ func NewQuantizedLinear(weight *mlx.Array, bias *mlx.Array, groupSize, bits int,
 		Bits:      bits,
 		Mode:      mode,
 	}
+	linear.PrepareW4A4()
+	return linear
 }
 
 func (ql *QuantizedLinear) Forward(x *mlx.Array) *mlx.Array {
-	out := ql.matmul(x, ql.GlobalScale)
+	out, _ := ql.matmul(x, ql.GlobalScale)
 	if ql.Bias != nil {
 		bias := ql.Bias
 		if bias.DType() != out.DType() {
@@ -78,7 +128,27 @@ func (ql *QuantizedLinear) Forward(x *mlx.Array) *mlx.Array {
 	return out
 }
 
-func (ql *QuantizedLinear) matmul(x, globalScale *mlx.Array) *mlx.Array {
+func (ql *QuantizedLinear) matmul(x, globalScale *mlx.Array) (out *mlx.Array, scaleApplied bool) {
+	if !ql.w4a4Ready {
+		return ql.legacyMatmul(x, globalScale)
+	}
+	rows := x.Size() / x.Dim(-1)
+	if rows < w4a4MinM {
+		return ql.legacyMatmul(x, globalScale)
+	}
+	logW4A4Engaged()
+	weightScale := ql.GlobalScale
+	if weightScale.Size() > 1 {
+		weightScale = ql.W4A4UnitScale
+	}
+	out = mlx.QQMM(x, ql.Weight, ql.Scales, ql.InputScale, weightScale, ql.GroupSize, ql.Bits, ql.Mode)
+	if ql.GlobalScale.Size() > 1 {
+		out = mlx.ApplyGlobalScale(out, ql.GlobalScale)
+	}
+	return out, true
+}
+
+func (ql *QuantizedLinear) legacyMatmul(x, globalScale *mlx.Array) (out *mlx.Array, scaleApplied bool) {
 	var shape []int
 	if x.NumDims() == 3 && x.Dim(0) > 1 {
 		// All requests use the same weight matrix. Present their tokens as
@@ -87,13 +157,13 @@ func (ql *QuantizedLinear) matmul(x, globalScale *mlx.Array) *mlx.Array {
 		shape = x.Dims()
 		x = x.Reshape(-1, shape[2])
 	}
-	out := mlx.QuantizedMatmul(x, ql.Weight, ql.Scales, ql.QBiases, true,
+	out = mlx.QuantizedMatmul(x, ql.Weight, ql.Scales, ql.QBiases, true,
 		ql.GroupSize, ql.Bits, ql.Mode, globalScale)
 	if shape != nil {
 		shape[2] = out.Dim(-1)
 		out = out.Reshape(shape...)
 	}
-	return out
+	return out, globalScale != nil
 }
 
 // SwiGLU applies gate and up projections followed by a SwiGLU activation.
@@ -107,7 +177,11 @@ func SwiGLU(gate, up LinearLayer, x *mlx.Array) *mlx.Array {
 
 func forwardDeferScale(l LinearLayer, x *mlx.Array) (out, pending *mlx.Array) {
 	if ql, ok := l.(*QuantizedLinear); ok && ql.GlobalScale != nil && ql.Bias == nil {
-		return ql.matmul(x, nil), ql.GlobalScale
+		out, scaleApplied := ql.matmul(x, nil)
+		if scaleApplied {
+			return out, nil
+		}
+		return out, ql.GlobalScale
 	}
 	return l.Forward(x), nil
 }

@@ -103,10 +103,10 @@ func TestSwiGLUScaledMatchesSeparateScaling(t *testing.T) {
 
 				wantGate, wantUp := gate, up
 				if gateScale != nil {
-					wantGate = scaleAndCast(wantGate, gateScale)
+					wantGate = ApplyGlobalScale(wantGate, gateScale)
 				}
 				if upScale != nil {
-					wantUp = scaleAndCast(wantUp, upScale)
+					wantUp = ApplyGlobalScale(wantUp, upScale)
 				}
 				want := SwiGLU(wantGate, wantUp)
 				got := SwiGLUScaled(gate, gateScale, up, upScale)
@@ -126,7 +126,7 @@ func TestSwiGLUScaledMatchesSeparateScaling(t *testing.T) {
 
 func BenchmarkSwiGLUSeparateScaling(b *testing.B) {
 	benchmarkSwiGLUScaling(b, func(gate, gateScale, up, upScale *Array) *Array {
-		return SwiGLU(scaleAndCast(gate, gateScale), scaleAndCast(up, upScale))
+		return SwiGLU(ApplyGlobalScale(gate, gateScale), ApplyGlobalScale(up, upScale))
 	})
 }
 

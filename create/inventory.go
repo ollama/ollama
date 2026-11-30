@@ -33,6 +33,51 @@ type Inventory struct {
 	Config    sourceModelConfig
 	RawConfig json.RawMessage
 	Tensors   map[string]SourceTensor
+	ModelOpt  modelOptQuantization
+}
+
+// modelOptQuantization is the algorithm a ModelOpt export declares. A
+// mixed-precision export names each quantized module's algorithm.
+type modelOptQuantization struct {
+	QuantAlgo       string                   `json:"quant_algo"`
+	QuantizedLayers map[string]modelOptLayer `json:"quantized_layers"`
+}
+
+type modelOptLayer struct {
+	QuantAlgo string `json:"quant_algo"`
+}
+
+// algorithm returns the algorithm declared for one module, or "" when the
+// export declares none.
+func (q modelOptQuantization) algorithm(module string) string {
+	if layer, ok := q.QuantizedLayers[module]; ok {
+		return layer.QuantAlgo
+	}
+	return q.QuantAlgo
+}
+
+// readModelOptQuantization reads hf_quant_config.json, or config.json's
+// quant_algo when an export ships only that.
+func readModelOptQuantization(dir string, cfg sourceModelConfig) (modelOptQuantization, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "hf_quant_config.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		for _, q := range cfg.quantizationConfigs() {
+			if q.QuantAlgo != "" {
+				return modelOptQuantization{QuantAlgo: q.QuantAlgo}, nil
+			}
+		}
+		return modelOptQuantization{}, nil
+	}
+	if err != nil {
+		return modelOptQuantization{}, err
+	}
+	var file struct {
+		Quantization modelOptQuantization `json:"quantization"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return modelOptQuantization{}, fmt.Errorf("parse hf_quant_config.json: %w", err)
+	}
+	return file.Quantization, nil
 }
 
 // Has reports whether a tensor with the given name exists in the source.
@@ -111,7 +156,12 @@ func ReadInventory(dir string) (Inventory, error) {
 		return Inventory{}, fmt.Errorf("no model weights found in %s", dir)
 	}
 
-	return Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors}, nil
+	modelOpt, err := readModelOptQuantization(dir, cfg)
+	if err != nil {
+		return Inventory{}, err
+	}
+
+	return Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors, ModelOpt: modelOpt}, nil
 }
 
 // SafetensorsWeightFiles returns the source shards and supported sidecars for

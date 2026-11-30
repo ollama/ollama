@@ -16,8 +16,9 @@ import (
 
 // TensorQuantInfo describes per-tensor quantization metadata.
 type TensorQuantInfo struct {
-	QuantType string
-	GroupSize int
+	QuantType       string
+	GroupSize       int
+	ActivationQuant string
 }
 
 func readBlobTensorQuantInfo(path string) (map[string]*TensorQuantInfo, string, int, error) {
@@ -45,7 +46,7 @@ func readBlobTensorQuantInfo(path string) (map[string]*TensorQuantInfo, string, 
 		return nil, "", 0, err
 	}
 
-	globalQuantType, globalGroupSize := parseGlobalQuantMetadata(header)
+	globalQuantType, globalGroupSize, activationQuant := parseGlobalQuantMetadata(header)
 	globalQuantType = strings.ToUpper(globalQuantType)
 
 	// Parse full metadata for per-tensor quant info
@@ -90,28 +91,28 @@ func readBlobTensorQuantInfo(path string) (map[string]*TensorQuantInfo, string, 
 			groupSize = defaultGroupSize(quantType)
 		}
 
-		infos[name] = &TensorQuantInfo{QuantType: quantType, GroupSize: groupSize}
+		infos[name] = &TensorQuantInfo{QuantType: quantType, GroupSize: groupSize, ActivationQuant: activationQuant}
 	}
 
 	return infos, globalQuantType, globalGroupSize, nil
 }
 
-func parseGlobalQuantMetadata(header map[string]json.RawMessage) (quantType string, groupSize int) {
+func parseGlobalQuantMetadata(header map[string]json.RawMessage) (quantType string, groupSize int, activationQuant string) {
 	metaRaw, ok := header["__metadata__"]
 	if !ok {
-		return "", 0
+		return "", 0, ""
 	}
 
 	var meta map[string]string
 	if err := json.Unmarshal(metaRaw, &meta); err != nil {
-		return "", 0
+		return "", 0, ""
 	}
 
 	quantType = meta["quant_type"]
 	if gs := meta["group_size"]; gs != "" {
 		groupSize, _ = strconv.Atoi(gs)
 	}
-	return quantType, groupSize
+	return quantType, groupSize, meta["activation_quant"]
 }
 
 func mainTensorNames(header map[string]json.RawMessage) []string {
