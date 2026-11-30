@@ -3,6 +3,7 @@ package parsers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -116,9 +117,17 @@ type gemma4EventToolCall struct {
 	toolCall api.ToolCall
 }
 
+// gemma4EventToolCallError reports a tool call that could not be parsed or
+// repaired. Dropping it would end the response with no text, no tool call and
+// no error.
+type gemma4EventToolCallError struct {
+	err error
+}
+
 func (gemma4EventThinkingContent) isGemma4Event() {}
 func (gemma4EventContent) isGemma4Event()         {}
 func (gemma4EventToolCall) isGemma4Event()        {}
+func (gemma4EventToolCallError) isGemma4Event()   {}
 
 func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
@@ -131,6 +140,8 @@ func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string
 		switch event := event.(type) {
 		case gemma4EventToolCall:
 			toolCalls = append(toolCalls, event.toolCall)
+		case gemma4EventToolCallError:
+			return "", "", nil, event.err
 		case gemma4EventThinkingContent:
 			if p.thinkingEnabled {
 				thinkingSb.WriteString(event.content)
@@ -327,6 +338,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 				events = append(events, gemma4EventToolCall{toolCall: toolCall})
 			} else {
 				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", toolCallContent)
+				events = append(events, gemma4EventToolCallError{err: gemma4ToolCallError(toolCallContent, err)})
 			}
 			return events, true
 		}
@@ -340,6 +352,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 				events = append(events, gemma4EventToolCall{toolCall: toolCall})
 			} else {
 				slog.Warn("gemma4 tool call flush on done failed", "error", err, "content", bufStr)
+				events = append(events, gemma4EventToolCallError{err: gemma4ToolCallError(bufStr, err)})
 			}
 			return events, false
 		}
@@ -394,6 +407,19 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	}
 
 	return events, false
+}
+
+// gemma4ToolCallError names the tool the model tried to call, so the client
+// gets an error it can act on. The raw call stays in the server log.
+func gemma4ToolCallError(content string, err error) error {
+	name := strings.TrimPrefix(content, "call:")
+	if i := strings.IndexAny(name, "{\n"); i != -1 {
+		name = name[:i]
+	}
+	if name = strings.TrimSpace(name); name != "" {
+		return fmt.Errorf("model produced an invalid call to tool %q: %w", name, err)
+	}
+	return fmt.Errorf("model produced an invalid tool call: %w", err)
 }
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
@@ -550,11 +576,61 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	addCandidate(argsStr, false)
+	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
+		addCandidate(closed, false)
+	}
 	if raw, ok := repairGemma4RawTerminalStringValue(argsStr, toolName, tools); ok {
 		addCandidate(raw, true)
 	}
 
 	return candidates
+}
+
+// repairGemma4UnclosedObjectInArray adds the one "}" the model left out when
+// it closes an array while an object inside it is still open, as in
+// {items:[{label:<|"|>a<|"|>]}. It reports false when there is nothing to
+// repair, or more than one "}" is missing.
+func repairGemma4UnclosedObjectInArray(s string) (string, bool) {
+	var stack []byte
+	insertAt := -1
+	for i := 0; i < len(s); i++ {
+		if strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+			end := strings.Index(s[i+len(gemma4StringDelimiter):], gemma4StringDelimiter)
+			if end == -1 {
+				return s, false
+			}
+			i += len(gemma4StringDelimiter) + end + len(gemma4StringDelimiter) - 1
+			continue
+		}
+		switch s[i] {
+		case '"':
+			end := gemma4JSONQuotedStringEnd(s, i)
+			if end == -1 {
+				return s, false
+			}
+			i = end - 1
+		case '{', '[':
+			stack = append(stack, s[i])
+		case '}':
+			if len(stack) == 0 || stack[len(stack)-1] != '{' {
+				return s, false
+			}
+			stack = stack[:len(stack)-1]
+		case ']':
+			if len(stack) >= 2 && stack[len(stack)-1] == '{' && stack[len(stack)-2] == '[' && insertAt == -1 {
+				insertAt = i
+				stack = stack[:len(stack)-1]
+			}
+			if len(stack) == 0 || stack[len(stack)-1] != '[' {
+				return s, false
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if insertAt == -1 {
+		return s, false
+	}
+	return s[:insertAt] + "}" + s[insertAt:], true
 }
 
 // repairGemma4MissingStringDelimiter closes an unbalanced Gemma string marker.

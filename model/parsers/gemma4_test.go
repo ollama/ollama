@@ -1501,3 +1501,115 @@ func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
 		t.Fatalf("tool call mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestRepairGemma4UnclosedObjectInArray(t *testing.T) {
+	tests := []struct {
+		name   string
+		input  string
+		want   string
+		wantOK bool
+	}{
+		{
+			name:   "object_in_array_missing_close",
+			input:  `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}],question:<|"|>Which one?<|"|>]}`,
+			want:   `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}],question:<|"|>Which one?<|"|>}]}`,
+			wantOK: true,
+		},
+		{
+			name:  "balanced_is_unchanged",
+			input: `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}]}]}`,
+			want:  `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}]}]}`,
+		},
+		{
+			name:  "brackets_inside_strings_are_ignored",
+			input: `{items:[{text:<|"|>a ] b<|"|>}],note:"x ] y"}`,
+			want:  `{items:[{text:<|"|>a ] b<|"|>}],note:"x ] y"}`,
+		},
+		{
+			name:  "two_missing_closes_are_not_repaired",
+			input: `{a:[{b:[{c:1]]}`,
+			want:  `{a:[{b:[{c:1]]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := repairGemma4UnclosedObjectInArray(tt.input)
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			}
+			if got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
+	parser := &Gemma4Parser{hasThinkingSupport: true}
+	parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+	input := `<|tool_call>call:request_user_input{questions:[{header:<|"|>Scope<|"|>,id:<|"|>scope<|"|>,options:[{label:<|"|>All<|"|>,description:<|"|>Every item<|"|>},{label:<|"|>Some<|"|>,description:<|"|>A subset<|"|>}],question:<|"|>Which items?<|"|>]}<tool_call|>`
+	content, _, toolCalls, err := parser.Add(input, true)
+	if err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	if content != "" {
+		t.Errorf("content = %q, want empty", content)
+	}
+
+	want := []api.ToolCall{{
+		Function: api.ToolCallFunction{
+			Name: "request_user_input",
+			Arguments: testArgs(map[string]any{
+				"questions": []any{map[string]any{
+					"header": "Scope",
+					"id":     "scope",
+					"options": []any{
+						map[string]any{"label": "All", "description": "Every item"},
+						map[string]any{"label": "Some", "description": "A subset"},
+					},
+					"question": "Which items?",
+				}},
+			}),
+		},
+	}}
+	if diff := cmp.Diff(want, toolCalls, argsComparer); diff != "" {
+		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
+	// Unquoted values with commas and parentheses cannot be split safely.
+	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
+
+	tests := []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "closed_call", chunks: []string{"Let me ask.<|tool_call>call:request_user_input" + args + "<tool_call|>"}},
+		{name: "unclosed_call_at_done", chunks: []string{"<|tool_call>call:request_user_input" + args}},
+		{name: "streamed_call", chunks: []string{"<|tool_call>call:request_user_input{questions:[", args[len("{questions:["):], "<tool_call|>"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &Gemma4Parser{hasThinkingSupport: true}
+			parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+			var err error
+			for i, chunk := range tt.chunks {
+				_, _, _, err = parser.Add(chunk, i == len(tt.chunks)-1)
+				if err != nil {
+					break
+				}
+			}
+			if err == nil {
+				t.Fatal("Add() error = nil, want an invalid tool call error")
+			}
+			if !strings.Contains(err.Error(), `invalid call to tool "request_user_input"`) {
+				t.Errorf("error = %q, want it to name the tool", err)
+			}
+		})
+	}
+}
