@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -116,6 +117,50 @@ func TestEditInExternalEditorParsesEditorWithArgs(t *testing.T) {
 	t.Setenv("EDITOR", "")
 	_, err := editInExternalEditor("content")
 	assert.ErrorContains(t, err, "definitely-not-a-real-editor")
+}
+
+func TestEditInExternalEditorPathWithSpaces(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell as the test editor")
+	}
+
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$0" in
+  *test-editor)
+    [ "$1" = "--wait" ] || exit 1
+    shift
+    ;;
+esac
+[ "$#" -eq 1 ] || exit 1
+printf 'edited\n' > "$1"
+`
+	editor := filepath.Join(dir, "test editor")
+	for _, path := range []string{editor, filepath.Join(dir, "test-editor")} {
+		if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(dir)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, tt := range []struct {
+		name  string
+		value string
+	}{
+		{"absolute path", editor},
+		{"relative path", "./test editor"},
+		{"command with arguments", "test-editor --wait"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_EDITOR", tt.value)
+			edited, err := editInExternalEditor("original")
+			if err != nil {
+				t.Fatal(err)
+			}
+			assert.Equal(t, "edited", edited)
+		})
+	}
 }
 
 func TestExtractFileDataWAV(t *testing.T) {
