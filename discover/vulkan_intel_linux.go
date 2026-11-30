@@ -221,14 +221,11 @@ func probeIntelVulkanDevices([]string) ([]intelVulkanDevice, error) {
 	var devices []intelVulkanDevice
 	for _, physicalDevice := range unsafe.Slice(physicalDevicesPtr, int(count)) {
 		C.ollama_call_vk_get_physical_device_properties(procs["vkGetPhysicalDeviceProperties"], physicalDevice, props)
-		if props.vendorID != intelVendorID || props.apiVersion < vkAPIVersion11 {
+		if props.vendorID != intelVendorID || props.deviceType != vkPhysicalDeviceTypeIntegratedGPU || props.apiVersion < vkAPIVersion11 {
 			continue
 		}
 
-		device := intelVulkanDevice{
-			Name:       C.GoString(&props.deviceName[0]),
-			Integrated: props.deviceType == vkPhysicalDeviceTypeIntegratedGPU,
-		}
+		device := intelVulkanDevice{Name: C.GoString(&props.deviceName[0])}
 
 		extensions := linuxVulkanDeviceExtensions(procs["vkEnumerateDeviceExtensionProperties"], physicalDevice)
 		hasIntelInfo := extensions[vkIntelDeviceInfoExtensionName]

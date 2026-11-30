@@ -138,20 +138,6 @@ func nativeProbeHasROCm(libDirs []string) bool {
 	return false
 }
 
-func nativeProbeHasVulkan(libDirs []string) bool {
-	for _, dir := range libDirs {
-		if strings.Contains(strings.ToLower(filepath.Base(dir)), "vulkan") {
-			return true
-		}
-	}
-	for _, file := range nativeProbeBackendFiles(libDirs) {
-		if strings.Contains(strings.ToLower(filepath.Base(file)), "vulkan") {
-			return true
-		}
-	}
-	return false
-}
-
 func addIntelVulkanDeviceInfo(devices []nativeProbeDevice, libDirs []string) {
 	hasIntegratedVulkan := false
 	for _, dev := range devices {
@@ -160,7 +146,7 @@ func addIntelVulkanDeviceInfo(devices []nativeProbeDevice, libDirs []string) {
 			break
 		}
 	}
-	if !hasIntegratedVulkan || !nativeProbeHasVulkan(libDirs) {
+	if !hasIntegratedVulkan {
 		return
 	}
 

@@ -19,11 +19,11 @@ func formatIntelIPVersion(v uint32) string {
 	return fmt.Sprintf("%d.%d.%d", v>>22, (v>>14)&0xff, v&0x3fff)
 }
 
+// intelVulkanDevice is an integrated Intel GPU reported by the Vulkan probe.
 type intelVulkanDevice struct {
-	Name       string
-	PCIID      string
-	Integrated bool
-	IPVersion  uint32
+	Name      string
+	PCIID     string
+	IPVersion uint32
 }
 
 // packIntelIPVersion encodes an IP version like the AOT::PRODUCT_CONFIG values
@@ -52,13 +52,9 @@ func applyIntelVulkanDeviceInfo(devices []nativeProbeDevice, probed []intelVulka
 		match := -1
 		if dev.DeviceID != "" {
 			for j, p := range probed {
-				if p.PCIID != "" && strings.EqualFold(p.PCIID, dev.DeviceID) {
-					if match >= 0 {
-						slog.Debug("intel vulkan device info skipped: ambiguous PCI ID", "pci_id", dev.DeviceID)
-						match = -1
-						break
-					}
+				if strings.EqualFold(p.PCIID, dev.DeviceID) {
 					match = j
+					break
 				}
 			}
 		}
@@ -71,7 +67,7 @@ func applyIntelVulkanDeviceInfo(devices []nativeProbeDevice, probed []intelVulka
 				if dev.DeviceID != "" && p.PCIID != "" {
 					continue
 				}
-				if !p.Integrated || !ml.SimilarDeviceDescription(description, p.Name) {
+				if !ml.SimilarDeviceDescription(description, p.Name) {
 					continue
 				}
 				if match >= 0 {
@@ -82,7 +78,7 @@ func applyIntelVulkanDeviceInfo(devices []nativeProbeDevice, probed []intelVulka
 				match = j
 			}
 		}
-		if match < 0 || !probed[match].Integrated {
+		if match < 0 {
 			continue
 		}
 

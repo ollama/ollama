@@ -205,9 +205,6 @@ func mergeNativeProbeDevice(dst *nativeProbeDevice, src nativeProbeDevice) {
 	if dst.GFXTarget == "" {
 		dst.GFXTarget = src.GFXTarget
 	}
-	if dst.IntelIPVersion == 0 {
-		dst.IntelIPVersion = src.IntelIPVersion
-	}
 }
 
 func nativeProbeLibraryIndexExists(devices []nativeProbeDevice, target nativeProbeDevice) bool {

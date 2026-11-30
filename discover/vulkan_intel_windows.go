@@ -142,14 +142,11 @@ func probeIntelVulkanDevices(libDirs []string) ([]intelVulkanDevice, error) {
 		apiVersion := *(*uint32)(unsafe.Pointer(&properties[0]))
 		vendorID := *(*uint32)(unsafe.Pointer(&properties[8]))
 		deviceType := *(*uint32)(unsafe.Pointer(&properties[16]))
-		if vendorID != intelVendorID || apiVersion < vkAPIVersion11 {
+		if vendorID != intelVendorID || deviceType != vkPhysicalDeviceTypeIntegratedGPU || apiVersion < vkAPIVersion11 {
 			continue
 		}
 
-		device := intelVulkanDevice{
-			Name:       nulTerminatedString(properties[20 : 20+vkMaxPhysicalDeviceNameSize]),
-			Integrated: deviceType == vkPhysicalDeviceTypeIntegratedGPU,
-		}
+		device := intelVulkanDevice{Name: nulTerminatedString(properties[20 : 20+vkMaxPhysicalDeviceNameSize])}
 
 		extensions := windowsVulkanDeviceExtensions(procs["vkEnumerateDeviceExtensionProperties"], physicalDevice)
 		hasIntelInfo := extensions[vkIntelDeviceInfoExtensionName]
