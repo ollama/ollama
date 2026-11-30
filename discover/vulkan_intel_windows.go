@@ -3,7 +3,9 @@
 package discover
 
 import (
+	"errors"
 	"fmt"
+	"syscall"
 	"unsafe"
 
 	"github.com/ollama/ollama/llm"
@@ -67,31 +69,27 @@ func probeIntelVulkanDevices(libDirs []string) ([]intelVulkanDevice, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	procs := map[string]*windows.Proc{}
-	for _, name := range []string{
-		"vkEnumerateInstanceVersion",
-		"vkCreateInstance",
-		"vkDestroyInstance",
-		"vkEnumeratePhysicalDevices",
-		"vkGetPhysicalDeviceProperties",
-		"vkGetPhysicalDeviceProperties2",
-		"vkEnumerateDeviceExtensionProperties",
-	} {
-		proc, err := findProc(vulkanDLL, name)
-		if err != nil {
-			// Loaders older than Vulkan 1.1 lack vkEnumerateInstanceVersion and vkGetPhysicalDeviceProperties2.
-			return nil, fmt.Errorf("%s unavailable: %w", name, err)
-		}
-		procs[name] = proc
+	getInstanceProcAddr, err := findProc(vulkanDLL, "vkGetInstanceProcAddr")
+	if err != nil {
+		return nil, fmt.Errorf("vkGetInstanceProcAddr unavailable: %w", err)
 	}
 
+	// Loaders older than Vulkan 1.1 lack vkEnumerateInstanceVersion and vkGetPhysicalDeviceProperties2.
+	enumerateInstanceVersion := vkProcAddr(getInstanceProcAddr, 0, "vkEnumerateInstanceVersion")
+	if enumerateInstanceVersion == 0 {
+		return nil, errors.New("vulkan loader older than 1.1")
+	}
 	var loaderVersion uint32
-	if result, _, _ := procs["vkEnumerateInstanceVersion"].Call(uintptr(unsafe.Pointer(&loaderVersion))); int32(result) != vkSuccess {
+	if result, _, _ := syscall.SyscallN(enumerateInstanceVersion, uintptr(unsafe.Pointer(&loaderVersion))); int32(result) != vkSuccess {
 		return nil, fmt.Errorf("vkEnumerateInstanceVersion failed: result=%d", int32(result))
 	}
 	if loaderVersion < vkAPIVersion11 {
 		return nil, fmt.Errorf("vulkan loader version %#x older than 1.1", loaderVersion)
+	}
+
+	createInstance := vkProcAddr(getInstanceProcAddr, 0, "vkCreateInstance")
+	if createInstance == 0 {
+		return nil, errors.New("vkCreateInstance unavailable")
 	}
 
 	info := &intelVulkanInstanceInfo{}
@@ -101,32 +99,46 @@ func probeIntelVulkanDevices(libDirs []string) ([]intelVulkanDevice, error) {
 		PApplicationInfo: uintptr(unsafe.Pointer(&info.app)),
 	}
 	var instance uintptr
-	result, _, callErr := procs["vkCreateInstance"].Call(
-		uintptr(unsafe.Pointer(&info.create)),
-		0,
-		uintptr(unsafe.Pointer(&instance)),
-	)
-	if int32(result) != vkSuccess {
-		return nil, fmt.Errorf("vkCreateInstance failed: result=%d error=%w", int32(result), callErr)
+	if result, _, _ := syscall.SyscallN(createInstance, uintptr(unsafe.Pointer(&info.create)), 0, uintptr(unsafe.Pointer(&instance))); int32(result) != vkSuccess || instance == 0 {
+		return nil, fmt.Errorf("vkCreateInstance failed: result=%d", int32(result))
 	}
-	defer procs["vkDestroyInstance"].Call(instance, 0)
+
+	destroyInstance := vkProcAddr(getInstanceProcAddr, instance, "vkDestroyInstance")
+	if destroyInstance == 0 {
+		return nil, errors.New("vkDestroyInstance unavailable")
+	}
+	defer syscall.SyscallN(destroyInstance, instance, 0)
+
+	procs := map[string]uintptr{}
+	for _, name := range []string{
+		"vkEnumeratePhysicalDevices",
+		"vkGetPhysicalDeviceProperties",
+		"vkGetPhysicalDeviceProperties2",
+		"vkEnumerateDeviceExtensionProperties",
+	} {
+		proc := vkProcAddr(getInstanceProcAddr, instance, name)
+		if proc == 0 {
+			return nil, fmt.Errorf("%s unavailable", name)
+		}
+		procs[name] = proc
+	}
 
 	var count uint32
-	if result, _, _ := procs["vkEnumeratePhysicalDevices"].Call(instance, uintptr(unsafe.Pointer(&count)), 0); int32(result) != vkSuccess {
+	if result, _, _ := syscall.SyscallN(procs["vkEnumeratePhysicalDevices"], instance, uintptr(unsafe.Pointer(&count)), 0); int32(result) != vkSuccess {
 		return nil, fmt.Errorf("vkEnumeratePhysicalDevices count failed: result=%d", int32(result))
 	}
 	if count == 0 {
 		return nil, nil
 	}
 	physicalDevices := make([]uintptr, int(count))
-	if result, _, _ := procs["vkEnumeratePhysicalDevices"].Call(instance, uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&physicalDevices[0]))); int32(result) < vkSuccess {
+	if result, _, _ := syscall.SyscallN(procs["vkEnumeratePhysicalDevices"], instance, uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&physicalDevices[0]))); int32(result) < vkSuccess {
 		return nil, fmt.Errorf("vkEnumeratePhysicalDevices failed: result=%d", int32(result))
 	}
 
 	var devices []intelVulkanDevice
 	for _, physicalDevice := range physicalDevices[:int(count)] {
 		properties := make([]byte, vkPhysicalDevicePropertiesByteCount)
-		procs["vkGetPhysicalDeviceProperties"].Call(physicalDevice, uintptr(unsafe.Pointer(&properties[0])))
+		syscall.SyscallN(procs["vkGetPhysicalDeviceProperties"], physicalDevice, uintptr(unsafe.Pointer(&properties[0])))
 		apiVersion := *(*uint32)(unsafe.Pointer(&properties[0]))
 		vendorID := *(*uint32)(unsafe.Pointer(&properties[8]))
 		deviceType := *(*uint32)(unsafe.Pointer(&properties[16]))
@@ -155,7 +167,7 @@ func probeIntelVulkanDevices(libDirs []string) ([]intelVulkanDevice, error) {
 		if hasPCIBusInfo {
 			*next = uintptr(unsafe.Pointer(&q.pci))
 		}
-		procs["vkGetPhysicalDeviceProperties2"].Call(physicalDevice, uintptr(unsafe.Pointer(&q.props2)))
+		syscall.SyscallN(procs["vkGetPhysicalDeviceProperties2"], physicalDevice, uintptr(unsafe.Pointer(&q.props2)))
 
 		if hasIntelInfo {
 			device.IPVersion = packIntelIPVersion(q.intel.DeviceIPVersionArch, q.intel.DeviceIPVersionRelease, q.intel.DeviceIPVersionRevision)
@@ -169,13 +181,22 @@ func probeIntelVulkanDevices(libDirs []string) ([]intelVulkanDevice, error) {
 	return devices, nil
 }
 
-func windowsVulkanDeviceExtensions(enumerate *windows.Proc, physicalDevice uintptr) map[string]bool {
+func vkProcAddr(getInstanceProcAddr *windows.Proc, instance uintptr, name string) uintptr {
+	cname, err := windows.BytePtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	addr, _, _ := getInstanceProcAddr.Call(instance, uintptr(unsafe.Pointer(cname)))
+	return addr
+}
+
+func windowsVulkanDeviceExtensions(enumerate, physicalDevice uintptr) map[string]bool {
 	var count uint32
-	if result, _, _ := enumerate.Call(physicalDevice, 0, uintptr(unsafe.Pointer(&count)), 0); int32(result) != vkSuccess || count == 0 {
+	if result, _, _ := syscall.SyscallN(enumerate, physicalDevice, 0, uintptr(unsafe.Pointer(&count)), 0); int32(result) != vkSuccess || count == 0 {
 		return nil
 	}
 	buf := make([]byte, int(count)*vkExtensionPropertiesByteCount)
-	if result, _, _ := enumerate.Call(physicalDevice, 0, uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&buf[0]))); int32(result) < vkSuccess {
+	if result, _, _ := syscall.SyscallN(enumerate, physicalDevice, 0, uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&buf[0]))); int32(result) < vkSuccess {
 		return nil
 	}
 

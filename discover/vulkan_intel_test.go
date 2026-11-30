@@ -4,16 +4,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/ml"
 )
-
-func setSystemTotalMemory(t *testing.T, total uint64) {
-	t.Helper()
-	orig := systemTotalMemory
-	systemTotalMemory = func() uint64 { return total }
-	t.Cleanup(func() { systemTotalMemory = orig })
-}
 
 func TestFormatIntelIPVersion(t *testing.T) {
 	tests := map[uint32]string{
@@ -154,26 +146,20 @@ func TestIntelIGPUAllowedByDefault(t *testing.T) {
 		name        string
 		device      ml.DeviceInfo
 		hasDiscrete bool
-		memory      uint64
 		want        bool
 	}{
-		{"lunar lake 32GB", lnl, false, 32 * format.GibiByte, true},
-		{"mtl baseline", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0x03118000 }), false, 32 * format.GibiByte, true},
-		{"arl-h", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0x03128000 }), false, 32 * format.GibiByte, true},
-		{"adl-n below baseline", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0x03010000 }), false, 32 * format.GibiByte, false},
-		{"pre-mtl revision", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0x03117fff }), false, 32 * format.GibiByte, false},
-		{"extension unavailable", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0 }), false, 32 * format.GibiByte, false},
-		{"discrete present", lnl, true, 32 * format.GibiByte, false},
-		{"16GB system reporting 15.6GiB", lnl, false, 15*format.GibiByte + 600*format.MebiByte, true},
-		{"memory exactly threshold", lnl, false, 15 * format.GibiByte, true},
-		{"8GB system", lnl, false, 8 * format.GibiByte, false},
-		{"memory unknown", lnl, false, 0, false},
-		{"not integrated", with(func(d *ml.DeviceInfo) { d.Integrated = false }), false, 32 * format.GibiByte, false},
-		{"not vulkan", with(func(d *ml.DeviceInfo) { d.Library = "CUDA" }), false, 32 * format.GibiByte, false},
+		{"lunar lake", lnl, false, true},
+		{"mtl baseline", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0x03118000 }), false, true},
+		{"arl-h", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0x03128000 }), false, true},
+		{"adl-n below baseline", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0x03010000 }), false, false},
+		{"pre-mtl revision", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0x03117fff }), false, false},
+		{"extension unavailable", with(func(d *ml.DeviceInfo) { d.IntelIPVersion = 0 }), false, false},
+		{"discrete present", lnl, true, false},
+		{"not integrated", with(func(d *ml.DeviceInfo) { d.Integrated = false }), false, false},
+		{"not vulkan", with(func(d *ml.DeviceInfo) { d.Library = "CUDA" }), false, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			setSystemTotalMemory(t, tt.memory)
 			if got := intelIGPUAllowedByDefault(tt.device, tt.hasDiscrete); got != tt.want {
 				t.Fatalf("intelIGPUAllowedByDefault() = %v, want %v", got, tt.want)
 			}
@@ -193,7 +179,6 @@ func TestFilterIntegratedGPUsIntelVulkan(t *testing.T) {
 		IntelIPVersion: 0x05010004,
 	}
 	discrete := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Vulkan", ID: "1"}, Description: "Intel(R) Arc(TM) B580 Graphics"}
-	setSystemTotalMemory(t, 32*format.GibiByte)
 
 	t.Run("auto admits supported intel iGPU without dGPU", func(t *testing.T) {
 		got := filterIntegratedGPUs([]ml.DeviceInfo{intel})
@@ -215,11 +200,5 @@ func TestFilterIntegratedGPUsIntelVulkan(t *testing.T) {
 		t.Setenv("OLLAMA_IGPU_ENABLE", "true")
 		got := filterIntegratedGPUs([]ml.DeviceInfo{intel, discrete})
 		assertDeviceIDs(t, got, []ml.DeviceID{intel.DeviceID, discrete.DeviceID})
-	})
-
-	t.Run("auto drops iGPU with insufficient memory", func(t *testing.T) {
-		setSystemTotalMemory(t, 8*format.GibiByte)
-		got := filterIntegratedGPUs([]ml.DeviceInfo{intel})
-		assertDeviceIDs(t, got, nil)
 	})
 }
