@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -159,13 +162,13 @@ func TestOptionsForPromptLeavesLargerRunnerContext(t *testing.T) {
 	}
 }
 
-func newMockServer(mock *mockRunner) func(ml.SystemInfo, []ml.DeviceInfo, string, *gguf.Model, []string, []string, api.Options, int, llm.LlamaServerConfig) (llm.LlamaServer, error) {
+func newMockServer(mock llm.LlamaServer) func(ml.SystemInfo, []ml.DeviceInfo, string, *gguf.Model, []string, []string, api.Options, int, llm.LlamaServerConfig) (llm.LlamaServer, error) {
 	return func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
 		return mock, nil
 	}
 }
 
-func newServerWithMockRunner(t *testing.T, mock *mockRunner) *Server {
+func newServerWithMockRunner(t *testing.T, mock llm.LlamaServer) *Server {
 	t.Helper()
 
 	s := &Server{
@@ -188,6 +191,56 @@ func newServerWithMockRunner(t *testing.T, mock *mockRunner) *Server {
 	go s.sched.Run(t.Context())
 
 	return s
+}
+
+type singleSlotEmbeddingRunner struct {
+	mockRunner
+	tokenizing atomic.Bool
+}
+
+func (*singleSlotEmbeddingRunner) EmbeddingConcurrency() int { return 1 }
+
+func (r *singleSlotEmbeddingRunner) Tokenize(ctx context.Context, input string) ([]int, error) {
+	if r.tokenizing.Swap(true) {
+		return nil, errors.New("overlapping tokenize requests")
+	}
+	defer r.tokenizing.Store(false)
+	time.Sleep(time.Millisecond)
+	return r.mockRunner.Tokenize(ctx, input)
+}
+
+func (*singleSlotEmbeddingRunner) Embedding(_ context.Context, text string, _ [][]byte) ([]float32, int, error) {
+	return []float32{float32(len(text)), 1}, 1, nil
+}
+
+func TestEmbedBatchRespectsRunnerConcurrency(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	writeShowManifestVariant(t, "embed-test", manifest.RunnerGGML, manifest.FormatGGUF, model.ConfigV2{
+		ModelFormat:  manifest.FormatGGUF,
+		Capabilities: []string{string(model.CapabilityEmbedding)},
+	}, map[string]any{"general.architecture": "llama", "llama.context_length": uint32(2048)})
+
+	synctest.Test(t, func(t *testing.T) {
+		s := newServerWithMockRunner(t, &singleSlotEmbeddingRunner{})
+		input := []string{"one", "four", "three"}
+		w := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: "embed-test", Input: input})
+		if w.Code != http.StatusOK {
+			t.Fatalf("embed returned %d: %s", w.Code, w.Body.String())
+		}
+		var resp api.EmbedResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Embeddings) != len(input) || resp.PromptEvalCount != len(input) {
+			t.Fatalf("got %d embeddings and %d tokens for %d inputs", len(resp.Embeddings), resp.PromptEvalCount, len(input))
+		}
+		for i, text := range input {
+			want, _ := normalize([]float32{float32(len(text)), 1})
+			if !slices.Equal(resp.Embeddings[i], want) {
+				t.Errorf("embedding[%d] = %v, want %v", i, resp.Embeddings[i], want)
+			}
+		}
+	})
 }
 
 func TestEmbeddingHandlersUseRunnerSelection(t *testing.T) {
