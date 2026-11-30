@@ -31,9 +31,9 @@ type gpuKernel struct {
 	metal gpuSource
 	cuda  gpuSource
 
-	// strided Metal kernels index their inputs through <name>_shape and
-	// <name>_strides, so views are bound without a contiguous copy. CUDA
-	// kernels always receive row-contiguous inputs.
+	// Strided kernels index their inputs through <name>_shape and
+	// <name>_strides, so views are bound without a contiguous copy on either
+	// backend. A kernel that leaves this false is handed row-contiguous inputs.
 	strided bool
 
 	// fallback computes the same outputs with graph ops when no GPU
@@ -308,7 +308,8 @@ func (k *gpuKernel) getCUDA() (C.mlx_fast_cuda_kernel, bool) {
 			outputs,
 			cSource,
 			cHeader,
-			C.bool(true),
+			// ensure_row_contiguous unless the kernel reads strides.
+			C.bool(!k.strided),
 			C.int(0),
 		)
 		if err := mlxError(k.cudaKernel); err != nil {

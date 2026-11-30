@@ -11,6 +11,124 @@ import (
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
+// TestQSAIndexCacheBatchMatchesRowsAlone shares one forward among several
+// requests' index caches. Rows carry different history lengths, one still under
+// the indexer budget and two past it, and each must end up with exactly the
+// compressed keys and attention output it produces on its own.
+func TestQSAIndexCacheBatchMatchesRowsAlone(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		cfg := &Config{
+			NumKeyValueHeads: 1, Scale: .7, IndexerBudget: 8, IndexerCompressRatio: 4,
+			IndexerHeadDim: 2, RopeDim: 2, RMSNormEps: 1e-6,
+			RopeParameters: ropeParameters{RopeTheta: 10000, MRoPEInterleaved: true, MRoPESection: []int32{1, 0, 0}},
+		}
+		indexer := &attentionIndexer{KNorm: nn.NewRMSNorm(mlx.FromValues([]float32{1, .5}, 2), 1e-6)}
+		a := &fullAttention{Indexer: indexer}
+
+		keysOf := func(row, from, to int) *mlx.Array {
+			values := make([]float32, 2*(to-from))
+			for i := range to - from {
+				values[2*i] = float32((row*5+(from+i)*3)%7) * .2
+				values[2*i+1] = float32((row*11+(from+i)*7)%13) * .1
+			}
+			return mlx.FromValues(values, 1, 1, to-from, 2)
+		}
+		valuesOf := func(row, from, to int) *mlx.Array {
+			values := make([]float32, 2*(to-from))
+			for i := range to - from {
+				values[2*i] = float32(row*100+from+i) * .01
+				values[2*i+1] = float32((from + i) % 3)
+			}
+			return mlx.FromValues(values, 1, 1, to-from, 2)
+		}
+		positionsOf := func(_ int, from, to int) *mlx.Array {
+			values := make([]int32, 3*(to-from))
+			for i := range to - from {
+				values[3*i], values[3*i+1], values[3*i+2] = int32(from+i), int32(from+i), int32(from+i)
+			}
+			return mlx.FromValues(values, 1, 1, to-from, 3)
+		}
+
+		const rows = 3
+		lengths := []int{6, 20, 12}
+		owners := make([]*qsaIndexCache, rows)
+		for r := range rows {
+			owners[r] = newQSAIndexCache(indexer, cfg)
+			defer owners[r].Free()
+			owners[r].Update(&batch.Batch{}, keysOf(r, 0, lengths[r]), positionsOf(r, 0, lengths[r]))
+		}
+
+		b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, rows, 1)}
+		bundles := make([][]cache.Cache, rows)
+		nextKeys, nextPositions := make([]*mlx.Array, rows), make([]*mlx.Array, rows)
+		for r := range rows {
+			b.SeqOffsets = append(b.SeqOffsets, int32(lengths[r]))
+			b.SeqQueryLens = append(b.SeqQueryLens, 1)
+			bundles[r] = []cache.Cache{owners[r]}
+			nextKeys[r] = keysOf(r, lengths[r], lengths[r]+1)
+			nextPositions[r] = positionsOf(r, lengths[r], lengths[r]+1)
+		}
+		layers, err := cache.Batch(bundles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		histories := layers[0].(cache.Attention).Update(b, mlx.Concatenate(nextKeys, 0), mlx.Concatenate(nextPositions, 0))
+		if len(histories.Rows()) != rows {
+			t.Fatalf("batched update returned %d rows, want %d", len(histories.Rows()), rows)
+		}
+
+		keysAll := make([]*mlx.Array, rows)
+		var main, index []*nn.KVHistory
+		for r := range rows {
+			total := lengths[r] + 1
+			keysAll[r] = mlx.Concatenate([]*mlx.Array{keysOf(r, 0, lengths[r]), nextKeys[r]}, 2)
+			positions := mlx.Concatenate([]*mlx.Array{positionsOf(r, 0, lengths[r]), nextPositions[r]}, 2)
+			got := histories.Rows()[r].K()
+			if total <= int(cfg.IndexerBudget) {
+				if got != nil {
+					t.Fatalf("row %d under the indexer budget has compressed keys", r)
+				}
+			} else {
+				want := qsaCompressedKeys(keysAll[r], positions, indexer, cfg)
+				mlx.Eval(got, want)
+				actual, expected := got.Floats(), want.Floats()
+				if len(actual) != len(expected) || len(actual) == 0 {
+					t.Fatalf("row %d compressed keys = %d values, want %d", r, len(actual), len(expected))
+				}
+				for i := range expected {
+					if actual[i] != expected[i] {
+						t.Fatalf("row %d compressed key %d = %v, want %v", r, i, actual[i], expected[i])
+					}
+				}
+			}
+			if owners[r].Offset() != total {
+				t.Fatalf("row %d offset = %d, want %d", r, owners[r].Offset(), total)
+			}
+			main = append(main, nn.NewKVHistory(keysAll[r], valuesOf(r, 0, total), nil))
+			index = append(index, histories.Rows()[r])
+		}
+
+		q := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, rows, 1, 1, 2), .5)
+		out := a.attend(b, q, q, nn.NewRowKVHistory(main), nn.NewRowKVHistory(index), cfg)
+		var separate []*mlx.Array
+		for r := range rows {
+			qi := q.Slice(mlx.Slice(r, r+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
+			separate = append(separate, a.attend(b.Row(r), qi, qi, main[r], index[r], cfg))
+		}
+		want := mlx.Concatenate(separate, 0)
+		mlx.Eval(out, want)
+		actual, expected := out.Floats(), want.Floats()
+		if len(actual) != len(expected) || len(actual) == 0 {
+			t.Fatalf("batched attention = %d values, want %d", len(actual), len(expected))
+		}
+		for i := range expected {
+			if math.IsNaN(float64(actual[i])) || math.Abs(float64(actual[i]-expected[i])) > 1e-4 {
+				t.Fatalf("batched attention element %d = %v, want %v", i, actual[i], expected[i])
+			}
+		}
+	})
+}
+
 func TestLinearAttentionIndependentCacheRows(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		patternArray := func(rows, cols int) *mlx.Array {
