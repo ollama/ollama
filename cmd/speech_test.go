@@ -100,3 +100,54 @@ func TestSynthesize(t *testing.T) {
 		t.Fatalf("server error lost: %v", err)
 	}
 }
+
+func TestSpeechPiecesStreamsAtInputLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		first string
+		tail  string
+		sep   string
+	}{
+		{"word boundary", strings.Repeat("word ", maxSpeechInput/5-1) + "word", "lastword", " "},
+		{"UTF-8 read boundary", strings.Repeat("x", maxSpeechInput-1) + "界", "尾", ""},
+		{"multi-byte length", strings.Repeat("界", maxSpeechInput), "尾", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, w := io.Pipe()
+			defer r.Close()
+			defer w.Close()
+			pieces := speechPieces(t.Context(), r)
+			written := make(chan error, 1)
+			go func() {
+				_, err := w.Write([]byte(tt.first + tt.sep + tt.tail))
+				written <- err
+			}()
+
+			select {
+			case got := <-pieces:
+				if got != tt.first {
+					t.Fatalf("first piece differs from the expected %s prefix", tt.name)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("speech waited for EOF despite having a full request")
+			}
+			select {
+			case err := <-written:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("speech did not consume the trailing input")
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := <-pieces; got != tt.tail {
+				t.Fatalf("trailing piece = %q, want %q", got, tt.tail)
+			}
+			if extra, ok := <-pieces; ok {
+				t.Fatalf("unexpected extra piece %q", extra)
+			}
+		})
+	}
+}
