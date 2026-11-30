@@ -1526,9 +1526,10 @@ func TestRepairGemma4UnclosedObjectInArray(t *testing.T) {
 			want:  `{items:[{text:<|"|>a ] b<|"|>}],note:"x ] y"}`,
 		},
 		{
-			name:  "two_missing_closes_are_not_repaired",
-			input: `{a:[{b:[{c:1]]}`,
-			want:  `{a:[{b:[{c:1]]}`,
+			name:   "only_the_first_spot_is_fixed",
+			input:  `{a:[{b:[{c:1]]}`,
+			want:   `{a:[{b:[{c:1}]]}`,
+			wantOK: true,
 		},
 	}
 
@@ -1607,7 +1608,7 @@ func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 			if err == nil {
 				t.Fatal("Add() error = nil, want an invalid tool call error")
 			}
-			if !strings.Contains(err.Error(), `invalid call to tool "request_user_input"`) {
+			if !strings.Contains(err.Error(), `invalid arguments in call to tool "request_user_input"`) {
 				t.Errorf("error = %q, want it to name the tool", err)
 			}
 		})
