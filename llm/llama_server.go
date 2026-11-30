@@ -1278,6 +1278,11 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	for k := range s.systemFreeAtLoad {
 		delete(s.systemFreeAtLoad, k)
 	}
+	// The log writer outlives the process; drop the failed attempt's buffers
+	// so the retry's buffers (often under different backend names) don't add to them.
+	if s.output != nil {
+		clear(s.output.buffers)
+	}
 	if s.status != nil {
 		s.status.SetLastError("")
 	}

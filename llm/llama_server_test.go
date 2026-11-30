@@ -3356,6 +3356,34 @@ func TestMemoryParsingWriterIgnoresOutputActivityAfterLoadTrackingStops(t *testi
 	}
 }
 
+func TestResetLoadAccountingDropsFailedAttemptBuffers(t *testing.T) {
+	runner := &llamaServerRunner{}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	runner.output = w
+
+	// Failed first attempt: pinned host memory fell back to a plain CPU buffer.
+	if _, err := w.Write([]byte("load_tensors:          CPU model buffer size =  3500.00 MiB\n" +
+		"load_tensors:        CUDA0 model buffer size =  9609.00 MiB\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	runner.resetLoadAccounting()
+
+	// Retry: the same weights now land in a CUDA_Host buffer.
+	if _, err := w.Write([]byte("load_tensors:    CUDA_Host model buffer size =  3500.00 MiB\n" +
+		"load_tensors:        CUDA0 model buffer size =  9475.00 MiB\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	const mib = 1024 * 1024
+	if want := uint64((3500 + 9475) * mib); runner.memTotal != want {
+		t.Errorf("memTotal = %d MiB, want %d MiB", runner.memTotal/mib, want/mib)
+	}
+	if want := uint64(9475 * mib); runner.memGPU != want {
+		t.Errorf("memGPU = %d MiB, want %d MiB", runner.memGPU/mib, want/mib)
+	}
+}
+
 func TestMemoryParsingPerDevice(t *testing.T) {
 	tests := []struct {
 		name       string
