@@ -6,6 +6,7 @@ import "C"
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -153,19 +154,54 @@ func deviceInfoString(info C.mlx_device_info, key string) (string, error) {
 	return C.GoString(value), nil
 }
 
-// CheckCUDADeviceSupport verifies that this MLX build contains code compatible
-// with the first CUDA device.
-func CheckCUDADeviceSupport() error {
+// cudaDeviceArchitecture reports the first CUDA device's architecture, such as
+// "sm_121".
+func cudaDeviceArchitecture() (string, error) {
 	device := mlxCheck(C.mlx_device_new_type(C.MLX_GPU, 0))
 	defer freeDevice(device)
 
 	info := mlxCheck(C.mlx_device_info_new())
 	defer freeDeviceInfo(info)
 	if err := mlxError(C.mlx_device_info_get(&info, device)); err != nil {
-		return fmt.Errorf("get CUDA device info: %w", err)
+		return "", fmt.Errorf("get CUDA device info: %w", err)
 	}
+	return deviceInfoString(info, "architecture")
+}
 
-	architecture, err := deviceInfoString(info, "architecture")
+// RaiseCUDAGraphOpLimit follows MLX's own graph batching on the parts where it
+// is tightest. MLX caps a CUDA graph at 20 ops and 25 MB on the DGX and RTX
+// Spark, against 100 ops and 1000 MB on other Blackwell parts, and a model whose
+// decode submits thousands of small ops pays the difference: on an RTX Spark the
+// wider op cap took generate from 19.1 to 20.7 tokens per second with prefill
+// unchanged, reproduced in two bracketed sittings. Only the op cap moves; the
+// byte cap stays at its default, because raising both together measured about
+// thirty times slower on the same part. A value the user set always wins.
+//
+// This is a workaround for a default that belongs in MLX: the same change is
+// being prepared for ml-explore/mlx, and this call can be dropped once it lands
+// there.
+func RaiseCUDAGraphOpLimit() error {
+	if _, ok := os.LookupEnv("MLX_MAX_OPS_PER_BUFFER"); ok {
+		return nil
+	}
+	architecture, err := cudaDeviceArchitecture()
+	if err != nil {
+		return err
+	}
+	capability, err := parseCUDADeviceArchitecture(architecture)
+	if err != nil {
+		return err
+	}
+	if capability != 121 {
+		return nil
+	}
+	return os.Setenv("MLX_MAX_OPS_PER_BUFFER", "100")
+}
+
+// CheckCUDADeviceSupport verifies that this MLX build contains code compatible
+// with the first CUDA device.
+func CheckCUDADeviceSupport() error {
+	architecture, err := cudaDeviceArchitecture()
 	if err != nil {
 		return err
 	}
