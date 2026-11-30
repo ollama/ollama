@@ -263,6 +263,109 @@ func TestQwen3VLNonThinkingAssignsSequentialToolCallIndices(t *testing.T) {
 	}
 }
 
+func TestQwen3VLParserDoneDrainsUnterminatedToolCall(t *testing.T) {
+	type step struct {
+		input       string
+		done        bool
+		wantContent string
+		wantCalls   []api.ToolCall
+	}
+
+	cases := []struct {
+		desc  string
+		steps []step
+	}{
+		{
+			desc: "complete call missing closing tag at end of stream",
+			steps: []step{
+				{
+					input:       `<tool_call>{"name":"weather","arguments":{"city":"Paris"}}`,
+					done:        true,
+					wantContent: `<tool_call>{"name":"weather","arguments":{"city":"Paris"}}`,
+				},
+			},
+		},
+		{
+			desc: "truncated call finalized by an empty chunk",
+			steps: []step{
+				{input: `<tool_call>{"name":"weather","arg`},
+				{done: true, wantContent: `<tool_call>{"name":"weather","arg`},
+			},
+		},
+		{
+			desc: "opening tag without a payload",
+			steps: []step{
+				{input: "<tool_call>", done: true, wantContent: "<tool_call>"},
+			},
+		},
+		{
+			desc: "unterminated call keeps buffering mid stream",
+			steps: []step{
+				{
+					input: `<tool_call>{"name":"weather","arguments":{"city":"Paris"}}`,
+					done:  false,
+				},
+				{
+					input: `</tool_call>`,
+					done:  true,
+					wantCalls: []api.ToolCall{
+						{
+							Function: api.ToolCallFunction{
+								Name: "weather",
+								Arguments: testArgs(map[string]any{
+									"city": "Paris",
+								}),
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			desc: "properly closed call",
+			steps: []step{
+				{
+					input: `<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>`,
+					done:  true,
+					wantCalls: []api.ToolCall{
+						{
+							Function: api.ToolCallFunction{
+								Name: "weather",
+								Arguments: testArgs(map[string]any{
+									"city": "Paris",
+								}),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			parser := Qwen3VLParser{hasThinkingSupport: false}
+			parser.Init([]api.Tool{}, nil, nil)
+
+			for i, step := range tc.steps {
+				content, thinking, calls, err := parser.Add(step.input, step.done)
+				if err != nil {
+					t.Fatalf("step %d: Add() error = %v", i, err)
+				}
+				if content != step.wantContent {
+					t.Errorf("step %d: content = %q, want %q", i, content, step.wantContent)
+				}
+				if thinking != "" {
+					t.Errorf("step %d: thinking = %q, want empty", i, thinking)
+				}
+				if diff := cmp.Diff(step.wantCalls, calls, argsComparer); diff != "" {
+					t.Errorf("step %d: calls mismatch (-want +got):\n%s", i, diff)
+				}
+			}
+		})
+	}
+}
+
 func TestQwenOldParserStreaming(t *testing.T) {
 	type step struct {
 		input      string
