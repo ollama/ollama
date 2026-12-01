@@ -28,7 +28,9 @@ func TestAdmissionReclaimsIdleHistory(t *testing.T) {
 		tok := newTestTokenizer(t, []int32{7})
 		r := &Runner{Model: &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}, Tokenizer: tok, Sampler: sample.New(4096)}
 		defer r.Sampler.Free()
-		s := &batchScheduler{r: r, slots: make([]*batchSlot, 1)}
+		// Observe ample host memory: a real sample on a loaded CI runner can
+		// report a shortfall, which may rightly discard the matching history.
+		s := &batchScheduler{r: r, slots: make([]*batchSlot, 1), memory: ampleMemory()}
 		defer func() {
 			if s.snapshotTimer != nil {
 				s.snapshotTimer.Stop()
@@ -83,6 +85,22 @@ func TestAdmissionReclaimsIdleHistory(t *testing.T) {
 			}
 		}
 	})
+}
+
+// fixedMemory reports the same host observation on every read.
+type fixedMemory discover.MemoryHeadroom
+
+func (m fixedMemory) Read() (discover.MemoryHeadroom, error) {
+	return discover.MemoryHeadroom(m), nil
+}
+
+func (fixedMemory) Close() {}
+
+// ampleMemory has no shortfall or new compression, so only the workspace
+// reserve can drive eviction.
+func ampleMemory() fixedMemory {
+	free := int64(32 << 30)
+	return fixedMemory{AvailableRAM: free, FreeMemoryAboveTarget: &free}
 }
 
 func TestPressureEvictionPreservesSharedPrefix(t *testing.T) {
