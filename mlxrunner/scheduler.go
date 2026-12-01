@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/discover"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -835,6 +836,9 @@ func (s *batchScheduler) admitPending() bool {
 // New slots use the last successful observation or its failure fallback.
 // Until retention has observed memory, preserve the fixed per-slot allowance.
 func (r *Runner) snapshotLimit() int64 {
+	if limit := envconfig.MLXCacheLimit(); limit > 0 {
+		return limit
+	}
 	if r.snapshotLimitBytes != 0 {
 		return r.snapshotLimitBytes
 	}

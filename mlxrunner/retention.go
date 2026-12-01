@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/discover"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 )
@@ -45,6 +46,22 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 				idle = append(idle, c)
 			}
 		}
+	}
+	if limit := envconfig.MLXCacheLimit(); limit > 0 {
+		s.r.snapshotLimitBytes = limit
+		overLimit := false
+		for _, c := range caches {
+			c.limitBytes = limit
+			overLimit = overLimit || c.pagedOutBytes > limit
+		}
+		if overLimit {
+			mlx.DefaultStream().Synchronize()
+			for _, c := range caches {
+				c.enforceEvictionPolicy()
+			}
+			mlx.ClearCache()
+		}
+		return
 	}
 	var observation discover.MemoryHeadroom
 	var err error
