@@ -12,13 +12,23 @@ ollama launch pi
 
 Ollama installs Pi and the plugin if needed, then opens Pi. It keeps the version of Pi you already have.
 
+If Pi is missing, the launcher needs [Node.js](https://nodejs.org/) 22.19 or newer and npm to install it.
+
 Use Pi 1.5.2 or newer. If you installed an older version with npm, update it before launching.
 
 ```shell
 npm install -g @earendil-works/pi-coding-agent@latest
 ```
 
-In Pi, run `/model` to choose your default model.
+If npm reports `EEXIST` because `@mariozechner/pi-coding-agent` owns the `pi` binary, remove the old package.
+
+```shell
+npm uninstall -g @mariozechner/pi-coding-agent
+```
+
+Retry the npm install above.
+
+For local use, [pull a model first](#local-models). In Pi, run `/model` to choose your default model.
 
 For direct access to Ollama's cloud, run `/login ollama` and enter an [Ollama API key](https://ollama.com/settings/keys) before choosing a `cloud/` model. See [manual setup](#manual-setup) to install the plugin yourself.
 
@@ -38,7 +48,15 @@ Pi includes `read`, `write`, `edit`, and `bash`. Add tools and skills with [Pi p
 
 ### Web search
 
-The Ollama plugin adds web search and fetch. In Pi, run `/web on` to enable them for the session. Run `/web off` to turn them off.
+The Ollama plugin adds web search and fetch. In Pi, run `/web on` to enable them for the session. `/web off` disables only the tools from the Ollama plugin.
+
+If `@ollama/pi-web-search` is installed, its tools stay available after `/web off`. Remove the old package from your shell.
+
+```shell
+pi remove npm:@ollama/pi-web-search
+```
+
+If Pi is open, run `/reload` or restart Pi to unload the old tools.
 
 The tools use the Ollama API key from `/login ollama` or `OLLAMA_API_KEY`. Without a key, they use your Ollama server. Sign in on that server with `ollama signin`.
 
