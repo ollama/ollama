@@ -3,7 +3,6 @@ package inkling2
 import (
 	"math"
 	"math/rand/v2"
-	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -175,8 +174,8 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 func TestHybridNVFP4ExpertsMatchStockGather(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
-			// A capability skip is explicit; supported devices must run the
-			// hybrid helper below, not silently pass through the stock path.
+			// The primitive tests exercise the hybrid projections directly.
+			// This test checks their composition through the model forward.
 			if mlx.NewInklingNVFP4ExpertPlan(mlx.Zeros(mlx.DTypeInt32, 16, 8)) == nil {
 				t.Skip("hybrid plan unavailable; require the primitive fallback test on this device")
 			}
@@ -188,8 +187,24 @@ func TestHybridNVFP4ExpertsMatchStockGather(t *testing.T) {
 				Down:   shortExpertBank(random, true, 128, width, 1152),
 				topK:   topK, routeScale: 1, gateCap: 4, upCap: 25,
 			}
-			for _, shape := range []struct{ batch, tokens int }{{4, 4}, {16, 5}, {16, 8}} {
+			for _, shape := range []struct {
+				batch, tokens int
+				fallback      string
+			}{{4, 4, ""}, {16, 5, ""}, {16, 8, ""}, {4, 4, "gate/up"}, {4, 4, "down"}} {
 				mlx.Scoped(func() {
+					experts := e
+					if shape.fallback != "" {
+						// An extra unused expert makes just this bank ineligible
+						// for the fixed 128-expert plan. Routing still uses 128 IDs.
+						bank := &experts.GateUp
+						if shape.fallback == "down" {
+							bank = &experts.Down
+						}
+						first := mlx.FromValues([]int32{0}, 1)
+						for _, array := range []**mlx.Array{&bank.Weight, &bank.BlockScales, &bank.Maxima} {
+							*array = mlx.Concatenate([]*mlx.Array{*array, mlx.Take(*array, first, 0)}, 0)
+						}
+					}
 					rows := shape.batch * shape.tokens
 					input := make([]float32, rows*width)
 					for i := range input {
@@ -198,31 +213,16 @@ func TestHybridNVFP4ExpertsMatchStockGather(t *testing.T) {
 					x := mlx.FromValues(input, shape.batch, shape.tokens, width).AsType(mlx.DTypeBFloat16)
 					indices, weights := routeExperts(e.routerLogits(x), nil, topK, e.routeScale)
 					flat := x.Reshape(rows, width)
-					values, xmax := mlx.QuantizeNVFP4Activation4Over6(flat.ExpandDims(1).ExpandDims(1), nvfp4ActivationDenominator)
-					hybrid := e.combineHybridNVFP4(values, xmax, indices, weights)
-					if hybrid == nil {
-						t.Fatalf("B%d×%d: 128-bank hybrid helper did not run", shape.batch, shape.tokens)
+					got := experts.forward(x).AsType(mlx.DTypeFloat32).Floats()
+					want := stockShortExperts(experts, flat, indices, weights).AsType(mlx.DTypeFloat32).Floats()
+					if len(got) != len(want) {
+						t.Fatalf("B%d×%d fallback %q: output lengths %d and %d", shape.batch, shape.tokens, shape.fallback, len(got), len(want))
 					}
-					got := hybrid.AsType(mlx.DTypeFloat32).Floats()
-					forward := e.forward(x).AsType(mlx.DTypeFloat32).Floats()
-					if !slices.Equal(got, forward) {
-						t.Fatalf("B%d×%d: forward and explicit hybrid result differ", shape.batch, shape.tokens)
-					}
-					want := stockShortExperts(e, flat, indices, weights).AsType(mlx.DTypeFloat32).Floats()
-					var diff, magnitude, maxDiff float64
-					mismatches := 0
 					for i, value := range got {
-						d := math.Abs(float64(value) - float64(want[i]))
-						diff += d
-						magnitude += math.Abs(float64(want[i]))
-						maxDiff = max(maxDiff, d)
-						if math.Float32bits(value) != math.Float32bits(want[i]) {
-							mismatches++
+						if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) || math.Float32bits(value) != math.Float32bits(want[i]) {
+							t.Fatalf("B%d×%d fallback %q output %d: got %g (%08x), want %g (%08x)",
+								shape.batch, shape.tokens, shape.fallback, i, value, math.Float32bits(value), want[i], math.Float32bits(want[i]))
 						}
-					}
-					t.Logf("B%d×%d hybrid vs stock: %d/%d different FP32 encodings, max abs %g, L1 %g of %g", shape.batch, shape.tokens, mismatches, len(got), maxDiff, diff, magnitude)
-					if !(diff <= magnitude/1000) {
-						t.Fatalf("B%d×%d: hybrid L1 difference %g of %g exceeds existing short-expert tolerance", shape.batch, shape.tokens, diff, magnitude)
 					}
 				})
 			}

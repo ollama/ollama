@@ -25,11 +25,6 @@ func projectTarget(projection *nn.Linear, x *mlx.Array) *mlx.Array {
 		return projection.Forward(x)
 	}
 	x = x.Reshape(total, hidden)
-	if total > shortTargetRows && projection.Bias == nil {
-		if result := mlx.ShortMatmul(x, projection.Weight); result != nil {
-			return result.Reshape(rows, tokens, result.Dim(1))
-		}
-	}
 	var results []*mlx.Array
 	for begin := 0; begin < total; begin += shortTargetRows {
 		end := min(total, begin+shortTargetRows)

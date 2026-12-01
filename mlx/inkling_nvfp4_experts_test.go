@@ -138,9 +138,7 @@ func TestInklingNVFP4HybridProjections(t *testing.T) {
 						if len(a) != len(ids)*channels || len(b) != len(a) {
 							t.Fatalf("width %d %+v: output lengths %d and %d", width, tc, len(a), len(b))
 						}
-						mismatches, maxDiff := 0, 0.0
 						for route, id := range ids {
-							var diff, magnitude float64
 							for c := range channels {
 								i := route*channels + c
 								if id < 0 || id >= 128 {
@@ -153,21 +151,12 @@ func TestInklingNVFP4HybridProjections(t *testing.T) {
 									math.IsNaN(float64(b[i])) || math.IsInf(float64(b[i]), 0) {
 									t.Fatalf("valid route %d channel %d is nonfinite", route, c)
 								}
-								d := math.Abs(float64(a[i]) - float64(b[i]))
-								diff += d
-								magnitude += math.Abs(float64(b[i]))
-								maxDiff = max(maxDiff, d)
 								if math.Float32bits(a[i]) != math.Float32bits(b[i]) {
-									mismatches++
+									t.Fatalf("width %d %+v route %d channel %d: got %g (%08x), want %g (%08x)",
+										width, tc, route, c, a[i], math.Float32bits(a[i]), b[i], math.Float32bits(b[i]))
 								}
 							}
-							// Reuse the expert fixture's 0.1% aggregate tolerance, per
-							// route here so one bad owner cannot hide in a large batch.
-							if !(diff <= magnitude/1000) {
-								t.Fatalf("width %d %+v route %d: L1 difference %g of %g", width, tc, route, diff, magnitude)
-							}
 						}
-						t.Logf("width %d %+v: %d/%d different FP32 encodings; maximum absolute difference %g", width, tc, mismatches, len(a), maxDiff)
 					})
 				}
 			})
@@ -235,10 +224,20 @@ func TestInklingNVFP4HybridFallback(t *testing.T) {
 					if plan.GateUp(gx, gw, gs, Zeros(DTypeFloat32, 16), maxima, denominator, scores, 4, 25, 1536) != nil {
 						t.Fatal("disabled gate/up did not fall back")
 					}
+					down := plan.Down(x, w, s)
+					if down == nil {
+						t.Fatal("down declined with only gate/up disabled")
+					}
+					Eval(down)
 				case inklingNVFP4MatrixDown:
 					if plan.Down(x, w, s) != nil {
 						t.Fatal("disabled down did not fall back")
 					}
+					gate := plan.GateUp(gx, gw, gs, Zeros(DTypeFloat32, 16), maxima, denominator, scores, 4, 25, 1536)
+					if gate == nil {
+						t.Fatal("gate/up declined with only down disabled")
+					}
+					Eval(gate)
 				}
 			}()
 		}
