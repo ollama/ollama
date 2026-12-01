@@ -860,3 +860,32 @@ func TestAdmissionPrefersRestorablePrefillWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestImmediateShortfallDoesNotEvictLazyHistory(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.GPUIsAvailable() {
+			t.Skip("GPU allocator counters required")
+		}
+		c := nativeRetentionHistory()
+		defer c.close()
+		var pending int64
+		for _, n := range c.activePath {
+			for _, snapshot := range n.snapshots {
+				pending += int64(cache.PendingCopyBytes(snapshot))
+			}
+		}
+		if pending == 0 || c.activePath[1].snapshotBytes() == 0 {
+			t.Fatal("fixture needs both lazy pending bytes and materialized checkpoint bytes")
+		}
+		mlx.ClearCache()
+		immediate := int64(-1)
+		memory := discover.MemoryHeadroom{
+			AvailableRAM:          pending + int64(c.liveBytes()) + 1024,
+			FreeMemoryAboveTarget: &immediate,
+		}
+		trimHistory([]*prefixCache{c}, []*prefixCache{c}, nil, memory, 0)
+		if c.minCacheOffset() != 12 {
+			t.Fatalf("evicted lazy frontier (minCacheOffset=%d, want 12) on 1-byte immediate shortfall", c.minCacheOffset())
+		}
+	})
+}

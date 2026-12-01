@@ -301,8 +301,8 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 				}
 			})
 			if measure {
-				// Reserve transient workspace and growth of live cache buffers.
-				// Prefill buffers can be larger than their decode-time state.
+				// Keep headroom for the full observed allocation increase. Future
+				// rounds can grow live caches as well as allocate temporary buffers.
 				s.snapshotWorkspace = max(s.snapshotWorkspace, int64(peak-before))
 			}
 			// Release unused allocator buffers after the round's temporaries
