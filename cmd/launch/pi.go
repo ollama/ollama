@@ -55,7 +55,7 @@ func preparePi(req IntegrationLaunchRequest) (string, error) {
 	if err := checkPiVersion(bin); err != nil {
 		return "", err
 	}
-	if req.ConfigureOnly || (!offline && !piPluginDeclared()) {
+	if req.ConfigureOnly || offline || !piPluginDeclared() {
 		if err := configurePi(bin, req, offline); err != nil {
 			return "", err
 		}

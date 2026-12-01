@@ -42,12 +42,23 @@ async function configure({cwd, agentDir: override, model, args, offline, plugin,
     const settings = SettingsManager.create(cwd, agentDir, {projectTrusted: false});
     settings.setProjectTrusted(options.projectTrustOverride ?? new ProjectTrustStore(agentDir).get(cwd)
         ?? (settings.getDefaultProjectTrust() === "always"));
-    if (configureOnly) {
+    if (configureOnly || offline) {
         checkSettings(settings);
     } else if (settings.drainErrors().length) {
         return; // The session will report Pi's settings diagnostic.
     }
     const packages = new DefaultPackageManager({cwd, agentDir, settingsManager: settings});
+    if (offline && !configureOnly) {
+        const {extensions} = options.noExtensions ? {extensions: []} : await packages.resolve();
+        const temporary = await packages.resolveExtensionSources(options.extensions ?? [], {temporary: true});
+        if (![...extensions, ...temporary.extensions].some(entry => entry.enabled && isPlugin(entry.metadata.packageRoot ?? entry.path))) {
+            if (options.noExtensions) {
+                throw new Error("Offline launch requires the Ollama plugin. Remove --no-extensions or load an installed copy with -e.");
+            }
+            throw new Error("The Ollama plugin is unavailable offline. Run `ollama launch pi` online first, or enable an installed copy of the plugin.");
+        }
+        return;
+    }
     if (!options.noExtensions && !await hasPlugin(packages, cwd, agentDir, plugin, options.extensions ?? [])) {
         if (offline) {
             packages.addSourceToSettings(plugin);

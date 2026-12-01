@@ -248,6 +248,40 @@ func TestPiNativePluginSetup(t *testing.T) {
 		})
 	}
 	path := filepath.Join(agent, "settings.json")
+	t.Run("offline launch requires an installed extension", func(t *testing.T) {
+		const missing = `{"packages":["git:github.com/ollama/pi-ollama@release"]}`
+		if err := os.WriteFile(path, []byte(missing), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		req := IntegrationLaunchRequest{ExtraArgs: []string{"--offline"}}
+		if _, err := preparePi(req); err == nil || !strings.Contains(err.Error(), "Run `ollama launch pi` online first") {
+			t.Fatalf("expected offline setup guidance, got %v", err)
+		}
+		if after, err := os.ReadFile(path); err != nil || string(after) != missing {
+			t.Fatalf("Pi settings changed: %s (%v)", after, err)
+		}
+		req.ExtraArgs = append(req.ExtraArgs, "-e", entry)
+		if _, err := preparePi(req); err != nil {
+			t.Fatalf("offline setup could not find an installed extension: %v", err)
+		}
+	})
+	t.Run("offline launch checks extensions explicitly enabled with -e", func(t *testing.T) {
+		data, err := json.Marshal(map[string]any{"packages": []string{plugin}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		req := IntegrationLaunchRequest{ExtraArgs: []string{"--offline", "--no-extensions"}}
+		if _, err := preparePi(req); err == nil || !strings.Contains(err.Error(), "Remove --no-extensions") {
+			t.Fatalf("expected guidance to enable the Ollama extension, got %v", err)
+		}
+		req.ExtraArgs = append(req.ExtraArgs, "-e", entry)
+		if _, err := preparePi(req); err != nil {
+			t.Fatalf("offline setup could not find the explicit extension: %v", err)
+		}
+	})
 	t.Run("configure saves the user default", func(t *testing.T) {
 		const initial = `{"packages":["git:github.com/ollama/pi-ollama@release"],"defaultProvider":"other","defaultModel":"old","theme":"light","enabledModels":["other/old"]}`
 		if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
