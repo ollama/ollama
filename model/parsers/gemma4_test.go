@@ -1503,7 +1503,6 @@ func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
 }
 
 func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
-	// Unquoted values with commas and parentheses cannot be split safely.
 	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
 
 	tests := []struct {
