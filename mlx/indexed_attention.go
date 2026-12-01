@@ -146,10 +146,14 @@ var indexedBlockAttention = &gpuKernel{
 	},
 }
 
-// The graph path is faster for small query batches. At 1024 tokens the
-// block-indexed kernel pulls ahead and avoids the graph's context-dependent
-// intermediate growth.
-const indexedBlockAttentionMinQueryLength = 1024
+// The per-query kernel gathers each selected block once and beats the graph
+// path from three query rows up: measured on M5 and M3 at 4K and 32K key
+// lengths with eight and twelve repeat heads. At two rows it wins on short
+// histories but loses once the history is 32K, where a fixed-depth-1 decode
+// round measured slower, so the one- and two-row decode rows stay on the
+// graph path. The graph path also remains for hosts and shapes the kernel
+// does not cover.
+const indexedBlockAttentionMinQueryLength = 3
 
 func indexedTokenScaledDotProductAttentionGraph(q, k, v, indices, valid *Array, scale float32) *Array {
 	outputType := q.DType()

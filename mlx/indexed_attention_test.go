@@ -9,14 +9,17 @@ import (
 
 func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 	for _, tc := range []struct {
-		name                          string
-		dtype                         DType
-		headDim, keyLength, blockSize int
-		causalTail                    bool
+		name                                              string
+		dtype                                             DType
+		headDim, keyLength, blockSize, queryLength, batch int
+		causalTail                                        bool
 	}{
-		{"complete blocks", DTypeBFloat16, 32, 64, 4, false},
-		{"bf16 causal tails", DTypeBFloat16, 256, 37, 16, true},
-		{"fp16 causal tails", DTypeFloat16, 256, 37, 16, true},
+		{"gate width", DTypeBFloat16, 256, 4096, 4, indexedBlockAttentionMinQueryLength, 2, false},
+		{"seven rows", DTypeBFloat16, 256, 4096, 4, 7, 1, false},
+		{"seventeen rows at 32K", DTypeBFloat16, 256, 32768, 4, 17, 1, true},
+		{"three rows batched", DTypeFloat16, 256, 2051, 4, 3, 2, true},
+		{"complete blocks", DTypeBFloat16, 32, 64, 4, 5, 2, false},
+		{"fp16 causal tails", DTypeFloat16, 256, 37, 16, 9, 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withMLXThread(t, func(t *mlxthreadtest.T) {
@@ -25,11 +28,10 @@ func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 				}
 				Scoped(func() {
 					const (
-						batch       = 2
-						queryHeads  = 4
-						kvHeads     = 2
-						queryLength = indexedBlockAttentionMinQueryLength
+						queryHeads = 4
+						kvHeads    = 2
 					)
+					batch, queryLength := tc.batch, tc.queryLength
 					keyLength, headDim, blockSize := tc.keyLength, tc.headDim, tc.blockSize
 					topK := keyLength / blockSize
 
@@ -42,7 +44,10 @@ func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 						for row := range queryLength {
 							end := keyLength
 							if tc.causalTail {
-								end = (row+b)%keyLength + 1
+								// Serving-shaped causal end: the query's own
+								// position in a history that already holds
+								// the rest of the sequence.
+								end = keyLength - queryLength + row + 1
 							}
 							i := (b*queryLength + row) * topK
 							for j := range topK {
