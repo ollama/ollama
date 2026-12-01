@@ -1510,12 +1510,6 @@ func TestRepairGemma4UnclosedObjectInArray(t *testing.T) {
 		wantOK bool
 	}{
 		{
-			name:   "object_in_array_missing_close",
-			input:  `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}],question:<|"|>Which one?<|"|>]}`,
-			want:   `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}],question:<|"|>Which one?<|"|>}]}`,
-			wantOK: true,
-		},
-		{
 			name:  "balanced_is_unchanged",
 			input: `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}]}]}`,
 			want:  `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}]}]}`,

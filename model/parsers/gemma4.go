@@ -565,8 +565,7 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 //
 //	{items:[{label:<|"|>a<|"|>]}  ->  {items:[{label:<|"|>a<|"|>}]}
 //
-// It fixes the first such spot only. Like the other repairs, the result is
-// used only if it then parses as JSON.
+// It fixes only the first occurrence.
 func repairGemma4UnclosedObjectInArray(s string) (string, bool) {
 	var open []byte // the '{' and '[' not yet closed, innermost last
 	for i := 0; i < len(s); i++ {
