@@ -2178,3 +2178,13 @@ func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []Respo
 
 	return events
 }
+
+// GenerateResponseID returns a new OpenAI Responses API response ID.
+func GenerateResponseID() string {
+	return "resp_" + rand.Text()
+}
+
+// GenerateMessageID returns a new OpenAI Responses API message ID.
+func GenerateMessageID() string {
+	return "msg_" + rand.Text()
+}
