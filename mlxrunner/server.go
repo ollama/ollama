@@ -48,6 +48,9 @@ func Execute(args []string) error {
 				if err := mlx.CheckCUDADeviceSupport(); err != nil {
 					return fmt.Errorf("MLX CUDA initialization failed: %w", err)
 				}
+				if err := mlx.RaiseCUDAGraphOpLimit(); err != nil {
+					return fmt.Errorf("MLX CUDA graph limits: %w", err)
+				}
 			}
 			mlx.SetDefaultDeviceGPU()
 			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "gpu")

@@ -146,7 +146,17 @@ func (g messageGate) applyGraph(input, message *mlx.Array) *mlx.Array {
 	gainForget := nn.NewLinear(g.Gates.Squeeze(0).Transpose(1, 0), nil)
 	expansion := projectTarget(gainForget, compressed.AsType(mlx.DTypeFloat32))
 	width := input.Dim(-1)
-	gain := expansion.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, width)).Tanh()
-	keep := mlx.AddScalar(mlx.MulScalar(expansion.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(width, 2*width)).Tanh(), -1), 1)
-	return mlx.Add(mlx.Mul(input, keep), mlx.Mul(message, gain))
+	gain := expansion.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, width))
+	forget := expansion.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(width, 2*width))
+	return compiledControllerMix(input, message, gain, forget)[0]
 }
+
+// compiledControllerMix applies the two halves of a controller's expansion to
+// its input and message: input * (1 - tanh(forget)) + message * tanh(gain). The
+// slices are taken outside the trace and the weights stay out of it, so one
+// shapeless region serves every controller.
+var compiledControllerMix = mlx.Compile("InklingControllerMix", func(in ...*mlx.Array) []*mlx.Array {
+	input, message, gain, forget := in[0], in[1], in[2], in[3]
+	keep := mlx.AddScalar(mlx.MulScalar(forget.Tanh(), -1), 1)
+	return []*mlx.Array{mlx.Add(mlx.Mul(input, keep), mlx.Mul(message, gain.Tanh()))}
+}, mlx.Shapeless())

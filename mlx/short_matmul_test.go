@@ -1,6 +1,7 @@
 package mlx
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -11,7 +12,7 @@ func TestShortMatmul(t *testing.T) {
 	for name, weightType := range map[string]DType{"bf16": DTypeBFloat16, "f32": DTypeFloat32} {
 		t.Run(name, func(t *testing.T) {
 			withMLXThread(t, func(t *mlxthreadtest.T) {
-				if !MetalIsAvailable() {
+				if !MetalIsAvailable() && !CUDAIsAvailable() {
 					t.Skip("requires Metal")
 				}
 				const rows, width, columns = 8, 520, 100
@@ -37,6 +38,42 @@ func TestShortMatmul(t *testing.T) {
 					}
 				}
 			})
+		})
+	}
+}
+
+// BenchmarkShortMatmul measures the products one decode visit issues: a few
+// rows against a deep weight, including the narrow message-gate columns where
+// the launch geometry, not the row count, sets the time.
+func BenchmarkShortMatmul(b *testing.B) {
+	thread := mlxTestThread(b)
+	for _, tc := range []struct{ rows, width, columns int }{
+		{1, 4608, 64},
+		{7, 4608, 64},
+		{8, 4608, 64},
+		{7, 64, 4608},
+		{7, 2304, 2304},
+		{7, 3072, 2304},
+	} {
+		b.Run(fmt.Sprintf("rows%d-width%d-columns%d", tc.rows, tc.width, tc.columns), func(b *testing.B) {
+			if err := thread.Do(b.Context(), func() error {
+				if !MetalIsAvailable() && !CUDAIsAvailable() {
+					return nil
+				}
+				x := patternArray(DTypeBFloat16, []int{tc.rows, tc.width}, 0.1, 0.02, 11, 89)
+				w := patternArray(DTypeBFloat16, []int{tc.columns, tc.width}, 0, 0.01, 7, 97)
+				if ShortMatmul(x, w) == nil {
+					b.Fatal("kernel did not run")
+				}
+				Eval(ShortMatmul(x, w))
+				b.ResetTimer()
+				for range b.N {
+					Eval(ShortMatmul(x, w))
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
 		})
 	}
 }
