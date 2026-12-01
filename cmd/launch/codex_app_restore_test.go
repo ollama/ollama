@@ -593,8 +593,15 @@ func codexAppBlockingCommand(t *testing.T, mode string) (string, chan struct{}, 
 	t.Setenv("OLLAMA_TEST_CODEX_COMMAND_STARTED", started)
 	t.Setenv("OLLAMA_TEST_CODEX_COMMAND_FINISHED", finished)
 	t.Setenv("OLLAMA_TEST_CODEX_COMMAND_EXE", exe)
-	script := "exec \"$OLLAMA_TEST_CODEX_COMMAND_EXE\" -test.run='^TestCodexAppBlockedCommandHelper$'\n"
+	script := `: > "$OLLAMA_TEST_CODEX_COMMAND_STARTED" || exit 1
+exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelper$'
+`
 	t.Cleanup(func() {
+		if mode == "timeout" {
+			if _, err := os.Stat(started); err != nil {
+				t.Errorf("timeout did not reach the blocked command: %v", err)
+			}
+		}
 		switch _, err := os.Stat(finished); {
 		case err == nil:
 			t.Error("blocked command ran to completion instead of being interrupted")
@@ -603,7 +610,8 @@ func codexAppBlockingCommand(t *testing.T, mode string) (string, chan struct{}, 
 		}
 	})
 	if mode == "timeout" {
-		return script, nil, time.Second
+		// Leave room for earlier probes and the shell to start on a busy runner.
+		return script, nil, 2 * time.Second
 	}
 	cancel := make(chan struct{})
 	go func() {
@@ -624,9 +632,6 @@ func TestCodexAppBlockedCommandHelper(t *testing.T) {
 	finished := os.Getenv("OLLAMA_TEST_CODEX_COMMAND_FINISHED")
 	if finished == "" {
 		return
-	}
-	if err := os.WriteFile(os.Getenv("OLLAMA_TEST_CODEX_COMMAND_STARTED"), nil, 0o600); err != nil {
-		t.Fatal(err)
 	}
 	// Stop the fixture even if the caller doesn't pass the context to the command.
 	// The completion marker detects that case without timing the caller.
