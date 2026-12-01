@@ -565,7 +565,7 @@ func TestCompactionReplaysRetainedToolOutputImagesWithTheirCall(t *testing.T) {
 	if len(payload.Retained) != 2 || len(payload.Retained[0].ToolCalls) != 1 || len(payload.Retained[1].Images) != 1 {
 		t.Fatalf("tool call and image result were not retained together: %+v", payload.Retained)
 	}
-	items, err := payloadToResponsesItems(payload)
+	items, err := payloadToResponsesItems(payload, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,6 +799,70 @@ func TestCompactionPreservesToolSearchStateAndAcceptsWebSearchHistory(t *testing
 		if got := rawInputItemType(request.Input[i]); got != want {
 			t.Fatalf("expanded input[%d] type = %q, want %q: %s", i, got, want, rewritten)
 		}
+	}
+}
+
+func TestCompactionReplaysToolSearchWithItsMatchingOutput(t *testing.T) {
+	calls := []any{
+		json.RawMessage(`{"type":"function_call","call_id":"ordinary","name":"tool_search","arguments":"{}"}`),
+		json.RawMessage(`{"type":"tool_search_call","call_id":"builtin","execution":"client","arguments":{}}`),
+	}
+	// The two tools share a name and finish in the opposite order.
+	outputs := []any{
+		json.RawMessage(`{"type":"tool_search_output","call_id":"builtin","execution":"client","tools":[]}`),
+		json.RawMessage(`{"type":"function_call_output","call_id":"ordinary","output":"[]"}`),
+	}
+	for _, inToken := range []bool{true, false} {
+		name := "result-on-continuation"
+		if inToken {
+			name = "retained-result"
+		}
+		t.Run(name, func(t *testing.T) {
+			input := calls
+			if inToken {
+				input = append(input, outputs...)
+			}
+			body, err := json.Marshal(map[string]any{"model": "test", "input": input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := PrepareStandaloneCompaction(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := plan.Complete(compactionResponseBody(t, map[string]any{"summary": "Continue searching."}))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			input = []any{result.Item}
+			if !inToken {
+				input = append(input, outputs...)
+			}
+			body, err = json.Marshal(map[string]any{"model": "test", "input": input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			expanded, _, err := ExpandResponsesCompactionInput(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var replay ResponsesRequest
+			if err := json.Unmarshal(expanded, &replay); err != nil {
+				t.Fatal(err)
+			}
+			if len(replay.Input.Items) != 6 {
+				t.Fatalf("unexpected expanded items: %s", expanded)
+			}
+			ordinary, ok := replay.Input.Items[2].(ResponsesFunctionCall)
+			if !ok || ordinary.CallID != "ordinary" || ordinary.Name != "tool_search" || ordinary.Arguments != "{}" {
+				t.Errorf("ordinary function call changed: %#v", replay.Input.Items[2])
+			}
+			builtin, ok := replay.Input.Items[3].(ResponsesToolSearchCall)
+			if !ok || builtin.CallID != "builtin" {
+				t.Errorf("built-in search call changed: %#v", replay.Input.Items[3])
+			}
+		})
 	}
 }
 
