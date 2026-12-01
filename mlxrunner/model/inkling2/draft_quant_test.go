@@ -51,26 +51,16 @@ func requireIdentical(t *mlxtest.T, name string, got, want *mlx.Array) {
 	if got.DType() != want.DType() || !slices.Equal(got.Dims(), want.Dims()) {
 		t.Fatalf("%s: %v %v, want %v %v", name, got.DType(), got.Dims(), want.DType(), want.Dims())
 	}
-	g := mlx.Contiguous(got.AsType(mlx.DTypeFloat32), false).Floats()
-	w := mlx.Contiguous(want.AsType(mlx.DTypeFloat32), false).Floats()
-	for i := range w {
-		if math.Float32bits(g[i]) != math.Float32bits(w[i]) {
-			t.Fatalf("%s: value %d is %g, want %g", name, i, g[i], w[i])
-		}
+	if err := requireExact(name, mlx.Contiguous(got, false), mlx.Contiguous(want, false)); err != nil {
+		t.Fatal(err)
 	}
 }
 
 // requireClose fails unless max|got-want| is within fraction of max|want|.
 func requireClose(t *mlxtest.T, name string, got, want *mlx.Array, fraction float64) {
 	t.Helper()
-	if !slices.Equal(got.Dims(), want.Dims()) {
-		t.Fatalf("%s: shape %v, want %v", name, got.Dims(), want.Dims())
-	}
-	got, want = got.AsType(mlx.DTypeFloat32), want.AsType(mlx.DTypeFloat32)
-	diff := float64(mlx.Sub(got, want).Abs().Reshape(-1).MaxAxis(0, false).Float())
-	scale := float64(want.Abs().Reshape(-1).MaxAxis(0, false).Float())
-	if !(diff <= scale*fraction) {
-		t.Fatalf("%s: largest difference %g for values up to %g", name, diff, scale)
+	if err := requireRelative(name, got, want, fraction); err != nil {
+		t.Fatal(err)
 	}
 }
 

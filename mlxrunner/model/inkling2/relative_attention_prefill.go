@@ -1,23 +1,27 @@
-package mlx
+package inkling2
 
 import (
 	"math"
 	"slices"
+
+	"github.com/ollama/ollama/mlx"
 )
 
 // Stock SDPA takes a dense bias for learned relative positions. Tiling the queries
 // limits both the bias allocation and the attention work to the keys each tile can see.
-func relativeAttentionPrefill(q, k, v, table, sink *Array, window int, scale float32) *Array {
+func relativeAttentionPrefill(q, k, v, table, sink *mlx.Array, window int, scale float32) *mlx.Array {
 	// Native matrix attention uses the same key-tile alignment for these widths.
 	width := q.Dim(3)
-	if (width != 64 && width != 128) || !MetalIsAvailable() {
+	if (width != 64 && width != 128) || !mlx.MetalIsAvailable() {
 		return nil
 	}
 	heads, queries, keys := q.Dim(1), q.Dim(2), k.Dim(2)
 	const tile = 256
-	cut := func(x *Array, start, end int) *Array { return x.Slice(Slice(), Slice(), Slice(start, end), Slice()) }
-	sinks := Zeros(q.DType(), heads)
-	var pieces []*Array
+	cut := func(x *mlx.Array, start, end int) *mlx.Array {
+		return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
+	}
+	sinks := mlx.Zeros(q.DType(), heads)
+	var pieces []*mlx.Array
 	for begin := 0; begin < queries; {
 		end := min(queries, begin+tile)
 		// Preserve the native matrix attention path on the final partial tile.
@@ -35,35 +39,35 @@ func relativeAttentionPrefill(q, k, v, table, sink *Array, window int, scale flo
 			return nil
 		}
 		// Pass query-major tables so the mask kernel reads adjacent heads per query.
-		bias, ok := relativeAttentionMask.applyMetal(gpuLaunch{
-			inputs:  []*Array{cut(table, begin, end).Transpose(0, 2, 1, 3), cut(sink, begin, end).Transpose(0, 2, 1, 3), FromValue(n), FromValue(span), FromValue(window)},
-			dtypes:  []gpuDTypeArg{{"T", q.DType()}},
-			ints:    []gpuIntArg{{"Heads", heads}, {"Distances", table.Dim(3)}},
-			outputs: []gpuOutputSpec{{"relative_bias", []int32{1, int32(heads), int32(n), int32(span)}, q.DType()}},
-			grid:    [3]int{span, n, heads}, threadGroup: [3]int{256, 1, 1},
+		bias, ok := relativeAttentionMask.ApplyMetal(mlx.KernelLaunch{
+			Inputs:  []*mlx.Array{cut(table, begin, end).Transpose(0, 2, 1, 3), cut(sink, begin, end).Transpose(0, 2, 1, 3), mlx.FromValue(n), mlx.FromValue(span), mlx.FromValue(window)},
+			DTypes:  []mlx.KernelDTypeArg{{Name: "T", DType: q.DType()}},
+			Ints:    []mlx.KernelIntArg{{Name: "Heads", Value: heads}, {Name: "Distances", Value: table.Dim(3)}},
+			Outputs: []mlx.KernelOutput{{Name: "relative_bias", Shape: []int32{1, int32(heads), int32(n), int32(span)}, DType: q.DType()}},
+			Grid:    [3]int{span, n, heads}, ThreadGroup: [3]int{256, 1, 1},
 		})
 		if !ok {
 			return nil
 		}
-		out := FastScaledDotProductAttentionWithSinks(cut(q, begin, end), cut(k, firstKey, lastKey), cut(v, firstKey, lastKey), scale, FastSDPANoWindow, "", bias[0], sinks)
+		out := mlx.FastScaledDotProductAttentionWithSinks(cut(q, begin, end), cut(k, firstKey, lastKey), cut(v, firstKey, lastKey), scale, mlx.FastSDPANoWindow, "", bias[0], sinks)
 		if begin == 0 && end == queries {
 			return out
 		}
 		pieces = append(pieces, out)
 		begin = end
 	}
-	return Concatenate(pieces, 2)
+	return mlx.Concatenate(pieces, 2)
 }
 
-// RelativePositionDecodeBias reuses the prefill mask shader for a single final query.
+// relativePositionDecodeBias reuses the prefill mask shader for a single final query.
 // All keys are causal for this row; the caller applies any sliding-window mask.
-func RelativePositionDecodeBias(table, sink *Array, keys int) *Array {
+func relativePositionDecodeBias(table, sink *mlx.Array, keys int) *mlx.Array {
 	if table == nil || sink == nil || keys < 1 || keys > math.MaxInt32 ||
-		!MetalIsAvailable() {
+		!mlx.MetalIsAvailable() {
 		return nil
 	}
 	if table.NumDims() != 4 || table.Dim(0) != 1 || table.Dim(2) != 1 ||
-		table.DType() != DTypeBFloat16 || sink.DType() != DTypeBFloat16 {
+		table.DType() != mlx.DTypeBFloat16 || sink.DType() != mlx.DTypeBFloat16 {
 		return nil
 	}
 	heads, distances := table.Dim(1), table.Dim(3)
@@ -71,12 +75,12 @@ func RelativePositionDecodeBias(table, sink *Array, keys int) *Array {
 		sink.NumDims() != 4 || sink.Dim(0) != 1 || sink.Dim(1) != heads || sink.Dim(2) != 1 || sink.Dim(3) != 1 {
 		return nil
 	}
-	result, ok := relativeAttentionMask.applyMetal(gpuLaunch{
-		inputs:  []*Array{table, sink, FromValue(1), FromValue(keys), FromValue(0)},
-		dtypes:  []gpuDTypeArg{{"T", DTypeFloat32}},
-		ints:    []gpuIntArg{{"Heads", heads}, {"Distances", distances}},
-		outputs: []gpuOutputSpec{{"relative_bias", []int32{1, int32(heads), 1, int32(keys)}, DTypeFloat32}},
-		grid:    [3]int{keys, 1, heads}, threadGroup: [3]int{256, 1, 1},
+	result, ok := relativeAttentionMask.ApplyMetal(mlx.KernelLaunch{
+		Inputs:  []*mlx.Array{table, sink, mlx.FromValue(1), mlx.FromValue(keys), mlx.FromValue(0)},
+		DTypes:  []mlx.KernelDTypeArg{{Name: "T", DType: mlx.DTypeFloat32}},
+		Ints:    []mlx.KernelIntArg{{Name: "Heads", Value: heads}, {Name: "Distances", Value: distances}},
+		Outputs: []mlx.KernelOutput{{Name: "relative_bias", Shape: []int32{1, int32(heads), 1, int32(keys)}, DType: mlx.DTypeFloat32}},
+		Grid:    [3]int{keys, 1, heads}, ThreadGroup: [3]int{256, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -86,11 +90,11 @@ func RelativePositionDecodeBias(table, sink *Array, keys int) *Array {
 
 // The stock graph gathers distances, shifts by the sink and applies masks separately.
 // Write the final bias for a visible query/key tile in one pass.
-var relativeAttentionMask = &gpuKernel{
-	name:    "relative_attention_mask",
-	inputs:  []string{"table", "sinks", "queries", "keys", "window"},
-	outputs: []string{"bias"},
-	metal: gpuSource{source: `
+var relativeAttentionMask = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_mask",
+	Inputs:  []string{"table", "sinks", "queries", "keys", "window"},
+	Outputs: []string{"bias"},
+	Metal: mlx.KernelSource{Source: `
 uint3 pos = thread_position_in_grid;
 int distance = int(keys) - int(queries) + int(pos.y) - int(pos.x);
 uint row = pos.y * Heads + pos.z;
@@ -99,21 +103,21 @@ float shifted = relative - float(sinks[row]);
 bool masked = distance < 0 || (window > 0 && distance >= window);
 bias[(pos.z * queries + pos.y) * keys + pos.x] = T(masked ? -INFINITY : shifted);
 `},
-}
+})
 
-// RelativePositionAttentionBF16Probabilities computes causal attention in reverse 128-key
+// relativePositionAttentionBF16Probabilities computes causal attention in reverse 128-key
 // blocks. It expects BF16 query values widened to FP32. The tensor operations accumulate
 // in FP32 and round the unnormalized probabilities to BF16 for the value product.
 // firstKey is the absolute token position of the first retained key, including after eviction.
-func RelativePositionAttentionBF16Probabilities(q, k, v, table, sink *Array, firstKey, window int, scale float32) *Array {
+func relativePositionAttentionBF16Probabilities(q, k, v, table, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
 	if firstKey < 0 || window < 1 || window > math.MaxInt32 {
 		return nil
 	}
-	for i, a := range []*Array{q, k, v, table, sink} {
+	for i, a := range []*mlx.Array{q, k, v, table, sink} {
 		if a == nil || a.NumDims() != 4 || a.Dim(0) != 1 || a.Size() < 1 || a.Size() > math.MaxInt32 {
 			return nil
 		}
-		if (i == 0 && a.DType() != DTypeFloat32) || (i != 0 && a.DType() != DTypeBFloat16) {
+		if (i == 0 && a.DType() != mlx.DTypeFloat32) || (i != 0 && a.DType() != mlx.DTypeBFloat16) {
 			return nil
 		}
 	}
@@ -124,7 +128,7 @@ func RelativePositionAttentionBF16Probabilities(q, k, v, table, sink *Array, fir
 		!slices.Equal(sink.Dims()[:3], q.Dims()[:3]) || sink.Dim(3) != 1 {
 		return nil
 	}
-	if !hasMetalTensorOps() {
+	if !mlx.HasMetalTensorOps() {
 		return nil
 	}
 	leading := firstKey % width
@@ -137,18 +141,18 @@ func RelativePositionAttentionBF16Probabilities(q, k, v, table, sink *Array, fir
 	// first partial block of a sliding window. The shader masks both padded borders.
 	if leading != 0 || paddedKeys != keys {
 		trailing := paddedKeys - leading - keys
-		k = PadConstant(k, []int{2}, []int{leading}, []int{trailing})
-		v = PadConstant(v, []int{2}, []int{leading}, []int{trailing})
+		k = mlx.PadConstant(k, []int{2}, []int{leading}, []int{trailing})
+		v = mlx.PadConstant(v, []int{2}, []int{leading}, []int{trailing})
 	}
 	if paddedQueries != queries {
-		q = PadConstant(q, []int{2}, []int{0}, []int{paddedQueries - queries})
+		q = mlx.PadConstant(q, []int{2}, []int{0}, []int{paddedQueries - queries})
 	}
-	shape := FromValues([]int32{int32(queries), int32(keys), int32(table.Dim(3)), int32(window), int32(leading), int32(heads / kvHeads), int32(paddedQueries), int32(paddedKeys)}, 8)
-	result, ok := relativeAttentionBF16Probabilities.applyMetal(gpuLaunch{
-		inputs:  []*Array{q, k, v, table, sink, FromValue(scale), shape},
-		ints:    []gpuIntArg{{"Groups", groups}},
-		outputs: []gpuOutputSpec{{"attention", []int32{1, int32(heads), int32(queries), width}, DTypeFloat32}},
-		grid:    [3]int{paddedQueries / tileRows * groups * 32, heads, 1}, threadGroup: [3]int{groups * 32, 1, 1},
+	shape := mlx.FromValues([]int32{int32(queries), int32(keys), int32(table.Dim(3)), int32(window), int32(leading), int32(heads / kvHeads), int32(paddedQueries), int32(paddedKeys)}, 8)
+	result, ok := relativeAttentionBF16Probabilities.ApplyMetal(mlx.KernelLaunch{
+		Inputs:  []*mlx.Array{q, k, v, table, sink, mlx.FromValue(scale), shape},
+		Ints:    []mlx.KernelIntArg{{Name: "Groups", Value: groups}},
+		Outputs: []mlx.KernelOutput{{Name: "attention", Shape: []int32{1, int32(heads), int32(queries), width}, DType: mlx.DTypeFloat32}},
+		Grid:    [3]int{paddedQueries / tileRows * groups * 32, heads, 1}, ThreadGroup: [3]int{groups * 32, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -158,15 +162,15 @@ func RelativePositionAttentionBF16Probabilities(q, k, v, table, sink *Array, fir
 
 // Stock FP32 SDPA retains FP32 probabilities in the value product. Round each
 // reverse tile's unnormalized probabilities to BF16 while preserving FP32 normalization.
-var relativeAttentionBF16Probabilities = &gpuKernel{
-	name:    "relative_attention_bf16_probabilities",
-	inputs:  []string{"query", "key", "value", "table", "sink", "scale", "shape"},
-	outputs: []string{"out"},
-	metal: gpuSource{header: `
+var relativeAttentionBF16Probabilities = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_bf16_probabilities",
+	Inputs:  []string{"query", "key", "value", "table", "sink", "scale", "shape"},
+	Outputs: []string{"out"},
+	Metal: mlx.KernelSource{Header: `
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
-`, source: `
+`, Source: `
 using namespace mpp::tensor_ops;
 using dims = dextents<int, 2>;
 using strides = array<int, 2>;
@@ -262,4 +266,4 @@ for (int r = 0; r < min(rows, Queries - rowStart); ++r) {
     for (int j = 0; j < channels / 32; ++j) out[offset + j * 32] = (accumulator[r][j] / denominator[r]) * sinkWeight[r];
 }
 `},
-}
+})

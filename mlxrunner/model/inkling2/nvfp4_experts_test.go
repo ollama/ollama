@@ -1,4 +1,4 @@
-package mlx
+package inkling2
 
 import (
 	"math"
@@ -6,37 +6,38 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
+	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlx/mlxtest"
 )
 
 // These tests need the actual bank geometry: smaller banks return nil before
 // either the vector or matrix branch runs. Reuse one bank per projection.
 func TestInklingNVFP4HybridProjections(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
-		generation, _ := appleGPU(kernelArchitecture())
-		if generation < 17 || !hasMetalTensorOps() {
+		generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
+		if generation < 17 || !mlx.HasMetalTensorOps() {
 			t.Skip("requires M5 and Metal tensor ops")
 		}
 		random := rand.New(rand.NewPCG(61, 23))
 		for _, width := range []int{2304, 1152} {
-			Scoped(func() {
+			mlx.Scoped(func() {
 				weight, scales := shortGatherBank(random, "nvfp4", 128, 2304, width)
 				for _, tc := range []struct {
 					name    string
 					rows    int
-					dtype   DType
+					dtype   mlx.DType
 					strided bool
 					offset  bool
 				}{
-					{"spread", 16, DTypeInt32, false, false},
-					{"mixed", 17, DTypeUint32, false, false},
-					{"hot", 64, DTypeInt32, false, false},
-					{"mixed", 17, DTypeInt32, true, false},
-					{"mixed", 17, DTypeUint32, true, false},
-					{"mixed", 17, DTypeUint32, false, true},
+					{"spread", 16, mlx.DTypeInt32, false, false},
+					{"mixed", 17, mlx.DTypeUint32, false, false},
+					{"hot", 64, mlx.DTypeInt32, false, false},
+					{"mixed", 17, mlx.DTypeInt32, true, false},
+					{"mixed", 17, mlx.DTypeUint32, true, false},
+					{"mixed", 17, mlx.DTypeUint32, false, true},
 				} {
-					Scoped(func() {
+					mlx.Scoped(func() {
 						rows, topK := tc.rows, 8
 						var ids []int32
 						if tc.name == "mixed" {
@@ -58,21 +59,21 @@ func TestInklingNVFP4HybridProjections(t *testing.T) {
 						if tc.strided {
 							ids[32], ids[len(ids)-1] = -1, 128
 						}
-						indices := FromValues(ids, rows, topK).AsType(tc.dtype)
+						indices := mlx.FromValues(ids, rows, topK).AsType(tc.dtype)
 						if tc.strided {
 							padded := make([]int32, len(ids)*2)
 							for i, id := range ids {
 								padded[2*i], padded[2*i+1] = id, -1
 							}
-							indices = FromValues(padded, rows, 2*topK).AsType(tc.dtype).Slice(Slice(), Slice(0, 2*topK, 2))
+							indices = mlx.FromValues(padded, rows, 2*topK).AsType(tc.dtype).Slice(mlx.Slice(), mlx.Slice(0, 2*topK, 2))
 						}
-						plan := NewInklingNVFP4ExpertPlan(indices)
+						plan := newNVFP4ExpertPlan(indices)
 						if plan == nil {
 							t.Fatalf("width %d %+v: plan did not run", width, tc)
 						}
 						if tc.offset {
 							// A later Set must not change the plan's captured routes.
-							indices.Set(Zeros(tc.dtype, rows, topK))
+							indices.Set(mlx.Zeros(tc.dtype, rows, topK))
 						}
 						// Independent grouping oracle checks leaders, zero-filled tails,
 						// and every member, including chunks after the first 16 routes.
@@ -89,25 +90,25 @@ func TestInklingNVFP4HybridProjections(t *testing.T) {
 								copy(wantTable[offset+1:offset+17], run)
 							}
 						}
-						if got := plan.table.AsType(DTypeInt32).Ints(); !slices.Equal(got, wantTable) {
+						if got := plan.table.AsType(mlx.DTypeInt32).Ints(); !slices.Equal(got, wantTable) {
 							t.Fatalf("width %d %+v: route table differs from grouping oracle", width, tc)
 						}
 						activationRows := topK
 						if width == 2304 {
 							activationRows = 1
 						}
-						x, xmax := QuantizeNVFP4Activation4Over6(patternArray(DTypeBFloat16,
+						x, xmax := mlx.QuantizeNVFP4Activation4Over6(patternArray(mlx.DTypeBFloat16,
 							[]int{rows, activationRows, 1, width}, 0, 0.03, 7919, 2003), 1536)
 						w, s := weight, scales
 						if tc.strided {
-							x = Contiguous(x.Transpose(3, 1, 2, 0), false).Transpose(3, 1, 2, 0)
-							w = Contiguous(w.Transpose(0, 2, 1), false).Transpose(0, 2, 1)
-							s = Contiguous(s.Transpose(0, 2, 1), false).Transpose(0, 2, 1)
+							x = mlx.Contiguous(x.Transpose(3, 1, 2, 0), false).Transpose(3, 1, 2, 0)
+							w = mlx.Contiguous(w.Transpose(0, 2, 1), false).Transpose(0, 2, 1)
+							s = mlx.Contiguous(s.Transpose(0, 2, 1), false).Transpose(0, 2, 1)
 						}
 						if tc.offset {
 							// Keep the bank contiguous but move its base by one packed word.
-							shifted := Concatenate([]*Array{Zeros(DTypeUint32, 1), weight.Reshape(-1)}, 0)
-							w = shifted.Slice(Slice(1, shifted.Size())).Reshape(weight.Dims()...)
+							shifted := mlx.Concatenate([]*mlx.Array{mlx.Zeros(mlx.DTypeUint32, 1), weight.Reshape(-1)}, 0)
+							w = shifted.Slice(mlx.Slice(1, shifted.Size())).Reshape(weight.Dims()...)
 						}
 						// The reference never reads an invalid expert. Invalid output
 						// rows are checked separately for NaN, not compared to expert 0.
@@ -117,24 +118,24 @@ func TestInklingNVFP4HybridProjections(t *testing.T) {
 								valid[i] = 0
 							}
 						}
-						referenceIDs := FromValues(valid, rows, topK)
-						var got, want *Array
+						referenceIDs := mlx.FromValues(valid, rows, topK)
+						var got, want *mlx.Array
 						channels := 2304
 						if width == 2304 {
 							channels = 1152
-							maxima := patternArray(DTypeFloat32, []int{128}, 0.05, 0.005, 7, 17)
-							denominator := FromValue(float32(2688))
-							scores := patternArray(DTypeFloat32, []int{rows, topK}, 0.2, 0.01, 5, 11)
+							maxima := patternArray(mlx.DTypeFloat32, []int{128}, 0.05, 0.005, 7, 17)
+							denominator := mlx.FromValue(float32(2688))
+							scores := patternArray(mlx.DTypeFloat32, []int{rows, topK}, 0.2, 0.01, 5, 11)
 							got = plan.GateUp(x, w, s, xmax, maxima, denominator, scores, 4, 25, 1536)
-							want = ShortGatherNVFP4SwiGLU(x, weight, s, referenceIDs, xmax, maxima, denominator, scores, topK, 4, 25, 1536)
+							want = shortGatherNVFP4SwiGLU(x, weight, s, referenceIDs, xmax, maxima, denominator, scores, topK, 4, 25, 1536)
 						} else {
 							got = plan.Down(x, w, s)
-							want = ShortGatherQMM(x, weight, s, referenceIDs, "nvfp4")
+							want = shortGatherQMM(x, weight, s, referenceIDs, "nvfp4")
 						}
 						if got == nil || want == nil {
 							t.Fatalf("width %d %+v: candidate/reference projection did not run", width, tc)
 						}
-						a, b := got.AsType(DTypeFloat32).Floats(), want.AsType(DTypeFloat32).Floats()
+						a, b := got.AsType(mlx.DTypeFloat32).Floats(), want.AsType(mlx.DTypeFloat32).Floats()
 						if len(a) != len(ids)*channels || len(b) != len(a) {
 							t.Fatalf("width %d %+v: output lengths %d and %d", width, tc, len(a), len(b))
 						}
@@ -165,79 +166,78 @@ func TestInklingNVFP4HybridProjections(t *testing.T) {
 }
 
 func TestInklingNVFP4HybridFallback(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		for _, ids := range []*Array{nil, Zeros(DTypeInt32, 128), Zeros(DTypeInt32, 15, 8), Zeros(DTypeInt32, 129, 8), Zeros(DTypeInt32, 16, 7), Zeros(DTypeFloat32, 16, 8)} {
-			if NewInklingNVFP4ExpertPlan(ids) != nil {
+	withMLXThread(t, func(t *mlxtest.T) {
+		for _, ids := range []*mlx.Array{nil, mlx.Zeros(mlx.DTypeInt32, 128), mlx.Zeros(mlx.DTypeInt32, 15, 8), mlx.Zeros(mlx.DTypeInt32, 129, 8), mlx.Zeros(mlx.DTypeInt32, 16, 7), mlx.Zeros(mlx.DTypeFloat32, 16, 8)} {
+			if newNVFP4ExpertPlan(ids) != nil {
 				t.Fatal("unsupported route shape/type accepted")
 			}
 		}
-		ids := Zeros(DTypeInt32, 16, 8)
-		generation, _ := appleGPU(kernelArchitecture())
-		if !MetalIsAvailable() || !hasMetalTensorOps() || generation < 17 {
-			if NewInklingNVFP4ExpertPlan(ids) != nil {
+		ids := mlx.Zeros(mlx.DTypeInt32, 16, 8)
+		generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
+		if !mlx.MetalIsAvailable() || !mlx.HasMetalTensorOps() || generation < 17 {
+			if newNVFP4ExpertPlan(ids) != nil {
 				t.Fatal("unsupported device accepted")
 			}
 			return
 		}
-		if NewInklingNVFP4ExpertPlan(Zeros(DTypeInt32, 128, 8)) == nil {
+		if newNVFP4ExpertPlan(mlx.Zeros(mlx.DTypeInt32, 128, 8)) == nil {
 			t.Fatal("wide expert plan did not run")
 		}
-		plan := NewInklingNVFP4ExpertPlan(ids)
+		plan := newNVFP4ExpertPlan(ids)
 		if plan == nil {
 			t.Fatal("supported plan did not run")
 		}
-		x, w, s := Zeros(DTypeFloat32, 16, 8, 1, 1152), Zeros(DTypeUint32, 128, 2304, 144), Zeros(DTypeUint8, 128, 2304, 72)
-		for _, bad := range []struct{ x, w, s *Array }{
+		x, w, s := mlx.Zeros(mlx.DTypeFloat32, 16, 8, 1, 1152), mlx.Zeros(mlx.DTypeUint32, 128, 2304, 144), mlx.Zeros(mlx.DTypeUint8, 128, 2304, 72)
+		for _, bad := range []struct{ x, w, s *mlx.Array }{
 			{nil, w, s},
-			{x.AsType(DTypeBFloat16), w, s},
+			{x.AsType(mlx.DTypeBFloat16), w, s},
 			{x.Reshape(128, 1152), w, s},
-			{Zeros(DTypeFloat32, 16, 1, 1, 1152), w, s},
-			{x, w.Slice(Slice(0, 127), Slice(), Slice()), s},
-			{x, w, s.AsType(DTypeFloat32)},
-			{x, w, s.Slice(Slice(), Slice(), Slice(0, 71))},
-			{x, Zeros(DTypeUint32, 128, 2304, 288), Zeros(DTypeUint8, 128, 2304, 36)}, // MXFP8 geometry
+			{mlx.Zeros(mlx.DTypeFloat32, 16, 1, 1, 1152), w, s},
+			{x, w.Slice(mlx.Slice(0, 127), mlx.Slice(), mlx.Slice()), s},
+			{x, w, s.AsType(mlx.DTypeFloat32)},
+			{x, w, s.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, 71))},
+			{x, mlx.Zeros(mlx.DTypeUint32, 128, 2304, 288), mlx.Zeros(mlx.DTypeUint8, 128, 2304, 36)}, // MXFP8 geometry
 		} {
 			if plan.Down(bad.x, bad.w, bad.s) != nil {
 				t.Fatal("unsupported projection accepted")
 			}
 		}
-		gx, gw, gs := Zeros(DTypeFloat32, 16, 1, 1, 2304), Zeros(DTypeUint32, 128, 2304, 288), Zeros(DTypeUint8, 128, 2304, 144)
-		maxima, denominator, scores := Zeros(DTypeFloat32, 128), FromValue(float32(2688)), Zeros(DTypeFloat32, 16, 8)
-		for _, xmax := range []*Array{nil, Zeros(DTypeFloat32, 15), Zeros(DTypeBFloat16, 16)} {
+		gx, gw, gs := mlx.Zeros(mlx.DTypeFloat32, 16, 1, 1, 2304), mlx.Zeros(mlx.DTypeUint32, 128, 2304, 288), mlx.Zeros(mlx.DTypeUint8, 128, 2304, 144)
+		maxima, denominator, scores := mlx.Zeros(mlx.DTypeFloat32, 128), mlx.FromValue(float32(2688)), mlx.Zeros(mlx.DTypeFloat32, 16, 8)
+		for _, xmax := range []*mlx.Array{nil, mlx.Zeros(mlx.DTypeFloat32, 15), mlx.Zeros(mlx.DTypeBFloat16, 16)} {
 			if plan.GateUp(gx, gw, gs, xmax, maxima, denominator, scores, 4, 25, 1536) != nil {
 				t.Fatal("unsupported maxima accepted")
 			}
 		}
-		// Same serialized-backend pattern as TestShortGatherRouteTableUnavailable;
-		// this does not add a test hook or replace a native handle.
-		for _, kernel := range []*gpuKernel{shortGatherRouteTable, inklingNVFP4MatrixGateUp, inklingNVFP4MatrixDown} {
+		// Same serialized-backend pattern as TestShortGatherRouteTableUnavailable.
+		for _, kernel := range []**mlx.Kernel{&shortGatherRouteTable, &nvfp4MatrixGateUp, &nvfp4MatrixDown} {
 			func() {
-				disabled := kernel.metalDisabled
-				kernel.metalDisabled = true
-				defer func() { kernel.metalDisabled = disabled }()
+				saved := *kernel
+				*kernel = unavailableKernel()
+				defer func() { *kernel = saved }()
 				switch kernel {
-				case shortGatherRouteTable:
-					if NewInklingNVFP4ExpertPlan(ids) != nil {
+				case &shortGatherRouteTable:
+					if newNVFP4ExpertPlan(ids) != nil {
 						t.Fatal("plan ran without route table")
 					}
-				case inklingNVFP4MatrixGateUp:
-					if plan.GateUp(gx, gw, gs, Zeros(DTypeFloat32, 16), maxima, denominator, scores, 4, 25, 1536) != nil {
+				case &nvfp4MatrixGateUp:
+					if plan.GateUp(gx, gw, gs, mlx.Zeros(mlx.DTypeFloat32, 16), maxima, denominator, scores, 4, 25, 1536) != nil {
 						t.Fatal("disabled gate/up did not fall back")
 					}
 					down := plan.Down(x, w, s)
 					if down == nil {
 						t.Fatal("down declined with only gate/up disabled")
 					}
-					Eval(down)
-				case inklingNVFP4MatrixDown:
+					mlx.Eval(down)
+				case &nvfp4MatrixDown:
 					if plan.Down(x, w, s) != nil {
 						t.Fatal("disabled down did not fall back")
 					}
-					gate := plan.GateUp(gx, gw, gs, Zeros(DTypeFloat32, 16), maxima, denominator, scores, 4, 25, 1536)
+					gate := plan.GateUp(gx, gw, gs, mlx.Zeros(mlx.DTypeFloat32, 16), maxima, denominator, scores, 4, 25, 1536)
 					if gate == nil {
 						t.Fatal("gate/up declined with only down disabled")
 					}
-					Eval(gate)
+					mlx.Eval(gate)
 				}
 			}()
 		}
@@ -255,21 +255,21 @@ func BenchmarkInklingNVFP4DownKernel(b *testing.B) {
 func benchmarkInklingNVFP4Down(b *testing.B, hybrid bool) {
 	for _, pattern := range []string{"random", "hot"} {
 		b.Run(pattern, func(b *testing.B) {
-			benchmarkInklingMetalKernel(b, true, func() func() *Array {
+			benchmarkInklingMetalKernel(b, true, func() func() *mlx.Array {
 				// 80 flattened rows exercise the wide expert branch. Its eager
 				// baseline calls the normal per-route quantized gather.
 				const rows, topK, width = 80, 8, 1152
 				random := rand.New(rand.NewPCG(61, 23))
 				weight, scales := shortGatherBank(random, "nvfp4", 128, 2304, width)
 				ids := shortGatherRoutes(random, pattern, rows, topK, 128)
-				values, _ := QuantizeNVFP4Activation4Over6(patternArray(DTypeBFloat16,
+				values, _ := mlx.QuantizeNVFP4Activation4Over6(patternArray(mlx.DTypeBFloat16,
 					[]int{rows, topK, 1, width}, 0, 0.03, 7919, 2003), 1536)
-				Eval(weight, scales, ids, values)
-				return func() *Array {
+				mlx.Eval(weight, scales, ids, values)
+				return func() *mlx.Array {
 					if hybrid {
-						return NewInklingNVFP4ExpertPlan(ids).Down(values, weight, scales)
+						return newNVFP4ExpertPlan(ids).Down(values, weight, scales)
 					}
-					return GatherQMM(values, weight, scales, nil, nil, ids, true, 16, 4, "nvfp4", nil, false)
+					return mlx.GatherQMM(values, weight, scales, nil, nil, ids, true, 16, 4, "nvfp4", nil, false)
 				}
 			})
 		})
@@ -278,27 +278,27 @@ func benchmarkInklingNVFP4Down(b *testing.B, hybrid bool) {
 
 // benchmarkInklingMetalKernel measures one completed, fresh graph per loop.
 // Inputs and the first compilation belong outside the timed loop.
-func benchmarkInklingMetalKernel(b *testing.B, m5 bool, prepare func() func() *Array) {
+func benchmarkInklingMetalKernel(b *testing.B, m5 bool, prepare func() func() *mlx.Array) {
 	b.Helper()
-	worker := mlxTestThread(b)
+	worker := mlxtest.Worker(b)
 	var supported, launched bool
 	if err := worker.Do(b.Context(), func() error {
-		generation, _ := appleGPU(kernelArchitecture())
-		supported = MetalIsAvailable() && (!m5 || (generation >= 17 && hasMetalTensorOps()))
+		generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
+		supported = mlx.MetalIsAvailable() && (!m5 || (generation >= 17 && mlx.HasMetalTensorOps()))
 		if !supported {
 			return nil
 		}
-		Scoped(func() {
+		mlx.Scoped(func() {
 			run := prepare()
-			Scoped(func() {
+			mlx.Scoped(func() {
 				if out := run(); out != nil {
-					Eval(out)
+					mlx.Eval(out)
 					launched = true
 				}
 			})
 			if launched {
 				for b.Loop() {
-					Scoped(func() { Eval(run()) })
+					mlx.Scoped(func() { mlx.Eval(run()) })
 				}
 			}
 		})

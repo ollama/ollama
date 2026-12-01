@@ -231,7 +231,7 @@ func TestRelativePositionDecodeBias(t *testing.T) {
 				table := mlx.Arange(0, float64(3*24*extent), 1, mlx.DTypeFloat32).AsType(mlx.DTypeBFloat16).Reshape(1, 3, 24, extent).Transpose(0, 2, 1, 3).Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(1, 2), mlx.Slice())
 				sink := mlx.Arange(0, 3*24, 1, mlx.DTypeFloat32).AsType(mlx.DTypeBFloat16).Reshape(1, 3, 24, 1).Transpose(0, 2, 1, 3).Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(1, 2), mlx.Slice())
 				for _, keys := range []int{1, 17, 127, 1023} {
-					got := mlx.RelativePositionDecodeBias(table, sink, keys)
+					got := relativePositionDecodeBias(table, sink, keys)
 					if got == nil {
 						t.Skip("requires a qualified relative-attention Metal device")
 					}
@@ -291,7 +291,7 @@ func TestRelativeAttentionInputsMatchGraph(t *testing.T) {
 						tokenTau = mlx.AddScalar(mlx.MulScalar(mlx.Arange(0, float64(tokens), 1, mlx.DTypeFloat32), 0.01), 1).Reshape(1, tokens)
 						tau = tokenTau.Reshape(1, tokens, 1, 1)
 					}
-					q, keys, values, table, sink := mlx.RelativeAttentionInputs(source, k, v, queryScale, relativeScale, projection,
+					q, keys, values, table, sink := relativeAttentionInputs(source, k, v, queryScale, relativeScale, projection,
 						tokenTau, heads, kvHeads, 22.6, 8, 1e-6)
 					if q == nil {
 						t.Fatal("kernel did not run")
@@ -397,17 +397,17 @@ func TestStackedProjectionMatchesSeparateProducts(t *testing.T) {
 								return
 							}
 							rows := b * n
-							runs := mlx.GroupedShortMatmul(mlx.Zeros(mlx.DTypeBFloat16, rows, width), rows, width, 0,
+							runs := groupedShortMatmul(mlx.Zeros(mlx.DTypeBFloat16, rows, width), rows, width, 0,
 								[2]int{qRows, qRows + kvRows}, l.Attention.Projection.Weight, nil, 0) != nil
 							if looped {
 								inputs := 1
 								if matrix {
 									inputs = 3
 								}
-								runs = runs && mlx.LoopControllerDown(state.mix(l.AttentionQuery, true), inputs, messages, 0, 3, l.Controllers.AttentionDown, residualEpsilon) != nil
+								runs = runs && loopControllerDown(state.mix(l.AttentionQuery, true), inputs, messages, 0, 3, l.Controllers.AttentionDown, residualEpsilon) != nil
 							} else {
 								sources := append(slices.Clone(state.blocks), state.partial)
-								runs = runs && mlx.BlockResidualMixNorm(sources, l.AttentionQuery, l.AttentionNorms, residualEpsilon, cfg.NormEps) != nil
+								runs = runs && blockResidualMixNorm(sources, l.AttentionQuery, l.AttentionNorms, residualEpsilon, cfg.NormEps) != nil
 							}
 							if (got != nil) != runs {
 								t.Fatalf("%s: stacked projection ran %t, its kernels accept the inputs %t", name, got != nil, runs)

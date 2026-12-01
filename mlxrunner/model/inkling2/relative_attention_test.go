@@ -1,11 +1,12 @@
-package mlx
+package inkling2
 
 import (
 	"fmt"
 	"math"
 	"testing"
 
-	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
+	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlx/mlxtest"
 )
 
 func TestRelativeAttentionSplitParts(t *testing.T) {
@@ -30,7 +31,7 @@ func TestRelativeSplitConfig(t *testing.T) {
 	for _, tc := range []struct {
 		arch             string
 		queries, visible int
-		kernel           *gpuKernel
+		kernel           *mlx.Kernel
 		parts            int
 	}{
 		{"applegpu_g17s", 1, 1024, relativeAttentionBlockPart, 32},
@@ -48,7 +49,7 @@ func TestRelativeSplitConfig(t *testing.T) {
 		kernel, parts := relativeSplitConfig(base, tc.queries, tc.visible, tc.arch)
 		if kernel != tc.kernel || parts != tc.parts {
 			t.Errorf("%s, %d queries over %d keys: %s with %d parts, want %s with %d", tc.arch, tc.queries, tc.visible,
-				kernel.name, parts, tc.kernel.name, tc.parts)
+				kernel.Spec().Name, parts, tc.kernel.Spec().Name, tc.parts)
 		}
 	}
 }
@@ -67,12 +68,12 @@ const (
 // Ultra and Pro/Max GPUs split that SDPA into relativeAttentionParts()
 // partitions, so the per-key kernel at that count must match bit for bit;
 // anything else, including shorter histories MLX reads in one pass, within tol.
-func requireStockAttention(label string, got, want *Array, kernel *gpuKernel, parts, visible int, tol float64) error {
-	_, size := appleGPU(kernelArchitecture())
+func requireStockAttention(label string, got, want *mlx.Array, kernel *mlx.Kernel, parts, visible int, tol float64) error {
+	_, size := mlx.AppleGPU(mlx.KernelArchitecture())
 	if kernel == relativeAttentionPart && parts == relativeAttentionParts() && visible >= 1024 && (size == 'd' || size == 's') {
 		tol = 0
 	}
-	return requireClose(label, Contiguous(got, false), Contiguous(want, false), tol)
+	return requireAbsolute(label, mlx.Contiguous(got, false), mlx.Contiguous(want, false), tol)
 }
 
 // Draft verification must score each query exactly as single-token decode does
@@ -82,7 +83,7 @@ func requireStockAttention(label string, got, want *Array, kernel *gpuKernel, pa
 // stock graph for both decode and verification, so the cases use Inkling's
 // 1,024-key local window or none.
 func TestRelativeAttentionBlockMatchesDecode(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
 			t.Skip("requires an Apple GPU")
 		}
@@ -107,9 +108,9 @@ func TestRelativeAttentionBlockMatchesDecode(t *testing.T) {
 			{8, 1027, 0, false},
 			{8, 1500, 1024, false},
 		} {
-			Scoped(func() {
-				q, k, v, table, sink := relativeAttentionInputs(tc.queries, tc.keys, 24, 8, 128, 1024)
-				q = q.AsType(DTypeFloat32)
+			mlx.Scoped(func() {
+				q, k, v, table, sink := relativeAttentionTestInputs(tc.queries, tc.keys, 24, 8, 128, 1024)
+				q = q.AsType(mlx.DTypeFloat32)
 				first := tc.keys - tc.queries
 				start := func(end int) int {
 					if tc.rolling {
@@ -117,17 +118,21 @@ func TestRelativeAttentionBlockMatchesDecode(t *testing.T) {
 					}
 					return 0
 				}
-				view := func(x *Array, from, to int) *Array { return x.Slice(Slice(), Slice(), Slice(from, to), Slice()) }
+				view := func(x *mlx.Array, from, to int) *mlx.Array {
+					return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(from, to), mlx.Slice())
+				}
 				from := start(first + 1)
-				block := RelativePositionAttention(q, view(k, from, tc.keys), view(v, from, tc.keys), table, sink, tc.window, scale)
+				block := relativePositionAttention(q, view(k, from, tc.keys), view(v, from, tc.keys), table, sink, tc.window, scale)
 				if block == nil {
 					t.Fatalf("%d queries over %d keys declined", tc.queries, tc.keys)
 				}
 				for j := range tc.queries {
-					query := func(x *Array) *Array { return x.Slice(Slice(), Slice(), Slice(j, j+1), Slice()) }
+					query := func(x *mlx.Array) *mlx.Array {
+						return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(j, j+1), mlx.Slice())
+					}
 					end := first + j + 1
-					single := RelativePositionAttention(query(q), view(k, start(end), end), view(v, start(end), end), query(table), query(sink), tc.window, scale)
-					got, want := Contiguous(query(block), false).Floats(), Contiguous(single, false).Floats()
+					single := relativePositionAttention(query(q), view(k, start(end), end), view(v, start(end), end), query(table), query(sink), tc.window, scale)
+					got, want := mlx.Contiguous(query(block), false).Floats(), mlx.Contiguous(single, false).Floats()
 					for i := range want {
 						if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
 							t.Errorf("%d queries over %d keys, window %d: query %d value %d is %v, single-token decode gives %v",
@@ -144,23 +149,23 @@ func TestRelativeAttentionBlockMatchesDecode(t *testing.T) {
 // Long global histories take larger partition counts than the 1-8K the
 // split was first tuned at. Every count must still agree with native SDPA.
 func TestRelativeAttentionLongHistories(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
 			t.Skip("requires an Apple GPU")
 		}
 		scale := float32(1 / math.Sqrt(128))
 		for _, keys := range []int{9000, 20000, 40000} {
 			for _, queries := range []int{1, 3, 8} {
-				Scoped(func() {
-					q, k, v, table, sink := relativeAttentionInputs(queries, keys, 24, 8, 128, 1024)
-					q = q.AsType(DTypeFloat32)
-					got := RelativePositionAttention(q, k, v, table, sink, 0, scale)
+				mlx.Scoped(func() {
+					q, k, v, table, sink := relativeAttentionTestInputs(queries, keys, 24, 8, 128, 1024)
+					q = q.AsType(mlx.DTypeFloat32)
+					got := relativePositionAttention(q, k, v, table, sink, 0, scale)
 					if got == nil {
 						t.Fatalf("%d queries over %d keys declined", queries, keys)
 					}
-					want := stockRelativeAttention(q, k.AsType(DTypeFloat32), v.AsType(DTypeFloat32), table, sink, 0, scale)
+					want := stockRelativeAttention(q, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, 0, scale)
 					kernel, parts := relativeSplit(queries, keys)
-					label := fmt.Sprintf("%d queries over %d keys (%s, %d parts)", queries, keys, kernel.name, parts)
+					label := fmt.Sprintf("%d queries over %d keys (%s, %d parts)", queries, keys, kernel.Spec().Name, parts)
 					if err := requireStockAttention(label, got, want, kernel, parts, keys, relativeAttentionFP32Tol); err != nil {
 						t.Fatal(err)
 					}
@@ -173,12 +178,12 @@ func TestRelativeAttentionLongHistories(t *testing.T) {
 // Every split kernel must agree with native SDPA for each block width,
 // partition count and window, whichever one the device selection picks.
 func TestRelativeAttentionSplitKernels(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
 			t.Skip("requires an Apple GPU")
 		}
 		scale := float32(1 / math.Sqrt(128))
-		kernels := map[string]*gpuKernel{
+		kernels := map[string]*mlx.Kernel{
 			"per-key": relativeAttentionPart, "block": relativeAttentionBlockPart, "shared": relativeAttentionSharedPart,
 		}
 		// Short histories leave partitions empty, down to one visible key for
@@ -188,10 +193,10 @@ func TestRelativeAttentionSplitKernels(t *testing.T) {
 				if queries > tc.keys {
 					continue
 				}
-				Scoped(func() {
-					q, k, v, table, sink := relativeAttentionInputs(queries, tc.keys, 24, 8, 128, 1024)
-					q = q.AsType(DTypeFloat32)
-					want := stockRelativeAttention(q, k.AsType(DTypeFloat32), v.AsType(DTypeFloat32), table, sink, tc.window, scale)
+				mlx.Scoped(func() {
+					q, k, v, table, sink := relativeAttentionTestInputs(queries, tc.keys, 24, 8, 128, 1024)
+					q = q.AsType(mlx.DTypeFloat32)
+					want := stockRelativeAttention(q, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, tc.window, scale)
 					for name, kernel := range kernels {
 						for _, parts := range []int{relativeAttentionParts() / 2, relativeAttentionParts(), 2 * relativeAttentionParts()} {
 							label := fmt.Sprintf("%s kernel, %d parts, %d queries over %d keys, window %d", name, parts, queries, tc.keys, tc.window)
@@ -211,14 +216,14 @@ func TestRelativeAttentionSplitKernels(t *testing.T) {
 }
 
 func TestRelativeAttentionCUDAFallback(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		if !CUDAIsAvailable() {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.CUDAIsAvailable() {
 			t.Skip("requires CUDA")
 		}
 		for _, width := range []int{1, 4, 8, 9, 64} {
-			q, k, v, table, sink := relativeAttentionInputs(width, 1041, 8, 2, 128, 1024)
-			for _, dtype := range []DType{DTypeFloat32, DTypeBFloat16} {
-				if out := RelativePositionAttention(q.AsType(dtype), k, v, table, sink, 1024, 0.125); out != nil {
+			q, k, v, table, sink := relativeAttentionTestInputs(width, 1041, 8, 2, 128, 1024)
+			for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
+				if out := relativePositionAttention(q.AsType(dtype), k, v, table, sink, 1024, 0.125); out != nil {
 					t.Fatalf("CUDA attention with %d queries of dtype %v must use native SDPA", width, dtype)
 				}
 			}
@@ -230,8 +235,8 @@ func TestRelativeAttentionCUDAFallback(t *testing.T) {
 // partitions. Every decode and verification route then declines, short and
 // long histories alike, so callers keep the stock graph.
 func TestRelativeAttentionDeclinesWithoutSplitKernels(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		if !MetalIsAvailable() {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
 		parts := relativeAttentionParts
@@ -239,13 +244,13 @@ func TestRelativeAttentionDeclinesWithoutSplitKernels(t *testing.T) {
 		relativeAttentionParts = func() int { return 0 }
 		const scale = 0.125
 		for _, tc := range []struct{ queries, keys, window int }{{1, 32, 0}, {8, 32, 0}, {4, 1500, 1024}, {8, 3000, 0}} {
-			Scoped(func() {
-				q, k, v, table, sink := relativeAttentionInputs(tc.queries, tc.keys, 24, 8, 128, 1024)
-				if RelativePositionAttention(q, k, v, table, sink, tc.window, scale) != nil {
+			mlx.Scoped(func() {
+				q, k, v, table, sink := relativeAttentionTestInputs(tc.queries, tc.keys, 24, 8, 128, 1024)
+				if relativePositionAttention(q, k, v, table, sink, tc.window, scale) != nil {
 					t.Fatalf("%d queries over %d keys ran without the split kernels", tc.queries, tc.keys)
 				}
-				gate := Zeros(DTypeBFloat16, 1, tc.queries, 24*128)
-				if RelativePositionAttentionGated([]*Array{q}, []*Array{k}, []*Array{v}, []*Array{table}, []*Array{sink}, gate, tc.window, scale) != nil {
+				gate := mlx.Zeros(mlx.DTypeBFloat16, 1, tc.queries, 24*128)
+				if relativePositionAttentionGated([]*mlx.Array{q}, []*mlx.Array{k}, []*mlx.Array{v}, []*mlx.Array{table}, []*mlx.Array{sink}, gate, tc.window, scale) != nil {
 					t.Fatalf("gated %d queries over %d keys ran without the split kernels", tc.queries, tc.keys)
 				}
 			})
@@ -254,16 +259,16 @@ func TestRelativeAttentionDeclinesWithoutSplitKernels(t *testing.T) {
 }
 
 func TestRelativeAttentionOrderedViews(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
 			t.Skip("requires an Apple GPU")
 		}
 		scale := float32(1 / math.Sqrt(128))
 		for _, width := range []int{1, 8} {
-			q, k, v, table, sink := relativeAttentionInputs(width, 1041, 24, 8, 128, 1024)
+			q, k, v, table, sink := relativeAttentionTestInputs(width, 1041, 24, 8, 128, 1024)
 			for _, window := range []int{0, 1024} {
 				kernel, parts := relativeSplit(width, relativeAttentionVisible(k, window))
-				got := RelativePositionAttention(q, k, v, table, sink, window, scale)
+				got := relativePositionAttention(q, k, v, table, sink, window, scale)
 				if got == nil {
 					t.Fatal("eligible route declined")
 				}
@@ -271,26 +276,28 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 				if err := requireStockAttention(fmt.Sprintf("width %d window %d", width, window), got, want, kernel, parts, relativeAttentionVisible(k, window), relativeAttentionBF16Tol); err != nil {
 					t.Fatal(err)
 				}
-				query := q.AsType(DTypeFloat32)
-				got = RelativePositionAttention(query, k, v, table, sink, window, scale)
-				if got == nil || got.DType() != DTypeFloat32 {
+				query := q.AsType(mlx.DTypeFloat32)
+				got = relativePositionAttention(query, k, v, table, sink, window, scale)
+				if got == nil || got.DType() != mlx.DTypeFloat32 {
 					t.Fatal("FP32 query requires an FP32 result")
 				}
-				want = stockRelativeAttention(query, k.AsType(DTypeFloat32), v.AsType(DTypeFloat32), table, sink, window, scale)
+				want = stockRelativeAttention(query, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, window, scale)
 				if err := requireStockAttention("FP32 per-query attention", got, want, kernel, parts, relativeAttentionVisible(k, window), relativeAttentionFP32Tol); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if RelativePositionAttention(q, k, v, table.AsType(DTypeFloat32), sink, 0, scale) != nil {
+			if relativePositionAttention(q, k, v, table.AsType(mlx.DTypeFloat32), sink, 0, scale) != nil {
 				t.Fatal("unexpected dispatch for FP32 bias")
 			}
-			if RelativePositionAttention(q, k, v, table, sink, 32, scale) != nil {
+			if relativePositionAttention(q, k, v, table, sink, 32, scale) != nil {
 				t.Fatal("unexpected dispatch with short local window")
 			}
 			// A history shorter than MLX's two-pass threshold is still served,
 			// through the same cache-window views.
-			short := func(x *Array) *Array { return x.Slice(Slice(), Slice(), Slice(0, 1023), Slice()) }
-			got := RelativePositionAttention(q, short(k), short(v), table, sink, 0, scale)
+			short := func(x *mlx.Array) *mlx.Array {
+				return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, 1023), mlx.Slice())
+			}
+			got := relativePositionAttention(q, short(k), short(v), table, sink, 0, scale)
 			if got == nil {
 				t.Fatal("short history declined")
 			}
@@ -302,14 +309,14 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 			if width == 1 {
 				// Verify that a rejected launch returns control to the model's
 				// stock attention path, including after the first pass succeeded.
-				passes := []**gpuKernel{&relativeAttentionPart, &relativeAttentionBlockPart, &relativeAttentionSharedPart}
-				for _, stages := range [][]**gpuKernel{passes, {&relativeAttentionMerge}} {
-					var originals []*gpuKernel
+				passes := []**mlx.Kernel{&relativeAttentionPart, &relativeAttentionBlockPart, &relativeAttentionSharedPart}
+				for _, stages := range [][]**mlx.Kernel{passes, {&relativeAttentionMerge}} {
+					var originals []*mlx.Kernel
 					for _, stage := range stages {
 						originals = append(originals, *stage)
-						*stage = &gpuKernel{metalDisabled: true, cudaDisabled: true}
+						*stage = unavailableKernel()
 					}
-					got := RelativePositionAttention(q, k, v, table, sink, 0, scale)
+					got := relativePositionAttention(q, k, v, table, sink, 0, scale)
 					for i, stage := range stages {
 						*stage = originals[i]
 					}
@@ -325,7 +332,7 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 // Cache windows and query-major projections reach the kernel without a copy and
 // give the same bits as row-contiguous inputs.
 func TestRelativeAttentionReadsStridedInputs(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
 			t.Skip("requires an Apple GPU")
 		}
@@ -333,26 +340,26 @@ func TestRelativeAttentionReadsStridedInputs(t *testing.T) {
 		for _, tc := range []struct{ queries, keys, window int }{
 			{1, 1024, 1024}, {4, 1027, 1024}, {8, 1031, 1024}, {3, 2050, 0}, {8, 8199, 0},
 		} {
-			Scoped(func() {
-				q, k, v, table, sink := relativeAttentionInputs(tc.queries, tc.keys, 24, 8, 128, 1024)
-				queryMajor := func(x *Array) *Array {
-					return Contiguous(x.Transpose(0, 2, 1, 3), false).Transpose(0, 2, 1, 3)
+			mlx.Scoped(func() {
+				q, k, v, table, sink := relativeAttentionTestInputs(tc.queries, tc.keys, 24, 8, 128, 1024)
+				queryMajor := func(x *mlx.Array) *mlx.Array {
+					return mlx.Contiguous(x.Transpose(0, 2, 1, 3), false).Transpose(0, 2, 1, 3)
 				}
-				q, table, sink = queryMajor(q.AsType(DTypeFloat32)), queryMajor(table), queryMajor(sink)
-				dense := func(x *Array) *Array { return Contiguous(x, false) }
-				want := RelativePositionAttention(dense(q), dense(k), dense(v), dense(table), dense(sink), tc.window, scale)
+				q, table, sink = queryMajor(q.AsType(mlx.DTypeFloat32)), queryMajor(table), queryMajor(sink)
+				dense := func(x *mlx.Array) *mlx.Array { return mlx.Contiguous(x, false) }
+				want := relativePositionAttention(dense(q), dense(k), dense(v), dense(table), dense(sink), tc.window, scale)
 				if want == nil {
 					t.Fatal("eligible contiguous inputs declined")
 				}
-				Eval(q, k, v, table, sink, want)
+				mlx.Eval(q, k, v, table, sink, want)
 
 				// Measure from an empty allocator cache so earlier tests' buffers do not count.
-				ClearCache()
-				before := ActiveMemory()
-				var got *Array
-				peak := MeasurePeakMemory(func() {
-					if got = RelativePositionAttention(q, k, v, table, sink, tc.window, scale); got != nil {
-						Eval(got)
+				mlx.ClearCache()
+				before := mlx.ActiveMemory()
+				var got *mlx.Array
+				peak := mlx.MeasurePeakMemory(func() {
+					if got = relativePositionAttention(q, k, v, table, sink, tc.window, scale); got != nil {
+						mlx.Eval(got)
 					}
 				})
 				if got == nil {
@@ -374,13 +381,15 @@ func TestRelativeAttentionReadsStridedInputs(t *testing.T) {
 		}
 		// Token-major keys and values do not have contiguous rows. Every split
 		// kernel reads them through their strides and agrees with the stock graph.
-		Scoped(func() {
-			q, k, v, table, sink := relativeAttentionInputs(4, 1031, 24, 8, 128, 1024)
-			q = q.AsType(DTypeFloat32)
-			tokenMajor := func(x *Array) *Array { return Contiguous(x.Transpose(0, 2, 1, 3), false).Transpose(0, 2, 1, 3) }
-			want := stockRelativeAttention(q, k.AsType(DTypeFloat32), v.AsType(DTypeFloat32), table, sink, 1024, scale)
+		mlx.Scoped(func() {
+			q, k, v, table, sink := relativeAttentionTestInputs(4, 1031, 24, 8, 128, 1024)
+			q = q.AsType(mlx.DTypeFloat32)
+			tokenMajor := func(x *mlx.Array) *mlx.Array {
+				return mlx.Contiguous(x.Transpose(0, 2, 1, 3), false).Transpose(0, 2, 1, 3)
+			}
+			want := stockRelativeAttention(q, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, 1024, scale)
 			parts := relativeAttentionParts()
-			for name, kernel := range map[string]*gpuKernel{
+			for name, kernel := range map[string]*mlx.Kernel{
 				"per-key": relativeAttentionPart, "block": relativeAttentionBlockPart, "shared": relativeAttentionSharedPart,
 			} {
 				got := relativeAttentionSplitMerge(kernel, parts, q, tokenMajor(k), tokenMajor(v), table, sink, 1024, scale)
@@ -391,7 +400,7 @@ func TestRelativeAttentionReadsStridedInputs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			got := RelativePositionAttention(q, tokenMajor(k), v, table, sink, 1024, scale)
+			got := relativePositionAttention(q, tokenMajor(k), v, table, sink, 1024, scale)
 			if got == nil {
 				t.Fatal("eligible shape declined")
 			}
@@ -407,7 +416,7 @@ func TestRelativeAttentionReadsStridedInputs(t *testing.T) {
 // every short width, with the gate read through a column view. The gates run
 // through every BF16 bit pattern across the cases.
 func TestRelativeAttentionGatedMatchesSeparateGate(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
 			t.Skip("requires an Apple GPU")
 		}
@@ -421,14 +430,14 @@ func TestRelativeAttentionGatedMatchesSeparateGate(t *testing.T) {
 			for _, window := range []int{1024, 0} {
 				for _, requests := range []int{1, 2} {
 					for _, queries := range []int{1, 3, 4, 8} {
-						Scoped(func() {
+						mlx.Scoped(func() {
 							label := fmt.Sprintf("histories %v, window %d, %d requests, %d queries", lengths, window, requests, queries)
-							var q, k, v, table, sink, separate []*Array
+							var q, k, v, table, sink, separate []*mlx.Array
 							for r := range requests {
-								rq, rk, rv, rt, rs := relativeAttentionInputs(queries, lengths[r], heads, kvHeads, width, 1024)
-								rq = rq.AsType(DTypeFloat32)
+								rq, rk, rv, rt, rs := relativeAttentionTestInputs(queries, lengths[r], heads, kvHeads, width, 1024)
+								rq = rq.AsType(mlx.DTypeFloat32)
 								q, k, v, table, sink = append(q, rq), append(k, rk), append(v, rv), append(table, rt), append(sink, rs)
-								attended := RelativePositionAttention(rq, rk, rv, rt, rs, window, scale)
+								attended := relativePositionAttention(rq, rk, rv, rt, rs, window, scale)
 								if attended == nil {
 									t.Fatalf("%s: separate merge declined", label)
 								}
@@ -439,17 +448,17 @@ func TestRelativeAttentionGatedMatchesSeparateGate(t *testing.T) {
 								bits[i] = pattern
 								pattern++
 							}
-							gate := FromValues(bits, requests, queries, heads*width).View(DTypeBFloat16)
+							gate := mlx.FromValues(bits, requests, queries, heads*width).View(mlx.DTypeBFloat16)
 							// Read the gate as a column view of a wider projection.
-							pad := func(n int) *Array { return Zeros(DTypeBFloat16, requests, queries, n) }
-							gate = Concatenate([]*Array{pad(72), gate, pad(128)}, 2).Slice(Slice(), Slice(), Slice(72, 72+heads*width))
-							want := Mul(Concatenate(separate, 0), gate.AsType(DTypeFloat32).Sigmoid()).AsType(DTypeBFloat16)
-							got := RelativePositionAttentionGated(q, k, v, table, sink, gate, window, scale)
+							pad := func(n int) *mlx.Array { return mlx.Zeros(mlx.DTypeBFloat16, requests, queries, n) }
+							gate = mlx.Concatenate([]*mlx.Array{pad(72), gate, pad(128)}, 2).Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(72, 72+heads*width))
+							want := mlx.Mul(mlx.Concatenate(separate, 0), gate.AsType(mlx.DTypeFloat32).Sigmoid()).AsType(mlx.DTypeBFloat16)
+							got := relativePositionAttentionGated(q, k, v, table, sink, gate, window, scale)
 							if got == nil {
 								t.Fatalf("%s: gated merge declined", label)
 							}
-							gotBits := Contiguous(got.View(DTypeUint16).AsType(DTypeInt32), false).Ints()
-							wantBits := Contiguous(want.View(DTypeUint16).AsType(DTypeInt32), false).Ints()
+							gotBits := mlx.Contiguous(got.View(mlx.DTypeUint16).AsType(mlx.DTypeInt32), false).Ints()
+							wantBits := mlx.Contiguous(want.View(mlx.DTypeUint16).AsType(mlx.DTypeInt32), false).Ints()
 							if len(gotBits) != len(wantBits) {
 								t.Fatalf("%s: %d values, want %d", label, len(gotBits), len(wantBits))
 							}
@@ -467,20 +476,20 @@ func TestRelativeAttentionGatedMatchesSeparateGate(t *testing.T) {
 		if covered < 1<<16 {
 			t.Fatalf("covered only %d gate values", covered)
 		}
-		q, k, v, table, sink := relativeAttentionInputs(4, 1031, heads, kvHeads, width, 1024)
-		q = q.AsType(DTypeFloat32)
-		one := func(x *Array) []*Array { return []*Array{x} }
-		gate := Zeros(DTypeBFloat16, 1, 4, heads*width)
+		q, k, v, table, sink := relativeAttentionTestInputs(4, 1031, heads, kvHeads, width, 1024)
+		q = q.AsType(mlx.DTypeFloat32)
+		one := func(x *mlx.Array) []*mlx.Array { return []*mlx.Array{x} }
+		gate := mlx.Zeros(mlx.DTypeBFloat16, 1, 4, heads*width)
 		for _, tc := range []struct {
 			name                 string
-			q, k, v, table, sink []*Array
-			gate                 *Array
+			q, k, v, table, sink []*mlx.Array
+			gate                 *mlx.Array
 		}{
-			{"FP32 gate", one(q), one(k), one(v), one(table), one(sink), gate.AsType(DTypeFloat32)},
-			{"narrow gate", one(q), one(k), one(v), one(table), one(sink), gate.Slice(Slice(), Slice(), Slice(0, heads*width-128))},
-			{"three requests", []*Array{q, q, q}, []*Array{k, k, k}, []*Array{v, v, v}, []*Array{table, table, table}, []*Array{sink, sink, sink}, Zeros(DTypeBFloat16, 3, 4, heads*width)},
+			{"FP32 gate", one(q), one(k), one(v), one(table), one(sink), gate.AsType(mlx.DTypeFloat32)},
+			{"narrow gate", one(q), one(k), one(v), one(table), one(sink), gate.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, heads*width-128))},
+			{"three requests", []*mlx.Array{q, q, q}, []*mlx.Array{k, k, k}, []*mlx.Array{v, v, v}, []*mlx.Array{table, table, table}, []*mlx.Array{sink, sink, sink}, mlx.Zeros(mlx.DTypeBFloat16, 3, 4, heads*width)},
 		} {
-			if RelativePositionAttentionGated(tc.q, tc.k, tc.v, tc.table, tc.sink, tc.gate, 0, scale) != nil {
+			if relativePositionAttentionGated(tc.q, tc.k, tc.v, tc.table, tc.sink, tc.gate, 0, scale) != nil {
 				t.Fatalf("%s unexpectedly launched", tc.name)
 			}
 		}
@@ -488,7 +497,7 @@ func TestRelativeAttentionGatedMatchesSeparateGate(t *testing.T) {
 }
 
 func TestRelativeAttentionHeadGroups(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
 			t.Skip("requires an Apple GPU")
 		}
@@ -497,10 +506,10 @@ func TestRelativeAttentionHeadGroups(t *testing.T) {
 			{3, 8, 2, 73, 1061},
 			{8, 6, 2, 1600, 1200},
 		} {
-			Scoped(func() {
-				q, k, v, table, sink := relativeAttentionInputs(tc.queries, 1243, tc.heads, tc.kvHeads, 128, tc.distances)
+			mlx.Scoped(func() {
+				q, k, v, table, sink := relativeAttentionTestInputs(tc.queries, 1243, tc.heads, tc.kvHeads, 128, tc.distances)
 				scale := float32(1 / math.Sqrt(128))
-				got := RelativePositionAttention(q, k, v, table, sink, tc.window, scale)
+				got := relativePositionAttention(q, k, v, table, sink, tc.window, scale)
 				if got == nil {
 					t.Fatal("eligible head group declined")
 				}
@@ -516,13 +525,15 @@ func TestRelativeAttentionHeadGroups(t *testing.T) {
 }
 
 func TestRelativeAttentionRejectsIncompatibleShapes(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		q, k, v, table, sink := relativeAttentionInputs(3, 1027, 6, 2, 128, 31)
-		shortHeads := func(x *Array, heads int) *Array { return x.Slice(Slice(), Slice(0, heads), Slice(), Slice()) }
-		emptyDistances := table.Slice(Slice(), Slice(), Slice(), Slice(0, 0))
+	withMLXThread(t, func(t *mlxtest.T) {
+		q, k, v, table, sink := relativeAttentionTestInputs(3, 1027, 6, 2, 128, 31)
+		shortHeads := func(x *mlx.Array, heads int) *mlx.Array {
+			return x.Slice(mlx.Slice(), mlx.Slice(0, heads), mlx.Slice(), mlx.Slice())
+		}
+		emptyDistances := table.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, 0))
 		for _, tc := range []struct {
 			name                 string
-			q, k, v, table, sink *Array
+			q, k, v, table, sink *mlx.Array
 			window               int
 		}{
 			{"ungrouped heads", shortHeads(q, 5), k, v, shortHeads(table, 5), shortHeads(sink, 5), 0},
@@ -531,48 +542,48 @@ func TestRelativeAttentionRejectsIncompatibleShapes(t *testing.T) {
 			{"missing distances", q, k, v, emptyDistances, sink, 0},
 			{"negative window", q, k, v, table, sink, -1},
 		} {
-			if RelativePositionAttention(tc.q, tc.k, tc.v, tc.table, tc.sink, tc.window, 0.125) != nil {
+			if relativePositionAttention(tc.q, tc.k, tc.v, tc.table, tc.sink, tc.window, 0.125) != nil {
 				t.Fatalf("%s unexpectedly launched", tc.name)
 			}
 		}
 	})
 }
 
-func stockRelativeAttention(q, k, v, table, sink *Array, window int, scale float32) *Array {
+func stockRelativeAttention(q, k, v, table, sink *mlx.Array, window int, scale float32) *mlx.Array {
 	keys, rows := k.Dim(2), q.Dim(2)
-	rowSlice := func(x *Array, row int) *Array {
-		return x.Slice(Slice(), Slice(), Slice(row, row+1), Slice())
+	rowSlice := func(x *mlx.Array, row int) *mlx.Array {
+		return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(row, row+1), mlx.Slice())
 	}
-	var out []*Array
+	var out []*mlx.Array
 	for row := range rows {
 		end := keys - rows + row + 1
 		begin := 0
 		if window > 0 {
 			begin = max(0, end-window)
 		}
-		distance := Arange(float64(end-begin-1), -1, -1, DTypeInt32)
-		positions := Clip(distance, FromValue(0), FromValue(table.Dim(3)-1))
-		bias := rowSlice(table, row).TakeAlongAxis(positions.Reshape(1, 1, 1, end-begin), -1).AsType(DTypeFloat32)
-		bias = Where(positions.Equal(distance), bias, FromValue(float32(0)))
-		mask := bias.Subtract(rowSlice(sink, row).AsType(DTypeFloat32)).AsType(q.DType())
-		rowK := k.Slice(Slice(), Slice(), Slice(begin, end), Slice())
-		rowV := v.Slice(Slice(), Slice(), Slice(begin, end), Slice())
-		out = append(out, FastScaledDotProductAttentionWithSinks(rowSlice(q, row), rowK, rowV, scale,
-			FastSDPANoWindow, "", mask, Zeros(q.DType(), q.Dim(1))))
+		distance := mlx.Arange(float64(end-begin-1), -1, -1, mlx.DTypeInt32)
+		positions := mlx.Clip(distance, mlx.FromValue(0), mlx.FromValue(table.Dim(3)-1))
+		bias := rowSlice(table, row).TakeAlongAxis(positions.Reshape(1, 1, 1, end-begin), -1).AsType(mlx.DTypeFloat32)
+		bias = mlx.Where(positions.Equal(distance), bias, mlx.FromValue(float32(0)))
+		mask := bias.Subtract(rowSlice(sink, row).AsType(mlx.DTypeFloat32)).AsType(q.DType())
+		rowK := k.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(begin, end), mlx.Slice())
+		rowV := v.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(begin, end), mlx.Slice())
+		out = append(out, mlx.FastScaledDotProductAttentionWithSinks(rowSlice(q, row), rowK, rowV, scale,
+			mlx.FastSDPANoWindow, "", mask, mlx.Zeros(q.DType(), q.Dim(1))))
 	}
-	return Concatenate(out, 2)
+	return mlx.Concatenate(out, 2)
 }
 
-func relativeAttentionInputs(queries, keys, heads, kvHeads, width, distances int) (q, k, v, table, sink *Array) {
+func relativeAttentionTestInputs(queries, keys, heads, kvHeads, width, distances int) (q, k, v, table, sink *mlx.Array) {
 	// Leave unused capacity on both sides of each head's visible cache. The
 	// logical sequence length differs from the physical head stride.
-	history := func(stride, modulus int) *Array {
-		raw := patternArray(DTypeBFloat16, []int{1, kvHeads, keys + 19, width}, 0, 0.015625, stride, modulus)
-		return raw.Slice(Slice(), Slice(), Slice(5, 5+keys), Slice())
+	history := func(stride, modulus int) *mlx.Array {
+		raw := patternArray(mlx.DTypeBFloat16, []int{1, kvHeads, keys + 19, width}, 0, 0.015625, stride, modulus)
+		return raw.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(5, 5+keys), mlx.Slice())
 	}
-	q = patternArray(DTypeBFloat16, []int{1, heads, queries, width}, 0, 0.03125, 7, 71)
-	table = patternArray(DTypeBFloat16, []int{1, heads, queries, distances}, 0, 0.0078125, 9, 127)
-	sink = patternArray(DTypeBFloat16, []int{1, heads, queries, 1}, 0, 0.1, 13, 67)
+	q = patternArray(mlx.DTypeBFloat16, []int{1, heads, queries, width}, 0, 0.03125, 7, 71)
+	table = patternArray(mlx.DTypeBFloat16, []int{1, heads, queries, distances}, 0, 0.0078125, 9, 127)
+	sink = patternArray(mlx.DTypeBFloat16, []int{1, heads, queries, 1}, 0, 0.1, 13, 67)
 	return q, history(17, 79), history(31, 113), table, sink
 }
 
@@ -581,11 +592,11 @@ func BenchmarkRelativePositionAttentionEager(b *testing.B) {
 }
 
 func BenchmarkRelativePositionAttentionKernel(b *testing.B) {
-	benchmarkRelativeAttention(b, RelativePositionAttention)
+	benchmarkRelativeAttention(b, relativePositionAttention)
 }
 
-func benchmarkRelativeAttention(b *testing.B, attend func(q, k, v, table, sink *Array, window int, scale float32) *Array) {
-	thread := mlxTestThread(b)
+func benchmarkRelativeAttention(b *testing.B, attend func(q, k, v, table, sink *mlx.Array, window int, scale float32) *mlx.Array) {
+	thread := mlxtest.Worker(b)
 	var supported bool
 	if err := thread.Do(b.Context(), func() error {
 		supported = relativeAttentionParts() != 0
@@ -608,19 +619,19 @@ func benchmarkRelativeAttention(b *testing.B, attend func(q, k, v, table, sink *
 			b.Run(fmt.Sprintf("%s/width%d", tc.name, width), func(b *testing.B) {
 				err := thread.Do(b.Context(), func() error {
 					var launchErr error
-					Scoped(func() {
-						q, k, v, table, sink := relativeAttentionInputs(width, tc.keys, 24, 8, 128, 1024)
-						Eval(q, k, v, table, sink)
-						run := func() *Array { return attend(q, k, v, table, sink, tc.window, float32(1/math.Sqrt(128))) }
+					mlx.Scoped(func() {
+						q, k, v, table, sink := relativeAttentionTestInputs(width, tc.keys, 24, 8, 128, 1024)
+						mlx.Eval(q, k, v, table, sink)
+						run := func() *mlx.Array { return attend(q, k, v, table, sink, tc.window, float32(1/math.Sqrt(128))) }
 						warm := run()
 						if warm == nil {
 							launchErr = fmt.Errorf("attention declined the %s inputs", tc.name)
 							return
 						}
-						Eval(warm)
+						mlx.Eval(warm)
 						b.ResetTimer()
 						for range b.N {
-							Scoped(func() { Eval(run()) })
+							mlx.Scoped(func() { mlx.Eval(run()) })
 						}
 						b.StopTimer()
 					})

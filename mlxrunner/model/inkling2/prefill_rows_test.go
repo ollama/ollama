@@ -121,7 +121,7 @@ func TestGlobalPrefillMatchesStockGraph(t *testing.T) {
 				b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, tc.queries), SeqOffsets: []int32{int32(tc.prefix)}, SeqQueryLens: []int32{int32(tc.queries)}}
 				h := store.Update(b, values(8, tc.queries, 128, -.008), values(8, tc.queries, 128, .031))
 				scale := float32(1 / math.Sqrt(128))
-				direct := mlx.RelativePositionAttentionBF16Probabilities(q, h.K(), h.V(), table, sink, 0, h.K().Dim(2), scale)
+				direct := relativePositionAttentionBF16Probabilities(q, h.K(), h.V(), table, sink, 0, h.K().Dim(2), scale)
 				if direct == nil {
 					t.Skip("the BF16-probability prefill kernel does not run on this device")
 				}

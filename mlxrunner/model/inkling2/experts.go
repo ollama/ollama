@@ -37,7 +37,7 @@ func (e expertBank) gather(values, indices *mlx.Array, sorted bool) *mlx.Array {
 	}
 	// Rows of a short forward often share experts; read each one once.
 	if !sorted {
-		if out := mlx.ShortGatherQMM(values, e.Weight, e.BlockScales, indices, mode); out != nil {
+		if out := shortGatherQMM(values, e.Weight, e.BlockScales, indices, mode); out != nil {
 			return out
 		}
 	}
@@ -71,7 +71,7 @@ func mxfp8ExpertInput(x *mlx.Array) *mlx.Array {
 }
 
 func routeExperts(logits, bias *mlx.Array, topK int, scale float32) (indices, weights *mlx.Array) {
-	if indices, weights := mlx.RouteSigmoidTopK(logits, bias, topK, scale); indices != nil {
+	if indices, weights := routeSigmoidTopK(logits, bias, topK, scale); indices != nil {
 		return indices, weights
 	}
 	selection := logits.Sigmoid()
@@ -173,18 +173,18 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 		}
 		xmaxStride = 1
 	}
-	var plan *mlx.InklingNVFP4ExpertPlan
+	var plan *nvfp4ExpertPlan
 	var down, downMax *mlx.Array
 	if nvfp4 && !grouped {
 		if batch >= 4 && rows <= batch*shortTargetRows {
-			plan = mlx.NewInklingNVFP4ExpertPlan(indices)
+			plan = newNVFP4ExpertPlan(indices)
 		}
 		// The short gate/up gather finishes the SwiGLU in its epilogue, so
 		// only the down quantizer remains.
 		activated := plan.GateUp(values, e.GateUp.Weight, e.GateUp.BlockScales, xmax, e.GateUp.Maxima,
 			e.GateUp.Denominator, weights, e.gateCap, e.upCap, nvfp4ActivationDenominator)
 		if activated == nil {
-			activated = mlx.ShortGatherNVFP4SwiGLU(values, e.GateUp.Weight, e.GateUp.BlockScales, indices, xmax,
+			activated = shortGatherNVFP4SwiGLU(values, e.GateUp.Weight, e.GateUp.BlockScales, indices, xmax,
 				e.GateUp.Maxima, e.GateUp.Denominator, weights, xmaxStride, e.gateCap, e.upCap,
 				nvfp4ActivationDenominator)
 		}
@@ -195,10 +195,10 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 	if down == nil {
 		inner := e.GateUp.gather(values, indices, grouped).Reshape(routes, -1)
 		if nvfp4 {
-			down, downMax = mlx.NVFP4SwiGLUQuantize(inner, xmax, e.GateUp.Maxima, e.GateUp.Denominator,
+			down, downMax = nvfp4SwiGLUQuantize(inner, xmax, e.GateUp.Maxima, e.GateUp.Denominator,
 				indices, weights, xmaxStride, e.gateCap, e.upCap, nvfp4ActivationDenominator, dtype)
 		} else {
-			down = mlx.MXFP8SwiGLUQuantize(inner, weights, e.gateCap, e.upCap, dtype)
+			down = mxfp8SwiGLUQuantize(inner, weights, e.gateCap, e.upCap, dtype)
 		}
 		if down == nil {
 			return nil
@@ -213,7 +213,7 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 	if dots == nil {
 		dots = e.Down.gather(down, indices, grouped)
 	}
-	return mlx.ExpertSum(dots.Reshape(routes, width), downMax, e.Down.Maxima, e.Down.Denominator,
+	return expertSum(dots.Reshape(routes, width), downMax, e.Down.Maxima, e.Down.Denominator,
 		indices, inverse, e.topK, nvfp4ActivationDenominator)
 }
 

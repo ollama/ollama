@@ -1,26 +1,30 @@
-package mlx
+package inkling2
 
-import "math"
+import (
+	"math"
 
-// InklingNVFP4ExpertPlan shares route runs between Inkling's quantized gate/up
+	"github.com/ollama/ollama/mlx"
+)
+
+// nvfp4ExpertPlan shares route runs between Inkling's quantized gate/up
 // and down projections. The matrix tile accepts only the reconstructed values
 // from QuantizeNVFP4Activation4Over6, which fit BF16 exactly. Its FP32 reduction
 // can differ from the vector gather and is intentionally scoped to Inkling.
 // Use the plan within the MLX scope that created it.
-type InklingNVFP4ExpertPlan struct {
-	indices, table *Array
+type nvfp4ExpertPlan struct {
+	indices, table *mlx.Array
 }
 
-// NewInklingNVFP4ExpertPlan prepares [rows, 8] route IDs for one forward.
+// newNVFP4ExpertPlan prepares [rows, 8] route IDs for one forward.
 // It returns nil when the shape or Metal device is unsupported.
-func NewInklingNVFP4ExpertPlan(indices *Array) *InklingNVFP4ExpertPlan {
+func newNVFP4ExpertPlan(indices *mlx.Array) *nvfp4ExpertPlan {
 	if indices == nil || indices.NumDims() != 2 || indices.Dim(1) != 8 ||
 		indices.Dim(0) < 16 || indices.Dim(0) > 128 ||
-		(indices.DType() != DTypeUint32 && indices.DType() != DTypeInt32) ||
-		!MetalIsAvailable() || !hasMetalTensorOps() {
+		(indices.DType() != mlx.DTypeUint32 && indices.DType() != mlx.DTypeInt32) ||
+		!mlx.MetalIsAvailable() || !mlx.HasMetalTensorOps() {
 		return nil
 	}
-	generation, _ := appleGPU(kernelArchitecture())
+	generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
 	if generation < 17 {
 		return nil
 	}
@@ -31,74 +35,73 @@ func NewInklingNVFP4ExpertPlan(indices *Array) *InklingNVFP4ExpertPlan {
 	if table == nil {
 		return nil
 	}
-	return &InklingNVFP4ExpertPlan{indices: indices, table: table}
+	return &nvfp4ExpertPlan{indices: indices, table: table}
 }
 
 // GateUp applies the original per-route SwiGLU epilogue before the down
 // projection's activation quantization. It returns BF16 [rows*8, 1152],
 // or nil when the projection cannot run. Out-of-range IDs produce NaN.
-func (p *InklingNVFP4ExpertPlan) GateUp(x, weight, scales, xmax, maxima, denominator, scores *Array,
-	gateCap, upCap float32, maxProduct int,
-) *Array {
+func (p *nvfp4ExpertPlan) GateUp(x, weight, scales, xmax, maxima, denominator, scores *mlx.Array, gateCap, upCap float32, maxProduct int,
+) *mlx.Array {
 	if p == nil || p.indices == nil {
 		return nil
 	}
 	rows, topK := p.indices.Dim(0), p.indices.Dim(1)
 	if xmax == nil || maxima == nil || denominator == nil || scores == nil ||
-		xmax.DType() != DTypeFloat32 || xmax.Size() != rows ||
-		maxima.DType() != DTypeFloat32 || maxima.Size() != 128 ||
-		denominator.DType() != DTypeFloat32 || denominator.Size() != 1 ||
-		scores.DType() != DTypeFloat32 || scores.Size() != rows*topK {
+		xmax.DType() != mlx.DTypeFloat32 || xmax.Size() != rows ||
+		maxima.DType() != mlx.DTypeFloat32 || maxima.Size() != 128 ||
+		denominator.DType() != mlx.DTypeFloat32 || denominator.Size() != 1 ||
+		scores.DType() != mlx.DTypeFloat32 || scores.Size() != rows*topK {
 		return nil
 	}
-	return p.project(x, weight, scales, inklingNVFP4MatrixGateUp, 1, 2304, topK,
-		[]*Array{xmax, maxima, denominator.Reshape(1), scores}, []gpuIntArg{
-			{"XmaxStride", topK},
-			{"MaxProduct", maxProduct},
-			{"GateCapBits", int(math.Float32bits(gateCap))},
-			{"UpCapBits", int(math.Float32bits(upCap))},
-		}, gpuOutputSpec{"inkling_expert_gated", []int32{int32(rows * topK), 1152}, DTypeBFloat16})
+	return p.project(x, weight, scales, nvfp4MatrixGateUp, 1, 2304, topK,
+		[]*mlx.Array{xmax, maxima, denominator.Reshape(1), scores}, []mlx.KernelIntArg{
+			{Name: "XmaxStride", Value: topK},
+			{Name: "MaxProduct", Value: maxProduct},
+			{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
+			{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
+		}, mlx.KernelOutput{Name: "inkling_expert_gated", Shape: []int32{int32(rows * topK), 1152}, DType: mlx.DTypeBFloat16})
 }
 
 // Down returns FP32 [rows, 8, 1, 2304] dot products for Inkling's expert sum,
 // or nil when the projection cannot run. Out-of-range IDs produce NaN.
-func (p *InklingNVFP4ExpertPlan) Down(x, weight, scales *Array) *Array {
+func (p *nvfp4ExpertPlan) Down(x, weight, scales *mlx.Array) *mlx.Array {
 	if p == nil || p.indices == nil {
 		return nil
 	}
 	rows, topK := p.indices.Dim(0), p.indices.Dim(1)
-	return p.project(x, weight, scales, inklingNVFP4MatrixDown, topK, 1152, 1, nil, nil,
-		gpuOutputSpec{"inkling_expert_down", []int32{int32(rows), int32(topK), 1, 2304}, DTypeFloat32})
+	return p.project(x, weight, scales, nvfp4MatrixDown, topK, 1152, 1, nil, nil,
+		mlx.KernelOutput{Name: "inkling_expert_down", Shape: []int32{int32(rows), int32(topK), 1, 2304}, DType: mlx.DTypeFloat32})
 }
 
-func (p *InklingNVFP4ExpertPlan) project(x, weight, scales *Array, kernel *gpuKernel,
-	activationRows, width, rowStep int, epilogueInputs []*Array, epilogueArgs []gpuIntArg, output gpuOutputSpec,
-) *Array {
+func (p *nvfp4ExpertPlan) project(x, weight, scales *mlx.Array, kernel *mlx.Kernel,
+	activationRows, width, rowStep int, epilogueInputs []*mlx.Array, epilogueArgs []mlx.KernelIntArg, output mlx.KernelOutput,
+) *mlx.Array {
 	const channels = 2304
 	if x == nil || weight == nil || scales == nil ||
-		x.NumDims() != 4 || x.DType() != DTypeFloat32 ||
-		weight.NumDims() != 3 || weight.DType() != DTypeUint32 ||
-		scales.NumDims() != 3 || scales.DType() != DTypeUint8 ||
+		x.NumDims() != 4 || x.DType() != mlx.DTypeFloat32 ||
+		weight.NumDims() != 3 || weight.DType() != mlx.DTypeUint32 ||
+		scales.NumDims() != 3 || scales.DType() != mlx.DTypeUint8 ||
 		x.Dim(0) != p.indices.Dim(0) || x.Dim(1) != activationRows || x.Dim(2) != 1 || x.Dim(3) != width ||
 		weight.Dim(0) != 128 || weight.Dim(1) != channels || weight.Dim(2) != width/8 ||
 		scales.Dim(0) != 128 || scales.Dim(1) != channels || scales.Dim(2) != width/16 {
 		return nil
 	}
-	out, ok := kernel.applyMetal(gpuLaunch{
-		inputs: append([]*Array{x, weight, scales, p.indices, p.table}, epilogueInputs...),
-		ints: append([]gpuIntArg{
-			{"Width", width},
-			{"Channels", channels},
-			{"RowStep", rowStep},
-			{"TileRows", 16},
-			{"MatrixRows", 16},
-			{"KTile", 64},
-			{"VectorOutputs", 4},
-			{"DispatchChannels", 32},
+	out, ok := kernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: append([]*mlx.Array{x, weight, scales, p.indices, p.table}, epilogueInputs...),
+		Ints: append([]mlx.KernelIntArg{
+			{Name: "Width", Value: width},
+			{Name: "Channels", Value: channels},
+			{Name: "RowStep", Value: rowStep},
+			{Name: "TileRows", Value: 16},
+			{Name: "MatrixRows", Value: 16},
+			{Name: "KTile", Value: 64},
+			{Name: "VectorOutputs", Value: 4},
+			{Name: "DispatchChannels", Value: 32},
 		}, epilogueArgs...),
-		outputs:     []gpuOutputSpec{output},
-		grid:        [3]int{channels / 32 * 128, p.indices.Size(), 1},
-		threadGroup: [3]int{128, 1, 1},
+		Outputs:     []mlx.KernelOutput{output},
+		Grid:        [3]int{channels / 32 * 128, p.indices.Size(), 1},
+		ThreadGroup: [3]int{128, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -106,24 +109,24 @@ func (p *InklingNVFP4ExpertPlan) project(x, weight, scales *Array, kernel *gpuKe
 	return out[0]
 }
 
-var inklingNVFP4MatrixDown = &gpuKernel{
-	name:   "inkling_nvfp4_matrix_down",
-	inputs: []string{"x", "weight", "scales", "ids", "route_table"}, outputs: []string{"out"},
-	metal: gpuSource{header: inklingNVFP4MatrixMetalHeader, source: inklingNVFP4MatrixMetalSource},
-}
+var nvfp4MatrixDown = mlx.NewKernel(mlx.KernelSpec{
+	Name:   "inkling2_nvfp4_matrix_down",
+	Inputs: []string{"x", "weight", "scales", "ids", "route_table"}, Outputs: []string{"out"},
+	Metal: mlx.KernelSource{Header: nvfp4MatrixMetalHeader, Source: nvfp4MatrixMetalSource},
+})
 
-var inklingNVFP4MatrixGateUp = &gpuKernel{
-	name:   "inkling_nvfp4_matrix_gate_up",
-	inputs: []string{"x", "weight", "scales", "ids", "route_table", "xmax", "maxima", "denominator", "scores"}, outputs: []string{"out"},
-	metal: gpuSource{header: inklingNVFP4MatrixMetalHeader + expertSwiGLUMetal + "#define FUSED_GATE 1\n", source: inklingNVFP4MatrixMetalSource},
-}
+var nvfp4MatrixGateUp = mlx.NewKernel(mlx.KernelSpec{
+	Name:   "inkling2_nvfp4_matrix_gate_up",
+	Inputs: []string{"x", "weight", "scales", "ids", "route_table", "xmax", "maxima", "denominator", "scores"}, Outputs: []string{"out"},
+	Metal: mlx.KernelSource{Header: nvfp4MatrixMetalHeader + expertSwiGLUMetal + "#define FUSED_GATE 1\n", Source: nvfp4MatrixMetalSource},
+})
 
-const inklingNVFP4MatrixMetalHeader = shortGatherHeader + shortGatherNVFP4Header + `
+const nvfp4MatrixMetalHeader = shortGatherHeader + shortGatherNVFP4Header + `
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 `
 
-const inklingNVFP4MatrixMetalSource = `
+const nvfp4MatrixMetalSource = `
 using dims = dextents<int, 2>;
 using strides = array<int, 2>;
 using namespace mpp::tensor_ops;
