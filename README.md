@@ -282,6 +282,7 @@ console.log(response.message.content);
 - [Archyve](https://github.com/nickthecook/archyve) - RAG-enabling document library
 - [Casibase](https://casibase.org) - AI knowledge base with RAG and SSO
 - [BrainSoup](https://www.nurgo-software.com/products/brainsoup) - Native client with RAG and multi-agent automation
+- [Local Doc Analyzer](https://github.com/wpdlf/local-doc-analyzer) - Windows desktop app for document summaries and Q&A with page citations (PDF, Word, PowerPoint, HWP)
 
 ### Bots & Messaging
 
