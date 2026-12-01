@@ -1480,6 +1480,50 @@ func TestSchedLlamaServerFitsAlongside(t *testing.T) {
 	require.False(t, needEvict, "expected no eviction when model fits in available VRAM")
 }
 
+func TestSchedLlamaServerHybridKVFitsAlongside(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+	t.Setenv("OLLAMA_NUM_PARALLEL", "1")
+	s := InitScheduler(t.Context())
+	existing := &runnerRef{
+		llama:    &mockLlm{modelPath: "existing"},
+		modelKey: "existing-model",
+	}
+	s.loaded[existing.modelKey] = existing
+
+	scenario := newScenarioRequest(t, t.Context(), "hybrid-model", 600*format.MebiByte, nil, nil)
+	modelPath, _ := createBinFile(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.context_length":          uint32(131072),
+		"qwen35.embedding_length":        uint32(4096),
+		"qwen35.block_count":             uint32(32),
+		"qwen35.full_attention_interval": uint32(4),
+		"qwen35.attention.head_count":    uint32(16),
+		"qwen35.attention.head_count_kv": uint32(4),
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+	}, nil)
+	scenario.req.model.ModelPath = modelPath
+	scenario.req.opts.NumCtx = 32768
+	scenario.req.opts.NumBatch = 512
+	called := false
+	s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		called = true
+		require.Equal(t, 32768, opts.NumCtx)
+		return scenario.srv, nil
+	}
+
+	gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}
+	gpus[0].TotalMemory = 16 * format.GibiByte
+	gpus[0].FreeMemory = format.GibiByte
+	// The old estimate charged 4096 MiB for KV. The native 8-layer cache
+	// uses 544 MiB, below the 80% preflight threshold on this device.
+	require.False(t, s.load(scenario.req, getSystemInfoFn(), gpus, true))
+	require.True(t, called, "the incoming model should reach the runner without an eviction")
+	s.loadedMu.Lock()
+	defer s.loadedMu.Unlock()
+	require.Same(t, existing, s.loaded[existing.modelKey])
+}
+
 func TestSchedLlamaServerPredictionUsesTotalParallelContext(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer done()

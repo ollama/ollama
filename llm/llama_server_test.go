@@ -3943,6 +3943,100 @@ func TestFindLlamaServer(t *testing.T) {
 	_ = err
 }
 
+func TestPredictServerVRAMHybridQwen(t *testing.T) {
+	tests := []struct {
+		name      string
+		cacheType string
+		metadata  gguftest.KV
+		context   int
+		parallel  int
+		draft     bool
+		wantKV    uint64
+	}{
+		{
+			name:      "Bonsai CUDA log",
+			cacheType: "Q8_0",
+			metadata: gguftest.KV{
+				"qwen35.block_count":             uint32(64),
+				"qwen35.embedding_length":        uint32(5120),
+				"qwen35.attention.head_count":    uint32(24),
+				"qwen35.attention.head_count_kv": uint32(4),
+				"qwen35.attention.key_length":    uint32(256),
+				"qwen35.attention.value_length":  uint32(256),
+			},
+			context: 262144, parallel: 1, wantKV: 8704 << 20,
+		},
+		{
+			name:      "explicit recurrent flags with unequal widths and per-layer heads",
+			cacheType: "q4_0",
+			metadata: gguftest.KV{
+				"qwen35.block_count":                uint32(4),
+				"qwen35.full_attention_interval":    uint32(4),
+				"qwen35.attention.recurrent_layers": []bool{false, true, false, true},
+				"qwen35.attention.head_count_kv":    []uint32{2, 0, 4, 0},
+				"qwen35.attention.key_length":       uint32(64),
+				"qwen35.attention.value_length":     uint32(32),
+			},
+			context: 514, parallel: 2, wantKV: 18 * 18 * 1024,
+		},
+		{
+			name:      "legacy Ollama metadata collapses the KV head array",
+			cacheType: "q4_0",
+			metadata: gguftest.KV{
+				"qwen35.block_count":                uint32(4),
+				"qwen35.attention.recurrent_layers": []uint32{0, 1, 0, 1},
+				"qwen35.attention.head_count_kv":    []uint32{2, 0, 4, 0},
+				"qwen35.attention.key_length":       uint32(64),
+				"qwen35.attention.value_length":     uint32(32),
+				"qwen35.vision.block_count":         uint32(1),
+			},
+			context: 512, parallel: 1, wantKV: 18 * 24 * 512,
+		},
+		{
+			name:      "native MTP draft uses the configured cache type",
+			cacheType: "q8_0",
+			metadata: gguftest.KV{
+				"qwen35.block_count":             uint32(65),
+				"qwen35.nextn_predict_layers":    uint32(1),
+				"qwen35.attention.head_count_kv": uint32(4),
+				"qwen35.attention.key_length":    uint32(256),
+				"qwen35.attention.value_length":  uint32(256),
+			},
+			context: 262144, parallel: 1, draft: true, wantKV: 9248 << 20,
+		},
+		{
+			name: "scalar recurrent flag",
+			metadata: gguftest.KV{
+				"qwen35.block_count":                uint32(4),
+				"qwen35.attention.recurrent_layers": true,
+				"qwen35.attention.head_count_kv":    uint32(4),
+				"qwen35.attention.key_length":       uint32(256),
+				"qwen35.attention.value_length":     uint32(256),
+			},
+			context: 4096, parallel: 1, wantKV: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_KV_CACHE_TYPE", tt.cacheType)
+			tt.metadata["general.architecture"] = "qwen35"
+			path, model := writeTestGGUF(t, tt.metadata, nil)
+			got := PredictServerVRAM(path, model, tt.context, tt.parallel, tt.draft)
+			want := model.FileSize() + tt.wantKV
+			if got != want {
+				t.Errorf("predicted %d bytes including weights, want %d", got, want)
+			}
+			if tt.draft {
+				got := PredictServerVRAM(path, model, tt.context, tt.parallel, false)
+				want := model.FileSize() + 8704<<20
+				if got != want {
+					t.Errorf("predicted %d bytes without MTP, want %d", got, want)
+				}
+			}
+		})
+	}
+}
+
 func loadTestGGUF(t *testing.T, kv gguftest.KV) *gguf.Model {
 	t.Helper()
 

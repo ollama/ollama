@@ -27,6 +27,7 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -2913,24 +2914,158 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 }
 
 // PredictServerVRAM estimates VRAM usage for a model without spawning llama-server.
-// Uses model file size as a proxy for weights plus a rough KV cache estimate.
-// This is intentionally conservative — it overestimates to avoid VRAM contention.
-func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
+// It uses the model file size as a proxy for weights and estimates the KV cache.
+func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx, numParallel int, draftEnabled bool) uint64 {
 	weights := modelFileSize(modelPath, f)
-
-	// KV cache: 2 (K+V) * layers * kv_heads * head_dim * context * 2 bytes (f16)
-	layers := f.KV().BlockCount()
-	kvHeads := f.KV().HeadCountKVMin()
-	if kvHeads == 0 {
-		kvHeads = 1
+	if numCtx <= 0 {
+		return weights
 	}
-	headDim := uint64(0)
-	if f.KV().HeadCountMax() > 0 {
-		headDim = f.KV().EmbeddingLength() / f.KV().HeadCountMax()
-	}
-	kvCache := 2 * layers * kvHeads * headDim * uint64(numCtx) * 2
 
-	return weights + kvCache
+	kv := f.KV()
+	switch kv.Architecture() {
+	case "qwen35", "qwen35moe", "qwen3next":
+		parallel := uint64(max(numParallel, 1))
+		// llama.cpp pads the context for each sequence to 256 cells.
+		ctxPerSeq := ((uint64(numCtx) + 255) / 256 * 256) / parallel
+		cellsPerSeq := (ctxPerSeq + 255) / 256 * 256
+		if cellsPerSeq == 0 || cellsPerSeq > math.MaxInt64/parallel {
+			return math.MaxInt64
+		}
+		cells := cellsPerSeq * parallel
+		rowBytes := hybridQwenKVBytesPerCell(f, strings.ToLower(envconfig.KvCacheType()), draftEnabled)
+		// Leave room for the scheduler to add its batch allowance.
+		if weights >= math.MaxInt64 || rowBytes > (math.MaxInt64-weights)/cells {
+			return math.MaxInt64
+		}
+		return weights + rowBytes*cells
+	}
+
+	// Other architectures retain their generic full-context estimate.
+	headDim := kv.EmbeddingLength() / max(kv.HeadCountMax(), 1)
+	return weights + 4*kv.BlockCount()*max(kv.HeadCountKVMin(), 1)*headDim*uint64(numCtx)
+}
+
+func hybridQwenKVBytesPerCell(f *gguf.Model, cacheType string, draftEnabled bool) uint64 {
+	kv := f.KV()
+	layers := kv.BlockCount()
+	draftLayers := kv.Uint("nextn_predict_layers")
+	// Match llama.cpp's LLAMA_MAX_LAYERS metadata limit.
+	if layers > 512 || draftLayers > layers {
+		return math.MaxInt64
+	}
+	baseLayers := layers - draftLayers
+	interval := max(kv.Uint("full_attention_interval", 4), 1)
+	recurrentValue := kv.KeyValue("attention.recurrent_layers")
+	recurrentFlags := recurrentValue.Uints()
+	recurrentBools := recurrentValue.Bools()
+	recurrentScalar, hasRecurrentScalar := recurrentValue.Any().(bool)
+	if flag, ok := kv.UintOK("attention.recurrent_layers"); ok {
+		recurrentScalar, hasRecurrentScalar = flag != 0, true
+	}
+
+	headCounts := kv.KeyValue("attention.head_count").Uints()
+	firstHeads := kv.Uint("attention.head_count", 1)
+	if uint64(len(headCounts)) == layers && layers > 0 {
+		firstHeads = headCounts[0]
+	}
+	headDim := kv.EmbeddingLength() / max(firstHeads, 1)
+	keyLen := kv.Uint("attention.key_length", headDim)
+	valueLen := kv.Uint("attention.value_length", headDim)
+	if keyLen > math.MaxUint32 || valueLen > math.MaxUint32 {
+		return math.MaxInt64
+	}
+	kvHeads := kv.KeyValue("attention.head_count_kv").Uints()
+	kvHeadsScalar, hasKVHeadsScalar := kv.UintOK("attention.head_count_kv")
+	if len(kvHeads) > 0 {
+		// Mirror the native compatibility loader for older Ollama GGUFs.
+		if fallback, ok := qwenKVHeadArrayCompat(f); ok {
+			kvHeadsScalar = slices.Max(kvHeads)
+			if kvHeadsScalar == 0 {
+				kvHeadsScalar = fallback
+			}
+			if kvHeadsScalar > 0 {
+				kvHeads, hasKVHeadsScalar = nil, true
+			}
+		}
+	}
+
+	var bytesPerCell, maxHeads uint64
+	for i := uint64(0); i < layers; i++ {
+		isDraft := i >= baseLayers
+		isRecurrent := (i+1)%interval != 0
+		if uint64(len(recurrentFlags)) == layers {
+			isRecurrent = recurrentFlags[i] != 0
+		} else if uint64(len(recurrentBools)) == layers {
+			isRecurrent = recurrentBools[i]
+		} else if hasRecurrentScalar {
+			isRecurrent = recurrentScalar
+		}
+		if (isDraft && !draftEnabled) || (!isDraft && isRecurrent) {
+			continue
+		}
+
+		heads := firstHeads
+		if uint64(len(headCounts)) == layers {
+			heads = headCounts[i]
+		}
+		if uint64(len(kvHeads)) == layers {
+			heads = kvHeads[i]
+		} else if hasKVHeadsScalar {
+			heads = kvHeadsScalar
+		}
+		if heads > math.MaxUint32 || max(keyLen, valueLen)*heads > math.MaxUint32 {
+			return math.MaxInt64
+		}
+		maxHeads = max(maxHeads, heads)
+		bytesPerCell += llamaServerKVRowBytes(cacheType, keyLen*heads) + llamaServerKVRowBytes(cacheType, valueLen*heads)
+	}
+	if draftEnabled && draftLayers == 0 && hasLegacyQwenMTPDraft(kv.Architecture(), f.Tensors().Items("mtp.")) {
+		// Ollama's compatibility layer appends the legacy MTP block at load time.
+		bytesPerCell += llamaServerKVRowBytes(cacheType, keyLen*maxHeads) + llamaServerKVRowBytes(cacheType, valueLen*maxHeads)
+	}
+	return bytesPerCell
+}
+
+// qwenKVHeadArrayCompat follows the Qwen detection rules in llama-ollama-compat.cpp.
+func qwenKVHeadArrayCompat(f *gguf.Model) (fallback uint64, collapse bool) {
+	kv := f.KV()
+	if kv.Architecture() == "qwen3next" {
+		for _, tensor := range f.Tensors().Items() {
+			if strings.HasSuffix(tensor.Name, ".ssm_dt") {
+				return 0, true
+			}
+		}
+		return 0, false
+	}
+
+	return 2, kv.Has("vision.block_count") || kv.Has("image_token_id") ||
+		kv.Has("ssm.v_head_reordered") || kv.Has("rope.mrope_interleaved") ||
+		len(f.Tensors().Items("mtp.", "v.")) != 0
+}
+
+func llamaServerKVRowBytes(cacheType string, width uint64) uint64 {
+	switch cacheType {
+	case "f32":
+		return 4 * width
+	case "f8_e4m3":
+		return width
+	}
+	if width%32 == 0 {
+		blocks := width / 32
+		switch cacheType {
+		case "q8_0":
+			return 34 * blocks
+		case "q4_0", "iq4_nl":
+			return 18 * blocks
+		case "q4_1":
+			return 20 * blocks
+		case "q5_0":
+			return 22 * blocks
+		case "q5_1":
+			return 24 * blocks
+		}
+	}
+	return 2 * width
 }
 
 // memoryParsingWriter wraps an io.Writer and parses llama-server log output
