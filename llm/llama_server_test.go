@@ -4363,6 +4363,191 @@ func TestFindLlamaServer(t *testing.T) {
 	_ = err
 }
 
+func TestPredictServerVRAMHybridQwen(t *testing.T) {
+	tests := []struct {
+		name      string
+		cacheType string
+		metadata  gguftest.KV
+		context   int
+		parallel  int
+		draft     bool
+		wantKV    uint64
+	}{
+		{
+			name:      "Bonsai CUDA log",
+			cacheType: "Q8_0",
+			metadata: gguftest.KV{
+				"qwen35.block_count":             uint32(64),
+				"qwen35.embedding_length":        uint32(5120),
+				"qwen35.attention.head_count":    uint32(24),
+				"qwen35.attention.head_count_kv": uint32(4),
+				"qwen35.attention.key_length":    uint32(256),
+				"qwen35.attention.value_length":  uint32(256),
+			},
+			context: 262144, parallel: 1, wantKV: 8704 << 20,
+		},
+		{
+			name:      "explicit recurrent flags with unequal widths and per-layer heads",
+			cacheType: "q4_0",
+			metadata: gguftest.KV{
+				"qwen35.block_count":                uint32(4),
+				"qwen35.full_attention_interval":    uint32(4),
+				"qwen35.attention.recurrent_layers": []bool{false, true, false, true},
+				"qwen35.attention.head_count_kv":    []uint32{2, 0, 4, 0},
+				"qwen35.attention.key_length":       uint32(64),
+				"qwen35.attention.value_length":     uint32(32),
+			},
+			context: 514, parallel: 2, wantKV: 18 * 18 * 1024,
+		},
+		{
+			name:      "legacy Ollama metadata collapses the KV head array",
+			cacheType: "q4_0",
+			metadata: gguftest.KV{
+				"qwen35.block_count":                uint32(4),
+				"qwen35.attention.recurrent_layers": []uint32{0, 1, 0, 1},
+				"qwen35.attention.head_count_kv":    []uint32{2, 0, 4, 0},
+				"qwen35.attention.key_length":       uint32(64),
+				"qwen35.attention.value_length":     uint32(32),
+				"qwen35.vision.block_count":         uint32(1),
+			},
+			context: 512, parallel: 1, wantKV: 18 * 24 * 512,
+		},
+		{
+			name:      "native MTP draft stays f16",
+			cacheType: "q8_0",
+			metadata: gguftest.KV{
+				"qwen35.block_count":             uint32(65),
+				"qwen35.nextn_predict_layers":    uint32(1),
+				"qwen35.attention.head_count_kv": uint32(4),
+				"qwen35.attention.key_length":    uint32(256),
+				"qwen35.attention.value_length":  uint32(256),
+			},
+			context: 262144, parallel: 1, draft: true, wantKV: 9728 << 20,
+		},
+		{
+			name: "scalar recurrent flag",
+			metadata: gguftest.KV{
+				"qwen35.block_count":                uint32(4),
+				"qwen35.attention.recurrent_layers": true,
+				"qwen35.attention.head_count_kv":    uint32(4),
+				"qwen35.attention.key_length":       uint32(256),
+				"qwen35.attention.value_length":     uint32(256),
+			},
+			context: 4096, parallel: 1, wantKV: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_KV_CACHE_TYPE", tt.cacheType)
+			tt.metadata["general.architecture"] = "qwen35"
+			path, model := writeTestGGUF(t, tt.metadata, nil)
+			got := PredictServerVRAM(path, model, tt.context, tt.parallel, tt.draft)
+			want := model.FileSize() + tt.wantKV
+			if got != want {
+				t.Errorf("predicted %d bytes including weights, want %d", got, want)
+			}
+			if tt.draft {
+				got := PredictServerVRAM(path, model, tt.context, tt.parallel, false)
+				want := model.FileSize() + 8704<<20
+				if got != want {
+					t.Errorf("predicted %d bytes without MTP, want %d", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestPredictServerVRAMQwen4Exp(t *testing.T) {
+	tests := []struct {
+		name      string
+		cacheType string
+		withIndex bool
+		wantKV    uint64
+		wantBase  uint64
+	}{
+		{
+			name:      "q8_0 counts sparse indexer and f16 MTP",
+			cacheType: "Q8_0",
+			withIndex: true,
+			wantKV:    16160 << 20,
+			wantBase:  13600 << 20,
+		},
+		{
+			name:      "f16 indexer follows cache type while MTP stays f16",
+			cacheType: "f16",
+			withIndex: true,
+			wantKV:    28160 << 20,
+			wantBase:  25600 << 20,
+		},
+		{
+			name:      "missing indexer metadata",
+			cacheType: "Q8_0",
+			wantKV:    12928 << 20,
+			wantBase:  10880 << 20,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_KV_CACHE_TYPE", tt.cacheType)
+			metadata := qwen4ExpTestMetadata()
+			if !tt.withIndex {
+				delete(metadata, "qwen4exp.attention.indexer.head_count")
+				delete(metadata, "qwen4exp.attention.indexer.key_length")
+			}
+			path, model := writeTestGGUF(t, metadata, nil)
+
+			got := PredictServerVRAM(path, model, 1<<20, 1, true)
+			if want := model.FileSize() + tt.wantKV; got != want {
+				t.Errorf("predicted %d bytes including weights, want %d", got, want)
+			}
+			got = PredictServerVRAM(path, model, 1<<20, 1, false)
+			if want := model.FileSize() + tt.wantBase; got != want {
+				t.Errorf("predicted %d bytes without MTP, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestPredictServerVRAMLegacyQwenMTP(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+	path, model := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":           "qwen35",
+		"qwen35.block_count":             uint32(64),
+		"qwen35.embedding_length":        uint32(5120),
+		"qwen35.attention.head_count":    uint32(24),
+		"qwen35.attention.head_count_kv": uint32(4),
+		"qwen35.attention.key_length":    uint32(256),
+		"qwen35.attention.value_length":  uint32(256),
+	}, []*gguftest.Tensor{
+		testGGUFTensor("mtp.fc.weight", gguf.TensorTypeF32, []uint64{1}),
+	})
+
+	got := PredictServerVRAM(path, model, 262144, 1, true)
+	if want := model.FileSize() + 9728<<20; got != want {
+		t.Errorf("predicted %d bytes including weights, want %d", got, want)
+	}
+	got = PredictServerVRAM(path, model, 262144, 1, false)
+	if want := model.FileSize() + 8704<<20; got != want {
+		t.Errorf("predicted %d bytes without MTP, want %d", got, want)
+	}
+}
+
+func qwen4ExpTestMetadata() gguftest.KV {
+	return gguftest.KV{
+		"general.architecture":                  "qwen4exp",
+		"qwen4exp.block_count":                  uint32(41),
+		"qwen4exp.nextn_predict_layers":         uint32(1),
+		"qwen4exp.full_attention_interval":      uint32(4),
+		"qwen4exp.embedding_length":             uint32(2048),
+		"qwen4exp.attention.head_count":         uint32(16),
+		"qwen4exp.attention.head_count_kv":      uint32(2),
+		"qwen4exp.attention.key_length":         uint32(256),
+		"qwen4exp.attention.value_length":       uint32(256),
+		"qwen4exp.attention.indexer.head_count": uint32(4),
+		"qwen4exp.attention.indexer.key_length": uint32(128),
+	}
+}
+
 func loadTestGGUF(t *testing.T, kv gguftest.KV) *gguf.Model {
 	t.Helper()
 
