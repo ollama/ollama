@@ -96,8 +96,14 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 						topK:   topK, gateCap: 4, upCap: 25,
 					}
 					mode := name
+					maxRows := 16
+					// Cross the route-table boundary on devices that support it.
+					if mlx.ShortGatherQMM(mlx.Zeros(mlx.DTypeFloat32, 17, 1, 1, hidden), e.GateUp.Weight, e.GateUp.BlockScales,
+						mlx.Zeros(mlx.DTypeInt32, 17, topK), mode) != nil {
+						maxRows = 17
+					}
 					epilogue := 0
-					for rows := 1; rows <= 16; rows++ {
+					for rows := 1; rows <= maxRows; rows++ {
 						input := make([]float32, rows*hidden)
 						for i := range input {
 							input[i] = float32(random.NormFloat64())
@@ -133,7 +139,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 								epilogue++
 							}
 						}
-						got := e.combine(flat, indices, weights, false).AsType(mlx.DTypeFloat32).Floats()
+						got := e.combine(flat, indices, weights, 1, false).AsType(mlx.DTypeFloat32).Floats()
 						want := stockShortExperts(e, flat, indices, weights).AsType(mlx.DTypeFloat32).Floats()
 						var diff, scale float64
 						same := 0
@@ -154,13 +160,72 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					if nvfp4 {
 						// The epilogue's device gate does not depend on the row count
 						// past one row, so it runs for every multi-row forward or none.
-						t.Logf("the SwiGLU epilogue ran for %d of 15 multi-row forwards", epilogue)
-						if epilogue != 0 && epilogue != 15 {
-							t.Fatalf("the SwiGLU epilogue ran for only %d of 15 multi-row forwards", epilogue)
+						t.Logf("the SwiGLU epilogue ran for %d of %d multi-row forwards", epilogue, maxRows-1)
+						if epilogue != 0 && epilogue != maxRows-1 {
+							t.Fatalf("the SwiGLU epilogue ran for only %d of %d multi-row forwards", epilogue, maxRows-1)
 						}
 					}
 				})
 			})
 		})
 	}
+}
+
+func TestHybridNVFP4ExpertsMatchStockGather(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			// The primitive tests exercise the hybrid projections directly.
+			// This test checks their composition through the model forward.
+			if mlx.NewInklingNVFP4ExpertPlan(mlx.Zeros(mlx.DTypeInt32, 16, 8)) == nil {
+				t.Skip("hybrid plan unavailable; require the primitive fallback test on this device")
+			}
+			const topK, width = 8, 2304
+			random := rand.New(rand.NewPCG(53, 59))
+			e := routedExperts{
+				Router: mlx.Zeros(mlx.DTypeFloat32, 128, width),
+				GateUp: shortExpertBank(random, true, 128, 2304, width),
+				Down:   shortExpertBank(random, true, 128, width, 1152),
+				topK:   topK, routeScale: 1, gateCap: 4, upCap: 25,
+			}
+			for _, shape := range []struct {
+				batch, tokens int
+				fallback      string
+			}{{4, 4, ""}, {16, 5, ""}, {16, 8, ""}, {4, 4, "gate/up"}, {4, 4, "down"}} {
+				mlx.Scoped(func() {
+					experts := e
+					if shape.fallback != "" {
+						// An extra unused expert makes just this bank ineligible
+						// for the fixed 128-expert plan. Routing still uses 128 IDs.
+						bank := &experts.GateUp
+						if shape.fallback == "down" {
+							bank = &experts.Down
+						}
+						first := mlx.FromValues([]int32{0}, 1)
+						for _, array := range []**mlx.Array{&bank.Weight, &bank.BlockScales, &bank.Maxima} {
+							*array = mlx.Concatenate([]*mlx.Array{*array, mlx.Take(*array, first, 0)}, 0)
+						}
+					}
+					rows := shape.batch * shape.tokens
+					input := make([]float32, rows*width)
+					for i := range input {
+						input[i] = float32(random.NormFloat64())
+					}
+					x := mlx.FromValues(input, shape.batch, shape.tokens, width).AsType(mlx.DTypeBFloat16)
+					indices, weights := routeExperts(e.routerLogits(x), nil, topK, e.routeScale)
+					flat := x.Reshape(rows, width)
+					got := experts.forward(x).AsType(mlx.DTypeFloat32).Floats()
+					want := stockShortExperts(experts, flat, indices, weights).AsType(mlx.DTypeFloat32).Floats()
+					if len(got) != len(want) {
+						t.Fatalf("B%d×%d fallback %q: output lengths %d and %d", shape.batch, shape.tokens, shape.fallback, len(got), len(want))
+					}
+					for i, value := range got {
+						if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) || math.Float32bits(value) != math.Float32bits(want[i]) {
+							t.Fatalf("B%d×%d fallback %q output %d: got %g (%08x), want %g (%08x)",
+								shape.batch, shape.tokens, shape.fallback, i, value, math.Float32bits(value), want[i], math.Float32bits(want[i]))
+						}
+					}
+				})
+			}
+		})
+	})
 }
