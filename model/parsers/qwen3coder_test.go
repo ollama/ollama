@@ -1426,3 +1426,106 @@ func TestQwen3CoderParserImplicitToolCallOpener(t *testing.T) {
 		})
 	}
 }
+
+// A bare <function= only becomes a tool call when the name is one of the
+// declared tools; anything else is ordinary text and is returned unchanged.
+func TestQwen3CoderParserImplicitOpenerRequiresDeclaredTool(t *testing.T) {
+	tools := []api.Tool{tool("read_file", map[string]api.ToolProperty{"path": {Type: api.PropertyType{"string"}}})}
+	readFile := func(path string) api.ToolCall {
+		return api.ToolCall{Function: api.ToolCallFunction{Name: "read_file", Arguments: args(`{"path": "` + path + `"}`)}}
+	}
+
+	for _, tt := range []struct {
+		name      string
+		chunks    []string
+		wantText  string
+		wantCalls []api.ToolCall
+	}{
+		{
+			name:     "well-formed block for an undeclared function stays content",
+			chunks:   []string{"For example:\n<function=delete_all>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>"},
+			wantText: "For example:\n<function=delete_all>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>",
+		},
+		{
+			name:     "undeclared function without any closer stays content",
+			chunks:   []string{"For example:\n<function=delete_all>\n<parameter=path>\n/\n</parameter>\n</function>"},
+			wantText: "For example:\n<function=delete_all>\n<parameter=path>\n/\n</parameter>\n</function>",
+		},
+		{
+			name:      "an example with another name before a real call",
+			chunks:    []string{"Tools are called like <function=example> in the docs.\n\n<function=read_file>\n<parameter=path>\nd.php\n</parameter>\n</function>\n</tool_call>"},
+			wantText:  "Tools are called like <function=example> in the docs.",
+			wantCalls: []api.ToolCall{readFile("d.php")},
+		},
+		{
+			name:      "declared name split across chunks",
+			chunks:    []string{"Reading.\n<function=read_", "file>\n<parameter=path>\ne.php\n</parameter>\n</function>\n</tool_call>"},
+			wantText:  "Reading.",
+			wantCalls: []api.ToolCall{readFile("e.php")},
+		},
+		{
+			name:      "name split right after the opener",
+			chunks:    []string{"Reading.\n<function=", "read_file>\n<parameter=path>\nf.php\n</parameter>\n</function>\n</tool_call>"},
+			wantText:  "Reading.",
+			wantCalls: []api.ToolCall{readFile("f.php")},
+		},
+		{
+			name:     "an unfinished opener at end of stream is returned as content",
+			chunks:   []string{"Reading.\n<function=read_fi"},
+			wantText: "Reading.\n<function=read_fi",
+		},
+		{
+			name:     "<function= followed by a line break is not a tag",
+			chunks:   []string{"The tag is <function=\nwhich takes a name."},
+			wantText: "The tag is <function=\nwhich takes a name.",
+		},
+		{
+			name:      "explicit <tool_call> is unaffected by the name check",
+			chunks:    []string{"<tool_call>\n<function=read_file>\n<parameter=path>\ng.php\n</parameter>\n</function>\n</tool_call>"},
+			wantCalls: []api.ToolCall{readFile("g.php")},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := Qwen3CoderParser{}
+			parser.Init(tools, nil, nil)
+
+			var text string
+			var calls []api.ToolCall
+			for i, chunk := range tt.chunks {
+				content, _, c, err := parser.Add(chunk, i == len(tt.chunks)-1)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				text += content
+				calls = append(calls, c...)
+			}
+			if text != tt.wantText {
+				t.Errorf("content = %q, want %q", text, tt.wantText)
+			}
+			if len(calls) != len(tt.wantCalls) {
+				t.Fatalf("got %d tool calls, want %d: %#v", len(calls), len(tt.wantCalls), calls)
+			}
+			for i := range calls {
+				calls[i].Function.Index = 0
+				if !toolCallEqual(calls[i], tt.wantCalls[i]) {
+					t.Errorf("call %d = %#v, want %#v", i, calls[i], tt.wantCalls[i])
+				}
+			}
+		})
+	}
+}
+
+// Text after an undeclared <function=name> is streamed as it arrives instead of
+// being held back until the end of the response.
+func TestQwen3CoderParserUndeclaredImplicitOpenerIsStreamed(t *testing.T) {
+	parser := Qwen3CoderParser{}
+	parser.Init([]api.Tool{tool("read_file", nil)}, nil, nil)
+
+	content, _, calls, err := parser.Add("Call it as <function=other> and then ", false)
+	if err != nil || len(calls) != 0 {
+		t.Fatalf("err = %v, calls = %v", err, calls)
+	}
+	if content != "Call it as <function=other> and then" {
+		t.Errorf("first chunk content = %q, want the text up to the trailing space", content)
+	}
+}

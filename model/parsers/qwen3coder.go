@@ -24,8 +24,8 @@ const (
 
 	// qwen3-coder sometimes omits the <tool_call> opener, most often when it
 	// writes a sentence before the call, but still emits the rest of the call
-	// (and usually the </tool_call> closer). When tools are available, a bare
-	// <function= is treated as the start of a tool call.
+	// (and usually the </tool_call> closer). A bare <function=name> is treated
+	// as the start of a tool call when name is one of the declared tools.
 	implicitToolOpenTag  = "<function="
 	implicitToolCloseTag = "</function>"
 )
@@ -190,9 +190,31 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			implicitIdx = strings.Index(acc, implicitToolOpenTag)
 		}
 		if implicitIdx >= 0 && (openIdx < 0 || implicitIdx < openIdx) {
-			// a bare <function= before any <tool_call>: an implicit tool call.
-			// Emit the content before it and keep the <function= tag, since it
-			// is part of the call itself
+			nameStart := implicitIdx + len(implicitToolOpenTag)
+			name, complete := implicitToolName(acc[nameStart:])
+			if !complete {
+				// the function name hasn't been fully streamed yet: emit what comes
+				// before the tag (trailing whitespace withheld) and wait for the rest
+				beforeTag := acc[:implicitIdx]
+				unambiguous := beforeTag[:len(beforeTag)-trailingWhitespaceLen(beforeTag)]
+				p.acc.Reset()
+				p.acc.WriteString(acc[len(unambiguous):])
+				if len(unambiguous) > 0 {
+					events = append(events, qwenEventContent{content: unambiguous})
+				}
+				return events, false
+			}
+			if !p.hasTool(name) {
+				// not one of the declared tools, so this is ordinary text (for
+				// example a code sample). Emit it through the tag and keep scanning
+				p.acc.Reset()
+				p.acc.WriteString(acc[nameStart:])
+				events = append(events, qwenEventContent{content: acc[:nameStart]})
+				return events, true
+			}
+			// a bare <function=name> for a declared tool, before any <tool_call>:
+			// an implicit tool call. Emit the content before it and keep the
+			// <function= tag, since it is part of the call itself
 			before := strings.TrimRightFunc(acc[:implicitIdx], unicode.IsSpace)
 			if len(before) > 0 {
 				events = append(events, qwenEventContent{content: before})
@@ -288,6 +310,39 @@ func (p *Qwen3CoderParser) toolStartOverlap(s string) int {
 		n = max(n, overlap(s, implicitToolOpenTag))
 	}
 	return n
+}
+
+// maxImplicitToolNameLen bounds how far ahead we wait for the '>' that ends an
+// implicit opener's function name, so text that merely contains "<function="
+// is not held back indefinitely
+const maxImplicitToolNameLen = 256
+
+// implicitToolName reads the function name that follows a bare <function=.
+// complete is false while the name may still be streaming in. A line break or
+// another '<' before the closing '>' means this isn't a tag, which is reported
+// as a complete, empty name.
+func implicitToolName(rest string) (name string, complete bool) {
+	end := strings.IndexAny(rest, ">\n<")
+	switch {
+	case end < 0 && len(rest) <= maxImplicitToolNameLen:
+		return "", false
+	case end < 0 || rest[end] != '>':
+		return "", true
+	}
+	return strings.TrimSpace(rest[:end]), true
+}
+
+// hasTool reports whether name is one of the tools declared in the request
+func (p *Qwen3CoderParser) hasTool(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, tool := range p.tools {
+		if tool.Function.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // finishImplicitToolCall handles an implicit tool call that was still open when
