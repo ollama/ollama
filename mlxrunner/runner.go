@@ -127,7 +127,6 @@ type Runner struct {
 }
 
 func (r *Runner) Load(modelName string) error {
-	nn.ResetW4A4Log()
 	weights, err := r.loadModel(modelName)
 	if err != nil {
 		return err
@@ -204,6 +203,9 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 			} else {
 				slog.Info("Loaded draft model", "arrays", len(draftArrays))
 			}
+		}
+		if n := nn.W4A4Linears(m) + nn.W4A4Linears(draft); n > 0 {
+			slog.Info("MLX W4A4 enabled", "linears", n)
 		}
 
 		r.Model = m

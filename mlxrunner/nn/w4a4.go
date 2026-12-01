@@ -1,25 +1,19 @@
 package nn
 
-import (
-	"log/slog"
-	"sync/atomic"
-)
+import "github.com/ollama/ollama/mlx"
 
-// Measured on Blackwell: smaller products keep the established QMM path.
+// Below this many rows, quantizing the activations costs more than FP4 tensor
+// cores save.
 const w4a4MinM = 128
 
-var w4a4Logged atomic.Bool
-
-// ResetW4A4Log lets the next model load report its first W4A4 dispatch.
-func ResetW4A4Log() {
-	w4a4Logged.Store(false)
-}
-
-// logW4A4Engaged reports the first W4A4 dispatch after a load. Logging on use
-// rather than at load keeps fusion temporaries from claiming engagement.
-func logW4A4Engaged() {
-	if w4a4Logged.Load() || !w4a4Logged.CompareAndSwap(false, true) {
-		return
+// W4A4Linears counts the linears reachable from v that run qqmm for batches of
+// at least w4a4MinM rows.
+func W4A4Linears(v any) int {
+	n := 0
+	for _, ql := range mlx.Reachable[QuantizedLinear](v) {
+		if ql.w4a4() {
+			n++
+		}
 	}
-	slog.Info("MLX W4A4 enabled")
+	return n
 }

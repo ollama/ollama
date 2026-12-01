@@ -36,7 +36,6 @@ func TestStackLinearsInputScale(t *testing.T) {
 			ql := nn.NewQuantizedLinear(mlx.FromValues(values, rows, cols).AsType(mlx.DTypeBFloat16), nil, 16, 4, "nvfp4")
 			ql.GlobalScale = mlx.FromValue(float32(0.5 * mlx.Nvfp4MaxProduct))
 			ql.InputScale = mlx.FromValue(input * mlx.Nvfp4MaxProduct)
-			ql.PrepareW4A4()
 			return ql
 		}
 		qa, qb := newLinear(0.25, 0), newLinear(0.25, 5)
@@ -46,7 +45,7 @@ func TestStackLinearsInputScale(t *testing.T) {
 		}
 		ql := stacked.(*nn.QuantizedLinear)
 		if ql.InputScale == nil {
-			t.Fatalf("equal-input stack did not remain W4A4-ready: %+v", ql)
+			t.Fatalf("equal-input stack dropped its input scale: %+v", ql)
 		}
 		inputs := make([]float32, rows*cols)
 		for i := range inputs {

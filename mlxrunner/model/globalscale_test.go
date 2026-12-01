@@ -256,28 +256,21 @@ func TestReadGlobalScale(t *testing.T) {
 
 func TestReadActivationScale(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		scales   map[string][]float32
-		want     []float32
-		consumed []string
+		name   string
+		scales map[string][]float32
+		want   []float32
 	}{
 		{
-			name:     "canonical wins",
-			scales:   map[string][]float32{"w.weight.input_scale": {0.5}, "w.weight.input_global_scale": {0.25}},
-			want:     []float32{0.5 * mlx.Nvfp4MaxProduct},
-			consumed: []string{"w.weight.input_scale", "w.weight.input_global_scale"},
+			name:   "canonical",
+			scales: map[string][]float32{"w.weight.input_scale": {0.5}, "w.weight.input_global_scale": {0.25}},
+			want:   []float32{0.5 * mlx.Nvfp4MaxProduct},
 		},
-		{
-			name:     "reciprocal spelling released, not read",
-			scales:   map[string][]float32{"w.weight.input_global_scale": {0.25}},
-			consumed: []string{"w.weight.input_global_scale"},
-		},
-		{
-			name:     "expert bank",
-			scales:   map[string][]float32{"w.weight.input_scale": {0.25, 0.5}},
-			want:     []float32{0.25 * mlx.Nvfp4MaxProduct, 0.5 * mlx.Nvfp4MaxProduct},
-			consumed: []string{"w.weight.input_scale"},
-		},
+		{name: "reciprocal spelling not read", scales: map[string][]float32{"w.weight.input_global_scale": {0.25}}},
+		{name: "expert bank", scales: map[string][]float32{"w.weight.input_scale": {0.25, 0.5}}},
+		{name: "zero", scales: map[string][]float32{"w.weight.input_scale": {0}}},
+		{name: "negative", scales: map[string][]float32{"w.weight.input_scale": {-1}}},
+		{name: "nan", scales: map[string][]float32{"w.weight.input_scale": {float32(math.NaN())}}},
+		{name: "inf", scales: map[string][]float32{"w.weight.input_scale": {float32(math.Inf(1))}}},
 		{name: "absent"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -286,10 +279,7 @@ func TestReadActivationScale(t *testing.T) {
 				for name, values := range tt.scales {
 					tensors[name] = mlx.FromValues(values, len(values))
 				}
-				got, consumed := readActivationScale(tensors, "w.weight")
-				if !slices.Equal(consumed, tt.consumed) {
-					t.Errorf("consumed %v, want %v", consumed, tt.consumed)
-				}
+				got := readActivationScale(tensors, "w.weight")
 				if tt.want == nil {
 					if got != nil {
 						t.Errorf("got %v, want nil", got)

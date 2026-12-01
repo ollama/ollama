@@ -1,6 +1,10 @@
 package model
 
-import "github.com/ollama/ollama/mlx"
+import (
+	"math"
+
+	"github.com/ollama/ollama/mlx"
+)
 
 // Import rewrites every vendor spelling to ".global_scale"; "_scale_2" is
 // ModelOpt's own name, reached when a checkpoint skips import.
@@ -50,16 +54,19 @@ func activationScaleKeys(tensors map[string]*mlx.Array, weightKeys ...string) []
 	return consumed
 }
 
-// readActivationScale returns a ModelOpt activation scale in MLX's amax
-// representation, and the companion keys the caller should release.
-func readActivationScale(tensors map[string]*mlx.Array, weightKeys ...string) (*mlx.Array, []string) {
-	consumed := activationScaleKeys(tensors, weightKeys...)
-	for _, key := range weightKeys {
-		if scale := tensors[key+".input_scale"]; key != "" && scale != nil {
-			return ToMLXGlobalScale(scale), consumed
-		}
+// readActivationScale returns a weight's ModelOpt activation scale in MLX's
+// amax representation, or nil unless it is one finite, positive value: an
+// uncalibrated layer can ship a placeholder that would poison its activations.
+func readActivationScale(tensors map[string]*mlx.Array, weightKey string) *mlx.Array {
+	scale := tensors[weightKey+".input_scale"]
+	if scale == nil || scale.Size() != 1 {
+		return nil
 	}
-	return nil, consumed
+	scale = ToMLXGlobalScale(scale)
+	if amax := scale.Float(); !(amax > 0) || math.IsInf(float64(amax), 0) {
+		return nil
+	}
+	return scale
 }
 
 // ToMLXGlobalScale converts a checkpoint multiplier into the representation

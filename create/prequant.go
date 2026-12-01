@@ -298,8 +298,7 @@ func hasScalarActivationScale(part BlobSpec, weightName string) bool {
 	}
 	activation := part.Tensors[3]
 	return activation.Name == weightName+".input_scale" && len(activation.Sources) == 1 &&
-		activation.Transform == TransformScalarF32 && activation.Sources[0].Dtype == "F32" &&
-		f32ScaleTransform(activation.Sources[0]) == TransformScalarF32
+		activation.Transform == TransformScalarF32
 }
 
 // matchPrequant returns the fused blob for a weight tensor if it matches a
@@ -413,16 +412,8 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 // is a pre-banked expert tensor. It must be F32 either way; a bank whose size
 // does not match the expert count is not ours to guess at.
 func activationUsable(t SourceTensor, weightShape []int32) bool {
-	if t.Dtype != "F32" {
-		return false
-	}
-	scalar := true
-	for _, dim := range t.Shape {
-		if dim != 1 {
-			scalar = false
-		}
-	}
-	return scalar || len(weightShape) == 3 && slices.Equal(t.Shape, weightShape[:1])
+	return t.Dtype == "F32" && (f32ScaleTransform(t) == TransformScalarF32 ||
+		(len(weightShape) == 3 && slices.Equal(t.Shape, weightShape[:1])))
 }
 
 func f32ScaleTransform(t SourceTensor) Transform {

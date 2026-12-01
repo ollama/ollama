@@ -43,10 +43,12 @@ var ApplyGlobalScale = Compile2(
 // Quantization operations
 
 func Quantize(w *Array, groupSize, bits int, mode string) (weights, scales, biases *Array) {
-	return quantizeWithGlobalScale(w, groupSize, bits, mode, nil)
+	return QuantizeWithGlobalScale(w, groupSize, bits, mode, nil)
 }
 
-func quantizeWithGlobalScale(w *Array, groupSize, bits int, mode string, globalScale *Array) (weights, scales, biases *Array) {
+// QuantizeWithGlobalScale quantizes relative to a global scale in MLX's amax
+// representation, the form QQMM quantizes its activations in.
+func QuantizeWithGlobalScale(w *Array, groupSize, bits int, mode string, globalScale *Array) (weights, scales, biases *Array) {
 	cMode := C.CString(mode)
 	defer C.free(unsafe.Pointer(cMode))
 	optGroupSize := C.mlx_optional_int{value: C.int(groupSize), has_value: true}
@@ -133,11 +135,11 @@ func QuantizedMatmul(x, w, scales, biases *Array, transpose bool, groupSize, bit
 }
 
 // QQMM multiplies quantized activations by a packed, transposed weight. Global
-// scales are scalar float32 amax values in MLX's representation, and must be
-// supplied together so their product can be fused into the matmul.
+// scales are scalar float32 amax values in MLX's representation, fused into the
+// matmul; a nil weight scale beside an activation scale is the identity.
 func QQMM(x, w, scales, globalScaleX, globalScaleW *Array, groupSize, bits int, mode string) *Array {
-	if (globalScaleX == nil) != (globalScaleW == nil) {
-		panic("mlx: qqmm requires both global scales or neither")
+	if globalScaleX == nil && globalScaleW != nil {
+		panic("mlx: qqmm weight global scale requires an activation global scale")
 	}
 	cMode := C.CString(mode)
 	defer C.free(unsafe.Pointer(cMode))
@@ -145,6 +147,9 @@ func QQMM(x, w, scales, globalScaleX, globalScaleW *Array, groupSize, bits int, 
 	optBits := C.mlx_optional_int{value: C.int(bits), has_value: true}
 	var gsx, gsw C.mlx_array
 	if globalScaleX != nil {
+		if globalScaleW == nil {
+			globalScaleW = identityGlobalScale()
+		}
 		gsx = globalScaleX.ctx
 		gsw = globalScaleW.ctx
 	}
@@ -744,13 +749,19 @@ func ZerosF32(shape []int32) *Array {
 // Utility
 
 func Collect(v any) []*Array {
-	var arrays []*Array
-	seen := make(map[uintptr]bool)
-	collect(reflect.ValueOf(v), &arrays, seen)
-	return arrays
+	return Reachable[Array](v)
 }
 
-func collect(v reflect.Value, arrays *[]*Array, seen map[uintptr]bool) {
+// Reachable returns every *T reachable from v through exported fields,
+// pointers, interfaces, slices and maps, without looking inside a T.
+func Reachable[T any](v any) []*T {
+	var found []*T
+	seen := make(map[uintptr]bool)
+	reachable(reflect.ValueOf(v), &found, seen)
+	return found
+}
+
+func reachable[T any](v reflect.Value, found *[]*T, seen map[uintptr]bool) {
 	if !v.IsValid() {
 		return
 	}
@@ -765,42 +776,38 @@ func collect(v reflect.Value, arrays *[]*Array, seen map[uintptr]bool) {
 		}
 		seen[ptr] = true
 
-		if arr, ok := v.Interface().(*Array); ok {
-			if arr != nil {
-				*arrays = append(*arrays, arr)
-			}
+		if t, ok := v.Interface().(*T); ok {
+			*found = append(*found, t)
 			return
 		}
-		collect(v.Elem(), arrays, seen)
+		reachable(v.Elem(), found, seen)
 		return
 	}
 
 	switch v.Kind() {
 	case reflect.Struct:
-		// Check if this struct IS an Array (not a pointer to one)
-		if arr, ok := v.Addr().Interface().(*Array); ok {
-			if arr != nil {
-				*arrays = append(*arrays, arr)
-			}
+		// Check if this struct IS a T (not a pointer to one)
+		if t, ok := v.Addr().Interface().(*T); ok {
+			*found = append(*found, t)
 			return
 		}
 		for i := range v.NumField() {
 			field := v.Field(i)
 			if field.CanInterface() {
-				collect(field, arrays, seen)
+				reachable(field, found, seen)
 			}
 		}
 	case reflect.Slice:
 		for i := range v.Len() {
-			collect(v.Index(i), arrays, seen)
+			reachable(v.Index(i), found, seen)
 		}
 	case reflect.Map:
 		for _, key := range v.MapKeys() {
-			collect(v.MapIndex(key), arrays, seen)
+			reachable(v.MapIndex(key), found, seen)
 		}
 	case reflect.Interface:
 		if !v.IsNil() {
-			collect(v.Elem(), arrays, seen)
+			reachable(v.Elem(), found, seen)
 		}
 	}
 }

@@ -101,7 +101,7 @@ func permuteProjectionRows(layer nn.LinearLayer, perm []int32) (nn.LinearLayer, 
 		if globalScale != nil && globalScale.Size() > 1 {
 			globalScale = takeRows(globalScale)
 		}
-		out := &nn.QuantizedLinear{
+		return &nn.QuantizedLinear{
 			Weight:      takeRows(l.Weight),
 			Scales:      takeRows(l.Scales),
 			QBiases:     takeRows(l.QBiases),
@@ -111,9 +111,7 @@ func permuteProjectionRows(layer nn.LinearLayer, perm []int32) (nn.LinearLayer, 
 			GroupSize:   l.GroupSize,
 			Bits:        l.Bits,
 			Mode:        l.Mode,
-		}
-		out.PrepareW4A4()
-		return out, nil
+		}, nil
 	}
 	return nil, fmt.Errorf("unsupported projection type %T", layer)
 }
@@ -153,7 +151,7 @@ func concatQuantizedPair(hi, lo *nn.QuantizedLinear) (nn.LinearLayer, error) {
 	if !model.SameGlobalScales(hi.InputScale, lo.InputScale) {
 		inputScale = nil
 	}
-	out := &nn.QuantizedLinear{
+	return &nn.QuantizedLinear{
 		Weight:      mlx.Concatenate([]*mlx.Array{hi.Weight, lo.Weight}, 0),
 		Scales:      mlx.Concatenate([]*mlx.Array{hi.Scales, lo.Scales}, 0),
 		QBiases:     qbiases,
@@ -163,9 +161,7 @@ func concatQuantizedPair(hi, lo *nn.QuantizedLinear) (nn.LinearLayer, error) {
 		GroupSize:   hi.GroupSize,
 		Bits:        hi.Bits,
 		Mode:        hi.Mode,
-	}
-	out.PrepareW4A4()
-	return out, nil
+	}, nil
 }
 
 func denseProjection(layer nn.LinearLayer) (*nn.Linear, error) {

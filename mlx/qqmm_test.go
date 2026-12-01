@@ -14,7 +14,7 @@ func qqmmTestAmax(x *Array) *Array {
 }
 
 func qqmmTestRoundTrip(x *Array, groupSize, bits int, mode string, globalScale *Array) *Array {
-	packed, scales, biases := quantizeWithGlobalScale(x, groupSize, bits, mode, globalScale)
+	packed, scales, biases := QuantizeWithGlobalScale(x, groupSize, bits, mode, globalScale)
 	return Dequantize(packed, scales, biases, groupSize, bits, mode, globalScale)
 }
 
@@ -35,6 +35,7 @@ func TestQQMMMatchesQuantizeDequantizeReference(t *testing.T) {
 	}{
 		{name: "nvfp4_none", groupSize: 16, bits: 4},
 		{name: "nvfp4_static", groupSize: 16, bits: 4, static: true, globalWeight: true},
+		{name: "nvfp4_static_unit_weight", groupSize: 16, bits: 4, static: true},
 		{name: "nvfp4_dynamic", groupSize: 16, bits: 4, dynamic: true, globalWeight: true},
 		{name: "mxfp8_none", groupSize: 32, bits: 8},
 	} {
@@ -59,7 +60,7 @@ func TestQQMMMatchesQuantizeDequantizeReference(t *testing.T) {
 							if tc.globalWeight {
 								globalScaleW = FromValues(mlxForm([]float32{0.5 / Nvfp4MaxProduct}), 1)
 							}
-							packed, scales, biases := quantizeWithGlobalScale(weight, tc.groupSize, bits, mode, globalScaleW)
+							packed, scales, biases := QuantizeWithGlobalScale(weight, tc.groupSize, bits, mode, globalScaleW)
 							if biases != nil {
 								t.Fatalf("%s weight quantization returned biases", mode)
 							}
@@ -139,38 +140,21 @@ func TestBlockScaledQQMM(t *testing.T) {
 	}
 }
 
-func TestQQMMRequiresPairedGlobalScales(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		xScale, wScale bool
-	}{
-		{name: "x_only", xScale: true},
-		{name: "weight_only", wScale: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			withMLXThread(t, func(t *mlxthreadtest.T) {
-				if !GPUIsAvailable() {
-					t.Skip("QQMM scale validation requires a GPU backend")
+func TestQQMMWeightScaleRequiresActivationScale(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		if !GPUIsAvailable() {
+			t.Skip("QQMM scale validation requires a GPU backend")
+		}
+		Scoped(func() {
+			weight := FromValues(make([]float32, 16*16), 16, 16).AsType(DTypeBFloat16)
+			packed, scales, _ := Quantize(weight, 16, 4, "nvfp4")
+			x := Zeros(DTypeBFloat16, 1, 16)
+			defer func() {
+				if recover() == nil {
+					t.Error("QQMM accepted a weight global scale without an activation scale")
 				}
-				Scoped(func() {
-					weight := FromValues(make([]float32, 16*16), 16, 16).AsType(DTypeBFloat16)
-					packed, scales, _ := Quantize(weight, 16, 4, "nvfp4")
-					x := Zeros(DTypeBFloat16, 1, 16)
-					var xs, ws *Array
-					if tc.xScale {
-						xs = FromValue(float32(Nvfp4MaxProduct))
-					}
-					if tc.wScale {
-						ws = FromValue(float32(Nvfp4MaxProduct))
-					}
-					defer func() {
-						if recover() == nil {
-							t.Error("QQMM did not reject unpaired global scales")
-						}
-					}()
-					QQMM(x, packed, scales, xs, ws, 16, 4, "nvfp4")
-				})
-			})
+			}()
+			QQMM(x, packed, scales, nil, FromValue(float32(Nvfp4MaxProduct)), 16, 4, "nvfp4")
 		})
-	}
+	})
 }
