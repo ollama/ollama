@@ -71,7 +71,14 @@ type batchScheduler struct {
 	drafting          batchDrafting
 	snapshotWorkspace int64
 	snapshotTimer     *time.Timer
-	memory            *discover.MemoryMonitor
+	memory            memoryObserver
+}
+
+// memoryObserver samples host memory for history retention. Tests substitute
+// fixed observations so assertions do not depend on the machine's free memory.
+type memoryObserver interface {
+	Read() (discover.MemoryHeadroom, error)
+	Close()
 }
 
 type draftBatchSize struct {
