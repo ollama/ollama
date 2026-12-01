@@ -16,7 +16,7 @@ Create an [API key](https://ollama.com/settings/keys), then set it in your termi
 export OLLAMA_API_KEY="your_api_key"
 ```
 
-Use the API key in the `Authorization: Bearer` header. For the hosted Anthropic-compatible [Messages API](/api/anthropic-compatibility), you can also send the key in the `x-api-key` header. If you send both headers, `Authorization` takes precedence.
+Use the API key in the `Authorization: Bearer` header. For the hosted Anthropic-compatible [Messages API](/api/anthropic-compatibility), you can also send the key in the `x-api-key` header. A non-empty `Authorization` header takes precedence when both headers are present.
 
 ```shell
 curl https://ollama.com/api/chat \

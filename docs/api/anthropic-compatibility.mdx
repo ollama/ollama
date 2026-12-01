@@ -12,11 +12,11 @@ Set your [API key](https://ollama.com/settings/keys) in `OLLAMA_API_KEY`. No Oll
 export OLLAMA_API_KEY="your_api_key"
 ```
 
-Send your Ollama API key in the `x-api-key` header:
+Send a request with bearer authentication:
 
 ```shell
 curl https://ollama.com/v1/messages \
-  -H "x-api-key: $OLLAMA_API_KEY" \
+  -H "Authorization: Bearer $OLLAMA_API_KEY" \
   -H "Content-Type: application/json" \
   -H "anthropic-version: 2023-06-01" \
   -d '{
@@ -31,7 +31,7 @@ curl https://ollama.com/v1/messages \
   }'
 ```
 
-Read text blocks from `content`. The cloud endpoint also accepts the Ollama API key in `Authorization: Bearer`. If you send both headers, `Authorization` takes precedence.
+Read text blocks from `content`. You can also send your Ollama API key in `x-api-key`. A non-empty `Authorization` header takes precedence when both headers are present.
 
 Compatible models support messages, streaming, and function calling. Tool-choice controls, deferred tools, and hosted web search are not fully supported.
 
@@ -377,7 +377,7 @@ curl http://localhost:11434/v1/messages \
 
 ### Behavior differences
 
-- The local server does not validate API keys. Direct cloud inference requires a valid bearer token.
+- The local server does not validate API keys. Direct cloud inference requires a valid Ollama API key.
 - The hosted endpoint rejects `anthropic-version` values older than `2023-06-01`. Use `2023-06-01` in requests.
 - Token counts are approximations based on the underlying model's tokenizer
 
