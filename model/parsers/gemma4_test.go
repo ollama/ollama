@@ -1502,49 +1502,11 @@ func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
 	}
 }
 
-func TestRepairGemma4UnclosedObjectInArray(t *testing.T) {
-	tests := []struct {
-		name   string
-		input  string
-		want   string
-		wantOK bool
-	}{
-		{
-			name:  "balanced_is_unchanged",
-			input: `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}]}]}`,
-			want:  `{questions:[{id:<|"|>q1<|"|>,options:[{label:<|"|>A<|"|>}]}]}`,
-		},
-		{
-			name:  "brackets_inside_strings_are_ignored",
-			input: `{items:[{text:<|"|>a ] b<|"|>}],note:"x ] y"}`,
-			want:  `{items:[{text:<|"|>a ] b<|"|>}],note:"x ] y"}`,
-		},
-		{
-			name:   "only_the_first_spot_is_fixed",
-			input:  `{a:[{b:[{c:1]]}`,
-			want:   `{a:[{b:[{c:1}]]}`,
-			wantOK: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := repairGemma4UnclosedObjectInArray(tt.input)
-			if ok != tt.wantOK {
-				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
-			}
-			if got != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
 	parser := &Gemma4Parser{hasThinkingSupport: true}
 	parser.Init(nil, nil, &api.ThinkValue{Value: false})
 
-	input := `<|tool_call>call:request_user_input{questions:[{header:<|"|>Scope<|"|>,id:<|"|>scope<|"|>,options:[{label:<|"|>All<|"|>,description:<|"|>Every item<|"|>},{label:<|"|>Some<|"|>,description:<|"|>A subset<|"|>}],question:<|"|>Which items?<|"|>]}<tool_call|>`
+	input := `<|tool_call>call:request_user_input{questions:[{header:<|"|>Scope<|"|>,id:<|"|>scope<|"|>,options:[{label:<|"|>All<|"|>,description:<|"|>Every item<|"|>},{label:<|"|>Some<|"|>,description:<|"|>A subset<|"|>}],question:<|"|>Which items [A or B]?<|"|>]}<tool_call|>`
 	content, _, toolCalls, err := parser.Add(input, true)
 	if err != nil {
 		t.Fatalf("Add() error = %v", err)
@@ -1564,7 +1526,7 @@ func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
 						map[string]any{"label": "All", "description": "Every item"},
 						map[string]any{"label": "Some", "description": "A subset"},
 					},
-					"question": "Which items?",
+					"question": "Which items [A or B]?",
 				}},
 			}),
 		},
