@@ -294,9 +294,9 @@ func (r *Runner) runBatchRequests(ctx context.Context) error {
 				}
 			})
 			if measure {
-				// Reserve transient workspace above persistent live cache growth,
-				// which is already accounted for in ActiveMemory and liveBytes.
-				s.updateSnapshotWorkspace(before, peak, mlx.ActiveMemory())
+				// Keep headroom for the full observed allocation increase. Future
+				// rounds can grow live caches as well as allocate temporary buffers.
+				s.snapshotWorkspace = max(s.snapshotWorkspace, int64(peak-before))
 			}
 			// Release unused allocator buffers after the round's temporaries
 			// are freed, once all responses have drained.

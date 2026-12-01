@@ -209,7 +209,3 @@ func physicalHistoryLimit(memory discover.MemoryHeadroom, before, active, reusab
 	}
 	return target
 }
-
-func (s *batchScheduler) updateSnapshotWorkspace(before, peak, after int) {
-	s.snapshotWorkspace = max(s.snapshotWorkspace, int64(max(0, peak-max(before, after))))
-}

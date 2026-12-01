@@ -860,18 +860,3 @@ func TestImmediateShortfallDoesNotEvictLazyHistory(t *testing.T) {
 		}
 	})
 }
-
-func TestSnapshotWorkspaceExcludesPersistentGrowth(t *testing.T) {
-	var s batchScheduler
-	// Persistent growth (before=100, after=180) is already in ActiveMemory/liveBytes;
-	// only transient peak above max(before, after) should be reserved.
-	s.updateSnapshotWorkspace(100, 210, 180)
-	if s.snapshotWorkspace != 30 {
-		t.Fatalf("snapshotWorkspace=%d, want 30", s.snapshotWorkspace)
-	}
-	// Smaller subsequent steps preserve the high-water mark and clamp against before.
-	s.updateSnapshotWorkspace(180, 190, 150)
-	if s.snapshotWorkspace != 30 {
-		t.Fatalf("snapshotWorkspace=%d, want 30", s.snapshotWorkspace)
-	}
-}
