@@ -12,11 +12,11 @@ Set your [API key](https://ollama.com/settings/keys) in `OLLAMA_API_KEY`. No Oll
 export OLLAMA_API_KEY="your_api_key"
 ```
 
-Send a request with bearer authentication:
+Send your Ollama API key in the `x-api-key` header:
 
 ```shell
 curl https://ollama.com/v1/messages \
-  -H "Authorization: Bearer $OLLAMA_API_KEY" \
+  -H "x-api-key: $OLLAMA_API_KEY" \
   -H "Content-Type: application/json" \
   -H "anthropic-version: 2023-06-01" \
   -d '{
@@ -31,7 +31,7 @@ curl https://ollama.com/v1/messages \
   }'
 ```
 
-Read text blocks from `content`. The cloud endpoint requires `Authorization: Bearer`; it does not accept `x-api-key` alone.
+Read text blocks from `content`. The cloud endpoint also accepts the Ollama API key in `Authorization: Bearer`. If you send both headers, `Authorization` takes precedence.
 
 Compatible models support messages, streaming, and function calling. Tool-choice controls, deferred tools, and hosted web search are not fully supported.
 
