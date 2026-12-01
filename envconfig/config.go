@@ -163,6 +163,33 @@ func LoadTimeout() (loadTimeout time.Duration) {
 	return loadTimeout
 }
 
+// GPUDiscoveryTimeout returns the timeout for the initial GPU bootstrap discovery pass.
+// GPUDiscoveryTimeout can be configured via the OLLAMA_GPU_DISCOVERY_TIMEOUT environment variable.
+// Default is 30 seconds, or 90 seconds on Windows.
+func GPUDiscoveryTimeout() time.Duration {
+	timeout := 30 * time.Second
+	if runtime.GOOS == "windows" {
+		// On Windows with Defender enabled, AV scanning of the DLLs takes
+		// place sequentially and can significantly increase the time it
+		// takes to do the initial discovery pass.
+		timeout = 90 * time.Second
+	}
+
+	if s := Var("OLLAMA_GPU_DISCOVERY_TIMEOUT"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil {
+			timeout = d
+		} else if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			timeout = time.Duration(n) * time.Second
+		}
+	}
+
+	if timeout <= 0 {
+		return time.Duration(math.MaxInt64)
+	}
+
+	return timeout
+}
+
 func Remotes() []string {
 	var r []string
 	raw := strings.TrimSpace(Var("OLLAMA_REMOTES"))
@@ -344,6 +371,12 @@ func AsMap() map[string]EnvVar {
 		"HTTP_PROXY":  {"HTTP_PROXY", String("HTTP_PROXY")(), "HTTP proxy"},
 		"HTTPS_PROXY": {"HTTPS_PROXY", String("HTTPS_PROXY")(), "HTTPS proxy"},
 		"NO_PROXY":    {"NO_PROXY", String("NO_PROXY")(), "No proxy"},
+	}
+
+	ret["OLLAMA_GPU_DISCOVERY_TIMEOUT"] = EnvVar{
+		"OLLAMA_GPU_DISCOVERY_TIMEOUT",
+		GPUDiscoveryTimeout(),
+		"How long to wait for the initial GPU bootstrap discovery pass (default \"30s\", \"90s\" on Windows)",
 	}
 
 	if runtime.GOOS != "windows" {

@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -287,6 +288,37 @@ func TestLoadTimeout(t *testing.T) {
 		t.Run(tt, func(t *testing.T) {
 			t.Setenv("OLLAMA_LOAD_TIMEOUT", tt)
 			if actual := LoadTimeout(); actual != expect {
+				t.Errorf("%s: expected %s, got %s", tt, expect, actual)
+			}
+		})
+	}
+}
+
+func TestGPUDiscoveryTimeout(t *testing.T) {
+	defaultTimeout := 30 * time.Second
+	if runtime.GOOS == "windows" {
+		defaultTimeout = 90 * time.Second
+	}
+	cases := map[string]time.Duration{
+		"":    defaultTimeout,
+		"1s":  time.Second,
+		"1m":  time.Minute,
+		"1h":  time.Hour,
+		"60":  60 * time.Second,
+		"120": 2 * time.Minute,
+		"0":   time.Duration(math.MaxInt64),
+		"-1":  time.Duration(math.MaxInt64),
+		"-1m": time.Duration(math.MaxInt64),
+		" ":   defaultTimeout,
+		"???": defaultTimeout,
+		"1d":  defaultTimeout,
+		"1y":  defaultTimeout,
+	}
+
+	for tt, expect := range cases {
+		t.Run(tt, func(t *testing.T) {
+			t.Setenv("OLLAMA_GPU_DISCOVERY_TIMEOUT", tt)
+			if actual := GPUDiscoveryTimeout(); actual != expect {
 				t.Errorf("%s: expected %s, got %s", tt, expect, actual)
 			}
 		})
