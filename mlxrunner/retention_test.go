@@ -860,3 +860,37 @@ func TestAdmissionPrefersRestorablePrefillWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestRetentionMatchingHistoryUnderPressure(t *testing.T) {
+	for _, shortfall := range []bool{false, true} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("shortfall=%v", shortfall), func(t *mlxtest.T) {
+			if !mlx.GPUIsAvailable() {
+				t.Skip("requires GPU allocator counters")
+			}
+			c := nativeRetentionHistory()
+			defer c.close()
+			input := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+			s := &batchScheduler{slots: []*batchSlot{{scoreCache: c}}}
+			preferred := s.matchingHistory(&evaluationRequest{tokens: input}, 0)
+			memory := discover.MemoryHeadroom{}
+			if shortfall {
+				// Require all native storage back without allocating pressure.
+				mlx.DefaultStream().Synchronize()
+				immediate := -int64(mlx.ActiveMemory() + mlx.CacheMemory())
+				memory.FreeMemoryAboveTarget = &immediate
+			}
+			// A large workspace reserve alone must not discard the incoming
+			// prefix, but a physical shortage must still be able to reclaim it.
+			trimHistory([]*prefixCache{c}, []*prefixCache{c}, preferred, memory, math.MaxInt64/2)
+			want := len(input)
+			if shortfall {
+				want = 0
+			}
+			session := c.beginScore(input, nil)
+			defer session.close()
+			if reused := len(input) - len(session.remaining); reused != want {
+				t.Fatalf("reused %d tokens, want %d", reused, want)
+			}
+		})
+	}
+}
