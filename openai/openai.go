@@ -20,12 +20,10 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-// GenerateChatCompletionID returns a new OpenAI chat completion ID.
 func GenerateChatCompletionID() string {
 	return "chatcmpl-" + rand.Text()
 }
 
-// GenerateCompletionID returns a new OpenAI text completion ID.
 func GenerateCompletionID() string {
 	return "cmpl-" + rand.Text()
 }
