@@ -1,29 +1,33 @@
-package mlx
+package inkling2
 
-import "math"
+import (
+	"math"
+
+	"github.com/ollama/ollama/mlx"
+)
 
 // shortMatmulRows bounds the rows of one short product. Every lane holds
 // each row's sums, and more rows rereading the inputs cost more than a second
 // read of the weight.
 const shortMatmulRows = 8
 
-// ShortMatmul multiplies a few rows x [rows, K] by weight [N, K] transposed,
+// shortMatmul multiplies a few rows x [rows, K] by weight [N, K] transposed,
 // reading the weight once. Each row accumulates in FP32 in the same order
 // whatever the number of rows, so a row's result does not depend on the rows
 // computed with it. The result has the promoted dtype of x and weight.
 // It returns nil when the Metal kernel cannot run.
-func ShortMatmul(x, weight *Array) *Array {
+func shortMatmul(x, weight *mlx.Array) *mlx.Array {
 	return shortMatmulLaunch(x, weight, false, 0)
 }
 
-// ShortMatmulSoftcap is ShortMatmul with FP32 results, followed by
+// shortMatmulSoftcap is shortMatmul with FP32 results, followed by
 // cap * tanh(y / cap) in FP32 when cap is positive.
-func ShortMatmulSoftcap(x, weight *Array, cap float32) *Array {
+func shortMatmulSoftcap(x, weight *mlx.Array, cap float32) *mlx.Array {
 	return shortMatmulLaunch(x, weight, true, max(cap, 0))
 }
 
-func shortMatmulLaunch(x, weight *Array, wide bool, cap float32) *Array {
-	if !MetalIsAvailable() || x == nil || weight == nil || x.NumDims() != 2 || weight.NumDims() != 2 {
+func shortMatmulLaunch(x, weight *mlx.Array, wide bool, cap float32) *mlx.Array {
+	if !mlx.MetalIsAvailable() || x == nil || weight == nil || x.NumDims() != 2 || weight.NumDims() != 2 {
 		return nil
 	}
 	rows, width, columns := x.Dim(0), x.Dim(1), weight.Dim(0)
@@ -31,13 +35,13 @@ func shortMatmulLaunch(x, weight *Array, wide bool, cap float32) *Array {
 		uint64(weight.Size()) > math.MaxUint32 {
 		return nil
 	}
-	floats := func(a *Array) bool { return a.DType() == DTypeFloat32 || a.DType() == DTypeBFloat16 }
+	floats := func(a *mlx.Array) bool { return a.DType() == mlx.DTypeFloat32 || a.DType() == mlx.DTypeBFloat16 }
 	if !floats(x) || !floats(weight) {
 		return nil
 	}
-	out := DTypeBFloat16
-	if wide || x.DType() == DTypeFloat32 || weight.DType() == DTypeFloat32 {
-		out = DTypeFloat32
+	out := mlx.DTypeBFloat16
+	if wide || x.DType() == mlx.DTypeFloat32 || weight.DType() == mlx.DTypeFloat32 {
+		out = mlx.DTypeFloat32
 	}
 	// Vocabulary-sized products stage the rows once per threadgroup for four
 	// columns per SIMD group. Narrow ones spread over more threadgroups.
@@ -49,19 +53,19 @@ func shortMatmulLaunch(x, weight *Array, wide bool, cap float32) *Array {
 		simdgroups = 2
 	}
 	span := simdgroups * perSimdgroup
-	result, ok := shortMatmul.applyMetal(gpuLaunch{
-		inputs: []*Array{x, weight},
-		dtypes: []gpuDTypeArg{{"OutT", out}},
-		ints: []gpuIntArg{
-			{"Rows", rows},
-			{"Width", width},
-			{"Columns", perSimdgroup},
-			{"Staged", staged},
-			{"CapBits", int(math.Float32bits(cap))},
+	result, ok := shortMatmulKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{x, weight},
+		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: out}},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Rows", Value: rows},
+			{Name: "Width", Value: width},
+			{Name: "Columns", Value: perSimdgroup},
+			{Name: "Staged", Value: staged},
+			{Name: "CapBits", Value: int(math.Float32bits(cap))},
 		},
-		outputs:     []gpuOutputSpec{{"short_matmul", []int32{int32(rows), int32(columns)}, out}},
-		grid:        [3]int{(columns + span - 1) / span * 32 * simdgroups, 1, 1},
-		threadGroup: [3]int{32 * simdgroups, 1, 1},
+		Outputs:     []mlx.KernelOutput{{Name: "short_matmul", Shape: []int32{int32(rows), int32(columns)}, DType: out}},
+		Grid:        [3]int{(columns + span - 1) / span * 32 * simdgroups, 1, 1},
+		ThreadGroup: [3]int{32 * simdgroups, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -85,11 +89,11 @@ inline void load8(const device float* p, thread float* out) {
 }
 `
 
-var shortMatmul = &gpuKernel{
-	name:    "short_matmul",
-	inputs:  []string{"x", "weight"},
-	outputs: []string{"y"},
-	metal: gpuSource{header: load8Header, source: `
+var shortMatmulKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_short_matmul",
+	Inputs:  []string{"x", "weight"},
+	Outputs: []string{"y"},
+	Metal: mlx.KernelSource{Header: load8Header, Source: `
 // Each lane reduces 8 consecutive values of every 256 in the same order
 // whether or not the rows are staged, for any row count.
 const uint columns = weight_shape[0];
@@ -146,4 +150,4 @@ if (c < Columns && first + c < columns) {
     y[m * columns + first + c] = OutT(metal::precise::tanh(mine / cap) * cap);
 }
 `},
-}
+})

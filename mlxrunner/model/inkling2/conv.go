@@ -28,7 +28,7 @@ func (s shortConv) forward(x, dynamic *mlx.Array, b *batch.Batch, layerCache cac
 			terms += taps
 		}
 		history := recurrent.Get(b, x.DType())
-		y, next := mlx.ShortConvolution(history.ConvState(), x, s.Weight, dynamic, s.heads, float32(1/math.Sqrt(float64(terms))))
+		y, next := shortConvolution(history.ConvState(), x, s.Weight, dynamic, s.heads, float32(1/math.Sqrt(float64(terms))))
 		if y != nil {
 			putConvStates(recurrent, b, history, x, next)
 			return y
@@ -68,7 +68,7 @@ func (s shortConv) forwardAdd(x, residual *mlx.Array, dtype mlx.DType, b *batch.
 		!slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
 		history := recurrent.Get(b, x.DType())
 		scale := float32(1 / math.Sqrt(float64(s.Weight.Dim(0)+1)))
-		if sum, next := mlx.ShortConvolutionAdd(history.ConvState(), x, s.Weight, residual, scale, dtype); sum != nil {
+		if sum, next := shortConvolutionAdd(history.ConvState(), x, s.Weight, residual, scale, dtype); sum != nil {
 			putConvStates(recurrent, b, history, x, next)
 			return sum
 		}

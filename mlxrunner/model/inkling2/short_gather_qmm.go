@@ -1,11 +1,13 @@
-package mlx
+package inkling2
 
 import (
 	"math"
 	"slices"
+
+	"github.com/ollama/ollama/mlx"
 )
 
-// ShortGatherQMM returns GatherQMM(x, weight, scales, nil, nil, indices, true,
+// shortGatherQMM returns GatherQMM(x, weight, scales, nil, nil, indices, true,
 // group, bits, mode, nil, false) for NVFP4 (16, 4) or MXFP8 (32, 8) expert
 // banks, reading each selected expert's weights once for all the routes that
 // select it instead of once per route. indices [rows, topK] hold at most 128
@@ -16,12 +18,12 @@ import (
 // quantized activations, as Inkling's are, at its expert widths on M5 it
 // matches GatherQMM bit for bit. Out-of-range indices give NaN. It returns
 // nil when the Metal kernel cannot run.
-func ShortGatherQMM(x, weight, scales, indices *Array, mode string) *Array {
+func shortGatherQMM(x, weight, scales, indices *mlx.Array, mode string) *mlx.Array {
 	plan, ok := planShortGather(x, weight, scales, indices, mode)
 	if !ok {
 		return nil
 	}
-	inputs := []*Array{x, weight, scales, indices}
+	inputs := []*mlx.Array{x, weight, scales, indices}
 	if plan.routes > 128 {
 		table := shortGatherRouteTableFor(indices, plan.chunk)
 		if table == nil {
@@ -29,36 +31,36 @@ func ShortGatherQMM(x, weight, scales, indices *Array, mode string) *Array {
 		}
 		inputs = append(inputs, table)
 	}
-	out, ok := plan.kernel.applyMetal(plan.launch(inputs, nil,
-		gpuOutputSpec{"short_gather_qmm", []int32{int32(plan.rows), int32(plan.topK), 1, int32(plan.channels)}, DTypeFloat32}))
+	out, ok := plan.kernel.ApplyMetal(plan.launch(inputs, nil,
+		mlx.KernelOutput{Name: "short_gather_qmm", Shape: []int32{int32(plan.rows), int32(plan.topK), 1, int32(plan.channels)}, DType: mlx.DTypeFloat32}))
 	if !ok {
 		return nil
 	}
 	return out[0]
 }
 
-// ShortGatherNVFP4SwiGLU is ShortGatherQMM for an NVFP4 gate/up bank with
+// shortGatherNVFP4SwiGLU is shortGatherQMM for an NVFP4 gate/up bank with
 // gate and up channels interleaved and one vector per row, finished as
-// NVFP4SwiGLUQuantize finishes the products before it quantizes them. Each
+// nvfp4SwiGLUQuantize finishes the products before it quantizes them. Each
 // route's gate and up scale by
 // xmax[route/xmaxStride] * maxima[ids[route]] / (denominator * maxProduct)
 // and round to BF16; the softcapped SwiGLU (a cap of zero or less leaves its
 // input uncapped) times the route's score rounds to BF16 again. It returns those values [rows*topK, N/2] in BF16, or nil when
 // the Metal kernel cannot run.
-func ShortGatherNVFP4SwiGLU(x, weight, scales, indices, xmax, maxima, denominator, scores *Array, xmaxStride int,
+func shortGatherNVFP4SwiGLU(x, weight, scales, indices, xmax, maxima, denominator, scores *mlx.Array, xmaxStride int,
 	gateCap, upCap float32, maxProduct int,
-) *Array {
+) *mlx.Array {
 	plan, ok := planShortGather(x, weight, scales, indices, "nvfp4")
 	if !ok || !plan.epilogue || x.Dim(1) != 1 || xmax == nil || maxima == nil ||
-		denominator == nil || scores == nil || maxima.DType() != DTypeFloat32 || denominator.DType() != DTypeFloat32 ||
-		scores.DType() != DTypeFloat32 || xmax.DType() != DTypeFloat32 || maxima.Size() != weight.Dim(0) ||
+		denominator == nil || scores == nil || maxima.DType() != mlx.DTypeFloat32 || denominator.DType() != mlx.DTypeFloat32 ||
+		scores.DType() != mlx.DTypeFloat32 || xmax.DType() != mlx.DTypeFloat32 || maxima.Size() != weight.Dim(0) ||
 		scores.Size() != plan.routes || xmaxStride < 1 || xmax.Size()*xmaxStride != plan.routes {
 		return nil
 	}
 	// Kernels index every input; a 0-d array would arrive as a scalar.
 	denominator = denominator.Reshape(1)
-	kernel := shortGatherNVFP4SwiGLU
-	inputs := []*Array{x, weight, scales, indices, xmax, maxima, denominator, scores}
+	kernel := shortGatherNVFP4SwiGLUKernel
+	inputs := []*mlx.Array{x, weight, scales, indices, xmax, maxima, denominator, scores}
 	if plan.routes > 128 {
 		table := shortGatherRouteTableFor(indices, plan.chunk)
 		if table == nil {
@@ -67,14 +69,14 @@ func ShortGatherNVFP4SwiGLU(x, weight, scales, indices, xmax, maxima, denominato
 		kernel = shortGatherNVFP4SwiGLUTable
 		inputs = append(inputs, table)
 	}
-	out, ok := kernel.applyMetal(plan.launch(inputs,
-		[]gpuIntArg{
-			{"XmaxStride", xmaxStride},
-			{"MaxProduct", maxProduct},
-			{"GateCapBits", int(math.Float32bits(gateCap))},
-			{"UpCapBits", int(math.Float32bits(upCap))},
+	out, ok := kernel.ApplyMetal(plan.launch(inputs,
+		[]mlx.KernelIntArg{
+			{Name: "XmaxStride", Value: xmaxStride},
+			{Name: "MaxProduct", Value: maxProduct},
+			{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
+			{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
 		},
-		gpuOutputSpec{"short_gather_swiglu", []int32{int32(plan.routes), int32(plan.channels / 2)}, DTypeBFloat16}))
+		mlx.KernelOutput{Name: "short_gather_swiglu", Shape: []int32{int32(plan.routes), int32(plan.channels / 2)}, DType: mlx.DTypeBFloat16}))
 	if !ok {
 		return nil
 	}
@@ -95,7 +97,7 @@ type shortGatherTuning struct {
 // one activation vector per route (the down product). Top-k routing picks an
 // expert at most once per row, so at most rows routes share one.
 func tuneShortGather(mode string, rows int, perRoute bool, architecture string) (shortGatherTuning, bool) {
-	generation, _ := appleGPU(architecture)
+	generation, _ := mlx.AppleGPU(architecture)
 	if rows == 1 && generation < 15 {
 		// One row shares no expert, and before M3 the stock kernel is faster.
 		return shortGatherTuning{}, false
@@ -124,26 +126,26 @@ func tuneShortGather(mode string, rows int, perRoute bool, architecture string) 
 	return t, true
 }
 
-// shortGatherPlan is one validated ShortGatherQMM launch.
+// shortGatherPlan is one validated shortGatherQMM launch.
 type shortGatherPlan struct {
 	shortGatherTuning
-	kernel                    *gpuKernel
+	kernel                    *mlx.Kernel
 	rows, topK, routes, width int
 	channels, rowStep, lanes  int
 }
 
-func planShortGather(x, weight, scales, indices *Array, mode string) (shortGatherPlan, bool) {
-	if !MetalIsAvailable() || x == nil || weight == nil || scales == nil || indices == nil ||
-		x.NumDims() != 4 || x.DType() != DTypeFloat32 || x.Dim(2) != 1 ||
-		indices.NumDims() != 2 || (indices.DType() != DTypeUint32 && indices.DType() != DTypeInt32) ||
-		weight.NumDims() != 3 || weight.DType() != DTypeUint32 || scales.NumDims() != 3 || scales.DType() != DTypeUint8 {
+func planShortGather(x, weight, scales, indices *mlx.Array, mode string) (shortGatherPlan, bool) {
+	if !mlx.MetalIsAvailable() || x == nil || weight == nil || scales == nil || indices == nil ||
+		x.NumDims() != 4 || x.DType() != mlx.DTypeFloat32 || x.Dim(2) != 1 ||
+		indices.NumDims() != 2 || (indices.DType() != mlx.DTypeUint32 && indices.DType() != mlx.DTypeInt32) ||
+		weight.NumDims() != 3 || weight.DType() != mlx.DTypeUint32 || scales.NumDims() != 3 || scales.DType() != mlx.DTypeUint8 {
 		return shortGatherPlan{}, false
 	}
 	p := shortGatherPlan{rows: indices.Dim(0), topK: indices.Dim(1), width: x.Dim(3), channels: weight.Dim(1), lanes: 8}
 	experts := weight.Dim(0)
 	p.routes = p.rows * p.topK
-	arch := kernelArchitecture()
-	generation, _ := appleGPU(arch)
+	arch := mlx.KernelArchitecture()
+	generation, _ := mlx.AppleGPU(arch)
 	maxRoutes := 128
 	if generation >= 17 {
 		// Reuse the route scan across channel tiles for wider verification
@@ -190,33 +192,33 @@ func planShortGather(x, weight, scales, indices *Array, mode string) (shortGathe
 	return p, true
 }
 
-func (p shortGatherPlan) launch(inputs []*Array, ints []gpuIntArg, output gpuOutputSpec) gpuLaunch {
-	return gpuLaunch{
-		inputs: inputs,
-		ints: append([]gpuIntArg{
-			{"Width", p.width},
-			{"RowStep", p.rowStep},
-			{"Outputs", p.outputs},
-			{"Simdgroups", p.simdgroups},
-			{"Lanes", p.lanes},
-			{"Chunk", p.chunk},
+func (p shortGatherPlan) launch(inputs []*mlx.Array, ints []mlx.KernelIntArg, output mlx.KernelOutput) mlx.KernelLaunch {
+	return mlx.KernelLaunch{
+		Inputs: inputs,
+		Ints: append([]mlx.KernelIntArg{
+			{Name: "Width", Value: p.width},
+			{Name: "RowStep", Value: p.rowStep},
+			{Name: "Outputs", Value: p.outputs},
+			{Name: "Simdgroups", Value: p.simdgroups},
+			{Name: "Lanes", Value: p.lanes},
+			{Name: "Chunk", Value: p.chunk},
 		}, ints...),
-		outputs:     []gpuOutputSpec{output},
-		grid:        [3]int{p.channels / p.outputs * 32, p.routes, 1},
-		threadGroup: [3]int{32 * p.simdgroups, 1, 1},
+		Outputs:     []mlx.KernelOutput{output},
+		Grid:        [3]int{p.channels / p.outputs * 32, p.routes, 1},
+		ThreadGroup: [3]int{32 * p.simdgroups, 1, 1},
 	}
 }
 
 // shortGatherRouteTableFor computes each expert run once per launch. Each
 // row holds a count and up to chunk routes. Callers validate the indices.
-func shortGatherRouteTableFor(indices *Array, chunk int) *Array {
+func shortGatherRouteTableFor(indices *mlx.Array, chunk int) *mlx.Array {
 	routes := indices.Size()
-	out, ok := shortGatherRouteTable.applyMetal(gpuLaunch{
-		inputs:      []*Array{indices},
-		ints:        []gpuIntArg{{"Chunk", chunk}},
-		outputs:     []gpuOutputSpec{{"table", []int32{int32(routes), int32(chunk + 1)}, DTypeUint32}},
-		grid:        [3]int{32, routes, 1},
-		threadGroup: [3]int{32, 1, 1},
+	out, ok := shortGatherRouteTable.ApplyMetal(mlx.KernelLaunch{
+		Inputs:      []*mlx.Array{indices},
+		Ints:        []mlx.KernelIntArg{{Name: "Chunk", Value: chunk}},
+		Outputs:     []mlx.KernelOutput{{Name: "table", Shape: []int32{int32(routes), int32(chunk + 1)}, DType: mlx.DTypeUint32}},
+		Grid:        [3]int{32, routes, 1},
+		ThreadGroup: [3]int{32, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -224,11 +226,11 @@ func shortGatherRouteTableFor(indices *Array, chunk int) *Array {
 	return out[0]
 }
 
-var shortGatherRouteTable = &gpuKernel{
-	name:    "short_gather_route_table",
-	inputs:  []string{"indices"},
-	outputs: []string{"table"},
-	metal: gpuSource{header: shortGatherHeader, source: `
+var shortGatherRouteTable = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_short_gather_route_table",
+	Inputs:  []string{"indices"},
+	Outputs: []string{"table"},
+	Metal: mlx.KernelSource{Header: shortGatherHeader, Source: `
 const uint lane = thread_index_in_simdgroup, route = threadgroup_position_in_grid.y;
 uint routes[Chunk] = {};
 const uint count = expert_run<Chunk>(indices, indices_shape[0] * indices_shape[1],
@@ -237,7 +239,7 @@ const uint offset = route * (Chunk + 1);
 if (lane < Chunk) table[offset + lane + 1] = routes[lane];
 if (lane == 0) table[offset] = count;
 `},
-}
+})
 
 // The narrow variants retain their original bindings and shader. Only wider
 // launches bind a route table, so small batches do not pay for its preparation.
@@ -246,17 +248,18 @@ var (
 		shortGatherPrefix+shortGatherTableRun+shortGatherSuffix)
 	shortGatherMXFP8Table = newShortGatherTableKernel(shortGatherMXFP8,
 		shortGatherPrefix+shortGatherTableRun+shortGatherSuffix)
-	shortGatherNVFP4SwiGLUTable = newShortGatherTableKernel(shortGatherNVFP4SwiGLU,
+	shortGatherNVFP4SwiGLUTable = newShortGatherTableKernel(shortGatherNVFP4SwiGLUKernel,
 		shortGatherSwiGLUPrefix+shortGatherTableRun+shortGatherSwiGLUSuffix)
 )
 
-func newShortGatherTableKernel(base *gpuKernel, source string) *gpuKernel {
-	return &gpuKernel{
-		name:    base.name + "_table",
-		inputs:  append(slices.Clone(base.inputs), "route_table"),
-		outputs: base.outputs,
-		metal:   gpuSource{source: source, header: base.metal.header},
-	}
+func newShortGatherTableKernel(base *mlx.Kernel, source string) *mlx.Kernel {
+	spec := base.Spec()
+	return mlx.NewKernel(mlx.KernelSpec{
+		Name:    spec.Name + "_table",
+		Inputs:  append(slices.Clone(spec.Inputs), "route_table"),
+		Outputs: spec.Outputs,
+		Metal:   mlx.KernelSource{Source: source, Header: spec.Metal.Header},
+	})
 }
 
 // shortGatherHeader collects the routes that select one expert. Every
@@ -386,26 +389,26 @@ if (lane < count * (Outputs / 2)) {
 // every 256. A lane sums each half of its 8 products, scales their sum by the
 // block's E4M3 scale and adds it to the row total; simd_sum then reduces the
 // lanes.
-var shortGatherNVFP4 = &gpuKernel{
-	name:    "short_gather_nvfp4",
-	inputs:  []string{"x", "weight", "scales", "indices"},
-	outputs: []string{"y"},
-	metal:   gpuSource{source: shortGatherSource, header: shortGatherHeader + shortGatherNVFP4Header},
-}
+var shortGatherNVFP4 = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_short_gather_nvfp4",
+	Inputs:  []string{"x", "weight", "scales", "indices"},
+	Outputs: []string{"y"},
+	Metal:   mlx.KernelSource{Source: shortGatherSource, Header: shortGatherHeader + shortGatherNVFP4Header},
+})
 
-var shortGatherNVFP4SwiGLU = &gpuKernel{
-	name:    "short_gather_nvfp4_swiglu",
-	inputs:  []string{"x", "weight", "scales", "indices", "xmax", "maxima", "denominator", "scores"},
-	outputs: []string{"y"},
-	metal: gpuSource{source: shortGatherSwiGLUSource, header: shortGatherHeader + shortGatherNVFP4Header + expertSwiGLUMetal + `
-// NVFP4SwiGLUQuantize's arithmetic before it quantizes.
+var shortGatherNVFP4SwiGLUKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_short_gather_nvfp4_swiglu",
+	Inputs:  []string{"x", "weight", "scales", "indices", "xmax", "maxima", "denominator", "scores"},
+	Outputs: []string{"y"},
+	Metal: mlx.KernelSource{Source: shortGatherSwiGLUSource, Header: shortGatherHeader + shortGatherNVFP4Header + expertSwiGLUMetal + `
+// nvfp4SwiGLUQuantize's arithmetic before it quantizes.
 inline float swiglu_epilogue(float gate, float up, float xmax, float wmax, float denominator, float max_product,
                              float score, float gate_cap, float up_cap) {
 #pragma clang fp contract(off) reassociate(off)
     return expert_swiglu(gate, up, (xmax * wmax) / (denominator * max_product), score, gate_cap, up_cap);
 }
 `},
-}
+})
 
 const shortGatherNVFP4Header = `
 // E2M1 shifted into the low exponent range of binary16, rescaled after the
@@ -462,11 +465,11 @@ inline void gather_dots(uint count, const device float* x, const device uint* we
 // of every 32*Lanes: 8 when K is a multiple of 256, otherwise 4. A lane sums
 // its products in order, scales the sum by the block's E8M0 scale and adds it
 // to the row total; simd_sum then reduces the lanes.
-var shortGatherMXFP8 = &gpuKernel{
-	name:    "short_gather_mxfp8",
-	inputs:  []string{"x", "weight", "scales", "indices"},
-	outputs: []string{"y"},
-	metal: gpuSource{source: shortGatherSource, header: shortGatherHeader + `
+var shortGatherMXFP8 = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_short_gather_mxfp8",
+	Inputs:  []string{"x", "weight", "scales", "indices"},
+	Outputs: []string{"y"},
+	Metal: mlx.KernelSource{Source: shortGatherSource, Header: shortGatherHeader + `
 // E8M0 as GatherQMM decodes it: 0 is 2^-127 and 255 is NaN.
 inline float decode_e8m0(uchar bits) {
     if (bits == 0) return as_type<float>(0x00400000u);
@@ -545,4 +548,4 @@ inline void gather_dots(uint count, const device float* x, const device uint* we
     }
 }
 `},
-}
+})

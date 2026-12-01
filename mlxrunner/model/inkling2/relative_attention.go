@@ -1,22 +1,24 @@
-package mlx
+package inkling2
 
 import (
 	"math"
 	"sync"
+
+	"github.com/ollama/ollama/mlx"
 )
 
 var relativeAttentionParts = sync.OnceValue(func() int {
-	if !MetalIsAvailable() {
+	if !mlx.MetalIsAvailable() {
 		return 0
 	}
-	return relativeAttentionSplitParts(kernelArchitecture())
+	return relativeAttentionSplitParts(mlx.KernelArchitecture())
 })
 
 // relativeAttentionSplitParts is how many partial sums the split decode kernel
 // reduces over the keys, or 0 to keep the stock graph. Larger GPUs split
 // wider, as MLX's two-pass vector SDPA does.
 func relativeAttentionSplitParts(architecture string) int {
-	generation, size := appleGPU(architecture)
+	generation, size := mlx.AppleGPU(architecture)
 	switch {
 	case generation == 0:
 		return 0
@@ -29,7 +31,7 @@ func relativeAttentionSplitParts(architecture string) int {
 	}
 }
 
-// RelativePositionAttention applies causal attention to one ordered sequence of
+// relativePositionAttention applies causal attention to one ordered sequence of
 // BF16 keys and values. Q has shape [1, heads, queries, width], and K and V
 // have shape [1, kvHeads, keys, width]. The queries cover the final positions
 // of K. Each group of heads/kvHeads query heads shares one KV head.
@@ -47,7 +49,7 @@ func relativeAttentionSplitParts(architecture string) int {
 // head stride of whole rows, and Q, the table and the sink are views with a
 // contiguous last axis. Other layouts are read through their strides, one key
 // at a time.
-func RelativePositionAttention(q, k, v, table, sink *Array, window int, scale float32) *Array {
+func relativePositionAttention(q, k, v, table, sink *mlx.Array, window int, scale float32) *mlx.Array {
 	if !relativeAttentionShapes(q, k, v, table, sink, window) {
 		return nil
 	}
@@ -58,14 +60,16 @@ func RelativePositionAttention(q, k, v, table, sink *Array, window int, scale fl
 	if m := relativeBlockSplit(queries, k.Dim(2), window); m > 0 {
 		// The first m queries see histories that single-token decode splits
 		// into a different number of partitions; give them their own launch.
-		query := func(x *Array, from, to int) *Array { return x.Slice(Slice(), Slice(), Slice(from, to), Slice()) }
+		query := func(x *mlx.Array, from, to int) *mlx.Array {
+			return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(from, to), mlx.Slice())
+		}
 		keys := k.Dim(2) - (queries - m)
-		early := RelativePositionAttention(query(q, 0, m), query(k, 0, keys), query(v, 0, keys), query(table, 0, m), query(sink, 0, m), window, scale)
-		late := RelativePositionAttention(query(q, m, queries), k, v, query(table, m, queries), query(sink, m, queries), window, scale)
+		early := relativePositionAttention(query(q, 0, m), query(k, 0, keys), query(v, 0, keys), query(table, 0, m), query(sink, 0, m), window, scale)
+		late := relativePositionAttention(query(q, m, queries), k, v, query(table, m, queries), query(sink, m, queries), window, scale)
 		if early == nil || late == nil {
 			return nil
 		}
-		return Concatenate([]*Array{early, late}, 2)
+		return mlx.Concatenate([]*mlx.Array{early, late}, 2)
 	}
 	kernel, parts := relativeSplitFor(queries, k, window)
 	return relativeAttentionSplitMerge(kernel, parts, q, k, v, table, sink, window, scale)
@@ -93,18 +97,18 @@ func relativeBlockSplit(queries, keys, window int) int {
 
 // relativeAttentionSplitMerge runs one split-pass kernel over parts partitions
 // and merges the partial sums.
-func relativeAttentionSplitMerge(kernel *gpuKernel, parts int, q, k, v, table, sink *Array, window int, scale float32) *Array {
+func relativeAttentionSplitMerge(kernel *mlx.Kernel, parts int, q, k, v, table, sink *mlx.Array, window int, scale float32) *mlx.Array {
 	heads, queries := q.Dim(1), q.Dim(2)
 	partials := relativeAttentionSplitPass(kernel, q, k, v, table, sink, window, scale, parts)
 	if partials == nil {
 		return nil
 	}
-	output, ok := relativeAttentionMerge.applyMetal(gpuLaunch{
-		inputs:  partials,
-		dtypes:  []gpuDTypeArg{{"T", q.DType()}},
-		ints:    []gpuIntArg{{"Parts", parts}},
-		outputs: []gpuOutputSpec{{"relative_result", []int32{1, int32(heads), int32(queries), 128}, q.DType()}},
-		grid:    [3]int{1024, heads * queries, 1}, threadGroup: [3]int{128, 1, 1},
+	output, ok := relativeAttentionMerge.ApplyMetal(mlx.KernelLaunch{
+		Inputs:  partials,
+		DTypes:  []mlx.KernelDTypeArg{{Name: "T", DType: q.DType()}},
+		Ints:    []mlx.KernelIntArg{{Name: "Parts", Value: parts}},
+		Outputs: []mlx.KernelOutput{{Name: "relative_result", Shape: []int32{1, int32(heads), int32(queries), 128}, DType: q.DType()}},
+		Grid:    [3]int{1024, heads * queries, 1}, ThreadGroup: [3]int{128, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -112,18 +116,18 @@ func relativeAttentionSplitMerge(kernel *gpuKernel, parts int, q, k, v, table, s
 	return output[0]
 }
 
-// RelativePositionAttentionGated runs RelativePositionAttention for one or two
+// relativePositionAttentionGated runs relativePositionAttention for one or two
 // requests of up to eight queries (element i of q, k, v, table and sink) and
 // applies the sigmoid output gate as it merges the partial sums. gate is BF16
 // [requests, queries, heads*128] with a contiguous last axis; it may be a column
 // view of a wider projection. The BF16 result has the gate's shape and holds
 // attention * sigmoid(gate), with each request's queries before its heads.
-// It returns nil when RelativePositionAttention would decline any request, or
+// It returns nil when relativePositionAttention would decline any request, or
 // would split a request's block at a partition-count change.
-func RelativePositionAttentionGated(q, k, v, table, sink []*Array, gate *Array, window int, scale float32) *Array {
+func relativePositionAttentionGated(q, k, v, table, sink []*mlx.Array, gate *mlx.Array, window int, scale float32) *mlx.Array {
 	requests := len(q)
 	if requests < 1 || requests > 2 || len(k) != requests || len(v) != requests || len(table) != requests ||
-		len(sink) != requests || gate == nil || gate.DType() != DTypeBFloat16 || gate.NumDims() != 3 ||
+		len(sink) != requests || gate == nil || gate.DType() != mlx.DTypeBFloat16 || gate.NumDims() != 3 ||
 		gate.Dim(0) != requests || uint64(gate.Size()) > math.MaxUint32 {
 		return nil
 	}
@@ -144,7 +148,7 @@ func RelativePositionAttentionGated(q, k, v, table, sink []*Array, gate *Array, 
 	}
 	// Each request splits as it would alone, so its sums do not depend on the
 	// other request's history length.
-	var inputs []*Array
+	var inputs []*mlx.Array
 	parts := make([]int, 2)
 	for i := range requests {
 		kernel, p := relativeSplitFor(queries, k[i], window)
@@ -160,12 +164,12 @@ func RelativePositionAttentionGated(q, k, v, table, sink []*Array, gate *Array, 
 		inputs = append(inputs, inputs...)
 		parts[1] = parts[0]
 	}
-	output, ok := relativeAttentionMergeGated.applyMetal(gpuLaunch{
-		inputs:  append(inputs, gate),
-		dtypes:  []gpuDTypeArg{{"T", q[0].DType()}},
-		ints:    []gpuIntArg{{"Parts", parts[0]}, {"Parts1", parts[1]}, {"Queries", queries}, {"Heads", heads}},
-		outputs: []gpuOutputSpec{{"relative_gated", []int32{int32(requests), int32(queries), int32(heads * 128)}, DTypeBFloat16}},
-		grid:    [3]int{1024, requests * heads * queries, 1}, threadGroup: [3]int{128, 1, 1},
+	output, ok := relativeAttentionMergeGated.ApplyMetal(mlx.KernelLaunch{
+		Inputs:  append(inputs, gate),
+		DTypes:  []mlx.KernelDTypeArg{{Name: "T", DType: q[0].DType()}},
+		Ints:    []mlx.KernelIntArg{{Name: "Parts", Value: parts[0]}, {Name: "Parts1", Value: parts[1]}, {Name: "Queries", Value: queries}, {Name: "Heads", Value: heads}},
+		Outputs: []mlx.KernelOutput{{Name: "relative_gated", Shape: []int32{int32(requests), int32(queries), int32(heads * 128)}, DType: mlx.DTypeBFloat16}},
+		Grid:    [3]int{1024, requests * heads * queries, 1}, ThreadGroup: [3]int{128, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -175,12 +179,12 @@ func RelativePositionAttentionGated(q, k, v, table, sink []*Array, gate *Array, 
 
 // relativeAttentionShapes checks the shapes and dtypes every relative
 // attention route requires.
-func relativeAttentionShapes(q, k, v, table, sink *Array, window int) bool {
-	for i, a := range []*Array{q, k, v, table, sink} {
+func relativeAttentionShapes(q, k, v, table, sink *mlx.Array, window int) bool {
+	for i, a := range []*mlx.Array{q, k, v, table, sink} {
 		if a == nil || a.NumDims() != 4 || a.Dim(0) != 1 {
 			return false
 		}
-		if dtype := a.DType(); dtype != DTypeBFloat16 && !(i == 0 && dtype == DTypeFloat32) {
+		if dtype := a.DType(); dtype != mlx.DTypeBFloat16 && !(i == 0 && dtype == mlx.DTypeFloat32) {
 			return false
 		}
 		if size := a.Size(); size == 0 || uint64(size) > math.MaxUint32 {
@@ -195,7 +199,7 @@ func relativeAttentionShapes(q, k, v, table, sink *Array, window int) bool {
 }
 
 // relativeAttentionVisible returns the most keys any query of k can see.
-func relativeAttentionVisible(k *Array, window int) int {
+func relativeAttentionVisible(k *mlx.Array, window int) int {
 	if window > 0 {
 		return min(k.Dim(2), window)
 	}
@@ -204,18 +208,18 @@ func relativeAttentionVisible(k *Array, window int) int {
 
 // relativeSplit returns this device's split-pass kernel and partition count
 // for a block of queries over visible keys (nil and zero where it has none).
-func relativeSplit(queries, visible int) (*gpuKernel, int) {
+func relativeSplit(queries, visible int) (*mlx.Kernel, int) {
 	base := relativeAttentionParts()
 	if base == 0 {
 		return nil, 0
 	}
-	return relativeSplitConfig(base, queries, visible, kernelArchitecture())
+	return relativeSplitConfig(base, queries, visible, mlx.KernelArchitecture())
 }
 
 // relativeSplitFor picks the split for a block of queries over k. The shared
 // kernel numbers key blocks from the start of the view the queries share, which
 // matches each query's single-token decode only without a window.
-func relativeSplitFor(queries int, k *Array, window int) (*gpuKernel, int) {
+func relativeSplitFor(queries int, k *mlx.Array, window int) (*mlx.Kernel, int) {
 	kernel, parts := relativeSplit(queries, relativeAttentionVisible(k, window))
 	if window > 0 && kernel == relativeAttentionSharedPart {
 		kernel = relativeAttentionBlockPart
@@ -226,10 +230,10 @@ func relativeSplitFor(queries int, k *Array, window int) (*gpuKernel, int) {
 // relativeSplitConfig tunes the split pass by architecture generation, then
 // size class, then shape. base is the device's native partition count. The
 // partition count follows the block's visible keys, not its number of queries,
-// so a query's sums match single-token decode; RelativePositionAttention splits
+// so a query's sums match single-token decode; relativePositionAttention splits
 // a block that crosses a history length where the count changes.
-func relativeSplitConfig(base, queries, visible int, architecture string) (*gpuKernel, int) {
-	generation, size := appleGPU(architecture)
+func relativeSplitConfig(base, queries, visible int, architecture string) (*mlx.Kernel, int) {
+	generation, size := mlx.AppleGPU(architecture)
 	if generation >= 16 && size == 's' {
 		// Pro and Max GPUs from M4: on M4 Pro and M5 Pro the blocked kernels
 		// were faster at every width and history. Staging keys for a block of
@@ -253,7 +257,7 @@ func relativeSplitConfig(base, queries, visible int, architecture string) (*gpuK
 	return relativeAttentionPart, base
 }
 
-func relativeAttentionSplitPass(kernel *gpuKernel, q, k, v, table, sink *Array, window int, scale float32, parts int) []*Array {
+func relativeAttentionSplitPass(kernel *mlx.Kernel, q, k, v, table, sink *mlx.Array, window int, scale float32, parts int) []*mlx.Array {
 	heads, queries, width := q.Dim(1), q.Dim(2), q.Dim(3)
 	kvHeads, keys := k.Dim(1), k.Dim(2)
 	// The split kernels serve every history length. Under 1024 keys MLX's
@@ -277,22 +281,22 @@ func relativeAttentionSplitPass(kernel *gpuKernel, q, k, v, table, sink *Array, 
 	if uint64(rows) > math.MaxUint32/uint64(parts*width) {
 		return nil
 	}
-	launch := gpuLaunch{
-		inputs: []*Array{q, k, v, table, sink, FromValue(keys), FromValue(window), FromValue(scale)},
-		dtypes: []gpuDTypeArg{{"T", q.DType()}},
-		ints:   []gpuIntArg{{"Queries", queries}, {"Distances", table.Dim(3)}, {"Sharing", heads / k.Dim(1)}, {"Parts", parts}},
-		outputs: []gpuOutputSpec{
-			{"relative_numerators", []int32{int32(rows), int32(parts), 128}, q.DType()},
-			{"relative_statistics", []int32{int32(rows), int32(parts), 2}, DTypeFloat32},
+	launch := mlx.KernelLaunch{
+		Inputs: []*mlx.Array{q, k, v, table, sink, mlx.FromValue(keys), mlx.FromValue(window), mlx.FromValue(scale)},
+		DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: q.DType()}},
+		Ints:   []mlx.KernelIntArg{{Name: "Queries", Value: queries}, {Name: "Distances", Value: table.Dim(3)}, {Name: "Sharing", Value: heads / k.Dim(1)}, {Name: "Parts", Value: parts}},
+		Outputs: []mlx.KernelOutput{
+			{Name: "relative_numerators", Shape: []int32{int32(rows), int32(parts), 128}, DType: q.DType()},
+			{Name: "relative_statistics", Shape: []int32{int32(rows), int32(parts), 2}, DType: mlx.DTypeFloat32},
 		},
-		grid: [3]int{32 * parts, kvHeads * queries, 1}, threadGroup: [3]int{128, 1, 1},
+		Grid: [3]int{32 * parts, kvHeads * queries, 1}, ThreadGroup: [3]int{128, 1, 1},
 	}
 	if kernel == relativeAttentionSharedPart {
 		// One threadgroup of at most 256 threads per partition and KV head,
 		// one SIMD group per query.
-		launch.grid, launch.threadGroup = [3]int{32 * queries * parts, kvHeads, 1}, [3]int{32 * queries, 1, 1}
+		launch.Grid, launch.ThreadGroup = [3]int{32 * queries * parts, kvHeads, 1}, [3]int{32 * queries, 1, 1}
 	}
-	partials, ok := kernel.applyMetal(launch)
+	partials, ok := kernel.ApplyMetal(launch)
 	if !ok {
 		return nil
 	}
@@ -304,12 +308,12 @@ func relativeAttentionSplitPass(kernel *gpuKernel, q, k, v, table, sink *Array, 
 // Inputs keep their layout, so cache windows and transposed tables need no copy.
 // One SIMD group serves the query heads that share a KV head: it loads each key
 // and value row once and runs every head's reduction over it in the same order.
-var relativeAttentionPart = &gpuKernel{
-	name:    "relative_attention_part",
-	inputs:  []string{"query", "keys", "values", "relative", "sink", "extent", "window", "scale"},
-	outputs: []string{"numerators", "statistics"},
-	strided: true,
-	metal: gpuSource{source: `
+var relativeAttentionPart = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_part",
+	Inputs:  []string{"query", "keys", "values", "relative", "sink", "extent", "window", "scale"},
+	Outputs: []string{"numerators", "statistics"},
+	Strided: true,
+	Metal: mlx.KernelSource{Source: `
 uint lane = thread_index_in_simdgroup;
 uint shard = thread_position_in_grid.x / 32;
 uint proposal = thread_position_in_grid.y % Queries;
@@ -362,7 +366,7 @@ for (uint i = shard; i < visible; i += Parts) {
 	}
 }
 ` + relativeSplitEpilogue},
-}
+})
 
 // The split pass scores keys in blocks of eight, numbered by key position;
 // block b belongs to partition b mod Parts, so each query's partial sums depend
@@ -556,12 +560,12 @@ for (uint s = 0; s < Sharing; s++) {
 
 // relativeAttentionBlockPart reads keys and values from device memory. Each
 // SIMD group serves one query of one KV head and partition.
-var relativeAttentionBlockPart = &gpuKernel{
-	name:    "relative_attention_block_part",
-	inputs:  []string{"query", "keys", "values", "relative", "sink", "extent", "window", "scale"},
-	outputs: []string{"numerators", "statistics"},
-	strided: true,
-	metal: gpuSource{source: `
+var relativeAttentionBlockPart = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_block_part",
+	Inputs:  []string{"query", "keys", "values", "relative", "sink", "extent", "window", "scale"},
+	Outputs: []string{"numerators", "statistics"},
+	Strided: true,
+	Metal: mlx.KernelSource{Source: `
 uint lane = thread_index_in_simdgroup;
 uint shard = thread_position_in_grid.x / 32;
 uint proposal = thread_position_in_grid.y % Queries;
@@ -580,19 +584,19 @@ for (uint start = begin + shard * 8; start < end; start += Parts * 8) {
 ` + relativeSplitBlock + `
 }
 ` + relativeSplitEpilogue},
-}
+})
 
 // relativeAttentionSharedPart computes the same sums for blocks of queries over
 // long histories, where reading the history once per query made the pass grow
 // with the block width. One threadgroup per partition and KV head stages four
 // of its blocks of keys and values at a time in threadgroup memory, and its
 // SIMD groups, one per query, all score the staged blocks.
-var relativeAttentionSharedPart = &gpuKernel{
-	name:    "relative_attention_shared_part",
-	inputs:  []string{"query", "keys", "values", "relative", "sink", "extent", "window", "scale"},
-	outputs: []string{"numerators", "statistics"},
-	strided: true,
-	metal: gpuSource{source: `
+var relativeAttentionSharedPart = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_shared_part",
+	Inputs:  []string{"query", "keys", "values", "relative", "sink", "extent", "window", "scale"},
+	Outputs: []string{"numerators", "statistics"},
+	Strided: true,
+	Metal: mlx.KernelSource{Source: `
 uint lane = thread_index_in_simdgroup;
 uint proposal = simdgroup_index_in_threadgroup;
 uint shard = threadgroup_position_in_grid.x;
@@ -627,7 +631,7 @@ for (uint batch = start_block; batch * 8 < hi; batch += 4 * Parts) {
 	}
 }
 ` + relativeSplitEpilogue},
-}
+})
 
 // relativeMergeSums reduces one row's partial softmax sums. The including
 // kernel defines row, lane, component, parts, and nums and stats pointing at
@@ -655,11 +659,11 @@ z = simd_sum(z);
 
 // MLX exposes only the final SDPA output. Merge the partial softmax sums and
 // numerators in its native reduction order to reproduce the same output rounding.
-var relativeAttentionMerge = &gpuKernel{
-	name:    "relative_attention_merge",
-	inputs:  []string{"numerators", "statistics"},
-	outputs: []string{"output"},
-	metal: gpuSource{source: `
+var relativeAttentionMerge = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_merge",
+	Inputs:  []string{"numerators", "statistics"},
+	Outputs: []string{"output"},
+	Metal: mlx.KernelSource{Source: `
 uint row = thread_position_in_grid.y;
 uint lane = thread_index_in_simdgroup;
 uint component = (thread_position_in_grid.x / 32) * 4;
@@ -675,7 +679,7 @@ for (uint j = 0; j < 4; j++) {
 	}
 }
 `},
-}
+})
 
 // relativeAttentionMergeGated merges one or two requests' partial sums and
 // applies the attention output gate, so the gate and joining the requests need
@@ -683,12 +687,12 @@ for (uint j = 0; j < 4; j++) {
 // separate merge output does, and the sigmoid is evaluated the way MLX's
 // elementwise sigmoid evaluates it, so the result matches the separate gate.
 // The gate is read in place through its strides.
-var relativeAttentionMergeGated = &gpuKernel{
-	name:    "relative_attention_merge_gated",
-	inputs:  []string{"numerators", "statistics", "numerators1", "statistics1", "gate"},
-	outputs: []string{"output"},
-	strided: true,
-	metal: gpuSource{source: `
+var relativeAttentionMergeGated = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_merge_gated",
+	Inputs:  []string{"numerators", "statistics", "numerators1", "statistics1", "gate"},
+	Outputs: []string{"output"},
+	Strided: true,
+	Metal: mlx.KernelSource{Source: `
 uint request = thread_position_in_grid.y / (Heads * Queries);
 uint row = thread_position_in_grid.y % (Heads * Queries);
 uint lane = thread_index_in_simdgroup;
@@ -717,4 +721,4 @@ for (uint j = 0; j < 4; j++) {
 	}
 }
 `},
-}
+})

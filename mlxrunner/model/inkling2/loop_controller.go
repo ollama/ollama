@@ -1,6 +1,10 @@
-package mlx
+package inkling2
 
-import "math"
+import (
+	"math"
+
+	"github.com/ollama/ollama/mlx"
+)
 
 // Loop controllers gate a looped layer's input with a message from the
 // previous pass. Controller i reads input row r (shared by all controllers
@@ -61,34 +65,34 @@ inline bool controller_dense(const constant int* shape, const constant int64_t* 
 }
 `
 
-// LoopControllerDown returns compressed [count, rows, rank] in FP32 for count
+// loopControllerDown returns compressed [count, rows, rank] in FP32 for count
 // controllers with BF16 weights [count, rank, 2*width]. The unweighted RMS
 // scales apply to the FP32 dot products of the input and message halves, and
 // each result rounds through BF16 like the projection it replaces.
 // It returns nil when the Metal kernel cannot run.
-func LoopControllerDown(input *Array, inputs int, message *Array, first, count int, weight *Array, epsilon float32) *Array {
+func loopControllerDown(input *mlx.Array, inputs int, message *mlx.Array, first, count int, weight *mlx.Array, epsilon float32) *mlx.Array {
 	rows, width, ok := controllerShapes(input, inputs, message, first, count)
-	columns := loopControllerDownConfig(kernelArchitecture())
-	if !ok || columns == 0 || weight == nil || weight.NumDims() != 3 || weight.DType() != DTypeBFloat16 ||
+	columns := loopControllerDownConfig(mlx.KernelArchitecture())
+	if !ok || columns == 0 || weight == nil || weight.NumDims() != 3 || weight.DType() != mlx.DTypeBFloat16 ||
 		weight.Dim(0) != count || weight.Dim(2) != 2*width || weight.Dim(1)%columns != 0 {
 		return nil
 	}
 	rank, tile := weight.Dim(1), min(rows, controllerRows)
-	out, launched := loopControllerDown.applyMetal(gpuLaunch{
-		inputs: []*Array{input, message, weight},
-		ints: []gpuIntArg{
-			{"Rows", tile},
-			{"Total", rows},
-			{"Width", width},
-			{"Rank", rank},
-			{"Inputs", inputs},
-			{"MessageFirst", first},
-			{"Columns", columns},
-			{"EpsBits", int(math.Float32bits(epsilon))},
+	out, launched := loopControllerDownKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{input, message, weight},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Rows", Value: tile},
+			{Name: "Total", Value: rows},
+			{Name: "Width", Value: width},
+			{Name: "Rank", Value: rank},
+			{Name: "Inputs", Value: inputs},
+			{Name: "MessageFirst", Value: first},
+			{Name: "Columns", Value: columns},
+			{Name: "EpsBits", Value: int(math.Float32bits(epsilon))},
 		},
-		outputs:     []gpuOutputSpec{{"loop_controller_down", []int32{int32(count), int32(rows), int32(rank)}, DTypeFloat32}},
-		grid:        [3]int{rank / columns * 256, count, (rows + tile - 1) / tile},
-		threadGroup: [3]int{256, 1, 1},
+		Outputs:     []mlx.KernelOutput{{Name: "loop_controller_down", Shape: []int32{int32(count), int32(rows), int32(rank)}, DType: mlx.DTypeFloat32}},
+		Grid:        [3]int{rank / columns * 256, count, (rows + tile - 1) / tile},
+		ThreadGroup: [3]int{256, 1, 1},
 	})
 	if !launched {
 		return nil
@@ -97,10 +101,10 @@ func LoopControllerDown(input *Array, inputs int, message *Array, first, count i
 }
 
 // loopControllerDownConfig returns the compressed values each threadgroup of
-// LoopControllerDown computes, or 0 where the separate normalization and down
+// loopControllerDown computes, or 0 where the separate normalization and down
 // products apply.
 func loopControllerDownConfig(architecture string) int {
-	generation, _ := appleGPU(architecture)
+	generation, _ := mlx.AppleGPU(architecture)
 	if generation < 15 {
 		// M2 can reject these register-heavy 256-thread groups when they are
 		// evaluated; no fallback catches that.
@@ -114,30 +118,30 @@ func loopControllerDownConfig(architecture string) int {
 	return 4
 }
 
-// LoopControllerGate returns the gated inputs [count, rows, width] in FP32
+// loopControllerGate returns the gated inputs [count, rows, width] in FP32
 // from compressed [count, rows, rank] and FP32 gates [count, rank, 2*width],
 // gain columns then forget columns. It returns nil when the Metal kernel
 // cannot run.
-func LoopControllerGate(input *Array, inputs int, message *Array, first int, compressed, gates *Array) *Array {
+func loopControllerGate(input *mlx.Array, inputs int, message *mlx.Array, first int, compressed, gates *mlx.Array) *mlx.Array {
 	out, _ := loopControllerGateLaunch(input, inputs, message, first, compressed, gates, nil)
 	return out
 }
 
-// LoopControllerGateNorm is LoopControllerGate followed by the scale of an RMS
+// loopControllerGateNorm is loopControllerGate followed by the scale of an RMS
 // normalization with weights norm [count, width]: it returns out*norm rounded
 // to BF16 and the normalization's partial sums of squares
-// [count, rows, width/128] of the FP32 gated inputs, which GroupedShortMatmul
+// [count, rows, width/128] of the FP32 gated inputs, which groupedShortMatmul
 // completes. It returns nils when the Metal kernel cannot run.
-func LoopControllerGateNorm(input *Array, inputs int, message *Array, first int, compressed, gates, norm *Array) (out, squares *Array) {
+func loopControllerGateNorm(input *mlx.Array, inputs int, message *mlx.Array, first int, compressed, gates, norm *mlx.Array) (out, squares *mlx.Array) {
 	if norm == nil {
 		return nil, nil
 	}
 	return loopControllerGateLaunch(input, inputs, message, first, compressed, gates, norm)
 }
 
-func loopControllerGateLaunch(input *Array, inputs int, message *Array, first int, compressed, gates, norm *Array) (out, squares *Array) {
+func loopControllerGateLaunch(input *mlx.Array, inputs int, message *mlx.Array, first int, compressed, gates, norm *mlx.Array) (out, squares *mlx.Array) {
 	if compressed == nil || gates == nil || compressed.NumDims() != 3 || gates.NumDims() != 3 ||
-		compressed.DType() != DTypeFloat32 || gates.DType() != DTypeFloat32 {
+		compressed.DType() != mlx.DTypeFloat32 || gates.DType() != mlx.DTypeFloat32 {
 		return nil, nil
 	}
 	count, rank := compressed.Dim(0), compressed.Dim(2)
@@ -147,34 +151,34 @@ func loopControllerGateLaunch(input *Array, inputs int, message *Array, first in
 		uint64(count)*uint64(rows)*uint64(width) > math.MaxInt32 {
 		return nil, nil
 	}
-	scaled, perGroup, squaresShape, dtype := 0, min(rows, controllerRows), []int32{1}, DTypeFloat32
+	scaled, perGroup, squaresShape, dtype := 0, min(rows, controllerRows), []int32{1}, mlx.DTypeFloat32
 	if norm != nil {
-		if norm.DType() != DTypeFloat32 || norm.Size() != count*width {
+		if norm.DType() != mlx.DTypeFloat32 || norm.Size() != count*width {
 			return nil, nil
 		}
-		scaled, dtype = 1, DTypeBFloat16
+		scaled, dtype = 1, mlx.DTypeBFloat16
 		squaresShape = []int32{int32(count), int32(rows), int32(width / 128)}
 	} else {
 		// The unscaled kernel binds gates in the norm slot but never reads it.
 		norm = gates
 	}
-	result, launched := loopControllerGate.applyMetal(gpuLaunch{
-		inputs: []*Array{input, message, compressed, gates, norm},
-		dtypes: []gpuDTypeArg{{"OutT", dtype}},
-		ints: []gpuIntArg{
-			{"Width", width},
-			{"Rank", rank},
-			{"Inputs", inputs},
-			{"MessageFirst", first},
-			{"RowsPerGroup", perGroup},
-			{"Scaled", scaled},
+	result, launched := loopControllerGateKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{input, message, compressed, gates, norm},
+		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Width", Value: width},
+			{Name: "Rank", Value: rank},
+			{Name: "Inputs", Value: inputs},
+			{Name: "MessageFirst", Value: first},
+			{Name: "RowsPerGroup", Value: perGroup},
+			{Name: "Scaled", Value: scaled},
 		},
-		outputs: []gpuOutputSpec{
-			{"loop_controller_gate", []int32{int32(count), int32(rows), int32(width)}, dtype},
-			{"loop_controller_squares", squaresShape, DTypeFloat32},
+		Outputs: []mlx.KernelOutput{
+			{Name: "loop_controller_gate", Shape: []int32{int32(count), int32(rows), int32(width)}, DType: dtype},
+			{Name: "loop_controller_squares", Shape: squaresShape, DType: mlx.DTypeFloat32},
 		},
-		grid:        [3]int{width, count, (rows + perGroup - 1) / perGroup},
-		threadGroup: [3]int{128, 1, 1},
+		Grid:        [3]int{width, count, (rows + perGroup - 1) / perGroup},
+		ThreadGroup: [3]int{128, 1, 1},
 	})
 	if !launched {
 		return nil, nil
@@ -186,9 +190,9 @@ func loopControllerGateLaunch(input *Array, inputs int, message *Array, first in
 }
 
 // controllerShapes validates the shared input and message layout.
-func controllerShapes(input *Array, inputs int, message *Array, first, count int) (rows, width int, ok bool) {
-	if !MetalIsAvailable() || input == nil || message == nil || input.DType() != DTypeFloat32 ||
-		message.DType() != DTypeFloat32 || message.NumDims() < 2 || count < 1 || (inputs != 1 && inputs != count) {
+func controllerShapes(input *mlx.Array, inputs int, message *mlx.Array, first, count int) (rows, width int, ok bool) {
+	if !mlx.MetalIsAvailable() || input == nil || message == nil || input.DType() != mlx.DTypeFloat32 ||
+		message.DType() != mlx.DTypeFloat32 || message.NumDims() < 2 || count < 1 || (inputs != 1 && inputs != count) {
 		return 0, 0, false
 	}
 	width, messages := message.Dim(-1), message.Dim(-2)
@@ -207,12 +211,12 @@ func controllerShapes(input *Array, inputs int, message *Array, first, count int
 // SIMD groups below Half read the input half of the weight rows, the others
 // the message half, each taking every Half-th block of 256 columns; their
 // sums and the halves' sums of squares combine in group order.
-var loopControllerDown = &gpuKernel{
-	name:    "loop_controller_down",
-	inputs:  []string{"input", "message", "weight"},
-	outputs: []string{"compressed"},
-	strided: true,
-	metal: gpuSource{header: load8Header + controllerViewHeader, source: `
+var loopControllerDownKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_loop_controller_down",
+	Inputs:  []string{"input", "message", "weight"},
+	Outputs: []string{"compressed"},
+	Strided: true,
+	Metal: mlx.KernelSource{Header: load8Header + controllerViewHeader, Source: `
 constexpr uint Chunks = (Width + 255) / 256;
 constexpr uint Half = 4; // half of the eight SIMD groups in a 256-thread group
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -310,16 +314,16 @@ const float eps = as_type<float>(EpsBits);
 float v = a * metal::precise::rsqrt(sa / float(Width) + eps) + b * metal::precise::rsqrt(sb / float(Width) + eps);
 compressed[(size_t(ctrl) * Total + base + m) * Rank + first + c] = float(bfloat(v));
 `},
-}
+})
 
 // One thread owns a column of one controller for RowsPerGroup rows. The gate
 // products accumulate over the rank in order, as the graph's FP32 product.
-var loopControllerGate = &gpuKernel{
-	name:    "loop_controller_gate",
-	inputs:  []string{"input", "message", "compressed", "gates", "norm"},
-	outputs: []string{"out", "squares"},
-	strided: true,
-	metal: gpuSource{header: controllerViewHeader, source: `
+var loopControllerGateKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_loop_controller_gate",
+	Inputs:  []string{"input", "message", "compressed", "gates", "norm"},
+	Outputs: []string{"out", "squares"},
+	Strided: true,
+	Metal: mlx.KernelSource{Header: controllerViewHeader, Source: `
 const uint rows = compressed_shape[1];
 const uint c = thread_position_in_grid.x, ctrl = threadgroup_position_in_grid.y;
 const uint base = threadgroup_position_in_grid.z * RowsPerGroup;
@@ -410,21 +414,21 @@ if (Scaled) {
     }
 }
 `},
-}
+})
 
-// GroupedShortMatmul multiplies up to three groups of rows by consecutive
+// groupedShortMatmul multiplies up to three groups of rows by consecutive
 // column ranges of one BF16 weight [N, width]: columns below ends[0] read
 // group 0, those below ends[1] group 1 and the rest group 2. Row m of group g
 // starts at element g*groupStride + m*rowStride of x (FP32 or BF16). Each row
-// reduces in ShortMatmul's order. With squares [3, rows, partials] from
-// LoopControllerGateNorm, the sums are scaled by that row's inverse RMS.
+// reduces in shortMatmul's order. With squares [3, rows, partials] from
+// loopControllerGateNorm, the sums are scaled by that row's inverse RMS.
 // The result [rows, N] is BF16. It returns nil when the Metal kernel cannot run.
-func GroupedShortMatmul(x *Array, rows, rowStride, groupStride int, ends [2]int, weight, squares *Array, epsilon float32) *Array {
-	if !MetalIsAvailable() || x == nil || weight == nil || weight.NumDims() != 2 || weight.DType() != DTypeBFloat16 ||
-		(x.DType() != DTypeFloat32 && x.DType() != DTypeBFloat16) || rows < 1 {
+func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]int, weight, squares *mlx.Array, epsilon float32) *mlx.Array {
+	if !mlx.MetalIsAvailable() || x == nil || weight == nil || weight.NumDims() != 2 || weight.DType() != mlx.DTypeBFloat16 ||
+		(x.DType() != mlx.DTypeFloat32 && x.DType() != mlx.DTypeBFloat16) || rows < 1 {
 		return nil
 	}
-	if !groupedShortMatmulRuns(rows, kernelArchitecture()) {
+	if !groupedShortMatmulRuns(rows, mlx.KernelArchitecture()) {
 		return nil
 	}
 	columns, width := weight.Dim(0), weight.Dim(1)
@@ -436,7 +440,7 @@ func GroupedShortMatmul(x *Array, rows, rowStride, groupStride int, ends [2]int,
 	}
 	scaled, partials := 0, 1
 	if squares != nil {
-		if squares.DType() != DTypeFloat32 || squares.NumDims() != 3 || squares.Dim(0) != 3 || squares.Dim(1) != rows ||
+		if squares.DType() != mlx.DTypeFloat32 || squares.NumDims() != 3 || squares.Dim(0) != 3 || squares.Dim(1) != rows ||
 			squares.Dim(2) > 32 || squares.Dim(2)*128 != width {
 			return nil
 		}
@@ -447,23 +451,23 @@ func GroupedShortMatmul(x *Array, rows, rowStride, groupStride int, ends [2]int,
 	}
 	const simdgroups = 8
 	tile := min(rows, controllerRows)
-	out, ok := groupedShortMatmul.applyMetal(gpuLaunch{
-		inputs: []*Array{x, squares, weight},
-		ints: []gpuIntArg{
-			{"Rows", tile},
-			{"Total", rows},
-			{"Width", width},
-			{"RowStride", rowStride},
-			{"GroupStride", groupStride},
-			{"End0", ends[0]},
-			{"End1", ends[1]},
-			{"Scaled", scaled},
-			{"Partials", partials},
-			{"EpsBits", int(math.Float32bits(epsilon))},
+	out, ok := groupedShortMatmulKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{x, squares, weight},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Rows", Value: tile},
+			{Name: "Total", Value: rows},
+			{Name: "Width", Value: width},
+			{Name: "RowStride", Value: rowStride},
+			{Name: "GroupStride", Value: groupStride},
+			{Name: "End0", Value: ends[0]},
+			{Name: "End1", Value: ends[1]},
+			{Name: "Scaled", Value: scaled},
+			{Name: "Partials", Value: partials},
+			{Name: "EpsBits", Value: int(math.Float32bits(epsilon))},
 		},
-		outputs:     []gpuOutputSpec{{"grouped_short_matmul", []int32{int32(rows), int32(columns)}, DTypeBFloat16}},
-		grid:        [3]int{(columns + simdgroups - 1) / simdgroups * 32 * simdgroups, (rows + tile - 1) / tile, 1},
-		threadGroup: [3]int{32 * simdgroups, 1, 1},
+		Outputs:     []mlx.KernelOutput{{Name: "grouped_short_matmul", Shape: []int32{int32(rows), int32(columns)}, DType: mlx.DTypeBFloat16}},
+		Grid:        [3]int{(columns + simdgroups - 1) / simdgroups * 32 * simdgroups, (rows + tile - 1) / tile, 1},
+		ThreadGroup: [3]int{32 * simdgroups, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -474,7 +478,7 @@ func GroupedShortMatmul(x *Array, rows, rowStride, groupStride int, ends [2]int,
 // groupedShortMatmulRuns reports whether one grouped launch replaces the
 // separate products for rows.
 func groupedShortMatmulRuns(rows int, architecture string) bool {
-	generation, _ := appleGPU(architecture)
+	generation, _ := mlx.AppleGPU(architecture)
 	if generation == 16 && rows > controllerRows {
 		// M4 Pro computes 8-row products below its bandwidth; there the
 		// scaled epilogue cost 12% per tile, and two tiles made a two-request
@@ -484,11 +488,11 @@ func groupedShortMatmulRuns(rows int, architecture string) bool {
 	return true
 }
 
-var groupedShortMatmul = &gpuKernel{
-	name:    "grouped_short_matmul",
-	inputs:  []string{"x", "squares", "weight"},
-	outputs: []string{"y"},
-	metal: gpuSource{header: load8Header, source: `
+var groupedShortMatmulKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_grouped_short_matmul",
+	Inputs:  []string{"x", "squares", "weight"},
+	Outputs: []string{"y"},
+	Metal: mlx.KernelSource{Header: load8Header, Source: `
 const uint columns = weight_shape[0];
 const uint lane = thread_index_in_simdgroup;
 const uint col = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup;
@@ -518,4 +522,4 @@ for (uint m = 0; m < Rows && base + m < Total; ++m) {
     if (lane == 0) y[(base + m) * columns + col] = bfloat(sum);
 }
 `},
-}
+})

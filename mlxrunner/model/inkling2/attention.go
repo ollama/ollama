@@ -51,7 +51,7 @@ func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.B
 	if tau != nil {
 		tokenTau = tau.Reshape(rows, tokens)
 	}
-	q, fusedK, fusedV, table, sink := mlx.RelativeAttentionInputs(qp, k, v, a.QueryScale, a.RelativeScale, a.PositionProjection,
+	q, fusedK, fusedV, table, sink := relativeAttentionInputs(qp, k, v, a.QueryScale, a.RelativeScale, a.PositionProjection,
 		tokenTau, a.heads, a.kvHeads, a.qkClip, a.relativeClip, a.rmsEpsilon)
 	if q != nil {
 		k, v = fusedK, fusedV
@@ -116,7 +116,7 @@ func gatedShortAttention(b *batch.Batch, q, table, sink, gate *mlx.Array, histor
 		if len(b.SeqQueryLens) != 1 || b.SeqQueryLens[0] != int32(q.Dim(2)) {
 			return nil
 		}
-		return mlx.RelativePositionAttentionGated(
+		return relativePositionAttentionGated(
 			[]*mlx.Array{q.AsType(mlx.DTypeFloat32)}, []*mlx.Array{history.K()}, []*mlx.Array{history.V()},
 			[]*mlx.Array{table}, []*mlx.Array{sink}, gate, window, scale)
 	}
@@ -135,7 +135,7 @@ func gatedShortAttention(b *batch.Batch, q, table, sink, gate *mlx.Array, histor
 		}
 		qs[i], ks[i], vs[i], tables[i], sinks[i] = row(q).AsType(mlx.DTypeFloat32), h.K(), h.V(), row(table), row(sink)
 	}
-	return mlx.RelativePositionAttentionGated(qs, ks, vs, tables, sinks, gate, window, scale)
+	return relativePositionAttentionGated(qs, ks, vs, tables, sinks, gate, window, scale)
 }
 
 // project applies the three row groups to their inputs. Inputs shared by all
@@ -257,11 +257,11 @@ func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.K
 				span = keys
 			}
 			firstKey := int(b.SeqOffsets[0]) + queries - keys
-			if out := mlx.RelativePositionAttentionBF16Probabilities(q, history.K(), history.V(), table, sink, firstKey, span, scale); out != nil {
+			if out := relativePositionAttentionBF16Probabilities(q, history.K(), history.V(), table, sink, firstKey, span, scale); out != nil {
 				return out
 			}
 		}
-		if out := mlx.RelativePositionAttention(q, history.K(), history.V(), table, sink, window, scale); out != nil {
+		if out := relativePositionAttention(q, history.K(), history.V(), table, sink, window, scale); out != nil {
 			return out
 		}
 	}
@@ -293,7 +293,7 @@ func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.K
 		rows := func(x *mlx.Array) *mlx.Array {
 			return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
 		}
-		if out := mlx.RelativePositionAttention(selectQuery(q), rows(stored.K()), rows(stored.V()), selectQuery(table), selectQuery(sink), window, scale); out != nil {
+		if out := relativePositionAttention(selectQuery(q), rows(stored.K()), rows(stored.V()), selectQuery(table), selectQuery(sink), window, scale); out != nil {
 			output[i] = out
 			continue
 		}
@@ -304,7 +304,7 @@ func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.K
 }
 
 func relativeWindowSDPA(b *batch.Batch, q, table, sink *mlx.Array, keys, window int, scale float32, kv nn.SDPAOption) *mlx.Array {
-	shifted := mlx.RelativePositionDecodeBias(table, sink, keys)
+	shifted := relativePositionDecodeBias(table, sink, keys)
 	if shifted == nil {
 		shifted = relativeBiasGraph(table, sink, keys)
 	}

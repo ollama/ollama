@@ -1,35 +1,37 @@
-package mlx
+package inkling2
 
 import (
 	"math"
 	"slices"
+
+	"github.com/ollama/ollama/mlx"
 )
 
-// ShortConvolution applies a causal depthwise convolution with a residual to
+// shortConvolution applies a causal depthwise convolution with a residual to
 // x [rows, tokens, channels]. state [rows, taps-1, channels] holds the inputs
 // before x. weight [taps, channels] lists taps oldest first, or by lag for a
 // dynamic convolution, which adds per-token taps [rows, tokens, heads*taps].
 // Each output is the FP32 sum of the tap products and the input, times scale,
 // in x's dtype. next holds the final taps-1 inputs.
 // It returns nils when the Metal kernel cannot run.
-func ShortConvolution(state, x, weight, dynamic *Array, heads int, scale float32) (y, next *Array) {
+func shortConvolution(state, x, weight, dynamic *mlx.Array, heads int, scale float32) (y, next *mlx.Array) {
 	return shortConvolutionLaunch(state, x, weight, dynamic, nil, heads, scale, 0)
 }
 
-// ShortConvolutionAdd is ShortConvolution with fixed taps whose output, rounded
+// shortConvolutionAdd is shortConvolution with fixed taps whose output, rounded
 // to x's dtype, is added in FP32 to residual [rows, tokens, channels]. The sum
 // rounds to dtype.
-func ShortConvolutionAdd(state, x, weight, residual *Array, scale float32, dtype DType) (sum, next *Array) {
+func shortConvolutionAdd(state, x, weight, residual *mlx.Array, scale float32, dtype mlx.DType) (sum, next *mlx.Array) {
 	if residual == nil || x == nil || !slices.Equal(residual.Dims(), x.Dims()) ||
-		(residual.DType() != DTypeBFloat16 && residual.DType() != DTypeFloat32) ||
-		(dtype != DTypeBFloat16 && dtype != DTypeFloat32) {
+		(residual.DType() != mlx.DTypeBFloat16 && residual.DType() != mlx.DTypeFloat32) ||
+		(dtype != mlx.DTypeBFloat16 && dtype != mlx.DTypeFloat32) {
 		return nil, nil
 	}
 	return shortConvolutionLaunch(state, x, weight, nil, residual, 1, scale, dtype)
 }
 
-func shortConvolutionLaunch(state, x, weight, dynamic, residual *Array, heads int, scale float32, dtype DType) (y, next *Array) {
-	if !MetalIsAvailable() || state == nil || x == nil || weight == nil || x.NumDims() != 3 ||
+func shortConvolutionLaunch(state, x, weight, dynamic, residual *mlx.Array, heads int, scale float32, dtype mlx.DType) (y, next *mlx.Array) {
+	if !mlx.MetalIsAvailable() || state == nil || x == nil || weight == nil || x.NumDims() != 3 ||
 		state.NumDims() != 3 || weight.NumDims() != 2 || state.DType() != x.DType() {
 		return nil, nil
 	}
@@ -59,23 +61,23 @@ func shortConvolutionLaunch(state, x, weight, dynamic, residual *Array, heads in
 		// Without a residual, x fills its slot and is not read there.
 		residual = x
 	}
-	result, ok := shortConvolutionConfig(rows, tokens).applyMetal(gpuLaunch{
-		inputs: []*Array{state, x, weight, dynamic, residual},
-		dtypes: []gpuDTypeArg{{"T", x.DType()}, {"OutT", out}},
-		ints: []gpuIntArg{
-			{"Channels", channels},
-			{"Taps", taps},
-			{"Heads", heads},
-			{"Dynamic", isDynamic},
-			{"ScaleBits", int(math.Float32bits(scale))},
-			{"HasResidual", hasResidual},
+	result, ok := shortConvolutionConfig(rows, tokens).ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{state, x, weight, dynamic, residual},
+		DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: x.DType()}, {Name: "OutT", DType: out}},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Channels", Value: channels},
+			{Name: "Taps", Value: taps},
+			{Name: "Heads", Value: heads},
+			{Name: "Dynamic", Value: isDynamic},
+			{Name: "ScaleBits", Value: int(math.Float32bits(scale))},
+			{Name: "HasResidual", Value: hasResidual},
 		},
-		outputs: []gpuOutputSpec{
-			{"short_conv", []int32{int32(rows), int32(tokens), int32(channels)}, out},
-			{"short_conv_state", []int32{int32(rows), int32(tail), int32(channels)}, x.DType()},
+		Outputs: []mlx.KernelOutput{
+			{Name: "short_conv", Shape: []int32{int32(rows), int32(tokens), int32(channels)}, DType: out},
+			{Name: "short_conv_state", Shape: []int32{int32(rows), int32(tail), int32(channels)}, DType: x.DType()},
 		},
-		grid:        [3]int{channels, max(tokens, tail), rows},
-		threadGroup: [3]int{min(channels, 256), 1, 1},
+		Grid:        [3]int{channels, max(tokens, tail), rows},
+		ThreadGroup: [3]int{min(channels, 256), 1, 1},
 	})
 	if !ok {
 		return nil, nil
@@ -84,12 +86,12 @@ func shortConvolutionLaunch(state, x, weight, dynamic, residual *Array, heads in
 }
 
 var (
-	shortConvolution        = newShortConvolution(false)
+	shortConvolutionKernel  = newShortConvolution(false)
 	shortConvolutionStrided = newShortConvolution(true)
 )
 
 // shortConvolutionConfig returns the kernel variant for rows*tokens positions.
-func shortConvolutionConfig(rows, tokens int) *gpuKernel {
+func shortConvolutionConfig(rows, tokens int) *mlx.Kernel {
 	if positions := rows * tokens; positions > 1 && positions <= 16 {
 		// Decode positions may be column views of a wider product.
 		return shortConvolutionStrided
@@ -97,12 +99,12 @@ func shortConvolutionConfig(rows, tokens int) *gpuKernel {
 	// One position of a view is contiguous, and the strided bindings measured
 	// slower at n1. Prefill reads copies: strided indexing cost 0.8% of 8K
 	// prefill on M5 Max.
-	return shortConvolution
+	return shortConvolutionKernel
 }
 
 // newShortConvolution returns the kernel for row-contiguous inputs, or one
 // that reads every input in place through its strides.
-func newShortConvolution(strided bool) *gpuKernel {
+func newShortConvolution(strided bool) *mlx.Kernel {
 	// Index macros rather than lambdas: Metal before version 4 (macOS 14 and
 	// 15) rejects lambdas.
 	index := `
@@ -112,7 +114,7 @@ func newShortConvolution(strided bool) *gpuKernel {
 #define DYNAMIC_AT(i, j, k) ((int64_t(i) * tokens + int64_t(j)) * (Heads * Taps) + int64_t(k))
 #define RESIDUAL_AT(i, j, k) X_AT(i, j, k)
 `
-	name := "short_convolution"
+	name := "inkling2_short_convolution"
 	if strided {
 		name += "_strided"
 		index = `
@@ -123,12 +125,12 @@ func newShortConvolution(strided bool) *gpuKernel {
 #define RESIDUAL_AT(i, j, k) (int64_t(i) * residual_strides[0] + int64_t(j) * residual_strides[1] + int64_t(k) * residual_strides[2])
 `
 	}
-	return &gpuKernel{
-		name:    name,
-		inputs:  []string{"state", "x", "weight", "dynamic", "residual"},
-		outputs: []string{"y", "next"},
-		strided: strided,
-		metal: gpuSource{source: `
+	return mlx.NewKernel(mlx.KernelSpec{
+		Name:    name,
+		Inputs:  []string{"state", "x", "weight", "dynamic", "residual"},
+		Outputs: []string{"y", "next"},
+		Strided: strided,
+		Metal: mlx.KernelSource{Source: `
 #pragma clang fp contract(off)
 constexpr int Tail = Taps - 1;
 const int c = thread_position_in_grid.x, t = thread_position_in_grid.y, r = thread_position_in_grid.z;
@@ -157,5 +159,5 @@ T rounded = T(sum * as_type<float>(ScaleBits));
 const size_t out = (size_t(r) * tokens + t) * Channels + c;
 y[out] = HasResidual ? OutT(float(residual[RESIDUAL_AT(r, t, c)]) + float(rounded)) : OutT(rounded);
 `},
-	}
+	})
 }

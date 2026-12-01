@@ -1,16 +1,17 @@
-package mlx
+package inkling2
 
 import (
 	"math"
 	"slices"
 	"testing"
 
-	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
+	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlx/mlxtest"
 )
 
 func TestRelativePositionAttentionBF16Probabilities(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		if !hasMetalTensorOps() {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.HasMetalTensorOps() {
 			t.Skip("requires Metal tensor ops")
 		}
 		const queries, keys, width, window = 17, 273, 128, 176
@@ -36,17 +37,17 @@ func TestRelativePositionAttentionBF16Probabilities(t *testing.T) {
 			vData[key*width+channel] = 64
 		}
 		relative := []float32{0.25, 0, 0, -0.5, 0, 0, 0, 0, 0.75}
-		q := FromValues(qData, 1, 1, queries, width)
-		k := FromValues(kData, 1, 1, keys, width).AsType(DTypeBFloat16)
-		v := FromValues(vData, 1, 1, keys, width).AsType(DTypeBFloat16)
-		table := BroadcastTo(FromValues(relative, 1, 1, 1, len(relative)).AsType(DTypeBFloat16), 1, 1, queries, int32(len(relative)))
-		sink := FromValues(sinkData, 1, 1, queries, 1).AsType(DTypeBFloat16)
+		q := mlx.FromValues(qData, 1, 1, queries, width)
+		k := mlx.FromValues(kData, 1, 1, keys, width).AsType(mlx.DTypeBFloat16)
+		v := mlx.FromValues(vData, 1, 1, keys, width).AsType(mlx.DTypeBFloat16)
+		table := mlx.BroadcastTo(mlx.FromValues(relative, 1, 1, 1, len(relative)).AsType(mlx.DTypeBFloat16), 1, 1, queries, int32(len(relative)))
+		sink := mlx.FromValues(sinkData, 1, 1, queries, 1).AsType(mlx.DTypeBFloat16)
 		for _, firstKey := range []int{0, 61} {
-			out := RelativePositionAttentionBF16Probabilities(q, k, v, table, sink, firstKey, window, scale)
-			if out == nil || out.DType() != DTypeFloat32 {
+			out := relativePositionAttentionBF16Probabilities(q, k, v, table, sink, firstKey, window, scale)
+			if out == nil || out.DType() != mlx.DTypeFloat32 {
 				t.Fatal("expected the FP32 attention result")
 			}
-			actual := Contiguous(out, false).Floats()
+			actual := mlx.Contiguous(out, false).Floats()
 			for row := range queries {
 				end := keys - queries + row + 1
 				start := max(0, end-window)
@@ -85,24 +86,24 @@ func TestRelativePositionAttentionBF16Probabilities(t *testing.T) {
 }
 
 func TestRelativePositionAttentionBF16ProbabilitySink(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		if !hasMetalTensorOps() {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.HasMetalTensorOps() {
 			t.Skip("requires Metal tensor ops")
 		}
 		const queries, keys, width = 16, 1024, 128
-		q := Zeros(DTypeFloat32, 1, 1, queries, width)
-		k := Zeros(DTypeBFloat16, 1, 1, keys, width)
-		v := BroadcastTo(FromValue(float32(1)).AsType(DTypeBFloat16), 1, 1, keys, width)
-		table := Zeros(DTypeBFloat16, 1, 1, queries, 1)
-		sink := BroadcastTo(FromValue(float32(92)).AsType(DTypeBFloat16), 1, 1, queries, 1)
-		out := RelativePositionAttentionBF16Probabilities(q, k, v, table, sink, 0, keys, 0.125)
+		q := mlx.Zeros(mlx.DTypeFloat32, 1, 1, queries, width)
+		k := mlx.Zeros(mlx.DTypeBFloat16, 1, 1, keys, width)
+		v := mlx.BroadcastTo(mlx.FromValue(float32(1)).AsType(mlx.DTypeBFloat16), 1, 1, keys, width)
+		table := mlx.Zeros(mlx.DTypeBFloat16, 1, 1, queries, 1)
+		sink := mlx.BroadcastTo(mlx.FromValue(float32(92)).AsType(mlx.DTypeBFloat16), 1, 1, queries, 1)
+		out := relativePositionAttentionBF16Probabilities(q, k, v, table, sink, 0, keys, 0.125)
 		if out == nil {
 			t.Fatal("expected the BF16 probability kernel")
 		}
 		// Every visible value is one. exp(92) overflows FP32, even though
 		// the sink-gated mean for 1024 visible keys is a normal FP32 value.
 		want := 1 / (1 + math.Exp(92-math.Log(keys)))
-		raw := Contiguous(out, false).Floats()
+		raw := mlx.Contiguous(out, false).Floats()
 		if got := float64(raw[len(raw)-1]); math.IsNaN(got) || math.Abs(got/want-1) > 2e-5 {
 			t.Fatalf("last query with large sink: got %.9g, want %.9g", got, want)
 		}

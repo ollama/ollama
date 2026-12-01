@@ -1,8 +1,12 @@
-package mlx
+package inkling2
 
-import "math"
+import (
+	"math"
 
-// RelativeAttentionInputs prepares one layer's attention inputs from its
+	"github.com/ollama/ollama/mlx"
+)
+
+// relativeAttentionInputs prepares one layer's attention inputs from its
 // projections. source [rows, tokens, stride] holds the query (heads*128),
 // relative (heads*relDim), gate and sink (heads) columns in that order; k and
 // v are [rows, tokens, kvHeads*128].
@@ -16,12 +20,11 @@ import "math"
 // It returns q [rows, heads, tokens, 128] in FP32, k and v
 // [rows, kvHeads, tokens, 128], table [rows, heads, tokens, distances] and
 // sink [rows, heads, tokens, 1], or nils when the Metal kernel cannot run.
-func RelativeAttentionInputs(source, k, v, queryScale, relativeScale, projection, temperature *Array,
-	heads, kvHeads int, queryClip, relativeClip, epsilon float32,
-) (q, keys, values, table, sink *Array) {
+func relativeAttentionInputs(source, k, v, queryScale, relativeScale, projection, temperature *mlx.Array, heads, kvHeads int, queryClip, relativeClip, epsilon float32,
+) (q, keys, values, table, sink *mlx.Array) {
 	const width = 128
-	if !MetalIsAvailable() || source == nil || k == nil || v == nil || source.NumDims() != 3 ||
-		source.DType() != DTypeBFloat16 || k.DType() != source.DType() || v.DType() != source.DType() {
+	if !mlx.MetalIsAvailable() || source == nil || k == nil || v == nil || source.NumDims() != 3 ||
+		source.DType() != mlx.DTypeBFloat16 || k.DType() != source.DType() || v.DType() != source.DType() {
 		return nil, nil, nil, nil, nil
 	}
 	rows, tokens, stride := source.Dim(0), source.Dim(1), source.Dim(2)
@@ -34,7 +37,7 @@ func RelativeAttentionInputs(source, k, v, queryScale, relativeScale, projection
 	}
 	hasTemperature := 0
 	if temperature != nil {
-		if temperature.Size() != rows*tokens || temperature.DType() != DTypeFloat32 {
+		if temperature.Size() != rows*tokens || temperature.DType() != mlx.DTypeFloat32 {
 			return nil, nil, nil, nil, nil
 		}
 		hasTemperature = 1
@@ -42,28 +45,28 @@ func RelativeAttentionInputs(source, k, v, queryScale, relativeScale, projection
 		temperature = queryScale
 	}
 	shape := func(h, w int) []int32 { return []int32{int32(rows), int32(h), int32(tokens), int32(w)} }
-	out, ok := relativeAttentionPrologue.applyMetal(gpuLaunch{
-		inputs: []*Array{source, k, v, queryScale, relativeScale, projection, temperature},
-		ints: []gpuIntArg{
-			{"Stride", stride},
-			{"Heads", heads},
-			{"KVHeads", kvHeads},
-			{"RelDim", relDim},
-			{"Distances", distances},
-			{"HasTemperature", hasTemperature},
-			{"QueryClipBits", int(math.Float32bits(queryClip))},
-			{"RelativeClipBits", int(math.Float32bits(relativeClip))},
-			{"EpsBits", int(math.Float32bits(epsilon))},
+	out, ok := relativeAttentionPrologue.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{source, k, v, queryScale, relativeScale, projection, temperature},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Stride", Value: stride},
+			{Name: "Heads", Value: heads},
+			{Name: "KVHeads", Value: kvHeads},
+			{Name: "RelDim", Value: relDim},
+			{Name: "Distances", Value: distances},
+			{Name: "HasTemperature", Value: hasTemperature},
+			{Name: "QueryClipBits", Value: int(math.Float32bits(queryClip))},
+			{Name: "RelativeClipBits", Value: int(math.Float32bits(relativeClip))},
+			{Name: "EpsBits", Value: int(math.Float32bits(epsilon))},
 		},
-		outputs: []gpuOutputSpec{
-			{"relative_q", shape(heads, width), DTypeFloat32},
-			{"relative_k", shape(kvHeads, width), source.DType()},
-			{"relative_v", shape(kvHeads, width), source.DType()},
-			{"relative_table", shape(heads, distances), source.DType()},
-			{"relative_sink", shape(heads, 1), source.DType()},
+		Outputs: []mlx.KernelOutput{
+			{Name: "relative_q", Shape: shape(heads, width), DType: mlx.DTypeFloat32},
+			{Name: "relative_k", Shape: shape(kvHeads, width), DType: source.DType()},
+			{Name: "relative_v", Shape: shape(kvHeads, width), DType: source.DType()},
+			{Name: "relative_table", Shape: shape(heads, distances), DType: source.DType()},
+			{Name: "relative_sink", Shape: shape(heads, 1), DType: source.DType()},
 		},
-		grid:        [3]int{width, heads, rows * tokens},
-		threadGroup: [3]int{width, 1, 1},
+		Grid:        [3]int{width, heads, rows * tokens},
+		ThreadGroup: [3]int{width, 1, 1},
 	})
 	if !ok {
 		return nil, nil, nil, nil, nil
@@ -94,11 +97,11 @@ inline float clip_norm(float x, float sum, float threshold) {
 }
 `
 
-var relativeAttentionPrologue = &gpuKernel{
-	name:    "relative_attention_prologue",
-	inputs:  []string{"source", "k", "v", "query_scale", "relative_scale", "projection", "temperature"},
-	outputs: []string{"q_out", "k_out", "v_out", "table", "sink"},
-	metal: gpuSource{header: relativePrologueHeader, source: `
+var relativeAttentionPrologue = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_prologue",
+	Inputs:  []string{"source", "k", "v", "query_scale", "relative_scale", "projection", "temperature"},
+	Outputs: []string{"q_out", "k_out", "v_out", "table", "sink"},
+	Metal: mlx.KernelSource{Header: relativePrologueHeader, Source: `
 constexpr uint Width = 128, Groups = Width / 32;
 const uint i = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, group = simdgroup_index_in_threadgroup;
 const uint h = threadgroup_position_in_grid.y, rt = threadgroup_position_in_grid.z;
@@ -136,4 +139,4 @@ float vx = float(v[kv]);
 float inv = metal::precise::rsqrt(threadgroup_total<Groups>(vx * vx, partial, lane, group) / float(Width) + as_type<float>(EpsBits));
 v_out[out] = bfloat(vx * inv);
 `},
-}
+})

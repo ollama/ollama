@@ -237,7 +237,7 @@ func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 		if total > shortTargetRows {
 			tile = flat.Slice(mlx.Slice(begin, min(total, begin+shortTargetRows)), mlx.Slice())
 		}
-		logits := mlx.ShortMatmulSoftcap(tile, m.ShortOutput.Weight, m.config.LogitCap)
+		logits := shortMatmulSoftcap(tile, m.ShortOutput.Weight, m.config.LogitCap)
 		if logits == nil {
 			return nil
 		}
@@ -264,7 +264,7 @@ func (m *targetModel) Unembed(hidden *mlx.Array) *mlx.Array {
 }
 
 func modelRMS(x, weight *mlx.Array, epsilon float32) *mlx.Array {
-	if y := mlx.RMSNormRoundBF16(x, weight, epsilon); y != nil {
+	if y := rmsNormRoundBF16(x, weight, epsilon); y != nil {
 		return y
 	}
 	return mlx.RMSNormFn(x.AsType(mlx.DTypeFloat32), weight.AsType(mlx.DTypeFloat32), epsilon).AsType(mlx.DTypeBFloat16)
@@ -355,26 +355,26 @@ func (l decoderLayer) stackedProjection(state residualStream, messages *mlx.Arra
 	var all *mlx.Array
 	if messages == nil {
 		sources := append(state.blocks[:len(state.blocks):len(state.blocks)], state.partial)
-		normalized := mlx.BlockResidualMixNorm(sources, query, l.AttentionNorms, residualEpsilon, cfg.NormEps)
+		normalized := blockResidualMixNorm(sources, query, l.AttentionNorms, residualEpsilon, cfg.NormEps)
 		if normalized == nil {
 			return nil
 		}
-		all = mlx.GroupedShortMatmul(normalized, rows, 3*width, width, ends, a.Projection.Weight, nil, 0)
+		all = groupedShortMatmul(normalized, rows, 3*width, width, ends, a.Projection.Weight, nil, 0)
 	} else {
 		inputs := 1
 		if query.NumDims() == 2 {
 			inputs = 3
 		}
 		mixed := state.mix(query, cfg.NormalizeResidualValues)
-		compressed := mlx.LoopControllerDown(mixed, inputs, messages, 0, 3, l.Controllers.AttentionDown, residualEpsilon)
+		compressed := loopControllerDown(mixed, inputs, messages, 0, 3, l.Controllers.AttentionDown, residualEpsilon)
 		if compressed == nil {
 			return nil
 		}
-		scaled, squares := mlx.LoopControllerGateNorm(mixed, inputs, messages, 0, compressed, l.Controllers.AttentionGates, l.AttentionNorms)
+		scaled, squares := loopControllerGateNorm(mixed, inputs, messages, 0, compressed, l.Controllers.AttentionGates, l.AttentionNorms)
 		if scaled == nil {
 			return nil
 		}
-		all = mlx.GroupedShortMatmul(scaled, rows, width, rows*width, ends, a.Projection.Weight, squares, cfg.NormEps)
+		all = groupedShortMatmul(scaled, rows, width, rows*width, ends, a.Projection.Weight, squares, cfg.NormEps)
 	}
 	if all == nil {
 		return nil

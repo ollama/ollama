@@ -62,7 +62,7 @@ func relativeAttentionQualified() bool {
 		k := mlx.Zeros(bf16, 1, gateTestKVHeads, 1100, gateTestWidth)
 		table := mlx.Zeros(bf16, 1, gateTestHeads, 1, 1024)
 		sink := mlx.Zeros(bf16, 1, gateTestHeads, 1, 1)
-		launched = mlx.RelativePositionAttention(q, k, k, table, sink, 0, 0.125) != nil
+		launched = relativePositionAttention(q, k, k, table, sink, 0, 0.125) != nil
 	})
 	return launched
 }

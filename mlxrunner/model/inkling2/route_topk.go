@@ -1,15 +1,19 @@
-package mlx
+package inkling2
 
-import "math"
+import (
+	"math"
 
-// RouteSigmoidTopK selects experts for each row of FP32 logits [rows, experts].
+	"github.com/ollama/ollama/mlx"
+)
+
+// routeSigmoidTopK selects experts for each row of FP32 logits [rows, experts].
 // Experts rank by sigmoid(logit) plus an optional FP32 bias [experts], highest
 // first with ties to the lower index. Each chosen expert's weight is its
 // sigmoid divided by the sum over the chosen experts, times scale. It returns
 // uint32 indices and FP32 weights, both [rows, topK], or nils when the Metal
 // kernel cannot run.
-func RouteSigmoidTopK(logits, bias *Array, topK int, scale float32) (indices, weights *Array) {
-	if !MetalIsAvailable() || logits == nil || logits.NumDims() != 2 || logits.DType() != DTypeFloat32 {
+func routeSigmoidTopK(logits, bias *mlx.Array, topK int, scale float32) (indices, weights *mlx.Array) {
+	if !mlx.MetalIsAvailable() || logits == nil || logits.NumDims() != 2 || logits.DType() != mlx.DTypeFloat32 {
 		return nil, nil
 	}
 	rows, experts := logits.Dim(0), logits.Dim(1)
@@ -19,27 +23,27 @@ func RouteSigmoidTopK(logits, bias *Array, topK int, scale float32) (indices, we
 	}
 	hasBias := 0
 	if bias != nil {
-		if bias.DType() != DTypeFloat32 || bias.Size() != experts {
+		if bias.DType() != mlx.DTypeFloat32 || bias.Size() != experts {
 			return nil, nil
 		}
 		hasBias = 1
 	} else {
 		bias = logits
 	}
-	out, ok := routeSigmoidTopK.applyMetal(gpuLaunch{
-		inputs: []*Array{logits, bias},
-		ints: []gpuIntArg{
-			{"Experts", experts},
-			{"TopK", topK},
-			{"HasBias", hasBias},
-			{"ScaleBits", int(math.Float32bits(scale))},
+	out, ok := routeSigmoidTopKKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{logits, bias},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Experts", Value: experts},
+			{Name: "TopK", Value: topK},
+			{Name: "HasBias", Value: hasBias},
+			{Name: "ScaleBits", Value: int(math.Float32bits(scale))},
 		},
-		outputs: []gpuOutputSpec{
-			{"route_indices", []int32{int32(rows), int32(topK)}, DTypeUint32},
-			{"route_weights", []int32{int32(rows), int32(topK)}, DTypeFloat32},
+		Outputs: []mlx.KernelOutput{
+			{Name: "route_indices", Shape: []int32{int32(rows), int32(topK)}, DType: mlx.DTypeUint32},
+			{Name: "route_weights", Shape: []int32{int32(rows), int32(topK)}, DType: mlx.DTypeFloat32},
 		},
-		grid:        [3]int{experts, rows, 1},
-		threadGroup: [3]int{experts, 1, 1},
+		Grid:        [3]int{experts, rows, 1},
+		ThreadGroup: [3]int{experts, 1, 1},
 	})
 	if !ok {
 		return nil, nil
@@ -47,11 +51,13 @@ func RouteSigmoidTopK(logits, bias *Array, topK int, scale float32) (indices, we
 	return out[0], out[1]
 }
 
-var routeSigmoidTopK = &gpuKernel{
-	name:    "route_sigmoid_topk",
-	inputs:  []string{"logits", "bias"},
-	outputs: []string{"indices", "weights"},
-	metal: gpuSource{source: `
+// Model-owned kernels carry the model name so JIT'd kernel names cannot
+// collide with kernels from other packages.
+var routeSigmoidTopKKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_route_sigmoid_topk",
+	Inputs:  []string{"logits", "bias"},
+	Outputs: []string{"indices", "weights"},
+	Metal: mlx.KernelSource{Source: `
 uint row = threadgroup_position_in_grid.y, e = thread_index_in_threadgroup;
 float logit = logits[row * Experts + e];
 float gate = 1.0f / (1.0f + metal::precise::exp(-logit));
@@ -97,9 +103,9 @@ if (e < TopK) {
     indices[row * TopK + e] = chosen[e];
     weights[row * TopK + e] = weight * as_type<float>(ScaleBits);
 }
-`, header: `
+`, Header: `
 inline float log_sigmoid(float x) {
     return -(metal::max(-x, 0.0f) + metal::precise::log(1.0f + metal::precise::exp(-metal::fabs(x))));
 }
 `},
-}
+})
