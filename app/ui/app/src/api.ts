@@ -384,7 +384,11 @@ export async function* sendMessage(
     signal,
   });
 
+  let terminalEventReceived = false;
   for await (const event of parseJsonlFromResponse<ChatEventUnion>(response)) {
+    if (event.eventName === "done" || event.eventName === "error") {
+      terminalEventReceived = true;
+    }
     switch (event.eventName) {
       case "download":
         yield new DownloadEvent(event);
@@ -396,6 +400,13 @@ export async function* sendMessage(
         yield new ChatEvent(event);
         break;
     }
+  }
+
+  if (!terminalEventReceived && !signal?.aborted) {
+    yield new ErrorEvent({
+      eventName: "error",
+      error: "The response was interrupted. Please try again.",
+    });
   }
 }
 

@@ -10,7 +10,90 @@ import {
   getClaudeDesktopModelsSettings,
   getCodexDesktopModelsSettings,
   getIntegrationStatuses,
+  sendMessage,
 } from "./api";
+import { Model } from "@/gotypes";
+
+describe("sendMessage", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    {
+      name: "partial text and no terminal event after a completed download",
+      sent: [
+        { eventName: "download", done: true },
+        { eventName: "chat", content: "partial" },
+      ],
+      expected: [
+        { eventName: "download", done: true },
+        { eventName: "chat", content: "partial" },
+        {
+          eventName: "error",
+          error: "The response was interrupted. Please try again.",
+        },
+      ],
+    },
+    {
+      name: "completed download followed by the chat done event",
+      sent: [{ eventName: "download", done: true }, { eventName: "done" }],
+      expected: [{ eventName: "download", done: true }, { eventName: "done" }],
+    },
+    {
+      name: "a backend error",
+      sent: [
+        {
+          eventName: "error",
+          error: "Please sign in",
+          code: "cloud_unauthorized",
+        },
+      ],
+      expected: [
+        {
+          eventName: "error",
+          error: "Please sign in",
+          code: "cloud_unauthorized",
+        },
+      ],
+    },
+  ])("handles $name", async ({ sent, expected }) => {
+    const body = sent.map((event) => JSON.stringify(event)).join("\n");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+
+    const events = [];
+    for await (const event of sendMessage(
+      "chat-id",
+      "hello",
+      new Model({ model: "test" }),
+    )) {
+      events.push(event);
+    }
+    expect(events).toMatchObject(expected);
+  });
+
+  it("does not report an interruption on cancellation", async () => {
+    const body = [
+      { eventName: "chat", content: "partial" },
+      { eventName: "chat", content: "buffered" },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join("\n");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+    const controller = new AbortController();
+
+    const events = [];
+    for await (const event of sendMessage(
+      "chat-id",
+      "hello",
+      new Model({ model: "test" }),
+      undefined,
+      controller.signal,
+    )) {
+      events.push(event.eventName);
+      controller.abort();
+    }
+    expect(events).toEqual(["chat", "chat"]);
+  });
+});
 
 describe("desktop model settings", () => {
   afterEach(() => vi.unstubAllGlobals());
