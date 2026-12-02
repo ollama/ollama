@@ -268,9 +268,9 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 		wantErr string
 		wantOOM bool
 	}{
-		{"error event", `{"error":{"message":"grammar stack is empty"}}`, "grammar stack is empty", false},
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", false},
 		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false},
-		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.\n" + oomStatus, true},
+		{"explicit OOM", `{"error":{"message":"GPU out of memory"}}`, "GPU out of memory", true},
 		{"missing final chunk", "", "stream ended without a final response", false},
 	}
 

@@ -1889,7 +1889,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return s.streamEventError("completion", evt)
+				return llamaServerStreamEventError("completion", evt)
 			}
 
 			// Token repeat detection
@@ -1980,14 +1980,8 @@ func (s *llamaServerRunner) streamIncompleteError(label string, scanner *bufio.S
 	return errors.New("llama-server stream ended without a final response")
 }
 
-func (s *llamaServerRunner) streamEventError(operation string, event []byte) error {
+func llamaServerStreamEventError(operation string, event []byte) error {
 	msg := extractLlamaServerErrorMessage(event)
-	// The runner may report a GPU OOM as a generic compute error in the stream.
-	// Stderr is shared across requests, so only consult it for that event.
-	// https://github.com/ggml-org/llama.cpp/blob/b12910/tools/server/server-context.cpp#L4265-L4276
-	if msg == "Compute error." {
-		msg = s.statusErrorMessage(event)
-	}
 	if msg == "" {
 		msg = string(event)
 	}
@@ -2223,7 +2217,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return s.streamEventError("chat", evt)
+				return llamaServerStreamEventError("chat", evt)
 			}
 			if len(lsResp.Choices) == 0 {
 				continue
