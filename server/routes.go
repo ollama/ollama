@@ -3042,6 +3042,55 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 	streamResponse(c, ch)
 }
 
+// fillMissingToolNames sets ToolName on tool result messages that arrive
+// without one, so templates and cloud models that need the name to pair a
+// result with its call (Gemini rejects a result without one) still get it.
+// Many native API clients send only a tool_call_id, or no identifier at all.
+//
+//   - A result with a ToolCallID takes the name of the most recent earlier
+//     tool call with that ID.
+//   - A result without a ToolCallID takes the name of the call at the same
+//     position in the preceding message's tool calls: the first result after
+//     the calls answers the first call, and so on.
+//
+// An explicit ToolName is never changed, and a result is left alone when no
+// call matches.
+func fillMissingToolNames(msgs []api.Message) {
+	var byID map[string]string
+	var lastCalls []api.ToolCall
+	pos := 0
+	for i := range msgs {
+		msg := &msgs[i]
+		if len(msg.ToolCalls) > 0 {
+			lastCalls, pos = msg.ToolCalls, 0
+			for _, tc := range msg.ToolCalls {
+				if tc.ID == "" || tc.Function.Name == "" {
+					continue
+				}
+				if byID == nil {
+					byID = make(map[string]string)
+				}
+				byID[tc.ID] = tc.Function.Name
+			}
+			continue
+		}
+
+		if msg.Role != "tool" {
+			lastCalls = nil
+			continue
+		}
+
+		if msg.ToolName == "" {
+			if msg.ToolCallID != "" {
+				msg.ToolName = byID[msg.ToolCallID]
+			} else if pos < len(lastCalls) {
+				msg.ToolName = lastCalls[pos].Function.Name
+			}
+		}
+		pos++
+	}
+}
+
 func (s *Server) ChatHandler(c *gin.Context) {
 	checkpointStart := time.Now()
 
@@ -3070,6 +3119,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "top_logprobs must be between 0 and 20"})
 		return
 	}
+
+	fillMissingToolNames(req.Messages)
 
 	modelRef, err := parseAndValidateModelRef(req.Model)
 	if err != nil {
