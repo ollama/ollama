@@ -382,7 +382,7 @@ func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 		}
 		matched := 0
 		if len(keys) > 0 && slot != nil && slot.cache != nil && slot.cache.root != nil {
-			plan := slot.cache.prefillPlan(len(req.Tokens), req.MediaItems)
+			plan := slot.cache.prefillPlan(len(req.Tokens), req.MediaItems, req.BatchBoundaries)
 			_, matched = findBestMatch(slot.cache.root, plan.tag(slot.cache.key(keys)))
 			matched = plan.restoreOffset(matched)
 		}
@@ -427,7 +427,7 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 			peers = append(peers, other.cache)
 		}
 	}
-	req.session = slot.cache.begin(request.Tokens, request.MediaItems, peers...)
+	req.session = slot.cache.beginAt(request.Tokens, request.MediaItems, max(0, len(request.Tokens)-1), request.BatchBoundaries, peers...)
 	req.media = s.r.openMedia(request)
 	req.spec = slot.speculation.open(request, req.media.rowLayout())
 	req.prefill = s.r.newPrefill(req.session, req.spec, req.media)

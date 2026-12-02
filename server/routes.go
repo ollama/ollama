@@ -3328,6 +3328,13 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	// MLX aligned models (Inkling 2) can only restore at a cold-prefill batch
+	// end. Send message-prefix strings; the runner tokenizes them in-process.
+	var prefixes []string
+	if m.IsMLX() && len(msgs) >= 2 {
+		prefixes = messageBoundaryPrefixes(m, msgs, processedTools, req.Think, prompt)
+	}
+
 	// If debug mode is enabled, return the rendered template instead of calling the model
 	if req.DebugRenderOnly {
 		c.JSON(http.StatusOK, api.ChatResponse{
@@ -3383,6 +3390,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			MessagePrefixes: prefixes,
 		}, func(r llm.CompletionResponse) {
 			res := api.ChatResponse{
 				Model:     req.Model,

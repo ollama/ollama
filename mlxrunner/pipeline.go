@@ -28,13 +28,23 @@ func prefillChunkSize() int {
 // prefill width. Compute it from the prompt before looking at cached state.
 type prefillPlan []int
 
-func planPrefill(length int, items []mediaItem) prefillPlan {
+// planPrefill builds the cold-prefill batch ends for a prompt of length.
+// boundaries are stable content offsets (message-prefix ends) that must also
+// end a batch, so a later turn can resume there and still match a cold
+// prefill of the same prompt. Offsets outside (0, length-1) are ignored.
+func planPrefill(length int, items []mediaItem, boundaries []int) prefillPlan {
 	end := length - 1 // leave the decode seed
 	offsets := prefillSnapshotOffsets(length)
+	for _, b := range boundaries {
+		if b > 0 && b < end {
+			offsets = append(offsets, b)
+		}
+	}
 	for i, offset := range offsets {
 		offsets[i] = prefillSnapshotOffset(items, offset, 0)
 	}
 	slices.Sort(offsets)
+	offsets = slices.Compact(offsets)
 
 	var plan prefillPlan
 	for pos := 0; pos < end; {
@@ -83,6 +93,8 @@ func prefillSnapshotOffsets(length int) []int {
 // last full batch in addition to the usual periodic and terminal captures.
 func (s *cacheSession) scheduleGenerationSnapshots() {
 	offsets := prefillSnapshotOffsets(len(s.inputs))
+	// Capture message boundaries so the next turn can resume at them.
+	offsets = append(offsets, s.boundaries...)
 	for i := len(s.prefill) - 1; i >= 0; i-- {
 		start := 0
 		if i > 0 {
@@ -157,7 +169,33 @@ func (r *Runner) Prepare(request *request) (err error) {
 
 	request.Tokens = tokens
 	request.MediaItems = items
+	request.BatchBoundaries = boundaryOffsets(tokens, request.MessagePrefixes, r.Tokenizer)
 	return nil
+}
+
+// boundaryOffsets tokenizes each rendered message prefix with the same
+// encoder as the prompt and keeps the offset when it is a token prefix.
+// Runs in the runner, next to the prompt encode, so chat does not round-trip
+// each prefix through /v1/tokenize.
+func boundaryOffsets(tokens []int32, prefixes []string, tok *tokenizer.Tokenizer) []int {
+	if tok == nil || len(prefixes) == 0 || len(tokens) == 0 {
+		return nil
+	}
+	var bounds []int
+	for _, prefix := range prefixes {
+		if prefix == "" {
+			continue
+		}
+		encoded := tok.Encode(prefix, tok.AddBOS())
+		if len(encoded) == 0 || len(encoded) >= len(tokens) {
+			continue
+		}
+		if !slices.Equal(tokens[:len(encoded)], encoded) {
+			continue
+		}
+		bounds = append(bounds, len(encoded))
+	}
+	return bounds
 }
 
 // The initial cache and draft state use slot zero.

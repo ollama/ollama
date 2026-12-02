@@ -26,7 +26,7 @@ func TestPrefillPlan(t *testing.T) {
 		{"causal media can span batches", 4100, []mediaItem{{pos: 2040, length: 20, item: causal}}, []int{2048, 4096, 4099}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := planPrefill(tc.length, tc.items); !slices.Equal(got, tc.ends) {
+			if got := planPrefill(tc.length, tc.items, nil); !slices.Equal(got, tc.ends) {
 				t.Fatalf("batch ends = %v, want %v", got, tc.ends)
 			}
 		})
@@ -148,5 +148,46 @@ func TestPrefixCacheRestoresLastFullPrefillBatch(t *testing.T) {
 				finishAlignedPrefill(retry)
 			})
 		}
+	}
+}
+
+func TestPrefillPlanMessageBoundary(t *testing.T) {
+	// A message prefix ends at 100, which is not a 2048 boundary. The plan
+	// must end a batch there so a later turn can resume at it.
+	got := planPrefill(250, nil, []int{100, 0, 300})
+	if !slices.Contains(got, 100) {
+		t.Fatalf("batch ends = %v, want 100 included", got)
+	}
+	if slices.Contains(got, 0) || slices.Contains(got, 300) {
+		t.Fatalf("out-of-range boundaries leaked into %v", got)
+	}
+	if planPrefill(250, nil, []int{100}).restoreOffset(100) != 100 {
+		t.Fatal("restoreOffset rejected the message boundary")
+	}
+	// Without the boundary the same offset rounds down to 0 (under 2048).
+	if planPrefill(250, nil, nil).restoreOffset(100) != 0 {
+		t.Fatal("unaligned offset should round down to 0")
+	}
+}
+
+func TestAlignedPrefillResumesAtMessageBoundary(t *testing.T) {
+	pc := newRecurrentEnv().pc
+	pc.alignPrefill = true
+	t.Cleanup(pc.close)
+
+	turn1 := make([]int32, 80)
+	for i := range turn1 {
+		turn1[i] = int32(i + 1)
+	}
+	// End of the previous messages, not a 2048 boundary.
+	const boundary = 50
+	finishAlignedPrefill(pc.beginAt(turn1, nil, len(turn1)-1, []int{boundary}))
+
+	turn2 := append(append([]int32{}, turn1...), 81, 82, 83, 84, 85)
+	session := pc.beginAt(turn2, nil, len(turn2)-1, []int{boundary})
+	defer session.close()
+	cached := len(turn2) - len(session.remaining)
+	if cached < boundary {
+		t.Fatalf("cached %d, want >= %d (resume at message boundary, not a full recompute)", cached, boundary)
 	}
 }

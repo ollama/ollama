@@ -165,3 +165,22 @@ func renderPrompt(m *Model, msgs []api.Message, tools []api.Tool, think *api.Thi
 	}
 	return b.String(), nil
 }
+
+// messageBoundaryPrefixes returns rendered message prefixes of full that a
+// later turn can resume at. A prefix is kept only when it is a string prefix
+// of the full prompt; the runner tokenizes it and drops it if it is not also
+// a token prefix. Templates that rewrite earlier messages produce none.
+func messageBoundaryPrefixes(m *Model, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, full string) []string {
+	if len(msgs) < 2 || full == "" {
+		return nil
+	}
+	var prefixes []string
+	for i := 1; i < len(msgs); i++ {
+		prefix, err := renderPrompt(m, msgs[:i], tools, think)
+		if err != nil || prefix == "" || !strings.HasPrefix(full, prefix) {
+			continue
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes
+}

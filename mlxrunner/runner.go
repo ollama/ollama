@@ -34,12 +34,15 @@ type request struct {
 	CompletionRequest
 	Responses chan CompletionResponse
 
-	Ctx         context.Context //nolint:containedctx // Queued requests carry caller cancellation to the runner.
-	Tokens      []int32
-	MediaItems  []mediaItem
-	Layout      any // opaque PrepareMedia layout state, stamped on every batch
-	SamplerOpts sample.Options
-	Grammar     *grammarCompilation
+	Ctx    context.Context //nolint:containedctx // Queued requests carry caller cancellation to the runner.
+	Tokens []int32
+	// BatchBoundaries are token offsets computed in Prepare from
+	// MessagePrefixes. Not part of the wire request.
+	BatchBoundaries []int
+	MediaItems      []mediaItem
+	Layout          any // opaque PrepareMedia layout state, stamped on every batch
+	SamplerOpts     sample.Options
+	Grammar         *grammarCompilation
 }
 
 func (r request) context() context.Context { return r.Ctx }
