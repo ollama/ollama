@@ -59,14 +59,15 @@ func shortGatherNVFP4SwiGLU(x, weight, scales, indices, xmax, maxima, denominato
 	}
 	// Kernels index every input; a 0-d array would arrive as a scalar.
 	denominator = denominator.Reshape(1)
-	kernel := shortGatherNVFP4SwiGLUKernel
+	variants := gatherDecodeVariants()
+	kernel := variants.swiglu
 	inputs := []*mlx.Array{x, weight, scales, indices, xmax, maxima, denominator, scores}
 	if plan.routes > 128 {
 		table := shortGatherRouteTableFor(indices, plan.chunk)
 		if table == nil {
 			return nil
 		}
-		kernel = shortGatherNVFP4SwiGLUTable
+		kernel = variants.swigluTable
 		inputs = append(inputs, table)
 	}
 	out, ok := kernel.ApplyMetal(plan.launch(inputs,
@@ -98,6 +99,16 @@ type shortGatherTuning struct {
 // expert at most once per row, so at most rows routes share one.
 func tuneShortGather(mode string, rows int, perRoute bool, architecture string) (shortGatherTuning, bool) {
 	generation, _ := mlx.AppleGPU(architecture)
+	if mode == "nvfp4" && generation < 17 && (generation != 15 || rows == 1) {
+		// Pre-M5 custom NVFP4 gather tiles at every row count, gate/up tiles
+		// of 4 outputs x 2 SIMD groups, no fused epilogue. M3-class: only
+		// one-row products pay.
+		t := shortGatherTuning{outputs: 4, simdgroups: 2, chunk: min(rows, 4)}
+		if perRoute {
+			t.simdgroups = 4
+		}
+		return t, true
+	}
 	if rows == 1 && generation < 15 {
 		// One row shares no expert, and before M3 the stock kernel is faster.
 		return shortGatherTuning{}, false
@@ -162,17 +173,19 @@ func planShortGather(x, weight, scales, indices *mlx.Array, mode string) (shortG
 		if p.width%16 != 0 || weight.Dim(2) != p.width/8 || scales.Dim(2) != p.width/16 {
 			return shortGatherPlan{}, false
 		}
-		p.kernel = shortGatherNVFP4
+		v := gatherDecodeVariants()
+		p.kernel = v.nvfp4
 		if p.routes > 128 {
-			p.kernel = shortGatherNVFP4Table
+			p.kernel = v.nvfp4Table
 		}
 	case "mxfp8":
+		v := gatherDecodeVariants()
 		if p.width%32 != 0 || weight.Dim(2) != p.width/4 || scales.Dim(2) != p.width/32 {
 			return shortGatherPlan{}, false
 		}
-		p.kernel = shortGatherMXFP8
+		p.kernel = v.mxfp8
 		if p.routes > 128 {
-			p.kernel = shortGatherMXFP8Table
+			p.kernel = v.mxfp8Table
 		}
 		if p.width%256 != 0 {
 			p.lanes = 4
@@ -240,17 +253,6 @@ if (lane < Chunk) table[offset + lane + 1] = routes[lane];
 if (lane == 0) table[offset] = count;
 `},
 })
-
-// The narrow variants retain their original bindings and shader. Only wider
-// launches bind a route table, so small batches do not pay for its preparation.
-var (
-	shortGatherNVFP4Table = newShortGatherTableKernel(shortGatherNVFP4,
-		shortGatherPrefix+shortGatherTableRun+shortGatherSuffix)
-	shortGatherMXFP8Table = newShortGatherTableKernel(shortGatherMXFP8,
-		shortGatherPrefix+shortGatherTableRun+shortGatherSuffix)
-	shortGatherNVFP4SwiGLUTable = newShortGatherTableKernel(shortGatherNVFP4SwiGLUKernel,
-		shortGatherSwiGLUPrefix+shortGatherTableRun+shortGatherSwiGLUSuffix)
-)
 
 func newShortGatherTableKernel(base *mlx.Kernel, source string) *mlx.Kernel {
 	spec := base.Spec()

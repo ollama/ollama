@@ -76,11 +76,11 @@ func TestKernelDeviceTuning(t *testing.T) {
 			want     shortGatherTuning
 			ok       bool
 		}{
-			{"applegpu_g14d", "nvfp4", 1, false, shortGatherTuning{}, false},
+			{"applegpu_g14d", "nvfp4", 1, false, shortGatherTuning{4, 2, 1, false}, true},
 			{"applegpu_g14s", "mxfp8", 1, true, shortGatherTuning{}, false},
-			{"applegpu_g14d", "nvfp4", 2, false, shortGatherTuning{2, 2, 2, false}, true},
-			{"applegpu_g15d", "nvfp4", 1, false, shortGatherTuning{2, 2, 1, false}, true},
-			{"applegpu_g16s", "nvfp4", 8, false, shortGatherTuning{2, 2, 4, false}, true},
+			{"applegpu_g14d", "nvfp4", 2, false, shortGatherTuning{4, 2, 2, false}, true},
+			{"applegpu_g15d", "nvfp4", 1, false, shortGatherTuning{4, 2, 1, false}, true},
+			{"applegpu_g16s", "nvfp4", 8, false, shortGatherTuning{4, 2, 4, false}, true},
 			{"applegpu_g16s", "nvfp4", 8, true, shortGatherTuning{4, 4, 4, false}, true},
 			{"applegpu_g16s", "mxfp8", 16, true, shortGatherTuning{4, 2, 8, false}, true},
 			{"applegpu_g17s", "nvfp4", 1, false, shortGatherTuning{2, 2, 1, true}, true},
@@ -92,6 +92,125 @@ func TestKernelDeviceTuning(t *testing.T) {
 			got, ok := tuneShortGather(tc.mode, tc.rows, tc.perRoute, tc.arch)
 			if got != tc.want || ok != tc.ok {
 				t.Errorf("%s %s rows %d per route %t: %+v %t, want %+v %t", tc.arch, tc.mode, tc.rows, tc.perRoute, got, ok, tc.want, tc.ok)
+			}
+		}
+	})
+	t.Run("head_plan", func(t *testing.T) {
+		for _, tc := range []struct {
+			arch string
+			rows int
+			want string
+		}{
+			{"applegpu_g17s", 1, "scalar"},
+			{"applegpu_g17s", 4, "scalar"},
+			{"applegpu_g17s", 5, "gemm"},
+			{"applegpu_g17s", 8, "gemm"},
+			{"applegpu_g15d", 8, "gemm"},
+			{"applegpu_g16s", 1, "lane"},
+			{"applegpu_g16s", 8, "lane"},
+			{"applegpu_g14d", 1, "lane"},
+			{"applegpu_g14d", 2, "lane"},
+			{"applegpu_g14d", 3, ""},
+			{"applegpu_g14d", 8, "gemm"},
+			// A CUDA or unknown architecture falls to the M2 plan, but a plan
+			// must exist for decode rows or the head declines at load.
+			{"sm_90", 1, "lane"},
+			{"sm_90", 4, ""},
+			{"sm_90", 8, "gemm"},
+			{"applegpu_g17s", 0, ""},
+			{"applegpu_g17s", 9, ""},
+		} {
+			if got := headPlan(tc.rows, tc.arch); got != tc.want {
+				t.Errorf("%s rows %d: %q, want %q", tc.arch, tc.rows, got, tc.want)
+			}
+		}
+	})
+	t.Run("relative_prologue", func(t *testing.T) {
+		type config struct {
+			groups, split int
+			wide          bool
+		}
+		for _, tc := range []struct {
+			arch  string
+			pairs int
+			want  config
+		}{
+			{"applegpu_g14d", 24, config{8, 8, true}},
+			{"applegpu_g14d", 384, config{4, 4, true}},
+			{"applegpu_g14d", 2048, config{16, 1, true}},
+			{"applegpu_g17d", 24, config{8, 8, false}},
+			{"applegpu_g17d", 1536, config{8, 2, false}},
+			{"applegpu_g17d", 4096, config{8, 1, false}},
+			{"applegpu_g17s", 96, config{8, 8, false}},
+			{"applegpu_g17s", 384, config{8, 4, false}},
+			{"applegpu_g18p", 24, config{4, 4, false}},
+			{"applegpu_g18p", 96, config{2, 2, false}},
+			{"applegpu_g18p", 192, config{8, 1, false}},
+			{"applegpu_g16x", 192, config{8, 4, false}},
+			{"sm_90", 2048, config{8, 1, false}},
+		} {
+			groups, split, wide := relativePrologueConfig(tc.pairs, tc.arch)
+			if got := (config{groups, split, wide}); got != tc.want {
+				t.Errorf("%s pairs %d: %+v, want %+v", tc.arch, tc.pairs, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("relative_prefill_tile_rows", func(t *testing.T) {
+		for _, tc := range []struct {
+			arch         string
+			keys, window int
+			want         int
+		}{
+			{"applegpu_g14d", 8192, 8192, 16},
+			{"applegpu_g17d", 8192, 8192, 16},
+			{"applegpu_g17d", 24576, 24576, 32},
+			{"applegpu_g17s", 8192, 8192, 32},
+			{"applegpu_g17s", 2048, 1024, 16},
+			{"applegpu_g18g", 2048, 1024, 32},
+			{"applegpu_g18p", 8192, 8192, 16},
+			{"applegpu_g18p", 16384, 16384, 32},
+			{"sm_90", 8192, 8192, 16},
+		} {
+			if got := relativePrefillTileRows(tc.keys, tc.window, tc.arch); got != tc.want {
+				t.Errorf("%s keys %d window %d: %d rows, want %d", tc.arch, tc.keys, tc.window, got, tc.want)
+			}
+		}
+	})
+	t.Run("relative_inline_bias", func(t *testing.T) {
+		for _, tc := range []struct {
+			arch       string
+			keys, span int
+			want       bool
+		}{
+			{"applegpu_g17s", 2048, 2048, true},
+			{"applegpu_g17s", 8192, 8192, true},
+			{"applegpu_g17s", 16384, 16384, false},
+			{"applegpu_g17d", 8192, 8192, true},
+			{"applegpu_g16s", 2048, 2048, true},
+			{"applegpu_g18g", 8192, 8192, false},
+			{"applegpu_g17s", 4096, 1024, true},
+			{"applegpu_g14d", 2048, 2048, false},
+			{"applegpu_g14d", 4096, 1024, false},
+			{"sm_90", 2048, 2048, false},
+		} {
+			got := relativeInlineBiasRuns(tc.keys, tc.span, tc.arch)
+			// The core needs Metal tensor ops; without them every span declines.
+			if got != tc.want && !(tc.want && !mlx.HasMetalTensorOps()) {
+				t.Errorf("%s keys %d span %d: %t, want %t", tc.arch, tc.keys, tc.span, got, tc.want)
+			}
+		}
+	})
+	t.Run("grouped_kernel", func(t *testing.T) {
+		for arch, want := range map[string]bool{
+			"applegpu_g14d": true,
+			"applegpu_g10d": true,
+			"applegpu_g15d": false,
+			"applegpu_g17s": false,
+			"sm_90":         false,
+		} {
+			if got := groupedKernelRuns(arch); got != want {
+				t.Errorf("%s: %t, want %t", arch, got, want)
 			}
 		}
 	})

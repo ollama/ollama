@@ -68,6 +68,9 @@ type draft struct {
 	// Vocabulary is the draft's own copy of the shared head, or nil to read
 	// the target's.
 	Vocabulary *draftProjection
+	// sharedVocabulary is the target's Head4 when it matches the vocabulary
+	// width: the target owns it, so the runner collects it once.
+	sharedVocabulary *draftProjection
 
 	// correct is the compiled score correction.
 	correct func(base, folded, bias *mlx.Array) *mlx.Array
@@ -200,11 +203,17 @@ func (d *draft) loadWeights(tensors map[string]*mlx.Array, bits, vocabularyBits 
 	d.Folded = newDraftProjection(bits, output.Matmul(latent.Weight.AsType(mlx.DTypeFloat32)).AsType(mlx.DTypeBFloat16))
 	d.FoldedBias = output.Matmul(latent.Bias.AsType(mlx.DTypeFloat32)).AsType(mlx.DTypeBFloat16)
 	if vocabularyBits > 0 {
-		head := d.target.Output.Weight
-		if d.target.ShortOutput != nil {
-			head = d.target.ShortOutput.Weight
+		if d.target.Head4 != nil && d.target.Head4.bits == vocabularyBits {
+			// The target already quantized its two-stage head copy; one copy
+			// serves the drafter's vocabulary and the two-stage head.
+			d.sharedVocabulary = d.target.Head4
+		} else {
+			head := d.target.Output.Weight
+			if d.target.ShortOutput != nil {
+				head = d.target.ShortOutput.Weight
+			}
+			d.Vocabulary = newDraftProjection(vocabularyBits, head.AsType(mlx.DTypeBFloat16))
 		}
-		d.Vocabulary = newDraftProjection(vocabularyBits, head.AsType(mlx.DTypeBFloat16))
 	}
 	d.correct = compiledCorrection(d.target.config.LogitCap, draftProposalMinP)
 	d.target.draftTaps = slices.Clone(c.Taps)
@@ -416,8 +425,12 @@ func (p *draftProjection) forward(x *mlx.Array) []*mlx.Array {
 
 func (d *draft) Unembed(h *mlx.Array) *mlx.Array {
 	hidden := h.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, d.config.Width))
-	if d.Vocabulary != nil {
-		return d.Vocabulary.forward(hidden)[0]
+	vocabulary := d.Vocabulary
+	if vocabulary == nil {
+		vocabulary = d.sharedVocabulary
+	}
+	if vocabulary != nil {
+		return vocabulary.forward(hidden)[0]
 	}
 	if logits := d.target.shortVocabularyProjection(hidden); logits != nil {
 		return logits.AsType(mlx.DTypeBFloat16)

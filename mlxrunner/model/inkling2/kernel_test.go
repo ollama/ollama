@@ -26,18 +26,21 @@ func unavailableKernel() *mlx.Kernel {
 	return mlx.NewKernel(mlx.KernelSpec{Name: "inkling2_unavailable"})
 }
 
-// patternArray builds a deterministic value lattice for kernel parity tests.
+// patternArray builds a deterministic value lattice for kernel parity tests:
+// element i is bias + ((i*stride)%modulus - modulus/2)*scale. It is built on
+// the device so large inputs stay cheap under -race; the residues are reduced
+// before multiplying so the int32 product fits for moduli up to 46340.
 func patternArray(dtype mlx.DType, shape []int, bias, scale float32, stride, modulus int) *mlx.Array {
 	size := 1
 	for _, dim := range shape {
 		size *= dim
 	}
-	values := make([]float32, size)
-	center := modulus / 2
-	for i := range values {
-		values[i] = bias + float32((i*stride)%modulus-center)*scale
-	}
-	return mlx.FromValues(values, shape...).AsType(dtype)
+	m := mlx.FromValue(modulus)
+	lattice := mlx.Arange(0, float64(size), 1, mlx.DTypeInt32).Remainder(m).
+		Multiply(mlx.FromValue(stride % modulus)).Remainder(m).
+		Subtract(mlx.FromValue(modulus / 2))
+	values := lattice.AsType(mlx.DTypeFloat32).Multiply(mlx.FromValue(scale)).Add(mlx.FromValue(bias))
+	return values.Reshape(shape...).AsType(dtype)
 }
 
 // requireAbsolute compares two arrays within tol after widening to float32.
@@ -72,14 +75,22 @@ func requireRelative(label string, got, want *mlx.Array, rel float64) error {
 	return requireAbsolute(label, got, want, rel*scale)
 }
 
-// requireExact compares two arrays bit-for-bit after widening to float32.
+// requireExact compares two arrays bit-for-bit after widening to float32. The
+// device counts mismatched bit patterns so large sweeps stay fast under -race;
+// values come back to the host only to report a mismatch.
 func requireExact(label string, got, want *mlx.Array) error {
-	got32, want32 := got.AsType(mlx.DTypeFloat32), want.AsType(mlx.DTypeFloat32)
-	mlx.Eval(got32, want32)
-	gotValues, wantValues := got32.Floats(), want32.Floats()
-	if len(gotValues) != len(wantValues) {
-		return fmt.Errorf("%s length = %d, want %d", label, len(gotValues), len(wantValues))
+	if got.Size() != want.Size() {
+		return fmt.Errorf("%s length = %d, want %d", label, got.Size(), want.Size())
 	}
+	got32, want32 := got.AsType(mlx.DTypeFloat32), want.AsType(mlx.DTypeFloat32)
+	mismatched := got32.View(mlx.DTypeUint32).BitwiseXor(want32.View(mlx.DTypeUint32)).
+		Reshape(-1).AsType(mlx.DTypeBool).AsType(mlx.DTypeInt32).SumAxis(0, false)
+	mlx.Eval(mismatched)
+	if mismatched.Int() == 0 {
+		return nil
+	}
+	gotValues := mlx.Contiguous(got32, false).Floats()
+	wantValues := mlx.Contiguous(want32, false).Floats()
 	for i := range wantValues {
 		if math.Float32bits(gotValues[i]) != math.Float32bits(wantValues[i]) {
 			return fmt.Errorf("%s[%d] = %v, want %v", label, i, gotValues[i], wantValues[i])
@@ -116,6 +127,49 @@ func TestRequireRelative(t *testing.T) {
 		} {
 			if requireRelative(tc.name, tc.got, tc.want, 0.01) == nil {
 				t.Errorf("%s: accepted", tc.name)
+			}
+		}
+	})
+}
+
+func TestRequireExact(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		nan := float32(math.NaN())
+		want := mlx.FromValues([]float32{1, -2, nan, 0}, 2, 2)
+		for _, tc := range []struct {
+			name string
+			got  *mlx.Array
+		}{
+			{"equal", want},
+			{"transposed_view", mlx.FromValues([]float32{1, nan, -2, 0}, 2, 2).Transpose(1, 0)},
+		} {
+			if err := requireExact(tc.name, tc.got, want); err != nil {
+				t.Errorf("rejected: %v", err)
+			}
+		}
+		for _, tc := range []struct {
+			name string
+			got  *mlx.Array
+		}{
+			{"one_ulp", mlx.FromValues([]float32{math.Nextafter32(1, 2), -2, nan, 0}, 2, 2)},
+			{"negative_zero", mlx.FromValues([]float32{1, -2, nan, float32(math.Copysign(0, -1))}, 2, 2)},
+			{"length", mlx.FromValues([]float32{1, -2, nan}, 3)},
+		} {
+			if requireExact(tc.name, tc.got, want) == nil {
+				t.Errorf("%s: accepted", tc.name)
+			}
+		}
+	})
+}
+
+func TestPatternArrayLattice(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		for _, tc := range []struct{ size, stride, modulus int }{{1000, 7, 97}, {50000, 397, 15011}, {300, 7919, 2003}} {
+			got := patternArray(mlx.DTypeFloat32, []int{tc.size}, 0, 1, tc.stride, tc.modulus).Floats()
+			for i, v := range got {
+				if want := float32((i*tc.stride)%tc.modulus - tc.modulus/2); v != want {
+					t.Fatalf("stride %d modulus %d: element %d = %v, want %v", tc.stride, tc.modulus, i, v, want)
+				}
 			}
 		}
 	})

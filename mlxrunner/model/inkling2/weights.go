@@ -31,6 +31,11 @@ func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
 		output = output.AsType(mlx.DTypeFloat32)
 	}
 	m.Output = nn.NewLinear(output, nil)
+	// The two-stage head scores through a 4-bit copy of the short head, made
+	// here where the device can run it, so nothing quantizes at request time.
+	if m.ShortOutput != nil && mlx.MetalIsAvailable() && headPlan(1, mlx.KernelArchitecture()) != "" {
+		m.Head4 = newDraftProjection(draftVocabularyBits, m.ShortOutput.Weight)
+	}
 
 	var queries, kvQueries *mlx.Array
 	if c.Loop != nil {
@@ -184,6 +189,16 @@ func (r *weightReader) attention(c textConfig, prefix string, local bool) selfAt
 		headDim:       dim, heads: heads, kvHeads: kvHeads, window: window,
 		rmsEpsilon: c.NormEps, qkClip: c.QKClip, relativeClip: c.RelativeClip,
 		logFloor: c.LogFloor, logAlpha: c.LogAlpha,
+	}
+	// The prologue reads an FP32 copy of the projection where its plan asks
+	// for one; Collect hands it to the runner with the other weights.
+	if _, _, wide := relativePrologueConfig(1, mlx.KernelArchitecture()); wide {
+		a.PositionProjectionFP32 = a.PositionProjection.AsType(mlx.DTypeFloat32)
+	}
+	// The inline-bias core recomputes the bias from the profile through the
+	// transposed projection; Collect frees the copy with the model.
+	if generation, _ := mlx.AppleGPU(mlx.KernelArchitecture()); mlx.MetalIsAvailable() && mlx.HasMetalTensorOps() && generation >= 16 {
+		a.PositionProjectionTransposed = transposedPositionProjection(a.PositionProjection)
 	}
 	if r.err != nil {
 		return a

@@ -17,42 +17,71 @@ type selfAttention struct {
 	Projection, QueryRows, KeyRows, ValueRows *nn.Linear
 	Output                                    *nn.Linear
 	PositionProjection                        *mlx.Array
-	QueryScale, RelativeScale                 *mlx.Array
-	KeyConv, ValueConv                        shortConv
-	headDim, heads, kvHeads                   int
-	window                                    int
-	rmsEpsilon                                float32
-	qkClip, relativeClip                      float32
-	logFloor, logAlpha                        float32
+	// PositionProjectionFP32 is the prologue's FP32 copy of PositionProjection,
+	// made at load on GPUs that convert BF16 in software (generation < 14).
+	// PositionProjectionTransposed is the inline-bias core's contiguous BF16
+	// transpose of PositionProjection, made at load on GPUs that inline the
+	// bias (generation >= 16).
+	PositionProjectionFP32       *mlx.Array
+	PositionProjectionTransposed *mlx.Array
+	QueryScale, RelativeScale    *mlx.Array
+	KeyConv, ValueConv           shortConv
+	headDim, heads, kvHeads      int
+	window                       int
+	rmsEpsilon                   float32
+	qkClip, relativeClip         float32
+	logFloor, logAlpha           float32
 }
 
-func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer) *mlx.Array {
+func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer, deferOutput bool) *mlx.Array {
 	qp, kp, vp := a.project(qInput, kInput, vInput)
-	return a.attend(qp, kp, vp, qInput.DType(), b, kvCache, keyCache, valueCache)
+	return a.attend(qp, kp, vp, qInput.DType(), b, kvCache, keyCache, valueCache, deferOutput)
 }
 
 // forwardStacked is forward from the product of the whole stacked projection,
 // which has its inputs' dtype.
-func (a selfAttention) forwardStacked(all *mlx.Array, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer) *mlx.Array {
+func (a selfAttention) forwardStacked(all *mlx.Array, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer, deferOutput bool) *mlx.Array {
 	qRows, kRows := a.QueryRows.Weight.Dim(0), a.KeyRows.Weight.Dim(0)
-	return a.attend(all, columns(all, qRows, qRows+kRows), columns(all, qRows+kRows, all.Dim(2)), all.DType(), b, kvCache, keyCache, valueCache)
+	return a.attend(all, columns(all, qRows, qRows+kRows), columns(all, qRows+kRows, all.Dim(2)), all.DType(), b, kvCache, keyCache, valueCache, deferOutput)
 }
 
 // attend runs attention from the projections. qp starts with the query,
 // relative, gate and sink columns; dtype is the projections' input dtype.
-func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer) *mlx.Array {
+// deferOutput returns the gated attention without its output projection, for
+// a caller that fuses that projection with the attention convolution.
+func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer, deferOutput bool) *mlx.Array {
 	rows, tokens := qp.Dim(0), qp.Dim(1)
 	width, relative, kvWidth := a.heads*a.headDim, a.heads*a.PositionProjection.Dim(0), a.kvHeads*a.headDim
 	gate := columns(qp, width+relative, 2*width+relative)
-	k := a.KeyConv.forward(columns(kp, 0, kvWidth), columns(kp, kvWidth, kp.Dim(2)), b, keyCache)
-	v := a.ValueConv.forward(columns(vp, 0, kvWidth), columns(vp, kvWidth, vp.Dim(2)), b, valueCache)
 	tau := a.temperature(b, rows, tokens)
 	var tokenTau *mlx.Array
 	if tau != nil {
 		tokenTau = tau.Reshape(rows, tokens)
 	}
-	q, fusedK, fusedV, table, sink := relativeAttentionInputs(qp, k, v, a.QueryScale, a.RelativeScale, a.PositionProjection,
-		tokenTau, a.heads, a.kvHeads, a.qkClip, a.relativeClip, a.rmsEpsilon)
+	var k, v, q, fusedK, fusedV, table, sink *mlx.Array
+	var pending *inlineBias
+	// The key and value short convolutions fuse into the attention input
+	// kernel where their guards allow.
+	q, fusedK, fusedV, table, sink = a.inputsConv(qp, kp, vp, tokenTau, b, keyCache, valueCache)
+	if q == nil {
+		k = a.KeyConv.forward(columns(kp, 0, kvWidth), columns(kp, kvWidth, kp.Dim(2)), b, keyCache)
+		v = a.ValueConv.forward(columns(vp, 0, kvWidth), columns(vp, kvWidth, vp.Dim(2)), b, valueCache)
+		// Prefill visits the plan gates write each token's rounded relative
+		// profile instead of the bias table; the core recomputes the bias.
+		if a.inlineBiasVisit(b, rows, tokens) {
+			var profile *mlx.Array
+			q, fusedK, fusedV, profile, sink = relativeAttentionProfile(qp, k, v, a.QueryScale, a.RelativeScale,
+				a.prologueProjection(), tokenTau, a.heads, a.kvHeads, a.qkClip, a.relativeClip, a.rmsEpsilon)
+			if q != nil {
+				table = relativeTableFromProfile(profile, a.PositionProjection)
+				pending = &inlineBias{table: table, profile: profile, projectionT: a.PositionProjectionTransposed}
+			}
+		}
+		if q == nil {
+			q, fusedK, fusedV, table, sink = relativeAttentionInputs(qp, k, v, a.QueryScale, a.RelativeScale,
+				a.prologueProjection(), tokenTau, a.heads, a.kvHeads, a.qkClip, a.relativeClip, a.rmsEpsilon)
+		}
+	}
 	if q != nil {
 		k, v = fusedK, fusedV
 	} else {
@@ -76,15 +105,97 @@ func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.B
 	compiledGate := mlx.MetalIsAvailable() && gate.DType() == dtype
 	if compiledGate {
 		if gated := gatedShortAttention(b, q, table, sink, gate, history, a.window, scale); gated != nil {
-			return projectTarget(a.Output, gated)
+			return a.output(gated, deferOutput)
 		}
 	}
-	attended := relativeSDPA(b, q, k, v, table, sink, history, a.window, scale)
+	attended := relativeSDPA(b, q, k, v, table, sink, history, a.window, scale, pending)
 	attended = attended.Transpose(0, 2, 1, 3).Reshape(rows, tokens, a.heads*a.headDim)
 	if compiledGate {
-		return projectTarget(a.Output, compiledAttentionGate(attended, gate))
+		return a.output(compiledAttentionGate(attended, gate), deferOutput)
 	}
-	return projectTarget(a.Output, gateAttention(attended, gate, dtype))
+	return a.output(gateAttention(attended, gate, dtype), deferOutput)
+}
+
+// output applies the output projection, or returns the gated attention for
+// a caller fusing that projection with the attention convolution.
+func (a selfAttention) output(gated *mlx.Array, deferOutput bool) *mlx.Array {
+	if deferOutput {
+		return gated
+	}
+	return projectTarget(a.Output, gated)
+}
+
+// inlineBias hands the visit's relative profile from attend to the attention
+// core, keyed by the lazy table it stands in for.
+type inlineBias struct {
+	table, profile, projectionT *mlx.Array
+}
+
+// prologueProjection is the position projection the prologue kernels read:
+// an FP32 copy on GPUs that convert BF16 in software, made once at load.
+func (a selfAttention) prologueProjection() *mlx.Array {
+	if a.PositionProjectionFP32 != nil {
+		return a.PositionProjectionFP32
+	}
+	return a.PositionProjection
+}
+
+// inputsConv returns relativeAttentionInputs' results with the key and
+// value convolutions fused in, or nils where that launch cannot run.
+func (a selfAttention) inputsConv(qp, kp, vp, tokenTau *mlx.Array, b *batch.Batch, keyCache, valueCache cache.Layer) (q, k, v, table, sink *mlx.Array) {
+	rows, tokens := qp.Dim(0), qp.Dim(1)
+	kvWidth := a.kvHeads * a.headDim
+	if a.Projection == nil || a.QueryRows == nil || a.KeyRows == nil || a.KeyConv.Weight == nil || a.ValueConv.Weight == nil ||
+		a.QueryScale == nil || a.RelativeScale == nil || a.PositionProjection == nil {
+		return
+	}
+	if rows != 1 || qp.Dim(2) != a.Projection.Weight.Dim(0) || qp.DType() != mlx.DTypeBFloat16 ||
+		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
+		return
+	}
+	kRec, ok := keyCache.(cache.Recurrent)
+	if !ok {
+		return
+	}
+	vRec, ok := valueCache.(cache.Recurrent)
+	if !ok {
+		return
+	}
+	qRows, kRows := a.QueryRows.Weight.Dim(0), a.KeyRows.Weight.Dim(0)
+	dynamic := kp.Dim(2) > kvWidth
+	taps := a.KeyConv.Weight.Dim(0)
+	terms := taps + 1
+	if dynamic {
+		terms += taps
+	}
+	kHist, vHist := kRec.Get(b, mlx.DTypeBFloat16), vRec.Get(b, mlx.DTypeBFloat16)
+	var kNext, vNext *mlx.Array
+	q, k, v, table, sink, kNext, vNext = relativeAttentionInputsConv(qp, qRows, qRows+kRows, dynamic,
+		kHist.ConvState(), vHist.ConvState(), a.KeyConv.Weight, a.ValueConv.Weight, a.QueryScale, a.RelativeScale,
+		a.prologueProjection(), tokenTau, a.heads, a.kvHeads, a.qkClip, a.relativeClip, a.rmsEpsilon,
+		float32(1/math.Sqrt(float64(terms))))
+	if q == nil {
+		return
+	}
+	putConvStates(kRec, b, kHist, columns(kp, 0, kvWidth), kNext)
+	putConvStates(vRec, b, vHist, columns(vp, 0, kvWidth), vNext)
+	return q, k, v, table, sink
+}
+
+// inlineBiasVisit reports whether this forward is a single-sequence prefill
+// chunk at the shape the inline-bias core serves (the prefill core's gate in
+// relativeCachedSDPA) and the device plan inlines the bias for its span.
+func (a selfAttention) inlineBiasVisit(b *batch.Batch, rows, tokens int) bool {
+	if rows != 1 || tokens <= shortTargetRows || len(b.SeqOffsets) != 1 || len(b.SeqQueryLens) != 1 ||
+		a.heads != 24 || a.kvHeads != 8 || a.PositionProjection.Dim(1) != 1024 || (a.window != 1024 && a.window != 0) {
+		return false
+	}
+	keys := int(b.SeqOffsets[0]) + tokens
+	span := a.window
+	if span == 0 {
+		span = keys
+	}
+	return relativeInlineBiasRuns(keys, span, mlx.KernelArchitecture())
 }
 
 // temperature scales global attention queries by the log of their length
@@ -146,7 +257,13 @@ func (a selfAttention) project(qInput, kInput, vInput *mlx.Array) (q, k, v *mlx.
 		qRows, kRows := a.QueryRows.Weight.Dim(0), a.KeyRows.Weight.Dim(0)
 		return all, columns(all, qRows, qRows+kRows), columns(all, qRows+kRows, all.Dim(2))
 	}
-	return projectTarget(a.QueryRows, qInput), projectTarget(a.KeyRows, kInput), projectTarget(a.ValueRows, vInput)
+	return projectTarget(a.QueryRows, qInput), projectTarget(a.KeyRows, kInput),
+		projectTarget(a.ValueRows, vInput)
+}
+
+// groupedProjection is groupedShortMatmul on the stacked projection.
+func (a selfAttention) groupedProjection(x *mlx.Array, rows, rowStride, groupStride int, ends [2]int, squares *mlx.Array, epsilon float32) *mlx.Array {
+	return groupedShortMatmul(x, rows, rowStride, groupStride, ends, a.Projection.Weight, nil, nil, squares, epsilon)
 }
 
 // columns returns x[..., start:end], or nil for an empty range.
@@ -202,14 +319,14 @@ func clipL2Tensors(inputs ...*mlx.Array) []*mlx.Array {
 	return []*mlx.Array{values.AsType(x.DType())}
 }
 
-func relativeSDPA(b *batch.Batch, q, k, v, table, sink *mlx.Array, history *nn.KVHistory, window int, scale float32) *mlx.Array {
+func relativeSDPA(b *batch.Batch, q, k, v, table, sink *mlx.Array, history *nn.KVHistory, window int, scale float32, pending *inlineBias) *mlx.Array {
 	if history != nil && history.Rows() != nil {
 		output := make([]*mlx.Array, q.Dim(0))
 		for i, row := range history.Rows() {
 			selectRow := func(x *mlx.Array) *mlx.Array {
 				return x.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
 			}
-			output[i] = relativeSDPA(b.Row(i), selectRow(q), nil, nil, selectRow(table), selectRow(sink), row, window, scale)
+			output[i] = relativeSDPA(b.Row(i), selectRow(q), nil, nil, selectRow(table), selectRow(sink), row, window, scale, nil)
 		}
 		return mlx.Concatenate(output, 0)
 	}
@@ -231,16 +348,16 @@ func relativeSDPA(b *batch.Batch, q, k, v, table, sink *mlx.Array, history *nn.K
 			}
 			row := &batch.Batch{InputIDs: b.InputIDs.Slice(mlx.Slice(), mlx.Slice(0, live)), SeqOffsets: b.SeqOffsets, SeqQueryLens: b.SeqQueryLens}
 			h := nn.NewKVHistory(trim(history.K()), trim(history.V()), nil)
-			out := relativeCachedSDPA(row, trim(q), trim(table), trim(sink), h, window, window, scale)
+			out := relativeCachedSDPA(row, trim(q), trim(table), trim(sink), h, window, window, scale, nil)
 			return mlx.PadConstant(out, []int{2}, []int{0}, []int{pad})
 		}
 	}
-	return relativeCachedSDPA(b, q, table, sink, history, window, 0, scale)
+	return relativeCachedSDPA(b, q, table, sink, history, window, 0, scale, pending)
 }
 
 // A cache history normally supplies its own sliding mask. A trimmed chronological
 // view has no storage applier, so its fallback must use the model's window.
-func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.KVHistory, window, maskWindow int, scale float32) *mlx.Array {
+func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.KVHistory, window, maskWindow int, scale float32, pending *inlineBias) *mlx.Array {
 	queries, keys := q.Dim(2), history.K().Dim(2)
 	// An ordered prefill history can contain padding beyond its last query.
 	if len(b.SeqQueryLens) == 1 && b.SeqQueryLens[0] == int32(queries) &&
@@ -257,6 +374,13 @@ func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.K
 				span = keys
 			}
 			firstKey := int(b.SeqOffsets[0]) + queries - keys
+			// A visit that wrote its relative profile instead of the table runs
+			// the core with the bias recomputed from it.
+			if p := pending; p != nil && p.table == table {
+				if out := relativeAttentionInlineBias(q, history.K(), history.V(), p.profile, p.projectionT, sink, firstKey, span, scale); out != nil {
+					return out
+				}
+			}
 			if out := relativePositionAttentionBF16Probabilities(q, history.K(), history.V(), table, sink, firstKey, span, scale); out != nil {
 				return out
 			}

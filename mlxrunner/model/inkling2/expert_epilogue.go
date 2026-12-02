@@ -53,6 +53,34 @@ func nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *mlx.Arra
 	workers := (width/per + 31) / 32 * 32
 	// Kernels index every input; a 0-d array would arrive as a scalar.
 	denominator = denominator.Reshape(1)
+	// Wide chunks: the scalar kernel's threads read their block as element
+	// pairs 64 bytes apart, off the bandwidth floor at prefill routes; the
+	// staged variant runs instead from this many routes,
+	// staging the route's row through threadgroup memory with vector loads.
+	// Bit-exact with the scalar kernel.
+	if routes >= swigluStageRoutes && per == 16 {
+		if out, ok := nvfp4SwiGLUQuantizeStaged.ApplyMetal(mlx.KernelLaunch{
+			Inputs: []*mlx.Array{inner, xmax, maxima, denominator, ids, scores},
+			DTypes: []mlx.KernelDTypeArg{{Name: "InT", DType: inner.DType()}, {Name: "OutT", DType: dtype}},
+			Ints: []mlx.KernelIntArg{
+				{Name: "Width", Value: width},
+				{Name: "Per", Value: per},
+				{Name: "Workers", Value: workers},
+				{Name: "XmaxStride", Value: xmaxStride},
+				{Name: "MaxProduct", Value: maxProduct},
+				{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
+				{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
+			},
+			Outputs: []mlx.KernelOutput{
+				{Name: "nvfp4_swiglu_values", Shape: []int32{int32(routes), int32(width)}, DType: dtype},
+				{Name: "nvfp4_swiglu_amax", Shape: []int32{int32(routes)}, DType: mlx.DTypeFloat32},
+			},
+			Grid:        [3]int{workers, routes, 1},
+			ThreadGroup: [3]int{workers, 1, 1},
+		}); ok {
+			return out[0], out[1]
+		}
+	}
 	out, ok := nvfp4SwiGLUQuantizeKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{inner, xmax, maxima, denominator, ids, scores},
 		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}},
@@ -77,6 +105,65 @@ func nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *mlx.Arra
 	}
 	return out[0], out[1]
 }
+
+// swigluStageRoutes is the route count from which the staged kernel runs
+// instead of nvfp4SwiGLUQuantizeKernel: staging the row through threadgroup
+// memory and its barrier pay off only with many routes.
+var swigluStageRoutes = 512
+
+// nvfp4SwiGLUQuantizeStaged is nvfp4SwiGLUQuantizeKernel for wide chunks,
+// staging the route's row through threadgroup memory with vector loads and
+// writing the packed outputs the same way; bit-exact with the scalar kernel.
+var nvfp4SwiGLUQuantizeStaged = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_nvfp4_swiglu_quantize_staged",
+	Inputs:  []string{"inner", "xmax", "maxima", "denominator", "ids", "scores"},
+	Outputs: []string{"values", "amax"},
+	Metal: mlx.KernelSource{Header: mlx.NVFP4RoundingMetal + mlx.NVFP4SpreadMetal + expertSwiGLUMetal, Source: `
+#pragma clang fp contract(off) reassociate(off)
+uint route = threadgroup_position_in_grid.y;
+uint worker = thread_index_in_threadgroup;
+uint lane = thread_index_in_simdgroup, group = simdgroup_index_in_threadgroup;
+float gateCap = as_type<float>(GateCapBits), upCap = as_type<float>(UpCapBits);
+float scale = (xmax[route / XmaxStride] * maxima[ids[route]]) / (denominator[0] * float(MaxProduct));
+float score = scores[route];
+threadgroup InT staged[2 * Width];
+const device vec<InT, 4>* row = (const device vec<InT, 4>*)(inner + size_t(route) * (2 * Width));
+for (uint v = worker; v < Width / 2; v += Workers) {
+    *(threadgroup vec<InT, 4>*)(staged + 4 * v) = row[v];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+bool active = worker < Width / Per;
+float data[Per];
+float block_max = 0.0f;
+if (active) {
+    for (uint i = 0; i < Per; ++i) {
+        size_t at = 2 * (worker * Per + i);
+        float value = expert_swiglu(float(staged[at]), float(staged[at + 1]), scale, score, gateCap, upCap);
+        data[i] = value;
+        block_max = max(block_max, abs(value));
+    }
+}
+float quantized[Per];
+threadgroup float partial[Workers / 32];
+float simd_amax = simd_max(block_max);
+if (lane == 0) partial[group] = simd_amax;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float row_max = simd_max(lane < Workers / 32 ? partial[lane] : 0.0f);
+if (worker == 0) amax[route] = row_max;
+nvfp4_4over6_lanes<Per>(data, block_max, row_max, float(MaxProduct), lane, quantized);
+if (active) {
+    device vec<OutT, 4>* out = (device vec<OutT, 4>*)(values + size_t(route) * Width + worker * Per);
+    for (uint v = 0; v < Per / 4; ++v) {
+        vec<OutT, 4> packed;
+        packed[0] = OutT(quantized[4 * v]);
+        packed[1] = OutT(quantized[4 * v + 1]);
+        packed[2] = OutT(quantized[4 * v + 2]);
+        packed[3] = OutT(quantized[4 * v + 3]);
+        out[v] = packed;
+    }
+}
+`},
+})
 
 var nvfp4SwiGLUQuantizeKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "inkling2_nvfp4_swiglu_quantize",

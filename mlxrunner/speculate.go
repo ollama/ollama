@@ -58,6 +58,11 @@ type speculation struct {
 	// request's session comes from drafter.open.
 	drafter drafter
 
+	// confidenceCut reports whether the target asked for the fixed-depth
+	// draft policy's confidence cut (a target whose AdaptiveDraftDepth is
+	// false: every verify row costs more than the draft it rejects).
+	confidenceCut bool
+
 	// depth selects each request's draft length and owns the cost/acceptance
 	// models and probe cadence it learns across requests.
 	depth *depthController
@@ -93,6 +98,9 @@ func newSpeculation(r *Runner, slotID int, draft model.DraftModel, targets, draf
 		}
 	} else {
 		s.drafter = newMTPDrafter(s)
+	}
+	if t, ok := r.Model.(interface{ AdaptiveDraftDepth() bool }); ok && !t.AdaptiveDraftDepth() {
+		s.confidenceCut = true
 	}
 	s.depth.drafterLimit = s.drafter.draftLimit()
 	return s
@@ -260,7 +268,14 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 			// land that extra token within it rather than overshooting. At
 			// remaining 1 the cap is 0 and the last token decodes plainly.
 			candidates = s.drafter.propose(st.current.Token, min(s.limit, remaining-1))
-			mlx.AsyncEval(candidates.Arrays()...)
+			if s.fixedDepth && s.spec.confidenceCut {
+				// The fixed-depth block drafter's confidence cut: verification
+				// rows cost more than the drafts they reject.
+				candidates = cutCandidates(candidates)
+			}
+			if candidates != nil {
+				mlx.AsyncEval(candidates.Arrays()...)
+			}
 		}
 		var accepted, observed int
 		var err error
@@ -513,7 +528,12 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			InputIDs: mlx.Concatenate(ids, 0), SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout,
 		}, layers)
 		auxHiddenSeq = aux
-		logits := r.Model.Unembed(hidden)
+		constrained, slots := false, make([]int, len(rounds))
+		for i, round := range rounds {
+			constrained = constrained || round.grammar.constraining()
+			slots[i] = round.s.spec.slotID
+		}
+		logits := r.shortListUnembed(hidden, constrained, slots...)
 		arrays := []*mlx.Array{aux}
 		for i, round := range rounds {
 			v := &verified[i]

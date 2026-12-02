@@ -109,8 +109,31 @@ bias[(pos.z * queries + pos.y) * keys + pos.x] = T(masked ? -INFINITY : shifted)
 // blocks. It expects BF16 query values widened to FP32. The tensor operations accumulate
 // in FP32 and round the unnormalized probabilities to BF16 for the value product.
 // firstKey is the absolute token position of the first retained key, including after eviction.
+// The query tile height is the device plan's (relativePrefillTileRows).
 func relativePositionAttentionBF16Probabilities(q, k, v, table, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
+	return relativeAttentionPrefillCore(0, false, q, k, v, table, nil, sink, firstKey, window, scale)
+}
+
+// relativeAttentionInlineBias is the prefill core with the bias recomputed
+// from profile [1, heads, queries, relDim] (the prologue's rounded relative
+// rows, BF16) and projectionT [distances, relDim] (BF16) instead of read from
+// a materialized table, at the same device tile height.
+func relativeAttentionInlineBias(q, k, v, profile, projectionT, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
+	return relativeAttentionPrefillCore(0, true, q, k, v, profile, projectionT, sink, firstKey, window, scale)
+}
+
+// relativeAttentionPrefillRows is the prefill core at an explicit query tile
+// height, with the bias read from table, for tests.
+func relativeAttentionPrefillRows(rows int, q, k, v, table, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
+	return relativeAttentionPrefillCore(rows, false, q, k, v, table, nil, sink, firstKey, window, scale)
+}
+
+func relativeAttentionPrefillCore(rows int, inline bool, q, k, v, table, projectionT, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
 	if firstKey < 0 || window < 1 || window > math.MaxInt32 {
+		return nil
+	}
+	if inline && (projectionT == nil || projectionT.NumDims() != 2 || projectionT.DType() != mlx.DTypeBFloat16 ||
+		table.NumDims() != 4 || table.Dim(3) != projectionT.Dim(1) || projectionT.Dim(1) > 32) {
 		return nil
 	}
 	for i, a := range []*mlx.Array{q, k, v, table, sink} {
@@ -121,7 +144,7 @@ func relativePositionAttentionBF16Probabilities(q, k, v, table, sink *mlx.Array,
 			return nil
 		}
 	}
-	const width, tileRows, groups = 128, 16, 4
+	const width, groups = 128, 4
 	heads, queries, kvHeads, keys := q.Dim(1), q.Dim(2), k.Dim(1), k.Dim(2)
 	if queries <= 8 || queries > keys || heads%kvHeads != 0 || q.Dim(3) != width || k.Dim(3) != width ||
 		!slices.Equal(k.Dims(), v.Dims()) || !slices.Equal(table.Dims()[:3], q.Dims()[:3]) ||
@@ -130,6 +153,10 @@ func relativePositionAttentionBF16Probabilities(q, k, v, table, sink *mlx.Array,
 	}
 	if !mlx.HasMetalTensorOps() {
 		return nil
+	}
+	tileRows := rows
+	if tileRows == 0 {
+		tileRows = relativePrefillTileRows(keys, window, mlx.KernelArchitecture())
 	}
 	leading := firstKey % width
 	paddedKeys := (leading + keys + width - 1) / width * width
@@ -147,10 +174,18 @@ func relativePositionAttentionBF16Probabilities(q, k, v, table, sink *mlx.Array,
 	if paddedQueries != queries {
 		q = mlx.PadConstant(q, []int{2}, []int{0}, []int{paddedQueries - queries})
 	}
-	shape := mlx.FromValues([]int32{int32(queries), int32(keys), int32(table.Dim(3)), int32(window), int32(leading), int32(heads / kvHeads), int32(paddedQueries), int32(paddedKeys)}, 8)
+	inlineBias := 0
+	if inline {
+		inlineBias = 1
+	}
+	distances, relDim, projection := table.Dim(3), 1, table
+	if inline {
+		distances, relDim, projection = projectionT.Dim(0), projectionT.Dim(1), projectionT
+	}
+	shape := mlx.FromValues([]int32{int32(queries), int32(keys), int32(distances), int32(window), int32(leading), int32(heads / kvHeads), int32(paddedQueries), int32(paddedKeys)}, 8)
 	result, ok := relativeAttentionBF16Probabilities.ApplyMetal(mlx.KernelLaunch{
-		Inputs:  []*mlx.Array{q, k, v, table, sink, mlx.FromValue(scale), shape},
-		Ints:    []mlx.KernelIntArg{{Name: "Groups", Value: groups}},
+		Inputs:  []*mlx.Array{q, k, v, table, sink, mlx.FromValue(scale), shape, projection},
+		Ints:    []mlx.KernelIntArg{{Name: "Groups", Value: groups}, {Name: "Rows", Value: tileRows}, {Name: "InlineBias", Value: inlineBias}, {Name: "RelDim", Value: relDim}},
 		Outputs: []mlx.KernelOutput{{Name: "attention", Shape: []int32{1, int32(heads), int32(queries), width}, DType: mlx.DTypeFloat32}},
 		Grid:    [3]int{paddedQueries / tileRows * groups * 32, heads, 1}, ThreadGroup: [3]int{groups * 32, 1, 1},
 	})
@@ -160,11 +195,37 @@ func relativePositionAttentionBF16Probabilities(q, k, v, table, sink *mlx.Array,
 	return result[0]
 }
 
+// relativePrefillTileRows is the prefill attention core's query tile height for
+// a call over keys history keys with a window. 32 rows halve the K/V each
+// threadgroup re-reads, which pays where the core is memory bound: on GPUs
+// whose cores multiply matrices in hardware (generation 17 on), for
+// full-history spans long enough for the device. Chained per-call timings,
+// 2048 queries.
+func relativePrefillTileRows(keys, window int, architecture string) int {
+	generation, size := mlx.AppleGPU(architecture)
+	switch {
+	case generation < 17:
+		// The core is compute bound there.
+		return 16
+	case window < keys:
+		if size == 'g' {
+			return 32
+		}
+		return 16
+	case size == 'd' && keys <= 16384:
+		return 16
+	case size == 'p' && keys <= 8192:
+		// A18 Pro: 3.7% slower at 4K keys, 1.6% at 8K; 3.8% faster at 16K.
+		return 16
+	}
+	return 32
+}
+
 // Stock FP32 SDPA retains FP32 probabilities in the value product. Round each
 // reverse tile's unnormalized probabilities to BF16 while preserving FP32 normalization.
 var relativeAttentionBF16Probabilities = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "inkling2_relative_attention_bf16_probabilities",
-	Inputs:  []string{"query", "key", "value", "table", "sink", "scale", "shape"},
+	Inputs:  []string{"query", "key", "value", "table", "sink", "scale", "shape", "projection"},
 	Outputs: []string{"out"},
 	Metal: mlx.KernelSource{Header: `
 #include <metal_tensor>
@@ -174,7 +235,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 using dims = dextents<int, 2>;
 using strides = array<int, 2>;
-constexpr int rows = 16, width = 128, channels = width / Groups;
+constexpr int rows = Rows, width = 128, channels = width / Groups;
 constexpr matmul2d_descriptor dotShape(rows, channels, width, false, true, true);
 constexpr matmul2d_descriptor valueShape(rows, channels, width, false, false, true);
 matmul2d<dotShape, execution_simdgroup> dot;
@@ -211,12 +272,30 @@ for (int block = newest; block >= oldest; --block) {
     for (int r = group; r < rows; r += Groups) {
         const int queryRow = rowStart + r, row = head * Queries + queryRow;
         float score[4], localMax = -INFINITY;
+        // InlineBias: table holds each row's RelDim rounded relative profile
+        // and projection the transposed [Distances, RelDim] projection; the
+        // bias is the prologue's fma chain and BF16 rounding, recomputed.
+        float profile[RelDim];
+        // Blocks past the table's reach carry no bias; skip their profile loads.
+        const bool biased = queryStart - (block * width + width - 1) < Distances;
+        if (InlineBias && biased && queryRow < Queries) {
+            for (int c = 0; c < RelDim; ++c) profile[c] = float(table[row * RelDim + c]);
+       }
         for (int j = 0; j < 4; ++j) {
             const int col = lane + j * 32, keyIndex = block * width + col;
             const int distance = queryStart + r - keyIndex;
             score[j] = -INFINITY;
             if (queryRow < Queries && keyIndex >= Leading && distance >= 0 && distance < Window) {
-                const float relative = distance < Distances ? float(table[row * Distances + distance]) : 0;
+                float relative = 0;
+                if (distance < Distances) {
+                    if (InlineBias && biased) {
+                        float acc = 0.0f;
+                        for (int c = 0; c < RelDim; ++c) acc = fma(profile[c], float(projection[distance * RelDim + c]), acc);
+                        relative = float(bfloat(acc));
+                    } else {
+                        relative = float(table[row * Distances + distance]);
+                    }
+                }
                 score[j] = fma(tile[r * width + col], float(scale), relative);
             }
             localMax = max(localMax, score[j]);

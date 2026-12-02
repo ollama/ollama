@@ -418,13 +418,14 @@ if (Scaled) {
 
 // groupedShortMatmul multiplies up to three groups of rows by consecutive
 // column ranges of one BF16 weight [N, width]: columns below ends[0] read
-// group 0, those below ends[1] group 1 and the rest group 2. Row m of group g
-// starts at element g*groupStride + m*rowStride of x (FP32 or BF16). Each row
-// reduces in shortMatmul's order. With squares [3, rows, partials] from
+// group 0, those below ends[1] group 1 and the rest group 2. Row m of
+// group g starts at element g*groupStride + m*rowStride of x (FP32 or
+// BF16). Each row reduces in
+// shortMatmul's order. With squares [3, rows, partials] from
 // loopControllerGateNorm, the sums are scaled by that row's inverse RMS.
 // The result [rows, N] is BF16. It returns nil when the Metal kernel cannot run.
-func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]int, weight, squares *mlx.Array, epsilon float32) *mlx.Array {
-	if !mlx.MetalIsAvailable() || x == nil || weight == nil || weight.NumDims() != 2 || weight.DType() != mlx.DTypeBFloat16 ||
+func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]int, weight, scales, biases, squares *mlx.Array, epsilon float32) *mlx.Array {
+	if !mlx.MetalIsAvailable() || x == nil || weight == nil || weight.NumDims() != 2 ||
 		(x.DType() != mlx.DTypeFloat32 && x.DType() != mlx.DTypeBFloat16) || rows < 1 {
 		return nil
 	}
@@ -432,10 +433,13 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 		return nil
 	}
 	columns, width := weight.Dim(0), weight.Dim(1)
-	if width%8 != 0 || rowStride < 0 || groupStride < 0 || rowStride%8 != 0 || groupStride%8 != 0 ||
+	if scales != nil || biases != nil || weight.DType() != mlx.DTypeBFloat16 || width%8 != 0 || uint64(weight.Size()) > math.MaxUint32 {
+		return nil
+	}
+	if rowStride < 0 || groupStride < 0 || rowStride%8 != 0 || groupStride%8 != 0 ||
 		ends[0] < 0 || ends[0] > ends[1] || ends[1] > columns ||
 		2*groupStride+(rows-1)*rowStride+width > x.Size() || uint64(x.Size()) > math.MaxUint32 ||
-		uint64(weight.Size()) > math.MaxUint32 || uint64(rows)*uint64(columns) > math.MaxUint32 {
+		uint64(rows)*uint64(columns) > math.MaxUint32 {
 		return nil
 	}
 	scaled, partials := 0, 1
@@ -445,6 +449,9 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 			return nil
 		}
 		scaled, partials = 1, squares.Dim(2)
+	} else if scales != nil {
+		// The unscaled kernel binds scales in the squares slot but never reads it.
+		squares = scales
 	} else {
 		// The unscaled kernel binds weight in the squares slot but never reads it.
 		squares = weight
@@ -488,11 +495,8 @@ func groupedShortMatmulRuns(rows int, architecture string) bool {
 	return true
 }
 
-var groupedShortMatmulKernel = mlx.NewKernel(mlx.KernelSpec{
-	Name:    "inkling2_grouped_short_matmul",
-	Inputs:  []string{"x", "squares", "weight"},
-	Outputs: []string{"y"},
-	Metal: mlx.KernelSource{Header: load8Header, Source: `
+// The grouped short matmul's Metal source.
+const groupedShortMatmulSource = `
 const uint columns = weight_shape[0];
 const uint lane = thread_index_in_simdgroup;
 const uint col = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup;
@@ -521,5 +525,11 @@ for (uint m = 0; m < Rows && base + m < Total; ++m) {
     }
     if (lane == 0) y[(base + m) * columns + col] = bfloat(sum);
 }
-`},
+`
+
+var groupedShortMatmulKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_grouped_short_matmul",
+	Inputs:  []string{"x", "squares", "weight"},
+	Outputs: []string{"y"},
+	Metal:   mlx.KernelSource{Header: load8Header, Source: groupedShortMatmulSource},
 })

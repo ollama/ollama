@@ -79,3 +79,57 @@ func TestNVFP4SwiGLUQuantizeWidths(t *testing.T) {
 		})
 	}
 }
+
+// TestNVFP4SwiGLUQuantizeStagedExact runs the staged wide-chunk kernel against
+// the original on identical inputs at prefill route counts: the staging only
+// changes how memory is read, so every value and row maximum must match bit
+// for bit.
+func TestNVFP4SwiGLUQuantizeStagedExact(t *testing.T) {
+	const routes, width, stride, maxProduct = 4096, 1152, 1, 1536
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("requires Metal")
+		}
+		mlx.Scoped(func() {
+			for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
+				inner := patternArray(dtype, []int{routes, 2 * width}, 0, 1.0/19, 397, 15011)
+				xmax := patternArray(mlx.DTypeFloat32, []int{routes}, 4, 0.5, 3, 13)
+				maxima := patternArray(mlx.DTypeFloat32, []int{16}, 9, 0.5, 5, 13)
+				ids := make([]uint32, routes)
+				for i := range ids {
+					ids[i] = uint32(i*7) % 16
+				}
+				idArray := mlx.FromValues(ids, routes)
+				scores := patternArray(mlx.DTypeFloat32, []int{routes}, 1.2, 0.1, 7, 23)
+				denominator := mlx.FromValue(float32(2688))
+				for _, out := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
+					keep := swigluStageRoutes
+					swigluStageRoutes = 1 << 30
+					plainValues, plainMax := nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, idArray, scores, stride, 4, 25, maxProduct, out)
+					swigluStageRoutes = 0
+					stagedValues, stagedMax := nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, idArray, scores, stride, 4, 25, maxProduct, out)
+					swigluStageRoutes = keep
+					if plainValues == nil || stagedValues == nil {
+						t.Fatalf("dtype %v out %v: a kernel declined", dtype, out)
+					}
+					mlx.Eval(plainValues, stagedValues, plainMax, stagedMax)
+					diff := mlx.Sub(stagedValues, plainValues).Abs().Reshape(-1).MaxAxis(0, false).AsType(mlx.DTypeFloat32)
+					if d := diff.Floats()[0]; d > 0 {
+						got, want := stagedValues.Reshape(-1).AsType(mlx.DTypeFloat32).Floats(), plainValues.Reshape(-1).AsType(mlx.DTypeFloat32).Floats()
+						same := 0
+						for i := range got {
+							if got[i] == want[i] {
+								same++
+							}
+						}
+						t.Errorf("dtype %v out %v: staged values differ, max abs %v, %d of %d match", dtype, out, d, same, len(got))
+					}
+					maxDiff := mlx.Sub(stagedMax, plainMax).Abs().Reshape(-1).MaxAxis(0, false)
+					if d := maxDiff.Floats()[0]; d > 0 {
+						t.Errorf("dtype %v out %v: staged maxima differ, max abs %v", dtype, out, d)
+					}
+				}
+			}
+		})
+	})
+}

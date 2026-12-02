@@ -51,6 +51,44 @@ func routeSigmoidTopK(logits, bias *mlx.Array, topK int, scale float32) (indices
 	return out[0], out[1]
 }
 
+// routerTopKHeader holds the sigmoid top-k selection's shared arithmetic:
+// the two-launch kernel and the fused one must rank and weight experts
+// identically.
+const routerTopKHeader = `
+inline float log_sigmoid(float x) {
+    return -(metal::max(-x, 0.0f) + metal::precise::log(1.0f + metal::precise::exp(-metal::fabs(x))));
+}
+inline float route_gate(float logit) {
+    return 1.0f / (1.0f + metal::precise::exp(-logit));
+}
+// route_score adds the optional bias, with NaN ranked last so the ranks
+// stay a permutation and every slot is chosen.
+inline float route_score(float gate, float bias, int hasBias) {
+    float score = hasBias ? gate + bias : gate;
+    return isnan(score) ? -INFINITY : score;
+}
+// route_weight is a chosen gate's share of the chosen gates' total; when a
+// chosen gate underflowed (logits below about -87) and lost its share, the
+// log-sigmoids are normalized relative to the largest instead.
+inline float route_weight(uint topK, const threadgroup float* gates, const threadgroup float* logits, uint e) {
+    float total = 0.0f;
+    bool underflow = false;
+    for (uint k = 0; k < topK; ++k) {
+        total += gates[k];
+        underflow = underflow || gates[k] < FLT_MIN;
+    }
+    float weight = gates[e] / total;
+    if (underflow) {
+        float top = -INFINITY;
+        for (uint k = 0; k < topK; ++k) top = max(top, log_sigmoid(logits[k]));
+        float sum = 0.0f;
+        for (uint k = 0; k < topK; ++k) sum += metal::precise::exp(log_sigmoid(logits[k]) - top);
+        weight = metal::precise::exp(log_sigmoid(logits[e]) - top) / sum;
+    }
+    return weight;
+}
+`
+
 // Model-owned kernels carry the model name so JIT'd kernel names cannot
 // collide with kernels from other packages.
 var routeSigmoidTopKKernel = mlx.NewKernel(mlx.KernelSpec{
@@ -60,14 +98,13 @@ var routeSigmoidTopKKernel = mlx.NewKernel(mlx.KernelSpec{
 	Metal: mlx.KernelSource{Source: `
 uint row = threadgroup_position_in_grid.y, e = thread_index_in_threadgroup;
 float logit = logits[row * Experts + e];
-float gate = 1.0f / (1.0f + metal::precise::exp(-logit));
-float score = HasBias ? gate + bias[e] : gate;
+const float gate = route_gate(logit);
 threadgroup float ranked[Experts];
 threadgroup float chosenGate[TopK];
 threadgroup float chosenLogit[TopK];
 threadgroup uint chosen[TopK];
 // NaN ranks last, so the ranks stay a permutation and every slot is chosen.
-score = isnan(score) ? -INFINITY : score;
+const float score = route_score(gate, bias[e], HasBias);
 ranked[e] = score;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 // An expert's rank counts the experts ahead of it: higher scores, and equal
@@ -84,28 +121,9 @@ if (rank < TopK) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (e < TopK) {
-    float total = 0.0f;
-    bool underflow = false;
-    for (uint k = 0; k < TopK; ++k) {
-        total += chosenGate[k];
-        underflow = underflow || chosenGate[k] < FLT_MIN;
-    }
-    float weight = chosenGate[e] / total;
-    if (underflow) {
-        // A chosen gate underflowed (logits below about -87) and lost its
-        // share, so normalize the log-sigmoids relative to the largest instead.
-        float top = -INFINITY;
-        for (uint k = 0; k < TopK; ++k) top = max(top, log_sigmoid(chosenLogit[k]));
-        float sum = 0.0f;
-        for (uint k = 0; k < TopK; ++k) sum += metal::precise::exp(log_sigmoid(chosenLogit[k]) - top);
-        weight = metal::precise::exp(log_sigmoid(chosenLogit[e]) - top) / sum;
-    }
+    const float weight = route_weight(TopK, chosenGate, chosenLogit, e);
     indices[row * TopK + e] = chosen[e];
     weights[row * TopK + e] = weight * as_type<float>(ScaleBits);
 }
-`, Header: `
-inline float log_sigmoid(float x) {
-    return -(metal::max(-x, 0.0f) + metal::precise::log(1.0f + metal::precise::exp(-metal::fabs(x))));
-}
-`},
+`, Header: routerTopKHeader},
 })

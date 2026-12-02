@@ -18,26 +18,31 @@ func shortGatherRuns(mode string, rows int, perRoute bool, architecture string) 
 	return ok
 }
 
-// shortGatherBank returns random packed weights and block scales without NaN
-// encodings for an expert bank of either format.
+// shortGatherBank returns pseudo-random packed weights and block scales
+// without NaN encodings for an expert bank of either format, hashed on the
+// device from one seed so Inkling-sized banks stay cheap under -race.
 func shortGatherBank(random *rand.Rand, mode string, experts, channels, width int) (weight, scales *mlx.Array) {
-	perWord, group, scale := 8, 16, func() uint8 { return uint8(40 + random.IntN(24)) }
+	perWord, group, base, span, keep := 8, 16, uint32(40), uint32(24), ^uint32(0)
 	if mode == "mxfp8" {
-		perWord, group, scale = 4, 32, func() uint8 { return uint8(120 + random.IntN(12)) }
+		// Clear one exponent bit of each E4M3 byte so none is NaN.
+		perWord, group, base, span, keep = 4, 32, 120, 12, ^uint32(0x40404040)
 	}
-	words := make([]uint32, experts*channels*width/perWord)
-	for i := range words {
-		words[i] = random.Uint32()
-		if mode == "mxfp8" {
-			// Clear one exponent bit of each E4M3 byte so none is NaN.
-			words[i] &^= 0x40404040
-		}
-	}
-	blocks := make([]uint8, experts*channels*width/group)
-	for i := range blocks {
-		blocks[i] = scale()
-	}
-	return mlx.FromValues(words, experts, channels, width/perWord), mlx.FromValues(blocks, experts, channels, width/group)
+	seed := random.Uint32()
+	words := hashedWords(seed, experts*channels*width/perWord).BitwiseAnd(uint32Scalar(keep))
+	blocks := hashedWords(seed+1, experts*channels*width/group).Remainder(uint32Scalar(span)).Add(uint32Scalar(base))
+	return words.Reshape(experts, channels, width/perWord), blocks.AsType(mlx.DTypeUint8).Reshape(experts, channels, width/group)
+}
+
+// hashedWords returns n pseudo-random uint32 words: a multiply-xorshift hash
+// of each index offset by seed.
+func hashedWords(seed uint32, n int) *mlx.Array {
+	x := mlx.Arange(0, float64(n), 1, mlx.DTypeUint32).Add(uint32Scalar(seed)).Multiply(uint32Scalar(0x9e3779b1))
+	x = x.BitwiseXor(x.RightShift(uint32Scalar(15))).Multiply(uint32Scalar(0x85ebca77))
+	return x.BitwiseXor(x.RightShift(uint32Scalar(13)))
+}
+
+func uint32Scalar(v uint32) *mlx.Array {
+	return mlx.FromValues([]uint32{v}, 1)
 }
 
 // shortGatherRoutes picks topK distinct experts per row. Spread routes never
@@ -181,15 +186,16 @@ func TestShortGatherQMMDispatch(t *testing.T) {
 				if !ok {
 					continue
 				}
-				kernel := shortGatherNVFP4
+				variants := gatherDecodeVariants()
+				kernel := variants.nvfp4
 				inputs := []string{"x", "weight", "scales", "indices"}
 				if mode == "mxfp8" {
-					kernel = shortGatherMXFP8
+					kernel = variants.mxfp8
 					if routes > 128 {
-						kernel = shortGatherMXFP8Table
+						kernel = variants.mxfp8Table
 					}
 				} else if routes > 128 {
-					kernel = shortGatherNVFP4Table
+					kernel = variants.nvfp4Table
 				}
 				if routes > 128 {
 					inputs = append(inputs, "route_table")

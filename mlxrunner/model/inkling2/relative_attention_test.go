@@ -154,7 +154,8 @@ func TestRelativeAttentionLongHistories(t *testing.T) {
 			t.Skip("requires an Apple GPU")
 		}
 		scale := float32(1 / math.Sqrt(128))
-		for _, keys := range []int{9000, 20000, 40000} {
+		// The base partition count up to 16K keys, twice it past.
+		for _, keys := range []int{9000, 20000} {
 			for _, queries := range []int{1, 3, 8} {
 				mlx.Scoped(func() {
 					q, k, v, table, sink := relativeAttentionTestInputs(queries, keys, 24, 8, 128, 1024)

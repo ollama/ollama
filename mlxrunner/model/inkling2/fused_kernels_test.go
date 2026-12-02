@@ -188,7 +188,7 @@ func TestFusedLoopControllers(t *testing.T) {
 				if plain == nil || scaled == nil {
 					t.Fatal("gate kernel did not run")
 				}
-				projected := groupedShortMatmul(scaled, rows, width, rows*width, ends, stack, squares, 1e-6)
+				projected := groupedShortMatmul(scaled, rows, width, rows*width, ends, stack, nil, nil, squares, 1e-6)
 				if projected == nil {
 					t.Fatal("grouped product did not run")
 				}
@@ -344,7 +344,7 @@ func TestFusedGroupedShortMatmulMatchesShortMatmul(t *testing.T) {
 		stack := patternArray(mlx.DTypeBFloat16, []int{3000, width}, 0, 0.01, 19, 227)
 		x := patternArray(mlx.DTypeBFloat16, []int{rows, 3, width}, 0.02, 0.05, 13, 229)
 		ends := [2]int{1000, 2100}
-		got := groupedShortMatmul(x, rows, 3*width, width, ends, stack, nil, 0)
+		got := groupedShortMatmul(x, rows, 3*width, width, ends, stack, nil, nil, nil, 0)
 		if got == nil {
 			t.Fatal("grouped product did not run")
 		}
@@ -373,7 +373,7 @@ func TestFusedGroupedShortMatmulRejects(t *testing.T) {
 		}
 		valid := call{mlx.Zeros(mlx.DTypeBFloat16, rows, 3, width), rows, 3 * width, width, [2]int{1000, 2100}, mlx.Zeros(mlx.DTypeFloat32, 3, rows, width/128)}
 		run := func(c call) *mlx.Array {
-			return groupedShortMatmul(c.x, c.rows, c.rowStride, c.groupStride, c.ends, weight, c.squares, 1e-6)
+			return groupedShortMatmul(c.x, c.rows, c.rowStride, c.groupStride, c.ends, weight, nil, nil, c.squares, 1e-6)
 		}
 		if mlx.MetalIsAvailable() && run(valid) == nil {
 			t.Fatal("valid inputs declined")

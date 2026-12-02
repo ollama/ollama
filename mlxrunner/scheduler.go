@@ -856,7 +856,11 @@ func (s *batchScheduler) decodePlain(ready []*batchSlot) error {
 	tokens := mlx.Concatenate(ids, 0).Reshape(len(slots), 1)
 	b := &batch.Batch{InputIDs: tokens, SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout}
 	hidden, aux := s.r.Model.Forward(b, layers)
-	logits := s.r.Model.Unembed(hidden)
+	masked := false
+	for _, d := range decoders {
+		masked = masked || s.r.grammarEngine.hasGrammar(d.grammars)
+	}
+	logits := s.r.shortListUnembed(hidden, masked, slotIDs...)
 	constrained := false
 	for i, d := range decoders {
 		if d.spec != nil {
