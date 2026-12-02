@@ -249,7 +249,7 @@ type EmbeddingUsage struct {
 func NewError(code int, message string) ErrorResponse {
 	var etype string
 	switch code {
-	case http.StatusBadRequest:
+	case http.StatusBadRequest, http.StatusUnauthorized:
 		etype = "invalid_request_error"
 	case http.StatusNotFound:
 		etype = "not_found_error"

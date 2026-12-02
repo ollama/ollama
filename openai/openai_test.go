@@ -531,6 +531,7 @@ func TestNewError(t *testing.T) {
 		want string
 	}{
 		{400, "invalid_request_error"},
+		{401, "invalid_request_error"},
 		{404, "not_found_error"},
 		{500, "api_error"},
 	}
