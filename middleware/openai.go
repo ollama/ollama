@@ -3,7 +3,6 @@ package middleware
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -386,7 +385,7 @@ func CompletionsMiddleware() gin.HandlerFunc {
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            "cmpl-" + rand.Text(),
+			id:            openai.GenerateCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -479,7 +478,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            "chatcmpl-" + rand.Text(),
+			id:            openai.GenerateChatCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -1266,8 +1265,8 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		c.Request.Body = io.NopCloser(&b)
 
-		responseID := "resp_" + rand.Text()
-		itemID := "msg_" + rand.Text()
+		responseID := openai.GenerateResponseID()
+		itemID := openai.GenerateMessageID()
 
 		w := &ResponsesWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},

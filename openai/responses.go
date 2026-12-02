@@ -2178,3 +2178,11 @@ func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []Respo
 
 	return events
 }
+
+func GenerateResponseID() string {
+	return "resp_" + rand.Text()
+}
+
+func GenerateMessageID() string {
+	return "msg_" + rand.Text()
+}
