@@ -1673,7 +1673,7 @@ Generate embeddings from a model
 
 ### Parameters
 
-- `model`: name of model to generate embeddings from
+- `model`: (required) name of model to generate embeddings from
 - `input`: text or list of text to generate embeddings for. To embed media (images or audio) alongside text on models that accept multimodal embeddings, each entry may instead be an object with any of `text` (string), `image` (base64-encoded bytes), `audio` (base64-encoded bytes). In a list, entries can mix plain strings and such objects; each object owns its own media. `video` is not currently accepted.
 
 Advanced parameters:
@@ -1758,6 +1758,27 @@ curl http://localhost:11434/api/embed -d '{
     {"audio": "UklGRiQAAABXQVZF..."}
   ]
 }'
+```
+
+#### Load a model
+
+If `input` is empty or omitted, the model will be loaded into memory.
+
+##### Request
+
+```shell
+curl http://localhost:11434/api/embed -d '{
+  "model": "all-minilm"
+}'
+```
+
+##### Response
+
+```json
+{
+  "model": "all-minilm",
+  "embeddings": []
+}
 ```
 
 ## List Running Models
