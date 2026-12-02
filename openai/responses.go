@@ -1218,8 +1218,8 @@ func convertResponsesContent(contents []ResponsesContent) (string, []api.ImageDa
 
 // convertResponsesContentMessages converts content parts into one or more
 // messages. Images are rendered ahead of their message's text, so an image
-// that follows text starts a new message. Trailing images stay with the
-// preceding text.
+// that follows text starts a new message. Text followed only by images stays
+// one message; otherwise trailing images keep their own message.
 func convertResponsesContentMessages(contents []ResponsesContent) ([]api.Message, error) {
 	messages := []api.Message{{}}
 
@@ -1258,9 +1258,9 @@ func convertResponsesContentMessages(contents []ResponsesContent) ([]api.Message
 		}
 	}
 
-	if last := messages[len(messages)-1]; len(messages) > 1 && last.Content == "" {
-		messages = messages[:len(messages)-1]
-		messages[len(messages)-1].Images = append(messages[len(messages)-1].Images, last.Images...)
+	if len(messages) == 2 && len(messages[0].Images) == 0 && messages[1].Content == "" {
+		messages[0].Images = messages[1].Images
+		messages = messages[:1]
 	}
 
 	return messages, nil

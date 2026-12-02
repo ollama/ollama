@@ -597,12 +597,11 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 		messages = append(messages, toolResults...)
 	}
 
-	// trailing images stay with the preceding text
-	if len(leading) > 0 && textContent.Len() == 0 {
-		last := leading[len(leading)-1]
-		leading = leading[:len(leading)-1]
-		textContent.WriteString(last.Content)
-		images = append(last.Images, images...)
+	// text followed only by images stays one message. Otherwise trailing
+	// images keep their own message so each image stays in place.
+	if len(leading) == 1 && len(leading[0].Images) == 0 && textContent.Len() == 0 {
+		textContent.WriteString(leading[0].Content)
+		leading = nil
 	}
 	messages = append(messages, leading...)
 

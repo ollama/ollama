@@ -371,48 +371,56 @@ func TestFromMessagesRequest_InterleavedImages(t *testing.T) {
 			Data:      testImage,
 		},
 	}
+	text := func(s string) ContentBlock { return ContentBlock{Type: "text", Text: ptr(s)} }
 
-	req := MessagesRequest{
-		Model:     "test-model",
-		MaxTokens: 1024,
-		Messages: []MessageParam{
-			{
-				Role: "user",
-				Content: []ContentBlock{
-					{Type: "text", Text: ptr("before ")},
-					image,
-					{Type: "text", Text: ptr("middle ")},
-					image,
-					{Type: "text", Text: ptr("after")},
-					image,
-				},
-			},
-		},
-	}
-
-	result, err := FromMessagesRequest(req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	type message struct {
+		content string
+		images  int
 	}
 
 	// images are rendered ahead of their message's text, so each image
-	// followed by text must start the message holding that text
-	want := []struct {
-		content string
-		images  int
+	// followed by text must start the message holding that text, and a
+	// trailing image keeps its own message unless only one text run precedes it
+	cases := []struct {
+		name    string
+		content []ContentBlock
+		want    []message
 	}{
-		{"before ", 0},
-		{"middle ", 1},
-		{"after", 2},
+		{
+			name:    "text and images",
+			content: []ContentBlock{text("before "), image, text("middle "), image, text("after"), image},
+			want:    []message{{"before ", 0}, {"middle ", 1}, {"after", 1}, {"", 1}},
+		},
+		{
+			name:    "image, text, image",
+			content: []ContentBlock{image, text("A"), image},
+			want:    []message{{"A", 1}, {"", 1}},
+		},
 	}
-	if len(result.Messages) != len(want) {
-		t.Fatalf("expected %d messages, got %d", len(want), len(result.Messages))
-	}
-	for i, w := range want {
-		msg := result.Messages[i]
-		if msg.Role != "user" || msg.Content != w.content || len(msg.Images) != w.images {
-			t.Errorf("message %d = {role %q, content %q, images %d}, want {role user, content %q, images %d}", i, msg.Role, msg.Content, len(msg.Images), w.content, w.images)
-		}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := MessagesRequest{
+				Model:     "test-model",
+				MaxTokens: 1024,
+				Messages:  []MessageParam{{Role: "user", Content: tc.content}},
+			}
+
+			result, err := FromMessagesRequest(req)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(result.Messages) != len(tc.want) {
+				t.Fatalf("expected %d messages, got %d", len(tc.want), len(result.Messages))
+			}
+			for i, w := range tc.want {
+				msg := result.Messages[i]
+				if msg.Role != "user" || msg.Content != w.content || len(msg.Images) != w.images {
+					t.Errorf("message %d = {role %q, content %q, images %d}, want {role user, content %q, images %d}", i, msg.Role, msg.Content, len(msg.Images), w.content, w.images)
+				}
+			}
+		})
 	}
 }
 
