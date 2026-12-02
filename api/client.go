@@ -266,6 +266,22 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	return nil
 }
 
+func (c *Client) streamGeneration(ctx context.Context, path string, req any, requireDone bool, fn func([]byte) (bool, error)) error {
+	var done bool
+	err := c.stream(ctx, http.MethodPost, path, req, func(data []byte) error {
+		finished, err := fn(data)
+		done = done || finished
+		return err
+	})
+	if err != nil || !requireDone || done {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("generation stream ended before receiving done: %w", io.ErrUnexpectedEOF)
+}
+
 // GenerateResponseFunc is a function that [Client.Generate] invokes every time
 // a response is received from the service. If this function returns an error,
 // [Client.Generate] will stop generating and return this error.
@@ -275,13 +291,14 @@ type GenerateResponseFunc func(GenerateResponse) error
 // be populated with prompt details. fn is called for each response (there may
 // be multiple responses, e.g. in case streaming is enabled).
 func (c *Client) Generate(ctx context.Context, req *GenerateRequest, fn GenerateResponseFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/generate", req, func(bts []byte) error {
+	requireDone := req != nil && !req.DebugRenderOnly && (req.Stream == nil || *req.Stream)
+	return c.streamGeneration(ctx, "/api/generate", req, requireDone, func(bts []byte) (bool, error) {
 		var resp GenerateResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Done, fn(resp)
 	})
 }
 
@@ -295,13 +312,14 @@ type ChatResponseFunc func(ChatResponse) error
 // fn is called for each response (there may be multiple responses, e.g. if case
 // streaming is enabled).
 func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn ChatResponseFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/chat", req, func(bts []byte) error {
+	requireDone := req != nil && !req.DebugRenderOnly && (req.Stream == nil || *req.Stream)
+	return c.streamGeneration(ctx, "/api/chat", req, requireDone, func(bts []byte) (bool, error) {
 		var resp ChatResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Done, fn(resp)
 	})
 }
 

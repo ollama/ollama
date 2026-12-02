@@ -3266,7 +3266,10 @@ func TestLoadOrUnloadModel_CloudModelAuth(t *testing.T) {
 						}
 					}
 				case "/api/generate":
-					w.WriteHeader(http.StatusOK)
+					w.Header().Set("Content-Type", "application/json")
+					if err := json.NewEncoder(w).Encode(api.GenerateResponse{Model: tt.model, Done: true, DoneReason: "load"}); err != nil {
+						t.Errorf("encode model load response: %v", err)
+					}
 				default:
 					http.NotFound(w, r)
 				}

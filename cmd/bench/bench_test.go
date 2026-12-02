@@ -314,7 +314,7 @@ func TestBenchmarkModel_Timeout(t *testing.T) {
 	}
 }
 
-func TestBenchmarkModel_NoMetrics(t *testing.T) {
+func TestBenchmarkModel_IncompleteResponse(t *testing.T) {
 	fOpt := createTestFlagOptions()
 
 	server := createMockOllamaServer(t, mockServerOptions{
@@ -322,7 +322,6 @@ func TestBenchmarkModel_NoMetrics(t *testing.T) {
 			{
 				Model:   "test-model",
 				Message: api.Message{Role: "assistant", Content: "test response"},
-				Done:    false, // Never sends Done=true
 			},
 		},
 	})
@@ -337,8 +336,8 @@ func TestBenchmarkModel_NoMetrics(t *testing.T) {
 		}
 	})
 
-	if !strings.Contains(output, "ERROR: No metrics received") {
-		t.Errorf("Expected no metrics error message, got: %s", output)
+	if !strings.Contains(output, "generation stream ended before receiving done") {
+		t.Errorf("Expected incomplete stream error, got: %s", output)
 	}
 }
 
