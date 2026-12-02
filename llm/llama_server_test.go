@@ -253,6 +253,88 @@ func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 	}
 }
 
+func TestLlamaServerStreamFailure(t *testing.T) {
+	streams := []struct {
+		path  string
+		chunk string
+	}{
+		{"/completion", `{"content":"partial","stop":false}`},
+		{"/v1/chat/completions", `{"choices":[{"delta":{"content":"partial"}}]}`},
+	}
+	cases := []struct {
+		name    string
+		event   string
+		wantErr string
+		wantOOM bool
+	}{
+		{"error event", `{"error":{"message":"grammar stack is empty"}}`, "grammar stack is empty", false},
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", true},
+		{"missing final chunk", "", "stream ended without a final response", false},
+	}
+
+	for _, stream := range streams {
+		for _, tc := range cases {
+			t.Run(strings.TrimPrefix(stream.path, "/")+"/"+tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/health":
+						fmt.Fprint(w, `{"status":"ok"}`)
+					case stream.path:
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
+						if tc.event != "" {
+							fmt.Fprintf(w, "data: %s\n\n", tc.event)
+						}
+					default:
+						t.Errorf("unexpected path: %s", r.URL.Path)
+					}
+				}))
+				defer srv.Close()
+
+				status := &StatusWriter{}
+				status.SetLastError("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
+				runner := &llamaServerRunner{
+					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+					cmd:     fakeRunningCmd(),
+					sem:     semaphore.NewWeighted(1),
+					status:  status,
+					options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+				}
+
+				var content []string
+				var done bool
+				collect := func(text string, final bool) {
+					content = append(content, text)
+					done = done || final
+				}
+				opts := api.DefaultOptions()
+				var err error
+				if stream.path == "/completion" {
+					err = runner.Completion(t.Context(), CompletionRequest{Prompt: "test", Options: &opts}, func(cr CompletionResponse) {
+						collect(cr.Content, cr.Done)
+					})
+				} else {
+					err = runner.Chat(t.Context(), ChatRequest{
+						Messages: []api.Message{{Role: "user", Content: "test"}},
+						Options:  &opts,
+					}, func(cr ChatResponse) {
+						collect(cr.Message.Content, cr.Done)
+					})
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want %q", err, tc.wantErr)
+				}
+				if IsOutOfMemory(err) != tc.wantOOM {
+					t.Fatalf("IsOutOfMemory(%q) = %v, want %v", err, IsOutOfMemory(err), tc.wantOOM)
+				}
+				if done || !slices.Equal(content, []string{"partial"}) {
+					t.Fatalf("content = %q, done = %t; want partial output without a final callback", content, done)
+				}
+			})
+		}
+	}
+}
+
 func TestLlamaServerCompletionPromptEvalCountIncludesCache(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
