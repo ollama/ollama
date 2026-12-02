@@ -1,13 +1,16 @@
 package mlx
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 // ShortGatherQMM returns GatherQMM(x, weight, scales, nil, nil, indices, true,
 // group, bits, mode, nil, false) for NVFP4 (16, 4) or MXFP8 (32, 8) expert
 // banks, reading each selected expert's weights once for all the routes that
 // select it instead of once per route. indices [rows, topK] hold at most 128
-// routes. x is FP32 [rows, 1, 1, K], one vector per row, or
-// [rows, topK, 1, K], one per route. The FP32 result is [rows, topK, 1, N].
+// routes, or 512 on M5 and later. x is FP32 [rows, 1, 1, K],
+// one vector per row, or [rows, topK, 1, K], one per route. The FP32 result is [rows, topK, 1, N].
 // Each route keeps the lane order of GatherQMM's vector kernels, so its
 // result does not depend on the routes that share its expert. With
 // quantized activations, as Inkling's are, at its expert widths on M5 it
@@ -18,7 +21,15 @@ func ShortGatherQMM(x, weight, scales, indices *Array, mode string) *Array {
 	if !ok {
 		return nil
 	}
-	out, ok := plan.kernel.applyMetal(plan.launch([]*Array{x, weight, scales, indices}, nil,
+	inputs := []*Array{x, weight, scales, indices}
+	if plan.routes > 128 {
+		table := shortGatherRouteTableFor(indices, plan.chunk)
+		if table == nil {
+			return nil
+		}
+		inputs = append(inputs, table)
+	}
+	out, ok := plan.kernel.applyMetal(plan.launch(inputs, nil,
 		gpuOutputSpec{"short_gather_qmm", []int32{int32(plan.rows), int32(plan.topK), 1, int32(plan.channels)}, DTypeFloat32}))
 	if !ok {
 		return nil
@@ -46,7 +57,17 @@ func ShortGatherNVFP4SwiGLU(x, weight, scales, indices, xmax, maxima, denominato
 	}
 	// Kernels index every input; a 0-d array would arrive as a scalar.
 	denominator = denominator.Reshape(1)
-	out, ok := shortGatherNVFP4SwiGLU.applyMetal(plan.launch([]*Array{x, weight, scales, indices, xmax, maxima, denominator, scores},
+	kernel := shortGatherNVFP4SwiGLU
+	inputs := []*Array{x, weight, scales, indices, xmax, maxima, denominator, scores}
+	if plan.routes > 128 {
+		table := shortGatherRouteTableFor(indices, plan.chunk)
+		if table == nil {
+			return nil
+		}
+		kernel = shortGatherNVFP4SwiGLUTable
+		inputs = append(inputs, table)
+	}
+	out, ok := kernel.applyMetal(plan.launch(inputs,
 		[]gpuIntArg{
 			{"XmaxStride", xmaxStride},
 			{"MaxProduct", maxProduct},
@@ -121,7 +142,16 @@ func planShortGather(x, weight, scales, indices *Array, mode string) (shortGathe
 	p := shortGatherPlan{rows: indices.Dim(0), topK: indices.Dim(1), width: x.Dim(3), channels: weight.Dim(1), lanes: 8}
 	experts := weight.Dim(0)
 	p.routes = p.rows * p.topK
-	if x.Dim(0) != p.rows || (x.Dim(1) != 1 && x.Dim(1) != p.topK) || p.routes < 1 || p.routes > 128 ||
+	arch := kernelArchitecture()
+	generation, _ := appleGPU(arch)
+	maxRoutes := 128
+	if generation >= 17 {
+		// Reuse the route scan across channel tiles for wider verification
+		// batches. Bound the temporary table and leave larger forwards
+		// on the stock gather.
+		maxRoutes = 512
+	}
+	if x.Dim(0) != p.rows || (x.Dim(1) != 1 && x.Dim(1) != p.topK) || p.routes < 1 || p.routes > maxRoutes ||
 		experts < 1 || scales.Dim(0) != experts || scales.Dim(1) != p.channels {
 		return shortGatherPlan{}, false
 	}
@@ -131,18 +161,23 @@ func planShortGather(x, weight, scales, indices *Array, mode string) (shortGathe
 			return shortGatherPlan{}, false
 		}
 		p.kernel = shortGatherNVFP4
+		if p.routes > 128 {
+			p.kernel = shortGatherNVFP4Table
+		}
 	case "mxfp8":
 		if p.width%32 != 0 || weight.Dim(2) != p.width/4 || scales.Dim(2) != p.width/32 {
 			return shortGatherPlan{}, false
 		}
 		p.kernel = shortGatherMXFP8
+		if p.routes > 128 {
+			p.kernel = shortGatherMXFP8Table
+		}
 		if p.width%256 != 0 {
 			p.lanes = 4
 		}
 	default:
 		return shortGatherPlan{}, false
 	}
-	arch := kernelArchitecture()
 	tuning, ok := tuneShortGather(mode, p.rows, x.Dim(1) != 1, arch)
 	if !ok || p.channels%(tuning.outputs*tuning.simdgroups) != 0 {
 		return shortGatherPlan{}, false
@@ -169,6 +204,58 @@ func (p shortGatherPlan) launch(inputs []*Array, ints []gpuIntArg, output gpuOut
 		outputs:     []gpuOutputSpec{output},
 		grid:        [3]int{p.channels / p.outputs * 32, p.routes, 1},
 		threadGroup: [3]int{32 * p.simdgroups, 1, 1},
+	}
+}
+
+// shortGatherRouteTableFor computes each expert run once per launch. Each
+// row holds a count and up to chunk routes. Callers validate the indices.
+func shortGatherRouteTableFor(indices *Array, chunk int) *Array {
+	routes := indices.Size()
+	out, ok := shortGatherRouteTable.applyMetal(gpuLaunch{
+		inputs:      []*Array{indices},
+		ints:        []gpuIntArg{{"Chunk", chunk}},
+		outputs:     []gpuOutputSpec{{"table", []int32{int32(routes), int32(chunk + 1)}, DTypeUint32}},
+		grid:        [3]int{32, routes, 1},
+		threadGroup: [3]int{32, 1, 1},
+	})
+	if !ok {
+		return nil
+	}
+	return out[0]
+}
+
+var shortGatherRouteTable = &gpuKernel{
+	name:    "short_gather_route_table",
+	inputs:  []string{"indices"},
+	outputs: []string{"table"},
+	metal: gpuSource{header: shortGatherHeader, source: `
+const uint lane = thread_index_in_simdgroup, route = threadgroup_position_in_grid.y;
+uint routes[Chunk] = {};
+const uint count = expert_run<Chunk>(indices, indices_shape[0] * indices_shape[1],
+                                    route, uint(indices[route]), lane, routes);
+const uint offset = route * (Chunk + 1);
+if (lane < Chunk) table[offset + lane + 1] = routes[lane];
+if (lane == 0) table[offset] = count;
+`},
+}
+
+// The narrow variants retain their original bindings and shader. Only wider
+// launches bind a route table, so small batches do not pay for its preparation.
+var (
+	shortGatherNVFP4Table = newShortGatherTableKernel(shortGatherNVFP4,
+		shortGatherPrefix+shortGatherTableRun+shortGatherSuffix)
+	shortGatherMXFP8Table = newShortGatherTableKernel(shortGatherMXFP8,
+		shortGatherPrefix+shortGatherTableRun+shortGatherSuffix)
+	shortGatherNVFP4SwiGLUTable = newShortGatherTableKernel(shortGatherNVFP4SwiGLU,
+		shortGatherSwiGLUPrefix+shortGatherTableRun+shortGatherSwiGLUSuffix)
+)
+
+func newShortGatherTableKernel(base *gpuKernel, source string) *gpuKernel {
+	return &gpuKernel{
+		name:    base.name + "_table",
+		inputs:  append(slices.Clone(base.inputs), "route_table"),
+		outputs: base.outputs,
+		metal:   gpuSource{source: source, header: base.metal.header},
 	}
 }
 
@@ -236,7 +323,9 @@ inline float decode_e4m3(uchar bits) {
 // shortGatherSource is the kernel body shared by both formats. Each format's
 // gather_dots fills dots[out][j] in every lane for channel first + out of
 // route routes[j], j < count; lanes then store one value each.
-const shortGatherSource = `
+const shortGatherSource = shortGatherPrefix + shortGatherRun + shortGatherSuffix
+
+const shortGatherPrefix = `
 const uint channels = weight_shape[1];
 const uint route = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
 const uint first = (threadgroup_position_in_grid.x * Simdgroups + simdgroup_index_in_threadgroup) * Outputs;
@@ -246,18 +335,29 @@ if (expert >= uint(weight_shape[0])) {
     return;
 }
 uint routes[Chunk];
-const uint count = expert_run<Chunk>(indices, indices_shape[0] * indices_shape[1], route, expert, lane, routes);
+`
+
+const shortGatherRun = `const uint count = expert_run<Chunk>(indices, indices_shape[0] * indices_shape[1], route, expert, lane, routes);
 if (count == 0) return;
-float dots[Outputs][Chunk] = {};
+`
+
+const shortGatherTableRun = `const uint at = route * (Chunk + 1);
+const uint count = route_table[at];
+if (count == 0) return;
+for (uint i = 0; i < count; ++i) routes[i] = route_table[at + 1 + i];
+`
+
+const shortGatherSuffix = `float dots[Outputs][Chunk] = {};
 gather_dots<Chunk, Outputs, Chunk, Width, RowStep, Lanes>(count, x, weight, scales, ulong(expert) * channels + first,
                                                           routes, lane, dots);
 const uint j = lane / Outputs, out = lane % Outputs;
 if (j < count) y[ulong(pick_route(routes, j)) * channels + first + out] = pick_dot(dots, out, j);
 `
 
-// shortGatherSwiGLUSource is shortGatherSource for NVFP4 gate/up pairs
-// (Outputs is even): lane pair * count + j finishes route j's SwiGLU of a pair.
-const shortGatherSwiGLUSource = `
+// shortGatherSwiGLUSource finishes NVFP4 gate/up pairs with the same lane order.
+const shortGatherSwiGLUSource = shortGatherSwiGLUPrefix + shortGatherRun + shortGatherSwiGLUSuffix
+
+const shortGatherSwiGLUPrefix = `
 const uint channels = weight_shape[1];
 const uint route = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
 const uint first = (threadgroup_position_in_grid.x * Simdgroups + simdgroup_index_in_threadgroup) * Outputs;
@@ -267,9 +367,9 @@ if (expert >= uint(weight_shape[0])) {
     return;
 }
 uint routes[Chunk];
-const uint count = expert_run<Chunk>(indices, indices_shape[0] * indices_shape[1], route, expert, lane, routes);
-if (count == 0) return;
-float dots[Outputs][Chunk] = {};
+`
+
+const shortGatherSwiGLUSuffix = `float dots[Outputs][Chunk] = {};
 gather_dots<Chunk, Outputs, Chunk, Width, RowStep, Lanes>(count, x, weight, scales, ulong(expert) * channels + first,
                                                           routes, lane, dots);
 if (lane < count * (Outputs / 2)) {
