@@ -1657,7 +1657,7 @@ func TestLlamaServerTokenize(t *testing.T) {
 	}
 }
 
-func TestLlamaServerTokenizeDoesNotReuseIdleConnections(t *testing.T) {
+func TestLlamaServerTokenizeReusesIdleConnections(t *testing.T) {
 	var newConns atomic.Int64
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1679,14 +1679,23 @@ func TestLlamaServerTokenizeDoesNotReuseIdleConnections(t *testing.T) {
 	var portInt int
 	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
 
-	runner := &llamaServerRunner{port: portInt, cmd: fakeRunningCmd()}
+	runner := &llamaServerRunner{port: portInt, cmd: fakeRunningCmd(), client: newLlamaServerHTTPClient()}
 	for range 2 {
-		if _, err := runner.Tokenize(t.Context(), "hello world"); err != nil {
+		if _, err := runner.Tokenize(t.Context(), strings.Repeat("long prompt ", 8<<10)); err != nil {
 			t.Fatalf("Tokenize error: %v", err)
 		}
 	}
-	if got := newConns.Load(); got < 2 {
-		t.Fatalf("Tokenize reused an idle llama-server connection, new connections = %d", got)
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("Tokenize opened %d llama-server connections, want 1", got)
+	}
+	if err := runner.stopProcess(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Tokenize(t.Context(), "after stop"); err != nil {
+		t.Fatalf("Tokenize error: %v", err)
+	}
+	if got := newConns.Load(); got != 2 {
+		t.Fatalf("Tokenize opened %d llama-server connections after stop, want 2", got)
 	}
 }
 

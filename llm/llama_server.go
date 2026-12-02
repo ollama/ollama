@@ -219,8 +219,10 @@ type llamaServerLaunchConfig struct {
 func newLlamaServerHTTPClient() *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
-			DisableKeepAlives: true,
-			Proxy:             nil,
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 128,
+			IdleConnTimeout:     90 * time.Second,
+			Proxy:               nil,
 		},
 	}
 }
@@ -2810,6 +2812,9 @@ func (s *llamaServerRunner) Close() error {
 }
 
 func (s *llamaServerRunner) stopProcess() error {
+	if s.client != nil {
+		s.client.CloseIdleConnections()
+	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		if s.cmd.ProcessState != nil {
 			return nil
