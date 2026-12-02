@@ -47,12 +47,13 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 			}
 		}
 	}
-	if limit := envconfig.MLXCacheLimit(); limit > 0 {
-		s.r.snapshotLimitBytes = limit
+	cacheLimit := envconfig.MLXCacheLimit()
+	if cacheLimit > 0 {
+		s.r.snapshotLimitBytes = cacheLimit
 		overLimit := false
 		for _, c := range caches {
-			c.limitBytes = limit
-			overLimit = overLimit || c.pagedOutBytes > limit
+			c.limitBytes = cacheLimit
+			overLimit = overLimit || c.pagedOutBytes > cacheLimit
 		}
 		if overLimit {
 			mlx.DefaultStream().Synchronize()
@@ -61,7 +62,6 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 			}
 			mlx.ClearCache()
 		}
-		return
 	}
 	var observation discover.MemoryHeadroom
 	var err error
@@ -72,10 +72,14 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		observation, err = s.memory.Read()
 	}
 	if err != nil {
-		s.r.snapshotLimitBytes = maxPagedOutBytes / int64(max(1, s.r.parallel))
+		limit := maxPagedOutBytes / int64(max(1, s.r.parallel))
+		if cacheLimit > 0 {
+			limit = cacheLimit
+		}
+		s.r.snapshotLimitBytes = limit
 		overLimit := false
 		for _, c := range caches {
-			c.limitBytes = s.r.snapshotLimitBytes
+			c.limitBytes = limit
 			overLimit = overLimit || c.pagedOutBytes > c.limitBytes
 		}
 		if overLimit {
@@ -89,9 +93,16 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		}
 		return
 	}
-	s.r.snapshotLimitBytes = math.MaxInt64
-	for _, c := range caches {
-		c.limitBytes = math.MaxInt64
+	if cacheLimit > 0 {
+		s.r.snapshotLimitBytes = cacheLimit
+		for _, c := range caches {
+			c.limitBytes = cacheLimit
+		}
+	} else {
+		s.r.snapshotLimitBytes = math.MaxInt64
+		for _, c := range caches {
+			c.limitBytes = math.MaxInt64
+		}
 	}
 	// Active rows may need a copy before writing shared buffers. The idle-row
 	// allowance is measured during trimming because eviction can release it.
