@@ -288,8 +288,8 @@ func TestPrepareMediaErrors(t *testing.T) {
 // driveTestDecoder starts at the post-prefill boundary so decoder fixtures use
 // the production scheduler for emission, cancellation and completion.
 func driveTestDecoder(ctx context.Context, r *Runner, request request, session *cacheSession, d decoder, promptEval time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	// The package test timeout catches hangs. A per-request deadline would
+	// turn slow shader compilation on CI into a decoding failure.
 	request.Ctx = ctx
 	if session.cache == nil {
 		// Decoder fixtures own their caches directly; prefix retention has
