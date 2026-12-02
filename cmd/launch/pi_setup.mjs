@@ -47,6 +47,21 @@ async function configure({cwd, agentDir: override, model, args, offline, plugin,
     } else if (settings.drainErrors().length) {
         return; // The session will report Pi's settings diagnostic.
     }
+    let id = model;
+    const enabled = settings.getGlobalSettings().enabledModels;
+    if (id) {
+        if (enabled !== undefined && (!Array.isArray(enabled) || enabled.some(pattern => typeof pattern !== "string"))) {
+            throw new Error("settings.json: enabledModels must be an array of strings");
+        }
+        const catalog = await ModelRuntime.create({refreshOnCreate: false});
+        const error = catalog.getError();
+        if (error) throw new Error(error);
+        // Pi looks up a saved model by its exact ID. Local Ollama models
+        // have a tag, but a user-defined Pi model can have an untagged ID.
+        if (!id.startsWith("cloud/") && !basename(id).includes(":") && !catalog.getModel("ollama", id)) {
+            id += ":latest";
+        }
+    }
     const packages = new DefaultPackageManager({cwd, agentDir, settingsManager: settings});
     if (offline && !configureOnly) {
         const {extensions} = options.noExtensions ? {extensions: []} : await packages.resolve();
@@ -67,16 +82,8 @@ async function configure({cwd, agentDir: override, model, args, offline, plugin,
             await packages.installAndPersist(plugin);
         }
     }
-    let id = model;
     if (id) {
-        // Pi looks up a saved model by its exact ID. Local Ollama models
-        // have a tag, but a user-defined Pi model can have an untagged ID.
-        if (!id.startsWith("cloud/") && !basename(id).includes(":")) {
-            const catalog = await ModelRuntime.create({refreshOnCreate: false});
-            if (!catalog.getModel("ollama", id)) id += ":latest";
-        }
         settings.setDefaultModelAndProvider("ollama", id);
-        const enabled = settings.getGlobalSettings().enabledModels;
         const reference = `ollama/${id}`;
         if (enabled?.length && !enabled.includes(reference)) settings.setEnabledModels([...enabled, reference]);
     }

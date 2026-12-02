@@ -326,6 +326,40 @@ func TestPiNativePluginSetup(t *testing.T) {
 			t.Fatalf("malformed settings changed: %s (%v)", after, err)
 		}
 	})
+	for _, tc := range []struct {
+		name, enabled, models, model, diagnostic string
+	}{
+		{"string enabledModels", `"other/*"`, `{}`, "local:latest", "enabledModels"},
+		{"non-string enabledModels entry", `["other/*", 42]`, `{}`, "local:latest", "enabledModels"},
+		{"malformed models catalog", `["other/*"]`, `{"providers":`, "manual", "models.json"},
+		{"malformed models catalog with tagged model", `["other/*"]`, `{"providers":`, "local:latest", "models.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				path:                                `{"defaultProvider":"other","defaultModel":"old","theme":"light","enabledModels":` + tc.enabled + `}`,
+				filepath.Join(agent, "models.json"): tc.models,
+			}
+			for file, data := range files {
+				if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := LaunchCmd(func(_ *cobra.Command, _ []string) error {
+				t.Fatal("saving a Pi default must not require the Ollama daemon")
+				return nil
+			}, func(_ *cobra.Command) {})
+			cmd.SetArgs([]string{"pi", "--config", "--model", tc.model, "--", "--offline"})
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
+				t.Errorf("expected %s diagnostic, got %v", tc.diagnostic, err)
+			}
+			for file, before := range files {
+				if after, err := os.ReadFile(file); err != nil || string(after) != before {
+					t.Errorf("%s changed: %s (%v)", filepath.Base(file), after, err)
+				}
+			}
+		})
+	}
 	t.Run("local and custom model IDs", func(t *testing.T) {
 		const models = `{"providers":{"ollama":{"baseUrl":"http://localhost:11434/v1","api":"openai-completions","apiKey":"ollama","models":[{"id":"manual"}]}}}`
 		if err := os.WriteFile(filepath.Join(agent, "models.json"), []byte(models), 0o600); err != nil {
