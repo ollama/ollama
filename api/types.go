@@ -1413,7 +1413,18 @@ func (d *Duration) UnmarshalJSON(b []byte) (err error) {
 	case string:
 		d.Duration, err = time.ParseDuration(t)
 		if err != nil {
-			return err
+			// a bare number of seconds, such as "300" or "-1", is accepted
+			// as a string just as it is as a JSON number and by OLLAMA_KEEP_ALIVE
+			secs, nerr := strconv.ParseFloat(t, 64)
+			if nerr != nil || math.IsNaN(secs) || math.IsInf(secs, 0) {
+				return err
+			}
+			if ns := secs * float64(time.Second); secs < 0 || ns >= math.MaxInt64 {
+				d.Duration = time.Duration(math.MaxInt64)
+			} else {
+				d.Duration = time.Duration(ns)
+			}
+			return nil
 		}
 		if d.Duration < 0 {
 			d.Duration = time.Duration(math.MaxInt64)
