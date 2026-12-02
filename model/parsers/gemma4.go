@@ -397,22 +397,17 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 }
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
-// call:NAME{key:value,key:value}
+// call:NAME{key:value,key:value} (and parenthesized call:NAME({...}) / call:NAME()).
 func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error) {
 	// Expected format: call:NAME{args}
 	if !strings.HasPrefix(content, "call:") {
 		return api.ToolCall{}, errors.New("expected 'call:' prefix")
 	}
-	content = content[len("call:"):]
 
-	// Find the opening brace for args
-	braceIdx := strings.Index(content, "{")
-	if braceIdx == -1 {
-		return api.ToolCall{}, errors.New("expected '{' in tool call")
+	toolName, argsStr, err := splitGemma4ToolCall(content[len("call:"):])
+	if err != nil {
+		return api.ToolCall{}, err
 	}
-
-	toolName := strings.TrimSpace(content[:braceIdx])
-	argsStr := content[braceIdx:]
 
 	// Convert Gemma 4 argument format to JSON
 	jsonStr := gemma4ArgsToJSON(argsStr)
@@ -432,6 +427,62 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 			Arguments: args,
 		},
 	}, nil
+}
+
+// splitGemma4ToolCall splits a Gemma 4 tool call body (after "call:") into
+// the tool name and raw argument object string. In addition to the canonical
+// NAME{args} form, Gemma 4 sometimes wraps arguments like a function call
+// (NAME({args}) or NAME()).
+func splitGemma4ToolCall(content string) (toolName, argsStr string, err error) {
+	braceIdx := strings.IndexByte(content, '{')
+	if braceIdx == -1 {
+		trimmed := strings.TrimSpace(content)
+		if openParen := strings.IndexByte(trimmed, '('); openParen != -1 {
+			if !strings.HasSuffix(trimmed, ")") {
+				return "", "", errors.New("expected closing ')' in tool call")
+			}
+			if strings.TrimSpace(trimmed[openParen+1:len(trimmed)-1]) != "" {
+				return "", "", errors.New("expected '{' in tool call")
+			}
+			toolName = strings.TrimSpace(trimmed[:openParen])
+			if toolName == "" {
+				return "", "", errors.New("missing tool name in tool call")
+			}
+			if strings.ContainsAny(toolName, "()") {
+				return "", "", errors.New("unexpected parenthesis in tool name")
+			}
+			return toolName, "{}", nil
+		}
+		return "", "", errors.New("expected '{' in tool call")
+	}
+
+	toolName = strings.TrimSpace(content[:braceIdx])
+	argsStr = content[braceIdx:]
+
+	if strings.HasSuffix(toolName, "(") {
+		toolName = strings.TrimSpace(toolName[:len(toolName)-1])
+		if toolName == "" {
+			return "", "", errors.New("missing tool name in tool call")
+		}
+		if strings.ContainsAny(toolName, "()") {
+			return "", "", errors.New("unexpected parenthesis in tool name")
+		}
+
+		trimmedArgs := strings.TrimRightFunc(argsStr, unicode.IsSpace)
+		if !strings.HasSuffix(trimmedArgs, ")") {
+			return "", "", errors.New("expected closing ')' in tool call")
+		}
+
+		// Require the unwrapped argument payload to still close an object so a
+		// ')' inside an unclosed string value is not mistaken for the outer ')'.
+		unwrappedArgs := strings.TrimRightFunc(trimmedArgs[:len(trimmedArgs)-1], unicode.IsSpace)
+		if !strings.HasSuffix(unwrappedArgs, "}") {
+			return "", "", errors.New("expected closing '}' before ')' in tool call")
+		}
+		argsStr = unwrappedArgs
+	}
+
+	return toolName, argsStr, nil
 }
 
 // gemma4ArgsToJSON converts Gemma 4's custom argument format to valid JSON.

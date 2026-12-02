@@ -1535,3 +1535,360 @@ func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
 		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestParseGemma4ToolCall_ParenthesizedArguments(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		tools   []api.Tool
+		want    api.ToolCall
+	}{
+		{
+			name:    "empty_object_in_parens",
+			content: `call:get_budget({})`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name:      "get_budget",
+					Arguments: testArgs(map[string]any{}),
+				},
+			},
+		},
+		{
+			name:    "json_args_in_parens",
+			content: `call:get_budget({"a": 1})`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "get_budget",
+					Arguments: testArgs(map[string]any{
+						"a": 1.0,
+					}),
+				},
+			},
+		},
+		{
+			name:    "gemma_args_in_parens",
+			content: `call:get_budget({a:1,b:<|"|>hello<|"|>})`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "get_budget",
+					Arguments: testArgs(map[string]any{
+						"a": 1.0,
+						"b": "hello",
+					}),
+				},
+			},
+		},
+		{
+			name:    "spaced_parens_and_braces",
+			content: `call:get_budget ( { "a": 1 } )`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "get_budget",
+					Arguments: testArgs(map[string]any{
+						"a": 1.0,
+					}),
+				},
+			},
+		},
+		{
+			name:    "trailing_whitespace_after_closing_paren",
+			content: "call:get_budget({})\n",
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name:      "get_budget",
+					Arguments: testArgs(map[string]any{}),
+				},
+			},
+		},
+		{
+			name:    "empty_parens_no_braces",
+			content: `call:get_budget()`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name:      "get_budget",
+					Arguments: testArgs(map[string]any{}),
+				},
+			},
+		},
+		{
+			name:    "spaced_empty_parens_no_braces",
+			content: `call:get_budget (  )`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name:      "get_budget",
+					Arguments: testArgs(map[string]any{}),
+				},
+			},
+		},
+		{
+			name:    "json_string_containing_closing_paren",
+			content: `call:foo({"text": "a)b"})`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "foo",
+					Arguments: testArgs(map[string]any{
+						"text": "a)b",
+					}),
+				},
+			},
+		},
+		{
+			name:    "gemma_string_containing_parens",
+			content: `call:foo({text:<|"|>a)b (c)<|"|>})`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "foo",
+					Arguments: testArgs(map[string]any{
+						"text": "a)b (c)",
+					}),
+				},
+			},
+		},
+		{
+			name:    "nested_object_with_nested_parens_in_string",
+			content: `call:foo({nested:{expr:<|"|>(1 + (2 * 3))<|"|>}})`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "foo",
+					Arguments: testArgs(map[string]any{
+						"nested": map[string]any{
+							"expr": "(1 + (2 * 3))",
+						},
+					}),
+				},
+			},
+		},
+		{
+			name:    "parenthesized_with_repaired_unclosed_gemma_string",
+			content: `call:bash({command:<|"|>ls})`,
+			tools:   []api.Tool{gemma4TestStringTool("bash", "command")},
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "bash",
+					Arguments: testArgs(map[string]any{
+						"command": "ls",
+					}),
+				},
+			},
+		},
+		{
+			name:    "unparenthesized_string_containing_closing_paren_preserved",
+			content: `call:foo{text:<|"|>a)b<|"|>}`,
+			want: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "foo",
+					Arguments: testArgs(map[string]any{
+						"text": "a)b",
+					}),
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseGemma4ToolCall(tt.content, tt.tools)
+			if err != nil {
+				t.Fatalf("parseGemma4ToolCall(%q) returned error: %v", tt.content, err)
+			}
+
+			if diff := cmp.Diff(tt.want, got, argsComparer); diff != "" {
+				t.Fatalf("tool call mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestParseGemma4ToolCall_InvalidParenthesizedArguments(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		tools   []api.Tool
+	}{
+		{
+			name:    "missing_closing_paren",
+			content: `call:get_budget({}`,
+		},
+		{
+			name:    "missing_opening_paren",
+			content: `call:get_budget{})`,
+		},
+		{
+			name:    "extra_closing_paren",
+			content: `call:get_budget({}))`,
+		},
+		{
+			name:    "extra_opening_paren",
+			content: `call:get_budget(({})`,
+		},
+		{
+			name:    "double_wrapped_parens",
+			content: `call:get_budget(({}))`,
+		},
+		{
+			name:    "empty_tool_name_with_object_in_parens",
+			content: `call:({})`,
+		},
+		{
+			name:    "empty_tool_name_with_empty_parens",
+			content: `call:()`,
+		},
+		{
+			name:    "unclosed_empty_parens",
+			content: `call:get_budget(`,
+		},
+		{
+			name:    "non_object_in_parens",
+			content: `call:get_budget(foo)`,
+		},
+		{
+			name:    "stray_closing_paren_in_name_before_empty_parens",
+			content: `call:foo)()`,
+		},
+		{
+			name:    "unclosed_string_ending_with_paren_missing_brace_and_outer_paren",
+			content: `call:foo({text:<|"|>hello)`,
+			tools:   []api.Tool{gemma4TestStringTool("foo", "text")},
+		},
+		{
+			name:    "trailing_garbage_after_closing_paren",
+			content: `call:foo({a:1}) extra`,
+		},
+		{
+			name:    "multiple_objects_in_parens",
+			content: `call:foo({a:1}, {b:2})`,
+		},
+		{
+			name:    "adjacent_parenthesized_objects",
+			content: `call:foo({a:1})({b:2})`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseGemma4ToolCall(tt.content, tt.tools)
+			if err == nil {
+				t.Fatalf("parseGemma4ToolCall(%q) succeeded unexpectedly with %+v", tt.content, got)
+			}
+		})
+	}
+}
+
+func TestGemma4Parser_ParenthesizedToolCall(t *testing.T) {
+	tests := []struct {
+		name              string
+		chunks            []string
+		thinkingEnabled   bool
+		expectedThinking  string
+		expectedToolCalls []api.ToolCall
+	}{
+		{
+			name:   "single_chunk_empty_object",
+			chunks: []string{`<|tool_call>call:get_budget({})<tool_call|>`},
+			expectedToolCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "get_budget",
+						Arguments: testArgs(map[string]any{}),
+					},
+				},
+			},
+		},
+		{
+			name:             "thinking_then_parenthesized_tool_call",
+			chunks:           []string{"<|channel>thought\nChecking budget<channel|><|tool_call>call:get_budget({})<tool_call|>"},
+			thinkingEnabled:  true,
+			expectedThinking: "Checking budget",
+			expectedToolCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "get_budget",
+						Arguments: testArgs(map[string]any{}),
+					},
+				},
+			},
+		},
+		{
+			name: "streaming_parenthesized_tool_call",
+			chunks: []string{
+				`<|tool_call>call:get_budget`,
+				`(`,
+				`{"a": 1, "text": "a)b"}`,
+				`)<tool_call|>`,
+			},
+			expectedToolCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "get_budget",
+						Arguments: testArgs(map[string]any{
+							"a":    1.0,
+							"text": "a)b",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name: "streaming_empty_parens_tool_call",
+			chunks: []string{
+				`<|tool_call>call:get_budget`,
+				`(`,
+				`)<tool_call|>`,
+			},
+			expectedToolCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "get_budget",
+						Arguments: testArgs(map[string]any{}),
+					},
+				},
+			},
+		},
+		{
+			name:   "done_flush_without_close_tag",
+			chunks: []string{`<|tool_call>call:get_budget({})`},
+			expectedToolCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "get_budget",
+						Arguments: testArgs(map[string]any{}),
+					},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &Gemma4Parser{hasThinkingSupport: tt.thinkingEnabled}
+			var thinkVal *api.ThinkValue
+			if tt.thinkingEnabled {
+				thinkVal = &api.ThinkValue{Value: true}
+			}
+			parser.Init(nil, nil, thinkVal)
+
+			var finalContent, finalThinking strings.Builder
+			var finalToolCalls []api.ToolCall
+			for i, chunk := range tt.chunks {
+				done := i == len(tt.chunks)-1
+				content, thinking, toolCalls, err := parser.Add(chunk, done)
+				if err != nil {
+					t.Fatalf("Add() error on chunk %d: %v", i, err)
+				}
+				finalContent.WriteString(content)
+				finalThinking.WriteString(thinking)
+				finalToolCalls = append(finalToolCalls, toolCalls...)
+			}
+
+			if finalContent.String() != "" {
+				t.Errorf("expected no content, got %q", finalContent.String())
+			}
+			if diff := cmp.Diff(tt.expectedThinking, finalThinking.String()); diff != "" {
+				t.Errorf("thinking mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.expectedToolCalls, finalToolCalls, argsComparer); diff != "" {
+				t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
