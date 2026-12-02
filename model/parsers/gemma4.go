@@ -550,11 +550,61 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	addCandidate(argsStr, false)
+	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
+		addCandidate(closed, false)
+	}
 	if raw, ok := repairGemma4RawTerminalStringValue(argsStr, toolName, tools); ok {
 		addCandidate(raw, true)
 	}
 
 	return candidates
+}
+
+// repairGemma4UnclosedObjectInArray adds the "}" the model left out when it
+// closes an array while an object inside it is still open:
+//
+//	{items:[{label:<|"|>a<|"|>]}  ->  {items:[{label:<|"|>a<|"|>}]}
+//
+// It fixes only the first occurrence.
+func repairGemma4UnclosedObjectInArray(s string) (string, bool) {
+	var open []byte // the '{' and '[' not yet closed, innermost last
+	for i := 0; i < len(s); i++ {
+		if end := gemma4StringEnd(s, i); end != -1 {
+			i = end - 1 // skip the string; brackets inside it don't count
+			continue
+		}
+
+		switch s[i] {
+		case '{', '[':
+			open = append(open, s[i])
+		case '}', ']':
+			n := len(open)
+			if s[i] == ']' && n >= 2 && open[n-1] == '{' && open[n-2] == '[' {
+				return s[:i] + "}" + s[i:], true
+			}
+			if n == 0 {
+				return s, false
+			}
+			open = open[:n-1]
+		}
+	}
+	return s, false
+}
+
+// gemma4StringEnd returns the index just past the Gemma (<|"|>...<|"|>) or
+// JSON ("...") string that starts at s[i], or -1 if none starts there.
+func gemma4StringEnd(s string, i int) int {
+	if strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+		start := i + len(gemma4StringDelimiter)
+		if end := strings.Index(s[start:], gemma4StringDelimiter); end != -1 {
+			return start + end + len(gemma4StringDelimiter)
+		}
+		return -1
+	}
+	if s[i] == '"' {
+		return gemma4JSONQuotedStringEnd(s, i)
+	}
+	return -1
 }
 
 // repairGemma4MissingStringDelimiter closes an unbalanced Gemma string marker.

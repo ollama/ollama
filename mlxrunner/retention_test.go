@@ -28,7 +28,9 @@ func TestAdmissionReclaimsIdleHistory(t *testing.T) {
 		tok := newTestTokenizer(t, []int32{7})
 		r := &Runner{Model: &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}, Tokenizer: tok, Sampler: sample.New(4096)}
 		defer r.Sampler.Free()
-		s := &batchScheduler{r: r, slots: make([]*batchSlot, 1)}
+		// Observe ample host memory: a real sample on a loaded CI runner can
+		// report a shortfall, which may rightly discard the matching history.
+		s := &batchScheduler{r: r, slots: make([]*batchSlot, 1), memory: ampleMemory()}
 		defer func() {
 			if s.snapshotTimer != nil {
 				s.snapshotTimer.Stop()
@@ -83,6 +85,22 @@ func TestAdmissionReclaimsIdleHistory(t *testing.T) {
 			}
 		}
 	})
+}
+
+// fixedMemory reports the same host observation on every read.
+type fixedMemory discover.MemoryHeadroom
+
+func (m fixedMemory) Read() (discover.MemoryHeadroom, error) {
+	return discover.MemoryHeadroom(m), nil
+}
+
+func (fixedMemory) Close() {}
+
+// ampleMemory has no shortfall or new compression, so only the workspace
+// reserve can drive eviction.
+func ampleMemory() fixedMemory {
+	free := int64(32 << 30)
+	return fixedMemory{AvailableRAM: free, FreeMemoryAboveTarget: &free}
 }
 
 func TestPressureEvictionPreservesSharedPrefix(t *testing.T) {
@@ -840,5 +858,39 @@ func TestAdmissionPrefersRestorablePrefillWidth(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRetentionMatchingHistoryUnderPressure(t *testing.T) {
+	for _, shortfall := range []bool{false, true} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("shortfall=%v", shortfall), func(t *mlxtest.T) {
+			if !mlx.GPUIsAvailable() {
+				t.Skip("requires GPU allocator counters")
+			}
+			c := nativeRetentionHistory()
+			defer c.close()
+			input := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+			s := &batchScheduler{slots: []*batchSlot{{scoreCache: c}}}
+			preferred := s.matchingHistory(&evaluationRequest{tokens: input}, 0)
+			memory := discover.MemoryHeadroom{}
+			if shortfall {
+				// Require all native storage back without allocating pressure.
+				mlx.DefaultStream().Synchronize()
+				immediate := -int64(mlx.ActiveMemory() + mlx.CacheMemory())
+				memory.FreeMemoryAboveTarget = &immediate
+			}
+			// A large workspace reserve alone must not discard the incoming
+			// prefix, but a physical shortage must still be able to reclaim it.
+			trimHistory([]*prefixCache{c}, []*prefixCache{c}, preferred, memory, math.MaxInt64/2)
+			want := len(input)
+			if shortfall {
+				want = 0
+			}
+			session := c.beginScore(input, nil)
+			defer session.close()
+			if reused := len(input) - len(session.remaining); reused != want {
+				t.Fatalf("reused %d tokens, want %d", reused, want)
+			}
+		})
 	}
 }
