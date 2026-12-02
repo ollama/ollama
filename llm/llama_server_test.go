@@ -155,7 +155,7 @@ func TestContextShiftPromptLimit(t *testing.T) {
 func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 	// Simulate llama-server SSE streaming response
 	sseLines := []string{
-		`data: {"content":"Hello","stop":false,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":1,"predicted_ms":9.1}}`,
+		`data: {"content":"Hello","stop":false,"error":null,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":1,"predicted_ms":9.1}}`,
 		``,
 		`:`,
 		`data: {"content":" world","stop":false,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":2,"predicted_ms":20.3}}`,
@@ -254,6 +254,7 @@ func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 }
 
 func TestLlamaServerStreamFailure(t *testing.T) {
+	const oomStatus = "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
 	streams := []struct {
 		path  string
 		chunk string
@@ -268,7 +269,8 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 		wantOOM bool
 	}{
 		{"error event", `{"error":{"message":"grammar stack is empty"}}`, "grammar stack is empty", false},
-		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", true},
+		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false},
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.\n" + oomStatus, true},
 		{"missing final chunk", "", "stream ended without a final response", false},
 	}
 
@@ -292,7 +294,7 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 				defer srv.Close()
 
 				status := &StatusWriter{}
-				status.SetLastError("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
+				status.SetLastError(oomStatus)
 				runner := &llamaServerRunner{
 					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
 					cmd:     fakeRunningCmd(),
@@ -321,7 +323,7 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 						collect(cr.Message.Content, cr.Done)
 					})
 				}
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				if err == nil || !strings.HasSuffix(err.Error(), tc.wantErr) {
 					t.Fatalf("error = %v, want %q", err, tc.wantErr)
 				}
 				if IsOutOfMemory(err) != tc.wantOOM {

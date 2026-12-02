@@ -1975,6 +1975,8 @@ func (s *llamaServerRunner) streamIncompleteError(label string, scanner *bufio.S
 		return fmt.Errorf("error reading llama-server %s: %v", label, err)
 	}
 
+	// Report the incomplete stream without attaching logs that may belong
+	// to another request.
 	return errors.New("llama-server stream ended without a final response")
 }
 
@@ -1982,6 +1984,7 @@ func (s *llamaServerRunner) streamEventError(operation string, event []byte) err
 	msg := extractLlamaServerErrorMessage(event)
 	// The runner may report a GPU OOM as a generic compute error in the stream.
 	// Stderr is shared across requests, so only consult it for that event.
+	// https://github.com/ggml-org/llama.cpp/blob/b12910/tools/server/server-context.cpp#L4265-L4276
 	if msg == "Compute error." {
 		msg = s.statusErrorMessage(event)
 	}
