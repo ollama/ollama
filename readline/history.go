@@ -81,6 +81,10 @@ func (h *History) Init() error {
 }
 
 func (h *History) Add(s string) {
+	if !h.Enabled {
+		return
+	}
+
 	h.Buf.Add(s)
 	h.Compact()
 	h.Pos = h.Size()
