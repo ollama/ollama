@@ -1840,3 +1840,62 @@ func TestResponsesMiddlewareZstd(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIResponseIDs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tt := range []struct {
+		path       string
+		middleware gin.HandlerFunc
+		input      string
+		output     string
+		prefixes   []string
+	}{
+		{"/v1/chat/completions", ChatMiddleware(), `{"model":"test","messages":[{"role":"user","content":"Hello"}]}`, `{"message":{"role":"assistant","content":"Hi"},"done":true}`, []string{"chatcmpl-"}},
+		{"/v1/completions", CompletionsMiddleware(), `{"model":"test","prompt":"Hello"}`, `{"response":"Hi","done":true}`, []string{"cmpl-"}},
+		{"/v1/responses", ResponsesMiddleware(), `{"model":"test","input":"Hello"}`, `{"message":{"role":"assistant","content":"Hi"},"done":true}`, []string{"resp_", "msg_"}},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			router := gin.New()
+			router.POST(tt.path, tt.middleware, func(c *gin.Context) {
+				c.Data(http.StatusOK, "application/json", []byte(tt.output))
+			})
+			seen := make(map[string]bool)
+			for range 2 {
+				req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.input))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+				}
+				var response struct {
+					ID     string `json:"id"`
+					Output []struct {
+						ID string `json:"id"`
+					} `json:"output"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+					t.Fatal(err)
+				}
+				ids := []string{response.ID}
+				for _, item := range response.Output {
+					ids = append(ids, item.ID)
+				}
+				if len(ids) != len(tt.prefixes) {
+					t.Fatalf("got IDs %v, want prefixes %v", ids, tt.prefixes)
+				}
+				for i, id := range ids {
+					suffix, ok := strings.CutPrefix(id, tt.prefixes[i])
+					if !ok || !strings.ContainsAny(suffix, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+						t.Fatalf("ID %q, want %q followed by random text", id, tt.prefixes[i])
+					}
+					if seen[id] {
+						t.Fatalf("duplicate ID %q", id)
+					}
+					seen[id] = true
+				}
+			}
+		})
+	}
+}
