@@ -362,6 +362,60 @@ func TestFromMessagesRequest_WithImage(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequest_InterleavedImages(t *testing.T) {
+	image := ContentBlock{
+		Type: "image",
+		Source: &ImageSource{
+			Type:      "base64",
+			MediaType: "image/png",
+			Data:      testImage,
+		},
+	}
+
+	req := MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 1024,
+		Messages: []MessageParam{
+			{
+				Role: "user",
+				Content: []ContentBlock{
+					{Type: "text", Text: ptr("before ")},
+					image,
+					{Type: "text", Text: ptr("middle ")},
+					image,
+					{Type: "text", Text: ptr("after")},
+					image,
+				},
+			},
+		},
+	}
+
+	result, err := FromMessagesRequest(req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// images are rendered ahead of their message's text, so each image
+	// followed by text must start the message holding that text
+	want := []struct {
+		content string
+		images  int
+	}{
+		{"before ", 0},
+		{"middle ", 1},
+		{"after", 2},
+	}
+	if len(result.Messages) != len(want) {
+		t.Fatalf("expected %d messages, got %d", len(want), len(result.Messages))
+	}
+	for i, w := range want {
+		msg := result.Messages[i]
+		if msg.Role != "user" || msg.Content != w.content || len(msg.Images) != w.images {
+			t.Errorf("message %d = {role %q, content %q, images %d}, want {role user, content %q, images %d}", i, msg.Role, msg.Content, len(msg.Images), w.content, w.images)
+		}
+	}
+}
+
 func TestFromMessagesRequest_WithToolUse(t *testing.T) {
 	req := MessagesRequest{
 		Model:     "test-model",

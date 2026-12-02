@@ -1920,6 +1920,55 @@ func TestFromResponsesRequest_Images(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_InterleavedImages(t *testing.T) {
+	pngBase64 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+	image := `{"type": "input_image", "image_url": "data:image/png;base64,` + pngBase64 + `"}`
+
+	reqJSON := `{
+		"model": "llava",
+		"input": [
+			{"type": "message", "role": "user", "content": [
+				{"type": "input_text", "text": "before "},
+				` + image + `,
+				{"type": "input_text", "text": "middle "},
+				` + image + `,
+				{"type": "input_text", "text": "after"},
+				` + image + `
+			]}
+		]
+	}`
+
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		t.Fatalf("failed to unmarshal request: %v", err)
+	}
+
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatalf("failed to convert request: %v", err)
+	}
+
+	// images are rendered ahead of their message's text, so each image
+	// followed by text must start the message holding that text
+	want := []struct {
+		content string
+		images  int
+	}{
+		{"before ", 0},
+		{"middle ", 1},
+		{"after", 2},
+	}
+	if len(chatReq.Messages) != len(want) {
+		t.Fatalf("expected %d messages, got %d", len(want), len(chatReq.Messages))
+	}
+	for i, w := range want {
+		msg := chatReq.Messages[i]
+		if msg.Role != "user" || msg.Content != w.content || len(msg.Images) != w.images {
+			t.Errorf("message %d = {role %q, content %q, images %d}, want {role user, content %q, images %d}", i, msg.Role, msg.Content, len(msg.Images), w.content, w.images)
+		}
+	}
+}
+
 func TestResponsesStreamConverter_TextOnly(t *testing.T) {
 	converter := NewResponsesStreamConverter("resp_123", "msg_456", "gpt-oss:20b", ResponsesRequest{})
 
