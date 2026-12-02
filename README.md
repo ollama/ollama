@@ -270,6 +270,7 @@ console.log(response.message.content);
 - [Stakpak](https://github.com/stakpak/agent) - Open source DevOps agent
 - [Hexabot](https://github.com/hexastack/hexabot) - Conversational AI builder
 - [Neuro SAN](https://github.com/cognizant-ai-lab/neuro-san-studio) - Multi-agent orchestration ([docs](https://github.com/cognizant-ai-lab/neuro-san-studio/blob/main/docs/user_guide.md#ollama))
+- [almyty](https://github.com/almyty-inc/almyty) - Build your team's AI assistant with the models and tools you choose, then use it in Slack, web chat or your application ([docs](https://docs.almyty.com/models/providers))
 
 ### RAG & Knowledge Bases
 
