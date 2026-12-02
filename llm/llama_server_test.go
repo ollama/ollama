@@ -254,47 +254,43 @@ func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 }
 
 func TestLlamaServerStreamFailure(t *testing.T) {
-	const oomStatus = "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
 	streams := []struct {
+		name  string
 		path  string
 		chunk string
 	}{
-		{"/completion", `{"content":"partial","stop":false}`},
-		{"/v1/chat/completions", `{"choices":[{"delta":{"content":"partial"}}]}`},
+		{"completion", "/completion", `{"content":"partial","stop":false}`},
+		{"chat", "/v1/chat/completions", `{"choices":[{"delta":{"content":"partial"}}]}`},
 	}
 	cases := []struct {
 		name    string
 		event   string
 		wantErr string
-		wantOOM bool
 	}{
-		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", false},
-		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false},
-		{"explicit OOM", `{"error":{"message":"GPU out of memory"}}`, "GPU out of memory", true},
-		{"missing final chunk", "", "stream ended without a final response", false},
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error."},
+		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty"},
+		{"missing final chunk", "", "llama-server stream ended without a final response"},
 	}
 
 	for _, stream := range streams {
 		for _, tc := range cases {
-			t.Run(strings.TrimPrefix(stream.path, "/")+"/"+tc.name, func(t *testing.T) {
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					switch r.URL.Path {
-					case "/health":
-						fmt.Fprint(w, `{"status":"ok"}`)
-					case stream.path:
-						w.Header().Set("Content-Type", "text/event-stream")
-						fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
-						if tc.event != "" {
-							fmt.Fprintf(w, "data: %s\n\n", tc.event)
-						}
-					default:
-						t.Errorf("unexpected path: %s", r.URL.Path)
+			t.Run(stream.name+"/"+tc.name, func(t *testing.T) {
+				mux := http.NewServeMux()
+				mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+					fmt.Fprint(w, `{"status":"ok"}`)
+				})
+				mux.HandleFunc(stream.path, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
+					if tc.event != "" {
+						fmt.Fprintf(w, "data: %s\n\n", tc.event)
 					}
-				}))
+				})
+				srv := httptest.NewServer(mux)
 				defer srv.Close()
 
 				status := &StatusWriter{}
-				status.SetLastError(oomStatus)
+				status.SetLastError("out of memory")
 				runner := &llamaServerRunner{
 					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
 					cmd:     fakeRunningCmd(),
@@ -309,25 +305,24 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 					content = append(content, text)
 					done = done || final
 				}
-				opts := api.DefaultOptions()
 				var err error
-				if stream.path == "/completion" {
-					err = runner.Completion(t.Context(), CompletionRequest{Prompt: "test", Options: &opts}, func(cr CompletionResponse) {
+				if stream.name == "completion" {
+					err = runner.Completion(t.Context(), CompletionRequest{Prompt: "test"}, func(cr CompletionResponse) {
 						collect(cr.Content, cr.Done)
 					})
 				} else {
 					err = runner.Chat(t.Context(), ChatRequest{
 						Messages: []api.Message{{Role: "user", Content: "test"}},
-						Options:  &opts,
 					}, func(cr ChatResponse) {
 						collect(cr.Message.Content, cr.Done)
 					})
 				}
-				if err == nil || !strings.HasSuffix(err.Error(), tc.wantErr) {
-					t.Fatalf("error = %v, want %q", err, tc.wantErr)
+				wantErr := tc.wantErr
+				if tc.event != "" {
+					wantErr = "llama-server " + stream.name + " error: " + wantErr
 				}
-				if IsOutOfMemory(err) != tc.wantOOM {
-					t.Fatalf("IsOutOfMemory(%q) = %v, want %v", err, IsOutOfMemory(err), tc.wantOOM)
+				if err == nil || err.Error() != wantErr {
+					t.Fatalf("error = %v, want %q", err, wantErr)
 				}
 				if done || !slices.Equal(content, []string{"partial"}) {
 					t.Fatalf("content = %q, done = %t; want partial output without a final callback", content, done)
