@@ -239,6 +239,38 @@
     {
       "source": "/gpu/amd",
       "destination": "/gpu"
+    },
+    {
+      "source": "/installation/mac",
+      "destination": "/macos"
+    },
+    {
+      "source": "/install/linux",
+      "destination": "/linux"
+    },
+    {
+      "source": "/interface/modelfile",
+      "destination": "/modelfile"
+    },
+    {
+      "source": "/interface/faq",
+      "destination": "/faq"
+    },
+    {
+      "source": "/api/openai-compatible",
+      "destination": "/api/openai-compatibility"
+    },
+    {
+      "source": "/structured-outputs",
+      "destination": "/capabilities/structured-outputs"
+    },
+    {
+      "source": "/vision",
+      "destination": "/capabilities/vision"
+    },
+    {
+      "source": "/embeddings",
+      "destination": "/capabilities/embeddings"
     }
   ],
   "navigation": {
