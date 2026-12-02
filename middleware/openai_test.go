@@ -284,6 +284,65 @@ func TestChatWriter_StreamSingleChunkPathStillEmitsOneChunk(t *testing.T) {
 	}
 }
 
+func TestOpenAIStreamMidStreamErrorEmitsErrorAndDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	writers := []struct {
+		name       string
+		newWriter  func(gin.ResponseWriter) io.Writer
+		firstChunk string
+	}{
+		{
+			name: "chat",
+			newWriter: func(w gin.ResponseWriter) io.Writer {
+				return &ChatWriter{stream: true, id: "chatcmpl-test", BaseWriter: BaseWriter{ResponseWriter: w}}
+			},
+			firstChunk: `{"model":"test-model","message":{"content":"partial"}}`,
+		},
+		{
+			name: "completion",
+			newWriter: func(w gin.ResponseWriter) io.Writer {
+				return &CompleteWriter{stream: true, id: "cmpl-test", BaseWriter: BaseWriter{ResponseWriter: w}}
+			},
+			firstChunk: `{"model":"test-model","response":"partial"}`,
+		},
+	}
+	cases := []struct {
+		name    string
+		payload string
+		message string
+	}{
+		{"message", `{"error":"generation failed"}`, "generation failed"},
+		{"empty message", `{"error":""}`, ""},
+	}
+	for _, writer := range writers {
+		for _, tc := range cases {
+			t.Run(writer.name+"/"+tc.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				context, _ := gin.CreateTestContext(recorder)
+				w := writer.newWriter(context.Writer)
+				if _, err := w.Write([]byte(writer.firstChunk)); err != nil {
+					t.Fatalf("write chunk: %v", err)
+				}
+				if _, err := w.Write([]byte(tc.payload)); err != nil {
+					t.Fatalf("write error payload: %v", err)
+				}
+
+				frames := sseDataFrames(recorder.Body.String())
+				if len(frames) != 3 || frames[2] != "[DONE]" {
+					t.Fatalf("expected content, error and [DONE], got %q", frames)
+				}
+				var errResp openai.ErrorResponse
+				if err := json.Unmarshal([]byte(frames[1]), &errResp); err != nil {
+					t.Fatalf("unmarshal error frame: %v", err)
+				}
+				if errResp.Error.Type != "api_error" || errResp.Error.Message != tc.message {
+					t.Fatalf("expected api_error with message %q, got %+v", tc.message, errResp.Error)
+				}
+			})
+		}
+	}
+}
+
 func TestChatWriter_StreamMixedThinkingAndToolCallsWithoutDoneEmitsChunksOnly(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()

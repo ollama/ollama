@@ -77,7 +77,27 @@ func (w *BaseWriter) writeError(data []byte) (int, error) {
 	return len(data), nil
 }
 
+func (w *BaseWriter) writeMidStreamError(message string, dataLen int) (int, error) {
+	d, err := json.Marshal(openai.NewError(http.StatusInternalServerError, message))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte(fmt.Sprintf("data: %s\n\n", d))); err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte("data: [DONE]\n\n")); err != nil {
+		return 0, err
+	}
+	return dataLen, nil
+}
+
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
 	var chatResponse api.ChatResponse
 	err := json.Unmarshal(data, &chatResponse)
 	if err != nil {
@@ -184,6 +204,12 @@ func (w *ChatWriter) Write(data []byte) (int, error) {
 }
 
 func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
 	var generateResponse api.GenerateResponse
 	err := json.Unmarshal(data, &generateResponse)
 	if err != nil {
