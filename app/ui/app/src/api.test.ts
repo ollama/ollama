@@ -10,6 +10,7 @@ import {
   getClaudeDesktopModelsSettings,
   getCodexDesktopModelsSettings,
   getIntegrationStatuses,
+  getModels,
 } from "./api";
 
 describe("desktop model settings", () => {
@@ -117,6 +118,47 @@ describe("getIntegrationStatuses", () => {
     expect(fetch).toHaveBeenCalledWith(
       "http://127.0.0.1:3001/api/v1/integrations",
     );
+  });
+});
+
+describe("getModels", () => {
+  afterEach(() => {
+    listModels.mockReset();
+    vi.unstubAllGlobals();
+  });
+
+  it("searches installed models without checking the upstream registry", async () => {
+    listModels.mockResolvedValue({
+      models: [
+        { name: "llama3.2:latest", digest: "local-1" },
+        { name: "qwen3:8b", digest: "local-2" },
+      ],
+    });
+
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+
+    const models = await getModels("private-internal-model");
+
+    expect(models).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("matches installed models locally and case-insensitively", async () => {
+    listModels.mockResolvedValue({
+      models: [
+        { name: "llama3.2:latest", digest: "local-1" },
+        { name: "qwen3:8b", digest: "local-2" },
+      ],
+    });
+
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+
+    const models = await getModels("LLAMA");
+
+    expect(models.map((model) => model.model)).toEqual(["llama3.2"]);
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 

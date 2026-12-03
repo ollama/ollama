@@ -34,7 +34,7 @@ export const ModelPicker = forwardRef<
     chatId,
     searchQuery,
   );
-  const { cloudDisabled } = useCloudStatus();
+  const { cloudDisabled, isKnown: isCloudStatusKnown } = useCloudStatus();
   const dropdownRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
@@ -44,6 +44,8 @@ export const ModelPicker = forwardRef<
   }>(null);
 
   const checkModelStaleness = async (model: Model) => {
+    if (!isCloudStatusKnown || cloudDisabled) return;
+
     if (
       !model ||
       !model.model ||
