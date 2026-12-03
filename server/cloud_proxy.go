@@ -131,6 +131,7 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 			return
 		}
 
+		c.Set(cloudUsageModelKey, requestUsageName(model))
 		proxyCloudRequest(c, normalizedBody, disabledOperation)
 		c.Abort()
 	}
@@ -194,6 +195,15 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		RawQuery: c.Request.URL.RawQuery,
 	})
 
+	// Inference requests are counted toward local usage; see request_usage.go.
+	usageModel := c.GetString(cloudUsageModelKey)
+	usage := requestUsageFromContext(c)
+	counting := usageModel != "" && usage != nil
+	injectedStreamUsage := false
+	if counting {
+		body, injectedStreamUsage = requestStreamUsage(path, body)
+	}
+
 	outReq, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, targetURL.String(), bytes.NewReader(body))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -202,6 +212,12 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 
 	copyProxyRequestHeaders(outReq.Header, c.Request.Header)
 	transformChat := path == "/api/chat" && c.GetBool(cloudWebSearchOrchestrationKey)
+	if counting {
+		// Let net/http negotiate and decode gzip so token usage can be read
+		// whatever encodings the client accepts. Only the local hop to the
+		// client goes uncompressed.
+		outReq.Header.Del("Accept-Encoding")
+	}
 	if transformChat {
 		// Let net/http negotiate and decode gzip. Client encodings describe the
 		// downstream representation, not the JSON that compatibility writers read.
@@ -230,6 +246,26 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 	defer resp.Body.Close()
 
+	// Count successful inference requests, once per client request even when
+	// web search makes several upstream calls, and read their token usage as
+	// the response streams through.
+	var respBody io.Reader = resp.Body
+	var dst http.ResponseWriter = c.Writer
+	if counting && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if !c.GetBool(cloudUsageCountedKey) {
+			c.Set(cloudUsageCountedKey, true)
+			usage.record(usageModel)
+		}
+		tokens := newTokenUsageReader(resp.Header.Get("Content-Encoding"))
+		respBody = io.TeeReader(resp.Body, tokens)
+		defer func() { usage.addTokens(usageModel, tokens.Close()) }()
+		if injectedStreamUsage {
+			filter := &streamUsageFilter{ResponseWriter: c.Writer}
+			dst = filter
+			defer filter.finish()
+		}
+	}
+
 	if transformChat {
 		// The compatibility writer owns the downstream representation headers.
 		resp.Header.Del("Content-Type")
@@ -250,10 +286,10 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			Stream *bool `json:"stream"`
 		}
 		if err = json.Unmarshal(body, &request); err == nil {
-			err = copyCloudChatResponse(c.Writer, resp.Body, request.Stream == nil || *request.Stream)
+			err = copyCloudChatResponse(c.Writer, respBody, request.Stream == nil || *request.Stream)
 		}
 	} else {
-		err = copyProxyResponseBody(c.Writer, resp.Body)
+		err = copyProxyResponseBody(dst, respBody)
 	}
 	if err != nil {
 		ctxErr := c.Request.Context().Err()

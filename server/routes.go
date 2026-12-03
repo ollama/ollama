@@ -113,6 +113,7 @@ type Server struct {
 	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
+	requestUsage  *requestUsage
 }
 
 func init() {
@@ -291,6 +292,7 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
+	s.requestUsage.record(localUsageName(m))
 	return runner.llama, m, &opts, nil
 }
 
@@ -340,6 +342,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
+		c.Set(cloudUsageModelKey, requestUsageName(req.Model))
 		// TODO(drifkin): evaluate an `/api/*` passthrough for cloud where the
 		// original body (modulo model name normalization) is sent to cloud.
 		req.Model = modelRef.Base
@@ -433,6 +436,11 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		c.Header("Content-Type", contentType)
 
 		fn := func(resp api.GenerateResponse) error {
+			if resp.Done {
+				// Count completed remote requests, with their tokens.
+				s.requestUsage.record(requestUsageName(origModel))
+				s.requestUsage.addTokens(requestUsageName(origModel), resp.PromptEvalCount+resp.EvalCount)
+			}
 			resp.Model = origModel
 			resp.RemoteModel = m.Config.RemoteModel
 			resp.RemoteHost = m.Config.RemoteHost
@@ -771,6 +779,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
 		}, func(cr llm.CompletionResponse) {
+			// The model processed these tokens even if parsing failed.
+			if cr.Done {
+				s.requestUsage.addTokens(localUsageName(m), cr.PromptEvalCount+cr.EvalCount)
+			}
 			if parserErr != nil {
 				return
 			}
@@ -1118,6 +1130,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
+		c.Set(cloudUsageModelKey, requestUsageName(req.Model))
 		req.Model = modelRef.Base
 		req.Runner = ""
 		proxyCloudJSONRequest(c, req, cloudErrRemoteInferenceUnavailable)
@@ -1408,6 +1421,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
+	s.requestUsage.addTokens(localUsageName(m), int(totalTokens))
 	resp := api.EmbedResponse{
 		Model:           req.Model,
 		Embeddings:      embeddings,
@@ -1451,6 +1465,7 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
+		c.Set(cloudUsageModelKey, requestUsageName(req.Model))
 		req.Model = modelRef.Base
 		req.Runner = ""
 		proxyCloudJSONRequest(c, req, cloudErrRemoteInferenceUnavailable)
@@ -2425,6 +2440,10 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.Use(
 		cors.New(corsConfig),
 		allowedHostsMiddleware(s.addr),
+		func(c *gin.Context) {
+			c.Set(requestUsageContextKey, s.requestUsage)
+			c.Next()
+		},
 	)
 
 	// General
@@ -2461,6 +2480,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.POST("/api/experimental/web_search", s.WebSearchExperimentalHandler)
 	r.POST("/api/experimental/web_fetch", s.WebFetchExperimentalHandler)
 	r.GET("/api/experimental/model-recommendations", s.ModelRecommendationsExperimentalHandler)
+	r.GET("/api/experimental/usage", s.UsageExperimentalHandler)
 
 	// Inference
 	r.GET("/api/ps", s.PsHandler)
@@ -2548,7 +2568,7 @@ func Serve(ln net.Listener) error {
 		}
 	}
 
-	s := &Server{addr: ln.Addr()}
+	s := &Server{addr: ln.Addr(), requestUsage: newRequestUsage()}
 	s.modelCaches = newModelCaches(s.getLocalShowModelInfo)
 	if err := s.initRequestLogging(); err != nil {
 		return err
@@ -3113,6 +3133,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
+		c.Set(cloudUsageModelKey, requestUsageName(req.Model))
 		req.Model = modelRef.Base
 		req.Runner = ""
 		if c.GetBool(cloudWebSearchOrchestrationKey) {
@@ -3210,6 +3231,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		c.Header("Content-Type", contentType)
 
 		fn := func(resp api.ChatResponse) error {
+			if resp.Done {
+				// Count completed remote requests, with their tokens.
+				s.requestUsage.record(requestUsageName(origModel))
+				s.requestUsage.addTokens(requestUsageName(origModel), resp.PromptEvalCount+resp.EvalCount)
+			}
 			resp.Model = origModel
 			resp.RemoteModel = m.Config.RemoteModel
 			resp.RemoteHost = m.Config.RemoteHost
@@ -3419,6 +3445,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
 		}, func(r llm.CompletionResponse) {
+			// The model processed these tokens even if parsing failed.
+			if r.Done {
+				s.requestUsage.addTokens(localUsageName(m), r.PromptEvalCount+r.EvalCount)
+			}
 			if parserErr != nil {
 				return
 			}
@@ -3585,6 +3615,9 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		defer close(ch)
 
 		err := r.Chat(c.Request.Context(), nativeReq, func(r llm.ChatResponse) {
+			if r.Done {
+				s.requestUsage.addTokens(localUsageName(m), r.PromptEvalCount+r.EvalCount)
+			}
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
