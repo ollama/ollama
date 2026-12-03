@@ -43,6 +43,8 @@ type LaunchModel struct {
 
 	// ServingContextLength is separate from the model architecture maximum.
 	ServingContextLength int
+
+	claudeAutoContext bool
 }
 
 type modelInfo = LaunchModel

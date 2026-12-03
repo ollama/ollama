@@ -3,6 +3,7 @@ package launch
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/modelref"
@@ -21,6 +22,18 @@ func LoadedContextWindow(ctx context.Context, client *api.Client, model string) 
 		return 0
 	}
 	return processContextWindow(model, resp)
+}
+
+// loadModelContextLength schedules the model with its default options and reads
+// the context from the loaded runner. An empty prompt only loads the model.
+func loadModelContextLength(ctx context.Context, client *api.Client, model string) (int, error) {
+	if err := client.Generate(ctx, &api.GenerateRequest{Model: model}, func(api.GenerateResponse) error { return nil }); err != nil {
+		return 0, err
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return LoadedContextWindow(lookupCtx, client, model), nil
 }
 
 func processContextWindow(model string, resp *api.ProcessResponse) int {
@@ -51,7 +64,7 @@ func SameModelRef(a, b string) bool {
 	if errA != nil || errB != nil {
 		return false
 	}
-	if !strings.EqualFold(pa.Base, pb.Base) {
+	if !strings.EqualFold(comparableModelRef(pa.Base), comparableModelRef(pb.Base)) {
 		return false
 	}
 	return pa.Source == pb.Source ||

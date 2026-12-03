@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -22,9 +23,12 @@ func TestClaudeResolveServingContext(t *testing.T) {
 		name, body string
 		status     int
 		want       int
+		auto       bool
 	}{
 		{name: "known unloaded model", body: `{"serving_context_length":65536,"model_info":{"gemma4.context_length":262144}}`, want: 65536},
-		{name: "unknown automatic context", body: `{"model_info":{"gemma4.context_length":262144}}`},
+		{name: "automatic local GGUF completion", body: `{"details":{"format":"gguf"},"capabilities":["completion"],"model_info":{"gemma4.context_length":262144}}`, auto: true},
+		{name: "automatic MLX", body: `{"details":{"format":"safetensors"},"capabilities":["completion"]}`},
+		{name: "automatic GGUF embedding", body: `{"details":{"format":"gguf"},"capabilities":["embedding"]}`},
 		{name: "old server default is not model capacity", body: `{"context_length":65536,"model_info":{"gemma4.context_length":262144}}`},
 		{name: "negative serving limit", body: `{"serving_context_length":-1}`},
 		{name: "contradicts architecture maximum", body: `{"serving_context_length":524288,"model_info":{"gemma4.context_length":262144}}`},
@@ -70,6 +74,9 @@ func TestClaudeResolveServingContext(t *testing.T) {
 			if len(got) != 1 || calls != 1 || got[0].ServingContextLength != tt.want || got[0].ContextLength != 262144 {
 				t.Fatalf("models = %+v, calls = %d, want selected serving context %d", got, calls, tt.want)
 			}
+			if got[0].claudeAutoContext != tt.auto {
+				t.Fatalf("automatic context eligibility = %t, want %t", got[0].claudeAutoContext, tt.auto)
+			}
 			if input[1].ServingContextLength != 12345 || input[0].ServingContextLength != 8192 {
 				t.Fatal("mutated model inventory")
 			}
@@ -103,5 +110,50 @@ func TestClaudeLocalContextLeavesCompactionPreferences(t *testing.T) {
 				t.Fatal("local metadata must not override compaction selection", entry)
 			}
 		}
+	}
+}
+
+func TestClaudeLoadAutomaticContext(t *testing.T) {
+	requests := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests <- req.Method + " " + req.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/api/generate":
+			var load api.GenerateRequest
+			if err := json.NewDecoder(req.Body).Decode(&load); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if load.Model != "gemma4:latest:local" || load.Prompt != "" || len(load.Options) != 0 {
+				t.Errorf("expected a local load with default options, got %+v", load)
+			}
+			io.WriteString(w, `{"done":true,"done_reason":"load"}`)
+		case "/api/ps":
+			io.WriteString(w, `{"models":[{"name":"other","context_length":4096},{"name":"gemma4:latest","context_length":32768}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	models := []LaunchModel{{Name: "gemma4:latest", ContextLength: 262144, claudeAutoContext: true}}
+	fixed := cloneLaunchModels(models)
+	fixed[0].ServingContextLength = 65536
+	gotFixed := claudeLoadAutomaticContext(fixed[0].Name, fixed)
+	if gotFixed[0].ServingContextLength != 65536 || len(requests) != 0 {
+		t.Fatal("fixed serving context should skip the load")
+	}
+	got := claudeLoadAutomaticContext(models[0].Name, models)
+	if got[0].ServingContextLength != 32768 || models[0].ServingContextLength != 0 {
+		t.Fatalf("automatic context = %d, original = %d", got[0].ServingContextLength, models[0].ServingContextLength)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("expected a load and a process lookup, got %d requests", len(requests))
+	}
+	if load, ps := <-requests, <-requests; load != "POST /api/generate" || ps != "GET /api/ps" {
+		t.Fatalf("unexpected requests %q, %q", load, ps)
 	}
 }
