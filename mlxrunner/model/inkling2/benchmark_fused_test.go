@@ -94,31 +94,6 @@ func expertSumConvBench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) 
 	}
 }
 
-// routerTopKBench pairs the fused router launch with the eager MLX product
-// plus routeExperts's graph selection.
-func routerTopKBench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
-	return func(rng *rand.Rand) (func() *mlx.Array, func() *mlx.Array) {
-		const rows, experts, width, topK = 8, 128, 2304, 8
-		_ = rng
-		x := patternArray(mlx.DTypeBFloat16, []int{rows, width}, 0.1, 0.03, 11, 89)
-		router := patternArray(mlx.DTypeFloat32, []int{experts, width}, 0, 0.05, 37, 101)
-		const routeScale = 2.5
-		eager := func() *mlx.Array {
-			logits := x.AsType(mlx.DTypeFloat32).Matmul(router.Transpose(1, 0))
-			selection := logits.Sigmoid()
-			ids := mlx.Argpartition(mlx.Neg(selection), topK-1, -1).Slice(mlx.Slice(), mlx.Slice(0, topK))
-			chosen := logits.TakeAlongAxis(ids, -1)
-			logWeights := mlx.Neg(mlx.Softplus(mlx.Neg(chosen)))
-			return mlx.MulScalar(mlx.SoftmaxAxis(logWeights, -1, true), routeScale)
-		}
-		fused := func() *mlx.Array {
-			_, weights := routerTopKFused(x, router, nil, topK, routeScale)
-			return weights
-		}
-		return eager, fused
-	}
-}
-
 // head4Bench pairs the two-stage head with the full BF16 head at the
 // published head shape for one decode row, which every GPU's head plan serves.
 func head4Bench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
@@ -157,8 +132,7 @@ func groupedGEMMBench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
 	}
 }
 
-func BenchmarkProjectConv(b *testing.B)     { benchmarkFusedPair(b, projectConvBench()) }
-func BenchmarkExpertSumConv(b *testing.B)   { benchmarkFusedPair(b, expertSumConvBench()) }
-func BenchmarkRouterTopKFused(b *testing.B) { benchmarkFusedPair(b, routerTopKBench()) }
-func BenchmarkHead4(b *testing.B)           { benchmarkFusedPair(b, head4Bench()) }
-func BenchmarkGroupedGEMM(b *testing.B)     { benchmarkFusedPair(b, groupedGEMMBench()) }
+func BenchmarkProjectConv(b *testing.B)   { benchmarkFusedPair(b, projectConvBench()) }
+func BenchmarkExpertSumConv(b *testing.B) { benchmarkFusedPair(b, expertSumConvBench()) }
+func BenchmarkHead4(b *testing.B)         { benchmarkFusedPair(b, head4Bench()) }
+func BenchmarkGroupedGEMM(b *testing.B)   { benchmarkFusedPair(b, groupedGEMMBench()) }

@@ -103,10 +103,7 @@ type routedExperts struct {
 func (e routedExperts) forward(x *mlx.Array) *mlx.Array {
 	batch, tokens, width := x.Dim(0), x.Dim(1), x.Dim(2)
 	flat := x.Reshape(batch*tokens, width)
-	indices, weights := routeFused(e, x)
-	if indices == nil {
-		indices, weights = routeExperts(e.routerLogits(x), e.Bias, e.topK, e.routeScale)
-	}
+	indices, weights := routeExperts(e.routerLogits(x), e.Bias, e.topK, e.routeScale)
 	// The Metal grouped gather reuses each expert when there are at least
 	// four routes per expert on average. Short verification batches keep
 	// their original route order and may share a vector or matrix tile.
@@ -240,16 +237,6 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 		indices, inverse, e.topK, nvfp4ActivationDenominator)
 }
 
-// routeFused routes a short forward with the fused router and top-k
-// launch, or returns nils.
-func routeFused(e routedExperts, x *mlx.Array) (indices, weights *mlx.Array) {
-	batch, tokens, width := x.Dim(0), x.Dim(1), x.Dim(2)
-	if tokens > shortTargetRows || batch*tokens > shortTargetRows {
-		return nil, nil
-	}
-	return routerTopKFused(x.Reshape(batch*tokens, width), e.Router, e.Bias, e.topK, e.routeScale)
-}
-
 // expertTail is routedExperts.forward followed by conv.forwardAdd, with the
 // down products, expert sum and convolution in one launch. It returns nil
 // where that launch cannot run, before building anything.
@@ -263,10 +250,7 @@ func (e routedExperts) expertTail(x, residual *mlx.Array, dtype mlx.DType, conv 
 	}
 	rows := batchSize * tokens
 	flat := x.Reshape(rows, width)
-	indices, weights := routeFused(e, x)
-	if indices == nil {
-		indices, weights = routeExperts(e.routerLogits(x), e.Bias, e.topK, e.routeScale)
-	}
+	indices, weights := routeExperts(e.routerLogits(x), e.Bias, e.topK, e.routeScale)
 	values, xmax := mlx.QuantizeNVFP4Activation4Over6(flat.ExpandDims(1).ExpandDims(1), nvfp4ActivationDenominator)
 	values = values.AsType(mlx.DTypeFloat32)
 	activated := shortGatherNVFP4SwiGLU(values, e.GateUp.Weight, e.GateUp.BlockScales, indices, xmax,
