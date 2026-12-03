@@ -13,11 +13,68 @@ import (
 // that appears outside of string values. This matches the formatting expected
 // by certain model architectures.
 func marshalWithSpaces(v any) ([]byte, error) {
-	b, err := json.Marshal(v)
+	b, err := marshalJSON(v)
 	if err != nil {
 		return nil, err
 	}
 	return AddJSONSpaces(b), nil
+}
+
+// marshalJSON is json.Marshal without HTML escaping. Chat templates render
+// JSON with tojson, which writes <, > and & as is, while encoding/json writes
+// them as \u003c, \u003e and \u0026. Disabling escaping on an encoder is not
+// enough: ordered maps such as api.ToolPropertiesMap marshal their values with
+// json.Marshal, so the escapes are undone on the output instead.
+func marshalJSON(v any) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return unescapeHTMLJSON(b), nil
+}
+
+// unescapeHTMLJSON rewrites the escapes encoding/json adds for HTML safety
+// (\u003c, \u003e, \u0026, \u2028 and \u2029) inside the string values of
+// valid JSON as the characters themselves. Other escapes are kept.
+func unescapeHTMLJSON(b []byte) []byte {
+	if !bytes.Contains(b, []byte(`\u`)) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' || i+1 >= len(b) {
+			out = append(out, b[i])
+			continue
+		}
+		if b[i+1] == 'u' && i+6 <= len(b) {
+			switch string(b[i+2 : i+6]) {
+			case "003c":
+				out = append(out, '<')
+				i += 5
+				continue
+			case "003e":
+				out = append(out, '>')
+				i += 5
+				continue
+			case "0026":
+				out = append(out, '&')
+				i += 5
+				continue
+			case "2028":
+				out = append(out, "\u2028"...)
+				i += 5
+				continue
+			case "2029":
+				out = append(out, "\u2029"...)
+				i += 5
+				continue
+			}
+		}
+		// keep any other escape, including an escaped backslash, intact
+		out = append(out, b[i], b[i+1])
+		i++
+	}
+	return out
 }
 
 // AddJSONSpaces adds Python-style separator spaces to compact JSON without

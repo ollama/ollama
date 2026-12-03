@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -56,7 +55,7 @@ func (r *DeepSeek3Renderer) Render(messages []api.Message, tools []api.Tool, thi
 			sb.WriteString("\nDescription: " + tool.Function.Description)
 
 			// parameters as JSON
-			parametersJSON, err := json.Marshal(tool.Function.Parameters)
+			parametersJSON, err := marshalJSON(tool.Function.Parameters)
 			if err == nil {
 				sb.WriteString("\n\nParameters: " + string(parametersJSON) + "\n")
 			}
@@ -107,7 +106,7 @@ func (r *DeepSeek3Renderer) Render(messages []api.Message, tools []api.Tool, thi
 				for _, toolCall := range message.ToolCalls {
 					sb.WriteString("<｜tool▁call▁begin｜>" + toolCall.Function.Name + "<｜tool▁sep｜>")
 
-					argsJSON, _ := json.Marshal(toolCall.Function.Arguments)
+					argsJSON, _ := marshalJSON(toolCall.Function.Arguments)
 					sb.WriteString(string(argsJSON))
 					sb.WriteString("<｜tool▁call▁end｜>")
 				}

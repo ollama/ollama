@@ -232,7 +232,7 @@ func formatToolCallArgument(value any) string {
 	if reflect.TypeOf(value) != nil {
 		kind := reflect.TypeOf(value).Kind()
 		if kind == reflect.Map || kind == reflect.Slice || kind == reflect.Array {
-			if marshalled, err := json.Marshal(value); err == nil {
+			if marshalled, err := marshalJSON(value); err == nil {
 				return string(marshalled)
 			}
 		}
@@ -254,7 +254,7 @@ func formatToolDefinitionType(tp api.PropertyType) string {
 	// python's default json.dumps behavior (spaces after commas and colons).
 	// This would let us be byte-for-byte compatible with the reference
 	// implementation for most common inputs
-	jsonBytes, err := json.Marshal(tp)
+	jsonBytes, err := marshalJSON(tp)
 	if err != nil {
 		return "[]"
 	}
