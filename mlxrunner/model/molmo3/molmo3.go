@@ -4,6 +4,7 @@ package molmo3
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -28,6 +29,7 @@ type Model struct {
 	LMHead            nn.LinearLayer
 	Vision            *Vision
 	SuppressLogitBias *mlx.Array
+	EndMask           *mlx.Array
 	GroundingHead     *GroundingHead
 
 	quantGroupSize int
@@ -129,6 +131,14 @@ func (m *Model) isGroundingToken(token int32) bool {
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
 	logits := m.LMHead.Forward(m.Norm.Forward(x, m.Config.TextConfig.RMSNormEps))
+	if m.EndMask != nil {
+		// Only the grounding decoder can resolve a point, so here starting one
+		// ends the turn: EOS takes the grounding tokens' probability, and the
+		// bias below then blocks the grounding tokens themselves.
+		negInf := mlx.FromValue(float32(math.Inf(-1))).AsType(logits.DType())
+		end := mlx.Where(m.EndMask, logits, negInf).LogsumexpAxis(-1, true)
+		logits = mlx.Where(m.EndMask, end, logits)
+	}
 	if m.SuppressLogitBias != nil {
 		logits = logits.Add(m.SuppressLogitBias.AsType(logits.DType()))
 	}
