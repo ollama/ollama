@@ -17,6 +17,38 @@ func TestInkling2PublisherTemplate(t *testing.T) {
 	verifyLFM3TemplateFixture(t, inkling2Template, inkling2TemplateSHA256)
 }
 
+func TestInkling2RendererDoubleUnderscoreToolNames(t *testing.T) {
+	const name = "media_player__HassMediaPause"
+	got, err := (&inkling2Renderer{}).Render(
+		[]api.Message{{Role: "user", Content: "pause"}},
+		[]api.Tool{{Type: "function", Function: api.ToolFunction{Name: name, Description: "Pause playback"}}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, `"name":"media_player__HassMediaPause"`) {
+		t.Fatalf("tool declare dropped \"__\": %s", got)
+	}
+	got, err = (&inkling2Renderer{}).Render(
+		[]api.Message{{
+			Role: "assistant",
+			ToolCalls: []api.ToolCall{{
+				Function: api.ToolCallFunction{Name: name, Arguments: api.ToolCallFunctionArguments{}},
+			}},
+		}},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "<|message_model|>media_player__HassMediaPause<|content_invoke_tool_json|>{\"name\":\"media_player__HassMediaPause\",\"args\":{}}"
+	if !strings.Contains(got, want) {
+		t.Fatalf("tool call dropped \"__\": %q", got)
+	}
+}
+
 func TestInkling2RendererMediaTransport(t *testing.T) {
 	messages := []api.Message{
 		{Role: "user", Content: "[img-0] and [img] then literal [img-99]", Images: []api.ImageData{{1}, {2}, {3}}},
