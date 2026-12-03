@@ -1235,6 +1235,9 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memModelGPU = 0
 	s.memKV = 0
 	s.memKVGPU = 0
+	if s.output != nil {
+		s.output.buffers = nil // a restarted load logs its buffers again
+	}
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
 	for k := range s.vramByDevice {
@@ -2998,6 +3001,9 @@ type memoryBufferKey struct {
 	component string
 	backend   string
 	kind      string
+	// seq tells apart caches of the same kind on one backend, such as the
+	// full and sliding-window KV caches of iSWA models.
+	seq int
 }
 
 type memoryBuffer struct {
@@ -3082,11 +3088,31 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					if w.buffers == nil {
 						w.buffers = make(map[memoryBufferKey]memoryBuffer)
 					}
-					w.buffers[memoryBufferKey{
+					key := memoryBufferKey{
 						component: string(match[1]),
 						backend:   backendName,
 						kind:      string(match[3]),
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+					}
+					// Within one load each KV or recurrent state line is its
+					// own allocation. Loading tensors again (after llama-server's
+					// fit probe) starts over. Other buffers, like compute, are
+					// logged again when re-reserved and replace the earlier size.
+					if key.kind == "model" && key.component == "load_tensors" {
+						for k := range w.buffers {
+							if k.kind == "KV" || k.kind == "RS" {
+								delete(w.buffers, k)
+							}
+						}
+					}
+					if key.kind == "KV" || key.kind == "RS" {
+						for {
+							if _, seen := w.buffers[key]; !seen {
+								break
+							}
+							key.seq++
+						}
+					}
+					w.buffers[key] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
 					w.updateRunnerMemoryLocked()
 				}
 			}

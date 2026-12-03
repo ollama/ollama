@@ -4310,6 +4310,23 @@ func TestMemoryParsingWriterMemoryBreakdown(t *testing.T) {
 			wantKV:      0,
 		},
 		{
+			// iSWA models log a full and a sliding-window KV cache on the
+			// same device; both count.
+			name: "iSWA full and sliding-window caches",
+			lines: []string{
+				"load_tensors: offloaded 25/25 layers to GPU\n",
+				"load_tensors:          CPU model buffer size =   205.08 MiB\n",
+				"load_tensors:         MTL0 model buffer size =  1040.82 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =    48.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =     7.50 MiB\n",
+				"llama_memory_recurrent:       MTL0 RS buffer size =     0.50 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    65.77 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    65.77 MiB\n",
+			},
+			wantWeights: 1040.82,
+			wantKV:      56.00,
+		},
+		{
 			// Hybrid models keep recurrent state alongside the KV cache.
 			name: "recurrent state counts as cache",
 			lines: []string{
