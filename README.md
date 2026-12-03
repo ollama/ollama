@@ -201,7 +201,7 @@ console.log(response.message.content);
 - [Kerlig AI](https://www.kerlig.com/) - AI writing assistant for macOS
 - [Hillnote](https://hillnote.com) - Markdown-first AI workspace
 - [Perfect Memory AI](https://www.perfectmemory.ai/) - Productivity AI personalized by screen and meeting history
-- [Knovum](https://github.com/madebyzan/knovum) - Local-first desktop visual AI knowledge workspace on an infinite canvas
+- [Knovum](https://github.com/madebyzan/knovum) - Local-first desktop workspace for notes, PDFs and recordings with AI answers cited to the source
 
 #### Mobile
 
