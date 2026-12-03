@@ -82,6 +82,7 @@ func (h *History) Init() error {
 
 func (h *History) Add(s string) {
 	if !h.Enabled {
+		h.Pos = h.Size()
 		return
 	}
 
