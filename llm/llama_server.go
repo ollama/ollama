@@ -790,8 +790,9 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 }
 
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
-	if !ok {
+	pad, hasProjector := launch.mmprojFitTargetMiB()
+	defaultTarget, hasDefault := launch.defaultFitTargetMiB()
+	if !hasProjector && !hasDefault {
 		return launch.extraEnvs
 	}
 
@@ -813,9 +814,40 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 		return launch.extraEnvs
 	}
 
+	target := defaultTarget + pad
+	if target == 0 {
+		return launch.extraEnvs
+	}
 	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
+	envs[llamaArgFitTargetEnv] = strconv.FormatUint(target, 10)
 	return envs
+}
+
+// defaultFitTargetMiB scales llama-server's free-memory target with the
+// smallest device assigned to the runner. llama.cpp keeps a fixed 1024 MiB
+// free, a quarter of a 4 GiB card, so a model that fits is still split across
+// CPU and GPU there. Ten percent of the smallest device, capped at llama.cpp's
+// 1024 MiB, keeps the previous behavior on larger cards while leaving room
+// for the model on small ones. A user-provided target always wins.
+func (launch llamaServerLaunchConfig) defaultFitTargetMiB() (uint64, bool) {
+	var smallest uint64
+	for _, gpu := range launch.gpus {
+		if gpu.TotalMemory > 0 && (smallest == 0 || gpu.TotalMemory < smallest) {
+			smallest = gpu.TotalMemory
+		}
+	}
+	if smallest == 0 {
+		return 0, false
+	}
+
+	target := smallest / 10
+	if target < 256*bytesPerMiB {
+		target = 256 * bytesPerMiB
+	}
+	if target > 1024*bytesPerMiB {
+		target = 1024 * bytesPerMiB
+	}
+	return target / bytesPerMiB, true
 }
 
 func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {

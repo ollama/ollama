@@ -2519,6 +2519,69 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 	})
 }
 
+func TestDefaultFitTargetExtraEnvs(t *testing.T) {
+	t.Setenv(llamaArgFitTargetEnv, "")
+	_ = os.Unsetenv(llamaArgFitTargetEnv)
+
+	gpus := func(totals ...uint64) []ml.DeviceInfo {
+		infos := make([]ml.DeviceInfo, len(totals))
+		for i, total := range totals {
+			infos[i] = ml.DeviceInfo{
+				DeviceID:    ml.DeviceID{Library: "CUDA"},
+				TotalMemory: total << 30,
+			}
+		}
+		return infos
+	}
+	newLaunch := func(devices []ml.DeviceInfo, extraEnvs map[string]string) llamaServerLaunchConfig {
+		return llamaServerLaunchConfig{
+			opts:      api.DefaultOptions(),
+			gpus:      devices,
+			extraEnvs: extraEnvs,
+		}
+	}
+
+	for _, tt := range []struct {
+		name string
+		gpus []ml.DeviceInfo
+		want string
+	}{
+		{name: "four GiB scales the target", gpus: gpus(4), want: "409"},
+		{name: "eight GiB scales the target", gpus: gpus(8), want: "819"},
+		{name: "twelve GiB keeps llama.cpp's default", gpus: gpus(12), want: "1024"},
+		{name: "the smallest device wins", gpus: gpus(24, 6), want: "614"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := newLaunch(tt.gpus, map[string]string{}).extraEnvsForStart()
+			if got[llamaArgFitTargetEnv] != tt.want {
+				t.Fatalf("fit target = %q, want %q", got[llamaArgFitTargetEnv], tt.want)
+			}
+		})
+	}
+
+	t.Run("unknown total memory keeps the llama.cpp default", func(t *testing.T) {
+		launch := newLaunch([]ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}, map[string]string{})
+		if got := launch.extraEnvsForStart(); got[llamaArgFitTargetEnv] != "" {
+			t.Fatalf("fit target = %q, want no override", got[llamaArgFitTargetEnv])
+		}
+	})
+
+	t.Run("explicit launch target is kept", func(t *testing.T) {
+		launch := newLaunch(gpus(4), map[string]string{llamaArgFitTargetEnv: "512"})
+		if got := launch.extraEnvsForStart(); got[llamaArgFitTargetEnv] != "512" {
+			t.Fatalf("fit target = %q, want 512", got[llamaArgFitTargetEnv])
+		}
+	})
+
+	t.Run("user env is preserved", func(t *testing.T) {
+		t.Setenv(llamaArgFitTargetEnv, "256")
+		launch := newLaunch(gpus(4), map[string]string{})
+		if _, ok := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; ok {
+			t.Fatal("user env should not be overridden")
+		}
+	})
+}
+
 func TestMMProjMemoryRequirement(t *testing.T) {
 	if got, err := mmprojMemoryRequirement("model.gguf", nil, nil); err != nil || got != 0 {
 		t.Fatalf("no projector memory = %d, %v; want 0, nil", got, err)
