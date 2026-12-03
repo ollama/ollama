@@ -284,6 +284,65 @@ func TestChatWriter_StreamSingleChunkPathStillEmitsOneChunk(t *testing.T) {
 	}
 }
 
+func TestOpenAIStreamMidStreamErrorEmitsErrorAndDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	writers := []struct {
+		name       string
+		newWriter  func(gin.ResponseWriter) io.Writer
+		firstChunk string
+	}{
+		{
+			name: "chat",
+			newWriter: func(w gin.ResponseWriter) io.Writer {
+				return &ChatWriter{stream: true, id: "chatcmpl-test", BaseWriter: BaseWriter{ResponseWriter: w}}
+			},
+			firstChunk: `{"model":"test-model","message":{"content":"partial"}}`,
+		},
+		{
+			name: "completion",
+			newWriter: func(w gin.ResponseWriter) io.Writer {
+				return &CompleteWriter{stream: true, id: "cmpl-test", BaseWriter: BaseWriter{ResponseWriter: w}}
+			},
+			firstChunk: `{"model":"test-model","response":"partial"}`,
+		},
+	}
+	cases := []struct {
+		name    string
+		payload string
+		message string
+	}{
+		{"message", `{"error":"generation failed"}`, "generation failed"},
+		{"empty message", `{"error":""}`, ""},
+	}
+	for _, writer := range writers {
+		for _, tc := range cases {
+			t.Run(writer.name+"/"+tc.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				context, _ := gin.CreateTestContext(recorder)
+				w := writer.newWriter(context.Writer)
+				if _, err := w.Write([]byte(writer.firstChunk)); err != nil {
+					t.Fatalf("write chunk: %v", err)
+				}
+				if _, err := w.Write([]byte(tc.payload)); err != nil {
+					t.Fatalf("write error payload: %v", err)
+				}
+
+				frames := sseDataFrames(recorder.Body.String())
+				if len(frames) != 3 || frames[2] != "[DONE]" {
+					t.Fatalf("expected content, error and [DONE], got %q", frames)
+				}
+				var errResp openai.ErrorResponse
+				if err := json.Unmarshal([]byte(frames[1]), &errResp); err != nil {
+					t.Fatalf("unmarshal error frame: %v", err)
+				}
+				if errResp.Error.Type != "api_error" || errResp.Error.Message != tc.message {
+					t.Fatalf("expected api_error with message %q, got %+v", tc.message, errResp.Error)
+				}
+			})
+		}
+	}
+}
+
 func TestChatWriter_StreamMixedThinkingAndToolCallsWithoutDoneEmitsChunksOnly(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -1836,6 +1895,65 @@ func TestResponsesMiddlewareZstd(t *testing.T) {
 			}
 			if len(capturedRequest.Messages) != 1 || capturedRequest.Messages[0].Content != tt.wantMessage {
 				t.Fatalf("expected single user message %q, got %+v", tt.wantMessage, capturedRequest.Messages)
+			}
+		})
+	}
+}
+
+func TestOpenAIResponseIDs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tt := range []struct {
+		path       string
+		middleware gin.HandlerFunc
+		input      string
+		output     string
+		prefixes   []string
+	}{
+		{"/v1/chat/completions", ChatMiddleware(), `{"model":"test","messages":[{"role":"user","content":"Hello"}]}`, `{"message":{"role":"assistant","content":"Hi"},"done":true}`, []string{"chatcmpl-"}},
+		{"/v1/completions", CompletionsMiddleware(), `{"model":"test","prompt":"Hello"}`, `{"response":"Hi","done":true}`, []string{"cmpl-"}},
+		{"/v1/responses", ResponsesMiddleware(), `{"model":"test","input":"Hello"}`, `{"message":{"role":"assistant","content":"Hi"},"done":true}`, []string{"resp_", "msg_"}},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			router := gin.New()
+			router.POST(tt.path, tt.middleware, func(c *gin.Context) {
+				c.Data(http.StatusOK, "application/json", []byte(tt.output))
+			})
+			seen := make(map[string]bool)
+			for range 2 {
+				req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.input))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+				}
+				var response struct {
+					ID     string `json:"id"`
+					Output []struct {
+						ID string `json:"id"`
+					} `json:"output"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+					t.Fatal(err)
+				}
+				ids := []string{response.ID}
+				for _, item := range response.Output {
+					ids = append(ids, item.ID)
+				}
+				if len(ids) != len(tt.prefixes) {
+					t.Fatalf("got IDs %v, want prefixes %v", ids, tt.prefixes)
+				}
+				for i, id := range ids {
+					suffix, ok := strings.CutPrefix(id, tt.prefixes[i])
+					if !ok || !strings.ContainsAny(suffix, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+						t.Fatalf("ID %q, want %q followed by random text", id, tt.prefixes[i])
+					}
+					if seen[id] {
+						t.Fatalf("duplicate ID %q", id)
+					}
+					seen[id] = true
+				}
 			}
 		})
 	}
