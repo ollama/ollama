@@ -19,12 +19,16 @@ type imageFeatureSpan struct {
 }
 
 type imageForwardState struct {
-	length            int
-	spans             []imageFeatureSpan
-	tokenPooling      []int32
-	tokenPoolingShape [2]int
-	patchPosIDs       []int32
-	patchPosShape     [3]int
+	length                        int
+	spans                         []imageFeatureSpan
+	tokenPooling                  []int32
+	tokenPoolingShape             [2]int
+	patchPosIDs                   []int32
+	patchPosShape                 [3]int
+	originalWidth, originalHeight int
+	mapping                       []int32
+	mappingShape                  [2]int
+	numGlobalTokens               int
 }
 
 var _ model.MediaModel = (*Model)(nil)
@@ -110,7 +114,7 @@ func (m *Model) PrepareMedia(segments []model.Segment) (*model.PreparedRequest, 
 
 func (m *Model) expandImage(processed *ImageProcessorResult) ([]int32, imageForwardState) {
 	var tokens []int32
-	state := imageForwardState{}
+	state := imageForwardState{originalWidth: processed.OriginalWidth, originalHeight: processed.OriginalHeight, mapping: processed.Mapping, mappingShape: processed.MappingShape, numGlobalTokens: processed.NumGlobalTokens}
 	lowTokens := processed.NumGlobalTokens
 	tokens = append(tokens, m.Config.LowResImageStartTokenID)
 	state.spans = append(state.spans, imageFeatureSpan{start: len(tokens), count: lowTokens})

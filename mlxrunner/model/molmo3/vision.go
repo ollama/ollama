@@ -13,17 +13,20 @@ type Vision struct {
 	Config  *VisionConfig
 	Adapter *AdapterConfig
 
-	PatchEmbedding      *nn.Linear
-	PositionalEmbedding *mlx.Array
-	Layers              []*VisionLayer
-	PositionProjection  *nn.Linear
-	PoolingQuery        *nn.Linear
-	PoolingKey          *nn.Linear
-	PoolingValue        *nn.Linear
-	PoolingPositionBias *mlx.Array
-	ProjectorGate       *nn.Linear
-	ProjectorOutput     *nn.Linear
-	ProjectorUp         *nn.Linear
+	PatchEmbedding                       *nn.Linear
+	PositionalEmbedding                  *mlx.Array
+	Layers                               []*VisionLayer
+	PositionProjection                   *nn.Linear
+	PoolingQuery                         *nn.Linear
+	PoolingKey                           *nn.Linear
+	PoolingValue                         *nn.Linear
+	PoolingPositionBias                  *mlx.Array
+	ProjectorGate                        *nn.Linear
+	ProjectorOutput                      *nn.Linear
+	ProjectorUp                          *nn.Linear
+	SubpatchProjection                   *nn.Linear
+	SubpatchConvWeight, SubpatchConvBias *mlx.Array
+	MaskAffinityWeight, MaskAffinityBias *mlx.Array
 }
 
 type VisionLayer struct {
@@ -148,6 +151,15 @@ func visionLayerNorm(tensors map[string]*mlx.Array, name string, eps float32) (*
 }
 
 func (v *Vision) Encode(pixels, pooling, positions *mlx.Array) *mlx.Array {
+	features, _, _, _ := v.encode(pixels, pooling, positions, false)
+	return features
+}
+
+func (v *Vision) encodeGrounding(pixels, pooling, positions *mlx.Array) (*mlx.Array, *mlx.Array, *mlx.Array, *mlx.Array) {
+	return v.encode(pixels, pooling, positions, true)
+}
+
+func (v *Vision) encode(pixels, pooling, positions *mlx.Array, grounding bool) (*mlx.Array, *mlx.Array, *mlx.Array, *mlx.Array) {
 	B, T, N := int32(pixels.Dim(0)), int32(pixels.Dim(1)), int32(pixels.Dim(2))
 	x := pixels.AsType(mlx.DTypeFloat32)
 	x = x.Divide(mlx.FromValue(float32(255))).Multiply(mlx.FromValue(float32(2))).Subtract(mlx.FromValue(float32(1)))
@@ -175,9 +187,67 @@ func (v *Vision) Encode(pixels, pooling, positions *mlx.Array) *mlx.Array {
 	gathered := gatherInput.TakeAlongAxis(indices, 1)
 	validFeatures := valid.ExpandDims(-1).AsType(gathered.DType())
 	gathered = gathered.Multiply(validFeatures)
-	gathered = gathered.Reshape(int(B*P), int(S), int(D))
-	valid = valid.Reshape(int(B*P), int(S))
-	return v.connect(gathered, valid)
+	image := v.connect(gathered.Reshape(int(B*P), int(S), int(D)), valid.Reshape(int(B*P), int(S)))
+	if !grounding {
+		return image, nil, nil, nil
+	}
+	conv := v.subpatchConvolution(features)
+	convIndices := mlx.BroadcastTo(mlx.Maximum(pooling, zero).ExpandDims(-1), B, P, S, int32(conv.Dim(-1)))
+	conv = mlx.BroadcastTo(conv.ExpandDims(2), B, T*N, S, int32(conv.Dim(-1))).TakeAlongAxis(convIndices, 1)
+	conv = conv.Multiply(valid.ExpandDims(-1).AsType(conv.DType()))
+	return image, gathered, conv, v.maskDiffusionWeights(features)
+}
+
+func (v *Vision) loadGrounding(tensors map[string]*mlx.Array) error {
+	var err error
+	if v.SubpatchProjection, err = visionLinear(tensors, "model.subpatch_conv.proj", true); err != nil {
+		return err
+	}
+	w := v.SubpatchProjection.Weight
+	if w.NumDims() != 4 || w.Dim(2) != 1 || w.Dim(3) != 1 {
+		return fmt.Errorf("molmo3: invalid subpatch projection shape %v", w.Dims())
+	}
+	v.SubpatchProjection.Weight = w.Reshape(w.Dim(0), w.Dim(1))
+	if v.SubpatchConvWeight, err = requireTensor(tensors, "model.subpatch_conv.conv.weight"); err != nil {
+		return err
+	}
+	if v.SubpatchConvBias, err = requireTensor(tensors, "model.subpatch_conv.conv.bias"); err != nil {
+		return err
+	}
+	if v.MaskAffinityWeight, err = requireTensor(tensors, "model.mask_affinity.conv.weight"); err != nil {
+		return err
+	}
+	if v.MaskAffinityBias, err = requireTensor(tensors, "model.mask_affinity.conv.bias"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func groundingConv(x, weight, bias *mlx.Array) *mlx.Array {
+	w := mlx.Contiguous(weight.Transpose(0, 2, 3, 1), false)
+	pad := int32((weight.Dim(2) - 1) / 2)
+	return mlx.Conv2d(x, w, 1, 1, pad, pad, 1, 1, 1).Add(bias)
+}
+
+func (v *Vision) subpatchConvolution(features *mlx.Array) *mlx.Array {
+	b, n, d := features.Dim(0), features.Dim(1), features.Dim(2)
+	grid := int(v.Config.ImageSize[0] / v.Config.PatchSize)
+	x := mlx.GELU(v.SubpatchProjection.Forward(features.Reshape(b*n, d)))
+	width := x.Dim(-1)
+	x = groundingConv(x.Reshape(b*n/(grid*grid), grid, grid, width), v.SubpatchConvWeight, v.SubpatchConvBias)
+	return x.Reshape(b, n, width).AsType(features.DType())
+}
+
+func (v *Vision) maskDiffusionWeights(features *mlx.Array) *mlx.Array {
+	b, n, d := features.Dim(0), features.Dim(1), features.Dim(2)
+	grid := int(v.Config.ImageSize[0] / v.Config.PatchSize)
+	crops := b * n / (grid * grid)
+	x := groundingConv(features.Reshape(crops, grid, grid, d), v.MaskAffinityWeight, v.MaskAffinityBias)
+	// The checkpoint packs channel, subpixel-y, subpixel-x, as pixel_shuffle.
+	r := int(math.Sqrt(float64(x.Dim(3) / 8)))
+	x = x.Reshape(crops, grid, grid, 8, r, r).Transpose(0, 1, 4, 2, 5, 3)
+	x = mlx.Contiguous(x, false).Reshape(crops, grid*r, grid*r, 8)
+	return x.Transpose(0, 3, 1, 2).AsType(features.DType())
 }
 
 func (v *Vision) positionFeatures(positions *mlx.Array, B, rows int32) *mlx.Array {

@@ -3257,6 +3257,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 	}
 
+	jsonDocument := m.IsMLX() && m.Config.Renderer == "molmo3" && string(req.Format) == `"json"`
+	if jsonDocument && req.Logprobs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "logprobs are not supported with grounding JSON output"})
+		return
+	}
+
 	caps := []model.Capability{model.CapabilityCompletion}
 	if len(req.Tools) > 0 {
 		caps = append(caps, model.CapabilityTools)
@@ -3401,6 +3407,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			Prompt:          prompt,
 			Media:           media,
 			Format:          req.Format,
+			JSONDocument:    jsonDocument,
 			Options:         opts,
 			Shift:           req.Shift == nil || *req.Shift,
 			Truncate:        truncate,

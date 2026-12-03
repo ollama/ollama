@@ -85,6 +85,13 @@ func TestMolmo3RendererMatchesPublisher(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.referenceError != "" {
+				// User-fragment coalescing is a serving policy, not reference behavior.
+				if got != tc.want {
+					t.Fatalf("normalized prompt = %q, want %q", got, tc.want)
+				}
+				return
+			}
 			if got != reference.Prompt {
 				t.Fatalf("renderer differs from publisher\n got: %q\nwant: %q", got, reference.Prompt)
 			}

@@ -20,12 +20,15 @@ const DefaultMaxCrops = 8
 // TokenPooling, and PatchPosIDs are flattened in row-major order using their
 // corresponding shape fields. Pixel values are unnormalized RGB in [0, 255].
 type ImageProcessorResult struct {
-	Pixels            []float32
-	PixelShape        [3]int // [crops, 729, 588]
-	TokenPooling      []int32
-	TokenPoolingShape [2]int // [tokens, 4]
-	PatchPosIDs       []int32
-	PatchPosShape     [3]int // [crops, 729, 3]
+	OriginalWidth, OriginalHeight int
+	Mapping                       []int32 // high-resolution raster to crop patch index
+	MappingShape                  [2]int  // [patch rows, patch columns]
+	Pixels                        []float32
+	PixelShape                    [3]int // [crops, 729, 588]
+	TokenPooling                  []int32
+	TokenPoolingShape             [2]int // [tokens, 4]
+	PatchPosIDs                   []int32
+	PatchPosShape                 [3]int // [crops, 729, 3]
 
 	NumGlobalTokens int
 	Grid            [4]int
@@ -189,6 +192,8 @@ const (
 )
 
 type molmo3ImageLayout struct {
+	mapping         []int32
+	mappingShape    [2]int
 	tiling          [2]int
 	resizedHW       [2]int
 	window          int
@@ -264,6 +269,7 @@ func makeMolmo3ImageLayout(height, width, maxCrops int) molmo3ImageLayout {
 	gridH := (mappingH + molmo3ImagePool - 1) / molmo3ImagePool
 	gridW := (mappingW + molmo3ImagePool - 1) / molmo3ImagePool
 	return molmo3ImageLayout{
+		mapping: mapping, mappingShape: [2]int{mappingH, mappingW},
 		tiling: tiling, resizedHW: [2]int{resizedH, resizedW}, window: window,
 		tokenPooling: tokenPooling, patchPosIDs: positions,
 		numGlobalTokens: nGlobal * nGlobal, grid: [4]int{nGlobal, nGlobal, gridH, gridW},
@@ -444,6 +450,8 @@ func ProcessImage(src image.Image, maxCrops int) (*ImageProcessorResult, error) 
 	}
 	cropCount := len(crops)
 	return &ImageProcessorResult{
+		OriginalWidth: rgb.width, OriginalHeight: rgb.height,
+		Mapping: layout.mapping, MappingShape: layout.mappingShape,
 		Pixels: patchifyCrops(crops), PixelShape: [3]int{cropCount, molmo3Patches, molmo3PatchValues},
 		TokenPooling: layout.tokenPooling, TokenPoolingShape: [2]int{len(layout.tokenPooling) / 4, 4},
 		PatchPosIDs: layout.patchPosIDs, PatchPosShape: [3]int{cropCount, molmo3Patches, 3},

@@ -113,7 +113,7 @@ func molmo3TestCases() []molmo3TestCase {
 				{Role: "user", Content: "One"},
 				{Role: "user", Content: "Two"},
 			},
-			wantErr:        "roles must alternate user/assistant",
+			want:           "<|im_start|>user\nOneTwo<|im_end|>\n<|im_start|>assistant\n",
 			referenceError: "roles must alternate user/assistant",
 		},
 		{
