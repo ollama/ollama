@@ -319,7 +319,7 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 	for _, tc := range []struct {
 		draft  string
 		reject bool
-	}{{"mtp", false}, {"mtp", true}, {"mtp-cache", false}, {"mtp-cache", true}, {"dflash", false}, {"dflash", true}, {"dflash2", true}} {
+	}{{"mtp", false}, {"mtp", true}, {"mtp-cache", false}, {"mtp-cache", true}, {"dflash", false}, {"dflash", true}, {"dflash2", true}, {"lilicorr", false}, {"lilicorr", true}} {
 		t.Run(fmt.Sprintf("%s/reject=%t", tc.draft, tc.reject), func(t *testing.T) {
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				predict := map[int32]int32{0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 1}
@@ -337,6 +337,8 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 					draft = &schedulingDraft{fakeMTPDraft: fakeMTPDraft{predict: draftPredict}}
 				case "dflash":
 					draft = &fakeBlockDraft{predict: draftPredict, blockSize: 8, maskToken: 7}
+				case "lilicorr":
+					draft = &correlatedBlockDraft{fakeBlockDraft: &fakeBlockDraft{predict: draftPredict, blockSize: 8, maskToken: 7}}
 				case "dflash2":
 					// The selector intentionally proposes wrong tokens to exercise
 					// sparse-proposal rejection across the same mode transitions.
@@ -429,6 +431,9 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 				}
 				if !sharedVerification {
 					t.Fatal("requests never shared a multi-token verification forward")
+				}
+				if tc.draft == "lilicorr" && second.spec.stats.drafted == 0 {
+					t.Fatal("second LiLiCorr request did not draft while the first was active")
 				}
 				for range 3 {
 					step()

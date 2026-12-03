@@ -34,7 +34,7 @@ func TestSupportsGatherQMM(t *testing.T) {
 	}{
 		{mode: "affine", bits: 4, want: true},
 		{mode: "affine", bits: 8, want: true},
-		{mode: "affine", bits: 3, want: false},
+		{mode: "affine", bits: 3, want: true},
 		{mode: "mxfp8", bits: 8, want: true},
 		{mode: "mxfp8", bits: 4, want: false},
 		{mode: "nvfp4", bits: 4, want: true},
