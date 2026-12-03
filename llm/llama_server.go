@@ -815,6 +815,15 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	}
 
 	target := defaultTarget + pad
+	if hasDefault && hasProjector {
+		// Setting a fit target replaces llama-server's own 1024 MiB margin,
+		// and pad already carries the projector plus that margin. Adding the
+		// scaled target on top would count the margin twice, so count the
+		// projector memory and the scaled margin once each instead.
+		if projector, ok := launch.mmprojMemoryMiB(); ok {
+			target = defaultTarget + projector
+		}
+	}
 	if target == 0 {
 		return launch.extraEnvs
 	}
@@ -850,7 +859,7 @@ func (launch llamaServerLaunchConfig) defaultFitTargetMiB() (uint64, bool) {
 	return target / bytesPerMiB, true
 }
 
-func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
+func (launch llamaServerLaunchConfig) mmprojMemoryMiB() (uint64, bool) {
 	if len(launch.projectors) == 0 || launch.mmprojMemory == 0 {
 		return 0, false
 	}
@@ -858,8 +867,16 @@ func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
 		return 0, false
 	}
 
-	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
-	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
+	return (launch.mmprojMemory + bytesPerMiB - 1) / bytesPerMiB, true
+}
+
+func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
+	projector, ok := launch.mmprojMemoryMiB()
+	if !ok {
+		return 0, false
+	}
+
+	return projector + mmprojOffloadHeadroom/bytesPerMiB, true
 }
 
 // mmprojMemoryRequirement is a stopgap until fit accounts for mmproj memory directly.

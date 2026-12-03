@@ -2559,12 +2559,25 @@ func TestDefaultFitTargetExtraEnvs(t *testing.T) {
 		})
 	}
 
-	t.Run("projector pad adds to the scaled target", func(t *testing.T) {
+	t.Run("projector memory counts the margin once", func(t *testing.T) {
 		launch := newLaunch(gpus(4), map[string]string{})
 		launch.projectors = []string{"model.gguf"}
 		launch.mmprojMemory = 933 * bytesPerMiB
 		got := launch.extraEnvsForStart()
-		want := fmt.Sprint(409 + 933 + mmprojOffloadHeadroom/bytesPerMiB)
+		// The scaled target supplies llama-server's free-memory margin, so the
+		// projector adds only its own memory instead of the full pad.
+		want := fmt.Sprint(409 + 933)
+		if got[llamaArgFitTargetEnv] != want {
+			t.Fatalf("fit target = %q, want %q", got[llamaArgFitTargetEnv], want)
+		}
+	})
+
+	t.Run("projector on a large GPU keeps the previous target", func(t *testing.T) {
+		launch := newLaunch(gpus(24), map[string]string{})
+		launch.projectors = []string{"model.gguf"}
+		launch.mmprojMemory = 933 * bytesPerMiB
+		got := launch.extraEnvsForStart()
+		want := fmt.Sprint(1024 + 933)
 		if got[llamaArgFitTargetEnv] != want {
 			t.Fatalf("fit target = %q, want %q", got[llamaArgFitTargetEnv], want)
 		}
