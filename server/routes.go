@@ -1947,6 +1947,7 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 
 	resp := &api.ShowResponse{
 		License:      strings.Join(m.License, "\n"),
+		Licenses:     m.License,
 		System:       m.System,
 		Template:     m.Template.String(),
 		Details:      modelDetails,

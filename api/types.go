@@ -926,7 +926,8 @@ type ShowRequest struct {
 // ShowResponse is the response returned from [Client.Show].
 type ShowResponse struct {
 	Thinking       *model.Thinking    `json:"thinking,omitempty"`
-	License        string             `json:"license,omitempty"`
+	License        string             `json:"license,omitempty"`  // Deprecated: use Licenses
+	Licenses       []string           `json:"licenses,omitempty"` // one entry per license layer; License joins them
 	Modelfile      string             `json:"modelfile,omitempty"`
 	Parameters     string             `json:"parameters,omitempty"`
 	Template       string             `json:"template,omitempty"`
