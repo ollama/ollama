@@ -184,7 +184,7 @@ static NSDictionary *withTruncation(NSDictionary *attrs, NSLineBreakMode mode) {
     y += 8;
     NSDictionary *disk = dictValue(self.usage, @"disk");
     y = [self drawSplit:disk title:@"Disk"
-               segments:[self diskSegments:models cache:numberValue(disk, @"cache")] useCapacity:NO y:y width:width draw:draw];
+               segments:[self diskSegments:models] useCapacity:NO y:y width:width draw:draw];
 
     if (models.count > 0) {
         y += 8;
@@ -225,7 +225,7 @@ static NSDictionary *withTruncation(NSDictionary *attrs, NSLineBreakMode mode) {
 
 // Local models, largest first: full color when loaded, tinted when not.
 // Models without a color share one gray Other segment at the end.
-- (NSArray *)diskSegments:(NSArray *)models cache:(long long)cache {
+- (NSArray *)diskSegments:(NSArray *)models {
     NSMutableArray *local = [NSMutableArray array];
     long long other = 0;
     BOOL otherLoaded = NO;
@@ -250,13 +250,12 @@ static NSDictionary *withTruncation(NSDictionary *attrs, NSLineBreakMode mode) {
                                @"color" : modelColor(m, [m[@"loaded"] boolValue]) }];
     }
     [segments addObject:@{ @"bytes" : @(other), @"color" : modelColor(@{}, otherLoaded) }];
-    // Disk cache isn't attributed to models yet; draw it neutral.
-    [segments addObject:@{ @"bytes" : @(cache), @"color" : [NSColor tertiaryLabelColor] }];
     return segments;
 }
 
 // Draws a header with its totals on the same line, then the bar, scaled to
 // the resource's capacity when useCapacity is set, else to what is shown.
+// The Cache total is drawn only when split has one (Disk has none).
 - (CGFloat)drawSplit:(NSDictionary *)split
                title:(NSString *)title
             segments:(NSArray *)segments
@@ -274,6 +273,7 @@ static NSDictionary *withTruncation(NSDictionary *attrs, NSLineBreakMode mode) {
         // Key: "Models" and "Cache" ending at the right edge, each value
         // right-aligned in a column shared with the other bar, so the labels
         // line up between Memory and Disk and stay put as values change.
+        // Slots keep their place when Cache is left out.
         NSArray *labels = @[ @"Models", @"Cache" ];
         long long values[2] = {models, cache};
         NSDictionary *labelAttrs = [self detailAttrs];
@@ -286,7 +286,8 @@ static NSDictionary *withTruncation(NSDictionary *attrs, NSLineBreakMode mode) {
             total += slotWidths[i];
         }
         CGFloat x = kInset + width - total;
-        for (NSUInteger i = 0; i < 2; i++) {
+        BOOL hasCache = split[@"cache"] != nil;
+        for (NSUInteger i = 0; i < (hasCache ? 2 : 1); i++) {
             [labels[i] drawAtPoint:NSMakePoint(x, y + 0.5) withAttributes:labelAttrs];
             NSString *value = formatBytes(values[i]);
             CGFloat valueRight = x + slotWidths[i];

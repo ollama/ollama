@@ -68,8 +68,8 @@ func TestCollectResourceUsage(t *testing.T) {
 	if usage.Memory.Models != 1050 || usage.Memory.Cache != 350 || usage.Memory.Capacity == 0 {
 		t.Errorf("memory = %+v, want models 1050, cache 350, capacity set", usage.Memory)
 	}
-	if usage.Disk.Models != 3060 || usage.Disk.Cache != 0 {
-		t.Errorf("disk = %+v, want models 3060, cache 0", usage.Disk)
+	if usage.Disk.Models != 3060 {
+		t.Errorf("disk = %+v, want models 3060", usage.Disk)
 	}
 	// Active (loaded or recent cloud) first, then busiest, then by name.
 	// Cloud models without recent requests and deleted local models are left out.

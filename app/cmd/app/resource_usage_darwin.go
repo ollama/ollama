@@ -24,21 +24,26 @@ import (
 	"github.com/ollama/ollama/envconfig"
 )
 
-// resourceUsage is what the menubar shows: memory and disk split into model
-// data and cache, plus each model's recent token use.
+// resourceUsage is what the menubar shows: memory split into models and their
+// KV cache, disk used by models, and each model's recent token use.
 type resourceUsage struct {
-	Memory usageSplit   `json:"memory"`
-	Disk   usageSplit   `json:"disk"`
+	Memory memoryUsage  `json:"memory"`
+	Disk   diskUsage    `json:"disk"`
 	Models []modelUsage `json:"models"`
 	Error  string       `json:"error,omitempty"`
 }
 
-// usageSplit divides a resource between model data and cache.
-type usageSplit struct {
+// memoryUsage divides loaded models' memory between the KV cache (live caches
+// and saved prompt-prefix snapshots) and everything else the models hold.
+type memoryUsage struct {
 	Models   int64 `json:"models"`
 	Cache    int64 `json:"cache"`
 	Capacity int64 `json:"capacity"`
-	Free     int64 `json:"free,omitempty"`
+}
+
+// diskUsage is the space local models take. KV caches never go to disk.
+type diskUsage struct {
+	Models int64 `json:"models"`
 }
 
 // modelUsage is one row of the Tokens list: every local model on disk, plus
@@ -178,12 +183,6 @@ func collectResourceUsage(ctx context.Context, client resourceUsageClient) resou
 	if memsize, err := unix.SysctlUint64("hw.memsize"); err == nil {
 		usage.Memory.Capacity = int64(memsize)
 	}
-	var fs unix.Statfs_t
-	if err := unix.Statfs(envconfig.Models(), &fs); err == nil {
-		usage.Disk.Capacity = int64(fs.Blocks) * int64(fs.Bsize)
-		usage.Disk.Free = int64(fs.Bavail) * int64(fs.Bsize)
-	}
-	// Disk cache stays 0 until the runners page KV data to disk.
 
 	running, err := client.ListRunning(ctx)
 	if err != nil {
