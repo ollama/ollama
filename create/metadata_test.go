@@ -42,6 +42,20 @@ func TestDetectSafetensorsCapabilities(t *testing.T) {
 	}
 }
 
+func TestMolmo3Metadata(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"architectures":["Molmo3ForConditionalGeneration"],"model_type":"molmo3","vision_config":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := inferConfigForTest(t, dir, "", "")
+	if got.Parser != "" || got.Renderer != "molmo3" {
+		t.Fatalf("parser/renderer = %q/%q, want empty/molmo3", got.Parser, got.Renderer)
+	}
+	if want := []string{"completion", "vision"}; !slices.Equal(got.Capabilities, want) {
+		t.Fatalf("capabilities = %v, want %v", got.Capabilities, want)
+	}
+}
+
 func TestInferSafetensorsConfigAppliesOverrides(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"architectures":["Qwen3ForCausalLM"]}`), 0o644); err != nil {
