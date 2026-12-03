@@ -28,6 +28,7 @@ type Model struct {
 	LMHead            nn.LinearLayer
 	Vision            *Vision
 	SuppressLogitBias *mlx.Array
+	GroundingHead     *GroundingHead
 
 	quantGroupSize int
 	quantBits      int
@@ -68,6 +69,16 @@ func newModel(root *model.Root) (model.Model, error) {
 	}
 	if cfg.VisionConfig.HiddenSize > 0 {
 		m.Vision = &Vision{Config: &m.Config.VisionConfig, Adapter: &m.Config.AdapterConfig}
+		var grounding groundingConfig
+		if err := json.Unmarshal(configData, &grounding); err != nil {
+			return nil, fmt.Errorf("parse grounding config: %w", err)
+		}
+		if len(grounding.PointQueryDims) > 0 {
+			if err := grounding.validate(&cfg); err != nil {
+				return nil, err
+			}
+			m.GroundingHead = &GroundingHead{Config: grounding}
+		}
 	}
 	return m, nil
 }
@@ -81,7 +92,10 @@ func (m *Model) NewCaches() []cache.Cache {
 }
 
 func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.Array) {
-	hidden := m.embedInput(b)
+	return m.forward(b, caches, m.embedInput(b))
+}
+
+func (m *Model) forward(b *batch.Batch, caches []cache.Layer, hidden *mlx.Array) (*mlx.Array, *mlx.Array) {
 	positions := mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets))
 	mask := m.mediaMask(b)
 	for i, layer := range m.Layers {

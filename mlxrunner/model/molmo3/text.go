@@ -104,6 +104,14 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 			return err
 		}
 	}
+	if m.GroundingHead != nil {
+		if err := m.GroundingHead.load(tensors, cfg.RMSNormEps); err != nil {
+			return err
+		}
+		if err := m.Vision.loadGrounding(tensors); err != nil {
+			return err
+		}
+	}
 	bias := make([]float32, cfg.VocabSize)
 	suppress := false
 	for _, id := range []int32{

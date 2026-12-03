@@ -23,6 +23,26 @@ func (r *Molmo3Renderer) Render(messages []api.Message, tools []api.Tool, think 
 		return message.Role == "system"
 	})
 
+	// Treat adjacent user fragments as one turn before validating roles.
+	merged := make([]api.Message, 0, len(messages))
+	for i := 0; i < len(messages); {
+		message := messages[i]
+		i++
+		if message.Role == "user" && len(message.ToolCalls) == 0 {
+			var content strings.Builder
+			content.WriteString(message.Content)
+			message.Images = slices.Clone(message.Images)
+			for i < len(messages) && messages[i].Role == "user" && len(messages[i].ToolCalls) == 0 {
+				content.WriteString(messages[i].Content)
+				message.Images = append(message.Images, messages[i].Images...)
+				i++
+			}
+			message.Content = content.String()
+		}
+		merged = append(merged, message)
+	}
+	messages = merged
+
 	totalImages := 0
 	for _, message := range messages {
 		totalImages += len(message.Images)
