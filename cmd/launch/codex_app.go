@@ -44,6 +44,7 @@ const (
 	codexAppReasoningEffortsKey    = "enabled-reasoning-efforts"
 	codexAppRestoreHint            = "To remove Ollama models from ChatGPT, run: ollama launch chatgpt --restore"
 	codexAppConfigurationSuccess   = "Ollama models added to ChatGPT."
+	codexAppConnectionHint         = "This configuration persists between launches. Keep Ollama running for ChatGPT Codex mode until you restore the original connection."
 	codexAppRestoreSuccess         = "Ollama models removed from ChatGPT."
 )
 
@@ -642,7 +643,7 @@ func (c *CodexApp) RestoreHint() string {
 }
 
 func (c *CodexApp) ConfigurationSuccessMessage() string {
-	return codexAppConfigurationSuccess + "\n" + codexAppRestoreHint
+	return codexAppConfigurationSuccess + "\n" + codexAppConnectionHint + "\n" + codexAppRestoreHint
 }
 
 func (c *CodexApp) RestoreSuccessMessage() string {
