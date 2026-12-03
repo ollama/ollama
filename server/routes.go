@@ -1831,7 +1831,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	if modelShowCacheable(req) && s.modelCaches != nil && s.modelCaches.show != nil {
 		resp, err = s.modelCaches.show.GetLocal(req)
 	} else {
-		resp, err = GetModelInfo(req)
+		resp, err = s.getLocalShowModelInfo(req)
 	}
 	if err != nil {
 		writeShowError(c, req.Model, err)
@@ -1841,15 +1841,6 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	if modelRef.Source == modelSourceLocal && resp.RemoteHost != "" {
 		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("model '%s' not found", modelRef.Original)})
 		return
-	}
-
-	// Serving configuration is not part of the cached architecture metadata.
-	// Resolve it afresh without scheduling or loading a runner.
-	resp.ServingContextLength = 0
-	if resp.RemoteHost == "" && resp.RemoteModel == "" {
-		if m, err := GetModelForRunner(req.Model, req.Runner); err == nil {
-			resp.ServingContextLength = s.localServingContextLength(m, req.Options)
-		}
 	}
 
 	userAgent := c.Request.UserAgent()
@@ -1880,7 +1871,15 @@ func (s *Server) localServingContextLength(m *Model, requestOpts map[string]any)
 	return int(min(int64(numCtx), maximum))
 }
 
+func (s *Server) getLocalShowModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
+	return getModelInfo(req, s.localServingContextLength)
+}
+
 func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
+	return getModelInfo(req, nil)
+}
+
+func getModelInfo(req api.ShowRequest, servingContextLength func(*Model, map[string]any) int) (*api.ShowResponse, error) {
 	runner, err := normalizeRunner(req.Runner)
 	if err != nil {
 		return nil, api.StatusError{
@@ -1968,6 +1967,9 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 		// Several integrations crash on a nil/omitempty+empty ModelInfo, so by
 		// default we return an empty map.
 		ModelInfo: make(map[string]any),
+	}
+	if servingContextLength != nil {
+		resp.ServingContextLength = servingContextLength(m, req.Options)
 	}
 	resp.Renderer = resolveRendererName(m)
 	resp.Parser = m.Config.Parser
@@ -2532,10 +2534,8 @@ func Serve(ln net.Listener) error {
 		}
 	}
 
-	s := &Server{
-		addr:        ln.Addr(),
-		modelCaches: newModelCaches(),
-	}
+	s := &Server{addr: ln.Addr()}
+	s.modelCaches = newModelCaches(s.getLocalShowModelInfo)
 	if err := s.initRequestLogging(); err != nil {
 		return err
 	}

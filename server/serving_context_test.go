@@ -57,16 +57,24 @@ func TestLocalServingContextLength(t *testing.T) {
 func TestShowServingContextIsFreshAndDoesNotLoad(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	createShowCacheModel(t, "serving-context", map[string]any{"test.context_length": uint32(262144)})
-	s := Server{defaultNumCtx: 262144, modelCaches: &modelCaches{show: newModelShowCache()}}
+	s := Server{defaultNumCtx: 262144}
+	cacheLoads := 0
+	s.modelCaches = newModelCaches(func(req api.ShowRequest) (*api.ShowResponse, error) {
+		cacheLoads++
+		return s.getLocalShowModelInfo(req)
+	})
 	for _, tt := range []struct {
-		env     string
-		request map[string]any
-		want    int
+		env       string
+		request   map[string]any
+		want      int
+		wantLoads int
 	}{
-		{env: "65536", want: 65536},
-		{env: "32768", want: 32768},
-		{env: "65536", request: map[string]any{"num_ctx": 16384}, want: 16384},
-		{want: 0},
+		{env: "65536", want: 65536, wantLoads: 1},
+		{env: "65536", want: 65536, wantLoads: 1},
+		{env: "32768", want: 32768, wantLoads: 2},
+		{env: "32768", request: map[string]any{"num_ctx": 16384}, want: 16384, wantLoads: 2},
+		{env: "32768", want: 32768, wantLoads: 2},
+		{want: 0, wantLoads: 3},
 	} {
 		t.Setenv("OLLAMA_CONTEXT_LENGTH", tt.env)
 		w := createRequest(t, s.ShowHandler, api.ShowRequest{Model: "serving-context", Options: tt.request})
@@ -79,6 +87,9 @@ func TestShowServingContextIsFreshAndDoesNotLoad(t *testing.T) {
 		}
 		if resp.ServingContextLength != tt.want {
 			t.Fatalf("serving context = %d, want %d", resp.ServingContextLength, tt.want)
+		}
+		if cacheLoads != tt.wantLoads {
+			t.Fatalf("cache loads = %d, want %d", cacheLoads, tt.wantLoads)
 		}
 	}
 	if s.sched != nil {
