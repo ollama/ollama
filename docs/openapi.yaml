@@ -654,6 +654,11 @@ components:
           items:
             type: string
           description: List of supported features
+        voices:
+          type: array
+          items:
+            type: string
+          description: Voice names available for the speech model, when provided.
         model_info:
           type: object
           description: Additional model metadata
