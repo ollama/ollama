@@ -1799,11 +1799,26 @@ A single JSON object will be returned.
         "quantization_level": "Q4_0"
       },
       "expires_at": "2024-06-04T14:38:31.83753-07:00",
-      "size_vram": 5137025024
+      "size_vram": 5137025024,
+      "memory": {
+        "weights": 4063283200,
+        "kv_cache": 1073741824,
+        "kv_snapshots": 0
+      }
     }
   ]
 }
 ```
+
+`memory` breaks `size` down by use, in bytes. It is omitted while a model is
+loading and for runners that can't report it. The parts never add up to more
+than `size`; the rest is working memory such as compute buffers.
+
+- `weights`: the model's weights
+- `kv_cache`: the attention (KV) cache, including capacity reserved for the
+  context but not yet used
+- `kv_snapshots`: saved prompt-prefix states kept in memory so later requests
+  can resume without recomputing them
 
 ## Generate Embedding
 

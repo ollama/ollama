@@ -4257,3 +4257,114 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryParsingWriterMemoryBreakdown(t *testing.T) {
+	const mib = 1024 * 1024
+	tests := []struct {
+		name          string
+		fileSizeBytes int64
+		lines         []string
+		wantWeights   float64 // MiB
+		wantKV        float64 // MiB
+	}{
+		{
+			// Full Metal offload: the CPU_Mapped embedding span is outside the
+			// GPU total MemorySize reports, so weights count GPU buffers only.
+			name: "Metal full offload",
+			lines: []string{
+				"load_tensors: offloaded 33/33 layers to GPU\n",
+				"load_tensors:   CPU_Mapped model buffer size =   308.23 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =  1918.35 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =  1920.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =   378.04 MiB\n",
+			},
+			wantWeights: 1918.35,
+			wantKV:      1920.00,
+		},
+		{
+			// Same numbers as the MemorySize mmap test: overlapping mapped
+			// spans are trimmed so the weights count the file once.
+			name:          "CUDA partial offload with mmap",
+			fileSizeBytes: 13578 * mib,
+			lines: []string{
+				"load_tensors: offloaded 48/49 layers to GPU\n",
+				"load_tensors:        CUDA0 model buffer size = 12900.00 MiB\n",
+				"load_tensors:   CPU_Mapped model buffer size = 13260.00 MiB\n",
+				"llama_kv_cache:      CUDA0 KV buffer size =   460.00 MiB\n",
+				"sched_reserve:      CUDA0 compute buffer size =   350.00 MiB\n",
+			},
+			wantWeights: 13578,
+			wantKV:      460,
+		},
+		{
+			// KV kept on the CPU while every layer is offloaded: MemorySize
+			// reports GPU memory only, so the CPU KV is left out too.
+			name: "full offload with KV on CPU",
+			lines: []string{
+				"load_tensors: offloaded 33/33 layers to GPU\n",
+				"load_tensors:  MTL0_Mapped model buffer size =  1918.35 MiB\n",
+				"llama_kv_cache:        CPU KV buffer size =  1920.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =   378.04 MiB\n",
+			},
+			wantWeights: 1918.35,
+			wantKV:      0,
+		},
+		{
+			// Hybrid models keep recurrent state alongside the KV cache.
+			name: "recurrent state counts as cache",
+			lines: []string{
+				"load_tensors:        CPU model buffer size =   500.00 MiB\n",
+				"llama_kv_cache:        CPU KV buffer size =   100.00 MiB\n",
+				"llama_memory_recurrent:        CPU RS buffer size =    50.00 MiB\n",
+			},
+			wantWeights: 500,
+			wantKV:      150,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+			if tt.fileSizeBytes > 0 {
+				modelPath := filepath.Join(t.TempDir(), "model.gguf")
+				if err := os.WriteFile(modelPath, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(modelPath, tt.fileSizeBytes); err != nil {
+					t.Fatal(err)
+				}
+				runner.modelPath = modelPath
+			}
+			w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+			for _, line := range tt.lines {
+				if _, err := w.Write([]byte(line)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got, ok := runner.MemoryBreakdown()
+			if !ok {
+				t.Fatal("MemoryBreakdown not available after buffer lines")
+			}
+			if want := uint64(tt.wantWeights * mib); got.Weights != want {
+				t.Errorf("weights = %.2f MiB, want %.2f MiB", float64(got.Weights)/mib, tt.wantWeights)
+			}
+			if want := uint64(tt.wantKV * mib); got.KVCache != want {
+				t.Errorf("KV = %.2f MiB, want %.2f MiB", float64(got.KVCache)/mib, tt.wantKV)
+			}
+			if got.KVSnapshots != 0 {
+				t.Errorf("snapshots = %d, want 0", got.KVSnapshots)
+			}
+			// The parts must fit inside the total /api/ps reports.
+			if total, _ := runner.MemorySize(); got.Weights+got.KVCache > total {
+				t.Errorf("weights+KV = %d exceeds MemorySize total %d", got.Weights+got.KVCache, total)
+			}
+		})
+	}
+
+	t.Run("unknown before load", func(t *testing.T) {
+		if _, ok := (&llamaServerRunner{}).MemoryBreakdown(); ok {
+			t.Error("MemoryBreakdown reported ok before any buffer sizes were logged")
+		}
+	})
+}

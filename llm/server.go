@@ -56,6 +56,20 @@ func filteredEnvLogValue(key, value string) string {
 	return value
 }
 
+// MemoryBreakdown splits a loaded model's memory into weights and KV storage.
+type MemoryBreakdown struct {
+	Weights     uint64
+	KVCache     uint64 // live KV caches, including unused capacity
+	KVSnapshots uint64 // saved prefix-cache snapshots kept for reuse
+}
+
+// MemoryBreakdownReporter is implemented by runners that can attribute their
+// memory use. Callers should refresh status (MemorySize) first. ok is false
+// while the runner can't attribute its memory yet, such as during load.
+type MemoryBreakdownReporter interface {
+	MemoryBreakdown() (breakdown MemoryBreakdown, ok bool)
+}
+
 type LlamaServer interface {
 	ModelPath() string
 	Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error)

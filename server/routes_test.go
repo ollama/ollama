@@ -618,6 +618,60 @@ func TestPsHandlerUsesRunningManifestAndRunner(t *testing.T) {
 	}
 }
 
+type breakdownLlm struct {
+	*mockLlm
+	breakdown llm.MemoryBreakdown
+}
+
+func (b *breakdownLlm) MemoryBreakdown() (llm.MemoryBreakdown, bool) { return b.breakdown, true }
+
+func TestPsHandlerReportsMemoryBreakdown(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	ref := func(server llm.LlamaServer, name string) *runnerRef {
+		return withModel(&runnerRef{
+			llama:           server,
+			expiresAt:       time.Now().Add(time.Hour),
+			sessionDuration: time.Hour,
+		}, &Model{ShortName: name})
+	}
+	s := Server{
+		sched: &Scheduler{
+			loaded: map[string]*runnerRef{
+				"mlx": ref(&breakdownLlm{
+					mockLlm:   &mockLlm{totalSize: 1000, vramSize: 1000},
+					breakdown: llm.MemoryBreakdown{Weights: 600, KVCache: 250, KVSnapshots: 100},
+				}, "mlx-model:latest"),
+				"llama": ref(&mockLlm{totalSize: 500, vramSize: 500}, "llama-model:latest"),
+			},
+		},
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/ps", nil)
+	s.PsHandler(c)
+
+	var resp api.ProcessResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]*api.ProcessMemory{}
+	for _, m := range resp.Models {
+		got[strings.TrimSuffix(m.Name, ":latest")] = m.Memory
+	}
+	want := &api.ProcessMemory{Weights: 600, KVCache: 250, KVSnapshots: 100}
+	if diff := cmp.Diff(want, got["mlx-model"]); diff != "" {
+		t.Errorf("mlx memory mismatch (-want +got):\n%s", diff)
+	}
+	if got["llama-model"] != nil {
+		t.Errorf("llama memory = %+v, want omitted", got["llama-model"])
+	}
+	if strings.Count(w.Body.String(), `"memory"`) != 1 {
+		t.Errorf("memory field should appear once: %s", w.Body.String())
+	}
+}
+
 func TestNormalizeRunner(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -126,3 +126,29 @@ func TestInkling2StructuredGrammarFrames(t *testing.T) {
 		matcher.Close()
 	}
 }
+
+func TestMemoryBreakdownFitsTotal(t *testing.T) {
+	tests := []struct {
+		name                          string
+		total, weights                uint64
+		kv, snapshots                 int64
+		wantWeights, wantKV, wantSnap uint64
+	}{
+		// Live MLX numbers: manifest weights + KV + snapshots exceeded the total.
+		{"weights trimmed to fit", 18486623996, 18155017220, 171769856, 307888128, 18006966012, 171769856, 307888128},
+		{"room to spare", 1000, 600, 100, 50, 600, 100, 50},
+		{"cache larger than total", 100, 600, 80, 50, 0, 80, 20},
+		{"negative counters", 100, 60, -5, -1, 60, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := memoryBreakdown(tt.total, tt.weights, tt.kv, tt.snapshots)
+			if got.Weights != tt.wantWeights || got.KVCache != tt.wantKV || got.KVSnapshots != tt.wantSnap {
+				t.Errorf("memoryBreakdown = %+v, want weights %d, kv %d, snapshots %d", got, tt.wantWeights, tt.wantKV, tt.wantSnap)
+			}
+			if sum := got.Weights + got.KVCache + got.KVSnapshots; sum > tt.total {
+				t.Errorf("parts sum to %d, more than total %d", sum, tt.total)
+			}
+		})
+	}
+}

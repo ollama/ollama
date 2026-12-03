@@ -2895,6 +2895,13 @@ func (s *Server) PsHandler(c *gin.Context) {
 			ContextLength: contextLength,
 			Runner:        runner,
 		}
+		if v.memory != nil {
+			mr.Memory = &api.ProcessMemory{
+				Weights:     int64(v.memory.Weights),
+				KVCache:     int64(v.memory.KVCache),
+				KVSnapshots: int64(v.memory.KVSnapshots),
+			}
+		}
 
 		models = append(models, mr)
 	}

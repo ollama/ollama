@@ -41,6 +41,9 @@ type Client struct {
 	softContextLength   int // recommended limit to avoid poor performance
 	numCtxAuto          bool
 	memory              atomic.Uint64
+	weights             uint64 // manifest tensor bytes
+	kvCache             atomic.Int64
+	kvSnapshots         atomic.Int64
 	embeddingDimensions atomic.Value // []int
 	done                chan struct{}
 	doneErr             error // valid after done is closed
@@ -77,6 +80,7 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 		tensorBytes += layer.Size
 	}
 	c.memory.Store(uint64(tensorBytes))
+	c.weights = uint64(tensorBytes)
 
 	return c, nil
 }
@@ -582,6 +586,11 @@ type statusResponse struct {
 	ContextLength int
 	Memory        uint64
 
+	// KVCache and KVSnapshots split out the bytes of Memory held by live KV
+	// caches and by saved prefix-cache snapshots.
+	KVCache     int64
+	KVSnapshots int64
+
 	// EmbeddingDimensions lists the model's trained matryoshka truncation
 	// sizes, when it declares any.
 	EmbeddingDimensions []int
@@ -620,6 +629,8 @@ func (c *Client) Ping(ctx context.Context) error {
 
 	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
 	c.memory.Store(status.Memory)
+	c.kvCache.Store(status.KVCache)
+	c.kvSnapshots.Store(status.KVSnapshots)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 
 	return nil
@@ -667,6 +678,26 @@ func (c *Client) currentMemory() uint64 {
 func (c *Client) MemorySize() (total, vram uint64) {
 	mem := c.currentMemory()
 	return mem, mem
+}
+
+// MemoryBreakdown implements llm.MemoryBreakdownReporter. Call it after
+// MemorySize, which refreshes the runner status.
+func (c *Client) MemoryBreakdown() (llm.MemoryBreakdown, bool) {
+	return memoryBreakdown(c.memory.Load(), c.weights, c.kvCache.Load(), c.kvSnapshots.Load()), true
+}
+
+// memoryBreakdown fits the parts inside the measured total that MemorySize
+// reports. Weights are the manifest's tensor bytes, which can exceed what MLX
+// holds (for example tensors it never loads), so they take whatever the KV
+// cache and snapshots leave.
+func memoryBreakdown(total, weights uint64, kvCache, kvSnapshots int64) llm.MemoryBreakdown {
+	kv := min(uint64(max(0, kvCache)), total)
+	snapshots := min(uint64(max(0, kvSnapshots)), total-kv)
+	return llm.MemoryBreakdown{
+		Weights:     min(weights, total-kv-snapshots),
+		KVCache:     kv,
+		KVSnapshots: snapshots,
+	}
 }
 
 // VRAMByGPU implements llm.LlamaServer.

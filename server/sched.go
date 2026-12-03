@@ -1805,6 +1805,7 @@ type loadedModel struct {
 	sizeVRAM      int64
 	contextLength int
 	expiresAt     time.Time
+	memory        *llm.MemoryBreakdown
 }
 
 // loadedModels returns a snapshot of the currently loaded models for status
@@ -1840,6 +1841,11 @@ func (s *Scheduler) loadedModels() []loadedModel {
 			total, vram := r.llama.MemorySize()
 			lm.size = int64(total)
 			lm.sizeVRAM = int64(vram)
+			if reporter, ok := r.llama.(llm.MemoryBreakdownReporter); ok {
+				if breakdown, known := reporter.MemoryBreakdown(); known {
+					lm.memory = &breakdown
+				}
+			}
 		}
 		// The scheduler waits to set expiresAt, so a model that is still
 		// loading may have the zero value. Estimate expiration from the

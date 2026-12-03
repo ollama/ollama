@@ -103,6 +103,8 @@ func Execute(args []string) error {
 			Progress:      100,
 			ContextLength: runner.contextLength,
 			Memory:        memoryCache.Memory(),
+			KVCache:       runner.cacheStats.kvCache.Load(),
+			KVSnapshots:   runner.cacheStats.kvSnapshots.Load(),
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
 			resp.EmbeddingDimensions = em.EmbeddingDimensions()

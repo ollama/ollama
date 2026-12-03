@@ -157,6 +157,10 @@ type llamaServerRunner struct {
 	memGPU             uint64 // actual GPU buffer size parsed from llama-server logs (bytes)
 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
+	memModel           uint64 // all model weight buffer bytes, parsed from llama-server logs
+	memModelGPU        uint64 // model weight buffer bytes on GPUs
+	memKV              uint64 // KV cache and recurrent state buffer bytes, allocated for the full context at load
+	memKVGPU           uint64 // memKV bytes on GPUs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
 	status             *StatusWriter
@@ -1227,6 +1231,10 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memGPU = 0
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
+	s.memModel = 0
+	s.memModelGPU = 0
+	s.memKV = 0
+	s.memKVGPU = 0
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
 	for k := range s.vramByDevice {
@@ -2912,6 +2920,38 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	return total, vram
 }
 
+// MemoryBreakdown implements MemoryBreakdownReporter from the buffer sizes
+// llama-server logs at load. KV is allocated for the whole context up front,
+// so KVCache is the reserved size rather than live use. llama-server keeps no
+// prefix snapshots. Weights follow MemorySize: the mmap overlap it trims is
+// trimmed here too, and a fully offloaded model counts only GPU weights.
+func (s *llamaServerRunner) MemoryBreakdown() (MemoryBreakdown, bool) {
+	// Copy under the lock and stat the model file after releasing it, so the
+	// log parser isn't held up, as in MemorySize.
+	s.memoryMu.RLock()
+	memTotal := s.memTotal
+	model, modelGPU := s.memModel, s.memModelGPU
+	kv, kvGPU := s.memKV, s.memKVGPU
+	modelFileBacked, cpuMappedModel := s.memModelFileBacked, s.memCPUMappedModel
+	fullOffload := s.totalLayers > 0 && s.gpuLayers >= s.totalLayers && s.gpuLayerOverflow == 0
+	s.memoryMu.RUnlock()
+
+	if memTotal == 0 {
+		return MemoryBreakdown{}, false // buffer sizes not logged yet
+	}
+	if fullOffload {
+		// MemorySize reports only GPU memory here, so count only GPU parts.
+		return MemoryBreakdown{Weights: modelGPU, KVCache: kvGPU}, true
+	}
+	weights := model
+	if cpuMappedModel > 0 {
+		if modelSize := modelFileSize(s.modelPath, s.metadata); modelSize > 0 && modelFileBacked > modelSize {
+			weights -= min(cpuMappedModel, modelFileBacked-modelSize, weights)
+		}
+	}
+	return MemoryBreakdown{Weights: weights, KVCache: kv}, true
+}
+
 // PredictServerVRAM estimates VRAM usage for a model without spawning llama-server.
 // Uses model file size as a proxy for weights plus a rough KV cache estimate.
 // This is intentionally conservative — it overestimates to avoid VRAM contention.
@@ -3056,11 +3096,23 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
-	var total, gpu, modelFileBacked, cpuMappedModel uint64
+	var total, gpu, modelFileBacked, cpuMappedModel, model, modelGPU, kv, kvGPU uint64
 	byDevice := make(map[string]uint64)
 
 	for key, buffer := range w.buffers {
 		total += buffer.bytes
+		switch key.kind {
+		case "KV", "RS":
+			kv += buffer.bytes
+			if isGPUBuffer(key.backend) {
+				kvGPU += buffer.bytes
+			}
+		case "model":
+			model += buffer.bytes
+			if isGPUBuffer(key.backend) {
+				modelGPU += buffer.bytes
+			}
+		}
 		if key.kind == "model" {
 			onGPU := isGPUBuffer(key.backend)
 			mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
@@ -3085,6 +3137,10 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	w.runner.memGPU = gpu
 	w.runner.memModelFileBacked = modelFileBacked
 	w.runner.memCPUMappedModel = cpuMappedModel
+	w.runner.memModel = model
+	w.runner.memModelGPU = modelGPU
+	w.runner.memKV = kv
+	w.runner.memKVGPU = kvGPU
 	w.runner.vramByDevice = byDevice
 }
 

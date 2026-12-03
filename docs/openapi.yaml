@@ -731,6 +731,24 @@ components:
         context_length:
           type: integer
           description: Context length for the running model
+        memory:
+          $ref: "#/components/schemas/PsMemory"
+    PsMemory:
+      type: object
+      description: |
+        Breaks the model's size down by use, in bytes. Omitted while the model
+        is loading and for runners that can't report it. The parts never add up
+        to more than size; the rest is working memory such as compute buffers.
+      properties:
+        weights:
+          type: integer
+          description: The model's weights
+        kv_cache:
+          type: integer
+          description: The attention (KV) cache, including capacity reserved for the context but not yet used
+        kv_snapshots:
+          type: integer
+          description: Saved prompt-prefix states kept in memory so later requests can resume without recomputing them
     PsResponse:
       type: object
       properties:
@@ -1739,6 +1757,10 @@ paths:
                     expires_at: "2025-10-17T16:47:07.93355-07:00"
                     size_vram: 5333539264
                     context_length: 4096
+                    memory:
+                      weights: 4920000000
+                      kv_cache: 268435456
+                      kv_snapshots: 0
   /api/show:
     post:
       summary: Show model details

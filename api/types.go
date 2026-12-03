@@ -1079,6 +1079,21 @@ type ProcessModelResponse struct {
 	SizeVRAM      int64        `json:"size_vram"`
 	ContextLength int          `json:"context_length"`
 	Runner        string       `json:"runner,omitempty"`
+
+	// Memory breaks Size down by use, when the runner reports it.
+	Memory *ProcessMemory `json:"memory,omitempty"`
+}
+
+// ProcessMemory splits a running model's memory use, in bytes.
+type ProcessMemory struct {
+	// Weights is the model's tensor data.
+	Weights int64 `json:"weights"`
+	// KVCache is the attention cache for active and idle conversations,
+	// including allocated but unused capacity.
+	KVCache int64 `json:"kv_cache"`
+	// KVSnapshots holds saved prompt-prefix states kept in memory so later
+	// requests can resume without recomputing them.
+	KVSnapshots int64 `json:"kv_snapshots"`
 }
 
 type TokenResponse struct {
