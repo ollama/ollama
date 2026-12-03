@@ -138,7 +138,7 @@ func BenchmarkBatchSchedulerOrdinaryDispatch(b *testing.B) {
 			}}}}
 			b.ReportAllocs()
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for range b.N {
 				if wholeStep {
 					s.step()
 				} else if err := s.decode(s.slots, 1); err != nil {
