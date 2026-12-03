@@ -1876,7 +1876,8 @@ func (s *Server) localServingContextLength(m *Model, requestOpts map[string]any)
 	if err != nil || opts.NumCtx < 4 || maximum <= 0 {
 		return 0
 	}
-	return int(min(int64(opts.NumCtx), maximum))
+	numCtx := max(opts.NumCtx, minimumRunnerContextLength(m))
+	return int(min(int64(numCtx), maximum))
 }
 
 func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {

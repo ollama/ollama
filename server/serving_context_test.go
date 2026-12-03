@@ -13,6 +13,7 @@ func TestLocalServingContextLength(t *testing.T) {
 	for _, tt := range []struct {
 		name, env            string
 		modelCtx, requestCtx any
+		vision               bool
 		maximum              int
 		want                 int
 	}{
@@ -20,6 +21,9 @@ func TestLocalServingContextLength(t *testing.T) {
 		{name: "model overrides server", env: "65536", modelCtx: float64(32768), maximum: 262144, want: 32768},
 		{name: "request overrides model and server", env: "65536", modelCtx: float64(32768), requestCtx: float64(16384), maximum: 262144, want: 16384},
 		{name: "clamped to architecture", env: "524288", maximum: 262144, want: 262144},
+		{name: "small text context remains unchanged", env: "1024", maximum: 8192, want: 1024},
+		{name: "vision context uses runner minimum", env: "1024", vision: true, maximum: 8192, want: 2048},
+		{name: "vision context is still capped by architecture", env: "1024", vision: true, maximum: 1536, want: 1536},
 		{name: "automatic default is unknown before allocation", maximum: 262144},
 		{name: "unknown architecture", env: "65536"},
 		{name: "invalid option", env: "65536", requestCtx: "invalid", maximum: 262144},
@@ -28,6 +32,9 @@ func TestLocalServingContextLength(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("OLLAMA_CONTEXT_LENGTH", tt.env)
 			m := &Model{Config: model.ConfigV2{ModelFormat: "gguf"}, Options: map[string]any{}, metadata: ggufMetadata{KV: map[string]any{"general.architecture": "test", "test.context_length": json.Number(strconv.Itoa(tt.maximum))}}}
+			if tt.vision {
+				m.Config.Capabilities = []string{string(model.CapabilityVision)}
+			}
 			if tt.modelCtx != nil {
 				m.Options["num_ctx"] = tt.modelCtx
 			}

@@ -657,6 +657,8 @@ printf '%s\n' "$CLAUDE_CODE_MAX_CONTEXT_TOKENS" "$CLAUDE_CODE_AUTO_COMPACT_WINDO
 		{name: "managed haiku alias retains local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model", "haiku"}, want: "65536"},
 		{name: "managed opusplan alias retains local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model=opusplan"}, want: "65536"},
 		{name: "different passed-through model cannot borrow local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model=other-local"}, want: "12345"},
+		{name: "cloud override with the same base cannot borrow local capacity", model: LaunchModel{Name: "qwen3.5", ServingContextLength: 65536}, args: []string{"--model=qwen3.5:cloud"}, want: "12345"},
+		{name: "legacy cloud override cannot borrow local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model", "gemma4:12b-cloud"}, want: "12345"},
 		{name: "later different model overrides managed alias", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model", "sonnet", "--model", "other-local"}, want: "12345"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

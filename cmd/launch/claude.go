@@ -73,7 +73,8 @@ func (c *Claude) Run(model string, models []LaunchModel, args []string) error {
 	case "opus", "sonnet", "haiku", "opusplan":
 		contextModel = model
 	}
-	if !SameModelRef(contextModel, model) {
+	// The same base name can refer to both a local and a cloud model.
+	if !SameModelRef(contextModel, model) || isCloudModelName(contextModel) != isCloudModelName(model) {
 		models = cloneLaunchModels(models)
 		for i := range models {
 			models[i].ServingContextLength = 0
