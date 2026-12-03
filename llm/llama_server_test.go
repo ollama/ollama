@@ -2559,6 +2559,17 @@ func TestDefaultFitTargetExtraEnvs(t *testing.T) {
 		})
 	}
 
+	t.Run("projector pad adds to the scaled target", func(t *testing.T) {
+		launch := newLaunch(gpus(4), map[string]string{})
+		launch.projectors = []string{"model.gguf"}
+		launch.mmprojMemory = 933 * bytesPerMiB
+		got := launch.extraEnvsForStart()
+		want := fmt.Sprint(409 + 933 + mmprojOffloadHeadroom/bytesPerMiB)
+		if got[llamaArgFitTargetEnv] != want {
+			t.Fatalf("fit target = %q, want %q", got[llamaArgFitTargetEnv], want)
+		}
+	})
+
 	t.Run("unknown total memory keeps the llama.cpp default", func(t *testing.T) {
 		launch := newLaunch([]ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}, map[string]string{})
 		if got := launch.extraEnvsForStart(); got[llamaArgFitTargetEnv] != "" {
