@@ -599,7 +599,21 @@ func TestPrintLicense(t *testing.T) {
 			Licenses: licenses,
 		})
 		expect := "License 1 of 2\n\nMIT License\nCopyright (c) Base\n\n" +
-			"License 2 of 2\n\nApache License 2.0\nCopyright (c) Draft\n\n"
+			"License 2 of 2\n\nApache License 2.0\nCopyright (c) Draft\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("blank line before each header without trailing newlines", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"COMMUNITY LICENSE\nend of agreement.", "Acceptable Use Policy\nreport misuse"}
+		printLicense(&b, &api.ShowResponse{
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		})
+		expect := "License 1 of 2\n\nCOMMUNITY LICENSE\nend of agreement.\n\n" +
+			"License 2 of 2\n\nAcceptable Use Policy\nreport misuse\n"
 		if diff := cmp.Diff(expect, b.String()); diff != "" {
 			t.Errorf("unexpected output (-want +got):\n%s", diff)
 		}

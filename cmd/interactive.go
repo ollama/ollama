@@ -450,10 +450,8 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				case "info":
 					_ = showInfo(resp, false, os.Stderr)
 				case "license":
-					if len(resp.Licenses) > 0 {
+					if len(showLicenses(resp)) > 0 {
 						printLicense(os.Stdout, resp)
-					} else if resp.License != "" {
-						fmt.Println(resp.License)
 					} else {
 						fmt.Println("No license was specified for this model.")
 					}

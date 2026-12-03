@@ -1397,11 +1397,7 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	if flagsSet == 1 {
 		switch showType {
 		case "license":
-			if len(resp.Licenses) > 0 {
-				printLicense(os.Stdout, resp)
-			} else {
-				fmt.Println(resp.License)
-			}
+			printLicense(os.Stdout, resp)
 		case "modelfile":
 			fmt.Println(resp.Modelfile)
 		case "parameters":
@@ -1436,8 +1432,11 @@ func printLicense(w io.Writer, resp *api.ShowResponse) {
 	licenses := showLicenses(resp)
 	if len(licenses) > 1 {
 		for i, license := range licenses {
+			if i > 0 {
+				fmt.Fprintln(w)
+			}
 			fmt.Fprintf(w, "License %d of %d\n\n", i+1, len(licenses))
-			fmt.Fprintln(w, license)
+			fmt.Fprintln(w, strings.TrimRight(license, "\n"))
 		}
 		return
 	}
