@@ -89,7 +89,7 @@ func (c *Claude) Run(model string, models []LaunchModel, args []string) error {
 			models[i].ServingContextLength = 0
 		}
 	} else if _, override := os.LookupEnv("CLAUDE_CODE_MAX_CONTEXT_TOKENS"); !override && !clientInfoOnly {
-		models = claudeLoadAutomaticContext(model, models)
+		models = claudeResolveAutomaticContext(model, models)
 	}
 
 	cmd := exec.Command(claudePath, c.args(model, args)...)
@@ -101,10 +101,9 @@ func (c *Claude) Run(model string, models []LaunchModel, args []string) error {
 	return cmd.Run()
 }
 
-// claudeLoadAutomaticContext runs only for the selected local GGUF at launch.
-// Request the default allocation even if the model is already running, since
-// another request may have loaded it with different options.
-func claudeLoadAutomaticContext(model string, models []LaunchModel) []LaunchModel {
+// claudeResolveAutomaticContext reads the selected local GGUF runner's context.
+// A cold model must load before it has an allocation to report.
+func claudeResolveAutomaticContext(model string, models []LaunchModel) []LaunchModel {
 	for i, resolved := range models {
 		if !SameModelRef(model, resolved.Name) || !resolved.claudeAutoContext || resolved.ServingContextLength > 0 {
 			continue
@@ -119,8 +118,15 @@ func claudeLoadAutomaticContext(model string, models []LaunchModel) []LaunchMode
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		length, err := loadModelContextLength(ctx, client, ref.Base+":local")
-		if err == nil && length > 0 {
+		localRef := ref.Base + ":local"
+		lookupCtx, cancelLookup := context.WithTimeout(ctx, 2*time.Second)
+		length := LoadedContextWindow(lookupCtx, client, localRef)
+		cancelLookup()
+		if length == 0 && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "Loading %s in Ollama...\n", model)
+			length, _ = loadModelContextLength(ctx, client, localRef)
+		}
+		if length > 0 {
 			models = cloneLaunchModels(models)
 			models[i].ServingContextLength = length
 		}

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -113,47 +114,64 @@ func TestClaudeLocalContextLeavesCompactionPreferences(t *testing.T) {
 	}
 }
 
-func TestClaudeLoadAutomaticContext(t *testing.T) {
-	requests := make(chan string, 4)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		requests <- req.Method + " " + req.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		switch req.URL.Path {
-		case "/api/generate":
-			var load api.GenerateRequest
-			if err := json.NewDecoder(req.Body).Decode(&load); err != nil {
-				t.Error(err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			if load.Model != "gemma4:latest:local" || load.Prompt != "" || len(load.Options) != 0 {
-				t.Errorf("expected a local load with default options, got %+v", load)
-			}
-			io.WriteString(w, `{"done":true,"done_reason":"load"}`)
-		case "/api/ps":
-			io.WriteString(w, `{"models":[{"name":"other","context_length":4096},{"name":"gemma4:latest","context_length":32768}]}`)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-	t.Setenv("OLLAMA_HOST", srv.URL)
+func TestClaudeResolveAutomaticContext(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		warm       bool
+		fixed      int
+		want       int
+		wantRoutes []string
+	}{
+		{name: "fixed", fixed: 65536, want: 65536},
+		{name: "already loaded", warm: true, want: 32768, wantRoutes: []string{"GET /api/ps"}},
+		{name: "cold", want: 32768, wantRoutes: []string{"GET /api/ps", "POST /api/generate", "GET /api/ps"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var loaded atomic.Bool
+			loaded.Store(tc.warm)
+			requests := make(chan string, 4)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				requests <- req.Method + " " + req.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				switch req.URL.Path {
+				case "/api/generate":
+					var load api.GenerateRequest
+					if err := json.NewDecoder(req.Body).Decode(&load); err != nil {
+						t.Error(err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if load.Model != "gemma4:latest:local" || load.Prompt != "" || len(load.Options) != 0 {
+						t.Errorf("expected a local load with default options, got %+v", load)
+					}
+					loaded.Store(true)
+					io.WriteString(w, `{"done":true,"done_reason":"load"}`)
+				case "/api/ps":
+					if loaded.Load() {
+						io.WriteString(w, `{"models":[{"name":"other","context_length":4096},{"name":"gemma4:latest","context_length":32768}]}`)
+					} else {
+						io.WriteString(w, `{"models":[{"name":"other","context_length":4096}]}`)
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			t.Setenv("OLLAMA_HOST", srv.URL)
 
-	models := []LaunchModel{{Name: "gemma4:latest", ContextLength: 262144, claudeAutoContext: true}}
-	fixed := cloneLaunchModels(models)
-	fixed[0].ServingContextLength = 65536
-	gotFixed := claudeLoadAutomaticContext(fixed[0].Name, fixed)
-	if gotFixed[0].ServingContextLength != 65536 || len(requests) != 0 {
-		t.Fatal("fixed serving context should skip the load")
-	}
-	got := claudeLoadAutomaticContext(models[0].Name, models)
-	if got[0].ServingContextLength != 32768 || models[0].ServingContextLength != 0 {
-		t.Fatalf("automatic context = %d, original = %d", got[0].ServingContextLength, models[0].ServingContextLength)
-	}
-	if len(requests) != 2 {
-		t.Fatalf("expected a load and a process lookup, got %d requests", len(requests))
-	}
-	if load, ps := <-requests, <-requests; load != "POST /api/generate" || ps != "GET /api/ps" {
-		t.Fatalf("unexpected requests %q, %q", load, ps)
+			models := []LaunchModel{{Name: "gemma4:latest", ContextLength: 262144, claudeAutoContext: true, ServingContextLength: tc.fixed}}
+			got := claudeResolveAutomaticContext(models[0].Name, models)
+			if got[0].ServingContextLength != tc.want || models[0].ServingContextLength != tc.fixed {
+				t.Fatalf("serving context = %d, want %d; original = %d, want %d", got[0].ServingContextLength, tc.want, models[0].ServingContextLength, tc.fixed)
+			}
+			if len(requests) != len(tc.wantRoutes) {
+				t.Fatalf("got %d requests, want %d", len(requests), len(tc.wantRoutes))
+			}
+			for _, want := range tc.wantRoutes {
+				if got := <-requests; got != want {
+					t.Fatalf("request = %q, want %q", got, want)
+				}
+			}
+		})
 	}
 }
