@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -175,21 +176,25 @@ func TestChatPromptTruncationErrors(t *testing.T) {
 	}
 }
 
-func TestChatPromptCallCount_Current(t *testing.T) {
+func TestChatPromptCallCount(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		msgs []api.Message
+		max  int64
 	}{
-		{"1 message", equivHistory(1, 40, nil)},
-		{"2 messages fit", equivHistory(2, 40, nil)},
-		{"100 messages needing truncation", equivHistory(100, 2000, nil)},
-		{"200 messages needing truncation", equivHistory(200, 2000, nil)},
+		{"1 message", equivHistory(1, 40, nil), 1},
+		{"2 messages fit", equivHistory(2, 40, nil), 1},
+		{"100 messages needing truncation", equivHistory(100, 2000, nil), int64(bits.Len(100)) + 1},
+		{"200 messages needing truncation", equivHistory(200, 2000, nil), int64(bits.Len(200)) + 1},
 	} {
 		var calls atomic.Int64
 		if _, _, err := chatPrompt(t.Context(), equivPromptModel(t, false), equivTokenize(&calls), &api.Options{Runner: api.Runner{NumCtx: 4096}}, c.msgs, nil, nil, true); err != nil {
 			t.Fatal(err)
 		}
 		t.Logf("%s: tokenize calls=%d (each preceded by one renderPrompt; plus one final render)", c.name, calls.Load())
+		if calls.Load() > c.max {
+			t.Errorf("%s: tokenize calls = %d, want <= %d", c.name, calls.Load(), c.max)
+		}
 	}
 }
 
@@ -294,12 +299,21 @@ func TestTruncateNativeChatMessagesDoesNotMutateInput(t *testing.T) {
 	}
 }
 
-func TestTruncateNativeCallCount_Current(t *testing.T) {
+func TestTruncateNativeCallCount(t *testing.T) {
 	for _, n := range []int{1, 2, 100, 200} {
 		r := &equivNativeRunner{}
 		if _, err := truncateNativeChatMessages(t.Context(), nil, r, &api.Options{Runner: api.Runner{NumCtx: 4096}}, llm.ChatRequest{Messages: equivHistory(n, 2000, nil)}, true); err != nil {
 			t.Fatal(err)
 		}
 		t.Logf("%d messages: ApplyChatTemplate calls=%d Tokenize calls=%d", n, r.applyCalls.Load(), r.tokCalls.Load())
+		want := int64(bits.Len(uint(n))) + 1
+		if n <= 1 {
+			want = 0
+		} else if n == 2 {
+			want = 1
+		}
+		if r.applyCalls.Load() > want || r.tokCalls.Load() > want {
+			t.Errorf("%d messages: apply=%d tokenize=%d, want <= %d", n, r.applyCalls.Load(), r.tokCalls.Load(), want)
+		}
 	}
 }
