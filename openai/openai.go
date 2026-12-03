@@ -226,10 +226,11 @@ type ToolCall struct {
 }
 
 type Model struct {
-	Id      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	OwnedBy string `json:"owned_by"`
+	Id          string       `json:"id"`
+	Object      string       `json:"object"`
+	Created     int64        `json:"created"`
+	OwnedBy     string       `json:"owned_by"`
+	Describedby []Descriptor `json:"describedby,omitempty"`
 }
 
 type Embedding struct {
@@ -525,12 +526,15 @@ func ToListCompletion(r api.ListResponse) ListCompletion {
 			id = m.Name
 		}
 
-		data = append(data, Model{
-			Id:      id,
-			Object:  "model",
-			Created: m.ModifiedAt.Unix(),
-			OwnedBy: model.ParseName(id).Namespace,
-		})
+		entry := Model{
+			Id:          id,
+			Object:      "model",
+			Created:     m.ModifiedAt.Unix(),
+			OwnedBy:     model.ParseName(id).Namespace,
+			Describedby: GrammarDescriptor(),
+		}
+		CheckModel(entry)
+		data = append(data, entry)
 	}
 
 	return ListCompletion{
