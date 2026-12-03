@@ -2,6 +2,7 @@ package launch
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -117,18 +118,19 @@ func TestClaudeLocalContextLeavesCompactionPreferences(t *testing.T) {
 func TestClaudeResolveAutomaticContext(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		warm       bool
+		existing   int32
 		fixed      int
 		want       int
 		wantRoutes []string
 	}{
 		{name: "fixed", fixed: 65536, want: 65536},
-		{name: "already loaded", warm: true, want: 32768, wantRoutes: []string{"GET /api/ps"}},
-		{name: "cold", want: 32768, wantRoutes: []string{"GET /api/ps", "POST /api/generate", "GET /api/ps"}},
+		{name: "already loaded", existing: 32768, want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
+		{name: "loaded with different settings", existing: 4096, want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
+		{name: "cold", want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var loaded atomic.Bool
-			loaded.Store(tc.warm)
+			var allocation atomic.Int32
+			allocation.Store(tc.existing)
 			requests := make(chan string, 4)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				requests <- req.Method + " " + req.URL.Path
@@ -144,11 +146,11 @@ func TestClaudeResolveAutomaticContext(t *testing.T) {
 					if load.Model != "gemma4:latest:local" || load.Prompt != "" || len(load.Options) != 0 {
 						t.Errorf("expected a local load with default options, got %+v", load)
 					}
-					loaded.Store(true)
+					allocation.Store(32768)
 					io.WriteString(w, `{"done":true,"done_reason":"load"}`)
 				case "/api/ps":
-					if loaded.Load() {
-						io.WriteString(w, `{"models":[{"name":"other","context_length":4096},{"name":"gemma4:latest","context_length":32768}]}`)
+					if n := allocation.Load(); n > 0 {
+						fmt.Fprintf(w, `{"models":[{"name":"other","context_length":4096},{"name":"gemma4:latest","context_length":%d}]}`, n)
 					} else {
 						io.WriteString(w, `{"models":[{"name":"other","context_length":4096}]}`)
 					}

@@ -101,8 +101,8 @@ func (c *Claude) Run(model string, models []LaunchModel, args []string) error {
 	return cmd.Run()
 }
 
-// claudeResolveAutomaticContext reads the selected local GGUF runner's context.
-// A cold model must load before it has an allocation to report.
+// claudeResolveAutomaticContext asks the scheduler to load or reuse a runner
+// with default options before reading the selected local GGUF's context.
 func claudeResolveAutomaticContext(model string, models []LaunchModel) []LaunchModel {
 	for i, resolved := range models {
 		if !SameModelRef(model, resolved.Name) || !resolved.claudeAutoContext || resolved.ServingContextLength > 0 {
@@ -118,13 +118,14 @@ func claudeResolveAutomaticContext(model string, models []LaunchModel) []LaunchM
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		localRef := ref.Base + ":local"
-		lookupCtx, cancelLookup := context.WithTimeout(ctx, 2*time.Second)
-		length := LoadedContextWindow(lookupCtx, client, localRef)
-		cancelLookup()
-		if length == 0 && ctx.Err() == nil {
+		progressDone := make(chan struct{})
+		progress := time.AfterFunc(500*time.Millisecond, func() {
 			fmt.Fprintf(os.Stderr, "Loading %s in Ollama...\n", model)
-			length, _ = loadModelContextLength(ctx, client, localRef)
+			close(progressDone)
+		})
+		length, _ := loadModelContextLength(ctx, client, ref.Base+":local")
+		if !progress.Stop() {
+			<-progressDone
 		}
 		if length > 0 {
 			models = cloneLaunchModels(models)
