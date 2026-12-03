@@ -1,5 +1,6 @@
 #import "app_darwin.h"
 #import "menu.h"
+#import "resource_usage_darwin.h"
 #import "../../updater/updater_darwin.h"
 #import <AppKit/AppKit.h>
 #import <Cocoa/Cocoa.h>
@@ -54,12 +55,17 @@ static void configureChatGPTRestartAlert(NSAlert *alert,
     [alert addButtonWithTitle:@"Restart ChatGPT"];
 }
 
-@interface AppDelegate () <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, NSURLSessionDownloadDelegate>
+@interface AppDelegate () <NSMenuDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, NSURLSessionDownloadDelegate>
 @property(strong, nonatomic) NSStatusItem *statusItem;
 @property(assign, nonatomic) BOOL updateAvailable;
 @property(assign, nonatomic) BOOL systemShutdownInProgress;
 @property(strong, nonatomic) NSMenuItem *updateAvailableMenuItem;
 @property(strong, nonatomic) NSMenuItem *restartMenuItem;
+@property(strong, nonatomic) NSMenuItem *resourceUsageMenuItem;
+@property(strong, nonatomic) ResourceUsageView *resourceUsageView;
+@property(strong, nonatomic) NSTimer *resourceUsageTimer;
+@property(strong, nonatomic) NSTimer *resourceUsageBackgroundTimer;
+@property(assign, nonatomic) BOOL resourceUsageRefreshing;
 @property(strong, nonatomic) NSURLSession *claudeDownloadSession;
 @property(strong, nonatomic) NSURLSessionDownloadTask *claudeDownloadTask;
 @property(strong, nonatomic) NSAlert *claudeDownloadAlert;
@@ -83,6 +89,7 @@ static void configureChatGPTRestartAlert(NSAlert *alert,
 - (void)showChatGPTInstallFailure:(NSError *)error;
 - (void)requestQuit;
 - (void)completeSystemTermination;
+- (void)refreshResourceUsage;
 @end
 
 @implementation AppDelegate
@@ -107,6 +114,15 @@ static NSBundle *OllamaResourceBundle(void) {
     }
 
     return bundle;
+}
+
+// runOnMainWhileTracking runs block on the main thread even while a menu is
+// open. The main dispatch queue isn't drained during status menu tracking, so
+// a block sent there waits until the menu closes.
+static void runOnMainWhileTracking(dispatch_block_t block) {
+    CFRunLoopRef main = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(main, kCFRunLoopCommonModes, block);
+    CFRunLoopWakeUp(main);
 }
 
 static NSImage *ollamaApplicationIcon(void) {
@@ -157,6 +173,45 @@ static NSImage *ollamaApplicationIcon(void) {
     // Create status item and menu
     NSMenu *menu = [[NSMenu alloc] init];
     [menu setAutoenablesItems:NO];
+    [menu setDelegate:self];
+
+    // Model resource usage leads the menu.
+    self.resourceUsageView = [[ResourceUsageView alloc] initWithFrame:NSZeroRect];
+    [self.resourceUsageView updateWithUsage:@{}];
+    // The app delegate lives for the whole process, so blocks may hold it.
+    self.resourceUsageView.unloadHandler = ^(NSString *name) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            bool ok = UnloadModel((char *)name.UTF8String);
+            runOnMainWhileTracking(^{
+                if (!ok) {
+                    [self.resourceUsageView unloadFailed:name];
+                }
+                [self refreshResourceUsage];
+            });
+        });
+    };
+    self.resourceUsageView.deleteHandler = ^(NSString *name) {
+        // Close the menu first; the confirmation runs once it has gone.
+        [self.statusItem.menu cancelTracking];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self confirmDeleteModel:name];
+        });
+    };
+    self.resourceUsageMenuItem = [[NSMenuItem alloc] initWithTitle:@"Resource usage"
+                                                            action:nil
+                                                     keyEquivalent:@""];
+    [self.resourceUsageMenuItem setView:self.resourceUsageView];
+    [menu addItem:self.resourceUsageMenuItem];
+    [menu addItem:[NSMenuItem separatorItem]];
+    // Keep the data (and the view's height) current before the menu opens, so
+    // it opens at the right size instead of resizing in front of people: fetch
+    // now, then refresh in the background.
+    [self refreshResourceUsage];
+    self.resourceUsageBackgroundTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
+                                                                         target:self
+                                                                       selector:@selector(refreshResourceUsage)
+                                                                       userInfo:nil
+                                                                        repeats:YES];
 
     NSMenuItem *appsMenuItem =
         [[NSMenuItem alloc] initWithTitle:@"Open Ollama"
@@ -329,6 +384,86 @@ static NSImage *ollamaApplicationIcon(void) {
         [NSApp hide:nil];
         return;
     }
+}
+
+- (void)menuWillOpen:(NSMenu *)menu {
+    if (menu != self.statusItem.menu) {
+        return;
+    }
+    [self refreshResourceUsage];
+    // Menus track events in their own run loop mode; common modes keep the
+    // timer firing while the menu is open.
+    [self.resourceUsageTimer invalidate];
+    self.resourceUsageTimer = [NSTimer timerWithTimeInterval:2.0
+                                                     target:self
+                                                   selector:@selector(refreshResourceUsage)
+                                                   userInfo:nil
+                                                    repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.resourceUsageTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    if (menu != self.statusItem.menu) {
+        return;
+    }
+    [self.resourceUsageTimer invalidate];
+    self.resourceUsageTimer = nil;
+    [self.resourceUsageView resetHover];
+}
+
+// Deleting a model can't be undone, so always confirm first. Per Apple's
+// alert guidance, the button repeats the verb and isn't styled destructive:
+// people chose the trash button deliberately (like Empty Trash), so Delete is
+// the default and Return confirms.
+- (void)confirmDeleteModel:(NSString *)name {
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    [alert setIcon:ollamaApplicationIcon()];
+    [alert setMessageText:[NSString stringWithFormat:@"Delete %@?", name]];
+    [alert addButtonWithTitle:@"Delete"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([alert runModal] != NSAlertFirstButtonReturn) {
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *err = DeleteModel((char *)name.UTF8String);
+        NSString *message = [NSString stringWithUTF8String:err];
+        free(err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self refreshResourceUsage];
+            if (message.length > 0) {
+                NSAlert *failed = [[[NSAlert alloc] init] autorelease];
+                [failed setAlertStyle:NSAlertStyleWarning];
+                [failed setIcon:ollamaApplicationIcon()];
+                [failed setMessageText:[NSString stringWithFormat:@"“%@” couldn’t be deleted", name]];
+                [failed setInformativeText:message];
+                [NSApp activateIgnoringOtherApps:YES];
+                [failed runModal];
+            }
+        });
+    });
+}
+
+- (void)refreshResourceUsage {
+    if (self.resourceUsageRefreshing) {
+        return;
+    }
+    self.resourceUsageRefreshing = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *json = ResourceUsageJSON();
+        NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+        free(json);
+        id usage = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        runOnMainWhileTracking(^{
+            self.resourceUsageRefreshing = NO;
+            if (![usage isKindOfClass:[NSDictionary class]]) {
+                return;
+            }
+            if ([self.resourceUsageView updateWithUsage:usage]) {
+                [self.statusItem.menu itemChanged:self.resourceUsageMenuItem];
+            }
+        });
+    });
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasVisibleWindows {
