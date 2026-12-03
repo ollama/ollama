@@ -6,12 +6,15 @@ import { useCloudStatus } from "./useCloudStatus";
 import { useFeaturedModels } from "./useFeaturedModels";
 
 export function useModels(searchQuery = "") {
-  const { cloudDisabled } = useCloudStatus();
+  const { cloudDisabled, isKnown: cloudStatusKnown } = useCloudStatus();
+  // Fail closed until the cloud status is known so search text is not
+  // sent upstream before cloudDisabled has loaded.
+  const upstreamLookupDisabled = cloudDisabled || !cloudStatusKnown;
   const { data: recommendations, isLoading: recommendationsLoading } =
     useFeaturedModels();
   const localQuery = useQuery<Model[], Error>({
-    queryKey: ["models", searchQuery],
-    queryFn: () => getModels(searchQuery),
+    queryKey: ["models", searchQuery, upstreamLookupDisabled],
+    queryFn: () => getModels(searchQuery, upstreamLookupDisabled),
     gcTime: 10 * 60 * 1000,
     retry: 10,
     retryDelay: (attemptIndex) => Math.min(100 * 2 ** attemptIndex, 5000),

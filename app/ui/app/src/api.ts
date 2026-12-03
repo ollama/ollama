@@ -177,7 +177,10 @@ export async function getChat(chatId: string): Promise<ChatResponse> {
   return new ChatResponse(data);
 }
 
-export async function getModels(query?: string): Promise<Model[]> {
+export async function getModels(
+  query?: string,
+  cloudDisabled = false,
+): Promise<Model[]> {
   try {
     const { models: modelsResponse } = await ollama.list();
 
@@ -223,7 +226,7 @@ export async function getModels(query?: string): Promise<Model[]> {
       }
 
       // Add query if it's in the registry and not already in the list
-      if (!exactMatch) {
+      if (!exactMatch && !cloudDisabled) {
         const result = await getModelUpstreamInfo(new Model({ model: query }));
         const existsUpstream = result.exists;
         if (existsUpstream) {
