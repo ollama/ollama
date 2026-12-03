@@ -87,6 +87,8 @@ func rendererForName(name string) Renderer {
 	case "deepseek3.1":
 		renderer := &DeepSeek3Renderer{IsThinking: true, Variant: Deepseek31}
 		return renderer
+	case "molmo3":
+		return &Molmo3Renderer{useImgTags: RenderImgTags}
 	case "olmo3":
 		renderer := &Olmo3Renderer{UseExtendedSystemMessage: false}
 		return renderer
