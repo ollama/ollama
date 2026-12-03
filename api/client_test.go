@@ -230,6 +230,10 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 	callbackErr := errors.New("callback stopped")
 	for _, endpoint := range []string{"chat", "generate"} {
 		t.Run(endpoint, func(t *testing.T) {
+			partial := `{"done":false,"response":"partial"}` + "\n"
+			if endpoint == "chat" {
+				partial = `{"done":false,"message":{"role":"assistant","content":"partial"}}` + "\n"
+			}
 			for _, tc := range []struct {
 				name        string
 				body        string
@@ -238,11 +242,12 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 				cancel      bool
 				callbackErr error
 				wantDone    []bool
+				wantText    string
 				wantErr     error
 				wantMessage string
 			}{
 				{name: "empty stream", wantErr: io.ErrUnexpectedEOF},
-				{name: "partial stream", body: "{\"done\":false}\n", wantDone: []bool{false}, wantErr: io.ErrUnexpectedEOF},
+				{name: "partial stream", body: partial, wantDone: []bool{false}, wantText: "partial", wantErr: io.ErrUnexpectedEOF},
 				{name: "complete stream", body: "{\"done\":false}\n{\"done\":true}\n", wantDone: []bool{false, true}},
 				{name: "server error", body: "{\"done\":false}\n{\"error\":\"runner failed\"}\n", wantDone: []bool{false}, wantMessage: "runner failed"},
 				{name: "callback error", body: "{\"done\":false}\n", callbackErr: callbackErr, wantDone: []bool{false}, wantErr: callbackErr},
@@ -263,8 +268,10 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					var gotDone []bool
-					callback := func(done bool) error {
+					var gotText string
+					callback := func(done bool, text string) error {
 						gotDone = append(gotDone, done)
+						gotText += text
 						if tc.cancel {
 							cancel()
 						}
@@ -273,15 +280,15 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 					var err error
 					if endpoint == "chat" {
 						err = client.Chat(ctx, &ChatRequest{Stream: tc.stream, DebugRenderOnly: tc.debug}, func(resp ChatResponse) error {
-							return callback(resp.Done)
+							return callback(resp.Done, resp.Message.Content)
 						})
 					} else {
 						err = client.Generate(ctx, &GenerateRequest{Stream: tc.stream, DebugRenderOnly: tc.debug}, func(resp GenerateResponse) error {
-							return callback(resp.Done)
+							return callback(resp.Done, resp.Response)
 						})
 					}
-					if !slices.Equal(gotDone, tc.wantDone) {
-						t.Errorf("received done values %v, want %v", gotDone, tc.wantDone)
+					if !slices.Equal(gotDone, tc.wantDone) || gotText != tc.wantText {
+						t.Errorf("received text %q and done values %v, want %q and %v", gotText, gotDone, tc.wantText, tc.wantDone)
 					}
 					if tc.wantMessage != "" {
 						if err == nil || err.Error() != tc.wantMessage {
