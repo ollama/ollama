@@ -2857,14 +2857,32 @@ func (s *llamaServerRunner) Close() error {
 	return errors.Join(s.stopProcess(), s.removeSplitDirs())
 }
 
+// killProcess and stopProcessExitWait are variables so tests can simulate a
+// failed kill.
+var (
+	killProcess         = (*os.Process).Kill
+	stopProcessExitWait = 5 * time.Second
+)
+
 func (s *llamaServerRunner) stopProcess() error {
 	if s.cmd != nil && s.cmd.Process != nil {
 		if s.cmd.ProcessState != nil {
 			return nil
 		}
 		slog.Debug("stopping llama-server", "pid", s.Pid())
-		if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			return err
+		if err := killProcess(s.cmd.Process); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			// On Windows, TerminateProcess fails with ERROR_ACCESS_DENIED while a
+			// crashed process is still exiting, so give it a moment to finish.
+			if s.done == nil {
+				return err
+			}
+			select {
+			case <-s.done:
+				slog.Debug("llama-server exited after kill failed", "pid", s.Pid(), "error", err)
+				return nil
+			case <-time.After(stopProcessExitWait):
+				return err
+			}
 		}
 		if s.done != nil {
 			slog.Debug("waiting for llama-server to exit", "pid", s.Pid())
