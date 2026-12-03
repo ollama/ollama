@@ -103,6 +103,7 @@ func Execute(args []string) error {
 			Progress:      100,
 			ContextLength: runner.contextLength,
 			Memory:        memoryCache.Memory(),
+			CacheSize:     runner.cacheStats.bytes.Load(),
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
 			resp.EmbeddingDimensions = em.EmbeddingDimensions()

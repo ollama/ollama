@@ -56,6 +56,12 @@ func filteredEnvLogValue(key, value string) string {
 	return value
 }
 
+// CacheSizer is implemented by runners that can report how much of their
+// memory holds caches, such as the KV cache. Call MemorySize first.
+type CacheSizer interface {
+	CacheSize() uint64
+}
+
 type LlamaServer interface {
 	ModelPath() string
 	Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error)

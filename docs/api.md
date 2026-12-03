@@ -1799,11 +1799,15 @@ A single JSON object will be returned.
         "quantization_level": "Q4_0"
       },
       "expires_at": "2024-06-04T14:38:31.83753-07:00",
-      "size_vram": 5137025024
+      "size_vram": 5137025024,
+      "size_cache": 1073741824
     }
   ]
 }
 ```
+
+`size_cache` is the part of `size` held by caches such as the KV cache. It is
+omitted for runners that don't report it.
 
 ## Generate Embedding
 
