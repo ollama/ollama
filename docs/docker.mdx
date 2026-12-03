@@ -71,7 +71,8 @@ docker run -d --device /dev/kfd --device /dev/dri -v ollama:/root/.ollama -p 114
 ## Vulkan Support
 
 Vulkan is bundled into the `ollama/ollama` image and is enabled by default when
-the container can access the GPU devices.
+the container can access the GPU devices. Vulkan is the recommended backend for
+Intel GPUs.
 
 ```shell
 docker run -d --device /dev/kfd --device /dev/dri -v ollama:/root/.ollama -p 11434:11434 --name ollama ollama/ollama
