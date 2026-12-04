@@ -705,6 +705,13 @@ func editInExternalEditor(content string) (string, error) {
 	if len(args) == 0 {
 		return "", fmt.Errorf("no editor configured, set OLLAMA_EDITOR to the path of your preferred editor")
 	}
+	// An explicit path can contain spaces. Try it as a single executable
+	// before treating the remaining fields as arguments.
+	if len(args) > 1 && filepath.Base(editor) != editor {
+		if path, err := exec.LookPath(editor); err == nil {
+			args = []string{path}
+		}
+	}
 	if _, err := exec.LookPath(args[0]); err != nil {
 		return "", fmt.Errorf("editor %q not found, set OLLAMA_EDITOR to the path of your preferred editor", args[0])
 	}
