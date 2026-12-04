@@ -40,9 +40,6 @@ func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens
 	if total < 0 || concurrency < 1 || retries < 0 || timeout <= 0 || pause < 0 {
 		return chatRun{Err: errors.New("invalid chat scheduler parameters")}
 	}
-	if pause > 0 && concurrency > 1 {
-		return chatRun{Err: errors.New("cold-load pause requires serial chat requests")}
-	}
 	if total == 0 {
 		return chatRun{}
 	}
@@ -99,8 +96,8 @@ func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens
 						break
 					}
 				}
-				// A cold-load pause separates logical requests, never retries,
-				// and is forbidden for concurrent runs by validation above.
+				// A cold-load pause separates logical requests, never retries;
+				// validateChatOptions allows it only for serial runs.
 				if pause > 0 && request+1 < total {
 					timer := time.NewTimer(pause)
 					select {

@@ -84,14 +84,6 @@ func outputChatRun(out, diagnostics io.Writer, model string, opts flagOptions, r
 	var messages, rows bytes.Buffer
 	var errs []error
 	errs = append(errs, run.Err)
-	var formatErr error
-	if *opts.format != "csv" && *opts.format != "benchstat" {
-		formatErr = fmt.Errorf("unknown output format %q", *opts.format)
-		errs = append(errs, formatErr)
-	}
-	if run.Elapsed <= 0 && len(run.Samples) > 0 {
-		errs = append(errs, errors.New("invalid chat run elapsed duration"))
-	}
 	final := make(map[int]chatSample)
 	lastSuccess := make(map[int]chatSample)
 	samples := slices.Clone(run.Samples)
@@ -168,7 +160,6 @@ func outputChatRun(out, diagnostics io.Writer, model string, opts flagOptions, r
 		errs = append(errs, fmt.Errorf("incomplete chat run: %d requests unstarted", summary.UnstartedRequests))
 	}
 	runErr := errors.Join(errs...)
-	summary.Complete = runErr == nil && summary.CompletedRequests == summary.ExpectedRequests
 	if runErr != nil {
 		fmt.Fprintf(&messages, "ERROR: Partial chat run for '%s': %v\n", model, runErr)
 	}
@@ -189,21 +180,21 @@ func outputChatRun(out, diagnostics io.Writer, model string, opts flagOptions, r
 	summary.LatencySamples, summary.TTFTSamples = len(latencies), len(ttfts)
 	summary.AttemptLatencyP50MS, summary.AttemptLatencyP95MS = chatPercentiles(latencies)
 	summary.TTFTP50MS, summary.TTFTP95MS = chatPercentiles(ttfts)
-	if formatErr == nil {
-		for _, s := range samples {
-			if summary.Concurrency > 1 || s.Err != nil || lastSuccess[s.Request].Attempt == s.Attempt {
-				formatErr = errors.Join(formatErr, outputChatAttempt(&rows, model, opts, s))
-			}
+	var formatErr error
+	for _, s := range samples {
+		if summary.Concurrency > 1 || s.Err != nil || lastSuccess[s.Request].Attempt == s.Attempt {
+			formatErr = errors.Join(formatErr, outputChatAttempt(&rows, model, opts, s))
 		}
-		if runErr != nil && (summary.UnstartedRequests > 0 || summary.FailedRequests+summary.CanceledRequests == 0) {
-			formatErr = errors.Join(formatErr, outputChatRunError(&rows, model, opts, runErr))
-		}
+	}
+	if runErr != nil && (summary.UnstartedRequests > 0 || summary.FailedRequests+summary.CanceledRequests == 0) {
+		formatErr = errors.Join(formatErr, outputChatRunError(&rows, model, opts, runErr))
 	}
 	outputErr := writeChatReport(out, rows.Bytes())
-	if err := errors.Join(formatErr, outputErr); err != nil {
-		summary.Complete = false
-		fmt.Fprintf(&messages, "ERROR: Couldn't write chat metrics: %v\n", err)
+	metricsErr := errors.Join(formatErr, outputErr)
+	if metricsErr != nil {
+		fmt.Fprintf(&messages, "ERROR: Couldn't write chat metrics: %v\n", metricsErr)
 	}
+	summary.Complete = runErr == nil && metricsErr == nil && summary.CompletedRequests == summary.ExpectedRequests
 	encodeErr := json.NewEncoder(&messages).Encode(summary)
 	writeErr := writeChatReport(diagnostics, messages.Bytes())
 	return errors.Join(runErr, formatErr, encodeErr, outputErr, writeErr)
@@ -252,7 +243,7 @@ func outputChatAttempt(out *bytes.Buffer, model string, opts flagOptions, s chat
 	} else {
 		prompt, output = strconv.Itoa(s.PromptTokens), strconv.Itoa(s.OutputTokens)
 	}
-	if !s.Started.IsZero() && !s.Finished.IsZero() && s.Finished.After(s.Started) {
+	if s.Finished.After(s.Started) {
 		latency = strconv.FormatInt(s.Finished.Sub(s.Started).Nanoseconds(), 10)
 		if s.TTFT > 0 && s.TTFT <= s.Finished.Sub(s.Started) {
 			ttft = strconv.FormatInt(s.TTFT.Nanoseconds(), 10)
@@ -326,7 +317,7 @@ func outputChatAttempt(out *bytes.Buffer, model string, opts flagOptions, s chat
 
 func validateChatSample(s chatSample, elapsed time.Duration) error {
 	latency := s.Finished.Sub(s.Started)
-	if s.Started.IsZero() || s.Finished.IsZero() || latency <= 0 || (elapsed > 0 && latency > elapsed) {
+	if latency <= 0 || (elapsed > 0 && latency > elapsed) {
 		return errors.New("invalid attempt latency")
 	}
 	if s.TTFT < 0 || s.TTFT > latency {
@@ -346,15 +337,17 @@ func validateChatSample(s chatSample, elapsed time.Duration) error {
 	return nil
 }
 
-// chatPercentiles uses nearest ranks, as the decision benchmark does.
+// nearestRankMS returns the p quantile of sorted, non-empty durations in
+// milliseconds, by nearest rank.
+func nearestRankMS(sorted []time.Duration, p float64) float64 {
+	return float64(sorted[int(math.Ceil(p*float64(len(sorted))))-1]) / float64(time.Millisecond)
+}
+
 func chatPercentiles(durations []time.Duration) (p50, p95 *float64) {
 	if len(durations) == 0 {
 		return nil, nil
 	}
 	slices.Sort(durations)
-	percentile := func(p float64) *float64 {
-		value := float64(durations[int(math.Ceil(p*float64(len(durations))))-1]) / float64(time.Millisecond)
-		return &value
-	}
-	return percentile(.5), percentile(.95)
+	median, tail := nearestRankMS(durations, .5), nearestRankMS(durations, .95)
+	return &median, &tail
 }

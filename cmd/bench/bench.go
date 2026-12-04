@@ -414,12 +414,13 @@ func calibratePrompt(measurePlan func(promptPlan) (int, error), model string, fO
 	}
 
 	plan.pad = targetTokens - bestTokens
+	// Pad letters only close the gap between whole problems; past the full set
+	// they would be filler standing in for prompt content.
+	if plan.words >= maxWords && plan.pad > 0 {
+		return promptPlan{}, fmt.Errorf("prompt target %d tokens is above the maximum coding prompt size %d tokens for model %q; use -prompt-tokens %d or less", targetTokens, bestTokens, model, bestTokens)
+	}
 	if plan.pad > maxPadTokens(targetTokens) {
-		if plan.words >= maxWords {
-			fmt.Fprintf(os.Stderr, "WARNING: prompt target %d tokens exceeds the problem set (~%d tokens); the prompt will use the full set\n", targetTokens, bestTokens)
-		} else {
-			fmt.Fprintf(os.Stderr, "WARNING: could not size a %d-token prompt for model %q within %d probes; falling back to %d tokens\n", targetTokens, model, maxCalibrationProbes, bestTokens)
-		}
+		fmt.Fprintf(os.Stderr, "WARNING: could not size a %d-token prompt for model %q within %d probes; falling back to %d tokens\n", targetTokens, model, maxCalibrationProbes, bestTokens)
 		plan.pad = 0
 		return plan, nil
 	}
@@ -679,11 +680,7 @@ func benchmarkNativeModel(fOpt flagOptions, client *api.Client, model string, im
 		}
 	}
 	one := func(ctx context.Context, variation int) chatSample {
-		req := buildChatRequest(model, fOpt, imgData, variation, plan)
-		if *fOpt.keepAlive <= 0 {
-			req.KeepAlive = &api.Duration{Duration: -1}
-		}
-		return nativeChat(ctx, client, req, *fOpt.debug)
+		return nativeChat(ctx, client, buildChatRequest(model, fOpt, imgData, variation, plan), *fOpt.debug)
 	}
 	if err := warmupChat(fOpt, model, one); err != nil {
 		return err
@@ -886,6 +883,7 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 	var hasUsage, done bool
 
 	scanner := bufio.NewScanner(resp.Body)
+	// One event per line; a large delta can exceed bufio's 64 KiB default.
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 	for scanner.Scan() {
 		line := scanner.Text()

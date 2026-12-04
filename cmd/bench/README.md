@@ -71,8 +71,8 @@ problems.
 Limits:
 
  * a target below the smallest single problem is an error -- use `-p` instead
- * a target above what the problem set can build (~15-25k tokens, tokenizer
-   dependent) warns and uses the full set, which stays under N
+ * a target above what the full problem set measures (~15-25k tokens, tokenizer
+   dependent) is an error that names the largest size the model can take
  * a request whose prompt size differs from N warns, since a size that moves
    after sizing leaves the prefill numbers incomparable
 
