@@ -790,8 +790,9 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 }
 
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
-	if !ok {
+	pad, hasProjector := launch.mmprojFitTargetMiB()
+	defaultTarget, hasDefault := launch.defaultFitTargetMiB()
+	if !hasProjector && !hasDefault {
 		return launch.extraEnvs
 	}
 
@@ -813,12 +814,52 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 		return launch.extraEnvs
 	}
 
+	target := defaultTarget + pad
+	if hasDefault && hasProjector {
+		// Setting a fit target replaces llama-server's own 1024 MiB margin,
+		// and pad already carries the projector plus that margin. Adding the
+		// scaled target on top would count the margin twice, so count the
+		// projector memory and the scaled margin once each instead.
+		if projector, ok := launch.mmprojMemoryMiB(); ok {
+			target = defaultTarget + projector
+		}
+	}
+	if target == 0 {
+		return launch.extraEnvs
+	}
 	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
+	envs[llamaArgFitTargetEnv] = strconv.FormatUint(target, 10)
 	return envs
 }
 
-func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
+// defaultFitTargetMiB scales llama-server's free-memory target with the
+// smallest device assigned to the runner. llama.cpp keeps a fixed 1024 MiB
+// free, a quarter of a 4 GiB card, so a model that fits is still split across
+// CPU and GPU there. Ten percent of the smallest device, capped at llama.cpp's
+// 1024 MiB, keeps the previous behavior on larger cards while leaving room
+// for the model on small ones. A user-provided target always wins.
+func (launch llamaServerLaunchConfig) defaultFitTargetMiB() (uint64, bool) {
+	var smallest uint64
+	for _, gpu := range launch.gpus {
+		if gpu.TotalMemory > 0 && (smallest == 0 || gpu.TotalMemory < smallest) {
+			smallest = gpu.TotalMemory
+		}
+	}
+	if smallest == 0 {
+		return 0, false
+	}
+
+	target := smallest / 10
+	if target < 256*bytesPerMiB {
+		target = 256 * bytesPerMiB
+	}
+	if target > 1024*bytesPerMiB {
+		target = 1024 * bytesPerMiB
+	}
+	return target / bytesPerMiB, true
+}
+
+func (launch llamaServerLaunchConfig) mmprojMemoryMiB() (uint64, bool) {
 	if len(launch.projectors) == 0 || launch.mmprojMemory == 0 {
 		return 0, false
 	}
@@ -826,8 +867,16 @@ func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
 		return 0, false
 	}
 
-	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
-	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
+	return (launch.mmprojMemory + bytesPerMiB - 1) / bytesPerMiB, true
+}
+
+func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
+	projector, ok := launch.mmprojMemoryMiB()
+	if !ok {
+		return 0, false
+	}
+
+	return projector + mmprojOffloadHeadroom/bytesPerMiB, true
 }
 
 // mmprojMemoryRequirement is a stopgap until fit accounts for mmproj memory directly.
