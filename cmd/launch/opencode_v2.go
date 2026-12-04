@@ -81,6 +81,7 @@ func (o *OpenCode) launchV2(ctx context.Context, binary openCodeBinary, req Inte
 	runHelp, runWorktree := openCodeRunFlags(args)
 	var startupEnv string
 	var cloudRunModel string
+	selectDefault := false
 	if runHelp {
 		args = []string{"run", "--help"}
 	} else if req.ModelOverride != "" {
@@ -104,6 +105,7 @@ func (o *OpenCode) launchV2(ctx context.Context, binary openCodeBinary, req Inte
 			return errors.New("use --model to open a new OpenCode chat or with the OpenCode run command")
 		}
 	} else if len(args) == 0 && !req.ConfigureOnly {
+		selectDefault = true
 		startupEnv = openCodeDefaultEnv + "=1"
 	}
 
@@ -139,6 +141,11 @@ func (o *OpenCode) launchV2(ctx context.Context, binary openCodeBinary, req Inte
 	if cloudRunModel != "" {
 		if err := prepareOpenCodeCloudRun(ctx, &client, cloudRunModel); err != nil {
 			return err
+		}
+	}
+	if selectDefault {
+		if session := preselectOpenCodeSession(ctx, &client); session != "" {
+			args = []string{"--session", session}
 		}
 	}
 	if !req.ConfigureOnly && isInteractiveSession() {
@@ -562,6 +569,7 @@ func waitForOneOpenCodeOllamaPlugin(ctx context.Context, oc *openCodeCommands) e
 
 type openCodeConfigDocument struct {
 	Info struct {
+		Model     json.RawMessage
 		Plugins   []json.RawMessage
 		Providers map[string]struct {
 			Settings map[string]json.RawMessage
