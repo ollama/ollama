@@ -123,7 +123,9 @@ func claudeResolveAutomaticContext(model string, models []LaunchModel) []LaunchM
 			fmt.Fprintf(os.Stderr, "Loading %s in Ollama...\n", model)
 			close(progressDone)
 		})
-		length, _ := loadModelContextLength(ctx, client, ref.Base+":local", resolved.claudeContextFormat)
+		length, _ := loadModelContextLength(ctx, client, contextModelRef{
+			name: ref.Base + ":local", format: resolved.claudeContextFormat, digest: resolved.manifestDigest,
+		})
 		if !progress.Stop() {
 			<-progressDone
 		}

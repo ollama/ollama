@@ -7,52 +7,77 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/modelref"
+	"github.com/ollama/ollama/manifest"
 )
+
+type contextModelRef struct {
+	name   string
+	format string
+	digest string
+}
 
 // LoadedContextWindow reports the context length model is currently running
 // with, per the server's process list. On MLX this is the reported serving
 // limit. Returns 0 when the length cannot be determined.
 func LoadedContextWindow(ctx context.Context, client *api.Client, model string) int {
-	return loadedContextWindow(ctx, client, model, "")
+	return loadedContextWindow(ctx, client, contextModelRef{name: model})
 }
 
-func loadedContextWindow(ctx context.Context, client *api.Client, model, modelFormat string) int {
-	if client == nil || strings.TrimSpace(model) == "" {
+func loadedContextWindow(ctx context.Context, client *api.Client, model contextModelRef) int {
+	if client == nil || strings.TrimSpace(model.name) == "" {
 		return 0
 	}
 	resp, err := client.ListRunning(ctx)
 	if err != nil {
 		return 0
 	}
-	return processContextWindow(model, modelFormat, resp)
+	return processContextWindow(model, resp)
 }
 
 // loadModelContextLength schedules the model with its default options and reads
 // the context from the loaded runner. An empty prompt only loads the model.
-func loadModelContextLength(ctx context.Context, client *api.Client, model, modelFormat string) (int, error) {
-	if err := client.Generate(ctx, &api.GenerateRequest{Model: model}, func(api.GenerateResponse) error { return nil }); err != nil {
+func loadModelContextLength(ctx context.Context, client *api.Client, model contextModelRef) (int, error) {
+	if err := client.Generate(ctx, &api.GenerateRequest{Model: model.name}, func(api.GenerateResponse) error { return nil }); err != nil {
 		return 0, err
 	}
 
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return loadedContextWindow(lookupCtx, client, model, modelFormat), nil
+	return loadedContextWindow(lookupCtx, client, model), nil
 }
 
-func processContextWindow(model, modelFormat string, resp *api.ProcessResponse) int {
+func processContextWindow(model contextModelRef, resp *api.ProcessResponse) int {
 	if resp == nil {
 		return 0
 	}
+
+	// Callers that specify a format need an unambiguous match even when the
+	// selected manifest's digest was unavailable in the launcher inventory.
+	requireUnique := model.format != "" && model.digest == ""
+	found := false
+	length := 0
 	for _, running := range resp.Models {
-		// Different runner variants of the same tag can be loaded together.
-		if running.ContextLength <= 0 || (modelFormat != "" && modelFormat != running.Details.Format) {
+		if model.format != "" && model.format != running.Details.Format {
 			continue
 		}
-		if SameModelRef(model, running.Name) || SameModelRef(model, running.Model) {
+		if model.digest != "" && !manifest.SameDigest(model.digest, running.Digest) {
+			continue
+		}
+		if !SameModelRef(model.name, running.Name) && !SameModelRef(model.name, running.Model) {
+			continue
+		}
+		if !requireUnique && running.ContextLength > 0 {
 			return running.ContextLength
 		}
+		if requireUnique {
+			if found {
+				return 0
+			}
+			found = true
+			length = max(0, running.ContextLength)
+		}
 	}
-	return 0
+	return length
 }
 
 // SameModelRef reports whether two references name the same model, tolerating

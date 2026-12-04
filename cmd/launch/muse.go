@@ -376,7 +376,7 @@ func loadedContextLength(model string) (int, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), museLoadTimeout)
 	defer cancel()
-	return loadModelContextLength(ctx, client, model, "")
+	return loadModelContextLength(ctx, client, contextModelRef{name: model})
 }
 
 // museRunModels puts the model being launched first, since muse takes its

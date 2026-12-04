@@ -44,6 +44,7 @@ type LaunchModel struct {
 	// ServingContextLength is separate from the model architecture maximum.
 	ServingContextLength int
 
+	manifestDigest string
 	// Claude can load the verified local format when no serving limit is known.
 	claudeContextFormat string
 }
@@ -269,6 +270,7 @@ func launchModelFromListResponse(model api.ListModelResponse) LaunchModel {
 		EmbeddingLength: model.Details.EmbeddingLength,
 		Size:            model.Size,
 		Details:         model.Details,
+		manifestDigest:  model.Digest,
 	}.WithCloudLimits()
 }
 
