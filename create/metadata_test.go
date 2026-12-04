@@ -23,6 +23,7 @@ func TestDetectSafetensorsCapabilities(t *testing.T) {
 		{name: "qwen3.5 always thinks", configJSON: `{"architectures":["Qwen3_5MoeForConditionalGeneration"],"model_type":"qwen3_5_moe"}`, want: modelCapabilities{thinking: true}},
 		{name: "qwen3-next always thinks", configJSON: `{"architectures":["Qwen3NextForCausalLM"]}`, want: modelCapabilities{thinking: true}},
 		{name: "qwen4 always thinks", configJSON: `{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp"}`, want: modelCapabilities{thinking: true}},
+		{name: "qwen4 moe always thinks", configJSON: `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}`, want: modelCapabilities{thinking: true}},
 		{name: "vision config", configJSON: `{"architectures":["Gemma4ForConditionalGeneration"],"vision_config":{}}`, want: modelCapabilities{vision: true}},
 		{name: "flat vision flag", configJSON: `{"architectures":["MuseGlimmerForConditionalGeneration"],"has_vision":true}`, want: modelCapabilities{vision: true}},
 		{name: "audio config", configJSON: `{"architectures":["Qwen3OmniForConditionalGeneration"],"audio_config":{}}`, want: modelCapabilities{audio: true}},
@@ -222,6 +223,12 @@ func TestInferSafetensorsConfigFamilies(t *testing.T) {
 			config:       `{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp"}`,
 			wantParser:   "qwen3.5",
 			wantRenderer: "qwen3.8",
+		},
+		{
+			name:         "qwen4 moe",
+			config:       `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}`,
+			wantParser:   "qwen4",
+			wantRenderer: "qwen4",
 		},
 		{
 			name:         "gemma4 vision and audio",

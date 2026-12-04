@@ -127,7 +127,7 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	scores := mlx.TakeAlongAxis(probs, indices, -1)
 	scores = mlx.Div(scores, mlx.Sum(scores, -1, true))
 
-	xFlat := mlx.Reshape(mlx.ExpandDims(mlx.ExpandDims(x, -2), -2), B*L, 1, 1, cfg.HiddenSize)
+	xFlat := mlx.Reshape(x, B*L, 1, 1, cfg.HiddenSize)
 	indexFlat := mlx.Reshape(indices, B*L, topK)
 	doSort := B*L >= 64
 	var inverse *mlx.Array

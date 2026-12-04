@@ -79,6 +79,8 @@ func rendererForName(name string) Renderer {
 		return &mimoRenderer{useImgTags: RenderImgTags}
 	case "qwen3.8", "d3":
 		return newQwen38Renderer()
+	case "qwen4":
+		return &qwen4Renderer{useImgTags: RenderImgTags}
 	case "ornith":
 		return newOrnithRenderer()
 	case "cogito":
