@@ -55,7 +55,7 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		observation, err = s.memory.Read()
 	}
 	if err != nil {
-		s.r.snapshotLimitBytes = maxPagedOutBytes / int64(max(1, s.r.parallel))
+		s.r.snapshotLimitBytes = prefixCacheBudget() / int64(max(1, s.r.parallel))
 		overLimit := false
 		for _, c := range caches {
 			c.limitBytes = s.r.snapshotLimitBytes
