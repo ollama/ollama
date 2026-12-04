@@ -123,35 +123,42 @@ func (o *OpenCode) launchV2(ctx context.Context, binary openCodeBinary, req Inte
 		}
 		return fmt.Errorf("ollama launch opencode requires OpenCode %s or newer in the 2.x series (found %s). Run `opencode upgrade` and try again", strings.TrimPrefix(openCodeMinVersion, "v"), detected)
 	}
-	cmd := exec.CommandContext(ctx, binary.path, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if runHelp {
+		cmd := exec.CommandContext(ctx, binary.path, args...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		return cmd.Run()
 	}
 	if runWorktree && (cloudRunModel != "" || envconfig.Var("OLLAMA_HOST") != "") {
 		return errors.New("cannot verify OLLAMA_HOST for OpenCode run --worktree because the new worktree can have its own Ollama provider settings. Run from the worktree directory without --worktree")
 	}
-	connection := openCodeConnectionArgs(req.ExtraArgs)
-	if err := ensureOpenCodePlugin(ctx, binary.path, openCodeDefaultServicePort(binary.version), cloudRunModel != "", connection); err != nil {
+	client := openCodeCommands{path: binary.path, connection: openCodeConnectionArgs(req.ExtraArgs)}
+	defer client.closeTemporary()
+	if err := ensureOpenCodePlugin(ctx, &client, openCodeDefaultServicePort(binary.version), cloudRunModel != ""); err != nil {
 		return fmt.Errorf("prepare Ollama OpenCode plugin: %w", err)
 	}
 	if cloudRunModel != "" {
-		if err := prepareOpenCodeCloudRun(ctx, binary.path, cloudRunModel, connection); err != nil {
+		if err := prepareOpenCodeCloudRun(ctx, &client, cloudRunModel); err != nil {
 			return err
 		}
 	}
 	if !req.ConfigureOnly && isInteractiveSession() {
 		fmt.Fprintln(os.Stderr, "Opening OpenCode...")
 	}
+	cmd := client.command(ctx, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if startupEnv != "" {
-		cmd.Env = append(os.Environ(), startupEnv)
+		cmd.Env = append(cmd.Environ(), startupEnv)
 	}
 	if req.ConfigureOnly || startupEnv != "" {
 		if err := runOpenCodeWithReadyCheck(ctx, cmd, req.ConfigureOnly); err != nil {
 			return err
 		}
 		if req.ConfigureOnly {
-			fmt.Fprintln(os.Stdout, "OpenCode is ready. Run opencode to choose a model in /models.")
+			if client.temporary != nil {
+				fmt.Fprintln(os.Stdout, "OpenCode is ready. Run ollama launch opencode while the default port is busy.")
+			} else {
+				fmt.Fprintln(os.Stdout, "OpenCode is ready. Run opencode to choose a model in /models.")
+			}
 		}
 		return nil
 	}
@@ -211,7 +218,7 @@ func openCodeConnectionArgs(args []string) []string {
 	return connection
 }
 
-func prepareOpenCodeCloudRun(ctx context.Context, path, name string, connection []string) error {
+func prepareOpenCodeCloudRun(ctx context.Context, oc *openCodeCommands, name string) error {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
 		return err
@@ -226,15 +233,15 @@ func prepareOpenCodeCloudRun(ctx context.Context, path, name string, connection 
 		}
 	}
 
-	// A running OpenCode service may still have its model catalog cached.
+	modelID := "ollama/" + name
+	// A running server caches its model inventory. Open a private server when
+	// that catalog is stale, leaving the shared service and its sessions alone.
 	ready, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	modelID := "ollama/" + name
-	args := append([]string{"models"}, connection...)
 	for first := true; ; first = false {
-		output, err := openCodeOutput(ready, path, args...)
+		output, err := oc.output(ready, "models")
 		if ready.Err() == nil && err != nil {
 			return fmt.Errorf("list OpenCode models: %w", err)
 		}
@@ -244,6 +251,19 @@ func prepareOpenCodeCloudRun(ctx context.Context, path, name string, connection 
 			}
 		}
 		if first && ready.Err() == nil {
+			if len(oc.connection) == 0 {
+				if err := oc.startTemporary(ctx); err != nil {
+					return err
+				}
+				config, err := readOpenCodeV2Config(ready, oc)
+				if err != nil {
+					return err
+				}
+				if err := checkOpenCodeOllamaHost(config); err != nil {
+					return err
+				}
+				continue
+			}
 			fmt.Fprintf(os.Stderr, "Waiting for %s to appear in OpenCode...\n", name)
 		}
 		select {
@@ -385,9 +405,16 @@ func openCodeInstallerCommand(goos string) (string, []string, error) {
 	}
 }
 
-func ensureOpenCodePlugin(ctx context.Context, path string, defaultPort int, cloudRun bool, connection []string) error {
+func ensureOpenCodePlugin(ctx context.Context, oc *openCodeCommands, defaultPort int, cloudRun bool) error {
 	fmt.Fprintln(os.Stderr, "Checking OpenCode setup...")
-	output, err := listOpenCodePlugins(ctx, path, defaultPort)
+	setup := oc
+	if len(oc.connection) > 0 {
+		// Plugin add and remove edit the local profile. Inspect that profile
+		// even when the client was told to connect to a different server.
+		setup = &openCodeCommands{path: oc.path}
+		defer setup.closeTemporary()
+	}
+	output, err := listOpenCodePlugins(ctx, setup, defaultPort)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -399,14 +426,14 @@ func ensureOpenCodePlugin(ctx context.Context, path string, defaultPort int, clo
 		return fmt.Errorf("list OpenCode plugins: %w", err)
 	}
 
-	documents, err := readOpenCodeV2Config(ctx, path)
+	documents, err := readOpenCodeV2Config(ctx, setup)
 	if err != nil {
 		return err
 	}
 	if cloudRun || envconfig.Var("OLLAMA_HOST") != "" {
 		providerConfig := documents
-		if len(connection) > 0 {
-			providerConfig, err = readOpenCodeV2Config(ctx, path, connection...)
+		if setup != oc {
+			providerConfig, err = readOpenCodeV2Config(ctx, oc)
 			if err != nil {
 				return err
 			}
@@ -417,7 +444,7 @@ func ensureOpenCodePlugin(ctx context.Context, path string, defaultPort int, clo
 	}
 	configured := configuredOpenCodeOllamaPlugins(documents)
 	if len(configured) == 1 {
-		return updateLegacyOpenCodePlugin(ctx, path, output, configured[0] == openCodePluginSource)
+		return updateLegacyOpenCodePlugin(ctx, setup, output, configured[0] == openCodePluginSource)
 	}
 	if len(configured) > 1 {
 		fmt.Fprintln(os.Stderr, "Removing duplicate Ollama plugin sources...")
@@ -432,14 +459,14 @@ func ensureOpenCodePlugin(ctx context.Context, path string, defaultPort int, clo
 			if source == keep {
 				continue
 			}
-			if _, err := openCodeOutput(ctx, path, "plugin", "remove", source); err != nil {
+			if _, err := openCodeOutput(ctx, oc.path, "plugin", "remove", source); err != nil {
 				return fmt.Errorf("remove duplicate Ollama plugin: %w", err)
 			}
 		}
-		if err := waitForOneOpenCodeOllamaPlugin(ctx, path); err != nil {
+		if err := waitForOneOpenCodeOllamaPlugin(ctx, setup); err != nil {
 			return err
 		}
-		return updateLegacyOpenCodePlugin(ctx, path, output, keep == openCodePluginSource)
+		return updateLegacyOpenCodePlugin(ctx, setup, output, keep == openCodePluginSource)
 	}
 
 	for line := range strings.SplitSeq(string(output), "\n") {
@@ -449,12 +476,12 @@ func ensureOpenCodePlugin(ctx context.Context, path string, defaultPort int, clo
 		}
 		// OpenCode can list a resolved package before its plugin ID is registered.
 		if fields[0] == openCodePluginID || (fields[0] == "-" && fields[1] != "-" && fields[2] == openCodePluginSource) {
-			return updateLegacyOpenCodePlugin(ctx, path, output, false)
+			return updateLegacyOpenCodePlugin(ctx, setup, output, false)
 		}
 	}
 
 	fmt.Fprintln(os.Stderr, "Installing the Ollama plugin...")
-	cmd := exec.CommandContext(ctx, path, "plugin", "add", openCodePluginSource)
+	cmd := exec.CommandContext(ctx, oc.path, "plugin", "add", openCodePluginSource)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.WaitDelay = time.Second
 	if err := cmd.Run(); err != nil {
@@ -473,7 +500,7 @@ func openCodeOfficialPluginRevision(output []byte) string {
 	return ""
 }
 
-func updateLegacyOpenCodePlugin(ctx context.Context, path string, output []byte, configured bool) error {
+func updateLegacyOpenCodePlugin(ctx context.Context, oc *openCodeCommands, output []byte, configured bool) error {
 	revision := openCodeOfficialPluginRevision(output)
 	if configured && revision == "" {
 		// A managed service can list no plugins just before they finish loading.
@@ -486,7 +513,7 @@ func updateLegacyOpenCodePlugin(ctx context.Context, path string, output []byte,
 			case <-check.Done():
 				return nil // The TUI still has to prove readiness before receiving input.
 			case <-ticker.C:
-				output, err := openCodeOutput(check, path, "plugin", "list")
+				output, err := oc.output(check, "plugin", "list")
 				if err != nil {
 					return nil
 				}
@@ -499,7 +526,7 @@ func updateLegacyOpenCodePlugin(ctx context.Context, path string, output []byte,
 	switch revision {
 	case "4012112", "bb50131", "07c3ea0":
 		fmt.Fprintln(os.Stderr, "Updating the Ollama plugin...")
-		cmd := exec.CommandContext(ctx, path, "plugin", "update", openCodePluginSource)
+		cmd := oc.serviceCommand(ctx, "plugin", "update", openCodePluginSource)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		cmd.WaitDelay = time.Second
 		if err := cmd.Run(); err != nil {
@@ -509,13 +536,13 @@ func updateLegacyOpenCodePlugin(ctx context.Context, path string, output []byte,
 	return nil
 }
 
-func waitForOneOpenCodeOllamaPlugin(ctx context.Context, path string) error {
+func waitForOneOpenCodeOllamaPlugin(ctx context.Context, oc *openCodeCommands) error {
 	refresh, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for refresh.Err() == nil {
-		documents, err := readOpenCodeV2Config(refresh, path)
+		documents, err := readOpenCodeV2Config(refresh, oc)
 		if refresh.Err() != nil {
 			break
 		}
@@ -542,9 +569,9 @@ type openCodeConfigDocument struct {
 	}
 }
 
-func readOpenCodeV2Config(ctx context.Context, path string, connection ...string) ([]openCodeConfigDocument, error) {
+func readOpenCodeV2Config(ctx context.Context, oc *openCodeCommands) ([]openCodeConfigDocument, error) {
 	// Inspect saved sources because the runtime list can be incomplete during startup.
-	output, err := openCodeOutput(ctx, path, append([]string{"debug", "config"}, connection...)...)
+	output, err := oc.output(ctx, "debug", "config")
 	if err != nil {
 		return nil, fmt.Errorf("read OpenCode configuration: %w", err)
 	}
@@ -649,17 +676,20 @@ func openCodeDefaultServicePort(version string) int {
 	return 49374
 }
 
-func listOpenCodePlugins(ctx context.Context, path string, defaultPort int) ([]byte, error) {
-	if openCodePortListening(ctx, defaultPort) && canMoveOpenCodeService(ctx, path) {
-		return listOpenCodePluginsOnFreePort(ctx, path)
+func listOpenCodePlugins(ctx context.Context, oc *openCodeCommands, defaultPort int) ([]byte, error) {
+	if !openCodePortListening(ctx, defaultPort) || !canUseTemporaryOpenCodeService(ctx, oc.path) {
+		output, err := oc.output(ctx, "plugin", "list")
+		var failure *exec.ExitError
+		if !errors.As(err, &failure) || !openCodePortInUse.Match(failure.Stderr) ||
+			!canUseTemporaryOpenCodeService(ctx, oc.path) {
+			return output, err
+		}
 	}
-
-	output, err := openCodeOutput(ctx, path, "plugin", "list")
-	var failure *exec.ExitError
-	if errors.As(err, &failure) && openCodePortInUse.Match(failure.Stderr) && canMoveOpenCodeService(ctx, path) {
-		return listOpenCodePluginsOnFreePort(ctx, path)
+	if err := oc.startTemporary(ctx); err != nil {
+		return nil, err
 	}
-	return output, err
+	fmt.Fprintln(os.Stderr, "OpenCode's default port is busy. Using a temporary server for this launch.")
+	return oc.output(ctx, "plugin", "list")
 }
 
 func openCodePortListening(ctx context.Context, port int) bool {
@@ -675,50 +705,15 @@ func openCodePortListening(ctx context.Context, port int) bool {
 	return true
 }
 
-func canMoveOpenCodeService(ctx context.Context, path string) bool {
+func canUseTemporaryOpenCodeService(ctx context.Context, path string) bool {
 	// Both commands share this budget, including OpenCode's process startup.
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	data, err := openCodeOutput(ctx, path, "service", "get")
-	var config struct {
-		Port     int             `json:"port"`
-		Hostname string          `json:"hostname"`
-		Disabled bool            `json:"disabled"`
-		Remote   json.RawMessage `json:"remote"`
-	}
-	if err != nil || json.Unmarshal(data, &config) != nil || config.Port != 0 || config.Hostname != "" || config.Disabled || len(config.Remote) != 0 {
+	config, err := readOpenCodeServiceConfig(ctx, path)
+	if err != nil || config.Port != 0 || config.Hostname != "" || config.Disabled || len(config.Remote) != 0 {
 		return false
 	}
-	// Changing the port stops the currently registered service.
+	// Keep using any existing managed service rather than starting another one.
 	status, err := openCodeOutput(ctx, path, "service", "status")
 	return err == nil && strings.TrimSpace(string(status)) == "stopped"
-}
-
-func listOpenCodePluginsOnFreePort(ctx context.Context, path string) ([]byte, error) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("choose an OpenCode service port: %w", err)
-	}
-	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	listener.Close()
-	if _, err := openCodeOutput(ctx, path, "service", "set", "port", port); err != nil {
-		return nil, fmt.Errorf("set OpenCode service port %s: %w", port, err)
-	}
-
-	output, err := openCodeOutput(ctx, path, "plugin", "list")
-	if err == nil {
-		fmt.Fprintf(os.Stderr, "OpenCode's default port is busy. Using port %s.\n", port)
-		return output, nil
-	}
-
-	// Restore the default if our retry failed and the port still matches our change.
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	configured, readErr := openCodeOutput(cleanup, path, "service", "get", "port")
-	if readErr == nil && strings.TrimSpace(string(configured)) == port {
-		if _, resetErr := openCodeOutput(cleanup, path, "service", "unset", "port"); resetErr != nil {
-			err = errors.Join(err, fmt.Errorf("restore OpenCode default service port: %w", resetErr))
-		}
-	}
-	return nil, err
 }

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -29,6 +28,15 @@ func TestLaunchCmdOpenCode(t *testing.T) {
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	executable := `#!/bin/sh
 printf '%s\n' "$*" >> "$OLLAMA_OPENCODE_TEST_CALLS"
+if [ "$1" = "serve" ]; then
+  printf '%s\n' '{"url":"http://127.0.0.1:51020"}'
+  read unused
+  exit 0
+fi
+if [ "$1" = "--server" ]; then
+  temporary=1
+  shift 2
+fi
 if [ "$1" = "--version" ]; then
   printf '%s\n' "$OLLAMA_OPENCODE_TEST_VERSION"
   exit 0
@@ -48,7 +56,7 @@ if [ "$1" = "plugin" ]; then
   exit 0
 fi
 if [ "$1" = "models" ]; then
-  if [ -f "$OLLAMA_OPENCODE_TEST_OUTPUT.pulled" ]; then
+  if [ -f "$OLLAMA_OPENCODE_TEST_OUTPUT.pulled" ] && { [ -n "$temporary" ] || [ -z "$OLLAMA_OPENCODE_TEST_STALE" ]; }; then
     printf '%s\n' 'ollama/example-model:cloud'
   fi
   exit 0
@@ -85,6 +93,7 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 		heartbeatErr                              error
 		setupOnly, headless                       bool
 		unpulled, mismatchedHost                  bool
+		staleCatalog                              bool
 		skipSetup                                 bool
 		pluginState                               string
 	}{
@@ -95,6 +104,7 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 		{name: "resume", args: []string{"--", "--continue"}, wantArgs: "--continue"},
 		{name: "headless with model", args: []string{"--yes", "--model", "example-model", "--", "run", "hello"}, wantArgs: "run\n--model\nollama/example-model:latest\nhello", headless: true},
 		{name: "headless with unpulled cloud model", args: []string{"--model", "example-model:cloud", "--", "run", "hello"}, wantArgs: "run\n--model\nollama/example-model:cloud\nhello", headless: true, unpulled: true},
+		{name: "headless cloud run with stale model catalog", args: []string{"--model", "example-model:cloud", "--", "run", "hello"}, wantArgs: "run\n--model\nollama/example-model:cloud\nhello", headless: true, unpulled: true, staleCatalog: true},
 		{name: "cloud run help skips setup", args: []string{"--model", "example-model:cloud", "--", "run", "--help"}, wantArgs: "run\n--help", headless: true, mismatchedHost: true, skipSetup: true},
 		{name: "worktree cannot bypass Ollama host check", args: []string{"--", "run", "--worktree=smoke", "hello"}, mismatchedHost: true, skipSetup: true, wantErr: "cannot verify OLLAMA_HOST for OpenCode run --worktree"},
 		{name: "worktree after global flags", args: []string{"--", "--standalone", "run", "--worktree", "hello"}, mismatchedHost: true, skipSetup: true, wantErr: "cannot verify OLLAMA_HOST for OpenCode run --worktree"},
@@ -118,6 +128,9 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 			calls := filepath.Join(dir, "calls")
 			t.Setenv("OLLAMA_OPENCODE_TEST_OUTPUT", output)
 			t.Setenv("OLLAMA_OPENCODE_TEST_CALLS", calls)
+			if tc.staleCatalog {
+				t.Setenv("OLLAMA_OPENCODE_TEST_STALE", "1")
+			}
 			if tc.mismatchedHost {
 				t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11435")
 			}
@@ -207,7 +220,11 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 				if _, err := os.Stat(output + ".pulled"); err != nil {
 					t.Fatalf("missing cloud pull: %v", err)
 				}
-				if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), "models\nrun --model ollama/example-model:cloud hello\n") {
+				want := "models\nrun --model ollama/example-model:cloud hello\n"
+				if tc.staleCatalog {
+					want = "models\nservice get\nserve --stdio --hostname 127.0.0.1 --port 0\n--server http://127.0.0.1:51020 debug config\n--server http://127.0.0.1:51020 models\n--server http://127.0.0.1:51020 run --model ollama/example-model:cloud hello\n"
+				}
+				if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), want) {
 					t.Fatalf("launcher did not check model readiness before run: %q, %v", data, err)
 				}
 			}
@@ -315,7 +332,7 @@ esac
 			}
 			t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", configured)
 
-			if err := ensureOpenCodePlugin(context.Background(), bin, 0, false, nil); (err != nil) != tc.wantErr {
+			if err := ensureOpenCodePlugin(context.Background(), &openCodeCommands{path: bin}, 0, false); (err != nil) != tc.wantErr {
 				t.Fatalf("ensure plugin returned %v", err)
 			}
 			argument, err := os.ReadFile(output)
@@ -360,17 +377,34 @@ func TestEnsureOpenCodePluginPortConflict(t *testing.T) {
 
 	bin := filepath.Join(t.TempDir(), "opencode")
 	program := `#!/bin/sh
+if [ "$1" = "serve" ]; then
+  if [ -n "$TEST_OPENCODE_EXPECT_SETTINGS" ]; then
+    [ "$TEST_OPENCODE_SAVED_SETTING" = "from service" ] || exit 3
+    [ "$XDG_STATE_HOME" = "/launcher-state" ] || exit 4
+    [ -n "$OPENCODE_PASSWORD" ] && [ "$OPENCODE_PASSWORD" != "saved-password" ] || exit 5
+    [ "$*" = 'serve --stdio --hostname 127.0.0.1 --port 0 --cors http://127.0.0.1:51021' ] || exit 6
+  fi
+  printf '%s\n' '{"url":"http://127.0.0.1:51020"}'
+  read unused
+  exit 0
+fi
+if [ "$1" = "--server" ]; then
+  printf '%s\n' "$2" >> "$TEST_OPENCODE_TEMPORARY"
+  : "${OPENCODE_PASSWORD:?temporary server must be authenticated}"
+  temporary=1
+  shift 2
+fi
 case "$1 $2" in
   'plugin list')
-    if [ -s "$TEST_OPENCODE_PORT" ]; then
+    if [ -n "$temporary" ]; then
       if [ -z "$TEST_OPENCODE_RETRY_ERROR" ]; then
         echo 'No plugins found'
         exit 0
       fi
       echo "$TEST_OPENCODE_RETRY_ERROR" >&2
-	    elif [ -z "$TEST_OPENCODE_LIST_ERROR" ]; then
-	      echo 'ollama.integration  0.1.1  test-installed-plugin'
-	      exit 0
+    elif [ -z "$TEST_OPENCODE_LIST_ERROR" ]; then
+      echo 'ollama.integration  0.1.1  test-installed-plugin'
+      exit 0
     else
       echo "$TEST_OPENCODE_LIST_ERROR" >&2
     fi
@@ -378,18 +412,9 @@ case "$1 $2" in
     ;;
   'plugin add') printf '%s' "$3" > "$TEST_OPENCODE_INSTALL" ;;
   'debug config') echo '[]' ;;
-  'service get')
-	    if [ "$3" = port ]; then
-	      if [ -s "$TEST_OPENCODE_PORT" ]; then /bin/cat "$TEST_OPENCODE_PORT"; fi
-	    elif [ -s "$TEST_OPENCODE_PORT" ]; then
-	      printf '{"port":%s}\n' "$(/bin/cat "$TEST_OPENCODE_PORT")"
-	    else
-	      echo '{}'
-	    fi
-    ;;
-	  'service status') echo "${TEST_OPENCODE_SERVICE_STATUS:-stopped}" ;;
-  'service set') printf '%s' "$4" > "$TEST_OPENCODE_PORT" ;;
-  'service unset') /bin/rm -f "$TEST_OPENCODE_PORT" ;;
+  'service get') printf '%s\n' "$TEST_OPENCODE_SERVICE_CONFIG" ;;
+  'service status') echo "${TEST_OPENCODE_SERVICE_STATUS:-stopped}" ;;
+  'service set'|'service unset') echo 'service port was changed' >> "$TEST_OPENCODE_PORT"; exit 2 ;;
   *) exit 2 ;;
 esac
 `
@@ -399,76 +424,69 @@ esac
 
 	conflict := "Error: Managed service port 49374 on 127.0.0.1 is already in use by PID 2123 (Code Helper)"
 	for _, tc := range []struct {
-		name, configuredPort, listError, retryError, wantError, serviceStatus string
-		probeDefault, wantReuse                                               bool
+		name, config, listError, retryError, wantError, serviceStatus string
+		probeDefault, wantTemporary, savedSettings                    bool
 	}{
-		{name: "reported port conflict", listError: conflict},
-		{name: "skips an occupied default port", probeDefault: true, listError: "default port was attempted"},
-		{name: "reuses registered service", probeDefault: true, serviceStatus: "http://127.0.0.1:49374", wantReuse: true},
-		{name: "configured port in use", probeDefault: true, configuredPort: "49374", retryError: conflict, wantError: conflict},
+		{name: "reported port conflict", listError: conflict, wantTemporary: true},
+		{name: "skips an occupied default port", probeDefault: true, listError: "default port was attempted", wantTemporary: true},
+		{
+			name: "reuses saved environment and CORS", probeDefault: true, wantTemporary: true, savedSettings: true,
+			config: `{"env":{"TEST_OPENCODE_SAVED_SETTING":"from service","XDG_STATE_HOME":"/saved-state","OPENCODE_PASSWORD":"saved-password"},"cors":["http://127.0.0.1:51021"]}`,
+		},
+		{name: "reuses registered service", probeDefault: true, serviceStatus: "http://127.0.0.1:49374"},
+		{name: "configured port in use", probeDefault: true, config: `{"port":49374}`, listError: conflict, wantError: conflict},
 		{name: "unrelated error", listError: "Error: plugin registry is unavailable", wantError: "plugin registry is unavailable"},
-		{name: "retry failed", listError: conflict, retryError: "Error: service failed to start", wantError: "service failed to start"},
+		{name: "retry failed", listError: conflict, retryError: "Error: service failed to start", wantError: "service failed to start", wantTemporary: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			temporaryFile := filepath.Join(dir, "temporary")
 			portFile := filepath.Join(dir, "port")
 			installFile := filepath.Join(dir, "install")
+			t.Setenv("TEST_OPENCODE_TEMPORARY", temporaryFile)
 			t.Setenv("TEST_OPENCODE_PORT", portFile)
 			t.Setenv("TEST_OPENCODE_INSTALL", installFile)
 			t.Setenv("TEST_OPENCODE_LIST_ERROR", tc.listError)
 			t.Setenv("TEST_OPENCODE_RETRY_ERROR", tc.retryError)
 			t.Setenv("TEST_OPENCODE_SERVICE_STATUS", tc.serviceStatus)
-			if tc.configuredPort != "" {
-				if err := os.WriteFile(portFile, []byte(tc.configuredPort), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			t.Setenv("XDG_STATE_HOME", "/launcher-state")
+			t.Setenv("TEST_OPENCODE_SAVED_SETTING", "from launcher")
+			if tc.savedSettings {
+				t.Setenv("TEST_OPENCODE_EXPECT_SETTINGS", "1")
 			}
+			config := tc.config
+			if config == "" {
+				config = "{}"
+			}
+			t.Setenv("TEST_OPENCODE_SERVICE_CONFIG", config)
 
 			defaultPort := 0
 			if tc.probeDefault {
 				defaultPort = occupiedPort
 			}
-			err := ensureOpenCodePlugin(context.Background(), bin, defaultPort, false, nil)
+			oc := &openCodeCommands{path: bin}
+			t.Cleanup(oc.closeTemporary)
+			err := ensureOpenCodePlugin(context.Background(), oc, defaultPort, false)
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("ensure plugin returned %v, want %q", err, tc.wantError)
 				}
-				if _, err := os.Stat(installFile); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("plugin add ran after list failed: %v", err)
-				}
-				port, err := os.ReadFile(portFile)
-				if tc.configuredPort == "" {
-					if !errors.Is(err, os.ErrNotExist) {
-						t.Fatalf("port remains configured after error: %q, %v", port, err)
-					}
-				} else if err != nil || string(port) != tc.configuredPort {
-					t.Fatalf("configured port = %q, %v, want %q", port, err, tc.configuredPort)
-				}
-				return
-			}
-			if err != nil {
+			} else if err != nil {
 				t.Fatal(err)
 			}
-			if tc.wantReuse {
-				if _, err := os.Stat(portFile); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("service port changed while reusing the running service: %v", err)
-				}
-				if _, err := os.Stat(installFile); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("plugin was reinstalled while reusing the running service: %v", err)
-				}
-				return
+			if _, err := os.Stat(portFile); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("OpenCode service port was changed: %v", err)
 			}
-			data, err := os.ReadFile(portFile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			port, err := strconv.Atoi(string(data))
-			if err != nil || port <= 0 || port > 65535 {
-				t.Fatalf("invalid alternate port: %q", data)
+			if _, err := os.Stat(temporaryFile); (err == nil) != tc.wantTemporary {
+				t.Fatalf("temporary server connection written = %v, want %v", err == nil, tc.wantTemporary)
 			}
 			installed, err := os.ReadFile(installFile)
-			if err != nil || string(installed) != openCodePluginSource {
-				t.Fatalf("installed source = %q, %v, want %q", installed, err, openCodePluginSource)
+			if tc.wantTemporary && tc.wantError == "" {
+				if err != nil || string(installed) != openCodePluginSource {
+					t.Fatalf("installed source = %q, %v, want %q", installed, err, openCodePluginSource)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected plugin install: %q, %v", installed, err)
 			}
 		})
 	}
