@@ -107,6 +107,170 @@
     {
       "source": "/integrations/poolside",
       "destination": "/integrations/pool"
+    },
+    {
+      "source": "/installation/windows",
+      "destination": "/windows"
+    },
+    {
+      "source": "/install/macos",
+      "destination": "/macos"
+    },
+    {
+      "source": "/installation/macos",
+      "destination": "/macos"
+    },
+    {
+      "source": "/mac",
+      "destination": "/macos"
+    },
+    {
+      "source": "/installation/linux",
+      "destination": "/linux"
+    },
+    {
+      "source": "/import/gguf",
+      "destination": "/import"
+    },
+    {
+      "source": "/import/hugging-face",
+      "destination": "/import"
+    },
+    {
+      "source": "/import/model-from-gguf",
+      "destination": "/import"
+    },
+    {
+      "source": "/import/modelfile",
+      "destination": "/import"
+    },
+    {
+      "source": "/import/model-import",
+      "destination": "/import"
+    },
+    {
+      "source": "/import/model-formats",
+      "destination": "/import"
+    },
+    {
+      "source": "/import/huggingface",
+      "destination": "/import"
+    },
+    {
+      "source": "/api/modelfile",
+      "destination": "/modelfile"
+    },
+    {
+      "source": "/modelfile/parameter",
+      "destination": "/modelfile"
+    },
+    {
+      "source": "/web-search",
+      "destination": "/capabilities/web-search"
+    },
+    {
+      "source": "/api/web-search",
+      "destination": "/capabilities/web-search"
+    },
+    {
+      "source": "/api/structured-outputs",
+      "destination": "/capabilities/structured-outputs"
+    },
+    {
+      "source": "/api/tool-calling",
+      "destination": "/capabilities/tool-calling"
+    },
+    {
+      "source": "/api/tools",
+      "destination": "/capabilities/tool-calling"
+    },
+    {
+      "source": "/capabilities/tools",
+      "destination": "/capabilities/tool-calling"
+    },
+    {
+      "source": "/capabilities/tool-support",
+      "destination": "/capabilities/tool-calling"
+    },
+    {
+      "source": "/guides/tool-calling",
+      "destination": "/capabilities/tool-calling"
+    },
+    {
+      "source": "/tool-calling",
+      "destination": "/capabilities/tool-calling"
+    },
+    {
+      "source": "/guides/thinking",
+      "destination": "/capabilities/thinking"
+    },
+    {
+      "source": "/api/thinking",
+      "destination": "/capabilities/thinking"
+    },
+    {
+      "source": "/api/context-length",
+      "destination": "/context-length"
+    },
+    {
+      "source": "/reference/cli",
+      "destination": "/cli"
+    },
+    {
+      "source": "/interface/cli",
+      "destination": "/cli"
+    },
+    {
+      "source": "/troubleshoot",
+      "destination": "/troubleshooting"
+    },
+    {
+      "source": "/faqs",
+      "destination": "/faq"
+    },
+    {
+      "source": "/api/anthropic",
+      "destination": "/api/anthropic-compatibility"
+    },
+    {
+      "source": "/interface/openai-compatibility",
+      "destination": "/api/openai-compatibility"
+    },
+    {
+      "source": "/gpu/amd",
+      "destination": "/gpu"
+    },
+    {
+      "source": "/installation/mac",
+      "destination": "/macos"
+    },
+    {
+      "source": "/install/linux",
+      "destination": "/linux"
+    },
+    {
+      "source": "/interface/modelfile",
+      "destination": "/modelfile"
+    },
+    {
+      "source": "/interface/faq",
+      "destination": "/faq"
+    },
+    {
+      "source": "/api/openai-compatible",
+      "destination": "/api/openai-compatibility"
+    },
+    {
+      "source": "/structured-outputs",
+      "destination": "/capabilities/structured-outputs"
+    },
+    {
+      "source": "/vision",
+      "destination": "/capabilities/vision"
+    },
+    {
+      "source": "/embeddings",
+      "destination": "/capabilities/embeddings"
     }
   ],
   "navigation": {
