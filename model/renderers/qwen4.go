@@ -42,8 +42,9 @@ func (r *qwen4Renderer) LeadingBOS() string {
 
 func (r *qwen4Renderer) Thinking() *model.Thinking {
 	return &model.Thinking{
-		Values:  []any{false, "low", "high", "xhigh"},
-		Default: qwen4DefaultEffort,
+		Values:   []any{false, "off", "low", "high", "xhigh"},
+		Default:  qwen4DefaultEffort,
+		Disabled: []string{"off"},
 	}
 }
 
