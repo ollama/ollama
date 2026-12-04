@@ -2,18 +2,21 @@ package inkling2
 
 import (
 	"math"
+	"strings"
 
 	"github.com/ollama/ollama/mlx"
 )
 
 // projectConv is ShortMatmul(x, weight) followed by ShortConvolution
 // with fixed taps over the product (ShortConvolutionAdd when residual is
-// given), in one launch, with each step" + chr(39) + "s arithmetic and roundings unchanged.
+// given), in one launch, with each step's arithmetic and roundings unchanged.
 // It covers one request of up to eight tokens: x is BF16 [tokens, K], weight
-// BF16 [N, K], state BF16 [1, taps-1, N], conv [taps, N] and residual
-// [1, tokens, N] or nil. It returns the convolution result in dtype, the
-// BF16 product (the convolution" + chr(39) + "s input) [1, tokens, N] and the next state,
-// or nils where it cannot run.
+// BF16 [N, K] or, with scales and biases, the 8-bit affine copy uint32
+// [N, K/4] with BF16 scales and biases [N, K/64]; state is BF16
+// [1, taps-1, N], conv [taps, N] and residual [1, tokens, N] or nil. It
+// returns the convolution result in dtype, the BF16 product (the
+// convolution's input) [1, tokens, N] and the next state, or nils where
+// it cannot run.
 func projectConv(x, weight, scales, biases, state, conv, residual *mlx.Array, scale float32, dtype mlx.DType) (out, product, next *mlx.Array) {
 	if !mlx.MetalIsAvailable() || x == nil || weight == nil || state == nil || conv == nil ||
 		x.NumDims() != 2 || weight.NumDims() != 2 || state.NumDims() != 3 || conv.NumDims() != 2 ||
@@ -22,7 +25,14 @@ func projectConv(x, weight, scales, biases, state, conv, residual *mlx.Array, sc
 	}
 	tokens, width, columns := x.Dim(0), x.Dim(1), weight.Dim(0)
 	taps := conv.Dim(0)
-	if scales != nil || biases != nil || weight.DType() != mlx.DTypeBFloat16 || width%8 != 0 || weight.Dim(1) != width || uint64(weight.Size()) > math.MaxUint32 {
+	kernel := projectConvKernel
+	if scales != nil || biases != nil {
+		if scales == nil || biases == nil || weight.DType() != mlx.DTypeUint32 || scales.DType() != mlx.DTypeBFloat16 ||
+			biases.DType() != mlx.DTypeBFloat16 || width%256 != 0 || weight.Dim(1)*4 != width || scales.Dim(1)*64 != width {
+			return nil, nil, nil
+		}
+		kernel = projectConvQ8Kernel
+	} else if weight.DType() != mlx.DTypeBFloat16 || width%8 != 0 || weight.Dim(1) != width || uint64(weight.Size()) > math.MaxUint32 {
 		return nil, nil, nil
 	}
 	if tokens < 1 || tokens > shortMatmulRows || columns >= 32768 || columns < 1024 ||
@@ -41,8 +51,11 @@ func projectConv(x, weight, scales, biases, state, conv, residual *mlx.Array, sc
 		residual, dtype = state, mlx.DTypeBFloat16
 	}
 	inputs := []*mlx.Array{x, weight, state, conv, residual}
+	if scales != nil {
+		inputs = []*mlx.Array{x, weight, scales, biases, state, conv, residual}
+	}
 	const simdgroups = 8
-	result, ok := projectConvKernel.ApplyMetal(mlx.KernelLaunch{
+	result, ok := kernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: inputs,
 		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}},
 		Ints: []mlx.KernelIntArg{
@@ -124,3 +137,12 @@ if (lane < Rows + Tail) {
 }
 `
 )
+
+// projectConvQ8Kernel is projectConv reading an 8-bit affine weight.
+var projectConvQ8Kernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_project_conv_q8",
+	Inputs:  []string{"x", "weight", "scales", "biases", "state", "conv", "residual"},
+	Outputs: []string{"out", "product", "next"},
+	Metal: mlx.KernelSource{Header: load8Header + q8Header, Source: strings.Replace(projectConvSource, projectConvWeightLoad,
+		"load8q(weight + size_t(c) * (Width / 4) + k / 4, float(scales[size_t(c) * (Width / 64) + k / 64]), float(biases[size_t(c) * (Width / 64) + k / 64]), wv);", 1)},
+})

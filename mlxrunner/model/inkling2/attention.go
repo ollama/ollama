@@ -15,8 +15,12 @@ type selfAttention struct {
 	// gate, sink), then the key rows and the value rows, each followed by
 	// its dynamic convolution rows. The three groups are views of it.
 	Projection, QueryRows, KeyRows, ValueRows *nn.Linear
-	Output                                    *nn.Linear
-	PositionProjection                        *mlx.Array
+	// Q8 copies of the projections (group 64), quantized at load; the BF16
+	// weights are dropped (see attention_q8.go).
+	ProjectionQ8, QueryRowsQ8, KeyRowsQ8, ValueRowsQ8 *q8Linear
+	OutputQ8                                          *q8Linear
+	Output                                            *nn.Linear
+	PositionProjection                                *mlx.Array
 	// PositionProjectionFP32 is the prologue's FP32 copy of PositionProjection,
 	// made at load on GPUs that convert BF16 in software (generation < 14).
 	// PositionProjectionTransposed is the inline-bias core's contiguous BF16
@@ -122,7 +126,7 @@ func (a selfAttention) output(gated *mlx.Array, deferOutput bool) *mlx.Array {
 	if deferOutput {
 		return gated
 	}
-	return projectTarget(a.Output, gated)
+	return projectTargetQ8(a.Output, a.OutputQ8, gated)
 }
 
 // inlineBias hands the visit's relative profile from attend to the attention
@@ -253,17 +257,12 @@ func gatedShortAttention(b *batch.Batch, q, table, sink, gate *mlx.Array, histor
 // groups take one product over the whole stack, and q then holds every column.
 func (a selfAttention) project(qInput, kInput, vInput *mlx.Array) (q, k, v *mlx.Array) {
 	if qInput == kInput && kInput == vInput {
-		all := projectTarget(a.Projection, qInput)
+		all := projectTargetQ8(a.Projection, a.ProjectionQ8, qInput)
 		qRows, kRows := a.QueryRows.Weight.Dim(0), a.KeyRows.Weight.Dim(0)
 		return all, columns(all, qRows, qRows+kRows), columns(all, qRows+kRows, all.Dim(2))
 	}
-	return projectTarget(a.QueryRows, qInput), projectTarget(a.KeyRows, kInput),
-		projectTarget(a.ValueRows, vInput)
-}
-
-// groupedProjection is groupedShortMatmul on the stacked projection.
-func (a selfAttention) groupedProjection(x *mlx.Array, rows, rowStride, groupStride int, ends [2]int, squares *mlx.Array, epsilon float32) *mlx.Array {
-	return groupedShortMatmul(x, rows, rowStride, groupStride, ends, a.Projection.Weight, nil, nil, squares, epsilon)
+	return projectTargetQ8(a.QueryRows, a.QueryRowsQ8, qInput), projectTargetQ8(a.KeyRows, a.KeyRowsQ8, kInput),
+		projectTargetQ8(a.ValueRows, a.ValueRowsQ8, vInput)
 }
 
 // columns returns x[..., start:end], or nil for an empty range.

@@ -34,16 +34,24 @@ func benchmarkFusedPair(b *testing.B, setup func(rng *rand.Rand) (eager, fused f
 }
 
 // projectConvBench pairs the fused output projection and convolution with
-// the eager MLX product plus the graph convolution, over a BF16 weight.
-func projectConvBench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
+// the eager MLX product plus the graph convolution, over a BF16 or 8-bit
+// weight.
+func projectConvBench(q8weight bool) func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
 	return func(rng *rand.Rand) (func() *mlx.Array, func() *mlx.Array) {
 		const tokens, width, columns, taps = 1, 2048, 2304, 4
 		x := patternArray(mlx.DTypeBFloat16, []int{tokens, width}, 0.1, 0.03, 11, 89)
 		weight := patternArray(mlx.DTypeBFloat16, []int{columns, width}, 0, 0.02, 7, 97)
+		var q8 *q8Linear
+		if q8weight {
+			q8 = newQ8Linear(weight)
+		}
 		state := draftTestValues(rng, 0.2, 1, taps-1, columns)
 		conv := patternArray(mlx.DTypeBFloat16, []int{taps, columns}, 0.1, 0.01, 3, 107)
 		scale := float32(1 / math.Sqrt(float64(taps+1)))
 		product := func() *mlx.Array {
+			if q8weight {
+				return q8.product(x)
+			}
 			return x.Matmul(weight.Transpose(1, 0))
 		}
 		eager := func() *mlx.Array {
@@ -51,6 +59,10 @@ func projectConvBench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
 			return y
 		}
 		fused := func() *mlx.Array {
+			if q8weight {
+				out, _, _ := projectConv(x, q8.Weight, q8.Scales, q8.Biases, state, conv, nil, scale, mlx.DTypeBFloat16)
+				return out
+			}
 			out, _, _ := projectConv(x, weight, nil, nil, state, conv, nil, scale, mlx.DTypeBFloat16)
 			return out
 		}
@@ -94,6 +106,21 @@ func expertSumConvBench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) 
 	}
 }
 
+// shortMatmulQ8Bench pairs the 8-bit short matmul with the BF16 short
+// matmul over the dequantized 8-bit weight's original.
+func shortMatmulQ8Bench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
+	return func(rng *rand.Rand) (func() *mlx.Array, func() *mlx.Array) {
+		const rows, width, columns = 8, 2304, 8664
+		_ = rng
+		x := patternArray(mlx.DTypeBFloat16, []int{rows, width}, 0.1, 0.03, 11, 89)
+		weight := patternArray(mlx.DTypeBFloat16, []int{columns, width}, 0, 0.02, 7, 97)
+		q8 := newQ8Linear(weight)
+		eager := func() *mlx.Array { return shortMatmul(x, weight) }
+		fused := func() *mlx.Array { return shortMatmulQ8(x, q8.Weight, q8.Scales, q8.Biases) }
+		return eager, fused
+	}
+}
+
 // head4Bench pairs the two-stage head with the full BF16 head at the
 // published head shape for one decode row, which every GPU's head plan serves.
 func head4Bench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
@@ -132,7 +159,9 @@ func groupedGEMMBench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
 	}
 }
 
-func BenchmarkProjectConv(b *testing.B)   { benchmarkFusedPair(b, projectConvBench()) }
+func BenchmarkProjectConv(b *testing.B)   { benchmarkFusedPair(b, projectConvBench(false)) }
+func BenchmarkProjectConvQ8(b *testing.B) { benchmarkFusedPair(b, projectConvBench(true)) }
 func BenchmarkExpertSumConv(b *testing.B) { benchmarkFusedPair(b, expertSumConvBench()) }
+func BenchmarkShortMatmulQ8(b *testing.B) { benchmarkFusedPair(b, shortMatmulQ8Bench()) }
 func BenchmarkHead4(b *testing.B)         { benchmarkFusedPair(b, head4Bench()) }
 func BenchmarkGroupedGEMM(b *testing.B)   { benchmarkFusedPair(b, groupedGEMMBench()) }

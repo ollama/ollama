@@ -417,10 +417,11 @@ if (Scaled) {
 })
 
 // groupedShortMatmul multiplies up to three groups of rows by consecutive
-// column ranges of one BF16 weight [N, width]: columns below ends[0] read
-// group 0, those below ends[1] group 1 and the rest group 2. Row m of
-// group g starts at element g*groupStride + m*rowStride of x (FP32 or
-// BF16). Each row reduces in
+// column ranges of one BF16 weight [N, width] (or, with scales and biases,
+// its 8-bit affine copy uint32 [N, width/4] with BF16 scales and biases
+// [N, width/64]): columns below ends[0] read group 0, those below ends[1]
+// group 1 and the rest group 2. Row m of group g starts at element
+// g*groupStride + m*rowStride of x (FP32 or BF16). Each row reduces in
 // shortMatmul's order. With squares [3, rows, partials] from
 // loopControllerGateNorm, the sums are scaled by that row's inverse RMS.
 // The result [rows, N] is BF16. It returns nil when the Metal kernel cannot run.
@@ -433,7 +434,17 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 		return nil
 	}
 	columns, width := weight.Dim(0), weight.Dim(1)
-	if scales != nil || biases != nil || weight.DType() != mlx.DTypeBFloat16 || width%8 != 0 || uint64(weight.Size()) > math.MaxUint32 {
+	kernel := groupedShortMatmulKernel
+	if scales != nil || biases != nil {
+		if scales == nil || biases == nil || weight.DType() != mlx.DTypeUint32 || scales.DType() != mlx.DTypeBFloat16 || biases.DType() != mlx.DTypeBFloat16 {
+			return nil
+		}
+		width *= 4
+		if width%256 != 0 || scales.Dim(1)*64 != width {
+			return nil
+		}
+		kernel = groupedShortMatmulQ8Kernel
+	} else if weight.DType() != mlx.DTypeBFloat16 || width%8 != 0 || uint64(weight.Size()) > math.MaxUint32 {
 		return nil
 	}
 	if rowStride < 0 || groupStride < 0 || rowStride%8 != 0 || groupStride%8 != 0 ||
@@ -458,8 +469,12 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 	}
 	const simdgroups = 8
 	tile := min(rows, controllerRows)
-	out, ok := groupedShortMatmulKernel.ApplyMetal(mlx.KernelLaunch{
-		Inputs: []*mlx.Array{x, squares, weight},
+	inputs := []*mlx.Array{x, squares, weight}
+	if scales != nil {
+		inputs = append(inputs, scales, biases)
+	}
+	out, ok := kernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: inputs,
 		Ints: []mlx.KernelIntArg{
 			{Name: "Rows", Value: tile},
 			{Name: "Total", Value: rows},
@@ -495,7 +510,8 @@ func groupedShortMatmulRuns(rows int, architecture string) bool {
 	return true
 }
 
-// The grouped short matmul's Metal source.
+// The 8-bit variant derives from this source by replacing its weight loads
+// (groupedShortMatmulQ8Kernel).
 const groupedShortMatmulSource = `
 const uint columns = weight_shape[0];
 const uint lane = thread_index_in_simdgroup;

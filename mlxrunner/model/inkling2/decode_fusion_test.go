@@ -91,6 +91,55 @@ func TestProjectConvMatchesSeparate(t *testing.T) {
 	})
 }
 
+// TestProjectConvQ8MatchesSeparate is TestProjectConvMatchesSeparate on
+// the 8-bit output copy: the fused launch must match the plain 8-bit short
+// matmul plus the stock convolution bit for bit.
+func TestProjectConvQ8MatchesSeparate(t *testing.T) {
+	const width, columns, taps = 2048, 2304, 4
+	scale := float32(1 / math.Sqrt(float64(taps+1)))
+	for _, tc := range []struct {
+		tokens   int
+		residual bool
+		dtype    mlx.DType
+	}{
+		{1, false, mlx.DTypeBFloat16},
+		{8, true, mlx.DTypeFloat32},
+	} {
+		t.Run(fmt.Sprintf("%dtokensres%v%v", tc.tokens, tc.residual, tc.dtype), func(t *testing.T) {
+			withMLXThread(t, func(t *mlxtest.T) {
+				requireMetal(t)
+				rng := rand.New(rand.NewPCG(13, 17))
+				mlx.Scoped(func() {
+					x := patternArray(mlx.DTypeBFloat16, []int{tc.tokens, width}, 0.1, 0.03, 11, 89)
+					q8 := newQ8Linear(patternArray(mlx.DTypeBFloat16, []int{columns, width}, 0, 0.02, 7, 97))
+					state := convState(rng, taps, columns)
+					conv := patternArray(mlx.DTypeBFloat16, []int{taps, columns}, 0.1, 0.01, 3, 107)
+					var residual *mlx.Array
+					if tc.residual {
+						residual = patternArray(tc.dtype, []int{1, tc.tokens, columns}, -0.2, 0.05, 13, 109)
+					}
+					out, product, next := projectConv(x, q8.Weight, q8.Scales, q8.Biases, state, conv, residual, scale, tc.dtype)
+					if out == nil {
+						t.Fatal("the fused launch declined")
+					}
+					stockProduct := shortMatmulQ8(x, q8.Weight, q8.Scales, q8.Biases)
+					stock := stockProduct.Reshape(1, tc.tokens, columns)
+					var wantY, wantNext *mlx.Array
+					if residual == nil {
+						wantY, wantNext = shortConvolution(state, stock, conv, nil, 0, scale)
+					} else {
+						wantY, wantNext = shortConvolutionAdd(state, stock, conv, residual, scale, tc.dtype)
+					}
+					if wantY == nil {
+						t.Fatal("the stock convolution declined")
+					}
+					checkExact(t, "project_conv_q8", []*mlx.Array{out, product, next}, []*mlx.Array{wantY, stockProduct, wantNext})
+				})
+			})
+		})
+	}
+}
+
 // TestExpertSumConvMatchesSeparate covers the fused expert tail: the
 // routed expert sum followed by the feed-forward convolution must match
 // expertSum plus the stock convolution bit for bit, at one token and a

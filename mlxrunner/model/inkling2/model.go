@@ -358,7 +358,7 @@ func (l decoderLayer) attentionResidual(state residualStream, messages *mlx.Arra
 	gated := l.attention(state, messages, b, caches, cfg, true)
 	weight := l.Attention.Output.Weight
 	if gated.DType() != mlx.DTypeBFloat16 || gated.NumDims() != 3 || gated.Dim(2) != weight.Dim(1) {
-		return residualStream{}, projectTarget(l.Attention.Output, gated), false
+		return residualStream{}, projectTargetQ8(l.Attention.Output, l.Attention.OutputQ8, gated), false
 	}
 	history := recurrent.Get(b, mlx.DTypeBFloat16)
 	conv := l.AttentionOutput
@@ -368,9 +368,14 @@ func (l decoderLayer) attentionResidual(state residualStream, messages *mlx.Arra
 	if !boundary {
 		residual, dtype = state.partial, mlx.DTypeFloat32
 	}
-	out, product, next := projectConv(gated.Reshape(tokens, gated.Dim(2)), weight, nil, nil, history.ConvState(), conv.Weight, residual, scale, dtype)
+	var out, product, next *mlx.Array
+	if q8 := l.Attention.OutputQ8; q8 != nil {
+		out, product, next = projectConv(gated.Reshape(tokens, gated.Dim(2)), q8.Weight, q8.Scales, q8.Biases, history.ConvState(), conv.Weight, residual, scale, dtype)
+	} else {
+		out, product, next = projectConv(gated.Reshape(tokens, gated.Dim(2)), weight, nil, nil, history.ConvState(), conv.Weight, residual, scale, dtype)
+	}
 	if out == nil {
-		return residualStream{}, projectTarget(l.Attention.Output, gated), false
+		return residualStream{}, projectTargetQ8(l.Attention.Output, l.Attention.OutputQ8, gated), false
 	}
 	putConvStates(recurrent, b, history, product, next)
 	if boundary {
