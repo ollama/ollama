@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
@@ -645,6 +646,12 @@ func (s *Server) getError(err error) responses.ErrorEvent {
 			EventName: "error",
 			Error:     "Unable to download model. Please check your internet connection to download the model for offline use.",
 			Code:      "offline_download_error",
+		}
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		// The model stream closed before it reported that it was done.
+		return responses.ErrorEvent{
+			EventName: "error",
+			Error:     "The response was interrupted. Please try again.",
 		}
 	case errors.Is(err, ErrNetworkOffline) || strings.Contains(errStr, "operation timed out"):
 		return responses.ErrorEvent{
