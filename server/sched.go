@@ -1804,6 +1804,7 @@ type loadedModel struct {
 	size          int64
 	sizeVRAM      int64
 	contextLength int
+	numParallel   int
 	expiresAt     time.Time
 }
 
@@ -1837,6 +1838,7 @@ func (s *Scheduler) loadedModels() []loadedModel {
 		}
 		if r.llama != nil {
 			lm.contextLength = r.llama.ContextLength()
+			lm.numParallel = r.llama.NumParallel()
 			total, vram := r.llama.MemorySize()
 			lm.size = int64(total)
 			lm.sizeVRAM = int64(vram)

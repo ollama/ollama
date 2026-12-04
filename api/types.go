@@ -1078,6 +1078,7 @@ type ProcessModelResponse struct {
 	ExpiresAt     time.Time    `json:"expires_at"`
 	SizeVRAM      int64        `json:"size_vram"`
 	ContextLength int          `json:"context_length"`
+	NumParallel   int          `json:"num_parallel"`
 	Runner        string       `json:"runner,omitempty"`
 }
 

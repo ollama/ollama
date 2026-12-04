@@ -2893,6 +2893,7 @@ func (s *Server) PsHandler(c *gin.Context) {
 			Details:       modelDetails,
 			ExpiresAt:     v.expiresAt,
 			ContextLength: contextLength,
+			NumParallel:   v.numParallel,
 			Runner:        runner,
 		}
 

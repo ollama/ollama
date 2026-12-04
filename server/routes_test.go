@@ -569,52 +569,74 @@ func BenchmarkModelLookup(b *testing.B) {
 
 func TestPsHandlerUsesRunningManifestAndRunner(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name     string
+		runner   string
+		env      string
+		parallel int
+	}{
+		{"mlx automatic", manifest.RunnerMLX, "", 8},
+		{"mlx explicit", manifest.RunnerMLX, "3", 3},
+		{"mlx serial", manifest.RunnerMLX, "1", 1},
+		{"llama.cpp explicit", manifest.RunnerLlamaCPP, "4", 4},
+		{"llama.cpp serial", manifest.RunnerLlamaCPP, "", 1},
+		{"llama.cpp embedding", manifest.RunnerLlamaCPP, "4", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_NUM_PARALLEL", tc.env)
 
-	childDigest := strings.Repeat("a", 64)
-	s := Server{
-		sched: &Scheduler{
-			loaded: map[string]*runnerRef{
-				"test": withModel(&runnerRef{
-					runner:          manifest.RunnerMLX,
-					totalSize:       1024,
-					vramSize:        1024,
-					expiresAt:       time.Now().Add(time.Hour),
-					sessionDuration: time.Hour,
-				}, &Model{
-					ShortName:      "test-model:latest",
-					Digest:         strings.Repeat("b", 64),
-					ManifestDigest: childDigest,
-					Runner:         manifest.RunnerMLX,
-					Config: model.ConfigV2{
-						ModelFormat: manifest.FormatSafetensors,
+			childDigest := strings.Repeat("a", 64)
+			s := Server{
+				sched: &Scheduler{
+					loaded: map[string]*runnerRef{
+						"test": withModel(&runnerRef{
+							runner:          tc.runner,
+							llama:           &mockLlm{numParallel: tc.parallel},
+							numParallel:     1, // May differ from the MLX runner's automatic choice.
+							totalSize:       1024,
+							vramSize:        1024,
+							expiresAt:       time.Now().Add(time.Hour),
+							sessionDuration: time.Hour,
+						}, &Model{
+							ShortName:      "test-model:latest",
+							Digest:         strings.Repeat("b", 64),
+							ManifestDigest: childDigest,
+							Runner:         manifest.RunnerMLX,
+							Config: model.ConfigV2{
+								ModelFormat: manifest.FormatSafetensors,
+							},
+						}),
 					},
-				}),
-			},
-		},
-	}
+				},
+			}
 
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/ps", nil)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/ps", nil)
 
-	s.PsHandler(c)
+			s.PsHandler(c)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
-	}
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+			}
 
-	var resp api.ProcessResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	if len(resp.Models) != 1 {
-		t.Fatalf("model count = %d, want 1", len(resp.Models))
-	}
-	if resp.Models[0].Digest != childDigest {
-		t.Fatalf("digest = %q, want child digest %q", resp.Models[0].Digest, childDigest)
-	}
-	if resp.Models[0].Runner != manifest.RunnerMLX {
-		t.Fatalf("runner = %q, want %q", resp.Models[0].Runner, manifest.RunnerMLX)
+			var resp api.ProcessResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.Models) != 1 {
+				t.Fatalf("model count = %d, want 1", len(resp.Models))
+			}
+			if resp.Models[0].Digest != childDigest {
+				t.Fatalf("digest = %q, want child digest %q", resp.Models[0].Digest, childDigest)
+			}
+			if resp.Models[0].Runner != tc.runner {
+				t.Fatalf("runner = %q, want %q", resp.Models[0].Runner, tc.runner)
+			}
+			if got := resp.Models[0].NumParallel; got != tc.parallel {
+				t.Fatalf("num_parallel = %d, want %d", got, tc.parallel)
+			}
+		})
 	}
 }
 

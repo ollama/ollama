@@ -111,6 +111,8 @@ func (mockRunner) Ping(_ context.Context) error { return nil }
 
 func (m mockRunner) ContextLength() int { return m.contextLength }
 
+func (m mockRunner) NumParallel() int { return 1 }
+
 func TestLlamaServerConfigForModelSplitPaths(t *testing.T) {
 	m := &Model{
 		Digest:          strings.Repeat("a", 64),

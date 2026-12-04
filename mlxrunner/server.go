@@ -102,6 +102,7 @@ func Execute(args []string) error {
 			Status:        0,
 			Progress:      100,
 			ContextLength: runner.contextLength,
+			NumParallel:   runner.parallel,
 			Memory:        memoryCache.Memory(),
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
