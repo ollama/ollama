@@ -330,6 +330,7 @@ console.log(response.message.content);
 - [Langfuse](https://langfuse.com/docs/integrations/ollama) - Open source LLM observability
 - [HoneyHive](https://docs.honeyhive.ai/integrations/ollama) - AI observability and evaluation for agents
 - [MLflow Tracing](https://mlflow.org/docs/latest/llms/tracing/index.html#automatic-tracing) - Open source LLM observability
+- [mtop](https://github.com/eladser/mtop) - Terminal monitor for loaded models, VRAM and CPU offload, live tok/s, and how much context fits on the GPU
 
 ### Database & Embeddings
 
