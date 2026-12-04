@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ollama/ollama/llm"
@@ -325,16 +326,17 @@ func newGenerationOutput(r *Runner, request request, session *cacheSession, prom
 	return &generationOutput{
 		r: r, session: session, limit: request.Options.NumPredict, started: time.Now(),
 		document: request.JSONDocument,
-		detok:    detokenizer{tokenizer: r.Tokenizer, wantLogprobs: request.SamplerOpts.Logprobs, wantTopLogprobs: request.SamplerOpts.TopLogprobs},
+		detok:    detokenizer{tokenizer: r.Tokenizer, stops: request.Options.Stop, wantLogprobs: request.SamplerOpts.Logprobs, wantTopLogprobs: request.SamplerOpts.TopLogprobs},
 		final:    CompletionResponse{Done: true, DoneReason: 1, PromptEvalCount: len(request.Tokens), PromptEvalCachedCount: &cached, PromptEvalDuration: promptEval},
 	}
 }
 
 func (o *generationOutput) consume(results []sampler.Result) ([]CompletionResponse, bool) {
-	done, stream := false, len(results)
-	// Record all produced tokens before emission, including speculative overshoot.
-	for i, res := range results {
+	var responses []CompletionResponse
+	done := false
+	for _, res := range results {
 		id := res.Token.Int()
+		// Record all produced tokens, including speculative overshoot.
 		o.session.outputs = append(o.session.outputs, id)
 		if done {
 			continue
@@ -342,22 +344,26 @@ func (o *generationOutput) consume(results []sampler.Result) ([]CompletionRespon
 		if o.r.Tokenizer.IsEOS(id) {
 			o.final.DoneReason = 0
 			done = true
-			stream = i
 			continue
 		}
 		o.generated++
-		if o.generated >= o.limit {
+		done = o.generated >= o.limit
+		if o.document {
+			// The document is built from the token ids when generation ends.
+			continue
+		}
+		response, stopped := o.detok.detokenize(res)
+		if response.Content != "" {
+			responses = append(responses, response)
+		}
+		if stopped {
+			o.final.DoneReason = 0
 			done = true
-			stream = i + 1
 		}
 	}
-	if o.document {
-		return nil, done
-	}
-	var responses []CompletionResponse
-	for _, res := range results[:stream] {
-		if response, ok := o.detok.detokenize(res); ok {
-			responses = append(responses, response)
+	if done {
+		if out := o.detok.flush(); out.Content != "" {
+			responses = append(responses, out)
 		}
 	}
 	return responses, done
@@ -496,11 +502,16 @@ func (t *pipelinedDecoder) close() {
 // detokenizer serializes sampled tokens into response chunks, holding bytes
 // whose UTF-8 sequence hasn't completed yet and the logprobs that belong
 // with those bytes so Content and Logprobs stay aligned when a chunk does
-// flush.
+// flush. Text that could begin a stop string is held the same way.
 type detokenizer struct {
-	tokenizer       *tokenizer.Tokenizer
-	buf             bytes.Buffer
-	logprobs        []llm.Logprob
+	tokenizer *tokenizer.Tokenizer
+	stops     []string
+	buf       bytes.Buffer
+	logprobs  []llm.Logprob
+	// starts holds the output byte offset where each held logprob's token
+	// begins; sent counts the output bytes emitted so far.
+	starts          []int
+	sent            int
 	wantLogprobs    bool
 	wantTopLogprobs int
 }
@@ -517,20 +528,74 @@ func clampLogprobs(logprobs []llm.Logprob) {
 	}
 }
 
+// detokenize reports whether a stop string completed; the stop and anything
+// after it are dropped.
 func (d *detokenizer) detokenize(res sampler.Result) (CompletionResponse, bool) {
 	output := res.Token.Int()
-	d.buf.WriteString(d.tokenizer.Decode([]int32{output}))
 	logprobs := buildLogprob(res, d.wantLogprobs, d.wantTopLogprobs, d.tokenizer.Decode)
 	clampLogprobs(logprobs)
-	d.logprobs = append(d.logprobs, logprobs...)
-
-	content := flushValidUTF8Prefix(&d.buf)
-	if content == "" {
-		return CompletionResponse{}, false
+	for range logprobs {
+		d.starts = append(d.starts, d.sent+d.buf.Len())
 	}
-	resp := CompletionResponse{Content: content, Logprobs: d.logprobs}
-	d.logprobs = nil
-	return resp, true
+	d.logprobs = append(d.logprobs, logprobs...)
+	d.buf.WriteString(d.tokenizer.Decode([]int32{output}))
+
+	data := d.buf.Bytes()
+	text := string(data[:validUTF8PrefixLen(data)])
+	if i := indexStop(text, d.stops); i >= 0 {
+		resp := d.emit(text[:i])
+		d.buf.Reset()
+		d.logprobs, d.starts = nil, nil
+		return resp, true
+	}
+	text = text[:len(text)-partialStopLen(text, d.stops)]
+	d.buf.Next(len(text))
+	return d.emit(text), false
+}
+
+// flush returns any text still held when generation ends.
+func (d *detokenizer) flush() CompletionResponse {
+	return d.emit(flushValidUTF8Prefix(&d.buf))
+}
+
+// emit returns text, taken from the front of the held bytes, with the
+// logprobs of the tokens that begin in it.
+func (d *detokenizer) emit(text string) CompletionResponse {
+	d.sent += len(text)
+	// starts is ascending, so n counts the tokens that begin before d.sent.
+	n, _ := slices.BinarySearch(d.starts, d.sent)
+	resp := CompletionResponse{Content: text, Logprobs: d.logprobs[:n:n]}
+	d.logprobs, d.starts = d.logprobs[n:], d.starts[n:]
+	return resp
+}
+
+// indexStop returns the byte offset of the earliest stop string in text, or -1.
+func indexStop(text string, stops []string) int {
+	first := -1
+	for _, s := range stops {
+		if s == "" {
+			continue
+		}
+		if i := strings.Index(text, s); i >= 0 && (first < 0 || i < first) {
+			first = i
+		}
+	}
+	return first
+}
+
+// partialStopLen returns the length of the longest suffix of text that is a
+// proper prefix of a stop string.
+func partialStopLen(text string, stops []string) int {
+	longest := 0
+	for _, s := range stops {
+		for n := min(len(text), len(s)-1); n > longest; n-- {
+			if strings.HasPrefix(s, text[len(text)-n:]) {
+				longest = n
+				break
+			}
+		}
+	}
+	return longest
 }
 
 // buildLogprob converts the sampler's logprob tensors into the wire-format
