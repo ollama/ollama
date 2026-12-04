@@ -1479,6 +1479,24 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	return ""
 }
 
+// recoveryDevice requires a unique discrete device in this discovery sample.
+func recoveryDevice(gpus []ml.DeviceInfo, id ml.DeviceID) (ml.DeviceInfo, bool) {
+	if id.Library == "" || id.ID == "" {
+		return ml.DeviceInfo{}, false
+	}
+	var device ml.DeviceInfo
+	found := false
+	for _, gpu := range gpus {
+		if gpu.DeviceID == id {
+			if found || gpu.Integrated {
+				return ml.DeviceInfo{}, false
+			}
+			device, found = gpu, true
+		}
+	}
+	return device, found
+}
+
 // Free memory reporting on GPUs can lag for a while even after the runner
 // exits, so we have to keep checking until we see the available memory recover,
 // otherwise subsequent model loads will get far less layers loaded or worse
@@ -1501,12 +1519,24 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 
 	// Establish a baseline before we unload
 	gpusBefore := s.getGpuFn(context.Background(), runners)
-	var totalMemoryBefore, freeMemoryBefore uint64
-	for _, gpu := range gpusBefore {
-		totalMemoryBefore += gpu.TotalMemory
-		freeMemoryBefore += gpu.FreeMemory
+	// Snapshot the device before unload clears runner.gpus. Only an unambiguous
+	// single-device runner has a device-local recovery baseline.
+	var target ml.DeviceInfo
+	scoped := false
+	if len(runner.gpus) == 1 {
+		target, scoped = recoveryDevice(gpusBefore, runner.gpus[0])
 	}
-	totalMemoryNow := totalMemoryBefore
+	var freeMemoryBefore uint64
+	var logger *slog.Logger
+	if scoped {
+		logger = slog.With("scope", "device", "library", target.Library, "id", target.ID)
+		freeMemoryBefore = target.FreeMemory
+	} else {
+		logger = slog.With("scope", "aggregate")
+		for _, gpu := range gpusBefore {
+			freeMemoryBefore += gpu.FreeMemory
+		}
+	}
 	freeMemoryNow := freeMemoryBefore
 
 	go func() {
@@ -1520,25 +1550,34 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 			case <-ticker.C:
 				// Query GPUs, look for free to go back up
 				gpusNow := s.getGpuFn(ctx, runners)
-				totalMemoryNow = 0
-				freeMemoryNow = 0
-				for _, gpu := range gpusNow {
-					totalMemoryNow += gpu.TotalMemory
-					freeMemoryNow += gpu.FreeMemory
+				if scoped {
+					device, ok := recoveryDevice(gpusNow, target.DeviceID)
+					if !ok || (target.PCIID != "" && device.PCIID != "" && !strings.EqualFold(device.PCIID, target.PCIID)) {
+						continue
+					}
+					freeMemoryNow = device.FreeMemory
+					if freeMemoryNow <= freeMemoryBefore {
+						continue
+					}
+				} else {
+					freeMemoryNow = 0
+					for _, gpu := range gpusNow {
+						freeMemoryNow += gpu.FreeMemory
+					}
 				}
 				if freeMemoryNow > freeMemoryBefore {
-					logutil.Trace("gpu VRAM convergence", "percent", int(float32(freeMemoryNow-freeMemoryBefore)/float32(runner.vramSize)*100))
+					logger.Log(ctx, logutil.LevelTrace, "gpu VRAM convergence", "percent", int(float32(freeMemoryNow-freeMemoryBefore)/float32(runner.vramSize)*100))
 				} else {
-					logutil.Trace("gpu VRAM convergence", "percent", 0)
+					logger.Log(ctx, logutil.LevelTrace, "gpu VRAM convergence", "percent", 0)
 				}
 				// If we're within ~75% of the estimated memory usage recovered, bail out
 				if float32(freeMemoryNow-freeMemoryBefore) > float32(runner.vramSize)*0.75 {
-					slog.Debug(fmt.Sprintf("gpu VRAM free memory converged after %0.2f seconds", time.Since(start).Seconds()), "free_before", format.HumanBytes2(freeMemoryBefore), "free_now", format.HumanBytes2(freeMemoryNow), "runner", runner)
+					logger.Debug(fmt.Sprintf("gpu VRAM free memory converged after %0.2f seconds", time.Since(start).Seconds()), "free_before", format.HumanBytes2(freeMemoryBefore), "free_now", format.HumanBytes2(freeMemoryNow), "runner", runner)
 					finished <- struct{}{}
 					return
 				}
 			case <-ctx.Done():
-				slog.Debug("gpu VRAM usage didn't recover within timeout", "seconds", time.Since(start).Seconds(), "free_before", format.HumanBytes2(freeMemoryBefore), "free_now", format.HumanBytes2(freeMemoryNow), "runner", runner)
+				logger.Debug("gpu VRAM usage didn't recover within timeout", "seconds", time.Since(start).Seconds(), "free_before", format.HumanBytes2(freeMemoryBefore), "free_now", format.HumanBytes2(freeMemoryNow), "runner", runner)
 				finished <- struct{}{}
 				return
 			}
