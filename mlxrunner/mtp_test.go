@@ -196,6 +196,11 @@ func newTestTokenizer(t fatalTester, eos []int32) *tokenizer.Tokenizer {
 	for i := range mtpTestVocab {
 		vocab[fmt.Sprintf("%d", i)] = int32(i)
 	}
+	return loadTestTokenizer(t, vocab, eos)
+}
+
+func loadTestTokenizer(t fatalTester, vocab map[string]int32, eos []int32) *tokenizer.Tokenizer {
+	t.Helper()
 	model := map[string]any{
 		"type":   "BPE",
 		"vocab":  vocab,
