@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+type openCodeLocation struct{ Directory string }
+
+type openCodeCatalogModel struct {
+	ProviderID, ID string
+	Enabled        bool
+}
+
 // preselectOpenCodeSession opens fresh profiles directly on their Ollama model.
 // If the project's plugin or catalog is still loading, the TUI can select it
 // through the usual guarded startup path instead.
@@ -43,37 +50,35 @@ func preselectOpenCodeSession(ctx context.Context, oc *openCodeCommands) string 
 
 	preflight, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	output, err := oc.output(preflight, "api", "GET", "/api/config"+query)
 	var documents []openCodeConfigDocument
-	if err != nil || json.Unmarshal(output, &documents) != nil ||
-		slices.ContainsFunc(documents, func(document openCodeConfigDocument) bool {
-			return len(document.Info.Model) != 0
-		}) {
+	if oc.readJSON(preflight, &documents, "api", "GET", "/api/config"+query) != nil {
 		return ""
+	}
+	for _, document := range documents {
+		if len(document.Info.Model) != 0 {
+			return ""
+		}
 	}
 
 	model := openCodeInitialModel(preflight, oc, directory, query)
 	if model == "" || !openCodeHasNoRecentModel(preferences) {
 		return ""
 	}
-	payload, err := json.Marshal(map[string]map[string]string{
+	// The payload contains only maps and strings, all supported by Marshal.
+	payload, _ := json.Marshal(map[string]map[string]string{
 		"location": {"directory": directory},
 		"model":    {"providerID": "ollama", "id": model},
 	})
-	if err != nil {
-		return ""
-	}
 	create, cancelCreate := context.WithTimeout(ctx, 2*time.Second)
 	defer cancelCreate()
-	output, err = oc.output(create, "api", "session.create", "--data", string(payload))
 	var session struct {
 		Data struct {
 			ID       string
-			Location struct{ Directory string }
-			Model    struct{ ProviderID, ID string }
+			Location openCodeLocation
+			Model    openCodeCatalogModel
 		}
 	}
-	if err != nil || json.Unmarshal(output, &session) != nil ||
+	if oc.readJSON(create, &session, "api", "session.create", "--data", string(payload)) != nil ||
 		session.Data.Location.Directory != directory || session.Data.Model.ProviderID != "ollama" ||
 		session.Data.Model.ID != model {
 		return ""
@@ -82,44 +87,36 @@ func preselectOpenCodeSession(ctx context.Context, oc *openCodeCommands) string 
 }
 
 func openCodeInitialModel(ctx context.Context, oc *openCodeCommands, directory, query string) string {
-	var preferred struct {
-		Output struct{ State, Model string }
-	}
-	type catalogModel struct {
-		ProviderID, ID string
-		Enabled        bool
-	}
-	ticker := time.NewTicker(150 * time.Millisecond)
-	defer ticker.Stop()
+	var model string
 	// The catalog can return a snapshot before the plugin has registered or
 	// Ollama discovery has completed, even after plugin add succeeds.
 	for ctx.Err() == nil {
-		if preferred.Output.Model == "" {
+		if model == "" {
+			var preferred struct{ Output struct{ State, Model string } }
 			output, err := oc.output(ctx, "api", "POST", "/api/rpc/ollama.setup/defaultModel"+query, "--data", `{"input":{}}`)
-			if err == nil && (json.Unmarshal(output, &preferred) != nil ||
-				preferred.Output.State != "installed" || preferred.Output.Model == "") {
-				return ""
+			if err == nil {
+				if json.Unmarshal(output, &preferred) != nil || preferred.Output.State != "installed" || preferred.Output.Model == "" {
+					return ""
+				}
+				model = preferred.Output.Model
 			}
 		}
-		if preferred.Output.Model != "" {
+		if model != "" {
 			var catalog struct {
-				Location struct{ Directory string }
-				Data     []catalogModel
+				Location openCodeLocation
+				Data     []openCodeCatalogModel
 			}
-			output, err := oc.output(ctx, "api", "GET", "/api/model"+query)
-			if err != nil || json.Unmarshal(output, &catalog) != nil || catalog.Location.Directory != directory {
+			if oc.readJSON(ctx, &catalog, "api", "GET", "/api/model"+query) != nil || catalog.Location.Directory != directory {
 				return ""
 			}
-			if slices.ContainsFunc(catalog.Data, func(entry catalogModel) bool {
-				return entry.ProviderID == "ollama" && entry.ID == preferred.Output.Model && entry.Enabled
+			if slices.ContainsFunc(catalog.Data, func(entry openCodeCatalogModel) bool {
+				return entry.ProviderID == "ollama" && entry.ID == model && entry.Enabled
 			}) {
-				return preferred.Output.Model
+				return model
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return ""
-		case <-ticker.C:
+		if !waitForOpenCodeRetry(ctx, 150*time.Millisecond) {
+			break
 		}
 	}
 	return ""

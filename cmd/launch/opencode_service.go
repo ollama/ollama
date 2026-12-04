@@ -36,8 +36,26 @@ func (o *openCodeCommands) serviceCommand(ctx context.Context, args ...string) *
 
 func (o *openCodeCommands) output(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := o.serviceCommand(ctx, args...)
+	// An npm launcher can leave a child holding the output pipe when canceled.
 	cmd.WaitDelay = time.Second
 	return cmd.Output()
+}
+
+func (o *openCodeCommands) readJSON(ctx context.Context, value any, args ...string) error {
+	data, err := o.output(ctx, args...)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, value)
+}
+
+func waitForOpenCodeRetry(ctx context.Context, interval time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(interval):
+		return ctx.Err() == nil
+	}
 }
 
 type openCodeTemporaryService struct {
@@ -136,11 +154,9 @@ func (o *openCodeCommands) startTemporary(ctx context.Context) error {
 	// down when the launch process exits before it can run cleanup.
 	stop := func() {
 		stdin.Close()
-		timer := time.NewTimer(3 * time.Second)
-		defer timer.Stop()
 		select {
 		case <-done:
-		case <-timer.C:
+		case <-time.After(3 * time.Second):
 			_ = cmd.Process.Kill()
 		}
 	}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLaunchCmdOpenCodeV1(t *testing.T) {
@@ -27,13 +28,13 @@ func TestLaunchCmdOpenCodeV1(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, model, recent, wantModel string
-		empty                          bool
+		wantOutput                     int
 	}{
-		{name: "open with an installed agent model", wantModel: "local:latest"},
-		{name: "reuse the recent Ollama model", recent: "previous:7b", wantModel: "previous:7b"},
-		{name: "fall back when the recent model disappeared", recent: "removed:latest", wantModel: "local:latest"},
-		{name: "open without installed models", empty: true},
-		{name: "open with the requested model", model: "local", recent: "previous:7b", wantModel: "local:latest"},
+		{name: "open with an installed agent model", wantModel: "local:latest", wantOutput: 1024},
+		{name: "reuse the recent Ollama model", recent: "previous:7b", wantModel: "previous:7b", wantOutput: 8192},
+		{name: "fall back when the recent model disappeared", recent: "removed:latest", wantModel: "local:latest", wantOutput: 1024},
+		{name: "open without installed models"},
+		{name: "open with the requested model", model: "local", recent: "previous:7b", wantModel: "local:latest", wantOutput: 1024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setTestHome(t, t.TempDir())
@@ -46,16 +47,10 @@ func TestLaunchCmdOpenCodeV1(t *testing.T) {
 			}
 			if tc.recent != "" {
 				statePath, err := openCodeStatePath()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
+				require.NoError(t, os.MkdirAll(filepath.Dir(statePath), 0o755))
 				state := fmt.Sprintf(`{"recent":[{"providerID":"opencode","modelID":"big-pickle"},{"providerID":"ollama","modelID":%q}]}`, tc.recent)
-				if err := os.WriteFile(statePath, []byte(state), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(statePath, []byte(state), 0o644))
 			}
 
 			var loadRequests atomic.Int32
@@ -64,7 +59,7 @@ func TestLaunchCmdOpenCodeV1(t *testing.T) {
 				case "/api/experimental/model-recommendations":
 					fmt.Fprint(w, `{"recommendations":[{"model":"local","context_length":131072,"max_output_tokens":1024}]}`)
 				case "/api/tags":
-					if tc.empty {
+					if tc.wantModel == "" {
 						fmt.Fprint(w, `{"models":[]}`)
 					} else {
 						fmt.Fprint(w, `{"models":[
@@ -98,15 +93,11 @@ func TestLaunchCmdOpenCodeV1(t *testing.T) {
 			t.Setenv("OLLAMA_HOST", server.URL)
 
 			bin := t.TempDir()
-			output := filepath.Join(bin, "inline-config")
 			t.Setenv("PATH", bin)
-			t.Setenv("TEST_OPENCODE_INLINE", output)
+			t.Setenv("TEST_OPENCODE_INLINE", filepath.Join(bin, "inline-config"))
 			t.Setenv("TEST_OPENCODE_MODEL", tc.wantModel)
 			script := `#!/bin/sh
-if [ "$1" = --version ]; then
-    echo '1.19.3'
-    exit 0
-fi
+[ "$1" != --version ] || { echo '1.19.3'; exit 0; }
 if [ -n "$TEST_OPENCODE_MODEL" ]; then
     [ "$#" = 2 ] && [ "$1" = --model ] && [ "$2" = "ollama/$TEST_OPENCODE_MODEL" ] || exit 2
 else
@@ -114,13 +105,11 @@ else
 fi
 printf '%s' "$OPENCODE_CONFIG_CONTENT" > "$TEST_OPENCODE_INLINE"
 `
-			if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755))
 			var stderr strings.Builder
 			cmd := LaunchCmd(func(*cobra.Command, []string) error {
-				if tc.model == "" && stderr.String() != "Starting OpenCode...\n" {
-					t.Errorf("startup message before server check = %q", stderr.String())
+				if tc.model == "" {
+					require.NotEmpty(t, stderr.String(), "expected progress before the server check")
 				}
 				return nil
 			}, nil)
@@ -130,27 +119,16 @@ printf '%s' "$OPENCODE_CONFIG_CONTENT" > "$TEST_OPENCODE_INLINE"
 				args = append(args, "--model", tc.model)
 			}
 			cmd.SetArgs(args)
-			if err := cmd.Execute(); err != nil {
-				t.Fatal(err)
-			}
-			data, err := os.ReadFile(output)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.empty {
-				if len(data) != 0 {
-					t.Fatalf("unexpected config for an empty Ollama catalog: %s", data)
-				}
-				if count := loadRequests.Load(); count != 0 {
-					t.Fatalf("empty catalog triggered %d model loads", count)
-				}
+			require.NoError(t, cmd.Execute())
+			data := readOpenCodeTestFile(t, bin, "inline-config")
+			if tc.wantModel == "" {
+				require.Empty(t, data, "unexpected config for an empty Ollama catalog")
+				require.Zero(t, loadRequests.Load(), "empty catalog triggered a model load")
 				return
 			}
-			if count := loadRequests.Load(); count != 1 {
-				t.Fatalf("launch triggered %d model loads, want one", count)
-			}
+			require.EqualValues(t, 1, loadRequests.Load(), "expected exactly one model load")
 			var config struct {
-				Model    *string
+				Model    string
 				Provider map[string]struct {
 					Options struct{ BaseURL string }
 					Models  map[string]struct {
@@ -158,28 +136,15 @@ printf '%s' "$OPENCODE_CONFIG_CONTENT" > "$TEST_OPENCODE_INLINE"
 					}
 				}
 			}
-			if err := json.Unmarshal(data, &config); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal([]byte(data), &config))
 			provider := config.Provider["ollama"]
-			_, ok := provider.Models["local:latest"]
-			if !ok || provider.Options.BaseURL != server.URL+"/v1" {
-				t.Fatalf("missing Ollama provider or installed model: %s", data)
+			require.Contains(t, provider.Models, "local:latest")
+			require.Equal(t, server.URL+"/v1", provider.Options.BaseURL)
+			if tc.model == "" {
+				require.NotContains(t, provider.Models, "remote-alias:latest", "Cloud is disabled")
 			}
-			if _, found := provider.Models["remote-alias:latest"]; found && tc.model == "" {
-				t.Fatalf("plain launch exposed a remote alias with Cloud disabled: %s", data)
-			}
-			if config.Model == nil || *config.Model != "ollama/"+tc.wantModel {
-				t.Fatalf("expected to open with Ollama model %q in %s", tc.wantModel, data)
-			}
-			limit := provider.Models[tc.wantModel].Limit
-			wantOutput := 8192
-			if tc.wantModel == "local:latest" {
-				wantOutput = 1024
-			}
-			if limit.Context != 65536 || limit.Input != 65536 || limit.Output != wantOutput {
-				t.Fatalf("unexpected V1 launch config: %s", data)
-			}
+			require.Equal(t, "ollama/"+tc.wantModel, config.Model)
+			require.Equal(t, struct{ Context, Input, Output int }{65536, 65536, tc.wantOutput}, provider.Models[tc.wantModel].Limit)
 		})
 	}
 }

@@ -29,12 +29,6 @@ func runOpenCodeWithReadyCheck(ctx context.Context, cmd *exec.Cmd, configureOnly
 
 	// Do not give OpenCode access to terminal input until its TUI has installed
 	// the startup guard and checked the server connected to that TUI.
-	cmd.Stdin = nil
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	defer stdin.Close()
 	terminalInput := term.IsTerminal(int(os.Stdin.Fd()))
 	if configureOnly {
 		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
@@ -46,20 +40,24 @@ func runOpenCodeWithReadyCheck(ctx context.Context, cmd *exec.Cmd, configureOnly
 		}
 		defer term.Restore(fd, state)
 	}
+	cmd.Stdin = nil
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
 
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = time.Second
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	exited := false
-	defer func() {
-		if !exited {
-			stopOpenCode(cmd, done)
-		}
+	done := make(chan struct{})
+	var processErr error
+	go func() {
+		processErr = cmd.Wait()
+		close(done)
 	}()
+	defer stopOpenCode(cmd, done)
 
 	var chunks <-chan []byte
 	if !configureOnly {
@@ -102,11 +100,8 @@ func runOpenCodeWithReadyCheck(ctx context.Context, cmd *exec.Cmd, configureOnly
 		}()
 	}
 
-	var pending bytes.Buffer
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
-	timer := time.NewTimer(12 * time.Second)
-	defer timer.Stop()
+	var pending []byte
+	poll, timeout := time.Tick(25*time.Millisecond), time.After(12*time.Second)
 	for {
 		ready, err := os.ReadFile(readyFile)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -121,35 +116,31 @@ func runOpenCodeWithReadyCheck(ctx context.Context, cmd *exec.Cmd, configureOnly
 			}
 			go func() {
 				defer stdin.Close()
-				if _, err := pending.WriteTo(stdin); err != nil {
+				if _, err := stdin.Write(pending); err != nil || chunks == nil {
 					return
 				}
-				if chunks != nil {
-					for chunk := range chunks {
-						if _, err := stdin.Write(chunk); err != nil {
-							return
-						}
+				for chunk := range chunks {
+					if _, err := stdin.Write(chunk); err != nil {
+						return
 					}
 				}
 			}()
-			err := <-done
-			exited = true
-			return err
+			<-done
+			return processErr
 		}
 
 		select {
-		case err := <-done:
-			exited = true
+		case <-done:
 			if data, _ := os.ReadFile(readyFile); string(data) == "ready" {
-				return err
+				return processErr
 			}
-			if err != nil {
-				return fmt.Errorf("Ollama TUI plugin did not load before OpenCode exited: %w", err)
+			if processErr != nil {
+				return fmt.Errorf("Ollama TUI plugin did not load before OpenCode exited: %w", processErr)
 			}
 			return errors.New("Ollama TUI plugin did not report readiness before OpenCode exited")
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-timer.C:
+		case <-timeout:
 			return errors.New("Ollama TUI plugin did not report readiness. Check the OpenCode plugin logs and update the Ollama plugin if needed")
 		case chunk, ok := <-chunks:
 			if !ok {
@@ -161,28 +152,26 @@ func runOpenCodeWithReadyCheck(ctx context.Context, cmd *exec.Cmd, configureOnly
 			if bytes.IndexByte(chunk, 3) >= 0 {
 				return ErrCancelled
 			}
-			if pending.Len()+len(chunk) > 1<<20 {
+			if len(pending)+len(chunk) > 1<<20 {
 				return errors.New("too much terminal input while waiting for OpenCode to start")
 			}
-			pending.Write(chunk)
-		case <-ticker.C:
+			pending = append(pending, chunk...)
+		case <-poll:
 		}
 	}
 }
 
-func stopOpenCode(cmd *exec.Cmd, done <-chan error) {
+func stopOpenCode(cmd *exec.Cmd, done <-chan struct{}) {
 	if cmd.Process.Signal(syscall.SIGTERM) == nil {
-		timer := time.NewTimer(time.Second)
-		defer timer.Stop()
 		select {
 		case <-done:
 			return
-		case <-timer.C:
+		case <-time.After(time.Second):
 		}
 	}
-	_ = cmd.Process.Kill()
+	killed := cmd.Process.Kill() == nil
 	<-done
-	if cmd.Stdout == os.Stdout && term.IsTerminal(int(os.Stdout.Fd())) {
+	if killed && cmd.Stdout == os.Stdout && term.IsTerminal(int(os.Stdout.Fd())) {
 		// A forced exit may skip OpenCode's terminal cleanup.
 		fmt.Fprint(os.Stdout, "\x1b[?1049l\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[0m")
 	}

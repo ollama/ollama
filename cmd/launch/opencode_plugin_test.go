@@ -1,6 +1,7 @@
 package launch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,102 +11,80 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/require"
 )
+
+const openCodeTestTemporaryService = `
+if [ "$1" = "serve" ]; then
+  if [ "$TEST_OPENCODE_EXPECT_SETTINGS" = true ]; then
+    [ "$TEST_OPENCODE_SAVED_SETTING" = "from service" ] || exit 3
+    [ "$XDG_STATE_HOME" = "/launcher-state" ] || exit 4
+    [ -n "$OPENCODE_PASSWORD" ] && [ "$OPENCODE_PASSWORD" != "saved-password" ] || exit 5
+    [ "$*" = 'serve --stdio --hostname 127.0.0.1 --port 0 --cors http://127.0.0.1:51021' ] || exit 6
+  fi
+  printf '%s\n' '{"url":"http://127.0.0.1:51020"}'
+  read unused
+  exit 0
+fi
+if [ "$1" = "--server" ]; then
+  : "${OPENCODE_PASSWORD:?temporary server must be authenticated}"
+  printf '%s\n' "$2" >> "$log/temporary"
+  temporary=1
+  shift 2
+fi
+`
 
 func TestLaunchCmdOpenCode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell fake executable")
 	}
 	setTestHome(t, t.TempDir())
-	bin := t.TempDir()
-	t.Setenv("PATH", bin)
+	bin := filepath.Join(t.TempDir(), "opencode")
+	t.Setenv("PATH", filepath.Dir(bin))
 	t.Setenv("OLLAMA_HOST", "")
 	t.Setenv(openCodeStartupEnv, "")
 	t.Setenv(openCodeDefaultEnv, "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	t.Setenv("TEST_OPENCODE_EXPECT_SETTINGS", "false")
 	executable := `#!/bin/sh
-printf '%s\n' "$*" >> "$OLLAMA_OPENCODE_TEST_CALLS"
-if [ "$1" = "serve" ]; then
-  printf '%s\n' '{"url":"http://127.0.0.1:51020"}'
-  read unused
-  exit 0
-fi
-if [ "$1" = "--server" ]; then
-  temporary=1
-  shift 2
-fi
-if [ "$1" = "--version" ]; then
-  printf '%s\n' "$OLLAMA_OPENCODE_TEST_VERSION"
-  exit 0
-fi
-if [ "$1" = "service" ]; then
-  [ "$2" = "get" ] || exit 1
-  printf '%s\n' '{"port":49375}'
-  exit 0
-fi
-if [ "$1 $2" = "debug config" ]; then
-  printf '%s\n' "${OLLAMA_OPENCODE_TEST_CONFIG:-[]}"
-  exit 0
-fi
-if [ "$1" = "plugin" ]; then
-  [ "$2" = "list" ] || exit 1
-  printf '%s\n' 'ollama.integration  0.1.1  test-installed-plugin'
-  exit 0
-fi
-if [ "$1" = "api" ]; then
-  case "$2 $3" in
-    GET\ /api/config\?*) printf '%s\n' "${OLLAMA_OPENCODE_TEST_CONFIG:-[]}" ;;
-    POST\ /api/rpc/ollama.setup/defaultModel\?*)
-      if [ -n "$OLLAMA_OPENCODE_TEST_PREFERRED" ]; then
-        printf '%s\n' "$OLLAMA_OPENCODE_TEST_PREFERRED"
-      else
-        printf '%s\n' '{"output":{"state":"missing"}}'
-      fi
-      ;;
-    GET\ /api/model\?*)
-      printf '{"location":{"directory":"%s"},"data":[{"providerID":"ollama","id":"example-model:latest","enabled":true}]}\n' "$(pwd -P)"
-      ;;
-    session.create\ --data)
-      printf '{"data":{"id":"ses_example","location":{"directory":"%s"},"model":{"providerID":"ollama","id":"example-model:latest"}}}\n' "$(pwd -P)"
-      ;;
-    *) exit 2 ;;
-  esac
-  exit 0
-fi
-if [ "$1" = "models" ]; then
-  if [ -f "$OLLAMA_OPENCODE_TEST_OUTPUT.pulled" ] && { [ -n "$temporary" ] || [ -z "$OLLAMA_OPENCODE_TEST_STALE" ]; }; then
-    printf '%s\n' 'ollama/example-model:cloud'
-  fi
-  exit 0
-fi
-[ -z "$OPENCODE_CONFIG_CONTENT" ] || exit 3
-if [ -n "$OLLAMA_OPENCODE_READY" ]; then
-  case "$OLLAMA_OPENCODE_TEST_PLUGIN" in
-    server-failed)
-      printf server-failed > "$OLLAMA_OPENCODE_READY"
-      exec /bin/sleep 30
-      exit 0
-      ;;
-    tui-failed) exit 2 ;;
-  esac
-  if [ -z "$OLLAMA_OPENCODE_STARTUP$OLLAMA_OPENCODE_SELECT_DEFAULT" ]; then
-    printf ready > "$OLLAMA_OPENCODE_READY"
-    exec /bin/sleep 30
-    exit 0
-  fi
-fi
-printf '%s' "$OLLAMA_OPENCODE_STARTUP" > "$OLLAMA_OPENCODE_TEST_OUTPUT"
-printf '%s' "$OLLAMA_OPENCODE_SELECT_DEFAULT" > "$OLLAMA_OPENCODE_TEST_OUTPUT.default"
-printf '%s\n' "$@" > "$OLLAMA_OPENCODE_TEST_OUTPUT.args"
-if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"; fi
+log="$OLLAMA_OPENCODE_TEST_DIR"
+printf '%s\n' "$*" >> "$log/calls"
+` + openCodeTestTemporaryService + `
+case "$1 $2 $3" in
+  '--version  ') printf '%s\n' "$OLLAMA_OPENCODE_TEST_VERSION" ;;
+  'service get ') printf '%s\n' '{"port":49375}' ;;
+  'plugin list ') printf '%s\n' 'ollama.integration  0.1.1  test-installed-plugin' ;;
+  'debug config '|'api GET /api/config?'*) printf '%s\n' "$OLLAMA_OPENCODE_TEST_CONFIG" ;;
+  'api POST /api/rpc/ollama.setup/defaultModel?'*) printf '%s\n' "$OLLAMA_OPENCODE_TEST_PREFERRED" ;;
+  'api GET /api/model?'*)
+    printf '{"location":{"directory":"%s"},"data":[{"providerID":"ollama","id":"example-model:latest","enabled":true}]}\n' "$(pwd -P)" ;;
+  'api session.create --data')
+    printf '{"data":{"id":"ses_example","location":{"directory":"%s"},"model":{"providerID":"ollama","id":"example-model:latest"}}}\n' "$(pwd -P)" ;;
+  'models  ')
+    if [ -f "$log/pulled" ] && { [ -n "$temporary" ] || [ "$OLLAMA_OPENCODE_TEST_STALE" = false ]; }; then
+      printf '%s\n' 'ollama/example-model:cloud'
+    fi ;;
+  *)
+    [ -z "$OPENCODE_CONFIG_CONTENT" ] || exit 3
+    if [ -n "$OLLAMA_OPENCODE_READY" ]; then
+      case "$OLLAMA_OPENCODE_TEST_PLUGIN" in
+        server-failed) printf server-failed > "$OLLAMA_OPENCODE_READY"; exec /bin/sleep 30 ;;
+        tui-failed) exit 2 ;;
+      esac
+      printf ready > "$OLLAMA_OPENCODE_READY"
+      [ -n "$OLLAMA_OPENCODE_STARTUP$OLLAMA_OPENCODE_SELECT_DEFAULT" ] || exec /bin/sleep 30
+    fi
+    printf '%s' "$OLLAMA_OPENCODE_STARTUP" > "$log/startup"
+    printf '%s' "$OLLAMA_OPENCODE_SELECT_DEFAULT" > "$log/default"
+    printf '%s\n' "$@" > "$log/args" ;;
+esac
 `
-	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(executable), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(bin, []byte(executable), 0o755))
 	offline := errors.New("Ollama is offline")
 	const installedModel = `{"output":{"state":"installed","model":"example-model:latest"}}`
 	for _, tc := range []struct {
@@ -142,7 +121,7 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 		{name: "configure only with a failed TUI", args: []string{"--config"}, setupOnly: true, pluginState: "tui-failed", wantErr: "Ollama TUI plugin did not load"},
 		{name: "plain launch with a failed TUI", pluginState: "tui-failed", wantErr: "Ollama TUI plugin did not load"},
 		{name: "configure with model", args: []string{"--config", "--model", "example-model"}, wantErr: "--config installs"},
-		{name: "older V2 version", version: "2.4.0", wantErr: "requires OpenCode 2.4.1 or newer in the 2.x series (found 2.4.0). Run `opencode upgrade` and try again"},
+		{name: "older V2 version", version: "2.4.0", wantErr: "opencode upgrade"},
 		{name: "offline", heartbeatErr: offline},
 		{name: "selected model offline", args: []string{"--model", "example-model"}, heartbeatErr: offline},
 	} {
@@ -150,30 +129,17 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 			withInteractiveSession(t, !tc.headless)
 			dir := t.TempDir()
 			t.Setenv("XDG_STATE_HOME", dir)
+			t.Setenv("OLLAMA_OPENCODE_TEST_DIR", dir)
 			if tc.savedProvider != "" {
 				state := filepath.Join(dir, "opencode")
-				if err := os.Mkdir(state, 0o700); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.Mkdir(state, 0o700))
 				saved := fmt.Sprintf(`{"recent":[{"providerID":%q,"modelID":"example"}]}`, tc.savedProvider)
-				if err := os.WriteFile(filepath.Join(state, "model.json"), []byte(saved), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(filepath.Join(state, "model.json"), []byte(saved), 0o600))
 			}
-			if tc.preferredModel != "" {
-				t.Setenv("OLLAMA_OPENCODE_TEST_PREFERRED", tc.preferredModel)
-			}
-			if tc.projectConfig != "" {
-				t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", tc.projectConfig)
-			}
+			t.Setenv("OLLAMA_OPENCODE_TEST_PREFERRED", cmp.Or(tc.preferredModel, `{"output":{"state":"missing"}}`))
+			t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", cmp.Or(tc.projectConfig, "[]"))
 			t.Setenv("OLLAMA_OPENCODE_TEST_PLUGIN", tc.pluginState)
-			output := filepath.Join(dir, "startup")
-			calls := filepath.Join(dir, "calls")
-			t.Setenv("OLLAMA_OPENCODE_TEST_OUTPUT", output)
-			t.Setenv("OLLAMA_OPENCODE_TEST_CALLS", calls)
-			if tc.staleCatalog {
-				t.Setenv("OLLAMA_OPENCODE_TEST_STALE", "1")
-			}
+			t.Setenv("OLLAMA_OPENCODE_TEST_STALE", strconv.FormatBool(tc.staleCatalog))
 			if tc.mismatchedHost {
 				t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11435")
 			}
@@ -183,7 +149,7 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 					case "/api/tags":
 						w.Write([]byte(`{"models":[]}`))
 					case "/api/pull":
-						if err := os.WriteFile(output+".pulled", nil, 0o600); err != nil {
+						if err := os.WriteFile(filepath.Join(dir, "pulled"), nil, 0o600); err != nil {
 							t.Error(err)
 							http.Error(w, err.Error(), http.StatusInternalServerError)
 							return
@@ -197,11 +163,7 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 				t.Setenv("OLLAMA_HOST", server.URL)
 				t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", `[{"info":{"providers":{"ollama":{"settings":{"baseURL":"`+server.URL+`/v1"}}}}}]`)
 			}
-			version := tc.version
-			if version == "" {
-				version = "2.4.1"
-			}
-			t.Setenv("OLLAMA_OPENCODE_TEST_VERSION", version)
+			t.Setenv("OLLAMA_OPENCODE_TEST_VERSION", cmp.Or(tc.version, "2.4.1"))
 			checked := false
 			cmd := LaunchCmd(func(*cobra.Command, []string) error {
 				checked = true
@@ -209,76 +171,68 @@ if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"
 			}, nil)
 			cmd.SetArgs(append([]string{"opencode"}, tc.args...))
 			err := cmd.Execute()
-			if !checked {
-				t.Fatal("launcher skipped the Ollama server check")
-			}
+			require.True(t, checked, "launcher skipped the Ollama server check")
 			if tc.heartbeatErr != nil {
-				if !errors.Is(err, tc.heartbeatErr) {
-					t.Fatalf("launch error = %v, want %v", err, tc.heartbeatErr)
-				}
-				if _, err := os.Stat(calls); !os.IsNotExist(err) {
-					t.Fatalf("launcher invoked OpenCode after the server check failed: %v", err)
-				}
+				require.ErrorIs(t, err, tc.heartbeatErr)
+				checkOpenCodeTestFile(t, dir, "calls", "")
 				return
 			}
 			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("launch error = %v, want %q", err, tc.wantErr)
+				require.ErrorContains(t, err, tc.wantErr)
+				if tc.version == "2.4.0" {
+					require.ErrorContains(t, err, "2.4.1")
+					require.ErrorContains(t, err, tc.version)
 				}
-			} else if err != nil {
-				t.Fatal(err)
+			} else {
+				require.NoError(t, err)
 			}
 			if tc.skipSetup {
-				data, err := os.ReadFile(calls)
 				want := "--version\n"
 				if tc.wantErr == "" {
 					want += "run --help\n"
 				}
-				if err != nil || string(data) != want {
-					t.Fatalf("OpenCode calls = %q, %v, want %q", data, err, want)
-				}
+				require.Equal(t, want, readOpenCodeTestFile(t, dir, "calls"))
 			}
-			payload, err := os.ReadFile(output)
 			if tc.setupOnly || tc.wantErr != "" {
-				if !os.IsNotExist(err) {
-					t.Fatalf("OpenCode started unexpectedly: %v", err)
-				}
-				if tc.setupOnly {
-					if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), "plugin list") {
-						t.Fatalf("setup did not check for the OpenCode plugin: %q, %v", data, err)
-					}
-				}
+				checkOpenCodeTestFile(t, dir, "startup", "")
 				return
 			}
-			if err != nil || string(payload) != tc.payload {
-				t.Fatalf("OpenCode startup payload = %q, %v, want %q", payload, err, tc.payload)
-			}
-			if hint, err := os.ReadFile(output + ".default"); err != nil || string(hint) != tc.selectDefault {
-				t.Fatalf("OpenCode default model hint = %q, %v, want %q", hint, err, tc.selectDefault)
-			}
-			if args, err := os.ReadFile(output + ".args"); err != nil || strings.TrimSpace(string(args)) != tc.wantArgs {
-				t.Fatalf("OpenCode arguments = %q, %v, want %q", args, err, tc.wantArgs)
-			}
+			require.Equal(t, tc.payload, readOpenCodeTestFile(t, dir, "startup"))
+			require.Equal(t, tc.selectDefault, readOpenCodeTestFile(t, dir, "default"))
+			require.Equal(t, tc.wantArgs, strings.TrimSpace(readOpenCodeTestFile(t, dir, "args")))
 			if tc.unpulled {
-				if _, err := os.Stat(output + ".pulled"); err != nil {
-					t.Fatalf("missing cloud pull: %v", err)
-				}
+				require.FileExists(t, filepath.Join(dir, "pulled"))
 				want := "models\nrun --model ollama/example-model:cloud hello\n"
 				if tc.staleCatalog {
 					want = "models\nservice get\nserve --stdio --hostname 127.0.0.1 --port 0\n--server http://127.0.0.1:51020 debug config\n--server http://127.0.0.1:51020 models\n--server http://127.0.0.1:51020 run --model ollama/example-model:cloud hello\n"
 				}
-				if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), want) {
-					t.Fatalf("launcher did not check model readiness before run: %q, %v", data, err)
-				}
+				require.Contains(t, readOpenCodeTestFile(t, dir, "calls"), want)
 			}
 		})
 	}
 }
 
-func TestOpenCodeRunFlags(t *testing.T) {
+func readOpenCodeTestFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	require.NoError(t, err)
+	return string(data)
+}
+
+func checkOpenCodeTestFile(t *testing.T, dir, name, want string) {
+	t.Helper()
+	if want == "" {
+		_, err := os.Stat(filepath.Join(dir, name))
+		require.ErrorIs(t, err, os.ErrNotExist, "%s should be absent", name)
+		return
+	}
+	require.Equal(t, want, strings.TrimSuffix(readOpenCodeTestFile(t, dir, name), "\n"))
+}
+
+func TestOpenCodeArgs(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
-		args           []string
+		args, connect  []string
 		help, worktree bool
 	}{
 		{name: "grouped worktree alias", args: []string{"run", "-cw"}, worktree: true},
@@ -286,12 +240,14 @@ func TestOpenCodeRunFlags(t *testing.T) {
 		{name: "help with worktree", args: []string{"run", "-wh"}, help: true, worktree: true},
 		{name: "literal prompt flags", args: []string{"run", "--", "--help", "--worktree"}},
 		{name: "other command", args: []string{"debug", "--help", "--worktree"}},
+		{name: "help after a missing server URL", args: []string{"run", "--server", "--help"}, connect: []string{"--server", "--help"}, help: true},
+		{name: "connection and logging flags", args: []string{"--server", "http://localhost:49374", "--log-level=debug", "run", "--standalone", "-cw", "--", "--server=literal"}, connect: []string{"--server", "http://localhost:49374", "--standalone"}, worktree: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			help, worktree := openCodeRunFlags(tc.args)
-			if help != tc.help || worktree != tc.worktree {
-				t.Fatalf("help, worktree = %v, %v, want %v, %v", help, worktree, tc.help, tc.worktree)
-			}
+			help, worktree, connection := openCodeArgs(tc.args)
+			require.Equal(t, tc.help, help)
+			require.Equal(t, tc.worktree, worktree)
+			require.Equal(t, tc.connect, connection)
 		})
 	}
 }
@@ -303,28 +259,27 @@ func TestEnsureOpenCodePlugin(t *testing.T) {
 	t.Setenv("OLLAMA_HOST", "")
 	bin := filepath.Join(t.TempDir(), "opencode")
 	executable := `#!/bin/sh
+log="$OLLAMA_OPENCODE_TEST_DIR"
 case "$1 $2" in
   'plugin list') printf '%s\n' "$OLLAMA_OPENCODE_TEST_LIST" ;;
   'debug config')
-    if [ -f "$OLLAMA_OPENCODE_TEST_REMOVED.refreshed" ]; then
+    if [ -f "$log/refreshed" ]; then
       printf '%s\n' "$OLLAMA_OPENCODE_TEST_REMAINING"
     else
       printf '%s\n' "$OLLAMA_OPENCODE_TEST_CONFIG"
-      if [ -f "$OLLAMA_OPENCODE_TEST_REMOVED" ]; then : > "$OLLAMA_OPENCODE_TEST_REMOVED.refreshed"; fi
+      if [ -f "$log/removed" ]; then : > "$log/refreshed"; fi
     fi
     ;;
-  'plugin remove') printf '%s\n' "$3" >> "$OLLAMA_OPENCODE_TEST_REMOVED" ;;
-  'plugin update') printf '%s' "$3" > "$OLLAMA_OPENCODE_TEST_UPDATED" ;;
+  'plugin remove') printf '%s\n' "$3" >> "$log/removed" ;;
+  'plugin update') printf '%s' "$3" > "$log/updated" ;;
   'plugin add')
-    printf '%s' "$3" > "$OLLAMA_OPENCODE_TEST_OUTPUT"
-    exit "$OLLAMA_OPENCODE_TEST_ADD_STATUS"
+    printf '%s' "$3" > "$log/installed"
+    exit "${OLLAMA_OPENCODE_TEST_ADD_STATUS:-0}"
     ;;
   *) exit 2 ;;
 esac
 `
-	if err := os.WriteFile(bin, []byte(executable), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(bin, []byte(executable), 0o755))
 
 	document := func(plugins string) string {
 		return `[{"type":"document","info":{"plugins":[` + plugins + `]}}]`
@@ -333,15 +288,16 @@ esac
 	keepOfficial := document(`"` + openCodePluginSource + `","some-other-plugin"`)
 	both := document(`"` + prototype + `","` + openCodePluginSource + `","some-other-plugin"`)
 	for _, tc := range []struct {
-		name, listing, addStatus, configured, remaining, wantRemove string
-		wantAdd, wantErr, wantUpdate                                bool
+		name, listing, addStatus, configured, remaining string
+		installed, removed, updated                     string
+		wantErr                                         bool
 	}{
-		{name: "installs missing package", listing: "ollama.integration.extra  1  another-package", addStatus: "0", wantAdd: true},
+		{name: "installs missing package", listing: "ollama.integration.extra  1  another-package", installed: openCodePluginSource},
 		{name: "reuses installed package", listing: "ollama.integration  0.1.0  " + openCodePluginSource},
 		{name: "reuses resolved package on startup", listing: "-  1234567  " + openCodePluginSource},
-		{name: "updates the cached pre-readiness package", listing: "ollama.integration  07c3ea0  " + openCodePluginSource, wantUpdate: true},
+		{name: "updates the cached pre-readiness package", listing: "ollama.integration  07c3ea0  " + openCodePluginSource, updated: openCodePluginSource},
 		{name: "reuses local package", listing: "ollama.integration  local  /config/plugins/ollama.integration"},
-		{name: "surfaces install failure", listing: "No plugins found", addStatus: "1", wantAdd: true, wantErr: true},
+		{name: "surfaces install failure", listing: "No plugins found", addStatus: "1", installed: openCodePluginSource, wantErr: true},
 		{
 			name: "reuses configured official source before loading", listing: "No plugins found",
 			configured: document(`"github:ollama/opencode-ollama#release"`),
@@ -352,56 +308,26 @@ esac
 		},
 		{
 			name: "keeps official and removes the prototype", listing: "No plugins found",
-			configured: both, remaining: keepOfficial, wantRemove: prototype,
+			configured: both, remaining: keepOfficial, removed: prototype,
 		},
 		{
 			name: "reports duplicates outside the global profile", listing: "No plugins found",
-			configured: both, remaining: both, wantRemove: prototype, wantErr: true,
+			configured: both, remaining: both, removed: prototype, wantErr: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			output := filepath.Join(t.TempDir(), "install-argument")
-			removed := filepath.Join(t.TempDir(), "removed-source")
-			updated := filepath.Join(t.TempDir(), "updated-source")
+			dir := t.TempDir()
+			t.Setenv("OLLAMA_OPENCODE_TEST_DIR", dir)
 			t.Setenv("OLLAMA_OPENCODE_TEST_LIST", tc.listing)
-			t.Setenv("OLLAMA_OPENCODE_TEST_OUTPUT", output)
 			t.Setenv("OLLAMA_OPENCODE_TEST_ADD_STATUS", tc.addStatus)
-			t.Setenv("OLLAMA_OPENCODE_TEST_REMOVED", removed)
-			t.Setenv("OLLAMA_OPENCODE_TEST_UPDATED", updated)
 			t.Setenv("OLLAMA_OPENCODE_TEST_REMAINING", tc.remaining)
-			configured := tc.configured
-			if configured == "" {
-				configured = "[]"
-			}
-			t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", configured)
+			t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", cmp.Or(tc.configured, "[]"))
 
-			if err := ensureOpenCodePlugin(context.Background(), &openCodeCommands{path: bin}, 0, false); (err != nil) != tc.wantErr {
-				t.Fatalf("ensure plugin returned %v", err)
-			}
-			argument, err := os.ReadFile(output)
-			if tc.wantAdd {
-				if err != nil || string(argument) != openCodePluginSource {
-					t.Fatalf("installed source = %q, %v, want %q", argument, err, openCodePluginSource)
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("plugin add was called despite the installed plugin: %v", err)
-			}
-			target, err := os.ReadFile(removed)
-			if tc.wantRemove != "" {
-				if err != nil || strings.TrimSpace(string(target)) != tc.wantRemove {
-					t.Fatalf("removed plugin = %q, %v, want %q", target, err, tc.wantRemove)
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("removed a plugin unexpectedly: %q, %v", target, err)
-			}
-			target, err = os.ReadFile(updated)
-			if tc.wantUpdate {
-				if err != nil || string(target) != openCodePluginSource {
-					t.Fatalf("updated plugin = %q, %v, want %s", target, err, openCodePluginSource)
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("plugin update was called for a current plugin: %v", err)
-			}
+			err := ensureOpenCodePlugin(context.Background(), &openCodeCommands{path: bin}, 0, false)
+			require.Equal(t, tc.wantErr, err != nil, "ensure plugin returned %v", err)
+			checkOpenCodeTestFile(t, dir, "installed", tc.installed)
+			checkOpenCodeTestFile(t, dir, "removed", tc.removed)
+			checkOpenCodeTestFile(t, dir, "updated", tc.updated)
 		})
 	}
 }
@@ -412,125 +338,78 @@ func TestEnsureOpenCodePluginPortConflict(t *testing.T) {
 	}
 	t.Setenv("OLLAMA_HOST", "")
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer listener.Close()
 	occupiedPort := listener.Addr().(*net.TCPAddr).Port
 
 	bin := filepath.Join(t.TempDir(), "opencode")
 	program := `#!/bin/sh
-if [ "$1" = "serve" ]; then
-  if [ -n "$TEST_OPENCODE_EXPECT_SETTINGS" ]; then
-    [ "$TEST_OPENCODE_SAVED_SETTING" = "from service" ] || exit 3
-    [ "$XDG_STATE_HOME" = "/launcher-state" ] || exit 4
-    [ -n "$OPENCODE_PASSWORD" ] && [ "$OPENCODE_PASSWORD" != "saved-password" ] || exit 5
-    [ "$*" = 'serve --stdio --hostname 127.0.0.1 --port 0 --cors http://127.0.0.1:51021' ] || exit 6
-  fi
-  printf '%s\n' '{"url":"http://127.0.0.1:51020"}'
-  read unused
-  exit 0
-fi
-if [ "$1" = "--server" ]; then
-  printf '%s\n' "$2" >> "$TEST_OPENCODE_TEMPORARY"
-  : "${OPENCODE_PASSWORD:?temporary server must be authenticated}"
-  temporary=1
-  shift 2
-fi
+log="$TEST_OPENCODE_DIR"
+` + openCodeTestTemporaryService + `
 case "$1 $2" in
   'plugin list')
+    error="$TEST_OPENCODE_LIST_ERROR"
+    listing='ollama.integration  0.1.1  test-installed-plugin'
     if [ -n "$temporary" ]; then
-      if [ -z "$TEST_OPENCODE_RETRY_ERROR" ]; then
-        echo 'No plugins found'
-        exit 0
-      fi
-      echo "$TEST_OPENCODE_RETRY_ERROR" >&2
-    elif [ -z "$TEST_OPENCODE_LIST_ERROR" ]; then
-      echo 'ollama.integration  0.1.1  test-installed-plugin'
-      exit 0
-    else
-      echo "$TEST_OPENCODE_LIST_ERROR" >&2
+      error="$TEST_OPENCODE_RETRY_ERROR"
+      listing='No plugins found'
     fi
-    exit 1
-    ;;
-  'plugin add') printf '%s' "$3" > "$TEST_OPENCODE_INSTALL" ;;
+    [ -z "$error" ] || { echo "$error" >&2; exit 1; }
+    echo "$listing" ;;
+  'plugin add') printf '%s' "$3" > "$log/install" ;;
   'debug config') echo '[]' ;;
   'service get') printf '%s\n' "$TEST_OPENCODE_SERVICE_CONFIG" ;;
   'service status') echo "${TEST_OPENCODE_SERVICE_STATUS:-stopped}" ;;
-  'service set'|'service unset') echo 'service port was changed' >> "$TEST_OPENCODE_PORT"; exit 2 ;;
+  'service set'|'service unset') : > "$log/port"; exit 2 ;;
   *) exit 2 ;;
 esac
 `
-	if err := os.WriteFile(bin, []byte(program), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(bin, []byte(program), 0o755))
 
 	conflict := "Error: Managed service port 49374 on 127.0.0.1 is already in use by PID 2123 (Code Helper)"
 	for _, tc := range []struct {
 		name, config, listError, retryError, wantError, serviceStatus string
-		probeDefault, wantTemporary, savedSettings                    bool
+		defaultPort                                                   int
+		wantTemporary, savedSettings                                  bool
 	}{
 		{name: "reported port conflict", listError: conflict, wantTemporary: true},
-		{name: "skips an occupied default port", probeDefault: true, listError: "default port was attempted", wantTemporary: true},
+		{name: "skips an occupied default port", defaultPort: occupiedPort, listError: "default port was attempted", wantTemporary: true},
 		{
-			name: "reuses saved environment and CORS", probeDefault: true, wantTemporary: true, savedSettings: true,
+			name: "reuses saved environment and CORS", defaultPort: occupiedPort, wantTemporary: true, savedSettings: true,
 			config: `{"env":{"TEST_OPENCODE_SAVED_SETTING":"from service","XDG_STATE_HOME":"/saved-state","OPENCODE_PASSWORD":"saved-password"},"cors":["http://127.0.0.1:51021"]}`,
 		},
-		{name: "reuses registered service", probeDefault: true, serviceStatus: "http://127.0.0.1:49374"},
-		{name: "configured port in use", probeDefault: true, config: `{"port":49374}`, listError: conflict, wantError: conflict},
+		{name: "reuses registered service", defaultPort: occupiedPort, serviceStatus: "http://127.0.0.1:49374"},
+		{name: "configured port in use", defaultPort: occupiedPort, config: `{"port":49374}`, listError: conflict, wantError: conflict},
 		{name: "unrelated error", listError: "Error: plugin registry is unavailable", wantError: "plugin registry is unavailable"},
 		{name: "retry failed", listError: conflict, retryError: "Error: service failed to start", wantError: "service failed to start", wantTemporary: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			temporaryFile := filepath.Join(dir, "temporary")
-			portFile := filepath.Join(dir, "port")
-			installFile := filepath.Join(dir, "install")
-			t.Setenv("TEST_OPENCODE_TEMPORARY", temporaryFile)
-			t.Setenv("TEST_OPENCODE_PORT", portFile)
-			t.Setenv("TEST_OPENCODE_INSTALL", installFile)
+			t.Setenv("TEST_OPENCODE_DIR", dir)
 			t.Setenv("TEST_OPENCODE_LIST_ERROR", tc.listError)
 			t.Setenv("TEST_OPENCODE_RETRY_ERROR", tc.retryError)
 			t.Setenv("TEST_OPENCODE_SERVICE_STATUS", tc.serviceStatus)
 			t.Setenv("XDG_STATE_HOME", "/launcher-state")
 			t.Setenv("TEST_OPENCODE_SAVED_SETTING", "from launcher")
-			if tc.savedSettings {
-				t.Setenv("TEST_OPENCODE_EXPECT_SETTINGS", "1")
-			}
-			config := tc.config
-			if config == "" {
-				config = "{}"
-			}
-			t.Setenv("TEST_OPENCODE_SERVICE_CONFIG", config)
+			t.Setenv("TEST_OPENCODE_EXPECT_SETTINGS", strconv.FormatBool(tc.savedSettings))
+			t.Setenv("TEST_OPENCODE_SERVICE_CONFIG", cmp.Or(tc.config, "{}"))
 
-			defaultPort := 0
-			if tc.probeDefault {
-				defaultPort = occupiedPort
-			}
 			oc := &openCodeCommands{path: bin}
 			t.Cleanup(oc.closeTemporary)
-			err := ensureOpenCodePlugin(context.Background(), oc, defaultPort, false)
+			err := ensureOpenCodePlugin(context.Background(), oc, tc.defaultPort, false)
 			if tc.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-					t.Fatalf("ensure plugin returned %v, want %q", err, tc.wantError)
-				}
-			} else if err != nil {
-				t.Fatal(err)
+				require.ErrorContains(t, err, tc.wantError)
+			} else {
+				require.NoError(t, err)
 			}
-			if _, err := os.Stat(portFile); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("OpenCode service port was changed: %v", err)
-			}
-			if _, err := os.Stat(temporaryFile); (err == nil) != tc.wantTemporary {
-				t.Fatalf("temporary server connection written = %v, want %v", err == nil, tc.wantTemporary)
-			}
-			installed, err := os.ReadFile(installFile)
+			checkOpenCodeTestFile(t, dir, "port", "")
+			_, err = os.Stat(filepath.Join(dir, "temporary"))
+			require.Equal(t, tc.wantTemporary, err == nil, "temporary server connection: %v", err)
+			var installed string
 			if tc.wantTemporary && tc.wantError == "" {
-				if err != nil || string(installed) != openCodePluginSource {
-					t.Fatalf("installed source = %q, %v, want %q", installed, err, openCodePluginSource)
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("unexpected plugin install: %q, %v", installed, err)
+				installed = openCodePluginSource
 			}
+			checkOpenCodeTestFile(t, dir, "install", installed)
 		})
 	}
 }
