@@ -13,11 +13,176 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/spf13/cobra"
 )
+
+func TestLaunchCmdOpenCodeV1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell wrapper")
+	}
+	for _, tc := range []struct {
+		name, model, recent, wantModel string
+		empty                          bool
+	}{
+		{name: "open with an installed agent model", wantModel: "local:latest"},
+		{name: "reuse the recent Ollama model", recent: "previous:7b", wantModel: "previous:7b"},
+		{name: "fall back when the recent model disappeared", recent: "removed:latest", wantModel: "local:latest"},
+		{name: "open without installed models", empty: true},
+		{name: "open with the requested model", model: "local", recent: "previous:7b", wantModel: "local:latest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			withInteractiveSession(t, true)
+			withLauncherHooks(t)
+			DefaultMultiSelectorWithUpdates = nil
+			DefaultMultiSelector = func(_ string, _ []SelectionItem, _ []string) ([]string, error) {
+				t.Fatal("launch opened Ollama's model picker")
+				return nil, nil
+			}
+			if tc.recent != "" {
+				statePath, err := openCodeStatePath()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				state := fmt.Sprintf(`{"recent":[{"providerID":"opencode","modelID":"big-pickle"},{"providerID":"ollama","modelID":%q}]}`, tc.recent)
+				if err := os.WriteFile(statePath, []byte(state), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var loadRequests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/experimental/model-recommendations":
+					fmt.Fprint(w, `{"recommendations":[{"model":"local","context_length":131072,"max_output_tokens":1024}]}`)
+				case "/api/tags":
+					if tc.empty {
+						fmt.Fprint(w, `{"models":[]}`)
+					} else {
+						fmt.Fprint(w, `{"models":[
+							{"name":"embedding:latest","capabilities":["embedding"]},
+							{"name":"remote-alias:latest","remote_model":"cloud-backend","capabilities":["completion","tools"]},
+							{"name":"previous:7b","capabilities":["completion"]},
+							{"name":"local:latest","capabilities":["completion","tools"],"details":{"context_length":131072}}
+						]}`)
+					}
+				case "/api/show":
+					fmt.Fprint(w, `{}`)
+				case "/api/status":
+					fmt.Fprint(w, `{"cloud":{"disabled":true}}`)
+				case "/api/generate":
+					loadRequests.Add(1)
+					var request api.GenerateRequest
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+						t.Errorf("decode model load: %v", err)
+					} else if request.Model != tc.wantModel || request.Prompt != "" {
+						t.Errorf("expected a load-only request for %q, got model %q with prompt %q", tc.wantModel, request.Model, request.Prompt)
+					}
+					fmt.Fprint(w, `{"done":true,"done_reason":"load"}`)
+				case "/api/ps":
+					fmt.Fprintf(w, `{"models":[{"name":%q,"context_length":65536}]}`, tc.wantModel)
+				default:
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+
+			bin := t.TempDir()
+			output := filepath.Join(bin, "inline-config")
+			t.Setenv("PATH", bin)
+			t.Setenv("TEST_OPENCODE_INLINE", output)
+			t.Setenv("TEST_OPENCODE_MODEL", tc.wantModel)
+			script := `#!/bin/sh
+if [ "$1" = --version ]; then
+    echo '1.19.3'
+    exit 0
+fi
+if [ -n "$TEST_OPENCODE_MODEL" ]; then
+    [ "$#" = 2 ] && [ "$1" = --model ] && [ "$2" = "ollama/$TEST_OPENCODE_MODEL" ] || exit 2
+else
+    [ "$#" = 0 ] || exit 3
+fi
+printf '%s' "$OPENCODE_CONFIG_CONTENT" > "$TEST_OPENCODE_INLINE"
+`
+			if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var stderr strings.Builder
+			cmd := LaunchCmd(func(*cobra.Command, []string) error {
+				if tc.model == "" && stderr.String() != "Starting OpenCode...\n" {
+					t.Errorf("startup message before server check = %q", stderr.String())
+				}
+				return nil
+			}, nil)
+			cmd.SetErr(&stderr)
+			args := []string{"opencode"}
+			if tc.model != "" {
+				args = append(args, "--model", tc.model)
+			}
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.empty {
+				if len(data) != 0 {
+					t.Fatalf("unexpected config for an empty Ollama catalog: %s", data)
+				}
+				if count := loadRequests.Load(); count != 0 {
+					t.Fatalf("empty catalog triggered %d model loads", count)
+				}
+				return
+			}
+			if count := loadRequests.Load(); count != 1 {
+				t.Fatalf("launch triggered %d model loads, want one", count)
+			}
+			var config struct {
+				Model    *string
+				Provider map[string]struct {
+					Options struct{ BaseURL string }
+					Models  map[string]struct {
+						Limit struct{ Context, Input, Output int }
+					}
+				}
+			}
+			if err := json.Unmarshal(data, &config); err != nil {
+				t.Fatal(err)
+			}
+			provider := config.Provider["ollama"]
+			_, ok := provider.Models["local:latest"]
+			if !ok || provider.Options.BaseURL != server.URL+"/v1" {
+				t.Fatalf("missing Ollama provider or installed model: %s", data)
+			}
+			if _, found := provider.Models["remote-alias:latest"]; found && tc.model == "" {
+				t.Fatalf("plain launch exposed a remote alias with Cloud disabled: %s", data)
+			}
+			if config.Model == nil || *config.Model != "ollama/"+tc.wantModel {
+				t.Fatalf("expected to open with Ollama model %q in %s", tc.wantModel, data)
+			}
+			limit := provider.Models[tc.wantModel].Limit
+			wantOutput := 8192
+			if tc.wantModel == "local:latest" {
+				wantOutput = 1024
+			}
+			if limit.Context != 65536 || limit.Input != 65536 || limit.Output != wantOutput {
+				t.Fatalf("unexpected V1 launch config: %s", data)
+			}
+		})
+	}
+}
 
 func TestOpenCodeRunContentLoadedContext(t *testing.T) {
 	for _, fromEdit := range []bool{false, true} {
@@ -28,7 +193,7 @@ func TestOpenCodeRunContentLoadedContext(t *testing.T) {
 				{Name: "other", ContextLength: 65536, MaxOutputTokens: 4096},
 				{Name: "cloud-alias", Remote: true, ContextLength: 262144, MaxOutputTokens: 32768},
 			}
-			o := &OpenCode{}
+			o := &openCodeV1{}
 			var loaded []string
 			previous := openCodeLoadedContextLength
 			openCodeLoadedContextLength = func(name string) (int, error) {
@@ -83,66 +248,13 @@ func TestOpenCodeRunContentSkipsCloud(t *testing.T) {
 		{Name: "glm-5:cloud", ContextLength: 202752, MaxOutputTokens: 131072},
 		{Name: "cloud-alias", Remote: true, ContextLength: 131072, MaxOutputTokens: 8192},
 	} {
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		models := []LaunchModel{primary, {Name: "local", ContextLength: 32768}}
 		before := o.resolveContent(primary.Name, models)
 		after, err := o.runContent(primary.Name, models)
 		if err != nil || after != before {
 			t.Fatalf("cloud config changed: %s, %v", after, err)
 		}
-	}
-}
-
-func TestOpenCodeRunContentV2Config(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	previous := openCodeLoadedContextLength
-	openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
-	t.Cleanup(func() { openCodeLoadedContextLength = previous })
-	openCodeReadConfig = func() ([]byte, error) {
-		// V2 debug config returns normalized sources in increasing priority order.
-		return []byte(`[
-			{"type":"document","info":{"providers":{"ollama":{"models":{"local:latest":{"limit":{"input":1024,"output":512}}}}}}},
-			{"type":"directory","path":"/scratch/.opencode"},
-			{"type":"document","info":{"providers":{"ollama":{"models":{"local:latest":{"limit":{"input":4096}}}}}}},
-			{"type":"document","info":{"providers":{"other":{"models":{"local:latest":{"limit":{"output":1}}}}}}}
-		]`), nil
-	}
-	content, err := (&OpenCode{}).runContent("local", []LaunchModel{{Name: "local:latest", ContextLength: 131072}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg struct {
-		Model    string
-		Provider map[string]struct {
-			Models map[string]struct {
-				Limit struct{ Context, Input, Output int }
-			}
-		}
-	}
-	if err := json.Unmarshal([]byte(content), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Model != "ollama/local:latest" {
-		t.Fatalf("selected model = %q", cfg.Model)
-	}
-	limit := cfg.Provider["ollama"].Models["local:latest"].Limit
-	if want := (struct{ Context, Input, Output int }{8192, 4096, 512}); limit != want {
-		t.Fatalf("limit = %+v, want %+v", limit, want)
-	}
-}
-
-func TestOpenCodeConfiguredLimitsV2Reset(t *testing.T) {
-	data := []byte(`[
-		{"type":"document","info":{"providers":{"ollama":{"models":{"local":{"limit":{"input":1024,"output":512}}}}}}},
-		{"type":"document","info":{"providers":{"ollama":{"models":{"local":{"limit":{"input":0,"output":0}}}}}}}
-	]`)
-	limits, err := openCodeConfiguredLimits(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	limit := limits["local"]
-	if limit.Input == nil || *limit.Input != 0 || limit.Output == nil || *limit.Output != 0 {
-		t.Fatalf("higher-priority zero limits did not clear lower-priority caps: %+v", limit)
 	}
 }
 
@@ -177,10 +289,10 @@ func TestOpenCodeRunContentOutputBudget(t *testing.T) {
 		{8192, 0, 131072, 32768, 8192, 2048},
 	} {
 		openCodeLoadedContextLength = func(string) (int, error) { return tt.context, nil }
-		openCodeReadConfig = func() ([]byte, error) {
+		openCodeReadConfig = func(string) ([]byte, error) {
 			return fmt.Appendf(nil, `{"provider":{"ollama":{"models":{"local":{"limit":{"context":131072,"input":%d,"output":%d}}}}}}`, tt.savedInput, tt.savedOutput), nil
 		}
-		content, err := (&OpenCode{}).runContent("local", []LaunchModel{{Name: "local", ContextLength: 131072, MaxOutputTokens: tt.knownOutput}})
+		content, err := (&openCodeV1{}).runContent("local", []LaunchModel{{Name: "local", ContextLength: 131072, MaxOutputTokens: tt.knownOutput}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,8 +320,8 @@ func TestOpenCodeRunContentConfigFailure(t *testing.T) {
 	openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
 	t.Cleanup(func() { openCodeLoadedContextLength = previous })
 	configErr := errors.New("configuration unavailable")
-	openCodeReadConfig = func() ([]byte, error) { return nil, configErr }
-	content, err := (&OpenCode{}).runContent("local", []LaunchModel{{Name: "local"}})
+	openCodeReadConfig = func(string) ([]byte, error) { return nil, configErr }
+	content, err := (&openCodeV1{}).runContent("local", []LaunchModel{{Name: "local"}})
 	if content != "" || !errors.Is(err, configErr) {
 		t.Fatalf("configuration failure allowed launch or lost its cause: %q, %v", content, err)
 	}
@@ -264,7 +376,8 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 			openCodeReadConfig = readOpenCodeConfig
 			var err error
 			stderr := captureStderr(t, func() {
-				err = (&OpenCode{}).Run("local", []LaunchModel{{Name: "local"}}, nil)
+				runner := &openCodeV1{binary: openCodeBinary{path: filepath.Join(dir, "opencode"), version: "v1.19.3"}}
+				err = runner.Run("local", []LaunchModel{{Name: "local"}}, nil)
 			})
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
@@ -296,7 +409,7 @@ func TestOpenCodeReadConfigBoundsDescendantWait(t *testing.T) {
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	started := time.Now()
-	_, err := readOpenCodeConfig()
+	_, err := readOpenCodeConfig(filepath.Join(dir, "opencode"))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lookup error = %v, want deadline exceeded", err)
 	}
@@ -311,7 +424,7 @@ func TestOpenCodeRunContentUnknownAllocationKeepsConfig(t *testing.T) {
 	openCodeLoadedContextLength = func(string) (int, error) { return 0, nil }
 	t.Cleanup(func() { openCodeLoadedContextLength = previous })
 	for _, knownOutput := range []int{0, 4096} {
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		models := []LaunchModel{{Name: "local", ContextLength: 131072, MaxOutputTokens: knownOutput}}
 		before := o.resolveContent("local", models)
 		warning := captureStderr(t, func() {
@@ -332,7 +445,7 @@ func TestOpenCodeRunContentLoadFailurePreservesCause(t *testing.T) {
 	loadErr := errors.New("model requires more system memory")
 	openCodeLoadedContextLength = func(string) (int, error) { return 0, loadErr }
 	t.Cleanup(func() { openCodeLoadedContextLength = previous })
-	content, err := (&OpenCode{}).runContent("local", []LaunchModel{{Name: "local"}})
+	content, err := (&openCodeV1{}).runContent("local", []LaunchModel{{Name: "local"}})
 	if content != "" || !errors.Is(err, loadErr) || !strings.Contains(err.Error(), "local") {
 		t.Fatalf("load error lost its cause or allowed launch: %q, %v", content, err)
 	}
@@ -348,14 +461,14 @@ func TestOpenCodeRunContentLatestAlias(t *testing.T) {
 		return 8192, nil
 	}
 	t.Cleanup(func() { openCodeLoadedContextLength = previous })
-	openCodeReadConfig = func() ([]byte, error) {
+	openCodeReadConfig = func(string) ([]byte, error) {
 		return []byte(`{"provider":{"ollama":{"models":{
 			"local":{"limit":{"input":4096,"output":1024}},
 			"local:latest":{"limit":{"input":16384,"output":8192}},
 			"local:7b":{"limit":{"input":128,"output":32}}
 		}}}}`), nil
 	}
-	content, err := (&OpenCode{}).runContent("local", []LaunchModel{{Name: "local:latest"}})
+	content, err := (&openCodeV1{}).runContent("local", []LaunchModel{{Name: "local:latest"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +499,7 @@ func TestOpenCodeConfigureOnlySkipsLoad(t *testing.T) {
 	t.Cleanup(func() {
 		openCodeLoadedContextLength, DefaultConfirmPrompt = previousLoad, previousConfirm
 	})
-	o := &OpenCode{}
+	o := &openCodeV1{}
 	models := []LaunchModel{{Name: "local", ContextLength: 131072}}
 	if err := o.Edit(models); err != nil {
 		t.Fatal(err)
@@ -419,7 +532,11 @@ func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 		openCodeReadConfig = previousReadConfig
 	})
 	models := []LaunchModel{{Name: "local"}, {Name: "other"}}
-	o := &OpenCode{}
+	path, ok := findOpenCode()
+	if !ok {
+		t.Fatal("test OpenCode executable is missing")
+	}
+	o := &openCodeV1{binary: openCodeBinary{path: path, version: "v1.18.35"}}
 	before := o.resolveContent("local", models)
 	checkChild := func(content string, args []string) {
 		t.Helper()
@@ -465,7 +582,7 @@ func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 		})
 	}
 	openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
-	openCodeReadConfig = func() ([]byte, error) { return []byte(`{}`), nil }
+	openCodeReadConfig = func(string) ([]byte, error) { return []byte(`{}`), nil }
 	models[0].Name = "local:latest"
 	content, err := o.runContent("local", models)
 	if err != nil {
@@ -477,85 +594,11 @@ func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 	if err := o.Run("local", models, nil); err != nil {
 		t.Fatal(err)
 	}
-	checkChild(content, nil)
-}
-
-func TestOpenCodeRunArgsByVersion(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses a POSIX shell fake executable")
-	}
-	setTestHome(t, t.TempDir())
-	bin := t.TempDir()
-	output := filepath.Join(bin, "env-and-args")
-	t.Setenv("OPENCODE_LAUNCH_TEST_OUTPUT", output)
-	t.Setenv("PATH", bin)
-	script := `#!/bin/sh
-if [ "$1" = "--version" ]; then
-  if [ "$OPENCODE_LAUNCH_TEST_VERSION_EXIT" = "timeout" ]; then
-    exec /bin/sleep 10
-  fi
-  if [ -n "$OPENCODE_LAUNCH_TEST_VERSION_DELAY" ]; then
-    /bin/sleep "$OPENCODE_LAUNCH_TEST_VERSION_DELAY"
-  fi
-  printf '%s\n' "$OPENCODE_LAUNCH_TEST_VERSION"
-  exit "$OPENCODE_LAUNCH_TEST_VERSION_EXIT"
-fi
-printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
-`
-	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	models := []LaunchModel{{Name: "selected:latest", Remote: true}}
-	o := &OpenCode{}
-	content := o.resolveContent("selected", models)
-	for _, tt := range []struct {
-		name, version, versionExit, versionDelay string
-		args                                     []string
-	}{
-		{"v1", "1.18.35", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 before native controls", "1.19.2", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 native controls", "1.19.3", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 branded", "opencode v1.19.4", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v2", "2.1.4", "0", "", []string{"--standalone"}},
-		{"v2 branded", "opencode v2.1.4", "0", "", []string{"--standalone"}},
-		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", "", []string{"--standalone"}},
-		{"slow v2 probe", "2.1.4", "0", "2", []string{"--standalone"}},
-		{"empty version", "", "0", "", nil},
-		{"unknown version", "unknown", "0", "", nil},
-		{"future version", "3.0.0", "0", "", nil},
-		{"failed v1 probe", "opencode v1.19.4", "1", "", nil},
-		{"failed v2 probe", "opencode v2.1.4", "1", "", nil},
-		{"probe timeout", "", "timeout", "", nil},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION", tt.version)
-			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_EXIT", tt.versionExit)
-			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_DELAY", tt.versionDelay)
-			if err := o.Run("selected", models, nil); err != nil {
-				t.Fatal(err)
-			}
-			got, err := os.ReadFile(output)
-			if err != nil {
-				t.Fatal(err)
-			}
-			version := "v" + strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tt.version), "opencode "), "v")
-			if tt.versionExit != "0" {
-				version = ""
-			}
-			versionContent, err := openCodeConfigForVersion(content, version, models)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := strings.Join(append([]string{versionContent}, tt.args...), "\n") + "\n"
-			if string(got) != want {
-				t.Fatalf("child environment and arguments = %q, want %q", got, want)
-			}
-		})
-	}
+	checkChild(content, []string{"--model", "ollama/local:latest"})
 }
 
 type openCodeContentRunner struct {
-	OpenCode
+	openCodeV1
 	content string
 }
 
