@@ -728,6 +728,94 @@ func TestCheckpointReleaseKeepsUnsavedBranch(t *testing.T) {
 	})
 }
 
+func TestCheckpointReleaseSavedBranches(t *testing.T) {
+	for _, state := range []string{"saved", "removed", "different_prefix", "prefix_only", "longer_only"} {
+		t.Run(state, func(t *testing.T) {
+			root := t.TempDir()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				mlx.Scoped(func() {
+					c := newPrefixCache(checkpointTestCaches())
+					defer c.close()
+					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					defer r.checkpoints.close()
+					conversations := [][]int32{{1, 2, 3}, {1, 20, 30}}
+					var history *savedCheckpoint
+					for i, tokens := range conversations {
+						s := c.beginScore(tokens, nil)
+						checkpointTestFeed(c.caches, s.remaining)
+						s.close()
+						r.checkpoints.completed(s)
+						if err := r.flushCheckpoints(ctx); err != nil {
+							t.Fatal(err)
+						}
+						if i == 0 {
+							history = r.checkpoints.open(c).saved[0]
+						}
+					}
+					if len(r.checkpoints.pending) != 1 || !r.checkpoints.current(c).canRelease() {
+						t.Fatal("expected only the latest saved request to remain pending")
+					}
+					switch state {
+					case "removed":
+						if err := os.Remove(history.file.Path()); err != nil {
+							t.Fatal(err)
+						}
+					case "different_prefix":
+						history.record.Keys = []trieKey{9, 2, 3}
+					case "prefix_only":
+						history.record.Keys = []trieKey{1, 2}
+					case "longer_only":
+						history.record.Keys = []trieKey{1, 2, 3, 4}
+					}
+					want := []int(nil)
+					if state == "saved" {
+						want = []int{0}
+					}
+					slots := []*prefixCache{c}
+					if victims := r.checkpoints.savedVictims(slots, slots, nil); !slices.Equal(victims, want) {
+						t.Fatalf("saved victims = %v, want %v", victims, want)
+					}
+					r.checkpoints.idleAge = 0
+					if len(want) > 0 && r.checkpoints.timer() == nil {
+						t.Fatal("saved branches did not schedule idle release")
+					}
+					release := r.checkpoints.maintain(slots)
+					if !slices.Equal(release, want) {
+						t.Fatalf("idle release = %v, want %v", release, want)
+					}
+					if len(release) == 0 {
+						return
+					}
+					d := r.checkpoints.open(c)
+					r.checkpoints.release(slots, release)
+					if c.root != nil || c.minCacheOffset() != 0 {
+						t.Fatal("release retained resident history")
+					}
+					for _, tokens := range conversations {
+						restore := d.restore(c, tokens, nil, len(tokens), 0)
+						if restore == nil {
+							t.Fatalf("released conversation %v has no disk restore point", tokens)
+						}
+						if _, err := restore.stepAll(ctx); err != nil {
+							t.Fatal(err)
+						}
+						if err := restore.commit(); err != nil {
+							t.Fatal(err)
+						}
+						s := c.beginScore(tokens, nil)
+						if len(s.remaining) != 0 {
+							t.Fatalf("restored conversation %v needs reprocessing: %v", tokens, s.remaining)
+						}
+						s.close()
+					}
+				})
+			})
+		})
+	}
+}
+
 func TestCheckpointIdleAfterDiskEviction(t *testing.T) {
 	for _, removal := range []string{"none", "budget", "peer"} {
 		t.Run(removal, func(t *testing.T) {

@@ -647,6 +647,18 @@ func (d *checkpointCache) restore(c *prefixCache, inputs []int32, items []mediaI
 	return &checkpointRestore{store: d, saved: best, cache: c, started: time.Now()}
 }
 
+func (r checkpointRecord) matchesNode(node *trieNode) bool {
+	if len(r.Keys) != node.endOffset {
+		return false
+	}
+	for n := node; n.parent != nil; n = n.parent {
+		if !slices.Equal(r.Keys[n.startOffset():n.endOffset], n.tokens) {
+			return false
+		}
+	}
+	return true
+}
+
 func (r checkpointRecord) matchesMedia(items []mediaItem, end int) bool {
 	i := 0
 	for _, item := range items {

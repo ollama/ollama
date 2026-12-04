@@ -238,14 +238,7 @@ func (p *runnerCheckpoints) maintain(slots []*prefixCache) []int {
 			}
 			alreadySaved := false
 			for _, saved := range q.store.saved {
-				if len(saved.record.Keys) != node.endOffset || !slices.Equal(saved.record.Media, media) {
-					continue
-				}
-				matches := true
-				for n := node; n.parent != nil && matches; n = n.parent {
-					matches = slices.Equal(saved.record.Keys[n.startOffset():n.endOffset], n.tokens)
-				}
-				if !matches {
+				if !saved.record.matchesNode(node) || !slices.Equal(saved.record.Media, media) {
 					continue
 				}
 				if _, err := os.Stat(saved.file.Path()); err == nil {
@@ -313,17 +306,24 @@ func (p *runnerCheckpoints) canRelease(c *prefixCache) bool {
 			return false
 		}
 	}
-	// A saved endpoint does not cover sibling conversations or a longer reply
-	// retained past this request. Leave those to ordinary node eviction.
-	for n := c.root; n != nil; n = n.children[0] {
-		if n == q.tip {
-			return len(n.children) == 0
+	// Historical saves leave the pending queue. Check the disk index for every
+	// branch endpoint; saving the latest request alone does not cover siblings.
+	saved := true
+	walkNodes(c.root, func(n *trieNode) bool {
+		if len(n.children) > 0 || n == q.tip {
+			return true
 		}
-		if len(n.children) != 1 {
-			return false
+		for _, s := range q.store.saved {
+			if s.record.matchesNode(n) {
+				if _, err := os.Stat(s.file.Path()); err == nil {
+					return true
+				}
+			}
 		}
-	}
-	return false
+		saved = false
+		return false
+	})
+	return saved
 }
 
 func (q *pendingCheckpoint) canRelease() bool {
