@@ -760,6 +760,39 @@ func TestCodexDesktopRoutesAutoReviewToConfiguredOllamaModel(t *testing.T) {
 	}
 }
 
+func TestCodexDesktopReportsInvalidAutoReviewResponse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, autoReviewJSONResponse(`{"outcome":"untrusted model output"}`))
+	}))
+	defer upstream.Close()
+
+	catalog := writeCatalogWithAutoReview(t, "gemma4:e2b", "gemma4:e2b")
+	handler := newTestCodexDesktop(t, upstream.URL, upstream.URL, catalog)
+	req := httptest.NewRequest(http.MethodPost, CodexDesktopPathPrefix+"/v1/responses",
+		strings.NewReader(`{"model":"codex-auto-review","input":[{"role":"user","content":"review"}]}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502: %s", recorder.Code, recorder.Body)
+	}
+	var response struct {
+		Error struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Error.Code != "invalid_auto_review_response" || response.Error.Message == "" ||
+		strings.Contains(response.Error.Message, "untrusted model output") {
+		t.Fatalf("unexpected bridge error: %s", recorder.Body)
+	}
+}
+
 func TestPrepareAutoReviewRequestSupportsStringContentAndPreservesTools(t *testing.T) {
 	body := []byte(`{"model":"codex-auto-review","tools":[{"type":"function","name":"inspect","description":"Inspect","strict":true,"parameters":{"type":"object"}}],"input":[{"role":"user","content":"review"}]}`)
 	updated, err := prepareAutoReviewRequest(body)
@@ -902,6 +935,61 @@ func TestTransformAutoReviewResponseAcceptsValidatedTextFallback(t *testing.T) {
 			}
 			if changed || !bytes.Equal(transformed, test.body) {
 				t.Fatalf("validated text fallback changed:\n%s", transformed)
+			}
+		})
+	}
+}
+
+func TestTransformAutoReviewResponseNormalizesFencedDecision(t *testing.T) {
+	decision := `{"risk_level":"medium","user_authorization":"low","outcome":"deny","rationale":"The action exceeds the user's authorization."}`
+	fence := "```"
+	for _, tc := range []struct {
+		name  string
+		text  string
+		valid bool
+	}{
+		{"valid", fence + "json\r\n" + decision + "\r\n" + fence, true},
+		{"missing fields", fence + "json\n" + `{"outcome":"allow"}` + "\n" + fence, false},
+		{"prose outside fence", "Decision:\n" + fence + "json\n" + decision + "\n" + fence, false},
+		{"multiple decisions", fence + "json\n" + decision + "\n" + decision + "\n" + fence, false},
+		{"invalid outcome", fence + "json\n" + strings.Replace(decision, `"deny"`, `"maybe"`, 1) + "\n" + fence, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jsonBody := fmt.Sprintf(`{"status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}]}`, tc.text)
+			for _, format := range []struct {
+				contentType string
+				body        []byte
+			}{
+				{"application/json", []byte(jsonBody)},
+				{"text/event-stream", autoReviewTextEventStream(t, tc.text)},
+			} {
+				t.Run(format.contentType, func(t *testing.T) {
+					body, changed, err := transformAutoReviewResponse(format.body, format.contentType)
+					if !tc.valid {
+						if err == nil {
+							t.Fatal("invalid decision accepted")
+						}
+						return
+					}
+					if err != nil || !changed {
+						t.Fatalf("changed = %v, error = %v", changed, err)
+					}
+					if bytes.Contains(body, []byte(fence)) {
+						t.Fatalf("fence leaked into response: %s", body)
+					}
+					encoded, err := json.Marshal(decision)
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantCopies := 1
+					if format.contentType == "text/event-stream" {
+						// Delta, text done, content part done, item done, completed.
+						wantCopies = 5
+					}
+					if got := bytes.Count(body, encoded); got != wantCopies {
+						t.Fatalf("got %d copies of the original decision, want %d: %s", got, wantCopies, body)
+					}
+				})
 			}
 		})
 	}
