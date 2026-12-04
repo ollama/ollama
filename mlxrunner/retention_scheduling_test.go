@@ -62,6 +62,19 @@ func TestSnapshotLimitBeforeObservation(t *testing.T) {
 	}
 }
 
+func TestSnapshotLimitUsesMLXCacheLimit(t *testing.T) {
+	t.Setenv("OLLAMA_MLX_CACHE_LIMIT", "1073741824")
+	r := &Runner{parallel: 4}
+	if got := r.snapshotLimit(); got != 1073741824 {
+		t.Fatalf("snapshot limit = %d, want 1073741824", got)
+	}
+
+	t.Setenv("OLLAMA_MLX_CACHE_LIMIT", "")
+	if got, want := r.snapshotLimit(), maxPagedOutBytes/int64(max(1, r.parallel)); got != want {
+		t.Fatalf("snapshot limit = %d, want %d when unset", got, want)
+	}
+}
+
 func TestCancelledAdmissionDoesNotTrimHistory(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		c := nativeRetentionHistory()

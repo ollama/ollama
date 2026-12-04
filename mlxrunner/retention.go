@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/discover"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 )
@@ -46,6 +47,28 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 			}
 		}
 	}
+	cacheLimit := envconfig.MLXCacheLimit()
+	if cacheLimit > 0 {
+		s.r.snapshotLimitBytes = cacheLimit
+		overLimit := false
+		for _, c := range caches {
+			if c == nil {
+				continue
+			}
+			c.limitBytes = cacheLimit
+			overLimit = overLimit || c.pagedOutBytes > cacheLimit
+		}
+		if overLimit {
+			mlx.DefaultStream().Synchronize()
+			for _, c := range caches {
+				if c == nil {
+					continue
+				}
+				c.enforceEvictionPolicy()
+			}
+			mlx.ClearCache()
+		}
+	}
 	var observation discover.MemoryHeadroom
 	var err error
 	if s.memory == nil {
@@ -55,13 +78,17 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		observation, err = s.memory.Read()
 	}
 	if err != nil {
-		s.r.snapshotLimitBytes = maxPagedOutBytes / int64(max(1, s.r.parallel))
+		limit := maxPagedOutBytes / int64(max(1, s.r.parallel))
+		if cacheLimit > 0 {
+			limit = cacheLimit
+		}
+		s.r.snapshotLimitBytes = limit
 		overLimit := false
 		for _, c := range caches {
 			if c == nil {
 				continue
 			}
-			c.limitBytes = s.r.snapshotLimitBytes
+			c.limitBytes = limit
 			overLimit = overLimit || c.pagedOutBytes > c.limitBytes
 		}
 		if overLimit {
@@ -83,12 +110,22 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		}
 		return
 	}
-	s.r.snapshotLimitBytes = math.MaxInt64
-	for _, c := range caches {
-		if c == nil {
-			continue
+	if cacheLimit > 0 {
+		s.r.snapshotLimitBytes = cacheLimit
+		for _, c := range caches {
+			if c == nil {
+				continue
+			}
+			c.limitBytes = cacheLimit
 		}
-		c.limitBytes = math.MaxInt64
+	} else {
+		s.r.snapshotLimitBytes = math.MaxInt64
+		for _, c := range caches {
+			if c == nil {
+				continue
+			}
+			c.limitBytes = math.MaxInt64
+		}
 	}
 	// Active rows may need a copy before writing shared buffers. The idle-row
 	// allowance is measured during trimming because eviction can release it.

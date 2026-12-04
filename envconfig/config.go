@@ -163,6 +163,20 @@ func LoadTimeout() (loadTimeout time.Duration) {
 	return loadTimeout
 }
 
+// MLXCacheLimit returns the hard limit in bytes for each MLX runner prompt
+// and prefix cache. Zero leaves the memory-pressure-derived limit in place.
+// MLXCacheLimit can be configured via the OLLAMA_MLX_CACHE_LIMIT environment
+// variable.
+func MLXCacheLimit() int64 {
+	if s := Var("OLLAMA_MLX_CACHE_LIMIT"); s != "" {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+
+	return 0
+}
+
 func Remotes() []string {
 	var r []string
 	raw := strings.TrimSpace(Var("OLLAMA_REMOTES"))
@@ -353,6 +367,12 @@ func AsMap() map[string]EnvVar {
 		"HTTP_PROXY":  {"HTTP_PROXY", String("HTTP_PROXY")(), "HTTP proxy"},
 		"HTTPS_PROXY": {"HTTPS_PROXY", String("HTTPS_PROXY")(), "HTTPS proxy"},
 		"NO_PROXY":    {"NO_PROXY", String("NO_PROXY")(), "No proxy"},
+	}
+
+	ret["OLLAMA_MLX_CACHE_LIMIT"] = EnvVar{
+		"OLLAMA_MLX_CACHE_LIMIT",
+		MLXCacheLimit(),
+		"Hard limit in bytes for each MLX runner prompt/prefix cache (default: memory-pressure-derived)",
 	}
 
 	if runtime.GOOS != "windows" {
