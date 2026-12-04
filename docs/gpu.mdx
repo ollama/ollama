@@ -142,7 +142,7 @@ Ollama supports GPU acceleration on Apple devices via the Metal API.
 
 Additional GPU support on Windows and Linux is provided via
 [Vulkan](https://www.vulkan.org/). Vulkan is enabled by default when the
-backend is installed, and it is the default and recommended backend for Intel
+backend is installed, and it is the default and supported backend for Intel
 GPUs (both integrated and discrete). On Windows most GPU vendors drivers come
 bundled with Vulkan support and require no additional setup steps. Most Linux
 distributions require installing additional components, and you may have
@@ -178,8 +178,8 @@ GPU.
 
 ### Intel Integrated GPUs
 
-Vulkan is the recommended backend for Intel integrated GPUs, and supported
-systems work out of the box with no additional configuration.
+Intel integrated GPUs are supported through Vulkan, and eligible systems
+work out of the box with no additional configuration.
 
 Integrated GPUs are disabled by default on Vulkan. Intel integrated GPUs are
 enabled automatically when all of the following are true:

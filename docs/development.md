@@ -77,7 +77,7 @@ Additional prerequisites:
 - (Optional) NVIDIA GPU support
     - [CUDA SDK](https://developer.nvidia.com/cuda-downloads?target_os=Windows&target_arch=x86_64&target_type=exe_network)
 - (Optional) Vulkan GPU support
-    - [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) - recommended backend for Intel GPUs, also useful for AMD GPUs
+    - [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) - supported backend for Intel and AMD GPUs
 - (Optional) MLX engine support
     - [CUDA 13+ SDK](https://developer.nvidia.com/cuda-downloads)
     - [cuDNN 9+](https://developer.nvidia.com/cudnn)
@@ -108,7 +108,7 @@ Additional prerequisites:
 - (Optional) NVIDIA GPU support
     - [CUDA SDK](https://developer.nvidia.com/cuda-downloads)
 - (Optional) Vulkan GPU support
-    - [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) - recommended backend for Intel GPUs, also useful for AMD GPUs
+    - [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) - supported backend for Intel and AMD GPUs
     - Or install via package manager: `sudo apt install vulkan-sdk` (Ubuntu/Debian) or `sudo dnf install vulkan-sdk` (Fedora/CentOS)
 - (Optional) MLX engine support
     - [CUDA 13+ SDK](https://developer.nvidia.com/cuda-downloads)
