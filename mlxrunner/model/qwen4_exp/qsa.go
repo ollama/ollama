@@ -60,7 +60,7 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 	return a, nil
 }
 
-func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions *mlx.Array, cfg *Config) *mlx.Array {
+func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
@@ -76,11 +76,10 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	q = mlx.Transpose(q, 0, 2, 1, 3)
 	k = mlx.Transpose(k, 0, 2, 1, 3)
 	v = mlx.Transpose(v, 0, 2, 1, 3)
-	cos, sin := qsaRopeCosSin(cfg, ropePositions)
-	q = applyQwenRoPE(q, cos, sin, cfg.RopeDim)
-	k = applyQwenRoPE(k, cos, sin, cfg.RopeDim)
+	q = applyQwenRoPE(q, rope.cos, rope.sin, cfg.RopeDim)
+	k = applyQwenRoPE(k, rope.cos, rope.sin, cfg.RopeDim)
 
-	indexQ, rawIndexK := a.Indexer.Forward(x, cos, sin, cfg)
+	indexQ, rawIndexK := a.Indexer.Forward(x, rope.cos, rope.sin, cfg)
 
 	var mainHistory, indexHistory *nn.KVHistory
 	if c != nil {
@@ -88,7 +87,7 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 		if side == nil {
 			panic("QSA side cache is missing")
 		}
-		indexHistory = side.(cache.Attention).Update(b, rawIndexK, ropePositions)
+		indexHistory = side.(cache.Attention).Update(b, rawIndexK, rope.positions)
 	}
 
 	var out *mlx.Array
@@ -123,7 +122,9 @@ func (a *fullAttention) attend(b *batch.Batch, q, indexQ *mlx.Array, main, index
 	if keyLength <= cfg.IndexerBudget {
 		return nn.ScaledDotProductAttention(b, q, cfg.Scale, nn.WithKVHistory(main), nn.WithMask(nn.CausalMask()))
 	}
-	compressed := qsaCompressedKeys(index.K(), index.V(), a.Indexer, cfg)
+	// The indexer cache hands over compressed keys it already built, so a step
+	// only pays for the blocks its own tokens completed.
+	compressed := index.K()
 	scores := mlx.Matmul(indexQ.AsType(mlx.DTypeFloat32), mlx.Transpose(compressed.AsType(mlx.DTypeFloat32), 0, 1, 3, 2))
 	scores = mlx.DivScalar(mlx.Sum(mlx.ReLU(scores), 1, false), float32(math.Sqrt(float64(cfg.IndexerHeadDim))))
 	blocks, queryEnds := qsaLogicalBlocks(scores, b, keyLength, cfg)
@@ -167,9 +168,24 @@ func canonicalRopePositionRows(b *batch.Batch, L int32, mrope []int32) *mlx.Arra
 	return mlx.FromValues(rows, B, 1, int(L), 3)
 }
 
+// ropeTables holds one forward's rotary positions and the table pair built
+// from them. Positions are per request, not per layer, so every attention
+// layer in a forward shares the same tables.
+type ropeTables struct {
+	positions *mlx.Array
+	cos, sin  *mlx.Array
+}
+
+func newRopeTables(cfg *Config, positions *mlx.Array, dtype mlx.DType) ropeTables {
+	cos, sin := qsaRopeCosSin(cfg, positions, dtype)
+	return ropeTables{positions: positions, cos: cos, sin: sin}
+}
+
 // qsaRopeCosSin builds the main attention's exact 1D/MRoPE tables from
-// arbitrary cached positions. positions is [B, 1, L, 3].
-func qsaRopeCosSin(cfg *Config, positions *mlx.Array) (cos, sin *mlx.Array) {
+// arbitrary cached positions. positions is [B, 1, L, 3]. The tables are
+// computed in float32 and rounded to dtype here because every consumer
+// applies them to a dtype activation.
+func qsaRopeCosSin(cfg *Config, positions *mlx.Array, dtype mlx.DType) (cos, sin *mlx.Array) {
 	half := int(cfg.RopeDim) / 2
 	selector := make([]int32, half)
 	sections := cfg.RopeParameters.MRoPESection
@@ -188,8 +204,10 @@ func qsaRopeCosSin(cfg *Config, positions *mlx.Array) (cos, sin *mlx.Array) {
 	}
 	selected := mlx.Take(positions, mlx.FromValues(selector, half), 3).AsType(mlx.DTypeFloat32)
 	angles := mlx.Mul(selected, mlx.FromValues(invFreq, 1, 1, 1, half))
-	embedding := mlx.Concatenate([]*mlx.Array{angles, angles}, -1)
-	return mlx.Cos(embedding), mlx.Sin(embedding)
+	// The rotated layout duplicates the half table, which a last-axis tile
+	// produces as one copy instead of the two a two-input concatenate costs.
+	embedding := mlx.Tile(angles, []int32{1, 1, 1, 2})
+	return mlx.Cos(embedding).AsType(dtype), mlx.Sin(embedding).AsType(dtype)
 }
 
 func applyQwenRoPE(x, cos, sin *mlx.Array, ropeDim int32) *mlx.Array {
@@ -199,6 +217,8 @@ func applyQwenRoPE(x, cos, sin *mlx.Array, ropeDim int32) *mlx.Array {
 	left := rot.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, half))
 	right := rot.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(half, mlx.End))
 	rotated := mlx.Concatenate([]*mlx.Array{mlx.Neg(right), left}, -1)
+	// The tables arrive in the activation dtype, so this cast is a no-op on
+	// the model path and only bites for a caller that built float32 tables.
 	out := mlx.Add(
 		mlx.Mul(rot, cos.AsType(x.DType())),
 		mlx.Mul(rotated, sin.AsType(x.DType())),
@@ -222,7 +242,7 @@ func qsaCompressedKeys(rawKeys, positions *mlx.Array, indexer *attentionIndexer,
 	positions = positions.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(complete)), mlx.Slice())
 	positions = mlx.Reshape(positions, int32(positions.Dim(0)), int32(positions.Dim(1)), groups, ratio, 3)
 	positions = mlx.Squeeze(positions.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0), mlx.Slice()), 3)
-	cos, sin := qsaRopeCosSin(cfg, positions)
+	cos, sin := qsaRopeCosSin(cfg, positions, pooled.DType())
 	return applyQwenRoPE(pooled, cos, sin, cfg.RopeDim)
 }
 

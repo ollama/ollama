@@ -119,12 +119,13 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 }
 
 type CompletionRequest struct {
-	Prompt      string
-	Media       []llm.MediaData
-	Format      json.RawMessage
-	Options     api.Options
-	Logprobs    bool
-	TopLogprobs int
+	Prompt       string
+	Media        []llm.MediaData
+	Format       json.RawMessage
+	Options      api.Options
+	Logprobs     bool
+	TopLogprobs  int
+	JSONDocument bool
 }
 
 type CompletionResponse struct {
@@ -162,6 +163,9 @@ func (c *Client) Close() error {
 // API's format as a json_schema tag, behind the free thinking the response
 // begins with when there is any.
 func requestGrammar(req llm.CompletionRequest) json.RawMessage {
+	if req.JSONDocument {
+		return nil
+	}
 	schema := req.Format
 	switch string(schema) {
 	case ``, `null`, `""`:
@@ -226,11 +230,12 @@ func jsonString(s string) string {
 // Completion implements llm.LlamaServer.
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
-		Prompt:      req.Prompt,
-		Media:       req.Media,
-		Format:      requestGrammar(req),
-		Logprobs:    req.Logprobs,
-		TopLogprobs: req.TopLogprobs,
+		Prompt:       req.Prompt,
+		Media:        req.Media,
+		Format:       requestGrammar(req),
+		Logprobs:     req.Logprobs,
+		TopLogprobs:  req.TopLogprobs,
+		JSONDocument: req.JSONDocument,
 	}
 	if req.Options != nil {
 		creq.Options = *req.Options

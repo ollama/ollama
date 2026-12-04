@@ -214,7 +214,14 @@ func isQwen35Family(s string) bool {
 
 func isQwen4Family(s string) bool {
 	s = strings.ToLower(s)
-	return strings.Contains(s, "qwen4exp") || strings.Contains(s, "qwen4_exp")
+	return strings.Contains(s, "qwen4exp") || strings.Contains(s, "qwen4_exp") || isQwen4Moe(s)
+}
+
+// isQwen4Moe matches the open-source Qwen4 architecture, which has its own chat
+// encoding; qwen4_exp checkpoints keep the qwen3.8 format.
+func isQwen4Moe(s string) bool {
+	s = strings.ToLower(s)
+	return strings.Contains(s, "qwen4moe") || strings.Contains(s, "qwen4_moe")
 }
 
 func qwen35RendererNameFromTemplate(chatTemplate string) string {
@@ -300,6 +307,8 @@ func parserNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 		return "deepseek3", nil
 	case strings.Contains(s, "gemma4"):
 		return "gemma4", nil
+	case isQwen4Moe(s):
+		return "qwen4", nil
 	case isQwen4Family(s), isQwen35Family(s):
 		return "qwen3.5", nil
 	case strings.Contains(s, "qwen3"):
@@ -336,12 +345,16 @@ func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error)
 		return lagunaRendererParserNameFromTemplate(modelDir, chatTemplate)
 	case strings.Contains(s, "cohere2moe") || strings.Contains(s, "cohere2_moe"):
 		return "cohere", nil
+	case strings.Contains(s, "molmo3"):
+		return "molmo3", nil
 	case strings.Contains(s, "gemma4"):
 		return "gemma4", nil
 	case strings.Contains(s, "glm4") || strings.Contains(s, "glm-4"):
 		return "glm-4.7", nil
 	case strings.Contains(s, "deepseek"):
 		return "deepseek3", nil
+	case isQwen4Moe(s):
+		return "qwen4", nil
 	case isQwen4Family(s):
 		return "qwen3.8", nil
 	case isQwen35Family(s):

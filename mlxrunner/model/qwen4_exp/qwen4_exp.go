@@ -3,6 +3,7 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -15,6 +16,46 @@ import (
 
 func init() {
 	model.Register("Qwen4ExpForConditionalGeneration", NewModel)
+	model.Register("Qwen4MoeForConditionalGeneration", NewModel)
+}
+
+// Qwen4 MoE checkpoints keep the publisher's tiktoken tokenizer at the root and
+// the HF-compatible tokenizer.json only under tokenizer-compat/.
+const compatTokenizerPath = "tokenizer-compat/tokenizer.json"
+
+const (
+	// forwardDispatchChunk is how many decoder layers are built before the
+	// completed group is dispatched to the GPU. Smaller groups overlap more of
+	// the host build; 2 and 4 measured the same, so 4 keeps fewer dispatches.
+	forwardDispatchChunk = 4
+	// forwardDispatchRows bounds the dispatch-ahead path to decode-sized
+	// batches; prefill keeps a single graph.
+	forwardDispatchRows = 8
+)
+
+// loadTokenizer uses the root tokenizer.json when the manifest has one, as
+// every Flash-Next manifest does, and otherwise the compat tokenizer. The root
+// tokenizer_config.json names the same special tokens as the compat one.
+func loadTokenizer(root *model.Root, configData []byte) (*tokenizer.Tokenizer, error) {
+	if _, ok := root.Manifest.ConfigLayer("tokenizer.json"); ok {
+		return root.LoadTokenizer(configData)
+	}
+	data, err := root.Manifest.ReadConfig(compatTokenizerPath)
+	if err != nil {
+		return nil, fmt.Errorf("load tokenizer: %w", err)
+	}
+	config := &tokenizer.TokenizerConfig{ConfigJSON: configData}
+	if data, err := root.Manifest.ReadConfig("generation_config.json"); err == nil {
+		config.GenerationConfigJSON = data
+	}
+	if data, err := root.Manifest.ReadConfig("tokenizer_config.json"); err == nil {
+		config.TokenizerConfigJSON = data
+	}
+	tok, err := tokenizer.LoadFromBytesWithConfig(data, config)
+	if err != nil {
+		return nil, fmt.Errorf("parse tokenizer: %w", err)
+	}
+	return tok, nil
 }
 
 var (
@@ -35,14 +76,15 @@ type Model struct {
 	Vision      *qwen3_5.VisionAdapter
 
 	*Config
-	tok         *tokenizer.Tokenizer
-	quantBits   int
-	quantGroup  int
-	quantMode   string
-	tensorQuant map[string]*model.TensorQuantInfo
-	configData  []byte
-	hostPLE     map[string]*hostPLETable
-	numCaches   int
+	tok             *tokenizer.Tokenizer
+	quantBits       int
+	quantGroup      int
+	quantMode       string
+	tensorQuant     map[string]*model.TensorQuantInfo
+	configData      []byte
+	hostPLE         map[string]*hostPLETable
+	numCaches       int
+	auxHiddenLayers []int
 }
 
 // NewModel validates the publisher config before constructing runtime state.
@@ -56,7 +98,7 @@ func NewModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 
-	tok, err := root.LoadTokenizer(configData)
+	tok, err := loadTokenizer(root, configData)
 	if err != nil {
 		return nil, err
 	}
@@ -138,8 +180,9 @@ func (m *Model) NewCaches() []cache.Cache {
 		} else {
 			caches[i] = cache.NewKVCache()
 			// QSA retains raw index keys and exact 3-axis positions separately
-			// from the attention's rotated keys and values.
-			caches[layer.indexerCache] = cache.NewKVCache()
+			// from the attention's rotated keys and values, and derives the
+			// compressed keys attention reads from them as runs complete.
+			caches[layer.indexerCache] = newQSAIndexCache(layer.Attention.Indexer, m.Config)
 		}
 		if layer.PLE != nil {
 			caches[layer.pleCache] = layer.PLE.NewCache(m.Config)
@@ -154,17 +197,24 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 		panic(fmt.Sprintf("Qwen cache count = %d, need at least %d", len(caches), m.numCaches))
 	}
 	L := int32(b.InputIDs.Dim(1))
+	// A decode-sized batch builds its graph far faster than the GPU can run it,
+	// so groups of layers are dispatched as they are built. Prefill-sized
+	// batches keep one graph: their build is amortized over many more tokens.
+	// Decode always continues a history; a row at offset 0 is a fresh prompt or
+	// the load-time shape pass, which must stay unevaluated.
+	dispatchAhead := int32(b.InputIDs.Dim(0))*L <= forwardDispatchRows && !slices.Contains(b.SeqOffsets, 0)
 	var mrope []int32
 	if m.Vision != nil {
 		mrope = m.Vision.RopePositions(b, L)
 	}
-	ropePositions := canonicalRopePositionRows(b, L, mrope)
 	embedding := m.EmbedTokens.Forward(b.InputIDs)
 	if len(b.Media) > 0 {
 		embedding = m.Vision.ScatterMedia(embedding, b, 0)
 	}
+	rope := newRopeTables(m.Config, canonicalRopePositionRows(b, L, mrope), embedding.DType())
 	hidden := expandStreams(embedding, m.Config)
 
+	var features []*mlx.Array
 	for i, layer := range m.Layers {
 		if layer.PLE != nil {
 			var tokens engramState
@@ -184,16 +234,53 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 				side = caches[layer.indexerCache]
 			}
 		}
-		hidden = layer.Forward(hidden, b, c, side, ropePositions, m.Config)
+		hidden = layer.Forward(hidden, b, c, side, rope, m.Config)
+		if slices.Contains(m.auxHiddenLayers, i) {
+			features = append(features, meanStreams(hidden, m.Config))
+		}
+		if dispatchAhead && (i+1)%forwardDispatchChunk == 0 && i+1 < len(m.Layers) {
+			// Dispatch this group now: the next group's host build overlaps the
+			// GPU running it, so a decode round's graph build does not leave the
+			// GPU idle behind a single monolithic eval.
+			mlx.AsyncEval(hidden)
+		}
 	}
 	multiHidden := hidden
 	hidden = m.OutputMixer.Reduce(multiHidden, m.Config)
+	if len(features) > 0 {
+		return hidden, mlx.Concatenate(features, -1)
+	}
 	return hidden, multiHidden
+}
+
+// meanStreams drops the residual streams, the form a block drafter reads its
+// tapped target layers in. When taps are set they replace the multi-stream
+// hidden the MTP head consumes; only one draft ever loads.
+func meanStreams(hidden *mlx.Array, cfg *Config) *mlx.Array {
+	dims := hidden.Dims()
+	streams := mlx.Reshape(hidden, int32(dims[0]), int32(dims[1]), cfg.HCCount, cfg.HiddenSize)
+	return mlx.Mean(streams, 2, false)
 }
 
 func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 	return m.LMHead.Forward(hidden)
 }
+
+// NumLayers is the depth a block drafter's tap ids are validated against.
+func (m *Model) NumLayers() int { return len(m.Layers) }
+
+// SetAuxHiddenLayers taps the listed layers' outputs, which Forward then
+// returns concatenated as the draft-conditioning features.
+func (m *Model) SetAuxHiddenLayers(layers []int) {
+	m.auxHiddenLayers = append([]int(nil), layers...)
+}
+
+// TokenEmbeddings is the raw lookup, for a draft that embeds with the
+// target's table.
+func (m *Model) TokenEmbeddings(ids *mlx.Array) *mlx.Array { return m.EmbedTokens.Forward(ids) }
+
+// RawLogits is the head projection without any output decoration.
+func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array { return m.LMHead.Forward(hidden) }
 
 func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 
@@ -259,12 +346,12 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 	return l, nil
 }
 
-func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions *mlx.Array, cfg *Config) *mlx.Array {
+func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) *mlx.Array {
 	branch, state := l.AttentionConnection.Prepare(x, cfg)
 	if l.Linear != nil {
 		branch = l.Linear.Forward(branch, b, c, cfg)
 	} else {
-		branch = l.Attention.Forward(branch, b, c, side, ropePositions, cfg)
+		branch = l.Attention.Forward(branch, b, c, side, rope, cfg)
 	}
 	x = l.AttentionConnection.Inject(state, branch, cfg)
 
