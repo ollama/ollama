@@ -443,9 +443,11 @@ func (r *Runner) Run(ctx context.Context, host, port string, mux http.Handler) e
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			handlers.RLock()
 			defer handlers.RUnlock()
-			if ctx.Err() == nil {
-				mux.ServeHTTP(w, req)
+			if ctx.Err() != nil {
+				http.Error(w, "runner is shutting down", http.StatusServiceUnavailable)
+				return
 			}
+			mux.ServeHTTP(w, req)
 		}),
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}

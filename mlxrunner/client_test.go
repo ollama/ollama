@@ -35,6 +35,12 @@ func TestClientCloseHelper(t *testing.T) {
 func TestClientClose(t *testing.T) {
 	for _, mode := range []string{"graceful", "stuck"} {
 		t.Run(mode, func(t *testing.T) {
+			if mode == "stuck" {
+				// Exercise forced termination without waiting out the grace period.
+				timeout := runnerShutdownTimeout
+				runnerShutdownTimeout = 0
+				t.Cleanup(func() { runnerShutdownTimeout = timeout })
+			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestClientCloseHelper$", "--", mode)
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
