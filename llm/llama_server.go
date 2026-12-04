@@ -2952,6 +2952,9 @@ type memoryParsingWriter struct {
 	inner   io.Writer
 	runner  *llamaServerRunner
 	buffers map[memoryBufferKey]memoryBuffer
+	// modelPassOpen is true while reading the consecutive model buffer lines
+	// of one load; see handleBufferLocked.
+	modelPassOpen bool
 }
 
 type memoryBufferKey struct {
@@ -2972,7 +2975,8 @@ type memoryBuffer struct {
 var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+)\s+MiB free`)
 
 // bufferSizeRegex matches llama-server buffer size lines and captures the
-// component so repeated fit/probe values can be replaced by the final load.
+// component so repeated fit/probe values can be replaced by the final load
+// (see handleBufferLocked).
 var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
 
 var (
@@ -3022,37 +3026,85 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
 				}
 			}
-			for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
-				loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
-				total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-				if loadedErr == nil && totalErr == nil {
-					w.runner.gpuLayers = loaded
-					w.runner.totalLayers = total
-				}
-			}
 			for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
 				overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
 				if err == nil && overflowing > 0 {
 					w.runner.gpuLayerOverflow += int(overflowing)
 				}
 			}
-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
-				backendName := string(match[2])
-				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-					if w.buffers == nil {
-						w.buffers = make(map[memoryBufferKey]memoryBuffer)
-					}
-					w.buffers[memoryBufferKey{
-						component: string(match[1]),
-						backend:   backendName,
-						kind:      string(match[3]),
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-					w.updateRunnerMemoryLocked()
+
+			// Offload and buffer lines are handled in log order: an offload
+			// line ends the current model-buffer pass, so a chunk holding the
+			// tail of one load and the start of the next stays correct.
+			offloads := offloadedLayersRegex.FindAllSubmatchIndex(b, -1)
+			buffers := bufferSizeRegex.FindAllSubmatchIndex(b, -1)
+			for len(offloads) > 0 || len(buffers) > 0 {
+				if len(offloads) > 0 && (len(buffers) == 0 || offloads[0][0] < buffers[0][0]) {
+					w.handleOffloadLocked(b, offloads[0])
+					offloads = offloads[1:]
+				} else {
+					w.handleBufferLocked(b, buffers[0])
+					buffers = buffers[1:]
 				}
 			}
 		}()
 	}
 	return w.inner.Write(b)
+}
+
+// handleOffloadLocked records the offloaded layer count from an
+// offloadedLayersRegex match. llama.cpp logs it just before a load's model
+// buffer sizes, so it also closes any open model-buffer pass.
+func (w *memoryParsingWriter) handleOffloadLocked(b []byte, idx []int) {
+	w.modelPassOpen = false
+	loaded, loadedErr := strconv.ParseUint(string(b[idx[2]:idx[3]]), 10, 64)
+	total, totalErr := strconv.ParseUint(string(b[idx[4]:idx[5]]), 10, 64)
+	if loadedErr == nil && totalErr == nil {
+		w.runner.gpuLayers = loaded
+		w.runner.totalLayers = total
+	}
+}
+
+// handleBufferLocked records one bufferSizeRegex match.
+//
+// A non-model buffer replaces any earlier value with the same key, so values
+// from fit probes are superseded by the final load.
+//
+// Model buffers are grouped into passes: the consecutive model lines that one
+// load_tensors call prints. A load can print several model buffers with the
+// same key, e.g. two "CPU_Mapped model buffer" lines on a partial Vulkan
+// offload. These are separate allocations, so they are summed within a pass. A new pass
+// drops every model buffer from the previous one, so the final load still
+// supersedes fit probes.
+func (w *memoryParsingWriter) handleBufferLocked(b []byte, idx []int) {
+	mib, err := strconv.ParseFloat(string(b[idx[8]:idx[9]]), 64)
+	if err != nil {
+		return
+	}
+	if w.buffers == nil {
+		w.buffers = make(map[memoryBufferKey]memoryBuffer)
+	}
+	key := memoryBufferKey{
+		component: string(b[idx[2]:idx[3]]),
+		backend:   string(b[idx[4]:idx[5]]),
+		kind:      string(b[idx[6]:idx[7]]),
+	}
+	size := uint64(mib * 1024 * 1024)
+	if key.kind == "model" {
+		if !w.modelPassOpen {
+			for k := range w.buffers {
+				if k.kind == "model" {
+					delete(w.buffers, k)
+				}
+			}
+			w.modelPassOpen = true
+		}
+		size += w.buffers[key].bytes
+	} else {
+		w.modelPassOpen = false
+	}
+	w.buffers[key] = memoryBuffer{bytes: size}
+	w.updateRunnerMemoryLocked()
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {

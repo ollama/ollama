@@ -3592,6 +3592,50 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 			wantVRAMMiB:  132.00 + 47.50,
 		},
 		{
+			// Captured from llama-server with Vulkan on an RX 560X 4 GB
+			// (qwen2.5-coder:7b-instruct-q3_K_M, num_gpu 18, ctx 2048, mmap on).
+			// The load prints two CPU_Mapped model buffers with the same key.
+			// Both are real allocations, so they must be summed: keeping only
+			// the last one reported 10% CPU instead of 37%.
+			name:          "Vulkan partial offload with two CPU_Mapped buffers",
+			fileSizeBytes: 3808400000, // ~3631.97 MiB GGUF
+			lines: []string{
+				"load_tensors: offloaded 18/29 layers to GPU\n",
+				"load_tensors:   CPU_Mapped model buffer size =  1199.79 MiB\n",
+				"load_tensors:   CPU_Mapped model buffer size =   198.10 MiB\n",
+				"load_tensors:      Vulkan0 model buffer size =  2228.40 MiB\n",
+				"llama_context: Vulkan_Host  output buffer size =     0.58 MiB\n",
+				"llama_kv_cache:        CPU KV buffer size =    44.00 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =    68.00 MiB\n",
+				"sched_reserve:    Vulkan0 compute buffer size =   180.83 MiB\n",
+				"sched_reserve: Vulkan_Host compute buffer size =    30.03 MiB\n",
+			},
+			// File-backed model buffers (3626.29 MiB) fit within the file, so
+			// nothing is trimmed.
+			wantTotalMiB: 1199.79 + 198.10 + 2228.40 + 0.58 + 44.00 + 68.00 + 180.83 + 30.03,
+			wantVRAMMiB:  2228.40 + 68.00 + 180.83,
+		},
+		{
+			// A fit probe's model buffers are replaced by the final load's,
+			// not summed with them, even when the final load repeats a key.
+			name:          "later load pass replaces earlier model buffers",
+			fileSizeBytes: 3808400000,
+			lines: []string{
+				"load_tensors: offloaded 29/29 layers to GPU\n",
+				"load_tensors:   CPU_Mapped model buffer size =   198.10 MiB\n",
+				"load_tensors:      Vulkan0 model buffer size =  3230.00 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =   112.00 MiB\n",
+				"load_tensors: offloaded 18/29 layers to GPU\n",
+				"load_tensors:   CPU_Mapped model buffer size =  1199.79 MiB\n",
+				"load_tensors:   CPU_Mapped model buffer size =   198.10 MiB\n",
+				"load_tensors:      Vulkan0 model buffer size =  2228.40 MiB\n",
+				"llama_kv_cache:        CPU KV buffer size =    44.00 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =    68.00 MiB\n",
+			},
+			wantTotalMiB: 1199.79 + 198.10 + 2228.40 + 44.00 + 68.00,
+			wantVRAMMiB:  2228.40 + 68.00,
+		},
+		{
 			// Model file size unknown (stat failure): keep parsed sizes as-is.
 			name:          "missing model file is unchanged",
 			fileSizeBytes: 0,
@@ -3663,6 +3707,41 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 					vram, float64(vram)/1024/1024, wantVRAM, tt.wantVRAMMiB)
 			}
 		})
+	}
+}
+
+// llama-server output can arrive in chunks holding many lines. Offload and
+// buffer lines must be handled in log order so that a chunk containing the end
+// of one load pass and the start of the next does not sum the two passes.
+func TestMemoryParsingWriterModelPassesInOneChunk(t *testing.T) {
+	log := strings.Join([]string{
+		"load_tensors: offloaded 29/29 layers to GPU",
+		"load_tensors:   CPU_Mapped model buffer size =   198.10 MiB",
+		"load_tensors:      Vulkan0 model buffer size =  3230.00 MiB",
+		"load_tensors: offloaded 18/29 layers to GPU",
+		"load_tensors:   CPU_Mapped model buffer size =  1199.79 MiB",
+		"load_tensors:   CPU_Mapped model buffer size =   198.10 MiB",
+		"load_tensors:      Vulkan0 model buffer size =  2228.40 MiB",
+		"",
+	}, "\n")
+
+	runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	if _, err := w.Write([]byte(log)); err != nil {
+		t.Fatal(err)
+	}
+
+	mib := func(v float64) uint64 { return uint64(v * 1024 * 1024) }
+	wantCPU := mib(1199.79) + mib(198.10)
+	wantVRAM := mib(2228.40)
+	total, vram := runner.MemorySize()
+	if total != wantCPU+wantVRAM || vram != wantVRAM {
+		t.Fatalf("MemorySize() = %.2f/%.2f MiB, want %.2f/%.2f MiB",
+			float64(total)/1024/1024, float64(vram)/1024/1024,
+			float64(wantCPU+wantVRAM)/1024/1024, float64(wantVRAM)/1024/1024)
+	}
+	if runner.gpuLayers != 18 || runner.totalLayers != 29 {
+		t.Fatalf("layers = %d/%d, want 18/29", runner.gpuLayers, runner.totalLayers)
 	}
 }
 
