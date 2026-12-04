@@ -10,10 +10,13 @@ import (
 )
 
 // LoadedContextWindow reports the context length model is currently running
-// with, per the server's process list — the size the scheduler actually
-// allocated, which VRAM fit or server configuration may hold below the
-// model's trained maximum. Returns 0 when it cannot be determined.
+// with, per the server's process list. On MLX this is the reported serving
+// limit. Returns 0 when the length cannot be determined.
 func LoadedContextWindow(ctx context.Context, client *api.Client, model string) int {
+	return loadedContextWindow(ctx, client, model, "")
+}
+
+func loadedContextWindow(ctx context.Context, client *api.Client, model, modelFormat string) int {
 	if client == nil || strings.TrimSpace(model) == "" {
 		return 0
 	}
@@ -21,27 +24,28 @@ func LoadedContextWindow(ctx context.Context, client *api.Client, model string) 
 	if err != nil {
 		return 0
 	}
-	return processContextWindow(model, resp)
+	return processContextWindow(model, modelFormat, resp)
 }
 
 // loadModelContextLength schedules the model with its default options and reads
 // the context from the loaded runner. An empty prompt only loads the model.
-func loadModelContextLength(ctx context.Context, client *api.Client, model string) (int, error) {
+func loadModelContextLength(ctx context.Context, client *api.Client, model, modelFormat string) (int, error) {
 	if err := client.Generate(ctx, &api.GenerateRequest{Model: model}, func(api.GenerateResponse) error { return nil }); err != nil {
 		return 0, err
 	}
 
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return LoadedContextWindow(lookupCtx, client, model), nil
+	return loadedContextWindow(lookupCtx, client, model, modelFormat), nil
 }
 
-func processContextWindow(model string, resp *api.ProcessResponse) int {
+func processContextWindow(model, modelFormat string, resp *api.ProcessResponse) int {
 	if resp == nil {
 		return 0
 	}
 	for _, running := range resp.Models {
-		if running.ContextLength <= 0 {
+		// Different runner variants of the same tag can be loaded together.
+		if running.ContextLength <= 0 || (modelFormat != "" && modelFormat != running.Details.Format) {
 			continue
 		}
 		if SameModelRef(model, running.Name) || SameModelRef(model, running.Model) {

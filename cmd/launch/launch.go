@@ -1575,7 +1575,7 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 	for i := range resolved {
 		if integration == "claude" {
 			resolved[i].ServingContextLength = 0
-			resolved[i].claudeAutoContext = false
+			resolved[i].claudeContextFormat = ""
 			if resolved[i].Remote || isCloudModelName(resolved[i].Name) {
 				continue
 			}
@@ -1595,8 +1595,11 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 					if !known || show.ServingContextLength <= maximum {
 						resolved[i].ServingContextLength = show.ServingContextLength
 					}
-				} else if show.ServingContextLength == 0 && show.Details.Format == "gguf" && slices.Contains(show.Capabilities, modelpkg.CapabilityCompletion) {
-					resolved[i].claudeAutoContext = true
+				} else if show.ServingContextLength == 0 && slices.Contains(show.Capabilities, modelpkg.CapabilityCompletion) {
+					switch show.Details.Format {
+					case "gguf", "safetensors":
+						resolved[i].claudeContextFormat = show.Details.Format
+					}
 				}
 			}
 		}

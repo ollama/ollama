@@ -102,10 +102,10 @@ func (c *Claude) Run(model string, models []LaunchModel, args []string) error {
 }
 
 // claudeResolveAutomaticContext asks the scheduler to load or reuse a runner
-// with default options before reading the selected local GGUF's context.
+// with default options before reading the selected local model's context.
 func claudeResolveAutomaticContext(model string, models []LaunchModel) []LaunchModel {
 	for i, resolved := range models {
-		if !SameModelRef(model, resolved.Name) || !resolved.claudeAutoContext || resolved.ServingContextLength > 0 {
+		if !SameModelRef(model, resolved.Name) || resolved.claudeContextFormat == "" || resolved.ServingContextLength > 0 {
 			continue
 		}
 		ref, err := modelref.ParseRef(model)
@@ -123,7 +123,7 @@ func claudeResolveAutomaticContext(model string, models []LaunchModel) []LaunchM
 			fmt.Fprintf(os.Stderr, "Loading %s in Ollama...\n", model)
 			close(progressDone)
 		})
-		length, _ := loadModelContextLength(ctx, client, ref.Base+":local")
+		length, _ := loadModelContextLength(ctx, client, ref.Base+":local", resolved.claudeContextFormat)
 		if !progress.Stop() {
 			<-progressDone
 		}

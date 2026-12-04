@@ -44,7 +44,8 @@ type LaunchModel struct {
 	// ServingContextLength is separate from the model architecture maximum.
 	ServingContextLength int
 
-	claudeAutoContext bool
+	// Claude can load the verified local format when no serving limit is known.
+	claudeContextFormat string
 }
 
 type modelInfo = LaunchModel

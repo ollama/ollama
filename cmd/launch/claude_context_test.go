@@ -25,11 +25,12 @@ func TestClaudeResolveServingContext(t *testing.T) {
 		name, body string
 		status     int
 		want       int
-		auto       bool
+		format     string
 	}{
 		{name: "known unloaded model", body: `{"serving_context_length":65536,"model_info":{"gemma4.context_length":262144}}`, want: 65536},
-		{name: "automatic local GGUF completion", body: `{"details":{"format":"gguf"},"capabilities":["completion"],"model_info":{"gemma4.context_length":262144}}`, auto: true},
-		{name: "automatic MLX", body: `{"details":{"format":"safetensors"},"capabilities":["completion"]}`},
+		{name: "automatic local GGUF completion", body: `{"details":{"format":"gguf"},"capabilities":["completion"],"model_info":{"gemma4.context_length":262144}}`, format: "gguf"},
+		{name: "local MLX completion", body: `{"details":{"format":"safetensors"},"capabilities":["completion"]}`, format: "safetensors"},
+		{name: "MLX embedding", body: `{"details":{"format":"safetensors"},"capabilities":["embedding"]}`},
 		{name: "automatic GGUF embedding", body: `{"details":{"format":"gguf"},"capabilities":["embedding"]}`},
 		{name: "old server default is not model capacity", body: `{"context_length":65536,"model_info":{"gemma4.context_length":262144}}`},
 		{name: "negative serving limit", body: `{"serving_context_length":-1}`},
@@ -76,8 +77,8 @@ func TestClaudeResolveServingContext(t *testing.T) {
 			if len(got) != 1 || calls != 1 || got[0].ServingContextLength != tt.want || got[0].ContextLength != 262144 {
 				t.Fatalf("models = %+v, calls = %d, want selected serving context %d", got, calls, tt.want)
 			}
-			if got[0].claudeAutoContext != tt.auto {
-				t.Fatalf("automatic context eligibility = %t, want %t", got[0].claudeAutoContext, tt.auto)
+			if got[0].claudeContextFormat != tt.format {
+				t.Fatalf("format for context loading = %q, want %q", got[0].claudeContextFormat, tt.format)
 			}
 			if input[1].ServingContextLength != 12345 || input[0].ServingContextLength != 8192 {
 				t.Fatal("mutated model inventory")
@@ -118,17 +119,23 @@ func TestClaudeLocalContextLeavesCompactionPreferences(t *testing.T) {
 func TestClaudeResolveAutomaticContext(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		format     string
 		existing   int32
 		fixed      int
 		want       int
 		wantRoutes []string
 	}{
-		{name: "fixed", fixed: 65536, want: 65536},
-		{name: "already loaded", existing: 32768, want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
-		{name: "loaded with different settings", existing: 4096, want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
-		{name: "cold", want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
+		{name: "fixed", format: "gguf", fixed: 65536, want: 65536},
+		{name: "already loaded", format: "gguf", existing: 32768, want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
+		{name: "loaded with different settings", format: "gguf", existing: 4096, want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
+		{name: "cold", format: "gguf", want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
+		{name: "MLX with a GGUF variant already running", format: "safetensors", want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			otherFormat := "safetensors"
+			if tc.format == "safetensors" {
+				otherFormat = "gguf"
+			}
 			var allocation atomic.Int32
 			allocation.Store(tc.existing)
 			requests := make(chan string, 4)
@@ -150,7 +157,7 @@ func TestClaudeResolveAutomaticContext(t *testing.T) {
 					io.WriteString(w, `{"done":true,"done_reason":"load"}`)
 				case "/api/ps":
 					if n := allocation.Load(); n > 0 {
-						fmt.Fprintf(w, `{"models":[{"name":"other","context_length":4096},{"name":"gemma4:latest","context_length":%d}]}`, n)
+						fmt.Fprintf(w, `{"models":[{"name":"gemma4:latest","context_length":4096,"details":{"format":%q}},{"name":"gemma4:latest","context_length":%d,"details":{"format":%q}}]}`, otherFormat, n, tc.format)
 					} else {
 						io.WriteString(w, `{"models":[{"name":"other","context_length":4096}]}`)
 					}
@@ -161,7 +168,7 @@ func TestClaudeResolveAutomaticContext(t *testing.T) {
 			defer srv.Close()
 			t.Setenv("OLLAMA_HOST", srv.URL)
 
-			models := []LaunchModel{{Name: "gemma4:latest", ContextLength: 262144, claudeAutoContext: true, ServingContextLength: tc.fixed}}
+			models := []LaunchModel{{Name: "gemma4:latest", ContextLength: 262144, claudeContextFormat: tc.format, ServingContextLength: tc.fixed}}
 			got := claudeResolveAutomaticContext(models[0].Name, models)
 			if got[0].ServingContextLength != tc.want || models[0].ServingContextLength != tc.fixed {
 				t.Fatalf("serving context = %d, want %d; original = %d, want %d", got[0].ServingContextLength, tc.want, models[0].ServingContextLength, tc.fixed)
