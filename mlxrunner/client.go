@@ -52,7 +52,7 @@ type Client struct {
 	closed              bool
 }
 
-const runnerShutdownTimeout = 5 * time.Second
+var runnerShutdownTimeout = 5 * time.Second
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 
