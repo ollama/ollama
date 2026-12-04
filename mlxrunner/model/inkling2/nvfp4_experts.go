@@ -121,9 +121,15 @@ var nvfp4MatrixGateUp = mlx.NewKernel(mlx.KernelSpec{
 	Metal: mlx.KernelSource{Header: nvfp4MatrixMetalHeader + expertSwiGLUMetal + "#define FUSED_GATE 1\n", Source: nvfp4MatrixMetalSource},
 })
 
-const nvfp4MatrixMetalHeader = shortGatherHeader + shortGatherNVFP4Header + `
+var nvfp4MatrixMetalHeader = shortGatherHeader + shortGatherNVFP4Header + `
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+// E2M1 shifted into the low exponent range of binary16, rescaled after the
+// conversion handles its zero and subnormal codes.
+inline float decode_e2m1(uint bits) {
+    return float(as_type<half>(ushort(((bits & 8u) << 12) | ((bits & 7u) << 9)))) * 16384.0f;
+}
 `
 
 const nvfp4MatrixMetalSource = `
@@ -165,7 +171,8 @@ if (count <= sparseSlots) {
 #endif
     for (uint col = vectorStart; col < vectorStart + columnsPerSimd; col += VectorOutputs) {
         float dots[VectorOutputs][sparseSlots] = {};
-        gather_dots<sparseSlots, VectorOutputs, sparseSlots, Width, RowStep, 8>(
+        // M5-class only, so the E4M3 table decodes the scales.
+        gather_dots<sparseSlots, VectorOutputs, sparseSlots, Width, RowStep, 8, 1>(
             count, x, weight, scales, ulong(expert) * Channels + col, owners, lane, dots);
         if (j < count) {
             const uint owner = pick_route(owners, j);

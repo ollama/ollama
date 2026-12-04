@@ -781,6 +781,7 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 		groups[i].rounds = append(groups[i].rounds, draftRound{d.s, &d.position, d.current, candidates, d.grammar})
 	}
 	for _, g := range groups {
+		cutRounds(g.rounds)
 		outcomes := s.r.acceptDrafts(g.rounds)
 		for i, out := range outcomes {
 			d := g.slots[i].request.decoder.(*speculativeDecoder)

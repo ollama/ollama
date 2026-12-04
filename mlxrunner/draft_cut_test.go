@@ -127,4 +127,52 @@ func TestCutCandidates(t *testing.T) {
 			})
 		})
 	}
+
+	// A greedy proposal is a point mass; the cut reads the drafter's own
+	// confidence and slices it with the proposal.
+	t.Run("greedy confidence", func(t *testing.T) {
+		mlxtest.Run(t, func(t *mlxtest.T) {
+			tokens := []int32{10, 11, 12, 13}
+			point := newCandidates(tokens, decoys(tokens), []float32{1, 1, 1, 1})
+			checkKeep(t, point, -1)
+			greedy := newCandidates(tokens, decoys(tokens), []float32{1, 1, 1, 1})
+			greedy.confidence = mlx.FromValues(probsFor([]float32{0.9, 0.9, 0.2, 0.9}), 4, 2)
+			checkKeep(t, greedy, 3)
+			if dims := cutCandidates(greedy).confidence.Dims(); !slices.Equal(dims, []int{3, 2}) {
+				t.Fatalf("kept confidence rows %v, want [3, 2]", dims)
+			}
+		})
+	})
+
+	// Rounds sharing one verification forward keep the longest kept prefix.
+	t.Run("shared rounds", func(t *testing.T) {
+		mlxtest.Run(t, func(t *mlxtest.T) {
+			tokens := []int32{10, 11, 12, 13}
+			lengths := func(rounds []draftRound) []int {
+				var n []int
+				for _, r := range rounds {
+					n = append(n, r.candidates.tokens.Dim(1))
+				}
+				return n
+			}
+			newRounds := func(cut bool) []draftRound {
+				s := &speculationSession{spec: &speculation{confidenceCut: true}, fixedDepth: true}
+				other := &speculationSession{spec: &speculation{confidenceCut: cut}, fixedDepth: true}
+				return []draftRound{
+					{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.1, 0.9, 0.9, 0.9})},
+					{s: other, candidates: newCandidates(tokens, decoys(tokens), []float32{0.9, 0.9, 0.2, 0.9})},
+				}
+			}
+			rounds := newRounds(true)
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{3, 3}) {
+				t.Fatalf("cut rounds kept %v drafts, want [3 3]", got)
+			}
+			rounds = newRounds(false)
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{4, 4}) {
+				t.Fatalf("a round without the cut kept %v drafts, want [4 4]", got)
+			}
+		})
+	})
 }

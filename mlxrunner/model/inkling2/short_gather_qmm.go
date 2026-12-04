@@ -19,20 +19,33 @@ import (
 // matches GatherQMM bit for bit. Out-of-range indices give NaN. It returns
 // nil when the Metal kernel cannot run.
 func shortGatherQMM(x, weight, scales, indices *mlx.Array, mode string) *mlx.Array {
-	plan, ok := planShortGather(x, weight, scales, indices, mode)
+	plan, ok := planShortGather(x, weight, scales, indices, mode, mlx.KernelArchitecture())
 	if !ok {
 		return nil
 	}
+	return plan.qmm(x, weight, scales, indices)
+}
+
+// qmm runs shortGatherQMM's launch with the plan's inputs.
+func (p shortGatherPlan) qmm(x, weight, scales, indices *mlx.Array) *mlx.Array {
+	kernel := shortGatherNVFP4
+	if p.mode == "mxfp8" {
+		kernel = shortGatherMXFP8
+	}
 	inputs := []*mlx.Array{x, weight, scales, indices}
-	if plan.routes > 128 {
-		table := shortGatherRouteTableFor(indices, plan.chunk)
+	if p.routes > 128 {
+		table := shortGatherRouteTableFor(indices, p.chunk)
 		if table == nil {
 			return nil
 		}
+		kernel = shortGatherNVFP4Table
+		if p.mode == "mxfp8" {
+			kernel = shortGatherMXFP8Table
+		}
 		inputs = append(inputs, table)
 	}
-	out, ok := plan.kernel.ApplyMetal(plan.launch(inputs, nil,
-		mlx.KernelOutput{Name: "short_gather_qmm", Shape: []int32{int32(plan.rows), int32(plan.topK), 1, int32(plan.channels)}, DType: mlx.DTypeFloat32}))
+	out, ok := kernel.ApplyMetal(p.launch(inputs, nil,
+		mlx.KernelOutput{Name: "short_gather_qmm", Shape: []int32{int32(p.rows), int32(p.topK), 1, int32(p.channels)}, DType: mlx.DTypeFloat32}))
 	if !ok {
 		return nil
 	}
@@ -50,34 +63,43 @@ func shortGatherQMM(x, weight, scales, indices *mlx.Array, mode string) *mlx.Arr
 func shortGatherNVFP4SwiGLU(x, weight, scales, indices, xmax, maxima, denominator, scores *mlx.Array, xmaxStride int,
 	gateCap, upCap float32, maxProduct int,
 ) *mlx.Array {
-	plan, ok := planShortGather(x, weight, scales, indices, "nvfp4")
-	if !ok || !plan.epilogue || x.Dim(1) != 1 || xmax == nil || maxima == nil ||
+	plan, ok := planShortGather(x, weight, scales, indices, "nvfp4", mlx.KernelArchitecture())
+	if !ok {
+		return nil
+	}
+	return plan.swiglu(x, weight, scales, indices, xmax, maxima, denominator, scores, xmaxStride, gateCap, upCap, maxProduct)
+}
+
+// swiglu runs shortGatherNVFP4SwiGLU's launch with the plan's inputs.
+func (p shortGatherPlan) swiglu(x, weight, scales, indices, xmax, maxima, denominator, scores *mlx.Array, xmaxStride int,
+	gateCap, upCap float32, maxProduct int,
+) *mlx.Array {
+	if p.mode != "nvfp4" || !p.epilogue || x.Dim(1) != 1 || xmax == nil || maxima == nil ||
 		denominator == nil || scores == nil || maxima.DType() != mlx.DTypeFloat32 || denominator.DType() != mlx.DTypeFloat32 ||
 		scores.DType() != mlx.DTypeFloat32 || xmax.DType() != mlx.DTypeFloat32 || maxima.Size() != weight.Dim(0) ||
-		scores.Size() != plan.routes || xmaxStride < 1 || xmax.Size()*xmaxStride != plan.routes {
+		scores.Size() != p.routes || xmaxStride < 1 || xmax.Size()*xmaxStride != p.routes {
 		return nil
 	}
 	// Kernels index every input; a 0-d array would arrive as a scalar.
 	denominator = denominator.Reshape(1)
-	variants := gatherDecodeVariants()
-	kernel := variants.swiglu
+	kernel := shortGatherNVFP4SwiGLUKernel
 	inputs := []*mlx.Array{x, weight, scales, indices, xmax, maxima, denominator, scores}
-	if plan.routes > 128 {
-		table := shortGatherRouteTableFor(indices, plan.chunk)
+	if p.routes > 128 {
+		table := shortGatherRouteTableFor(indices, p.chunk)
 		if table == nil {
 			return nil
 		}
-		kernel = variants.swigluTable
+		kernel = shortGatherNVFP4SwiGLUTable
 		inputs = append(inputs, table)
 	}
-	out, ok := kernel.ApplyMetal(plan.launch(inputs,
+	out, ok := kernel.ApplyMetal(p.launch(inputs,
 		[]mlx.KernelIntArg{
 			{Name: "XmaxStride", Value: xmaxStride},
 			{Name: "MaxProduct", Value: maxProduct},
 			{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
 			{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
 		},
-		mlx.KernelOutput{Name: "short_gather_swiglu", Shape: []int32{int32(plan.routes), int32(plan.channels / 2)}, DType: mlx.DTypeBFloat16}))
+		mlx.KernelOutput{Name: "short_gather_swiglu", Shape: []int32{int32(p.routes), int32(p.channels / 2)}, DType: mlx.DTypeBFloat16}))
 	if !ok {
 		return nil
 	}
@@ -140,23 +162,26 @@ func tuneShortGather(mode string, rows int, perRoute bool, architecture string) 
 // shortGatherPlan is one validated shortGatherQMM launch.
 type shortGatherPlan struct {
 	shortGatherTuning
-	kernel                    *mlx.Kernel
+	mode                      string
 	rows, topK, routes, width int
 	channels, rowStep, lanes  int
+	// e4m3Table decodes E4M3 bytes from a constant table, on M5-class GPUs.
+	e4m3Table bool
 }
 
-func planShortGather(x, weight, scales, indices *mlx.Array, mode string) (shortGatherPlan, bool) {
+// planShortGather validates a gather for a device architecture.
+func planShortGather(x, weight, scales, indices *mlx.Array, mode, architecture string) (shortGatherPlan, bool) {
 	if !mlx.MetalIsAvailable() || x == nil || weight == nil || scales == nil || indices == nil ||
 		x.NumDims() != 4 || x.DType() != mlx.DTypeFloat32 || x.Dim(2) != 1 ||
 		indices.NumDims() != 2 || (indices.DType() != mlx.DTypeUint32 && indices.DType() != mlx.DTypeInt32) ||
 		weight.NumDims() != 3 || weight.DType() != mlx.DTypeUint32 || scales.NumDims() != 3 || scales.DType() != mlx.DTypeUint8 {
 		return shortGatherPlan{}, false
 	}
-	p := shortGatherPlan{rows: indices.Dim(0), topK: indices.Dim(1), width: x.Dim(3), channels: weight.Dim(1), lanes: 8}
+	p := shortGatherPlan{mode: mode, rows: indices.Dim(0), topK: indices.Dim(1), width: x.Dim(3), channels: weight.Dim(1), lanes: 8}
 	experts := weight.Dim(0)
 	p.routes = p.rows * p.topK
-	arch := mlx.KernelArchitecture()
-	generation, _ := mlx.AppleGPU(arch)
+	generation, _ := mlx.AppleGPU(architecture)
+	p.e4m3Table = generation >= 17
 	maxRoutes := 128
 	if generation >= 17 {
 		// Reuse the route scan across channel tiles for wider verification
@@ -173,19 +198,9 @@ func planShortGather(x, weight, scales, indices *mlx.Array, mode string) (shortG
 		if p.width%16 != 0 || weight.Dim(2) != p.width/8 || scales.Dim(2) != p.width/16 {
 			return shortGatherPlan{}, false
 		}
-		v := gatherDecodeVariants()
-		p.kernel = v.nvfp4
-		if p.routes > 128 {
-			p.kernel = v.nvfp4Table
-		}
 	case "mxfp8":
-		v := gatherDecodeVariants()
 		if p.width%32 != 0 || weight.Dim(2) != p.width/4 || scales.Dim(2) != p.width/32 {
 			return shortGatherPlan{}, false
-		}
-		p.kernel = v.mxfp8
-		if p.routes > 128 {
-			p.kernel = v.mxfp8Table
 		}
 		if p.width%256 != 0 {
 			p.lanes = 4
@@ -193,7 +208,7 @@ func planShortGather(x, weight, scales, indices *mlx.Array, mode string) (shortG
 	default:
 		return shortGatherPlan{}, false
 	}
-	tuning, ok := tuneShortGather(mode, p.rows, x.Dim(1) != 1, arch)
+	tuning, ok := tuneShortGather(mode, p.rows, x.Dim(1) != 1, architecture)
 	if !ok || p.channels%(tuning.outputs*tuning.simdgroups) != 0 {
 		return shortGatherPlan{}, false
 	}
@@ -206,6 +221,10 @@ func planShortGather(x, weight, scales, indices *mlx.Array, mode string) (shortG
 }
 
 func (p shortGatherPlan) launch(inputs []*mlx.Array, ints []mlx.KernelIntArg, output mlx.KernelOutput) mlx.KernelLaunch {
+	table := 0
+	if p.e4m3Table {
+		table = 1
+	}
 	return mlx.KernelLaunch{
 		Inputs: inputs,
 		Ints: append([]mlx.KernelIntArg{
@@ -215,6 +234,7 @@ func (p shortGatherPlan) launch(inputs []*mlx.Array, ints []mlx.KernelIntArg, ou
 			{Name: "Simdgroups", Value: p.simdgroups},
 			{Name: "Lanes", Value: p.lanes},
 			{Name: "Chunk", Value: p.chunk},
+			{Name: "E4M3Table", Value: table},
 		}, ints...),
 		Outputs:     []mlx.KernelOutput{output},
 		Grid:        [3]int{p.channels / p.outputs * 32, p.routes, 1},
@@ -254,6 +274,15 @@ if (lane == 0) table[offset] = count;
 `},
 })
 
+// The route-table kernels read each expert run from the table that
+// shortGatherRouteTableFor computes once per launch.
+var (
+	shortGatherNVFP4Table       = newShortGatherTableKernel(shortGatherNVFP4, shortGatherPrefix+shortGatherTableRun+shortGatherSuffix)
+	shortGatherMXFP8Table       = newShortGatherTableKernel(shortGatherMXFP8, shortGatherPrefix+shortGatherTableRun+shortGatherSuffix)
+	shortGatherNVFP4SwiGLUTable = newShortGatherTableKernel(shortGatherNVFP4SwiGLUKernel,
+		shortGatherSwiGLUPrefix+shortGatherTableRun+shortGatherSwiGLUSuffix)
+)
+
 func newShortGatherTableKernel(base *mlx.Kernel, source string) *mlx.Kernel {
 	spec := base.Spec()
 	return mlx.NewKernel(mlx.KernelSpec{
@@ -267,10 +296,10 @@ func newShortGatherTableKernel(base *mlx.Kernel, source string) *mlx.Kernel {
 // shortGatherHeader collects the routes that select one expert. Every
 // threadgroup ballots all routes; the routes of an expert form runs of Chunk
 // in route order, and only the first route of a run computes it.
-const shortGatherHeader = `
+var shortGatherHeader = `
 #include <metal_stdlib>
 using namespace metal;
-
+` + e4m3Decode + e4m3Lookup + `
 // Fewer than 8 indices arrive in constant memory.
 template <uint Chunk, typename Indices>
 inline uint expert_run(Indices indices, uint total, uint route, uint expert, uint lane, thread uint (&routes)[Chunk]) {
@@ -316,13 +345,6 @@ inline uint pick_route(thread const uint (&routes)[Chunk], uint j) {
     for (uint t = 1; t < Chunk; ++t) route = t == j ? routes[t] : route;
     return route;
 }
-
-inline float decode_e4m3(uchar bits) {
-    uint magnitude = bits & 127u;
-    ushort sign = ushort(bits & 128u) << 8;
-    if (magnitude == 127u) return float(as_type<half>(ushort(sign | 0x7f80u)));
-    return float(as_type<half>(ushort(sign | (magnitude << 7)))) * 256.0f;
-}
 `
 
 // shortGatherSource is the kernel body shared by both formats. Each format's
@@ -353,8 +375,8 @@ for (uint i = 0; i < count; ++i) routes[i] = route_table[at + 1 + i];
 `
 
 const shortGatherSuffix = `float dots[Outputs][Chunk] = {};
-gather_dots<Chunk, Outputs, Chunk, Width, RowStep, Lanes>(count, x, weight, scales, ulong(expert) * channels + first,
-                                                          routes, lane, dots);
+gather_dots<Chunk, Outputs, Chunk, Width, RowStep, Lanes, E4M3Table>(count, x, weight, scales, ulong(expert) * channels + first,
+                                                                     routes, lane, dots);
 const uint j = lane / Outputs, out = lane % Outputs;
 if (j < count) y[ulong(pick_route(routes, j)) * channels + first + out] = pick_dot(dots, out, j);
 `
@@ -375,8 +397,8 @@ uint routes[Chunk];
 `
 
 const shortGatherSwiGLUSuffix = `float dots[Outputs][Chunk] = {};
-gather_dots<Chunk, Outputs, Chunk, Width, RowStep, Lanes>(count, x, weight, scales, ulong(expert) * channels + first,
-                                                          routes, lane, dots);
+gather_dots<Chunk, Outputs, Chunk, Width, RowStep, Lanes, E4M3Table>(count, x, weight, scales, ulong(expert) * channels + first,
+                                                                     routes, lane, dots);
 if (lane < count * (Outputs / 2)) {
     const uint j = lane % count, pair = lane / count;
     const uint r = pick_route(routes, j);
@@ -412,14 +434,8 @@ inline float swiglu_epilogue(float gate, float up, float xmax, float wmax, float
 `},
 })
 
-const shortGatherNVFP4Header = `
-// E2M1 shifted into the low exponent range of binary16, rescaled after the
-// conversion handles its zero and subnormal codes.
-inline float decode_e2m1(uint bits) {
-    return float(as_type<half>(ushort(((bits & 8u) << 12) | ((bits & 7u) << 9)))) * 16384.0f;
-}
-
-template <uint Tokens, uint Outputs, uint Chunk, uint Width, uint RowStep>
+const shortGatherNVFP4Header = e2m1Half2Decode + `
+template <uint Tokens, uint Outputs, uint Chunk, uint Width, uint RowStep, uint E4M3Table>
 inline void nvfp4_dots(const device float* x, const device uint* packed, const device uchar* scales,
                        thread const uint (&routes)[Chunk], uint lane, thread float (&dots)[Outputs][Chunk]) {
     float sums[Outputs][Tokens] = {};
@@ -432,11 +448,12 @@ inline void nvfp4_dots(const device float* x, const device uint* packed, const d
         }
         for (uint out = 0; out < Outputs; ++out) {
             uint word = packed[out * (Width / 8) + col / 8];
-            float scale = decode_e4m3(scales[out * (Width / 16) + col / 16]);
+            float scale = e4m3<E4M3Table>(scales[out * (Width / 16) + col / 16]);
             float4 low, high;
             for (uint k = 0; k < 4; ++k) {
-                low[k] = decode_e2m1(word >> (4 * k));
-                high[k] = decode_e2m1(word >> (4 * k + 16));
+                const float2 pair = float2(e2m1_half2(word >> (4 * k)));
+                low[k] = pair.x;
+                high[k] = pair.y;
             }
             for (uint j = 0; j < Tokens; ++j) {
                 float4 a = left[j], b = right[j];
@@ -451,14 +468,15 @@ inline void nvfp4_dots(const device float* x, const device uint* packed, const d
 }
 
 // Size the register tile to the run.
-template <uint Tokens, uint Outputs, uint Chunk, uint Width, uint RowStep, uint Lanes>
+template <uint Tokens, uint Outputs, uint Chunk, uint Width, uint RowStep, uint Lanes, uint E4M3Table>
 inline void gather_dots(uint count, const device float* x, const device uint* weight, const device uchar* scales,
                         ulong row, thread const uint (&routes)[Chunk], uint lane, thread float (&dots)[Outputs][Chunk]) {
     if (count == Tokens) {
-        nvfp4_dots<Tokens, Outputs, Chunk, Width, RowStep>(x, weight + row * (Width / 8), scales + row * (Width / 16),
-                                                           routes, lane, dots);
+        nvfp4_dots<Tokens, Outputs, Chunk, Width, RowStep, E4M3Table>(x, weight + row * (Width / 8),
+                                                                      scales + row * (Width / 16), routes, lane, dots);
     } else if constexpr (Tokens > 1) {
-        gather_dots<Tokens - 1, Outputs, Chunk, Width, RowStep, Lanes>(count, x, weight, scales, row, routes, lane, dots);
+        gather_dots<Tokens - 1, Outputs, Chunk, Width, RowStep, Lanes, E4M3Table>(count, x, weight, scales, row, routes,
+                                                                                 lane, dots);
     }
 }
 `
@@ -479,23 +497,23 @@ inline float decode_e8m0(uchar bits) {
     return as_type<float>(uint(bits) << 23);
 }
 
-template <uint Lanes>
+template <uint Lanes, uint E4M3Table>
 inline void mxfp8_weights(const device uchar* row, thread float (&w)[Lanes]) {
     if constexpr (Lanes == 8) {
         uint2 bits = *(const device uint2*)row;
         _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < 4; ++i) {
-            w[i] = decode_e4m3(uchar(bits.x >> (8 * i)));
-            w[i + 4] = decode_e4m3(uchar(bits.y >> (8 * i)));
+            w[i] = e4m3<E4M3Table>(uchar(bits.x >> (8 * i)));
+            w[i + 4] = e4m3<E4M3Table>(uchar(bits.y >> (8 * i)));
         }
     } else {
         uint bits = *(const device uint*)row;
         _Pragma("clang loop unroll(full)")
-        for (uint i = 0; i < 4; ++i) w[i] = decode_e4m3(uchar(bits >> (8 * i)));
+        for (uint i = 0; i < 4; ++i) w[i] = e4m3<E4M3Table>(uchar(bits >> (8 * i)));
     }
 }
 
-template <uint Tokens, uint Outputs, uint Chunk, uint Width, uint RowStep, uint Lanes>
+template <uint Tokens, uint Outputs, uint Chunk, uint Width, uint RowStep, uint Lanes, uint E4M3Table>
 inline void mxfp8_dots(const device float* activation, const device uchar* weights, const device uchar* scales,
                        thread const uint (&routes)[Chunk], uint lane, thread float (&dots)[Outputs][Chunk]) {
     const device float* x[Tokens];
@@ -507,7 +525,7 @@ inline void mxfp8_dots(const device float* activation, const device uchar* weigh
         float scale[Outputs];
         _Pragma("clang loop unroll(full)")
         for (uint out = 0; out < Outputs; ++out) {
-            mxfp8_weights<Lanes>(weights + out * Width + col, w[out]);
+            mxfp8_weights<Lanes, E4M3Table>(weights + out * Width + col, w[out]);
             scale[out] = decode_e8m0(scales[out * (Width / 32) + col / 32]);
         }
         _Pragma("clang loop unroll(full)")
@@ -539,14 +557,15 @@ inline void mxfp8_dots(const device float* activation, const device uchar* weigh
 }
 
 // Size the register tile to the run.
-template <uint Tokens, uint Outputs, uint Chunk, uint Width, uint RowStep, uint Lanes>
+template <uint Tokens, uint Outputs, uint Chunk, uint Width, uint RowStep, uint Lanes, uint E4M3Table>
 inline void gather_dots(uint count, const device float* x, const device uint* weight, const device uchar* scales,
                         ulong row, thread const uint (&routes)[Chunk], uint lane, thread float (&dots)[Outputs][Chunk]) {
     if (count == Tokens) {
-        mxfp8_dots<Tokens, Outputs, Chunk, Width, RowStep, Lanes>(x, (const device uchar*)weight + row * Width,
-                                                                  scales + row * (Width / 32), routes, lane, dots);
+        mxfp8_dots<Tokens, Outputs, Chunk, Width, RowStep, Lanes, E4M3Table>(x, (const device uchar*)weight + row * Width,
+                                                                             scales + row * (Width / 32), routes, lane, dots);
     } else if constexpr (Tokens > 1) {
-        gather_dots<Tokens - 1, Outputs, Chunk, Width, RowStep, Lanes>(count, x, weight, scales, row, routes, lane, dots);
+        gather_dots<Tokens - 1, Outputs, Chunk, Width, RowStep, Lanes, E4M3Table>(count, x, weight, scales, row, routes,
+                                                                                 lane, dots);
     }
 }
 `},

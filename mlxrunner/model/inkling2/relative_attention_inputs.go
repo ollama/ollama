@@ -104,7 +104,6 @@ func relativeAttentionInputsLaunch(groups, split int, profile bool, source, k, v
 			{Name: "QueryClipBits", Value: int(math.Float32bits(queryClip))},
 			{Name: "RelativeClipBits", Value: int(math.Float32bits(relativeClip))},
 			{Name: "EpsBits", Value: int(math.Float32bits(epsilon))},
-			{Name: "Pairs", Value: pairs},
 			{Name: "SimdGroups", Value: groups},
 			{Name: "Split", Value: split},
 			{Name: "WriteProfile", Value: writeProfile},
@@ -194,8 +193,10 @@ constexpr uint Width = 128, Groups = Width / 32;
 const uint lane = thread_index_in_simdgroup;
 const uint unit = threadgroup_position_in_grid.x * SimdGroups + simdgroup_index_in_threadgroup;
 const uint pair = unit / Split, part = unit % Split;
-if (pair >= uint(Pairs)) return;
 const uint tokens = source_shape[1];
+// The bound reads the shape: as a template argument every new prompt length
+// would compile another kernel.
+if (pair >= uint(source_shape[0]) * Heads * tokens) return;
 const uint row = pair / (Heads * tokens), rest = pair % (Heads * tokens);
 const uint h = rest / tokens, t = rest % tokens;
 const uint rt = row * tokens + t;

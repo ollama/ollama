@@ -83,7 +83,8 @@ for (uint e = tid; e < Experts; e += Threads) {
         tiles[3 * t + 2] = min(row + Tile, end);
     }
 }
-for (int t = firsts[Experts] + int(tid); t < MaxTiles; t += Threads) {
+// The table size follows rows at run time; a template would compile per length.
+for (int t = firsts[Experts] + int(tid); t < count / Tile + int(Experts); t += Threads) {
     tiles[3 * t] = -1;
     tiles[3 * t + 1] = 0;
     tiles[3 * t + 2] = 0;
@@ -143,7 +144,7 @@ for (uint k0 = 0; k0 < K; k0 += BK) {
     }
     // Nibbles j and j + 4 sit 16 bits apart: one half2 conversion decodes
     // both, and the E4M3 scale multiplies exactly in FP16.
-    const half scale = half(e4m3_decode(sbits));
+    const half scale = half(decode_e4m3(sbits));
     for (uint q = 0; q < WW; ++q) {
         half w8[8];
         for (uint j = 0; j < 4; ++j) {
@@ -212,7 +213,7 @@ func groupedTiles(ids *mlx.Array, experts int) *mlx.Array {
 	maxTiles := routes/tile + experts
 	outs, ok := groupedTilesKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs:      []*mlx.Array{ids.Reshape(routes).AsType(mlx.DTypeInt32), mlx.FromValue(routes)},
-		Ints:        []mlx.KernelIntArg{{Name: "Experts", Value: experts}, {Name: "Threads", Value: 256}, {Name: "Tile", Value: tile}, {Name: "MaxTiles", Value: maxTiles}},
+		Ints:        []mlx.KernelIntArg{{Name: "Experts", Value: experts}, {Name: "Threads", Value: 256}, {Name: "Tile", Value: tile}},
 		Outputs:     []mlx.KernelOutput{{Name: "tiles", Shape: []int32{int32(maxTiles), 3}, DType: mlx.DTypeInt32}},
 		Grid:        [3]int{256, 1, 1},
 		ThreadGroup: [3]int{256, 1, 1},

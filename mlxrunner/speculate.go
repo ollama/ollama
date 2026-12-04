@@ -380,13 +380,21 @@ func (st *speculativeDecoder) close() {
 type draftCandidates struct {
 	tokens *mlx.Array
 	dist   sampler.Distribution
+	// confidence is the drafter's own probabilities over dist.IDs when the
+	// proposal says nothing about them: a greedy proposal is a point mass.
+	// The confidence cut reads it in place of dist.Probs.
+	confidence *mlx.Array
 }
 
 func (c *draftCandidates) Arrays() []*mlx.Array {
 	if c == nil {
 		return nil
 	}
-	return append([]*mlx.Array{c.tokens}, c.dist.Arrays()...)
+	arrays := append([]*mlx.Array{c.tokens}, c.dist.Arrays()...)
+	if c.confidence != nil {
+		arrays = append(arrays, c.confidence)
+	}
+	return arrays
 }
 
 // scheduleSpeculation schedules per-token snapshots at offsets
