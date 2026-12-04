@@ -76,13 +76,12 @@ User=ollama
 Group=ollama
 Restart=always
 RestartSec=3
-Environment="PATH=$PATH"
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-Then start the service:
+Reload systemd and enable Ollama to start at boot:
 
 ```shell
 sudo systemctl daemon-reload
