@@ -118,6 +118,25 @@ func getStagedUpdate() string {
 	return files[0]
 }
 
+func installerArgs(interactive bool, logFile string) []string {
+	// ollama.iss stops Ollama processes with TaskKill. Inno's Restart Manager
+	// integration can leave Setup attached to a dead console, breaking the
+	// taskkill and cmd children that follow.
+	args := []string{
+		"/LOG=" + filepath.Base(logFile), // Only relative seems reliable, so set pwd
+		"/SP",                            // Skip the "This will install... Do you wish to continue" prompt
+		"/NOCANCEL",                      // Disable the ability to cancel upgrade mid-flight to avoid partially installed upgrades
+		"/SILENT",
+	}
+
+	if !interactive {
+		// Add flags to make it totally silent without GUI
+		args = append(args, "/VERYSILENT", "/SUPPRESSMSGBOXES")
+	}
+
+	return args
+}
+
 func DoUpgrade(interactive bool) error {
 	bundle := getStagedUpdate()
 	if bundle == "" {
@@ -137,20 +156,7 @@ func DoUpgrade(interactive bool) error {
 
 	slog.Info("upgrade log file " + UpgradeLogFile)
 
-	// make the upgrade show progress, but non interactive
-	installArgs := []string{
-		"/CLOSEAPPLICATIONS",                    // Quit the tray app if it's still running
-		"/LOG=" + filepath.Base(UpgradeLogFile), // Only relative seems reliable, so set pwd
-		"/FORCECLOSEAPPLICATIONS",               // Force close the tray app - might be needed
-		"/SP",                                   // Skip the "This will install... Do you wish to continue" prompt
-		"/NOCANCEL",                             // Disable the ability to cancel upgrade mid-flight to avoid partially installed upgrades
-		"/SILENT",
-	}
-
-	if !interactive {
-		// Add flags to make it totally silent without GUI
-		installArgs = append(installArgs, "/VERYSILENT", "/SUPPRESSMSGBOXES")
-	}
+	installArgs := installerArgs(interactive, UpgradeLogFile)
 
 	slog.Info("starting upgrade", "installer", runningInstaller, "args", installArgs)
 	os.Chdir(filepath.Dir(UpgradeLogFile)) //nolint:errcheck
