@@ -456,7 +456,7 @@ func (t *pipelinedDecoder) forward(token *mlx.Array) *mlx.Array {
 		}, cache.Layers(t.caches))
 		t.spec.committed(token, auxHidden, t.position, nil)
 		t.position += token.Dim(1)
-		logits := t.r.Model.Unembed(hidden)
+		logits := t.r.shortListUnembed(hidden, t.r.grammarEngine.hasGrammar(t.grammars), t.slotID)
 		return []*mlx.Array{logits.Slice(mlx.Slice(), mlx.Slice(logits.Dim(1)-1), mlx.Slice())}
 	})[0]
 }

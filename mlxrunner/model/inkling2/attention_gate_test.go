@@ -62,7 +62,7 @@ func relativeAttentionQualified() bool {
 		k := mlx.Zeros(bf16, 1, gateTestKVHeads, 1100, gateTestWidth)
 		table := mlx.Zeros(bf16, 1, gateTestHeads, 1, 1024)
 		sink := mlx.Zeros(bf16, 1, gateTestHeads, 1, 1)
-		launched = mlx.RelativePositionAttention(q, k, k, table, sink, 0, 0.125) != nil
+		launched = relativePositionAttention(q, k, k, table, sink, 0, 0.125) != nil
 	})
 	return launched
 }
@@ -108,7 +108,7 @@ func TestGatedShortAttentionMatchesStockGate(t *testing.T) {
 					if got == nil {
 						t.Fatalf("window %d, %d queries: fused gate declined", window, queries)
 					}
-					attended := relativeSDPA(b, q, nil, nil, table, sink, history, window, scale)
+					attended := relativeSDPA(b, q, nil, nil, table, sink, history, window, scale, nil)
 					want := gateAttention(attended.Transpose(0, 2, 1, 3).Reshape(rows, queries, heads*width), gate, bf16)
 					gotBits := mlx.Contiguous(got.View(mlx.DTypeUint16).AsType(mlx.DTypeInt32), false).Ints()
 					wantBits := mlx.Contiguous(want.View(mlx.DTypeUint16).AsType(mlx.DTypeInt32), false).Ints()
@@ -229,10 +229,10 @@ func TestRelativeSDPABlockMatchesDecodeAcrossThreshold(t *testing.T) {
 				attention := c.(cache.Attention)
 				attention.Update(rows(0, prefix), span(k, 0, prefix), span(v, 0, prefix))
 				history := attention.Update(rows(prefix, prefix+queries), span(k, prefix, prefix+queries), span(v, prefix, prefix+queries))
-				block := relativeSDPA(rows(prefix, prefix+queries), q, nil, nil, table, sink, history, window, scale)
+				block := relativeSDPA(rows(prefix, prefix+queries), q, nil, nil, table, sink, history, window, scale, nil)
 				for i := range queries {
 					h, single := decode(prefix + i + 1)
-					want := relativeSDPA(rows(prefix+i, prefix+i+1), span(q, i, i+1), nil, nil, span(table, i, i+1), span(sink, i, i+1), h, window, scale)
+					want := relativeSDPA(rows(prefix+i, prefix+i+1), span(q, i, i+1), nil, nil, span(table, i, i+1), span(sink, i, i+1), h, window, scale, nil)
 					got := mlx.Contiguous(span(block, i, i+1), false).Floats()
 					wantValues := mlx.Contiguous(want, false).Floats()
 					for j := range wantValues {
@@ -284,7 +284,7 @@ func TestGatedShortAttentionSingleRequestMatchesStockGate(t *testing.T) {
 					if got == nil {
 						t.Fatalf("window %d, %d queries: fused gate declined", window, queries)
 					}
-					attended := relativeSDPA(b, q, nil, nil, table, sink, history, window, scale)
+					attended := relativeSDPA(b, q, nil, nil, table, sink, history, window, scale, nil)
 					want := gateAttention(attended.Transpose(0, 2, 1, 3).Reshape(1, queries, heads*width), gate, bf16)
 					gotBits := mlx.Contiguous(got.View(mlx.DTypeUint16).AsType(mlx.DTypeInt32), false).Ints()
 					wantBits := mlx.Contiguous(want.View(mlx.DTypeUint16).AsType(mlx.DTypeInt32), false).Ints()

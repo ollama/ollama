@@ -36,6 +36,10 @@ type gpuKernel struct {
 	// backend. A kernel that leaves this false is handed row-contiguous inputs.
 	strided bool
 
+	// atomicOutputs binds every Metal output as device atomic<T>, for
+	// kernels that accumulate across threadgroups.
+	atomicOutputs bool
+
 	// fallback computes the same outputs with graph ops when no GPU
 	// backend can run the launch.
 	fallback func(launch gpuLaunch) []*Array
@@ -49,23 +53,13 @@ type gpuKernel struct {
 	cudaDisabled bool
 }
 
-// gpuDTypeArg and gpuIntArg name template arguments for one launch.
-type gpuDTypeArg struct {
-	name  string
-	dtype DType
-}
-
-type gpuIntArg struct {
-	name  string
-	value int
-}
-
-// gpuOutputSpec declares one kernel output buffer.
-type gpuOutputSpec struct {
-	name  string
-	shape []int32
-	dtype DType
-}
+// Launch arguments share the exported types, so a KernelLaunch converts to a
+// gpuLaunch without copying.
+type (
+	gpuDTypeArg   = KernelDTypeArg
+	gpuIntArg     = KernelIntArg
+	gpuOutputSpec = KernelOutput
+)
 
 // gpuLaunch is the per-call configuration for gpuKernel.run. Grid and
 // thread-group units are shared across backends.
@@ -76,6 +70,8 @@ type gpuLaunch struct {
 	grid        [3]int
 	threadGroup [3]int
 	inputs      []*Array
+	// zeroOutputs fills every output with zero before the launch.
+	zeroOutputs bool
 }
 
 func cStringVector(values []string) (C.mlx_vector_string, func(), error) {
@@ -176,7 +172,7 @@ func (k *gpuKernel) getMetal() (C.mlx_fast_metal_kernel, bool) {
 			cHeader,
 			// ensure_row_contiguous unless the kernel reads strides.
 			C.bool(!k.strided),
-			C.bool(false),
+			C.bool(k.atomicOutputs),
 		)
 		if err := mlxError(k.metalKernel); err != nil {
 			k.disableMetal("creating kernel failed", err)
@@ -201,8 +197,8 @@ func (k *gpuKernel) applyMetal(launch gpuLaunch) ([]*Array, bool) {
 		return nil, false
 	}
 	for _, arg := range launch.dtypes {
-		name := C.CString(arg.name)
-		err := mlxError(C.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, name, C.mlx_dtype(arg.dtype)))
+		name := C.CString(arg.Name)
+		err := mlxError(C.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, name, C.mlx_dtype(arg.DType)))
 		C.free(unsafe.Pointer(name))
 		if err != nil {
 			k.disableMetal("setting dtype template arg failed", err)
@@ -210,8 +206,8 @@ func (k *gpuKernel) applyMetal(launch gpuLaunch) ([]*Array, bool) {
 		}
 	}
 	for _, arg := range launch.ints {
-		name := C.CString(arg.name)
-		err := mlxError(C.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, name, C.int(arg.value)))
+		name := C.CString(arg.Name)
+		err := mlxError(C.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, name, C.int(arg.Value)))
 		C.free(unsafe.Pointer(name))
 		if err != nil {
 			k.disableMetal("setting int template arg failed", err)
@@ -219,12 +215,18 @@ func (k *gpuKernel) applyMetal(launch gpuLaunch) ([]*Array, bool) {
 		}
 	}
 	for _, out := range launch.outputs {
-		shape := make([]C.int, len(out.shape))
-		for i, d := range out.shape {
+		shape := make([]C.int, len(out.Shape))
+		for i, d := range out.Shape {
 			shape[i] = C.int(d)
 		}
-		if err := mlxError(C.mlx_fast_metal_kernel_config_add_output_arg(cfg, unsafe.SliceData(shape), C.size_t(len(shape)), C.mlx_dtype(out.dtype))); err != nil {
+		if err := mlxError(C.mlx_fast_metal_kernel_config_add_output_arg(cfg, unsafe.SliceData(shape), C.size_t(len(shape)), C.mlx_dtype(out.DType))); err != nil {
 			k.disableMetal("adding output failed", err)
+			return nil, false
+		}
+	}
+	if launch.zeroOutputs {
+		if err := mlxError(C.mlx_fast_metal_kernel_config_set_init_value(cfg, C.float(0))); err != nil {
+			k.disableMetal("setting init value failed", err)
 			return nil, false
 		}
 	}
@@ -263,7 +265,7 @@ func (k *gpuKernel) applyMetal(launch gpuLaunch) ([]*Array, bool) {
 
 	outs := make([]*Array, len(launch.outputs))
 	for i, out := range launch.outputs {
-		outs[i] = New(out.name)
+		outs[i] = New(out.Name)
 		mlxCheck(C.mlx_vector_array_get(&outs[i].ctx, outVec, C.size_t(i)))
 	}
 	return outs, true
@@ -335,8 +337,8 @@ func (k *gpuKernel) applyCUDA(launch gpuLaunch) ([]*Array, bool) {
 		return nil, false
 	}
 	for _, arg := range launch.dtypes {
-		name := C.CString(arg.name)
-		err := mlxError(C.mlx_fast_cuda_kernel_config_add_template_arg_dtype(cfg, name, C.mlx_dtype(arg.dtype)))
+		name := C.CString(arg.Name)
+		err := mlxError(C.mlx_fast_cuda_kernel_config_add_template_arg_dtype(cfg, name, C.mlx_dtype(arg.DType)))
 		C.free(unsafe.Pointer(name))
 		if err != nil {
 			k.disableCUDA("setting dtype template arg failed", err)
@@ -344,8 +346,8 @@ func (k *gpuKernel) applyCUDA(launch gpuLaunch) ([]*Array, bool) {
 		}
 	}
 	for _, arg := range launch.ints {
-		name := C.CString(arg.name)
-		err := mlxError(C.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, name, C.int(arg.value)))
+		name := C.CString(arg.Name)
+		err := mlxError(C.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, name, C.int(arg.Value)))
 		C.free(unsafe.Pointer(name))
 		if err != nil {
 			k.disableCUDA("setting int template arg failed", err)
@@ -353,12 +355,18 @@ func (k *gpuKernel) applyCUDA(launch gpuLaunch) ([]*Array, bool) {
 		}
 	}
 	for _, out := range launch.outputs {
-		shape := make([]C.int, len(out.shape))
-		for i, d := range out.shape {
+		shape := make([]C.int, len(out.Shape))
+		for i, d := range out.Shape {
 			shape[i] = C.int(d)
 		}
-		if err := mlxError(C.mlx_fast_cuda_kernel_config_add_output_arg(cfg, unsafe.SliceData(shape), C.size_t(len(shape)), C.mlx_dtype(out.dtype))); err != nil {
+		if err := mlxError(C.mlx_fast_cuda_kernel_config_add_output_arg(cfg, unsafe.SliceData(shape), C.size_t(len(shape)), C.mlx_dtype(out.DType))); err != nil {
 			k.disableCUDA("adding output failed", err)
+			return nil, false
+		}
+	}
+	if launch.zeroOutputs {
+		if err := mlxError(C.mlx_fast_cuda_kernel_config_set_init_value(cfg, C.float(0))); err != nil {
+			k.disableCUDA("setting init value failed", err)
 			return nil, false
 		}
 	}
@@ -397,7 +405,7 @@ func (k *gpuKernel) applyCUDA(launch gpuLaunch) ([]*Array, bool) {
 
 	outs := make([]*Array, len(launch.outputs))
 	for i, out := range launch.outputs {
-		outs[i] = New(out.name)
+		outs[i] = New(out.Name)
 		mlxCheck(C.mlx_vector_array_get(&outs[i].ctx, outVec, C.size_t(i)))
 	}
 	return outs, true

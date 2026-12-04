@@ -213,7 +213,7 @@ for (uint j = lane * 4; j < uint(W); j += uint(Threads) * 4) {
 		dtype := x.DType()
 		values := x.AsType(DTypeFloat32)
 		meanSquare := Mean(Mul(values, values), -1, true)
-		epsBits := float32(math.Float32frombits(uint32(launch.ints[3].value)))
+		epsBits := float32(math.Float32frombits(uint32(launch.ints[3].Value)))
 		inv := Div(NewScalarArray(float32(1)), Add(meanSquare, NewScalarArray(epsBits)).Sqrt())
 		return []*Array{Mul(Mul(values, inv), weight).AsType(dtype)}
 	},
