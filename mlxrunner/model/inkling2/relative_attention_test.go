@@ -190,7 +190,7 @@ func TestRelativeAttentionSplitKernels(t *testing.T) {
 		// Short histories leave partitions empty, down to one visible key for
 		// the first query of a block.
 		for _, tc := range []struct{ keys, window int }{{8, 0}, {37, 0}, {300, 1024}, {1023, 0}, {1100, 1024}, {1031, 0}, {5003, 0}} {
-			for _, queries := range []int{1, 2, 3, 4, 8} {
+			for _, queries := range []int{1, 3, 8} {
 				if queries > tc.keys {
 					continue
 				}

@@ -90,9 +90,10 @@ func TestShortGatherQMM(t *testing.T) {
 				// Inkling's gate/up product reads one vector per row, its down
 				// product one per route.
 				generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
-				rowsToTest := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+				// Each side of the 4- and 8-route chunks and the 16-row tile.
+				rowsToTest := []int{1, 2, 4, 5, 8, 9, 16}
 				if generation >= 17 {
-					rowsToTest = append(rowsToTest, 17, 24, 64)
+					rowsToTest = append(rowsToTest, 17, 64)
 				}
 				for _, shape := range []struct{ width, vectors int }{{2304, 1}, {1152, topK}} {
 					weight, scales := shortGatherBank(random, mode, experts, channels, shape.width)

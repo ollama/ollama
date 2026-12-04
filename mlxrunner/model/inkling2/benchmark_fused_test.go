@@ -121,12 +121,13 @@ func shortMatmulQ8Bench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) 
 	}
 }
 
-// head4Bench pairs the two-stage head with the full BF16 head at the
-// published head shape for one decode row, which every GPU's head plan serves.
+// head4Bench pairs the two-stage head with the full BF16 head for one decode
+// row, which every GPU's head plan serves, over a vocabulary small enough for
+// CI's smoke run.
 func head4Bench() func(rng *rand.Rand) (eager, fused func() *mlx.Array) {
 	return func(rng *rand.Rand) (func() *mlx.Array, func() *mlx.Array) {
-		const vocab, width, rows, k, logitCap = 201024, 2304, 1, 40, 30
-		weight := draftTestValues(rng, 0.02, vocab, width)
+		const vocab, width, rows, k, logitCap = 16384, 2304, 1, 40, 30
+		weight := patternArray(mlx.DTypeBFloat16, []int{vocab, width}, 0, 0.00001, 7919, 10007)
 		hidden := draftTestValues(rng, 1, 1, rows, width)
 		m := &targetModel{config: textConfig{LogitCap: logitCap}, ShortOutput: nn.NewLinear(weight, nil)}
 		m.Head4 = newDraftProjection(draftVocabularyBits, weight)

@@ -88,7 +88,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					t.Skip("requires Metal")
 				}
 				mlx.Scoped(func() {
-					const experts, topK, hidden, width = 32, 8, 2304, 1152
+					const experts, topK, hidden, width = 16, 8, 2304, 1152
 					random := rand.New(rand.NewPCG(11, uint64(len(name))))
 					e := routedExperts{
 						GateUp: shortExpertBank(random, nvfp4, experts, 2*width, hidden),
@@ -96,14 +96,15 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 						topK:   topK, gateCap: 4, upCap: 25,
 					}
 					mode := name
-					maxRows := 16
-					// Cross the route-table boundary on devices that support it.
+					// Each side of the 4- and 8-route chunks and the 16-row tile,
+					// and the route-table boundary on devices that support it.
+					rowsToTest := []int{1, 2, 4, 5, 8, 9, 16}
 					if shortGatherQMM(mlx.Zeros(mlx.DTypeFloat32, 17, 1, 1, hidden), e.GateUp.Weight, e.GateUp.BlockScales,
 						mlx.Zeros(mlx.DTypeInt32, 17, topK), mode) != nil {
-						maxRows = 17
+						rowsToTest = append(rowsToTest, 17)
 					}
 					epilogue := 0
-					for rows := 1; rows <= maxRows; rows++ {
+					for _, rows := range rowsToTest {
 						input := make([]float32, rows*hidden)
 						for i := range input {
 							input[i] = float32(random.NormFloat64())
@@ -160,9 +161,10 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					if nvfp4 {
 						// The epilogue's device gate does not depend on the row count
 						// past one row, so it runs for every multi-row forward or none.
-						t.Logf("the SwiGLU epilogue ran for %d of %d multi-row forwards", epilogue, maxRows-1)
-						if epilogue != 0 && epilogue != maxRows-1 {
-							t.Fatalf("the SwiGLU epilogue ran for only %d of %d multi-row forwards", epilogue, maxRows-1)
+						multiRow := len(rowsToTest) - 1
+						t.Logf("the SwiGLU epilogue ran for %d of %d multi-row forwards", epilogue, multiRow)
+						if epilogue != 0 && epilogue != multiRow {
+							t.Fatalf("the SwiGLU epilogue ran for only %d of %d multi-row forwards", epilogue, multiRow)
 						}
 					}
 				})

@@ -43,11 +43,9 @@ func TestRelativePrologueConfigsExact(t *testing.T) {
 		stride := heads*(2*width+relDim+1) + 2*kvHeads*width
 		type shape struct{ rows, tokens, distances int }
 		var shapes []shape
-		for tokens := 1; tokens <= 8; tokens++ {
-			shapes = append(shapes, shape{1, tokens, 1024})
-		}
-		// 24 heads: 9-100 tokens cross the plan's 96, 192, 384 and 1536 pair limits.
-		for _, tokens := range []int{9, 17, 33, 100} {
+		// At 24 heads the plan's 96, 192, 384 and 1536 pair limits fall at 4,
+		// 8, 16 and 64 tokens; these straddle each.
+		for _, tokens := range []int{1, 4, 5, 8, 9, 17, 33, 100} {
 			shapes = append(shapes, shape{1, tokens, 1024})
 		}
 		shapes = append(shapes, shape{1, 5, 128}, shape{2, 3, 1024}, shape{2, 33, 1024})

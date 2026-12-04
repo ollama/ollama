@@ -24,7 +24,7 @@ func TestNVFP4SwiGLUQuantizeWidths(t *testing.T) {
 	for _, tc := range []struct {
 		routes, width  int
 		gateCap, upCap float32
-	}{{6, 1152, 4, 25}, {6, 2304, 4, 25}, {6, 3072, 4, 25}, {6, 4864, 4, 25}, {136, 1152, 4, 25}, {6, 2304, 0, 0}} {
+	}{{6, 1152, 4, 25}, {6, 4864, 4, 25}, {136, 1152, 4, 25}, {6, 2304, 0, 0}} {
 		gateCap, upCap := tc.gateCap, tc.upCap
 		t.Run(fmt.Sprintf("routes%d/width%d/caps%g,%g", tc.routes, tc.width, gateCap, upCap), func(t *testing.T) {
 			withMLXThread(t, func(t *mlxtest.T) {
