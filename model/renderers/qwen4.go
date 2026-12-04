@@ -42,14 +42,13 @@ func (r *qwen4Renderer) LeadingBOS() string {
 
 func (r *qwen4Renderer) Thinking() *model.Thinking {
 	return &model.Thinking{
-		Values:  []any{false, "low", "medium", "high", "xhigh", "max"},
+		Values:  []any{false, "low", "high", "xhigh"},
 		Default: qwen4DefaultEffort,
 	}
 }
 
 // qwen4ReasoningEffort resolves an Ollama thinking control to one of the effort
-// names the Qwen4 encoder accepts. Qwen4 has no "medium" level, so it and the
-// boolean default resolve to the encoder default; "max" is Ollama's top tier.
+// names the Qwen4 encoder accepts; anything else gets the encoder default.
 func qwen4ReasoningEffort(think *api.ThinkValue) (string, error) {
 	if think == nil || think.Value == nil {
 		return qwen4DefaultEffort, nil
@@ -67,10 +66,6 @@ func qwen4ReasoningEffort(think *api.ThinkValue) (string, error) {
 		switch value {
 		case "off", "low", "high", "xhigh":
 			return value, nil
-		case "medium":
-			return "high", nil
-		case "max":
-			return "xhigh", nil
 		}
 	}
 	return qwen4DefaultEffort, nil
