@@ -238,20 +238,23 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 
 	// Append tools to first system content
 	if len(tools) > 0 {
+		var system strings.Builder
+		system.WriteString(firstSystemContent)
 		if firstSystemContent != "" {
-			firstSystemContent += "\n"
+			system.WriteString("\n")
 		}
-		firstSystemContent += "List of tools: "
-		firstSystemContent += lfm2ToolListStartTag
-		firstSystemContent += "["
+		system.WriteString("List of tools: ")
+		system.WriteString(lfm2ToolListStartTag)
+		system.WriteString("[")
 		for i, tool := range tools {
-			firstSystemContent += lfm2JSON(lfm2ToolSchema(tool))
+			system.WriteString(lfm2JSON(lfm2ToolSchema(tool)))
 			if i < len(tools)-1 {
-				firstSystemContent += ", "
+				system.WriteString(", ")
 			}
 		}
-		firstSystemContent += "]"
-		firstSystemContent += lfm2ToolListEndTag
+		system.WriteString("]")
+		system.WriteString(lfm2ToolListEndTag)
+		firstSystemContent = system.String()
 	}
 
 	// Output first system block if it has content
