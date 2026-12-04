@@ -41,17 +41,14 @@ func processContextWindow(model string, resp *api.ProcessResponse) int {
 // SameModelRef reports whether two references name the same model, tolerating
 // an explicit ":latest" tag and an unspecified source on either side.
 func SameModelRef(a, b string) bool {
-	a = comparableModelRef(a)
-	b = comparableModelRef(b)
-	if strings.EqualFold(a, b) {
-		return true
-	}
 	pa, errA := modelref.ParseRef(a)
 	pb, errB := modelref.ParseRef(b)
 	if errA != nil || errB != nil {
 		return false
 	}
-	if !strings.EqualFold(pa.Base, pb.Base) {
+	baseA := comparableModelRef(pa.Base)
+	baseB := comparableModelRef(pb.Base)
+	if baseA == "" || !strings.EqualFold(baseA, baseB) {
 		return false
 	}
 	return pa.Source == pb.Source ||
