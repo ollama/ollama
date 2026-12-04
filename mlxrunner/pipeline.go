@@ -103,6 +103,14 @@ func (r *Runner) Prepare(request *request) (err error) {
 	if r.Model == nil {
 		return errors.New("model not loaded")
 	}
+	if request.JSONDocument {
+		if _, ok := r.Model.(model.GroundingModel); !ok {
+			return errors.New("model does not support grounding document output")
+		}
+		if request.Logprobs {
+			return errors.New("document output does not support logprobs")
+		}
+	}
 
 	// Launched first so the compile overlaps tokenization and media
 	// preparation as well as prefill.
@@ -137,6 +145,14 @@ func (r *Runner) Prepare(request *request) (err error) {
 		}
 		tokens, items = prepared.Tokens, bound
 		request.Layout = prepared.Layout
+	}
+
+	if validator, ok := r.Model.(model.PromptTokenValidator); ok {
+		for _, token := range tokens {
+			if err := validator.ValidatePromptToken(token); err != nil {
+				return err
+			}
+		}
 	}
 
 	if len(tokens) == 0 {
@@ -179,6 +195,7 @@ type prefillCursor struct {
 	session             *cacheSession
 	spec                *speculationSession
 	media               *requestMedia
+	grounding           model.GroundingState
 	processed, position int
 	started             time.Time
 }
@@ -220,19 +237,24 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 		chunk := min(prefillChunkSize(), len(tokens)-p.processed-1)
 		n = p.media.extendChunk(p.position, chunk, len(p.session.inputs)-1)
 	}
+	var captureErr error
 	mlx.Scoped(func() {
 		chunkIDs := mlx.FromValues(tokens[p.processed:p.processed+n], 1, n)
 		chunkMedia := p.media.batchMedia(p.position, n)
-		auxHidden := mlx.ScopedArrays(func() []*mlx.Array {
-			_, auxHidden := p.r.Model.Forward(&batch.Batch{
-				InputIDs:     chunkIDs,
-				SeqOffsets:   []int32{int32(p.position)},
-				SeqQueryLens: []int32{int32(n)},
-				Media:        chunkMedia,
-				Layout:       p.media.rowLayout(),
-			}, cache.Layers(p.session.caches))
+		b := &batch.Batch{
+			InputIDs:     chunkIDs,
+			SeqOffsets:   []int32{int32(p.position)},
+			SeqQueryLens: []int32{int32(n)},
+			Media:        chunkMedia,
+			Layout:       p.media.rowLayout(),
+		}
+		forward := mlx.ScopedArrays(func() []*mlx.Array {
+			hidden, auxHidden := p.r.Model.Forward(b, cache.Layers(p.session.caches))
+			if p.grounding != nil {
+				return []*mlx.Array{auxHidden, hidden}
+			}
 			return []*mlx.Array{auxHidden}
-		})[0]
+		})
 		var state []*mlx.Array
 		for _, c := range p.session.caches {
 			if c != nil {
@@ -242,13 +264,21 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 		mlx.Eval(state...)
 		// Report to the drafter only after the chunk's eval: a draft
 		// flush evaluates.
-		p.spec.committed(chunkIDs, auxHidden, p.position, chunkMedia)
+		p.spec.committed(chunkIDs, forward[0], p.position, chunkMedia)
+		if p.grounding != nil {
+			// Combining images releases their individual feature handles. The
+			// drafter must borrow its own handles before that ownership change.
+			captureErr = p.grounding.CapturePrefill(b, forward[1])
+		}
 		// Freed after committed so the drafter can capture rows its
 		// deferred flush still embeds.
 		p.media.free(p.position + n)
 	})
 	p.processed += n
 	p.position += n
+	if captureErr != nil {
+		return false, captureErr
+	}
 	slog.Info("Prompt processing progress", "processed", p.processed, "total", len(tokens))
 	logutil.TraceContext(ctx, "mlx prompt forward", "processed", p.processed, "total", len(tokens), "tokens", n, "memory", mlx.Memory{})
 	mlx.ClearCache()
@@ -287,14 +317,16 @@ type generationOutput struct {
 	limit, generated int
 	started          time.Time
 	final            CompletionResponse
+	document         bool
 }
 
 func newGenerationOutput(r *Runner, request request, session *cacheSession, promptEval time.Duration) *generationOutput {
 	cached := len(session.inputs) - len(session.remaining)
 	return &generationOutput{
 		r: r, session: session, limit: request.Options.NumPredict, started: time.Now(),
-		detok: detokenizer{tokenizer: r.Tokenizer, wantLogprobs: request.SamplerOpts.Logprobs, wantTopLogprobs: request.SamplerOpts.TopLogprobs},
-		final: CompletionResponse{Done: true, DoneReason: 1, PromptEvalCount: len(request.Tokens), PromptEvalCachedCount: &cached, PromptEvalDuration: promptEval},
+		document: request.JSONDocument,
+		detok:    detokenizer{tokenizer: r.Tokenizer, wantLogprobs: request.SamplerOpts.Logprobs, wantTopLogprobs: request.SamplerOpts.TopLogprobs},
+		final:    CompletionResponse{Done: true, DoneReason: 1, PromptEvalCount: len(request.Tokens), PromptEvalCachedCount: &cached, PromptEvalDuration: promptEval},
 	}
 }
 
@@ -318,6 +350,9 @@ func (o *generationOutput) consume(results []sampler.Result) ([]CompletionRespon
 			done = true
 			stream = i + 1
 		}
+	}
+	if o.document {
+		return nil, done
 	}
 	var responses []CompletionResponse
 	for _, res := range results[:stream] {

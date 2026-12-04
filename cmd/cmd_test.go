@@ -455,6 +455,66 @@ Weigh anchor!
 		}
 	})
 
+	t.Run("single license entry unchanged", func(t *testing.T) {
+		var b bytes.Buffer
+		license := "MIT License\nCopyright (c) Ollama\n"
+		if err := showInfo(&api.ShowResponse{
+			Details: api.ModelDetails{
+				Family:            "test",
+				ParameterSize:     "7B",
+				QuantizationLevel: "FP16",
+			},
+			License:  license,
+			Licenses: []string{license},
+		}, false, &b); err != nil {
+			t.Fatal(err)
+		}
+
+		expect := `  Model
+    architecture    test    
+    parameters      7B      
+    quantization    FP16    
+
+  License
+    MIT License             
+    Copyright (c) Ollama    
+
+`
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("multiple licenses one row each", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"MIT License\nCopyright (c) Base", "Apache License 2.0\nCopyright (c) Draft"}
+		if err := showInfo(&api.ShowResponse{
+			Details: api.ModelDetails{
+				Family:            "test",
+				ParameterSize:     "7B",
+				QuantizationLevel: "FP16",
+			},
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		}, false, &b); err != nil {
+			t.Fatal(err)
+		}
+
+		expect := `  Model
+    architecture    test    
+    parameters      7B      
+    quantization    FP16    
+
+  License
+    MIT License           
+    Apache License 2.0    
+
+`
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("capabilities", func(t *testing.T) {
 		var b bytes.Buffer
 		if err := showInfo(&api.ShowResponse{
@@ -514,6 +574,98 @@ Weigh anchor!
 			t.Errorf("unexpected output (-want +got):\n%s", diff)
 		}
 	})
+}
+
+func TestPrintLicense(t *testing.T) {
+	t.Run("single license entry", func(t *testing.T) {
+		var b bytes.Buffer
+		license := "MIT License\nCopyright (c) Ollama\n"
+		printLicense(&b, &api.ShowResponse{
+			License:  license,
+			Licenses: []string{license},
+		})
+		// matches what a single joined license printed before Licenses existed
+		expect := "MIT License\nCopyright (c) Ollama\n\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("multiple licenses separated by headers", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"MIT License\nCopyright (c) Base\n", "Apache License 2.0\nCopyright (c) Draft\n"}
+		printLicense(&b, &api.ShowResponse{
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		})
+		expect := "License 1 of 2\n\nMIT License\nCopyright (c) Base\n\n" +
+			"License 2 of 2\n\nApache License 2.0\nCopyright (c) Draft\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("blank line before each header without trailing newlines", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"COMMUNITY LICENSE\nend of agreement.", "Acceptable Use Policy\nreport misuse"}
+		printLicense(&b, &api.ShowResponse{
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		})
+		expect := "License 1 of 2\n\nCOMMUNITY LICENSE\nend of agreement.\n\n" +
+			"License 2 of 2\n\nAcceptable Use Policy\nreport misuse\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("fallback to joined license from older servers", func(t *testing.T) {
+		var b bytes.Buffer
+		printLicense(&b, &api.ShowResponse{License: "MIT License\nCopyright (c) Ollama\n"})
+		expect := "MIT License\nCopyright (c) Ollama\n\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("no licenses prints nothing", func(t *testing.T) {
+		var b bytes.Buffer
+		printLicense(&b, &api.ShowResponse{})
+		if b.Len() > 0 {
+			t.Errorf("expected no output, got %q", b.String())
+		}
+	})
+}
+
+func TestShowLicenses(t *testing.T) {
+	cases := []struct {
+		name     string
+		resp     *api.ShowResponse
+		expected []string
+	}{
+		{
+			name:     "no license at all",
+			resp:     &api.ShowResponse{},
+			expected: nil,
+		},
+		{
+			name:     "joined license from older servers",
+			resp:     &api.ShowResponse{License: "MIT License\n"},
+			expected: []string{"MIT License\n"},
+		},
+		{
+			name:     "licenses preferred over joined license",
+			resp:     &api.ShowResponse{License: "joined", Licenses: []string{"MIT License\n", "Apache License 2.0\n"}},
+			expected: []string{"MIT License\n", "Apache License 2.0\n"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.expected, showLicenses(tc.resp)); diff != "" {
+				t.Errorf("unexpected licenses (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestShowInfoRendersRunnerAlternates(t *testing.T) {

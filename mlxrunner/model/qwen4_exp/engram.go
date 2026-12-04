@@ -26,6 +26,13 @@ type PLE struct {
 	EmbeddingShards  []nn.EmbeddingLayer
 	ShardRows        int
 	hostEmbedding    *hostPLETable
+
+	// Load-time singletons: the hash chain reads one multiplier and one modulus
+	// per head, and the EOS boundary is fixed. Building them per forward cost
+	// ~50 uploads a round.
+	MultiplierScales []*mlx.Array
+	HeadModuli       []*mlx.Array
+	EOSBoundary      *mlx.Array
 }
 
 func (m *Model) loadPLE(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string) (*PLE, error) {
@@ -65,6 +72,8 @@ func (m *Model) loadPLE(linears model.LinearFactory, tensors map[string]*mlx.Arr
 		return nil, err
 	}
 
+	p.initHashConstants(m.Config)
+
 	if table := m.hostPLE[prefix]; table != nil {
 		p.hostEmbedding = table
 		p.ShardRows = table.rows
@@ -91,6 +100,22 @@ func (m *Model) loadPLE(linears model.LinearFactory, tensors map[string]*mlx.Arr
 	return p, nil
 }
 
+// initHashConstants builds the per-head multipliers, moduli and the EOS
+// boundary once, at load. A forward would otherwise upload each of them per
+// n-gram head.
+func (p *PLE) initHashConstants(cfg *Config) {
+	p.MultiplierScales = make([]*mlx.Array, cfg.NGramSize)
+	for k := range cfg.NGramSize {
+		p.MultiplierScales[k] = mlx.Take(p.LayerMultipliers, mlx.FromValue(int(k)), 0)
+	}
+	heads := (cfg.NGramSize - 1) * cfg.HeadsPerNGram
+	p.HeadModuli = make([]*mlx.Array, heads)
+	for head := range heads {
+		p.HeadModuli[head] = mlx.Take(p.HeadVocabSizes, mlx.FromValue(int(head)), 0)
+	}
+	p.EOSBoundary = mlx.FromValues([]int64{cfg.EOSTokenID}, 1)
+}
+
 func (p *PLE) NewCache(cfg *Config) *engramCache {
 	return newEngramCache(int(cfg.NGramSize-1), int((cfg.PLEConvKernelSize-1)*cfg.NGramSize), int(cfg.HCCount*cfg.HiddenSize), cfg.EOSTokenID)
 }
@@ -100,7 +125,7 @@ func (p *PLE) hashes(b *batch.Batch, history *mlx.Array, cfg *Config) (*mlx.Arra
 	joined := mlx.Concatenate([]*mlx.Array{history, tokens}, 1)
 	length := b.InputIDs.Dim(1)
 	shifts := make([]*mlx.Array, cfg.NGramSize)
-	eos := mlx.FromValues([]int64{cfg.EOSTokenID}, 1)
+	eos := p.EOSBoundary
 	for k := range cfg.NGramSize {
 		start := int(cfg.NGramSize - 1 - k)
 		shifts[k] = joined.Slice(mlx.Slice(), mlx.Slice(start, start+length))
@@ -114,15 +139,12 @@ func (p *PLE) hashes(b *batch.Batch, history *mlx.Array, cfg *Config) (*mlx.Arra
 	hashes := make([]*mlx.Array, 0, (cfg.NGramSize-1)*cfg.HeadsPerNGram)
 	head := 0
 	for ngram := int32(2); ngram <= cfg.NGramSize; ngram++ {
-		multiplier := mlx.Take(p.LayerMultipliers, mlx.FromValue(0), 0)
-		mix := mlx.Mul(shifts[0], multiplier)
+		mix := mlx.Mul(shifts[0], p.MultiplierScales[0])
 		for k := int32(1); k < ngram; k++ {
-			multiplier = mlx.Take(p.LayerMultipliers, mlx.FromValue(int(k)), 0)
-			mix = mix.BitwiseXor(mlx.Mul(shifts[k], multiplier))
+			mix = mix.BitwiseXor(mlx.Mul(shifts[k], p.MultiplierScales[k]))
 		}
 		for range cfg.HeadsPerNGram {
-			modulus := mlx.Take(p.HeadVocabSizes, mlx.FromValue(head), 0)
-			hashes = append(hashes, mix.Remainder(modulus))
+			hashes = append(hashes, mix.Remainder(p.HeadModuli[head]))
 			head++
 		}
 	}

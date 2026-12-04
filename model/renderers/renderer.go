@@ -79,6 +79,8 @@ func rendererForName(name string) Renderer {
 		return &mimoRenderer{useImgTags: RenderImgTags}
 	case "qwen3.8", "d3":
 		return newQwen38Renderer()
+	case "qwen4":
+		return &qwen4Renderer{useImgTags: RenderImgTags}
 	case "ornith":
 		return newOrnithRenderer()
 	case "cogito":
@@ -87,6 +89,8 @@ func rendererForName(name string) Renderer {
 	case "deepseek3.1":
 		renderer := &DeepSeek3Renderer{IsThinking: true, Variant: Deepseek31}
 		return renderer
+	case "molmo3":
+		return &Molmo3Renderer{useImgTags: RenderImgTags}
 	case "olmo3":
 		renderer := &Olmo3Renderer{UseExtendedSystemMessage: false}
 		return renderer

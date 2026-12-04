@@ -23,6 +23,7 @@ func TestDetectSafetensorsCapabilities(t *testing.T) {
 		{name: "qwen3.5 always thinks", configJSON: `{"architectures":["Qwen3_5MoeForConditionalGeneration"],"model_type":"qwen3_5_moe"}`, want: modelCapabilities{thinking: true}},
 		{name: "qwen3-next always thinks", configJSON: `{"architectures":["Qwen3NextForCausalLM"]}`, want: modelCapabilities{thinking: true}},
 		{name: "qwen4 always thinks", configJSON: `{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp"}`, want: modelCapabilities{thinking: true}},
+		{name: "qwen4 moe always thinks", configJSON: `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}`, want: modelCapabilities{thinking: true}},
 		{name: "vision config", configJSON: `{"architectures":["Gemma4ForConditionalGeneration"],"vision_config":{}}`, want: modelCapabilities{vision: true}},
 		{name: "flat vision flag", configJSON: `{"architectures":["MuseGlimmerForConditionalGeneration"],"has_vision":true}`, want: modelCapabilities{vision: true}},
 		{name: "audio config", configJSON: `{"architectures":["Qwen3OmniForConditionalGeneration"],"audio_config":{}}`, want: modelCapabilities{audio: true}},
@@ -39,6 +40,20 @@ func TestDetectSafetensorsCapabilities(t *testing.T) {
 				t.Fatalf("detectCapabilitiesFromConfig() = %+v, want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMolmo3Metadata(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"architectures":["Molmo3ForConditionalGeneration"],"model_type":"molmo3","vision_config":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := inferConfigForTest(t, dir, "", "")
+	if got.Parser != "" || got.Renderer != "molmo3" {
+		t.Fatalf("parser/renderer = %q/%q, want empty/molmo3", got.Parser, got.Renderer)
+	}
+	if want := []string{"completion", "vision"}; !slices.Equal(got.Capabilities, want) {
+		t.Fatalf("capabilities = %v, want %v", got.Capabilities, want)
 	}
 }
 
@@ -208,6 +223,12 @@ func TestInferSafetensorsConfigFamilies(t *testing.T) {
 			config:       `{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp"}`,
 			wantParser:   "qwen3.5",
 			wantRenderer: "qwen3.8",
+		},
+		{
+			name:         "qwen4 moe",
+			config:       `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}`,
+			wantParser:   "qwen4",
+			wantRenderer: "qwen4",
 		},
 		{
 			name:         "gemma4 vision and audio",

@@ -19,6 +19,7 @@ func TestEngramHashes(t *testing.T) {
 			HeadOffsets:      mlx.FromValues([]int64{0, 11, 24, 41}, 4),
 		}
 		cfg := &Config{NGramSize: 3, HeadsPerNGram: 2, EOSTokenID: 9}
+		p.initHashConstants(cfg)
 		b := &batch.Batch{InputIDs: mlx.FromValues([]int32{1, 9, 2, 3}, 1, 4)}
 		history := mlx.FromValues([]int64{7, 8}, 1, 2)
 

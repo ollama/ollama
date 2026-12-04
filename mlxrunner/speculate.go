@@ -130,10 +130,10 @@ func (s *speculation) open(request request, layout []any) *speculationSession {
 	}
 	d := s.drafter.open(layout)
 
-	// Logprobs are not yet supported, so a logprobs request keeps a speculationSession
-	// only to maintain a draft cache in lockstep (permanently parked).
+	// Logprobs and document requests keep a parked session so draft caches
+	// remain level with the target without proposing tokens.
 	opts := request.SamplerOpts
-	enabled := !opts.Logprobs && opts.TopLogprobs == 0
+	enabled := !request.JSONDocument && !opts.Logprobs && opts.TopLogprobs == 0
 
 	spec := &speculationSession{spec: s, drafter: d, layout: layout, enabled: enabled, depth: s.depth, prevDrafts: -1, roundDrafts: -1}
 	if enabled {

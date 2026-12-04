@@ -2,6 +2,7 @@ package mlxrunner
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/sample"
 )
 
@@ -56,6 +58,7 @@ type batchRequest struct {
 	decoder   decoder
 	grammar   *grammar
 	output    *generationOutput
+	grounding model.GroundingState
 	responses []CompletionResponse
 	finished  bool
 
@@ -421,16 +424,44 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 		s.slots[best] = slot
 	}
 	req := &batchRequest{request: request}
+	if request.JSONDocument {
+		m, ok := s.r.Model.(model.GroundingModel)
+		if !ok {
+			request.reject(fmt.Errorf("model does not support grounding document output"))
+			return
+		}
+		items := make([]*model.PreparedItem, len(request.MediaItems))
+		for i, item := range request.MediaItems {
+			items[i] = item.item
+		}
+		var err error
+		req.grounding, err = m.NewGrounding(request.Tokens, items)
+		if err != nil {
+			if req.grounding != nil {
+				req.grounding.Close()
+			}
+			request.reject(err)
+			return
+		}
+	}
 	var peers []*prefixCache
 	for _, other := range s.slots {
 		if other != nil && other != slot && other.cache != nil {
 			peers = append(peers, other.cache)
 		}
 	}
-	req.session = slot.cache.begin(request.Tokens, request.MediaItems, peers...)
+	if req.grounding != nil && len(request.MediaItems) > 0 {
+		req.session = slot.cache.beginAt(request.Tokens, request.MediaItems, 0)
+	} else {
+		req.session = slot.cache.begin(request.Tokens, request.MediaItems, peers...)
+	}
 	req.media = s.r.openMedia(request)
 	req.spec = slot.speculation.open(request, req.media.rowLayout())
 	req.prefill = s.r.newPrefill(req.session, req.spec, req.media)
+	if req.grounding != nil && len(request.MediaItems) > 0 {
+		req.media.grounding = req.grounding
+		req.prefill.grounding = req.grounding
+	}
 	slot.request = req
 }
 
@@ -440,7 +471,10 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 		return
 	}
 	if req.decoder != nil {
-		results, _, _ := req.decoder.drain()
+		results, _, drainErr := req.decoder.drain()
+		if req.grounding != nil && err == nil {
+			err = drainErr
+		}
 		for _, result := range results {
 			req.session.outputs = append(req.session.outputs, result.Token.Int())
 		}
@@ -457,6 +491,13 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 		// Discard uncommitted writes. Previously saved prefixes remain available on retry.
 		slot.cache.switchToPath([]*trieNode{slot.cache.root}, 0)
 	} else {
+		if req.grounding != nil && len(req.request.MediaItems) > 0 {
+			// Generated embeddings depend on selections absent from token keys.
+			// Retain only prompt KV, including the drafter's look-ahead boundary.
+			limit := min(slot.cache.minCacheOffset(), max(0, len(req.session.inputs)-slot.cache.draftLookahead))
+			slot.cache.rewind(limit)
+			slot.cache.alignCaches()
+		}
 		req.session.close()
 	}
 	if slog.Default().Enabled(req.request.Ctx, logutil.LevelTrace) {
@@ -464,11 +505,31 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 	}
 	req.media.close()
 	req.request.Grammar.close()
+	var responses []CompletionResponse
+	if err == nil && req.grounding != nil {
+		err = req.request.Ctx.Err()
+	}
+	if err == nil {
+		final := req.output.finish()
+		if req.grounding != nil {
+			var document string
+			document, err = req.grounding.Document(req.session.outputs[:req.output.generated], final.DoneReason != 0)
+			if err == nil {
+				responses, err = documentResponses(document, final)
+			}
+		} else {
+			responses = []CompletionResponse{final}
+		}
+	}
+	if req.grounding != nil {
+		req.grounding.Close()
+		req.grounding = nil
+	}
 	req.finished = true
 	if err != nil {
 		req.responses = append(req.responses, CompletionResponse{Error: completionStatusError(err)})
 	} else {
-		req.responses = append(req.responses, req.output.finish())
+		req.responses = append(req.responses, responses...)
 	}
 	slog.Debug("MLX batch request finished", "slot", slot.id, "memory", mlx.Memory{})
 }
@@ -560,7 +621,9 @@ func (s *batchScheduler) step() bool {
 			seed := req.prefill.seed()
 			req.promptEval += time.Since(started)
 			s.r.Sampler.Add(slot.id, req.request.SamplerOpts, req.request.Tokens)
-			if req.spec != nil {
+			if req.grounding != nil && len(req.request.MediaItems) > 0 {
+				req.decoder = newGroundingDecoder(s.r, slot.id, req.spec, slot.targets, seed, req.prefill.position, req.media.rowLayout(), req.grounding)
+			} else if req.spec != nil {
 				req.decoder = req.spec.decoder(seed, req.prefill.position, req.grammar)
 			} else {
 				req.decoder = s.r.pipelinedDecoder(slot.id, nil, slot.targets, seed.ExpandDims(-1), req.prefill.position, req.media.rowLayout(), req.grammar)
@@ -576,6 +639,7 @@ func (s *batchScheduler) step() bool {
 	}
 	var ready []*batchSlot
 	active := 0
+	hasGrounding := false
 	for _, slot := range s.slots {
 		if slot == nil || slot.request == nil || slot.request.finished {
 			continue
@@ -583,13 +647,22 @@ func (s *batchScheduler) step() bool {
 		active++
 		if slot.request.prefill == nil && len(slot.request.responses) == 0 {
 			ready = append(ready, slot)
+			if _, ok := slot.request.decoder.(*groundingDecoder); ok {
+				hasGrounding = true
+			}
 		}
 	}
 	if len(ready) == 0 {
 		s.drafting.reset()
 		return progressed
 	}
-	if err := s.decode(ready, active); err != nil {
+	var err error
+	if hasGrounding {
+		err = s.decodeWithGrounding(ready, active)
+	} else {
+		err = s.decode(ready, active)
+	}
+	if err != nil {
 		// Cache compatibility is checked before a shared forward writes state.
 		// Fail this cohort without leaving an idle HTTP server waiting forever.
 		for _, slot := range ready {
@@ -615,8 +688,28 @@ func (s *batchScheduler) emit(slot *batchSlot, results []sample.Result, err erro
 	}
 }
 
-// decode advances the ready requests, grouping equal-length speculative rounds
-// for a shared target forward when multiple requests are active.
+// decodeWithGrounding advances grounding rows individually before ordinary rows.
+// Keep ready intact so the caller can fail the complete cohort on an error.
+func (s *batchScheduler) decodeWithGrounding(ready []*batchSlot, active int) error {
+	ordinary := make([]*batchSlot, 0, len(ready))
+	for _, slot := range ready {
+		if d, ok := slot.request.decoder.(*groundingDecoder); ok {
+			s.drafting.interrupt()
+			results, err := d.next(slot.request.output.limit - slot.request.output.generated)
+			s.emit(slot, results, err)
+		} else {
+			ordinary = append(ordinary, slot)
+		}
+	}
+	if len(ordinary) == 0 {
+		s.drafting.reset()
+		return nil
+	}
+	return s.decode(ordinary, active)
+}
+
+// decode advances ordinary ready requests, grouping equal-length speculative
+// rounds for a shared target forward when multiple requests are active.
 // Proposals, sampling and rollback still belong to each request. Plain rows keep
 // their pipelined forward; no request waits for a peer to choose the same depth.
 func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
