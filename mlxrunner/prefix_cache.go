@@ -51,6 +51,12 @@ type prefixCache struct {
 	limitBytes    int64 // zero uses the default snapshot budget
 	pagedOutBytes int64 // total bytes in paged-out snapshots across the trie
 
+	// Armed when a completed branch capture becomes the marker. The next
+	// admitted lookup consumes it when this cache is the destination or a peer.
+	// Closing the cache clears it. The static snapshot limit, memory-observation
+	// failure fallback, and free-page shortfall override the guard.
+	guardCheckpointUntilLookup bool
+
 	// draftLookahead is how far the draft caches' entries reference past
 	// their own slot; trie keys pack each token with its look-ahead (see key).
 	draftLookahead int
@@ -59,9 +65,19 @@ type prefixCache struct {
 
 // pendingSnapshot is a snapshot scheduled to be taken during prefill.
 type pendingSnapshot struct {
-	offset int
-	user   bool
+	offset   int
+	user     bool
+	branch   bool // generation branch capture eligible for checkpoint protection
+	periodic periodicCapture
 }
+
+type periodicCapture uint8
+
+const (
+	periodicCaptureNone periodicCapture = iota
+	periodicCaptureLater
+	periodicCaptureFirst // takes precedence when scheduled offsets coalesce
+)
 
 // cacheSession manages caches for one generation or scoring run.
 // Generation appends generated tokens to outputs; both paths defer close
@@ -101,7 +117,11 @@ func (c *prefixCache) ensureRoot() {
 // matching cache or creates new caches if none match. Peers belong to the same
 // runner and request kind, with identical cache layouts and draft lookahead.
 func (c *prefixCache) begin(inputs []int32, items []mediaItem, peers ...*prefixCache) *cacheSession {
-	return c.beginAt(inputs, items, max(0, len(inputs)-1), peers...)
+	s := c.beginAt(inputs, items, max(0, len(inputs)-1), peers...)
+	for i := range s.pendingSnapshots {
+		s.pendingSnapshots[i].branch = true
+	}
+	return s
 }
 
 // Scoring retains backbone outputs, so an exact hit needs no decode seed.
@@ -110,6 +130,7 @@ func (c *prefixCache) beginScore(inputs []int32, items []mediaItem, peers ...*pr
 }
 
 func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, peers ...*prefixCache) *cacheSession {
+	c.guardCheckpointUntilLookup = false
 	c.ensureRoot()
 
 	effInputs := effectiveKeyTokens(inputs, items)
@@ -141,6 +162,7 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 	var source *prefixCache
 	var shared []*trieNode
 	for _, peer := range peers {
+		peer.guardCheckpointUntilLookup = false
 		path, end := peer.sharedPrefix(keys, min(maxReuse, len(keys)), items, plan)
 		if end > prefix {
 			source, shared, prefix = peer, path, end
@@ -314,7 +336,9 @@ func (c *prefixCache) switchToPath(newPath []*trieNode, matched int) {
 			continue
 		}
 		if node.endOffset > minOff {
+			suffix := node
 			node = splitNode(node, minOff-node.startOffset(), c.caches, &c.pagedOutBytes)
+			c.revalidateCheckpoint(suffix)
 		}
 		c.activePath = append(c.activePath[:i], node)
 		break
@@ -523,7 +547,14 @@ func (s *cacheSession) attachPrefillSnapshots() {
 		if p.user {
 			frontier.user = true
 		}
+		if p.periodic != periodicCaptureNone && frontier.endOffset == p.offset &&
+			slices.ContainsFunc(rows[i], func(snap cache.Snapshot) bool { return snap != nil }) {
+			frontier.periodic = max(frontier.periodic, p.periodic)
+		}
 		s.attachCapturedSnapshots(frontier, rows[i])
+		if p.branch {
+			c.protectCheckpoint(frontier)
+		}
 		c.compactPath()
 	}
 	c.enforceEvictionPolicy()
@@ -561,6 +592,7 @@ func (s *cacheSession) attachCapturedSnapshots(node *trieNode, snaps []cache.Sna
 	}
 	node.lastUsed = time.Now()
 	slog.Debug("created snapshot", "offset", node.endOffset)
+	c.revalidateCheckpoint(node)
 }
 
 // advancePath advances the active path from the current frontier by matching
@@ -580,6 +612,7 @@ func (c *prefixCache) advancePath(frontier *trieNode, tokens []trieKey, endOffse
 		matchedInEdge := frontier.endOffset + matched - lastNode.startOffset()
 		if matchedInEdge > 0 && matchedInEdge < len(lastNode.tokens) {
 			matchPath[len(matchPath)-1] = splitNode(lastNode, matchedInEdge, c.caches, &c.pagedOutBytes)
+			c.revalidateCheckpoint(lastNode)
 		}
 	}
 
@@ -595,18 +628,22 @@ func (c *prefixCache) advancePath(frontier *trieNode, tokens []trieKey, endOffse
 }
 
 // compactPath absorbs the active path's last node into its parent when the
-// parent is a non-user node with no other children, keeping consecutive
-// non-user segments compressed into one node.
+// parent has no other children and holds no user or protected checkpoint.
 func (c *prefixCache) compactPath() {
 	n := len(c.activePath)
 	if n < 2 {
 		return
 	}
 	parent := c.activePath[n-2]
-	if parent == c.root || parent.user || len(parent.children) != 1 {
+	if parent == c.root || parent.user || parent.protected || len(parent.children) != 1 {
+		return
+	}
+	// Preserve the child's checkpoint without copying history.
+	if c.activePath[n-1].protected && !c.checkpointMergeWithoutCopy(parent) {
 		return
 	}
 	mergeWithChild(parent, c.caches, &c.pagedOutBytes)
+	c.revalidateCheckpoint(parent)
 	c.activePath = c.activePath[:n-1]
 }
 
@@ -625,6 +662,7 @@ func (c *prefixCache) pageOut(node *trieNode) {
 		snaps[i] = kv.Snapshot(node.startOffset())
 	}
 	node.swapSnapshots(snaps, &c.pagedOutBytes)
+	c.revalidateCheckpoint(node)
 	logutil.Trace(fmt.Sprintf("page out: [%d, %d)", node.startOffset(), node.endOffset))
 	c.enforceEvictionPolicy()
 }
@@ -653,6 +691,7 @@ func (c *prefixCache) close() {
 	}
 	c.freeAll()
 	c.root, c.activePath, c.pagedOutBytes = nil, nil, 0
+	c.guardCheckpointUntilLookup = false
 }
 
 func (c *prefixCache) minCacheOffset() int {
@@ -746,11 +785,11 @@ func (s *cacheSession) close() {
 
 // reclaimColdHistory responds to observed pressure with released owned storage.
 // Removing only a lazy snapshot's possible future copy does not repay pressure.
-func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[*trieNode]int) int64 {
+func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[*trieNode]int, soft bool) int64 {
 	before := mlx.ActiveMemory()
 	changed := false
 	for int64(before-mlx.ActiveMemory()) < bytes {
-		owner, node, frontier := oldestColdHistory(caches, idle, preferred, true)
+		owner, node, frontier := oldestColdHistory(caches, idle, preferred, soft)
 		// Compression feedback yields checkpoints, but only the physical
 		// headroom target may discard an idle slot's final restore point.
 		// Do not skip that frontier to evict a better incoming match instead.
@@ -771,25 +810,38 @@ func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[
 // after candidates with the same match length are exhausted may an idle slot
 // give up its frontier.
 // Prefer shorter incoming-prefix matches, then older history.
+// At equal match length, prefer ordinary history to a marked branch checkpoint
+// before comparing age. A marked branch checkpoint can yield its recurrent
+// state without a merge.
 func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, soft bool) (*prefixCache, *trieNode, bool) {
 	// Soft pressure keeps what the next request resumes from: its matches or,
 	// between requests, each slot's frontier and the checkpoint before it.
 	// Discarding that would not lower the request's peak.
 	keep := func(c *prefixCache, n *trieNode) bool {
 		if preferred != nil {
-			return preferred[n] > 0
+			if preferred[n] > 0 {
+				return true
+			}
+		} else {
+			last := len(c.activePath) - 1
+			if n == c.activePath[last] || last > 0 && n == c.activePath[last-1] {
+				return true
+			}
 		}
-		last := len(c.activePath) - 1
-		return n == c.activePath[last] || last > 0 && n == c.activePath[last-1]
+		// These boundaries also supply exact recurrent state for lookup.
+		return c.guardsCheckpoint(n) || c.guardsPeriodicCheckpoint(n)
 	}
 	var owner *prefixCache
 	var oldest *trieNode
 	for _, c := range caches {
 		walkNodes(c.root, func(n *trieNode) bool {
-			if n.parent == nil || len(n.children) > 1 || len(c.activePath) == 0 || n == c.activePath[len(c.activePath)-1] || soft && keep(c, n) {
+			if n.parent == nil || len(c.activePath) == 0 || n == c.activePath[len(c.activePath)-1] || soft && keep(c, n) {
 				return true
 			}
-			if len(n.children) == 1 {
+			if len(n.children) > 1 && !n.protected {
+				return true
+			}
+			if len(n.children) == 1 && !n.protected {
 				child := n.children[0]
 				for i, layer := range c.caches {
 					var parentSnap, childSnap cache.Snapshot
@@ -804,7 +856,13 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 					}
 				}
 			}
-			if oldest == nil || cmp.Or(cmp.Compare(preferred[n], preferred[oldest]), n.lastUsed.Compare(oldest.lastUsed), cmp.Compare(oldest.endOffset, n.endOffset), cmp.Compare(oldest.snapshotBytes(), n.snapshotBytes())) < 0 {
+			if oldest == nil || cmp.Or(
+				cmp.Compare(preferred[n], preferred[oldest]),
+				cmp.Compare(checkpointRank(n), checkpointRank(oldest)),
+				n.lastUsed.Compare(oldest.lastUsed),
+				cmp.Compare(oldest.endOffset, n.endOffset),
+				cmp.Compare(oldest.snapshotBytes(), n.snapshotBytes()),
+			) < 0 {
 				owner, oldest = c, n
 			}
 			return true
@@ -878,11 +936,12 @@ func (c *prefixCache) enforceEvictionPolicy() {
 		frontier := c.activePath[len(c.activePath)-1]
 		var best *trieNode
 		walkNodes(c.root, func(n *trieNode) bool {
-			if n == c.root || n == frontier || len(n.children) > 1 {
+			if n == c.root || n == frontier || (len(n.children) > 1 && !n.protected) {
 				return true
 			}
-			// Evict: oldest, then deepest, then largest.
+			// Within each rank, prefer the oldest, then deepest, then largest.
 			if best == nil || cmp.Or(
+				cmp.Compare(c.staticEvictionRank(n), c.staticEvictionRank(best)),
 				n.lastUsed.Compare(best.lastUsed),
 				cmp.Compare(best.endOffset, n.endOffset),
 				cmp.Compare(best.snapshotBytes(), n.snapshotBytes()),
@@ -900,16 +959,23 @@ func (c *prefixCache) enforceEvictionPolicy() {
 
 // evictNode evicts a single node from the trie, freeing its snapshot memory.
 func (c *prefixCache) evictNode(node *trieNode) {
+	if node.protected && (len(node.children) > 1 || (len(node.children) == 1 && !c.checkpointMergeWithoutCopy(node))) {
+		c.shedCheckpoint(node)
+		return
+	}
 	if len(node.children) == 0 {
 		// Leaf: remove entirely.
 		slog.Debug("evicting leaf", "offset", node.startOffset(), "tokens", len(node.tokens), "freed", mlx.PrettyBytes(int(node.snapshotBytes())))
 		removeNode(node, &c.pagedOutBytes)
+		node.protected = false
+		node.periodic = periodicCaptureNone
 	} else if len(node.children) == 1 {
 		// Interior node with one child: merge with child.
 		before := c.pagedOutBytes
 		tokens := len(node.tokens)
 		child := node.children[0]
 		mergeWithChild(node, c.caches, &c.pagedOutBytes)
+		c.revalidateCheckpoint(node)
 		if i := slices.Index(c.activePath, child); i >= 0 {
 			c.activePath = slices.Delete(c.activePath, i, i+1)
 		}

@@ -94,6 +94,24 @@ func (s *cacheSession) scheduleGenerationSnapshots() {
 		}
 	}
 	s.schedulePrefillSnapshots(offsets)
+	if len(s.inputs) <= prefillSnapshotInterval || !s.cache.supportsPeriodicCheckpoints() {
+		return
+	}
+	// Tag periodic offsets after lookahead, media adjustment, and deduplication.
+	// A terminal or full-batch offset can coincide with one.
+	for offset := prefillSnapshotInterval; offset < len(s.inputs); offset += prefillSnapshotInterval {
+		end := prefillSnapshotOffset(s.items, offset, s.cache.draftLookahead)
+		i, found := slices.BinarySearchFunc(s.pendingSnapshots, end, func(p pendingSnapshot, end int) int {
+			return p.offset - end
+		})
+		if found && s.pendingSnapshots[i].user {
+			kind := periodicCaptureLater
+			if offset == prefillSnapshotInterval {
+				kind = periodicCaptureFirst
+			}
+			s.pendingSnapshots[i].periodic = max(s.pendingSnapshots[i].periodic, kind)
+		}
+	}
 }
 
 // Prepare tokenizes the prompt and validates it against the model's

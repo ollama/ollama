@@ -183,6 +183,46 @@ func TestPressureEvictionOrdersColdLeavesAcrossSlots(t *testing.T) {
 	}
 }
 
+func TestPressureEvictionOrdersColdLeavesBesideGuardedSlot(t *testing.T) {
+	guarded, checkpoint := newGuardedBranchCheckpoint(t)
+	other := newTransformerEnv().pc
+	defer other.close()
+	simulateRequest(t, other, seq(1, 3), []int32{10})
+	simulateRequest(t, other, seq(4, 6), []int32{11})
+	simulateRequest(t, other, seq(7, 9), []int32{12})
+	first := rootChildStartingWith(t, other, 4)
+	second := rootChildStartingWith(t, other, 1)
+	first.lastUsed = time.Unix(1, 0)
+	second.lastUsed = time.Unix(2, 0)
+	caches := []*prefixCache{guarded, other}
+	preferred := map[*trieNode]int{}
+	if !evictColdHistory(caches, nil, preferred, true) || first.parent != nil || second.parent != other.root {
+		t.Fatal("first eviction should remove only the oldest leaf in the other slot")
+	}
+	if !evictColdHistory(caches, nil, preferred, true) || second.parent != nil || len(other.root.children) != 1 {
+		t.Fatal("second eviction should remove the remaining cold leaf in the other slot")
+	}
+	if evictColdHistory(caches, nil, preferred, true) || !guarded.guardsCheckpoint(checkpoint) {
+		t.Fatal("retention should stop at the guarded checkpoint and busy frontiers")
+	}
+}
+
+func TestMemoryObservationFailureEvictsGuardedBranchCheckpoint(t *testing.T) {
+	pc, checkpoint := newGuardedBranchCheckpoint(t)
+	branchEnd, rowBytes := checkpoint.endOffset, checkpoint.snapshotBytes()
+	// Set the fallback budget to one fake row without allocating other slots.
+	s := &batchScheduler{r: &Runner{parallel: int(maxPagedOutBytes / rowBytes)}}
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		s.trimSnapshotsAfterObservationFailure([]*prefixCache{pc}, nil, -1)
+		if s.r.snapshotLimitBytes != rowBytes || pc.limitBytes != rowBytes || pc.pagedOutBytes != rowBytes {
+			t.Fatal("memory-observation failure did not enforce the per-slot snapshot budget")
+		}
+		if checkpoint.protected || nodeExistsAtOffset(pc.root, branchEnd) {
+			t.Fatal("memory-observation failure did not evict the guarded checkpoint")
+		}
+	})
+}
+
 func TestRetainedHistoryPressureReleasesLazyBacking(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.GPUIsAvailable() {
@@ -497,10 +537,10 @@ func TestCompressionReclaimsOwnedHistory(t *testing.T) {
 		defer c.close()
 		frontier := c.activePath[len(c.activePath)-1]
 		old := c.activePath[1].snapshotBytes()
-		if got := reclaimColdHistory([]*prefixCache{c}, nil, 0, nil); got != 0 || len(c.activePath) != 4 {
+		if got := reclaimColdHistory([]*prefixCache{c}, nil, 0, nil, true); got != 0 || len(c.activePath) != 4 {
 			t.Fatal("unchanged compressor triggered reclamation")
 		}
-		if got := reclaimColdHistory([]*prefixCache{c}, nil, old, nil); got < old {
+		if got := reclaimColdHistory([]*prefixCache{c}, nil, old, nil, true); got < old {
 			t.Fatalf("owned bytes released = %d, want at least %d", got, old)
 		}
 		if c.activePath[len(c.activePath)-1] != frontier {
@@ -795,13 +835,13 @@ func TestCompressionPreservesIdleFrontier(t *testing.T) {
 			preferred[n] = 12
 		}
 		caches := []*prefixCache{incoming, unrelated}
-		if freed := reclaimColdHistory(caches, caches, 1, preferred); freed != 0 {
+		if freed := reclaimColdHistory(caches, caches, 1, preferred, true); freed != 0 {
 			t.Fatalf("compression reclaimed %d bytes past the idle frontier", freed)
 		}
 		if !slices.Equal(before, incoming.activePath) || unrelated.minCacheOffset() == 0 {
 			t.Fatal("compression discarded the frontier or skipped it to evict incoming history")
 		}
-		if freed := reclaimColdHistory([]*prefixCache{unrelated}, []*prefixCache{unrelated}, 1, nil); freed != 0 {
+		if freed := reclaimColdHistory([]*prefixCache{unrelated}, []*prefixCache{unrelated}, 1, nil, true); freed != 0 {
 			t.Fatalf("idle compression check reclaimed the last restore point: %d bytes", freed)
 		}
 		memory := discover.MemoryHeadroom{AvailableRAM: idleCopyBytes(caches)}
