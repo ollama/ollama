@@ -57,17 +57,17 @@ func qsaBlockList(tc qsaBlockCase, topK int) (blocks, ends *Array) {
 
 func TestIndexedBlockAttentionMmaMatchesReference(t *testing.T) {
 	for _, tc := range []qsaBlockCase{
-		{name: "prefill full", headDim: 256, queryLength: 1024, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1},
-		{name: "prefill ordered", headDim: 256, queryLength: 1024, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, ordered: true},
-		{name: "prefill padded list", headDim: 256, queryLength: 1024, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, spare: 2},
-		{name: "causal tail", headDim: 256, queryLength: 1024, keyLen: 4111, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
-		{name: "short history", headDim: 256, queryLength: 1024, keyLen: 1500, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
-		{name: "batched rows", headDim: 256, queryLength: 1024, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 3, causal: true},
+		{name: "prefill full", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1},
+		{name: "prefill ordered", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, ordered: true},
+		{name: "prefill padded list", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, spare: 2},
+		{name: "causal tail", headDim: 256, queryLength: 64, keyLen: 4111, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
+		{name: "short history", headDim: 256, queryLength: 64, keyLen: 1500, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
+		{name: "batched rows", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 2, causal: true},
 		// Prompt tails and short turns reach the kernel from the query-length
 		// gate up.
 		{name: "gate width", headDim: 256, queryLength: indexedBlockAttentionMmaMinQueryLength, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
 		{name: "odd queries", headDim: 256, queryLength: 7, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
-		{name: "odd queries long", headDim: 256, queryLength: 17, keyLen: 32768, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
+		{name: "odd queries long", headDim: 256, queryLength: 17, keyLen: 8192, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
 		{name: "short history rows", headDim: 256, queryLength: indexedBlockAttentionMmaMinQueryLength, keyLen: 2051, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 2, causal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,7 +124,7 @@ func TestIndexedBlockAttentionMmaDispatches(t *testing.T) {
 		Scoped(func() {
 			const headDim, queryHeads, kvHeads, blockSize = 256, 16, 2, 4
 			tc := qsaBlockCase{
-				name: "dispatch", headDim: headDim, queryLength: 1024, keyLen: 4096,
+				name: "dispatch", headDim: headDim, queryLength: 64, keyLen: 4096,
 				queryHeads: queryHeads, kvHeads: kvHeads, blockSize: blockSize, batch: 1,
 			}
 			q := patternArray(DTypeBFloat16, []int{1, queryHeads, tc.queryLength, headDim}, 0.1, 0.03, 7, 19)

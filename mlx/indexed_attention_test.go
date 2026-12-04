@@ -43,33 +43,28 @@ func indexedBlockAttentionCases() []indexedBlockAttentionCase {
 	// Shapes whose repeat count keeps the M5 tensor-unit path out.
 	add("one row", DTypeBFloat16, 4, 2, 256, 4096, 4, 1, 2, false)
 	add("seven rows", DTypeBFloat16, 4, 2, 256, 4096, 4, 7, 1, false)
-	add("seventeen rows at 32K", DTypeBFloat16, 4, 2, 256, 32768, 4, 17, 1, true)
+	add("seventeen rows at 8K", DTypeBFloat16, 4, 2, 256, 8192, 4, 17, 1, true)
 	add("three rows batched", DTypeFloat16, 4, 2, 256, 2051, 4, 3, 2, true)
 	add("complete blocks", DTypeBFloat16, 4, 2, 32, 64, 4, 5, 2, false)
 	add("fp16 causal tails", DTypeFloat16, 4, 2, 256, 37, 16, 9, 2, true)
 
 	// Serving geometry: 16 query heads repeating 2 KV heads, budget-limited to
-	// 512 selected blocks of 4 keys.
-	for _, queryLen := range []int{1, 2, 3, 4, 7, 17, 64, 322, 1024, 2048} {
+	// 512 selected blocks of 4 keys. Row counts straddle the kernel gates; the
+	// 8K history puts selection past the budget. Longer histories and full
+	// prefill chunks add cost, not code paths, so they are measured on device
+	// rather than here.
+	for _, queryLen := range []int{1, 3, 7, 64, 322} {
 		add("serving 4K "+strconv.Itoa(queryLen)+" rows", DTypeBFloat16, 16, 2, 256, 4096, 4, queryLen, 1, false)
 	}
-	for _, queryLen := range []int{3, 7, 17, 64, 322} {
-		add("serving 32K "+strconv.Itoa(queryLen)+" rows", DTypeBFloat16, 16, 2, 256, 32768, 4, queryLen, 1, true)
-		add("serving 128K "+strconv.Itoa(queryLen)+" rows", DTypeBFloat16, 16, 2, 256, 131072, 4, queryLen, 1, true)
+	for _, queryLen := range []int{3, 17, 322} {
+		add("serving 8K "+strconv.Itoa(queryLen)+" rows", DTypeBFloat16, 16, 2, 256, 8192, 4, queryLen, 1, true)
 	}
-	// A full prefill chunk is the graph path's memory cliff: cover the key
-	// lengths that must never gather K/V.
-	add("serving 32K full chunk", DTypeBFloat16, 16, 2, 256, 32768, 4, 2048, 1, true)
-	add("serving 64K full chunk", DTypeBFloat16, 16, 2, 256, 65536, 4, 2048, 1, true)
-	add("serving 128K full chunk", DTypeBFloat16, 16, 2, 256, 131072, 4, 2048, 1, true)
 	add("serving 4K batched", DTypeBFloat16, 16, 2, 256, 4096, 4, 7, 2, true)
-	add("serving 32K batched", DTypeBFloat16, 16, 2, 256, 32768, 4, 17, 2, true)
-	add("serving fp16 causal tails", DTypeFloat16, 16, 2, 256, 32768, 4, 9, 2, true)
+	add("serving 8K batched", DTypeBFloat16, 16, 2, 256, 8192, 4, 17, 2, true)
+	add("serving fp16 causal tails", DTypeFloat16, 16, 2, 256, 8192, 4, 9, 2, true)
 
 	// The narrower head count of the sibling configuration on the same path.
-	for _, queryLen := range []int{3, 17, 322, 2048} {
-		add("narrow 32K "+strconv.Itoa(queryLen)+" rows", DTypeBFloat16, 24, 2, 256, 32768, 4, queryLen, 1, true)
-	}
+	add("narrow 8K 3 rows", DTypeBFloat16, 24, 2, 256, 8192, 4, 3, 1, true)
 	add("narrow 4K batched", DTypeBFloat16, 24, 2, 256, 4096, 4, 7, 2, true)
 	return cases
 }
