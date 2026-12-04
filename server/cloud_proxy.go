@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/ollama/ollama/anthropic"
 	"github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/envconfig"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
@@ -245,6 +246,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 	c.Status(resp.StatusCode)
 
+	downstream := &proxyTailWriter{ResponseWriter: c.Writer}
 	if transformChat && resp.StatusCode == http.StatusOK {
 		var request struct {
 			Stream *bool `json:"stream"`
@@ -253,7 +255,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			err = copyCloudChatResponse(c.Writer, resp.Body, request.Stream == nil || *request.Stream)
 		}
 	} else {
-		err = copyProxyResponseBody(c.Writer, resp.Body)
+		err = copyProxyResponseBody(downstream, resp.Body)
 	}
 	if err != nil {
 		ctxErr := c.Request.Context().Err()
@@ -275,10 +277,115 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			"request_context_err", ctxErr,
 			"error", err,
 		)
-		if transformChat && ctxErr == nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read cloud response: " + err.Error()})
+		if ctxErr != nil {
+			return
+		}
+		message := "failed to read cloud response: " + err.Error()
+		if transformChat {
+			c.JSON(http.StatusBadGateway, gin.H{"error": message})
+		} else if resp.StatusCode == http.StatusOK {
+			// The status line is already sent, so report the failure in the
+			// stream itself; otherwise a truncated reply looks complete.
+			if err := writeProxyStreamError(downstream, path, message); err != nil {
+				slog.Debug("cloud proxy stream error not delivered", "path", c.Request.URL.Path, "error", err)
+			}
 		}
 		return
+	}
+}
+
+// writeProxyStreamError ends an interrupted inference stream with the
+// terminal error its protocol defines, so clients can tell it from a complete
+// reply. Other paths, non-streaming compatibility responses, and encoded
+// bodies are left as they are.
+func writeProxyStreamError(w *proxyTailWriter, path, message string) error {
+	header := w.Header()
+	if encoding := header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return nil
+	}
+	sse := strings.HasPrefix(strings.ToLower(header.Get("Content-Type")), "text/event-stream")
+
+	var frame []byte
+	switch path {
+	case "/api/chat", "/api/generate":
+		data, err := json.Marshal(gin.H{"error": message})
+		if err != nil {
+			return err
+		}
+		if w.started && w.tail[1] != '\n' {
+			frame = append(frame, '\n')
+		}
+		frame = append(append(frame, data...), '\n')
+	case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses":
+		if !sse {
+			return nil
+		}
+		var event string
+		var payload any
+		switch path {
+		case "/v1/messages":
+			event = "error"
+			response := anthropic.NewError(http.StatusInternalServerError, message)
+			payload = anthropic.StreamErrorEvent{Type: response.Type, Error: response.Error}
+		case "/v1/responses":
+			event = "error"
+			payload = map[string]any{"type": "error", "code": "server_error", "message": message, "param": nil}
+		default:
+			payload = openai.NewError(http.StatusInternalServerError, message)
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		// Close any partially relayed event so the error is parsed on its own.
+		if w.started && w.tail != [2]byte{'\n', '\n'} {
+			if w.tail[1] != '\n' {
+				frame = append(frame, '\n')
+			}
+			frame = append(frame, '\n')
+		}
+		if event != "" {
+			frame = fmt.Appendf(frame, "event: %s\n", event)
+		}
+		frame = fmt.Appendf(frame, "data: %s\n\n", data)
+		if event == "" {
+			frame = append(frame, "data: [DONE]\n\n"...)
+		}
+	default:
+		return nil
+	}
+
+	if _, err := w.Write(frame); err != nil {
+		return err
+	}
+	w.Flush()
+	return nil
+}
+
+// proxyTailWriter remembers the last bytes relayed so an error appended to an
+// interrupted stream can start on a record or event boundary.
+type proxyTailWriter struct {
+	http.ResponseWriter
+	started bool
+	tail    [2]byte
+}
+
+func (w *proxyTailWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 {
+		w.started = true
+		if n == 1 {
+			w.tail = [2]byte{w.tail[1], p[0]}
+		} else {
+			w.tail = [2]byte{p[n-2], p[n-1]}
+		}
+	}
+	return n, err
+}
+
+func (w *proxyTailWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 }
 
