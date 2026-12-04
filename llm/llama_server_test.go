@@ -3203,6 +3203,21 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 1100 + 2200 + 330 + 440 + 10 + 20,
 		},
 		{
+			// Both KV caches count; the repeated compute line counts once.
+			name: "iSWA full and sliding-window caches",
+			lines: []string{
+				"load_tensors:          CPU model buffer size =   205.08 MiB\n",
+				"load_tensors:         MTL0 model buffer size =  1040.82 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =  3072.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =    22.50 MiB\n",
+				"llama_memory_recurrent:       MTL0 RS buffer size =     0.61 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    65.77 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    65.77 MiB\n",
+			},
+			wantGPU:   1040.82 + 3072 + 22.5 + 0.61 + 65.77,
+			wantTotal: 205.08 + 1040.82 + 3072 + 22.5 + 0.61 + 65.77,
+		},
+		{
 			name: "rc21 fit probe accounting",
 			lines: []string{
 				"load_tensors:          CPU model buffer size =     0.00 MiB\n",

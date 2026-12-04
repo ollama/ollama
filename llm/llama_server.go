@@ -2980,6 +2980,11 @@ var (
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
 )
 
+// isCacheBuffer reports whether kind is a KV cache or recurrent state buffer.
+func isCacheBuffer(kind string) bool {
+	return kind == "KV" || kind == "RS"
+}
+
 // isGPUBuffer returns true if the backend buffer name represents GPU memory.
 // CPU, BLAS, and host-pinned buffers (*_Host) are not GPU memory.
 // Device-mapped buffers (e.g., MTL0_Mapped) ARE GPU memory — they're model
@@ -3042,11 +3047,26 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					if w.buffers == nil {
 						w.buffers = make(map[memoryBufferKey]memoryBuffer)
 					}
-					w.buffers[memoryBufferKey{
+					key := memoryBufferKey{
 						component: string(match[1]),
 						backend:   backendName,
 						kind:      string(match[3]),
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+					}
+					// iSWA models log two KV caches per backend, so cache
+					// buffers add up. They start over when the weights load
+					// again after the fit probe.
+					if key.kind == "model" && key.component == "load_tensors" {
+						for k := range w.buffers {
+							if isCacheBuffer(k.kind) {
+								delete(w.buffers, k)
+							}
+						}
+					}
+					size := uint64(mib * 1024 * 1024)
+					if isCacheBuffer(key.kind) {
+						size += w.buffers[key].bytes
+					}
+					w.buffers[key] = memoryBuffer{bytes: size}
 					w.updateRunnerMemoryLocked()
 				}
 			}
