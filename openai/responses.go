@@ -1722,6 +1722,10 @@ func (c *ResponsesStreamConverter) processThinking(thinking string) []ResponsesS
 
 	// Start reasoning item if not started
 	if !c.reasoningStarted {
+		// A preceding text item must close before reasoning uses the next
+		// output index; text after the reasoning starts a new message item.
+		events = append(events, c.FinishMessageItem()...)
+
 		c.reasoningStarted = true
 		c.reasoningItemID = "rs_" + rand.Text()
 

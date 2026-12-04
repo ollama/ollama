@@ -3497,3 +3497,85 @@ func TestResponsesStreamConverter_ItemIDsAreUnique(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesStreamConverter_TextThenThinking(t *testing.T) {
+	tests := []struct {
+		name      string
+		chunks    []api.Message
+		wantTypes []string
+	}{
+		{
+			name:      "text then thinking",
+			chunks:    []api.Message{{Content: "first"}, {Thinking: "hmm"}},
+			wantTypes: []string{"message", "reasoning"},
+		},
+		{
+			name:      "text then thinking then text",
+			chunks:    []api.Message{{Content: "first"}, {Thinking: "hmm"}, {Content: "second"}},
+			wantTypes: []string{"message", "reasoning", "message"},
+		},
+		{
+			name:      "text then thinking and text in one chunk",
+			chunks:    []api.Message{{Content: "first"}, {Thinking: "hmm", Content: "second"}},
+			wantTypes: []string{"message", "reasoning", "message"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			converter := NewResponsesStreamConverter("resp_1", "msg_1", "m", ResponsesRequest{})
+			var events []ResponsesStreamEvent
+			for _, msg := range tt.chunks {
+				events = append(events, converter.Process(api.ChatResponse{Message: msg})...)
+			}
+			events = append(events, converter.Process(api.ChatResponse{Done: true})...)
+
+			addedIndex := map[string]int{} // item ID -> output index it was added at
+			addedID := map[int]string{}    // output index -> item ID added there
+			var doneIDs []string
+			for _, event := range events {
+				data := event.Data.(map[string]any)
+				switch event.Event {
+				case "response.output_item.added":
+					id := data["item"].(map[string]any)["id"].(string)
+					index := data["output_index"].(int)
+					if other, ok := addedID[index]; ok {
+						t.Fatalf("items %q and %q both added at output index %d", other, id, index)
+					}
+					addedID[index] = id
+					addedIndex[id] = index
+				case "response.output_item.done":
+					id := data["item"].(map[string]any)["id"].(string)
+					index := data["output_index"].(int)
+					if want, ok := addedIndex[id]; !ok || index != want {
+						t.Fatalf("item %q done at output index %d, added at %d (added: %v)", id, index, want, ok)
+					}
+					if index != len(doneIDs) {
+						t.Fatalf("item %q done at output index %d, want %d", id, index, len(doneIDs))
+					}
+					doneIDs = append(doneIDs, id)
+				default:
+					if id, ok := data["item_id"].(string); ok {
+						if index := data["output_index"].(int); index != addedIndex[id] {
+							t.Fatalf("%s for %q at output index %d, item added at %d", event.Event, id, index, addedIndex[id])
+						}
+					}
+				}
+			}
+
+			last := events[len(events)-1]
+			if last.Event != "response.completed" {
+				t.Fatalf("last event = %s, want response.completed", last.Event)
+			}
+			output := last.Data.(map[string]any)["response"].(map[string]any)["output"].([]any)
+			if len(output) != len(tt.wantTypes) || len(doneIDs) != len(tt.wantTypes) {
+				t.Fatalf("output has %d items and %d were streamed, want %d: %#v", len(output), len(doneIDs), len(tt.wantTypes), output)
+			}
+			for i, raw := range output {
+				item := raw.(map[string]any)
+				if item["type"] != tt.wantTypes[i] || item["id"] != doneIDs[i] {
+					t.Errorf("output[%d] = %v %v, want %v %v", i, item["type"], item["id"], tt.wantTypes[i], doneIDs[i])
+				}
+			}
+		})
+	}
+}
