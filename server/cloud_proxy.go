@@ -245,6 +245,8 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 	c.Status(resp.StatusCode)
 
+	var stream *cloudProxyStream
+	var interrupted bool
 	if transformChat && resp.StatusCode == http.StatusOK {
 		var request struct {
 			Stream *bool `json:"stream"`
@@ -252,6 +254,8 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		if err = json.Unmarshal(body, &request); err == nil {
 			err = copyCloudChatResponse(c.Writer, resp.Body, request.Stream == nil || *request.Stream)
 		}
+	} else if stream = newCloudProxyStream(path, resp); stream != nil {
+		interrupted, err = stream.copy(c.Writer, resp.Body)
 	} else {
 		err = copyProxyResponseBody(c.Writer, resp.Body)
 	}
@@ -275,8 +279,16 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			"request_context_err", ctxErr,
 			"error", err,
 		)
-		if transformChat && ctxErr == nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read cloud response: " + err.Error()})
+		if ctxErr != nil {
+			return
+		}
+		message := "failed to read cloud response: " + err.Error()
+		if transformChat {
+			c.JSON(http.StatusBadGateway, gin.H{"error": message})
+		} else if interrupted {
+			if err := stream.writeError(c, message); err != nil {
+				slog.Debug("cloud proxy stream error not delivered", "path", c.Request.URL.Path, "error", err)
+			}
 		}
 		return
 	}
