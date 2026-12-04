@@ -404,6 +404,9 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 
 					sb.WriteString(line)
 					if multiline != MultilineNone {
+						if line != "" {
+							fmt.Fprintln(&sb)
+						}
 						scanner.Prompt.UseAlt = true
 						continue
 					}
