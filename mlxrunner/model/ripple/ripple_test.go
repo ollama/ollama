@@ -855,6 +855,41 @@ func TestLoadWeightsPrequantizedInvalid(t *testing.T) {
 	}
 }
 
+func TestLoadWeightsPrequantizedActivationScale(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	root := prequantRoot(t)
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			loaded, err := model.New(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := loaded.(*Model)
+			const weight = "model.layers.0.mlp.gate_proj.weight"
+			m.TensorQuant[weight].ActivationQuant = "nvfp4"
+			weights := loadPrequantWeights(t, root)
+			const key = weight + ".input_scale"
+			weights[key] = mlx.FromValue(float32(0.25))
+			if err := m.LoadWeights(weights); err != nil {
+				t.Fatal(err)
+			}
+			ql := m.Layers[0].MLP.GateProj.(*nn.QuantizedLinear)
+			if (ql.InputScale != nil) != mlx.QQMMAccelerated() {
+				t.Fatalf("Ripple InputScale attached = %v, want %v", ql.InputScale != nil, mlx.QQMMAccelerated())
+			}
+			if ql.InputScale != nil {
+				mlx.Eval(ql.InputScale)
+				if got := ql.InputScale.Floats(); len(got) != 1 || got[0] != 0.25*mlx.Nvfp4MaxProduct {
+					t.Fatalf("Ripple InputScale = %v", got)
+				}
+			}
+			if weights[key] != nil {
+				t.Fatal("Ripple activation companion was not released")
+			}
+		})
+	})
+}
+
 func TestWeightLifetime(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	root := prequantRoot(t)

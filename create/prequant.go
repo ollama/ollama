@@ -17,8 +17,8 @@ import (
 // producer and inverted by another).
 //
 // All suffixes are relative to the base — the source weight name minus its
-// weight suffix. The fused blob is always named "<base>.weight", with
-// companions "<base>.weight.scale", ".bias", and ".global_scale".
+// weight suffix. The fused blob is always named "<base>.weight", with companions
+// "<base>.weight.scale", ".bias", ".global_scale", and ".input_scale".
 type prequantPattern struct {
 	name string
 
@@ -34,8 +34,16 @@ type prequantPattern struct {
 
 	globalSuffix     string // optional global-scale companion ("" if none)
 	globalReciprocal bool   // producer stores the weight global scale inverted
+	activationSuffix string // optional calibrated activation-scale companion
+	// activationReciprocal means the producer stores the activation global scale
+	// inverted too, so the stored ".input_scale" is ModelOpt's convention.
+	activationReciprocal bool
+	// activationAlgo keeps an activation scale only on modules the export
+	// declares with this ModelOpt algorithm. ModelOpt names every calibrated
+	// activation scale ".input_scale"; W4A8_NVFP4_FP8 stores an FP8 one.
+	activationAlgo string
 
-	ignoreSuffixes []string // activation scales unused by weight-only inference
+	ignoreSuffixes []string // companions consumed without being imported
 
 	forceQuantType   string // override the blob's quant_type metadata
 	defaultGroupSize string // set group_size metadata only when the config did not
@@ -53,14 +61,18 @@ var prequantPatterns = []prequantPattern{
 		biasSuffix:   ".biases",
 	},
 	{
-		name:             "compressed-tensors-nvfp4",
-		weightSuffix:     ".weight_packed",
-		repackWeight:     true,
-		scaleSuffix:      ".weight_scale",
-		scaleRelabelU8:   true,
-		globalSuffix:     ".weight_global_scale",
-		globalReciprocal: true,
-		ignoreSuffixes:   []string{".input_scale", ".input_global_scale"},
+		name:                 "compressed-tensors-nvfp4",
+		weightSuffix:         ".weight_packed",
+		repackWeight:         true,
+		scaleSuffix:          ".weight_scale",
+		scaleRelabelU8:       true,
+		globalSuffix:         ".weight_global_scale",
+		globalReciprocal:     true,
+		activationSuffix:     ".input_global_scale",
+		activationReciprocal: true,
+		// A static per-tensor activation scheme other than FP4 (FP8 or INT8)
+		// stores ".input_scale". It is not an NVFP4 activation scale.
+		ignoreSuffixes:   []string{".input_scale"},
 		forceQuantType:   "nvfp4",
 		defaultGroupSize: "16",
 	},
@@ -75,15 +87,16 @@ var prequantPatterns = []prequantPattern{
 		defaultGroupSize: "32",
 	},
 	{
-		name:           "modelopt-nvfp4",
-		weightSuffix:   ".weight",
-		weightDtypes:   []string{"U8", "U32"},
-		repackWeight:   true,
-		scaleSuffix:    ".weight_scale",
-		scaleRelabelU8: true,
-		globalSuffix:   ".weight_scale_2",
-		ignoreSuffixes: []string{".input_scale", ".input_global_scale"},
-		forceQuantType: "nvfp4",
+		name:             "modelopt-nvfp4",
+		weightSuffix:     ".weight",
+		weightDtypes:     []string{"U8", "U32"},
+		repackWeight:     true,
+		scaleSuffix:      ".weight_scale",
+		scaleRelabelU8:   true,
+		globalSuffix:     ".weight_scale_2",
+		activationSuffix: ".input_scale",
+		activationAlgo:   "NVFP4",
+		forceQuantType:   "nvfp4",
 	},
 }
 
@@ -192,13 +205,32 @@ func planPrequantExpertGroup(group string, weights []SourceTensor, fused map[str
 	bank := &specs[0]
 	weightsByProjection := bank.Tensors
 	bank.Tensors = nil
+	// The marker belongs to the whole bank blob, so activation scales stack only
+	// when every expert of every projection has one; otherwise the bank imports
+	// weight-only.
+	stackActivation := true
+	for _, packed := range weightsByProjection {
+		for _, weight := range packed.Sources {
+			if !hasScalarActivationScale(fused[weight.Name], weight.Name) {
+				stackActivation = false
+			}
+		}
+	}
+	if !stackActivation {
+		for _, packed := range weightsByProjection {
+			for _, weight := range packed.Sources {
+				delete(fused[weight.Name].Metadata, "activation_quant")
+			}
+		}
+	}
 	for _, packed := range weightsByProjection {
 		count := len(packed.Sources)
 		scaleSources := make([]SourceTensor, count)
 		globalSources := make([]SourceTensor, count)
+		activationSources := make([]SourceTensor, count)
 		for index, weight := range packed.Sources {
 			part, ok := fused[weight.Name]
-			if !ok || part.Metadata["quant_type"] != "nvfp4" || len(part.Tensors) != 3 ||
+			if !ok || part.Metadata["quant_type"] != "nvfp4" || (len(part.Tensors) != 3 && len(part.Tensors) != 4) ||
 				len(weight.Shape) != 2 {
 				return nil, fmt.Errorf("prequantized expert %s has unsupported NVFP4 layout", weight.Name)
 			}
@@ -237,6 +269,9 @@ func planPrequantExpertGroup(group string, weights []SourceTensor, fused map[str
 				(index > 0 && (s.Dtype != scaleSources[0].Dtype || !slices.Equal(s.Shape, scaleSources[0].Shape) || !slices.Equal(g.Shape, globalSources[0].Shape))) {
 				return nil, fmt.Errorf("prequantized expert %s differs from the NVFP4 bank layout", weight.Name)
 			}
+			if stackActivation {
+				activationSources[index] = part.Tensors[3].Sources[0]
+			}
 			if bank.Metadata != nil && !maps.Equal(bank.Metadata, part.Metadata) {
 				return nil, fmt.Errorf("prequantized expert %s has different quantization metadata", weight.Name)
 			}
@@ -247,8 +282,23 @@ func planPrequantExpertGroup(group string, weights []SourceTensor, fused map[str
 			TensorSpec{Name: packed.Name + ".scale", Sources: scaleSources, Transform: TransformStackExperts, OutDtype: "U8", OutShape: append([]int32{int32(count)}, scaleSources[0].Shape...)},
 			TensorSpec{Name: packed.Name + ".global_scale", Sources: globalSources, Transform: TransformStackExperts, OutDtype: "F32", OutShape: []int32{int32(count)}},
 		)
+		if stackActivation {
+			bank.Tensors = append(bank.Tensors, TensorSpec{Name: packed.Name + ".input_scale", Sources: activationSources, Transform: TransformStackExperts, OutDtype: "F32", OutShape: []int32{int32(count)}})
+		}
 	}
 	return specs, nil
+}
+
+// hasScalarActivationScale reports whether one expert's fused blob carries an
+// already-converted scalar activation scale. The expert stack copies raw source
+// bytes, so a scale that still needs a conversion cannot be stacked.
+func hasScalarActivationScale(part BlobSpec, weightName string) bool {
+	if len(part.Tensors) != 4 || part.Metadata["activation_quant"] != "nvfp4" {
+		return false
+	}
+	activation := part.Tensors[3]
+	return activation.Name == weightName+".input_scale" && len(activation.Sources) == 1 &&
+		activation.Transform == TransformScalarF32
 }
 
 // matchPrequant returns the fused blob for a weight tensor if it matches a
@@ -306,8 +356,10 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 			}
 		}
 
+		globalFound := false
 		if p.globalSuffix != "" {
 			if gSrc := base + p.globalSuffix; inv.Has(gSrc) {
+				globalFound = true
 				globalSource := inv.Tensors[gSrc]
 				global := TensorSpec{Name: outWeight + ".global_scale", Sources: []SourceTensor{globalSource}, Transform: f32ScaleTransform(globalSource)}
 				if p.globalReciprocal {
@@ -318,15 +370,50 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 			}
 		}
 
+		keepActivation := false
+		if p.activationSuffix != "" {
+			if activationSrc := base + p.activationSuffix; inv.Has(activationSrc) {
+				activationSource := inv.Tensors[activationSrc]
+				consumed = append(consumed, activationSrc)
+				declared := p.activationAlgo == "" || inv.ModelOpt.algorithm(base) == p.activationAlgo
+				if globalFound && declared && activationUsable(activationSource, weight.Shape) {
+					transform := f32ScaleTransform(activationSource)
+					if p.activationReciprocal {
+						transform = TransformReciprocalF32
+					}
+					keepActivation = true
+					// The fused companion always takes the loader's one name for a
+					// calibrated activation scale, whatever the producer called it.
+					tensors = append(tensors, TensorSpec{Name: outWeight + ".input_scale", Sources: []SourceTensor{activationSource}, Transform: transform})
+				}
+			}
+		}
+
 		for _, suffix := range p.ignoreSuffixes {
 			if source := base + suffix; inv.Has(source) {
 				consumed = append(consumed, source)
 			}
 		}
 
-		return BlobSpec{Name: outWeight, Tensors: tensors, Metadata: prequantMetadata(inv, p.forceQuantType, p.defaultGroupSize)}, consumed, true
+		metadata := prequantMetadata(inv, p.forceQuantType, p.defaultGroupSize)
+		if keepActivation {
+			if metadata == nil {
+				metadata = make(map[string]string)
+			}
+			metadata["activation_quant"] = "nvfp4"
+		}
+		return BlobSpec{Name: outWeight, Tensors: tensors, Metadata: metadata}, consumed, true
 	}
 	return BlobSpec{}, nil, false
+}
+
+// activationUsable reports whether an activation-scale companion fits its
+// weight: one value for a dense weight, or one value per expert when the weight
+// is a pre-banked expert tensor. It must be F32 either way; a bank whose size
+// does not match the expert count is not ours to guess at.
+func activationUsable(t SourceTensor, weightShape []int32) bool {
+	return t.Dtype == "F32" && (f32ScaleTransform(t) == TransformScalarF32 ||
+		(len(weightShape) == 3 && slices.Equal(t.Shape, weightShape[:1])))
 }
 
 func f32ScaleTransform(t SourceTensor) Transform {

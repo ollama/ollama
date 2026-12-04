@@ -44,6 +44,44 @@ func TestReadInventory(t *testing.T) {
 	}
 }
 
+func TestReadInventoryModelOptAlgorithm(t *testing.T) {
+	const configAlgo = `{"architectures":["TestModel"],"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}`
+	for _, tc := range []struct {
+		name, config, hfQuant string
+		want                  map[string]string
+	}{
+		{"config.json only", configAlgo, "", map[string]string{"a": "NVFP4", "b": "NVFP4"}},
+		{
+			"hf_quant_config.json wins, per layer", configAlgo,
+			`{"quantization":{"quant_algo":"MIXED_PRECISION","quantized_layers":{"a":{"quant_algo":"NVFP4"},"b":{"quant_algo":"W4A16_NVFP4"}}}}`,
+			map[string]string{"a": "NVFP4", "b": "W4A16_NVFP4", "c": "MIXED_PRECISION"},
+		},
+		{"undeclared", `{"architectures":["TestModel"]}`, "", map[string]string{"a": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfigJSON(t, dir, tc.config)
+			if tc.hfQuant != "" {
+				if err := os.WriteFile(filepath.Join(dir, "hf_quant_config.json"), []byte(tc.hfQuant), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
+				st.NewTensorDataFromBytes("a.weight", "BF16", []int32{2}, make([]byte, 4)),
+			})
+			inv, err := ReadInventory(dir)
+			if err != nil {
+				t.Fatalf("ReadInventory() error = %v", err)
+			}
+			for module, want := range tc.want {
+				if got := inv.ModelOpt.algorithm(module); got != want {
+					t.Errorf("algorithm(%q) = %q, want %q", module, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestReadInventoryIncomplete(t *testing.T) {
 	dir := t.TempDir()
 	writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)

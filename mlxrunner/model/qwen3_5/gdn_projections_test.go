@@ -116,6 +116,31 @@ func TestConcatProjectionPairQuantized(t *testing.T) {
 	})
 }
 
+func TestConcatProjectionPairActivationScale(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		hi := nn.NewQuantizedLinear(patternArray(16, 64), nil, 32, 4, "affine")
+		lo := nn.NewQuantizedLinear(patternArray(8, 64), nil, 32, 4, "affine")
+		hi.InputScale = mlx.FromValue(float32(0.25 * mlx.Nvfp4MaxProduct))
+		lo.InputScale = mlx.FromValue(float32(0.25 * mlx.Nvfp4MaxProduct))
+		packed, err := concatProjectionPair(hi, lo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := packed.(*nn.QuantizedLinear).InputScale; got == nil || got.Float() != hi.InputScale.Float() {
+			t.Fatalf("matching InputScale was not preserved: %v", got)
+		}
+
+		lo.InputScale = mlx.FromValue(float32(0.5 * mlx.Nvfp4MaxProduct))
+		packed, err = concatProjectionPair(hi, lo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := packed.(*nn.QuantizedLinear).InputScale; got != nil {
+			t.Fatalf("incompatible InputScale = %v, want nil", got)
+		}
+	})
+}
+
 func TestConcatProjectionPairMixedFallsBackToDense(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		in := 64

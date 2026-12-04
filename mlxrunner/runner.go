@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
+	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
@@ -202,6 +203,9 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 			} else {
 				slog.Info("Loaded draft model", "arrays", len(draftArrays))
 			}
+		}
+		if n := nn.W4A4Linears(m) + nn.W4A4Linears(draft); n > 0 {
+			slog.Info("MLX W4A4 enabled", "linears", n)
 		}
 
 		r.Model = m

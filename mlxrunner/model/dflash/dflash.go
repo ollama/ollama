@@ -509,6 +509,10 @@ func stackLinears(a, b nn.LinearLayer) (nn.LinearLayer, error) {
 			perRowGlobal(qb.GlobalScale, int32(qb.Scales.Dim(0))),
 		}, 0)
 	}
+	out.InputScale = qa.InputScale
+	if !model.SameGlobalScales(qa.InputScale, qb.InputScale) {
+		out.InputScale = nil
+	}
 	return out, nil
 }
 
@@ -575,6 +579,7 @@ func sliceLinearRows(l nn.LinearLayer, start, stop int32) nn.LinearLayer {
 			QBiases:     rows(q.QBiases),
 			Bias:        rows(q.Bias),
 			GlobalScale: g,
+			InputScale:  q.InputScale,
 			GroupSize:   q.GroupSize,
 			Bits:        q.Bits,
 			Mode:        q.Mode,
