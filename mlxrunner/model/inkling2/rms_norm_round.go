@@ -1,34 +1,38 @@
-package mlx
+package inkling2
 
-import "math"
+import (
+	"math"
 
-// RMSNormRoundBF16 normalizes the last axis of x in FP32, applies an optional
+	"github.com/ollama/ollama/mlx"
+)
+
+// rmsNormRoundBF16 normalizes the last axis of x in FP32, applies an optional
 // FP32 weight and rounds once to BF16. It matches RMSNormFn on an FP32 copy
 // of x followed by a cast, without materializing either intermediate.
 // It returns nil when the Metal kernel cannot run.
-func RMSNormRoundBF16(x, weight *Array, eps float32) *Array {
+func rmsNormRoundBF16(x, weight *mlx.Array, eps float32) *mlx.Array {
 	return rmsNormRound(x, nil, weight, eps)
 }
 
-// RMSNormPairRoundBF16 normalizes a and b without weights and returns them
+// rmsNormPairRoundBF16 normalizes a and b without weights and returns them
 // side by side, [..., 2*width] in BF16.
-func RMSNormPairRoundBF16(a, b *Array, eps float32) *Array {
+func rmsNormPairRoundBF16(a, b *mlx.Array, eps float32) *mlx.Array {
 	if b == nil {
 		return nil
 	}
 	return rmsNormRound(a, b, nil, eps)
 }
 
-func rmsNormRound(a, b, weight *Array, eps float32) *Array {
-	if !MetalIsAvailable() || a == nil || a.NumDims() == 0 {
+func rmsNormRound(a, b, weight *mlx.Array, eps float32) *mlx.Array {
+	if !mlx.MetalIsAvailable() || a == nil || a.NumDims() == 0 {
 		return nil
 	}
 	width := a.Dim(-1)
 	if width < 8 || width%8 != 0 || width > 8*1024 || a.Size() == 0 || uint64(a.Size()) > math.MaxInt32/2 {
 		return nil
 	}
-	supported := func(x *Array) bool {
-		return x.DType() == DTypeFloat32 || x.DType() == DTypeBFloat16 || x.DType() == DTypeFloat16
+	supported := func(x *mlx.Array) bool {
+		return x.DType() == mlx.DTypeFloat32 || x.DType() == mlx.DTypeBFloat16 || x.DType() == mlx.DTypeFloat16
 	}
 	if !supported(a) {
 		return nil
@@ -44,7 +48,7 @@ func rmsNormRound(a, b, weight *Array, eps float32) *Array {
 	hasWeight := 0
 	w := a
 	if weight != nil {
-		if weight.DType() != DTypeFloat32 || weight.Size() != width {
+		if weight.DType() != mlx.DTypeFloat32 || weight.Size() != width {
 			return nil
 		}
 		hasWeight, w = 1, weight
@@ -56,11 +60,11 @@ func rmsNormRound(a, b, weight *Array, eps float32) *Array {
 	}
 	shape[len(shape)-1] = int32(sources * width)
 	threads := (width/8 + 31) / 32 * 32
-	out, ok := rmsNormRoundKernel.applyMetal(gpuLaunch{
-		inputs:  []*Array{a, second, w},
-		ints:    []gpuIntArg{{"Width", width}, {"Sources", sources}, {"HasWeight", hasWeight}, {"EpsBits", int(math.Float32bits(eps))}},
-		outputs: []gpuOutputSpec{{"rms_norm_round", shape, DTypeBFloat16}},
-		grid:    [3]int{threads, rows, sources}, threadGroup: [3]int{threads, 1, 1},
+	out, ok := rmsNormRoundKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs:  []*mlx.Array{a, second, w},
+		Ints:    []mlx.KernelIntArg{{Name: "Width", Value: width}, {Name: "Sources", Value: sources}, {Name: "HasWeight", Value: hasWeight}, {Name: "EpsBits", Value: int(math.Float32bits(eps))}},
+		Outputs: []mlx.KernelOutput{{Name: "rms_norm_round", Shape: shape, DType: mlx.DTypeBFloat16}},
+		Grid:    [3]int{threads, rows, sources}, ThreadGroup: [3]int{threads, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -68,11 +72,11 @@ func rmsNormRound(a, b, weight *Array, eps float32) *Array {
 	return out[0]
 }
 
-var rmsNormRoundKernel = &gpuKernel{
-	name:    "rms_norm_round_bf16",
-	inputs:  []string{"x0", "x1", "weight"},
-	outputs: []string{"out"},
-	metal: gpuSource{source: `
+var rmsNormRoundKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_rms_norm_round_bf16",
+	Inputs:  []string{"x0", "x1", "weight"},
+	Outputs: []string{"out"},
+	Metal: mlx.KernelSource{Source: `
 constexpr uint Groups = (Width / 8 + 31) / 32;
 uint row = threadgroup_position_in_grid.y, source = threadgroup_position_in_grid.z;
 uint t = thread_index_in_threadgroup;
@@ -100,4 +104,4 @@ for (uint i = 0; i < 8; ++i) {
     out[dst + i] = bfloat(y);
 }
 `},
-}
+})

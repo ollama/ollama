@@ -1,44 +1,46 @@
-package mlx
+package inkling2
 
 import (
 	"math"
 	"slices"
+
+	"github.com/ollama/ollama/mlx"
 )
 
-// BlockResidualMix normalizes each [batch, tokens, width] source and mixes them
+// blockResidualMix normalizes each [batch, tokens, width] source and mixes them
 // independently for each query. Keeping the FP32 values and softmax weights in
 // one Metal threadgroup avoids storing and rereading them between kernels.
 // A vector query [width] returns [batch, tokens, width]. A matrix query
 // [queries, width] returns [batch, tokens, queries, width] as a transposed
 // view of query-major storage, so each query's mixture stays contiguous.
 // Unsupported inputs return nil for the caller's graph.
-func BlockResidualMix(sources []*Array, query *Array, epsilon float32) *Array {
-	return blockResidualMix(sources, query, nil, epsilon, 0)
+func blockResidualMix(sources []*mlx.Array, query *mlx.Array, epsilon float32) *mlx.Array {
+	return blockResidualMixLaunch(sources, query, nil, epsilon, 0)
 }
 
-// BlockResidualMixNorm is BlockResidualMix followed by an RMS normalization of
+// blockResidualMixNorm is blockResidualMix followed by an RMS normalization of
 // each mixture with FP32 weight [queries, width] (or [width] for a vector
 // query) and normEpsilon, rounded once to BF16. It reproduces
-// RMSNormRoundBF16 of the FP32 mixture, including its reduction order. The
-// result has BlockResidualMix's shape and layout.
-func BlockResidualMixNorm(sources []*Array, query, weight *Array, epsilon, normEpsilon float32) *Array {
-	if weight == nil || weight.DType() != DTypeFloat32 || query == nil || weight.Size() != query.Size() {
+// rmsNormRoundBF16 of the FP32 mixture, including its reduction order. The
+// result has blockResidualMix's shape and layout.
+func blockResidualMixNorm(sources []*mlx.Array, query, weight *mlx.Array, epsilon, normEpsilon float32) *mlx.Array {
+	if weight == nil || weight.DType() != mlx.DTypeFloat32 || query == nil || weight.Size() != query.Size() {
 		return nil
 	}
-	return blockResidualMix(sources, query, weight, epsilon, normEpsilon)
+	return blockResidualMixLaunch(sources, query, weight, epsilon, normEpsilon)
 }
 
-func blockResidualMix(sources []*Array, query, norm *Array, epsilon, normEpsilon float32) *Array {
+func blockResidualMixLaunch(sources []*mlx.Array, query, norm *mlx.Array, epsilon, normEpsilon float32) *mlx.Array {
 	const width, maxSources = 2304, 5
-	if len(sources) < 2 || len(sources) > maxSources || epsilon != 1e-6 || !MetalIsAvailable() || !isAppleGPU() {
+	if len(sources) < 2 || len(sources) > maxSources || epsilon != 1e-6 || !mlx.MetalIsAvailable() {
 		return nil
 	}
-	supported := func(x *Array) bool {
+	supported := func(x *mlx.Array) bool {
 		if x == nil {
 			return false
 		}
 		dtype := x.DType()
-		return dtype == DTypeBFloat16 || dtype == DTypeFloat32
+		return dtype == mlx.DTypeBFloat16 || dtype == mlx.DTypeFloat32
 	}
 	if !supported(query) || !supported(sources[0]) {
 		return nil
@@ -47,7 +49,7 @@ func blockResidualMix(sources []*Array, query, norm *Array, epsilon, normEpsilon
 	if len(shape) != 3 || shape[0] < 1 || shape[1] < 1 || shape[2] != width {
 		return nil
 	}
-	if !blockResidualMixRuns(shape[1], norm != nil, kernelArchitecture()) {
+	if !blockResidualMixRuns(shape[1], norm != nil, mlx.KernelArchitecture()) {
 		return nil
 	}
 	for _, source := range sources[1:] {
@@ -73,16 +75,16 @@ func blockResidualMix(sources []*Array, query, norm *Array, epsilon, normEpsilon
 	}
 	// The kernel has a fixed signature for mixed BF16/FP32 sources.
 	// Extra bindings alias a live source and are never read.
-	var inputs [maxSources + 2]*Array
+	var inputs [maxSources + 2]*mlx.Array
 	for i := range maxSources {
 		inputs[i] = sources[min(i, count-1)]
 	}
 	inputs[maxSources] = query
 	// Without a norm, the query fills the norm slot and is not read there.
-	hasNorm, dtype := 0, DTypeFloat32
+	hasNorm, dtype := 0, mlx.DTypeFloat32
 	inputs[maxSources+1] = query
 	if norm != nil {
-		hasNorm, dtype = 1, DTypeBFloat16
+		hasNorm, dtype = 1, mlx.DTypeBFloat16
 		inputs[maxSources+1] = norm
 	}
 	// Short forwards spread their queries over threadgroups to keep the GPU
@@ -92,18 +94,18 @@ func blockResidualMix(sources []*Array, query, norm *Array, epsilon, normEpsilon
 		perGroup = 1
 	}
 	// Each query's mixture is stored contiguously so selecting one is a view.
-	out, ok := blockResidualMixKernel.applyMetal(gpuLaunch{
-		inputs: inputs[:],
-		dtypes: []gpuDTypeArg{{"QueryT", query.DType()}, {"OutT", dtype}},
-		ints: []gpuIntArg{
-			{"Width", width},
-			{"Sources", count},
-			{"PerGroup", perGroup},
-			{"HasNorm", hasNorm},
-			{"NormEpsBits", int(math.Float32bits(normEpsilon))},
+	out, ok := blockResidualMixKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: inputs[:],
+		DTypes: []mlx.KernelDTypeArg{{Name: "QueryT", DType: query.DType()}, {Name: "OutT", DType: dtype}},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Width", Value: width},
+			{Name: "Sources", Value: count},
+			{Name: "PerGroup", Value: perGroup},
+			{Name: "HasNorm", Value: hasNorm},
+			{Name: "NormEpsBits", Value: int(math.Float32bits(normEpsilon))},
 		},
-		outputs: []gpuOutputSpec{{"mixed", []int32{int32(queries), int32(batch), int32(tokens), width}, dtype}},
-		grid:    [3]int{width / 4, queries / perGroup, batch * tokens}, threadGroup: [3]int{width / 4, 1, 1},
+		Outputs: []mlx.KernelOutput{{Name: "mixed", Shape: []int32{int32(queries), int32(batch), int32(tokens), width}, DType: dtype}},
+		Grid:    [3]int{width / 4, queries / perGroup, batch * tokens}, ThreadGroup: [3]int{width / 4, 1, 1},
 	})
 	if !ok {
 		return nil
@@ -118,7 +120,10 @@ func blockResidualMix(sources []*Array, query, norm *Array, epsilon, normEpsilon
 // for a forward of tokens rows on a device architecture, normalizing its
 // output when norm is set.
 func blockResidualMixRuns(tokens int, norm bool, architecture string) bool {
-	generation, size := appleGPU(architecture)
+	generation, size := mlx.AppleGPU(architecture)
+	if generation == 0 {
+		return false // Not an Apple GPU.
+	}
 	if generation < 15 && size == 'd' && tokens < 16 {
 		// M2 Ultra gained 3.8% on cold prefill, but fixed-work decode was 1.6% slower.
 		return false
@@ -134,18 +139,18 @@ func blockResidualMixRuns(tokens int, norm bool, architecture string) bool {
 // One threadgroup owns a token and PerGroup consecutive queries, normalizing
 // the sources once for all of them. The four adjacent values per lane and the
 // second SIMD sum preserve the native width-2304 reduction order. With
-// HasNorm, each mixture is RMS normalized in RMSNormRoundBF16's order.
-var blockResidualMixKernel = &gpuKernel{
-	name:    "block_residual_mix",
-	inputs:  []string{"x0", "x1", "x2", "x3", "x4", "query", "norm"},
-	outputs: []string{"mixed"},
-	metal: gpuSource{source: `
+// HasNorm, each mixture is RMS normalized in rmsNormRoundBF16's order.
+var blockResidualMixKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_block_residual_mix",
+	Inputs:  []string{"x0", "x1", "x2", "x3", "x4", "query", "norm"},
+	Outputs: []string{"mixed"},
+	Metal: mlx.KernelSource{Source: `
 uint row = threadgroup_position_in_grid.z, rows = threadgroups_per_grid.z;
 uint firstQuery = threadgroup_position_in_grid.y * PerGroup;
 uint first = thread_index_in_threadgroup * 4, offset = row * Width + first;
 uint lane = thread_index_in_simdgroup, group = simdgroup_index_in_threadgroup;
 constexpr uint Groups = Width / (4 * 32);
-// RMSNormRoundBF16 sums squares over eight consecutive values per lane, then
+// rmsNormRoundBF16 sums squares over eight consecutive values per lane, then
 // SIMD sums per 32 lanes, then those sums in order.
 constexpr uint NormLanes = Width / 8, NormGroups = (NormLanes + 31) / 32;
 threadgroup float squares[Sources][Groups], dots[PerGroup][Sources][Groups];
@@ -242,4 +247,4 @@ for (uint q = 0; q < PerGroup; ++q) {
     }
 }
 `},
-}
+})

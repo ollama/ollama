@@ -71,7 +71,7 @@ func TestMixNormMatchesSeparateNorm(t *testing.T) {
 				got := state.mixNorm(query, weight, cfg)
 				requireIdentical(t, name, got, modelRMS(state.mix(query, true), weight, cfg.NormEps))
 				sources := append(slices.Clone(state.blocks), state.partial)
-				if fused := mlx.BlockResidualMixNorm(sources, query, weight, residualEpsilon, cfg.NormEps); fused != nil {
+				if fused := blockResidualMixNorm(sources, query, weight, residualEpsilon, cfg.NormEps); fused != nil {
 					requireIdentical(t, name+" fused mixer", got, fused)
 				} else {
 					t.Logf("%s: the normalizing residual mixer declines on this device", name)

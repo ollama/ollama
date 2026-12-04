@@ -34,7 +34,7 @@ func projectTarget(projection *nn.Linear, x *mlx.Array) *mlx.Array {
 			tile = x.Slice(mlx.Slice(begin, end), mlx.Slice())
 		}
 		if projection.Bias == nil {
-			if result := mlx.ShortMatmul(tile, projection.Weight); result != nil {
+			if result := shortMatmul(tile, projection.Weight); result != nil {
 				results = append(results, result)
 				continue
 			}

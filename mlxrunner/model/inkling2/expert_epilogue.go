@@ -1,6 +1,10 @@
-package mlx
+package inkling2
 
-import "math"
+import (
+	"math"
+
+	"github.com/ollama/ollama/mlx"
+)
 
 // expertSwiGLUMetal is the softcapped SwiGLU of one rounded gate and up pair
 // (a cap of zero or less leaves its input uncapped), and the expert epilogue
@@ -21,7 +25,7 @@ inline float expert_swiglu(float gate, float up, float scale, float score, float
 }
 `
 
-// NVFP4SwiGLUQuantize finishes an NVFP4 gate/up projection and quantizes the
+// nvfp4SwiGLUQuantize finishes an NVFP4 gate/up projection and quantizes the
 // down projection's input. inner [routes, 2*width] holds FP32 or BF16 products
 // with gate and up interleaved. Each route's outer scale is
 // xmax[route/xmaxStride] * maxima[ids[route]] / (denominator * maxProduct).
@@ -31,42 +35,42 @@ inline float expert_swiglu(float gate, float up, float scale, float score, float
 // quantization of QuantizeNVFP4Activation4Over6. It returns the reconstructed
 // values [routes, width] in dtype and their FP32 row maxima [routes], or nils
 // when the Metal kernel cannot run.
-func NVFP4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *Array, xmaxStride int,
-	gateCap, upCap float32, maxProduct int, dtype DType,
-) (values, amax *Array) {
-	if !MetalIsAvailable() || inner == nil || inner.NumDims() != 2 || ids == nil || scores == nil {
+func nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *mlx.Array, xmaxStride int,
+	gateCap, upCap float32, maxProduct int, dtype mlx.DType,
+) (values, amax *mlx.Array) {
+	if !mlx.MetalIsAvailable() || inner == nil || inner.NumDims() != 2 || ids == nil || scores == nil {
 		return nil, nil
 	}
 	routes, width := inner.Dim(0), inner.Dim(1)/2
 	if routes < 1 || width < 16 || width%16 != 0 || width > 16*1024 || inner.Dim(1) != 2*width ||
 		ids.Size() != routes || scores.Size() != routes || xmaxStride < 1 || xmax.Size()*xmaxStride != routes ||
-		maxima.DType() != DTypeFloat32 || denominator.DType() != DTypeFloat32 || scores.DType() != DTypeFloat32 ||
-		(dtype != DTypeFloat32 && dtype != DTypeBFloat16) || uint64(inner.Size()) > math.MaxInt32 {
+		maxima.DType() != mlx.DTypeFloat32 || denominator.DType() != mlx.DTypeFloat32 || scores.DType() != mlx.DTypeFloat32 ||
+		(dtype != mlx.DTypeFloat32 && dtype != mlx.DTypeBFloat16) || uint64(inner.Size()) > math.MaxInt32 {
 		return nil, nil
 	}
-	arch := kernelArchitecture()
-	per := tuneNVFP4Quantize(routes, width, arch)
+	arch := mlx.KernelArchitecture()
+	per := mlx.TuneNVFP4Quantize(routes, width, arch)
 	workers := (width/per + 31) / 32 * 32
 	// Kernels index every input; a 0-d array would arrive as a scalar.
 	denominator = denominator.Reshape(1)
-	out, ok := nvfp4SwiGLUQuantize.applyMetal(gpuLaunch{
-		inputs: []*Array{inner, xmax, maxima, denominator, ids, scores},
-		dtypes: []gpuDTypeArg{{"OutT", dtype}},
-		ints: []gpuIntArg{
-			{"Width", width},
-			{"Per", per},
-			{"Workers", workers},
-			{"XmaxStride", xmaxStride},
-			{"MaxProduct", maxProduct},
-			{"GateCapBits", int(math.Float32bits(gateCap))},
-			{"UpCapBits", int(math.Float32bits(upCap))},
+	out, ok := nvfp4SwiGLUQuantizeKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{inner, xmax, maxima, denominator, ids, scores},
+		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Width", Value: width},
+			{Name: "Per", Value: per},
+			{Name: "Workers", Value: workers},
+			{Name: "XmaxStride", Value: xmaxStride},
+			{Name: "MaxProduct", Value: maxProduct},
+			{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
+			{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
 		},
-		outputs: []gpuOutputSpec{
-			{"nvfp4_swiglu_values", []int32{int32(routes), int32(width)}, dtype},
-			{"nvfp4_swiglu_amax", []int32{int32(routes)}, DTypeFloat32},
+		Outputs: []mlx.KernelOutput{
+			{Name: "nvfp4_swiglu_values", Shape: []int32{int32(routes), int32(width)}, DType: dtype},
+			{Name: "nvfp4_swiglu_amax", Shape: []int32{int32(routes)}, DType: mlx.DTypeFloat32},
 		},
-		grid:        [3]int{workers, routes, 1},
-		threadGroup: [3]int{workers, 1, 1},
+		Grid:        [3]int{workers, routes, 1},
+		ThreadGroup: [3]int{workers, 1, 1},
 	})
 	if !ok {
 		return nil, nil
@@ -74,11 +78,11 @@ func NVFP4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *Array, x
 	return out[0], out[1]
 }
 
-var nvfp4SwiGLUQuantize = &gpuKernel{
-	name:    "nvfp4_swiglu_quantize",
-	inputs:  []string{"inner", "xmax", "maxima", "denominator", "ids", "scores"},
-	outputs: []string{"values", "amax"},
-	metal: gpuSource{header: nvfp4RoundingMetal + nvfp4SpreadMetal + expertSwiGLUMetal, source: `
+var nvfp4SwiGLUQuantizeKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_nvfp4_swiglu_quantize",
+	Inputs:  []string{"inner", "xmax", "maxima", "denominator", "ids", "scores"},
+	Outputs: []string{"values", "amax"},
+	Metal: mlx.KernelSource{Header: mlx.NVFP4RoundingMetal + mlx.NVFP4SpreadMetal + expertSwiGLUMetal, Source: `
 #pragma clang fp contract(off) reassociate(off)
 uint route = threadgroup_position_in_grid.y;
 uint worker = thread_index_in_threadgroup;
@@ -117,35 +121,35 @@ if (active) {
     for (uint i = 0; i < Per; ++i) values[start + i] = OutT(quantized[i]);
 }
 `},
-}
+})
 
-// MXFP8SwiGLUQuantize finishes an MXFP8 gate/up projection. inner
+// mxfp8SwiGLUQuantize finishes an MXFP8 gate/up projection. inner
 // [routes, 2*width] holds the products with gate and up interleaved. Gate and
 // up round to BF16, pass through the softcapped SwiGLU (a cap of zero or less
 // leaves its input uncapped) and the route's score, round to BF16 again and
 // are quantized to MXFP8 for the down projection.
 // It returns the reconstructed values [routes, width] in dtype, or nil when
 // the Metal kernel cannot run.
-func MXFP8SwiGLUQuantize(inner, scores *Array, gateCap, upCap float32, dtype DType) *Array {
-	if !MetalIsAvailable() || inner == nil || inner.NumDims() != 2 || scores == nil || scores.DType() != DTypeFloat32 {
+func mxfp8SwiGLUQuantize(inner, scores *mlx.Array, gateCap, upCap float32, dtype mlx.DType) *mlx.Array {
+	if !mlx.MetalIsAvailable() || inner == nil || inner.NumDims() != 2 || scores == nil || scores.DType() != mlx.DTypeFloat32 {
 		return nil
 	}
 	routes, width := inner.Dim(0), inner.Dim(1)/2
 	if routes < 1 || width%32 != 0 || inner.Dim(1) != 2*width || scores.Size() != routes ||
-		uint64(inner.Size()) > math.MaxInt32 || (dtype != DTypeFloat32 && dtype != DTypeBFloat16) {
+		uint64(inner.Size()) > math.MaxInt32 || (dtype != mlx.DTypeFloat32 && dtype != mlx.DTypeBFloat16) {
 		return nil
 	}
-	out, ok := mxfp8SwiGLUQuantize.applyMetal(gpuLaunch{
-		inputs: []*Array{inner, scores},
-		dtypes: []gpuDTypeArg{{"OutT", dtype}},
-		ints: []gpuIntArg{
-			{"Width", width},
-			{"GateCapBits", int(math.Float32bits(gateCap))},
-			{"UpCapBits", int(math.Float32bits(upCap))},
+	out, ok := mxfp8SwiGLUQuantizeKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{inner, scores},
+		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Width", Value: width},
+			{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
+			{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
 		},
-		outputs:     []gpuOutputSpec{{"mxfp8_swiglu_values", []int32{int32(routes), int32(width)}, dtype}},
-		grid:        [3]int{width, routes, 1},
-		threadGroup: [3]int{min(width, 256), 1, 1},
+		Outputs:     []mlx.KernelOutput{{Name: "mxfp8_swiglu_values", Shape: []int32{int32(routes), int32(width)}, DType: dtype}},
+		Grid:        [3]int{width, routes, 1},
+		ThreadGroup: [3]int{min(width, 256), 1, 1},
 	})
 	if !ok {
 		return nil
@@ -153,11 +157,11 @@ func MXFP8SwiGLUQuantize(inner, scores *Array, gateCap, upCap float32, dtype DTy
 	return out[0]
 }
 
-var mxfp8SwiGLUQuantize = &gpuKernel{
-	name:    "mxfp8_swiglu_quantize",
-	inputs:  []string{"inner", "scores"},
-	outputs: []string{"values"},
-	metal: gpuSource{header: mxfp8Metal + expertSwiGLUMetal, source: `
+var mxfp8SwiGLUQuantizeKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_mxfp8_swiglu_quantize",
+	Inputs:  []string{"inner", "scores"},
+	Outputs: []string{"values"},
+	Metal: mlx.KernelSource{Header: mlx.MXFP8Metal + expertSwiGLUMetal, Source: `
 #pragma clang fp contract(off) reassociate(off)
 uint c = thread_position_in_grid.x, route = thread_position_in_grid.y;
 float gateCap = as_type<float>(GateCapBits), upCap = as_type<float>(UpCapBits);
@@ -168,23 +172,23 @@ float v = float(bfloat(softcapped_swiglu(g, u, gateCap, upCap) * scores[route]))
 float block_max = simd_max(abs(v));
 values[size_t(route) * Width + c] = OutT(mxfp8_value(v, block_max));
 `},
-}
+})
 
-// ExpertSum sums each token's topK routed expert outputs. inner is
+// expertSum sums each token's topK routed expert outputs. inner is
 // [routes, width]; route k of token t is row t*topK+k of inner, or row
 // order[t*topK+k] when order is given. With NVFP4 maxima, each route is first
 // scaled by amax[route] * maxima[ids[route]] / (denominator * maxProduct).
 // Each route rounds to BF16, the sum is FP32 and the result is BF16.
 // It returns nil when the Metal kernel cannot run.
-func ExpertSum(inner, amax, maxima, denominator, ids, order *Array, topK, maxProduct int) *Array {
-	if !MetalIsAvailable() || inner == nil || inner.NumDims() != 2 || topK < 1 || inner.Dim(0)%topK != 0 ||
+func expertSum(inner, amax, maxima, denominator, ids, order *mlx.Array, topK, maxProduct int) *mlx.Array {
+	if !mlx.MetalIsAvailable() || inner == nil || inner.NumDims() != 2 || topK < 1 || inner.Dim(0)%topK != 0 ||
 		uint64(inner.Size()) > math.MaxInt32 {
 		return nil
 	}
 	routes, width := inner.Dim(0), inner.Dim(1)
 	scaled := 0
 	if maxima != nil {
-		if amax.Size() != routes || ids.Size() != routes || maxima.DType() != DTypeFloat32 || denominator.DType() != DTypeFloat32 {
+		if amax.Size() != routes || ids.Size() != routes || maxima.DType() != mlx.DTypeFloat32 || denominator.DType() != mlx.DTypeFloat32 {
 			return nil
 		}
 		scaled = 1
@@ -198,18 +202,18 @@ func ExpertSum(inner, amax, maxima, denominator, ids, order *Array, topK, maxPro
 	} else if order.Size() != routes {
 		return nil
 	}
-	out, ok := expertSum.applyMetal(gpuLaunch{
-		inputs: []*Array{inner, amax, maxima, denominator, ids, order},
-		ints: []gpuIntArg{
-			{"Width", width},
-			{"TopK", topK},
-			{"Reorder", reorder},
-			{"Scaled", scaled},
-			{"MaxProduct", maxProduct},
+	out, ok := expertSumKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{inner, amax, maxima, denominator, ids, order},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Width", Value: width},
+			{Name: "TopK", Value: topK},
+			{Name: "Reorder", Value: reorder},
+			{Name: "Scaled", Value: scaled},
+			{Name: "MaxProduct", Value: maxProduct},
 		},
-		outputs:     []gpuOutputSpec{{"expert_sum", []int32{int32(routes / topK), int32(width)}, DTypeBFloat16}},
-		grid:        [3]int{width, routes / topK, 1},
-		threadGroup: [3]int{min(width, 256), 1, 1},
+		Outputs:     []mlx.KernelOutput{{Name: "expert_sum", Shape: []int32{int32(routes / topK), int32(width)}, DType: mlx.DTypeBFloat16}},
+		Grid:        [3]int{width, routes / topK, 1},
+		ThreadGroup: [3]int{min(width, 256), 1, 1},
 	})
 	if !ok {
 		return nil
@@ -217,11 +221,11 @@ func ExpertSum(inner, amax, maxima, denominator, ids, order *Array, topK, maxPro
 	return out[0]
 }
 
-var expertSum = &gpuKernel{
-	name:    "expert_sum",
-	inputs:  []string{"inner", "amax", "maxima", "denominator", "ids", "order"},
-	outputs: []string{"out"},
-	metal: gpuSource{source: `
+var expertSumKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_expert_sum",
+	Inputs:  []string{"inner", "amax", "maxima", "denominator", "ids", "order"},
+	Outputs: []string{"out"},
+	Metal: mlx.KernelSource{Source: `
 #pragma clang fp contract(off) reassociate(off)
 uint c = thread_position_in_grid.x, token = thread_position_in_grid.y;
 if (c >= Width) return;
@@ -238,4 +242,4 @@ for (uint k = 0; k < TopK; ++k) {
 }
 out[size_t(token) * Width + c] = bfloat(sum);
 `},
-}
+})
