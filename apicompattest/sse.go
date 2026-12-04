@@ -1,4 +1,4 @@
-package compattest
+package apicompattest
 
 import (
 	"bufio"
@@ -6,25 +6,21 @@ import (
 	"strings"
 )
 
-// event is one server-sent event.
 type event struct {
-	// Name is the event field, empty for data-only events.
 	Name string
 	Data string
 }
 
-// parseSSE splits a server-sent event stream into events. It reports whether
-// the stream ended cleanly: a final event without its terminating blank line
-// means the stream was cut off.
+// parseSSE reports complete=false when the stream stops partway through an event.
 func parseSSE(body []byte) (events []event, complete bool) {
 	var name string
 	var data []string
 	pending := false
 
-	sc := bufio.NewScanner(bytes.NewReader(body))
-	sc.Buffer(make([]byte, 0, 64*1024), len(body)+1)
-	for sc.Scan() {
-		line := strings.TrimSuffix(sc.Text(), "\r")
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	scanner.Buffer(make([]byte, 0, 64*1024), len(body)+1)
+	for scanner.Scan() {
+		line := strings.TrimSuffix(scanner.Text(), "\r")
 		switch {
 		case line == "":
 			if pending {
@@ -32,7 +28,6 @@ func parseSSE(body []byte) (events []event, complete bool) {
 			}
 			name, data, pending = "", nil, false
 		case strings.HasPrefix(line, ":"):
-			// comment
 		case strings.HasPrefix(line, "event:"):
 			name = strings.TrimPrefix(strings.TrimPrefix(line, "event:"), " ")
 			pending = true

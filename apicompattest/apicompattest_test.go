@@ -1,4 +1,4 @@
-package compattest
+package apicompattest
 
 import (
 	"encoding/json"
@@ -7,20 +7,19 @@ import (
 	"testing"
 )
 
-// sse encodes named events as a server-sent event stream.
 func sse(events ...any) []byte {
-	var b strings.Builder
+	var out strings.Builder
 	for i := 0; i < len(events); i += 2 {
-		d, err := json.Marshal(events[i+1])
+		data, err := json.Marshal(events[i+1])
 		if err != nil {
 			panic(err)
 		}
 		if name := events[i].(string); name != "" {
-			fmt.Fprintf(&b, "event: %s\n", name)
+			fmt.Fprintf(&out, "event: %s\n", name)
 		}
-		fmt.Fprintf(&b, "data: %s\n\n", d)
+		fmt.Fprintf(&out, "data: %s\n\n", data)
 	}
-	return []byte(b.String())
+	return []byte(out.String())
 }
 
 func stream(body []byte) Response {
@@ -34,8 +33,7 @@ func anthropicEvent(name string, fields m) (string, m) {
 	return name, fields
 }
 
-// anthropicStream builds an Anthropic stream for the scenario text_thinking,
-// with the given index for the thinking block.
+// anthropicStream is text_thinking, with the given index for the thinking block.
 func anthropicStream(thinkingIndex int, closeText bool) []byte {
 	var events []any
 	add := func(name string, fields m) {
@@ -212,7 +210,6 @@ func TestParseSSETruncated(t *testing.T) {
 }
 
 func TestScenarios(t *testing.T) {
-	// One segment of each kind, with each ending.
 	if got := len(Generate(1)); got != 9 {
 		t.Errorf("Generate(1) returned %d scenarios, want 9", got)
 	}
@@ -223,7 +220,7 @@ func TestScenarios(t *testing.T) {
 			t.Errorf("duplicate scenario name %q", s.Name)
 		}
 		names[s.Name] = true
-		if s.Ending == Error && len(s.Chunks()) == 0 {
+		if s.Ending == Error && len(s.Stream()) == 0 {
 			t.Errorf("%s: fails before the first chunk", s.Name)
 		}
 	}
@@ -243,15 +240,15 @@ func TestScenarios(t *testing.T) {
 }
 
 func TestMergedChunking(t *testing.T) {
-	type c struct {
+	type chunk struct {
 		thinking, text string
 		calls          int
 	}
-	chunks := func(s Scenario) []c {
-		var got []c
-		for _, r := range s.Chunks() {
-			if !r.Done {
-				got = append(got, c{r.Message.Thinking, r.Message.Content, len(r.Message.ToolCalls)})
+	chunks := func(s Scenario) []chunk {
+		var got []chunk
+		for _, response := range s.Stream() {
+			if !response.Done {
+				got = append(got, chunk{response.Message.Thinking, response.Message.Content, len(response.Message.ToolCalls)})
 			}
 		}
 		return got
@@ -259,22 +256,22 @@ func TestMergedChunking(t *testing.T) {
 
 	tests := []struct {
 		s    Scenario
-		want []c
+		want []chunk
 	}{
 		{
 			// The end of the thinking shares a chunk with the start of the text.
 			merged(New("thinking_text", Stop, Thinking, Text)),
-			[]c{{"thought 1, ", "", 0}, {"part 2. ", "text 1, ", 0}, {"", "part 2. ", 0}},
+			[]chunk{{"thought 1, ", "", 0}, {"part 2. ", "text 1, ", 0}, {"", "part 2. ", 0}},
 		},
 		{
 			// Text before tool calls, and back-to-back calls, share a chunk.
 			merged(New("text_tool_tool", Stop, Text, ToolCall, ToolCall)),
-			[]c{{"", "text 1, ", 0}, {"", "part 2. ", 2}},
+			[]chunk{{"", "text 1, ", 0}, {"", "part 2. ", 2}},
 		},
 		{
 			// Thinking after text cannot share a chunk without changing the order.
 			merged(New("text_thinking", Stop, Text, Thinking)),
-			[]c{{"", "text 1, ", 0}, {"", "part 2. ", 0}, {"thought 1, ", "", 0}, {"part 2. ", "", 0}},
+			[]chunk{{"", "text 1, ", 0}, {"", "part 2. ", 0}, {"thought 1, ", "", 0}, {"part 2. ", "", 0}},
 		},
 	}
 	for _, tt := range tests {
@@ -282,7 +279,6 @@ func TestMergedChunking(t *testing.T) {
 			if got := chunks(tt.s); fmt.Sprint(got) != fmt.Sprint(tt.want) {
 				t.Errorf("chunks %+v, want %+v", got, tt.want)
 			}
-			// Merging changes the chunks, not the output.
 			separate := tt.s
 			separate.Chunking = Separate
 			if fmt.Sprint(tt.s.Final().Message) != fmt.Sprint(separate.Final().Message) {
@@ -291,7 +287,7 @@ func TestMergedChunking(t *testing.T) {
 		})
 	}
 
-	if s := New("text_thinking", Stop, Text, Thinking); s.merges() {
+	if s := New("text_thinking", Stop, Text, Thinking); s.canMerge() {
 		t.Error("text followed by thinking reported as mergeable")
 	}
 }
