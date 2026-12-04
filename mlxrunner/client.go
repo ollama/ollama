@@ -377,7 +377,15 @@ func (c *Client) Embedding(ctx context.Context, input string, media [][]byte) ([
 	for _, blob := range media {
 		wire.Media = append(wire.Media, base64.StdEncoding.EncodeToString(blob))
 	}
+	return c.embedding(ctx, wire)
+}
 
+// EmbeddingText applies the request limit in the runner's token space.
+func (c *Client) EmbeddingText(ctx context.Context, input string, maxTokens int, truncate bool) ([]float32, int, error) {
+	return c.embedding(ctx, embedWireRequest{Content: input, MaxTokens: maxTokens, Truncate: truncate})
+}
+
+func (c *Client) embedding(ctx context.Context, wire embedWireRequest) ([]float32, int, error) {
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(wire); err != nil {
 		return nil, 0, err

@@ -15,8 +15,10 @@ import (
 )
 
 type embeddingRequest struct {
-	Content string
-	Media   [][]byte
+	Content   string
+	Media     [][]byte
+	MaxTokens int
+	Truncate  bool
 }
 
 // embedWireRequest / embedWireResponse are the HTTP wire shapes, matching the
@@ -26,6 +28,8 @@ type embedWireRequest struct {
 	Content    string   `json:"content"`
 	Dimensions int      `json:"dimensions,omitempty"`
 	Media      []string `json:"media,omitempty"`
+	MaxTokens  int      `json:"max_tokens,omitempty"`
+	Truncate   bool     `json:"truncate,omitempty"`
 }
 
 type embedWireResponse struct {
@@ -82,7 +86,7 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	request := embeddingRequest{Content: wire.Content}
+	request := embeddingRequest{Content: wire.Content, MaxTokens: wire.MaxTokens, Truncate: wire.Truncate}
 
 	if len(wire.Media) > 0 {
 		request.Media = make([][]byte, len(wire.Media))
@@ -191,7 +195,27 @@ func (r *Runner) runEmbed(ctx context.Context, request embeddingRequest) (embedW
 		if len(tokens) == 0 {
 			return fail(http.StatusBadRequest, errors.New("empty token sequence"))
 		}
-		if eos := r.Tokenizer.EOS(); eos >= 0 {
+		eos := r.Tokenizer.EOS()
+		eosTokens := 0
+		if eos >= 0 {
+			eosTokens = 1
+		}
+		if limit := request.MaxTokens; limit > 0 && len(tokens)+eosTokens > limit {
+			if !request.Truncate {
+				return fail(http.StatusBadRequest, errors.New("the input length exceeds the context length"))
+			}
+			minTokens := 1 + eosTokens
+			if r.Tokenizer.BOS() >= 0 {
+				minTokens++
+			}
+			if limit < minTokens {
+				return fail(http.StatusBadRequest, errors.New("input after truncation exceeds maximum context length"))
+			}
+			// Crop before appending the EOS, preserving the literal token
+			// prefix even when it ends partway through a UTF-8 sequence.
+			tokens = tokens[:limit-eosTokens]
+		}
+		if eos >= 0 {
 			tokens = append(tokens, eos)
 		}
 	} else {
