@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,7 +39,7 @@ if [ "$1" = "service" ]; then
   exit 0
 fi
 if [ "$1 $2" = "debug config" ]; then
-  echo '[]'
+  printf '%s\n' "${OLLAMA_OPENCODE_TEST_CONFIG:-[]}"
   exit 0
 fi
 if [ "$1" = "plugin" ]; then
@@ -45,10 +47,32 @@ if [ "$1" = "plugin" ]; then
   printf '%s\n' 'ollama.integration  0.1.1  test-installed-plugin'
   exit 0
 fi
+if [ "$1" = "models" ]; then
+  if [ -f "$OLLAMA_OPENCODE_TEST_OUTPUT.pulled" ]; then
+    printf '%s\n' 'ollama/example-model:cloud'
+  fi
+  exit 0
+fi
 [ -z "$OPENCODE_CONFIG_CONTENT" ] || exit 3
+if [ -n "$OLLAMA_OPENCODE_READY" ]; then
+  case "$OLLAMA_OPENCODE_TEST_PLUGIN" in
+    server-failed)
+      printf server-failed > "$OLLAMA_OPENCODE_READY"
+      exec /bin/sleep 30
+      exit 0
+      ;;
+    tui-failed) exit 2 ;;
+  esac
+  if [ -z "$OLLAMA_OPENCODE_STARTUP$OLLAMA_OPENCODE_SELECT_DEFAULT" ]; then
+    printf ready > "$OLLAMA_OPENCODE_READY"
+    exec /bin/sleep 30
+    exit 0
+  fi
+fi
 printf '%s' "$OLLAMA_OPENCODE_STARTUP" > "$OLLAMA_OPENCODE_TEST_OUTPUT"
 printf '%s' "$OLLAMA_OPENCODE_SELECT_DEFAULT" > "$OLLAMA_OPENCODE_TEST_OUTPUT.default"
 printf '%s\n' "$@" > "$OLLAMA_OPENCODE_TEST_OUTPUT.args"
+if [ -n "$OLLAMA_OPENCODE_READY" ]; then printf ready > "$OLLAMA_OPENCODE_READY"; fi
 `
 	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(executable), 0o755); err != nil {
 		t.Fatal(err)
@@ -60,6 +84,9 @@ printf '%s\n' "$@" > "$OLLAMA_OPENCODE_TEST_OUTPUT.args"
 		args                                      []string
 		heartbeatErr                              error
 		setupOnly, headless                       bool
+		unpulled, mismatchedHost                  bool
+		skipSetup                                 bool
+		pluginState                               string
 	}{
 		{name: "plain", selectDefault: "1"},
 		{name: "selected model", args: []string{"--model", "example-model"}, payload: `{"model":"example-model:latest"}`},
@@ -67,19 +94,53 @@ printf '%s\n' "$@" > "$OLLAMA_OPENCODE_TEST_OUTPUT.args"
 		{name: "auto approve", args: []string{"--yes", "--model", "example-model"}, payload: `{"model":"example-model:latest","autoApprove":true}`},
 		{name: "resume", args: []string{"--", "--continue"}, wantArgs: "--continue"},
 		{name: "headless with model", args: []string{"--yes", "--model", "example-model", "--", "run", "hello"}, wantArgs: "run\n--model\nollama/example-model:latest\nhello", headless: true},
+		{name: "headless with unpulled cloud model", args: []string{"--model", "example-model:cloud", "--", "run", "hello"}, wantArgs: "run\n--model\nollama/example-model:cloud\nhello", headless: true, unpulled: true},
+		{name: "cloud run help skips setup", args: []string{"--model", "example-model:cloud", "--", "run", "--help"}, wantArgs: "run\n--help", headless: true, mismatchedHost: true, skipSetup: true},
+		{name: "worktree cannot bypass Ollama host check", args: []string{"--", "run", "--worktree=smoke", "hello"}, mismatchedHost: true, skipSetup: true, wantErr: "cannot verify OLLAMA_HOST for OpenCode run --worktree"},
+		{name: "worktree after global flags", args: []string{"--", "--standalone", "run", "--worktree", "hello"}, mismatchedHost: true, skipSetup: true, wantErr: "cannot verify OLLAMA_HOST for OpenCode run --worktree"},
+		{name: "cloud run with short worktree flag", args: []string{"--model", "example-model:cloud", "--", "run", "-w", "hello"}, skipSetup: true, wantErr: "cannot verify OLLAMA_HOST for OpenCode run --worktree"},
+		{name: "mismatched Ollama host", mismatchedHost: true, wantErr: "providers.ollama.settings.baseURL"},
 		{name: "configure only", args: []string{"--config"}, setupOnly: true},
+		{name: "configure only with a failed plugin", args: []string{"--config"}, setupOnly: true, pluginState: "server-failed", wantErr: "Ollama plugin did not load"},
+		{name: "plain launch with a failed plugin", pluginState: "server-failed", wantErr: "Ollama plugin did not load"},
+		{name: "configure only with a failed TUI", args: []string{"--config"}, setupOnly: true, pluginState: "tui-failed", wantErr: "Ollama TUI plugin did not load"},
+		{name: "plain launch with a failed TUI", pluginState: "tui-failed", wantErr: "Ollama TUI plugin did not load"},
 		{name: "configure with model", args: []string{"--config", "--model", "example-model"}, wantErr: "--config installs"},
-		{name: "older V2 version", version: "2.4.0", wantErr: "requires OpenCode 2.4.1"},
+		{name: "older V2 version", version: "2.4.0", wantErr: "requires OpenCode 2.4.1 or newer in the 2.x series (found 2.4.0). Run `opencode upgrade` and try again"},
 		{name: "offline", heartbeatErr: offline},
 		{name: "selected model offline", args: []string{"--model", "example-model"}, heartbeatErr: offline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withInteractiveSession(t, !tc.headless)
 			dir := t.TempDir()
+			t.Setenv("OLLAMA_OPENCODE_TEST_PLUGIN", tc.pluginState)
 			output := filepath.Join(dir, "startup")
 			calls := filepath.Join(dir, "calls")
 			t.Setenv("OLLAMA_OPENCODE_TEST_OUTPUT", output)
 			t.Setenv("OLLAMA_OPENCODE_TEST_CALLS", calls)
+			if tc.mismatchedHost {
+				t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11435")
+			}
+			if tc.unpulled {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/api/tags":
+						w.Write([]byte(`{"models":[]}`))
+					case "/api/pull":
+						if err := os.WriteFile(output+".pulled", nil, 0o600); err != nil {
+							t.Error(err)
+							http.Error(w, err.Error(), http.StatusInternalServerError)
+							return
+						}
+						w.Write([]byte("{\"status\":\"success\"}\n"))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(server.Close)
+				t.Setenv("OLLAMA_HOST", server.URL)
+				t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", `[{"info":{"providers":{"ollama":{"settings":{"baseURL":"`+server.URL+`/v1"}}}}}]`)
+			}
 			version := tc.version
 			if version == "" {
 				version = "2.4.1"
@@ -111,6 +172,16 @@ printf '%s\n' "$@" > "$OLLAMA_OPENCODE_TEST_OUTPUT.args"
 			} else if err != nil {
 				t.Fatal(err)
 			}
+			if tc.skipSetup {
+				data, err := os.ReadFile(calls)
+				want := "--version\n"
+				if tc.wantErr == "" {
+					want += "run --help\n"
+				}
+				if err != nil || string(data) != want {
+					t.Fatalf("OpenCode calls = %q, %v, want %q", data, err, want)
+				}
+			}
 			payload, err := os.ReadFile(output)
 			if tc.setupOnly || tc.wantErr != "" {
 				if !os.IsNotExist(err) {
@@ -132,6 +203,35 @@ printf '%s\n' "$@" > "$OLLAMA_OPENCODE_TEST_OUTPUT.args"
 			if args, err := os.ReadFile(output + ".args"); err != nil || strings.TrimSpace(string(args)) != tc.wantArgs {
 				t.Fatalf("OpenCode arguments = %q, %v, want %q", args, err, tc.wantArgs)
 			}
+			if tc.unpulled {
+				if _, err := os.Stat(output + ".pulled"); err != nil {
+					t.Fatalf("missing cloud pull: %v", err)
+				}
+				if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), "models\nrun --model ollama/example-model:cloud hello\n") {
+					t.Fatalf("launcher did not check model readiness before run: %q, %v", data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenCodeRunFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		args           []string
+		help, worktree bool
+	}{
+		{name: "grouped worktree alias", args: []string{"run", "-cw"}, worktree: true},
+		{name: "short alias with a name", args: []string{"run", "-w=shadow"}, worktree: true},
+		{name: "help with worktree", args: []string{"run", "-wh"}, help: true, worktree: true},
+		{name: "literal prompt flags", args: []string{"run", "--", "--help", "--worktree"}},
+		{name: "other command", args: []string{"debug", "--help", "--worktree"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			help, worktree := openCodeRunFlags(tc.args)
+			if help != tc.help || worktree != tc.worktree {
+				t.Fatalf("help, worktree = %v, %v, want %v, %v", help, worktree, tc.help, tc.worktree)
+			}
 		})
 	}
 }
@@ -140,6 +240,7 @@ func TestEnsureOpenCodePlugin(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell fake executable")
 	}
+	t.Setenv("OLLAMA_HOST", "")
 	bin := filepath.Join(t.TempDir(), "opencode")
 	executable := `#!/bin/sh
 case "$1 $2" in
@@ -153,6 +254,7 @@ case "$1 $2" in
     fi
     ;;
   'plugin remove') printf '%s\n' "$3" >> "$OLLAMA_OPENCODE_TEST_REMOVED" ;;
+  'plugin update') printf '%s' "$3" > "$OLLAMA_OPENCODE_TEST_UPDATED" ;;
   'plugin add')
     printf '%s' "$3" > "$OLLAMA_OPENCODE_TEST_OUTPUT"
     exit "$OLLAMA_OPENCODE_TEST_ADD_STATUS"
@@ -172,11 +274,12 @@ esac
 	both := document(`"` + prototype + `","` + openCodePluginSource + `","some-other-plugin"`)
 	for _, tc := range []struct {
 		name, listing, addStatus, configured, remaining, wantRemove string
-		wantAdd, wantErr                                            bool
+		wantAdd, wantErr, wantUpdate                                bool
 	}{
 		{name: "installs missing package", listing: "ollama.integration.extra  1  another-package", addStatus: "0", wantAdd: true},
 		{name: "reuses installed package", listing: "ollama.integration  0.1.0  " + openCodePluginSource},
-		{name: "reuses resolved package on startup", listing: "-  4012112  " + openCodePluginSource},
+		{name: "reuses resolved package on startup", listing: "-  1234567  " + openCodePluginSource},
+		{name: "updates the cached pre-readiness package", listing: "ollama.integration  07c3ea0  " + openCodePluginSource, wantUpdate: true},
 		{name: "reuses local package", listing: "ollama.integration  local  /config/plugins/ollama.integration"},
 		{name: "surfaces install failure", listing: "No plugins found", addStatus: "1", wantAdd: true, wantErr: true},
 		{
@@ -199,10 +302,12 @@ esac
 		t.Run(tc.name, func(t *testing.T) {
 			output := filepath.Join(t.TempDir(), "install-argument")
 			removed := filepath.Join(t.TempDir(), "removed-source")
+			updated := filepath.Join(t.TempDir(), "updated-source")
 			t.Setenv("OLLAMA_OPENCODE_TEST_LIST", tc.listing)
 			t.Setenv("OLLAMA_OPENCODE_TEST_OUTPUT", output)
 			t.Setenv("OLLAMA_OPENCODE_TEST_ADD_STATUS", tc.addStatus)
 			t.Setenv("OLLAMA_OPENCODE_TEST_REMOVED", removed)
+			t.Setenv("OLLAMA_OPENCODE_TEST_UPDATED", updated)
 			t.Setenv("OLLAMA_OPENCODE_TEST_REMAINING", tc.remaining)
 			configured := tc.configured
 			if configured == "" {
@@ -210,7 +315,7 @@ esac
 			}
 			t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", configured)
 
-			if err := ensureOpenCodePlugin(context.Background(), bin, 0); (err != nil) != tc.wantErr {
+			if err := ensureOpenCodePlugin(context.Background(), bin, 0, false, nil); (err != nil) != tc.wantErr {
 				t.Fatalf("ensure plugin returned %v", err)
 			}
 			argument, err := os.ReadFile(output)
@@ -229,6 +334,14 @@ esac
 			} else if !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("removed a plugin unexpectedly: %q, %v", target, err)
 			}
+			target, err = os.ReadFile(updated)
+			if tc.wantUpdate {
+				if err != nil || string(target) != openCodePluginSource {
+					t.Fatalf("updated plugin = %q, %v, want %s", target, err, openCodePluginSource)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("plugin update was called for a current plugin: %v", err)
+			}
 		})
 	}
 }
@@ -237,6 +350,7 @@ func TestEnsureOpenCodePluginPortConflict(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell fake executable")
 	}
+	t.Setenv("OLLAMA_HOST", "")
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -314,7 +428,7 @@ esac
 			if tc.probeDefault {
 				defaultPort = occupiedPort
 			}
-			err := ensureOpenCodePlugin(context.Background(), bin, defaultPort)
+			err := ensureOpenCodePlugin(context.Background(), bin, defaultPort, false, nil)
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("ensure plugin returned %v, want %q", err, tc.wantError)
