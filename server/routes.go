@@ -44,6 +44,7 @@ import (
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/middleware"
+	"github.com/ollama/ollama/mlxrunner"
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/template"
@@ -2527,6 +2528,9 @@ func Serve(ln net.Listener) error {
 	}
 
 	if !envconfig.NoPrune() {
+		if err := mlxrunner.PruneCache(); err != nil {
+			slog.Warn("KV cache cleanup deferred", "error", err)
+		}
 		if _, err := manifest.Manifests(false); err != nil {
 			slog.Warn("corrupt manifests detected, skipping prune operation.  Re-pull or delete to clear", "error", err)
 		} else {

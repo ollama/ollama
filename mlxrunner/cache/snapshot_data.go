@@ -88,7 +88,8 @@ func attentionData(data SnapshotData) bool {
 		return false
 	}
 	k, v := data.Arrays[0], data.Arrays[1]
-	return k.NumDims() == 4 && v.NumDims() == 4 && k.Dim(0) == 1 && v.Dim(0) == 1 && k.Dim(1) == v.Dim(1) && k.Dim(2) == v.Dim(2) && k.DType() == v.DType()
+	// KV storage also backs index caches with floating keys and integer positions.
+	return k.NumDims() == 4 && v.NumDims() == 4 && k.Dim(0) == 1 && v.Dim(0) == 1 && k.Dim(1) == v.Dim(1) && k.Dim(2) == v.Dim(2)
 }
 
 func (c *RecurrentCache) SnapshotData(snapshot Snapshot) SnapshotData {

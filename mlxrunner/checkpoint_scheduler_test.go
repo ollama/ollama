@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
@@ -29,8 +30,10 @@ func TestCheckpointWakeDeadlines(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := testRunnerCheckpoints(t.TempDir())
 			c := newPrefixCache(nil)
+			c.ensureRoot()
+			tip := c.root.appendChild([]trieKey{1}, 1)
 			due := time.Now().Add(10 * time.Millisecond)
-			q := &pendingCheckpoint{cache: c, store: &checkpointCache{}, nodes: []*trieNode{{}}, writeAfter: due}
+			q := &pendingCheckpoint{cache: c, tip: tip, store: &checkpointCache{}, nodes: []*trieNode{tip}, writeAfter: due}
 			p.pending = append(p.pending, q)
 			switch name {
 			case "failed":
@@ -72,11 +75,11 @@ func TestCheckpointWakeDeadlines(t *testing.T) {
 
 func TestCheckpointCompletionBeforeWait(t *testing.T) {
 	d := &checkpointCache{job: &checkpointWrite{}, ready: make(chan struct{}, 1)}
-	d.io(func() error { return nil })
+	d.io(func() checkpointIOResult { return checkpointIOResult{} })
 	// Let the operation finish before registering interest in its notification.
 	// A drain must not require a polling timeout to notice this completion.
-	if err := <-d.job.done; err != nil {
-		t.Fatal(err)
+	if result := <-d.job.done; result.err != nil {
+		t.Fatal(result.err)
 	}
 	select {
 	case <-d.ready:
@@ -136,6 +139,73 @@ func TestCheckpointIdleSchedulerWrites(t *testing.T) {
 			t.Fatal("idle scheduler did not publish the completed request")
 		case <-tick.C:
 		}
+	}
+}
+
+func TestCheckpointAbortDrainsIO(t *testing.T) {
+	for _, phase := range []string{"open", "write", "publish"} {
+		t.Run(phase, func(t *testing.T) {
+			root := t.TempDir()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				mlx.Scoped(func() {
+					c := newPrefixCache(checkpointTestCaches())
+					defer c.close()
+					s := c.beginScore([]int32{1, 2, 3}, nil)
+					checkpointTestFeed(c.caches, s.remaining)
+					s.close()
+					p := testRunnerCheckpoints(root)
+					defer p.close()
+					d := p.open(c)
+					if err := d.start(c, c.activePath[len(c.activePath)-1], nil); err != nil {
+						t.Fatal(err)
+					}
+					for {
+						select {
+						case <-d.ready:
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+						// The file operation has finished, but its result still belongs
+						// to the completion channel when abort takes ownership of it.
+						j := d.job
+						if phase == "open" || phase == "write" && j.writer != nil || phase == "publish" && j.layer == len(j.counts) {
+							break
+						}
+						if _, err := d.step(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					d.abort()
+					if d.job != nil || c.minCacheOffset() != 3 {
+						t.Fatal("abort left a job or changed the live cache")
+					}
+					entries, err := os.ReadDir(d.store.dir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var files int
+					for _, entry := range entries {
+						if entry.Name() == ".active" {
+							continue
+						}
+						if phase != "publish" || filepath.Ext(entry.Name()) != ".kv" {
+							t.Fatalf("abort left %q", entry.Name())
+						}
+						file, _, err := mlx.OpenTensorFile(filepath.Join(d.store.dir, entry.Name()))
+						if err != nil {
+							t.Fatal(err)
+						}
+						file.Close()
+						files++
+					}
+					if phase == "publish" && files != 1 {
+						t.Fatalf("lost completed publication: files=%d", files)
+					}
+				})
+			})
+		})
 	}
 }
 
@@ -201,7 +271,11 @@ func TestCheckpointFlushDuringCompaction(t *testing.T) {
 						case <-ctx.Done():
 							t.Fatal(ctx.Err())
 						}
-						if target == "published-prompt" && q.store.job.published {
+						job := q.store.job
+						if err := job.completeIO(<-job.done); err != nil {
+							t.Fatal(err)
+						}
+						if target == "published-prompt" && job.metadata > 0 {
 							break
 						}
 						if _, err := q.store.step(); err != nil {
@@ -565,6 +639,95 @@ func TestCheckpointFlushDiskLimit(t *testing.T) {
 	}
 }
 
+func TestCheckpointFlushContinuesAfterFailure(t *testing.T) {
+	for _, phase := range []string{"admission", "write"} {
+		t.Run(phase, func(t *testing.T) {
+			root := t.TempDir()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				mlx.Scoped(func() {
+					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					defer r.checkpoints.close()
+					var saves []*pendingCheckpoint
+					for _, layers := range [][]cache.Cache{{cache.NewKVCache()}, checkpointTestCaches()} {
+						c := newPrefixCache(layers)
+						defer c.close()
+						s := c.beginScore([]int32{1, 2, 3}, nil)
+						checkpointTestFeed(c.caches, s.remaining)
+						s.close()
+						r.checkpoints.completed(s)
+						saves = append(saves, r.checkpoints.current(c))
+					}
+					failed, healthy := saves[0], saves[1]
+					if phase == "admission" {
+						failed.store.limit, failed.store.store.limit = 1, 1
+					} else {
+						failed.store.store.reserve = math.MaxInt64
+					}
+					err := r.flushCheckpoints(ctx)
+					if failed.err == nil || !errors.Is(err, failed.err) {
+						t.Fatalf("flush error = %v, failed save = %v", err, failed.err)
+					}
+					if !healthy.canRelease() || len(healthy.store.saved) != 1 {
+						t.Fatalf("independent save was abandoned: saved=%d, error=%v", len(healthy.store.saved), healthy.err)
+					}
+					for _, q := range saves {
+						if q.store.job != nil || q.cache.minCacheOffset() != 3 {
+							t.Fatal("flush left an active writer or changed resident state")
+						}
+					}
+				})
+			})
+		})
+	}
+}
+
+func TestCheckpointReleaseKeepsUnsavedBranch(t *testing.T) {
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			c := newPrefixCache(checkpointTestCaches())
+			defer c.close()
+			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			defer r.checkpoints.close()
+			for i, tokens := range [][]int32{{1, 2, 3}, {1, 20, 30}} {
+				s := c.beginScore(tokens, nil)
+				checkpointTestFeed(c.caches, s.remaining)
+				s.close()
+				r.checkpoints.completed(s)
+				d := r.checkpoints.open(c)
+				if i == 0 {
+					d.limit, d.store.limit = 1, 1
+					if err := r.flushCheckpoints(ctx); err == nil {
+						t.Fatal("expected first conversation's save to fail")
+					}
+					d.limit, d.store.limit = checkpointInitialLimit, checkpointInitialLimit
+				} else if err := r.flushCheckpoints(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !r.checkpoints.current(c).canRelease() {
+				t.Fatal("latest conversation must be saved")
+			}
+			r.checkpoints.idleAge = 0
+			if release := r.checkpoints.maintain([]*prefixCache{c}); len(release) != 0 {
+				t.Fatalf("idle release would discard an unsaved conversation: %v", release)
+			}
+			if victims := r.checkpoints.savedVictims([]*prefixCache{c}, []*prefixCache{c}, nil); len(victims) != 0 {
+				t.Fatalf("saved-state reclamation would discard an unsaved conversation: %v", victims)
+			}
+			s := c.beginScore([]int32{1, 2, 3}, nil)
+			if len(s.remaining) != 0 {
+				t.Fatalf("old conversation lost resident reuse: %v", s.remaining)
+			}
+			s.close()
+		})
+	})
+}
+
 func TestCheckpointIdleAfterDiskEviction(t *testing.T) {
 	for _, removal := range []string{"none", "budget", "peer"} {
 		t.Run(removal, func(t *testing.T) {
@@ -716,6 +879,112 @@ func TestCheckpointRetentionPolicyReclaimsSavedIdle(t *testing.T) {
 		}
 		if _, err := os.Stat(saved); err != nil {
 			t.Fatalf("retention removed the durable checkpoint: %v", err)
+		}
+	})
+}
+
+func TestCheckpointRetentionPressure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pressure   discover.PressureLevel
+		growth     int64
+		shortfall  bool
+		wantRetain bool
+	}{
+		{"normal", discover.PressureNormal, 0, false, true},
+		{"warning", discover.PressureElevated, 1, false, true},
+		{"critical", discover.PressureCritical, 0, false, false},
+		{"physical shortfall", discover.PressureNormal, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+				defer r.checkpoints.close()
+				var caches []*prefixCache
+				for i := range 2 {
+					c := newPrefixCache(checkpointTestCaches())
+					defer c.close()
+					s := c.beginScore([]int32{int32(i + 1), 20, 30}, nil)
+					checkpointTestFeed(c.caches, s.remaining)
+					s.close()
+					r.checkpoints.completed(s)
+					caches = append(caches, c)
+				}
+				if err := r.flushCheckpoints(ctx); err != nil {
+					t.Fatal(err)
+				}
+				// No allocator pool can satisfy the request instead of history.
+				mlx.DefaultStream().Synchronize()
+				mlx.ClearCache()
+				margin := int64(1 << 30)
+				if tc.shortfall {
+					margin = -1
+				}
+				memory := discover.MemoryHeadroom{AvailableRAM: 1 << 30, FreeMemoryAboveTarget: &margin, Pressure: tc.pressure, ReclaimBytes: tc.growth}
+				saved := r.checkpoints.current(caches[1]).saved
+				trimHistory(r.checkpoints, caches, caches[1:], nil, memory, 0)
+				if caches[0].minCacheOffset() != 3 {
+					t.Fatal("pressure discarded active state")
+				}
+				want := 0
+				if tc.wantRetain {
+					want = 3
+				}
+				if got := caches[1].minCacheOffset(); got != want {
+					t.Fatalf("idle cache contains %d tokens, want %d", got, want)
+				}
+				if _, err := os.Stat(saved); err != nil {
+					t.Fatalf("reclamation lost the disk checkpoint: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestCheckpointWarningPrunesOldHistory(t *testing.T) {
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		c := nativeRetentionHistory()
+		defer c.close()
+		r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+		defer r.checkpoints.close()
+		r.checkpoints.completed(&cacheSession{cache: c})
+		if err := r.flushCheckpoints(ctx); err != nil {
+			t.Fatal(err)
+		}
+		reply := c.activePath[3]
+		mlx.DefaultStream().Synchronize()
+		mlx.ClearCache()
+		memory := discover.MemoryHeadroom{AvailableRAM: 1 << 30, Pressure: discover.PressureElevated, ReclaimBytes: 1}
+		for round := range 3 {
+			trimHistory(r.checkpoints, []*prefixCache{c}, []*prefixCache{c}, nil, memory, 0)
+			// Compaction may reuse the old node to hold the surviving prompt.
+			if len(c.activePath) != 3 || c.activePath[1].endOffset != 8 || c.activePath[2] != reply || c.minCacheOffset() != 12 {
+				t.Fatalf("round %d: warning did not prune old history while retaining the latest prompt and reply", round)
+			}
+		}
+		s := c.beginScore([]int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, nil)
+		defer s.close()
+		if len(s.remaining) != 0 {
+			t.Fatal("warning lost resident reuse for the next turn")
+		}
+	})
+}
+
+func TestCheckpointCriticalPressureWithoutDisk(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		active, idle := nativeRetentionHistory(), nativeRetentionHistory()
+		defer active.close()
+		defer idle.close()
+		memory := discover.MemoryHeadroom{AvailableRAM: 1 << 30, Pressure: discover.PressureCritical}
+		trimHistory(nil, []*prefixCache{active, idle}, []*prefixCache{idle}, nil, memory, 0)
+		if active.minCacheOffset() != 12 || idle.minCacheOffset() != 0 {
+			t.Fatal("critical pressure did not release idle state while preserving active state")
 		}
 	})
 }

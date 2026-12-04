@@ -83,7 +83,11 @@ func openCheckpointCache(ctx context.Context, store *cacheDiskStore, identity st
 		return nil, err
 	}
 	defer guard.Close()
-	d := &checkpointCache{store: store, identity: identity, limit: min(store.limit, checkpointInitialLimit), ready: ready}
+	limit := checkpointInitialLimit
+	if store.limit > 0 {
+		limit = min(limit, store.limit)
+	}
+	d := &checkpointCache{store: store, identity: identity, limit: limit, ready: ready}
 	entries, err := os.ReadDir(store.dir)
 	if err != nil {
 		return nil, err
@@ -212,7 +216,10 @@ func (r checkpointRecord) validate(identity string, caches []cache.Cache, size i
 // with separate prompt and reply checkpoints. The shared disk quota still caps it.
 func (d *checkpointCache) grow(size int64) {
 	if size > 0 && size <= math.MaxInt64/checkpointSizeMultiple {
-		d.limit = min(d.store.limit, max(d.limit, checkpointSizeMultiple*size))
+		d.limit = max(d.limit, checkpointSizeMultiple*size)
+		if d.store.limit > 0 {
+			d.limit = min(d.limit, d.store.limit)
+		}
 	}
 }
 
@@ -330,11 +337,19 @@ type checkpointWrite struct {
 	counts               [][]int
 	ctx                  context.Context //nolint:containedctx // A queued write owns cancellation until its background I/O has drained.
 	cancel               context.CancelFunc
-	done                 chan error
-	published            bool
+	done                 chan checkpointIOResult
 	metadata             int
 	started              time.Time
 	staging              time.Duration
+}
+
+// File operations return resources and publication results to the scheduler.
+// Only the scheduler updates the job's progress and checkpoint record.
+type checkpointIOResult struct {
+	file        *mlx.TensorFile
+	reservation *cacheReservation
+	metadata    int // metadata bytes, only after successful publication
+	err         error
 }
 
 func (d *checkpointCache) start(c *prefixCache, node *trieNode, media []checkpointMedia) error {
@@ -380,21 +395,22 @@ func (d *checkpointCache) start(c *prefixCache, node *trieNode, media []checkpoi
 		}
 	}
 	d.job = j
-	d.io(func() (err error) {
-		j.file, err = mlx.NewTensorFile(d.store.dir)
-		if err == nil {
-			j.reservation, err = d.store.reserveWrite(ctx, j.file.Path(), bytes)
+	d.io(func() checkpointIOResult {
+		var result checkpointIOResult
+		result.file, result.err = mlx.NewTensorFile(d.store.dir)
+		if result.err == nil {
+			result.reservation, result.err = d.store.reserveWrite(ctx, result.file.Path(), bytes)
 		}
-		return err
+		return result
 	})
 	return nil
 }
 
 // io transfers ownership of the file and writer to one background operation.
 // The MLX worker observes them again only after receiving its completion.
-func (d *checkpointCache) io(fn func() error) {
+func (d *checkpointCache) io(fn func() checkpointIOResult) {
 	j := d.job
-	j.done = make(chan error, 1)
+	j.done = make(chan checkpointIOResult, 1)
 	go func() {
 		j.done <- fn()
 		select {
@@ -402,6 +418,25 @@ func (d *checkpointCache) io(fn func() error) {
 		default:
 		}
 	}()
+}
+
+func (j *checkpointWrite) completeIO(result checkpointIOResult) error {
+	j.done = nil
+	// Keep newly opened resources even on failure so abort can close them.
+	if result.file != nil {
+		j.file, j.reservation = result.file, result.reservation
+	}
+	if result.err != nil {
+		return result.err
+	}
+	j.metadata = result.metadata
+	if j.writer != nil && j.writer.Done() {
+		segment := &j.record.Layers[j.layer].Segments[j.segment]
+		segment.Tensors = append(segment.Tensors, j.writer.Extent())
+		j.part++
+		j.writer = nil
+	}
+	return nil
 }
 
 // step stages at most 8 MiB on MLX. A new request or trie compaction can change
@@ -414,9 +449,8 @@ func (d *checkpointCache) step() (bool, error) {
 	}
 	if j.done != nil {
 		select {
-		case err := <-j.done:
-			j.done = nil
-			if err != nil {
+		case result := <-j.done:
+			if err := j.completeIO(result); err != nil {
 				d.abort()
 				return true, err
 			}
@@ -424,7 +458,7 @@ func (d *checkpointCache) step() (bool, error) {
 			return false, nil
 		}
 	}
-	if j.published {
+	if j.metadata > 0 {
 		info, err := os.Stat(j.file.Path())
 		if err != nil {
 			d.abort()
@@ -460,28 +494,27 @@ func (d *checkpointCache) step() (bool, error) {
 			d.abort()
 			return true, err
 		}
-		d.io(func() error {
-			if err := j.ctx.Err(); err != nil {
-				return err
+		ctx, file, reservation, record := j.ctx, j.file, j.reservation, j.record
+		d.io(func() checkpointIOResult {
+			if err := ctx.Err(); err != nil {
+				return checkpointIOResult{err: err}
 			}
-			metadata, err := json.Marshal(j.record)
+			metadata, err := json.Marshal(record)
 			if err != nil {
-				return err
+				return checkpointIOResult{err: err}
 			}
-			j.metadata = len(metadata)
-			if err := j.file.Seal(metadata); err != nil {
-				return err
+			if err := file.Seal(metadata); err != nil {
+				return checkpointIOResult{err: err}
 			}
-			guard, err := d.store.lock(j.ctx)
+			guard, err := d.store.lock(ctx)
 			if err != nil {
-				return err
+				return checkpointIOResult{err: err}
 			}
 			defer guard.Close()
-			if err := j.file.Publish(); err != nil {
-				return err
+			if err := file.Publish(); err != nil {
+				return checkpointIOResult{err: err}
 			}
-			j.published = true
-			return j.reservation.Close()
+			return checkpointIOResult{metadata: len(metadata), err: reservation.Close()}
 		})
 		return true, nil
 	}
@@ -520,17 +553,9 @@ func (d *checkpointCache) step() (bool, error) {
 		d.abort()
 		return true, err
 	}
-	d.io(func() error {
-		if err := j.writer.Write(j.ctx, data); err != nil {
-			return err
-		}
-		if j.writer.Done() {
-			segment := &j.record.Layers[j.layer].Segments[j.segment]
-			segment.Tensors = append(segment.Tensors, j.writer.Extent())
-			j.part++
-			j.writer = nil
-		}
-		return nil
+	ctx, writer := j.ctx, j.writer
+	d.io(func() checkpointIOResult {
+		return checkpointIOResult{err: writer.Write(ctx, data)}
 	})
 	return true, nil
 }
@@ -542,7 +567,7 @@ func (d *checkpointCache) abort() {
 	}
 	j.cancel()
 	if j.done != nil {
-		<-j.done
+		_ = j.completeIO(<-j.done)
 	}
 	if j.file != nil {
 		logutil.Trace("KV checkpoint abandoned", "tokens", len(j.record.Keys), "bytes", j.file.Size(), "elapsed", time.Since(j.started), "staging", j.staging)

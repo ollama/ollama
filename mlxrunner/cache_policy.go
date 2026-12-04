@@ -14,7 +14,9 @@ import (
 // request's working state. Presets change how long saved idle state stays in
 // RAM; all share background writes, disk limits and pressure-driven eviction.
 const (
-	// Automatic disk capacity is 10% of the filesystem. Independently leave
+	// Automatic disk capacity is 10% of free space plus existing KV files.
+	// Counting existing files keeps the allowance stable as the cache fills.
+	// All builds and models share this allowance. Independently leave
 	// 5% (at least 1 GiB) free; a configured capacity never bypasses that reserve.
 	cacheDiskShare   = 10
 	cacheFreeShare   = 20
@@ -82,4 +84,10 @@ func loadCachePolicy() (cachePolicy, bool, error) {
 		p.dir = filepath.Join(base, "ollama", "kv-v1")
 	}
 	return p, true, nil
+}
+
+func cacheDiskBudget(total, free, used int64) int64 {
+	// Sparse files can have a logical size larger than the filesystem. Clamp
+	// before adding so they cannot inflate the budget or overflow the sum.
+	return (free + min(used, total-free)) / cacheDiskShare
 }

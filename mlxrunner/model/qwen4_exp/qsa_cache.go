@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -104,6 +105,32 @@ func (c *qsaIndexCache) Snapshot(fromOffset int) cache.Snapshot { return c.raw.S
 func (c *qsaIndexCache) PrepareSnapshots(offsets []int) { c.raw.PrepareSnapshots(offsets) }
 
 func (c *qsaIndexCache) TakeSnapshots() []cache.Snapshot { return c.raw.TakeSnapshots() }
+
+// Persist only raw keys and exact positions; the compressed index is derived.
+func (c *qsaIndexCache) SnapshotData(snapshot cache.Snapshot) cache.SnapshotData {
+	return c.raw.SnapshotData(snapshot)
+}
+
+func (c *qsaIndexCache) RestoreData(data cache.SnapshotData, target int) bool {
+	if len(data.Arrays) != 2 || slices.Contains(data.Arrays, nil) {
+		return false
+	}
+	k, v := data.Arrays[0], data.Arrays[1]
+	if !slices.Equal(k.Dims(), []int{1, int(c.cfg.IndexerKVHeads), data.End - data.Start, int(c.cfg.IndexerHeadDim)}) ||
+		!slices.Equal(v.Dims(), []int{1, int(c.cfg.IndexerKVHeads), data.End - data.Start, 3}) || v.DType() != mlx.DTypeInt32 ||
+		(k.DType() != mlx.DTypeFloat32 && k.DType() != mlx.DTypeBFloat16 && k.DType() != mlx.DTypeFloat16) {
+		return false
+	}
+	if !c.raw.RestoreData(data, target) {
+		return false
+	}
+	// Keep only complete blocks preceding the replaced segment. Appended
+	// segments retain their prefix; a different conversation rebuilds from zero.
+	c.blocks = min(c.blocks, data.Start/int(c.cfg.IndexerCompressRatio))
+	c.out.Restore(nil, c.blocks)
+	c.sync()
+	return true
+}
 
 // Restore rewinds the raw history and re-derives the compressed set from it.
 func (c *qsaIndexCache) Restore(snapshot cache.Snapshot, target int) bool {

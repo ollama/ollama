@@ -3,7 +3,9 @@ package mlxrunner
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
@@ -20,12 +22,27 @@ type cacheDiskStore struct {
 	root    string
 	dir     string
 	lease   *os.File
-	limit   int64
+	limit   int64 // configured ceiling; zero selects automatic sizing
 	reserve int64
 }
 
+func validCacheNamespace(name string) bool {
+	// Names are two SHA-256 digests: runtime identity and model/layout identity.
+	const digestLength = 2 * sha256.Size
+	if len(name) != 2*digestLength+1 || name[digestLength] != '-' {
+		return false
+	}
+	_, err := hex.DecodeString(name[:digestLength] + name[digestLength+1:])
+	return err == nil
+}
+
+func validCachePendingName(name string) bool {
+	stem, ok := strings.CutPrefix(name, ".pending-")
+	return ok && stem != "" && !strings.ContainsAny(stem, "./\\")
+}
+
 func openCacheDiskStore(ctx context.Context, root, namespace string, limit int64) (*cacheDiskStore, error) {
-	if namespace == "" || namespace == "." || namespace == ".." || strings.ContainsAny(namespace, `/\`) {
+	if !validCacheNamespace(namespace) {
 		return nil, fmt.Errorf("invalid cache namespace")
 	}
 	if err := ctx.Err(); err != nil {
@@ -39,13 +56,7 @@ func openCacheDiskStore(ctx context.Context, root, namespace string, limit int64
 	if err != nil {
 		return nil, err
 	}
-	// All models share at most 10% of the filesystem, leaving at least 5%
-	// (and never less than 1 GiB) free for other uses. Per-model admission can
-	// be stricter; it must never multiply this shared allowance.
-	s := &cacheDiskStore{root: root, dir: dir, limit: total / cacheDiskShare, reserve: max(cacheMinimumFree, total/cacheFreeShare)}
-	if limit > 0 {
-		s.limit = limit
-	}
+	s := &cacheDiskStore{root: root, dir: dir, limit: limit, reserve: max(cacheMinimumFree, total/cacheFreeShare)}
 	// Serialize cleanup and the exclusive-to-shared transition with other
 	// openers and namespace GC. Windows cannot downgrade the lease atomically.
 	guard, err := s.lock(ctx)
@@ -129,8 +140,7 @@ func (s *cacheDiskStore) lock(ctx context.Context) (*os.File, error) {
 // reservation files account for pending bytes even while their tensor files are
 // still small. Holding the global lock makes admission atomic across runners.
 func (s *cacheDiskStore) reserveWrite(ctx context.Context, path string, bytes int64) (*cacheReservation, error) {
-	name, pending := strings.CutPrefix(filepath.Base(path), ".pending-")
-	if filepath.Dir(path) != s.dir || !pending || name == "" || strings.ContainsAny(name, `./\`) {
+	if filepath.Dir(path) != s.dir || !validCachePendingName(filepath.Base(path)) {
 		return nil, fmt.Errorf("invalid cache staging path")
 	}
 	guard, err := s.lock(ctx)
@@ -138,7 +148,7 @@ func (s *cacheDiskStore) reserveWrite(ctx context.Context, path string, bytes in
 		return nil, err
 	}
 	defer guard.Close()
-	if bytes <= 0 || bytes > s.limit {
+	if bytes <= 0 || s.limit > 0 && bytes > s.limit {
 		return nil, fmt.Errorf("KV checkpoint exceeds disk budget")
 	}
 	if fits, err := s.trim(ctx, bytes, false); err != nil {
@@ -199,7 +209,7 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if !dir.IsDir() {
+		if !dir.IsDir() || !validCacheNamespace(dir.Name()) {
 			continue
 		}
 		base := filepath.Join(s.root, dir.Name())
@@ -224,7 +234,10 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 				continue
 			}
 			name := filepath.Join(base, entry.Name())
-			if strings.HasSuffix(name, ".reservation") {
+			if pending, ok := strings.CutSuffix(entry.Name(), ".reservation"); ok {
+				if !validCachePendingName(pending) {
+					continue
+				}
 				n, err := reclaimCacheReservation(name)
 				if err != nil {
 					return false, err
@@ -252,21 +265,28 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 					}
 					victims = append(victims, victim{name, info.Size(), info.ModTime(), priority})
 				}
-			} else if removable && strings.HasPrefix(entry.Name(), ".pending-") {
+			} else if removable && validCachePendingName(entry.Name()) {
 				_ = os.Remove(name)
 			}
 		}
 	}
-	_, free, err := cacheDiskSpace(s.root)
+	total, free, err := cacheDiskSpace(s.root)
 	if err != nil {
 		return false, err
 	}
 	if bytes > math.MaxInt64-reserved {
 		return false, fmt.Errorf("KV reservations exceed disk budget")
 	}
+	limit := s.limit
+	if limit == 0 {
+		limit = cacheDiskBudget(total, free, used)
+	}
 	required := reserved + bytes
+	if bytes > 0 && required > limit {
+		return false, nil // Eviction cannot make this reservation fit.
+	}
 	fits := func() bool {
-		return used <= s.limit-required && free >= s.reserve && required <= free-s.reserve
+		return used <= limit-required && free >= s.reserve && required <= free-s.reserve
 	}
 	slices.SortFunc(victims, func(a, b victim) int {
 		return cmp.Or(cmp.Compare(a.priority, b.priority), a.used.Compare(b.used))
@@ -341,46 +361,29 @@ func reclaimCacheReservation(path string) (int64, error) {
 	return int64(binary.LittleEndian.Uint64(data[:])), nil
 }
 
-// purgeIncompatible drops records from inactive older runner builds. Lock files
-// remain in place so a racing process cannot lock a different inode for the same
-// namespace. A live old runner keeps its namespace until it exits.
-func (s *cacheDiskStore) purgeIncompatible(ctx context.Context) error {
-	namespace := filepath.Base(s.dir)
-	if len(namespace) != 129 {
+// PruneCache reclaims abandoned writes and excess disk cache at server startup.
+// Build identity controls reuse, not lifetime: inactive caches from different
+// builds share the budget and eviction order. Live runners keep their OS leases.
+func PruneCache() error {
+	p, enabled, err := loadCachePolicy()
+	if err != nil || !enabled {
+		return err
+	}
+	total, _, err := cacheDiskSpace(p.dir)
+	if os.IsNotExist(err) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	s := &cacheDiskStore{root: p.dir, limit: p.diskLimit, reserve: max(cacheMinimumFree, total/cacheFreeShare)}
+	ctx, cancel := context.WithTimeout(context.Background(), checkpointOpenTimeout)
+	defer cancel()
 	guard, err := s.lock(ctx)
 	if err != nil {
 		return err
 	}
 	defer guard.Close()
-	dirs, err := os.ReadDir(s.root)
-	if err != nil {
-		return err
-	}
-	for _, dir := range dirs {
-		if !dir.IsDir() || len(dir.Name()) != 129 || dir.Name()[:64] == namespace[:64] {
-			continue
-		}
-		base := filepath.Join(s.root, dir.Name())
-		lease, err := os.OpenFile(filepath.Join(base, ".active"), os.O_CREATE|os.O_RDWR, 0o600)
-		if err != nil {
-			continue
-		}
-		locked, err := lockCacheFile(lease, true)
-		if err != nil || !locked {
-			lease.Close()
-			continue
-		}
-		entries, err := os.ReadDir(base)
-		if err == nil {
-			for _, entry := range entries {
-				if !entry.IsDir() && (strings.HasSuffix(entry.Name(), ".kv") || strings.HasPrefix(entry.Name(), ".pending-")) {
-					_ = os.Remove(filepath.Join(base, entry.Name()))
-				}
-			}
-		}
-		lease.Close()
-	}
-	return nil
+	_, err = s.trim(ctx, 0, false)
+	return err
 }

@@ -158,7 +158,9 @@ func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, pr
 	copyBytes := idleCopyBytes(idle)
 	target := physicalHistoryLimit(memory, storageBefore, active, pool, reserve+copyBytes)
 	shortfall := memory.FreeMemoryAboveTarget != nil && *memory.FreeMemoryAboveTarget < 0
-	if memory.ReclaimBytes == 0 && !shortfall {
+	critical := memory.Pressure == discover.PressureCritical
+	urgent := shortfall || critical
+	if memory.ReclaimBytes == 0 && !urgent {
 		if active <= target {
 			return
 		}
@@ -173,13 +175,17 @@ func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, pr
 	mlx.DefaultStream().Synchronize()
 	pressure := memory.ReclaimBytes
 	pool = int64(mlx.CacheMemory())
-	if (pressure > 0 || shortfall) && pool > 0 {
+	if (pressure > 0 || urgent) && pool > 0 {
 		mlx.ClearCache()
 		pressure = max(0, pressure-pool)
 	}
-	// Rising host compression asks each runner to yield cold owned history.
-	// This is bounded feedback, not a prediction of which process caused pressure.
-	reclaimed := checkpoints.reclaimSaved(caches, idle, preferred, pressure)
+	// Mild compression feedback may prune old checkpoints, but a disk copy
+	// does not make the latest resume point disposable. Whole saved rows yield
+	// only to urgent pressure or the headroom budget below.
+	var reclaimed int64
+	if critical {
+		reclaimed = checkpoints.reclaimSaved(caches, idle, preferred, pressure)
+	}
 	reclaimed += reclaimColdHistory(caches, idle, max(0, pressure-reclaimed), preferred)
 	active, pool = int64(mlx.ActiveMemory()), int64(mlx.CacheMemory())
 	// Keep this physical-headroom baseline fixed: evicted buffers enter the
@@ -193,7 +199,7 @@ func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, pr
 		copyBytes = idleCopyBytes(idle)
 		target = physicalHistoryLimit(memory, storageBefore, active, pool, reserve+copyBytes)
 		usage := int64(mlx.ActiveMemory())
-		if usage <= target {
+		if usage <= target && !critical {
 			break
 		}
 		// Release one saved row, then recalculate its copy allowance before
@@ -203,7 +209,7 @@ func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, pr
 			changed = true
 			continue
 		}
-		if shortfall && !waited {
+		if urgent && !waited {
 			waited = true
 			ctx, cancel := context.WithTimeout(context.Background(), checkpointPressureTimeout)
 			ready := checkpoints.finishPending(ctx, caches, idle, preferred)
@@ -212,8 +218,9 @@ func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, pr
 				continue
 			}
 		}
-		// Only a physical shortfall may discard the next resume point.
-		if !evictColdHistory(caches, idle, preferred, usage <= short) {
+		// A physical shortfall or critical OS pressure overrides protection of
+		// the next resume point; active working state is never a candidate.
+		if !evictColdHistory(caches, idle, preferred, usage <= short && !critical) {
 			break
 		}
 		changed = true
@@ -222,7 +229,7 @@ func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, pr
 		// Return the evicted buffers from MLX's allocator pool to the OS.
 		mlx.ClearCache()
 	}
-	slog.Log(context.Background(), logutil.LevelTrace, "MLX cache memory", "available", memory.AvailableRAM, "compression_growth", memory.ReclaimBytes, "compression_reclaimed", reclaimed, "reusable", pool, "reserve", reserve+copyBytes, "target", target, "active_before", active, "active_after", mlx.ActiveMemory())
+	slog.Log(context.Background(), logutil.LevelTrace, "MLX cache memory", "available", memory.AvailableRAM, "pressure", memory.Pressure, "compression_growth", memory.ReclaimBytes, "compression_reclaimed", reclaimed, "reusable", pool, "reserve", reserve+copyBytes, "target", target, "active_before", active, "active_after", mlx.ActiveMemory())
 }
 
 // Allow one idle row to restore history or copy shared buffers on admission.

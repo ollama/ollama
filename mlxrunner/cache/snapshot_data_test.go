@@ -105,6 +105,33 @@ func TestPersistedKVPrefixContinuity(t *testing.T) {
 	})
 }
 
+func TestPersistedKVMixedDTypes(t *testing.T) {
+	dir := t.TempDir()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		source, restored := NewKVCache(), NewKVCache()
+		defer source.Free()
+		defer restored.Free()
+		// Qwen4 stores floating-point index keys with exact integer positions.
+		keys := mlx.FromValues([]float32{1, 2, 3, 4}, 1, 1, 2, 2).AsType(mlx.DTypeBFloat16)
+		positions := []int32{16777217, 2, 3, 16777219, 5, 6}
+		source.Update(nil, keys, mlx.FromValues(positions, 1, 1, 2, 3))
+		snapshot := source.Snapshot(0)
+		data := persistedData(t, dir, source.SnapshotData(snapshot))
+		snapshot.Close()
+		source.Free()
+		if !restored.RestoreData(data, 2) {
+			t.Fatal("mixed-dtype history could not be restored")
+		}
+		state := restored.State()
+		if state[0].DType() != mlx.DTypeBFloat16 || state[1].DType() != mlx.DTypeInt32 {
+			t.Fatal("restoration changed the stored dtypes")
+		}
+		if !slices.Equal(state[0].AsType(mlx.DTypeFloat32).Floats(), []float32{1, 2, 3, 4}) || !slices.Equal(state[1].Ints(), positions) {
+			t.Fatal("keys or exact integer positions changed during persistence")
+		}
+	})
+}
+
 func TestPersistedRotatingWindow(t *testing.T) {
 	for _, lengths := range [][]int{{3}, {9}, {4, 1, 1, 1}, {9, 1, 1}, {3, 7}} {
 		t.Run(fmt.Sprint(lengths), func(t *testing.T) {

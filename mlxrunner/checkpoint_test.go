@@ -77,7 +77,7 @@ func TestCheckpointRestartAndRestore(t *testing.T) {
 			s.schedulePrefillSnapshots([]int{4})
 			checkpointTestFeed(c.caches, s.remaining)
 			s.close()
-			store, err := openCacheDiskStore(ctx, root, "restart", 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restart"), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +101,7 @@ func TestCheckpointRestartAndRestore(t *testing.T) {
 
 			c = newPrefixCache(checkpointTestCaches())
 			defer c.close()
-			store, err = openCacheDiskStore(ctx, root, "restart", 0)
+			store, err = openCacheDiskStore(ctx, root, cacheTestNamespace("restart"), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -177,7 +177,7 @@ func TestCheckpointInterruptedByNextRequest(t *testing.T) {
 			s := c.beginScore([]int32{1, 2, 3}, nil)
 			checkpointTestFeed(c.caches, s.remaining)
 			s.close()
-			store, err := openCacheDiskStore(ctx, root, "interrupt", 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("interrupt"), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -230,7 +230,7 @@ func TestCheckpointDiskChurn(t *testing.T) {
 		mlx.Scoped(func() {
 			c := newPrefixCache(checkpointTestCaches())
 			defer c.close()
-			store, err := openCacheDiskStore(ctx, root, "churn", 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("churn"), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -357,7 +357,7 @@ func TestCheckpointPartialRestoreFailure(t *testing.T) {
 					s := c.beginScore(tokens, nil)
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					store, err := openCacheDiskStore(ctx, root, "failure", 0)
+					store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("failure"), 0)
 					if err != nil {
 						t.Fatal(err)
 					}

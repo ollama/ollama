@@ -13,6 +13,7 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/model"
 )
 
 func evictionTestCache(old time.Time) *prefixCache {
@@ -62,6 +63,7 @@ func TestCacheEvictionKeepsSparseSlotIndex(t *testing.T) {
 
 func TestIdleReleaseDecisionDoesNotRecheckDisk(t *testing.T) {
 	c := evictionTestCache(time.Time{})
+	c.root.children = c.root.children[1:]
 	file := filepath.Join(t.TempDir(), "saved.kv")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -90,13 +92,14 @@ func TestSavedVictimsPreferLessReusableHistory(t *testing.T) {
 	for _, shorter := range []int{0, 4, 12} {
 		t.Run(fmt.Sprintf("other_match=%d", shorter), func(t *testing.T) {
 			incoming := evictionTestCache(time.Unix(1, 0))
+			incoming.root.children = incoming.root.children[1:]
 			other := evictionTestCache(time.Unix(2, 0))
 			file := filepath.Join(t.TempDir(), "saved.kv")
 			if err := os.WriteFile(file, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			p := testRunnerCheckpoints(t.TempDir())
-			p.pending = append(p.pending, &pendingCheckpoint{cache: incoming, epoch: incoming.epoch, saved: file, store: &checkpointCache{}})
+			p.pending = append(p.pending, &pendingCheckpoint{cache: incoming, tip: incoming.activePath[1], epoch: incoming.epoch, saved: file, store: &checkpointCache{}})
 			preferred := make(map[*trieNode]int)
 			for _, item := range []struct {
 				cache *prefixCache
@@ -114,6 +117,32 @@ func TestSavedVictimsPreferLessReusableHistory(t *testing.T) {
 			}
 			if incoming.root == nil || len(other.root.children) != 2 {
 				t.Fatal("victim selection mutated resident state")
+			}
+		})
+	}
+}
+
+func TestSavedSlotRequiresOnePath(t *testing.T) {
+	for _, history := range []string{"saved", "sibling", "longer"} {
+		t.Run(history, func(t *testing.T) {
+			c := newPrefixCache(nil)
+			c.ensureRoot()
+			prompt := c.root.appendChild([]trieKey{1, 2}, 2)
+			tip := prompt.appendChild([]trieKey{3}, 3)
+			switch history {
+			case "sibling":
+				prompt.appendChild([]trieKey{4}, 3)
+			case "longer":
+				tip.appendChild([]trieKey{5}, 4)
+			}
+			file := filepath.Join(t.TempDir(), "saved.kv")
+			if err := os.WriteFile(file, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p := testRunnerCheckpoints(t.TempDir())
+			p.pending = []*pendingCheckpoint{{cache: c, tip: tip, saved: file, store: &checkpointCache{}}}
+			if got := p.canRelease(c); got != (history == "saved") {
+				t.Fatalf("whole-slot release = %v for %s history", got, history)
 			}
 		})
 	}
@@ -144,7 +173,7 @@ func TestCheckpointRestoreAllLayersAndReadyState(t *testing.T) {
 			session := c.beginScore([]int32{1, 2, 3}, nil)
 			checkpointTestFeed(c.caches, session.remaining)
 			session.close()
-			store, err := openCacheDiskStore(ctx, root, "restore-steps", 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restore-steps"), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -217,6 +246,29 @@ func TestCheckpointRestoreSelectionDoesNotStart(t *testing.T) {
 	}
 	if p := d.restore(c, []int32{1, 2, 3, 4}, nil, 2, 1); p != nil {
 		t.Fatal("missing exact checkpoint silently chose another prefix")
+	}
+}
+
+func TestCheckpointGroundingRequiresPrefill(t *testing.T) {
+	tokens := []int32{1, 2, 3, 4}
+	items := []mediaItem{{pos: 1, length: 1, digest: [32]byte{1}, item: &model.PreparedItem{}}}
+	c := newPrefixCache([]cache.Cache{nil})
+	d := &checkpointCache{saved: []*savedCheckpoint{{record: checkpointRecord{
+		Keys:  c.key(effectiveKeyTokens(tokens, items))[:3],
+		Media: []checkpointMedia{{Position: 1, Length: 1, Digest: items[0].digest}},
+	}}}}
+	p := &runnerCheckpoints{stores: map[string]*checkpointCache{fmt.Sprintf("0\n%T\n", c.caches[0]): d}}
+	s := &batchScheduler{r: &Runner{checkpoints: p}}
+	slot := &batchSlot{request: &batchRequest{
+		request: request{Tokens: tokens, MediaItems: items},
+		session: &cacheSession{cache: c, inputs: tokens, remaining: tokens, items: items},
+	}}
+	if event, ok := s.chooseRestore(slot); !ok || event.Tokens != 3 {
+		t.Fatal("ordinary image request did not select its saved checkpoint")
+	}
+	slot.request.grounding = &groundingTestState{}
+	if _, ok := s.chooseRestore(slot); ok {
+		t.Fatal("grounding skipped prefill needed to rebuild image features")
 	}
 }
 

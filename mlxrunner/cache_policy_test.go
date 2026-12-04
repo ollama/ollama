@@ -2,6 +2,7 @@ package mlxrunner
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ func TestCachePolicy(t *testing.T) {
 		{name: "lean", policy: "lean"},
 		{name: "warm", policy: "warm", age: -1},
 		{name: "limit", size: "123456", age: checkpointIdleAge, limit: 123456},
+		{name: "unit suffix", size: "20GiB", invalid: true},
 		{name: "disabled", size: "0", disabled: true},
 		{name: "negative", size: "-1", invalid: true},
 		{name: "invalid size", size: "lots", invalid: true},
@@ -39,6 +41,31 @@ func TestCachePolicy(t *testing.T) {
 			}
 			if enabled && (p.dir != dir || p.idleAge != tt.age || p.diskLimit != tt.limit) {
 				t.Fatalf("unexpected policy: %+v", p)
+			}
+		})
+	}
+}
+
+func TestCacheDiskBudget(t *testing.T) {
+	for _, tt := range []struct {
+		name              string
+		total, free, used int64
+		want              int64
+	}{
+		{"empty disk", 1000, 1000, 0, 100},
+		{"crowded disk", 1000, 200, 0, 20},
+		{"cache grew", 1000, 180, 20, 20},
+		{"cache evicted", 1000, 190, 10, 20},
+		{"other files grew", 1000, 80, 20, 10},
+		{"other files shrank", 1000, 380, 20, 40},
+		{"no space", 1000, 0, 0, 0},
+		{"full of old cache", 1000, 0, 1000, 100},
+		{"sparse cache", 1000, 900, 10000, 100},
+		{"overflow", math.MaxInt64, math.MaxInt64 - 1, math.MaxInt64, math.MaxInt64 / 10},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := cacheDiskBudget(tt.total, tt.free, tt.used); got != tt.want {
+				t.Fatalf("disk budget = %d, want %d", got, tt.want)
 			}
 		})
 	}

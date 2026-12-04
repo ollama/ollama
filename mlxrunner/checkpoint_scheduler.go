@@ -98,9 +98,6 @@ func (p *runnerCheckpoints) open(c *prefixCache) *checkpointCache {
 		slog.Warn("Persistent KV store unavailable", "error", err)
 		return nil
 	}
-	if err := store.purgeIncompatible(ctx); err != nil {
-		slog.Debug("KV cleanup deferred", "error", err)
-	}
 	d, err := openCheckpointCache(ctx, store, identity, c.caches, p.ready)
 	if err != nil {
 		store.close()
@@ -108,7 +105,7 @@ func (p *runnerCheckpoints) open(c *prefixCache) *checkpointCache {
 		return nil
 	}
 	p.stores[key] = d
-	logutil.Trace("KV disk cache opened", "directory", store.dir, "checkpoints", len(d.saved), "bytes", d.bytes, "shared_limit", store.limit, "free_reserve", store.reserve)
+	logutil.Trace("KV disk cache opened", "directory", store.dir, "checkpoints", len(d.saved), "bytes", d.bytes, "configured_limit", store.limit, "free_reserve", store.reserve)
 	return d
 }
 
@@ -316,7 +313,17 @@ func (p *runnerCheckpoints) canRelease(c *prefixCache) bool {
 			return false
 		}
 	}
-	return true
+	// A saved endpoint does not cover sibling conversations or a longer reply
+	// retained past this request. Leave those to ordinary node eviction.
+	for n := c.root; n != nil; n = n.children[0] {
+		if n == q.tip {
+			return len(n.children) == 0
+		}
+		if len(n.children) != 1 {
+			return false
+		}
+	}
+	return false
 }
 
 func (q *pendingCheckpoint) canRelease() bool {
@@ -473,6 +480,7 @@ func (p *runnerCheckpoints) close() {
 // unload. The caller bounds the wait; a slow or unavailable disk must not keep
 // the runner resident indefinitely. All cache access stays on the MLX worker.
 func (r *Runner) flushCheckpoints(ctx context.Context) error {
+	var saveErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -492,7 +500,10 @@ func (r *Runner) flushCheckpoints(ctx context.Context) error {
 			}
 			for _, q := range p.pending {
 				if q.err != nil {
-					return q.err
+					if saveErr == nil {
+						saveErr = q.err
+					}
+					continue
 				}
 				if len(q.nodes) > 0 {
 					pending = true
@@ -500,8 +511,11 @@ func (r *Runner) flushCheckpoints(ctx context.Context) error {
 			}
 			return nil
 		})
-		if err != nil || !pending {
+		if err != nil {
 			return err
+		}
+		if !pending {
+			return saveErr
 		}
 		select {
 		case <-ctx.Done():
