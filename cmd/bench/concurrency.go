@@ -10,6 +10,14 @@ import (
 	"time"
 )
 
+// Reasoning-token count provenance for chatSample.ReasoningSource: reported by
+// usage, or derived from streamed reasoning chunks (approximate: a speculative
+// engine emits several tokens per chunk).
+const (
+	reasoningSourceUsage  = "usage"
+	reasoningSourceChunks = "chunks"
+)
+
 // chatSample retains one physical attempt, including short responses and errors.
 type chatSample struct {
 	Request            int
@@ -19,6 +27,8 @@ type chatSample struct {
 	TTFT               time.Duration
 	PromptTokens       int
 	OutputTokens       int
+	ReasoningTokens    int
+	ReasoningSource    string
 	CachedPromptTokens *int
 	FinishReason       string
 	Metrics            []Metrics
@@ -33,15 +43,19 @@ type chatRun struct {
 	Err          error
 }
 
+// chatAttemptSettled reports whether s ends its request: a failure, which
+// cancels the run, or a success that runChatRequests would not retry.
+func chatAttemptSettled(retries, maxTokens int, s chatSample) bool {
+	return s.Err != nil || maxTokens <= 0 || s.OutputTokens >= maxTokens || s.Attempt >= retries
+}
+
 // runChatRequests runs a bounded, closed-loop workload. The caller prepares
 // transport state; one must honor its context so cancellation can drain workers.
-// Only this function's collector owns the returned samples, never the workers.
-func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens int, timeout, pause time.Duration, one func(context.Context, int, int) chatSample) chatRun {
+// Only this function's collector owns the returned samples, never the workers;
+// it also hands each attempt to report, when set, as the attempt finishes.
+func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens int, timeout, pause time.Duration, report func(chatSample), one func(context.Context, int, int) chatSample) chatRun {
 	if total < 0 || concurrency < 1 || retries < 0 || timeout <= 0 || pause < 0 {
 		return chatRun{Err: errors.New("invalid chat scheduler parameters")}
-	}
-	if pause > 0 && concurrency > 1 {
-		return chatRun{Err: errors.New("cold-load pause requires serial chat requests")}
 	}
 	if total == 0 {
 		return chatRun{}
@@ -95,12 +109,12 @@ func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens
 						sample.Finished = finished
 					}
 					results <- sample
-					if sample.Err != nil || maxTokens <= 0 || sample.OutputTokens >= maxTokens || attempt == retries {
+					if chatAttemptSettled(retries, maxTokens, sample) {
 						break
 					}
 				}
-				// A cold-load pause separates logical requests, never retries,
-				// and is forbidden for concurrent runs by validation above.
+				// A cold-load pause separates logical requests, never retries;
+				// validateChatOptions allows it only for serial runs.
 				if pause > 0 && request+1 < total {
 					timer := time.NewTimer(pause)
 					select {
@@ -124,8 +138,12 @@ func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens
 	var run chatRun
 	for sample := range results {
 		run.Samples = append(run.Samples, sample)
-		// Result delivery and collection must not extend the measured interval.
+		// Result delivery, collection and report's printing must not extend the
+		// measured interval, which ends with the attempt's own finish time.
 		run.Elapsed = max(run.Elapsed, sample.Finished.Sub(started))
+		if report != nil {
+			report(sample)
+		}
 	}
 	run.PeakInFlight = int(peak.Load())
 	run.Err = context.Cause(runCtx)

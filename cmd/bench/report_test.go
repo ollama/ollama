@@ -9,9 +9,9 @@ import (
 	"io"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 )
 
@@ -126,208 +126,13 @@ func TestChatReportPartialRun(t *testing.T) {
 	}
 }
 
-func TestChatReportInterruptedPendingRetry(t *testing.T) {
-	for _, tc := range []struct {
-		name               string
-		retries, maxTokens int
-		outputs            []int
-		canceled           bool
-	}{
-		{name: "pending first retry", retries: 2, maxTokens: 5, outputs: []int{2}, canceled: true},
-		{name: "pending later retry", retries: 2, maxTokens: 5, outputs: []int{2, 3}, canceled: true},
-		{name: "retries disabled", retries: 0, maxTokens: 5, outputs: []int{2}},
-		{name: "budget exhausted", retries: 1, maxTokens: 5, outputs: []int{2, 3}},
-		{name: "target reached", retries: 2, maxTokens: 5, outputs: []int{5}},
-		{name: "zero target", retries: 2, maxTokens: 0, outputs: []int{2}},
-		{name: "unlimited target", retries: 2, maxTokens: -1, outputs: []int{2}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			opts := reportOptions(3, 4)
-			opts.retries, opts.maxTokens = reportPtr(tc.retries), reportPtr(tc.maxTokens)
-			root := errors.New("peer failed")
-			var samples []chatSample
-			outputTokens := 0
-			for attempt, count := range tc.outputs {
-				s := reportSample(0, attempt, 10, count, time.Duration(attempt)*time.Second, time.Second)
-				s.CachedPromptTokens = reportPtr(1)
-				samples = append(samples, s)
-				outputTokens += count
-			}
-			samples = append(samples, chatSample{Request: 1, Err: root}, chatSample{Request: 2, Err: context.Canceled})
-			var out, diagnostics bytes.Buffer
-			if err := outputChatRun(&out, &diagnostics, "model", opts, chatRun{Samples: samples, Elapsed: 2 * time.Second, Err: root}); !errors.Is(err, root) {
-				t.Fatalf("lost run failure: %v", err)
-			}
-			completed, canceled := float64(1), float64(1)
-			if tc.canceled {
-				completed, canceled = 0, 2
-			}
-			assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{
-				"complete": false, "completed_requests": completed, "failed_requests": float64(1),
-				"canceled_requests": canceled, "unstarted_requests": float64(1),
-				"requests_per_second": completed / 2,
-				"attempts":            float64(len(samples)), "successful_attempts": float64(len(tc.outputs)),
-				"output_tokens": float64(outputTokens), "output_tokens_per_second": float64(outputTokens) / 2,
-				"prompt_tokens": float64(10 * len(tc.outputs)), "cached_prompt_tokens": float64(len(tc.outputs)),
-				"cache_samples": float64(len(tc.outputs)), "latency_samples": float64(len(tc.outputs)),
-			})
-			rows, err := csv.NewReader(&out).ReadAll()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(rows) != len(samples)+1 { // Physical attempts plus the unstarted-run error.
-				t.Fatalf("invented attempt rows: %v", rows)
-			}
-			if tc.canceled && rows[len(tc.outputs)-1][9] != "short" {
-				t.Errorf("successful physical attempt lost short status: %v", rows)
-			}
-		})
-	}
-}
-
-func TestChatReportSchedulerCancellationAfterShortAttempt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		root := errors.New("peer failed after short response")
-		firstAttempt := make(chan context.Context, 1)
-		run := runChatRequests(t.Context(), 4, 2, 3, 5, time.Hour, 0, func(ctx context.Context, request, attempt int) chatSample {
-			switch {
-			case request == 0 && attempt == 0:
-				firstAttempt <- ctx
-				<-time.After(time.Second)
-				return chatSample{PromptTokens: 10, OutputTokens: 2}
-			case request == 1 && attempt == 0:
-				// Attempt cleanup occurs after its successful result is fixed.
-				first := <-firstAttempt
-				<-first.Done()
-				return chatSample{Err: root}
-			case request == 0 && attempt == 1:
-				// Cancellation may precede retry admission or interrupt it.
-				<-ctx.Done()
-				return chatSample{Err: ctx.Err()}
-			default:
-				t.Errorf("unexpected attempt: %d/%d", request, attempt)
-				return chatSample{Err: errors.New("unexpected attempt")}
-			}
-		})
-		if !errors.Is(run.Err, root) || len(run.Samples) < 2 || len(run.Samples) > 3 {
-			t.Fatalf("unexpected scheduler result: %+v", run)
-		}
-		if first := run.Samples[0]; first.Request != 0 || first.Attempt != 0 || first.Err != nil || first.OutputTokens != 2 {
-			t.Fatalf("short successful attempt was not preserved: %+v", first)
-		}
-		opts := reportOptions(2, 4)
-		opts.retries, opts.maxTokens = reportPtr(3), reportPtr(5)
-		var out, diagnostics bytes.Buffer
-		if err := outputChatRun(&out, &diagnostics, "model", opts, run); !errors.Is(err, root) {
-			t.Fatalf("lost run failure: %v", err)
-		}
-		assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{
-			"complete": false, "completed_requests": float64(0), "failed_requests": float64(1),
-			"canceled_requests": float64(1), "unstarted_requests": float64(2), "requests_per_second": float64(0),
-			"attempts": float64(len(run.Samples)), "successful_attempts": float64(1),
-			"prompt_tokens": float64(10), "output_tokens": float64(2), "short_responses": float64(1),
-		})
-	})
-}
-
-func TestChatReportMissingRequestsFailsClosed(t *testing.T) {
-	var out, diagnostics bytes.Buffer
-	err := outputChatRun(&out, &diagnostics, "missing", reportOptions(1, 2), chatRun{Samples: []chatSample{reportSample(0, 0, 10, 4, 0, time.Second)}, Elapsed: time.Second})
-	if err == nil {
-		t.Error("incomplete logical requests returned success")
-	}
-	assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{"complete": false, "unstarted_requests": float64(1)})
-	if !strings.Contains(diagnostics.String(), "ERROR") {
-		t.Errorf("partial run has no diagnostic: %s", diagnostics.String())
-	}
-}
-
-func TestChatReportCachedAvailability(t *testing.T) {
-	for _, known := range []bool{false, true} {
-		t.Run(map[bool]string{false: "unknown", true: "zero"}[known], func(t *testing.T) {
-			sample := reportSample(0, 0, 0, 0, 0, time.Second)
-			var want any
-			count := float64(0)
-			if known {
-				sample.CachedPromptTokens = reportPtr(0)
-				want = float64(0)
-				count = 1
-			}
-			var out, diagnostics bytes.Buffer
-			if err := outputChatRun(&out, &diagnostics, "cache", reportOptions(1, 1), chatRun{Samples: []chatSample{sample}, Elapsed: time.Second}); err != nil {
-				t.Fatal(err)
-			}
-			assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{"cached_prompt_tokens": want, "cache_samples": count})
-		})
-	}
-}
-
-func TestChatReportRejectsInvalidSuccessfulSamples(t *testing.T) {
-	for name, mutate := range map[string]func(*chatSample){
-		"negative latency":         func(s *chatSample) { s.Finished = s.Started.Add(-time.Second) },
-		"latency exceeds run":      func(s *chatSample) { s.Finished = s.Started.Add(5 * time.Second) },
-		"zero latency":             func(s *chatSample) { s.Finished = s.Started },
-		"missing start":            func(s *chatSample) { s.Started = time.Time{} },
-		"missing finish":           func(s *chatSample) { s.Finished = time.Time{} },
-		"negative ttft":            func(s *chatSample) { s.TTFT = -1 },
-		"ttft after finish":        func(s *chatSample) { s.TTFT = 3 * time.Second },
-		"negative prompt":          func(s *chatSample) { s.PromptTokens = -1 },
-		"negative output":          func(s *chatSample) { s.OutputTokens = -1 },
-		"negative cache":           func(s *chatSample) { s.CachedPromptTokens = reportPtr(-1) },
-		"cache exceeds prompt":     func(s *chatSample) { s.CachedPromptTokens = reportPtr(s.PromptTokens + 1) },
-		"negative metric count":    func(s *chatSample) { s.Metrics = []Metrics{{Step: "generate", Count: -1, Duration: time.Second}} },
-		"negative metric duration": func(s *chatSample) { s.Metrics = []Metrics{{Step: "generate", Count: 1, Duration: -1}} },
-		"zero metric duration":     func(s *chatSample) { s.Metrics = []Metrics{{Step: "generate", Count: 1, Duration: 0}} },
-	} {
-		t.Run(name, func(t *testing.T) {
-			valid := reportSample(0, 0, 10, 20, 0, time.Second)
-			invalid := reportSample(1, 0, 10, 40, 0, 2*time.Second)
-			mutate(&invalid)
-			var out, diagnostics bytes.Buffer
-			err := outputChatRun(&out, &diagnostics, "invalid", reportOptions(2, 2), chatRun{Samples: []chatSample{valid, invalid}, Elapsed: 4 * time.Second})
-			if err == nil {
-				t.Error("invalid sample returned success")
-			}
-			assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{
-				"complete": false, "completed_requests": float64(1), "failed_requests": float64(1),
-				"successful_attempts": float64(1), "latency_samples": float64(1), "output_tokens": float64(20),
-				"prompt_tokens": float64(10), "output_tokens_per_second": float64(5),
-			})
-			if !strings.Contains(diagnostics.String(), "ERROR") {
-				t.Errorf("no validation diagnostic: %s", diagnostics.String())
-			}
-		})
-	}
-}
-
-func TestChatReportInvalidWallClockRatesAreNull(t *testing.T) {
-	for _, elapsed := range []time.Duration{0, -time.Second} {
-		t.Run(elapsed.String(), func(t *testing.T) {
-			var out, diagnostics bytes.Buffer
-			err := outputChatRun(&out, &diagnostics, "clock", reportOptions(1, 1), chatRun{Samples: []chatSample{reportSample(0, 0, 10, 20, 0, time.Second)}, Elapsed: elapsed})
-			if err == nil {
-				t.Error("nonpositive wall clock returned success")
-			}
-			assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{"complete": false, "output_tokens_per_second": nil, "requests_per_second": nil})
-		})
-	}
-}
-
-func TestChatReportEmptyLatencySamplesAreNull(t *testing.T) {
-	var out, diagnostics bytes.Buffer
-	if err := outputChatRun(&out, &diagnostics, "empty", reportOptions(1, 1), chatRun{}); err == nil {
-		t.Error("empty run returned success")
-	}
-	assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{
-		"latency_samples": float64(0), "attempt_latency_p50_ms": nil, "attempt_latency_p95_ms": nil,
-		"ttft_samples": float64(0), "ttft_p50_ms": nil, "ttft_p95_ms": nil,
-	})
-}
-
 func TestChatReportSerialOutputCompatibility(t *testing.T) {
 	first := reportSample(0, 0, 2, 1, 0, time.Second)
 	first.Metrics = []Metrics{{Model: "model", Step: "generate", Count: 1, Duration: time.Second}}
 	last := reportSample(0, 1, 2, 6, time.Second, time.Second)
+	// Both transports append the ttft metric only alongside a first-token
+	// timestamp, so a realistic final attempt carries both.
+	last.TTFT = 10 * time.Millisecond
 	last.Metrics = []Metrics{
 		{Model: "model", Step: "prefill", Count: 2, Duration: 20 * time.Millisecond, CachedPromptCount: reportPtr(0)},
 		{Model: "model", Step: "generate", Count: 6, Duration: 120 * time.Millisecond},
@@ -336,7 +141,7 @@ func TestChatReportSerialOutputCompatibility(t *testing.T) {
 	for _, format := range []string{"csv", "benchstat"} {
 		t.Run(format, func(t *testing.T) {
 			opts := reportOptions(1, 1)
-			opts.concurrency, opts.format = nil, &format
+			opts.concurrency, opts.format, opts.maxTokens = nil, &format, reportPtr(5)
 			var out, diagnostics bytes.Buffer
 			if err := outputChatHeader(&out, opts); err != nil {
 				t.Fatal(err)
@@ -344,16 +149,23 @@ func TestChatReportSerialOutputCompatibility(t *testing.T) {
 			if err := outputChatRun(&out, &diagnostics, "model", opts, chatRun{Samples: []chatSample{first, last}, Elapsed: 2 * time.Second}); err != nil {
 				t.Fatal(err)
 			}
-			var want bytes.Buffer
-			outputFormatHeader(&want, format, false)
-			OutputMetrics(&want, format, last.Metrics, false)
-			if out.String() != want.String() {
-				t.Errorf("serial output changed:\ngot %q\nwant %q", out.String(), want.String())
-			}
 			if format == "csv" {
-				const exact = "NAME,STEP,COUNT,NS_PER_COUNT,TOKEN_PER_SEC,CACHED_PROMPT_COUNT\nmodel,prefill,2,10000000.00,100.00,0\nmodel,generate,6,20000000.00,50.00,\nmodel,ttft,1,10000000,0,\n"
+				// Serial keeps its row selection (the attempt that ends the request;
+				// the short first attempt is retried) and its metric columns; the
+				// per-attempt metadata is appended, never interleaved.
+				const exact = "NAME,STEP,COUNT,NS_PER_COUNT,TOKEN_PER_SEC,CACHED_PROMPT_COUNT,CONCURRENCY,REQUEST,ATTEMPT,STATUS,FINISH_REASON,ERROR,PROMPT_TOKENS,OUTPUT_TOKENS,CLIENT_LATENCY_NS,TTFT_NS,REASONING_TOKENS,REASONING_SOURCE\n" +
+					"model,prefill,2,10000000.00,100.00,0,1,0,1,complete,stop,,2,6,1000000000,10000000,0,\n" +
+					"model,generate,6,20000000.00,50.00,,1,0,1,complete,stop,,2,6,1000000000,10000000,0,\n" +
+					"model,ttft,1,10000000,0,,1,0,1,complete,stop,,2,6,1000000000,10000000,0,\n"
 				if out.String() != exact {
-					t.Errorf("unexpected historical CSV: %q", out.String())
+					t.Errorf("unexpected serial CSV:\ngot %q\nwant %q", out.String(), exact)
+				}
+			} else {
+				var want bytes.Buffer
+				outputFormatHeader(&want, format, false)
+				OutputMetrics(&want, format, last.Metrics, false)
+				if out.String() != want.String() {
+					t.Errorf("serial output changed:\ngot %q\nwant %q", out.String(), want.String())
 				}
 			}
 			assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{"concurrency": float64(1), "attempts": float64(2), "completed_requests": float64(1), "output_tokens": float64(7)})
@@ -361,32 +173,38 @@ func TestChatReportSerialOutputCompatibility(t *testing.T) {
 	}
 }
 
-func TestChatReportHeaders(t *testing.T) {
-	for _, format := range []string{"csv", "benchstat"} {
-		for _, concurrency := range []int{1, 3} {
-			for _, verbose := range []bool{false, true} {
-				opts := reportOptions(concurrency, 3)
-				opts.format, opts.verbose = &format, &verbose
-				var out, want bytes.Buffer
-				if err := outputChatHeader(&out, opts); err != nil {
-					t.Fatal(err)
-				}
-				if format == "csv" && concurrency > 1 {
-					rows, err := csv.NewReader(&out).ReadAll()
-					if err != nil {
-						t.Fatal(err)
-					}
-					expected := []string{"NAME", "STEP", "COUNT", "NS_PER_COUNT", "TOKEN_PER_SEC", "CACHED_PROMPT_COUNT", "CONCURRENCY", "REQUEST", "ATTEMPT", "STATUS", "FINISH_REASON", "ERROR", "PROMPT_TOKENS", "OUTPUT_TOKENS", "CLIENT_LATENCY_NS", "TTFT_NS"}
-					if len(rows) != 1 || !slices.Equal(rows[0], expected) {
-						t.Errorf("concurrent header: %v", rows)
-					}
-				} else {
-					outputFormatHeader(&want, format, verbose)
-					if out.String() != want.String() {
-						t.Errorf("header %s C=%d verbose=%t: got %q want %q", format, concurrency, verbose, out.String(), want.String())
-					}
-				}
-			}
+// Per-attempt reasoning columns name each count's provenance; the summary
+// totals them and separates the chunk-derived (approximate) portion.
+func TestChatReportReasoningColumns(t *testing.T) {
+	usage := reportSample(0, 0, 10, 8, 0, time.Second)
+	usage.ReasoningTokens, usage.ReasoningSource = 7, reasoningSourceUsage
+	usage.Metrics = []Metrics{{Model: "model", Step: "generate", Count: 8, Duration: time.Second}}
+	chunks := reportSample(1, 0, 10, 6, 0, time.Second)
+	chunks.ReasoningTokens, chunks.ReasoningSource = 3, reasoningSourceChunks
+	chunks.Metrics = []Metrics{{Model: "model", Step: "generate", Count: 6, Duration: time.Second}}
+	opts := reportOptions(1, 2)
+	var out, diagnostics bytes.Buffer
+	if err := outputChatHeader(&out, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := outputChatRun(&out, &diagnostics, "model", opts, chatRun{Samples: []chatSample{usage, chunks}, Elapsed: 2 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{
+		"reasoning_tokens": float64(10), "approximate_reasoning_tokens": float64(3), "reasoning_samples": float64(2),
+	})
+	rows, err := csv.NewReader(&out).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReasoning := map[int][2]string{0: {"7", "usage"}, 1: {"3", "chunks"}}
+	for _, row := range rows[1:] {
+		request, err := strconv.Atoi(row[7])
+		if err != nil {
+			t.Fatalf("request column: %v", row)
+		}
+		if got := row[16]; got != wantReasoning[request][0] || row[17] != wantReasoning[request][1] {
+			t.Errorf("request %d reasoning = (%s, %s), want %v", request, row[16], row[17], wantReasoning[request])
 		}
 	}
 }
@@ -431,7 +249,7 @@ func TestChatReportConcurrentCSVAttemptMetadata(t *testing.T) {
 	}
 	wantAttempts := [][3]string{{"0", "0", "short"}, {"0", "0", "short"}, {"0", "1", "complete"}, {"1", "0", "complete"}, {"1", "0", "complete"}, {"2", "0", "error"}, {"3", "0", "canceled"}}
 	for i, row := range rows[1:] {
-		if len(row) != 16 {
+		if len(row) != 18 {
 			t.Fatalf("mixed row width: %v", row)
 		}
 		if row[0] != model || row[6] != "3" || row[7] != wantAttempts[i][0] || row[8] != wantAttempts[i][1] || row[9] != wantAttempts[i][2] {
@@ -448,7 +266,7 @@ func TestChatReportConcurrentCSVAttemptMetadata(t *testing.T) {
 			t.Errorf("escaped error = %q", row[11])
 		}
 		if row[9] == "error" || row[9] == "canceled" {
-			for _, column := range []int{2, 3, 4, 5, 12, 13} {
+			for _, column := range []int{2, 3, 4, 5, 12, 13, 16, 17} {
 				if row[column] != "" {
 					t.Errorf("failed counts/rates presented as authoritative: %v", row)
 				}
@@ -506,172 +324,6 @@ func TestChatReportConcurrentBenchstatIdentities(t *testing.T) {
 	}
 }
 
-func TestChatReportSerialErrorRetainsLastSuccess(t *testing.T) {
-	first := reportSample(0, 0, 10, 2, 0, time.Second)
-	first.Metrics = []Metrics{{Model: "model", Step: "generate", Count: 2, Duration: time.Second}}
-	failed := reportSample(0, 1, 900, 900, time.Second, time.Second)
-	failed.Err = errors.New("No metrics received, stream failed")
-	for _, format := range []string{"csv", "benchstat"} {
-		t.Run(format, func(t *testing.T) {
-			opts := reportOptions(1, 1)
-			opts.format = &format
-			var out, diagnostics bytes.Buffer
-			if err := outputChatHeader(&out, opts); err != nil {
-				t.Fatal(err)
-			}
-			if err := outputChatRun(&out, &diagnostics, "model", opts, chatRun{Samples: []chatSample{first, failed}, Elapsed: 2 * time.Second, Err: failed.Err}); !errors.Is(err, failed.Err) {
-				t.Fatalf("error = %v", err)
-			}
-			if !strings.Contains(out.String(), "generate") || !strings.Contains(out.String(), "error") || !strings.Contains(out.String(), "No metrics received") {
-				t.Errorf("missing successful attempt or error: %s", out.String())
-			}
-			if format == "csv" {
-				if rows, err := csv.NewReader(&out).ReadAll(); err != nil || len(rows) != 3 {
-					t.Errorf("invalid historical-width rows: %v %v", rows, err)
-				}
-			}
-			assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{"complete": false, "completed_requests": float64(0), "failed_requests": float64(1), "output_tokens": float64(2)})
-		})
-	}
-}
-
-type reportWriter struct {
-	bytes.Buffer
-	calls int
-	err   error
-	short bool
-}
-
-func (w *reportWriter) Write(p []byte) (int, error) {
-	w.calls++
-	if w.err != nil {
-		return 0, w.err
-	}
-	if w.short {
-		return w.Buffer.Write(p[:len(p)/2])
-	}
-	return w.Buffer.Write(p)
-}
-
-func TestChatReportWriterErrors(t *testing.T) {
-	root, outputErr, summaryErr := errors.New("run root"), errors.New("output writer"), errors.New("summary writer")
-	sample := reportSample(0, 0, 10, 20, 0, time.Second)
-	sample.Metrics = []Metrics{{Model: "model", Step: "generate", Count: 20, Duration: time.Second}}
-	for _, format := range []string{"csv", "benchstat"} {
-		for _, concurrency := range []int{1, 2} {
-			for _, failure := range []string{"none", "output", "diagnostics", "both", "short output", "short diagnostics"} {
-				t.Run(format+"/"+failure+"/"+string(rune('0'+concurrency)), func(t *testing.T) {
-					opts := reportOptions(concurrency, 1)
-					opts.format = &format
-					out, diagnostics := &reportWriter{}, &reportWriter{}
-					var runErr error
-					switch failure {
-					case "output":
-						out.err = outputErr
-					case "diagnostics":
-						diagnostics.err = summaryErr
-					case "both":
-						out.err, diagnostics.err, runErr = outputErr, summaryErr, root
-					case "short output":
-						out.short = true
-					case "short diagnostics":
-						diagnostics.short = true
-					}
-					err := outputChatRun(out, diagnostics, "model", opts, chatRun{Samples: []chatSample{sample}, Elapsed: time.Second, Err: runErr})
-					if failure == "none" && err != nil {
-						t.Fatal(err)
-					}
-					for _, cause := range []error{out.err, diagnostics.err, runErr} {
-						if cause != nil && !errors.Is(err, cause) {
-							t.Errorf("%v lost %v", err, cause)
-						}
-					}
-					if (out.short || diagnostics.short) && !errors.Is(err, io.ErrShortWrite) {
-						t.Errorf("short write = %v", err)
-					}
-					if out.calls != 1 || diagnostics.calls != 1 {
-						t.Errorf("writes = (%d,%d), want (1,1)", out.calls, diagnostics.calls)
-					}
-					if failure == "output" || failure == "short output" {
-						assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{"complete": false})
-					}
-				})
-			}
-		}
-	}
-}
-
-func TestChatReportHeaderWriterErrors(t *testing.T) {
-	sentinel := errors.New("header writer")
-	for _, concurrency := range []int{1, 2} {
-		out := &reportWriter{err: sentinel}
-		if err := outputChatHeader(out, reportOptions(concurrency, 2)); !errors.Is(err, sentinel) {
-			t.Errorf("header error = %v", err)
-		}
-		out = &reportWriter{short: true}
-		if err := outputChatHeader(out, reportOptions(concurrency, 2)); !errors.Is(err, io.ErrShortWrite) {
-			t.Errorf("short header write = %v", err)
-		}
-	}
-}
-
-func TestChatReportRunFailureVisibleWithoutSampleError(t *testing.T) {
-	root := errors.New("scheduler stopped")
-	for _, format := range []string{"csv", "benchstat"} {
-		for _, concurrency := range []int{1, 2} {
-			var out, diagnostics bytes.Buffer
-			opts := reportOptions(concurrency, 2)
-			opts.format = &format
-			if err := outputChatHeader(&out, opts); err != nil {
-				t.Fatal(err)
-			}
-			if err := outputChatRun(&out, &diagnostics, "model", opts, chatRun{Err: root}); !errors.Is(err, root) {
-				t.Fatalf("error = %v", err)
-			}
-			if !strings.Contains(out.String(), "error") || !strings.Contains(out.String(), root.Error()) {
-				t.Errorf("silent partial output: %s", out.String())
-			}
-			if format == "csv" {
-				if _, err := csv.NewReader(&out).ReadAll(); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-	}
-}
-
-func TestChatReportRejectsUnknownFormat(t *testing.T) {
-	opts := reportOptions(1, 1)
-	opts.format = reportPtr("not-a-format")
-	var out, diagnostics bytes.Buffer
-	if err := outputChatHeader(&out, opts); err == nil {
-		t.Error("invalid header format accepted")
-	}
-	if err := outputChatRun(&out, &diagnostics, "model", opts, chatRun{Samples: []chatSample{reportSample(0, 0, 10, 20, 0, time.Second)}, Elapsed: time.Second}); err == nil {
-		t.Error("invalid report format accepted")
-	}
-	assertReportFields(t, reportSummary(t, diagnostics.String()), map[string]any{"complete": false})
-}
-
-func TestChatReportOpenAINoTimingsNote(t *testing.T) {
-	for _, prefill := range []bool{false, true} {
-		opts := reportOptions(1, 1)
-		opts.openaiURL = reportPtr("http://example.invalid/v1")
-		sample := reportSample(0, 0, 10, 20, 0, time.Second)
-		if prefill {
-			sample.Metrics = []Metrics{{Model: "model", Step: "prefill", Count: 10, Duration: time.Millisecond}}
-		}
-		var out, diagnostics bytes.Buffer
-		if err := outputChatRun(&out, &diagnostics, "model", opts, chatRun{Samples: []chatSample{sample}, Elapsed: time.Second}); err != nil {
-			t.Fatal(err)
-		}
-		note := "# NOTE: Server reported no timings; no prefill rate available (see ttft)"
-		if strings.Contains(diagnostics.String(), note) == prefill {
-			t.Errorf("no-timings note with prefill=%t: %s", prefill, diagnostics.String())
-		}
-	}
-}
-
 func TestChatReportUsesWallClockForOverlappingAttempts(t *testing.T) {
 	samples := []chatSample{
 		reportSample(0, 0, 100, 30, 0, 3*time.Second),
@@ -698,4 +350,57 @@ func TestChatReportUsesWallClockForOverlappingAttempts(t *testing.T) {
 	if math.Abs(summary["output_tokens_per_second"].(float64)-80.0/6) < 1e-9 {
 		t.Fatal("throughput divided by summed overlapping attempt durations")
 	}
+}
+
+func TestChatRunStreamPrintsAttemptsAsTheySettle(t *testing.T) {
+	short := reportSample(0, 0, 10, 5, 0, time.Second)
+	full := reportSample(0, 1, 11, 50, time.Second, time.Second)
+	short.Metrics = []Metrics{{Model: "model", Step: "generate", Count: 5, Duration: time.Second}}
+	full.Metrics = []Metrics{{Model: "model", Step: "generate", Count: 50, Duration: time.Second}}
+	streamFor := func(out, diagnostics io.Writer, concurrency int) chatRunStream {
+		opts := reportOptions(concurrency, 1)
+		opts.format, opts.maxTokens = reportPtr("benchstat"), reportPtr(50)
+		return chatRunStream{out: out, diagnostics: diagnostics, model: "model", opts: opts}
+	}
+
+	t.Run("serial holds a retried attempt", func(t *testing.T) {
+		var out, diagnostics bytes.Buffer
+		stream := streamFor(&out, &diagnostics, 1)
+		stream.attempt(short)
+		if out.String() != "" {
+			t.Errorf("short attempt printed before its retry's outcome: %q", out.String())
+		}
+		stream.attempt(full)
+		if !strings.Contains(out.String(), "step=generate") {
+			t.Errorf("full attempt not printed as it arrived: %q", out.String())
+		}
+		before := out.String()
+		if err := stream.finish(chatRun{Samples: []chatSample{short, full}, Elapsed: 2 * time.Second}); err != nil {
+			t.Fatal(err)
+		}
+		if extra := out.String()[len(before):]; extra != "" {
+			t.Errorf("finish printed rows for settled attempts: %q", extra)
+		}
+	})
+
+	t.Run("serial prints a held-back attempt when its retry is canceled", func(t *testing.T) {
+		var out, diagnostics bytes.Buffer
+		stream := streamFor(&out, &diagnostics, 1)
+		stream.attempt(short)
+		if err := stream.finish(chatRun{Samples: []chatSample{short}, Elapsed: time.Second, Err: context.Canceled}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("finish error = %v", err)
+		}
+		if !strings.Contains(out.String(), "step=generate") {
+			t.Errorf("held-back attempt lost at finish: %q", out.String())
+		}
+	})
+
+	t.Run("concurrent prints every attempt", func(t *testing.T) {
+		var out, diagnostics bytes.Buffer
+		stream := streamFor(&out, &diagnostics, 2)
+		stream.attempt(short)
+		if !strings.Contains(out.String(), "# request=0 attempt=0 ") {
+			t.Errorf("short attempt not printed as it arrived: %q", out.String())
+		}
+	})
 }

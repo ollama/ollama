@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -29,6 +30,8 @@ type flagOptions struct {
 	epochs       *int
 	maxTokens    *int
 	temperature  *float64
+	think        *bool
+	runner       *string
 	seed         *int
 	timeout      *int
 	prompt       *string
@@ -250,7 +253,10 @@ func benchmarkOptions(fOpt flagOptions) map[string]any {
 	if *fOpt.maxTokens > 0 {
 		options["num_predict"] = *fOpt.maxTokens
 	}
-	options["temperature"] = *fOpt.temperature
+	// Only an explicit -temperature overrides the model's recommended default.
+	if fOpt.temperature != nil {
+		options["temperature"] = *fOpt.temperature
+	}
 	if fOpt.seed != nil && *fOpt.seed > 0 {
 		options["seed"] = *fOpt.seed
 	}
@@ -278,19 +284,28 @@ func benchPromptContent(fOpt flagOptions, variation int, plan promptPlan) string
 
 // buildChatRequest builds a single-message benchmark request through the
 // model's chat template. plan is the calibrated prompt shape for generated
-// prompts; ignored for -p prompts.
+// prompts; ignored for -p prompts. An unset -think sends nothing, so the
+// server applies its own default; an unset -runner lets the server pick the
+// manifest-list variant.
 func buildChatRequest(model string, fOpt flagOptions, imgData api.ImageData, variation int, plan promptPlan) *api.ChatRequest {
 	msg := api.Message{Role: "user", Content: benchPromptContent(fOpt, variation, plan)}
 	if imgData != nil {
 		msg.Images = []api.ImageData{imgData}
 	}
 
-	return &api.ChatRequest{
+	req := &api.ChatRequest{
 		Model:     model,
 		Messages:  []api.Message{msg},
 		Options:   benchmarkOptions(fOpt),
 		KeepAlive: benchmarkKeepAlive(fOpt),
 	}
+	if fOpt.think != nil {
+		req.Think = &api.ThinkValue{Value: *fOpt.think}
+	}
+	if fOpt.runner != nil && *fOpt.runner != "" {
+		req.Runner = *fOpt.runner
+	}
+	return req
 }
 
 // maxPadTokens caps the filler a plan may carry. Past this the prompt says more
@@ -414,12 +429,13 @@ func calibratePrompt(measurePlan func(promptPlan) (int, error), model string, fO
 	}
 
 	plan.pad = targetTokens - bestTokens
+	// Pad letters only close the gap between whole problems; past the full set
+	// they would be filler standing in for prompt content.
+	if plan.words >= maxWords && plan.pad > 0 {
+		return promptPlan{}, fmt.Errorf("prompt target %d tokens is above the maximum coding prompt size %d tokens for model %q; use -prompt-tokens %d or less", targetTokens, bestTokens, model, bestTokens)
+	}
 	if plan.pad > maxPadTokens(targetTokens) {
-		if plan.words >= maxWords {
-			fmt.Fprintf(os.Stderr, "WARNING: prompt target %d tokens exceeds the problem set (~%d tokens); the prompt will use the full set\n", targetTokens, bestTokens)
-		} else {
-			fmt.Fprintf(os.Stderr, "WARNING: could not size a %d-token prompt for model %q within %d probes; falling back to %d tokens\n", targetTokens, model, maxCalibrationProbes, bestTokens)
-		}
+		fmt.Fprintf(os.Stderr, "WARNING: could not size a %d-token prompt for model %q within %d probes; falling back to %d tokens\n", targetTokens, model, maxCalibrationProbes, bestTokens)
 		plan.pad = 0
 		return plan, nil
 	}
@@ -586,8 +602,13 @@ func validateChatOptions(opts flagOptions) error {
 	if *opts.epochs < 1 || *opts.warmup < 0 || *opts.timeout <= 0 || chatConcurrency(opts) < 1 || chatRetries(opts) < 0 {
 		return errors.New("chat benchmark requires positive epochs, timeout, concurrency and nonnegative warmup, retries")
 	}
-	if *opts.epochs < chatConcurrency(opts) {
-		return errors.New("-epochs must be at least -concurrency")
+	if opts.runner != nil && *opts.runner != "" && opts.openaiURL != nil && *opts.openaiURL != "" {
+		return errors.New("-runner requires the native transport; OpenAI endpoints have no runner field")
+	}
+	// A final round that cannot fill every worker runs at a lower batch size
+	// but still counts toward wall time, which lowers the summary rates.
+	if *opts.epochs%chatConcurrency(opts) != 0 {
+		return errors.New("-epochs must be a multiple of -concurrency")
 	}
 	if *opts.keepAlive > 0 && chatConcurrency(opts) > 1 {
 		return errors.New("cold-load measurements (-k > 0) require -concurrency 1")
@@ -665,12 +686,37 @@ func benchmarkNativeModel(fOpt flagOptions, client *api.Client, model string, im
 	info := fetchModelInfo(infoCtx, client, model)
 	infoCancel()
 
+	// A tag that rejects the runner pin drops it for the rest of this model's
+	// run, so later requests pay no failed round trip. Concurrent workers
+	// share the decision.
+	var unpinned atomic.Bool
+	requestOpts := func() flagOptions {
+		opts := fOpt
+		if unpinned.Load() {
+			opts.runner = nil
+		}
+		return opts
+	}
+	unpin := func(err error) bool {
+		if !runnerPinRejected(fOpt, err) {
+			return false
+		}
+		if unpinned.CompareAndSwap(false, true) {
+			fmt.Fprintf(os.Stderr, "WARNING: server rejected -runner %q for %s; continuing without the runner pin\n", *fOpt.runner, model)
+		}
+		return true
+	}
+
 	var plan promptPlan
 	if *fOpt.promptTokens > 0 {
 		calCtx, cancel := context.WithTimeout(context.Background(), time.Duration(*fOpt.timeout)*time.Second)
 		var err error
 		plan, err = calibratePrompt(func(p promptPlan) (int, error) {
-			return measurePromptTokens(calCtx, client, model, fOpt, imgData, p)
+			tokens, err := measurePromptTokens(calCtx, client, model, requestOpts(), imgData, p)
+			if unpin(err) {
+				tokens, err = measurePromptTokens(calCtx, client, model, requestOpts(), imgData, p)
+			}
+			return tokens, err
 		}, model, fOpt)
 		cancel()
 		if err != nil {
@@ -679,11 +725,11 @@ func benchmarkNativeModel(fOpt flagOptions, client *api.Client, model string, im
 		}
 	}
 	one := func(ctx context.Context, variation int) chatSample {
-		req := buildChatRequest(model, fOpt, imgData, variation, plan)
-		if *fOpt.keepAlive <= 0 {
-			req.KeepAlive = &api.Duration{Duration: -1}
+		s := nativeChat(ctx, client, buildChatRequest(model, requestOpts(), imgData, variation, plan), *fOpt.debug)
+		if unpin(s.Err) {
+			s = nativeChat(ctx, client, buildChatRequest(model, requestOpts(), imgData, variation, plan), *fOpt.debug)
 		}
-		return nativeChat(ctx, client, req, *fOpt.debug)
+		return s
 	}
 	if err := warmupChat(fOpt, model, one); err != nil {
 		return err
@@ -704,10 +750,14 @@ func nativeChat(ctx context.Context, client *api.Client, req *api.ChatRequest, d
 	s := chatSample{Started: time.Now()}
 	var final *api.ChatResponse
 	var text strings.Builder
+	thinkingResponses := 0
 	s.Err = client.Chat(ctx, req, func(resp api.ChatResponse) error {
 		if resp.Message.Content != "" || resp.Message.Thinking != "" {
 			if s.TTFT == 0 {
 				s.TTFT = time.Since(s.Started)
+			}
+			if resp.Message.Thinking != "" {
+				thinkingResponses++
 			}
 			if debug {
 				text.WriteString(resp.Message.Thinking)
@@ -733,6 +783,9 @@ func nativeChat(ctx context.Context, client *api.Client, req *api.ChatRequest, d
 	}
 	s.PromptTokens, s.OutputTokens = final.PromptEvalCount, final.EvalCount
 	s.CachedPromptTokens, s.FinishReason = final.PromptEvalCachedCount, final.DoneReason
+	// api.Metrics has no thinking-token count, so reasoning is chunk-derived
+	// and approximate: a speculative engine emits several tokens per response.
+	s.ReasoningTokens, s.ReasoningSource = thinkingResponses, reasoningSourceChunks
 	cached := 0
 	if s.CachedPromptTokens != nil {
 		cached = *s.CachedPromptTokens
@@ -751,11 +804,20 @@ func nativeChat(ctx context.Context, client *api.Client, req *api.ChatRequest, d
 	return s
 }
 
+// runnerPinRejected reports whether err is the server refusing the -runner pin
+// because the tag has no variant for it; single-variant tags reject any pin.
+func runnerPinRejected(fOpt flagOptions, err error) bool {
+	var status api.StatusError
+	return fOpt.runner != nil && *fOpt.runner != "" && errors.As(err, &status) &&
+		status.StatusCode == http.StatusBadRequest &&
+		strings.HasPrefix(status.ErrorMessage, "no compatible manifest found for runners: ")
+}
+
 func warmupChat(opts flagOptions, model string, one func(context.Context, int) chatSample) error {
 	if chatConcurrency(opts) == 1 {
 		for request := range *opts.warmup {
 			run := runChatRequests(context.Background(), 1, 1, 0, 0,
-				time.Duration(*opts.timeout)*time.Second, 0, func(ctx context.Context, _, _ int) chatSample {
+				time.Duration(*opts.timeout)*time.Second, 0, nil, func(ctx context.Context, _, _ int) chatSample {
 					return one(ctx, request)
 				})
 			if run.Err != nil {
@@ -767,7 +829,7 @@ func warmupChat(opts flagOptions, model string, one func(context.Context, int) c
 		return nil
 	}
 	run := runChatRequests(context.Background(), *opts.warmup, chatConcurrency(opts), 0, 0,
-		time.Duration(*opts.timeout)*time.Second, 0, func(ctx context.Context, request, attempt int) chatSample {
+		time.Duration(*opts.timeout)*time.Second, 0, nil, func(ctx context.Context, request, attempt int) chatSample {
 			return one(ctx, request)
 		})
 	if run.Err != nil {
@@ -786,11 +848,12 @@ func benchmarkChatRequests(opts flagOptions, model string, out io.Writer, one fu
 	if *opts.keepAlive > 0 && (opts.openaiURL == nil || *opts.openaiURL == "") {
 		pause = time.Duration(*opts.keepAlive*float64(time.Second)) + 200*time.Millisecond
 	}
+	stream := chatRunStream{out: out, diagnostics: os.Stderr, model: model, opts: opts}
 	run := runChatRequests(context.Background(), *opts.epochs, chatConcurrency(opts), chatRetries(opts), *opts.maxTokens,
-		time.Duration(*opts.timeout)*time.Second, pause, func(ctx context.Context, request, attempt int) chatSample {
+		time.Duration(*opts.timeout)*time.Second, pause, stream.attempt, func(ctx context.Context, request, attempt int) chatSample {
 			return one(ctx, benchmarkPromptVariation(*opts.warmup, *opts.epochs, request, attempt))
 		})
-	return outputChatRun(out, os.Stderr, model, opts, run)
+	return stream.finish(run)
 }
 
 func unloadModel(client *api.Client, model string, timeout int) error {
@@ -829,6 +892,11 @@ type openaiMetrics struct {
 	ServerPredictedTokens int
 	CachedTokens          int
 	HasCachedTokens       bool
+
+	// Reasoning output. Chunk-derived counts are approximate: a speculative
+	// server emits several tokens per chunk.
+	ReasoningTokens    int
+	ReasoningFromUsage bool
 }
 
 func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt flagOptions, variation int, plan promptPlan, keepAlive *float64) (*openaiMetrics, error) {
@@ -840,9 +908,19 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 			{"role": "user", "content": benchPromptContent(fOpt, variation, plan)},
 		},
 	}
-	// Always sent. Omitting it lets each server pick its own default (Splash
-	// 1.0, Ollama 0.8), so a requested temperature of 0 would not be greedy.
-	body["temperature"] = *fOpt.temperature
+	// Sent when requested. An unset -temperature is omitted so the server
+	// applies the model's default; an explicit value stays explicit because
+	// servers disagree on their own defaults (Splash 1.0, Ollama 0.8), so a
+	// requested temperature of 0 must actually be greedy.
+	if fOpt.temperature != nil {
+		body["temperature"] = *fOpt.temperature
+	}
+	// Template-based OpenAI servers (vLLM, Splash, oMLX) take thinking control
+	// here. Ollama's own OpenAI endpoint ignores this field and maps
+	// reasoning_effort instead; for Ollama, use the native transport.
+	if fOpt.think != nil {
+		body["chat_template_kwargs"] = map[string]any{"enable_thinking": *fOpt.think}
+	}
 	if fOpt.seed != nil && *fOpt.seed > 0 {
 		body["seed"] = *fOpt.seed
 	}
@@ -883,9 +961,11 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 	var textOutput strings.Builder
 	var ttftOnce sync.Once
 	chunkTokens := 0
+	reasoningChunks := 0
 	var hasUsage, done bool
 
 	scanner := bufio.NewScanner(resp.Body)
+	// One event per line; a large delta can exceed bufio's 64 KiB default.
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -916,6 +996,10 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 				PromptTokensDetails *struct {
 					CachedTokens *int `json:"cached_tokens"`
 				} `json:"prompt_tokens_details"`
+				// Stock OpenAI; vLLM reports it.
+				CompletionTokensDetails *struct {
+					ReasoningTokens *int `json:"reasoning_tokens"`
+				} `json:"completion_tokens_details"`
 			} `json:"usage"`
 			// Splash. start_to_first_token excludes queueing; prefill.tokens
 			// excludes what the cache served.
@@ -954,7 +1038,11 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 			if reason := chunk.Choices[0].FinishReason; reason != "" {
 				metrics.FinishReason = reason
 			}
-			text := cmp.Or(chunk.Choices[0].Delta.Content, chunk.Choices[0].Delta.Reasoning, chunk.Choices[0].Delta.ReasoningContent)
+			delta := chunk.Choices[0].Delta
+			if delta.Reasoning != "" || delta.ReasoningContent != "" {
+				reasoningChunks++
+			}
+			text := cmp.Or(delta.Content, delta.Reasoning, delta.ReasoningContent)
 			if text != "" {
 				chunkTokens++
 				ttftOnce.Do(func() {
@@ -976,6 +1064,10 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 			if d := chunk.Usage.PromptTokensDetails; d != nil && d.CachedTokens != nil {
 				metrics.CachedTokens = *d.CachedTokens
 				metrics.HasCachedTokens = true
+			}
+			if d := chunk.Usage.CompletionTokensDetails; d != nil && d.ReasoningTokens != nil {
+				metrics.ReasoningTokens = *d.ReasoningTokens
+				metrics.ReasoningFromUsage = true
 			}
 		}
 
@@ -1020,6 +1112,9 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 	}
 	if !hasUsage {
 		metrics.CompletionTokens = chunkTokens
+	}
+	if !metrics.ReasoningFromUsage {
+		metrics.ReasoningTokens = reasoningChunks
 	}
 
 	return metrics, nil
@@ -1081,6 +1176,12 @@ func benchmarkOpenAI(fOpt flagOptions, models []string, out io.Writer) error {
 			s.Started, s.Finished = m.Started, m.Started.Add(m.TotalDuration)
 			s.TTFT, s.PromptTokens, s.OutputTokens = m.TTFT, m.PromptTokens, m.CompletionTokens
 			s.FinishReason, s.Text = m.FinishReason, m.Text
+			s.ReasoningTokens = m.ReasoningTokens
+			if m.ReasoningFromUsage {
+				s.ReasoningSource = reasoningSourceUsage
+			} else {
+				s.ReasoningSource = reasoningSourceChunks
+			}
 			if m.HasCachedTokens {
 				s.CachedPromptTokens = &m.CachedTokens
 			}
@@ -1126,11 +1227,15 @@ func readImage(filePath string) (api.ImageData, error) {
 }
 
 func main() {
+	// -think and -temperature distinguish unset from an explicit false or 0 by
+	// staying nil in flagOptions until flag.Visit sees them on the command
+	// line; unset sends nothing so the server default applies.
+	think := flag.Bool("think", false, "Request thinking on (true) or off (false); unset sends nothing and the server default applies. Over -openai this sends chat_template_kwargs, which Ollama's own OpenAI endpoint ignores: for Ollama, use the native transport")
+	temperature := flag.Float64("temperature", 0, "Temperature parameter (unset = server/model default)")
 	fOpt := flagOptions{
 		models:       flag.String("model", "", "Model to benchmark"),
 		epochs:       flag.Int("epochs", 6, "Number of epochs (iterations) per model"),
 		maxTokens:    flag.Int("max-tokens", 200, "Maximum tokens for model response"),
-		temperature:  flag.Float64("temperature", 0, "Temperature parameter"),
 		seed:         flag.Int("seed", 0, "Random seed"),
 		timeout:      flag.Int("timeout", 60*5, "Timeout in seconds (default 300s)"),
 		prompt:       flag.String("p", DefaultPrompt, "Prompt to use"),
@@ -1150,6 +1255,7 @@ func main() {
 		decisionMode: flag.String("decision-mode", "score", "Decision label policy: score reports accuracy; regression requires 100%"),
 		concurrency:  flag.Int("concurrency", 1, "Maximum in-flight requests (1 = serial)"),
 		retries:      flag.Int("retries", maxShortResponseRetries, "Retries for short chat responses (0 = no retries)"),
+		runner:       flag.String("runner", "", "Runner variant to pin for manifest-list models (native transport only; empty = server default)"),
 	}
 
 	flag.Usage = func() {
@@ -1164,6 +1270,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  bench -model gemma3 -openai http://localhost:11434/v1\n")
 	}
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "temperature":
+			fOpt.temperature = temperature
+		case "think":
+			fOpt.think = think
+		}
+	})
 	if *fOpt.decisionFile != "" {
 		flag.Visit(func(f *flag.Flag) {
 			switch f.Name {

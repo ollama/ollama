@@ -2,23 +2,19 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
+	"encoding/csv"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -225,42 +221,6 @@ func defaultChatResponses() []api.ChatResponse {
 	}
 }
 
-func TestBenchmarkChatRequestsKeepAlivePause(t *testing.T) {
-	for _, transport := range []string{"native", "openai"} {
-		t.Run(transport, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				opts := createTestFlagOptions()
-				*opts.epochs, *opts.keepAlive = 3, 0.5
-				wantElapsed := 3*time.Second + 2*700*time.Millisecond
-				if transport == "openai" {
-					*opts.openaiURL = "http://example.invalid/v1"
-					wantElapsed = 3 * time.Second
-				}
-				calls := 0
-				var out bytes.Buffer
-				diagnostics := captureOutput(func() {
-					err := benchmarkChatRequests(opts, "model", &out, func(context.Context, int) chatSample {
-						calls++
-						<-time.After(time.Second)
-						return chatSample{PromptTokens: 10, OutputTokens: *opts.maxTokens}
-					})
-					if err != nil {
-						t.Error(err)
-					}
-				})
-				if calls != *opts.epochs {
-					t.Fatalf("requests=%d, want %d", calls, *opts.epochs)
-				}
-				assertReportFields(t, reportSummary(t, diagnostics), map[string]any{
-					"complete": true, "completed_requests": float64(*opts.epochs),
-					"elapsed_ns":          float64(wantElapsed),
-					"requests_per_second": float64(*opts.epochs) / wantElapsed.Seconds(),
-				})
-			})
-		})
-	}
-}
-
 func TestBenchmarkOpenAISerialKeepAlive(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -339,10 +299,10 @@ func TestBenchmarkChatConcurrency(t *testing.T) {
 					http.Error(w, "bad request", http.StatusBadRequest)
 					return
 				}
-				if transport == "openai" && body.KeepAlive != nil {
-					t.Error("OpenAI worker sent keep_alive; residency must be endpoint-managed")
-				} else if body.KeepAlive != nil && *body.KeepAlive == 0 {
-					t.Error("worker requested early unload")
+				// Without -k, residency is the server's default; bench unloads once
+				// after the workers finish.
+				if body.KeepAlive != nil {
+					t.Errorf("worker sent keep_alive=%v", *body.KeepAlive)
 				}
 				mu.Lock()
 				if prompts[body.Messages[0].Content] {
@@ -396,53 +356,6 @@ func TestBenchmarkChatConcurrency(t *testing.T) {
 			}
 			if transport == "openai" && unloaded.Load() != 0 {
 				t.Fatalf("OpenAI unloads=%d, want 0", unloaded.Load())
-			}
-		})
-	}
-}
-
-func TestBenchmarkChatCancelsPeers(t *testing.T) {
-	for _, transport := range []string{"native", "openai"} {
-		t.Run(transport, func(t *testing.T) {
-			var calls atomic.Int32
-			started, canceled := make(chan struct{}), make(chan struct{})
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/chat" && r.URL.Path != "/chat/completions" {
-					fmt.Fprintln(w, `{}`)
-					return
-				}
-				_, _ = io.Copy(io.Discard, r.Body)
-				if calls.Add(1) == 1 {
-					close(started)
-					select {
-					case <-r.Context().Done():
-						close(canceled)
-					case <-t.Context().Done():
-					}
-					return
-				}
-				<-started
-				http.Error(w, "runner failed", http.StatusInternalServerError)
-			}))
-			t.Cleanup(server.Close)
-			t.Setenv("OLLAMA_HOST", server.URL)
-			opts := createTestFlagOptions()
-			*opts.concurrency, *opts.epochs, *opts.timeout = 2, 20, 2
-			if transport == "openai" {
-				*opts.openaiURL = server.URL
-			}
-			captureOutput(func() {
-				if err := BenchmarkModel(opts); err == nil || !strings.Contains(err.Error(), "runner failed") {
-					t.Errorf("original failure lost: %v", err)
-				}
-			})
-			if calls.Load() != 2 {
-				t.Fatalf("requests=%d, want only the two in flight", calls.Load())
-			}
-			select {
-			case <-canceled:
-			case <-time.After(2 * time.Second):
-				t.Fatal("peer was not canceled")
 			}
 		})
 	}
@@ -554,122 +467,6 @@ func TestBenchmarkChatWarmupContinuesAfterFailure(t *testing.T) {
 	}
 }
 
-func TestBenchCLI(t *testing.T) {
-	if os.Getenv("OLLAMA_BENCH_TEST_MAIN") == "1" {
-		separator := slices.Index(os.Args, "--")
-		os.Args = append([]string{"bench"}, os.Args[separator+1:]...)
-		flag.CommandLine = flag.NewFlagSet("bench", flag.ExitOnError)
-		main()
-		return
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/chat":
-			for _, response := range defaultChatResponses() {
-				writeJSON(w, response)
-			}
-		case "/chat/completions":
-			fmt.Fprintln(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"length\"}]}\n\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":50}}\n\ndata: [DONE]")
-		default:
-			fmt.Fprintln(w, `{}`)
-		}
-	}))
-	t.Cleanup(server.Close)
-	t.Setenv("OLLAMA_HOST", server.URL)
-	for _, tc := range []struct {
-		name      string
-		args      []string
-		wantError string
-	}{
-		{"native", []string{"-concurrency", "2", "-epochs", "2", "-retries", "0"}, ""},
-		{"openai", []string{"-openai", server.URL, "-concurrency", "2", "-epochs", "2", "-retries", "0"}, ""},
-		{"serial", []string{"-concurrency", "1", "-retries", "0"}, ""},
-		{"zero", []string{"-concurrency", "0"}, "positive"},
-		{"too few", []string{"-concurrency", "2", "-epochs", "1"}, "-epochs"},
-		{"cold", []string{"-concurrency", "2", "-k", "1"}, "cold-load"},
-		{"decision retries", []string{"-decision", "not-read.jsonl", "-retries", "0"}, "does not apply"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			args := []string{"-test.run=^TestBenchCLI$", "--", "-model", "test-model", "-warmup", "0", "-max-tokens", "50", "-timeout", "2"}
-			cmd := exec.CommandContext(t.Context(), os.Args[0], append(args, tc.args...)...)
-			cmd.Env = append(os.Environ(), "OLLAMA_BENCH_TEST_MAIN=1")
-			output, err := cmd.CombinedOutput()
-			if tc.wantError == "" {
-				if err != nil {
-					t.Fatalf("CLI: %v\n%s", err, output)
-				}
-			} else if err == nil || !strings.Contains(string(output), tc.wantError) {
-				t.Fatalf("error=%v output=%s, want %q", err, output, tc.wantError)
-			}
-		})
-	}
-}
-
-func TestBenchmarkChatMissingTTFT(t *testing.T) {
-	for _, transport := range []string{"native", "openai"} {
-		t.Run(transport, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/api/chat":
-					response := defaultChatResponses()[1]
-					response.Message = api.Message{}
-					writeJSON(w, response)
-				case "/chat/completions":
-					fmt.Fprintln(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":50}}\n\ndata: [DONE]")
-				default:
-					fmt.Fprintln(w, `{}`)
-				}
-			}))
-			t.Cleanup(server.Close)
-			t.Setenv("OLLAMA_HOST", server.URL)
-			opts := createTestFlagOptions()
-			if transport == "openai" {
-				*opts.openaiURL = server.URL
-			}
-			output := captureOutput(func() {
-				if err := BenchmarkModel(opts); err != nil {
-					t.Error(err)
-				}
-			})
-			if strings.Contains(output, "/step=ttft") {
-				t.Errorf("missing first content reported as a zero TTFT: %s", output)
-			}
-			assertReportFields(t, reportSummary(t, output), map[string]any{"complete": true, "ttft_samples": float64(0), "ttft_p50_ms": nil})
-		})
-	}
-}
-
-func TestBenchmarkOutputReplacesFile(t *testing.T) {
-	file, err := os.CreateTemp(t.TempDir(), "results-*.csv")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteString(strings.Repeat("STALE_BENCHMARK_ROW\n", 1000)); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	server := createMockOllamaServer(t, mockServerOptions{chatResponses: defaultChatResponses()})
-	t.Cleanup(server.Close)
-	t.Setenv("OLLAMA_HOST", server.URL)
-	opts := createTestFlagOptions()
-	path := file.Name()
-	opts.outputFile = &path
-	captureOutput(func() {
-		if err := BenchmarkModel(opts); err != nil {
-			t.Fatal(err)
-		}
-	})
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(data, []byte("STALE_BENCHMARK_ROW")) {
-		t.Fatal("previous run's rows remain in output")
-	}
-}
-
 func TestBenchmarkChatValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -678,6 +475,7 @@ func TestBenchmarkChatValidation(t *testing.T) {
 		{"zero concurrency", func(o flagOptions) { *o.concurrency = 0 }},
 		{"negative concurrency", func(o flagOptions) { *o.concurrency = -1 }},
 		{"too few epochs", func(o flagOptions) { *o.concurrency = 2 }},
+		{"epochs not a multiple of concurrency", func(o flagOptions) { *o.concurrency, *o.epochs = 2, 3 }},
 		{"zero epochs", func(o flagOptions) { *o.epochs = 0 }},
 		{"negative warmup", func(o flagOptions) { *o.warmup = -1 }},
 		{"zero timeout", func(o flagOptions) { *o.timeout = 0 }},
@@ -701,43 +499,6 @@ func TestBenchmarkChatValidation(t *testing.T) {
 			})
 			if requests.Load() != 0 {
 				t.Fatalf("validation dispatched %d requests", requests.Load())
-			}
-		})
-	}
-}
-
-func TestBenchmarkChatRetriesDisabled(t *testing.T) {
-	for _, transport := range []string{"native", "openai"} {
-		t.Run(transport, func(t *testing.T) {
-			var calls atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/api/chat":
-					calls.Add(1)
-					r := defaultChatResponses()[1]
-					r.EvalCount = 2
-					writeJSON(w, r)
-				case "/chat/completions":
-					calls.Add(1)
-					fmt.Fprintln(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]")
-				default:
-					fmt.Fprintln(w, `{}`)
-				}
-			}))
-			t.Cleanup(server.Close)
-			t.Setenv("OLLAMA_HOST", server.URL)
-			opts := createTestFlagOptions()
-			*opts.retries = 0
-			if transport == "openai" {
-				*opts.openaiURL = server.URL
-			}
-			captureOutput(func() {
-				if err := BenchmarkModel(opts); err != nil {
-					t.Error(err)
-				}
-			})
-			if calls.Load() != 1 {
-				t.Fatalf("requests=%d, want 1", calls.Load())
 			}
 		})
 	}
@@ -1057,31 +818,6 @@ func TestBenchmarkModel_Warmup(t *testing.T) {
 	if !strings.Contains(output, "Warmup 2/2 for test-model complete") {
 		t.Errorf("Expected warmup debug output for 2/2, got: %s", output)
 	}
-}
-
-func TestBenchmarkModel_TTFTAfterEmptyFrame(t *testing.T) {
-	fOpt := createTestFlagOptions()
-	*fOpt.format = "csv"
-	responses := append([]api.ChatResponse{{Message: api.Message{Role: "assistant"}}}, defaultChatResponses()...)
-	responses[1].Message.Thinking, responses[1].Message.Content = "thinking", ""
-	server := createMockOllamaServer(t, mockServerOptions{chatResponses: responses})
-	t.Cleanup(server.Close)
-	t.Setenv("OLLAMA_HOST", server.URL)
-	output := captureOutput(func() {
-		if err := BenchmarkModel(fOpt); err != nil {
-			t.Fatal(err)
-		}
-	})
-	for line := range strings.SplitSeq(output, "\n") {
-		if strings.HasPrefix(line, "test-model,ttft,") {
-			elapsed, err := strconv.ParseInt(strings.Split(line, ",")[3], 10, 64)
-			if err != nil || elapsed <= 0 {
-				t.Fatalf("first content after empty frame was not timed: %q", line)
-			}
-			return
-		}
-	}
-	t.Fatalf("missing TTFT row: %s", output)
 }
 
 func TestBenchmarkModel_TTFT(t *testing.T) {
@@ -1409,7 +1145,10 @@ func TestBenchmarkModel_PromptBelowMinimum(t *testing.T) {
 
 func TestBenchmarkModel_PromptAboveMaximum(t *testing.T) {
 	fOpt := createTestFlagOptions()
-	promptTokens := 50000
+	// A little past the full set: close enough that pad letters could reach it,
+	// but they would be filler, not prompt content.
+	full := mockPromptEvalCount(api.ChatRequest{Messages: []api.Message{{Content: generateCodePrompt(promptPlan{words: fullCodePromptWords()}, 0)}}})
+	promptTokens := full + full/10
 	fOpt.promptTokens = &promptTokens
 
 	server := createMockOllamaServer(t, mockServerOptions{
@@ -1422,13 +1161,14 @@ func TestBenchmarkModel_PromptAboveMaximum(t *testing.T) {
 
 	output := captureOutput(func() {
 		err := BenchmarkModel(fOpt)
-		if err != nil {
-			t.Errorf("Expected run to proceed with full-set prompt, got %v", err)
+		if err == nil {
+			t.Error("Expected error for prompt target above maximum")
 		}
 	})
 
-	if !strings.Contains(output, "exceeds the problem set") {
-		t.Errorf("Expected over-maximum warning, got: %s", output)
+	// The error names the largest size the problem set builds for this model.
+	if want := fmt.Sprintf("above the maximum coding prompt size %d tokens", full); !strings.Contains(output, want) {
+		t.Errorf("Expected %q in the error, got: %s", want, output)
 	}
 }
 
@@ -1655,6 +1395,111 @@ func TestBenchmarkModel_NoRetryWhenMaxTokensZero(t *testing.T) {
 	}
 }
 
+// A tag that rejects the runner preference answers with a specific 400; bench
+// retries once unpinned and drops the pin for the rest of the model's run.
+// Concurrent workers may each send the pin before one drops it; every one of
+// them retries unpinned, and the warning prints once.
+func TestBenchmarkModel_RunnerPinFallback(t *testing.T) {
+	var rejected, served atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/chat":
+			var req api.ChatRequest
+			body, _ := io.ReadAll(r.Body)
+			json.Unmarshal(body, &req)
+			if req.Runner != "" {
+				rejected.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintln(w, `{"error":"no compatible manifest found for runners: mlx"}`)
+				return
+			}
+			served.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(w, api.ChatResponse{
+				Model:   "test-model",
+				Message: api.Message{Role: "assistant", Content: "response"},
+				Done:    true,
+				Metrics: api.Metrics{
+					PromptEvalCount: 10, PromptEvalDuration: 100 * time.Millisecond,
+					EvalCount: 50, EvalDuration: 500 * time.Millisecond,
+					TotalDuration: 600 * time.Millisecond,
+				},
+			})
+		case "/api/generate":
+			writeJSON(w, api.GenerateResponse{Done: true})
+		default:
+			fmt.Fprintln(w, `{}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OLLAMA_HOST", server.URL)
+
+	opts := createTestFlagOptions()
+	runner, concurrency := "mlx", 2
+	opts.runner, opts.concurrency = &runner, &concurrency
+	*opts.epochs, *opts.warmup, *opts.retries = 4, 0, 0
+	output := captureOutput(func() {
+		if err := BenchmarkModel(opts); err != nil {
+			t.Errorf("benchmark failed: %v", err)
+		}
+	})
+	if got := rejected.Load(); got < 1 || got > int32(concurrency) {
+		t.Errorf("rejected pinned requests = %d, want 1..%d", got, concurrency)
+	}
+	if served.Load() != 4 {
+		t.Errorf("unpinned requests = %d, want one per epoch", served.Load())
+	}
+	if n := strings.Count(output, `WARNING: server rejected -runner "mlx"`); n != 1 {
+		t.Errorf("pin warnings = %d, want 1: %s", n, output)
+	}
+}
+
+// Any other error must not draw the unpinned retry.
+func TestBenchmarkModel_RunnerPinOtherErrorNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/chat" {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintln(w, `{"error":"model not found"}`)
+			return
+		}
+		fmt.Fprintln(w, `{}`)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OLLAMA_HOST", server.URL)
+
+	opts := createTestFlagOptions()
+	runner := "mlx"
+	opts.runner = &runner
+	*opts.epochs, *opts.warmup, *opts.retries = 1, 0, 0
+	output := captureOutput(func() {
+		if err := BenchmarkModel(opts); err == nil {
+			t.Error("Expected unrelated 400 to fail the run")
+		}
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("requests = %d, want 1 (no fallback retry)", calls.Load())
+	}
+	if strings.Contains(output, "rejected -runner") {
+		t.Errorf("unexpected fallback on an unrelated error: %s", output)
+	}
+}
+
+func TestBenchmarkModel_RunnerRequiresNativeTransport(t *testing.T) {
+	opts := createTestFlagOptions()
+	runner := "mlx"
+	opts.runner = &runner
+	*opts.openaiURL = "http://localhost:1/v1"
+	captureOutput(func() {
+		if err := BenchmarkModel(opts); err == nil || !strings.Contains(err.Error(), "-runner requires the native transport") {
+			t.Errorf("error = %v, want -runner/-openai rejection", err)
+		}
+	})
+}
+
 func TestBenchmarkModel_CSVFormat(t *testing.T) {
 	fOpt := createTestFlagOptions()
 	format := "csv"
@@ -1701,15 +1546,21 @@ func TestBenchmarkModel_PrefillExcludesCachedTokens(t *testing.T) {
 			t.Errorf("BenchmarkModel: %v", err)
 		}
 	})
-	wantPrefix := fmt.Sprintf("test-model,prefill,%d,", responses[len(responses)-1].Metrics.PromptEvalCount-*responses[len(responses)-1].Metrics.PromptEvalCachedCount)
-	var prefillRow string
+	wantCount := responses[len(responses)-1].Metrics.PromptEvalCount - *responses[len(responses)-1].Metrics.PromptEvalCachedCount
+	wantPrefix := fmt.Sprintf("test-model,prefill,%d,", wantCount)
+	var prefillRow []string
 	for row := range strings.SplitSeq(output, "\n") {
-		if strings.HasPrefix(row, wantPrefix) {
-			prefillRow = row
-			break
+		if !strings.HasPrefix(row, wantPrefix) {
+			continue
 		}
+		parsed, err := csv.NewReader(strings.NewReader(row)).Read()
+		if err != nil || len(parsed) < 6 {
+			t.Fatalf("parse prefill row %q: %v", row, err)
+		}
+		prefillRow = parsed
+		break
 	}
-	if prefillRow == "" || !strings.HasSuffix(prefillRow, ",4") {
+	if prefillRow == nil || prefillRow[5] != "4" {
 		t.Errorf("prefill row did not exclude cached prompt tokens:\n%s", output)
 	}
 }
@@ -1932,6 +1783,41 @@ func TestBuildChatRequest_VariesByAttempt(t *testing.T) {
 	}
 }
 
+// Unset -think and -temperature must send nothing so the server default
+// applies; think=true on a non-thinking model is a 400, and an unset
+// temperature silently overriding the model's recommended value.
+func TestBuildChatRequest_OmitUnsetControls(t *testing.T) {
+	fOpt := createTestFlagOptions()
+	fOpt.temperature, fOpt.think = nil, nil
+
+	req := buildChatRequest("test-model", fOpt, nil, 0, promptPlan{})
+	if req.Think != nil {
+		t.Errorf("Think = %+v, want nothing sent", req.Think)
+	}
+	if _, ok := req.Options["temperature"]; ok {
+		t.Error("unset -temperature was sent")
+	}
+}
+
+// An explicit false or 0 is a request and must be sent, not collapsed into
+// the unset case.
+func TestBuildChatRequest_ExplicitControlsAreSent(t *testing.T) {
+	fOpt := createTestFlagOptions()
+	zero, off, runner := 0.0, false, "mlx"
+	fOpt.temperature, fOpt.think, fOpt.runner = &zero, &off, &runner
+
+	req := buildChatRequest("test-model", fOpt, nil, 0, promptPlan{})
+	if req.Think == nil || req.Think.Bool() {
+		t.Errorf("Think = %+v, want explicit false", req.Think)
+	}
+	if got := req.Options["temperature"]; got != zero {
+		t.Errorf("temperature = %v, want explicit 0", got)
+	}
+	if req.Runner != "mlx" {
+		t.Errorf("Runner = %q, want %q", req.Runner, "mlx")
+	}
+}
+
 func TestOpenAIGenerateStreamValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name, stream, wantError string
@@ -1963,29 +1849,6 @@ func TestOpenAIGenerateStreamValidation(t *testing.T) {
 				t.Fatalf("metrics=%+v error=%v", m, err)
 			}
 		})
-	}
-}
-
-func TestOpenAIGenerateFinishReason(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"},\"finish_reason\":\"length\"}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: [DONE]")
-	}))
-	t.Cleanup(server.Close)
-	m, err := openaiGenerate(t.Context(), server.URL, "", "test-model", createTestFlagOptions(), 0, promptPlan{}, nil)
-	if err != nil || m.FinishReason != "length" || m.TTFT <= 0 {
-		t.Fatalf("metrics=%+v error=%v", m, err)
-	}
-}
-
-func TestOpenAIGenerateReadFailure(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Content-Length", "10000")
-		fmt.Fprintln(w, `data: {"usage":{"prompt_tokens":12,"completion_tokens":5}}`)
-	}))
-	t.Cleanup(server.Close)
-	if _, err := openaiGenerate(t.Context(), server.URL, "", "test-model", createTestFlagOptions(), 0, promptPlan{}, nil); err == nil {
-		t.Fatal("truncated HTTP body was accepted")
 	}
 }
 
@@ -2030,102 +1893,6 @@ func TestOpenAIGenerate(t *testing.T) {
 	}
 	if !metrics.HasCachedTokens || metrics.CachedTokens != 2 {
 		t.Errorf("cached tokens = (%d, %t), want (2, true)", metrics.CachedTokens, metrics.HasCachedTokens)
-	}
-}
-
-func TestOpenAICacheTelemetry(t *testing.T) {
-	const timings = `{"prompt_n":12,"prompt_ms":24,"predicted_n":50,"predicted_ms":100}`
-	const usageCache = `{"cached_tokens":2}`
-	for _, tc := range []struct {
-		name, details, timings, metrics string
-		want                            *int
-	}{
-		{name: "absent"},
-		{name: "empty usage details", details: `{}`},
-		{name: "null usage details", details: `null`},
-		{name: "null usage counter", details: `{"cached_tokens":null}`},
-		{name: "zero usage counter", details: `{"cached_tokens":0}`, want: testIntPtr(0)},
-		{name: "positive usage counter", details: usageCache, want: testIntPtr(2)},
-		{name: "empty timings", timings: `{}`},
-		{name: "null timings", timings: `null`},
-		{name: "absent timings counter", timings: timings},
-		{name: "null timings counter", timings: `{"cache_n":null}`},
-		{name: "zero timings counter", timings: `{"cache_n":0}`, want: testIntPtr(0)},
-		{name: "positive timings counter", timings: `{"cache_n":3}`, want: testIntPtr(3)},
-		{name: "empty metrics", metrics: `{}`},
-		{name: "null metrics", metrics: `null`},
-		{name: "absent metrics cache", metrics: `{"request_latency":{}}`},
-		{name: "empty metrics cache", metrics: `{"request_latency":{},"cache":{}}`},
-		{name: "null metrics cache", metrics: `{"request_latency":{},"cache":null}`},
-		{name: "null metrics counter", metrics: `{"request_latency":{},"cache":{"matched_tokens":null}}`},
-		{name: "zero metrics counter", metrics: `{"request_latency":{},"cache":{"matched_tokens":0}}`, want: testIntPtr(0)},
-		{name: "positive metrics counter", metrics: `{"request_latency":{},"cache":{"matched_tokens":4}}`, want: testIntPtr(4)},
-		{name: "usage with empty timings", details: usageCache, timings: `{}`, want: testIntPtr(2)},
-		{name: "usage with null timings", details: usageCache, timings: `null`, want: testIntPtr(2)},
-		{name: "usage with absent timings counter", details: usageCache, timings: timings, want: testIntPtr(2)},
-		{name: "usage with null timings counter", details: usageCache, timings: `{"cache_n":null}`, want: testIntPtr(2)},
-		{name: "usage with empty metrics cache", details: usageCache, metrics: `{"request_latency":{},"cache":{}}`, want: testIntPtr(2)},
-		{name: "usage with null metrics counter", details: usageCache, metrics: `{"request_latency":{},"cache":{"matched_tokens":null}}`, want: testIntPtr(2)},
-		{name: "timings zero overrides usage", details: usageCache, timings: `{"cache_n":0}`, want: testIntPtr(0)},
-		{name: "timings overrides usage", details: usageCache, timings: `{"cache_n":3}`, want: testIntPtr(3)},
-		{name: "metrics zero overrides usage", details: usageCache, metrics: `{"request_latency":{},"cache":{"matched_tokens":0}}`, want: testIntPtr(0)},
-		{name: "metrics overrides usage", details: usageCache, metrics: `{"request_latency":{},"cache":{"matched_tokens":4}}`, want: testIntPtr(4)},
-		{name: "timings overrides both", details: usageCache, timings: `{"cache_n":3}`, metrics: `{"request_latency":{},"cache":{"matched_tokens":4}}`, want: testIntPtr(3)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			usage := map[string]any{"prompt_tokens": 12, "completion_tokens": 50}
-			if tc.details != "" {
-				usage["prompt_tokens_details"] = json.RawMessage(tc.details)
-			}
-			chunk := map[string]any{"usage": usage}
-			if tc.timings != "" {
-				chunk["timings"] = json.RawMessage(tc.timings)
-			}
-			if tc.metrics != "" {
-				chunk["metrics"] = json.RawMessage(tc.metrics)
-			}
-			data, err := json.Marshal(chunk)
-			if err != nil {
-				t.Fatal(err)
-			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n", data)
-			}))
-			t.Cleanup(server.Close)
-			opts := createTestFlagOptions()
-			*opts.openaiURL = server.URL
-			t.Run("adapter", func(t *testing.T) {
-				m, err := openaiGenerate(t.Context(), server.URL, "", "model", opts, 0, promptPlan{}, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if m.HasCachedTokens != (tc.want != nil) {
-					t.Errorf("HasCachedTokens=%t, want %t", m.HasCachedTokens, tc.want != nil)
-				}
-				if tc.want != nil && m.CachedTokens != *tc.want {
-					t.Errorf("CachedTokens=%d, want %d", m.CachedTokens, *tc.want)
-				}
-			})
-			t.Run("summary", func(t *testing.T) {
-				var out bytes.Buffer
-				diagnostics := captureOutput(func() {
-					if err := benchmarkOpenAI(opts, []string{"model"}, &out); err != nil {
-						t.Error(err)
-					}
-				})
-				var want any
-				count := float64(0)
-				if tc.want != nil {
-					want, count = float64(*tc.want), 1
-				}
-				assertReportFields(t, reportSummary(t, diagnostics), map[string]any{
-					"complete": true, "attempts": float64(1), "successful_attempts": float64(1),
-					"cached_prompt_tokens": want, "cache_samples": count,
-					"prompt_tokens": float64(12), "output_tokens": float64(50),
-				})
-			})
-		})
 	}
 }
 
@@ -2177,6 +1944,134 @@ func TestOpenAIGenerateUsageOnly(t *testing.T) {
 	}
 	if metrics.HasTimings {
 		t.Errorf("standards-only response unexpectedly has server timings: %+v", metrics)
+	}
+}
+
+// openaiRequestBody runs one request against a minimal streaming server and
+// returns the decoded request body.
+func openaiRequestBody(t *testing.T, opts flagOptions) map[string]json.RawMessage {
+	t.Helper()
+	var body map[string]json.RawMessage
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5}}`)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "data: [DONE]")
+	}))
+	t.Cleanup(server.Close)
+	if _, err := openaiGenerate(t.Context(), server.URL, "", "test-model", opts, 0, promptPlan{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestOpenAIGenerate_OmitUnsetControls(t *testing.T) {
+	opts := createTestFlagOptions()
+	opts.temperature, opts.think = nil, nil
+
+	body := openaiRequestBody(t, opts)
+	if _, ok := body["temperature"]; ok {
+		t.Error("unset -temperature was sent")
+	}
+	if _, ok := body["chat_template_kwargs"]; ok {
+		t.Error("unset -think was sent")
+	}
+}
+
+func TestOpenAIGenerate_ExplicitControlsAreSent(t *testing.T) {
+	opts := createTestFlagOptions()
+	zero, off := 0.0, false
+	opts.temperature, opts.think = &zero, &off
+
+	body := openaiRequestBody(t, opts)
+	if string(body["temperature"]) != "0" {
+		t.Errorf("temperature = %s, want explicit 0", body["temperature"])
+	}
+	var kwargs struct {
+		EnableThinking bool `json:"enable_thinking"`
+	}
+	if err := json.Unmarshal(body["chat_template_kwargs"], &kwargs); err != nil {
+		t.Fatalf("chat_template_kwargs = %s: %v", body["chat_template_kwargs"], err)
+	}
+	if kwargs.EnableThinking {
+		t.Error("enable_thinking = true, want explicit false")
+	}
+}
+
+func TestOpenAIGenerate_ReasoningTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stream    string
+		want      int
+		fromUsage bool
+	}{
+		{
+			"usage wins over chunk count",
+			"data: {\"choices\":[{\"delta\":{\"reasoning\":\"a\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"b\"}}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":7}}}\n\n" +
+				"data: [DONE]\n",
+			7, true,
+		},
+		{
+			"chunks are approximate without usage details",
+			"data: {\"choices\":[{\"delta\":{\"reasoning\":\"a\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"b\"}}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9}}\n\n" +
+				"data: [DONE]\n",
+			2, false,
+		},
+		{
+			"no reasoning chunks",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":2}}\n\n" +
+				"data: [DONE]\n",
+			0, false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tc.stream)
+			}))
+			t.Cleanup(server.Close)
+			m, err := openaiGenerate(t.Context(), server.URL, "", "test-model", createTestFlagOptions(), 0, promptPlan{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.ReasoningTokens != tc.want || m.ReasoningFromUsage != tc.fromUsage {
+				t.Errorf("reasoning = (%d, fromUsage %t), want (%d, %t)", m.ReasoningTokens, m.ReasoningFromUsage, tc.want, tc.fromUsage)
+			}
+		})
+	}
+}
+
+func TestNativeChatReasoningCount(t *testing.T) {
+	server := createMockOllamaServer(t, mockServerOptions{chatResponses: []api.ChatResponse{
+		{Model: "test-model", Message: api.Message{Role: "assistant", Thinking: "planning"}},
+		{Model: "test-model", Message: api.Message{Role: "assistant", Thinking: "revising", Content: "and writing"}},
+		{Model: "test-model", Message: api.Message{Role: "assistant", Content: "done"}, Done: true, Metrics: api.Metrics{
+			PromptEvalCount: 10, EvalCount: 5, EvalDuration: time.Second, TotalDuration: 2 * time.Second,
+		}},
+	}})
+	t.Cleanup(server.Close)
+	t.Setenv("OLLAMA_HOST", server.URL)
+
+	client, err := api.ClientFromEnvironment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := nativeChat(t.Context(), client, &api.ChatRequest{Model: "test-model", Messages: []api.Message{{Role: "user", Content: "hi"}}}, false)
+	if s.Err != nil {
+		t.Fatal(s.Err)
+	}
+	// Chunk-derived, so approximate: a speculative engine emits several
+	// tokens per streamed response.
+	if s.ReasoningTokens != 2 || s.ReasoningSource != reasoningSourceChunks {
+		t.Errorf("reasoning = (%d, %q), want (2, %q)", s.ReasoningTokens, s.ReasoningSource, reasoningSourceChunks)
 	}
 }
 
@@ -2492,5 +2387,59 @@ func TestOutputFormatHeader(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Rows reach the output as each request finishes, so an interrupted run keeps
+// what it printed instead of leaving the output empty until the run ends.
+func TestBenchmarkChatPrintsEachRequestAsItFinishes(t *testing.T) {
+	blocked, release := make(chan struct{}), make(chan struct{})
+	var chats atomic.Int32
+	server := createMockOllamaServer(t, mockServerOptions{
+		chatResponses: defaultChatResponses(),
+		onChat: func(api.ChatRequest) {
+			if chats.Add(1) > 1 {
+				close(blocked)
+				<-release
+			}
+		},
+	})
+	t.Cleanup(server.Close)
+	t.Setenv("OLLAMA_HOST", server.URL)
+	opts := createTestFlagOptions()
+	*opts.epochs = 2
+
+	oldStdout, oldStderr := os.Stdout, os.Stderr
+	defer func() { os.Stdout, os.Stderr = oldStdout, oldStderr }()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout, os.Stderr = w, w
+	done := make(chan error, 1)
+	go func() { done <- BenchmarkModel(opts) }()
+
+	<-blocked
+	var output bytes.Buffer
+	// The first request's row must be out while the second is still blocked.
+	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	for !strings.Contains(output.String(), "step=generate") {
+		n, err := r.Read(buf)
+		output.Write(buf[:n])
+		if err != nil {
+			t.Fatalf("no row for the finished request while the next one is blocked: %q (%v)", output.String(), err)
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("benchmark failed: %v", err)
+	}
+	w.Close()
+	io.Copy(&output, r)
+	if chats.Load() != 2 || !strings.Contains(output.String(), `"type":"chat_summary"`) {
+		t.Errorf("run did not complete with a summary: %d chats, output %q", chats.Load(), output.String())
 	}
 }

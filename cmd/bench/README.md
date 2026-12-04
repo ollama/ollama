@@ -71,10 +71,31 @@ problems.
 Limits:
 
  * a target below the smallest single problem is an error -- use `-p` instead
- * a target above what the problem set can build (~15-25k tokens, tokenizer
-   dependent) warns and uses the full set, which stays under N
+ * a target above what the full problem set measures (~15-25k tokens, tokenizer
+   dependent) is an error that names the largest size the model can take
  * a request whose prompt size differs from N warns, since a size that moves
    after sizing leaves the prefill numbers incomparable
+
+### Thinking, Temperature And Runner Control
+
+`-think` (or `-think=false`) sends an explicit thinking request on both
+transports; when the flag is absent nothing is sent and each server applies
+its own default (Ollama enables thinking on thinking-capable models). Over
+`-openai` the request carries `chat_template_kwargs: {"enable_thinking": ...}`,
+which template-based servers (vLLM, Splash, oMLX) honor. Ollama's own OpenAI
+endpoint ignores that field and maps `reasoning_effort` instead, so for Ollama
+use the native transport. The per-attempt REASONING_TOKENS/REASONING_SOURCE
+columns are the evidence for whether the server actually obeyed.
+
+`-temperature` is sent only when given on the command line; an unset flag lets
+the model's recommended default apply, and an explicit value (including 0) is
+always sent.
+
+`-runner` pins the runner variant of a manifest-list tag on the native
+transport, so a tag that gains a second variant cannot silently reroute a run.
+Single-variant tags reject the preference with a 400; bench retries the request
+once without the pin, warns on stderr, and drops the pin for the rest of that
+model's run. `-runner` cannot be combined with `-openai`.
 
 ### Concurrent Chat
 
@@ -92,7 +113,9 @@ model. Increasing it can increase memory use.
 `-concurrency` is the maximum number of in-flight requests. Workers start
 together and each sends another request when its previous one finishes.
 `-epochs` is the total logical request count per model, not a count per worker;
-it must be at least concurrency. `-warmup` remains a total request count and uses
+it must be a multiple of `-concurrency`: a last round that cannot fill every
+worker runs at a lower batch size but still counts toward wall time, which
+lowers the summary rates. `-warmup` remains a total request count and uses
 the same concurrency limit. All warmups finish before timing starts. Use at least
 one warmup per worker when measuring scaling. Models run sequentially.
 Serial warmup failures print a warning and do not stop later warmups or measured
@@ -190,7 +213,9 @@ use bench in score mode with the broad corpus to evaluate model quality.
 | -model	| Comma-separated list of models to benchmark	| (required)		|
 | -epochs | Total chat requests per model; corpus passes in decision mode | 6 |
 | -max-tokens	| Maximum tokens for model response		| 200			|
-| -temperature	| Temperature parameter				| 0.0			|
+| -think	| Request thinking on or off; unset sends nothing and the server default applies	| unset		|
+| -temperature	| Temperature parameter; unset = server/model default, an explicit value (including 0) is always sent	| unset		|
+| -runner	| Pin the runner variant for manifest-list models (native transport only; empty = server default)	| ""		|
 | -seed		| Random seed					| 0 (random)		|
 | -timeout	| Timeout in seconds				| 300			|
 | -p		| Prompt text					| (default story prompt)	|
@@ -242,7 +267,8 @@ benchstat before.bench after.bench
 
 ### CSV Format
 
-Machine-readable comma-separated values:
+Machine-readable comma-separated values (the per-attempt columns described
+below are omitted here):
 
 ```
 NAME,STEP,COUNT,NS_PER_COUNT,TOKEN_PER_SEC,CACHED_PROMPT_COUNT
@@ -254,18 +280,33 @@ gemma3,load,1,1500000000,0,
 gemma3,total,1,2861047625,0,
 ```
 
-Concurrent chat CSV appends these columns to the existing six:
+Chat CSV appends these per-attempt columns to the existing six, serial runs
+included:
 
 ```
-CONCURRENCY,REQUEST,ATTEMPT,STATUS,FINISH_REASON,ERROR,PROMPT_TOKENS,OUTPUT_TOKENS,CLIENT_LATENCY_NS,TTFT_NS
+CONCURRENCY,REQUEST,ATTEMPT,STATUS,FINISH_REASON,ERROR,PROMPT_TOKENS,OUTPUT_TOKENS,CLIENT_LATENCY_NS,TTFT_NS,REASONING_TOKENS,REASONING_SOURCE
 ```
 
-Request and attempt indices are zero-based. Each metric row carries its attempt's
-metadata; failed attempts have error rows. Missing cache/first-content telemetry
-uses blank fields, not invented zero measurements. Model metadata remains a
-`#` comment; skip comment lines when reading CSV.
+Request and attempt indices are zero-based. Each metric row carries its
+attempt's metadata; failed attempts have error rows. Serial runs keep their
+historical row selection -- the final successful attempt of each request plus
+failed attempts -- so columns 0-5 read the same as before. Missing
+cache/first-content telemetry uses blank fields, not invented zero
+measurements. Model metadata remains a `#` comment; skip comment lines when
+reading CSV.
+
+REASONING_SOURCE names where the reasoning count came from: `usage`
+(`usage.completion_tokens_details.reasoning_tokens`) or `chunks` (counted from
+streamed reasoning/thinking deltas, approximate on speculative engines: a
+chunk is not one token). A count of zero with a named source is evidence the
+request did not reason; a blank source means the attempt failed before
+reporting.
 
 ### Chat Run Summary
+
+Metric rows and the `-debug` response text print as each request finishes,
+so an interrupted run keeps what it printed so far. Run-wide messages and the
+summary wait for the end of the run.
 
 Every measured chat run writes one JSON object with `type: "chat_summary"` to
 stderr, alongside any diagnostics. It records the model/API, requested and peak
@@ -286,8 +327,12 @@ attempts, not logical requests spanning retries. `ttft_p50_ms`/`ttft_p95_ms` use
 only attempts with first-content timestamps. Both include sample counts; absent
 measurements are JSON null. `cached_prompt_tokens` sums only reported cache counts
 and `cache_samples` names how many attempts reported them; no telemetry is null.
-Short-response and prompt-size-drift counts expose mismatched work. Compare these
-counts and token totals before interpreting a throughput change.
+`reasoning_tokens` sums per-attempt reasoning counts, `reasoning_samples` names
+how many attempts reported one, and `approximate_reasoning_tokens` is the
+chunk-derived portion; compare these across lanes told the same `-think` value
+to verify the servers actually obeyed. Short-response and prompt-size-drift
+counts expose mismatched work. Compare these counts and token totals before
+interpreting a throughput change.
 
 ## Metrics Explained
 
