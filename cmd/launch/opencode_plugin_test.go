@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -59,12 +58,7 @@ case "$1 $2 $3" in
   '--version  ') printf '%s\n' "$OLLAMA_OPENCODE_TEST_VERSION" ;;
   'service get ') printf '%s\n' '{"port":49375}' ;;
   'plugin list ') printf '%s\n' 'ollama.integration  0.1.1  test-installed-plugin' ;;
-  'debug config '|'api GET /api/config?'*) printf '%s\n' "$OLLAMA_OPENCODE_TEST_CONFIG" ;;
-  'api POST /api/rpc/ollama.setup/defaultModel?'*) printf '%s\n' "$OLLAMA_OPENCODE_TEST_PREFERRED" ;;
-  'api GET /api/model?'*)
-    printf '{"location":{"directory":"%s"},"data":[{"providerID":"ollama","id":"example-model:latest","enabled":true}]}\n' "$(pwd -P)" ;;
-  'api session.create --data')
-    printf '{"data":{"id":"ses_example","location":{"directory":"%s"},"model":{"providerID":"ollama","id":"example-model:latest"}}}\n' "$(pwd -P)" ;;
+  'debug config ') printf '%s\n' "$OLLAMA_OPENCODE_TEST_CONFIG" ;;
   'models  ')
     if [ -f "$log/pulled" ] && { [ -n "$temporary" ] || [ "$OLLAMA_OPENCODE_TEST_STALE" = false ]; }; then
       printf '%s\n' 'ollama/example-model:cloud'
@@ -86,24 +80,19 @@ esac
 `
 	require.NoError(t, os.WriteFile(bin, []byte(executable), 0o755))
 	offline := errors.New("Ollama is offline")
-	const installedModel = `{"output":{"state":"installed","model":"example-model:latest"}}`
 	for _, tc := range []struct {
-		name, version, payload, wantArgs, wantErr                   string
-		selectDefault, preferredModel, savedProvider, projectConfig string
-		args                                                        []string
-		heartbeatErr                                                error
-		setupOnly, headless                                         bool
-		unpulled, mismatchedHost                                    bool
-		staleCatalog                                                bool
-		skipSetup                                                   bool
-		pluginState                                                 string
+		name, version, payload, wantArgs, wantErr string
+		selectDefault                             string
+		args                                      []string
+		heartbeatErr                              error
+		setupOnly, headless                       bool
+		unpulled, mismatchedHost                  bool
+		staleCatalog                              bool
+		skipSetup                                 bool
+		pluginState                               string
 	}{
-		{name: "plain without a local model", selectDefault: "1"},
-		{name: "fresh profile opens a preselected session", preferredModel: installedModel, selectDefault: "1", wantArgs: "--session\nses_example"},
-		{name: "saved Ollama choice skips preselection", preferredModel: installedModel, savedProvider: "ollama", selectDefault: "1"},
-		{name: "saved choice from another provider skips preselection", preferredModel: installedModel, savedProvider: "opencode", selectDefault: "1"},
-		{name: "project model skips preselection", preferredModel: installedModel, projectConfig: `[{"type":"document","info":{"model":"opencode/example"}}]`, selectDefault: "1"},
-		{name: "selected model", preferredModel: installedModel, savedProvider: "opencode", args: []string{"--model", "example-model"}, payload: `{"model":"example-model:latest"}`},
+		{name: "plain launch delegates model selection to the TUI", selectDefault: "1"},
+		{name: "selected model", args: []string{"--model", "example-model"}, payload: `{"model":"example-model:latest"}`},
 		{name: "selected cloud model", args: []string{"--model", "example-model:cloud"}, payload: `{"model":"example-model:cloud","checkModelAccess":true}`},
 		{name: "auto approve", args: []string{"--yes", "--model", "example-model"}, payload: `{"model":"example-model:latest","autoApprove":true}`},
 		{name: "resume", args: []string{"--", "--continue"}, wantArgs: "--continue"},
@@ -128,16 +117,8 @@ esac
 		t.Run(tc.name, func(t *testing.T) {
 			withInteractiveSession(t, !tc.headless)
 			dir := t.TempDir()
-			t.Setenv("XDG_STATE_HOME", dir)
 			t.Setenv("OLLAMA_OPENCODE_TEST_DIR", dir)
-			if tc.savedProvider != "" {
-				state := filepath.Join(dir, "opencode")
-				require.NoError(t, os.Mkdir(state, 0o700))
-				saved := fmt.Sprintf(`{"recent":[{"providerID":%q,"modelID":"example"}]}`, tc.savedProvider)
-				require.NoError(t, os.WriteFile(filepath.Join(state, "model.json"), []byte(saved), 0o600))
-			}
-			t.Setenv("OLLAMA_OPENCODE_TEST_PREFERRED", cmp.Or(tc.preferredModel, `{"output":{"state":"missing"}}`))
-			t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", cmp.Or(tc.projectConfig, "[]"))
+			t.Setenv("OLLAMA_OPENCODE_TEST_CONFIG", "[]")
 			t.Setenv("OLLAMA_OPENCODE_TEST_PLUGIN", tc.pluginState)
 			t.Setenv("OLLAMA_OPENCODE_TEST_STALE", strconv.FormatBool(tc.staleCatalog))
 			if tc.mismatchedHost {
@@ -200,6 +181,9 @@ esac
 			require.Equal(t, tc.payload, readOpenCodeTestFile(t, dir, "startup"))
 			require.Equal(t, tc.selectDefault, readOpenCodeTestFile(t, dir, "default"))
 			require.Equal(t, tc.wantArgs, strings.TrimSpace(readOpenCodeTestFile(t, dir, "args")))
+			if tc.selectDefault != "" {
+				require.NotContains(t, readOpenCodeTestFile(t, dir, "calls"), "session.create")
+			}
 			if tc.unpulled {
 				require.FileExists(t, filepath.Join(dir, "pulled"))
 				want := "models\nrun --model ollama/example-model:cloud hello\n"
