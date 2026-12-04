@@ -15,7 +15,10 @@ import {
 import { Model } from "@/gotypes";
 
 describe("sendMessage", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
   it.each([
     {
@@ -55,6 +58,30 @@ describe("sendMessage", () => {
         },
       ],
     },
+    {
+      name: "a handler error before any event",
+      sent: [{ error: "chat not found" }],
+      expected: [{ eventName: "error", error: "chat not found" }],
+    },
+    {
+      name: "a handler error after partial text",
+      sent: [
+        { eventName: "chat", content: "partial" },
+        { error: "failed to save message" },
+      ],
+      expected: [
+        { eventName: "chat", content: "partial" },
+        { eventName: "error", error: "failed to save message" },
+      ],
+    },
+    {
+      name: "a handler error after an error event",
+      sent: [
+        { eventName: "error", error: "Unable to download model" },
+        { error: "failed to download model: offline" },
+      ],
+      expected: [{ eventName: "error", error: "Unable to download model" }],
+    },
   ])("handles $name", async ({ sent, expected }) => {
     const body = sent.map((event) => JSON.stringify(event)).join("\n");
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
@@ -92,6 +119,71 @@ describe("sendMessage", () => {
       controller.abort();
     }
     expect(events).toEqual(["chat", "chat"]);
+  });
+
+  // failingBody streams the events, then fails the next read with error().
+  function failingBody(events: object[], error: () => Error) {
+    const encoder = new TextEncoder();
+    let sent = false;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) {
+          controller.error(error());
+          return;
+        }
+        sent = true;
+        for (const event of events) {
+          controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
+        }
+      },
+    });
+  }
+
+  it("reports an interruption when the connection resets", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const body = failingBody(
+      [{ eventName: "chat", content: "partial" }],
+      () => new TypeError("network error"),
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+
+    const events = [];
+    for await (const event of sendMessage(
+      "chat-id",
+      "hello",
+      new Model({ model: "test" }),
+    )) {
+      events.push(event);
+    }
+    expect(events).toMatchObject([
+      { eventName: "chat", content: "partial" },
+      {
+        eventName: "error",
+        error: "The response was interrupted. Please try again.",
+      },
+    ]);
+  });
+
+  it("ends quietly when cancellation aborts the read", async () => {
+    const controller = new AbortController();
+    const body = failingBody(
+      [{ eventName: "chat", content: "partial" }],
+      () => new DOMException("The operation was aborted.", "AbortError"),
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+
+    const events = [];
+    for await (const event of sendMessage(
+      "chat-id",
+      "hello",
+      new Model({ model: "test" }),
+      undefined,
+      controller.signal,
+    )) {
+      events.push(event.eventName);
+      controller.abort();
+    }
+    expect(events).toEqual(["chat"]);
   });
 });
 
