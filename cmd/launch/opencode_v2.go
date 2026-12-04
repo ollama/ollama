@@ -9,9 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,7 +23,6 @@ import (
 )
 
 const (
-	openCodeInstallScript = "curl -fsSL https://opencode.ai/v2/install | bash"
 	openCodePluginID      = "ollama.integration"
 	openCodePluginRepo    = "ollama/opencode-ollama"
 	openCodePluginSource  = "git+https://github.com/" + openCodePluginRepo + ".git#main"
@@ -34,8 +31,6 @@ const (
 	openCodeDefaultEnv    = "OLLAMA_OPENCODE_SELECT_DEFAULT"
 	openCodeMinVersion    = "v2.4.1"
 )
-
-var openCodeGOOS = runtime.GOOS
 
 var openCodePortInUse = regexp.MustCompile(`(?m)^Error: Managed service port [0-9]+ on 127\.0\.0\.1 is already in use\b`)
 
@@ -269,109 +264,6 @@ func openCodeStartupModel(requested string, autoApprove bool) (openCodeStartup, 
 		CheckModelAccess: cloud,
 		AutoApprove:      autoApprove,
 	}, nil
-}
-
-// findOpenCode returns the opencode binary path, checking PATH first then the
-// curl installer location (~/.opencode/bin) which may not be on PATH yet.
-func findOpenCode() (string, bool) {
-	if p, err := exec.LookPath("opencode"); err == nil {
-		return p, true
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", false
-	}
-	name := "opencode"
-	if openCodeGOOS == "windows" {
-		name = "opencode.exe"
-	}
-	fallback := filepath.Join(home, ".opencode", "bin", name)
-	if _, err := os.Stat(fallback); err == nil {
-		return fallback, true
-	}
-	return "", false
-}
-
-func openCodeVersion(ctx context.Context, path string) string {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	data, err := openCodeOutput(ctx, path, "--version")
-	fields := strings.Fields(string(data))
-	if err != nil || len(fields) == 0 {
-		return ""
-	}
-	version := "v" + strings.TrimPrefix(fields[len(fields)-1], "v")
-	if semver.IsValid(version) {
-		return version
-	}
-	return ""
-}
-
-func ensureOpenCodeInstalled() (string, error) {
-	if opencodePath, ok := findOpenCode(); ok {
-		return opencodePath, nil
-	}
-
-	if err := checkOpenCodeInstallerDependencies(); err != nil {
-		return "", err
-	}
-
-	ok, err := ConfirmPrompt("OpenCode is not installed. Install now?")
-	if err != nil {
-		return "", err
-	}
-	if !ok {
-		return "", fmt.Errorf("opencode installation cancelled")
-	}
-
-	bin, args, err := openCodeInstallerCommand(openCodeGOOS)
-	if err != nil {
-		return "", err
-	}
-
-	fmt.Fprintf(os.Stderr, "\nInstalling OpenCode...\n")
-	cmd := exec.Command(bin, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("failed to install opencode: %w", err)
-	}
-
-	opencodePath, ok := findOpenCode()
-	if !ok {
-		return "", fmt.Errorf("opencode was installed but the binary was not found on PATH\n\nYou may need to restart your shell")
-	}
-
-	fmt.Fprintf(os.Stderr, "%sOpenCode installed successfully%s\n\n", ansiGreen, ansiReset)
-	return opencodePath, nil
-}
-
-func checkOpenCodeInstallerDependencies() error {
-	type dependency struct{ binary, hint string }
-	deps := []dependency{{"curl", "curl: https://curl.se/"}, {"bash", "bash: https://www.gnu.org/software/bash/"}}
-	if openCodeGOOS == "windows" {
-		deps = []dependency{{"npm", "npm (Node.js): https://nodejs.org/"}}
-	}
-	var missing []string
-	for _, dep := range deps {
-		if _, err := exec.LookPath(dep.binary); err != nil {
-			missing = append(missing, dep.hint)
-		}
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("opencode is not installed and required dependencies are missing\n\nInstall the following first:\n  %s\n\nThen re-run:\n  ollama launch opencode", strings.Join(missing, "\n  "))
-	}
-	return nil
-}
-
-func openCodeInstallerCommand(goos string) (string, []string, error) {
-	switch goos {
-	case "windows":
-		return "npm", []string{"install", "-g", "@opencode/cli@2"}, nil
-	case "darwin", "linux":
-		return "bash", []string{"-c", "set -o pipefail; " + openCodeInstallScript}, nil
-	default:
-		return "", nil, fmt.Errorf("unsupported platform for opencode install: %s", goos)
-	}
 }
 
 func ensureOpenCodePlugin(ctx context.Context, oc *openCodeCommands, defaultPort int, cloudRun bool) error {
