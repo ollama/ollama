@@ -1227,6 +1227,9 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memGPU = 0
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
+	if s.output != nil {
+		s.output.draft = false
+	}
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
 	for k := range s.vramByDevice {
@@ -2952,12 +2955,29 @@ type memoryParsingWriter struct {
 	inner   io.Writer
 	runner  *llamaServerRunner
 	buffers map[memoryBufferKey]memoryBuffer
+	draft   bool // the draft model for speculative decoding is loading
 }
 
 type memoryBufferKey struct {
 	component string
 	backend   string
 	kind      string
+	draft     bool
+}
+
+// llama-server logs this before loading a draft model, after the main model
+// and its context. The draft then logs the same buffer lines.
+var draftModelLoading = []byte("loading draft model")
+
+// splitAtDraftModel splits llama-server output where the draft model starts
+// loading.
+func splitAtDraftModel(output []byte) (main, draft []byte) {
+	i := bytes.Index(output, draftModelLoading)
+	if i < 0 {
+		return output, nil
+	}
+	i = bytes.LastIndexByte(output[:i], '\n') + 1
+	return output[:i], output[i:]
 }
 
 type memoryBuffer struct {
@@ -3007,6 +3027,17 @@ func deviceName(backendName string) string {
 }
 
 func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+	// One chunk can end the main model's output and start the draft model's.
+	// Write the two parts separately so each is counted for its own model.
+	if main, draft := splitAtDraftModel(b); len(main) > 0 && len(draft) > 0 {
+		n, err := w.Write(main)
+		if err != nil {
+			return n, err
+		}
+		m, err := w.Write(draft)
+		return n + m, err
+	}
+
 	if w.runner != nil {
 		if len(b) > 0 && w.runner.loadTracking.Load() {
 			w.runner.noteLoadActivity(time.Now())
@@ -3036,6 +3067,9 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					w.runner.gpuLayerOverflow += int(overflowing)
 				}
 			}
+			if bytes.Contains(b, draftModelLoading) {
+				w.draft = true
+			}
 			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
 				backendName := string(match[2])
 				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
@@ -3046,6 +3080,7 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 						component: string(match[1]),
 						backend:   backendName,
 						kind:      string(match[3]),
+						draft:     w.draft,
 					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
 					w.updateRunnerMemoryLocked()
 				}
@@ -3061,7 +3096,9 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 
 	for key, buffer := range w.buffers {
 		total += buffer.bytes
-		if key.kind == "model" {
+		// Draft weights come from another file, so keep them out of the mmap
+		// overlap that MemorySize trims against the main model's file size.
+		if key.kind == "model" && !key.draft {
 			onGPU := isGPUBuffer(key.backend)
 			mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
 			// Device copies and mmap views mirror the on-disk weights, so their
