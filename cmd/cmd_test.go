@@ -211,6 +211,76 @@ func TestShowInfo(t *testing.T) {
 		}
 	})
 
+	t.Run("exact parameter count from model info", func(t *testing.T) {
+		var b bytes.Buffer
+		if err := showInfo(&api.ShowResponse{
+			ModelInfo: map[string]any{
+				"general.architecture":    "llama",
+				"general.parameter_count": float64(8_030_261_248),
+			},
+			Details: api.ModelDetails{
+				Family:            "llama",
+				ParameterSize:     "8.0B",
+				QuantizationLevel: "Q4_0",
+			},
+		}, false, &b); err != nil {
+			t.Fatal(err)
+		}
+
+		expect := `  Model
+    architecture    llama    
+    parameters      8.03B    
+    quantization    Q4_0     
+
+`
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("fallback to parameter size when parameter_count missing or zero", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			modelInfo map[string]any
+		}{
+			{
+				name:      "missing",
+				modelInfo: map[string]any{"general.architecture": "llama"},
+			},
+			{
+				name: "zero",
+				modelInfo: map[string]any{
+					"general.architecture":    "llama",
+					"general.parameter_count": float64(0),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var b bytes.Buffer
+				if err := showInfo(&api.ShowResponse{
+					ModelInfo: tc.modelInfo,
+					Details: api.ModelDetails{
+						Family:            "llama",
+						ParameterSize:     "8.0B",
+						QuantizationLevel: "Q4_0",
+					},
+				}, false, &b); err != nil {
+					t.Fatal(err)
+				}
+
+				expect := `  Model
+    architecture    llama    
+    parameters      8.0B     
+    quantization    Q4_0     
+
+`
+				if diff := cmp.Diff(expect, b.String()); diff != "" {
+					t.Errorf("unexpected output (-want +got):\n%s", diff)
+				}
+			})
+		}
+	})
+
 	t.Run("verbose model", func(t *testing.T) {
 		var b bytes.Buffer
 		if err := showInfo(&api.ShowResponse{
@@ -3535,6 +3605,43 @@ func TestFormerAgentEntryPointsAreRejected(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "unknown") {
 				t.Fatalf("former agent entry point %q returned %v, want unknown command or flag", args, err)
+			}
+		})
+	}
+}
+
+func TestFormatParameters(t *testing.T) {
+	tests := []struct {
+		input uint64
+		want  string
+	}{
+		{0, "0"},
+		{100, "100"},
+		{999, "999"},
+		{1_000, "1K"},
+		{1_234, "1.23K"},
+		{26_000_000, "26M"},
+		{26_450_000, "26.5M"},
+		{206_000_000, "206M"},
+		{8_000_000_000, "8B"},
+		{8_030_261_248, "8.03B"},
+		{8_100_000_000, "8.1B"},
+		{70_553_706_496, "70.6B"},
+		{405_000_000_000, "405B"},
+		{1_000_000_000_000, "1T"},
+		{1_234_000_000_000, "1.23T"},
+		{1_000_000_000_000_000, "1000T"},
+		{999_500, "1M"},
+		{999_500_000, "1B"},
+		{9_995_000_000, "10B"},
+		{99_950_000_000, "100B"},
+		{999_500_000_000, "1T"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			if got := formatParameters(tt.input); got != tt.want {
+				t.Errorf("formatParameters(%d) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
 	}
