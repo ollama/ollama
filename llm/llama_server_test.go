@@ -3208,6 +3208,77 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 1100 + 2200 + 330 + 440 + 10 + 20,
 		},
 		{
+			// Order taken from a gemma4:31b load on Metal: mmapped weights in
+			// chunks, then an iSWA model's full and sliding-window caches.
+			name: "chunked weights and iswa caches add up",
+			lines: []string{
+				"load_tensors:   CPU_Mapped model buffer size =  1102.50 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   290.80 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   290.84 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache_iswa: creating non-SWA KV cache, size = 262144 cells\n",
+				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
+				"llama_kv_cache_iswa: creating     SWA KV cache, size = 3072 cells\n",
+				"llama_kv_cache:       MTL0 KV buffer size =  1275.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+			},
+			wantGPU:   290.80 + 290.84 + 1102.52 + 10880 + 1275 + 3575,
+			wantTotal: 1102.50 + 290.80 + 290.84 + 1102.52 + 1 + 10880 + 1275 + 3575,
+		},
+		{
+			name: "chunked fit probe is replaced by chunked final load",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =   100.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   100.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   500.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    50.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   200.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   200.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   600.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    60.00 MiB\n",
+			},
+			wantGPU:   200 + 200 + 600 + 60,
+			wantTotal: 200 + 200 + 600 + 60,
+		},
+		{
+			// llama.cpp b12111 with a quantized cache: each KV cache is
+			// followed by its rotation buffer, so the two KV lines of an
+			// iSWA model are no longer adjacent.
+			name: "rotation lines between iswa caches",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =   290.80 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
+				"init_rotation:       MTL0 rotation buffer size =     0.63 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =  1275.00 MiB\n",
+				"init_rotation:       MTL0 rotation buffer size =     3.13 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+			},
+			wantGPU:   290.80 + 1102.52 + 10880 + 0.63 + 1275 + 3.13 + 3575,
+			wantTotal: 290.80 + 1102.52 + 10880 + 0.63 + 1275 + 3.13 + 3575,
+		},
+		{
+			name: "fit probe with rotation lines is replaced by final load",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =   100.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   500.00 MiB\n",
+				"init_rotation:       MTL0 rotation buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =    50.00 MiB\n",
+				"init_rotation:       MTL0 rotation buffer size =     1.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    40.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   200.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   200.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   600.00 MiB\n",
+				"init_rotation:       MTL0 rotation buffer size =     2.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =    60.00 MiB\n",
+				"init_rotation:       MTL0 rotation buffer size =     2.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    45.00 MiB\n",
+			},
+			wantGPU:   200 + 200 + 600 + 2 + 60 + 2 + 45,
+			wantTotal: 200 + 200 + 600 + 2 + 60 + 2 + 45,
+		},
+		{
 			name: "rc21 fit probe accounting",
 			lines: []string{
 				"load_tensors:          CPU model buffer size =     0.00 MiB\n",
@@ -3563,6 +3634,30 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 			// compute.
 			wantTotalMiB: 368.50 + 129.49 + 0.75 + 32.50 + 47.50 + 20.76 + 24.51,
 			wantVRAMMiB:  366.80 + 47.50 + 20.76,
+		},
+		{
+			// Captured from llama-server with Vulkan on an RX 560X 4 GB
+			// (qwen2.5-coder:1.5b-base, num_gpu 18, ctx 2048, mmap on), from
+			// https://github.com/ollama/ollama/issues/20154. The load prints
+			// three CPU_Mapped model buffers; all are summed. The file-backed
+			// model buffers (1117.27 MiB) then exceed the file, so the mmap
+			// overlap is trimmed and the weights count once.
+			name:          "Vulkan partial offload with three CPU_Mapped buffers",
+			fileSizeBytes: 986048512, // ~940.37 MiB GGUF
+			lines: []string{
+				"load_tensors: offloaded 18/29 layers to GPU\n",
+				"load_tensors:   CPU_Mapped model buffer size =   268.38 MiB\n",
+				"load_tensors:   CPU_Mapped model buffer size =    25.12 MiB\n",
+				"load_tensors:   CPU_Mapped model buffer size =   193.25 MiB\n",
+				"load_tensors:      Vulkan0 model buffer size =   630.52 MiB\n",
+				"llama_context: Vulkan_Host  output buffer size =     0.58 MiB\n",
+				"llama_kv_cache:        CPU KV buffer size =    22.00 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =    34.00 MiB\n",
+				"sched_reserve:    Vulkan0 compute buffer size =    76.89 MiB\n",
+				"sched_reserve: Vulkan_Host compute buffer size =    14.03 MiB\n",
+			},
+			wantTotalMiB: 986048512.0/1024/1024 + 0.58 + 22.00 + 34.00 + 76.89 + 14.03,
+			wantVRAMMiB:  630.52 + 34.00 + 76.89,
 		},
 		{
 			// dhiltgen's llama3.2 CPU-only case (PR #16709 review): mmap on,
