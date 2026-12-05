@@ -219,7 +219,7 @@ curl -X POST http://localhost:11434/v1/chat/completions \
 - [x] Vision
 - [x] Tools
 - [x] Reasoning/thinking control (for thinking models)
-- [ ] Logprobs
+- [x] Logprobs
 
 #### Supported request fields
 
@@ -241,6 +241,9 @@ curl -X POST http://localhost:11434/v1/chat/completions \
 - [x] `temperature`
 - [x] `top_p`
 - [x] `max_tokens`
+- [x] `logprobs`
+- [x] `top_logprobs` (0–20, used with `logprobs` enabled)
+- [x] `keep_alive` (Ollama extension for local models)
 - [x] `tools`
 - [x] `reasoning_effort` (model-defined names and compatibility aliases)
 - [x] `reasoning`
@@ -251,6 +254,33 @@ curl -X POST http://localhost:11434/v1/chat/completions \
 - [ ] `n`
 
 `reasoning_effort` and `reasoning.effort` control model thinking. Use `/api/show` to discover each model's supported values and default. When a model uses its metadata to resolve named levels, supported names are applied exactly and unsupported names resolve to the model default. Boolean-only models that support enabling thinking map recognized compatibility efforts to `true`, while `"none"` requests `false`. Models without metadata retain the existing compatibility aliases: `"minimal"` maps to `"low"`, and `"xhigh"` or `"ultra"` map to `"max"`. GPT-OSS keeps its existing OpenAI compatibility conversion: `"minimal"` uses `"low"`, `"xhigh"` or `"ultra"` use `"high"`, and `"none"` uses `"low"` because GPT-OSS cannot disable thinking.
+
+#### Log probabilities and keep-alive
+
+Set `logprobs` to `true` to receive token log probabilities in `choices[0].logprobs.content` in a completion or a streaming chunk that includes them. The optional `top_logprobs` field asks for alternative tokens at each position. Use `keep_alive` to control how long a local model stays loaded after the request. Pass this Ollama extension through `extra_body` when using the OpenAI Python client.
+
+Run `ollama pull llama3.2:1b` before trying the example.
+
+```python chat-logprobs.py
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:11434/v1/", api_key="ollama")
+request = {
+    "model": "llama3.2:1b",
+    "messages": [{"role": "user", "content": "Say hello."}],
+    "logprobs": True,
+    "top_logprobs": 3,
+    "extra_body": {"keep_alive": "10m"},
+}
+
+completion = client.chat.completions.create(**request)
+if completion.choices[0].logprobs is not None:
+    print(completion.choices[0].logprobs.content)
+
+for chunk in client.chat.completions.create(**request, stream=True):
+    if chunk.choices and chunk.choices[0].logprobs is not None:
+        print(chunk.choices[0].logprobs.content)
+```
 
 ### `/v1/completions`
 
