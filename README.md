@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [Ollama Voice Input](https://github.com/jackche8/voice-input) - Offline voice typing and in-place screenshot translation for Linux, Windows, and macOS
 
 ### Observability & Monitoring
 
