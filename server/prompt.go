@@ -43,7 +43,8 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				}
 			}
 
-			p, err := renderPrompt(m, append(system, msgs[i:]...), tools, think)
+			window := append(system, msgs[i:]...)
+			p, err := renderPrompt(m, window, tools, think)
 			if err != nil {
 				return "", nil, err
 			}
@@ -55,7 +56,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 
 			ctxLen := len(s)
 			if m.ProjectorPaths != nil {
-				for _, msg := range msgs[i:] {
+				for _, msg := range window {
 					ctxLen += imageNumTokens * len(msg.Images)
 				}
 			}
@@ -77,12 +78,10 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		slog.Debug("truncating input messages which exceed context length", "truncated", len(msgs[currMsgIdx:]))
 	}
 
-	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
+	renderMsgs, media, err := imageTaggedMessages(m, append(system, msgs[currMsgIdx:]...), 0, false)
 	if err != nil {
 		return "", nil, err
 	}
-
-	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
 	if len(media) > 0 && m.IsMLX() && m.Config.Renderer == "inkling2" {
 		prompt, offsets, err := renderers.RenderInkling2WithImages(renderMsgs, tools, think)
 		if err != nil {
