@@ -2592,8 +2592,15 @@ func NewCLI() *cobra.Command {
 	}
 
 	rootCmd := &cobra.Command{
-		Use:           "ollama",
-		Short:         "Large language model runner",
+		Use:   "ollama",
+		Short: "Large language model runner",
+		Example: `  # Start the server in a separate terminal if needed
+  ollama serve
+
+  # Download a model, list installed models, and ask a question
+  ollama pull gemma4:e2b
+  ollama list
+  ollama run gemma4:e2b "Why is the sky blue?"`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		CompletionOptions: cobra.CompletionOptions{
@@ -2708,6 +2715,7 @@ func NewCLI() *cobra.Command {
 	pullCmd := &cobra.Command{
 		Use:     "pull MODEL",
 		Short:   "Pull a model from a registry",
+		Example: "  ollama pull gemma4:e2b",
 		Args:    cobra.ExactArgs(1),
 		PreRunE: checkServerHeartbeat,
 		RunE:    PullHandler,
@@ -2762,9 +2770,10 @@ func NewCLI() *cobra.Command {
 	}
 
 	listCmd := &cobra.Command{
-		Use:     "list",
+		Use:     "list [PREFIX]",
 		Aliases: []string{"ls"},
 		Short:   "List models",
+		Example: "  ollama list gemma4",
 		PreRunE: checkServerHeartbeat,
 		RunE:    ListHandler,
 	}
