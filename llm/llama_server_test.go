@@ -3594,6 +3594,30 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 			wantVRAMMiB:  366.80 + 47.50 + 20.76,
 		},
 		{
+			// Captured from llama-server with Vulkan on an RX 560X 4 GB
+			// (qwen2.5-coder:1.5b-base, num_gpu 18, ctx 2048, mmap on), from
+			// https://github.com/ollama/ollama/issues/20154. The load prints
+			// three CPU_Mapped model buffers; all are summed. The file-backed
+			// model buffers (1117.27 MiB) then exceed the file, so the mmap
+			// overlap is trimmed and the weights count once.
+			name:          "Vulkan partial offload with three CPU_Mapped buffers",
+			fileSizeBytes: 986048512, // ~940.37 MiB GGUF
+			lines: []string{
+				"load_tensors: offloaded 18/29 layers to GPU\n",
+				"load_tensors:   CPU_Mapped model buffer size =   268.38 MiB\n",
+				"load_tensors:   CPU_Mapped model buffer size =    25.12 MiB\n",
+				"load_tensors:   CPU_Mapped model buffer size =   193.25 MiB\n",
+				"load_tensors:      Vulkan0 model buffer size =   630.52 MiB\n",
+				"llama_context: Vulkan_Host  output buffer size =     0.58 MiB\n",
+				"llama_kv_cache:        CPU KV buffer size =    22.00 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =    34.00 MiB\n",
+				"sched_reserve:    Vulkan0 compute buffer size =    76.89 MiB\n",
+				"sched_reserve: Vulkan_Host compute buffer size =    14.03 MiB\n",
+			},
+			wantTotalMiB: 986048512.0/1024/1024 + 0.58 + 22.00 + 34.00 + 76.89 + 14.03,
+			wantVRAMMiB:  630.52 + 34.00 + 76.89,
+		},
+		{
 			// dhiltgen's llama3.2 CPU-only case (PR #16709 review): mmap on,
 			// nothing offloaded. CPU_Mapped equals the file and CPU_REPACK is a
 			// real repacked copy. With no device buffer to overlap, the repack
