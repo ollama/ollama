@@ -790,10 +790,8 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 }
 
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
-	if !ok {
-		return launch.extraEnvs
-	}
+	pad, _ := launch.mmprojFitTargetMiB()
+	overheadMiB := (envconfig.GpuOverhead() + bytesPerMiB - 1) / bytesPerMiB
 
 	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
 		existingTarget, err := strconv.ParseUint(existing, 10, 64)
@@ -801,20 +799,43 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 			slog.Warn("invalid llama-server fit target", "env", llamaArgFitTargetEnv, "value", existing, "error", err)
 			return launch.extraEnvs
 		}
+		// OLLAMA_GPU_OVERHEAD must reach llama.cpp's --fit or layer
+		// placement ignores it. A launch-set fit target is the floor;
+		// the overhead raises it only when it exceeds that floor.
+		total := existingTarget + pad
+		if overheadMiB > existingTarget {
+			total = overheadMiB + pad
+		}
 
 		envs := cloneStringMap(launch.extraEnvs)
-		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
+		envs[llamaArgFitTargetEnv] = strconv.FormatUint(total, 10)
 		return envs
 	}
 
-	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
-		// Preserve an inherited user override. SetupLlamaServerCommandEnv
-		// will pass it through unless extraEnvs overrides it.
+	if overheadMiB == 0 {
+		if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
+			// Preserve an inherited user override. SetupLlamaServerCommandEnv
+			// will pass it through unless extraEnvs overrides it.
+			return launch.extraEnvs
+		}
+		if pad == 0 {
+			return launch.extraEnvs
+		}
+	} else if inherited, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
+		// An inherited user fit target is the floor; overhead above it
+		// still reserves VRAM.
+		if target, err := strconv.ParseUint(inherited, 10, 64); err == nil && overheadMiB > target {
+			envs := cloneStringMap(launch.extraEnvs)
+			envs[llamaArgFitTargetEnv] = strconv.FormatUint(overheadMiB+pad, 10)
+			return envs
+		}
 		return launch.extraEnvs
 	}
 
+	// No fit target set: let llama.cpp keep the overhead free per GPU,
+	// plus the projector pad when one applies.
 	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
+	envs[llamaArgFitTargetEnv] = strconv.FormatUint(overheadMiB+pad, 10)
 	return envs
 }
 
