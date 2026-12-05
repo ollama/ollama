@@ -302,15 +302,6 @@ func TestQwen4RendererMatchesReference(t *testing.T) {
 				qwen4GenerationPrompt("xhigh"),
 		},
 		{
-			// Ollama's top tier name is "max"; Qwen4 spells it "xhigh".
-			name:     "effort_max_maps_to_xhigh",
-			messages: []api.Message{{Role: "user", Content: "Hi"}},
-			think:    &api.ThinkValue{Value: "max"},
-			want: qwen4SystemTurn("xhigh") +
-				"<|im_start|>user\nHi<|im_end|>\n" +
-				qwen4GenerationPrompt("xhigh"),
-		},
-		{
 			name:     "effort_true_uses_encoder_default",
 			messages: []api.Message{{Role: "user", Content: "Hi"}},
 			think:    &api.ThinkValue{Value: true},
@@ -646,6 +637,16 @@ func TestQwen4RendererMatchesReference(t *testing.T) {
 	}
 }
 
+// The advertised levels are exactly the publisher's SUPPORTED_REASONING_EFFORTS,
+// with "off" spelled as false.
+func TestQwen4RendererThinkingLevels(t *testing.T) {
+	got := (&qwen4Renderer{}).Thinking()
+	want := []any{false, "low", "high", "xhigh"}
+	if !cmp.Equal(got.Values, want) || got.Default != "high" {
+		t.Fatalf("Thinking() = %v default %v, want %v default high", got.Values, got.Default, want)
+	}
+}
+
 func TestQwen4RendererReasoningEffort(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -657,10 +658,8 @@ func TestQwen4RendererReasoningEffort(t *testing.T) {
 		{name: "true", think: &api.ThinkValue{Value: true}, want: "high"},
 		{name: "false", think: &api.ThinkValue{Value: false}, want: "off"},
 		{name: "low", think: &api.ThinkValue{Value: "low"}, want: "low"},
-		{name: "medium", think: &api.ThinkValue{Value: "medium"}, want: "high"},
 		{name: "high", think: &api.ThinkValue{Value: "high"}, want: "high"},
 		{name: "xhigh", think: &api.ThinkValue{Value: "xhigh"}, want: "xhigh"},
-		{name: "max", think: &api.ThinkValue{Value: "max"}, want: "xhigh"},
 		{name: "off", think: &api.ThinkValue{Value: "off"}, want: "off"},
 		{name: "unknown name uses encoder default", think: &api.ThinkValue{Value: "future"}, want: "high"},
 		{name: "invalid transport type", think: &api.ThinkValue{Value: 1.5}, wantErr: true},

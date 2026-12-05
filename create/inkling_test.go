@@ -81,6 +81,82 @@ func TestInkling2ExpertBankImport(t *testing.T) {
 	}
 }
 
+// An 8-bit package's int8 attention weights are copied as is, with their
+// scales and biases under the names the runtime reads.
+func TestInkling2Int8AttentionImport(t *testing.T) {
+	const name = "model.llm.layers.3.attn.k_sconv.weight_proj"
+	payload := func(n, seed int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(i*seed + 3)
+		}
+		return b
+	}
+	weight, scales, biases := payload(2*16*4, 7), payload(2*2, 11), payload(2*2, 13)
+	norm := st.NewTensorDataFromBytes("model.llm.norm.weight", "BF16", []int32{64}, payload(64*2, 5))
+	dir := t.TempDir()
+	writeConfigJSON(t, dir, `{"architectures":["Inkling2LoopForConditionalGeneration"],"text_config":{"model_max_length":32768}}`)
+	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes(name, "U32", []int32{2, 16}, weight),
+		st.NewTensorDataFromBytes(name+".scales", "BF16", []int32{2, 1}, scales),
+		st.NewTensorDataFromBytes(name+".biases", "BF16", []int32{2, 1}, biases),
+		norm,
+	})
+	store := newCaptureStore()
+	writeManifest := func(context.Context, string, ManifestInfo) error { return nil }
+	if err := Create(t.Context(), "inkling2", dir, testPipelineOptions(), store, writeManifest, func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]io.Reader{
+		name: st.BuildPackedSafetensorsReaderWithMetadata([]*st.TensorData{
+			st.NewTensorDataFromBytes(name, "U32", []int32{2, 16}, weight),
+			st.NewTensorDataFromBytes(name+".scale", "BF16", []int32{2, 1}, scales),
+			st.NewTensorDataFromBytes(name+".bias", "BF16", []int32{2, 1}, biases),
+		}, map[string]string{"quant_type": "int8", "group_size": "64"}),
+		norm.Name: st.BuildPackedSafetensorsReader([]*st.TensorData{norm}),
+	}
+	for name, reader := range want {
+		expected, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(store.blobs[name], expected) {
+			t.Errorf("imported %s differs from the expected safetensors header or payload", name)
+		}
+	}
+	if len(store.blobs) != len(want)+1 { // plus config.json
+		t.Fatalf("got blobs %v, want the int8 weight, the norm and config.json", store.names())
+	}
+}
+
+// Only the attention projections may arrive as int8, and only in the layout
+// the runtime reads.
+func TestInkling2Int8AttentionScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, weight, scales string
+		shape                []int32
+	}{
+		{"router", "model.llm.layers.3.mlp.gate.weight", "BF16", []int32{2, 1}},
+		{"vision", "model.visual.proj_in.weight", "BF16", []int32{2, 1}},
+		{"F32 scales", "model.llm.layers.3.attn.wq_du.weight", "F32", []int32{2, 1}},
+		{"4-bit groups", "model.llm.layers.3.attn.wq_du.weight", "BF16", []int32{2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := newInventory(sourceModelConfig{Architectures: []string{inkling2Architecture}}, map[string]string{
+				tc.weight: "U32", tc.weight + ".scales": tc.scales, tc.weight + ".biases": "BF16",
+			})
+			for name, shape := range map[string][]int32{tc.weight: {2, 16}, tc.weight + ".scales": tc.shape, tc.weight + ".biases": tc.shape} {
+				tensor := inv.Tensors[name]
+				tensor.Shape = shape
+				inv.Tensors[name] = tensor
+			}
+			if _, err := Classify(inv, ""); err == nil || !strings.Contains(err.Error(), "int8") {
+				t.Fatalf("Classify() error = %v, want an int8 attention error", err)
+			}
+		})
+	}
+}
+
 func TestCreateInkling2RejectsTargetQuantization(t *testing.T) {
 	dir := t.TempDir()
 	writeConfigJSON(t, dir, `{"architectures":["Inkling2LoopForConditionalGeneration"]}`)

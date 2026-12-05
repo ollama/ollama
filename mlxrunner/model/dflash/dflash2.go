@@ -34,7 +34,20 @@ func newModel2(root *model.Root, target model.Model) (model.DraftModel, error) {
 		causal := m.isCausal != nil && *m.isCausal
 		m.Causal = &causal
 	}
+	// The target's two-stage draft head rescopes around the selector's own
+	// top-k, so it must learn it before the first draft forward.
+	if t, ok := target.(interface{ SetDraftSelectorTopK(topK int) }); ok {
+		t.SetDraftSelectorTopK(m.Config.SelectorTopK)
+	}
 	return &model2{Model: m}, nil
+}
+
+// AdaptiveDraftDepth lets the runner verify a measured prefix of each block
+// instead of all seven proposals, when the target asks for it: on a
+// mixture-of-experts target every extra verify row reads more experts.
+func (m *model2) AdaptiveDraftDepth() bool {
+	t, ok := m.target.(interface{ AdaptiveDraftDepth() bool })
+	return ok && t.AdaptiveDraftDepth()
 }
 
 func (c *Config) validateDFlash2() error {
@@ -183,6 +196,14 @@ func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scor
 	k := s.TopK
 	ids = mlx.TopKIndices(logits, k)
 	unary := logits.TakeAlongAxis(ids, -1)
+	var capValue float32
+	after := false
+	if m.Model != nil && m.Config != nil {
+		capValue, after = m.FinalLogitSoftcap, m.SoftcapAfterCorrection
+	}
+	if capValue > 0 && !after {
+		unary = softcap(unary, capValue)
+	}
 	gates := s.Projection.Forward(hidden)
 
 	// A row's predecessor is the anchor or one of the previous row's candidates,
@@ -193,6 +214,9 @@ func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scor
 		previous = previous.Concatenate(1, ids.Slice(mlx.Slice(), mlx.Slice(0, length-1), mlx.Slice()))
 	}
 	scores := selectorScores(s.Predecessor, s.Successor, previous, ids, gates, unary)[0]
+	if capValue > 0 && after {
+		scores = softcap(scores, capValue)
+	}
 	candidates := mlx.BroadcastTo(ids.ExpandDims(2), int32(b), int32(length), int32(k), int32(k))
 	next, q := choose(candidates.Reshape(b*length*k, k), scores.Reshape(b*length*k, k))
 	next, q = next.Reshape(b, length, k), q.Reshape(b, length, k, k)
@@ -208,6 +232,11 @@ func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scor
 		slot = slots.Slice(mlx.Slice(), at, mlx.Slice()).Reshape(b, k).TakeAlongAxis(slot, -1)
 	}
 	return mlx.Concatenate(path, 1), ids, mlx.Concatenate(rows, 1)
+}
+
+// softcap is cap*tanh(x/cap).
+func softcap(x *mlx.Array, cap float32) *mlx.Array {
+	return mlx.MulScalar(mlx.DivScalar(x, cap).Tanh(), cap)
 }
 
 var selectorScores = mlx.Compile("dflash_selector_scores", selectorScoresGraph)

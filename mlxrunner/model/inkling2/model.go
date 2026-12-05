@@ -3,6 +3,7 @@ package inkling2
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/ollama/ollama/mlx"
@@ -18,11 +19,12 @@ func init() {
 }
 
 type targetModel struct {
-	config    textConfig
-	plan      []layerVisit
-	tok       *tokenizer.Tokenizer
-	Vision    *visionEncoder
-	draftTaps []int
+	config         textConfig
+	plan           []layerVisit
+	tok            *tokenizer.Tokenizer
+	Vision         *visionEncoder
+	draftTaps      []int
+	draftSelectorK int
 
 	Embed       *nn.Embedding
 	EmbedNorm   *mlx.Array
@@ -30,8 +32,12 @@ type targetModel struct {
 	OutputQuery *mlx.Array
 	Output      *nn.Linear
 	ShortOutput *nn.Linear
-	fp32Output  bool
-	Layers      []decoderLayer
+	// Head4 is the 4-bit copy of ShortOutput the two-stage head scores with,
+	// made at load where the scorer kernels can run and shared with the DFlash
+	// drafter's vocabulary; nil where the head cannot run. Collect frees it.
+	Head4      *draftProjection
+	fp32Output bool
+	Layers     []decoderLayer
 }
 
 type decoderLayer struct {
@@ -237,7 +243,7 @@ func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 		if total > shortTargetRows {
 			tile = flat.Slice(mlx.Slice(begin, min(total, begin+shortTargetRows)), mlx.Slice())
 		}
-		logits := mlx.ShortMatmulSoftcap(tile, m.ShortOutput.Weight, m.config.LogitCap)
+		logits := shortMatmulSoftcap(tile, m.ShortOutput.Weight, m.config.LogitCap)
 		if logits == nil {
 			return nil
 		}
@@ -264,20 +270,26 @@ func (m *targetModel) Unembed(hidden *mlx.Array) *mlx.Array {
 }
 
 func modelRMS(x, weight *mlx.Array, epsilon float32) *mlx.Array {
-	if y := mlx.RMSNormRoundBF16(x, weight, epsilon); y != nil {
+	if y := rmsNormRoundBF16(x, weight, epsilon); y != nil {
 		return y
 	}
 	return mlx.RMSNormFn(x.AsType(mlx.DTypeFloat32), weight.AsType(mlx.DTypeFloat32), epsilon).AsType(mlx.DTypeBFloat16)
 }
 
 func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batch.Batch, caches [numVisitCaches]cache.Layer, boundary bool, cfg textConfig) residualStream {
-	attention := l.attention(state, messages, b, caches, cfg)
-	var subtotal residualStream
-	if boundary {
-		subtotal = state.closeBlock(l.AttentionOutput.forward(attention, nil, b, caches[3]))
-	} else {
-		// Within a block the feed-forward input sees the FP32 sum.
-		subtotal = residualStream{blocks: state.blocks, partial: l.AttentionOutput.forwardAdd(attention, state.partial, mlx.DTypeFloat32, b, caches[3])}
+	// The output projection and attention convolution fuse where their guards
+	// allow; the stock path takes over everywhere else.
+	subtotal, attention, fused := l.attentionResidual(state, messages, b, caches, boundary, cfg)
+	if attention == nil && !fused {
+		attention = l.attention(state, messages, b, caches, cfg, false)
+	}
+	if !fused {
+		if boundary {
+			subtotal = state.closeBlock(l.AttentionOutput.forward(attention, nil, b, caches[3]))
+		} else {
+			// Within a block the feed-forward input sees the FP32 sum.
+			subtotal = residualStream{blocks: state.blocks, partial: l.AttentionOutput.forwardAdd(attention, state.partial, mlx.DTypeFloat32, b, caches[3])}
+		}
 	}
 	var ffnInput *mlx.Array
 	if messages != nil {
@@ -285,21 +297,25 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 	} else {
 		ffnInput = subtotal.mixNorm(l.FeedForwardQuery, l.FeedForwardNorm, cfg)
 	}
+	if out := l.FeedForward.expertTail(ffnInput, subtotal.partial, state.partial.DType(), l.FeedForwardOutput, b, caches[4]); out != nil {
+		subtotal.partial = out
+		return subtotal
+	}
 	ffn := l.FeedForward.forward(ffnInput)
 	subtotal.partial = l.FeedForwardOutput.forwardAdd(ffn, subtotal.partial, state.partial.DType(), b, caches[4])
 	return subtotal
 }
 
 // attention returns the attention block's output projection for one visit.
-func (l decoderLayer) attention(state residualStream, messages *mlx.Array, b *batch.Batch, caches [numVisitCaches]cache.Layer, cfg textConfig) *mlx.Array {
+func (l decoderLayer) attention(state residualStream, messages *mlx.Array, b *batch.Batch, caches [numVisitCaches]cache.Layer, cfg textConfig, deferOutput bool) *mlx.Array {
 	if all := l.stackedProjection(state, messages, cfg); all != nil {
-		return l.Attention.forwardStacked(all, b, caches[0], caches[1], caches[2])
+		return l.Attention.forwardStacked(all, b, caches[0], caches[1], caches[2], deferOutput)
 	}
 	if messages == nil && len(state.blocks) != 0 && l.AttentionQuery != nil && l.AttentionQuery.NumDims() == 1 &&
 		l.AttentionNorm[0] == l.AttentionNorm[1] && l.AttentionNorm[1] == l.AttentionNorm[2] {
 		// Local layers share one normalized input for all three projections.
 		normalized := state.mixNorm(l.AttentionQuery, l.AttentionNorm[0], cfg)
-		return l.Attention.forward(normalized, normalized, normalized, b, caches[0], caches[1], caches[2])
+		return l.Attention.forward(normalized, normalized, normalized, b, caches[0], caches[1], caches[2], deferOutput)
 	}
 	inputs := [3]*mlx.Array{state.partial, state.partial, state.partial}
 	if len(state.blocks) != 0 && l.AttentionQuery != nil {
@@ -323,7 +339,49 @@ func (l decoderLayer) attention(state residualStream, messages *mlx.Array, b *ba
 		}
 		inputs[index] = modelRMS(input, l.AttentionNorm[index], cfg.NormEps)
 	}
-	return l.Attention.forward(inputs[0], inputs[1], inputs[2], b, caches[0], caches[1], caches[2])
+	return l.Attention.forward(inputs[0], inputs[1], inputs[2], b, caches[0], caches[1], caches[2], deferOutput)
+}
+
+// attentionResidual is the attention update of decoderLayer.forward with the
+// output projection and convolution fused. ok is false where the fused
+// launch cannot run; attention then holds the projected attention for the
+// stock path, or nil if nothing was built.
+func (l decoderLayer) attentionResidual(state residualStream, messages *mlx.Array, b *batch.Batch,
+	caches [numVisitCaches]cache.Layer, boundary bool, cfg textConfig,
+) (subtotal residualStream, attention *mlx.Array, ok bool) {
+	rows, tokens := state.partial.Dim(0), state.partial.Dim(1)
+	recurrent, isRecurrent := caches[3].(cache.Recurrent)
+	if !isRecurrent || rows != 1 || tokens > 8 || l.Attention.Output.Bias != nil || !mlx.MetalIsAvailable() ||
+		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
+		return residualStream{}, nil, false
+	}
+	gated := l.attention(state, messages, b, caches, cfg, true)
+	weight := l.Attention.Output.Weight
+	if gated.DType() != mlx.DTypeBFloat16 || gated.NumDims() != 3 || gated.Dim(2) != weight.Dim(1) {
+		return residualStream{}, projectTargetQ8(l.Attention.Output, l.Attention.OutputQ8, gated), false
+	}
+	history := recurrent.Get(b, mlx.DTypeBFloat16)
+	conv := l.AttentionOutput
+	scale := float32(1 / math.Sqrt(float64(conv.Weight.Dim(0)+1)))
+	var residual *mlx.Array
+	dtype := mlx.DTypeBFloat16
+	if !boundary {
+		residual, dtype = state.partial, mlx.DTypeFloat32
+	}
+	var out, product, next *mlx.Array
+	if q8 := l.Attention.OutputQ8; q8 != nil {
+		out, product, next = projectConv(gated.Reshape(tokens, gated.Dim(2)), q8.Weight, q8.Scales, q8.Biases, history.ConvState(), conv.Weight, residual, scale, dtype)
+	} else {
+		out, product, next = projectConv(gated.Reshape(tokens, gated.Dim(2)), weight, nil, nil, history.ConvState(), conv.Weight, residual, scale, dtype)
+	}
+	if out == nil {
+		return residualStream{}, projectTargetQ8(l.Attention.Output, l.Attention.OutputQ8, gated), false
+	}
+	putConvStates(recurrent, b, history, product, next)
+	if boundary {
+		return state.closeBlock(out), nil, true
+	}
+	return residualStream{blocks: state.blocks, partial: out}, nil, true
 }
 
 func selectMessage(inputs *mlx.Array, index int) *mlx.Array {
@@ -355,26 +413,26 @@ func (l decoderLayer) stackedProjection(state residualStream, messages *mlx.Arra
 	var all *mlx.Array
 	if messages == nil {
 		sources := append(state.blocks[:len(state.blocks):len(state.blocks)], state.partial)
-		normalized := mlx.BlockResidualMixNorm(sources, query, l.AttentionNorms, residualEpsilon, cfg.NormEps)
+		normalized := blockResidualMixNorm(sources, query, l.AttentionNorms, residualEpsilon, cfg.NormEps)
 		if normalized == nil {
 			return nil
 		}
-		all = mlx.GroupedShortMatmul(normalized, rows, 3*width, width, ends, a.Projection.Weight, nil, 0)
+		all = a.groupedProjection(normalized, rows, 3*width, width, ends, nil, 0)
 	} else {
 		inputs := 1
 		if query.NumDims() == 2 {
 			inputs = 3
 		}
 		mixed := state.mix(query, cfg.NormalizeResidualValues)
-		compressed := mlx.LoopControllerDown(mixed, inputs, messages, 0, 3, l.Controllers.AttentionDown, residualEpsilon)
+		compressed := loopControllerDown(mixed, inputs, messages, 0, 3, l.Controllers.AttentionDown, residualEpsilon)
 		if compressed == nil {
 			return nil
 		}
-		scaled, squares := mlx.LoopControllerGateNorm(mixed, inputs, messages, 0, compressed, l.Controllers.AttentionGates, l.AttentionNorms)
+		scaled, squares := loopControllerGateNorm(mixed, inputs, messages, 0, compressed, l.Controllers.AttentionGates, l.AttentionNorms)
 		if scaled == nil {
 			return nil
 		}
-		all = mlx.GroupedShortMatmul(scaled, rows, width, rows*width, ends, a.Projection.Weight, squares, cfg.NormEps)
+		all = a.groupedProjection(scaled, rows, width, rows*width, ends, squares, cfg.NormEps)
 	}
 	if all == nil {
 		return nil

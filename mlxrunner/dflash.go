@@ -203,14 +203,28 @@ func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, n int) *dra
 	hidden = hidden.Slice(mlx.Slice(), mlx.Slice(1, n+1), mlx.Slice())
 	logits := spec.draft.Unembed(hidden)
 	if selector, ok := spec.draft.(model.BlockSelector); ok {
+		// A greedy proposal is a point mass, so the chosen path carries the
+		// drafter's softmax for the confidence cut instead, and the point
+		// mass is rebuilt from the chosen tokens for verification.
+		greedy := r.Sampler.Greedy(spec.slotID)
 		tokens, ids, probs := selector.Select(hidden, logits, current, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 			tokens, dist := r.Sampler.SampleCandidates(spec.slotID, ids, scores)
+			if greedy && ids != nil {
+				return tokens, mlx.SoftmaxAxis(scores.AsType(mlx.DTypeFloat32), -1, true)
+			}
 			return tokens, dist.Probs
 		})
+		c := &draftCandidates{tokens: tokens}
+		if greedy && ids != nil {
+			c.confidence = probs.Squeeze(0)
+			first := ids.Equal(tokens.ExpandDims(-1)).AsType(mlx.DTypeInt32).Argmax(-1, true)
+			probs = mlx.Arange(0, float64(ids.Dim(-1)), 1, mlx.DTypeInt32).Equal(first).AsType(mlx.DTypeFloat32)
+		}
 		if ids != nil {
 			ids = ids.Squeeze(0)
 		}
-		return &draftCandidates{tokens: tokens, dist: sample.Distribution{IDs: ids, Probs: probs.Squeeze(0)}}
+		c.dist = sample.Distribution{IDs: ids, Probs: probs.Squeeze(0)}
+		return c
 	}
 	// Independent DFlash rows see the committed history, without the other
 	// rows of the block contributing to penalties.
