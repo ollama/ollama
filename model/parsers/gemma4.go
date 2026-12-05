@@ -117,6 +117,9 @@ type gemma4EventContent struct {
 // parsed in Add so a parse error can be returned to the caller.
 type gemma4EventRawToolCall struct {
 	content string
+	// closed is set when the model emitted the closing tag itself, so the call
+	// is finished rather than cut off by a token limit.
+	closed bool
 }
 
 func (gemma4EventThinkingContent) isGemma4Event() {}
@@ -133,7 +136,11 @@ func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string
 	for _, event := range events {
 		switch event := event.(type) {
 		case gemma4EventRawToolCall:
-			toolCall, err := parseGemma4ToolCall(event.content, p.tools)
+			parse := parseGemma4ToolCall
+			if event.closed {
+				parse = parseGemma4ClosedToolCall
+			}
+			toolCall, err := parse(event.content, p.tools)
 			if err != nil {
 				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", event.content)
 				return "", "", nil, err
@@ -331,7 +338,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			p.buffer.WriteString(remaining)
 			p.state = Gemma4IgnoringPostToolCallNoise
 
-			events = append(events, gemma4EventRawToolCall{content: toolCallContent})
+			events = append(events, gemma4EventRawToolCall{content: toolCallContent, closed: true})
 			return events, true
 		}
 
@@ -398,6 +405,38 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
 // call:NAME{key:value,key:value}
+// parseGemma4ClosedToolCall parses a tool call the model finished: its closing
+// tag was emitted, so the call is not truncated and a missing final brace is a
+// formatting slip rather than an argument that never arrived.
+//
+// The general repair path deliberately leaves an unclosed object alone, because
+// closing one that a token limit cut short would turn a partial call into a
+// plausible-looking call with arguments missing. That reasoning does not apply
+// once the model has closed the call itself, and the case is common enough to
+// matter: one missing brace otherwise costs the whole call, which reaches the
+// caller as an empty response with the tool call silently dropped.
+func parseGemma4ClosedToolCall(content string, tools []api.Tool) (api.ToolCall, error) {
+	toolCall, err := parseGemma4ToolCall(content, tools)
+	if err == nil {
+		return toolCall, nil
+	}
+
+	open := strings.Index(content, "{")
+	if open == -1 {
+		return api.ToolCall{}, err
+	}
+
+	closed := content[:open] + repairGemma4MissingObjectClose(content[open:])
+	if closed == content {
+		return api.ToolCall{}, err
+	}
+
+	if toolCall, retryErr := parseGemma4ToolCall(closed, tools); retryErr == nil {
+		return toolCall, nil
+	}
+	return api.ToolCall{}, err
+}
+
 func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error) {
 	// Expected format: call:NAME{args}
 	if !strings.HasPrefix(content, "call:") {
