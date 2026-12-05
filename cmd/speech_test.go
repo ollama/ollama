@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -52,6 +53,140 @@ func TestSpeechPiecesStream(t *testing.T) {
 	}
 	if !slices.Equal(rest, []string{"Unfinished tail"}) {
 		t.Errorf("rest = %q", rest)
+	}
+}
+
+func TestSpeechCutCRLFParagraph(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+	}{
+		{"LF", "Heading\n\nBody"},
+		{"CRLF", "Heading\r\n\r\nBody"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := speechCut(tc.text)
+			t.Logf("speechCut(%q) = %d", tc.text, got)
+
+			if got != 7 {
+				t.Errorf("cut = %d, want 7", got)
+			}
+		})
+	}
+}
+
+func TestSpeechPiecesCRLFParagraph(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+	}{
+		{"LF", "Heading\n\nBody"},
+		{"CRLF", "Heading\r\n\r\nBody"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(
+				context.Background(),
+			)
+			defer cancel()
+
+			r, w := io.Pipe()
+			defer r.Close()
+			defer w.Close()
+
+			pieces := speechPieces(ctx, r)
+
+			if _, err := io.WriteString(w, tc.text); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case p := <-pieces:
+				t.Logf("before EOF: %q", p)
+
+				if p != "Heading" {
+					t.Errorf(
+						"first piece = %q, want Heading", p,
+					)
+				}
+
+			case <-time.After(250 * time.Millisecond):
+				t.Error("no speech piece before EOF")
+			}
+
+			w.Close()
+
+			var rest []string
+
+			for p := range pieces {
+				rest = append(rest, p)
+			}
+
+			t.Logf("after EOF: %q", rest)
+		})
+	}
+}
+
+// A paragraph separator built from mixed line endings is a paragraph
+// boundary too: the cut must land at the separator, not wait for EOF.
+func TestSpeechCutMixedLineEndings(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+	}{
+		{"CRLF then LF", "Heading\r\n\nBody"},
+		{"LF then CRLF", "Heading\n\r\nBody"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cut := speechCut(tc.text)
+			if cut <= 0 {
+				t.Fatalf("speechCut(%q) = %d, want > 0", tc.text, cut)
+			}
+			if got := strings.TrimSpace(tc.text[:cut]); got != "Heading" {
+				t.Errorf("text[:cut] = %q, want Heading", got)
+			}
+		})
+	}
+}
+
+// A CRLF paragraph separator split across two reads is still recognised:
+// the first paragraph is emitted once the second half arrives, before EOF.
+func TestSpeechPiecesCRLFSplitReads(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+
+	pieces := speechPieces(ctx, r)
+
+	if _, err := io.WriteString(w, "Heading\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-pieces:
+		t.Fatalf("piece %q emitted before the paragraph was complete", p)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if _, err := io.WriteString(w, "\r\nBody"); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case p := <-pieces:
+		if p != "Heading" {
+			t.Errorf("first piece = %q, want Heading", p)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Error("no speech piece before EOF")
+	}
+
+	w.Close()
+
+	var rest []string
+	for p := range pieces {
+		rest = append(rest, p)
+	}
+	if !slices.Equal(rest, []string{"Body"}) {
+		t.Errorf("after EOF: %q, want [Body]", rest)
 	}
 }
 
