@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -78,6 +79,31 @@ func TestKeepAliveParsingFromJSON(t *testing.T) {
 			req:  `{ "keep_alive": "-1m" }`,
 			exp:  &Duration{math.MaxInt64},
 		},
+		{
+			name: "Positive Numeric String",
+			req:  `{ "keep_alive": "42" }`,
+			exp:  &Duration{42 * time.Second},
+		},
+		{
+			name: "Positive Float Numeric String",
+			req:  `{ "keep_alive": "42.5" }`,
+			exp:  &Duration{42500 * time.Millisecond},
+		},
+		{
+			name: "Zero Numeric String",
+			req:  `{ "keep_alive": "0" }`,
+			exp:  &Duration{0},
+		},
+		{
+			name: "Overflow Numeric String",
+			req:  `{ "keep_alive": "1e30" }`,
+			exp:  &Duration{math.MaxInt64},
+		},
+		{
+			name: "Negative Numeric String",
+			req:  `{ "keep_alive": "-1" }`,
+			exp:  &Duration{math.MaxInt64},
+		},
 	}
 
 	for _, test := range tests {
@@ -87,6 +113,16 @@ func TestKeepAliveParsingFromJSON(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Equal(t, test.exp, dec.KeepAlive)
+		})
+	}
+}
+
+func TestKeepAliveParsingFromJSONInvalidString(t *testing.T) {
+	for _, v := range []string{"", "abc", "NaN", "Inf", "-Inf", "1x", "4 2"} {
+		t.Run(v, func(t *testing.T) {
+			var dec ChatRequest
+			err := json.Unmarshal([]byte(`{ "keep_alive": `+strconv.Quote(v)+` }`), &dec)
+			require.Error(t, err)
 		})
 	}
 }
