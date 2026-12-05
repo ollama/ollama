@@ -70,10 +70,7 @@ func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelR
 			m = nil
 		}
 
-		row, err := describeModelFromManifest(name, mf, runner, m)
-		if err != nil {
-			return nil, err
-		}
+		row := describeModelFromManifest(name, mf, runner, m)
 		return []api.ListModelResponse{row}, nil
 	}
 
@@ -105,10 +102,7 @@ func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelR
 			m = nil
 		}
 
-		row, err := describeModelFromManifest(name, resolved, runner, m)
-		if err != nil {
-			return nil, err
-		}
+		row := describeModelFromManifest(name, resolved, runner, m)
 		row.Digest = strings.TrimPrefix(digest, "sha256:")
 		row.Size = resolved.Size()
 		if !modified.IsZero() {
@@ -156,10 +150,9 @@ func displayRunnerForManifest(mf *manifest.Manifest) (string, error) {
 	runner := mf.Runner
 	if runner == "" {
 		cfg, err := readModelListConfig(mf)
-		if err != nil {
-			return "", err
+		if err == nil {
+			runner, _ = manifest.MetadataForConfig(cfg)
 		}
-		runner, _ = manifest.MetadataForConfig(cfg)
 	}
 	if runner != "" {
 		return normalizeRunner(runner)
@@ -170,10 +163,13 @@ func displayRunnerForManifest(mf *manifest.Manifest) (string, error) {
 // describeModelFromManifest describes one manifest, enriching the row from
 // the loaded model when one is available. Capabilities come from the same
 // Model.Capabilities() the inference path uses, so the two cannot drift.
-func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner string, m *Model) (api.ListModelResponse, error) {
+func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner string, m *Model) api.ListModelResponse {
 	cfg, err := readModelListConfig(mf)
 	if err != nil {
-		return api.ListModelResponse{}, err
+		// The manifest still identifies the installed model. Do not advertise
+		// fields a failed JSON decode may have populated before returning an error.
+		slog.Warn("could not read model config for listing", "model", name.String(), "error", err)
+		cfg = model.ConfigV2{}
 	}
 
 	var modified time.Time
@@ -204,7 +200,7 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner st
 	// A model that will not load is the one a user most needs to see, in
 	// order to remove it. Report what the manifest says.
 	if m == nil {
-		return summary, nil
+		return summary
 	}
 	summary.Details.ParentModel = m.ParentModel
 	summary.Capabilities = m.publicCapabilities()
@@ -224,7 +220,7 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner st
 		}
 	}
 
-	return summary, nil
+	return summary
 }
 
 func readModelListConfig(mf *manifest.Manifest) (model.ConfigV2, error) {
