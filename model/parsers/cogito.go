@@ -36,6 +36,9 @@ type CogitoParser struct {
 	state     CogitoParserState
 	buffer    strings.Builder
 	callIndex int
+	// trimLead reports that the close tag was consumed but the whitespace
+	// after it has not arrived yet, so it is dropped when it does.
+	trimLead bool
 }
 
 func (p *CogitoParser) HasToolSupport() bool {
@@ -181,6 +184,7 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = CogitoCollectingContent
+			p.trimLead = remaining == ""
 
 			if len(thinking) > 0 {
 				events = append(events, cogitoEventThinkingContent{content: thinking})
@@ -214,6 +218,19 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 		}
 
 	case CogitoCollectingContent:
+		if p.trimLead {
+			if trimmed := strings.TrimLeftFunc(bufStr, unicode.IsSpace); trimmed != "" {
+				bufStr = trimmed
+				p.trimLead = false
+				p.buffer.Reset()
+				p.buffer.WriteString(bufStr)
+			} else {
+				// Nothing but whitespace so far, hold it until the answer starts.
+				p.buffer.Reset()
+				return events, false
+			}
+		}
+
 		switch {
 		case strings.Contains(bufStr, cogitoToolCallsBeginTag): // content[<｜tool▁calls▁begin｜>] -> tool calls
 			split := strings.SplitN(bufStr, cogitoToolCallsBeginTag, 2)
