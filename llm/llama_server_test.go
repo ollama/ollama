@@ -2168,15 +2168,18 @@ func TestAppendLoadModeArgs(t *testing.T) {
 	// Direct I/O is only selected on Linux, so the expectation depends on the host.
 	dio := []string{"base"}
 	dioWithMMapOff := []string{"base", "--load-mode", "none"}
+	dioWithMMapOn := []string{"base"}
 	switch runtime.GOOS {
 	case "linux":
 		dio = []string{"base", "--load-mode", "dio"}
 		dioWithMMapOff = []string{"base", "--load-mode", "dio"}
+		dioWithMMapOn = []string{"base", "--load-mode", "mmap"}
 	case "windows":
 		// Windows iGPUs keep CPU-side weights out of pinned host memory,
 		// which shares the GPU's WDDM shared-memory budget.
 		dio = []string{"base", "--no-host"}
 		dioWithMMapOff = []string{"base", "--no-host", "--load-mode", "none"}
+		dioWithMMapOn = []string{"base", "--no-host"}
 	}
 
 	tests := []struct {
@@ -2250,6 +2253,18 @@ func TestAppendLoadModeArgs(t *testing.T) {
 			opts: mmapOff,
 			gpus: integratedCUDA,
 			want: dioWithMMapOff,
+		},
+		{
+			name: "enabled mmap wins over dio",
+			opts: mmapOn,
+			gpus: integratedCUDA,
+			want: dioWithMMapOn,
+		},
+		{
+			name: "enabled mmap wins over dio on rocm",
+			opts: mmapOn,
+			gpus: integratedROCm,
+			want: dioWithMMapOn,
 		},
 		{
 			name: "no gpus leaves default",
