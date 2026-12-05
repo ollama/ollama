@@ -126,51 +126,54 @@ func (p *Parser) findTag() (int, bool) {
 // parseToolCall finds the next complete tool call in the buffer
 // incrementing n and advancing the buffer.
 func (p *Parser) parseToolCall() *api.ToolCall {
-	tool, end := findTool(p.tools, p.buffer)
-	if tool == nil {
-		return nil
-	}
-
-	argsMap, declared, i := findArgumentsAndName(tool, p.buffer)
-	if argsMap == nil {
-		return nil
-	}
-	if i > end {
-		end = i
-	}
-
-	// findTool matches the first tool name anywhere in the buffer, which can
-	// be text before the call or a value inside the arguments. When the call
-	// object names its tool, that name decides which tool is called.
-	if declared != "" && declared != tool.Function.Name {
-		tool = nil
-		for j := range p.tools {
-			if p.tools[j].Function.Name == declared {
-				tool = &p.tools[j]
-				break
-			}
-		}
+	for buffer := p.buffer; ; {
+		tool, end := findTool(p.tools, buffer)
 		if tool == nil {
 			return nil
 		}
-	}
 
-	args := api.NewToolCallFunctionArguments()
-	for k, v := range argsMap {
-		args.Set(k, v)
-	}
+		argsMap, declared, objectEnd := findArgumentsAndName(tool, buffer)
+		if argsMap == nil {
+			return nil
+		}
 
-	tc := &api.ToolCall{
-		Function: api.ToolCallFunction{
-			Name:      tool.Function.Name,
-			Arguments: args,
-			Index:     p.n,
-		},
-	}
+		// findTool can match a name outside the call object. Use the
+		// declared name when the object provides one.
+		if declared != "" && declared != tool.Function.Name {
+			tool = nil
+			for j := range p.tools {
+				if p.tools[j].Function.Name == declared {
+					tool = &p.tools[j]
+					break
+				}
+			}
+			if tool == nil {
+				// Skip just this object. The name match may be in
+				// the next call, so use the closing brace position.
+				buffer = buffer[objectEnd+1:]
+				continue
+			}
+		}
 
-	p.n++
-	p.buffer = p.buffer[end:]
-	return tc
+		args := api.NewToolCallFunctionArguments()
+		for k, v := range argsMap {
+			args.Set(k, v)
+		}
+
+		tc := &api.ToolCall{
+			Function: api.ToolCallFunction{
+				Name:      tool.Function.Name,
+				Arguments: args,
+				Index:     p.n,
+			},
+		}
+
+		// Keep the original buffer available for text fallback until
+		// a valid call is found.
+		p.n++
+		p.buffer = buffer[max(end, objectEnd):]
+		return tc
+	}
 }
 
 // findTool finds the first tool name in the list that matches the

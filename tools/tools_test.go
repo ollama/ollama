@@ -1420,3 +1420,36 @@ func TestParserUsesDeclaredToolName(t *testing.T) {
 		})
 	}
 }
+
+func TestParserSkipsUnknownToolBeforeValidCall(t *testing.T) {
+	tools := []api.Tool{{Function: api.ToolFunction{Name: "lookup"}}}
+	const unknown = `<tool_call>{"name":"unknown","arguments":{"key":"a"}}`
+	const valid = `{"name":"lookup","arguments":{"key":"b"}}</tool_call>`
+
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "same chunk", chunks: []string{unknown + valid}},
+		{name: "split call", chunks: []string{unknown + valid[:12], valid[12:]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewParserWithTag(tools, "<tool_call>")
+			var calls []api.ToolCall
+			for _, chunk := range tc.chunks {
+				parsed, _ := p.Add(chunk)
+				calls = append(calls, parsed...)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("expected one tool call, got %+v", calls)
+			}
+			call := calls[0].Function
+			if call.Name != "lookup" || call.Index != 0 {
+				t.Errorf("expected lookup at index 0, got %s at index %d", call.Name, call.Index)
+			}
+			if key, _ := call.Arguments.Get("key"); key != "b" {
+				t.Errorf("expected key b, got %v", key)
+			}
+		})
+	}
+}
