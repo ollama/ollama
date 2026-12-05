@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -2456,6 +2457,7 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 }
 
 func TestMMProjFitTargetExtraEnvs(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
 	t.Setenv(llamaArgFitTargetEnv, "")
 	_ = os.Unsetenv(llamaArgFitTargetEnv)
 
@@ -2486,7 +2488,7 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 		}
 	}
 
-	t.Run("sets projector pad when no fit target exists", func(t *testing.T) {
+	t.Run("sets projector pad when no fit target is set", func(t *testing.T) {
 		launch := newLaunch(map[string]string{"KEEP": "1"})
 
 		got := launch.extraEnvsForStart()
@@ -2521,6 +2523,111 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 		if _, ok := got[llamaArgFitTargetEnv]; ok {
 			t.Fatalf("user env should not be overridden, got extra env %q", got[llamaArgFitTargetEnv])
 		}
+	})
+}
+
+func TestGPUOverheadFitTargetExtraEnvs(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+	t.Setenv(llamaArgFitTargetEnv, "")
+	_ = os.Unsetenv(llamaArgFitTargetEnv)
+
+	const (
+		projectorMemoryMiB = uint64(933)
+		projectorPadMiB    = projectorMemoryMiB + mmprojOffloadHeadroom/bytesPerMiB
+	)
+
+	newLaunch := func(withProjector bool, extraEnvs map[string]string) llamaServerLaunchConfig {
+		launch := llamaServerLaunchConfig{
+			opts:        api.DefaultOptions(),
+			gpus:        []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, Integrated: true, FreeMemory: 32 << 30}},
+			modelLayers: 81,
+			extraEnvs:   extraEnvs,
+		}
+		if withProjector {
+			launch.projectors = []string{"model.gguf"}
+			launch.mmprojMemory = projectorMemoryMiB * bytesPerMiB
+		}
+		return launch
+	}
+
+	assertFitTarget := func(t *testing.T, got map[string]string, wantMiB uint64) {
+		t.Helper()
+		if got[llamaArgFitTargetEnv] != fmt.Sprint(wantMiB) {
+			t.Fatalf("fit target = %q, want %d", got[llamaArgFitTargetEnv], wantMiB)
+		}
+	}
+
+	t.Run("leaves the llama.cpp default when overhead is zero", func(t *testing.T) {
+		got := newLaunch(false, map[string]string{"KEEP": "1"}).extraEnvsForStart()
+		if _, ok := got[llamaArgFitTargetEnv]; ok {
+			t.Fatalf("expected no fit target override, got %q", got[llamaArgFitTargetEnv])
+		}
+	})
+
+	t.Run("adds small overhead to the llama.cpp default", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(512*bytesPerMiB, 10))
+
+		launch := newLaunch(false, map[string]string{"KEEP": "1"})
+		got := launch.extraEnvsForStart()
+		assertFitTarget(t, got, llamaServerDefaultFitTargetMiB+512)
+		if _, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
+			t.Fatal("extraEnvsForStart mutated launch.extraEnvs")
+		}
+	})
+
+	t.Run("rounds fractional overhead up to whole MiB", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_OVERHEAD", "1")
+
+		got := newLaunch(false, map[string]string{}).extraEnvsForStart()
+		assertFitTarget(t, got, llamaServerDefaultFitTargetMiB+1)
+	})
+
+	t.Run("adds large overhead to the llama.cpp default", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(6*1024*bytesPerMiB, 10))
+
+		got := newLaunch(false, map[string]string{"KEEP": "1"}).extraEnvsForStart()
+		assertFitTarget(t, got, llamaServerDefaultFitTargetMiB+6144)
+	})
+
+	t.Run("preserves an inherited scalar fit target", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(4096*bytesPerMiB, 10))
+		t.Setenv(llamaArgFitTargetEnv, "256")
+
+		got := newLaunch(false, map[string]string{"KEEP": "1"}).extraEnvsForStart()
+		if _, ok := got[llamaArgFitTargetEnv]; ok {
+			t.Fatalf("expected inherited fit target to remain unchanged, got %q", got[llamaArgFitTargetEnv])
+		}
+	})
+
+	t.Run("preserves an inherited comma-separated fit target", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
+		t.Setenv(llamaArgFitTargetEnv, "256,2048")
+
+		got := newLaunch(false, map[string]string{"KEEP": "1"}).extraEnvsForStart()
+		if _, ok := got[llamaArgFitTargetEnv]; ok {
+			t.Fatalf("expected inherited fit target to remain unchanged, got %q", got[llamaArgFitTargetEnv])
+		}
+	})
+
+	t.Run("adds small overhead to projector pad", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(6*bytesPerMiB, 10))
+
+		got := newLaunch(true, map[string]string{"KEEP": "1"}).extraEnvsForStart()
+		assertFitTarget(t, got, projectorPadMiB+6)
+	})
+
+	t.Run("adds large overhead to projector pad", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(6*1024*bytesPerMiB, 10))
+
+		got := newLaunch(true, map[string]string{"KEEP": "1"}).extraEnvsForStart()
+		assertFitTarget(t, got, projectorPadMiB+6144)
+	})
+
+	t.Run("an explicit launch fit target wins over overhead", func(t *testing.T) {
+		t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(6*1024*bytesPerMiB, 10))
+
+		got := newLaunch(false, map[string]string{llamaArgFitTargetEnv: "2048"}).extraEnvsForStart()
+		assertFitTarget(t, got, 2048)
 	})
 }
 

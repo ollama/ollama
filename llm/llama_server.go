@@ -85,6 +85,11 @@ const (
 	llamaArgFitTargetEnv = "LLAMA_ARG_FIT_TARGET"
 	bytesPerMiB          = 1 << 20
 
+	// llamaServerDefaultFitTargetMiB matches llama.cpp's built-in per-device
+	// --fit margin (fit_params_target in common/common.h), which
+	// LLAMA_ARG_FIT_TARGET replaces rather than adds to.
+	llamaServerDefaultFitTargetMiB = 1024
+
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
 	mmprojOffloadHeadroom = 1 << 30
 )
@@ -790,10 +795,8 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 }
 
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
-	if !ok {
-		return launch.extraEnvs
-	}
+	pad, hasProjectorPad := launch.mmprojFitTargetMiB()
+	overheadMiB := (envconfig.GpuOverhead() + bytesPerMiB - 1) / bytesPerMiB
 
 	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
 		existingTarget, err := strconv.ParseUint(existing, 10, 64)
@@ -809,12 +812,30 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 
 	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
 		// Preserve an inherited user override. SetupLlamaServerCommandEnv
-		// will pass it through unless extraEnvs overrides it.
+		// will pass it through unless extraEnvs overrides it. An explicit
+		// fit target wins over OLLAMA_GPU_OVERHEAD.
+		if overheadMiB > 0 {
+			slog.Info("LLAMA_ARG_FIT_TARGET is set; OLLAMA_GPU_OVERHEAD is not added to the llama-server fit target",
+				"fit_target", os.Getenv(llamaArgFitTargetEnv), "overhead_mib", overheadMiB)
+		}
+		return launch.extraEnvs
+	}
+
+	// OLLAMA_GPU_OVERHEAD reserves VRAM on top of the margin llama.cpp would
+	// otherwise keep: the projector pad (which already includes 1 GiB of
+	// headroom) or llama.cpp's default fit target.
+	var target uint64
+	switch {
+	case hasProjectorPad:
+		target = pad + overheadMiB
+	case overheadMiB > 0:
+		target = llamaServerDefaultFitTargetMiB + overheadMiB
+	default:
 		return launch.extraEnvs
 	}
 
 	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
+	envs[llamaArgFitTargetEnv] = strconv.FormatUint(target, 10)
 	return envs
 }
 
