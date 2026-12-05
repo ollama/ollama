@@ -2511,6 +2511,18 @@ func (s *Server) ModelRecommendationsExperimentalHandler(c *gin.Context) {
 }
 
 func Serve(ln net.Listener) error {
+	// Prevent Windows from sleeping while the server is running
+	var prevState uint32
+	if runtime.GOOS == "windows" {
+		kernel32 := syscall.NewLazyDLL("kernel32.dll")
+		setThreadExecutionState := kernel32.NewProc("SetThreadExecutionState")
+		const (
+			ES_CONTINUOUS       = 0x80000000
+			ES_SYSTEM_REQUIRED  = 0x00000001
+		)
+		setThreadExecutionState.Call(uintptr(ES_CONTINUOUS | ES_SYSTEM_REQUIRED))
+	}
+	
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
 	slog.Info("server config", "env", envconfig.Values())
 	cloudDisabled, _ := internalcloud.Status()
@@ -2634,6 +2646,13 @@ func Serve(ln net.Listener) error {
 		return err
 	}
 	<-ctx.Done()
+	
+	// Restore Windows thread execution state
+	if runtime.GOOS == "windows" {
+		kernel32 := syscall.NewLazyDLL("kernel32.dll")
+		setThreadExecutionState := kernel32.NewProc("SetThreadExecutionState")
+		setThreadExecutionState.Call(uintptr(0x80000000))
+	}
 	return nil
 }
 
