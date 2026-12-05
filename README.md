@@ -282,6 +282,7 @@ console.log(response.message.content);
 - [Archyve](https://github.com/nickthecook/archyve) - RAG-enabling document library
 - [Casibase](https://casibase.org) - AI knowledge base with RAG and SSO
 - [BrainSoup](https://www.nurgo-software.com/products/brainsoup) - Native client with RAG and multi-agent automation
+- [AI Support Copilot](https://github.com/mr-mohamad-mr/ai-support-copilot) - Multi-tenant support RAG with cited answers and human handoff
 
 ### Bots & Messaging
 
