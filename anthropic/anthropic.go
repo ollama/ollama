@@ -476,6 +476,9 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 
 	var textContent strings.Builder
 	var images []api.ImageData
+	// messages split off before an image that follows text, since images
+	// are rendered ahead of their message's text
+	var leading []api.Message
 	var toolCalls []api.ToolCall
 	var thinking string
 	var toolResults []api.Message
@@ -507,6 +510,11 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 			if err != nil {
 				logutil.Trace("anthropic: unsupported image source", "role", role, "source_type", block.Source.Type, "error", err)
 				return nil, err
+			}
+			if textContent.Len() > 0 {
+				leading = append(leading, api.Message{Role: role, Content: textContent.String(), Images: images})
+				textContent.Reset()
+				images = nil
 			}
 			images = append(images, decoded)
 
@@ -588,6 +596,14 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 	if role == "user" && len(toolResults) > 0 {
 		messages = append(messages, toolResults...)
 	}
+
+	// text followed only by images stays one message. Otherwise trailing
+	// images keep their own message so each image stays in place.
+	if len(leading) == 1 && len(leading[0].Images) == 0 && textContent.Len() == 0 {
+		textContent.WriteString(leading[0].Content)
+		leading = nil
+	}
+	messages = append(messages, leading...)
 
 	if textContent.Len() > 0 || len(images) > 0 || len(toolCalls) > 0 || thinking != "" {
 		m := api.Message{
