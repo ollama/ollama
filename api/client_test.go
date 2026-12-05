@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -220,6 +222,84 @@ func TestClientStreamReportsReadErrors(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
 		t.Fatalf("expected unexpected EOF, got %v", err)
+	}
+}
+
+func TestClientGenerationStreamRequiresDone(t *testing.T) {
+	stopStreaming := false
+	callbackErr := errors.New("callback stopped")
+	for _, endpoint := range []string{"chat", "generate"} {
+		t.Run(endpoint, func(t *testing.T) {
+			partial := `{"done":false,"response":"partial"}` + "\n"
+			if endpoint == "chat" {
+				partial = `{"done":false,"message":{"role":"assistant","content":"partial"}}` + "\n"
+			}
+			for _, tc := range []struct {
+				name        string
+				body        string
+				stream      *bool
+				debug       bool
+				cancel      bool
+				callbackErr error
+				wantDone    []bool
+				wantText    string
+				wantErr     error
+				wantMessage string
+			}{
+				{name: "empty stream", wantErr: io.ErrUnexpectedEOF},
+				{name: "partial stream", body: partial, wantDone: []bool{false}, wantText: "partial", wantErr: io.ErrUnexpectedEOF},
+				{name: "complete stream", body: "{\"done\":false}\n{\"done\":true}\n", wantDone: []bool{false, true}},
+				{name: "server error", body: "{\"done\":false}\n{\"error\":\"runner failed\"}\n", wantDone: []bool{false}, wantMessage: "runner failed"},
+				{name: "callback error", body: "{\"done\":false}\n", callbackErr: callbackErr, wantDone: []bool{false}, wantErr: callbackErr},
+				{name: "canceled", body: "{\"done\":false}\n", cancel: true, wantDone: []bool{false}, wantErr: context.Canceled},
+				{name: "non-streaming", body: "{\"done\":false}", stream: &stopStreaming, wantDone: []bool{false}},
+				{name: "debug render only", body: "{\"debug_info\":{\"rendered_template\":\"test\"}}", debug: true, wantDone: []bool{false}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					client := NewClient(
+						&url.URL{Scheme: "http", Host: "example.com"},
+						&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Body:       io.NopCloser(strings.NewReader(tc.body)),
+							}, nil
+						})},
+					)
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					var gotDone []bool
+					var gotText string
+					callback := func(done bool, text string) error {
+						gotDone = append(gotDone, done)
+						gotText += text
+						if tc.cancel {
+							cancel()
+						}
+						return tc.callbackErr
+					}
+					var err error
+					if endpoint == "chat" {
+						err = client.Chat(ctx, &ChatRequest{Stream: tc.stream, DebugRenderOnly: tc.debug}, func(resp ChatResponse) error {
+							return callback(resp.Done, resp.Message.Content)
+						})
+					} else {
+						err = client.Generate(ctx, &GenerateRequest{Stream: tc.stream, DebugRenderOnly: tc.debug}, func(resp GenerateResponse) error {
+							return callback(resp.Done, resp.Response)
+						})
+					}
+					if !slices.Equal(gotDone, tc.wantDone) || gotText != tc.wantText {
+						t.Errorf("received text %q and done values %v, want %q and %v", gotText, gotDone, tc.wantText, tc.wantDone)
+					}
+					if tc.wantMessage != "" {
+						if err == nil || err.Error() != tc.wantMessage {
+							t.Fatalf("error = %v, want %q", err, tc.wantMessage)
+						}
+					} else if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("error = %v, want %v", err, tc.wantErr)
+					}
+				})
+			}
+		})
 	}
 }
 
