@@ -90,6 +90,67 @@ func TestQwen35RendererNoThinkPrefill(t *testing.T) {
 	}
 }
 
+// With thinking off, the generation prompt ends in an empty think block, so
+// the reference template keeps that block on every assistant turn after the
+// last user message. Rendering those turns without it changes the prompt the
+// model already saw, which loses the cached prefix on each step of a tool loop.
+func TestQwen35RendererNoThinkToolLoopKeepsEmptyThinkBlock(t *testing.T) {
+	renderer := rendererForName("qwen3.5")
+	noThink := &api.ThinkValue{Value: false}
+	user := api.Message{Role: "user", Content: "What is the weather in Paris?"}
+
+	first, err := renderer.Render([]api.Message{user}, qwen35WeatherUVTools(), noThink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(first, "<|im_start|>assistant\n<think>\n\n</think>\n\n") {
+		t.Fatalf("expected an empty think block in the generation prompt, got:\n%s", first)
+	}
+
+	call := api.ToolCall{Function: api.ToolCallFunction{
+		Name:      "get_weather",
+		Arguments: testArgsOrdered([]orderedArg{{Key: "location", Value: "Paris"}}),
+	}}
+	toolCall := "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>"
+
+	tests := []struct {
+		name string
+		msgs []api.Message
+		want string
+	}{
+		{
+			name: "tool call after the last user message",
+			msgs: []api.Message{user, {Role: "assistant", ToolCalls: []api.ToolCall{call}}, {Role: "tool", Content: "sunny"}},
+			want: "<|im_start|>assistant\n<think>\n\n</think>\n\n" + toolCall + "<|im_end|>\n",
+		},
+		{
+			name: "answer after the tool result",
+			msgs: []api.Message{user, {Role: "assistant", ToolCalls: []api.ToolCall{call}}, {Role: "tool", Content: "sunny"}, {Role: "assistant", Content: "It is sunny."}, {Role: "user", Content: "Thanks"}},
+			want: "<|im_start|>assistant\n" + toolCall + "<|im_end|>\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := renderer.Render(tt.msgs, qwen35WeatherUVTools(), noThink)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(got, tt.want) {
+				t.Fatalf("expected %q in prompt, got:\n%s", tt.want, got)
+			}
+		})
+	}
+
+	// The prompt for the next step must extend the one the model generated from.
+	second, err := renderer.Render(tests[0].msgs, qwen35WeatherUVTools(), noThink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(second, first) {
+		t.Fatalf("next prompt does not extend the previous one:\nprevious:\n%s\nnext:\n%s", first, second)
+	}
+}
+
 func TestQwen35RendererBackToBackToolCallsAndResponses(t *testing.T) {
 	renderer := &Qwen35Renderer{isThinking: true}
 
