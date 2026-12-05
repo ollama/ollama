@@ -162,16 +162,19 @@ func TestSetUsageThinkingOptions(t *testing.T) {
 		{"named levels", &model.Thinking{Values: []any{false, "low", "medium", "high", "xhigh", "max"}, Default: "high"}, "Set thinking mode (false, low, medium, high, xhigh, max)", "Enable thinking (default: high)"},
 		{"boolean controls", &model.Thinking{Values: []any{false, true}, Default: true}, "Set thinking mode (false, true)", "Enable thinking (default: true)"},
 		{"fixed thinking", &model.Thinking{Values: []any{true}, Default: true}, "Set thinking mode (true)", "Enable thinking (default: true)"},
-		{"no metadata", nil, "No named thinking values advertised", "Enable thinking"},
-		{"invalid metadata", &model.Thinking{Values: []any{false, false}, Default: false}, "No named thinking values advertised", "Enable thinking"},
+		{"no metadata", nil, "", "Enable thinking"},
+		{"invalid metadata", &model.Thinking{Values: []any{false, false}, Default: false}, "", "Enable thinking"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
 			writeSetUsage(&out, tt.thinking, false)
-			assert.Contains(t, out.String(), tt.want)
+			if tt.want != "" {
+				assert.Contains(t, out.String(), tt.want)
+			}
 			assert.Contains(t, out.String(), "/set think             "+tt.bareHelp)
 			assert.Contains(t, out.String(), "/set nothink           Disable thinking")
 			assert.NotContains(t, out.String(), "Alias for /set think false")
+			assert.NotContains(t, out.String(), "No named thinking values advertised")
 			if !tt.thinking.Valid() {
 				assert.NotContains(t, out.String(), "/set think <value>")
 			}
