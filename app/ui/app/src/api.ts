@@ -214,23 +214,6 @@ export async function getModels(query?: string): Promise<Model[]> {
         return m.model.toLowerCase().startsWith(normalizedQuery);
       });
 
-      let exactMatch = false;
-      for (const m of filteredModels) {
-        if (m.model.toLowerCase() === normalizedQuery) {
-          exactMatch = true;
-          break;
-        }
-      }
-
-      // Add query if it's in the registry and not already in the list
-      if (!exactMatch) {
-        const result = await getModelUpstreamInfo(new Model({ model: query }));
-        const existsUpstream = result.exists;
-        if (existsUpstream) {
-          filteredModels.push(new Model({ model: query }));
-        }
-      }
-
       models = filteredModels;
     }
 
