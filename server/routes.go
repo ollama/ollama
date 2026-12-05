@@ -1414,6 +1414,13 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			return
 		}
 
+		// The client went away mid-request. Same status as a cancellation
+		// while scheduling (scheduleError), so it isn't counted as a 5xx.
+		if errors.Is(err, context.Canceled) {
+			c.AbortWithStatusJSON(499, gin.H{"error": "request canceled"})
+			return
+		}
+
 		// Errors caused by the request are api.StatusErrors by now. Anything
 		// else failed on the server side (the runner crashed or stopped
 		// responding, its response could not be read, the model produced

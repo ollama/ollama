@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -30,6 +31,8 @@ func TestEmbedHandlerErrorStatus(t *testing.T) {
 		"general.architecture": "llama",
 		"llama.context_length": uint32(64),
 	})
+
+	noTruncate := false
 
 	type embedFn = func(context.Context, string, [][]byte) ([]float32, int, error)
 	returns := func(vec []float32, err error) embedFn {
@@ -77,6 +80,25 @@ func TestEmbedHandlerErrorStatus(t *testing.T) {
 			embed: returns(nil, api.StatusError{StatusCode: http.StatusRequestEntityTooLarge, ErrorMessage: "too large"}),
 			req:   api.EmbedRequest{Model: "embed-status", Input: "hello world"},
 			want:  http.StatusBadRequest,
+		},
+		{
+			name:  "no context left after BOS/EOS",
+			embed: returns([]float32{3, 4}, nil),
+			req:   api.EmbedRequest{Model: "embed-status", Input: "hello world", Options: map[string]any{"num_ctx": 1}},
+			want:  http.StatusBadRequest,
+		},
+		{
+			name:  "no context left after BOS/EOS, truncation off",
+			embed: returns([]float32{3, 4}, nil),
+			req:   api.EmbedRequest{Model: "embed-status", Input: "hello world", Truncate: &noTruncate, Options: map[string]any{"num_ctx": 1}},
+			want:  http.StatusBadRequest,
+		},
+		{
+			name: "client canceled",
+			embed: returns(nil, fmt.Errorf("do embedding request: %w",
+				&url.Error{Op: "Post", URL: "http://127.0.0.1/embedding", Err: context.Canceled})),
+			req:  api.EmbedRequest{Model: "embed-status", Input: "hello world"},
+			want: 499,
 		},
 	}
 
