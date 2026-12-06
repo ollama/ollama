@@ -29,6 +29,27 @@ func (textOnlyModel) Unembed(x *mlx.Array) *mlx.Array { return x }
 func (textOnlyModel) Tokenizer() *tokenizer.Tokenizer { return nil }
 func (textOnlyModel) MaxContextLength() int           { return 0 }
 
+type guardedTextOnlyModel struct{ textOnlyModel }
+
+func (guardedTextOnlyModel) ValidatePromptToken(token int32) error {
+	if token == 1 {
+		return fmt.Errorf("unsupported prompt token")
+	}
+	return nil
+}
+
+func TestPrepareRejectsUnsupportedPromptToken(t *testing.T) {
+	tok, err := tokenizer.LoadFromBytes([]byte(`{"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{Model: guardedTextOnlyModel{}, Tokenizer: tok, contextLength: 4096}
+	req := &request{CompletionRequest: CompletionRequest{Prompt: "b"}}
+	if err := r.Prepare(req); err == nil || !strings.Contains(err.Error(), "unsupported prompt token") {
+		t.Fatalf("Prepare error = %v, want unsupported prompt token", err)
+	}
+}
+
 func TestPrepareRejectsMediaWithoutSupport(t *testing.T) {
 	r := &Runner{Model: textOnlyModel{}}
 	req := &request{
@@ -288,8 +309,8 @@ func TestPrepareMediaErrors(t *testing.T) {
 // driveTestDecoder starts at the post-prefill boundary so decoder fixtures use
 // the production scheduler for emission, cancellation and completion.
 func driveTestDecoder(ctx context.Context, r *Runner, request request, session *cacheSession, d decoder, promptEval time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	// The package test timeout catches hangs. A per-request deadline would
+	// turn slow shader compilation on CI into a decoding failure.
 	request.Ctx = ctx
 	if session.cache == nil {
 		// Decoder fixtures own their caches directly; prefix retention has
