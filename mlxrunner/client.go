@@ -54,6 +54,8 @@ type Client struct {
 
 var runnerShutdownTimeout = 5 * time.Second
 
+const maxJSONSchemaWhitespace = 32
+
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 
 // NewClient prepares a new MLX runner client for LLM models.
@@ -188,7 +190,7 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 		// The API documents "json" as producing a JSON object.
 		schema = json.RawMessage(`{"type":"object"}`)
 	}
-	format := `{"type":"json_schema","json_schema":` + string(schema) + `}`
+	format := `{"type":"json_schema","json_schema":` + string(schema) + `,"max_whitespace_cnt":` + strconv.Itoa(maxJSONSchemaWhitespace) + `}`
 	if frames := req.FormatFrames; frames != nil {
 		var elements []string
 		if frames.ThinkingClose != "" {
