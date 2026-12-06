@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -351,5 +352,56 @@ func TestLFM2Renderer_JSONFormatting(t *testing.T) {
 	want := "{\"type\": \"function\", \"function\": {\"name\": \"echo\", \"description\": \"<html>\", \"parameters\": {\"type\": \"object\", \"properties\": null}}}"
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("lfm2JSON mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// The LFM2.5 chat templates and model cards write the tool list and tool
+// results without LFM2's <|tool_list_start|> and <|tool_response_start|> tags.
+func TestLFM2ThinkingRendererOmitsLFM2ToolTags(t *testing.T) {
+	tools := []api.Tool{
+		{
+			Type: "function",
+			Function: api.ToolFunction{
+				Name: "get_weather",
+				Parameters: api.ToolFunctionParameters{
+					Type: "object",
+				},
+			},
+		},
+	}
+	messages := []api.Message{
+		{Role: "system", Content: "You are terse."},
+		{Role: "user", Content: "Weather in Paris?"},
+		{
+			Role: "assistant",
+			ToolCalls: []api.ToolCall{
+				{Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{"city": "Paris"})}},
+			},
+		},
+		{Role: "tool", Content: `{"temp": 20}`},
+	}
+
+	got, err := RenderWithRenderer("lfm2-thinking", messages, tools, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "<|im_start|>system\nYou are terse.\nList of tools: [{\"name\": \"get_weather\", \"parameters\": {\"type\": \"object\", \"properties\": null}}]<|im_end|>\n" +
+		"<|im_start|>user\nWeather in Paris?<|im_end|>\n" +
+		"<|im_start|>assistant\n<|tool_call_start|>[get_weather(city=\"Paris\")]<|tool_call_end|><|im_end|>\n" +
+		"<|im_start|>tool\n{\"temp\": 20}<|im_end|>\n" +
+		"<|im_start|>assistant\n"
+	if diff := cmp.Diff(lfm2BOSToken+want, got); diff != "" {
+		t.Errorf("lfm2-thinking mismatch (-want +got):\n%s", diff)
+	}
+
+	// The lfm2 renderer keeps the tags of the LFM2 chat template.
+	got, err = RenderWithRenderer("lfm2", messages, tools, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{lfm2ToolListStartTag, lfm2ToolListEndTag, lfm2ToolResponseStartTag, lfm2ToolResponseEndTag} {
+		if !strings.Contains(got, tag) {
+			t.Errorf("lfm2 renderer output is missing %s:\n%s", tag, got)
+		}
 	}
 }

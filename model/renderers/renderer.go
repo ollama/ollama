@@ -128,7 +128,7 @@ func rendererForName(name string) Renderer {
 	case "lfm2":
 		return &LFM2Renderer{IsThinking: false, useImgTags: RenderImgTags}
 	case "lfm2-thinking":
-		return &LFM2Renderer{IsThinking: true, useImgTags: RenderImgTags}
+		return &LFM2Renderer{IsThinking: true, useImgTags: RenderImgTags, lfm25: true}
 	case "lfm3":
 		return &LFM3Renderer{useImgTags: RenderImgTags}
 	case "lfm3-omni":
