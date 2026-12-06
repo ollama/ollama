@@ -136,6 +136,8 @@ type ChatCompletionRequest struct {
 	Logprobs         *bool           `json:"logprobs"`
 	TopLogprobs      int             `json:"top_logprobs"`
 	DebugRenderOnly  bool            `json:"_debug_render_only"`
+	// IDSlot pins the request to a llama-server parallel slot.
+	IDSlot *int `json:"id_slot,omitempty"`
 	// Ollama extension: without it an OpenAI-API client cannot release a model.
 	KeepAlive *api.Duration `json:"keep_alive,omitempty"`
 }
@@ -191,6 +193,8 @@ type CompletionRequest struct {
 	Suffix           string         `json:"suffix"`
 	Logprobs         *int           `json:"logprobs"`
 	DebugRenderOnly  bool           `json:"_debug_render_only"`
+	// IDSlot pins the request to a llama-server parallel slot.
+	IDSlot *int `json:"id_slot,omitempty"`
 }
 
 type Completion struct {
@@ -783,6 +787,10 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 		options["top_p"] = *r.TopP
 	}
 
+	if r.IDSlot != nil {
+		options["id_slot"] = *r.IDSlot
+	}
+
 	var format json.RawMessage
 	if r.ResponseFormat != nil {
 		switch strings.ToLower(strings.TrimSpace(r.ResponseFormat.Type)) {
@@ -927,6 +935,10 @@ func FromCompleteRequest(r CompletionRequest) (api.GenerateRequest, error) {
 
 	if r.TopP != nil {
 		options["top_p"] = *r.TopP
+	}
+
+	if r.IDSlot != nil {
+		options["id_slot"] = *r.IDSlot
 	}
 
 	var logprobs bool

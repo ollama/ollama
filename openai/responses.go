@@ -633,6 +633,9 @@ type ResponsesRequest struct {
 	// optional, default is 1.0
 	TopP *float64 `json:"top_p"`
 
+	// IDSlot pins the request to a llama-server parallel slot.
+	IDSlot *int `json:"id_slot,omitempty"`
+
 	// optional, default is `"disabled"`
 	Truncation *string `json:"truncation"`
 
@@ -855,6 +858,10 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 
 	if r.TopP != nil {
 		options["top_p"] = *r.TopP
+	}
+
+	if r.IDSlot != nil {
+		options["id_slot"] = *r.IDSlot
 	}
 
 	if r.MaxOutputTokens != nil {
