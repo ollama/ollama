@@ -44,6 +44,7 @@ import (
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/middleware"
+	"github.com/ollama/ollama/mlxrunner"
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/template"
@@ -771,6 +772,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
 		}, func(cr llm.CompletionResponse) {
+			if parserErr != nil {
+				return
+			}
 			res := api.GenerateResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
@@ -1841,7 +1845,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	if modelShowCacheable(req) && s.modelCaches != nil && s.modelCaches.show != nil {
 		resp, err = s.modelCaches.show.GetLocal(req)
 	} else {
-		resp, err = GetModelInfo(req)
+		resp, err = s.getLocalShowModelInfo(req)
 	}
 	if err != nil {
 		writeShowError(c, req.Model, err)
@@ -1866,7 +1870,30 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+// An automatic context may be reduced when the model is loaded. Its target,
+// or an allocation made for a different request, is not a usable fixed limit.
+func (s *Server) localServingContextLength(m *Model, requestOpts map[string]any) int {
+	if m == nil || m.Config.RemoteHost != "" || m.Config.ModelFormat != "gguf" || usesAutomaticNumCtx(m, requestOpts) {
+		return 0
+	}
+	opts, err := s.modelOptions(m, requestOpts)
+	maximum := m.metadata.Int("context_length")
+	if err != nil || opts.NumCtx < 4 || maximum <= 0 {
+		return 0
+	}
+	numCtx := max(opts.NumCtx, minimumRunnerContextLength(m))
+	return int(min(int64(numCtx), maximum))
+}
+
+func (s *Server) getLocalShowModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
+	return getModelInfo(req, s.localServingContextLength)
+}
+
 func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
+	return getModelInfo(req, nil)
+}
+
+func getModelInfo(req api.ShowRequest, servingContextLength func(*Model, map[string]any) int) (*api.ShowResponse, error) {
 	runner, err := normalizeRunner(req.Runner)
 	if err != nil {
 		return nil, api.StatusError{
@@ -1944,6 +1971,7 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 
 	resp := &api.ShowResponse{
 		License:      strings.Join(m.License, "\n"),
+		Licenses:     m.License,
 		System:       m.System,
 		Template:     m.Template.String(),
 		Details:      modelDetails,
@@ -1954,6 +1982,9 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 		// Several integrations crash on a nil/omitempty+empty ModelInfo, so by
 		// default we return an empty map.
 		ModelInfo: make(map[string]any),
+	}
+	if servingContextLength != nil {
+		resp.ServingContextLength = servingContextLength(m, req.Options)
 	}
 	resp.Renderer = resolveRendererName(m)
 	resp.Parser = m.Config.Parser
@@ -2497,6 +2528,9 @@ func Serve(ln net.Listener) error {
 	}
 
 	if !envconfig.NoPrune() {
+		if err := mlxrunner.PruneCache(); err != nil {
+			slog.Warn("KV cache cleanup deferred", "error", err)
+		}
 		if _, err := manifest.Manifests(false); err != nil {
 			slog.Warn("corrupt manifests detected, skipping prune operation.  Re-pull or delete to clear", "error", err)
 		} else {
@@ -2518,10 +2552,8 @@ func Serve(ln net.Listener) error {
 		}
 	}
 
-	s := &Server{
-		addr:        ln.Addr(),
-		modelCaches: newModelCaches(),
-	}
+	s := &Server{addr: ln.Addr()}
+	s.modelCaches = newModelCaches(s.getLocalShowModelInfo)
 	if err := s.initRequestLogging(); err != nil {
 		return err
 	}
@@ -3229,6 +3261,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 	}
 
+	jsonDocument := m.IsMLX() && m.Config.Renderer == "molmo3" && string(req.Format) == `"json"`
+	if jsonDocument && req.Logprobs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "logprobs are not supported with grounding JSON output"})
+		return
+	}
+
 	caps := []model.Capability{model.CapabilityCompletion}
 	if len(req.Tools) > 0 {
 		caps = append(caps, model.CapabilityTools)
@@ -3373,6 +3411,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			Prompt:          prompt,
 			Media:           media,
 			Format:          req.Format,
+			JSONDocument:    jsonDocument,
 			Options:         opts,
 			Shift:           req.Shift == nil || *req.Shift,
 			Truncate:        truncate,
@@ -3384,6 +3423,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
 		}, func(r llm.CompletionResponse) {
+			if parserErr != nil {
+				return
+			}
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),

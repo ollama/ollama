@@ -48,8 +48,11 @@ type Client struct {
 	status              *llm.StatusWriter
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
+	stdin               io.WriteCloser
 	closed              bool
 }
+
+var runnerShutdownTimeout = 5 * time.Second
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 
@@ -119,12 +122,13 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 }
 
 type CompletionRequest struct {
-	Prompt      string
-	Media       []llm.MediaData
-	Format      json.RawMessage
-	Options     api.Options
-	Logprobs    bool
-	TopLogprobs int
+	Prompt       string
+	Media        []llm.MediaData
+	Format       json.RawMessage
+	Options      api.Options
+	Logprobs     bool
+	TopLogprobs  int
+	JSONDocument bool
 }
 
 type CompletionResponse struct {
@@ -143,7 +147,7 @@ type CompletionResponse struct {
 	Error *api.StatusError
 }
 
-// Close terminates the subprocess.
+// Close asks the subprocess to stop, with a deadline for unresponsive runners.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -151,7 +155,18 @@ func (c *Client) Close() error {
 	c.closed = true
 	if c.cmd != nil && c.cmd.Process != nil {
 		slog.Info("stopping mlx runner subprocess", "pid", c.cmd.Process.Pid)
-		c.cmd.Process.Kill()
+		// EOF is a portable stop signal, including for Windows processes with
+		// no console. It also notifies the runner when its parent exits.
+		if c.stdin != nil {
+			c.stdin.Close()
+			c.stdin = nil
+		}
+		select {
+		case <-c.done:
+		case <-time.After(runnerShutdownTimeout):
+			slog.Warn("mlx runner did not stop before deadline", "pid", c.cmd.Process.Pid)
+			c.cmd.Process.Kill()
+		}
 		<-c.done
 		c.cmd = nil
 	}
@@ -162,6 +177,9 @@ func (c *Client) Close() error {
 // API's format as a json_schema tag, behind the free thinking the response
 // begins with when there is any.
 func requestGrammar(req llm.CompletionRequest) json.RawMessage {
+	if req.JSONDocument {
+		return nil
+	}
 	schema := req.Format
 	switch string(schema) {
 	case ``, `null`, `""`:
@@ -226,11 +244,12 @@ func jsonString(s string) string {
 // Completion implements llm.LlamaServer.
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
-		Prompt:      req.Prompt,
-		Media:       req.Media,
-		Format:      requestGrammar(req),
-		Logprobs:    req.Logprobs,
-		TopLogprobs: req.TopLogprobs,
+		Prompt:       req.Prompt,
+		Media:        req.Media,
+		Format:       requestGrammar(req),
+		Logprobs:     req.Logprobs,
+		TopLogprobs:  req.TopLogprobs,
+		JSONDocument: req.JSONDocument,
 	}
 	if req.Options != nil {
 		creq.Options = *req.Options
@@ -472,7 +491,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	}
 
 	// Spawn subprocess: ollama runner --model <name> --port <port>
-	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()))
+	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
 	cmd.Env = os.Environ()
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
@@ -539,18 +558,25 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	if c.closed {
 		return nil, errors.New("mlx runner client is closed")
 	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("create mlx runner control pipe: %w", err)
+	}
 
 	c.status = status
 	slog.Info("starting mlx runner subprocess", "model", c.modelName, "port", c.port)
 	if err := cmd.Start(); err != nil {
+		stdin.Close()
 		return nil, fmt.Errorf("failed to start mlx runner: %w", err)
 	}
 	if err := llm.AddRunnerToJob(cmd.Process.Pid); err != nil {
+		stdin.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("assign mlx runner to runner job: %w", err)
 	}
 	c.cmd = cmd
+	c.stdin = stdin
 
 	// Reap subprocess when it exits
 	go func() {

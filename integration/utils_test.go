@@ -398,12 +398,34 @@ func ChatTestHelper(ctx context.Context, t *testing.T, req api.ChatRequest, anyR
 	DoChat(ctx, t, client, req, anyResp, 30*time.Second, 10*time.Second)
 }
 
+// logThinkingOnFailure collects streamed thinking separately from answer checks.
+func logThinkingOnFailure(t *testing.T) func(string) {
+	var mu sync.Mutex
+	var thinking strings.Builder
+	t.Cleanup(func() {
+		if t.Failed() {
+			mu.Lock()
+			defer mu.Unlock()
+			if thinking.Len() > 0 {
+				t.Logf("thinking output: %s", thinking.String())
+			}
+		}
+	})
+	return func(text string) {
+		mu.Lock()
+		defer mu.Unlock()
+		thinking.WriteString(text)
+	}
+}
+
 func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq api.GenerateRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) []int {
+	thinking := logThinkingOnFailure(t)
 	stallTimer := time.NewTimer(initialTimeout)
 	var buf bytes.Buffer
 	var context []int
 	fn := func(response api.GenerateResponse) error {
 		// fmt.Print(".")
+		thinking(response.Thinking)
 		buf.Write([]byte(response.Response))
 		if !stallTimer.Reset(streamTimeout) {
 			return errors.New("stall was detected while streaming response, aborting")
@@ -539,11 +561,13 @@ func summarizeMessages(msgs []api.Message) string {
 }
 
 func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) *api.Message {
+	thinking := logThinkingOnFailure(t)
 	stallTimer := time.NewTimer(initialTimeout)
 	var buf bytes.Buffer
 	role := "assistant"
 	fn := func(response api.ChatResponse) error {
 		// fmt.Print(".")
+		thinking(response.Message.Thinking)
 		role = response.Message.Role
 		buf.Write([]byte(response.Message.Content))
 		if !stallTimer.Reset(streamTimeout) {

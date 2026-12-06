@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"testing"
 
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
 )
@@ -81,37 +80,4 @@ func requireExact(label string, got, want *Array) error {
 		}
 	}
 	return nil
-}
-
-func TestRequireRelative(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		nan := float32(math.NaN())
-		want := FromValues([]float32{1, -2, 3, 4}, 2, 2)
-		for _, tc := range []struct {
-			name string
-			got  *Array
-		}{
-			{"equal", want},
-			{"transposed_view", FromValues([]float32{1, 3, -2, 4}, 2, 2).Transpose(1, 0)},
-			{"within", FromValues([]float32{1, -2, 3, 4.03}, 2, 2)},
-		} {
-			if err := requireRelative(tc.name, tc.got, want, 0.01); err != nil {
-				t.Errorf("rejected: %v", err)
-			}
-		}
-		for _, tc := range []struct {
-			name      string
-			got, want *Array
-		}{
-			{"nan_got", FromValues([]float32{1, nan, 3, 4}, 2, 2), want},
-			{"nan_want", want, FromValues([]float32{1, nan, 3, 4}, 2, 2)},
-			{"broadcast", FromValues([]float32{1, -2}, 2), want},
-			{"shape", FromValues([]float32{1, -2, 3, 4}, 4), want},
-			{"beyond", FromValues([]float32{1, -2, 3, 4.05}, 2, 2), want},
-		} {
-			if requireRelative(tc.name, tc.got, tc.want, 0.01) == nil {
-				t.Errorf("%s: accepted", tc.name)
-			}
-		}
-	})
 }

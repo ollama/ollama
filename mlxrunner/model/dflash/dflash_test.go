@@ -128,3 +128,35 @@ func FuzzDraftConfig(f *testing.F) {
 		}
 	})
 }
+
+// The selector softcap is read from dflash_config, and a tap may equal the
+// trained layer count (a final-norm tap, checked against the target later).
+func TestDFlash2SoftcapAndFinalTapConfig(t *testing.T) {
+	base := `{"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"vocab_size":64,"num_target_layers":48,"dflash_config":{"block_size":8,"mask_token_id":7,"target_layer_ids":[5,23,41,48]%s}}`
+	for _, tt := range []struct {
+		name, extra string
+		valid       bool
+		capValue    float32
+		after       bool
+	}{
+		{"no softcap", "", true, 0, false},
+		{"before by default", `,"final_logit_softcapping":30`, true, 30, false},
+		{"before explicit", `,"final_logit_softcapping":30,"selector_softcap_mode":"before_correction"`, true, 30, false},
+		{"after correction", `,"final_logit_softcapping":30,"selector_softcap_mode":"after_correction"`, true, 30, true},
+		{"unknown mode", `,"final_logit_softcapping":30,"selector_softcap_mode":"sometimes"`, false, 0, false},
+		{"negative cap", `,"final_logit_softcapping":-1`, false, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := parseConfig([]byte(fmt.Sprintf(base, tt.extra)))
+			if (err == nil) != tt.valid {
+				t.Fatalf("parseConfig error=%v valid=%v", err, tt.valid)
+			}
+			if tt.valid && (c.FinalLogitSoftcap != tt.capValue || c.SoftcapAfterCorrection != tt.after) {
+				t.Fatalf("softcap %g after %v, want %g after %v", c.FinalLogitSoftcap, c.SoftcapAfterCorrection, tt.capValue, tt.after)
+			}
+		})
+	}
+	if _, err := parseConfig([]byte(`{"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"num_target_layers":48,"dflash_config":{"block_size":8,"mask_token_id":7,"target_layer_ids":[5,49]}}`)); err == nil {
+		t.Fatal("a tap past the final norm was accepted")
+	}
+}
