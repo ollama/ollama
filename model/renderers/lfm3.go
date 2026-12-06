@@ -9,6 +9,12 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func init() {
+	registerToolCallRenderer("lfm3-omni", func() toolCallRenderer {
+		return &LFM3Renderer{useImgTags: RenderImgTags, noThinking: true, speech: true}
+	}, "lfm3-omni")
+}
+
 const (
 	lfm3BOS   = "<|startoftext|>"
 	lfm3Image = "<|vision_start|><|image|><|vision_end|>"
@@ -97,9 +103,9 @@ func lfm3RenderToolCalls(calls []api.ToolCall) string {
 		if i > 0 {
 			out.WriteString("\n\n")
 		}
-		out.WriteString("<tool_call>\n<function=")
+		out.WriteString(xmlToolCallBegin)
 		out.WriteString(call.Function.Name)
-		out.WriteString(">\n")
+		out.WriteString(xmlToolCallArgs)
 		for name, value := range call.Function.Arguments.All() {
 			out.WriteString("<parameter=")
 			out.WriteString(name)
@@ -107,7 +113,7 @@ func lfm3RenderToolCalls(calls []api.ToolCall) string {
 			out.WriteString(lfm3ParameterValue(value))
 			out.WriteString("\n</parameter>\n")
 		}
-		out.WriteString("</function>\n</tool_call>")
+		out.WriteString(xmlToolCallEnd)
 	}
 	return out.String()
 }
@@ -253,4 +259,8 @@ func lfm3AudioThinkingPrefill(think *api.ThinkValue) string {
 	default:
 		return "<think></think>"
 	}
+}
+
+func (*LFM3Renderer) toolCallFrames(tools []api.Tool) *model.ToolCallFrames {
+	return taggedToolCalls(tools, xmlToolCallTrigger, xmlToolCallBegin, xmlToolCallArgs, xmlToolCallEnd, "qwen_xml")
 }

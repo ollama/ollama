@@ -583,6 +583,11 @@ It also might help to tell the model that it is in a loop and can make multiple 
 </Tabs>
 
 
+## Tool-call constraints
+
+By default, supported local models use tool argument constraints when available and continue with ordinary tool calling and a server warning if the constraints cannot be applied.
+Before starting Ollama, set `OLLAMA_TOOL_STRICT_LEVEL=parameter` to require argument constraints, `OLLAMA_TOOL_STRICT_LEVEL=function` to guide only the tool name and call format, or `OLLAMA_TOOL_STRICT_LEVEL=off` to disable constraints.
+
 ## Tool calling with streaming
 
 When streaming, gather every chunk of `thinking`, `content`, and `tool_calls`, then return those fields together with any tool results in the follow-up request.

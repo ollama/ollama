@@ -175,6 +175,51 @@ func TestPrepareGrammarUnavailable(t *testing.T) {
 	}
 }
 
+func TestPrepareToolGrammarUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		engine *grammarEngine
+		level  string
+		status int
+	}{
+		{name: "missing library"},
+		{name: "missing library explicitly required", level: "parameter", status: http.StatusNotImplemented},
+		{name: "closed compiler", engine: &grammarEngine{}},
+		{name: "closed compiler explicitly required", engine: &grammarEngine{}, level: "parameter", status: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{
+				Model:         textOnlyModel{},
+				Tokenizer:     newTestTokenizer(t, []int32{7}),
+				contextLength: 32,
+				grammarEngine: tc.engine,
+			}
+			tag := json.RawMessage(schemaTag(`{"type":"object"}`))
+			req := &request{CompletionRequest: CompletionRequest{
+				Prompt:      "0",
+				Format:      tag,
+				ToolGrammar: &toolGrammarRequest{Level: tc.level},
+			}}
+			err := r.Prepare(req)
+			var matcher *grammar
+			if err == nil {
+				defer req.Grammar.close()
+				matcher, err = req.Grammar.resolve(t.Context())
+			}
+			if tc.status != 0 {
+				var status api.StatusError
+				if matcher != nil || !errors.As(err, &status) || status.StatusCode != tc.status {
+					t.Fatalf("matcher = %v, error = %v, want HTTP %d", matcher, err, tc.status)
+				}
+				return
+			}
+			if err != nil || matcher != nil || len(req.Tokens) == 0 {
+				t.Fatalf("matcher = %v, tokens = %v, error = %v", matcher, req.Tokens, err)
+			}
+		})
+	}
+}
+
 type grammarTestDrafter struct{}
 
 func (grammarTestDrafter) open([]any) draftSession { return grammarTestDraftSession{} }

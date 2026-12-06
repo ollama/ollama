@@ -8,6 +8,12 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func init() {
+	registerToolCallRenderer("mimo-v2.6", func() toolCallRenderer {
+		return &mimoRenderer{useImgTags: RenderImgTags}
+	}, "qwen3.5")
+}
+
 // mimoRenderer renders MiMo V2.6 Distill Qwen message and tool boundaries.
 // Its generation prompt opens thinking for this checkpoint.
 type mimoRenderer struct {
@@ -63,9 +69,9 @@ func (r *mimoRenderer) Render(messages []api.Message, tools []api.Tool, think *a
 		sb.WriteString(content)
 		if message.Role == "assistant" {
 			for _, call := range message.ToolCalls {
-				sb.WriteString("<tool_call><function=")
+				sb.WriteString(mimoCallOpen)
 				sb.WriteString(call.Function.Name)
-				sb.WriteByte('>')
+				sb.WriteString(mimoCallArgs)
 				for key, value := range call.Function.Arguments.All() {
 					sb.WriteString("<parameter=")
 					sb.WriteString(key)
@@ -81,7 +87,7 @@ func (r *mimoRenderer) Render(messages []api.Message, tools []api.Tool, think *a
 					}
 					sb.WriteString("</parameter>")
 				}
-				sb.WriteString("</function></tool_call>")
+				sb.WriteString(mimoCallClose)
 			}
 		}
 		sb.WriteString("<|im_end|>")
@@ -96,4 +102,14 @@ func (r *mimoRenderer) Render(messages []api.Message, tools []api.Tool, think *a
 		sb.WriteString("<think>\n")
 	}
 	return sb.String(), nil
+}
+
+const (
+	mimoCallOpen  = xmlToolCallTrigger + "<function="
+	mimoCallArgs  = ">"
+	mimoCallClose = "</function></tool_call>"
+)
+
+func (*mimoRenderer) toolCallFrames(tools []api.Tool) *model.ToolCallFrames {
+	return taggedToolCalls(tools, xmlToolCallTrigger, mimoCallOpen, mimoCallArgs, mimoCallClose, "qwen_xml")
 }

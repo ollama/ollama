@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -1278,6 +1279,65 @@ celsius
 	}
 }
 
+func TestQwenParsersAllowUntypedLiteralMarkupWithGrammar(t *testing.T) {
+	input := toolOpenTag + `<function=write><parameter=content><parameter=example>literal</parameter></function>` + toolCloseTag
+	for _, name := range []string{"qwen3-coder", "qwen3.5"} {
+		t.Run(name, func(t *testing.T) {
+			parser := ParserForName(name)
+			think := &api.ThinkValue{Value: false}
+			parser.Init(nil, nil, think)
+			parser.(interface{ SetConstrainedToolCalls(bool) }).SetConstrainedToolCalls(true)
+			_, _, calls, err := parser.Add(input, true)
+			if err != nil || len(calls) != 1 {
+				t.Fatalf("expected one tool call, got %d, err=%v", len(calls), err)
+			}
+			if got, _ := calls[0].Function.Arguments.Get("content"); got != "<parameter=example>literal" {
+				t.Errorf("content = %q", got)
+			}
+			parser.Init(nil, nil, think)
+			if _, _, calls, err := parser.Add(input, true); err == nil || len(calls) != 0 {
+				t.Errorf("expected rejection of ambiguous unconstrained value, got %d calls, err=%v", len(calls), err)
+			}
+		})
+	}
+}
+
+func TestQwen3CoderParserLiteralMarkupAndTypedWhitespace(t *testing.T) {
+	tools := []api.Tool{tool("write", map[string]api.ToolProperty{
+		"content": {Type: api.PropertyType{"string"}},
+		"copies":  {Type: api.PropertyType{"integer"}},
+		"mode":    {Type: api.PropertyType{"string"}, Enum: []any{"replace"}},
+	})}
+	for _, value := range []string{
+		"\x11\r<tool_call></tool_call><function=other><parameter=other></function> &amp;",
+		"<parameter=example>literal markup",
+		"null",
+	} {
+		input := toolOpenTag + "<function=write><parameter=content>\n" + value +
+			"\n</parameter><parameter=copies>\n 9 </parameter><parameter=mode>\nreplace \n</parameter>" +
+			"</function>" + toolCloseTag
+		want := api.ToolCall{Function: api.ToolCallFunction{
+			Name: "write", Arguments: testArgs(map[string]any{"content": value, "copies": 9, "mode": "replace"}),
+		}}
+		for split := 0; split <= len(input); split++ {
+			parser := Qwen3CoderParser{}
+			parser.Init(tools, nil, nil)
+			parser.SetConstrainedToolCalls(true)
+			_, _, first, err := parser.Add(input[:split], false)
+			if err != nil {
+				t.Fatalf("split %d: %v", split, err)
+			}
+			_, _, second, err := parser.Add(input[split:], true)
+			if err != nil {
+				t.Fatalf("split %d: %v", split, err)
+			}
+			if calls := append(first, second...); len(calls) != 1 || !toolCallEqual(calls[0], want) {
+				t.Fatalf("split %d: calls = %v, want %v", split, calls, want)
+			}
+		}
+	}
+}
+
 func TestTrailingWhitespaceLen(t *testing.T) {
 	cases := []struct {
 		desc string
@@ -1323,6 +1383,95 @@ func TestOverlapFunction(t *testing.T) {
 			got := overlap(tc.s, tc.delim)
 			if got != tc.want {
 				t.Errorf("overlap(%q, %q) = %d, want %d", tc.s, tc.delim, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQwen3CoderParserPreservesLegacyXMLAttributes(t *testing.T) {
+	parser := Qwen3CoderParser{}
+	parser.Init(nil, nil, nil)
+	const raw = `<tool_call><function  name="measure"><parameter  name="x&amp;y">a &amp; &#10; &copy;` +
+		"\r\nend" + `</parameter></function></tool_call>`
+	_, _, calls, err := parser.Add(raw, true)
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("calls = %v, error = %v", calls, err)
+	}
+	if got, _ := calls[0].Function.Arguments.Get("x&y"); got != "a &amp; &#10; &copy;\nend" {
+		t.Fatalf("legacy XML value = %q", got)
+	}
+}
+
+func TestQwen3CoderParserConstrainedCutoff(t *testing.T) {
+	parser := Qwen3CoderParser{}
+	parser.Init(nil, nil, nil)
+	parser.SetConstrainedToolCalls(true)
+	const complete = `<tool_call><function=get><parameter=value>one</parameter></function></tool_call>`
+	const partial = `<tool_call><function=get><parameter=value>literal </tool_call>`
+	content, _, calls, err := parser.Add(complete+partial, true)
+	if err != nil || content != "" || len(calls) != 1 || calls[0].Function.Arguments.String() != `{"value":"one"}` {
+		t.Fatalf("content = %q, calls = %v, error = %v", content, calls, err)
+	}
+}
+
+func TestQwen3CoderParserConstrainedLiterals(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  any
+		prop  api.ToolProperty
+	}{
+		{"untyped string enum", "null", "null", api.ToolProperty{Enum: []any{"null"}}},
+		{"untyped string const", "null", "null", api.ToolProperty{Extra: map[string]any{"const": "null"}}},
+		{"untyped boolean enum", "true", true, api.ToolProperty{Enum: []any{true}}},
+		{"untyped integer const", "123", 123, api.ToolProperty{Extra: map[string]any{"const": 123}}},
+		{"integer exponent const", "100", json.Number("1e2"), api.ToolProperty{Extra: map[string]any{"const": json.Number("1e2")}}},
+		{"decimal exponent const", "0.001", json.Number("1e-3"), api.ToolProperty{Extra: map[string]any{"const": json.Number("1e-3")}}},
+		{"distinct exact integers", "9007199254740992", int64(9007199254740992), api.ToolProperty{
+			Type: api.PropertyType{"integer"}, Extra: map[string]any{"const": json.Number("9007199254740993")},
+		}},
+		{"untyped null const", "None", nil, api.ToolProperty{Extra: map[string]any{"const": nil}}},
+		{"mixed type enum", "123", "123", api.ToolProperty{Type: api.PropertyType{"string", "integer"}, Enum: []any{"123"}}},
+		{"union enum", "001", "001", api.ToolProperty{AnyOf: []api.ToolProperty{
+			{Type: api.PropertyType{"integer"}, Enum: []any{500}},
+			{Type: api.PropertyType{"string"}, Enum: []any{"001"}},
+		}}},
+		{"allOf enum", "null", "null", api.ToolProperty{Extra: map[string]any{"allOf": []api.ToolProperty{
+			{Type: api.PropertyType{"string"}}, {Enum: []any{"null"}},
+		}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tools := []api.Tool{tool("get", map[string]api.ToolProperty{"id": tc.prop})}
+			parser := Qwen3CoderParser{}
+			parser.Init(tools, nil, nil)
+			parser.SetConstrainedToolCalls(true)
+			_, _, calls, err := parser.Add(`<tool_call><function=get><parameter=id>`+tc.value+`</parameter></function></tool_call>`, true)
+			if err != nil || len(calls) != 1 {
+				t.Fatalf("calls = %v, error = %v", calls, err)
+			}
+			if got, _ := calls[0].Function.Arguments.Get("id"); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("id = %v (%T), want %v (%T)", got, got, tc.want, tc.want)
+			}
+		})
+	}
+}
+
+func TestConstrainedQwenArgumentNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		typ  string
+		want any
+	}{
+		{"3e-324", "number", json.Number("3e-324")},
+		{"1e400", "number", json.Number("1e400")},
+		{"9223372036854775808", "integer", json.Number("9223372036854775808")},
+		{"+1.5", "number", 1.5},
+		{"1.01", "integer", "1.01"},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			got := parseConstrainedQwenValue(tc.raw, api.PropertyType{tc.typ})
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v (%T), want %v (%T)", got, got, tc.want, tc.want)
 			}
 		})
 	}

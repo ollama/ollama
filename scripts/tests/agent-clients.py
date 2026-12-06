@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise an Ollama model through real coding-agent tool workflows."""
+"""Exercise an Ollama model through real coding-agent tool workflows.
+
+To compare tool-call constraints on Gemma 4 E2B, run with
+--clients codex --scenarios catalog-audit --model gemma4:e2b-nvfp4.
+Run once with OLLAMA_TOOL_STRICT_LEVEL=off and once with it unset.
+"""
 
 from __future__ import annotations
 
@@ -12,11 +17,15 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+import agent_catalog
 
 
 CLIENT_ARGS = {
@@ -48,6 +57,7 @@ CLIENT_ARGS = {
 SCENARIOS = {
     "workspace-edit": "list, read, shell, write, edit, and verify",
     "missing-file-recovery": "recover from an intentional read error, then complete the workspace edit",
+    "catalog-audit": "complete a six-call MCP audit with nested arguments (Codex)",
 }
 FIXTURE_FILES = {
     "go.mod": "module example.com/agent-clients\n\ngo 1.24.0\n",
@@ -199,7 +209,7 @@ def normalize_host(host: str) -> str:
     return host if "://" in host else f"http://{host}"
 
 
-def start_server(ollama: Path, run_root: Path) -> tuple[subprocess.Popen, object, str, Path]:
+def start_server(ollama: Path, run_root: Path, capture_requests: bool) -> tuple[subprocess.Popen, object, str, Path | None]:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -212,8 +222,8 @@ def start_server(ollama: Path, run_root: Path) -> tuple[subprocess.Popen, object
     env = os.environ.copy()
     env.update({
         "OLLAMA_HOST": address,
-        "OLLAMA_DEBUG": "2",
-        "OLLAMA_DEBUG_LOG_REQUESTS": "1",
+        "OLLAMA_DEBUG": "2" if capture_requests else "INFO",
+        "OLLAMA_DEBUG_LOG_REQUESTS": "1" if capture_requests else "",
         "OLLAMA_NO_CLOUD": "1",
         "OLLAMA_NOPRUNE": "1",
         "TMPDIR": str(temp_dir),
@@ -221,6 +231,8 @@ def start_server(ollama: Path, run_root: Path) -> tuple[subprocess.Popen, object
         "TEMP": str(temp_dir),
         "GIN_MODE": "release",
     })
+    if not capture_requests:
+        env.update({"OLLAMA_CONTEXT_LENGTH": "16384", "OLLAMA_NUM_PARALLEL": "1"})
     process = subprocess.Popen(
         [str(ollama), "serve"], env=env, stdout=log, stderr=subprocess.STDOUT,
         start_new_session=True, text=True,
@@ -239,6 +251,8 @@ def start_server(ollama: Path, run_root: Path) -> tuple[subprocess.Popen, object
         else:
             raise RuntimeError("server did not become ready within 60 seconds")
 
+        if not capture_requests:
+            return process, log, host, None
         request_dirs = list(temp_dir.glob("ollama-request-logs-*"))
         if len(request_dirs) != 1:
             raise RuntimeError("server did not create its raw request-log directory")
@@ -263,11 +277,18 @@ def preflight_model(ollama: Path, host: str, model: str, env: dict[str, str]) ->
 
 def run_case(
     client: str, scenario: str, ollama: Path, model: str, host: str,
-    timeout: int, test_number: int, run_root: Path, request_logs: Path,
-    server_log_path: Path | None,
+    timeout: int, test_number: int, run_root: Path, request_logs: Path | None,
+    server_log_path: Path | None, catalog_seed: int,
 ) -> bool:
     name = f"{client} / {scenario}"
     case_root = run_root / client / scenario
+    if scenario == "catalog-audit":
+        print(f"# {name}: running with seed {catalog_seed}", flush=True)
+        failures = agent_catalog.run_catalog_case(
+            ollama, model, host, case_root, catalog_seed, min(timeout, 120), run_bounded,
+        )
+        return print_case_result(test_number, name, case_root, failures)
+
     workspace = case_root / "workspace"
     home = case_root / "home"
     case_root.mkdir(parents=True)
@@ -316,7 +337,7 @@ def run_case(
             failures.append("scratch/result.txt was not created")
         elif "\n".join(result_path.read_text(encoding="utf-8").splitlines()) != expected:
             failures.append("scratch/result.txt has unexpected content")
-        if not any(
+        if request_logs is None or not any(
             token in path.read_text(encoding="utf-8", errors="replace")
             for path in request_logs.glob("*_body.json")
         ):
@@ -336,6 +357,10 @@ def run_case(
     if not failures:
         shutil.rmtree(home)
 
+    return print_case_result(test_number, name, case_root, failures)
+
+
+def print_case_result(test_number: int, name: str, case_root: Path, failures: list[str]) -> bool:
     print(f"{'not ok' if failures else 'ok'} {test_number} - {name}", flush=True)
     for failure in failures:
         print(f"#   {failure}", flush=True)
@@ -363,14 +388,15 @@ def argument_parser(repo_root: Path) -> argparse.ArgumentParser:
         help="comma-separated: " + ", ".join(CLIENT_ARGS),
     )
     parser.add_argument(
-        "--scenarios", default=",".join(SCENARIOS),
+        "--scenarios", default="workspace-edit,missing-file-recovery",
         help="comma-separated scenario names",
     )
+    parser.add_argument("--catalog-seed", type=int, default=8192, help="fixture seed for catalog-audit")
     parser.add_argument("--timeout", type=int, default=600, help="seconds per case")
-    parser.add_argument("--server-log", type=Path, help="required with --host")
+    parser.add_argument("--server-log", type=Path, help="required with --host for workspace scenarios")
     parser.add_argument(
         "--request-logs", type=Path,
-        help="OLLAMA_DEBUG_LOG_REQUESTS directory; required with --host",
+        help="OLLAMA_DEBUG_LOG_REQUESTS directory; required with --host for workspace scenarios",
     )
     return parser
 
@@ -385,8 +411,17 @@ def main() -> int:
     scenarios = parse_list(parser, args.scenarios, tuple(SCENARIOS), "scenario")
     if args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
-    if args.host and (not args.server_log or not args.request_logs):
-        parser.error("--host requires --server-log and --request-logs")
+    capture_requests = any(scenario != "catalog-audit" for scenario in scenarios)
+    if "catalog-audit" in scenarios:
+        if clients != ["codex"]:
+            parser.error("catalog-audit requires --clients codex")
+        if args.host:
+            try:
+                agent_catalog.catalog_upstream(normalize_host(args.host))
+            except ValueError as error:
+                parser.error(str(error))
+    if args.host and capture_requests and (not args.server_log or not args.request_logs):
+        parser.error("--host requires --server-log and --request-logs for workspace scenarios")
     if not args.host and (args.server_log or args.request_logs):
         parser.error("--server-log and --request-logs require --host")
 
@@ -447,14 +482,14 @@ def main() -> int:
                     log_path = args.server_log
                 else:
                     print(f"# {client}: starting server", flush=True)
-                    server, server_log, host, request_logs = start_server(ollama, client_root)
+                    server, server_log, host, request_logs = start_server(ollama, client_root, capture_requests)
                     log_path = client_root / "server.log"
                     print(f"# {client}: server ready at {host} (log: {log_path})", flush=True)
 
                 (client_root / "server.json").write_text(json.dumps({
                     "host": host,
                     "server_log": str(log_path),
-                    "request_logs": str(request_logs),
+                    "request_logs": str(request_logs) if request_logs else None,
                 }, indent=2) + "\n", encoding="utf-8")
 
                 metadata_home = client_root / "preflight-home"
@@ -469,7 +504,7 @@ def main() -> int:
                     ok = run_case(
                         client, scenario, ollama, args.model, host, args.timeout,
                         test_number, run_root, request_logs,
-                        None if args.host else log_path,
+                        None if args.host else log_path, args.catalog_seed,
                     )
                     passed += int(ok)
                     failed += int(not ok)

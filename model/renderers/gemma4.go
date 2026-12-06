@@ -1,13 +1,28 @@
 package renderers
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/orderedmap"
 	"github.com/ollama/ollama/types/model"
 )
+
+func init() {
+	small := func() toolCallRenderer { return &Gemma4Renderer{useImgTags: RenderImgTags} }
+	registerToolCallRenderer("gemma4", small, "gemma4", "gemma4-no-thinking")
+	registerToolCallRenderer("gemma4-small", small, "gemma4", "gemma4-no-thinking")
+	registerToolCallRenderer("gemma4-large", func() toolCallRenderer {
+		return &Gemma4Renderer{useImgTags: RenderImgTags, emptyBlockOnNothink: true, transcribeThenTranslate: true}
+	}, "gemma4", "gemma4-no-thinking")
+}
 
 // Gemma4Renderer renders prompts using Gemma 4's chat format with
 // <|turn>/<turn|> markers, <|"|> string delimiters, and <|tool>/
@@ -700,7 +715,7 @@ func normalizeSlice(value any) []any {
 
 func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 	var sb strings.Builder
-	sb.WriteString("<|tool_call>call:" + tc.Function.Name + "{")
+	sb.WriteString(gemma4CallOpen + tc.Function.Name + "{")
 
 	keys := make([]string, 0, tc.Function.Arguments.Len())
 	for k := range tc.Function.Arguments.All() {
@@ -718,7 +733,7 @@ func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 		sb.WriteString(key + ":" + r.formatArgValue(value))
 	}
 
-	sb.WriteString("}<tool_call|>")
+	sb.WriteString("}" + gemma4CallClose)
 	return sb.String()
 }
 
@@ -860,4 +875,221 @@ func (r *Gemma4Renderer) formatArrayValue(arr []any) string {
 
 func (r *Gemma4Renderer) Thinking() *model.Thinking {
 	return &model.Thinking{Values: []any{false, true}, Default: false}
+}
+
+const (
+	gemma4CallTrigger = "<|tool_call>"
+	gemma4CallOpen    = gemma4CallTrigger + "call:"
+	gemma4CallClose   = "<tool_call|>"
+
+	// Leave room in the structural tag for the original schemas and framing.
+	gemmaRootOrderBudget = 512 << 10
+)
+
+func (*Gemma4Renderer) toolCallFrames(tools []api.Tool) *model.ToolCallFrames {
+	frames := taggedToolCalls(tools, gemma4CallTrigger, gemma4CallOpen, "", gemma4CallClose, "gemma")
+	if frames == nil {
+		return nil
+	}
+
+	frames.ThinkingOpen = "<|channel>"
+	frames.ThinkingClose = "<channel|>"
+	budget := gemmaRootOrderBudget
+	for i, tool := range tools {
+		frame := &frames.Calls[i]
+		if len(frame.Schema) == 0 {
+			continue
+		}
+
+		// Gemma renders argument keys in sorted order, including in nested
+		// objects. Check bare keys and sort without rounding numbers.
+		var schema map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(frame.Schema))
+		decoder.UseNumber()
+		if err := decoder.Decode(&schema); err != nil {
+			return nil
+		}
+		if !gemmaSchemaKeysFit(schema) {
+			frames.FunctionOnly = true
+			break
+		}
+		sorted, err := json.Marshal(schema)
+		if err != nil {
+			return nil
+		}
+		frame.Schema = sorted
+		frame.AlternateSchema = gemmaSchemaAlternatives(tool.Function.Parameters, frame.Schema, &budget)
+	}
+	return excludeToolArgumentMarkers(frames, gemma4CallTrigger, gemma4CallClose, "<|tool_response>", frames.ThinkingOpen, frames.ThinkingClose)
+}
+
+// Gemma uses bare schema property names in the generated arguments.
+func gemmaSchemaKeysFit(schema any) bool {
+	object, _ := schema.(map[string]any)
+	for key, value := range object {
+		switch key {
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+			children, _ := value.(map[string]any)
+			for name, child := range children {
+				if key == "properties" && (name == "" || strings.IndexFunc(name, func(r rune) bool {
+					return r != '_' && r != '.' && r != '-' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+				}) >= 0) {
+					return false
+				}
+				if !gemmaSchemaKeysFit(child) {
+					return false
+				}
+			}
+		case "allOf", "anyOf", "oneOf", "prefixItems":
+			children, _ := value.([]any)
+			for _, child := range children {
+				if !gemmaSchemaKeysFit(child) {
+					return false
+				}
+			}
+		case "items", "additionalProperties", "unevaluatedProperties", "unevaluatedItems", "contains", "if", "then", "else", "not", "propertyNames":
+			if !gemmaSchemaKeysFit(value) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func gemmaSchemaAlternatives(params api.ToolFunctionParameters, canonical json.RawMessage, budget *int) json.RawMessage {
+	// Placing a schema inside an anyOf branch changes its location. Keep
+	// the original schema when references or base identifiers may depend on it.
+	for _, marker := range []string{`"$ref"`, `"$dynamicRef"`, `"$recursiveRef"`, `"$id"`, `"$anchor"`, `"$dynamicAnchor"`} {
+		if bytes.Contains(canonical, []byte(marker)) {
+			return nil
+		}
+	}
+	declared := gemmaDeclaredNestedOrder(params)
+	allowAdditional, known := params.Extra["additionalProperties"].(bool)
+	// Small closed objects can accept every root order without relaxing
+	// required fields or permitting duplicate keys. Bound the number and
+	// size of permutations before the runner's overall grammar byte cap.
+	const maxPermutedProperties = 4
+	const maxPermutedSchemaBytes = 4 << 10
+	n := params.Properties.Len()
+	if n < 2 || n > maxPermutedProperties ||
+		len(canonical) > maxPermutedSchemaBytes || !known || allowAdditional {
+		return declared
+	}
+	permutations := [...]int{0, 0, 2, 6, 24}[n]
+	if permutations*(len(canonical)+len(declared)) > *budget {
+		return declared
+	}
+
+	var alternatives []json.RawMessage
+	for _, schema := range []json.RawMessage{canonical, declared} {
+		if len(schema) == 0 {
+			continue
+		}
+		orders, err := gemmaRootOrders(schema)
+		if err != nil {
+			return declared
+		}
+		for _, order := range orders {
+			if !bytes.Equal(order, canonical) {
+				alternatives = append(alternatives, order)
+			}
+		}
+	}
+	encoded, err := json.Marshal(struct {
+		AnyOf []json.RawMessage `json:"anyOf"`
+	}{alternatives})
+	if err != nil || len(encoded) > *budget {
+		return declared
+	}
+	*budget -= len(encoded)
+	return encoded
+}
+
+// gemmaRootOrders preserves every schema keyword and changes only the order
+// of the root properties. The caller bounds the number of properties.
+func gemmaRootOrders(schema json.RawMessage) ([]json.RawMessage, error) {
+	var root, properties map[string]json.RawMessage
+	if err := json.Unmarshal(schema, &root); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(root["properties"], &properties); err != nil {
+		return nil, err
+	}
+	names := slices.Sorted(maps.Keys(properties))
+	var orders []json.RawMessage
+	var visit func(int) error
+	visit = func(pos int) error {
+		if pos == len(names) {
+			next := orderedmap.New[string, json.RawMessage]()
+			for _, name := range names {
+				next.Set(name, properties[name])
+			}
+			fields, err := json.Marshal(next)
+			if err != nil {
+				return err
+			}
+			root["properties"] = fields
+			order, err := json.Marshal(root)
+			if err != nil {
+				return err
+			}
+			orders = append(orders, order)
+			return nil
+		}
+		for i := pos; i < len(names); i++ {
+			names[pos], names[i] = names[i], names[pos]
+			if err := visit(pos + 1); err != nil {
+				return err
+			}
+			names[pos], names[i] = names[i], names[pos]
+		}
+		return nil
+	}
+	if err := visit(0); err != nil {
+		return nil, err
+	}
+	return orders, nil
+}
+
+// Gemma may use the declared order inside argument objects even though its
+// renderer writes sorted keys. Start the alternate with sorted root properties.
+func gemmaDeclaredNestedOrder(params api.ToolFunctionParameters) json.RawMessage {
+	var names []string
+	hasAlternate := false
+	for name, property := range params.Properties.All() {
+		names = append(names, name)
+		hasAlternate = hasAlternate || gemmaHasUnsortedProperties(property)
+	}
+	if !hasAlternate {
+		return nil
+	}
+	sort.Strings(names)
+	properties := api.NewToolPropertiesMap()
+	for _, name := range names {
+		property, _ := params.Properties.Get(name)
+		properties.Set(name, property)
+	}
+	params.Properties = properties
+	declared, err := toolParametersJSON(params)
+	if err != nil {
+		return nil
+	}
+	return declared
+}
+
+func gemmaHasUnsortedProperties(property api.ToolProperty) bool {
+	previous := ""
+	for name, child := range property.Properties.All() {
+		if name < previous || gemmaHasUnsortedProperties(child) {
+			return true
+		}
+		previous = name
+	}
+	for _, child := range property.AnyOf {
+		if gemmaHasUnsortedProperties(child) {
+			return true
+		}
+	}
+	return false
 }

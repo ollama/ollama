@@ -16,9 +16,14 @@ type Renderer interface {
 type (
 	RendererConstructor func() Renderer
 	RendererRegistry    struct {
-		renderers map[string]RendererConstructor
+		renderers map[string]rendererRegistration
 	}
 )
+
+type rendererRegistration struct {
+	constructor RendererConstructor
+	toolParsers []string
+}
 
 // RenderImgTags is a global flag that tells renderers to use [img] tags
 // for images. This is set by the Ollama server package on init, or left as
@@ -26,11 +31,11 @@ type (
 var RenderImgTags bool
 
 func (r *RendererRegistry) Register(name string, renderer RendererConstructor) {
-	r.renderers[name] = renderer
+	r.renderers[name] = rendererRegistration{constructor: renderer}
 }
 
 var registry = RendererRegistry{
-	renderers: make(map[string]RendererConstructor),
+	renderers: make(map[string]rendererRegistration),
 }
 
 func Register(name string, renderer RendererConstructor) {
@@ -55,8 +60,8 @@ func LeadingBOSForRenderer(name string) string {
 }
 
 func rendererForName(name string) Renderer {
-	if constructor, ok := registry.renderers[name]; ok {
-		return constructor()
+	if registered, ok := registry.renderers[name]; ok {
+		return registered.constructor()
 	}
 	switch name {
 	case "inkling2":
@@ -72,12 +77,10 @@ func rendererForName(name string) Renderer {
 	case "qwen3-vl-thinking":
 		renderer := &Qwen3VLRenderer{isThinking: true, useImgTags: RenderImgTags}
 		return renderer
-	case "qwen3.5", "tev1":
+	case "tev1":
 		renderer := &Qwen35Renderer{isThinking: true, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
 		return renderer
-	case "mimo-v2.6":
-		return &mimoRenderer{useImgTags: RenderImgTags}
-	case "qwen3.8", "d3":
+	case "d3":
 		return newQwen38Renderer()
 	case "qwen4":
 		return &qwen4Renderer{useImgTags: RenderImgTags}
@@ -113,10 +116,6 @@ func rendererForName(name string) Renderer {
 		return &Nemotron3NanoRenderer{v35: true}
 	case "nemotron-3.5-super":
 		return &Nemotron3NanoRenderer{v35: true, imageLabels: true}
-	case "gemma4", "gemma4-small":
-		return &Gemma4Renderer{useImgTags: RenderImgTags}
-	case "gemma4-large":
-		return &Gemma4Renderer{useImgTags: RenderImgTags, emptyBlockOnNothink: true, transcribeThenTranslate: true}
 	case "gemma4-nemotron":
 		return &Gemma4Renderer{useImgTags: RenderImgTags, contentBeforeToolCalls: true}
 	case "functiongemma":
@@ -133,8 +132,6 @@ func rendererForName(name string) Renderer {
 		return &LFM2Renderer{IsThinking: true, useImgTags: RenderImgTags}
 	case "lfm3":
 		return &LFM3Renderer{useImgTags: RenderImgTags}
-	case "lfm3-omni":
-		return &LFM3Renderer{useImgTags: RenderImgTags, noThinking: true, speech: true}
 	case "lfm3-audio":
 		return &LFM3Renderer{useImgTags: RenderImgTags, audio: true, speech: true}
 	case "laguna":

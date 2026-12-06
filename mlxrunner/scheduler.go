@@ -713,6 +713,10 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 	}
 	req.finished = true
 	if err != nil {
+		if info := req.request.ToolGrammar; info != nil && req.grammar != nil && req.request.Ctx.Err() == nil {
+			slog.WarnContext(req.request.Ctx, "completion failed with tool call grammar", "model", info.Model, "layout", info.Layout)
+			slog.DebugContext(req.request.Ctx, "tool call grammar completion error", "model", info.Model, "layout", info.Layout, "error", err)
+		}
 		req.responses = append(req.responses, CompletionResponse{Error: completionStatusError(err)})
 	} else {
 		req.responses = append(req.responses, responses...)
@@ -825,6 +829,7 @@ func (s *batchScheduler) step() bool {
 				req.decoder = s.r.pipelinedDecoder(slot.id, nil, slot.targets, seed.ExpandDims(-1), req.prefill.position, req.media.rowLayout(), req.grammar)
 			}
 			req.output = newGenerationOutput(s.r, req.request, req.session, req.promptEval)
+			req.output.final.ConstrainedToolCalls = req.grammar != nil && req.request.ToolGrammar != nil
 			req.prefill = nil
 		}
 		break

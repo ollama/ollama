@@ -3,6 +3,7 @@ package mlxrunner
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -121,6 +122,13 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 	}
 }
 
+type toolGrammarRequest struct {
+	Model  string
+	Layout string
+	Level  string
+	Count  int
+}
+
 type CompletionRequest struct {
 	Prompt       string
 	Media        []llm.MediaData
@@ -129,6 +137,7 @@ type CompletionRequest struct {
 	Logprobs     bool
 	TopLogprobs  int
 	JSONDocument bool
+	ToolGrammar  *toolGrammarRequest `json:",omitempty"`
 }
 
 type CompletionResponse struct {
@@ -143,6 +152,8 @@ type CompletionResponse struct {
 	EvalDuration          time.Duration
 
 	Logprobs []llm.Logprob
+
+	ConstrainedToolCalls bool `json:",omitempty"`
 
 	Error *api.StatusError
 }
@@ -251,11 +262,29 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		TopLogprobs:  req.TopLogprobs,
 		JSONDocument: req.JSONDocument,
 	}
+	if grammar := req.ToolGrammar; grammar != nil && !req.JSONDocument && creq.Format == nil {
+		creq.Format = toolGrammar(grammar.Frames, req.ThinkingClose, cmp.Or(grammar.Level, "parameter"))
+		creq.ToolGrammar = &toolGrammarRequest{
+			Model: c.modelName, Layout: grammar.Layout, Level: grammar.Level,
+			Count: len(grammar.Frames.Calls),
+		}
+	}
 	if req.Options != nil {
 		creq.Options = *req.Options
 	}
 
-	body, err := json.Marshal(creq)
+	var body []byte
+	var err error
+	if creq.ToolGrammar == nil {
+		body, err = json.Marshal(creq)
+	} else {
+		// Preserve the grammar bytes used for the runner's input limit.
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		err = enc.Encode(creq)
+		body = buf.Bytes()
+	}
 	if err != nil {
 		return err
 	}
@@ -303,6 +332,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 			EvalCount:             raw.EvalCount,
 			EvalDuration:          raw.EvalDuration,
 			Logprobs:              raw.Logprobs,
+			ConstrainedToolCalls:  raw.ConstrainedToolCalls,
 		}
 
 		fn(cresp)

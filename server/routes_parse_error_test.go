@@ -14,9 +14,9 @@ import (
 	"github.com/ollama/ollama/llm"
 )
 
-// malformedToolCall closes <parameter> with </function>, which the qwen3.5
-// parser rejects.
-const malformedToolCall = "<think>\nthinking\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\nprobe.txt\n</function>\n</tool_call>"
+// malformedToolCall ends the call after a complete parameter without closing
+// the function, which the qwen3.5 parser rejects.
+const malformedToolCall = "<think>\nthinking\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\nprobe.txt\n</parameter>\n</tool_call>"
 
 func TestChatParseErrorMidStreamDoesNotWedge(t *testing.T) {
 	gin.SetMode(gin.TestMode)
