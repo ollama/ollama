@@ -2,6 +2,7 @@ package laya
 
 import (
 	"math"
+	"os"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -9,6 +10,15 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
+
+// newModel turns TF32 off for Laya, but these tests build Model directly.
+// MLX caches the precision mode at first use, so set it before any test runs.
+func TestMain(m *testing.M) {
+	if err := os.Setenv("MLX_ENABLE_TF32", "0"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
 
 func TestBidirectionalAttention(t *testing.T) {
 	for _, tc := range []struct {
