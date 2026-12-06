@@ -81,12 +81,16 @@ func (h *History) Init() error {
 }
 
 func (h *History) Add(s string) {
-	h.Buf.Add(s)
-	h.Compact()
-	h.Pos = h.Size()
-	if h.Autosave {
-		_ = h.Save()
+	if h.Enabled {
+		h.Buf.Add(s)
+		h.Compact()
+
+		if h.Autosave {
+			_ = h.Save()
+		}
 	}
+
+	h.Pos = h.Size()
 }
 
 func (h *History) Compact() {
