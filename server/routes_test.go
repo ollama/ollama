@@ -836,8 +836,7 @@ func TestRoutes(t *testing.T) {
 		Expected func(t *testing.T, resp *http.Response)
 	}
 
-	s := &Server{modelCaches: newModelCaches(), metrics: newTestMetrics()}
-	s.modelCaches.Start(context.Background())
+	s := &Server{metrics: newTestMetrics()}
 
 	createTestModel := func(t *testing.T, name string) {
 		t.Helper()
