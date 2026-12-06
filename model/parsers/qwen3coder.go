@@ -29,10 +29,12 @@ const (
 )
 
 type Qwen3CoderParser struct {
-	state     qwenParserState
-	acc       strings.Builder
-	tools     []api.Tool
-	callIndex int
+	state             qwenParserState
+	acc               strings.Builder
+	tools             []api.Tool
+	callIndex         int
+	toolCloseScanFrom int
+	whitespaceOnly    bool
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -61,6 +63,15 @@ func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thin
 }
 
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	// Keep ambiguous whitespace until content, a tag or EOF resolves it.
+	// A whitespace-only chunk cannot resolve the buffered suffix.
+	if !done && p.state == qwenParserState_LookingForToolStart &&
+		(p.acc.Len() == 0 || p.whitespaceOnly) && strings.TrimSpace(s) == "" {
+		p.acc.WriteString(s)
+		p.whitespaceOnly = true
+		return "", "", nil, nil
+	}
+	p.whitespaceOnly = false
 	p.acc.WriteString(s)
 
 	events := p.parseEvents()
@@ -75,6 +86,8 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 		}
 		p.acc.Reset()
 		p.state = qwenParserState_LookingForToolStart
+		p.toolCloseScanFrom = 0
+		p.whitespaceOnly = false
 	}
 
 	var toolCalls []api.ToolCall
@@ -164,6 +177,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			p.acc.Reset()
 			p.acc.WriteString(after)
 			p.state = qwenParserState_CollectingToolContent
+			p.toolCloseScanFrom = 0
 			return events, true
 		} else if overlap := overlap(p.acc.String(), toolOpenTag); overlap > 0 {
 			// we found a partial tool open tag, so we can emit the unambiguous part,
@@ -189,32 +203,33 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			ambiguous := p.acc.String()[ambiguousStart:]
 			p.acc.Reset()
 			p.acc.WriteString(ambiguous)
+			p.whitespaceOnly = len(ambiguous) != 0
 			if len(unambiguous) > 0 {
 				events = append(events, qwenEventContent{content: unambiguous})
 			}
 			return events, false
 		}
 	case qwenParserState_CollectingToolContent:
-		if strings.Contains(p.acc.String(), toolCloseTag) {
-			split := strings.SplitN(p.acc.String(), toolCloseTag, 2)
-			before := split[0]
+		acc := p.acc.String()
+		if index := strings.Index(acc[p.toolCloseScanFrom:], toolCloseTag); index >= 0 {
+			index += p.toolCloseScanFrom
+			before := acc[:index]
 			if len(before) == 0 {
 				slog.Warn("qwen tool call closing tag found but no content before it")
 			}
 			// remove any whitespace between the tool call and any content after it
-			after := strings.TrimLeftFunc(split[1], unicode.IsSpace)
+			after := strings.TrimLeftFunc(acc[index+len(toolCloseTag):], unicode.IsSpace)
 			p.acc.Reset()
 			p.acc.WriteString(after)
 			events = append(events, qwenEventRawToolCall{raw: before})
 			p.state = qwenParserState_LookingForToolStart
+			p.toolCloseScanFrom = 0
 			return events, true
-		} else {
-			// note that we don't need to check the overlap here because we only plan
-			// on parsing the tool call once we see the full closing tag. We don't
-			// stream back the unparsed tool content, so there's no need to be eager
-			// here
-			return events, false
 		}
+		// Only the unscanned bytes and a possible partial delimiter can
+		// contain a closing tag on the next call.
+		p.toolCloseScanFrom = max(0, len(acc)-len(toolCloseTag)+1)
+		return events, false
 	default:
 		panic("unreachable")
 	}
