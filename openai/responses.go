@@ -1720,6 +1720,12 @@ func (c *ResponsesStreamConverter) createResponseInProgressEvent() ResponsesStre
 func (c *ResponsesStreamConverter) processThinking(thinking string) []ResponsesStreamEvent {
 	var events []ResponsesStreamEvent
 
+	// A text item that started before this reasoning has to close first, the
+	// same way it does before a tool call. Otherwise the reasoning item reuses
+	// the index of the open message, and text that arrives after the reasoning
+	// is appended to an item that was opened at an earlier index.
+	events = append(events, c.FinishMessageItem()...)
+
 	// Start reasoning item if not started
 	if !c.reasoningStarted {
 		c.reasoningStarted = true

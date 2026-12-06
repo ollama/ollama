@@ -1986,6 +1986,123 @@ func TestResponsesStreamConverter_TextOnly(t *testing.T) {
 	}
 }
 
+// itemIndexes collects the output_index that each item type reported when it
+// was opened and closed. Items that never opened or never closed keep -1.
+func itemIndexes(t *testing.T, events []ResponsesStreamEvent) map[string][2]int {
+	t.Helper()
+
+	indexes := map[string][2]int{}
+	for _, ev := range events {
+		if ev.Event != "response.output_item.added" && ev.Event != "response.output_item.done" {
+			continue
+		}
+		data := ev.Data.(map[string]any)
+		payload := data["item"].(map[string]any)
+		kind := payload["type"].(string)
+		index, ok := data["output_index"].(int)
+		if !ok {
+			t.Fatalf("%s output_index is %T, want int", ev.Event, data["output_index"])
+		}
+		pair, seen := indexes[kind]
+		if !seen {
+			pair = [2]int{-1, -1}
+		}
+		if ev.Event == "response.output_item.added" {
+			pair[0] = index
+		} else {
+			pair[1] = index
+		}
+		indexes[kind] = pair
+	}
+	return indexes
+}
+
+func TestResponsesStreamConverter_TextBeforeReasoningKeepsOutputIndex(t *testing.T) {
+	converter := NewResponsesStreamConverter("resp_1", "msg_1", "m", ResponsesRequest{})
+
+	var events []ResponsesStreamEvent
+	events = append(events, converter.Process(api.ChatResponse{Message: api.Message{Content: "first"}})...)
+	events = append(events, converter.Process(api.ChatResponse{Message: api.Message{Thinking: "hmm"}})...)
+	events = append(events, converter.Process(api.ChatResponse{Done: true})...)
+
+	indexes := itemIndexes(t, events)
+	if len(indexes) != 2 {
+		t.Fatalf("expected a message item and a reasoning item, got %v", indexes)
+	}
+
+	message, ok := indexes["message"]
+	if !ok {
+		t.Fatalf("no message item was streamed: %v", indexes)
+	}
+	reasoning, ok := indexes["reasoning"]
+	if !ok {
+		t.Fatalf("no reasoning item was streamed: %v", indexes)
+	}
+
+	if message[0] != 0 || message[1] != 0 {
+		t.Errorf("message item opened at %d and closed at %d, want 0 and 0", message[0], message[1])
+	}
+	if reasoning[0] != 1 || reasoning[1] != 1 {
+		t.Errorf("reasoning item opened at %d and closed at %d, want 1 and 1", reasoning[0], reasoning[1])
+	}
+}
+
+func TestResponsesStreamConverter_TextAfterReasoningGetsItsOwnIndex(t *testing.T) {
+	converter := NewResponsesStreamConverter("resp_1", "msg_1", "m", ResponsesRequest{})
+
+	var events []ResponsesStreamEvent
+	events = append(events, converter.Process(api.ChatResponse{Message: api.Message{Content: "first"}})...)
+	events = append(events, converter.Process(api.ChatResponse{Message: api.Message{Thinking: "hmm"}})...)
+	events = append(events, converter.Process(api.ChatResponse{Message: api.Message{Content: "last"}})...)
+	events = append(events, converter.Process(api.ChatResponse{Done: true})...)
+
+	// The text before the reasoning and the text after it are separate message
+	// items, so collect every index they reported rather than one per type.
+	var messageIndexes [][2]int
+	reasoningIndex := -1
+	var messageTexts []string
+	var open map[string]int
+	for _, ev := range events {
+		switch ev.Event {
+		case "response.output_item.added":
+			data := ev.Data.(map[string]any)
+			payload := data["item"].(map[string]any)
+			if payload["type"] == "reasoning" {
+				reasoningIndex = data["output_index"].(int)
+				continue
+			}
+			if open == nil {
+				open = map[string]int{}
+			}
+			open[payload["id"].(string)] = data["output_index"].(int)
+		case "response.output_item.done":
+			data := ev.Data.(map[string]any)
+			payload := data["item"].(map[string]any)
+			if payload["type"] != "message" {
+				continue
+			}
+			index, ok := open[payload["id"].(string)]
+			if !ok {
+				t.Fatalf("message %v closed without being opened", payload["id"])
+			}
+			messageIndexes = append(messageIndexes, [2]int{index, data["output_index"].(int)})
+			content := payload["content"].([]map[string]any)
+			messageTexts = append(messageTexts, content[0]["text"].(string))
+		}
+	}
+
+	want := [][2]int{{0, 0}, {2, 2}}
+	if !reflect.DeepEqual(messageIndexes, want) {
+		t.Fatalf("message items opened and closed at %v, want %v", messageIndexes, want)
+	}
+	if !reflect.DeepEqual(messageTexts, []string{"first", "last"}) {
+		t.Errorf("message texts = %v, want [first last]", messageTexts)
+	}
+	if reasoningIndex != 1 {
+		t.Errorf("reasoning output_index = %d, want 1", reasoningIndex)
+	}
+}
+
 func TestResponsesStreamConverter_ToolCalls(t *testing.T) {
 	converter := NewResponsesStreamConverter("resp_123", "msg_456", "gpt-oss:20b", ResponsesRequest{})
 
