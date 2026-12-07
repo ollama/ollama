@@ -3497,3 +3497,27 @@ func TestResponsesStreamConverter_ItemIDsAreUnique(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesStreamConverter_PinsCreatedAt(t *testing.T) {
+	converter := NewResponsesStreamConverter("resp_123", "msg_456", "test", ResponsesRequest{})
+
+	first := time.Unix(1700000000, 0)
+	events := converter.Process(api.ChatResponse{CreatedAt: first, Message: api.Message{Content: "Hello"}})
+	// The final response arrives later; created_at must not move with it.
+	events = append(events, converter.Process(api.ChatResponse{CreatedAt: first.Add(5 * time.Second), Done: true})...)
+
+	var checked int
+	for _, event := range events {
+		switch event.Event {
+		case "response.created", "response.in_progress", "response.completed":
+			checked++
+			response := event.Data.(map[string]any)["response"].(map[string]any)
+			if got := response["created_at"].(int64); got != first.Unix() {
+				t.Errorf("%s created_at = %d, want %d", event.Event, got, first.Unix())
+			}
+		}
+	}
+	if checked != 3 {
+		t.Fatalf("checked %d response events, want 3", checked)
+	}
+}

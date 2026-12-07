@@ -53,9 +53,6 @@ func TestCompatScenarios(t *testing.T) {
 						t.Errorf("passes now; remove it from knownScenarioFailures for %s", issues)
 					case issues != "":
 						t.Skipf("known failure: %s", issues)
-					case format.Name == apicompattest.Responses.Name && onlyCreatedAtChanged(err):
-						// Fails only when the stream crosses a second boundary.
-						t.Skip("known failure: https://github.com/ollama/ollama/issues/19105")
 					case err != nil:
 						t.Errorf("%v\n\nresponse body:\n%s", err, recorder.Body.String())
 					}
@@ -113,18 +110,6 @@ func knownScenarioFailures(format apicompattest.Format, scenario apicompattest.S
 		}
 	}
 	return issues
-}
-
-func onlyCreatedAtChanged(err error) bool {
-	if err == nil {
-		return false
-	}
-	for _, problem := range strings.Split(err.Error(), "\n") {
-		if !strings.Contains(problem, "created_at") {
-			return false
-		}
-	}
-	return true
 }
 
 func hasAfter(scenario apicompattest.Scenario, first, later apicompattest.Kind) bool {
