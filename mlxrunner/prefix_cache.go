@@ -48,7 +48,7 @@ type prefixCache struct {
 	root          *trieNode   // root of the prefix trie
 	activePath    []*trieNode // current root→leaf path with live MLX arrays
 	caches        []cache.Cache
-	limitBytes    int64  // zero uses the default snapshot budget
+	limitBytes    int64  // eviction budget; zero or above maxPagedOutBytes clamps to maxPagedOutBytes
 	pagedOutBytes int64  // total bytes in paged-out snapshots across the trie
 	epoch         uint64 // a new session invalidates writes borrowing the live storage
 
@@ -904,9 +904,13 @@ func (c *prefixCache) liveBytes() int {
 }
 
 // enforceEvictionPolicy evicts eligible nodes until paged-out memory is within limits.
+// Adaptive retention may raise limitBytes while host memory looks available, but
+// observed usage raises that allowance in turn and macOS can keep reporting free
+// pages while swapping. Keep the fixed paged-out budget as a hard ceiling so
+// saved history cannot grow without bound.
 func (c *prefixCache) enforceEvictionPolicy() {
 	limit := c.limitBytes
-	if limit == 0 {
+	if limit == 0 || limit > maxPagedOutBytes {
 		limit = maxPagedOutBytes
 	}
 	if c.pagedOutBytes <= limit {
