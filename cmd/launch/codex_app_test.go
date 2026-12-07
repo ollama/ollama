@@ -3382,7 +3382,7 @@ func TestCodexAppRunWaitsForGracefulExitBeforeReopening(t *testing.T) {
 
 	running := true
 	var quitCalls, openCalls, sleepCalls int
-	codexAppSleep = func(time.Duration) {
+	codexAppSleep = func(context.Context, time.Duration) {
 		sleepCalls++
 		if sleepCalls == 2 {
 			running = false
@@ -3428,7 +3428,7 @@ func TestCodexAppRunCtrlCAbortsEntireRestartFlow(t *testing.T) {
 	// which only happens inside the wait loop.
 	cancel := make(chan struct{})
 	var spinnerStopped bool
-	codexAppSleep = func(time.Duration) {
+	codexAppSleep = func(context.Context, time.Duration) {
 		select {
 		case <-cancel:
 		default:
