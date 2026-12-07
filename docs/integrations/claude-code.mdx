@@ -107,7 +107,7 @@ Choose a model with enough context for your repository.
   </Card>
 </CardGroup>
 
-<Note>For larger repositories, set the [context length](/context-length) to 64k or higher.</Note>
+<Note>For larger repositories, set the [context length](/context-length) to 64k or higher. When you set a fixed context length for a local model, for example with `OLLAMA_CONTEXT_LENGTH` or the `num_ctx` parameter, `ollama launch claude` passes it to Claude Code as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.</Note>
 
 ## More features
 
