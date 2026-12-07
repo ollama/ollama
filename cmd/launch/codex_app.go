@@ -1955,14 +1955,17 @@ func codexAppStopForRestart(ctx context.Context) error {
 	})
 }
 
+// codexAppExitParent lets tests expire exit deadlines on cue.
+var codexAppExitParent = context.Background
+
 // One context covers both the quit request and waiting for the app to exit.
 func codexAppExitContext(timeout time.Duration, cancelled <-chan struct{}) (context.Context, context.CancelFunc) {
 	var ctx context.Context
 	var stop context.CancelFunc
 	if timeout < 0 {
-		ctx, stop = context.WithCancel(context.Background())
+		ctx, stop = context.WithCancel(codexAppExitParent())
 	} else {
-		ctx, stop = context.WithTimeout(context.Background(), timeout)
+		ctx, stop = context.WithTimeout(codexAppExitParent(), timeout)
 	}
 	if cancelled != nil {
 		ctx = codexAppInterruptContext{Context: ctx, interrupted: cancelled, stop: stop}
