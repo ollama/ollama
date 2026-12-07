@@ -12,6 +12,10 @@ import (
 // kernelArchitecture is the backend architecture MLX tunes its native kernels
 // on, such as "applegpu_g17s"; see appleGPU.
 var kernelArchitecture = sync.OnceValue(func() string {
+	// Without the library there is no device to ask, and no function to call.
+	if initLoadedPath == "" {
+		return ""
+	}
 	info := C.mlx_device_info_new()
 	if mlxError(info) != nil {
 		return ""
