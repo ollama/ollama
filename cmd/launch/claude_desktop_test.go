@@ -280,8 +280,11 @@ func TestClaudeDesktopConfigureWritesOllamaCloudProfile(t *testing.T) {
 	if profile["disableDeploymentModeChooser"] != true {
 		t.Fatalf("disableDeploymentModeChooser = %v, want true", profile["disableDeploymentModeChooser"])
 	}
-	if profile["chatTabEnabled"] != true {
-		t.Fatalf("chatTabEnabled = %v, want true", profile["chatTabEnabled"])
+	if profile["desktopHome"] != "standard" {
+		t.Fatalf("desktopHome = %v, want standard", profile["desktopHome"])
+	}
+	if _, ok := profile["chatTabEnabled"]; ok {
+		t.Fatalf("chatTabEnabled = %v, want absent", profile["chatTabEnabled"])
 	}
 	if profile["autoModeEnabled"] != true {
 		t.Fatalf("autoModeEnabled = %v, want true", profile["autoModeEnabled"])
@@ -361,8 +364,11 @@ func TestClaudeDesktopConfigureAutodiscoveryRemovesExistingModelCatalog(t *testi
 	if profile["inferenceGatewayApiKey"] != "ollama" {
 		t.Fatal("expected local placeholder API key to replace the old key")
 	}
-	if profile["chatTabEnabled"] != true {
-		t.Fatalf("chatTabEnabled = %v, want true", profile["chatTabEnabled"])
+	if profile["desktopHome"] != "standard" {
+		t.Fatalf("desktopHome = %v, want standard", profile["desktopHome"])
+	}
+	if _, ok := profile["chatTabEnabled"]; ok {
+		t.Fatalf("chatTabEnabled = %v, want absent after migration", profile["chatTabEnabled"])
 	}
 	if profile["autoModeEnabled"] != true {
 		t.Fatalf("autoModeEnabled = %v, want true", profile["autoModeEnabled"])
@@ -1146,8 +1152,11 @@ func TestClaudeDesktopRunRestartsRunningAppWhenConfirmed(t *testing.T) {
 		t.Fatalf("quit/open calls = %d/%d, want 1/1", quitCalls, openCalls)
 	}
 	profile := claudeDesktopReadJSON(t, paths.profile)
-	if profile["chatTabEnabled"] != true {
-		t.Fatalf("chatTabEnabled = %v, want true after Claude shutdown write", profile["chatTabEnabled"])
+	if profile["desktopHome"] != "standard" {
+		t.Fatalf("desktopHome = %v, want standard after Claude shutdown write", profile["desktopHome"])
+	}
+	if _, ok := profile["chatTabEnabled"]; ok {
+		t.Fatalf("chatTabEnabled = %v, want absent after Claude shutdown write", profile["chatTabEnabled"])
 	}
 }
 
