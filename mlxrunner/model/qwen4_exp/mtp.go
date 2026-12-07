@@ -55,7 +55,9 @@ func (m *mtpDraft) NewCaches() []cache.Cache {
 	if m.MTP == nil {
 		return nil
 	}
-	return []cache.Cache{cache.NewKVCache(), cache.NewKVCache()}
+	// The draft's own block is a full-attention layer, so its indexer needs the
+	// same compressed-key cache the target's layers use.
+	return []cache.Cache{cache.NewKVCache(), newQSAIndexCache(m.MTP.Layer.Attention.Indexer, m.Config)}
 }
 
 func (m *mtpDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
@@ -88,7 +90,8 @@ func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden
 	if len(draftCaches) > 1 {
 		side = draftCaches[1]
 	}
-	multi := m.MTP.Layer.Forward(backbone, b, main, side, ropePositions, m.Config)
+	multi := m.MTP.Layer.Forward(backbone, b, main, side,
+		newRopeTables(m.Config, ropePositions, backbone.DType()), m.Config)
 	sample := m.MTP.Mixer.Reduce(multi, m.Config)
 	return sample, multi
 }

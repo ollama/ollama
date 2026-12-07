@@ -80,6 +80,19 @@ func convolutionOracle(h, d, s []float32, b, length, width, taps, groups int, ro
 	return want
 }
 
+// Forward runs both sublayers of the layer against x with the stock path and
+// returns the residual sum; Model.Forward owns the residual stream and the
+// following sublayer norm in production, so this test helper serves the
+// layer-level tests.
+func (l *Layer) Forward(x, ctxK, ctxV *mlx.Array, c cache.Layer, bb *batch.Batch, positions *mlx.Array, mask nn.AttentionMask, B, L int32, cfg *Config) *mlx.Array {
+	h, taps := l.AttentionConv.prepare(l.InputNorm.Forward(x, cfg.RMSNormEps))
+	h = l.Attention.Forward(h, ctxK, ctxV, c, bb, positions, mask, B, L, cfg)
+	x, normed := dflashAddNorm(x, l.AttentionConv.finish(h, taps), l.PostAttnNorm, cfg.RMSNormEps)
+	h, taps = l.MLPConv.prepare(normed)
+	x, _ = dflashAddNorm(x, l.MLPConv.finish(l.MLP.Forward(h), taps), nil, cfg.RMSNormEps)
+	return x
+}
+
 // A DFlash2 layer convolves each sublayer's normed input with half 0 of the
 // taps projected from it, and the sublayer's output with half 1. Zero queries
 // make attention a mean, so scalar steps around the oracle compose the layer.
@@ -632,5 +645,53 @@ func benchmarkSelectorScores(b *testing.B, fn mlx.CompileFunc) {
 		return nil
 	}); err != nil {
 		b.Fatal(err)
+	}
+}
+
+// The softcap caps the unary logits before the edge correction, or the
+// corrected scores after it (Inkling's draft), and probabilities follow.
+func TestSelectorSoftcapPlacement(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("after %v", after), func(t *mlxtest.T) {
+			const capValue = 2
+			pred := []float32{3, 3, -3}
+			m := &model2{Model: &Model{Config: &Config{FinalLogitSoftcap: capValue, SoftcapAfterCorrection: after}}, Selector: &candidateSelector{
+				Projection:  nn.NewLinear(mlx.FromValues([]float32{1}, 1, 1), nil),
+				Predecessor: mlx.FromValues(pred, 3, 1),
+				Successor:   mlx.FromValues([]float32{100, 0, 1}, 3, 1), TopK: 2,
+			}}
+			sampler := sample.New(16)
+			defer sampler.Free()
+			sampler.Add(0, sample.Options{Temperature: 1, UseSeed: true, Seed: 7}, nil)
+			tokens, ids, probs := m.Select(mlx.FromValues([]float32{1, 1, 1}, 1, 3, 1), mlx.FromValues([]float32{0, 4, 3, 0, 4, 3, 0, 4, 3}, 1, 3, 3), mlx.FromValues([]int32{0}, 1), func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+				tokens, d := sampler.SampleCandidates(0, ids, scores)
+				return tokens, d.Probs
+			})
+			mlx.Eval(tokens, ids, probs)
+			path, support, q := tokens.Ints(), ids.Ints(), probs.Floats()
+			capped := func(x float64) float64 { return capValue * math.Tanh(x/capValue) }
+			previous := int32(0)
+			for row := range 3 {
+				// Token 1 has no edge term; token 2's edge is pred[previous].
+				unary := []float64{4, 3}
+				edge := []float64{0, float64(pred[previous])}
+				var score [2]float64
+				for j := range 2 {
+					if after {
+						score[j] = capped(unary[j] + edge[j])
+					} else {
+						score[j] = capped(unary[j]) + edge[j]
+					}
+				}
+				for j := range 2 {
+					id := support[row*2+j]
+					want := math.Exp(score[id-1]) / (math.Exp(score[0]) + math.Exp(score[1]))
+					if math.Abs(float64(q[row*2+j])-want) > 1e-5 {
+						t.Fatalf("after=%v row=%d token=%d probability=%g want=%g", after, row, id, q[row*2+j], want)
+					}
+				}
+				previous = path[row]
+			}
+		})
 	}
 }
