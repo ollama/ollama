@@ -102,10 +102,6 @@ func knownScenarioFailures(format apicompattest.Format, scenario apicompattest.S
 	}
 	var issues []string
 	switch format.Name {
-	case apicompattest.AnthropicMessages.Name:
-		if stream && countKind(scenario, apicompattest.Thinking) > 1 {
-			issues = append(issues, "https://github.com/ollama/ollama/issues/19109")
-		}
 	case apicompattest.Responses.Name:
 		textInToolChunk := scenario.Chunking == apicompattest.Merged && scenario.Follows(apicompattest.Text, apicompattest.ToolCall)
 		textAfterTool := hasAfter(scenario, apicompattest.ToolCall, apicompattest.Text)
@@ -129,16 +125,6 @@ func onlyCreatedAtChanged(err error) bool {
 		}
 	}
 	return true
-}
-
-func countKind(scenario apicompattest.Scenario, kind apicompattest.Kind) int {
-	n := 0
-	for _, segment := range scenario.Segments {
-		if segment.Kind == kind {
-			n++
-		}
-	}
-	return n
 }
 
 func hasAfter(scenario apicompattest.Scenario, first, later apicompattest.Kind) bool {
