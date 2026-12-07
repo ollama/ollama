@@ -839,6 +839,102 @@ func TestFromMessagesRequest_ThinkingOnlyBlock(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequest_KeepsEveryThinkingBlock(t *testing.T) {
+	req := MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 1024,
+		Messages: []MessageParam{
+			{Role: "user", Content: textContent("Hello")},
+			{
+				Role: "assistant",
+				Content: []ContentBlock{
+					{Type: "thinking", Thinking: ptr("First thought. ")},
+					{Type: "text", Text: ptr("Partial answer. ")},
+					{Type: "thinking", Thinking: ptr("Second thought. ")},
+					{Type: "tool_use", ID: "call_1", Name: "get_weather", Input: api.NewToolCallFunctionArguments()},
+					{Type: "thinking", Thinking: ptr("Third thought.")},
+				},
+			},
+		},
+	}
+
+	result, err := FromMessagesRequest(req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Messages) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(result.Messages))
+	}
+
+	got := result.Messages[1]
+	if want := "First thought. Second thought. Third thought."; got.Thinking != want {
+		t.Errorf("thinking = %q, want %q", got.Thinking, want)
+	}
+	if got.Content != "Partial answer. " || len(got.ToolCalls) != 1 {
+		t.Errorf("content = %q with %d tool calls, want the text and one tool call", got.Content, len(got.ToolCalls))
+	}
+}
+
+// A streamed reply sent back as history must carry the same thinking as the
+// non-streamed reply, even when the stream split it into several blocks.
+func TestStreamedReplyRoundTripKeepsThinking(t *testing.T) {
+	chunks := []api.ChatResponse{
+		{Message: api.Message{Role: "assistant", Thinking: "First "}},
+		{Message: api.Message{Role: "assistant", Thinking: "thought. "}},
+		{Message: api.Message{Role: "assistant", Content: "Partial answer. "}},
+		{Message: api.Message{Role: "assistant", Thinking: "Second thought."}},
+		{Message: api.Message{Role: "assistant", Content: "The answer."}, Done: true, DoneReason: "stop"},
+	}
+
+	var final api.ChatResponse
+	for _, chunk := range chunks {
+		final.Message.Thinking += chunk.Message.Thinking
+		final.Message.Content += chunk.Message.Content
+	}
+
+	conv := NewStreamConverter("msg_123", "test-model", 0)
+	var blocks []ContentBlock
+	for _, chunk := range chunks {
+		for _, event := range conv.Process(chunk) {
+			switch data := event.Data.(type) {
+			case ContentBlockStartEvent:
+				blocks = append(blocks, data.ContentBlock)
+			case ContentBlockDeltaEvent:
+				block := &blocks[data.Index]
+				switch data.Delta.Type {
+				case "thinking_delta":
+					block.Thinking = ptr(*block.Thinking + data.Delta.Thinking)
+				case "text_delta":
+					block.Text = ptr(*block.Text + data.Delta.Text)
+				}
+			}
+		}
+	}
+	if len(blocks) != 4 {
+		t.Fatalf("expected thinking, text, thinking, text blocks, got %d blocks", len(blocks))
+	}
+
+	req, err := FromMessagesRequest(MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 1024,
+		Messages: []MessageParam{
+			{Role: "user", Content: textContent("Hello")},
+			{Role: "assistant", Content: blocks},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	got := req.Messages[1]
+	if got.Thinking != final.Message.Thinking {
+		t.Errorf("thinking = %q, want %q", got.Thinking, final.Message.Thinking)
+	}
+	if got.Content != final.Message.Content {
+		t.Errorf("content = %q, want %q", got.Content, final.Message.Content)
+	}
+}
+
 func TestFromMessagesRequest_ToolUseMissingID(t *testing.T) {
 	req := MessagesRequest{
 		Model:     "test-model",
