@@ -423,9 +423,7 @@ func TestEnsureDeepSeekHarnessInstalledPreservesGlobalFailureWhenNpxIsUnavailabl
 
 	binDir := t.TempDir()
 	npm := filepath.Join(binDir, "npm")
-	if err := os.WriteFile(npm, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, npm, "#!/bin/sh\nexit 1\n")
 
 	originalLookPath := deepSeekHarnessLookPath
 	deepSeekHarnessLookPath = func(file string) (string, error) {

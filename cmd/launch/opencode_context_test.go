@@ -402,13 +402,12 @@ func TestOpenCodeConfigureOnlySkipsLoad(t *testing.T) {
 func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	bin := t.TempDir()
-	writeFakeBinary(t, bin, "opencode")
 	output := filepath.Join(bin, "env-and-args")
 	t.Setenv("OPENCODE_LAUNCH_TEST_OUTPUT", output)
-	if runtime.GOOS != "windows" {
-		if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte("#!/bin/sh\nprintf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" \"$@\" > \"$OPENCODE_LAUNCH_TEST_OUTPUT\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if runtime.GOOS == "windows" {
+		writeFakeBinary(t, bin, "opencode")
+	} else {
+		linkScript(t, filepath.Join(bin, "opencode"), "#!/bin/sh\nprintf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" \"$@\" > \"$OPENCODE_LAUNCH_TEST_OUTPUT\"\n")
 	}
 	t.Setenv("PATH", bin)
 	previous := openCodeLoadedContextLength
