@@ -171,7 +171,7 @@ func TestCodexAppCLIRestorePreservesSettingsAndHistory(t *testing.T) {
 			)
 			codexAppCanOpenID = func(context.Context) bool { return true }
 			oldSleep := codexAppSleep
-			codexAppSleep = func(time.Duration) {
+			codexAppSleep = func(context.Context, time.Duration) {
 				if !quitRequested {
 					t.Fatal("wait before quit request")
 				}
@@ -287,7 +287,7 @@ func TestCodexAppCLIRestoreInterruptedQuitPreservesFiles(t *testing.T) {
 			}
 			if mode == "ctrl-c" {
 				oldSleep := codexAppSleep
-				codexAppSleep = func(time.Duration) {
+				codexAppSleep = func(context.Context, time.Duration) {
 					select {
 					case <-cancel:
 					default:
