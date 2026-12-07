@@ -1,0 +1,7 @@
+# Advisory only: report findings without failing CI.
+fail-on: none
+
+# Ollama's own published image is built and released here, not consumed as a
+# dependency; skip references to it.
+ignore-images:
+  - ollama/ollama
