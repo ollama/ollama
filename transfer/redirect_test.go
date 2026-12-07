@@ -25,6 +25,7 @@ import (
 // registries.
 
 func TestDownloadRedirectToPrivateHostDenied(t *testing.T) {
+	t.Parallel()
 	blob, _ := createTestBlob(t, t.TempDir(), 1024)
 
 	var internalHit atomic.Bool
@@ -52,6 +53,7 @@ func TestDownloadRedirectToPrivateHostDenied(t *testing.T) {
 }
 
 func TestDownloadRedirectToPrivateHostAllowedWithOptIn(t *testing.T) {
+	t.Parallel()
 	cdnDir := t.TempDir()
 	blob, data := createTestBlob(t, cdnDir, 1024)
 
@@ -85,6 +87,7 @@ func TestDownloadRedirectToPrivateHostAllowedWithOptIn(t *testing.T) {
 }
 
 func TestDownloadRedirectMetadataEndpoint(t *testing.T) {
+	t.Parallel()
 	blob, _ := createTestBlob(t, t.TempDir(), 1024)
 
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +106,7 @@ func TestDownloadRedirectMetadataEndpoint(t *testing.T) {
 }
 
 func TestUploadRedirectToPrivateHostDenied(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 1024)
 
@@ -141,6 +145,7 @@ func TestUploadRedirectToPrivateHostDenied(t *testing.T) {
 }
 
 func TestUploadPatchRedirectToPrivateHostDenied(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 1024)
 
@@ -183,6 +188,7 @@ func TestUploadPatchRedirectToPrivateHostDenied(t *testing.T) {
 }
 
 func TestCheckedDialerRejectsRebind(t *testing.T) {
+	t.Parallel()
 	// A hostname resolving to a private address must be refused at dial
 	// time even when the URL-level validation step is bypassed or raced
 	// (DNS rebinding). localhost deterministically resolves to loopback.
@@ -211,6 +217,7 @@ func TestCheckedDialerRejectsRebind(t *testing.T) {
 }
 
 func TestCheckedClientExemptsBaseHost(t *testing.T) {
+	t.Parallel()
 	// The registry base host is caller-directed, so it must be exempt from
 	// the public-IP dial check even when the base URL has no explicit port —
 	// otherwise a private registry without AllowPrivateHosts breaks on
@@ -230,6 +237,7 @@ func TestCheckedClientExemptsBaseHost(t *testing.T) {
 }
 
 func TestValidateRedirectTarget(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	okPublic, _ := url.Parse("https://8.8.8.8/blob")
 	httpsBase := "https://registry.example.com"
@@ -279,6 +287,7 @@ func TestValidateRedirectTarget(t *testing.T) {
 }
 
 func TestIsPublicIPRejectsSpecialUseRanges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		address string
 		public  bool
@@ -311,6 +320,7 @@ func TestIsPublicIPRejectsSpecialUseRanges(t *testing.T) {
 // unchanged — otherwise a registry can strip TLS and rebinding DNS steers
 // the cleartext request at an internal address.
 func TestDownloadSameHostDowngradeRedirectDenied(t *testing.T) {
+	t.Parallel()
 	blob, _ := createTestBlob(t, t.TempDir(), 1024)
 
 	var serverURL string
@@ -343,6 +353,7 @@ func TestDownloadSameHostDowngradeRedirectDenied(t *testing.T) {
 }
 
 func TestUploadSameHostDowngradeSessionURLDenied(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 1024)
 
@@ -376,6 +387,7 @@ func TestUploadSameHostDowngradeSessionURLDenied(t *testing.T) {
 }
 
 func TestValidateRedirectScheme(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		raw     string
@@ -515,6 +527,7 @@ func TestValidateRedirectTargetBehindProxy(t *testing.T) {
 }
 
 func TestValidateRedirectTargetDefaultRegistryHostsSkipLocalDNS(t *testing.T) {
+	t.Parallel()
 	// The default registry and its CDN hostnames are trusted without a
 	// local DNS lookup, so a proxied (or DNS-less) host still pulls. This
 	// must not relax checks for any other hostname, nor for IP literals.
@@ -616,6 +629,7 @@ func TestDownloadThroughProxyCONNECT(t *testing.T) {
 }
 
 func TestUploadPatchContinuationRejectsPrivateHost(t *testing.T) {
+	t.Parallel()
 	var privateHits atomic.Int32
 	private := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		privateHits.Add(1)
