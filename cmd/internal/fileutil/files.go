@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// SyncWrites flushes each write to disk before it replaces the target. Tests
+// that do not need durable writes turn it off.
+var SyncWrites = true
+
 // Keep a bounded number of backups per file so config backups do not grow
 // without limit. We keep the 5 most recent backups and do not pin the oldest.
 const maxBackupsPerFile = 5
@@ -105,10 +109,12 @@ func WriteWithBackup(path string, data []byte, integration ...string) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("write failed: %w", err)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("sync failed: %w", err)
+	if SyncWrites {
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("sync failed: %w", err)
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
