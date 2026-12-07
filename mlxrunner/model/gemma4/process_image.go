@@ -1,12 +1,13 @@
 package gemma4
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	"math"
 
 	"golang.org/x/image/draw"
+
+	"github.com/ollama/ollama/mlxrunner/model"
 )
 
 // ImageGeometry describes a preprocessed image's patch grid.
@@ -115,9 +116,9 @@ func (m *Model) preprocessImage(data []byte) (pixels []float32, positions []int3
 // soft-token budget. The [-1,1] normalization stays in the patch
 // embedder, so pixels here match the reference pixel_values.
 func ProcessImage(data []byte, cfg *VisionConfig, softTokenBudget int32) (pixels []float32, positions []int32, geom ImageGeometry, err error) {
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, err := model.DecodeImage(data)
 	if err != nil {
-		return nil, nil, ImageGeometry{}, fmt.Errorf("decode image: %w", err)
+		return nil, nil, ImageGeometry{}, err
 	}
 
 	patch, pool := cfg.PatchSize, cfg.PoolingKernelSize
