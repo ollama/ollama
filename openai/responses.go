@@ -638,9 +638,9 @@ type ResponsesRequest struct {
 
 	Tools []ResponsesTool `json:"tools,omitempty"`
 
-	// TODO(drifkin): tool_choice is not supported. We could support "none" by not
-	// passing tools, but the other controls like `"required"` cannot be generally
-	// supported.
+	// optional, default is `"auto"`; `"none"` disables tools while other controls
+	// like `"required"` are not supported and fall back to `"auto"`.
+	ToolChoice any `json:"tool_choice,omitempty"`
 
 	// optional, default is false
 	Stream *bool `json:"stream,omitempty"`
@@ -879,38 +879,40 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 		think = converted
 	}
 
-	// Convert tools from Responses API format to api.Tool format
+	// Convert tools from Responses API format to api.Tool format unless tool_choice is "none"
 	var tools []api.Tool
-	hasWebSearch := HasWebSearchTool(r.Tools)
-	hasToolSearch := HasToolSearchTool(r.Tools)
-	for _, t := range r.Tools {
-		if isWebSearchTool(t) {
-			tools = append(tools, WebSearchFunctionTool())
-			continue
-		}
-		if isToolSearchTool(t) {
-			if t.Execution != "" && t.Execution != "client" {
-				return nil, fmt.Errorf("tool_search execution %q is not supported; use client execution", t.Execution)
+	if responsesToolChoice(r.ToolChoice) != "none" {
+		hasWebSearch := HasWebSearchTool(r.Tools)
+		hasToolSearch := HasToolSearchTool(r.Tools)
+		for _, t := range r.Tools {
+			if isWebSearchTool(t) {
+				tools = append(tools, WebSearchFunctionTool())
+				continue
 			}
-			tool, err := ToolSearchFunctionTool(t)
+			if isToolSearchTool(t) {
+				if t.Execution != "" && t.Execution != "client" {
+					return nil, fmt.Errorf("tool_search execution %q is not supported; use client execution", t.Execution)
+				}
+				tool, err := ToolSearchFunctionTool(t)
+				if err != nil {
+					return nil, err
+				}
+				tools = append(tools, tool)
+				continue
+			}
+			expanded, err := convertTools(t)
 			if err != nil {
 				return nil, err
 			}
-			tools = append(tools, tool)
-			continue
-		}
-		expanded, err := convertTools(t)
-		if err != nil {
-			return nil, err
-		}
-		for _, tool := range expanded {
-			// The built-in tool owns this name. Keeping a user-declared function
-			// with the same name makes a model call ambiguous.
-			if (hasWebSearch && tool.Function.Name == "web_search") ||
-				(hasToolSearch && tool.Function.Name == "tool_search") {
-				continue
+			for _, tool := range expanded {
+				// The built-in tool owns this name. Keeping a user-declared function
+				// with the same name makes a model call ambiguous.
+				if (hasWebSearch && tool.Function.Name == "web_search") ||
+					(hasToolSearch && tool.Function.Name == "tool_search") {
+					continue
+				}
+				tools = append(tools, tool)
 			}
-			tools = append(tools, tool)
 		}
 	}
 
@@ -1124,6 +1126,15 @@ func modelToolSearchTools(tools []json.RawMessage) ([]json.RawMessage, error) {
 		}
 	}
 	return flattened, nil
+}
+
+// responsesToolChoice normalizes the supported tool_choice values ("none" and
+// default "auto") so requests and responses stay consistent.
+func responsesToolChoice(toolChoice any) string {
+	if s, ok := toolChoice.(string); ok && s == "none" {
+		return "none"
+	}
+	return "auto"
 }
 
 func responsesRequestTools(r ResponsesRequest) []ResponsesTool {
@@ -1476,7 +1487,7 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 		Output:             output,
 		Error:              nil, // Only populated on failure
 		Tools:              tools,
-		ToolChoice:         "auto", // Default value
+		ToolChoice:         responsesToolChoice(request.ToolChoice),
 		Truncation:         truncation,
 		ParallelToolCalls:  true, // Default value
 		Text:               text,
@@ -1683,7 +1694,7 @@ func (c *ResponsesStreamConverter) buildResponseObject(status string, output []a
 		"output":               output,
 		"error":                nil,
 		"tools":                tools,
-		"tool_choice":          "auto",
+		"tool_choice":          responsesToolChoice(c.request.ToolChoice),
 		"truncation":           truncation,
 		"parallel_tool_calls":  true,
 		"text":                 map[string]any{"format": textFormat},

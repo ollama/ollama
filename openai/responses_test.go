@@ -3497,3 +3497,98 @@ func TestResponsesStreamConverter_ItemIDsAreUnique(t *testing.T) {
 		}
 	}
 }
+
+func TestFromResponsesRequest_ToolChoiceNone(t *testing.T) {
+	reqJSON := `{
+		"model": "gpt-oss:20b",
+		"input": "hello",
+		"tool_choice": "none",
+		"tools": [
+			{
+				"type": "function",
+				"name": "get_weather",
+				"description": "Get weather",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"city": {"type": "string"}
+					}
+				}
+			}
+		]
+	}`
+
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		t.Fatalf("failed to unmarshal request: %v", err)
+	}
+
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatalf("failed to convert request: %v", err)
+	}
+	if len(chatReq.Tools) != 0 {
+		t.Fatalf("expected no tools when tool_choice is \"none\", got %d", len(chatReq.Tools))
+	}
+
+	resp := ToResponse("gpt-oss:20b", "resp_123", "msg_456", api.ChatResponse{
+		CreatedAt: time.Now(),
+		Message:   api.Message{Content: "Sunny"},
+		Done:      true,
+	}, req)
+	if resp.ToolChoice != "none" {
+		t.Errorf("ToResponse ToolChoice = %v, want %q", resp.ToolChoice, "none")
+	}
+
+	converter := NewResponsesStreamConverter("resp_123", "msg_456", "gpt-oss:20b", req)
+	events := converter.Process(api.ChatResponse{
+		CreatedAt: time.Now(),
+		Message:   api.Message{Content: "Sunny"},
+		Done:      true,
+	})
+	if len(events) == 0 {
+		t.Fatal("expected stream events")
+	}
+	created := events[0].Data.(map[string]any)["response"].(map[string]any)
+	if created["tool_choice"] != "none" {
+		t.Errorf("stream response tool_choice = %v, want %q", created["tool_choice"], "none")
+	}
+}
+
+func TestFromResponsesRequest_ToolChoiceAutoDefault(t *testing.T) {
+	reqJSON := `{
+		"model": "gpt-oss:20b",
+		"input": "hello",
+		"tool_choice": "auto",
+		"tools": [
+			{
+				"type": "function",
+				"name": "get_weather",
+				"description": "Get weather",
+				"parameters": {"type": "object"}
+			}
+		]
+	}`
+
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		t.Fatalf("failed to unmarshal request: %v", err)
+	}
+
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatalf("failed to convert request: %v", err)
+	}
+	if len(chatReq.Tools) != 1 {
+		t.Fatalf("expected 1 tool when tool_choice is \"auto\", got %d", len(chatReq.Tools))
+	}
+
+	resp := ToResponse("gpt-oss:20b", "resp_123", "msg_456", api.ChatResponse{
+		CreatedAt: time.Now(),
+		Message:   api.Message{Content: "Sunny"},
+		Done:      true,
+	}, req)
+	if resp.ToolChoice != "auto" {
+		t.Errorf("ToResponse ToolChoice = %v, want %q", resp.ToolChoice, "auto")
+	}
+}
