@@ -571,6 +571,7 @@ func TestBenchmarkModel_Timeout(t *testing.T) {
 	shortTimeout := 1
 	fOpt.timeout = &shortTimeout
 
+	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/generate" {
 			writeJSON(w, api.GenerateResponse{Done: true})
@@ -581,8 +582,8 @@ func TestBenchmarkModel_Timeout(t *testing.T) {
 			json.NewEncoder(w).Encode(map[string]any{})
 			return
 		}
-		// Simulate a long delay that will cause timeout
-		time.Sleep(2 * time.Second)
+		// Hold the reply past the client's timeout.
+		<-release
 
 		w.Header().Set("Content-Type", "application/json")
 		writeJSON(w, api.ChatResponse{
@@ -600,6 +601,7 @@ func TestBenchmarkModel_Timeout(t *testing.T) {
 		})
 	}))
 	defer server.Close()
+	defer close(release)
 
 	t.Setenv("OLLAMA_HOST", server.URL)
 
