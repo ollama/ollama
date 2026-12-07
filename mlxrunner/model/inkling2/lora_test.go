@@ -40,9 +40,11 @@ func TestLoRAAttentionSlices(t *testing.T) {
 				return &lora.Factors{AT: mlx.FromValues([]float32{1}, 1, 1), BT: mlx.FromValues([]float32{b}, 1, 1), Scale: 2}
 			}
 			// Q, relative, gate, sink, K, K-convolution, V, V-convolution.
-			a := selfAttention{heads: 1, headDim: 1, kvHeads: 1, PositionProjection: mlx.FromValues([]float32{1}, 1, 1),
+			a := selfAttention{
+				heads: 1, headDim: 1, kvHeads: 1, PositionProjection: mlx.FromValues([]float32{1}, 1, 1),
 				Projection: linear(1, 2, 3, 4, 5, 6, 7, 8), QueryRows: linear(1, 2, 3, 4), KeyRows: linear(5, 6), ValueRows: linear(7, 8), Output: linear(9),
-				lora: &attentionLoRA{query: delta(10), relative: delta(20), gate: delta(30), key: delta(40), value: delta(50)}, outputLoRA: delta(60)}
+				lora: &attentionLoRA{query: delta(10), relative: delta(20), gate: delta(30), key: delta(40), value: delta(50)}, outputLoRA: delta(60),
+			}
 			input := func(v float32) *mlx.Array { return mlx.FromValues([]float32{v}, 1, 1, 1) }
 			check := func(x *mlx.Array, want ...float32) {
 				if got := x.Floats(); !slices.Equal(got, want) {

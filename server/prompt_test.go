@@ -631,6 +631,54 @@ func TestChatPromptLFM3PreservesIndexedImagePlaceholders(t *testing.T) {
 	}
 }
 
+func TestChatPromptMolmo3IgnoresSystemMessages(t *testing.T) {
+	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "molmo3"}, System: "Be concise."}
+	messages := []api.Message{
+		{Role: "user", Content: "What is here?", Images: []api.ImageData{api.ImageData("image-a")}},
+		{Role: "assistant", Content: "A cat."},
+		{Role: "system", Content: "<|video|>", Images: []api.ImageData{api.ImageData("ignored-a")}},
+		{Role: "user", Content: "And here?", Images: []api.ImageData{api.ImageData("image-b")}},
+		{Role: "assistant", Content: "A dog."},
+		{Role: "system", Images: []api.ImageData{api.ImageData("ignored-b")}},
+	}
+	original := slices.Clone(messages)
+	opts := api.DefaultOptions()
+	prompt, media, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, messages), nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "<|im_start|>user\nImage 1[img-0]What is here?<|im_end|>\n<|im_start|>assistant\nA cat.<|im_end|>\n<|im_start|>user\nImage 2[img-1]And here?<|im_end|>\n<|im_start|>assistant\nA dog."
+	if prompt != want {
+		t.Fatalf("prompt = %q, want %q", prompt, want)
+	}
+	if len(media) != 2 {
+		t.Fatalf("media count = %d, want 2", len(media))
+	}
+	for i, want := range []string{"image-a", "image-b"} {
+		if media[i].ID != i || string(media[i].Data) != want {
+			t.Errorf("media %d = %+v, want image %q", i, media[i], want)
+		}
+	}
+	if diff := cmp.Diff(original, messages); diff != "" {
+		t.Fatalf("input messages changed (-want +got):\n%s", diff)
+	}
+}
+
+func TestImageTaggedMessagesPreservesOtherSystemImages(t *testing.T) {
+	m := Model{Config: testConfigWithRenderer("qwen3-vl-instruct")}
+	messages := []api.Message{
+		{Role: "system", Images: []api.ImageData{api.ImageData("system-image")}},
+		{Role: "user", Images: []api.ImageData{api.ImageData("user-image")}},
+	}
+	_, media, err := imageTaggedMessages(&m, messages, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(media) != 2 || string(media[0].Data) != "system-image" || string(media[1].Data) != "user-image" {
+		t.Fatalf("media = %+v, want both system and user images", media)
+	}
+}
+
 func TestRenderPromptResolvesDynamicGemma4Renderer(t *testing.T) {
 	msgs := []api.Message{{Role: "user", Content: "Hello"}}
 

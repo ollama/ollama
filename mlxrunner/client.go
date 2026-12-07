@@ -84,10 +84,8 @@ func NewClientForManifest(modelName, digest string, softContextLength int, numCt
 	}
 	c.manifestDigest = modelManifest.SelectedDigest()
 	tensorBytes := modelManifest.AdapterSize()
-	for _, layer := range modelManifest.Layers {
-		if layer.MediaType == manifest.MediaTypeImageTensor {
-			tensorBytes += layer.Size
-		}
+	for _, layer := range modelManifest.TensorLayers() {
+		tensorBytes += layer.Size
 	}
 	c.memory.Store(uint64(tensorBytes))
 

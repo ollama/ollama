@@ -35,7 +35,7 @@ func peftLayers(base []*modelLayer, cfg model.ConfigV2, files map[string]string)
 	if _, err := lora.Inspect(ref, layout); err != nil {
 		return nil, err
 	}
-	cfgLayer, err := manifest.NewLayerFromLayer(ref.Config, manifest.MediaTypeImageJSON, "")
+	cfgLayer, err := manifest.NewLayerFromLayer(ref.Config, manifest.MediaTypePEFTConfig, "")
 	if err != nil {
 		return nil, err
 	}

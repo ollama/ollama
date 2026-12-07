@@ -131,6 +131,7 @@ type Runner struct {
 func (r *Runner) Load(modelName string) error {
 	return r.load(modelName, "")
 }
+
 func (r *Runner) load(modelName, manifestDigest string) error {
 	weights, err := r.loadModel(modelName, manifestDigest)
 	if err != nil {

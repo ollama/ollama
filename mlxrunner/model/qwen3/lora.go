@@ -16,14 +16,11 @@ func adapterLayout(data json.RawMessage) (lora.Layout, error) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return nil, err
 	}
-	if c.HiddenSize <= 0 || c.NumAttentionHeads <= 0 || c.NumHiddenLayers <= 0 || c.NumHiddenLayers > 1024 || c.IntermediateSize <= 0 || c.VocabSize <= 0 {
+	if c.NumHiddenLayers <= 0 || c.NumHiddenLayers > 1024 || c.IntermediateSize <= 0 || c.VocabSize <= 0 {
 		return nil, fmt.Errorf("invalid Qwen3 projection dimensions")
 	}
-	if c.HeadDim == 0 {
-		c.HeadDim = c.HiddenSize / c.NumAttentionHeads
-	}
-	if c.NumKeyValueHeads <= 0 {
-		c.NumKeyValueHeads = c.NumAttentionHeads
+	if err := c.resolveAttentionDimensions(); err != nil {
+		return nil, err
 	}
 	h, q, kv, inner := int(c.HiddenSize), int(c.HeadDim)*int(c.NumAttentionHeads), int(c.HeadDim)*int(c.NumKeyValueHeads), int(c.IntermediateSize)
 	layout := lora.Layout{"lm_head": {Input: h, Output: int(c.VocabSize), ExcludeFromAll: true}}

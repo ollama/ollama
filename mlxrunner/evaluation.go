@@ -16,10 +16,7 @@ type activeEvaluation struct {
 	state   *evaluationState
 }
 
-func (r *Runner) scheduleEvaluation(ctx context.Context, tokens []int32, items []mediaItem, open func(*batchSlot, []*prefixCache) (*evaluationState, error)) error {
-	return r.scheduleAdapterEvaluation(ctx, manifest.AdapterRef{}, tokens, items, open)
-}
-func (r *Runner) scheduleAdapterEvaluation(ctx context.Context, ref manifest.AdapterRef, tokens []int32, items []mediaItem, open func(*batchSlot, []*prefixCache) (*evaluationState, error)) error {
+func (r *Runner) scheduleEvaluation(ctx context.Context, ref manifest.AdapterRef, tokens []int32, items []mediaItem, open func(*batchSlot, []*prefixCache) (*evaluationState, error)) error {
 	request := &evaluationRequest{adapter: ref, ctx: ctx, tokens: tokens, items: items, open: open, done: make(chan error, 1)}
 	select {
 	case <-ctx.Done():
@@ -89,7 +86,7 @@ func (r *Runner) forwardHidden(ctx context.Context, input *model.PreparedRequest
 		return 0, err
 	}
 	cached := 0
-	err = r.scheduleEvaluation(ctx, input.Tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
+	err = r.scheduleEvaluation(ctx, manifest.AdapterRef{}, input.Tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 		p := r.openEvaluation(slot, input, items, consume, peers...)
 		p.keepScratch = true
 		cached = p.position
@@ -99,10 +96,11 @@ func (r *Runner) forwardHidden(ctx context.Context, input *model.PreparedRequest
 }
 
 func (r *Runner) openEvaluation(slot *batchSlot, input *model.PreparedRequest, items []mediaItem, consume func(*mlx.Array) error, peers ...*prefixCache) *evaluationState {
-	p := &evaluationState{r: r, input: input, consume: consume}
-	p.media = r.openMedia(request{Tokens: input.Tokens, MediaItems: items, Layout: input.Layout})
+	view := slot.runner(r)
+	p := &evaluationState{r: view, input: input, consume: consume}
+	p.media = view.openMedia(request{Tokens: input.Tokens, MediaItems: items, Layout: input.Layout})
 	if slot.scoreCache == nil {
-		cs := r.Model.NewCaches()
+		cs := view.Model.NewCaches()
 		if len(cs) > 0 {
 			slot.scoreHidden = cache.NewHiddenCache()
 			slot.scoreCache = newPrefixCache(append(cs, slot.scoreHidden))

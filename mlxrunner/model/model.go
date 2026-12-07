@@ -32,6 +32,11 @@ type Model interface {
 	MaxContextLength() int
 }
 
+// PromptTokenValidator rejects prompt tokens a model cannot consume safely.
+type PromptTokenValidator interface {
+	ValidatePromptToken(int32) error
+}
+
 // SkippedTensorsModel identifies checkpoint tensors to exclude from MLX loading.
 // Names use the original safetensors namespace, including any quantization
 // companions. The model is responsible for accessing any required skipped tensors.

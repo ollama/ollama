@@ -24,16 +24,16 @@ type modelLayer struct {
 	splitLayers    []manifest.Layer
 }
 
-func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressResponse)) ([]*modelLayer, model.ConfigV2, error) {
+func parseFromModel(ctx context.Context, name model.Name, runner string, fn func(api.ProgressResponse)) ([]*modelLayer, model.ConfigV2, error) {
 	var config model.ConfigV2
-	m, err := manifest.ParseNamedManifest(name)
+	m, err := manifest.ParseNamedManifestForRunner(name, runner)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		if err := PullModel(ctx, name.String(), "", &registryOptions{}, fn); err != nil {
+		if err := PullModel(ctx, name.String(), runner, &registryOptions{}, fn); err != nil {
 			return nil, config, err
 		}
 
-		m, err = manifest.ParseNamedManifest(name)
+		m, err = manifest.ParseNamedManifestForRunner(name, runner)
 		if err != nil {
 			return nil, config, err
 		}

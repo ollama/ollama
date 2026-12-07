@@ -41,15 +41,12 @@ func transpose(w *mlx.Array) *mlx.Array {
 	return w.Transpose(1, 0)
 }
 
-func (f *Factors) Delta(input *mlx.Array) *mlx.Array {
-	return mlx.MulScalar(input.AsType(f.AT.DType()).Matmul(f.AT).Matmul(f.BT), f.Scale)
-}
-
 func (f *Factors) Add(base, input *mlx.Array) *mlx.Array {
 	if f == nil {
 		return base
 	}
-	return base.AsType(mlx.DTypeFloat32).Add(f.Delta(input)).AsType(base.DType())
+	delta := input.AsType(f.AT.DType()).Matmul(f.AT).Matmul(f.BT)
+	return base.AsType(mlx.DTypeFloat32).Add(mlx.MulScalar(delta, f.Scale)).AsType(base.DType())
 }
 
 type linear struct {

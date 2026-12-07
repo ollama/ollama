@@ -45,8 +45,10 @@ func adapterLayout(data json.RawMessage) (lora.Layout, error) {
 	return layout, nil
 }
 
-type attentionLoRA struct{ query, relative, gate, key, value *lora.Factors }
-type expertLoRA struct{ gate, up, down *lora.Factors }
+type (
+	attentionLoRA struct{ query, relative, gate, key, value *lora.Factors }
+	expertLoRA    struct{ gate, up, down *lora.Factors }
+)
 
 func (m *targetModel) WithAdapter(factors map[string]*lora.Factors) model.Model {
 	view := *m
@@ -82,8 +84,10 @@ func (a selfAttention) project(qInput, kInput, vInput *mlx.Array) (q, k, v *mlx.
 	}
 	w, r, kv := a.heads*a.headDim, a.heads*a.PositionProjection.Dim(0), a.kvHeads*a.headDim
 	if l.query != nil || l.relative != nil || l.gate != nil {
-		q = mlx.Concatenate([]*mlx.Array{l.query.Add(columns(q, 0, w), qInput), l.relative.Add(columns(q, w, w+r), qInput),
-			l.gate.Add(columns(q, w+r, 2*w+r), qInput), columns(q, 2*w+r, 2*w+r+a.heads)}, -1)
+		q = mlx.Concatenate([]*mlx.Array{
+			l.query.Add(columns(q, 0, w), qInput), l.relative.Add(columns(q, w, w+r), qInput),
+			l.gate.Add(columns(q, w+r, 2*w+r), qInput), columns(q, 2*w+r, 2*w+r+a.heads),
+		}, -1)
 	}
 	applyKV := func(base, input *mlx.Array, f *lora.Factors) *mlx.Array {
 		if f == nil {

@@ -90,7 +90,7 @@ func (r *Runner) score(ctx context.Context, input llm.ScoreRequest) (llm.ScoreRe
 			rows[i].candidates = append(rows[i].candidates, id)
 		}
 	}
-	logits, cached, err := r.scoreAdapterRows(ctx, input.Adapter, rows, scorePrefixLength(rows))
+	logits, cached, err := r.scoreRows(ctx, input.Adapter, rows, scorePrefixLength(rows))
 	result.CachedTokens = &cached
 	result.Logits = logits
 	return result, err
@@ -115,19 +115,16 @@ func scorePrefixLength(rows []scoreRow) int {
 	return max(0, n)
 }
 
-func (r *Runner) scoreRows(ctx context.Context, rows []scoreRow, prefix int) ([][]float32, int, error) {
-	return r.scoreAdapterRows(ctx, manifest.AdapterRef{}, rows, prefix)
-}
-func (r *Runner) scoreAdapterRows(ctx context.Context, ref manifest.AdapterRef, rows []scoreRow, prefix int) ([][]float32, int, error) {
+func (r *Runner) scoreRows(ctx context.Context, ref manifest.AdapterRef, rows []scoreRow, prefix int) ([][]float32, int, error) {
 	result := make([][]float32, len(rows))
 	cached := 0
 	for i, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		err := r.scheduleAdapterEvaluation(ctx, ref, row.tokens, nil, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
+		err := r.scheduleEvaluation(ctx, ref, row.tokens, nil, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 			view := slot.runner(r)
-			p := view.openEvaluation(slot, &model.PreparedRequest{Tokens: row.tokens, ScorePrefix: prefix}, nil, func(hidden *mlx.Array) error {
+			p := r.openEvaluation(slot, &model.PreparedRequest{Tokens: row.tokens, ScorePrefix: prefix}, nil, func(hidden *mlx.Array) error {
 				last := hidden.Slice(mlx.Slice(), mlx.Slice(len(row.tokens)-1, len(row.tokens)), mlx.Slice())
 				ids := mlx.FromValues(row.candidates, len(row.candidates))
 				var selected *mlx.Array

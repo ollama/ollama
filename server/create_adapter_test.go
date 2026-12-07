@@ -30,11 +30,17 @@ func TestCreateMLXAdapter(t *testing.T) {
 	cfg := createTestBlob(t, []byte(`{"peft_type":"LORA","r":2,"lora_alpha":4,"target_modules":["v_proj"]}`))
 	request := api.CreateRequest{Model: "qwen-adapted", From: "qwen-base", Adapters: map[string]string{manifest.AdapterConfigName: cfg, manifest.AdapterWeightsName: weights}, Stream: &stream}
 	var s Server
-	w := createRequest(t, s.CreateHandler, request)
+	writeManifestListVariant(t, "gguf-child", manifest.FormatGGUF)
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{Model: "qwen-list", List: []string{"gguf-child", request.From}, Stream: &stream})
+	if w.Code != http.StatusOK {
+		t.Fatalf("create list: %d %s", w.Code, w.Body.String())
+	}
+	request.From = "qwen-list"
+	w = createRequest(t, s.CreateHandler, request)
 	if w.Code != http.StatusOK {
 		t.Fatalf("create: %d %s", w.Code, w.Body.String())
 	}
-	base, err := GetModel(request.From)
+	base, err := GetModelForRunner(request.From, manifest.RunnerMLX)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +58,7 @@ func TestCreateMLXAdapter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original, err := manifest.ParseNamedManifest(model.ParseName(request.From))
+	original, err := manifest.ParseNamedManifestForRunner(model.ParseName(request.From), manifest.RunnerMLX)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,9 +8,12 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-const MediaTypePEFTAdapter = "application/vnd.ollama.image.adapter.safetensors"
-const AdapterConfigName = "adapter_config.json"
-const AdapterWeightsName = "adapter_model.safetensors"
+const (
+	MediaTypePEFTConfig  = "application/vnd.ollama.image.adapter.config+json"
+	MediaTypePEFTAdapter = "application/vnd.ollama.image.adapter.safetensors"
+	AdapterConfigName    = "adapter_config.json"
+	AdapterWeightsName   = "adapter_model.safetensors"
+)
 
 // AdapterRef pins both the factors and their scaling configuration to blobs.
 type AdapterRef struct {
@@ -29,11 +32,28 @@ func (m *Manifest) AdapterSize() int64 {
 	return 0
 }
 
+// The original PEFT importer used ordinary JSON for the config. Recognize
+// that form only alongside separate PEFT weights, since native architectures
+// such as AutoTrust also use adapter_config.json as a base-model input.
+func (m *Manifest) usesLegacyPEFTConfig() bool {
+	hasWeights := false
+	for _, l := range m.Layers {
+		switch l.MediaType {
+		case MediaTypePEFTConfig:
+			return false
+		case MediaTypePEFTAdapter:
+			hasWeights = true
+		}
+	}
+	return hasWeights
+}
+
 func (m *Manifest) Adapter() (AdapterRef, error) {
 	var ref AdapterRef
+	legacy := m.usesLegacyPEFTConfig()
 	for _, l := range m.Layers {
 		switch {
-		case l.MediaType == MediaTypeImageJSON && l.Name == AdapterConfigName:
+		case l.MediaType == MediaTypePEFTConfig || legacy && l.MediaType == MediaTypeImageJSON && l.Name == AdapterConfigName:
 			if ref.Config != "" {
 				return ref, fmt.Errorf("duplicate adapter config")
 			}
@@ -57,8 +77,9 @@ func (m *Manifest) MLXBaseKey(draft *model.Draft) string {
 	h := sha256.New()
 	enc := json.NewEncoder(h)
 	_ = enc.Encode(draft)
+	legacy := m.usesLegacyPEFTConfig()
 	for _, l := range m.Layers {
-		if l.MediaType == MediaTypeImageTensor || l.MediaType == MediaTypeImageJSON && l.Name != AdapterConfigName {
+		if l.MediaType == MediaTypeImageTensor || l.MediaType == MediaTypeImageJSON && !(legacy && l.Name == AdapterConfigName) {
 			_ = enc.Encode([3]string{l.MediaType, l.Name, l.Digest})
 		}
 	}

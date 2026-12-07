@@ -14,6 +14,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlx/mlxthread"
@@ -154,6 +155,28 @@ func TestScoreSharedPrefix(t *testing.T) {
 	}
 }
 
+func TestAdaptedScoreCacheRetention(t *testing.T) {
+	ctx := t.Context()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		base, adapted := &scoringTestModel{}, &scoringTestModel{}
+		r := newScoreTestRunner(base)
+		r.snapshotLimitBytes = 1 << 20
+		r.adapter = &adapterView{ref: manifest.AdapterRef{Config: "config", Weights: "weights"}, runner: &Runner{Model: adapted}}
+		defer func() { r.scoreCache.close() }()
+
+		rows := []scoreRow{{tokens: []int32{1, 2}, candidates: []int32{0}}}
+		if _, _, err := r.scoreRows(ctx, rows, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.scoreCache.limitBytes; got != r.snapshotLimitBytes {
+			t.Fatalf("adapted scoring cache initialized with %d bytes, want %d", got, r.snapshotLimitBytes)
+		}
+		if len(base.positions) != 0 || len(adapted.positions) != 1 || adapted.projections != 1 {
+			t.Fatalf("scored row with %d base forwards, %d adapted forwards, %d adapted projections", len(base.positions), len(adapted.positions), adapted.projections)
+		}
+	})
+}
+
 func TestScoreCancellation(t *testing.T) {
 	for _, cancelAfter := range []int{1, 2} {
 		mlxtest.Run(t, func(t *mlxtest.T) {
@@ -289,7 +312,7 @@ func (r *scoreTestRunner) scoreRows(ctx context.Context, rows []scoreRow, prefix
 	var cached int
 	err := r.run(func() error {
 		var err error
-		result, cached, err = r.Runner.scoreRows(ctx, rows, prefix)
+		result, cached, err = r.Runner.scoreRows(ctx, r.adapterRef(), rows, prefix)
 		return err
 	})
 	return result, cached, err

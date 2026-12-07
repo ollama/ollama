@@ -55,7 +55,6 @@ import (
 	"github.com/ollama/ollama/readline"
 	"github.com/ollama/ollama/server"
 	"github.com/ollama/ollama/types/model"
-	"github.com/ollama/ollama/types/syncmap"
 	"github.com/ollama/ollama/version"
 )
 
@@ -422,25 +421,24 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 	var g errgroup.Group
 	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
 
-	upload := func(paths map[string]string) *syncmap.SyncMap[string, string] {
-		files := syncmap.NewSyncMap[string, string]()
+	upload := func(paths map[string]string) map[string]string {
+		files := make(map[string]string, len(paths))
 		names := createRequestFileNames(paths)
 		for f, digest := range paths {
+			files[names[f]] = digest
 			g.Go(func() error {
-				if _, err := createBlob(cmd, client, f, digest, p, local); err != nil {
-					return err
-				}
-				files.Store(names[f], digest)
-				return nil
+				_, err := createBlob(cmd, client, f, digest, p, local)
+				return err
 			})
 		}
 		return files
 	}
-	files, draft, adapters := upload(req.Files), upload(req.DraftFiles), upload(req.Adapters)
+	req.Files = upload(req.Files)
+	req.DraftFiles = upload(req.DraftFiles)
+	req.Adapters = upload(req.Adapters)
 	if err := g.Wait(); err != nil {
 		return err
 	}
-	req.Files, req.DraftFiles, req.Adapters = files.Items(), draft.Items(), adapters.Items()
 
 	bars := make(map[string]*progress.Bar)
 	fn := func(resp api.ProgressResponse) error {
@@ -1391,7 +1389,7 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	if flagsSet == 1 {
 		switch showType {
 		case "license":
-			fmt.Println(resp.License)
+			printLicense(os.Stdout, resp)
 		case "modelfile":
 			fmt.Println(resp.Modelfile)
 		case "parameters":
@@ -1406,6 +1404,37 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	}
 
 	return showInfo(resp, verbose, os.Stdout)
+}
+
+// showLicenses returns the license layers to display. Older servers send
+// only the joined License string and no list, so fall back to it.
+func showLicenses(resp *api.ShowResponse) []string {
+	if len(resp.Licenses) > 0 {
+		return resp.Licenses
+	}
+	if resp.License != "" {
+		return []string{resp.License}
+	}
+	return nil
+}
+
+// printLicense writes the license text. When a model carries more than one
+// license, each is printed under its own header so the boundaries are clear.
+func printLicense(w io.Writer, resp *api.ShowResponse) {
+	licenses := showLicenses(resp)
+	if len(licenses) > 1 {
+		for i, license := range licenses {
+			if i > 0 {
+				fmt.Fprintln(w)
+			}
+			fmt.Fprintf(w, "License %d of %d\n\n", i+1, len(licenses))
+			fmt.Fprintln(w, strings.TrimRight(license, "\n"))
+		}
+		return
+	}
+	if len(licenses) == 1 {
+		fmt.Fprintln(w, licenses[0])
+	}
 }
 
 func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
@@ -1656,9 +1685,18 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		})
 	}
 
-	if resp.License != "" {
-		tableRender("License", func() [][]string {
-			return head(resp.License, 2)
+	if licenses := showLicenses(resp); len(licenses) > 0 {
+		tableRender("License", func() (rows [][]string) {
+			if len(licenses) == 1 {
+				return head(licenses[0], 2)
+			}
+			for _, license := range licenses {
+				line, _, _ := strings.Cut(strings.TrimSpace(license), "\n")
+				if line != "" {
+					rows = append(rows, []string{"", line})
+				}
+			}
+			return rows
 		})
 	}
 

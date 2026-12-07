@@ -74,8 +74,15 @@ func parseConfig(data []byte) (config, []string, error) {
 		switch key {
 		case "r", "lora_alpha", "peft_type", "target_modules", "task_type",
 			"auto_mapping", "base_model_name_or_path", "revision", "peft_version",
-			"inference_mode", "init_lora_weights", "lora_dropout", "megatron_core", "qalora_group_size":
+			"inference_mode", "lora_dropout", "megatron_core", "qalora_group_size":
 			continue
+		case "init_lora_weights":
+			// PiSSA, OLoRA and other decompositions also modify the base weights.
+			switch string(raw) {
+			case "true", "false", `"gaussian"`, `"orthogonal"`, `"eva"`, `"mica"`, `"nora"`:
+				continue
+			}
+			return c, nil, fmt.Errorf("unsupported init_lora_weights=%s; export the adapter as standard LoRA", raw)
 		case "bias":
 			if string(raw) == `"none"` {
 				continue

@@ -245,8 +245,16 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				defer cancel()
 
 				var baseConfig model.ConfigV2
-				baseLayers, baseConfig, err = parseFromModel(ctx, fromName, fn)
+				runner := ""
+				if len(r.Adapters) > 0 {
+					runner = manifest.RunnerMLX
+				}
+				baseLayers, baseConfig, err = parseFromModel(ctx, fromName, runner, fn)
 				if err != nil {
+					if len(r.Adapters) > 0 && errors.Is(err, manifest.ErrNoCompatibleManifest) {
+						send(gin.H{"error": errAdaptersUnsupported.Error(), "status": http.StatusBadRequest})
+						return
+					}
 					send(gin.H{"error": err.Error()})
 					return
 				}

@@ -139,6 +139,14 @@ func (r *Runner) Prepare(request *request) (err error) {
 		request.Layout = prepared.Layout
 	}
 
+	if validator, ok := r.Model.(model.PromptTokenValidator); ok {
+		for _, token := range tokens {
+			if err := validator.ValidatePromptToken(token); err != nil {
+				return err
+			}
+		}
+	}
+
 	if len(tokens) == 0 {
 		return errors.New("empty prompt")
 	}
