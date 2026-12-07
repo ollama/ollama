@@ -241,6 +241,9 @@ func parseAuthChallenge(header string) AuthChallenge {
 	}
 }
 
+// backoffUnit scales retry backoff; tests shrink it.
+var backoffUnit = 10 * time.Millisecond
+
 // backoff returns a function that sleeps with exponential backoff.
 func backoff(ctx context.Context, attempt int, maxBackoff time.Duration) error {
 	if ctx.Err() != nil {
@@ -248,7 +251,7 @@ func backoff(ctx context.Context, attempt int, maxBackoff time.Duration) error {
 	}
 
 	// n^2 backoff with jitter
-	d := min(time.Duration(attempt*attempt)*10*time.Millisecond, maxBackoff)
+	d := min(time.Duration(attempt*attempt)*backoffUnit, maxBackoff)
 	d = time.Duration(float64(d) * (rand.Float64() + 0.5))
 
 	t := time.NewTimer(d)
