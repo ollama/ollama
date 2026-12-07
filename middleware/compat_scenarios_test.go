@@ -100,27 +100,9 @@ func knownScenarioFailures(format apicompattest.Format, scenario apicompattest.S
 	var issues []string
 	switch format.Name {
 	case apicompattest.Responses.Name:
-		textInToolChunk := scenario.Chunking == apicompattest.Merged && scenario.Follows(apicompattest.Text, apicompattest.ToolCall)
-		textAfterTool := hasAfter(scenario, apicompattest.ToolCall, apicompattest.Text)
-		if scenario.Has(apicompattest.ToolCall) && scenario.Has(apicompattest.Text) && (!stream || textInToolChunk || textAfterTool) {
-			issues = append(issues, "https://github.com/ollama/ollama/issues/20181")
-		}
 		if stream && scenario.Follows(apicompattest.Text, apicompattest.Thinking) {
 			issues = append(issues, "https://github.com/ollama/ollama/issues/19958")
 		}
 	}
 	return issues
-}
-
-func hasAfter(scenario apicompattest.Scenario, first, later apicompattest.Kind) bool {
-	seenFirst := false
-	for _, segment := range scenario.Segments {
-		if seenFirst && segment.Kind == later {
-			return true
-		}
-		if segment.Kind == first {
-			seenFirst = true
-		}
-	}
-	return false
 }
