@@ -183,7 +183,10 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 	schema := req.Format
 	switch string(schema) {
 	case ``, `null`, `""`:
-		return nil
+		if req.Grammar == "" {
+			return nil
+		}
+		return json.RawMessage(`{"type":"structural_tag","format":{"type":"grammar","grammar":` + jsonString(req.Grammar) + `}}`)
 	case `"json"`:
 		// The API documents "json" as producing a JSON object.
 		schema = json.RawMessage(`{"type":"object"}`)
