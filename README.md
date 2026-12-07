@@ -270,7 +270,7 @@ console.log(response.message.content);
 - [Stakpak](https://github.com/stakpak/agent) - Open source DevOps agent
 - [Hexabot](https://github.com/hexastack/hexabot) - Conversational AI builder
 - [Neuro SAN](https://github.com/cognizant-ai-lab/neuro-san-studio) - Multi-agent orchestration ([docs](https://github.com/cognizant-ai-lab/neuro-san-studio/blob/main/docs/user_guide.md#ollama))
-- [Locus](https://github.com/oracle/locus) - Multi-agent SDK with a policy gate before tool actions ([docs](https://locusagents.ai/concepts/providers/openai-compatible/))
+- [Locus](https://github.com/oracle/locus) - Multi-agent SDK with a policy gate before tool actions ([docs](https://locusagents.ai/use-cases/local-model-agents/))
 
 ### RAG & Knowledge Bases
 
