@@ -22,6 +22,12 @@ import (
 	"github.com/ollama/ollama/manifest"
 )
 
+func TestMain(m *testing.M) {
+	// Retry paths need the backoff, not its real duration.
+	backoffUnit = time.Millisecond
+	os.Exit(m.Run())
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -1917,9 +1923,9 @@ func TestDownloadStallGivesUp(t *testing.T) {
 		if !errors.Is(err, errMaxRetriesExceeded) {
 			t.Fatalf("Download() = %v, want %v", err, errMaxRetriesExceeded)
 		}
-	// maxTransientRetries + maxRetries attempts, each detected on the watchdog's
-	// one-second tick, plus backoff: ~13s here. The budget is loose because only
-	// the unbounded-retry case has to fail, and that case never finishes at all.
+	// maxTransientRetries + maxRetries stalled attempts plus backoff finish well
+	// under a second. The budget is loose because only the unbounded-retry case
+	// has to fail, and that case never finishes at all.
 	case <-time.After(90 * time.Second):
 		t.Fatal("Download retried forever after repeated stalls")
 	}
