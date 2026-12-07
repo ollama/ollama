@@ -122,7 +122,7 @@ func TestHarmonyMessageHandlerRecipients(t *testing.T) {
 					h := NewHarmonyMessageHandler()
 					var tools []api.Tool
 					if withTools {
-						for _, name := range []string{"python", "calculate", "python_helper"} {
+						for _, name := range []string{"calculate", "python_helper"} {
 							tools = append(tools, api.Tool{Type: "function", Function: api.ToolFunction{Name: name}})
 						}
 					}
@@ -163,6 +163,26 @@ func TestHarmonyMessageHandlerRecipients(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestHarmonyDeclaredPython(t *testing.T) {
+	for _, channel := range []string{"analysis", "commentary"} {
+		for _, recipient := range []string{"python", "functions.python"} {
+			t.Run(channel+"/"+recipient, func(t *testing.T) {
+				h := NewHarmonyMessageHandler()
+				h.Init([]api.Tool{{Type: "function", Function: api.ToolFunction{Name: "python"}}}, nil, nil)
+				args := `{"code":"print(1 + 1)"}`
+				input := fmt.Sprintf(" to=%s<|channel|>%s<|message|>%s", recipient, channel, args)
+				content, thinking, calls, err := h.Add(input, true)
+				if err != nil || content != "" || thinking != "" || len(calls) != 1 {
+					t.Fatalf("got content=%q thinking=%q calls=%v err=%v", content, thinking, calls, err)
+				}
+				if calls[0].Function.Name != "python" || calls[0].Function.Arguments.String() != args {
+					t.Fatalf("got call %v, want python(%s)", calls[0], args)
+				}
+			})
 		}
 	}
 }

@@ -298,10 +298,12 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 		switch event := event.(type) {
 		case HarmonyEventHeaderComplete:
 			logutil.Trace("harmony event header complete", "header", event.Header)
-			// The built-in python tool accepts raw code instead of JSON arguments.
+			// Only undeclared python calls use the built-in raw-code format.
+			_, pythonDeclared := h.convertedTools["python"]
+			builtinPython := event.Header.Recipient == "python" && !pythonDeclared
 			switch event.Header.Channel {
 			case "analysis":
-				if event.Header.Recipient != "" && event.Header.Recipient != "python" {
+				if event.Header.Recipient != "" && !builtinPython {
 					h.state = harmonyMessageState_ToolCalling
 					// event.Header.Recipient is the tool name, something like
 					// "browser.search" for a built-in, or "functions.calc" for a
@@ -311,7 +313,7 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 					h.state = harmonyMessageState_Thinking
 				}
 			case "commentary":
-				if event.Header.Recipient != "" && event.Header.Recipient != "python" {
+				if event.Header.Recipient != "" && !builtinPython {
 					h.state = harmonyMessageState_ToolCalling
 					toolParser.SetToolName(event.Header.Recipient)
 				} else if event.Header.Recipient == "" {
