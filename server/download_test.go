@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -288,5 +289,76 @@ func TestDownloadChunkDetectsStallBeforeFirstByte(t *testing.T) {
 	}
 	if elapsed >= 5*downloadStallTimeout {
 		t.Fatalf("downloadChunk() detected the stall after %v, want less than %v", elapsed, 5*downloadStallTimeout)
+	}
+}
+
+func TestDownloadChunkKeepsProgressWhenStalled(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		name := "HTTP/1.1"
+		if http2 {
+			name = "HTTP/2"
+		}
+		t.Run(name, func(t *testing.T) {
+			const sent, size = 1000, 2000
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(size))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(make([]byte, sent))
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			if http2 {
+				server.EnableHTTP2 = true
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			t.Cleanup(server.Close)
+
+			requestURL, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			download := &blobDownload{
+				Name:   filepath.Join(t.TempDir(), "blob"),
+				Digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+			}
+			part := &blobDownloadPart{Size: size, blobDownload: download}
+
+			originalStallTimeout := downloadStallTimeout
+			downloadStallTimeout = 100 * time.Millisecond
+			t.Cleanup(func() {
+				downloadStallTimeout = originalStallTimeout
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err = download.downloadChunk(ctx, server.Client(), requestURL, io.Discard, part)
+			if !errors.Is(err, errPartStalled) {
+				t.Fatalf("downloadChunk() error = %v, want %v", err, errPartStalled)
+			}
+
+			// The bytes received before the stall must be kept so the
+			// retry resumes after them instead of downloading them again.
+			if got := part.Completed.Load(); got != sent {
+				t.Errorf("part.Completed = %d, want %d", got, sent)
+			}
+			if got := download.Completed.Load(); got != sent {
+				t.Errorf("download.Completed = %d, want %d", got, sent)
+			}
+			if got := part.StartsAt(); got != sent {
+				t.Errorf("part.StartsAt() = %d, want %d", got, sent)
+			}
+
+			saved, err := download.readPart(part.Name())
+			if err != nil {
+				t.Fatalf("readPart() error = %v", err)
+			}
+			if got := saved.Completed.Load(); got != sent {
+				t.Errorf("saved part Completed = %d, want %d", got, sent)
+			}
+		})
 	}
 }
