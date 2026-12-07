@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ollama/ollama/cmd/internal/fileutil"
 	modelpkg "github.com/ollama/ollama/types/model"
 	"gopkg.in/yaml.v3"
 )
@@ -20,6 +21,7 @@ func TestMain(m *testing.M) {
 		runOMPTestHelper()
 		return
 	}
+	fileutil.SyncWrites = false
 	os.Exit(m.Run())
 }
 
