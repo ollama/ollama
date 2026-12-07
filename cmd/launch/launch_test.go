@@ -392,6 +392,8 @@ func withInteractiveSession(t *testing.T, interactive bool) {
 
 func withLauncherHooks(t *testing.T) {
 	t.Helper()
+	// Never reach a developer's running server; CI has none.
+	t.Setenv("OLLAMA_HOST", "127.0.0.1:1")
 	oldSingle := DefaultSingleSelector
 	oldSingleWithUpdates := DefaultSingleSelectorWithUpdates
 	oldMulti := DefaultMultiSelector
