@@ -614,9 +614,7 @@ func TestHermesRunPassthroughArgs(t *testing.T) {
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	bin := filepath.Join(tmpDir, "hermes")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, "#!/bin/sh\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n")
 
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
 		t.Fatalf("did not expect messaging prompt during passthrough launch: %s", prompt)
@@ -651,9 +649,7 @@ func writeHermesDesktopExecutable(t *testing.T, releaseRoot, relative string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, path, "#!/bin/sh\nexit 0\n")
 }
 
 func hermesDesktopTestExecutableRelativePath(goos string) string {
@@ -670,9 +666,7 @@ func hermesDesktopTestExecutableRelativePath(goos string) string {
 func writeHermesDesktopTestBinary(t *testing.T, dir string) {
 	t.Helper()
 	bin := filepath.Join(dir, "hermes")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'Hermes Agent v0.16.0 (2026.6.5)\\n'\n  exit 0\nfi\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'Hermes Agent v0.16.0 (2026.6.5)\\n'\n  exit 0\nfi\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n")
 }
 
 func readHermesDesktopInvocations(t *testing.T, home string) string {
@@ -1028,9 +1022,7 @@ func TestHermesRun_SetUpLaterRepromptsOnLaterLaunches(t *testing.T) {
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	bin := filepath.Join(tmpDir, "hermes")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, "#!/bin/sh\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n")
 
 	promptCount := 0
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
@@ -1090,9 +1082,7 @@ func TestHermesRun_SkipsMessagingPromptWhenConfigured(t *testing.T) {
 	}
 
 	bin := filepath.Join(tmpDir, "hermes")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, "#!/bin/sh\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n")
 
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
 		t.Fatalf("did not expect messaging prompt when Hermes gateway is configured: %s", prompt)
@@ -1127,9 +1117,7 @@ func TestHermesRun_SkipsMessagingPromptWithYesPolicy(t *testing.T) {
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	bin := filepath.Join(tmpDir, "hermes")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, "#!/bin/sh\nprintf '[%s]\\n' \"$*\" >> \"$HOME/hermes-invocations.log\"\n")
 
 	restoreConfirm := withLaunchConfirmPolicy(launchConfirmPolicy{yes: true})
 	defer restoreConfirm()

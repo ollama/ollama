@@ -106,9 +106,7 @@ func TestFindKimiBinaryFallbacks(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			t.Fatalf("failed to create candidate dir: %v", err)
 		}
-		if err := os.WriteFile(target, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatalf("failed to write kimi candidate: %v", err)
-		}
+		linkScript(t, target, "#!/bin/sh\nexit 0\n")
 
 		got, err := findKimiBinary()
 		if err != nil {
@@ -674,9 +672,7 @@ func TestKimiIntegrationInstallSpec(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, binPath, "#!/bin/sh\nexit 0\n")
 	if !spec.Install.CheckInstalled() {
 		t.Fatal("CheckInstalled() = false, want true for a ~/.kimi-code/bin install")
 	}
