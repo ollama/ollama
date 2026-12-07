@@ -142,6 +142,59 @@ func TestResponsesStreamCreatedAtChanges(t *testing.T) {
 	}
 }
 
+func TestResponsesStreamToolCall(t *testing.T) {
+	scenario := New("tool", Stop, ToolCall)
+	const arguments = `{"location":"City 1"}`
+	toolCall := func(args string) m {
+		return m{"id": "fc_1", "type": "function_call", "name": "get_weather", "arguments": args}
+	}
+	tests := []struct {
+		name      string
+		deltas    []string
+		omitIndex string
+		wantError string
+	}{
+		{name: "split arguments", deltas: []string{`{"location":`, `"City 1"}`}},
+		{name: "missing arguments", wantError: "streamed deltas: tool call"},
+		{name: "incorrect arguments", deltas: []string{`{"location":"City 2"}`}, wantError: "streamed deltas: tool call"},
+		{name: "missing added index", deltas: []string{arguments}, omitIndex: "response.output_item.added", wantError: "missing or invalid output_index"},
+		{name: "missing delta index", deltas: []string{arguments}, omitIndex: "response.function_call_arguments.delta", wantError: "missing or invalid output_index"},
+		{name: "missing done index", deltas: []string{arguments}, omitIndex: "response.output_item.done", wantError: "missing or invalid output_index"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			seq := 0
+			var events []any
+			add := func(name string, fields m) {
+				events = append(events, responsesEvent(&seq, name, fields)...)
+			}
+			addItemEvent := func(name string, fields m) {
+				if name != tt.omitIndex {
+					fields["output_index"] = 0
+				}
+				add(name, fields)
+			}
+			add("response.created", m{"response": m{"id": "resp_1", "created_at": 1}})
+			addItemEvent("response.output_item.added", m{"item": toolCall("")})
+			for _, delta := range tt.deltas {
+				addItemEvent("response.function_call_arguments.delta", m{"item_id": "fc_1", "delta": delta})
+			}
+			addItemEvent("response.function_call_arguments.done", m{"item_id": "fc_1", "arguments": arguments})
+			addItemEvent("response.output_item.done", m{"item": toolCall(arguments)})
+			add("response.completed", m{"response": m{"id": "resp_1", "created_at": 1, "output": []any{toolCall(arguments)}}})
+
+			err := Responses.Check(scenario, true, stream(sse(events...)))
+			if tt.wantError == "" {
+				if err != nil {
+					t.Fatalf("valid stream rejected: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Errorf("got %v, want error containing %q", err, tt.wantError)
+			}
+		})
+	}
+}
+
 func chatChunk(delta m, finish any) m {
 	return m{"id": "chatcmpl_1", "object": "chat.completion.chunk", "created": 1, "choices": []any{m{"index": 0, "delta": delta, "finish_reason": finish}}}
 }

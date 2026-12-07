@@ -168,7 +168,11 @@ func checkResponsesStream(problems *problemList, scenario Scenario, body []byte)
 
 		switch {
 		case ev.Name == "response.output_item.added":
-			index, _ := asInt(data["output_index"])
+			index, ok := asInt(data["output_index"])
+			if !ok {
+				problems.add("%s: missing or invalid output_index", where)
+				continue
+			}
 			added := asObject(data["item"])
 			kind, known := responsesKind(asString(added["type"]))
 			if !known {
@@ -188,7 +192,11 @@ func checkResponsesStream(problems *problemList, scenario Scenario, body []byte)
 			items = append(items, item)
 			byIndex[index] = item
 		case ev.Name == "response.output_item.done":
-			index, _ := asInt(data["output_index"])
+			index, ok := asInt(data["output_index"])
+			if !ok {
+				problems.add("%s: missing or invalid output_index", where)
+				continue
+			}
 			done := asObject(data["item"])
 			item := byIndex[index]
 			switch {
@@ -203,7 +211,11 @@ func checkResponsesStream(problems *problemList, scenario Scenario, body []byte)
 				item.doneItem = done
 			}
 		case responsesItemEvents[ev.Name]:
-			index, _ := asInt(data["output_index"])
+			index, ok := asInt(data["output_index"])
+			if !ok {
+				problems.add("%s: missing or invalid output_index", where)
+				continue
+			}
 			item := byIndex[index]
 			if item == nil || !item.open {
 				problems.add("%s: output_index %d is not an open item", where, index)
@@ -254,7 +266,7 @@ func checkResponsesStream(problems *problemList, scenario Scenario, body []byte)
 			fromDeltas.Thinking += item.deltaText.String()
 		case ToolCall:
 			if item.doneItem != nil {
-				fromDeltas.ToolCalls = append(fromDeltas.ToolCalls, newCall(problems, asString(item.doneItem["name"]), asString(item.doneItem["arguments"])))
+				fromDeltas.ToolCalls = append(fromDeltas.ToolCalls, newCall(problems, asString(item.doneItem["name"]), item.deltaText.String()))
 			}
 		}
 		if item.doneItem != nil {
