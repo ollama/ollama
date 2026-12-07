@@ -108,9 +108,6 @@ func knownScenarioFailures(format apicompattest.Format, scenario apicompattest.S
 		if scenario.Has(apicompattest.ToolCall) && scenario.Has(apicompattest.Text) && (!stream || textInToolChunk || textAfterTool) {
 			issues = append(issues, "https://github.com/ollama/ollama/issues/20181")
 		}
-		if stream && scenario.Follows(apicompattest.Text, apicompattest.Thinking) {
-			issues = append(issues, "https://github.com/ollama/ollama/issues/19958")
-		}
 	}
 	return issues
 }
