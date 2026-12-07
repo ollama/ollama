@@ -295,6 +295,9 @@ func TestOpenCodeReadConfigBoundsDescendantWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	oldTimeout, oldDelay := openCodeCommandTimeout, openCodeWaitDelay
+	openCodeCommandTimeout, openCodeWaitDelay = 200*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { openCodeCommandTimeout, openCodeWaitDelay = oldTimeout, oldDelay })
 	started := time.Now()
 	_, err := readOpenCodeConfig()
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -531,6 +534,11 @@ printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION", tt.version)
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_EXIT", tt.versionExit)
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_DELAY", tt.versionDelay)
+			if tt.versionExit == "timeout" {
+				old := openCodeCommandTimeout
+				openCodeCommandTimeout = 100 * time.Millisecond
+				t.Cleanup(func() { openCodeCommandTimeout = old })
+			}
 			if err := o.Run("selected", models, nil); err != nil {
 				t.Fatal(err)
 			}

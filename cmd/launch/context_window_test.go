@@ -91,6 +91,9 @@ func TestLoadedContextLengthBoundsMetadataWait(t *testing.T) {
 	}))
 	defer srv.Close()
 	t.Setenv("OLLAMA_HOST", srv.URL)
+	old := loadedContextLookupTimeout
+	loadedContextLookupTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { loadedContextLookupTimeout = old })
 	started := time.Now()
 	length, err := loadedContextLength("local")
 	if length != 0 || err != nil {

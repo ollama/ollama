@@ -53,7 +53,10 @@ const (
 	museRowDescription = "Served by Ollama"
 )
 
-var museGOOS = runtime.GOOS
+var (
+	museGOOS                   = runtime.GOOS
+	loadedContextLookupTimeout = 5 * time.Second
+)
 
 // museInstallCommand runs Meta's official installer, which places the muse
 // launcher in ~/.local/bin and downloads the matching binary next to it.
@@ -381,7 +384,7 @@ func loadedContextLength(model string) (int, error) {
 	}
 	// Context metadata is optional; a stalled lookup must not hold up launch
 	// for the remainder of a large model's load timeout.
-	lookupCtx, cancelLookup := context.WithTimeout(ctx, 5*time.Second)
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, loadedContextLookupTimeout)
 	defer cancelLookup()
 	return LoadedContextWindow(lookupCtx, client, model), nil
 }

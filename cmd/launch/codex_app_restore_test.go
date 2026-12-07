@@ -609,23 +609,43 @@ exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelp
 			t.Errorf("check command completion: %v", err)
 		}
 	})
-	if mode == "timeout" {
-		// Leave room for earlier probes and the shell to start on a busy runner.
-		return script, nil, 2 * time.Second
-	}
-	cancel := make(chan struct{})
+	cue := make(chan struct{})
 	go func() {
-		defer close(cancel)
+		defer close(cue)
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 			if _, err := os.Stat(started); err == nil {
 				return
 			}
 			time.Sleep(time.Millisecond)
 		}
-		t.Error("command did not start before the cancellation watchdog expired")
+		t.Error("blocked command did not start within 10s")
 	}()
-	t.Cleanup(func() { <-cancel })
-	return script, cancel, -1
+	t.Cleanup(func() { <-cue })
+	if mode == "timeout" {
+		// Expire the deadline once the command starts instead of waiting it out.
+		old := codexAppExitParent
+		codexAppExitParent = func() context.Context { return codexAppCueDeadline{context.Background(), cue} }
+		t.Cleanup(func() { codexAppExitParent = old })
+		return script, nil, time.Hour
+	}
+	return script, cue, -1
+}
+
+// codexAppCueDeadline reports DeadlineExceeded once cue closes.
+type codexAppCueDeadline struct {
+	context.Context
+	cue <-chan struct{}
+}
+
+func (c codexAppCueDeadline) Done() <-chan struct{} { return c.cue }
+
+func (c codexAppCueDeadline) Err() error {
+	select {
+	case <-c.cue:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
 }
 
 func TestCodexAppBlockedCommandHelper(t *testing.T) {
