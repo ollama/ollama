@@ -41,7 +41,7 @@ ollama launch copilot
 ### Run directly with a model
 
 ```shell
-ollama launch copilot --model kimi-k2.5:cloud
+ollama launch copilot --model kimi-k2.6:cloud
 ```
 
 ## Non-interactive (headless) mode
@@ -49,7 +49,7 @@ ollama launch copilot --model kimi-k2.5:cloud
 Run Copilot CLI without interaction for use in Docker, CI/CD, or scripts:
 
 ```shell
-ollama launch copilot --model kimi-k2.5:cloud --yes -- -p "how does this repository work?"
+ollama launch copilot --model kimi-k2.6:cloud --yes -- -p "how does this repository work?"
 ```
 
 The `--yes` flag auto-pulls the model, skips selectors, and requires `--model` to be specified. Arguments after `--` are passed directly to Copilot CLI.
