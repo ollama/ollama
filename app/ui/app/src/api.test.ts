@@ -23,20 +23,9 @@ describe("sendMessage", () => {
     error: "Please sign in",
     code: "cloud_unauthorized",
   };
-  const serverInterruption = {
-    eventName: "error",
-    code: "response_interrupted",
-    error: "The request was interrupted.",
-  };
   const interruption = {
-    ...serverInterruption,
-    error:
-      "The response was interrupted. Click “edit” on your last message, then send it again.",
-  };
-
-  const updateInterruption = {
-    ...serverInterruption,
-    error: "The model update was interrupted.",
+    eventName: "error",
+    error: "The request was interrupted.",
   };
 
   afterEach(() => {
@@ -44,25 +33,15 @@ describe("sendMessage", () => {
     vi.restoreAllMocks();
   });
 
-  async function collectEvents(
-    body: BodyInit,
-    {
-      controller,
-      forceUpdate,
-    }: { controller?: AbortController; forceUpdate?: boolean } = {},
-  ) {
+  async function collectEvents(body: BodyInit, controller?: AbortController) {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
     const events = [];
     for await (const event of sendMessage(
       "chat-id",
-      forceUpdate ? "" : "hello",
+      "hello",
       new Model({ model: "test" }),
       undefined,
       controller?.signal,
-      undefined,
-      undefined,
-      undefined,
-      forceUpdate,
     )) {
       events.push(event);
       controller?.abort();
@@ -94,26 +73,9 @@ describe("sendMessage", () => {
       sent: [backendError, { error: "failed to fetch model" }],
       expected: [backendError],
     },
-    {
-      name: "a backend interruption during a chat reply",
-      sent: [partial, serverInterruption],
-      expected: [partial, interruption],
-    },
-    {
-      name: "a model update that closes without a terminal event",
-      forceUpdate: true,
-      sent: [downloadDone],
-      expected: [downloadDone, updateInterruption],
-    },
-    {
-      name: "a backend interruption during a model update",
-      forceUpdate: true,
-      sent: [serverInterruption],
-      expected: [updateInterruption],
-    },
-  ])("handles $name", async ({ sent, expected, forceUpdate }) => {
+  ])("handles $name", async ({ sent, expected }) => {
     const body = sent.map((event) => JSON.stringify(event)).join("\n");
-    expect(await collectEvents(body, { forceUpdate })).toMatchObject(expected);
+    expect(await collectEvents(body)).toMatchObject(expected);
   });
 
   it("reports an interruption when the connection resets", async () => {
@@ -136,9 +98,7 @@ describe("sendMessage", () => {
 
   it("ends quietly when a cancelled stream closes", async () => {
     const body = JSON.stringify(partial) + "\n";
-    const events = await collectEvents(body, {
-      controller: new AbortController(),
-    });
+    const events = await collectEvents(body, new AbortController());
     expect(events).toMatchObject([partial]);
   });
 });

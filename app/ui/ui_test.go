@@ -569,7 +569,6 @@ func TestGetErrorInterruptedStream(t *testing.T) {
 	want := responses.ErrorEvent{
 		EventName: "error",
 		Error:     "The request was interrupted.",
-		Code:      "response_interrupted",
 	}
 	if got := (&Server{}).getError(err); got != want {
 		t.Errorf("getError() = %+v, want %+v", got, want)

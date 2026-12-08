@@ -651,7 +651,6 @@ func (s *Server) getError(err error) responses.ErrorEvent {
 		return responses.ErrorEvent{
 			EventName: "error",
 			Error:     "The request was interrupted.",
-			Code:      "response_interrupted",
 		}
 	case errors.Is(err, ErrNetworkOffline) || strings.Contains(errStr, "operation timed out"):
 		return responses.ErrorEvent{

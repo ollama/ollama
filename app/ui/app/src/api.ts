@@ -384,13 +384,6 @@ export async function* sendMessage(
     signal,
   });
 
-  const interruption = {
-    eventName: "error",
-    code: "response_interrupted",
-    error: forceUpdate
-      ? "The model update was interrupted."
-      : "The response was interrupted. Click “edit” on your last message, then send it again.",
-  };
   const events = parseJsonlFromResponse<
     ChatEventUnion | { eventName?: undefined; error?: unknown }
   >(response);
@@ -412,11 +405,7 @@ export async function* sendMessage(
           yield new DownloadEvent(event);
           break;
         case "error":
-          yield new ErrorEvent(
-            event.code === interruption.code
-              ? { ...event, error: interruption.error }
-              : event,
-          );
+          yield new ErrorEvent(event);
           break;
         default:
           yield new ChatEvent(event);
@@ -429,7 +418,10 @@ export async function* sendMessage(
   }
 
   if (!terminalEventReceived && !signal?.aborted) {
-    yield new ErrorEvent(interruption);
+    yield new ErrorEvent({
+      eventName: "error",
+      error: "The request was interrupted.",
+    });
   }
 }
 
