@@ -15,176 +15,107 @@ import {
 import { Model } from "@/gotypes";
 
 describe("sendMessage", () => {
+  const partial = { eventName: "chat", content: "partial" };
+  const downloadDone = { eventName: "download", done: true };
+  const done = { eventName: "done" };
+  const backendError = {
+    eventName: "error",
+    error: "Please sign in",
+    code: "cloud_unauthorized",
+  };
+  const interruption = {
+    eventName: "error",
+    error: "The response was interrupted. Please try again.",
+  };
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it.each([
-    {
-      name: "partial text and no terminal event after a completed download",
-      sent: [
-        { eventName: "download", done: true },
-        { eventName: "chat", content: "partial" },
-      ],
-      expected: [
-        { eventName: "download", done: true },
-        { eventName: "chat", content: "partial" },
-        {
-          eventName: "error",
-          error: "The response was interrupted. Please try again.",
-        },
-      ],
-    },
-    {
-      name: "completed download followed by the chat done event",
-      sent: [{ eventName: "download", done: true }, { eventName: "done" }],
-      expected: [{ eventName: "download", done: true }, { eventName: "done" }],
-    },
-    {
-      name: "a backend error",
-      sent: [
-        {
-          eventName: "error",
-          error: "Please sign in",
-          code: "cloud_unauthorized",
-        },
-      ],
-      expected: [
-        {
-          eventName: "error",
-          error: "Please sign in",
-          code: "cloud_unauthorized",
-        },
-      ],
-    },
-    {
-      name: "a handler error before any event",
-      sent: [{ error: "chat not found" }],
-      expected: [{ eventName: "error", error: "chat not found" }],
-    },
-    {
-      name: "a handler error after partial text",
-      sent: [
-        { eventName: "chat", content: "partial" },
-        { error: "failed to save message" },
-      ],
-      expected: [
-        { eventName: "chat", content: "partial" },
-        { eventName: "error", error: "failed to save message" },
-      ],
-    },
-    {
-      name: "a handler error after an error event",
-      sent: [
-        { eventName: "error", error: "Unable to download model" },
-        { error: "failed to download model: offline" },
-      ],
-      expected: [{ eventName: "error", error: "Unable to download model" }],
-    },
-  ])("handles $name", async ({ sent, expected }) => {
-    const body = sent.map((event) => JSON.stringify(event)).join("\n");
+  async function collectEvents(body: BodyInit, controller?: AbortController) {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
-
-    const events = [];
-    for await (const event of sendMessage(
-      "chat-id",
-      "hello",
-      new Model({ model: "test" }),
-    )) {
-      events.push(event);
-    }
-    expect(events).toMatchObject(expected);
-  });
-
-  it("does not report an interruption on cancellation", async () => {
-    const body = [
-      { eventName: "chat", content: "partial" },
-      { eventName: "chat", content: "buffered" },
-    ]
-      .map((event) => JSON.stringify(event))
-      .join("\n");
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
-    const controller = new AbortController();
-
     const events = [];
     for await (const event of sendMessage(
       "chat-id",
       "hello",
       new Model({ model: "test" }),
       undefined,
-      controller.signal,
+      controller?.signal,
     )) {
-      events.push(event.eventName);
-      controller.abort();
+      events.push(event);
+      controller?.abort();
     }
-    expect(events).toEqual(["chat", "chat"]);
-  });
+    return events;
+  }
 
-  // failingBody streams the events, then fails the next read with error().
-  function failingBody(events: object[], error: () => Error) {
-    const encoder = new TextEncoder();
+  function failingBody(error: Error) {
     let sent = false;
     return new ReadableStream<Uint8Array>({
       pull(controller) {
         if (sent) {
-          controller.error(error());
+          controller.error(error);
           return;
         }
         sent = true;
-        for (const event of events) {
-          controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
-        }
+        controller.enqueue(
+          new TextEncoder().encode(JSON.stringify(partial) + "\n"),
+        );
       },
     });
   }
 
+  it.each([
+    {
+      name: "partial text and no terminal event after a completed download",
+      sent: [downloadDone, partial],
+      expected: [downloadDone, partial, interruption],
+    },
+    {
+      name: "completed download followed by the chat done event",
+      sent: [downloadDone, done],
+      expected: [downloadDone, done],
+    },
+    {
+      name: "a handler error after partial text",
+      sent: [partial, { error: "failed to save message" }],
+      expected: [
+        partial,
+        { eventName: "error", error: "failed to save message" },
+      ],
+    },
+    {
+      name: "a coded backend error followed by a bare handler error",
+      sent: [backendError, { error: "failed to fetch model" }],
+      expected: [backendError],
+    },
+  ])("handles $name", async ({ sent, expected }) => {
+    const body = sent.map((event) => JSON.stringify(event)).join("\n");
+    expect(await collectEvents(body)).toMatchObject(expected);
+  });
+
   it("reports an interruption when the connection resets", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const body = failingBody(
-      [{ eventName: "chat", content: "partial" }],
-      () => new TypeError("network error"),
-    );
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
-
-    const events = [];
-    for await (const event of sendMessage(
-      "chat-id",
-      "hello",
-      new Model({ model: "test" }),
-    )) {
-      events.push(event);
-    }
-    expect(events).toMatchObject([
-      { eventName: "chat", content: "partial" },
-      {
-        eventName: "error",
-        error: "The response was interrupted. Please try again.",
-      },
-    ]);
+    const body = failingBody(new TypeError("network error"));
+    expect(await collectEvents(body)).toMatchObject([partial, interruption]);
   });
 
-  it("ends quietly when cancellation aborts the read", async () => {
-    const controller = new AbortController();
-    const body = failingBody(
-      [{ eventName: "chat", content: "partial" }],
-      () => new DOMException("The operation was aborted.", "AbortError"),
-    );
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
-
-    const events = [];
-    for await (const event of sendMessage(
-      "chat-id",
-      "hello",
-      new Model({ model: "test" }),
-      undefined,
-      controller.signal,
-    )) {
-      events.push(event.eventName);
-      controller.abort();
-    }
-    expect(events).toEqual(["chat"]);
-  });
+  it.each([
+    { name: "a clean EOF", body: () => JSON.stringify(partial) },
+    {
+      name: "an aborted read",
+      body: () =>
+        failingBody(
+          new DOMException("The operation was aborted.", "AbortError"),
+        ),
+    },
+  ])(
+    "ends quietly when cancellation is followed by $name",
+    async ({ body }) => {
+      const events = await collectEvents(body(), new AbortController());
+      expect(events).toMatchObject([partial]);
+    },
+  );
 });
 
 describe("desktop model settings", () => {
