@@ -127,3 +127,13 @@ func TestRegistryChallengeURLInvalid(t *testing.T) {
 		t.Error("expected error for invalid URL")
 	}
 }
+
+func FuzzParseRegistryChallenge(f *testing.F) {
+	f.Add(`Bearer realm="https://auth.example.com/token",service="registry",scope="repo:foo:pull"`)
+	f.Add("Bearer realm=")
+	f.Add(`Bearer realm="`)
+	f.Add("Bearer realm=a,scope=")
+	f.Fuzz(func(t *testing.T, header string) {
+		parseRegistryChallenge(header)
+	})
+}
