@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -47,13 +46,7 @@ func TestCompatScenarios(t *testing.T) {
 						ContentType: recorder.Header().Get("Content-Type"),
 						Body:        recorder.Body.Bytes(),
 					})
-					issues := strings.Join(knownScenarioFailures(format, scenario, stream), ", ")
-					switch {
-					case issues != "" && err == nil:
-						t.Errorf("passes now; remove it from knownScenarioFailures for %s", issues)
-					case issues != "":
-						t.Skipf("known failure: %s", issues)
-					case err != nil:
+					if err != nil {
 						t.Errorf("%v\n\nresponse body:\n%s", err, recorder.Body.String())
 					}
 				})
@@ -89,35 +82,4 @@ func scenarioBackend(t *testing.T, scenario apicompattest.Scenario, stream bool)
 			}
 		}
 	}
-}
-
-// knownScenarioFailures returns the issues for bugs that make this case fail.
-// A listed case that passes fails the test, so a fix must remove its entry.
-func knownScenarioFailures(format apicompattest.Format, scenario apicompattest.Scenario, stream bool) []string {
-	if !stream && scenario.Ending == apicompattest.Error {
-		return nil
-	}
-	var issues []string
-	switch format.Name {
-	case apicompattest.Responses.Name:
-		textInToolChunk := scenario.Chunking == apicompattest.Merged && scenario.Follows(apicompattest.Text, apicompattest.ToolCall)
-		textAfterTool := hasAfter(scenario, apicompattest.ToolCall, apicompattest.Text)
-		if scenario.Has(apicompattest.ToolCall) && scenario.Has(apicompattest.Text) && (!stream || textInToolChunk || textAfterTool) {
-			issues = append(issues, "https://github.com/ollama/ollama/issues/20181")
-		}
-	}
-	return issues
-}
-
-func hasAfter(scenario apicompattest.Scenario, first, later apicompattest.Kind) bool {
-	seenFirst := false
-	for _, segment := range scenario.Segments {
-		if seenFirst && segment.Kind == later {
-			return true
-		}
-		if segment.Kind == first {
-			seenFirst = true
-		}
-	}
-	return false
 }
