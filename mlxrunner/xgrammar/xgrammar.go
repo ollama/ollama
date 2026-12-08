@@ -65,6 +65,48 @@ func openLibrary(dir string) (string, error) {
 	return path, nil
 }
 
+// ErrToolGrammarUnavailable means the local runtime cannot create a tool grammar.
+var ErrToolGrammarUnavailable = errors.New("xgrammar tool grammar conversion is unavailable")
+
+// ToolCallGBNF lowers an Ollama tool structural tag to a plain grammar. The
+// XGrammar-specific representation is used only at the local native boundary.
+// An empty result means the runtime could not convert the tag.
+func ToolCallGBNF(dir, tag string, limit int) (string, error) {
+	if hasNULRegex(tag) {
+		return "", errors.New("tool schema regex contains a NUL escape")
+	}
+	source, err := toolGrammarRules(dir, tag, limit)
+	if err != nil || source == "" {
+		return "", err
+	}
+	return toGBNF(source, limit)
+}
+
+func toolGrammarRules(dir, tag string, capacity int) (string, error) {
+	if tag == "" || capacity <= 0 {
+		return "", nil
+	}
+	if _, err := loadLibrary(dir); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrToolGrammarUnavailable, err)
+	}
+	if C.ollama_xgrammar_dynamic_has_tool_grammar() == 0 {
+		return "", ErrToolGrammarUnavailable
+	}
+	buf := make([]byte, capacity)
+	var n C.size_t
+	var cError *C.char
+	if C.ollama_xgrammar_dynamic_tool_grammar(
+		(*C.char)(unsafe.Pointer(unsafe.StringData(tag))), C.size_t(len(tag)),
+		(*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)), &n, &cError,
+	) != 0 {
+		return "", nativeError("convert tool grammar", cError)
+	}
+	if n > C.size_t(len(buf)) {
+		return "", errors.New("invalid converted grammar size")
+	}
+	return string(buf[:n]), nil
+}
+
 // Compiler compiles grammars for one vocabulary.
 type Compiler struct {
 	ctx       *C.ollama_xgrammar_compiler

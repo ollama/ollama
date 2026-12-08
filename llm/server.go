@@ -207,7 +207,6 @@ func MessageFromAPI(msg api.Message) Message {
 type ToolCallGrammar struct {
 	Frames *model.ToolCallFrames
 	Layout string
-	Level  string // Empty selects best-effort parameter constraints.
 }
 
 type CompletionRequest struct {

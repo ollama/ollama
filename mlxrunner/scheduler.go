@@ -653,6 +653,12 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 		req.restore.close(false)
 		req.restore = nil
 	}
+	if req.grammar != nil && req.grammar.selected != nil {
+		// Drain may consume a pending token for cache bookkeeping, after
+		// the request has finished emitting tool calls.
+		req.grammar.selected.close()
+		req.grammar.selected = nil
+	}
 	if req.decoder != nil {
 		results, _, drainErr := req.decoder.drain()
 		if req.grounding != nil && err == nil {
@@ -799,15 +805,7 @@ func (s *batchScheduler) step() bool {
 				req.promptEval = time.Since(req.prefill.started)
 			}
 			// Compilation runs concurrently; do not block the MLX worker waiting on it.
-			compiled := true
-			if c := req.request.Grammar; c != nil {
-				select {
-				case <-c.done:
-				default:
-					compiled = false
-				}
-			}
-			if !compiled {
+			if !req.request.Grammar.ready() {
 				break
 			}
 			progressed = true
@@ -847,6 +845,10 @@ func (s *batchScheduler) step() bool {
 		}
 		active++
 		if slot.request.prefill == nil && slot.request.restore == nil && len(slot.request.responses) == 0 {
+			if !slot.request.toolGrammarReady(s.r.grammarEngine) {
+				s.drafting.interrupt()
+				continue
+			}
 			ready = append(ready, slot)
 			if _, ok := slot.request.decoder.(*groundingDecoder); ok {
 				hasGrounding = true
@@ -871,6 +873,26 @@ func (s *batchScheduler) step() bool {
 		}
 	}
 	return true
+}
+
+func (req *batchRequest) toolGrammarReady(engine *grammarEngine) bool {
+	if req.grammar == nil || req.grammar.selected == nil || !req.grammar.constraining() {
+		return true
+	}
+	switch d := req.decoder.(type) {
+	case *pipelinedDecoder:
+		return d.toolGrammarReady()
+	case *speculativeDecoder:
+		ready := req.grammar.selected.ready(engine, nil)
+		if d.inner != nil {
+			ready = d.inner.toolGrammarReady()
+		}
+		if !ready {
+			d.s.lastRoundStart = time.Time{}
+		}
+		return ready
+	}
+	return req.grammar.selected.ready(engine, nil)
 }
 
 func (s *batchScheduler) emit(slot *batchSlot, results []sample.Result, err error) {
@@ -1107,7 +1129,11 @@ func (s *batchScheduler) decodePlain(ready []*batchSlot) error {
 		var d *pipelinedDecoder
 		switch decoder := slot.request.decoder.(type) {
 		case *speculativeDecoder:
+			first := decoder.inner == nil
 			d = decoder.pipeline()
+			if first && !d.toolGrammarReady() {
+				continue
+			}
 		case *pipelinedDecoder:
 			d = decoder
 		}

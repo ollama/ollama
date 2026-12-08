@@ -3398,19 +3398,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			"route", c.FullPath(), "user_agent", c.Request.UserAgent(),
 			"version", version.Version, "model", req.Model, "digest", m.ManifestDigest,
 			"layout", resolveRendererName(m), "parser", parserName,
-			"tool_strict_setting", envconfig.ToolStrictLevel(), "tools", processedTools,
+			"tools", processedTools,
 			"think", think, "last_role", lastRole, "assistant_prefill", assistantPrefill,
 			"seed", opts.Seed, "num_predict", opts.NumPredict)
 	}
 
-	toolGrammar, grammarErr := prepareChatToolGrammar(m, builtinParser, processedTools, req)
-	if grammarErr != nil {
-		if traceTools {
-			parserLog.Log(requestCtx, logutil.LevelTrace, "tool call grammar setup error", "error", grammarErr.ErrorMessage)
-		}
-		c.JSON(grammarErr.StatusCode, gin.H{"error": grammarErr.ErrorMessage})
-		return
-	}
+	toolGrammar := prepareChatToolGrammar(m, builtinParser, processedTools, req)
 
 	var thinkTagParser *thinkingparser.Parser
 	openingTag, closingTag := thinkingparser.InferTags(m.Template.Template)

@@ -47,6 +47,7 @@ static void* open_library(const char* path) {
 
 static const char* (*version_fn)(void);
 static const char* (*last_error_fn)(void);
+static int (*tool_grammar_fn)(const char*, size_t, char*, size_t, size_t*);
 static int (*compiler_new_fn)(const char*, size_t, const uint64_t*, size_t, int32_t, const int32_t*, size_t, int32_t, int64_t, ollama_xgrammar_compiler**);
 static void (*compiler_free_fn)(ollama_xgrammar_compiler*);
 static int (*matcher_new_fn)(ollama_xgrammar_compiler*, const char*, size_t, ollama_xgrammar_matcher**);
@@ -60,6 +61,7 @@ static const char* load_error;
 static void clear_symbols(void) {
     version_fn = NULL;
     last_error_fn = NULL;
+    tool_grammar_fn = NULL;
     compiler_new_fn = NULL;
     compiler_free_fn = NULL;
     matcher_new_fn = NULL;
@@ -96,6 +98,7 @@ int ollama_xgrammar_dynamic_load(ollama_xgrammar_dynamic_handle* handle, const c
     LOAD(handle, matcher_accept_fn, "ollama_xgrammar_matcher_accept");
     LOAD(handle, matcher_rollback_fn, "ollama_xgrammar_matcher_rollback");
     LOAD(handle, matcher_is_terminated_fn, "ollama_xgrammar_matcher_is_terminated");
+    *(void**)(&tool_grammar_fn) = SYMBOL(handle->ctx, "ollama_xgrammar_tool_grammar");
     load_error = NULL;
     return 0;
 
@@ -134,6 +137,18 @@ static int capture_error(int result, char** error) {
         memcpy(*error, message, size);
     }
     return result;
+}
+
+int ollama_xgrammar_dynamic_tool_grammar(const char* s, size_t n, char* g, size_t cap, size_t* size, char** error) {
+    if (tool_grammar_fn == NULL) {
+        *size = 0;
+        return capture_error(0, error);
+    }
+    return capture_error(tool_grammar_fn(s, n, g, cap, size), error);
+}
+
+int ollama_xgrammar_dynamic_has_tool_grammar(void) {
+    return tool_grammar_fn != NULL;
 }
 
 int ollama_xgrammar_dynamic_compiler_new(const char* d, size_t ds, const uint64_t* o, size_t n, int32_t v, const int32_t* s, size_t ns, int32_t mt, int64_t cb, ollama_xgrammar_compiler** m, char** error) {

@@ -1,4 +1,4 @@
-"""Synthetic MCP catalog audit for the agent client compatibility runner."""
+"""Synthetic MCP fixtures for the agent client compatibility runner."""
 
 from contextlib import contextmanager
 import http.client
@@ -15,6 +15,10 @@ from urllib.parse import urlsplit
 
 GENERATION_ROUTES = {"/v1/responses", "/v1/responses/compact"}
 READ_ROUTES = {"/", "/api/version", "/api/tags", "/api/ps", "/v1/models"}
+CATALOG_SCENARIOS = {
+    "catalog-audit": "complete a six-call MCP audit with nested arguments (Codex)",
+    "catalog-notes": "find two notes and save their exact contents and receipts (Codex)",
+}
 MAX_REQUESTS = 12
 MAX_TOKENS = 384
 
@@ -43,8 +47,7 @@ def enum(*values: str) -> dict:
     return {"type": "string", "enum": values}
 
 
-def serve_fixture(path: Path) -> None:
-    data = json.loads(path.read_text())
+def audit_fixture(data: dict):
     item, rev, count = data["item"], data["revision"], data["count"]
     audit, validation, change = data["audit"], data["validation"], data["change_receipt"]
     final = data["final_receipt"]
@@ -88,8 +91,58 @@ def serve_fixture(path: Path) -> None:
             "description": f"List {noun} for a closed audit. Requires its final receipt.",
             "inputSchema": object_schema({"final_receipt": string, "limit": integer}),
         })
+    calls = [[(name, args, result)] for name, _, _, args, result in steps]
+    prompt = (
+        f"Run the catalog audit for {item}. Open its audit, then read the baseline. "
+        "Read the publish policy next. Validate a publish plan using the current revision from the baseline "
+        "and the state, count, and hidden-file rules from the policy. Apply the validation receipt. "
+        "Close the audit using the change receipt and the tags fixture then verified. "
+        "Use the IDs returned by the tools. Your final answer must contain only the final receipt."
+    )
+    return tools, calls, prompt
 
-    step = 0
+
+def notes_fixture(data: dict):
+    string = {"type": "string"}
+    notes = {
+        "guide": {"receipt": data["audit"], "text": 'Say "café".\nKeep the literal \\n.',
+                  "path": "sample docs/guide.txt"},
+        "examples": {"receipt": data["validation"], "text": "Keep <note> and the glob **/*.txt."},
+    }
+    find_schema = object_schema({"collection": enum(*notes)})
+    note_schema = object_schema({"receipt": string, "text": string})
+    note_schema["properties"]["path"] = string
+    save_schema = object_schema({
+        "notes": {"type": "array", "items": note_schema},
+        "exclude": {"type": "array", "items": string},
+    })
+    tools = [
+        {"name": "find_note", "description": "Find a note in a collection.", "inputSchema": find_schema},
+        {"name": "save_digest", "description": "Save exact note contents with their receipts.", "inputSchema": save_schema},
+    ]
+    calls = [
+        [("find_note", {"collection": collection}, note) for collection, note in notes.items()],
+        [("save_digest", {"notes": list(notes.values()), "exclude": []}, {"final_receipt": data["final_receipt"]})],
+    ]
+    prompt = (
+        "Call find_note for each collection: guide and examples. "
+        "Call save_digest with the two returned note objects exactly as provided, guide first and examples second, "
+        "and an empty exclude list. Your final answer must contain only the final receipt."
+    )
+    return tools, calls, prompt
+
+
+def build_fixture(scenario: str, data: dict):
+    if scenario == "catalog-notes":
+        return notes_fixture(data)
+    return audit_fixture(data)
+
+
+def serve_fixture(path: Path, scenario: str) -> None:
+    data = json.loads(path.read_text())
+    tools, calls, _ = build_fixture(scenario, data)
+    # Independent calls within a phase can arrive in either order.
+    phase, step = 0, 0
     for line in sys.stdin:
         request = json.loads(line)
         if "id" not in request:
@@ -99,7 +152,7 @@ def serve_fixture(path: Path) -> None:
         if method == "initialize":
             response["result"] = {
                 "protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}},
-                "serverInfo": {"name": "catalog-audit-fixture", "version": "1"},
+                "serverInfo": {"name": f"{scenario}-fixture", "version": "1"},
             }
         elif method == "ping":
             response["result"] = {}
@@ -108,14 +161,19 @@ def serve_fixture(path: Path) -> None:
         elif method == "tools/call":
             name = request["params"]["name"]
             args = request["params"].get("arguments", {})
-            accepted = (step < len(steps) and name == steps[step][0]
-                        and json.dumps(args, sort_keys=True) == json.dumps(steps[step][3], sort_keys=True))
+            pending = calls[phase] if phase < len(calls) else []
+            actual = json.dumps(args, sort_keys=True)
+            match = next((i for i, (tool, expected, _) in enumerate(pending)
+                          if name == tool and actual == json.dumps(expected, sort_keys=True)), None)
+            accepted = match is not None
             with (path.parent / "tool-events.jsonl").open("a", encoding="utf-8") as events:
                 events.write(json.dumps({"tool": name, "stage": step, "accepted": accepted}) + "\n")
             if accepted:
-                value = steps[step][4]
+                _, _, value = pending.pop(match)
                 step += 1
-                if step == len(steps):
+                if not pending:
+                    phase += 1
+                if phase == len(calls):
                     (path.parent / "receipt.json").write_text(json.dumps(value))
             else:
                 value = {"error": "The call is invalid for the current step or uses incorrect arguments."}
@@ -128,7 +186,7 @@ def serve_fixture(path: Path) -> None:
 def catalog_upstream(host: str) -> tuple[str, int]:
     url = urlsplit(host)
     if url.scheme != "http" or url.hostname not in ("127.0.0.1", "::1", "localhost") or url.username is not None:
-        raise ValueError("catalog-audit must use a loopback Ollama server")
+        raise ValueError("catalog scenarios must use a loopback Ollama server")
     return url.hostname, url.port or 80
 
 
@@ -167,7 +225,7 @@ def bounded_endpoint(host: str):
                 with lock:
                     if state["requests"] >= MAX_REQUESTS:
                         state["hit_limit"] = True
-                        self.send_error(400, "catalog audit reached its request limit")
+                        self.send_error(400, "catalog fixture reached its request limit")
                         return
                     state["requests"] += 1
                 limit = body.get("max_output_tokens")
@@ -216,21 +274,15 @@ def bounded_endpoint(host: str):
             thread.join()
 
 
-def run_catalog_case(ollama, model, host, case_root, seed, timeout, run_bounded):
+def run_catalog_case(scenario, ollama, model, host, case_root, seed, timeout, run_bounded):
     case_root.mkdir(parents=True)
     home = case_root / "home"
     home.mkdir()
     setup = fixture_settings(seed)
     fixture = case_root / "fixture.json"
     fixture.write_text(json.dumps(setup))
-    fixture_args = [str(Path(__file__).resolve()), str(fixture)]
-    prompt = (
-        f'Run the catalog audit for {setup["item"]}. Open its audit, then read the baseline. '
-        "Read the publish policy next. Validate a publish plan using the current revision from the baseline "
-        "and the state, count, and hidden-file rules from the policy. Apply the validation receipt. "
-        "Close the audit using the change receipt and the tags fixture then verified. "
-        "Use the IDs returned by the tools. Your final answer must contain only the final receipt."
-    )
+    fixture_args = [str(Path(__file__).resolve()), str(fixture), scenario]
+    _, calls, prompt = build_fixture(scenario, setup)
     env = {
         "PATH": os.environ["PATH"], "HOME": str(home), "CODEX_HOME": str(home / ".codex"),
         "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
@@ -264,21 +316,23 @@ def run_catalog_case(ollama, model, host, case_root, seed, timeout, run_bounded)
     if code:
         failures.append(f"client exited {code}")
 
+    events = case_root / "tool-events.jsonl"
+    attempts = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
+    accepted = sum(event["accepted"] for event in attempts)
     expected = setup["final_receipt"]
     receipt = case_root / "receipt.json"
     if not receipt.exists() or json.loads(receipt.read_text()) != {"final_receipt": expected}:
-        events = case_root / "tool-events.jsonl"
-        calls = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
-        failures.append(f"audit incomplete: {sum(c['accepted'] for c in calls)}/6 accepted calls in {len(calls)} attempts")
+        failures.append(f"{scenario} incomplete: {accepted}/{sum(map(len, calls))} accepted calls in {len(attempts)} attempts")
     if not failures:
         final = final_path.read_text() if final_path.exists() else ""
         if final.strip() != expected:
-            failures.append("final answer did not match the audit receipt")
+            failures.append("final answer did not match the fixture receipt")
     (case_root / "case.json").write_text(json.dumps({
-        "client": "codex", "model": model, "seed": seed, **state, "failures": failures,
+        "client": "codex", "model": model, "scenario": scenario, "seed": seed,
+        "accepted_calls": accepted, "rejected_calls": len(attempts) - accepted, **state, "failures": failures,
     }, indent=2) + "\n")
     return failures
 
 
 if __name__ == "__main__":
-    serve_fixture(Path(sys.argv[1]))
+    serve_fixture(Path(sys.argv[1]), sys.argv[2])

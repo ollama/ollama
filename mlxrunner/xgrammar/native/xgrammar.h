@@ -26,6 +26,11 @@ OLLAMA_XGRAMMAR_API const char* ollama_xgrammar_version(void);
 
 OLLAMA_XGRAMMAR_API const char* ollama_xgrammar_last_error(void);
 
+// Converts a tool structural tag to compact EBNF in the caller's buffer. A
+// zero output size means the source cannot be represented by the printer.
+OLLAMA_XGRAMMAR_API int ollama_xgrammar_tool_grammar(
+    const char* source, size_t source_size, char* grammar, size_t capacity, size_t* size);
+
 OLLAMA_XGRAMMAR_API int ollama_xgrammar_compiler_new(
     const char* token_data,
     size_t token_data_size,

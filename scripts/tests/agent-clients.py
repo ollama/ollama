@@ -3,7 +3,7 @@
 
 To compare tool-call constraints on Gemma 4 E2B, run with
 --clients codex --scenarios catalog-audit --model gemma4:e2b-nvfp4.
-Run once with OLLAMA_TOOL_STRICT_LEVEL=off and once with it unset.
+Use --ollama to repeat the same scenario on a baseline and a candidate binary.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ CLIENT_ARGS = {
 SCENARIOS = {
     "workspace-edit": "list, read, shell, write, edit, and verify",
     "missing-file-recovery": "recover from an intentional read error, then complete the workspace edit",
-    "catalog-audit": "complete a six-call MCP audit with nested arguments (Codex)",
+    **agent_catalog.CATALOG_SCENARIOS,
 }
 FIXTURE_FILES = {
     "go.mod": "module example.com/agent-clients\n\ngo 1.24.0\n",
@@ -282,10 +282,10 @@ def run_case(
 ) -> bool:
     name = f"{client} / {scenario}"
     case_root = run_root / client / scenario
-    if scenario == "catalog-audit":
+    if scenario in agent_catalog.CATALOG_SCENARIOS:
         print(f"# {name}: running with seed {catalog_seed}", flush=True)
         failures = agent_catalog.run_catalog_case(
-            ollama, model, host, case_root, catalog_seed, min(timeout, 120), run_bounded,
+            scenario, ollama, model, host, case_root, catalog_seed, min(timeout, 120), run_bounded,
         )
         return print_case_result(test_number, name, case_root, failures)
 
@@ -391,7 +391,7 @@ def argument_parser(repo_root: Path) -> argparse.ArgumentParser:
         "--scenarios", default="workspace-edit,missing-file-recovery",
         help="comma-separated scenario names",
     )
-    parser.add_argument("--catalog-seed", type=int, default=8192, help="fixture seed for catalog-audit")
+    parser.add_argument("--catalog-seed", type=int, default=8192, help="fixture seed for catalog scenarios")
     parser.add_argument("--timeout", type=int, default=600, help="seconds per case")
     parser.add_argument("--server-log", type=Path, help="required with --host for workspace scenarios")
     parser.add_argument(
@@ -411,10 +411,10 @@ def main() -> int:
     scenarios = parse_list(parser, args.scenarios, tuple(SCENARIOS), "scenario")
     if args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
-    capture_requests = any(scenario != "catalog-audit" for scenario in scenarios)
-    if "catalog-audit" in scenarios:
+    capture_requests = any(scenario not in agent_catalog.CATALOG_SCENARIOS for scenario in scenarios)
+    if any(scenario in agent_catalog.CATALOG_SCENARIOS for scenario in scenarios):
         if clients != ["codex"]:
-            parser.error("catalog-audit requires --clients codex")
+            parser.error("catalog scenarios require --clients codex")
         if args.host:
             try:
                 agent_catalog.catalog_upstream(normalize_host(args.host))

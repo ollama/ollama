@@ -1,14 +1,17 @@
 #include "xgrammar.h"
+#include "compact.h"
 
 #include <dlpack/dlpack.h>
 #include <xgrammar/xgrammar.h>
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -100,6 +103,33 @@ const char* ollama_xgrammar_version(void) {
 
 const char* ollama_xgrammar_last_error(void) {
     return last_error.c_str();
+}
+
+int ollama_xgrammar_tool_grammar(const char* source, size_t source_size,
+                                 char* grammar, size_t capacity, size_t* size) {
+    return protect([&] {
+        if (source == nullptr || grammar == nullptr || size == nullptr) {
+            throw std::invalid_argument("tool grammar input or output is null");
+        }
+        *size = 0;
+        // The pinned EBNF printer truncates actual NUL bytes in literals.
+        // Skip paired JSON escapes so a literal backslash does not trip this.
+        std::string_view tag_source(source, source_size);
+        for (size_t i = 0; (i = tag_source.find('\\', i)) != std::string_view::npos;) {
+            if (tag_source.substr(i, 6) == R"(\u0000)") {
+                return;
+            }
+            i += 2;
+        }
+        auto parsed = xgrammar::Grammar::FromStructuralTag(std::string(source, source_size));
+        if (const auto* tag = std::get_if<xgrammar::Grammar>(&parsed)) {
+            auto compact = compact_tool_rules(tag->ToString());
+            if (compact.size() <= capacity) {
+                std::memcpy(grammar, compact.data(), compact.size());
+                *size = compact.size();
+            }
+        }
+    });
 }
 
 int ollama_xgrammar_compiler_new(

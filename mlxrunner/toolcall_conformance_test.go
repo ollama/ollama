@@ -369,6 +369,9 @@ func newToolVocabulary(p toolConformancePair, sample string) toolVocabulary {
 			add(string(r))
 		}
 	}
+	for _, r := range sample {
+		add(string(r))
+	}
 	add("<tool-grammar-eos>")
 	v.eos = v.ids["<tool-grammar-eos>"]
 	return v

@@ -72,7 +72,7 @@ func TestToolCallExamples(t *testing.T) {
 			pair := newToolConformancePair(layout, tools, renderers.ToolCallFramesForRenderer(layout, tools))
 			vocab := newToolVocabulary(pair, renderToolExample(t, pair, decodeToolExample(t, toolCallExamples[0].calls)))
 			compiler := toolTestCompiler(t, vocab)
-			grammar := pair.grammar(false, "parameter")
+			grammar := portableToolTestSource(t, pair.grammar(false, "parameter"))
 
 			var reference map[string]string
 			if os.Getenv("VERIFY_JINJA2") != "" {
@@ -179,8 +179,8 @@ func TestToolCallGrammarMasksMistakes(t *testing.T) {
 			wrongType := render("get", `{"city":"Paris","days":"three","mode":"slow"}`)
 			vocab := newToolVocabulary(pair, valid)
 			compiler := toolTestCompiler(t, vocab)
-			parameter := pair.grammar(false, "parameter")
-			function := pair.grammar(false, "function")
+			parameter := portableToolTestSource(t, pair.grammar(false, "parameter"))
+			function := portableToolTestSource(t, pair.grammar(false, "function"))
 
 			multiple := renderToolExample(t, pair, decodeToolExample(t, toolCallExamples[0].calls))
 			first := pair.frames.Calls[0]

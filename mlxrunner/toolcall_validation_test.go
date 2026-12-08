@@ -40,28 +40,55 @@ func TestToolCallFramesRealTokenizer(t *testing.T) {
 			if cfg.Parser != "" {
 				pair.parser = cfg.Parser
 			}
-			grammar := pair.grammar(false, "parameter")
+			metadata := &toolGrammarRequest{Frames: frames, Layout: cfg.Renderer, Count: len(frames.Calls)}
+			format, err := (&Client{}).prepareToolFormat(t.Context(), metadata)
+			if err != nil || format == "" {
+				t.Fatalf("cannot prepare tool format: %v", err)
+			}
 			mask := make([]int32, (tok.VocabSize()+31)/32)
+			engine := &grammarEngine{compiler: compiler, tokenizer: tok, words: len(mask)}
 			for _, tc := range toolCallExamples {
 				t.Run(tc.name, func(t *testing.T) {
-					sample := renderToolExample(t, pair, decodeToolExample(t, tc.calls))
-					matcher := compileToolTestMatcher(t, compiler, grammar)
+					calls := decodeToolExample(t, tc.calls)
+					sample := renderToolExample(t, pair, calls)
+					job := engine.compile(format, metadata)
+					defer job.close()
+					g, err := job.resolve(t.Context())
+					if err != nil || g == nil || g.selected == nil {
+						t.Fatalf("cannot start format matcher: %v", err)
+					}
 					var prefix strings.Builder
+					selected := 0
 					for _, id := range append(tok.Encode(sample, false), tok.EOS()) {
-						masked, err := matcher.Fill(mask)
+						if next := g.selected.setup; next != nil {
+							if _, err := next.resolve(t.Context()); err != nil {
+								t.Fatalf("selected tool grammar failed after %q: %v", prefix.String(), err)
+							}
+							if !g.selected.ready(engine, nil) || g.selected.matcher == nil {
+								t.Fatalf("selected tool grammar did not activate after %q", prefix.String())
+							}
+							selected++
+						}
+						for i := range mask {
+							mask[i] = -1
+						}
+						masked, err := engine.fill(g, mask, nil)
 						if err != nil {
 							t.Fatal(err)
 						}
 						if masked && !toolTokenAllowed(mask, id) {
 							t.Fatalf("mask rejected token %d (%q) after %q", id, tok.Decode([]int32{id}), prefix.String())
 						}
-						if err := matcher.Accept(id); err != nil {
-							t.Fatalf("token %d (%q) after %q: %v", id, tok.Decode([]int32{id}), prefix.String(), err)
+						if errs := engine.accept([]*grammar{g}, []int32{id}); len(errs) != 0 {
+							t.Fatalf("token %d (%q) after %q: %v", id, tok.Decode([]int32{id}), prefix.String(), errs)
 						}
 						prefix.WriteString(tok.Decode([]int32{id}))
 					}
-					if !matcher.Terminated() {
+					if !g.m.Terminated() {
 						t.Fatal("sample did not terminate at EOS")
+					}
+					if selected != len(calls) {
+						t.Fatalf("activated %d selected grammars for %d rendered calls", selected, len(calls))
 					}
 				})
 			}
@@ -156,9 +183,12 @@ func TestToolCallSchemaCorpus(t *testing.T) {
 					pair := newToolConformancePair(layout, tools, frames)
 					engine := &grammarEngine{compiler: toolTestCompiler(t, newToolVocabulary(pair, ""))}
 					tag := pair.grammar(false, "parameter")
-					matcher, err := engine.compileToolGrammar(string(tag), &toolGrammarRequest{
-						Layout: layout, Level: "parameter", Count: len(tools),
-					})
+					metadata := &toolGrammarRequest{Layout: layout, Count: len(tools)}
+					text, err := (&Client{}).prepareToolGBNF(t.Context(), tag, metadata)
+					if err != nil {
+						t.Fatal(err)
+					}
+					matcher, err := engine.compileToolGrammar(text, metadata)
 					if err != nil {
 						t.Fatal(err)
 					}

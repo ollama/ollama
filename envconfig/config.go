@@ -253,9 +253,8 @@ func String(s string) func() string {
 }
 
 var (
-	LLMLibrary      = String("OLLAMA_LLM_LIBRARY")
-	Editor          = String("OLLAMA_EDITOR")
-	ToolStrictLevel = String("OLLAMA_TOOL_STRICT_LEVEL")
+	LLMLibrary = String("OLLAMA_LLM_LIBRARY")
+	Editor     = String("OLLAMA_EDITOR")
 
 	CudaVisibleDevices    = String("CUDA_VISIBLE_DEVICES")
 	HipVisibleDevices     = String("HIP_VISIBLE_DEVICES")
@@ -349,7 +348,6 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_CREATE_REMOTE":        {"OLLAMA_CREATE_REMOTE", CreateRemote(), "Force model creation through the server API even when the server is local"},
 		"OLLAMA_EDITOR":               {"OLLAMA_EDITOR", Editor(), "Path to editor for interactive prompt editing (Ctrl+G)"},
 		"OLLAMA_REMOTES":              {"OLLAMA_REMOTES", Remotes(), "Allowed hosts for remote models (default \"ollama.com\")"},
-		"OLLAMA_TOOL_STRICT_LEVEL":    {"OLLAMA_TOOL_STRICT_LEVEL", ToolStrictLevel(), "Tool-call constraints (default: parameter)"},
 
 		// Informational
 		"HTTP_PROXY":  {"HTTP_PROXY", String("HTTP_PROXY")(), "HTTP proxy"},

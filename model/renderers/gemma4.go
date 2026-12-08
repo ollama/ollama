@@ -910,8 +910,9 @@ func (*Gemma4Renderer) toolCallFrames(tools []api.Tool) *model.ToolCallFrames {
 			return nil
 		}
 		if !gemmaSchemaKeysFit(schema) {
-			frames.FunctionOnly = true
-			break
+			// This schema cannot be enforced in Gemma's bare-key format.
+			frame.Schema = nil
+			continue
 		}
 		sorted, err := json.Marshal(schema)
 		if err != nil {

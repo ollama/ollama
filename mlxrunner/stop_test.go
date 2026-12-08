@@ -119,29 +119,34 @@ func TestGenerationOutputStops(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		r := &Runner{Tokenizer: newTestTokenizer(t, []int32{7})}
 		for _, tc := range []struct {
-			name      string
-			stop      string
-			limit     int
-			ids       []int32
-			want      string
-			reason    int
-			generated int
-			document  bool
+			name        string
+			stop        string
+			limit       int
+			ids         []int32
+			want        string
+			reason      int
+			generated   int
+			document    bool
+			constrained bool
 		}{
 			{name: "stop", stop: "34", limit: 10, ids: []int32{1, 2, 3, 4, 5, 6}, want: "12", reason: 0, generated: 4},
 			{name: "stop before EOS", stop: "23", limit: 10, ids: []int32{1, 2, 3, 4, 7, 5}, want: "1", reason: 0, generated: 3},
 			{name: "stop on the limit token", stop: "34", limit: 4, ids: []int32{1, 2, 3, 4, 5}, want: "12", reason: 0, generated: 4},
-			{name: "partial flushed at EOS", stop: "45", limit: 10, ids: []int32{1, 2, 3, 4, 7}, want: "1234", reason: 0, generated: 4},
+			{name: "partial flushed at EOS", stop: "45", limit: 10, ids: []int32{1, 2, 3, 4, 7}, want: "1234", reason: 0, generated: 4, constrained: true},
 			// Document output is built from token ids after generation, so stops don't apply.
 			{name: "document ignores stops", stop: "34", limit: 6, ids: []int32{1, 2, 3, 4, 5, 6}, want: "", reason: 1, generated: 6, document: true},
 		} {
 			opts := api.Options{NumPredict: tc.limit, Stop: []string{tc.stop}}
 			req := request{CompletionRequest: CompletionRequest{Options: opts, JSONDocument: tc.document}, SamplerOpts: sampler.Options{Logprobs: true}}
 			o := newGenerationOutput(r, req, &cacheSession{}, 0)
+			o.final.ConstrainedToolCalls = tc.constrained
 			responses, done := o.consume(sampledTokens(tc.ids...))
 			var got strings.Builder
 			logprobs := 0
 			for _, resp := range responses {
+				if resp.ConstrainedToolCalls != tc.constrained {
+					t.Errorf("%s: constrained tool calls = %t, want %t", tc.name, resp.ConstrainedToolCalls, tc.constrained)
+				}
 				got.WriteString(resp.Content)
 				logprobs += len(resp.Logprobs)
 			}

@@ -18,6 +18,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	sampler "github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
+	"github.com/ollama/ollama/model/renderers"
 )
 
 // schemaTag wraps a JSON Schema into the structural tag the MLX client
@@ -179,13 +180,9 @@ func TestPrepareToolGrammarUnavailable(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		engine *grammarEngine
-		level  string
-		status int
 	}{
 		{name: "missing library"},
-		{name: "missing library explicitly required", level: "parameter", status: http.StatusNotImplemented},
 		{name: "closed compiler", engine: &grammarEngine{}},
-		{name: "closed compiler explicitly required", engine: &grammarEngine{}, level: "parameter", status: http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &Runner{
@@ -197,8 +194,8 @@ func TestPrepareToolGrammarUnavailable(t *testing.T) {
 			tag := json.RawMessage(schemaTag(`{"type":"object"}`))
 			req := &request{CompletionRequest: CompletionRequest{
 				Prompt:      "0",
-				Format:      tag,
-				ToolGrammar: &toolGrammarRequest{Level: tc.level},
+				Grammar:     string(tag),
+				ToolGrammar: &toolGrammarRequest{},
 			}}
 			err := r.Prepare(req)
 			var matcher *grammar
@@ -206,17 +203,40 @@ func TestPrepareToolGrammarUnavailable(t *testing.T) {
 				defer req.Grammar.close()
 				matcher, err = req.Grammar.resolve(t.Context())
 			}
-			if tc.status != 0 {
-				var status api.StatusError
-				if matcher != nil || !errors.As(err, &status) || status.StatusCode != tc.status {
-					t.Fatalf("matcher = %v, error = %v, want HTTP %d", matcher, err, tc.status)
-				}
-				return
-			}
 			if err != nil || matcher != nil || len(req.Tokens) == 0 {
 				t.Fatalf("matcher = %v, tokens = %v, error = %v", matcher, req.Tokens, err)
 			}
 		})
+	}
+}
+
+func TestPrepareTextGrammar(t *testing.T) {
+	tools, _ := toolConformanceFixture(t)
+	frames := renderers.ToolCallFramesForRenderer("qwen3.5", tools)
+	pair := newToolConformancePair("qwen3.5", tools, frames)
+	vocab := newToolVocabulary(pair, "OK NO")
+	engine := &grammarEngine{compiler: toolTestCompiler(t, vocab)}
+	for _, word := range []string{"OK", "NO"} {
+		job, err := engine.prepare(nil, `root ::= "OK"`, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer job.close()
+		g, err := job.resolve(t.Context())
+		if err != nil || g == nil {
+			t.Fatalf("text grammar did not compile: %v", err)
+		}
+		if err := vocab.accept(g.m, word, true); (err == nil) != (word == "OK") {
+			t.Fatalf("unexpected matcher result for %q: %v", word, err)
+		}
+	}
+	if _, err := engine.prepare(nil, "root ::= \"OK\"\x00 invalid", nil); err == nil {
+		t.Fatal("accepted a NUL byte in a text grammar")
+	}
+	for _, tools := range []*toolGrammarRequest{nil, {}} {
+		if _, err := engine.prepare(json.RawMessage(schemaTag(`{"const":"OK"}`)), `root ::= "NO"`, tools); err == nil {
+			t.Fatal("accepted conflicting format and grammar fields")
+		}
 	}
 }
 

@@ -526,7 +526,10 @@ func gemma4BareKeyEnd(s string, start int, constrained bool) int {
 	i := start
 	for i < len(s) {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) || constrained && (r == '.' || r == '-')) {
+		// In constrained output the bare-key rule also permits non-ASCII
+		// symbols, except whitespace. These can be quoted as JSON directly.
+		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) || constrained &&
+			(r == '.' || r == '-' || r >= '\u00a1' && !unicode.IsSpace(r))) {
 			break
 		}
 		i += size

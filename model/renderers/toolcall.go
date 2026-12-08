@@ -42,7 +42,7 @@ func ToolCallFramesForRenderer(name string, tools []api.Tool) *model.ToolCallFra
 }
 
 func taggedToolCalls(tools []api.Tool, trigger, open, args, close, style string) *model.ToolCallFrames {
-	frames := &model.ToolCallFrames{Triggers: []string{trigger}}
+	frames := &model.ToolCallFrames{Triggers: []string{trigger}, Open: open, Arguments: args}
 	names := make(map[string]bool, len(tools))
 	for _, tool := range tools {
 		name := tool.Function.Name

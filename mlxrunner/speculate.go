@@ -287,6 +287,10 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(results) == 0 {
+			s.lastRoundStart = time.Time{}
+			return nil, nil
+		}
 		drafted := 0
 		if candidates != nil {
 			drafted = candidates.tokens.Dim(1)
@@ -329,7 +333,12 @@ func (st *speculativeDecoder) resume() ([]sampler.Result, error) {
 // is a depth-0 round in the controller's accounting, and the inner decoder's
 // reports keep the drafter primed and maintained.
 func (st *speculativeDecoder) park(remaining int) ([]sampler.Result, error) {
-	return st.pipeline().next(remaining)
+	first := st.inner == nil
+	decoder := st.pipeline()
+	if first && !decoder.toolGrammarReady() {
+		return nil, nil
+	}
+	return decoder.next(remaining)
 }
 
 // pipeline parks at the same boundary used by plain single-request decoding.
@@ -556,6 +565,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	type verification struct {
 		acceptedMask, residualTokens, bonusToken *mlx.Array
 		draftIDs                                 []int32
+		draftLimit                               int
 		constrained                              bool
 		keep                                     int
 		commitIDs                                []int32
@@ -580,22 +590,43 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		for i, round := range rounds {
 			v := &verified[i]
 			v.draftIDs = round.candidates.tokens.Ints()
+			v.draftLimit = draftCount
 			v.constrained = round.grammar.constraining()
 			rowLogits := logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+			tokens := round.candidates.tokens
 			if v.constrained {
+				if selected := round.grammar.selected; selected != nil {
+					// Sample the boundary token from the target, then let
+					// the committed token select the next matcher.
+					v.draftLimit = selected.draftLimit(r.Tokenizer, v.draftIDs)
+				}
+				if v.draftLimit != draftCount {
+					rowLogits = rowLogits.Slice(mlx.Slice(), mlx.Slice(0, v.draftLimit+1), mlx.Slice())
+					tokens = nil
+					if v.draftLimit > 0 {
+						tokens = round.candidates.tokens.Slice(mlx.Slice(), mlx.Slice(0, v.draftLimit))
+					}
+				}
 				var errs []error
-				rowLogits, errs = r.grammarEngine.mask([]*grammar{round.grammar}, rowLogits, [][]int32{v.draftIDs})
+				rowLogits, errs = r.grammarEngine.mask([]*grammar{round.grammar}, rowLogits, [][]int32{v.draftIDs[:v.draftLimit]})
 				if outcomes[i].err = errors.Join(errs...); outcomes[i].err != nil {
 					continue
 				}
 			}
 			slot := round.s.spec.slotID
-			targetDist := r.Sampler.Distribution(slot, rowLogits, round.candidates.tokens)
-			draftDist := round.candidates.dist
-			v.acceptedMask = r.sampleAcceptedMask(slot, targetDist.SliceRows(0, draftCount), draftDist, round.candidates.tokens)
-			v.residualTokens = r.Sampler.SampleDistribution(slot, targetDist.SliceRows(0, draftCount).ResidualAgainst(draftDist))
-			v.bonusToken = r.sampleTokenAt(slot, targetDist, draftCount)
-			arrays = append(arrays, v.acceptedMask, v.residualTokens, v.bonusToken)
+			targetDist := r.Sampler.Distribution(slot, rowLogits, tokens)
+			if limit := v.draftLimit; limit > 0 {
+				draftDist := round.candidates.dist
+				if limit != draftCount {
+					draftDist = draftDist.SliceRows(0, limit)
+				}
+				target := targetDist.SliceRows(0, limit)
+				v.acceptedMask = r.sampleAcceptedMask(slot, target, draftDist, tokens)
+				v.residualTokens = r.Sampler.SampleDistribution(slot, target.ResidualAgainst(draftDist))
+				arrays = append(arrays, v.acceptedMask, v.residualTokens)
+			}
+			v.bonusToken = r.sampleTokenAt(slot, targetDist, v.draftLimit)
+			arrays = append(arrays, v.bonusToken)
 		}
 		return arrays
 	})
@@ -605,17 +636,19 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		if out.err != nil {
 			continue
 		}
-		for _, ok := range v.acceptedMask.Ints() {
-			if ok == 0 {
-				break
+		if v.acceptedMask != nil {
+			for _, ok := range v.acceptedMask.Ints() {
+				if ok == 0 {
+					break
+				}
+				out.accepted++
 			}
-			out.accepted++
 		}
-		if out.accepted > draftCount {
-			out.err = fmt.Errorf("speculation validation accepted %d tokens for %d draft tokens", out.accepted, draftCount)
+		if out.accepted > v.draftLimit {
+			out.err = fmt.Errorf("speculation validation accepted %d tokens for %d draft tokens", out.accepted, v.draftLimit)
 			continue
 		}
-		out.observed = draftCount
+		out.observed = v.draftLimit
 		commitIDs := make([]int32, 0, out.accepted+1)
 		keep := out.accepted
 		done := false
@@ -631,7 +664,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		var nextID int32
 		if !done {
-			if out.accepted < draftCount {
+			if out.accepted < v.draftLimit {
 				nextID = v.residualTokens.Ints()[out.accepted]
 			} else {
 				nextID = v.bonusToken.Int()
