@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -66,6 +67,13 @@ const (
 
 // LaunchMissingModelMode controls local missing-model handling in launch flows.
 type LaunchMissingModelMode int
+
+// Metadata discovery gives each model its own timeout and uses bounded
+// concurrency so one large installed catalog cannot starve later models.
+const (
+	launchMetadataDiscoveryTimeout     = 5 * time.Second
+	launchMetadataDiscoveryConcurrency = 6
+)
 
 const (
 	// LaunchMissingModelPromptToPull prompts to pull a missing local model.
@@ -1570,32 +1578,47 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 	if !slices.Contains([]string{"claude", "codex", "opencode", chatGPTIntegrationName, codexAppIntegrationName}, integration) {
 		return resolved
 	}
-	showCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	sem := make(chan struct{}, launchMetadataDiscoveryConcurrency)
+	var wg sync.WaitGroup
 	for i := range resolved {
-		if integration == "claude" {
-			resolved[i].ServingContextLength = 0
-			if resolved[i].Remote || isCloudModelName(resolved[i].Name) {
-				continue
-			}
-		}
-		if showCtx.Err() == nil {
-			if show, err := c.apiClient.Show(showCtx, &api.ShowRequest{Model: resolved[i].Name}); err == nil {
-				if show.Thinking.Valid() {
-					resolved[i].Thinking = show.Thinking.Clone()
-				}
-				// Serving limits must be fresh and come from this launch's server.
-				// Architecture metadata and automatic targets are not allocations.
-				if integration == "claude" && show.RemoteHost == "" && show.RemoteModel == "" && show.ServingContextLength > 0 {
-					maximum, known := modelInfoContextLength(show.ModelInfo)
-					if !known || show.ServingContextLength <= maximum {
-						resolved[i].ServingContextLength = show.ServingContextLength
-					}
-				}
-			}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			resolved[i] = c.resolveLaunchModelMetadata(ctx, integration, resolved[i])
+		}(i)
+	}
+	wg.Wait()
+	return resolved
+}
+
+func (c *launcherClient) resolveLaunchModelMetadata(ctx context.Context, integration string, model LaunchModel) LaunchModel {
+	if integration == "claude" {
+		model.ServingContextLength = 0
+		if model.Remote || isCloudModelName(model.Name) {
+			return model
 		}
 	}
-	return resolved
+
+	showCtx, cancel := context.WithTimeout(ctx, launchMetadataDiscoveryTimeout)
+	defer cancel()
+	show, err := c.apiClient.Show(showCtx, &api.ShowRequest{Model: model.Name})
+	if err != nil {
+		return model
+	}
+	if show.Thinking.Valid() {
+		model.Thinking = show.Thinking.Clone()
+	}
+	// Serving limits must be fresh and come from this launch's server.
+	// Architecture metadata and automatic targets are not allocations.
+	if integration == "claude" && show.RemoteHost == "" && show.RemoteModel == "" && show.ServingContextLength > 0 {
+		maximum, known := modelInfoContextLength(show.ModelInfo)
+		if !known || show.ServingContextLength <= maximum {
+			model.ServingContextLength = show.ServingContextLength
+		}
+	}
+	return model
 }
 
 func launchModelRecommendationKey(name string) string {

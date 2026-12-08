@@ -202,6 +202,43 @@ func TestResolveRunModelsThinkingDiscoveryTimeout(t *testing.T) {
 	}
 }
 
+func TestResolveRunModelsThinkingDiscoveryUsesPerModelDeadline(t *testing.T) {
+	const modelCount = 24
+	tags := make([]string, 0, modelCount)
+	for i := range modelCount {
+		tags = append(tags, fmt.Sprintf(`{"name":"model-%02d:latest","capabilities":["completion","thinking","tools"]}`, i))
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			fmt.Fprintf(w, `{"models":[%s]}`, strings.Join(tags, ","))
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[]}`)
+		case "/api/show":
+			time.Sleep(250 * time.Millisecond)
+			fmt.Fprint(w, `{"thinking":{"values":[false,true],"default":true}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+
+	client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := client.resolveRunModels(t.Context(), "codex", []string{"model-00"})
+	if len(models) != modelCount {
+		t.Fatalf("resolved %d models, want %d", len(models), modelCount)
+	}
+	for _, model := range models {
+		if model.Thinking == nil || model.Thinking.Default != true {
+			t.Fatalf("model %s lost thinking metadata: %#v", model.Name, model.Thinking)
+		}
+	}
+}
+
 type launcherSingleRunner struct {
 	ranModel string
 }
