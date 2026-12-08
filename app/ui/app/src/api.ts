@@ -430,7 +430,7 @@ export async function* sendMessage(
     yield new ErrorEvent({
       eventName: "error",
       error:
-        "The response was interrupted. Click Edit on your last message, then send it again.",
+        "The response was interrupted. Click “edit” on your last message, then send it again.",
     });
   }
 }
