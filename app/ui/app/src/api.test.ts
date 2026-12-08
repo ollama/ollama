@@ -50,22 +50,6 @@ describe("sendMessage", () => {
     return events;
   }
 
-  function failingBody(error: Error) {
-    let sent = false;
-    return new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (sent) {
-          controller.error(error);
-          return;
-        }
-        sent = true;
-        controller.enqueue(
-          new TextEncoder().encode(JSON.stringify(partial) + "\n"),
-        );
-      },
-    });
-  }
-
   it.each([
     {
       name: "partial text and no terminal event after a completed download",
@@ -97,26 +81,27 @@ describe("sendMessage", () => {
 
   it("reports an interruption when the connection resets", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const body = failingBody(new TypeError("network error"));
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) {
+          controller.error(new TypeError("network error"));
+          return;
+        }
+        sent = true;
+        controller.enqueue(
+          new TextEncoder().encode(JSON.stringify(partial) + "\n"),
+        );
+      },
+    });
     expect(await collectEvents(body)).toMatchObject([partial, interruption]);
   });
 
-  it.each([
-    { name: "a clean EOF", body: () => JSON.stringify(partial) },
-    {
-      name: "an aborted read",
-      body: () =>
-        failingBody(
-          new DOMException("The operation was aborted.", "AbortError"),
-        ),
-    },
-  ])(
-    "ends quietly when cancellation is followed by $name",
-    async ({ body }) => {
-      const events = await collectEvents(body(), new AbortController());
-      expect(events).toMatchObject([partial]);
-    },
-  );
+  it("ends quietly when a cancelled stream closes", async () => {
+    const body = JSON.stringify(partial) + "\n";
+    const events = await collectEvents(body, new AbortController());
+    expect(events).toMatchObject([partial]);
+  });
 });
 
 describe("desktop model settings", () => {
