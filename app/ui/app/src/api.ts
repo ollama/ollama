@@ -390,7 +390,6 @@ export async function* sendMessage(
   let terminalEventReceived = false;
   try {
     for await (const event of events) {
-      // The handler can also send an error without an event name.
       if (!event.eventName && typeof event.error === "string") {
         if (terminalEventReceived) continue;
         terminalEventReceived = true;
