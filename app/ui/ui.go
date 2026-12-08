@@ -651,7 +651,7 @@ func (s *Server) getError(err error) responses.ErrorEvent {
 		// The model stream closed before it reported that it was done.
 		return responses.ErrorEvent{
 			EventName: "error",
-			Error:     "The response was interrupted. Please try again.",
+			Error:     "The response was interrupted. Click Edit on your last message, then Send to try again.",
 		}
 	case errors.Is(err, ErrNetworkOffline) || strings.Contains(errStr, "operation timed out"):
 		return responses.ErrorEvent{

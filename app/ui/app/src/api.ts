@@ -429,7 +429,8 @@ export async function* sendMessage(
   if (!terminalEventReceived && !signal?.aborted) {
     yield new ErrorEvent({
       eventName: "error",
-      error: "The response was interrupted. Please try again.",
+      error:
+        "The response was interrupted. Click Edit on your last message, then Send to try again.",
     });
   }
 }

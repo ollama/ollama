@@ -25,7 +25,8 @@ describe("sendMessage", () => {
   };
   const interruption = {
     eventName: "error",
-    error: "The response was interrupted. Please try again.",
+    error:
+      "The response was interrupted. Click Edit on your last message, then Send to try again.",
   };
 
   afterEach(() => {
