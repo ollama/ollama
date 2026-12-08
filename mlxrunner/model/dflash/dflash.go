@@ -649,8 +649,19 @@ func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
 // call just extends the context, with no context the block drafts from
 // whatever is already cached.
 func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array) {
-	kv := draftCaches
+	return m.forward(b, draftCaches, nil)
+}
 
+// ForwardBatch shares the projections for equal-width proposal blocks. Only
+// the new context features are padded; each cache still receives its own real
+// context and block in one write, with no padded positions in its history.
+func (m *Model) ForwardBatch(rows []*batch.Batch, caches [][]cache.Cache) *mlx.Array {
+	b, layers, contextLengths := cache.BatchProposals(rows, caches)
+	hidden, _ := m.forward(b, layers, contextLengths)
+	return hidden
+}
+
+func (m *Model) forward(b *batch.Batch, kv []cache.Layer, contextLengths []int) (hidden, auxHidden *mlx.Array) {
 	var hctx *mlx.Array
 	nCtx := int32(0)
 	if b.Hidden != nil {
@@ -666,7 +677,7 @@ func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, a
 		hctx = m.HiddenNorm.Forward(m.FC.Forward(features), m.RMSNormEps)
 		nCtx = int32(b.Hidden.Dim(1))
 	}
-	ctxPositions := mlx.FromValues([]int32{b.SeqOffsets[0]}, 1)
+	ctxPositions := mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets))
 
 	var h, blockPositions *mlx.Array
 	var bb *batch.Batch
@@ -675,9 +686,16 @@ func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, a
 		dims := b.InputIDs.Dims()
 		B, L = int32(dims[0]), int32(dims[1])
 		h = m.target.TokenEmbeddings(b.InputIDs)
-		blockStart := b.SeqOffsets[0] + nCtx
-		bb = &batch.Batch{InputIDs: b.InputIDs, SeqOffsets: []int32{blockStart}, SeqQueryLens: b.SeqQueryLens}
-		blockPositions = mlx.FromValues([]int32{blockStart}, 1)
+		blockStarts := make([]int32, len(b.SeqOffsets))
+		for i, offset := range b.SeqOffsets {
+			n := nCtx
+			if contextLengths != nil {
+				n = int32(contextLengths[i])
+			}
+			blockStarts[i] = offset + n
+		}
+		bb = &batch.Batch{InputIDs: b.InputIDs, SeqOffsets: blockStarts, SeqQueryLens: b.SeqQueryLens}
+		blockPositions = mlx.FromValues(blockStarts, len(blockStarts))
 	}
 
 	x := h

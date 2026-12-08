@@ -418,15 +418,30 @@ func logThinkingOnFailure(t *testing.T) func(string) {
 	}
 }
 
+// defaultNumPredict bounds requests that do not set num_predict, so thinking loops fail instead of generating to the context limit.
+const defaultNumPredict = 8192
+
 func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq api.GenerateRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) []int {
+	capped := false
+	if _, set := genReq.Options["num_predict"]; !set {
+		capped = true
+		if genReq.Options == nil {
+			genReq.Options = map[string]any{}
+		}
+		genReq.Options["num_predict"] = defaultNumPredict
+	}
 	thinking := logThinkingOnFailure(t)
 	stallTimer := time.NewTimer(initialTimeout)
 	var buf bytes.Buffer
 	var context []int
+	var doneReason string
 	fn := func(response api.GenerateResponse) error {
 		// fmt.Print(".")
 		thinking(response.Thinking)
 		buf.Write([]byte(response.Response))
+		if response.Done {
+			doneReason = response.DoneReason
+		}
 		if !stallTimer.Reset(streamTimeout) {
 			return errors.New("stall was detected while streaming response, aborting")
 		}
@@ -449,6 +464,9 @@ func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq ap
 	verify := func() {
 		// Verify the response contains the expected data
 		response = buf.String()
+		if capped && doneReason == "length" {
+			t.Fatalf("%s: never stopped and hit the default num_predict cap of %d tokens (done_reason %q) in %s request prompt %s", genReq.Model, defaultNumPredict, doneReason, response, genReq.Prompt)
+		}
 		if !containsExpectedResponse(response, anyResp) {
 			t.Fatalf("%s: none of %v found in %s", genReq.Model, anyResp, response)
 		}
@@ -561,15 +579,27 @@ func summarizeMessages(msgs []api.Message) string {
 }
 
 func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) *api.Message {
+	capped := false
+	if _, set := req.Options["num_predict"]; !set {
+		capped = true
+		if req.Options == nil {
+			req.Options = map[string]any{}
+		}
+		req.Options["num_predict"] = defaultNumPredict
+	}
 	thinking := logThinkingOnFailure(t)
 	stallTimer := time.NewTimer(initialTimeout)
 	var buf bytes.Buffer
 	role := "assistant"
+	var doneReason string
 	fn := func(response api.ChatResponse) error {
 		// fmt.Print(".")
 		thinking(response.Message.Thinking)
 		role = response.Message.Role
 		buf.Write([]byte(response.Message.Content))
+		if response.Done {
+			doneReason = response.DoneReason
+		}
 		if !stallTimer.Reset(streamTimeout) {
 			return errors.New("stall was detected while streaming response, aborting")
 		}
@@ -589,6 +619,9 @@ func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatR
 	verify := func() {
 		// Verify the response contains the expected data
 		response = buf.String()
+		if capped && doneReason == "length" {
+			t.Fatalf("%s: never stopped and hit the default num_predict cap of %d tokens (done_reason %q) in %q -- request was:%s", req.Model, defaultNumPredict, doneReason, response, summarizeMessages(req.Messages))
+		}
 		if !containsExpectedResponse(response, anyResp) {
 			t.Fatalf("%s: none of %v found in \"%s\" -- request was:%s", req.Model, anyResp, response, summarizeMessages(req.Messages))
 		}
