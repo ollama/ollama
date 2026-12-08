@@ -2524,6 +2524,74 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 	})
 }
 
+func TestDraftFitTargetExtraEnvs(t *testing.T) {
+	t.Setenv(llamaArgFitTargetEnv, "")
+	_ = os.Unsetenv(llamaArgFitTargetEnv)
+
+	const projectorMemoryMiB = uint64(933)
+	projectorPadMiB := projectorMemoryMiB + mmprojOffloadHeadroom/bytesPerMiB
+
+	draftPath, draft := writeTestGGUF(t, gguftest.KV{"general.architecture": "dflash"}, []*gguftest.Tensor{
+		testGGUFTensor("blk.0.attn_q.weight", gguf.TensorTypeF32, []uint64{1 << 20}),
+	})
+	draftMiB := (draft.Tensors().Size() + bytesPerMiB - 1) / bytesPerMiB
+
+	newLaunch := func(projector bool, draftOptions api.Options) llamaServerLaunchConfig {
+		launch := llamaServerLaunchConfig{
+			opts:        draftOptions,
+			config:      LlamaServerConfig{DraftModelPath: draftPath},
+			extraEnvs:   map[string]string{"KEEP": "1"},
+			gpus:        []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, Integrated: true, FreeMemory: 32 << 30}},
+			modelLayers: 81,
+		}
+		if projector {
+			launch.projectors = []string{"model.gguf"}
+			launch.mmprojMemory = projectorMemoryMiB * bytesPerMiB
+		}
+		return launch
+	}
+
+	assertFitTarget := func(t *testing.T, got map[string]string, wantMiB uint64) {
+		t.Helper()
+		if got[llamaArgFitTargetEnv] != fmt.Sprint(wantMiB) {
+			t.Fatalf("fit target = %q, want %d", got[llamaArgFitTargetEnv], wantMiB)
+		}
+	}
+
+	t.Run("reserves draft model when no projector is present", func(t *testing.T) {
+		got := newLaunch(false, api.DefaultOptions()).extraEnvsForStart()
+		assertFitTarget(t, got, draftMiB)
+	})
+
+	t.Run("adds draft model to projector pad", func(t *testing.T) {
+		got := newLaunch(true, api.DefaultOptions()).extraEnvsForStart()
+		assertFitTarget(t, got, projectorPadMiB+draftMiB)
+	})
+
+	t.Run("ignores draft model when speculative decoding is disabled", func(t *testing.T) {
+		opts := api.DefaultOptions()
+		opts.DraftNumPredict = 0
+		got := newLaunch(false, opts).extraEnvsForStart()
+		if value, ok := got[llamaArgFitTargetEnv]; ok {
+			t.Fatalf("fit target = %q, want it unset when draft decoding is disabled", value)
+		}
+	})
+
+	t.Run("counts draft model shards", func(t *testing.T) {
+		firstPath, first := writeTestGGUF(t, gguftest.KV{"general.architecture": "dflash"}, []*gguftest.Tensor{
+			testGGUFTensor("blk.0.attn_q.weight", gguf.TensorTypeF32, []uint64{1 << 20}),
+		})
+		shardPath, shard := writeTestGGUF(t, gguftest.KV{"general.architecture": "unknown"}, []*gguftest.Tensor{
+			testGGUFTensor("blk.1.attn_q.weight", gguf.TensorTypeF16, []uint64{1 << 20}),
+		})
+		launch := newLaunch(false, api.DefaultOptions())
+		launch.config.DraftModelPath = firstPath
+		launch.config.DraftModelShardPaths = []string{shardPath}
+		wantMiB := (first.Tensors().Size() + shard.Tensors().Size() + bytesPerMiB - 1) / bytesPerMiB
+		assertFitTarget(t, launch.extraEnvsForStart(), wantMiB)
+	})
+}
+
 func TestMMProjMemoryRequirement(t *testing.T) {
 	if got, err := mmprojMemoryRequirement("model.gguf", nil, nil); err != nil || got != 0 {
 		t.Fatalf("no projector memory = %d, %v; want 0, nil", got, err)
