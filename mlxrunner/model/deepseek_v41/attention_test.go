@@ -84,7 +84,7 @@ func TestAttentionBatchesDifferentCacheLengths(t *testing.T) {
 	})
 }
 
-func TestWindowOnlyCachesBoundedAndBatchIndependent(t *testing.T) {
+func TestNonSourceCachesBoundedAndBatchIndependent(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		const width = 32
 		identity := make([]float32, width*width)
@@ -139,6 +139,12 @@ func TestWindowOnlyCachesBoundedAndBatchIndependent(t *testing.T) {
 		seed(full[1], 6, 7)
 		seed(bounded[0], longPrefix...)
 		seed(bounded[1], 6, 7)
+		restored := cache.NewOrderedWindowKVCache(3)
+		if !restored.RestoreData(bounded[0].(*cache.RotatingKVCache).SnapshotData(nil), bounded[0].Offset()) {
+			t.Fatal("restore window cache")
+		}
+		bounded[0].Free()
+		bounded[0] = restored
 		fullRows, err := cache.Batch([][]cache.Cache{{full[0]}, {full[1]}})
 		if err != nil {
 			t.Fatal(err)
@@ -150,8 +156,14 @@ func TestWindowOnlyCachesBoundedAndBatchIndependent(t *testing.T) {
 		b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 2, 1), SeqOffsets: []int32{300, 2}, SeqQueryLens: []int32{1, 1}}
 		input := mlx.Concatenate([]*mlx.Array{vectors(8), vectors(9)}, 0)
 		positions := mlx.FromValues([]int32{300, 2}, 2, 1)
-		want := layer.attend(input, positions, b, fullRows[0], []*sparseState{{}, {}})
-		got := layer.attend(input, positions, b, boundedRows[0], []*sparseState{{}, {}})
+		sparse := func() []*sparseState {
+			return []*sparseState{
+				{compressed: mlx.Zeros(mlx.DTypeFloat32, 1, 150, width), ratio: 2},
+				{compressed: mlx.Zeros(mlx.DTypeFloat32, 1, 1, width), ratio: 2},
+			}
+		}
+		want := layer.attend(input, positions, b, fullRows[0], sparse())
+		got := layer.attend(input, positions, b, boundedRows[0], sparse())
 		mlx.Eval(got, want)
 		compareFloats(t, "window-only mixed-offset batch", got.Floats(), want.Floats(), 1e-4)
 		if got := bounded[0].State()[0].Dim(2); got > 4 {
@@ -160,8 +172,8 @@ func TestWindowOnlyCachesBoundedAndBatchIndependent(t *testing.T) {
 	})
 }
 
-func TestNewCachesSelectsWindowOnlyLayers(t *testing.T) {
-	m := &Model{Config: &Config{CompressRatios: []int{0, 2, 0}, SlidingWindow: 128}, Layers: make([]*transformerLayer, 3)}
+func TestNewCachesSelectsKVSourceLayers(t *testing.T) {
+	m := &Model{Config: &Config{CompressRatios: []int{0, 2, 2, 0}, KVSourceLayerIDs: []int{1}, SlidingWindow: 128}, Layers: make([]*transformerLayer, 4)}
 	caches := m.NewCaches()
 	defer func() {
 		for _, c := range caches {
@@ -170,7 +182,7 @@ func TestNewCachesSelectsWindowOnlyLayers(t *testing.T) {
 	}()
 	for i, c := range caches {
 		_, rotating := c.(*cache.RotatingKVCache)
-		if want := i == 0 || i == 2; rotating != want {
+		if want := i < len(m.Layers) && i != 1; rotating != want {
 			t.Errorf("cache %d = %T, want rotating %v", i, c, want)
 		}
 	}

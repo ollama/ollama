@@ -2,6 +2,7 @@ package deepseek_v41
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/fs/safetensors"
@@ -228,10 +229,10 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 func (m *Model) NewCaches() []cache.Cache {
 	states := make([]cache.Cache, len(m.Layers)+1)
 	for i := range m.Layers {
-		if m.Config.CompressRatios[i] == 0 {
-			states[i] = cache.NewOrderedWindowKVCache(m.Config.SlidingWindow)
-		} else {
+		if slices.Contains(m.Config.KVSourceLayerIDs, i) {
 			states[i] = cache.NewKVCache()
+		} else {
+			states[i] = cache.NewOrderedWindowKVCache(m.Config.SlidingWindow)
 		}
 	}
 	states[len(m.Layers)] = cache.NewKVCache()
