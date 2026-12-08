@@ -98,9 +98,10 @@ type BlockSelector interface {
 }
 
 var (
-	mu            sync.Mutex
-	registry      = make(map[string]func(root *Root) (Model, error))
-	draftRegistry = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	mu                       sync.Mutex
+	registry                 = make(map[string]func(root *Root) (Model, error))
+	draftRegistry            = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	hostBackedTensorRegistry = make(map[string]func(root *Root) ([]string, error))
 )
 
 // Register registers a model constructor by architecture name.
@@ -113,6 +114,26 @@ func Register(arch string, fn func(root *Root) (Model, error)) {
 		panic(fmt.Sprintf("model architecture %q already registered", arch))
 	}
 	registry[arch] = fn
+}
+
+// RegisterHostBackedTensors registers the model's admission-time selection of
+// tensor layers that its loader keeps on the host. Unknown models count all
+// tensor layers as GPU-resident.
+func RegisterHostBackedTensors(arch string, fn func(root *Root) ([]string, error)) {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, exists := hostBackedTensorRegistry[arch]; exists {
+		panic(fmt.Sprintf("host-backed tensors for architecture %q already registered", arch))
+	}
+	hostBackedTensorRegistry[arch] = fn
+}
+
+// HostBackedTensorSelector returns the model's host-tensor selection, if any.
+func HostBackedTensorSelector(arch string) (func(root *Root) ([]string, error), bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	fn, ok := hostBackedTensorRegistry[arch]
+	return fn, ok
 }
 
 // RegisterDraft registers a draft model constructor by architecture name.

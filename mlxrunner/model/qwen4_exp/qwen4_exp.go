@@ -17,6 +17,8 @@ import (
 func init() {
 	model.Register("Qwen4ExpForConditionalGeneration", NewModel)
 	model.Register("Qwen4MoeForConditionalGeneration", NewModel)
+	model.RegisterHostBackedTensors("Qwen4ExpForConditionalGeneration", HostBackedTensorNames)
+	model.RegisterHostBackedTensors("Qwen4MoeForConditionalGeneration", HostBackedTensorNames)
 }
 
 // Qwen4 MoE checkpoints keep the publisher's tiktoken tokenizer at the root and
@@ -118,6 +120,11 @@ func NewModel(root *model.Root) (model.Model, error) {
 		configData:  configData,
 		hostPLE:     hostPLE,
 	}, nil
+}
+
+// Close releases the host-backed PLE mappings when the runner unloads the model.
+func (m *Model) Close() error {
+	return closeHostPLETables(m.hostPLE)
 }
 
 func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
