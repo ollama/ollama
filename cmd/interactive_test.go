@@ -88,6 +88,162 @@ func TestExtractFileDataRemovesQuotedFilepath(t *testing.T) {
 	assert.Equal(t, cleaned, "before  after")
 }
 
+func TestNormalizeFilePath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "escaped spaces",
+			in:   `/photos/my\ photo.png`,
+			want: `/photos/my photo.png`,
+		},
+		{
+			name: "icloud escaped spaces and tildes",
+			in:   `/Users/ollama/Library/Mobile\ Documents/com\~apple\~CloudDocs/screenshots/CleanShot\ 2025-04-17\ at\ 21.26.40@2x.png`,
+			want: `/Users/ollama/Library/Mobile Documents/com~apple~CloudDocs/screenshots/CleanShot 2025-04-17 at 21.26.40@2x.png`,
+		},
+		{
+			name: "backslash escaped metacharacters",
+			in:   `/photos/test_\!_\"image\".png`,
+			want: `/photos/test_!_"image".png`,
+		},
+		{
+			name: "bash quoted apostrophe",
+			in:   `/home/rick/filename with '\''.jpg`,
+			want: `/home/rick/filename with '.jpg`,
+		},
+		{
+			name: "leading tilde",
+			in:   `~/shots/pic.png`,
+			want: filepath.Join(home, "shots", "pic.png"),
+		},
+		{
+			name: "escaped leading tilde stays literal",
+			in:   `\~/shots/pic.png`,
+			want: `~/shots/pic.png`,
+		},
+		{
+			name: "tilde in the middle stays literal",
+			in:   `/Library/com\~apple\~CloudDocs/pic.png`,
+			want: `/Library/com~apple~CloudDocs/pic.png`,
+		},
+		{
+			name: "windows separators are not shell escapes",
+			in:   `d:\path with\spaces\seven.JPEG`,
+			want: `d:\path with\spaces\seven.JPEG`,
+		},
+		{
+			name: "windows escaped space",
+			in:   `C:\photos\my\ photo.jpg`,
+			want: `C:\photos\my photo.jpg`,
+		},
+		{
+			name: "windows bang is a filename character",
+			in:   `C:\photos\!vacation\a.jpg`,
+			want: `C:\photos\!vacation\a.jpg`,
+		},
+		{
+			name: "windows at scope is a directory",
+			in:   `C:\proj\node_modules\@scope\logo.png`,
+			want: `C:\proj\node_modules\@scope\logo.png`,
+		},
+		{
+			name: "unix bang still unescapes",
+			in:   `/photos/test_\!_image.png`,
+			want: `/photos/test_!_image.png`,
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, normalizeFilePath(tt.in))
+		})
+	}
+}
+
+func TestExtractFileDataDraggedPaths(t *testing.T) {
+	writeJPEG := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		data := make([]byte, 600)
+		copy(data, []byte{
+			0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F',
+			0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0xff, 0xd9,
+		})
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("icloud", func(t *testing.T) {
+		dir := t.TempDir()
+		fp := filepath.Join(dir, "Mobile Documents", "com~apple~CloudDocs", "screenshots", "CleanShot 2025-04-17 at 21.26.40@2x.png")
+		writeJPEG(t, fp)
+		escaped := dir + `/Mobile\ Documents/com\~apple\~CloudDocs/screenshots/CleanShot\ 2025-04-17\ at\ 21.26.40@2x.png`
+		cleaned, imgs, err := extractFileData("describe " + escaped + " please")
+		assert.NoError(t, err)
+		assert.Len(t, imgs, 1)
+		assert.Equal(t, "describe  please", cleaned)
+	})
+
+	t.Run("escaped bang and quote", func(t *testing.T) {
+		dir := t.TempDir()
+		fp := filepath.Join(dir, `test_!_"image".png`)
+		writeJPEG(t, fp)
+		escaped := dir + `/test_\!_\"image\".png`
+		cleaned, imgs, err := extractFileData("describe " + escaped + " please")
+		assert.NoError(t, err)
+		assert.Len(t, imgs, 1)
+		assert.Equal(t, "describe  please", cleaned)
+	})
+
+	t.Run("quoted apostrophe", func(t *testing.T) {
+		dir := t.TempDir()
+		fp := filepath.Join(dir, "filename with '.jpg")
+		writeJPEG(t, fp)
+		// Linux drag-and-drop: '/path/filename with '\''.jpg'
+		input := "before '" + dir + "/filename with " + `'\''` + ".jpg' after"
+		cleaned, imgs, err := extractFileData(input)
+		assert.NoError(t, err)
+		assert.Len(t, imgs, 1)
+		assert.Equal(t, "before  after", cleaned)
+		assert.NotContains(t, cleaned, "filename")
+	})
+
+	t.Run("leading tilde", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		fp := filepath.Join(home, "shots", "pic.png")
+		writeJPEG(t, fp)
+		cleaned, imgs, err := extractFileData("see ~/shots/pic.png now")
+		assert.NoError(t, err)
+		assert.Len(t, imgs, 1)
+		assert.Equal(t, "see  now", cleaned)
+	})
+
+	t.Run("colon and slash in prompt", func(t *testing.T) {
+		// #9979: "and/or" must not swallow the later image path.
+		dir := t.TempDir()
+		fp := filepath.Join(dir, "menu_card.jpg")
+		writeJPEG(t, fp)
+		input := "Columns: 1) name 2) category 3) ingredients and/or description 4) price (number without currency. " + fp
+		cleaned, imgs, err := extractFileData(input)
+		assert.NoError(t, err)
+		assert.Len(t, imgs, 1)
+		assert.NotContains(t, cleaned, "menu_card")
+		assert.Contains(t, cleaned, "and/or")
+	})
+}
+
 func TestEditInExternalEditorWhitespaceOnly(t *testing.T) {
 	// A whitespace-only VISUAL or EDITOR is non-empty, so it bypasses the
 	// editor == "" fallbacks, but strings.Fields collapses it to an empty
