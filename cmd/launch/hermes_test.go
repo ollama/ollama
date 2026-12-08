@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -1242,8 +1244,77 @@ fi
 	if lines[0] != "[gateway status]" {
 		t.Fatalf("expected gateway status first, got %q", lines[0])
 	}
-	if lines[1] != "[gateway restart]" {
-		t.Fatalf("expected gateway restart second, got %q", lines[1])
+	if lines[1] != "[gateway restart --detach]" {
+		t.Fatalf("expected detached gateway restart second, got %q", lines[1])
+	}
+}
+
+func TestHermesRefreshRuntimeAfterConfigure_DetachesRestartToAvoidForegroundHang(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell test binary")
+	}
+
+	tmpDir := t.TempDir()
+	setTestHome(t, tmpDir)
+	withHermesPlatform(t, runtime.GOOS)
+	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	bin := filepath.Join(tmpDir, "hermes")
+	script := `#!/bin/sh
+printf '[%s]\n' "$*" >> "$HOME/hermes-invocations.log"
+if [ "$1" = "gateway" ] && [ "$2" = "status" ]; then
+  printf '✓ Gateway is running (PID: 123)\n'
+fi
+if [ "$1" = "gateway" ] && [ "$2" = "restart" ]; then
+  case " $* " in
+    *" --detach "*) exit 0 ;;
+  esac
+  echo $$ > "$HOME/hermes-foreground.pid"
+  exec sleep 30
+fi
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		data, err := os.ReadFile(filepath.Join(tmpDir, "hermes-foreground.pid"))
+		if err != nil {
+			return
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || pid <= 0 {
+			return
+		}
+		if process, err := os.FindProcess(pid); err == nil {
+			_ = process.Kill()
+		}
+	})
+
+	h := &Hermes{}
+	done := make(chan error, 1)
+	go func() {
+		done <- h.RefreshRuntimeAfterConfigure()
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RefreshRuntimeAfterConfigure returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RefreshRuntimeAfterConfigure did not return; gateway restart ran in the foreground")
+	}
+
+	data, err := os.ReadFile(filepath.Join(tmpDir, "hermes-invocations.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected status then restart invocations, got %v", lines)
+	}
+	if lines[1] != "[gateway restart --detach]" {
+		t.Fatalf("expected detached gateway restart, got %q", lines[1])
 	}
 }
 
