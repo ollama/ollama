@@ -1218,6 +1218,9 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 
 	mf, manifestData, err := pullModelManifest(ctx, n, regOpts)
 	if err != nil {
+		if isHuggingFaceHost(n.Host) && isHFNonGGUFManifestError(err) {
+			return pullHuggingFaceSafetensorsModel(ctx, n, runner, regOpts, deleteMap, fn)
+		}
 		return fmt.Errorf("pull model manifest: %s", err)
 	}
 	selectedChildDigest := ""
@@ -1687,6 +1690,15 @@ func GetSHA256Digest(r io.Reader) (string, int64) {
 	return fmt.Sprintf("sha256:%x", h.Sum(nil)), n
 }
 
+type httpStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e httpStatusError) Error() string {
+	return fmt.Sprintf("%d: %s", e.StatusCode, e.Body)
+}
+
 var errUnauthorized = errors.New("unauthorized: access denied")
 
 func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.URL, headers http.Header, body io.ReadSeeker, regOpts *registryOptions) (*http.Response, error) {
@@ -1726,7 +1738,7 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 			if err != nil {
 				return nil, fmt.Errorf("%d: %s", resp.StatusCode, err)
 			}
-			return nil, fmt.Errorf("%d: %s", resp.StatusCode, responseBody)
+			return nil, httpStatusError{StatusCode: resp.StatusCode, Body: string(responseBody)}
 		default:
 			return resp, nil
 		}
@@ -1753,9 +1765,10 @@ var testMakeRequestDialContext func(ctx context.Context, network, addr string) (
 var errBlockedRedirect = errors.New("blocked redirect to a different host")
 
 // isAllowedHost reports whether host may receive cross-host redirects.
-var allowedRedirectHosts = []string{"ollama.com", "ollama.ai", "hf.co", "huggingface.co"}
+var allowedRedirectHosts = []string{"ollama.com", "ollama.ai", "hf.co", "huggingface.co", "cloudflarestorage.com"}
 
 func isAllowedHost(host string) bool {
+	host = strings.ToLower(host)
 	for _, h := range allowedRedirectHosts {
 		if host == h || strings.HasSuffix(host, "."+h) {
 			return true
@@ -1811,7 +1824,10 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 			if len(via) > 10 {
 				return errMaxRedirectsExceeded
 			}
-			if insecure || req.URL.Host == via[0].URL.Host {
+			if err := transfer.ValidateRedirectScheme(req.URL, requestURL.String()); err != nil {
+				return err
+			}
+			if insecure || strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				return nil
 			}
 			if isAllowedHost(via[0].URL.Hostname()) && isAllowedHost(req.URL.Hostname()) {
