@@ -839,6 +839,42 @@ func TestFromMessagesRequest_ThinkingOnlyBlock(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequest_KeepsEveryThinkingBlock(t *testing.T) {
+	req := MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 1024,
+		Messages: []MessageParam{
+			{Role: "user", Content: textContent("Hello")},
+			{
+				Role: "assistant",
+				Content: []ContentBlock{
+					{Type: "thinking", Thinking: ptr("First thought. ")},
+					{Type: "text", Text: ptr("Partial answer. ")},
+					{Type: "thinking", Thinking: ptr("Second thought. ")},
+					{Type: "tool_use", ID: "call_1", Name: "get_weather", Input: api.NewToolCallFunctionArguments()},
+					{Type: "thinking", Thinking: ptr("Third thought.")},
+				},
+			},
+		},
+	}
+
+	result, err := FromMessagesRequest(req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Messages) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(result.Messages))
+	}
+
+	got := result.Messages[1]
+	if want := "First thought. Second thought. Third thought."; got.Thinking != want {
+		t.Errorf("thinking = %q, want %q", got.Thinking, want)
+	}
+	if got.Content != "Partial answer. " || len(got.ToolCalls) != 1 {
+		t.Errorf("content = %q with %d tool calls, want the text and one tool call", got.Content, len(got.ToolCalls))
+	}
+}
+
 func TestFromMessagesRequest_ToolUseMissingID(t *testing.T) {
 	req := MessagesRequest{
 		Model:     "test-model",

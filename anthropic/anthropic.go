@@ -559,8 +559,9 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 
 		case "thinking":
 			thinkingBlocks++
+			// A streamed reply can carry several thinking blocks, keep them all.
 			if block.Thinking != nil {
-				thinking = *block.Thinking
+				thinking += *block.Thinking
 			}
 
 		case "server_tool_use":
