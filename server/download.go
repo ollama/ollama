@@ -538,10 +538,17 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 	if !ok {
 		requestURL := opts.n.BaseURL()
 		requestURL = requestURL.JoinPath("v2", opts.n.DisplayNamespaceModel(), "blobs", opts.digest)
+		// Deferred so a panic in Prepare doesn't leave the digest stuck.
+		prepared := false
+		defer func() {
+			if !prepared {
+				blobDownloadManager.Delete(opts.digest)
+			}
+		}()
 		if err := download.Prepare(ctx, requestURL, opts.regOpts); err != nil {
-			blobDownloadManager.Delete(opts.digest)
 			return false, err
 		}
+		prepared = true
 
 		//nolint:contextcheck
 		go download.Run(context.Background(), requestURL, opts.regOpts)
