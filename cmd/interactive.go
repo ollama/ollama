@@ -688,30 +688,90 @@ func NewCreateRequest(name string, opts runOptions) *api.CreateRequest {
 }
 
 func normalizeFilePath(fp string) string {
-	return strings.NewReplacer(
-		"\\ ", " ", // Escaped space
-		"\\(", "(", // Escaped left parenthesis
-		"\\)", ")", // Escaped right parenthesis
-		"\\[", "[", // Escaped left square bracket
-		"\\]", "]", // Escaped right square bracket
-		"\\{", "{", // Escaped left curly brace
-		"\\}", "}", // Escaped right curly brace
-		"\\$", "$", // Escaped dollar sign
-		"\\&", "&", // Escaped ampersand
-		"\\;", ";", // Escaped semicolon
-		"\\'", "'", // Escaped single quote
-		"\\\\", "\\", // Escaped backslash
-		"\\*", "*", // Escaped asterisk
-		"\\?", "?", // Escaped question mark
-		"\\~", "~", // Escaped tilde
-	).Replace(fp)
+	// Only an unescaped leading tilde means the home directory. A dragged
+	// path like \~/file.png is a literal directory named "~".
+	expandTilde := fp == "~" || strings.HasPrefix(fp, "~/") || strings.HasPrefix(fp, `~\`)
+	// On Windows, '\' is a separator. Characters that are legal in a Windows
+	// name and were not historically unescaped must stay escaped there, so
+	// C:\photos\!vacation\a.jpg and C:\proj\@scope\logo.png keep their slashes.
+	// Unix drag-and-drop still unescapes those bytes.
+	windowsPath := isWindowsPath(fp)
+	// Linux drag-and-drop writes an embedded apostrophe as the four-character
+	// sequence '\'' (end quote, escaped quote, start quote). Collapse that
+	// before backslash unescaping so it becomes one apostrophe, not three.
+	fp = strings.ReplaceAll(fp, `'\''`, `'`)
+	fp = unescapeShellMetacharacters(fp, windowsPath)
+	if !expandTilde {
+		return fp
+	}
+	return expandLeadingTilde(fp)
+}
+
+func isWindowsPath(fp string) bool {
+	if strings.HasPrefix(fp, `\\`) {
+		return true
+	}
+	return len(fp) >= 3 && isASCIILetter(fp[0]) && fp[1] == ':' && (fp[2] == '\\' || fp[2] == '/')
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// shellUnescape reports whether a backslash before c is a drag-and-drop
+// escape. Letters and digits are never escapes, so Windows separators such
+// as \path stay intact. windowsPath limits the set to characters the
+// previous replacer already unescaped.
+func shellUnescape(c byte, windowsPath bool) bool {
+	switch c {
+	case ' ', '\\', '(', ')', '[', ']', '{', '}', '$', '&', ';', '\'', '*', '?', '~':
+		return true
+	}
+	if windowsPath {
+		return false
+	}
+	switch c {
+	case '\t', '!', '"', '#', '%', ':', '<', '>', '@', '^', '`', '|':
+		return true
+	default:
+		return false
+	}
+}
+
+func unescapeShellMetacharacters(s string, windowsPath bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && shellUnescape(s[i+1], windowsPath) {
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func expandLeadingTilde(fp string) string {
+	if fp != "~" && !strings.HasPrefix(fp, "~/") && !strings.HasPrefix(fp, `~\`) {
+		return fp
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return fp
+	}
+	if fp == "~" {
+		return home
+	}
+	return filepath.Join(home, fp[2:])
 }
 
 func extractFileNames(input string) []string {
-	// Regex to match file paths starting with optional drive letter, / ./ \ or .\ and include escaped or unescaped spaces (\ or %20)
-	// and followed by more characters and a file extension
-	// This will capture non filename strings, but we'll check for file existence to remove mismatches
-	regexPattern := `(?:[a-zA-Z]:)?(?:\./|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b`
+	// Regex to match file paths starting with optional drive letter, ~/ , / ./ \ or .\
+	// and include escaped or unescaped spaces. A space followed by / is left
+	// outside the match so a slash-word such as "and/or" cannot swallow a
+	// later absolute path (#9979). Non-paths are dropped by the existence check.
+	regexPattern := `(?:(?:[a-zA-Z]:)?(?:\./|/|\\)|~[/\\])(?:\\ |\S| [^\s/])+?\.(?i:jpg|jpeg|png|webp|wav)\b`
 	re := regexp.MustCompile(regexPattern)
 
 	return re.FindAllString(input, -1)
