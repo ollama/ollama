@@ -1385,8 +1385,7 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 		})
 	}
 
-	// The message comes before the function calls, as when streaming. A
-	// response with neither still gets an empty message.
+	// Preserve an empty assistant message when there is no text or tool call.
 	if chatResponse.Message.Content != "" || len(chatResponse.Message.ToolCalls) == 0 {
 		output = append(output, ResponsesOutputItem{
 			ID:     itemID,
@@ -1611,8 +1610,6 @@ func (c *ResponsesStreamConverter) Process(r api.ChatResponse) []ResponsesStream
 		events = append(events, c.processThinking(r.Message.Thinking)...)
 	}
 
-	// Text in a chunk comes before the chunk's tool calls, which close its
-	// message item. Text after a tool call starts a new message item.
 	if r.Message.Content != "" {
 		events = append(events, c.processTextContent(r.Message.Content)...)
 	}
@@ -2124,7 +2121,6 @@ func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []Respo
 	// Finish reasoning if not done
 	events = append(events, c.finishReasoning()...)
 
-	// Close the message item if one is still open
 	if c.contentStarted {
 		// response.output_text.done
 		events = append(events, c.newEvent("response.output_text.done", map[string]any{
