@@ -70,7 +70,9 @@ var prequantPatterns = []prequantPattern{
 		weightDtypes:     []string{"F8_E4M3", "F8_E4M3FN"},
 		repackWeight:     true,
 		scaleSuffix:      ".weight_scale",
-		scaleDtypes:      []string{"U8"},
+		// FP8 publishers ship block scales as U8, but some export the same
+		// layout with an F32 scale tensor; both are the loader's mxfp8 scale.
+		scaleDtypes:      []string{"U8", "F32"},
 		forceQuantType:   "mxfp8",
 		defaultGroupSize: "32",
 	},
