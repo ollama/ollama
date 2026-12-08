@@ -384,27 +384,22 @@ export async function* sendMessage(
     signal,
   });
 
+  const events = parseJsonlFromResponse<
+    ChatEventUnion | { eventName?: undefined; error?: unknown }
+  >(response);
   let terminalEventReceived = false;
   try {
-    for await (const event of parseJsonlFromResponse<ChatEventUnion>(
-      response,
-    )) {
-      // A handler that fails after it starts writing, or before it writes
-      // anything, sends {"error": "..."} without an event name.
-      const bareError = event.eventName
-        ? undefined
-        : (event as { error?: unknown }).error;
-      if (typeof bareError === "string") {
-        if (!terminalEventReceived) {
-          terminalEventReceived = true;
-          yield new ErrorEvent({ eventName: "error", error: bareError });
-        }
+    for await (const event of events) {
+      // The handler can also send an error without an event name.
+      if (!event.eventName && typeof event.error === "string") {
+        if (terminalEventReceived) continue;
+        terminalEventReceived = true;
+        yield new ErrorEvent({ eventName: "error", error: event.error });
         continue;
       }
 
-      if (event.eventName === "done" || event.eventName === "error") {
-        terminalEventReceived = true;
-      }
+      terminalEventReceived ||=
+        event.eventName === "done" || event.eventName === "error";
       switch (event.eventName) {
         case "download":
           yield new DownloadEvent(event);
@@ -418,11 +413,7 @@ export async function* sendMessage(
       }
     }
   } catch (error) {
-    // Reading the stream throws when the connection resets, and when the
-    // request is cancelled.
-    if (terminalEventReceived || signal?.aborted) {
-      return;
-    }
+    if (terminalEventReceived || signal?.aborted) return;
     console.error("chat stream failed", error);
   }
 

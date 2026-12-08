@@ -648,7 +648,6 @@ func (s *Server) getError(err error) responses.ErrorEvent {
 			Code:      "offline_download_error",
 		}
 	case errors.Is(err, io.ErrUnexpectedEOF):
-		// The model stream closed before it reported that it was done.
 		return responses.ErrorEvent{
 			EventName: "error",
 			Error:     "The response was interrupted. Click “edit” on your last message, then send it again.",
