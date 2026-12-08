@@ -183,11 +183,37 @@ func speechPieces(ctx context.Context, r io.Reader) <-chan string {
 	return pieces
 }
 
+// paragraphBreak returns the index where the last paragraph break starts:
+// two consecutive line breaks, where each break is LF or CRLF. It returns
+// -1 when there is no paragraph break. The cut lands at the start of the
+// break so the whole separator stays in the remaining text.
+func paragraphBreak(text string) int {
+	// Both "\n" and "\r\n" end with "\n", so the second line break of a
+	// paragraph break ends at the last "\n" in text, or at an earlier one
+	// when the text after it holds no paragraph break.
+	for j := strings.LastIndexByte(text, '\n'); j > 0; j = strings.LastIndexByte(text[:j], '\n') {
+		s2 := j
+		if text[j-1] == '\r' {
+			s2 = j - 1
+		}
+		// The first line break ends where the second one starts.
+		if text[s2-1] != '\n' {
+			continue
+		}
+		s1 := s2 - 1
+		if s1 > 0 && text[s1-1] == '\r' {
+			s1--
+		}
+		return s1
+	}
+	return -1
+}
+
 // speechCut returns where text can be cut so the part before it is spoken
 // now: after the last paragraph break or sentence end, once a paragraph or at
 // least minSpeechPiece characters have arrived. It returns 0 to wait.
 func speechCut(text string) int {
-	para := strings.LastIndex(text, "\n\n")
+	para := paragraphBreak(text)
 	cut := max(para, lastSentenceEnd(text))
 	if para > 0 || (cut > 0 && utf8.RuneCountInString(text[:cut]) >= minSpeechPiece) {
 		return cut
