@@ -22,7 +22,8 @@ const rescoreSlice = 256
 
 // head4Scores returns x [rows, width] times an affine 4-bit weight
 // [columns, width/8] (scales and biases [columns, width/groupSize]) as FP32
-// [rows, columns], for rows <= 8. The arithmetic is not MLX's.
+// [rows, columns], for rows <= 8. The arithmetic is not MLX's. It returns nil
+// when Metal declines the launch.
 func head4Scores(x, weight, scales, biases *mlx.Array, groupSize int) *mlx.Array {
 	rows, width, columns := x.Dim(0), x.Dim(1), weight.Dim(0)
 	if rows < 1 || rows > 8 || width%256 != 0 || weight.Dim(1)*8 != width || groupSize%8 != 0 {
@@ -33,7 +34,7 @@ func head4Scores(x, weight, scales, biases *mlx.Array, groupSize int) *mlx.Array
 		perSimdgroup = 32 / rows
 	}
 	span := perSimdgroup * simdgroups
-	return head4Kernel.Run(mlx.KernelLaunch{
+	out, ok := head4Kernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{x, weight, scales, biases},
 		DTypes: []mlx.KernelDTypeArg{{Name: "XT", DType: x.DType()}, {Name: "ST", DType: scales.DType()}},
 		Ints:   []mlx.KernelIntArg{{Name: "Rows", Value: rows}, {Name: "Width", Value: width}, {Name: "Columns", Value: perSimdgroup}, {Name: "GroupSize", Value: groupSize}},
@@ -42,17 +43,22 @@ func head4Scores(x, weight, scales, biases *mlx.Array, groupSize int) *mlx.Array
 		},
 		Grid:        [3]int{(columns + span - 1) / span * 32 * simdgroups, 1, 1},
 		ThreadGroup: [3]int{32 * simdgroups, 1, 1},
-	})[0]
+	})
+	if !ok {
+		return nil
+	}
+	return out[0]
 }
 
 // headRescore returns FP32 [rows, columns] logits: for every token
 // whose score is at least its row's threshold, x times the BF16 weight row
 // softcapped exactly as ShortMatmulSoftcap does; -inf for every other token.
+// It returns nil when Metal declines the launch.
 func headRescore(scores, threshold, x, weight *mlx.Array, cap float32) *mlx.Array {
 	rows, columns := scores.Dim(0), scores.Dim(1)
 	slice, simdgroups := rescoreSlice, 8
 	slices := (columns + slice - 1) / slice
-	return headRescoreKernel.Run(mlx.KernelLaunch{
+	out, ok := headRescoreKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{scores, threshold, x, weight},
 		DTypes: []mlx.KernelDTypeArg{{Name: "XT", DType: x.DType()}},
 		Ints: []mlx.KernelIntArg{
@@ -66,7 +72,11 @@ func headRescore(scores, threshold, x, weight *mlx.Array, cap float32) *mlx.Arra
 		},
 		Grid:        [3]int{(slices + simdgroups - 1) / simdgroups * 32 * simdgroups, rows, 1},
 		ThreadGroup: [3]int{32 * simdgroups, 1, 1},
-	})[0]
+	})
+	if !ok {
+		return nil
+	}
+	return out[0]
 }
 
 var head4Kernel = mlx.NewKernel(mlx.KernelSpec{
