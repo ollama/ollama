@@ -21,6 +21,17 @@ func TestSetWiredLimitRejectsOversizeWithoutChangingLimit(t *testing.T) {
 	})
 }
 
+func TestResourceLimit(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		if !MetalIsAvailable() {
+			t.Skip("requires Metal")
+		}
+		if limit, err := ResourceLimit(); err != nil || limit <= 0 {
+			t.Fatalf("ResourceLimit() = %d, %v", limit, err)
+		}
+	})
+}
+
 func checkWiredLimitRejectsOversize() (err error) {
 	maxRecommended, err := MaxRecommendedWorkingSetSize()
 	if err != nil {

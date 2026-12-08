@@ -76,6 +76,9 @@ type batchScheduler struct {
 	snapshotWorkspace int64
 	snapshotTimer     *time.Timer
 	memory            memoryObserver
+
+	// Half of MLX's resource limit, or -1 if there is none. Zero until read.
+	arrayLimit int
 }
 
 // memoryObserver samples host memory for history retention. Tests substitute

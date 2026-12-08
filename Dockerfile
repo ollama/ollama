@@ -296,16 +296,21 @@ COPY --from=build /go/src/github.com/ollama/ollama/build/go-license/lib/ollama/G
 FROM ubuntu:24.04
 ARG APT_MIRROR=http://archive.ubuntu.com/ubuntu
 ARG APT_PORTS_MIRROR=http://ports.ubuntu.com/ubuntu-ports
-RUN sed -i \
-        -e "s|http://archive.ubuntu.com/ubuntu|$APT_MIRROR|g" \
-        -e "s|http://ports.ubuntu.com/ubuntu-ports|$APT_PORTS_MIRROR|g" \
-        /etc/apt/sources.list.d/ubuntu.sources \
-    && apt-get update \
-    && apt-get install -y ca-certificates libvulkan1 libopenblas0 \
-    && sed -i \
-        -e "s|$APT_MIRROR|http://archive.ubuntu.com/ubuntu|g" \
-        -e "s|$APT_PORTS_MIRROR|http://ports.ubuntu.com/ubuntu-ports|g" \
-        /etc/apt/sources.list.d/ubuntu.sources \
+# apt never abandons a slow mirror, so bound the mirror attempt and fall back to upstream.
+RUN sources=/etc/apt/sources.list.d/ubuntu.sources \
+    && packages="ca-certificates libvulkan1 libopenblas0" \
+    && cp "$sources" /tmp/ubuntu.sources \
+    && fetch() { \
+        sed -e "s|http://archive.ubuntu.com/ubuntu|$1|g" \
+            -e "s|http://ports.ubuntu.com/ubuntu-ports|$2|g" \
+            /tmp/ubuntu.sources >"$sources" \
+        && timeout "$3" apt-get -o APT::Update::Error-Mode=any update \
+        && timeout "$3" apt-get install -y --download-only $packages; \
+    } \
+    && { fetch "$APT_MIRROR" "$APT_PORTS_MIRROR" 120 \
+        || fetch http://archive.ubuntu.com/ubuntu http://ports.ubuntu.com/ubuntu-ports 0; } \
+    && apt-get install -y $packages \
+    && mv /tmp/ubuntu.sources "$sources" \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=image-archive /bin /usr/bin

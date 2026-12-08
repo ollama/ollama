@@ -1882,24 +1882,26 @@ func pullModelWithProgress(ctx context.Context, client *api.Client, name, runner
 type generateContextKey string
 
 type runOptions struct {
-	Model          string
-	Runner         string
-	ParentModel    string
-	LoadedMessages []api.Message
-	Prompt         string
-	Messages       []api.Message
-	WordWrap       bool
-	Format         string
-	System         string
-	Images         []api.ImageData
-	Options        map[string]any
-	MultiModal     bool
-	KeepAlive      *api.Duration
-	Think          *api.ThinkValue
-	HideThinking   bool
-	ShowConnect    bool
-	Decision       bool
-	Questions      *api.SystemOneQuestions
+	Model            string
+	Runner           string
+	ParentModel      string
+	LoadedMessages   []api.Message
+	Prompt           string
+	Messages         []api.Message
+	WordWrap         bool
+	Format           string
+	System           string
+	Images           []api.ImageData
+	Options          map[string]any
+	MultiModal       bool
+	KeepAlive        *api.Duration
+	Think            *api.ThinkValue
+	ThinkingControls *model.Thinking
+	NoThinking       bool
+	HideThinking     bool
+	ShowConnect      bool
+	Decision         bool
+	Questions        *api.SystemOneQuestions
 }
 
 func (r runOptions) Copy() runOptions {
@@ -1936,30 +1938,40 @@ func (r runOptions) Copy() runOptions {
 	}
 
 	return runOptions{
-		Model:          r.Model,
-		Runner:         r.Runner,
-		ParentModel:    r.ParentModel,
-		LoadedMessages: loadedMessages,
-		Prompt:         r.Prompt,
-		Messages:       messages,
-		WordWrap:       r.WordWrap,
-		Format:         r.Format,
-		System:         r.System,
-		Images:         images,
-		Options:        opts,
-		MultiModal:     r.MultiModal,
-		KeepAlive:      r.KeepAlive,
-		Think:          think,
-		HideThinking:   r.HideThinking,
-		ShowConnect:    r.ShowConnect,
-		Decision:       r.Decision,
-		Questions:      r.Questions,
+		Model:            r.Model,
+		Runner:           r.Runner,
+		ParentModel:      r.ParentModel,
+		LoadedMessages:   loadedMessages,
+		Prompt:           r.Prompt,
+		Messages:         messages,
+		WordWrap:         r.WordWrap,
+		Format:           r.Format,
+		System:           r.System,
+		Images:           images,
+		Options:          opts,
+		MultiModal:       r.MultiModal,
+		KeepAlive:        r.KeepAlive,
+		Think:            think,
+		ThinkingControls: r.ThinkingControls.Clone(),
+		NoThinking:       r.NoThinking,
+		HideThinking:     r.HideThinking,
+		ShowConnect:      r.ShowConnect,
+		Decision:         r.Decision,
+		Questions:        r.Questions,
 	}
 }
 
 func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 	opts.ParentModel = info.Details.ParentModel
 	opts.LoadedMessages = slices.Clone(info.Messages)
+	opts.ThinkingControls = nil
+	if info.Thinking.Valid() {
+		opts.ThinkingControls = info.Thinking.Clone()
+	}
+	opts.NoThinking = len(info.Capabilities) > 0 && !slices.Contains(info.Capabilities, model.CapabilityThinking)
+	if opts.ThinkingControls != nil && len(opts.ThinkingControls.Values) == 1 && opts.ThinkingControls.Supports(false) {
+		opts.NoThinking = true
+	}
 	opts.MultiModal = slices.Contains(info.Capabilities, model.CapabilityVision) ||
 		slices.Contains(info.Capabilities, model.CapabilityAudio)
 
