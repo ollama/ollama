@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -232,6 +233,14 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 
 	resp, err := makeRequest(ctx, method, requestURL, headers, io.TeeReader(sr, io.MultiWriter(w, md5sum)), opts)
 	if err != nil {
+		// The registry may have accepted the part even though its response
+		// was lost (e.g. the connection dropped after the PATCH was
+		// committed). Check the session offset before rolling back, so a
+		// retry does not replay a range the registry already committed and
+		// fail with 404 BLOB_UPLOAD_INVALID.
+		if method == http.MethodPatch && b.maybeAcceptPart(ctx, w, requestURL, part, opts) {
+			return nil
+		}
 		w.Rollback()
 		return err
 	}
@@ -289,6 +298,12 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 		opts.Token = token
 		fallthrough
 	case resp.StatusCode >= http.StatusBadRequest:
+		// A 404 here can mean a previous attempt was accepted but its
+		// response was lost: the registry has advanced past this range.
+		// Check the session offset before failing the retry.
+		if method == http.MethodPatch && resp.StatusCode == http.StatusNotFound && b.maybeAcceptPart(ctx, w, requestURL, part, opts) {
+			return nil
+		}
 		w.Rollback()
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
@@ -304,6 +319,109 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 
 	part.Hash = md5sum
 	return nil
+}
+
+// maybeAcceptPart checks whether the registry has already accepted part and,
+// if so, records it as uploaded so the caller does not replay the same
+// Content-Range. It returns true when the part is now considered uploaded.
+func (b *blobUpload) maybeAcceptPart(ctx context.Context, w *progressWriter, requestURL *url.URL, part *blobUploadPart, opts *registryOptions) bool {
+	nextURL, accepted, err := b.uploadedPartStatus(ctx, requestURL, part, opts)
+	if err != nil || !accepted {
+		return false
+	}
+
+	h, err := b.hashPart(part)
+	if err != nil {
+		return false
+	}
+
+	// Roll back this attempt's progress, then credit the full part: the
+	// registry already has the bytes even if this attempt sent only some of
+	// them before the registry answered.
+	w.Rollback()
+	w.Completed.Add(part.Size)
+	part.Hash = h
+	b.nextURL <- nextURL
+	return true
+}
+
+// uploadedPartStatus queries the registry for the current offset of an
+// in-progress chunked upload, as described by the OCI Distribution spec: a
+// GET on the upload URL answers 204 with a Range header of the form
+// "0-<last accepted byte>". It reports whether part has been fully accepted
+// and the next upload URL from the response.
+func (b *blobUpload) uploadedPartStatus(ctx context.Context, requestURL *url.URL, part *blobUploadPart, opts *registryOptions) (*url.URL, bool, error) {
+	resp, err := makeRequest(ctx, http.MethodGet, requestURL, nil, nil, opts)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	nextURL := requestURL
+	location := resp.Header.Get("Docker-Upload-Location")
+	if location == "" {
+		location = resp.Header.Get("Location")
+	}
+	if location != "" {
+		if u, err := url.Parse(location); err == nil {
+			nextURL = requestURL.ResolveReference(u)
+		}
+	}
+
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		// continue below
+	case http.StatusNotFound:
+		// The upload session is gone; the part was not accepted.
+		return nextURL, false, nil
+	default:
+		return nextURL, false, fmt.Errorf("unexpected status %s checking upload status", resp.Status)
+	}
+
+	end, err := parseUploadRange(resp.Header.Get("Range"))
+	if err != nil {
+		return nextURL, false, err
+	}
+
+	// Range is cumulative from the start of the upload, so the part is
+	// accepted once the last accepted byte reaches the end of this part.
+	return nextURL, end >= part.Offset+part.Size-1, nil
+}
+
+// parseUploadRange parses a Distribution "Range" header of the form
+// "0-<last>", returning the last accepted byte offset, or -1 when the
+// registry has not accepted any bytes yet.
+func parseUploadRange(v string) (int64, error) {
+	if v == "" {
+		return -1, nil
+	}
+
+	start, end, ok := strings.Cut(v, "-")
+	if !ok || start != "0" {
+		return -1, fmt.Errorf("unexpected upload Range %q", v)
+	}
+	if end == "" {
+		return -1, nil
+	}
+
+	n, err := strconv.ParseInt(end, 10, 64)
+	if err != nil {
+		return -1, fmt.Errorf("unexpected upload Range %q: %w", v, err)
+	}
+	return n, nil
+}
+
+// hashPart recomputes the MD5 of a part from the local blob file. It is used
+// when the registry accepted a part whose response was lost, so the hash
+// computed while sending it is no longer available.
+func (b *blobUpload) hashPart(part *blobUploadPart) (hash.Hash, error) {
+	h := md5.New()
+	sr := io.NewSectionReader(b.file, part.Offset, part.Size)
+	if _, err := io.Copy(h, sr); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 func (b *blobUpload) acquire() {
