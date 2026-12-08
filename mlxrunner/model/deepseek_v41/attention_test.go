@@ -84,6 +84,98 @@ func TestAttentionBatchesDifferentCacheLengths(t *testing.T) {
 	})
 }
 
+func TestWindowOnlyCachesBoundedAndBatchIndependent(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const width = 32
+		identity := make([]float32, width*width)
+		for i := range width {
+			identity[i*width+i] = 1
+		}
+		weight := mlx.FromValues(identity, width, width)
+		packed, scales, _ := mlx.Quantize(weight, 32, 8, "mxfp8")
+		output, err := newGroupedOutput(packed, scales, 1, width, width)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gain := make([]float32, width)
+		for i := range gain {
+			gain[i] = 1
+		}
+		norm := nn.NewRMSNorm(mlx.FromValues(gain, width), 1e-6)
+		layer := &transformerLayer{Attention: &latentAttention{
+			QueryLow: nn.NewLinear(weight, nil), QueryHigh: nn.NewLinear(weight, nil),
+			KeyValue: nn.NewLinear(weight, nil), OutputLow: output, OutputHigh: nn.NewLinear(weight, nil),
+			QueryNorm: norm, KeyNorm: norm, Sink: mlx.Zeros(mlx.DTypeFloat32, 1),
+			Frequencies: []float32{1}, Heads: 1, HeadWidth: width, Window: 3,
+		}}
+		vectors := func(values ...float32) *mlx.Array {
+			data := make([]float32, len(values)*width)
+			for i, value := range values {
+				data[i*width] = value
+				data[i*width+1] = value / 2
+			}
+			return mlx.FromValues(data, 1, len(values), width)
+		}
+		seed := func(c cache.Cache, values ...float32) {
+			b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, len(values)), SeqOffsets: []int32{0}, SeqQueryLens: []int32{int32(len(values))}}
+			positions := make([]int32, len(values))
+			for i := range positions {
+				positions[i] = int32(i)
+			}
+			layer.attend(vectors(values...), mlx.FromValues(positions, 1, len(values)), b, c, []*sparseState{{}})
+		}
+		full := []cache.Cache{cache.NewKVCache(), cache.NewKVCache()}
+		bounded := []cache.Cache{cache.NewOrderedWindowKVCache(3), cache.NewOrderedWindowKVCache(3)}
+		defer func() {
+			for _, c := range append(full, bounded...) {
+				c.Free()
+			}
+		}()
+		longPrefix := make([]float32, 300)
+		for i := range longPrefix {
+			longPrefix[i] = float32(i+1) / 100
+		}
+		seed(full[0], longPrefix...)
+		seed(full[1], 6, 7)
+		seed(bounded[0], longPrefix...)
+		seed(bounded[1], 6, 7)
+		fullRows, err := cache.Batch([][]cache.Cache{{full[0]}, {full[1]}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		boundedRows, err := cache.Batch([][]cache.Cache{{bounded[0]}, {bounded[1]}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 2, 1), SeqOffsets: []int32{300, 2}, SeqQueryLens: []int32{1, 1}}
+		input := mlx.Concatenate([]*mlx.Array{vectors(8), vectors(9)}, 0)
+		positions := mlx.FromValues([]int32{300, 2}, 2, 1)
+		want := layer.attend(input, positions, b, fullRows[0], []*sparseState{{}, {}})
+		got := layer.attend(input, positions, b, boundedRows[0], []*sparseState{{}, {}})
+		mlx.Eval(got, want)
+		compareFloats(t, "window-only mixed-offset batch", got.Floats(), want.Floats(), 1e-4)
+		if got := bounded[0].State()[0].Dim(2); got > 4 {
+			t.Fatalf("long-prompt row retained %d tokens after decode, window 3", got)
+		}
+	})
+}
+
+func TestNewCachesSelectsWindowOnlyLayers(t *testing.T) {
+	m := &Model{Config: &Config{CompressRatios: []int{0, 2, 0}, SlidingWindow: 128}, Layers: make([]*transformerLayer, 3)}
+	caches := m.NewCaches()
+	defer func() {
+		for _, c := range caches {
+			c.Free()
+		}
+	}()
+	for i, c := range caches {
+		_, rotating := c.(*cache.RotatingKVCache)
+		if want := i == 0 || i == 2; rotating != want {
+			t.Errorf("cache %d = %T, want rotating %v", i, c, want)
+		}
+	}
+}
+
 func TestCompressorCarriesPartialGroupAcrossChunks(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		identity := make([]float32, 16)

@@ -92,7 +92,7 @@ func (l *transformerLayer) attend(input, positions *mlx.Array, b *batch.Batch, s
 			source = histories[i].K()
 			raw := source.Slice(mlx.Slice(), mlx.Slice(0, 1), mlx.Slice(), mlx.Slice())
 			keyHistory = mlx.Transpose(raw, 0, 2, 1, 3)
-			keyStart = 0
+			keyStart = int(b.SeqOffsets[i]+b.SeqQueryLens[i]) - source.Dim(2)
 		} else {
 			source = mlx.Transpose(row(keys, i), 0, 2, 1, 3)
 		}

@@ -18,6 +18,7 @@ func init() {
 	model.Register("DeepseekV41ForCausalLM", func(root *model.Root) (model.Model, error) {
 		return NewModel(root)
 	})
+	model.RegisterHostBackedTensors("DeepseekV41ForCausalLM", HostBackedTensorNames)
 }
 
 var (
@@ -226,9 +227,14 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 
 func (m *Model) NewCaches() []cache.Cache {
 	states := make([]cache.Cache, len(m.Layers)+1)
-	for i := range states {
-		states[i] = cache.NewKVCache()
+	for i := range m.Layers {
+		if m.Config.CompressRatios[i] == 0 {
+			states[i] = cache.NewOrderedWindowKVCache(m.Config.SlidingWindow)
+		} else {
+			states[i] = cache.NewKVCache()
+		}
 	}
+	states[len(m.Layers)] = cache.NewKVCache()
 	return states
 }
 

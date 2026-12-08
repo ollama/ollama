@@ -5,8 +5,6 @@ import (
 
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlxrunner/model"
-	"github.com/ollama/ollama/mlxrunner/model/deepseek_v41"
-	"github.com/ollama/ollama/mlxrunner/model/qwen4_exp"
 )
 
 // modelGPUBytes excludes tensor layers the model will read from host storage.
@@ -31,13 +29,8 @@ func modelGPUBytes(m *manifest.Manifest) (uint64, error) {
 	if len(config.Architectures) != 1 {
 		return total, nil
 	}
-	var selectHostTensors func(*model.Root) ([]string, error)
-	switch config.Architectures[0] {
-	case "DeepseekV41ForCausalLM":
-		selectHostTensors = deepseek_v41.HostBackedTensorNames
-	case "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration":
-		selectHostTensors = qwen4_exp.HostBackedTensorNames
-	default:
+	selectHostTensors, ok := model.HostBackedTensorSelector(config.Architectures[0])
+	if !ok {
 		return total, nil
 	}
 	root, err := model.OpenManifest(m)

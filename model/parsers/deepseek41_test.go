@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
 func TestDeepSeekV41ParserEverySplit(t *testing.T) {
@@ -72,6 +73,24 @@ func TestDeepSeekV41ParserChatAndIncompleteCall(t *testing.T) {
 	p.Init(nil, nil, &api.ThinkValue{Value: false})
 	if _, _, _, err := p.Add("<｜DSML｜ calls><｜DSML｜ invoke name=\"x\">", true); err == nil {
 		t.Fatal("incomplete tool block accepted")
+	}
+}
+
+func TestDeepSeekV41ParserDecodedToolToken(t *testing.T) {
+	tok, err := tokenizer.LoadFromBytes([]byte(`{
+		"model":{"type":"BPE","vocab":{},"merges":[]},
+		"added_tokens":[{"id":0,"content":"｜DSML｜","special":true}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &DeepSeekV41Parser{}
+	p.Init(nil, nil, &api.ThinkValue{Value: false})
+	text := "<" + tok.Decode([]int32{0}) + " calls><" + tok.Decode([]int32{0}) + " invoke name=\"clock\"></" +
+		tok.Decode([]int32{0}) + " invoke></" + tok.Decode([]int32{0}) + " calls>"
+	content, thinking, calls, err := p.Add(text, true)
+	if err != nil || content != "" || thinking != "" || len(calls) != 1 || calls[0].Function.Name != "clock" {
+		t.Fatalf("decoded tool call = %q, %q, %+v, %v", content, thinking, calls, err)
 	}
 }
 
