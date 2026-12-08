@@ -47,6 +47,9 @@ type MinistralParser struct {
 	callIndex          int
 	hasThinkingSupport bool
 	pendingToolName    string // stores tool name while collecting args
+	// trimLeadingContent drops whitespace at the start of the answer that
+	// follows [/THINK], even when that whitespace arrives in later chunks.
+	trimLeadingContent bool
 }
 
 func (p *MinistralParser) HasToolSupport() bool {
@@ -120,6 +123,15 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 
 	switch p.state {
 	case ministralCollectingContent:
+		if p.trimLeadingContent {
+			trimmed := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(trimmed)
+			if trimmed == "" {
+				return events, false
+			}
+			p.trimLeadingContent = false
+		}
 		bufStr := p.buffer.String()
 
 		// Check for [TOOL_CALLS] tag
@@ -195,6 +207,7 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 				events = append(events, ministralEventThinking{thinking: thinkingContent})
 			}
 			p.state = ministralCollectingContent
+			p.trimLeadingContent = true
 			return events, true
 		}
 
