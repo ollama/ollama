@@ -383,7 +383,11 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 		defer resp.Body.Close()
 
 		n, err := io.CopyN(w, io.TeeReader(resp.Body, part), part.Size-part.Completed.Load())
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		// When ctx is canceled (by the stall watchdog, another part failing,
+		// or the caller), net/http reports the context's cause rather than
+		// context.Canceled, so check ctx itself. The n bytes already written
+		// are valid and are kept so the retry resumes after them.
+		if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.ErrUnexpectedEOF) {
 			// rollback progress
 			b.Completed.Add(-n)
 			return err
