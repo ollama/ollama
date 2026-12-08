@@ -1,9 +1,9 @@
 package inkling2
 
 // A two-stage vocabulary head. A 4-bit copy of the head scores every token for
-// up to eight rows in one pass; only tokens within a margin of each row's 4-bit
-// top k are recomputed with the BF16 head, in the same arithmetic as
-// ShortMatmulSoftcap, and every other logit is -inf.
+// up to twoStageHeadRows rows in one pass; only tokens within a margin of each
+// row's 4-bit top k are recomputed with the BF16 head, in the same arithmetic
+// as ShortMatmulSoftcap, and every other logit is -inf.
 
 import (
 	"math"
