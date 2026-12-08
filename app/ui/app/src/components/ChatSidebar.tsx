@@ -283,7 +283,7 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
         ref={scrollRef}
         className="flex flex-1 flex-col px-4 py-1 overflow-y-auto overscroll-auto scrollbar-gutter"
       >
-        {error && !data ? (
+        {error && sortedChats.length === 0 ? (
           <div className="px-2 pt-4 text-sm text-red-500">
             Error loading chats
           </div>
