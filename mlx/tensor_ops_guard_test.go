@@ -38,8 +38,12 @@ func TestTensorOpsKernelBuildFailureDeclines(t *testing.T) {
 					ThreadGroup: [3]int{4, 1, 1},
 				}
 				kernel := func(name, header, source string) *Kernel {
-					return NewKernel(KernelSpec{Name: name + "_" + tc.name, Inputs: []string{"x"}, Outputs: []string{"y"},
-						Metal: KernelSource{Header: header, Source: source}})
+					return NewKernel(KernelSpec{
+						Name:    name + "_" + tc.name,
+						Inputs:  []string{"x"},
+						Outputs: []string{"y"},
+						Metal:   KernelSource{Header: header, Source: source},
+					})
 				}
 				want := []float32{2, 4, 6, 8}
 				check := func(label string, out *Array) {
