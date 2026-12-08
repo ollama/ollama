@@ -215,6 +215,12 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	defer response.Body.Close()
 
 	scanner := bufio.NewScanner(response.Body)
+	var newlineTerminated bool
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		newlineTerminated = advance > 0 && data[advance-1] == '\n'
+		return advance, token, err
+	})
 	// increase the buffer size to avoid running out of space
 	scanBuf := make([]byte, 0, maxBufferSize)
 	scanner.Buffer(scanBuf, maxBufferSize)
@@ -232,6 +238,10 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 					Status:       response.Status,
 					ErrorMessage: string(bts),
 				}
+			}
+			// Scanner can yield a partial final line after a read failure.
+			if readErr := scanner.Err(); !newlineTerminated && readErr != nil {
+				return readErr
 			}
 			return errors.New(string(bts))
 		}

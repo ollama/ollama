@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func TestClientFromEnvironment(t *testing.T) {
@@ -195,31 +196,78 @@ func TestClientStream(t *testing.T) {
 }
 
 func TestClientStreamReportsReadErrors(t *testing.T) {
-	client := NewClient(
-		&url.URL{Scheme: "http", Host: "example.com"},
-		&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			body := failingReader{
-				data: []byte(`{"message":{"content":"partial"}}` + "\n"),
-				err:  io.ErrUnexpectedEOF,
-			}
-
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Status:     "200 OK",
-				Body:       io.NopCloser(&body),
-				Header:     make(http.Header),
-			}, nil
-		})},
-	)
-
-	err := client.stream(t.Context(), http.MethodPost, "/api/chat", nil, func([]byte) error {
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected stream read error")
+	const record = `{"message":{"content":"partial"}}`
+	const fragment = `{"done":tr`
+	testCases := []struct {
+		name        string
+		body        string
+		readErr     error
+		wantErr     error
+		wantMessage string
+	}{
+		{
+			name:    "between records",
+			body:    record + "\n",
+			readErr: io.ErrUnexpectedEOF,
+			wantErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:    "inside final record",
+			body:    record + "\n" + fragment,
+			readErr: io.ErrUnexpectedEOF,
+			wantErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:    "valid final record without newline",
+			body:    record,
+			readErr: io.ErrUnexpectedEOF,
+			wantErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:        "malformed terminated record before read error",
+			body:        record + "\n" + fragment + "\n",
+			readErr:     io.ErrUnexpectedEOF,
+			wantMessage: fragment,
+		},
+		{
+			name:        "malformed record at clean EOF",
+			body:        record + "\n" + fragment,
+			readErr:     io.EOF,
+			wantMessage: fragment,
+		},
 	}
-	if !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
-		t.Fatalf("expected unexpected EOF, got %v", err)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewClient(
+				&url.URL{Scheme: "http", Host: "example.com"},
+				&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					body := iotest.DataErrReader(&failingReader{
+						data: []byte(tc.body),
+						err:  tc.readErr,
+					})
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+				})},
+			)
+
+			var callbacks int
+			err := client.Chat(t.Context(), &ChatRequest{Model: "test-model"}, func(resp ChatResponse) error {
+				callbacks++
+				if resp.Message.Content != "partial" {
+					t.Errorf("callback content = %q, want partial", resp.Message.Content)
+				}
+				return nil
+			})
+			if callbacks != 1 {
+				t.Errorf("callback count = %d, want 1", callbacks)
+			}
+			if tc.wantMessage != "" {
+				if err == nil || err.Error() != tc.wantMessage {
+					t.Errorf("error = %v, want %q", err, tc.wantMessage)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Errorf("error = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 
