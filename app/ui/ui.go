@@ -650,7 +650,8 @@ func (s *Server) getError(err error) responses.ErrorEvent {
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return responses.ErrorEvent{
 			EventName: "error",
-			Error:     "The response was interrupted. Click “edit” on your last message, then send it again.",
+			Error:     "The request was interrupted.",
+			Code:      "response_interrupted",
 		}
 	case errors.Is(err, ErrNetworkOffline) || strings.Contains(errStr, "operation timed out"):
 		return responses.ErrorEvent{

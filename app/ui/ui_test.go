@@ -568,7 +568,8 @@ func TestGetErrorInterruptedStream(t *testing.T) {
 	err := fmt.Errorf("generation stream ended before receiving done: %w", io.ErrUnexpectedEOF)
 	want := responses.ErrorEvent{
 		EventName: "error",
-		Error:     "The response was interrupted. Click “edit” on your last message, then send it again.",
+		Error:     "The request was interrupted.",
+		Code:      "response_interrupted",
 	}
 	if got := (&Server{}).getError(err); got != want {
 		t.Errorf("getError() = %+v, want %+v", got, want)
