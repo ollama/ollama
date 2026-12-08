@@ -638,8 +638,8 @@ func TestQwen4RendererMatchesReference(t *testing.T) {
 	}
 }
 
-// The advertised levels are the publisher's SUPPORTED_REASONING_EFFORTS plus
-// Ollama's boolean off.
+// The advertised levels are Qwen's published SUPPORTED_REASONING_EFFORTS,
+// "off" included, plus Ollama's boolean false.
 func TestQwen4RendererThinkingLevels(t *testing.T) {
 	got := (&qwen4Renderer{}).Thinking()
 	want := []any{false, "off", "low", "high", "xhigh"}
