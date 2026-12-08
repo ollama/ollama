@@ -467,6 +467,17 @@ func (p *runnerCheckpoints) timer() <-chan time.Time {
 	return time.After(time.Until(next))
 }
 
+// abandon stops all checkpoint writes and queued saves.
+func (p *runnerCheckpoints) abandon() {
+	if p == nil {
+		return
+	}
+	for _, d := range p.stores {
+		d.abort()
+	}
+	p.pending = nil
+}
+
 func (p *runnerCheckpoints) close() {
 	if p == nil {
 		return

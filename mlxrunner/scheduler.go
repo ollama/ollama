@@ -79,6 +79,9 @@ type batchScheduler struct {
 
 	// Half of MLX's resource limit, or -1 if there is none. Zero until read.
 	arrayLimit int
+
+	// admitting is a request being admitted that no slot owns yet.
+	admitting queuedRequest
 }
 
 // memoryObserver samples host memory for history retention. Tests substitute
@@ -311,6 +314,7 @@ rounds:
 		}
 		progressed := false
 		err := r.onMLX(ctx, func() error {
+			defer s.recoverInterruptedGPU()
 			measure := false
 			var before, peak int
 			mlx.Scoped(func() {
@@ -391,6 +395,7 @@ func (s *batchScheduler) admit(pending queuedRequest) bool {
 		pending.reject(err)
 		return false
 	}
+	s.admitting = pending
 	// Choose the destination before trimming so retention uses the same local
 	// cache and peer-checkpoint rules as the request that follows.
 	index := s.selectSlot(pending)
@@ -405,6 +410,8 @@ func (s *batchScheduler) admit(pending queuedRequest) bool {
 	default:
 		panic("unknown scheduler request type")
 	}
+	// From here the request belongs to a slot or has been answered.
+	s.admitting = nil
 	// The first prefix cache is created during admission. Seed the observation
 	// before its first forward so that any resulting compression remains visible.
 	if s.snapshotTimer == nil {
