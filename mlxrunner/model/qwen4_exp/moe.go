@@ -23,7 +23,7 @@ type denseMLP struct {
 }
 
 func (m *denseMLP) Forward(x *mlx.Array) *mlx.Array {
-	return m.DownProj.Forward(mlx.SwiGLU(m.GateProj.Forward(x), m.UpProj.Forward(x)))
+	return mxfp8Project(m.DownProj, mlx.SwiGLU(mxfp8Project(m.GateProj, x), mxfp8Project(m.UpProj, x)))
 }
 
 // expertProjection keeps a packed expert bank and its quantization companions
@@ -116,6 +116,20 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 	return model.PrepareGatherQMMGlobalScale(scale, experts), nil
 }
 
+// sharedExpert computes the shared expert's down projection and its gate
+// logit on the caller's shape (here [B, L, hidden] and [B, L, 1]) for a short
+// forward: the fused gate/up/SwiGLU launch with the gate folded in when the
+// weights allow it, the stock dense MLP otherwise.
+func (m *sparseMoE) sharedExpert(x *mlx.Array) (shared, sharedGate *mlx.Array) {
+	if mid, logit := mxfp8SharedExpert(x, m.Shared.GateProj, m.Shared.UpProj, m.SharedGate); mid != nil {
+		if logit == nil {
+			logit = mxfp8Project(m.SharedGate, x)
+		}
+		return mxfp8Project(m.Shared.DownProj, mid), logit
+	}
+	return m.Shared.Forward(x), mxfp8Project(m.SharedGate, x)
+}
+
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
@@ -145,6 +159,7 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	up := gateUp.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
 	hidden := mlx.SwiGLU(gate, up)
 	down := m.Down.Forward(hidden, indexFlat, doSort)
+	shared, sharedGate := m.sharedExpert(x)
 	if doSort {
 		down = mlx.Reshape(mlx.Take(mlx.Squeeze(mlx.Squeeze(down, 2), 1), inverse, 0), B*L, topK, cfg.HiddenSize)
 	} else {
@@ -153,7 +168,5 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	differentiated := mlx.Reshape(down, B, L, topK, cfg.HiddenSize)
 	out := mlx.Sum(mlx.Mul(differentiated, mlx.ExpandDims(scores, -1)), 2, false)
 
-	shared := m.Shared.Forward(x)
-	shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
-	return mlx.Add(out, shared)
+	return mlx.Add(out, mlx.Mul(shared, mlx.Sigmoid(sharedGate)))
 }
