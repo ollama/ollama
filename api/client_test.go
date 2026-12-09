@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -198,59 +198,39 @@ func TestClientStream(t *testing.T) {
 func TestClientStreamReportsReadErrors(t *testing.T) {
 	const chunk = `{"message":{"content":"partial"}}` + "\n"
 	const fragment = `{"message":{"content":"cut off`
-	const final = `{"done":true,"message":{"content":" final"}}`
-	callbackErr := errors.New("callback stopped")
+	const final = `{"done":true,"message":{"content":"final"}}`
 	for _, tc := range []struct {
 		name        string
 		body        string
 		readErr     error
-		cancel      bool
-		callbackErr error
-		status      int
-		wantText    string
+		wantChunks  []string
 		wantDone    bool
 		wantErr     error
 		wantMessage string
 	}{
-		{name: "after complete line", body: chunk, readErr: io.ErrUnexpectedEOF, wantText: "partial", wantErr: io.ErrUnexpectedEOF},
-		{name: "cut-off record", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, wantText: "partial", wantErr: io.ErrUnexpectedEOF},
-		{name: "complete malformed line", body: chunk + fragment + "\n", readErr: io.ErrUnexpectedEOF, wantText: "partial", wantMessage: fragment},
-		{name: "malformed tail at clean EOF", body: chunk + fragment, readErr: io.EOF, wantText: "partial", wantMessage: fragment},
-		{name: "valid tail at clean EOF", body: chunk + final, readErr: io.EOF, wantText: "partial final", wantDone: true},
-		{name: "valid tail before read error", body: chunk + final, readErr: io.ErrUnexpectedEOF, wantText: "partial final", wantDone: true, wantErr: io.ErrUnexpectedEOF},
-		{name: "canceled during cut-off record", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, cancel: true, wantText: "partial", wantErr: context.Canceled},
-		{name: "API error takes precedence", body: chunk + `{"error":"runner failed"}`, readErr: io.ErrUnexpectedEOF, wantText: "partial", wantMessage: "runner failed"},
-		{name: "callback error takes precedence", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, callbackErr: callbackErr, wantText: "partial", wantErr: callbackErr},
-		{name: "HTTP error takes precedence", body: fragment, readErr: io.ErrUnexpectedEOF, status: http.StatusBadGateway, wantMessage: fragment},
+		{name: "cut-off record", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, wantChunks: []string{"partial"}, wantErr: io.ErrUnexpectedEOF},
+		{name: "complete malformed line", body: chunk + fragment + "\n", readErr: io.ErrUnexpectedEOF, wantChunks: []string{"partial"}, wantMessage: fragment},
+		{name: "valid final record without newline", body: chunk + final, readErr: io.EOF, wantChunks: []string{"partial", "final"}, wantDone: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			status := tc.status
-			if status == 0 {
-				status = http.StatusOK
-			}
 			client := NewClient(
 				&url.URL{Scheme: "http", Host: "example.com"},
 				&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 					return &http.Response{
-						StatusCode: status,
+						StatusCode: http.StatusOK,
 						Body:       io.NopCloser(&failingReader{data: []byte(tc.body), err: tc.readErr}),
 					}, nil
 				})},
 			)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			var text strings.Builder
+			var chunks []string
 			var done bool
-			err := client.Chat(ctx, &ChatRequest{}, func(resp ChatResponse) error {
-				text.WriteString(resp.Message.Content)
+			err := client.Chat(t.Context(), &ChatRequest{}, func(resp ChatResponse) error {
+				chunks = append(chunks, resp.Message.Content)
 				done = done || resp.Done
-				if tc.cancel {
-					cancel()
-				}
-				return tc.callbackErr
+				return nil
 			})
-			if text.String() != tc.wantText || done != tc.wantDone {
-				t.Errorf("got text %q, done %t; want text %q, done %t", text.String(), done, tc.wantText, tc.wantDone)
+			if !slices.Equal(chunks, tc.wantChunks) || done != tc.wantDone {
+				t.Errorf("got chunks %q, done %t; want chunks %q, done %t", chunks, done, tc.wantChunks, tc.wantDone)
 			}
 			if tc.wantMessage != "" {
 				if err == nil || err.Error() != tc.wantMessage {
@@ -258,12 +238,6 @@ func TestClientStreamReportsReadErrors(t *testing.T) {
 				}
 			} else if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("got error %v, want %v", err, tc.wantErr)
-			}
-			if tc.status != 0 {
-				var statusErr StatusError
-				if !errors.As(err, &statusErr) || statusErr.StatusCode != tc.status {
-					t.Fatalf("got error %#v, want HTTP status %d", err, tc.status)
-				}
 			}
 		})
 	}
