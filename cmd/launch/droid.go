@@ -1,8 +1,10 @@
 package launch
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,8 +86,13 @@ func (d *Droid) Edit(models []LaunchModel) error {
 	settingsMap := make(map[string]any)
 	var settings droidSettings
 	if data, err := os.ReadFile(settingsPath); err == nil {
-		if err := json.Unmarshal(data, &settingsMap); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		if err := decoder.Decode(&settingsMap); err != nil {
 			return fmt.Errorf("failed to parse settings file: %w, at: %s", err, settingsPath)
+		}
+		if _, err := decoder.Token(); err != io.EOF {
+			return fmt.Errorf("unexpected trailing data in settings file: %s", settingsPath)
 		}
 		json.Unmarshal(data, &settings) // ignore error, zero values are fine
 	}
