@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"sync"
@@ -2489,4 +2490,256 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
+}
+
+func TestSchedCPUOnlyEvictionPolicies(t *testing.T) {
+	cpuOpts := api.DefaultOptions()
+	cpuOpts.NumGPU = 0
+
+	newCPUOnlyRunner := func(key string, dur time.Duration) *runnerRef {
+		r := &runnerRef{
+			llama:           &mockLlm{modelPath: key},
+			modelKey:        key,
+			modelPath:       key,
+			Options:         &cpuOpts,
+			sessionDuration: dur,
+			totalSize:       200 * format.MebiByte,
+			vramSize:        0,
+			pid:             1001,
+		}
+		r.model.Store(&Model{Name: key, ModelPath: key})
+		return r
+	}
+
+	newGPURunner := func(key string, dur time.Duration, vram uint64) *runnerRef {
+		opts := api.DefaultOptions()
+		r := &runnerRef{
+			llama:           &mockLlm{modelPath: key, vramSize: vram, vramByGPU: map[ml.DeviceID]uint64{{ID: "0", Library: "CUDA"}: vram}},
+			modelKey:        key,
+			modelPath:       key,
+			Options:         &opts,
+			sessionDuration: dur,
+			gpus:            []ml.DeviceID{{ID: "0", Library: "CUDA"}},
+			discreteGPUs:    true,
+			totalSize:       vram,
+			vramSize:        vram,
+			pid:             1002,
+		}
+		r.model.Store(&Model{Name: key, ModelPath: key})
+		return r
+	}
+
+	newPredictedRequest := func(t *testing.T, ctx context.Context, name string, vram uint64) *reqBundle {
+		t.Helper()
+		sc := newScenarioRequestWithContext(t, ctx, name, vram, nil, nil, 65536)
+		sc.req.opts.NumCtx = 32768
+		return sc
+	}
+
+	t.Run("discrete GPU skips eviction when only CPU-only runner is loaded", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+
+		cpuRunner := newCPUOnlyRunner("cpu-embed", time.Minute)
+		s.loadedMu.Lock()
+		s.loaded[cpuRunner.modelKey] = cpuRunner
+		s.loadedMu.Unlock()
+
+		scenario := newPredictedRequest(t, ctx, "gpu-llm", 50*format.MebiByte)
+		spawned := false
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			spawned = true
+			return scenario.srv, nil
+		}
+
+		systemInfo := ml.SystemInfo{TotalMemory: 32 * format.GigaByte, FreeMemory: 24 * format.GigaByte}
+		gpus := []ml.DeviceInfo{{
+			DeviceID:    ml.DeviceID{ID: "0", Library: "CUDA"},
+			TotalMemory: 4 * format.GigaByte,
+			FreeMemory:  100 * format.MebiByte, // predicted (~512 MiB) exceeds 80% free VRAM
+		}}
+
+		needEvict := s.load(scenario.req, systemInfo, gpus, true)
+		require.False(t, needEvict, "discrete GPU should not evict CPU-only runner when host RAM is plentiful")
+		require.True(t, spawned, "scheduler should proceed to spawn llama-server")
+	})
+
+	t.Run("unified memory still evicts CPU-only runner", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			gpu  ml.DeviceInfo
+		}{
+			{
+				name: "integrated vulkan",
+				gpu: ml.DeviceInfo{
+					DeviceID:    ml.DeviceID{ID: "0", Library: "Vulkan"},
+					Integrated:  true,
+					TotalMemory: 16 * format.GigaByte,
+					FreeMemory:  100 * format.MebiByte,
+				},
+			},
+			{
+				name: "apple metal",
+				gpu: ml.DeviceInfo{
+					DeviceID:    ml.DeviceID{ID: "0", Library: "Metal"},
+					TotalMemory: 24 * format.GigaByte,
+					FreeMemory:  100 * format.MebiByte,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				s := InitScheduler(ctx)
+				cpuRunner := newCPUOnlyRunner("cpu-embed", time.Minute)
+				s.loadedMu.Lock()
+				s.loaded[cpuRunner.modelKey] = cpuRunner
+				s.loadedMu.Unlock()
+
+				scenario := newPredictedRequest(t, ctx, "gpu-llm", 50*format.MebiByte)
+				systemInfo := ml.SystemInfo{TotalMemory: 32 * format.GigaByte, FreeMemory: 24 * format.GigaByte}
+				needEvict := s.load(scenario.req, systemInfo, []ml.DeviceInfo{tc.gpu}, true)
+				require.True(t, needEvict, "unified memory GPU must still evict CPU-only runner")
+			})
+		}
+	})
+
+	t.Run("discrete GPU with system RAM pressure still evicts CPU-only runner", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		s := InitScheduler(ctx)
+		cpuRunner := newCPUOnlyRunner("cpu-embed", time.Minute)
+		s.loadedMu.Lock()
+		s.loaded[cpuRunner.modelKey] = cpuRunner
+		s.loadedMu.Unlock()
+
+		scenario := newPredictedRequest(t, ctx, "gpu-llm", 50*format.MebiByte)
+		// Both VRAM and host RAM are too small for the predicted load.
+		systemInfo := ml.SystemInfo{TotalMemory: 8 * format.GigaByte, FreeMemory: 50 * format.MebiByte}
+		gpus := []ml.DeviceInfo{{
+			DeviceID:    ml.DeviceID{ID: "0", Library: "CUDA"},
+			TotalMemory: 4 * format.GigaByte,
+			FreeMemory:  100 * format.MebiByte,
+		}}
+
+		needEvict := s.load(scenario.req, systemInfo, gpus, true)
+		require.True(t, needEvict, "system RAM pressure must allow evicting CPU-only runner")
+	})
+
+	t.Run("model count limit still evicts CPU-only runner", func(t *testing.T) {
+		t.Setenv("OLLAMA_MAX_LOADED_MODELS", "1")
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+			return []ml.DeviceInfo{{
+				DeviceID:    ml.DeviceID{ID: "0", Library: "CUDA"},
+				TotalMemory: 4 * format.GigaByte,
+				FreeMemory:  3 * format.GigaByte,
+			}}
+		}
+		s.getSystemInfoFn = func() ml.SystemInfo {
+			return ml.SystemInfo{TotalMemory: 32 * format.GigaByte, FreeMemory: 24 * format.GigaByte}
+		}
+
+		cpuRunner := newCPUOnlyRunner("cpu-embed", time.Hour)
+		s.loadedMu.Lock()
+		s.loaded[cpuRunner.modelKey] = cpuRunner
+		s.loadedMu.Unlock()
+
+		scenario := newScenarioRequest(t, ctx, "gpu-llm", 100*format.MebiByte, nil, nil)
+		s.newServerFn = scenario.newServer
+		s.Run(ctx)
+
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		defer reqCancel()
+		successCh, errCh := s.getRunner(reqCtx, scenario.req.model, scenario.req.opts, nil, false, false, nil)
+		select {
+		case got := <-successCh:
+			require.Equal(t, scenario.req.model.ModelPath, got.modelPath)
+		case err := <-errCh:
+			t.Fatalf("unexpected error: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for load under OLLAMA_MAX_LOADED_MODELS=1")
+		}
+
+		s.loadedMu.Lock()
+		_, cpuStillLoaded := s.loaded[cpuRunner.modelKey]
+		s.loadedMu.Unlock()
+		require.False(t, cpuStillLoaded, "OLLAMA_MAX_LOADED_MODELS limit must still evict CPU-only runner")
+	})
+
+	t.Run("discrete GPU evicts GPU runner over shorter-lived CPU-only runner and guarantees progress", func(t *testing.T) {
+		t.Setenv("OLLAMA_MAX_LOADED_MODELS", "3")
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+			return []ml.DeviceInfo{{
+				DeviceID:    ml.DeviceID{ID: "0", Library: "CUDA"},
+				TotalMemory: 4 * format.GigaByte,
+				// Even after GPU runner unloads, free VRAM stays tight (< predicted)
+				// to verify progress guarantee without infinite loop or CPU eviction.
+				FreeMemory: 100 * format.MebiByte,
+			}}
+		}
+		s.getSystemInfoFn = func() ml.SystemInfo {
+			return ml.SystemInfo{TotalMemory: 32 * format.GigaByte, FreeMemory: 24 * format.GigaByte}
+		}
+
+		// CPU-only runner has a SHORTER sessionDuration than GPU runner; baseline
+		// ByDurationAndName would evict cpu-embed first instead of gpu-old.
+		cpuRunner := newCPUOnlyRunner("cpu-embed", time.Minute)
+		gpuRunner := newGPURunner("gpu-old", 10*time.Minute, 2*format.GigaByte)
+		s.loadedMu.Lock()
+		s.loaded[cpuRunner.modelKey] = cpuRunner
+		s.loaded[gpuRunner.modelKey] = gpuRunner
+		s.loadedMu.Unlock()
+
+		scenario := newPredictedRequest(t, ctx, "gpu-new", 50*format.MebiByte)
+		s.newServerFn = scenario.newServer
+		s.Run(ctx)
+
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		defer reqCancel()
+		successCh, errCh := s.getRunner(reqCtx, scenario.req.model, scenario.req.opts, nil, false, false, nil)
+		select {
+		case got := <-successCh:
+			require.Equal(t, scenario.req.model.ModelPath, got.modelPath)
+		case err := <-errCh:
+			t.Fatalf("unexpected error: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out — progress guarantee violated")
+		}
+
+		s.loadedMu.Lock()
+		_, cpuStillLoaded := s.loaded[cpuRunner.modelKey]
+		_, gpuStillLoaded := s.loaded[gpuRunner.modelKey]
+		s.loadedMu.Unlock()
+		require.True(t, cpuStillLoaded, "CPU-only runner must NOT be evicted for discrete GPU VRAM pressure")
+		require.False(t, gpuStillLoaded, "GPU-backed runner should be evicted first")
+	})
+}
+
+func BenchmarkFindRunnerToUnloadFiltered(b *testing.B) {
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})))
+	b.Cleanup(func() { slog.SetDefault(orig) })
+
+	s := InitScheduler(b.Context())
+	cpuOpts := api.DefaultOptions()
+	cpuOpts.NumGPU = 0
+	s.loaded["cpu-1"] = &runnerRef{modelKey: "cpu-1", Options: &cpuOpts, totalSize: 200 * format.MebiByte, sessionDuration: time.Minute}
+	s.loaded["gpu-1"] = &runnerRef{modelKey: "gpu-1", totalSize: 2 * format.GigaByte, vramSize: 2 * format.GigaByte, sessionDuration: 5 * time.Minute}
+	s.loaded["gpu-2"] = &runnerRef{modelKey: "gpu-2", totalSize: 1 * format.GigaByte, vramSize: 1 * format.GigaByte, sessionDuration: 10 * time.Minute}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.findRunnerToUnloadFiltered(true)
+	}
 }
