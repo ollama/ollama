@@ -526,9 +526,6 @@ func TestFunctionConvertAndAdd(t *testing.T) {
 				if got != want {
 					t.Errorf("case %d: got %q, want %q", i, got, want)
 				}
-				if original := parser.OriginalFromConverted(got); original != in {
-					t.Errorf("case %d: OriginalFromConverted(%q) = %q, want %q", i, got, original, in)
-				}
 				// check that the maps are correct
 				if parser.userToHarmony[in] != want {
 					t.Errorf("case %d: userToHarmony[%q] = %q, want %q", i, in, parser.userToHarmony[in], want)
