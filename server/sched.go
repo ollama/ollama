@@ -550,14 +550,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 // load creates a new model based on req and loads it. If requireFull is true then the model must be loaded fully onto GPUs
 // (if any). Returns whether the scheduler needs to evict a model to make this one fit.
 func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
-	numParallel := max(int(envconfig.NumParallel()), 1)
-	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
-
-	// MLX owns batching for generation, scoring, embeddings and speech.
-	// Keep the existing serial load for llama.cpp non-completion models.
-	if !completion && !req.model.IsMLX() {
-		numParallel = 1
-	}
+	numParallel := numParallelForModel(req.model, int(envconfig.NumParallel()))
 
 	sessionDuration := envconfig.KeepAlive()
 	if req.sessionDuration != nil {
@@ -814,6 +807,20 @@ iGPUScan:
 	}()
 
 	return false
+}
+
+func numParallelForModel(m *Model, configured int) int {
+	numParallel := max(configured, 1)
+	completion := m.CheckCapabilities(model.CapabilityCompletion) == nil
+	decision := m.CheckCapabilities(model.CapabilityDecision) == nil
+
+	// MLX owns batching for generation, scoring, embeddings and speech. llama.cpp
+	// decision models also support multiple slots for /v1/systemone requests.
+	// Keep other non-completion llama.cpp models serialized until supported.
+	if !completion && !decision && !m.IsMLX() {
+		return 1
+	}
+	return numParallel
 }
 
 func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int, completion bool, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) (oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch int, ok bool) {

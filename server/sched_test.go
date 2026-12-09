@@ -42,6 +42,52 @@ func TestSchedInit(t *testing.T) {
 	s.loadedMu.Unlock()
 }
 
+func TestNumParallelForModel(t *testing.T) {
+	tests := []struct {
+		name       string
+		model      *Model
+		configured int
+		want       int
+	}{
+		{
+			name:       "completion models use configured parallelism",
+			model:      &Model{Config: model.ConfigV2{Capabilities: []string{string(model.CapabilityCompletion)}}},
+			configured: 4,
+			want:       4,
+		},
+		{
+			name:       "decision models use configured parallelism",
+			model:      &Model{Config: model.ConfigV2{Capabilities: []string{string(model.CapabilityDecision)}}},
+			configured: 4,
+			want:       4,
+		},
+		{
+			name:       "other llama.cpp non-completion models remain serialized",
+			model:      &Model{Config: model.ConfigV2{Capabilities: []string{string(model.CapabilityEmbedding)}}},
+			configured: 4,
+			want:       1,
+		},
+		{
+			name:       "MLX models use configured parallelism",
+			model:      &Model{Config: model.ConfigV2{ModelFormat: "safetensors"}},
+			configured: 4,
+			want:       4,
+		},
+		{
+			name:       "zero uses at least one slot",
+			model:      &Model{Config: model.ConfigV2{Capabilities: []string{string(model.CapabilityDecision)}}},
+			configured: 0,
+			want:       1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, numParallelForModel(tt.model, tt.configured))
+		})
+	}
+}
+
 func TestModelFileSize(t *testing.T) {
 	writeFile := func(data string) string {
 		t.Helper()
