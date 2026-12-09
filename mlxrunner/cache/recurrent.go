@@ -2,6 +2,7 @@ package cache
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -40,47 +41,64 @@ type RecurrentCache struct {
 
 	snapshots pendingSnapshots
 
-	// batched is set while the live state is one row of a batched forward's
-	// states, so the next batched Get can reuse them without a copy.
-	batched *batchedRecurrent
+	// batched is set while the live state is one row of the states a batched
+	// Put stored, so the next batched Get of the same rows can reuse them.
+	batched *batchedRow
 }
 
-// batchedRecurrent records that a cache's live state is row row of conv and
-// delta, the states a batched Put of group's rows produced. convRef and
-// deltaRef are the live handles it then stored, so any later change of the
-// live state is detected.
-type batchedRecurrent struct {
+// recurrentGroup holds the states one batched Put produced, shared by its
+// rows' caches until the last of them lets go.
+type recurrentGroup struct {
+	conv, delta *mlx.Array
+	scope       *mlx.Scope
+	refs        int
+}
+
+func newRecurrentGroup(conv, delta *mlx.Array) *recurrentGroup {
+	g := &recurrentGroup{conv: conv.Clone(), delta: delta.Clone(), scope: mlx.NewScope()}
+	g.scope.Attach(g.conv, g.delta)
+	return g
+}
+
+// batchedRow records that a cache's live state is one row of group's states.
+// convRef and deltaRef are the live handles the batched Put stored, so any
+// later change of the live state shows.
+type batchedRow struct {
 	group             *recurrentGroup
 	row               int
-	conv, delta       *mlx.Array
 	convRef, deltaRef *mlx.Array
 }
 
-// recurrentGroup identifies one batched Put across its rows.
-type recurrentGroup struct{ rows int }
-
-// current reports whether the live state is still the batched row recorded.
-func (c *RecurrentCache) current() *batchedRecurrent {
+// current returns the batched row the live state still is, or nil.
+func (c *RecurrentCache) current() *batchedRow {
 	if b := c.batched; b != nil && c.convState == b.convRef && c.deltaState == b.deltaRef {
 		return b
 	}
 	return nil
 }
 
-// setBatched records the batched states the live state is row row of, or
-// forgets them when group is nil.
-func (c *RecurrentCache) setBatched(group *recurrentGroup, row int, conv, delta *mlx.Array) {
-	if old := c.batched; old != nil {
-		c.scope.Discard(old.conv)
-		c.scope.Discard(old.delta)
+// setBatched records that the live state is the given row of group's states.
+func (c *RecurrentCache) setBatched(group *recurrentGroup, row int) {
+	c.forgetBatched()
+	group.refs++
+	c.batched = &batchedRow{group: group, row: row, convRef: c.convState, deltaRef: c.deltaState}
+}
+
+// forgetBatched drops the batched record, freeing the group's states when no
+// other row still holds them.
+func (c *RecurrentCache) forgetBatched() {
+	if b := c.batched; b != nil {
 		c.batched = nil
+		if b.group.refs--; b.group.refs == 0 {
+			b.group.scope.Close()
+		}
 	}
-	if group == nil {
-		return
-	}
-	b := &batchedRecurrent{group: group, row: row, conv: conv.Clone(), delta: delta.Clone(), convRef: c.convState, deltaRef: c.deltaState}
-	c.scope.Attach(b.conv, b.delta)
-	c.batched = b
+}
+
+// capturesWithin reports whether a forward of n tokens reaches an offset
+// scheduled for a snapshot.
+func (c *RecurrentCache) capturesWithin(n int) bool {
+	return slices.ContainsFunc(c.snapshots.offsets, func(o int) bool { return o > c.offset && o <= c.offset+n })
 }
 
 // PrepareSnapshots schedules snapshot capture. Recurrent state is cumulative;
@@ -92,7 +110,18 @@ func (c *RecurrentCache) setBatched(group *recurrentGroup, row int, conv, delta 
 func (c *RecurrentCache) PrepareSnapshots(offsets []int) {
 	c.snapshots.prepare(c.offset, offsets)
 	// The current offset is a valid boundary right now, so capture it.
-	c.captureBoundary(c.offset, c.convState, c.deltaState, c.needsCompact)
+	conv, delta := c.ownState()
+	c.captureBoundary(c.offset, conv, delta, c.needsCompact)
+}
+
+// ownState returns the live state, copied out when it is a row view of a
+// batched group's states, so that a snapshot of it holds only this row.
+func (c *RecurrentCache) ownState() (conv, delta *mlx.Array) {
+	if c.current() == nil {
+		return c.convState, c.deltaState
+	}
+	index := mlx.FromValues([]int32{0}, 1)
+	return c.convState.TakeAxis(index, 0), c.deltaState.TakeAxis(index, 0)
 }
 
 func (c *RecurrentCache) TakeSnapshots() []Snapshot { return c.snapshots.take() }
@@ -188,7 +217,7 @@ func (c *RecurrentCache) Put(b *batch.Batch, convStates, deltaStates []*mlx.Arra
 	if len(convStates) != len(deltaStates) || len(convStates) == 0 {
 		panic(fmt.Sprintf("recurrent cache: %d conv / %d delta boundary states", len(convStates), len(deltaStates)))
 	}
-	c.setBatched(nil, 0, nil, nil)
+	c.forgetBatched()
 
 	start := c.offset
 	splits := c.SnapshotSplits(int(b.SeqQueryLens[0]))
@@ -287,12 +316,7 @@ func (c *RecurrentCache) Snapshot(fromOffset int) Snapshot {
 
 	// Page-out snapshots go straight to the trie and never ride State, so
 	// schedule the eval here instead of through the batched State eval.
-	conv, delta := c.convState, c.deltaState
-	if b := c.current(); b != nil {
-		// A row view would pin its peers' states in the trie; copy the row.
-		index := mlx.FromValues([]int32{int32(b.row)}, 1)
-		conv, delta = b.conv.TakeAxis(index, 0), b.delta.TakeAxis(index, 0)
-	}
+	conv, delta := c.ownState()
 	snap := newRecurrentSnapshot(conv, delta, c.offset, c.needsCompact)
 	mlx.AsyncEval(snap.convState, snap.deltaState)
 	return snap
@@ -314,7 +338,7 @@ func (c *RecurrentCache) Restore(snapshot Snapshot, target int) bool {
 		return false
 	}
 
-	c.setBatched(nil, 0, nil, nil)
+	c.forgetBatched()
 	mlx.Scoped(func() {
 		c.convState = c.setState(c.convState, snap.convState)
 		c.deltaState = c.setState(c.deltaState, snap.deltaState)
@@ -342,7 +366,7 @@ func (c *RecurrentCache) Split(snapshot Snapshot, at int) (Snapshot, Snapshot) {
 func (c *RecurrentCache) Free() {
 	c.scope.Close()
 	c.convState, c.deltaState = nil, nil
-	c.batched = nil
+	c.forgetBatched()
 	c.offset = 0
 	c.needsCompact = false
 	c.snapshots = pendingSnapshots{}

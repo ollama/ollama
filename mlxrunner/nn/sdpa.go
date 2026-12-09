@@ -42,7 +42,7 @@ func (h *KVHistory) withMLAValues(valueDim int) *KVHistory {
 		for i, row := range h.rows {
 			rows[i] = row.withMLAValues(valueDim)
 		}
-		return NewRowKVHistory(rows)
+		return &KVHistory{rows: rows, live: h.live}
 	}
 	v := h.k.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, valueDim))
 	return NewKVHistory(h.k, v, h.applier)
@@ -89,9 +89,23 @@ func ScaledDotProductAttention(b *batch.Batch, q *mlx.Array, scale float32, opts
 			panic("nn.ScaledDotProductAttention: history row count does not match queries")
 		}
 		output := make([]*mlx.Array, len(cfg.history.rows))
+		width := q.Dim(2)
 		for i, history := range cfg.history.rows {
-			output[i] = ScaledDotProductAttention(b.Row(i), q.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()), scale,
-				WithKVHistory(history), WithMask(cfg.mask.row(b, i)), WithSinks(cfg.sinks))
+			row, rowQ, mask := b.Row(i), q.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()), cfg.mask.row(b, i)
+			live := int(b.SeqQueryLens[i])
+			if !cfg.history.live || live >= width {
+				output[i] = ScaledDotProductAttention(row, rowQ, scale, WithKVHistory(history), WithMask(mask), WithSinks(cfg.sinks))
+				continue
+			}
+			// The history ends at the row's last live token, so its padded
+			// queries have no keys: attend with the live queries alone and
+			// leave the padded outputs zero.
+			if !mask.IsZero() && !mask.IsCausal() {
+				panic("nn.ScaledDotProductAttention: a padded row with a live-only history supports only a causal mask")
+			}
+			rowQ = rowQ.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, live), mlx.Slice())
+			out := ScaledDotProductAttention(b.LiveRow(i), rowQ, scale, WithKVHistory(history), WithMask(mask), WithSinks(cfg.sinks))
+			output[i] = mlx.PadConstant(out, []int{2}, []int{0}, []int{width - live})
 		}
 		// Only the attention outputs are joined. Histories retain their
 		// request's length and storage layout without full-history packing.

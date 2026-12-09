@@ -625,15 +625,9 @@ func (s *batchScheduler) restoreProgress(slot *batchSlot) (checkpointRestoreFini
 	} else {
 		// Yield to decoding slots between layers, but restore as many layers
 		// as fit in about a decode round. One layer a round would stretch a
-		// short restore over as many rounds as the model has layers, many
-		// times what recomputing the prefix costs.
-		start := time.Now()
-		for {
-			done, err = p.step(ctx)
-			if done || time.Since(start) >= restoreStepBudget {
-				break
-			}
-		}
+		// short restore over as many rounds as the model has layers, often
+		// longer than recomputing the prefix would take.
+		done, err = p.stepFor(ctx, restoreStepBudget)
 	}
 	if done && err != nil {
 		slog.Debug("KV disk restore missed; recomputing", "error", err)

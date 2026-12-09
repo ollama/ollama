@@ -30,6 +30,46 @@ func newBatch(seqOffsets []int32, L int, qLens []int32) *batch.Batch {
 	}
 }
 
+// A padded row whose history holds only its live tokens attends with its live
+// queries as its own forward would; its padded outputs are zero.
+func TestLiveRowKVHistoryAttention(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const width = 3
+		lens := []int32{width, 2}
+		b := newBatch([]int32{1, 1}, width, lens)
+		q := mlx.Reshape(mlx.MulScalar(mlx.Arange(0, 2*width*2, 1, mlx.DTypeFloat32), .1), 2, 1, width, 2)
+		rows := make([]*KVHistory, 2)
+		for i := range rows {
+			// Each history is the row's one earlier key plus its live keys.
+			n := 1 + int(lens[i])
+			k := mlx.Reshape(mlx.AddScalar(mlx.MulScalar(mlx.Arange(0, float64(n*2), 1, mlx.DTypeFloat32), -.2), float32(i)), 1, 1, int32(n), 2)
+			rows[i] = NewKVHistory(k, mlx.MulScalar(k, 3), nil)
+		}
+		for _, mask := range []AttentionMask{CausalMask(), {}} {
+			got := ScaledDotProductAttention(b, q, .7, WithKVHistory(NewLiveRowKVHistory(rows)), WithMask(mask))
+			var outputs []*mlx.Array
+			for i, history := range rows {
+				n := int(lens[i])
+				query := q.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+				rowBatch := newBatch([]int32{1}, n, nil)
+				out := ScaledDotProductAttention(rowBatch, query, .7, WithKVHistory(history), WithMask(mask))
+				outputs = append(outputs, mlx.PadConstant(out, []int{2}, []int{0}, []int{width - n}))
+			}
+			want := mlx.Concatenate(outputs, 0)
+			mlx.Eval(got, want)
+			g, w := got.Floats(), want.Floats()
+			if len(g) != len(w) {
+				t.Fatalf("value count = %d, want %d", len(g), len(w))
+			}
+			for j := range w {
+				if delta := math.Abs(float64(g[j] - w[j])); math.IsNaN(delta) || delta > 1e-5 {
+					t.Fatalf("causal=%v element %d = %g, want %g", mask.IsCausal(), j, g[j], w[j])
+				}
+			}
+		}
+	})
+}
+
 func TestRowKVHistoryAttention(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		b := newBatch([]int32{2, 2}, 2, nil)

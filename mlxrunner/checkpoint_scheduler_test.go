@@ -1451,6 +1451,10 @@ func stepOneLayer(t *testing.T) {
 }
 
 func TestCheckpointRestoreStepBudget(t *testing.T) {
+	// A generous budget keeps the test independent of machine speed.
+	budget := restoreStepBudget
+	restoreStepBudget = time.Hour
+	t.Cleanup(func() { restoreStepBudget = budget })
 	root := t.TempDir()
 	ctx := t.Context()
 	mlxtest.Run(t, func(t *mlxtest.T) {
@@ -1484,7 +1488,8 @@ func TestCheckpointRestoreStepBudget(t *testing.T) {
 			scheduler := &batchScheduler{r: &Runner{}}
 			slot := &batchSlot{cache: c, request: &batchRequest{request: request{Ctx: ctx, Tokens: []int32{1, 2, 3, 4}}, restore: p}}
 			scheduler.slots = []*batchSlot{slot}
-			// A restore that fits the budget completes without yielding per layer.
+			// A restore that fits the budget completes in one step, without
+			// yielding after each layer.
 			if event, done := scheduler.restoreProgress(slot); !done || !event.Restored {
 				t.Fatalf("small restore yielded: done=%v, event=%+v", done, event)
 			}

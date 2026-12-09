@@ -776,6 +776,61 @@ func TestBatchRecurrentReusesBatchedStates(t *testing.T) {
 	})
 }
 
+// TestBatchRecurrentCopiesCapturedStates covers the batched Put of rows a
+// snapshot will capture: they are copied out rather than left as views, and
+// a group's states stay alive until every row has moved on.
+func TestBatchRecurrentCopiesCapturedStates(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		a, b := NewRecurrentCache(2, 3, 1, 2, 2), NewRecurrentCache(2, 3, 1, 2, 2)
+		defer a.Free()
+		defer b.Free()
+		put := func(rows ...*RecurrentCache) {
+			owners := make([][]Cache, len(rows))
+			offsets, lengths := make([]int32, len(rows)), make([]int32, len(rows))
+			for i, c := range rows {
+				owners[i], offsets[i], lengths[i] = []Cache{c}, int32(c.Offset()), 1
+			}
+			layers, err := Batch(owners)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rb := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, len(rows), 1), SeqOffsets: offsets, SeqQueryLens: lengths}
+			c := layers[0].(Recurrent)
+			h := c.Get(rb, mlx.DTypeFloat32)
+			c.Put(rb, []*mlx.Array{mlx.AddScalar(h.ConvState(), 1)}, []*mlx.Array{mlx.AddScalar(h.DeltaState(), 1)})
+			mlx.Eval(c.State()...)
+		}
+		put(a, b)
+		group := a.current().group
+		if b.current() == nil || b.current().group != group || group.refs != 2 {
+			t.Fatal("a batched Put of small states did not share one group")
+		}
+		// A snapshot of the current offset holds only its own row.
+		a.PrepareSnapshots([]int{a.Offset()})
+		if snaps := a.TakeSnapshots(); len(snaps) != 1 || snaps[0].(*recurrentSnapshot).convState.Dim(0) != 1 {
+			t.Fatal("a snapshot at the current offset did not capture one row")
+		} else {
+			if err := compareRowArrays(snaps[0].(*recurrentSnapshot).convState, a.State()[0]); err != nil {
+				t.Fatal(err)
+			}
+			snaps[0].Close()
+		}
+		b.PrepareSnapshots([]int{b.Offset() + 1})
+		put(a, b)
+		if a.current() != nil || b.current() != nil {
+			t.Fatal("a batched Put that a snapshot captures kept row views")
+		}
+		if group.refs != 0 {
+			t.Fatalf("group refs %d after every row moved on, want 0", group.refs)
+		}
+		snaps := b.TakeSnapshots()
+		if len(snaps) != 1 || snaps[0] == nil {
+			t.Fatal("the scheduled snapshot was not captured")
+		}
+		snaps[0].Close()
+	})
+}
+
 // TestStackRowsMatchesConcatenate covers the one-launch row join.
 func TestStackRowsMatchesConcatenate(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {

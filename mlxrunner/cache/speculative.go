@@ -274,13 +274,15 @@ func resolveConvs(convs []*speculativeRecurrent, offsets []int) {
 		panic("speculative recurrence: convolution state selection failed")
 	}
 	for l, c := range convs {
-		group := &recurrentGroup{rows: len(c.rows)}
+		group := newRecurrentGroup(selected[l], c.convDelta)
 		for i, row := range c.rows {
 			owner := row.(*RecurrentCache)
-			owner.setBatched(nil, 0, nil, nil)
-			owner.convState = owner.setState(owner.convState, selected[l].Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()))
+			// Drop the previous batched record first: its views of an
+			// earlier round's states must not survive as this round's.
+			owner.forgetBatched()
+			owner.convState = owner.setState(owner.convState, sliceRow(selected[l], i))
 			owner.offset, owner.needsCompact = offsets[i], false
-			owner.setBatched(group, i, selected[l], c.convDelta)
+			owner.setBatched(group, i)
 		}
 	}
 }

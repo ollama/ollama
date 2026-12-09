@@ -2,6 +2,7 @@ package cache
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -17,50 +18,51 @@ var (
 )
 
 // stackRows joins arrays of one shape and dtype, each with a leading
-// dimension of one, along that dimension: mlx.Concatenate(rows, 0), in one
-// launch rather than a copy per row where Metal can run it.
+// dimension of one, along that dimension: mlx.Concatenate(rows, 0). Where
+// Metal can run it, up to maxStackRows rows join in one launch rather than a
+// copy per row.
 func stackRows(rows []*mlx.Array) *mlx.Array {
 	if len(rows) == 1 {
 		return rows[0]
 	}
-	if n := len(rows); n >= 2 && n <= maxStackRows && mlx.MetalIsAvailable() {
-		first := rows[0]
-		same := first.NumDims() >= 1 && first.Dim(0) == 1
-		for _, r := range rows[1:] {
-			same = same && r.DType() == first.DType() && slicesEqual(r.Dims(), first.Dims())
-		}
-		if size := first.Size(); same && size > 0 {
-			stackKernelsOnce.Do(buildStackKernels)
-			shape := make([]int32, first.NumDims())
-			for i, d := range first.Dims() {
-				shape[i] = int32(d)
-			}
-			shape[0] = int32(n)
-			out, ok := stackKernels[n].ApplyMetal(mlx.KernelLaunch{
-				Inputs:      rows,
-				Ints:        []mlx.KernelIntArg{{Name: "Size", Value: size}},
-				Outputs:     []mlx.KernelOutput{{Name: "out", Shape: shape, DType: first.DType()}},
-				Grid:        [3]int{size, n, 1},
-				ThreadGroup: [3]int{min(256, size), 1, 1},
-			})
-			if ok {
-				return out[0]
-			}
-		}
+	if out, ok := stackRowsMetal(rows); ok {
+		return out
 	}
 	return mlx.Concatenate(rows, 0)
 }
 
-func slicesEqual(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
+func stackRowsMetal(rows []*mlx.Array) (*mlx.Array, bool) {
+	n := len(rows)
+	if n < 2 || n > maxStackRows || !mlx.MetalIsAvailable() {
+		return nil, false
 	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+	first := rows[0]
+	dims, dtype, size := first.Dims(), first.DType(), first.Size()
+	if len(dims) == 0 || dims[0] != 1 || size == 0 {
+		return nil, false
+	}
+	for _, r := range rows[1:] {
+		if r.DType() != dtype || !slices.Equal(r.Dims(), dims) {
+			return nil, false
 		}
 	}
-	return true
+	stackKernelsOnce.Do(buildStackKernels)
+	shape := make([]int32, len(dims))
+	for i, d := range dims {
+		shape[i] = int32(d)
+	}
+	shape[0] = int32(n)
+	out, ok := stackKernels[n].ApplyMetal(mlx.KernelLaunch{
+		Inputs:      rows,
+		Ints:        []mlx.KernelIntArg{{Name: "Size", Value: size}},
+		Outputs:     []mlx.KernelOutput{{Name: "out", Shape: shape, DType: dtype}},
+		Grid:        [3]int{size, n, 1},
+		ThreadGroup: [3]int{min(256, size), 1, 1},
+	})
+	if !ok {
+		return nil, false
+	}
+	return out[0], true
 }
 
 func buildStackKernels() {

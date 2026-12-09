@@ -752,6 +752,18 @@ func (p *checkpointRestore) stepAll(ctx context.Context) (bool, error) {
 	}
 }
 
+// stepFor restores at least one layer, then more until the restore finishes
+// or budget has passed, so a short restore does not take a scheduler step per
+// layer.
+func (p *checkpointRestore) stepFor(ctx context.Context, budget time.Duration) (bool, error) {
+	start := time.Now()
+	for {
+		if done, err := p.step(ctx); done || time.Since(start) >= budget {
+			return done, err
+		}
+	}
+}
+
 func (p *checkpointRestore) fail(err error) {
 	p.done, p.err = true, err
 	saved := p.saved

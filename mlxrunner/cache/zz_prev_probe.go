@@ -12,7 +12,7 @@ var zzPrevOn = os.Getenv("INK_PREVPROBE") != ""
 var zzPrev = map[string]int{}
 var zzPrevN int
 
-func zzPrevMiss(owner *RecurrentCache, b *batchedRecurrent, i int, group *recurrentGroup) {
+func zzPrevMiss(owner *RecurrentCache, b *batchedRow, i int, group *recurrentGroup) {
 	if !zzPrevOn {
 		return
 	}
