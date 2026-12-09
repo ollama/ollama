@@ -14,9 +14,10 @@ export const contextLengthOptions = [
   { value: 1048576, label: "1M" },
 ];
 
-// Keep alive is stored in seconds. 0 means "unset" (the server default, 1 hour
-// in this build) and -1 keeps models loaded indefinitely.
-export const defaultKeepAliveSeconds = 3600;
+// Keep alive is stored in seconds. 0 means "unset" and the server treats it
+// as its OLLAMA_KEEP_ALIVE default of 5 minutes, so the slider reflects 300
+// for an unset value. -1 keeps models loaded indefinitely.
+export const defaultKeepAliveSeconds = 300;
 export const keepAliveOptions = [
   { value: 300, label: "5m" },
   { value: 900, label: "15m" },

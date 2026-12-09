@@ -326,7 +326,7 @@ describe("Settings reset interactions", () => {
       return slider;
     }
 
-    it("renders directly under context length and defaults to 1h", async () => {
+    it("renders directly under context length and defaults to the server default (5m)", async () => {
       let renderer;
       try {
         await act(async () => {
@@ -342,7 +342,7 @@ describe("Settings reset interactions", () => {
           label: "1M",
         });
         expect(sliders[0].props.trackInset).toBe(keepAlive.props.trackInset);
-        expect(keepAlive.props.value).toBe(3600);
+        expect(keepAlive.props.value).toBe(300);
         expect(
           keepAlive.props.options.map(
             (option: { label: string }) => option.label,
@@ -370,19 +370,32 @@ describe("Settings reset interactions", () => {
           await Promise.resolve();
         });
 
-        // Selecting the effective default (1h) must not save or restart.
+        // Selecting the effective default (5m, what an unset KeepAlive
+        // resolves to) must not save or restart.
+        await act(async () => {
+          findKeepAliveSlider(renderer!).props.onChange(300);
+          await Promise.resolve();
+        });
+        expect(mocks.updateSettings).not.toHaveBeenCalled();
+
+        // With KeepAlive unset, picking any other stop saves for real — the
+        // old code compared against a phantom 1h default and dropped the
+        // first click.
         await act(async () => {
           findKeepAliveSlider(renderer!).props.onChange(3600);
           await Promise.resolve();
         });
-        expect(mocks.updateSettings).not.toHaveBeenCalled();
+        expect(mocks.updateSettings).toHaveBeenCalledOnce();
+        expect(mocks.updateSettings.mock.calls[0][0]).toMatchObject({
+          KeepAlive: 3600,
+        });
 
         await act(async () => {
           findKeepAliveSlider(renderer!).props.onChange(-1);
           await Promise.resolve();
         });
-        expect(mocks.updateSettings).toHaveBeenCalledOnce();
-        expect(mocks.updateSettings.mock.calls[0][0]).toMatchObject({
+        expect(mocks.updateSettings).toHaveBeenCalledTimes(2);
+        expect(mocks.updateSettings.mock.calls[1][0]).toMatchObject({
           ContextLength: 65_536,
           KeepAlive: -1,
         });
