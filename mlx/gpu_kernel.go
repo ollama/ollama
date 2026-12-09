@@ -324,8 +324,10 @@ func (k *gpuKernel) verifyTensorOps(launch gpuLaunch, outs []*Array) bool {
 	return true
 }
 
-// tensorOpsBuildKey identifies the pipeline MLX builds for a launch: its
-// template arguments and its input and output types.
+// tensorOpsBuildKey identifies the pipeline MLX builds for a launch. Like
+// MLX's kernel name, it covers the template arguments, the output types, and
+// each input's type and address space: a scalar or an array of fewer than 8
+// elements is passed in constant memory, anything larger in device memory.
 func tensorOpsBuildKey(launch gpuLaunch) string {
 	var b strings.Builder
 	for _, arg := range launch.dtypes {
@@ -335,10 +337,16 @@ func tensorOpsBuildKey(launch gpuLaunch) string {
 		fmt.Fprintf(&b, "%s=%d;", arg.Name, arg.Value)
 	}
 	for _, in := range launch.inputs {
-		fmt.Fprintf(&b, "in%d/%d;", in.DType(), in.NumDims())
+		space := "d"
+		if in.NumDims() == 0 {
+			space = "s"
+		} else if in.Size() < 8 {
+			space = "c"
+		}
+		fmt.Fprintf(&b, "in%d%s;", in.DType(), space)
 	}
 	for _, out := range launch.outputs {
-		fmt.Fprintf(&b, "out%d/%d;", out.DType, len(out.Shape))
+		fmt.Fprintf(&b, "out%d;", out.DType)
 	}
 	return b.String()
 }

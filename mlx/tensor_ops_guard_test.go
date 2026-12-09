@@ -80,6 +80,61 @@ func TestTensorOpsKernelBuildFailureDeclines(t *testing.T) {
 	}
 }
 
+// MLX passes an input of fewer than 8 elements in constant memory, which
+// builds a different pipeline, so shrinking an input below that size must be
+// build-checked again. This kernel builds only when x is in device memory.
+func TestTensorOpsBuildCheckFollowsAddressSpace(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		if !MetalIsAvailable() || !hasMetalTensorOps() {
+			t.Skip("requires Metal tensor ops")
+		}
+		defer tensorOpsFailed.Store(false)
+
+		kernel := NewKernel(KernelSpec{
+			Name:    "test_tensor_ops_address_space",
+			Inputs:  []string{"x"},
+			Outputs: []string{"y"},
+			Metal: KernelSource{
+				Header: "#include <metal_tensor>\n",
+				Source: "device const float* p = x; uint i = thread_position_in_grid.x; y[i] = p[i];",
+			},
+		})
+		apply := func(n int) bool {
+			x := FromValues(make([]float32, n), n)
+			_, ok := kernel.ApplyMetal(KernelLaunch{
+				Inputs:      []*Array{x},
+				Outputs:     []KernelOutput{{Name: "y", Shape: []int32{int32(n)}, DType: DTypeFloat32}},
+				Grid:        [3]int{n, 1, 1},
+				ThreadGroup: [3]int{n, 1, 1},
+			})
+			return ok
+		}
+		if !apply(8) {
+			t.Fatal("8 elements in device memory declined")
+		}
+		if apply(4) {
+			t.Fatal("4 elements in constant memory ran without a build check")
+		}
+	})
+}
+
+func TestTensorOpsBuildKeyAddressSpace(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		key := func(x *Array) string {
+			return tensorOpsBuildKey(gpuLaunch{inputs: []*Array{x}})
+		}
+		scalar := key(FromValue(float32(1)))
+		constant := key(FromValues(make([]float32, 7), 7))
+		device := key(FromValues(make([]float32, 8), 8))
+		if scalar == constant || constant == device || scalar == device {
+			t.Fatalf("keys for scalar %q, 7 elements %q and 8 elements %q must differ", scalar, constant, device)
+		}
+		if other := key(FromValues(make([]float32, 64), 8, 8)); other != device {
+			t.Fatalf("two device inputs keyed differently: %q and %q", device, other)
+		}
+	})
+}
+
 func TestUsesMetalTensorOps(t *testing.T) {
 	for _, tc := range []struct {
 		src  gpuSource
