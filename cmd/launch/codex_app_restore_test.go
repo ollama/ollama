@@ -624,29 +624,30 @@ exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelp
 	if mode == "timeout" {
 		// Expire the deadline once the command starts instead of waiting it out.
 		old := codexAppExitParent
-		codexAppExitParent = func() context.Context { return codexAppCueDeadline{context.Background(), cue} }
+		codexAppExitParent = func() context.Context { return codexAppCueDeadline(cue) }
 		t.Cleanup(func() { codexAppExitParent = old })
 		return script, nil, time.Hour
 	}
 	return script, cue, -1
 }
 
-// codexAppCueDeadline reports DeadlineExceeded once cue closes.
-type codexAppCueDeadline struct {
-	context.Context
-	cue <-chan struct{}
-}
+// codexAppCueDeadline is a context whose deadline passes once it closes.
+type codexAppCueDeadline <-chan struct{}
 
-func (c codexAppCueDeadline) Done() <-chan struct{} { return c.cue }
+func (c codexAppCueDeadline) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c codexAppCueDeadline) Done() <-chan struct{} { return c }
 
 func (c codexAppCueDeadline) Err() error {
 	select {
-	case <-c.cue:
+	case <-c:
 		return context.DeadlineExceeded
 	default:
 		return nil
 	}
 }
+
+func (c codexAppCueDeadline) Value(any) any { return nil }
 
 func TestCodexAppBlockedCommandHelper(t *testing.T) {
 	finished := os.Getenv("OLLAMA_TEST_CODEX_COMMAND_FINISHED")
