@@ -66,6 +66,8 @@ type ggmlBackendDevProps struct {
 	_           [4]byte
 }
 
+var probeNativeDevices = discoverNativeDevices
+
 func discoverNativeDevices(ctx context.Context, llamaServer string, libDirs []string, extraEnvs map[string]string) ([]nativeProbeDevice, string, error) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
 		return nil, "", nil
