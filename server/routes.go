@@ -1246,8 +1246,8 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return limit
 	}
 
-	inputTokensAndContext := func(text string) ([]int, int, error) {
-		tokens, err := r.Tokenize(ctx, text)
+	inputTokensAndContext := func(pctx context.Context, text string) ([]int, int, error) {
+		tokens, err := r.Tokenize(pctx, text)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1266,8 +1266,8 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return tokens, adjustTokenLimit(tokens, ctxLen), nil
 	}
 
-	truncateInputToLimit := func(text string, limit int) (string, bool, error) {
-		tokens, ctxLen, err := inputTokensAndContext(text)
+	truncateInputToLimit := func(pctx context.Context, text string, limit int) (string, bool, error) {
+		tokens, ctxLen, err := inputTokensAndContext(pctx, text)
 		if err != nil {
 			return "", false, err
 		}
@@ -1282,39 +1282,45 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			return text, false, nil
 		}
 
-		truncated, err := r.Detokenize(ctx, tokens[:ctxLen])
+		truncated, err := r.Detokenize(pctx, tokens[:ctxLen])
 		if err != nil {
 			return "", false, err
 		}
 		return truncated, true, nil
 	}
 
-	truncateInput := func(text string) (string, bool, error) {
-		return truncateInputToLimit(text, 0)
+	truncateInput := func(pctx context.Context, text string) (string, bool, error) {
+		return truncateInputToLimit(pctx, text, 0)
 	}
 
-	embedWithRetry := func(item embedInput) ([]float32, int, error) {
-		text := item.text
+	prepareText := func(pctx context.Context, text string) (string, error) {
 		if req.Truncate != nil && !*req.Truncate {
-			tokens, ctxLen, err := inputTokensAndContext(text)
+			tokens, ctxLen, err := inputTokensAndContext(pctx, text)
 			if err != nil {
-				return nil, 0, err
+				return "", err
 			}
 			if ctxLen <= 0 {
-				return nil, 0, fmt.Errorf("input after truncation exceeds maximum context length")
+				return "", fmt.Errorf("input after truncation exceeds maximum context length")
 			}
 			if len(tokens) > ctxLen {
-				return nil, 0, api.StatusError{
+				return "", api.StatusError{
 					StatusCode:   http.StatusBadRequest,
 					ErrorMessage: "the input length exceeds the context length",
 				}
 			}
-		} else {
-			var err error
-			text, _, err = truncateInput(text)
-			if err != nil {
-				return nil, 0, err
-			}
+			return text, nil
+		}
+		truncated, _, err := truncateInput(pctx, text)
+		if err != nil {
+			return "", err
+		}
+		return truncated, nil
+	}
+
+	embedWithRetry := func(item embedInput) ([]float32, int, error) {
+		text, err := prepareText(ctx, item.text)
+		if err != nil {
+			return nil, 0, err
 		}
 
 		emb, tokCount, err := r.Embedding(ctx, text, item.media)
@@ -1333,7 +1339,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			return nil, 0, err
 		}
 
-		truncated, ok, terr := truncateInputToLimit(text, opts.NumBatch)
+		truncated, ok, terr := truncateInputToLimit(ctx, text, opts.NumBatch)
 		if terr != nil {
 			return nil, 0, terr
 		}
@@ -1353,50 +1359,128 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return r.Embedding(ctx, truncated, item.media)
 	}
 
-	var g errgroup.Group
-	embeddings := make([][]float32, len(input))
-	var totalTokens uint64
-	for i, item := range input {
-		g.Go(func() error {
-			embedding, tokenCount, err := embedWithRetry(item)
-			if err != nil {
-				return err
+	finalizeEmbedding := func(embedding []float32) ([]float32, error) {
+		// TODO: this first normalization should be done by the model
+		var err error
+		embedding, err = normalize(embedding)
+		if err != nil {
+			return nil, err
+		}
+		if req.Dimensions > 0 {
+			if req.Dimensions > len(embedding) {
+				return nil, fmt.Errorf("dimensions %d exceeds embedding length %d", req.Dimensions, len(embedding))
 			}
-			// TODO: this first normalization should be done by the model
-			embedding, err = normalize(embedding)
-			if err != nil {
-				return err
-			}
-			if req.Dimensions > 0 {
-				if req.Dimensions > len(embedding) {
-					return fmt.Errorf("dimensions %d exceeds embedding length %d", req.Dimensions, len(embedding))
-				}
-				// If the runner declares a trained matryoshka set, restrict to it.
-				if ed, ok := r.(interface{ EmbeddingDimensions() []int }); ok {
-					if valid := ed.EmbeddingDimensions(); len(valid) > 0 && !slices.Contains(valid, req.Dimensions) {
-						return api.StatusError{
-							StatusCode:   http.StatusBadRequest,
-							ErrorMessage: fmt.Sprintf("dimensions %d not supported by this model; valid values are %v", req.Dimensions, valid),
-						}
-					}
-				}
-				if req.Dimensions < len(embedding) {
-					embedding, err = normalize(embedding[:req.Dimensions])
-					if err != nil {
-						return err
+			// If the runner declares a trained matryoshka set, restrict to it.
+			if ed, ok := r.(interface{ EmbeddingDimensions() []int }); ok {
+				if valid := ed.EmbeddingDimensions(); len(valid) > 0 && !slices.Contains(valid, req.Dimensions) {
+					return nil, api.StatusError{
+						StatusCode:   http.StatusBadRequest,
+						ErrorMessage: fmt.Sprintf("dimensions %d not supported by this model; valid values are %v", req.Dimensions, valid),
 					}
 				}
 			}
-			embeddings[i] = embedding
-			atomic.AddUint64(&totalTokens, uint64(tokenCount))
-			return nil
-		})
+			if req.Dimensions < len(embedding) {
+				embedding, err = normalize(embedding[:req.Dimensions])
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		return embedding, nil
 	}
 
-	if err := g.Wait(); err != nil {
-		s.sched.expireRunnersForRuntimeOOM(m, err)
+	embeddings := make([][]float32, len(input))
+	var totalTokens uint64
+	var embedErr error
+
+	allPlainText := true
+	for _, item := range input {
+		if len(item.media) > 0 {
+			allPlainText = false
+			break
+		}
+	}
+
+	if batchRunner, ok := r.(llm.BatchEmbedder); ok && allPlainText && len(input) > 1 {
+		prepared := make([]string, len(input))
+		prepGroup, prepCtx := errgroup.WithContext(ctx)
+		prepGroup.SetLimit(8)
+		for i, item := range input {
+			prepGroup.Go(func() error {
+				text, err := prepareText(prepCtx, item.text)
+				if err != nil {
+					return err
+				}
+				prepared[i] = text
+				return nil
+			})
+		}
+		embedErr = prepGroup.Wait()
+
+		const embedBatchChunkSize = 64
+		for start := 0; embedErr == nil && start < len(prepared); start += embedBatchChunkSize {
+			if err := ctx.Err(); err != nil {
+				embedErr = err
+				break
+			}
+			end := min(start+embedBatchChunkSize, len(prepared))
+			batchEmbeds, batchTokens, err := batchRunner.EmbeddingBatch(ctx, prepared[start:end])
+			if err != nil {
+				var serr api.StatusError
+				if errors.As(err, &serr) && serr.StatusCode == http.StatusRequestEntityTooLarge {
+					for i := start; i < end; i++ {
+						emb, tokCount, ierr := embedWithRetry(input[i])
+						if ierr != nil {
+							embedErr = ierr
+							break
+						}
+						emb, ierr = finalizeEmbedding(emb)
+						if ierr != nil {
+							embedErr = ierr
+							break
+						}
+						embeddings[i] = emb
+						totalTokens += uint64(tokCount)
+					}
+					continue
+				}
+				embedErr = err
+				break
+			}
+			for i, emb := range batchEmbeds {
+				emb, ferr := finalizeEmbedding(emb)
+				if ferr != nil {
+					embedErr = ferr
+					break
+				}
+				embeddings[start+i] = emb
+			}
+			totalTokens += uint64(batchTokens)
+		}
+	} else {
+		var g errgroup.Group
+		for i, item := range input {
+			g.Go(func() error {
+				embedding, tokenCount, err := embedWithRetry(item)
+				if err != nil {
+					return err
+				}
+				embedding, err = finalizeEmbedding(embedding)
+				if err != nil {
+					return err
+				}
+				embeddings[i] = embedding
+				atomic.AddUint64(&totalTokens, uint64(tokenCount))
+				return nil
+			})
+		}
+		embedErr = g.Wait()
+	}
+
+	if embedErr != nil {
+		s.sched.expireRunnersForRuntimeOOM(m, embedErr)
 		var serr api.StatusError
-		if errors.As(err, &serr) {
+		if errors.As(embedErr, &serr) {
 			c.AbortWithStatusJSON(serr.StatusCode, gin.H{
 				"error": strings.TrimSpace(serr.ErrorMessage),
 			})
@@ -1404,7 +1488,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		}
 
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-			"error": strings.TrimSpace(err.Error()),
+			"error": strings.TrimSpace(embedErr.Error()),
 		})
 		return
 	}
