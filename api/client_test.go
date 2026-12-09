@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -195,31 +196,76 @@ func TestClientStream(t *testing.T) {
 }
 
 func TestClientStreamReportsReadErrors(t *testing.T) {
-	client := NewClient(
-		&url.URL{Scheme: "http", Host: "example.com"},
-		&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			body := failingReader{
-				data: []byte(`{"message":{"content":"partial"}}` + "\n"),
-				err:  io.ErrUnexpectedEOF,
+	const chunk = `{"message":{"content":"partial"}}` + "\n"
+	const fragment = `{"message":{"content":"cut off`
+	const final = `{"done":true,"message":{"content":" final"}}`
+	callbackErr := errors.New("callback stopped")
+	for _, tc := range []struct {
+		name        string
+		body        string
+		readErr     error
+		cancel      bool
+		callbackErr error
+		status      int
+		wantText    string
+		wantDone    bool
+		wantErr     error
+		wantMessage string
+	}{
+		{name: "after complete line", body: chunk, readErr: io.ErrUnexpectedEOF, wantText: "partial", wantErr: io.ErrUnexpectedEOF},
+		{name: "cut-off record", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, wantText: "partial", wantErr: io.ErrUnexpectedEOF},
+		{name: "complete malformed line", body: chunk + fragment + "\n", readErr: io.ErrUnexpectedEOF, wantText: "partial", wantMessage: fragment},
+		{name: "malformed tail at clean EOF", body: chunk + fragment, readErr: io.EOF, wantText: "partial", wantMessage: fragment},
+		{name: "valid tail at clean EOF", body: chunk + final, readErr: io.EOF, wantText: "partial final", wantDone: true},
+		{name: "valid tail before read error", body: chunk + final, readErr: io.ErrUnexpectedEOF, wantText: "partial final", wantDone: true, wantErr: io.ErrUnexpectedEOF},
+		{name: "canceled during cut-off record", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, cancel: true, wantText: "partial", wantErr: context.Canceled},
+		{name: "API error takes precedence", body: chunk + `{"error":"runner failed"}`, readErr: io.ErrUnexpectedEOF, wantText: "partial", wantMessage: "runner failed"},
+		{name: "callback error takes precedence", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, callbackErr: callbackErr, wantText: "partial", wantErr: callbackErr},
+		{name: "HTTP error takes precedence", body: fragment, readErr: io.ErrUnexpectedEOF, status: http.StatusBadGateway, wantMessage: fragment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := tc.status
+			if status == 0 {
+				status = http.StatusOK
 			}
-
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Status:     "200 OK",
-				Body:       io.NopCloser(&body),
-				Header:     make(http.Header),
-			}, nil
-		})},
-	)
-
-	err := client.stream(t.Context(), http.MethodPost, "/api/chat", nil, func([]byte) error {
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected stream read error")
-	}
-	if !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
-		t.Fatalf("expected unexpected EOF, got %v", err)
+			client := NewClient(
+				&url.URL{Scheme: "http", Host: "example.com"},
+				&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: status,
+						Body:       io.NopCloser(&failingReader{data: []byte(tc.body), err: tc.readErr}),
+					}, nil
+				})},
+			)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var text strings.Builder
+			var done bool
+			err := client.Chat(ctx, &ChatRequest{}, func(resp ChatResponse) error {
+				text.WriteString(resp.Message.Content)
+				done = done || resp.Done
+				if tc.cancel {
+					cancel()
+				}
+				return tc.callbackErr
+			})
+			if text.String() != tc.wantText || done != tc.wantDone {
+				t.Errorf("got text %q, done %t; want text %q, done %t", text.String(), done, tc.wantText, tc.wantDone)
+			}
+			if tc.wantMessage != "" {
+				if err == nil || err.Error() != tc.wantMessage {
+					t.Fatalf("got error %v, want %q", err, tc.wantMessage)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got error %v, want %v", err, tc.wantErr)
+			}
+			if tc.status != 0 {
+				var statusErr StatusError
+				if !errors.As(err, &statusErr) || statusErr.StatusCode != tc.status {
+					t.Fatalf("got error %#v, want HTTP status %d", err, tc.status)
+				}
+			}
+		})
 	}
 }
 
@@ -567,10 +613,10 @@ type failingReader struct {
 }
 
 func (r *failingReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
 	if len(r.data) > 0 {
-		n := copy(p, r.data)
-		r.data = r.data[n:]
 		return n, nil
 	}
-	return 0, r.err
+	return n, r.err
 }
