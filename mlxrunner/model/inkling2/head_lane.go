@@ -7,12 +7,13 @@ import "github.com/ollama/ollama/mlx"
 // reads the same staged activations, so activation traffic does not grow with
 // the number of rows.
 
-// head4LaneScores is head4Scores for 64-value groups.
+// head4LaneScores is head4Scores for 64-value groups. It returns nil when
+// Metal declines the launch.
 func head4LaneScores(x, weight, scales, biases *mlx.Array) *mlx.Array {
 	rows, width, columns := x.Dim(0), x.Dim(1), weight.Dim(0)
 	sums := x.AsType(mlx.DTypeFloat32).Reshape(rows, width/64, 64).SumAxis(-1, false)
 	const span = 256
-	return head4LaneKernel.Run(mlx.KernelLaunch{
+	out, ok := head4LaneKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{x, sums, weight, scales, biases},
 		DTypes: []mlx.KernelDTypeArg{{Name: "XT", DType: x.DType()}, {Name: "ST", DType: scales.DType()}},
 		Ints:   []mlx.KernelIntArg{{Name: "Rows", Value: rows}, {Name: "Width", Value: width}},
@@ -21,7 +22,11 @@ func head4LaneScores(x, weight, scales, biases *mlx.Array) *mlx.Array {
 		},
 		Grid:        [3]int{(columns + span - 1) / span * span, 1, 1},
 		ThreadGroup: [3]int{span, 1, 1},
-	})[0]
+	})
+	if !ok {
+		return nil
+	}
+	return out[0]
 }
 
 var head4LaneKernel = mlx.NewKernel(mlx.KernelSpec{

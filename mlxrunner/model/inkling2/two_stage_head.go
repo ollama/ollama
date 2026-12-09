@@ -63,6 +63,9 @@ func (m *targetModel) twoStageHead(hidden *mlx.Array, k int, cap float32) *mlx.A
 	kth := values.Slice(mlx.Slice(), mlx.Slice(k-1, k)).Reshape(rows * tokens)
 	threshold := mlx.AddScalar(kth, float32(-head2Margin))
 	logits := headRescore(scores, threshold, flat, m.ShortOutput.Weight, cap)
+	if logits == nil {
+		return nil
+	}
 	return logits.Reshape(rows, tokens, logits.Dim(1))
 }
 
