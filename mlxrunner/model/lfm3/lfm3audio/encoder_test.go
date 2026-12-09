@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"strings"
 	"testing"
 
@@ -11,6 +12,15 @@ import (
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/model"
 )
+
+// The float32 comparisons need full float32 matmuls, not TF32.
+// MLX caches the precision mode at first use, so set it before any test runs.
+func TestMain(m *testing.M) {
+	if err := os.Setenv("MLX_ENABLE_TF32", "0"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
 
 func tinyConfig() Config {
 	cfg := defaultConfig()
