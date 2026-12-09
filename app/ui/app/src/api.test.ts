@@ -10,7 +10,51 @@ import {
   getClaudeDesktopModelsSettings,
   getCodexDesktopModelsSettings,
   getIntegrationStatuses,
+  getModels,
 } from "./api";
+
+describe("getModels", () => {
+  afterEach(() => {
+    listModels.mockReset();
+    vi.unstubAllGlobals();
+  });
+
+  it("does not check upstream for unmatched queries when cloud is disabled", async () => {
+    listModels.mockResolvedValue({
+      models: [{ name: "llama3.2:latest", digest: "local" }],
+    });
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+
+    const models = await getModels("private-model", true);
+
+    expect(models).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("checks upstream for unmatched queries when cloud is enabled", async () => {
+    listModels.mockResolvedValue({
+      models: [{ name: "llama3.2:latest", digest: "local" }],
+    });
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ stale: false }), { status: 200 }),
+      );
+    vi.stubGlobal("fetch", fetch);
+
+    const models = await getModels("qwen3", false);
+
+    expect(models.map((model) => model.model)).toEqual(["qwen3"]);
+    expect(fetch).toHaveBeenCalledWith(
+      "http://127.0.0.1:3001/api/v1/model/upstream",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ model: "qwen3" }),
+      }),
+    );
+  });
+});
 
 describe("desktop model settings", () => {
   afterEach(() => vi.unstubAllGlobals());

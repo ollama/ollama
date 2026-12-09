@@ -34,7 +34,7 @@ export const ModelPicker = forwardRef<
     chatId,
     searchQuery,
   );
-  const { cloudDisabled } = useCloudStatus();
+  const { cloudDisabled, isKnown: cloudStatusKnown } = useCloudStatus();
   const dropdownRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
@@ -45,6 +45,8 @@ export const ModelPicker = forwardRef<
 
   const checkModelStaleness = async (model: Model) => {
     if (
+      cloudDisabled ||
+      !cloudStatusKnown ||
       !model ||
       !model.model ||
       model.digest === undefined ||
@@ -115,7 +117,7 @@ export const ModelPicker = forwardRef<
     if (selectedModel && !loading) {
       checkModelStaleness(selectedModel);
     }
-  }, [selectedModel?.model, loading]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedModel?.model, loading, cloudDisabled, cloudStatusKnown]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
