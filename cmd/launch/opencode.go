@@ -97,10 +97,10 @@ func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error 
 
 // An unknown version retains the legacy config and adds no version-specific flags.
 func openCodeVersion(path string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), openCodeCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "--version")
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = openCodeWaitDelay
 	data, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -119,6 +119,8 @@ func openCodeVersion(path string) string {
 var (
 	openCodeLoadedContextLength = loadedContextLength
 	openCodeReadConfig          = readOpenCodeConfig
+	openCodeCommandTimeout      = 5 * time.Second
+	openCodeWaitDelay           = time.Second
 )
 
 // Let OpenCode resolve its configuration layers, including JSONC and project settings.
@@ -127,11 +129,11 @@ func readOpenCodeConfig() ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("could not find the OpenCode executable")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), openCodeCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "debug", "config")
 	// npm's launcher can leave a child holding the output pipes after cancellation.
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = openCodeWaitDelay
 	data, err := cmd.Output()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

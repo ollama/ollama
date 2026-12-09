@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 )
 
@@ -105,10 +106,13 @@ func WriteWithBackup(path string, data []byte, integration ...string) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("write failed: %w", err)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("sync failed: %w", err)
+	// Tests do not need durable writes, and fsync is slow on macOS.
+	if !testing.Testing() {
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("sync failed: %w", err)
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)

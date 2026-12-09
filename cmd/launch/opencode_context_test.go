@@ -295,6 +295,9 @@ func TestOpenCodeReadConfigBoundsDescendantWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	oldTimeout, oldDelay := openCodeCommandTimeout, openCodeWaitDelay
+	openCodeCommandTimeout, openCodeWaitDelay = 200*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { openCodeCommandTimeout, openCodeWaitDelay = oldTimeout, oldDelay })
 	started := time.Now()
 	_, err := readOpenCodeConfig()
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -399,13 +402,12 @@ func TestOpenCodeConfigureOnlySkipsLoad(t *testing.T) {
 func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	bin := t.TempDir()
-	writeFakeBinary(t, bin, "opencode")
 	output := filepath.Join(bin, "env-and-args")
 	t.Setenv("OPENCODE_LAUNCH_TEST_OUTPUT", output)
-	if runtime.GOOS != "windows" {
-		if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte("#!/bin/sh\nprintf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" \"$@\" > \"$OPENCODE_LAUNCH_TEST_OUTPUT\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if runtime.GOOS == "windows" {
+		writeFakeBinary(t, bin, "opencode")
+	} else {
+		linkScript(t, filepath.Join(bin, "opencode"), "#!/bin/sh\nprintf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" \"$@\" > \"$OPENCODE_LAUNCH_TEST_OUTPUT\"\n")
 	}
 	t.Setenv("PATH", bin)
 	previous := openCodeLoadedContextLength
@@ -511,26 +513,32 @@ printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 	for _, tt := range []struct {
 		name, version, versionExit, versionDelay string
 		args                                     []string
+		timeout                                  time.Duration
 	}{
-		{"v1", "1.18.35", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 before native controls", "1.19.2", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 native controls", "1.19.3", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v1 branded", "opencode v1.19.4", "0", "", []string{"--model", "ollama/selected:latest"}},
-		{"v2", "2.1.4", "0", "", []string{"--standalone"}},
-		{"v2 branded", "opencode v2.1.4", "0", "", []string{"--standalone"}},
-		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", "", []string{"--standalone"}},
-		{"slow v2 probe", "2.1.4", "0", "2", []string{"--standalone"}},
-		{"empty version", "", "0", "", nil},
-		{"unknown version", "unknown", "0", "", nil},
-		{"future version", "3.0.0", "0", "", nil},
-		{"failed v1 probe", "opencode v1.19.4", "1", "", nil},
-		{"failed v2 probe", "opencode v2.1.4", "1", "", nil},
-		{"probe timeout", "", "timeout", "", nil},
+		{"v1", "1.18.35", "0", "", []string{"--model", "ollama/selected:latest"}, 0},
+		{"v1 before native controls", "1.19.2", "0", "", []string{"--model", "ollama/selected:latest"}, 0},
+		{"v1 native controls", "1.19.3", "0", "", []string{"--model", "ollama/selected:latest"}, 0},
+		{"v1 branded", "opencode v1.19.4", "0", "", []string{"--model", "ollama/selected:latest"}, 0},
+		{"v2", "2.1.4", "0", "", []string{"--standalone"}, 0},
+		{"v2 branded", "opencode v2.1.4", "0", "", []string{"--standalone"}, 0},
+		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", "", []string{"--standalone"}, 0},
+		{"slow v2 probe", "2.1.4", "0", "0.1", []string{"--standalone"}, time.Second},
+		{"empty version", "", "0", "", nil, 0},
+		{"unknown version", "unknown", "0", "", nil, 0},
+		{"future version", "3.0.0", "0", "", nil, 0},
+		{"failed v1 probe", "opencode v1.19.4", "1", "", nil, 0},
+		{"failed v2 probe", "opencode v2.1.4", "1", "", nil, 0},
+		{"probe timeout", "", "timeout", "", nil, 100 * time.Millisecond},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION", tt.version)
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_EXIT", tt.versionExit)
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_DELAY", tt.versionDelay)
+			if tt.timeout != 0 {
+				old := openCodeCommandTimeout
+				openCodeCommandTimeout = tt.timeout
+				t.Cleanup(func() { openCodeCommandTimeout = old })
+			}
 			if err := o.Run("selected", models, nil); err != nil {
 				t.Fatal(err)
 			}

@@ -20,7 +20,14 @@ func TestMain(m *testing.M) {
 		runOMPTestHelper()
 		return
 	}
-	os.Exit(m.Run())
+	cleanup, err := setupScriptCache()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 func runOMPTestHelper() {
