@@ -8,6 +8,35 @@ title: CLI Reference
 ollama run gemma4
 ```
 
+Run `ollama run` to pick a model, or `ollama run MODEL` to start directly. Use `/local` or `/cloud` to switch models and keep the conversation. A cloud model receives the conversation, attachments, and tool results on your next request.
+
+In interactive chat, models that support tools can read, edit, and write files in the current folder and run shell commands. Shell commands can access files outside that folder. Signed-in users can search and fetch web pages through Ollama Cloud. Use `/web off` to disable those tools.
+
+**Press Shift+Tab to change permissions.** Ordinary reads in the project can run without prompting. Ask prompts for other actions. Auto sends your request and proposed tool arguments to a reviewer. Full allows tools without asking. Use `/show privacy` to see what your current settings share with Ollama Cloud.
+
+- Local Auto uses the selected model when its active context allocation is at least 131,072 tokens. With a smaller or unknown allocation, Ollama asks for approval.
+- Cloud Auto uses `deepseek-v4.1-flash:cloud` by default, regardless of context size.
+- Use `/reviewer model NAME:local` or `/reviewer model NAME:cloud` to choose a separate reviewer. Use `/reviewer default` to reset the choice. Choosing a cloud reviewer for a local chat sends review data to Ollama Cloud.
+
+Use the arrow keys and Enter or press a number to approve once, remember an action, or deny it. PgUp and PgDn scroll long requests. Deny lets the model try another approach. Esc stops the turn. Switching to Full while an action is pending approves it.
+
+Remembered permissions last until you clear the conversation, load or switch models, or exit. They apply to the exact shell command in the current folder, the selected file operation and path, an individual skill, or all calls to the selected web tool.
+
+Press Ctrl+O to inspect tool calls, results, and thinking. PgUp opens conversation history. Type `@` to complete a path in the current folder. Use `/think` to choose a thinking mode, `/prompt` to preview the request, `/tools` to toggle tools, or `/system off` to disable the built-in instructions. Use `/skills import codex` or `/skills import claude` to copy skills into your Ollama skills directory. Existing skills are preserved.
+
+Use `/help` for commands, `/hotkeys` for shortcuts, and Esc to stop a response or cancel a tool. When idle, press Esc twice to clear a draft or Ctrl+D twice to quit. Use `/skills` to see available skills and `/show prompt` to inspect the instructions. Conversations last for the session. Use `/save NAME` to save the conversation as an Ollama model, `/load NAME` to load one, `/compact` to summarize context, or `/clear` to start fresh. Use `OLLAMA_NOHISTORY=1` to disable prompt history.
+
+One-shot prompts and piped input start with tools off. Opt in per invocation with `--auto` or `--yolo`.
+
+```sh
+ollama run MODEL "Summarize this text" < notes.txt
+ollama run MODEL --auto "Update the README to match the CLI help"
+ollama run MODEL --auto --review-model REVIEWER:local "Run the tests"
+ollama run MODEL --yolo "Run the project's tests"
+```
+
+If an action needs confirmation and there is no terminal, the run fails before executing it. `--yolo` grants full tool access for that run. JSON mode turns tools off.
+
 ### Launch integrations
 
 ```

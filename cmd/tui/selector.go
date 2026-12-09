@@ -358,6 +358,17 @@ func (m *selectorModel) updateScroll(otherStart int) {
 	}
 }
 
+// SetItems preserves the active filter and selected name across a refresh.
+// On the first result, select the current model if it matches the filter.
+func (m *selectorModel) SetItems(items []SelectItem, current string) {
+	if len(m.items) > 0 {
+		current = currentItemName(m.filteredItems(), m.cursor)
+	}
+	m.items = items
+	m.cursor = cursorForItemName(m.filteredItems(), current, m.cursor)
+	m.updateScroll(m.otherStart())
+}
+
 func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -369,10 +380,7 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case selectorItemsUpdatedMsg:
-		current := currentItemName(m.filteredItems(), m.cursor)
-		m.items = msg.items
-		m.cursor = cursorForItemName(m.filteredItems(), current, m.cursor)
-		m.updateScroll(m.otherStart())
+		m.SetItems(msg.items, "")
 		return m, waitForSelectorItems(m.updates)
 
 	case tea.KeyMsg:
@@ -537,7 +545,9 @@ func (m selectorModel) RenderCompactContent(maxItems int) string {
 	s.WriteString("\n")
 
 	filtered := m.filteredItems()
-	if len(filtered) == 0 {
+	if len(m.items) == 0 {
+		s.WriteString("\n")
+	} else if len(filtered) == 0 {
 		s.WriteString(selectorItemStyle.Render(selectorDescStyle.Render("(no matches)")))
 		s.WriteString("\n")
 	} else {

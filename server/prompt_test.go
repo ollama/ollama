@@ -643,7 +643,7 @@ func TestChatPromptMolmo3IgnoresSystemMessages(t *testing.T) {
 	}
 	original := slices.Clone(messages)
 	opts := api.DefaultOptions()
-	prompt, media, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, messages), nil, nil, false)
+	prompt, media, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, &api.ChatRequest{Messages: messages}), nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

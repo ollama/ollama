@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Run cmd/tui/chat/testdata/streaming ./ollama /tmp/chat-screens.
+
+Requires tmux. Captures the real terminal grid (including ANSI colors) at
+each checkpoint. The loopback server cannot finish a turn until the test
+has observed the corresponding in-flight screen.
+"""
+
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+MODEL = "writer:cloud"
+PROMPT = ("Summarize the changes in this release and walk me through the checks. "
+          "Include an example in Go and tell me when the results are ready.")
+ROWS = [f"Change {n:03d}   Confirmed the expected output." for n in range(240)]
+BURST = "\n".join(ROWS) + "\n\n```go\npackage main\n```\n\n**Ready for review**"
+start_burst, finish, stop = (threading.Event() for _ in range(3))
+tags_requested, release_tags = threading.Event(), threading.Event()
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson" if self.path == "/api/chat" else "application/json")
+        self.end_headers()
+
+        def send(value):
+            self.wfile.write(json.dumps(value).encode() + b"\n")
+
+        if self.path == "/api/show":
+            send({"remote_model": "writer", "remote_host": "https://ollama.com",
+                  "capabilities": ["completion", "tools", "thinking"],
+                  "model_info": {"writer.context_length": 1048576}})
+        elif self.path == "/api/me":
+            send({"name": "tester"})
+        elif self.path == "/api/tags":
+            self.server.tags_requests += 1
+            tags_requested.set()
+            if release_tags.wait(10):
+                send({"models": [{"name": "editor:latest"}, {"name": MODEL}]})
+        elif self.path == "/api/experimental/model-recommendations":
+            send({"recommendations": [{"model": "reader:cloud"}]})
+        elif self.path == "/api/chat":
+            messages = body["messages"]
+            prompt = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+
+            def delta(**fields):
+                return json.dumps({"model": MODEL, "message": {"role": "assistant", **fields}}).encode() + b"\n"
+
+            if prompt == PROMPT:
+                self.wfile.write(delta(thinking="Checking the changes"))
+                if not start_burst.wait(20):
+                    return
+                # One character per NDJSON frame, written in one unpaced burst.
+                self.wfile.write(b"".join(delta(content=c) for c in BURST))
+                if not finish.wait(20):
+                    return
+                self.wfile.write(delta(content="\n\nAll checks passed."))
+            elif prompt == "Wait here":
+                self.wfile.write(delta(content="Still working\n" * 30 + "Waiting for more data"))
+                stop.wait(20)
+                return
+            elif prompt == "Count":
+                self.wfile.write(b"".join(delta(content=f"Counted {n:03d}\n") for n in range(400)))
+            elif prompt.startswith("Run the check") and messages[-1]["role"] != "tool":
+                command = "echo checking && while [ ! -e ready ]; do sleep 0.05; done && echo passed"
+                if prompt.endswith("changed"):
+                    command = "echo changed > refused.txt"
+                self.wfile.write(delta(content="Running the check.\n"))
+                self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": command}}}]))
+            else:
+                self.wfile.write(delta(content="Finished " + prompt))
+            send({"model": MODEL, "done": True, "done_reason": "stop", "message": {"role": "assistant"},
+                  "prompt_eval_count": 100, "eval_count": 30})
+        else:
+            send({})
+
+    do_GET = do_HEAD = do_POST
+
+
+def run(server, root, binary, screens):
+    server.tags_requests = 0
+    home, project = root / "home", root / "project"
+    home.mkdir()
+    project.mkdir()
+    host = f"http://127.0.0.1:{server.server_port}"
+    env = {"PATH": "/usr/bin:/bin", "SHELL": "/bin/sh", "LANG": "en_US.UTF-8", "HOME": str(home),
+           "TERM": "xterm-256color", "COLORTERM": "truecolor", "OLLAMA_HOST": host, "OLLAMA_API_KEY": "fixture-key",
+           "HTTP_PROXY": host, "HTTPS_PROXY": host, "NO_PROXY": "127.0.0.1"}
+    tmux = [shutil.which("tmux"), "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
+
+    def tm(*args, check=True):
+        return subprocess.run(tmux + list(args), cwd=project, env=env, text=True,
+                              stdout=subprocess.PIPE, check=check).stdout
+
+    def send(text):
+        tm("send-keys", "-l", text)
+        tm("send-keys", "Enter")
+
+    def screen(name, *expected, editor=True):
+        start = time.monotonic()
+        while True:
+            capture = tm("capture-pane", "-ep")
+            plain = re.sub(r"\x1b\[[0-9;:]*m", "", capture)
+            if name in ("01-picker", "01-filter", "01-reopen"):
+                assert "Working…" not in plain and "(no matches)" not in plain, plain
+            elapsed = time.monotonic() - start
+            if all(part in plain for part in expected) or elapsed > 5:
+                break
+            time.sleep(.025)
+        (screens / (name + ".ansi")).write_text(capture)
+        for part in expected:
+            assert part in plain, f"{name}: missing {part!r}\n{plain}"
+        if editor:
+            assert plain.count("╭─") == plain.count("╰─") == 1, plain
+            assert "│" not in plain.split("╭─")[0], f"{name}: stale input border\n{plain}"
+        assert "Cloud receives" not in plain and "Cloud review sends" not in plain and "1024K" not in plain
+        print(f"PASS {name} ({elapsed:.3f}s)", flush=True)
+
+    try:
+        tm("new-session", "-d", "-x", "100", "-y", "20", "-c", str(project),
+           shlex.join([str(binary), "run", "writer"]))
+        screen("01-start", "Message Ollama", "1M", "shift+tab permissions")
+        assert tags_requested.wait(2), "picker inventory was not prefetched"
+        send("/model")
+        screen("01-picker", "Select a model", "Type to filter", editor=False)
+        tm("send-keys", "-l", "edit")
+        screen("01-filter", "Select a model", "edit", editor=False)
+        release_tags.set()
+        screen("01-ready", "editor:local", "esc cancel", editor=False)
+        tm("send-keys", "Escape")
+        screen("01-dismissed", "Message Ollama", "shift+tab permissions")
+        tm("send-keys", "C-r")
+        screen("01-reopen", "editor:local", "reader:cloud", "writer:cloud", editor=False)
+        tm("send-keys", "Escape")
+        screen("01-closed", "Message Ollama", "shift+tab permissions")
+        assert server.tags_requests == 1, "reopening the picker refetched the inventory"
+        tm("send-keys", "-l", PROMPT)
+        screen("01-typed", "results are ready.")
+        before = tm("capture-pane", "-p", "-S", "-").split("╭─")[0]
+        for mode in ("full", "ask", "auto"):
+            tm("send-keys", "BTab")
+            screen("01-" + mode, "·  " + mode, "results are ready.", "shift+tab permissions")
+        tm("send-keys", *(["BTab"] * 10))
+        screen("01-burst-full", "·  full", "results are ready.")
+        tm("send-keys", "BTab", "BTab")
+        screen("01-burst-auto", "·  auto", "results are ready.")
+        after = tm("capture-pane", "-p", "-S", "-").split("╭─")[0]
+        assert before == after, f"Shift+Tab changed the transcript:\n{after}"
+        tm("send-keys", "Enter")
+        screen("02-thinking", "Thinking", "esc stop")
+        tm("send-keys", "BTab")
+        screen("02-live-full", "·  full", "Thinking", "esc stop")
+        tm("send-keys", "BTab")
+        screen("02-live-ask", "·  ask", "Thinking", "esc stop")
+        tm("send-keys", "BTab")
+        screen("02-live-auto", "·  auto", "Thinking", "esc stop")
+        start_burst.set()
+        screen("03-burst", "package main", "Ready for review", "esc stop")
+        tm("send-keys", "PageUp")
+        screen("03-paged", "Change 215", "esc stop")
+        tm("send-keys", "PageDown")
+        tm("send-keys", "C-Home")
+        screen("03-top", "Change 000", "esc stop")
+        tm("send-keys", "C-End")
+        screen("03-tail", "Ready for review", "esc stop")
+        send("my next prompt")
+        screen("04-draft", "│ my next prompt", "Ready for review", "esc stop")
+        tm("resize-window", "-x", "42", "-y", "10")
+        screen("05-narrow", "│ my next prompt", "Ready for review", "1M", "esc stop", "╭" + "─"*39 + "╮")
+        tm("resize-window", "-x", "100", "-y", "20")
+        screen("06-wide", "Change 239", "│ my next prompt", "╭" + "─"*97 + "╮")
+        finish.set()
+        screen("07-complete", "All checks passed.", "│ my next prompt", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert re.findall(r"Change \d{3}[^\n]+", history) == ROWS, "lost, reordered or duplicated rows in scrollback"
+        assert history.count("Ready for review") == 1, history[-1200:]
+        tm("send-keys", "Enter")
+        screen("08-instant", "Finished my next prompt", "Message Ollama", "shift+tab permissions")
+        send("Wait here")
+        screen("09-wait", "Waiting for more data", "esc stop")
+        tm("send-keys", "-l", "keep me")
+        tm("send-keys", "Escape")
+        screen("10-stopped", "Interrupted", "│ keep me", "shift+tab permissions")
+        stop.set()
+        tm("send-keys", "C-u")
+        send("/reviewer ask")
+        screen("11-ask", "·  ask", "shift+tab permissions")
+        send("Run the check")
+        screen("12-approval", "Allow this action?", "$ echo checking", "› 1. Approve once", "2. Always allow this command", "3. Deny")
+        tm("send-keys", "Enter")
+        screen("13-tool", "Running…", "checking\n", "esc stop")
+        (project / "ready").touch()
+        screen("14-result", "Finished Run the check", "passed", "shift+tab permissions")
+        send("Count")
+        screen("15-immediate", "Counted 399", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert re.findall(r"Counted (\d+)", history) == [f"{n:03d}" for n in range(400)]
+        assert history.count("Waiting for more data") == 1
+        assert history.count("Running the check.") == 1
+        send("Still there?")
+        screen("16-recovered", "Finished Still there?", "shift+tab permissions")
+        send("Run the check again")
+        screen("17-repeat", "› 1. Approve once")
+        tm("send-keys", "Down")
+        screen("18-remember", "› 2. Always allow this command")
+        tm("send-keys", "Enter")
+        screen("19-granted", "Finished Run the check again", "shift+tab permissions")
+        send("Run the check remembered")
+        screen("20-scope", "Finished Run the check remembered", "shift+tab permissions")
+        send("Run the check changed")
+        screen("21-changed", "echo changed > refused.txt", "› 1. Approve once")
+        tm("send-keys", "Up")
+        screen("22-deny", "› 3. Deny")
+        tm("send-keys", "Enter")
+        screen("23-denied", "Finished Run the check changed", "denied", "shift+tab permissions")
+        assert not (project / "refused.txt").exists()
+        tm("send-keys", "C-o")
+        screen("24-expanded", "refused.txt", "esc close")
+        tm("send-keys", "C-o")
+        screen("25-collapsed", "shift+tab permissions")
+        send("/prompt")
+        screen("26-request", "Request preview", "messages", "tools", editor=False)
+        tm("send-keys", "Escape")
+        # The terminal briefly restores the old main screen before redrawing.
+        screen("27-back", "Message Ollama", "shift+tab permissions")
+        send("/think")
+        screen("28-thinking", "Thinking mode", "auto", editor=False)
+        tm("send-keys", "Escape")
+        screen("29-back", "Message Ollama", "shift+tab permissions")
+        (project / "example.go").touch()
+        tm("send-keys", "-l", "Read @ex")
+        screen("30-files", "@example.go", "│ Read @ex")
+        tm("send-keys", "Tab")
+        screen("31-completed", "│ Read @example.go")
+        tm("send-keys", "Escape")
+        screen("31-keep", "press esc again to clear input", "│ Read @example.go")
+        tm("send-keys", "Escape")
+        screen("31-clear", "Message Ollama", "shift+tab permissions")
+        tm("send-keys", "C-d")
+        screen("31-quit", "press ctrl+d again to quit")
+        send("/clear")
+        screen("32-reset", "Message Ollama", "shift+tab permissions")
+        send("Run the check")
+        screen("33-reset", "› 1. Approve once")
+        tm("send-keys", "Escape")
+        screen("34-cancel", "Tool execution skipped because the run was canceled.", "Interrupted", "shift+tab permissions")
+        send("Run the check from selector")
+        screen("35-start", "› 1. Approve once", "·  ask")
+        tm("send-keys", "BTab")
+        screen("36-auto", "› 1. Approve once", "·  auto")
+        tm("send-keys", "BTab")
+        screen("37-full", "Finished Run the check from selector", "·  full", "shift+tab permissions")
+        tm("send-keys", "BTab")
+        screen("38-ask", "·  ask", "shift+tab permissions")
+        send("Run the check after full")
+        screen("39-again", "› 1. Approve once", "·  ask")
+        tm("send-keys", "3")
+        screen("40-declined", "Finished Run the check after full", "denied", "shift+tab permissions")
+        # A single prompt in a TTY uses the same chooser on stderr.
+        tm("new-window", "-c", str(project), shlex.join(
+            [str(binary), "run", "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
+        screen("41-single", "› 1. Approve once", "3. Deny", editor=False)
+        tm("send-keys", "1")
+        screen("42-single-result", "Finished Run the check once", editor=False)
+        assert server.tags_requests == 1, "single-prompt run fetched the picker inventory"
+        # An explicit cloud name already fetched the installed list at startup.
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL]))
+        screen("43-cloud", "Message Ollama", "shift+tab permissions")
+        tm("send-keys", "C-r")
+        screen("44-cloud-picker", "reader:cloud", "editor:local", editor=False)
+        assert server.tags_requests == 2, "cloud launch fetched the same model list twice"
+    finally:
+        (project / "ready").touch()
+        for event in (start_burst, finish, stop, release_tags):
+            event.set()
+        tm("kill-server", check=False)
+
+
+if __name__ == "__main__":
+    binary, screens = [Path(arg).resolve() for arg in sys.argv[1:]]
+    screens.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run(server, Path(root), binary, screens)
+        finally:
+            server.shutdown()

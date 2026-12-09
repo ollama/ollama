@@ -270,14 +270,15 @@ func TestInkling2ChatMapsDeveloperInstructions(t *testing.T) {
 	want := slices.Clone(request)
 	want[0].Role = "system"
 	want[2].Role = "system"
-	if got := chatMessagesForRequest(m, request); !reflect.DeepEqual(got, want) {
+	req := &api.ChatRequest{Messages: request}
+	if got := chatMessagesForRequest(m, req); !reflect.DeepEqual(got, want) {
 		t.Fatalf("messages = %+v, want %+v", got, want)
 	}
 	if request[0].Role != "developer" || request[2].Role != "developer" {
 		t.Fatal("request messages were modified")
 	}
 	m.Config.Renderer = "flint"
-	if got := chatMessagesForRequest(m, request); len(got) != 4 || got[1].Role != "developer" || got[3].Role != "developer" {
+	if got := chatMessagesForRequest(m, req); len(got) != 4 || got[1].Role != "developer" || got[3].Role != "developer" {
 		t.Fatalf("explicit developer roles were changed for another renderer: %+v", got)
 	}
 }
@@ -296,8 +297,13 @@ func TestChatMessagesForRequestIsolation(t *testing.T) {
 		{Role: "assistant", Content: "<think>Alice reasoning</think>Alice reply"},
 		{Role: "user", Content: "Alice private message"},
 	}
-	alice := chatMessagesForRequest(m, aliceRequest)
-	bob := chatMessagesForRequest(m, []api.Message{{Role: "user", Content: "Bob private message"}})
+	alice := chatMessagesForRequest(m, &api.ChatRequest{Messages: aliceRequest})
+	bobRequest := &api.ChatRequest{Messages: []api.Message{{Role: "user", Content: "Bob private message"}}}
+	bob := chatMessagesForRequest(m, bobRequest)
+	bobRequest.IgnoreModelMessages = true
+	if cleared := chatMessagesForRequest(m, bobRequest); len(cleared) != 2 || cleared[0].Content != m.System || cleared[1].Content != "Bob private message" {
+		t.Fatalf("cleared conversation = %#v", cleared)
+	}
 
 	if len(alice) != 4 || len(bob) != 3 {
 		t.Fatalf("message counts: Alice = %d, Bob = %d; want 4 and 3", len(alice), len(bob))
@@ -331,7 +337,7 @@ func TestChatMessagesForRequestIsolation(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 100 {
-				msgs := chatMessagesForRequest(m, []api.Message{{Role: "user", Content: pair[0] + " private message"}})
+				msgs := chatMessagesForRequest(m, &api.ChatRequest{Messages: []api.Message{{Role: "user", Content: pair[0] + " private message"}}})
 				for _, msg := range msgs {
 					if strings.Contains(msg.Content, pair[1]) {
 						t.Errorf("%s received a %s message: %#v", pair[0], pair[1], msgs)

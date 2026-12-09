@@ -3197,7 +3197,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			req.Options = map[string]any{}
 		}
 
-		req.Messages = chatMessagesForRequest(m, req.Messages)
+		req.Messages = chatMessagesForRequest(m, &req)
 
 		for k, v := range m.Options {
 			if _, ok := req.Options[k]; !ok {
@@ -3321,7 +3321,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
-	msgs := chatMessagesForRequest(m, req.Messages)
+	msgs := chatMessagesForRequest(m, &req)
 
 	parserName := parserNameForModel(m)
 	if shouldUseHarmony(m) {
@@ -3724,13 +3724,17 @@ func scheduleError(name string, err error) (int, string) {
 	}
 }
 
-func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Message {
-	if len(requestMessages) == 0 {
+func chatMessagesForRequest(m *Model, req *api.ChatRequest) []api.Message {
+	if len(req.Messages) == 0 {
 		return nil
 	}
 
 	// Loaded runners retain m, so request messages must not share its backing slice.
-	msgs := append(slices.Clone(m.Messages), requestMessages...)
+	var prefix []api.Message
+	if !req.IgnoreModelMessages {
+		prefix = m.Messages
+	}
+	msgs := append(slices.Clone(prefix), req.Messages...)
 	if m.Config.Renderer == "inkling2" {
 		// Inkling2's serving protocol maps developer instructions to system messages.
 		for i := range msgs {
@@ -3739,7 +3743,7 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 			}
 		}
 	}
-	if msgs[len(m.Messages)].Role != "system" && m.System != "" {
+	if msgs[len(prefix)].Role != "system" && m.System != "" {
 		msgs = append([]api.Message{{Role: "system", Content: m.System}}, msgs...)
 	}
 	return filterThinkTags(msgs, m)

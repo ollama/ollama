@@ -146,6 +146,9 @@ type ChatRequest struct {
 	// Messages is the messages of the chat - can be used to keep a chat memory.
 	Messages []Message `json:"messages"`
 
+	// IgnoreModelMessages omits the model's saved conversation for this request.
+	IgnoreModelMessages bool `json:"ignore_model_messages,omitempty"`
+
 	// Stream enables streaming of returned responses; true by default.
 	Stream *bool `json:"stream,omitempty"`
 

@@ -1,0 +1,238 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/agent/tools"
+	"github.com/ollama/ollama/api"
+	chatui "github.com/ollama/ollama/cmd/tui/chat"
+	"github.com/ollama/ollama/types/model"
+)
+
+func TestTaskApprovalsLastOnlyForCurrentChat(t *testing.T) {
+	session := taskSession{dir: t.TempDir(), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	const scope = "bash\x00/project\x00go test"
+	first, _ := session.core()
+	first.ApprovalState.GrantScopes([]string{scope})
+	second, _ := session.core()
+	if !second.ApprovalState.Allows(scope) || second.ApprovalState.Allows(scope+" ./...") {
+		t.Fatal("expected only the exact command to be remembered between turns")
+	}
+	session.setMode("full")
+	session.core()
+	session.setMode("ask")
+	ask, _ := session.core()
+	if ask.ApprovalState.AllGranted() {
+		t.Fatal("full access survived changing to ask")
+	}
+	if _, err := session.execute(t.Context(), chatui.Input{Text: "/clear"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	cleared, _ := session.core()
+	if cleared.ApprovalState.Allows(scope) {
+		t.Fatal("clear kept the command grant")
+	}
+}
+
+func TestTaskWebRequiresDaemonSignIn(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OLLAMA_NO_CLOUD", "false")
+	t.Setenv("OLLAMA_API_KEY", "fixture-key")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			json.NewEncoder(w).Encode(api.StatusResponse{})
+		case "/api/me":
+			http.Error(w, "signed out", http.StatusUnauthorized)
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	s := taskSession{client: api.NewClient(base, server.Client()), info: &api.ShowResponse{}, web: true}
+	_, err := s.execute(t.Context(), chatui.Input{Text: "/web on"}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "ollama signin") || s.web {
+		t.Fatalf("/web on while signed out: web = %v, error = %v", s.web, err)
+	}
+}
+
+func TestTaskModelSwitchSaveAndClear(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("OLLAMA_SKILLS", filepath.Join(dir, "skills"))
+	info := api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}, Messages: []api.Message{{Role: "user", Content: "original"}}}
+	prompts := make(chan api.ChatRequest, 5)
+	saves := make(chan api.CreateRequest, 5)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ps":
+			json.NewEncoder(w).Encode(api.ProcessResponse{})
+		case "/api/show":
+			json.NewEncoder(w).Encode(info)
+		case "/api/chat":
+			var req api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			prompts <- req
+			json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "ok"}})
+		case "/api/create":
+			var req api.CreateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			saves <- req
+			json.NewEncoder(w).Encode(api.ProgressResponse{Status: "success"})
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	session := taskSession{client: api.NewClient(base, server.Client()), dir: dir, cloudEnabled: true}
+	ctx := context.Background()
+	session.setMode("auto")
+	session.selectModel(ctx, "local-chat", &info, true)
+	execute := func(text string) chatui.Reply {
+		t.Helper()
+		reply, err := session.execute(ctx, chatui.Input{Text: text}, agent.EventSinkFunc(nil), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	execute("hello")
+	req := <-prompts
+	if !req.IgnoreModelMessages || len(req.Messages) != 3 || req.Messages[1].Content != "original" {
+		t.Fatal("stored messages did not appear exactly once")
+	}
+	switched := execute("/cloud writer")
+	state := switched.State
+	if !strings.Contains(switched.Text, "conversation") || state.Reviewer != agent.DefaultCloudReviewer {
+		t.Fatalf("cloud switch = %+v", switched)
+	}
+	if text := execute("/show privacy").Text; !strings.Contains(text, "conversation") || !strings.Contains(text, "proposed actions") || strings.Contains(text, "URLs") {
+		t.Fatalf("cloud disclosure = %q", text)
+	}
+	execute("continue")
+	req = <-prompts
+	if len(req.Messages) != 5 || req.Messages[1].Content != "original" || req.Messages[2].Content != "hello" {
+		t.Fatal("lost prior turns on cloud switch")
+	}
+	if strings.Contains(req.Messages[0].Content, dir) {
+		t.Fatal("cloud system prompt includes the absolute working directory")
+	}
+	state = execute("/reviewer model independent:local").State
+	if state.Reviewer != "independent:local" {
+		t.Errorf("override %s", state.Reviewer)
+	}
+	execute("/local writer")
+	if text := execute("/show privacy").Text; strings.Contains(text, "proposed actions") || strings.Contains(text, "conversation") {
+		t.Fatalf("stale cloud disclosure = %q", text)
+	}
+	if session.reviewer() != "independent:local" {
+		t.Error("reviewer did not survive switch")
+	}
+	execute("/reviewer default")
+	if session.reviewer() != "" {
+		t.Error("stale reviewer after reset")
+	}
+	execute("/save saved")
+	if saved := <-saves; len(saved.Messages) != 5 || saved.Messages[0].Content != "original" {
+		t.Fatalf("save includes prompt or missing messages: %+v", saved.Messages)
+	}
+	execute("/clear")
+	if _, err := session.execute(ctx, chatui.Input{Text: "/save blank"}, nil, nil); err == nil || err.Error() != "no conversation to save" {
+		t.Fatalf("/save after /clear: %v", err)
+	}
+	if len(saves) != 0 {
+		t.Fatal("/save on an empty conversation issued a create request")
+	}
+	execute("fresh start")
+	req = <-prompts
+	if !req.IgnoreModelMessages || len(req.Messages) != 2 || req.Messages[1].Content != "fresh start" {
+		t.Fatalf("first request after /clear includes unexpected history: %+v", req.Messages)
+	}
+	execute("/save fresh")
+	if saved := <-saves; len(saved.Messages) != 2 || saved.Messages[0].Content != "fresh start" || saved.Messages[1].Content != "ok" {
+		t.Fatalf("saved conversation after /clear: %+v", saved.Messages)
+	}
+	execute("/load saved")
+	if len(session.messages) != 1 || session.messages[0].Content != "original" {
+		t.Fatal("load did not reset messages")
+	}
+	execute("/set parameter temperature 0.3")
+	execute("/set format json")
+	execute("json please")
+	req = <-prompts
+	if len(req.Tools) != 0 || string(req.Format) != "\"json\"" || req.Options["temperature"] != 0.3 {
+		t.Fatalf("invalid JSON-mode request: %+v", req)
+	}
+}
+
+func TestTaskToolsAndWorkspacePromptAreOptIn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("project instruction"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	session := taskSession{dir: dir, window: 8192, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	for _, mode := range []string{"off", "ask", "auto", "full"} {
+		session.setMode(mode)
+		core, opts := session.core()
+		if mode == "off" {
+			if len(core.Tools.Names()) > 0 || strings.Contains(opts.SystemPrompt, "project instruction") {
+				t.Fatal("one-shot request picked up project context")
+			}
+			continue
+		}
+		shell := (&tools.Bash{}).Name()
+		names := []string{shell, "edit", "read", "write"}
+		slices.Sort(names)
+		if !slices.Equal(core.Tools.Names(), names) || !strings.Contains(opts.SystemPrompt, "project instruction") {
+			t.Errorf("%s: tools %v prompt %q", mode, core.Tools.Names(), opts.SystemPrompt)
+		}
+	}
+}
+
+func TestTaskImportAndInvokeSkill(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("OLLAMA_SKILLS", filepath.Join(home, "destination"))
+	dir := filepath.Join(home, ".codex", "skills", "release-notes")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: release-notes\ndescription: Write release notes.\n---\nKeep it short."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	session := taskSession{dir: t.TempDir(), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	reply, err := session.execute(t.Context(), chatui.Input{Text: "/skills import codex"}, nil, nil)
+	if err != nil || !slices.Contains(reply.State.Commands, "/release-notes") {
+		t.Fatalf("%q: %v", reply.Text, err)
+	}
+	for _, tc := range []struct{ in, skill, prompt string }{
+		{"/release-notes write this", "release-notes", "write this"},
+		{"write /release-notes now", "release-notes", "write now"},
+		{"read docs/release-notes using /release-notes please", "release-notes", "read docs/release-notes using please"},
+		{"read docs/release-notes", "", "read docs/release-notes"},
+	} {
+		got, prompt := session.skillInvocation(tc.in)
+		if got != tc.skill || prompt != tc.prompt {
+			t.Errorf("%q got %q, %q", tc.in, got, prompt)
+		}
+	}
+}

@@ -53,6 +53,9 @@ func TestRunThinkingNamesReachServer(t *testing.T) {
 			for _, name := range []string{"format", "think", "keepalive"} {
 				cmd.Flags().String(name, "", "")
 			}
+			if err := cmd.Flags().Set("keepalive", "5m"); err != nil {
+				t.Fatal(err)
+			}
 			for _, name := range []string{"verbose", "insecure", "nowordwrap", "hidethinking"} {
 				cmd.Flags().Bool(name, false, "")
 			}
@@ -812,6 +815,9 @@ func TestRunPipedOutputIsPlain(t *testing.T) {
 	for _, f := range []string{"keepalive", "format", "think", "voice"} {
 		cmd.Flags().String(f, "", "")
 	}
+	if err := cmd.Flags().Set("keepalive", "5m"); err != nil {
+		t.Fatal(err)
+	}
 	for _, f := range []string{"verbose", "insecure", "nowordwrap", "hidethinking"} {
 		cmd.Flags().Bool(f, false, "")
 	}
@@ -869,6 +875,9 @@ func TestRunChatSpeechModelVoice(t *testing.T) {
 			cmd.SetContext(t.Context())
 			for _, f := range []string{"keepalive", "format", "think", "voice"} {
 				cmd.Flags().String(f, "", "")
+			}
+			if err := cmd.Flags().Set("keepalive", "5m"); err != nil {
+				t.Fatal(err)
 			}
 			for _, f := range []string{"verbose", "insecure", "nowordwrap", "hidethinking"} {
 				cmd.Flags().Bool(f, false, "")
@@ -1414,7 +1423,7 @@ func TestRunHandler_CloudAuthErrorOnGenerate_PrintsSigninMessage(t *testing.T) {
 
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	cmd.Flags().String("keepalive", "", "")
+	cmd.Flags().String("keepalive", "5m", "")
 	cmd.Flags().Bool("truncate", false, "")
 	cmd.Flags().Int("dimensions", 0, "")
 	cmd.Flags().Bool("verbose", false, "")
@@ -1492,7 +1501,7 @@ func TestRunHandler_ExplicitCloudStubMissing_PullsNormalizedNameTEMP(t *testing.
 
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	cmd.Flags().String("keepalive", "", "")
+	cmd.Flags().String("keepalive", "5m", "")
 	cmd.Flags().Bool("truncate", false, "")
 	cmd.Flags().Int("dimensions", 0, "")
 	cmd.Flags().Bool("verbose", false, "")
@@ -1563,7 +1572,7 @@ func TestRunHandler_ExplicitCloudStubPresent_SkipsPullTEMP(t *testing.T) {
 
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	cmd.Flags().String("keepalive", "", "")
+	cmd.Flags().String("keepalive", "5m", "")
 	cmd.Flags().Bool("truncate", false, "")
 	cmd.Flags().Int("dimensions", 0, "")
 	cmd.Flags().Bool("verbose", false, "")
@@ -1630,7 +1639,7 @@ func TestRunHandler_ExplicitCloudStubPullFailure_IsBestEffortTEMP(t *testing.T) 
 
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	cmd.Flags().String("keepalive", "", "")
+	cmd.Flags().String("keepalive", "5m", "")
 	cmd.Flags().Bool("truncate", false, "")
 	cmd.Flags().Int("dimensions", 0, "")
 	cmd.Flags().Bool("verbose", false, "")

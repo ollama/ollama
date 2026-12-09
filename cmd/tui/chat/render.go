@@ -1,0 +1,130 @@
+package chat
+
+import (
+	"fmt"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+)
+
+type layout struct {
+	width, height int
+}
+
+// Reserve the last column to avoid terminal auto-wrap at the right edge.
+func newLayout(width, height int) layout {
+	return layout{width: max(12, width-1), height: max(5, height)}
+}
+
+func (l layout) printBlock(text string) tea.Cmd {
+	return tea.Println(ansi.Hardwrap(text, l.width, true))
+}
+
+func (m *chatModel) View() string {
+	l := m.layout
+	if m.overlay.fullscreen() {
+		return m.overlay.view(l)
+	}
+	approving := m.overlay.approval != nil
+	running := m.turn != nil
+	box := m.composer.box(l, approving)
+	available := l.height - len(box) - 1
+	var lines []string
+	notice := m.notice
+	switch {
+	case approving:
+		if available < 5 {
+			return strings.Join(m.overlay.approval.lines(l.width, l.height), "\n")
+		}
+		lines = m.overlay.approval.lines(l.width, available)
+		notice = ""
+	case m.transcript.history != nil:
+		lines = m.transcript.visibleLines(l.width, available)
+		notice = ""
+	case running:
+		lines = m.transcript.visibleLines(l.width, available)
+		if notice == "" {
+			notice = m.transcript.live.status
+		}
+		if notice == "" && len(lines) > 0 && len(lines) < available {
+			lines = append(lines, "")
+		}
+	default:
+		lines = m.composer.completionLines(m.state, l)
+	}
+	if notice != "" {
+		lines = append(lines, chatMetaStyle.Render(ansi.Truncate(clean(notice), l.width, "…")))
+	}
+	lines = lines[max(0, len(lines)-available):]
+	lines = append(lines, box...)
+	lines = append(lines, l.footer(m.state, &m.transcript, running, approving))
+	return strings.Join(lines, "\n")
+}
+
+func contextLabel(tokens int) string {
+	switch {
+	case tokens >= 1<<20:
+		return fmt.Sprintf("%.3gM", float64(tokens)/(1<<20))
+	case tokens >= 1024:
+		return fmt.Sprintf("%dK", tokens/1024)
+	default:
+		return fmt.Sprint(tokens)
+	}
+}
+
+func (l layout) footer(s State, t *transcript, running, approving bool) string {
+	width := l.width
+	footer := clean(s.Model)
+	mode := ""
+	if s.Permissions != nil {
+		mode = s.Permissions.Mode().String()
+		if mode == "auto" && s.Reviewer == "" {
+			mode = "ask"
+		}
+		footer += "  ·  " + mode
+	}
+	context := ""
+	if s.Context > 0 {
+		context = fmt.Sprintf("  ·  %d%% of %s", 100*t.tokens/s.Context, contextLabel(s.Context))
+	}
+	hint := "shift+tab permissions"
+	if mode == "" {
+		hint = "/ for commands"
+	}
+	if running {
+		hint = "esc stop"
+		if t.live.overflow && lipgloss.Width(footer+context)+32 < width {
+			hint = "pgup/pgdn scroll   esc stop"
+		}
+	}
+	if approving {
+		hint = ""
+	}
+	if mode == "auto" && s.Reviewer != "" {
+		reviewer := " (" + clean(s.Reviewer) + ")"
+		if lipgloss.Width(footer+reviewer+context) <= width {
+			footer += reviewer
+		}
+	}
+	footer += context
+	if t.history != nil {
+		hint = "pgup/pgdn scroll   ctrl+o toggle   esc close"
+	}
+	if metrics := t.turnMetricsStatus(); metrics != "" && lipgloss.Width(footer+metrics+hint)+7 < width {
+		footer += "  ·  " + metrics
+	}
+	if running && lipgloss.Width(footer)+len(hint)+3 > width {
+		hint = "esc stop"
+		footer = strings.ReplaceAll(footer, "  ·  ", " · ")
+	}
+	if space := width - lipgloss.Width(footer) - len(hint); hint != "" && space >= 2 {
+		footer += strings.Repeat(" ", space) + hint
+	}
+	footerStyle := chatFooterStyle
+	if mode == "full" {
+		footerStyle = chatFullAccessStyle
+	}
+	return footerStyle.Render(ansi.Truncate(clean(footer), width, "…"))
+}

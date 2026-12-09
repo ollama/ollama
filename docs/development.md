@@ -175,6 +175,15 @@ To run tests, use `go test`:
 go test ./...
 ```
 
+To check interactive streaming, build the CLI and run the terminal suite with Python 3 and tmux.
+It uses a temporary home directory and a loopback model server. Each checkpoint saves a terminal
+capture with ANSI colors in the output directory.
+
+```shell
+go build -o ./ollama .
+cmd/tui/chat/testdata/streaming ./ollama /tmp/ollama-chat-screens
+```
+
 ## Library detection
 
 Ollama looks for native helper binaries and acceleration libraries in installed and local development layouts:

@@ -1,0 +1,610 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/api"
+)
+
+func TestValidateAutoReviewDecision(t *testing.T) {
+	valid := `{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"routine edit"}`
+	if _, err := validateAutoReviewDecision([]byte(valid)); err != nil {
+		t.Fatalf("valid decision rejected: %v", err)
+	}
+
+	invalid := []struct {
+		name string
+		json string
+	}{
+		{"unknown field", `{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"x","extra":1}`},
+		{"trailing data", valid + " {}"},
+		{"bad risk", `{"risk_level":"extreme","user_authorization":"high","outcome":"allow","rationale":"x"}`},
+		{"bad authorization", `{"risk_level":"low","user_authorization":"definite","outcome":"allow","rationale":"x"}`},
+		{"bad outcome", `{"risk_level":"low","user_authorization":"high","outcome":"maybe","rationale":"x"}`},
+		{"empty rationale", `{"risk_level":"low","user_authorization":"high","outcome":"deny","rationale":"  "}`},
+		{"not json", "looks safe to me"},
+	}
+	for _, tt := range invalid {
+		if _, err := validateAutoReviewDecision([]byte(tt.json)); err == nil {
+			t.Errorf("%s: expected error, got none", tt.name)
+		}
+	}
+}
+
+func TestAutoReviewDecisionApproval(t *testing.T) {
+	allow := autoReviewDecision{RiskLevel: "low", Outcome: "allow", Rationale: "routine"}
+	if !allow.approval().Allow {
+		t.Fatal("low-risk allow should allow")
+	}
+
+	critical := autoReviewDecision{RiskLevel: "critical", Outcome: "allow", Rationale: "wipes the repo"}
+	if critical.approval().Allow {
+		t.Fatal("critical risk must never auto-run")
+	}
+
+	deny := autoReviewDecision{RiskLevel: "high", Outcome: "deny", Rationale: "exfiltrates secrets"}.approval()
+	if deny.Allow {
+		t.Fatal("deny outcome should deny")
+	}
+	if !strings.Contains(deny.Reason, "exfiltrates secrets") {
+		t.Fatalf("deny reason should carry the rationale, got %q", deny.Reason)
+	}
+}
+
+func decisionResponse(outcome, risk, rationale string) api.ChatResponse {
+	args := api.NewToolCallFunctionArguments()
+	args.Set("risk_level", risk)
+	args.Set("user_authorization", "high")
+	args.Set("outcome", outcome)
+	args.Set("rationale", rationale)
+	return api.ChatResponse{
+		Done: true,
+		Message: api.Message{
+			Role:      "assistant",
+			ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: autoReviewDecisionToolName, Arguments: args}}},
+		},
+	}
+}
+
+func TestCloudReviewOmitsWorkingDirectoryButPreservesAction(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{{decisionResponse("allow", "low", "project test")}}}
+	reviewer := AutoReviewer{Client: client, Model: DefaultCloudReviewer}
+	req := ApprovalRequest{WorkingDir: "/Users/private/project", Task: "test this project"}
+	req.AddToolCall("1", "bash", "", map[string]any{"command": "go test ./..."})
+	if _, err := reviewer.Review(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	messages := client.requests[0].Messages
+	if strings.Contains(messages[0].Content, req.WorkingDir) || !strings.Contains(messages[1].Content, "go test ./...") {
+		t.Fatalf("unexpected cloud review request: %+v", messages)
+	}
+}
+
+func TestAutoReviewerGradesWithModel(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{decisionResponse("deny", "high", "force push rewrites shared history")},
+	}}
+	reviewer := &AutoReviewer{Client: client, Model: "test-model"}
+	req := ApprovalRequest{
+		WorkingDir: "/repo",
+		Task:       "fix the flaky test",
+		Calls:      []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "git push --force"}}},
+	}
+
+	approval, err := reviewer.Review(context.Background(), req)
+	if err != nil {
+		t.Fatalf("review should not error: %v", err)
+	}
+	if approval.Allow {
+		t.Fatal("force push should be denied")
+	}
+	if !strings.Contains(approval.Reason, "shared history") {
+		t.Fatalf("deny reason should carry the rationale, got %q", approval.Reason)
+	}
+
+	if len(client.requests) != 1 {
+		t.Fatalf("expected 1 model call, got %d", len(client.requests))
+	}
+	got := client.requests[0]
+	if got.Model != "test-model" {
+		t.Fatalf("review model = %q, want test-model", got.Model)
+	}
+	if len(got.Tools) != 1 || got.Tools[0].Function.Name != autoReviewDecisionToolName {
+		t.Fatalf("request should carry only the decision tool, got %+v", got.Tools)
+	}
+	user := got.Messages[len(got.Messages)-1]
+	if user.Role != "user" || !strings.Contains(user.Content, "git push --force") || !strings.Contains(user.Content, "flaky test") {
+		t.Fatalf("user prompt should carry the task and command, got %q", user.Content)
+	}
+	system := got.Messages[0]
+	if system.Role != "system" || !strings.Contains(system.Content, "/repo") {
+		t.Fatalf("system prompt should carry the working directory, got %q", system.Content)
+	}
+	if got.Stream == nil || *got.Stream {
+		t.Fatal("review call should disable streaming")
+	}
+}
+
+func TestAutoReviewerRequestsLowestThinkLevel(t *testing.T) {
+	client := &scriptedCompactionClient{responses: [][]api.ChatResponse{
+		{decisionResponse("allow", "low", "ordinary build")},
+	}}
+	reviewer := &AutoReviewer{Client: client, Model: "think-low-request-model"}
+	req := ApprovalRequest{
+		WorkingDir: "/repo",
+		Calls:      []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "go build ./..."}}},
+	}
+
+	approval, err := reviewer.Review(context.Background(), req)
+	if err != nil {
+		t.Fatalf("review should not error: %v", err)
+	}
+	if !approval.Allow {
+		t.Fatal("build should be allowed")
+	}
+	if len(client.requests) != 1 {
+		t.Fatalf("expected 1 model call, got %d", len(client.requests))
+	}
+	think := client.requests[0].Think
+	if think == nil || think.Value != "low" {
+		t.Fatalf("review request should ask for the lowest think level, got %#v", think)
+	}
+}
+
+func TestAutoReviewerFallsBackAndCachesWhenThinkLowRejected(t *testing.T) {
+	client := &scriptedCompactionClient{
+		responses: [][]api.ChatResponse{
+			nil,
+			{decisionResponse("deny", "high", "force push rewrites shared history")},
+		},
+		errs: []error{
+			api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "\"think-low-reject-model\" does not support thinking"},
+			nil,
+		},
+	}
+	reviewer := &AutoReviewer{Client: client, Model: "think-low-reject-model"}
+	req := ApprovalRequest{
+		WorkingDir: "/repo",
+		Calls:      []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "git push --force"}}},
+	}
+
+	approval, err := reviewer.Review(context.Background(), req)
+	if err != nil {
+		t.Fatalf("review should retry with a default request: %v", err)
+	}
+	if approval.Allow {
+		t.Fatal("force push should be denied")
+	}
+	if len(client.requests) != 2 {
+		t.Fatalf("expected think-low attempt plus retry, got %d calls", len(client.requests))
+	}
+	if client.requests[0].Think == nil || client.requests[0].Think.Value != "low" {
+		t.Fatalf("first request should ask for the lowest think level, got %#v", client.requests[0].Think)
+	}
+	if client.requests[1].Think != nil {
+		t.Fatalf("retry should use the default think behavior, got %#v", client.requests[1].Think)
+	}
+
+	// The rejection is cached in memory: later reviews of the same model
+	// skip the think-low request entirely.
+	cached := &scriptedCompactionClient{responses: [][]api.ChatResponse{
+		{decisionResponse("allow", "low", "ordinary build")},
+	}}
+	reviewer.Client = cached
+	approval, err = reviewer.Review(context.Background(), req)
+	if err != nil {
+		t.Fatalf("cached model should grade without think low: %v", err)
+	}
+	if !approval.Allow {
+		t.Fatal("cached review should allow an ordinary build")
+	}
+	if len(cached.requests) != 1 {
+		t.Fatalf("cached model should make 1 call, got %d", len(cached.requests))
+	}
+	if cached.requests[0].Think != nil {
+		t.Fatal("cached model should not ask for the think level again")
+	}
+}
+
+func TestAutoReviewerDoesNotCacheOtherErrors(t *testing.T) {
+	client := &scriptedCompactionClient{
+		responses: [][]api.ChatResponse{
+			nil,
+			{decisionResponse("allow", "low", "ordinary build")},
+		},
+		errs: []error{
+			errors.New("connection refused"),
+			nil,
+		},
+	}
+	reviewer := &AutoReviewer{Client: client, Model: "think-other-error-model"}
+	req := ApprovalRequest{
+		WorkingDir: "/repo",
+		Calls:      []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "go build ./..."}}},
+	}
+
+	if _, err := reviewer.Review(context.Background(), req); err == nil {
+		t.Fatal("non-think errors should propagate")
+	}
+	if len(client.requests) != 1 {
+		t.Fatalf("non-think errors should not retry, got %d calls", len(client.requests))
+	}
+
+	// Only think rejections are cached, so the next review still asks for
+	// the lowest think level.
+	approval, err := reviewer.Review(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second review should grade: %v", err)
+	}
+	if !approval.Allow {
+		t.Fatal("second review should allow")
+	}
+	if len(client.requests) != 2 {
+		t.Fatalf("second review should make 1 more call, got %d total", len(client.requests))
+	}
+	if client.requests[1].Think == nil || client.requests[1].Think.Value != "low" {
+		t.Fatal("second review should still ask for the lowest think level")
+	}
+}
+
+func TestAutoReviewerAllows(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{decisionResponse("allow", "low", "test run for the requested fix")},
+	}}
+	reviewer := &AutoReviewer{Client: client, Model: "test-model"}
+	req := ApprovalRequest{
+		WorkingDir: "/repo",
+		Calls:      []ApprovalToolCall{{ToolName: "edit", Args: map[string]any{"path": "main.go"}}},
+	}
+	approval, err := reviewer.Review(context.Background(), req)
+	if err != nil {
+		t.Fatalf("review should not error: %v", err)
+	}
+	if !approval.Allow {
+		t.Fatal("allow decision should allow")
+	}
+}
+
+func TestAutoReviewerTextFallback(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{{Done: true, Message: api.Message{
+			Role:    "assistant",
+			Content: `{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"safe"}`,
+		}}},
+		{{Done: true, Message: api.Message{Role: "assistant", Content: `{"outcome":"allow"}`}}},
+		{{Done: true, Message: api.Message{Role: "assistant", Content: "seems fine"}}},
+	}}
+	reviewer := &AutoReviewer{Client: client, Model: "test-model"}
+	req := ApprovalRequest{
+		WorkingDir: "/repo",
+		Calls:      []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "go test ./..."}}},
+	}
+
+	if approval, err := reviewer.Review(context.Background(), req); err != nil || !approval.Allow {
+		t.Fatalf("full text decision should allow, got %+v, %v", approval, err)
+	}
+	if approval, err := reviewer.Review(context.Background(), req); err != nil || !approval.Allow {
+		t.Fatalf("compact text allow should allow, got %+v, %v", approval, err)
+	}
+	if _, err := reviewer.Review(context.Background(), req); err == nil {
+		t.Fatal("prose without a decision must fail closed")
+	}
+}
+
+func TestAutoReviewerFailsClosedOnMalformed(t *testing.T) {
+	malformed := api.NewToolCallFunctionArguments()
+	malformed.Set("outcome", "definitely")
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{{Done: true, Message: api.Message{
+			Role:      "assistant",
+			ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: autoReviewDecisionToolName, Arguments: malformed}}},
+		}}},
+	}}
+	reviewer := &AutoReviewer{Client: client, Model: "test-model"}
+	req := ApprovalRequest{
+		WorkingDir: "/repo",
+		Calls:      []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "rm -rf build"}}},
+	}
+	if _, err := reviewer.Review(context.Background(), req); err == nil {
+		t.Fatal("malformed decision must fail closed")
+	}
+
+	empty := &AutoReviewer{Client: client, Model: "test-model"}
+	if _, err := empty.Review(context.Background(), ApprovalRequest{Calls: []ApprovalToolCall{{ToolName: "bash"}}}); err == nil {
+		t.Fatal("missing response must fail closed")
+	}
+
+	unconfigured := &AutoReviewer{}
+	if _, err := unconfigured.Review(context.Background(), req); err == nil {
+		t.Fatal("unconfigured reviewer must fail closed")
+	}
+}
+
+type recordingPrompter struct {
+	called   *bool
+	approval Approval
+	request  *ApprovalRequest
+}
+
+func (p recordingPrompter) PromptApproval(_ context.Context, req ApprovalRequest) (Approval, error) {
+	*p.called = true
+	if p.request != nil {
+		*p.request = req
+	}
+	return p.approval, nil
+}
+
+// cancelingPrompter cancels the run while the human prompt is open.
+type cancelingPrompter struct{ cancel context.CancelFunc }
+
+func (p cancelingPrompter) PromptApproval(ctx context.Context, _ ApprovalRequest) (Approval, error) {
+	p.cancel()
+	return Approval{}, ctx.Err()
+}
+
+func TestAutoReviewPrompterModes(t *testing.T) {
+	bashCall := ApprovalToolCall{ToolName: "bash", Args: map[string]any{"command": "go test ./..."}}
+	req := ApprovalRequest{WorkingDir: "/repo", Calls: []ApprovalToolCall{bashCall}}
+
+	t.Run("review mode delegates", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeReview)
+		called := false
+		next := recordingPrompter{called: &called, approval: Approval{Allow: true}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{}, State: state, Next: next}
+		approval, err := prompter.PromptApproval(context.Background(), req)
+		if err != nil || !approval.Allow || !called {
+			t.Fatalf("review mode should delegate to next, got %+v, %v, called=%v", approval, err, called)
+		}
+	})
+
+	t.Run("auto mode grades", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeAuto)
+		called := false
+		next := recordingPrompter{called: &called, approval: Approval{Allow: true}}
+		client := &fakeClient{responses: [][]api.ChatResponse{
+			{decisionResponse("allow", "low", "requested test run")},
+		}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next}
+		approval, err := prompter.PromptApproval(context.Background(), req)
+		if err != nil || !approval.Allow {
+			t.Fatalf("auto mode should allow on allow decision, got %+v, %v", approval, err)
+		}
+		if called {
+			t.Fatal("auto mode should not fall back to next on a valid decision")
+		}
+	})
+
+	t.Run("grader failure falls back to next", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeAuto)
+		called := false
+		next := recordingPrompter{called: &called, approval: Approval{Allow: false, Reason: "human denied"}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{}, State: state, Next: next}
+		approval, err := prompter.PromptApproval(context.Background(), req)
+		if err != nil || approval.Allow || !called {
+			t.Fatalf("grader failure should delegate to next, got %+v, %v, called=%v", approval, err, called)
+		}
+	})
+
+	t.Run("grader failure denies when headless", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeAuto)
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{}, State: state, DenyOnFailure: true}
+		approval, err := prompter.PromptApproval(context.Background(), req)
+		if err != nil || approval.Allow {
+			t.Fatalf("grader failure with DenyOnFailure should deny, got %+v, %v", approval, err)
+		}
+		if !strings.Contains(approval.Reason, "Auto review failed") {
+			t.Fatalf("deny reason should explain the failure, got %q", approval.Reason)
+		}
+	})
+
+	t.Run("deny escalates to next when enabled", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeAuto)
+		called := false
+		var got ApprovalRequest
+		next := recordingPrompter{called: &called, request: &got, approval: Approval{Allow: true}}
+		client := &fakeClient{responses: [][]api.ChatResponse{
+			{decisionResponse("deny", "high", "force pushing rewrites shared history")},
+		}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next, EscalateDeny: true}
+		approval, err := prompter.PromptApproval(context.Background(), req)
+		if err != nil || !approval.Allow {
+			t.Fatalf("escalated deny should follow the human decision, got %+v, %v", approval, err)
+		}
+		if !called {
+			t.Fatal("escalated deny should consult next")
+		}
+		if got.DeniedReview == nil || got.DeniedReview.Risk != "high" || got.DeniedReview.Outcome != "deny" {
+			t.Fatalf("next should receive the review verdict, got %+v", got.DeniedReview)
+		}
+		if approval.Review == nil || approval.Review.Outcome != "deny" {
+			t.Fatalf("escalated approval should keep the review verdict, got %+v", approval.Review)
+		}
+	})
+
+	t.Run("canceled escalation propagates", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeAuto)
+		ctx, cancel := context.WithCancel(context.Background())
+		next := cancelingPrompter{cancel: cancel}
+		client := &fakeClient{responses: [][]api.ChatResponse{
+			{decisionResponse("deny", "high", "out of scope")},
+		}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next, EscalateDeny: true}
+		if _, err := prompter.PromptApproval(ctx, req); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled human prompt should surface the cancel, got %v", err)
+		}
+	})
+
+	t.Run("critical deny stays final", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeAuto)
+		called := false
+		next := recordingPrompter{called: &called, approval: Approval{Allow: true}}
+		client := &fakeClient{responses: [][]api.ChatResponse{
+			{decisionResponse("deny", "critical", "wipes the repo")},
+		}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next, EscalateDeny: true}
+		approval, err := prompter.PromptApproval(context.Background(), req)
+		if err != nil || approval.Allow {
+			t.Fatalf("critical deny should stay final, got %+v, %v", approval, err)
+		}
+		if called {
+			t.Fatal("critical deny should not escalate")
+		}
+	})
+
+	t.Run("deny stays final without escalation", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeAuto)
+		called := false
+		next := recordingPrompter{called: &called, approval: Approval{Allow: true}}
+		client := &fakeClient{responses: [][]api.ChatResponse{
+			{decisionResponse("deny", "high", "out of scope")},
+		}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next}
+		approval, err := prompter.PromptApproval(context.Background(), req)
+		if err != nil || approval.Allow {
+			t.Fatalf("deny without EscalateDeny should stay final, got %+v, %v", approval, err)
+		}
+		if called {
+			t.Fatal("deny without EscalateDeny should not consult next")
+		}
+	})
+
+	t.Run("deny stays final with no human to ask", func(t *testing.T) {
+		state := &ApprovalState{}
+		state.SetMode(ApprovalModeAuto)
+		client := &fakeClient{responses: [][]api.ChatResponse{
+			{decisionResponse("deny", "high", "out of scope")},
+		}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, EscalateDeny: true}
+		approval, err := prompter.PromptApproval(context.Background(), req)
+		if err != nil || approval.Allow {
+			t.Fatalf("deny without Next should stay final, got %+v, %v", approval, err)
+		}
+	})
+
+}
+
+func TestApprovalStateModes(t *testing.T) {
+	state := &ApprovalState{}
+	if state.Mode() != ApprovalModeReview {
+		t.Fatal("new state should be review mode")
+	}
+
+	state.SetMode(ApprovalModeAuto)
+	if state.Mode() != ApprovalModeAuto || state.AllGranted() {
+		t.Fatal("auto mode should not grant all")
+	}
+
+	state.GrantAll()
+	if state.Mode() != ApprovalModeFull {
+		t.Fatal("granting all should switch to full mode")
+	}
+
+	state.SetMode(ApprovalModeReview)
+	if state.Mode() != ApprovalModeReview || state.AllGranted() {
+		t.Fatal("review mode should clear allow-all")
+	}
+
+	state.SetMode(ApprovalModeAuto)
+	state.Set(false, nil)
+	if state.Mode() != ApprovalModeReview {
+		t.Fatal("Set should reset to review mode")
+	}
+}
+
+func TestAutoReviewerReviewPopulatesDecision(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{decisionResponse("deny", "high", "the command deletes user files")},
+	}}
+	reviewer := &AutoReviewer{Client: client, Model: "grader-model"}
+	req := ApprovalRequest{
+		WorkingDir: "/repo",
+		Calls: []ApprovalToolCall{
+			{ToolName: "bash", Args: map[string]any{"command": "rm -rf build"}},
+			{ToolName: "bash", Args: map[string]any{"command": "rm -rf dist"}},
+		},
+	}
+
+	approval, err := reviewer.Review(context.Background(), req)
+	if err != nil {
+		t.Fatalf("review should not error: %v", err)
+	}
+	if approval.Review == nil {
+		t.Fatal("graded approval should carry the review decision")
+	}
+	want := ReviewDecision{Model: "grader-model", Outcome: "deny", Risk: "high", Rationale: "the command deletes user files", Calls: 2}
+	got := *approval.Review
+	got.Duration = 0
+	if got != want {
+		t.Fatalf("review = %+v, want %+v", got, want)
+	}
+	if approval.Review.Duration <= 0 {
+		t.Fatal("review should record the grading duration")
+	}
+}
+
+func TestSessionEmitsApprovalReviewedEvent(t *testing.T) {
+	toolArgs := api.NewToolCallFunctionArguments()
+	toolArgs.Set("text", "hi")
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
+			ID:       "call-1",
+			Function: api.ToolCallFunction{Name: "needs-approval", Arguments: toolArgs},
+		}}}, Done: true}},
+		{{Message: api.Message{Role: "assistant", Content: "done"}, Done: true}},
+	}}
+	registry := &Registry{}
+	registry.Register(namedApprovalTestTool{name: "needs-approval"})
+	review := &ReviewDecision{Model: "grader", Outcome: "allow", Risk: "low", Rationale: "requested edit", Calls: 1}
+	prompter := &recordingApprovalPrompter{results: []Approval{{Allow: true, Review: review}}}
+	events := &recordingEventSink{}
+	session := &Session{
+		Client:           client,
+		Tools:            registry,
+		ApprovalPrompter: prompter,
+		ApprovalState:    &ApprovalState{},
+		EventSinks:       []EventSink{events},
+		WorkingDir:       t.TempDir(),
+	}
+
+	if _, err := session.Run(context.Background(), RunOptions{
+		Model:       "model",
+		NewMessages: []api.Message{{Role: "user", Content: "run it"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var reviewEvents []Event
+	var firstToolStarted = -1
+	for i, event := range events.events {
+		if event.Type == EventApprovalReviewed {
+			reviewEvents = append(reviewEvents, event)
+		}
+		if event.Type == EventToolStarted && firstToolStarted < 0 {
+			firstToolStarted = i
+		}
+	}
+	if len(reviewEvents) != 1 {
+		t.Fatalf("approval_reviewed events = %d, want 1", len(reviewEvents))
+	}
+	got := reviewEvents[0].Review
+	if got == nil || got.Outcome != "allow" || got.Risk != "low" || got.Rationale != "requested edit" {
+		t.Fatalf("review event payload = %+v", got)
+	}
+	for i, event := range events.events {
+		if event.Type == EventApprovalReviewed && firstToolStarted >= 0 && i > firstToolStarted {
+			t.Fatal("approval_reviewed should be emitted before tool_started")
+		}
+	}
+}
