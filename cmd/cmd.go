@@ -46,6 +46,8 @@ import (
 	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/agent"
+	"github.com/ollama/ollama/internal/agentbundle"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
@@ -821,14 +823,22 @@ func hasListedModelName(models []api.ListModelResponse, name string) bool {
 // name the caller should continue with. verb is the user-facing command
 // ("run" or "pull") used in hint text.
 func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string, insecure bool, verb string) (*api.ShowResponse, string, error) {
+	ref, _ := modelref.ParseRef(name)
+	legacyPrefix := strings.HasPrefix(name, "cloud/") && ref.Source == modelref.ModelSourceUnspecified
 	info, err := client.Show(cmd.Context(), &api.ShowRequest{Model: name, Runner: runner})
 	if err == nil {
+		if legacyPrefix && info.RemoteHost == "" && info.RemoteModel == "" {
+			name += ":local"
+		}
 		return info, name, nil
 	}
 
 	var se api.StatusError
 	if !errors.As(err, &se) || se.StatusCode != http.StatusNotFound || modelref.HasExplicitCloudSource(name) {
 		return nil, name, err
+	}
+	if alias := agent.ModelID(name); legacyPrefix && alias != name {
+		return showOrPullModel(cmd, client, alias, runner, insecure, verb)
 	}
 
 	resolved, err := pullWithCloudSuggestion(cmd.Context(), client, name, runner, insecure, verb)
@@ -841,13 +851,23 @@ func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string
 }
 
 func RunHandler(cmd *cobra.Command, args []string) error {
-	interactive := true
+	if len(args) == 0 {
+		if !isInteractiveTerminal() {
+			return errors.New("ollama run needs a model, like: ollama run gemma4")
+		}
+		name, err := launch.ResolveRunModel(cmd.Context(), launch.RunModelRequest{ForcePicker: true})
+		if errors.Is(err, tui.ErrCancelled) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		args = []string{name}
+	}
 
 	opts := runOptions{
-		Model:       args[0],
-		WordWrap:    os.Getenv("TERM") == "xterm-256color",
-		Options:     map[string]any{},
-		ShowConnect: true,
+		Model:   args[0],
+		Options: map[string]any{},
 	}
 
 	if flag := cmd.Flags().Lookup("runner"); flag != nil {
@@ -901,21 +921,23 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		}
 		opts.KeepAlive = &api.Duration{Duration: d}
 	}
+	var taskFlag string
+	for _, name := range taskFlags {
+		if f := cmd.Flags().Lookup(name); f != nil && f.Changed && (f.Value.Type() != "bool" || f.Value.String() == "true") {
+			taskFlag = name
+			break
+		}
+	}
+	if mode, _ := cmd.Flags().GetString("permission-mode"); !slices.Contains([]string{"", "ask", "auto", "full"}, mode) {
+		return fmt.Errorf("--permission-mode takes ask, auto or full, not %q", mode)
+	}
 
 	prompts := args[1:]
 	stdinPiped := !term.IsTerminal(int(os.Stdin.Fd()))
-	if stdinPiped {
-		opts.ShowConnect = false
-		opts.WordWrap = false
-		interactive = false
-	}
-	if len(prompts) > 0 {
-		interactive = false
-	}
-	// Be quiet if we're redirecting to a pipe or file
-	if !term.IsTerminal(int(os.Stdout.Fd())) {
-		interactive = false
-	}
+	stdoutTTY := term.IsTerminal(int(os.Stdout.Fd()))
+	terminal := !stdinPiped && stdoutTTY
+	interactive := terminal && len(prompts) == 0
+	opts.ShowConnect = !stdinPiped
 
 	nowrap, err := cmd.Flags().GetBool("nowordwrap")
 	if err != nil {
@@ -923,7 +945,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	}
 	// Wrapping rewrites the line with cursor escapes, which only a terminal
 	// can interpret; piped or redirected output stays plain text.
-	opts.WordWrap = !nowrap && term.IsTerminal(int(os.Stdout.Fd()))
+	opts.WordWrap = !nowrap && stdoutTTY
 
 	// Fill out the rest of the options based on information about the
 	// model.
@@ -937,7 +959,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	info, name, err := showOrPullModel(cmd, client, args[0], opts.Runner, insecure, "run")
+	info, name, err := showOrPullModel(cmd, client, opts.Model, opts.Runner, insecure, "run")
 	if err != nil {
 		if handleCloudAuthorizationError(err) {
 			return nil
@@ -957,12 +979,9 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 
 	applyShowResponseToRunOptions(&opts, info)
 
-	// prepend stdin to the prompt if provided; speech models read it as it
-	// arrives instead. Models that also chat speak when --voice is given and
-	// chat otherwise.
-	speech := slices.Contains(info.Capabilities, model.CapabilitySpeech) &&
-		(!slices.Contains(info.Capabilities, model.CapabilityCompletion) || cmd.Flags().Changed("voice"))
-	if stdinPiped && !speech {
+	capability := runCapability(info.Capabilities, cmd.Flags().Changed("voice"))
+	// Speech streams stdin. The other handlers consume a text prompt.
+	if stdinPiped && capability != model.CapabilitySpeech {
 		in, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return err
@@ -976,21 +995,32 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	}
 	opts.Prompt = strings.Join(prompts, " ")
 
-	if slices.Contains(info.Capabilities, model.CapabilityDecision) {
-		return runDecision(cmd, opts, interactive)
-	}
-	if cmd.Flags().Changed("ask") {
+	if cmd.Flags().Changed("ask") && capability != model.CapabilityDecision {
 		return fmt.Errorf("%s is not a decision model, so it can't answer --ask questions", name)
 	}
-	if cmd.Flags().Changed("voice") && !speech {
+	if cmd.Flags().Changed("voice") && capability != model.CapabilityDecision && !slices.Contains(info.Capabilities, model.CapabilitySpeech) {
 		return fmt.Errorf("%s is not a speech model, so it can't use --voice", name)
 	}
 
-	// Check if this is an embedding model
-	isEmbeddingModel := slices.Contains(info.Capabilities, model.CapabilityEmbedding)
-
-	// If it's an embedding model, handle embedding generation
-	if isEmbeddingModel {
+	agentChat := capability == model.CapabilityCompletion && useAgentSession(terminal, opts, info)
+	tools := opts.Format == "" && agent.SupportsTasks(info.Capabilities)
+	if taskFlag != "" && !(agentChat && tools) {
+		return fmt.Errorf("--%s requires a tool-capable task session", taskFlag)
+	}
+	if agentChat {
+		mode := runPermissionMode(cmd, opts.Prompt == "")
+		if mode == "off" && cmd.Flags().Changed("review-model") {
+			return errors.New("use --auto with --review-model for a one-shot run")
+		}
+		err := runAgentSession(cmd, client, opts, info, mode)
+		if taskFlag != "" || !errors.Is(err, agentbundle.ErrAgentUnavailable) {
+			return err
+		}
+	}
+	switch capability {
+	case model.CapabilityDecision:
+		return runDecision(cmd, opts, interactive)
+	case model.CapabilityEmbedding:
 		if opts.Prompt == "" {
 			return errors.New("embedding models require input text. Usage: ollama run " + name + " \"your text here\"")
 		}
@@ -1007,9 +1037,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		}
 
 		return generateEmbedding(cmd, name, opts.Prompt, opts.KeepAlive, truncate, dimensions)
-	}
-
-	if speech {
+	case model.CapabilitySpeech:
 		voice, err := cmd.Flags().GetString("voice")
 		if err != nil {
 			return err
@@ -1019,9 +1047,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 			input = os.Stdin
 		}
 		return runSpeech(cmd.Context(), name, voice, opts.Prompt, input, interactive)
-	}
-
-	if slices.Contains(info.Capabilities, model.CapabilityImage) {
+	case model.CapabilityImage:
 		return errors.New("image generation models are not currently supported")
 	}
 
@@ -1060,6 +1086,21 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	return nil
+}
+
+func runCapability(caps []model.Capability, voice bool) model.Capability {
+	switch {
+	case slices.Contains(caps, model.CapabilityDecision):
+		return model.CapabilityDecision
+	case slices.Contains(caps, model.CapabilityEmbedding):
+		return model.CapabilityEmbedding
+	case slices.Contains(caps, model.CapabilitySpeech) && (voice || !slices.Contains(caps, model.CapabilityCompletion)):
+		return model.CapabilitySpeech
+	case slices.Contains(caps, model.CapabilityImage):
+		return model.CapabilityImage
+	default:
+		return model.CapabilityCompletion
+	}
 }
 
 func SigninHandler(cmd *cobra.Command, args []string) error {
@@ -2439,42 +2480,19 @@ Environment Variables:
 }
 
 func launchInteractiveModel(cmd *cobra.Command, modelName string) error {
-	opts := runOptions{
-		Model:       modelName,
-		WordWrap:    os.Getenv("TERM") == "xterm-256color",
-		Options:     map[string]any{},
-		ShowConnect: true,
-	}
-
-	client, err := api.ClientFromEnvironment()
+	run, _, err := cmd.Root().Find([]string{"run"})
 	if err != nil {
 		return err
 	}
-
-	info, resolvedModel, err := showOrPullModel(cmd, client, modelName, "", false, "run")
-	if err != nil {
-		if handleCloudAuthorizationError(err) {
-			return nil
+	run.SetContext(cmd.Context())
+	for _, name := range []string{"verbose", "nowordwrap"} {
+		if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed {
+			if err := run.Flags().Set(name, flag.Value.String()); err != nil {
+				return err
+			}
 		}
-		return err
 	}
-	opts.Model = resolvedModel
-	ensureCloudStub(cmd.Context(), client, opts.Model)
-
-	opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, false)
-	if err != nil {
-		return err
-	}
-
-	applyShowResponseToRunOptions(&opts, info)
-
-	if err := loadOrUnloadModel(cmd, &opts); err != nil {
-		return fmt.Errorf("error loading model: %w", err)
-	}
-	if err := generateInteractive(cmd, opts); err != nil {
-		return fmt.Errorf("error running model: %w", err)
-	}
-	return nil
+	return RunHandler(run, []string{modelName})
 }
 
 // runInteractiveTUI runs the main interactive TUI menu.
@@ -2666,7 +2684,7 @@ func NewCLI() *cobra.Command {
 	showCmd.Flags().BoolP("verbose", "v", false, "Show detailed model information")
 
 	runCmd := &cobra.Command{
-		Use:   "run MODEL [PROMPT]",
+		Use:   "run [MODEL] [PROMPT]",
 		Short: "Run a model",
 		Example: `  ollama run gemma4
   ollama run gemma4 "Why is the sky blue?"
@@ -2678,7 +2696,7 @@ func NewCLI() *cobra.Command {
     --level "Routine" \
     --level "Soon" \
     --level "Immediate" < ticket.txt`,
-		Args:    cobra.MinimumNArgs(1),
+		Args:    cobra.ArbitraryArgs,
 		PreRunE: checkServerHeartbeat,
 		RunE:    RunHandler,
 	}
@@ -2693,6 +2711,13 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().String("think", "", "Enable thinking mode: true/false or high/medium/low for supported models")
 	runCmd.Flags().Lookup("think").NoOptDefVal = "true"
 	runCmd.Flags().Bool("hidethinking", false, "Hide thinking output (if provided)")
+	const autoHelp = "Enable tools with auto review (default in interactive chat)"
+	const reviewHelp = "Override the default reviewer with a cloud model (deepseek-v4.1-flash, kimi-k3.1-pro, or glm-5.3)"
+	runCmd.Flags().String("review-model", "", reviewHelp)
+	runCmd.Flags().String("permission-mode", "", "Select the agent's approval mode: ask, auto, or full (allow every action)")
+	runCmd.Flags().Bool("auto", false, autoHelp)
+	runCmd.Flags().Bool("yolo", false, "Enable tools and run them without approval")
+	runCmd.MarkFlagsMutuallyExclusive("auto", "yolo", "permission-mode")
 	runCmd.Flags().Bool("truncate", false, "For embedding models: truncate inputs exceeding context length (default: true). Set --truncate=false to error instead")
 	runCmd.Flags().Int("dimensions", 0, "Truncate output embeddings to specified dimension (embedding models only)")
 	runCmd.Flags().String("voice", "", "Voice to speak with (speech models only)")

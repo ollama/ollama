@@ -8,6 +8,18 @@ title: CLI Reference
 ollama run gemma4
 ```
 
+In a terminal, `ollama run` opens the model picker. For chat models, Pi runs in the current directory. Use `/local` or `/cloud` to continue the conversation with another model. Shift+Tab cycles through asking, automatic review, and full tool access. Use `/reviewer` to see the active reviewer or change it.
+
+One-shot prompts and piped input start with tools off. Opt in per invocation:
+
+```sh
+ollama run MODEL "Summarize this text" < notes.txt
+ollama run MODEL --auto "Update the README to match the CLI help"
+ollama run MODEL --yolo "Run the project's tests"
+```
+
+`--auto` reviews actions that need approval. Local review uses the selected model when Ollama reports an allocation of at least 131,072 tokens. Cloud review defaults to `deepseek-v4.1-flash:cloud`. If an action needs confirmation and there is no terminal, the run fails before executing it. `--yolo` grants full tool access for that run.
+
 ### Launch integrations
 
 ```

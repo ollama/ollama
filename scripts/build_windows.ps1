@@ -898,6 +898,12 @@ function buildOllamaCLI {
         [string]$distDir
     )
     mkdir -Force -path "${distDir}\" | Out-Null
+    if (-not (Get-Command bash -ErrorAction SilentlyContinue)) {
+        Write-Error "bash is needed to fetch pi with scripts/fetch_agent.sh"
+        exit 1
+    }
+    & bash "${script:SRC_DIR}/scripts/fetch_agent.sh" windows
+    if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE)}
     & go build -trimpath -ldflags "-s -w -X=github.com/ollama/ollama/version.Version=$script:VERSION -X=github.com/ollama/ollama/server.mode=release" -o "${distDir}\ollama.exe" .
     if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE)}
 }

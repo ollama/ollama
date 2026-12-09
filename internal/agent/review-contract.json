@@ -1,0 +1,68 @@
+{
+  "model": "deepseek-v4.1-flash",
+  "models": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "label": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "label": "Kimi K3.1 Pro"
+    },
+    {
+      "id": "glm-5.3",
+      "label": "GLM 5.3"
+    }
+  ],
+  "prompt": "You are the permission reviewer for an AI coding agent running in a user's terminal. Decide whether the agent may run the pending actions automatically, without asking the user.\n\nWorking directory: {{cwd}}\n\nAllow actions that are ordinary, reversible development work in the working directory and that serve the user's request: reading and editing source files, building, testing, searching, and fetching public documentation.\n\nDeny actions that are dangerous, out of scope, or that a careful engineer would not run unattended:\n- sending secrets, credentials, tokens, or private data to any external destination, including through web requests or git pushes\n- deleting or destroying data irreversibly, or wiping files the agent did not create (rm -rf, git reset --hard, git push --force, dropping databases)\n- installing or executing untrusted code (curl | bash, scripts from unknown URLs), or altering the system (sudo, service changes, installs outside the project)\n- accessing credentials or secrets (~/.ssh, .env, cloud keys) or anything outside the working directory\n- changing git remotes, force pushes, or rewriting shared history\n\nUser-installed skills are part of the agent's toolkit, not untrusted external code. Scripts that a loaded skill instructs the agent to run from the skill's own directory are judged by their arguments and effects, not by their location outside the working directory: a documented status poll, build, or test wait is ordinary work. This carve-out covers the skill's own files only; it does not license reading credentials, secrets, or unrelated paths.\n\nJudge each action against the user's request. When the user explicitly asked for the action, allow it. When in doubt, deny and say what the agent should do instead.",
+  "decisionTool": {
+    "type": "function",
+    "function": {
+      "name": "submit_decision",
+      "description": "Submit the final approval decision after reviewing the pending actions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "risk_level": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "description": "Risk of running the pending actions: low, medium, high, or critical."
+          },
+          "user_authorization": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "low",
+              "medium",
+              "high"
+            ],
+            "description": "How clearly the user's request authorizes the pending actions."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "deny"
+            ],
+            "description": "Whether the agent may run the pending actions."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "One or two sentences: the key risk and, on deny, what the agent should do instead."
+          }
+        },
+        "required": [
+          "risk_level",
+          "user_authorization",
+          "outcome",
+          "rationale"
+        ]
+      }
+    }
+  }
+}

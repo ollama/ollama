@@ -185,3 +185,11 @@ Ollama looks for native helper binaries and acceleration libraries in installed 
 * `build/lib/ollama` and `dist/<platform>/lib/ollama` for local development builds
 
 If the libraries are not found, Ollama will not run with any acceleration libraries.
+
+### Building the Pi session for ollama run
+
+Run `scripts/fetch_agent.sh` before `go build .` to embed the checksum-pinned Pi runtime for your platform. For Go-only development, the CLI also accepts a Pi executable in `OLLAMA_AGENT` or on `PATH`.
+
+The default build uses the daemon's model list. To include direct cloud discovery, web tools, and provider-managed context for small models, first run `scripts/bundle_agent_provider.sh /path/to/pi-ollama`. This stages the pinned companion commit from a local checkout. Release builders can stage the same archive before invoking the platform build scripts or creating the Docker build context.
+
+Run `go test ./cmd ./internal/agent ./internal/agentbundle` for the Go checks. After building the CLI, run `node --test internal/agent/*.test.ts` with Node 24 or later and Pi 1.8.0 in `OLLAMA_AGENT` or on `PATH`. To exercise the companion in the direct Pi RPC tests, set `OLLAMA_TEST_AGENT_PROVIDER` to the absolute path of its `index.ts`. The integration tests use a local fixture server and temporary project directories.

@@ -188,7 +188,7 @@ func newRunTestCmd(t *testing.T) *cobra.Command {
 	t.Helper()
 	cmd := &cobra.Command{}
 	cmd.SetContext(t.Context())
-	cmd.Flags().String("keepalive", "", "")
+	cmd.Flags().String("keepalive", "5m", "")
 	cmd.Flags().Bool("truncate", false, "")
 	cmd.Flags().Int("dimensions", 0, "")
 	cmd.Flags().Bool("verbose", false, "")
