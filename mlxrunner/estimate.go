@@ -14,7 +14,9 @@ import (
 // it holds right now, which at load time is the weights; the scheduler books
 // the runner at this estimate instead so the cache has room to grow.
 type MemoryEstimate struct {
-	// Weights is the size of the tensor blobs in the manifest.
+	// Weights is the size of the tensor blobs the GPU holds. Tables the
+	// model reads from host storage are left out, as modelGPUBytes
+	// leaves them out of admission.
 	Weights uint64
 	// KVCache is the attention cache at NumCtx tokens.
 	KVCache uint64
@@ -110,10 +112,12 @@ func predictMemory(m *manifest.Manifest, configData []byte, numCtx int) (MemoryE
 		return MemoryEstimate{}, err
 	}
 
-	var estimate MemoryEstimate
-	for _, layer := range m.TensorLayers() {
-		estimate.Weights += uint64(layer.Size)
+	weights, err := modelGPUBytes(m)
+	if err != nil {
+		return MemoryEstimate{}, err
 	}
+
+	estimate := MemoryEstimate{Weights: weights}
 
 	estimate.NumCtx = numCtx
 	if cfg.MaxPositionEmbeddings > 0 && (numCtx <= 0 || numCtx > cfg.MaxPositionEmbeddings) {
