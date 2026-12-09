@@ -54,7 +54,7 @@ func relativePositionAttention(q, k, v, table, sink *mlx.Array, window int, scal
 		return nil
 	}
 	queries := q.Dim(2)
-	if queries > 8 {
+	if queries > shortTargetRows {
 		return relativeAttentionPrefill(q, k, v, table, sink, window, scale)
 	}
 	if m := relativeBlockSplit(queries, k.Dim(2), window); m > 0 {
@@ -116,7 +116,7 @@ func relativeAttentionSplitMerge(kernel *mlx.Kernel, parts int, q, k, v, table, 
 	return output[0]
 }
 
-// relativePositionAttentionGated runs relativePositionAttention for one or two
+// relativePositionAttentionGated runs relativePositionAttention for one to four
 // requests of up to eight queries (element i of q, k, v, table and sink) and
 // applies the sigmoid output gate as it merges the partial sums. gate is BF16
 // [requests, queries, heads*128] with a contiguous last axis; it may be a column
@@ -126,7 +126,7 @@ func relativeAttentionSplitMerge(kernel *mlx.Kernel, parts int, q, k, v, table, 
 // would split a request's block at a partition-count change.
 func relativePositionAttentionGated(q, k, v, table, sink []*mlx.Array, gate *mlx.Array, window int, scale float32) *mlx.Array {
 	requests := len(q)
-	if requests < 1 || requests > 2 || len(k) != requests || len(v) != requests || len(table) != requests ||
+	if requests < 1 || requests > 4 || len(k) != requests || len(v) != requests || len(table) != requests ||
 		len(sink) != requests || gate == nil || gate.DType() != mlx.DTypeBFloat16 || gate.NumDims() != 3 ||
 		gate.Dim(0) != requests || uint64(gate.Size()) > math.MaxUint32 {
 		return nil
@@ -136,7 +136,7 @@ func relativePositionAttentionGated(q, k, v, table, sink []*mlx.Array, gate *mlx
 		return nil
 	}
 	for i := range requests {
-		if !relativeAttentionShapes(q[i], k[i], v[i], table[i], sink[i], window) || q[i].Dim(2) > 8 ||
+		if !relativeAttentionShapes(q[i], k[i], v[i], table[i], sink[i], window) || q[i].Dim(2) > shortTargetRows ||
 			q[i].DType() != q[0].DType() || q[i].Dim(1) != q[0].Dim(1) || q[i].Dim(2) != q[0].Dim(2) {
 			return nil
 		}
@@ -149,8 +149,17 @@ func relativePositionAttentionGated(q, k, v, table, sink []*mlx.Array, gate *mlx
 	// Each request splits as it would alone, so its sums do not depend on the
 	// other request's history length.
 	var inputs []*mlx.Array
-	parts := make([]int, 2)
+	slots := 2
+	if requests > 2 {
+		slots = 4
+	}
+	parts := make([]int, slots)
 	for i := range requests {
+		if ZZFakeAtt && i > 0 { // PROBE: timing upper bound only
+			inputs = append(inputs, inputs[0], inputs[1])
+			parts[i] = parts[0]
+			continue
+		}
 		kernel, p := relativeSplitFor(queries, k[i], window)
 		partials := relativeAttentionSplitPass(kernel, q[i], k[i], v[i], table[i], sink[i], window, scale, p)
 		if partials == nil {
@@ -159,15 +168,22 @@ func relativePositionAttentionGated(q, k, v, table, sink []*mlx.Array, gate *mlx
 		inputs = append(inputs, partials...)
 		parts[i] = p
 	}
-	if requests == 1 {
-		// The kernel binds a second request's partials but never reads them.
-		inputs = append(inputs, inputs...)
-		parts[1] = parts[0]
+	// The kernel binds unused request slots to the first request's partials
+	// but never reads them.
+	for i := requests; i < slots; i++ {
+		inputs = append(inputs, inputs[0], inputs[1])
+		parts[i] = parts[0]
 	}
-	output, ok := relativeAttentionMergeGated.ApplyMetal(mlx.KernelLaunch{
+	kernel := relativeAttentionMergeGated
+	ints := []mlx.KernelIntArg{{Name: "Parts", Value: parts[0]}, {Name: "Parts1", Value: parts[1]}}
+	if slots == 4 {
+		kernel = relativeAttentionMergeGated4
+		ints = append(ints, mlx.KernelIntArg{Name: "Parts2", Value: parts[2]}, mlx.KernelIntArg{Name: "Parts3", Value: parts[3]})
+	}
+	output, ok := kernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs:  append(inputs, gate),
 		DTypes:  []mlx.KernelDTypeArg{{Name: "T", DType: q[0].DType()}},
-		Ints:    []mlx.KernelIntArg{{Name: "Parts", Value: parts[0]}, {Name: "Parts1", Value: parts[1]}, {Name: "Queries", Value: queries}, {Name: "Heads", Value: heads}},
+		Ints:    append(ints, mlx.KernelIntArg{Name: "Queries", Value: queries}, mlx.KernelIntArg{Name: "Heads", Value: heads}),
 		Outputs: []mlx.KernelOutput{{Name: "relative_gated", Shape: []int32{int32(requests), int32(queries), int32(heads * 128)}, DType: mlx.DTypeBFloat16}},
 		Grid:    [3]int{1024, requests * heads * queries, 1}, ThreadGroup: [3]int{128, 1, 1},
 	})
@@ -221,7 +237,7 @@ func relativeSplit(queries, visible int) (*mlx.Kernel, int) {
 // matches each query's single-token decode only without a window.
 func relativeSplitFor(queries int, k *mlx.Array, window int) (*mlx.Kernel, int) {
 	kernel, parts := relativeSplit(queries, relativeAttentionVisible(k, window))
-	if window > 0 && kernel == relativeAttentionSharedPart {
+	if window > 0 && (kernel == relativeAttentionSharedPart || kernel == relativeAttentionMMAPart) {
 		kernel = relativeAttentionBlockPart
 	}
 	return kernel, parts
@@ -234,19 +250,33 @@ func relativeSplitFor(queries int, k *mlx.Array, window int) (*mlx.Kernel, int) 
 // a block that crosses a history length where the count changes.
 func relativeSplitConfig(base, queries, visible int, architecture string) (*mlx.Kernel, int) {
 	generation, size := mlx.AppleGPU(architecture)
-	if generation >= 16 && size == 's' {
+	if generation >= 16 && (size == 's' || (size == 'd' && generation >= 17)) {
 		// Pro and Max GPUs from M4: on M4 Pro and M5 Pro the blocked kernels
 		// were faster at every width and history. Staging keys for a block of
 		// queries paid off past 4K keys.
+		//
+		// M5 Ultra too: the per-key kernel reads the history once per query,
+		// so verification rows scaled the global layers' KV reads. At 128K
+		// keys the blocked/shared kernels took 4-row verification from 25.7 to
+		// 21.1 ms and 8 rows from 37.1 to 31.6 ms, neutral at 1K-16K.
 		kernel := relativeAttentionBlockPart
-		if queries > 1 && visible > 4096 {
+		if generation >= 17 && visible > probeMMAMin { // PROBE threshold
+			// M5: past 4K keys the matrix kernel serves decode and
+			// verification alike, so a verified query keeps its decode sums.
+			kernel = relativeAttentionMMAPart
+		} else if queries > 1 && visible > 4096 {
 			kernel = relativeAttentionSharedPart
 		}
 		// Fastest on M5 Pro: half the base count up to 4K keys (sliding windows,
-		// short contexts), the base count up to 16K, twice it beyond.
+		// short contexts), the base count up to 16K, twice it beyond. M5 Ultra
+		// takes the same 32 up to 4K keys: at its base/2 of 64 a 1K window's
+		// partial sums were as large as the keys read, and 32 took 4-lane
+		// verification from 33.5 to 33.1 ms, neutral for one lane.
 		if visible <= 4096 {
-			return kernel, base / 2
-		} else if visible <= 16384 {
+			return kernel, min(base/2, 32)
+		} else if visible <= 16384 || (size == 'd' && kernel == relativeAttentionMMAPart) {
+			// M5 Ultra's matrix kernel kept the base count: at 128K keys it
+			// took decode from 0.64 to 0.60 ms and 8 rows from 0.73 to 0.71.
 			return kernel, base
 		}
 		return kernel, 2 * base
@@ -282,7 +312,7 @@ func relativeAttentionSplitPass(kernel *mlx.Kernel, q, k, v, table, sink *mlx.Ar
 		return nil
 	}
 	launch := mlx.KernelLaunch{
-		Inputs: []*mlx.Array{q, k, v, table, sink, mlx.FromValue(keys), mlx.FromValue(window), mlx.FromValue(scale)},
+		Inputs: []*mlx.Array{q, k, v, table, sink, mlx.Scalar(keys), mlx.Scalar(window), mlx.Scalar(scale)},
 		DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: q.DType()}},
 		Ints:   []mlx.KernelIntArg{{Name: "Queries", Value: queries}, {Name: "Distances", Value: table.Dim(3)}, {Name: "Sharing", Value: heads / k.Dim(1)}, {Name: "Parts", Value: parts}},
 		Outputs: []mlx.KernelOutput{
@@ -291,10 +321,16 @@ func relativeAttentionSplitPass(kernel *mlx.Kernel, q, k, v, table, sink *mlx.Ar
 		},
 		Grid: [3]int{32 * parts, kvHeads * queries, 1}, ThreadGroup: [3]int{128, 1, 1},
 	}
-	if kernel == relativeAttentionSharedPart {
+	switch kernel {
+	case relativeAttentionSharedPart:
 		// One threadgroup of at most 256 threads per partition and KV head,
 		// one SIMD group per query.
 		launch.Grid, launch.ThreadGroup = [3]int{32 * queries * parts, kvHeads, 1}, [3]int{32 * queries, 1, 1}
+	case relativeAttentionMMAPart:
+		// One threadgroup per partition and KV head.
+		groups := max(relativeMMAGroups, (sharing*queries+7)/8+relativeMMAStagers)
+		launch.Grid, launch.ThreadGroup = [3]int{32 * groups * parts, kvHeads, 1}, [3]int{32 * groups, 1, 1}
+		launch.Ints = append(launch.Ints, mlx.KernelIntArg{Name: "Groups", Value: groups})
 	}
 	partials, ok := kernel.ApplyMetal(launch)
 	if !ok {
@@ -383,6 +419,14 @@ for (uint i = shard; i < visible; i += Parts) {
 // launch, so a whole threadgroup takes this path before any barrier.
 const relativeSplitUnsupported = `
 if (!supported) {
+` + relativeSplitUnsupportedQuery + relativeSplitEpilogue + `
+	return;
+}
+`
+
+// relativeSplitUnsupportedQuery is relativeSplitUnsupported's sums for one
+// query, without the epilogue.
+const relativeSplitUnsupportedQuery = `
 	float4 q[Sharing], value[Sharing];
 	float shift[Sharing], peak[Sharing], weight[Sharing];
 	long bias_row[Sharing];
@@ -425,9 +469,6 @@ if (!supported) {
 			peak[s] = next;
 		}
 	}
-` + relativeSplitEpilogue + `
-	return;
-}
 `
 
 // relativeSplitQuery loads one query's heads, scaled, with their bias rows and
@@ -712,6 +753,44 @@ for (uint j = 0; j < 4; j++) {
 auto nums = request == 0 ? numerators : numerators1;
 auto stats = request == 0 ? statistics : statistics1;
 uint parts = request == 0 ? Parts : Parts1;
+` + relativeMergeSums + `
+uint at = ((request * Queries + query) * Heads + head) * 128 + component;
+for (uint j = 0; j < 4; j++) {
+	float answer = float(T(simd_sum(value[j]) / z));
+	if (lane == 0) {
+		output[at + j] = bfloat16_t(answer * opening[j]);
+	}
+}
+`},
+})
+
+// relativeAttentionMergeGated4 is relativeAttentionMergeGated for three or
+// four requests; each request's rows reduce exactly as they do there.
+var relativeAttentionMergeGated4 = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_merge_gated4",
+	Inputs:  []string{"numerators", "statistics", "numerators1", "statistics1", "numerators2", "statistics2", "numerators3", "statistics3", "gate"},
+	Outputs: []string{"output"},
+	Strided: true,
+	Metal: mlx.KernelSource{Source: `
+uint request = thread_position_in_grid.y / (Heads * Queries);
+uint row = thread_position_in_grid.y % (Heads * Queries);
+uint lane = thread_index_in_simdgroup;
+uint component = (thread_position_in_grid.x / 32) * 4;
+uint head = row / Queries;
+uint query = row % Queries;
+// Evaluate the gate before the reduction so its load latency overlaps the
+// merge. The sigmoid of -|g| cannot overflow; reflect it for positive g.
+long gate_at = long(request) * gate_strides[0] + long(query) * gate_strides[1] +
+	long(head * 128 + component) * gate_strides[2];
+float4 opening;
+for (uint j = 0; j < 4; j++) {
+	float g = float(gate[gate_at + long(j) * gate_strides[2]]);
+	float closed = 1 / (1 + metal::precise::exp(metal::abs(g)));
+	opening[j] = g < 0 ? closed : 1 - closed;
+}
+auto nums = request == 0 ? numerators : request == 1 ? numerators1 : request == 2 ? numerators2 : numerators3;
+auto stats = request == 0 ? statistics : request == 1 ? statistics1 : request == 2 ? statistics2 : statistics3;
+uint parts = request == 0 ? Parts : request == 1 ? Parts1 : request == 2 ? Parts2 : Parts3;
 ` + relativeMergeSums + `
 uint at = ((request * Queries + query) * Heads + head) * 128 + component;
 for (uint j = 0; j < 4; j++) {

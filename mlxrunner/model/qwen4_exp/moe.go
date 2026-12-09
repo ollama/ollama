@@ -14,6 +14,10 @@ type sparseMoE struct {
 	Down       *expertProjection
 	SharedGate nn.LinearLayer
 	Shared     *denseMLP
+
+	// Fused decode state (fused_decode.go).
+	RouterPacked nn.LinearLayer
+	SharedPacked nn.LinearLayer
 }
 
 type denseMLP struct {

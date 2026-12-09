@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 
 	"github.com/ollama/ollama/mlx"
@@ -626,15 +627,30 @@ func (m *Model) NewCaches() []cache.Cache {
 			if draftWindow > 0 {
 				window = min(window, draftWindow)
 			}
-			caches[i] = cache.NewRotatingKVCache(window)
+			caches[i] = newDraftWindowCache(window)
 		} else if draftWindow > 0 {
-			caches[i] = cache.NewRotatingKVCache(draftWindow)
+			caches[i] = newDraftWindowCache(draftWindow)
 		} else {
 			caches[i] = cache.NewKVCache()
 		}
 	}
 	return caches
 }
+
+// draftAppendRows covers a round's write: the accepted context rows and the
+// next block, each at most a block wide.
+const draftAppendRows = 32
+
+// newDraftWindowCache keeps a window in order and appends a round's write in
+// place, rather than copying the window to concatenate each round.
+func newDraftWindowCache(window int) cache.Cache {
+	if probeDraftConcatCache { // PROBE
+		return cache.NewRotatingKVCache(window)
+	}
+	return cache.NewOrderedWindowKVCacheAppending(window, draftAppendRows)
+}
+
+var probeDraftConcatCache = os.Getenv("INK_DRAFTCONCAT") != "" // PROBE
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
 	if m.LMHead != nil {

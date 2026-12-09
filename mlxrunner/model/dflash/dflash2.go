@@ -3,6 +3,7 @@ package dflash
 import (
 	"fmt"
 	"math"
+	"os"
 	"slices"
 
 	"github.com/ollama/ollama/mlx"
@@ -194,7 +195,7 @@ func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scor
 	s := m.Selector
 	b, length := logits.Dim(0), logits.Dim(1)
 	k := s.TopK
-	ids = mlx.TopKIndices(logits, k)
+	ids = m.topKIndices(logits, k)
 	unary := logits.TakeAlongAxis(ids, -1)
 	var capValue float32
 	after := false
@@ -213,9 +214,19 @@ func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scor
 	if length > 1 {
 		previous = previous.Concatenate(1, ids.Slice(mlx.Slice(), mlx.Slice(0, length-1), mlx.Slice()))
 	}
-	scores := selectorScores(s.Predecessor, s.Successor, previous, ids, gates, unary)[0]
-	if capValue > 0 && after {
-		scores = softcap(scores, capValue)
+	var scores *mlx.Array
+	switch mode := os.Getenv("INK_SELCAP"); { // PROBE
+	case mode == "unary" && capValue > 0:
+		scores = selectorScores(s.Predecessor, s.Successor, previous, ids, gates, softcap(unary, capValue))[0]
+	case mode == "edges" && capValue > 0:
+		zero := mlx.Zeros(unary.DType(), unary.Dims()...)
+		edges := selectorScores(s.Predecessor, s.Successor, previous, ids, gates, zero)[0]
+		scores = mlx.Add(unary.ExpandDims(2), softcap(edges, capValue))
+	default:
+		scores = selectorScores(s.Predecessor, s.Successor, previous, ids, gates, unary)[0]
+		if capValue > 0 && after {
+			scores = softcap(scores, capValue)
+		}
 	}
 	candidates := mlx.BroadcastTo(ids.ExpandDims(2), int32(b), int32(length), int32(k), int32(k))
 	next, q := choose(candidates.Reshape(b*length*k, k), scores.Reshape(b*length*k, k))
@@ -233,6 +244,34 @@ func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scor
 	}
 	return mlx.Concatenate(path, 1), ids, mlx.Concatenate(rows, 1)
 }
+
+// SelectBatch selects for several requests' blocks at once. Select already
+// keeps rows independent; choose receives each request's rows contiguously.
+func (m *model2) SelectBatch(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+	return m.Select(hidden, logits, anchor, choose)
+}
+
+// draftTopK is a target's vocabulary top-k: indices of each row's k largest
+// logits, any order, or nil where it cannot serve.
+type draftTopK interface {
+	DraftTopKIndices(logits *mlx.Array, k int) *mlx.Array
+}
+
+// topKIndices prefers the target's top-k: the proposal only needs some
+// order of the k candidates, and MLX's partition is slow over a vocabulary.
+func (m *model2) topKIndices(logits *mlx.Array, k int) *mlx.Array {
+	if m.Model == nil {
+		return mlx.TopKIndices(logits, k)
+	}
+	if t, ok := m.target.(draftTopK); ok && !probeMLXTopK { // PROBE switch
+		if ids := t.DraftTopKIndices(logits, k); ids != nil {
+			return ids
+		}
+	}
+	return mlx.TopKIndices(logits, k)
+}
+
+var probeMLXTopK = os.Getenv("INK_MLXTOPK") != "" // PROBE
 
 // softcap is cap*tanh(x/cap).
 func softcap(x *mlx.Array, cap float32) *mlx.Array {

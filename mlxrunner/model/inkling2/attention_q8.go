@@ -59,9 +59,9 @@ func (q *q8Linear) product(x *mlx.Array) *mlx.Array {
 
 // groupedProjection is groupedShortMatmul on the stacked projection, reading
 // the 8-bit copy when there is one.
-func (a selfAttention) groupedProjection(x *mlx.Array, rows, rowStride, groupStride int, ends [2]int, squares *mlx.Array, epsilon float32) *mlx.Array {
+func (a selfAttention) groupedProjection(x *mlx.Array, seqs, rows, rowStride, groupStride int, ends [2]int, squares *mlx.Array, epsilon float32) *mlx.Array {
 	if q8 := a.ProjectionQ8; q8 != nil {
-		return groupedShortMatmul(x, rows, rowStride, groupStride, ends, q8.Weight, q8.Scales, q8.Biases, squares, epsilon)
+		return groupedShortMatmulFor(x, rows, rowStride, groupStride, ends, q8.Weight, q8.Scales, q8.Biases, squares, epsilon, batchedTensorQ8(seqs, rows))
 	}
 	return groupedShortMatmul(x, rows, rowStride, groupStride, ends, a.Projection.Weight, nil, nil, squares, epsilon)
 }
@@ -74,15 +74,21 @@ func projectTargetQ8(projection *nn.Linear, q8 *q8Linear, x *mlx.Array) *mlx.Arr
 	if x.NumDims() != 3 || x.Dim(1) > shortTargetRows || x.Dim(0)*x.Dim(1) == 0 {
 		return q8.product(x)
 	}
+	batched := batchedTensorQ8(x.Dim(0), x.Dim(0)*x.Dim(1))
 	return projectTiles(x, func(tile *mlx.Array, n int) *mlx.Array {
+		if batched {
+			if out := tensorShortMatmulQ8(tile, q8.Weight, q8.Scales, q8.Biases); out != nil {
+				return out
+			}
+		}
 		if out := shortMatmulQ8(tile, q8.Weight, q8.Scales, q8.Biases); out != nil {
 			return out
 		}
-		if n < shortTargetRows {
-			tile = mlx.PadConstant(tile, []int{0}, []int{0}, []int{shortTargetRows - n})
+		if n < shortTileRows {
+			tile = mlx.PadConstant(tile, []int{0}, []int{0}, []int{shortTileRows - n})
 		}
 		out := mlx.QuantizedMatmul(tile, q8.Weight, q8.Scales, q8.Biases, true, q8Group, 8, "affine", nil)
-		if n < shortTargetRows {
+		if n < shortTileRows {
 			out = out.Slice(mlx.Slice(0, n), mlx.Slice())
 		}
 		return out

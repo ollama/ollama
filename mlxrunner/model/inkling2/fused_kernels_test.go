@@ -38,15 +38,15 @@ func TestFusedShortMatmulSoftcap(t *testing.T) {
 func TestFusedShortMatmulRows(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
-		// Eight rows in one launch match each row computed alone, for narrow
-		// and wide products; nine rows are declined.
+		// shortMatmulRows rows in one launch match each row computed alone,
+		// for narrow and wide products; one more row is declined.
 		for _, columns := range []int{128, 2304} {
 			for _, weightType := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
-				const rows, width = 8, 2304
+				const rows, width = shortMatmulRows, 2304
 				w := patternArray(weightType, []int{columns, width}, 0, 0.01, 7, 97)
 				x := patternArray(mlx.DTypeBFloat16, []int{rows, width}, 0.1, 0.02, 11, 89)
 				if shortMatmul(patternArray(mlx.DTypeBFloat16, []int{rows + 1, width}, 0, 0.01, 3, 7), w) != nil {
-					t.Fatal("selected the short product for nine rows")
+					t.Fatal("selected the short product past shortMatmulRows rows")
 				}
 				all := shortMatmul(x, w).AsType(mlx.DTypeFloat32)
 				for m := range rows {
@@ -215,6 +215,36 @@ func TestFusedLoopControllers(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+		}
+	})
+}
+
+// Prefill-sized gate launches share each gate load across a group of rows;
+// every row must still match its one-row launch bit for bit.
+func TestLoopControllerGateRowGroupsMatchSingleRows(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		requireMetal(t)
+		const width, rank, count, rows = 2304, 64, 3, 37
+		gates := patternArray(mlx.DTypeFloat32, []int{count, rank, 2 * width}, 0, 0.003, 11, 223)
+		norms := patternArray(mlx.DTypeFloat32, []int{count, width}, 1, 0.01, 17, 61)
+		input := patternArray(mlx.DTypeFloat32, []int{rows, 1, width}, 0.02, 0.05, 13, 229)
+		message := patternArray(mlx.DTypeFloat32, []int{rows, 4, width}, -0.03, 0.04, 23, 233)
+		compressed := patternArray(mlx.DTypeFloat32, []int{count, rows, rank}, 0, 0.2, 29, 239)
+		plain := loopControllerGate(input, 1, message, 1, compressed, gates)
+		scaled, squares := loopControllerGateNorm(input, 1, message, 1, compressed, gates, norms)
+		if plain == nil || scaled == nil {
+			t.Fatal("gate kernel did not run")
+		}
+		for _, r := range []int{0, 15, 16, 31, 36} {
+			row := mlx.Slice(r, r+1)
+			in := input.Slice(row, mlx.Slice(), mlx.Slice())
+			msg := message.Slice(row, mlx.Slice(), mlx.Slice())
+			c := compressed.Slice(mlx.Slice(), row, mlx.Slice())
+			label := fmt.Sprintf("row %d", r)
+			requireIdentical(t, label+" gate", plain.Slice(mlx.Slice(), row, mlx.Slice()), loopControllerGate(in, 1, msg, 1, c, gates))
+			wantScaled, wantSquares := loopControllerGateNorm(in, 1, msg, 1, c, gates, norms)
+			requireIdentical(t, label+" scaled gate", scaled.Slice(mlx.Slice(), row, mlx.Slice()), wantScaled)
+			requireIdentical(t, label+" squares", squares.Slice(mlx.Slice(), row, mlx.Slice()), wantSquares)
 		}
 	})
 }

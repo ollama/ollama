@@ -95,7 +95,14 @@ func (r *weightReader) linear(name string, out, in int) *nn.Linear {
 // otherwise the BF16 weight.
 func (r *weightReader) projectionWeight(name string, rows, cols int) (*mlx.Array, *q8Linear) {
 	if r.tensors[name+"_scale"] == nil {
-		return r.tensor(name, rows, cols), nil
+		w := r.tensor(name, rows, cols)
+		if probeQ8Attention && w != nil && r.err == nil && cols%q8Group == 0 { // PROBE
+			q, s, b := mlx.Quantize(w, q8Group, 8, "affine")
+			q8 := &q8Linear{Weight: q, Scales: s.AsType(mlx.DTypeBFloat16), Biases: b.AsType(mlx.DTypeBFloat16)}
+			mlx.Eval(q8.Weight, q8.Scales, q8.Biases)
+			return nil, q8
+		}
+		return w, nil
 	}
 	q8 := &q8Linear{
 		Weight: r.tensor(name, rows, cols/4),

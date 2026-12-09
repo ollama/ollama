@@ -238,6 +238,61 @@ type speculativeDecoder struct {
 	inner    *pipelinedDecoder // pipelines plain tokens while parked; nil while drafting
 	grammar  *grammar
 	scope    *mlx.Scope // holds current across rounds
+	// prefetched holds the next round's proposals, started once this round's
+	// drafts were accepted.
+	prefetched *roundPrefetch
+}
+
+// roundPrefetch is a proposal drafted from token for maxTokens drafts. A
+// round uses it only if it would draft the same: its current token is token
+// and its draft budget is maxTokens.
+type roundPrefetch struct {
+	token      *mlx.Array
+	maxTokens  int
+	candidates *draftCandidates
+	scope      *mlx.Scope
+}
+
+// take returns the proposal if it was drafted from token for maxTokens, and
+// frees it otherwise. A drafter rewinds an unused proposal's block before it
+// writes again.
+func (p *roundPrefetch) take(token *mlx.Array, maxTokens int) *draftCandidates {
+	if p == nil {
+		return nil
+	}
+	if p.token != token || p.maxTokens != maxTokens {
+		p.scope.Close()
+		return nil
+	}
+	p.scope.Detach(p.candidates.Arrays()...)
+	p.scope.Close()
+	return p.candidates
+}
+
+// prefetch starts the proposals for the round after one that emits results,
+// with remaining output tokens before it. Only a fixed-depth DFlash drafter
+// qualifies: its draft budget does not depend on the round's outcome, and its
+// proposal reads only the context this round committed.
+func (st *speculativeDecoder) prefetch(results []sampler.Result, remaining int) {
+	s := st.s
+	if _, ok := s.drafter.(*dflashDraftSession); !ok || !s.fixedDepth || !s.spec.confidenceCut || st.grammar != nil || len(results) == 0 {
+		return
+	}
+	maxTokens := min(s.limit, remaining-len(results)-1)
+	if maxTokens <= 0 {
+		return
+	}
+	token := results[len(results)-1].Token
+	candidates := s.drafter.propose(token, maxTokens)
+	if candidates == nil {
+		return
+	}
+	rprof.mark("p_build") // PROBE
+	mlx.AsyncEval(candidates.Arrays()...)
+	rprof.mark("p_submit") // PROBE
+	scope := mlx.NewScope()
+	scope.Attach(candidates.Arrays()...)
+	st.prefetched = &roundPrefetch{token: token, maxTokens: maxTokens, candidates: candidates, scope: scope}
 }
 
 // A logprobs session keeps its draft cache current using the pipelined decoder.
@@ -261,18 +316,36 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 		}
 	} else {
 		s.beginRound()
+		rprof.start() // PROBE
 		var candidates *draftCandidates
+		prefetched := st.prefetched
+		st.prefetched = nil
 		if s.limit > 0 {
 			// A round emits the accepted drafts plus one more token (the bonus
 			// or residual), so cap the draft one below the remaining budget to
 			// land that extra token within it rather than overshooting. At
 			// remaining 1 the cap is 0 and the last token decodes plainly.
-			candidates = s.drafter.propose(st.current.Token, min(s.limit, remaining-1))
+			maxTokens := min(s.limit, remaining-1)
+			candidates = prefetched.take(st.current.Token, maxTokens)
+			if candidates == nil {
+				candidates = s.drafter.propose(st.current.Token, maxTokens)
+			}
+			rprof.mark("draft_build")                // PROBE
+			if probeRoundSync && candidates != nil { // PROBE
+				mlx.Eval(candidates.Arrays()...)
+				rprof.mark("draft_gpu")
+			}
+			zzQ := zzQLogProbs(candidates) // PROBE
 			if s.fixedDepth && s.spec.confidenceCut {
 				// The fixed-depth block drafter's confidence cut: verification
 				// rows cost more than the drafts they reject.
-				candidates = cutCandidates(candidates)
+				candidates = cutCandidates(candidates, s.sampled())
 			}
+			if probeFixKeep > 0 && candidates != nil { // PROBE
+				candidates = candidates.truncate(probeFixKeep)
+			}
+			defer func() { zzQLogRound(zzQ, results) }() // PROBE
+			rprof.mark("cut_sync") // PROBE
 			if candidates != nil {
 				mlx.AsyncEval(candidates.Arrays()...)
 			}
@@ -282,7 +355,15 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 		if candidates == nil {
 			results, err = st.park(remaining)
 		} else {
-			results, accepted, observed, err = st.s.accept(&st.position, st.current, candidates, st.grammar)
+			var then func([]draftOutcome, []bool)
+			if !probeNoPrefetch1 { // PROBE switch
+				then = func(outcomes []draftOutcome, live []bool) {
+					if outcomes[0].err == nil && live[0] {
+						st.prefetch(outcomes[0].results, remaining)
+					}
+				}
+			}
+			results, accepted, observed, err = st.s.acceptThen(&st.position, st.current, candidates, st.grammar, then)
 		}
 		if err != nil {
 			return nil, err
@@ -292,6 +373,10 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 			drafted = candidates.tokens.Dim(1)
 		}
 		s.endRound(drafted, accepted, observed)
+		rprof.count("drafted", drafted)   // PROBE
+		rprof.count("accepted", accepted) // PROBE
+		rprof.mark("tail")                // PROBE
+		rprof.end()                       // PROBE
 	}
 
 	st.advance(results[len(results)-1])
@@ -362,6 +447,10 @@ func (st *speculativeDecoder) drain() ([]sampler.Result, int, error) {
 }
 
 func (st *speculativeDecoder) close() {
+	if st.prefetched != nil {
+		st.prefetched.scope.Close()
+		st.prefetched = nil
+	}
 	if st.inner != nil {
 		// Ended while parked: the inner decoder's close settles the drafter
 		// with its in-flight sample.
@@ -454,7 +543,12 @@ func commitSpeculation(caches []cache.Cache, accepted, draftCount, before int) {
 // rejection). NumPredict is the decode loop's to enforce, so a token past the
 // budget is left for decode to drop, not cut here.
 func (s *speculationSession) accept(position *int, current sampler.Result, candidates *draftCandidates, g *grammar) (results []sampler.Result, accepted, observed int, err error) {
-	out := s.spec.r.acceptDrafts([]draftRound{{s, position, current, candidates, g}})[0]
+	return s.acceptThen(position, current, candidates, g, nil)
+}
+
+// acceptThen is accept calling then as acceptDraftsThen does.
+func (s *speculationSession) acceptThen(position *int, current sampler.Result, candidates *draftCandidates, g *grammar, then func([]draftOutcome, []bool)) (results []sampler.Result, accepted, observed int, err error) {
+	out := s.spec.r.acceptDraftsThen([]draftRound{{s, position, current, candidates, g}}, then)[0]
 	return out.results, out.accepted, out.observed, out.err
 }
 
@@ -476,6 +570,14 @@ type draftOutcome struct {
 }
 
 func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
+	return r.acceptDraftsThen(rounds, nil)
+}
+
+// acceptDraftsThen is acceptDrafts calling accepted, when set, once every
+// round's drafter has its accepted context and before the target caches
+// commit: a caller can start the next proposals while the host settles this
+// round. live reports the rounds that continue after their last result.
+func (r *Runner) acceptDraftsThen(rounds []draftRound, accepted func(outcomes []draftOutcome, live []bool)) []draftOutcome {
 	outcomes := make([]draftOutcome, len(rounds))
 	if len(rounds) == 0 {
 		return outcomes
@@ -518,7 +620,15 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	}
 	if replay != nil {
 		layers = replay.Layers
-		defer replay.Close()
+		defer func() { // PROBE
+			if len(rounds) > 1 {
+				bprof.mark("v_rollback")
+			}
+			replay.Close()
+			if len(rounds) > 1 {
+				bprof.mark("v_close")
+			}
+		}()
 	}
 	resolved := false
 	committed := make([]bool, len(rounds))
@@ -570,12 +680,22 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			InputIDs: mlx.Concatenate(ids, 0), SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout,
 		}, layers)
 		auxHiddenSeq = aux
+		if len(rounds) > 1 && !probeNoTailSubmit { // PROBE switch
+			// Submit the forward's last layers before building the head and
+			// sampling, so the GPU runs them while the host encodes the rest.
+			mlx.AsyncEval(hidden, aux)
+		}
+		probeDumpVerify(len(rounds), hidden, layers) // PROBE
 		constrained, slots := false, make([]int, len(rounds))
 		for i, round := range rounds {
 			constrained = constrained || round.grammar.constraining()
 			slots[i] = round.s.spec.slotID
 		}
 		logits := r.shortListUnembed(hidden, constrained, slots...)
+		if len(rounds) > 1 && !probeNoTailSubmit { // PROBE switch
+			// The head runs while the host builds each request's sampling.
+			mlx.AsyncEval(logits)
+		}
 		arrays := []*mlx.Array{aux}
 		for i, round := range rounds {
 			v := &verified[i]
@@ -597,8 +717,26 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			v.bonusToken = r.sampleTokenAt(slot, targetDist, draftCount)
 			arrays = append(arrays, v.acceptedMask, v.residualTokens, v.bonusToken)
 		}
+		if len(rounds) > 1 && !probeNoEarlyState { // PROBE switch
+			// Encode the cache writes with the forward, while the GPU is still
+			// busy with it, rather than after acceptance with the GPU idle.
+			// Acceptance only moves offsets and picks views of these states.
+			for _, layer := range layers {
+				if layer != nil {
+					arrays = append(arrays, cache.ForwardState(layer)...)
+				}
+			}
+		}
+		rprof.mark("verify_build") // PROBE
+		if len(rounds) > 1 {       // PROBE
+			bprof.mark("v_build") // PROBE
+		} // PROBE
 		return arrays
 	})
+	rprof.mark("verify_eval") // PROBE
+	if len(rounds) > 1 {      // PROBE
+		bprof.mark("v_eval") // PROBE
+	} // PROBE
 
 	for i, round := range rounds {
 		out, v := &outcomes[i], &verified[i]
@@ -636,6 +774,12 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			} else {
 				nextID = v.bonusToken.Int()
 			}
+			if st := r.forceFor(round.s, round.current.Token.Int()); st != nil { // PROBE
+				if accF, next, ok := st.forceRound(v.draftIDs, out.accepted, nextID); ok {
+					out.accepted, keep, nextID = accF, accF, next
+					commitIDs = append(commitIDs[:0], v.draftIDs[:accF]...)
+				}
+			}
 			commitIDs = append(commitIDs, nextID)
 		}
 		if v.constrained {
@@ -650,12 +794,16 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		v.keep, v.commitIDs, v.nextID, v.done = keep, commitIDs, nextID, done
 	}
+	if len(rounds) > 1 { // PROBE
+		bprof.mark("a_loop") // PROBE
+	} else { // PROBE
+		rprof.mark("a_loop") // PROBE
+	} // PROBE
 	selectedOffsets := make([]int, len(rounds))
 	for i, v := range verified {
 		selectedOffsets[i] = int(offsets[i]) + 1 + v.keep
 	}
-	replay.Resolve(selectedOffsets)
-	resolved = true
+	live := make([]bool, len(rounds))
 	for i, round := range rounds {
 		out, v := &outcomes[i], &verified[i]
 		if out.err != nil {
@@ -663,9 +811,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		keep, commitIDs, nextID, done := v.keep, v.commitIDs, v.nextID, v.done
 		before := int(offsets[i])
-		commitSpeculation(round.s.spec.targets, keep, draftCount, before+1)
-		committed[i] = true
-		*round.position = before + 1 + keep
+		live[i] = !done
 		runIDs := append([]int32{round.current.Token.Int()}, commitIDs[:keep]...)
 		features := auxHiddenSeq.Slice(mlx.Slice(), mlx.Slice(0, len(runIDs)), mlx.Slice())
 		if len(rounds) > 1 {
@@ -681,7 +827,35 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		r.Sampler.Commit(round.s.spec.slotID, commitIDs)
 	}
+	if len(rounds) > 1 { // PROBE
+		bprof.mark("a_committed") // PROBE
+	} else { // PROBE
+		rprof.mark("a_committed") // PROBE
+	} // PROBE
+	if accepted != nil {
+		accepted(outcomes, live)
+	}
+	// Building the selected recurrent states is host work. After the next
+	// proposals are submitted, it runs while the GPU drafts.
+	replay.Resolve(selectedOffsets)
+	resolved = true
+	if len(rounds) > 1 { // PROBE
+		bprof.mark("a_resolve") // PROBE
+	} // PROBE
+	for i, round := range rounds {
+		if outcomes[i].err != nil {
+			continue
+		}
+		before := int(offsets[i])
+		commitSpeculation(round.s.spec.targets, verified[i].keep, draftCount, before+1)
+		committed[i] = true
+		*round.position = before + 1 + verified[i].keep
+	}
 	rollbackUncommitted()
+	rprof.mark("accept_commit") // PROBE
+	if len(rounds) > 1 {        // PROBE
+		bprof.mark("v_commit") // PROBE
+	} // PROBE
 	if len(rounds) > 1 {
 		// Materialize owned features and cache state before a reader can pause.
 		state := retainedFeatures
@@ -690,7 +864,12 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 				state = append(state, layer.State()...)
 			}
 		}
+		probeDumpState(len(rounds), state) // PROBE
 		mlx.AsyncEval(state...)
+		if probeSyncProf { // PROBE
+			mlx.Eval(state...)
+			bprof.mark("v_state") // PROBE
+		}
 	}
 	return outcomes
 }

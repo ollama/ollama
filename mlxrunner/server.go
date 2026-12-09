@@ -170,6 +170,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			return
 		}
 		request := request{Responses: make(chan CompletionResponse, 8)}
+		tlRecv := time.Now() // PROBE
 
 		if err := json.NewDecoder(r.Body).Decode(&request.CompletionRequest); err != nil {
 			slog.Error("Failed to decode request", "error", err)
@@ -192,6 +193,8 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			TopLogprobs:      request.TopLogprobs,
 		}
 
+		tlDecoded := time.Now()              // PROBE
+		timeline("decoded", 0, 0, 0, tlRecv) // PROBE
 		if err := runner.Prepare(&request); err != nil {
 			var statusErr api.StatusError
 			if errors.As(err, &statusErr) {
@@ -202,6 +205,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			return
 		}
 
+		timeline("prepared", 0, len(request.Tokens), 0, tlDecoded) // PROBE
 		var cancel context.CancelFunc
 		request.Ctx, cancel = context.WithCancel(r.Context())
 		defer cancel()

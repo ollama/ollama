@@ -8,7 +8,7 @@ import (
 
 // expertSumConv is ExpertSum (NVFP4-scaled, routes in order) followed
 // by ShortConvolutionAdd with fixed taps over the sums, in one launch, with
-// each step's arithmetic and roundings unchanged. One request of up to eight
+// each step's arithmetic and roundings unchanged. One request of up to sixteen
 // tokens: inner FP32 [tokens*topK, N]; amax [tokens*topK]; ids [tokens, topK];
 // state BF16 [1, taps-1, N]; conv [taps, N]; residual [1, tokens, N]. It
 // returns the sum in dtype, the BF16 expert sum (the convolution's input)
@@ -22,7 +22,7 @@ func expertSumConv(inner, amax, maxima, denominator, ids, state, conv, residual 
 	}
 	routes, width := inner.Dim(0), inner.Dim(1)
 	taps := conv.Dim(0)
-	if topK < 1 || routes%topK != 0 || routes/topK > 8 || amax.Size() != routes || ids.Size() != routes ||
+	if topK < 1 || routes%topK != 0 || routes/topK > shortTargetRows || amax.Size() != routes || ids.Size() != routes ||
 		state.Dim(0) != 1 || state.Dim(1) != taps-1 || state.Dim(2) != width || conv.Dim(1) != width ||
 		residual.Dim(0) != 1 || residual.Dim(1) != routes/topK || residual.Dim(2) != width ||
 		uint64(inner.Size()) > math.MaxInt32 || (dtype != mlx.DTypeBFloat16 && dtype != mlx.DTypeFloat32) {

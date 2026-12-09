@@ -26,7 +26,14 @@ const twoStageHeadRows = batchedRequests * shortTargetRows
 // group, which adds a few percent to the 4-bit error, far inside head2Margin.
 func head4PlanScores(head *draftProjection, flat *mlx.Array) *mlx.Array {
 	rows, width := flat.Dim(0), flat.Dim(1)
-	switch headPlan(rows, mlx.KernelArchitecture()) {
+	plan := headPlan(rows, mlx.KernelArchitecture())
+	if probeHeadPlan != "" { // PROBE
+		plan = probeHeadPlan
+	}
+	if rows > shortTargetRows {
+		plan = "gemm"
+	}
+	switch plan {
 	case "scalar":
 		return head4Scores(flat, head.Weight, head.Scales, head.Biases, draftGroupSize)
 	case "lane":
@@ -46,11 +53,12 @@ func head4PlanScores(head *draftProjection, flat *mlx.Array) *mlx.Array {
 // twoStageHead gives rows of hidden the two-stage head: 4-bit scores for
 // every token, BF16 rescoring within the margin of each row's 4-bit k-th
 // score, -inf elsewhere, with the rescore softcapped at cap (0 for none).
-// Like Unembed's BF16 head, whose arithmetic the rescore repeats, it serves
-// blocks of at most shortTargetRows positions.
-func (m *targetModel) twoStageHead(hidden *mlx.Array, k int, cap float32) *mlx.Array {
+// Like Unembed's BF16 head, whose arithmetic the rescore repeats, a target
+// forward takes it for blocks of at most shortTargetRows positions; drafts
+// pass blockRows 0 for no per-block bound.
+func (m *targetModel) twoStageHead(hidden *mlx.Array, k int, cap float32, blockRows, maxRows int) *mlx.Array {
 	if m.ShortOutput == nil || m.Head4 == nil || hidden.NumDims() != 3 || k < 1 || k > 64 ||
-		hidden.Dim(1) > shortTargetRows || hidden.Dim(0)*hidden.Dim(1) > twoStageHeadRows {
+		(blockRows > 0 && hidden.Dim(1) > blockRows) || hidden.Dim(0)*hidden.Dim(1) > maxRows {
 		return nil
 	}
 	rows, tokens, width := hidden.Dim(0), hidden.Dim(1), hidden.Dim(2)
@@ -59,15 +67,23 @@ func (m *targetModel) twoStageHead(hidden *mlx.Array, k int, cap float32) *mlx.A
 	if scores == nil {
 		return nil
 	}
+	if ZZMark != nil { // PROBE
+		mlx.Eval(scores)
+		ZZMark("h_scores")
+	}
 	values, _ := topKValues(scores, k)
 	kth := values.Slice(mlx.Slice(), mlx.Slice(k-1, k)).Reshape(rows * tokens)
 	threshold := mlx.AddScalar(kth, float32(-head2Margin))
+	if ZZMark != nil { // PROBE
+		mlx.Eval(threshold)
+		ZZMark("h_topk")
+	}
 	logits := headRescore(scores, threshold, flat, m.ShortOutput.Weight, cap)
 	return logits.Reshape(rows, tokens, logits.Dim(1))
 }
 
 func (m *targetModel) twoStageLogits(hidden *mlx.Array, k int) *mlx.Array {
-	return m.twoStageHead(hidden, k, m.config.LogitCap)
+	return m.twoStageHead(hidden, k, m.config.LogitCap, shortTargetRows, twoStageHeadRows)
 }
 
 // UnembedTopK implements the runner's short-list gate: Unembed with every
@@ -77,9 +93,15 @@ func (m *targetModel) UnembedTopK(hidden *mlx.Array, k int) *mlx.Array {
 	return m.twoStageLogits(hidden, k)
 }
 
+// maxDraftHeadRows bounds the draft rows one two-stage head serves: eight
+// requests' 16-row blocks.
+const maxDraftHeadRows = 128
+
 // draftHead2 gives DFlash draft rows the two-stage head, with the attached
 // drafter's selector top-k (SetDraftSelectorTopK). Drafts only propose;
-// verification keeps the exact head.
+// verification keeps the exact head. A batch of draft blocks takes it too:
+// its rows' 4-bit scores then share one GEMM, so a row's proposal may depend
+// on its batch-mates, which no acceptance test reads.
 func (m *targetModel) draftHead2(hidden *mlx.Array) *mlx.Array {
-	return m.twoStageHead(hidden, m.draftSelectorK, 0)
+	return m.twoStageHead(hidden, m.draftSelectorK, 0, 0, maxDraftHeadRows)
 }

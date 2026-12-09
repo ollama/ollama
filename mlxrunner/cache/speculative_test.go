@@ -180,3 +180,105 @@ func TestSpeculativeBatchRetainsUnchangedRows(t *testing.T) {
 		})
 	})
 }
+
+// TestSpeculativeBatchDefersConv checks that a deferred convolution installs
+// each row's state after its accepted inputs, [prior; x][n : n+tail], from
+// a strided input view, and that the next batched Get reuses the selection.
+func TestSpeculativeBatchDefersConv(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		for _, layers := range []int{1, 2, 7} {
+			t.Logf("%d layers", layers)
+			deferConvLayers(t, layers)
+		}
+	})
+}
+
+func deferConvLayers(t *mlxtest.T, layerCount int) {
+	mlx.Scoped(func() {
+		const rows, tail, n = 4, 3, 4
+		starts := []int{5, 9, 2, 7}
+		accepted := []int{1, 2, 4, 3}
+		owners := make([][]*RecurrentCache, rows) // [row][layer]
+		priors := make([][]*mlx.Array, rows)
+		widths := make([]int, layerCount)
+		for l := range widths {
+			widths[l] = 8 + 16*(l%2)
+		}
+		cs := make([][]Cache, rows)
+		for i := range rows {
+			for l, width := range widths {
+				owner := NewRecurrentCache(tail, int32(width), 1, 1, 1)
+				defer owner.Free()
+				b := newKVBatch(0, starts[i])
+				h := owner.Get(b, mlx.DTypeBFloat16)
+				prior := mlx.AddScalar(mlx.MulScalar(mlx.Arange(0, float64(tail*width), 1, mlx.DTypeFloat32), float32(i+1)), float32(l)+0.5).AsType(mlx.DTypeBFloat16).Reshape(1, tail, width)
+				owner.Put(b, []*mlx.Array{prior}, []*mlx.Array{h.DeltaState()})
+				mlx.Eval(owner.State()...)
+				offsets := make([]int, n-1)
+				for j := range offsets {
+					offsets[j] = starts[i] + 1 + j
+				}
+				owner.PrepareSnapshots(offsets)
+				owners[i], priors[i], cs[i] = append(owners[i], owner), append(priors[i], prior), append(cs[i], owner)
+			}
+		}
+		layers, err := Batch(cs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := NewSpeculativeBatch(layers)
+		defer tx.Close()
+		seq := make([]int32, rows)
+		lens := make([]int32, rows)
+		for i := range seq {
+			seq[i], lens[i] = int32(starts[i]), n
+		}
+		b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, rows, n), SeqOffsets: seq, SeqQueryLens: lens}
+		xs := make([]*mlx.Array, layerCount)
+		for l, width := range widths {
+			layer := tx.Layers[l].(Recurrent)
+			h := layer.Get(b, mlx.DTypeBFloat16)
+			// x is a column view of a wider product, as attention passes it.
+			wide := mlx.AddScalar(mlx.Arange(0, float64(rows*n*2*width), 1, mlx.DTypeFloat32), float32(1000*l)).AsType(mlx.DTypeBFloat16).Reshape(rows, n, 2*width)
+			xs[l] = wide.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, width))
+			if !layer.(ConvDeferrer).DeferConv(b, h.ConvState(), xs[l]) {
+				t.Fatal("conv deferral declined")
+			}
+			if ForwardState(tx.Layers[l]) != nil {
+				t.Fatal("deferred layer reported forward state before acceptance")
+			}
+		}
+		selected := make([]int, rows)
+		for i := range selected {
+			selected[i] = starts[i] + accepted[i]
+		}
+		tx.Resolve(selected)
+		for i := range rows {
+			for l, o := range owners[i] {
+				window := mlx.Concatenate([]*mlx.Array{priors[i][l], xs[l].Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())}, 1)
+				want := window.Slice(mlx.Slice(), mlx.Slice(accepted[i], accepted[i]+tail), mlx.Slice())
+				if err := compareRowArrays(o.State()[0], want); err != nil {
+					t.Fatalf("layer %d row %d: %v", l, i, err)
+				}
+				if o.Offset() != selected[i] {
+					t.Fatalf("layer %d row %d offset %d, want %d", l, i, o.Offset(), selected[i])
+				}
+				if o.current() == nil {
+					t.Fatalf("layer %d row %d did not record the batched selection", l, i)
+				}
+			}
+		}
+		next, err := Batch(cs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for l := range widths {
+			if conv, _ := next[l].(*recurrentBatch).previous(mlx.DTypeBFloat16); conv == nil {
+				t.Fatalf("layer %d: the next batched Get would not reuse the selection", l)
+			}
+		}
+	})
+}

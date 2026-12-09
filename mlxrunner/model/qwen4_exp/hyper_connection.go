@@ -19,12 +19,15 @@ type hyperConnection struct {
 	// once at load: a forward that rebuilt it would launch a cast kernel per
 	// connection instead of reusing a constant.
 	Count *mlx.Array
+	// Count1 is Count as a [1] array for the fused kernels, set at load.
+	Count1 *mlx.Array
 }
 
 type hyperConnectionState struct {
 	residual *mlx.Array
 	normed   *mlx.Array
 	inject   *mlx.Array
+	packed   *mlx.Array
 }
 
 func loadHyperConnection(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string, withInjection bool, cfg *Config) (*hyperConnection, error) {
@@ -128,10 +131,15 @@ func expandStreams(x *mlx.Array, cfg *Config) *mlx.Array {
 func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array, hyperConnectionState) {
 	dims := residual.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
+	if B*L <= fusedMaxRows {
+		if branch, state, ok := h.prepareFused(residual, cfg); ok {
+			return branch, state
+		}
+	}
 	normed := h.Norm.Forward(residual, cfg.RMSNormEps)
-	var down, inject *mlx.Array
+	var down, inject, packed *mlx.Array
 	if h.PackedInput != nil {
-		packed := h.PackedInput.Forward(normed)
+		packed = h.PackedInput.Forward(normed)
 		down = packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(h.MixDownDim)))
 		inject = packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(int(h.MixDownDim), mlx.End))
 	} else {
@@ -140,10 +148,15 @@ func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array,
 	count := h.countFor(down.DType())
 	mixHidden := hyperConnectionSiLU(down, count)
 	mix := h.InputMixUp.Forward(mixHidden)
+	if !fuseNoMix && B*L <= fusedMaxRows && normed.DType() == mlx.DTypeBFloat16 && mix.DType() == mlx.DTypeBFloat16 {
+		if branch := hcMix(normed, mix, count, int(B*L), int(cfg.HCCount), int(cfg.HiddenSize), []int32{B, L, cfg.HiddenSize}); branch != nil {
+			return branch, hyperConnectionState{residual: residual, normed: normed, inject: inject, packed: packed}
+		}
+	}
 	mix = mlx.Reshape(mix, B, L, cfg.HCCount, cfg.HiddenSize)
 	streams := mlx.Reshape(normed, B, L, cfg.HCCount, cfg.HiddenSize)
 	branch := hyperConnectionMix(streams, mix, count)
-	return branch, hyperConnectionState{residual: residual, normed: normed, inject: inject}
+	return branch, hyperConnectionState{residual: residual, normed: normed, inject: inject, packed: packed}
 }
 
 // Inject broadcasts one branch result back into the residual streams. The
@@ -153,6 +166,9 @@ func (h *hyperConnection) Inject(state hyperConnectionState, branch *mlx.Array, 
 	dims := branch.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	logits := state.inject
+	if logits == nil && state.packed != nil && state.packed.Dim(state.packed.NumDims()-1) > int(h.MixDownDim) {
+		logits = state.packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(int(h.MixDownDim), mlx.End))
+	}
 	if logits == nil {
 		logits = h.BlockInject.Forward(state.normed)
 	}
@@ -184,6 +200,7 @@ type streamRMSNorm struct {
 	// and upload one per call.
 	Eps    float32
 	EpsArr *mlx.Array
+	Eps1   *mlx.Array
 }
 
 func loadStreamNorm(tensors map[string]*mlx.Array, name string, cfg *Config) (*streamRMSNorm, error) {

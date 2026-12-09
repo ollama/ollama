@@ -2,6 +2,7 @@ package inkling2
 
 import (
 	"math"
+	"strings"
 
 	"github.com/ollama/ollama/mlx"
 )
@@ -24,8 +25,9 @@ import (
 // layout gives the same result from element reads.
 
 // controllerRows bounds the rows one short controller launch keeps in
-// registers. Larger row counts take several tiles.
-const controllerRows = 8
+// registers: a verification tree of up to sixteen rows reads each weight
+// once. Larger row counts take several tiles.
+const controllerRows = 16
 
 // controllerViewHeader reads the row and slot strides of a [..., (slots,)
 // width] input whose leading axes merge into one row axis, and checks the
@@ -77,7 +79,13 @@ func loopControllerDown(input *mlx.Array, inputs int, message *mlx.Array, first,
 		weight.Dim(0) != count || weight.Dim(2) != 2*width || weight.Dim(1)%columns != 0 {
 		return nil
 	}
-	rank, tile := weight.Dim(1), min(rows, controllerRows)
+	rank, tile := weight.Dim(1), min(rows, controllerDownTile)
+	if probeLCCols > 0 && rank%probeLCCols == 0 { // PROBE
+		columns = probeLCCols
+	}
+	if probeLCTile > 0 { // PROBE
+		tile = min(rows, probeLCTile)
+	}
 	out, launched := loopControllerDownKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{input, message, weight},
 		Ints: []mlx.KernelIntArg{
@@ -114,9 +122,21 @@ func loopControllerDownConfig(architecture string) int {
 		// 1-3% faster than the fused controllers.
 		return 0
 	}
-	// Four values beat one or two at 1-8 rows on M5 Max.
+	if generation >= 17 {
+		// One value per threadgroup, over tiles of controllerDownTile rows,
+		// spreads a controller's 64 outputs over enough threadgroups to fill
+		// the GPU: on M5 Ultra four values per threadgroup over 16-row tiles
+		// took 48 us per 16-row launch against 16.
+		return 1
+	}
+	// Older GPUs keep the four values per threadgroup tuned before M5 Ultra
+	// was measured.
 	return 4
 }
+
+// controllerDownTile is the rows one loopControllerDown threadgroup computes.
+// Each row's sums run in the same order whatever the tile holds.
+const controllerDownTile = 4
 
 // loopControllerGate returns the gated inputs [count, rows, width] in FP32
 // from compressed [count, rows, rank] and FP32 gates [count, rank, 2*width],
@@ -151,7 +171,19 @@ func loopControllerGateLaunch(input *mlx.Array, inputs int, message *mlx.Array, 
 		uint64(count)*uint64(rows)*uint64(width) > math.MaxInt32 {
 		return nil, nil
 	}
-	scaled, perGroup, squaresShape, dtype := 0, min(rows, controllerRows), []int32{1}, mlx.DTypeFloat32
+	// One row per threadgroup for short forwards: the rank-long gate
+	// products leave a multi-row group too few threadgroups to fill the GPU.
+	// On M5 Ultra a 16-row step's gates took 13 us against 58 with sixteen
+	// rows per group. Prefill rows share each gate load sixteen ways
+	// instead: a 4-prompt 1k-token joint prefill took 652 ms against 685.
+	// Each row's sums run in the same order either way.
+	scaled, perGroup, squaresShape, dtype := 0, 1, []int32{1}, mlx.DTypeFloat32
+	if rows > controllerRows {
+		perGroup = controllerRows
+	}
+	if probeLCGroup > 0 { // PROBE
+		perGroup = min(rows, probeLCGroup)
+	}
 	if norm != nil {
 		if norm.DType() != mlx.DTypeFloat32 || norm.Size() != count*width {
 			return nil, nil
@@ -426,6 +458,12 @@ if (Scaled) {
 // loopControllerGateNorm, the sums are scaled by that row's inverse RMS.
 // The result [rows, N] is BF16. It returns nil when the Metal kernel cannot run.
 func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]int, weight, scales, biases, squares *mlx.Array, epsilon float32) *mlx.Array {
+	return groupedShortMatmulFor(x, rows, rowStride, groupStride, ends, weight, scales, biases, squares, epsilon, false)
+}
+
+// groupedShortMatmulFor is groupedShortMatmul; batchedQ8 runs an 8-bit
+// weight on the matrix units (see batchedTensorQ8).
+func groupedShortMatmulFor(x *mlx.Array, rows, rowStride, groupStride int, ends [2]int, weight, scales, biases, squares *mlx.Array, epsilon float32, batchedQ8 bool) *mlx.Array {
 	if !mlx.MetalIsAvailable() || x == nil || weight == nil || weight.NumDims() != 2 ||
 		(x.DType() != mlx.DTypeFloat32 && x.DType() != mlx.DTypeBFloat16) || rows < 1 {
 		return nil
@@ -467,8 +505,28 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 		// The unscaled kernel binds weight in the squares slot but never reads it.
 		squares = weight
 	}
+	if scales == nil {
+		if result := tensorGroupedMatmul(x, rows, rowStride, groupStride, ends, weight, squares, scaled, partials, epsilon); result != nil {
+			return result
+		}
+	} else if batchedQ8 {
+		if result := tensorGroupedMatmulQ8(x, rows, rowStride, groupStride, ends, weight, scales, biases, squares, scaled, partials, epsilon); result != nil {
+			return result
+		}
+	}
 	const simdgroups = 8
 	tile := min(rows, controllerRows)
+	if probeRowTile > 0 { // PROBE
+		tile = min(rows, probeRowTile)
+	}
+	if probeRowPad >= 0 { // PROBE: INK_ROWPAD=-1 keeps the row count
+		tile = shortRowsCompiled(tile)
+	}
+	perSimdgroup := shortColumns(tile)
+	if ends[0]%perSimdgroup != 0 || ends[1]%perSimdgroup != 0 {
+		perSimdgroup = 1
+	}
+	span := simdgroups * perSimdgroup
 	inputs := []*mlx.Array{x, squares, weight}
 	if scales != nil {
 		inputs = append(inputs, scales, biases)
@@ -479,6 +537,7 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 			{Name: "Rows", Value: tile},
 			{Name: "Total", Value: rows},
 			{Name: "Width", Value: width},
+			{Name: "Columns", Value: perSimdgroup},
 			{Name: "RowStride", Value: rowStride},
 			{Name: "GroupStride", Value: groupStride},
 			{Name: "End0", Value: ends[0]},
@@ -488,7 +547,7 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 			{Name: "EpsBits", Value: int(math.Float32bits(epsilon))},
 		},
 		Outputs:     []mlx.KernelOutput{{Name: "grouped_short_matmul", Shape: []int32{int32(rows), int32(columns)}, DType: mlx.DTypeBFloat16}},
-		Grid:        [3]int{(columns + simdgroups - 1) / simdgroups * 32 * simdgroups, (rows + tile - 1) / tile, 1},
+		Grid:        [3]int{(columns + span - 1) / span * 32 * simdgroups, (rows + tile - 1) / tile, 1},
 		ThreadGroup: [3]int{32 * simdgroups, 1, 1},
 	})
 	if !ok {
@@ -501,7 +560,7 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 // separate products for rows.
 func groupedShortMatmulRuns(rows int, architecture string) bool {
 	generation, _ := mlx.AppleGPU(architecture)
-	if generation == 16 && rows > controllerRows {
+	if generation == 16 && rows > 8 {
 		// M4 Pro computes 8-row products below its bandwidth; there the
 		// scaled epilogue cost 12% per tile, and two tiles made a two-request
 		// n8 forward 1.2% slower than the separate products.
@@ -515,31 +574,43 @@ func groupedShortMatmulRuns(rows int, architecture string) bool {
 const groupedShortMatmulSource = `
 const uint columns = weight_shape[0];
 const uint lane = thread_index_in_simdgroup;
-const uint col = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup;
-if (col >= columns) return;
+const uint first = (threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup) * Columns;
+if (first >= columns) return;
 const uint base = threadgroup_position_in_grid.y * Rows;
-const uint group = col < End0 ? 0 : col < End1 ? 1 : 2;
+// A SIMD group's columns share one group: the launch keeps Columns dividing
+// both group ends.
+const uint group = first < End0 ? 0 : first < End1 ? 1 : 2;
 auto xs = x + group * GroupStride + base * RowStride;
-const device bfloat16_t* w = weight + size_t(col) * Width;
-float acc[Rows] = {};
+float acc[Columns][Rows] = {};
 for (uint k0 = 0; k0 < Width; k0 += 256) {
     const uint k = k0 + lane * 8;
     if (k >= Width) continue;
-    float wv[8];
-    load8(w + k, wv);
+    // Each column's weights, then each row read once for all of them: every
+    // (column, row) sum still runs over k in order.
+    float wv[Columns][8];
+    for (uint c = 0; c < Columns; ++c) {
+        const uint col = min(first + c, columns - 1);
+        GROUPED_WEIGHT_LOAD
+    }
     for (uint m = 0; m < Rows && base + m < Total; ++m) {
         float xv[8];
         load8(xs + m * RowStride + k, xv);
-        for (uint j = 0; j < 8; ++j) acc[m] = fma(xv[j], wv[j], acc[m]);
+        for (uint c = 0; c < Columns; ++c) {
+            for (uint j = 0; j < 8; ++j) acc[c][m] = fma(xv[j], wv[c][j], acc[c][m]);
+        }
     }
 }
 for (uint m = 0; m < Rows && base + m < Total; ++m) {
-    float sum = simd_sum(acc[m]);
+    float inverse = 1.0f;
     if (Scaled) {
         float s = simd_sum(lane < Partials ? float(squares[(group * Total + base + m) * Partials + lane]) : 0.0f);
-        sum *= metal::precise::rsqrt(s / float(Width) + as_type<float>(EpsBits));
+        inverse = metal::precise::rsqrt(s / float(Width) + as_type<float>(EpsBits));
     }
-    if (lane == 0) y[(base + m) * columns + col] = bfloat(sum);
+    for (uint c = 0; c < Columns; ++c) {
+        float sum = simd_sum(acc[c][m]);
+        if (Scaled) sum *= inverse;
+        if (lane == 0 && first + c < columns) y[(base + m) * columns + first + c] = bfloat(sum);
+    }
 }
 `
 
@@ -547,5 +618,6 @@ var groupedShortMatmulKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "inkling2_grouped_short_matmul",
 	Inputs:  []string{"x", "squares", "weight"},
 	Outputs: []string{"y"},
-	Metal:   mlx.KernelSource{Header: load8Header, Source: groupedShortMatmulSource},
+	Metal: mlx.KernelSource{Header: load8Header, Source: strings.Replace(groupedShortMatmulSource, "GROUPED_WEIGHT_LOAD",
+		"load8(weight + size_t(col) * Width + k, wv[c]);", 1)},
 })

@@ -22,6 +22,9 @@ type linearAttention struct {
 	DtBias     *mlx.Array
 	ALog       *mlx.Array
 	AExp       *mlx.Array
+
+	// Load-time constants of the fused decode kernel (gdn_fused.go).
+	GDNScale, GDNEps, ConvW2 *mlx.Array
 }
 
 func loadLinearAttention(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string) (*linearAttention, error) {
@@ -70,12 +73,21 @@ var linearAttentionOutputGate = mlx.Compile2(
 )
 
 func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, cfg *Config) *mlx.Array {
+	return a.Out.Forward(a.forwardGated(x, b, c, cfg))
+}
+
+// forwardGated is Forward before the output projection: the gated
+// linear-attention output [B, L, Hv*Dv].
+func (a *linearAttention) forwardGated(x *mlx.Array, b *batch.Batch, c cache.Layer, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
 
 	qkv := a.QKV.Forward(x)
 	z := mlx.Reshape(a.Z.Forward(x), B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
+	if y := a.forwardFused(b, c, x, qkv, z, cfg); y != nil {
+		return y
+	}
 	ba := mlx.Concatenate([]*mlx.Array{a.B.Forward(x), a.A.Forward(x)}, -1)
 
 	convTail := cfg.LinearConvKernelDim - 1
@@ -101,9 +113,8 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 	// Qwen 4 uses a sigmoid Gated DeltaNet output gate rather than the SiLU
 	// gate used by Qwen3.5.
 	out = linearAttentionOutputGate(out.AsType(outType), z)
-	out = a.Out.Forward(mlx.Reshape(out, B, L, valueDim))
 	if recurrent != nil {
 		recurrent.Put(b, convState, deltaState)
 	}
-	return out
+	return mlx.Reshape(out, B, L, valueDim)
 }

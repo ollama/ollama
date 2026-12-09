@@ -29,33 +29,44 @@ var shortMatmulQ8Kernel = mlx.NewKernel(mlx.KernelSpec{
 	Outputs: []string{"y"},
 	Metal: mlx.KernelSource{Header: load8Header + q8Header, Source: `
 const uint columns = weight_shape[0];
+// Rows is a power of two at least Total, the row count, which bounds the
+// loops through base, a run-time zero: compiled for Total alone, the loops
+// unroll poorly.
+const uint base = threadgroup_position_in_grid.y * Rows;
 const uint lane = thread_index_in_simdgroup;
-const uint col = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup;
-if (col >= columns) return;
-const device uint32_t* w = weight + size_t(col) * (Width / 4);
-const device bfloat16_t* s = scales + size_t(col) * (Width / 64);
-const device bfloat16_t* b = biases + size_t(col) * (Width / 64);
-float acc[Rows] = {};
+const uint first = (threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup) * Columns;
+if (first >= columns) return;
+float acc[Columns][Rows] = {};
 for (uint k0 = 0; k0 < Width; k0 += 256) {
     const uint k = k0 + lane * 8;
     if (k >= Width) continue;
-    float wv[8];
-    load8q(w + k / 4, float(s[k / 64]), float(b[k / 64]), wv);
-    for (uint m = 0; m < Rows; ++m) {
+    // Each column's weights, then each row read once for all of them: every
+    // (column, row) sum still runs over k in order.
+    float wv[Columns][8];
+    for (uint c = 0; c < Columns; ++c) {
+        const uint col = min(first + c, columns - 1);
+        load8q(weight + size_t(col) * (Width / 4) + k / 4, float(scales[size_t(col) * (Width / 64) + k / 64]),
+            float(biases[size_t(col) * (Width / 64) + k / 64]), wv[c]);
+    }
+    for (uint m = 0; m < Rows && base + m < Total; ++m) {
         float xv[8];
         load8(x + m * Width + k, xv);
-        for (uint j = 0; j < 8; ++j) acc[m] = fma(xv[j], wv[j], acc[m]);
+        for (uint c = 0; c < Columns; ++c) {
+            for (uint j = 0; j < 8; ++j) acc[c][m] = fma(xv[j], wv[c][j], acc[c][m]);
+        }
     }
 }
-for (uint m = 0; m < Rows; ++m) {
-    float sum = simd_sum(acc[m]);
-    if (lane == 0) y[m * columns + col] = OutT(sum);
+for (uint c = 0; c < Columns; ++c) {
+    for (uint m = 0; m < Rows && base + m < Total; ++m) {
+        float sum = simd_sum(acc[c][m]);
+        if (lane == 0 && first + c < columns) y[m * columns + first + c] = OutT(sum);
+    }
 }
 `},
 })
 
 // shortMatmulQ8 is ShortMatmul for an 8-bit affine weight [N, K/4]
-// (uint32) with BF16 scales and biases [N, K/64], for up to eight rows of x
+// (uint32) with BF16 scales and biases [N, K/64], for up to shortMatmulRows rows of x
 // [rows, K]. It returns nil when the kernel cannot run.
 func shortMatmulQ8(x, weight, scales, biases *mlx.Array) *mlx.Array {
 	if !mlx.MetalIsAvailable() || x == nil || x.NumDims() != 2 || weight.NumDims() != 2 || weight.DType() != mlx.DTypeUint32 ||
@@ -64,7 +75,7 @@ func shortMatmulQ8(x, weight, scales, biases *mlx.Array) *mlx.Array {
 		return nil
 	}
 	rows, width, columns := x.Dim(0), x.Dim(1), weight.Dim(0)
-	if rows < 1 || rows > 8 || width%256 != 0 || weight.Dim(1)*4 != width || scales.Dim(1)*64 != width ||
+	if rows < 1 || rows > shortMatmulRows || width%256 != 0 || weight.Dim(1)*4 != width || scales.Dim(1)*64 != width ||
 		uint64(weight.Size()) > math.MaxUint32 {
 		return nil
 	}
@@ -73,12 +84,13 @@ func shortMatmulQ8(x, weight, scales, biases *mlx.Array) *mlx.Array {
 		out = mlx.DTypeFloat32
 	}
 	const simdgroups = 8
+	span := simdgroups * shortColumns(rows)
 	result, ok := shortMatmulQ8Kernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs:      []*mlx.Array{x, weight, scales, biases},
 		DTypes:      []mlx.KernelDTypeArg{{Name: "OutT", DType: out}},
-		Ints:        []mlx.KernelIntArg{{Name: "Rows", Value: rows}, {Name: "Width", Value: width}},
+		Ints:        []mlx.KernelIntArg{{Name: "Rows", Value: shortRowsCompiled(rows)}, {Name: "Total", Value: rows}, {Name: "Width", Value: width}, {Name: "Columns", Value: shortColumns(rows)}},
 		Outputs:     []mlx.KernelOutput{{Name: "short_matmul_q8", Shape: []int32{int32(rows), int32(columns)}, DType: out}},
-		Grid:        [3]int{(columns + simdgroups - 1) / simdgroups * 32 * simdgroups, 1, 1},
+		Grid:        [3]int{(columns + span - 1) / span * 32 * simdgroups, 1, 1},
 		ThreadGroup: [3]int{32 * simdgroups, 1, 1},
 	})
 	if !ok {
@@ -93,8 +105,6 @@ var groupedShortMatmulQ8Kernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "inkling2_grouped_short_matmul_q8",
 	Inputs:  []string{"x", "squares", "weight", "scales", "biases"},
 	Outputs: []string{"y"},
-	Metal: mlx.KernelSource{Header: load8Header + q8Header, Source: strings.Replace(strings.Replace(groupedShortMatmulSource,
-		"const device bfloat16_t* w = weight + size_t(col) * Width;",
-		"const device uint32_t* w = weight + size_t(col) * (Width / 4);\nconst device bfloat16_t* sc = scales + size_t(col) * (Width / 64);\nconst device bfloat16_t* bi = biases + size_t(col) * (Width / 64);", 1),
-		"load8(w + k, wv);", "load8q(w + k / 4, float(sc[k / 64]), float(bi[k / 64]), wv);", 1)},
+	Metal: mlx.KernelSource{Header: load8Header + q8Header, Source: strings.Replace(groupedShortMatmulSource, "GROUPED_WEIGHT_LOAD",
+		"load8q(weight + size_t(col) * (Width / 4) + k / 4, float(scales[size_t(col) * (Width / 64) + k / 64]), float(biases[size_t(col) * (Width / 64) + k / 64]), wv[c]);", 1)},
 })

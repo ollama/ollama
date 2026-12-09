@@ -74,8 +74,10 @@ type Model struct {
 	Layers      []*Layer
 	OutputMixer *hyperConnection
 	LMHead      nn.LinearLayer
-	MTP         *MTPHead
-	Vision      *qwen3_5.VisionAdapter
+	// DraftHead is the MTP draft's cheaper head (draft_head.go), or nil.
+	DraftHead nn.LinearLayer
+	MTP       *MTPHead
+	Vision    *qwen3_5.VisionAdapter
 
 	*Config
 	tok             *tokenizer.Tokenizer
@@ -160,6 +162,7 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
 		return fmt.Errorf("load MTP: %w", err)
 	}
+	m.prepareFused()
 	m.Vision, err = qwen3_5.NewVisionAdapter(m.configData, tensors, qwen3_5.VisionAdapterConfig{
 		HiddenSize:   m.HiddenSize,
 		RopeDim:      m.RopeDim,
@@ -356,13 +359,15 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) *mlx.Array {
 	branch, state := l.AttentionConnection.Prepare(x, cfg)
 	if l.Linear != nil {
-		branch = l.Linear.Forward(branch, b, c, cfg)
+		x = l.AttentionConnection.injectProjection(state, l.Linear.Out, l.Linear.forwardGated(branch, b, c, cfg), cfg)
 	} else {
-		branch = l.Attention.Forward(branch, b, c, side, rope, cfg)
+		x = l.AttentionConnection.injectProjection(state, l.Attention.OProj, l.Attention.forwardGated(branch, b, c, side, rope, cfg), cfg)
 	}
-	x = l.AttentionConnection.Inject(state, branch, cfg)
 
 	branch, state = l.MLPConnection.Prepare(x, cfg)
+	if out := l.MoE.forwardInject(branch, l.MLPConnection, state, cfg); out != nil {
+		return out
+	}
 	branch = l.MoE.Forward(branch, cfg)
 	return l.MLPConnection.Inject(state, branch, cfg)
 }

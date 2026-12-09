@@ -39,6 +39,48 @@ type RecurrentCache struct {
 	headKDim  int
 
 	snapshots pendingSnapshots
+
+	// batched is set while the live state is one row of a batched forward's
+	// states, so the next batched Get can reuse them without a copy.
+	batched *batchedRecurrent
+}
+
+// batchedRecurrent records that a cache's live state is row row of conv and
+// delta, the states a batched Put of group's rows produced. convRef and
+// deltaRef are the live handles it then stored, so any later change of the
+// live state is detected.
+type batchedRecurrent struct {
+	group             *recurrentGroup
+	row               int
+	conv, delta       *mlx.Array
+	convRef, deltaRef *mlx.Array
+}
+
+// recurrentGroup identifies one batched Put across its rows.
+type recurrentGroup struct{ rows int }
+
+// current reports whether the live state is still the batched row recorded.
+func (c *RecurrentCache) current() *batchedRecurrent {
+	if b := c.batched; b != nil && c.convState == b.convRef && c.deltaState == b.deltaRef {
+		return b
+	}
+	return nil
+}
+
+// setBatched records the batched states the live state is row row of, or
+// forgets them when group is nil.
+func (c *RecurrentCache) setBatched(group *recurrentGroup, row int, conv, delta *mlx.Array) {
+	if old := c.batched; old != nil {
+		c.scope.Discard(old.conv)
+		c.scope.Discard(old.delta)
+		c.batched = nil
+	}
+	if group == nil {
+		return
+	}
+	b := &batchedRecurrent{group: group, row: row, conv: conv.Clone(), delta: delta.Clone(), convRef: c.convState, deltaRef: c.deltaState}
+	c.scope.Attach(b.conv, b.delta)
+	c.batched = b
 }
 
 // PrepareSnapshots schedules snapshot capture. Recurrent state is cumulative;
@@ -146,6 +188,7 @@ func (c *RecurrentCache) Put(b *batch.Batch, convStates, deltaStates []*mlx.Arra
 	if len(convStates) != len(deltaStates) || len(convStates) == 0 {
 		panic(fmt.Sprintf("recurrent cache: %d conv / %d delta boundary states", len(convStates), len(deltaStates)))
 	}
+	c.setBatched(nil, 0, nil, nil)
 
 	start := c.offset
 	splits := c.SnapshotSplits(int(b.SeqQueryLens[0]))
@@ -244,7 +287,13 @@ func (c *RecurrentCache) Snapshot(fromOffset int) Snapshot {
 
 	// Page-out snapshots go straight to the trie and never ride State, so
 	// schedule the eval here instead of through the batched State eval.
-	snap := newRecurrentSnapshot(c.convState, c.deltaState, c.offset, c.needsCompact)
+	conv, delta := c.convState, c.deltaState
+	if b := c.current(); b != nil {
+		// A row view would pin its peers' states in the trie; copy the row.
+		index := mlx.FromValues([]int32{int32(b.row)}, 1)
+		conv, delta = b.conv.TakeAxis(index, 0), b.delta.TakeAxis(index, 0)
+	}
+	snap := newRecurrentSnapshot(conv, delta, c.offset, c.needsCompact)
 	mlx.AsyncEval(snap.convState, snap.deltaState)
 	return snap
 }
@@ -265,6 +314,7 @@ func (c *RecurrentCache) Restore(snapshot Snapshot, target int) bool {
 		return false
 	}
 
+	c.setBatched(nil, 0, nil, nil)
 	mlx.Scoped(func() {
 		c.convState = c.setState(c.convState, snap.convState)
 		c.deltaState = c.setState(c.deltaState, snap.deltaState)
@@ -292,6 +342,7 @@ func (c *RecurrentCache) Split(snapshot Snapshot, at int) (Snapshot, Snapshot) {
 func (c *RecurrentCache) Free() {
 	c.scope.Close()
 	c.convState, c.deltaState = nil, nil
+	c.batched = nil
 	c.offset = 0
 	c.needsCompact = false
 	c.snapshots = pendingSnapshots{}

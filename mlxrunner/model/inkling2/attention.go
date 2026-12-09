@@ -107,6 +107,13 @@ func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.B
 	// The fused attention reproduces compiledAttentionGate's rounding, so it may
 	// replace the gate only where that gate runs.
 	compiledGate := mlx.MetalIsAvailable() && gate.DType() == dtype
+	if zzStubAtt && tokens <= 16 { // PROBE: timing upper bound only
+		dep := mlx.Sum(q.Reshape(rows, q.Size()/rows), -1, true).Reshape(rows, 1, 1).AsType(gate.DType())
+		if history != nil && probeStubAttHistory {
+			dep = mlx.Add(dep, mlx.Sum(history.K().Reshape(1, history.K().Size()), -1, true).Reshape(1, 1, 1).AsType(gate.DType()))
+		}
+		return a.output(mlx.Add(gate, mlx.MulScalar(dep, 0)), deferOutput)
+	}
 	if compiledGate {
 		if gated := gatedShortAttention(b, q, table, sink, gate, history, a.window, scale); gated != nil {
 			return a.output(gated, deferOutput)
@@ -153,16 +160,15 @@ func (a selfAttention) inputsConv(qp, kp, vp, tokenTau *mlx.Array, b *batch.Batc
 		a.QueryScale == nil || a.RelativeScale == nil || a.PositionProjection == nil {
 		return
 	}
-	if rows != 1 || qp.Dim(2) != a.Projection.Weight.Dim(0) || qp.DType() != mlx.DTypeBFloat16 ||
-		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
+	if rows < 1 || qp.Dim(2) != a.Projection.Weight.Dim(0) || qp.DType() != mlx.DTypeBFloat16 {
 		return
 	}
 	kRec, ok := keyCache.(cache.Recurrent)
-	if !ok {
+	if !ok || !liveSplits(kRec, b, tokens) {
 		return
 	}
 	vRec, ok := valueCache.(cache.Recurrent)
-	if !ok {
+	if !ok || !liveSplits(vRec, b, tokens) {
 		return
 	}
 	qRows, kRows := a.QueryRows.Weight.Dim(0), a.KeyRows.Weight.Dim(0)
@@ -325,7 +331,27 @@ func relativeSDPA(b *batch.Batch, q, k, v, table, sink *mlx.Array, history *nn.K
 			selectRow := func(x *mlx.Array) *mlx.Array {
 				return x.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
 			}
-			output[i] = relativeSDPA(b.Row(i), selectRow(q), nil, nil, selectRow(table), selectRow(sink), row, window, scale, nil)
+			// A padded row whose history holds only its live tokens attends as
+			// those tokens would alone. Histories that also hold the padding
+			// take the single-row trim below.
+			rowBatch, width, live := b.Row(i), q.Dim(2), int(b.SeqQueryLens[i])
+			trim := func(x *mlx.Array) *mlx.Array { return x }
+			if !history.LiveRows() {
+				live = width
+			}
+			if live < width {
+				rowBatch = &batch.Batch{InputIDs: rowBatch.InputIDs.Slice(mlx.Slice(), mlx.Slice(0, live)), SeqOffsets: rowBatch.SeqOffsets, SeqQueryLens: rowBatch.SeqQueryLens}
+				trim = func(x *mlx.Array) *mlx.Array {
+					if x == nil || x.Dim(2) != width {
+						return x
+					}
+					return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, live), mlx.Slice())
+				}
+			}
+			output[i] = relativeSDPA(rowBatch, trim(selectRow(q)), nil, nil, trim(selectRow(table)), trim(selectRow(sink)), row, window, scale, nil)
+			if live < width {
+				output[i] = mlx.PadConstant(output[i], []int{2}, []int{0}, []int{width - live})
+			}
 		}
 		return mlx.Concatenate(output, 0)
 	}

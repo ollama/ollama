@@ -58,8 +58,8 @@ func TestKernelDeviceTuning(t *testing.T) {
 			"applegpu_g14s": {0, [2]bool{true, true}},
 			"applegpu_g15d": {4, [2]bool{true, true}},
 			"applegpu_g16s": {0, [2]bool{true, false}},
-			"applegpu_g17s": {4, [2]bool{true, true}},
-			"applegpu_g17d": {4, [2]bool{true, true}},
+			"applegpu_g17s": {1, [2]bool{true, true}},
+			"applegpu_g17d": {1, [2]bool{true, true}},
 		} {
 			got := controller{loopControllerDownConfig(arch), [2]bool{groupedShortMatmulRuns(8, arch), groupedShortMatmulRuns(16, arch)}}
 			if got != want {
@@ -124,7 +124,11 @@ func TestKernelDeviceTuning(t *testing.T) {
 			{"applegpu_g16s", 16, "gemm"},
 			{"applegpu_g14d", 28, "gemm"},
 			{"applegpu_g17s", 0, ""},
-			{"applegpu_g17s", 33, ""},
+			{"applegpu_g17s", 9, "gemm"},
+			{"applegpu_g17s", 16, "gemm"},
+			{"applegpu_g17s", twoStageHeadRows, "gemm"},
+			{"applegpu_g17s", twoStageHeadRows + 1, ""},
+			{"applegpu_g16s", 9, "gemm"},
 		} {
 			if got := headPlan(tc.rows, tc.arch); got != tc.want {
 				t.Errorf("%s rows %d: %q, want %q", tc.arch, tc.rows, got, tc.want)

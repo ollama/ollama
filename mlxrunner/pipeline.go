@@ -224,19 +224,9 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 		p.spec.settle(mlx.FromValues(tokens[p.processed:p.processed+1], 1))
 		return false, err
 	}
-	if len(tokens)-p.processed <= 1 {
+	n := p.nextChunk()
+	if n == 0 {
 		return true, nil
-	}
-	var n int
-	if plan := p.session.prefill; len(plan) > 0 {
-		i, atEnd := slices.BinarySearch(plan, p.position)
-		if atEnd {
-			i++
-		}
-		n = plan[i] - p.position
-	} else {
-		chunk := min(prefillChunkSize(), len(tokens)-p.processed-1)
-		n = p.media.extendChunk(p.position, chunk, len(p.session.inputs)-1)
 	}
 	var captureErr error
 	mlx.Scoped(func() {
@@ -284,6 +274,97 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 	logutil.TraceContext(ctx, "mlx prompt forward", "processed", p.processed, "total", len(tokens), "tokens", n, "memory", mlx.Memory{})
 	mlx.ClearCache()
 	return len(tokens)-p.processed <= 1, nil
+}
+
+// nextChunk is the length of the cursor's next prompt chunk, or 0 when only
+// the decode seed remains.
+func (p *prefillCursor) nextChunk() int {
+	tokens := p.session.remaining
+	if len(tokens)-p.processed <= 1 {
+		return 0
+	}
+	if plan := p.session.prefill; len(plan) > 0 {
+		i, atEnd := slices.BinarySearch(plan, p.position)
+		if atEnd {
+			i++
+		}
+		return plan[i] - p.position
+	}
+	chunk := min(prefillChunkSize(), len(tokens)-p.processed-1)
+	return p.media.extendChunk(p.position, chunk, len(p.session.inputs)-1)
+}
+
+// joinable reports whether the cursor's next chunk of n tokens can share a
+// forward with other requests' chunks: text only, with no per-row layout.
+func (p *prefillCursor) joinable(n int) bool {
+	return n > 0 && p.grounding == nil && len(p.media.rowLayout()) == 0 && !p.media.overlaps(p.position, n)
+}
+
+// jointPrefill runs the next chunk of every cursor, of widths[i] tokens, in
+// one forward over the requests' target caches, padding shorter chunks at
+// their ends. The model computes each row as its own prefill would, so the
+// rows match their separate chunks bit for bit while the weights are read
+// once. It returns false, having run nothing, where the caches cannot batch.
+func jointPrefill(r *Runner, cursors []*prefillCursor, targets [][]cache.Cache, widths []int) bool {
+	layers, err := cache.Batch(targets)
+	if err != nil {
+		slog.Debug("joint prefill unavailable", "error", err)
+		return false
+	}
+	n := slices.Max(widths)
+	mlx.Scoped(func() {
+		ids := make([]int32, 0, len(cursors)*n)
+		offsets, lengths := make([]int32, len(cursors)), make([]int32, len(cursors))
+		for i, p := range cursors {
+			ids = append(ids, p.session.remaining[p.processed:p.processed+widths[i]]...)
+			ids = append(ids, make([]int32, n-widths[i])...)
+			offsets[i], lengths[i] = int32(p.position), int32(widths[i])
+		}
+		inputs := mlx.FromValues(ids, len(cursors), n)
+		b := &batch.Batch{InputIDs: inputs, SeqOffsets: offsets, SeqQueryLens: lengths}
+		zzStop := probeTailProfStart(slices.Max(widths)) // PROBE
+		zzT0 := time.Now()                               // PROBE
+		forward := mlx.ScopedArrays(func() []*mlx.Array {
+			_, auxHidden := r.Model.Forward(b, layers)
+			return []*mlx.Array{auxHidden}
+		})
+		var state []*mlx.Array
+		for _, p := range cursors {
+			for _, c := range p.session.caches {
+				if c != nil {
+					state = append(state, c.State()...)
+				}
+			}
+		}
+		zzT1 := time.Now() // PROBE
+		// A chunk with another after it in every request leaves its forward
+		// running: the host builds that next chunk meanwhile.
+		more := !probeNoAsyncChunk // PROBE switch
+		for i, p := range cursors {
+			more = more && p.processed+widths[i] < len(p.session.remaining)-1
+		}
+		if more {
+			mlx.AsyncEval(state...)
+		} else {
+			mlx.Eval(state...)
+		}
+		zzStop() // PROBE
+		if probeJointTime { // PROBE
+			fmt.Printf("jointprefill widths %v build %.1f ms eval %.1f ms\n", widths, time.Since(zzT0).Seconds()*1e3-time.Since(zzT1).Seconds()*1e3, time.Since(zzT1).Seconds()*1e3)
+		}
+		for i, p := range cursors {
+			row, live := mlx.Slice(i, i+1), mlx.Slice(0, widths[i])
+			p.spec.committed(inputs.Slice(row, live), forward[0].Slice(row, live, mlx.Slice()), p.position, nil)
+			p.media.free(p.position + widths[i])
+		}
+	})
+	for i, p := range cursors {
+		p.processed += widths[i]
+		p.position += widths[i]
+		slog.Info("Prompt processing progress", "processed", p.processed, "total", len(p.session.remaining), "joint", len(cursors))
+	}
+	mlx.ClearCache()
+	return true
 }
 
 func (p *prefillCursor) seed() *mlx.Array {

@@ -91,6 +91,9 @@ func headPlan(rows int, architecture string) string {
 			return "scalar"
 		}
 		return "gemm"
+	case rows > 8:
+		// Unmeasured past eight rows elsewhere.
+		return ""
 	case generation == 16:
 		return "lane"
 	}

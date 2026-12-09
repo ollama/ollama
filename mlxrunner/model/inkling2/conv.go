@@ -21,8 +21,7 @@ func (s shortConv) forward(x, dynamic *mlx.Array, b *batch.Batch, layerCache cac
 	rows, tokens, channels := x.Dim(0), x.Dim(1), x.Dim(2)
 	taps := s.Weight.Dim(0)
 	tail := taps - 1
-	if recurrent, ok := layerCache.(cache.Recurrent); ok && mlx.MetalIsAvailable() &&
-		!slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
+	if recurrent, ok := layerCache.(cache.Recurrent); ok && mlx.MetalIsAvailable() && liveSplits(recurrent, b, tokens) {
 		terms := taps + 1
 		if dynamic != nil {
 			terms += taps
@@ -64,8 +63,7 @@ func (s shortConv) forward(x, dynamic *mlx.Array, b *batch.Batch, layerCache cac
 // the convolution's launch where it can.
 func (s shortConv) forwardAdd(x, residual *mlx.Array, dtype mlx.DType, b *batch.Batch, layerCache cache.Layer) *mlx.Array {
 	tokens := x.Dim(1)
-	if recurrent, ok := layerCache.(cache.Recurrent); ok && mlx.MetalIsAvailable() &&
-		!slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
+	if recurrent, ok := layerCache.(cache.Recurrent); ok && mlx.MetalIsAvailable() && liveSplits(recurrent, b, tokens) {
 		history := recurrent.Get(b, x.DType())
 		scale := float32(1 / math.Sqrt(float64(s.Weight.Dim(0)+1)))
 		if sum, next := shortConvolutionAdd(history.ConvState(), x, s.Weight, residual, scale, dtype); sum != nil {
@@ -76,6 +74,27 @@ func (s shortConv) forwardAdd(x, residual *mlx.Array, dtype mlx.DType, b *batch.
 	return sumFP32(residual, s.forward(x, nil, b, layerCache), dtype)
 }
 
+// liveSplits reports whether the fused convolutions can serve b: every row
+// fills the forward, or the cache splits at each padded row's live length.
+// The kernels' final state then belongs only to full rows; putConvStates cuts
+// a padded row's state at its split from the live inputs, and the padding's
+// outputs, which no live output reads, are discarded.
+func liveSplits(recurrent cache.Recurrent, b *batch.Batch, tokens int) bool {
+	var splits []int
+	for _, n := range b.SeqQueryLens {
+		if int(n) == tokens {
+			continue
+		}
+		if splits == nil {
+			splits = recurrent.SnapshotSplits(tokens)
+		}
+		if !slices.Contains(splits, int(n)) {
+			return false
+		}
+	}
+	return true
+}
+
 // putConvStates stores a kernel's final conv state. A forward with snapshot
 // splits, such as draft verification, also stores the state after each split:
 // the trailing inputs of [state; x] through it. A split at or past the state's
@@ -84,6 +103,14 @@ func (s shortConv) forwardAdd(x, residual *mlx.Array, dtype mlx.DType, b *batch.
 // Longer forwards copy them out, so a held snapshot does not keep the whole
 // forward's input alive.
 func putConvStates(recurrent cache.Recurrent, b *batch.Batch, history *nn.RecurrentHistory, x, next *mlx.Array) {
+	// A speculative batch selects each row's state after acceptance from
+	// the prior states and inputs, rather than keeping one per boundary.
+	if d, ok := recurrent.(cache.ConvDeferrer); ok && !probeNoConvDefer && d.DeferConv(b, history.ConvState(), x) { // PROBE switch
+		zzDeferCount(true, ok) // PROBE
+		return
+	} else {
+		zzDeferCount(false, ok) // PROBE
+	}
 	splits := recurrent.SnapshotSplits(x.Dim(1))
 	states := make([]*mlx.Array, 0, len(splits)+1)
 	if len(splits) > 0 {
@@ -124,7 +151,7 @@ func convTapArgs(window, x, weight, perToken *mlx.Array) []*mlx.Array {
 	if perToken != nil {
 		terms += taps
 	}
-	args := []*mlx.Array{x, mlx.FromValue(float32(1 / math.Sqrt(float64(terms))))}
+	args := []*mlx.Array{x, mlx.Scalar(float32(1 / math.Sqrt(float64(terms))))}
 	for tap := range taps {
 		start := tap
 		coef := weight.Slice(mlx.Slice(tap, tap+1), mlx.Slice())

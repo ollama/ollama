@@ -23,6 +23,9 @@ type Array struct {
 
 func New(name string) *Array {
 	t := &Array{name: name}
+	if opCounting { // PROBE
+		opCount(name)
+	}
 	currentScope.take(t)
 	liveArrays++
 	return t
@@ -121,6 +124,9 @@ func (t *Array) Set(other *Array) {
 }
 
 func (t *Array) Clone() *Array {
+	if opCounting { // PROBE
+		opCloning = true
+	}
 	tt := New(t.name)
 	mlxCheck(C.mlx_array_set(&tt.ctx, t.ctx))
 	return tt

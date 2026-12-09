@@ -2,6 +2,8 @@ package mlxrunner
 
 import (
 	"fmt"
+	"github.com/ollama/ollama/mlxrunner/model/inkling2"
+	"os"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -17,7 +19,7 @@ const dflashPendingFlushTokens = 256
 const dflash2Depth = 7
 
 // dflashBatchSelector advances independent selector states together. Each choose
-// call receives one candidate row per request. Results follow BlockSelector.Select:
+// call receives an equal, contiguous run of candidate rows per request. Results follow BlockSelector.Select:
 // candidate IDs may be nil only for probabilities in full vocabulary order.
 type dflashBatchSelector interface {
 	SelectBatch(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array)
@@ -170,7 +172,34 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	}
 	var candidates *draftCandidates
 	mlx.ScopedArrays(func() []*mlx.Array {
-		hidden, _ := spec.draft.Forward(d.prepareBlock(current, n), cache.Layers(spec.targets), cache.Layers(spec.draftKV))
+		zzb := d.prepareBlock(current, n)                   // PROBE
+		rprof.mark("p_prepare")                             // PROBE
+		inkling2.ZZMark2 = rprof.mark                       // PROBE
+		hidden, _ := spec.draft.Forward(zzb, cache.Layers(spec.targets), cache.Layers(spec.draftKV))
+		inkling2.ZZMark2 = nil                              // PROBE
+		if !probeRoundSync { // PROBE switch
+			// The GPU runs the draft layer while the host builds the head
+			// and the selection.
+			mlx.AsyncEval(hidden)
+		}
+		rprof.mark("p_forward")                             // PROBE
+		if probeRoundSync { // PROBE
+			rprof.mark("d_build")
+			if path := os.Getenv("INK_DRAFTGRAPH"); path != "" && !probeDraftGraphDone {
+				probeDraftGraphDone = true
+				mlx.PrintGraphTo(path, hidden)
+			}
+			mlx.Eval(hidden)
+			rprof.mark("d_fwd_gpu")
+			inkling2.ZZMark = rprof.mark
+			defer func() { inkling2.ZZMark = nil }()
+			h := hidden.Slice(mlx.Slice(), mlx.Slice(1, n+1), mlx.Slice())
+			l := spec.draft.Unembed(h)
+			mlx.Eval(l)
+			rprof.mark("d_head_gpu")
+			candidates = d.selectCandidates(h, l, current)
+			return candidates.Arrays()
+		}
 		candidates = d.selectBlock(hidden, current, n)
 		return candidates.Arrays()
 	})
@@ -203,31 +232,60 @@ func (d *dflashDraftSession) prepareBlock(current *mlx.Array, n int) *batch.Batc
 }
 
 // proposeDFlashBatch shares the forward and vocabulary projection, while each
-// row keeps its own selector sampling stream and rollback boundary.
-func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n int) []*draftCandidates {
+// row keeps its own selector sampling stream and rollback boundary. The
+// forward drafts n masks; only the first selected are projected and proposed.
+func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n, selected int) []*draftCandidates {
 	spec := sessions[0].drafter.spec
 	draft := spec.draft.(dflashBatchModel)
 	candidates := make([]*draftCandidates, len(sessions))
-	mlx.ScopedAsyncEval(func() []*mlx.Array {
+	defer bprof.mark("d_async") // PROBE
+	scoped := mlx.ScopedAsyncEval
+	if probeSyncProf { // PROBE
+		scoped = mlx.ScopedEval
+	}
+	scoped(func() []*mlx.Array {
+		bprof.mark("d_pre") // PROBE
 		rows := make([]*batch.Batch, len(sessions))
 		caches := make([][]cache.Cache, len(sessions))
 		for i, session := range sessions {
 			rows[i] = session.prepareBlock(current[i], n)
 			caches[i] = session.drafter.spec.draftKV
 		}
-		hidden := draft.ForwardBatch(rows, caches).Slice(mlx.Slice(), mlx.Slice(1, n+1), mlx.Slice())
+		bprof.mark("d_prepare") // PROBE
+		hidden := draft.ForwardBatch(rows, caches).Slice(mlx.Slice(), mlx.Slice(1, selected+1), mlx.Slice())
+		bprof.mark("d_forward")            // PROBE
+		dump := probeOpDump(len(sessions)) // PROBE
+		if dump != nil {                   // PROBE
+			dump.graph(hidden)
+		}
+		if probeSyncProf { // PROBE
+			mlx.Eval(hidden)
+			bprof.mark("d_fwd_gpu") // PROBE
+		}
+		dump.cut("forward") // PROBE
 		logits := spec.draft.Unembed(hidden)
+		if probeSyncProf { // PROBE
+			mlx.Eval(logits)
+			bprof.mark("d_unembed")
+		}
+		dump.cut("unembed") // PROBE
 		if selector, ok := draft.(dflashBatchSelector); ok {
 			anchor := mlx.Concatenate(current, 0)
 			tokens, ids, probabilities := selector.SelectBatch(hidden, logits, anchor, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 				tokens, distributions := make([]*mlx.Array, len(sessions)), make([]*mlx.Array, len(sessions))
+				// Each request owns an equal, contiguous run of candidate rows.
+				per := ids.Dim(0) / len(sessions)
 				for i, session := range sessions {
-					row := mlx.Slice(i, i+1)
+					row := mlx.Slice(i*per, (i+1)*per)
 					tokens[i], distributions[i] = spec.r.selectorChoice(session.drafter.spec.slotID,
 						ids.Slice(row, mlx.Slice()), scores.Slice(row, mlx.Slice()))
 				}
 				return mlx.Concatenate(tokens, 0), mlx.Concatenate(distributions, 0)
 			})
+			if probeSyncProf { // PROBE
+				mlx.Eval(tokens, probabilities)
+				bprof.mark("d_select")
+			}
 			var arrays []*mlx.Array
 			for i := range sessions {
 				row := mlx.Slice(i, i+1)
