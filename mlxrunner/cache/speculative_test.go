@@ -274,6 +274,10 @@ func deferConvLayers(t *mlxtest.T, rows, layerCount int) {
 				}
 			}
 		}
+		if rows == 1 {
+			// A single request's caches are not wrapped in a batch.
+			return
+		}
 		next, err := Batch(cs)
 		if err != nil {
 			t.Fatal(err)
