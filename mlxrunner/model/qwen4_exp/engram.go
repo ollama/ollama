@@ -6,6 +6,7 @@ import (
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
@@ -179,9 +180,30 @@ func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
 	return result
 }
 
+// gateValue runs the gate and value path the Engram forwards share: the key
+// and query projections, the gate they score, the gated value projection and
+// the conv input it norms.
+func (p *PLE) gateValue(embeddings, streams *mlx.Array, B, L int32, cfg *Config) (value, convInput *mlx.Array) {
+	key := mlx.Reshape(p.KeyProj.Forward(embeddings), B, L, cfg.HCCount, cfg.HiddenSize)
+	key = p.NormKey.Forward(key, cfg.RMSNormEps)
+	query := p.NormQuery.Forward(streams, cfg.RMSNormEps)
+	gate := mlx.DivScalar(mlx.Sum(mlx.Mul(key, query), -1, false), float32(math.Sqrt(float64(cfg.HiddenSize))))
+	gate = mlx.Mul(mlx.Maximum(gate.Abs(), mlx.NewScalarArray(1e-6)).Sqrt(), gate.Sign())
+	gate = mlx.ExpandDims(mlx.Sigmoid(gate), -1)
+
+	value = mlx.ExpandDims(p.ValueProj.Forward(embeddings), 2)
+	value = mlx.Mul(gate, value)
+	convInput = p.NormConv.Forward(value, cfg.RMSNormEps)
+	convInput = mlx.Reshape(convInput, B, L, cfg.HCCount*cfg.HiddenSize)
+	return value, convInput
+}
+
 // Forward implements the published Engram dataflow against the checkpoint's
 // fused four-stream projections and split embedding table.
 func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens engramState, cfg *Config) *mlx.Array {
+	if rows, ok := tokens.(cache.RowCaches); ok && b.Packed() {
+		return p.forwardRagged(hidden, b, rows.RowCaches(), cfg)
+	}
 	dims := hidden.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	streams := mlx.Reshape(hidden, B, L, cfg.HCCount, cfg.HiddenSize)
@@ -190,21 +212,59 @@ func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens engramState, cfg
 	embeddings := p.lookup(hashes)
 	embeddings = mlx.Reshape(embeddings, B, L, cfg.HiddenSize)
 
-	key := mlx.Reshape(p.KeyProj.Forward(embeddings), B, L, cfg.HCCount, cfg.HiddenSize)
-	key = p.NormKey.Forward(key, cfg.RMSNormEps)
-	query := p.NormQuery.Forward(streams, cfg.RMSNormEps)
-	gate := mlx.DivScalar(mlx.Sum(mlx.Mul(key, query), -1, false), float32(math.Sqrt(float64(cfg.HiddenSize))))
-	gate = mlx.Mul(mlx.Maximum(gate.Abs(), mlx.NewScalarArray(1e-6)).Sqrt(), gate.Sign())
-	gate = mlx.ExpandDims(mlx.Sigmoid(gate), -1)
-
-	value := mlx.ExpandDims(p.ValueProj.Forward(embeddings), 2)
-	value = mlx.Mul(gate, value)
-	convInput := p.NormConv.Forward(value, cfg.RMSNormEps)
-	convInput = mlx.Reshape(convInput, B, L, cfg.HCCount*cfg.HiddenSize)
+	value, convInput := p.gateValue(embeddings, streams, B, L, cfg)
 	convHistory := tokens.getConvHistory(b, convInput.DType())
 	conv := p.Conv.Forward(mlx.Concatenate([]*mlx.Array{convHistory, convInput}, 1))
 	conv = mlx.Reshape(mlx.SiLU(conv), B, L, cfg.HCCount, cfg.HiddenSize)
 
 	tokens.put(b, inputIDs, convInput)
 	return mlx.Reshape(mlx.Add(value, conv), B, L, cfg.HCCount*cfg.HiddenSize).AsType(hidden.DType())
+}
+
+// forwardRagged runs a packed forward's request-owned parts per request: the
+// n-gram hashes read each request's own token segment and history row, and
+// the convolution starts from its own conv tail, landing in its own cache
+// exactly as its solo forward would. The embedding lookup, projections, gate
+// and the value path stay packed over the concatenated rows.
+func (p *PLE) forwardRagged(hidden *mlx.Array, b *batch.Batch, rows []cache.Cache, cfg *Config) *mlx.Array {
+	dims := hidden.Dims()
+	B, L := int32(dims[0]), int32(dims[1])
+	streams := mlx.Reshape(hidden, B, L, cfg.HCCount, cfg.HiddenSize)
+
+	engrams := make([]*engramCache, len(rows))
+	rowIDs := make([]*mlx.Array, len(rows))
+	for i, row := range rows {
+		engram := row.(*engramCache)
+		bi := b.Row(i)
+		rowIDs[i] = bi.InputIDs.AsType(mlx.DTypeInt64)
+		engrams[i] = engram
+	}
+	embeddings := p.lookupRagged(b, engrams, cfg)
+	embeddings = mlx.Reshape(embeddings, B, L, cfg.HiddenSize)
+
+	value, convInput := p.gateValue(embeddings, streams, B, L, cfg)
+
+	convs := make([]*mlx.Array, len(engrams))
+	for i, engram := range engrams {
+		bi := b.Row(i)
+		row := b.RowSlice(convInput, i, 1)
+		convHistory := engram.getConvHistory(bi, convInput.DType())
+		conv := p.Conv.Forward(mlx.Concatenate([]*mlx.Array{convHistory, row}, 1))
+		convs[i] = mlx.Reshape(mlx.SiLU(conv), 1, int32(row.Dim(1)), cfg.HCCount, cfg.HiddenSize)
+		engram.put(bi, rowIDs[i], row)
+	}
+	conv := mlx.Concatenate(convs, 1)
+
+	return mlx.Reshape(mlx.Add(value, conv), B, L, cfg.HCCount*cfg.HiddenSize).AsType(hidden.DType())
+}
+
+// lookupRagged gathers a packed forward's embedding rows: each request's own
+// n-gram hashes, concatenated like the packed rows and gathered through the
+// lookup the solo path uses.
+func (p *PLE) lookupRagged(b *batch.Batch, engrams []*engramCache, cfg *Config) *mlx.Array {
+	rowHashes := make([]*mlx.Array, len(engrams))
+	for i, engram := range engrams {
+		rowHashes[i], _ = p.hashes(b.Row(i), engram.get(b.Row(i)), cfg)
+	}
+	return p.lookup(mlx.Concatenate(rowHashes, 1))
 }

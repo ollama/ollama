@@ -109,6 +109,10 @@ func (d *fakeMTPDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
 
 func (d *fakeMTPDraft) NewCaches() []cache.Cache { return nil }
 
+// AttendsTargetHistory matches the real cacheless MTP drafts: the anchor
+// validation above reads the target's history, so the fake declares it.
+func (d *fakeMTPDraft) AttendsTargetHistory() bool { return true }
+
 func (d *fakeMTPDraft) Forward(b *batch.Batch, target, _ []cache.Layer) (hidden, auxHidden *mlx.Array) {
 	if len(target) > 0 {
 		if attention, ok := target[len(target)-1].(cache.Attention); ok {
@@ -1451,7 +1455,7 @@ func TestMTPBatchPreservesSamplingAndPendingWrites(t *testing.T) {
 						}
 					}
 					beforeCalls := len(heads[1].batches)
-					got := shared.proposeMTP(shared.slots, controller)
+					got := shared.proposeMTP(shared.slots, controller, nil)
 					if len(got) != 3 || got[shared.slots[3]] != nil {
 						t.Fatalf("round%d candidate rows=%d", round, len(got))
 					}
@@ -1488,12 +1492,13 @@ func TestMTPBatchPreservesSamplingAndPendingWrites(t *testing.T) {
 						t.Fatal("equal-length flushes not shared")
 					}
 				}
-				for i := 1; i < 3; i++ {
-					shared.slots[i].request.output.limit = depth
-				}
+				// A row whose budget is spent to the draft, or will be by the
+				// results it holds, stays on the ordinary path.
+				shared.slots[1].request.output.limit = depth + 1
+				shared.slots[2].request.output.limit = depth
 				before := len(heads[1].batches)
-				if shared.proposeMTP(shared.slots, controller) != nil || len(heads[1].batches) != before {
-					t.Fatal("singleton should keep ordinary path")
+				if shared.proposeMTP(shared.slots, controller, map[*batchSlot]int{shared.slots[1]: 1}) != nil || len(heads[1].batches) != before {
+					t.Fatal("a row within a draft of its budget joined a shared proposal")
 				}
 			})
 		}

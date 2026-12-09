@@ -614,7 +614,7 @@ func TestDFlashBatchPreservesSamplingAndBudgets(t *testing.T) {
 				for i := range 2 {
 					historyScores[i] = together.r.Sampler.SpeculativeScores(together.slots[i].id, mlx.Zeros(mlx.DTypeFloat32, 1, mtpTestVocab), nil).Floats()
 				}
-				got := together.proposeDFlash(together.slots, controller)
+				got := together.proposeDFlash(together.slots, controller, nil)
 				if len(got) != 2 || got[together.slots[2]] != nil {
 					t.Fatalf("round %d proposed %d rows, want only the two full-budget rows", round, len(got))
 				}
@@ -693,7 +693,7 @@ func TestDFlashBatchPreservesSamplingAndBudgets(t *testing.T) {
 				t.Fatalf("short-budget row was modified: offset %d pending %d outstanding %v", short.ctxOffset, short.pendingCount, short.blockOutstanding)
 			}
 			together.slots[1].request.output.limit = depth
-			if got := together.proposeDFlash(together.slots, controller); got != nil || len(drafts[1].batches) != 2 {
+			if got := together.proposeDFlash(together.slots, controller, nil); got != nil || len(drafts[1].batches) != 2 {
 				t.Fatal("singleton proposal should stay on the ordinary path")
 			}
 		})

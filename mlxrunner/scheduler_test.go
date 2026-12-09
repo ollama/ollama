@@ -388,6 +388,10 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 							if fixedDepth && (!req.spec.fixedDepth || req.spec.limit != dflash2Depth) {
 								t.Fatalf("slot %d lost DFlash2 depth: fixed=%t limit=%d", slot.id, req.spec.fixedDepth, req.spec.limit)
 							}
+							// The scheduler defers a verified round's rollback
+							// under the next draft; the committed chain these
+							// assertions walk is what remains once it has run.
+							req.spec.drainRollback()
 							// Every target write follows the request's own token chain,
 							// even across speculative rejection, join, leave and cancel.
 							want := slices.Clone(req.request.Tokens)

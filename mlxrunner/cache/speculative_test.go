@@ -3,6 +3,7 @@ package cache
 import (
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -47,11 +48,11 @@ func TestSpeculativeBatchOwnsSelectedRows(t *testing.T) {
 					dt := mlx.Zeros(mlx.DTypeBFloat16, Hv)
 					a := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, Hv), .2)
 					y, end, inputs := nn.GatedDeltaForReplay(b, packed, ba, dt, a, nn.WithRecurrentHistory(h))
-					conv := make([]*mlx.Array, L)
-					for i := range conv {
-						conv[i] = mlx.AddScalar(h.ConvState(), float32(i+1))
-					}
-					c.PutReplay(b, conv, end, inputs)
+					window := mlx.Concatenate([]*mlx.Array{
+						h.ConvState(),
+						mlx.AddScalar(mlx.Zeros(mlx.DTypeBFloat16, B, L, 3), .125),
+					}, 1)
+					c.PutReplay(b, window, end, inputs)
 					return []*mlx.Array{y}
 				})
 				mlx.Eval(out...)
@@ -170,7 +171,7 @@ func TestSpeculativeBatchRetainsUnchangedRows(t *testing.T) {
 				DtBias: mlx.Zeros(mlx.DTypeFloat32, 1), AExp: mlx.Zeros(mlx.DTypeFloat32, 1),
 				Prior: history.DeltaState(), ValidLengths: []int32{4, 4},
 			}
-			layer.PutReplay(b, []*mlx.Array{history.ConvState(), history.ConvState(), history.ConvState(), history.ConvState()}, history.DeltaState(), inputs)
+			layer.PutReplay(b, mlx.Zeros(mlx.DTypeFloat32, 2, 5, 3), history.DeltaState(), inputs)
 			tx.Resolve([]int{2, 2})
 			for i, owner := range owners {
 				if owner.PrepareCompaction() == nil {
@@ -178,5 +179,107 @@ func TestSpeculativeBatchRetainsUnchangedRows(t *testing.T) {
 				}
 			}
 		})
+	})
+}
+
+// TestSpeculativeBatchPackedRows pins a packed forward's per-request
+// deferral: each row's conv states, end state and inputs stay separate, and
+// the resolve installs each row's own selection — a row kept at its
+// pre-forward state, one rolled back through its replayed scan, and one fully
+// accepted — landing each owner on its own offset.
+func TestSpeculativeBatchPackedRows(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const convTail, convDim, Hv, Dv, Dk = 2, 12, 1, 4, 4
+		lengths := []int{2, 4, 3}
+		owners, bundles := make([]*RecurrentCache, len(lengths)), make([][]Cache, len(lengths))
+		prime := make([]*mlx.Array, len(lengths))
+		for i, n := range lengths {
+			owners[i] = NewRecurrentCache(convTail, convDim, Hv, Dv, Dk)
+			bundles[i] = []Cache{owners[i]}
+			defer owners[i].Free()
+			rb := newKVBatch(0, 1)
+			h := owners[i].Get(rb, mlx.DTypeFloat32)
+			prime[i] = mlx.AddScalar(h.DeltaState(), float32(i+1))
+			owners[i].Put(rb, []*mlx.Array{mlx.AddScalar(h.ConvState(), float32(i+1))}, []*mlx.Array{prime[i]})
+			offsets := make([]int, n-1)
+			for j := range offsets {
+				offsets[j] = 2 + j
+			}
+			owners[i].PrepareSnapshots(offsets)
+		}
+		layers, err := Batch(bundles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec := NewSpeculativeBatch(layers)
+		c, ok := spec.Layers[0].(PackedRecurrentReplay)
+		if !ok {
+			t.Fatal("packed recurrent layer missing its per-row deferral")
+		}
+		offsets, lens := make([]int32, len(lengths)), make([]int32, len(lengths))
+		for i, n := range lengths {
+			offsets[i], lens[i] = 1, int32(n)
+		}
+		b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 9), SeqOffsets: offsets, SeqQueryLens: lens}
+		windows, end, inputs := make([]*mlx.Array, len(lengths)), make([]*mlx.Array, len(lengths)), make([]nn.GatedDeltaReplay, len(lengths))
+		// Each window column carries its own value, so the tail at boundary n
+		// — columns [n, n+convTail) — is distinguishable per boundary.
+		windowColumn := func(i, c int) float32 { return float32(100*(i+1) + c) }
+		for i, n := range lengths {
+			rows := make([]float32, convTail+n)
+			for c := range rows {
+				rows[c] = windowColumn(i, c)
+			}
+			window := make([]float32, len(rows)*convDim)
+			for c, value := range rows {
+				for d := range convDim {
+					window[c*convDim+d] = value
+				}
+			}
+			windows[i] = mlx.FromValues(window, 1, convTail+n, convDim)
+			end[i] = mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 1, Hv, Dv, Dk), float32(i+1)*7)
+			inputs[i] = nn.GatedDeltaReplay{
+				Packed:       mlx.Zeros(mlx.DTypeFloat32, 1, n, convDim),
+				BA:           mlx.Zeros(mlx.DTypeFloat32, 1, n, 2*Hv),
+				DtBias:       mlx.Zeros(mlx.DTypeFloat32, Hv),
+				AExp:         mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, Hv), .2),
+				Prior:        prime[i],
+				ValidLengths: []int32{int32(n)},
+			}
+		}
+		c.PutReplayRows(b, windows, end, inputs)
+		spec.Resolve([]int{1, 4, 4})
+		for _, owner := range owners {
+			mlx.Eval(owner.State()...)
+		}
+		// Row 0 kept its pre-forward state; row 1 replayed its scan to its
+		// second boundary; row 2 fully accepted its forward-end state.
+		if got := owners[0].Offset(); got != 1 {
+			t.Fatalf("kept row offset = %d, want 1", got)
+		}
+		if !slices.Equal(prime[0].Floats(), owners[0].State()[1].Floats()) {
+			t.Fatal("kept row's delta state changed")
+		}
+		if got := owners[1].Offset(); got != 4 {
+			t.Fatalf("replayed row offset = %d, want 4", got)
+		}
+		if got := owners[1].State()[1].Dims(); !slices.Equal(got, prime[1].Dims()) {
+			t.Fatalf("replayed row state shape %v, want %v", got, prime[1].Dims())
+		}
+		if got := owners[2].Offset(); got != 4 {
+			t.Fatalf("accepted row offset = %d, want 4", got)
+		}
+		wantConv := make([]float32, convTail*convDim)
+		for k := range convTail {
+			for d := range convDim {
+				wantConv[k*convDim+d] = windowColumn(2, lengths[2]+k)
+			}
+		}
+		if !slices.Equal(wantConv, owners[2].State()[0].Floats()) {
+			t.Fatalf("accepted row's conv state is not its forward-end boundary: %v, want %v", owners[2].State()[0].Floats(), wantConv)
+		}
+		if !slices.Equal(end[2].Floats(), owners[2].State()[1].Floats()) {
+			t.Fatal("accepted row's delta state is not its forward-end state")
+		}
 	})
 }
