@@ -54,6 +54,11 @@ type LlmRequest struct {
 	// explicitly requested.
 	useMMapAuto bool
 
+	// evictVRAMOnly is set when pre-flight eviction is triggered solely by
+	// discrete GPU VRAM pressure (not unified memory or host RAM pressure),
+	// so CPU-only runners are skipped during eviction selection.
+	evictVRAMOnly bool
+
 	shift *bool
 }
 
@@ -357,6 +362,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					// More than one loaded model, so we have to see if the
 					// new one fits
 					logutil.Trace("loading additional model", "model", pending.model.ModelPath)
+					pending.evictVRAMOnly = false
 					needEvict := s.loadFn(pending, systemInfo, gpus, true)
 					if !needEvict {
 						slog.Debug("new model fits with existing models, loading")
@@ -375,7 +381,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						continue
 					}
 
-					runnerToExpire = s.findRunnerToUnload()
+					runnerToExpire = s.findRunnerToUnloadFiltered(pending.evictVRAMOnly)
 				}
 
 				if runnerToExpire == nil {
@@ -600,7 +606,32 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 				// Use 80% of free memory as threshold to leave headroom.
 				if predictedForLoad > freeMemory*80/100 {
-					slog.Info("llama-server model predicted to exceed available memory, evicting",
+					placementGpus := gpusForPlacement(loadGpus, launchOpts)
+					hostRAMPressure := systemInfo.FreeMemory > 0 && predictedForLoad > systemInfo.FreeMemory*80/100
+					vramOnly := allDiscreteGPUs(placementGpus) && !hasDeviceLibrary(placementGpus, "metal") && !systemLimited && !hostRAMPressure
+					if vramOnly && !s.hasGPUBackedRunnerLocked() {
+						slog.Info("llama-server model exceeds discrete VRAM but only CPU-only models are loaded; skipping eviction",
+							"predicted", format.HumanBytes2(predictedForLoad),
+							"predicted_num_ctx", predictedCtx,
+							"num_batch", launchOpts.NumBatch,
+							"available", format.HumanBytes2(freeMemory),
+							"gpu_free", format.HumanBytes2(gpuFreeMemory),
+							"system_free", format.HumanBytes2(systemInfo.FreeMemory))
+					} else {
+						req.evictVRAMOnly = vramOnly
+						slog.Info("llama-server model predicted to exceed available memory, evicting",
+							"predicted", format.HumanBytes2(predictedForLoad),
+							"predicted_num_ctx", predictedCtx,
+							"num_batch", launchOpts.NumBatch,
+							"available", format.HumanBytes2(freeMemory),
+							"gpu_free", format.HumanBytes2(gpuFreeMemory),
+							"system_free", format.HumanBytes2(systemInfo.FreeMemory),
+							"system_limited", systemLimited)
+						s.loadedMu.Unlock()
+						return true
+					}
+				} else {
+					slog.Info("llama-server model fits alongside existing models",
 						"predicted", format.HumanBytes2(predictedForLoad),
 						"predicted_num_ctx", predictedCtx,
 						"num_batch", launchOpts.NumBatch,
@@ -608,17 +639,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						"gpu_free", format.HumanBytes2(gpuFreeMemory),
 						"system_free", format.HumanBytes2(systemInfo.FreeMemory),
 						"system_limited", systemLimited)
-					s.loadedMu.Unlock()
-					return true
 				}
-				slog.Info("llama-server model fits alongside existing models",
-					"predicted", format.HumanBytes2(predictedForLoad),
-					"predicted_num_ctx", predictedCtx,
-					"num_batch", launchOpts.NumBatch,
-					"available", format.HumanBytes2(freeMemory),
-					"gpu_free", format.HumanBytes2(gpuFreeMemory),
-					"system_free", format.HumanBytes2(systemInfo.FreeMemory),
-					"system_limited", systemLimited)
 			}
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
@@ -1725,11 +1746,37 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 	}
 }
 
+func isCPUOnlyRunner(r *runnerRef) bool {
+	if r == nil || r.vramSize > 0 {
+		return false
+	}
+	if r.Options != nil && r.Options.NumGPU == 0 {
+		return true
+	}
+	return r.totalSize > 0
+}
+
+func (s *Scheduler) hasGPUBackedRunnerLocked() bool {
+	for _, r := range s.loaded {
+		if !isCPUOnlyRunner(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // findRunnerToUnload finds a runner to unload to make room for a new model
 func (s *Scheduler) findRunnerToUnload() *runnerRef {
+	return s.findRunnerToUnloadFiltered(false)
+}
+
+func (s *Scheduler) findRunnerToUnloadFiltered(vramOnly bool) *runnerRef {
 	s.loadedMu.Lock()
 	runnerList := make([]*runnerRef, 0, len(s.loaded))
 	for _, r := range s.loaded {
+		if vramOnly && isCPUOnlyRunner(r) {
+			continue
+		}
 		runnerList = append(runnerList, r)
 	}
 	s.loadedMu.Unlock()
