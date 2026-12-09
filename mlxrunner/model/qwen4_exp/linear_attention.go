@@ -69,6 +69,28 @@ var linearAttentionOutputGate = mlx.Compile2(
 	mlx.Shapeless(),
 )
 
+// project computes one forward's qkv and z projections and the concatenated
+// beta/alpha projection, which all read x: one rows launch that writes the
+// beta/alpha pair into a single buffer when every weight is MXFP8 or
+// unquantized BF16, per weight through mxfp8Project otherwise.
+func (a *linearAttention) project(x *mlx.Array) (qkv, z, ba *mlx.Array) {
+	slots := [4]*mxfp8RowsSlot{
+		rowsSlot(a.QKV, 0, 0),
+		rowsSlot(a.Z, 1, 0),
+		rowsSlot(a.B, 2, 0),
+		rowsSlot(a.A, 2, int(a.B.OutputDim())),
+	}
+	if outs := projectMulti(x, slots); outs != nil {
+		return outs[0], outs[1], outs[2]
+	}
+	return a.perWeightProject(x)
+}
+
+func (a *linearAttention) perWeightProject(x *mlx.Array) (qkv, z, ba *mlx.Array) {
+	return mxfp8Project(a.QKV, x), mxfp8Project(a.Z, x),
+		mlx.Concatenate([]*mlx.Array{a.B.Forward(x), a.A.Forward(x)}, -1)
+}
+
 func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, cfg *Config) *mlx.Array {
 	if rows, ok := c.(cache.RowCaches); ok && b.Packed() {
 		return a.forwardRagged(x, b, c, rows.RowCaches(), cfg)
@@ -77,9 +99,8 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 	B, L := int32(dims[0]), int32(dims[1])
 	valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
 
-	qkv := a.QKV.Forward(x)
-	z := mlx.Reshape(a.Z.Forward(x), B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
-	ba := mlx.Concatenate([]*mlx.Array{a.B.Forward(x), a.A.Forward(x)}, -1)
+	qkv, z, ba := a.project(x)
+	z = mlx.Reshape(z, B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
 
 	convTail := cfg.LinearConvKernelDim - 1
 	options := []nn.RecurrentOption{nn.WithConvSiLU()}
@@ -123,7 +144,7 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 	// Qwen 4 uses a sigmoid Gated DeltaNet output gate rather than the SiLU
 	// gate used by Qwen3.5.
 	out = linearAttentionOutputGate(out.AsType(outType), z)
-	out = a.Out.Forward(mlx.Reshape(out, B, L, valueDim))
+	out = mxfp8Project(a.Out, mlx.Reshape(out, B, L, valueDim))
 	if canDefer {
 		deferred.PutReplay(b, window, end, replay)
 	} else if recurrent != nil {
