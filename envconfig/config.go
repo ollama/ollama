@@ -222,8 +222,10 @@ var (
 	KvCacheType = String("OLLAMA_KV_CACHE_TYPE")
 	// KvCacheDir selects the MLX persistent conversation-cache directory.
 	KvCacheDir = String("OLLAMA_KV_CACHE_DIR")
-	// KvCacheSize overrides its automatic disk capacity in bytes; zero disables it.
-	KvCacheSize = String("OLLAMA_KV_CACHE_SIZE")
+	// KvCacheDiskSize overrides automatic disk capacity; zero disables persistence.
+	KvCacheDiskSize = String("OLLAMA_KV_CACHE_DISK_SIZE")
+	// KvCacheDiskTTL bounds how long an unused disk checkpoint is retained.
+	KvCacheDiskTTL = String("OLLAMA_KV_CACHE_DISK_TTL")
 	// KvCachePolicy selects balanced, lean or warm idle-memory retention.
 	KvCachePolicy = String("OLLAMA_KV_CACHE_POLICY")
 	// NoHistory disables readline history.
@@ -323,8 +325,9 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_GO_TEMPLATE":          {"OLLAMA_GO_TEMPLATE", GoTemplate(true), "Enable Modelfile TEMPLATE based rendering when available"},
 		"OLLAMA_FLASH_ATTENTION":      {"OLLAMA_FLASH_ATTENTION", FlashAttention(false), "Enabled flash attention"},
 		"OLLAMA_KV_CACHE_TYPE":        {"OLLAMA_KV_CACHE_TYPE", KvCacheType(), "Quantization type for the K/V cache (default: f16)"},
+		"OLLAMA_KV_CACHE_DISK_TTL":    {"OLLAMA_KV_CACHE_DISK_TTL", KvCacheDiskTTL(), "MLX conversation disk-cache expiration (default: 24h)"},
 		"OLLAMA_KV_CACHE_DIR":         {"OLLAMA_KV_CACHE_DIR", KvCacheDir(), "MLX conversation cache directory (default: OS user cache directory)"},
-		"OLLAMA_KV_CACHE_SIZE":        {"OLLAMA_KV_CACHE_SIZE", KvCacheSize(), "MLX conversation disk-cache capacity in bytes (default: automatic; 0 disables)"},
+		"OLLAMA_KV_CACHE_DISK_SIZE":   {"OLLAMA_KV_CACHE_DISK_SIZE", KvCacheDiskSize(), "MLX conversation disk-cache capacity, e.g. 20GiB (default: automatic; 0 disables)"},
 		"OLLAMA_KV_CACHE_POLICY":      {"OLLAMA_KV_CACHE_POLICY", KvCachePolicy(), "MLX idle cache retention: balanced (default), lean or warm"},
 		"OLLAMA_GPU_OVERHEAD":         {"OLLAMA_GPU_OVERHEAD", GpuOverhead(), "Reserve a portion of VRAM per GPU (bytes)"},
 		"OLLAMA_IGPU_ENABLE":          {"OLLAMA_IGPU_ENABLE", String("OLLAMA_IGPU_ENABLE")(), "Enable integrated GPUs"},

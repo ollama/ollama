@@ -13,17 +13,22 @@ import (
 
 func TestCachePolicy(t *testing.T) {
 	for _, tt := range []struct {
-		name, policy, size string
-		age                time.Duration
-		limit              int64
-		disabled, invalid  bool
+		name, policy, size, ttl string
+		age                     time.Duration
+		diskTTL                 time.Duration
+		limit                   int64
+		disabled, invalid       bool
 	}{
 		{name: "default", age: checkpointIdleAge},
 		{name: "balanced", policy: "balanced", age: checkpointIdleAge},
 		{name: "lean", policy: "lean"},
 		{name: "warm", policy: "warm", age: -1},
 		{name: "limit", size: "123456", age: checkpointIdleAge, limit: 123456},
-		{name: "unit suffix", size: "20GiB", invalid: true},
+		{name: "unit suffix", size: "20GiB", age: checkpointIdleAge, limit: 20 << 30},
+		{name: "ttl", ttl: "2h", age: checkpointIdleAge, diskTTL: 2 * time.Hour},
+		{name: "zero ttl", ttl: "0", invalid: true},
+		{name: "negative ttl", ttl: "-24h", invalid: true},
+		{name: "invalid ttl", ttl: "yesterday", invalid: true},
 		{name: "disabled", size: "0", disabled: true},
 		{name: "negative", size: "-1", invalid: true},
 		{name: "invalid size", size: "lots", invalid: true},
@@ -34,12 +39,17 @@ func TestCachePolicy(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("OLLAMA_KV_CACHE_DIR", dir)
 			t.Setenv("OLLAMA_KV_CACHE_POLICY", tt.policy)
-			t.Setenv("OLLAMA_KV_CACHE_SIZE", tt.size)
+			t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", tt.size)
+			t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", tt.ttl)
 			p, enabled, err := loadCachePolicy()
 			if (err != nil) != tt.invalid || enabled != (!tt.disabled && !tt.invalid) {
 				t.Fatalf("enabled=%v, error=%v", enabled, err)
 			}
-			if enabled && (p.dir != dir || p.idleAge != tt.age || p.diskLimit != tt.limit) {
+			wantTTL := tt.diskTTL
+			if wantTTL == 0 {
+				wantTTL = checkpointDiskTTL
+			}
+			if enabled && (p.diskTTL != wantTTL || p.dir != dir || p.idleAge != tt.age || p.diskLimit != tt.limit) {
 				t.Fatalf("unexpected policy: %+v", p)
 			}
 		})
@@ -76,7 +86,7 @@ func TestCheckpointRetentionPolicies(t *testing.T) {
 		t.Run(policy, func(t *testing.T) {
 			t.Setenv("OLLAMA_KV_CACHE_DIR", t.TempDir())
 			t.Setenv("OLLAMA_KV_CACHE_POLICY", policy)
-			t.Setenv("OLLAMA_KV_CACHE_SIZE", "16777216")
+			t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "16777216")
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			mlxtest.Run(t, func(t *mlxtest.T) {

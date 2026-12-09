@@ -22,7 +22,7 @@ import (
 )
 
 func testRunnerCheckpoints(dir string) *runnerCheckpoints {
-	return &runnerCheckpoints{manifest: &manifest.Manifest{}, dir: dir, ready: make(chan struct{}, 1), stores: make(map[string]*checkpointCache), idleAge: time.Hour}
+	return &runnerCheckpoints{manifest: &manifest.Manifest{}, dir: dir, ready: make(chan struct{}, 1), stores: make(map[string]*checkpointCache), idleAge: time.Hour, diskTTL: checkpointDiskTTL}
 }
 
 func TestCheckpointWakeDeadlines(t *testing.T) {
@@ -599,7 +599,7 @@ func TestCheckpointFlushDiskLimit(t *testing.T) {
 					d := r.checkpoints.open(c)
 					reserve := d.store.reserve
 					if phase == "admission" {
-						d.limit, d.store.limit = 1, 1
+						d.store.limit = 1
 					} else {
 						// The file worker fails its free-space reservation after start.
 						d.store.reserve = math.MaxInt64
@@ -618,7 +618,7 @@ func TestCheckpointFlushDiskLimit(t *testing.T) {
 					}
 					// Freeing space does not itself reschedule the old save. A new
 					// completed request supplies fresh state and allows another attempt.
-					d.limit, d.store.limit = checkpointInitialLimit, checkpointInitialLimit
+					d.store.limit = 1 << 30
 					d.store.reserve = reserve
 					mlx.Scoped(func() { maintainTestCheckpoints(r.checkpoints) })
 					if d.job != nil || len(d.saved) != 0 {
@@ -662,7 +662,7 @@ func TestCheckpointFlushContinuesAfterFailure(t *testing.T) {
 					}
 					failed, healthy := saves[0], saves[1]
 					if phase == "admission" {
-						failed.store.limit, failed.store.store.limit = 1, 1
+						failed.store.store.limit = 1
 					} else {
 						failed.store.store.reserve = math.MaxInt64
 					}
@@ -701,11 +701,11 @@ func TestCheckpointReleaseKeepsUnsavedBranch(t *testing.T) {
 				r.checkpoints.completed(s)
 				d := r.checkpoints.open(c)
 				if i == 0 {
-					d.limit, d.store.limit = 1, 1
+					d.store.limit = 1
 					if err := r.flushCheckpoints(ctx); err == nil {
 						t.Fatal("expected first conversation's save to fail")
 					}
-					d.limit, d.store.limit = checkpointInitialLimit, checkpointInitialLimit
+					d.store.limit = 1 << 30
 				} else if err := r.flushCheckpoints(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -842,9 +842,15 @@ func TestCheckpointIdleAfterDiskEviction(t *testing.T) {
 					}
 					switch removal {
 					case "budget":
-						d.limit = 0
-						if !d.trim(0) || len(d.saved) != 0 {
-							t.Fatal("disk eviction did not remove the checkpoint")
+						d.store.limit = 1
+						guard, err := d.store.lock(ctx)
+						if err != nil {
+							t.Fatal(err)
+						}
+						_, err = d.store.trim(ctx, 0, false)
+						guard.Close()
+						if err != nil {
+							t.Fatal(err)
 						}
 					case "peer":
 						if err := os.Remove(d.saved[0].file.Path()); err != nil {
@@ -1103,7 +1109,7 @@ func TestCheckpointPressureDrainsPending(t *testing.T) {
 						}
 						defer guard.Close()
 					} else if disk == "full" {
-						d.limit, d.store.limit = 1, 1
+						d.store.limit = 1
 					}
 					drainCtx := ctx
 					if disk == "locked" {

@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/format"
 )
 
 // Cache policy controls optional conversation history, never an executing
@@ -21,10 +21,9 @@ const (
 	cacheDiskShare   = 10
 	cacheFreeShare   = 20
 	cacheMinimumFree = int64(1 << 30)
-	// Each layout starts at 1 GiB and grows to roughly four conversations,
-	// each with prompt and reply checkpoints, within the shared disk capacity.
-	checkpointInitialLimit = int64(1 << 30)
-	checkpointSizeMultiple = 8
+	// Expire unused disk checkpoints independently of model keep_alive and RAM policy.
+	checkpointDiskTTL      = 24 * time.Hour
+	checkpointReapInterval = 5 * time.Minute
 	// Bound the in-memory index and work spent decoding checkpoint metadata.
 	maxCheckpointFiles    = 512
 	maxCheckpointMetadata = 64 << 20
@@ -37,8 +36,6 @@ const (
 	// theirs while their snapshots remain resident. Shutdown and urgent pressure bypass
 	// this delay; an abrupt exit can require reprocessing the unsaved tail.
 	checkpointWriteDelay = 30 * time.Second
-	// Avoid excessive timestamp writes when the same checkpoint is reused.
-	checkpointTouchInterval = time.Minute
 	// Retry a nonblocking cross-process file lock while honoring cancellation.
 	checkpointLockInterval = 10 * time.Millisecond
 	// Opening a busy store may delay persistence, never indefinitely block load.
@@ -51,12 +48,13 @@ const (
 
 type cachePolicy struct {
 	dir       string
+	diskTTL   time.Duration
 	diskLimit int64         // zero selects automatic sizing; disabled is handled before opening
 	idleAge   time.Duration // negative retains saved idle RAM until pressure
 }
 
 func loadCachePolicy() (cachePolicy, bool, error) {
-	p := cachePolicy{dir: envconfig.KvCacheDir(), idleAge: checkpointIdleAge}
+	p := cachePolicy{dir: envconfig.KvCacheDir(), idleAge: checkpointIdleAge, diskTTL: checkpointDiskTTL}
 	switch envconfig.KvCachePolicy() {
 	case "", "balanced":
 	case "lean":
@@ -64,17 +62,25 @@ func loadCachePolicy() (cachePolicy, bool, error) {
 	case "warm":
 		p.idleAge = -1
 	default:
-		return p, false, fmt.Errorf("OLLAMA_KV_CACHE_POLICY must be balanced, lean or warm")
+		return p, false, fmt.Errorf("cache policy must be balanced, lean or warm")
 	}
-	if value := envconfig.KvCacheSize(); value != "" {
-		n, err := strconv.ParseInt(value, 10, 64)
+	value := envconfig.KvCacheDiskSize()
+	if value != "" {
+		n, err := format.ParseBytes(value)
 		if err != nil || n < 0 {
-			return p, false, fmt.Errorf("OLLAMA_KV_CACHE_SIZE must be a nonnegative byte count")
+			return p, false, fmt.Errorf("disk-cache size must be a nonnegative size, e.g. 20GiB or a byte count")
 		}
 		if n == 0 {
 			return p, false, nil
 		}
 		p.diskLimit = n
+	}
+	if value := envconfig.KvCacheDiskTTL(); value != "" {
+		ttl, err := time.ParseDuration(value)
+		if err != nil || ttl <= 0 {
+			return p, false, fmt.Errorf("disk-cache TTL must be a positive duration, e.g. 24h")
+		}
+		p.diskTTL = ttl
 	}
 	if p.dir == "" {
 		base, err := os.UserCacheDir()

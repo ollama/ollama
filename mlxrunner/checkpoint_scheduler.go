@@ -34,6 +34,7 @@ type runnerCheckpoints struct {
 	pending   []*pendingCheckpoint
 	idleAge   time.Duration
 	diskLimit int64
+	diskTTL   time.Duration
 }
 
 type pendingCheckpoint struct {
@@ -67,6 +68,7 @@ func newRunnerCheckpoints(m *manifest.Manifest) *runnerCheckpoints {
 		stores:    make(map[string]*checkpointCache),
 		idleAge:   policy.idleAge,
 		diskLimit: policy.diskLimit,
+		diskTTL:   policy.diskTTL,
 	}
 }
 
@@ -93,7 +95,7 @@ func (p *runnerCheckpoints) open(c *prefixCache) *checkpointCache {
 	identity := runtimeID + "-" + modelID
 	ctx, cancel := context.WithTimeout(context.Background(), checkpointOpenTimeout)
 	defer cancel()
-	store, err := openCacheDiskStore(ctx, p.dir, identity, p.diskLimit)
+	store, err := openCacheDiskStore(ctx, p.dir, identity, p.diskLimit, p.diskTTL)
 	if err != nil {
 		slog.Warn("Persistent KV store unavailable", "error", err)
 		return nil
@@ -241,8 +243,7 @@ func (p *runnerCheckpoints) maintain(slots []*prefixCache) []int {
 				if !saved.record.matchesNode(node) || !slices.Equal(saved.record.Media, media) {
 					continue
 				}
-				if _, err := os.Stat(saved.file.Path()); err == nil {
-					saved.touch()
+				if saved.touch() {
 					if q.epoch == c.epoch && node.endOffset >= c.minCacheOffset() {
 						q.saved = saved.file.Path()
 					}

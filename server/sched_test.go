@@ -334,7 +334,8 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	slog.Info("a")
 	s.pendingReqCh <- a.req
 	require.Len(t, s.pendingReqCh, 1)
-	s.Run(ctx)
+	// Leave cleanup events queued so model loads can be distinguished from reuse.
+	go s.processPending(ctx)
 	select {
 	case resp := <-a.req.successCh:
 		require.Equal(t, resp.llama, a.srv)
@@ -345,6 +346,9 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
+
+	require.Len(t, s.cachePruneCh, 1)
+	<-s.cachePruneCh
 
 	// Same runner as first request due to not needing a reload
 	s.newServerFn = b.newServer
@@ -360,6 +364,7 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
+	require.Empty(t, s.cachePruneCh, "reusing a loaded runner must not trigger disk cleanup")
 }
 
 func TestSchedRequestsSimpleReloadSameModel(t *testing.T) {
