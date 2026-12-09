@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"sync"
@@ -2489,4 +2490,409 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
+}
+
+func TestSchedUnloadDoesNotBlockLoadedModelsOrRefMu(t *testing.T) {
+	t.Run("refMu is released before waitForVRAMRecovery while unloadedCh still waits for recovery", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 3 * time.Second
+
+		var recovered atomic.Bool
+		s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+			free := uint64(2 * format.GigaByte)
+			if recovered.Load() {
+				free = 3 * format.GigaByte
+			}
+			return []ml.DeviceInfo{{
+				DeviceID:    ml.DeviceID{Library: "CUDA", ID: "0"},
+				TotalMemory: 4 * format.GigaByte,
+				FreeMemory:  free,
+				Integrated:  false,
+			}}
+		}
+
+		closeDone := make(chan struct{})
+		unloadingLlm := &mockLlm{
+			totalSize:    1 * format.GigaByte,
+			vramSize:     1 * format.GigaByte,
+			closeStarted: closeDone,
+		}
+		unloadingOpts := api.DefaultOptions()
+		unloadingRunner := &runnerRef{
+			modelPath:       "/fake/unloading",
+			modelKey:        "/fake/unloading",
+			llama:           unloadingLlm,
+			Options:         &unloadingOpts,
+			gpus:            []ml.DeviceID{{Library: "CUDA", ID: "0"}},
+			discreteGPUs:    true,
+			totalSize:       1 * format.GigaByte,
+			vramSize:        1 * format.GigaByte,
+			sessionDuration: time.Minute,
+			pid:             3001,
+		}
+		unloadingRunner.model.Store(&Model{Name: "unloading", ModelPath: "/fake/unloading"})
+
+		otherRunner := &runnerRef{
+			modelPath:       "/fake/other",
+			modelKey:        "/fake/other",
+			llama:           &mockLlm{totalSize: 256 * format.MebiByte, vramSize: 256 * format.MebiByte},
+			totalSize:       256 * format.MebiByte,
+			vramSize:        256 * format.MebiByte,
+			sessionDuration: time.Minute,
+			expiresAt:       time.Now().Add(time.Minute),
+			pid:             3002,
+		}
+		otherRunner.model.Store(&Model{Name: "other", ModelPath: "/fake/other"})
+
+		s.loadedMu.Lock()
+		s.loaded[unloadingRunner.modelKey] = unloadingRunner
+		s.loaded[otherRunner.modelKey] = otherRunner
+		s.loadedMu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.processCompleted(ctx)
+		}()
+		defer func() {
+			recovered.Store(true)
+			cancel()
+			<-done
+		}()
+
+		s.expiredCh <- unloadingRunner
+
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("unload did not reach Close")
+		}
+
+		// Wait until unload finishes deleting the runner from s.loaded (now inside <-finished).
+		deadline := time.After(2 * time.Second)
+		for {
+			s.loadedMu.Lock()
+			_, stillPresent := s.loaded[unloadingRunner.modelKey]
+			s.loadedMu.Unlock()
+			if !stillPresent {
+				break
+			}
+			select {
+			case <-deadline:
+				t.Fatal("runner was not removed from loaded map after Close")
+			default:
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+
+		// 1. refMu MUST NOT remain held across <-finished (waitForVRAMRecovery).
+		if !unloadingRunner.refMu.TryLock() {
+			t.Fatal("runner.refMu is still held across waitForVRAMRecovery after unload and map removal")
+		}
+		unloadingRunner.refMu.Unlock()
+
+		// 2. Concurrent needsReload / reloadReason on the unloaded ref must return immediately.
+		reloadCh := make(chan string, 1)
+		go func() {
+			reloadCh <- unloadingRunner.reloadReason(ctx, &LlmRequest{
+				model: &Model{Name: "unloading", ModelPath: "/fake/unloading"},
+				opts:  api.DefaultOptions(),
+			})
+		}()
+		select {
+		case reason := <-reloadCh:
+			require.NotEmpty(t, reason)
+		case <-time.After(250 * time.Millisecond):
+			t.Fatal("reloadReason blocked across waitForVRAMRecovery")
+		}
+
+		// 3. loadedModels (/api/ps) must return immediately without stale unloaded runner.
+		psCh := make(chan []loadedModel, 1)
+		go func() { psCh <- s.loadedModels() }()
+		select {
+		case models := <-psCh:
+			require.Len(t, models, 1)
+			require.Equal(t, "other", models[0].model.Name)
+		case <-time.After(250 * time.Millisecond):
+			t.Fatal("loadedModels blocked across waitForVRAMRecovery")
+		}
+
+		// 4. VRAM recovery invariant: unloadedCh must NOT fire until VRAM actually recovers.
+		select {
+		case <-s.unloadedCh:
+			t.Fatal("unloadedCh signaled before VRAM recovery completed")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		// 5. Once VRAM recovers, unloadedCh must signal promptly.
+		recovered.Store(true)
+		select {
+		case <-s.unloadedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("unloadedCh did not signal after VRAM recovery")
+		}
+	})
+
+	t.Run("loadedModels does not block while Close or WaitUntilRunning holds refMu", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+
+		started, release := make(chan struct{}, 1), make(chan struct{})
+		closingLlm := &mockLlm{
+			totalSize:     512 * format.MebiByte,
+			vramSize:      512 * format.MebiByte,
+			contextLength: 4096,
+			closeStarted:  started,
+			closeRelease:  release,
+		}
+		closingRunner := &runnerRef{
+			modelPath:       "/fake/closing",
+			modelKey:        "/fake/closing",
+			llama:           closingLlm,
+			totalSize:       512 * format.MebiByte,
+			vramSize:        512 * format.MebiByte,
+			sessionDuration: time.Minute,
+			expiresAt:       time.Now().Add(time.Minute),
+			pid:             3003,
+		}
+		closingRunner.model.Store(&Model{Name: "closing", ModelPath: "/fake/closing"})
+
+		loadingRunner := &runnerRef{
+			modelPath:       "/fake/loading",
+			modelKey:        "/fake/loading",
+			llama:           &mockLlm{totalSize: 1 * format.GigaByte, vramSize: 1 * format.GigaByte, contextLength: 8192},
+			totalSize:       1 * format.GigaByte,
+			vramSize:        1 * format.GigaByte,
+			loading:         true,
+			sessionDuration: 5 * time.Minute,
+			pid:             3004,
+		}
+		loadingRunner.model.Store(&Model{Name: "loading", ModelPath: "/fake/loading"})
+		// Simulate WaitUntilRunning holding refMu during initial load.
+		loadingRunner.refMu.Lock()
+		defer loadingRunner.refMu.Unlock()
+
+		s.loadedMu.Lock()
+		s.loaded[closingRunner.modelKey] = closingRunner
+		s.loaded[loadingRunner.modelKey] = loadingRunner
+		s.loadedMu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.processCompleted(ctx)
+		}()
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			cancel()
+			<-done
+		}()
+
+		s.expiredCh <- closingRunner
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not start")
+		}
+
+		// Both runners currently hold refMu (one in Close, one in WaitUntilRunning).
+		// loadedModels (/api/ps) MUST NOT block on either.
+		psCh := make(chan []loadedModel, 1)
+		go func() { psCh <- s.loadedModels() }()
+		select {
+		case models := <-psCh:
+			require.Len(t, models, 2)
+			byName := map[string]loadedModel{}
+			for _, m := range models {
+				byName[m.model.Name] = m
+			}
+			require.Contains(t, byName, "closing")
+			require.Contains(t, byName, "loading")
+			require.False(t, byName["loading"].expiresAt.IsZero(), "loading model should report estimated expiry")
+		case <-time.After(250 * time.Millisecond):
+			t.Fatal("loadedModels blocked on runner.refMu during Close / WaitUntilRunning")
+		}
+
+		// Release Close and confirm closing runner disappears cleanly (no stale entry) and no double unload.
+		close(release)
+		select {
+		case <-s.unloadedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("unloadedCh did not fire after Close completed")
+		}
+		modelsAfter := s.loadedModels()
+		require.Len(t, modelsAfter, 1)
+		require.Equal(t, "loading", modelsAfter[0].model.Name)
+	})
+
+	t.Run("processCompleted exits promptly on context cancel during waitForVRAMRecovery", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Second
+		s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+			return []ml.DeviceInfo{{
+				DeviceID:    ml.DeviceID{Library: "CUDA", ID: "0"},
+				TotalMemory: 4 * format.GigaByte,
+				FreeMemory:  2 * format.GigaByte,
+				Integrated:  false,
+			}}
+		}
+
+		closeDone := make(chan struct{})
+		r := &runnerRef{
+			modelPath:    "/fake/cancel-unload",
+			modelKey:     "/fake/cancel-unload",
+			llama:        &mockLlm{totalSize: 1 * format.GigaByte, vramSize: 1 * format.GigaByte, closeStarted: closeDone},
+			gpus:         []ml.DeviceID{{Library: "CUDA", ID: "0"}},
+			discreteGPUs: true,
+			vramSize:     1 * format.GigaByte,
+			pid:          3005,
+		}
+		r.model.Store(&Model{Name: "cancel-unload", ModelPath: "/fake/cancel-unload"})
+		s.loaded[r.modelKey] = r
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.processCompleted(ctx)
+		}()
+
+		s.expiredCh <- r
+		<-closeDone
+		// Wait until deleted from s.loaded so processCompleted is inside <-finished.
+		for {
+			s.loadedMu.Lock()
+			_, ok := s.loaded[r.modelKey]
+			s.loadedMu.Unlock()
+			if !ok {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("processCompleted hung in waitForVRAMRecovery after scheduler context canceled")
+		}
+	})
+
+	t.Run("duplicate expiredCh and concurrent readers cause no double unload or data race", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		s.getGpuFn = getGpuFn
+		s.getSystemInfoFn = getSystemInfoFn
+
+		var closeCount atomic.Int32
+		llmMock := &mockLlm{totalSize: 256 * format.MebiByte, vramSize: 256 * format.MebiByte}
+		// Wrap Close counting via closeStarted channel drained concurrently.
+		closeCh := make(chan struct{}, 4)
+		llmMock.closeStarted = closeCh
+		r := &runnerRef{
+			modelPath:       "/fake/dedup",
+			modelKey:        "/fake/dedup",
+			llama:           llmMock,
+			totalSize:       256 * format.MebiByte,
+			vramSize:        256 * format.MebiByte,
+			sessionDuration: time.Minute,
+			expiresAt:       time.Now().Add(time.Minute),
+			pid:             3006,
+		}
+		r.model.Store(&Model{Name: "dedup", ModelPath: "/fake/dedup"})
+		s.loaded[r.modelKey] = r
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.processCompleted(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		var wg sync.WaitGroup
+		stopReaders := make(chan struct{})
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stopReaders:
+						return
+					default:
+						_ = s.loadedModels()
+						_ = s.findRunnerToUnload()
+					}
+				}
+			}()
+		}
+
+		// Enqueue duplicate expiration events for the same runner.
+		s.expiredCh <- r
+		s.expiredCh <- r
+
+		select {
+		case <-s.unloadedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("unload did not complete")
+		}
+		// Give duplicate expired event time to drain.
+		time.Sleep(30 * time.Millisecond)
+		close(stopReaders)
+		wg.Wait()
+
+		for {
+			select {
+			case <-closeCh:
+				closeCount.Add(1)
+			default:
+				goto counted
+			}
+		}
+	counted:
+		require.Equal(t, int32(1), closeCount.Load(), "duplicate expiredCh must not double-close runner")
+		require.Empty(t, s.loadedModels(), "unloaded runner must not remain in loadedModels")
+	})
+}
+
+func BenchmarkSchedLoadedModels(b *testing.B) {
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b.Cleanup(func() { slog.SetDefault(prev) })
+
+	s := InitScheduler(b.Context())
+	for i := range 3 {
+		key := string(rune('a' + i))
+		r := &runnerRef{
+			modelKey:        key,
+			modelPath:       key,
+			llama:           &mockLlm{totalSize: 512 * format.MebiByte, vramSize: 512 * format.MebiByte, contextLength: 4096},
+			totalSize:       512 * format.MebiByte,
+			vramSize:        512 * format.MebiByte,
+			sessionDuration: 5 * time.Minute,
+			expiresAt:       time.Now().Add(5 * time.Minute),
+		}
+		r.model.Store(&Model{Name: key, ModelPath: key})
+		s.loaded[key] = r
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.loadedModels()
+	}
 }

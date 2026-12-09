@@ -391,7 +391,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					runnerToExpire.expireTimer.Stop()
 					runnerToExpire.expireTimer = nil
 				}
-				runnerToExpire.sessionDuration = 0
+				runnerToExpire.setSessionDuration(0)
 				if runnerToExpire.refCount <= 0 {
 					s.expiredCh <- runnerToExpire
 				}
@@ -452,11 +452,14 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 						}
 						s.expiredCh <- runner
 					})
-					runner.expiresAt = time.Now().Add(runner.sessionDuration)
 				} else {
 					slog.Debug("runner with non-zero duration has gone idle, resetting timer", "runner", runner, "duration", runner.sessionDuration)
 					runner.expireTimer.Reset(runner.sessionDuration)
+				}
+				if runner.sessionDuration > 0 {
+					runner.statusMu.Lock()
 					runner.expiresAt = time.Now().Add(runner.sessionDuration)
+					runner.statusMu.Unlock()
 				}
 			}
 			slog.Debug("after processing request finished event", "runner", runner, "refCount", runner.refCount)
@@ -501,12 +504,15 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				runner.refMu.Unlock()
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
+				runner.statusMu.Lock()
+				runner.unloading = true
+				runner.statusMu.Unlock()
 				runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
 				for _, r := range s.loaded {
 					runnersSnapshot = append(runnersSnapshot, r)
 				}
 				s.loadedMu.Unlock()
-				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
+				finished := s.waitForVRAMRecovery(ctx, runner, runnersSnapshot)
 				// Keep the runner accounted for until Close finishes, without
 				// blocking requests for other loaded models during shutdown.
 				runner.unload()
@@ -515,9 +521,14 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 					delete(s.loaded, runner.modelKey)
 				}
 				s.loadedMu.Unlock()
-				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
-				<-finished
 				runner.refMu.Unlock()
+				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
+				select {
+				case <-finished:
+				case <-ctx.Done():
+					slog.Debug("shutting down scheduler completed loop during VRAM recovery")
+					return
+				}
 				slog.Debug("sending an unloaded event", "runner", runner)
 				s.unloadedCh <- struct{}{}
 			}
@@ -537,7 +548,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 		runner.expireTimer = nil
 	}
 	if pending.sessionDuration != nil {
-		runner.sessionDuration = pending.sessionDuration.Duration
+		runner.setSessionDuration(pending.sessionDuration.Duration)
 	}
 	pending.successCh <- runner
 	go func() {
@@ -1396,9 +1407,14 @@ type runnerRef struct {
 	vramSize     uint64
 	totalSize    uint64
 
+	// statusMu is a leaf lock protecting expiresAt, sessionDuration, and
+	// unloading so status readers (/api/ps) never block on refMu across
+	// Close, WaitUntilRunning, or waitForVRAMRecovery.
+	statusMu        sync.Mutex
 	sessionDuration time.Duration
 	expireTimer     *time.Timer
 	expiresAt       time.Time
+	unloading       bool
 
 	// model is atomic so lookups can read it without contending on refMu.
 	model        atomic.Pointer[Model]
@@ -1411,6 +1427,12 @@ type runnerRef struct {
 	contextShift bool
 	trainContext int
 	*api.Options
+}
+
+func (runner *runnerRef) setSessionDuration(d time.Duration) {
+	runner.statusMu.Lock()
+	runner.sessionDuration = d
+	runner.statusMu.Unlock()
 }
 
 // The refMu must already be held when calling unload
@@ -1497,7 +1519,7 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 // a before and after GPU memory allocation.  The returned channel
 // will be notified when we're done waiting, or have timed out and should
 // proceed anyway
-func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.FilteredRunnerDiscovery) chan any {
+func (s *Scheduler) waitForVRAMRecovery(parentCtx context.Context, runner *runnerRef, runners []ml.FilteredRunnerDiscovery) chan any {
 	finished := make(chan any, 1)
 
 	// CPU, Metal and iGPUs don't need checking, so no waiting required
@@ -1510,7 +1532,7 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 	start := time.Now()
 
 	// Establish a baseline before we unload
-	gpusBefore := s.getGpuFn(context.Background(), runners)
+	gpusBefore := s.getGpuFn(parentCtx, runners)
 	var totalMemoryBefore, freeMemoryBefore uint64
 	for _, gpu := range gpusBefore {
 		totalMemoryBefore += gpu.TotalMemory
@@ -1521,7 +1543,7 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
 
 	go func() {
 		// typical convergence is 0.5-1.5s - If it takes too long to discover and converge, let the scheduler estimate VRAM usage
-		ctx, cancel := context.WithTimeout(context.Background(), s.waitForRecovery)
+		ctx, cancel := context.WithTimeout(parentCtx, s.waitForRecovery)
 		defer cancel()
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
@@ -1625,8 +1647,12 @@ func (a ByDurationAndName) Len() int      { return len(a) }
 func (a ByDurationAndName) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
 func (a ByDurationAndName) Less(i, j int) bool {
 	// Primary sort by session duration (uint64 to handle negatives)
+	a[i].statusMu.Lock()
 	d1 := uint64(a[i].sessionDuration)
+	a[i].statusMu.Unlock()
+	a[j].statusMu.Lock()
 	d2 := uint64(a[j].sessionDuration)
+	a[j].statusMu.Unlock()
 	if d1 != d2 {
 		return d1 < d2
 	}
@@ -1674,7 +1700,7 @@ func (s *Scheduler) evictAllAndWait(ctx context.Context, keepKey string) bool {
 			runner.expireTimer.Stop()
 			runner.expireTimer = nil
 		}
-		runner.sessionDuration = 0
+		runner.setSessionDuration(0)
 		if runner.refCount <= 0 {
 			s.expiredCh <- runner
 		}
@@ -1717,7 +1743,7 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 			runner.expireTimer.Stop()
 			runner.expireTimer = nil
 		}
-		runner.sessionDuration = 0
+		runner.setSessionDuration(0)
 		if runner.refCount <= 0 {
 			s.expiredCh <- runner
 		}
@@ -1798,12 +1824,14 @@ func (s *Scheduler) expireRunner(model *Model) {
 
 	for _, runner := range runners {
 		runner.refMu.Lock()
-		runner.expiresAt = time.Now()
 		if runner.expireTimer != nil {
 			runner.expireTimer.Stop()
 			runner.expireTimer = nil
 		}
+		runner.statusMu.Lock()
+		runner.expiresAt = time.Now()
 		runner.sessionDuration = 0
+		runner.statusMu.Unlock()
 		if runner.refCount <= 0 {
 			s.expiredCh <- runner
 		}
@@ -1832,37 +1860,41 @@ func (s *Scheduler) loadedModels() []loadedModel {
 	}
 	s.loadedMu.Unlock()
 
-	// refMu must not be acquired while holding loadedMu: the expiration path
-	// locks them in the opposite order.
+	// Read atomic model pointer and leaf-locked expiration fields without
+	// contending on refMu, which is held across WaitUntilRunning and Close.
 	models := make([]loadedModel, 0, len(runners))
 	for _, r := range runners {
-		r.refMu.Lock()
 		m := r.model.Load()
 		if m == nil {
 			// Unloaded after the snapshot above was taken
-			r.refMu.Unlock()
 			continue
 		}
+		r.statusMu.Lock()
+		expiresAt := r.expiresAt
+		sessionDuration := r.sessionDuration
+		unloading := r.unloading
+		r.statusMu.Unlock()
 		lm := loadedModel{
 			model:     m,
 			runner:    r.runner,
 			size:      int64(r.totalSize),
 			sizeVRAM:  int64(r.vramSize),
-			expiresAt: r.expiresAt,
+			expiresAt: expiresAt,
 		}
 		if r.llama != nil {
 			lm.contextLength = r.llama.ContextLength()
-			total, vram := r.llama.MemorySize()
-			lm.size = int64(total)
-			lm.sizeVRAM = int64(vram)
+			if !unloading {
+				total, vram := r.llama.MemorySize()
+				lm.size = int64(total)
+				lm.sizeVRAM = int64(vram)
+			}
 		}
 		// The scheduler waits to set expiresAt, so a model that is still
 		// loading may have the zero value. Estimate expiration from the
 		// session duration instead.
 		if lm.expiresAt.IsZero() {
-			lm.expiresAt = time.Now().Add(r.sessionDuration)
+			lm.expiresAt = time.Now().Add(sessionDuration)
 		}
-		r.refMu.Unlock()
 		models = append(models, lm)
 	}
 	return models
