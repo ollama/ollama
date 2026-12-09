@@ -242,9 +242,6 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 			// ScanLines can emit a partial final line after a body read error.
 			var syntaxErr *json.SyntaxError
 			if readErr := scanner.Err(); unterminatedLine && readErr != nil && errors.As(err, &syntaxErr) {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return ctxErr
-				}
 				return readErr
 			}
 			return errors.New(string(bts))

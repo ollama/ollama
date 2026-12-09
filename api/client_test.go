@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -200,15 +201,17 @@ func TestClientStreamReportsReadErrors(t *testing.T) {
 	const fragment = `{"message":{"content":"cut off`
 	const final = `{"done":true,"message":{"content":"final"}}`
 	for _, tc := range []struct {
-		name        string
-		body        string
-		readErr     error
-		wantChunks  []string
-		wantDone    bool
-		wantErr     error
-		wantMessage string
+		name             string
+		body             string
+		readErr          error
+		cancelAfterChunk bool
+		wantChunks       []string
+		wantDone         bool
+		wantErr          error
+		wantMessage      string
 	}{
 		{name: "cut-off record", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, wantChunks: []string{"partial"}, wantErr: io.ErrUnexpectedEOF},
+		{name: "cut-off record after cancellation", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, cancelAfterChunk: true, wantChunks: []string{"partial"}, wantErr: io.ErrUnexpectedEOF},
 		{name: "complete malformed line", body: chunk + fragment + "\n", readErr: io.ErrUnexpectedEOF, wantChunks: []string{"partial"}, wantMessage: fragment},
 		{name: "valid final record without newline", body: chunk + final, readErr: io.EOF, wantChunks: []string{"partial", "final"}, wantDone: true},
 	} {
@@ -224,9 +227,14 @@ func TestClientStreamReportsReadErrors(t *testing.T) {
 			)
 			var chunks []string
 			var done bool
-			err := client.Chat(t.Context(), &ChatRequest{}, func(resp ChatResponse) error {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			err := client.Chat(ctx, &ChatRequest{}, func(resp ChatResponse) error {
 				chunks = append(chunks, resp.Message.Content)
 				done = done || resp.Done
+				if tc.cancelAfterChunk {
+					cancel()
+				}
 				return nil
 			})
 			if !slices.Equal(chunks, tc.wantChunks) || done != tc.wantDone {
