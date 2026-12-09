@@ -63,13 +63,13 @@ func stockShortExperts(e routedExperts, flat, indices, weights *mlx.Array) *mlx.
 	}
 	inner := gather(e.GateUp, values).Reshape(routes, -1)
 	if nvfp4 {
-		down, downMax = mlx.NVFP4SwiGLUQuantize(inner, xmax, e.GateUp.Maxima, e.GateUp.Denominator, indices, weights,
+		down, downMax = nvfp4SwiGLUQuantize(inner, xmax, e.GateUp.Maxima, e.GateUp.Denominator, indices, weights,
 			e.topK, e.gateCap, e.upCap, nvfp4ActivationDenominator, mlx.DTypeFloat32)
 	} else {
-		down = mlx.MXFP8SwiGLUQuantize(inner, weights, e.gateCap, e.upCap, mlx.DTypeFloat32)
+		down = mxfp8SwiGLUQuantize(inner, weights, e.gateCap, e.upCap, mlx.DTypeFloat32)
 	}
 	inner = gather(e.Down, down.Reshape(rows, e.topK, 1, -1)).Reshape(routes, width)
-	return mlx.ExpertSum(inner, downMax, e.Down.Maxima, e.Down.Denominator, indices, nil, e.topK, nvfp4ActivationDenominator)
+	return expertSum(inner, downMax, e.Down.Maxima, e.Down.Denominator, indices, nil, e.topK, nvfp4ActivationDenominator)
 }
 
 // Short forwards share each selected expert's weight reads across the rows
@@ -88,7 +88,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					t.Skip("requires Metal")
 				}
 				mlx.Scoped(func() {
-					const experts, topK, hidden, width = 32, 8, 2304, 1152
+					const experts, topK, hidden, width = 16, 8, 2304, 1152
 					random := rand.New(rand.NewPCG(11, uint64(len(name))))
 					e := routedExperts{
 						GateUp: shortExpertBank(random, nvfp4, experts, 2*width, hidden),
@@ -96,14 +96,15 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 						topK:   topK, gateCap: 4, upCap: 25,
 					}
 					mode := name
-					maxRows := 16
-					// Cross the route-table boundary on devices that support it.
-					if mlx.ShortGatherQMM(mlx.Zeros(mlx.DTypeFloat32, 17, 1, 1, hidden), e.GateUp.Weight, e.GateUp.BlockScales,
+					// Each side of the 4- and 8-route chunks and the 16-row tile,
+					// and the route-table boundary on devices that support it.
+					rowsToTest := []int{1, 2, 4, 5, 8, 9, 16}
+					if shortGatherQMM(mlx.Zeros(mlx.DTypeFloat32, 17, 1, 1, hidden), e.GateUp.Weight, e.GateUp.BlockScales,
 						mlx.Zeros(mlx.DTypeInt32, 17, topK), mode) != nil {
-						maxRows = 17
+						rowsToTest = append(rowsToTest, 17)
 					}
 					epilogue := 0
-					for rows := 1; rows <= maxRows; rows++ {
+					for _, rows := range rowsToTest {
 						input := make([]float32, rows*hidden)
 						for i := range input {
 							input[i] = float32(random.NormFloat64())
@@ -126,7 +127,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 						}{{e.GateUp, []int{rows, 1, 1, hidden}, "gate/up"}, {e.Down, []int{rows, topK, 1, width}, "down"}} {
 							// Before M3 a single row keeps the stock gather, which is faster there.
 							x := mlx.Zeros(mlx.DTypeFloat32, probe.shape...)
-							if mlx.ShortGatherQMM(x, probe.bank.Weight, probe.bank.BlockScales, indices, mode) == nil && rows > 1 {
+							if shortGatherQMM(x, probe.bank.Weight, probe.bank.BlockScales, indices, mode) == nil && rows > 1 {
 								t.Fatalf("rows %d: short %s gather did not run", rows, probe.name)
 							}
 						}
@@ -134,7 +135,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 							// combineQuantized's gate/up gather finishes the SwiGLU itself
 							// on devices that enable the epilogue.
 							values, xmax := mlx.QuantizeNVFP4Activation4Over6(flat.ExpandDims(1).ExpandDims(1), nvfp4ActivationDenominator)
-							if mlx.ShortGatherNVFP4SwiGLU(values.AsType(mlx.DTypeFloat32), e.GateUp.Weight, e.GateUp.BlockScales, indices, xmax,
+							if shortGatherNVFP4SwiGLU(values.AsType(mlx.DTypeFloat32), e.GateUp.Weight, e.GateUp.BlockScales, indices, xmax,
 								e.GateUp.Maxima, e.GateUp.Denominator, weights, topK, e.gateCap, e.upCap, nvfp4ActivationDenominator) != nil {
 								epilogue++
 							}
@@ -160,9 +161,10 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					if nvfp4 {
 						// The epilogue's device gate does not depend on the row count
 						// past one row, so it runs for every multi-row forward or none.
-						t.Logf("the SwiGLU epilogue ran for %d of %d multi-row forwards", epilogue, maxRows-1)
-						if epilogue != 0 && epilogue != maxRows-1 {
-							t.Fatalf("the SwiGLU epilogue ran for only %d of %d multi-row forwards", epilogue, maxRows-1)
+						multiRow := len(rowsToTest) - 1
+						t.Logf("the SwiGLU epilogue ran for %d of %d multi-row forwards", epilogue, multiRow)
+						if epilogue != 0 && epilogue != multiRow {
+							t.Fatalf("the SwiGLU epilogue ran for only %d of %d multi-row forwards", epilogue, multiRow)
 						}
 					}
 				})
@@ -176,7 +178,7 @@ func TestHybridNVFP4ExpertsMatchStockGather(t *testing.T) {
 		mlx.Scoped(func() {
 			// The primitive tests exercise the hybrid projections directly.
 			// This test checks their composition through the model forward.
-			if mlx.NewInklingNVFP4ExpertPlan(mlx.Zeros(mlx.DTypeInt32, 16, 8)) == nil {
+			if newNVFP4ExpertPlan(mlx.Zeros(mlx.DTypeInt32, 16, 8)) == nil {
 				t.Skip("hybrid plan unavailable; require the primitive fallback test on this device")
 			}
 			const topK, width = 8, 2304

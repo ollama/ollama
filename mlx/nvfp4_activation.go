@@ -5,9 +5,9 @@ import (
 	"sync"
 )
 
-// nvfp4RoundingMetal rounds nonnegative values to E4M3FN and signed values to
+// NVFP4RoundingMetal rounds nonnegative values to E4M3FN and signed values to
 // E2M1, each to nearest even.
-const nvfp4RoundingMetal = `
+const NVFP4RoundingMetal = `
 #include <metal_stdlib>
 using namespace metal;
 
@@ -53,11 +53,11 @@ inline void nvfp4_4over6(thread const float* data, float block_max, float row_ma
 }
 `
 
-// nvfp4SpreadMetal is nvfp4_4over6 for a block spread over 16 / Per adjacent
+// NVFP4SpreadMetal is nvfp4_4over6 for a block spread over 16 / Per adjacent
 // lanes of a SIMD group, each holding Per consecutive values and the block
 // maximum. The errors are summed in value order, so the choice matches
 // nvfp4_4over6.
-const nvfp4SpreadMetal = `
+const NVFP4SpreadMetal = `
 template <uint Per>
 inline void nvfp4_4over6_lanes(thread const float (&data)[Per], float block_max, float row_max, float max_product,
                                uint lane, thread float (&out)[Per]) {
@@ -91,10 +91,11 @@ inline void nvfp4_4over6_lanes(thread const float (&data)[Per], float block_max,
 }
 `
 
-// tuneNVFP4Quantize returns how many of a row's values each thread of a
+// TuneNVFP4Quantize returns how many of a row's values each thread of a
 // row-per-threadgroup NVFP4 quantizer holds: 16 keeps a block in one thread,
-// fewer spread it over 16/per lanes.
-func tuneNVFP4Quantize(rows, width int, architecture string) int {
+// fewer spread it over 16/per lanes. Architectures other than M3 and later
+// Apple GPUs get 16.
+func TuneNVFP4Quantize(rows, width int, architecture string) int {
 	generation, size := appleGPU(architecture)
 	if generation < 15 {
 		// Before M3 the threadgroup limit follows a pipeline's registers, and
@@ -127,7 +128,7 @@ var nvfp4Activation = &gpuKernel{
 	outputs: []string{"inner", "amax"},
 	cuda:    nvfp4ActivationCUDA,
 	metal: gpuSource{
-		header: nvfp4RoundingMetal + nvfp4SpreadMetal,
+		header: NVFP4RoundingMetal + NVFP4SpreadMetal,
 		source: `
 #pragma clang fp contract(off) reassociate(off)
 uint row = threadgroup_position_in_grid.y;
@@ -209,7 +210,7 @@ func fastNVFP4Activation(x *Array, maxProduct int) (values, maxima *Array) {
 	}
 	per := 16
 	if !useCUDA {
-		per = tuneNVFP4Quantize(size/width, width, kernelArchitecture())
+		per = TuneNVFP4Quantize(size/width, width, kernelArchitecture())
 	}
 	workers := (width/per + 31) / 32 * 32
 	if useCUDA && size/width > math.MaxInt32/workers {

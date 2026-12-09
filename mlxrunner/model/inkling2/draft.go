@@ -68,6 +68,9 @@ type draft struct {
 	// Vocabulary is the draft's own copy of the shared head, or nil to read
 	// the target's.
 	Vocabulary *draftProjection
+	// sharedVocabulary is the target's Head4 when it matches the vocabulary
+	// width: the target owns it, so the runner collects it once.
+	sharedVocabulary *draftProjection
 
 	// correct is the compiled score correction.
 	correct func(base, folded, bias *mlx.Array) *mlx.Array
@@ -200,11 +203,17 @@ func (d *draft) loadWeights(tensors map[string]*mlx.Array, bits, vocabularyBits 
 	d.Folded = newDraftProjection(bits, output.Matmul(latent.Weight.AsType(mlx.DTypeFloat32)).AsType(mlx.DTypeBFloat16))
 	d.FoldedBias = output.Matmul(latent.Bias.AsType(mlx.DTypeFloat32)).AsType(mlx.DTypeBFloat16)
 	if vocabularyBits > 0 {
-		head := d.target.Output.Weight
-		if d.target.ShortOutput != nil {
-			head = d.target.ShortOutput.Weight
+		if d.target.Head4 != nil && d.target.Head4.bits == vocabularyBits {
+			// The target already quantized its two-stage head copy; one copy
+			// serves the drafter's vocabulary and the two-stage head.
+			d.sharedVocabulary = d.target.Head4
+		} else {
+			head := d.target.Output.Weight
+			if d.target.ShortOutput != nil {
+				head = d.target.ShortOutput.Weight
+			}
+			d.Vocabulary = newDraftProjection(vocabularyBits, head.AsType(mlx.DTypeBFloat16))
 		}
-		d.Vocabulary = newDraftProjection(vocabularyBits, head.AsType(mlx.DTypeBFloat16))
 	}
 	d.correct = compiledCorrection(d.target.config.LogitCap, draftProposalMinP)
 	d.target.draftTaps = slices.Clone(c.Taps)
@@ -257,6 +266,61 @@ func (d *draft) mixes(features *mlx.Array) []*mlx.Array {
 }
 
 func (d *draft) Forward(b *batch.Batch, _, states []cache.Layer) (hidden, auxHidden *mlx.Array) {
+	return d.forward(b, states, nil)
+}
+
+// ForwardBatch keeps the trained block width while sharing projections across
+// requests. Their contexts and the selector's last committed feature stay private.
+func (d *draft) ForwardBatch(rows []*batch.Batch, caches [][]cache.Cache) *mlx.Array {
+	b, states, lengths := cache.BatchProposals(rows, caches)
+	features := make([]cache.Cache, len(rows))
+	for i := range rows {
+		features[i] = caches[i][len(d.Layers)]
+	}
+	states[len(d.Layers)] = &draftFeatureBatch{rows: features, lengths: lengths}
+	hidden, _ := d.forward(b, states, lengths)
+	return hidden
+}
+
+// The selector remembers the last real context row, never the feature padding
+// used to share projections. Unlike attention caches, this cache has no block.
+type draftFeatureBatch struct {
+	rows    []cache.Cache
+	lengths []int
+}
+
+func (c *draftFeatureBatch) State() []*mlx.Array {
+	var state []*mlx.Array
+	for _, row := range c.rows {
+		state = append(state, row.State()...)
+	}
+	return state
+}
+
+func (c *draftFeatureBatch) Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
+	for i, row := range c.rows {
+		if n := c.lengths[i]; n > 0 {
+			// The cache can retain its incoming tensor directly. Own the real
+			// features so it cannot pin the batch or its peers' padding.
+			index := mlx.FromValues([]int32{int32(i)}, 1)
+			k := keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, n), mlx.Slice()).TakeAxis(index, 0)
+			v := values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, n), mlx.Slice()).TakeAxis(index, 0)
+			row.(cache.Attention).Update(b.Row(i), k, v)
+		}
+	}
+	return c.View(b)
+}
+
+func (c *draftFeatureBatch) View(b *batch.Batch) *nn.KVHistory {
+	keys, values := make([]*mlx.Array, len(c.rows)), make([]*mlx.Array, len(c.rows))
+	for i, row := range c.rows {
+		history := row.(cache.Attention).View(b.Row(i))
+		keys[i], values[i] = history.K(), history.V()
+	}
+	return nn.NewKVHistory(mlx.Concatenate(keys, 0), mlx.Concatenate(values, 0), nil)
+}
+
+func (d *draft) forward(b *batch.Batch, states []cache.Layer, contextLengths []int) (hidden, auxHidden *mlx.Array) {
 	c := d.config
 	featureCache := states[len(d.Layers)].(cache.Attention)
 	var contextLength int
@@ -277,7 +341,11 @@ func (d *draft) Forward(b *batch.Batch, _, states []cache.Layer) (hidden, auxHid
 		x = anchor.Concatenate(1, masks)
 		offsets := make([]int32, len(b.SeqOffsets))
 		for i, pos := range b.SeqOffsets {
-			offsets[i] = pos + int32(contextLength)
+			n := contextLength
+			if contextLengths != nil {
+				n = contextLengths[i]
+			}
+			offsets[i] = pos + int32(n)
 		}
 		block = &batch.Batch{InputIDs: b.InputIDs, SeqOffsets: offsets, SeqQueryLens: b.SeqQueryLens}
 	}
@@ -337,22 +405,33 @@ func (l draftLayer) forward(x, contextKey, contextValue *mlx.Array, b *batch.Bat
 		v = contextValue.Concatenate(2, v)
 	}
 	history := store.Update(b, k, v)
-	k, v = history.K(), history.V()
-	if l.local {
-		// The local draft window is measured from the first block position.
-		// The whole proposed block attends bidirectionally inside that window.
-		end := k.Dim(2)
-		start := max(0, end-n-c.Window)
-		k = k.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
-		v = v.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
-	}
-	scale := float32(1 / math.Sqrt(float64(c.HeadDim)))
-	out := nn.ScaledDotProductAttention(b, q, scale, nn.WithKV(k, v, nil))
+	out := l.attend(q, b, history, c)
 	attention := l.Output.forward(out.Transpose(0, 2, 1, 3).Reshape(rows, n, c.Heads*c.HeadDim))[0]
 	residual := draftResidualSum(x, attention)
 	ff := modelRMS(residual, l.FfNorm, c.Epsilon)
 	gateUp := l.GateUp.forward(ff)
 	return draftResidualSum(residual, l.Down.forward(mlx.SwiGLU(gateUp[0], gateUp[1]))[0])
+}
+
+func (l draftLayer) attend(q *mlx.Array, b *batch.Batch, history *nn.KVHistory, c draftConfig) *mlx.Array {
+	if rows := history.Rows(); rows != nil {
+		out := make([]*mlx.Array, len(rows))
+		for i, row := range rows {
+			out[i] = l.attend(q.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()), b.Row(i), row, c)
+		}
+		return mlx.Concatenate(out, 0)
+	}
+	k, v := history.K(), history.V()
+	if l.local {
+		// The local draft window is measured from the first block position.
+		// The whole proposed block attends bidirectionally inside that window.
+		end := k.Dim(2)
+		start := max(0, end-q.Dim(2)-c.Window)
+		k = k.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
+		v = v.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
+	}
+	scale := float32(1 / math.Sqrt(float64(c.HeadDim)))
+	return nn.ScaledDotProductAttention(b, q, scale, nn.WithKV(k, v, nil))
 }
 
 // SGLang's draft normalizes the FP32 sum and stores a BF16 residual for
@@ -416,13 +495,23 @@ func (p *draftProjection) forward(x *mlx.Array) []*mlx.Array {
 
 func (d *draft) Unembed(h *mlx.Array) *mlx.Array {
 	hidden := h.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, d.config.Width))
-	if d.Vocabulary != nil {
-		return d.Vocabulary.forward(hidden)[0]
+	vocabulary := d.Vocabulary
+	if vocabulary == nil {
+		vocabulary = d.sharedVocabulary
+	}
+	if vocabulary != nil {
+		return vocabulary.forward(hidden)[0]
 	}
 	if logits := d.target.shortVocabularyProjection(hidden); logits != nil {
 		return logits.AsType(mlx.DTypeBFloat16)
 	}
 	return hidden.AsType(mlx.DTypeFloat32).Matmul(d.target.Output.Weight.AsType(mlx.DTypeFloat32).Transpose(1, 0)).AsType(mlx.DTypeBFloat16)
+}
+
+// SelectBatch computes the Markov projections for requests sharing a draft
+// depth. The caller still draws each request's tokens from its own stream.
+func (d *draft) SelectBatch(h, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+	return d.Select(h, logits, anchor, choose)
 }
 
 func (d *draft) Select(h, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {

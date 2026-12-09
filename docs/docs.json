@@ -271,6 +271,58 @@
     {
       "source": "/embeddings",
       "destination": "/capabilities/embeddings"
+    },
+    {
+      "source": "/install/windows",
+      "destination": "/windows"
+    },
+    {
+      "source": "/import/model-from-hf",
+      "destination": "/import"
+    },
+    {
+      "source": "/import/model-from-hugging-face",
+      "destination": "/import"
+    },
+    {
+      "source": "/import/models",
+      "destination": "/import"
+    },
+    {
+      "source": "/thinking",
+      "destination": "/capabilities/thinking"
+    },
+    {
+      "source": "/guides/vision",
+      "destination": "/capabilities/vision"
+    },
+    {
+      "source": "/api/vision",
+      "destination": "/capabilities/vision"
+    },
+    {
+      "source": "/guides/structured-outputs",
+      "destination": "/capabilities/structured-outputs"
+    },
+    {
+      "source": "/guides/context-length",
+      "destination": "/context-length"
+    },
+    {
+      "source": "/openai-compatibility",
+      "destination": "/api/openai-compatibility"
+    },
+    {
+      "source": "/cloud-faq",
+      "destination": "/cloud/faq"
+    },
+    {
+      "source": "/integrations/codex-cli",
+      "destination": "/integrations/codex"
+    },
+    {
+      "source": "/integrations/chatgpt-desktop",
+      "destination": "/integrations/chatgpt"
     }
   ],
   "navigation": {

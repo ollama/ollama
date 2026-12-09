@@ -79,10 +79,10 @@ func TestRelativePrefillMixedHistories(t *testing.T) {
 					defer serial.Free()
 					serial.Update(first, prefixK, prefixV)
 					h = serial.Update(single, trim(newK), trim(newV))
-					out := relativeSDPA(single, trim(pick(q)), nil, nil, trim(pick(table)), trim(pick(sink)), h, window, scale)
+					out := relativeSDPA(single, trim(pick(q)), nil, nil, trim(pick(table)), trim(pick(sink)), h, window, scale, nil)
 					expected[i] = mlx.PadConstant(out, []int{2}, []int{0}, []int{width - live})
 				}
-				got := relativeSDPA(b, q, nil, nil, table, sink, nn.NewRowKVHistory(histories), window, scale)
+				got := relativeSDPA(b, q, nil, nil, table, sink, nn.NewRowKVHistory(histories), window, scale, nil)
 				want := mlx.Concatenate(expected, 0)
 				if got.DType() != mlx.DTypeFloat32 || want.DType() != mlx.DTypeFloat32 {
 					t.Fatal("relative attention must preserve FP32 until the output gate")
@@ -121,11 +121,11 @@ func TestGlobalPrefillMatchesStockGraph(t *testing.T) {
 				b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, tc.queries), SeqOffsets: []int32{int32(tc.prefix)}, SeqQueryLens: []int32{int32(tc.queries)}}
 				h := store.Update(b, values(8, tc.queries, 128, -.008), values(8, tc.queries, 128, .031))
 				scale := float32(1 / math.Sqrt(128))
-				direct := mlx.RelativePositionAttentionBF16Probabilities(q, h.K(), h.V(), table, sink, 0, h.K().Dim(2), scale)
+				direct := relativePositionAttentionBF16Probabilities(q, h.K(), h.V(), table, sink, 0, h.K().Dim(2), scale)
 				if direct == nil {
 					t.Skip("the BF16-probability prefill kernel does not run on this device")
 				}
-				got := relativeSDPA(b, q, nil, nil, table, sink, h, 0, scale)
+				got := relativeSDPA(b, q, nil, nil, table, sink, h, 0, scale, nil)
 				if got.DType() != mlx.DTypeFloat32 || !slices.Equal(got.Dims(), direct.Dims()) {
 					t.Fatalf("prefix %d, %d queries: attention is %v %v, want FP32 %v", tc.prefix, tc.queries, got.DType(), got.Dims(), direct.Dims())
 				}
