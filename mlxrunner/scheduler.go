@@ -572,6 +572,10 @@ func (s *batchScheduler) startRestore(event checkpointRestoreStart) error {
 	return nil
 }
 
+// restoreStepBudget bounds the time one scheduler step spends restoring a
+// checkpoint before other slots decode again.
+var restoreStepBudget = 20 * time.Millisecond
+
 // restoreProgress reports only local readiness. A split must combine all ranks'
 // reports before applying one shared completion; a local miss cannot authorize
 // one rank to prefill while another rank resumes decoding.
@@ -590,7 +594,11 @@ func (s *batchScheduler) restoreProgress(slot *batchSlot) (checkpointRestoreFini
 	if s.r.restoreAllLayers {
 		done, err = p.stepAll(ctx)
 	} else {
-		done, err = p.step(ctx)
+		// Restore layers for up to restoreStepBudget, then yield to decoding
+		// slots. One layer a step would stretch a short restore over as many
+		// steps as the model has layers, often longer than recomputing the
+		// prefix would take.
+		done, err = p.stepFor(ctx, restoreStepBudget)
 	}
 	if done && err != nil {
 		slog.Debug("KV disk restore missed; recomputing", "error", err)
