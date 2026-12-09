@@ -55,6 +55,7 @@ func (a selfAttention) forwardStacked(all *mlx.Array, b *batch.Batch, kvCache, k
 // a caller that fuses that projection with the attention convolution.
 func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer, deferOutput bool) *mlx.Array {
 	rows, tokens := qp.Dim(0), qp.Dim(1)
+	padGlobal := canPadGlobalVerification(b, rows, tokens, a.window, keyCache)
 	width, relative, kvWidth := a.heads*a.headDim, a.heads*a.PositionProjection.Dim(0), a.kvHeads*a.headDim
 	gate := columns(qp, width+relative, 2*width+relative)
 	tau := a.temperature(b, rows, tokens)
@@ -64,6 +65,7 @@ func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.B
 	}
 	var k, v, q, fusedK, fusedV, table, sink *mlx.Array
 	var pending *inlineBias
+	var q1Profile *mlx.Array
 	// The key and value short convolutions fuse into the attention input
 	// kernel where their guards allow.
 	q, fusedK, fusedV, table, sink = a.inputsConv(qp, kp, vp, tokenTau, b, keyCache, valueCache)
@@ -89,14 +91,29 @@ func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.B
 	if q != nil {
 		k, v = fusedK, fusedV
 	} else {
-		q = columns(qp, 0, width).Reshape(rows, tokens, a.heads, a.headDim)
-		r := columns(qp, width, width+relative).Reshape(rows, tokens, a.heads, a.PositionProjection.Dim(0))
+		var r *mlx.Array
+		if clipQ1SupportsRows(rows) && tokens == 1 && a.heads == clipQ1Heads && a.kvHeads == clipQ1KeyHeads &&
+			a.headDim == clipQ1HeadWidth && relative == clipQ1Heads*clipQ1RelativeWidth && mlx.KernelArchitecture() == "sm_121" {
+			var clippedKey *mlx.Array
+			q, clippedKey, r = clipPackCUDAQ1(qp, k, a.QueryScale, a.RelativeScale, tau, a.qkClip, a.relativeClip)
+			if clippedKey != nil {
+				k = clippedKey
+			}
+		}
+		if q == nil {
+			q = columns(qp, 0, width).Reshape(rows, tokens, a.heads, a.headDim)
+			r = columns(qp, width, width+relative).Reshape(rows, tokens, a.heads, a.PositionProjection.Dim(0))
+			q = clipL2(q, a.QueryScale, tau, a.qkClip).Transpose(0, 2, 1, 3)
+			k = clipL2(k.Reshape(rows, tokens, a.kvHeads, a.headDim), nil, nil, a.qkClip).Transpose(0, 2, 1, 3)
+			r = clipL2(r, a.RelativeScale, tau, a.relativeClip)
+		}
 		sink = columns(qp, 2*width+relative, 2*width+relative+a.heads).Transpose(0, 2, 1).ExpandDims(-1)
-		q = clipL2(q, a.QueryScale, tau, a.qkClip).Transpose(0, 2, 1, 3)
-		k = clipL2(k.Reshape(rows, tokens, a.kvHeads, a.headDim), nil, nil, a.qkClip).Transpose(0, 2, 1, 3)
 		v = mlx.RMSNormFn(v.Reshape(rows, tokens, a.kvHeads, a.headDim), nil, a.rmsEpsilon).Transpose(0, 2, 1, 3)
-		r = clipL2(r, a.RelativeScale, tau, a.relativeClip)
-		table = r.Matmul(a.PositionProjection).Transpose(0, 2, 1, 3)
+		if tokens == 1 && mlx.KernelArchitecture() == "sm_121" && eligibleRelativeBiasQ1(b) {
+			q1Profile = r
+		} else {
+			table = r.Matmul(a.PositionProjection).Transpose(0, 2, 1, 3)
+		}
 	}
 
 	var history *nn.KVHistory
@@ -104,15 +121,26 @@ func (a selfAttention) attend(qp, kp, vp *mlx.Array, dtype mlx.DType, b *batch.B
 		history = kvCache.(cache.Attention).Update(b, k, v)
 	}
 	scale := float32(1 / math.Sqrt(float64(a.headDim)))
+	var attended *mlx.Array
+	if q1Profile != nil {
+		attended, table = relativeBiasQ1ForHistory(b, q, q1Profile, a.PositionProjection, sink, history, a.window, scale)
+	}
 	// The fused attention reproduces compiledAttentionGate's rounding, so it may
 	// replace the gate only where that gate runs.
-	compiledGate := mlx.MetalIsAvailable() && gate.DType() == dtype
-	if compiledGate {
+	metal := mlx.MetalIsAvailable()
+	compiledGate := (metal || mlx.CUDAIsAvailable()) && gate.DType() == dtype
+	if compiledGate && metal {
 		if gated := gatedShortAttention(b, q, table, sink, gate, history, a.window, scale); gated != nil {
 			return a.output(gated, deferOutput)
 		}
 	}
-	attended := relativeSDPA(b, q, k, v, table, sink, history, a.window, scale, pending)
+	if attended == nil && padGlobal && history != nil && history.Rows() == nil &&
+		int(b.SeqOffsets[0])+tokens == history.K().Dim(2) {
+		attended = padShortGlobalVerification(q, history.K(), history.V(), table, sink, scale)
+	}
+	if attended == nil {
+		attended = relativeSDPA(b, q, k, v, table, sink, history, a.window, scale, pending)
+	}
 	attended = attended.Transpose(0, 2, 1, 3).Reshape(rows, tokens, a.heads*a.headDim)
 	if compiledGate {
 		return a.output(compiledAttentionGate(attended, gate), deferOutput)
@@ -295,7 +323,7 @@ func clipL2(x, weight, temperature *mlx.Array, threshold float32) *mlx.Array {
 		}
 		inputs = append(inputs, temperature)
 	}
-	if mlx.MetalIsAvailable() {
+	if mlx.MetalIsAvailable() || mlx.CUDAIsAvailable() {
 		return compiledClipL2(inputs...)[0]
 	}
 	return clipL2Tensors(inputs...)[0]
@@ -320,6 +348,11 @@ func clipL2Tensors(inputs ...*mlx.Array) []*mlx.Array {
 
 func relativeSDPA(b *batch.Batch, q, k, v, table, sink *mlx.Array, history *nn.KVHistory, window int, scale float32, pending *inlineBias) *mlx.Array {
 	if history != nil && history.Rows() != nil {
+		if mlx.KernelArchitecture() == "sm_121" && q.Dim(2) == 1 {
+			if result := directRowAttention(b, q, table, sink, history.Rows(), window, scale); result != nil {
+				return result
+			}
+		}
 		output := make([]*mlx.Array, q.Dim(0))
 		for i, row := range history.Rows() {
 			selectRow := func(x *mlx.Array) *mlx.Array {
@@ -329,10 +362,10 @@ func relativeSDPA(b *batch.Batch, q, k, v, table, sink *mlx.Array, history *nn.K
 		}
 		return mlx.Concatenate(output, 0)
 	}
-	// Attention stays in FP32 through its output gate. Preserve the stored
-	// BF16 keys and values, and widen only the views used by this forward.
-	q = q.AsType(mlx.DTypeFloat32)
 	if history == nil {
+		// Attention stays in FP32 through its output gate. Preserve the stored
+		// BF16 keys and values, and widen only the views used by this forward.
+		q = q.AsType(mlx.DTypeFloat32)
 		k, v = k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32)
 		return relativeWindowSDPA(b, q, table, sink, k.Dim(2), window, scale, nn.WithKV(k, v, b.SeqQueryLens))
 	}
@@ -347,11 +380,63 @@ func relativeSDPA(b *batch.Batch, q, k, v, table, sink *mlx.Array, history *nn.K
 			}
 			row := &batch.Batch{InputIDs: b.InputIDs.Slice(mlx.Slice(), mlx.Slice(0, live)), SeqOffsets: b.SeqOffsets, SeqQueryLens: b.SeqQueryLens}
 			h := nn.NewKVHistory(trim(history.K()), trim(history.V()), nil)
-			out := relativeCachedSDPA(row, trim(q), trim(table), trim(sink), h, window, window, scale, nil)
+			out := fusedBlockSDPA(row, trim(q), trim(table), trim(sink), h, window, scale)
+			if out == nil {
+				out = relativeCachedSDPA(row, trim(q).AsType(mlx.DTypeFloat32), trim(table), trim(sink), h, window, window, scale, nil)
+			}
 			return mlx.PadConstant(out, []int{2}, []int{0}, []int{pad})
 		}
 	}
+	if out := fusedBlockSDPA(b, q, table, sink, history, window, scale); out != nil {
+		return out
+	}
+	// Attention stays in FP32 through its output gate. Preserve the stored
+	// BF16 keys and values, and widen only the views used by this forward.
+	// The CUDA prefill keeps Q in BF16 so the flash SDPA (cuDNN, BF16/FP16
+	// only) is selected instead of the generic matmul+softmax fallback. A
+	// decode block takes the same route in fusedBlockSDPA above.
+	if !(mlx.CUDAIsAvailable() && queries > shortTargetRows) {
+		q = q.AsType(mlx.DTypeFloat32)
+	}
 	return relativeCachedSDPA(b, q, table, sink, history, window, 0, scale, pending)
+}
+
+// fusedBlockSDPA applies the CUDA tiled bias and cuDNN flash attention to a
+// verification block of up to shortTargetRows queries whose history ends at the
+// block, the route relativePositionAttentionBlock supplies. It returns nil
+// wherever another route must serve the block: another platform, a single query
+// or an FP32 query (or a wider block, which relativeCachedSDPA's prefill branch
+// takes), a padded or multi-request batch, a history that does not end at the
+// block, or a head width the flash kernel rejects.
+func fusedBlockSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.KVHistory, window int, scale float32) *mlx.Array {
+	if !mlx.CUDAIsAvailable() || history == nil || history.Rows() != nil {
+		return nil
+	}
+	queries := q.Dim(2)
+	// Ordering matters as much as the shapes: the tiled bias numbers keys from
+	// the end of the history, so the block's own positions must be the last
+	// rows of the view. Every cache Inkling 2 Mini builds for attention keeps
+	// that layout, and b records the write that produced it.
+	if queries < 2 || queries > shortTargetRows || q.DType() != mlx.DTypeBFloat16 ||
+		len(b.SeqQueryLens) != 1 || int(b.SeqQueryLens[0]) != queries ||
+		int(b.SeqOffsets[0])+queries < history.K().Dim(2) {
+		return nil
+	}
+	return relativePositionAttentionBlock(q, history.K(), history.V(), table, sink, window, scale)
+}
+
+// cudaCachedDecodeSDPA applies CUDA attention to one query over an ordered
+// history containing only visible keys. Only the learned relative bias needs
+// a mask tensor. Native SDPA promotes Q, K and V to a common dtype.
+func cudaCachedDecodeSDPA(q, table, sink *mlx.Array, history *nn.KVHistory, scale float32) *mlx.Array {
+	keys := history.K().Dim(2)
+	shifted := relativePositionDecodeBias(table, sink, keys)
+	if shifted == nil {
+		shifted = relativeBiasGraph(table, sink, keys)
+	}
+	return mlx.FastScaledDotProductAttentionWithSinks(
+		q, history.K(), history.V(), scale, mlx.FastSDPANoWindow, "", shifted,
+		mlx.Zeros(q.DType(), q.Dim(1)))
 }
 
 // A cache history normally supplies its own sliding mask. A trimmed chronological
@@ -389,6 +474,11 @@ func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.K
 		}
 	}
 	stored := history
+	if queries == 1 && mlx.CUDAIsAvailable() && maskWindow == 0 {
+		if out := cudaCachedDecodeSDPA(q, table, sink, history, scale); out != nil {
+			return out
+		}
+	}
 	history = history.AsType(mlx.DTypeFloat32)
 	if queries == 1 || queries > shortTargetRows {
 		return relativeWindowSDPA(b, q, table, sink, keys, maskWindow, scale, nn.WithKVHistory(history))
@@ -418,6 +508,13 @@ func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.K
 		}
 		if out := relativePositionAttention(selectQuery(q), rows(stored.K()), rows(stored.V()), selectQuery(table), selectQuery(sink), window, scale); out != nil {
 			output[i] = out
+			continue
+		}
+		if mlx.CUDAIsAvailable() && row.SeqQueryLens[0] == 1 && int(row.SeqOffsets[0])+1 >= end-start {
+			// This live query's chronological view contains only visible keys.
+			// Reuse the shared FP32 casts without constructing an all-zero causal mask.
+			h := nn.NewKVHistory(rows(history.K()), rows(history.V()), nil)
+			output[i] = cudaCachedDecodeSDPA(selectQuery(q), selectQuery(table), selectQuery(sink), h, scale)
 			continue
 		}
 		output[i] = relativeWindowSDPA(row, selectQuery(q), selectQuery(table), selectQuery(sink),

@@ -230,11 +230,11 @@ func TestRelativeAttentionCUDAFallback(t *testing.T) {
 		if !mlx.CUDAIsAvailable() {
 			t.Skip("requires CUDA")
 		}
-		for _, width := range []int{1, 4, 8, 9, 64} {
-			q, k, v, table, sink := relativeAttentionTestInputs(width, 1041, 8, 2, 128, 1024)
+		for _, queries := range []int{1, 4, 8} {
+			q, k, v, table, sink := relativeAttentionTestInputs(queries, 1041, 8, 2, 128, 1024)
 			for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
 				if out := relativePositionAttention(q.AsType(dtype), k, v, table, sink, 1024, 0.125); out != nil {
-					t.Fatalf("CUDA attention with %d queries of dtype %v must use native SDPA", width, dtype)
+					t.Fatalf("CUDA attention with %d queries of dtype %v must use native SDPA", queries, dtype)
 				}
 			}
 		}

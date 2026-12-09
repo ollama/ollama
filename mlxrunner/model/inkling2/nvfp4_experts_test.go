@@ -276,15 +276,22 @@ func benchmarkInklingNVFP4Down(b *testing.B, hybrid bool) {
 	}
 }
 
-// benchmarkInklingMetalKernel measures one completed, fresh graph per loop.
-// Inputs and the first compilation belong outside the timed loop.
 func benchmarkInklingMetalKernel(b *testing.B, m5 bool, prepare func() func() *mlx.Array) {
+	b.Helper()
+	benchmarkInklingKernel(b, "requires the corresponding Metal path", func() bool {
+		generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
+		return mlx.MetalIsAvailable() && (!m5 || (generation >= 17 && mlx.HasMetalTensorOps()))
+	}, prepare)
+}
+
+// benchmarkInklingKernel measures one completed, fresh graph per loop.
+// Inputs and the first compilation belong outside the timed loop.
+func benchmarkInklingKernel(b *testing.B, skipReason string, available func() bool, prepare func() func() *mlx.Array) {
 	b.Helper()
 	worker := mlxtest.Worker(b)
 	var supported, launched bool
 	if err := worker.Do(b.Context(), func() error {
-		generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
-		supported = mlx.MetalIsAvailable() && (!m5 || (generation >= 17 && mlx.HasMetalTensorOps()))
+		supported = available()
 		if !supported {
 			return nil
 		}
@@ -307,7 +314,7 @@ func benchmarkInklingMetalKernel(b *testing.B, m5 bool, prepare func() func() *m
 		b.Fatal(err)
 	}
 	if !supported {
-		b.Skip("requires the corresponding Metal path")
+		b.Skip(skipReason)
 	}
 	if !launched {
 		b.Fatal("benchmark projection declined its fixture")

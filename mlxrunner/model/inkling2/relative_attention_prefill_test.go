@@ -93,3 +93,64 @@ func TestRelativeAttentionPrefill(t *testing.T) {
 		}
 	})
 }
+
+func TestCUDARelativePrefillMaskOffsets(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.CUDAIsAvailable() {
+			t.Skip("requires CUDA")
+		}
+		const heads, queries, keys, distances, window = 3, 4, 259, 7, 13
+		table := make([]float32, queries*heads*distances)
+		for i := range table {
+			table[i] = float32(i)
+		}
+		sinks := make([]float32, queries*heads)
+		for i := range sinks {
+			sinks[i] = float32(i)
+		}
+		for _, tc := range []struct {
+			leading int
+			apply   func(mlx.KernelLaunch) ([]*mlx.Array, bool)
+		}{
+			{0, relativeAttentionMask.ApplyCUDA},
+			{252, relativeAttentionMaskLeading.ApplyCUDA},
+		} {
+			mlx.Scoped(func() {
+				inputs := []*mlx.Array{
+					mlx.FromValues(table, 1, queries, heads, distances), mlx.FromValues(sinks, 1, queries, heads, 1),
+					mlx.FromValue(queries), mlx.FromValue(keys), mlx.FromValue(window),
+				}
+				if tc.leading > 0 {
+					inputs = append(inputs, mlx.FromValue(tc.leading))
+				}
+				out, ok := tc.apply(mlx.KernelLaunch{
+					Inputs: inputs, DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: mlx.DTypeFloat32}},
+					Ints:    []mlx.KernelIntArg{{Name: "Heads", Value: heads}, {Name: "Distances", Value: distances}},
+					Outputs: []mlx.KernelOutput{{Name: "relative_bias", Shape: []int32{1, heads, queries, keys}, DType: mlx.DTypeFloat32}},
+					Grid:    [3]int{keys, queries, heads}, ThreadGroup: [3]int{256, 1, 1},
+				})
+				if !ok || len(out) != 1 {
+					t.Fatalf("CUDA relative-mask launch failed with %d leading keys", tc.leading)
+				}
+				values := out[0].Floats()
+				for head := range heads {
+					for query := range queries {
+						row := query*heads + head
+						for key := range keys {
+							distance := keys - queries + query - key
+							want := -sinks[row]
+							if key < tc.leading || distance < 0 || distance >= window {
+								want = float32(math.Inf(-1))
+							} else if distance < distances {
+								want = table[row*distances+distance] - sinks[row]
+							}
+							if got := values[(head*queries+query)*keys+key]; got != want {
+								t.Fatalf("leading %d, head %d, query %d, key %d: got %v, want %v", tc.leading, head, query, key, got, want)
+							}
+						}
+					}
+				}
+			})
+		}
+	})
+}

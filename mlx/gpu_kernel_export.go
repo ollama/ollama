@@ -18,9 +18,8 @@ type KernelSpec struct {
 	Outputs []string
 	Metal   KernelSource
 	CUDA    KernelSource
-	// Strided Metal kernels index their inputs through <name>_shape and
-	// <name>_strides, so views are bound without a contiguous copy. CUDA
-	// kernels always receive row-contiguous inputs.
+	// Strided allows kernels to index input views using <name>_shape and
+	// <name>_strides without requiring a row-contiguous copy.
 	Strided bool
 	// AtomicOutputs binds every Metal output as device atomic<T>, for kernels
 	// that accumulate across threadgroups; pair it with
@@ -28,7 +27,7 @@ type KernelSpec struct {
 	AtomicOutputs bool
 	// Fallback computes the same outputs with graph ops when no GPU backend
 	// can run the launch. Kernels whose callers decline gracefully through
-	// ApplyMetal leave it nil.
+	// ApplyMetal or ApplyCUDA leave it nil.
 	Fallback func(KernelLaunch) []*Array
 }
 
@@ -51,8 +50,8 @@ type KernelOutput struct {
 	DType DType
 }
 
-// KernelLaunch is the per-call configuration for Kernel.Run and
-// Kernel.ApplyMetal. Grid and thread-group units are shared across backends.
+// KernelLaunch is the per-call configuration shared by Kernel.Run,
+// Kernel.ApplyMetal, and Kernel.ApplyCUDA.
 type KernelLaunch struct {
 	DTypes      []KernelDTypeArg
 	Ints        []KernelIntArg
@@ -131,6 +130,12 @@ func (k *Kernel) Run(launch KernelLaunch) []*Array {
 // ApplyMetal launches the Metal backend only, reporting whether it ran.
 func (k *Kernel) ApplyMetal(launch KernelLaunch) ([]*Array, bool) {
 	return k.k.applyMetal(launch.internal())
+}
+
+// ApplyCUDA builds a CUDA-only launch and reports whether CUDA accepted it.
+// The returned arrays remain lazy until evaluated.
+func (k *Kernel) ApplyCUDA(launch KernelLaunch) ([]*Array, bool) {
+	return k.k.applyCUDA(launch.internal())
 }
 
 // KernelArchitecture returns the default device's architecture, the string

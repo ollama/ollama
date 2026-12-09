@@ -2,6 +2,7 @@ package inkling2
 
 import (
 	"fmt"
+	"log/slog"
 	"slices"
 
 	"github.com/ollama/ollama/mlx"
@@ -25,7 +26,7 @@ func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
 	output = output.Slice(mlx.Slice(0, c.UnpaddedVocab), mlx.Slice())
 	if m.fp32Output {
 		// Short products read the BF16 head and accumulate in FP32.
-		if mlx.MetalIsAvailable() {
+		if mlx.MetalIsAvailable() || mlx.CUDAIsAvailable() {
 			m.ShortOutput = nn.NewLinear(output, nil)
 		}
 		output = output.AsType(mlx.DTypeFloat32)
@@ -56,12 +57,32 @@ func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
 	if m.Vision != nil && reader.err == nil {
 		reader.vision(m.Vision, c.HiddenSize)
 	}
+	if reader.err == nil && c.Loop != nil && mlx.KernelArchitecture() == "sm_121" {
+		slog.Info("Inkling CUDA contiguous controller weights selected")
+	}
 	return reader.err
 }
 
 type weightReader struct {
 	tensors map[string]*mlx.Array
 	err     error
+}
+
+// roundUpTo128 rounds n up to the next multiple of 128, the tile width the
+// CUDA quantized tensor-core matmul requires for its output dimension.
+func roundUpTo128(n int) int {
+	return (n + 127) / 128 * 128
+}
+
+// padVocabWeight pads the row dimension of a vocabulary projection to a
+// multiple of 128. The extra rows are never sampled and are discarded after
+// the projection.
+func padVocabWeight(w *mlx.Array, vocab int) *mlx.Array {
+	pad := roundUpTo128(vocab) - vocab
+	if pad == 0 {
+		return w
+	}
+	return mlx.PadConstant(w, []int{0}, []int{0}, []int{pad})
 }
 
 func (r *weightReader) tensor(name string, shape ...int) *mlx.Array {
@@ -165,11 +186,11 @@ func (r *weightReader) layer(c textConfig, index int, local bool, queries, kvQue
 			down := r.tensor(stem+"down_weight", c.Loop.GateRank, 2*c.HiddenSize)
 			if r.err == nil {
 				downs = append(downs, down)
-				gates = append(gates, mlx.Concatenate([]*mlx.Array{gain, forget}, 0).Transpose(1, 0))
+				gates = append(gates, mlx.Concatenate([]*mlx.Array{gain, forget}, 0))
 			}
 		}
 		if r.err == nil {
-			layer.Controllers = newLoopControllers(mlx.Stack(downs, 0), mlx.Stack(gates, 0))
+			layer.Controllers = stackLoopControllers(mlx.Stack(downs, 0), gates, mlx.KernelArchitecture() == "sm_121")
 			for i := range layer.MessageProjections {
 				layer.MessageProjections[i] = layer.Controllers.gate(i)
 			}

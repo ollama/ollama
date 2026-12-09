@@ -12,7 +12,8 @@ import (
 func relativeAttentionPrefill(q, k, v, table, sink *mlx.Array, window int, scale float32) *mlx.Array {
 	// Native matrix attention uses the same key-tile alignment for these widths.
 	width := q.Dim(3)
-	if (width != 64 && width != 128) || !mlx.MetalIsAvailable() {
+	useCUDA := mlx.CUDAIsAvailable()
+	if (width != 64 && width != 128) || (!useCUDA && !mlx.MetalIsAvailable()) {
 		return nil
 	}
 	heads, queries, keys := q.Dim(1), q.Dim(2), k.Dim(2)
@@ -39,15 +40,23 @@ func relativeAttentionPrefill(q, k, v, table, sink *mlx.Array, window int, scale
 			return nil
 		}
 		// Pass query-major tables so the mask kernel reads adjacent heads per query.
-		bias, ok := relativeAttentionMask.ApplyMetal(mlx.KernelLaunch{
+		launch := mlx.KernelLaunch{
 			Inputs:  []*mlx.Array{cut(table, begin, end).Transpose(0, 2, 1, 3), cut(sink, begin, end).Transpose(0, 2, 1, 3), mlx.FromValue(n), mlx.FromValue(span), mlx.FromValue(window)},
 			DTypes:  []mlx.KernelDTypeArg{{Name: "T", DType: q.DType()}},
 			Ints:    []mlx.KernelIntArg{{Name: "Heads", Value: heads}, {Name: "Distances", Value: table.Dim(3)}},
 			Outputs: []mlx.KernelOutput{{Name: "relative_bias", Shape: []int32{1, int32(heads), int32(n), int32(span)}, DType: q.DType()}},
 			Grid:    [3]int{span, n, heads}, ThreadGroup: [3]int{256, 1, 1},
-		})
-		if !ok {
-			return nil
+		}
+		var bias []*mlx.Array
+		if useCUDA {
+			bias, _ = relativeAttentionMask.ApplyCUDA(launch)
+		}
+		if bias == nil {
+			got, ok := relativeAttentionMask.ApplyMetal(launch)
+			if !ok {
+				return nil
+			}
+			bias = got
 		}
 		out := mlx.FastScaledDotProductAttentionWithSinks(cut(q, begin, end), cut(k, firstKey, lastKey), cut(v, firstKey, lastKey), scale, mlx.FastSDPANoWindow, "", bias[0], sinks)
 		if begin == 0 && end == queries {
@@ -63,7 +72,7 @@ func relativeAttentionPrefill(q, k, v, table, sink *mlx.Array, window int, scale
 // All keys are causal for this row; the caller applies any sliding-window mask.
 func relativePositionDecodeBias(table, sink *mlx.Array, keys int) *mlx.Array {
 	if table == nil || sink == nil || keys < 1 || keys > math.MaxInt32 ||
-		!mlx.MetalIsAvailable() {
+		(!mlx.MetalIsAvailable() && !mlx.CUDAIsAvailable()) {
 		return nil
 	}
 	if table.NumDims() != 4 || table.Dim(0) != 1 || table.Dim(2) != 1 ||
@@ -75,15 +84,23 @@ func relativePositionDecodeBias(table, sink *mlx.Array, keys int) *mlx.Array {
 		sink.NumDims() != 4 || sink.Dim(0) != 1 || sink.Dim(1) != heads || sink.Dim(2) != 1 || sink.Dim(3) != 1 {
 		return nil
 	}
-	result, ok := relativeAttentionMask.ApplyMetal(mlx.KernelLaunch{
+	launch := mlx.KernelLaunch{
 		Inputs:  []*mlx.Array{table, sink, mlx.FromValue(1), mlx.FromValue(keys), mlx.FromValue(0)},
 		DTypes:  []mlx.KernelDTypeArg{{Name: "T", DType: mlx.DTypeFloat32}},
 		Ints:    []mlx.KernelIntArg{{Name: "Heads", Value: heads}, {Name: "Distances", Value: distances}},
 		Outputs: []mlx.KernelOutput{{Name: "relative_bias", Shape: []int32{1, int32(heads), 1, int32(keys)}, DType: mlx.DTypeFloat32}},
 		Grid:    [3]int{keys, 1, heads}, ThreadGroup: [3]int{256, 1, 1},
-	})
-	if !ok {
-		return nil
+	}
+	var result []*mlx.Array
+	if mlx.CUDAIsAvailable() {
+		result, _ = relativeAttentionMask.ApplyCUDA(launch)
+	}
+	if result == nil {
+		got, ok := relativeAttentionMask.ApplyMetal(launch)
+		if !ok {
+			return nil
+		}
+		result = got
 	}
 	return result[0]
 }
@@ -103,7 +120,33 @@ float shifted = relative - float(sinks[row]);
 bool masked = distance < 0 || (window > 0 && distance >= window);
 bias[(pos.z * queries + pos.y) * keys + pos.x] = T(masked ? -INFINITY : shifted);
 `},
+	CUDA: mlx.KernelSource{Source: relativeAttentionMaskCUDAInputs + `
+// Metal dispatches an exact thread count; CUDA rounds the grid up to whole
+// blocks, so a partial final block addresses keys past the end.
+` + relativeAttentionMaskCUDABias + `
+bool masked = distance < 0 || (windowValue > 0 && distance >= windowValue);
+float biasValue = masked ? -INFINITY : shifted;
+auto biasRow = static_cast<unsigned long long>(head) * queriesValue + query;
+bias[biasRow * keysValue + key] = static_cast<T>(biasValue);
+`},
 })
+
+const relativeAttentionMaskCUDAInputs = `
+int key = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+int query = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+int head = static_cast<int>(blockIdx.z);
+int queriesValue = static_cast<int>(*queries);
+int keysValue = static_cast<int>(*keys);
+int windowValue = static_cast<int>(*window);
+`
+
+const relativeAttentionMaskCUDABias = `if (key >= keysValue || query >= queriesValue) {
+    return;
+}
+int distance = keysValue - queriesValue + query - key;
+auto row = static_cast<unsigned long long>(query) * Heads + head;
+float relative = (distance >= 0 && distance < Distances) ? static_cast<float>(table[row * Distances + distance]) : 0.0f;
+float shifted = relative - static_cast<float>(sinks[row]);`
 
 // relativePositionAttentionBF16Probabilities computes causal attention in reverse 128-key
 // blocks. It expects BF16 query values widened to FP32. The tensor operations accumulate
@@ -346,3 +389,68 @@ for (int r = 0; r < min(rows, Queries - rowStart); ++r) {
 }
 `},
 })
+
+// relativeAttentionMaskLeading hides the padding a decode block adds in front of
+// its history, so one flash plan serves every round the block spans. It is a CUDA
+// kernel: the shared mask shader stays untouched for Metal, and a backend without
+// this launch falls back to the unpadded route.
+var relativeAttentionMaskLeading = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_mask_leading",
+	Inputs:  []string{"table", "sinks", "queries", "keys", "window", "leading"},
+	Outputs: []string{"bias"},
+	CUDA: mlx.KernelSource{Source: relativeAttentionMaskCUDAInputs + `int leadingValue = static_cast<int>(*leading);
+` + relativeAttentionMaskCUDABias + `
+bool masked = key < leadingValue || distance < 0 || (windowValue > 0 && distance >= windowValue);
+auto biasRow = static_cast<unsigned long long>(head) * queriesValue + query;
+bias[biasRow * keysValue + key] = static_cast<T>(masked ? -INFINITY : shifted);
+`},
+})
+
+// relativeAttentionTilesLeading is relativeAttentionPrefill with a padded key
+// extent: the first leading keys of k and v are zeros that the bias masks. It
+// returns nil where the leading mask cannot run.
+func relativeAttentionTilesLeading(q, k, v, table, sink *mlx.Array, leading, window int, scale float32) *mlx.Array {
+	width := q.Dim(3)
+	if !mlx.CUDAIsAvailable() || (width != 64 && width != 128) {
+		return nil
+	}
+	heads, queries, keys := q.Dim(1), q.Dim(2), k.Dim(2)
+	sinks := mlx.Zeros(q.DType(), heads)
+	const tile = 256
+	cut := func(x *mlx.Array, start, end int) *mlx.Array {
+		return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
+	}
+	var pieces []*mlx.Array
+	for begin := 0; begin < queries; {
+		end := min(queries, begin+tile)
+		if queries-end < 64 {
+			end = queries
+		}
+		lastKey := keys - queries + end
+		firstKey := 0
+		if window > 0 {
+			firstKey = max(0, keys-queries+begin+1-window) / 64 * 64
+		}
+		n, span := end-begin, lastKey-firstKey
+		if uint64(heads)*uint64(n)*uint64(span) > math.MaxUint32 {
+			return nil
+		}
+		bias, ok := relativeAttentionMaskLeading.ApplyCUDA(mlx.KernelLaunch{
+			Inputs:  []*mlx.Array{cut(table, begin, end).Transpose(0, 2, 1, 3), cut(sink, begin, end).Transpose(0, 2, 1, 3), mlx.FromValue(n), mlx.FromValue(span), mlx.FromValue(window), mlx.FromValue(max(0, leading-firstKey))},
+			DTypes:  []mlx.KernelDTypeArg{{Name: "T", DType: q.DType()}},
+			Ints:    []mlx.KernelIntArg{{Name: "Heads", Value: heads}, {Name: "Distances", Value: table.Dim(3)}},
+			Outputs: []mlx.KernelOutput{{Name: "relative_bias", Shape: []int32{1, int32(heads), int32(n), int32(span)}, DType: q.DType()}},
+			Grid:    [3]int{span, n, heads}, ThreadGroup: [3]int{256, 1, 1},
+		})
+		if !ok {
+			return nil
+		}
+		out := mlx.FastScaledDotProductAttentionWithSinks(cut(q, begin, end), cut(k, firstKey, lastKey), cut(v, firstKey, lastKey), scale, mlx.FastSDPANoWindow, "", bias[0], sinks)
+		if begin == 0 && end == queries {
+			return out
+		}
+		pieces = append(pieces, out)
+		begin = end
+	}
+	return mlx.Concatenate(pieces, 2)
+}

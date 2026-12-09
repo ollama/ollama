@@ -76,6 +76,47 @@ func relativePositionAttention(q, k, v, table, sink *mlx.Array, window int, scal
 	return relativeAttentionSplitMerge(kernel, parts, q, k, v, table, sink, window, scale)
 }
 
+// relativePositionAttentionBlock applies the tiled bias and flash attention that
+// prefill uses to one block of up to eight queries over the newest keys of a
+// cached history, which is how CUDA serves a decode block: one bias build and
+// one attention call for the whole block replace the mask, softmax and two
+// GEMVs the FP32 graph runs for each query. Q, K, V, the table and the sink
+// take the shapes RelativePositionAttention documents, with the queries the
+// final rows of K. Elsewhere Metal's split decode kernels serve the block, so
+// this returns nil, as it does for one query, an FP32 query, a head width the
+// flash kernel does not take.
+func relativePositionAttentionBlock(q, k, v, table, sink *mlx.Array, window int, scale float32) *mlx.Array {
+	if !relativeAttentionShapes(q, k, v, table, sink, window) || !relativeAttentionTiledBlock(q) {
+		return nil
+	}
+	// A decode block is a prefill tile that happens to be 2..8 rows. Pad the key
+	// extent up to the multiple of 256 above it so one flash plan covers every
+	// round the block spans; the leading keys are masked by the CUDA tile bias.
+	// Without that launch (or without a window to bound the history) the block
+	// takes the unpadded route.
+	if window > 0 && k.Dim(2) < window {
+		if extent := (k.Dim(2) + 255) / 256 * 256; extent > k.Dim(2) {
+			pad := func(x *mlx.Array) *mlx.Array {
+				return mlx.PadConstant(x, []int{2}, []int{extent - k.Dim(2)}, []int{0})
+			}
+			if out := relativeAttentionTilesLeading(q, pad(k), pad(v), table, sink, extent-k.Dim(2), window, scale); out != nil {
+				return out
+			}
+		}
+	}
+	return relativeAttentionPrefill(q, k, v, table, sink, window, scale)
+}
+
+// relativeAttentionTiledBlock reports whether a short block of queries takes the
+// prefill route's tiled bias and flash attention. CUDA has no split decode
+// kernel and its flash SDPA is BF16 or FP16 only, so there a block of two or
+// more BF16 queries costs one bias build and one attention call instead of a
+// mask, softmax and two GEMVs per query. Elsewhere Metal's split kernels serve
+// the block.
+func relativeAttentionTiledBlock(q *mlx.Array) bool {
+	return q.Dim(2) > 1 && q.DType() == mlx.DTypeBFloat16 && mlx.CUDAIsAvailable() && !mlx.MetalIsAvailable()
+}
+
 // relativeBlockSplit returns how many leading queries of a block over keys take
 // a different kernel or partition count than its last query when each is
 // decoded alone, or 0 when the whole block agrees. Partials depend only on a
