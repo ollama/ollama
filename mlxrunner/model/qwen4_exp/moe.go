@@ -5,6 +5,7 @@ import (
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/qwen3_5"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
@@ -88,6 +89,11 @@ func (m *Model) loadSparseMoE(linears model.LinearFactory, tensors map[string]*m
 	if moe.Down, err = m.loadExpertProjection(tensors, prefix+".experts.down_proj"); err != nil {
 		return nil, err
 	}
+	// Routed experts index the banks by the router's output position.
+	if experts := int(m.NumExperts); int(moe.Gate.OutputDim()) != experts || moe.GateUp.Weight.Dim(0) != experts || moe.Down.Weight.Dim(0) != experts {
+		return nil, fmt.Errorf("%s: router width %d and expert banks %d, %d do not match num_experts %d",
+			prefix, moe.Gate.OutputDim(), moe.GateUp.Weight.Dim(0), moe.Down.Weight.Dim(0), experts)
+	}
 	if moe.SharedGate, err = requiredLinear(linears, prefix+".shared_expert_gate"); err != nil {
 		return nil, err
 	}
@@ -121,22 +127,46 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	B, L := int32(dims[0]), int32(dims[1])
 	topK := cfg.NumExpertsPerTok
 
-	probs := mlx.SoftmaxAxis(m.Gate.Forward(x), -1, true)
-	indices := mlx.Argpartition(mlx.Neg(probs), int(topK)-1, -1)
-	indices = indices.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(topK)))
-	scores := mlx.TakeAlongAxis(probs, indices, -1)
-	scores = mlx.Div(scores, mlx.Sum(scores, -1, true))
+	logits := m.Gate.Forward(x)
+	indices, scores := qwen3_5.RouteSoftmaxTopK(logits, int(topK))
+	if indices != nil {
+		// The fused path reads the rows flat; only the wider fallbacks below
+		// want [B, L, topK].
+		indices, scores = indices.Reshape(int(B), int(L), int(topK)), scores.Reshape(int(B), int(L), int(topK))
+	} else {
+		probs := mlx.SoftmaxAxis(logits, -1, true)
+		indices = mlx.Argpartition(mlx.Neg(probs), int(topK)-1, -1)
+		indices = indices.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(topK)))
+		scores = mlx.TakeAlongAxis(probs, indices, -1)
+		scores = mlx.Div(scores, mlx.Sum(scores, -1, true))
+	}
 
+	if B*L < 64 {
+		shared := m.Shared.Forward(x)
+		sharedGate := m.SharedGate.Forward(x)
+		if out := m.fusedExperts(x, indices, scores, shared, sharedGate, int(topK)); out != nil {
+			return out
+		}
+	}
 	xFlat := mlx.Reshape(x, B*L, 1, 1, cfg.HiddenSize)
 	indexFlat := mlx.Reshape(indices, B*L, topK)
 	doSort := B*L >= 64
-	var inverse *mlx.Array
+	var slots *mlx.Array
 	if doSort {
-		all := mlx.Flatten(indexFlat)
-		order := mlx.Argsort(all, 0)
-		inverse = mlx.Argsort(order, 0)
-		xFlat = mlx.ExpandDims(mlx.Take(mlx.Squeeze(xFlat, 1), mlx.FloorDivideScalar(order, topK), 0), 1)
-		indexFlat = mlx.Reshape(mlx.Take(all, order, 0), B*L*topK, 1)
+		// The counting scatter orders the routes expert-major without the
+		// sort pair; the GEMMs only need each expert's rows contiguous.
+		if xSorted, idsSorted, s := qwen3_5.MoERouteScatter(mlx.Reshape(x, B*L, cfg.HiddenSize),
+			mlx.Reshape(indices, B*L, topK), int(topK), int(cfg.NumExperts)); s != nil {
+			xFlat = mlx.Reshape(xSorted, B*L*topK, 1, 1, cfg.HiddenSize)
+			indexFlat = idsSorted
+			slots = s
+		} else {
+			all := mlx.Flatten(indexFlat)
+			order := mlx.Argsort(all, 0)
+			slots = mlx.Argsort(order, 0)
+			xFlat = mlx.ExpandDims(mlx.Take(mlx.Squeeze(xFlat, 1), mlx.FloorDivideScalar(order, topK), 0), 1)
+			indexFlat = mlx.Reshape(mlx.Take(all, order, 0), B*L*topK, 1)
+		}
 	}
 
 	gateUp := m.GateUp.Forward(xFlat, indexFlat, doSort)
@@ -145,15 +175,39 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	up := gateUp.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
 	hidden := mlx.SwiGLU(gate, up)
 	down := m.Down.Forward(hidden, indexFlat, doSort)
+	shared := m.Shared.Forward(x)
+	sharedGate := m.SharedGate.Forward(x)
 	if doSort {
-		down = mlx.Reshape(mlx.Take(mlx.Squeeze(mlx.Squeeze(down, 2), 1), inverse, 0), B*L, topK, cfg.HiddenSize)
+		// The routed GEMM's outputs sit in the expert-sorted order; the
+		// combine gathers each row's routes through the inverse itself,
+		// saving the whole separate permutation pass over them.
+		downFlat := mlx.Squeeze(mlx.Squeeze(down, 2), 1)
+		if out := qwen3_5.MoECombineSorted(downFlat, slots, mlx.Reshape(scores, B*L, topK),
+			mlx.Reshape(shared, B*L, cfg.HiddenSize), mlx.Reshape(sharedGate, B*L, 1), int(topK)); out != nil {
+			return mlx.Reshape(out, B, L, cfg.HiddenSize)
+		}
+		down = mlx.Reshape(mlx.Take(downFlat, slots, 0), B*L, topK, cfg.HiddenSize)
 	} else {
 		down = mlx.Squeeze(down, 2)
 	}
+	if out := qwen3_5.MoECombine(mlx.Reshape(down, B*L, topK, cfg.HiddenSize), mlx.Reshape(scores, B*L, topK),
+		mlx.Reshape(shared, B*L, cfg.HiddenSize), mlx.Reshape(sharedGate, B*L, 1)); out != nil {
+		return mlx.Reshape(out, B, L, cfg.HiddenSize)
+	}
 	differentiated := mlx.Reshape(down, B, L, topK, cfg.HiddenSize)
 	out := mlx.Sum(mlx.Mul(differentiated, mlx.ExpandDims(scores, -1)), 2, false)
+	return mlx.Add(out, mlx.Mul(shared, mlx.Sigmoid(sharedGate)))
+}
 
-	shared := m.Shared.Forward(x)
-	shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
-	return mlx.Add(out, shared)
+// fusedExperts runs the routed experts of a short forward through the two
+// Metal kernels, which read every selected expert once and finish the
+// SwiGLU, the weighted route sum and the gated shared expert in their
+// epilogues. It returns nil when the kernels cannot take the inputs.
+func (m *sparseMoE) fusedExperts(x, indices, scores, shared, sharedGate *mlx.Array, topK int) *mlx.Array {
+	hidden := qwen3_5.MoEGateUpSwiGLU(x, m.GateUp.Weight, m.GateUp.Scales, m.GateUp.GlobalScale, indices, topK)
+	if hidden == nil {
+		return nil
+	}
+	return qwen3_5.MoEDownCombine(hidden, m.Down.Weight, m.Down.Scales,
+		m.Down.GlobalScale, indices, scores, shared, sharedGate, topK)
 }

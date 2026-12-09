@@ -208,6 +208,13 @@ type SwitchMLP struct {
 	UpGroupSize     int
 	GateMode        string
 	UpMode          string
+
+	// The per-expert scales the fused Metal kernels read: each bank's global
+	// scale, or MLX's identity for a bank the checkpoint ships without one,
+	// which gather_qmm leaves unscaled. nil for an unquantized or split bank.
+	// Exported like the banks above: the runner collects a model's arrays by
+	// field to keep them past the load scope.
+	GateUpKernelScale, DownKernelScale *mlx.Array
 }
 
 type stackedExpertWeights struct {
@@ -810,7 +817,26 @@ func loadSwitchMLP(tensors map[string]*mlx.Array, cfg *Config, useQuantized bool
 	} else {
 		switchMLP.DownWeight = model.TransposeExpertWeightForGatherMM(downW.Weight)
 	}
+	// The fused Metal kernels take the two NVFP4 banks and scale each expert
+	// by a global scale, as gather_qmm does.
+	if switchMLP.GateUpWeightQ != nil && switchMLP.DownWeightQ != nil && switchMLP.GateUpBias == nil &&
+		switchMLP.DownBiases == nil && switchMLP.GateUpBits == 4 && switchMLP.GateUpGroupSize == 16 &&
+		switchMLP.GateUpMode == "nvfp4" && switchMLP.DownBits == 4 && switchMLP.DownGroupSize == 16 &&
+		switchMLP.DownMode == "nvfp4" {
+		switchMLP.GateUpKernelScale = kernelGlobalScale(switchMLP.GateUpGlobalScales, cfg.NumExperts)
+		switchMLP.DownKernelScale = kernelGlobalScale(switchMLP.DownGlobalScales, cfg.NumExperts)
+	}
 	return switchMLP, nil
+}
+
+// kernelGlobalScale is the per-expert scale the fused Metal kernels read for
+// a bank: its global scale, or MLX's identity for a bank the checkpoint ships
+// without one, which gather_qmm leaves unscaled.
+func kernelGlobalScale(globalScale *mlx.Array, experts int32) *mlx.Array {
+	if globalScale != nil {
+		return globalScale
+	}
+	return model.PrepareGatherQMMGlobalScale(model.GatherQMMIdentityScale(), int(experts))
 }
 
 func sanitizeConvWeight(w *mlx.Array) *mlx.Array {
@@ -1188,22 +1214,42 @@ func (m *DenseMLP) Forward(x *mlx.Array, _ *Config) *mlx.Array {
 func (s *SwitchMLP) Forward(x *mlx.Array, indices *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
+	down, slots := s.forwardRouted(x, indices, cfg)
+	if slots != nil {
+		down = mlx.Take(down, slots, 0)
+	}
+	return mlx.Reshape(down, B, L, cfg.NumExpertsPerTok, cfg.HiddenSize)
+}
+
+// forwardRouted multiplies x by each route's expert and returns the routed
+// outputs flat, [rows*topK, hidden]. Rows sit in route order, or in the
+// expert-sorted order the routed GEMMs ran in with slots, the map from each
+// route position to its row, when the forward sorted the routes.
+func (s *SwitchMLP) forwardRouted(x, indices *mlx.Array, cfg *Config) (routed, slots *mlx.Array) {
+	dims := x.Dims()
+	B, L := int32(dims[0]), int32(dims[1])
 	topK := cfg.NumExpertsPerTok
+	rows := B * L
+	n := rows * topK
 
-	xExpanded := mlx.ExpandDims(mlx.ExpandDims(x, -2), -2)
-	xFlat := mlx.Reshape(xExpanded, B*L, 1, 1, cfg.HiddenSize)
-	idxFlat := mlx.Reshape(indices, B*L, topK)
+	xFlat := mlx.Reshape(mlx.ExpandDims(mlx.ExpandDims(x, -2), -2), rows, 1, 1, cfg.HiddenSize)
+	idxFlat := mlx.Reshape(indices, rows, topK)
 
-	doSort := B*L >= 64
-	var invOrder *mlx.Array
-	n := B * L * topK
-
+	doSort := rows >= 64
 	if doSort {
-		idxAll := mlx.Flatten(idxFlat)
-		order := mlx.Argsort(idxAll, 0)
-		invOrder = mlx.Argsort(order, 0)
-		xFlat = mlx.ExpandDims(mlx.Take(mlx.Squeeze(xFlat, 1), mlx.FloorDivideScalar(order, topK), 0), 1)
-		idxFlat = mlx.Reshape(mlx.Take(idxAll, order, 0), n, 1)
+		// The counting scatter orders the routes expert-major without the
+		// sort pair; the GEMMs only need each expert's rows contiguous.
+		if xSorted, idsSorted, s := MoERouteScatter(mlx.Reshape(x, rows, cfg.HiddenSize), idxFlat, int(topK), int(cfg.NumExperts)); s != nil {
+			xFlat = mlx.Reshape(xSorted, n, 1, 1, cfg.HiddenSize)
+			idxFlat = idsSorted
+			slots = s
+		} else {
+			idxAll := mlx.Flatten(idxFlat)
+			order := mlx.Argsort(idxAll, 0)
+			slots = mlx.Argsort(order, 0)
+			xFlat = mlx.ExpandDims(mlx.Take(mlx.Squeeze(xFlat, 1), mlx.FloorDivideScalar(order, topK), 0), 1)
+			idxFlat = mlx.Reshape(mlx.Take(idxAll, order, 0), n, 1)
+		}
 	}
 
 	var gate, up, down *mlx.Array
@@ -1241,42 +1287,106 @@ func (s *SwitchMLP) Forward(x *mlx.Array, indices *mlx.Array, cfg *Config) *mlx.
 	}
 
 	if doSort {
-		down = mlx.Reshape(mlx.Take(mlx.Squeeze(mlx.Squeeze(down, 2), 1), invOrder, 0), B*L, topK, cfg.HiddenSize)
-	} else {
-		down = mlx.Squeeze(down, 2)
+		// The routed GEMM's outputs sit in the expert-sorted order.
+		return mlx.Squeeze(mlx.Squeeze(down, 2), 1), slots
 	}
-
-	return mlx.Reshape(down, B, L, topK, cfg.HiddenSize)
+	return mlx.Reshape(down, n, cfg.HiddenSize), nil
 }
 
 func (m *SparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
+	rows := B * L
+	topK := cfg.NumExpertsPerTok
 
-	probs := mlx.SoftmaxAxis(m.Gate.Forward(x), -1, true)
-	neg := mlx.Neg(probs)
-	inds := mlx.Argpartition(neg, int(cfg.NumExpertsPerTok)-1, -1)
-	shape := inds.Dims()
-	inds = mlx.SliceStartStop(inds, []int32{0, 0, 0}, []int32{int32(shape[0]), int32(shape[1]), cfg.NumExpertsPerTok})
+	logits := m.Gate.Forward(x)
+	// The router kernel renormalizes the chosen experts' probabilities, so it
+	// stands in for the graph only while the config renormalizes too.
+	var indices, scores *mlx.Array
+	if cfg.NormTopKProb && topK > 1 {
+		indices, scores = RouteSoftmaxTopK(logits, int(topK))
+	}
+	if indices != nil {
+		// The fused path reads the rows flat; only the wider fallbacks below
+		// want [B, L, topK].
+		indices, scores = indices.Reshape(int(B), int(L), int(topK)), scores.Reshape(int(B), int(L), int(topK))
+	} else {
+		probs := mlx.SoftmaxAxis(logits, -1, true)
+		neg := mlx.Neg(probs)
+		inds := mlx.Argpartition(neg, int(topK)-1, -1)
+		shape := inds.Dims()
+		inds = mlx.SliceStartStop(inds, []int32{0, 0, 0}, []int32{int32(shape[0]), int32(shape[1]), topK})
 
-	scores := mlx.TakeAlongAxis(probs, inds, -1)
-	if cfg.NormTopKProb && cfg.NumExpertsPerTok > 1 {
-		sumScores := mlx.Sum(scores, -1, true)
-		scores = mlx.Div(scores, sumScores)
+		scores = mlx.TakeAlongAxis(probs, inds, -1)
+		if cfg.NormTopKProb && topK > 1 {
+			sumScores := mlx.Sum(scores, -1, true)
+			scores = mlx.Div(scores, sumScores)
+		}
+		indices = inds
 	}
 
-	expertOut := m.SwitchMLP.Forward(x, inds, cfg)
+	var shared, sharedGate *mlx.Array
+	if m.SharedExpert != nil {
+		shared = m.SharedExpert.Forward(x, cfg)
+		if m.SharedExpertGate != nil {
+			sharedGate = m.SharedExpertGate.Forward(x)
+		}
+	}
+
+	if rows < 64 && shared != nil && sharedGate != nil {
+		if out := m.fusedExperts(x, indices, scores, shared, sharedGate, int(topK)); out != nil {
+			return out
+		}
+	}
+
+	down, slots := m.SwitchMLP.forwardRouted(x, indices, cfg)
+	if slots != nil {
+		// The routed GEMM's outputs sit in the expert-sorted order; the
+		// combine gathers each row's routes through the slot map instead of a
+		// whole separate permutation pass over them. Both combines need the
+		// shared expert the kernels gate in their epilogue.
+		if shared != nil && sharedGate != nil {
+			if out := MoECombineSorted(down, slots, mlx.Reshape(scores, rows, topK),
+				mlx.Reshape(shared, rows, cfg.HiddenSize), mlx.Reshape(sharedGate, rows, 1), int(topK)); out != nil {
+				return mlx.Reshape(out, B, L, cfg.HiddenSize)
+			}
+		}
+		down = mlx.Take(down, slots, 0)
+	}
+	if shared != nil && sharedGate != nil {
+		if out := MoECombine(mlx.Reshape(down, rows, topK, cfg.HiddenSize), mlx.Reshape(scores, rows, topK),
+			mlx.Reshape(shared, rows, cfg.HiddenSize), mlx.Reshape(sharedGate, rows, 1)); out != nil {
+			return mlx.Reshape(out, B, L, cfg.HiddenSize)
+		}
+	}
+
+	expertOut := mlx.Reshape(down, B, L, topK, cfg.HiddenSize)
 	y := mlx.Sum(mlx.Mul(expertOut, mlx.ExpandDims(scores, -1)), 2, false)
 
 	if m.SharedExpert != nil {
-		shared := m.SharedExpert.Forward(x, cfg)
-		if m.SharedExpertGate != nil {
-			shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedExpertGate.Forward(x)))
+		if sharedGate != nil {
+			shared = mlx.Mul(shared, mlx.Sigmoid(sharedGate))
 		}
 		y = mlx.Add(y, shared)
 	}
 
 	return mlx.Reshape(y, B, L, cfg.HiddenSize)
+}
+
+// fusedExperts runs the routed experts of a short forward through the two
+// Metal kernels, which read every selected expert once and finish the
+// SwiGLU, the weighted route sum and the gated shared expert in their
+// epilogues. It returns nil when the kernels cannot take the inputs.
+func (m *SparseMoE) fusedExperts(x, indices, scores, shared, sharedGate *mlx.Array, topK int) *mlx.Array {
+	s := m.SwitchMLP
+	if s.GateUpKernelScale == nil || s.DownKernelScale == nil {
+		return nil
+	}
+	hidden := MoEGateUpSwiGLU(x, s.GateUpWeightQ, s.GateUpScales, s.GateUpKernelScale, indices, topK)
+	if hidden == nil {
+		return nil
+	}
+	return MoEDownCombine(hidden, s.DownWeightQ, s.DownScales, s.DownKernelScale, indices, scores, shared, sharedGate, topK)
 }
 
 func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *mlx.Array, B, L int32, cfg *Config, mropeCos, mropeSin *mlx.Array) *mlx.Array {
