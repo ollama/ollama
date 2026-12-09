@@ -41,13 +41,6 @@ func (s *llamaServerRunner) Speech(ctx context.Context, req SpeechRequest, fn fu
 	}
 	defer s.sem.Release(1)
 
-	status, err := s.getServerStatusRetry(ctx)
-	if err != nil {
-		return err
-	} else if status != ServerStatusReady {
-		return fmt.Errorf("unexpected server status: %s", status)
-	}
-
 	// Chunking counts many overlapping pieces; each count is a /tokenize call.
 	counts := map[string]int{}
 	var countErr error
