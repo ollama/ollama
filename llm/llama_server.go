@@ -2670,6 +2670,95 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	return embedding, 0, nil
 }
 
+// EmbeddingBatch embeds multiple plain-text inputs in a single /v1/embeddings
+// call, preserving input order via the OAI response index field.
+func (s *llamaServerRunner) EmbeddingBatch(ctx context.Context, inputs []string) ([][]float32, int, error) {
+	if len(inputs) == 0 {
+		return nil, 0, nil
+	}
+	if err := s.sem.Acquire(ctx, 1); err != nil {
+		return nil, 0, err
+	}
+	defer s.sem.Release(1)
+
+	status, err := s.getServerStatusRetry(ctx)
+	if err != nil {
+		return nil, 0, err
+	} else if status != ServerStatusReady {
+		return nil, 0, fmt.Errorf("unexpected server status: %s", status)
+	}
+
+	req := map[string]any{"input": inputs}
+	if s.rawEmbeddings {
+		req["embd_normalize"] = -1
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("error marshaling batch embed data: %w", err)
+	}
+
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/v1/embeddings", s.port), bytes.NewBuffer(data))
+	if err != nil {
+		return nil, 0, fmt.Errorf("error creating batch embed request: %w", err)
+	}
+	r.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.httpClient().Do(r)
+	if err != nil {
+		return nil, 0, fmt.Errorf("do batch embedding request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, 0, fmt.Errorf("error reading batch embed response: %w", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		statusCode, errMsg := normalizeEmbeddingError(resp.StatusCode, body)
+		return nil, 0, api.StatusError{StatusCode: statusCode, ErrorMessage: errMsg}
+	}
+
+	var oaiResp struct {
+		Data []struct {
+			Index           int             `json:"index"`
+			Embedding       json.RawMessage `json:"embedding"`
+			TokensEvaluated int             `json:"tokens_evaluated"`
+		} `json:"data"`
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &oaiResp); err != nil {
+		return nil, 0, fmt.Errorf("unmarshal batch embedding response: %w", err)
+	}
+	if len(oaiResp.Data) != len(inputs) {
+		return nil, 0, fmt.Errorf("batch embedding response length %d does not match input length %d", len(oaiResp.Data), len(inputs))
+	}
+
+	embeddings := make([][]float32, len(inputs))
+	seen := make([]bool, len(inputs))
+	sumTokens := 0
+	for _, item := range oaiResp.Data {
+		if item.Index < 0 || item.Index >= len(inputs) || seen[item.Index] {
+			return nil, 0, fmt.Errorf("invalid or duplicate batch embedding index %d", item.Index)
+		}
+		var vec []float32
+		if err := json.Unmarshal(item.Embedding, &vec); err != nil {
+			return nil, 0, fmt.Errorf("unmarshal batch embedding[%d]: %w", item.Index, err)
+		}
+		embeddings[item.Index] = vec
+		seen[item.Index] = true
+		sumTokens += item.TokensEvaluated
+	}
+
+	promptTokens := oaiResp.Usage.PromptTokens
+	if promptTokens == 0 {
+		promptTokens = sumTokens
+	}
+	return embeddings, promptTokens, nil
+}
+
 func normalizeEmbeddingError(statusCode int, body []byte) (int, string) {
 	raw := strings.TrimSpace(string(body))
 	errMsg := extractLlamaServerErrorMessage(body)

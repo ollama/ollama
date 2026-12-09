@@ -4262,3 +4262,170 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 		})
 	}
 }
+
+func TestLlamaServerEmbeddingBatch(t *testing.T) {
+	t.Run("reorders shuffled OAI indices and accounts tokens", func(t *testing.T) {
+		var reqBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				fmt.Fprint(w, `{"status":"ok"}`)
+			case "/v1/embeddings":
+				if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				// Intentionally return indices out of order [2, 0, 1].
+				fmt.Fprint(w, `{"data":[{"index":2,"embedding":[3,3]},{"index":0,"embedding":[1,1]},{"index":1,"embedding":[2,2]}],"usage":{"prompt_tokens":15}}`)
+			default:
+				t.Errorf("unexpected path: %s", r.URL.Path)
+			}
+		}))
+		defer srv.Close()
+
+		runner := &llamaServerRunner{
+			port:          srv.Listener.Addr().(*net.TCPAddr).Port,
+			cmd:           fakeRunningCmd(),
+			sem:           semaphore.NewWeighted(1),
+			rawEmbeddings: true,
+		}
+
+		got, tokens, err := runner.EmbeddingBatch(t.Context(), []string{"a", "b", "c"})
+		if err != nil {
+			t.Fatalf("EmbeddingBatch error: %v", err)
+		}
+		if tokens != 15 {
+			t.Fatalf("tokens = %d, want 15", tokens)
+		}
+		if reqBody["embd_normalize"] != float64(-1) {
+			t.Fatalf("embd_normalize = %v, want -1", reqBody["embd_normalize"])
+		}
+		want := [][]float32{{1, 1}, {2, 2}, {3, 3}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("embeddings = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("rejects duplicate or mismatched batch indices", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"duplicate index", `{"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[2]}]}`},
+			{"short response", `{"data":[{"index":0,"embedding":[1]}]}`},
+			{"out of range index", `{"data":[{"index":0,"embedding":[1]},{"index":5,"embedding":[2]}]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/health" {
+						fmt.Fprint(w, `{"status":"ok"}`)
+						return
+					}
+					fmt.Fprint(w, tc.body)
+				}))
+				defer srv.Close()
+				runner := &llamaServerRunner{
+					port: srv.Listener.Addr().(*net.TCPAddr).Port,
+					cmd:  fakeRunningCmd(),
+					sem:  semaphore.NewWeighted(1),
+				}
+				if _, _, err := runner.EmbeddingBatch(t.Context(), []string{"a", "b"}); err == nil {
+					t.Fatal("expected error, got nil")
+				}
+			})
+		}
+	})
+
+	t.Run("normalizes oversized batch error to 413", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				fmt.Fprint(w, `{"status":"ok"}`)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"error":{"code":500,"message":"input (302 tokens) is too large to process"}}`)
+		}))
+		defer srv.Close()
+		runner := &llamaServerRunner{
+			port: srv.Listener.Addr().(*net.TCPAddr).Port,
+			cmd:  fakeRunningCmd(),
+			sem:  semaphore.NewWeighted(1),
+		}
+		_, _, err := runner.EmbeddingBatch(t.Context(), []string{"a", "too-big"})
+		var serr api.StatusError
+		if !errors.As(err, &serr) || serr.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("err = %v, want 413 StatusError", err)
+		}
+	})
+
+	t.Run("respects context cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		runner := &llamaServerRunner{
+			cmd: fakeRunningCmd(),
+			sem: semaphore.NewWeighted(1),
+		}
+		if _, _, err := runner.EmbeddingBatch(ctx, []string{"a", "b"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func BenchmarkLlamaServerEmbeddingSingleVsBatch(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		var req struct {
+			Input json.RawMessage `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Input) > 0 && req.Input[0] == '[' {
+			var inputs []string
+			_ = json.Unmarshal(req.Input, &inputs)
+			var sb strings.Builder
+			sb.WriteString(`{"data":[`)
+			for i := range inputs {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				fmt.Fprintf(&sb, `{"index":%d,"embedding":[0.1,0.2,0.3,0.4]}`, i)
+			}
+			fmt.Fprintf(&sb, `],"usage":{"prompt_tokens":%d}}`, len(inputs)*4)
+			fmt.Fprint(w, sb.String())
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[0.1,0.2,0.3,0.4]}],"usage":{"prompt_tokens":4}}`)
+	}))
+	defer srv.Close()
+
+	runner := &llamaServerRunner{
+		port:   srv.Listener.Addr().(*net.TCPAddr).Port,
+		client: srv.Client(),
+		cmd:    fakeRunningCmd(),
+		sem:    semaphore.NewWeighted(1),
+	}
+	inputs := make([]string, 32)
+	for i := range inputs {
+		inputs[i] = fmt.Sprintf("sample document %d", i)
+	}
+
+	b.Run("single_32", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			for _, s := range inputs {
+				if _, _, err := runner.Embedding(b.Context(), s, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+	b.Run("batch_32", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, _, err := runner.EmbeddingBatch(b.Context(), inputs); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
