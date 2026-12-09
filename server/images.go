@@ -738,6 +738,23 @@ func (m *Model) String() string {
 	return modelfile.String()
 }
 
+const phi4MiniTemplateDigest = "sha256:813f53fdc6e58d35bb1c3853c93266380e9ca918a993e8eab193e8ede5d3a603"
+
+var (
+	phi4MiniMalformedToolCalls = []byte(`{{ range .ToolCalls }}{"name":"{{ .Function.Name }}","arguments":{{ .Function.Arguments }}{{ end }}`)
+	phi4MiniRepairedToolCalls  = []byte(`{{ range $i, $tc := .ToolCalls }}{{ if $i }},{{ end }}{"name":"{{ $tc.Function.Name }}","arguments":{{ $tc.Function.Arguments }}}{{ end }}`)
+)
+
+// repairLegacyChatTemplate fixes the published phi4-mini template, which
+// omitted the closing brace of each tool call and the comma between calls.
+// Other templates are left untouched.
+func repairLegacyChatTemplate(digest string, bts []byte) []byte {
+	if digest != phi4MiniTemplateDigest {
+		return bts
+	}
+	return bytes.Replace(bts, phi4MiniMalformedToolCalls, phi4MiniRepairedToolCalls, 1)
+}
+
 // GetModel loads a model without constraining the runner, letting manifest
 // lists resolve to the preferred child.
 func GetModel(name string) (*Model, error) {
@@ -853,6 +870,9 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 			bts, err := os.ReadFile(filename)
 			if err != nil {
 				return nil, err
+			}
+			if layer.MediaType == "application/vnd.ollama.image.template" {
+				bts = repairLegacyChatTemplate(layer.Digest, bts)
 			}
 
 			m.Template, err = template.Parse(string(bts))
