@@ -262,6 +262,7 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 			}
 			for _, tc := range []struct {
 				name        string
+				statusCode  int
 				body        string
 				stream      *bool
 				debug       bool
@@ -273,8 +274,32 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 				wantMessage string
 			}{
 				{name: "empty stream", wantErr: io.ErrUnexpectedEOF},
+				{
+					name:       "empty 401 response",
+					statusCode: http.StatusUnauthorized,
+					wantErr:    AuthorizationError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"},
+				},
+				{
+					name:       "empty 403 response",
+					statusCode: http.StatusForbidden,
+					wantErr:    StatusError{StatusCode: http.StatusForbidden, Status: "403 Forbidden"},
+				},
+				{
+					name:       "empty 429 response",
+					statusCode: http.StatusTooManyRequests,
+					wantErr:    StatusError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"},
+				},
+				{
+					name:       "empty 503 response",
+					statusCode: http.StatusServiceUnavailable,
+					wantErr:    StatusError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"},
+				},
 				{name: "partial stream", body: partial, wantDone: []bool{false}, wantText: "partial", wantErr: io.ErrUnexpectedEOF},
+				{name: "truncated JSON", body: partial + `{"done":tr`, wantDone: []bool{false}, wantText: "partial", wantErr: io.ErrUnexpectedEOF},
+				{name: "malformed final JSON", body: partial + `{"done":}`, wantDone: []bool{false}, wantText: "partial", wantMessage: `{"done":}`},
+				{name: "malformed newline-terminated JSON", body: partial + `{"done":tr` + "\n", wantDone: []bool{false}, wantText: "partial", wantMessage: `{"done":tr`},
 				{name: "complete stream", body: "{\"done\":false}\n{\"done\":true}\n", wantDone: []bool{false, true}},
+				{name: "complete final JSON without newline", body: partial + `{"done":true}`, wantDone: []bool{false, true}, wantText: "partial"},
 				{name: "server error", body: "{\"done\":false}\n{\"error\":\"runner failed\"}\n", wantDone: []bool{false}, wantMessage: "runner failed"},
 				{name: "callback error", body: "{\"done\":false}\n", callbackErr: callbackErr, wantDone: []bool{false}, wantErr: callbackErr},
 				{name: "canceled", body: "{\"done\":false}\n", cancel: true, wantDone: []bool{false}, wantErr: context.Canceled},
@@ -282,11 +307,16 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 				{name: "debug render only", body: "{\"debug_info\":{\"rendered_template\":\"test\"}}", debug: true, wantDone: []bool{false}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
+					statusCode := tc.statusCode
+					if statusCode == 0 {
+						statusCode = http.StatusOK
+					}
 					client := NewClient(
 						&url.URL{Scheme: "http", Host: "example.com"},
 						&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 							return &http.Response{
-								StatusCode: http.StatusOK,
+								StatusCode: statusCode,
+								Status:     fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
 								Body:       io.NopCloser(strings.NewReader(tc.body)),
 							}, nil
 						})},

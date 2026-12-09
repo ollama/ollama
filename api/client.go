@@ -241,8 +241,13 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 			}
 			// ScanLines can emit a partial final line after a body read error.
 			var syntaxErr *json.SyntaxError
-			if readErr := scanner.Err(); unterminatedLine && readErr != nil && errors.As(err, &syntaxErr) {
-				return readErr
+			if unterminatedLine && errors.As(err, &syntaxErr) {
+				if readErr := scanner.Err(); readErr != nil {
+					return readErr
+				}
+				if err := json.NewDecoder(bytes.NewReader(bts)).Decode(&errorResponse); errors.Is(err, io.ErrUnexpectedEOF) {
+					return fmt.Errorf("incomplete JSON in stream response: %w", err)
+				}
 			}
 			return errors.New(string(bts))
 		}
@@ -272,6 +277,13 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 
 	if err := scanner.Err(); err != nil {
 		return err
+	}
+
+	if response.StatusCode == http.StatusUnauthorized {
+		return AuthorizationError{StatusCode: response.StatusCode, Status: response.Status}
+	}
+	if response.StatusCode >= http.StatusBadRequest {
+		return StatusError{StatusCode: response.StatusCode, Status: response.Status}
 	}
 
 	return nil
