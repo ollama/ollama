@@ -418,7 +418,9 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 }
 
 var (
-	qwenTagRegex    = regexp.MustCompile(`<(\w+)=([^>]+)>`)
+	// the value must not contain `<` or `>`, so a stray `<word=` in a parameter
+	// value can't match up to a closing tag and swallow it
+	qwenTagRegex    = regexp.MustCompile(`<(function|parameter)=([^<>]+)>`)
 	qwenXMLTagRegex = regexp.MustCompile(`</?(?:function|parameter)(?:\s+name="[^"]*")?>`)
 )
 
