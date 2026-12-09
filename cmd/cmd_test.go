@@ -455,6 +455,66 @@ Weigh anchor!
 		}
 	})
 
+	t.Run("single license entry unchanged", func(t *testing.T) {
+		var b bytes.Buffer
+		license := "MIT License\nCopyright (c) Ollama\n"
+		if err := showInfo(&api.ShowResponse{
+			Details: api.ModelDetails{
+				Family:            "test",
+				ParameterSize:     "7B",
+				QuantizationLevel: "FP16",
+			},
+			License:  license,
+			Licenses: []string{license},
+		}, false, &b); err != nil {
+			t.Fatal(err)
+		}
+
+		expect := `  Model
+    architecture    test    
+    parameters      7B      
+    quantization    FP16    
+
+  License
+    MIT License             
+    Copyright (c) Ollama    
+
+`
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("multiple licenses one row each", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"MIT License\nCopyright (c) Base", "Apache License 2.0\nCopyright (c) Draft"}
+		if err := showInfo(&api.ShowResponse{
+			Details: api.ModelDetails{
+				Family:            "test",
+				ParameterSize:     "7B",
+				QuantizationLevel: "FP16",
+			},
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		}, false, &b); err != nil {
+			t.Fatal(err)
+		}
+
+		expect := `  Model
+    architecture    test    
+    parameters      7B      
+    quantization    FP16    
+
+  License
+    MIT License           
+    Apache License 2.0    
+
+`
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("capabilities", func(t *testing.T) {
 		var b bytes.Buffer
 		if err := showInfo(&api.ShowResponse{
@@ -514,6 +574,98 @@ Weigh anchor!
 			t.Errorf("unexpected output (-want +got):\n%s", diff)
 		}
 	})
+}
+
+func TestPrintLicense(t *testing.T) {
+	t.Run("single license entry", func(t *testing.T) {
+		var b bytes.Buffer
+		license := "MIT License\nCopyright (c) Ollama\n"
+		printLicense(&b, &api.ShowResponse{
+			License:  license,
+			Licenses: []string{license},
+		})
+		// matches what a single joined license printed before Licenses existed
+		expect := "MIT License\nCopyright (c) Ollama\n\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("multiple licenses separated by headers", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"MIT License\nCopyright (c) Base\n", "Apache License 2.0\nCopyright (c) Draft\n"}
+		printLicense(&b, &api.ShowResponse{
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		})
+		expect := "License 1 of 2\n\nMIT License\nCopyright (c) Base\n\n" +
+			"License 2 of 2\n\nApache License 2.0\nCopyright (c) Draft\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("blank line before each header without trailing newlines", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"COMMUNITY LICENSE\nend of agreement.", "Acceptable Use Policy\nreport misuse"}
+		printLicense(&b, &api.ShowResponse{
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		})
+		expect := "License 1 of 2\n\nCOMMUNITY LICENSE\nend of agreement.\n\n" +
+			"License 2 of 2\n\nAcceptable Use Policy\nreport misuse\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("fallback to joined license from older servers", func(t *testing.T) {
+		var b bytes.Buffer
+		printLicense(&b, &api.ShowResponse{License: "MIT License\nCopyright (c) Ollama\n"})
+		expect := "MIT License\nCopyright (c) Ollama\n\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("no licenses prints nothing", func(t *testing.T) {
+		var b bytes.Buffer
+		printLicense(&b, &api.ShowResponse{})
+		if b.Len() > 0 {
+			t.Errorf("expected no output, got %q", b.String())
+		}
+	})
+}
+
+func TestShowLicenses(t *testing.T) {
+	cases := []struct {
+		name     string
+		resp     *api.ShowResponse
+		expected []string
+	}{
+		{
+			name:     "no license at all",
+			resp:     &api.ShowResponse{},
+			expected: nil,
+		},
+		{
+			name:     "joined license from older servers",
+			resp:     &api.ShowResponse{License: "MIT License\n"},
+			expected: []string{"MIT License\n"},
+		},
+		{
+			name:     "licenses preferred over joined license",
+			resp:     &api.ShowResponse{License: "joined", Licenses: []string{"MIT License\n", "Apache License 2.0\n"}},
+			expected: []string{"MIT License\n", "Apache License 2.0\n"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.expected, showLicenses(tc.resp)); diff != "" {
+				t.Errorf("unexpected licenses (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestShowInfoRendersRunnerAlternates(t *testing.T) {
@@ -2714,6 +2866,65 @@ func TestApplyShowResponseToRunOptions(t *testing.T) {
 	}
 }
 
+func TestApplyShowResponseRetainsThinkingControls(t *testing.T) {
+	info := &api.ShowResponse{Thinking: &model.Thinking{
+		Values:  []any{false, "low", "high"},
+		Default: "high",
+	}}
+	var opts runOptions
+	applyShowResponseToRunOptions(&opts, info)
+	if diff := cmp.Diff(info.Thinking, opts.ThinkingControls); diff != "" {
+		t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+	}
+	info.Thinking.Values[1] = "max"
+	if opts.ThinkingControls.Values[1] != "low" {
+		t.Fatal("thinking controls must not share the show response's values")
+	}
+}
+
+func TestApplyShowResponseTracksNoThinking(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		info api.ShowResponse
+		want bool
+	}{
+		{"known nonthinking", api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}}, true},
+		{"false-only descriptor", api.ShowResponse{Thinking: &model.Thinking{Values: []any{false}, Default: false}}, true},
+		{"thinking", api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}}, false},
+		{"unknown capabilities", api.ShowResponse{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := runOptions{NoThinking: !tt.want}
+			applyShowResponseToRunOptions(&opts, &tt.info)
+			if opts.NoThinking != tt.want {
+				t.Fatalf("NoThinking = %t, want %t", opts.NoThinking, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyShowResponseReplacesThinkingControls(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		next *model.Thinking
+		want *model.Thinking
+	}{
+		{"different model", &model.Thinking{Values: []any{false, true}, Default: true}, &model.Thinking{Values: []any{false, true}, Default: true}},
+		{"no metadata", nil, nil},
+		{"invalid metadata", &model.Thinking{Values: []any{false, false}, Default: false}, nil},
+		{"nonthinking model", &model.Thinking{Values: []any{false}, Default: false}, &model.Thinking{Values: []any{false}, Default: false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts runOptions
+			applyShowResponseToRunOptions(&opts, &api.ShowResponse{Thinking: &model.Thinking{Values: []any{false, "low"}, Default: "low"}})
+			applyShowResponseToRunOptions(&opts, &api.ShowResponse{Thinking: tt.next})
+			if diff := cmp.Diff(tt.want, opts.ThinkingControls); diff != "" {
+				t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestApplyShowResponseRefreshesMultimodal(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -2749,6 +2960,24 @@ func TestApplyShowResponseRefreshesMultimodal(t *testing.T) {
 				t.Fatal("loading a text-only model did not disable media input")
 			}
 		})
+	}
+}
+
+func TestRunOptionsCopyThinkingControls(t *testing.T) {
+	original := runOptions{ThinkingControls: &model.Thinking{
+		Values:  []any{false, "low"},
+		Default: "low",
+	}}
+	copied := original.Copy()
+	if diff := cmp.Diff(original.ThinkingControls, copied.ThinkingControls); diff != "" {
+		t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+	}
+	original.ThinkingControls.Values[1] = "high"
+	if copied.ThinkingControls.Values[1] != "low" {
+		t.Fatal("copied thinking controls must be independent")
+	}
+	if !(runOptions{NoThinking: true}).Copy().NoThinking {
+		t.Fatal("copied thinking support must match the original")
 	}
 }
 

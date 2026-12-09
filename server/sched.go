@@ -239,15 +239,16 @@ func effectiveContext(numCtx, trainCtx int) int {
 	return numCtx
 }
 
-func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
-	if opts.NumCtx < 4 {
-		opts.NumCtx = 4
-	}
-
+func minimumRunnerContextLength(m *Model) int {
 	if m.CheckCapabilities(model.CapabilityVision) == nil || len(m.ProjectorPaths) > 0 {
 		// multimodal models require at least 2048 context
-		opts.NumCtx = max(opts.NumCtx, 2048)
+		return 2048
 	}
+	return 4
+}
+
+func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
+	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
 
 	req := &LlmRequest{
 		ctx:             c,
@@ -513,8 +514,8 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				// do not delete the mismatched loaded runner, or wait for VRAM
 				// convergence.
 				slog.Debug("orphaned runner shutting down", "orphan", runner, "loaded", runnerToUnload)
-				runner.unload()
 				s.loadedMu.Unlock()
+				runner.unload()
 				runner.refMu.Unlock()
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
@@ -522,9 +523,15 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				for _, r := range s.loaded {
 					runnersSnapshot = append(runnersSnapshot, r)
 				}
+				s.loadedMu.Unlock()
 				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
+				// Keep the runner accounted for until Close finishes, without
+				// blocking requests for other loaded models during shutdown.
 				runner.unload()
-				delete(s.loaded, runner.modelKey)
+				s.loadedMu.Lock()
+				if s.loaded[runner.modelKey] == runner {
+					delete(s.loaded, runner.modelKey)
+				}
 				s.loadedMu.Unlock()
 				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 				<-finished
@@ -797,13 +804,17 @@ iGPUScan:
 	runner.refMu.Lock() // hold lock until running or aborted
 
 	s.loadedMu.Lock()
-	if oldRunner, ok := s.loaded[runner.modelKey]; ok {
-		// Shouldn't happen, but safeguard against leaking a runner
+	oldRunner := s.loaded[runner.modelKey]
+	s.loadedMu.Unlock()
+	if oldRunner != nil {
+		// Shouldn't happen, but safeguard against leaking a runner.
+		// Never wait for refMu or Close while holding loadedMu.
 		slog.Warn("model was still loaded", "old_runner", oldRunner, "new_runner", runner)
 		oldRunner.refMu.Lock()
 		oldRunner.unload()
 		oldRunner.refMu.Unlock()
 	}
+	s.loadedMu.Lock()
 	s.activeLoading = nil
 	s.loaded[runner.modelKey] = runner
 	slog.Info("loaded runners", "count", len(s.loaded))
@@ -1814,20 +1825,25 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 
 func (s *Scheduler) unloadAllRunners() {
 	s.loadedMu.Lock()
-	defer s.loadedMu.Unlock()
-
+	runners := make([]llm.LlamaServer, 0, len(s.loaded)+1)
 	if s.activeLoading != nil {
 		slog.Debug("shutting down currently loading runner")
-		s.activeLoading.Close()
+		runners = append(runners, s.activeLoading)
 		s.activeLoading = nil
 	}
-
 	for model, runner := range s.loaded {
 		if runner.llama != nil {
 			slog.Debug("shutting down runner", "model", model)
-			runner.llama.Close()
+			runners = append(runners, runner.llama)
 		}
 	}
+	s.loadedMu.Unlock()
+
+	var stops sync.WaitGroup
+	for _, runner := range runners {
+		stops.Go(func() { runner.Close() })
+	}
+	stops.Wait()
 }
 
 func (s *Scheduler) expireRunner(model *Model) {

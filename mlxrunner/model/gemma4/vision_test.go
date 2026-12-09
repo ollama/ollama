@@ -1,6 +1,7 @@
 package gemma4
 
 import (
+	"fmt"
 	"image"
 	"math"
 	"slices"
@@ -120,6 +121,37 @@ func TestDynamicVisionTargetSize(t *testing.T) {
 				t.Fatalf("target = %dx%d, want 480x288", w, h)
 			}
 		})
+	}
+}
+
+func TestDynamicVisionTargetSizeMinimum(t *testing.T) {
+	for _, minimum := range []int32{560, 1120} {
+		cfg := &VisionConfig{ModelType: "gemma4_vision", HiddenSize: 768, NumHiddenLayers: 16, PatchSize: 16, PoolingKernelSize: 3, minSoftTokens: minimum}
+		for _, c := range []struct {
+			name   string
+			h, w   int
+			budget int32
+		}{
+			{"tiny", 1, 1, minimum},
+			{"small document", 250, 400, minimum},
+			{"small square", 512, 512, minimum},
+			{"large square", 1024, 1024, max(minimum, 560)},
+			{"4K", 2160, 3840, 1120},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", minimum, c.name), func(t *testing.T) {
+				h, w, err := dynamicVisionTargetSize(c.h, c.w, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantH, wantW, err := visionTargetSize(c.h, c.w, 16, 3, c.budget)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if h != wantH || w != wantW {
+					t.Fatalf("target = %dx%d, want %dx%d (budget %d)", w, h, wantW, wantH, c.budget)
+				}
+			})
+		}
 	}
 }
 

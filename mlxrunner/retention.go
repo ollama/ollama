@@ -28,7 +28,8 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 	} else {
 		s.snapshotTimer.Reset(snapshotCheckInterval)
 	}
-	var caches, idle []*prefixCache
+	caches := s.cacheSlots()
+	var idle []*prefixCache
 	var working int64
 	for _, slot := range s.slots {
 		if slot == nil {
@@ -38,7 +39,6 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 			if c == nil {
 				continue
 			}
-			caches = append(caches, c)
 			if c == slot.activeCache() {
 				working += int64(c.liveBytes())
 			} else {
@@ -46,6 +46,7 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 			}
 		}
 	}
+	s.limitArrays(caches, idle, incoming, destination)
 	var observation discover.MemoryHeadroom
 	var err error
 	if s.memory == nil {
@@ -58,15 +59,26 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		s.r.snapshotLimitBytes = maxPagedOutBytes / int64(max(1, s.r.parallel))
 		overLimit := false
 		for _, c := range caches {
+			if c == nil {
+				continue
+			}
 			c.limitBytes = s.r.snapshotLimitBytes
 			overLimit = overLimit || c.pagedOutBytes > c.limitBytes
 		}
 		if overLimit {
 			mlx.DefaultStream().Synchronize()
 			preferred := s.matchingHistory(incoming, destination)
-			for _, c := range caches {
-				for c.pagedOutBytes > c.limitBytes && evictColdHistory([]*prefixCache{c}, nil, preferred) {
+			// Keep scheduler slot numbers even while enforcing one cache's
+			// fallback limit, so a peer can replay the same eviction.
+			candidates := make([]*prefixCache, len(caches))
+			for i, c := range caches {
+				if c == nil {
+					continue
 				}
+				candidates[i] = c
+				for c.pagedOutBytes > c.limitBytes && evictColdHistory(candidates, nil, preferred, false) {
+				}
+				candidates[i] = nil
 			}
 			mlx.ClearCache()
 		}
@@ -74,11 +86,39 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 	}
 	s.r.snapshotLimitBytes = math.MaxInt64
 	for _, c := range caches {
+		if c == nil {
+			continue
+		}
 		c.limitBytes = math.MaxInt64
 	}
 	// Active rows may need a copy before writing shared buffers. The idle-row
 	// allowance is measured during trimming because eviction can release it.
-	trimHistory(caches, idle, s.matchingHistory(incoming, destination), observation, s.snapshotWorkspace+working)
+	trimHistory(s.r.checkpoints, caches, idle, s.matchingHistory(incoming, destination), observation, s.snapshotWorkspace+working)
+}
+
+// limitArrays evicts cold history while live arrays exceed half of MLX's
+// resource limit, leaving the rest for weights and in-flight work. Each trie
+// node holds buffers for every cache layer, so short requests can hit the
+// limit long before memory runs low.
+func (s *batchScheduler) limitArrays(caches, idle []*prefixCache, incoming queuedRequest, destination int) {
+	if s.arrayLimit == 0 {
+		s.arrayLimit = -1
+		if limit, err := mlx.ResourceLimit(); err == nil && limit > 0 {
+			s.arrayLimit = limit / 2
+		}
+	}
+	if s.arrayLimit < 0 || mlx.LiveArrays() <= s.arrayLimit {
+		return
+	}
+	before := mlx.LiveArrays()
+	trimArrays(caches, idle, s.matchingHistory(incoming, destination), s.arrayLimit)
+	logutil.Trace("MLX array limit", "limit", s.arrayLimit, "before", before, "after", mlx.LiveArrays())
+}
+
+// trimArrays evicts cold history until at most limit arrays are live.
+func trimArrays(caches, idle []*prefixCache, preferred map[*trieNode]int, limit int) {
+	for mlx.LiveArrays() > limit && evictColdHistory(caches, idle, preferred, false) {
+	}
 }
 
 // Prefer the arriving request's matching paths, including peer-slot donors.
@@ -138,14 +178,22 @@ func (s *batchScheduler) matchingHistory(incoming queuedRequest, destination int
 	return preferred
 }
 
-func trimHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, memory discover.MemoryHeadroom, reserve int64) {
+func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, preferred map[*trieNode]int, memory discover.MemoryHeadroom, reserve int64) {
 	active, pool := int64(mlx.ActiveMemory()), int64(mlx.CacheMemory())
 	storageBefore := active + pool
 	copyBytes := idleCopyBytes(idle)
 	target := physicalHistoryLimit(memory, storageBefore, active, pool, reserve+copyBytes)
 	shortfall := memory.FreeMemoryAboveTarget != nil && *memory.FreeMemoryAboveTarget < 0
-	if memory.ReclaimBytes == 0 && !shortfall && active+pendingHistoryBytes(caches) <= target {
-		return
+	critical := memory.Pressure == discover.PressureCritical
+	urgent := shortfall || critical
+	if memory.ReclaimBytes == 0 && !urgent {
+		if active <= target {
+			return
+		}
+		// Do not stall the GPU when the reserve has nothing it may take.
+		if _, n, _ := oldestColdHistory(caches, idle, preferred, true); n == nil && len(checkpoints.savedVictims(caches, idle, preferred)) == 0 {
+			return
+		}
 	}
 	// The scheduler serializes host operations, but GPU work can still be in
 	// flight. Finish submitted work before dropping storage or reading allocator
@@ -153,23 +201,52 @@ func trimHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, memor
 	mlx.DefaultStream().Synchronize()
 	pressure := memory.ReclaimBytes
 	pool = int64(mlx.CacheMemory())
-	if (pressure > 0 || shortfall) && pool > 0 {
+	if (pressure > 0 || urgent) && pool > 0 {
 		mlx.ClearCache()
 		pressure = max(0, pressure-pool)
 	}
-	// Rising host compression asks each runner to yield cold owned history.
-	// This is bounded feedback, not a prediction of which process caused pressure.
-	reclaimed := reclaimColdHistory(caches, idle, pressure, preferred)
+	// Mild compression feedback may prune old checkpoints, but a disk copy
+	// does not make the latest resume point disposable. Whole saved rows yield
+	// only to urgent pressure or the headroom budget below.
+	var reclaimed int64
+	if critical {
+		reclaimed = checkpoints.reclaimSaved(caches, idle, preferred, pressure)
+	}
+	reclaimed += reclaimColdHistory(caches, idle, max(0, pressure-reclaimed), preferred)
 	active, pool = int64(mlx.ActiveMemory()), int64(mlx.CacheMemory())
 	// Keep this physical-headroom baseline fixed: evicted buffers enter the
 	// allocator pool until ClearCache below. Only usage and the copy reserve vary.
+	short := shortfallLimit(memory, storageBefore, active, pool)
 	changed := false
+	waited := false
 	for {
 		// Evicting an idle slot's last history also releases its live buffers.
 		// Stop reserving room to copy those buffers before choosing another victim.
 		copyBytes = idleCopyBytes(idle)
 		target = physicalHistoryLimit(memory, storageBefore, active, pool, reserve+copyBytes)
-		if int64(mlx.ActiveMemory())+pendingHistoryBytes(caches) <= target || !evictColdHistory(caches, idle, preferred) {
+		usage := int64(mlx.ActiveMemory())
+		if usage <= target && !critical {
+			break
+		}
+		// Release one saved row, then recalculate its copy allowance before
+		// choosing another. A large row can remove the entire shortfall.
+		if victims := checkpoints.savedVictims(caches, idle, preferred); len(victims) > 0 {
+			checkpoints.release(caches, victims[:1])
+			changed = true
+			continue
+		}
+		if urgent && !waited {
+			waited = true
+			ctx, cancel := context.WithTimeout(context.Background(), checkpointPressureTimeout)
+			ready := checkpoints.finishPending(ctx, caches, idle, preferred)
+			cancel()
+			if ready {
+				continue
+			}
+		}
+		// A physical shortfall or critical OS pressure overrides protection of
+		// the next resume point; active working state is never a candidate.
+		if !evictColdHistory(caches, idle, preferred, usage <= short && !critical) {
 			break
 		}
 		changed = true
@@ -178,7 +255,7 @@ func trimHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, memor
 		// Return the evicted buffers from MLX's allocator pool to the OS.
 		mlx.ClearCache()
 	}
-	slog.Log(context.Background(), logutil.LevelTrace, "MLX cache memory", "available", memory.AvailableRAM, "compression_growth", memory.ReclaimBytes, "compression_reclaimed", reclaimed, "reusable", pool, "reserve", reserve+copyBytes, "target", target, "active_before", active, "active_after", mlx.ActiveMemory())
+	slog.Log(context.Background(), logutil.LevelTrace, "MLX cache memory", "available", memory.AvailableRAM, "pressure", memory.Pressure, "compression_growth", memory.ReclaimBytes, "compression_reclaimed", reclaimed, "reusable", pool, "reserve", reserve+copyBytes, "target", target, "active_before", active, "active_after", mlx.ActiveMemory())
 }
 
 // Allow one idle row to restore history or copy shared buffers on admission.
@@ -195,12 +272,15 @@ func idleCopyBytes(idle []*prefixCache) int64 {
 // Re-reading Mach counters can return a cached sample
 // and charge a physical shortfall twice, unnecessarily discarding the frontier.
 func physicalHistoryLimit(memory discover.MemoryHeadroom, before, active, reusable, reserve int64) int64 {
-	released := before - active - reusable
-	target := max(1, before+memory.AvailableRAM-reserve)
+	return min(max(1, before+memory.AvailableRAM-reserve), shortfallLimit(memory, before, active, reusable))
+}
+
+// shortfallLimit is the usage that leaves free memory at the host's target.
+func shortfallLimit(memory discover.MemoryHeadroom, before, active, reusable int64) int64 {
 	if memory.FreeMemoryAboveTarget != nil {
-		if immediate := *memory.FreeMemoryAboveTarget + released; immediate < 0 {
-			target = min(target, max(1, active+immediate))
+		if immediate := *memory.FreeMemoryAboveTarget + before - active - reusable; immediate < 0 {
+			return max(1, active+immediate)
 		}
 	}
-	return target
+	return math.MaxInt64
 }

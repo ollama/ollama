@@ -2,47 +2,50 @@ package mlx
 
 import (
 	"testing"
-
-	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
 )
 
-func TestMetalTensorOpsFallback(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		if hasMetalTensorOps() {
-			t.Skip("requires a backend without Metal tensor ops")
-		}
-		// These shapes qualify on a Metal 4 driver. An older driver must
-		// return to the native model path before constructing the shader.
-		q := Zeros(DTypeFloat32, 1, 1, 16, 128)
-		k := Zeros(DTypeBFloat16, 1, 1, 16, 128)
-		table := Zeros(DTypeBFloat16, 1, 1, 16, 16)
-		sink := Zeros(DTypeBFloat16, 1, 1, 16, 1)
-		if RelativePositionAttentionBF16Probabilities(q, k, k, table, sink, 0, 16, 0.125) != nil {
-			t.Fatal("selected MPP attention")
-		}
-		x := Zeros(DTypeBFloat16, 16, 1, 1, 32)
-		w := Zeros(DTypeUint32, 1, 64, 4)
-		s := Zeros(DTypeUint8, 1, 64, 2)
-		ids := Zeros(DTypeInt32, 16, 1)
-		if PrefersCompactNVFP4QMM() || GatherNVFP4QMM(x, w, s, ids) != nil {
-			t.Fatal("selected MPP grouped matmul")
-		}
-	})
-}
-
-func TestM5MatrixDevice(t *testing.T) {
-	for _, tc := range []struct {
-		name, architecture string
-		want               bool
-	}{
-		{"Apple M5 Max", "applegpu_g17s", true},
-		{"Apple M5 Ultra", "applegpu_g17d", true},
-		{"Apple M5 Max", "applegpu_g17d", false},
-		{"Apple M5 Pro", "applegpu_g17s", true},
-		{"Apple M3 Ultra", "applegpu_g15d", false},
+func TestAppleGPU(t *testing.T) {
+	type device struct {
+		generation int
+		size       byte
+	}
+	for architecture, want := range map[string]device{
+		"applegpu_g17s": {17, 's'},
+		"applegpu_g15d": {15, 'd'},
+		"applegpu_g14d": {14, 'd'},
+		"applegpu_g13g": {13, 'g'},
+		"applegpu_g":    {},
+		"applegpu_gxs":  {},
+		"sm_90":         {},
+		"":              {},
 	} {
-		if got := isM5MatrixDevice(tc.name, tc.architecture); got != tc.want {
-			t.Errorf("device %s/%s returns %t, want %t", tc.name, tc.architecture, got, tc.want)
+		generation, size := appleGPU(architecture)
+		if got := (device{generation, size}); got != want {
+			t.Errorf("appleGPU(%q) = %v, want %v", architecture, got, want)
 		}
 	}
+}
+
+// The device ladders keep the stock path where M2 can reject a pipeline when
+// it is evaluated, and otherwise follow the measured tunings.
+func TestKernelDeviceTuning(t *testing.T) {
+	t.Run("nvfp4_quantize", func(t *testing.T) {
+		// Values per thread for 8, 64 and 129 rows of 2304, then 8 rows of 1152.
+		for arch, want := range map[string][4]int{
+			"applegpu_g14d": {16, 16, 16, 16},
+			"applegpu_g14s": {16, 16, 16, 16},
+			"applegpu_g15d": {4, 4, 16, 2},
+			"applegpu_g16s": {4, 16, 16, 2},
+			"applegpu_g17s": {4, 4, 16, 2},
+			"applegpu_g17d": {4, 4, 16, 2},
+		} {
+			got := [4]int{
+				TuneNVFP4Quantize(8, 2304, arch), TuneNVFP4Quantize(64, 2304, arch),
+				TuneNVFP4Quantize(129, 2304, arch), TuneNVFP4Quantize(8, 1152, arch),
+			}
+			if got != want {
+				t.Errorf("%s: %v, want %v", arch, got, want)
+			}
+		}
+	})
 }
