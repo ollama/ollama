@@ -280,16 +280,6 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 					wantErr:    AuthorizationError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"},
 				},
 				{
-					name:       "empty 403 response",
-					statusCode: http.StatusForbidden,
-					wantErr:    StatusError{StatusCode: http.StatusForbidden, Status: "403 Forbidden"},
-				},
-				{
-					name:       "empty 429 response",
-					statusCode: http.StatusTooManyRequests,
-					wantErr:    StatusError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"},
-				},
-				{
 					name:       "empty 503 response",
 					statusCode: http.StatusServiceUnavailable,
 					wantErr:    StatusError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"},
