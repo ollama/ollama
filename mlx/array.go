@@ -24,7 +24,16 @@ type Array struct {
 func New(name string) *Array {
 	t := &Array{name: name}
 	currentScope.take(t)
+	liveArrays++
 	return t
+}
+
+// Like other MLX state, liveArrays is accessed only on the MLX thread.
+var liveArrays int
+
+// LiveArrays returns the number of arrays that have not been freed.
+func LiveArrays() int {
+	return liveArrays
 }
 
 type scalarTypes interface {
@@ -128,6 +137,7 @@ func (t *Array) valid() bool {
 func (t *Array) free() {
 	mlxCheck(C.mlx_array_free(t.ctx))
 	t.ctx.ctx = nil
+	liveArrays--
 }
 
 func (t *Array) String() string {

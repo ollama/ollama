@@ -1,0 +1,42 @@
+name: Review Gate
+
+# Turn "CI was allowed to run on this PR" into an event the PR Agent workflow
+# can react to.
+#
+# Fork pull requests create workflow runs in the action_required state until
+# a maintainer approves them, and approving emits no event of its own. This
+# run is created alongside the `test` runs and only completes successfully
+# once it has been approved (or was allowed to start immediately, as for
+# branches in this repository). PR Agent listens for that completion, so a
+# review happens exactly when CI was allowed to run: automatically for
+# maintainer pull requests, after approval for community ones.
+#
+# Pushes never re-trigger a review. Comment `/review` on the pull request to
+# request another pass.
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened]
+
+permissions: {}
+
+jobs:
+  gate:
+    # Drafts and bots are never reviewed, and the label opts a pull request out.
+    if: >-
+      github.event.pull_request.draft == false &&
+      !endsWith(github.event.pull_request.user.login, '[bot]') &&
+      !contains(github.event.pull_request.labels.*.name, 'skip-review')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Save PR number
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pr"
+          echo "$PR_NUMBER" > "$RUNNER_TEMP/pr/number"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: review-gate-pr
+          path: ${{ runner.temp }}/pr/number
+          retention-days: 1

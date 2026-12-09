@@ -13,7 +13,7 @@ import (
 )
 
 func TestProcessContextWindowMatchesLatestAlias(t *testing.T) {
-	got := processContextWindow("ornith", &api.ProcessResponse{
+	got := processContextWindow(contextModelRef{name: "ornith"}, &api.ProcessResponse{
 		Models: []api.ProcessModelResponse{
 			{Name: "other:latest", Model: "other:latest", ContextLength: 32768},
 			{Name: "ornith:latest", Model: "ornith:latest", ContextLength: 262144},

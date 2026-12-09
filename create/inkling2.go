@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -65,8 +67,54 @@ func classifyInkling2Banks(inv Inventory, kind SourceKind) (SourceKind, error) {
 		if mode != "" {
 			kind = SourcePrequantized
 		}
+		if weight, ok := strings.CutSuffix(name, ".scales"); ok && inv.Has(weight) {
+			if err := inkling2Int8Attention(weight, inv); err != nil {
+				return kind, err
+			}
+		}
 	}
 	return kind, nil
+}
+
+// inkling2Int8Names are the attention projections an Inkling package may
+// carry as int8: its build recipe quantizes exactly these from the
+// publisher's BF16 weights (MLX affine, group 64, scales and biases beside
+// each weight), and the runtime reads them as is.
+var inkling2Int8Names = regexp.MustCompile(`^model\.llm\.layers\.\d+\.attn\.(wq_du\.weight|wr_du\.weight|gate_attn\.weight|attn_sink_proj\.weight|wk_dv\.weight|k_sconv\.weight_proj|wv_dv\.weight|v_sconv\.weight_proj|wo_ud\.weight)$`)
+
+// inkling2Int8Attention validates an int8 attention weight: an allowed
+// projection packed into U32 words, with BF16 scales and biases per group.
+func inkling2Int8Attention(name string, inv Inventory) error {
+	if !inkling2Int8Names.MatchString(name) {
+		return fmt.Errorf("Inkling 2 tensor %s has int8 scales, but only the attention projections may be int8", name)
+	}
+	weight, scales, biases := inv.Tensors[name], inv.Tensors[name+".scales"], inv.Tensors[name+".biases"]
+	groupSize, bits, _ := quant.Params("int8")
+	if !strings.EqualFold(weight.Dtype, "U32") || !strings.EqualFold(scales.Dtype, "BF16") || !strings.EqualFold(biases.Dtype, "BF16") ||
+		len(weight.Shape) != 2 || len(scales.Shape) != 2 || !slices.Equal(scales.Shape, biases.Shape) ||
+		scales.Shape[0] != weight.Shape[0] || int(weight.Shape[1])*32/bits != int(scales.Shape[1])*groupSize {
+		return fmt.Errorf("Inkling 2 tensor %s is not int8 with group %d (weight %s %v, scales %s %v, biases %s %v)",
+			name, groupSize, weight.Dtype, weight.Shape, scales.Dtype, scales.Shape, biases.Dtype, biases.Shape)
+	}
+	return nil
+}
+
+// inkling2Int8Blob copies an int8 attention weight and its scales and biases
+// into one blob under the names the runtime reads.
+func inkling2Int8Blob(name string, inv Inventory) (BlobSpec, []string, bool) {
+	if !inv.Has(name+".scales") || inkling2Int8Attention(name, inv) != nil {
+		return BlobSpec{}, nil, false
+	}
+	groupSize, _, _ := quant.Params("int8")
+	return BlobSpec{
+		Name: name,
+		Tensors: []TensorSpec{
+			{Name: name, Sources: []SourceTensor{inv.Tensors[name]}},
+			{Name: name + ".scale", Sources: []SourceTensor{inv.Tensors[name+".scales"]}},
+			{Name: name + ".bias", Sources: []SourceTensor{inv.Tensors[name+".biases"]}},
+		},
+		Metadata: map[string]string{"quant_type": "int8", "group_size": strconv.Itoa(groupSize)},
+	}, []string{name + ".scales", name + ".biases"}, true
 }
 
 // Inkling ships stacked gate/up and down projections. The runtime looks up

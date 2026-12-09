@@ -208,11 +208,11 @@ func TestRetainedHistoryPressureReleasesLazyBacking(t *testing.T) {
 		}
 		// Saved history shares the live buffers, so room for one copy keeps it.
 		mlx.ClearCache()
-		trimHistory([]*prefixCache{pc}, []*prefixCache{pc}, map[*trieNode]int{}, discover.MemoryHeadroom{AvailableRAM: int64(pc.liveBytes())}, 0)
+		trimHistory(nil, []*prefixCache{pc}, []*prefixCache{pc}, map[*trieNode]int{}, discover.MemoryHeadroom{AvailableRAM: int64(pc.liveBytes())}, 0)
 		if len(pc.root.children) != 1 {
 			t.Fatal("history evicted despite sufficient headroom")
 		}
-		trimHistory([]*prefixCache{pc}, []*prefixCache{pc}, map[*trieNode]int{}, discover.MemoryHeadroom{}, math.MaxInt64/2)
+		trimHistory(nil, []*prefixCache{pc}, []*prefixCache{pc}, map[*trieNode]int{}, discover.MemoryHeadroom{}, math.MaxInt64/2)
 		mlx.DefaultStream().Synchronize()
 		if len(pc.root.children) != 0 || kv.Offset() != 0 {
 			t.Fatal("idle history did not yield under pressure")
@@ -335,7 +335,7 @@ func TestPressureCompactsOldCheckpointsWithoutLosingLatestPrefix(t *testing.T) {
 		before, retained := mlx.ActiveMemory(), c.pagedOutBytes
 		t.Logf("before active=%d retained=%d old=%d", before, retained, saved)
 		mlx.ResetPeakMemory()
-		trimHistory([]*prefixCache{c}, nil, nil, discover.MemoryHeadroom{}, int64(mlx.CacheMemory())+saved)
+		trimHistory(nil, []*prefixCache{c}, nil, nil, discover.MemoryHeadroom{}, int64(mlx.CacheMemory())+saved)
 		if got := mlx.PeakMemory(); got > before {
 			t.Fatalf("pressure compaction allocated: peak %d > %d", got, before)
 		}
@@ -376,7 +376,7 @@ func TestRetainedHistoryStopsAfterMeetingLimit(t *testing.T) {
 		storageBefore := int64(before + mlx.CacheMemory())
 		memory := discover.MemoryHeadroom{}
 		reserve := int64(mlx.CacheMemory()) + 1
-		trimHistory([]*prefixCache{c}, nil, nil, memory, reserve)
+		trimHistory(nil, []*prefixCache{c}, nil, nil, memory, reserve)
 		if freed := int64(before - mlx.ActiveMemory()); freed < old {
 			t.Fatalf("released %d bytes, want at least the first checkpoint's %d", freed, old)
 		}
@@ -386,16 +386,96 @@ func TestRetainedHistoryStopsAfterMeetingLimit(t *testing.T) {
 		after := mlx.ActiveMemory()
 		// A later host observation credits the storage returned by the first trim.
 		memory.AvailableRAM += storageBefore - int64(after+mlx.CacheMemory())
-		trimHistory([]*prefixCache{c}, nil, nil, memory, reserve)
+		trimHistory(nil, []*prefixCache{c}, nil, nil, memory, reserve)
 		if mlx.ActiveMemory() != after || len(c.activePath) != 3 {
 			t.Fatal("rechecking the same limit discarded more history")
 		}
 	})
 }
 
+func TestArrayLimitEvictsColdHistory(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		c := nativeRetentionHistory()
+		defer c.close()
+		frontier := c.activePath[len(c.activePath)-1]
+		live := mlx.LiveArrays()
+		trimArrays([]*prefixCache{c}, nil, nil, live)
+		if mlx.LiveArrays() != live || len(c.activePath) != 4 {
+			t.Fatal("history evicted within the array limit")
+		}
+		// The oldest checkpoint owns arrays, so evicting it alone meets the limit.
+		trimArrays([]*prefixCache{c}, nil, nil, live-1)
+		if got := mlx.LiveArrays(); got > live-1 {
+			t.Fatalf("live arrays = %d, want at most %d", got, live-1)
+		}
+		if len(c.activePath) != 3 || c.activePath[2] != frontier {
+			t.Fatal("array limit evicted more than the oldest checkpoint")
+		}
+		input := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+		if session := c.beginScore(input, nil); len(session.remaining) != 0 {
+			t.Fatalf("latest prefix reprocessed %d tokens", len(session.remaining))
+		}
+	})
+}
+
+func TestAdmissionEvictsHistoryOverArrayLimit(t *testing.T) {
+	ctx := t.Context()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("requires Metal")
+		}
+		tok := newTestTokenizer(t, []int32{7})
+		r := &Runner{Model: &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}, Tokenizer: tok, Sampler: sample.New(4096)}
+		defer r.Sampler.Free()
+		s := &batchScheduler{r: r, slots: make([]*batchSlot, 1), memory: ampleMemory()}
+		defer func() {
+			if s.snapshotTimer != nil {
+				s.snapshotTimer.Stop()
+			}
+			if s.memory != nil {
+				s.memory.Close()
+			}
+			if slot := s.slots[0]; slot != nil {
+				if slot.request != nil {
+					s.finish(slot, context.Canceled)
+				}
+				slot.cache.close()
+			}
+		}()
+		for round, tokens := range [][]int32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}} {
+			if round == 2 {
+				if s.arrayLimit <= 0 {
+					t.Fatalf("array limit %d was not read from the device", s.arrayLimit)
+				}
+				s.arrayLimit = 1 // force eviction
+			}
+			req := request{
+				Ctx: ctx, Tokens: tokens, Responses: make(chan CompletionResponse, 8),
+				CompletionRequest: CompletionRequest{Options: api.Options{NumPredict: 2}},
+			}
+			mlx.Scoped(func() { s.admit(req) })
+			// Unrelated history is kept until the limit is lowered.
+			if kept, want := len(s.slots[0].cache.root.children), []int{0, 1, 0}[round]; kept != want {
+				t.Fatalf("round %d: admission kept %d unrelated branches, want %d", round, kept, want)
+			}
+			for i := 0; i < 20 && s.slots[0].request != nil; i++ {
+				mlx.Scoped(func() { s.step() })
+			}
+			if s.slots[0].request != nil {
+				t.Fatalf("round %d: request did not finish", round)
+			}
+			text, final := collectResponses(req.Responses)
+			if want := strings.Repeat(tok.Decode(tokens[:1]), 2); text != want || !final.Done || final.EvalCount != 2 {
+				t.Fatalf("round %d: output %q (%+v), want %q", round, text, final, want)
+			}
+		}
+	})
+}
+
 func TestRetentionUpdatesIdleCopyReserve(t *testing.T) {
-	for _, shortfall := range []bool{false, true} {
-		mlxtest.RunSubtest(t, fmt.Sprintf("physical_shortfall=%v", shortfall), func(t *mlxtest.T) {
+	root, testContext := t.TempDir(), t.Context()
+	for _, tt := range []struct{ saved, shortfall bool }{{}, {shortfall: true}, {saved: true}, {saved: true, shortfall: true}} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("saved=%v/physical_shortfall=%v", tt.saved, tt.shortfall), func(t *mlxtest.T) {
 			if !mlx.GPUIsAvailable() {
 				t.Skip("GPU allocator counters required")
 			}
@@ -422,25 +502,41 @@ func TestRetentionUpdatesIdleCopyReserve(t *testing.T) {
 			if large.liveBytes() <= small.liveBytes() {
 				t.Fatal("fixture needs unequal copy reserves")
 			}
-			mlx.ClearCache()
 			caches := []*prefixCache{large, small}
-			memory := discover.MemoryHeadroom{AvailableRAM: int64(large.liveBytes())}
+			var checkpoints *runnerCheckpoints
+			if tt.saved {
+				checkpoints = testRunnerCheckpoints(root)
+				defer checkpoints.close()
+				for _, c := range caches {
+					checkpoints.completed(&cacheSession{cache: c})
+				}
+				ctx, cancel := context.WithTimeout(testContext, 5*time.Second)
+				defer cancel()
+				r := &Runner{checkpoints: checkpoints}
+				if err := r.flushCheckpoints(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mlx.ClearCache()
+			memory := discover.MemoryHeadroom{
+				AvailableRAM: int64(large.liveBytes()),
+			}
 			// With the old copy reserve, the target remains one byte below the
 			// smaller cache's usage even after all of the larger cache is freed.
 			// Dropping the obsolete reserve must let that smaller history survive.
 			reserve := largeBytes + 1
-			if shortfall {
+			if tt.shortfall {
 				// A real physical shortfall still requires the smaller cache to go;
 				// lowering the copy reserve must not relax this separate constraint.
 				immediate := -largeBytes - 1
 				memory.FreeMemoryAboveTarget = &immediate
 			}
 			// An unrelated request is arriving.
-			trimHistory(caches, caches, map[*trieNode]int{}, memory, reserve)
+			trimHistory(checkpoints, caches, caches, map[*trieNode]int{}, memory, reserve)
 			if large.minCacheOffset() != 0 {
 				t.Fatal("oldest, larger history was not released")
 			}
-			if shortfall {
+			if tt.shortfall {
 				if small.minCacheOffset() != 0 {
 					t.Fatal("copy-reserve reduction ignored the physical shortfall")
 				}
@@ -507,7 +603,7 @@ func TestCompressionReclaimsOwnedHistory(t *testing.T) {
 			t.Fatal("pressure discarded current frontier")
 		}
 		// Soft pressure keeps the checkpoint before the frontier.
-		trimHistory([]*prefixCache{c}, nil, nil, discover.MemoryHeadroom{ReclaimBytes: math.MaxInt64}, math.MaxInt64/2)
+		trimHistory(nil, []*prefixCache{c}, nil, nil, discover.MemoryHeadroom{ReclaimBytes: math.MaxInt64}, math.MaxInt64/2)
 		session := c.beginScore([]int32{1, 2, 3, 4, 5, 6, 7, 8, 21, 22}, nil)
 		defer session.close()
 		if len(session.remaining) != 2 {
@@ -744,7 +840,7 @@ func TestPressureReclamationWithPendingWork(t *testing.T) {
 		mlx.AsyncEval(outputs...)
 		// Force reclamation without stressing the host. Submitted consumers must
 		// finish before all idle snapshots and live cache buffers are discarded.
-		trimHistory([]*prefixCache{c}, []*prefixCache{c}, map[*trieNode]int{}, discover.MemoryHeadroom{}, math.MaxInt64/2)
+		trimHistory(nil, []*prefixCache{c}, []*prefixCache{c}, map[*trieNode]int{}, discover.MemoryHeadroom{}, math.MaxInt64/2)
 		if c.minCacheOffset() != 0 || c.pagedOutBytes != 0 {
 			t.Fatal("pressure did not release idle history")
 		}
@@ -805,7 +901,7 @@ func TestCompressionPreservesIdleFrontier(t *testing.T) {
 			t.Fatalf("idle compression check reclaimed the last restore point: %d bytes", freed)
 		}
 		memory := discover.MemoryHeadroom{AvailableRAM: idleCopyBytes(caches)}
-		trimHistory(caches, caches, preferred, memory, int64(mlx.CacheMemory())+1)
+		trimHistory(nil, caches, caches, preferred, memory, int64(mlx.CacheMemory())+1)
 		if !slices.Equal(before, incoming.activePath) || unrelated.minCacheOffset() != 0 {
 			t.Fatal("physical shortfall did not reclaim the unrelated idle frontier first")
 		}
@@ -881,7 +977,7 @@ func TestRetentionMatchingHistoryUnderPressure(t *testing.T) {
 			}
 			// A large workspace reserve alone must not discard the incoming
 			// prefix, but a physical shortage must still be able to reclaim it.
-			trimHistory([]*prefixCache{c}, []*prefixCache{c}, preferred, memory, math.MaxInt64/2)
+			trimHistory(nil, []*prefixCache{c}, []*prefixCache{c}, preferred, memory, math.MaxInt64/2)
 			want := len(input)
 			if shortfall {
 				want = 0

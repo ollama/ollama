@@ -304,6 +304,7 @@
 #define mlx_set_wired_limit mlx_set_wired_limit_mlx_gen_orig_
 #define mlx_metal_get_metallib_path mlx_metal_get_metallib_path_mlx_gen_orig_
 #define mlx_metal_is_available mlx_metal_is_available_mlx_gen_orig_
+#define mlx_metal_is_nax_available mlx_metal_is_nax_available_mlx_gen_orig_
 #define mlx_metal_set_metallib_path mlx_metal_set_metallib_path_mlx_gen_orig_
 #define mlx_metal_start_capture mlx_metal_start_capture_mlx_gen_orig_
 #define mlx_metal_stop_capture mlx_metal_stop_capture_mlx_gen_orig_
@@ -988,6 +989,7 @@
 #undef mlx_set_wired_limit
 #undef mlx_metal_get_metallib_path
 #undef mlx_metal_is_available
+#undef mlx_metal_is_nax_available
 #undef mlx_metal_set_metallib_path
 #undef mlx_metal_start_capture
 #undef mlx_metal_stop_capture
@@ -2267,6 +2269,7 @@ extern int (*mlx_set_memory_limit_)(size_t* res, size_t limit);
 extern int (*mlx_set_wired_limit_)(size_t* res, size_t limit);
 extern int (*mlx_metal_get_metallib_path_)(mlx_string* res);
 extern int (*mlx_metal_is_available_)(bool* res);
+extern int (*mlx_metal_is_nax_available_)(bool* res);
 extern int (*mlx_metal_set_metallib_path_)(const char* path);
 extern int (*mlx_metal_start_capture_)(const char* path);
 extern int (*mlx_metal_stop_capture_)(void);
@@ -5470,6 +5473,9 @@ static inline int mlx_metal_get_metallib_path(mlx_string* res) {
 }
 static inline int mlx_metal_is_available(bool* res) {
     return mlx_metal_is_available_(res);
+}
+static inline int mlx_metal_is_nax_available(bool* res) {
+    return mlx_metal_is_nax_available_(res);
 }
 static inline int mlx_metal_set_metallib_path(const char* path) {
     return mlx_metal_set_metallib_path_(path);

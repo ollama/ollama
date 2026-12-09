@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
@@ -60,6 +64,55 @@ func TestClientCompletionTerminalRecord(t *testing.T) {
 			}
 			if content != tc.wantContent || done != tc.wantDone {
 				t.Fatalf("content = %q, done = %t; want %q, %t", content, done, tc.wantContent, tc.wantDone)
+			}
+		})
+	}
+}
+
+func TestClientCloseHelper(t *testing.T) {
+	args := flag.Args()
+	if len(args) != 1 {
+		return
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	if args[0] == "stuck" {
+		// Model a native operation which does not return after shutdown.
+		time.Sleep(2 * runnerShutdownTimeout)
+	}
+}
+
+func TestClientClose(t *testing.T) {
+	for _, mode := range []string{"graceful", "stuck"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "stuck" {
+				// Exercise forced termination without waiting out the grace period.
+				timeout := runnerShutdownTimeout
+				runnerShutdownTimeout = 0
+				t.Cleanup(func() { runnerShutdownTimeout = timeout })
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestClientCloseHelper$", "--", mode)
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdin.Close()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			c := &Client{cmd: cmd, stdin: stdin, done: make(chan struct{})}
+			go func() { c.doneErr = cmd.Wait(); close(c.done) }()
+			defer func() { _ = cmd.Process.Kill(); <-c.done }()
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if (c.doneErr == nil) != (mode == "graceful") {
+				t.Fatalf("unexpected process exit: %v", c.doneErr)
+			}
+			if !c.closed || c.cmd != nil || c.stdin != nil {
+				t.Fatalf("incomplete close: closed=%v, command=%v, stdin=%v", c.closed, c.cmd, c.stdin)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("repeat close: %v", err)
 			}
 		})
 	}
