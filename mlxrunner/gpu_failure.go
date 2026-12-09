@@ -43,7 +43,11 @@ func (s *batchScheduler) recoverInterruptedGPU() {
 // abandon fails all work in flight and drops every cache, since MLX doesn't
 // say which arrays the failed buffer wrote.
 func (s *batchScheduler) abandon(err error) {
-	synchronizeAfterFailure()
+	if mlx.MetalIsAvailable() {
+		if syncErr := drainAfterFailure(mlx.DefaultStream().Synchronize); syncErr != nil {
+			panic(fmt.Errorf("GPU did not recover after an interruption: %w", syncErr))
+		}
+	}
 	rejectPending := s.admitting != nil && !s.owns(s.admitting)
 	s.r.checkpoints.abandon()
 	mlx.Scoped(func() {
@@ -60,29 +64,31 @@ func (s *batchScheduler) abandon(err error) {
 	s.drafting.reset()
 }
 
-// synchronizeAfterFailure drains buffers committed after the failed one,
-// which may fail too.
-func synchronizeAfterFailure() {
-	if !mlx.MetalIsAvailable() {
-		return
-	}
+// drainAfterFailure waits out buffers committed after the failed one, which
+// may fail too. It returns the last failure if they never drain.
+func drainAfterFailure(sync func()) error {
+	var err error
 	for range 8 {
-		if synchronized() {
-			return
+		if err = synchronize(sync); err == nil {
+			return nil
 		}
 	}
+	return err
 }
 
-func synchronized() (ok bool) {
+// synchronize runs sync, returning an interruption as an error.
+func synchronize(sync func()) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
-			if _, ok := interrupted(v); !ok {
+			failure, ok := interrupted(v)
+			if !ok {
 				panic(v)
 			}
+			err = failure
 		}
 	}()
-	mlx.DefaultStream().Synchronize()
-	return true
+	sync()
+	return nil
 }
 
 // owns reports whether admission reached a slot before the failure.
@@ -124,9 +130,9 @@ func (s *batchScheduler) abandonSlot(slot *batchSlot, err error) *batchSlot {
 		release(func() { req.restore.close(false) })
 		req.restore = nil
 		if req.decoder != nil {
-			release(req.decoder.close)
+			release(req.decoder.discard)
 		}
-		release(req.spec.close)
+		release(req.spec.discard)
 		release(func() { s.r.Sampler.Remove(slot.id) })
 		release(req.media.close)
 		release(req.request.Grammar.close)

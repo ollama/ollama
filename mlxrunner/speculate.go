@@ -34,6 +34,9 @@ type draftSession interface {
 	settle(next *mlx.Array)
 
 	close()
+
+	// discard releases held arrays without running the draft model.
+	discard()
 }
 
 // speculation is the persistent speculative-decoding subsystem of a Runner —
@@ -224,6 +227,13 @@ func (s *speculationSession) close() {
 	s.drafter.close()
 }
 
+func (s *speculationSession) discard() {
+	if s == nil {
+		return
+	}
+	s.drafter.discard()
+}
+
 // speculativeDecoder decodes one speculative round per call: the engine
 // forwards the current token (emitted by the previous call, so a token that
 // ends generation is never forwarded) fused with the drafter's proposals,
@@ -373,6 +383,13 @@ func (st *speculativeDecoder) close() {
 	}
 	st.scope.Close()
 	st.s.logStats()
+}
+
+func (st *speculativeDecoder) discard() {
+	if st.inner != nil {
+		st.inner.discard()
+	}
+	st.scope.Close()
 }
 
 // draftCandidates is one round's draft tokens and the proposal distribution

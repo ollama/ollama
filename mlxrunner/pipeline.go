@@ -308,6 +308,9 @@ type decoder interface {
 	drain() ([]sampler.Result, int, error)
 
 	close()
+
+	// discard releases held arrays without settling the drafter.
+	discard()
 }
 
 type generationOutput struct {
@@ -492,6 +495,8 @@ func (t *pipelinedDecoder) close() {
 	t.spec.settle(t.pending.Token)
 	t.scope.Close()
 }
+
+func (t *pipelinedDecoder) discard() { t.scope.Close() }
 
 // detokenizer serializes sampled tokens into response chunks, holding bytes
 // whose UTF-8 sequence hasn't completed yet and the logprobs that belong

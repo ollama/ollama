@@ -1099,6 +1099,26 @@ func TestSettleLevelsDraftCacheWithPrefill(t *testing.T) {
 	})
 }
 
+func TestMTPDiscardSkipsFlush(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		predict := map[int32]int32{}
+		r := mtpTestRunner(t, predict, []int32{7}, sampler.Options{})
+		draft := &fakeKVDraft{predict: predict}
+		caches, _ := newMTPTestCaches(2)
+		draft.draftCaches = caches[1:]
+		r.cache.caches = caches
+		r.spec = newSpeculation(r, pipelineSlot, draft, caches[:1], caches[1:])
+
+		d := r.spec.drafter.open(nil).(*mtpDraftSession)
+		d.committed(mlx.FromValues([]int32{1, 2, 3, 4}, 1, 4), oneHotLogits([]int32{1, 2, 3, 4}), 0, nil)
+		d.discard()
+
+		if len(draft.extends) != 0 || d.pendingCount != 0 {
+			t.Fatalf("discard ran the draft model: extends %+v, pending %d", draft.extends, d.pendingCount)
+		}
+	})
+}
+
 func TestFlushMediaHeldUntilEmbedded(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		// The deferred flush embeds prompt tokens after prefill has released the
@@ -1367,6 +1387,7 @@ func (nopDrafter) propose(*mlx.Array, int) *draftCandidates              { retur
 func (nopDrafter) committed(_, _ *mlx.Array, _ int, _ []batch.MediaItem) {}
 func (nopDrafter) settle(*mlx.Array)                                     {}
 func (nopDrafter) close()                                                {}
+func (nopDrafter) discard()                                              {}
 
 // scriptedCandidates builds draft candidates by running the real drafter
 // against a fake whose prediction chain, starting from seed token 0, yields

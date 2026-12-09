@@ -352,3 +352,30 @@ func TestRunBatchRequestsSurvivesCommandBufferFailure(t *testing.T) {
 		t.Fatalf("scheduler exit = %v", err)
 	}
 }
+
+func TestDrainAfterFailure(t *testing.T) {
+	attempts := 0
+	failTimes := func(n int) func() {
+		attempts = 0
+		return func() {
+			attempts++
+			if attempts <= n {
+				panic(watchdogFailure)
+			}
+		}
+	}
+
+	if err := drainAfterFailure(failTimes(3)); err != nil || attempts != 4 {
+		t.Fatalf("drain after 3 failures: err %v, attempts %d", err, attempts)
+	}
+	if err := drainAfterFailure(failTimes(100)); !errors.Is(err, watchdogFailure) {
+		t.Fatalf("drain that never succeeds: err %v, want %v", err, watchdogFailure)
+	}
+
+	defer func() {
+		if v := recover(); v != "boom" {
+			t.Fatalf("other panic = %v, want it re-raised", v)
+		}
+	}()
+	drainAfterFailure(func() { panic("boom") })
+}

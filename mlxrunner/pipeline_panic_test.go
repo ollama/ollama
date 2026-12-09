@@ -21,7 +21,8 @@ func (d *panicDecoder) drain() ([]sampler.Result, int, error) {
 	d.drained = true
 	panic("second drain")
 }
-func (*panicDecoder) close() {}
+func (*panicDecoder) close()   {}
+func (*panicDecoder) discard() {}
 
 // In #18856, a second drain replaced the original MLX panic.
 func TestDecodePreservesPanic(t *testing.T) {
