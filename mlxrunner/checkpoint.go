@@ -743,11 +743,23 @@ func (p *checkpointRestore) commit() error {
 
 // stepAll is useful when ranks own different layer counts. They each finish
 // their local work before a shared completion decision; ordinary scheduling
-// continues to use step and yield after one layer.
+// uses stepFor and yields once its time budget has passed.
 func (p *checkpointRestore) stepAll(ctx context.Context) (bool, error) {
 	for {
 		if done, err := p.step(ctx); done {
 			return true, err
+		}
+	}
+}
+
+// stepFor restores at least one layer, then more until the restore finishes
+// or budget has passed, so a short restore does not take a scheduler step per
+// layer.
+func (p *checkpointRestore) stepFor(ctx context.Context, budget time.Duration) (bool, error) {
+	start := time.Now()
+	for {
+		if done, err := p.step(ctx); done || time.Since(start) >= budget {
+			return done, err
 		}
 	}
 }

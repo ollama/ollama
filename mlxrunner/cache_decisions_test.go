@@ -164,6 +164,7 @@ func TestCacheLayoutTagSeparatesRanks(t *testing.T) {
 }
 
 func TestCheckpointRestoreAllLayersAndReadyState(t *testing.T) {
+	stepOneLayer(t)
 	root := t.TempDir()
 	ctx := t.Context()
 	mlxtest.Run(t, func(t *mlxtest.T) {
