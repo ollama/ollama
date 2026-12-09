@@ -85,6 +85,10 @@ type SystemInfo struct {
 	// TotalMemory is the total amount of system memory
 	TotalMemory uint64 `json:"total_memory,omitempty"`
 
+	// PhysicalMemory is the total amount of RAM reported by the OS. Unlike
+	// TotalMemory, it is not reduced by a container (cgroup) memory limit.
+	PhysicalMemory uint64 `json:"physical_memory,omitempty"`
+
 	// FreeMemory is the amount of memory currently available on the system for loading models
 	FreeMemory uint64 `json:"free_memory,omitempty"`
 

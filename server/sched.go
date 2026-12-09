@@ -1149,9 +1149,11 @@ func hasDiscreteGPU(gpus []ml.DeviceInfo) bool {
 // hasDedicatedCarveOut reports whether an integrated GPU has more memory than
 // the whole system, which only happens with a firmware (BIOS UMA) carve-out.
 // That memory is reserved for the GPU and not counted as system RAM, so free
-// system memory is not a limit on what the GPU can load.
+// system memory is not a limit on what the GPU can load. Compare with physical
+// memory: a container limit can make TotalMemory smaller than a shared-memory
+// GPU's total.
 func hasDedicatedCarveOut(systemInfo ml.SystemInfo, gpu ml.DeviceInfo) bool {
-	return gpu.Integrated && systemInfo.TotalMemory > 0 && gpu.TotalMemory > systemInfo.TotalMemory
+	return gpu.Integrated && systemInfo.PhysicalMemory > 0 && gpu.TotalMemory > systemInfo.PhysicalMemory
 }
 
 func availableMemoryForGPU(systemInfo ml.SystemInfo, gpu ml.DeviceInfo) uint64 {

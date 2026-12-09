@@ -1441,6 +1441,7 @@ func TestAvailableMemoryForLoadUsesWorstSharedMemoryMeasurement(t *testing.T) {
 	tests := []struct {
 		name              string
 		systemTotal       uint64
+		systemPhysical    uint64
 		systemFree        uint64
 		gpus              []ml.DeviceInfo
 		wantAvailable     uint64
@@ -1521,9 +1522,10 @@ func TestAvailableMemoryForLoadUsesWorstSharedMemoryMeasurement(t *testing.T) {
 			wantGPUFree:   12 * format.GigaByte,
 		},
 		{
-			name:        "integrated gpu with carve-out larger than system memory ignores system free",
-			systemTotal: 30 * format.GigaByte,
-			systemFree:  23 * format.GigaByte,
+			name:           "integrated gpu with carve-out larger than system memory ignores system free",
+			systemTotal:    30 * format.GigaByte,
+			systemPhysical: 30 * format.GigaByte,
+			systemFree:     23 * format.GigaByte,
 			gpus: []ml.DeviceInfo{{
 				DeviceID:    ml.DeviceID{Library: "ROCm"},
 				Integrated:  true,
@@ -1534,9 +1536,10 @@ func TestAvailableMemoryForLoadUsesWorstSharedMemoryMeasurement(t *testing.T) {
 			wantGPUFree:   95 * format.GigaByte,
 		},
 		{
-			name:        "integrated gpu smaller than system memory uses lower system free",
-			systemTotal: 128 * format.GigaByte,
-			systemFree:  6 * format.GigaByte,
+			name:           "integrated gpu smaller than system memory uses lower system free",
+			systemTotal:    128 * format.GigaByte,
+			systemPhysical: 128 * format.GigaByte,
+			systemFree:     6 * format.GigaByte,
 			gpus: []ml.DeviceInfo{{
 				DeviceID:    ml.DeviceID{Library: "ROCm"},
 				Integrated:  true,
@@ -1551,7 +1554,7 @@ func TestAvailableMemoryForLoadUsesWorstSharedMemoryMeasurement(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			available, gpuFree, systemLimited := availableMemoryForLoad(ml.SystemInfo{TotalMemory: tt.systemTotal, FreeMemory: tt.systemFree}, tt.gpus)
+			available, gpuFree, systemLimited := availableMemoryForLoad(ml.SystemInfo{TotalMemory: tt.systemTotal, PhysicalMemory: tt.systemPhysical, FreeMemory: tt.systemFree}, tt.gpus)
 			require.Equal(t, tt.wantAvailable, available)
 			require.Equal(t, tt.wantGPUFree, gpuFree)
 			require.Equal(t, tt.wantSystemLimited, systemLimited)
@@ -1568,13 +1571,25 @@ func TestAvailableMemoryForGPU(t *testing.T) {
 	}{
 		{
 			name:       "integrated gpu uses lower system free",
-			systemInfo: ml.SystemInfo{TotalMemory: 64 * format.GigaByte, FreeMemory: 6 * format.GigaByte},
+			systemInfo: ml.SystemInfo{TotalMemory: 64 * format.GigaByte, PhysicalMemory: 64 * format.GigaByte, FreeMemory: 6 * format.GigaByte},
 			gpu:        ml.DeviceInfo{Integrated: true, TotalMemory: 32 * format.GigaByte, FreeMemory: 12 * format.GigaByte},
 			want:       6 * format.GigaByte,
 		},
 		{
 			name:       "integrated gpu with carve-out larger than system memory ignores system free",
-			systemInfo: ml.SystemInfo{TotalMemory: 30 * format.GigaByte, FreeMemory: 23 * format.GigaByte},
+			systemInfo: ml.SystemInfo{TotalMemory: 30 * format.GigaByte, PhysicalMemory: 30 * format.GigaByte, FreeMemory: 23 * format.GigaByte},
+			gpu:        ml.DeviceInfo{Integrated: true, TotalMemory: 96 * format.GigaByte, FreeMemory: 95 * format.GigaByte},
+			want:       95 * format.GigaByte,
+		},
+		{
+			name:       "shared-memory integrated gpu in a memory-limited container uses lower system free",
+			systemInfo: ml.SystemInfo{TotalMemory: 16 * format.GigaByte, PhysicalMemory: 128 * format.GigaByte, FreeMemory: 15 * format.GigaByte},
+			gpu:        ml.DeviceInfo{Integrated: true, TotalMemory: 107 * format.GigaByte, FreeMemory: 100 * format.GigaByte},
+			want:       15 * format.GigaByte,
+		},
+		{
+			name:       "integrated gpu with carve-out in a memory-limited container ignores system free",
+			systemInfo: ml.SystemInfo{TotalMemory: 16 * format.GigaByte, PhysicalMemory: 30 * format.GigaByte, FreeMemory: 15 * format.GigaByte},
 			gpu:        ml.DeviceInfo{Integrated: true, TotalMemory: 96 * format.GigaByte, FreeMemory: 95 * format.GigaByte},
 			want:       95 * format.GigaByte,
 		},
@@ -1586,7 +1601,7 @@ func TestAvailableMemoryForGPU(t *testing.T) {
 		},
 		{
 			name:       "discrete gpu ignores lower system free",
-			systemInfo: ml.SystemInfo{TotalMemory: 30 * format.GigaByte, FreeMemory: 6 * format.GigaByte},
+			systemInfo: ml.SystemInfo{TotalMemory: 30 * format.GigaByte, PhysicalMemory: 30 * format.GigaByte, FreeMemory: 6 * format.GigaByte},
 			gpu:        ml.DeviceInfo{TotalMemory: 24 * format.GigaByte, FreeMemory: 12 * format.GigaByte},
 			want:       12 * format.GigaByte,
 		},
@@ -1595,6 +1610,10 @@ func TestAvailableMemoryForGPU(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, availableMemoryForGPU(tt.systemInfo, tt.gpu))
+
+			// Both clamp sites must agree for a single GPU.
+			available, _, _ := availableMemoryForLoad(tt.systemInfo, []ml.DeviceInfo{tt.gpu})
+			require.Equal(t, tt.want, available)
 		})
 	}
 }
