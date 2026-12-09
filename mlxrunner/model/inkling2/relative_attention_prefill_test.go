@@ -46,7 +46,7 @@ func TestRelativeAttentionPrefill(t *testing.T) {
 			})
 		}
 		for _, tc := range []struct{ queries, keys, window int }{
-			{9, 9, 0},
+			{17, 17, 0},
 			{63, 84, 1024},
 			{64, 1031, 1024},
 			{65, 68, 0},

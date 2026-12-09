@@ -182,6 +182,17 @@ func (k *gpuKernel) getMetal() (C.mlx_fast_metal_kernel, bool) {
 }
 
 func (k *gpuKernel) applyMetal(launch gpuLaunch) ([]*Array, bool) {
+	ktrace(k.name)
+	if opCounting && !k.strided { // PROBE
+		zzRecordInputs(k.name, k.inputs, launch.inputs)
+	}
+	kcapture(k, launch)
+	if kfakeNames[k.name] { // PROBE
+		kfakeKernel[k.name] = k
+	}
+	if outs, ok := kfake(k.name, launch); ok { // PROBE
+		return outs, true
+	}
 	if k.metalDisabled {
 		return nil, false
 	}

@@ -295,6 +295,7 @@ type KVHistory struct {
 	k, v    *mlx.Array
 	applier MaskApplier
 	rows    []*KVHistory
+	live    bool
 }
 
 // NewKVHistory constructs a KVHistory. Intended for
@@ -310,6 +311,17 @@ func NewKVHistory(k, v *mlx.Array, applier MaskApplier) *KVHistory {
 func NewRowKVHistory(rows []*KVHistory) *KVHistory {
 	return &KVHistory{rows: rows}
 }
+
+// NewLiveRowKVHistory is NewRowKVHistory for a forward whose padded rows
+// wrote only their live tokens: each row's history ends at its last live
+// token, so its padded queries must be dropped rather than masked.
+func NewLiveRowKVHistory(rows []*KVHistory) *KVHistory {
+	return &KVHistory{rows: rows, live: true}
+}
+
+// LiveRows reports whether padded rows' histories hold only their live
+// tokens (see NewLiveRowKVHistory).
+func (h *KVHistory) LiveRows() bool { return h.live }
 
 // AsType returns a single sequence's keys and values in dtype for an attention
 // operation. It preserves the cache mask and leaves its backing storage intact.

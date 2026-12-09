@@ -141,6 +141,19 @@ func extendMediaChunk(items []mediaItem, pos, n, limit int) int {
 // batchMedia returns the manifest for chunk [pos, pos+n), encoding and
 // holding each item's features on first overlap; nothing evaluates here —
 // the consuming forward pulls the encoder.
+// overlaps reports whether any media item touches tokens [pos, pos+n).
+func (m *requestMedia) overlaps(pos, n int) bool {
+	if m == nil {
+		return false
+	}
+	for _, item := range m.items {
+		if item.pos < pos+n && item.pos+item.length > pos {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *requestMedia) batchMedia(pos, n int) []batch.MediaItem {
 	if m == nil {
 		return nil

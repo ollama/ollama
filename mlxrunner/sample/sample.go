@@ -3,7 +3,9 @@ package sample
 import (
 	"fmt"
 	"math"
+	"os"
 	"slices"
+	"strconv"
 
 	"github.com/ollama/ollama/mlx"
 )
@@ -489,16 +491,28 @@ func (s *Sampler) Distribution(seqID int, logits *mlx.Array, draftTokens *mlx.Ar
 func (s *Sampler) SampleCandidates(seqID int, ids, scores *mlx.Array) (*mlx.Array, Distribution) {
 	slot := s.mustSlot("SampleCandidates", seqID)
 	key := slot.nextRandomKey()
-	if slot.opts.Temperature <= 0 {
+	temperature := slot.opts.Temperature
+	if probeDraftTemp >= 0 && temperature > 0 { // PROBE: draft at its own temperature; q stays the drawn distribution
+		temperature = probeDraftTemp
+	}
+	if temperature <= 0 {
 		choice := scores.Argmax(-1, true)
 		probs := mlx.Zeros(mlx.DTypeFloat32, scores.Dims()...).PutAlongAxis(choice, mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, scores.Dim(0), 1), 1), -1)
 		// The proposal is a point mass. Preserve the seeded stream's counter advance
 		// above, but avoid building a categorical draw to recover the same choice.
 		return ids.TakeAlongAxis(choice, -1).Squeeze(-1).AsType(mlx.DTypeInt32), Distribution{IDs: ids, Probs: probs}
 	}
-	dist := Distribution{IDs: ids, Probs: mlx.SoftmaxAxis(mlx.DivScalar(scores.AsType(mlx.DTypeFloat32), slot.opts.Temperature), -1, true)}
+	dist := Distribution{IDs: ids, Probs: mlx.SoftmaxAxis(mlx.DivScalar(scores.AsType(mlx.DTypeFloat32), temperature), -1, true)}
 	return dist.SampleWithKey(key), dist
 }
+
+// probeDraftTemp overrides the draft's sampling temperature (INK_DRAFT_TEMP). PROBE
+var probeDraftTemp = func() float32 {
+	if v, err := strconv.ParseFloat(os.Getenv("INK_DRAFT_TEMP"), 32); err == nil {
+		return float32(v)
+	}
+	return -1
+}()
 
 // SpeculativeScores applies this slot's sampling transforms to logits without
 // mutating sampler state and returns dense log-probability scores for sampled

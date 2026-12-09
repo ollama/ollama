@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 
 	"github.com/ollama/ollama/mlx"
@@ -166,18 +167,44 @@ func (m *targetModel) embedTokens(ids *mlx.Array) *mlx.Array {
 // submitsEarly reports whether a target or draft forward submits work before
 // it finishes building, so Metal executes it while the host builds the rest of
 // the round. It is limited to the decode, verification and proposal rounds it
-// was measured on: one or two requests, short blocks, each past its prompt. The
+// was measured on: up to four requests, short blocks, each past its prompt.
+// Four batched decode rows on M5 Max went from 115 to 153 tokens/s. The
 // load-time shape check runs at offset zero and evaluates nothing, so it must
 // not queue GPU work.
 func submitsEarly(b *batch.Batch) bool {
-	if b.InputIDs.Dim(0) > 2 || b.InputIDs.Dim(1) > shortTargetRows || !mlx.MetalIsAvailable() {
+	if b.InputIDs.Dim(0) > 4 || b.InputIDs.Dim(1) > shortTargetRows || !mlx.MetalIsAvailable() || probeNoEarly { // PROBE switch
 		return false
 	}
 	return len(b.SeqOffsets) > 0 && !slices.Contains(b.SeqOffsets, 0)
 }
 
+// JointPrefill reports whether a forward over several requests' prompt
+// chunks of these widths computes each row exactly as that request's own
+// chunk. The products whose MLX kernels depend on the row count (the router
+// and the BF16 projections) take each sequence's live rows alone, attention
+// and the convolutions run per sequence, and the 8-bit and expert products
+// give each row the same bits at any row count. Chunks of at most
+// shortTargetRows tokens take their own kernels, sized by the forward's
+// width, so they join only chunks of the same width.
+func (m *targetModel) JointPrefill(widths []int) bool {
+	for _, w := range widths {
+		if w != widths[0] && min(w, widths[0]) <= shortTargetRows {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
-	submitShort := submitsEarly(b)
+	forwardLive = nil
+	for _, n := range b.SeqQueryLens {
+		if int(n) != b.InputIDs.Dim(1) && b.InputIDs.Dim(0) > 1 {
+			forwardLive = b.SeqQueryLens
+			defer func() { forwardLive = nil }()
+			break
+		}
+	}
+	submitShort := submitsEarly(b) && !ZZNoSubmit // PROBE
 	embeddings := m.embedTokens(b.InputIDs)
 	state := residualStream{partial: m.imageEmbeddings(b, embeddings)}
 	var prelude residualStream
@@ -194,7 +221,7 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 			}
 		}
 		if len(features) < len(m.draftTaps) && i == m.draftTaps[len(features)] {
-			features = append(features, state.partial)
+			features = append(features, probeTapFeature(state, &m.Layers[visit.layer], m.config))
 		}
 		var layerCaches [numVisitCaches]cache.Layer
 		if caches != nil {
@@ -206,13 +233,23 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 			messages = mixResiduals(previous, layer.MessageQueries, true)
 		}
 		state = layer.forward(state, messages, b, layerCaches, visit.layer%m.config.ResidualBlockSize == 0, m.config)
+		if ZZVisitHook != nil { // PROBE
+			ZZVisitHook(i, state.partial)
+		}
 		if submitShort && i%2 == 1 && i+1 < len(m.plan) {
 			mlx.AsyncEval(state.partial)
 		}
 	}
 	hidden = modelRMS(state.mix(m.OutputQuery, m.config.NormalizeResidualValues), m.OutputNorm, m.config.NormEps)
 	if len(features) != 0 {
-		features = append(features, hidden)
+		switch os.Getenv("INK_FINALTAP") { // PROBE
+		case "partial":
+			features = append(features, state.partial.AsType(hidden.DType()))
+		case "mix":
+			features = append(features, state.mix(m.OutputQuery, m.config.NormalizeResidualValues).AsType(hidden.DType()))
+		default:
+			features = append(features, hidden)
+		}
 		return hidden, mlx.Concatenate(features, -1)
 	}
 	return hidden, hidden
@@ -238,10 +275,10 @@ func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 	total := rows * tokens
 	flat := hidden.Reshape(total, hidden.Dim(2))
 	var tiles []*mlx.Array
-	for begin := 0; begin < total; begin += shortTargetRows {
+	for begin := 0; begin < total; begin += shortTileRows {
 		tile := flat
-		if total > shortTargetRows {
-			tile = flat.Slice(mlx.Slice(begin, min(total, begin+shortTargetRows)), mlx.Slice())
+		if total > shortTileRows {
+			tile = flat.Slice(mlx.Slice(begin, min(total, begin+shortTileRows)), mlx.Slice())
 		}
 		logits := shortMatmulSoftcap(tile, m.ShortOutput.Weight, m.config.LogitCap)
 		if logits == nil {
@@ -291,6 +328,9 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 			subtotal = residualStream{blocks: state.blocks, partial: l.AttentionOutput.forwardAdd(attention, state.partial, mlx.DTypeFloat32, b, caches[3])}
 		}
 	}
+	if ZZStageHook != nil { // PROBE
+		ZZStageHook(fmt.Sprintf("attn w%d msg%v", l.Attention.window, messages != nil), subtotal.partial)
+	}
 	var ffnInput *mlx.Array
 	if messages != nil {
 		ffnInput = modelRMS(l.MessageProjections[3].apply(subtotal.mix(l.FeedForwardQuery, cfg.NormalizeResidualValues), messages, 3), l.FeedForwardNorm, cfg.NormEps)
@@ -301,7 +341,13 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 		subtotal.partial = out
 		return subtotal
 	}
+	if ZZStageHook != nil { // PROBE
+		ZZStageHook("ffnin", ffnInput)
+	}
 	ffn := l.FeedForward.forward(ffnInput)
+	if ZZStageHook != nil { // PROBE
+		ZZStageHook("ffn", ffn)
+	}
 	subtotal.partial = l.FeedForwardOutput.forwardAdd(ffn, subtotal.partial, state.partial.DType(), b, caches[4])
 	return subtotal
 }
@@ -351,7 +397,7 @@ func (l decoderLayer) attentionResidual(state residualStream, messages *mlx.Arra
 ) (subtotal residualStream, attention *mlx.Array, ok bool) {
 	rows, tokens := state.partial.Dim(0), state.partial.Dim(1)
 	recurrent, isRecurrent := caches[3].(cache.Recurrent)
-	if !isRecurrent || rows != 1 || tokens > 8 || l.Attention.Output.Bias != nil || !mlx.MetalIsAvailable() ||
+	if !isRecurrent || rows*tokens > shortMatmulRows || l.Attention.Output.Bias != nil || !mlx.MetalIsAvailable() ||
 		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
 		return residualStream{}, nil, false
 	}
@@ -370,9 +416,9 @@ func (l decoderLayer) attentionResidual(state residualStream, messages *mlx.Arra
 	}
 	var out, product, next *mlx.Array
 	if q8 := l.Attention.OutputQ8; q8 != nil {
-		out, product, next = projectConv(gated.Reshape(tokens, gated.Dim(2)), q8.Weight, q8.Scales, q8.Biases, history.ConvState(), conv.Weight, residual, scale, dtype)
+		out, product, next = projectConv(gated.Reshape(rows*tokens, gated.Dim(2)), q8.Weight, q8.Scales, q8.Biases, history.ConvState(), conv.Weight, residual, scale, dtype)
 	} else {
-		out, product, next = projectConv(gated.Reshape(tokens, gated.Dim(2)), weight, nil, nil, history.ConvState(), conv.Weight, residual, scale, dtype)
+		out, product, next = projectConv(gated.Reshape(rows*tokens, gated.Dim(2)), weight, nil, nil, history.ConvState(), conv.Weight, residual, scale, dtype)
 	}
 	if out == nil {
 		return residualStream{}, projectTargetQ8(l.Attention.Output, l.Attention.OutputQ8, gated), false
@@ -417,7 +463,7 @@ func (l decoderLayer) stackedProjection(state residualStream, messages *mlx.Arra
 		if normalized == nil {
 			return nil
 		}
-		all = a.groupedProjection(normalized, rows, 3*width, width, ends, nil, 0)
+		all = a.groupedProjection(normalized, batch, rows, 3*width, width, ends, nil, 0)
 	} else {
 		inputs := 1
 		if query.NumDims() == 2 {
@@ -432,7 +478,7 @@ func (l decoderLayer) stackedProjection(state residualStream, messages *mlx.Arra
 		if scaled == nil {
 			return nil
 		}
-		all = a.groupedProjection(scaled, rows, width, rows*width, ends, squares, cfg.NormEps)
+		all = a.groupedProjection(scaled, batch, rows, width, rows*width, ends, squares, cfg.NormEps)
 	}
 	if all == nil {
 		return nil

@@ -3,7 +3,9 @@ package inkling2
 import (
 	"fmt"
 	"math"
+	"os"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/ollama/ollama/mlx"
@@ -27,7 +29,12 @@ const draftBits, draftVocabularyBits = 8, 4
 // the draft's most likely token. A top-k/top-p target rarely keeps the rest, and
 // verification corrects with the restricted distribution, so outputs are
 // unchanged while more proposals survive.
-const draftProposalMinP = 0.1
+var draftProposalMinP = func() float32 { // PROBE: INK_DRAFT_MINP override
+	if v, err := strconv.ParseFloat(os.Getenv("INK_DRAFT_MINP"), 32); err == nil {
+		return float32(v)
+	}
+	return 0.1
+}()
 
 // draftGroupSize is MLX's default affine quantization group.
 const draftGroupSize = 64
@@ -369,7 +376,13 @@ func (d *draft) forward(b *batch.Batch, states []cache.Layer, contextLengths []i
 		}
 		x = layer.forward(x, k, v, block, store, c)
 		if submit && i+1 < len(d.Layers) {
+			if i == 0 && ZZMark2 != nil { // PROBE
+				ZZMark2("p_layer0") // PROBE
+			} // PROBE
 			mlx.AsyncEval(x)
+			if i == 0 && ZZMark2 != nil { // PROBE
+				ZZMark2("p_submit0") // PROBE
+			} // PROBE
 		}
 	}
 	if x == nil {

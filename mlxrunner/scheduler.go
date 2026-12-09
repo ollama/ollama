@@ -79,6 +79,34 @@ type batchScheduler struct {
 
 	// Half of MLX's resource limit, or -1 if there is none. Zero until read.
 	arrayLimit int
+
+	// prefetched holds proposals started while the previous round settled.
+	prefetched *draftPrefetch
+}
+
+// draftPrefetch is a batch of proposals started before its round. A round
+// uses it only for the same requests, depth and selection.
+type draftPrefetch struct {
+	requests        []*batchRequest
+	depth, selected int
+	candidates      []*draftCandidates
+	// scope holds the proposals across scheduler steps until taken.
+	scope *mlx.Scope
+}
+
+func (p *draftPrefetch) arrays() []*mlx.Array {
+	var arrays []*mlx.Array
+	for _, c := range p.candidates {
+		arrays = append(arrays, c.Arrays()...)
+	}
+	return arrays
+}
+
+// discard frees proposals no round took.
+func (p *draftPrefetch) discard() {
+	if p != nil {
+		p.scope.Close()
+	}
 }
 
 // memoryObserver samples host memory for history retention. Tests substitute
@@ -440,6 +468,7 @@ func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 }
 
 func (s *batchScheduler) admitGeneration(request request, best int) {
+	timeline("admitgen", best, len(request.Tokens), 0, time.Now()) // PROBE
 	s.keepScratch = false
 	if err := request.Ctx.Err(); err != nil {
 		request.reject(err)
@@ -572,6 +601,10 @@ func (s *batchScheduler) startRestore(event checkpointRestoreStart) error {
 	return nil
 }
 
+// restoreStepBudget bounds the time one scheduler step spends restoring a
+// checkpoint before other slots decode again.
+var restoreStepBudget = 20 * time.Millisecond
+
 // restoreProgress reports only local readiness. A split must combine all ranks'
 // reports before applying one shared completion; a local miss cannot authorize
 // one rank to prefill while another rank resumes decoding.
@@ -590,7 +623,17 @@ func (s *batchScheduler) restoreProgress(slot *batchSlot) (checkpointRestoreFini
 	if s.r.restoreAllLayers {
 		done, err = p.stepAll(ctx)
 	} else {
-		done, err = p.step(ctx)
+		// Yield to decoding slots between layers, but restore as many layers
+		// as fit in about a decode round. One layer a round would stretch a
+		// short restore over as many rounds as the model has layers, many
+		// times what recomputing the prefix costs.
+		start := time.Now()
+		for {
+			done, err = p.step(ctx)
+			if done || time.Since(start) >= restoreStepBudget {
+				break
+			}
+		}
 	}
 	if done && err != nil {
 		slog.Debug("KV disk restore missed; recomputing", "error", err)
@@ -638,6 +681,7 @@ func (s *batchScheduler) startPrefill(slot *batchSlot) {
 	req.media = s.r.openMedia(req.request)
 	req.spec = slot.speculation.open(req.request, req.media.rowLayout())
 	req.prefill = s.r.newPrefill(req.session, req.spec, req.media)
+	timeline("admit", slot.id, len(req.request.Tokens), 0, time.Now()) // PROBE
 	if req.grounding != nil && len(req.request.MediaItems) > 0 {
 		req.media.grounding = req.grounding
 		req.prefill.grounding = req.grounding
@@ -783,49 +827,37 @@ func (s *batchScheduler) step() bool {
 		req := slot.request
 		s.drafting.interrupt()
 		before := req.prefill.processed
-		ready, err := req.prefill.step(req.request.Ctx)
+		tlStart := time.Now()                 // PROBE
+		kpp := probeKProfPrefillStart(before) // PROBE
+		var ready bool
+		var err error
+		group := s.prefillGroup(i)
+		if len(group) > 1 && s.runJointPrefill(group) {
+			ready = req.prefill.nextChunk() == 0
+			for _, other := range group[1:] {
+				if other.request.prefill.nextChunk() == 0 {
+					progressed = s.beginDecode(other) || progressed
+				}
+			}
+		} else {
+			ready, err = req.prefill.step(req.request.Ctx)
+		}
+		timeline("prefill", i, before, req.prefill.processed, tlStart) // PROBE
+		kpp.donePrefill()                                              // PROBE
 		progressed = progressed || req.prefill.processed != before
-		s.nextPrefill = (i + 1) % len(s.slots)
+		// Finish one prompt before starting the next, so each request starts
+		// decoding as soon as its own prompt is done rather than after every
+		// waiting prompt's first chunk.
+		s.nextPrefill = i
+		if ready || err != nil || probeRotatePrefill { // PROBE switch
+			s.nextPrefill = (i + 1) % len(s.slots)
+		}
 		if err != nil {
 			s.finish(slot, err)
 			break
 		}
 		if ready {
-			if req.promptEval == 0 {
-				req.promptEval = time.Since(req.prefill.started)
-			}
-			// Compilation runs concurrently; do not block the MLX worker waiting on it.
-			compiled := true
-			if c := req.request.Grammar; c != nil {
-				select {
-				case <-c.done:
-				default:
-					compiled = false
-				}
-			}
-			if !compiled {
-				break
-			}
-			progressed = true
-			req.grammar, err = req.request.Grammar.resolve(req.request.Ctx)
-			if err != nil {
-				s.finish(slot, err)
-				break
-			}
-			// Include final cache settlement, but exclude the grammar wait.
-			started := time.Now()
-			seed := req.prefill.seed()
-			req.promptEval += time.Since(started)
-			s.r.Sampler.Add(slot.id, req.request.SamplerOpts, req.request.Tokens)
-			if req.grounding != nil && len(req.request.MediaItems) > 0 {
-				req.decoder = newGroundingDecoder(s.r, slot.id, req.spec, slot.targets, seed, req.prefill.position, req.media.rowLayout(), req.grounding)
-			} else if req.spec != nil {
-				req.decoder = req.spec.decoder(seed, req.prefill.position, req.grammar)
-			} else {
-				req.decoder = s.r.pipelinedDecoder(slot.id, nil, slot.targets, seed.ExpandDims(-1), req.prefill.position, req.media.rowLayout(), req.grammar)
-			}
-			req.output = newGenerationOutput(s.r, req.request, req.session, req.promptEval)
-			req.prefill = nil
+			progressed = s.beginDecode(slot) || progressed
 		}
 		break
 	}
@@ -853,11 +885,18 @@ func (s *batchScheduler) step() bool {
 		return progressed
 	}
 	var err error
+	tlStart := time.Now()             // PROBE
+	kp := probeKProfRound(len(ready)) // PROBE
 	if hasGrounding {
+		s.prefetched.discard()
+		s.prefetched = nil
 		err = s.decodeWithGrounding(ready, active)
 	} else {
 		err = s.decode(ready, active)
 	}
+	timeline("decode", len(ready), active, timelineTokens, tlStart) // PROBE
+	timelineTokens = 0                                              // PROBE
+	kp.done()                                                       // PROBE
 	if err != nil {
 		// Cache compatibility is checked before a shared forward writes state.
 		// Fail this cohort without leaving an idle HTTP server waiting forever.
@@ -868,7 +907,122 @@ func (s *batchScheduler) step() bool {
 	return true
 }
 
+// beginDecode moves a request whose prompt is processed to decoding. It
+// returns whether the scheduler made progress; a request whose grammar is
+// still compiling waits for a later step.
+func (s *batchScheduler) beginDecode(slot *batchSlot) bool {
+	req := slot.request
+	var err error
+	if req.promptEval == 0 {
+		req.promptEval = time.Since(req.prefill.started)
+	}
+	// Compilation runs concurrently; do not block the MLX worker waiting on it.
+	compiled := true
+	if c := req.request.Grammar; c != nil {
+		select {
+		case <-c.done:
+		default:
+			compiled = false
+		}
+	}
+	if !compiled {
+		return false
+	}
+	req.grammar, err = req.request.Grammar.resolve(req.request.Ctx)
+	if err != nil {
+		s.finish(slot, err)
+		return true
+	}
+	// Include final cache settlement, but exclude the grammar wait.
+	started := time.Now()
+	seed := req.prefill.seed()
+	req.promptEval += time.Since(started)
+	s.r.Sampler.Add(slot.id, req.request.SamplerOpts, req.request.Tokens)
+	if req.grounding != nil && len(req.request.MediaItems) > 0 {
+		req.decoder = newGroundingDecoder(s.r, slot.id, req.spec, slot.targets, seed, req.prefill.position, req.media.rowLayout(), req.grounding)
+	} else if req.spec != nil {
+		req.decoder = req.spec.decoder(seed, req.prefill.position, req.grammar)
+	} else {
+		req.decoder = s.r.pipelinedDecoder(slot.id, nil, slot.targets, seed.ExpandDims(-1), req.prefill.position, req.media.rowLayout(), req.grammar)
+	}
+	req.output = newGenerationOutput(s.r, req.request, req.session, req.promptEval)
+	req.prefill = nil
+	return true
+}
+
+// jointPrefiller is a model whose forwards compute each row of a batched
+// prompt chunk exactly as that sequence's own chunk, so requests' chunks can
+// share one forward. JointPrefill reports whether chunks of these widths can,
+// the shorter ones padded to the longest.
+type jointPrefiller interface {
+	JointPrefill(widths []int) bool
+}
+
+// jointPrefillTokens bounds the tokens of one joint prefill forward.
+const jointPrefillTokens = 4 << 10
+
+// jointPrefillPad bounds the padding of a joint chunk shorter than the
+// forward, as a fraction of the forward's width: padding is computed and
+// discarded.
+const jointPrefillPad = 16
+
+// prefillGroup returns slot i followed by the other prompts whose next chunk
+// is close enough to its width to share its forward, or nil when slot i
+// prefills alone.
+func (s *batchScheduler) prefillGroup(i int) []*batchSlot {
+	model, ok := s.r.Model.(jointPrefiller)
+	if !ok || probeNoJoint { // PROBE switch
+		return nil
+	}
+	eligible := func(slot *batchSlot) int {
+		if slot == nil || slot.request == nil || slot.request.finished || slot.request.prefill == nil ||
+			slot.request.restore != nil || slot.evaluation != nil || slot.request.request.Ctx.Err() != nil {
+			return 0
+		}
+		p := slot.request.prefill
+		if n := p.nextChunk(); p.joinable(n) {
+			return n
+		}
+		return 0
+	}
+	n := eligible(s.slots[i])
+	if n == 0 {
+		return nil
+	}
+	group, widths := []*batchSlot{s.slots[i]}, []int{n}
+	for k := 1; k < len(s.slots); k++ {
+		other := s.slots[(i+k)%len(s.slots)]
+		m := eligible(other)
+		if m == 0 {
+			continue
+		}
+		joined := append(slices.Clone(widths), m)
+		lo, hi := slices.Min(joined), slices.Max(joined)
+		if jointPrefillPad*(hi-lo) > hi || len(joined)*hi > jointPrefillTokens || !model.JointPrefill(joined) {
+			continue
+		}
+		group, widths = append(group, other), joined
+	}
+	if len(group) == 1 {
+		return nil
+	}
+	return group
+}
+
+// runJointPrefill runs the group's next chunks in one forward.
+func (s *batchScheduler) runJointPrefill(group []*batchSlot) bool {
+	cursors := make([]*prefillCursor, len(group))
+	targets := make([][]cache.Cache, len(group))
+	widths := make([]int, len(group))
+	for i, slot := range group {
+		cursors[i], targets[i] = slot.request.prefill, slot.targets
+		widths[i] = cursors[i].nextChunk()
+	}
+	return jointPrefill(s.r, cursors, targets, widths)
+}
+
 func (s *batchScheduler) emit(slot *batchSlot, results []sample.Result, err error) {
+	timelineTokens += len(results) // PROBE
 	req := slot.request
 	if err != nil {
 		s.finish(slot, err)
@@ -879,7 +1033,8 @@ func (s *batchScheduler) emit(slot *batchSlot, results []sample.Result, err erro
 	req.responses = append(req.responses, responses...)
 	if done {
 		s.finish(slot, nil)
-	} else if req.output.generated/256 != before/256 {
+	} else if req.output.generated/256 != before/256 && !probeNoDecodeClear { // PROBE switch
+		slog.Info("zz decode clear", "cache", mlx.CacheMemory(), "active", mlx.ActiveMemory()) // PROBE
 		mlx.ClearCache()
 	}
 }
@@ -911,6 +1066,10 @@ func (s *batchScheduler) decodeWithGrounding(ready []*batchSlot, active int) err
 func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 	// A prefilling or backpressured peer still affects decode costs. Only a
 	// request running alone may use and train its isolated depth controller.
+	if active == 1 || s.r.spec == nil {
+		s.prefetched.discard()
+		s.prefetched = nil
+	}
 	if active == 1 {
 		s.drafting.reset()
 		slot := ready[0]
@@ -926,11 +1085,17 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 		slots  []*batchSlot
 		rounds []draftRound
 	}
+	bprof.start()                 // PROBE
+	probeCPUProfRound(len(ready)) // PROBE
 	controller := s.drafting.begin(ready)
-	batchedProposals := s.proposeDFlash(ready, controller)
+	// A prefetch serves only the round right after it.
+	prefetched := s.prefetched
+	s.prefetched = nil
+	batchedProposals := s.proposeDFlash(ready, controller, prefetched)
 	if batchedProposals == nil {
 		batchedProposals = s.proposeMTP(ready, controller)
 	}
+	bprof.mark("draft_build") // PROBE
 	var groups []group
 	var plain []*batchSlot
 	for _, slot := range ready {
@@ -985,9 +1150,37 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 		groups[i].slots = append(groups[i].slots, slot)
 		groups[i].rounds = append(groups[i].rounds, draftRound{d.s, &d.position, d.current, candidates, d.grammar})
 	}
+	bprof.mark("propose_rest")         // PROBE
+	bprof.count("groups", len(groups)) // PROBE
+	bprof.count("ready", len(ready))   // PROBE
+	bprof.count("plain", len(plain))   // PROBE
 	for _, g := range groups {
 		cutRounds(g.rounds)
-		outcomes := s.r.acceptDrafts(g.rounds)
+		bprof.mark("cut_sync")                                                      // PROBE
+		bprof.count("lanes", len(g.rounds))                                         // PROBE
+		bprof.count("rows", len(g.rounds)*(1+g.rounds[0].candidates.tokens.Dim(1))) // PROBE
+		var accepted func([]draftOutcome, []bool)
+		if batchedProposals != nil && len(groups) == 1 && len(plain) == 0 && !probeNoPrefetch { // PROBE switch
+			// Start the next proposals before this round's target caches
+			// commit and its tokens reach the requests.
+			accepted = func(outcomes []draftOutcome, live []bool) {
+				var next []*batchSlot
+				for i, slot := range g.slots {
+					if live[i] {
+						next = append(next, slot)
+					}
+				}
+				if len(next) != len(ready) {
+					return
+				}
+				s.prefetchDFlash(next, controller, func(slot *batchSlot) (*mlx.Array, int) {
+					results := outcomes[slices.Index(g.slots, slot)].results
+					return results[len(results)-1].Token, len(results)
+				})
+			}
+		}
+		outcomes := s.r.acceptDraftsThen(g.rounds, accepted)
+		bprof.mark("verify") // PROBE
 		for i, out := range outcomes {
 			d := g.slots[i].request.decoder.(*speculativeDecoder)
 			if out.err == nil {
@@ -1004,7 +1197,10 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 			s.emit(g.slots[i], out.results, out.err)
 		}
 	}
+	bprof.mark("emit") // PROBE
 	err := s.decodePlain(plain)
+	bprof.mark("plain") // PROBE
+	bprof.end()         // PROBE
 	if err != nil {
 		s.drafting.reset()
 	}
@@ -1020,26 +1216,89 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 // width or the shared verification depth. Pipeline handoffs, short remaining
 // budgets and singletons continue through the ordinary proposal path. Large
 // prefill tails also run alone rather than padding every peer's feature input.
-func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthController) map[*batchSlot]*draftCandidates {
-	if _, ok := s.r.spec.draft.(dflashBatchModel); !ok {
+func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthController, prefetched *draftPrefetch) map[*batchSlot]*draftCandidates {
+	slots, sessions, current, depth, selected := s.dflashLanes(ready, controller, nil)
+	if len(slots) < 2 {
 		return nil
 	}
-	depth := dflash2Depth
+	candidates := prefetched.take(slots, depth, selected)
+	if candidates == nil {
+		candidates = proposeDFlashBatch(sessions, current, depth, selected)
+	}
+	logutil.Trace("mlx batch draft", "rows", len(slots), "depth", depth)
+	bySlot := make(map[*batchSlot]*draftCandidates, len(slots))
+	for i, slot := range slots {
+		bySlot[slot] = candidates[i]
+	}
+	return bySlot
+}
+
+// take returns the prefetched proposals if they were made for these slots'
+// requests, in order, at this depth and selection.
+// Proposals it does not return are freed.
+func (p *draftPrefetch) take(slots []*batchSlot, depth, selected int) []*draftCandidates {
+	if p == nil {
+		return nil
+	}
+	ok := p.depth == depth && p.selected == selected && len(p.requests) == len(slots)
+	for i := 0; ok && i < len(slots); i++ {
+		ok = slots[i].request == p.requests[i]
+	}
+	if !ok {
+		p.discard()
+		return nil
+	}
+	p.scope.Detach(p.arrays()...)
+	p.scope.Close()
+	return p.candidates
+}
+
+// prefetchDFlash starts the next round's batched proposals for slots whose
+// drafters already hold this round's accepted context. next gives each slot's
+// next token and the tokens this round adds to its output.
+func (s *batchScheduler) prefetchDFlash(slots []*batchSlot, controller *depthController, next func(*batchSlot) (*mlx.Array, int)) {
+	lanes, sessions, current, depth, selected := s.dflashLanes(slots, controller, next)
+	if len(lanes) < 2 || len(lanes) != len(slots) {
+		return
+	}
+	requests := make([]*batchRequest, len(lanes))
+	for i, slot := range lanes {
+		requests[i] = slot.request
+	}
+	p := &draftPrefetch{requests: requests, depth: depth, selected: selected,
+		candidates: proposeDFlashBatch(sessions, current, depth, selected), scope: mlx.NewScope()}
+	p.scope.Attach(p.arrays()...)
+	s.prefetched = p
+}
+
+// dflashLanes picks the ready slots whose proposals can share a batched
+// DFlash forward, with their sessions, current tokens, depth and selection.
+// next, when set, overrides a slot's current token and adds tokens not yet
+// counted in its output.
+func (s *batchScheduler) dflashLanes(ready []*batchSlot, controller *depthController, next func(*batchSlot) (*mlx.Array, int)) (slots []*batchSlot, sessions []*dflashDraftSession, current []*mlx.Array, depth, selected int) {
+	if _, ok := s.r.spec.draft.(dflashBatchModel); !ok {
+		return nil, nil, nil, 0, 0
+	}
+	depth = dflash2Depth
 	if controller != nil {
 		if !controller.block || controller.scheduled == 0 {
-			return nil
+			return nil, nil, nil, 0, 0
 		}
 		depth = controller.scheduled
 	}
-	var slots []*batchSlot
-	var sessions []*dflashDraftSession
-	var current []*mlx.Array
 	for _, slot := range ready {
 		d, ok := slot.request.decoder.(*speculativeDecoder)
-		if !ok || d.inner != nil || !d.s.enabled ||
+		if !ok {
+			continue
+		}
+		token, ahead := d.current.Token, 0
+		if next != nil {
+			token, ahead = next(slot)
+		}
+		if d.inner != nil || !d.s.enabled ||
 			(!d.s.fixedDepth && (controller == nil || !d.s.depth.block)) ||
 			(d.s.fixedDepth && d.s.limit != dflash2Depth) ||
-			slot.request.output.limit-slot.request.output.generated <= depth {
+			slot.request.output.limit-slot.request.output.generated-ahead <= depth {
 			continue
 		}
 		session, ok := d.s.drafter.(*dflashDraftSession)
@@ -1048,18 +1307,23 @@ func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthCont
 		}
 		slots = append(slots, slot)
 		sessions = append(sessions, session)
-		current = append(current, d.current.Token)
+		current = append(current, token)
 	}
-	if len(slots) < 2 {
-		return nil
+	// cutRounds keeps at most batchDraftCap drafts of a shared verification
+	// when every lane takes the confidence cut. The selector walks its block
+	// in order and the cut reads a prefix, so projecting and selecting only
+	// those leading positions proposes the same drafts for less. The forward
+	// keeps every mask: their count changes a bidirectional draft.
+	selected = depth
+	capped := true
+	for _, slot := range slots {
+		d := slot.request.decoder.(*speculativeDecoder)
+		capped = capped && d.s.fixedDepth && d.s.spec.confidenceCut
 	}
-	candidates := proposeDFlashBatch(sessions, current, depth)
-	logutil.Trace("mlx batch draft", "rows", len(slots), "depth", depth)
-	bySlot := make(map[*batchSlot]*draftCandidates, len(slots))
-	for i, slot := range slots {
-		bySlot[slot] = candidates[i]
+	if capped {
+		selected = min(depth, batchDraftCap)
 	}
-	return bySlot
+	return slots, sessions, current, depth, selected
 }
 
 // proposeMTP shares autoregressive draft steps using the existing row caches.

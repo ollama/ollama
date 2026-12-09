@@ -76,7 +76,7 @@ if (col < columns) {
 // GPU: "scalar" (columns per SIMD group), "lane" (column per lane), "gemm"
 // (MLX tiled GEMM over rows padded to 16), or "" for the BF16 head.
 func headPlan(rows int, architecture string) string {
-	if rows < 1 || rows > 8 {
+	if rows < 1 || rows > 16 {
 		return ""
 	}
 	// Older GPUs take the M2 plan.
@@ -86,6 +86,9 @@ func headPlan(rows int, architecture string) string {
 			return "scalar"
 		}
 		return "gemm"
+	case rows > 8:
+		// Unmeasured past eight rows elsewhere.
+		return ""
 	case generation == 16:
 		return "lane"
 	}

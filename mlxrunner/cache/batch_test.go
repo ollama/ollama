@@ -514,6 +514,81 @@ func TestBatchRecurrentIndependentSplits(t *testing.T) {
 	})
 }
 
+// A padded row writes only its live tokens: its owner advances by its live
+// length, attends as its own forward would, and ends its recurrent state at
+// its last live token.
+func TestBatchPaddedRows(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		owners := [2]Cache{NewKVCache(), NewKVCache()}
+		refs := [2]Cache{NewKVCache(), NewKVCache()}
+		for i := range owners {
+			defer owners[i].Free()
+			defer refs[i].Free()
+		}
+		const width = 5
+		lens := []int32{width, 3}
+		b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 2, width), SeqOffsets: []int32{0, 0}, SeqQueryLens: lens}
+		k := mlx.Arange(0, 2*width*2, 1, mlx.DTypeFloat32).Reshape(2, 1, width, 2)
+		layers, err := Batch([][]Cache{{owners[0]}, {owners[1]}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := layers[0].(Attention).Update(b, k, k)
+		if !h.LiveRows() {
+			t.Fatal("padded rows should report live-only histories")
+		}
+		for i, row := range h.Rows() {
+			n := int(lens[i])
+			rk := k.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+			want := refs[i].(Attention).Update(newKVBatch(0, n), rk, rk)
+			if owners[i].Offset() != n {
+				t.Fatalf("row %d offset %d, want %d", i, owners[i].Offset(), n)
+			}
+			if err := compareRowArrays(row.K(), want.K()); err != nil {
+				t.Fatalf("row %d keys: %v", i, err)
+			}
+		}
+
+		a, c := NewRecurrentCache(1, 1, 1, 1, 1), NewRecurrentCache(1, 1, 1, 1, 1)
+		defer a.Free()
+		defer c.Free()
+		a.Get(newKVBatch(0, 1), mlx.DTypeFloat32)
+		c.Get(newKVBatch(0, 1), mlx.DTypeFloat32)
+		c.PrepareSnapshots([]int{2})
+		rl, err := Batch([][]Cache{{a}, {c}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := rl[0].(Recurrent)
+		r.Get(b, mlx.DTypeFloat32)
+		splits := r.SnapshotSplits(width)
+		if !slices.Equal(splits, []int{2, 3}) {
+			t.Fatalf("splits %v, want [2 3]", splits)
+		}
+		var conv, delta []*mlx.Array
+		for _, boundary := range append(splits, width) {
+			conv = append(conv, mlx.FromValues([]float32{float32(boundary), 10 + float32(boundary)}, 2, 1, 1))
+			delta = append(delta, mlx.FromValues([]float32{100 + float32(boundary), 200 + float32(boundary)}, 2, 1, 1, 1))
+		}
+		r.Put(b, conv, delta)
+		mlx.Eval(r.State()...)
+		if a.Offset() != width || c.Offset() != 3 {
+			t.Fatalf("offsets %d and %d, want %d and 3", a.Offset(), c.Offset(), width)
+		}
+		if got := a.State()[1].Floats()[0]; got != 100+width {
+			t.Fatalf("full row state %g", got)
+		}
+		if got := c.State()[1].Floats()[0]; got != 203 {
+			t.Fatalf("padded row state %g, want its state after 3 tokens", got)
+		}
+		snaps := c.TakeSnapshots()
+		if len(snaps) != 1 || !c.Restore(snaps[0], 2) || c.State()[1].Floats()[0] != 202 {
+			t.Fatal("padded row lost its snapshot inside the live tokens")
+		}
+		snaps[0].Close()
+	})
+}
+
 // A snapshot of one request must not retain the allocations for its batch peers.
 func TestBatchAttentionSnapshotOwnsRow(t *testing.T) {
 	for _, kind := range []string{"full", "rotating", "proposal", "proposal-padded"} {
@@ -617,4 +692,106 @@ func TestBatchAttentionSnapshotOwnsRow(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestBatchRecurrentReusesBatchedStates covers the batched Get after a
+// batched Put of small states: it returns the states that Put stored, in
+// row order, and falls back to joining the owners' states when the order
+// changes or a row's state moved on alone.
+func TestBatchRecurrentReusesBatchedStates(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		a, b := NewRecurrentCache(2, 3, 1, 2, 2), NewRecurrentCache(2, 3, 1, 2, 2)
+		defer a.Free()
+		defer b.Free()
+		for _, c := range []*RecurrentCache{a, b} {
+			rb := newKVBatch(0, 1)
+			h := c.Get(rb, mlx.DTypeFloat32)
+			c.Put(rb, []*mlx.Array{h.ConvState()}, []*mlx.Array{h.DeltaState()})
+		}
+		step := func(rows []*RecurrentCache, add float32) *nn.RecurrentHistory {
+			owners := make([][]Cache, len(rows))
+			offsets, lengths := make([]int32, len(rows)), make([]int32, len(rows))
+			for i, c := range rows {
+				owners[i], offsets[i], lengths[i] = []Cache{c}, int32(c.Offset()), 1
+			}
+			layers, err := Batch(owners)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rb := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, len(rows), 1), SeqOffsets: offsets, SeqQueryLens: lengths}
+			c := layers[0].(Recurrent)
+			h := c.Get(rb, mlx.DTypeFloat32)
+			c.Put(rb, []*mlx.Array{mlx.AddScalar(h.ConvState(), add)}, []*mlx.Array{mlx.AddScalar(h.DeltaState(), add)})
+			mlx.Eval(c.State()...)
+			return h
+		}
+		joined := func(rows ...*RecurrentCache) *mlx.Array {
+			states := make([]*mlx.Array, len(rows))
+			for i, c := range rows {
+				states[i] = c.State()[0]
+			}
+			return mlx.Concatenate(states, 0)
+		}
+		step([]*RecurrentCache{a, b}, 1)
+		if a.current() == nil || b.current() == nil {
+			t.Fatal("a batched Put of small states did not record them")
+		}
+		want := joined(a, b)
+		owners := [][]Cache{{a}, {b}}
+		layers, err := Batch(owners)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conv, _ := layers[0].(*recurrentBatch).previous(mlx.DTypeFloat32); conv == nil {
+			t.Fatal("the batched Get would not reuse the batched states")
+		}
+		h := step([]*RecurrentCache{a, b}, 2)
+		if err := compareRowArrays(h.ConvState(), want); err != nil {
+			t.Fatal(err)
+		}
+		// A swapped order must join the owners' states afresh.
+		want = joined(b, a)
+		if err := compareRowArrays(step([]*RecurrentCache{b, a}, 3).ConvState(), want); err != nil {
+			t.Fatal(err)
+		}
+		// A row that advanced alone invalidates the record.
+		ah := a.Get(newKVBatch(a.Offset(), 1), mlx.DTypeFloat32)
+		a.Put(newKVBatch(a.Offset(), 1), []*mlx.Array{mlx.AddScalar(ah.ConvState(), 100)}, []*mlx.Array{ah.DeltaState()})
+		if a.current() != nil {
+			t.Fatal("a lone Put kept the batched record")
+		}
+		want = joined(b, a)
+		if err := compareRowArrays(step([]*RecurrentCache{b, a}, 4).ConvState(), want); err != nil {
+			t.Fatal(err)
+		}
+		// A page-out snapshot of a batched row holds that row alone.
+		snap := a.Snapshot(0).(*recurrentSnapshot)
+		defer snap.Close()
+		if snap.convState.Dim(0) != 1 {
+			t.Fatalf("snapshot rows = %d, want 1", snap.convState.Dim(0))
+		}
+		if err := compareRowArrays(snap.convState, a.State()[0]); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestStackRowsMatchesConcatenate covers the one-launch row join.
+func TestStackRowsMatchesConcatenate(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		for _, n := range []int{2, 3, 4, 8} {
+			for _, dtype := range []mlx.DType{mlx.DTypeBFloat16, mlx.DTypeFloat32} {
+				rows := make([]*mlx.Array, n)
+				for i := range rows {
+					rows[i] = mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 1, 3, 1000), float32(i)+0.25).AsType(dtype)
+				}
+				// A row view of a wider state, as a restored snapshot holds.
+				wide := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 2, 3, 1000), 9).AsType(dtype)
+				rows[n-1] = wide.Slice(mlx.Slice(1, 2), mlx.Slice(), mlx.Slice())
+				if err := compareRowArrays(stackRows(rows), mlx.Concatenate(rows, 0)); err != nil {
+					t.Fatalf("%d rows %v: %v", n, dtype, err)
+				}
+			}
+		}
+	})
 }

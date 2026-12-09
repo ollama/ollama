@@ -30,18 +30,18 @@ func TestTargetProjectionUsesConsistentRows(t *testing.T) {
 
 			var want []float32
 			for i := range 2 {
-				row := input.Slice(mlx.Slice(i*shortTargetRows, (i+1)*shortTargetRows), mlx.Slice())
+				row := input.Slice(mlx.Slice(i*shortTileRows, (i+1)*shortTileRows), mlx.Slice())
 				want = append(want, linear.Forward(row).AsType(mlx.DTypeFloat32).Flatten(0, -1).Floats()...)
 			}
-			batched := projectTarget(linear, input.Reshape(2, shortTargetRows, hidden))
+			batched := projectTarget(linear, input.Slice(mlx.Slice(0, 2*shortTileRows), mlx.Slice()).Reshape(2, shortTileRows, hidden))
 			if got := batched.AsType(mlx.DTypeFloat32).Flatten(0, -1).Floats(); !slices.Equal(got, want) {
 				t.Fatal("joining two verification blocks changed their projection")
 			}
-			for tokens := 1; tokens <= shortTargetRows; tokens++ {
+			for tokens := 1; tokens <= shortTileRows; tokens++ {
 				ids := input.Slice(mlx.Slice(0, tokens), mlx.Slice()).Reshape(1, tokens, hidden)
 				got := projectTarget(linear, ids).AsType(mlx.DTypeFloat32).Flatten(0, -1).Floats()
 				if !slices.Equal(got, want[:tokens*output]) {
-					t.Errorf("projection at width %d differs from width %d", tokens, shortTargetRows)
+					t.Errorf("projection at width %d differs from width %d", tokens, shortTileRows)
 				}
 			}
 

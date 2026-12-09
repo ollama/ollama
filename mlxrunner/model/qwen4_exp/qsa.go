@@ -18,6 +18,8 @@ type fullAttention struct {
 	OProj nn.LinearLayer
 	QNorm *nn.RMSNorm
 	KNorm *nn.RMSNorm
+	// AttnEps is the norm epsilon as the [1] array the fused kernel takes.
+	AttnEps *mlx.Array
 
 	Indexer *attentionIndexer
 }
@@ -61,23 +63,31 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 }
 
 func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) *mlx.Array {
+	return a.OProj.Forward(a.forwardGated(x, b, c, side, rope, cfg))
+}
+
+// forwardGated is Forward before the output projection.
+func (a *fullAttention) forwardGated(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
-	qg := mlx.Reshape(a.QProj.Forward(x), B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
-	q := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(cfg.HeadDim)))
-	gate := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(int(cfg.HeadDim), mlx.End))
-	gate = mlx.Reshape(gate, B, L, cfg.NumAttentionHeads*cfg.HeadDim)
-
-	k := mlx.Reshape(a.KProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	qgRaw, kRaw := a.QProj.Forward(x), a.KProj.Forward(x)
 	v := mlx.Reshape(a.VProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
-	q = a.QNorm.Forward(q, cfg.RMSNormEps)
-	k = a.KNorm.Forward(k, cfg.RMSNormEps)
-	q = mlx.Transpose(q, 0, 2, 1, 3)
-	k = mlx.Transpose(k, 0, 2, 1, 3)
 	v = mlx.Transpose(v, 0, 2, 1, 3)
-	q = applyQwenRoPE(q, rope.cos, rope.sin, cfg.RopeDim)
-	k = applyQwenRoPE(k, rope.cos, rope.sin, cfg.RopeDim)
+	var q, k, gate *mlx.Array
+	if q, k = a.qkNormRope(qgRaw, kRaw, rope.cos, rope.sin, cfg); q == nil {
+		qg := mlx.Reshape(qgRaw, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
+		q = qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(cfg.HeadDim)))
+		gate = qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(int(cfg.HeadDim), mlx.End))
+		gate = mlx.Reshape(gate, B, L, cfg.NumAttentionHeads*cfg.HeadDim)
+		k = mlx.Reshape(kRaw, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+		q = a.QNorm.Forward(q, cfg.RMSNormEps)
+		k = a.KNorm.Forward(k, cfg.RMSNormEps)
+		q = mlx.Transpose(q, 0, 2, 1, 3)
+		k = mlx.Transpose(k, 0, 2, 1, 3)
+		q = applyQwenRoPE(q, rope.cos, rope.sin, cfg.RopeDim)
+		k = applyQwenRoPE(k, rope.cos, rope.sin, cfg.RopeDim)
+	}
 
 	indexQ, rawIndexK := a.Indexer.Forward(x, rope.cos, rope.sin, cfg)
 
@@ -97,9 +107,16 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	} else {
 		out = a.attend(b, q, indexQ, mainHistory, indexHistory, cfg)
 	}
+	if gate == nil {
+		if gated := attnGate(out, qgRaw, cfg); gated != nil {
+			return gated
+		}
+		qg := mlx.Reshape(qgRaw, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
+		gate = qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(int(cfg.HeadDim), mlx.End))
+		gate = mlx.Reshape(gate, B, L, cfg.NumAttentionHeads*cfg.HeadDim)
+	}
 	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
-	out = mlx.Mul(out, mlx.Sigmoid(gate))
-	return a.OProj.Forward(out)
+	return mlx.Mul(out, mlx.Sigmoid(gate))
 }
 
 // attend uses each request's own sparse-selection budget and history length.

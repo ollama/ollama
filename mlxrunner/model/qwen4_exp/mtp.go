@@ -62,7 +62,12 @@ func (m *mtpDraft) NewCaches() []cache.Cache {
 
 func (m *mtpDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
 
-func (m *mtpDraft) Unembed(x *mlx.Array) *mlx.Array { return (*Model)(m).Unembed(x) }
+func (m *mtpDraft) Unembed(x *mlx.Array) *mlx.Array {
+	if m.DraftHead != nil {
+		return m.DraftHead.Forward(x)
+	}
+	return (*Model)(m).Unembed(x)
+}
 
 func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array) {
 	B, L := int32(b.InputIDs.Dim(0)), int32(b.InputIDs.Dim(1))

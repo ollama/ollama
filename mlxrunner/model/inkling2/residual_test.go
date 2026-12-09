@@ -31,7 +31,8 @@ func TestSubmitsEarly(t *testing.T) {
 			{"shape check", 1, []int32{0}, false},
 			{"new request beside a decode", 4, []int32{2048, 0}, false},
 			{"long block", shortTargetRows + 1, []int32{2048}, false},
-			{"three requests", 1, []int32{1, 2, 3}, false},
+			{"four requests", 1, []int32{1, 2, 3, 4}, true},
+			{"five requests", 1, []int32{1, 2, 3, 4, 5}, false},
 		} {
 			mlx.Scoped(func() {
 				b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, len(tc.offsets), tc.tokens), SeqOffsets: tc.offsets}
