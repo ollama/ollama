@@ -11,12 +11,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 )
-
-// SyncWrites flushes each write to disk before it replaces the target. Tests
-// that do not need durable writes turn it off.
-var SyncWrites = true
 
 // Keep a bounded number of backups per file so config backups do not grow
 // without limit. We keep the 5 most recent backups and do not pin the oldest.
@@ -109,7 +106,8 @@ func WriteWithBackup(path string, data []byte, integration ...string) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("write failed: %w", err)
 	}
-	if SyncWrites {
+	// Tests do not need durable writes, and fsync is slow on macOS.
+	if !testing.Testing() {
 		if err := tmp.Sync(); err != nil {
 			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
