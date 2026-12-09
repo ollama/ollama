@@ -551,6 +551,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 // (if any). Returns whether the scheduler needs to evict a model to make this one fit.
 func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
 	numParallel := numParallelForModel(req.model, int(envconfig.NumParallel()))
+	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
 
 	sessionDuration := envconfig.KeepAlive()
 	if req.sessionDuration != nil {
