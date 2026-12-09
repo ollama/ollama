@@ -42,6 +42,9 @@ func (c *engramCache) setHistory(value *mlx.Array) {
 	c.scope.Attach(value)
 	c.scope.Discard(c.history)
 	c.history = value
+	// The host-side n-gram hash reads the history's values between forwards;
+	// keep it materialized so that read is a copy, not a device wait.
+	mlx.AsyncEval(value)
 }
 
 func (c *engramCache) setConvHistory(value *mlx.Array) {
@@ -284,7 +287,11 @@ func (c *engramBatch) get(b *batch.Batch) *mlx.Array {
 	for i, row := range c.rows {
 		histories[i] = row.get(b.Row(i))
 	}
-	return mlx.Concatenate(histories, 0)
+	joined := mlx.Concatenate(histories, 0)
+	// The host-side n-gram hash reads the joined history's values; keep it
+	// materialized so that read is a copy, not a device wait.
+	mlx.AsyncEval(joined)
+	return joined
 }
 
 func (c *engramBatch) getConvHistory(b *batch.Batch, dtype mlx.DType) *mlx.Array {

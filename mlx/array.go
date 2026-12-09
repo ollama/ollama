@@ -244,6 +244,17 @@ func (t *Array) Ints() []int32 {
 	return readRowMajor[int32](t)
 }
 
+func (t *Array) Int64s() []int64 {
+	if dt := t.DType(); dt != DTypeInt64 {
+		panic(fmt.Sprintf("mlx: Int64s requires DTypeInt64, got %v", dt))
+	}
+	Eval(t)
+	data := mlxCheck(C.mlx_array_data_int64(t.ctx))
+	ints := make([]int64, t.Size())
+	copy(ints, unsafe.Slice((*int64)(unsafe.Pointer(data)), len(ints)))
+	return ints
+}
+
 func (t *Array) Floats() []float32 {
 	if dt := t.DType(); dt != DTypeFloat32 {
 		panic(fmt.Sprintf("mlx: Floats requires DTypeFloat32, got %v", dt))

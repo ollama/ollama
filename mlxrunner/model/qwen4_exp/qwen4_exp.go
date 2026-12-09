@@ -67,6 +67,7 @@ func loadTokenizer(root *model.Root, configData []byte) (*tokenizer.Tokenizer, e
 var (
 	_ model.Model               = (*Model)(nil)
 	_ model.SkippedTensorsModel = (*Model)(nil)
+	_ model.PLEPrefetcher       = (*Model)(nil)
 	_ model.SelfDraft           = (*Model)(nil)
 	_ model.DraftModel          = (*mtpDraft)(nil)
 	_ model.MediaModel          = (*Model)(nil)
@@ -92,6 +93,7 @@ type Model struct {
 	numCaches       int
 	auxHiddenLayers []int
 	tapLayerInputs  bool
+	hostPLELayers   []int
 }
 
 // NewModel validates the publisher config before constructing runtime state.
@@ -110,7 +112,7 @@ func NewModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 	group, bits, mode, tensorQuant := root.Quantization()
-	hostPLE, err := openHostPLETables(root, &cfg)
+	hostPLE, err := openHostPLETables(root, &cfg, pleCacheRows)
 	if err != nil {
 		return nil, fmt.Errorf("open host-backed PLE: %w", err)
 	}
@@ -160,6 +162,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if layer.PLE != nil {
 			layer.pleCache = m.numCaches
 			m.numCaches++
+			if layer.PLE.hostEmbedding != nil {
+				m.hostPLELayers = append(m.hostPLELayers, i)
+			}
 		}
 	}
 	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
@@ -226,6 +231,11 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	rope := newRopeTables(m.Config, canonicalRopePositionRows(b, L, mrope), embedding.DType())
 	hidden := expandStreams(embedding, m.Config)
 
+	// The streamed PLE tables' stages read only the batch's tokens and the
+	// caches' histories, so kick them before the first layer builds: the
+	// reads run off this thread and overlap the layers built before the PLE
+	// layer, which waits on the finished result instead of staging inline.
+	pleStaged := m.kickPLEStages(b, caches)
 	taps := m.newTaps()
 	for i, layer := range m.Layers {
 		if layer.PLE != nil {
@@ -237,7 +247,16 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 				defer temporary.Free()
 				tokens = temporary
 			}
-			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config))
+			// The layers built so far go out first, and the GPU runs them
+			// while the host builds the PLE's projections.
+			if dispatchAhead {
+				mlx.AsyncEval(hidden)
+			}
+			var staged *pleStageTicket
+			if pleStaged != nil {
+				staged = pleStaged[i]
+			}
+			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config, staged))
 		}
 		var c, side cache.Layer
 		if len(caches) > 0 {
@@ -249,7 +268,9 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 		var input *mlx.Array
 		hidden, input = layer.Forward(hidden, b, c, side, rope, m.Config)
 		taps.layer(i, input, hidden)
-		if dispatchAhead && (i+1)%forwardDispatchChunk == 0 && i+1 < len(m.Layers) {
+		// A layer carrying the host-backed embedding is its own boundary: the
+		// layers after it reach the GPU sooner than a full chunk would.
+		if dispatchAhead && (layer.PLE != nil || (i+1)%forwardDispatchChunk == 0) && i+1 < len(m.Layers) {
 			// Dispatch this group now: the next group's host build overlaps the
 			// GPU running it, so a decode round's graph build does not leave the
 			// GPU idle behind a single monolithic eval.
@@ -311,6 +332,32 @@ func (t *layerTaps) finish(mixed *mlx.Array) []*mlx.Array {
 
 func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 	return m.LMHead.Forward(hidden)
+}
+
+// kickPLEStages starts the streamed PLE tables' row stages for this batch,
+// one ticket per layer index. A load-time shape pass (no caches) stages
+// inline instead.
+func (m *Model) kickPLEStages(b *batch.Batch, caches []cache.Layer) []*pleStageTicket {
+	if len(m.hostPLELayers) == 0 || len(caches) == 0 {
+		return nil
+	}
+	tickets := make([]*pleStageTicket, len(m.Layers))
+	for _, i := range m.hostPLELayers {
+		layer := m.Layers[i]
+		tickets[i] = layer.PLE.kickStage(b, caches[layer.pleCache].(engramState), m.Config)
+	}
+	return tickets
+}
+
+// PrefetchPLE pre-stages the n-gram rows the next forward will read for
+// tokens, given the token stream immediately preceding them: the stage runs
+// now, overlapping the work before that forward, whose PLE layer adopts it
+// when its row IDs match. A pre-stage that never matches is abandoned; its
+// reads complete harmlessly and fill the cache.
+func (m *Model) PrefetchPLE(history, tokens []int32) {
+	for _, i := range m.hostPLELayers {
+		m.Layers[i].PLE.prefetchRows(history, tokens)
+	}
 }
 
 // NumLayers is the depth a block drafter's tap ids are validated against.

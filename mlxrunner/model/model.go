@@ -44,6 +44,15 @@ type SkippedTensorsModel interface {
 	SkippedTensorNames() []string
 }
 
+// PLEPrefetcher is a model whose n-gram embedding reads its rows from the
+// model's files: PrefetchPLE pre-stages the rows the next forward will read
+// for tokens, given the token stream immediately preceding them. The
+// pre-stage only saves the forward time: a stage that does not match the
+// forward that arrives is abandoned, and the forward stages its own rows.
+type PLEPrefetcher interface {
+	PrefetchPLE(history, tokens []int32)
+}
+
 // DraftModel is an auxiliary model alongside a target that proposes speculative
 // tokens.
 type DraftModel interface {
