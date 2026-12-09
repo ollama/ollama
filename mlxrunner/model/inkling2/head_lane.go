@@ -74,10 +74,15 @@ if (col < columns) {
 
 // headPlan returns how the two-stage head scores rows rows on this
 // GPU: "scalar" (columns per SIMD group), "lane" (column per lane), "gemm"
-// (MLX tiled GEMM over rows padded to 16), or "" for the BF16 head.
+// (MLX tiled GEMM over rows padded to a multiple of 16), or "" for the BF16
+// head. Past 8 rows every GPU takes the GEMM, where the BF16 head would read
+// its whole weight once per 8 rows.
 func headPlan(rows int, architecture string) string {
-	if rows < 1 || rows > 8 {
+	if rows < 1 || rows > twoStageHeadRows {
 		return ""
+	}
+	if rows > 8 {
+		return "gemm"
 	}
 	// Older GPUs take the M2 plan.
 	switch generation, _ := mlx.AppleGPU(architecture); {

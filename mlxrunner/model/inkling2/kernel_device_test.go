@@ -117,8 +117,14 @@ func TestKernelDeviceTuning(t *testing.T) {
 			{"sm_90", 1, "lane"},
 			{"sm_90", 4, ""},
 			{"sm_90", 8, "gemm"},
+			// Past 8 rows (batched verification and drafts) every GPU takes
+			// the GEMM, up to the two-stage head's bound.
+			{"applegpu_g17s", 9, "gemm"},
+			{"applegpu_g17s", 32, "gemm"},
+			{"applegpu_g16s", 16, "gemm"},
+			{"applegpu_g14d", 28, "gemm"},
 			{"applegpu_g17s", 0, ""},
-			{"applegpu_g17s", 9, ""},
+			{"applegpu_g17s", 33, ""},
 		} {
 			if got := headPlan(tc.rows, tc.arch); got != tc.want {
 				t.Errorf("%s rows %d: %q, want %q", tc.arch, tc.rows, got, tc.want)

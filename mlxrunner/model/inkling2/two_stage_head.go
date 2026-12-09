@@ -15,8 +15,15 @@ import (
 // score the exact rescore reaches.
 const head2Margin = 4
 
+// twoStageHeadRows bounds the rows the two-stage head serves: batchedRequests
+// requests' blocks of shortTargetRows positions. Larger forwards take the BF16
+// head, which reads its whole weight once per 8 rows.
+const twoStageHeadRows = batchedRequests * shortTargetRows
+
 // head4PlanScores returns 4-bit scores [rows, vocab]: the scalar kernel for
-// few rows, MLX's tiled quantized GEMM over rows padded to 16 for more.
+// few rows, MLX's tiled quantized GEMM over rows padded to a multiple of 16
+// for more. From 32 rows MLX's M5 route rounds the activations to 8 bits per
+// group, which adds a few percent to the 4-bit error, far inside head2Margin.
 func head4PlanScores(head *draftProjection, flat *mlx.Array) *mlx.Array {
 	rows, width := flat.Dim(0), flat.Dim(1)
 	switch headPlan(rows, mlx.KernelArchitecture()) {
@@ -29,8 +36,8 @@ func head4PlanScores(head *draftProjection, flat *mlx.Array) *mlx.Array {
 		return nil
 	}
 	x := flat.AsType(mlx.DTypeBFloat16)
-	if rows < 16 {
-		x = mlx.Concatenate([]*mlx.Array{x, mlx.Zeros(mlx.DTypeBFloat16, 16-rows, width)}, 0)
+	if padded := (rows + 15) / 16 * 16; rows < padded {
+		x = mlx.Concatenate([]*mlx.Array{x, mlx.Zeros(mlx.DTypeBFloat16, padded-rows, width)}, 0)
 	}
 	scores := mlx.QuantizedMatmul(x, head.Weight, head.Scales, head.Biases, true, draftGroupSize, head.bits, "affine", nil)
 	return scores.Slice(mlx.Slice(0, rows), mlx.Slice())
@@ -39,9 +46,11 @@ func head4PlanScores(head *draftProjection, flat *mlx.Array) *mlx.Array {
 // twoStageHead gives rows of hidden the two-stage head: 4-bit scores for
 // every token, BF16 rescoring within the margin of each row's 4-bit k-th
 // score, -inf elsewhere, with the rescore softcapped at cap (0 for none).
+// Like Unembed's BF16 head, whose arithmetic the rescore repeats, it serves
+// blocks of at most shortTargetRows positions.
 func (m *targetModel) twoStageHead(hidden *mlx.Array, k int, cap float32) *mlx.Array {
 	if m.ShortOutput == nil || m.Head4 == nil || hidden.NumDims() != 3 || k < 1 || k > 64 ||
-		hidden.Dim(0)*hidden.Dim(1) > shortTargetRows {
+		hidden.Dim(1) > shortTargetRows || hidden.Dim(0)*hidden.Dim(1) > twoStageHeadRows {
 		return nil
 	}
 	rows, tokens, width := hidden.Dim(0), hidden.Dim(1), hidden.Dim(2)
