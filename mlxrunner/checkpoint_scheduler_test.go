@@ -897,6 +897,9 @@ func TestCheckpointPressureReclaimsSavedIdle(t *testing.T) {
 			}
 			// The first row is active, the second idle and saved, and the last
 			// idle but not saved. Reclamation must select only the second row.
+			// Match trimHistory: pending GPU cleanup must not satisfy the byte
+			// target before reclaimSaved releases the intended victim.
+			mlx.DefaultStream().Synchronize()
 			if got := r.checkpoints.reclaimSaved(caches, caches[1:], nil, 1); got <= 0 {
 				t.Fatalf("reclaiming saved idle state released %d bytes", got)
 			}
@@ -1121,6 +1124,7 @@ func TestCheckpointPressureDrainsPending(t *testing.T) {
 					if disk == "full" && drainCtx.Err() != nil {
 						t.Fatal("failed save waited for a completion that cannot arrive")
 					}
+					mlx.DefaultStream().Synchronize()
 					released := r.checkpoints.reclaimSaved([]*prefixCache{c}, []*prefixCache{c}, nil, 1)
 					if ready != (released > 0) {
 						t.Fatal("pending completion did not identify reclaimable state")
@@ -1171,6 +1175,7 @@ func TestCheckpointReclamationWaitsForReply(t *testing.T) {
 			if len(d.saved) != 1 || len(d.saved[0].record.Keys) != 4 {
 				t.Fatal("fixture did not stop after saving only the prompt")
 			}
+			mlx.DefaultStream().Synchronize()
 			if got := r.checkpoints.reclaimSaved([]*prefixCache{c}, []*prefixCache{c}, nil, 1); got != 0 || c.minCacheOffset() != len(tokens) {
 				t.Fatalf("prompt checkpoint allowed reclaiming an unsaved reply: released=%d, live=%d", got, c.minCacheOffset())
 			}
@@ -1178,6 +1183,7 @@ func TestCheckpointReclamationWaitsForReply(t *testing.T) {
 			if err := r.flushCheckpoints(ctx); err != nil {
 				t.Fatal(err)
 			}
+			mlx.DefaultStream().Synchronize()
 			if got := r.checkpoints.reclaimSaved([]*prefixCache{c}, []*prefixCache{c}, nil, 1); got <= 0 || c.minCacheOffset() != 0 {
 				t.Fatalf("complete checkpoint was not reclaimed: released=%d, live=%d", got, c.minCacheOffset())
 			}
@@ -1244,6 +1250,7 @@ func TestCheckpointCoalescesCompletedRequests(t *testing.T) {
 			r.checkpoints.completed(repeat)
 			r.checkpoints.current(c).writeAfter = time.Now().Add(time.Hour)
 			mlx.Scoped(func() { maintainTestCheckpoints(r.checkpoints) })
+			mlx.DefaultStream().Synchronize()
 			if got := r.checkpoints.reclaimSaved([]*prefixCache{c}, []*prefixCache{c}, nil, 1); got <= 0 {
 				t.Fatal("coalescing delayed reclamation of an already durable checkpoint")
 			}
@@ -1470,7 +1477,7 @@ func TestCheckpointRestoreStepBudget(t *testing.T) {
 			session := c.beginScore([]int32{1, 2, 3}, nil)
 			checkpointTestFeed(c.caches, session.remaining)
 			session.close()
-			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restore-budget"), 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restore-budget"), 0, checkpointDiskTTL)
 			if err != nil {
 				t.Fatal(err)
 			}

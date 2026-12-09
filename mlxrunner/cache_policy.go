@@ -55,6 +55,7 @@ type cachePolicy struct {
 
 func loadCachePolicy() (cachePolicy, bool, error) {
 	p := cachePolicy{dir: envconfig.KvCacheDir(), idleAge: checkpointIdleAge, diskTTL: checkpointDiskTTL}
+	enabled := true
 	switch envconfig.KvCachePolicy() {
 	case "", "balanced":
 	case "lean":
@@ -70,9 +71,7 @@ func loadCachePolicy() (cachePolicy, bool, error) {
 		if err != nil || n < 0 {
 			return p, false, fmt.Errorf("disk-cache size must be a nonnegative size, e.g. 20GiB or a byte count")
 		}
-		if n == 0 {
-			return p, false, nil
-		}
+		enabled = n > 0
 		p.diskLimit = n
 	}
 	if value := envconfig.KvCacheDiskTTL(); value != "" {
@@ -89,7 +88,7 @@ func loadCachePolicy() (cachePolicy, bool, error) {
 		}
 		p.dir = filepath.Join(base, "ollama", "kv-v1")
 	}
-	return p, true, nil
+	return p, enabled, nil
 }
 
 func cacheDiskBudget(total, free, used int64) int64 {

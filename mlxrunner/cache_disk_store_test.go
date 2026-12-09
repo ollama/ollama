@@ -461,6 +461,15 @@ func TestCacheDiskStoreTrimFreeSpace(t *testing.T) {
 	}
 	// An unreachable reserve exercises free-space cleanup without filling disk.
 	s.reserve = math.MaxInt64
+	if r, err := s.reserveWrite(t.Context(), filepath.Join(s.dir, ".pending-impossible"), 1024); err == nil {
+		r.Close()
+		t.Fatal("admitted a write that cannot satisfy the free-space reserve")
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Fatalf("impossible write discarded useful history: %v", err)
+	}
+	// Ordinary pressure cleanup must still reclaim space, even if it cannot
+	// reach the reserve. Only admission of a new write preserves useful history.
 	guard, err := s.lock(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -558,6 +567,48 @@ func TestPruneCache(t *testing.T) {
 	}
 	if _, err := os.Stat(newer); err != nil {
 		t.Fatalf("startup evicted more than needed: %v", err)
+	}
+}
+
+func TestPruneCacheDisabled(t *testing.T) {
+	for _, ttl := range []string{"", "2h"} {
+		t.Run("ttl="+ttl, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("OLLAMA_KV_CACHE_DIR", root)
+			t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "0")
+			t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", ttl)
+			t.Setenv("OLLAMA_KV_CACHE_POLICY", "balanced")
+			if newRunnerCheckpoints(nil) != nil {
+				t.Fatal("disk caching must remain disabled")
+			}
+			dir := filepath.Join(root, cacheTestNamespace("disabled"))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			age := 25 * time.Hour
+			if ttl != "" {
+				age = 3 * time.Hour
+			}
+			for name, age := range map[string]time.Duration{"expired": age, "recent": time.Hour} {
+				path := filepath.Join(dir, name+".kv")
+				if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				used := time.Now().Add(-age)
+				if err := os.Chtimes(path, used, used); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := PruneCache(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "expired.kv")); !os.IsNotExist(err) {
+				t.Fatalf("disabled cache kept expired checkpoint: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "recent.kv")); err != nil {
+				t.Fatalf("disabled cache lost recent checkpoint: %v", err)
+			}
+		})
 	}
 }
 
@@ -729,7 +780,7 @@ func TestCacheDiskTTL(t *testing.T) {
 
 func TestRunCacheCleanup(t *testing.T) {
 	t.Setenv("OLLAMA_KV_CACHE_DIR", t.TempDir())
-	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "1GiB")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "0")
 	t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", "24h")
 	t.Setenv("OLLAMA_NOPRUNE", "")
 	policy, _, err := loadCachePolicy()

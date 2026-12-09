@@ -278,8 +278,13 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 		limit = cacheDiskBudget(total, free, used)
 	}
 	required := reserved + bytes
-	if bytes > 0 && required > limit {
-		return false, nil // Eviction cannot make this reservation fit.
+	if bytes > 0 {
+		// Do not discard useful history for a write that cannot fit even after
+		// reclaiming the cached bytes. Check actual free space after each eviction.
+		available := free + min(used, total-free)
+		if required > limit || available < s.reserve || required > available-s.reserve {
+			return false, nil
+		}
 	}
 	fits := func() bool {
 		return used <= limit-required && free >= s.reserve && required <= free-s.reserve
@@ -362,8 +367,9 @@ func reclaimCacheReservation(path string) (int64, error) {
 // Build identity controls reuse, not lifetime: caches from all builds share
 // the budget, TTL and eviction order. Active restores keep their file locks.
 func PruneCache(ctx context.Context) error {
-	p, enabled, err := loadCachePolicy()
-	if err != nil || !enabled {
+	// Disabling disk caching must not strand checkpoints from previous runs.
+	p, _, err := loadCachePolicy()
+	if err != nil {
 		return err
 	}
 	total, _, err := cacheDiskSpace(p.dir)

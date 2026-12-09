@@ -29,7 +29,8 @@ func TestCachePolicy(t *testing.T) {
 		{name: "zero ttl", ttl: "0", invalid: true},
 		{name: "negative ttl", ttl: "-24h", invalid: true},
 		{name: "invalid ttl", ttl: "yesterday", invalid: true},
-		{name: "disabled", size: "0", disabled: true},
+		{name: "disabled", size: "0", disabled: true, age: checkpointIdleAge},
+		{name: "disabled with ttl", size: "0", disabled: true, age: checkpointIdleAge, ttl: "2h", diskTTL: 2 * time.Hour},
 		{name: "negative", size: "-1", invalid: true},
 		{name: "invalid size", size: "lots", invalid: true},
 		{name: "overflow", size: "9223372036854775808", invalid: true},
@@ -49,7 +50,7 @@ func TestCachePolicy(t *testing.T) {
 			if wantTTL == 0 {
 				wantTTL = checkpointDiskTTL
 			}
-			if enabled && (p.diskTTL != wantTTL || p.dir != dir || p.idleAge != tt.age || p.diskLimit != tt.limit) {
+			if !tt.invalid && (p.diskTTL != wantTTL || p.dir != dir || p.idleAge != tt.age || p.diskLimit != tt.limit) {
 				t.Fatalf("unexpected policy: %+v", p)
 			}
 		})
@@ -120,6 +121,7 @@ func TestCheckpointRetentionPolicies(t *testing.T) {
 							t.Fatalf("policy %s retained %d aged tokens", policy, got)
 						}
 					}
+					mlx.DefaultStream().Synchronize()
 					if policy == "warm" && r.checkpoints.reclaimSaved([]*prefixCache{c}, []*prefixCache{c}, nil, 1) <= 0 {
 						t.Fatal("warm policy prevented pressure reclamation")
 					}
