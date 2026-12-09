@@ -17,7 +17,10 @@ import { ArrowDownTrayIcon } from "@heroicons/react/24/outline";
 const stalenessCheckCache = new Map<string, number>();
 
 function modelKey(name: string | undefined | null): string {
-  return (name || "").trim();
+  // Picker rows come from getModels(), which strips ":latest"; /api/ps
+  // reports loaded models via DisplayShortest(), which keeps it. Normalize
+  // both sides here or every :latest model misses the loaded-set lookup.
+  return (name || "").trim().replace(/:latest$/, "");
 }
 
 export const ModelPicker = forwardRef<
