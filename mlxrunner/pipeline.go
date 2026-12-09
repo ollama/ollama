@@ -348,7 +348,7 @@ func jointPrefill(r *Runner, cursors []*prefillCursor, targets [][]cache.Cache, 
 		} else {
 			mlx.Eval(state...)
 		}
-		zzStop() // PROBE
+		zzStop()            // PROBE
 		if probeJointTime { // PROBE
 			fmt.Printf("jointprefill widths %v build %.1f ms eval %.1f ms\n", widths, time.Since(zzT0).Seconds()*1e3-time.Since(zzT1).Seconds()*1e3, time.Since(zzT1).Seconds()*1e3)
 		}

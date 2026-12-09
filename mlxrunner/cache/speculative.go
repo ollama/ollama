@@ -98,18 +98,12 @@ func (c *speculativeRecurrent) DeferConv(b *batch.Batch, prior, x *mlx.Array) bo
 	if x.Dim(1) != n {
 		return false
 	}
-	starts := make([]int, len(c.rows))
-	for i, row := range c.rows {
-		owner, ok := row.(*RecurrentCache)
-		if !ok || owner.convState == nil {
+	for _, row := range c.rows {
+		if owner, ok := row.(*RecurrentCache); !ok || owner.convState == nil {
 			return false
 		}
-		starts[i] = owner.Offset()
-		if starts[i] != int(b.SeqOffsets[i]) {
-			panic("speculative recurrence: input offset does not match owner")
-		}
 	}
-	c.starts = starts
+	c.recordStarts(b)
 	c.boundaries = make([]int, n)
 	for i := range c.boundaries {
 		c.boundaries[i] = i + 1
@@ -117,6 +111,17 @@ func (c *speculativeRecurrent) DeferConv(b *batch.Batch, prior, x *mlx.Array) bo
 	c.convPrior, c.convInputs = c.batch.keep(prior), c.batch.keep(x)
 	c.convDelta = c.batch.keep(c.joinedDelta)
 	return true
+}
+
+// recordStarts records each row's offset before the forward b writes.
+func (c *speculativeRecurrent) recordStarts(b *batch.Batch) {
+	c.starts = make([]int, len(c.rows))
+	for i, owner := range c.rows {
+		c.starts[i] = owner.Offset()
+		if c.starts[i] != int(b.SeqOffsets[i]) {
+			panic("speculative recurrence: input offset does not match owner")
+		}
+	}
 }
 
 func (c *speculativeRecurrent) deferred() bool {
@@ -133,13 +138,7 @@ func (c *speculativeRecurrent) PutReplay(b *batch.Batch, conv []*mlx.Array, end 
 	if len(conv) != len(c.boundaries) || end.Dim(0) != len(c.rows) {
 		panic("speculative recurrence: boundary states do not match rows")
 	}
-	c.starts = make([]int, len(c.rows))
-	for i, owner := range c.rows {
-		c.starts[i] = owner.Offset()
-		if c.starts[i] != int(b.SeqOffsets[i]) {
-			panic("speculative recurrence: input offset does not match owner")
-		}
-	}
+	c.recordStarts(b)
 	inputs.Packed, inputs.BA = c.batch.keep(inputs.Packed), c.batch.keep(inputs.BA)
 	inputs.DtBias, inputs.AExp = c.batch.keep(inputs.DtBias), c.batch.keep(inputs.AExp)
 	inputs.Prior = c.batch.keep(inputs.Prior)
@@ -271,7 +270,7 @@ func resolveConvs(convs []*speculativeRecurrent, offsets []int) {
 	}
 	selected := selectConvStates(prior, x, prefixes)
 	if selected == nil {
-		panic("speculative recurrence: convolution state selection failed")
+		selected = sliceConvStates(prior, x, prefixes)
 	}
 	for l, c := range convs {
 		group := newRecurrentGroup(selected[l], c.convDelta)

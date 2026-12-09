@@ -172,18 +172,18 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	}
 	var candidates *draftCandidates
 	mlx.ScopedArrays(func() []*mlx.Array {
-		zzb := d.prepareBlock(current, n)                   // PROBE
-		rprof.mark("p_prepare")                             // PROBE
-		inkling2.ZZMark2 = rprof.mark                       // PROBE
+		zzb := d.prepareBlock(current, n) // PROBE
+		rprof.mark("p_prepare")           // PROBE
+		inkling2.ZZMark2 = rprof.mark     // PROBE
 		hidden, _ := spec.draft.Forward(zzb, cache.Layers(spec.targets), cache.Layers(spec.draftKV))
-		inkling2.ZZMark2 = nil                              // PROBE
-		if !probeRoundSync { // PROBE switch
+		inkling2.ZZMark2 = nil // PROBE
+		if !probeRoundSync {   // PROBE switch
 			// The GPU runs the draft layer while the host builds the head
 			// and the selection.
 			mlx.AsyncEval(hidden)
 		}
-		rprof.mark("p_forward")                             // PROBE
-		if probeRoundSync { // PROBE
+		rprof.mark("p_forward") // PROBE
+		if probeRoundSync {     // PROBE
 			rprof.mark("d_build")
 			if path := os.Getenv("INK_DRAFTGRAPH"); path != "" && !probeDraftGraphDone {
 				probeDraftGraphDone = true

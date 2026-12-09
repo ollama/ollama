@@ -29,8 +29,7 @@ var batchDraftCap = func() int { // PROBE: INK_BATCHCAP override
 	return 3
 }()
 
-// chosenProbs reads each drafted token's probability: the drafter's
-// confidence where the proposal is a point mass, else the proposal's.
+// chosenProbs is chosenProbArray read back. PROBE
 func chosenProbs(c *draftCandidates) []float32 {
 	var q []float32
 	mlx.Scoped(func() {
@@ -41,6 +40,8 @@ func chosenProbs(c *draftCandidates) []float32 {
 	return q
 }
 
+// chosenProbArray gives each drafted token's probability: the drafter's
+// confidence where the proposal is a point mass, else the proposal's.
 func chosenProbArray(c *draftCandidates) *mlx.Array {
 	n := c.tokens.Dim(1)
 	probs := c.dist.Probs
@@ -76,59 +77,48 @@ func draftKeep(c *draftCandidates, sampled bool) int {
 // draftKeeps is draftKeep for several proposals, read back in one
 // evaluation.
 func draftKeeps(cs []*draftCandidates, sampled []bool) []int {
-	keeps := make([]int, len(cs))
-	chosen, collision := make([][]float32, len(cs)), make([][]float32, len(cs))
+	// For each judged proposal, the chosen tokens' probabilities and what
+	// the cut multiplies in at each position: the chosen probability for a
+	// greedy lane, the expected probability of a draw for a sampled one.
+	chosen, expected := make([][]float32, len(cs)), make([][]float32, len(cs))
 	mlx.Scoped(func() {
-		var arrays, chosenArrays, collisionArrays []*mlx.Array
-		chosenArrays, collisionArrays = make([]*mlx.Array, len(cs)), make([]*mlx.Array, len(cs))
-		for i, c := range cs {
+		var arrays []*mlx.Array
+		for _, c := range cs {
 			if c.dist.IDs == nil || c.dist.Probs == nil {
 				continue
 			}
-			chosenArrays[i] = chosenProbArray(c)
-			arrays = append(arrays, chosenArrays[i])
-			if sampled[i] {
-				collisionArrays[i] = collisionProbArray(c)
-				arrays = append(arrays, collisionArrays[i])
-			}
+			arrays = append(arrays, chosenProbArray(c), collisionProbArray(c))
 		}
 		if len(arrays) == 0 {
 			return
 		}
 		mlx.Eval(arrays...)
-		for i := range cs {
-			if chosenArrays[i] != nil {
-				chosen[i] = chosenArrays[i].Floats()
+		for i, c := range cs {
+			if c.dist.IDs == nil || c.dist.Probs == nil {
+				continue
 			}
-			if collisionArrays[i] != nil {
-				collision[i] = collisionArrays[i].Floats()
+			chosen[i], arrays = arrays[0].Floats(), arrays[1:]
+			expected[i], arrays = arrays[0].Floats(), arrays[1:]
+			if !sampled[i] {
+				expected[i] = chosen[i]
 			}
 		}
 	})
+	keeps := make([]int, len(cs))
 	for i, c := range cs {
-		switch {
-		case chosen[i] == nil:
+		if chosen[i] == nil {
 			keeps[i] = c.tokens.Dim(1)
-		case !sampled[i]:
-			keep, p := 0, 1.0
-			for _, v := range chosen[i] {
-				p *= float64(v)
-				if p < dflashCut && keep >= 1 {
-					break
-				}
-				keep++
+			continue
+		}
+		// The cut keeps a position while the drafts before it and the
+		// position's own factor stay likely enough, and keeps at least one.
+		prefix := 1.0
+		for j := range chosen[i] {
+			if prefix*float64(expected[i][j]) < dflashCut && keeps[i] >= 1 {
+				break
 			}
-			keeps[i] = keep
-		default:
-			keep, prefix := 0, 1.0
-			for j, expected := range collision[i] {
-				if prefix*float64(expected) < dflashCut && keep >= 1 {
-					break
-				}
-				keep++
-				prefix *= float64(chosen[i][j])
-			}
-			keeps[i] = keep
+			keeps[i]++
+			prefix *= float64(chosen[i][j])
 		}
 	}
 	return keeps
@@ -176,7 +166,7 @@ func cutCandidates(c *draftCandidates, sampled bool) *draftCandidates {
 func cutRounds(rounds []draftRound) {
 	cs, sampled := make([]*draftCandidates, len(rounds)), make([]bool, len(rounds))
 	for i, r := range rounds {
-		if !r.s.fixedDepth || !r.s.spec.confidenceCut {
+		if !r.s.cuts() {
 			return
 		}
 		cs[i], sampled[i] = r.candidates, r.s.sampled()

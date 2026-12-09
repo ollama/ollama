@@ -14,6 +14,14 @@ import (
 // 31 buffers.
 const convSelectSlots = 6
 
+// convSelectNames are each launch slot's argument names.
+var convSelectNames = func() (names [convSelectSlots]struct{ tail, width, state string }) {
+	for i := range names {
+		names[i].tail, names[i].width, names[i].state = fmt.Sprintf("Tail%d", i), fmt.Sprintf("Width%d", i), fmt.Sprintf("state%d", i)
+	}
+	return names
+}()
+
 // convSelectKernels[n] gathers n layers' convolution states after each row's
 // accepted inputs: the tail rows of [prior; x] that start at the row's
 // offset. Grid z selects the layer. It copies values, so a selected state
@@ -74,8 +82,9 @@ func selectConvStates(prior, x []*mlx.Array, offsets []int32) []*mlx.Array {
 			p, v := prior[start+i], x[start+i]
 			tail, w := p.Dim(1), p.Dim(2)
 			launch.Inputs = append(launch.Inputs, p, v)
-			launch.Ints = append(launch.Ints, mlx.KernelIntArg{Name: fmt.Sprintf("Tail%d", i), Value: tail}, mlx.KernelIntArg{Name: fmt.Sprintf("Width%d", i), Value: w})
-			launch.Outputs = append(launch.Outputs, mlx.KernelOutput{Name: fmt.Sprintf("state%d", i), Shape: []int32{int32(rows), int32(tail), int32(w)}, DType: p.DType()})
+			name := convSelectNames[i]
+			launch.Ints = append(launch.Ints, mlx.KernelIntArg{Name: name.tail, Value: tail}, mlx.KernelIntArg{Name: name.width, Value: w})
+			launch.Outputs = append(launch.Outputs, mlx.KernelOutput{Name: name.state, Shape: []int32{int32(rows), int32(tail), int32(w)}, DType: p.DType()})
 			width, height = max(width, w), max(height, rows*tail)
 		}
 		threads := min(256, width)
@@ -86,6 +95,23 @@ func selectConvStates(prior, x []*mlx.Array, offsets []int32) []*mlx.Array {
 			return nil
 		}
 		out = append(out, states...)
+	}
+	return out
+}
+
+// sliceConvStates is selectConvStates with ordinary slicing, one copy per row
+// and layer, for when the kernels cannot run.
+func sliceConvStates(prior, x []*mlx.Array, offsets []int32) []*mlx.Array {
+	out := make([]*mlx.Array, len(prior))
+	for l := range prior {
+		window := mlx.Concatenate([]*mlx.Array{prior[l], x[l]}, 1)
+		tail := prior[l].Dim(1)
+		rows := make([]*mlx.Array, len(offsets))
+		for r, offset := range offsets {
+			p := int(offset)
+			rows[r] = window.Slice(mlx.Slice(r, r+1), mlx.Slice(p, p+tail), mlx.Slice())
+		}
+		out[l] = mlx.Concatenate(rows, 0)
 	}
 	return out
 }

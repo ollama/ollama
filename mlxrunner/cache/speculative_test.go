@@ -183,24 +183,27 @@ func TestSpeculativeBatchRetainsUnchangedRows(t *testing.T) {
 
 // TestSpeculativeBatchDefersConv checks that a deferred convolution installs
 // each row's state after its accepted inputs, [prior; x][n : n+tail], from
-// a strided input view, and that the next batched Get reuses the selection.
+// a strided input view, for batches and a single request's own caches,
+// and that the next batched Get reuses the selection.
 func TestSpeculativeBatchDefersConv(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("Metal unavailable")
 		}
-		for _, layers := range []int{1, 2, 7} {
-			t.Logf("%d layers", layers)
-			deferConvLayers(t, layers)
+		for _, rows := range []int{1, 4} {
+			for _, layers := range []int{1, 2, 7} {
+				t.Logf("%d rows, %d layers", rows, layers)
+				deferConvLayers(t, rows, layers)
+			}
 		}
 	})
 }
 
-func deferConvLayers(t *mlxtest.T, layerCount int) {
+func deferConvLayers(t *mlxtest.T, rows, layerCount int) {
 	mlx.Scoped(func() {
-		const rows, tail, n = 4, 3, 4
-		starts := []int{5, 9, 2, 7}
-		accepted := []int{1, 2, 4, 3}
+		const tail, n = 3, 4
+		starts := []int{5, 9, 2, 7}[:rows]
+		accepted := []int{3, 2, 4, 1}[:rows]
 		owners := make([][]*RecurrentCache, rows) // [row][layer]
 		priors := make([][]*mlx.Array, rows)
 		widths := make([]int, layerCount)
@@ -280,5 +283,37 @@ func deferConvLayers(t *mlxtest.T, layerCount int) {
 				t.Fatalf("layer %d: the next batched Get would not reuse the selection", l)
 			}
 		}
+	})
+}
+
+// TestConvStateSlicingMatchesKernel checks the fallback Resolve uses when the
+// selection kernel cannot run against the kernel, for strided inputs and
+// more layers than one launch serves.
+func TestConvStateSlicingMatchesKernel(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		mlx.Scoped(func() {
+			const rows, tail, n = 3, 3, 5
+			offsets := []int32{0, 2, 5}
+			var prior, x []*mlx.Array
+			for l := range convSelectSlots + 2 {
+				width := 8 + 16*(l%2)
+				prior = append(prior, mlx.AddScalar(mlx.Arange(0, float64(rows*tail*width), 1, mlx.DTypeFloat32), float32(l)).AsType(mlx.DTypeBFloat16).Reshape(rows, tail, width))
+				wide := mlx.AddScalar(mlx.Arange(0, float64(rows*n*2*width), 1, mlx.DTypeFloat32), float32(1000*l)).AsType(mlx.DTypeBFloat16).Reshape(rows, n, 2*width)
+				x = append(x, wide.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(width, 2*width)))
+			}
+			want := selectConvStates(prior, x, offsets)
+			if want == nil {
+				t.Skip("selection kernel unavailable")
+			}
+			got := sliceConvStates(prior, x, offsets)
+			for l := range want {
+				if err := compareRowArrays(got[l], want[l]); err != nil {
+					t.Fatalf("layer %d: %v", l, err)
+				}
+			}
+		})
 	})
 }

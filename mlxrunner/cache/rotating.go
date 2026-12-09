@@ -157,7 +157,7 @@ func (c *RotatingKVCache) appendOrdered(keys, values *mlx.Array) (*mlx.Array, *m
 	first := c.idx - min(c.idx, c.maxSize-1)
 	end := c.idx + L
 	zzDonation(&c.zzPrev, c.keys) // PROBE
-	if !zzStubKV { // PROBE: timing upper bound only
+	if !zzStubKV {                // PROBE: timing upper bound only
 		c.keys.Set(c.keys.SliceUpdate(keys, mlx.Slice(), mlx.Slice(), mlx.Slice(c.idx, end), mlx.Slice()))
 		c.values.Set(c.values.SliceUpdate(values, mlx.Slice(), mlx.Slice(), mlx.Slice(c.idx, end), mlx.Slice()))
 	}

@@ -214,6 +214,12 @@ func (c *recurrentBatch) Put(b *batch.Batch, convStates, deltaStates []*mlx.Arra
 			panic("cache batch: recurrent state row count does not match caches")
 		}
 	}
+	if len(c.rows) == 1 {
+		// One request's own cache, wrapped for a speculative batch, wants
+		// the same boundaries and needs no row copies.
+		c.rows[0].(Recurrent).Put(b, convStates, deltaStates)
+		return
+	}
 	last := len(boundaries) - 1
 	// Small states stay views of the batched states, which the next batched
 	// Get then reuses. Every row is copied out instead when the states are

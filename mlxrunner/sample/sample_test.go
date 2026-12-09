@@ -700,3 +700,41 @@ func TestSampleCandidatesPreservesSeededStream(t *testing.T) {
 		})
 	}
 }
+
+// TestRewindRandomUndoesOnlyItsOwnDraws checks that rewinding a slot's
+// seeded stream replays the dropped draws, and leaves a stream that drew
+// again, or a slot that left, alone.
+func TestRewindRandomUndoesOnlyItsOwnDraws(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		s := New(128)
+		t.Cleanup(s.Free)
+		s.Add(0, Options{Temperature: 1, TopK: 4, Seed: 9, UseSeed: true}, nil)
+		logits := slotLogits([]float32{0, 0, 0, 0})
+		draw := func(n int) []int32 {
+			out := make([]int32, n)
+			for i := range out {
+				token := s.Sample([]int{0}, logits).Token
+				mlx.Eval(token)
+				out[i] = token.Int()
+			}
+			return out
+		}
+
+		from := s.RandomPosition(0)
+		dropped := draw(8)
+		s.RewindRandom(0, from, s.RandomPosition(0))
+		if got := draw(8); !slices.Equal(got, dropped) {
+			t.Fatalf("after rewind drew %v, want %v", got, dropped)
+		}
+
+		from = s.RandomPosition(0)
+		draw(2)
+		to := s.RandomPosition(0)
+		draw(1)
+		s.RewindRandom(0, from, to)
+		if got := s.RandomPosition(0); got != to+1 {
+			t.Fatalf("stream that drew again moved to %d, want %d", got, to+1)
+		}
+		s.RewindRandom(1, 0, 0) // unregistered: no effect, no panic
+	})
+}
