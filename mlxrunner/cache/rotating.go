@@ -19,6 +19,8 @@ type RotatingKVCache struct {
 	maxSize      int
 	idx          int
 	ordered      bool
+	// appendRows is the longest write an ordered cache appends in place.
+	appendRows int
 
 	snapshots pendingSnapshots
 
@@ -43,8 +45,16 @@ func NewRotatingKVCache(maxSize int) *RotatingKVCache {
 // place and return a view of the window; the buffer is compacted only when
 // that capacity runs out.
 func NewOrderedWindowKVCache(maxSize int) *RotatingKVCache {
+	return NewOrderedWindowKVCacheAppending(maxSize, orderedAppendRows)
+}
+
+// NewOrderedWindowKVCacheAppending is NewOrderedWindowKVCache appending
+// writes of up to appendRows rows in place: a draft writes its accepted
+// context and its next block together each round.
+func NewOrderedWindowKVCacheAppending(maxSize, appendRows int) *RotatingKVCache {
 	c := NewRotatingKVCache(maxSize)
 	c.ordered = true
+	c.appendRows = appendRows
 	return c
 }
 
@@ -56,7 +66,7 @@ const orderedAppendRows = 8
 // Assumes B = 1; heterogeneous batches are not supported.
 func (c *RotatingKVCache) Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
 	start := c.offset
-	inPlace := c.ordered && keys.Dim(2) <= orderedAppendRows
+	inPlace := c.ordered && keys.Dim(2) <= c.appendRows
 	c.captureStartBoundary(start, inPlace)
 
 	linearized := keys.Dim(2) > 1 || c.ordered

@@ -614,7 +614,7 @@ func TestDFlashBatchPreservesSamplingAndBudgets(t *testing.T) {
 				for i := range 2 {
 					historyScores[i] = together.r.Sampler.SpeculativeScores(together.slots[i].id, mlx.Zeros(mlx.DTypeFloat32, 1, mtpTestVocab), nil).Floats()
 				}
-				got := together.proposeDFlash(together.slots, controller)
+				got := together.proposeDFlash(together.slots, controller, draftPrefetch{})
 				if len(got) != 2 || got[together.slots[2]] != nil {
 					t.Fatalf("round %d proposed %d rows, want only the two full-budget rows", round, len(got))
 				}
@@ -642,7 +642,7 @@ func TestDFlashBatchPreservesSamplingAndBudgets(t *testing.T) {
 					if want.confidence != nil {
 						actual := mlx.Contiguous(candidate.confidence, false).Floats()
 						expected := mlx.Contiguous(want.confidence, false).Floats()
-						if !slices.Equal(actual, expected) || draftKeep(candidate) != draftKeep(want) {
+						if !slices.Equal(actual, expected) || draftKeep(candidate, false) != draftKeep(want, false) {
 							t.Fatalf("round %d row %d batch confidence or retained draft count differs", round, i)
 						}
 					}
@@ -693,7 +693,7 @@ func TestDFlashBatchPreservesSamplingAndBudgets(t *testing.T) {
 				t.Fatalf("short-budget row was modified: offset %d pending %d outstanding %v", short.ctxOffset, short.pendingCount, short.blockOutstanding)
 			}
 			together.slots[1].request.output.limit = depth
-			if got := together.proposeDFlash(together.slots, controller); got != nil || len(drafts[1].batches) != 2 {
+			if got := together.proposeDFlash(together.slots, controller, draftPrefetch{}); got != nil || len(drafts[1].batches) != 2 {
 				t.Fatal("singleton proposal should stay on the ordinary path")
 			}
 		})
@@ -791,5 +791,128 @@ func TestSelectorDraftKeepsFixedDepth(t *testing.T) {
 	}
 	if slices.ContainsFunc(r.spec.depth.acc.seen, func(n int) bool { return n != 0 }) || r.spec.depth.scheduled != scheduled {
 		t.Fatalf("fixed-depth rounds trained the depth controller: seen %v, scheduled %d -> %d", r.spec.depth.acc.seen, scheduled, r.spec.depth.scheduled)
+	}
+}
+
+// fixedDepthTarget is a target that asks for the fixed-depth DFlash2 policy
+// with its confidence cut.
+type fixedDepthTarget struct{ *fakeMTPModel }
+
+func (fixedDepthTarget) AdaptiveDraftDepth() bool { return false }
+
+// softTarget samples its prediction about three times in four at temperature
+// 1, so sampled rounds' tokens follow the seeded draws.
+type softTarget struct{ fixedDepthTarget }
+
+func (softTarget) Unembed(x *mlx.Array) *mlx.Array { return mlx.MulScalar(x, 0.1) }
+
+// chainSelector proposes, at each block row, the draft's own prediction or
+// token 0, favoring the prediction, so a sampled round's drafts and cut vary
+// with the draws.
+type chainSelector struct{ *fakeBlockDraft }
+
+func (d *chainSelector) Select(_ *mlx.Array, logits *mlx.Array, _ *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+	n := logits.Dim(1)
+	unary := logits.Argmax(-1, false).AsType(mlx.DTypeInt32).Reshape(n, 1)
+	ids = unary.Concatenate(1, mlx.Zeros(mlx.DTypeInt32, n, 1))
+	scores := mlx.BroadcastTo(mlx.FromValues([]float32{2, 0}, 1, 2), int32(n), 2)
+	tokens, probs = choose(ids, scores)
+	return tokens.Reshape(1, n), ids.Reshape(1, n, 2), probs.Reshape(1, n, 2)
+}
+
+// TestDFlashNextRoundDraftMatchesSerialRounds checks that starting each
+// round's draft during the previous round's acceptance changes nothing: the
+// decoder emits the tokens, and the drafter sees the calls, of rounds that
+// draft only after the previous round settled, greedy or seeded. Dropping
+// some early drafts unused, as a round shared with peers does, still emits
+// the same tokens: their seeded draws are undone.
+func TestDFlashNextRoundDraftMatchesSerialRounds(t *testing.T) {
+	const budget = 40
+	for _, temperature := range []float32{0, 1} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("temperature %g", temperature), func(t *mlxtest.T) {
+			run := func(serial, drop bool) (tokens []int32, calls []blockCall, prefetched int) {
+				// The draft chain diverges from the target's after 3, so
+				// rounds both accept and reject.
+				target := map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5, 5: 1}
+				guess := map[int32]int32{1: 2, 2: 3, 3: 5, 4: 5, 5: 1}
+				opts := sampler.Options{Temperature: temperature, UseSeed: true, Seed: 7}
+				r := mtpTestRunner(t, target, []int32{7}, opts)
+				r.Model = softTarget{fixedDepthTarget{r.Model.(*fakeMTPModel)}}
+				caches, _ := newMTPTestCaches(2)
+				draft := &fakeBlockDraft{predict: guess, blockSize: 8, maskToken: 6, draftCaches: caches[1:]}
+				r.cache.caches = caches
+				r.spec = newSpeculation(r, pipelineSlot, &chainSelector{draft}, caches[:1], caches[1:])
+				s := r.spec.open(request{Tokens: []int32{1}, SamplerOpts: opts}, nil)
+				if !s.fixedDepth || !r.spec.confidenceCut {
+					t.Fatal("expected the fixed-depth confidence-cut policy")
+				}
+				defer s.close()
+				// Prime the drafter with the prompt's feature row.
+				s.drafter.committed(mlx.FromValues([]int32{1}, 1, 1), oneHotLogits([]int32{1}), 0, nil)
+				current := sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}
+				remaining := budget
+				if serial {
+					position := 0
+					for remaining > 1 {
+						c := cutCandidates(s.drafter.propose(current.Token, min(s.limit, remaining-1)), s.sampled())
+						results, _, _, err := s.accept(&position, current, c, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						tokens = append(tokens, resultIDs(results)...)
+						remaining -= len(results)
+						current = results[len(results)-1]
+						if tokens[len(tokens)-1] == 7 {
+							break
+						}
+					}
+					return tokens, draft.calls, 0
+				}
+				d := s.decoder(current.Token, 0, nil)
+				defer d.close()
+				for remaining > 1 {
+					if d.prefetched.heldProposals != nil {
+						prefetched++
+						if drop && prefetched%2 == 1 {
+							d.dropPrefetch()
+						}
+					}
+					results, err := d.next(remaining)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if d.inner != nil {
+						t.Fatal("decoder parked")
+					}
+					tokens = append(tokens, resultIDs(results)...)
+					remaining -= len(results)
+					if tokens[len(tokens)-1] == 7 {
+						break
+					}
+				}
+				return tokens, draft.calls, prefetched
+			}
+			wantTokens, wantCalls, _ := run(true, false)
+			if dropped, _, n := run(false, true); !slices.Equal(dropped, wantTokens) {
+				t.Fatalf("with %d early drafts, some dropped: tokens %v, want %v", n, dropped, wantTokens)
+			}
+			gotTokens, gotCalls, prefetched := run(false, false)
+			if !slices.Equal(gotTokens, wantTokens) {
+				t.Fatalf("tokens %v, want %v", gotTokens, wantTokens)
+			}
+			if prefetched == 0 {
+				t.Fatal("no round started its draft early")
+			}
+			if len(gotCalls) != len(wantCalls) {
+				t.Fatalf("%d draft calls, want %d", len(gotCalls), len(wantCalls))
+			}
+			for i := range wantCalls {
+				got, want := gotCalls[i], wantCalls[i]
+				if got.offset != want.offset || !slices.Equal(got.ctx, want.ctx) || !slices.Equal(got.block, want.block) {
+					t.Fatalf("draft call %d = %+v, want %+v", i, got, want)
+				}
+			}
+			t.Logf("%d tokens over %d draft calls, %d rounds drafted early", len(gotTokens), len(gotCalls), prefetched)
+		})
 	}
 }

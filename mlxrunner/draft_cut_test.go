@@ -6,6 +6,8 @@ package mlxrunner
 // and distribution rows together.
 
 import (
+	"math"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -45,7 +47,7 @@ func TestCutCandidates(t *testing.T) {
 	}
 	checkKeep := func(t *mlxtest.T, c *draftCandidates, want int) {
 		t.Helper()
-		got := cutCandidates(c)
+		got := cutCandidates(c, false)
 		if want < 0 {
 			if got != c {
 				t.Fatalf("cutCandidates returned a new %v, want a passthrough", got)
@@ -74,7 +76,7 @@ func TestCutCandidates(t *testing.T) {
 
 	t.Run("passthrough", func(t *testing.T) {
 		mlxtest.Run(t, func(t *mlxtest.T) {
-			if got := cutCandidates(nil); got != nil {
+			if got := cutCandidates(nil, false); got != nil {
 				t.Fatal("nil candidates must pass through")
 			}
 			tokens := []int32{10, 11, 12, 13}
@@ -82,14 +84,14 @@ func TestCutCandidates(t *testing.T) {
 				tokens: mlx.FromValues(tokens, 1, 4),
 				dist:   sample.Distribution{Probs: mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 4, 512), 0.002)},
 			}
-			if got := cutCandidates(dense); got != dense {
+			if got := cutCandidates(dense, false); got != dense {
 				t.Fatal("a dense draft distribution must pass through")
 			}
 			noProbs := &draftCandidates{
 				tokens: mlx.FromValues(tokens, 1, 4),
 				dist:   sample.Distribution{IDs: mlx.FromValues(decoys(tokens), 4, 2)},
 			}
-			if got := cutCandidates(noProbs); got != noProbs {
+			if got := cutCandidates(noProbs, false); got != noProbs {
 				t.Fatal("candidates without proposal probabilities must pass through")
 			}
 		})
@@ -119,8 +121,10 @@ func TestCutCandidates(t *testing.T) {
 				cand := newCandidates(c.tokens, ids, c.drafted)
 				if c.name == "confident chain passes through" {
 					mlx.Eval(cand.Arrays()...)
-					if q := chosenProbs(cand); !slices.Equal(q, c.drafted) {
-						t.Fatalf("chosenProbs = %v, want %v", q, c.drafted)
+					q := chosenProbArray(cand)
+					mlx.Eval(q)
+					if !slices.Equal(q.Floats(), c.drafted) {
+						t.Fatalf("chosen probabilities = %v, want %v", q.Floats(), c.drafted)
 					}
 				}
 				checkKeep(t, cand, c.wantKeep)
@@ -138,8 +142,37 @@ func TestCutCandidates(t *testing.T) {
 			greedy := newCandidates(tokens, decoys(tokens), []float32{1, 1, 1, 1})
 			greedy.confidence = mlx.FromValues(probsFor([]float32{0.9, 0.9, 0.2, 0.9}), 4, 2)
 			checkKeep(t, greedy, 3)
-			if dims := cutCandidates(greedy).confidence.Dims(); !slices.Equal(dims, []int{3, 2}) {
+			if dims := cutCandidates(greedy, false).confidence.Dims(); !slices.Equal(dims, []int{3, 2}) {
 				t.Fatalf("kept confidence rows %v, want [3, 2]", dims)
+			}
+		})
+	})
+
+	// A sampled lane's cut reads the draws before a position and the expected
+	// probability of a draw there, p^2 + (1-p)^2 for these rows, never the
+	// position's own draw.
+	t.Run("sampled cut reads only earlier draws", func(t *testing.T) {
+		mlxtest.Run(t, func(t *mlxtest.T) {
+			tokens := []int32{10, 11, 12, 13}
+			// 0.9 * 0.82 and 0.81 * 0.68 stay above the cut; 0.162 * 0.82 does not.
+			c := newCandidates(tokens, decoys(tokens), []float32{0.9, 0.9, 0.2, 0.9})
+			if got := draftKeep(c, true); got != 3 {
+				t.Fatalf("sampled keep = %d, want 3", got)
+			}
+			// The same proposal rows with the decoy drawn at the third position
+			// (probability 0.8 rather than 0.2) keep that position alike.
+			drawn := slices.Clone(tokens)
+			drawn[2] = tokens[2] + 500
+			swapped := newCandidates(drawn, decoys(tokens), []float32{0.9, 0.9, 0.2, 0.9})
+			if got := draftKeep(swapped, true); got < 3 {
+				t.Fatalf("sampled keep with another draw = %d, want at least 3", got)
+			}
+			// A greedy lane reads the drafted token's own probability.
+			if got := draftKeep(c, false); got != 3 {
+				t.Fatalf("greedy keep = %d, want 3", got)
+			}
+			if got := draftKeep(swapped, false); got != 4 {
+				t.Fatalf("greedy keep with the likelier draw = %d, want 4", got)
 			}
 		})
 	})
@@ -173,6 +206,68 @@ func TestCutCandidates(t *testing.T) {
 			if got := lengths(rounds); !slices.Equal(got, []int{4, 4}) {
 				t.Fatalf("a round without the cut kept %v drafts, want [4 4]", got)
 			}
+			// Confident shared rounds stop at batchDraftCap drafts.
+			s := &speculationSession{spec: &speculation{confidenceCut: true}, fixedDepth: true}
+			rounds = []draftRound{
+				{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.99, 0.99, 0.99, 0.99})},
+				{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.99, 0.99, 0.99, 0.99})},
+			}
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{batchDraftCap, batchDraftCap}) {
+				t.Fatalf("confident shared rounds kept %v drafts, want %d each", got, batchDraftCap)
+			}
 		})
+	})
+}
+
+// TestSampledCutIgnoresDrawAtPosition checks the condition that keeps
+// rejection sampling exact under the confidence cut: whether a sampled lane
+// verifies position j depends only on the drafts before j, never on the
+// token drawn at j or after it. Verification then sees each verified draft
+// as an unconditioned draw from its proposal.
+func TestSampledCutIgnoresDrawAtPosition(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const n, k = 6, 4
+		rng := rand.New(rand.NewPCG(1, 2))
+		for trial := range 200 {
+			ids := make([]int32, n*k)
+			probs := make([]float32, n*k)
+			for j := range n {
+				var sum float32
+				for c := range k {
+					ids[j*k+c] = int32(100*j + c)
+					// Skewed weights reach both sides of the cut.
+					w := float32(math.Pow(rng.Float64(), 3))
+					probs[j*k+c], sum = w, sum+w
+				}
+				for c := range k {
+					probs[j*k+c] /= sum
+				}
+			}
+			draw := func() []int32 {
+				tokens := make([]int32, n)
+				for j := range tokens {
+					tokens[j] = ids[j*k+rng.IntN(k)]
+				}
+				return tokens
+			}
+			keep := func(tokens []int32) int {
+				c := &draftCandidates{
+					tokens: mlx.FromValues(tokens, 1, n),
+					dist:   sample.Distribution{IDs: mlx.FromValues(ids, n, k), Probs: mlx.FromValues(probs, n, k)},
+				}
+				return draftKeep(c, true)
+			}
+			base := draw()
+			baseKeep := keep(base)
+			for j := range n {
+				// Redraw positions j and later; the verdict on j must hold.
+				other := slices.Clone(base)
+				copy(other[j:], draw()[j:])
+				if got := keep(other); (got > j) != (baseKeep > j) {
+					t.Fatalf("trial %d: verifying position %d changed with its own draw: keep %d (%v) vs %d (%v)", trial, j, baseKeep, base, got, other)
+				}
+			}
+		}
 	})
 }

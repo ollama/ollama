@@ -542,6 +542,22 @@ func (s *Sampler) Greedy(seqID int) bool {
 	return s.mustSlot("Greedy", seqID).opts.Temperature <= 0
 }
 
+// RandomPosition reports how many keys seqID's seeded random stream has
+// drawn.
+func (s *Sampler) RandomPosition(seqID int) uint64 {
+	return s.mustSlot("RandomPosition", seqID).randomCounter
+}
+
+// RewindRandom undoes draws whose results were dropped unused: it moves
+// seqID's seeded stream from position to back to from. It changes nothing
+// unless the slot is registered and still at to, so a later draw or a slot
+// that has since left keeps its stream.
+func (s *Sampler) RewindRandom(seqID int, from, to uint64) {
+	if slot, ok := s.byID[seqID]; ok && slot.randomCounter == to {
+		slot.randomCounter = from
+	}
+}
+
 func (s *Sampler) mustSlot(caller string, seqID int) *slotState {
 	slot, ok := s.byID[seqID]
 	if !ok {
