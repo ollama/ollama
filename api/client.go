@@ -218,6 +218,12 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	// increase the buffer size to avoid running out of space
 	scanBuf := make([]byte, 0, maxBufferSize)
 	scanner.Buffer(scanBuf, maxBufferSize)
+	var unterminatedLine bool
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		unterminatedLine = atEOF && advance > 0 && data[advance-1] != '\n'
+		return advance, token, err
+	})
 	for scanner.Scan() {
 		var errorResponse struct {
 			Error     string `json:"error,omitempty"`
@@ -232,6 +238,11 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 					Status:       response.Status,
 					ErrorMessage: string(bts),
 				}
+			}
+			// ScanLines can emit a partial final line after a body read error.
+			var syntaxErr *json.SyntaxError
+			if readErr := scanner.Err(); unterminatedLine && readErr != nil && errors.As(err, &syntaxErr) {
+				return readErr
 			}
 			return errors.New(string(bts))
 		}
