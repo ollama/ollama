@@ -286,3 +286,36 @@ func TestStreamPCM16(t *testing.T) {
 		t.Errorf("truncated stream err = %v, want mid-sample", err)
 	}
 }
+
+func TestSpeechSkipsHealthProbe(t *testing.T) {
+	healthCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			healthCalls++
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/tokenize":
+			json.NewEncoder(w).Encode(map[string][]int{"tokens": {1, 2}})
+		case "/tts":
+			w.Header().Set("Content-Type", fmt.Sprintf("audio/pcm;encoding=float;bits=32;rate=%d", SpeechSampleRate))
+			w.Write(float32LE(0.1))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	runner := &llamaServerRunner{
+		port:   srv.Listener.Addr().(*net.TCPAddr).Port,
+		client: srv.Client(),
+		cmd:    fakeRunningCmd(),
+		sem:    semaphore.NewWeighted(1),
+		launch: llamaServerLaunchConfig{projectors: []string{"codec.gguf"}},
+	}
+	if err := runner.Speech(t.Context(), lfm3Speech(t, SpeechRequest{Input: "hello"}), func([]byte) error { return nil }); err != nil {
+		t.Fatalf("Speech error: %v", err)
+	}
+	if healthCalls != 0 {
+		t.Fatalf("Speech made %d /health calls, want 0", healthCalls)
+	}
+}
