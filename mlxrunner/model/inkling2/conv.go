@@ -124,7 +124,7 @@ func convTapArgs(window, x, weight, perToken *mlx.Array) []*mlx.Array {
 	if perToken != nil {
 		terms += taps
 	}
-	args := []*mlx.Array{x, mlx.FromValue(float32(1 / math.Sqrt(float64(terms))))}
+	args := []*mlx.Array{x, mlx.Scalar(float32(1 / math.Sqrt(float64(terms))))}
 	for tap := range taps {
 		start := tap
 		coef := weight.Slice(mlx.Slice(tap, tap+1), mlx.Slice())

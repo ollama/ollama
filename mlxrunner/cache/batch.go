@@ -16,8 +16,11 @@ type Batcher interface {
 	Batch([]Cache) (Layer, error)
 }
 
-// Batch borrows one cache bundle per request for an unpadded forward with
-// equal query lengths. It neither owns nor rearranges the original caches.
+// Batch borrows one cache bundle per request for a forward over the rows of
+// one input. A row whose query length is less than the input's width is
+// padded at its end: its caches take only its live tokens, so each owner
+// ends as if it had run its own tokens alone. It neither owns nor rearranges
+// the original caches.
 // Keep every owner alive until the forward and its state evaluate.
 // Rebuild the views when the participating requests or their order changes.
 // A single row returns its original layers.
@@ -76,7 +79,7 @@ func Batch(rows [][]Cache) ([]Layer, error) {
 		case *KVCache, *RotatingKVCache:
 			layers[l] = &attentionBatch{view}
 		case *RecurrentCache:
-			layers[l] = &recurrentBatch{view}
+			layers[l] = &recurrentBatch{batchedLayer: view}
 		case Batcher:
 			var err error
 			layers[l], err = first.Batch(view.rows)
@@ -101,13 +104,14 @@ func (c *batchedLayer) State() []*mlx.Array {
 }
 
 func (c *batchedLayer) check(b *batch.Batch) {
-	if b.InputIDs.Dim(0) != len(c.rows) || b.InputIDs.Dim(1) < 1 ||
+	width := b.InputIDs.Dim(1)
+	if b.InputIDs.Dim(0) != len(c.rows) || width < 1 ||
 		len(b.SeqOffsets) != len(c.rows) || len(b.SeqQueryLens) != len(c.rows) {
 		panic("cache batch: expected equal-length query rows")
 	}
 	for _, n := range b.SeqQueryLens {
-		if int(n) != b.InputIDs.Dim(1) {
-			panic("cache batch: padded cache rows are not supported")
+		if n < 1 || int(n) > width {
+			panic("cache batch: query length outside the input width")
 		}
 	}
 }
@@ -121,46 +125,78 @@ func (c *attentionBatch) Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVH
 	}
 	histories := make([]*nn.KVHistory, len(c.rows))
 	for i, row := range c.rows {
-		var k, v *mlx.Array
+		n := int(b.SeqQueryLens[i])
+		k := keys.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+		v := values.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
 		if row.Offset() == 0 && keys.Dim(2) > 1 {
 			// An empty cache may retain its first prompt directly. Give it
-			// its own row so a snapshot cannot pin the entire batch.
-			index := mlx.FromValues([]int32{int32(i)}, 1)
-			k, v = keys.TakeAxis(index, 0), values.TakeAxis(index, 0)
-		} else {
-			k = keys.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
-			v = values.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
+			// its own copy so a snapshot cannot pin the entire batch.
+			index := mlx.FromValues([]int32{0}, 1)
+			k, v = k.TakeAxis(index, 0), v.TakeAxis(index, 0)
 		}
-		histories[i] = row.(Attention).Update(b.Row(i), k, v)
+		histories[i] = row.(Attention).Update(b.LiveRow(i), k, v)
 	}
-	return nn.NewRowKVHistory(histories)
+	return nn.NewLiveRowKVHistory(histories)
 }
 
 func (c *attentionBatch) View(b *batch.Batch) *nn.KVHistory {
 	c.check(b)
 	histories := make([]*nn.KVHistory, len(c.rows))
 	for i, row := range c.rows {
-		histories[i] = row.(Attention).View(b.Row(i))
+		histories[i] = row.(Attention).View(b.LiveRow(i))
 	}
-	return nn.NewRowKVHistory(histories)
+	return nn.NewLiveRowKVHistory(histories)
 }
 
-type recurrentBatch struct{ batchedLayer }
+type recurrentBatch struct {
+	batchedLayer
+
+	// joinedDelta is the delta state Get returned and rowDeltas the rows'
+	// own: a Put that writes joinedDelta back unchanged keeps rowDeltas, so
+	// a layer that never updates its delta state never splits it back out.
+	joinedDelta *mlx.Array
+	rowDeltas   []*mlx.Array
+
+	// lens are the rows' live lengths in the forward Get began, when some
+	// row is padded.
+	lens []int32
+}
 
 func (c *recurrentBatch) Get(b *batch.Batch, dtype mlx.DType) *nn.RecurrentHistory {
 	c.check(b)
-	conv, delta := make([]*mlx.Array, len(c.rows)), make([]*mlx.Array, len(c.rows))
+	c.lens = nil
+	if b.Padded() {
+		c.lens = b.SeqQueryLens
+	}
+	c.rowDeltas = make([]*mlx.Array, len(c.rows))
+	if conv, delta := c.previous(dtype); conv != nil {
+		for i, row := range c.rows {
+			c.rowDeltas[i] = row.(*RecurrentCache).deltaState
+		}
+		c.joinedDelta = delta
+		return nn.NewRecurrentHistory(conv, delta)
+	}
+	conv := make([]*mlx.Array, len(c.rows))
 	for i, row := range c.rows {
 		h := row.(Recurrent).Get(b.Row(i), dtype)
-		conv[i], delta[i] = h.ConvState(), h.DeltaState()
+		conv[i], c.rowDeltas[i] = h.ConvState(), h.DeltaState()
 	}
-	return nn.NewRecurrentHistory(mlx.Concatenate(conv, 0), mlx.Concatenate(delta, 0))
+	c.joinedDelta = stackRows(c.rowDeltas)
+	return nn.NewRecurrentHistory(stackRows(conv), c.joinedDelta)
 }
 
 func (c *recurrentBatch) SnapshotSplits(forwardLen int) []int {
 	var splits []int
-	for _, row := range c.rows {
-		splits = append(splits, row.(Recurrent).SnapshotSplits(forwardLen)...)
+	for i, row := range c.rows {
+		n := forwardLen
+		if c.lens != nil {
+			// A padded row ends at its live length.
+			n = int(c.lens[i])
+			if n < forwardLen {
+				splits = append(splits, n)
+			}
+		}
+		splits = append(splits, row.(Recurrent).SnapshotSplits(n)...)
 	}
 	slices.Sort(splits)
 	return slices.Compact(splits)
@@ -178,17 +214,95 @@ func (c *recurrentBatch) Put(b *batch.Batch, convStates, deltaStates []*mlx.Arra
 			panic("cache batch: recurrent state row count does not match caches")
 		}
 	}
+	last := len(boundaries) - 1
+	// Small states stay views of the batched states, which the next batched
+	// Get then reuses. Every row is copied out instead when the states are
+	// large, a row is padded, or any row captures a snapshot in this forward,
+	// so that no owner or snapshot retains its peers' states.
+	var group *recurrentGroup
+	if !b.Padded() && !c.capturing(n) &&
+		rowBytes(convStates[last])+rowBytes(deltaStates[last]) <= batchedRecurrentViewBytes {
+		group = newRecurrentGroup(convStates[last], deltaStates[last])
+	}
 	for i, row := range c.rows {
-		owner := row.(Recurrent)
-		wanted := append(owner.SnapshotSplits(n), n)
+		owner := row.(*RecurrentCache)
+		rowOf := func(a *mlx.Array) *mlx.Array {
+			if group != nil {
+				return sliceRow(a, i)
+			}
+			return a.TakeAxis(mlx.FromValues([]int32{int32(i)}, 1), 0)
+		}
+		live := int(b.SeqQueryLens[i])
+		wanted := append(owner.SnapshotSplits(live), live)
 		conv, delta := make([]*mlx.Array, len(wanted)), make([]*mlx.Array, len(wanted))
-		index := mlx.FromValues([]int32{int32(i)}, 1)
 		for j, boundary := range wanted {
 			at, _ := slices.BinarySearch(boundaries, boundary)
-			// Keep each owner compact rather than retaining its peers' states.
-			conv[j] = convStates[at].TakeAxis(index, 0)
-			delta[j] = deltaStates[at].TakeAxis(index, 0)
+			conv[j] = rowOf(convStates[at])
+			if deltaStates[at] == c.joinedDelta {
+				delta[j] = c.rowDeltas[i]
+			} else {
+				delta[j] = rowOf(deltaStates[at])
+			}
 		}
-		owner.Put(b.Row(i), conv, delta)
+		owner.Put(b.LiveRow(i), conv, delta)
+		if group != nil {
+			owner.setBatched(group, i)
+		}
 	}
+}
+
+// batchedRecurrentViewBytes bounds the per-row recurrent state that a batched
+// Put leaves as views of the batched states. Short convolution states fit;
+// gated-delta states are copied out.
+const batchedRecurrentViewBytes = 64 << 10
+
+func rowBytes(a *mlx.Array) int { return a.NumBytes() / a.Dim(0) }
+
+// sliceRow is a view of row i of a recurrent state, keeping its leading
+// dimension.
+func sliceRow(a *mlx.Array, i int) *mlx.Array {
+	switch a.NumDims() {
+	case 3:
+		return a.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+	case 4:
+		return a.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
+	}
+	panic(fmt.Sprintf("cache batch: recurrent state has %d dimensions", a.NumDims()))
+}
+
+// capturing reports whether a forward of n tokens reaches a snapshot that
+// some row has scheduled.
+func (c *recurrentBatch) capturing(n int) bool {
+	for i, row := range c.rows {
+		live := n
+		if c.lens != nil {
+			live = int(c.lens[i])
+		}
+		if row.(*RecurrentCache).capturesWithin(live) {
+			return true
+		}
+	}
+	return false
+}
+
+// previous returns the batched states of the last batched Put when every
+// row's live state is still its row of them, in this order, and nils
+// otherwise.
+func (c *recurrentBatch) previous(dtype mlx.DType) (conv, delta *mlx.Array) {
+	first := c.rows[0].(*RecurrentCache).current()
+	if first == nil || first.row != 0 {
+		return nil, nil
+	}
+	group := first.group
+	for i, row := range c.rows[1:] {
+		if b := row.(*RecurrentCache).current(); b == nil || b.group != group || b.row != i+1 {
+			return nil, nil
+		}
+	}
+	if group.conv.Dim(0) != len(c.rows) || group.conv.DType() != dtype {
+		return nil, nil
+	}
+	// New handles in the caller's scope: the group may be freed by this
+	// forward's Put while the caller still reads them.
+	return group.conv.Clone(), group.delta.Clone()
 }

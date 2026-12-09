@@ -212,7 +212,7 @@ func groupedTiles(ids *mlx.Array, experts int) *mlx.Array {
 	routes := ids.Size()
 	maxTiles := routes/tile + experts
 	outs, ok := groupedTilesKernel.ApplyMetal(mlx.KernelLaunch{
-		Inputs:      []*mlx.Array{ids.Reshape(routes).AsType(mlx.DTypeInt32), mlx.FromValue(routes)},
+		Inputs:      []*mlx.Array{ids.Reshape(routes).AsType(mlx.DTypeInt32), mlx.Scalar(routes)},
 		Ints:        []mlx.KernelIntArg{{Name: "Experts", Value: experts}, {Name: "Threads", Value: 256}, {Name: "Tile", Value: tile}},
 		Outputs:     []mlx.KernelOutput{{Name: "tiles", Shape: []int32{int32(maxTiles), 3}, DType: mlx.DTypeInt32}},
 		Grid:        [3]int{256, 1, 1},

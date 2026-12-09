@@ -65,6 +65,40 @@ func (b *Batch) Row(i int) *Batch {
 	return row
 }
 
+type liveRowKey int
+
+// Padded reports whether any row's query ends before the input's width.
+func (b *Batch) Padded() bool {
+	width := b.InputIDs.Dim(1)
+	for _, n := range b.SeqQueryLens {
+		if int(n) != width {
+			return true
+		}
+	}
+	return false
+}
+
+// LiveRow is Row(i) without the padding at its end, for cache writes and
+// attention over the row's live tokens alone. A row without padding returns
+// Row(i). A padded live row carries no Hidden state.
+func (b *Batch) LiveRow(i int) *Batch {
+	if v, ok := b.Memo.Get(liveRowKey(i)); ok {
+		return v.(*Batch)
+	}
+	live := b.Row(i)
+	if n := int(live.SeqQueryLens[0]); n != live.InputIDs.Dim(1) {
+		live = &Batch{
+			InputIDs:     live.InputIDs.Slice(mlx.Slice(), mlx.Slice(0, n)),
+			SeqOffsets:   live.SeqOffsets,
+			SeqQueryLens: live.SeqQueryLens,
+			Media:        live.Media,
+			Layout:       live.Layout,
+		}
+	}
+	b.Memo.Put(liveRowKey(i), live)
+	return live
+}
+
 // MediaItem is one media occurrence in a row's sequence. The runner
 // knows only where the expansion was spliced; which positions bear
 // features is the model's, derived from Pos and Opaque.

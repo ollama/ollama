@@ -282,7 +282,7 @@ func relativeAttentionSplitPass(kernel *mlx.Kernel, q, k, v, table, sink *mlx.Ar
 		return nil
 	}
 	launch := mlx.KernelLaunch{
-		Inputs: []*mlx.Array{q, k, v, table, sink, mlx.FromValue(keys), mlx.FromValue(window), mlx.FromValue(scale)},
+		Inputs: []*mlx.Array{q, k, v, table, sink, mlx.Scalar(keys), mlx.Scalar(window), mlx.Scalar(scale)},
 		DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: q.DType()}},
 		Ints:   []mlx.KernelIntArg{{Name: "Queries", Value: queries}, {Name: "Distances", Value: table.Dim(3)}, {Name: "Sharing", Value: heads / k.Dim(1)}, {Name: "Parts", Value: parts}},
 		Outputs: []mlx.KernelOutput{
