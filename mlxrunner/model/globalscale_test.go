@@ -7,6 +7,7 @@ import (
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
+	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
 // ToMLXGlobalScale converts and flattens; PrepareGatherQMMGlobalScale only
@@ -169,9 +170,8 @@ func TestGatherQMMGlobalScaleMatchesDequantized(t *testing.T) {
 }
 
 // One key policy for every model. The canonical name import writes wins;
-// ModelOpt's own name is the fallback for un-imported checkpoints; and an
-// activation scale is reported as a companion but never mistaken for a weight
-// scale.
+// ModelOpt's own name is the fallback for un-imported checkpoints. Activation
+// companions remain cleanup keys without becoming weight scales.
 func TestReadGlobalScale(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		scale := func(v float32) *mlx.Array { return mlx.FromValues([]float32{v}, 1) }
@@ -205,8 +205,6 @@ func TestReadGlobalScale(t *testing.T) {
 				consumed: []string{"w.weight.global_scale", "w.weight_scale_2"},
 			},
 			{
-				// An activation scale is not a weight scale. Picking it up
-				// would silently rescale every output.
 				name:     "activation scale is never the weight scale",
 				tensors:  map[string]*mlx.Array{"w.weight.input_global_scale": scale(8)},
 				want:     0,
@@ -251,6 +249,118 @@ func TestReadGlobalScale(t *testing.T) {
 				if !slices.Contains(consumed, key) {
 					t.Fatalf("%s: consumed %v, missing %q", tt.name, consumed, key)
 				}
+			}
+		}
+	})
+}
+
+func TestReadActivationScale(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		scales map[string][]float32
+		want   []float32
+	}{
+		{
+			name:   "canonical",
+			scales: map[string][]float32{"w.weight.input_scale": {0.5}, "w.weight.input_global_scale": {0.25}},
+			want:   []float32{0.5 * mlx.Nvfp4MaxProduct},
+		},
+		{name: "reciprocal spelling not read", scales: map[string][]float32{"w.weight.input_global_scale": {0.25}}},
+		{name: "expert bank", scales: map[string][]float32{"w.weight.input_scale": {0.25, 0.5}}},
+		{name: "zero", scales: map[string][]float32{"w.weight.input_scale": {0}}},
+		{name: "negative", scales: map[string][]float32{"w.weight.input_scale": {-1}}},
+		{name: "nan", scales: map[string][]float32{"w.weight.input_scale": {float32(math.NaN())}}},
+		{name: "inf", scales: map[string][]float32{"w.weight.input_scale": {float32(math.Inf(1))}}},
+		{name: "absent"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				tensors := make(map[string]*mlx.Array)
+				for name, values := range tt.scales {
+					tensors[name] = mlx.FromValues(values, len(values))
+				}
+				got := readActivationScale(tensors, "w.weight")
+				if tt.want == nil {
+					if got != nil {
+						t.Errorf("got %v, want nil", got)
+					}
+					return
+				}
+				mlx.Eval(got)
+				if values := got.Floats(); !slices.Equal(values, tt.want) {
+					t.Errorf("values %v, want %v", values, tt.want)
+				}
+			})
+		})
+	}
+}
+
+func TestMakeLinearLayerActivationScale(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		marked     bool
+		withScale  bool
+		nonScalar  bool
+		wantAttach bool
+	}{
+		{name: "marker plus scale", marked: true, withScale: true, wantAttach: true},
+		{name: "scale without marker", withScale: true},
+		{name: "marker without scale", marked: true},
+		{name: "marked non-scalar scale", marked: true, withScale: true, nonScalar: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				tensors := map[string]*mlx.Array{
+					"layer.weight":              mlx.FromValues(make([]uint32, 4), 2, 2),
+					"layer.weight_scale":        mlx.FromValues(make([]uint8, 2), 2, 1),
+					"layer.weight.global_scale": mlx.FromValue(float32(0.5)),
+				}
+				if tc.withScale {
+					if tc.nonScalar {
+						tensors["layer.weight.input_scale"] = mlx.FromValues([]float32{0.25, 0.5}, 2)
+					} else {
+						tensors["layer.weight.input_scale"] = mlx.FromValue(float32(0.25))
+					}
+				}
+				info := &TensorQuantInfo{QuantType: "NVFP4", GroupSize: 16}
+				if tc.marked {
+					info.ActivationQuant = "nvfp4"
+				}
+				layer := MakeLinearLayer(tensors, "layer", 16, 4, "nvfp4", map[string]*TensorQuantInfo{"layer.weight": info}).(*nn.QuantizedLinear)
+				// Devices that cannot run W4A4 load marked blobs exactly like unmarked ones.
+				wantAttach := tc.wantAttach && mlx.QQMMAccelerated()
+				if (layer.InputScale != nil) != wantAttach {
+					t.Fatalf("InputScale attached = %v, want %v", layer.InputScale != nil, wantAttach)
+				}
+				if wantAttach {
+					mlx.Eval(layer.InputScale)
+					if got, want := layer.InputScale.Floats(), []float32{0.25 * mlx.Nvfp4MaxProduct}; !slices.Equal(got, want) {
+						t.Fatalf("InputScale = %v, want %v", got, want)
+					}
+				}
+				if tensors["layer.weight.input_scale"] != nil {
+					t.Fatal("activation companion was not released")
+				}
+			})
+		})
+	}
+}
+
+func TestReadGlobalScaleReleasesActivationBank(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tensors := map[string]*mlx.Array{
+			"bank.weight":             mlx.FromValues(make([]uint32, 8), 2, 2, 2),
+			"bank.weight.input_scale": mlx.FromValues([]float32{0.25, 0.5}, 2),
+			"bank.input_global_scale": mlx.FromValues([]float32{0.125, 0.25}, 2),
+		}
+		_, consumed := ReadGlobalScale(tensors, "bank.weight", "bank")
+		FreeTensorKeys(tensors, consumed...)
+		if tensors["bank.weight"] == nil {
+			t.Fatal("weight bank was released")
+		}
+		for _, key := range []string{"bank.weight.input_scale", "bank.input_global_scale"} {
+			if tensors[key] != nil {
+				t.Errorf("activation bank %q was not released", key)
 			}
 		}
 	})

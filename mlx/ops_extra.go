@@ -5,6 +5,7 @@ import "C"
 
 import (
 	"reflect"
+	"sync"
 	"unsafe"
 )
 
@@ -26,11 +27,12 @@ func identityGlobalScale() *Array {
 	return FromValue(float32(Nvfp4MaxProduct))
 }
 
-// scaleAndCast applies a global scale to an output and casts back, fusing the
-// divide, multiply and cast into one kernel. Eagerly this is several: MLX
-// promotes binary operands with an astype, so a bf16 input times a float32
-// scale round-trips through a full-size float32 intermediate.
-var scaleAndCast = Compile2(
+// ApplyGlobalScale applies a global scale in MLX's amax representation to an
+// output and preserves the output dtype, fusing the divide, multiply and cast
+// into one kernel. Eagerly this is several: MLX promotes binary operands with an
+// astype, so a bf16 input times a float32 scale round-trips through a full-size
+// float32 intermediate.
+var ApplyGlobalScale = Compile2(
 	"GlobalScaleOutput",
 	func(out, scale *Array) *Array {
 		return Mul(out, globalScaleFactor(scale)).AsType(out.DType())
@@ -41,14 +43,23 @@ var scaleAndCast = Compile2(
 // Quantization operations
 
 func Quantize(w *Array, groupSize, bits int, mode string) (weights, scales, biases *Array) {
+	return QuantizeWithGlobalScale(w, groupSize, bits, mode, nil)
+}
+
+// QuantizeWithGlobalScale quantizes relative to a global scale in MLX's amax
+// representation, the form QQMM quantizes its activations in.
+func QuantizeWithGlobalScale(w *Array, groupSize, bits int, mode string, globalScale *Array) (weights, scales, biases *Array) {
 	cMode := C.CString(mode)
 	defer C.free(unsafe.Pointer(cMode))
 	optGroupSize := C.mlx_optional_int{value: C.int(groupSize), has_value: true}
 	optBits := C.mlx_optional_int{value: C.int(bits), has_value: true}
 	res := mlxCheck(C.mlx_vector_array_new())
 	defer freeVectorArray(res)
-	var globalScale C.mlx_array
-	mlxCheck(C.mlx_quantize(&res, w.ctx, optGroupSize, optBits, cMode, globalScale, DefaultStream().ctx))
+	var gs C.mlx_array
+	if globalScale != nil {
+		gs = globalScale.ctx
+	}
+	mlxCheck(C.mlx_quantize(&res, w.ctx, optGroupSize, optBits, cMode, gs, DefaultStream().ctx))
 
 	vecSize := int(mlxCheck(C.mlx_vector_array_size(res)))
 	w0 := New("QUANTIZE_W")
@@ -97,7 +108,7 @@ func Dequantize(w, scales, biases *Array, groupSize, bits int, mode string, glob
 		for gs.NumDims() < out.NumDims() {
 			gs = ExpandDims(gs, -1)
 		}
-		out = scaleAndCast(out, gs)
+		out = ApplyGlobalScale(out, gs)
 	}
 	return out
 }
@@ -118,9 +129,49 @@ func QuantizedMatmul(x, w, scales, biases *Array, transpose bool, groupSize, bit
 	out := New("QUANTIZED_MATMUL")
 	mlxCheck(C.mlx_quantized_matmul(&out.ctx, x.ctx, w.ctx, scales.ctx, b, C.bool(transpose), optGroupSize, optBits, cMode, DefaultStream().ctx))
 	if globalScale != nil {
-		out = scaleAndCast(out, globalScale)
+		out = ApplyGlobalScale(out, globalScale)
 	}
 	return out
+}
+
+// QQMM multiplies quantized activations by a packed, transposed weight. Global
+// scales are scalar float32 amax values in MLX's representation, fused into the
+// matmul; a nil weight scale beside an activation scale is the identity.
+func QQMM(x, w, scales, globalScaleX, globalScaleW *Array, groupSize, bits int, mode string) *Array {
+	if globalScaleX == nil && globalScaleW != nil {
+		panic("mlx: qqmm weight global scale requires an activation global scale")
+	}
+	cMode := C.CString(mode)
+	defer C.free(unsafe.Pointer(cMode))
+	optGroupSize := C.mlx_optional_int{value: C.int(groupSize), has_value: true}
+	optBits := C.mlx_optional_int{value: C.int(bits), has_value: true}
+	var gsx, gsw C.mlx_array
+	if globalScaleX != nil {
+		if globalScaleW == nil {
+			globalScaleW = identityGlobalScale()
+		}
+		gsx = globalScaleX.ctx
+		gsw = globalScaleW.ctx
+	}
+	out := New("QQMM")
+	mlxCheck(C.mlx_qqmm(&out.ctx, x.ctx, w.ctx, scales.ctx, optGroupSize, optBits, cMode, gsx, gsw, DefaultStream().ctx))
+	return out
+}
+
+var qqmmAccelerated = sync.OnceValue(func() bool {
+	return CUDAIsAvailable() && blockScaledQQMM(kernelArchitecture())
+})
+
+// QQMMAccelerated reports whether QQMM runs on block-scaled FP4 tensor cores.
+func QQMMAccelerated() bool {
+	return qqmmAccelerated()
+}
+
+// blockScaledQQMM matches MLX, which sends QQMM to cuBLASLt from compute
+// capability 10.
+func blockScaledQQMM(architecture string) bool {
+	capability, err := parseCUDADeviceArchitecture(architecture)
+	return err == nil && capability >= 100
 }
 
 // GatherQMM multiplies x against the quantized weight banks selected by
@@ -171,7 +222,7 @@ func mulGatherQMMGlobalScale(out, globalScale, rhsIndices *Array) *Array {
 		scaleRows = ExpandDims(scaleRows, 0)
 	}
 	scaleRows = ExpandDims(ExpandDims(scaleRows, -1), -1)
-	return scaleAndCast(out, scaleRows)
+	return ApplyGlobalScale(out, scaleRows)
 }
 
 // Missing tensor ops
@@ -698,13 +749,19 @@ func ZerosF32(shape []int32) *Array {
 // Utility
 
 func Collect(v any) []*Array {
-	var arrays []*Array
-	seen := make(map[uintptr]bool)
-	collect(reflect.ValueOf(v), &arrays, seen)
-	return arrays
+	return Reachable[Array](v)
 }
 
-func collect(v reflect.Value, arrays *[]*Array, seen map[uintptr]bool) {
+// Reachable returns every *T reachable from v through exported fields,
+// pointers, interfaces, slices and maps, without looking inside a T.
+func Reachable[T any](v any) []*T {
+	var found []*T
+	seen := make(map[uintptr]bool)
+	reachable(reflect.ValueOf(v), &found, seen)
+	return found
+}
+
+func reachable[T any](v reflect.Value, found *[]*T, seen map[uintptr]bool) {
 	if !v.IsValid() {
 		return
 	}
@@ -719,42 +776,38 @@ func collect(v reflect.Value, arrays *[]*Array, seen map[uintptr]bool) {
 		}
 		seen[ptr] = true
 
-		if arr, ok := v.Interface().(*Array); ok {
-			if arr != nil {
-				*arrays = append(*arrays, arr)
-			}
+		if t, ok := v.Interface().(*T); ok {
+			*found = append(*found, t)
 			return
 		}
-		collect(v.Elem(), arrays, seen)
+		reachable(v.Elem(), found, seen)
 		return
 	}
 
 	switch v.Kind() {
 	case reflect.Struct:
-		// Check if this struct IS an Array (not a pointer to one)
-		if arr, ok := v.Addr().Interface().(*Array); ok {
-			if arr != nil {
-				*arrays = append(*arrays, arr)
-			}
+		// Check if this struct IS a T (not a pointer to one)
+		if t, ok := v.Addr().Interface().(*T); ok {
+			*found = append(*found, t)
 			return
 		}
 		for i := range v.NumField() {
 			field := v.Field(i)
 			if field.CanInterface() {
-				collect(field, arrays, seen)
+				reachable(field, found, seen)
 			}
 		}
 	case reflect.Slice:
 		for i := range v.Len() {
-			collect(v.Index(i), arrays, seen)
+			reachable(v.Index(i), found, seen)
 		}
 	case reflect.Map:
 		for _, key := range v.MapKeys() {
-			collect(v.MapIndex(key), arrays, seen)
+			reachable(v.MapIndex(key), found, seen)
 		}
 	case reflect.Interface:
 		if !v.IsNil() {
-			collect(v.Elem(), arrays, seen)
+			reachable(v.Elem(), found, seen)
 		}
 	}
 }

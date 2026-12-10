@@ -289,6 +289,7 @@ type sourceQuantization struct {
 	Mode            string  `json:"mode"`
 	Format          string  `json:"format"`
 	QuantMethod     string  `json:"quant_method"`
+	QuantAlgo       string  `json:"quant_algo"`
 	WeightBlockSize []int32 `json:"weight_block_size"`
 	ConfigGroups    map[string]struct {
 		Format  string `json:"format"`

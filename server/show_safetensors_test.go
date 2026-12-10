@@ -968,7 +968,7 @@ func TestParseSafetensorsAllHeaders(t *testing.T) {
 			wantQuants: []string{"int4", "int4"},
 		},
 		{
-			name: "nvfp4 global scale is hidden",
+			name: "nvfp4 scale companions are hidden",
 			header: map[string]any{
 				"__metadata__": map[string]any{
 					"quant_type": "nvfp4",
@@ -988,6 +988,11 @@ func TestParseSafetensorsAllHeaders(t *testing.T) {
 					"dtype":        "F32",
 					"shape":        []int64{1},
 					"data_offsets": []int64{3686400, 3686404},
+				},
+				"model.layers.0.mlp.up_proj.weight.input_scale": map[string]any{
+					"dtype":        "F32",
+					"shape":        []int64{},
+					"data_offsets": []int64{3686404, 3686408},
 				},
 			},
 			wantCount:  1,

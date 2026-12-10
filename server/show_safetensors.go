@@ -395,7 +395,7 @@ type safetensorsTensorInfo struct {
 
 // parseSafetensorsAllHeaders parses all tensor entries from a safetensors header.
 // Returns one safetensorsTensorInfo per main tensor, skipping quantization
-// companion entries such as __metadata__, .scale, .bias, and .global_scale.
+// companion entries such as __metadata__, .scale, .bias, .global_scale, and .input_scale.
 // For packed blobs this returns multiple entries; for single-tensor blobs, one entry.
 // Each tensor's quant type is inferred from its shape and the presence of .scale/.bias entries
 // when no global __metadata__ quant_type is present.
@@ -480,7 +480,8 @@ func isSafetensorsCompanionTensor(name string) bool {
 	return name == "__metadata__" ||
 		strings.HasSuffix(name, ".scale") ||
 		strings.HasSuffix(name, ".bias") ||
-		strings.HasSuffix(name, ".global_scale")
+		strings.HasSuffix(name, ".global_scale") ||
+		strings.HasSuffix(name, ".input_scale")
 }
 
 func isInkling2CompanionTensor(name string, keys map[string]bool) bool {
