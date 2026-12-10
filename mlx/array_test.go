@@ -2,6 +2,7 @@ package mlx
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
@@ -140,6 +141,57 @@ func TestEmptyArrayData(t *testing.T) {
 		}
 		if got := Zeros(DTypeInt32, 0).Ints(); len(got) != 0 {
 			t.Fatalf("Ints() = %v, want empty", got)
+		}
+	})
+}
+
+// TestReadersFollowStrides checks that Ints and Floats return a view's
+// logical elements in row-major order, not the raw buffer behind it.
+func TestReadersFollowStrides(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		// base is the 3x4 matrix 0..11. AsType would copy a view into
+		// row-major order, so each dtype builds its own.
+		base := func(dtype DType) *Array { return Arange(0, 12, 1, dtype).Reshape(3, 4) }
+		cases := []struct {
+			name string
+			view func(DType) *Array
+			want []int32
+		}{
+			{
+				name: "broadcast",
+				view: func(dtype DType) *Array { return BroadcastTo(Arange(0, 4, 1, dtype), 3, 4) },
+				want: []int32{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3},
+			},
+			{
+				name: "transpose",
+				view: func(dtype DType) *Array { return base(dtype).Transpose(1, 0) },
+				want: []int32{0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11},
+			},
+			{
+				name: "column slice",
+				view: func(dtype DType) *Array { return SliceStartStop(base(dtype), []int32{0, 1}, []int32{3, 3}) },
+				want: []int32{1, 2, 5, 6, 9, 10},
+			},
+			{
+				name: "row slice",
+				view: func(dtype DType) *Array { return SliceStartStop(base(dtype), []int32{1, 0}, []int32{3, 4}) },
+				want: []int32{4, 5, 6, 7, 8, 9, 10, 11},
+			},
+		}
+		for _, tc := range cases {
+			Scoped(func() {
+				ints, floats := tc.view(DTypeInt32), tc.view(DTypeFloat32)
+				live := LiveArrays()
+				if got := ints.Ints(); !slices.Equal(got, tc.want) {
+					t.Errorf("%s: Ints() = %v, want %v", tc.name, got, tc.want)
+				}
+				if got := floats.Floats(); !slices.EqualFunc(got, tc.want, func(f float32, i int32) bool { return f == float32(i) }) {
+					t.Errorf("%s: Floats() = %v, want %v", tc.name, got, tc.want)
+				}
+				if got := LiveArrays(); got != live {
+					t.Errorf("%s: reading left %d live arrays, want %d", tc.name, got, live)
+				}
+			})
 		}
 	})
 }
