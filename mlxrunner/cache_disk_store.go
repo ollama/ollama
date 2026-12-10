@@ -237,6 +237,9 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 			return false, err
 		}
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 				continue
 			}
