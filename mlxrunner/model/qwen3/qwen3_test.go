@@ -16,6 +16,17 @@ import (
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
+func TestAdapterLayoutRejectsInvalidAttention(t *testing.T) {
+	config := Config{HiddenSize: 32, NumHiddenLayers: 1, IntermediateSize: 64, NumAttentionHeads: 4, NumKeyValueHeads: 3, VocabSize: 8}
+	data, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapterLayout(data); err == nil || !strings.Contains(err.Error(), "num_key_value_heads") {
+		t.Fatalf("invalid GQA layout returned %v", err)
+	}
+}
+
 func TestAttentionRopeReference(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	data, err := os.ReadFile("../../testdata/yarn.json")

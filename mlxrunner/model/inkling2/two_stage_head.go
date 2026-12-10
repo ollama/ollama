@@ -49,7 +49,7 @@ func head4PlanScores(head *draftProjection, flat *mlx.Array) *mlx.Array {
 // Like Unembed's BF16 head, whose arithmetic the rescore repeats, it serves
 // blocks of at most shortTargetRows positions.
 func (m *targetModel) twoStageHead(hidden *mlx.Array, k int, cap float32) *mlx.Array {
-	if m.ShortOutput == nil || m.Head4 == nil || hidden.NumDims() != 3 || k < 1 || k > 64 ||
+	if m.headLoRA != nil || m.ShortOutput == nil || m.Head4 == nil || hidden.NumDims() != 3 || k < 1 || k > 64 ||
 		hidden.Dim(1) > shortTargetRows || hidden.Dim(0)*hidden.Dim(1) > twoStageHeadRows {
 		return nil
 	}

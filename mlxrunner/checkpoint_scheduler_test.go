@@ -23,7 +23,7 @@ import (
 )
 
 func testRunnerCheckpoints(dir string) *runnerCheckpoints {
-	return &runnerCheckpoints{manifest: &manifest.Manifest{}, dir: dir, ready: make(chan struct{}, 1), stores: make(map[string]*checkpointCache), idleAge: time.Hour, diskTTL: checkpointDiskTTL}
+	return &runnerCheckpoints{manifest: &manifest.Manifest{}, dir: dir, ready: make(chan struct{}, 1), stores: make(map[checkpointStoreKey]*checkpointCache), idleAge: time.Hour, diskTTL: checkpointDiskTTL}
 }
 
 func TestCheckpointWakeDeadlines(t *testing.T) {
@@ -976,7 +976,7 @@ func TestCheckpointRetentionPolicyReclaimsSavedIdle(t *testing.T) {
 		saved := r.checkpoints.current(idle.cache).saved
 		// Force a shortage through the workspace reserve, without allocating
 		// memory or depending on host pressure. Only the idle row may be freed.
-		scheduler.trimSnapshots(nil, -1)
+		scheduler.trimSnapshots(nil, -1, 0)
 		if active.cache.minCacheOffset() != 3 || idle.cache.minCacheOffset() != 0 {
 			t.Fatal("retention policy did not preserve active state and reclaim idle state")
 		}
