@@ -651,15 +651,18 @@ func (m *Model) NewCaches() []cache.Cache {
 	if target, ok := m.target.(interface{ DraftWindow() int }); ok {
 		draftWindow = target.DraftWindow()
 	}
+	// A round writes the accepted context rows and the next block, each at
+	// most a block wide; longer writes are prefill chunks.
+	appendRows := 2 * m.BlockSize
 	for i, layer := range m.Layers {
 		if layer.IsSliding {
 			window := int(m.SlidingWindow)
 			if draftWindow > 0 {
 				window = min(window, draftWindow)
 			}
-			caches[i] = cache.NewRotatingKVCache(window)
+			caches[i] = cache.NewOrderedWindowKVCacheAppending(window, appendRows)
 		} else if draftWindow > 0 {
-			caches[i] = cache.NewRotatingKVCache(draftWindow)
+			caches[i] = cache.NewOrderedWindowKVCacheAppending(draftWindow, appendRows)
 		} else {
 			caches[i] = cache.NewKVCache()
 		}

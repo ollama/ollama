@@ -11,6 +11,17 @@ import (
 // before verification, keeping at least one draft.
 const dflashCut = 0.15
 
+// batchDraftCap caps each round's drafts when several rounds share one
+// verification forward. The confidence cut judges each request alone, but
+// shared rows read more experts, so a long draft that pays for itself solo
+// slows every request in the batch. The cap was chosen by sweeping one to
+// seven drafts with Inkling 2 Mini on M5 Ultra, M2 Ultra and M4 Pro, serving
+// two to four requests greedily and at temperature 1: three was the best or
+// close to it everywhere, while longer caps lost the most on smaller GPUs.
+// Packed rounds, which keep each request's own cut, are not capped: the
+// sweep did not cover them.
+const batchDraftCap = 3
+
 // chosenProbsGraph builds each drafted token's probability without evaluating
 // it: the drafter's confidence where the proposal is a point mass, else the
 // proposal's.
@@ -120,7 +131,7 @@ func (s *speculationSession) cutsDrafts() bool {
 // verification forward. A packed forward carries a different row count per
 // request, so each of its rounds keeps its own cut. Every other forward needs
 // equal rows: its rounds keep the most drafts any of them keeps, and keep them
-// all when one of them runs without the cut.
+// all when one of them runs without the cut, and at most batchDraftCap.
 func cutRounds(rounds []draftRound) {
 	ragged := len(rounds) > 1
 	for i := range rounds {
@@ -153,6 +164,8 @@ func cutRounds(rounds []draftRound) {
 		keep := widest
 		if ragged {
 			keep = keeps[j]
+		} else if len(rounds) > 1 {
+			keep = min(keep, batchDraftCap)
 		}
 		rounds[i].candidates = rounds[i].candidates.truncate(keep)
 	}
