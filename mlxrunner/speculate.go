@@ -567,10 +567,6 @@ type draftOutcome struct {
 	results            []sampler.Result
 	accepted, observed int
 	err                error
-	// terminated reports that the round's last result is EOS, an accepted
-	// draft or the residual or bonus token, so the request completes at its
-	// emit regardless of the remaining output budget.
-	terminated bool
 }
 
 // raggedVerify reports whether these rounds share one packed verification
@@ -780,7 +776,6 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			if r.Tokenizer.IsEOS(id) {
 				done = true
 				out.accepted, out.observed = j+1, j+1
-				out.terminated = true
 				// The terminating token is emitted but not part of the reusable cache.
 				keep = j
 				break
@@ -794,7 +789,6 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 				nextID = v.bonusToken.Int()
 			}
 			commitIDs = append(commitIDs, nextID)
-			out.terminated = r.Tokenizer.IsEOS(nextID)
 		}
 		if v.constrained {
 			for _, id := range commitIDs {

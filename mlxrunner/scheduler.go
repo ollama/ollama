@@ -904,17 +904,33 @@ func (s *batchScheduler) step() bool {
 }
 
 func (s *batchScheduler) emit(slot *batchSlot, results []sample.Result, err error) {
-	req := slot.request
+	s.deliver(s.consume(slot, results, err))
+}
+
+// consume records a round's results against its request's output, detecting
+// every way they finish it, and holds the responses for deliver.
+func (s *batchScheduler) consume(slot *batchSlot, results []sample.Result, err error) heldEmit {
+	h := heldEmit{slot: slot, err: err, finishes: err != nil}
 	if err != nil {
-		s.finish(slot, err)
+		return h
+	}
+	output := slot.request.output
+	before := output.generated
+	h.responses, h.finishes = output.consume(results)
+	h.clearCache = output.generated/256 != before/256
+	return h
+}
+
+func (s *batchScheduler) deliver(h heldEmit) {
+	if h.err != nil {
+		s.finish(h.slot, h.err)
 		return
 	}
-	before := req.output.generated
-	responses, done := req.output.consume(results)
-	req.responses = append(req.responses, responses...)
-	if done {
-		s.finish(slot, nil)
-	} else if req.output.generated/256 != before/256 {
+	req := h.slot.request
+	req.responses = append(req.responses, h.responses...)
+	if h.finishes {
+		s.finish(h.slot, nil)
+	} else if h.clearCache {
 		mlx.ClearCache()
 	}
 }
@@ -963,16 +979,12 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 	}
 	// Stage 1 — verify the rounds the last tick proposed. Their drafts have
 	// run under the tick boundary, so the cut readback finds them done or
-	// nearly. The results are held rather than emitted: the emit lands under
-	// the drafts this tick proposes next, together with each round's deferred
-	// rollback, instead of idling the GPU at the round boundary.
+	// nearly. The results are consumed but their delivery is held: it lands
+	// under the drafts this tick proposes next, together with each round's
+	// deferred rollback, instead of idling the GPU at the round boundary.
 	held := s.verifyPending()
-	// heldTokens counts each slot's unemitted results, so this tick's proposal
-	// stays exactly as tight against the output budget as the emitted path.
-	heldTokens := make(map[*batchSlot]int)
 	finished := make(map[*batchSlot]bool)
 	for _, h := range held {
-		heldTokens[h.slot] = len(h.results)
 		finished[h.slot] = h.finishes
 	}
 	if active == 1 {
@@ -982,7 +994,7 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 		s.drafting.reset()
 		for _, h := range held {
 			h.slot.request.spec.drainRollback()
-			s.emit(h.slot, h.results, h.err)
+			s.deliver(h)
 		}
 		for _, slot := range ready {
 			// The held emits have already finished every request they complete.
@@ -1034,7 +1046,7 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 	}
 	// proposeSlot drafts one request on its own and files the result.
 	proposeSlot := func(slot *batchSlot, d *speculativeDecoder, limit int) {
-		remaining := slot.request.output.limit - slot.request.output.generated - heldTokens[slot]
+		remaining := slot.request.output.limit - slot.request.output.generated
 		candidates := d.s.drafter.propose(d.current.Token, min(limit, remaining-1))
 		if candidates == nil {
 			s.drafting.interrupt()
@@ -1050,9 +1062,9 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 	// Full-depth drafting requests can share one draft forward; the batched
 	// proposal runs before the per-slot loop, and every slot it did not take
 	// falls back to its own propose.
-	batchedProposals := s.proposeDFlash(ready, controller, heldTokens)
+	batchedProposals := s.proposeDFlash(ready, controller)
 	if batchedProposals == nil {
-		batchedProposals = s.proposeMTP(ready, controller, heldTokens)
+		batchedProposals = s.proposeMTP(ready, controller)
 	}
 	for _, slot := range ready {
 		req := slot.request
@@ -1104,7 +1116,7 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 		h.slot.request.spec.drainRollback()
 	}
 	for _, h := range held {
-		s.emit(h.slot, h.results, h.err)
+		s.deliver(h)
 	}
 	err := s.decodePlain(plain)
 	if err != nil {
@@ -1124,18 +1136,19 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 	return err
 }
 
-// heldEmit is a verified round's results, held until the tick's next proposal
-// has dispatched. finishes reports that the round completes its request: an
-// error, a terminator, or the output budget exactly spent.
+// heldEmit is a consumed round whose delivery waits until the tick's next
+// proposal has dispatched. finishes reports that the round completes its
+// request: an error, a terminator, a stop string or the spent output budget.
 type heldEmit struct {
-	slot     *batchSlot
-	results  []sample.Result
-	err      error
-	finishes bool
+	slot       *batchSlot
+	responses  []CompletionResponse
+	err        error
+	finishes   bool
+	clearCache bool
 }
 
-// verifyPending verifies the rounds the last tick proposed and returns their
-// results unemitted.
+// verifyPending verifies the rounds the last tick proposed and returns them
+// consumed but undelivered.
 func (s *batchScheduler) verifyPending() []heldEmit {
 	var held []heldEmit
 	verify := func(g specGroup) (complete bool) {
@@ -1174,9 +1187,7 @@ func (s *batchScheduler) verifyPending() []heldEmit {
 				}
 				d.advance(out.results[len(out.results)-1])
 			}
-			finishes := out.err != nil || out.terminated ||
-				slot.request.output.limit-slot.request.output.generated-len(out.results) <= 0
-			held = append(held, heldEmit{slot, out.results, out.err, finishes})
+			held = append(held, s.consume(slot, out.results, out.err))
 		}
 		return true
 	}
@@ -1229,7 +1240,7 @@ func (s *batchScheduler) flushPending() {
 		h.slot.request.spec.drainRollback()
 	}
 	for _, h := range held {
-		s.emit(h.slot, h.results, h.err)
+		s.deliver(h)
 	}
 }
 
@@ -1237,7 +1248,7 @@ func (s *batchScheduler) flushPending() {
 // width or the shared verification depth. Pipeline handoffs, short remaining
 // budgets and singletons continue through the ordinary proposal path. Large
 // prefill tails also run alone rather than padding every peer's feature input.
-func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthController, heldTokens map[*batchSlot]int) map[*batchSlot]*draftCandidates {
+func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthController) map[*batchSlot]*draftCandidates {
 	if _, ok := s.r.spec.draft.(dflashBatchModel); !ok {
 		return nil
 	}
@@ -1256,7 +1267,7 @@ func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthCont
 		if !ok || d.inner != nil || !d.s.enabled ||
 			(!d.s.fixedDepth && (controller == nil || !d.s.depth.block)) ||
 			(d.s.fixedDepth && d.s.limit != dflash2Depth) ||
-			slot.request.output.limit-slot.request.output.generated-heldTokens[slot] <= depth {
+			slot.request.output.limit-slot.request.output.generated <= depth {
 			continue
 		}
 		session, ok := d.s.drafter.(*dflashDraftSession)
@@ -1280,7 +1291,7 @@ func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthCont
 }
 
 // proposeMTP shares autoregressive draft steps using the existing row caches.
-func (s *batchScheduler) proposeMTP(ready []*batchSlot, controller *depthController, heldTokens map[*batchSlot]int) map[*batchSlot]*draftCandidates {
+func (s *batchScheduler) proposeMTP(ready []*batchSlot, controller *depthController) map[*batchSlot]*draftCandidates {
 	if controller == nil || controller.block || controller.scheduled == 0 {
 		return nil
 	}
@@ -1290,7 +1301,7 @@ func (s *batchScheduler) proposeMTP(ready []*batchSlot, controller *depthControl
 	var current []*mlx.Array
 	for _, slot := range ready {
 		d, ok := slot.request.decoder.(*speculativeDecoder)
-		if !ok || d.inner != nil || !d.s.enabled || slot.request.output.limit-slot.request.output.generated-heldTokens[slot] <= depth {
+		if !ok || d.inner != nil || !d.s.enabled || slot.request.output.limit-slot.request.output.generated <= depth {
 			continue
 		}
 		session, ok := d.s.drafter.(*mtpDraftSession)
