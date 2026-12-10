@@ -97,7 +97,10 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 			}
 
 			digestMap, err := fileDigestMapForPaths(paths)
-			if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				req.Draft = c.Args
+				continue
+			} else if err != nil {
 				return nil, err
 			}
 			for _, path := range paths {

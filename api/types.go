@@ -845,6 +845,9 @@ type CreateRequest struct {
 	// From is the name of the model or file to use as the source.
 	From string `json:"from,omitempty"`
 
+	// Draft is the name of the model to use as the draft source.
+	Draft string `json:"draft,omitempty"`
+
 	// List is the list of local model tags to include in a manifest list.
 	List []string `json:"list,omitempty"`
 

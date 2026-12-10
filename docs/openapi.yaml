@@ -504,6 +504,9 @@ components:
         from:
           type: string
           description: Existing model to create from
+        draft:
+          type: string
+          description: Existing model or local GGUF to use as the speculative decoding draft
         template:
           type: string
           description: Prompt template to use for the model

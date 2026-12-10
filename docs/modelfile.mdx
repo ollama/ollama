@@ -13,6 +13,7 @@ A Modelfile is the blueprint to create and share customized models using Ollama.
     - [Build from existing model](#build-from-existing-model)
     - [Build from a Safetensors model](#build-from-a-safetensors-model)
     - [Build from a GGUF model](#build-from-a-gguf-model)
+  - [DRAFT](#draft)
   - [PARAMETER](#parameter)
     - [Valid Parameters and Values](#valid-parameters-and-values)
   - [TEMPLATE](#template)
@@ -35,6 +36,7 @@ INSTRUCTION arguments
 | Instruction                         | Description                                                    |
 | ----------------------------------- | -------------------------------------------------------------- |
 | [`FROM`](#from-required) (required) | Defines the base model to use.                                 |
+| [`DRAFT`](#draft)                   | Defines an optional speculative decoding draft model.          |
 | [`PARAMETER`](#parameter)           | Sets the parameters for how Ollama will run the model.         |
 | [`TEMPLATE`](#template)             | The full prompt template to be sent to the model.              |
 | [`SYSTEM`](#system)                 | Specifies the system message that will be set in the template. |
@@ -132,6 +134,49 @@ For a split GGUF model, keep the original split filenames and use a wildcard tha
 ```
 FROM ./model-*.gguf
 ```
+
+### DRAFT
+
+The `DRAFT` instruction defines an optional draft model used for speculative
+decoding. The draft model runs alongside the `FROM` model to propose tokens,
+which the base model then verifies. It accepts the same sources as `FROM`:
+
+```
+DRAFT <model name>:<tag>
+DRAFT <model reference>
+DRAFT <local GGUF path>
+```
+
+#### Build from an existing model or model reference
+
+```
+FROM hf.co/Nanbeige/Nanbeige4.3-3B-GGUF:Q6_K
+DRAFT hf.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF:Q4_K_M
+```
+
+A local model name or a reference such as `hf.co/...` is resolved the same way
+as `FROM`, and the draft model is pulled automatically if it is not present.
+
+#### Build from a local GGUF model
+
+```
+FROM ./model.gguf
+DRAFT ./draft.gguf
+```
+
+The GGUF file location should be specified as an absolute path or relative to
+the `Modelfile` location. For a split GGUF draft model, keep the original split
+filenames and use a wildcard that matches every shard.
+
+```
+FROM ./model-*.gguf
+DRAFT ./draft-*.gguf
+```
+
+Draft models are only supported when the base model is a local GGUF model;
+they cannot be attached to remote or cloud models. Use the
+[`draft_num_predict`](#parameter) parameter to control speculative decoding;
+set it to `0` to disable drafting.
 
 ### PARAMETER
 

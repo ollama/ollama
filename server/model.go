@@ -96,6 +96,32 @@ func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressRe
 	return layers, config, err
 }
 
+// parseDraftFromModel resolves a model reference and returns its GGUF model
+// layers relabeled as draft layers so they can be attached to another model.
+func parseDraftFromModel(ctx context.Context, name model.Name, fn func(api.ProgressResponse)) ([]*modelLayer, error) {
+	layers, _, err := parseFromModel(ctx, name, fn)
+	if err != nil {
+		return nil, err
+	}
+
+	var draftLayers []*modelLayer
+	for _, layer := range layers {
+		if layer.MediaType != manifest.MediaTypeImageModel {
+			continue
+		}
+
+		layer.MediaType = manifest.MediaTypeImageDraft
+		for i := range layer.splitLayers {
+			layer.splitLayers[i].MediaType = manifest.MediaTypeImageDraft
+		}
+		draftLayers = append(draftLayers, layer)
+	}
+	if len(draftLayers) == 0 {
+		return nil, fmt.Errorf("model %s has no GGUF layers to use as a draft", name.DisplayShortest())
+	}
+	return draftLayers, nil
+}
+
 func detectChatTemplate(layers []*modelLayer) ([]*modelLayer, error) {
 	for _, layer := range layers {
 		if layer.GGUF == nil {
