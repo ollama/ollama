@@ -36,15 +36,25 @@ type threadPowerThrottlingState struct {
 // without power throttling, are ignored.
 func raiseQoS() {
 	thread := windows.CurrentThread()
-	if procSetThreadInformation.Find() == nil {
-		state := threadPowerThrottlingState{
-			Version:     threadPowerThrottlingCurrentVersion,
-			ControlMask: threadPowerThrottlingExecutionSpeed,
-			StateMask:   0, // controlled and off: never throttle this thread
-		}
-		procSetThreadInformation.Call(uintptr(thread), threadPowerThrottling, uintptr(unsafe.Pointer(&state)), unsafe.Sizeof(state))
-	}
+	_ = disablePowerThrottling(thread)
 	if procSetThreadPriority.Find() == nil {
 		procSetThreadPriority.Call(uintptr(thread), threadPriorityAboveNormal)
 	}
+}
+
+// disablePowerThrottling opts thread out of execution-speed throttling.
+// Windows can't read this setting back, so the error is the only check.
+func disablePowerThrottling(thread windows.Handle) error {
+	if err := procSetThreadInformation.Find(); err != nil {
+		return err
+	}
+	state := threadPowerThrottlingState{
+		Version:     threadPowerThrottlingCurrentVersion,
+		ControlMask: threadPowerThrottlingExecutionSpeed,
+		StateMask:   0, // controlled and off: never throttle this thread
+	}
+	if ok, _, err := procSetThreadInformation.Call(uintptr(thread), threadPowerThrottling, uintptr(unsafe.Pointer(&state)), unsafe.Sizeof(state)); ok == 0 {
+		return err
+	}
+	return nil
 }
