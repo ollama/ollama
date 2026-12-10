@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"os"
@@ -33,6 +34,7 @@ import (
 	ollamaAuth "github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/cmd/launch"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/hardware"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 	_ "github.com/tkrajina/typescriptify-golang-structs/typescriptify"
@@ -409,7 +411,25 @@ func (s *Server) handleError(w http.ResponseWriter, e error) {
 	json.NewEncoder(w).Encode(map[string]string{"error": e.Error()})
 }
 
-// userAgentTransport is a custom RoundTripper that adds the User-Agent header to all requests
+const clientHardwareHeader = "X-Ollama-Client-Hardware"
+
+// hardwareFor returns the machine model to send to host, or "" if cloud is
+// disabled or host is neither this machine, whose server forwards it on Cloud
+// requests, nor ollama.com.
+func hardwareFor(host string) string {
+	if envconfig.NoCloud() {
+		return ""
+	}
+	if host != "localhost" && host != "ollama.com" {
+		ip := net.ParseIP(host)
+		if ip == nil || !(ip.IsLoopback() || ip.IsUnspecified()) {
+			return ""
+		}
+	}
+	return hardware.Model()
+}
+
+// userAgentTransport sets the User-Agent and hardware headers on every request.
 type userAgentTransport struct {
 	base http.RoundTripper
 }
@@ -418,10 +438,13 @@ func (t *userAgentTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// Clone the request to avoid mutating the original
 	r := req.Clone(req.Context())
 	r.Header.Set("User-Agent", userAgent())
+	if m := hardwareFor(r.URL.Hostname()); m != "" {
+		r.Header.Set(clientHardwareHeader, m)
+	}
 	return t.base.RoundTrip(r)
 }
 
-// httpClient returns an HTTP client that automatically adds the User-Agent header
+// httpClient returns a client that sets the User-Agent and hardware headers.
 func (s *Server) httpClient() *http.Client {
 	return userAgentHTTPClient(10 * time.Second)
 }
@@ -1621,6 +1644,8 @@ func (s *Server) cloudSetting(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Store.SetCloudEnabled(req.Enabled); err != nil {
 		return fmt.Errorf("failed to persist cloud setting: %w", err)
 	}
+	// The hardware header checks this process's cached copy of the setting.
+	envconfig.ReloadServerConfig()
 
 	s.Restart()
 

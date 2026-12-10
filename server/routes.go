@@ -2575,7 +2575,6 @@ func Serve(ln net.Listener) error {
 	schedCtx, schedDone := context.WithCancel(ctx)
 	sched := InitScheduler(schedCtx)
 	s.sched = sched
-	s.modelCaches.Start(ctx)
 
 	slog.Info(fmt.Sprintf("Listening on %s (version %s)", ln.Addr(), version.Version))
 	srvr := &http.Server{
@@ -2612,8 +2611,9 @@ func Serve(ln net.Listener) error {
 	gpus := discover.GPUDevices(ctx, nil)
 	discover.LogDetails(gpus)
 
-	var totalVRAM uint64
+	var totalVRAM, gpuMemory uint64
 	for _, gpu := range gpus {
+		gpuMemory += gpu.TotalMemory
 		totalVRAM += gpu.TotalMemory - envconfig.GpuOverhead()
 	}
 
@@ -2628,6 +2628,11 @@ func Serve(ln net.Listener) error {
 		s.defaultNumCtx = 4096
 	}
 	slog.Info("vram-based default context", "total_vram", format.HumanBytes2(totalVRAM), "default_num_ctx", s.defaultNumCtx)
+
+	// Start after GPU discovery so the first recommendations fetch has VRAM.
+	s.modelCaches.recommendations.memory = discover.GetSystemInfo().TotalMemory
+	s.modelCaches.recommendations.vram = gpuMemory
+	s.modelCaches.Start(ctx)
 
 	err = srvr.Serve(ln)
 	// If server is closed from the signal handler, wait for the ctx to be done

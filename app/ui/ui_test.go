@@ -20,6 +20,8 @@ import (
 	"github.com/ollama/ollama/app/ui/responses"
 	"github.com/ollama/ollama/app/updater"
 	"github.com/ollama/ollama/cmd/launch"
+	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/hardware"
 )
 
 func TestHandlePostApiSettings(t *testing.T) {
@@ -657,6 +659,50 @@ func TestUserAgent(t *testing.T) {
 	t.Logf("User Agent: %s", ua)
 	t.Logf("Parsed - Product: %s, Version: %s, OS: %s, Arch: %s",
 		info.Product, info.Version, info.OS, info.Arch)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUserAgentTransportHardwareHeader(t *testing.T) {
+	t.Cleanup(envconfig.ReloadServerConfig) // runs after HOME is restored
+	t.Setenv("HOME", t.TempDir())
+	envconfig.ReloadServerConfig()
+
+	var got string
+	transport := &userAgentTransport{base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		got = r.Header.Get("X-Ollama-Client-Hardware")
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+	})}
+
+	m := hardware.Model()
+	for _, tt := range []struct {
+		url     string
+		noCloud bool
+		want    string
+	}{
+		{"http://127.0.0.1:11434/api/version", false, m},
+		{"https://ollama.com/api/me", false, m},
+		{"http://gpu.example.com:11434/api/version", false, ""},
+		{"http://127.0.0.1:11434/api/version", true, ""},
+	} {
+		if tt.noCloud {
+			t.Setenv("OLLAMA_NO_CLOUD", "1")
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := transport.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got != tt.want {
+			t.Errorf("%s (noCloud=%v): X-Ollama-Client-Hardware = %q, want %q", tt.url, tt.noCloud, got, tt.want)
+		}
+	}
 }
 
 func TestUserAgentTransport(t *testing.T) {
