@@ -167,6 +167,21 @@ func TestCommandBufferFailureFailsInFlightWork(t *testing.T) {
 	})
 }
 
+func TestCommandBufferFailureDropsPendingDrafts(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		_, s := newFailureTestRunner(t, 1)
+		scope := mlx.NewScope()
+		scope.Attach(mlx.Zeros(mlx.DTypeFloat32, 2))
+		s.pending = []specGroup{{scope: scope}}
+
+		failRound(s, watchdogFailure)
+
+		if s.pending != nil {
+			t.Fatal("pending speculative rounds survived the failure")
+		}
+	})
+}
+
 type closingSpeech struct{ closed bool }
 
 func (s *closingSpeech) Close() { s.closed = true }

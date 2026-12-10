@@ -60,6 +60,10 @@ func (s *batchScheduler) abandon(err error) {
 			s.admitting.reject(err)
 		}
 	})
+	for _, g := range s.pending {
+		g.scope.Close()
+	}
+	s.pending = nil
 	s.admitting = nil
 	s.drafting.reset()
 }
