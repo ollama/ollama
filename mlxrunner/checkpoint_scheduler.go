@@ -1,7 +1,7 @@
 // Completed turns replace their conversation's pending checkpoints, saved after a quiet interval
 // or sooner on shutdown or urgent pressure. Between inference steps, the MLX
 // thread stages bounded, owned chunks; a file worker writes and
-// syncs them before publishing a complete checkpoint. Saved idle state can then
+// closes them before publishing a complete checkpoint. Saved idle state can then
 // be released from RAM. Restore uses read-only mappings to copy checked tensor
 // bytes into independent MLX arrays, yielding between layers. Missing or invalid
 // checkpoints fall back to prompt processing.
@@ -61,13 +61,27 @@ func newRunnerCheckpoints(m *manifest.Manifest) *runnerCheckpoints {
 	if !enabled {
 		return nil
 	}
+	if err := os.MkdirAll(policy.dir, 0o700); err != nil {
+		slog.Warn("Persistent KV cache unavailable", "error", err)
+		return nil
+	}
+	total, _, err := cacheDiskSpace(policy.dir)
+	if err != nil {
+		slog.Warn("Persistent KV cache unavailable", "error", err)
+		return nil
+	}
+	limit := policy.diskBudget(total)
+	if limit < cacheMinDiskSize {
+		slog.Warn("Persistent KV cache disabled: too little space to enable disk paging", "limit", limit, "minimum", cacheMinDiskSize)
+		return nil
+	}
 	return &runnerCheckpoints{
 		manifest:  m,
 		dir:       policy.dir,
 		ready:     make(chan struct{}, 1),
 		stores:    make(map[string]*checkpointCache),
 		idleAge:   policy.idleAge,
-		diskLimit: policy.diskLimit,
+		diskLimit: limit,
 		diskTTL:   policy.diskTTL,
 	}
 }

@@ -24,12 +24,22 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Mock runners still trigger real cache cleanup through the scheduler.
+	cacheDir, err := os.MkdirTemp("", "ollama-server-kv-")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("OLLAMA_KV_CACHE_DIR", cacheDir); err != nil {
+		_ = os.RemoveAll(cacheDir)
+		panic(err)
+	}
 	os.Setenv("OLLAMA_DEBUG", "1")
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	slog.SetDefault(logger)
 	restoreMigrators := compatmigrate.SetMigratorsForTesting(nil)
 	code := m.Run()
 	restoreMigrators()
+	_ = os.RemoveAll(cacheDir)
 	os.Exit(code)
 }
 

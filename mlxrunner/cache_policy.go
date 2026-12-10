@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ollama/ollama/envconfig"
@@ -14,13 +16,13 @@ import (
 // request's working state. Presets change how long saved idle state stays in
 // RAM; all share background writes, disk limits and pressure-driven eviction.
 const (
-	// Automatic disk capacity is 10% of free space plus existing KV files.
-	// Counting existing files keeps the allowance stable as the cache fills.
-	// All builds and models share this allowance. Independently leave
-	// 5% (at least 1 GiB) free; a configured capacity never bypasses that reserve.
-	cacheDiskShare   = 10
-	cacheFreeShare   = 20
-	cacheMinimumFree = int64(1 << 30)
+	// All builds and models share a limit based on total filesystem capacity.
+	cacheDiskPercent = 10
+	// Evict older checkpoints or refuse writes that would cross this reserve.
+	// A configured disk limit never bypasses it.
+	cacheMinFreePercent = 5
+	// At runner startup, disable disk paging if its limit is below 1 GiB.
+	cacheMinDiskSize = int64(1 << 30)
 	// Expire unused disk checkpoints independently of model keep_alive and RAM policy.
 	checkpointDiskTTL      = 24 * time.Hour
 	checkpointReapInterval = 5 * time.Minute
@@ -47,10 +49,11 @@ const (
 )
 
 type cachePolicy struct {
-	dir       string
-	diskTTL   time.Duration
-	diskLimit int64         // zero selects automatic sizing; disabled is handled before opening
-	idleAge   time.Duration // negative retains saved idle RAM until pressure
+	dir         string
+	diskTTL     time.Duration
+	diskLimit   int64         // zero selects percentage sizing; disabled is handled before opening
+	diskPercent int64         // zero selects the default percentage
+	idleAge     time.Duration // negative retains saved idle RAM until pressure
 }
 
 func loadCachePolicy() (cachePolicy, bool, error) {
@@ -66,10 +69,17 @@ func loadCachePolicy() (cachePolicy, bool, error) {
 		return p, false, fmt.Errorf("cache policy must be balanced, lean or warm")
 	}
 	value := envconfig.KvCacheDiskSize()
-	if value != "" {
+	if percent, ok := strings.CutSuffix(value, "%"); ok {
+		n, err := strconv.ParseUint(percent, 10, 7)
+		if err != nil || n > 100 {
+			return p, false, fmt.Errorf("disk-cache percentage must be a whole number from 0%% to 100%%")
+		}
+		enabled = n > 0
+		p.diskPercent = int64(n)
+	} else if value != "" {
 		n, err := format.ParseBytes(value)
 		if err != nil || n < 0 {
-			return p, false, fmt.Errorf("disk-cache size must be a nonnegative size, e.g. 20GiB or a byte count")
+			return p, false, fmt.Errorf("disk-cache size must be nonnegative bytes, a size such as 20GiB, or a percentage such as 10%%")
 		}
 		enabled = n > 0
 		p.diskLimit = n
@@ -91,8 +101,18 @@ func loadCachePolicy() (cachePolicy, bool, error) {
 	return p, enabled, nil
 }
 
-func cacheDiskBudget(total, free, used int64) int64 {
-	// Sparse files can have a logical size larger than the filesystem. Clamp
-	// before adding so they cannot inflate the budget or overflow the sum.
-	return (free + min(used, total-free)) / cacheDiskShare
+func (p cachePolicy) diskBudget(total int64) int64 {
+	if p.diskLimit > 0 {
+		return p.diskLimit
+	}
+	percent := p.diskPercent
+	if percent == 0 {
+		percent = cacheDiskPercent
+	}
+	return diskPercentage(total, percent)
+}
+
+func diskPercentage(total, percent int64) int64 {
+	// Divide before multiplying so large filesystem sizes cannot overflow.
+	return total/100*percent + total%100*percent/100
 }

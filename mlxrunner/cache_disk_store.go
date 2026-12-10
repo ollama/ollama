@@ -25,7 +25,7 @@ type cacheDiskStore struct {
 	root    string
 	dir     string
 	lease   *os.File
-	limit   int64 // configured ceiling; zero selects automatic sizing
+	limit   int64 // resolved byte limit
 	reserve int64
 	ttl     time.Duration
 }
@@ -60,7 +60,10 @@ func openCacheDiskStore(ctx context.Context, root, namespace string, limit int64
 	if err != nil {
 		return nil, err
 	}
-	s := &cacheDiskStore{root: root, dir: dir, limit: limit, ttl: ttl, reserve: max(cacheMinimumFree, total/cacheFreeShare)}
+	if limit == 0 {
+		limit = diskPercentage(total, cacheDiskPercent)
+	}
+	s := &cacheDiskStore{root: root, dir: dir, limit: limit, ttl: ttl, reserve: diskPercentage(total, cacheMinFreePercent)}
 	// Serialize cleanup and the exclusive-to-shared transition with other
 	// openers and namespace GC. Windows cannot downgrade the lease atomically.
 	guard, err := s.lock(ctx)
@@ -227,6 +230,8 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 				}
 			}
 		}
+		// Cleanup is best effort: entries missed by this scan or shutdown are
+		// reconsidered on the next cleanup pass or server start.
 		entries, err := os.ReadDir(base)
 		if err != nil {
 			return false, err
@@ -274,9 +279,6 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 		return false, fmt.Errorf("KV reservations exceed disk budget")
 	}
 	limit := s.limit
-	if limit == 0 {
-		limit = cacheDiskBudget(total, free, used)
-	}
 	required := reserved + bytes
 	if bytes > 0 {
 		// Do not discard useful history for a write that cannot fit even after
@@ -379,7 +381,7 @@ func PruneCache(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s := &cacheDiskStore{root: p.dir, limit: p.diskLimit, ttl: p.diskTTL, reserve: max(cacheMinimumFree, total/cacheFreeShare)}
+	s := &cacheDiskStore{root: p.dir, limit: p.diskBudget(total), ttl: p.diskTTL, reserve: diskPercentage(total, cacheMinFreePercent)}
 	ctx, cancel := context.WithTimeout(ctx, checkpointOpenTimeout)
 	defer cancel()
 	guard, err := s.lock(ctx)
