@@ -8,6 +8,7 @@ import (
 )
 
 func TestRotateTailMatchesGraph(t *testing.T) {
+	skipHeavy(t)
 	withMLXThread(t, func(t *mlxthreadtest.T) {
 		for _, dtype := range []DType{DTypeFloat32, DTypeBFloat16} {
 			for _, shape := range [][5]int{{1, 1, 8, 64, 16}, {2, 5, 3, 48, 24}, {1, 7, 1, 32, 32}, {1, 1100, 64, 16, 8}} {
