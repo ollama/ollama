@@ -21,6 +21,7 @@ import (
 type cloudProxyStream struct {
 	path      string
 	sse       bool
+	terminal  bool
 	responses cloudProxyResponses
 }
 
@@ -65,13 +66,39 @@ func (s *cloudProxyStream) copy(w http.ResponseWriter, src io.Reader) (interrupt
 			if flusher != nil {
 				flusher.Flush()
 			}
-			if s.path == "/v1/responses" && err == nil {
-				s.responses.observe(frame)
+			if !s.terminal && err == nil {
+				s.observe(frame)
 			}
 		}
 		if err == io.EOF {
 			return false, nil
 		}
+	}
+}
+
+// observe inspects only complete frames that were forwarded to the client.
+func (s *cloudProxyStream) observe(frame []byte) {
+	if !s.sse {
+		var record struct {
+			Done bool `json:"done"`
+		}
+		s.terminal = json.Unmarshal(frame, &record) == nil && record.Done
+		return
+	}
+
+	event, data := cloudProxySSEFields(frame)
+	switch s.path {
+	case "/v1/messages":
+		if string(event) == "message_stop" {
+			var message struct {
+				Type string `json:"type"`
+			}
+			s.terminal = json.Unmarshal(data, &message) == nil && message.Type == "message_stop"
+		}
+	case "/v1/responses":
+		s.terminal = s.responses.observe(data)
+	default:
+		s.terminal = bytes.Equal(data, []byte("[DONE]"))
 	}
 }
 
@@ -133,6 +160,10 @@ func (r *cloudProxyFrameReader) readFrame(frame []byte) ([]byte, error) {
 }
 
 func (s *cloudProxyStream) writeError(c *gin.Context, message string) error {
+	if s.terminal {
+		return nil
+	}
+
 	var event string
 	var payload any
 	switch s.path {
@@ -143,9 +174,6 @@ func (s *cloudProxyStream) writeError(c *gin.Context, message string) error {
 		response := anthropic.NewError(http.StatusInternalServerError, message)
 		payload = anthropic.StreamErrorEvent{Type: response.Type, Error: response.Error}
 	case "/v1/responses":
-		if s.responses.terminal {
-			return nil
-		}
 		if !c.Writer.Written() {
 			c.Header("Content-Type", "application/json")
 			c.JSON(http.StatusBadGateway, openai.NewError(http.StatusBadGateway, message))
@@ -176,17 +204,8 @@ func (s *cloudProxyStream) writeError(c *gin.Context, message string) error {
 	return nil
 }
 
-// cloudProxyResponses holds the state needed for a terminal response.failed
-// event while forwarding the upstream SSE bytes as received.
-type cloudProxyResponses struct {
-	response     map[string]json.RawMessage
-	completed    map[int]json.RawMessage
-	nextSequence int
-	terminal     bool
-}
-
-func (s *cloudProxyResponses) observe(frame []byte) {
-	var data []byte
+func cloudProxySSEFields(frame []byte) (event, data []byte) {
+	var hasData bool
 	for frame = bytes.TrimPrefix(frame, []byte("\xef\xbb\xbf")); len(frame) > 0; {
 		line := frame
 		if end := bytes.IndexAny(frame, "\r\n"); end >= 0 {
@@ -194,16 +213,32 @@ func (s *cloudProxyResponses) observe(frame []byte) {
 		} else {
 			frame = nil
 		}
-		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			value, _ = bytes.CutPrefix(value, []byte(" "))
-			if data == nil {
-				data = value[:len(value):len(value)]
-			} else {
+		field, value, _ := bytes.Cut(line, []byte(":"))
+		value = bytes.TrimPrefix(value, []byte(" "))
+		switch string(field) {
+		case "event":
+			event = value
+		case "data":
+			if hasData {
 				data = append(append(data, '\n'), value...)
+			} else {
+				data = value[:len(value):len(value)]
+				hasData = true
 			}
 		}
 	}
+	return event, data
+}
 
+// cloudProxyResponses holds the state needed for a terminal response.failed
+// event while forwarding the upstream SSE bytes as received.
+type cloudProxyResponses struct {
+	response     map[string]json.RawMessage
+	completed    map[int]json.RawMessage
+	nextSequence int
+}
+
+func (s *cloudProxyResponses) observe(data []byte) (terminal bool) {
 	var event struct {
 		Type           string                     `json:"type"`
 		SequenceNumber *int                       `json:"sequence_number"`
@@ -212,7 +247,7 @@ func (s *cloudProxyResponses) observe(frame []byte) {
 		Item           json.RawMessage            `json:"item"`
 	}
 	if json.Unmarshal(data, &event) != nil {
-		return
+		return false
 	}
 	if event.SequenceNumber != nil && *event.SequenceNumber >= s.nextSequence {
 		s.nextSequence = *event.SequenceNumber + 1
@@ -231,8 +266,9 @@ func (s *cloudProxyResponses) observe(frame []byte) {
 			s.completed[*event.OutputIndex] = event.Item
 		}
 	case "response.completed", "response.failed", "response.incomplete":
-		s.terminal = true
+		return true
 	}
+	return false
 }
 
 func (s *cloudProxyResponses) failure(message string) (string, any) {

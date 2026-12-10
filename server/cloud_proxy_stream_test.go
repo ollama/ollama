@@ -23,7 +23,14 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 		sse    = "text/event-stream"
 	)
 	chatRecord := `{"model":"test-model","message":{"role":"assistant","content":"Hel"},"done":false}` + "\n"
+	chatDone := `{"model":"test-model","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}` + "\n"
+	generateRecord := `{"model":"test-model","response":"Hel","done":false}` + "\n"
+	generateDone := `{"model":"test-model","response":"","done":true,"done_reason":"stop"}` + "\n"
 	openAIChunk := `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hel"}}]}` + "\n\n"
+	openAICompletion := `data: {"id":"c1","object":"text_completion","choices":[{"index":0,"text":"Hel"}]}` + "\n\n"
+	openAIDone := "data: [DONE]\n\n"
+	messageStart := "event: message_start\ndata: {\"type\":\"message_start\"}\n\n"
+	messageStop := "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	responseCreated := "event: response.created\n" +
 		`data: {"type":"response.created","sequence_number":3,"response":{"id":"resp_cloud","object":"response","status":"in_progress","model":"test-model","output":[]}}` + "\n\n"
 	responseItemDone := "event: response.output_item.done\n" +
@@ -59,12 +66,36 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			check:       checkNDJSONError(chatRecord),
 		},
 		{
+			name:        "api chat partial done record",
+			path:        "/api/chat",
+			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
+			contentType: ndjson,
+			upstream:    chatRecord + strings.TrimSuffix(chatDone, "\n"),
+			check:       checkNDJSONError(chatRecord),
+		},
+		{
+			name:        "api chat after completion",
+			path:        "/api/chat",
+			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
+			contentType: ndjson,
+			upstream:    chatRecord + chatDone,
+			check:       checkProxyBody(chatRecord + chatDone),
+		},
+		{
 			name:        "api generate",
 			path:        "/api/generate",
 			body:        `{"model":"test-model:cloud","prompt":"hi"}`,
 			contentType: ndjson,
-			upstream:    `{"model":"test-model","response":"Hel","done":false}` + "\n",
-			check:       checkNDJSONError(`{"model":"test-model","response":"Hel","done":false}` + "\n"),
+			upstream:    generateRecord,
+			check:       checkNDJSONError(generateRecord),
+		},
+		{
+			name:        "api generate after completion",
+			path:        "/api/generate",
+			body:        `{"model":"test-model:cloud","prompt":"hi"}`,
+			contentType: ndjson,
+			upstream:    generateRecord + generateDone,
+			check:       checkProxyBody(generateRecord + generateDone),
 		},
 		{
 			name:        "openai chat completions",
@@ -81,6 +112,22 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			contentType: sse,
 			upstream:    openAIChunk + `data: {"id":"c1"`,
 			check:       checkOpenAIError(openAIChunk),
+		},
+		{
+			name:        "openai chat completions partial done frame",
+			path:        "/v1/chat/completions",
+			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: sse,
+			upstream:    openAIChunk + strings.TrimSuffix(openAIDone, "\n"),
+			check:       checkOpenAIError(openAIChunk),
+		},
+		{
+			name:        "openai chat completions after completion",
+			path:        "/v1/chat/completions",
+			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: sse,
+			upstream:    openAIChunk + "data: [DONE]\r\n\r\n",
+			check:       checkProxyBody(openAIChunk + "data: [DONE]\r\n\r\n"),
 		},
 		{
 			name:        "openai chat completions with split CRLF",
@@ -103,21 +150,37 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			path:        "/v1/completions",
 			body:        `{"model":"test-model:cloud","stream":true,"prompt":"hi"}`,
 			contentType: sse,
-			upstream:    `data: {"id":"c1","object":"text_completion","choices":[{"index":0,"text":"Hel"}]}` + "\n\n",
-			check:       checkOpenAIError(`data: {"id":"c1","object":"text_completion","choices":[{"index":0,"text":"Hel"}]}` + "\n\n"),
+			upstream:    openAICompletion,
+			check:       checkOpenAIError(openAICompletion),
+		},
+		{
+			name:        "openai completions after completion",
+			path:        "/v1/completions",
+			body:        `{"model":"test-model:cloud","stream":true,"prompt":"hi"}`,
+			contentType: sse,
+			upstream:    openAICompletion + openAIDone,
+			check:       checkProxyBody(openAICompletion + openAIDone),
 		},
 		{
 			name:        "anthropic messages",
 			path:        "/v1/messages",
 			body:        `{"model":"test-model:cloud","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`,
 			contentType: sse,
-			upstream:    "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
-			check: checkSSEErrorEvent("event: message_start\ndata: {\"type\":\"message_start\"}\n\n", "error", func(t *testing.T, data map[string]any) {
+			upstream:    messageStart,
+			check: checkSSEErrorEvent(messageStart, "error", func(t *testing.T, data map[string]any) {
 				errObj, _ := data["error"].(map[string]any)
 				if data["type"] != "error" || errObj["type"] != "api_error" || !isCloudReadError(errObj["message"]) {
 					t.Errorf("unexpected anthropic error event: %v", data)
 				}
 			}),
+		},
+		{
+			name:        "anthropic messages after completion",
+			path:        "/v1/messages",
+			body:        `{"model":"test-model:cloud","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: sse,
+			upstream:    messageStart + messageStop,
+			check:       checkProxyBody(messageStart + messageStop),
 		},
 		{
 			name:        "openai responses",
