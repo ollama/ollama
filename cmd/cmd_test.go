@@ -2345,11 +2345,18 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("writes directly to a shared store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, true); err != nil {
+		localSrc := filepath.Join(t.TempDir(), "local-blob")
+		if err := os.WriteFile(localSrc, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := createBlob(cmd, client, localSrc, digest, p, true); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
 			t.Fatalf("posts = %d, want 0", bs.posts)
+		}
+		if err := os.WriteFile(localSrc, []byte("overwritten"), 0o644); err != nil {
+			t.Fatal(err)
 		}
 		blob, err := manifest.BlobsPath(digest)
 		if err != nil {
