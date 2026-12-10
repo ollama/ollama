@@ -102,6 +102,12 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	if err != nil {
 		return err
 	}
+	if inv.Config.Architecture() == inkling2Architecture {
+		inv.RawConfig, err = inkling2ContextConfig(inv.RawConfig)
+		if err != nil {
+			return err
+		}
+	}
 	if inv.Config.Architecture() == "KevForDecision" && class.Kind == SourceFloat && class.Quantize == "" {
 		modelConfig.FileType, err = kevFileType(inv)
 		if err != nil {
@@ -134,6 +140,13 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 			return err
 		}
 	}
+	var engramLayer LayerInfo
+	if inv.Config.Architecture() == "DeepseekV41ForCausalLM" {
+		engramLayer, err = importDeepSeekV41EngramMetadata(ctx, modelDir, store)
+		if err != nil {
+			return fmt.Errorf("import DeepSeek V4.1 engram metadata: %w", err)
+		}
+	}
 
 	fn(fmt.Sprintf("importing %s (%d tensors%s)", modelName, len(inv.Tensors), quantizeStatus(class)))
 	layers, err := WriteBlobs(ctx, specs, modelDir, store)
@@ -147,6 +160,9 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 		return err
 	}
 	layers = append(layers, configLayers...)
+	if engramLayer.Name != "" {
+		layers = append(layers, engramLayer)
+	}
 	layers = append(layers, draftLayers...)
 	if configLayer.Digest == "" {
 		configLayer, err = store.WriteBlob(bytes.NewReader(inv.RawConfig), mediaTypeImageJSON, "config.json")

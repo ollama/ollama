@@ -50,8 +50,21 @@ func Classify(inv Inventory, requested string) (Classification, error) {
 		return Classification{}, fmt.Errorf("unsupported fp8 source: tensor %s is F8_E5M2; only F8_E4M3 block-FP8 sources are supported", name)
 	}
 
-	switch detectKind(inv) {
+	kind := detectKind(inv)
+	if inv.Config.Architecture() == inkling2Architecture {
+		kind, err = classifyInkling2Banks(inv, kind)
+		if err != nil {
+			return Classification{}, err
+		}
+		if kind == SourceFloat && requested != "" {
+			return Classification{}, fmt.Errorf("Inkling 2 requires importing the source weights without --quantize (requested %q)", requested)
+		}
+	}
+	switch kind {
 	case SourceFloat:
+		if requested != "" && inv.Config.Architecture() == "Inkling2ForConditionalGenerationMTP" {
+			return Classification{}, fmt.Errorf("Inkling 2 MTP requires importing the draft weights without --draft-quantize (requested %q)", requested)
+		}
 		return Classification{Kind: SourceFloat, Quantize: requested}, nil
 
 	case SourcePrequantized:
@@ -121,6 +134,11 @@ func normalizeRequested(requested string) (string, error) {
 // missing (e.g. a ModelOpt checkpoint without hf_quant_config.json) is still
 // recognized as already-quantized and not mistaken for a float model.
 func detectKind(inv Inventory) SourceKind {
+	// DeepSeek V4.1 mixes published FP4 experts with FP8 projections. Its
+	// E4M3 weights must not take the generic block-FP8 conversion path.
+	if inv.Config.Architecture() == "DeepseekV41ForCausalLM" {
+		return SourcePrequantized
+	}
 	var hasMLXScales, hasPacked, hasPrequantScale, hasFP8Weight bool
 	for name, t := range inv.Tensors {
 		switch {

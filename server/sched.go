@@ -54,10 +54,7 @@ type LlmRequest struct {
 	// explicitly requested.
 	useMMapAuto bool
 
-	// contextShift is a llama-server launch attribute resolved from the
-	// request-level shift option before scheduling.
-	contextShift bool
-	shift        *bool
+	shift *bool
 }
 
 type Scheduler struct {
@@ -170,11 +167,26 @@ func schedulerModelKey(m *Model) string {
 }
 
 func resolveContextShift(shift *bool, m *Model) bool {
+	if !canContextShift(m) {
+		return false
+	}
 	if shift != nil {
 		return *shift
 	}
 
 	return supportsContextShift(m)
+}
+
+// launchContextShift ignores shift:false so that clients with different
+// shift settings share a runner; llm enforces shift:false per request.
+func launchContextShift(shift *bool, m *Model) bool {
+	return resolveContextShift(shift, m) || resolveContextShift(nil, m)
+}
+
+// canContextShift is false for models with a projector: llama-server disables
+// context shift whenever one is loaded, even when explicitly requested.
+func canContextShift(m *Model) bool {
+	return m == nil || len(m.ProjectorPaths) == 0
 }
 
 func supportsContextShift(m *Model) bool {
@@ -209,20 +221,16 @@ func effectiveContext(numCtx, trainCtx int) int {
 	return numCtx
 }
 
-func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
-	if opts.NumCtx < 4 {
-		opts.NumCtx = 4
-	}
-
+func minimumRunnerContextLength(m *Model) int {
 	if m.CheckCapabilities(model.CapabilityVision) == nil || len(m.ProjectorPaths) > 0 {
 		// multimodal models require at least 2048 context
-		opts.NumCtx = max(opts.NumCtx, 2048)
+		return 2048
 	}
+	return 4
+}
 
-	contextShift := false
-	if m.ModelPath != "" {
-		contextShift = resolveContextShift(shift, m)
-	}
+func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
+	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
 
 	req := &LlmRequest{
 		ctx:             c,
@@ -233,7 +241,6 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 		errCh:           make(chan error, 1),
 		numCtxAuto:      numCtxAuto,
 		numBatchAuto:    numBatchAuto,
-		contextShift:    contextShift,
 		shift:           shift,
 	}
 
@@ -296,8 +303,8 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				s.loadedMu.Unlock()
 
 				if runner != nil {
-					if runner.needsReload(ctx, pending) {
-						slog.Debug("reloading", "runner", runner)
+					if reason := runner.reloadReason(ctx, pending); reason != "" {
+						slog.Info("reloading model", "reason", reason, "runner", runner)
 						runnerToExpire = runner
 					} else {
 						// Runner is usable, return it
@@ -489,8 +496,8 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				// do not delete the mismatched loaded runner, or wait for VRAM
 				// convergence.
 				slog.Debug("orphaned runner shutting down", "orphan", runner, "loaded", runnerToUnload)
-				runner.unload()
 				s.loadedMu.Unlock()
+				runner.unload()
 				runner.refMu.Unlock()
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
@@ -498,9 +505,15 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				for _, r := range s.loaded {
 					runnersSnapshot = append(runnersSnapshot, r)
 				}
+				s.loadedMu.Unlock()
 				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
+				// Keep the runner accounted for until Close finishes, without
+				// blocking requests for other loaded models during shutdown.
 				runner.unload()
-				delete(s.loaded, runner.modelKey)
+				s.loadedMu.Lock()
+				if s.loaded[runner.modelKey] == runner {
+					delete(s.loaded, runner.modelKey)
+				}
 				s.loadedMu.Unlock()
 				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 				<-finished
@@ -609,10 +622,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
-			req.contextShift = resolveContextShift(req.shift, req.model)
 
 			config := llamaServerConfigForModel(req.model)
-			config.ContextShift = req.contextShift
+			config.ContextShift = launchContextShift(req.shift, req.model)
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -623,8 +635,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				}
 			}
 		} else {
-			modelName := req.model.ShortName
-			llama, err = mlxrunner.NewClient(modelName, req.opts.NumCtx)
+			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
 		}
 		if err != nil {
 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
@@ -730,7 +741,6 @@ iGPUScan:
 	trainContext := modelTrainContext(f)
 	if effectiveNumCtx := llama.ContextLength(); req.model.ModelPath != "" && effectiveNumCtx > 0 {
 		req.opts.NumCtx = effectiveNumCtx
-		req.contextShift = resolveContextShift(req.shift, req.model)
 	}
 	runnerName := req.model.Runner
 	if req.model.IsMLX() && runnerName == "" {
@@ -756,7 +766,7 @@ iGPUScan:
 		numCtxAuto:      req.numCtxAuto,
 		numBatchAuto:    req.numBatchAuto,
 		useMMapAuto:     req.useMMapAuto,
-		contextShift:    req.contextShift,
+		contextShift:    req.model.ModelPath != "" && launchContextShift(req.shift, req.model),
 		trainContext:    trainContext,
 	}
 	runner.model.Store(req.model)
@@ -764,13 +774,17 @@ iGPUScan:
 	runner.refMu.Lock() // hold lock until running or aborted
 
 	s.loadedMu.Lock()
-	if oldRunner, ok := s.loaded[runner.modelKey]; ok {
-		// Shouldn't happen, but safeguard against leaking a runner
+	oldRunner := s.loaded[runner.modelKey]
+	s.loadedMu.Unlock()
+	if oldRunner != nil {
+		// Shouldn't happen, but safeguard against leaking a runner.
+		// Never wait for refMu or Close while holding loadedMu.
 		slog.Warn("model was still loaded", "old_runner", oldRunner, "new_runner", runner)
 		oldRunner.refMu.Lock()
 		oldRunner.unload()
 		oldRunner.refMu.Unlock()
 	}
+	s.loadedMu.Lock()
 	s.activeLoading = nil
 	s.loaded[runner.modelKey] = runner
 	slog.Info("loaded runners", "count", len(s.loaded))
@@ -1310,7 +1324,16 @@ func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 		if !runnerUsesMmap(r) {
 			continue
 		}
-		if size := modelFileSize(r.model.Load().modelPaths()...); size > 0 {
+		m := r.model.Load()
+		if m == nil {
+			continue
+		}
+		if m.IsMLX() {
+			// MLX host-backed tables are sparsely accessed. Neither their
+			// mapped size nor GPU allocation estimates llama.cpp mmap pressure.
+			continue
+		}
+		if size := modelFileSize(m.modelPaths()...); size > 0 {
 			total += size
 		} else {
 			total += r.totalSize
@@ -1415,6 +1438,11 @@ func (runner *runnerRef) unload() {
 }
 
 func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool {
+	return runner.reloadReason(ctx, req) != ""
+}
+
+// reloadReason returns why the loaded runner cannot serve req, or "" if it can.
+func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) string {
 	slog.Debug("evaluating already loaded", "model", schedulerModelKey(req.model))
 	runner.refMu.Lock()
 	defer runner.refMu.Unlock()
@@ -1425,7 +1453,7 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool 
 	}
 
 	if runner.Options == nil {
-		return true
+		return "runner has no options"
 	}
 
 	// Don't reload runner if num_gpu=-1 was provided
@@ -1446,26 +1474,28 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool 
 		optsNew.NumGPU = -1
 	}
 
-	contextShift := req.contextShift
-	if req.model.ModelPath != "" {
-		contextShift = resolveContextShift(req.shift, req.model)
-	}
-	if runner.contextShift != contextShift {
-		return true
+	if req.model.ModelPath != "" && resolveContextShift(req.shift, req.model) && !runner.contextShift {
+		return "request needs context shift, which the loaded runner was launched without"
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	loaded := runner.model.Load()
-	if loaded == nil ||
-		!reflect.DeepEqual(loaded.AdapterPaths, req.model.AdapterPaths) || // have the adapters changed?
-		!reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths) || // have the projectors changed?
-		(!loaded.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew)) || // have the runner options changed?
-		runner.llama.Ping(ctx) != nil {
-		return true
+	switch {
+	case loaded == nil:
+		return "no model loaded"
+	case !reflect.DeepEqual(loaded.AdapterPaths, req.model.AdapterPaths):
+		return "adapters changed"
+	case !reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths):
+		return "projectors changed"
+	case !loaded.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew):
+		return "runner options changed"
+	}
+	if err := runner.llama.Ping(ctx); err != nil {
+		return "runner did not respond: " + err.Error()
 	}
 
-	return false
+	return ""
 }
 
 // Free memory reporting on GPUs can lag for a while even after the runner
@@ -1738,20 +1768,25 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 
 func (s *Scheduler) unloadAllRunners() {
 	s.loadedMu.Lock()
-	defer s.loadedMu.Unlock()
-
+	runners := make([]llm.LlamaServer, 0, len(s.loaded)+1)
 	if s.activeLoading != nil {
 		slog.Debug("shutting down currently loading runner")
-		s.activeLoading.Close()
+		runners = append(runners, s.activeLoading)
 		s.activeLoading = nil
 	}
-
 	for model, runner := range s.loaded {
 		if runner.llama != nil {
 			slog.Debug("shutting down runner", "model", model)
-			runner.llama.Close()
+			runners = append(runners, runner.llama)
 		}
 	}
+	s.loadedMu.Unlock()
+
+	var stops sync.WaitGroup
+	for _, runner := range runners {
+		stops.Go(func() { runner.Close() })
+	}
+	stops.Wait()
 }
 
 func (s *Scheduler) expireRunner(model *Model) {

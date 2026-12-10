@@ -48,12 +48,14 @@ type prefixCache struct {
 	root          *trieNode   // root of the prefix trie
 	activePath    []*trieNode // current root→leaf path with live MLX arrays
 	caches        []cache.Cache
-	limitBytes    int64 // zero uses the default snapshot budget
-	pagedOutBytes int64 // total bytes in paged-out snapshots across the trie
+	limitBytes    int64  // zero uses the default snapshot budget
+	pagedOutBytes int64  // total bytes in paged-out snapshots across the trie
+	epoch         uint64 // a new session invalidates writes borrowing the live storage
 
 	// draftLookahead is how far the draft caches' entries reference past
 	// their own slot; trie keys pack each token with its look-ahead (see key).
 	draftLookahead int
+	alignPrefill   bool
 }
 
 // pendingSnapshot is a snapshot scheduled to be taken during prefill.
@@ -71,6 +73,7 @@ type cacheSession struct {
 	effInputs []uint32 // inputs' key alphabet, media folds applied
 	items     []mediaItem
 	outputs   []int32
+	prefill   prefillPlan
 
 	caches    []cache.Cache
 	remaining []int32
@@ -108,20 +111,23 @@ func (c *prefixCache) beginScore(inputs []int32, items []mediaItem, peers ...*pr
 }
 
 func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, peers ...*prefixCache) *cacheSession {
+	c.epoch++
 	c.ensureRoot()
 
 	effInputs := effectiveKeyTokens(inputs, items)
-	keys := c.key(effInputs)
+	plan := c.prefillPlan(len(inputs), items)
+	keys := plan.tag(c.key(effInputs))
 	matchPath, matched := findBestMatch(c.root, keys)
 	originalMatched := matched
 
 	// Generation leaves a decode seed; scoring can reuse the full row.
-	if matched > maxReuse {
-		matchPath, matched = findBestMatch(c.root, keys[:maxReuse])
-	}
+	reuse := min(matched, maxReuse)
 	// A match ending inside a non-causal media item resumes before it.
-	if item := insideAtomicItem(items, matched); item != nil {
-		matchPath, matched = findBestMatch(c.root, keys[:item.pos])
+	if item := insideAtomicItem(items, reuse); item != nil {
+		reuse = item.pos
+	}
+	if reuse = plan.restoreOffset(reuse); reuse < matched {
+		matchPath, matched = findBestMatch(c.root, keys[:reuse])
 	}
 
 	// Switch to the matched path, paging in/out as needed.
@@ -129,10 +135,15 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 
 	// switchToPath aligns caches to a common offset
 	prefix := c.minCacheOffset()
+	if plan.restoreOffset(prefix) != prefix {
+		// A partial restore can stop at a split edge inside a batch.
+		c.switchToPath([]*trieNode{c.root}, 0)
+		prefix = 0
+	}
 	var source *prefixCache
 	var shared []*trieNode
 	for _, peer := range peers {
-		path, end := peer.sharedPrefix(keys, min(maxReuse, len(keys)), items)
+		path, end := peer.sharedPrefix(keys, min(maxReuse, len(keys)), items, plan)
 		if end > prefix {
 			source, shared, prefix = peer, path, end
 		}
@@ -141,6 +152,10 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 		c.rewind(0)
 		c.restoreSnapshots(shared, prefix, 0)
 		prefix = c.alignCaches()
+		if plan.restoreOffset(prefix) != prefix {
+			c.freeAll()
+			prefix = 0
+		}
 		// The destination owns its trie and mutable state. Never install the
 		// source's nodes or snapshots in a second store.
 		c.activePath = []*trieNode{c.root}
@@ -160,6 +175,7 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 		inputs:    inputs,
 		effInputs: effInputs,
 		items:     items,
+		prefill:   plan,
 		caches:    c.caches,
 		remaining: remaining,
 	}
@@ -207,6 +223,28 @@ func effectiveKeyTokens(tokens []int32, items []mediaItem) []uint32 {
 	return eff
 }
 
+func (c *prefixCache) prefillPlan(length int, items []mediaItem) prefillPlan {
+	if !c.alignPrefill {
+		return nil
+	}
+	if c.draftLookahead != 0 {
+		panic("prefill alignment requires a draft without look-ahead")
+	}
+	return planPrefill(length, items)
+}
+
+// tag encodes each prefill batch width in the first key of that batch. The
+// upper 32 bits are available when caches have no draft look-ahead. Decode
+// keys stay untagged, so they cannot match the start of a prefill batch.
+func (p prefillPlan) tag(keys []trieKey) []trieKey {
+	start := 0
+	for _, end := range p {
+		keys[start] |= trieKey(end-start) << 32
+		start = end
+	}
+	return keys
+}
+
 // key packs (token i, token i+1) per restorable offset: draft caches
 // pair each slot with the next token, so matching k keys verifies k+1
 // tokens and every match is a valid restore point.
@@ -238,7 +276,7 @@ func (s *cacheSession) storedKeys() []trieKey {
 			eff = append(eff, uint32(t))
 		}
 	}
-	return s.cache.key(eff)
+	return s.prefill.tag(s.cache.key(eff))
 }
 
 // switchToPath transitions from the current active path to a new path,
@@ -299,7 +337,7 @@ func (c *prefixCache) switchToPath(newPath []*trieNode, matched int) {
 // sharedPrefix returns complete saved edges that another slot can restore.
 // Live state and partial edges are not borrowed: recurrent and wrapped sliding
 // caches can only resume at a saved boundary. Missing edges break KV continuity.
-func (c *prefixCache) sharedPrefix(keys []trieKey, maxReuse int, items []mediaItem) ([]*trieNode, int) {
+func (c *prefixCache) sharedPrefix(keys []trieKey, maxReuse int, items []mediaItem, plan prefillPlan) ([]*trieNode, int) {
 	path, matched := findBestMatch(c.root, keys[:maxReuse])
 	end, count := 0, 1
 	for i := 1; i < len(path); i++ {
@@ -307,7 +345,7 @@ func (c *prefixCache) sharedPrefix(keys []trieKey, maxReuse int, items []mediaIt
 		if node.endOffset > matched || !hasAllSnapshots(node, c.caches) {
 			break
 		}
-		if insideAtomicItem(items, node.endOffset) == nil {
+		if plan.restoreOffset(node.endOffset) == node.endOffset && insideAtomicItem(items, node.endOffset) == nil {
 			end, count = node.endOffset, i+1
 		}
 	}
@@ -386,10 +424,7 @@ func (s *cacheSession) schedulePrefillSnapshots(offsets []int) {
 	c := s.cache
 	base := c.minCacheOffset()
 	for _, offset := range offsets {
-		offset -= c.draftLookahead
-		if item := insideAtomicItem(s.items, offset); item != nil {
-			offset = item.pos + item.length
-		}
+		offset = prefillSnapshotOffset(s.items, offset, c.draftLookahead)
 		if offset <= base || offset > len(s.inputs) {
 			continue
 		}
@@ -423,6 +458,14 @@ func (s *cacheSession) schedulePrefillSnapshots(offsets []int) {
 			kv.PrepareSnapshots(prepared)
 		}
 	}
+}
+
+func prefillSnapshotOffset(items []mediaItem, offset, lookahead int) int {
+	offset -= lookahead
+	if item := insideAtomicItem(items, offset); item != nil {
+		return item.pos + item.length
+	}
+	return offset
 }
 
 // attachPrefillSnapshots collects the snapshots captured during prefill and
@@ -601,6 +644,7 @@ func (c *prefixCache) close() {
 	if c == nil {
 		return
 	}
+	c.epoch++
 	nodes := []*trieNode{c.root}
 	for len(nodes) > 0 {
 		n := nodes[len(nodes)-1]
@@ -701,6 +745,171 @@ func (s *cacheSession) close() {
 		}
 		c.activePath[len(c.activePath)-1].lastUsed = time.Now()
 	}
+}
+
+// reclaimColdHistory responds to observed pressure with released owned storage.
+// Removing only a lazy snapshot's possible future copy does not repay pressure.
+func reclaimColdHistory(caches, idle []*prefixCache, bytes int64, preferred map[*trieNode]int) int64 {
+	before := mlx.ActiveMemory()
+	changed := false
+	for int64(before-mlx.ActiveMemory()) < bytes {
+		victim, frontier, ok := chooseColdHistory(caches, idle, preferred, true)
+		// Compression feedback yields checkpoints, but only the physical
+		// headroom target may discard an idle slot's final restore point.
+		// Do not skip that frontier to evict a better incoming match instead.
+		if !ok || frontier {
+			break
+		}
+		applyCacheEviction(caches, victim)
+		changed = true
+	}
+	if changed {
+		mlx.ClearCache()
+	}
+	return int64(before - mlx.ActiveMemory())
+}
+
+// oldestColdHistory selects the oldest eligible checkpoint or inactive leaf.
+// Checkpoint merges must preserve the child's state without allocating. Only
+// after candidates with the same match length are exhausted may an idle slot
+// give up its frontier.
+// Prefer shorter incoming-prefix matches, then older history.
+func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, soft bool) (*prefixCache, *trieNode, bool) {
+	// Soft pressure keeps what the next request resumes from: its matches or,
+	// between requests, each slot's frontier and the checkpoint before it.
+	// Discarding that would not lower the request's peak.
+	keep := func(c *prefixCache, n *trieNode) bool {
+		if preferred != nil {
+			return preferred[n] > 0
+		}
+		last := len(c.activePath) - 1
+		return n == c.activePath[last] || last > 0 && n == c.activePath[last-1]
+	}
+	var owner *prefixCache
+	var oldest *trieNode
+	for _, c := range caches {
+		if c == nil {
+			continue
+		}
+		walkNodes(c.root, func(n *trieNode) bool {
+			if n.parent == nil || len(n.children) > 1 || len(c.activePath) == 0 || n == c.activePath[len(c.activePath)-1] || soft && keep(c, n) {
+				return true
+			}
+			if len(n.children) == 1 {
+				child := n.children[0]
+				for i, layer := range c.caches {
+					var parentSnap, childSnap cache.Snapshot
+					if i < len(n.snapshots) {
+						parentSnap = n.snapshots[i]
+					}
+					if i < len(child.snapshots) {
+						childSnap = child.snapshots[i]
+					}
+					if !cache.CanMergeWithoutCopy(layer, parentSnap, childSnap) {
+						return true
+					}
+				}
+			}
+			if oldest == nil || colderHistory(n, oldest, preferred) {
+				owner, oldest = c, n
+			}
+			return true
+		})
+	}
+	// Keep frontiers ahead of ordinary checkpoints at the same match length.
+	// A shorter matching idle history may yield before a better incoming match.
+	idleSelected := false
+	for _, c := range idle {
+		if len(c.activePath) < 2 {
+			continue
+		}
+		n := c.activePath[len(c.activePath)-1]
+		if len(n.children) != 0 || soft && keep(c, n) {
+			continue
+		}
+		if oldest != nil {
+			if preferred[n] > preferred[oldest] {
+				continue
+			}
+			if preferred[n] == preferred[oldest] && (!idleSelected || !n.lastUsed.Before(oldest.lastUsed)) {
+				continue
+			}
+		}
+		owner, oldest, idleSelected = c, n, true
+	}
+	return owner, oldest, idleSelected
+}
+
+// colderHistory reports whether n should be evicted before than. Sizes only
+// break ties because summing them reads every layer's snapshot.
+func colderHistory(n, than *trieNode, preferred map[*trieNode]int) bool {
+	if c := cmp.Or(cmp.Compare(preferred[n], preferred[than]), n.lastUsed.Compare(than.lastUsed), cmp.Compare(than.endOffset, n.endOffset)); c != 0 {
+		return c < 0
+	}
+	return than.snapshotBytes() < n.snapshotBytes()
+}
+
+// cacheEviction identifies one trie node in the scheduler's stable cache slots.
+// A leader selects it once; every rank applies the same decision.
+type cacheEviction struct {
+	Slot int
+	Path []int
+	Idle bool
+}
+
+func chooseColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, soft bool) (cacheEviction, bool, bool) {
+	owner, oldest, frontier := oldestColdHistory(caches, idle, preferred, soft)
+	if oldest == nil {
+		return cacheEviction{}, false, false
+	}
+	var path []int
+	for n := oldest; n.parent != nil; n = n.parent {
+		path = append(path, slices.Index(n.parent.children, n))
+	}
+	slices.Reverse(path)
+	return cacheEviction{Slot: slices.Index(caches, owner), Path: path, Idle: slices.Contains(idle, owner)}, frontier, true
+}
+
+func evictColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int, soft bool) bool {
+	victim, _, ok := chooseColdHistory(caches, idle, preferred, soft)
+	if ok {
+		applyCacheEviction(caches, victim)
+	}
+	return ok
+}
+
+// applyCacheEviction applies a previously selected victim without consulting
+// this process's pressure, clock or disk. Invalid replay is a scheduler error,
+// not permission to choose a different victim.
+func applyCacheEviction(caches []*prefixCache, victim cacheEviction) {
+	owner := caches[victim.Slot]
+	node := owner.root
+	for _, index := range victim.Path {
+		node = node.children[index]
+	}
+	if node.parent == nil || len(node.children) > 1 {
+		panic("invalid cache eviction")
+	}
+	if len(node.children) == 0 {
+		if i := slices.Index(owner.activePath, node); i >= 0 {
+			owner.activePath = owner.activePath[:i]
+		}
+	}
+	owner.evictNode(node)
+	if len(owner.root.children) == 0 && victim.Idle {
+		owner.freeAll()
+	}
+}
+
+// liveBytes includes unused attention capacity which a write may copy.
+func (c *prefixCache) liveBytes() int {
+	var bytes int
+	mlx.Scoped(func() {
+		for _, kv := range c.caches {
+			bytes += cache.CopyBytes(kv)
+		}
+	})
+	return bytes
 }
 
 // enforceEvictionPolicy evicts eligible nodes until paged-out memory is within limits.
