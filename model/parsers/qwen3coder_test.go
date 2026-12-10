@@ -1208,6 +1208,27 @@ func TestQwen3CoderParserRejectsMalformedParameters(t *testing.T) {
 	}
 }
 
+func TestQwen3CoderParserControlCharactersInParameterValue(t *testing.T) {
+	// A literal NUL (or another character outside the XML 1.0 Char range)
+	// in a parameter value must not reject the whole tool call.
+	raw := "<function=write><parameter=content>a\x00b\x01c\td\ne</parameter></function>"
+
+	parser := Qwen3CoderParser{}
+	parser.Init(nil, nil, nil)
+	_, _, calls, err := parser.Add(toolOpenTag+raw+toolCloseTag, true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(calls))
+	}
+	got, _ := calls[0].Function.Arguments.Get("content")
+	want := "a\uFFFDb\uFFFDc\td\ne"
+	if got != want {
+		t.Errorf("content = %q, want %q", got, want)
+	}
+}
+
 func TestQwenXMLTransform(t *testing.T) {
 	cases := []struct {
 		desc string
