@@ -266,6 +266,11 @@ func (m *AssistantModel) precomputeScaledWeights() {
 // target's caches read-only each step.
 func (m *AssistantModel) NewCaches() []cache.Cache { return nil }
 
+// AttendsTargetHistory reports the re-attendance above: a proposal reads the
+// target's caches, so a verified round's rollback must complete before the
+// next proposal builds, not defer under it.
+func (m *AssistantModel) AttendsTargetHistory() bool { return true }
+
 // Forward keeps each proposal at its row's last committed target position.
 // Cacheless MTP supplies that fixed anchor for every step in the chain.
 func (m *AssistantModel) Forward(b *batch.Batch, targetCaches, _ []cache.Layer) (hidden, auxHidden *mlx.Array) {

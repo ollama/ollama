@@ -57,7 +57,9 @@ type DraftModel interface {
 
 	// Forward consumes b.Hidden (the draft-conditioning state) and returns
 	// its hidden plus the aux hidden that seeds the next step. targetCaches
-	// is read-only, for drafts that attend over the target's history.
+	// is read-only, for drafts that attend over the target's history; such a
+	// draft must report AttendsTargetHistory() true so the runner rolls the
+	// target back before the next proposal reads it.
 	Forward(b *batch.Batch, targetCaches, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array)
 
 	// Unembed projects a hidden state to vocabulary logits.

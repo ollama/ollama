@@ -150,6 +150,27 @@ func CausalConv1D(b *batch.Batch, input *mlx.Array, conv *Conv1d, convTail int, 
 	return out, causalConvTails(b, window, convTail, cfg.splits, L)
 }
 
+// CausalConv1DWindow runs CausalConv1D's forward without its boundary tails
+// and returns the conv window it read — the [B, convTail + L, D] rows, prior
+// state first — for callers that defer their boundary states instead of
+// capturing them: a speculative replay reconstructs each boundary's tail from
+// the window, so the forward slices no tails at all.
+func CausalConv1DWindow(b *batch.Batch, input *mlx.Array, conv *Conv1d, convTail int, opts ...RecurrentOption) (out, window *mlx.Array) {
+	cfg := resolveRecurrentConfig(opts)
+	L := int32(input.Dim(1))
+	window = causalConvInput(b, input, cfg, L)
+	if cfg.convSiLU {
+		if w := depthwiseConvWeight(conv); w != nil {
+			out = mlx.DepthwiseConvSiLU(window, w, conv.Bias, int(L))
+		} else {
+			out = mlx.SiLU(conv.Forward(window))
+		}
+	} else {
+		out = conv.Forward(window)
+	}
+	return out, window
+}
+
 // CausalConvWindow returns a window prefixed with the cached history and the
 // input tails to save at snapshot boundaries. Use it for convolutions whose
 // coefficients depend on the current token.
