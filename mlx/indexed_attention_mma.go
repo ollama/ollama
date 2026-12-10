@@ -215,7 +215,7 @@ const (
 )
 
 // indexedBlockScaledDotProductAttentionMma returns nil when the shape is not
-// one the tensor-unit kernel covers.
+// one the tensor-unit kernel covers or Metal declines the launch.
 func indexedBlockScaledDotProductAttentionMma(q, k, v, blockIndices, queryEnds *Array, blockSize int, scale float32) *Array {
 	if !hasMetalTensorOps() {
 		return nil
@@ -232,7 +232,7 @@ func indexedBlockScaledDotProductAttentionMma(q, k, v, blockIndices, queryEnds *
 		blockIndices.DType() != DTypeInt32 || queryEnds.DType() != DTypeInt32 {
 		return nil
 	}
-	outs := indexedBlockAttentionMma.run(gpuLaunch{
+	outs, ok := indexedBlockAttentionMma.applyMetal(gpuLaunch{
 		dtypes: []gpuDTypeArg{{"InT", q.DType()}},
 		ints: []gpuIntArg{
 			{"D", D},
@@ -253,5 +253,8 @@ func indexedBlockScaledDotProductAttentionMma(q, k, v, blockIndices, queryEnds *
 			FromValue(L), FromValue(queryHeads), FromValue(kvHeads), FromValue(topK), FromValue(keyLength), FromValue(scale),
 		},
 	})
+	if !ok {
+		return nil
+	}
 	return outs[0]
 }

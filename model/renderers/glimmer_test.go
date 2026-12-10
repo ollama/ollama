@@ -94,11 +94,17 @@ func TestGlimmerRenderReasoningStrength(t *testing.T) {
 		{name: "enabled", think: &api.ThinkValue{Value: true}, want: "Reasoning strength: high."},
 		{name: "disabled", think: &api.ThinkValue{Value: false}, want: "Reasoning strength: none."},
 		{name: "level", think: &api.ThinkValue{Value: "medium"}, want: "Reasoning strength: medium."},
+		{name: "none", think: &api.ThinkValue{Value: "none"}, want: "Reasoning strength: none."},
+		{name: "minimal", think: &api.ThinkValue{Value: "minimal"}, want: "Reasoning strength: low."},
+		{name: "xhigh", think: &api.ThinkValue{Value: "xhigh"}, want: "Reasoning strength: max."},
+		{name: "ultra", think: &api.ThinkValue{Value: "ultra"}, want: "Reasoning strength: max."},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := (&GlimmerRenderer{}).Render([]api.Message{{Role: "user", Content: "Hello"}}, nil, tt.think)
+			// Controls resolve against the advertised levels as the server does.
+			think := ResolveThinking(tt.think, ThinkingForRenderer("glimmer"))
+			got, err := (&GlimmerRenderer{}).Render([]api.Message{{Role: "user", Content: "Hello"}}, nil, think)
 			if err != nil {
 				t.Fatal(err)
 			}

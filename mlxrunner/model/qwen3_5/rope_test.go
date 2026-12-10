@@ -17,6 +17,7 @@ import (
 )
 
 func TestRopeReference(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	data, err := os.ReadFile("../../testdata/qwen35_yarn.json")
 	if err != nil {

@@ -163,14 +163,19 @@ func (m *targetModel) embedTokens(ids *mlx.Array) *mlx.Array {
 	return modelRMS(m.Embed.Forward(ids), m.EmbedNorm, m.config.NormEps)
 }
 
+// batchedRequests is the most requests batched short forwards were measured
+// with: early submission and the two-stage head's row bound cover up to this
+// many requests' blocks.
+const batchedRequests = 4
+
 // submitsEarly reports whether a target or draft forward submits work before
 // it finishes building, so Metal executes it while the host builds the rest of
-// the round. It is limited to the decode, verification and proposal rounds it
-// was measured on: one or two requests, short blocks, each past its prompt. The
-// load-time shape check runs at offset zero and evaluates nothing, so it must
-// not queue GPU work.
+// the round. It is limited to the short forwards it was measured on: up to
+// batchedRequests requests, blocks of at most shortTargetRows positions, each
+// past its prompt. The load-time shape check runs at offset zero and evaluates
+// nothing, so it must not queue GPU work.
 func submitsEarly(b *batch.Batch) bool {
-	if b.InputIDs.Dim(0) > 2 || b.InputIDs.Dim(1) > shortTargetRows || !mlx.MetalIsAvailable() {
+	if b.InputIDs.Dim(0) > batchedRequests || b.InputIDs.Dim(1) > shortTargetRows || !mlx.MetalIsAvailable() {
 		return false
 	}
 	return len(b.SeqOffsets) > 0 && !slices.Contains(b.SeqOffsets, 0)

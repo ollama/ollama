@@ -378,6 +378,7 @@ func TestCheckpointSchedulerShutdown(t *testing.T) {
 }
 
 func TestCheckpointGenerationSchedulerRestart(t *testing.T) {
+	stepOneLayer(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	root := t.TempDir()
@@ -1439,4 +1440,59 @@ func maintainTestCheckpoints(p *runnerCheckpoints) {
 		}
 	}
 	p.release(slots, p.maintain(slots))
+}
+
+// stepOneLayer makes each scheduler step restore a single layer, so a test can
+// observe a partial restore.
+func stepOneLayer(t *testing.T) {
+	budget := restoreStepBudget
+	restoreStepBudget = 0
+	t.Cleanup(func() { restoreStepBudget = budget })
+}
+
+func TestCheckpointRestoreStepBudget(t *testing.T) {
+	// A generous budget keeps the test independent of machine speed.
+	budget := restoreStepBudget
+	restoreStepBudget = time.Hour
+	t.Cleanup(func() { restoreStepBudget = budget })
+	root := t.TempDir()
+	ctx := t.Context()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			c := newPrefixCache(checkpointTestCaches())
+			defer c.close()
+			session := c.beginScore([]int32{1, 2, 3}, nil)
+			checkpointTestFeed(c.caches, session.remaining)
+			session.close()
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restore-budget"), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := openCheckpointCache(ctx, store, "restore-budget", c.caches, make(chan struct{}, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.close()
+			if err := d.start(c, c.activePath[len(c.activePath)-1], nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := drainCheckpoint(t, d); err != nil {
+				t.Fatal(err)
+			}
+			c.close()
+			p := d.restore(c, []int32{1, 2, 3, 4}, nil, 3, 0)
+			if p == nil {
+				t.Fatal("saved checkpoint unavailable")
+			}
+			defer p.close(false)
+			scheduler := &batchScheduler{r: &Runner{}}
+			slot := &batchSlot{cache: c, request: &batchRequest{request: request{Ctx: ctx, Tokens: []int32{1, 2, 3, 4}}, restore: p}}
+			scheduler.slots = []*batchSlot{slot}
+			// A restore that fits the budget completes in one step, without
+			// yielding after each layer.
+			if event, done := scheduler.restoreProgress(slot); !done || !event.Restored {
+				t.Fatalf("small restore yielded: done=%v, event=%+v", done, event)
+			}
+		})
+	})
 }

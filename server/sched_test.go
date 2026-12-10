@@ -59,6 +59,22 @@ func TestModelFileSize(t *testing.T) {
 	require.Zero(t, modelFileSize(first, second+"-missing"))
 }
 
+func TestLoadedMmapModelSize(t *testing.T) {
+	loaded := func(m *Model, total, vram uint64, useMmap *bool) *runnerRef {
+		r := &runnerRef{totalSize: total, vramSize: vram, Options: &api.Options{Runner: api.Runner{UseMMap: useMmap}}}
+		r.model.Store(m)
+		return r
+	}
+	noMmap := false
+	s := &Scheduler{loaded: map[string]*runnerRef{
+		"mlx":       loaded(&Model{Config: model.ConfigV2{ModelFormat: "safetensors"}}, 300, 200, nil),
+		"gguf":      loaded(&Model{}, 150, 125, nil),
+		"disabled":  loaded(&Model{}, 900, 0, &noMmap),
+		"unloading": loaded(nil, 500, 400, nil),
+	}}
+	require.Equal(t, uint64(150), s.loadedMmapModelSizeLocked())
+}
+
 func TestSchedLoad(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer done()
