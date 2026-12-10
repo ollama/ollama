@@ -11,6 +11,9 @@ int ollama_xgrammar_dynamic_load(ollama_xgrammar_dynamic_handle* handle, const c
 const char* ollama_xgrammar_dynamic_version(void);
 const char* ollama_xgrammar_dynamic_error(void);
 
+int ollama_xgrammar_dynamic_tool_grammar(const char*, size_t, char*, size_t, size_t*, char**);
+int ollama_xgrammar_dynamic_has_tool_grammar(void);
+
 int ollama_xgrammar_dynamic_compiler_new(
     const char*, size_t, const uint64_t*, size_t, int32_t,
     const int32_t*, size_t, int32_t, int64_t, ollama_xgrammar_compiler**, char**);

@@ -583,6 +583,10 @@ It also might help to tell the model that it is in a loop and can make multiple 
 </Tabs>
 
 
+## Tool-call constraints
+
+Supported local models automatically use constrained tool-call formatting. After the model chooses a tool, Ollama can also use that tool's schema to guide its arguments.
+
 ## Tool calling with streaming
 
 When streaming, gather every chunk of `thinking`, `content`, and `tool_calls`, then return those fields together with any tool results in the follow-up request.

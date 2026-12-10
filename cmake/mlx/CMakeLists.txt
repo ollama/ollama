@@ -110,7 +110,7 @@ endif()
 
 if(NOT OLLAMA_BINARY_XGRAMMAR_LIBRARY)
     include(FetchContent)
-    set(XGRAMMAR_VERSION v0.2.7)
+    set(XGRAMMAR_VERSION v0.2.9)
     FetchContent_Declare(xgrammar
         GIT_REPOSITORY "https://github.com/mlc-ai/xgrammar.git"
         GIT_TAG ${XGRAMMAR_VERSION}

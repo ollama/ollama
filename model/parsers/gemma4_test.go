@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -946,7 +947,7 @@ func TestGemma4ArgsToJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := gemma4ArgsToJSON(tt.input)
+			result := gemma4ArgsToJSON(tt.input, false)
 			if result != tt.expected {
 				t.Errorf("expected %q, got %q", tt.expected, result)
 			}
@@ -1260,14 +1261,14 @@ func TestGemma4Parser_HasThinkingSupport(t *testing.T) {
 }
 
 func TestParseGemma4ToolCall_InvalidRawQuotedEscape(t *testing.T) {
-	_, err := parseGemma4ToolCall(`call:open_file{path:"C:\users\bob\file.txt"}`, nil)
+	_, err := parseGemma4ToolCall(`call:open_file{path:"C:\users\bob\file.txt"}`, nil, false)
 	if err == nil {
 		t.Fatal("expected parseGemma4ToolCall to reject malformed raw-quoted JSON escapes")
 	}
 }
 
 func TestParseGemma4ToolCall_QuotedScalarsStayStrings(t *testing.T) {
-	toolCall, err := parseGemma4ToolCall(`call:foo{n:<|"|>1<|"|>,b:<|"|>true<|"|>,z:<|"|>null<|"|>}`, nil)
+	toolCall, err := parseGemma4ToolCall(`call:foo{n:<|"|>1<|"|>,b:<|"|>true<|"|>,z:<|"|>null<|"|>}`, nil, false)
 	if err != nil {
 		t.Fatalf("parseGemma4ToolCall returned error: %v", err)
 	}
@@ -1289,7 +1290,7 @@ func TestParseGemma4ToolCall_QuotedScalarsStayStrings(t *testing.T) {
 }
 
 func TestParseGemma4ToolCall_UnquotedScalarsKeepStructuredTypes(t *testing.T) {
-	toolCall, err := parseGemma4ToolCall(`call:foo{n:1,b:true,z:null}`, nil)
+	toolCall, err := parseGemma4ToolCall(`call:foo{n:1,b:true,z:null}`, nil, false)
 	if err != nil {
 		t.Fatalf("parseGemma4ToolCall returned error: %v", err)
 	}
@@ -1311,7 +1312,7 @@ func TestParseGemma4ToolCall_UnquotedScalarsKeepStructuredTypes(t *testing.T) {
 }
 
 func TestParseGemma4ToolCall_ReferenceImplementationExample(t *testing.T) {
-	toolCall, err := parseGemma4ToolCall(`call:get_current_temperature{detail_level:0,location:<|"|>Paris, France<|"|>,unit:<|"|>celsius<|"|>}`, nil)
+	toolCall, err := parseGemma4ToolCall(`call:get_current_temperature{detail_level:0,location:<|"|>Paris, France<|"|>,unit:<|"|>celsius<|"|>}`, nil, false)
 	if err != nil {
 		t.Fatalf("parseGemma4ToolCall returned error: %v", err)
 	}
@@ -1391,7 +1392,7 @@ func TestParseGemma4ToolCall_RepairsIssue15315Examples(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseGemma4ToolCall(tt.content, tt.tools)
+			got, err := parseGemma4ToolCall(tt.content, tt.tools, false)
 			if err != nil {
 				t.Fatalf("parseGemma4ToolCall returned error: %v", err)
 			}
@@ -1457,7 +1458,7 @@ func TestParseGemma4ToolCall_RepairsMultipleProperties(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseGemma4ToolCall(tt.content, tt.tools)
+			got, err := parseGemma4ToolCall(tt.content, tt.tools, false)
 			if err != nil {
 				t.Fatalf("parseGemma4ToolCall returned error: %v", err)
 			}
@@ -1476,14 +1477,14 @@ func TestParseGemma4ToolCall_DoesNotRepairNonTerminalUnclosedGemmaString(t *test
 	// this type (the heuristics of where to close are much more complicated)
 	_, err := parseGemma4ToolCall(`call:example{first:<|"|>one,second:<|"|>two<|"|>}`, []api.Tool{
 		gemma4TestStringTool("example", "first", "second"),
-	})
+	}, false)
 	if err == nil {
 		t.Fatal("expected non-terminal unclosed Gemma string to remain unsupported")
 	}
 }
 
 func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
-	got, err := parseGemma4ToolCall(`call:foo{q:"a,b:c"}`, nil)
+	got, err := parseGemma4ToolCall(`call:foo{q:"a,b:c"}`, nil, false)
 	if err != nil {
 		t.Fatalf("parseGemma4ToolCall returned error: %v", err)
 	}
@@ -1567,5 +1568,57 @@ func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 				t.Errorf("error = %q, want it to name the tool", err)
 			}
 		})
+	}
+}
+
+func TestGemma4Parser_ConstrainedCutoffPreservesCompleteCalls(t *testing.T) {
+	var tools api.Tools
+	if err := json.Unmarshal([]byte(`[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","required":["station"],"properties":{"station":{"type":"string","enum":["red","blue"]}}}}}]`), &tools); err != nil {
+		t.Fatal(err)
+	}
+	const call = `<|tool_call>call:lookup{station:<|"|>blue<|"|>}<tool_call|>`
+	for cut := range len(call) + 1 {
+		for split := range cut + 1 {
+			parser := &Gemma4Parser{hasThinkingSupport: true}
+			parser.Init(tools, nil, &api.ThinkValue{Value: false})
+			parser.SetConstrainedToolCalls(true)
+			want := 1
+			if cut == len(call) {
+				want++
+			}
+			_, _, first, err := parser.Add(call+call[:split], false)
+			if err != nil {
+				t.Fatalf("cut %d split %d: %v", cut, split, err)
+			}
+			_, _, last, err := parser.Add(call[split:cut], true)
+			if err != nil || len(first)+len(last) != want {
+				t.Fatalf("cut %d split %d: %d complete calls, want %d, err %v", cut, split, len(first)+len(last), want, err)
+			}
+			for _, c := range append(first, last...) {
+				if station, ok := c.Function.Arguments.Get("station"); !ok || station != "blue" {
+					t.Fatalf("cut %d split %d: unexpected arguments %v", cut, split, c.Function.Arguments)
+				}
+			}
+		}
+	}
+
+	parser := &Gemma4Parser{}
+	parser.Init(tools, nil, nil)
+	parser.SetConstrainedToolCalls(true)
+	parser.Init(tools, nil, nil)
+	_, _, calls, err := parser.Add(`<|tool_call>call:lookup{station:<|"|>`, true)
+	if err != nil || len(calls) != 1 || calls[0].Function.Arguments.String() != `{"station":""}` {
+		t.Fatalf("legacy repair changed: %v, %v", calls, err)
+	}
+}
+
+func TestGemma4Parser_ConstrainedArgumentsKeepLargeIntegers(t *testing.T) {
+	const input = `<|tool_call>call:lookup{record.id :9007199254740993}<tool_call|>`
+	parser := Gemma4Parser{}
+	parser.Init(nil, nil, nil)
+	parser.SetConstrainedToolCalls(true)
+	_, _, calls, err := parser.Add(input, true)
+	if err != nil || len(calls) != 1 || calls[0].Function.Arguments.String() != `{"record.id":9007199254740993}` {
+		t.Fatalf("calls = %v, error = %v", calls, err)
 	}
 }

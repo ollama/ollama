@@ -42,6 +42,11 @@ type Gemma4Parser struct {
 	thinkingEnabled       bool // true when both model supports and user requested thinking
 	contentPrefill        bool // true when the prompt continues assistant content
 	needsChannelNameStrip bool // true when we just entered thinking and need to strip "thought\n"
+	constrainedToolCalls  bool
+}
+
+func (p *Gemma4Parser) SetConstrainedToolCalls(active bool) {
+	p.constrainedToolCalls = active
 }
 
 func (p *Gemma4Parser) HasToolSupport() bool {
@@ -54,6 +59,13 @@ func (p *Gemma4Parser) HasThinkingSupport() bool {
 
 func (p *Gemma4Parser) ThinkingClose() []string {
 	if p.thinkingEnabled && !p.contentPrefill {
+		return []string{gemma4ThinkingCloseTag}
+	}
+	return nil
+}
+
+func (p *Gemma4Parser) ToolCallThinkingClose() []string {
+	if p.state == Gemma4CollectingThinking {
 		return []string{gemma4ThinkingCloseTag}
 	}
 	return nil
@@ -73,6 +85,7 @@ func (p *Gemma4Parser) PreservedTokens() []string {
 func (p *Gemma4Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.callIndex = 0
+	p.constrainedToolCalls = false
 
 	p.contentPrefill = lastMessage != nil && lastMessage.Role == "assistant" && lastMessage.Content != ""
 
@@ -133,9 +146,10 @@ func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string
 	for _, event := range events {
 		switch event := event.(type) {
 		case gemma4EventRawToolCall:
-			toolCall, err := parseGemma4ToolCall(event.content, p.tools)
+			toolCall, err := parseGemma4ToolCall(event.content, p.tools, p.constrainedToolCalls)
 			if err != nil {
-				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", event.content)
+				slog.Warn("gemma4 tool call parsing failed")
+				slog.Debug("gemma4 tool call parsing error", "error", err, "content", event.content)
 				return "", "", nil, err
 			}
 			toolCalls = append(toolCalls, toolCall)
@@ -194,7 +208,9 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	switch p.state {
 	case Gemma4CollectingContent:
 		// Check for thinking open tag
-		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 {
+		toolStart := strings.Index(bufStr, gemma4ToolCallOpenTag)
+		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 &&
+			(!p.constrainedToolCalls || toolStart == -1 || idx < toolStart) {
 			contentBefore := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ThinkingOpenTag):]
 
@@ -210,7 +226,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		}
 
 		// Check for tool call open tag
-		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 {
+		if idx := toolStart; idx != -1 {
 			contentBefore := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ToolCallOpenTag):]
 
@@ -335,12 +351,14 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			return events, true
 		}
 
-		// If done, flush any accumulated tool call content even without closing tag.
-		// The model may hit a stop token before emitting <tool_call|>.
 		if done && len(bufStr) > 0 {
 			p.buffer.Reset()
 			p.state = Gemma4CollectingContent
-			events = append(events, gemma4EventRawToolCall{content: bufStr})
+			// A constrained call must close its frame. Keep the existing
+			// repair path for unconstrained models that omit the closer.
+			if !p.constrainedToolCalls {
+				events = append(events, gemma4EventRawToolCall{content: bufStr})
+			}
 			return events, false
 		}
 
@@ -398,7 +416,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
 // call:NAME{key:value,key:value}
-func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error) {
+func parseGemma4ToolCall(content string, tools []api.Tool, constrained bool) (api.ToolCall, error) {
 	// Expected format: call:NAME{args}
 	if !strings.HasPrefix(content, "call:") {
 		return api.ToolCall{}, errors.New("expected 'call:' prefix")
@@ -414,12 +432,19 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 	toolName := strings.TrimSpace(content[:braceIdx])
 	argsStr := content[braceIdx:]
 
-	// Convert Gemma 4 argument format to JSON
-	jsonStr := gemma4ArgsToJSON(argsStr)
-
-	var args api.ToolCallFunctionArguments
-	if err := json.Unmarshal([]byte(jsonStr), &args); err != nil {
-		repairedArgs, repairErr := repairGemma4ToolCallArgs(argsStr, toolName, tools)
+	decode := func(input string) (api.ToolCallFunctionArguments, error) {
+		raw := []byte(gemma4ArgsToJSON(input, constrained))
+		var args api.ToolCallFunctionArguments
+		if constrained {
+			err := decodeConstrainedToolArguments(raw, &args)
+			return args, err
+		}
+		err := json.Unmarshal(raw, &args)
+		return args, err
+	}
+	args, err := decode(argsStr)
+	if err != nil {
+		repairedArgs, repairErr := repairGemma4ToolCallArgs(argsStr, toolName, tools, decode)
 		if repairErr != nil {
 			return api.ToolCall{}, fmt.Errorf("invalid arguments in call to tool %q: %w", toolName, errors.Join(err, repairErr))
 		}
@@ -435,7 +460,7 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 }
 
 // gemma4ArgsToJSON converts Gemma 4's custom argument format to valid JSON.
-func gemma4ArgsToJSON(s string) string {
+func gemma4ArgsToJSON(s string, constrained bool) string {
 	var quotedStrings []string
 	text := gemma4QuotedStringRe.ReplaceAllStringFunc(s, func(match string) string {
 		submatches := gemma4QuotedStringRe.FindStringSubmatch(match)
@@ -443,7 +468,7 @@ func gemma4ArgsToJSON(s string) string {
 		return "\x00" + string(rune(len(quotedStrings)-1)) + "\x00"
 	})
 
-	text = quoteGemma4BareKeys(text)
+	text = quoteGemma4BareKeys(text, constrained)
 
 	for i, value := range quotedStrings {
 		escaped, _ := json.Marshal(value)
@@ -453,7 +478,7 @@ func gemma4ArgsToJSON(s string) string {
 	return text
 }
 
-func quoteGemma4BareKeys(s string) string {
+func quoteGemma4BareKeys(s string, constrained bool) string {
 	var sb strings.Builder
 	sb.Grow(len(s) + 16)
 
@@ -479,13 +504,17 @@ func quoteGemma4BareKeys(s string) string {
 		i = gemma4SkipSpace(s, i)
 		sb.WriteString(s[spaceStart:i])
 
-		keyEnd := gemma4BareKeyEnd(s, i)
-		if keyEnd > i && keyEnd < len(s) && s[keyEnd] == ':' {
+		keyEnd := gemma4BareKeyEnd(s, i, constrained)
+		colon := keyEnd
+		if constrained {
+			colon = gemma4SkipSpace(s, colon)
+		}
+		if keyEnd > i && colon < len(s) && s[colon] == ':' {
 			sb.WriteByte('"')
 			sb.WriteString(s[i:keyEnd])
 			sb.WriteByte('"')
 			sb.WriteByte(':')
-			i = keyEnd + 1
+			i = colon + 1
 			continue
 		}
 	}
@@ -493,11 +522,14 @@ func quoteGemma4BareKeys(s string) string {
 	return sb.String()
 }
 
-func gemma4BareKeyEnd(s string, start int) int {
+func gemma4BareKeyEnd(s string, start int, constrained bool) int {
 	i := start
 	for i < len(s) {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		// In constrained output the bare-key rule also permits non-ASCII
+		// symbols, except whitespace. These can be quoted as JSON directly.
+		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) || constrained &&
+			(r == '.' || r == '-' || r >= '\u00a1' && !unicode.IsSpace(r))) {
 			break
 		}
 		i += size
@@ -508,12 +540,9 @@ func gemma4BareKeyEnd(s string, start int) int {
 // repairGemma4ToolCallArgs is a best-effort repair after strict parsing fails.
 // For example, if the model emits an unclosed gemma string as the last value,
 // we can repair it by closing it with the gemma string delimiter.
-func repairGemma4ToolCallArgs(argsStr, toolName string, tools []api.Tool) (api.ToolCallFunctionArguments, error) {
+func repairGemma4ToolCallArgs(argsStr, toolName string, tools []api.Tool, decode func(string) (api.ToolCallFunctionArguments, error)) (api.ToolCallFunctionArguments, error) {
 	for _, candidate := range gemma4RepairCandidates(argsStr, toolName, tools) {
-		jsonStr := gemma4ArgsToJSON(candidate)
-
-		var args api.ToolCallFunctionArguments
-		if err := json.Unmarshal([]byte(jsonStr), &args); err == nil {
+		if args, err := decode(candidate); err == nil {
 			return args, nil
 		}
 	}

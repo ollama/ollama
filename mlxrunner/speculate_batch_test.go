@@ -10,7 +10,50 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/sample"
+	"github.com/ollama/ollama/types/model"
 )
+
+func TestAcceptDraftBatchSamplesToolBoundaryBeforeArguments(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tok := newTestTokenizer(t, []int32{7})
+		m := &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: map[int32]int32{1: 2, 2: 0, 0: 3, 3: 4, 4: 5}}}
+		engine, g := testDigitGrammar(t, `{"type":"integer"}`)
+		engine.tokenizer = tok
+		g.selected = &selectedToolGrammar{cursor: toolCallCursor{syntax: &toolCallSyntax{
+			open: "2", arguments: "3", delimiter: "3", end: "5", nameLimit: 1,
+			calls: map[string]model.ToolCallFrame{"0": {
+				Begin: "203", End: "5", Style: "gemma", Schema: []byte(`{"type":"object"}`),
+			}},
+		}}}
+		defer g.selected.close()
+		r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096), grammarEngine: engine}
+		defer r.Sampler.Free()
+		positions := [2]int{}
+		var rounds [2]draftRound
+		drafts := []int32{2, 0, 3, 4}
+		for slot := range rounds {
+			caches := m.NewCaches()
+			defer caches[0].Free()
+			r.Sampler.Add(slot, sample.Options{Temperature: 0}, nil)
+			rounds[slot] = draftRound{
+				s:        &speculationSession{spec: &speculation{r: r, slotID: slot, targets: caches}, drafter: nopDrafter{}},
+				position: &positions[slot], current: sample.Result{Token: mlx.FromValues([]int32{1}, 1)},
+				candidates: &draftCandidates{
+					tokens: mlx.FromValues(drafts, 1, len(drafts)), dist: r.Sampler.Distribution(slot, oneHotLogits(drafts), nil),
+				},
+			}
+		}
+		rounds[0].grammar = g
+		out := r.acceptDrafts(rounds[:])
+		if out[0].err != nil || !slices.Equal(resultIDs(out[0].results), []int32{2, 0, 3}) ||
+			out[0].accepted != 2 || out[0].observed != 2 || positions[0] != 3 || g.selected.setup == nil {
+			t.Fatalf("tool row crossed its grammar boundary: %+v, tokens %v, positions %v", out[0], resultIDs(out[0].results), positions)
+		}
+		if out[1].err != nil || !slices.Equal(resultIDs(out[1].results), []int32{2, 0, 3, 4, 5}) || positions[1] != 5 {
+			t.Fatalf("tool boundary changed the plain row: %+v, positions %v", out[1], positions)
+		}
+	})
+}
 
 func TestAcceptDraftBatch(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {

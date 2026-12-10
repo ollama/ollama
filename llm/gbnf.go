@@ -2,9 +2,10 @@ package llm
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/ollama/ollama/internal/gbnf"
 )
 
 // thinkingGrammar returns a grammar that leaves the text before any of the
@@ -21,15 +22,16 @@ func thinkingGrammar(closings []string, format string) string {
 	}
 	thinking, formatted := prefix+"thinking-", prefix+"format"
 
-	a := newClosingAutomaton(closings)
+	a := gbnf.NewMarkerScan(closings)
 	var b strings.Builder
 	fmt.Fprintf(&b, "root ::= %s0\n", thinking)
-	for state := range a.states {
+	for state := range a.States() {
 		fmt.Fprintf(&b, "%s%d ::=", thinking, state)
 		var matching, terminal []rune
 		next := map[int][]rune{}
-		for _, r := range a.alphabet {
-			to, done := a.next(state, r)
+		for _, r := range a.Alphabet() {
+			to, marker := a.Next(state, r)
+			done := marker >= 0
 			if done {
 				terminal = append(terminal, r)
 			} else if to != 0 {
@@ -41,7 +43,7 @@ func thinkingGrammar(closings []string, format string) string {
 		}
 		// Any other character restarts the search from the empty prefix.
 		fmt.Fprintf(&b, " | %s %s0", gbnfCharClass(matching, true), thinking)
-		for to := range a.states {
+		for to := range a.States() {
 			if rs := next[to]; len(rs) > 0 {
 				fmt.Fprintf(&b, " | %s %s%d", gbnfCharClass(rs, false), thinking, to)
 			}
@@ -53,55 +55,6 @@ func thinkingGrammar(closings []string, format string) string {
 	}
 	b.WriteString(renameGrammarRule(format, "root", formatted))
 	return b.String()
-}
-
-// closingAutomaton is the Aho-Corasick automaton over the closings: each
-// state is a proper prefix of a closing, state 0 the empty one.
-type closingAutomaton struct {
-	closings []string
-	states   []string
-	index    map[string]int
-	alphabet []rune
-}
-
-func newClosingAutomaton(closings []string) *closingAutomaton {
-	a := &closingAutomaton{closings: closings, index: map[string]int{}}
-	add := func(prefix string) {
-		if _, ok := a.index[prefix]; !ok {
-			a.index[prefix] = len(a.states)
-			a.states = append(a.states, prefix)
-		}
-	}
-	add("")
-	for _, closing := range closings {
-		for i := range closing {
-			add(closing[:i])
-		}
-		for _, r := range closing {
-			if !slices.Contains(a.alphabet, r) {
-				a.alphabet = append(a.alphabet, r)
-			}
-		}
-	}
-	slices.Sort(a.alphabet)
-	return a
-}
-
-// next returns the state after reading r in state, or done when the text
-// read so far ends with a closing.
-func (a *closingAutomaton) next(state int, r rune) (to int, done bool) {
-	s := a.states[state] + string(r)
-	for _, closing := range a.closings {
-		if strings.HasSuffix(s, closing) {
-			return 0, true
-		}
-	}
-	for i := range s {
-		if to, ok := a.index[s[i:]]; ok {
-			return to, false
-		}
-	}
-	return 0, false
 }
 
 func gbnfCharClass(rs []rune, negate bool) string {

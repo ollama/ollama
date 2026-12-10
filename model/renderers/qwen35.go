@@ -9,6 +9,13 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func init() {
+	registerToolCallRenderer("qwen3.5", func() toolCallRenderer {
+		return &Qwen35Renderer{isThinking: true, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
+	}, "qwen3.5")
+	registerToolCallRenderer("qwen3.8", func() toolCallRenderer { return newQwen38Renderer() }, "qwen3.5")
+}
+
 const (
 	qwen35ThinkOpenTag  = "<think>"
 	qwen35ThinkCloseTag = "</think>"
@@ -320,13 +327,13 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 						sb.WriteString("\n")
 					}
 
-					sb.WriteString("<tool_call>\n<function=" + toolCall.Function.Name + ">\n")
+					sb.WriteString(xmlToolCallBegin + toolCall.Function.Name + xmlToolCallArgs)
 					for name, value := range toolCall.Function.Arguments.All() {
 						sb.WriteString("<parameter=" + name + ">\n")
 						sb.WriteString(formatToolCallArgument(value))
 						sb.WriteString("\n</parameter>\n")
 					}
-					sb.WriteString("</function>\n</tool_call>")
+					sb.WriteString(xmlToolCallEnd)
 				}
 			}
 
@@ -365,4 +372,8 @@ func (r *Qwen35Renderer) Thinking() *model.Thinking {
 		return &model.Thinking{Values: []any{false, "low", "medium", "xhigh"}, Default: "xhigh"}
 	}
 	return &model.Thinking{Values: []any{false, true}, Default: r.isThinking}
+}
+
+func (*Qwen35Renderer) toolCallFrames(tools []api.Tool) *model.ToolCallFrames {
+	return taggedToolCalls(tools, xmlToolCallTrigger, xmlToolCallBegin, xmlToolCallArgs, xmlToolCallEnd, "qwen_xml")
 }

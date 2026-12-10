@@ -28,6 +28,7 @@ import (
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"golang.org/x/image/webp"
 	"golang.org/x/sync/errgroup"
 
@@ -3342,16 +3343,14 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 	var builtinParser parsers.Parser
 	processedTools := req.Tools
+	var lastMessage *api.Message
+	if len(msgs) > 0 {
+		lastMessage = &msgs[len(msgs)-1]
+	}
 
 	if parserName != "" {
 		builtinParser = parsers.ParserForName(parserName)
 		if builtinParser != nil {
-			// Determine last message for chat prefill
-			var lastMessage *api.Message
-			if len(msgs) > 0 {
-				lastMessage = &msgs[len(msgs)-1]
-			}
-			// Initialize parser and get processed tools
 			processedTools = builtinParser.Init(req.Tools, lastMessage, req.Think)
 		}
 	}
@@ -3381,6 +3380,31 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	requestCtx := c.Request.Context()
+	parserLog := slog.Default()
+	traceTools := m.IsMLX() && len(processedTools) > 0 && parserLog.Enabled(requestCtx, logutil.LevelTrace)
+	if traceTools {
+		parserLog = parserLog.With("tool_request", uuid.NewString())
+		lastRole, assistantPrefill := "", false
+		if lastMessage != nil {
+			lastRole = lastMessage.Role
+			assistantPrefill = lastRole == "assistant" && lastMessage.Content != ""
+		}
+		var think any
+		if req.Think != nil {
+			think = req.Think.Value
+		}
+		parserLog.Log(requestCtx, logutil.LevelTrace, "tool call request",
+			"route", c.FullPath(), "user_agent", c.Request.UserAgent(),
+			"version", version.Version, "model", req.Model, "digest", m.ManifestDigest,
+			"layout", resolveRendererName(m), "parser", parserName,
+			"tools", processedTools,
+			"think", think, "last_role", lastRole, "assistant_prefill", assistantPrefill,
+			"seed", opts.Seed, "num_predict", opts.NumPredict)
+	}
+
+	toolGrammar := prepareChatToolGrammar(m, builtinParser, processedTools, req)
+
 	var thinkTagParser *thinkingparser.Parser
 	openingTag, closingTag := thinkingparser.InferTags(m.Template.Template)
 	if req.Think != nil && req.Think.Bool() && openingTag != "" && closingTag != "" {
@@ -3403,12 +3427,24 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	go func() {
 		defer close(ch)
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
+		ctx, cancel := context.WithCancel(requestCtx)
 		defer cancel()
 
 		var parserErr error
+		var grammarParser interface{ SetConstrainedToolCalls(bool) }
+		if toolGrammar != nil {
+			grammarParser, _ = builtinParser.(interface{ SetConstrainedToolCalls(bool) })
+		}
 
 		thinkingClose, formatFrames := prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
+		if toolGrammar != nil {
+			if parser, ok := builtinParser.(interface{ ToolCallThinkingClose() []string }); ok {
+				thinkingClose = parser.ToolCallThinkingClose()
+			}
+		}
+		if traceTools {
+			parserLog.Log(ctx, logutil.LevelTrace, "tool call decoding", "thinking_close", thinkingClose)
+		}
 		err := r.Completion(ctx, llm.CompletionRequest{
 			Prompt:          prompt,
 			Media:           media,
@@ -3424,6 +3460,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			ToolGrammar:     toolGrammar,
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return
@@ -3450,10 +3487,19 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			}
 
 			if builtinParser != nil {
-				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
+				parserLog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content,
+					"constrained", r.ConstrainedToolCalls, "done", r.Done, "done_reason", res.DoneReason)
 
+				if grammarParser != nil {
+					grammarParser.SetConstrainedToolCalls(r.ConstrainedToolCalls)
+					grammarParser = nil
+				}
 				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done)
 				if err != nil {
+					if toolGrammar != nil && r.ConstrainedToolCalls {
+						parserLog.WarnContext(ctx, "tool call grammar parser error", "model", req.Model, "layout", toolGrammar.Layout, "parser", parserName)
+						parserLog.DebugContext(ctx, "tool call grammar parser error details", "model", req.Model, "parser", parserName, "error", err)
+					}
 					parserErr = err
 					cancel()
 					return
@@ -3467,10 +3513,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.Message.ToolCalls = toolCalls
 
 				if res.Message.Content != "" || res.Message.Thinking != "" || len(res.Message.ToolCalls) > 0 || r.Done || len(res.Logprobs) > 0 {
-					slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
+					parserLog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
 					ch <- res
 				} else {
-					slog.Log(ctx, logutil.LevelTrace, "builtin parser empty output", "parser", parserName)
+					parserLog.Log(ctx, logutil.LevelTrace, "builtin parser empty output", "parser", parserName)
 				}
 				return
 			}
@@ -3521,6 +3567,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			return
 		}
 		if err != nil {
+			if traceTools {
+				parserLog.Log(ctx, logutil.LevelTrace, "tool call completion failed", "error", err)
+			}
 			s.sched.expireRunnersForRuntimeOOM(m, err)
 			var serr api.StatusError
 			if errors.As(err, &serr) {

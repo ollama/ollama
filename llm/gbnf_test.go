@@ -19,41 +19,6 @@ func TestRenameGrammarRule(t *testing.T) {
 	}
 }
 
-// TestClosingAutomatonNext checks that the state after a character is the
-// longest suffix of the text so far that is a proper prefix of a closing, and
-// that the automaton is done exactly when the text ends with a closing. The
-// closings share a prefix and overlap, so a reset to the empty prefix on a
-// mismatch would lose matches.
-func TestClosingAutomatonNext(t *testing.T) {
-	a := newClosingAutomaton([]string{"<|x|>", "<|y|>", "y|>|"})
-	state := 0
-	for _, step := range []struct {
-		r    rune
-		want string
-		done bool
-	}{
-		{r: '<', want: "<"},
-		{r: '|', want: "<|"},
-		{r: '<', want: "<"},
-		{r: '|', want: "<|"},
-		{r: 'y', want: "<|y"},
-		{r: '|', want: "<|y|"},
-		{r: '>', done: true},
-		{r: '|', want: ""},
-		{r: 'y', want: "y"},
-		{r: '|', want: "y|"},
-		{r: '>', want: "y|>"},
-		{r: '<', want: "<"},
-		{r: 'z', want: ""},
-	} {
-		to, done := a.next(state, step.r)
-		if done != step.done || (!done && a.states[to] != step.want) {
-			t.Fatalf("after %q: state %q done %v, want state %q done %v", step.r, a.states[to], done, step.want, step.done)
-		}
-		state = to
-	}
-}
-
 // TestThinkingGrammarRules checks the emitted rules: every prefix state may
 // end the response, completing the closing leads to the renamed format root,
 // the format grammar's other rules keep their names, and the added rules

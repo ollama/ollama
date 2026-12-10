@@ -18,6 +18,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	sampler "github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
+	"github.com/ollama/ollama/model/renderers"
 )
 
 // schemaTag wraps a JSON Schema into the structural tag the MLX client
@@ -172,6 +173,70 @@ func TestPrepareGrammarUnavailable(t *testing.T) {
 	}
 	if statusErr.StatusCode != http.StatusNotImplemented {
 		t.Fatalf("status = %d, want %d", statusErr.StatusCode, http.StatusNotImplemented)
+	}
+}
+
+func TestPrepareToolGrammarUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		engine *grammarEngine
+	}{
+		{name: "missing library"},
+		{name: "closed compiler", engine: &grammarEngine{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{
+				Model:         textOnlyModel{},
+				Tokenizer:     newTestTokenizer(t, []int32{7}),
+				contextLength: 32,
+				grammarEngine: tc.engine,
+			}
+			tag := json.RawMessage(schemaTag(`{"type":"object"}`))
+			req := &request{CompletionRequest: CompletionRequest{
+				Prompt:      "0",
+				Grammar:     string(tag),
+				ToolGrammar: &toolGrammarRequest{},
+			}}
+			err := r.Prepare(req)
+			var matcher *grammar
+			if err == nil {
+				defer req.Grammar.close()
+				matcher, err = req.Grammar.resolve(t.Context())
+			}
+			if err != nil || matcher != nil || len(req.Tokens) == 0 {
+				t.Fatalf("matcher = %v, tokens = %v, error = %v", matcher, req.Tokens, err)
+			}
+		})
+	}
+}
+
+func TestPrepareTextGrammar(t *testing.T) {
+	tools, _ := toolConformanceFixture(t)
+	frames := renderers.ToolCallFramesForRenderer("qwen3.5", tools)
+	pair := newToolConformancePair("qwen3.5", tools, frames)
+	vocab := newToolVocabulary(pair, "OK NO")
+	engine := &grammarEngine{compiler: toolTestCompiler(t, vocab)}
+	for _, word := range []string{"OK", "NO"} {
+		job, err := engine.prepare(nil, `root ::= "OK"`, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer job.close()
+		g, err := job.resolve(t.Context())
+		if err != nil || g == nil {
+			t.Fatalf("text grammar did not compile: %v", err)
+		}
+		if err := vocab.accept(g.m, word, true); (err == nil) != (word == "OK") {
+			t.Fatalf("unexpected matcher result for %q: %v", word, err)
+		}
+	}
+	if _, err := engine.prepare(nil, "root ::= \"OK\"\x00 invalid", nil); err == nil {
+		t.Fatal("accepted a NUL byte in a text grammar")
+	}
+	for _, tools := range []*toolGrammarRequest{nil, {}} {
+		if _, err := engine.prepare(json.RawMessage(schemaTag(`{"const":"OK"}`)), `root ::= "NO"`, tools); err == nil {
+			t.Fatal("accepted conflicting format and grammar fields")
+		}
 	}
 }
 

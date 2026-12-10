@@ -30,6 +30,7 @@ import (
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/xgrammar"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -50,6 +51,14 @@ type Client struct {
 	cmd                 *exec.Cmd
 	stdin               io.WriteCloser
 	closed              bool
+
+	toolGrammarMu sync.Mutex
+	// Most recently used source first.
+	toolGrammars [4]toolGrammarSource
+}
+
+type toolGrammarSource struct {
+	tag, text string
 }
 
 var runnerShutdownTimeout = 5 * time.Second
@@ -121,14 +130,25 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 	}
 }
 
+type toolGrammarRequest struct {
+	Model         string
+	Layout        string
+	Count         int
+	Frames        *model.ToolCallFrames `json:",omitempty"`
+	ThinkingClose []string              `json:",omitempty"`
+}
+
 type CompletionRequest struct {
-	Prompt       string
-	Media        []llm.MediaData
-	Format       json.RawMessage
+	Prompt string
+	Media  []llm.MediaData
+	Format json.RawMessage
+	// Grammar is a plain GBNF grammar.
+	Grammar      string `json:"grammar,omitempty"`
 	Options      api.Options
 	Logprobs     bool
 	TopLogprobs  int
 	JSONDocument bool
+	ToolGrammar  *toolGrammarRequest `json:",omitempty"`
 }
 
 type CompletionResponse struct {
@@ -143,6 +163,8 @@ type CompletionResponse struct {
 	EvalDuration          time.Duration
 
 	Logprobs []llm.Logprob
+
+	ConstrainedToolCalls bool `json:",omitempty"`
 
 	Error *api.StatusError
 }
@@ -241,7 +263,62 @@ func jsonString(s string) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// Completion implements llm.LlamaServer.
+// prepareToolGBNF caches the format for the request's wire layout and thinking
+// mode. The complete tool catalog never participates in this cache.
+func (c *Client) prepareToolGBNF(ctx context.Context, tag json.RawMessage, tools *toolGrammarRequest) (string, error) {
+	c.toolGrammarMu.Lock()
+	defer c.toolGrammarMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	source := string(tag)
+	for i, entry := range c.toolGrammars {
+		if entry.text != "" && entry.tag == source {
+			copy(c.toolGrammars[1:i+1], c.toolGrammars[:i])
+			c.toolGrammars[0] = entry
+			return entry.text, nil
+		}
+	}
+	source, err := parseGrammarInput(tag, true)
+	if err != nil || source == "" {
+		slog.Debug("tool call grammar validation failed", "model", tools.Model, "layout", tools.Layout, "error", err)
+		return "", nil
+	}
+	library, err := mlx.LoadedLibraryPath()
+	if err != nil {
+		slog.Warn("tool calls cannot be constrained because xgrammar is unavailable")
+		return "", nil
+	}
+	text, err := xgrammar.ToolCallGBNF(filepath.Dir(library), source, maxGrammarBytes)
+	if errors.Is(err, xgrammar.ErrToolGrammarUnavailable) {
+		slog.Warn("tool calls cannot be constrained because xgrammar is unavailable")
+		return "", nil
+	}
+	if err != nil || text == "" {
+		slog.Debug("tool call grammar conversion failed", "model", tools.Model, "layout", tools.Layout, "error", err)
+		return "", nil
+	}
+	copy(c.toolGrammars[1:], c.toolGrammars[:])
+	c.toolGrammars[0] = toolGrammarSource{tag: source, text: text}
+	return text, nil
+}
+
+func (c *Client) prepareToolFormat(ctx context.Context, tools *toolGrammarRequest) (string, error) {
+	frames := tools.Frames
+	if len(frames.Calls) == 0 || frames.Open == "" {
+		return "", nil
+	}
+	if frames.Calls[0].Style != "gemma" {
+		return c.prepareToolGBNF(ctx, toolFormatGrammar(frames, tools.ThinkingClose), tools)
+	}
+	text, err := gemmaToolFormatGBNF(frames, tools.ThinkingClose)
+	if err != nil {
+		slog.Debug("tool call grammar conversion failed", "model", tools.Model, "layout", tools.Layout, "error", err)
+		return "", nil
+	}
+	return text, nil
+}
+
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
 		Prompt:       req.Prompt,
@@ -250,6 +327,20 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		Logprobs:     req.Logprobs,
 		TopLogprobs:  req.TopLogprobs,
 		JSONDocument: req.JSONDocument,
+	}
+	if grammar := req.ToolGrammar; grammar != nil && grammar.Frames != nil && !req.JSONDocument && creq.Format == nil {
+		metadata := &toolGrammarRequest{
+			Model: c.modelName, Layout: grammar.Layout, Count: len(grammar.Frames.Calls),
+			Frames: grammar.Frames, ThinkingClose: req.ThinkingClose,
+		}
+		var err error
+		creq.Grammar, err = c.prepareToolFormat(ctx, metadata)
+		if err != nil {
+			return err
+		}
+		if creq.Grammar != "" {
+			creq.ToolGrammar = metadata
+		}
 	}
 	if req.Options != nil {
 		creq.Options = *req.Options
@@ -303,6 +394,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 			EvalCount:             raw.EvalCount,
 			EvalDuration:          raw.EvalDuration,
 			Logprobs:              raw.Logprobs,
+			ConstrainedToolCalls:  raw.ConstrainedToolCalls,
 		}
 
 		fn(cresp)

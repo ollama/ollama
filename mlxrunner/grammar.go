@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
@@ -38,8 +40,10 @@ type grammarEngine struct {
 	// compileMu is the single compile slot: one native compile at a time
 	// bounds the engine's compile threads and memory, and close takes it to
 	// order the compiler's release against in-flight compiles.
-	compileMu sync.Mutex
-	compiler  *xgrammar.Compiler
+	compileMu    sync.Mutex
+	compiler     *xgrammar.Compiler
+	tokenizer    *tokenizer.Tokenizer
+	markerTokens []string
 
 	// words is the width of one packed mask row, ceil(vocab/32).
 	words int
@@ -63,8 +67,12 @@ func newGrammarEngine(logitsWidth int, tokenizer *tokenizer.Tokenizer) *grammarE
 		return nil
 	}
 	pieces := make([]string, logitsWidth)
+	var markerTokens []string
 	for id := range logitsWidth {
 		pieces[id] = tokenizer.Decode([]int32{int32(id)})
+		if strings.Contains(pieces[id], "<") {
+			markerTokens = append(markerTokens, pieces[id])
+		}
 	}
 	stops := slices.DeleteFunc(slices.Clone(tokenizer.EOSTokens()), func(id int32) bool {
 		return id < 0 || int(id) >= logitsWidth
@@ -74,7 +82,7 @@ func newGrammarEngine(logitsWidth int, tokenizer *tokenizer.Tokenizer) *grammarE
 		slog.Warn("Structured output is unavailable", "error", err)
 		return nil
 	}
-	e := &grammarEngine{compiler: compiler}
+	e := &grammarEngine{compiler: compiler, tokenizer: tokenizer, markerTokens: markerTokens}
 	e.initMask(logitsWidth)
 	slog.Info("Structured output initialized", "library", "xgrammar", "version", compiler.Version(), "vocab_size", logitsWidth, "path", compiler.Path())
 	return e
@@ -128,22 +136,53 @@ func (e *grammarEngine) close() {
 
 // prepare parses a request format and, when it asks for structured output,
 // launches and returns the grammar compilation; a format that asks for none
-// returns nil. Safe on a nil subsystem, which reports structured output
-// unavailable.
-func (e *grammarEngine) prepare(format json.RawMessage) (*grammarCompilation, error) {
+// returns nil. Explicit constraints report an unavailable grammar engine.
+func (e *grammarEngine) prepare(format json.RawMessage, input string, tools *toolGrammarRequest) (*grammarCompilation, error) {
 	source, err := parseGrammar(format)
+	if err != nil {
+		return nil, err
+	}
+	if source != "" && (input != "" || tools != nil) {
+		return nil, errors.New("format cannot be combined with grammar")
+	}
+	if tools != nil {
+		if e == nil {
+			slog.Warn("tool calls cannot be constrained because xgrammar is unavailable")
+			return nil, nil
+		}
+		return e.compile(input, tools), nil
+	}
+	if source == "" && input != "" {
+		source, err = textGrammar(input)
+	}
 	if err != nil || source == "" {
 		return nil, err
 	}
 	if e == nil {
 		return nil, api.StatusError{StatusCode: http.StatusNotImplemented, ErrorMessage: "structured output is unavailable"}
 	}
-	return e.compile(source), nil
+	return e.compile(source, nil), nil
+}
+
+// textGrammar adapts the runner's text grammar field to XGrammar's existing
+// compiler ABI. Structured-output formats continue through parseGrammar.
+func textGrammar(source string) (string, error) {
+	if len(source) > maxGrammarBytes || !utf8.ValidString(source) {
+		return "", errors.New("invalid text grammar size or encoding")
+	}
+	if strings.IndexByte(source, 0) >= 0 {
+		return "", errors.New("text grammar contains a NUL byte")
+	}
+	return string(marshalGrammar(&grammarNode{Type: "grammar", Grammar: source})), nil
 }
 
 // parseGrammar returns the format's structural tag, or "" when the format
 // asks for no structured output.
 func parseGrammar(format json.RawMessage) (string, error) {
+	return parseGrammarInput(format, false)
+}
+
+func parseGrammarInput(format json.RawMessage, toolCall bool) (string, error) {
 	switch string(format) {
 	case ``, `null`, `""`:
 		return "", nil
@@ -172,6 +211,16 @@ func parseGrammar(format json.RawMessage) (string, error) {
 				return "", errors.New("invalid format: unexpected end of JSON")
 			}
 			return "", fmt.Errorf("invalid format: %w", err)
+		}
+		if toolCall {
+			if number, ok := token.(json.Number); ok {
+				value, err := number.Float64()
+				// The chat API may already have rounded large schema integers.
+				// Use framing alone rather than enforcing a rounded constraint.
+				if err != nil || math.Abs(value) >= 1<<53 {
+					return "", errors.New("tool schema contains a number outside the safe integer range")
+				}
+			}
 		}
 		delim, isDelim := token.(json.Delim)
 		if depth == 1 && !(isDelim && (delim == '}' || delim == ']')) {
@@ -208,7 +257,51 @@ func parseGrammar(format json.RawMessage) (string, error) {
 	return string(format), nil
 }
 
-func (e *grammarEngine) compile(source string) *grammarCompilation {
+func (e *grammarEngine) compile(source string, tools *toolGrammarRequest) *grammarCompilation {
+	return e.compileAsync(func() (*grammar, error) {
+		if e.compiler == nil {
+			if tools == nil {
+				return nil, errors.New("grammar engine closed")
+			}
+			return nil, nil
+		}
+		var matcher *xgrammar.Matcher
+		var err error
+		if tools == nil {
+			matcher, err = e.compiler.Compile(source)
+		} else {
+			matcher, err = e.compileToolGrammar(source, tools)
+		}
+		if err != nil {
+			if tools != nil {
+				return nil, nil
+			}
+			return nil, api.StatusError{
+				StatusCode:   http.StatusBadRequest,
+				ErrorMessage: fmt.Sprintf("invalid structured output grammar: %v", err),
+			}
+		}
+		if matcher == nil {
+			return nil, nil
+		}
+		g := &grammar{m: matcher}
+		if tools != nil && tools.Frames != nil && tools.Frames.Open != "" && len(tools.Frames.Calls) > 0 {
+			cursor := newToolCallCursor(tools.Frames, tools.ThinkingClose)
+			if len(cursor.syntax.calls) > 0 {
+				// Most vocabularies keep the tool opener separate. In
+				// ordinary text only those with fused openers need to read
+				// the pending sample before starting its forward.
+				mergedOpen := !strings.Contains(cursor.syntax.open, "<") || slices.ContainsFunc(e.markerTokens, func(piece string) bool {
+					return strings.Contains(piece, cursor.syntax.open)
+				})
+				g.selected = &selectedToolGrammar{cursor: cursor, mergedOpen: mergedOpen}
+			}
+		}
+		return g, nil
+	})
+}
+
+func (e *grammarEngine) compileAsync(build func() (*grammar, error)) *grammarCompilation {
 	c := &grammarCompilation{done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
@@ -222,29 +315,38 @@ func (e *grammarEngine) compile(source string) *grammarCompilation {
 		if abandoned {
 			return
 		}
-		if e.compiler == nil {
-			c.err = errors.New("grammar engine closed")
-			return
-		}
-		matcher, err := e.compiler.Compile(source)
-		if err != nil {
-			// A grammar can pass parseGrammar yet be rejected by the engine
-			// (e.g. an empty enum); that is still a request error.
-			c.err = api.StatusError{
-				StatusCode:   http.StatusBadRequest,
-				ErrorMessage: fmt.Sprintf("invalid structured output grammar: %v", err),
-			}
-			return
-		}
+		g, err := build()
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.abandoned {
-			matcher.Close()
+			g.close()
 			return
 		}
-		c.grammar = &grammar{m: matcher}
+		c.grammar, c.err = g, err
 	}()
 	return c
+}
+
+// compileToolGrammar runs under compileMu and before sampling begins.
+func (e *grammarEngine) compileToolGrammar(source string, tools *toolGrammarRequest) (*xgrammar.Matcher, error) {
+	start := time.Now()
+	tag, err := textGrammar(source)
+	var matcher *xgrammar.Matcher
+	if err == nil && source == "" {
+		err = errors.New("missing tool call grammar")
+	}
+	if err == nil {
+		matcher, err = e.compiler.Compile(tag)
+	}
+	if err == nil {
+		slog.Info("tool call grammar", "model", tools.Model, "layout", tools.Layout, "tool_level", "selected",
+			"tools", tools.Count, "grammar_format", "gbnf", "compile", time.Since(start))
+		return matcher, nil
+	}
+	slog.Debug("tool call grammar setup failed", "model", tools.Model, "layout", tools.Layout, "error", err)
+	slog.Warn("tool call grammar", "model", tools.Model, "layout", tools.Layout, "tool_level", "off",
+		"tools", tools.Count, "compile", time.Since(start), "reason", "cannot compile tool grammar")
+	return nil, err
 }
 
 // A grammarCompilation runs concurrently with prompt processing. resolve
@@ -291,10 +393,23 @@ func (c *grammarCompilation) close() {
 	c.grammar = nil
 }
 
+func (c *grammarCompilation) ready() bool {
+	if c == nil {
+		return true
+	}
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // grammar is a request's compiled grammar, the runner's seam to the engine.
 // Methods are safe on a nil grammar, which never constrains.
 type grammar struct {
-	m *xgrammar.Matcher
+	m        *xgrammar.Matcher
+	selected *selectedToolGrammar
 }
 
 // constraining reports whether sampling is currently constrained, read from
@@ -308,6 +423,9 @@ func (g *grammar) constraining() bool {
 func (g *grammar) close() {
 	if g != nil {
 		g.m.Close()
+		if g.selected != nil {
+			g.selected.close()
+		}
 	}
 }
 
@@ -339,6 +457,8 @@ func (e *grammarEngine) accept(grammars []*grammar, committed []int32) []error {
 				errs = make([]error, len(grammars))
 			}
 			errs[i] = fmt.Errorf("grammar: accept sampled token %d: %w", committed[i], err)
+		} else if g.selected != nil && !g.m.Terminated() {
+			g.selected.accept(e, committed[i])
 		}
 	}
 	return errs
@@ -397,13 +517,28 @@ func (e *grammarEngine) mask(grammars []*grammar, logits *mlx.Array, drafts [][]
 func (e *grammarEngine) fill(g *grammar, packed []int32, ids []int32) (bool, error) {
 	constrains := false
 	advanced := 0
+	var selected *xgrammar.Matcher
+	if g.selected != nil {
+		selected = g.selected.matcher
+	}
+	selectedAdvanced, useSelected := 0, selected != nil
 	var walkErr error
 	for i := range len(ids) + 1 {
+		if useSelected && g.m.Terminated() {
+			break
+		}
 		row := packed[i*e.words : (i+1)*e.words]
 		constrained, err := g.m.Fill(row)
 		if err != nil {
 			walkErr = fmt.Errorf("grammar: fill token mask: %w", err)
 			break
+		}
+		if useSelected {
+			constrained, useSelected = g.selected.intersect(row, constrained)
+			if !useSelected && i == 0 {
+				g.selected.close()
+				selected = nil
+			}
 		}
 		if constrained && !slices.ContainsFunc(row, func(w int32) bool { return w != 0 }) {
 			// No token continues this state: fatal at position 0, whose state
@@ -428,9 +563,20 @@ func (e *grammarEngine) fill(g *grammar, packed []int32, ids []int32) (bool, err
 			break
 		}
 		advanced++
+		if useSelected {
+			if selected.Accept(ids[i]) != nil {
+				break
+			}
+			selectedAdvanced++
+		}
 	}
 	if err := g.m.Rollback(advanced); err != nil && walkErr == nil {
 		walkErr = fmt.Errorf("grammar: rollback draft tokens: %w", err)
+	}
+	if selectedAdvanced > 0 {
+		if err := selected.Rollback(selectedAdvanced); err != nil && walkErr == nil {
+			walkErr = fmt.Errorf("tool grammar: rollback draft tokens: %w", err)
+		}
 	}
 	return constrains, walkErr
 }

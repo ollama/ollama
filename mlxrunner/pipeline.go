@@ -115,7 +115,7 @@ func (r *Runner) Prepare(request *request) (err error) {
 
 	// Launched first so the compile overlaps tokenization and media
 	// preparation as well as prefill.
-	grammar, err := r.grammarEngine.prepare(request.Format)
+	grammar, err := r.grammarEngine.prepare(request.Format, request.CompletionRequest.Grammar, request.ToolGrammar)
 	if err != nil {
 		return err
 	}
@@ -354,6 +354,7 @@ func (o *generationOutput) consume(results []sampler.Result) ([]CompletionRespon
 		}
 		response, stopped := o.detok.detokenize(res)
 		if response.Content != "" {
+			response.ConstrainedToolCalls = o.final.ConstrainedToolCalls
 			responses = append(responses, response)
 		}
 		if stopped {
@@ -363,6 +364,7 @@ func (o *generationOutput) consume(results []sampler.Result) ([]CompletionRespon
 	}
 	if done {
 		if out := o.detok.flush(); out.Content != "" {
+			out.ConstrainedToolCalls = o.final.ConstrainedToolCalls
 			responses = append(responses, out)
 		}
 	}
@@ -397,6 +399,11 @@ type pipelinedDecoder struct {
 	// Steps run ahead asynchronously: when one faults, its token is already
 	// forwarded and still has to be returned, so err waits for the next call.
 	err error
+}
+
+func (t *pipelinedDecoder) toolGrammarReady() bool {
+	g := t.grammars[0]
+	return g == nil || g.selected == nil || !g.constraining() || g.selected.ready(t.r.grammarEngine, t.pending.Token)
 }
 
 func (r *Runner) pipelinedDecoder(slotID int, spec *speculationSession, caches []cache.Cache, seed *mlx.Array, position int, layout []any, g *grammar) *pipelinedDecoder {

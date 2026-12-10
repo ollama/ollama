@@ -204,6 +204,11 @@ func MessageFromAPI(msg api.Message) Message {
 	}
 }
 
+type ToolCallGrammar struct {
+	Frames *model.ToolCallFrames
+	Layout string
+}
+
 type CompletionRequest struct {
 	Prompt  string
 	Format  json.RawMessage
@@ -222,6 +227,8 @@ type CompletionRequest struct {
 	// starts in content.
 	ThinkingClose []string
 	FormatFrames  *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
+
+	ToolGrammar *ToolCallGrammar
 
 	// Logprobs specifies whether to include log probabilities in the response
 	Logprobs bool
@@ -295,6 +302,9 @@ type CompletionResponse struct {
 	PromptEvalDuration    time.Duration `json:"prompt_eval_duration"`
 	EvalCount             int           `json:"eval_count"`
 	EvalDuration          time.Duration `json:"eval_duration"`
+
+	// ConstrainedToolCalls reports that the runner applied a tool-call grammar.
+	ConstrainedToolCalls bool `json:"-"`
 
 	// Logprobs contains log probability information if requested
 	Logprobs []Logprob `json:"logprobs,omitempty"`

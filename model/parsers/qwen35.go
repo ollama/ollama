@@ -44,6 +44,10 @@ func (p *Qwen35Parser) HasToolSupport() bool {
 	return true
 }
 
+func (p *Qwen35Parser) SetConstrainedToolCalls(active bool) {
+	p.toolParser.SetConstrainedToolCalls(active)
+}
+
 func (p *Qwen35Parser) HasThinkingSupport() bool {
 	return true
 }
@@ -52,6 +56,11 @@ func (p *Qwen35Parser) ThinkingClose() []string {
 	if p.state == qwen35ParserStateCollectingThinking {
 		return []string{qwen35ThinkingCloseTag}
 	}
+	return nil
+}
+
+func (*Qwen35Parser) ToolCallThinkingClose() []string {
+	// A tool opener can end Qwen reasoning without an explicit </think>.
 	return nil
 }
 
@@ -113,19 +122,17 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 	for _, event := range events {
 		switch event := event.(type) {
 		case qwen35EventContent:
-			parsedContent, _, parsedCalls, err := p.toolParser.Add(event.content, done)
-			if err != nil {
-				slog.Warn("qwen3.5 tool call parsing failed", "error", err)
-				return "", "", nil, err
-			}
-			contentSb.WriteString(parsedContent)
-			calls = append(calls, parsedCalls...)
+			contentSb.WriteString(event.content)
 		case qwen35EventThinkingContent:
 			thinkingSb.WriteString(event.content)
 		}
 	}
 
-	return contentSb.String(), thinkingSb.String(), calls, nil
+	content, _, calls, err = p.toolParser.Add(contentSb.String(), done)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return content, thinkingSb.String(), calls, nil
 }
 
 func (p *Qwen35Parser) parseEvents() []qwen35Event {
@@ -211,6 +218,18 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 			p.trimLeadingThinkingSpace = false
 		}
 
+		if p.toolParser.constrainedToolCalls {
+			if thought, call, ok := strings.Cut(acc, qwen35ToolCallOpenTag); ok && !strings.Contains(thought, qwen35ThinkingCloseTag) {
+				p.buffer.Reset()
+				p.buffer.WriteString(qwen35ToolCallOpenTag)
+				p.buffer.WriteString(call)
+				p.state = qwen35ParserStateCollectingContent
+				if thought = strings.TrimRightFunc(thought, unicode.IsSpace); thought != "" {
+					events = append(events, qwen35EventThinkingContent{content: thought})
+				}
+				return events, true
+			}
+		}
 		if strings.Contains(acc, qwen35ThinkingCloseTag) {
 			thinking, remaining := p.splitAtTag(qwen35ThinkingCloseTag, true)
 			if len(thinking) > 0 {

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/big"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -21,6 +23,11 @@ type qwenParserState int
 const (
 	toolOpenTag  = "<tool_call>"
 	toolCloseTag = "</tool_call>"
+
+	qwenFunctionOpen   = "<function="
+	qwenFunctionClose  = "</function>"
+	qwenParameterOpen  = "<parameter="
+	qwenParameterClose = "</parameter>"
 )
 
 const (
@@ -29,10 +36,13 @@ const (
 )
 
 type Qwen3CoderParser struct {
-	state     qwenParserState
-	acc       strings.Builder
-	tools     []api.Tool
-	callIndex int
+	state                qwenParserState
+	acc                  strings.Builder
+	tools                []api.Tool
+	callIndex            int
+	toolScan             int
+	parameter            bool
+	constrainedToolCalls bool
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -57,7 +67,14 @@ func (p *Qwen3CoderParser) PreservedTokens() []string {
 func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.callIndex = 0
+	p.constrainedToolCalls = false
 	return tools // Qwen doesn't modify tools
+}
+
+// SetConstrainedToolCalls lets the parser trust the grammar's parameter
+// boundaries, even for arguments that have no declared type.
+func (p *Qwen3CoderParser) SetConstrainedToolCalls(active bool) {
+	p.constrainedToolCalls = active
 }
 
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
@@ -71,6 +88,9 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 				events = append(events, qwenEventContent{content: p.acc.String()})
 			}
 		case qwenParserState_CollectingToolContent:
+			if p.constrainedToolCalls {
+				break
+			}
 			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
 		}
 		p.acc.Reset()
@@ -82,9 +102,16 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 	for _, event := range events {
 		switch event := event.(type) {
 		case qwenEventRawToolCall:
-			toolCall, err := parseToolCall(event, p.tools)
+			var toolCall api.ToolCall
+			var err error
+			if p.constrainedToolCalls {
+				toolCall, err = p.parseConstrainedToolCall(event)
+			} else {
+				toolCall, err = parseToolCall(event, p.tools)
+			}
 			if err != nil {
-				slog.Warn("qwen tool call parsing failed", "error", err)
+				slog.Warn("qwen tool call parsing failed")
+				slog.Debug("qwen tool call parsing error", "error", err)
 				return "", "", nil, err
 			}
 			toolCall.Function.Index = p.callIndex
@@ -164,6 +191,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			p.acc.Reset()
 			p.acc.WriteString(after)
 			p.state = qwenParserState_CollectingToolContent
+			p.toolScan, p.parameter = 0, false
 			return events, true
 		} else if overlap := overlap(p.acc.String(), toolOpenTag); overlap > 0 {
 			// we found a partial tool open tag, so we can emit the unambiguous part,
@@ -195,29 +223,227 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			return events, false
 		}
 	case qwenParserState_CollectingToolContent:
-		if strings.Contains(p.acc.String(), toolCloseTag) {
-			split := strings.SplitN(p.acc.String(), toolCloseTag, 2)
-			before := split[0]
-			if len(before) == 0 {
-				slog.Warn("qwen tool call closing tag found but no content before it")
-			}
-			// remove any whitespace between the tool call and any content after it
-			after := strings.TrimLeftFunc(split[1], unicode.IsSpace)
-			p.acc.Reset()
-			p.acc.WriteString(after)
-			events = append(events, qwenEventRawToolCall{raw: before})
-			p.state = qwenParserState_LookingForToolStart
-			return events, true
+		var end int
+		if p.constrainedToolCalls {
+			end = p.toolEnd()
 		} else {
-			// note that we don't need to check the overlap here because we only plan
-			// on parsing the tool call once we see the full closing tag. We don't
-			// stream back the unparsed tool content, so there's no need to be eager
-			// here
+			end = strings.Index(p.acc.String(), toolCloseTag)
+		}
+		if end == 0 && !p.constrainedToolCalls {
+			slog.Warn("qwen tool call closing tag found but no content before it")
+		}
+		if end < 0 {
 			return events, false
 		}
+		raw := p.acc.String()
+		after := strings.TrimLeftFunc(raw[end+len(toolCloseTag):], unicode.IsSpace)
+		p.acc.Reset()
+		p.acc.WriteString(after)
+		p.state = qwenParserState_LookingForToolStart
+		return []qwenEvent{qwenEventRawToolCall{raw: raw[:end]}}, true
 	default:
 		panic("unreachable")
 	}
+}
+
+// toolEnd scans each chunk once, retaining an incomplete tag across chunks.
+// Inside a parameter only its own closing tag has syntactic meaning.
+func (p *Qwen3CoderParser) toolEnd() int {
+	raw := p.acc.String()
+	for p.toolScan < len(raw) {
+		rest := raw[p.toolScan:]
+		if p.parameter {
+			i := strings.Index(rest, qwenParameterClose)
+			if i < 0 {
+				p.toolScan = len(raw) - overlap(rest, qwenParameterClose)
+				return -1
+			}
+			p.toolScan += i + len(qwenParameterClose)
+			p.parameter = false
+			continue
+		}
+		i := strings.IndexByte(rest, '<')
+		if i < 0 {
+			p.toolScan = len(raw)
+			return -1
+		}
+		p.toolScan += i
+		rest = raw[p.toolScan:]
+		switch {
+		case strings.HasPrefix(rest, toolCloseTag):
+			return p.toolScan
+		case strings.HasPrefix(rest, qwenParameterOpen):
+			n := strings.IndexByte(rest, '>')
+			if n < 0 {
+				return -1
+			}
+			p.toolScan += n + 1
+			p.parameter = true
+		case strings.HasPrefix(toolCloseTag, rest), strings.HasPrefix(qwenParameterOpen, rest):
+			return -1
+		default:
+			p.toolScan++
+		}
+	}
+	return -1
+}
+
+// parseConstrainedToolCall reads Qwen's XML-like call syntax without decoding parameter
+// values as XML. A value can contain arbitrary text up to </parameter>.
+func (p *Qwen3CoderParser) parseConstrainedToolCall(raw qwenEventRawToolCall) (api.ToolCall, error) {
+	name, rest, ok := qwenTagName(strings.TrimSpace(raw.raw), qwenFunctionOpen)
+	if !ok {
+		return api.ToolCall{}, fmt.Errorf("qwen: invalid function opening tag")
+	}
+	args := api.NewToolCallFunctionArguments()
+	tool, _ := toolByName(p.tools, name)
+	for {
+		rest = strings.TrimSpace(rest)
+		if rest == qwenFunctionClose {
+			return api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: args}}, nil
+		}
+
+		key, body, ok := qwenTagName(rest, qwenParameterOpen)
+		if !ok {
+			return api.ToolCall{}, fmt.Errorf("qwen: expected a parameter or function close in %q", name)
+		}
+		value, tail, ok := strings.Cut(body, qwenParameterClose)
+		if !ok {
+			return api.ToolCall{}, fmt.Errorf("qwen: unterminated parameter %q", key)
+		}
+		var prop api.ToolProperty
+		if tool != nil {
+			prop, _ = tool.Function.Parameters.Properties.Get(key)
+		}
+		args.Set(key, parseQwenParameter(value, prop))
+		rest = tail
+	}
+}
+
+func qwenTagName(s, open string) (name, rest string, ok bool) {
+	if tail, found := strings.CutPrefix(s, open); found {
+		name, rest, ok = strings.Cut(tail, ">")
+		return name, rest, ok && name != ""
+	}
+	return "", "", false
+}
+
+func qwenParameterTypes(prop api.ToolProperty) api.PropertyType {
+	options := prop.AnyOf
+	if len(options) == 0 && len(prop.Type) == 0 {
+		options = qwenParameterOptions(prop, "oneOf")
+	}
+	if len(options) == 0 {
+		return prop.Type
+	}
+	var types api.PropertyType
+	for _, option := range options {
+		types = append(types, option.Type...)
+	}
+	return types
+}
+
+func qwenParameterOptions(prop api.ToolProperty, keyword string) []api.ToolProperty {
+	composite, ok := prop.Extra[keyword]
+	if !ok {
+		return nil
+	}
+	raw, err := json.Marshal(composite)
+	if err != nil {
+		return nil
+	}
+	var options []api.ToolProperty
+	if json.Unmarshal(raw, &options) != nil {
+		return nil
+	}
+	return options
+}
+
+func parseQwenParameter(value string, prop api.ToolProperty) any {
+	value = trimQwenParameterFrame(value)
+	if literal, ok := qwenParameterLiteral(value, prop); ok {
+		return literal
+	}
+	types := qwenParameterTypes(prop)
+	if len(types) == 1 && types[0] == "string" {
+		if len(prop.Enum) > 0 {
+			return strings.TrimSpace(value)
+		}
+		return value
+	}
+	if strings.TrimSpace(value) == "None" {
+		for _, typ := range types {
+			if typ == "null" {
+				return nil
+			}
+		}
+	}
+	return parseConstrainedQwenValue(value, types)
+}
+
+func qwenParameterLiteral(value string, prop api.ToolProperty) (any, bool) {
+	trimmed := strings.TrimSpace(value)
+	matches := func(literal any) bool {
+		if text, ok := literal.(string); ok {
+			return text == value || text == trimmed
+		}
+		if literal == nil && trimmed == "None" {
+			return true
+		}
+		raw, err := json.Marshal(literal)
+		if err != nil {
+			return false
+		}
+		if string(raw) == trimmed {
+			return true
+		}
+		return equalQwenNumbers(string(raw), trimmed)
+	}
+	if literal, ok := prop.Extra["const"]; ok && matches(literal) {
+		return literal, true
+	}
+	for _, literal := range prop.Enum {
+		if matches(literal) {
+			return literal, true
+		}
+	}
+	for _, option := range prop.AnyOf {
+		if literal, ok := qwenParameterLiteral(value, option); ok {
+			return literal, true
+		}
+	}
+	for _, key := range []string{"oneOf", "allOf"} {
+		for _, option := range qwenParameterOptions(prop, key) {
+			if literal, ok := qwenParameterLiteral(value, option); ok {
+				return literal, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// The grammar compiler may normalize a schema number's spelling. Compare
+// exact values so function-mode fallback cannot round a different argument
+// to the schema literal.
+func equalQwenNumbers(literal, sampled string) bool {
+	const maxLiteralBytes, maxExponent = 128, 1024
+	if len(literal) > maxLiteralBytes || len(sampled) > maxLiteralBytes || !json.Valid([]byte(sampled)) {
+		return false
+	}
+	for _, value := range []string{literal, sampled} {
+		if i := strings.IndexAny(value, "eE"); i >= 0 {
+			exponent, err := strconv.ParseInt(value[i+1:], 10, 16)
+			if err != nil || exponent < -maxExponent || exponent > maxExponent {
+				return false
+			}
+		}
+	}
+	want, ok := new(big.Rat).SetString(literal)
+	if !ok {
+		return false
+	}
+	got, ok := new(big.Rat).SetString(sampled)
+	return ok && want.Cmp(got) == 0
 }
 
 type XMLFunctionCall struct {
@@ -415,6 +641,57 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// to parse the value as a python literal, but we purposefully don't support
 	// that
 	return raw
+}
+
+func trimQwenParameterFrame(raw string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(raw, "\n"), "\n")
+}
+
+func parseConstrainedQwenValue(raw string, types api.PropertyType) any {
+	value := strings.TrimSpace(raw)
+	parsed := parseTypedToolValue(value, types)
+	switch parsed.(type) {
+	case int, int64, float64:
+		if slices.Contains(types, "integer") {
+			if _, err := strconv.ParseInt(value, 10, 64); err == nil {
+				return parsed
+			}
+		}
+		exact, _ := decodeToolArgumentValue([]byte(value))
+		if number, ok := exact.(json.Number); ok {
+			return number
+		}
+		if number, err := strconv.ParseFloat(value, 64); err == nil && (math.IsNaN(number) || math.IsInf(number, 0)) {
+			return raw
+		}
+	case []any, map[string]any:
+		if exact, err := decodeToolArgumentValue([]byte(value)); err == nil {
+			return exact
+		}
+	case string:
+		// A valid JSON number or container can exceed float64 even
+		// though the matcher permits it.
+		if len(types) == 0 {
+			return raw
+		}
+		exact, _ := decodeToolArgumentValue([]byte(value))
+		switch v := exact.(type) {
+		case json.Number:
+			if slices.Contains(types, "number") || slices.Contains(types, "integer") && !strings.ContainsAny(value, ".eE") {
+				return v
+			}
+		case []any:
+			if slices.Contains(types, "array") {
+				return v
+			}
+		case map[string]any:
+			if slices.Contains(types, "object") {
+				return v
+			}
+		}
+		return raw
+	}
+	return parsed
 }
 
 var (
