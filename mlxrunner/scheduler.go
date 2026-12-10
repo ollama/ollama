@@ -1262,6 +1262,11 @@ func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthCont
 	var slots []*batchSlot
 	var sessions []*dflashDraftSession
 	var current []*mlx.Array
+	// When every lane cuts and none verifies packed, cutRounds keeps at most
+	// batchDraftCap drafts, so only that prefix is projected and selected.
+	// The forward still runs every mask: their count changes a bidirectional
+	// draft.
+	capped := true
 	for _, slot := range ready {
 		d, ok := slot.request.decoder.(*speculativeDecoder)
 		if !ok || d.inner != nil || !d.s.enabled ||
@@ -1277,11 +1282,16 @@ func (s *batchScheduler) proposeDFlash(ready []*batchSlot, controller *depthCont
 		slots = append(slots, slot)
 		sessions = append(sessions, session)
 		current = append(current, d.current.Token)
+		capped = capped && d.s.cutsDrafts() && !d.s.verifiesPacked()
 	}
 	if len(slots) < 2 {
 		return nil
 	}
-	candidates := proposeDFlashBatch(sessions, current, depth)
+	selected := depth
+	if capped {
+		selected = min(depth, batchDraftCap)
+	}
+	candidates := proposeDFlashBatch(sessions, current, depth, selected)
 	logutil.Trace("mlx batch draft", "rows", len(slots), "depth", depth)
 	bySlot := make(map[*batchSlot]*draftCandidates, len(slots))
 	for i, slot := range slots {
