@@ -1956,10 +1956,13 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return nil
 	}
 
-	return s.streamIncompleteError("response", scanner)
+	return s.streamIncompleteError(ctx, "response", scanner)
 }
 
-func (s *llamaServerRunner) streamIncompleteError(label string, scanner *bufio.Scanner) error {
+func (s *llamaServerRunner) streamIncompleteError(ctx context.Context, label string, scanner *bufio.Scanner) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := scanner.Err(); err != nil {
 		if err := llamaServerStreamLimitError(label, err); err != nil {
 			return err
@@ -2298,7 +2301,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		return nil
 	}
 
-	return s.streamIncompleteError("chat response", scanner)
+	return s.streamIncompleteError(ctx, "chat response", scanner)
 }
 
 type llamaServerToolCallAccumulator struct {
