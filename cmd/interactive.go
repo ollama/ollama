@@ -652,9 +652,36 @@ func normalizeFilePath(fp string) string {
 		"\\@", "@", // Escaped at sign
 		"\\!", "!", // Escaped exclamation
 		"\\'", "'", // Escaped single quote
-		"\\"", "\\"", // Escaped double quote
+		"\\\"", "\\\"", // Escaped double quote
 		"%20", " ", // URL encoded space
 	).Replace(fp)
+}
+
+func unescapeInput(input string) string {
+	return strings.NewReplacer(
+		"\\ ", " ", // Escaped space
+		"\\(", "(", // Escaped left parenthesis
+		"\\)", ")", // Escaped right parenthesis
+		"\\[", "[", // Escaped left square bracket
+		"\\]", "]", // Escaped right square bracket
+		"\\{", "{", // Escaped left curly brace
+		"\\}", "}", // Escaped right curly brace
+		"\\$", "$", // Escaped dollar sign
+		"\\&", "&", // Escaped ampersand
+		"\\;", ";", // Escaped semicolon
+		"\\'", "'", // Escaped single quote
+		"\\\\", "\\", // Escaped backslash
+		"\\*", "*", // Escaped asterisk
+		"\\?", "?", // Escaped question mark
+		"\\~", "~", // Escaped tilde
+		"\\#", "#", // Escaped hash
+		"\\%", "%", // Escaped percent
+		"\\@", "@", // Escaped at sign
+		"\\!", "!", // Escaped exclamation
+		"\\'", "'", // Escaped single quote
+		"\\\"", "\\\"", // Escaped double quote
+		"%20", " ", // URL encoded space
+	).Replace(input)
 }
 
 func extractFileNames(input string) []string {
