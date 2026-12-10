@@ -28,14 +28,16 @@ func Execute(args []string) error {
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
 
 	var (
-		modelName   string
-		port        int
-		contextHint int
-		parentPipe  bool
+		modelName      string
+		manifestDigest string
+		port           int
+		contextHint    int
+		parentPipe     bool
 	)
 
 	flagSet := flag.NewFlagSet("mlxrunner", flag.ExitOnError)
 	flagSet.StringVar(&modelName, "model", "", "Model name")
+	flagSet.StringVar(&manifestDigest, "manifest-digest", "", "Expected digest of the selected model manifest")
 	flagSet.IntVar(&port, "port", 0, "Port to listen on")
 	flagSet.IntVar(&contextHint, "ctx-size", 0, "Context size for automatic parallelism estimation")
 	flagSet.BoolVar(&parentPipe, "parent-pipe", false, "Stop when the parent closes stdin")
@@ -52,14 +54,14 @@ func Execute(args []string) error {
 		}()
 	}
 
-	if err := run(runnerCtx, modelName, port, contextHint); err != nil {
+	if err := run(runnerCtx, modelName, manifestDigest, port, contextHint); err != nil {
 		return err
 	}
 	slog.Info("MLX runner stopped")
 	return finishProcess()
 }
 
-func run(runnerCtx context.Context, modelName string, port, contextHint int) error {
+func run(runnerCtx context.Context, modelName, manifestDigest string, port, contextHint int) error {
 	worker, err := mlxthread.Start("mlxrunner", func() error {
 		if err := mlx.CheckInit(); err != nil {
 			return fmt.Errorf("MLX not available: %w", err)
@@ -103,7 +105,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 	}
 
 	if err := worker.Do(runnerCtx, func() error {
-		return runner.Load(modelName)
+		return runner.load(modelName, manifestDigest)
 	}); err != nil {
 		return err
 	}

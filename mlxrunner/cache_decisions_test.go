@@ -258,7 +258,7 @@ func TestCheckpointGroundingRequiresPrefill(t *testing.T) {
 		Keys:  c.key(effectiveKeyTokens(tokens, items))[:3],
 		Media: []checkpointMedia{{Position: 1, Length: 1, Digest: items[0].digest}},
 	}}}}
-	p := &runnerCheckpoints{stores: map[string]*checkpointCache{fmt.Sprintf("0\n%T\n", c.caches[0]): d}}
+	p := &runnerCheckpoints{stores: map[checkpointStoreKey]*checkpointCache{{layout: fmt.Sprintf("0\n%T\n", c.caches[0])}: d}}
 	s := &batchScheduler{r: &Runner{checkpoints: p}}
 	slot := &batchSlot{request: &batchRequest{
 		request: request{Tokens: tokens, MediaItems: items},

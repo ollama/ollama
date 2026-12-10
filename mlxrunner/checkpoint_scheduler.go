@@ -26,15 +26,20 @@ import (
 // runnerCheckpoints shares one disk index per cache layout across all slots.
 // The scheduler is its sole owner; only bounded file operations run elsewhere.
 type runnerCheckpoints struct {
-	manifest  *manifest.Manifest
+	baseKey   string
 	layout    cacheLayout
 	dir       string
 	ready     chan struct{}
-	stores    map[string]*checkpointCache
+	stores    map[checkpointStoreKey]*checkpointCache
 	pending   []*pendingCheckpoint
 	idleAge   time.Duration
 	diskLimit int64
 	diskTTL   time.Duration
+}
+
+type checkpointStoreKey struct {
+	adapter manifest.AdapterRef
+	layout  string
 }
 
 type pendingCheckpoint struct {
@@ -52,7 +57,7 @@ type pendingCheckpoint struct {
 	saved      string // file covering the complete live state, if one was saved
 }
 
-func newRunnerCheckpoints(m *manifest.Manifest) *runnerCheckpoints {
+func newRunnerCheckpoints(baseKey string) *runnerCheckpoints {
 	policy, enabled, err := loadCachePolicy()
 	if err != nil {
 		slog.Warn("Persistent KV cache unavailable", "error", err)
@@ -76,10 +81,10 @@ func newRunnerCheckpoints(m *manifest.Manifest) *runnerCheckpoints {
 		return nil
 	}
 	return &runnerCheckpoints{
-		manifest:  m,
+		baseKey:   baseKey,
 		dir:       policy.dir,
 		ready:     make(chan struct{}, 1),
-		stores:    make(map[string]*checkpointCache),
+		stores:    make(map[checkpointStoreKey]*checkpointCache),
 		idleAge:   policy.idleAge,
 		diskLimit: limit,
 		diskTTL:   policy.diskTTL,
@@ -96,12 +101,12 @@ func (p *runnerCheckpoints) open(c *prefixCache) *checkpointCache {
 	for _, layer := range c.caches {
 		fmt.Fprintf(&layout, "%T\n", layer)
 	}
-	key := layout.String()
+	key := checkpointStoreKey{adapter: c.adapter, layout: layout.String()}
 	if d, exists := p.stores[key]; exists {
 		return d
 	}
 	p.stores[key] = nil // An unavailable store never fails the model load.
-	runtimeID, modelID, err := cacheIdentity(p.manifest, c, p.layout)
+	runtimeID, modelID, err := cacheIdentity(p.baseKey, c, p.layout)
 	if err != nil {
 		slog.Warn("Persistent KV identity unavailable", "error", err)
 		return nil
@@ -480,6 +485,21 @@ func (p *runnerCheckpoints) timer() <-chan time.Time {
 		return nil
 	}
 	return time.After(time.Until(next))
+}
+
+// closeAdapter drops the disk indexes and their namespace leases when the last
+// slot releases this view. A later request can reopen its published checkpoints.
+func (p *runnerCheckpoints) closeAdapter(ref manifest.AdapterRef) {
+	if p == nil {
+		return
+	}
+	p.pending = slices.DeleteFunc(p.pending, func(q *pendingCheckpoint) bool { return q.cache.adapter == ref })
+	for key, store := range p.stores {
+		if key.adapter == ref {
+			store.close()
+			delete(p.stores, key)
+		}
+	}
 }
 
 func (p *runnerCheckpoints) close() {

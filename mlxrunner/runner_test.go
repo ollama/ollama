@@ -31,7 +31,7 @@ func TestRunnerWithoutCUDADevice(t *testing.T) {
 	})
 
 	if os.Getenv("CUDA_VISIBLE_DEVICES") == "-1" {
-		err := run(t.Context(), "", 0, 0)
+		err := run(t.Context(), "", "", 0, 0)
 		if err == nil || !strings.Contains(err.Error(), "no CUDA device") {
 			t.Fatalf("expected a missing CUDA device error before model load, got %v", err)
 		}

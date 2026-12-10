@@ -1,0 +1,47 @@
+package lora
+
+import "github.com/ollama/ollama/mlx"
+
+// Factors holds the transposed A and B matrices in their exported precision.
+type Factors struct {
+	AT, BT *mlx.Array
+	Scale  float32
+}
+
+func (c *Checkpoint) Load() (map[string]*Factors, []*mlx.Array, error) {
+	file, err := mlx.LoadSafetensorsNative(c.path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Free()
+	factors := make(map[string]*Factors, len(c.pairs))
+	arrays := make([]*mlx.Array, 0, len(c.pairs)*2)
+	for name, p := range c.pairs {
+		a, b := file.Get(p.a), file.Get(p.b)
+		if p.projection.OutputLimit > 0 {
+			b = b.Slice(mlx.Slice(0, p.projection.OutputLimit), mlx.Slice())
+		}
+		f := &Factors{AT: transpose(a), BT: transpose(b), Scale: c.scale}
+		arrays = append(arrays, f.AT, f.BT)
+		factors[name] = f
+	}
+	return factors, arrays, nil
+}
+
+func transpose(w *mlx.Array) *mlx.Array {
+	if w.NumDims() == 3 {
+		if w.Dim(0) > 1 {
+			return w.Transpose(0, 2, 1)
+		}
+		w = w.Squeeze(0)
+	}
+	return w.Transpose(1, 0)
+}
+
+func (f *Factors) Add(base, input *mlx.Array) *mlx.Array {
+	if f == nil {
+		return base
+	}
+	delta := input.AsType(f.AT.DType()).Matmul(f.AT).Matmul(f.BT)
+	return base.AsType(mlx.DTypeFloat32).Add(mlx.MulScalar(delta, f.Scale)).AsType(base.DType())
+}

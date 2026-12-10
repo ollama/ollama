@@ -24,16 +24,16 @@ type modelLayer struct {
 	splitLayers    []manifest.Layer
 }
 
-func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressResponse)) ([]*modelLayer, model.ConfigV2, error) {
+func parseFromModel(ctx context.Context, name model.Name, runner string, fn func(api.ProgressResponse)) ([]*modelLayer, model.ConfigV2, error) {
 	var config model.ConfigV2
-	m, err := manifest.ParseNamedManifest(name)
+	m, err := manifest.ParseNamedManifestForRunner(name, runner)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		if err := PullModel(ctx, name.String(), "", &registryOptions{}, fn); err != nil {
+		if err := PullModel(ctx, name.String(), runner, &registryOptions{}, fn); err != nil {
 			return nil, config, err
 		}
 
-		m, err = manifest.ParseNamedManifest(name)
+		m, err = manifest.ParseNamedManifestForRunner(name, runner)
 		if err != nil {
 			return nil, config, err
 		}
@@ -65,7 +65,7 @@ func parseFromModel(ctx context.Context, name model.Name, fn func(api.ProgressRe
 		layer.Name = srcLayer.Name
 
 		if layer.MediaType == "application/vnd.ollama.image.adapter" {
-			slog.Warn("LoRA adapters are deprecated; the adapter layer is carried over but new adapters cannot be created", "model", name.DisplayShortest(), "digest", layer.Digest)
+			slog.Warn("carrying over a legacy GGUF adapter layer", "model", name.DisplayShortest(), "digest", layer.Digest)
 		}
 		switch layer.MediaType {
 		case "application/vnd.ollama.image.model",

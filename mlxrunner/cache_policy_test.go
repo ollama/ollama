@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 )
@@ -114,7 +113,7 @@ func TestCheckpointMinimumDiskSize(t *testing.T) {
 			if size == "10%" {
 				want = total / 10
 			}
-			p := newRunnerCheckpoints(nil)
+			p := newRunnerCheckpoints("test")
 			wantEnabled := (size == "1GiB" || size == "10%") && want >= cacheMinDiskSize
 			if (p != nil) != wantEnabled {
 				t.Fatalf("paging enabled=%v, want %v: %s", p != nil, wantEnabled, log.String())
@@ -152,7 +151,7 @@ func TestCheckpointRetentionPolicies(t *testing.T) {
 					s := c.beginScore([]int32{1, 2, 3}, nil)
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					r := &Runner{checkpoints: newRunnerCheckpoints(&manifest.Manifest{})}
+					r := &Runner{checkpoints: newRunnerCheckpoints("test")}
 					if r.checkpoints == nil {
 						t.Fatal("policy disabled persistence")
 					}

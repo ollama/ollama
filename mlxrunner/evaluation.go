@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
@@ -16,8 +17,8 @@ type activeEvaluation struct {
 	state   *evaluationState
 }
 
-func (r *Runner) scheduleEvaluation(ctx context.Context, tokens []int32, items []mediaItem, open func(*batchSlot, []*prefixCache) (*evaluationState, error)) error {
-	request := &evaluationRequest{ctx: ctx, tokens: tokens, items: items, open: open, done: make(chan error, 1)}
+func (r *Runner) scheduleEvaluation(ctx context.Context, ref manifest.AdapterRef, tokens []int32, items []mediaItem, open func(*batchSlot, []*prefixCache) (*evaluationState, error)) error {
+	request := &evaluationRequest{adapter: ref, ctx: ctx, tokens: tokens, items: items, open: open, done: make(chan error, 1)}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -40,7 +41,7 @@ func (s *batchScheduler) admitEvaluation(request *evaluationRequest, index int) 
 	}
 	var peers []*prefixCache
 	for _, other := range s.slots {
-		if other != nil && other != slot && other.scoreCache != nil {
+		if other != nil && other != slot && other.adapter == slot.adapter && other.scoreCache != nil {
 			peers = append(peers, other.scoreCache)
 		}
 	}
@@ -82,13 +83,15 @@ func (s *batchScheduler) stepEvaluation(slot *batchSlot) {
 		}
 		return
 	}
-	if rows, n := s.cachedForwardSlots(slot); len(rows) > 1 {
-		s.cachedForward(rows, n)
-		return
-	}
-	if rows := s.wholeForwardSlots(slot); len(rows) > 1 {
-		s.wholeForward(rows)
-		return
+	if slot.adapter == nil {
+		if rows, n := s.cachedForwardSlots(slot); len(rows) > 1 {
+			s.cachedForward(rows, n)
+			return
+		}
+		if rows := s.wholeForwardSlots(slot); len(rows) > 1 {
+			s.wholeForward(rows)
+			return
+		}
 	}
 	done, err := slot.evaluation.state.step(slot.evaluation.request.ctx)
 	if done || err != nil {
@@ -99,14 +102,16 @@ func (s *batchScheduler) stepEvaluation(slot *batchSlot) {
 // forwardHidden evaluates the input and consumes its hidden states on the MLX
 // worker. No MLX array crosses back to the handler. Cacheless models consume whole rows;
 // causal models retain prefix reuse and yield between prompt chunks.
-func (r *Runner) forwardHidden(ctx context.Context, input *model.PreparedRequest, segments []model.Segment, consume func(*mlx.Array) error) (int, error) {
+func (r *Runner) forwardHidden(ctx context.Context, ref manifest.AdapterRef, input *model.PreparedRequest, segments []model.Segment, consume func(model.Model, *mlx.Array) error) (int, error) {
 	items, err := bindItems(input, segments)
 	if err != nil {
 		return 0, err
 	}
 	var evaluation *evaluationState
-	err = r.scheduleEvaluation(ctx, input.Tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
-		p := r.openEvaluation(slot, input, items, consume, peers...)
+	err = r.scheduleEvaluation(ctx, ref, input.Tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
+		p := r.openEvaluation(slot, input, items, func(hidden *mlx.Array) error {
+			return consume(slot.runner(r).Model, hidden)
+		}, peers...)
 		p.keepScratch = true
 		evaluation = p
 		return p, nil
@@ -119,14 +124,16 @@ func (r *Runner) forwardHidden(ctx context.Context, input *model.PreparedRequest
 }
 
 func (r *Runner) openEvaluation(slot *batchSlot, input *model.PreparedRequest, items []mediaItem, consume func(*mlx.Array) error, peers ...*prefixCache) *evaluationState {
-	p := &evaluationState{r: r, input: input, consume: consume}
-	p.media = r.openMedia(request{Tokens: input.Tokens, MediaItems: items, Layout: input.Layout})
+	view := slot.runner(r)
+	p := &evaluationState{r: view, input: input, consume: consume}
+	p.media = view.openMedia(request{Tokens: input.Tokens, MediaItems: items, Layout: input.Layout})
 	if slot.scoreCache == nil {
-		cs := r.Model.NewCaches()
+		cs := view.Model.NewCaches()
 		if len(cs) > 0 {
 			slot.scoreHidden = cache.NewHiddenCache()
 			slot.scoreCache = newPrefixCache(append(cs, slot.scoreHidden))
-			_, slot.scoreCache.alignPrefill = r.Model.(snapshotAlignedPrefill)
+			_, slot.scoreCache.alignPrefill = view.Model.(snapshotAlignedPrefill)
+			slot.scoreCache.adapter = slot.adapterRef()
 			slot.scoreCache.limitBytes = r.snapshotLimit()
 		}
 	}
@@ -258,7 +265,7 @@ func (s *batchScheduler) wholeForwardSlots(first *batchSlot) []*batchSlot {
 	slots := []*batchSlot{first}
 	length := len(p.input.Tokens)
 	for _, slot := range s.slots {
-		if slot == nil || slot == first || slot.evaluation == nil || slot.evaluation.request.ctx.Err() != nil {
+		if slot == nil || slot == first || slot.adapter != first.adapter || slot.evaluation == nil || slot.evaluation.request.ctx.Err() != nil {
 			continue
 		}
 		other := slot.evaluation.state
@@ -306,7 +313,7 @@ func (s *batchScheduler) cachedForwardSlots(first *batchSlot) ([]*batchSlot, int
 	slots := []*batchSlot{first}
 	n := min(prefillChunkSize(), len(p.input.Tokens)-p.position)
 	for _, slot := range s.slots {
-		if slot == nil || slot == first || slot.evaluation == nil || slot.evaluation.request.ctx.Err() != nil {
+		if slot == nil || slot == first || slot.adapter != first.adapter || slot.evaluation == nil || slot.evaluation.request.ctx.Err() != nil {
 			continue
 		}
 		other := slot.evaluation.state
