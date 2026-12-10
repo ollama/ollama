@@ -260,17 +260,7 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 	if len(tokens)-p.processed <= 1 {
 		return true, nil
 	}
-	var n int
-	if plan := p.session.prefill; len(plan) > 0 {
-		i, atEnd := slices.BinarySearch(plan, p.position)
-		if atEnd {
-			i++
-		}
-		n = plan[i] - p.position
-	} else {
-		chunk := min(prefillChunkSize(), len(tokens)-p.processed-1)
-		n = p.media.extendChunk(p.position, chunk, len(p.session.inputs)-1)
-	}
+	n := p.chunkRows(p.position)
 	var captureErr error
 	mlx.Scoped(func() {
 		chunkIDs := mlx.FromValues(tokens[p.processed:p.processed+n], 1, n)

@@ -85,16 +85,7 @@ func TestHostPLELookupMatchesResidentEmbedding(t *testing.T) {
 				if tc.groupSize != "" {
 					metadata["group_size"] = tc.groupSize
 				}
-				blob, err := io.ReadAll(safetensors.BuildPackedSafetensorsReaderWithMetadata(data, metadata))
-				if err != nil {
-					t.Fatal(err)
-				}
-				layer, err := manifest.NewLayer(bytes.NewReader(blob), manifest.MediaTypeImageTensor)
-				if err != nil {
-					t.Fatal(err)
-				}
-				layer.Name = name
-				layers = append(layers, layer)
+				layers = append(layers, testPLEShardLayer(t, name, data, metadata))
 			}
 			layerByName := make(map[string]manifest.Layer, len(layers))
 			quant := make(map[string]*model.TensorQuantInfo, len(layers))
@@ -157,6 +148,21 @@ func TestResidentPLEDoesNotSkipTensors(t *testing.T) {
 	if got := (&Model{}).SkippedTensorNames(); len(got) != 0 {
 		t.Fatalf("skipped tensor names = %v, want none", got)
 	}
+}
+
+// testPLEShardLayer writes one shard's tensors as a blob under OLLAMA_MODELS.
+func testPLEShardLayer(t *testing.T, name string, data []*safetensors.TensorData, metadata map[string]string) manifest.Layer {
+	t.Helper()
+	blob, err := io.ReadAll(safetensors.BuildPackedSafetensorsReaderWithMetadata(data, metadata))
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer, err := manifest.NewLayer(bytes.NewReader(blob), manifest.MediaTypeImageTensor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer.Name = name
+	return layer
 }
 
 func uint32Bytes(values []uint32) []byte {

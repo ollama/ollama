@@ -40,6 +40,12 @@ type pleRowCache struct {
 	locks []sync.Mutex
 }
 
+// pleRowCacheBytes is the host memory of a row cache: the row payloads and
+// each slot's int32 tag.
+func pleRowCacheBytes(rows, rowBytes int) int {
+	return rows * (rowBytes + 4)
+}
+
 func newPleRowCache(rows, rowBytes int) *pleRowCache {
 	return &pleRowCache{
 		ids:   make([]int32, rows),

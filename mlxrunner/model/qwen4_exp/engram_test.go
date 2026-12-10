@@ -194,9 +194,10 @@ func TestEngramIndependentOwners(t *testing.T) {
 }
 
 func TestEngramSnapshotRetainsOnlyTail(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	for _, mode := range []string{"direct", "scheduled", "live"} {
-		for _, dtype := range []mlx.DType{mlx.DTypeBFloat16} {
-			for _, tokens := range []int{1024} {
+		for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
+			for _, tokens := range []int{128, 1024} {
 				t.Run(fmt.Sprintf("%s/%s/%d", mode, dtype, tokens), func(t *testing.T) {
 					mlxtest.Run(t, func(t *mlxtest.T) {
 						if !mlx.MetalIsAvailable() {
@@ -258,7 +259,7 @@ func TestEngramSnapshotRetainsOnlyTail(t *testing.T) {
 }
 
 func TestEngramSnapshotBoundariesAndRestore(t *testing.T) {
-	for _, dtype := range []mlx.DType{mlx.DTypeBFloat16} {
+	for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
 		t.Run(dtype.String(), func(t *testing.T) {
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				c, cold := newEngramCache(2, 9, 2, 9), newEngramCache(2, 9, 2, 9)

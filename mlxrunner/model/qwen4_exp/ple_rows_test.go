@@ -254,55 +254,109 @@ func TestPleTableCloseWaitsForStageReads(t *testing.T) {
 	}
 }
 
+const (
+	testHashHeads = 4
+	testHashWidth = 2
+	testHashEOS   = 9
+)
+
+// newTestHashPLE builds a PLE holding only the n-gram hash: bigrams and
+// trigrams of two heads each, with the real multipliers.
+func newTestHashPLE() (*PLE, *Config) {
+	p := &PLE{
+		LayerMultipliers: mlx.FromValues([]int64{23703573157769, 20109073645365, 8052911324071}, 3),
+		HeadVocabSizes:   mlx.FromValues([]int64{11, 13, 17, 19}, testHashHeads),
+		HeadOffsets:      mlx.FromValues([]int64{0, 11, 24, 41}, testHashHeads),
+	}
+	cfg := &Config{NGramSize: testHashWidth + 1, HeadsPerNGram: testHashHeads / testHashWidth, EOSTokenID: testHashEOS}
+	p.initHashConstants(cfg)
+	p.initHostHash(cfg)
+	return p, cfg
+}
+
+// testHashTokens draws n tokens below vocab, about one in eight EOS. Tokens
+// past about 2^19 wrap the multiplier products, so the mixed hash goes
+// negative and the floor-mod's sign correction runs.
+func testHashTokens(random *rand.Rand, n, vocab int) []int32 {
+	tokens := make([]int32, n)
+	for i := range tokens {
+		tokens[i] = int32(random.Intn(vocab))
+		if random.Intn(8) == 0 {
+			tokens[i] = testHashEOS
+		}
+	}
+	return tokens
+}
+
+func TestPleFloorModTakesTheDivisorSign(t *testing.T) {
+	for _, c := range []struct{ a, b, want int64 }{
+		{7, 3, 1}, {-7, 3, 2}, {-6, 3, 0}, {-1, 11, 10}, {math.MinInt64, 19, 1},
+	} {
+		if got := pleFloorMod(c.a, c.b); got != c.want {
+			t.Errorf("pleFloorMod(%d, %d) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
 // TestPleHostHashMatchesGraph checks the host hash names the same rows as the
 // graph-side hash over randomized streams: EOS inside and before the window,
-// and histories shorter than the window standing for the sequence's start.
+// histories shorter than the window standing for the sequence's start, and
+// token IDs large enough to wrap the hash.
 func TestPleHostHashMatchesGraph(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		const (
-			heads = 4
-			width = 2
-			eos   = 9
-		)
-		p := &PLE{
-			LayerMultipliers: mlx.FromValues([]int64{23703573157769, 20109073645365, 8052911324071}, 3),
-			HeadVocabSizes:   mlx.FromValues([]int64{11, 13, 17, 19}, heads),
-			HeadOffsets:      mlx.FromValues([]int64{0, 11, 24, 41}, heads),
-		}
-		cfg := &Config{NGramSize: width + 1, HeadsPerNGram: heads / width, EOSTokenID: eos}
-		p.initHashConstants(cfg)
-		p.initHostHash(cfg)
-
+		p, cfg := newTestHashPLE()
 		random := rand.New(rand.NewSource(1))
-		stream := func(n int) []int32 {
-			tokens := make([]int32, n)
-			for i := range tokens {
-				tokens[i] = int32(random.Intn(24))
-				if random.Intn(8) == 0 {
-					tokens[i] = eos
+		for _, vocab := range []int{24, 1 << 22} {
+			for _, history := range [][]int32{testHashTokens(random, testHashWidth, vocab), testHashTokens(random, 1, vocab), {}} {
+				for _, length := range []int{1, 2, 3, 17} {
+					tokens := testHashTokens(random, length, vocab)
+					// The graph's history is the width the cache holds: a short
+					// prefix stands for a sequence that started that recently.
+					graphHistory := make([]int64, testHashWidth)
+					for i := range graphHistory {
+						graphHistory[i] = testHashEOS
+					}
+					copy(graphHistory[testHashWidth-len(history):], int64s(history))
+					b := &batch.Batch{InputIDs: mlx.FromValues(tokens, 1, length)}
+					graph, _ := p.hashes(b, mlx.FromValues(graphHistory, 1, testHashWidth), cfg)
+					graph = graph.AsType(mlx.DTypeInt32)
+					mlx.Eval(graph)
+					host := p.hostHash.ids(int64s(history), tokens)
+					if !slices.Equal(graph.Ints(), host) {
+						t.Fatalf("host ids = %v, want graph %v (history %v, tokens %v)", host, graph.Ints(), history, tokens)
+					}
 				}
 			}
-			return tokens
 		}
-		for _, history := range [][]int32{stream(width), stream(1), {}} {
-			for _, length := range []int{1, 2, 3, 17} {
-				tokens := stream(length)
-				// The graph's history is the width the cache holds: a short
-				// prefix stands for a sequence that started that recently.
-				graphHistory := make([]int64, width)
-				for i := range graphHistory {
-					graphHistory[i] = eos
-				}
-				copy(graphHistory[width-len(history):], int64s(history))
-				b := &batch.Batch{InputIDs: mlx.FromValues(tokens, 1, length)}
-				graph, _ := p.hashes(b, mlx.FromValues(graphHistory, 1, width), cfg)
-				graph = graph.AsType(mlx.DTypeInt32)
-				mlx.Eval(graph)
-				host := p.hostHash.ids(int64s(history), tokens)
-				if !slices.Equal(graph.Ints(), host) {
-					t.Fatalf("host ids = %v, want graph %v (history %v, tokens %v)", host, graph.Ints(), history, tokens)
-				}
-			}
+	})
+}
+
+// TestPleHostIDsSoloMatchesGraphAcrossRows checks a multi-row batch: each row
+// hashes against its own history row, as the graph's batched hash does.
+func TestPleHostIDsSoloMatchesGraphAcrossRows(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const rows, length = 3, 5
+		p, cfg := newTestHashPLE()
+		random := rand.New(rand.NewSource(2))
+		history := int64s(testHashTokens(random, rows*testHashWidth, 1<<22))
+		tokens := testHashTokens(random, rows*length, 1<<22)
+		// Row 0's newest history token and a token inside row 1 are EOS.
+		history[testHashWidth-1] = testHashEOS
+		tokens[length+2] = testHashEOS
+
+		state := newEngramCache(testHashWidth, 1, 1, testHashEOS)
+		state.setHistory(mlx.FromValues(history, rows, testHashWidth))
+		b := &batch.Batch{InputIDs: mlx.FromValues(tokens, rows, length)}
+		ids, shape := p.hostIDsSolo(b, state, cfg)
+
+		graph, _ := p.hashes(b, mlx.FromValues(history, rows, testHashWidth), cfg)
+		graph = graph.AsType(mlx.DTypeInt32)
+		mlx.Eval(graph)
+		if want := []int{rows, length, testHashHeads}; !slices.Equal(shape, want) {
+			t.Fatalf("shape = %v, want %v", shape, want)
+		}
+		if !slices.Equal(ids, graph.Ints()) {
+			t.Fatalf("host ids = %v, want graph %v", ids, graph.Ints())
 		}
 	})
 }

@@ -287,11 +287,7 @@ func (c *engramBatch) get(b *batch.Batch) *mlx.Array {
 	for i, row := range c.rows {
 		histories[i] = row.get(b.Row(i))
 	}
-	joined := mlx.Concatenate(histories, 0)
-	// The host-side n-gram hash reads the joined history's values; keep it
-	// materialized so that read is a copy, not a device wait.
-	mlx.AsyncEval(joined)
-	return joined
+	return mlx.Concatenate(histories, 0)
 }
 
 func (c *engramBatch) getConvHistory(b *batch.Batch, dtype mlx.DType) *mlx.Array {

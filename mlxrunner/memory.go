@@ -7,7 +7,8 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model"
 )
 
-// modelGPUBytes excludes tensor layers the model will read from host storage.
+// modelGPUBytes excludes tensor layers the model will read from host storage,
+// and counts the host memory that serves them.
 // The selection uses each model's loader rules so a GPU-resident fallback is
 // still counted in the admission estimate.
 func modelGPUBytes(m *manifest.Manifest) (uint64, error) {
@@ -37,7 +38,7 @@ func modelGPUBytes(m *manifest.Manifest) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	names, err := selectHostTensors(root)
+	names, cacheBytes, err := selectHostTensors(root)
 	if err != nil {
 		return 0, err
 	}
@@ -45,7 +46,7 @@ func modelGPUBytes(m *manifest.Manifest) (uint64, error) {
 	for _, name := range names {
 		hostBacked[name] = true
 	}
-	var resident uint64
+	resident := cacheBytes
 	for _, layer := range m.TensorLayers() {
 		if !hostBacked[layer.Name] {
 			resident += uint64(layer.Size)

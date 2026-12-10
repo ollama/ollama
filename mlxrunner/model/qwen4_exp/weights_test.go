@@ -10,6 +10,7 @@ import (
 )
 
 func TestSparseMoEGlobalScales(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	const experts, hidden, intermediate = 3, 64, 32
 	for _, tc := range []struct {
 		name, prefix, weightSuffix, scaleSuffix string

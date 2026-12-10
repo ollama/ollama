@@ -314,6 +314,9 @@ func (p *PLE) hostIDsSolo(b *batch.Batch, tokens engramState, cfg *Config) ([]in
 // preStaged: the stage runs off the MLX thread, and the forward that follows
 // adopts it when its row IDs match.
 func (p *PLE) prefetchRows(history, tokens []int32) {
+	if len(tokens) == 0 {
+		return
+	}
 	hash := p.hostHash
 	past := history
 	if window := hash.ngram - 1; len(past) > window {
@@ -330,19 +333,18 @@ func (p *PLE) prefetchRows(history, tokens []int32) {
 // kickStage starts this forward's row stage: the n-gram IDs depend only on the
 // batch's tokens and the caches' histories, so a forward that kicks the stage
 // before its layers build finds the reads done when it reaches the PLE layer.
-// A pre-stage the runner kicked for this forward (PrefetchPLE) is adopted when
-// its IDs match, else abandoned and started fresh.
+// A pre-stage the runner kicked (PrefetchPLE) is adopted when its IDs match;
+// any other forward, such as another request's decode between prefill
+// chunks, leaves it for the chunk it was kicked for.
 func (p *PLE) kickStage(b *batch.Batch, tokens engramState, cfg *Config) *pleStageTicket {
 	if p.hostEmbedding == nil {
 		return nil
 	}
 	ids, shape := p.hostIDs(b, tokens, cfg)
-	if ticket := p.preStaged; ticket != nil {
+	if ticket := p.preStaged; ticket != nil && slices.Equal(ids, ticket.ids) {
 		p.preStaged = nil
-		if slices.Equal(ids, ticket.ids) {
-			ticket.adopt()
-			return ticket
-		}
+		ticket.adopt()
+		return ticket
 	}
 	return p.hostEmbedding.startStage(ids, shape)
 }

@@ -63,22 +63,27 @@ func hostPLETensorNames(tables map[string]*hostPLETable) []string {
 }
 
 // HostBackedTensorNames reports the PLE tensors the loader will read from host
-// storage. Unsupported PLE quantization falls back to GPU-resident weights.
-func HostBackedTensorNames(root *model.Root) ([]string, error) {
+// storage and the row caches the loader holds for them. Unsupported PLE
+// quantization falls back to GPU-resident weights.
+func HostBackedTensorNames(root *model.Root) ([]string, uint64, error) {
 	data, err := root.Manifest.ReadConfig("config.json")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	cfg, err := parseConfig(data)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	tables, err := openHostPLETables(root, &cfg, 0)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer closeHostPLETables(tables)
-	return hostPLETensorNames(tables), nil
+	var cacheBytes uint64
+	for _, table := range tables {
+		cacheBytes += uint64(pleRowCacheBytes(pleCacheRows, table.rowBytes))
+	}
+	return hostPLETensorNames(tables), cacheBytes, nil
 }
 
 // openHostPLETables opens the streamed PLE shards. cacheRows sizes each
@@ -97,8 +102,6 @@ func openHostPLETables(root *model.Root, cfg *Config, cacheRows int) (map[string
 
 	tables := make(map[string]*hostPLETable, len(cfg.PLELayerIDs))
 	rowsPerShard := 0
-	// One shard file stays open per table for the model's life.
-	raiseOpenFileLimit(len(cfg.PLELayerIDs) * int(cfg.SplitNGramParts))
 	for _, id := range cfg.PLELayerIDs {
 		prefix := fmt.Sprintf("model.language_model.layers.%d.ple", id-1)
 		table, err := openHostPLETable(layers, root.AllTensorQuant(), prefix, int(cfg.SplitNGramParts), rowWidth, cacheRows)
@@ -122,7 +125,7 @@ func openHostPLETables(root *model.Root, cfg *Config, cacheRows int) (map[string
 		"rows_per_shard", rowsPerShard,
 		"row_bytes", tablesRowBytes(rowWidth),
 		"cache_rows", cacheRows,
-		"cache_mib", cacheRows*tablesRowBytes(rowWidth)>>20,
+		"cache_mib", pleRowCacheBytes(cacheRows, tablesRowBytes(rowWidth))>>20,
 		"readers", pleReaders)
 	return tables, nil
 }
@@ -139,6 +142,7 @@ func openHostPLETable(layers map[string]manifest.Layer, quant map[string]*model.
 		scaleColumns:  rowWidth / 16,
 	}
 	table.rowBytes = table.weightColumns*4 + table.scaleColumns
+	raiseOpenFileLimit()
 	for i := range shardCount {
 		name := fmt.Sprintf("%s.ple_embedding.ngram_embedding.shard_%d.weight", prefix, i)
 		layer, ok := layers[name]
@@ -182,6 +186,20 @@ func openHostPLEShard(path, name string, rowWidth int, quant *model.TensorQuantI
 	if quant == nil || !strings.EqualFold(quant.QuantType, "nvfp4") || (quant.GroupSize != 0 && quant.GroupSize != 16) {
 		return nil, errHostPLEUnsupported
 	}
+	shard, err := readHostPLEShardLayout(path, name, rowWidth)
+	if err != nil {
+		return nil, err
+	}
+	// The layout's reader is closed by now, so the shard holds one descriptor.
+	if shard.file, err = os.Open(path); err != nil {
+		return nil, err
+	}
+	return shard, nil
+}
+
+// readHostPLEShardLayout reads where a shard's weight and scale rows start,
+// and their shapes, from the safetensors header.
+func readHostPLEShardLayout(path, name string, rowWidth int) (*hostPLEShard, error) {
 	extractor, err := safetensors.OpenForExtraction(path)
 	if err != nil {
 		return nil, err
@@ -205,13 +223,7 @@ func openHostPLEShard(path, name string, rowWidth int, quant *model.TensorQuantI
 	if err != nil {
 		return nil, err
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-
 	return &hostPLEShard{
-		file:          file,
 		weightStart:   weight.Offset(),
 		scaleStart:    scale.Offset(),
 		rows:          int(weight.Shape[0]),
