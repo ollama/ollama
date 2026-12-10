@@ -1324,7 +1324,16 @@ func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 		if !runnerUsesMmap(r) {
 			continue
 		}
-		if size := modelFileSize(r.model.Load().modelPaths()...); size > 0 {
+		m := r.model.Load()
+		if m == nil {
+			continue
+		}
+		if m.IsMLX() {
+			// MLX host-backed tables are sparsely accessed. Neither their
+			// mapped size nor GPU allocation estimates llama.cpp mmap pressure.
+			continue
+		}
+		if size := modelFileSize(m.modelPaths()...); size > 0 {
 			total += size
 		} else {
 			total += r.totalSize

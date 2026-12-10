@@ -1,11 +1,16 @@
 package mlxrunner
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +24,50 @@ import (
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestClientCompletionTerminalRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		response         string
+		wantContent      string
+		wantDone         bool
+		wantErr          error
+		cancelAfterChunk bool
+	}{
+		{name: "partial output then EOF", response: `{"Content":"partial"}`, wantContent: "partial", wantErr: io.ErrUnexpectedEOF},
+		{name: "empty finished response", response: `{"Done":true}`, wantDone: true},
+		{name: "cancellation after partial output", response: `{"Content":"partial"}`, wantContent: "partial", wantErr: context.Canceled, cancelAfterChunk: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /completion", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/jsonl")
+				fmt.Fprintln(w, tc.response)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var content string
+			var done bool
+			err := client.Completion(ctx, llm.CompletionRequest{}, func(resp llm.CompletionResponse) {
+				content += resp.Content
+				done = done || resp.Done
+				if tc.cancelAfterChunk {
+					cancel()
+				}
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Completion() error = %v, want %v", err, tc.wantErr)
+			}
+			if content != tc.wantContent || done != tc.wantDone {
+				t.Fatalf("content = %q, done = %t; want %q, %t", content, done, tc.wantContent, tc.wantDone)
+			}
+		})
+	}
+}
 
 func TestClientCloseHelper(t *testing.T) {
 	args := flag.Args()
