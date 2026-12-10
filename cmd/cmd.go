@@ -1397,7 +1397,7 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	if flagsSet == 1 {
 		switch showType {
 		case "license":
-			fmt.Println(resp.License)
+			printLicense(os.Stdout, resp)
 		case "modelfile":
 			fmt.Println(resp.Modelfile)
 		case "parameters":
@@ -1412,6 +1412,37 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	}
 
 	return showInfo(resp, verbose, os.Stdout)
+}
+
+// showLicenses returns the license layers to display. Older servers send
+// only the joined License string and no list, so fall back to it.
+func showLicenses(resp *api.ShowResponse) []string {
+	if len(resp.Licenses) > 0 {
+		return resp.Licenses
+	}
+	if resp.License != "" {
+		return []string{resp.License}
+	}
+	return nil
+}
+
+// printLicense writes the license text. When a model carries more than one
+// license, each is printed under its own header so the boundaries are clear.
+func printLicense(w io.Writer, resp *api.ShowResponse) {
+	licenses := showLicenses(resp)
+	if len(licenses) > 1 {
+		for i, license := range licenses {
+			if i > 0 {
+				fmt.Fprintln(w)
+			}
+			fmt.Fprintf(w, "License %d of %d\n\n", i+1, len(licenses))
+			fmt.Fprintln(w, strings.TrimRight(license, "\n"))
+		}
+		return
+	}
+	if len(licenses) == 1 {
+		fmt.Fprintln(w, licenses[0])
+	}
 }
 
 func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
@@ -1623,13 +1654,18 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		})
 	}
 
-	if len(resp.Tensors) > 0 && verbose {
-		tableRender("Tensors", func() (rows [][]string) {
-			for _, t := range resp.Tensors {
-				rows = append(rows, []string{"", t.Name, t.Type, fmt.Sprint(t.Shape)})
+	if verbose && len(resp.Tensors) > 0 {
+		var rows [][]string
+		for _, t := range resp.Tensors {
+			if resp.Details.Format == manifest.FormatSafetensors && len(t.Shape) == 1 &&
+				(strings.HasSuffix(t.Name, ".bias") || strings.HasSuffix(t.Name, ".gamma")) {
+				continue
 			}
-			return
-		})
+			rows = append(rows, []string{"", t.Name, t.Type, fmt.Sprint(t.Shape)})
+		}
+		if len(rows) > 0 {
+			tableRender("Tensors", func() [][]string { return rows })
+		}
 	}
 
 	head := func(s string, n int) (rows [][]string) {
@@ -1657,9 +1693,18 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		})
 	}
 
-	if resp.License != "" {
-		tableRender("License", func() [][]string {
-			return head(resp.License, 2)
+	if licenses := showLicenses(resp); len(licenses) > 0 {
+		tableRender("License", func() (rows [][]string) {
+			if len(licenses) == 1 {
+				return head(licenses[0], 2)
+			}
+			for _, license := range licenses {
+				line, _, _ := strings.Cut(strings.TrimSpace(license), "\n")
+				if line != "" {
+					rows = append(rows, []string{"", line})
+				}
+			}
+			return rows
 		})
 	}
 
@@ -1837,24 +1882,26 @@ func pullModelWithProgress(ctx context.Context, client *api.Client, name, runner
 type generateContextKey string
 
 type runOptions struct {
-	Model          string
-	Runner         string
-	ParentModel    string
-	LoadedMessages []api.Message
-	Prompt         string
-	Messages       []api.Message
-	WordWrap       bool
-	Format         string
-	System         string
-	Images         []api.ImageData
-	Options        map[string]any
-	MultiModal     bool
-	KeepAlive      *api.Duration
-	Think          *api.ThinkValue
-	HideThinking   bool
-	ShowConnect    bool
-	Decision       bool
-	Questions      *api.SystemOneQuestions
+	Model            string
+	Runner           string
+	ParentModel      string
+	LoadedMessages   []api.Message
+	Prompt           string
+	Messages         []api.Message
+	WordWrap         bool
+	Format           string
+	System           string
+	Images           []api.ImageData
+	Options          map[string]any
+	MultiModal       bool
+	KeepAlive        *api.Duration
+	Think            *api.ThinkValue
+	ThinkingControls *model.Thinking
+	NoThinking       bool
+	HideThinking     bool
+	ShowConnect      bool
+	Decision         bool
+	Questions        *api.SystemOneQuestions
 }
 
 func (r runOptions) Copy() runOptions {
@@ -1891,30 +1938,40 @@ func (r runOptions) Copy() runOptions {
 	}
 
 	return runOptions{
-		Model:          r.Model,
-		Runner:         r.Runner,
-		ParentModel:    r.ParentModel,
-		LoadedMessages: loadedMessages,
-		Prompt:         r.Prompt,
-		Messages:       messages,
-		WordWrap:       r.WordWrap,
-		Format:         r.Format,
-		System:         r.System,
-		Images:         images,
-		Options:        opts,
-		MultiModal:     r.MultiModal,
-		KeepAlive:      r.KeepAlive,
-		Think:          think,
-		HideThinking:   r.HideThinking,
-		ShowConnect:    r.ShowConnect,
-		Decision:       r.Decision,
-		Questions:      r.Questions,
+		Model:            r.Model,
+		Runner:           r.Runner,
+		ParentModel:      r.ParentModel,
+		LoadedMessages:   loadedMessages,
+		Prompt:           r.Prompt,
+		Messages:         messages,
+		WordWrap:         r.WordWrap,
+		Format:           r.Format,
+		System:           r.System,
+		Images:           images,
+		Options:          opts,
+		MultiModal:       r.MultiModal,
+		KeepAlive:        r.KeepAlive,
+		Think:            think,
+		ThinkingControls: r.ThinkingControls.Clone(),
+		NoThinking:       r.NoThinking,
+		HideThinking:     r.HideThinking,
+		ShowConnect:      r.ShowConnect,
+		Decision:         r.Decision,
+		Questions:        r.Questions,
 	}
 }
 
 func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 	opts.ParentModel = info.Details.ParentModel
 	opts.LoadedMessages = slices.Clone(info.Messages)
+	opts.ThinkingControls = nil
+	if info.Thinking.Valid() {
+		opts.ThinkingControls = info.Thinking.Clone()
+	}
+	opts.NoThinking = len(info.Capabilities) > 0 && !slices.Contains(info.Capabilities, model.CapabilityThinking)
+	if opts.ThinkingControls != nil && len(opts.ThinkingControls.Values) == 1 && opts.ThinkingControls.Supports(false) {
+		opts.NoThinking = true
+	}
 	opts.MultiModal = slices.Contains(info.Capabilities, model.CapabilityVision) ||
 		slices.Contains(info.Capabilities, model.CapabilityAudio)
 

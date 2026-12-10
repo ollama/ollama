@@ -58,7 +58,7 @@ func TestWholeForwardRows(t *testing.T) {
 					}
 				}
 				done[id] = make(chan error, 1)
-				r.Requests <- &evaluationRequest{ctx: context.Background(), done: done[id], open: func(slot *batchSlot) (*evaluationState, error) {
+				r.Requests <- &evaluationRequest{ctx: context.Background(), done: done[id], open: func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 					return r.openEvaluation(slot, input, items, func(h *mlx.Array) error { result[id] = h.Floats(); return nil }), nil
 				}}
 			}
@@ -73,6 +73,9 @@ func TestWholeForwardRows(t *testing.T) {
 					t.Fatalf("order %v row %d: %v, want %v", order, id, result[id], want)
 				}
 			}
+		}
+		if s.snapshotTimer != nil || s.memory != nil {
+			t.Fatal("cacheless evaluation started history maintenance")
 		}
 		if !slices.Equal(m.batches, []int{2, 2}) {
 			t.Fatalf("forward batch sizes %v, want [2 2]", m.batches)
@@ -95,7 +98,7 @@ func TestEvaluationCancellationAndSlotReuse(t *testing.T) {
 			if i == 0 {
 				requestCtx = ctx
 			}
-			requests[i] = &evaluationRequest{ctx: requestCtx, done: make(chan error, 1), open: func(slot *batchSlot) (*evaluationState, error) {
+			requests[i] = &evaluationRequest{ctx: requestCtx, done: make(chan error, 1), open: func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 				input := &model.PreparedRequest{Tokens: []int32{int32(i + 1)}, Layout: float32(10)}
 				return r.openEvaluation(slot, input, nil, func(h *mlx.Array) error {
 					results[i] = h.Floats()
@@ -166,7 +169,7 @@ func (m *cachedRowTestModel) Forward(b *batch.Batch, layers []cache.Layer) (*mlx
 func TestCachedForwardBatchesAndRestores(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		m := &cachedRowTestModel{}
-		r := &Runner{Model: m, parallel: 2, Requests: make(chan queuedRequest, 2)}
+		r := &Runner{Model: m, parallel: 2}
 		s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
 		defer func() {
 			for _, slot := range s.slots {
@@ -175,6 +178,7 @@ func TestCachedForwardBatchesAndRestores(t *testing.T) {
 				}
 			}
 		}()
+		// Retain the fixtures while comparing restored and fresh evaluations.
 		for round, prompts := range [][][]int32{
 			{{1, 2, 3, 4, 5}, {6, 7, 8}},
 			{{1, 2, 9, 10}, {6, 7, 8, 9}},
@@ -185,13 +189,15 @@ func TestCachedForwardBatchesAndRestores(t *testing.T) {
 			cached := make([]int, 2)
 			for id, tokens := range prompts {
 				done[id] = make(chan error, 1)
-				r.Requests <- &evaluationRequest{ctx: context.Background(), done: done[id], open: func(slot *batchSlot) (*evaluationState, error) {
+				var state *evaluationState
+				req := &evaluationRequest{ctx: context.Background(), done: done[id], open: func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 					p := r.openEvaluation(slot, &model.PreparedRequest{Tokens: tokens, ScorePrefix: 2 - id}, nil, func(h *mlx.Array) error { got[id] = h.Floats(); return nil })
-					cached[id] = p.position
+					state = p
 					return p, nil
 				}}
+				s.admitEvaluation(req, s.selectSlot(req))
+				cached[id] = state.position
 			}
-			s.admitPending()
 			for s.slots[0].busy() || s.slots[1].busy() {
 				s.step()
 			}
@@ -254,4 +260,71 @@ func TestCachedForwardChunkBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCachedEvaluationReusesBusyPeer(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		m := &cachedRowTestModel{}
+		r := &Runner{Model: m, parallel: 2, checkpoints: testRunnerCheckpoints(root)}
+		defer r.checkpoints.close()
+		s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
+		defer func() {
+			for _, slot := range s.slots {
+				if slot != nil && slot.scoreCache != nil {
+					slot.scoreCache.close()
+				}
+			}
+		}()
+		var got []float32
+		open := func(tokens []int32) *evaluationRequest {
+			return &evaluationRequest{ctx: ctx, done: make(chan error, 1), open: func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
+				return r.openEvaluation(slot, &model.PreparedRequest{Tokens: tokens, ScorePrefix: 4}, nil, func(h *mlx.Array) error {
+					got = h.Floats()
+					return nil
+				}, peers...), nil
+			}}
+		}
+		prefix := []int32{1, 2, 3, 4, 5, 6, 7, 8}
+		warm := open(prefix)
+		s.admitEvaluation(warm, s.selectSlot(warm))
+		s.stepEvaluation(s.slots[0])
+		if err := <-warm.done; err != nil {
+			t.Fatal(err)
+		}
+		if err := r.flushCheckpoints(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if d := r.checkpoints.open(s.slots[0].scoreCache); d == nil || len(d.saved) == 0 {
+			t.Fatal("warm prefix was not saved to disk")
+		}
+		// Slot zero is occupied by another request before the fork arrives.
+		next := open(append(slices.Clone(prefix), 30))
+		s.admitEvaluation(next, s.selectSlot(next))
+		fork := open(append(slices.Clone(prefix), 20))
+		s.admitEvaluation(fork, s.selectSlot(fork))
+		if s.slots[1].evaluation.state.restore != nil {
+			t.Fatal("resident peer prefix was replaced by a disk restore")
+		}
+		if got := s.slots[1].evaluation.state.position; got != len(prefix) {
+			t.Fatalf("busy-peer cached tokens %d, want %d", got, len(prefix))
+		}
+		s.finishEvaluation(s.slots[0], context.Canceled)
+		s.slots[0].scoreCache.close()
+		s.stepEvaluation(s.slots[1])
+		if err := <-fork.done; err != nil {
+			t.Fatal(err)
+		}
+		var sum, squares float32
+		var want []float32
+		for _, n := range append(slices.Clone(prefix), 20) {
+			sum += float32(n)
+			squares += float32(n * n)
+			want = append(want, sum+squares)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("shared evaluation %v, want cumulative result %v", got, want)
+		}
+	})
 }

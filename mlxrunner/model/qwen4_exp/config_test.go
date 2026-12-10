@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -87,6 +88,16 @@ func TestParseConfig(t *testing.T) {
 	wantScale := float32(1 / math.Sqrt(256))
 	if cfg.Scale != wantScale {
 		t.Fatalf("attention scale = %v, want %v", cfg.Scale, wantScale)
+	}
+}
+
+func TestParseConfigAcceptsQwen4Moe(t *testing.T) {
+	cfg, err := parseConfig([]byte(strings.Replace(testConfig, "qwen4_exp_text", "qwen4_moe_text", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelType != "qwen4_moe_text" {
+		t.Fatalf("model_type = %q", cfg.ModelType)
 	}
 }
 

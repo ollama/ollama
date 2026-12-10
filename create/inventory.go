@@ -223,6 +223,11 @@ func SafetensorsConfigFiles(dir string) ([]string, error) {
 			names = append(names, name)
 		}
 	}
+	compatTokenizer, err := qwen4CompatTokenizerFiles(dir, names)
+	if err != nil {
+		return nil, err
+	}
+	names = append(names, compatTokenizer...)
 	if codecDir, err := lfm3CodecDir(dir); err != nil {
 		return nil, err
 	} else if codecDir != "" {

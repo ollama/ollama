@@ -186,7 +186,7 @@ func TestModelShowCacheBypassesSystemAndOptionsOverlays(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local key failed: %v", err)
 	}
-	cache.setLocal(key, digest, &api.ShowResponse{System: "cached", ModelInfo: map[string]any{}})
+	cache.setLocal(key, digest, envconfig.ContextLength(), &api.ShowResponse{System: "cached", ModelInfo: map[string]any{}})
 
 	s := Server{modelCaches: &modelCaches{show: cache}}
 	w := createRequest(t, s.ShowHandler, api.ShowRequest{

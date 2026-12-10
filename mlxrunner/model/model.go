@@ -32,6 +32,11 @@ type Model interface {
 	MaxContextLength() int
 }
 
+// PromptTokenValidator rejects prompt tokens a model cannot consume safely.
+type PromptTokenValidator interface {
+	ValidatePromptToken(int32) error
+}
+
 // SkippedTensorsModel identifies checkpoint tensors to exclude from MLX loading.
 // Names use the original safetensors namespace, including any quantization
 // companions. The model is responsible for accessing any required skipped tensors.
@@ -87,14 +92,16 @@ type BlockSelector interface {
 	// samples one of each row's unique candidate IDs, taking IDs and scores
 	// [N,K] and returning tokens [N] and probabilities [N,K]. Select returns
 	// tokens [B,L] and each position's candidate IDs and probabilities [B,L,K],
-	// which verification uses to correct the proposal.
+	// which verification uses to correct the proposal. For probabilities in
+	// full vocabulary order [B,L,V], Select may return nil IDs.
 	Select(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array)
 }
 
 var (
-	mu            sync.Mutex
-	registry      = make(map[string]func(root *Root) (Model, error))
-	draftRegistry = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	mu                       sync.Mutex
+	registry                 = make(map[string]func(root *Root) (Model, error))
+	draftRegistry            = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	hostBackedTensorRegistry = make(map[string]func(root *Root) ([]string, error))
 )
 
 // Register registers a model constructor by architecture name.
@@ -107,6 +114,26 @@ func Register(arch string, fn func(root *Root) (Model, error)) {
 		panic(fmt.Sprintf("model architecture %q already registered", arch))
 	}
 	registry[arch] = fn
+}
+
+// RegisterHostBackedTensors registers the model's admission-time selection of
+// tensor layers that its loader keeps on the host. Unknown models count all
+// tensor layers as GPU-resident.
+func RegisterHostBackedTensors(arch string, fn func(root *Root) ([]string, error)) {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, exists := hostBackedTensorRegistry[arch]; exists {
+		panic(fmt.Sprintf("host-backed tensors for architecture %q already registered", arch))
+	}
+	hostBackedTensorRegistry[arch] = fn
+}
+
+// HostBackedTensorSelector returns the model's host-tensor selection, if any.
+func HostBackedTensorSelector(arch string) (func(root *Root) ([]string, error), bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	fn, ok := hostBackedTensorRegistry[arch]
+	return fn, ok
 }
 
 // RegisterDraft registers a draft model constructor by architecture name.
