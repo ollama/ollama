@@ -8,18 +8,115 @@
 #import <ServiceManagement/ServiceManagement.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#include <errno.h>
+#include <libproc.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 extern NSString *SystemWidePath;
 
-@interface AppDelegate () <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+static NSString *const ClaudeDownloadPageURL = @"https://claude.com/download";
+static NSString *const ChatGPTDownloadPageURL = @"https://chatgpt.com/download";
+static NSString *const ChatGPTDiskImageURL =
+    @"https://persistent.oaistatic.com/codex-app-prod/Codex.dmg";
+
+typedef NS_ENUM(NSInteger, DesktopDownloadKind) {
+    DesktopDownloadNone,
+    DesktopDownloadClaude,
+    DesktopDownloadChatGPT,
+};
+
+typedef NS_ENUM(NSInteger, ChatGPTRestartAction) {
+    ChatGPTRestartActionAddModels,
+    ChatGPTRestartActionUpdateModels,
+    ChatGPTRestartActionRemoveModels,
+};
+
+static void configureChatGPTRestartAlert(NSAlert *alert,
+                                         ChatGPTRestartAction action) {
+    switch (action) {
+    case ChatGPTRestartActionAddModels:
+        [alert setMessageText:@"Restart ChatGPT to add Ollama models?"];
+        [alert setInformativeText:
+            @"ChatGPT must restart to add Ollama models. Any running task will stop."];
+        break;
+    case ChatGPTRestartActionUpdateModels:
+        [alert setMessageText:@"Restart ChatGPT to update Ollama models?"];
+        [alert setInformativeText:
+            @"ChatGPT must restart to update Ollama models. Any running task will stop."];
+        break;
+    case ChatGPTRestartActionRemoveModels:
+        [alert setMessageText:@"Restart ChatGPT to remove Ollama models?"];
+        [alert setInformativeText:
+            @"ChatGPT must restart to remove Ollama models. Any running task will stop."];
+        break;
+    }
+    [alert addButtonWithTitle:@"Restart ChatGPT"];
+}
+
+@interface AppDelegate () <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, NSURLSessionDownloadDelegate>
 @property(strong, nonatomic) NSStatusItem *statusItem;
 @property(assign, nonatomic) BOOL updateAvailable;
 @property(assign, nonatomic) BOOL systemShutdownInProgress;
+@property(strong, nonatomic) NSMenuItem *updateAvailableMenuItem;
+@property(strong, nonatomic) NSMenuItem *restartMenuItem;
+@property(strong, nonatomic) NSURLSession *claudeDownloadSession;
+@property(strong, nonatomic) NSURLSessionDownloadTask *claudeDownloadTask;
+@property(strong, nonatomic) NSAlert *claudeDownloadAlert;
+@property(strong, nonatomic) NSProgressIndicator *claudeDownloadProgress;
+@property(strong, nonatomic) NSURL *claudeDownloadedInstallerURL;
+@property(strong, nonatomic) NSError *claudeDownloadError;
+@property(assign, nonatomic) BOOL claudeDownloadCancelled;
+@property(assign, nonatomic) BOOL claudeDownloadCompleted;
+@property(assign, nonatomic) BOOL claudeDownloadModalRunning;
+@property(assign, nonatomic) DesktopDownloadKind desktopDownloadKind;
+@property(assign, nonatomic) BOOL quitInProgress;
+@property(assign, nonatomic) BOOL systemTerminationReplyPending;
+@property(strong, nonatomic) NSApplication *systemTerminationApplication;
+- (enum ClaudeInstallResult)downloadClaude;
+- (enum ClaudeInstallResult)downloadChatGPT;
+- (enum ClaudeInstallResult)downloadDesktopApp:(DesktopDownloadKind)kind;
+- (enum ClaudeInstallResult)finishDesktopDownload;
+- (void)showClaudeDownloadFailure:(NSError *)error;
+- (void)showClaudeInstallFailure:(NSError *)error;
+- (void)showChatGPTDownloadFailure:(NSError *)error;
+- (void)showChatGPTInstallFailure:(NSError *)error;
+- (void)requestQuit;
+- (void)completeSystemTermination;
 @end
 
 @implementation AppDelegate
 
-bool firstTimeRun,startHidden; // Set in run before initialization
+bool showOnboarding,startHidden; // Set in run before initialization
+
+static NSBundle *OllamaResourceBundle(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    if ([bundle.bundlePath hasSuffix:@".app"]) {
+        return bundle;
+    }
+
+    NSString *cwdPath = [[NSFileManager defaultManager] currentDirectoryPath];
+    NSArray<NSString *> *bundlePaths = @[
+        [cwdPath stringByAppendingPathComponent:@"darwin/Ollama.app"],
+        [cwdPath stringByAppendingPathComponent:@"app/darwin/Ollama.app"],
+    ];
+    for (NSString *bundlePath in bundlePaths) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:bundlePath]) {
+            return [NSBundle bundleWithPath:bundlePath];
+        }
+    }
+
+    return bundle;
+}
+
+static NSImage *ollamaApplicationIcon(void) {
+    NSBundle *bundle = OllamaResourceBundle();
+    NSString *iconPath = [bundle pathForResource:@"icon" ofType:@"icns"];
+    if (iconPath == nil) {
+        return [NSApp applicationIconImage];
+    }
+    return [[NSImage alloc] initWithContentsOfFile:iconPath];
+}
 
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
     for (NSURL *url in urls) {
@@ -29,12 +126,12 @@ bool firstTimeRun,startHidden; // Set in run before initialization
             if (path && ([path isEqualToString:@"/connect"] || [url.host isEqualToString:@"connect"])) {
                 // Special case: handle connect by opening browser instead of app
                 handleConnectURL();
+            } else if (path && ([path isEqualToString:@"/apps"] || [url.host isEqualToString:@"apps"])) {
+                [self appsUI];
             } else {
-                // Set app to be active and visible
-                [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-                [NSApp activateIgnoringOtherApps:YES];
+                [self openUI];
             }
-            
+
             break;
         }
     }
@@ -51,51 +148,48 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     // if we're in development mode, set the app icon
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
     if (![bundlePath hasSuffix:@".app"]) {
-        NSString *cwdPath =
-            [[NSFileManager defaultManager] currentDirectoryPath];
-        NSString *iconPath = [cwdPath
-            stringByAppendingPathComponent:
-                [NSString
-                    stringWithFormat:
-                        @"darwin/Ollama.app/Contents/Resources/icon.icns"]];
-        NSImage *customIcon = [[NSImage alloc] initWithContentsOfFile:iconPath];
-        [NSApp setApplicationIconImage:customIcon];
+        NSImage *customIcon = ollamaApplicationIcon();
+        if (customIcon != nil) {
+            [NSApp setApplicationIconImage:customIcon];
+        }
     }
 
     // Create status item and menu
     NSMenu *menu = [[NSMenu alloc] init];
-    NSMenuItem *openMenuItem =
-        [[NSMenuItem alloc] initWithTitle:@"Open Ollama"
-                                   action:@selector(openUI)
-                            keyEquivalent:@""];
-    [openMenuItem setTarget:self];
-    [menu addItem:openMenuItem];
+    [menu setAutoenablesItems:NO];
 
-    [menu addItemWithTitle:@"Settings..."
+    NSMenuItem *appsMenuItem =
+        [[NSMenuItem alloc] initWithTitle:@"Open Ollama"
+                                   action:@selector(appsUI)
+                            keyEquivalent:@""];
+    [appsMenuItem setTarget:self];
+    [menu addItem:appsMenuItem];
+
+    [menu addItemWithTitle:@"Settings"
                     action:@selector(settingsUI)
              keyEquivalent:@","];
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *updateAvailable =
+    self.updateAvailableMenuItem =
         [[NSMenuItem alloc] initWithTitle:@"An update is available"
                                    action:nil
                             keyEquivalent:@""];
-    [updateAvailable setEnabled:NO];
-    [updateAvailable setHidden:YES];
-    [menu addItem:updateAvailable];
+    [self.updateAvailableMenuItem setEnabled:NO];
+    [self.updateAvailableMenuItem setHidden:YES];
+    [menu addItem:self.updateAvailableMenuItem];
 
-    NSMenuItem *restartMenuItem =
+    self.restartMenuItem =
         [[NSMenuItem alloc] initWithTitle:@"Restart to update"
                                    action:@selector(startUpdate)
                             keyEquivalent:@""];
-    [restartMenuItem setTarget:self];
-    [restartMenuItem setHidden:YES];
-    [menu addItem:restartMenuItem];
+    [self.restartMenuItem setTarget:self];
+    [self.restartMenuItem setHidden:YES];
+    [menu addItem:self.restartMenuItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
     [menu addItemWithTitle:@"Quit Ollama"
-                    action:@selector(quit)
+                    action:@selector(requestQuit)
              keyEquivalent:@"q"];
 
     self.statusItem = [[NSStatusBar systemStatusBar]
@@ -107,7 +201,7 @@ bool firstTimeRun,startHidden; // Set in run before initialization
                          context:nil];
 
     self.statusItem.menu = menu;
-    [self showIcon];
+    [self refreshStatusItem];
 
     // Application menu
     NSString *appName = @"Ollama";
@@ -153,7 +247,7 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     [fileMenu addItem:newChatItem];
     [fileMenu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *closeItem = [[NSMenuItem alloc] initWithTitle:@"Close Window" action:@selector(hide:) keyEquivalent:@"w"];
+    NSMenuItem *closeItem = [[NSMenuItem alloc] initWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
     [fileMenu addItem:closeItem];
     [fileMenuItem setSubmenu:fileMenu];
     [mainMenu addItem:fileMenuItem];
@@ -214,10 +308,10 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     dispatch_async(dispatch_get_main_queue(), ^{
         if (hidden || startHidden) {
             darwinStartHiddenTasks();
+        } else if (showOnboarding) {
+            StartUI("/");
         } else {
-            if (!startHidden) {
-                StartUI("/");
-            }
+            StartUI("/connect");
         }
     });
 }
@@ -238,15 +332,13 @@ bool firstTimeRun,startHidden; // Set in run before initialization
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasVisibleWindows {
-    [self openUI];
+    ShowUI();
     return YES;
 }
 
 - (void)showUpdateAvailable {
     self.updateAvailable = YES;
-    [self.statusItem.menu.itemArray[3] setHidden:NO];
-    [self.statusItem.menu.itemArray[4] setHidden:NO];
-    [self showIcon];
+    [self refreshStatusItem];
 }
 
 - (void)aboutOllama {
@@ -264,7 +356,410 @@ bool firstTimeRun,startHidden; // Set in run before initialization
 }
 
 - (void)openUI {
-    ShowUI();
+    [self uiRequest:@"/"];
+}
+
+- (void)showClaudeDownloadFailure:(NSError *)error {
+    appLogInfo([NSString stringWithFormat:@"Unable to download Claude: %@",
+                                          error]);
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setAlertStyle:NSAlertStyleWarning];
+    [alert setIcon:ollamaApplicationIcon()];
+    [alert setMessageText:@"Claude couldn’t be downloaded"];
+    [alert setInformativeText:
+        @"Try again or download Claude from its website."];
+    [alert addButtonWithTitle:@"Open download page"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        [[NSWorkspace sharedWorkspace]
+            openURL:[NSURL URLWithString:ClaudeDownloadPageURL]];
+    }
+}
+
+- (void)showClaudeInstallFailure:(NSError *)error {
+    appLogInfo([NSString stringWithFormat:@"Unable to install Claude: %@",
+                                          error]);
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setAlertStyle:NSAlertStyleWarning];
+    [alert setIcon:ollamaApplicationIcon()];
+    [alert setMessageText:@"Claude couldn’t be installed"];
+    [alert setInformativeText:
+        @"Try again or install Claude from its website."];
+    [alert addButtonWithTitle:@"Open download page"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        [[NSWorkspace sharedWorkspace]
+            openURL:[NSURL URLWithString:ClaudeDownloadPageURL]];
+    }
+}
+
+- (void)showChatGPTDownloadFailure:(NSError *)error {
+    appLogInfo([NSString stringWithFormat:@"Unable to download ChatGPT: %@",
+                                          error]);
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setAlertStyle:NSAlertStyleWarning];
+    [alert setIcon:ollamaApplicationIcon()];
+    [alert setMessageText:@"ChatGPT couldn’t be downloaded"];
+    [alert setInformativeText:
+        @"Try again or download ChatGPT from its website."];
+    [alert addButtonWithTitle:@"Open download page"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        [[NSWorkspace sharedWorkspace]
+            openURL:[NSURL URLWithString:ChatGPTDownloadPageURL]];
+    }
+}
+
+- (void)showChatGPTInstallFailure:(NSError *)error {
+    appLogInfo([NSString stringWithFormat:@"Unable to install ChatGPT: %@",
+                                          error]);
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setAlertStyle:NSAlertStyleWarning];
+    [alert setIcon:ollamaApplicationIcon()];
+    [alert setMessageText:@"ChatGPT couldn’t be installed"];
+    [alert setInformativeText:
+        @"Try again or install ChatGPT from its website."];
+    [alert addButtonWithTitle:@"Open download page"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        [[NSWorkspace sharedWorkspace]
+            openURL:[NSURL URLWithString:ChatGPTDownloadPageURL]];
+    }
+}
+
+- (enum ClaudeInstallResult)downloadClaude {
+    return [self downloadDesktopApp:DesktopDownloadClaude];
+}
+
+- (enum ClaudeInstallResult)downloadChatGPT {
+    return [self downloadDesktopApp:DesktopDownloadChatGPT];
+}
+
+- (enum ClaudeInstallResult)downloadDesktopApp:(DesktopDownloadKind)kind {
+    if (self.claudeDownloadTask != nil) {
+        return ClaudeInstallCancelled;
+    }
+
+    BOOL chatGPT = kind == DesktopDownloadChatGPT;
+    char *downloadAuthorization = NULL;
+    char *downloadURL = NULL;
+    NSString *downloadURLString = ChatGPTDiskImageURL;
+    NSString *authorization = nil;
+    if (!chatGPT) {
+        downloadURL = ClaudeDesktopDownloadRequest(&downloadAuthorization);
+        downloadURLString = downloadURL == NULL
+            ? nil
+            : [NSString stringWithUTF8String:downloadURL];
+        authorization = downloadAuthorization == NULL
+            ? nil
+            : [NSString stringWithUTF8String:downloadAuthorization];
+        free(downloadURL);
+        free(downloadAuthorization);
+    }
+    NSURL *url = downloadURLString == nil
+        ? nil
+        : [NSURL URLWithString:downloadURLString];
+    if (url == nil || (!chatGPT && authorization.length == 0)) {
+        NSError *error = [NSError
+            errorWithDomain:@"com.ollama.app"
+                       code:3
+                   userInfo:@{NSLocalizedDescriptionKey:
+                       chatGPT
+                           ? @"Ollama could not prepare the ChatGPT download."
+                           : @"Ollama could not authenticate the download request."}];
+        if (chatGPT) {
+            [self showChatGPTDownloadFailure:error];
+        } else {
+            [self showClaudeDownloadFailure:error];
+        }
+        return ClaudeInstallFailed;
+    }
+
+    NSString *appName = chatGPT ? @"ChatGPT" : @"Claude";
+
+    self.claudeDownloadAlert = [[NSAlert alloc] init];
+    [self.claudeDownloadAlert setAlertStyle:NSAlertStyleInformational];
+    [self.claudeDownloadAlert setIcon:ollamaApplicationIcon()];
+    [self.claudeDownloadAlert setMessageText:
+        [NSString stringWithFormat:@"Downloading %@", appName]];
+    [self.claudeDownloadAlert setInformativeText:
+        [NSString stringWithFormat:
+            @"%@ will be installed when the download finishes.", appName]];
+    [self.claudeDownloadAlert addButtonWithTitle:@"Cancel"];
+    self.claudeDownloadProgress = [[NSProgressIndicator alloc]
+        initWithFrame:NSMakeRect(0, 0, 260, 12)];
+    [self.claudeDownloadProgress setStyle:NSProgressIndicatorStyleBar];
+    [self.claudeDownloadProgress setMinValue:0];
+    [self.claudeDownloadProgress setMaxValue:100];
+    [self.claudeDownloadProgress setIndeterminate:YES];
+    [self.claudeDownloadProgress startAnimation:nil];
+    [self.claudeDownloadAlert setAccessoryView:self.claudeDownloadProgress];
+
+    self.claudeDownloadCancelled = NO;
+    self.claudeDownloadCompleted = NO;
+    self.claudeDownloadedInstallerURL = nil;
+    self.claudeDownloadError = nil;
+    self.desktopDownloadKind = kind;
+    NSURLSessionConfiguration *configuration =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    self.claudeDownloadSession = [NSURLSession
+        sessionWithConfiguration:configuration
+                        delegate:self
+                   delegateQueue:[NSOperationQueue mainQueue]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    if (authorization.length > 0) {
+        [request setValue:authorization forHTTPHeaderField:@"Authorization"];
+    }
+    self.claudeDownloadTask = [self.claudeDownloadSession
+        downloadTaskWithRequest:request];
+
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.claudeDownloadTask resume];
+    self.claudeDownloadModalRunning = YES;
+    NSModalResponse response = [self.claudeDownloadAlert runModal];
+    self.claudeDownloadModalRunning = NO;
+    if (response == NSAlertFirstButtonReturn &&
+        !self.claudeDownloadCompleted) {
+        self.claudeDownloadCancelled = YES;
+        [self.claudeDownloadTask cancel];
+        return ClaudeInstallCancelled;
+    }
+    if (self.claudeDownloadCompleted) {
+        return [self finishDesktopDownload];
+    }
+    return ClaudeInstallCancelled;
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)response;
+    if (session != self.claudeDownloadSession ||
+        task != self.claudeDownloadTask) {
+        completionHandler(request);
+        return;
+    }
+    NSMutableURLRequest *redirect = [request mutableCopy];
+    [redirect setValue:nil forHTTPHeaderField:@"Authorization"];
+    completionHandler(redirect);
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    (void)session;
+    (void)bytesWritten;
+    if (downloadTask != self.claudeDownloadTask ||
+        totalBytesExpectedToWrite <= 0) {
+        return;
+    }
+    if (self.claudeDownloadProgress.indeterminate) {
+        [self.claudeDownloadProgress stopAnimation:nil];
+        [self.claudeDownloadProgress setIndeterminate:NO];
+    }
+    [self.claudeDownloadProgress
+        setDoubleValue:(100.0 * totalBytesWritten) /
+                       totalBytesExpectedToWrite];
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    (void)session;
+    if (downloadTask != self.claudeDownloadTask ||
+        self.claudeDownloadCancelled) {
+        return;
+    }
+
+    NSError *error = nil;
+    NSHTTPURLResponse *response =
+        [downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]
+            ? (NSHTTPURLResponse *)downloadTask.response
+            : nil;
+    NSString *host = response.URL.host.lowercaseString;
+    BOOL chatGPT = self.desktopDownloadKind == DesktopDownloadChatGPT;
+    BOOL trustedHost = chatGPT
+        ? [host isEqualToString:@"persistent.oaistatic.com"]
+        : ([host isEqualToString:@"claude.ai"] ||
+           [host hasSuffix:@".claude.ai"]);
+    if (response.statusCode != 200 || !trustedHost ||
+        ![response.URL.scheme isEqualToString:@"https"]) {
+        error = [NSError
+            errorWithDomain:@"com.ollama.app"
+                       code:1
+                   userInfo:@{NSLocalizedDescriptionKey:
+                       chatGPT
+                           ? @"ChatGPT returned an invalid download response."
+                           : @"Claude returned an invalid download response."}];
+    }
+
+    if (error == nil) {
+        NSDictionary *attributes = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:location.path
+                             error:&error];
+        if (error == nil && [attributes fileSize] < 1024 * 1024) {
+            error = [NSError
+                errorWithDomain:@"com.ollama.app"
+                       code:2
+                   userInfo:@{NSLocalizedDescriptionKey:
+                           chatGPT
+                               ? @"ChatGPT returned an incomplete download."
+                               : @"Claude returned an incomplete download."}];
+        }
+    }
+
+    if (error == nil) {
+        NSString *fileName = [NSString
+            stringWithFormat:chatGPT ? @"ChatGPT-%@.dmg" : @"Claude-%@.zip",
+                             [NSUUID UUID].UUIDString];
+        NSURL *installerURL = [NSURL fileURLWithPath:
+            [NSTemporaryDirectory() stringByAppendingPathComponent:fileName]];
+        if ([[NSFileManager defaultManager] moveItemAtURL:location
+                                                   toURL:installerURL
+                                                   error:&error]) {
+            self.claudeDownloadedInstallerURL = installerURL;
+        }
+    }
+    self.claudeDownloadError = error;
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    if (session != self.claudeDownloadSession ||
+        task != self.claudeDownloadTask) {
+        return;
+    }
+    if (error != nil && !self.claudeDownloadCancelled) {
+        self.claudeDownloadError = error;
+    }
+    self.claudeDownloadCompleted = YES;
+    if (self.claudeDownloadModalRunning) {
+        [NSApp abortModal];
+        return;
+    }
+    [self finishDesktopDownload];
+}
+
+- (enum ClaudeInstallResult)finishDesktopDownload {
+    BOOL cancelled = self.claudeDownloadCancelled;
+    BOOL chatGPT = self.desktopDownloadKind == DesktopDownloadChatGPT;
+    NSString *appName = chatGPT ? @"ChatGPT" : @"Claude";
+
+    [self.claudeDownloadProgress stopAnimation:nil];
+    [self.claudeDownloadAlert.window orderOut:nil];
+    [self.claudeDownloadSession finishTasksAndInvalidate];
+    self.claudeDownloadTask = nil;
+    self.claudeDownloadSession = nil;
+    self.claudeDownloadProgress = nil;
+    self.claudeDownloadAlert = nil;
+
+    if (cancelled) {
+        self.claudeDownloadError = nil;
+        self.claudeDownloadedInstallerURL = nil;
+        self.claudeDownloadCancelled = NO;
+        self.claudeDownloadCompleted = NO;
+        self.desktopDownloadKind = DesktopDownloadNone;
+        return ClaudeInstallCancelled;
+    }
+    if (self.claudeDownloadError != nil ||
+        self.claudeDownloadedInstallerURL == nil) {
+        if (self.claudeDownloadError == nil) {
+            self.claudeDownloadError = [NSError
+                errorWithDomain:@"com.ollama.app"
+                           code:3
+                       userInfo:@{NSLocalizedDescriptionKey:
+                           chatGPT
+                               ? @"The ChatGPT installer was not downloaded."
+                               : @"The Claude installer was not downloaded."}];
+        }
+        if (chatGPT) {
+            [self showChatGPTDownloadFailure:self.claudeDownloadError];
+        } else {
+            [self showClaudeDownloadFailure:self.claudeDownloadError];
+        }
+        self.claudeDownloadError = nil;
+        self.claudeDownloadedInstallerURL = nil;
+        self.claudeDownloadCancelled = NO;
+        self.claudeDownloadCompleted = NO;
+        self.desktopDownloadKind = DesktopDownloadNone;
+        return ClaudeInstallFailed;
+    }
+    BOOL installed = NO;
+    if (chatGPT) {
+        NSAlert *installAlert = [[NSAlert alloc] init];
+        [installAlert setAlertStyle:NSAlertStyleInformational];
+        [installAlert setIcon:ollamaApplicationIcon()];
+        [installAlert setMessageText:@"Installing ChatGPT"];
+        [installAlert setInformativeText:
+            @"Ollama is verifying and copying the ChatGPT app."];
+        NSButton *installingButton =
+            [installAlert addButtonWithTitle:@"Installing…"];
+        [installingButton setEnabled:NO];
+        NSProgressIndicator *installProgress = [[NSProgressIndicator alloc]
+            initWithFrame:NSMakeRect(0, 0, 260, 12)];
+        [installProgress setStyle:NSProgressIndicatorStyleBar];
+        [installProgress setIndeterminate:YES];
+        [installProgress startAnimation:nil];
+        [installAlert setAccessoryView:installProgress];
+
+        NSString *installerPath =
+            [self.claudeDownloadedInstallerURL.path copy];
+        __block BOOL backgroundInstalled = NO;
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                backgroundInstalled = InstallCodexDesktopDiskImage(
+                    installerPath.fileSystemRepresentation);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSApp abortModal];
+                });
+            });
+        [NSApp activateIgnoringOtherApps:YES];
+        [installAlert runModal];
+        installed = backgroundInstalled;
+        [installProgress stopAnimation:nil];
+        [installAlert.window orderOut:nil];
+    } else {
+        installed = InstallClaudeDesktopArchive(
+            self.claudeDownloadedInstallerURL.fileSystemRepresentation);
+    }
+    NSError *removeError = nil;
+    [[NSFileManager defaultManager]
+        removeItemAtURL:self.claudeDownloadedInstallerURL
+                  error:&removeError];
+    if (removeError != nil) {
+        appLogInfo([NSString stringWithFormat:chatGPT
+            ? @"Unable to remove downloaded ChatGPT installer: %@"
+            : @"Unable to remove downloaded Claude archive: %@",
+            removeError]);
+    }
+    if (!installed) {
+        NSError *installError = [NSError
+            errorWithDomain:@"com.ollama.app"
+                       code:4
+                   userInfo:@{NSLocalizedDescriptionKey:
+                       [NSString stringWithFormat:
+                           @"%@ could not be installed.", appName]}];
+        if (chatGPT) {
+            [self showChatGPTInstallFailure:installError];
+        } else {
+            [self showClaudeInstallFailure:installError];
+        }
+    }
+    self.claudeDownloadError = nil;
+    self.claudeDownloadedInstallerURL = nil;
+    self.claudeDownloadCancelled = NO;
+    self.claudeDownloadCompleted = NO;
+    self.desktopDownloadKind = DesktopDownloadNone;
+    return installed ? ClaudeInstallerOpened : ClaudeInstallFailed;
+}
+
+- (void)appsUI {
+    [self uiRequest:@"/connect"];
 }
 
 - (void)newChat {
@@ -293,14 +788,42 @@ bool firstTimeRun,startHidden; // Set in run before initialization
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    // Allow termination if the system is shutting down or restarting
     if (self.systemShutdownInProgress) {
-        return NSTerminateNow;
+        if (!IsClaudeGatewayConfigured()) {
+            return NSTerminateNow;
+        }
+        self.systemTerminationApplication = sender;
+        self.systemTerminationReplyPending = YES;
+        if (self.quitInProgress) {
+            return NSTerminateLater;
+        }
+        self.quitInProgress = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            BOOL succeeded = RestoreClaudeGatewayForShutdown();
+            if (!succeeded) {
+                appLogInfo(@"Unable to restore Claude during system shutdown");
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self completeSystemTermination];
+            });
+        });
+        return NSTerminateLater;
     }
     // Otherwise just hide the app (for Cmd+Q, close button, etc.)
     [NSApp hide:nil];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     return NSTerminateCancel;
+}
+
+- (void)completeSystemTermination {
+    if (!self.systemTerminationReplyPending) {
+        return;
+    }
+    NSApplication *application = self.systemTerminationApplication;
+    self.systemTerminationReplyPending = NO;
+    self.systemTerminationApplication = nil;
+    self.quitInProgress = NO;
+    [application replyToApplicationShouldTerminate:YES];
 }
 
 - (IBAction)terminate:(id)sender {
@@ -309,11 +832,15 @@ bool firstTimeRun,startHidden; // Set in run before initialization
 }
 
 - (BOOL)windowShouldClose:(id)sender {
-    [NSApp hide:nil];
+    // Keep the webview alive without restoring the window on app activation.
+    [sender orderOut:nil];
     return NO;
 }
 
-- (void)showIcon {
+- (void)refreshStatusItem {
+    [self.updateAvailableMenuItem setHidden:!self.updateAvailable];
+    [self.restartMenuItem setHidden:!self.updateAvailable];
+
     NSAppearance *appearance = self.statusItem.button.effectiveAppearance;
     NSString *appearanceName = (NSString *)(appearance.name);
     NSString *iconName = @"ollama";
@@ -325,31 +852,79 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     }
 
     NSImage *statusImage;
-    NSBundle *bundle = [NSBundle mainBundle];
-    if (![bundle.bundlePath hasSuffix:@".app"]) {
-        NSString *cwdPath =
-            [[NSFileManager defaultManager] currentDirectoryPath];
-        NSString *bundlePath =
-            [cwdPath stringByAppendingPathComponent:
-                         [NSString stringWithFormat:@"darwin/Ollama.app"]];
-        bundle = [NSBundle bundleWithPath:bundlePath];
+    statusImage = [OllamaResourceBundle() imageForResource:iconName];
+    if (statusImage) {
+        [statusImage setTemplate:YES];
+        self.statusItem.button.title = @"";
+        self.statusItem.button.image = statusImage;
+    } else {
+        self.statusItem.button.image = nil;
+        self.statusItem.button.title = @"Ollama";
     }
-
-    statusImage = [bundle imageForResource:iconName];
-    [statusImage setTemplate:YES];
-    self.statusItem.button.image = statusImage;
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
                       ofObject:(id)object
                         change:(NSDictionary<NSKeyValueChangeKey, id> *)change
                        context:(void *)context {
-    [self showIcon];
+    [self refreshStatusItem];
 }
 
 - (void)hide {
     [NSApp hide:nil];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+}
+
+- (void)requestQuit {
+    if (self.quitInProgress) {
+        return;
+    }
+    if (!IsClaudeGatewayConfigured()) {
+        [self quit];
+        return;
+    }
+
+    BOOL restartClaude = IsClaudeDesktopRunning();
+    if (restartClaude) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        [alert setAlertStyle:NSAlertStyleWarning];
+        [alert setIcon:ollamaApplicationIcon()];
+        [alert setMessageText:@"Restart Claude before quitting Ollama?"];
+        [alert setInformativeText:
+            @"Claude must restart before Ollama quits. Any running task will stop."];
+        [alert addButtonWithTitle:@"Restart Claude and Quit"];
+        [alert addButtonWithTitle:@"Cancel"];
+        if ([alert runModal] != NSAlertFirstButtonReturn) {
+            return;
+        }
+    }
+
+    self.quitInProgress = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL succeeded = SetClaudeGatewayInstalled(false, restartClaude);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.systemTerminationReplyPending) {
+                if (!succeeded) {
+                    appLogInfo(@"Unable to restore Claude during system shutdown");
+                }
+                [self completeSystemTermination];
+                return;
+            }
+            if (succeeded) {
+                [self quit];
+                return;
+            }
+
+            self.quitInProgress = NO;
+            NSAlert *alert = [[NSAlert alloc] init];
+            [alert setAlertStyle:NSAlertStyleWarning];
+            [alert setIcon:ollamaApplicationIcon()];
+            [alert setMessageText:@"Unable to quit Ollama"];
+            [alert setInformativeText:
+                @"Ollama couldn’t update Claude, so it is still running. Check the Ollama log and try again."];
+            [alert runModal];
+        });
+    });
 }
 
 - (void)quit {
@@ -509,16 +1084,35 @@ decidePolicyForNavigationAction:(WKNavigationAction *)action
     return nil;
 }
 
-// TODO (jmorganca): the confirm button is always "Confirm"
-// it should be customizable in the future
 - (void)webView:(WKWebView *)webView
     runJavaScriptConfirmPanelWithMessage:(NSString *)message
     initiatedByFrame:(WKFrameInfo *)frame
     completionHandler:(void (^)(BOOL))completionHandler {
 
     NSAlert *alert = [[NSAlert alloc] init];
-    [alert setMessageText:message];
-    [alert addButtonWithTitle:@"Confirm"];
+    [alert setAlertStyle:NSAlertStyleWarning];
+    [alert setIcon:ollamaApplicationIcon()];
+
+    if ([message isEqualToString:@"Restart Claude Desktop to use Ollama? Any running task will stop."]) {
+        [alert setMessageText:@"Restart Claude Desktop to use Ollama?"];
+        [alert setInformativeText:
+            @"Claude Desktop must restart to use Ollama. Any running task will stop."];
+        [alert addButtonWithTitle:@"Restart Claude Desktop"];
+    } else if ([message isEqualToString:@"Restart Claude Desktop to remove Ollama? Any running task will stop."]) {
+        [alert setMessageText:@"Restart Claude Desktop to remove Ollama?"];
+        [alert setInformativeText:
+            @"Claude Desktop must restart to remove Ollama. Any running task will stop."];
+        [alert addButtonWithTitle:@"Restart Claude Desktop"];
+    } else if ([message hasPrefix:@"Restart ChatGPT to add Ollama models?"]) {
+        configureChatGPTRestartAlert(alert, ChatGPTRestartActionAddModels);
+    } else if ([message hasPrefix:@"Restart ChatGPT to update Ollama models?"]) {
+        configureChatGPTRestartAlert(alert, ChatGPTRestartActionUpdateModels);
+    } else if ([message hasPrefix:@"Restart ChatGPT to remove Ollama models?"]) {
+        configureChatGPTRestartAlert(alert, ChatGPTRestartActionRemoveModels);
+    } else {
+        [alert setMessageText:message];
+        [alert addButtonWithTitle:@"Confirm"];
+    }
     [alert addButtonWithTitle:@"Cancel"];
 
     completionHandler([alert runModal] == NSAlertFirstButtonReturn);
@@ -621,45 +1215,96 @@ decidePolicyForNavigationAction:(WKNavigationAction *)action
 @end
 
 AppDelegate *appDelegate;
-void run(bool ftr, bool sh) {
+void run(bool so, bool sh) {
+    // Retain update notifications that arrive while AppKit initializes.
+    appDelegate = [[AppDelegate alloc] init];
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    appDelegate = [[AppDelegate alloc] init];
     [NSApp setDelegate:appDelegate];
-    firstTimeRun = ftr;
+    showOnboarding = so;
     startHidden = sh;
     [NSApp run];
     StopUI();
 }
 
-// killOtherInstances kills all other instances of the app currently
-// running. This way we can ensure that only the most recently started
-// instance of Ollama is running
-void killOtherInstances() {
+static BOOL isOllamaApplication(NSRunningApplication *app) {
+    NSString *bundleId = app.bundleIdentifier;
+    if (bundleId == nil || bundleId.length == 0) {
+        return NO;
+    }
+    return [bundleId isEqualToString:[[NSBundle mainBundle] bundleIdentifier]] ||
+        [bundleId isEqualToString:@"ai.ollama.ollama"] ||
+        [bundleId isEqualToString:@"com.electron.ollama"];
+}
+
+bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
     pid_t myPid = getpid();
     NSArray *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+    AppProcessIdentity *result = calloc(apps.count, sizeof(*result));
+    if (result == NULL && apps.count > 0) {
+        return false;
+    }
 
+    size_t resultCount = 0;
     for (NSRunningApplication *app in apps) {
-        NSString *bundleId = app.bundleIdentifier;
-        
-        // Skip apps without bundle identifiers
-        if (!bundleId || [bundleId length] == 0) {
+        pid_t pid = app.processIdentifier;
+        if (!isOllamaApplication(app) || pid == myPid) {
             continue;
         }
-        
-        if ([bundleId isEqualToString:[[NSBundle mainBundle] bundleIdentifier]] ||
-            [bundleId isEqualToString:@"ai.ollama.ollama"] ||
-            [bundleId isEqualToString:@"com.electron.ollama"]) {
-            
-            pid_t pid = app.processIdentifier;
-            if (pid != myPid && pid > 0) {
-                appLogInfo([NSString stringWithFormat:@"terminating other ollama instance %d", pid]);
-                kill(pid, SIGTERM);
-            } else if (pid == -1) {
-                appLogInfo([NSString stringWithFormat:@"skipping app with invalid pid: %@", bundleId]);
-            }
+        if (pid <= 0) {
+            appLogInfo([NSString stringWithFormat:
+                @"skipping app with invalid pid: %@", app.bundleIdentifier]);
+            continue;
         }
+
+        // Tie the NSWorkspace match to the kernel process. Re-read the start
+        // time after confirming the current app so PID reuse is rejected.
+        struct proc_bsdinfo before = {0};
+        int size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &before,
+                               sizeof(before));
+        if (size != sizeof(before)) {
+            if (kill(pid, 0) != 0 && errno == ESRCH) {
+                continue;
+            }
+            appLogInfo([NSString stringWithFormat:
+                @"unable to inspect ollama instance %d", pid]);
+            free(result);
+            return false;
+        }
+
+        NSRunningApplication *current =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (current == nil || current.isTerminated ||
+            !isOllamaApplication(current)) {
+            continue;
+        }
+
+        struct proc_bsdinfo after = {0};
+        size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &after, sizeof(after));
+        if (size != sizeof(after)) {
+            if (kill(pid, 0) != 0 && errno == ESRCH) {
+                continue;
+            }
+            appLogInfo([NSString stringWithFormat:
+                @"unable to confirm ollama instance %d", pid]);
+            free(result);
+            return false;
+        }
+        if (before.pbi_start_tvsec != after.pbi_start_tvsec ||
+            before.pbi_start_tvusec != after.pbi_start_tvusec) {
+            continue;
+        }
+
+        result[resultCount++] = (AppProcessIdentity){
+            .pid = pid,
+            .started_at = (int64_t)after.pbi_start_tvsec * 1000000 +
+                after.pbi_start_tvusec,
+        };
     }
+
+    *processes = result;
+    *count = resultCount;
+    return true;
 }
 
 // Move the source bundle to the system-wide applications location
@@ -992,6 +1637,36 @@ void updateAvailable() {
     });
 }
 
+enum ClaudeInstallResult installClaudeDesktop(void) {
+    __block enum ClaudeInstallResult result = ClaudeInstallFailed;
+    void (^install)(void) = ^{
+        if (appDelegate != nil) {
+            result = [appDelegate downloadClaude];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        install();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), install);
+    }
+    return result;
+}
+
+enum ClaudeInstallResult installCodexDesktop(void) {
+    __block enum ClaudeInstallResult result = ClaudeInstallFailed;
+    void (^install)(void) = ^{
+        if (appDelegate != nil) {
+            result = [appDelegate downloadChatGPT];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        install();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), install);
+    }
+    return result;
+}
+
 void quit() {
     dispatch_async(dispatch_get_main_queue(), ^{
       [appDelegate quit];
@@ -1095,6 +1770,17 @@ void styleWindow(uintptr_t wndPtr) {
     L.masksToBounds = NO;
     L.borderColor = nil;
     L.borderWidth = 0.0;
+}
+
+void setWindowResizable(uintptr_t wndPtr, bool resizable) {
+    NSWindow *w = (__bridge NSWindow *)wndPtr;
+    if (!w) return;
+
+    if (resizable) {
+        w.styleMask |= NSWindowStyleMaskResizable;
+    } else {
+        w.styleMask &= ~NSWindowStyleMaskResizable;
+    }
 }
 
 void drag(uintptr_t wndPtr) {

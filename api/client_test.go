@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -241,31 +243,57 @@ func TestClientStreamReportsEmptyBodyErrors(t *testing.T) {
 }
 
 func TestClientStreamReportsReadErrors(t *testing.T) {
-	client := NewClient(
-		&url.URL{Scheme: "http", Host: "example.com"},
-		&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			body := failingReader{
-				data: []byte(`{"message":{"content":"partial"}}` + "\n"),
-				err:  io.ErrUnexpectedEOF,
+	const chunk = `{"message":{"content":"partial"}}` + "\n"
+	const fragment = `{"message":{"content":"cut off`
+	const final = `{"done":true,"message":{"content":"final"}}`
+	for _, tc := range []struct {
+		name             string
+		body             string
+		readErr          error
+		cancelAfterChunk bool
+		wantChunks       []string
+		wantDone         bool
+		wantErr          error
+		wantMessage      string
+	}{
+		{name: "cut-off record", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, wantChunks: []string{"partial"}, wantErr: io.ErrUnexpectedEOF},
+		{name: "cut-off record after cancellation", body: chunk + fragment, readErr: io.ErrUnexpectedEOF, cancelAfterChunk: true, wantChunks: []string{"partial"}, wantErr: io.ErrUnexpectedEOF},
+		{name: "complete malformed line", body: chunk + fragment + "\n", readErr: io.ErrUnexpectedEOF, wantChunks: []string{"partial"}, wantMessage: fragment},
+		{name: "valid final record without newline", body: chunk + final, readErr: io.EOF, wantChunks: []string{"partial", "final"}, wantDone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewClient(
+				&url.URL{Scheme: "http", Host: "example.com"},
+				&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(&failingReader{data: []byte(tc.body), err: tc.readErr}),
+					}, nil
+				})},
+			)
+			var chunks []string
+			var done bool
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			err := client.Chat(ctx, &ChatRequest{}, func(resp ChatResponse) error {
+				chunks = append(chunks, resp.Message.Content)
+				done = done || resp.Done
+				if tc.cancelAfterChunk {
+					cancel()
+				}
+				return nil
+			})
+			if !slices.Equal(chunks, tc.wantChunks) || done != tc.wantDone {
+				t.Errorf("got chunks %q, done %t; want chunks %q, done %t", chunks, done, tc.wantChunks, tc.wantDone)
 			}
-
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Status:     "200 OK",
-				Body:       io.NopCloser(&body),
-				Header:     make(http.Header),
-			}, nil
-		})},
-	)
-
-	err := client.stream(t.Context(), http.MethodPost, "/api/chat", nil, func([]byte) error {
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected stream read error")
-	}
-	if !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
-		t.Fatalf("expected unexpected EOF, got %v", err)
+			if tc.wantMessage != "" {
+				if err == nil || err.Error() != tc.wantMessage {
+					t.Fatalf("got error %v, want %q", err, tc.wantMessage)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got error %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -398,6 +426,75 @@ func TestClientDo(t *testing.T) {
 	}
 }
 
+func TestHeadBlob(t *testing.T) {
+	testCases := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantExists bool
+		wantErr    string
+	}{
+		{
+			name:       "exists",
+			statusCode: http.StatusOK,
+			wantExists: true,
+		},
+		{
+			name:       "missing",
+			statusCode: http.StatusNotFound,
+			body:       `{"error":"missing"}`,
+		},
+		{
+			name:       "server error",
+			statusCode: http.StatusInternalServerError,
+			body:       `{"error":"stat failed"}`,
+			wantErr:    "stat failed",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewClient(
+				&url.URL{Scheme: "http", Host: "example.com"},
+				&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Method != http.MethodHead {
+						t.Fatalf("method = %q, want HEAD", req.Method)
+					}
+					if req.URL.Path != "/api/blobs/sha256:abc" {
+						t.Fatalf("path = %q, want /api/blobs/sha256:abc", req.URL.Path)
+					}
+
+					status := http.StatusText(tc.statusCode)
+					return &http.Response{
+						StatusCode: tc.statusCode,
+						Status:     fmt.Sprintf("%d %s", tc.statusCode, status),
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				})},
+			)
+
+			exists, err := client.HeadBlob(t.Context(), "sha256:abc")
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("got nil, want error %q", tc.wantErr)
+				}
+				if err.Error() != tc.wantErr {
+					t.Fatalf("error = %q, want %q", err.Error(), tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("HeadBlob() error = %v", err)
+			}
+			if exists != tc.wantExists {
+				t.Fatalf("HeadBlob() exists = %v, want %v", exists, tc.wantExists)
+			}
+		})
+	}
+}
+
 func TestClientWebSearchExperimentalUsesLocalRoute(t *testing.T) {
 	var gotPath string
 	var gotMethod string
@@ -432,6 +529,64 @@ func TestClientWebSearchExperimentalUsesLocalRoute(t *testing.T) {
 	}
 	if len(resp.Results) != 1 || resp.Results[0].Title != "Ollama" {
 		t.Fatalf("response = %#v", resp)
+	}
+}
+
+func TestClientWebSearchExperimentalErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		body        string
+		assertError func(*testing.T, error)
+	}{
+		{
+			name:   "unauthorized retains sign in URL",
+			status: http.StatusUnauthorized,
+			body:   `{"error":"unauthorized","signin_url":"https://ollama.com/signin/example"}`,
+			assertError: func(t *testing.T, err error) {
+				t.Helper()
+				var authErr AuthorizationError
+				if !errors.As(err, &authErr) {
+					t.Fatalf("error = %T, want AuthorizationError", err)
+				}
+				if authErr.StatusCode != http.StatusUnauthorized || authErr.SigninURL != "https://ollama.com/signin/example" {
+					t.Fatalf("authorization error = %#v", authErr)
+				}
+			},
+		},
+		{
+			name:   "rate limit retains status",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":"rate limit exceeded"}`,
+			assertError: func(t *testing.T, err error) {
+				t.Helper()
+				var statusErr StatusError
+				if !errors.As(err, &statusErr) {
+					t.Fatalf("error = %T, want StatusError", err)
+				}
+				if statusErr.StatusCode != http.StatusTooManyRequests || statusErr.ErrorMessage != "rate limit exceeded" {
+					t.Fatalf("status error = %#v", statusErr)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer ts.Close()
+
+			client := NewClient(&url.URL{Scheme: "http", Host: ts.Listener.Addr().String()}, http.DefaultClient)
+			_, err := client.WebSearchExperimental(t.Context(), &WebSearchRequest{Query: "ollama"})
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			tt.assertError(t, err)
+		})
 	}
 }
 
@@ -486,10 +641,10 @@ type failingReader struct {
 }
 
 func (r *failingReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
 	if len(r.data) > 0 {
-		n := copy(p, r.data)
-		r.data = r.data[n:]
 		return n, nil
 	}
-	return 0, r.err
+	return n, r.err
 }

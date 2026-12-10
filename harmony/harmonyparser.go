@@ -258,6 +258,7 @@ const (
 	harmonyMessageState_Normal harmonyMessageState = iota
 	harmonyMessageState_Thinking
 	harmonyMessageState_ToolCalling
+	harmonyMessageState_Ignored
 )
 
 // HarmonyMessageHandler processes harmony events and accumulates content appropriately.
@@ -268,6 +269,7 @@ type HarmonyMessageHandler struct {
 	FunctionNameMap *FunctionNameMap
 	toolAccumulator *HarmonyToolCallAccumulator
 	convertedTools  map[string]struct{}
+	contentPrefill  bool // the prompt continues a final-channel message
 }
 
 // NewHarmonyMessageHandler creates a new message handler
@@ -296,9 +298,12 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 		switch event := event.(type) {
 		case HarmonyEventHeaderComplete:
 			logutil.Trace("harmony event header complete", "header", event.Header)
+			// Only undeclared python calls use the built-in raw-code format.
+			_, pythonDeclared := h.convertedTools["python"]
+			builtinPython := event.Header.Recipient == "python" && !pythonDeclared
 			switch event.Header.Channel {
 			case "analysis":
-				if event.Header.Recipient != "" {
+				if event.Header.Recipient != "" && !builtinPython {
 					h.state = harmonyMessageState_ToolCalling
 					// event.Header.Recipient is the tool name, something like
 					// "browser.search" for a built-in, or "functions.calc" for a
@@ -308,11 +313,13 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 					h.state = harmonyMessageState_Thinking
 				}
 			case "commentary":
-				if event.Header.Recipient != "" {
+				if event.Header.Recipient != "" && !builtinPython {
 					h.state = harmonyMessageState_ToolCalling
 					toolParser.SetToolName(event.Header.Recipient)
-				} else {
+				} else if event.Header.Recipient == "" {
 					h.state = harmonyMessageState_Normal
+				} else {
+					h.state = harmonyMessageState_Ignored
 				}
 			case "final":
 				h.state = harmonyMessageState_Normal
@@ -406,6 +413,7 @@ func (h *HarmonyMessageHandler) Init(tools []api.Tool, lastMessage *api.Message,
 	} else {
 		h.HarmonyParser.AddImplicitStart()
 	}
+	h.contentPrefill = lastMessage != nil && lastMessage.Role == "assistant" && lastMessage.Content != ""
 
 	// Initialize tool accumulator
 	h.toolAccumulator = h.CreateToolParser()
@@ -459,6 +467,23 @@ func (h *HarmonyMessageHandler) HasToolSupport() bool {
 // HasThinkingSupport implements the Parser interface
 func (h *HarmonyMessageHandler) HasThinkingSupport() bool {
 	return true
+}
+
+// The analysis ends when the model opens a message whose body is content: the
+// final channel in any constrain spelling parseHeader accepts, a commentary
+// message with no recipient, or a message with no channel.
+func (h *HarmonyMessageHandler) ThinkingClose() []string {
+	if h.contentPrefill {
+		return nil
+	}
+	return []string{
+		"<|end|><|start|>assistant<|channel|>final<|message|>",
+		"<|end|><|start|>assistant<|channel|>final <|constrain|>json<|message|>",
+		"<|end|><|start|>assistant<|channel|>final<|constrain|>json<|message|>",
+		"<|end|><|start|>assistant<|channel|>final json<|message|>",
+		"<|end|><|start|>assistant<|channel|>commentary<|message|>",
+		"<|end|><|start|>assistant<|message|>",
+	}
 }
 
 func (h *HarmonyMessageHandler) PreservedTokens() []string {
