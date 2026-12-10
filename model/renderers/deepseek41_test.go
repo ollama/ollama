@@ -37,6 +37,32 @@ func TestDeepSeekV41TextPrompts(t *testing.T) {
 			},
 			want: "<｜begin▁of▁sentence｜><｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>New rule<｜Assistant｜></think>",
 		},
+		{
+			name: "leading developer",
+			messages: []api.Message{
+				{Role: "developer", Content: "Be brief."},
+				{Role: "user", Content: "hello"},
+			},
+			want: "<｜begin▁of▁sentence｜><｜System｜>Be brief.<｜User｜>hello<｜Assistant｜></think>",
+		},
+		{
+			name: "system then developer",
+			messages: []api.Message{
+				{Role: "system", Content: "First."},
+				{Role: "developer", Content: "Second."},
+				{Role: "user", Content: "hello"},
+			},
+			want: "<｜begin▁of▁sentence｜><｜System｜>First.<｜System｜>Second.<｜User｜>hello<｜Assistant｜></think>",
+		},
+		{
+			name: "midconversation developer",
+			messages: []api.Message{
+				{Role: "user", Content: "q1"},
+				{Role: "assistant", Content: "a1"},
+				{Role: "developer", Content: "New rule"},
+			},
+			want: "<｜begin▁of▁sentence｜><｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>New rule<｜Assistant｜></think>",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := RenderWithRenderer("deepseek-v41", test.messages, nil, chat)
@@ -47,6 +73,30 @@ func TestDeepSeekV41TextPrompts(t *testing.T) {
 				t.Fatalf("prompt = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestDeepSeekV41DeveloperWithTools(t *testing.T) {
+	messages := []api.Message{
+		{Role: "system", Content: "Tool protocol compatibility test."},
+		{Role: "developer", Content: "Use the weather tool."},
+		{Role: "user", Content: "Call get_weather for Paris."},
+		{Role: "assistant", ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "get_weather"}}}},
+		{Role: "tool", Content: `{"condition":"sunny"}`},
+		{Role: "user", Content: "Call get_weather for Boston."},
+	}
+	tool := api.Tool{Type: "function", Function: api.ToolFunction{Name: "get_weather", Description: "Get weather"}}
+	got, err := RenderWithRenderer("deepseek-v41", messages, []api.Tool{tool}, &api.ThinkValue{Value: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages[1].Role = "system"
+	want, err := RenderWithRenderer("deepseek-v41", messages, []api.Tool{tool}, &api.ThinkValue{Value: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("developer tool prompt = %q, want system tool prompt %q", got, want)
 	}
 }
 

@@ -35,6 +35,11 @@ func deepseek41Turns(messages []api.Message) []deepseek41Turn {
 	turns := make([]deepseek41Turn, 0, len(messages))
 	var callIDs []string
 	for _, message := range messages {
+		// The publisher template has no developer role; render it as a system
+		// instruction so OpenAI-compatible requests retain their instructions.
+		if message.Role == "developer" {
+			message.Role = "system"
+		}
 		switch message.Role {
 		case "user", "tool":
 			block := deepseek41Block{text: message.Content, images: len(message.Images)}
