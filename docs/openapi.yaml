@@ -1843,6 +1843,8 @@ paths:
       description: |
         Returns metadata for one model. Use an identifier from [List OpenAI-compatible models](/api/openai-models) for the same server.
         To look up a cloud model through the local server, sign in to Ollama and use the model's `:cloud` name.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiRetrieveModel
       servers:
         - url: http://localhost:11434
@@ -1892,12 +1894,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "403":
-          description: Cloud access is disabled on the local server.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Model not found.
           content:
@@ -1910,20 +1906,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "500":
-          description: Could not retrieve the model.
+        default:
+          description: Could not retrieve the model. The local proxy can return the native Ollama error format.
           content:
             application/json:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/OpenAIModelEndpointError"
                   - $ref: "#/components/schemas/ErrorResponse"
-        "502":
-          description: The local server could not reach the cloud service.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
   /v1/embeddings:
     post:
       summary: Generate OpenAI-compatible embeddings
