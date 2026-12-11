@@ -479,7 +479,24 @@ func escapeTextNode(sb *strings.Builder, s string) {
 		case '>':
 			sb.WriteString("&gt;")
 		default:
+			if !isInXMLCharacterRange(r) {
+				// encoding/xml rejects characters outside the XML 1.0 Char
+				// production (such as NUL), even when escaped. Replace them
+				// with U+FFFD, as xml.EscapeText does, so one stray control
+				// character does not reject the whole tool call.
+				sb.WriteRune('\uFFFD')
+				continue
+			}
 			sb.WriteRune(r)
 		}
 	}
+}
+
+// isInXMLCharacterRange reports whether r is allowed by the XML 1.0 Char
+// production.
+func isInXMLCharacterRange(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		(r >= 0x20 && r <= 0xD7FF) ||
+		(r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
 }
