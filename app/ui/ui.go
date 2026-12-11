@@ -918,14 +918,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 		s.log().Error("failed to show model details", "error", err, "model", req.Model)
 		return nil
 	}
-	think := slices.Contains(details.Capabilities, model.CapabilityThinking)
-
-	var thinkValue any
-
-	if req.Think != nil {
-		thinkValue = req.Think
-	} else {
-		thinkValue = think
+	thinkValue := req.Think
+	if thinkValue == nil && slices.Contains(details.Capabilities, model.CapabilityThinking) {
+		thinkValue = true
 	}
 
 	// Check if the last user message has attachments
@@ -1932,16 +1927,12 @@ func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, ava
 	}
 
 	var thinkValue *api.ThinkValue
-	if think != nil {
-		// Only set Think if it's actually requesting thinking
-		if boolValue, ok := think.(bool); ok {
-			if boolValue {
-				thinkValue = &api.ThinkValue{Value: boolValue}
-			}
-		} else if stringValue, ok := think.(string); ok {
-			if stringValue != "" && stringValue != "none" {
-				thinkValue = &api.ThinkValue{Value: stringValue}
-			}
+	switch value := think.(type) {
+	case bool:
+		thinkValue = &api.ThinkValue{Value: value}
+	case string:
+		if value != "" && value != "none" {
+			thinkValue = &api.ThinkValue{Value: value}
 		}
 	}
 
