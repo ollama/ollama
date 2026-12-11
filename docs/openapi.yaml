@@ -48,10 +48,12 @@ components:
           description: Use `pcm` for raw audio without a WAV header.
         speed:
           type: number
+          description: "Playback speed. The endpoint accepts only 1 for compatibility."
           const: 1
           default: 1
         stream_format:
           type: string
+          description: "Stream format. The endpoint accepts only audio for compatibility."
           const: audio
           default: audio
     OpenAIAudioTextRequest:
@@ -76,10 +78,12 @@ components:
           description: Optional guidance for models without speech-specific instructions.
         response_format:
           type: string
+          description: "Use json for a text field in a JSON object, text for plain text, or verbose_json for text and segment metadata. Streaming uses server-sent events regardless of this setting."
           enum: [json, text, verbose_json]
           default: json
         temperature:
           type: number
+          description: "Sampling temperature for the transcription or translation. The default is 0."
           default: 0
         stream:
           type: boolean
@@ -110,6 +114,7 @@ components:
       properties:
         task:
           type: string
+          description: "Operation performed, transcribe or translate."
           enum: [transcribe, translate]
         language:
           type: string
@@ -138,22 +143,28 @@ components:
                 description: End time in seconds.
               text:
                 type: string
+                description: "Text generated for this segment of audio."
     OpenAIAudioErrorResponse:
       type: object
       required: [error]
       properties:
         error:
           type: object
+          description: "Details of the failed audio request."
           required: [message, type, param, code]
           properties:
             message:
               type: string
+              description: "Human-readable explanation of the error."
             type:
               type: string
+              description: "Error category reported by the server."
             param:
               type: "null"
+              description: "Parameter associated with the error. Local audio errors return null."
             code:
               type: ["string", "null"]
+              description: "Machine-readable error code, or null when the server does not assign one."
     ModelOptions:
       type: object
       description: Runtime options that control text generation
