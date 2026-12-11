@@ -278,9 +278,16 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		if ctxErr != nil {
 			return
 		}
-		if transformChat {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read cloud response: " + err.Error()})
-		} else {
+		message := "failed to read cloud response: " + err.Error()
+		switch {
+		case transformChat:
+			c.JSON(http.StatusBadGateway, gin.H{"error": message})
+		case !c.Writer.Written():
+			// The upstream representation headers were already copied.
+			c.Writer.Header().Del("Content-Encoding")
+			c.Header("Content-Type", "application/json")
+			c.JSON(http.StatusBadGateway, gin.H{"error": message})
+		default:
 			abortCloudProxyResponse(c)
 		}
 		return

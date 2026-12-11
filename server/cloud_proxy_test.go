@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -371,8 +372,10 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 		path        string
 		body        string
 		contentType string
+		encoding    string
 		upstream    string
 		cut         bool
+		wantStatus  int
 	}{
 		{
 			name:        "native stream",
@@ -395,7 +398,9 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 			path:        "/v1/messages",
 			body:        `{"model":"test-model:cloud","stream":true,"max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`,
 			contentType: "text/event-stream",
+			encoding:    "gzip",
 			cut:         true,
+			wantStatus:  http.StatusBadGateway,
 		},
 		{
 			name:        "complete stream",
@@ -409,6 +414,9 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", tt.contentType)
+				if tt.encoding != "" {
+					w.Header().Set("Content-Encoding", tt.encoding)
+				}
 				_, _ = io.WriteString(w, tt.upstream)
 				w.(http.Flusher).Flush()
 				if tt.cut {
@@ -437,6 +445,17 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			got, err := io.ReadAll(resp.Body)
+			if tt.wantStatus != 0 {
+				// Nothing was sent yet, so the client gets a status it can retry.
+				var payload struct {
+					Error string `json:"error"`
+				}
+				if err != nil || resp.StatusCode != tt.wantStatus || resp.Header.Get("Content-Type") != "application/json" ||
+					json.Unmarshal(got, &payload) != nil || !strings.HasPrefix(payload.Error, "failed to read cloud response: ") {
+					t.Fatalf("expected a %d JSON error, got %d %q %q (read error %v)", tt.wantStatus, resp.StatusCode, resp.Header.Get("Content-Type"), got, err)
+				}
+				return
+			}
 			if string(got) != tt.upstream {
 				t.Errorf("expected the upstream bytes %q, got %q", tt.upstream, got)
 			}
