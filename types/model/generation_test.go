@@ -76,3 +76,27 @@ func TestParseHFGenerationDefaultsSkipsInvalidValues(t *testing.T) {
 		t.Fatalf("top_p = %#v, want %#v", got, float64(0.8))
 	}
 }
+
+func TestParseHFGenerationDefaultsSkipsNulls(t *testing.T) {
+	defaults, err := ParseHFGenerationDefaults([]byte(`{
+		"top_k": null,
+		"temperature": null,
+		"repetition_penalty": null,
+		"penalty_repeat": 1.1,
+		"min_p": 0
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"top_k", "temperature"} {
+		if got, ok := defaults[key]; ok {
+			t.Errorf("null %s produced a default of %v", key, got)
+		}
+	}
+	if got := defaults["repeat_penalty"]; got != 1.1 {
+		t.Errorf("repeat_penalty = %v, want 1.1 from penalty_repeat", got)
+	}
+	if got := defaults["min_p"]; got != 0.0 {
+		t.Errorf("min_p = %v, want explicit zero", got)
+	}
+}
