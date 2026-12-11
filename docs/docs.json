@@ -107,6 +107,22 @@
     {
       "source": "/integrations/poolside",
       "destination": "/integrations/pool"
+    },
+    {
+      "source": "/api-reference/show-model-details",
+      "destination": "/api/show"
+    },
+    {
+      "source": "/api-reference/show-model-details.md",
+      "destination": "/api/show.md"
+    },
+    {
+      "source": "/api-reference/get-version",
+      "destination": "/api/version"
+    },
+    {
+      "source": "/api-reference/get-version.md",
+      "destination": "/api/version.md"
     }
   ],
   "navigation": {
@@ -253,37 +269,71 @@
       {
         "tab": "API Reference",
         "openapi": "/openapi.yaml",
-        "groups": [
+        "pages": [
+          "/api/introduction",
+          "/api/authentication",
+          "/api/streaming",
+          "/api/usage",
+          "/api/errors",
           {
-            "group": "API Reference",
+            "group": "Ollama API",
             "pages": [
-              "/api/introduction",
-              "/api/authentication",
-              "/api/streaming",
-              "/api/usage",
-              "/api/errors",
-              "/api/openai-compatibility",
-              "/api/anthropic-compatibility"
+              {
+                "group": "Inference",
+                "expanded": true,
+                "pages": [
+                  "POST /api/generate",
+                  "POST /api/chat",
+                  "POST /api/embed",
+                  "POST /v1/systemone"
+                ]
+              },
+              {
+                "group": "Models",
+                "expanded": true,
+                "pages": [
+                  "GET /api/tags",
+                  "POST /api/show",
+                  "GET /api/ps",
+                  "POST /api/create",
+                  "POST /api/copy",
+                  "POST /api/pull",
+                  "POST /api/push",
+                  "DELETE /api/delete"
+                ]
+              },
+              "GET /api/version"
             ]
           },
           {
-            "group": "Endpoints",
+            "group": "Ollama Cloud",
             "pages": [
-              "POST /api/generate",
-              "POST /api/chat",
-              "POST /api/embed",
-              "POST /v1/systemone",
-              "GET /api/tags",
-              "GET /api/ps",
-              "POST /api/show",
-              "POST /api/create",
-              "POST /api/copy",
-              "POST /api/pull",
-              "POST /api/push",
-              "DELETE /api/delete",
-              "GET /api/version",
               "/api/cloud-usage",
-              "/api/balance"
+              "/api/balance",
+              "POST /api/web_search",
+              "POST /api/web_fetch"
+            ]
+          },
+          {
+            "group": "OpenAI-compatible",
+            "pages": [
+              "/api/openai-compatibility",
+              "POST /v1/chat/completions",
+              "POST /v1/responses",
+              "POST /v1/completions",
+              "GET /v1/models",
+              "GET /v1/models/{model}",
+              "POST /v1/embeddings",
+              "POST /v1/audio/speech",
+              "POST /v1/audio/transcriptions",
+              "POST /v1/audio/translations"
+            ]
+          },
+          {
+            "group": "Anthropic-compatible",
+            "pages": [
+              "/api/anthropic-compatibility",
+              "POST /v1/messages"
             ]
           }
         ]
