@@ -3943,6 +3943,7 @@ paths:
         - url: https://ollama.com
           description: Ollama's cloud
       x-mint:
+        href: /api/show
         metadata:
           sidebarTitle: Show model details
       x-codeSamples:
@@ -4407,6 +4408,7 @@ paths:
       description: "Get the version of the local Ollama server."
       operationId: version
       x-mint:
+        href: /api/version
         metadata:
           sidebarTitle: Get server version
       x-codeSamples:
