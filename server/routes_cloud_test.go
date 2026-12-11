@@ -891,8 +891,12 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	if bytes.Contains(body, []byte("response.function_call_arguments")) || bytes.Contains(body, []byte(`"type":"function_call"`)) {
 		t.Fatalf("private web_search function leaked: %s", body)
 	}
-	if !bytes.Contains(body, []byte(`"input_tokens_details":{"cached_tokens":22}`)) {
-		t.Fatalf("missing aggregated cached token usage: %s", body)
+	// The follow-up prompt already contains the first one, so input usage is
+	// the final prompt rather than a sum; output usage adds up across calls.
+	for _, want := range []string{`"input_tokens":20,`, `"cached_tokens":17}`, `"output_tokens":10,`, `"total_tokens":30}`} {
+		if !bytes.Contains(body, []byte(want)) {
+			t.Fatalf("missing %s in token usage: %s", want, body)
+		}
 	}
 }
 
