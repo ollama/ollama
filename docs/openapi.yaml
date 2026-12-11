@@ -1202,6 +1202,7 @@ components:
           description: Maximum number of tokens to generate
         messages:
           type: array
+          description: "Conversation history in order."
           minItems: 1
           items:
             type: object
@@ -1209,8 +1210,10 @@ components:
             properties:
               role:
                 type: string
+                description: "Role of the sender. Use user for a user turn or assistant for an earlier model turn."
                 enum: [user, assistant]
               content:
+                description: "Text or an array of content blocks for the message."
                 oneOf:
                   - type: string
                   - type: array
@@ -1227,24 +1230,31 @@ components:
                 properties:
                   type:
                     const: text
+                    description: "Type of system content block. Use text."
                   text:
                     type: string
+                    description: "Instructions in the system content block."
         stream:
           type: boolean
           default: false
           description: Stream the message as server-sent events
         temperature:
           type: number
+          description: "Sampling temperature. Higher values make output more random."
         top_p:
           type: number
+          description: "Sample from tokens whose cumulative probability reaches this threshold."
         top_k:
           type: integer
+          description: "Restrict sampling to the specified number of most likely tokens."
         stop_sequences:
           type: array
+          description: "Strings that stop generation when matched."
           items:
             type: string
         tools:
           type: array
+          description: "Tools the model can use while generating the message."
           items:
             type: object
             required: [name]
@@ -1254,8 +1264,10 @@ components:
                 description: Tool type. Omit it for a custom function.
               name:
                 type: string
+                description: "Name the model uses to call the tool."
               description:
                 type: string
+                description: "Tell the model what the tool does and when to use it."
               input_schema:
                 type: object
                 description: JSON Schema for the function's arguments
@@ -1264,19 +1276,22 @@ components:
                 description: Defer loading on clients and deployments that support client-side tool search
         thinking:
           type: object
+          description: "Enable or disable extended thinking for supported models. This setting takes precedence over output_config.effort on the local server."
           properties:
             type:
               type: string
+              description: "Use enabled to request thinking or disabled to turn it off where supported."
               enum: [enabled, disabled]
             budget_tokens:
               type: integer
               description: Accepted for compatibility. The local server does not enforce this budget.
         output_config:
           type: object
+          description: "Set the model's reasoning effort through the effort field. When thinking is explicitly enabled or disabled, that setting takes precedence on the local server."
           properties:
             effort:
               type: string
-              description: Reasoning effort for models that support it
+              description: "Model-defined reasoning level. The local server can also recognize legacy effort names for models without level metadata."
     AnthropicMessageInputBlock:
       type: object
       required: [type]
@@ -1286,6 +1301,7 @@ components:
           description: Input block type such as text, image, tool_use, tool_result, or thinking
         text:
           type: string
+          description: "Text of a text content block."
         source:
           type: object
           description: Base64 image source for vision-capable models
@@ -1293,10 +1309,13 @@ components:
           properties:
             type:
               const: base64
+              description: "Encoding of the image data. Use base64."
             media_type:
               type: string
+              description: "MIME type of the image, such as image/png."
             data:
               type: string
+              description: "Image bytes encoded as base64."
               contentEncoding: base64
         id:
           type: string
@@ -1319,24 +1338,32 @@ components:
                 type: object
         is_error:
           type: boolean
+          description: "Indicates that a tool result reports a failure."
         thinking:
           type: string
+          description: "Reasoning text from an earlier assistant message."
         signature:
           type: string
+          description: "Thinking signature supplied with an earlier assistant block, when available."
     AnthropicMessagesResponse:
       type: object
       required: [id, type, role, model, content, usage]
       properties:
         id:
           type: string
+          description: "Unique identifier for the message."
         type:
           const: message
+          description: "Object type. The value is message."
         role:
           const: assistant
+          description: "Role of the generated message. The value is assistant."
         model:
           type: string
+          description: "Name of the model that generated the message."
         content:
           type: [array, "null"]
+          description: "Content blocks generated by the model, in order."
           items:
             type: object
             required: [type]
@@ -1346,48 +1373,68 @@ components:
                 description: Output block type such as text, tool_use, or thinking
               text:
                 type: string
+                description: "Assistant text in a text block."
               id:
                 type: string
+                description: "Tool call identifier for a tool_use block."
               name:
                 type: string
+                description: "Name of the requested tool."
               input:
                 type: object
+                description: "Arguments to pass to the tool."
               thinking:
                 type: string
+                description: "Reasoning text from a model that exposes its thinking."
               signature:
                 type: string
+                description: "Thinking block signature, when returned."
         stop_reason:
           type: [string, "null"]
           description: Reason generation stopped, for example end_turn, max_tokens, or tool_use
         stop_sequence:
           type: [string, "null"]
+          description: "The matched stop sequence, when reported."
         usage:
           type: object
+          description: "Token counts for the message."
           required: [input_tokens, output_tokens]
           properties:
             input_tokens:
               type: integer
+              description: "Number of input tokens reported for the request."
             output_tokens:
               type: integer
+              description: "Number of generated tokens."
             cache_read_input_tokens:
               type: integer
+              description: "Number of input tokens reused from cache, when reported."
+    AnthropicMessagesHTTPError:
+      oneOf:
+        - $ref: "#/components/schemas/AnthropicMessagesError"
+        - $ref: "#/components/schemas/ErrorResponse"
     AnthropicMessagesError:
       type: object
       required: [type, error]
       properties:
         type:
           const: error
+          description: "Object type. The value is error."
         error:
           type: object
+          description: "Details of the failed Anthropic-compatible request."
           required: [type, message]
           properties:
             type:
               type: string
+              description: "Error category. Common values include invalid_request_error, authentication_error, permission_error, not_found_error, rate_limit_error, overloaded_error, and api_error."
               examples: [invalid_request_error, authentication_error, rate_limit_error]
             message:
               type: string
+              description: "Human-readable explanation of the error."
         request_id:
           type: string
+          description: "Request identifier, when issued."
     ErrorResponse:
       type: object
       properties:
@@ -2533,16 +2580,72 @@ paths:
 
                 event: message_stop
                 data: {"type":"message_stop"}
-        default:
-          description: |
-            Request failed. Errors from the local cloud proxy can use the native Ollama error
-            format if they occur before compatibility handling.
+        "400":
+          description: Invalid request or unsupported model capability.
           content:
             application/json:
               schema:
-                oneOf:
-                  - $ref: "#/components/schemas/AnthropicMessagesError"
-                  - $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "401":
+          description: Missing or invalid credentials for a cloud request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "402":
+          description: A paid plan or available usage credits are required for the cloud request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "403":
+          description: Cloud access is disabled or the account lacks permission.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "404":
+          description: The requested model was not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "413":
+          description: The hosted request exceeds the allowed size.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "429":
+          description: A cloud rate or usage limit was reached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "500":
+          description: The server could not complete the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "502":
+          description: The server could not reach the upstream service.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        "503":
+          description: The server is overloaded or temporarily unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+        default:
+          description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
   /api/balance:
     get:
       summary: Balance
