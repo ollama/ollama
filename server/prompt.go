@@ -33,24 +33,26 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	currMsgIdx := 0
 
 	if truncate {
-		// Start with all messages and remove from the front until it fits in context
-		for i := 0; i <= lastMsgIdx; i++ {
-			// Collect system messages from the portion we're about to skip
-			system = make([]api.Message, 0)
+		// systemBefore collects system messages from the portion we're about to skip
+		systemBefore := func(i int) []api.Message {
+			sys := make([]api.Message, 0)
 			for j := range i {
 				if msgs[j].Role == "system" {
-					system = append(system, msgs[j])
+					sys = append(sys, msgs[j])
 				}
 			}
+			return sys
+		}
 
-			p, err := renderPrompt(m, append(system, msgs[i:]...), tools, think)
+		fits := func(i int) (bool, error) {
+			p, err := renderPrompt(m, append(systemBefore(i), msgs[i:]...), tools, think)
 			if err != nil {
-				return "", nil, err
+				return false, err
 			}
 
 			s, err := tokenize(ctx, p)
 			if err != nil {
-				return "", nil, err
+				return false, err
 			}
 
 			ctxLen := len(s)
@@ -60,17 +62,16 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				}
 			}
 
-			if ctxLen <= opts.NumCtx {
-				currMsgIdx = i
-				break
-			}
-
-			// Must always include at least the last message
-			if i == lastMsgIdx {
-				currMsgIdx = lastMsgIdx
-				break
-			}
+			return ctxLen <= opts.NumCtx, nil
 		}
+
+		var err error
+		currMsgIdx, err = firstFittingIndex(lastMsgIdx, fits)
+		if err != nil {
+			return "", nil, err
+		}
+
+		system = systemBefore(currMsgIdx)
 	}
 
 	if currMsgIdx > 0 {
@@ -100,6 +101,61 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	}
 
 	return p, media, nil
+}
+
+// firstFittingIndex returns the smallest i in [0, last] for which fits(i)
+// reports true, or last if none does (the last message is always kept). It
+// matches a linear scan from 0 whenever the scan succeeds and the token count
+// never grows as leading messages are dropped.
+//
+// Index 0 is checked first since an untruncated history is the common case,
+// then the rest is binary searched. Probing an index the linear scan would
+// have skipped can fail where the scan would not (templates and renderers may
+// reject some suffixes), so if a probe errors the search is abandoned and the
+// linear scan resumes from lo, the smallest index not yet proven too large.
+// Indices the search skipped below the answer are never rendered, so a failure
+// the linear scan would have hit there is not reported.
+func firstFittingIndex(last int, fits func(int) (bool, error)) (int, error) {
+	linear := func(from int) (int, error) {
+		for i := from; i <= last; i++ {
+			ok, err := fits(i)
+			if err != nil {
+				return 0, err
+			}
+			if ok || i == last {
+				return i, nil
+			}
+		}
+		return last, nil
+	}
+
+	ok, err := fits(0)
+	if err != nil {
+		return 0, err
+	}
+	if ok || last == 0 {
+		return 0, nil
+	}
+
+	lo, hi := 1, last
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		ok, err := fits(mid)
+		if err != nil {
+			return linear(lo)
+		}
+		if ok {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+
+	if lo == last {
+		// never probed, but the linear scan renders it and reports its error
+		return linear(lo)
+	}
+	return lo, nil
 }
 
 func imageTaggedMessages(m *Model, msgs []api.Message, start int, clearImages bool) ([]api.Message, []llm.MediaData, error) {

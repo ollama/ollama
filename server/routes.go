@@ -3641,27 +3641,29 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	}
 
 	lastMsgIdx := len(req.Messages) - 1
-	currMsgIdx := 0
 	var system []api.Message
 
-	for i := 0; i <= lastMsgIdx; i++ {
+	systemBefore := func(i int) []api.Message {
 		system = system[:0]
 		for j := range i {
 			if req.Messages[j].Role == "system" {
 				system = append(system, req.Messages[j])
 			}
 		}
+		return system
+	}
 
+	fits := func(i int) (bool, error) {
 		renderReq := req
-		renderReq.Messages = append(slices.Clone(system), req.Messages[i:]...)
+		renderReq.Messages = append(slices.Clone(systemBefore(i)), req.Messages[i:]...)
 		prompt, err := r.ApplyChatTemplate(ctx, renderReq)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 
 		tokens, err := r.Tokenize(ctx, prompt)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 
 		ctxLen := len(tokens)
@@ -3671,14 +3673,12 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			}
 		}
 
-		if ctxLen <= opts.NumCtx {
-			currMsgIdx = i
-			break
-		}
-		if i == lastMsgIdx {
-			currMsgIdx = lastMsgIdx
-			break
-		}
+		return ctxLen <= opts.NumCtx, nil
+	}
+
+	currMsgIdx, err := firstFittingIndex(lastMsgIdx, fits)
+	if err != nil {
+		return nil, err
 	}
 
 	if currMsgIdx > 0 {
