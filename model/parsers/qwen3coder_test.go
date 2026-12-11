@@ -1278,6 +1278,20 @@ celsius
 	}
 }
 
+func TestQwen3CoderParserLessThanInParameterValue(t *testing.T) {
+	// a parameter value containing `<word=` (e.g. BASIC code `IFC<1w=...`) must not
+	// be treated as a tag, otherwise the parameter's closing tag is swallowed
+	raw := qwenEventRawToolCall{raw: "<function=run_code>\n<parameter=source>\n80 IFC<1w=P-SQR(1-C)\n</parameter>\n</function>"}
+	got, err := parseToolCall(raw, nil)
+	if err != nil {
+		t.Fatalf("parseToolCall failed: %v", err)
+	}
+	want := "80 IFC<1w=P-SQR(1-C)"
+	if v, _ := got.Function.Arguments.Get("source"); v != want {
+		t.Errorf("source = %q, want %q", v, want)
+	}
+}
+
 func TestTrailingWhitespaceLen(t *testing.T) {
 	cases := []struct {
 		desc string
