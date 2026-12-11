@@ -1360,25 +1360,6 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 	}
 }
 
-func (s *llamaServerRunner) getServerStatusRetry(ctx context.Context) (ServerStatus, error) {
-	var retries int
-	for {
-		status, err := s.getServerStatus(ctx)
-		if err != nil {
-			return status, err
-		}
-		if status == ServerStatusNoSlotsAvailable {
-			if retries >= 10 {
-				return status, fmt.Errorf("no slots available after %d retries", retries)
-			}
-			time.Sleep(5 * time.Millisecond)
-			retries++
-			continue
-		}
-		return status, nil
-	}
-}
-
 func (s *llamaServerRunner) Ping(ctx context.Context) error {
 	_, err := s.getServerStatus(ctx)
 	if err != nil {
@@ -1734,13 +1715,6 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	defer s.sem.Release(1)
 
 	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
-
-	status, err := s.getServerStatusRetry(ctx)
-	if err != nil {
-		return err
-	} else if status != ServerStatusReady {
-		return fmt.Errorf("unexpected server status: %s", status)
-	}
 
 	prompt, err := s.completionPromptForRequest(ctx, req)
 	if err != nil {
@@ -2105,13 +2079,6 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 	defer s.sem.Release(1)
 
 	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
-
-	status, err := s.getServerStatusRetry(ctx)
-	if err != nil {
-		return err
-	} else if status != ServerStatusReady {
-		return fmt.Errorf("unexpected server status: %s", status)
-	}
 
 	if s.requestDisablesShift(req.Shift) {
 		prompt, err := s.ApplyChatTemplate(ctx, req)
@@ -2577,13 +2544,6 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 			multimodal.MultimodalData = append(multimodal.MultimodalData, base64.StdEncoding.EncodeToString(data))
 		}
 		prompt = multimodal
-	}
-
-	status, err := s.getServerStatusRetry(ctx)
-	if err != nil {
-		return nil, 0, err
-	} else if status != ServerStatusReady {
-		return nil, 0, fmt.Errorf("unexpected server status: %s", status)
 	}
 
 	// Use "input" field (not "content") to get the OAI-compatible response format

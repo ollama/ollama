@@ -4262,3 +4262,177 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 		})
 	}
 }
+
+func TestLlamaServerInferenceSkipsRedundantHealthProbe(t *testing.T) {
+	t.Run("ready server receives zero /health calls on Completion, Chat, and Embedding", func(t *testing.T) {
+		var healthCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				healthCalls.Add(1)
+				fmt.Fprint(w, `{"status":"ok"}`)
+			case "/completion":
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintln(w, `data: {"content":"hi","stop":true,"stop_type":"eos"}`)
+			case "/v1/chat/completions":
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}`)
+				fmt.Fprintln(w, `data: [DONE]`)
+			case "/v1/embeddings":
+				fmt.Fprint(w, `{"data":[{"index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":2}}`)
+			default:
+				t.Errorf("unexpected path: %s", r.URL.Path)
+			}
+		}))
+		defer srv.Close()
+
+		runner := &llamaServerRunner{
+			port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+			cmd:     fakeRunningCmd(),
+			sem:     semaphore.NewWeighted(1),
+			options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+		}
+		opts := api.DefaultOptions()
+		if err := runner.Completion(t.Context(), CompletionRequest{Prompt: "hi", Options: &opts}, func(CompletionResponse) {}); err != nil {
+			t.Fatalf("Completion error: %v", err)
+		}
+		if err := runner.Chat(t.Context(), ChatRequest{Messages: []api.Message{{Role: "user", Content: "hi"}}, Options: &opts}, func(ChatResponse) {}); err != nil {
+			t.Fatalf("Chat error: %v", err)
+		}
+		if _, _, err := runner.Embedding(t.Context(), "hi", nil); err != nil {
+			t.Fatalf("Embedding error: %v", err)
+		}
+		if got := healthCalls.Load(); got != 0 {
+			t.Fatalf("got %d /health calls across Completion+Chat+Embedding, want 0", got)
+		}
+	})
+
+	t.Run("direct calls propagate 503 loading model directly", func(t *testing.T) {
+		var healthCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				healthCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}`)
+		}))
+		defer srv.Close()
+
+		runner := &llamaServerRunner{
+			port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+			cmd:     fakeRunningCmd(),
+			sem:     semaphore.NewWeighted(1),
+			options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+		}
+		opts := api.DefaultOptions()
+
+		for _, tc := range []struct {
+			name string
+			fn   func() error
+		}{
+			{"completion", func() error {
+				return runner.Completion(t.Context(), CompletionRequest{Prompt: "hi", Options: &opts}, func(CompletionResponse) {})
+			}},
+			{"chat", func() error {
+				return runner.Chat(t.Context(), ChatRequest{Messages: []api.Message{{Role: "user", Content: "hi"}}, Options: &opts}, func(ChatResponse) {})
+			}},
+			{"embedding", func() error {
+				_, _, err := runner.Embedding(t.Context(), "hi", nil)
+				return err
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := tc.fn()
+				var serr api.StatusError
+				if !errors.As(err, &serr) || serr.StatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("err = %v, want 503 api.StatusError", err)
+				}
+			})
+		}
+		if got := healthCalls.Load(); got != 0 {
+			t.Fatalf("got %d /health calls on loading server, want 0", got)
+		}
+	})
+
+	t.Run("direct calls report runner crash cleanly without /health", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		port := srv.Listener.Addr().(*net.TCPAddr).Port
+		srv.Close() // simulate crashed runner (connection refused)
+
+		runner := &llamaServerRunner{
+			port:    port,
+			cmd:     fakeRunningCmd(),
+			sem:     semaphore.NewWeighted(1),
+			options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+		}
+		opts := api.DefaultOptions()
+
+		if err := runner.Completion(t.Context(), CompletionRequest{Prompt: "hi", Options: &opts}, func(CompletionResponse) {}); err == nil || !strings.Contains(err.Error(), "unexpectedly stopped") {
+			t.Fatalf("Completion crash err = %v, want 'unexpectedly stopped'", err)
+		}
+		if err := runner.Chat(t.Context(), ChatRequest{Messages: []api.Message{{Role: "user", Content: "hi"}}, Options: &opts}, func(ChatResponse) {}); err == nil || !strings.Contains(err.Error(), "unexpectedly stopped") {
+			t.Fatalf("Chat crash err = %v, want 'unexpectedly stopped'", err)
+		}
+		if _, _, err := runner.Embedding(t.Context(), "hi", nil); err == nil {
+			t.Fatal("Embedding crash err = nil, want connection error")
+		}
+	})
+
+	t.Run("direct calls honor canceled context immediately", func(t *testing.T) {
+		var anyCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			anyCalls.Add(1)
+		}))
+		defer srv.Close()
+
+		runner := &llamaServerRunner{
+			port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+			cmd:     fakeRunningCmd(),
+			sem:     semaphore.NewWeighted(1),
+			options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		opts := api.DefaultOptions()
+
+		if err := runner.Completion(ctx, CompletionRequest{Prompt: "hi", Options: &opts}, func(CompletionResponse) {}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Completion err = %v, want context.Canceled", err)
+		}
+		if err := runner.Chat(ctx, ChatRequest{Messages: []api.Message{{Role: "user", Content: "hi"}}, Options: &opts}, func(ChatResponse) {}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Chat err = %v, want context.Canceled", err)
+		}
+		if _, _, err := runner.Embedding(ctx, "hi", nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Embedding err = %v, want context.Canceled", err)
+		}
+		if got := anyCalls.Load(); got != 0 {
+			t.Fatalf("canceled calls made %d HTTP requests, want 0", got)
+		}
+	})
+}
+
+func BenchmarkLlamaServerCompletionLoopback(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/completion":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"content":"ok","stop":true,"stop_type":"eos"}`)
+		}
+	}))
+	defer srv.Close()
+
+	runner := &llamaServerRunner{
+		port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(1),
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+	opts := api.DefaultOptions()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := runner.Completion(b.Context(), CompletionRequest{Prompt: "hi", Options: &opts}, func(CompletionResponse) {}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
