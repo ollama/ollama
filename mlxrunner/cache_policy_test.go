@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 )
@@ -134,6 +133,8 @@ func TestCheckpointMinimumDiskSize(t *testing.T) {
 }
 
 func TestCheckpointRetentionPolicies(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, policy := range []string{"balanced", "lean", "warm"} {
 		t.Run(policy, func(t *testing.T) {
 			t.Setenv("OLLAMA_KV_CACHE_DIR", t.TempDir())
@@ -152,7 +153,7 @@ func TestCheckpointRetentionPolicies(t *testing.T) {
 					s := c.beginScore([]int32{1, 2, 3}, nil)
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					r := &Runner{checkpoints: newRunnerCheckpoints(&manifest.Manifest{})}
+					r := &Runner{checkpoints: newRunnerCheckpoints(cacheManifest)}
 					if r.checkpoints == nil {
 						t.Fatal("policy disabled persistence")
 					}

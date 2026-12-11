@@ -1752,6 +1752,9 @@ func (s *Server) DeleteHandler(c *gin.Context) {
 	}
 
 	removed, err := manifest.RemoveNamed(n)
+	if len(removed) > 0 && s.sched != nil {
+		s.sched.pruneCache()
+	}
 	if err != nil {
 		switch {
 		case os.IsNotExist(err):
