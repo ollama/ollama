@@ -4,21 +4,21 @@ import (
 	"github.com/ollama/ollama/mlx"
 )
 
-// Query-tiled sparse attention over the model's selected blocks. The existing
-// MMA kernel gives one threadgroup a single query position and stages every
-// gathered K/V block in threadgroup memory, so a prefill chunk pays a
-// staging pass plus several barriers per 32 keys, per position. This kernel
-// gives a threadgroup Tile consecutive query positions of one KV head
-// instead: it unions their selected blocks into per-position bitsets, then
-// walks the block axis in Keys-wide strides over the K/V history directly
-// from device memory, skipping the strides no position selected. The QK^T
-// and PV products run as tensor-unit matmuls Tile*Repeats rows deep, the
+// Prefill attention for QSA (Qwen Sparse Attention) over the blocks the
+// indexer selected. The existing MMA kernel gives one threadgroup a single
+// query position and stages every gathered K/V block in threadgroup memory, so
+// a prefill chunk pays a staging pass plus several barriers per 32 keys, per
+// position. This kernel gives a threadgroup Tile consecutive query positions
+// of one KV head instead: it unions their selected blocks into per-position
+// bitsets, then walks the block axis in Keys-wide strides over the K/V history
+// directly from device memory, skipping the strides no position selected. The
+// QK^T and PV products run as tensor-unit matmuls Tile*Repeats rows deep, the
 // scores tile lives in threadgroup memory, and the online softmax keeps one
 // state per row, staging its probabilities inside the score tile's bytes
 // behind a warp-local barrier so no prob store can land on another lane's
-// score load. Each row still sees exactly its own valid keys — its
-// selected blocks plus its incomplete causal block — so the softmax matches
-// the existing path within bf16 reduction order.
+// score load. Each row still sees exactly its own valid keys — its selected
+// blocks plus its incomplete causal block — so the softmax matches the
+// existing path within bf16 reduction order.
 //
 // The kernel engages while the selections stay dense: a Keys-wide window
 // stride pays its matmuls on every key of every window it touches, so once

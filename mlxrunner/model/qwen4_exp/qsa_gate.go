@@ -5,9 +5,9 @@ import "github.com/ollama/ollama/mlx"
 // qsaGate is the attention output [B, heads, L, head dim] times the sigmoid of
 // the gate half of each head in qg [B, L, heads * 2 * head dim], laid out as
 // [B, L, heads * head dim] for the output projection, in one launch. The
-// sigmoid rounds once where the graph path rounds each BF16 step, so it is
-// never farther from the exact value. It returns nil when the kernel cannot
-// take the inputs. The row length is read from the attention output's shape at
+// sigmoid rounds each BF16 step as the graph path's does, so the gate matches
+// the graph's bit for bit. It returns nil when the kernel cannot take the
+// inputs. The row length is read from the attention output's shape at
 // runtime, so every prompt length shares one compiled pipeline.
 func qsaGate(out, qg *mlx.Array) *mlx.Array {
 	if !mlx.MetalIsAvailable() || out.NumDims() != 4 || qg.NumDims() != 3 || out.DType() != mlx.DTypeBFloat16 || qg.DType() != out.DType() {

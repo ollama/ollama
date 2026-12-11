@@ -63,7 +63,10 @@ func TestQSAPrepMatchesGraph(t *testing.T) {
 			if gated == nil {
 				t.Fatalf("B=%d L=%d: gate kernel declined", c.B, c.L)
 			}
-			requireBF16Close(t, fmt.Sprintf("B=%d L=%d gate", c.B, c.L), gated, wantGated)
+			// The gate's sigmoid and product round as the graph's ops do.
+			if same, n := bf16Identical(gated, wantGated); same != n {
+				t.Fatalf("B=%d L=%d gate: %d of %d bit-identical, want all", c.B, c.L, same, n)
+			}
 			q, k, v := a.prepareGraph(mlx.Reshape(qgFlat, int32(c.B), int32(c.L), 16, 512), kFlat, vFlat, rope, cfg)
 			iq, ik := a.Indexer.prepareGraph(indexFlat, rope.cos, rope.sin, cfg)
 			for _, pair := range []struct {
@@ -75,19 +78,26 @@ func TestQSAPrepMatchesGraph(t *testing.T) {
 					t.Fatalf("%s dims %v, want %v", label, pair.got.Dims(), pair.want.Dims())
 				}
 				requireBF16Close(t, label, pair.got, mlx.Contiguous(pair.want, false))
-				g, w := pair.got.AsType(mlx.DTypeFloat32), mlx.Contiguous(pair.want, false).AsType(mlx.DTypeFloat32)
-				mlx.Eval(g, w)
-				gv, wv := g.Floats(), w.Floats()
-				same := 0
-				for i := range gv {
-					if gv[i] == wv[i] {
-						same++
-					}
-				}
-				t.Logf("%s: %d of %d bit-identical", label, same, len(gv))
+				same, n := bf16Identical(pair.got, mlx.Contiguous(pair.want, false))
+				t.Logf("%s: %d of %d bit-identical", label, same, n)
 			}
 		}
 	})
+}
+
+// bf16Identical counts the elements of got equal to want bit for bit; both
+// are BF16, where equal fp32 values are equal bits.
+func bf16Identical(got, want *mlx.Array) (int, int) {
+	g, w := got.AsType(mlx.DTypeFloat32), want.AsType(mlx.DTypeFloat32)
+	mlx.Eval(g, w)
+	gv, wv := g.Floats(), w.Floats()
+	same := 0
+	for i := range gv {
+		if gv[i] == wv[i] {
+			same++
+		}
+	}
+	return same, len(gv)
 }
 
 // qsaDeclineValues draws a small deterministic BF16 fixture.
