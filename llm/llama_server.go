@@ -2229,7 +2229,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				if tc.Function.Name != "" {
 					acc.name += tc.Function.Name
 				}
-				acc.arguments += tc.Function.Arguments
+				acc.arguments.WriteString(tc.Function.Arguments)
 			}
 
 			if choice.FinishReason != nil {
@@ -2306,7 +2306,7 @@ type llamaServerToolCallAccumulator struct {
 	index     int
 	id        string
 	name      string
-	arguments string
+	arguments strings.Builder
 }
 
 type llamaServerChatToolCall struct {
@@ -2337,8 +2337,8 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator) ([]api.T
 		}
 
 		var args api.ToolCallFunctionArguments
-		if strings.TrimSpace(acc.arguments) != "" {
-			if err := json.Unmarshal([]byte(acc.arguments), &args); err != nil {
+		if arguments := acc.arguments.String(); strings.TrimSpace(arguments) != "" {
+			if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 				return nil, fmt.Errorf("llama-server returned invalid tool call arguments for %q: %w", acc.name, err)
 			}
 		}
