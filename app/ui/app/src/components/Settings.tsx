@@ -23,6 +23,7 @@ import {
   CogIcon,
   ArrowDownTrayIcon,
   ArrowPathIcon,
+  ChatBubbleBottomCenterTextIcon,
 } from "@heroicons/react/20/solid";
 import { Settings as SettingsType } from "@/gotypes";
 import { isWindowsPlatform } from "@/lib/platform";
@@ -100,6 +101,9 @@ export async function applySettingsDefaults({
         Tools: false,
         ContextLength: currentSettings.ContextLength,
         AutoUpdateEnabled: true,
+        // Custom instructions are the user's own text, not a preference with
+        // a default, so a reset keeps them.
+        CustomInstructions: currentSettings.CustomInstructions,
       }),
     );
     rollbacks.push(() => updateSettings(currentSettings));
@@ -197,6 +201,16 @@ export default function Settings() {
   });
 
   const settings = settingsData?.settings || null;
+
+  // Custom instructions are edited locally and saved when the field loses
+  // focus, so typing does not send a settings update per keystroke.
+  const savedCustomInstructions = settings?.CustomInstructions ?? "";
+  const [customInstructions, setCustomInstructions] = useState(
+    savedCustomInstructions,
+  );
+  useEffect(() => {
+    setCustomInstructions(savedCustomInstructions);
+  }, [savedCustomInstructions]);
 
   const { data: inferenceComputeResponse } = useQuery({
     queryKey: ["inferenceCompute"],
@@ -704,6 +718,37 @@ export default function Settings() {
                         ]}
                       />
                     </div>
+                  </div>
+                </div>
+              </Field>
+
+              {/* Custom Instructions */}
+              <Field>
+                <div className="flex items-start space-x-3">
+                  <ChatBubbleBottomCenterTextIcon className="mt-1 h-5 w-5 flex-shrink-0 text-black dark:text-neutral-100" />
+                  <div className="w-full">
+                    <Label>Custom instructions</Label>
+                    <Description>
+                      Sent to the model at the start of every chat, unless the
+                      chat has its own system prompt. Replaces the model's
+                      default system prompt.
+                    </Description>
+                    <textarea
+                      aria-label="Custom instructions"
+                      className="mt-2 block w-full resize-y rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-blue-500 focus:outline-none dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100"
+                      rows={4}
+                      placeholder="For example: Answer concisely and use metric units."
+                      value={customInstructions}
+                      onChange={(e) => setCustomInstructions(e.target.value)}
+                      onBlur={() => {
+                        if (customInstructions !== savedCustomInstructions) {
+                          handleChange(
+                            "CustomInstructions",
+                            customInstructions,
+                          );
+                        }
+                      }}
+                    />
                   </div>
                 </div>
               </Field>

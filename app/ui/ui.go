@@ -965,6 +965,16 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	// Custom instructions from settings are sent as a system message at the
+	// start of the request. They are not stored in the chat, so edits to the
+	// setting apply to existing chats too.
+	var customInstructions string
+	if settings, err := s.Store.Settings(); err != nil {
+		s.log().Warn("failed to load settings for custom instructions", "error", err)
+	} else {
+		customInstructions = settings.CustomInstructions
+	}
+
 	var thinkingTimeStart *time.Time = nil
 	var thinkingTimeEnd *time.Time = nil
 	// Request-only assistant tool_calls buffer
@@ -1004,7 +1014,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 				reqChat = &temp
 			}
 		}
-		chatReq, err := s.buildChatRequest(reqChat, req.Model, thinkValue, availableTools)
+		chatReq, err := s.buildChatRequest(reqChat, req.Model, thinkValue, availableTools, customInstructions)
 		if err != nil {
 			return err
 		}
@@ -1559,6 +1569,9 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) error {
 		store.Settings
 		OnboardingVersion *int
 		ClaudeDesktopUsed *bool
+		// CustomInstructions is a pointer so that a request without it keeps
+		// the saved text instead of clearing it.
+		CustomInstructions *string
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		return fmt.Errorf("invalid request body: %w", err)
@@ -1574,6 +1587,11 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) error {
 		settings.ClaudeDesktopUsed = old.ClaudeDesktopUsed
 	} else {
 		settings.ClaudeDesktopUsed = *request.ClaudeDesktopUsed
+	}
+	if request.CustomInstructions == nil {
+		settings.CustomInstructions = old.CustomInstructions
+	} else {
+		settings.CustomInstructions = *request.CustomInstructions
 	}
 
 	if err := s.Store.SetSettings(settings); err != nil {
@@ -1859,6 +1877,14 @@ func isImageAttachment(filename string) bool {
 	return strings.HasSuffix(ext, ".png") || strings.HasSuffix(ext, ".jpg") || strings.HasSuffix(ext, ".jpeg") || strings.HasSuffix(ext, ".webp")
 }
 
+// hasSystemMessage reports whether the chat already carries its own system
+// message, in which case custom instructions are not added on top of it.
+func hasSystemMessage(messages []store.Message) bool {
+	return slices.ContainsFunc(messages, func(m store.Message) bool {
+		return m.Role == "system"
+	})
+}
+
 // ptr is a convenience function for &literal
 func ptr[T any](v T) *T { return &v }
 
@@ -1868,8 +1894,11 @@ func supportsBrowserTools(model string) bool {
 }
 
 // buildChatRequest converts store.Chat to api.ChatRequest
-func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, availableTools []map[string]any) (*api.ChatRequest, error) {
+func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, availableTools []map[string]any, customInstructions string) (*api.ChatRequest, error) {
 	var msgs []api.Message
+	if instructions := strings.TrimSpace(customInstructions); instructions != "" && !hasSystemMessage(chat.Messages) {
+		msgs = append(msgs, api.Message{Role: "system", Content: instructions})
+	}
 	for _, m := range chat.Messages {
 		// Skip empty messages if present
 		if m.Content == "" && m.Thinking == "" && len(m.ToolCalls) == 0 && len(m.Attachments) == 0 {

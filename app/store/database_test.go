@@ -598,3 +598,42 @@ func TestCodexDesktopUsedMigration(t *testing.T) {
 		t.Fatal("expected existing installs to start with no inferred ChatGPT intro acknowledgment")
 	}
 }
+
+func TestCustomInstructionsMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "custom-instructions.db")
+	db, err := newDatabase(dbPath)
+	if err != nil {
+		t.Fatalf("failed to create database: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.conn.Exec(`
+		ALTER TABLE settings DROP COLUMN custom_instructions;
+		UPDATE settings SET schema_version = 19;
+	`); err != nil {
+		t.Fatalf("failed to seed v19 settings row: %v", err)
+	}
+	if err := db.migrate(); err != nil {
+		t.Fatalf("migration from v19 to v20 failed: %v", err)
+	}
+
+	settings, err := db.getSettings()
+	if err != nil {
+		t.Fatalf("failed to read migrated settings: %v", err)
+	}
+	if settings.CustomInstructions != "" {
+		t.Fatalf("expected migrated installs to start with no custom instructions, got %q", settings.CustomInstructions)
+	}
+
+	settings.CustomInstructions = "Answer in British English.\nKeep replies short."
+	if err := db.setSettings(settings); err != nil {
+		t.Fatalf("failed to save settings: %v", err)
+	}
+	settings, err = db.getSettings()
+	if err != nil {
+		t.Fatalf("failed to read saved settings: %v", err)
+	}
+	if want := "Answer in British English.\nKeep replies short."; settings.CustomInstructions != want {
+		t.Fatalf("CustomInstructions = %q, want %q", settings.CustomInstructions, want)
+	}
+}
