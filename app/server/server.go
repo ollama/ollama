@@ -20,9 +20,14 @@ import (
 
 	"github.com/ollama/ollama/app/logrotate"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/envconfig"
 )
 
-const restartDelay = time.Second
+const (
+	restartDelay           = time.Second
+	modelsPathWaitTimeout  = 30 * time.Second
+	modelsPathPollInterval = 250 * time.Millisecond
+)
 
 // Server is a managed ollama server process
 type Server struct {
@@ -227,6 +232,35 @@ func (s *Server) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// waitForModelsPath waits for path to become accessible, polling until it
+// exists, the timeout elapses, or ctx is canceled. This handles volumes that
+// mount shortly after login, when the configured models directory is not yet
+// available as the server starts.
+func waitForModelsPath(ctx context.Context, path string, timeout time.Duration) error {
+	_, err := os.Stat(path)
+	if err == nil {
+		return nil
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(modelsPathPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("timed out waiting for models path: %w", err)
+		case <-ticker.C:
+			if _, err = os.Stat(path); err == nil {
+				return nil
+			}
+		}
+	}
+}
+
 func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {
 	settings, err := s.store.Settings()
 	if err != nil {
@@ -254,7 +288,12 @@ func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {
 		env["OLLAMA_ORIGINS"] = "*"
 	}
 	if settings.Models != "" {
-		if _, err := os.Stat(settings.Models); err == nil {
+		_, err := os.Stat(settings.Models)
+		if err != nil && os.IsNotExist(err) && filepath.Clean(settings.Models) != filepath.Clean(envconfig.Models()) {
+			slog.Warn("models path not accessible, waiting for it to become available", "path", settings.Models, "err", err, "timeout", modelsPathWaitTimeout)
+			err = waitForModelsPath(ctx, settings.Models, modelsPathWaitTimeout)
+		}
+		if err == nil {
 			env["OLLAMA_MODELS"] = settings.Models
 		} else {
 			slog.Warn("models path not accessible, using default", "path", settings.Models, "err", err)
