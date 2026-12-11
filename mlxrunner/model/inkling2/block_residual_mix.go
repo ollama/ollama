@@ -32,7 +32,9 @@ func blockResidualMixNorm(sources []*mlx.Array, query, weight *mlx.Array, epsilo
 
 func blockResidualMixLaunch(sources []*mlx.Array, query, norm *mlx.Array, epsilon, normEpsilon float32) *mlx.Array {
 	const width, maxSources = 2304, 5
-	if len(sources) < 2 || len(sources) > maxSources || epsilon != 1e-6 || !mlx.MetalIsAvailable() {
+	useCUDA := mlx.CUDAIsAvailable()
+	if len(sources) < 2 || len(sources) > maxSources || epsilon != 1e-6 ||
+		(!useCUDA && !mlx.MetalIsAvailable()) {
 		return nil
 	}
 	supported := func(x *mlx.Array) bool {
@@ -49,7 +51,10 @@ func blockResidualMixLaunch(sources []*mlx.Array, query, norm *mlx.Array, epsilo
 	if len(shape) != 3 || shape[0] < 1 || shape[1] < 1 || shape[2] != width {
 		return nil
 	}
-	if !blockResidualMixRuns(shape[1], norm != nil, mlx.KernelArchitecture()) {
+	if useCUDA && norm != nil {
+		return nil
+	}
+	if !useCUDA && !blockResidualMixRuns(shape[1], norm != nil, mlx.KernelArchitecture()) {
 		return nil
 	}
 	for _, source := range sources[1:] {
@@ -73,6 +78,23 @@ func blockResidualMixLaunch(sources []*mlx.Array, query, norm *mlx.Array, epsilo
 	if batch > math.MaxUint32/width/max(queries, count)/tokens {
 		return nil // Shader element offsets are unsigned 32-bit indices.
 	}
+	// CUDA caches each generated kernel source by its template arguments, not
+	// by its input dtypes. Mixed BF16/FP32 sources would therefore bake the
+	// first launch's per-slot element types and read later launches' slots
+	// with the wrong width (BF16 data through a float pointer), producing NaN.
+	// The kernel and the eager graph both accumulate in FP32, so upcast every
+	// source to FP32 once here and keep every source slot float.
+	if useCUDA {
+		cast := make([]*mlx.Array, count)
+		for i, source := range sources {
+			if source.DType() == mlx.DTypeFloat32 {
+				cast[i] = source
+			} else {
+				cast[i] = source.AsType(mlx.DTypeFloat32)
+			}
+		}
+		sources = cast
+	}
 	// The kernel has a fixed signature for mixed BF16/FP32 sources.
 	// Extra bindings alias a live source and are never read.
 	var inputs [maxSources + 2]*mlx.Array
@@ -94,7 +116,7 @@ func blockResidualMixLaunch(sources []*mlx.Array, query, norm *mlx.Array, epsilo
 		perGroup = 1
 	}
 	// Each query's mixture is stored contiguously so selecting one is a view.
-	out, ok := blockResidualMixKernel.ApplyMetal(mlx.KernelLaunch{
+	launch := mlx.KernelLaunch{
 		Inputs: inputs[:],
 		DTypes: []mlx.KernelDTypeArg{{Name: "QueryT", DType: query.DType()}, {Name: "OutT", DType: dtype}},
 		Ints: []mlx.KernelIntArg{
@@ -106,7 +128,16 @@ func blockResidualMixLaunch(sources []*mlx.Array, query, norm *mlx.Array, epsilo
 		},
 		Outputs: []mlx.KernelOutput{{Name: "mixed", Shape: []int32{int32(queries), int32(batch), int32(tokens), width}, DType: dtype}},
 		Grid:    [3]int{width / 4, queries / perGroup, batch * tokens}, ThreadGroup: [3]int{width / 4, 1, 1},
-	})
+	}
+	var (
+		out []*mlx.Array
+		ok  bool
+	)
+	if useCUDA {
+		out, ok = blockResidualMixKernel.ApplyCUDA(launch)
+	} else {
+		out, ok = blockResidualMixKernel.ApplyMetal(launch)
+	}
 	if !ok {
 		return nil
 	}
@@ -245,6 +276,103 @@ for (uint q = 0; q < PerGroup; ++q) {
         float y = norm[(firstQuery + q) * Width + first + j] * (mix[j] * inv);
         mixed[at + j] = OutT(y);
     }
+}
+`},
+	CUDA: mlx.KernelSource{Header: `
+__device__ float block_residual_warp_sum(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+__device__ float block_residual_warp_all_sum(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    return __shfl_sync(0xffffffffu, v, 0);
+}
+`, Source: `
+unsigned int row = blockIdx.z;
+unsigned int rows = gridDim.z;
+unsigned int firstQuery = blockIdx.y * PerGroup;
+unsigned int first = threadIdx.x * 4;
+unsigned int offset = row * Width + first;
+unsigned int lane = threadIdx.x % 32;
+unsigned int group = threadIdx.x / 32;
+constexpr unsigned int Groups = Width / (4 * 32);
+
+__shared__ float squares[Sources][Groups];
+__shared__ float dots[PerGroup][Sources][Groups];
+
+float values[Sources][4];
+float weights[Sources];
+
+for (unsigned int s = 0; s < Sources; ++s) {
+    float total = 0.0f;
+    for (unsigned int j = 0; j < 4; ++j) {
+        float v;
+        switch (s) {
+            case 0: v = static_cast<float>(x0[offset + j]); break;
+            case 1: v = static_cast<float>(x1[offset + j]); break;
+            case 2: v = static_cast<float>(x2[offset + j]); break;
+            case 3: v = static_cast<float>(x3[offset + j]); break;
+            default: v = static_cast<float>(x4[offset + j]); break;
+        }
+        values[s][j] = v;
+        total += v * v;
+    }
+    float partial = block_residual_warp_sum(total);
+    if (lane == 0) squares[s][group] = partial;
+}
+__syncthreads();
+for (unsigned int s = 0; s < Sources; ++s) {
+    float total = block_residual_warp_all_sum(lane < Groups ? squares[s][lane] : 0.0f);
+    float invRMS = rsqrtf(total / float(Width) + 1e-6f);
+    for (unsigned int j = 0; j < 4; ++j) values[s][j] *= invRMS;
+}
+for (unsigned int q = 0; q < PerGroup; ++q) {
+    float key[4];
+    for (unsigned int j = 0; j < 4; ++j) {
+        key[j] = static_cast<float>(static_cast<QueryT>(query[(firstQuery + q) * Width + first + j] * static_cast<QueryT>(1.0f / sqrtf(float(Width)))));
+    }
+    for (unsigned int s = 0; s < Sources; ++s) {
+        float score = 0.0f;
+        for (unsigned int j = 0; j < 4; ++j) {
+            float product = values[s][j] * key[j];
+            score += product;
+        }
+        float partial = block_residual_warp_sum(score);
+        if (lane == 0) dots[q][s][group] = partial;
+    }
+}
+__syncthreads();
+for (unsigned int q = 0; q < PerGroup; ++q) {
+    float peak = -INFINITY;
+    for (unsigned int s = 0; s < Sources; ++s) {
+        weights[s] = block_residual_warp_all_sum(lane < Groups ? dots[q][s][lane] : 0.0f);
+        peak = fmaxf(peak, weights[s]);
+    }
+    float sum = 0.0f;
+    for (unsigned int s = 0; s < Sources; ++s) {
+        weights[s] = expf(weights[s] - peak);
+        sum += weights[s];
+    }
+    float inverse = 1.0f / sum;
+    for (unsigned int s = 0; s < Sources; ++s) weights[s] *= inverse;
+    float mix[4];
+    for (unsigned int j = 0; j < 4; ++j) {
+        float value = 0.0f;
+        for (unsigned int s = 0; s < Sources; ++s) {
+            float product = values[s][j] * weights[s];
+            value += product;
+        }
+        mix[j] = value;
+    }
+    unsigned int at = ((firstQuery + q) * rows + row) * Width + first;
+    for (unsigned int j = 0; j < 4; ++j) mixed[at + j] = static_cast<OutT>(mix[j]);
 }
 `},
 })

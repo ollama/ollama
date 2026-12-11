@@ -61,7 +61,8 @@ type speculation struct {
 	// confidenceCut reports whether the target asked for the fixed-depth
 	// draft policy's confidence cut (a target whose AdaptiveDraftDepth is
 	// false: every verify row costs more than the draft it rejects).
-	confidenceCut bool
+	confidenceCut      bool
+	preferPlainBatches bool
 
 	// packedVerify reports whether the target's Forward accepts packed
 	// batches, so a shared verification forward can carry a different row
@@ -124,6 +125,10 @@ func newSpeculation(r *Runner, slotID int, draft model.DraftModel, targets, draf
 	}
 	if t, ok := r.Model.(interface{ PackedRows() bool }); ok {
 		s.packedVerify = t.PackedRows()
+	}
+	if target, ok := r.Model.(interface{ PreferPlainDecodeBatch() bool }); ok {
+		_, selector := draft.(model.BlockSelector)
+		s.preferPlainBatches = selector && !s.depth.block && target.PreferPlainDecodeBatch()
 	}
 	s.depth.drafterLimit = s.drafter.draftLimit()
 	return s

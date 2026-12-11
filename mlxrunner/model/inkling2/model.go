@@ -181,8 +181,21 @@ func submitsEarly(b *batch.Batch) bool {
 	return len(b.SeqOffsets) > 0 && !slices.Contains(b.SeqOffsets, 0)
 }
 
+// submitsCUDAEarly lets Spark start executing an ordinary batched decode while
+// the host builds the remaining visits. Require the complete layer cache set
+// and one unpadded token per row at a positive offset.
+func (m *targetModel) submitsCUDAEarly(b *batch.Batch, caches []cache.Layer) bool {
+	rows := len(b.SeqOffsets)
+	return rows > 1 && rows <= shortTargetRows && len(b.SeqQueryLens) == rows &&
+		len(caches) == len(m.plan)*numVisitCaches &&
+		b.InputIDs.Dim(0) == rows && b.InputIDs.Dim(1) == 1 &&
+		!slices.ContainsFunc(b.SeqOffsets, func(offset int32) bool { return offset <= 0 }) &&
+		!slices.ContainsFunc(b.SeqQueryLens, func(length int32) bool { return length != 1 }) &&
+		mlx.KernelArchitecture() == "sm_121"
+}
+
 func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
-	submitShort := submitsEarly(b)
+	submitShort := submitsEarly(b) || m.submitsCUDAEarly(b, caches)
 	embeddings := m.embedTokens(b.InputIDs)
 	state := residualStream{partial: m.imageEmbeddings(b, embeddings)}
 	var prelude residualStream
@@ -424,6 +437,11 @@ func (l decoderLayer) stackedProjection(state residualStream, messages *mlx.Arra
 		}
 		all = a.groupedProjection(normalized, rows, 3*width, width, ends, nil, 0)
 	} else {
+		// The stacked controller requires Metal. Let the ordinary path build
+		// the residual mix once.
+		if !mlx.MetalIsAvailable() {
+			return nil
+		}
 		inputs := 1
 		if query.NumDims() == 2 {
 			inputs = 3

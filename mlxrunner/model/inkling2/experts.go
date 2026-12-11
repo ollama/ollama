@@ -1,8 +1,10 @@
 package inkling2
 
 import (
+	"log/slog"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -14,6 +16,12 @@ import (
 // divided by 1536. Each block uses the 4- or 6-range scale with the smaller L1 error.
 const nvfp4ActivationDenominator = 1536
 
+var (
+	cudaGraphFallbacks            = sync.OnceValue(mlx.CUDAIsAvailable)
+	logCUDASingleRowPackedExperts [shortTargetRows + 1]sync.Once
+	logCUDAPackedVerification     sync.Once
+)
+
 type expertBank struct {
 	Weight      *mlx.Array
 	BlockScales *mlx.Array
@@ -21,17 +29,55 @@ type expertBank struct {
 	Denominator *mlx.Array
 }
 
-// project multiplies x by the selected experts without the Metal epilogues.
-func (e expertBank) project(x, indices *mlx.Array) *mlx.Array {
+// inputRows gathers the gate/up activations after quantization, so each
+// token's activation is quantized once even when several experts use it.
+func (e expertBank) project(x, indices, inputRows *mlx.Array, grouped bool) *mlx.Array {
 	if e.BlockScales == nil {
 		return mlx.GatherMM(x, e.Weight.Transpose(0, 2, 1), nil, indices, false)
 	}
 	if e.Maxima == nil {
-		return e.gather(mxfp8ExpertInput(x), indices, false).AsType(x.DType())
+		values := mxfp8ExpertInput(x)
+		if inputRows != nil {
+			values = mlx.Take(values, inputRows, 0)
+		}
+		// Grouped routes use BF16 tiles. Each reconstructed E4M3 value times
+		// its power-of-two block scale fits exactly in BF16, so this only
+		// changes the accumulation order; on CUDA it selects the CUTLASS
+		// tensor-core gather (qmm_sm80) instead of the SIMT fallback.
+		if grouped {
+			values = values.AsType(mlx.DTypeBFloat16)
+		} else if !cudaGraphFallbacks() {
+			return e.gather(values, indices, false).AsType(x.DType())
+		}
+		result := mlx.GatherQMM(values, e.Weight, e.BlockScales, nil, nil, indices, true, 32, 8, "mxfp8", nil, grouped)
+		return result.AsType(x.DType())
 	}
-	values, activationMax := mlx.QuantizeNVFP4Activation4Over6(x, nvfp4ActivationDenominator)
+	result, activationMax := e.nvfp4Inner(x, indices, inputRows, grouped)
 	outerScale := nvfp4OuterScale(activationMax, e.Maxima, e.Denominator, indices)
-	return mlx.Mul(e.gather(values, indices, false), outerScale).AsType(x.DType())
+	return mlx.Mul(result, outerScale).AsType(x.DType())
+}
+
+func (e expertBank) nvfp4Inner(x, indices, inputRows *mlx.Array, grouped bool) (*mlx.Array, *mlx.Array) {
+	values, activationMax := mlx.QuantizeNVFP4Activation4Over6(x, nvfp4ActivationDenominator)
+	if inputRows != nil {
+		values = mlx.Take(values, inputRows, 0)
+		activationMax = mlx.Take(activationMax, inputRows, 0)
+	}
+	if !grouped && inputRows == nil {
+		// On Metal, short rows that share experts can reuse weight reads.
+		if result := shortGatherQMM(values, e.Weight, e.BlockScales, indices, "nvfp4"); result != nil {
+			return result, activationMax
+		}
+	}
+	matmulValues := values
+	if grouped && mlx.CUDAIsAvailable() {
+		// The CUDA tensor-core gather requires a BF16 activation. Each
+		// reconstructed E2M1 value times its E4M3 block scale fits exactly
+		// in BF16, so this only changes the accumulation order.
+		matmulValues = values.AsType(mlx.DTypeBFloat16)
+	}
+	result := mlx.GatherQMM(matmulValues, e.Weight, e.BlockScales, nil, nil, indices, true, 16, 4, "nvfp4", nil, grouped)
+	return result, activationMax
 }
 
 // gather multiplies quantized activations by the selected experts.
@@ -104,11 +150,11 @@ func (e routedExperts) forward(x *mlx.Array) *mlx.Array {
 	batch, tokens, width := x.Dim(0), x.Dim(1), x.Dim(2)
 	flat := x.Reshape(batch*tokens, width)
 	indices, weights := routeExperts(e.routerLogits(x), e.Bias, e.topK, e.routeScale)
-	// The Metal grouped gather reuses each expert when there are at least
-	// four routes per expert on average. Short verification batches keep
-	// their original route order and may share a vector or matrix tile.
+	// Sort long blocks for grouped gather when there are at least four
+	// routes per expert on average. Short blocks keep original route order.
+	routes := batch * tokens * e.topK / e.Router.Dim(0)
 	grouped := e.GateUp.BlockScales != nil && e.Down.BlockScales != nil &&
-		tokens >= 64 && batch*tokens*e.topK/e.Router.Dim(0) >= 4 && mlx.MetalIsAvailable()
+		tokens >= 64 && routes >= 4 && (mlx.MetalIsAvailable() || (mlx.CUDAIsAvailable() && mlx.KernelArchitecture() != "sm_120"))
 	return e.combine(flat, indices, weights, batch, grouped).Reshape(batch, tokens, width)
 }
 
@@ -132,19 +178,93 @@ func (e routedExperts) routerLogits(x *mlx.Array) *mlx.Array {
 // combine evaluates the selected experts and sums them for each token.
 // Grouped routes are sorted by expert for the Metal path.
 func (e routedExperts) combine(flat, indices, weights *mlx.Array, batch int, grouped bool) *mlx.Array {
+	if !grouped {
+		if out := e.combineSharedMXFP8Q1(flat, indices, weights, batch); out != nil {
+			return out
+		}
+	}
+	if mlx.KernelArchitecture() == "sm_121" {
+		if out := e.combinePackedNVFP4(flat, indices, weights, batch, grouped); out != nil {
+			return out
+		}
+	}
 	if out := e.combineQuantized(flat, indices, weights, batch, grouped); out != nil {
 		return out
 	}
-	weighted := e.gateUpInput(flat, indices, weights)
-	down := e.Down.project(weighted, indices).Squeeze(2).AsType(mlx.DTypeFloat32)
-	return mlx.Sum(down, 1, false).AsType(flat.DType())
+	grouped = grouped && cudaGraphFallbacks()
+	rows, width := flat.Dim(0), flat.Dim(1)
+	var inputRows, inverse *mlx.Array
+	if grouped {
+		flatIndices := indices.Reshape(-1)
+		order := mlx.Argsort(flatIndices, 0)
+		inverse = mlx.Argsort(order, 0)
+		inputRows = mlx.FloorDivideScalar(order, int32(e.topK))
+		indices = mlx.Take(flatIndices, order, 0).Reshape(-1, 1)
+		weights = mlx.Take(weights.Reshape(-1), order, 0).Reshape(-1, 1)
+	}
+	weighted := e.gateUpInput(flat, indices, inputRows, weights, grouped)
+	down := e.Down.project(weighted, indices, nil, grouped).Squeeze(2).AsType(mlx.DTypeFloat32)
+	if grouped {
+		down = mlx.Take(down.Reshape(-1, width), inverse, 0).Reshape(rows, e.topK, width)
+	}
+	result := mlx.Sum(down, 1, false).AsType(flat.DType())
+	return result
 }
 
-// combineQuantized runs NVFP4 or MXFP8 experts with fused Metal epilogues:
-// the gate/up scaling, SwiGLU and down quantization, then the down scaling
-// and the sum over routes. It returns nil where those kernels cannot run.
+// combinePackedNVFP4 selects the Blackwell packed products for short decode
+// and the grouped prefill shapes that can reuse expert weights.
+func (e routedExperts) combinePackedNVFP4(flat, indices, weights *mlx.Array, batch int, grouped bool) *mlx.Array {
+	if flat.DType() != mlx.DTypeBFloat16 || flat.Dim(1) != 2304 || e.topK != 8 ||
+		e.GateUp.BlockScales == nil || e.Down.BlockScales == nil ||
+		e.GateUp.Maxima == nil || e.Down.Maxima == nil || !packedExpertCUDAAvailable() {
+		return nil
+	}
+	rows := flat.Dim(0)
+	if !grouped && rows == batch {
+		return e.packedExpertDecode(flat, indices, weights)
+	}
+	// The narrow kernel addresses flattened token rows in original route order.
+	// One request's short, ungrouped block has the same operand layout.
+	if !grouped && batch == 1 && rows >= 2 && rows <= shortTargetRows &&
+		mlx.KernelArchitecture() == "sm_121" && !mlx.MetalIsAvailable() &&
+		indices.DType() == mlx.DTypeUint32 && weights.DType() == mlx.DTypeFloat32 &&
+		slices.Equal(indices.Dims(), []int{rows, e.topK}) && slices.Equal(weights.Dims(), []int{rows, e.topK}) {
+		if out := e.packedExpertDecode(flat, indices, weights); out != nil {
+			logCUDASingleRowPackedExperts[rows].Do(func() {
+				slog.Info("Inkling CUDA single-row packed experts selected", "queries", rows, "routes", indices.Size())
+			})
+			return out
+		}
+	}
+	// Short verification uses the ungrouped gather's FP32 products. Sorting
+	// these routes lets the packed kernel share weight loads across requests.
+	if !grouped && batch > 1 && rows > batch && rows >= 16 && rows <= 64 &&
+		rows%batch == 0 && rows/batch <= shortTargetRows &&
+		indices.DType() == mlx.DTypeUint32 && weights.DType() == mlx.DTypeFloat32 &&
+		slices.Equal(indices.Dims(), []int{rows, e.topK}) && slices.Equal(weights.Dims(), []int{rows, e.topK}) {
+		if out := e.packedExpertSorted(flat, indices, weights, mlx.DTypeFloat32); out != nil {
+			logCUDAPackedVerification.Do(func() {
+				slog.Debug("Inkling CUDA packed verification experts selected", "requests", batch, "queries", rows/batch)
+			})
+			return out
+		}
+	}
+	packedBody := batch == 1 && rows >= 64 && rows < 2048
+	if grouped && (rows == 2048 || packedBody) {
+		if out := e.packedExpertPrefill(flat, indices, weights); out != nil {
+			if packedBody {
+				slog.Debug("Inkling CUDA packed body prefill", "queries", rows)
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+// combineQuantized implements the ordinary NVFP4 or MXFP8 gather with fused
+// epilogues where available. It returns nil when it cannot run.
 func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch int, grouped bool) *mlx.Array {
-	if !mlx.MetalIsAvailable() || e.GateUp.BlockScales == nil || e.Down.BlockScales == nil ||
+	if (!mlx.MetalIsAvailable() && !mlx.CUDAIsAvailable()) || e.GateUp.BlockScales == nil || e.Down.BlockScales == nil ||
 		(e.GateUp.Maxima == nil) != (e.Down.Maxima == nil) || flat.DType() != mlx.DTypeBFloat16 {
 		return nil
 	}
@@ -272,10 +392,12 @@ func (e routedExperts) expertTail(x, residual *mlx.Array, dtype mlx.DType, conv 
 	return out
 }
 
-func (e routedExperts) gateUpInput(flat, indices, scores *mlx.Array) *mlx.Array {
-	paired := e.GateUp.project(flat.ExpandDims(1).ExpandDims(1), indices).AsType(mlx.DTypeFloat32)
+func (e routedExperts) gateUpInput(flat, indices, inputRows, scores *mlx.Array, grouped bool) *mlx.Array {
+	x := flat.ExpandDims(1).ExpandDims(1)
+	paired := e.GateUp.project(x, indices, inputRows, grouped).AsType(mlx.DTypeFloat32)
 	gate, up := splitGateUp(paired)
-	return weightedSwiGLU(gate, up, scores, e.gateCap, e.upCap, flat.DType())
+	weighted := weightedSwiGLU(gate, up, scores, e.gateCap, e.upCap, flat.DType())
+	return weighted
 }
 
 func splitGateUp(paired *mlx.Array) (gate, up *mlx.Array) {
@@ -286,8 +408,28 @@ func splitGateUp(paired *mlx.Array) (gate, up *mlx.Array) {
 
 // Routing weights apply before the down projection and its quantizer.
 func weightedSwiGLU(gate, up, scores *mlx.Array, gateCap, upCap float32, dtype mlx.DType) *mlx.Array {
-	activated := mlx.Mul(mlx.Mul(softcap(gate, gateCap), gate.Sigmoid()), softcap(up, upCap))
-	return mlx.Mul(activated, scores.ExpandDims(-1).ExpandDims(-1)).AsType(dtype)
+	if !cudaGraphFallbacks() || gateCap <= 0 || upCap <= 0 {
+		return weightedSwiGLUGraph(gate, up, scores, gateCap, upCap, dtype)
+	}
+	return compiledWeightedSwiGLU(gate, up, scores, mlx.FromValue(gateCap), mlx.FromValue(upCap))[0].AsType(dtype)
+}
+
+func weightedSwiGLUGraph(gate, up, scores *mlx.Array, gateCap, upCap float32, dtype mlx.DType) *mlx.Array {
+	return weightGatedExperts(gate, softcap(gate, gateCap), softcap(up, upCap), scores).AsType(dtype)
+}
+
+// Pass the positive softcaps as tensors so loading another model does not
+// create a separate compiled closure for its softcap values.
+var compiledWeightedSwiGLU = mlx.Compile("InklingWeightedSwiGLU", func(in ...*mlx.Array) []*mlx.Array {
+	gate, up, scores, gateCap, upCap := in[0], in[1], in[2], in[3], in[4]
+	return []*mlx.Array{weightGatedExperts(gate,
+		mlx.Mul(mlx.Div(gate, gateCap).Tanh(), gateCap),
+		mlx.Mul(mlx.Div(up, upCap).Tanh(), upCap), scores)}
+}, mlx.Shapeless())
+
+func weightGatedExperts(gate, cappedGate, cappedUp, scores *mlx.Array) *mlx.Array {
+	activated := mlx.Mul(mlx.Mul(cappedGate, gate.Sigmoid()), cappedUp)
+	return mlx.Mul(activated, scores.ExpandDims(-1).ExpandDims(-1))
 }
 
 func softcap(x *mlx.Array, cap float32) *mlx.Array {

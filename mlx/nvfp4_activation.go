@@ -172,7 +172,7 @@ func QuantizeNVFP4Activation4Over6(x *Array, maxProduct int) (values, maxima *Ar
 	if x == nil || x.NumDims() == 0 || x.Dim(-1) == 0 || x.Dim(-1)%16 != 0 {
 		panic("mlx: NVFP4 activations require rows of complete 16-value blocks")
 	}
-	if maxProduct < 1 || maxProduct > Nvfp4MaxProduct {
+	if !validNVFP4ActivationProduct(maxProduct) {
 		panic("mlx: NVFP4 activation normalization exceeds the FP4 × FP8 range")
 	}
 	if values, maxima := fastNVFP4Activation(x, maxProduct); values != nil {
@@ -194,19 +194,52 @@ func QuantizeNVFP4Activation4Over6(x *Array, maxProduct int) (values, maxima *Ar
 	return values, maxima.Reshape(shape...)
 }
 
-// One thread handles 16 channels, with up to 256 threads per threadgroup.
-// A short Metal launch may spread each block over several lanes instead.
+// One SIMD lane handles 16 channels, with up to 256 lanes per threadgroup.
 func fastNVFP4Activation(x *Array, maxProduct int) (values, maxima *Array) {
+	values, maxima, _ = fastNVFP4ActivationLaunch(x, maxProduct, false)
+	return values, maxima
+}
+
+func validNVFP4ActivationProduct(maxProduct int) bool {
+	return maxProduct >= 1 && maxProduct <= Nvfp4MaxProduct
+}
+
+// QuantizeNVFP4Activation4Over6Packed returns each input row's E2M1 codes
+// packed eight per uint32, its E4M3 scale bytes for each 16-value block,
+// and one FP32 absolute maximum. The three trailing dimensions are W/8,
+// W/16, and 1 respectively. It takes BF16 rows of complete 16-value blocks
+// on SM120 or SM121 CUDA. The returned arrays are lazy and use the caller's
+// MLX scope. Unsupported inputs or a declined launch return three nils.
+func QuantizeNVFP4Activation4Over6Packed(x *Array, maxProduct int) (values, scales, maxima *Array) {
+	if !validNVFP4ActivationProduct(maxProduct) {
+		return nil, nil, nil
+	}
+	values, maxima, scales = fastNVFP4ActivationLaunch(x, maxProduct, true)
+	return values, scales, maxima
+}
+
+var nvfp4ActivationPacked = &gpuKernel{
+	name: "nvfp4_activation_packed", inputs: []string{"x"}, outputs: []string{"inner", "amax", "scales"},
+	cuda: gpuSource{
+		header: "#define NVFP4_PACKED 1\n#include <cuda_fp4.h>\n#include <cuda_fp8.h>\n" + nvfp4ActivationCUDA.header,
+		source: nvfp4ActivationCUDA.source,
+	},
+}
+
+func fastNVFP4ActivationLaunch(x *Array, maxProduct int, packed bool) (values, maxima, scales *Array) {
+	if packed && !nvfp4ActivationCUDAEnabled() {
+		return nil, nil, nil
+	}
 	if x == nil || x.NumDims() == 0 || x.DType() != DTypeBFloat16 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	width, size := x.Dim(-1), x.Size()
 	if width < 16 || width%16 != 0 || width > 16*256 || size == 0 || uint64(size) > math.MaxUint32 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	useCUDA := !MetalIsAvailable()
 	if useCUDA && !nvfp4ActivationCUDAEnabled() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	per := 16
 	if !useCUDA {
@@ -214,7 +247,7 @@ func fastNVFP4Activation(x *Array, maxProduct int) (values, maxima *Array) {
 	}
 	workers := (width/per + 31) / 32 * 32
 	if useCUDA && size/width > math.MaxInt32/workers {
-		return nil, nil
+		return nil, nil, nil
 	}
 	shape := make([]int32, x.NumDims())
 	for i := range shape {
@@ -235,11 +268,22 @@ func fastNVFP4Activation(x *Array, maxProduct int) (values, maxima *Array) {
 	} else {
 		launch.ints = append(launch.ints, gpuIntArg{"Per", per})
 	}
+	if packed {
+		apply = nvfp4ActivationPacked.applyCUDA
+		launch.outputs[0].Shape[len(shape)-1] /= 8
+		launch.outputs[0].DType = DTypeUint32
+		scaleShape := append([]int32(nil), shape...)
+		scaleShape[len(scaleShape)-1] = int32(width / 16)
+		launch.outputs = append(launch.outputs, gpuOutputSpec{"NVFP4Scales", scaleShape, DTypeUint8})
+	}
 	output, ok := apply(launch)
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return output[0], output[1]
+	if packed {
+		return output[0], output[1], output[2]
+	}
+	return output[0], output[1], nil
 }
 
 // The MLX graph materializes both 4-over-6 candidates. Compare their errors in
@@ -297,11 +341,12 @@ float float_max = __uint_as_float(0x7f7fffff);
 float normalizer = fminf(__fdiv_rn(float(MaxProduct), token_max), float_max);
 float decoder = __fdiv_rn(1.0f, normalizer);
 float outer = __fmul_rn(token_max, 1.0f / float(MaxProduct));
-float values[2][16], errors[2];
+float values[2][16], errors[2], block_scales[2];
 for (int candidate = 0; candidate < 2; ++candidate) {
     float reciprocal = candidate == 0 ? 1.0f / 6.0f : 0.25f;
     float limit = __fmul_rn(block_max, __fmul_rn(normalizer, reciprocal));
     float scale = nvfp4_round_e4m3(fminf(limit, 448.0f));
+    block_scales[candidate] = scale;
     float inverse = fminf(__fdiv_rn(1.0f, __fmul_rn(scale, decoder)), float_max);
 
     // The CUDA reduction sums adjacent sets of four, then the warp
@@ -316,7 +361,20 @@ for (int candidate = 0; candidate < 2; ++candidate) {
     errors[candidate] = (partial[0] + partial[2]) + (partial[1] + partial[3]);
 }
 int selected = errors[1] < errors[0];
+#if NVFP4_PACKED
+float block_scale = block_scales[selected];
+scales[start / 16] = __nv_cvt_float_to_fp8(block_scale, __NV_SATFINITE, __NV_E4M3);
+for (int word = 0; word < 2; ++word) {
+    unsigned packed = 0;
+    for (int i = 0; i < 8; ++i) {
+        float value = block_scale == 0.0f ? 0.0f : __fdiv_rn(values[selected][word * 8 + i], block_scale);
+        packed |= unsigned(__nv_cvt_float_to_fp4(value, __NV_E2M1, cudaRoundNearest)) << (4 * i);
+    }
+    inner[start / 8 + word] = packed;
+}
+#else
 for (int i = 0; i < 16; ++i) inner[start + i] = values[selected][i];
+#endif
 `,
 }
 
@@ -326,8 +384,12 @@ var nvfp4ActivationCUDAEnabled = sync.OnceValue(func() bool {
 		return false
 	}
 	arch := kernelArchitecture()
-	return arch == "sm_120"
+	return supportsNVFP4ActivationCUDA(arch)
 })
+
+func supportsNVFP4ActivationCUDA(arch string) bool {
+	return arch == "sm_120" || arch == "sm_121"
+}
 
 var compiledNVFP4Blocks = Compile("NVFP4ActivationBlocks", func(inputs ...*Array) []*Array {
 	values, maxima := quantizeNVFP4Blocks(inputs[0], inputs[1], inputs[2])

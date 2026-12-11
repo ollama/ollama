@@ -37,7 +37,6 @@ func TestKernelDeviceTuning(t *testing.T) {
 			"applegpu_g16s": {true, true, true, true},
 			"applegpu_g17s": {true, true, true, true},
 			"applegpu_g17d": {true, true, true, true},
-			"sm_90":         {false, false, false, false},
 		} {
 			got := [4]bool{
 				blockResidualMixRuns(1, false, arch), blockResidualMixRuns(1, true, arch),

@@ -10,6 +10,7 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/cache"
 )
 
 // Early submission runs only for decode and verification rounds, never for the
@@ -39,6 +40,43 @@ func TestSubmitsEarly(t *testing.T) {
 				b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, len(tc.offsets), tc.tokens), SeqOffsets: tc.offsets}
 				if got := submitsEarly(b); got != tc.want {
 					t.Errorf("%s: submitsEarly = %t, want %t", tc.name, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestSubmitsCUDAEarly(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if mlx.KernelArchitecture() != "sm_121" {
+			t.Skip("requires CUDA SM121")
+		}
+		model := &targetModel{plan: []layerVisit{{}}}
+		caches := make([]cache.Layer, numVisitCaches)
+		for _, tc := range []struct {
+			name    string
+			tokens  int
+			offsets []int32
+			lengths []int32
+			caches  []cache.Layer
+			want    bool
+		}{
+			{"two rows", 1, []int32{30, 40}, []int32{1, 1}, caches, true},
+			{"three rows", 1, []int32{30, 40, 50}, []int32{1, 1, 1}, caches, true},
+			{"eight rows", 1, []int32{1, 2, 3, 4, 5, 6, 7, 8}, []int32{1, 1, 1, 1, 1, 1, 1, 1}, caches, true},
+			{"singleton", 1, []int32{30}, []int32{1}, caches, false},
+			{"draft verification", 2, []int32{30, 40}, []int32{2, 2}, caches, false},
+			{"new request", 1, []int32{30, 0}, []int32{1, 1}, caches, false},
+			{"padding", 1, []int32{30, 40}, []int32{1, 0}, caches, false},
+			{"no caches", 1, []int32{30, 40}, []int32{1, 1}, nil, false},
+		} {
+			mlx.Scoped(func() {
+				b := &batch.Batch{
+					InputIDs:   mlx.Zeros(mlx.DTypeInt32, len(tc.offsets), tc.tokens),
+					SeqOffsets: tc.offsets, SeqQueryLens: tc.lengths,
+				}
+				if got := model.submitsCUDAEarly(b, tc.caches); got != tc.want {
+					t.Errorf("%s: submitsCUDAEarly = %t, want %t", tc.name, got, tc.want)
 				}
 			})
 		}

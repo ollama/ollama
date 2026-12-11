@@ -217,10 +217,22 @@ func TestDraftCompiledStepsMatchEager(t *testing.T) {
 		mlx.EnableCompile()
 		mlx.Scoped(func() {
 			rng := rand.New(rand.NewPCG(11, 5))
+			tolerance := 0.0
+			if mlx.CUDAIsAvailable() {
+				// CUDA compilation can reorder Sigmoid/Tanh's accumulation,
+				// changing the result by one BF16 ULP. Metal stays bit-exact.
+				tolerance = 5e-3
+			}
 			same := func(name string, got, want *mlx.Array) {
 				t.Helper()
-				if !slices.Equal(got.AsType(mlx.DTypeFloat32).Flatten(0, -1).Floats(), want.AsType(mlx.DTypeFloat32).Flatten(0, -1).Floats()) {
-					t.Errorf("%s differs from the eager ops", name)
+				if got == nil || want == nil {
+					t.Fatalf("%s: missing compiled or eager result", name)
+				}
+				if want.Size() == 0 || !slices.Equal(got.Dims(), want.Dims()) {
+					t.Fatalf("%s: got shape %v, want nonempty shape %v", name, got.Dims(), want.Dims())
+				}
+				if err := requireAbsolute(name, got.Flatten(0, -1), want.Flatten(0, -1), tolerance); err != nil {
+					t.Fatal(err)
 				}
 			}
 			for _, dtype := range []mlx.DType{mlx.DTypeBFloat16, mlx.DTypeFloat32} {

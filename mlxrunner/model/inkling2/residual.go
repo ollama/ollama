@@ -92,30 +92,52 @@ type loopControllers struct {
 	Gates *mlx.Array // [4, rank, 2*width] FP32: gain columns, then forget columns
 	// Views of the three attention controllers.
 	AttentionDown, AttentionGates *mlx.Array
+	projectionLayout              bool
 }
 
-// newLoopControllers takes row-contiguous stacks, which the controller kernels
-// read in place.
+// newLoopControllers takes the full logical stacks and keeps views for attention.
 func newLoopControllers(down, gates *mlx.Array) *loopControllers {
 	first := func(x *mlx.Array, n int) *mlx.Array { return x.Slice(mlx.Slice(0, n), mlx.Slice(), mlx.Slice()) }
 	return &loopControllers{Down: down, Gates: gates, AttentionDown: first(down, 3), AttentionGates: first(gates, 3)}
+}
+
+// stackLoopControllers takes gain/forget matrices in [2*width, rank] order.
+// CUDA's short products read that order, so stack them as-is and keep the
+// logical [4, rank, 2*width] tensor as a view of the same backing allocation.
+func stackLoopControllers(down *mlx.Array, gates []*mlx.Array, projectionLayout bool) *loopControllers {
+	if projectionLayout {
+		c := newLoopControllers(down, mlx.Stack(gates, 0).Transpose(0, 2, 1))
+		c.projectionLayout = true
+		return c
+	}
+	transposed := make([]*mlx.Array, len(gates))
+	for i, gate := range gates {
+		transposed[i] = gate.Transpose(1, 0)
+	}
+	return newLoopControllers(down, mlx.Stack(transposed, 0))
 }
 
 // gate returns views of controller i.
 func (c *loopControllers) gate(i int) messageGate {
 	row := func(x *mlx.Array) *mlx.Array { return x.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()) }
 	down := row(c.Down)
-	return messageGate{Down: nn.NewLinear(down.Squeeze(0), nil), Stack: down, Gates: row(c.Gates)}
+	return messageGate{Down: nn.NewLinear(down.Squeeze(0), nil), Stack: down, Gates: row(c.Gates), projectionLayout: c.projectionLayout}
 }
 
 type messageGate struct {
-	Down  *nn.Linear // [rank, 2*width] BF16
-	Stack *mlx.Array // Down's rows as [1, rank, 2*width]
-	Gates *mlx.Array // [1, rank, 2*width] FP32: gain columns, then forget columns
+	Down             *nn.Linear // [rank, 2*width] BF16
+	Stack            *mlx.Array // Down's rows as [1, rank, 2*width]
+	Gates            *mlx.Array // [1, rank, 2*width] FP32: gain columns, then forget columns
+	projectionLayout bool
 }
 
 // apply gates input with message index of messages [..., messages, width].
 func (g messageGate) apply(input, messages *mlx.Array, index int) *mlx.Array {
+	// Both fused gate paths require Metal. Skip building their inputs on
+	// CUDA, where the gate would decline the launch.
+	if !mlx.MetalIsAvailable() {
+		return g.applyGraph(input, selectMessage(messages, index))
+	}
 	if input.NumDims() == 3 && input.Dim(1) <= shortTargetRows {
 		// Short forwards normalize inside the down product.
 		if compressed := loopControllerDown(input, 1, messages, index, 1, g.Stack, residualEpsilon); compressed != nil {
@@ -139,14 +161,57 @@ func (g messageGate) apply(input, messages *mlx.Array, index int) *mlx.Array {
 // applyGraph is apply without the Metal kernels. Both gates stay in FP32 up
 // to the following layer's input normalization.
 func (g messageGate) applyGraph(input, message *mlx.Array) *mlx.Array {
+	var packed *mlx.Array
+	if mlx.KernelArchitecture() == "sm_121" {
+		packed = cudaControllerInputPrepare(input, message)
+	}
+	if packed == nil {
+		packed = controllerInputGraph(input, message)
+	}
+	compressed := projectTarget(g.Down, packed)
+	expansion := g.projectExpansion(compressed.AsType(mlx.DTypeFloat32))
+	width := input.Dim(-1)
+	gain := expansion.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, width))
+	forget := expansion.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(width, 2*width))
+	if !cudaGraphFallbacks() {
+		return controllerMix(input, message, gain, forget)
+	}
+	return compiledControllerMix(input, message, gain, forget)[0]
+}
+
+func controllerInputGraph(input, message *mlx.Array) *mlx.Array {
 	normalized := func(x *mlx.Array) *mlx.Array {
 		return mlx.RMSNormFn(x.AsType(mlx.DTypeFloat32), nil, residualEpsilon).AsType(mlx.DTypeBFloat16)
 	}
-	compressed := projectTarget(g.Down, mlx.Concatenate([]*mlx.Array{normalized(input), normalized(message)}, -1))
-	gainForget := nn.NewLinear(g.Gates.Squeeze(0).Transpose(1, 0), nil)
-	expansion := projectTarget(gainForget, compressed.AsType(mlx.DTypeFloat32))
-	width := input.Dim(-1)
-	gain := expansion.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, width)).Tanh()
-	keep := mlx.AddScalar(mlx.MulScalar(expansion.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(width, 2*width)).Tanh(), -1), 1)
-	return mlx.Add(mlx.Mul(input, keep), mlx.Mul(message, gain))
+	return mlx.Concatenate([]*mlx.Array{normalized(input), normalized(message)}, -1)
+}
+
+func (g messageGate) projectExpansion(x *mlx.Array) *mlx.Array {
+	gates := g.Gates.Squeeze(0)
+	projection := nn.NewLinear(gates.Transpose(1, 0), nil)
+	if !g.projectionLayout {
+		return projectTarget(projection, x)
+	}
+	// Restore the original row-major right operand when a product goes through
+	// MLX Matmul. Its kernel selection can depend on the physical strides.
+	var fallback *nn.Linear
+	return projectTargetWithFallback(projection, x, func(tile *mlx.Array) *mlx.Array {
+		if fallback == nil {
+			fallback = nn.NewLinear(mlx.Contiguous(gates, false).Transpose(1, 0), nil)
+		}
+		return fallback.Forward(tile)
+	})
+}
+
+// compiledControllerMix applies the two halves of a controller's expansion to
+// its input and message: input * (1 - tanh(forget)) + message * tanh(gain). The
+// slices are taken outside the trace and the weights stay out of it, so one
+// shapeless region serves every controller.
+var compiledControllerMix = mlx.Compile("InklingControllerMix", func(in ...*mlx.Array) []*mlx.Array {
+	return []*mlx.Array{controllerMix(in[0], in[1], in[2], in[3])}
+}, mlx.Shapeless())
+
+func controllerMix(input, message, gain, forget *mlx.Array) *mlx.Array {
+	keep := mlx.AddScalar(mlx.MulScalar(forget.Tanh(), -1), 1)
+	return mlx.Add(mlx.Mul(input, keep), mlx.Mul(message, gain.Tanh()))
 }

@@ -34,6 +34,7 @@ func newModel2(root *model.Root, target model.Model) (model.DraftModel, error) {
 		causal := m.isCausal != nil && *m.isCausal
 		m.Causal = &causal
 	}
+	m.Config.draftAttentionBucket = draftAttentionBucketFor(target, m.Config)
 	// The target's two-stage draft head rescopes around the selector's own
 	// top-k, so it must learn it before the first draft forward.
 	if t, ok := target.(interface{ SetDraftSelectorTopK(topK int) }); ok {

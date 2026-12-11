@@ -86,6 +86,19 @@ type BlockDraft interface {
 	BlockParams() (blockSize int, maskToken int32)
 }
 
+// DraftAttentionShape describes a bidirectional block draft with sliding
+// attention in every layer. A target can use it to opt into key padding for
+// a geometry it has tuned.
+type DraftAttentionShape struct {
+	HiddenSize    int32
+	Layers        int32
+	QueryHeads    int32
+	KVHeads       int32
+	HeadDim       int32
+	SlidingWindow int32
+	BlockSize     int
+}
+
 // SelfDraft is implemented by models whose draft head ships inline with the
 // target weights; it returns the head, or nil when the checkpoint shipped none.
 type SelfDraft interface {

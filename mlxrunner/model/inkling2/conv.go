@@ -21,14 +21,18 @@ func (s shortConv) forward(x, dynamic *mlx.Array, b *batch.Batch, layerCache cac
 	rows, tokens, channels := x.Dim(0), x.Dim(1), x.Dim(2)
 	taps := s.Weight.Dim(0)
 	tail := taps - 1
-	if recurrent, ok := layerCache.(cache.Recurrent); ok && mlx.MetalIsAvailable() &&
+	if recurrent, ok := layerCache.(cache.Recurrent); ok && fusedShortConvolution() &&
 		!slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
 		terms := taps + 1
 		if dynamic != nil {
 			terms += taps
 		}
+		scale := float32(1 / math.Sqrt(float64(terms)))
+		if y := shortConvolutionRows(recurrent, b, x, s.Weight, dynamic, nil, s.heads, scale, x.DType()); y != nil {
+			return y
+		}
 		history := recurrent.Get(b, x.DType())
-		y, next := shortConvolution(history.ConvState(), x, s.Weight, dynamic, s.heads, float32(1/math.Sqrt(float64(terms))))
+		y, next := shortConvolution(history.ConvState(), x, s.Weight, dynamic, s.heads, scale)
 		if y != nil {
 			putConvStates(recurrent, b, history, x, next)
 			return y
@@ -54,20 +58,30 @@ func (s shortConv) forward(x, dynamic *mlx.Array, b *batch.Batch, layerCache cac
 		perToken = dynamic.AsType(mlx.DTypeFloat32).Reshape(rows, tokens, s.heads, taps)
 	}
 	inputs := convTapArgs(window, x, s.Weight, perToken)
-	if mlx.MetalIsAvailable() {
+	if mlx.MetalIsAvailable() || mlx.CUDAIsAvailable() {
 		return compiledConvTaps(inputs...)[0]
 	}
 	return convTaps(inputs...)[0]
+}
+
+// fusedShortConvolution reports whether the short convolution's launch may
+// replace the window and tap chain. The launch serves both backends; it returns
+// nil for shapes and layouts it does not take, and the graph covers those.
+func fusedShortConvolution() bool {
+	return mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()
 }
 
 // forwardAdd returns sumFP32(residual, forward(x)) for fixed taps, adding in
 // the convolution's launch where it can.
 func (s shortConv) forwardAdd(x, residual *mlx.Array, dtype mlx.DType, b *batch.Batch, layerCache cache.Layer) *mlx.Array {
 	tokens := x.Dim(1)
-	if recurrent, ok := layerCache.(cache.Recurrent); ok && mlx.MetalIsAvailable() &&
+	if recurrent, ok := layerCache.(cache.Recurrent); ok && fusedShortConvolution() &&
 		!slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
-		history := recurrent.Get(b, x.DType())
 		scale := float32(1 / math.Sqrt(float64(s.Weight.Dim(0)+1)))
+		if sum := shortConvolutionRows(recurrent, b, x, s.Weight, nil, residual, 1, scale, dtype); sum != nil {
+			return sum
+		}
+		history := recurrent.Get(b, x.DType())
 		if sum, next := shortConvolutionAdd(history.ConvState(), x, s.Weight, residual, scale, dtype); sum != nil {
 			putConvStates(recurrent, b, history, x, next)
 			return sum

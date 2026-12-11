@@ -13,7 +13,7 @@ import (
 // dynamic convolution, which adds per-token taps [rows, tokens, heads*taps].
 // Each output is the FP32 sum of the tap products and the input, times scale,
 // in x's dtype. next holds the final taps-1 inputs.
-// It returns nils when the Metal kernel cannot run.
+// It returns nils when no supported kernel can run.
 func shortConvolution(state, x, weight, dynamic *mlx.Array, heads int, scale float32) (y, next *mlx.Array) {
 	return shortConvolutionLaunch(state, x, weight, dynamic, nil, heads, scale, 0)
 }
@@ -31,7 +31,7 @@ func shortConvolutionAdd(state, x, weight, residual *mlx.Array, scale float32, d
 }
 
 func shortConvolutionLaunch(state, x, weight, dynamic, residual *mlx.Array, heads int, scale float32, dtype mlx.DType) (y, next *mlx.Array) {
-	if !mlx.MetalIsAvailable() || state == nil || x == nil || weight == nil || x.NumDims() != 3 ||
+	if (!mlx.MetalIsAvailable() && !mlx.CUDAIsAvailable()) || state == nil || x == nil || weight == nil || x.NumDims() != 3 ||
 		state.NumDims() != 3 || weight.NumDims() != 2 || state.DType() != x.DType() {
 		return nil, nil
 	}
@@ -61,7 +61,7 @@ func shortConvolutionLaunch(state, x, weight, dynamic, residual *mlx.Array, head
 		// Without a residual, x fills its slot and is not read there.
 		residual = x
 	}
-	result, ok := shortConvolutionConfig(rows, tokens).ApplyMetal(mlx.KernelLaunch{
+	launch := mlx.KernelLaunch{
 		Inputs: []*mlx.Array{state, x, weight, dynamic, residual},
 		DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: x.DType()}, {Name: "OutT", DType: out}},
 		Ints: []mlx.KernelIntArg{
@@ -78,9 +78,25 @@ func shortConvolutionLaunch(state, x, weight, dynamic, residual *mlx.Array, head
 		},
 		Grid:        [3]int{channels, max(tokens, tail), rows},
 		ThreadGroup: [3]int{min(channels, 256), 1, 1},
-	})
-	if !ok {
-		return nil, nil
+	}
+	kernel := shortConvolutionConfig(rows, tokens)
+	var result []*mlx.Array
+	if mlx.CUDAIsAvailable() {
+		// T and ResT cover the inputs that share the activation and residual
+		// dtype. CUDA's generated signature also includes both tap arrays.
+		cudaLaunch := launch
+		cudaLaunch.DTypes = append(cudaLaunch.DTypes,
+			mlx.KernelDTypeArg{Name: "ResT", DType: residual.DType()},
+			mlx.KernelDTypeArg{Name: "WeightT", DType: weight.DType()},
+			mlx.KernelDTypeArg{Name: "DynamicT", DType: dynamic.DType()})
+		cudaLaunch.Ints = append([]mlx.KernelIntArg{{Name: "Tokens", Value: tokens}}, launch.Ints...)
+		result, _ = kernel.ApplyCUDA(cudaLaunch)
+	}
+	if result == nil {
+		var ok bool
+		if result, ok = kernel.ApplyMetal(launch); !ok {
+			return nil, nil
+		}
 	}
 	return result[0], result[1]
 }
@@ -158,6 +174,36 @@ sum = sum + float(x[X_AT(r, t, c)]);
 T rounded = T(sum * as_type<float>(ScaleBits));
 const size_t out = (size_t(r) * tokens + t) * Channels + c;
 y[out] = HasResidual ? OutT(float(residual[RESIDUAL_AT(r, t, c)]) + float(rounded)) : OutT(rounded);
+`},
+		CUDA: mlx.KernelSource{Source: `
+const int Tail = Taps - 1;
+const int c = blockIdx.x * blockDim.x + threadIdx.x;
+const int t = blockIdx.y;
+const int r = blockIdx.z;
+const int tokens = Tokens;
+if (c >= Channels) return;
+` + index + `
+#define WINDOW(j) ((j) < Tail ? (float)state[STATE_AT(r, (j), c)] : (float)x[X_AT(r, (j) - Tail, c)])
+if (t < Tail) next[((size_t)r * Tail + t) * Channels + c] = static_cast<T>(WINDOW(tokens + t));
+if (t >= tokens) return;
+const int head = c / (Channels / Heads);
+float sum = 0.0f;
+for (int i = 0; i < Taps; ++i) {
+    float coef = (float)weight[WEIGHT_AT(i, c)];
+    float value;
+    if (Dynamic) {
+        coef = coef + (float)dynamic[DYNAMIC_AT(r, t, head * Taps + i)];
+        value = WINDOW(t + Tail - i);
+    } else {
+        value = WINDOW(t + i);
+    }
+    float product = value * coef;
+    sum = i == 0 ? product : sum + product;
+}
+sum = sum + (float)x[X_AT(r, t, c)];
+T rounded = static_cast<T>(sum * __uint_as_float(ScaleBits));
+const size_t out = ((size_t)r * tokens + t) * Channels + c;
+y[out] = HasResidual ? static_cast<OutT>((float)residual[RESIDUAL_AT(r, t, c)] + (float)rounded) : static_cast<OutT>(rounded);
 `},
 	})
 }
