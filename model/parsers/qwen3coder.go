@@ -245,12 +245,17 @@ type XMLParameter struct {
 func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
 	toolCall := api.ToolCall{}
 
-	xmlString := transformToXML(raw.raw)
+	xmlString := transformToXML(escapeNulBytes(raw.raw))
 
 	var functionCall XMLFunctionCall
 	err := xml.Unmarshal([]byte(xmlString), &functionCall)
 	if err != nil {
 		return api.ToolCall{}, err
+	}
+	functionCall.Name = restoreNulBytes(functionCall.Name)
+	for i := range functionCall.Parameters {
+		functionCall.Parameters[i].Name = restoreNulBytes(functionCall.Parameters[i].Name)
+		functionCall.Parameters[i].Value = restoreNulBytes(functionCall.Parameters[i].Value)
 	}
 
 	toolCall.Function = api.ToolCallFunction{
@@ -424,6 +429,59 @@ var (
 
 // transformToXML transforms a raw qwen tool call with xml-like tags into valid
 // xml so that it can be parsed by any xml parser
+// xml.Unmarshal rejects a NUL byte outright ("illegal character code U+0000").
+// A tool argument is the model's data, so the byte has to survive the XML pass
+// exactly instead of being dropped or replaced. Each NUL is written as a
+// private-use marker plus "0" before parsing and turned back into a NUL
+// afterwards, and a literal marker in the argument is written as marker plus "1"
+// so the two can never be confused. Both passes are single scans: chained
+// replacements would let the output of one replacement be re-read by the next.
+const nulMarker = "\uE000"
+
+func escapeNulBytes(s string) string {
+	if !strings.ContainsRune(s, 0) && !strings.Contains(s, nulMarker) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == 0:
+			b.WriteString(nulMarker + "0")
+		case string(r) == nulMarker:
+			b.WriteString(nulMarker + "1")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func restoreNulBytes(s string) string {
+	if !strings.Contains(s, nulMarker) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], nulMarker) {
+			switch {
+			case strings.HasPrefix(s[i+len(nulMarker):], "0"):
+				b.WriteByte(0)
+				i += len(nulMarker) + 1
+				continue
+			case strings.HasPrefix(s[i+len(nulMarker):], "1"):
+				b.WriteString(nulMarker)
+				i += len(nulMarker) + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
 func transformToXML(raw string) string {
 	// take the form `<tag=abc>` and transform it to `<tag name="abc">`, taking
 	// care to properly escape the string that becomes the attribute value

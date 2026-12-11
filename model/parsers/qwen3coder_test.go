@@ -1327,3 +1327,56 @@ func TestOverlapFunction(t *testing.T) {
 		})
 	}
 }
+
+// TestQwenToolCallArgumentsKeepNulBytes covers issue #20319: a tool argument is
+// the model's data, so a NUL in it has to come out of the parser byte for byte.
+// xml.Unmarshal refuses U+0000 outright, which used to reject the whole call.
+func TestQwenToolCallArgumentsKeepNulBytes(t *testing.T) {
+	cases := []struct {
+		desc string
+		raw  string
+		want string
+	}{
+		{
+			desc: "a NUL inside an argument value",
+			raw:  "<function=write_file><parameter=path>a\x00b</parameter></function>",
+			want: "a\x00b",
+		},
+		{
+			desc: "nothing but NULs",
+			raw:  "<function=write_file><parameter=path>\x00\x00</parameter></function>",
+			want: "\x00\x00",
+		},
+		{
+			desc: "the placeholder rune itself, which must not become a NUL",
+			raw:  "<function=write_file><parameter=path>a\uE000b</parameter></function>",
+			want: "a\uE000b",
+		},
+		{
+			desc: "a NUL either side of the placeholder rune",
+			raw:  "<function=write_file><parameter=path>\x00\uE000\x00</parameter></function>",
+			want: "\x00\uE000\x00",
+		},
+		{
+			desc: "a plain value, unchanged",
+			raw:  "<function=write_file><parameter=path>a b</parameter></function>",
+			want: "a b",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.desc, func(t *testing.T) {
+			call, err := parseToolCall(qwenEventRawToolCall{raw: c.raw}, nil)
+			if err != nil {
+				t.Fatalf("parseToolCall: %v", err)
+			}
+			got, ok := call.Function.Arguments.Get("path")
+			if !ok {
+				t.Fatalf("path argument missing: %#v", call.Function.Arguments)
+			}
+			if got != c.want {
+				t.Fatalf("path = %q (% x), want %q (% x)", got, got, c.want, c.want)
+			}
+		})
+	}
+}
