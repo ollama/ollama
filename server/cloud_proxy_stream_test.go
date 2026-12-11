@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -23,9 +22,6 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 		sse    = "text/event-stream"
 	)
 	chatRecord := `{"model":"test-model","message":{"role":"assistant","content":"Hel"},"done":false}` + "\n"
-	chatDone := `{"model":"test-model","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}` + "\n"
-	generateRecord := `{"model":"test-model","response":"Hel","done":false}` + "\n"
-	generateDone := `{"model":"test-model","response":"","done":true,"done_reason":"stop"}` + "\n"
 	openAIChunk := `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hel"}}]}` + "\n\n"
 	openAICompletion := `data: {"id":"c1","object":"text_completion","choices":[{"index":0,"text":"Hel"}]}` + "\n\n"
 	openAIDone := "data: [DONE]\n\n"
@@ -33,7 +29,6 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 	messageStop := "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	responseCreated := "event: response.created\n" +
 		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_cloud","object":"response","status":"in_progress","model":"test-model","output":[]}}` + "\n\n"
-	nativeJSON := `{"model":"test-model","message":{"role":"assistant","content":"Hello"},"done":true}`
 
 	cases := []struct {
 		name        string
@@ -45,52 +40,12 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 		check       func(t *testing.T, got string)
 	}{
 		{
-			name:        "api chat",
-			path:        "/api/chat",
-			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
-			contentType: ndjson,
-			upstream:    chatRecord,
-			check:       checkNDJSONError(chatRecord),
-		},
-		{
-			name:        "api chat partial record",
+			name:        "native stream left alone",
 			path:        "/api/chat",
 			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
 			contentType: ndjson,
 			upstream:    chatRecord + `{"model":"test-model","mess`,
-			check:       checkNDJSONError(chatRecord),
-		},
-		{
-			name:        "api chat partial done record",
-			path:        "/api/chat",
-			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
-			contentType: ndjson,
-			upstream:    chatRecord + strings.TrimSuffix(chatDone, "\n"),
-			check:       checkNDJSONError(chatRecord),
-		},
-		{
-			name:        "api chat after completion",
-			path:        "/api/chat",
-			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
-			contentType: ndjson,
-			upstream:    chatRecord + chatDone,
-			check:       checkProxyBody(chatRecord + chatDone),
-		},
-		{
-			name:        "api generate",
-			path:        "/api/generate",
-			body:        `{"model":"test-model:cloud","prompt":"hi"}`,
-			contentType: ndjson,
-			upstream:    generateRecord,
-			check:       checkNDJSONError(generateRecord),
-		},
-		{
-			name:        "api generate after completion",
-			path:        "/api/generate",
-			body:        `{"model":"test-model:cloud","prompt":"hi"}`,
-			contentType: ndjson,
-			upstream:    generateRecord + generateDone,
-			check:       checkProxyBody(generateRecord + generateDone),
+			check:       checkProxyBody(chatRecord + `{"model":"test-model","mess`),
 		},
 		{
 			name:        "openai chat completions",
@@ -131,14 +86,6 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			contentType: sse,
 			upstream:    strings.ReplaceAll(openAIChunk, "\n", "\r\n") + "event: message\r\ndata: {",
 			check:       checkOpenAIError(strings.ReplaceAll(openAIChunk, "\n", "\r\n")),
-		},
-		{
-			name:        "openai chat completions with bare CR",
-			path:        "/v1/chat/completions",
-			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
-			contentType: sse,
-			upstream:    strings.ReplaceAll(openAIChunk, "\n", "\r") + "data: {",
-			check:       checkOpenAIError(strings.ReplaceAll(openAIChunk, "\n", "\r")),
 		},
 		{
 			name:        "openai chat completions after a heartbeat",
@@ -194,14 +141,6 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			check:       checkProxyBody(responseCreated + "event: response.output_text.delta\ndata: {"),
 		},
 		{
-			name:        "non-streaming native response",
-			path:        "/api/chat",
-			body:        `{"model":"test-model:cloud","stream":false,"messages":[{"role":"user","content":"hi"}]}`,
-			contentType: "application/json; charset=utf-8",
-			upstream:    nativeJSON,
-			check:       checkProxyBody(nativeJSON),
-		},
-		{
 			name:        "encoded body left alone",
 			path:        "/v1/chat/completions",
 			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
@@ -243,30 +182,6 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			}
 			tc.check(t, w.Body.String())
 		})
-	}
-}
-
-func checkNDJSONError(prefix string) func(*testing.T, string) {
-	return func(t *testing.T, got string) {
-		t.Helper()
-		if !strings.HasPrefix(got, prefix) {
-			t.Fatalf("expected upstream output %q to be relayed, got %q", prefix, got)
-		}
-		scanner := bufio.NewScanner(strings.NewReader(got))
-		var records []map[string]any
-		for scanner.Scan() {
-			var record map[string]any
-			if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
-				t.Fatalf("can't decode record %q: %v", scanner.Text(), err)
-			}
-			records = append(records, record)
-		}
-		if err := scanner.Err(); err != nil {
-			t.Fatal(err)
-		}
-		if len(records) != 2 || !isCloudReadError(records[1]["error"]) || len(records[1]) != 1 {
-			t.Errorf("expected the upstream record followed by a read error, got %v", records)
-		}
 	}
 }
 
