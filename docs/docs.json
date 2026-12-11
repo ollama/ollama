@@ -107,6 +107,22 @@
     {
       "source": "/integrations/poolside",
       "destination": "/integrations/pool"
+    },
+    {
+      "source": "/api-reference/show-model-details",
+      "destination": "/api/show"
+    },
+    {
+      "source": "/api-reference/show-model-details.md",
+      "destination": "/api/show.md"
+    },
+    {
+      "source": "/api-reference/get-version",
+      "destination": "/api/version"
+    },
+    {
+      "source": "/api-reference/get-version.md",
+      "destination": "/api/version.md"
     }
   ],
   "navigation": {
