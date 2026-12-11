@@ -44,32 +44,31 @@ func streamFollowUpChat(ctx context.Context, base api.ChatRequest, messages []ap
 	return client.Chat(ctx, &request, yield)
 }
 
-func buildWebSearchAssistantMessage(response api.ChatResponse, webSearchCall api.ToolCall) api.Message {
+func buildWebSearchAssistantMessage(response api.ChatResponse, webSearchCalls []api.ToolCall) api.Message {
 	assistant := api.Message{
 		Role:      "assistant",
-		ToolCalls: []api.ToolCall{webSearchCall},
+		ToolCalls: webSearchCalls,
 	}
 	assistant.Content = response.Message.Content
 	assistant.Thinking = response.Message.Thinking
 	return assistant
 }
 
-func findWebSearchToolCall(toolCalls []api.ToolCall) (api.ToolCall, bool, bool) {
-	var webSearchCall api.ToolCall
-	var hasWebSearch, hasOtherTools bool
+// findWebSearchToolCalls returns every web_search call in order and whether
+// the turn also contains other tools.
+func findWebSearchToolCalls(toolCalls []api.ToolCall) ([]api.ToolCall, bool) {
+	var webSearchCalls []api.ToolCall
+	var hasOtherTools bool
 
 	for _, toolCall := range toolCalls {
 		if toolCall.Function.Name == "web_search" {
-			if !hasWebSearch {
-				webSearchCall = toolCall
-				hasWebSearch = true
-			}
+			webSearchCalls = append(webSearchCalls, toolCall)
 			continue
 		}
 		hasOtherTools = true
 	}
 
-	return webSearchCall, hasWebSearch, hasOtherTools
+	return webSearchCalls, hasOtherTools
 }
 
 func extractQueryFromToolCall(toolCall *api.ToolCall) string {
