@@ -233,3 +233,43 @@ func TestScoreHiddenSharedStateSnapshot(t *testing.T) {
 		}
 	})
 }
+
+func TestScoreHiddenBudgetPreservesBranch(t *testing.T) {
+	ctx := t.Context()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		r := newScoreTestRunner(&scoringTestModel{})
+		// Compact hidden ranges fit this budget. Retaining the growing
+		// prefixes instead would evict the early branch point.
+		r.snapshotLimitBytes = 4 << 20
+		defer func() { r.scoreCache.close() }()
+		mlx.Scoped(func() {
+			_, _, err := r.scoreHiddenRow(ctx, &model.PreparedRequest{Tokens: slices.Repeat([]int32{1}, 65536)}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		branch := append(slices.Repeat([]int32{1}, 8192), slices.Repeat([]int32{2}, 17)...)
+		var want []float32
+		mlx.Scoped(func() {
+			cold := newScoreTestRunner(&scoringTestModel{})
+			defer func() { cold.scoreCache.close() }()
+			h, _, err := cold.scoreHiddenRow(ctx, &model.PreparedRequest{Tokens: branch}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = h.Floats()
+		})
+		mlx.Scoped(func() {
+			h, cached, err := r.scoreHiddenRow(ctx, &model.PreparedRequest{Tokens: branch}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cached != 8192 {
+				t.Errorf("branch reused %d tokens, want 8192", cached)
+			}
+			if !slices.Equal(h.Floats(), want) {
+				t.Fatal("cached branch differs from independent scoring")
+			}
+		})
+	})
+}
