@@ -269,7 +269,6 @@ I'll tell you something interesting about cats`,
 			expected: `<|im_start|>user
 call tool<|im_end|>
 <|im_start|>assistant
-
 <tool_call>
 <function=echo>
 <parameter=payload>
@@ -280,6 +279,57 @@ call tool<|im_end|>
 <|im_start|>user
 <tool_response>
 {"payload": {"foo": "bar"}}
+</tool_response><|im_end|>
+<|im_start|>assistant
+`,
+		},
+		{
+			// The template checks `message.content | trim | length > 0` and writes the trimmed content.
+			name: "tool call text is trimmed and whitespace-only text is dropped",
+			msgs: []api.Message{
+				{Role: "user", Content: "call tool twice"},
+				{Role: "assistant", Content: "Calling echo.\n\n", ToolCalls: []api.ToolCall{
+					{Function: api.ToolCallFunction{
+						Name:      "echo",
+						Arguments: testArgs(map[string]any{"payload": "a"}),
+					}},
+				}},
+				{Role: "tool", Content: "a", ToolName: "echo"},
+				{Role: "assistant", Content: "\n", ToolCalls: []api.ToolCall{
+					{Function: api.ToolCallFunction{
+						Name:      "echo",
+						Arguments: testArgs(map[string]any{"payload": "b"}),
+					}},
+				}},
+				{Role: "tool", Content: "b", ToolName: "echo"},
+			},
+			expected: `<|im_start|>user
+call tool twice<|im_end|>
+<|im_start|>assistant
+Calling echo.
+
+<tool_call>
+<function=echo>
+<parameter=payload>
+a
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+a
+</tool_response><|im_end|>
+<|im_start|>assistant
+<tool_call>
+<function=echo>
+<parameter=payload>
+b
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+b
 </tool_response><|im_end|>
 <|im_start|>assistant
 `,
