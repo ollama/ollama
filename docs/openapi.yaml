@@ -772,15 +772,16 @@ components:
       properties:
         query:
           type: string
-          description: Search query string
+          minLength: 1
+          description: Non-blank search query.
         max_results:
           type: integer
-          minimum: 1
-          maximum: 10
-          default: 5
-          description: Maximum number of results to return
+          minimum: 0
+          default: 3
+          description: Maximum number of results to return. Zero uses the default. Values above 10 are capped at 10.
     WebSearchResult:
       type: object
+      required: [title, url, content]
       properties:
         title:
           type: string
@@ -794,22 +795,24 @@ components:
           description: Extracted text content snippet
     WebSearchResponse:
       type: object
+      required: [results]
       properties:
         results:
-          type: array
+          type: [array, 'null']
           items:
             $ref: "#/components/schemas/WebSearchResult"
-          description: Array of matching search results
+          description: Matching search results, or null when there are no matches.
     WebFetchRequest:
       type: object
       required: [url]
       properties:
         url:
           type: string
-          format: uri
-          description: The URL to fetch
+          minLength: 1
+          description: The web URL or domain to fetch.
     WebFetchResponse:
       type: object
+      required: [title, content, links]
       properties:
         title:
           type: string
@@ -818,11 +821,10 @@ components:
           type: string
           description: Extracted page content
         links:
-          type: array
+          type: [array, 'null']
           items:
             type: string
-            format: uri
-          description: Links found on the page
+          description: Links found on the page, or null when no links are available.
     VersionResponse:
       type: object
       properties:
@@ -2190,6 +2192,133 @@ paths:
                 $ref: "#/components/schemas/VersionResponse"
               example:
                 version: "0.12.6"
+  /api/web_search:
+    post:
+      summary: Search the web
+      description: |
+        Search the web for a query and return matching pages with content snippets.
+        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
+      operationId: webSearch
+      servers:
+        - url: https://ollama.com
+          description: Ollama's cloud
+      security:
+        - bearerAuth: []
+      x-mint:
+        href: /api/web-search
+        metadata:
+          sidebarTitle: /api/web_search
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebSearchRequest"
+            example:
+              query: What is Ollama?
+              max_results: 3
+      responses:
+        "200":
+          description: Matching search results.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebSearchResponse"
+              example:
+                results:
+                  - title: Ollama
+                    url: https://ollama.com/
+                    content: Ollama lets you run and build with open models.
+        "400":
+          description: Invalid JSON, a blank query, or a negative maximum result count.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "402":
+          description: Payment is required to continue using web search.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: A rate or usage limit was reached.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying, when provided.
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/web_fetch:
+    post:
+      summary: Fetch a web page
+      description: |
+        Retrieve the content and links from a single web page.
+        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
+      operationId: webFetch
+      servers:
+        - url: https://ollama.com
+          description: Ollama's cloud
+      security:
+        - bearerAuth: []
+      x-mint:
+        href: /api/web-fetch
+        metadata:
+          sidebarTitle: /api/web_fetch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebFetchRequest"
+            example:
+              url: https://ollama.com/
+      responses:
+        "200":
+          description: The title, extracted content, and links from the page.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebFetchResponse"
+              example:
+                title: Ollama
+                content: Ollama lets you run and build with open models.
+                links:
+                  - https://ollama.com/download
+        "400":
+          description: Invalid JSON or a blank URL.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "402":
+          description: Payment is required to continue using web fetch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No page content was found for the URL.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: A rate or usage limit was reached.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying, when provided.
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/usage:
     get:
       summary: Cloud usage
