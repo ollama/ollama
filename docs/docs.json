@@ -256,6 +256,14 @@
             ]
           },
           {
+            "group": "OpenAI generation",
+            "pages": [
+              "POST /v1/chat/completions",
+              "POST /v1/completions",
+              "POST /v1/responses"
+            ]
+          },
+          {
             "group": "Endpoints",
             "pages": [
               "POST /api/generate",

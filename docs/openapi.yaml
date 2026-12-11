@@ -261,6 +261,448 @@ components:
             parameters:
               type: object
               description: JSON Schema for the function parameters
+    OpenAIGenerationOptions:
+      type: object
+      properties:
+        stream:
+          type: boolean
+          default: false
+        stream_options:
+          type: object
+          properties:
+            include_usage:
+              type: boolean
+              default: false
+              description: Include a final usage chunk when streaming
+        max_tokens:
+          type: integer
+        seed:
+          type: integer
+        stop:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        temperature:
+          type: number
+        top_p:
+          type: number
+        frequency_penalty:
+          type: number
+        presence_penalty:
+          type: number
+    OpenAIChatCompletionRequest:
+      allOf:
+        - $ref: "#/components/schemas/OpenAIGenerationOptions"
+        - type: object
+          required: [model, messages]
+          properties:
+            model:
+              type: string
+            messages:
+              type: array
+              items:
+                type: object
+                required: [role]
+                properties:
+                  role:
+                    type: string
+                    examples: [system, user, assistant, tool]
+                  content:
+                    description: Text, multimodal parts, or null for a tool call
+                    oneOf:
+                      - type: "null"
+                      - type: string
+                      - type: array
+                        items:
+                          $ref: "#/components/schemas/OpenAIChatContentPart"
+                  name:
+                    type: string
+                  reasoning:
+                    type: string
+                  tool_calls:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OpenAIChatToolCall"
+                  tool_call_id:
+                    type: string
+            response_format:
+              type: object
+              required: [type]
+              properties:
+                type:
+                  type: string
+                  enum: [text, json_object, json_schema]
+                json_schema:
+                  type: object
+                  properties:
+                    schema:
+                      type: [object, boolean]
+            tools:
+              type: array
+              items:
+                type: object
+                required: [type, function]
+                properties:
+                  type:
+                    const: function
+                  function:
+                    $ref: "#/components/schemas/OpenAIGenerationFunction"
+            reasoning_effort:
+              type: string
+              description: Reasoning effort for models that support it
+            reasoning:
+              type: object
+              properties:
+                effort:
+                  type: string
+            logprobs:
+              type: boolean
+              description: Request token log probabilities where supported
+            top_logprobs:
+              type: integer
+              description: Number of alternative token log probabilities to return where supported
+    OpenAIChatContentPart:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          description: Use text or image_url for text and image inputs. Supported audio-input models can accept input_audio.
+        text:
+          type: string
+        image_url:
+          description: Base64 image data URL, optionally inside a url field
+          oneOf:
+            - type: string
+            - type: object
+              required: [url]
+              properties:
+                url:
+                  type: string
+        input_audio:
+          type: object
+          required: [data]
+          properties:
+            data:
+              type: string
+              contentEncoding: base64
+    OpenAIGenerationFunction:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        parameters:
+          type: object
+          description: JSON Schema for the function's arguments
+    OpenAIChatToolCall:
+      type: object
+      properties:
+        id:
+          type: string
+        index:
+          type: integer
+        type:
+          const: function
+        function:
+          type: object
+          properties:
+            name:
+              type: string
+            arguments:
+              type: string
+              description: JSON-encoded arguments
+    OpenAITextCompletionRequest:
+      allOf:
+        - $ref: "#/components/schemas/OpenAIGenerationOptions"
+        - type: object
+          required: [model, prompt]
+          properties:
+            model:
+              type: string
+            prompt:
+              type: string
+            suffix:
+              type: string
+              description: Text after the insertion point for supported fill-in-the-middle models
+            logprobs:
+              type: integer
+              description: Number of token log probabilities to return where supported
+    OpenAIGenerationUsage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+        prompt_tokens_details:
+          type: object
+          properties:
+            cached_tokens:
+              type: integer
+    OpenAIChatCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          const: chat.completion
+        created:
+          type: integer
+          description: Unix time in seconds
+        model:
+          type: string
+        system_fingerprint:
+          type: [string, "null"]
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, message, finish_reason]
+            properties:
+              index:
+                type: integer
+              message:
+                type: object
+                required: [role, content]
+                properties:
+                  role:
+                    const: assistant
+                  content:
+                    type: [string, "null"]
+                  reasoning:
+                    type: string
+                  tool_calls:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OpenAIChatToolCall"
+              finish_reason:
+                type: [string, "null"]
+              logprobs:
+                type: [object, "null"]
+        usage:
+          $ref: "#/components/schemas/OpenAIGenerationUsage"
+    OpenAITextCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          const: text_completion
+        created:
+          type: integer
+          description: Unix time in seconds
+        model:
+          type: string
+        system_fingerprint:
+          type: [string, "null"]
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, text, finish_reason]
+            properties:
+              index:
+                type: integer
+              text:
+                type: string
+              finish_reason:
+                type: [string, "null"]
+              logprobs:
+                type: [object, "null"]
+        usage:
+          $ref: "#/components/schemas/OpenAIGenerationUsage"
+    OpenAIResponsesRequest:
+      type: object
+      required: [model]
+      properties:
+        model:
+          type: string
+        input:
+          description: Text prompt or input items, such as messages and function call outputs
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                properties:
+                  type:
+                    type: string
+                    examples: [message, function_call, function_call_output]
+                  role:
+                    type: string
+                  content:
+                    description: Message content as text or parts such as input_text and input_image
+                    oneOf:
+                      - type: string
+                      - type: array
+                        items:
+                          type: object
+                  call_id:
+                    type: string
+        instructions:
+          type: string
+        tools:
+          type: array
+          items:
+            type: object
+            required: [type]
+            properties:
+              type:
+                type: string
+                description: Use function for a custom function with JSON arguments
+              name:
+                type: string
+              description:
+                type: string
+              parameters:
+                type: object
+        stream:
+          type: boolean
+          default: false
+        max_output_tokens:
+          type: integer
+        temperature:
+          type: number
+        top_p:
+          type: number
+        reasoning:
+          type: object
+          properties:
+            effort:
+              type: string
+              description: Reasoning effort for models that support it
+            summary:
+              type: string
+        think:
+          type: [boolean, string, "null"]
+          description: Ollama thinking control for the local server
+        text:
+          type: object
+          properties:
+            format:
+              type: object
+              properties:
+                type:
+                  type: string
+                name:
+                  type: string
+                schema:
+                  type: [object, boolean]
+                strict:
+                  type: boolean
+    OpenAIResponsesResponse:
+      type: object
+      required: [id, object, created_at, status, model, output]
+      properties:
+        id:
+          type: string
+        object:
+          const: response
+        created_at:
+          type: integer
+          description: Unix time in seconds
+        completed_at:
+          type: [integer, "null"]
+        status:
+          type: string
+        model:
+          type: string
+        output:
+          type: array
+          items:
+            type: object
+            required: [id, type]
+            properties:
+              id:
+                type: string
+              type:
+                type: string
+                examples: [message, function_call, reasoning]
+              status:
+                type: string
+              role:
+                type: string
+              content:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    type:
+                      type: string
+                    text:
+                      type: string
+              call_id:
+                type: string
+              name:
+                type: string
+              arguments:
+                description: JSON-encoded arguments for a function call or an object for a tool search
+                type: [string, object]
+              summary:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    type:
+                      type: string
+                    text:
+                      type: string
+        error:
+          type: [object, "null"]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+        incomplete_details:
+          type: [object, "null"]
+          properties:
+            reason:
+              type: string
+        usage:
+          type: [object, "null"]
+          properties:
+            input_tokens:
+              type: integer
+            output_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+            input_tokens_details:
+              type: object
+              properties:
+                cached_tokens:
+                  type: integer
+            output_tokens_details:
+              type: object
+              properties:
+                reasoning_tokens:
+                  type: integer
+    OpenAIGenerationError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message]
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+            code:
+              type: [string, "null"]
+            param: {}
     ChatRequest:
       type: object
       required: [model, messages]
@@ -1312,6 +1754,206 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /v1/chat/completions:
+    post:
+      summary: Create a chat completion
+      description: |
+        Generate a reply to a list of messages using the OpenAI-compatible API.
+        Direct cloud requests require an Ollama bearer API key. See the
+        [OpenAI compatibility guide](/api/openai-compatibility) for supported features.
+      operationId: openaiCreateChatCompletion
+      servers:
+        - url: http://localhost:11434
+          description: Ollama
+        - url: https://ollama.com
+          description: Ollama's cloud
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /api/openai-chat-completions
+        metadata:
+          title: Create an OpenAI chat completion
+          sidebarTitle: /v1/chat/completions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAIChatCompletionRequest"
+            example:
+              model: gemma4:31b
+              messages:
+                - role: user
+                  content: Say hello in one sentence.
+      responses:
+        "200":
+          description: A chat completion or a stream of completion chunks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIChatCompletionResponse"
+              example:
+                id: chatcmpl-example
+                object: chat.completion
+                created: 1780000000
+                model: gemma4:31b
+                choices:
+                  - index: 0
+                    message: {role: assistant, content: "Hello there!"}
+                    finish_reason: stop
+                usage: {prompt_tokens: 12, completion_tokens: 4, total_tokens: 16}
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  With `stream: true`, `data:` lines contain JSON chat.completion.chunk objects.
+                  Read message updates from `choices[].delta`. A successful stream ends with `data: [DONE]`.
+              example: |
+                data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1780000000,"model":"gemma4:31b","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello there!"},"finish_reason":null}]}
+
+                data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1780000000,"model":"gemma4:31b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+                data: [DONE]
+        default:
+          description: Request failed. Errors before compatibility handling may use the native Ollama error format.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/OpenAIGenerationError"
+                  - $ref: "#/components/schemas/ErrorResponse"
+  /v1/completions:
+    post:
+      summary: Create a text completion
+      description: |
+        Complete a text prompt using the OpenAI-compatible API. The prompt is a string.
+        Direct cloud requests require an Ollama bearer API key.
+      operationId: openaiCreateCompletion
+      servers:
+        - url: http://localhost:11434
+          description: Ollama
+        - url: https://ollama.com
+          description: Ollama's cloud
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /api/openai-completions
+        metadata:
+          title: Create an OpenAI text completion
+          sidebarTitle: /v1/completions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAITextCompletionRequest"
+            example:
+              model: gemma4:31b
+              prompt: "Finish this sentence: The sky is"
+              max_tokens: 16
+      responses:
+        "200":
+          description: A text completion or a stream of completion chunks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAITextCompletionResponse"
+              example:
+                id: cmpl-example
+                object: text_completion
+                created: 1780000000
+                model: gemma4:31b
+                choices:
+                  - index: 0
+                    text: " blue."
+                    finish_reason: stop
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  With `stream: true`, `data:` lines contain JSON text_completion objects.
+                  Read updates from `choices[].text`. A successful stream ends with `data: [DONE]`.
+        default:
+          description: Request failed. Errors before compatibility handling may use the native Ollama error format.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/OpenAIGenerationError"
+                  - $ref: "#/components/schemas/ErrorResponse"
+  /v1/responses:
+    post:
+      summary: Create a response
+      description: |
+        Generate a response from text or input items using the OpenAI-compatible Responses API.
+        Requests are stateless. Send relevant conversation history in `input`.
+        Direct cloud requests require an Ollama bearer API key. Built-in web search through
+        this endpoint is unavailable on the hosted API.
+      operationId: openaiCreateResponse
+      servers:
+        - url: http://localhost:11434
+          description: Ollama
+        - url: https://ollama.com
+          description: Ollama's cloud
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /api/openai-responses
+        metadata:
+          title: Create an OpenAI response
+          sidebarTitle: /v1/responses
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAIResponsesRequest"
+            example:
+              model: gemma4:31b
+              input: Say hello in one sentence.
+      responses:
+        "200":
+          description: A response or a stream of response events
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIResponsesResponse"
+              example:
+                id: resp_example
+                object: response
+                created_at: 1780000000
+                completed_at: 1780000001
+                status: completed
+                model: gemma4:31b
+                output:
+                  - id: msg_example
+                    type: message
+                    status: completed
+                    role: assistant
+                    content:
+                      - type: output_text
+                        text: Hello there!
+                        annotations: []
+                        logprobs: []
+                usage: {input_tokens: 12, output_tokens: 4, total_tokens: 16}
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  With `stream: true`, named server-sent events carry JSON data such as
+                  `response.output_text.delta`. A `response.completed` event contains the final
+                  response. A stream can report a failure with `response.failed`.
+        default:
+          description: Request failed. Errors before compatibility handling may use the native Ollama error format.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/OpenAIGenerationError"
+                  - $ref: "#/components/schemas/ErrorResponse"
   /api/generate:
     post:
       summary: Generate a response
