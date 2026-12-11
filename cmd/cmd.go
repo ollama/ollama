@@ -1445,6 +1445,86 @@ func printLicense(w io.Writer, resp *api.ShowResponse) {
 	}
 }
 
+// formatParameters formats a parameter count to 3 significant digits with
+// unit suffixes (K, M, B, T) while stripping trailing decimal zeros.
+func formatParameters(b uint64) string {
+	if b < format.Thousand {
+		return strconv.FormatUint(b, 10)
+	}
+
+	type unit struct {
+		scale  uint64
+		suffix string
+	}
+	units := []unit{
+		{format.Thousand, "K"},
+		{format.Million, "M"},
+		{format.Billion, "B"},
+		{format.Billion * 1000, "T"},
+	}
+
+	idx := len(units) - 1
+	for i, u := range units {
+		if b/1000 < u.scale || i == len(units)-1 {
+			idx = i
+			break
+		}
+	}
+
+	for {
+		u := units[idx]
+		var step uint64
+		var decimals int
+		switch {
+		case b >= 100*u.scale:
+			step = u.scale
+			decimals = 0
+		case b >= 10*u.scale:
+			step = u.scale / 10
+			decimals = 1
+		default:
+			step = u.scale / 100
+			decimals = 2
+		}
+
+		q := b / step
+		if b%step >= step/2 {
+			q++
+		}
+
+		if decimals == 0 {
+			if q >= 1000 && idx+1 < len(units) {
+				idx++
+				continue
+			}
+			return strconv.FormatUint(q, 10) + u.suffix
+		}
+
+		if decimals == 1 {
+			if q >= 1000 {
+				return strconv.FormatUint(q/10, 10) + u.suffix
+			}
+			whole, frac := q/10, q%10
+			if frac == 0 {
+				return strconv.FormatUint(whole, 10) + u.suffix
+			}
+			return fmt.Sprintf("%d.%d%s", whole, frac, u.suffix)
+		}
+
+		if q >= 1000 {
+			return strconv.FormatUint(q/100, 10) + u.suffix
+		}
+		whole, frac := q/100, q%100
+		if frac == 0 {
+			return strconv.FormatUint(whole, 10) + u.suffix
+		}
+		if frac%10 == 0 {
+			return fmt.Sprintf("%d.%d%s", whole, frac/10, u.suffix)
+		}
+		return fmt.Sprintf("%d.%02d%s", whole, frac, u.suffix)
+	}
+}
+
 func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 	tableRender := func(header string, rows func() [][]string) {
 		fmt.Fprintln(w, " ", header)
@@ -1477,12 +1557,13 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 			}
 
 			var paramStr string
-			if resp.Details.ParameterSize != "" {
-				paramStr = resp.Details.ParameterSize
-			} else if v, ok := resp.ModelInfo["general.parameter_count"]; ok {
-				if f, ok := v.(float64); ok {
-					paramStr = format.HumanNumber(uint64(f))
+			if v, ok := resp.ModelInfo["general.parameter_count"]; ok {
+				if f, ok := v.(float64); ok && f > 0 {
+					paramStr = formatParameters(uint64(f))
 				}
+			}
+			if paramStr == "" {
+				paramStr = resp.Details.ParameterSize
 			}
 			if paramStr != "" {
 				rows = append(rows, []string{"", "parameters", paramStr})
