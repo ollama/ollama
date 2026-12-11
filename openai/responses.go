@@ -719,10 +719,12 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 				Images:  images,
 			})
 		case ResponsesInputMessage:
-			msg, err := convertInputMessage(v)
+			msgs, err := convertInputMessages(v)
 			if err != nil {
 				return nil, err
 			}
+			messages = append(messages, msgs[:len(msgs)-1]...)
+			msg := msgs[len(msgs)-1]
 			// If this is an assistant message, attach pending thinking
 			if msg.Role == "assistant" && pendingThinking != "" {
 				msg.Thinking = pendingThinking
@@ -1185,41 +1187,83 @@ func convertInputMessage(m ResponsesInputMessage) (api.Message, error) {
 	}, nil
 }
 
+// convertInputMessages converts m like convertInputMessage, but splits it
+// where needed so each image keeps its position among the text.
+func convertInputMessages(m ResponsesInputMessage) ([]api.Message, error) {
+	messages, err := convertResponsesContentMessages(m.Content)
+	if err != nil {
+		return nil, err
+	}
+	for i := range messages {
+		messages[i].Role = m.Role
+	}
+	return messages, nil
+}
+
 func convertResponsesContent(contents []ResponsesContent) (string, []api.ImageData, error) {
+	messages, err := convertResponsesContentMessages(contents)
+	if err != nil {
+		return "", nil, err
+	}
+
 	var content string
 	var images []api.ImageData
-
-	for i, c := range contents {
-		switch v := c.(type) {
-		case ResponsesTextContent:
-			content += v.Text
-		case ResponsesOutputTextContent:
-			content += v.Text
-		case ResponsesRefusalContent:
-			content += v.Refusal
-		case ResponsesEncryptedContent:
-			content += v.EncryptedContent
-		case ResponsesImageContent:
-			if v.ImageURL == "" {
-				if strings.TrimSpace(v.FileID) != "" {
-					content += "\n\n" + responsesUnavailableImageNotice + "\n\n"
-					continue
-				}
-				return "", nil, fmt.Errorf("content[%d]: image input requires image_url as a base64 data URL", i)
-			}
-			img, err := decodeImageURL(v.ImageURL)
-			if err != nil {
-				return "", nil, err
-			}
-			images = append(images, img)
-		case ResponsesFileContent:
-			// TODO(drifkin): support inlining text-only file_data when it is safe
-			// to decode and of a reasonable size
-			return "", nil, fmt.Errorf("file inputs are not currently supported")
-		}
+	for _, msg := range messages {
+		content += msg.Content
+		images = append(images, msg.Images...)
 	}
 
 	return content, images, nil
+}
+
+// convertResponsesContentMessages converts content parts into one or more
+// messages. Images are rendered ahead of their message's text, so an image
+// that follows text starts a new message. Text followed only by images stays
+// one message; otherwise trailing images keep their own message.
+func convertResponsesContentMessages(contents []ResponsesContent) ([]api.Message, error) {
+	messages := []api.Message{{}}
+
+	for i, c := range contents {
+		msg := &messages[len(messages)-1]
+		switch v := c.(type) {
+		case ResponsesTextContent:
+			msg.Content += v.Text
+		case ResponsesOutputTextContent:
+			msg.Content += v.Text
+		case ResponsesRefusalContent:
+			msg.Content += v.Refusal
+		case ResponsesEncryptedContent:
+			msg.Content += v.EncryptedContent
+		case ResponsesImageContent:
+			if v.ImageURL == "" {
+				if strings.TrimSpace(v.FileID) != "" {
+					msg.Content += "\n\n" + responsesUnavailableImageNotice + "\n\n"
+					continue
+				}
+				return nil, fmt.Errorf("content[%d]: image input requires image_url as a base64 data URL", i)
+			}
+			img, err := decodeImageURL(v.ImageURL)
+			if err != nil {
+				return nil, err
+			}
+			if msg.Content != "" {
+				messages = append(messages, api.Message{})
+				msg = &messages[len(messages)-1]
+			}
+			msg.Images = append(msg.Images, img)
+		case ResponsesFileContent:
+			// TODO(drifkin): support inlining text-only file_data when it is safe
+			// to decode and of a reasonable size
+			return nil, fmt.Errorf("file inputs are not currently supported")
+		}
+	}
+
+	if len(messages) == 2 && len(messages[0].Images) == 0 && messages[1].Content == "" {
+		messages[0].Images = messages[1].Images
+		messages = messages[:1]
+	}
+
+	return messages, nil
 }
 
 // Response types for the Responses API

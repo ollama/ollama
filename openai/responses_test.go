@@ -1922,6 +1922,68 @@ func TestFromResponsesRequest_Images(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_InterleavedImages(t *testing.T) {
+	pngBase64 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+	image := `{"type": "input_image", "image_url": "data:image/png;base64,` + pngBase64 + `"}`
+	text := func(s string) string { return `{"type": "input_text", "text": "` + s + `"}` }
+
+	type message struct {
+		content string
+		images  int
+	}
+
+	// images are rendered ahead of their message's text, so each image
+	// followed by text must start the message holding that text, and a
+	// trailing image keeps its own message unless only one text run precedes it
+	cases := []struct {
+		name    string
+		content []string
+		want    []message
+	}{
+		{
+			name:    "text and images",
+			content: []string{text("before "), image, text("middle "), image, text("after"), image},
+			want:    []message{{"before ", 0}, {"middle ", 1}, {"after", 1}, {"", 1}},
+		},
+		{
+			name:    "image, text, image",
+			content: []string{image, text("A"), image},
+			want:    []message{{"A", 1}, {"", 1}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqJSON := `{
+				"model": "llava",
+				"input": [
+					{"type": "message", "role": "user", "content": [` + strings.Join(tc.content, ",") + `]}
+				]
+			}`
+
+			var req ResponsesRequest
+			if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+				t.Fatalf("failed to unmarshal request: %v", err)
+			}
+
+			chatReq, err := FromResponsesRequest(req)
+			if err != nil {
+				t.Fatalf("failed to convert request: %v", err)
+			}
+
+			if len(chatReq.Messages) != len(tc.want) {
+				t.Fatalf("expected %d messages, got %d", len(tc.want), len(chatReq.Messages))
+			}
+			for i, w := range tc.want {
+				msg := chatReq.Messages[i]
+				if msg.Role != "user" || msg.Content != w.content || len(msg.Images) != w.images {
+					t.Errorf("message %d = {role %q, content %q, images %d}, want {role user, content %q, images %d}", i, msg.Role, msg.Content, len(msg.Images), w.content, w.images)
+				}
+			}
+		})
+	}
+}
+
 func TestResponsesStreamConverter_TextOnly(t *testing.T) {
 	converter := NewResponsesStreamConverter("resp_123", "msg_456", "gpt-oss:20b", ResponsesRequest{})
 
