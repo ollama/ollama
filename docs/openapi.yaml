@@ -2313,20 +2313,8 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationUnauthorized:
-      description: Missing or invalid credentials for a cloud request.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
     OpenAIGenerationPaymentRequired:
       description: A paid plan or available usage credits are required for the cloud request.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationForbidden:
-      description: Cloud access is disabled or the account lacks permission.
       content:
         application/json:
           schema:
@@ -2337,32 +2325,8 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationRequestTooLarge:
-      description: The hosted request exceeds the allowed size.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
     OpenAIGenerationRateLimited:
       description: A cloud rate or usage limit was reached.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationServerError:
-      description: The server could not complete the request.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationUpstreamUnavailable:
-      description: The server could not reach the upstream service.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationUnavailable:
-      description: The server is overloaded or temporarily unavailable.
       content:
         application/json:
           schema:
@@ -2413,14 +2377,8 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
-    OpenAIAudioServerError:
-      description: Audio processing failed before a response began.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIAudioErrorResponse"
-    OpenAIAudioUnavailable:
-      description: The server's request queue is full.
+    OpenAIAudioUnexpectedError:
+      description: An Ollama error returned before the audio response starts.
       content:
         application/json:
           schema:
@@ -2553,6 +2511,8 @@ paths:
         Generate a reply to a list of messages using the OpenAI-compatible API.
         Direct cloud requests require an Ollama bearer API key. See the
         [OpenAI compatibility guide](/api/openai-compatibility) for supported features.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateChatCompletion
       servers:
         - url: http://localhost:11434
@@ -2660,24 +2620,12 @@ paths:
                 data: [DONE]
         "400":
           $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "401":
-          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
         "402":
           $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
-        "403":
-          $ref: "#/components/responses/OpenAIGenerationForbidden"
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "413":
-          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
         "429":
           $ref: "#/components/responses/OpenAIGenerationRateLimited"
-        "500":
-          $ref: "#/components/responses/OpenAIGenerationServerError"
-        "502":
-          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
-        "503":
-          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/completions:
@@ -2686,6 +2634,8 @@ paths:
       description: |
         Complete a text prompt using the OpenAI-compatible API. The prompt is a string.
         Direct cloud requests require an Ollama bearer API key.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateCompletion
       servers:
         - url: http://localhost:11434
@@ -2734,24 +2684,12 @@ paths:
                   Read updates from `choices[].text`. A successful stream ends with `data: [DONE]`.
         "400":
           $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "401":
-          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
         "402":
           $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
-        "403":
-          $ref: "#/components/responses/OpenAIGenerationForbidden"
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "413":
-          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
         "429":
           $ref: "#/components/responses/OpenAIGenerationRateLimited"
-        "500":
-          $ref: "#/components/responses/OpenAIGenerationServerError"
-        "502":
-          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
-        "503":
-          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/responses:
@@ -2762,6 +2700,8 @@ paths:
         Requests are stateless. Send relevant conversation history in `input`.
         Direct cloud requests require an Ollama bearer API key. Built-in web search through
         this endpoint is unavailable on the hosted API.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateResponse
       servers:
         - url: http://localhost:11434
@@ -2819,24 +2759,12 @@ paths:
                   response. A stream can report a failure with `response.failed`.
         "400":
           $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "401":
-          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
         "402":
           $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
-        "403":
-          $ref: "#/components/responses/OpenAIGenerationForbidden"
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "413":
-          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
         "429":
           $ref: "#/components/responses/OpenAIGenerationRateLimited"
-        "500":
-          $ref: "#/components/responses/OpenAIGenerationServerError"
-        "502":
-          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
-        "503":
-          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /api/generate:
@@ -3268,6 +3196,8 @@ paths:
       description: |
         Returns metadata for one model. Use an identifier from [List OpenAI-compatible models](/api/openai-models) for the same server.
         To look up a cloud model through the local server, sign in to Ollama and use the model's `:cloud` name.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiRetrieveModel
       servers:
         - url: http://localhost:11434
@@ -3317,12 +3247,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "403":
-          description: Cloud access is disabled on the local server.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Model not found.
           content:
@@ -3335,20 +3259,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "500":
-          description: Could not retrieve the model.
+        default:
+          description: Could not retrieve the model. The local proxy can return the native Ollama error format.
           content:
             application/json:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/OpenAIModelEndpointError"
                   - $ref: "#/components/schemas/ErrorResponse"
-        "502":
-          description: The local server could not reach the cloud service.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
   /v1/embeddings:
     post:
       summary: Generate OpenAI-compatible embeddings
@@ -3989,7 +3907,9 @@ paths:
   /api/web_search:
     post:
       summary: Search the web
-      description: Search the web for a query and return matching pages with content snippets.
+      description: |
+        Search the web for a query and return matching pages with content snippets.
+        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
       operationId: webSearch
       servers:
         - url: https://ollama.com
@@ -4027,26 +3947,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "401":
-          description: Missing or invalid API key.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "402":
           description: Payment is required to continue using web search.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "403":
-          description: The account is restricted or lacks permission.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "413":
-          description: The request body is too large.
           content:
             application/json:
               schema:
@@ -4063,28 +3965,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "502":
-          description: The search service could not complete the request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "503":
-          description: Web search is temporarily unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "504":
-          description: The search request timed out.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
   /api/web_fetch:
     post:
       summary: Fetch a web page
-      description: Retrieve the content and links from a single web page.
+      description: |
+        Retrieve the content and links from a single web page.
+        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
       operationId: webFetch
       servers:
         - url: https://ollama.com
@@ -4121,32 +4007,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "401":
-          description: Missing or invalid API key.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "402":
           description: Payment is required to continue using web fetch.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "403":
-          description: The account is restricted or lacks permission.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: No page content was found for the URL.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "413":
-          description: The request body is too large.
           content:
             application/json:
               schema:
@@ -4163,28 +4031,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "502":
-          description: The fetch service could not complete the request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "503":
-          description: Web fetch is temporarily unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "504":
-          description: The fetch request timed out.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
   /v1/audio/speech:
     post:
       summary: Generate speech
-      description: Turn text into speech with a [local speech model](/capabilities/speech). The server sends audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
+      description: |
+        Turn text into speech with a [local speech model](/capabilities/speech). The server sends audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateSpeech
       x-mint:
         href: /api/audio-speech
@@ -4223,10 +4075,8 @@ paths:
           $ref: "#/components/responses/OpenAIAudioBadRequest"
         "404":
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
-        "500":
-          $ref: "#/components/responses/OpenAIAudioServerError"
-        "503":
-          $ref: "#/components/responses/OpenAIAudioUnavailable"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /v1/audio/transcriptions:
     post:
       summary: Transcribe audio
@@ -4234,6 +4084,8 @@ paths:
         Transcribe a WAV recording in the spoken language with the local server. Long recordings are split into pieces based on the model's clip limit.
 
         With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object in a data frame and ends without a done event.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateTranscription
       x-mint:
         href: /api/audio-transcriptions
@@ -4261,10 +4113,8 @@ paths:
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
         "413":
           $ref: "#/components/responses/OpenAIAudioUploadTooLarge"
-        "500":
-          $ref: "#/components/responses/OpenAIAudioServerError"
-        "503":
-          $ref: "#/components/responses/OpenAIAudioUnavailable"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /v1/audio/translations:
     post:
       summary: Translate audio
@@ -4272,6 +4122,8 @@ paths:
         Translate a WAV recording with the local server. The target language defaults to English. Set `to_language` to choose another language.
 
         The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateTranslation
       x-mint:
         href: /api/audio-translations
@@ -4300,10 +4152,8 @@ paths:
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
         "413":
           $ref: "#/components/responses/OpenAIAudioUploadTooLarge"
-        "500":
-          $ref: "#/components/responses/OpenAIAudioServerError"
-        "503":
-          $ref: "#/components/responses/OpenAIAudioUnavailable"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /api/usage:
     get:
       summary: Cloud usage
@@ -4385,6 +4235,8 @@ paths:
         Generate a message with the Anthropic-compatible API. The local server accepts unauthenticated
         requests. Direct cloud requests require an Ollama API key in the bearer or x-api-key header.
         See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: anthropicCreateMessage
       servers:
         - url: http://localhost:11434
@@ -4471,20 +4323,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "401":
-          description: Missing or invalid credentials for a cloud request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
         "402":
           description: A paid plan or available usage credits are required for the cloud request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "403":
-          description: Cloud access is disabled or the account lacks permission.
           content:
             application/json:
               schema:
@@ -4495,32 +4335,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "413":
-          description: The hosted request exceeds the allowed size.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
         "429":
           description: A cloud rate or usage limit was reached.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "500":
-          description: The server could not complete the request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "502":
-          description: The server could not reach the upstream service.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "503":
-          description: The server is overloaded or temporarily unavailable.
           content:
             application/json:
               schema:
