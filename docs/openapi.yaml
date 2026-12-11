@@ -515,6 +515,130 @@ components:
         prompt_eval_count:
           type: integer
           description: Number of input tokens processed to generate embeddings
+    OpenAIModel:
+      type: object
+      required: [id, object, created, owned_by]
+      properties:
+        id:
+          type: string
+          description: Model identifier.
+        object:
+          type: string
+          description: "Object type. The value is model."
+          const: model
+        created:
+          type: integer
+          format: int64
+          description: Time the model was last modified, in Unix seconds.
+        owned_by:
+          type: string
+          description: For local models, the model namespace, which defaults to `library`.
+    OpenAIModelList:
+      type: object
+      required: [object, data]
+      properties:
+        object:
+          type: string
+          description: "Object type. The value is list."
+          const: list
+        data:
+          type: array
+          description: "Models available on the selected server."
+          items:
+            $ref: "#/components/schemas/OpenAIModel"
+    OpenAIEmbeddingRequest:
+      type: object
+      required: [model, input]
+      properties:
+        model:
+          type: string
+          description: Name of a local embedding model.
+        input:
+          description: Text or a non-empty batch of texts to embed. Pre-tokenized inputs are unsupported.
+          oneOf:
+            - type: string
+            - type: array
+              minItems: 1
+              items:
+                type: string
+        encoding_format:
+          type: string
+          enum: [float, base64]
+          default: float
+          description: Return each vector as an array of numbers or a base64-encoded sequence of little-endian float32 values.
+        dimensions:
+          type: integer
+          minimum: 1
+          description: Requested number of output dimensions. Supported values depend on the model. Omit to return the model's full vector.
+    OpenAIEmbeddingList:
+      type: object
+      required: [object, data, model, usage]
+      properties:
+        object:
+          type: string
+          description: "Object type. The value is list."
+          const: list
+        data:
+          type: array
+          description: "Embedding result for each input, in input order."
+          items:
+            type: object
+            required: [object, index, embedding]
+            properties:
+              object:
+                type: string
+                description: "Object type. The value is embedding."
+                const: embedding
+              index:
+                type: integer
+                minimum: 0
+                description: Zero-based position of the input in the batch.
+              embedding:
+                description: "Vector as a JSON array of numbers or a base64 string of little-endian float32 values, according to encoding_format."
+                oneOf:
+                  - type: array
+                    items:
+                      type: number
+                      format: float
+                  - type: string
+                    contentEncoding: base64
+        model:
+          type: string
+          description: "Name of the model that generated the embeddings."
+        usage:
+          type: object
+          description: "Input token counts for the embedding request."
+          required: [prompt_tokens, total_tokens]
+          properties:
+            prompt_tokens:
+              type: integer
+              minimum: 0
+              description: Number of input tokens processed.
+            total_tokens:
+              type: integer
+              minimum: 0
+              description: Same as `prompt_tokens` for embeddings.
+    OpenAIModelEndpointError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          description: "Details of the failed OpenAI-compatible request."
+          required: [message, type]
+          properties:
+            message:
+              type: string
+              description: "Human-readable explanation of the error."
+            type:
+              type: string
+              description: "Error category reported by the server."
+            param:
+              type: [string, "null"]
+              description: "Name of the associated request parameter, or null when none is identified."
+            code:
+              type: [string, "null"]
+              description: "Machine-readable error code, or null when the server does not assign one."
     CreateRequest:
       type: object
       required: [model]
@@ -1693,6 +1817,190 @@ paths:
                 total_duration: 14143917
                 load_duration: 1019500
                 prompt_eval_count: 8
+  /v1/models:
+    get:
+      summary: List OpenAI-compatible models
+      description: "List installed models on the local server or cloud models at https://ollama.com."
+      operationId: openaiListModels
+      servers:
+        - url: http://localhost:11434
+          description: Ollama
+        - url: https://ollama.com
+          description: Ollama's cloud
+      x-mint:
+        metadata:
+          sidebarTitle: /v1/models
+        href: /api/openai-models
+      x-codeSamples:
+        - lang: bash
+          label: Local server
+          source: curl http://localhost:11434/v1/models
+        - lang: bash
+          label: Cloud catalog
+          source: curl https://ollama.com/v1/models
+      responses:
+        "200":
+          description: List of available models. The `data` array is empty if no models are available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelList"
+              example:
+                object: list
+                data:
+                  - id: "gemma4:31b"
+                    object: model
+                    created: 1775001600
+                    owned_by: library
+        "500":
+          description: Could not list models.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelEndpointError"
+  /v1/models/{model}:
+    get:
+      summary: Retrieve an OpenAI-compatible model
+      description: |
+        Returns metadata for one model. Use an identifier from [List OpenAI-compatible models](/api/openai-models) for the same server.
+        To look up a cloud model through the local server, sign in to Ollama and use the model's `:cloud` name.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
+      operationId: openaiRetrieveModel
+      servers:
+        - url: http://localhost:11434
+          description: Ollama
+        - url: https://ollama.com
+          description: Ollama's cloud
+      x-mint:
+        metadata:
+          sidebarTitle: /v1/models/{model}
+        href: /api/openai-retrieve-model
+      x-codeSamples:
+        - lang: bash
+          label: Local server
+          source: curl 'http://localhost:11434/v1/models/gemma4:31b'
+        - lang: bash
+          label: Cloud catalog
+          source: curl 'https://ollama.com/v1/models/gemma4:31b'
+      parameters:
+        - name: model
+          in: path
+          required: true
+          description: Model identifier, including its tag if present.
+          schema:
+            type: string
+          example: "gemma4:31b"
+      responses:
+        "200":
+          description: Model metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModel"
+              example:
+                id: "gemma4:31b"
+                object: model
+                created: 1775001600
+                owned_by: library
+        "400":
+          description: The local server rejected an invalid model identifier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelEndpointError"
+        "401":
+          description: Sign in to look up a cloud model through the local server. The response may include a `signin_url`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Model not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelEndpointError"
+        "410":
+          description: The cloud model has been retired.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelEndpointError"
+        default:
+          description: Could not retrieve the model. The local proxy can return the native Ollama error format.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/OpenAIModelEndpointError"
+                  - $ref: "#/components/schemas/ErrorResponse"
+  /v1/embeddings:
+    post:
+      summary: Generate OpenAI-compatible embeddings
+      description: "Generate embeddings from text with a local Ollama server. Send one string or a list of strings."
+      operationId: openaiCreateEmbedding
+      x-mint:
+        metadata:
+          sidebarTitle: /v1/embeddings
+        href: /api/openai-embeddings
+      x-codeSamples:
+        - lang: bash
+          label: Generate an embedding
+          source: |
+            curl http://localhost:11434/v1/embeddings \
+              -H 'Content-Type: application/json' \
+              -d '{"model":"embeddinggemma","input":"The sky is blue."}'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAIEmbeddingRequest"
+            example:
+              model: embeddinggemma
+              input: The sky is blue.
+      responses:
+        "200":
+          description: Embeddings in input order. The example vector is shortened for readability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIEmbeddingList"
+              example:
+                object: list
+                data:
+                  - object: embedding
+                    index: 0
+                    embedding: [0.010071029, -0.0017594862, 0.05007221]
+                model: embeddinggemma
+                usage:
+                  prompt_tokens: 5
+                  total_tokens: 5
+        "400":
+          description: Invalid request, unsupported input or dimensions, or an unsupported model.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelEndpointError"
+        "404":
+          description: Model not found. Download the model to the local server before requesting embeddings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelEndpointError"
+        "500":
+          description: Could not load the model or generate embeddings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelEndpointError"
+        "503":
+          description: The local server's request queue is full.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIModelEndpointError"
   /api/tags:
     get:
       summary: List models
