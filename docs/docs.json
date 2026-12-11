@@ -315,6 +315,14 @@
               "/api/anthropic-compatibility",
               "POST /v1/messages"
             ]
+          },
+          {
+            "group": "OpenAI audio",
+            "pages": [
+              "POST /v1/audio/speech",
+              "POST /v1/audio/transcriptions",
+              "POST /v1/audio/translations"
+            ]
           }
         ]
       }
