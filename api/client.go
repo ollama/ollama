@@ -215,9 +215,8 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	defer response.Body.Close()
 
 	scanner := bufio.NewScanner(response.Body)
-	// increase the buffer size to avoid running out of space
-	scanBuf := make([]byte, 0, maxBufferSize)
-	scanner.Buffer(scanBuf, maxBufferSize)
+	// Grow the scanner buffer on demand up to the stream record limit.
+	scanner.Buffer(nil, maxBufferSize)
 	var unterminatedLine bool
 	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
 		advance, token, err := bufio.ScanLines(data, atEOF)
