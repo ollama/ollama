@@ -348,7 +348,7 @@ func TestResponsesCompactionPreservesSelectedImageIntoNextTurn(t *testing.T) {
 	if err := json.Unmarshal(bodies[0], &summaryRequest); err != nil {
 		t.Fatal(err)
 	}
-	if len(summaryRequest.Input) != 2 {
+	if len(summaryRequest.Input) != 3 {
 		t.Fatalf("unexpected summary input: %s", bodies[0])
 	}
 	var blocks []struct {
@@ -607,9 +607,59 @@ func TestResponsesCompactionFailsAfterOneRepair(t *testing.T) {
 	if errorResponse.Error.Code == nil || *errorResponse.Error.Code != "compaction_failed" {
 		t.Fatalf("unexpected error: %+v", errorResponse)
 	}
+	if !strings.Contains(errorResponse.Error.Message, "expected one create_summary call, got 0") {
+		t.Fatalf("error does not explain the rejected summary: %q", errorResponse.Error.Message)
+	}
 	paths, _ := capture.snapshot()
 	if len(paths) != 2 {
 		t.Fatalf("expected exactly two attempts, got %d", len(paths))
+	}
+}
+
+func TestResponsesCompactionInstructionFollowsTranscript(t *testing.T) {
+	// A transcript that ends mid-turn invites the model to continue the agent
+	// loop. The compactor only calls create_summary when the instruction is the
+	// last thing it reads.
+	local, capture := newCompactionTestServer(t, func(_ int, w http.ResponseWriter, _ *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		if !bytes.Contains(body, []byte("Call create_summary exactly once now.")) {
+			_, _ = io.WriteString(w, `{"id":"continued","object":"response","status":"completed","model":"fixture","output":[{"id":"fc_next","type":"function_call","status":"completed","call_id":"call_next","name":"exec_command","arguments":"{}"}],"usage":null}`)
+			return
+		}
+		_, _ = w.Write(summaryResponse(t, "The tests still fail.", nil))
+	})
+
+	status, _, body := postCompactionRequest(t, local, "/v1/responses/compact", `{
+		"model":"fixture:cloud",
+		"input":[
+			{"type":"message","role":"user","content":"run the tests"},
+			{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_1","output":"FAIL"}
+		]
+	}`)
+	if status != http.StatusOK {
+		t.Fatalf("status=%d body=%s", status, body)
+	}
+	_, bodies := capture.snapshot()
+	if len(bodies) != 1 {
+		t.Fatalf("expected one compaction attempt, got %d", len(bodies))
+	}
+	var request struct {
+		Input []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(bodies[0], &request); err != nil {
+		t.Fatal(err)
+	}
+	last := request.Input[len(request.Input)-1]
+	var text string
+	if err := json.Unmarshal(last.Content, &text); err != nil {
+		t.Fatalf("last input is not a plain instruction: %s", last.Content)
+	}
+	if last.Role != "user" || !strings.Contains(text, "Call create_summary exactly once now.") {
+		t.Fatalf("summary request does not end with the instruction: role=%q content=%q", last.Role, text)
 	}
 }
 
