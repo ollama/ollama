@@ -291,13 +291,13 @@
             ]
           },
           {
-            "group": "OpenAI compatibility",
+            "group": "OpenAI-compatible",
             "pages": [
               "/api/openai-compatibility"
             ]
           },
           {
-            "group": "Anthropic compatibility",
+            "group": "Anthropic-compatible",
             "pages": [
               "/api/anthropic-compatibility",
               "POST /v1/messages"
