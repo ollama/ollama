@@ -155,7 +155,7 @@ func TestContextShiftPromptLimit(t *testing.T) {
 func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 	// Simulate llama-server SSE streaming response
 	sseLines := []string{
-		`data: {"content":"Hello","stop":false,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":1,"predicted_ms":9.1}}`,
+		`data: {"content":"Hello","stop":false,"error":null,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":1,"predicted_ms":9.1}}`,
 		``,
 		`:`,
 		`data: {"content":" world","stop":false,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":2,"predicted_ms":20.3}}`,
@@ -250,6 +250,105 @@ func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 	}
 	if responses[2].EvalCount != 2 {
 		t.Errorf("EvalCount = %d, want 2", responses[2].EvalCount)
+	}
+}
+
+func TestLlamaServerStreamFailure(t *testing.T) {
+	streams := []struct {
+		name  string
+		path  string
+		chunk string
+	}{
+		{"completion", "/completion", `{"content":"partial","stop":false}`},
+		{"chat", "/v1/chat/completions", `{"choices":[{"delta":{"content":"partial"}}]}`},
+	}
+	cases := []struct {
+		name    string
+		event   string
+		wantErr string
+		cancel  bool
+	}{
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", false},
+		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false},
+		{"missing final chunk", "", "llama-server stream ended without a final response", false},
+		{"canceled between events", "", "", true},
+	}
+
+	for _, stream := range streams {
+		for _, tc := range cases {
+			t.Run(stream.name+"/"+tc.name, func(t *testing.T) {
+				streamFinished := make(chan struct{})
+				mux := http.NewServeMux()
+				mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+					fmt.Fprint(w, `{"status":"ok"}`)
+				})
+				mux.HandleFunc(stream.path, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					if tc.cancel {
+						// Leave the separator pending so the next Scan must read the body.
+						fmt.Fprintf(w, "data: %s\n", stream.chunk)
+						w.(http.Flusher).Flush()
+						<-streamFinished
+						return
+					}
+					fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
+					if tc.event != "" {
+						fmt.Fprintf(w, "data: %s\n\n", tc.event)
+					}
+				})
+				srv := httptest.NewServer(mux)
+				defer srv.Close()
+				defer close(streamFinished)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+
+				status := &StatusWriter{}
+				status.SetLastError("out of memory")
+				runner := &llamaServerRunner{
+					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+					cmd:     fakeRunningCmd(),
+					sem:     semaphore.NewWeighted(1),
+					status:  status,
+					options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+				}
+
+				var content []string
+				var done bool
+				collect := func(text string, final bool) {
+					content = append(content, text)
+					done = done || final
+					if tc.cancel {
+						cancel()
+					}
+				}
+				var err error
+				if stream.name == "completion" {
+					err = runner.Completion(ctx, CompletionRequest{Prompt: "test"}, func(cr CompletionResponse) {
+						collect(cr.Content, cr.Done)
+					})
+				} else {
+					err = runner.Chat(ctx, ChatRequest{
+						Messages: []api.Message{{Role: "user", Content: "test"}},
+					}, func(cr ChatResponse) {
+						collect(cr.Message.Content, cr.Done)
+					})
+				}
+				wantErr := tc.wantErr
+				if tc.event != "" {
+					wantErr = "llama-server " + stream.name + " error: " + wantErr
+				}
+				if tc.cancel {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("error = %v, want context.Canceled", err)
+					}
+				} else if err == nil || err.Error() != wantErr {
+					t.Fatalf("error = %v, want %q", err, wantErr)
+				}
+				if done || !slices.Equal(content, []string{"partial"}) {
+					t.Fatalf("content = %q, done = %t; want partial output without a final callback", content, done)
+				}
+			})
+		}
 	}
 }
 
