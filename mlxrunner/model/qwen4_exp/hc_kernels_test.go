@@ -185,6 +185,7 @@ func TestHCUpMixMatchesGraph(t *testing.T) {
 // down projection's raw output. The row count past the kernels' reach exercises
 // the graph path itself.
 func TestHyperConnectionPrepareFusedMatchesGraph(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("Metal unavailable")

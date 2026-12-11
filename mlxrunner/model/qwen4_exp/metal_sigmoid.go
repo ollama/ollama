@@ -1,7 +1,8 @@
 package qwen4_exp
 
-// mlxSigmoidMetal is MLX's Sigmoid kernel for bf16: the exp runs in fp32, and
-// the mirrored form keeps the negative side exact.
+// mlxSigmoidMetal is MLX's Sigmoid formula computed in fp32 and rounded once
+// to T, where MLX's BF16 op rounds each step; the mirrored form keeps the
+// negative side exact.
 const mlxSigmoidMetal = `
 template <typename T>
 inline T mlx_sigmoid(float x) {

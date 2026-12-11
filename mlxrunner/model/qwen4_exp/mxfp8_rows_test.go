@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"testing"
 
@@ -38,6 +39,73 @@ func TestMXFP8RowsMatchesQuantizedMatmul(t *testing.T) {
 						t.Fatalf("%dx%d rows %d: kernel declined a supported shape", c.outputs, c.inputs, rows)
 					}
 					requireBF16Close(t, fmt.Sprintf("rows %dx%d rows %d group %v", c.outputs, c.inputs, rows, g), got, want)
+				}
+			}
+		}
+	})
+}
+
+// The kernels decode the E8M0 edge scales as the stock quantized matmul does:
+// the smallest (2^-127), the largest finite weights produce (2^119), and NaN.
+func TestMXFP8EdgeCodesMatchQuantizedMatmul(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		const outputs, inputs = 16, 512
+		random := rand.New(rand.NewPCG(3, 5))
+		for _, c := range []struct {
+			name  string
+			scale uint8
+			code  func() uint8 // an E4M3 code
+			nan   bool
+		}{
+			{"smallest scale", 0x00, func() uint8 { return uint8(random.IntN(0x7f)) | uint8(random.IntN(2))<<7 }, false},
+			{"largest finite scale", 0xf6, func() uint8 { return uint8(random.IntN(0x10)) | uint8(random.IntN(2))<<7 }, false},
+			{"nan scale", 0xff, func() uint8 { return uint8(random.IntN(0x7f)) }, true},
+		} {
+			codes := make([]uint8, outputs*inputs)
+			for i := range codes {
+				codes[i] = c.code()
+			}
+			packed := make([]uint32, outputs*inputs/4)
+			for i := range packed {
+				packed[i] = uint32(codes[4*i]) | uint32(codes[4*i+1])<<8 | uint32(codes[4*i+2])<<16 | uint32(codes[4*i+3])<<24
+			}
+			scales := make([]uint8, outputs*inputs/32)
+			for i := range scales {
+				scales[i] = c.scale
+			}
+			w := mxfp8Weight{mlx.FromValues(packed, outputs, inputs/4), mlx.FromValues(scales, outputs, inputs/32)}
+			for _, rows := range []int{1, 32} {
+				values := make([]float32, rows*inputs)
+				for i := range values {
+					values[i] = float32(random.NormFloat64())
+				}
+				x := mlx.FromValues(values, rows, inputs).AsType(mlx.DTypeBFloat16)
+				want := stockMXFP8(x, w)
+				for kernel, got := range map[string]*mlx.Array{
+					"mma":  mmaMXFP8(x, w),
+					"rows": mxfp8Rows(x, w.w, w.scales, 1, 2),
+				} {
+					label := fmt.Sprintf("%s %s rows %d", c.name, kernel, rows)
+					if got == nil {
+						if kernel == "rows" && rows > 8 {
+							continue
+						}
+						t.Fatalf("%s: kernel declined", label)
+					}
+					if !c.nan {
+						requireBF16Close(t, label, got, want)
+						continue
+					}
+					g := got.AsType(mlx.DTypeFloat32)
+					mlx.Eval(g)
+					for i, v := range g.Floats() {
+						if !math.IsNaN(float64(v)) {
+							t.Fatalf("%s: output %d = %v, want NaN", label, i, v)
+						}
+					}
 				}
 			}
 		}

@@ -10,7 +10,10 @@ import (
 // mxfp8DecodeMetal decodes E4M3 codes through binary16: a code's sign,
 // exponent and mantissa land in a binary16 number's sign, low exponent bits
 // and top mantissa bits, at a bias 8 binades too low that also maps the
-// E4M3 subnormals onto binary16 subnormals.
+// E4M3 subnormals onto binary16 subnormals. The x256 that restores the bias
+// folds into the block scale. As in MLX's MXFP8 matmul kernels, the NaN code
+// decodes as 480: carrying it would slow every decode, and quantizing finite
+// weights never produces it.
 const mxfp8DecodeMetal = `
 inline half2 e4m3_pair(uint w) {
     return as_type<half2>(((w & 0x80u) << 8) | ((w & 0x7fu) << 7) | ((w & 0x8000u) << 16) | ((w & 0x7f00u) << 15));
@@ -19,6 +22,13 @@ inline half2 e4m3_pair(uint w) {
 // The four codes of a word, low byte first, 2^-8 times their values.
 inline float4 e4m3_word(uint w) {
     return float4(float2(e4m3_pair(w)), float2(e4m3_pair(w >> 16)));
+}
+
+// mxfp8_scale decodes an E8M0 block scale times the 256 e4m3_word leaves
+// out, 2^(s - 119), which is a normal float for every scale finite weights
+// produce. Code 255 is NaN; codes past 246 saturate to infinity.
+inline float mxfp8_scale(uchar s) {
+    return as_type<float>(s == 0xff ? 0x7fc00000u : min(uint(s) + 8u, 255u) << 23);
 }
 
 `
@@ -73,7 +83,7 @@ for (uint t = 0; t < RowTiles; ++t) {
 }
 for (uint b = part * PerPart; b < (part + 1) * PerPart; ++b) {
     uint2 codes = *(const device uint2*)(wrow + b * 32 + fn * 4);
-    float scale = as_type<float>(uint(srow[b]) << 23) * 256.0f;
+    float scale = mxfp8_scale(srow[b]);
     float4 lo = e4m3_word(codes.x) * scale, hi = e4m3_word(codes.y) * scale;
     uint4 xs[RowTiles * 2];
 #pragma unroll

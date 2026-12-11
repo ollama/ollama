@@ -92,7 +92,7 @@ for (uint step = 0; step < Inputs / 512; ++step) {
 #pragma unroll
     for (uint c = 0; c < Channels; ++c) {
         wv[c] = *(const device uint4*)(wrow[c] + step * 128);
-        sc[c] = as_type<float>(uint(srow[c][step * 16]) << 23) * 256.0f;
+        sc[c] = mxfp8_scale(srow[c][step * 16]);
     }
 #pragma unroll
     for (uint sub = 0; sub < 4; ++sub) {
@@ -404,7 +404,7 @@ for (uint step = 0; step < Inputs / 512; ++step) {
     for (uint c = 0; c < Channels; ++c) {
         if (wkind[c] == 0) {
             wv[c] = *(const device uint4*)(wrow[c] + step * 128);
-            sc[c] = as_type<float>(uint(srow[c][step * 16]) << 23) * 256.0f;
+            sc[c] = mxfp8_scale(srow[c][step * 16]);
         }
     }
 #pragma unroll
