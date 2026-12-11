@@ -182,6 +182,46 @@ func TestInkling2SuppressesThinkingWhenDisabled(t *testing.T) {
 	}
 }
 
+func TestInkling2DoubleUnderscoreToolNames(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		header string
+		json   string
+		want   string
+		err    bool
+	}{
+		{name: "matching", header: "media_player__HassMediaPause", json: "media_player__HassMediaPause", want: "media_player__HassMediaPause"},
+		{name: "truncated json prefix", header: "media_player__HassMediaPause", json: "media_player", want: "media_player__HassMediaPause"},
+		{name: "nested prefix", header: "homeassistant__Get__LiveContext", json: "homeassistant__Get", want: "homeassistant__Get__LiveContext"},
+		{name: "unrelated mismatch", header: "media_player__HassMediaPause", json: "lookup", err: true},
+		{name: "partial non-separator prefix", header: "media_player__HassMediaPause", json: "media", err: true},
+		{name: "headerless", json: "media_player__HassMediaPause", want: "media_player__HassMediaPause"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := inklingModel + tc.header + inklingTool + `{"name":"` + tc.json + `","args":{"entity_id":"media_player.living_room"}}` + inklingEnd
+			p := &inkling2Parser{}
+			p.Init(nil, nil, nil)
+			_, _, calls, err := p.Add(input, true)
+			if tc.err {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(calls) != 1 || calls[0].Function.Name != tc.want {
+				t.Fatalf("calls = %v, want name %q", calls, tc.want)
+			}
+			entity, ok := calls[0].Function.Arguments.Get("entity_id")
+			if !ok || entity != "media_player.living_room" {
+				t.Fatalf("args = %v", calls[0].Function.Arguments.ToMap())
+			}
+		})
+	}
+}
+
 func TestInkling2ToolTextAndErrorFrames(t *testing.T) {
 	const literal = "quote " + inklingToolError + " and " + inklingToolText + " here"
 	for _, tc := range []struct{ name, input, want string }{
