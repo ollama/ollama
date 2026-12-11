@@ -913,6 +913,36 @@ func TestPiPaths(t *testing.T) {
 	})
 }
 
+func TestPiUsesCodingAgentDir(t *testing.T) {
+	pi := &Pi{}
+	home := t.TempDir()
+	setTestHome(t, home)
+	agentDir := filepath.Join(t.TempDir(), "custom-agent")
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+
+	if _, err := pi.writeConfig([]LaunchModel{{Name: "llama3.2"}}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	configPath := filepath.Join(agentDir, "models.json")
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	for _, path := range []string{configPath, settingsPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("expected Pi config at %s: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "models.json")); !os.IsNotExist(err) {
+		t.Fatalf("Pi config was also written to the default directory: %v", err)
+	}
+
+	if got := pi.Paths(); len(got) != 2 || got[0] != configPath || got[1] != settingsPath {
+		t.Fatalf("Paths() = %v, want [%s %s]", got, configPath, settingsPath)
+	}
+	if got := pi.Models(); len(got) != 1 || got[0] != "llama3.2" {
+		t.Fatalf("Models() = %v, want [llama3.2]", got)
+	}
+}
+
 func TestPiEdit(t *testing.T) {
 	// Mock Ollama server for createConfig calls during Edit
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
