@@ -356,6 +356,57 @@ func TestLlamaServerChatPromptEvalCountIncludesCache(t *testing.T) {
 	}
 }
 
+func TestLlamaServerZeroPredictDurationEnsuresEvalDuration(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}],"timings":{"cache_n":0,"prompt_n":5,"prompt_ms":0,"predicted_n":1,"predicted_ms":0}}`)
+			fmt.Fprintln(w, `data: [DONE]`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	parts := strings.Split(srv.URL, ":")
+	var portInt int
+	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
+
+	runner := &llamaServerRunner{
+		port:    portInt,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(1),
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+
+	var responses []ChatResponse
+	opts := api.DefaultOptions()
+	err := runner.Chat(t.Context(), ChatRequest{
+		Messages: []api.Message{{Role: "user", Content: "test prompt"}},
+		Options:  &opts,
+	}, func(cr ChatResponse) {
+		responses = append(responses, cr)
+	})
+	if err != nil {
+		t.Fatalf("Chat error: %v", err)
+	}
+	if len(responses) != 1 {
+		t.Fatalf("got %d responses, want 1", len(responses))
+	}
+	if responses[0].EvalCount != 1 {
+		t.Errorf("EvalCount = %d, want 1", responses[0].EvalCount)
+	}
+	if responses[0].EvalDuration <= 0 {
+		t.Errorf("EvalDuration = %v, want > 0 when EvalCount > 0", responses[0].EvalDuration)
+	}
+	if responses[0].PromptEvalDuration <= 0 {
+		t.Errorf("PromptEvalDuration = %v, want > 0 when PromptEvalCount > 0", responses[0].PromptEvalDuration)
+	}
+}
+
 func TestLlamaServerStreamsHandleLargeSSELines(t *testing.T) {
 	tests := []struct {
 		name       string

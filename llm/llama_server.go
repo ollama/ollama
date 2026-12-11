@@ -1704,6 +1704,22 @@ func (t llamaServerTimings) promptEvalCount() int {
 	return *t.CacheN + t.PromptN
 }
 
+func (t llamaServerTimings) promptEvalDuration() time.Duration {
+	d := time.Duration(t.PromptMS * float64(time.Millisecond))
+	if t.promptEvalCount() > 0 && d == 0 {
+		return time.Nanosecond
+	}
+	return d
+}
+
+func (t llamaServerTimings) evalDuration() time.Duration {
+	d := time.Duration(t.PredictMS * float64(time.Millisecond))
+	if t.PredictN > 0 && d == 0 {
+		return time.Nanosecond
+	}
+	return d
+}
+
 type llamaServerApplyTemplateResponse struct {
 	Prompt string `json:"prompt"`
 	Error  any    `json:"error"`
@@ -1924,9 +1940,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 					DoneReason:            doneReason,
 					PromptEvalCount:       lsResp.Timings.promptEvalCount(),
 					PromptEvalCachedCount: lsResp.Timings.CacheN,
-					PromptEvalDuration:    time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond)),
+					PromptEvalDuration:    lsResp.Timings.promptEvalDuration(),
 					EvalCount:             lsResp.Timings.PredictN,
-					EvalDuration:          time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond)),
+					EvalDuration:          lsResp.Timings.evalDuration(),
 				}
 				hasFinalResp = true
 			}
@@ -2242,9 +2258,9 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				resp.DoneReason = doneReason
 				resp.PromptEvalCount = lsResp.Timings.promptEvalCount()
 				resp.PromptEvalCachedCount = lsResp.Timings.CacheN
-				resp.PromptEvalDuration = time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond))
+				resp.PromptEvalDuration = lsResp.Timings.promptEvalDuration()
 				resp.EvalCount = lsResp.Timings.PredictN
-				resp.EvalDuration = time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond))
+				resp.EvalDuration = lsResp.Timings.evalDuration()
 				toolCalls, err := accumulatedToolCalls(toolCalls)
 				if err != nil {
 					return err
