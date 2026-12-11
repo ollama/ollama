@@ -13,8 +13,7 @@ import (
 // TestSharedExpertMatchesDenseMLP checks the fused shared expert against the
 // stock dense MLP and its own gate projection at the model's dimensions and
 // every verify row count, with the gate folded into the launch when it is
-// MXFP8 or an unquantized BF16 linear, and projected separately when it is
-// neither, as the package's biased gates would be.
+// MXFP8, and projected separately for plain and biased gates.
 func TestSharedExpertMatchesDenseMLP(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
@@ -44,42 +43,53 @@ func TestSharedExpertMatchesDenseMLP(t *testing.T) {
 			Shared:     m.Shared,
 			SharedGate: nn.NewLinear(mlx.FromValues(plainValues, 1, hidden).AsType(mlx.DTypeBFloat16), mlx.FromValues(biasValues, 1).AsType(mlx.DTypeBFloat16)),
 		}
-		for _, rows := range []int{1, 3, 4, 5, 8} {
+		for rows := 1; rows <= mxfp8RowsMaxRows; rows++ {
 			values := make([]float32, rows*hidden)
 			for i := range values {
 				values[i] = float32(random.NormFloat64())
 			}
 			x := mlx.FromValues(values, 1, rows, hidden).AsType(mlx.DTypeBFloat16)
-			wantShared := mlx.Reshape(m.Shared.Forward(x), int32(rows), int32(hidden))
-			wantGate := mlx.Reshape(mxfp8Project(m.SharedGate, x), int32(rows), 1)
+			wantMid := nn.SwiGLU(m.Shared.GateProj, m.Shared.UpProj, x)
+			wantShared := down.linear().Forward(wantMid)
+			wantGate := mlx.Reshape(m.SharedGate.Forward(x), int32(rows), 1)
+			// The wrapper can fall back to the dense MLP. Exercise the
+			// fused launch itself for each gate layout.
+			for _, layer := range []*sparseMoE{m, plain, biased} {
+				mid, logit := mxfp8SharedExpert(x, layer.Shared.GateProj, layer.Shared.UpProj, layer.SharedGate)
+				if mid == nil || (logit != nil) != (layer == m) {
+					t.Fatalf("rows %d gate %T: unexpected fused outputs", rows, layer.SharedGate)
+				}
+				requireBF16Identical(t, "shared SwiGLU", mid, wantMid)
+				if logit != nil {
+					requireBF16Identical(t, "folded gate", logit, layer.SharedGate.Forward(x))
+				}
+			}
 
 			shared, sg := m.sharedExpert(x)
 			if shared == nil || sg == nil {
 				t.Fatalf("rows %d: fused shared expert declined a supported shape", rows)
 			}
-			requireBF16Match(t, fmt.Sprintf("fused shared rows %d", rows), shared, wantShared)
-			requireBF16Match(t, fmt.Sprintf("fused gate rows %d", rows), sg, wantGate)
+			requireBF16Identical(t, fmt.Sprintf("fused shared rows %d", rows), shared, wantShared)
+			requireBF16Identical(t, fmt.Sprintf("fused gate rows %d", rows), sg, wantGate)
 
 			// The package layout leaves the shared expert gate unquantized:
-			// the BF16 weight folds into the same launch.
+			// the BF16 weight uses its own linear.
 			shared, sg = plain.sharedExpert(x)
 			if shared == nil || sg == nil {
 				t.Fatalf("rows %d: BF16-gated shared expert declined a supported shape", rows)
 			}
-			requireBF16Match(t, fmt.Sprintf("BF16-gated shared rows %d", rows), shared, wantShared)
+			requireBF16Identical(t, fmt.Sprintf("BF16-gated shared rows %d", rows), shared, wantShared)
 			wantPlainGate := mlx.Reshape(plain.SharedGate.Forward(x), int32(rows), 1)
-			requireBF16Match(t, fmt.Sprintf("BF16-gated gate rows %d", rows), sg, wantPlainGate)
+			requireBF16Identical(t, fmt.Sprintf("BF16-gated gate rows %d", rows), sg, wantPlainGate)
 
 			// A gate the kernels cannot take keeps its own projection.
 			shared, sg = biased.sharedExpert(x)
 			if shared == nil || sg == nil {
 				t.Fatalf("rows %d: biased-gate shared expert declined a supported shape", rows)
 			}
-			requireBF16Match(t, fmt.Sprintf("biased-gate shared rows %d", rows), shared, wantShared)
+			requireBF16Identical(t, fmt.Sprintf("biased-gate shared rows %d", rows), shared, wantShared)
 			wantBiasedGate := mlx.Reshape(biased.SharedGate.Forward(x), int32(rows), 1)
-			if f := requireBF16Match(t, fmt.Sprintf("biased gate rows %d", rows), sg, wantBiasedGate); f != 1 {
-				t.Fatalf("biased gate rows %d: not the layer's own projection: %f", rows, f)
-			}
+			requireBF16Identical(t, fmt.Sprintf("biased gate rows %d", rows), sg, wantBiasedGate)
 		}
 	})
 }
@@ -130,12 +140,8 @@ func TestSharedExpertDeclinesToDenseMLP(t *testing.T) {
 				t.Fatalf("%s: shared expert took a projection it must decline", c.name)
 			}
 			shared, sg := m.sharedExpert(x)
-			if f := requireBF16Match(t, c.name+" shared", shared, m.Shared.Forward(x)); f != 1 {
-				t.Fatalf("%s: sharedExpert did not serve the dense MLP: %.1f%% bit-identical", c.name, 100*f)
-			}
-			if f := requireBF16Match(t, c.name+" gate", sg, mxfp8Project(m.SharedGate, x)); f != 1 {
-				t.Fatalf("%s: sharedExpert did not serve its own gate projection: %.1f%% bit-identical", c.name, 100*f)
-			}
+			requireBF16Identical(t, c.name+" shared", shared, down.linear().Forward(nn.SwiGLU(c.gate, c.up, x)))
+			requireBF16Identical(t, c.name+" gate", sg, m.SharedGate.Forward(x))
 		}
 	})
 }

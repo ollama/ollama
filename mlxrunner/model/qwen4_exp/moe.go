@@ -185,8 +185,8 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 		scores = mlx.Div(scores, mlx.Sum(scores, -1, true))
 	}
 
+	shared, sharedGate := m.sharedExpert(x)
 	if B*L < 64 {
-		shared, sharedGate := m.sharedExpert(x)
 		if out := m.fusedExperts(x, indices, scores, shared, sharedGate, int(topK)); out != nil {
 			return out
 		}
@@ -218,7 +218,6 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	up := gateUp.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
 	hidden := mlx.SwiGLU(gate, up)
 	down := m.Down.Forward(hidden, indexFlat, doSort)
-	shared, sharedGate := m.sharedExpert(x)
 	if doSort {
 		// The routed GEMM's outputs sit in the expert-sorted order; the
 		// combine gathers each row's routes through the inverse itself,

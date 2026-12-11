@@ -8,16 +8,8 @@ import (
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
+	"github.com/ollama/ollama/mlxrunner/nn"
 )
-
-// requireBF16Match checks got against want within bf16 rounding, logging the
-// fraction of outputs equal bit for bit: both arrive in BF16, where equal
-// fp32 values are equal bits. It returns that fraction.
-func requireBF16Match(t *mlxtest.T, label string, got, want *mlx.Array) float64 {
-	t.Helper()
-	requireBF16Close(t, label, got, want)
-	return logBF16Identical(t, label, got, want)
-}
 
 func TestHyperConnectionKernelsMatchGraph(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
@@ -29,17 +21,17 @@ func TestHyperConnectionKernelsMatchGraph(t *testing.T) {
 		bf := func(v []float32, shape ...int) *mlx.Array {
 			return mlx.FromValues(v, shape...).AsType(mlx.DTypeBFloat16)
 		}
-		f32 := func(a *mlx.Array) *mlx.Array { return a.AsType(mlx.DTypeFloat32) }
+
 		count := mlx.NewScalarArray(float32(streams))
-		for _, rows := range []int{1, 8} {
+		for _, rows := range []int{1, 8, 33} {
 			normed := bf(combinePattern(rows*streams*hidden, 37, 0.03), rows, streams*hidden)
 			mix := bf(combinePattern(rows*streams*hidden, 53, 0.05), rows, streams*hidden)
-			want := hyperConnectionMix(f32(normed).Reshape(1, rows, streams, hidden), f32(mix).Reshape(1, rows, streams, hidden), count)
+			want := hyperConnectionMix(normed.Reshape(1, rows, streams, hidden), mix.Reshape(1, rows, streams, hidden), count.AsType(mlx.DTypeBFloat16))
 			mixed := hcMix(normed, mix, streams, hidden)
 			if mixed == nil {
 				t.Fatal("mix declined a supported shape")
 			}
-			requireBF16Close(t, "mix", mixed, want.Reshape(rows, hidden))
+			requireBF16Identical(t, "mix", mixed, want.Reshape(rows, hidden))
 
 			residual := bf(combinePattern(rows*streams*hidden, 29, 0.04), rows, streams*hidden)
 			branch := bf(combinePattern(rows*hidden, 19, 0.02), rows, hidden)
@@ -47,12 +39,12 @@ func TestHyperConnectionKernelsMatchGraph(t *testing.T) {
 			const width, offset = 10, 6
 			packed := bf(combinePattern(rows*width, 7, 0.3), rows, width)
 			logits := packed.Slice(mlx.Slice(), mlx.Slice(offset, width))
-			wantInject := hyperConnectionInject(f32(residual).Reshape(rows, streams, hidden), f32(branch).Reshape(rows, hidden), f32(logits), count)[0]
+			wantInject := hyperConnectionInject(residual.Reshape(rows, streams, hidden), branch.Reshape(rows, hidden), logits, count.AsType(mlx.DTypeBFloat16))[0]
 			got := hcInject(residual, branch, packed, streams, hidden, width, offset)
 			if got == nil {
 				t.Fatal("inject declined a supported shape")
 			}
-			requireBF16Close(t, "inject", got, wantInject)
+			requireBF16Identical(t, "inject", got, wantInject)
 
 			weight := bf(combinePattern(streams*hidden, 13, 0.01), streams, hidden)
 			norm := &streamRMSNorm{Weight: mlx.AddScalar(weight, 1), Eps: cfg.RMSNormEps}
@@ -60,123 +52,155 @@ func TestHyperConnectionKernelsMatchGraph(t *testing.T) {
 			if out == nil {
 				t.Fatal("inject+norm declined a supported shape")
 			}
-			requireBF16Close(t, "inject+norm residual", out, wantInject)
-			wantNorm := streamRMSNormFn(f32(out).Reshape(rows, streams, hidden), f32(norm.Weight), mlx.NewScalarArray(cfg.RMSNormEps))[0]
-			requireBF16Close(t, "inject+norm normed", normedOut, wantNorm)
+			requireBF16Identical(t, "inject+norm residual", out, wantInject)
+			wantNorm := norm.Forward(wantInject, cfg.RMSNormEps)
+			requireBF16Identical(t, "inject+norm normed", normedOut, wantNorm)
 		}
 	})
 }
 
-// logBF16Identical reports how many elements of got match want bit for bit in
-// bf16. The fused kernels match the graph's roundings step by step, so a high
-// fraction is expected; the assertion is the rounding tolerance in
-// requireBF16Close. It returns the matching fraction.
-func logBF16Identical(t *mlxtest.T, label string, got, want *mlx.Array) float64 {
-	t.Helper()
-	gv, wv := bf16Floats(t, label, got, want)
-	same := 0
-	for i := range wv {
-		if gv[i] == wv[i] {
-			same++
-		}
-	}
-	fraction := float64(same) / float64(len(wv))
-	t.Logf("%s: %d/%d bit-identical (%.1f%%)", label, same, len(wv), 100*fraction)
-	return fraction
-}
-
-// requireMixClose checks a fused stream mix against the graph path. Both sum
-// the same bit-identical bf16 products, but in different orders, so the bound
-// is a few roundings of the largest partial sum — bounded by the normed
-// magnitude — rather than of the often heavily cancelled result. normed holds
-// the streams the mix gated, [rows, streams, hidden].
-func requireMixClose(t *mlxtest.T, label string, got, want, normed *mlx.Array) {
-	t.Helper()
-	gv, wv := bf16Floats(t, label, got, want)
-	n := normed.AsType(mlx.DTypeFloat32)
-	mlx.Eval(n)
-	nv := n.Floats()
-	if len(nv)%len(wv) != 0 {
-		t.Fatalf("%s lengths %d, %d, %d", label, len(gv), len(wv), len(nv))
-	}
-	streams := len(nv) / len(wv)
-	hidden := normed.Dim(2)
-	for i := range wv {
-		maxTerm := float32(0)
-		for s := range streams {
-			maxTerm = max(maxTerm, abs32(nv[(i/hidden*streams+s)*hidden+i%hidden]))
-		}
-		if d := math.Abs(float64(gv[i] - wv[i])); !(d <= float64(maxTerm)/64+2e-3) {
-			t.Fatalf("%s[%d] = %v, want %v", label, i, gv[i], wv[i])
-		}
-	}
-}
-
-func abs32(x float32) float32 {
-	if x < 0 {
-		return -x
-	}
-	return x
-}
-
-// requireInjectClose checks hcInject's output against the graph inject. The
-// kernel rounds the residual plus weighted branch once, the graph after every
-// step, so the bound scales with the summed terms rather than the result.
-// residual is [rows, streams, hidden] flat, branch [rows, hidden] flat.
-func requireInjectClose(t *mlxtest.T, label string, got, want, residual, branch *mlx.Array, hidden int) {
-	t.Helper()
-	gv, wv := bf16Floats(t, label, got, want)
-	r := residual.AsType(mlx.DTypeFloat32)
-	b := branch.AsType(mlx.DTypeFloat32)
-	mlx.Eval(r, b)
-	rv, bv := r.Floats(), b.Floats()
-	if len(rv) != len(gv) || len(rv)%len(bv) != 0 {
-		t.Fatalf("%s lengths %d, %d, %d, %d", label, len(gv), len(wv), len(rv), len(bv))
-	}
-	streams := len(rv) / len(bv)
-	for i := range wv {
-		row, j := i/(streams*hidden), i%hidden
-		terms := abs32(rv[i]) + 2*abs32(bv[row*hidden+j])
-		if d := math.Abs(float64(gv[i] - wv[i])); !(d <= float64(terms)/64+2e-3) {
-			t.Fatalf("%s[%d] = %v, want %v", label, i, gv[i], wv[i])
-		}
-	}
-}
-
-// The up projection with the stream mix folded into its epilogue matches the
-// graph path — the same projection through mxfp8Project, then the compiled
-// sigmoid, product, sum and divide — at the model's real dimensions across
-// verify row counts.
-func TestHCUpMixMatchesGraph(t *testing.T) {
+func TestHCPrepareStreamReduction(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("Metal unavailable")
 		}
-		const streams, hidden, inputs = 4, 2048, 256
-		random := rand.New(rand.NewPCG(17, 23))
-		w := randomMXFP8(random, streams*hidden, inputs)
-		count := mlx.NewScalarArray(float32(streams)).AsType(mlx.DTypeBFloat16)
-		for _, rows := range []int{1, 4, 8, 16, 24, 32} {
-			xv := make([]float32, rows*inputs)
-			nv := make([]float32, rows*streams*hidden)
-			for i := range xv {
-				xv[i] = float32(random.NormFloat64())
+		const hidden = 2560
+		for _, streams := range []int{1, 4, 8, 9} {
+			cfg := &Config{HCCount: int32(streams), HiddenSize: hidden, RMSNormEps: 1e-6}
+			width := streams * hidden
+			// A sequential BF16 sum loses the unit between the cancelling
+			// terms. At nine streams MLX adds streams 0 and 8 together first.
+			weights := make([]float32, width)
+			if streams == 1 {
+				// A single stream bypasses the sum, preserving negative zero.
+				weights[0] = math.Float32frombits(1 << 31)
+			} else {
+				weights[0], weights[hidden], weights[width-hidden] = 256, 1, -256
 			}
-			for i := range nv {
-				nv[i] = float32(random.NormFloat64())
+			h := &hyperConnection{
+				Norm:         &streamRMSNorm{Weight: mlx.FromValues(weights, streams, hidden).AsType(mlx.DTypeBFloat16)},
+				InputMixDown: nn.NewLinear(mlx.Zeros(mlx.DTypeBFloat16, 1, width), nil),
+				InputMixUp:   nn.NewLinear(mlx.Zeros(mlx.DTypeBFloat16, width, 1), nil),
+				Count:        mlx.NewScalarArray(float32(streams)).AsType(mlx.DTypeBFloat16),
 			}
-			x := mlx.FromValues(xv, rows, inputs).AsType(mlx.DTypeBFloat16)
-			normed := mlx.FromValues(nv, rows, streams, hidden).AsType(mlx.DTypeBFloat16)
-			mix := mxfp8Project(w.linear(), x)
-			want := hyperConnectionMix(normed.Reshape(1, rows, streams, hidden), mix.Reshape(1, rows, streams, hidden), count)
-			got := hcUpMix(w.linear(), x, normed.Reshape(rows, streams*hidden), streams, hidden, float32(streams))
-			if got == nil {
-				t.Fatalf("rows %d: fused up+mix declined a supported shape", rows)
+			residual := mlx.AddScalar(mlx.Zeros(mlx.DTypeBFloat16, 1, 1, width), 1)
+			got, _ := h.Prepare(residual, cfg)
+			normed := h.Norm.Forward(residual, cfg.RMSNormEps)
+			mix := mlx.Zeros(mlx.DTypeBFloat16, 1, 1, width)
+			want := hyperConnectionMix(normed.Reshape(1, 1, streams, hidden), mix.Reshape(1, 1, streams, hidden), h.Count)
+			requireBF16Identical(t, fmt.Sprintf("Prepare with %d streams", streams), got, want)
+			if launched := hcMix(normed, mix, streams, hidden) != nil; launched != (streams >= 2 && streams <= 8) {
+				t.Errorf("hcMix with %d streams launched = %t", streams, launched)
 			}
-			label := fmt.Sprintf("up mix rows %d", rows)
-			requireMixClose(t, label, got, want, normed)
-			logBF16Identical(t, label, got, want)
 		}
+	})
+}
+
+func TestHCInjectPrecision(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		const hidden = 256
+		for _, tc := range []struct {
+			dtype   mlx.DType
+			streams int
+		}{
+			{mlx.DTypeFloat16, 4},
+			{mlx.DTypeBFloat16, 257}, // The graph divides by BF16(257) = 256.
+		} {
+			s := tc.streams
+			cfg := &Config{HCCount: int32(s), HiddenSize: hidden, RMSNormEps: 1e-6}
+			count := mlx.NewScalarArray(float32(s)).AsType(tc.dtype)
+			h := &hyperConnection{Count: count, MixDownDim: 1}
+			x := mlx.FromValues(combinePattern(s*hidden, 29, 0.04), 1, 1, s*hidden).AsType(tc.dtype)
+			y := mlx.FromValues(combinePattern(hidden, 19, 0.02), 1, 1, hidden).AsType(tc.dtype)
+			logits := mlx.FromValues(combinePattern(s, 7, float32(s)*0.05), 1, 1, s).AsType(tc.dtype)
+			packed := mlx.Concatenate([]*mlx.Array{mlx.Zeros(tc.dtype, 1, 1, 1), logits}, -1)
+			state := hyperConnectionState{residual: x, packed: packed}
+			next := &streamRMSNorm{Weight: mlx.AddScalar(mlx.Zeros(tc.dtype, s, hidden), 1)}
+			want := hyperConnectionInject(x.Reshape(1, 1, s, hidden), y, logits, count)[0].Reshape(1, 1, s*hidden)
+			label := fmt.Sprintf("%v %d streams", tc.dtype, s)
+			requireBF16Identical(t, label+" inject", h.Inject(state, y, cfg), want)
+			out, norm := h.InjectNorm(state, y, next, cfg)
+			requireBF16Identical(t, label+" stored", out, want)
+			requireBF16Identical(t, label+" normalized", norm, next.Forward(want, cfg.RMSNormEps))
+		}
+	})
+}
+
+type countingLinear struct {
+	nn.LinearLayer
+	calls int
+}
+
+func (l *countingLinear) Forward(x *mlx.Array) *mlx.Array {
+	l.calls++
+	return l.LinearLayer.Forward(x)
+}
+
+func TestHCInjectFallback(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const streams, hidden = 4, 256
+		cfg := &Config{HCCount: streams, HiddenSize: hidden, RMSNormEps: 1e-6}
+		proj := &countingLinear{LinearLayer: nn.NewLinear(mlx.Zeros(mlx.DTypeBFloat16, streams, streams*hidden), nil)}
+		h := &hyperConnection{BlockInject: proj, Count: mlx.NewScalarArray(streams).AsType(mlx.DTypeBFloat16)}
+		residual := mlx.Zeros(mlx.DTypeBFloat16, 1, 1, streams*hidden)
+		state := hyperConnectionState{residual: residual, normed: residual}
+		// A different branch dtype forces both Metal kernels to decline.
+		branch := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 1, 1, hidden), 1)
+		next := &streamRMSNorm{Weight: mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, streams, hidden), 1)}
+		want := expandStreams(branch, cfg)
+		requireBF16Identical(t, "Inject", h.Inject(state, branch, cfg), want)
+		if proj.calls != 1 {
+			t.Errorf("Inject built %d projections, want 1", proj.calls)
+		}
+		proj.calls = 0
+		out, norm := h.InjectNorm(state, branch, next, cfg)
+		requireBF16Identical(t, "InjectNorm residual", out, want)
+		requireBF16Identical(t, "InjectNorm norm", norm, next.Forward(want, cfg.RMSNormEps))
+		if proj.calls != 1 {
+			t.Errorf("InjectNorm built %d projections, want 1", proj.calls)
+		}
+
+		// The prefix is mix-down data, and only the zero logits follow it.
+		h.MixDownDim = hidden
+		state.packed = mlx.Concatenate([]*mlx.Array{branch.AsType(mlx.DTypeBFloat16), mlx.Zeros(mlx.DTypeBFloat16, 1, 1, streams)}, -1)
+		proj.calls = 0
+		requireBF16Identical(t, "packed Inject", h.Inject(state, branch, cfg), want)
+		if proj.calls != 0 {
+			t.Errorf("packed Inject built %d projections, want 0", proj.calls)
+		}
+	})
+}
+
+func TestHCMixSignedZero(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		const streams, hidden, inputs = 4, 8, 256
+		w := randomMXFP8(rand.New(rand.NewPCG(17, 23)), streams*hidden, inputs)
+		x := mlx.Zeros(mlx.DTypeBFloat16, 1, inputs)
+		values := make([]float32, streams*hidden)
+		for i := range values {
+			values[i] = math.Float32frombits(1 << 31)
+		}
+		normed := mlx.FromValues(values, 1, streams*hidden).AsType(mlx.DTypeBFloat16)
+		mix := stockMXFP8(x, w)
+		count := mlx.NewScalarArray(streams).AsType(mlx.DTypeBFloat16)
+		want := hyperConnectionMix(normed.Reshape(1, 1, streams, hidden), mix.Reshape(1, 1, streams, hidden), count)
+		a, b := bf16Floats(t, "signed zeros", normed, mix)
+		for i := range a {
+			if math.Float32bits(a[i]) != 1<<31 || math.Float32bits(b[i]) != 0 {
+				t.Fatalf("fixture[%d] = %v, %v, want -0, +0", i, a[i], b[i])
+			}
+		}
+		plain := hcMix(normed, mix, streams, hidden)
+		if plain == nil {
+			t.Fatal("mix kernel declined signed-zero fixture")
+		}
+		requireBF16Identical(t, "mix signed zero", plain, want)
 	})
 }
 
@@ -185,6 +209,7 @@ func TestHCUpMixMatchesGraph(t *testing.T) {
 // down projection's raw output. The row count past the kernels' reach exercises
 // the graph path itself.
 func TestHyperConnectionPrepareFusedMatchesGraph(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("Metal unavailable")
@@ -220,26 +245,60 @@ func TestHyperConnectionPrepareFusedMatchesGraph(t *testing.T) {
 			branch, state := h.Prepare(residual, cfg)
 			injected := h.Inject(state, branch, cfg)
 
-			// The graph path the fused epilogues fold: the projections through
-			// mxfp8Project and the compiled silu, mix and inject.
+			// Rebuild the original BF16 graph from the input residual.
 			normed := h.Norm.Forward(residual, cfg.RMSNormEps)
-			packed := mxfp8Project(h.PackedInput, normed)
+			packed := h.PackedInput.Forward(normed)
 			silu := hyperConnectionSiLU(packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, lowRank)), h.Count)
-			mix := mxfp8Project(h.InputMixUp, silu)
+			mix := h.InputMixUp.Forward(silu)
 			wantBranch := hyperConnectionMix(
 				normed.Reshape(1, rows, streams, hidden),
 				mix.Reshape(1, rows, streams, hidden),
 				h.Count)
 			wantInject := hyperConnectionInject(
 				residual.Reshape(1, rows, streams, hidden),
-				branch.Reshape(1, rows, hidden),
+				wantBranch.Reshape(1, rows, hidden),
 				packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(lowRank, mlx.End)).Reshape(1, rows, streams),
 				h.Count)[0]
 			label := fmt.Sprintf("rows %d", rows)
-			requireMixClose(t, "prepare branch "+label, branch, wantBranch, normed.Reshape(rows, streams, hidden))
-			logBF16Identical(t, "prepare branch "+label, branch, wantBranch)
-			requireInjectClose(t, "inject "+label, injected, wantInject, residual, branch, hidden)
-			logBF16Identical(t, "inject "+label, injected, wantInject)
+			requireBF16Identical(t, "prepare branch "+label, branch, wantBranch)
+			requireBF16Identical(t, "inject "+label, injected, wantInject)
+			stored, normalized := h.InjectNorm(state, branch, h.Norm, cfg)
+			requireBF16Identical(t, "stored "+label, stored, wantInject)
+			requireBF16Identical(t, "next norm "+label, normalized, h.Norm.Forward(wantInject, cfg.RMSNormEps))
+		}
+	})
+}
+
+// The BF16 update is exactly 1.25. Carrying it in float until the add
+// leaves a small residual that the next normalization amplifies.
+func TestHCInjectNormCancellation(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		mlx.EnableCompile()
+		defer mlx.DisableCompile()
+		const streams, hidden = 4, 2048
+		const eps float32 = 1e-6
+		fill := func(v float32, shape ...int) *mlx.Array {
+			return mlx.Zeros(mlx.DTypeBFloat16, shape...).Add(mlx.NewScalarArray(v).AsType(mlx.DTypeBFloat16))
+		}
+		cfg := &Config{HCCount: streams, HiddenSize: hidden, RMSNormEps: eps}
+		h := &hyperConnection{Count: mlx.NewScalarArray(float32(streams)).AsType(mlx.DTypeBFloat16)}
+		norm := &streamRMSNorm{Weight: fill(1, streams, hidden), Eps: eps}
+		branch := fill(1, 1, 1, hidden)
+		for _, v := range []float32{-1.25, -1.2421875} {
+			logits := fill(2, 1, 1, streams)
+			state := hyperConnectionState{residual: fill(v, 1, 1, streams*hidden), packed: logits}
+			want := hyperConnectionInject(state.residual.Reshape(1, 1, streams, hidden), branch, logits, h.Count)[0].Reshape(1, 1, streams*hidden)
+			wantNorm := norm.Forward(want, eps)
+			out, normalized := hcInjectNorm(state.residual, branch, logits, streams, hidden, streams, 0, norm.Weight, eps)
+			if out == nil || normalized == nil {
+				t.Fatal("inject+norm declined")
+			}
+			requireBF16Identical(t, "residual", out, want)
+			requireBF16Identical(t, "normalized", normalized, wantNorm)
+			requireBF16Identical(t, "inject", h.Inject(state, branch, cfg), want)
 		}
 	})
 }
@@ -252,8 +311,7 @@ func TestHCKernelsDecline(t *testing.T) {
 			t.Skip("Metal unavailable")
 		}
 		random := rand.New(rand.NewPCG(59, 13))
-		const streams, hidden, lowRank = 4, 64, 32
-		up := randomMXFP8(random, streams*hidden, lowRank)
+		const streams, hidden = 4, 64
 		rows := func(n, width int) *mlx.Array {
 			values := make([]float32, n*width)
 			for i := range values {
@@ -265,19 +323,28 @@ func TestHCKernelsDecline(t *testing.T) {
 			name     string
 			declined func() bool
 		}{
-			{"up mix past 32 rows", func() bool {
-				return hcUpMix(up.linear(), rows(33, lowRank), rows(33, streams*hidden),
-					streams, hidden, float32(streams)) == nil
+			{"float16 mix", func() bool {
+				x := rows(1, streams*hidden).AsType(mlx.DTypeFloat16)
+				return hcMix(x, x, streams, hidden) == nil
 			}},
 			{"mix size mismatch", func() bool {
 				return hcMix(rows(1, streams*hidden), rows(2, streams*hidden), streams, hidden) == nil
+			}},
+			{"mix wrong tail", func() bool {
+				return hcMix(rows(1, 16), rows(1, 16), streams, 2) == nil
 			}},
 			{"inject branch width", func() bool {
 				return hcInject(rows(1, hidden), rows(1, 2*hidden), rows(1, 10),
 					1, hidden, 10, 0) == nil
 			}},
+			{"float16 norm weight", func() bool {
+				const h = 256
+				weight := rows(streams, h).AsType(mlx.DTypeFloat16)
+				out, norm := hcInjectNorm(rows(1, streams*h), rows(1, h), rows(1, streams), streams, h, streams, 0, weight, 1e-6)
+				return out == nil && norm == nil
+			}},
 			{"inject norm width", func() bool {
-				// 72 divides the inject layout but not the norm's 256 threads.
+				// The inject layout fits, but the norm requires a multiple of 256.
 				const odd = 72
 				out, _ := hcInjectNorm(rows(1, odd), rows(1, odd), rows(1, 10),
 					1, odd, 10, 0, rows(1, odd), 1e-6)
@@ -285,7 +352,30 @@ func TestHCKernelsDecline(t *testing.T) {
 			}},
 		} {
 			if !c.declined() {
-				t.Fatalf("%s: kernel took a shape it must decline", c.name)
+				t.Errorf("%s: kernel took a shape it must decline", c.name)
+			}
+		}
+		// Keep all flat sizes valid, including a supported norm width.
+		const width = 256
+		for _, c := range []struct {
+			name                       string
+			rows, tail, stride, offset int
+		}{
+			{"short packed logits", 1, streams * width, 2, 1},
+			{"past row end", 1, streams * width, 5, 2},
+			{"negative offset", 1, streams * width, 5, -1},
+			{"overflowing offset", 1, streams * width, 5, math.MaxInt},
+			{"wrong residual tail", 2, 2 * streams * width, 5, 1},
+		} {
+			residual := rows(1, c.tail)
+			branch := rows(c.rows, width)
+			logits := rows(c.rows, c.stride)
+			if hcInject(residual, branch, logits, streams, width, c.stride, c.offset) != nil {
+				t.Errorf("inject accepted %s", c.name)
+			}
+			out, norm := hcInjectNorm(residual, branch, logits, streams, width, c.stride, c.offset, rows(streams, width), 1e-6)
+			if out != nil || norm != nil {
+				t.Errorf("inject+norm accepted %s", c.name)
 			}
 		}
 	})

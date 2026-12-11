@@ -24,11 +24,8 @@ type hyperConnection struct {
 type hyperConnectionState struct {
 	residual *mlx.Array
 	normed   *mlx.Array
-	inject   *mlx.Array
-	// packed is the packed input projection output holding inject's logits
-	// after MixDownDim columns, packedWidth wide.
-	packed      *mlx.Array
-	packedWidth int
+	// Packed mix-down output followed by one injection logit per stream.
+	packed *mlx.Array
 }
 
 func loadHyperConnection(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string, withInjection bool, cfg *Config) (*hyperConnection, error) {
@@ -50,6 +47,9 @@ func loadHyperConnection(linears model.LinearFactory, tensors map[string]*mlx.Ar
 	if withInjection {
 		if h.BlockInject, err = requiredLinear(linears, prefix+".block_inject_weight"); err != nil {
 			return nil, err
+		}
+		if outputs := h.BlockInject.OutputDim(); outputs != cfg.HCCount {
+			return nil, fmt.Errorf("%s.block_inject_weight has %d outputs, want %d", prefix, outputs, cfg.HCCount)
 		}
 		if packed := packHyperConnectionInput(h.InputMixDown, h.BlockInject); packed != nil {
 			h.PackedInput = packed
@@ -134,102 +134,78 @@ func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array,
 }
 
 // PrepareNormed is Prepare for a residual whose stream norm is already
-// computed, as InjectNorm returns it. Where the shapes fit, the down
-// projection applies the silu and the up projection the stream mix in their
-// epilogues, two launches instead of four.
+// computed, as InjectNorm returns it. The down projection can apply
+// SiLU directly while preserving the packed inject logits.
 func (h *hyperConnection) PrepareNormed(residual, normed *mlx.Array, cfg *Config) (*mlx.Array, hyperConnectionState) {
-	dims := residual.Dims()
-	B, L := int32(dims[0]), int32(dims[1])
-	if normed.Dim(normed.NumDims()-1) != int(cfg.HCCount*cfg.HiddenSize) {
-		// The stream norm leaves [B, L, S, D]; the projections and the stream
-		// kernels below read the same memory flat.
-		normed = mlx.Reshape(normed, B, L, cfg.HCCount*cfg.HiddenSize)
-	}
 	state := hyperConnectionState{residual: residual, normed: normed}
 	count := float32(cfg.HCCount)
 	var mixHidden *mlx.Array
 	if h.PackedInput != nil {
-		if packed, silu := mxfp8ProjectSiLU(h.PackedInput, normed, count, int(h.MixDownDim)); packed != nil {
-			state.packed, state.packedWidth = packed, packed.Dim(2)
-			state.inject = packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(int(h.MixDownDim), mlx.End))
-			mixHidden = silu
-		}
-	} else if _, silu := mxfp8ProjectSiLU(h.InputMixDown, normed, count, int(h.MixDownDim)); silu != nil {
-		mixHidden = silu
+		state.packed, mixHidden = mxfp8ProjectSiLU(h.PackedInput, normed, count, int(h.MixDownDim))
+	} else {
+		_, mixHidden = mxfp8ProjectSiLU(h.InputMixDown, normed, count, int(h.MixDownDim))
 	}
 	if mixHidden == nil {
 		// Graph path, the reference for the fused epilogues.
 		var down *mlx.Array
 		if h.PackedInput != nil {
-			packed := mxfp8Project(h.PackedInput, normed)
-			down = packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(h.MixDownDim)))
-			state.inject = packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(int(h.MixDownDim), mlx.End))
-			state.packed, state.packedWidth = packed, packed.Dim(2)
+			state.packed = mxfp8Project(h.PackedInput, normed)
+			down = state.packed.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(h.MixDownDim)))
 		} else {
 			down = mxfp8Project(h.InputMixDown, normed)
 		}
 		mixHidden = hyperConnectionSiLU(down, h.countFor(down.DType()))
 	}
-	if branch := hcUpMix(h.InputMixUp, mixHidden, normed, int(cfg.HCCount), int(cfg.HiddenSize), count); branch != nil {
-		return branch, state
-	}
 	mix := mxfp8Project(h.InputMixUp, mixHidden)
 	if branch := hcMix(normed, mix, int(cfg.HCCount), int(cfg.HiddenSize)); branch != nil {
 		return branch, state
 	}
+	B, L := int32(residual.Dim(0)), int32(residual.Dim(1))
 	mix = mlx.Reshape(mix, B, L, cfg.HCCount, cfg.HiddenSize)
 	return hyperConnectionMix(mlx.Reshape(normed, B, L, cfg.HCCount, cfg.HiddenSize), mix, h.countFor(mixHidden.DType())), state
-}
-
-// injectLogits returns the per-stream inject logits — the packed projection
-// output as it arrives, else a dedicated projection — and the logits' offset
-// within each row. The inject kernels read them flat over the rows.
-func (h *hyperConnection) injectLogits(state hyperConnectionState, cfg *Config) (*mlx.Array, int, int) {
-	if state.packed != nil {
-		return state.packed, state.packedWidth, int(h.MixDownDim)
-	}
-	logits := state.inject
-	if logits == nil {
-		logits = h.BlockInject.Forward(state.normed)
-	}
-	return logits, int(cfg.HCCount), 0
 }
 
 // Inject broadcasts one branch result back into the residual streams. The
 // public HC post-connection uses 2*sigmoid so an untrained coefficient is one;
 // block_inject_weight has exactly one dynamic coefficient per stream.
 func (h *hyperConnection) Inject(state hyperConnectionState, branch *mlx.Array, cfg *Config) *mlx.Array {
-	logits, stride, offset := h.injectLogits(state, cfg)
-	if out := hcInject(state.residual, branch, logits, int(cfg.HCCount), int(cfg.HiddenSize), stride, offset); out != nil {
-		return out
-	}
-	return h.injectGraph(state, branch, cfg)
+	residual, _ := h.InjectNorm(state, branch, nil, cfg)
+	return residual
 }
 
-// InjectNorm is Inject followed by next's stream norm of the result, in one
-// launch where the kernel takes the shapes.
+// InjectNorm also normalizes the updated residual when next is non-nil.
+// Both kernels read the packed projection directly. Only the graph needs
+// a separate view of the injection logits.
 func (h *hyperConnection) InjectNorm(state hyperConnectionState, branch *mlx.Array, next *streamRMSNorm, cfg *Config) (residual, normed *mlx.Array) {
-	logits, stride, offset := h.injectLogits(state, cfg)
-	out, norm := hcInjectNorm(state.residual, branch, logits, int(cfg.HCCount), int(cfg.HiddenSize),
-		stride, offset, next.Weight, cfg.RMSNormEps)
-	if out != nil {
-		return out, norm
-	}
-	residual = h.Inject(state, branch, cfg)
-	return residual, next.Forward(residual, cfg.RMSNormEps)
-}
-
-// injectGraph is Inject's graph path, the reference for the fused kernels.
-func (h *hyperConnection) injectGraph(state hyperConnectionState, branch *mlx.Array, cfg *Config) *mlx.Array {
-	dims := branch.Dims()
-	B, L := int32(dims[0]), int32(dims[1])
-	logits := state.inject
+	streams, hidden := int(cfg.HCCount), int(cfg.HiddenSize)
+	logits := state.packed
+	stride, offset := streams, 0
 	if logits == nil {
 		logits = h.BlockInject.Forward(state.normed)
+	} else {
+		stride, offset = logits.Dim(-1), int(h.MixDownDim)
 	}
-	residual := mlx.Reshape(state.residual, B, L, cfg.HCCount, cfg.HiddenSize)
-	out := hyperConnectionInject(residual, branch, logits, h.countFor(logits.DType()))[0]
-	return mlx.Reshape(out, B, L, cfg.HCCount*cfg.HiddenSize)
+	if next != nil {
+		residual, normed = hcInjectNorm(state.residual, branch, logits, streams, hidden,
+			stride, offset, next.Weight, cfg.RMSNormEps)
+		if residual != nil {
+			return residual, normed
+		}
+	}
+	residual = hcInject(state.residual, branch, logits, streams, hidden, stride, offset)
+	if residual == nil {
+		if state.packed != nil {
+			logits = logits.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(offset, mlx.End))
+		}
+		B, L := int32(branch.Dim(0)), int32(branch.Dim(1))
+		x := mlx.Reshape(state.residual, B, L, cfg.HCCount, cfg.HiddenSize)
+		out := hyperConnectionInject(x, branch, logits, h.countFor(logits.DType()))[0]
+		residual = mlx.Reshape(out, B, L, cfg.HCCount*cfg.HiddenSize)
+	}
+	if next != nil {
+		normed = next.Forward(residual, cfg.RMSNormEps)
+	}
+	return residual, normed
 }
 
 // countFor is the load-time stream-count constant in dtype. A model whose

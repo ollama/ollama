@@ -71,8 +71,8 @@ var linearAttentionOutputGate = mlx.Compile2(
 
 // project computes one forward's qkv and z projections and the concatenated
 // beta/alpha projection, which all read x: one rows launch that writes the
-// beta/alpha pair into a single buffer when every weight is MXFP8 or
-// unquantized BF16, per weight through mxfp8Project otherwise.
+// beta/alpha pair into a single buffer when every weight is MXFP8, or per
+// weight otherwise.
 func (a *linearAttention) project(x *mlx.Array) (qkv, z, ba *mlx.Array) {
 	slots := [4]*mxfp8RowsSlot{
 		rowsSlot(a.QKV, 0, 0),

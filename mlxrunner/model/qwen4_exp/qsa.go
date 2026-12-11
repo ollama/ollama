@@ -61,8 +61,8 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 }
 
 // project computes one forward's query/gate, key, value and indexer
-// projections, which all read x: one rows launch when every weight is MXFP8
-// or unquantized BF16, per weight through mxfp8Project otherwise.
+// projections, which all read x: one rows launch when every weight is MXFP8,
+// or per weight otherwise.
 func (a *fullAttention) project(x *mlx.Array) (qg, k, v, index *mlx.Array) {
 	slots := [4]*mxfp8RowsSlot{
 		rowsSlot(a.QProj, 0, 0),

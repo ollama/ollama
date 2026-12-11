@@ -18,111 +18,130 @@ const hcActivationMetal = mlxSigmoidMetal + `
 // divide, the sigmoid and the product each round to bf16.
 template <typename T>
 inline T mlx_silu(T x, float count) {
-    T a = T(float(x) / count);
+    T a = T(float(x) / float(T(count)));
     return T(float(a) * float(mlx_sigmoid<T>(float(a))));
 }
 `
 
-// hcUpMix is the connection's up projection with its stream mix folded into
-// the epilogue: x [B, L, inputs] in BF16 against an MXFP8 weight [streams *
-// hidden, inputs] whose output column s * hidden + j gates stream s of normed
-// [B, L, streams*hidden], so branch holds sum(normed * sigmoid(mix)) /
-// streams per row and hidden offset, as hcMix computes from a materialized
-// mix. It returns x's shape with the last dimension replaced by hidden, in
-// BF16, or nil when the Metal kernel cannot take the inputs: the kernel reads
-// the rows flat, which the caller's reshape used to materialize.
-func hcUpMix(l nn.LinearLayer, x, normed *mlx.Array, streams, hidden int, count float32) *mlx.Array {
-	q := mxfp8Linear(l)
-	if q == nil || !mlx.MetalIsAvailable() || x.NumDims() != 2 && x.NumDims() != 3 || x.DType() != mlx.DTypeBFloat16 ||
-		normed.NumDims() != 2 && normed.NumDims() != 3 || normed.DType() != mlx.DTypeBFloat16 {
-		return nil
+// hcStreamRows checks the flat stream layout before sizing the grid. The
+// output shape keeps the leading dimensions, so a matching total size alone
+// cannot establish how many rows the kernel can write.
+func hcStreamRows(x *mlx.Array, streams, hidden int) int {
+	// Float16 sigmoid and arithmetic round differently in the MLX graph.
+	if dtype := x.DType(); dtype != mlx.DTypeBFloat16 && dtype != mlx.DTypeFloat32 {
+		return 0
 	}
-	dims := x.Dims()
-	inputs := dims[len(dims)-1]
-	rows := x.Size() / inputs
-	outputs := streams * hidden
-	blocks := inputs / 32
-	if normed.Size() != rows*outputs || rows < 1 || rows > 32 || hidden < 8 || hidden%8 != 0 || streams < 1 || streams > 32 ||
-		inputs%32 != 0 || blocks < 1 || q.Weight.Dim(0) != outputs || q.Weight.Dim(1) != inputs/4 ||
-		q.Scales.NumDims() != 2 || q.Scales.Dim(0) != outputs || q.Scales.Dim(1) != blocks {
-		return nil
+	if x.NumDims() != 2 && x.NumDims() != 3 || streams < 1 || hidden < 1 ||
+		streams > math.MaxInt32/hidden || x.Dim(-1) != streams*hidden {
+		return 0
 	}
-	// One threadgroup per 8 hidden columns, its streams SIMD groups the
-	// streams' mix tiles of those columns: the same geometry as the plain up
-	// projection's launch, so the fold costs no occupancy.
-	out, ok := hcUpMixKernel.ApplyMetal(mlx.KernelLaunch{
-		Inputs: []*mlx.Array{x, q.Weight, q.Scales, normed},
-		DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: mlx.DTypeBFloat16}},
-		Ints: []mlx.KernelIntArg{
-			{Name: "Rank", Value: x.NumDims()},
-			{Name: "RowTiles", Value: (rows + 7) / 8},
-			{Name: "Inputs", Value: inputs},
-			{Name: "Streams", Value: streams},
-			{Name: "Hidden", Value: hidden},
-			{Name: "CountBits", Value: int(math.Float32bits(count))},
-		},
-		Outputs:     []mlx.KernelOutput{{Name: "branch", Shape: kernelTailShape(x, hidden), DType: mlx.DTypeBFloat16}},
-		Grid:        [3]int{hidden / 8 * 32 * streams, 1, 1},
-		ThreadGroup: [3]int{32 * streams, 1, 1},
-	})
-	if !ok {
-		return nil
-	}
-	return out[0]
+	return x.Size() / (streams * hidden)
 }
 
-var hcUpMixKernel = mlx.NewKernel(mlx.KernelSpec{
-	Name:    "qwen4_exp_hc_up_mix",
-	Inputs:  []string{"x", "weight", "scales", "normed"},
-	Outputs: []string{"branch"},
-	Metal: mlx.KernelSource{Header: mxfp8MMACore + hcActivationMetal, Source: `
-uint rows = (Rank == 3) ? uint(x_shape[0]) * uint(x_shape[1]) : uint(x_shape[0]);
-uint sg = simdgroup_index_in_threadgroup;
-uint hb = threadgroup_position_in_grid.x;
-uint tile = sg * (Hidden / 8) + hb;
-threadgroup float partial[Streams][RowTiles * 2][32];
-float c[RowTiles * 2];
-uint fm, fn;
-uint lane = thread_index_in_simdgroup;
-mxfp8_mma_tile<T, RowTiles, Inputs, Streams * Hidden, 1>(x, rows, weight, scales, tile, sg, lane, partial[0][0], c, fm, fn);
-uint j = hb * 8 + fm;
-float fcount = as_type<float>(uint(CountBits));
+// mxfp8ProjectSiLU keeps the packed projection for the inject logits and
+// writes the activated head from the same rounded BF16 values.
+func mxfp8ProjectSiLU(l nn.LinearLayer, x *mlx.Array, count float32, siluWidth int) (raw, silu *mlx.Array) {
+	q := mxfp8Linear(l)
+	if q == nil {
+		return nil, nil
+	}
+	rows := mxfp8ProjectionShape(x, q.Weight, q.Scales)
+	outputs := q.Weight.Dim(0)
+	if rows == 0 || x.Dim(-1) > 8192 || siluWidth < 1 || siluWidth > outputs || x.Dim(-1) >= 1024 && outputs >= 1024 {
+		return nil, nil
+	}
+	// One threadgroup per column, at most 8 KiB of unscaled dots
+	// (8 rows by 256 blocks) in threadgroup memory.
+	const threads = 256
+	out, ok := hcDownKernel.ApplyMetal(mlx.KernelLaunch{
+		Inputs: []*mlx.Array{x, q.Weight, q.Scales},
+		DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: mlx.DTypeBFloat16}},
+		Ints: []mlx.KernelIntArg{
+			{Name: "Rows", Value: rows},
+			{Name: "Inputs", Value: x.Dim(-1)},
+			{Name: "Outputs", Value: outputs},
+			{Name: "Threads", Value: threads},
+			{Name: "SiluWidth", Value: siluWidth},
+			{Name: "CountBits", Value: int(math.Float32bits(count))},
+		},
+		Outputs: []mlx.KernelOutput{
+			{Name: "out", Shape: kernelTailShape(x, outputs), DType: mlx.DTypeBFloat16},
+			{Name: "silu", Shape: kernelTailShape(x, siluWidth), DType: mlx.DTypeBFloat16},
+		},
+		Grid:        [3]int{outputs * threads, 1, 1},
+		ThreadGroup: [3]int{threads, 1, 1},
+	})
+	if !ok {
+		return nil, nil
+	}
+	return out[0], out[1]
+}
+
+var hcDownKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "qwen4_exp_hc_down",
+	Inputs:  []string{"x", "weight", "scales"},
+	Outputs: []string{"out", "silu"},
+	Metal: mlx.KernelSource{Header: mxfp8DotMetal + hcActivationMetal, Source: `
+constexpr uint Lanes = Rows == 1 ? 32 : 16;
+constexpr uint Width = Rows == 1 ? 8 : 32;
+constexpr uint Dots = Inputs / Width;
+uint col = threadgroup_position_in_grid.x;
+uint t = thread_index_in_threadgroup;
+threadgroup float parts[Rows][Dots];
+for (uint i = t; i < Dots; i += Threads) {
+    float v[Rows] = {};
 #pragma unroll
-for (uint i = 0; i < RowTiles * 2; ++i) {
-    uint m = (i / 2) * 8 + fn + (i % 2);
-    // The gate rounds to bf16 as the up projection's output would, and each
-    // product as the graph's multiply does.
-    T gate = mlx_sigmoid<T>(float(T(c[i])));
-    T nv = normed[(min(m, rows - 1) * Streams + sg) * Hidden + j];
-    partial[sg][i][lane] = float(T(float(nv) * float(gate)));
+    for (uint j = 0; j < Width / 4; ++j) {
+        uint k = i * Width / 4 + j;
+        float4 w = e4m3_values(weight[size_t(col) * (Inputs / 4) + k]);
+#pragma unroll
+        for (uint r = 0; r < Rows; ++r) {
+            float4 a = bf16_values(x + r * Inputs + 4 * k);
+            v[r] = add_products<Rows>(v[r], a, w);
+        }
+    }
+#pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+        parts[r][i] = v[r];
+    }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-// The stream sum accumulates in bf16 like the graph's, each SIMD group
-// reducing its share of the row tiles, then divides by the stream count.
-for (uint i = sg; i < RowTiles * 2; i += Streams) {
-    uint m = (i / 2) * 8 + fn + (i % 2);
-    if (m >= rows) {
-        continue;
+// All independent dots are ready. Sum them in the same lane order as
+// the stock projection, regardless of how many threads computed them.
+uint r = t / Lanes;
+if (r < Rows) {
+    uint slot = t % Lanes;
+    float value = 0.0f;
+#pragma unroll
+    for (uint i = slot; i < Dots; i += Lanes) {
+        float scale = mxfp8_scale(scales[size_t(col) * (Inputs / 32) + i * Width / 32]);
+        value = add_scaled_dot<Rows>(value, parts[r][i], scale);
     }
-    T sum = T(partial[0][i][lane]);
-    for (uint s = 1; s < Streams; ++s) {
-        sum = T(float(sum) + partial[s][i][lane]);
+    value = reduce_projection<Rows>(value);
+    if (slot == 0) {
+        T down = T(value);
+        out[r * Outputs + col] = down;
+        if (col < SiluWidth) {
+            silu[r * SiluWidth + col] = mlx_silu<T>(down, as_type<float>(uint(CountBits)));
+        }
     }
-    branch[m * Hidden + j] = T(float(sum) / fcount);
 }
 `},
 })
 
 // hcMix is a connection's branch input: the streams of normed
 // [B, L, streams*hidden], each gated by sigmoid(mix of the same shape),
-// averaged over the S streams. It returns [B, L, hidden] in normed's dtype, or
-// nil when the Metal kernel cannot take the inputs.
+// averaged over the S streams. Each step rounds to normed's dtype in the
+// graph's order. It returns [B, L, hidden] in normed's dtype, or nil when the Metal
+// kernel cannot take the inputs.
 func hcMix(normed, mix *mlx.Array, streams, hidden int) *mlx.Array {
-	if !mlx.MetalIsAvailable() || normed.NumDims() != 2 && normed.NumDims() != 3 || mix.NumDims() != 2 && mix.NumDims() != 3 {
+	// MLX skips the sum for one stream (preserving negative zero) and
+	// groups streams eight apart for larger reductions.
+	if streams < 2 || streams > 8 || !mlx.MetalIsAvailable() {
 		return nil
 	}
-	rows := normed.Size() / (streams * hidden)
-	if mix.Size() != normed.Size() || rows < 1 {
+	rows := hcStreamRows(normed, streams, hidden)
+	if rows < 1 || mix.DType() != normed.DType() || hcStreamRows(mix, streams, hidden) != rows {
 		return nil
 	}
 	out, ok := hcMixKernel.ApplyMetal(mlx.KernelLaunch{
@@ -143,19 +162,34 @@ var hcMixKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "qwen4_exp_hc_mix",
 	Inputs:  []string{"normed", "mix"},
 	Outputs: []string{"branch"},
-	Metal: mlx.KernelSource{Source: `
+	Metal: mlx.KernelSource{Header: mlxSigmoidMetal, Source: `
 uint j = thread_position_in_grid.x, row = thread_position_in_grid.y;
 if (j >= Hidden) {
     return;
 }
-float acc = 0.0f;
+T sum = T(0.0f);
 for (uint s = 0; s < Streams; ++s) {
     uint i = (row * Streams + s) * Hidden + j;
-    acc += float(normed[i]) / (1.0f + metal::precise::exp(-float(mix[i])));
+    T gated = T(float(normed[i]) * float(mlx_sigmoid<T>(float(mix[i]))));
+    sum = T(float(sum) + float(gated));
 }
-branch[row * Hidden + j] = T(acc / float(Streams));
+branch[row * Hidden + j] = T(float(sum) / float(Streams));
 `},
 })
+
+// hcInjectRows requires one logit per stream within each packed row.
+func hcInjectRows(residual, branch, logits *mlx.Array, streams, hidden, stride, offset int) int {
+	// Above 256 the stream count can round when stored as BF16. Leave
+	// those counts to the graph, which uses the model's typed scalar.
+	if streams > 256 || !mlx.MetalIsAvailable() || stride < streams || stride > math.MaxInt32 || offset < 0 || offset > stride-streams {
+		return 0
+	}
+	rows := hcStreamRows(residual, streams, hidden)
+	if rows < 1 || branch.DType() != residual.DType() || logits.DType() != residual.DType() || branch.Size() != rows*hidden || logits.Size() != rows*stride {
+		return 0
+	}
+	return rows
+}
 
 // hcInject adds a branch result back into the residual streams: residual
 // [rows, S, H] plus 2*sigmoid(logit/S) times branch [rows, H], where each
@@ -166,11 +200,8 @@ branch[row * Hidden + j] = T(acc / float(Streams));
 // arrive; it returns the residual's shape. streamCount and hidden come as
 // parameters, not from the arrays' dimensions.
 func hcInject(residual, branch, logits *mlx.Array, streamCount, hidden, logitStride, logitOffset int) *mlx.Array {
-	if !mlx.MetalIsAvailable() || residual.NumDims() != 2 && residual.NumDims() != 3 {
-		return nil
-	}
-	rows := residual.Size() / (streamCount * hidden)
-	if rows < 1 || branch.Size() != rows*hidden || logits.Size() != rows*logitStride {
+	rows := hcInjectRows(residual, branch, logits, streamCount, hidden, logitStride, logitOffset)
+	if rows == 0 {
 		return nil
 	}
 	out, ok := hcInjectKernel.ApplyMetal(mlx.KernelLaunch{
@@ -192,9 +223,18 @@ func hcInject(residual, branch, logits *mlx.Array, streamCount, hidden, logitStr
 	return out[0]
 }
 
-const hcInjectWeight = `
+// The graph rounds the sigmoid and the weighted branch before adding
+// the residual. A rounding error near cancellation can dominate the norm.
+const hcInjectWeight = mlxSigmoidMetal + `
+template <typename T>
 inline float hc_inject_weight(float logit, float streams) {
-    return 2.0f / (1.0f + metal::precise::exp(-logit / streams));
+    return 2.0f * float(mlx_sigmoid<T>(logit / streams));
+}
+
+template <typename T>
+inline T hc_update(T residual, T branch, float weight) {
+    T update = T(weight * float(branch));
+    return T(float(residual) + float(update));
 }
 `
 
@@ -208,8 +248,9 @@ if (i >= Streams * Hidden) {
     return;
 }
 uint s = i / Hidden, j = i % Hidden;
-float w = hc_inject_weight(float(logits[row * LogitStride + LogitOffset + s]), float(Streams));
-out[row * Streams * Hidden + i] = T(float(residual[row * Streams * Hidden + i]) + w * float(branch[row * Hidden + j]));
+float w = hc_inject_weight<T>(float(logits[row * LogitStride + LogitOffset + s]), float(Streams));
+uint index = row * Streams * Hidden + i;
+out[index] = hc_update<T>(residual[index], branch[row * Hidden + j], w);
 `},
 })
 
@@ -219,13 +260,11 @@ out[row * Streams * Hidden + i] = T(float(residual[row * Streams * Hidden + i]) 
 // hcInjectNorm reads the same flat inputs as hcInject and returns both the
 // injected residual and its stream norm in the residual's shape.
 func hcInjectNorm(residual, branch, logits *mlx.Array, streamCount, hidden, logitStride, logitOffset int, weight *mlx.Array, eps float32) (*mlx.Array, *mlx.Array) {
-	if !mlx.MetalIsAvailable() || residual.NumDims() != 2 && residual.NumDims() != 3 {
-		return nil, nil
-	}
-	rows := residual.Size() / (streamCount * hidden)
-	const threads = 256
-	if rows < 1 || hidden%threads != 0 || weight.Size() != streamCount*hidden ||
-		branch.Size() != rows*hidden || logits.Size() != rows*logitStride {
+	rows := hcInjectRows(residual, branch, logits, streamCount, hidden, logitStride, logitOffset)
+	// Match StreamRMSNorm’s four adjacent values per lane.
+	threads := hidden / 4
+	if rows == 0 || hidden%256 != 0 || threads > 512 || weight.Size() != streamCount*hidden ||
+		weight.DType() != mlx.DTypeFloat32 && weight.DType() != mlx.DTypeBFloat16 {
 		return nil, nil
 	}
 	shape := kernelTailShape(residual, streamCount*hidden)
@@ -258,17 +297,18 @@ var hcInjectNormKernel = mlx.NewKernel(mlx.KernelSpec{
 	Inputs:  []string{"residual", "branch", "logits", "weight"},
 	Outputs: []string{"out", "normed"},
 	Metal: mlx.KernelSource{Header: hcInjectWeight, Source: `
+#pragma clang fp contract(off)
 uint t = thread_index_in_threadgroup;
 uint s = threadgroup_position_in_grid.y, row = threadgroup_position_in_grid.z;
 constexpr uint per = Hidden / Threads;
 uint base = (row * Streams + s) * Hidden;
-float w = hc_inject_weight(float(logits[row * LogitStride + LogitOffset + s]), float(Streams));
+float w = hc_inject_weight<T>(float(logits[row * LogitStride + LogitOffset + s]), float(Streams));
 float v[per];
 float square = 0.0f;
 for (uint k = 0; k < per; ++k) {
-    uint j = k * Threads + t;
+    uint j = t * per + k;
     // The norm reads the stored residual, as the unfused path does.
-    T stored = T(float(residual[base + j]) + w * float(branch[row * Hidden + j]));
+    T stored = hc_update<T>(residual[base + j], branch[row * Hidden + j], w);
     out[base + j] = stored;
     v[k] = float(stored);
     square += v[k] * v[k];
@@ -287,9 +327,9 @@ if (simdgroup_index_in_threadgroup == 0) {
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-float invRMS = metal::precise::rsqrt(partial[0] / float(Hidden) + as_type<float>(uint(EpsBits)));
+float invRMS = 1.0f / metal::precise::sqrt(partial[0] * (1.0f / float(Hidden)) + as_type<float>(uint(EpsBits)));
 for (uint k = 0; k < per; ++k) {
-    uint j = k * Threads + t;
+    uint j = t * per + k;
     normed[base + j] = T(v[k] * invRMS * float(weight[s * Hidden + j]));
 }
 `},

@@ -22,7 +22,3 @@ func (w mxfp8Weight) linear() *nn.QuantizedLinear {
 func stockMXFP8(x *mlx.Array, w mxfp8Weight) *mlx.Array {
 	return w.linear().Forward(x)
 }
-
-func mmaMXFP8(x *mlx.Array, w mxfp8Weight) *mlx.Array {
-	return mxfp8Project(w.linear(), x)
-}
