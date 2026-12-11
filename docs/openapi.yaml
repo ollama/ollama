@@ -1966,7 +1966,7 @@ paths:
       x-mint:
         href: /api/openai-chat-completions
         metadata:
-          title: Create an OpenAI chat completion
+          title: Create an OpenAI-compatible chat completion
           sidebarTitle: /v1/chat/completions
       requestBody:
         required: true
@@ -2099,7 +2099,7 @@ paths:
       x-mint:
         href: /api/openai-completions
         metadata:
-          title: Create an OpenAI text completion
+          title: Create an OpenAI-compatible text completion
           sidebarTitle: /v1/completions
       requestBody:
         required: true
@@ -2175,7 +2175,7 @@ paths:
       x-mint:
         href: /api/openai-responses
         metadata:
-          title: Create an OpenAI response
+          title: Create an OpenAI-compatible response
           sidebarTitle: /v1/responses
       requestBody:
         required: true
