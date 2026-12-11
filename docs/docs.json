@@ -274,6 +274,14 @@
               "/api/cloud-usage",
               "/api/balance"
             ]
+          },
+          {
+            "group": "OpenAI models and embeddings",
+            "pages": [
+              "GET /v1/models",
+              "GET /v1/models/{model}",
+              "POST /v1/embeddings"
+            ]
           }
         ]
       }
