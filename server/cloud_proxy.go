@@ -287,9 +287,6 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 }
 
-// abortCloudProxyResponse closes the client connection so that a response cut
-// off upstream is not mistaken for a complete one. gin refuses to hijack a
-// connection once the body has started, so hijack the underlying writer.
 func abortCloudProxyResponse(c *gin.Context) {
 	c.Writer.Flush()
 	w := http.ResponseWriter(c.Writer)
