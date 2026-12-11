@@ -25,6 +25,7 @@ import (
 	"github.com/ollama/ollama/parser"
 	"github.com/ollama/ollama/progress"
 	"github.com/ollama/ollama/types/model"
+	"github.com/ollama/ollama/version"
 )
 
 func TestRunThinkingNamesReachServer(t *testing.T) {
@@ -3335,6 +3336,49 @@ func TestPushProgressMessage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVersionHandler(t *testing.T) {
+	t.Run("prints server version when available", func(t *testing.T) {
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/version" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"version":"1.2.3"}`)
+		}))
+		t.Cleanup(mockServer.Close)
+		t.Setenv("OLLAMA_HOST", mockServer.URL)
+
+		cmd := &cobra.Command{}
+		cmd.SetContext(t.Context())
+
+		got := captureStdout(t, func() {
+			versionHandler(cmd, nil)
+		})
+
+		want := "ollama version is 1.2.3\nWarning: client version is " + version.Version + "\n"
+		if got != want {
+			t.Fatalf("output = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("prints local version when server is unavailable", func(t *testing.T) {
+		t.Setenv("OLLAMA_HOST", "http://127.0.0.1:65535")
+
+		cmd := &cobra.Command{}
+		cmd.SetContext(t.Context())
+
+		got := captureStdout(t, func() {
+			versionHandler(cmd, nil)
+		})
+
+		want := "Warning: could not connect to a running Ollama instance\nollama version is " + version.Version + "\n"
+		if got != want {
+			t.Fatalf("output = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestRunOptions_Copy_Independence(t *testing.T) {
