@@ -69,6 +69,7 @@ func TestIntegrationLookup(t *testing.T) {
 		{"droid", "droid", true, "Droid"},
 		{"dsh", "dsh", true, "DeepSeek Harness"},
 		{"deepseek harness alias", "deepseek-harness", true, "DeepSeek Harness"},
+		{"deepseek alias", "deepseek", true, "DeepSeek Harness"},
 		{"opencode", "opencode", true, "OpenCode"},
 		{"omp", "omp", true, "Oh My Pi"},
 		{"pool", "pool", true, "Poolside"},
