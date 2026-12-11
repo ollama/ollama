@@ -258,17 +258,12 @@
       {
         "tab": "API Reference",
         "openapi": "/openapi.yaml",
-        "groups": [
-          {
-            "group": "Guides",
-            "pages": [
-              "/api/introduction",
-              "/api/authentication",
-              "/api/streaming",
-              "/api/usage",
-              "/api/errors"
-            ]
-          },
+        "pages": [
+          "/api/introduction",
+          "/api/authentication",
+          "/api/streaming",
+          "/api/usage",
+          "/api/errors",
           {
             "group": "Ollama API",
             "pages": [
