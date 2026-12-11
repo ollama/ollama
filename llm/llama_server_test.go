@@ -4262,3 +4262,45 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryParsingWriterDraftModel(t *testing.T) {
+	// From a llama-server log with a separate draft model, with the draft's
+	// sizes changed so they differ from the main model's.
+	lines := []string{
+		"load_tensors: offloaded 25/25 layers to GPU\n",
+		"load_tensors:   CPU_Mapped model buffer size =   205.08 MiB\n",
+		"load_tensors:  MTL0_Mapped model buffer size =  1040.82 MiB\n",
+		"llama_kv_cache:       MTL0 KV buffer size =   384.00 MiB\n",
+		"sched_reserve:       MTL0 compute buffer size =   381.09 MiB\n",
+		"common_speculative_init_result: loading draft model '/models/draft.gguf'\n",
+		"load_tensors: offloaded 25/25 layers to GPU\n",
+		"load_tensors:   CPU_Mapped model buffer size =    50.00 MiB\n",
+		"load_tensors:  MTL0_Mapped model buffer size =   300.00 MiB\n",
+		"llama_kv_cache:       MTL0 KV buffer size =    96.00 MiB\n",
+		"sched_reserve:       MTL0 compute buffer size =   100.00 MiB\n",
+	}
+	gpuMiB := 1040.82 + 384 + 381.09 + 300 + 96 + 100
+	wantGPU := uint64(gpuMiB * 1024 * 1024)
+	wantTotal := uint64((gpuMiB + 205.08 + 50) * 1024 * 1024)
+
+	// Output can reach the writer in any chunking, so also send it at once.
+	for name, chunks := range map[string][]string{
+		"line by line": lines,
+		"one write":    {strings.Join(lines, "")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+			w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+			for _, chunk := range chunks {
+				w.Write([]byte(chunk))
+			}
+			near := func(got, want uint64) bool { return max(got, want)-min(got, want) <= 1024 }
+			if !near(runner.memGPU, wantGPU) {
+				t.Errorf("memGPU = %d, want %d", runner.memGPU, wantGPU)
+			}
+			if !near(runner.memTotal, wantTotal) {
+				t.Errorf("memTotal = %d, want %d", runner.memTotal, wantTotal)
+			}
+		})
+	}
+}
