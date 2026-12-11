@@ -63,6 +63,7 @@ type mockRunner struct {
 	Template      string
 	TemplateFn    func(context.Context, llm.ChatRequest) (string, error)
 	DetokenizeFn  func(context.Context, []int) (string, error)
+	EmbeddingFn   func(context.Context, string, [][]byte) ([]float32, int, error)
 	contextLength int
 }
 
@@ -97,6 +98,13 @@ func (m *mockRunner) Detokenize(ctx context.Context, tokens []int) (string, erro
 		return m.DetokenizeFn(ctx, tokens)
 	}
 	return "", nil
+}
+
+func (m *mockRunner) Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error) {
+	if m.EmbeddingFn != nil {
+		return m.EmbeddingFn(ctx, input, media)
+	}
+	return nil, 0, nil
 }
 
 func (mockRunner) Tokenize(_ context.Context, s string) (tokens []int, err error) {
@@ -306,6 +314,35 @@ func createMinimalGGUFModel(t *testing.T, s *Server, name string, kv gguftest.KV
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected status 200 creating model, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestEmbedHandlerUsesGGUFTokenizerSpecialTokenMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	mock := &mockRunner{
+		EmbeddingFn: func(context.Context, string, [][]byte) ([]float32, int, error) {
+			return []float32{1}, 8, nil
+		},
+	}
+	s := newServerWithMockRunner(t, mock)
+	createMinimalGGUFModel(t, s, "embed-special-tokens", gguftest.KV{
+		"llama.context_length":         uint32(8),
+		"tokenizer.ggml.bos_token_id":  int32(100),
+		"tokenizer.ggml.eos_token_id":  int32(101),
+		"tokenizer.ggml.add_bos_token": false,
+		"tokenizer.ggml.add_eos_token": false,
+	}, "", nil)
+
+	truncate := false
+	w := createRequest(t, s.EmbedHandler, api.EmbedRequest{
+		Model:    "embed-special-tokens",
+		Input:    "one two three four five six seven eight",
+		Truncate: &truncate,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
 	}
 }
 
