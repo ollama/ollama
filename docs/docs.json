@@ -256,6 +256,13 @@
             ]
           },
           {
+            "group": "Web tools",
+            "pages": [
+              "POST /api/web_search",
+              "POST /api/web_fetch"
+            ]
+          },
+          {
             "group": "Endpoints",
             "pages": [
               "POST /api/generate",
