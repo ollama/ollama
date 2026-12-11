@@ -397,7 +397,7 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 
 	req.Model = modelName
 	if draftQuantize != "" {
-		if len(req.DraftFiles) == 0 {
+		if len(req.DraftFiles) == 0 && req.Draft == "" {
 			return errors.New("--draft-quantize requires a DRAFT model")
 		}
 		return errors.New("draft quantization during create is only supported for safetensors imports; quantize GGUF draft models before importing")

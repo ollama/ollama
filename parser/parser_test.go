@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -85,6 +86,23 @@ DRAFT ./draft.gguf
 	require.NoError(t, err)
 	require.Len(t, req.DraftFiles, 1)
 	assert.Contains(t, req.DraftFiles, draft)
+}
+
+func TestCreateRequestDraftModelReference(t *testing.T) {
+	const ref = "hf.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF:Q4_K_M"
+
+	modelfile, err := ParseFile(strings.NewReader("FROM base\nDRAFT " + ref + "\n"))
+	require.NoError(t, err)
+
+	req, err := modelfile.CreateRequest(t.TempDir())
+	require.NoError(t, err)
+	require.Empty(t, req.DraftFiles)
+
+	data, err := json.Marshal(req)
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	assert.Equal(t, ref, decoded["draft"])
 }
 
 func TestCreateRequestDraftRejectsSameFile(t *testing.T) {

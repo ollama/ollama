@@ -571,6 +571,64 @@ func TestCreateModelRetainsSplitDraftGGUF(t *testing.T) {
 	}
 }
 
+func TestCreateHandlerDraftModelReference(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	makeModel := func(name string, tensor string) (model.Name, string) {
+		t.Helper()
+		_, digest := createBinFile(t, gguftest.KV{
+			"general.architecture": "llama",
+			"general.file_type":    uint32(gguf.FileTypeF32),
+		}, []*gguftest.Tensor{
+			{
+				Name:     tensor,
+				Type:     gguf.TensorTypeF32,
+				Shape:    []uint64{1, 1},
+				WriterTo: bytes.NewReader(make([]byte, 4)),
+			},
+		})
+		layers, err := ggufLayersWithMediaType(digest, "model.gguf", "", func(api.ProgressResponse) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		name = model.ParseName(name).String()
+		if err := createModel(t.Context(), api.CreateRequest{Model: name}, model.ParseName(name), layers, new(model.ConfigV2), func(api.ProgressResponse) {}); err != nil {
+			t.Fatal(err)
+		}
+		return model.ParseName(name), digest
+	}
+
+	baseName, _ := makeModel("test-draft-reference-base:latest", "blk.0.attn_q.weight")
+	draftName, draftDigest := makeModel("test-draft-reference-drafter:latest", "blk.0.attn_k.weight")
+
+	var s Server
+	w := createRequest(t, s.CreateHandler, map[string]any{
+		"model":  "test-draft-reference-result",
+		"from":   baseName.String(),
+		"draft":  draftName.String(),
+		"stream": false,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status code = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	created, err := GetModel("test-draft-reference-result:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Config.Draft == nil {
+		t.Fatal("draft config = nil, want model reference to be attached as a draft")
+	}
+	draftPath, err := manifest.BlobsPath(draftDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.DraftPath != draftPath {
+		t.Fatalf("draft path = %q, want %q", created.DraftPath, draftPath)
+	}
+}
+
 func TestCreateModelDoesNotGroupSplitGGUFsAcrossDirectories(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	firstDigest := createSplitGGUFShard(t, 0, 2, 2, "blk.0.attn_q.weight")

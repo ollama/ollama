@@ -45,6 +45,8 @@ var (
 	errNeitherFromOrFiles     = errors.New("neither 'from' or 'files' was specified")
 	errFilePath               = errors.New("file path must be relative")
 	errRemoteDraftUnsupported = errors.New("DRAFT cannot be used with remote models")
+	errDraftCloudUnsupported  = errors.New("DRAFT cannot reference a cloud model")
+	errDraftSourceConflict    = errors.New("DRAFT cannot specify both a model reference and local files")
 	errSafetensorsFrom        = errors.New("safetensors imports do not support FROM model overlays")
 	errInvalidSplitGGUF       = errors.New("invalid split GGUF")
 	errMixedModelTypes        = errors.New("mixed model file types")
@@ -112,7 +114,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if r.DraftQuantize != "" && len(r.DraftFiles) == 0 {
+	if r.DraftQuantize != "" && len(r.DraftFiles) == 0 && r.Draft == "" {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "--draft-quantize requires a DRAFT model"})
 		return
 	}
@@ -274,13 +276,35 @@ func (s *Server) CreateHandler(c *gin.Context) {
 			return
 		}
 
-		if remote && len(r.DraftFiles) > 0 {
+		if remote && (len(r.DraftFiles) > 0 || r.Draft != "") {
 			send(gin.H{"error": errRemoteDraftUnsupported.Error(), "status": http.StatusBadRequest})
 			return
 		}
 
 		var draftLayers []*modelLayer
-		if !remote && r.DraftFiles != nil {
+		if r.Draft != "" && len(r.DraftFiles) > 0 {
+			send(gin.H{"error": errDraftSourceConflict.Error(), "status": http.StatusBadRequest})
+			return
+		} else if r.Draft != "" {
+			draftRef, err := parseAndValidateModelRef(r.Draft)
+			if err != nil {
+				send(gin.H{"error": errtypes.InvalidModelNameErrMsg, "status": http.StatusBadRequest})
+				return
+			}
+			if draftRef.Source == modelSourceCloud {
+				send(gin.H{"error": errDraftCloudUnsupported.Error(), "status": http.StatusBadRequest})
+				return
+			}
+
+			ctx, cancel := context.WithCancel(c.Request.Context())
+			defer cancel()
+
+			draftLayers, err = parseDraftFromModel(ctx, draftRef.Name, fn)
+			if err != nil {
+				send(gin.H{"error": err.Error(), "status": http.StatusBadRequest})
+				return
+			}
+		} else if !remote && r.DraftFiles != nil {
 			draftLayers, err = convertDraftModelFromFiles(reqCtx, r.DraftFiles, fn)
 			if err != nil {
 				for _, badReq := range []error{errNoFilesProvided, errOnlyGGUFSupported, errUnknownType, errFilePath, errInvalidSplitGGUF, errMixedModelTypes, errAdaptersUnsupported} {
@@ -1073,7 +1097,7 @@ func validateCreateManifestListRequest(r api.CreateRequest) error {
 	}
 
 	switch {
-	case r.From != "", r.RemoteHost != "", len(r.Files) > 0, len(r.DraftFiles) > 0:
+	case r.From != "", r.RemoteHost != "", len(r.Files) > 0, len(r.DraftFiles) > 0, r.Draft != "":
 		return newManifestListRequestError("manifest list creation cannot be combined with model creation options")
 	case r.Template != "", r.System != "", r.License != nil, len(r.Parameters) > 0, len(r.Messages) > 0:
 		return newManifestListRequestError("manifest list creation cannot be combined with model creation options")
