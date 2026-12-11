@@ -166,6 +166,36 @@ func TestPlanPrequantizedModelOptNVFP4(t *testing.T) {
 	}
 }
 
+func TestPlanPrequantizedF8E4M3ScaleDtypes(t *testing.T) {
+	for _, scaleDtype := range []string{"U8", "F32"} {
+		t.Run(scaleDtype, func(t *testing.T) {
+			inv := newInventory(sourceModelConfig{}, map[string]string{
+				"l.weight":       "F8_E4M3",
+				"l.weight_scale": scaleDtype,
+			})
+			specs, err := Plan(inv, Classification{Kind: SourcePrequantized}, defaultQuantPolicy{})
+			if err != nil {
+				t.Fatalf("Plan() error = %v", err)
+			}
+			if len(specs) != 1 {
+				t.Fatalf("got %d specs %v, want 1", len(specs), specNames(specs))
+			}
+			w := specs[0]
+			if w.Name != "l.weight" || w.Metadata["quant_type"] != "mxfp8" || w.Metadata["group_size"] != "32" {
+				t.Fatalf("blob = %+v, want fused mxfp8 group_size=32", w)
+			}
+			weightIn, _ := inputByOutput(w, "l.weight")
+			if weightIn.Transform != TransformRepackFP8 || weightIn.OutDtype != "U32" || !slices.Equal(weightIn.OutShape, []int32{128, 32}) {
+				t.Errorf("weight input = %+v, want repack to U32 [128 32]", weightIn)
+			}
+			scaleIn, _ := inputByOutput(w, "l.weight.scale")
+			if scaleIn.Transform != TransformNone || scaleIn.OutDtype != "" {
+				t.Errorf("scale input = %+v, want pass-through", scaleIn)
+			}
+		})
+	}
+}
+
 func TestPlanPrequantizedModelOptExpertBank(t *testing.T) {
 	inv := newInventory(sourceModelConfig{Architectures: []string{"FlintForCausalLM"}}, map[string]string{
 		"model.layers.2.mlp.experts.0.gate_proj.weight":         "U32",
