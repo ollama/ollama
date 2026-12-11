@@ -60,6 +60,46 @@ func TestQwen35ParserXMLToolCall(t *testing.T) {
 	}
 }
 
+func TestQwen35ParserToolCallWithNULArgument(t *testing.T) {
+	parser := ParserForName("qwen3.5")
+	if parser == nil {
+		t.Fatal("expected qwen3.5 parser")
+	}
+
+	tools := []api.Tool{
+		{
+			Function: api.ToolFunction{
+				Name: "write",
+				Parameters: api.ToolFunctionParameters{
+					Properties: func() *api.ToolPropertiesMap {
+						props := api.NewToolPropertiesMap()
+						props.Set("content", api.ToolProperty{Type: api.PropertyType{"string"}})
+						return props
+					}(),
+				},
+			},
+		},
+	}
+
+	parser.Init(tools, nil, &api.ThinkValue{Value: false})
+	input := "<tool_call><function=write><parameter=content>hello\x00world</parameter></function></tool_call>"
+	_, _, calls, err := parser.Add(input, true)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(calls))
+	}
+	if calls[0].Function.Name != "write" {
+		t.Fatalf("expected tool name %q, got %q", "write", calls[0].Function.Name)
+	}
+
+	content, ok := calls[0].Function.Arguments.Get("content")
+	if !ok || content != "hello\uFFFDworld" {
+		t.Fatalf("expected content %q, got %v", "hello\uFFFDworld", content)
+	}
+}
+
 func TestQwen35ParserThinkingWithExplicitOpeningTag(t *testing.T) {
 	parser := ParserForName("qwen3.5")
 	if parser == nil {

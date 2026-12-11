@@ -283,7 +283,11 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 			}
 		}
 
-		toolCall.Function.Arguments.Set(parameter.Name, parseValue(parameter.Value, paramType))
+		// Remove one framing line ending at either end, now that XML no
+		// longer normalizes CR and CRLF. Leave interior line endings alone.
+		value := strings.TrimPrefix(strings.TrimPrefix(parameter.Value, "\r"), "\n")
+		value = strings.TrimSuffix(strings.TrimSuffix(value, "\n"), "\r")
+		toolCall.Function.Arguments.Set(parameter.Name, parseTypedToolValue(value, paramType))
 	}
 
 	return toolCall, nil
@@ -467,8 +471,8 @@ func transformToXML(raw string) string {
 	return out.String()
 }
 
-// escapeTextNode escapes XML character data without altering other characters
-// like newlines or tabs (which is why we don't use xml.EscapeText for this)
+// escapeTextNode escapes XML character data without normalizing line endings
+// or escaping tabs and line feeds.
 func escapeTextNode(sb *strings.Builder, s string) {
 	for _, r := range s {
 		switch r {
@@ -478,8 +482,29 @@ func escapeTextNode(sb *strings.Builder, s string) {
 			sb.WriteString("&lt;")
 		case '>':
 			sb.WriteString("&gt;")
+		case '\r':
+			// XML decoding normalizes literal CR and CRLF to LF.
+			sb.WriteString("&#13;")
 		default:
-			sb.WriteRune(r)
+			if isValidXMLChar(r) {
+				sb.WriteRune(r)
+			} else {
+				// Characters outside the XML 1.0 character range (such as NUL)
+				// cannot be represented, even as character references. Replace
+				// them with the Unicode replacement character, matching
+				// encoding/xml's handling of attribute values, so a single bad
+				// byte does not reject the entire tool call.
+				sb.WriteRune(unicode.ReplacementChar)
+			}
 		}
 	}
+}
+
+// isValidXMLChar reports whether r is allowed in XML 1.0 character data. This
+// mirrors encoding/xml's isInCharacterRange.
+func isValidXMLChar(r rune) bool {
+	return r == '\t' || r == '\n' || r == '\r' ||
+		(r >= 0x20 && r <= 0xD7FF) ||
+		(r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
 }
