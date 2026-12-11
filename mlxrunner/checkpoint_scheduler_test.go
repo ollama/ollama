@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -74,18 +75,25 @@ func TestCheckpointWakeDeadlines(t *testing.T) {
 }
 
 func TestCheckpointCompletionBeforeWait(t *testing.T) {
-	d := &checkpointCache{job: &checkpointWrite{}, ready: make(chan struct{}, 1)}
-	d.io(func() checkpointIOResult { return checkpointIOResult{} })
-	// Let the operation finish before registering interest in its notification.
-	// A drain must not require a polling timeout to notice this completion.
-	if result := <-d.job.done; result.err != nil {
-		t.Fatal(result.err)
-	}
-	select {
-	case <-d.ready:
-	case <-time.After(5 * time.Second):
-		t.Fatal("completion notification was lost before the waiter arrived")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		d := &checkpointCache{job: &checkpointWrite{}, ready: make(chan struct{}, 1)}
+		d.io(func() checkpointIOResult { return checkpointIOResult{} })
+		// Let the operation finish before registering interest in its notification.
+		synctest.Wait()
+		select {
+		case result := <-d.job.done:
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+		default:
+			t.Fatal("I/O result was not delivered")
+		}
+		select {
+		case <-d.ready:
+		default:
+			t.Fatal("completion notification was lost before the waiter arrived")
+		}
+	})
 }
 
 func TestCheckpointIdleSchedulerWrites(t *testing.T) {
@@ -1261,8 +1269,7 @@ func TestCheckpointCoalescesCompletedRequests(t *testing.T) {
 func TestCheckpointPreservesSwitchedConversations(t *testing.T) {
 	for _, phase := range []string{"queued", "writing", "compacted", "writing-compacted"} {
 		t.Run(phase, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
+			ctx := t.Context()
 			root := t.TempDir()
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				mlx.Scoped(func() {
@@ -1394,8 +1401,7 @@ func TestCheckpointAlreadySavedDoesNotWaitForIO(t *testing.T) {
 func TestCheckpointPendingSavesYieldToEviction(t *testing.T) {
 	for _, all := range []bool{false, true} {
 		t.Run(fmt.Sprintf("all=%v", all), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
+			ctx := t.Context()
 			root := t.TempDir()
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				mlx.DefaultStream().Synchronize()

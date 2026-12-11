@@ -220,7 +220,7 @@ func (t *Array) Float() float32 {
 // whose strides are not row-major (a broadcast, a transpose, a column slice)
 // is first copied through Contiguous; reading its buffer directly would skip
 // elements or run past the end of it.
-func readRowMajor[T int32 | float32](t *Array) []T {
+func readRowMajor[T int32 | int64 | float32](t *Array) []T {
 	out := make([]T, t.Size())
 	Eval(t)
 	var rowMajor C.bool
@@ -242,6 +242,13 @@ func (t *Array) Ints() []int32 {
 		panic(fmt.Sprintf("mlx: Ints requires DTypeInt32, got %v", dt))
 	}
 	return readRowMajor[int32](t)
+}
+
+func (t *Array) Int64s() []int64 {
+	if dt := t.DType(); dt != DTypeInt64 {
+		panic(fmt.Sprintf("mlx: Int64s requires DTypeInt64, got %v", dt))
+	}
+	return readRowMajor[int64](t)
 }
 
 func (t *Array) Floats() []float32 {
