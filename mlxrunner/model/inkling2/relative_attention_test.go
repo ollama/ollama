@@ -25,31 +25,60 @@ func TestRelativeAttentionSplitParts(t *testing.T) {
 	}
 }
 
-// The tuning ladder sizes partitions by history alone and stages keys only
-// for blocks of queries over long histories.
+// The ladder sizes partitions by history and query heads per KV head, and
+// stages keys only for blocks of queries over long histories; the per-key
+// kernel partitions as MLX's vector SDPA does.
 func TestRelativeSplitConfig(t *testing.T) {
+	var none *mlx.Kernel
 	for _, tc := range []struct {
-		arch             string
-		queries, visible int
-		kernel           *mlx.Kernel
-		parts            int
+		arch                      string
+		queries, visible, sharing int
+		kernel                    *mlx.Kernel
+		parts                     int
 	}{
-		{"applegpu_g17s", 1, 1024, relativeAttentionBlockPart, 32},
-		{"applegpu_g17s", 8, 4096, relativeAttentionBlockPart, 32},
-		{"applegpu_g17s", 8, 4097, relativeAttentionSharedPart, 64},
-		{"applegpu_g17s", 1, 16384, relativeAttentionBlockPart, 64},
-		{"applegpu_g17s", 4, 32768, relativeAttentionSharedPart, 128},
-		{"applegpu_g17d", 4, 32768, relativeAttentionPart, 128},
-		{"applegpu_g16s", 4, 32768, relativeAttentionSharedPart, 128},
-		{"applegpu_g15d", 4, 32768, relativeAttentionPart, 128},
-		{"applegpu_g14d", 1, 1024, relativeAttentionPart, 128},
-		{"applegpu_g18g", 1, 1024, relativeAttentionPart, 32},
+		{"applegpu_g17s", 1, 1024, 3, relativeAttentionBlockPart, 32},
+		{"applegpu_g17s", 8, 4096, 3, relativeAttentionBlockPart, 32},
+		{"applegpu_g17s", 8, 4097, 3, relativeAttentionSharedPart, 64},
+		{"applegpu_g17s", 1, 16384, 3, relativeAttentionBlockPart, 64},
+		{"applegpu_g17s", 4, 32768, 3, relativeAttentionSharedPart, 128},
+		{"applegpu_g17d", 4, 32768, 3, relativeAttentionPart, 128},
+		{"applegpu_g16s", 4, 32768, 3, relativeAttentionSharedPart, 128},
+		{"applegpu_g15d", 4, 32768, 3, relativeAttentionPart, 128},
+		{"applegpu_g14d", 1, 1024, 3, relativeAttentionPart, 128},
+		{"applegpu_g18g", 1, 1024, 3, relativeAttentionPart, 32},
+		// Inkling 2 Small: six query heads per KV head.
+		{"applegpu_g17d", 1, 16383, 6, relativeAttentionPart, 128},
+		{"applegpu_g17d", 1, 16384, 6, relativeAttentionPart, 512},
+		{"applegpu_g17d", 8, 65535, 6, relativeAttentionPart, 512},
+		{"applegpu_g17d", 1, 65536, 6, relativeAttentionPart, 1024},
+		{"applegpu_g15d", 1, 1024, 6, relativeAttentionPart, 128},
+		{"applegpu_g14s", 1, 1024, 6, relativeAttentionPart, 64},
+		{"applegpu_g14s", 1, 1025, 6, relativeAttentionPart, 128},
+		{"applegpu_g14s", 1, 8193, 6, relativeAttentionPart, 256},
+		{"applegpu_g14s", 1, 65537, 6, relativeAttentionPart, 1024},
+		{"applegpu_g18g", 1, 1024, 6, relativeAttentionPart, 64},
+		{"applegpu_g17s", 1, 4096, 6, none, 0},
+		// Other groupings MLX partitions differently.
+		{"applegpu_g17d", 1, 8193, 2, relativeAttentionPart, 256},
+		{"applegpu_g17d", 1, 8192, 2, relativeAttentionPart, 128},
+		{"applegpu_g18g", 1, 1024, 4, relativeAttentionPart, 64},
+		{"applegpu_g17d", 1, 16384, 5, relativeAttentionPart, 128},
+		{"applegpu_g14s", 1, 1025, 5, relativeAttentionPart, 128},
+		{"applegpu_g17d", 1, 65536, 8, relativeAttentionPart, 1024},
+		{"applegpu_g17s", 1, 4096, 5, none, 0},
+		{"applegpu_g17d", 1, 1024, 9, none, 0},
 	} {
 		base := relativeAttentionSplitParts(tc.arch)
-		kernel, parts := relativeSplitConfig(base, tc.queries, tc.visible, tc.arch)
+		kernel, parts := relativeSplitConfig(base, tc.queries, tc.visible, tc.sharing, tc.arch)
 		if kernel != tc.kernel || parts != tc.parts {
-			t.Errorf("%s, %d queries over %d keys: %s with %d parts, want %s with %d", tc.arch, tc.queries, tc.visible,
-				kernel.Spec().Name, parts, tc.kernel.Spec().Name, tc.parts)
+			name := func(k *mlx.Kernel) string {
+				if k == nil {
+					return "none"
+				}
+				return k.Spec().Name
+			}
+			t.Errorf("%s, %d queries over %d keys, %d heads per KV head: %s with %d parts, want %s with %d", tc.arch, tc.queries, tc.visible,
+				tc.sharing, name(kernel), parts, name(tc.kernel), tc.parts)
 		}
 	}
 }
@@ -65,12 +94,13 @@ const (
 
 // requireStockAttention compares a split result with stockRelativeAttention,
 // which runs MLX's single-query vector SDPA per query. From 1024 visible keys,
-// Ultra and Pro/Max GPUs split that SDPA into relativeAttentionParts()
-// partitions, so the per-key kernel at that count must match bit for bit;
-// anything else, including shorter histories MLX reads in one pass, within tol.
-func requireStockAttention(label string, got, want *mlx.Array, kernel *mlx.Kernel, parts, visible int, tol float64) error {
+// Ultra and Pro/Max GPUs split that SDPA into relativeVectorParts partitions,
+// so the per-key kernel at that count must match bit for bit; anything else,
+// including shorter histories MLX reads in one pass, within tol.
+func requireStockAttention(label string, got, want *mlx.Array, kernel *mlx.Kernel, parts, visible, sharing int, tol float64) error {
 	_, size := mlx.AppleGPU(mlx.KernelArchitecture())
-	if kernel == relativeAttentionPart && parts == relativeAttentionParts() && visible >= 1024 && (size == 'd' || size == 's') {
+	native := relativeVectorParts(relativeAttentionParts(), visible, sharing, size)
+	if kernel == relativeAttentionPart && parts == native && visible >= mlxTwoPassKeys && (size == 'd' || size == 's') {
 		tol = 0
 	}
 	return requireAbsolute(label, mlx.Contiguous(got, false), mlx.Contiguous(want, false), tol)
@@ -165,9 +195,9 @@ func TestRelativeAttentionLongHistories(t *testing.T) {
 						t.Fatalf("%d queries over %d keys declined", queries, keys)
 					}
 					want := stockRelativeAttention(q, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, 0, scale)
-					kernel, parts := relativeSplit(queries, keys)
+					kernel, parts := relativeSplit(queries, keys, 3)
 					label := fmt.Sprintf("%d queries over %d keys (%s, %d parts)", queries, keys, kernel.Spec().Name, parts)
-					if err := requireStockAttention(label, got, want, kernel, parts, keys, relativeAttentionFP32Tol); err != nil {
+					if err := requireStockAttention(label, got, want, kernel, parts, keys, miniSharing, relativeAttentionFP32Tol); err != nil {
 						t.Fatal(err)
 					}
 				})
@@ -205,13 +235,85 @@ func TestRelativeAttentionSplitKernels(t *testing.T) {
 							if got == nil {
 								t.Fatalf("%s: declined", label)
 							}
-							if err := requireStockAttention(label, got, want, kernel, parts, relativeAttentionVisible(k, tc.window), relativeAttentionFP32Tol); err != nil {
+							if err := requireStockAttention(label, got, want, kernel, parts, relativeAttentionVisible(k, tc.window), miniSharing, relativeAttentionFP32Tol); err != nil {
 								t.Fatal(err)
 							}
 						}
 					}
 				})
 			}
+		}
+	})
+}
+
+// Inkling 2 Small has six query heads per KV head. The per-key kernel at MLX's
+// partition count matches stock SDPA bit for bit, and devices unmeasured for
+// wide groups decline to the stock graph.
+func TestRelativeAttentionWideHeadGroups(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if relativeAttentionParts() == 0 {
+			t.Skip("requires an Apple GPU")
+		}
+		_, size := mlx.AppleGPU(mlx.KernelArchitecture())
+		scale := float32(1 / math.Sqrt(128))
+		for _, keys := range []int{1100, 9000, 20000, 70000} {
+			for _, queries := range []int{1, 3} {
+				mlx.Scoped(func() {
+					q, k, v, table, sink := relativeAttentionTestInputs(queries, keys, smallHeads, inkling2KVHeads, 128, 1024)
+					q = q.AsType(mlx.DTypeFloat32)
+					want := stockRelativeAttention(q, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, 0, scale)
+					parts := relativeVectorParts(relativeAttentionParts(), keys, 6, size)
+					label := fmt.Sprintf("per-key kernel, %d parts, %d queries over %d keys", parts, queries, keys)
+					got := relativeAttentionSplitMerge(relativeAttentionPart, parts, q, k, v, table, sink, 0, scale)
+					if got == nil {
+						t.Fatalf("%s: declined", label)
+					}
+					if err := requireStockAttention(label, got, want, relativeAttentionPart, parts, keys, smallSharing, relativeAttentionFP32Tol); err != nil {
+						t.Fatal(err)
+					}
+					kernel, _ := relativeSplit(queries, keys, smallSharing)
+					decoded := relativePositionAttention(q, k, v, table, sink, 0, scale)
+					if (decoded == nil) != (kernel == nil) {
+						t.Fatalf("%d queries over %d keys: decode ran %v, device split %v", queries, keys, decoded != nil, kernel != nil)
+					}
+					if decoded != nil {
+						if err := requireStockAttention("decode, "+label, decoded, want, kernel, parts, keys, smallSharing, relativeAttentionFP32Tol); err != nil {
+							t.Fatal(err)
+						}
+					}
+				})
+			}
+		}
+		// Verification blocks that straddle a partition-count change score each
+		// query exactly as single-token decode does.
+		for _, tc := range []struct{ queries, keys int }{{4, 16386}, {8, 16390}, {3, 65537}} {
+			mlx.Scoped(func() {
+				q, k, v, table, sink := relativeAttentionTestInputs(tc.queries, tc.keys, smallHeads, inkling2KVHeads, 128, 1024)
+				q = q.AsType(mlx.DTypeFloat32)
+				block := relativePositionAttention(q, k, v, table, sink, 0, scale)
+				if kernel, _ := relativeSplit(tc.queries, tc.keys, smallSharing); kernel == nil {
+					if block != nil {
+						t.Fatalf("%d queries over %d keys ran without a wide-group split", tc.queries, tc.keys)
+					}
+					return
+				}
+				if block == nil {
+					t.Fatalf("%d queries over %d keys declined", tc.queries, tc.keys)
+				}
+				first := tc.keys - tc.queries
+				for j := range tc.queries {
+					at := func(x *mlx.Array) *mlx.Array {
+						return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(j, j+1), mlx.Slice())
+					}
+					upTo := func(x *mlx.Array) *mlx.Array {
+						return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, first+j+1), mlx.Slice())
+					}
+					single := relativePositionAttention(at(q), upTo(k), upTo(v), at(table), at(sink), 0, scale)
+					if err := requireAbsolute(fmt.Sprintf("%d queries over %d keys, query %d", tc.queries, tc.keys, j), mlx.Contiguous(at(block), false), mlx.Contiguous(single, false), 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
 		}
 	})
 }
@@ -268,13 +370,13 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 		for _, width := range []int{1, 8} {
 			q, k, v, table, sink := relativeAttentionTestInputs(width, 1041, 24, 8, 128, 1024)
 			for _, window := range []int{0, 1024} {
-				kernel, parts := relativeSplit(width, relativeAttentionVisible(k, window))
+				kernel, parts := relativeSplit(width, relativeAttentionVisible(k, window), 3)
 				got := relativePositionAttention(q, k, v, table, sink, window, scale)
 				if got == nil {
 					t.Fatal("eligible route declined")
 				}
 				want := stockRelativeAttention(q, k, v, table, sink, window, scale)
-				if err := requireStockAttention(fmt.Sprintf("width %d window %d", width, window), got, want, kernel, parts, relativeAttentionVisible(k, window), relativeAttentionBF16Tol); err != nil {
+				if err := requireStockAttention(fmt.Sprintf("width %d window %d", width, window), got, want, kernel, parts, relativeAttentionVisible(k, window), miniSharing, relativeAttentionBF16Tol); err != nil {
 					t.Fatal(err)
 				}
 				query := q.AsType(mlx.DTypeFloat32)
@@ -283,7 +385,7 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 					t.Fatal("FP32 query requires an FP32 result")
 				}
 				want = stockRelativeAttention(query, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, window, scale)
-				if err := requireStockAttention("FP32 per-query attention", got, want, kernel, parts, relativeAttentionVisible(k, window), relativeAttentionFP32Tol); err != nil {
+				if err := requireStockAttention("FP32 per-query attention", got, want, kernel, parts, relativeAttentionVisible(k, window), miniSharing, relativeAttentionFP32Tol); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -302,9 +404,9 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 			if got == nil {
 				t.Fatal("short history declined")
 			}
-			kernel, parts := relativeSplit(width, 1023)
+			kernel, parts := relativeSplit(width, 1023, 3)
 			want := stockRelativeAttention(q, short(k), short(v), table, sink, 0, scale)
-			if err := requireStockAttention(fmt.Sprintf("width %d short history", width), got, want, kernel, parts, 1023, relativeAttentionBF16Tol); err != nil {
+			if err := requireStockAttention(fmt.Sprintf("width %d short history", width), got, want, kernel, parts, 1023, miniSharing, relativeAttentionBF16Tol); err != nil {
 				t.Fatal(err)
 			}
 			if width == 1 {
@@ -372,7 +474,7 @@ func TestRelativeAttentionReadsStridedInputs(t *testing.T) {
 				// Partial sums, their statistics and the output; copying K and V
 				// would add twice the window.
 				rows := 24 * tc.queries
-				_, parts := relativeSplit(tc.queries, relativeAttentionVisible(k, tc.window))
+				_, parts := relativeSplit(tc.queries, relativeAttentionVisible(k, tc.window), 3)
 				outputs := rows*parts*(128*4+8) + rows*128*4
 				if extra := peak - before - outputs; extra >= k.NumBytes() {
 					t.Fatalf("%d queries over %d keys allocated %d bytes beyond the outputs; window is %d bytes",
@@ -397,7 +499,7 @@ func TestRelativeAttentionReadsStridedInputs(t *testing.T) {
 				if got == nil {
 					t.Fatalf("%s kernel declined token-major keys", name)
 				}
-				if err := requireStockAttention(name+" kernel, token-major keys", got, want, kernel, parts, 1031, relativeAttentionFP32Tol); err != nil {
+				if err := requireStockAttention(name+" kernel, token-major keys", got, want, kernel, parts, 1031, miniSharing, relativeAttentionFP32Tol); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -405,7 +507,7 @@ func TestRelativeAttentionReadsStridedInputs(t *testing.T) {
 			if got == nil {
 				t.Fatal("eligible shape declined")
 			}
-			if err := requireStockAttention("token-major keys", got, want, nil, 0, 1031, relativeAttentionFP32Tol); err != nil {
+			if err := requireStockAttention("token-major keys", got, want, nil, 0, 1031, miniSharing, relativeAttentionFP32Tol); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -497,6 +599,61 @@ func TestRelativeAttentionGatedMatchesSeparateGate(t *testing.T) {
 	})
 }
 
+// Small's six heads per KV head through the gated merge: two requests whose
+// histories take different partition counts on Ultra GPUs each match their
+// separate merge and gate bit for bit.
+func TestRelativeAttentionGatedWideHeadGroups(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if relativeAttentionParts() == 0 {
+			t.Skip("requires an Apple GPU")
+		}
+		const heads, kvHeads, width = smallHeads, inkling2KVHeads, 128
+		lengths := [2]int{10000, 20000}
+		if kernel, _ := relativeSplit(1, lengths[0], heads/kvHeads); kernel == nil {
+			t.Skip("this GPU declines six heads per KV head")
+		}
+		scale := float32(1 / math.Sqrt(width))
+		for _, window := range []int{1024, 0} {
+			for _, queries := range []int{1, 4} {
+				mlx.Scoped(func() {
+					label := fmt.Sprintf("window %d, %d queries", window, queries)
+					var q, k, v, table, sink, separate []*mlx.Array
+					for _, history := range lengths {
+						rq, rk, rv, rt, rs := relativeAttentionTestInputs(queries, history, heads, kvHeads, width, 1024)
+						rq = rq.AsType(mlx.DTypeFloat32)
+						q, k, v, table, sink = append(q, rq), append(k, rk), append(v, rv), append(table, rt), append(sink, rs)
+						attended := relativePositionAttention(rq, rk, rv, rt, rs, window, scale)
+						if attended == nil {
+							t.Fatalf("%s: separate merge declined at %d keys", label, history)
+						}
+						separate = append(separate, attended.Transpose(0, 2, 1, 3).Reshape(1, queries, heads*width))
+					}
+					bits := make([]uint16, len(lengths)*queries*heads*width)
+					for i := range bits {
+						bits[i] = uint16(i * 40503)
+					}
+					gate := mlx.FromValues(bits, len(lengths), queries, heads*width).View(mlx.DTypeBFloat16)
+					want := mlx.Mul(mlx.Concatenate(separate, 0), gate.AsType(mlx.DTypeFloat32).Sigmoid()).AsType(mlx.DTypeBFloat16)
+					got := relativePositionAttentionGated(q, k, v, table, sink, gate, window, scale)
+					if got == nil {
+						t.Fatalf("%s: gated merge declined", label)
+					}
+					gotBits := mlx.Contiguous(got.View(mlx.DTypeUint16).AsType(mlx.DTypeInt32), false).Ints()
+					wantBits := mlx.Contiguous(want.View(mlx.DTypeUint16).AsType(mlx.DTypeInt32), false).Ints()
+					if len(gotBits) != len(wantBits) {
+						t.Fatalf("%s: %d values, want %d", label, len(gotBits), len(wantBits))
+					}
+					for i := range wantBits {
+						if gotBits[i] != wantBits[i] {
+							t.Fatalf("%s: value %d is %#04x, want %#04x", label, i, gotBits[i], wantBits[i])
+						}
+					}
+				})
+			}
+		}
+	})
+}
+
 func TestRelativeAttentionHeadGroups(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
@@ -515,9 +672,9 @@ func TestRelativeAttentionHeadGroups(t *testing.T) {
 					t.Fatal("eligible head group declined")
 				}
 				want := stockRelativeAttention(q, k, v, table, sink, tc.window, scale)
-				kernel, parts := relativeSplit(tc.queries, relativeAttentionVisible(k, tc.window))
+				kernel, parts := relativeSplit(tc.queries, relativeAttentionVisible(k, tc.window), tc.heads/tc.kvHeads)
 				label := fmt.Sprintf("heads %d/%d, queries %d, distances %d, window %d", tc.heads, tc.kvHeads, tc.queries, tc.distances, tc.window)
-				if err := requireStockAttention(label, got, want, kernel, parts, relativeAttentionVisible(k, tc.window), relativeAttentionBF16Tol); err != nil {
+				if err := requireStockAttention(label, got, want, kernel, parts, relativeAttentionVisible(k, tc.window), tc.heads/tc.kvHeads, relativeAttentionBF16Tol); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -574,6 +731,16 @@ func stockRelativeAttention(q, k, v, table, sink *mlx.Array, window int, scale f
 	}
 	return mlx.Concatenate(out, 2)
 }
+
+// Query heads over Inkling 2's KV heads, and the heads sharing each KV head.
+const (
+	miniHeads, smallHeads, inkling2KVHeads = 24, 48, 8
+	miniSharing, smallSharing              = miniHeads / inkling2KVHeads, smallHeads / inkling2KVHeads
+)
+
+// mlxTwoPassKeys is where MLX's vector SDPA starts splitting a query's keys
+// into partitions on Ultra and Pro/Max GPUs; shorter histories take one pass.
+const mlxTwoPassKeys = 1024
 
 func relativeAttentionTestInputs(queries, keys, heads, kvHeads, width, distances int) (q, k, v, table, sink *mlx.Array) {
 	// Leave unused capacity on both sides of each head's visible cache. The

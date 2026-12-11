@@ -57,7 +57,8 @@ func relativePositionAttention(q, k, v, table, sink *mlx.Array, window int, scal
 	if queries > 8 {
 		return relativeAttentionPrefill(q, k, v, table, sink, window, scale)
 	}
-	if m := relativeBlockSplit(queries, k.Dim(2), window); m > 0 {
+	sharing := q.Dim(1) / k.Dim(1)
+	if m := relativeBlockSplit(queries, k.Dim(2), window, sharing); m > 0 {
 		// The first m queries see histories that single-token decode splits
 		// into a different number of partitions; give them their own launch.
 		query := func(x *mlx.Array, from, to int) *mlx.Array {
@@ -71,7 +72,7 @@ func relativePositionAttention(q, k, v, table, sink *mlx.Array, window int, scal
 		}
 		return mlx.Concatenate([]*mlx.Array{early, late}, 2)
 	}
-	kernel, parts := relativeSplitFor(queries, k, window)
+	kernel, parts := relativeSplitFor(queries, k, window, sharing)
 	return relativeAttentionSplitMerge(kernel, parts, q, k, v, table, sink, window, scale)
 }
 
@@ -79,16 +80,16 @@ func relativePositionAttention(q, k, v, table, sink *mlx.Array, window int, scal
 // a different partition count than its last query when each is decoded alone,
 // or 0 when the whole block agrees. Partials depend only on a query's own keys
 // and the partition count, so a block that agrees matches single-token decode.
-func relativeBlockSplit(queries, keys, window int) int {
+func relativeBlockSplit(queries, keys, window, sharing int) int {
 	visible := func(n int) int {
 		if window > 0 {
 			return min(n, window)
 		}
 		return n
 	}
-	_, last := relativeSplit(1, visible(keys))
+	_, last := relativeSplit(1, visible(keys), sharing)
 	for j := range queries - 1 {
-		if _, parts := relativeSplit(1, visible(keys-(queries-1-j))); parts == last {
+		if _, parts := relativeSplit(1, visible(keys-(queries-1-j)), sharing); parts == last {
 			return j
 		}
 	}
@@ -142,7 +143,7 @@ func relativePositionAttentionGated(q, k, v, table, sink []*mlx.Array, gate *mlx
 		}
 		// A block that straddles a partition-count change takes the separate
 		// route, which splits it as single-token decode would.
-		if relativeBlockSplit(queries, k[i].Dim(2), window) > 0 {
+		if relativeBlockSplit(queries, k[i].Dim(2), window, heads/k[i].Dim(1)) > 0 {
 			return nil
 		}
 	}
@@ -151,7 +152,7 @@ func relativePositionAttentionGated(q, k, v, table, sink []*mlx.Array, gate *mlx
 	var inputs []*mlx.Array
 	parts := make([]int, 2)
 	for i := range requests {
-		kernel, p := relativeSplitFor(queries, k[i], window)
+		kernel, p := relativeSplitFor(queries, k[i], window, heads/k[i].Dim(1))
 		partials := relativeAttentionSplitPass(kernel, q[i], k[i], v[i], table[i], sink[i], window, scale, p)
 		if partials == nil {
 			return nil
@@ -207,20 +208,21 @@ func relativeAttentionVisible(k *mlx.Array, window int) int {
 }
 
 // relativeSplit returns this device's split-pass kernel and partition count
-// for a block of queries over visible keys (nil and zero where it has none).
-func relativeSplit(queries, visible int) (*mlx.Kernel, int) {
+// for queries over visible keys with sharing query heads per KV head (nil and
+// zero where it has none).
+func relativeSplit(queries, visible, sharing int) (*mlx.Kernel, int) {
 	base := relativeAttentionParts()
 	if base == 0 {
 		return nil, 0
 	}
-	return relativeSplitConfig(base, queries, visible, mlx.KernelArchitecture())
+	return relativeSplitConfig(base, queries, visible, sharing, mlx.KernelArchitecture())
 }
 
 // relativeSplitFor picks the split for a block of queries over k. The shared
 // kernel numbers key blocks from the start of the view the queries share, which
 // matches each query's single-token decode only without a window.
-func relativeSplitFor(queries int, k *mlx.Array, window int) (*mlx.Kernel, int) {
-	kernel, parts := relativeSplit(queries, relativeAttentionVisible(k, window))
+func relativeSplitFor(queries int, k *mlx.Array, window, sharing int) (*mlx.Kernel, int) {
+	kernel, parts := relativeSplit(queries, relativeAttentionVisible(k, window), sharing)
 	if window > 0 && kernel == relativeAttentionSharedPart {
 		kernel = relativeAttentionBlockPart
 	}
@@ -229,12 +231,19 @@ func relativeSplitFor(queries int, k *mlx.Array, window int) (*mlx.Kernel, int) 
 
 // relativeSplitConfig tunes the split pass by architecture generation, then
 // size class, then shape. base is the device's native partition count. The
-// partition count follows the block's visible keys, not its number of queries,
-// so a query's sums match single-token decode; relativePositionAttention splits
-// a block that crosses a history length where the count changes.
-func relativeSplitConfig(base, queries, visible int, architecture string) (*mlx.Kernel, int) {
+// partition count follows the visible keys and query heads per KV head, not
+// the number of queries, so a query's sums match single-token decode;
+// relativePositionAttention splits a block that crosses a history length where
+// the count changes.
+func relativeSplitConfig(base, queries, visible, sharing int, architecture string) (*mlx.Kernel, int) {
 	generation, size := mlx.AppleGPU(architecture)
+	if sharing < 1 || sharing > relativeMaxSharing {
+		return nil, 0
+	}
 	if generation >= 16 && size == 's' {
+		if sharing > relativeBlockedMaxSharing {
+			return nil, 0
+		}
 		// Pro and Max GPUs from M4: on M4 Pro and M5 Pro the blocked kernels
 		// were faster at every width and history. Staging keys for a block of
 		// queries paid off past 4K keys.
@@ -253,8 +262,65 @@ func relativeSplitConfig(base, queries, visible int, architecture string) (*mlx.
 	}
 	// M2 Ultra: the per-key kernel was faster. M3 Ultra was mixed with an earlier
 	// blocked version. Base GPUs and Pro/Max GPUs before M4 take the per-key
-	// kernel too, unmeasured.
-	return relativeAttentionPart, base
+	// kernel too, unmeasured. It partitions as MLX's vector SDPA would.
+	return relativeAttentionPart, relativeVectorParts(base, visible, sharing, size)
+}
+
+const (
+	// relativeMaxSharing caps query heads per KV head: the split kernels hold
+	// each head's query, sums and partial numerator in registers.
+	relativeMaxSharing = 8
+	// relativeBlockedMaxSharing is the widest group the blocked kernels of M4
+	// and later Pro/Max GPUs run; they were tuned for Mini's three heads per KV
+	// head, and wider groups keep the stock graph.
+	relativeBlockedMaxSharing = 4
+)
+
+// MLX's vector SDPA picks its partition count from the visible keys and the
+// query heads sharing a KV head. These are the head counts where its choice
+// leaves the device's base count.
+const (
+	mlxUltraNarrowSharing = 2 // Ultra, at most this many: 256 past 8K keys
+	mlxUltraWideSharing   = 6 // Ultra, at least: 512 from 16K keys, 1024 from 64K
+	mlxProMaxWideSharing  = 5 // Pro/Max, at least: 128 to 1024 as keys grow past 1K
+	mlxBaseWideSharing    = 4 // other GPUs, at least: twice the base count
+)
+
+// relativeVectorParts is the partition count MLX's two-pass vector SDPA uses
+// for one query over visible keys with sharing query heads per KV head
+// (sdpa_vector_2pass in mlx/backend/metal/scaled_dot_product_attention.cpp);
+// base is the device's native count. Mini's three heads per KV head always
+// take base.
+func relativeVectorParts(base, visible, sharing int, size byte) int {
+	const k = 1024
+	switch size {
+	case 'd': // Ultra
+		switch {
+		case sharing <= mlxUltraNarrowSharing && visible > 8*k:
+			return 256
+		case sharing < mlxUltraWideSharing || visible < 16*k:
+			return base
+		case visible < 64*k:
+			return 512
+		}
+		return 1024
+	case 's': // Pro and Max
+		switch {
+		case sharing < mlxProMaxWideSharing || visible <= 1*k:
+			return base
+		case visible <= 8*k:
+			return 128
+		case visible <= 32*k:
+			return 256
+		case visible <= 64*k:
+			return 512
+		}
+		return 1024
+	}
+	if sharing >= mlxBaseWideSharing {
+		return 2 * base
+	}
+	return base
 }
 
 func relativeAttentionSplitPass(kernel *mlx.Kernel, q, k, v, table, sink *mlx.Array, window int, scale float32, parts int) []*mlx.Array {
@@ -269,12 +335,9 @@ func relativeAttentionSplitPass(kernel *mlx.Kernel, q, k, v, table, sink *mlx.Ar
 		return nil
 	}
 	sharing := heads / kvHeads
-	// The Metal shader assigns four channels to each SIMD lane. Larger
-	// groups, and on Ultra small groups with long histories, are where MLX's
-	// vector SDPA uses a partition count other than relativeAttentionParts();
-	// they take the stock graph, so the per-key kernel's sums equal MLX's
-	// wherever it runs.
-	if width != 128 || sharing > 4 || (relativeAttentionParts() == 128 && sharing <= 2 && relativeAttentionVisible(k, window) > 8192) {
+	// The Metal shader assigns four channels to each SIMD lane. relativeSplit
+	// picks the partition count, matching MLX's for the per-key kernel.
+	if width != 128 || sharing > relativeMaxSharing {
 		return nil
 	}
 	rows := heads * queries

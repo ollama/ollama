@@ -186,12 +186,27 @@ func (a selfAttention) inputsConv(qp, kp, vp, tokenTau *mlx.Array, b *batch.Batc
 	return q, k, v, table, sink
 }
 
+// Inkling 2's local layers attend over a 1024-key window and its global
+// layers over the whole history (window 0), with relative biases over 1024
+// distances.
+const (
+	inkling2Window    = 1024
+	inkling2Distances = 1024
+)
+
+// prefillCoreShape reports whether attention with these heads, window and
+// relative distances fits the BF16-probability prefill core: Inkling 2's
+// window and range, and any number of query heads per KV head.
+func prefillCoreShape(heads, kvHeads, window, distances int) bool {
+	return kvHeads > 0 && heads%kvHeads == 0 && (window == inkling2Window || window == 0) && distances == inkling2Distances
+}
+
 // inlineBiasVisit reports whether this forward is a single-sequence prefill
 // chunk at the shape the inline-bias core serves (the prefill core's gate in
 // relativeCachedSDPA) and the device plan inlines the bias for its span.
 func (a selfAttention) inlineBiasVisit(b *batch.Batch, rows, tokens int) bool {
 	if rows != 1 || tokens <= shortTargetRows || len(b.SeqOffsets) != 1 || len(b.SeqQueryLens) != 1 ||
-		a.heads != 24 || a.kvHeads != 8 || a.PositionProjection.Dim(1) != 1024 || (a.window != 1024 && a.window != 0) {
+		!prefillCoreShape(a.heads, a.kvHeads, a.window, a.PositionProjection.Dim(1)) {
 		return false
 	}
 	keys := int(b.SeqOffsets[0]) + tokens
@@ -365,9 +380,7 @@ func relativeCachedSDPA(b *batch.Batch, q, table, sink *mlx.Array, history *nn.K
 		// Global prefill takes the same kernel over its whole history, since tiled SDPA writes a
 		// dense bias for every visible score and widens the keys and values to FP32. Unlike the
 		// FP32 graph it replaces, this rounds the global layers' probabilities to BF16.
-		// The shape gate is Inkling 2 Mini's attention: a 1024 window and relative range, 24
-		// query heads and 8 KV heads.
-		if queries > shortTargetRows && (window == 1024 || window == 0) && table.Dim(3) == 1024 && q.Dim(1) == 24 && history.K().Dim(1) == 8 {
+		if queries > shortTargetRows && prefillCoreShape(q.Dim(1), history.K().Dim(1), window, table.Dim(3)) {
 			span := window
 			if window == 0 {
 				span = keys
