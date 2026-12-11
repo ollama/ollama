@@ -35,6 +35,9 @@ type DeepSeek3Parser struct {
 	buffer             strings.Builder
 	callIndex          int
 	hasThinkingSupport bool
+	// trimLead reports that the close tag was consumed but the whitespace
+	// after it has not arrived yet, so it is dropped when it does.
+	trimLead bool
 }
 
 func (p *DeepSeek3Parser) HasToolSupport() bool {
@@ -171,6 +174,7 @@ func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = DeepSeekCollectingContent
+			p.trimLead = remaining == ""
 
 			if len(thinking) > 0 {
 				events = append(events, deepseekEventThinkingContent{content: thinking})
@@ -204,6 +208,19 @@ func (p *DeepSeek3Parser) eat() ([]deepseekEvent, bool) {
 		}
 
 	case DeepSeekCollectingContent:
+		if p.trimLead {
+			if trimmed := strings.TrimLeftFunc(bufStr, unicode.IsSpace); trimmed != "" {
+				bufStr = trimmed
+				p.trimLead = false
+				p.buffer.Reset()
+				p.buffer.WriteString(bufStr)
+			} else {
+				// Nothing but whitespace so far, hold it until the answer starts.
+				p.buffer.Reset()
+				return events, false
+			}
+		}
+
 		switch {
 		case strings.Contains(bufStr, deepseekToolCallsBeginTag): // content[<｜tool▁calls▁begin｜>] -> tool calls
 			split := strings.SplitN(bufStr, deepseekToolCallsBeginTag, 2)
