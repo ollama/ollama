@@ -306,7 +306,10 @@
               "POST /v1/completions",
               "GET /v1/models",
               "GET /v1/models/{model}",
-              "POST /v1/embeddings"
+              "POST /v1/embeddings",
+              "POST /v1/audio/speech",
+              "POST /v1/audio/transcriptions",
+              "POST /v1/audio/translations"
             ]
           },
           {
@@ -314,14 +317,6 @@
             "pages": [
               "/api/anthropic-compatibility",
               "POST /v1/messages"
-            ]
-          },
-          {
-            "group": "OpenAI audio",
-            "pages": [
-              "POST /v1/audio/speech",
-              "POST /v1/audio/transcriptions",
-              "POST /v1/audio/translations"
             ]
           }
         ]
