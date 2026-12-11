@@ -2455,6 +2455,55 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 	}
 }
 
+func TestShouldRetryCUDAEagerModuleLoading(t *testing.T) {
+	t.Setenv(cudaModuleLoadingEnv, "")
+	_ = os.Unsetenv(cudaModuleLoadingEnv)
+
+	// Tail of a llama-server crash during warmup (ollama #17380).
+	status := NewStatusWriter(nil)
+	_, _ = status.Write([]byte("CUDA error: shared object initialization failed\n" +
+		"  current device: 0, in function ggml_cuda_flash_attn_ext_mma_f16_case at fattn-mma-f16.cuh:2099\n" +
+		"  cudaFuncSetAttribute(fattn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total)\n"))
+	crash := fmt.Errorf("llama-server process has terminated: exit status 0xc0000409: %s", status.LastError())
+
+	cuda := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}
+	tests := []struct {
+		name    string
+		gpus    []ml.DeviceInfo
+		envs    map[string]string
+		err     error
+		retried bool
+		want    bool
+	}{
+		{name: "lazy module load failure retries", gpus: cuda, err: crash, want: true},
+		{name: "retries only once", gpus: cuda, err: crash, retried: true},
+		{name: "other errors do not retry", gpus: cuda, err: errors.New("CUDA error: out of memory")},
+		{name: "no error", gpus: cuda},
+		{name: "non-cuda device", gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "Vulkan"}}}, err: crash},
+		{name: "cpu only", err: crash},
+		{name: "launch already sets module loading", gpus: cuda, envs: map[string]string{cudaModuleLoadingEnv: "LAZY"}, err: crash},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &llamaServerRunner{
+				launch:                        llamaServerLaunchConfig{gpus: tt.gpus, extraEnvs: tt.envs},
+				cudaEagerModuleLoadingRetried: tt.retried,
+			}
+			if got := s.shouldRetryCUDAEagerModuleLoading(tt.err); got != tt.want {
+				t.Fatalf("shouldRetryCUDAEagerModuleLoading(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+
+	t.Run("user sets module loading", func(t *testing.T) {
+		t.Setenv(cudaModuleLoadingEnv, "LAZY")
+		s := &llamaServerRunner{launch: llamaServerLaunchConfig{gpus: cuda}}
+		if s.shouldRetryCUDAEagerModuleLoading(crash) {
+			t.Fatal("should not override the user's " + cudaModuleLoadingEnv)
+		}
+	})
+}
+
 func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 	t.Setenv(llamaArgFitTargetEnv, "")
 	_ = os.Unsetenv(llamaArgFitTargetEnv)
@@ -3309,6 +3358,34 @@ func TestMemoryParsingWriterIgnoresOutputActivityAfterLoadTrackingStops(t *testi
 	}
 	if got := runner.lastLoadActivity(); !got.Equal(lastActivity) {
 		t.Fatalf("lastLoadActivity changed after tracking stopped: got %v, want %v", got, lastActivity)
+	}
+}
+
+func TestResetLoadAccountingDropsFailedAttemptBuffers(t *testing.T) {
+	runner := &llamaServerRunner{}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	runner.output = w
+
+	// Failed first attempt: pinned host memory fell back to a plain CPU buffer.
+	if _, err := w.Write([]byte("load_tensors:          CPU model buffer size =  3500.00 MiB\n" +
+		"load_tensors:        CUDA0 model buffer size =  9609.00 MiB\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	runner.resetLoadAccounting()
+
+	// Retry: the same weights now land in a CUDA_Host buffer.
+	if _, err := w.Write([]byte("load_tensors:    CUDA_Host model buffer size =  3500.00 MiB\n" +
+		"load_tensors:        CUDA0 model buffer size =  9475.00 MiB\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	const mib = 1024 * 1024
+	if want := uint64((3500 + 9475) * mib); runner.memTotal != want {
+		t.Errorf("memTotal = %d MiB, want %d MiB", runner.memTotal/mib, want/mib)
+	}
+	if want := uint64(9475 * mib); runner.memGPU != want {
+		t.Errorf("memGPU = %d MiB, want %d MiB", runner.memGPU/mib, want/mib)
 	}
 }
 
@@ -4261,4 +4338,44 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStopProcessWaitsForExitWhenKillFails(t *testing.T) {
+	killErr := errors.New("TerminateProcess: Access is denied.")
+	origKill, origWait := killProcess, stopProcessExitWait
+	t.Cleanup(func() { killProcess, stopProcessExitWait = origKill, origWait })
+	killProcess = func(*os.Process) error { return killErr }
+	stopProcessExitWait = time.Second
+
+	start := func(t *testing.T) *llamaServerRunner {
+		t.Helper()
+		// The test binary with no matching tests exits right away; until Wait
+		// is called its ProcessState stays nil, like a process that is exiting.
+		cmd := exec.Command(os.Args[0], "-test.run=^$")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		// Reap after stopProcess returns: it reads ProcessState, which Wait writes.
+		t.Cleanup(func() { _ = cmd.Wait() })
+		return &llamaServerRunner{cmd: cmd, done: make(chan struct{})}
+	}
+
+	t.Run("process exits", func(t *testing.T) {
+		s := start(t)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			close(s.done)
+		}()
+		if err := s.stopProcess(); err != nil {
+			t.Fatalf("stopProcess() = %v, want nil once the process exits", err)
+		}
+	})
+
+	t.Run("process does not exit", func(t *testing.T) {
+		s := start(t)
+		stopProcessExitWait = 50 * time.Millisecond
+		if err := s.stopProcess(); !errors.Is(err, killErr) {
+			t.Fatalf("stopProcess() = %v, want %v", err, killErr)
+		}
+	})
 }
