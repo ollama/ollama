@@ -503,6 +503,7 @@ components:
           description: Model identifier.
         object:
           type: string
+          description: "Object type. The value is model."
           const: model
         created:
           type: integer
@@ -517,9 +518,11 @@ components:
       properties:
         object:
           type: string
+          description: "Object type. The value is list."
           const: list
         data:
           type: array
+          description: "Models available on the selected server."
           items:
             $ref: "#/components/schemas/OpenAIModel"
     OpenAIEmbeddingRequest:
@@ -552,21 +555,25 @@ components:
       properties:
         object:
           type: string
+          description: "Object type. The value is list."
           const: list
         data:
           type: array
+          description: "Embedding result for each input, in input order."
           items:
             type: object
             required: [object, index, embedding]
             properties:
               object:
                 type: string
+                description: "Object type. The value is embedding."
                 const: embedding
               index:
                 type: integer
                 minimum: 0
                 description: Zero-based position of the input in the batch.
               embedding:
+                description: "Vector as a JSON array of numbers or a base64 string of little-endian float32 values, according to encoding_format."
                 oneOf:
                   - type: array
                     items:
@@ -576,8 +583,10 @@ components:
                     contentEncoding: base64
         model:
           type: string
+          description: "Name of the model that generated the embeddings."
         usage:
           type: object
+          description: "Input token counts for the embedding request."
           required: [prompt_tokens, total_tokens]
           properties:
             prompt_tokens:
@@ -594,16 +603,21 @@ components:
       properties:
         error:
           type: object
+          description: "Details of the failed OpenAI-compatible request."
           required: [message, type]
           properties:
             message:
               type: string
+              description: "Human-readable explanation of the error."
             type:
               type: string
+              description: "Error category reported by the server."
             param:
               type: [string, "null"]
+              description: "Name of the associated request parameter, or null when none is identified."
             code:
               type: [string, "null"]
+              description: "Machine-readable error code, or null when the server does not assign one."
     CreateRequest:
       type: object
       required: [model]
@@ -1785,7 +1799,7 @@ paths:
   /v1/models:
     get:
       summary: List OpenAI-compatible models
-      description: Lists models installed on the local server or models available from the hosted API, depending on the server.
+      description: "List installed models on the local server or cloud models at https://ollama.com."
       operationId: openaiListModels
       servers:
         - url: http://localhost:11434
@@ -1913,7 +1927,7 @@ paths:
   /v1/embeddings:
     post:
       summary: Generate OpenAI-compatible embeddings
-      description: Generates a vector for each text input. This endpoint is available on the local Ollama server.
+      description: "Generate embeddings from text with a local Ollama server. Send one string or a list of strings."
       operationId: openaiCreateEmbedding
       x-mint:
         metadata:
