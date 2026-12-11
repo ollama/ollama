@@ -2119,6 +2119,49 @@ func TestAppendFlashAttentionArgs(t *testing.T) {
 	}
 }
 
+func TestAppendThreadArgs(t *testing.T) {
+	tests := []struct {
+		name   string
+		opts   api.Options
+		numCPU int
+		want   []string
+	}{
+		{
+			name:   "unset lets llama-server decide",
+			opts:   api.DefaultOptions(),
+			numCPU: 8,
+			want:   []string{"base"},
+		},
+		{
+			name:   "explicit value within cpu count is passed through",
+			opts:   api.Options{Runner: api.Runner{NumThread: 4}},
+			numCPU: 8,
+			want:   []string{"base", "-t", "4"},
+		},
+		{
+			name:   "value above cpu count is capped",
+			opts:   api.Options{Runner: api.Runner{NumThread: 1000000}},
+			numCPU: 8,
+			want:   []string{"base", "-t", "8"},
+		},
+		{
+			name:   "unknown cpu count passes value through",
+			opts:   api.Options{Runner: api.Runner{NumThread: 16}},
+			numCPU: 0,
+			want:   []string{"base", "-t", "16"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := appendThreadArgs([]string{"base"}, tt.opts, tt.numCPU)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendThreadArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendMainGPUArgs(t *testing.T) {
 	tests := []struct {
 		name string
