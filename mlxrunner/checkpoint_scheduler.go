@@ -101,7 +101,12 @@ func (p *runnerCheckpoints) open(c *prefixCache) *checkpointCache {
 		return d
 	}
 	p.stores[key] = nil // An unavailable store never fails the model load.
-	runtimeID, modelID, err := cacheIdentity(p.manifest, c, p.layout)
+	source, err := cacheModelSource(p.manifest)
+	if err != nil {
+		slog.Warn("Persistent KV source unavailable", "error", err)
+		return nil
+	}
+	runtimeID, modelID, err := cacheIdentity(p.manifest, c, p.layout, source)
 	if err != nil {
 		slog.Warn("Persistent KV identity unavailable", "error", err)
 		return nil
@@ -113,6 +118,10 @@ func (p *runnerCheckpoints) open(c *prefixCache) *checkpointCache {
 	if err != nil {
 		slog.Warn("Persistent KV store unavailable", "error", err)
 		return nil
+	}
+	if err := store.recordSource(ctx, source); err != nil {
+		// Missing source metadata leaves cleanup to the ordinary TTL policy.
+		slog.Warn("Persistent KV source metadata unavailable", "error", err)
 	}
 	d, err := openCheckpointCache(ctx, store, identity, c.caches, p.ready)
 	if err != nil {

@@ -263,11 +263,13 @@ func TestCachedForwardChunkBoundaries(t *testing.T) {
 }
 
 func TestCachedEvaluationReusesBusyPeer(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	ctx := t.Context()
 	root := t.TempDir()
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		m := &cachedRowTestModel{}
-		r := &Runner{Model: m, parallel: 2, checkpoints: testRunnerCheckpoints(root)}
+		r := &Runner{Model: m, parallel: 2, checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 		defer r.checkpoints.close()
 		s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
 		defer func() {

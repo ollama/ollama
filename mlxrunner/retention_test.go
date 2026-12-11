@@ -473,6 +473,8 @@ func TestAdmissionEvictsHistoryOverArrayLimit(t *testing.T) {
 }
 
 func TestRetentionUpdatesIdleCopyReserve(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root, testContext := t.TempDir(), t.Context()
 	for _, tt := range []struct{ saved, shortfall bool }{{}, {shortfall: true}, {saved: true}, {saved: true, shortfall: true}} {
 		mlxtest.RunSubtest(t, fmt.Sprintf("saved=%v/physical_shortfall=%v", tt.saved, tt.shortfall), func(t *mlxtest.T) {
@@ -505,7 +507,7 @@ func TestRetentionUpdatesIdleCopyReserve(t *testing.T) {
 			caches := []*prefixCache{large, small}
 			var checkpoints *runnerCheckpoints
 			if tt.saved {
-				checkpoints = testRunnerCheckpoints(root)
+				checkpoints = testRunnerCheckpoints(cacheManifest, root)
 				defer checkpoints.close()
 				for _, c := range caches {
 					checkpoints.completed(&cacheSession{cache: c})
