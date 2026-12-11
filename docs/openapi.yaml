@@ -266,9 +266,11 @@ components:
       properties:
         stream:
           type: boolean
+          description: "Return incremental results as server-sent events."
           default: false
         stream_options:
           type: object
+          description: "Control what the server sends when streaming."
           properties:
             include_usage:
               type: boolean
@@ -276,9 +278,12 @@ components:
               description: Include a final usage chunk when streaming
         max_tokens:
           type: integer
+          description: "Maximum number of tokens to generate."
         seed:
           type: integer
+          description: "Seed for sampling. Reuse it with the same request and model settings for reproducible output."
         stop:
+          description: "A string or list of strings that stop generation when matched."
           oneOf:
             - type: string
             - type: array
@@ -286,12 +291,16 @@ components:
                 type: string
         temperature:
           type: number
+          description: "Sampling temperature. Higher values make output more random."
         top_p:
           type: number
+          description: "Sample from tokens whose cumulative probability reaches this threshold."
         frequency_penalty:
           type: number
+          description: "Adjust how strongly the model avoids tokens it has already used, based on how often they occur."
         presence_penalty:
           type: number
+          description: "Adjust how strongly the model avoids tokens it has already used."
     OpenAIChatCompletionRequest:
       allOf:
         - $ref: "#/components/schemas/OpenAIGenerationOptions"
@@ -300,14 +309,17 @@ components:
           properties:
             model:
               type: string
+              description: "Name of the model to use for the chat completion."
             messages:
               type: array
+              description: "Conversation history in order, ending with the message to answer."
               items:
                 type: object
                 required: [role]
                 properties:
                   role:
                     type: string
+                    description: "Role of the sender. Common roles are system, user, assistant, and tool. Support for additional roles depends on the model."
                     examples: [system, user, assistant, tool]
                   content:
                     description: Text, multimodal parts, or null for a tool call
@@ -319,44 +331,57 @@ components:
                           $ref: "#/components/schemas/OpenAIChatContentPart"
                   name:
                     type: string
+                    description: "Optional name for the sender. For a tool result, this can identify the function that produced it."
                   reasoning:
                     type: string
+                    description: "Reasoning text from an earlier assistant message, when available."
                   tool_calls:
                     type: array
+                    description: "Tool calls emitted by an earlier assistant message."
                     items:
                       $ref: "#/components/schemas/OpenAIChatToolCall"
                   tool_call_id:
                     type: string
+                    description: "ID of the assistant tool call answered by this tool message."
             response_format:
               type: object
+              description: "Request plain text, a JSON object, or output that conforms to a JSON schema."
               required: [type]
               properties:
                 type:
                   type: string
+                  description: "Output format. Use text for plain text, json_object for JSON, or json_schema to supply a schema."
                   enum: [text, json_object, json_schema]
                 json_schema:
                   type: object
+                  description: "Schema configuration used when type is json_schema. The local server uses the schema field."
                   properties:
                     schema:
                       type: [object, boolean]
+                      description: "JSON Schema the generated output should conform to."
             tools:
               type: array
+              description: "Functions the model can choose to call."
               items:
                 type: object
                 required: [type, function]
                 properties:
                   type:
                     const: function
+                    description: "Type of tool definition. Use function for a client-defined function."
                   function:
                     $ref: "#/components/schemas/OpenAIGenerationFunction"
+                    description: "Name, description, and argument schema for the function."
             reasoning_effort:
               type: string
-              description: Reasoning effort for models that support it
+              description: "Reasoning effort for models that support it. Values are model-dependent. The reasoning object takes precedence whenever it is present."
             reasoning:
               type: object
+              description: "Reasoning settings for a model. This object takes precedence over reasoning_effort."
               properties:
                 effort:
                   type: string
+                  description: "Model-defined reasoning level or a supported compatibility alias. Omit this field to use the model's default."
             logprobs:
               type: boolean
               description: Request token log probabilities where supported
@@ -372,6 +397,7 @@ components:
           description: Use text or image_url for text and image inputs. Supported audio-input models can accept input_audio.
         text:
           type: string
+          description: "Text to send when the content part has type text."
         image_url:
           description: Base64 image data URL, optionally inside a url field
           oneOf:
@@ -381,12 +407,15 @@ components:
               properties:
                 url:
                   type: string
+                  description: "Base64 image data URL. The local server accepts JPEG, PNG, and WebP data URLs and rejects remote HTTP or HTTPS URLs."
         input_audio:
           type: object
+          description: "Base64 audio input for a model that supports audio."
           required: [data]
           properties:
             data:
               type: string
+              description: "Audio bytes encoded as base64."
               contentEncoding: base64
     OpenAIGenerationFunction:
       type: object
@@ -394,8 +423,10 @@ components:
       properties:
         name:
           type: string
+          description: "Name the model uses to call the function."
         description:
           type: string
+          description: "Tell the model what the function does and when to use it."
         parameters:
           type: object
           description: JSON Schema for the function's arguments
@@ -404,15 +435,20 @@ components:
       properties:
         id:
           type: string
+          description: "Tool call identifier. Use it as tool_call_id in a later tool message."
         index:
           type: integer
+          description: "Zero-based position of the call in the list of tool calls."
         type:
           const: function
+          description: "Type of tool call. The value is function."
         function:
           type: object
+          description: "Function name and JSON-encoded arguments."
           properties:
             name:
               type: string
+              description: "Name of the function the model wants to call."
             arguments:
               type: string
               description: JSON-encoded arguments
@@ -424,8 +460,10 @@ components:
           properties:
             model:
               type: string
+              description: "Name of the model to use for the text completion."
             prompt:
               type: string
+              description: "A single text prompt to complete. The local server requires a string and rejects arrays."
             suffix:
               type: string
               description: Text after the insertion point for supported fill-in-the-middle models
@@ -438,56 +476,74 @@ components:
       properties:
         prompt_tokens:
           type: integer
+          description: "Number of input tokens in the prompt."
         completion_tokens:
           type: integer
+          description: "Number of tokens generated by the model."
         total_tokens:
           type: integer
+          description: "Sum of prompt and completion tokens."
         prompt_tokens_details:
           type: object
+          description: "Additional information about prompt token usage, when available."
           properties:
             cached_tokens:
               type: integer
+              description: "Number of prompt tokens reused from cache."
     OpenAIChatCompletionResponse:
       type: object
       required: [id, object, created, model, choices]
       properties:
         id:
           type: string
+          description: "Unique identifier for the chat completion."
         object:
           const: chat.completion
+          description: "Object type. The value is chat.completion."
         created:
           type: integer
           description: Unix time in seconds
         model:
           type: string
+          description: "Name of the model that generated the completion."
         system_fingerprint:
           type: [string, "null"]
+          description: "Backend fingerprint reported by the server, when available."
         choices:
           type: array
+          description: "Generated chat completions."
           items:
             type: object
             required: [index, message, finish_reason]
             properties:
               index:
                 type: integer
+                description: "Zero-based position of the choice."
               message:
                 type: object
+                description: "Assistant message with generated text, reasoning, or tool calls."
                 required: [role, content]
                 properties:
                   role:
                     const: assistant
+                    description: "Role of the generated message. The value is assistant."
                   content:
                     type: [string, "null"]
+                    description: "Text generated by the model. Read tool_calls when the model requests a function."
                   reasoning:
                     type: string
+                    description: "Reasoning text returned by a model that exposes its thinking."
                   tool_calls:
                     type: array
+                    description: "Function calls requested by the model."
                     items:
                       $ref: "#/components/schemas/OpenAIChatToolCall"
               finish_reason:
                 type: [string, "null"]
+                description: "Why the choice ended. Common values are stop for normal completion, length for a token limit, and tool_calls for requested functions. The value can be null when no reason was reported."
               logprobs:
                 type: [object, "null"]
+                description: "Log probabilities for generated tokens, when requested and available."
         usage:
           $ref: "#/components/schemas/OpenAIGenerationUsage"
     OpenAITextCompletionResponse:
@@ -496,29 +552,38 @@ components:
       properties:
         id:
           type: string
+          description: "Unique identifier for the text completion."
         object:
           const: text_completion
+          description: "Object type. The value is text_completion."
         created:
           type: integer
           description: Unix time in seconds
         model:
           type: string
+          description: "Name of the model that generated the completion."
         system_fingerprint:
           type: [string, "null"]
+          description: "Backend fingerprint reported by the server, when available."
         choices:
           type: array
+          description: "Generated text completions."
           items:
             type: object
             required: [index, text, finish_reason]
             properties:
               index:
                 type: integer
+                description: "Zero-based position of the choice."
               text:
                 type: string
+                description: "Text generated after the prompt."
               finish_reason:
                 type: [string, "null"]
+                description: "Why the choice ended. Common values are stop for normal completion and length for a token limit. The value can be null when no reason was reported."
               logprobs:
                 type: [object, "null"]
+                description: "Log probabilities for generated tokens, when requested and available."
         usage:
           $ref: "#/components/schemas/OpenAIGenerationUsage"
     OpenAIResponsesRequest:
@@ -527,6 +592,7 @@ components:
       properties:
         model:
           type: string
+          description: "Name of the model to use for the response."
         input:
           description: Text prompt or input items, such as messages and function call outputs
           oneOf:
@@ -537,9 +603,11 @@ components:
                 properties:
                   type:
                     type: string
+                    description: "Kind of input item. Use message for a conversation message, function_call to replay a call, and function_call_output to supply its result."
                     examples: [message, function_call, function_call_output]
                   role:
                     type: string
+                    description: "Sender role for a message input item."
                   content:
                     description: Message content as text or parts such as input_text and input_image
                     oneOf:
@@ -549,10 +617,13 @@ components:
                           type: object
                   call_id:
                     type: string
+                    description: "Identifier that links a function call output to the earlier call."
         instructions:
           type: string
+          description: "Instructions inserted before the input as a system message."
         tools:
           type: array
+          description: "Tool definitions available to the model."
           items:
             type: object
             required: [type]
@@ -562,147 +633,202 @@ components:
                 description: Use function for a custom function with JSON arguments
               name:
                 type: string
+                description: "Name the model uses to call the function."
               description:
                 type: string
+                description: "Tell the model what the tool does and when to use it."
               parameters:
                 type: object
+                description: "JSON Schema for function arguments."
         stream:
           type: boolean
+          description: "Return incremental results as server-sent events."
           default: false
         max_output_tokens:
           type: integer
+          description: "Maximum number of tokens to generate."
         temperature:
           type: number
+          description: "Sampling temperature. Higher values make output more random."
         top_p:
           type: number
+          description: "Sample from tokens whose cumulative probability reaches this threshold."
         reasoning:
           type: object
+          description: "Reasoning settings for a model. An explicit Ollama think value takes precedence over reasoning.effort on the local server."
           properties:
             effort:
               type: string
-              description: Reasoning effort for models that support it
+              description: "Model-defined reasoning level or a supported compatibility alias."
             summary:
               type: string
+              description: "Summary preference accepted and echoed for compatibility. On the local server, the model determines the reasoning content returned."
         think:
           type: [boolean, string, "null"]
           description: Ollama thinking control for the local server
         text:
           type: object
+          description: "Settings for the generated text."
           properties:
             format:
               type: object
+              description: "Format for the generated text, such as text or json_schema."
               properties:
                 type:
                   type: string
+                  description: "Output format. Use json_schema to supply a JSON schema."
                 name:
                   type: string
+                  description: "Name of the JSON schema, echoed in the format metadata when present."
                 schema:
                   type: [object, boolean]
+                  description: "JSON Schema the generated output should conform to."
                 strict:
                   type: boolean
+                  description: "Compatibility metadata echoed by the local server. The supplied schema controls constrained generation."
     OpenAIResponsesResponse:
       type: object
       required: [id, object, created_at, status, model, output]
       properties:
         id:
           type: string
+          description: "Unique identifier for this response."
         object:
           const: response
+          description: "Object type. The value is response."
         created_at:
           type: integer
           description: Unix time in seconds
         completed_at:
           type: [integer, "null"]
+          description: "Unix time in seconds when the response completed, or null while unavailable."
         status:
           type: string
+          description: "State of the response. A final response can be completed, incomplete, or failed."
         model:
           type: string
+          description: "Name of the model that generated the response."
         output:
           type: array
+          description: "Ordered items produced by the model. Read content for a message, name, call_id, and arguments for a function_call, and summary for a reasoning item."
           items:
             type: object
             required: [id, type]
             properties:
               id:
                 type: string
+                description: "Unique identifier of the output item within the response."
               type:
                 type: string
+                description: "Item kind. A message contains assistant text, a function_call requests a tool, and a reasoning item supplies a summary when available. Supported tool types can emit additional items."
                 examples: [message, function_call, reasoning]
               status:
                 type: string
+                description: "State of the item, when provided."
               role:
                 type: string
+                description: "Sender role for a message item, usually assistant."
               content:
                 type: array
+                description: "Content parts of an assistant message."
                 items:
                   type: object
                   properties:
                     type:
                       type: string
+                      description: "Kind of message content, such as output_text."
                     text:
                       type: string
+                      description: "Text generated for the content part."
               call_id:
                 type: string
+                description: "Identifier to include in the function_call_output item that returns the result of this call."
               name:
                 type: string
+                description: "Name of the requested function."
               arguments:
                 description: JSON-encoded arguments for a function call or an object for a tool search
                 type: [string, object]
               summary:
                 type: array
+                description: "Summary parts returned for a reasoning item."
                 items:
                   type: object
                   properties:
                     type:
                       type: string
+                      description: "Type of summary part, such as summary_text."
                     text:
                       type: string
+                      description: "Reasoning summary text for this part."
         error:
           type: [object, "null"]
+          description: "Information about a failed response, or null when no error was reported."
           properties:
             code:
               type: string
+              description: "Machine-readable error code."
             message:
               type: string
+              description: "Explanation of the failure."
         incomplete_details:
           type: [object, "null"]
+          description: "Explanation for an incomplete response, or null when no reason is supplied."
           properties:
             reason:
               type: string
+              description: "Reason code supplied by the server for an incomplete response."
         usage:
           type: [object, "null"]
+          description: "Token counts for the response, or null when usage is unavailable."
           properties:
             input_tokens:
               type: integer
+              description: "Number of input tokens."
             output_tokens:
               type: integer
+              description: "Number of generated tokens."
             total_tokens:
               type: integer
+              description: "Sum of input and output tokens."
             input_tokens_details:
               type: object
+              description: "Breakdown of input token usage."
               properties:
                 cached_tokens:
                   type: integer
+                  description: "Number of input tokens reused from cache."
             output_tokens_details:
               type: object
+              description: "Breakdown of generated token usage."
               properties:
                 reasoning_tokens:
                   type: integer
+                  description: "Number of generated reasoning tokens reported by the server."
+    OpenAIGenerationHTTPError:
+      oneOf:
+        - $ref: "#/components/schemas/OpenAIGenerationError"
+        - $ref: "#/components/schemas/ErrorResponse"
     OpenAIGenerationError:
       type: object
       required: [error]
       properties:
         error:
           type: object
+          description: "Details of the failed OpenAI-compatible request."
           required: [message]
           properties:
             message:
               type: string
+              description: "Human-readable explanation of the error."
             type:
               type: string
+              description: "Error category, when supplied by the server."
             code:
               type: [string, "null"]
-            param: {}
+              description: "Machine-readable error code, or null when the server does not assign one."
+            param:
+              description: "Request parameter or value associated with the error, when supplied."
     ChatRequest:
       type: object
       required: [model, messages]
@@ -1633,6 +1759,73 @@ components:
         error:
           type: string
           description: Error message describing what went wrong
+  responses:
+    OpenAIGenerationBadRequest:
+      description: Invalid request or unsupported model capability.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationUnauthorized:
+      description: Missing or invalid credentials for a cloud request.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationPaymentRequired:
+      description: A paid plan or available usage credits are required for the cloud request.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationForbidden:
+      description: Cloud access is disabled or the account lacks permission.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationNotFound:
+      description: The requested model was not found.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationRequestTooLarge:
+      description: The hosted request exceeds the allowed size.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationRateLimited:
+      description: A cloud rate or usage limit was reached.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationServerError:
+      description: The server could not complete the request.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationUpstreamUnavailable:
+      description: The server could not reach the upstream service.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationUnavailable:
+      description: The server is overloaded or temporarily unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+    OpenAIGenerationUnexpectedError:
+      description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
 paths:
   /v1/systemone:
     post:
@@ -1781,11 +1974,62 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/OpenAIChatCompletionRequest"
-            example:
-              model: gemma4:31b
-              messages:
-                - role: user
-                  content: Say hello in one sentence.
+            examples:
+              text:
+                summary: Plain text
+                value:
+                  model: gemma4:31b
+                  messages:
+                    - role: user
+                      content: Say hello in one sentence.
+              tools:
+                summary: Tool calling
+                value:
+                  model: gemma4:31b
+                  messages:
+                    - role: user
+                      content: What is the weather in Paris?
+                  tools:
+                    - type: function
+                      function:
+                        name: get_weather
+                        description: Get the current weather for a city.
+                        parameters:
+                          type: object
+                          properties:
+                            city:
+                              type: string
+                          required:
+                            - city
+              image:
+                summary: Image input
+                value:
+                  model: gemma4:31b
+                  messages:
+                    - role: user
+                      content:
+                        - type: text
+                          text: What color is this square?
+                        - type: image_url
+                          image_url:
+                            url: data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==
+              structured_output:
+                summary: Structured output
+                value:
+                  model: gemma4:31b
+                  messages:
+                    - role: user
+                      content: Return the capital of France in the answer field.
+                  response_format:
+                    type: json_schema
+                    json_schema:
+                      schema:
+                        type: object
+                        properties:
+                          answer:
+                            type: string
+                        required:
+                          - answer
       responses:
         "200":
           description: A chat completion or a stream of completion chunks
@@ -1815,14 +2059,28 @@ paths:
                 data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1780000000,"model":"gemma4:31b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
 
                 data: [DONE]
+        "400":
+          $ref: "#/components/responses/OpenAIGenerationBadRequest"
+        "401":
+          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
+        "402":
+          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+        "403":
+          $ref: "#/components/responses/OpenAIGenerationForbidden"
+        "404":
+          $ref: "#/components/responses/OpenAIGenerationNotFound"
+        "413":
+          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
+        "429":
+          $ref: "#/components/responses/OpenAIGenerationRateLimited"
+        "500":
+          $ref: "#/components/responses/OpenAIGenerationServerError"
+        "502":
+          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
+        "503":
+          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
-          description: Request failed. Errors before compatibility handling may use the native Ollama error format.
-          content:
-            application/json:
-              schema:
-                oneOf:
-                  - $ref: "#/components/schemas/OpenAIGenerationError"
-                  - $ref: "#/components/schemas/ErrorResponse"
+          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/completions:
     post:
       summary: Create a text completion
@@ -1875,14 +2133,28 @@ paths:
                 description: |
                   With `stream: true`, `data:` lines contain JSON text_completion objects.
                   Read updates from `choices[].text`. A successful stream ends with `data: [DONE]`.
+        "400":
+          $ref: "#/components/responses/OpenAIGenerationBadRequest"
+        "401":
+          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
+        "402":
+          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+        "403":
+          $ref: "#/components/responses/OpenAIGenerationForbidden"
+        "404":
+          $ref: "#/components/responses/OpenAIGenerationNotFound"
+        "413":
+          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
+        "429":
+          $ref: "#/components/responses/OpenAIGenerationRateLimited"
+        "500":
+          $ref: "#/components/responses/OpenAIGenerationServerError"
+        "502":
+          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
+        "503":
+          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
-          description: Request failed. Errors before compatibility handling may use the native Ollama error format.
-          content:
-            application/json:
-              schema:
-                oneOf:
-                  - $ref: "#/components/schemas/OpenAIGenerationError"
-                  - $ref: "#/components/schemas/ErrorResponse"
+          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/responses:
     post:
       summary: Create a response
@@ -1946,14 +2218,28 @@ paths:
                   With `stream: true`, named server-sent events carry JSON data such as
                   `response.output_text.delta`. A `response.completed` event contains the final
                   response. A stream can report a failure with `response.failed`.
+        "400":
+          $ref: "#/components/responses/OpenAIGenerationBadRequest"
+        "401":
+          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
+        "402":
+          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+        "403":
+          $ref: "#/components/responses/OpenAIGenerationForbidden"
+        "404":
+          $ref: "#/components/responses/OpenAIGenerationNotFound"
+        "413":
+          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
+        "429":
+          $ref: "#/components/responses/OpenAIGenerationRateLimited"
+        "500":
+          $ref: "#/components/responses/OpenAIGenerationServerError"
+        "502":
+          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
+        "503":
+          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
-          description: Request failed. Errors before compatibility handling may use the native Ollama error format.
-          content:
-            application/json:
-              schema:
-                oneOf:
-                  - $ref: "#/components/schemas/OpenAIGenerationError"
-                  - $ref: "#/components/schemas/ErrorResponse"
+          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /api/generate:
     post:
       summary: Generate a response
