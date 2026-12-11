@@ -1766,20 +1766,8 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationUnauthorized:
-      description: Missing or invalid credentials for a cloud request.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
     OpenAIGenerationPaymentRequired:
       description: A paid plan or available usage credits are required for the cloud request.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationForbidden:
-      description: Cloud access is disabled or the account lacks permission.
       content:
         application/json:
           schema:
@@ -1790,32 +1778,8 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationRequestTooLarge:
-      description: The hosted request exceeds the allowed size.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
     OpenAIGenerationRateLimited:
       description: A cloud rate or usage limit was reached.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationServerError:
-      description: The server could not complete the request.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationUpstreamUnavailable:
-      description: The server could not reach the upstream service.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationUnavailable:
-      description: The server is overloaded or temporarily unavailable.
       content:
         application/json:
           schema:
@@ -1954,6 +1918,8 @@ paths:
         Generate a reply to a list of messages using the OpenAI-compatible API.
         Direct cloud requests require an Ollama bearer API key. See the
         [OpenAI compatibility guide](/api/openai-compatibility) for supported features.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateChatCompletion
       servers:
         - url: http://localhost:11434
@@ -2061,24 +2027,12 @@ paths:
                 data: [DONE]
         "400":
           $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "401":
-          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
         "402":
           $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
-        "403":
-          $ref: "#/components/responses/OpenAIGenerationForbidden"
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "413":
-          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
         "429":
           $ref: "#/components/responses/OpenAIGenerationRateLimited"
-        "500":
-          $ref: "#/components/responses/OpenAIGenerationServerError"
-        "502":
-          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
-        "503":
-          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/completions:
@@ -2087,6 +2041,8 @@ paths:
       description: |
         Complete a text prompt using the OpenAI-compatible API. The prompt is a string.
         Direct cloud requests require an Ollama bearer API key.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateCompletion
       servers:
         - url: http://localhost:11434
@@ -2135,24 +2091,12 @@ paths:
                   Read updates from `choices[].text`. A successful stream ends with `data: [DONE]`.
         "400":
           $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "401":
-          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
         "402":
           $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
-        "403":
-          $ref: "#/components/responses/OpenAIGenerationForbidden"
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "413":
-          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
         "429":
           $ref: "#/components/responses/OpenAIGenerationRateLimited"
-        "500":
-          $ref: "#/components/responses/OpenAIGenerationServerError"
-        "502":
-          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
-        "503":
-          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/responses:
@@ -2163,6 +2107,8 @@ paths:
         Requests are stateless. Send relevant conversation history in `input`.
         Direct cloud requests require an Ollama bearer API key. Built-in web search through
         this endpoint is unavailable on the hosted API.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateResponse
       servers:
         - url: http://localhost:11434
@@ -2220,24 +2166,12 @@ paths:
                   response. A stream can report a failure with `response.failed`.
         "400":
           $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "401":
-          $ref: "#/components/responses/OpenAIGenerationUnauthorized"
         "402":
           $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
-        "403":
-          $ref: "#/components/responses/OpenAIGenerationForbidden"
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "413":
-          $ref: "#/components/responses/OpenAIGenerationRequestTooLarge"
         "429":
           $ref: "#/components/responses/OpenAIGenerationRateLimited"
-        "500":
-          $ref: "#/components/responses/OpenAIGenerationServerError"
-        "502":
-          $ref: "#/components/responses/OpenAIGenerationUpstreamUnavailable"
-        "503":
-          $ref: "#/components/responses/OpenAIGenerationUnavailable"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /api/generate:
