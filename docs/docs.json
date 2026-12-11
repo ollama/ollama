@@ -283,6 +283,13 @@
             ]
           },
           {
+            "group": "Tools",
+            "pages": [
+              "POST /api/web_search",
+              "POST /api/web_fetch"
+            ]
+          },
+          {
             "group": "Administration",
             "pages": [
               "/api/cloud-usage",
