@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"mime"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -19,10 +17,9 @@ import (
 )
 
 type cloudProxyStream struct {
-	path      string
-	sse       bool
-	terminal  bool
-	responses cloudProxyResponses
+	path     string
+	sse      bool
+	terminal bool
 }
 
 func newCloudProxyStream(path string, resp *http.Response) *cloudProxyStream {
@@ -40,7 +37,7 @@ func newCloudProxyStream(path string, resp *http.Response) *cloudProxyStream {
 		if mediaType == "application/x-ndjson" {
 			return &cloudProxyStream{path: path}
 		}
-	case "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses":
+	case "/v1/chat/completions", "/v1/completions", "/v1/messages":
 		if mediaType == "text/event-stream" {
 			return &cloudProxyStream{path: path, sse: true}
 		}
@@ -87,19 +84,16 @@ func (s *cloudProxyStream) observe(frame []byte) {
 	}
 
 	event, data := cloudProxySSEFields(frame)
-	switch s.path {
-	case "/v1/messages":
+	if s.path == "/v1/messages" {
 		if string(event) == "message_stop" {
 			var message struct {
 				Type string `json:"type"`
 			}
 			s.terminal = json.Unmarshal(data, &message) == nil && message.Type == "message_stop"
 		}
-	case "/v1/responses":
-		s.terminal = s.responses.observe(data)
-	default:
-		s.terminal = bytes.Equal(data, []byte("[DONE]"))
+		return
 	}
+	s.terminal = bytes.Equal(data, []byte("[DONE]"))
 }
 
 type cloudProxyFrameReader struct {
@@ -173,13 +167,6 @@ func (s *cloudProxyStream) writeError(c *gin.Context, message string) error {
 		event = "error"
 		response := anthropic.NewError(http.StatusInternalServerError, message)
 		payload = anthropic.StreamErrorEvent{Type: response.Type, Error: response.Error}
-	case "/v1/responses":
-		if !c.Writer.Written() {
-			c.Header("Content-Type", "application/json")
-			c.JSON(http.StatusBadGateway, openai.NewError(http.StatusBadGateway, message))
-			return nil
-		}
-		event, payload = s.responses.failure(message)
 	default:
 		payload = openai.NewError(http.StatusInternalServerError, message)
 	}
@@ -228,80 +215,4 @@ func cloudProxySSEFields(frame []byte) (event, data []byte) {
 		}
 	}
 	return event, data
-}
-
-// cloudProxyResponses holds the state needed for a terminal response.failed
-// event while forwarding the upstream SSE bytes as received.
-type cloudProxyResponses struct {
-	response     map[string]json.RawMessage
-	completed    map[int]json.RawMessage
-	nextSequence int
-}
-
-func (s *cloudProxyResponses) observe(data []byte) (terminal bool) {
-	var event struct {
-		Type           string                     `json:"type"`
-		SequenceNumber *int                       `json:"sequence_number"`
-		Response       map[string]json.RawMessage `json:"response"`
-		OutputIndex    *int                       `json:"output_index"`
-		Item           json.RawMessage            `json:"item"`
-	}
-	if json.Unmarshal(data, &event) != nil {
-		return false
-	}
-	if event.SequenceNumber != nil && *event.SequenceNumber >= s.nextSequence {
-		s.nextSequence = *event.SequenceNumber + 1
-	}
-	switch event.Type {
-	case "response.created", "response.queued", "response.in_progress":
-		var id string
-		if json.Unmarshal(event.Response["id"], &id) == nil && id != "" {
-			s.response = event.Response
-		}
-	case "response.output_item.done":
-		if event.OutputIndex != nil && *event.OutputIndex >= 0 && len(event.Item) > 0 {
-			if s.completed == nil {
-				s.completed = make(map[int]json.RawMessage)
-			}
-			s.completed[*event.OutputIndex] = event.Item
-		}
-	case "response.completed", "response.failed", "response.incomplete":
-		return true
-	}
-	return false
-}
-
-func (s *cloudProxyResponses) failure(message string) (string, any) {
-	const code = "server_error"
-	if s.response == nil {
-		// A heartbeat can commit the stream before the cloud creates a response.
-		return "error", gin.H{
-			"type": "error", "sequence_number": s.nextSequence,
-			"code": code, "message": message, "param": nil,
-		}
-	}
-	response := make(map[string]any, len(s.response))
-	for key, value := range s.response {
-		response[key] = value
-	}
-	response["status"] = "failed"
-	response["incomplete_details"] = nil
-	response["error"] = openai.ResponsesError{Code: code, Message: message}
-	if len(s.completed) > 0 {
-		var output []json.RawMessage
-		_ = json.Unmarshal(s.response["output"], &output)
-		for index, item := range output {
-			if _, done := s.completed[index]; !done {
-				s.completed[index] = item
-			}
-		}
-		output = output[:0]
-		for _, index := range slices.Sorted(maps.Keys(s.completed)) {
-			output = append(output, s.completed[index])
-		}
-		response["output"] = output
-	}
-	return "response.failed", gin.H{
-		"type": "response.failed", "sequence_number": s.nextSequence, "response": response,
-	}
 }

@@ -32,11 +32,7 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 	messageStart := "event: message_start\ndata: {\"type\":\"message_start\"}\n\n"
 	messageStop := "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	responseCreated := "event: response.created\n" +
-		`data: {"type":"response.created","sequence_number":3,"response":{"id":"resp_cloud","object":"response","status":"in_progress","model":"test-model","output":[]}}` + "\n\n"
-	responseItemDone := "event: response.output_item.done\n" +
-		`data: {"type":"response.output_item.done","sequence_number":8,"output_index":0,"item":{"id":"msg_cloud","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Hel","annotations":[]}]}}` + "\n\n"
-	responseCompleted := "event: response.completed\n" +
-		`data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_cloud","status":"completed"}}` + "\n\n"
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_cloud","object":"response","status":"in_progress","model":"test-model","output":[]}}` + "\n\n"
 	nativeJSON := `{"model":"test-model","message":{"role":"assistant","content":"Hello"},"done":true}`
 
 	cases := []struct {
@@ -46,7 +42,6 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 		contentType string
 		encoding    string
 		upstream    string
-		wantStatus  int
 		check       func(t *testing.T, got string)
 	}{
 		{
@@ -146,6 +141,14 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			check:       checkOpenAIError(strings.ReplaceAll(openAIChunk, "\n", "\r")),
 		},
 		{
+			name:        "openai chat completions after a heartbeat",
+			path:        "/v1/chat/completions",
+			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: sse,
+			upstream:    ": heartbeat\n" + openAIChunk + `data: {"id":"c1"`,
+			check:       checkOpenAIError(": heartbeat\n" + openAIChunk),
+		},
+		{
 			name:        "openai completions",
 			path:        "/v1/completions",
 			body:        `{"model":"test-model:cloud","stream":true,"prompt":"hi"}`,
@@ -183,63 +186,12 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			check:       checkProxyBody(messageStart + messageStop),
 		},
 		{
-			name:        "openai responses",
+			name:        "openai responses left alone",
 			path:        "/v1/responses",
 			body:        `{"model":"test-model:cloud","stream":true,"input":"hi"}`,
 			contentType: sse,
-			upstream:    responseCreated + responseItemDone + "event: response.output_text.delta\ndata: {\"sequence_number\":9",
-			check: checkSSEErrorEvent(responseCreated+responseItemDone, "response.failed", func(t *testing.T, data map[string]any) {
-				response, _ := data["response"].(map[string]any)
-				errObj, _ := response["error"].(map[string]any)
-				if data["type"] != "response.failed" || data["sequence_number"] != float64(9) ||
-					response["id"] != "resp_cloud" || response["status"] != "failed" ||
-					errObj["code"] != "server_error" || !isCloudReadError(errObj["message"]) {
-					t.Fatalf("unexpected failed response: %v", data)
-				}
-				output, _ := response["output"].([]any)
-				if len(output) != 1 {
-					t.Fatalf("expected the completed item in the failed response: %v", response)
-				}
-				item, _ := output[0].(map[string]any)
-				if item["id"] != "msg_cloud" {
-					t.Errorf("unexpected completed item: %v", item)
-				}
-			}),
-		},
-		{
-			name:        "openai responses after completion",
-			path:        "/v1/responses",
-			body:        `{"model":"test-model:cloud","stream":true,"input":"hi"}`,
-			contentType: sse,
-			upstream:    responseCreated + responseCompleted,
-			check:       checkProxyBody(responseCreated + responseCompleted),
-		},
-		{
-			name:        "openai responses before a complete frame",
-			path:        "/v1/responses",
-			body:        `{"model":"test-model:cloud","stream":true,"input":"hi"}`,
-			contentType: sse,
-			upstream:    "event: response.created\ndata: {",
-			wantStatus:  http.StatusBadGateway,
-			check: func(t *testing.T, got string) {
-				var data map[string]map[string]any
-				if err := json.Unmarshal([]byte(got), &data); err != nil || !isCloudReadError(data["error"]["message"]) {
-					t.Fatalf("expected a JSON error response, got %q", got)
-				}
-			},
-		},
-		{
-			name:        "openai responses after a heartbeat",
-			path:        "/v1/responses",
-			body:        `{"model":"test-model:cloud","stream":true,"input":"hi"}`,
-			contentType: sse,
-			upstream:    ": heartbeat\n",
-			check: checkSSEErrorEvent(": heartbeat\n", "error", func(t *testing.T, data map[string]any) {
-				if data["type"] != "error" || data["sequence_number"] != float64(0) ||
-					data["code"] != "server_error" || !isCloudReadError(data["message"]) {
-					t.Errorf("unexpected responses error event: %v", data)
-				}
-			}),
+			upstream:    responseCreated + "event: response.output_text.delta\ndata: {",
+			check:       checkProxyBody(responseCreated + "event: response.output_text.delta\ndata: {"),
 		},
 		{
 			name:        "non-streaming native response",
@@ -286,12 +238,8 @@ func TestCloudProxyReportsInterruptedStream(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, req)
-			wantStatus := tc.wantStatus
-			if wantStatus == 0 {
-				wantStatus = http.StatusOK
-			}
-			if w.Code != wantStatus {
-				t.Fatalf("expected status %d, got %d: %s", wantStatus, w.Code, w.Body)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected status %d, got %d: %s", http.StatusOK, w.Code, w.Body)
 			}
 			tc.check(t, w.Body.String())
 		})
