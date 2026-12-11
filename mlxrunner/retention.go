@@ -84,6 +84,9 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		}
 		return
 	}
+	// Let the adaptive target decide retention, but enforceEvictionPolicy still
+	// clamps the paged-out snapshot budget so the allowance cannot grow without
+	// bound as observed usage raises it.
 	s.r.snapshotLimitBytes = math.MaxInt64
 	for _, c := range caches {
 		if c == nil {

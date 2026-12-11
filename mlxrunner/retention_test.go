@@ -103,6 +103,69 @@ func ampleMemory() fixedMemory {
 	return fixedMemory{AvailableRAM: free, FreeMemoryAboveTarget: &free}
 }
 
+// TestPagedOutSnapshotsRespectFixedBudget verifies that saved history keeps a
+// bounded byte ceiling even when the host reports ample free memory. macOS can
+// keep reporting reclaimable pages while paged-out snapshots grow, and the
+// adaptive allowance is measured against that usage, so distinct prompts added
+// snapshots without ever evicting them (issue #19891).
+func TestPagedOutSnapshotsRespectFixedBudget(t *testing.T) {
+	forEachEnv(t, func(t *testing.T, env *testEnv) {
+		pc := env.pc
+
+		// Distinct prompts sharing only a short root produce the
+		// per-conversation snapshot chains from the report.
+		for i := range 6 {
+			prompt := []int32{1, 2, int32(100 + i*10), int32(101 + i*10), int32(102 + i*10)}
+			simulateRequest(t, pc, prompt, []int32{int32(200 + i)})
+		}
+
+		var snapshots int
+		walkNodes(pc.root, func(n *trieNode) bool {
+			for _, s := range n.snapshots {
+				if s != nil {
+					snapshots++
+				}
+			}
+			return true
+		})
+		if snapshots == 0 {
+			t.Fatal("fixture produced no snapshots")
+		}
+
+		// Inflate each snapshot so the trie holds twice the fixed budget.
+		size := int(2*maxPagedOutBytes) / snapshots
+		walkNodes(pc.root, func(n *trieNode) bool {
+			if !n.hasSnapshots() {
+				return true
+			}
+			snaps := make([]cache.Snapshot, len(n.snapshots))
+			for i, s := range n.snapshots {
+				if s != nil {
+					snaps[i] = &fakeSnapshot{from: n.startOffset(), to: n.endOffset, byteSize: size}
+				}
+			}
+			n.setSnapshots(snaps, &pc.pagedOutBytes)
+			return true
+		})
+
+		// A successful host observation raises the adaptive allowance above
+		// the fixed budget. Page-out still has to enforce the ceiling.
+		pc.limitBytes = math.MaxInt64
+		frontier := pc.activePath[len(pc.activePath)-1]
+		frontier.setSnapshots(nil, &pc.pagedOutBytes)
+		if pc.pagedOutBytes <= maxPagedOutBytes {
+			t.Fatalf("fixture paged_out = %d, want > %d", pc.pagedOutBytes, maxPagedOutBytes)
+		}
+
+		pc.pageOut(frontier)
+
+		if pc.pagedOutBytes > maxPagedOutBytes {
+			t.Fatalf("paged_out = %d, want <= %d", pc.pagedOutBytes, maxPagedOutBytes)
+		}
+		checkTrieInvariants(t, pc.root)
+	})
+}
+
 func TestPressureEvictionPreservesSharedPrefix(t *testing.T) {
 	forEachEnv(t, func(t *testing.T, env *testEnv) {
 		pc := env.pc
