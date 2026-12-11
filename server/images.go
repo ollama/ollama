@@ -93,6 +93,10 @@ type Model struct {
 	// metadata files when the model is loaded.
 	metadata          ggufMetadata
 	projectorMetadata []ggufMetadata
+	// metadataErr is set when the model's or a projector's GGUF metadata could
+	// not be read, so the Model is usable but incomplete. Listings use it to
+	// avoid caching a row built from a partial load.
+	metadataErr bool
 	// runnerSelection is empty when the platform's default preference selected
 	// the manifest, or the explicitly requested runner otherwise.
 	runnerSelection string
@@ -819,6 +823,7 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 				md, err := readGGUFMetadata(layer.Digest)
 				if err != nil {
 					slog.Error("couldn't read model metadata", "error", err)
+					m.metadataErr = true
 					break
 				}
 				m.metadata = md
@@ -843,6 +848,7 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 			m.ProjectorPaths = append(m.ProjectorPaths, filename)
 			if md, err := readGGUFMetadata(layer.Digest); err != nil {
 				slog.Error("couldn't read projector metadata", "error", err)
+				m.metadataErr = true
 			} else {
 				m.projectorMetadata = append(m.projectorMetadata, md)
 			}
