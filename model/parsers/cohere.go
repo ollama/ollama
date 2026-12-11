@@ -98,15 +98,18 @@ func (p *CohereParser) Add(s string, done bool) (content string, thinking string
 		c, t, tc, more := p.eat(done)
 		contentSb.WriteString(c)
 		thinkingSb.WriteString(t)
-		calls = append(calls, tc...)
+		for _, call := range tc {
+			// JSON null and objects missing a name decode to nameless actions.
+			if strings.TrimSpace(call.Function.Name) == "" {
+				continue
+			}
+			call.Function.Index = p.callIndex
+			p.callIndex++
+			calls = append(calls, call)
+		}
 		if !more {
 			break
 		}
-	}
-
-	for i := range calls {
-		calls[i].Function.Index = p.callIndex
-		p.callIndex++
 	}
 
 	return contentSb.String(), thinkingSb.String(), calls, nil
