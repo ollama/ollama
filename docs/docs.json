@@ -291,7 +291,7 @@
             ]
           },
           {
-            "group": "OpenAI compatibility",
+            "group": "OpenAI-compatible",
             "pages": [
               "/api/openai-compatibility",
               "POST /v1/audio/speech",
@@ -300,7 +300,7 @@
             ]
           },
           {
-            "group": "Anthropic compatibility",
+            "group": "Anthropic-compatible",
             "pages": [
               "/api/anthropic-compatibility"
             ]
