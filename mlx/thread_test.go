@@ -3,6 +3,7 @@ package mlx
 import (
 	"context"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"testing"
 
@@ -30,6 +31,34 @@ func mlxTestThread(tb testing.TB) *mlxthreadtest.Thread {
 	}
 
 	return thread
+}
+
+// raceEnabled is mlxtest.raceEnabled; this package cannot import mlxtest.
+func raceEnabled() bool {
+	build, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range build.Settings {
+		if setting.Key == "-race" {
+			return true
+		}
+	}
+	return false
+}
+
+// skipHeavy is mlxtest.SkipHeavy; this package cannot import mlxtest.
+func skipHeavy(t testing.TB) {
+	t.Helper()
+	if !raceEnabled() {
+		return
+	}
+	if _, err := testThread(); err != nil {
+		t.Skipf("MLX not available: %v", err)
+	}
+	if !GPUIsAvailable() {
+		t.Skip("skipping compute-heavy MLX test on CPU under the race detector")
+	}
 }
 
 func withMLXThread(t *testing.T, fn func(*mlxthreadtest.T)) {

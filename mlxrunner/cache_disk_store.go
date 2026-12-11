@@ -1,29 +1,33 @@
 package mlxrunner
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ollama/ollama/envconfig"
 )
 
 // cacheDiskStore coordinates reservations and eviction across runners. A shared
-// namespace lease protects active files; cleanup acquires an exclusive lease.
+// namespace lease protects staging files. Readers lock individual checkpoints so
+// cleanup can reclaim idle files even while their model remains loaded.
 // OS locks are released on process death, including on Windows.
 type cacheDiskStore struct {
 	root    string
 	dir     string
 	lease   *os.File
-	limit   int64 // configured ceiling; zero selects automatic sizing
+	limit   int64 // resolved byte limit
 	reserve int64
+	ttl     time.Duration
 }
 
 func validCacheNamespace(name string) bool {
@@ -41,7 +45,7 @@ func validCachePendingName(name string) bool {
 	return ok && stem != "" && !strings.ContainsAny(stem, "./\\")
 }
 
-func openCacheDiskStore(ctx context.Context, root, namespace string, limit int64) (*cacheDiskStore, error) {
+func openCacheDiskStore(ctx context.Context, root, namespace string, limit int64, ttl time.Duration) (*cacheDiskStore, error) {
 	if !validCacheNamespace(namespace) {
 		return nil, fmt.Errorf("invalid cache namespace")
 	}
@@ -56,7 +60,10 @@ func openCacheDiskStore(ctx context.Context, root, namespace string, limit int64
 	if err != nil {
 		return nil, err
 	}
-	s := &cacheDiskStore{root: root, dir: dir, limit: limit, reserve: max(cacheMinimumFree, total/cacheFreeShare)}
+	if limit == 0 {
+		limit = diskPercentage(total, cacheDiskPercent)
+	}
+	s := &cacheDiskStore{root: root, dir: dir, limit: limit, ttl: ttl, reserve: diskPercentage(total, cacheMinFreePercent)}
 	// Serialize cleanup and the exclusive-to-shared transition with other
 	// openers and namespace GC. Windows cannot downgrade the lease atomically.
 	guard, err := s.lock(ctx)
@@ -69,14 +76,13 @@ func openCacheDiskStore(ctx context.Context, root, namespace string, limit int64
 		return nil, err
 	}
 	// Exclusive ownership lets startup cleanup include our own old checkpoints
-	// and abandoned staging files. A live peer protects both.
+	// and abandoned staging files. A live peer protects its staging files.
 	locked, err := lockCacheFile(lease, true)
 	if err != nil {
 		lease.Close()
 		return nil, err
 	}
-	// Prune before indexing checkpoints, preferring other unloaded models.
-	// A live peer protects this namespace, but not other inactive namespaces.
+	// Prune before indexing checkpoints. Active restores protect their files.
 	// A full disk must not prevent restoring surviving files.
 	if _, err := s.trim(ctx, 0, locked); err != nil {
 		lease.Close()
@@ -188,10 +194,9 @@ func (s *cacheDiskStore) reserveWrite(ctx context.Context, path string, bytes in
 // of this namespace, before any of its checkpoints have been opened.
 func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (bool, error) {
 	type victim struct {
-		path     string
-		size     int64
-		used     time.Time
-		priority int
+		path string
+		size int64
+		used time.Time
 	}
 	var victims []victim
 	var leases []*os.File
@@ -225,11 +230,16 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 				}
 			}
 		}
+		// Cleanup is best effort: entries missed by this scan or shutdown are
+		// reconsidered on the next cleanup pass or server start.
 		entries, err := os.ReadDir(base)
 		if err != nil {
 			return false, err
 		}
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 				continue
 			}
@@ -258,13 +268,7 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 					return false, fmt.Errorf("invalid KV storage size")
 				}
 				used += info.Size()
-				if removable {
-					priority := 0
-					if base == s.dir {
-						priority = 1
-					}
-					victims = append(victims, victim{name, info.Size(), info.ModTime(), priority})
-				}
+				victims = append(victims, victim{name, info.Size(), info.ModTime()})
 			} else if removable && validCachePendingName(entry.Name()) {
 				_ = os.Remove(name)
 			}
@@ -278,27 +282,30 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 		return false, fmt.Errorf("KV reservations exceed disk budget")
 	}
 	limit := s.limit
-	if limit == 0 {
-		limit = cacheDiskBudget(total, free, used)
-	}
 	required := reserved + bytes
-	if bytes > 0 && required > limit {
-		return false, nil // Eviction cannot make this reservation fit.
+	if bytes > 0 {
+		// Do not discard useful history for a write that cannot fit even after
+		// reclaiming the cached bytes. Check actual free space after each eviction.
+		available := free + min(used, total-free)
+		if required > limit || available < s.reserve || required > available-s.reserve {
+			return false, nil
+		}
 	}
 	fits := func() bool {
 		return used <= limit-required && free >= s.reserve && required <= free-s.reserve
 	}
 	slices.SortFunc(victims, func(a, b victim) int {
-		return cmp.Or(cmp.Compare(a.priority, b.priority), a.used.Compare(b.used))
+		return a.used.Compare(b.used)
 	})
+	expires := time.Now().Add(-s.ttl)
 	for _, v := range victims {
-		if fits() {
+		if v.used.After(expires) && fits() {
 			break
 		}
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if err := os.Remove(v.path); err == nil {
+		if removeCacheCheckpoint(v.path, v.used) {
 			used -= v.size
 			// Sparse files and unrelated disk users make logical bytes removed
 			// an unreliable estimate of physical space reclaimed.
@@ -361,12 +368,13 @@ func reclaimCacheReservation(path string) (int64, error) {
 	return int64(binary.LittleEndian.Uint64(data[:])), nil
 }
 
-// PruneCache reclaims abandoned writes and excess disk cache at server startup.
-// Build identity controls reuse, not lifetime: inactive caches from different
-// builds share the budget and eviction order. Live runners keep their OS leases.
-func PruneCache() error {
-	p, enabled, err := loadCachePolicy()
-	if err != nil || !enabled {
+// PruneCache reclaims abandoned writes, expired checkpoints and excess disk cache.
+// Build identity controls reuse, not lifetime: caches from all builds share
+// the budget, TTL and eviction order. Active restores keep their file locks.
+func PruneCache(ctx context.Context) error {
+	// Disabling disk caching must not strand checkpoints from previous runs.
+	p, _, err := loadCachePolicy()
+	if err != nil {
 		return err
 	}
 	total, _, err := cacheDiskSpace(p.dir)
@@ -376,8 +384,8 @@ func PruneCache() error {
 	if err != nil {
 		return err
 	}
-	s := &cacheDiskStore{root: p.dir, limit: p.diskLimit, reserve: max(cacheMinimumFree, total/cacheFreeShare)}
-	ctx, cancel := context.WithTimeout(context.Background(), checkpointOpenTimeout)
+	s := &cacheDiskStore{root: p.dir, limit: p.diskBudget(total), ttl: p.diskTTL, reserve: diskPercentage(total, cacheMinFreePercent)}
+	ctx, cancel := context.WithTimeout(ctx, checkpointOpenTimeout)
 	defer cancel()
 	guard, err := s.lock(ctx)
 	if err != nil {
@@ -386,4 +394,61 @@ func PruneCache() error {
 	defer guard.Close()
 	_, err = s.trim(ctx, 0, false)
 	return err
+}
+
+// lockCheckpoint protects the complete restore, including yields between layers.
+// A busy or missing file is an ordinary cache miss.
+func lockCheckpoint(path string, exclusive bool) (*os.File, error) {
+	f, err := openCheckpointLock(path)
+	if err != nil {
+		return nil, err
+	}
+	locked, err := lockCacheFile(f, exclusive)
+	if err != nil || !locked {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func removeCacheCheckpoint(path string, modified time.Time) bool {
+	f, err := lockCheckpoint(path, true)
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil || f == nil {
+		return false
+	}
+	defer f.Close()
+	// A reader may have refreshed the timestamp after the directory scan.
+	info, err := f.Stat()
+	if err != nil || !modified.IsZero() && info.ModTime().After(modified) {
+		return false
+	}
+	return os.Remove(path) == nil
+}
+
+// RunCacheCleanup serializes periodic and scheduler-triggered cleanup away from
+// request handling. A buffered event channel coalesces overlapping requests.
+func RunCacheCleanup(ctx context.Context, events <-chan struct{}) {
+	if envconfig.NoPrune() {
+		return
+	}
+	ticker := time.NewTicker(checkpointReapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case _, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+		}
+		if err := PruneCache(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("KV cache cleanup deferred", "error", err)
+		}
+	}
 }

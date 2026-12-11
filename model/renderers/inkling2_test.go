@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -40,5 +41,32 @@ func TestInkling2RendererMediaTransport(t *testing.T) {
 		if len(offsets[id]) != 1 || offsets[id][0] != strings.Index(want, marker) {
 			t.Errorf("tag %s offsets = %v, want its first occurrence", marker, offsets[id])
 		}
+	}
+}
+
+// Requests for none and xhigh resolve as the server does: none renders like
+// false, and xhigh like max.
+func TestInkling2RendererResolvedEffort(t *testing.T) {
+	thinking := ThinkingForRenderer("inkling2")
+	messages := []api.Message{{Role: "user", Content: "Hello"}}
+	for _, tt := range []struct {
+		requested, control any
+	}{
+		{"none", false},
+		{"xhigh", "max"},
+	} {
+		t.Run(fmt.Sprint(tt.requested), func(t *testing.T) {
+			prompt := func(think any) string {
+				resolved := ResolveThinking(&api.ThinkValue{Value: think}, thinking)
+				p, err := (&inkling2Renderer{}).Render(messages, nil, resolved)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			if got, want := prompt(tt.requested), prompt(tt.control); got != want {
+				t.Fatalf("think %v renders %q, want %q", tt.requested, got, want)
+			}
+		})
 	}
 }

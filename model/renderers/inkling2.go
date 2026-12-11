@@ -34,9 +34,10 @@ func inkling2Audio(data []byte) bool {
 
 func (*inkling2Renderer) Thinking() *model.Thinking {
 	return &model.Thinking{
-		// Distinct levels only; the template's none and xhigh repeat false and max.
-		Values:  []any{false, "minimal", "low", "medium", "high", "max"},
-		Default: "high",
+		// The template's none and xhigh repeat false and max.
+		Values:   []any{false, "none", "minimal", "low", "medium", "high", "xhigh", "max"},
+		Default:  "high",
+		Disabled: []string{"none"},
 	}
 }
 

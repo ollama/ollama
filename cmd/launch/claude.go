@@ -1,6 +1,7 @@
 package launch
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,8 +9,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/modelref"
 )
 
 // Claude implements Runner for Claude Code integration.
@@ -58,9 +62,14 @@ func (c *Claude) Run(model string, models []LaunchModel, args []string) error {
 	// A passed-through --model can select a different client model. The local
 	// serving metadata belongs only to the model resolved by this launcher.
 	contextModel := model
+	clientInfoOnly := false
 	for i, arg := range args {
 		if arg == "--" {
 			break
+		}
+		switch arg {
+		case "--help", "-h", "--version", "-v":
+			clientInfoOnly = true
 		}
 		if arg == "--model" && i+1 < len(args) {
 			contextModel = args[i+1]
@@ -79,6 +88,8 @@ func (c *Claude) Run(model string, models []LaunchModel, args []string) error {
 		for i := range models {
 			models[i].ServingContextLength = 0
 		}
+	} else if _, override := os.LookupEnv("CLAUDE_CODE_MAX_CONTEXT_TOKENS"); !override && !clientInfoOnly {
+		models = claudeResolveAutomaticContext(model, models)
 	}
 
 	cmd := exec.Command(claudePath, c.args(model, args)...)
@@ -88,6 +99,43 @@ func (c *Claude) Run(model string, models []LaunchModel, args []string) error {
 
 	cmd.Env = append(os.Environ(), c.envVars(model, models)...)
 	return cmd.Run()
+}
+
+// claudeResolveAutomaticContext asks the scheduler to load or reuse a runner
+// with default options before reading the selected local model's context.
+func claudeResolveAutomaticContext(model string, models []LaunchModel) []LaunchModel {
+	for i, resolved := range models {
+		if !SameModelRef(model, resolved.Name) || resolved.claudeContextFormat == "" || resolved.ServingContextLength > 0 {
+			continue
+		}
+		ref, err := modelref.ParseRef(model)
+		if err != nil || ref.Source == modelref.ModelSourceCloud {
+			return models
+		}
+		client, err := api.ClientFromEnvironment()
+		if err != nil {
+			return models
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		progressDone := make(chan struct{})
+		progress := time.AfterFunc(500*time.Millisecond, func() {
+			fmt.Fprintf(os.Stderr, "Loading %s in Ollama...\n", model)
+			close(progressDone)
+		})
+		length, _ := loadModelContextLength(ctx, client, contextModelRef{
+			name: ref.Base + ":local", format: resolved.claudeContextFormat, digest: resolved.manifestDigest,
+		})
+		if !progress.Stop() {
+			<-progressDone
+		}
+		if length > 0 {
+			models = cloneLaunchModels(models)
+			models[i].ServingContextLength = length
+		}
+		break
+	}
+	return models
 }
 
 func (c *Claude) envVars(model string, models []LaunchModel) []string {

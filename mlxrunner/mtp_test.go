@@ -16,6 +16,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/nn"
 	sampler "github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
@@ -88,6 +89,9 @@ var _ model.Model = (*fakeMTPModel)(nil)
 // fakeMTPDraft is a cacheless draft that extends b.InputIDs through predict;
 // a map (not a step counter) keeps drafting consistent regardless of batching.
 type fakeMTPDraft struct {
+	anchorChecks int
+	batches      []int
+
 	// layouts records each Forward's Batch.Layout, like fakeMTPModel's.
 	layouts [][]any
 
@@ -105,12 +109,35 @@ func (d *fakeMTPDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
 
 func (d *fakeMTPDraft) NewCaches() []cache.Cache { return nil }
 
-func (d *fakeMTPDraft) Forward(b *batch.Batch, _, _ []cache.Layer) (hidden, auxHidden *mlx.Array) {
+// AttendsTargetHistory matches the real cacheless MTP drafts: the anchor
+// validation above reads the target's history, so the fake declares it.
+func (d *fakeMTPDraft) AttendsTargetHistory() bool { return true }
+
+func (d *fakeMTPDraft) Forward(b *batch.Batch, target, _ []cache.Layer) (hidden, auxHidden *mlx.Array) {
+	if len(target) > 0 {
+		if attention, ok := target[len(target)-1].(cache.Attention); ok {
+			history := attention.View(b)
+			rows := history.Rows()
+			if rows == nil {
+				rows = []*nn.KVHistory{history}
+			}
+			for i, row := range rows {
+				if got, want := int(b.SeqOffsets[i]), row.K().Dim(2)-1; got != want {
+					panic(fmt.Sprintf("cacheless MTP anchor %d, target anchor %d", got, want))
+				}
+				d.anchorChecks++
+			}
+		}
+	}
+	d.batches = append(d.batches, b.InputIDs.Dim(0))
 	d.layouts = append(d.layouts, b.Layout)
 	mlx.Eval(b.InputIDs)
-	prev := b.InputIDs.Ints()[0]
-	d.calls = append(d.calls, draftCall{position: b.SeqOffsets[0], from: prev})
-	return oneHotLogits([]int32{d.predict[prev]}), mlx.Zeros(mlx.DTypeFloat32, 1, 1, mtpTestVocab)
+	ids := b.InputIDs.Ints()
+	for i, prev := range ids {
+		d.calls = append(d.calls, draftCall{position: b.SeqOffsets[i], from: prev})
+		ids[i] = d.predict[prev]
+	}
+	return oneHotLogits(ids).Reshape(b.InputIDs.Dim(0), 1, mtpTestVocab), mlx.Zeros(mlx.DTypeFloat32, b.InputIDs.Dim(0), 1, mtpTestVocab)
 }
 
 // Unembed is the identity: the fake's hidden already is its one-hot logits.
@@ -196,6 +223,11 @@ func newTestTokenizer(t fatalTester, eos []int32) *tokenizer.Tokenizer {
 	for i := range mtpTestVocab {
 		vocab[fmt.Sprintf("%d", i)] = int32(i)
 	}
+	return loadTestTokenizer(t, vocab, eos)
+}
+
+func loadTestTokenizer(t fatalTester, vocab map[string]int32, eos []int32) *tokenizer.Tokenizer {
+	t.Helper()
 	model := map[string]any{
 		"type":   "BPE",
 		"vocab":  vocab,
@@ -1360,4 +1392,373 @@ func scriptedCandidates(r *Runner, tokens []int32) *draftCandidates {
 	d := (&mtpDrafter{spec: s}).open(nil)
 	d.committed(mlx.FromValues([]int32{0}, 1, 1), mlx.Zeros(mlx.DTypeFloat32, 1, 1, mtpTestVocab), 0, nil)
 	return d.propose(mlx.FromValues([]int32{0}, 1), len(tokens))
+}
+
+func TestMTPBatchPreservesSamplingAndPendingWrites(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		for _, depth := range []int{1, 3} {
+			mlxtest.RunSubtest(t, fmt.Sprintf("cached=%v/depth=%d", cached, depth), func(t *mlxtest.T) {
+				var schedulers []*batchScheduler
+				var heads []*fakeMTPDraft
+				for range 2 {
+					f := fakeMTPDraft{predict: map[int32]int32{0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 1}}
+					var draft model.DraftModel = &f
+					head := &f
+					if cached {
+						d := &schedulingDraft{fakeMTPDraft: f}
+						draft, head = d, &d.fakeMTPDraft
+					}
+					r := &Runner{Sampler: sampler.New(4096), cache: &prefixCache{}}
+					defer r.Sampler.Free()
+					r.spec = newSpeculation(r, 0, draft, nil, nil)
+					s := &batchScheduler{r: r}
+					for i, count := range []int{4, 6, 9, 3} {
+						opts := sampler.Options{Temperature: float32(i * 6), UseSeed: true, Seed: 42 + i, RepeatPenalty: 1.2, RepeatLastN: 8}
+						r.Sampler.Add(i, opts, []int32{int32(i + 1)})
+						cs := draft.NewCaches()
+						for _, c := range cs {
+							defer c.Free()
+						}
+						spec := newSpeculation(r, i, draft, nil, cs).open(request{SamplerOpts: opts}, nil)
+						defer spec.close()
+						d := spec.drafter.(*mtpDraftSession)
+						ids := make([]int32, count)
+						for j := range ids {
+							ids[j] = int32(i + 1)
+						}
+						d.committed(mlx.FromValues(ids, 1, count), oneHotLogits(ids), 0, nil)
+						current := mlx.FromValues([]int32{int32(i + 1)}, 1)
+						d.settle(current)
+						decoder := spec.decoder(current, count, nil)
+						defer decoder.scope.Close()
+						budget := 100
+						if i == 3 {
+							budget = depth
+						}
+						s.slots = append(s.slots, &batchSlot{id: i, request: &batchRequest{spec: spec, decoder: decoder, output: &generationOutput{limit: budget}}})
+					}
+					head.batches = nil
+					schedulers, heads = append(schedulers, s), append(heads, head)
+				}
+				serial, shared := schedulers[0], schedulers[1]
+				controller := newDepthController()
+				controller.scheduled = depth
+				for round := range 2 {
+					for _, s := range schedulers {
+						for i := range 3 {
+							d := s.slots[i].request.spec.drafter.(*mtpDraftSession)
+							ids := make([]int32, 1+i/2)
+							for j := range ids {
+								ids[j] = int32(i + 1)
+							}
+							d.committed(mlx.FromValues(ids, 1, len(ids)), oneHotLogits(ids), d.frontier, nil)
+						}
+					}
+					beforeCalls := len(heads[1].batches)
+					got := shared.proposeMTP(shared.slots, controller)
+					if len(got) != 3 || got[shared.slots[3]] != nil {
+						t.Fatalf("round%d candidate rows=%d", round, len(got))
+					}
+					for i := range 3 {
+						d := serial.slots[i].request.decoder.(*speculativeDecoder)
+						want := d.s.drafter.propose(d.current.Token, depth)
+						g := got[shared.slots[i]]
+						if !slices.Equal(g.tokens.Ints(), want.tokens.Ints()) {
+							t.Fatalf("round%d row%d sampled tokens differ", round, i)
+						}
+						gp, wp := mlx.Contiguous(g.dist.Probs, false).Floats(), mlx.Contiguous(want.dist.Probs, false).Floats()
+						if !slices.Equal(gp, wp) {
+							t.Fatalf("round%d row%d probabilities differ", round, i)
+						}
+						if i == 1 && slices.Max(gp) >= .99 {
+							t.Fatal("fixture did not exercise nontrivial sampling")
+						}
+						if cached {
+							a := shared.slots[i].request.spec.drafter.(*mtpDraftSession)
+							b := d.s.drafter.(*mtpDraftSession)
+							if a.committedDraftOffset != b.committedDraftOffset || a.drafter.spec.draftKV[0].Offset() != b.drafter.spec.draftKV[0].Offset() || !slices.Equal(a.drafter.spec.draftKV[0].State()[0].Floats(), b.drafter.spec.draftKV[0].State()[0].Floats()) {
+								t.Fatalf("round%d row%d cache differs", round, i)
+							}
+						}
+					}
+					wantCalls := depth
+					if cached {
+						wantCalls = depth + 1
+					} // shared flush lengths1/1 and2, then depth-1 steps
+					if len(heads[1].batches)-beforeCalls != wantCalls {
+						t.Fatalf("head forwards %v, want%d", heads[1].batches[beforeCalls:], wantCalls)
+					}
+					if cached && !slices.Contains(heads[1].batches[beforeCalls:], 2) {
+						t.Fatal("equal-length flushes not shared")
+					}
+				}
+				// A row whose budget is spent to the draft, counting the results
+				// a held round already consumed, stays on the ordinary path.
+				shared.slots[1].request.output.limit = depth + 1
+				shared.slots[1].request.output.generated = 1
+				shared.slots[2].request.output.limit = depth
+				before := len(heads[1].batches)
+				if shared.proposeMTP(shared.slots, controller) != nil || len(heads[1].batches) != before {
+					t.Fatal("a row within a draft of its budget joined a shared proposal")
+				}
+			})
+		}
+	}
+}
+
+type mtpFlushFeaturesDraft struct{}
+
+func (mtpFlushFeaturesDraft) NewCaches() []cache.Cache                { return []cache.Cache{cache.NewKVCache()} }
+func (mtpFlushFeaturesDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
+func (mtpFlushFeaturesDraft) Unembed(h *mlx.Array) *mlx.Array         { return h }
+func (mtpFlushFeaturesDraft) Forward(b *batch.Batch, _, cs []cache.Layer) (*mlx.Array, *mlx.Array) {
+	kv := b.InputIDs.AsType(mlx.DTypeFloat32).Reshape(b.InputIDs.Dim(0), 1, b.InputIDs.Dim(1), 1)
+	cs[0].(cache.Attention).Update(b, kv, kv)
+	return b.Hidden, b.Hidden
+}
+
+func TestMTPBatchFlushChecksBeforeMutating(t *testing.T) {
+	for _, invalid := range []string{"target layers", "draft layers", "draft owner", "pending lengths"} {
+		mlxtest.RunSubtest(t, invalid, func(t *mlxtest.T) {
+			r := &Runner{cache: &prefixCache{}}
+			var sessions []*mtpDraftSession
+			var owners []*cache.KVCache
+			for i := range 2 {
+				target, draft := cache.NewKVCache(), cache.NewKVCache()
+				value := float32(i + 1)
+				kv := mlx.FromValues([]float32{value, value, value}, 1, 1, 3, 1)
+				target.Update(nil, kv, kv)
+				draft.Update(nil, kv, kv)
+				targets, drafts := []cache.Cache{target}, []cache.Cache{draft}
+				spec := &speculation{r: r, draft: mtpFlushFeaturesDraft{}, targets: targets, draftKV: drafts}
+				d := newMTPDrafter(spec).open(nil).(*mtpDraftSession)
+				defer func() {
+					spec.targets, spec.draftKV = targets, drafts
+					d.close()
+					target.Free()
+					draft.Free()
+				}()
+				d.queueCacheWrites(mlx.FromValues([]int32{4, 5}, 1, 2), oneHotLogits([]int32{4, 5}))
+				d.captureMedia([]batch.MediaItem{{Pos: 4, Features: mlx.FromValues([]float32{10, 20}, 1, 2)}}, 5)
+				// Leave a speculative suffix that a valid flush would rewind.
+				suffix := kv.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, 1), mlx.Slice())
+				draft.Update(nil, suffix, suffix)
+				sessions = append(sessions, d)
+				owners = append(owners, draft)
+			}
+			switch invalid {
+			case "target layers":
+				sessions[1].drafter.spec.targets = nil
+			case "draft layers":
+				sessions[1].drafter.spec.draftKV = nil
+			case "draft owner":
+				sessions[1].drafter.spec.draftKV = sessions[0].drafter.spec.draftKV
+			case "pending lengths":
+				sessions[1].queueCacheWrites(mlx.FromValues([]int32{6}, 1, 1), oneHotLogits([]int32{6}))
+			}
+			before := make([]mtpDraftSession, len(sessions))
+			media := make([]batch.MediaItem, len(sessions))
+			for i, d := range sessions {
+				before[i], media[i] = *d, d.pendingMedia[4]
+			}
+			var failure any
+			func() {
+				defer func() { failure = recover() }()
+				flushMTPBatch(sessions)
+			}()
+			if failure == nil {
+				t.Fatal("invalid batch did not fail")
+			}
+			wantFailure := "cache batch:"
+			if invalid == "pending lengths" {
+				wantFailure = "mtp: flush rows have different lengths"
+			}
+			if !strings.Contains(fmt.Sprint(failure), wantFailure) {
+				t.Fatalf("unexpected failure: %v", failure)
+			}
+			for i, d := range sessions {
+				if d.pending != before[i].pending || d.pendingCount != before[i].pendingCount ||
+					!slices.Equal(d.pendingTokens, before[i].pendingTokens) || !slices.Equal(d.pendingHiddens, before[i].pendingHiddens) {
+					t.Errorf("row %d consumed pending pairs", i)
+				}
+				if d.committedDraftOffset != before[i].committedDraftOffset {
+					t.Errorf("row %d advanced committed offset", i)
+				}
+				if len(d.pendingMedia) != 1 || d.pendingMedia[4].Features != media[i].Features || d.lastDelivered[4] != 5 {
+					t.Errorf("row %d consumed pending media", i)
+				}
+				if owners[i].Offset() != 4 {
+					t.Errorf("row %d rewound owner to %d", i, owners[i].Offset())
+				}
+			}
+		})
+	}
+}
+
+func TestMTPBatchFlushOwnsHeldFeatures(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const rows, width, columns, survivor = 4, 32768, 4, 2
+		sessions := make([]*mtpDraftSession, rows)
+		mlx.DefaultStream().Synchronize()
+		before := mlx.ActiveMemory()
+		mlx.Scoped(func() {
+			for i := range sessions {
+				draft := mtpFlushFeaturesDraft{}
+				r := &Runner{cache: &prefixCache{}}
+				spec := &speculation{r: r, draft: draft, draftKV: draft.NewCaches()}
+				d := newMTPDrafter(spec).open(nil).(*mtpDraftSession)
+				sessions[i] = d
+				t.Cleanup(d.close)
+				t.Cleanup(spec.draftKV[0].Free)
+				ids := mlx.Zeros(mlx.DTypeInt32, 1, columns)
+				h := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 1, columns, width), float32(i+1))
+				d.committed(ids, h, 0, nil)
+				d.queueFrontier(mlx.FromValues([]int32{0}, 1))
+			}
+			flushMTPBatch(sessions)
+		})
+		for i, d := range sessions {
+			if i != survivor {
+				d.close()
+				d.drafter.spec.draftKV[0].Free()
+			}
+		}
+		mlx.DefaultStream().Synchronize()
+		// Frontier may retain one input run; held hidden and aux each own one row.
+		limit := (columns+2)*width*4 + 128*1024
+		if held := mlx.ActiveMemory() - before; held > limit {
+			t.Fatalf("one session retained%d bytes, allowance%d", held, limit)
+		}
+		for _, h := range []*mlx.Array{sessions[survivor].heldHidden, sessions[survivor].heldAuxHidden} {
+			values := h.Floats()
+			if len(values) != width {
+				t.Fatalf("held values%d", len(values))
+			}
+			for _, v := range values {
+				if v != survivor+1 {
+					t.Fatalf("wrong surviving value%g", v)
+				}
+			}
+		}
+	})
+}
+
+func TestMTPBatchHeldStateAfterRestoreAndSettle(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		r := &Runner{Sampler: sampler.New(4096), cache: &prefixCache{}}
+		defer r.Sampler.Free()
+		draft := &schedulingDraft{fakeMTPDraft: fakeMTPDraft{predict: map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5}}}
+		var sessions []*mtpDraftSession
+		var current []*mlx.Array
+		for i, offset := range []int{0, 5, 9} {
+			cs := draft.NewCaches()
+			for _, c := range cs {
+				defer c.Free()
+			}
+			if offset > 0 {
+				b := &batch.Batch{SeqOffsets: []int32{0}, SeqQueryLens: []int32{int32(offset)}}
+				kv := mlx.Zeros(mlx.DTypeFloat32, 1, 1, offset, 1)
+				cs[0].(cache.Attention).Update(b, kv, kv)
+			}
+			r.Sampler.Add(i, sampler.Options{}, nil)
+			spec := newSpeculation(r, i, draft, nil, cs).open(request{}, nil)
+			defer spec.close()
+			d := spec.drafter.(*mtpDraftSession)
+			// A restored prompt re-evaluates its boundary token. This leaves no
+			// pending pairs until the following output token arrives.
+			d.committed(mlx.FromValues([]int32{1}, 1, 1), oneHotLogits([]int32{1}), offset, nil)
+			if d.pendingCount != 0 || d.heldHidden != nil {
+				t.Fatal("fixture already has held output")
+			}
+			next := mlx.FromValues([]int32{2}, 1)
+			if i == 1 {
+				d.settle(next)
+			}
+			sessions = append(sessions, d)
+			current = append(current, next)
+		}
+		for round := range 2 {
+			got := proposeMTPBatch(sessions, current, 1)
+			for i, d := range sessions {
+				if d.heldHidden == nil || d.heldAuxHidden == nil || d.pendingCount != 0 || d.committedDraftOffset != d.frontier {
+					t.Fatalf("round %d row %d has incomplete settled state", round, i)
+				}
+				if got[i] == nil || !slices.Equal(got[i].tokens.Ints(), []int32{3}) {
+					t.Fatalf("round %d row %d proposals differ", round, i)
+				}
+			}
+		}
+	})
+}
+
+type mtpMediaRecord struct {
+	seq, pos int
+	opaque   any
+	values   []float32
+}
+
+type mediaMTPDraft struct {
+	schedulingDraft
+	media   [][]mtpMediaRecord
+	layouts [][]any
+}
+
+func (d *mediaMTPDraft) Forward(b *batch.Batch, target, cs []cache.Layer) (*mlx.Array, *mlx.Array) {
+	d.layouts = append(d.layouts, slices.Clone(b.Layout))
+	var records []mtpMediaRecord
+	for _, item := range b.Media {
+		records = append(records, mtpMediaRecord{item.Seq, item.Pos, item.Opaque, item.Features.Floats()})
+	}
+	d.media = append(d.media, records)
+	return d.schedulingDraft.Forward(b, target, cs)
+}
+
+func TestMTPBatchFlushKeepsMediaAndLayoutsWithOwner(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		draft := &mediaMTPDraft{schedulingDraft: schedulingDraft{fakeMTPDraft: fakeMTPDraft{predict: map[int32]int32{1: 2, 2: 3, 3: 4}}}}
+		r := &Runner{cache: &prefixCache{}}
+		layouts := []any{"image-a", nil, "image-b"}
+		var sessions []*mtpDraftSession
+		for i, n := range []int{4, 6, 8} {
+			cs := draft.NewCaches()
+			for _, c := range cs {
+				defer c.Free()
+			}
+			d := newMTPDrafter(newSpeculation(r, i, draft, nil, cs)).open([]any{layouts[i]}).(*mtpDraftSession)
+			defer d.close()
+			ids := make([]int32, n)
+			for j := range ids {
+				ids[j] = 1
+			}
+			d.committed(mlx.FromValues(ids, 1, n), oneHotLogits(ids), 0, nil)
+			d.settle(mlx.FromValues([]int32{2}, 1))
+			sessions = append(sessions, d)
+		}
+		draft.media = nil
+		draft.layouts = nil
+		for i, d := range sessions {
+			mlx.Scoped(func() {
+				var media []batch.MediaItem
+				if layouts[i] != nil {
+					media = []batch.MediaItem{{Pos: d.frontier + 1, Opaque: layouts[i], Features: mlx.FromValues([]float32{float32(i + 10), float32(i + 20)}, 1, 2)}}
+				}
+				d.committed(mlx.FromValues([]int32{2, 3}, 1, 2), oneHotLogits([]int32{2, 3}), d.frontier, media)
+			})
+		}
+		flushMTPBatch([]*mtpDraftSession{sessions[2], sessions[0], sessions[1]})
+		want := []mtpMediaRecord{{0, 9, "image-b", []float32{12, 22}}, {1, 5, "image-a", []float32{10, 20}}}
+		if !reflect.DeepEqual(draft.media, [][]mtpMediaRecord{want}) || !reflect.DeepEqual(draft.layouts, [][]any{{"image-b", "image-a", nil}}) {
+			t.Fatalf("remapped metadata: media=%+v layouts=%v", draft.media, draft.layouts)
+		}
+		for _, d := range sessions {
+			if len(d.pendingMedia) != 0 {
+				t.Fatal("completed media remained pending")
+			}
+			d.committed(mlx.FromValues([]int32{3}, 1, 1), oneHotLogits([]int32{3}), d.frontier, nil)
+		}
+		flushMTPBatch(sessions)
+		if len(draft.media) != 2 || len(draft.media[1]) != 0 || !reflect.DeepEqual(draft.layouts[1], layouts) {
+			t.Fatalf("subsequent flush retained wrong metadata: media=%+v layouts=%v", draft.media, draft.layouts)
+		}
+	})
 }

@@ -24,7 +24,16 @@ type Array struct {
 func New(name string) *Array {
 	t := &Array{name: name}
 	currentScope.take(t)
+	liveArrays++
 	return t
+}
+
+// Like other MLX state, liveArrays is accessed only on the MLX thread.
+var liveArrays int
+
+// LiveArrays returns the number of arrays that have not been freed.
+func LiveArrays() int {
+	return liveArrays
 }
 
 type scalarTypes interface {
@@ -128,6 +137,7 @@ func (t *Array) valid() bool {
 func (t *Array) free() {
 	mlxCheck(C.mlx_array_free(t.ctx))
 	t.ctx.ctx = nil
+	liveArrays--
 }
 
 func (t *Array) String() string {
@@ -206,26 +216,39 @@ func (t *Array) Float() float32 {
 	return float32(item)
 }
 
+// readRowMajor copies t's elements to the host in row-major order. A view
+// whose strides are not row-major (a broadcast, a transpose, a column slice)
+// is first copied through Contiguous; reading its buffer directly would skip
+// elements or run past the end of it.
+func readRowMajor[T int32 | float32](t *Array) []T {
+	out := make([]T, t.Size())
+	Eval(t)
+	var rowMajor C.bool
+	mlxCheck(C._mlx_array_is_row_contiguous(&rowMajor, t.ctx))
+	if !rowMajor {
+		s := enterScope()
+		defer exitScope(s)
+		t = Contiguous(t, false)
+		Eval(t)
+	}
+	// The typed mlx-c getters only cast the same base pointer.
+	data := mlxCheck(C.mlx_array_data_uint8(t.ctx))
+	copy(out, unsafe.Slice((*T)(unsafe.Pointer(data)), len(out)))
+	return out
+}
+
 func (t *Array) Ints() []int32 {
 	if dt := t.DType(); dt != DTypeInt32 {
 		panic(fmt.Sprintf("mlx: Ints requires DTypeInt32, got %v", dt))
 	}
-	Eval(t)
-	data := mlxCheck(C.mlx_array_data_int32(t.ctx))
-	ints := make([]int32, t.Size())
-	copy(ints, unsafe.Slice((*int32)(unsafe.Pointer(data)), len(ints)))
-	return ints
+	return readRowMajor[int32](t)
 }
 
 func (t *Array) Floats() []float32 {
 	if dt := t.DType(); dt != DTypeFloat32 {
 		panic(fmt.Sprintf("mlx: Floats requires DTypeFloat32, got %v", dt))
 	}
-	Eval(t)
-	data := mlxCheck(C.mlx_array_data_float32(t.ctx))
-	floats := make([]float32, t.Size())
-	copy(floats, unsafe.Slice((*float32)(unsafe.Pointer(data)), len(floats)))
-	return floats
+	return readRowMajor[float32](t)
 }
 
 func (t *Array) Save(name string) error {

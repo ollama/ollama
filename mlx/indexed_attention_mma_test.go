@@ -56,6 +56,7 @@ func qsaBlockList(tc qsaBlockCase, topK int) (blocks, ends *Array) {
 }
 
 func TestIndexedBlockAttentionMmaMatchesReference(t *testing.T) {
+	skipHeavy(t)
 	for _, tc := range []qsaBlockCase{
 		{name: "prefill full", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1},
 		{name: "prefill ordered", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, ordered: true},
@@ -161,5 +162,39 @@ func TestIndexedBlockAttentionMmaDispatches(t *testing.T) {
 			check(indexedBlockAttentionMmaMinQueryLength-1, indexedBlockAttentionKernelName)
 			check(1, indexedBlockAttentionKernelName)
 		})
+	})
+}
+
+// A declined tensor-unit launch takes the per-query kernel.
+func TestIndexedBlockAttentionMmaDeclinesToPerQueryKernel(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		if !MetalIsAvailable() || !hasMetalTensorOps() {
+			t.Skip("requires Metal tensor ops")
+		}
+		const headDim, queryHeads, kvHeads, blockSize, queries, keys = 256, 16, 2, 4, 8, 64
+		tc := qsaBlockCase{
+			name: "declined", headDim: headDim, queryLength: queries, keyLen: keys,
+			queryHeads: queryHeads, kvHeads: kvHeads, blockSize: blockSize, batch: 1,
+		}
+		q := patternArray(DTypeBFloat16, []int{1, queryHeads, queries, headDim}, 0.1, 0.03, 7, 19)
+		k := patternArray(DTypeBFloat16, []int{1, kvHeads, keys, headDim}, -0.05, 0.02, 5, 17)
+		v := patternArray(DTypeBFloat16, []int{1, kvHeads, keys, headDim}, 0.2, 0.04, 3, 13)
+		blocks, ends := qsaBlockList(tc, keys/blockSize)
+		scale := float32(1 / math.Sqrt(float64(headDim)))
+		if got := IndexedBlockScaledDotProductAttention(q, k, v, blocks, ends, blockSize, scale); got.name != indexedBlockAttentionMmaName {
+			t.Fatalf("test shape executed %s, want %s", got.name, indexedBlockAttentionMmaName)
+		}
+
+		disabled := indexedBlockAttentionMma.metalDisabled
+		indexedBlockAttentionMma.metalDisabled = true
+		defer func() { indexedBlockAttentionMma.metalDisabled = disabled }()
+		got := IndexedBlockScaledDotProductAttention(q, k, v, blocks, ends, blockSize, scale)
+		if got.name != indexedBlockAttentionKernelName {
+			t.Fatalf("declined tensor-unit launch executed %s, want %s", got.name, indexedBlockAttentionKernelName)
+		}
+		want := indexedBlockScaledDotProductAttentionGraph(q, k, v, blocks, ends, blockSize, scale)
+		if err := requireClose("declined prefill", got, want, 5e-3); err != nil {
+			t.Fatal(err)
+		}
 	})
 }

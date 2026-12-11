@@ -57,7 +57,9 @@ type DraftModel interface {
 
 	// Forward consumes b.Hidden (the draft-conditioning state) and returns
 	// its hidden plus the aux hidden that seeds the next step. targetCaches
-	// is read-only, for drafts that attend over the target's history.
+	// is read-only, for drafts that attend over the target's history; such a
+	// draft must report AttendsTargetHistory() true so the runner rolls the
+	// target back before the next proposal reads it.
 	Forward(b *batch.Batch, targetCaches, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array)
 
 	// Unembed projects a hidden state to vocabulary logits.
@@ -98,9 +100,10 @@ type BlockSelector interface {
 }
 
 var (
-	mu            sync.Mutex
-	registry      = make(map[string]func(root *Root) (Model, error))
-	draftRegistry = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	mu                       sync.Mutex
+	registry                 = make(map[string]func(root *Root) (Model, error))
+	draftRegistry            = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	hostBackedTensorRegistry = make(map[string]func(root *Root) ([]string, error))
 )
 
 // Register registers a model constructor by architecture name.
@@ -113,6 +116,26 @@ func Register(arch string, fn func(root *Root) (Model, error)) {
 		panic(fmt.Sprintf("model architecture %q already registered", arch))
 	}
 	registry[arch] = fn
+}
+
+// RegisterHostBackedTensors registers the model's admission-time selection of
+// tensor layers that its loader keeps on the host. Unknown models count all
+// tensor layers as GPU-resident.
+func RegisterHostBackedTensors(arch string, fn func(root *Root) ([]string, error)) {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, exists := hostBackedTensorRegistry[arch]; exists {
+		panic(fmt.Sprintf("host-backed tensors for architecture %q already registered", arch))
+	}
+	hostBackedTensorRegistry[arch] = fn
+}
+
+// HostBackedTensorSelector returns the model's host-tensor selection, if any.
+func HostBackedTensorSelector(arch string) (func(root *Root) ([]string, error), bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	fn, ok := hostBackedTensorRegistry[arch]
+	return fn, ok
 }
 
 // RegisterDraft registers a draft model constructor by architecture name.
