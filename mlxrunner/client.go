@@ -49,10 +49,24 @@ type Client struct {
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
 	stdin               io.WriteCloser
+	group               bool // runner owns its process group
 	closed              bool
 }
 
-var runnerShutdownTimeout = 5 * time.Second
+// Shutdown deadlines. Every stage is bounded: a runner that cannot be reaped
+// must never block the caller, which would otherwise hold the scheduler's
+// runner lock and leave the process untracked.
+var (
+	// runnerShutdownTimeout is how long the runner gets to exit after its
+	// control pipe is closed.
+	runnerShutdownTimeout = 5 * time.Second
+	// runnerTerminateTimeout is how long the runner gets to exit after a
+	// SIGTERM to its process group.
+	runnerTerminateTimeout = 2 * time.Second
+	// runnerKillTimeout is how long to wait for the OS to reap the runner
+	// after SIGKILL.
+	runnerKillTimeout = 5 * time.Second
+)
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 
@@ -147,30 +161,91 @@ type CompletionResponse struct {
 	Error *api.StatusError
 }
 
-// Close asks the subprocess to stop, with a deadline for unresponsive runners.
+// Close stops the subprocess. It closes the control pipe so the runner can
+// exit cleanly, then escalates to SIGTERM and SIGKILL for the runner's whole
+// process group. Every stage is bounded, so a runner stuck in a native call
+// cannot block the caller forever while it keeps its memory. A runner that
+// survives SIGKILL keeps its pid so a later Close can retry it.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.closed = true
-	if c.cmd != nil && c.cmd.Process != nil {
-		slog.Info("stopping mlx runner subprocess", "pid", c.cmd.Process.Pid)
-		// EOF is a portable stop signal, including for Windows processes with
-		// no console. It also notifies the runner when its parent exits.
+	if c.cmd == nil || c.cmd.Process == nil {
+		return nil
+	}
+
+	pid := c.cmd.Process.Pid
+	if c.exited(0) {
 		if c.stdin != nil {
-			c.stdin.Close()
+			_ = c.stdin.Close()
 			c.stdin = nil
 		}
+		c.cmd = nil
+		return nil
+	}
+
+	slog.Info("stopping mlx runner subprocess", "pid", pid)
+	if c.stdin != nil {
+		// EOF is a portable stop signal, including for Windows processes with
+		// no console. It also notifies the runner when its parent exits.
+		_ = c.stdin.Close()
+		c.stdin = nil
+		if c.exited(runnerShutdownTimeout) {
+			slog.Info("mlx runner subprocess stopped", "pid", pid)
+			c.cmd = nil
+			return nil
+		}
+		slog.Warn("mlx runner did not stop before deadline", "pid", pid)
+	}
+
+	if c.group {
+		if err := runnerStopSignal(c.cmd, c.group); err != nil {
+			slog.Warn("send SIGTERM to mlx runner failed", "pid", pid, "error", err)
+		}
+		if c.exited(runnerTerminateTimeout) {
+			slog.Info("mlx runner subprocess stopped after SIGTERM", "pid", pid)
+			c.cmd = nil
+			return nil
+		}
+		slog.Warn("mlx runner did not stop after SIGTERM", "pid", pid)
+	}
+
+	if err := runnerKillSignal(c.cmd, c.group); err != nil {
+		slog.Warn("kill mlx runner failed", "pid", pid, "error", err)
+	}
+	if c.exited(runnerKillTimeout) {
+		slog.Info("mlx runner subprocess killed", "pid", pid)
+		c.cmd = nil
+		return nil
+	}
+
+	// Keep the command so Pid still reports the runner and a later Close can
+	// retry. The kernel runs a pending SIGKILL as soon as the native call
+	// returns, so the process must not be forgotten here.
+	slog.Error("mlx runner subprocess survived SIGKILL", "pid", pid)
+	return fmt.Errorf("mlx runner subprocess %d survived SIGKILL", pid)
+}
+
+// exited reports whether the subprocess has been reaped, waiting up to wait
+// for it to exit when wait is positive.
+func (c *Client) exited(wait time.Duration) bool {
+	if wait <= 0 {
 		select {
 		case <-c.done:
-		case <-time.After(runnerShutdownTimeout):
-			slog.Warn("mlx runner did not stop before deadline", "pid", c.cmd.Process.Pid)
-			c.cmd.Process.Kill()
+			return true
+		default:
+			return false
 		}
-		<-c.done
-		c.cmd = nil
 	}
-	return nil
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // requestGrammar returns the structural tag the runner decodes under: the
@@ -449,6 +524,16 @@ func (c *Client) HasExited() bool {
 
 // Load checks whether the model fits in GPU memory and starts the subprocess.
 func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
+	// A Client owns one subprocess: its reap goroutine owns c.done, so a
+	// second process could never be tracked or stopped and would hold the
+	// model's memory until the OS reclaims it.
+	c.mu.Lock()
+	running := c.cmd
+	c.mu.Unlock()
+	if running != nil && running.Process != nil {
+		return nil, fmt.Errorf("mlx runner subprocess already running (pid %d)", running.Process.Pid)
+	}
+
 	if len(gpus) > 0 {
 		modelSize := c.memory.Load()
 		// We currently only use the first GPU with MLX
@@ -496,6 +581,9 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	// Spawn subprocess: ollama runner --model <name> --port <port>
 	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
 	cmd.Env = os.Environ()
+	// Keep the runner and anything it spawns in one process group so Close can
+	// stop all of them, not just the direct child.
+	group := prepareRunner(cmd)
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
 		return nil, fmt.Errorf("unable to determine loaded MLX library path: %w", err)
@@ -583,12 +671,13 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	}
 	if err := llm.AddRunnerToJob(cmd.Process.Pid); err != nil {
 		stdin.Close()
-		_ = cmd.Process.Kill()
+		_ = runnerKillSignal(cmd, group)
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("assign mlx runner to runner job: %w", err)
 	}
 	c.cmd = cmd
 	c.stdin = stdin
+	c.group = group
 
 	// Reap subprocess when it exits
 	go func() {
