@@ -356,6 +356,78 @@ func TestLlamaServerChatPromptEvalCountIncludesCache(t *testing.T) {
 	}
 }
 
+func TestLlamaServerPromptProgress(t *testing.T) {
+	for _, endpoint := range []string{"/completion", "/v1/chat/completions"} {
+		for _, enabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/opt-in=%t", endpoint, enabled), func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/health" {
+						fmt.Fprint(w, `{"status":"ok"}`)
+						return
+					}
+					if r.URL.Path != endpoint {
+						t.Errorf("unexpected path: %s", r.URL.Path)
+						http.NotFound(w, r)
+						return
+					}
+					var body struct {
+						ReturnProgress *bool `json:"return_progress"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode runner request: %v", err)
+					}
+					if enabled && (body.ReturnProgress == nil || !*body.ReturnProgress) || !enabled && body.ReturnProgress != nil {
+						t.Errorf("return_progress = %v, expected opt-in %t", body.ReturnProgress, enabled)
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: {\"choices\":[],\"prompt_progress\":{\"total\":17,\"cache\":12,\"processed\":15,\"time_ms\":2}}\n\n")
+					if endpoint == "/completion" {
+						fmt.Fprint(w, "data: {\"content\":\"OK\",\"stop\":false}\n\ndata: {\"stop\":true,\"stop_type\":\"eos\"}\n\n")
+					} else {
+						fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n")
+						fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+					}
+				}))
+				defer srv.Close()
+
+				runner := &llamaServerRunner{
+					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+					cmd:     fakeRunningCmd(),
+					sem:     semaphore.NewWeighted(1),
+					options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+				}
+				type event struct {
+					progress *api.PromptProgress
+					content  string
+					done     bool
+				}
+				var got []event
+				var err error
+				if endpoint == "/completion" {
+					opts := api.DefaultOptions()
+					err = runner.Completion(t.Context(), CompletionRequest{Prompt: "test", Options: &opts, ReturnProgress: enabled},
+						func(resp CompletionResponse) { got = append(got, event{resp.PromptProgress, resp.Content, resp.Done}) })
+				} else {
+					err = runner.Chat(t.Context(), ChatRequest{Messages: []api.Message{{Role: "user", Content: "test"}}, ReturnProgress: enabled},
+						func(resp ChatResponse) {
+							got = append(got, event{resp.PromptProgress, resp.Message.Content, resp.Done})
+						})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := []event{{content: "OK"}, {done: true}}
+				if enabled {
+					want = append([]event{{progress: &api.PromptProgress{Total: 17, Cache: 12, Processed: 15, TimeMS: 2}}}, want...)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("got events %+v, want %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
 func TestLlamaServerStreamsHandleLargeSSELines(t *testing.T) {
 	tests := []struct {
 		name       string

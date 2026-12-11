@@ -146,8 +146,10 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 				}
 			}
 
-			// ToStreamChunks always emits at least one chunk.
-			w.firstChunkSent = true
+			// Progress frames precede the first assistant delta.
+			if chatResponse.PromptProgress == nil {
+				w.firstChunkSent = true
+			}
 		}
 
 		if chatResponse.Done {
