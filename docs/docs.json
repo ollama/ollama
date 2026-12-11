@@ -293,7 +293,10 @@
           {
             "group": "OpenAI-compatible",
             "pages": [
-              "/api/openai-compatibility"
+              "/api/openai-compatibility",
+              "POST /v1/chat/completions",
+              "POST /v1/responses",
+              "POST /v1/completions"
             ]
           },
           {
