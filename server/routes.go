@@ -1246,24 +1246,23 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return limit
 	}
 
+	// Safetensors models keep their context length in the manifest config
+	// rather than in the GGUF metadata.
+	contextLength := int(m.metadata.Int("context_length"))
+	if contextLength == 0 && m.Config.ModelFormat == "safetensors" {
+		contextLength = m.Config.ContextLen
+	}
+	if opts.NumCtx > 0 {
+		contextLength = min(opts.NumCtx, contextLength)
+	}
+
 	inputTokensAndContext := func(text string) ([]int, int, error) {
 		tokens, err := r.Tokenize(ctx, text)
 		if err != nil {
 			return nil, 0, err
 		}
 
-		// GGUF metadata carries the GGUF context length; safetensors (MLX)
-		// models never populate ggufMetadata, so fall back to the manifest
-		// config's context_length written by create/ from the HF config.
-		ctxLen := int(m.metadata.Int("context_length"))
-		if ctxLen == 0 && m.Config.ModelFormat == "safetensors" {
-			ctxLen = m.Config.ContextLen
-		}
-		if opts.NumCtx > 0 {
-			ctxLen = min(opts.NumCtx, ctxLen)
-		}
-
-		return tokens, adjustTokenLimit(tokens, ctxLen), nil
+		return tokens, adjustTokenLimit(tokens, contextLength), nil
 	}
 
 	truncateInputToLimit := func(text string, limit int) (string, bool, error) {
@@ -1293,9 +1292,39 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return truncateInputToLimit(text, 0)
 	}
 
+	textRunner, hasTextEmbedding := r.(interface {
+		EmbeddingText(context.Context, string, int, bool) ([]float32, int, error)
+	})
+	truncate := req.Truncate == nil || *req.Truncate
+
 	embedWithRetry := func(item embedInput) ([]float32, int, error) {
+		if hasTextEmbedding && len(item.media) == 0 {
+			if contextLength <= 0 {
+				return nil, 0, fmt.Errorf("input after truncation exceeds maximum context length")
+			}
+			emb, count, err := textRunner.EmbeddingText(ctx, item.text, contextLength, truncate)
+			var serr api.StatusError
+			if !truncate || !errors.As(err, &serr) || serr.StatusCode != http.StatusRequestEntityTooLarge {
+				return emb, count, err
+			}
+
+			// A runner limit may be lower than the API context. Retry at
+			// the existing batch bound only when it will shorten the text.
+			retryLimit := opts.NumBatch
+			if retryLimit > 0 && retryLimit < contextLength {
+				tokens, err := r.Tokenize(ctx, item.text)
+				if err != nil {
+					return nil, 0, err
+				}
+				if len(tokens) > adjustTokenLimit(tokens, retryLimit) {
+					return textRunner.EmbeddingText(ctx, item.text, retryLimit, true)
+				}
+			}
+			return nil, 0, fmt.Errorf("input exceeds maximum context length and cannot be truncated further")
+		}
+
 		text := item.text
-		if req.Truncate != nil && !*req.Truncate {
+		if !truncate {
 			tokens, ctxLen, err := inputTokensAndContext(text)
 			if err != nil {
 				return nil, 0, err
@@ -1329,7 +1358,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		if !errors.As(err, &serr) || serr.StatusCode != http.StatusRequestEntityTooLarge {
 			return nil, 0, err
 		}
-		if req.Truncate != nil && !*req.Truncate {
+		if !truncate {
 			return nil, 0, err
 		}
 
