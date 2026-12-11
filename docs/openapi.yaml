@@ -1371,14 +1371,8 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
-    OpenAIAudioServerError:
-      description: Audio processing failed before a response began.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIAudioErrorResponse"
-    OpenAIAudioUnavailable:
-      description: The server's request queue is full.
+    OpenAIAudioUnexpectedError:
+      description: An Ollama error returned before the audio response starts.
       content:
         application/json:
           schema:
@@ -2364,7 +2358,9 @@ paths:
   /v1/audio/speech:
     post:
       summary: Generate speech
-      description: Turn text into speech with a [local speech model](/capabilities/speech). The server sends audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
+      description: |
+        Turn text into speech with a [local speech model](/capabilities/speech). The server sends audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateSpeech
       x-mint:
         href: /api/audio-speech
@@ -2403,10 +2399,8 @@ paths:
           $ref: "#/components/responses/OpenAIAudioBadRequest"
         "404":
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
-        "500":
-          $ref: "#/components/responses/OpenAIAudioServerError"
-        "503":
-          $ref: "#/components/responses/OpenAIAudioUnavailable"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /v1/audio/transcriptions:
     post:
       summary: Transcribe audio
@@ -2414,6 +2408,8 @@ paths:
         Transcribe a WAV recording in the spoken language with the local server. Long recordings are split into pieces based on the model's clip limit.
 
         With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object in a data frame and ends without a done event.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateTranscription
       x-mint:
         href: /api/audio-transcriptions
@@ -2441,10 +2437,8 @@ paths:
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
         "413":
           $ref: "#/components/responses/OpenAIAudioUploadTooLarge"
-        "500":
-          $ref: "#/components/responses/OpenAIAudioServerError"
-        "503":
-          $ref: "#/components/responses/OpenAIAudioUnavailable"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /v1/audio/translations:
     post:
       summary: Translate audio
@@ -2452,6 +2446,8 @@ paths:
         Translate a WAV recording with the local server. The target language defaults to English. Set `to_language` to choose another language.
 
         The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateTranslation
       x-mint:
         href: /api/audio-translations
@@ -2480,10 +2476,8 @@ paths:
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
         "413":
           $ref: "#/components/responses/OpenAIAudioUploadTooLarge"
-        "500":
-          $ref: "#/components/responses/OpenAIAudioServerError"
-        "503":
-          $ref: "#/components/responses/OpenAIAudioUnavailable"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /api/usage:
     get:
       summary: Cloud usage
