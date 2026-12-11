@@ -704,17 +704,26 @@ func normalizeFilePath(fp string) string {
 		"\\*", "*", // Escaped asterisk
 		"\\?", "?", // Escaped question mark
 		"\\~", "~", // Escaped tilde
+		"\\#", "#", // Escaped hash
+		"\\%", "%", // Escaped percent
+		"\\@", "@", // Escaped at sign
+		"\\!", "!", // Escaped exclamation
+		"\\'", "'", // Escaped single quote
+		"\\"", "\\"", // Escaped double quote
+		"%20", " ", // URL encoded space
 	).Replace(fp)
 }
 
 func extractFileNames(input string) []string {
+	unescapedInput := unescapeInput(input)
+
 	// Regex to match file paths starting with optional drive letter, / ./ \ or .\ and include escaped or unescaped spaces (\ or %20)
 	// and followed by more characters and a file extension
 	// This will capture non filename strings, but we'll check for file existence to remove mismatches
-	regexPattern := `(?:[a-zA-Z]:)?(?:\./|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b`
+	regexPattern := `(?:[a-zA-Z]:)?(?:\./|/|\\)[^\s]*?\.(?i:jpg|jpeg|png|webp|wav)\b`
 	re := regexp.MustCompile(regexPattern)
 
-	return re.FindAllString(input, -1)
+	return re.FindAllString(unescapedInput, -1)
 }
 
 func extractFileData(input string) (string, []api.ImageData, error) {
