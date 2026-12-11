@@ -871,10 +871,15 @@ func (slot *slotState) distribution(ctx *slotCtx, logits *mlx.Array) Distributio
 }
 
 func sparseDistribution(opts Options, scores *mlx.Array) Distribution {
-	ids := mlx.TopKIndices(scores, opts.TopK)
+	selectIDs, filterTopP := mlx.TopKIndices, applyTopPProbs
+	if opts.TopP > 0 && opts.TopP < 1 && mlx.MetalIsAvailable() {
+		// Softmax preserves score order, so top-p can use the top-k order directly.
+		selectIDs, filterTopP = mlx.SortedTopKIndices, filterSortedTopP
+	}
+	ids := selectIDs(scores, opts.TopK)
 	topScores := scores.TakeAlongAxis(ids, -1).AsType(mlx.DTypeFloat32)
 	probs := mlx.SoftmaxAxis(mlx.DivScalar(topScores, opts.Temperature), -1, true)
-	probs = applyTopPProbs(probs, opts.TopP)
+	probs = filterTopP(probs, opts.TopP)
 	probs = applyMinPProbs(probs, opts.MinP)
 	return Distribution{IDs: ids, Probs: normalizeProbs(probs)}
 }
@@ -892,10 +897,14 @@ func applyTopPProbs(probs *mlx.Array, topP float32) *mlx.Array {
 	}
 	order := probs.Negative().ArgsortAxis(-1)
 	sorted := probs.TakeAlongAxis(order, -1)
-	prevCumProbs := sorted.Cumsum(-1, false, true).Subtract(sorted)
-	keep := prevCumProbs.Less(mlx.FromValue(topP))
-	filtered := mlx.Where(keep, sorted, mlx.FromValue(float32(0)))
+	filtered := filterSortedTopP(sorted, topP)
 	return mlx.Zeros(probs.DType(), probs.Dims()...).PutAlongAxis(order, filtered, -1)
+}
+
+func filterSortedTopP(sorted *mlx.Array, topP float32) *mlx.Array {
+	massBefore := sorted.Cumsum(-1, false, true).Subtract(sorted)
+	keep := massBefore.Less(mlx.FromValue(topP))
+	return mlx.Where(keep, sorted, mlx.FromValue(float32(0)))
 }
 
 func applyMinPProbs(probs *mlx.Array, minP float32) *mlx.Array {
