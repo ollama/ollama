@@ -3432,6 +3432,48 @@ func TestMemoryParsingWriterConcurrentReads(t *testing.T) {
 	}
 }
 
+func TestLlamaServerMemorySizeFallback(t *testing.T) {
+	const modelSize = 1024
+	modelPath := filepath.Join(t.TempDir(), "model.gguf")
+	if err := os.WriteFile(modelPath, make([]byte, modelSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name      string
+		gpus      []ml.DeviceInfo
+		numGPU    int
+		memTotal  uint64
+		memGPU    uint64
+		wantTotal uint64
+		wantVRAM  uint64
+	}{
+		{name: "no GPUs", numGPU: -1, wantTotal: modelSize},
+		{name: "explicit CPU only", gpus: []ml.DeviceInfo{{}}, numGPU: 0, wantTotal: modelSize},
+		{name: "automatic GPU offload", gpus: []ml.DeviceInfo{{}}, numGPU: -1, wantTotal: modelSize, wantVRAM: modelSize},
+		{name: "explicit GPU offload", gpus: []ml.DeviceInfo{{}}, numGPU: 1, wantTotal: modelSize, wantVRAM: modelSize},
+		{name: "parsed CPU buffers", numGPU: -1, memTotal: 2048, wantTotal: 2048},
+		{name: "parsed mixed buffers", gpus: []ml.DeviceInfo{{}}, numGPU: -1, memTotal: 2048, memGPU: 512, wantTotal: 2048, wantVRAM: 512},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := api.DefaultOptions()
+			opts.NumGPU = tt.numGPU
+			runner := &llamaServerRunner{
+				modelPath: modelPath,
+				options:   opts,
+				gpus:      tt.gpus,
+				memTotal:  tt.memTotal,
+				memGPU:    tt.memGPU,
+			}
+			total, vram := runner.MemorySize()
+			if total != tt.wantTotal || vram != tt.wantVRAM {
+				t.Fatalf("MemorySize() = %d/%d, want %d/%d", total, vram, tt.wantTotal, tt.wantVRAM)
+			}
+		})
+	}
+}
+
 func TestMemoryParsingWriterMemorySizeFullOffload(t *testing.T) {
 	tests := []struct {
 		name             string
