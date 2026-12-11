@@ -64,22 +64,20 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
-	qg := mlx.Reshape(a.QProj.Forward(x), B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
-	q := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(cfg.HeadDim)))
+	qgFlat := a.QProj.Forward(x)
+	qg := mlx.Reshape(qgFlat, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
 	gate := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(int(cfg.HeadDim), mlx.End))
 	gate = mlx.Reshape(gate, B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 
-	k := mlx.Reshape(a.KProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
-	v := mlx.Reshape(a.VProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
-	q = a.QNorm.Forward(q, cfg.RMSNormEps)
-	k = a.KNorm.Forward(k, cfg.RMSNormEps)
-	q = mlx.Transpose(q, 0, 2, 1, 3)
-	k = mlx.Transpose(k, 0, 2, 1, 3)
-	v = mlx.Transpose(v, 0, 2, 1, 3)
-	q = applyQwenRoPE(q, rope.cos, rope.sin, cfg.RopeDim)
-	k = applyQwenRoPE(k, rope.cos, rope.sin, cfg.RopeDim)
-
-	indexQ, rawIndexK := a.Indexer.Forward(x, rope.cos, rope.sin, cfg)
+	kFlat, vFlat := a.KProj.Forward(x), a.VProj.Forward(x)
+	indexFlat := a.Indexer.QKProj.Forward(x)
+	var q, k, v, indexQ, rawIndexK *mlx.Array
+	if p, ok := qsaPrep(qgFlat, kFlat, vFlat, indexFlat, rope.cos, rope.sin, a.QNorm.Weight, a.KNorm.Weight, a.Indexer.QNorm.Weight, cfg); ok {
+		q, k, v, indexQ, rawIndexK = p.q, p.k, p.v, p.indexQ, p.indexK
+	} else {
+		q, k, v = a.prepareGraph(qg, kFlat, vFlat, rope, cfg)
+		indexQ, rawIndexK = a.Indexer.prepareGraph(indexFlat, rope.cos, rope.sin, cfg)
+	}
 
 	var mainHistory, indexHistory *nn.KVHistory
 	if c != nil {
@@ -96,6 +94,9 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 			nn.WithKV(k, v, b.SeqQueryLens), nn.WithMask(nn.CausalMask()))
 	} else {
 		out = a.attend(b, q, indexQ, mainHistory, indexHistory, cfg)
+	}
+	if gated := qsaGate(out, qgFlat); gated != nil {
+		return a.OProj.Forward(gated)
 	}
 	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 	out = mlx.Mul(out, mlx.Sigmoid(gate))
@@ -125,17 +126,34 @@ func (a *fullAttention) attend(b *batch.Batch, q, indexQ *mlx.Array, main, index
 		return nn.ScaledDotProductAttention(b, q, cfg.Scale, nn.WithKVHistory(main), nn.WithMask(nn.CausalMask()))
 	}
 	// The indexer cache hands over compressed keys it already built, so a step
-	// only pays for the blocks its own tokens completed.
+	// only pays for the blocks its own tokens completed. The selection reads
+	// the raw four-head scores; its reduction belongs to the path that needs
+	// it.
 	compressed := index.K()
 	scores := mlx.Matmul(indexQ.AsType(mlx.DTypeFloat32), mlx.Transpose(compressed.AsType(mlx.DTypeFloat32), 0, 1, 3, 2))
-	scores = mlx.DivScalar(mlx.Sum(mlx.ReLU(scores), 1, false), float32(math.Sqrt(float64(cfg.IndexerHeadDim))))
 	blocks, queryEnds := qsaLogicalBlocks(scores, b, keyLength, cfg)
-	return qsaSparseAttention(q, main, blocks, queryEnds, cfg)
+	return qsaSparseAttention(q, main, blocks, queryEnds, int(keyLength), cfg)
 }
 
-func (a *attentionIndexer) Forward(x, cos, sin *mlx.Array, cfg *Config) (*mlx.Array, *mlx.Array) {
-	B, L := int32(x.Dim(0)), int32(x.Dim(1))
-	projected := a.QKProj.Forward(x)
+// prepareGraph is qsaPrep's graph path for q, k and v, and its reference.
+func (a *fullAttention) prepareGraph(qg, kFlat, vFlat *mlx.Array, rope ropeTables, cfg *Config) (q, k, v *mlx.Array) {
+	B, L := int32(qg.Dim(0)), int32(qg.Dim(1))
+	q = qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(cfg.HeadDim)))
+	k = mlx.Reshape(kFlat, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	v = mlx.Reshape(vFlat, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	q = a.QNorm.Forward(q, cfg.RMSNormEps)
+	k = a.KNorm.Forward(k, cfg.RMSNormEps)
+	q = mlx.Transpose(q, 0, 2, 1, 3)
+	k = mlx.Transpose(k, 0, 2, 1, 3)
+	v = mlx.Transpose(v, 0, 2, 1, 3)
+	q = applyQwenRoPE(q, rope.cos, rope.sin, cfg.RopeDim)
+	k = applyQwenRoPE(k, rope.cos, rope.sin, cfg.RopeDim)
+	return q, k, v
+}
+
+// prepareGraph is qsaPrep's graph path for the indexer query and raw key.
+func (a *attentionIndexer) prepareGraph(projected, cos, sin *mlx.Array, cfg *Config) (*mlx.Array, *mlx.Array) {
+	B, L := int32(projected.Dim(0)), int32(projected.Dim(1))
 	split := int(cfg.IndexerNumHeads * cfg.IndexerHeadDim)
 	q := projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, split))
 	k := projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(split, int((cfg.IndexerNumHeads+cfg.IndexerKVHeads)*cfg.IndexerHeadDim)))
@@ -306,9 +324,11 @@ func qsaSharedBlockFrame(b *batch.Batch, keyLength int32, L int32, dtype mlx.DTy
 // qsaLogicalBlocks reproduces the reference's compressed-block top-k.
 // Blocks outside a query's causal history are represented by -1; queryEnds
 // lets attention append the incomplete causal block without expanding the
-// selected blocks into per-token indices.
+// selected blocks into per-token indices. scores carries the indexer's raw
+// per-head scores [B, heads, L, blocks]; the fused selection reads them
+// directly and only the graph path pays the head reduction.
 func qsaLogicalBlocks(scores *mlx.Array, b *batch.Batch, keyLength int32, cfg *Config) (selected, queryEnds *mlx.Array) {
-	B, L := int32(scores.Dim(0)), int32(scores.Dim(1))
+	B, L := int32(scores.Dim(0)), int32(scores.Dim(2))
 	frame := qsaSharedBlockFrame(b, keyLength, L, scores.DType(), cfg)
 	ratio, budget := cfg.IndexerCompressRatio, cfg.IndexerBudget
 	blocks := keyLength / ratio
@@ -316,7 +336,17 @@ func qsaLogicalBlocks(scores *mlx.Array, b *batch.Batch, keyLength int32, cfg *C
 
 	selectedCount := min(blocks, budget/ratio)
 	if blocks > selectedCount {
-		masked := mlx.Where(blockValid, scores, frame.fill)
+		// One launch takes the top blocks straight off the raw scores; the
+		// graph path reduces the heads, masks the invisible blocks and pays
+		// Argpartition's full merge sort per query.
+		if fused := qsaSelectBlocks(scores, frame.queryEnds, int(selectedCount), int(ratio), float32(math.Sqrt(float64(cfg.IndexerHeadDim)))); fused != nil {
+			selected = fused
+			blockValid = selected.Less(frame.visibleBlocks)
+			selected = mlx.Where(blockValid, selected, frame.invalid).AsType(mlx.DTypeInt32)
+			return selected, frame.queryEnds
+		}
+		reduced := mlx.DivScalar(mlx.Sum(mlx.ReLU(scores), 1, false), float32(math.Sqrt(float64(cfg.IndexerHeadDim))))
+		masked := mlx.Where(blockValid, reduced, frame.fill)
 		partitioned := mlx.Argpartition(mlx.Neg(masked), int(selectedCount)-1, -1)
 		selected = partitioned.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(selectedCount)))
 	} else {
@@ -327,7 +357,12 @@ func qsaLogicalBlocks(scores *mlx.Array, b *batch.Batch, keyLength int32, cfg *C
 	return selected, frame.queryEnds
 }
 
-func qsaSparseAttention(q *mlx.Array, history *nn.KVHistory, blocks, queryEnds *mlx.Array, cfg *Config) *mlx.Array {
+func qsaSparseAttention(q *mlx.Array, history *nn.KVHistory, blocks, queryEnds *mlx.Array, keyLength int, cfg *Config) *mlx.Array {
+	// Prefill-sized chunks take the range-walking kernel; anything it declines
+	// keeps the per-query kernel the indexed-attention entry dispatches to.
+	if out := qsaRangeAttention(q, history.K(), history.V(), blocks, queryEnds, keyLength, int(cfg.IndexerCompressRatio), cfg.Scale); out != nil {
+		return out
+	}
 	return mlx.IndexedBlockScaledDotProductAttention(
 		q, history.K(), history.V(), blocks, queryEnds, int(cfg.IndexerCompressRatio), cfg.Scale,
 	)
