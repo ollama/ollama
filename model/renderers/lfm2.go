@@ -13,6 +13,9 @@ import (
 type LFM2Renderer struct {
 	IsThinking bool
 	useImgTags bool
+	// lfm25 leaves out the tool list and tool response tags, which the LFM2.5
+	// chat templates and model cards do not write.
+	lfm25 bool
 }
 
 const lfm2BOSToken = "<|startoftext|>"
@@ -242,7 +245,9 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 			firstSystemContent += "\n"
 		}
 		firstSystemContent += "List of tools: "
-		firstSystemContent += lfm2ToolListStartTag
+		if !r.lfm25 {
+			firstSystemContent += lfm2ToolListStartTag
+		}
 		firstSystemContent += "["
 		for i, tool := range tools {
 			firstSystemContent += lfm2JSON(lfm2ToolSchema(tool))
@@ -251,7 +256,9 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 			}
 		}
 		firstSystemContent += "]"
-		firstSystemContent += lfm2ToolListEndTag
+		if !r.lfm25 {
+			firstSystemContent += lfm2ToolListEndTag
+		}
 	}
 
 	// Output first system block if it has content
@@ -312,7 +319,7 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 				content = strings.TrimSpace(content[idx+len(lfm2ThinkingCloseTag):])
 			}
 		}
-		if message.Role == "tool" && !strings.Contains(content, lfm2ToolResponseStartTag) {
+		if message.Role == "tool" && !r.lfm25 && !strings.Contains(content, lfm2ToolResponseStartTag) {
 			content = lfm2ToolResponseStartTag + content + lfm2ToolResponseEndTag
 		}
 
