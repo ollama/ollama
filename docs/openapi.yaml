@@ -657,6 +657,9 @@ components:
         model_info:
           type: object
           description: Additional model metadata
+        serving_context_length:
+          type: integer
+          description: Per-request context limit for a local model when a fixed `num_ctx` (from request `options`, the Modelfile, or `OLLAMA_CONTEXT_LENGTH`) makes it known without loading the model, capped at the model's maximum. Omitted when unknown, such as with an automatic context length or a cloud model. The architecture maximum remains in `model_info`.
     ModelSummary:
       type: object
       description: Summary information for a locally available model
