@@ -129,6 +129,7 @@
               "/capabilities/structured-outputs",
               "/capabilities/decision",
               "/capabilities/vision",
+              "/capabilities/audio",
               "/capabilities/embeddings",
               "/capabilities/speech",
               "/capabilities/tool-calling",

@@ -1,0 +1,67 @@
+---
+title: Audio
+description: Transcribe audio files into text with models that accept audio input.
+---
+
+Audio models can turn speech in a WAV file into a transcript.
+
+## Quick start
+
+Start [Ollama](/quickstart), then download Gemma 4 E2B, which supports audio input:
+
+```shell
+ollama pull gemma4:e2b
+```
+
+Transcribe a recording from the terminal. Replace `./audio.wav` with the path to your WAV file:
+
+```shell
+ollama run gemma4:e2b --think=false ./audio.wav "Transcribe the audio exactly as spoken. Output only the spoken words."
+```
+
+## Transcribe audio with the API
+
+Upload a WAV file to the OpenAI-compatible `/v1/audio/transcriptions` endpoint. The examples below read `audio.wav` from the current directory and print the transcript.
+
+<Tabs>
+  <Tab title="cURL">
+    ```shell
+    curl http://localhost:11434/v1/audio/transcriptions \
+      -F "model=gemma4:e2b" \
+      -F "file=@audio.wav" \
+      -F "response_format=text"
+    ```
+  </Tab>
+  <Tab title="Python">
+    ```python
+    from openai import OpenAI
+
+    client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
+
+    with open("audio.wav", "rb") as audio:
+        transcript = client.audio.transcriptions.create(
+            model="gemma4:e2b",
+            file=audio,
+        )
+
+    print(transcript.text)
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```javascript
+    import fs from 'node:fs'
+    import OpenAI from 'openai'
+
+    const openai = new OpenAI({ baseURL: 'http://localhost:11434/v1', apiKey: 'ollama' })
+
+    const transcript = await openai.audio.transcriptions.create({
+      model: 'gemma4:e2b',
+      file: fs.createReadStream('audio.wav'),
+    })
+
+    console.log(transcript.text)
+    ```
+  </Tab>
+</Tabs>
+
+See [OpenAI compatibility](/api/openai-compatibility#v1audiotranscriptions) for supported formats, language options, and streaming.
