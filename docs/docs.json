@@ -244,43 +244,65 @@
         "openapi": "/openapi.yaml",
         "groups": [
           {
-            "group": "API Reference",
+            "group": "Guides",
             "pages": [
               "/api/introduction",
               "/api/authentication",
               "/api/streaming",
               "/api/usage",
-              "/api/errors",
-              "/api/openai-compatibility",
-              "/api/anthropic-compatibility"
+              "/api/errors"
             ]
           },
           {
-            "group": "Endpoints",
+            "group": "Ollama API",
             "pages": [
-              "POST /api/generate",
-              "POST /api/chat",
-              "POST /api/embed",
-              "POST /v1/systemone",
-              "GET /api/tags",
-              "GET /api/ps",
-              "POST /api/show",
-              "POST /api/create",
-              "POST /api/copy",
-              "POST /api/pull",
-              "POST /api/push",
-              "DELETE /api/delete",
-              "GET /api/version",
+              {
+                "group": "Inference",
+                "expanded": true,
+                "pages": [
+                  "POST /api/generate",
+                  "POST /api/chat",
+                  "POST /api/embed",
+                  "POST /v1/systemone"
+                ]
+              },
+              {
+                "group": "Models",
+                "expanded": true,
+                "pages": [
+                  "GET /api/tags",
+                  "POST /api/show",
+                  "GET /api/ps",
+                  "POST /api/create",
+                  "POST /api/copy",
+                  "POST /api/pull",
+                  "POST /api/push",
+                  "DELETE /api/delete"
+                ]
+              },
+              "GET /api/version"
+            ]
+          },
+          {
+            "group": "Ollama Cloud",
+            "pages": [
               "/api/cloud-usage",
               "/api/balance"
             ]
           },
           {
-            "group": "OpenAI audio",
+            "group": "OpenAI compatibility",
             "pages": [
+              "/api/openai-compatibility",
               "POST /v1/audio/speech",
               "POST /v1/audio/transcriptions",
               "POST /v1/audio/translations"
+            ]
+          },
+          {
+            "group": "Anthropic compatibility",
+            "pages": [
+              "/api/anthropic-compatibility"
             ]
           }
         ]
