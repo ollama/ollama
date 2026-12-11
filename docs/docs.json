@@ -274,6 +274,12 @@
               "/api/cloud-usage",
               "/api/balance"
             ]
+          },
+          {
+            "group": "Anthropic Messages",
+            "pages": [
+              "POST /v1/messages"
+            ]
           }
         ]
       }

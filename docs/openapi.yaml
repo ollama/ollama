@@ -17,6 +17,10 @@ components:
       type: http
       scheme: bearer
       bearerFormat: API Key
+    anthropicApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
   parameters:
     DigestParam:
       name: digest
@@ -1185,6 +1189,205 @@ components:
             balance_usd:
               type: number
               description: Remaining unexpired purchased credits in USD.
+    AnthropicMessagesRequest:
+      type: object
+      required: [model, max_tokens, messages]
+      properties:
+        model:
+          type: string
+          description: Model name
+        max_tokens:
+          type: integer
+          minimum: 1
+          description: Maximum number of tokens to generate
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [user, assistant]
+              content:
+                oneOf:
+                  - type: string
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/AnthropicMessageInputBlock"
+        system:
+          description: System prompt as text or as text blocks
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                required: [type, text]
+                properties:
+                  type:
+                    const: text
+                  text:
+                    type: string
+        stream:
+          type: boolean
+          default: false
+          description: Stream the message as server-sent events
+        temperature:
+          type: number
+        top_p:
+          type: number
+        top_k:
+          type: integer
+        stop_sequences:
+          type: array
+          items:
+            type: string
+        tools:
+          type: array
+          items:
+            type: object
+            required: [name]
+            properties:
+              type:
+                type: string
+                description: Tool type. Omit it for a custom function.
+              name:
+                type: string
+              description:
+                type: string
+              input_schema:
+                type: object
+                description: JSON Schema for the function's arguments
+              defer_loading:
+                type: boolean
+                description: Defer loading on clients and deployments that support client-side tool search
+        thinking:
+          type: object
+          properties:
+            type:
+              type: string
+              enum: [enabled, disabled]
+            budget_tokens:
+              type: integer
+              description: Accepted for compatibility. The local server does not enforce this budget.
+        output_config:
+          type: object
+          properties:
+            effort:
+              type: string
+              description: Reasoning effort for models that support it
+    AnthropicMessageInputBlock:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          description: Input block type such as text, image, tool_use, tool_result, or thinking
+        text:
+          type: string
+        source:
+          type: object
+          description: Base64 image source for vision-capable models
+          required: [type, media_type, data]
+          properties:
+            type:
+              const: base64
+            media_type:
+              type: string
+            data:
+              type: string
+              contentEncoding: base64
+        id:
+          type: string
+          description: Identifier of a tool call in an assistant message
+        name:
+          type: string
+          description: Function name for a tool_use block
+        input:
+          type: object
+          description: Arguments for a tool_use block
+        tool_use_id:
+          type: string
+          description: Identifier of the tool_use block that a tool_result answers
+        content:
+          description: Text or content blocks for a tool_result
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+        is_error:
+          type: boolean
+        thinking:
+          type: string
+        signature:
+          type: string
+    AnthropicMessagesResponse:
+      type: object
+      required: [id, type, role, model, content, usage]
+      properties:
+        id:
+          type: string
+        type:
+          const: message
+        role:
+          const: assistant
+        model:
+          type: string
+        content:
+          type: [array, "null"]
+          items:
+            type: object
+            required: [type]
+            properties:
+              type:
+                type: string
+                description: Output block type such as text, tool_use, or thinking
+              text:
+                type: string
+              id:
+                type: string
+              name:
+                type: string
+              input:
+                type: object
+              thinking:
+                type: string
+              signature:
+                type: string
+        stop_reason:
+          type: [string, "null"]
+          description: Reason generation stopped, for example end_turn, max_tokens, or tool_use
+        stop_sequence:
+          type: [string, "null"]
+        usage:
+          type: object
+          required: [input_tokens, output_tokens]
+          properties:
+            input_tokens:
+              type: integer
+            output_tokens:
+              type: integer
+            cache_read_input_tokens:
+              type: integer
+    AnthropicMessagesError:
+      type: object
+      required: [type, error]
+      properties:
+        type:
+          const: error
+        error:
+          type: object
+          required: [type, message]
+          properties:
+            type:
+              type: string
+              examples: [invalid_request_error, authentication_error, rate_limit_error]
+            message:
+              type: string
+        request_id:
+          type: string
     ErrorResponse:
       type: object
       properties:
@@ -2243,6 +2446,103 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /v1/messages:
+    post:
+      summary: Create a message
+      description: |
+        Generate a message with the Anthropic-compatible API. The local server accepts unauthenticated
+        requests. Direct cloud requests require an Ollama API key in the bearer or x-api-key header.
+        See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
+      operationId: anthropicCreateMessage
+      servers:
+        - url: http://localhost:11434
+          description: Ollama
+        - url: https://ollama.com
+          description: Ollama's cloud
+      security:
+        - {}
+        - bearerAuth: []
+        - anthropicApiKey: []
+      parameters:
+        - name: anthropic-version
+          in: header
+          description: Anthropic API version. Use `2023-06-01` for hosted requests.
+          schema:
+            type: string
+          example: "2023-06-01"
+      x-mint:
+        href: /api/anthropic-messages
+        metadata:
+          title: Create an Anthropic message
+          sidebarTitle: /v1/messages
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnthropicMessagesRequest"
+            example:
+              model: gemma4:31b
+              max_tokens: 128
+              messages:
+                - role: user
+                  content: Say hello in one sentence.
+      responses:
+        "200":
+          description: A message or a stream of message events
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesResponse"
+              example:
+                id: msg_example
+                type: message
+                role: assistant
+                model: gemma4:31b
+                content:
+                  - type: text
+                    text: Hello there!
+                stop_reason: end_turn
+                usage:
+                  input_tokens: 12
+                  output_tokens: 4
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  Set `stream` to `true` for server-sent events. The stream starts with
+                  `message_start`, followed by content block events such as `content_block_delta`.
+                  Read the final stop reason and token counts from `message_delta`, then expect
+                  `message_stop` on successful completion. The local server can send an `error` event
+                  if the response has already started.
+              example: |
+                event: message_start
+                data: {"type":"message_start","message":{"id":"msg_example","type":"message","role":"assistant","model":"gemma4:31b","content":[],"usage":{"input_tokens":12,"output_tokens":0}}}
+
+                event: content_block_start
+                data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+                event: content_block_delta
+                data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello there!"}}
+
+                event: content_block_stop
+                data: {"type":"content_block_stop","index":0}
+
+                event: message_delta
+                data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":12,"output_tokens":4}}
+
+                event: message_stop
+                data: {"type":"message_stop"}
+        default:
+          description: |
+            Request failed. Errors from the local cloud proxy can use the native Ollama error
+            format if they occur before compatibility handling.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/AnthropicMessagesError"
+                  - $ref: "#/components/schemas/ErrorResponse"
   /api/balance:
     get:
       summary: Balance
