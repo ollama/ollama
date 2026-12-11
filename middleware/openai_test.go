@@ -1387,6 +1387,27 @@ func TestChatMiddleware(t *testing.T) {
 	}
 }
 
+func TestChatMiddlewareUnauthorizedErrorType(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/v1/chat/completions", ChatMiddleware(), func(c *gin.Context) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"test","messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	var response openai.ErrorResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	// OpenAI reports a missing or invalid API key as a 401 invalid_request_error
+	if recorder.Code != http.StatusUnauthorized || response.Error.Type != "invalid_request_error" || response.Error.Message != "unauthorized" {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestCompletionsMiddleware(t *testing.T) {
 	type testCase struct {
 		name string
