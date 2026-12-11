@@ -102,6 +102,7 @@ func TestCandidateBlocksPadPartialLastBlock(t *testing.T) {
 // Scoring queries in row blocks bounds the scores' memory without changing any
 // selection: each query's scores, causal limit, and candidate blocks are its own.
 func TestSparseIndexerRowBlocksMatchOneBlock(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		const heads, width, low, hidden, length, count, start = 32, 128, 64, 64, 2047, 3000, 2000
 		rng := rand.New(rand.NewPCG(1, 2))

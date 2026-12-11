@@ -145,16 +145,16 @@ func TestCutCandidates(t *testing.T) {
 	})
 
 	// Rounds sharing one verification forward keep the longest kept prefix.
+	lengths := func(rounds []draftRound) []int {
+		var n []int
+		for _, r := range rounds {
+			n = append(n, r.candidates.tokens.Dim(1))
+		}
+		return n
+	}
 	t.Run("shared rounds", func(t *testing.T) {
 		mlxtest.Run(t, func(t *mlxtest.T) {
 			tokens := []int32{10, 11, 12, 13}
-			lengths := func(rounds []draftRound) []int {
-				var n []int
-				for _, r := range rounds {
-					n = append(n, r.candidates.tokens.Dim(1))
-				}
-				return n
-			}
 			newRounds := func(cut bool) []draftRound {
 				s := &speculationSession{spec: &speculation{confidenceCut: true}, fixedDepth: true}
 				other := &speculationSession{spec: &speculation{confidenceCut: cut}, fixedDepth: true}
@@ -173,6 +173,93 @@ func TestCutCandidates(t *testing.T) {
 			if got := lengths(rounds); !slices.Equal(got, []int{4, 4}) {
 				t.Fatalf("a round without the cut kept %v drafts, want [4 4]", got)
 			}
+			// Confident shared rounds stop at batchDraftCap drafts.
+			s := &speculationSession{spec: &speculation{confidenceCut: true}, fixedDepth: true}
+			rounds = []draftRound{
+				{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.99, 0.99, 0.99, 0.99})},
+				{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.99, 0.99, 0.99, 0.99})},
+			}
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{batchDraftCap, batchDraftCap}) {
+				t.Fatalf("confident shared rounds kept %v drafts, want %d each", got, batchDraftCap)
+			}
+			// Packed rounds keep their own cut, uncapped.
+			packed := &speculationSession{spec: &speculation{confidenceCut: true, packedVerify: true}, fixedDepth: true}
+			rounds = []draftRound{
+				{s: packed, candidates: newCandidates(tokens, decoys(tokens), []float32{0.99, 0.99, 0.99, 0.99})},
+				{s: packed, candidates: newCandidates(tokens, decoys(tokens), []float32{0.99, 0.1, 0.99, 0.99})},
+			}
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{4, 1}) {
+				t.Fatalf("confident packed rounds kept %v drafts, want [4 1]", got)
+			}
 		})
 	})
+
+	// Rounds that can verify packed keep their own confidence cut, so the
+	// shared forward carries each request's own row count.
+	t.Run("packed rounds keep their own cut", func(t *testing.T) {
+		mlxtest.Run(t, func(t *mlxtest.T) {
+			tokens := []int32{10, 11, 12, 13}
+			newRounds := func(packed bool) []draftRound {
+				s := &speculationSession{spec: &speculation{confidenceCut: true, packedVerify: packed}, fixedDepth: true}
+				return []draftRound{
+					{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.1, 0.9, 0.9, 0.9})},
+					{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.9, 0.9, 0.2, 0.9})},
+				}
+			}
+			rounds := newRounds(true)
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{1, 3}) {
+				t.Fatalf("packed rounds kept %v drafts, want each round's own [1 3]", got)
+			}
+			// A packed round that runs without the cut keeps every draft.
+			rounds = newRounds(true)
+			rounds[1].s = &speculationSession{spec: &speculation{packedVerify: true}}
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{1, 4}) {
+				t.Fatalf("a packed round without the cut kept %v drafts, want [1 4]", got)
+			}
+			// A target whose forward cannot take packed rows keeps the shared
+			// widest cut.
+			rounds = newRounds(false)
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{3, 3}) {
+				t.Fatalf("rounds without packed rows kept %v drafts, want [3 3]", got)
+			}
+		})
+	})
+
+	// The batched keep count reads every round's chosen probabilities in one
+	// sync and must judge each candidate exactly as its solo readback would.
+	t.Run("batched keeps match solo", func(t *testing.T) {
+		mlxtest.Run(t, func(t *mlxtest.T) {
+			mixed := []*draftCandidates{
+				newCandidates([]int32{10, 11, 12, 13}, decoys([]int32{10, 11, 12, 13}), []float32{0.9, 0.9, 0.2, 0.9}),
+				newCandidates([]int32{20, 21}, decoys([]int32{20, 21}), []float32{0.1, 0.9}),
+				newCandidates([]int32{30, 31, 32}, decoys([]int32{30, 31, 32}), []float32{0.9, 0.9, 0.9}),
+				{tokens: mlx.FromValues([]int32{40, 41}, 1, 2), dist: sample.Distribution{IDs: mlx.FromValues(decoys([]int32{40, 41}), 2, 2)}},
+			}
+			got := draftKeeps(mixed)
+			if !slices.Equal(got, []int{3, 1, 3, 2}) {
+				t.Fatalf("draftKeeps = %v, want [3 1 3 2] (a candidate without probs keeps all)", got)
+			}
+			for i, c := range mixed[:3] {
+				if solo := draftKeep(c); solo != got[i] {
+					t.Fatalf("candidate %d batched keep %d, solo keep %d", i, got[i], solo)
+				}
+			}
+		})
+	})
+}
+
+// chosenProbs evaluates chosenProbsGraph for c.
+func chosenProbs(c *draftCandidates) []float32 {
+	var q []float32
+	mlx.Scoped(func() {
+		chosen := chosenProbsGraph(c)
+		mlx.Eval(chosen)
+		q = chosen.Floats()
+	})
+	return q
 }

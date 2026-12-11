@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -26,7 +27,7 @@ func TestCacheDiskStoreCrashHelper(t *testing.T) {
 	if root == "" {
 		return
 	}
-	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("shared"), 0)
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("shared"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +48,7 @@ func TestCacheDiskStoreCrashHelper(t *testing.T) {
 func TestCacheDiskStoreConcurrentStartupCleanup(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("OLLAMA_KV_CACHE_DIR", root)
-	t.Setenv("OLLAMA_KV_CACHE_SIZE", "1")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "1")
 	t.Setenv("OLLAMA_KV_CACHE_POLICY", "balanced")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -60,9 +61,9 @@ func TestCacheDiskStoreConcurrentStartupCleanup(t *testing.T) {
 		go func() {
 			defer finished.Done()
 			// Different build IDs race startup GC while every live model owns
-			// a checkpoint. The namespace lock must protect all eight files.
+			// a checkpoint. Per-file restore locks protect all eight files.
 			namespace := fmt.Sprintf("%064x-%064x", i, 99)
-			s, err := openCacheDiskStore(ctx, root, namespace, 0)
+			s, err := openCacheDiskStore(ctx, root, namespace, 0, checkpointDiskTTL)
 			if err != nil {
 				ready.Done()
 				results <- err
@@ -71,10 +72,17 @@ func TestCacheDiskStoreConcurrentStartupCleanup(t *testing.T) {
 			defer s.close()
 			path := filepath.Join(s.dir, "sealed.kv")
 			err = os.WriteFile(path, []byte(namespace), 0o600)
+			if err == nil {
+				var reader *os.File
+				reader, err = lockCheckpoint(path, false)
+				if err == nil && reader != nil {
+					defer reader.Close()
+				}
+			}
 			ready.Done()
 			ready.Wait()
 			if err == nil {
-				err = PruneCache()
+				err = PruneCache(t.Context())
 			}
 			if err == nil {
 				var data []byte
@@ -92,7 +100,7 @@ func TestCacheDiskStoreConcurrentStartupCleanup(t *testing.T) {
 		}
 	}
 	finished.Wait()
-	if err := PruneCache(); err != nil {
+	if err := PruneCache(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	files, err := filepath.Glob(filepath.Join(root, "*", "*.kv"))
@@ -103,7 +111,7 @@ func TestCacheDiskStoreConcurrentStartupCleanup(t *testing.T) {
 
 func TestCacheDiskStorePeerCrash(t *testing.T) {
 	root := t.TempDir()
-	peer, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("shared"), 0)
+	peer, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("shared"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,12 +165,12 @@ func TestCacheDiskStorePeerCrash(t *testing.T) {
 
 func TestCacheDiskStoreReservationsAndActiveProtection(t *testing.T) {
 	root := t.TempDir()
-	a, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("a"), 0)
+	a, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("a"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.close()
-	b, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("b"), 0)
+	b, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("b"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,13 +197,18 @@ func TestCacheDiskStoreReservationsAndActiveProtection(t *testing.T) {
 	if err := os.WriteFile(saved, make([]byte, 600), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	reader, err := lockCheckpoint(saved, false)
+	if err != nil || reader == nil {
+		t.Fatalf("lock checkpoint: %v", err)
+	}
+	defer reader.Close()
 	if _, err := b.reserveWrite(ctx, filepath.Join(b.dir, ".pending-b"), 600); err == nil {
 		t.Fatal("evicted active peer checkpoint")
 	}
 	if _, err := os.Stat(saved); err != nil {
 		t.Fatal("active peer file removed")
 	}
-	a.close()
+	reader.Close()
 	reservation, err := b.reserveWrite(ctx, filepath.Join(b.dir, ".pending-b"), 600)
 	if err != nil {
 		t.Fatal(err)
@@ -209,10 +222,10 @@ func TestCacheDiskStoreReservationsAndActiveProtection(t *testing.T) {
 func TestCacheDiskStoreCrashCleanupAndBuildChange(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("OLLAMA_KV_CACHE_DIR", root)
-	t.Setenv("OLLAMA_KV_CACHE_SIZE", "1024")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "1024")
 	t.Setenv("OLLAMA_KV_CACHE_POLICY", "balanced")
 	oldNamespace := strings.Repeat("a", 64) + "-" + strings.Repeat("b", 64)
-	old, err := openCacheDiskStore(t.Context(), root, oldNamespace, 0)
+	old, err := openCacheDiskStore(t.Context(), root, oldNamespace, 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +243,7 @@ func TestCacheDiskStoreCrashCleanupAndBuildChange(t *testing.T) {
 		}
 	}
 	// Reopening while a peer is alive must preserve its staging files.
-	peer, err := openCacheDiskStore(t.Context(), root, oldNamespace, 0)
+	peer, err := openCacheDiskStore(t.Context(), root, oldNamespace, 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +254,7 @@ func TestCacheDiskStoreCrashCleanupAndBuildChange(t *testing.T) {
 	// Process death releases the writer lock without unlinking its files.
 	reservation.File.Close()
 	old.close()
-	old, err = openCacheDiskStore(t.Context(), root, oldNamespace, 0)
+	old, err = openCacheDiskStore(t.Context(), root, oldNamespace, 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,26 +264,26 @@ func TestCacheDiskStoreCrashCleanupAndBuildChange(t *testing.T) {
 			t.Fatalf("abandoned staging file survived: %s: %v", path, err)
 		}
 	}
-	current, err := openCacheDiskStore(t.Context(), root, strings.Repeat("c", 64)+"-"+strings.Repeat("b", 64), 0)
+	current, err := openCacheDiskStore(t.Context(), root, strings.Repeat("c", 64)+"-"+strings.Repeat("b", 64), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer current.close()
-	if err := PruneCache(); err != nil {
+	if err := PruneCache(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(saved); err != nil {
 		t.Fatalf("purged active older runner: %v", err)
 	}
 	old.close()
-	if err := PruneCache(); err != nil {
+	if err := PruneCache(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(saved); err != nil {
 		t.Fatalf("removed another build's cache within the budget: %v", err)
 	}
-	t.Setenv("OLLAMA_KV_CACHE_SIZE", "1")
-	if err := PruneCache(); err != nil {
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "1")
+	if err := PruneCache(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(saved); !os.IsNotExist(err) {
@@ -289,7 +302,7 @@ func TestCacheDiskStoreConcurrentReservations(t *testing.T) {
 	for i := range stores {
 		go func() {
 			<-start
-			s, err := openCacheDiskStore(ctx, root, cacheTestNamespace("same-model"), 0)
+			s, err := openCacheDiskStore(ctx, root, cacheTestNamespace("same-model"), 0, checkpointDiskTTL)
 			if err == nil {
 				s.limit, s.reserve = 1000, 0
 				stores[i] = s
@@ -332,7 +345,7 @@ func TestCacheDiskStoreConcurrentReservations(t *testing.T) {
 
 func TestCacheDiskStoreStartupWaitsForAllocation(t *testing.T) {
 	root := t.TempDir()
-	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("same-model"), 0)
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("same-model"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +357,7 @@ func TestCacheDiskStoreStartupWaitsForAllocation(t *testing.T) {
 	defer guard.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	peer, err := openCacheDiskStore(ctx, root, cacheTestNamespace("same-model"), 0)
+	peer, err := openCacheDiskStore(ctx, root, cacheTestNamespace("same-model"), 0, checkpointDiskTTL)
 	if peer != nil {
 		peer.close()
 	}
@@ -352,7 +365,7 @@ func TestCacheDiskStoreStartupWaitsForAllocation(t *testing.T) {
 		t.Fatalf("startup bypassed namespace coordination: %v", err)
 	}
 	guard.Close()
-	peer, err = openCacheDiskStore(t.Context(), root, cacheTestNamespace("same-model"), 0)
+	peer, err = openCacheDiskStore(t.Context(), root, cacheTestNamespace("same-model"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatalf("startup after releasing allocation: %v", err)
 	}
@@ -362,12 +375,12 @@ func TestCacheDiskStoreStartupWaitsForAllocation(t *testing.T) {
 func TestCacheDiskStoreRejectsEscapingPaths(t *testing.T) {
 	root := t.TempDir()
 	for _, namespace := range []string{"", ".", "..", "../outside", `..\outside`, "/absolute"} {
-		if s, err := openCacheDiskStore(t.Context(), root, namespace, 0); err == nil {
+		if s, err := openCacheDiskStore(t.Context(), root, namespace, 0, checkpointDiskTTL); err == nil {
 			s.close()
 			t.Fatalf("accepted namespace %q", namespace)
 		}
 	}
-	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("model"), 0)
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("model"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,11 +393,11 @@ func TestCacheDiskStoreRejectsEscapingPaths(t *testing.T) {
 	}
 }
 
-func TestCacheDiskStoreStartupPrunesOldestUnloadedFirst(t *testing.T) {
+func TestCacheDiskStoreStartupPrunesLeastRecentlyUsed(t *testing.T) {
 	for _, limit := range []int64{1000, 900, 700, 500, 100} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			root := t.TempDir()
-			active, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("active"), 0)
+			active, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("active"), 0, checkpointDiskTTL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -395,11 +408,11 @@ func TestCacheDiskStoreStartupPrunesOldestUnloadedFirst(t *testing.T) {
 				used  int64
 				keep  bool
 			}{
-				{"active", "old", 0, true},
-				{"current", "old", 1, limit >= 700},
-				{"current", "new", 2, limit >= 500},
-				{"unloaded", "old", 3, limit >= 1000},
-				{"unloaded", "new", 4, limit >= 900},
+				{"active", "old", 0, limit >= 1000},
+				{"current", "old", 1, limit >= 900},
+				{"current", "new", 2, limit >= 700},
+				{"unloaded", "old", 3, limit >= 500},
+				{"unloaded", "new", 4, limit >= 200},
 			}
 			for _, f := range files {
 				dir := filepath.Join(root, cacheTestNamespace(f.model))
@@ -410,14 +423,13 @@ func TestCacheDiskStoreStartupPrunesOldestUnloadedFirst(t *testing.T) {
 				if err := os.WriteFile(path, make([]byte, 200), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				used := time.Unix(f.used, 0)
+				used := time.Now().Add(-time.Hour + time.Duration(f.used)*time.Minute)
 				if err := os.Chtimes(path, used, used); err != nil {
 					t.Fatal(err)
 				}
 			}
-			// Current conversations are older, but other unloaded models must go
-			// first. Stop as soon as the target is met, preserving the live peer.
-			current, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), limit)
+			// All models share one budget and the same oldest-first order.
+			current, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), limit, checkpointDiskTTL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -434,7 +446,7 @@ func TestCacheDiskStoreStartupPrunesOldestUnloadedFirst(t *testing.T) {
 
 func TestCacheDiskStoreTrimFreeSpace(t *testing.T) {
 	root := t.TempDir()
-	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 0)
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,6 +461,15 @@ func TestCacheDiskStoreTrimFreeSpace(t *testing.T) {
 	}
 	// An unreachable reserve exercises free-space cleanup without filling disk.
 	s.reserve = math.MaxInt64
+	if r, err := s.reserveWrite(t.Context(), filepath.Join(s.dir, ".pending-impossible"), 1024); err == nil {
+		r.Close()
+		t.Fatal("admitted a write that cannot satisfy the free-space reserve")
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Fatalf("impossible write discarded useful history: %v", err)
+	}
+	// Ordinary pressure cleanup must still reclaim space, even if it cannot
+	// reach the reserve. Only admission of a new write preserves useful history.
 	guard, err := s.lock(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -465,7 +486,7 @@ func TestCacheDiskStoreTrimFreeSpace(t *testing.T) {
 
 func TestCacheDiskStoreStartupWithLivePeer(t *testing.T) {
 	root := t.TempDir()
-	peer, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 0)
+	peer, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,6 +495,11 @@ func TestCacheDiskStoreStartupWithLivePeer(t *testing.T) {
 	if err := os.WriteFile(current, make([]byte, 300), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	reader, err := lockCheckpoint(current, false)
+	if err != nil || reader == nil {
+		t.Fatalf("lock current: %v", err)
+	}
+	defer reader.Close()
 	other := filepath.Join(root, cacheTestNamespace("unloaded"))
 	if err := os.Mkdir(other, 0o700); err != nil {
 		t.Fatal(err)
@@ -482,7 +508,7 @@ func TestCacheDiskStoreStartupWithLivePeer(t *testing.T) {
 	if err := os.WriteFile(old, make([]byte, 200), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 300)
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 300, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,9 +524,9 @@ func TestCacheDiskStoreStartupWithLivePeer(t *testing.T) {
 func TestPruneCache(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "cache")
 	t.Setenv("OLLAMA_KV_CACHE_DIR", root)
-	t.Setenv("OLLAMA_KV_CACHE_SIZE", "1024")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "1024")
 	t.Setenv("OLLAMA_KV_CACHE_POLICY", "balanced")
-	if err := PruneCache(); err != nil {
+	if err := PruneCache(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
@@ -521,7 +547,17 @@ func TestPruneCache(t *testing.T) {
 	if err := os.Chtimes(old, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
 		t.Fatal(err)
 	}
-	if err := PruneCache(); err != nil {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := PruneCache(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled startup prune: %v", err)
+	}
+	for _, path := range []string{old, newer, pending} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("canceled startup removed %s: %v", path, err)
+		}
+	}
+	if err := PruneCache(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{old, pending} {
@@ -534,9 +570,51 @@ func TestPruneCache(t *testing.T) {
 	}
 }
 
+func TestPruneCacheDisabled(t *testing.T) {
+	for _, ttl := range []string{"", "2h"} {
+		t.Run("ttl="+ttl, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("OLLAMA_KV_CACHE_DIR", root)
+			t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "0")
+			t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", ttl)
+			t.Setenv("OLLAMA_KV_CACHE_POLICY", "balanced")
+			if newRunnerCheckpoints(nil) != nil {
+				t.Fatal("disk caching must remain disabled")
+			}
+			dir := filepath.Join(root, cacheTestNamespace("disabled"))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			age := 25 * time.Hour
+			if ttl != "" {
+				age = 3 * time.Hour
+			}
+			for name, age := range map[string]time.Duration{"expired": age, "recent": time.Hour} {
+				path := filepath.Join(dir, name+".kv")
+				if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				used := time.Now().Add(-age)
+				if err := os.Chtimes(path, used, used); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := PruneCache(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "expired.kv")); !os.IsNotExist(err) {
+				t.Fatalf("disabled cache kept expired checkpoint: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "recent.kv")); err != nil {
+				t.Fatalf("disabled cache lost recent checkpoint: %v", err)
+			}
+		})
+	}
+}
+
 func TestCacheDiskStoreOversizedAutomaticWriteKeepsHistory(t *testing.T) {
 	root := t.TempDir()
-	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 0)
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -560,7 +638,7 @@ func TestCacheDiskStoreOversizedAutomaticWriteKeepsHistory(t *testing.T) {
 
 func TestCacheDiskStoreReservationsKeepHistory(t *testing.T) {
 	root := t.TempDir()
-	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 1000)
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("current"), 1000, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,10 +668,10 @@ func TestCacheDiskStoreReservationsKeepHistory(t *testing.T) {
 func TestPruneCacheIgnoresUnrelatedFiles(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("OLLAMA_KV_CACHE_DIR", root)
-	t.Setenv("OLLAMA_KV_CACHE_SIZE", "1")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "1")
 	t.Setenv("OLLAMA_KV_CACHE_POLICY", "balanced")
 	namespace := cacheTestNamespace("model")
-	live, err := openCacheDiskStore(t.Context(), root, namespace, 0)
+	live, err := openCacheDiskStore(t.Context(), root, namespace, 0, checkpointDiskTTL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -602,7 +680,7 @@ func TestPruneCacheIgnoresUnrelatedFiles(t *testing.T) {
 		"other/saved.kv", "other/notes", "other/notes.reservation", "other/.pending-write",
 		"not-a-digest-" + strings.Repeat("a", 116) + "/saved.kv",
 		namespace + "/notes", namespace + "/notes.reservation",
-		namespace + "/.pending-published.kv", namespace + "/.pending-published.kv.reservation",
+		namespace + "/.pending-published.kv.reservation",
 	}
 	for _, path := range paths {
 		path = filepath.Join(root, path)
@@ -613,7 +691,7 @@ func TestPruneCacheIgnoresUnrelatedFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := PruneCache(); err != nil {
+	if err := PruneCache(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range paths {
@@ -624,4 +702,121 @@ func TestPruneCacheIgnoresUnrelatedFiles(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "other", ".active")); !os.IsNotExist(err) {
 		t.Fatalf("cleanup touched an unrelated directory: %v", err)
 	}
+}
+
+func TestCacheDiskTTL(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("OLLAMA_KV_CACHE_DIR", root)
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "1GiB")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", "24h")
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("loaded"), 0, checkpointDiskTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	oldBuild := filepath.Join(root, strings.Repeat("a", 64)+"-"+strings.Repeat("b", 64))
+	if err := os.MkdirAll(oldBuild, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		dir, name string
+		age       time.Duration
+	}{
+		{s.dir, "expired", 25 * time.Hour},
+		{s.dir, "recent", 23 * time.Hour},
+		{s.dir, "restoring", 25 * time.Hour},
+		{oldBuild, "old-build", 25 * time.Hour},
+	} {
+		path := filepath.Join(tt.dir, tt.name+".kv")
+		if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		used := time.Now().Add(-tt.age)
+		if err := os.Chtimes(path, used, used); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restoring := filepath.Join(s.dir, "restoring.kv")
+	reader, err := lockCheckpoint(restoring, false)
+	if err != nil || reader == nil {
+		t.Fatalf("lock restore: %v", err)
+	}
+	defer reader.Close()
+	// An aged partial write remains protected by its reservation, even during GC.
+	pending := filepath.Join(s.dir, ".pending-live")
+	reservation, err := s.reserveWrite(t.Context(), pending, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reservation.Close()
+	if err := os.WriteFile(pending, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(pending, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := PruneCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(s.dir, "expired.kv"), filepath.Join(oldBuild, "old-build.kv")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("expired file survived: %s: %v", path, err)
+		}
+	}
+	for _, path := range []string{restoring, pending, filepath.Join(s.dir, "recent.kv")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("protected/recent file removed: %s: %v", path, err)
+		}
+	}
+	reader.Close()
+	if err := PruneCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(restoring); !os.IsNotExist(err) {
+		t.Fatalf("expired restore survived after release: %v", err)
+	}
+}
+
+func TestRunCacheCleanup(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_DIR", t.TempDir())
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "0")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", "24h")
+	t.Setenv("OLLAMA_NOPRUNE", "")
+	policy, _, err := loadCachePolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(policy.dir, cacheTestNamespace("timer"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		events := make(chan struct{}, 1)
+		done := make(chan struct{})
+		go func() { defer close(done); RunCacheCleanup(ctx, events) }()
+		for _, trigger := range []string{"event", "timer"} {
+			path := filepath.Join(dir, trigger+".kv")
+			if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-25 * time.Hour)
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
+			if trigger == "event" {
+				events <- struct{}{}
+			} else {
+				time.Sleep(checkpointReapInterval)
+			}
+			synctest.Wait()
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("%s did not reap: %v", trigger, err)
+			}
+		}
+		cancel()
+		<-done
+	})
 }
