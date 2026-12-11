@@ -126,7 +126,8 @@ func (dispatchBenchmarkDecoder) next(int) ([]sample.Result, error) { return nil,
 func (dispatchBenchmarkDecoder) drain() ([]sample.Result, int, error) {
 	return nil, 0, nil
 }
-func (dispatchBenchmarkDecoder) close() {}
+func (dispatchBenchmarkDecoder) close()   {}
+func (dispatchBenchmarkDecoder) discard() {}
 
 func BenchmarkBatchSchedulerOrdinaryDispatch(b *testing.B) {
 	for _, wholeStep := range []bool{false, true} {

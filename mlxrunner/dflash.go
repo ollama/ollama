@@ -106,6 +106,11 @@ func (d *dflashDraftSession) close() {
 	d.flush()
 }
 
+func (d *dflashDraftSession) discard() {
+	d.pending.Close()
+	d.pending, d.pendingFeatures, d.pendingCount = nil, nil, 0
+}
+
 // takePending returns the buffered rows, advancing ctxOffset past them.
 func (d *dflashDraftSession) takePending() *mlx.Array {
 	if len(d.pendingFeatures) == 0 {
