@@ -4262,3 +4262,21 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryParsingWriterCacheSize(t *testing.T) {
+	runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	for _, line := range []string{
+		"load_tensors:        CUDA0 model buffer size =  1000.00 MiB\n",
+		"load_tensors:          CPU model buffer size =   500.00 MiB\n",
+		"llama_kv_cache:      CUDA0 KV buffer size =   300.00 MiB\n",
+		"llama_kv_cache:        CPU KV buffer size =   200.00 MiB\n",
+		"llama_memory_recurrent:      CUDA0 RS buffer size =    50.00 MiB\n",
+		"sched_reserve:      CUDA0 compute buffer size =   350.00 MiB\n",
+	} {
+		w.Write([]byte(line))
+	}
+	if got, want := runner.CacheSize(), uint64(550*1024*1024); got != want {
+		t.Errorf("CacheSize = %d, want %d", got, want)
+	}
+}

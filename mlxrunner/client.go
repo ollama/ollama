@@ -41,6 +41,7 @@ type Client struct {
 	softContextLength   int // recommended limit to avoid poor performance
 	numCtxAuto          bool
 	memory              atomic.Uint64
+	cacheSize           atomic.Uint64
 	embeddingDimensions atomic.Value // []int
 	done                chan struct{}
 	doneErr             error // valid after done is closed
@@ -620,6 +621,10 @@ type statusResponse struct {
 	ContextLength int
 	Memory        uint64
 
+	// CacheSize is the part of Memory held by KV caches and saved prefix
+	// snapshots.
+	CacheSize uint64
+
 	// EmbeddingDimensions lists the model's trained matryoshka truncation
 	// sizes, when it declares any.
 	EmbeddingDimensions []int
@@ -658,6 +663,7 @@ func (c *Client) Ping(ctx context.Context) error {
 
 	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
 	c.memory.Store(status.Memory)
+	c.cacheSize.Store(status.CacheSize)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 
 	return nil
@@ -705,6 +711,11 @@ func (c *Client) currentMemory() uint64 {
 func (c *Client) MemorySize() (total, vram uint64) {
 	mem := c.currentMemory()
 	return mem, mem
+}
+
+// CacheSize implements llm.CacheSizer.
+func (c *Client) CacheSize() uint64 {
+	return c.cacheSize.Load()
 }
 
 // VRAMByGPU implements llm.LlamaServer.

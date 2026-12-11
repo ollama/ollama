@@ -734,6 +734,9 @@ components:
         size_vram:
           type: integer
           description: VRAM usage in bytes
+        size_cache:
+          type: integer
+          description: Part of size held by caches such as the KV cache, in bytes
         context_length:
           type: integer
           description: Context length for the running model
@@ -1744,6 +1747,7 @@ paths:
                       quantization_level: "Q4_K_M"
                     expires_at: "2025-10-17T16:47:07.93355-07:00"
                     size_vram: 5333539264
+                    size_cache: 268435456
                     context_length: 4096
   /api/show:
     post:
