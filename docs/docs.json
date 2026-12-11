@@ -147,6 +147,16 @@
             ]
           },
           {
+            "group": "Teams",
+            "pages": [
+              "/teams",
+              "/teams/settings",
+              "/teams/members",
+              "/teams/usage",
+              "/teams/api-keys"
+            ]
+          },
+          {
             "group": "More information",
             "pages": [
               "/cli",
