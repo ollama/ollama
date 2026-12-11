@@ -361,3 +361,91 @@ func (r *chunkRecorder) Write(p []byte) (int, error) {
 	r.chunks = append(r.chunks, cp)
 	return len(p), nil
 }
+
+func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+
+	cases := []struct {
+		name        string
+		path        string
+		body        string
+		contentType string
+		upstream    string
+		cut         bool
+	}{
+		{
+			name:        "native stream",
+			path:        "/api/chat",
+			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "application/x-ndjson",
+			upstream:    `{"message":{"role":"assistant","content":"Hel"},"done":false}` + "\n" + `{"message":`,
+			cut:         true,
+		},
+		{
+			name:        "sse stream",
+			path:        "/v1/chat/completions",
+			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "text/event-stream",
+			upstream:    `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Hel"}}]}` + "\n\n" + `data: {"id":"c1"`,
+			cut:         true,
+		},
+		{
+			name:        "before the body",
+			path:        "/v1/messages",
+			body:        `{"model":"test-model:cloud","stream":true,"max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "text/event-stream",
+			cut:         true,
+		},
+		{
+			name:        "complete stream",
+			path:        "/v1/chat/completions",
+			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "text/event-stream",
+			upstream:    `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Hello"}}]}` + "\n\n" + "data: [DONE]\n\n",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				_, _ = io.WriteString(w, tt.upstream)
+				w.(http.Flusher).Flush()
+				if tt.cut {
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Errorf("hijack upstream: %v", err)
+						return
+					}
+					conn.Close()
+				}
+			}))
+			defer upstream.Close()
+			withCloudProxyBaseURL(t, upstream.URL)
+
+			router, err := (&Server{}).GenerateRoutes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A recorder can't be hijacked, so serve the proxy over a real connection.
+			proxy := httptest.NewServer(router)
+			defer proxy.Close()
+
+			resp, err := http.Post(proxy.URL+tt.path, "application/json", strings.NewReader(tt.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			if string(got) != tt.upstream {
+				t.Errorf("expected the upstream bytes %q, got %q", tt.upstream, got)
+			}
+			if tt.cut && err == nil {
+				t.Fatal("expected a read error for a response cut off upstream")
+			}
+			if !tt.cut && err != nil {
+				t.Fatalf("unexpected read error for a complete response: %v", err)
+			}
+		})
+	}
+}
