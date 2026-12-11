@@ -1090,9 +1090,40 @@ type CloudStatus struct {
 	Source   string `json:"source"`
 }
 
+// ServerSettings reports the server-wide settings the running server loaded,
+// after defaults are applied. Values that the server or backend picks per
+// model are reported as their automatic setting (0, "auto" or empty).
+type ServerSettings struct {
+	// ContextLength is the context length used when a request or model does
+	// not set num_ctx.
+	ContextLength int `json:"context_length"`
+	// NumParallel is the configured number of parallel requests per model.
+	// Zero lets the backend choose.
+	NumParallel int `json:"num_parallel"`
+	// MaxLoadedModels is the configured maximum number of loaded models.
+	// Zero means automatic (a fixed number per GPU).
+	MaxLoadedModels int `json:"max_loaded_models"`
+	// MaxQueue is the maximum number of queued requests.
+	MaxQueue int `json:"max_queue"`
+	// KeepAlive is how long models stay loaded after a request by default.
+	KeepAlive Duration `json:"keep_alive"`
+	// LoadTimeout is how long a model load may stall before it fails.
+	LoadTimeout Duration `json:"load_timeout"`
+	// FlashAttention is "enabled", "disabled" or "auto".
+	FlashAttention string `json:"flash_attention"`
+	// KvCacheType is the K/V cache quantization type. Empty means the default.
+	KvCacheType string `json:"kv_cache_type,omitempty"`
+	// SchedSpread reports whether models are always spread across all GPUs.
+	SchedSpread bool `json:"sched_spread"`
+	// Sources maps each field above to "env" when it was set through its
+	// environment variable, or "default" when the server's default applies.
+	Sources map[string]string `json:"sources"`
+}
+
 // StatusResponse is the response from [Client.CloudStatusExperimental].
 type StatusResponse struct {
-	Cloud CloudStatus `json:"cloud"`
+	Cloud    CloudStatus     `json:"cloud"`
+	Settings *ServerSettings `json:"settings,omitempty"`
 }
 
 // WebSearchRequest is the request for [Client.WebSearchExperimental].

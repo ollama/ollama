@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/go-cmp/cmp"
 	"github.com/ollama/ollama/api"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/middleware"
@@ -44,6 +46,129 @@ func TestStatusHandler(t *testing.T) {
 	if resp.Cloud.Source != "env" {
 		t.Fatalf("expected cloud.source env, got %q", resp.Cloud.Source)
 	}
+}
+
+func TestStatusHandlerSettings(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+
+	settingsEnv := []string{
+		"OLLAMA_CONTEXT_LENGTH",
+		"OLLAMA_NUM_PARALLEL",
+		"OLLAMA_MAX_LOADED_MODELS",
+		"OLLAMA_MAX_QUEUE",
+		"OLLAMA_KEEP_ALIVE",
+		"OLLAMA_LOAD_TIMEOUT",
+		"OLLAMA_FLASH_ATTENTION",
+		"OLLAMA_KV_CACHE_TYPE",
+		"OLLAMA_SCHED_SPREAD",
+	}
+
+	status := func(t *testing.T, s *Server) api.StatusResponse {
+		t.Helper()
+		w := createRequest(t, s.StatusHandler, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", w.Code)
+		}
+		var resp api.StatusResponse
+		if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Settings == nil {
+			t.Fatal("expected settings in status response")
+		}
+		return resp
+	}
+
+	t.Run("defaults", func(t *testing.T) {
+		for _, k := range settingsEnv {
+			t.Setenv(k, "")
+		}
+
+		got := status(t, &Server{defaultNumCtx: 32768}).Settings
+		want := &api.ServerSettings{
+			ContextLength:   32768,
+			NumParallel:     0,
+			MaxLoadedModels: 0,
+			MaxQueue:        512,
+			KeepAlive:       api.Duration{Duration: 5 * time.Minute},
+			LoadTimeout:     api.Duration{Duration: 5 * time.Minute},
+			FlashAttention:  "auto",
+			SchedSpread:     false,
+		}
+		got.Sources, want.Sources = nil, nil
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("settings mismatch (-want +got):\n%s", diff)
+		}
+
+		for field, source := range status(t, &Server{}).Settings.Sources {
+			if source != "default" {
+				t.Errorf("expected %s source default, got %q", field, source)
+			}
+		}
+	})
+
+	t.Run("environment", func(t *testing.T) {
+		t.Setenv("OLLAMA_CONTEXT_LENGTH", "8192")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "2")
+		t.Setenv("OLLAMA_MAX_LOADED_MODELS", "1")
+		t.Setenv("OLLAMA_MAX_QUEUE", "64")
+		t.Setenv("OLLAMA_KEEP_ALIVE", "-1")
+		t.Setenv("OLLAMA_LOAD_TIMEOUT", "90s")
+		t.Setenv("OLLAMA_FLASH_ATTENTION", "0")
+		t.Setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+		t.Setenv("OLLAMA_SCHED_SPREAD", "1")
+
+		resp := status(t, &Server{defaultNumCtx: 32768})
+		got := resp.Settings
+		want := &api.ServerSettings{
+			ContextLength:   8192,
+			NumParallel:     2,
+			MaxLoadedModels: 1,
+			MaxQueue:        64,
+			// The server sends -1, which the client reads back as no limit.
+			KeepAlive:      api.Duration{Duration: time.Duration(math.MaxInt64)},
+			LoadTimeout:    api.Duration{Duration: 90 * time.Second},
+			FlashAttention: "disabled",
+			KvCacheType:    "q8_0",
+			SchedSpread:    true,
+			Sources: map[string]string{
+				"context_length":    "env",
+				"num_parallel":      "env",
+				"max_loaded_models": "env",
+				"max_queue":         "env",
+				"keep_alive":        "env",
+				"load_timeout":      "env",
+				"flash_attention":   "env",
+				"kv_cache_type":     "env",
+				"sched_spread":      "env",
+			},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("settings mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("flash attention enabled", func(t *testing.T) {
+		t.Setenv("OLLAMA_FLASH_ATTENTION", "1")
+		if got := status(t, &Server{}).Settings.FlashAttention; got != "enabled" {
+			t.Fatalf("expected flash_attention enabled, got %q", got)
+		}
+	})
+
+	t.Run("json keeps no-limit durations readable", func(t *testing.T) {
+		t.Setenv("OLLAMA_KEEP_ALIVE", "-1")
+		w := createRequest(t, (&Server{}).StatusHandler, nil)
+		var raw struct {
+			Settings map[string]json.RawMessage `json:"settings"`
+		}
+		if err := json.NewDecoder(w.Body).Decode(&raw); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(raw.Settings["keep_alive"]); got != "-1" {
+			t.Fatalf("expected keep_alive -1, got %s", got)
+		}
+	})
 }
 
 func TestCloudDisabledBlocksRemoteOperations(t *testing.T) {

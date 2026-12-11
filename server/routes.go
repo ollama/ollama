@@ -2725,7 +2725,66 @@ func (s *Server) StatusHandler(c *gin.Context) {
 			Disabled: disabled,
 			Source:   source,
 		},
+		Settings: s.serverSettings(),
 	})
+}
+
+// serverSettings reports the scheduling and memory settings this server
+// process loaded, so clients can check them without reading the server log.
+// It covers tuning values only; paths, hosts, origins and proxies stay out.
+func (s *Server) serverSettings() *api.ServerSettings {
+	sources := make(map[string]string)
+	source := func(field, env string) {
+		if envconfig.Var(env) != "" {
+			sources[field] = "env"
+		} else {
+			sources[field] = "default"
+		}
+	}
+
+	settings := &api.ServerSettings{
+		ContextLength:   int(envconfig.ContextLength()),
+		NumParallel:     int(envconfig.NumParallel()),
+		MaxLoadedModels: int(envconfig.MaxRunners()),
+		MaxQueue:        int(envconfig.MaxQueue()),
+		KeepAlive:       settingsDuration(envconfig.KeepAlive()),
+		LoadTimeout:     settingsDuration(envconfig.LoadTimeout()),
+		FlashAttention:  "auto",
+		KvCacheType:     envconfig.KvCacheType(),
+		SchedSpread:     envconfig.SchedSpread(),
+		Sources:         sources,
+	}
+	if settings.ContextLength == 0 {
+		settings.ContextLength = s.defaultNumCtx
+	}
+	if enabled := envconfig.FlashAttention(false); enabled == envconfig.FlashAttention(true) {
+		if enabled {
+			settings.FlashAttention = "enabled"
+		} else {
+			settings.FlashAttention = "disabled"
+		}
+	}
+
+	source("context_length", "OLLAMA_CONTEXT_LENGTH")
+	source("num_parallel", "OLLAMA_NUM_PARALLEL")
+	source("max_loaded_models", "OLLAMA_MAX_LOADED_MODELS")
+	source("max_queue", "OLLAMA_MAX_QUEUE")
+	source("keep_alive", "OLLAMA_KEEP_ALIVE")
+	source("load_timeout", "OLLAMA_LOAD_TIMEOUT")
+	source("flash_attention", "OLLAMA_FLASH_ATTENTION")
+	source("kv_cache_type", "OLLAMA_KV_CACHE_TYPE")
+	source("sched_spread", "OLLAMA_SCHED_SPREAD")
+
+	return settings
+}
+
+// settingsDuration reports a duration the way the API takes it, so "no
+// limit" comes back as -1 rather than as the largest possible duration.
+func settingsDuration(d time.Duration) api.Duration {
+	if d == time.Duration(math.MaxInt64) {
+		return api.Duration{Duration: -1}
+	}
+	return api.Duration{Duration: d}
 }
 
 func (s *Server) BalanceHandler(c *gin.Context) {
