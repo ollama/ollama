@@ -1493,7 +1493,7 @@ func (m *unverifiedManifestFile) verifiedData() ([]byte, string, error) {
 // openManifestFileLocked checks the named path before opening its contents.
 // Only the verification methods expose the contents to callers.
 func openManifestFileLocked(path, root string) (*unverifiedManifestFile, error) {
-	resolvedRoot, err := filepath.EvalSymlinks(root)
+	resolvedRoot, err := evalAbs(root)
 	if err != nil {
 		return nil, err
 	}
@@ -1640,14 +1640,6 @@ func readVerifiedManifestLocked(path, root string) ([]byte, os.FileInfo, string,
 func pathWithin(path, root string) bool {
 	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != "." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".."
-}
-
-func evalAbs(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(abs)
 }
 
 func sameFile(a, b string) bool {
