@@ -89,6 +89,11 @@ type Model struct {
 	Template       *template.Template
 	templateDigest string
 
+	// blobDigests are the content-addressed blobs the runner reads. They are
+	// verified before a load because the store only checks digests when a blob
+	// is downloaded, not when it is later reused.
+	blobDigests []string
+
 	// Metadata of the model blob and of each projector, read from their
 	// metadata files when the model is loaded.
 	metadata          ggufMetadata
@@ -771,6 +776,7 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 	}
 
 	if mf.Config.Digest != "" {
+		m.blobDigests = append(m.blobDigests, mf.Config.Digest)
 		if parsed, ok := mf.ParsedConfig(); ok {
 			m.Config = parsed
 		} else {
@@ -795,6 +801,15 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 	modelHasPooling := false
 	ggufChatTemplate := ""
 	for _, layer := range mf.Layers {
+		switch layer.MediaType {
+		case manifest.MediaTypeImageModel,
+			manifest.MediaTypeImageDraft,
+			manifest.MediaTypeImageAdapter,
+			manifest.MediaTypeImageProjector,
+			manifest.MediaTypeImageTensor:
+			m.blobDigests = append(m.blobDigests, layer.Digest)
+		}
+
 		// Nothing below reads a tensor layer, and resolving a path costs a
 		// syscall each. Named rather than allowlisting the types below, so a new
 		// layer type is slower here instead of silently unread.

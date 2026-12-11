@@ -54,6 +54,10 @@ type LlmRequest struct {
 	// explicitly requested.
 	useMMapAuto bool
 
+	// blobsVerified is set after the model's blobs are verified so scheduler
+	// retries do not re-hash a large model.
+	blobsVerified bool
+
 	shift *bool
 }
 
@@ -559,9 +563,39 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 	}()
 }
 
+// verifyModelBlobs checks that the blobs the runner is about to read still
+// match the digests recorded in the model's manifest.
+func verifyModelBlobs(m *Model) error {
+	if m == nil {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(m.blobDigests))
+	for _, digest := range m.blobDigests {
+		if _, ok := seen[digest]; ok {
+			continue
+		}
+		seen[digest] = struct{}{}
+		if err := verifyBlob(digest); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // load creates a new model based on req and loads it. If requireFull is true then the model must be loaded fully onto GPUs
 // (if any). Returns whether the scheduler needs to evict a model to make this one fit.
 func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
+	if !req.blobsVerified {
+		if err := verifyModelBlobs(req.model); err != nil {
+			slog.Error("model blob failed verification", "model", req.model.ShortName, "error", err)
+			req.errCh <- err
+			return false
+		}
+		req.blobsVerified = true
+	}
+
 	numParallel := max(int(envconfig.NumParallel()), 1)
 	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
 
