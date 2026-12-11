@@ -29,8 +29,9 @@ const (
 type Qwen35Parser struct {
 	toolParser Qwen3CoderParser
 
-	state  qwen35ParserState
-	buffer strings.Builder
+	state          qwen35ParserState
+	buffer         strings.Builder
+	whitespaceOnly bool
 	// Some checkpoints may emit an explicit leading <think> even when the
 	// prompt already opened thinking. Strip at most one such tag.
 	allowLeadingThinkOpenTag bool
@@ -66,6 +67,7 @@ func (p *Qwen35Parser) PreservedTokens() []string {
 
 func (p *Qwen35Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.buffer.Reset()
+	p.whitespaceOnly = false
 	p.toolParser = Qwen3CoderParser{}
 	p.toolParser.Init(tools, nil, nil)
 
@@ -105,6 +107,13 @@ type qwen35EventThinkingContent struct {
 func (qwen35EventThinkingContent) isQwen35Event() {}
 
 func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	if !done && p.state == qwen35ParserStateCollectingThinking && !p.trimLeadingThinkingSpace &&
+		(p.buffer.Len() == 0 || p.whitespaceOnly) && strings.TrimSpace(s) == "" {
+		p.buffer.WriteString(s)
+		p.whitespaceOnly = true
+		return "", "", nil, nil
+	}
+	p.whitespaceOnly = false
 	p.buffer.WriteString(s)
 	events := p.parseEvents()
 
@@ -251,6 +260,7 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 		ambiguous := acc[ambiguousStart:]
 		p.buffer.Reset()
 		p.buffer.WriteString(ambiguous)
+		p.whitespaceOnly = len(ambiguous) != 0
 		if len(unambiguous) > 0 {
 			events = append(events, qwen35EventThinkingContent{content: unambiguous})
 		}
