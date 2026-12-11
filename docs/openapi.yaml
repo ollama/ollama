@@ -26,6 +26,145 @@ components:
       schema:
         type: string
   schemas:
+    OpenAISpeechRequest:
+      type: object
+      required: [model, input]
+      properties:
+        model:
+          type: string
+          description: Name of an installed model that supports speech generation.
+        input:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: Nonblank text to speak.
+        voice:
+          type: string
+          description: Voice name from `ollama show`. Omit it to use the model's default voice.
+        response_format:
+          type: string
+          enum: [wav, pcm]
+          default: wav
+          description: Use `pcm` for raw audio without a WAV header.
+        speed:
+          type: number
+          description: "Playback speed. The endpoint accepts only 1 for compatibility."
+          const: 1
+          default: 1
+        stream_format:
+          type: string
+          description: "Stream format. The endpoint accepts only audio for compatibility."
+          const: audio
+          default: audio
+    OpenAIAudioTextRequest:
+      type: object
+      required: [model, file]
+      properties:
+        model:
+          type: string
+          description: Model that supports audio input.
+          example: gemma4:e2b
+        file:
+          type: string
+          format: binary
+          contentMediaType: audio/wav
+          description: WAV recording at up to 384 kHz and two hours. The entire multipart upload is limited to 512 MiB.
+        language:
+          type: string
+          description: Spoken language as a supported language tag or English language name. Omit it to let the model detect the language.
+          example: fr
+        prompt:
+          type: string
+          description: Optional guidance for models without speech-specific instructions.
+        response_format:
+          type: string
+          description: "Use json for a text field in a JSON object, text for plain text, or verbose_json for text and segment metadata. Streaming uses server-sent events regardless of this setting."
+          enum: [json, text, verbose_json]
+          default: json
+        temperature:
+          type: number
+          description: "Sampling temperature for the transcription or translation. The default is 0."
+          default: 0
+        stream:
+          type: boolean
+          default: false
+          description: Return server-sent events instead of the selected response format.
+    OpenAIAudioTranslationRequest:
+      allOf:
+        - $ref: "#/components/schemas/OpenAIAudioTextRequest"
+        - type: object
+          properties:
+            to_language:
+              type: string
+              default: en
+              description: Target language as a supported language tag or English language name. This is an Ollama extension.
+              example: es
+    OpenAIAudioTextResponse:
+      title: JSON
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+          description: Transcribed or translated text.
+    OpenAIAudioVerboseTextResponse:
+      title: Verbose JSON
+      type: object
+      required: [task, duration, text, segments]
+      properties:
+        task:
+          type: string
+          description: "Operation performed, transcribe or translate."
+          enum: [transcribe, translate]
+        language:
+          type: string
+          description: Lowercase English language name. For translations this is the target language. For transcriptions it appears when the request supplies a language.
+        duration:
+          type: number
+          description: Audio duration in seconds.
+        text:
+          type: string
+          description: Transcribed or translated text.
+        segments:
+          type: [array, "null"]
+          description: One segment per processed piece of audio that produced text. This is null when no text was produced.
+          items:
+            type: object
+            required: [id, start, end, text]
+            properties:
+              id:
+                type: integer
+                description: Zero-based segment index.
+              start:
+                type: number
+                description: Start time in seconds.
+              end:
+                type: number
+                description: End time in seconds.
+              text:
+                type: string
+                description: "Text generated for this segment of audio."
+    OpenAIAudioErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          description: "Details of the failed audio request."
+          required: [message, type, param, code]
+          properties:
+            message:
+              type: string
+              description: "Human-readable explanation of the error."
+            type:
+              type: string
+              description: "Error category reported by the server."
+            param:
+              type: "null"
+              description: "Parameter associated with the error. Local audio errors return null."
+            code:
+              type: ["string", "null"]
+              description: "Machine-readable error code, or null when the server does not assign one."
     ModelOptions:
       type: object
       description: Runtime options that control text generation
@@ -1212,6 +1351,53 @@ components:
         error:
           type: string
           description: Error message describing what went wrong
+  responses:
+    OpenAIAudioTextSuccess:
+      description: The transcription or translation in the requested format.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/OpenAIAudioTextResponse"
+              - $ref: "#/components/schemas/OpenAIAudioVerboseTextResponse"
+          example:
+            text: Hola.
+        text/plain:
+          schema:
+            type: string
+          example: Hola.
+        text/event-stream:
+          schema:
+            type: string
+          example: |+
+            data: {"type":"transcript.text.delta","delta":"Hola."}
+
+            data: {"type":"transcript.text.done","text":"Hola."}
+
+    OpenAIAudioBadRequest:
+      description: Invalid request or a model without the required audio capability.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+    OpenAIAudioModelNotFound:
+      description: Model not found.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+    OpenAIAudioUploadTooLarge:
+      description: The multipart upload exceeds 512 MiB.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+    OpenAIAudioUnexpectedError:
+      description: An Ollama error returned before the audio response starts.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OpenAIAudioErrorResponse"
 paths:
   /v1/systemone:
     post:
@@ -2190,6 +2376,129 @@ paths:
                 $ref: "#/components/schemas/VersionResponse"
               example:
                 version: "0.12.6"
+  /v1/audio/speech:
+    post:
+      summary: Generate speech
+      description: |
+        Turn text into speech with a [local speech model](/capabilities/speech). The server sends audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
+        See the [Errors guide](/api/errors) for other HTTP statuses.
+      operationId: openaiCreateSpeech
+      x-mint:
+        href: /api/audio-speech
+        metadata:
+          sidebarTitle: /v1/audio/speech
+      x-codeSamples:
+        - lang: bash
+          label: Save speech to a WAV file
+          source: |
+            curl http://localhost:11434/v1/audio/speech \
+              -H 'Content-Type: application/json' \
+              -d '{"model":"phonon","input":"Hello from Ollama."}' \
+              --output speech.wav
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAISpeechRequest"
+            example:
+              model: phonon
+              input: Hello from Ollama.
+      responses:
+        "200":
+          description: Streamed 16-bit mono audio at 24 kHz. WAV is the default and its header indicates an unknown length. PCM returns raw little-endian samples.
+          content:
+            audio/wav:
+              schema:
+                type: string
+                format: binary
+            audio/pcm:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/OpenAIAudioBadRequest"
+        "404":
+          $ref: "#/components/responses/OpenAIAudioModelNotFound"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
+  /v1/audio/transcriptions:
+    post:
+      summary: Transcribe audio
+      description: |
+        Transcribe a WAV recording in the spoken language with the local server. Long recordings are split into pieces based on the model's clip limit.
+
+        With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object in a data frame and ends without a done event.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
+      operationId: openaiCreateTranscription
+      x-mint:
+        href: /api/audio-transcriptions
+        metadata:
+          sidebarTitle: /v1/audio/transcriptions
+      x-codeSamples:
+        - lang: bash
+          label: Transcribe a WAV file
+          source: |
+            curl http://localhost:11434/v1/audio/transcriptions \
+              -F 'model=gemma4:e2b' \
+              -F 'file=@recording.wav'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/OpenAIAudioTextRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OpenAIAudioTextSuccess"
+        "400":
+          $ref: "#/components/responses/OpenAIAudioBadRequest"
+        "404":
+          $ref: "#/components/responses/OpenAIAudioModelNotFound"
+        "413":
+          $ref: "#/components/responses/OpenAIAudioUploadTooLarge"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
+  /v1/audio/translations:
+    post:
+      summary: Translate audio
+      description: |
+        Translate a WAV recording with the local server. The target language defaults to English. Set `to_language` to choose another language.
+
+        The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
+      operationId: openaiCreateTranslation
+      x-mint:
+        href: /api/audio-translations
+        metadata:
+          sidebarTitle: /v1/audio/translations
+      x-codeSamples:
+        - lang: bash
+          label: Translate a WAV file into Spanish
+          source: |
+            curl http://localhost:11434/v1/audio/translations \
+              -F 'model=gemma4:e2b' \
+              -F 'file=@recording.wav' \
+              -F 'to_language=es'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/OpenAIAudioTranslationRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OpenAIAudioTextSuccess"
+        "400":
+          $ref: "#/components/responses/OpenAIAudioBadRequest"
+        "404":
+          $ref: "#/components/responses/OpenAIAudioModelNotFound"
+        "413":
+          $ref: "#/components/responses/OpenAIAudioUploadTooLarge"
+        default:
+          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /api/usage:
     get:
       summary: Cloud usage
