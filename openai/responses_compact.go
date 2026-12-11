@@ -297,7 +297,7 @@ func expandOllamaCompactionItems(items []json.RawMessage) ([]json.RawMessage, bo
 		return retained, true, nil
 	}
 
-	expanded, err := payloadToResponsesItems(payload)
+	expanded, err := payloadToResponsesItems(payload, retained[boundary:])
 	if err != nil {
 		return nil, false, err
 	}
@@ -356,7 +356,49 @@ func decodeOllamaCompactionItem(item json.RawMessage) (OllamaCompactionPayload, 
 	return payload, nil
 }
 
-func payloadToResponsesItems(payload OllamaCompactionPayload) ([]json.RawMessage, error) {
+// A v1 payload stores both an ordinary function named tool_search and a built-in
+// search as the same native call. Its matching result retains the distinction.
+func functionSearchCallIDs(messages []api.Message, following []json.RawMessage) map[string]bool {
+	pending := make(map[string]bool)
+	functions := make(map[string]bool)
+	for _, message := range messages {
+		for _, call := range message.ToolCalls {
+			if call.Function.Name == "tool_search" && strings.TrimSpace(call.ID) != "" {
+				pending[call.ID] = true
+			}
+		}
+		if id := message.ToolCallID; message.Role == "tool" && pending[id] {
+			functions[id] = message.ToolName != "tool_search"
+			delete(pending, id)
+		}
+	}
+
+	// A call retained before it finished may have its result after the compaction item.
+	for _, raw := range following {
+		if len(pending) == 0 {
+			break
+		}
+		var item struct {
+			Type   string `json:"type"`
+			CallID string `json:"call_id"`
+		}
+		if err := json.Unmarshal(raw, &item); err != nil || !pending[item.CallID] {
+			continue
+		}
+		switch item.Type {
+		case "function_call_output":
+			functions[item.CallID] = true
+		case "tool_search_output", "function_call", "custom_tool_call", "tool_search_call":
+			// A built-in result or a later call with this ID ends the search for a function result.
+		default:
+			continue
+		}
+		delete(pending, item.CallID)
+	}
+	return functions
+}
+
+func payloadToResponsesItems(payload OllamaCompactionPayload, following []json.RawMessage) ([]json.RawMessage, error) {
 	for index, name := range payload.StandaloneNames {
 		if index < 0 || index >= len(payload.Retained) {
 			return nil, fmt.Errorf("standalone name refers to invalid retained-message index %d", index)
@@ -388,8 +430,9 @@ func payloadToResponsesItems(payload OllamaCompactionPayload) ([]json.RawMessage
 		return nil, err
 	}
 	items = append(items, call, result)
+	functionCalls := functionSearchCallIDs(payload.Retained, following)
 	for i, message := range payload.Retained {
-		converted, err := messageToResponsesItems(message, payload.StandaloneNames[i])
+		converted, err := messageToResponsesItems(message, payload.StandaloneNames[i], functionCalls)
 		if err != nil {
 			return nil, fmt.Errorf("invalid retained message: %w", err)
 		}
@@ -398,7 +441,7 @@ func payloadToResponsesItems(payload OllamaCompactionPayload) ([]json.RawMessage
 	return items, nil
 }
 
-func messageToResponsesItems(message api.Message, standaloneName compactionFunctionName) ([]json.RawMessage, error) {
+func messageToResponsesItems(message api.Message, standaloneName compactionFunctionName, functionSearchCalls map[string]bool) ([]json.RawMessage, error) {
 	var values []any
 	if message.Thinking != "" {
 		values = append(values, map[string]any{
@@ -454,7 +497,7 @@ func messageToResponsesItems(message api.Message, standaloneName compactionFunct
 		if call.ID == "" || call.Function.Name == "" {
 			return nil, errors.New("retained function call is missing call_id or name")
 		}
-		if call.Function.Name == "tool_search" {
+		if call.Function.Name == "tool_search" && !functionSearchCalls[call.ID] {
 			values = append(values, map[string]any{
 				"type": "tool_search_call", "call_id": call.ID,
 				"execution": "client", "status": "completed", "arguments": call.Function.Arguments,
