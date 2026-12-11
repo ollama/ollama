@@ -2174,7 +2174,9 @@ paths:
   /api/web_search:
     post:
       summary: Search the web
-      description: Search the web for a query and return matching pages with content snippets.
+      description: |
+        Search the web for a query and return matching pages with content snippets.
+        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
       operationId: webSearch
       servers:
         - url: https://ollama.com
@@ -2212,26 +2214,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "401":
-          description: Missing or invalid API key.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "402":
           description: Payment is required to continue using web search.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "403":
-          description: The account is restricted or lacks permission.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "413":
-          description: The request body is too large.
           content:
             application/json:
               schema:
@@ -2248,28 +2232,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "502":
-          description: The search service could not complete the request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "503":
-          description: Web search is temporarily unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "504":
-          description: The search request timed out.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
   /api/web_fetch:
     post:
       summary: Fetch a web page
-      description: Retrieve the content and links from a single web page.
+      description: |
+        Retrieve the content and links from a single web page.
+        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
       operationId: webFetch
       servers:
         - url: https://ollama.com
@@ -2306,32 +2274,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "401":
-          description: Missing or invalid API key.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "402":
           description: Payment is required to continue using web fetch.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "403":
-          description: The account is restricted or lacks permission.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: No page content was found for the URL.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "413":
-          description: The request body is too large.
           content:
             application/json:
               schema:
@@ -2344,24 +2294,6 @@ paths:
               schema:
                 type: integer
                 minimum: 1
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "502":
-          description: The fetch service could not complete the request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "503":
-          description: Web fetch is temporarily unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "504":
-          description: The fetch request timed out.
           content:
             application/json:
               schema:
