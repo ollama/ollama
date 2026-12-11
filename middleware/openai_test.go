@@ -475,6 +475,45 @@ func TestChatWriter_StreamMixedThinkingAndContentWithoutDoneEmitsChunksOnly(t *t
 	}
 }
 
+func TestChatWriter_PrefillProgressPreservesFirstAssistantDelta(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	writer := &ChatWriter{stream: true, id: "chatcmpl-test", BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}}
+	progress := &api.PromptProgress{Total: 17, Cache: 12, Processed: 15, TimeMS: 2}
+	for _, response := range []api.ChatResponse{
+		{Model: "test-model", PromptProgress: progress},
+		{Model: "test-model", Message: api.Message{Content: "OK"}, Done: true, DoneReason: "stop"},
+	} {
+		data, err := json.Marshal(response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frames := sseDataFrames(recorder.Body.String())
+	if len(frames) != 4 || frames[3] != "[DONE]" {
+		t.Fatalf("unexpected stream: %s", recorder.Body.String())
+	}
+	chunks := make([]openai.ChatCompletionChunk, 3)
+	for i := range chunks {
+		if err := json.Unmarshal([]byte(frames[i]), &chunks[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if first := chunks[0]; first.PromptProgress == nil || *first.PromptProgress != *progress || first.Choices == nil || len(first.Choices) != 0 {
+		t.Fatalf("unexpected progress frame: %+v", first)
+	}
+	if answer := chunks[1]; answer.PromptProgress != nil || len(answer.Choices) != 1 || answer.Choices[0].Delta.Role != "assistant" || answer.Choices[0].Delta.Content != "OK" {
+		t.Fatalf("unexpected first assistant delta: %+v", answer)
+	}
+	if finish := chunks[2]; len(finish.Choices) != 1 || finish.Choices[0].FinishReason == nil || *finish.Choices[0].FinishReason != "stop" {
+		t.Fatalf("unexpected finish frame: %+v", finish)
+	}
+}
+
 func TestChatWriter_StreamRoleOnlyOnFirstChunk(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
