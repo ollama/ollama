@@ -1801,6 +1801,10 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		lsReq.Grammar = thinkingGrammar(req.ThinkingClose, lsReq.Grammar)
 	}
 
+	if lsReq.Grammar == "" && lsReq.JsonSchema == nil {
+		lsReq.Grammar = req.Grammar
+	}
+
 	// Convert media: replace Ollama's stable [img-N] markers with the per-process
 	// llama-server media marker and package the matching payloads as base64.
 	if len(req.Media) > 0 {
