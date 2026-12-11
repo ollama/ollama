@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -4259,6 +4260,65 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 					t.Fatalf("n_predict = %d, want %d", *nPredict, want)
 				}
 			})
+		})
+	}
+}
+
+func TestApplyArchServerEnvs(t *testing.T) {
+	tests := []struct {
+		name     string
+		arch     string
+		operator string // pre-set GGML_CUDA_CUBLAS_COMPUTE_TYPE; "" = ensure unset
+		want     map[string]string
+	}{
+		{
+			name: "qwen25vl forces f32 cublas compute",
+			arch: "qwen25vl",
+			want: map[string]string{ggmlCublasComputeTypeEnv: "f32"},
+		},
+		{
+			// =f16 reproduces stock fp16-accumulate behavior for A/B; the
+			// arch default must not clobber an operator value.
+			name:     "operator override wins",
+			arch:     "qwen25vl",
+			operator: "f16",
+			want:     map[string]string{},
+		},
+		{
+			// llama.cpp's converter writes "qwen2vl" for Qwen2-VL and
+			// Qwen2.5-VL alike, and mtmd builds both with the same graph.
+			name: "qwen2vl forces f32 cublas compute",
+			arch: "qwen2vl",
+			want: map[string]string{ggmlCublasComputeTypeEnv: "f32"},
+		},
+		{
+			name:     "operator override wins for qwen2vl",
+			arch:     "qwen2vl",
+			operator: "f16",
+			want:     map[string]string{},
+		},
+		{
+			name: "other arch untouched",
+			arch: "llama",
+			want: map[string]string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.operator != "" {
+				t.Setenv(ggmlCublasComputeTypeEnv, tt.operator)
+			} else {
+				// t.Setenv registers restoration, then unset so a value
+				// inherited from the dev environment cannot leak in.
+				t.Setenv(ggmlCublasComputeTypeEnv, "")
+				os.Unsetenv(ggmlCublasComputeTypeEnv)
+			}
+			got := map[string]string{}
+			applyArchServerEnvs(got, tt.arch)
+			if !maps.Equal(got, tt.want) {
+				t.Fatalf("applyArchServerEnvs(%q) = %v, want %v", tt.arch, got, tt.want)
+			}
 		})
 	}
 }
