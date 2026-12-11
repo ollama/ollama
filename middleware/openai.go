@@ -473,6 +473,15 @@ func EmbeddingsMiddleware() gin.HandlerFunc {
 
 func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// Validate the shape of `messages` before decoding the request: a
+		// wrong-typed value would otherwise fail decoding with the raw Go
+		// error, leaking internal package and type names to the caller.
+		// See https://github.com/ollama/ollama/issues/20005.
+		if msg := validateChatMessagesShape(c); msg != "" {
+			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, msg))
+			return
+		}
+
 		var req openai.ChatCompletionRequest
 		err := c.ShouldBindJSON(&req)
 		if err != nil {
@@ -511,6 +520,63 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		c.Writer = w
 
 		c.Next()
+	}
+}
+
+// validateChatMessagesShape checks that the `messages` field of the raw
+// request body, when present, is an array of objects. It returns a
+// caller-facing error message, or "" when the shape is fine or cannot be
+// determined here, in which case the normal decoding in ChatMiddleware
+// reports the problem. A missing or null `messages` is left to the existing
+// empty-messages check so its wording is unchanged.
+func validateChatMessagesShape(c *gin.Context) string {
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return ""
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		// Not valid JSON, or not an object; let the decoder report it.
+		return ""
+	}
+
+	messages, ok := raw["messages"]
+	if !ok || messages == nil {
+		return ""
+	}
+
+	items, ok := messages.([]any)
+	if !ok {
+		return fmt.Sprintf("messages must be an array of objects; got %s", jsonKindName(messages))
+	}
+	for i, item := range items {
+		if _, ok := item.(map[string]any); !ok {
+			return fmt.Sprintf("messages must be an array of objects; got %s at index %d", jsonKindName(item), i)
+		}
+	}
+	return ""
+}
+
+// jsonKindName names a decoded JSON value the way a caller of the
+// OpenAI-compatible API would describe it.
+func jsonKindName(v any) string {
+	switch v.(type) {
+	case string:
+		return "string"
+	case float64:
+		return "number"
+	case bool:
+		return "boolean"
+	case map[string]any:
+		return "object"
+	case []any:
+		return "array"
+	case nil:
+		return "null"
+	default:
+		return "value"
 	}
 }
 
