@@ -692,7 +692,9 @@ func appendFlashAttentionArgs(params []string, gpus []ml.DeviceInfo) []string {
 // GPUs share memory with the CPU: Linux CUDA/ROCm use direct I/O to skip the page
 // cache, Windows CUDA/ROCm skip the pinned host buffer, and Vulkan uses mmap
 // because non-mmap loads place CPU-resident tensors in a host buffer drawn from
-// the same device budget as the weights.
+// the same device budget as the weights. An explicit use_mmap=true keeps mmap on
+// Linux CUDA/ROCm, because direct I/O reads CPU-resident tensors into memory that
+// cannot be reclaimed, which can exhaust host memory on a partial offload.
 func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo) []string {
 	for _, g := range gpus {
 		if !g.Integrated {
@@ -703,6 +705,9 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 		}
 		if strings.EqualFold(g.Library, "CUDA") || strings.EqualFold(g.Library, "ROCm") {
 			if runtime.GOOS == "linux" {
+				if opts.UseMMap != nil && *opts.UseMMap {
+					return append(params, "--load-mode", "mmap")
+				}
 				return append(params, "--load-mode", "dio")
 			}
 			// On Windows an iGPU's device buffers and pinned host buffers
