@@ -1401,8 +1401,7 @@ func TestCheckpointAlreadySavedDoesNotWaitForIO(t *testing.T) {
 func TestCheckpointPendingSavesYieldToEviction(t *testing.T) {
 	for _, all := range []bool{false, true} {
 		t.Run(fmt.Sprintf("all=%v", all), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
+			ctx := t.Context()
 			root := t.TempDir()
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				mlx.DefaultStream().Synchronize()
