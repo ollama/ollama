@@ -1460,7 +1460,7 @@ func (r *Runner) snapshotLimit() int64 {
 	if r.snapshotLimitBytes != 0 {
 		return r.snapshotLimitBytes
 	}
-	return maxPagedOutBytes / int64(max(1, r.parallel))
+	return prefixCacheBudget() / int64(max(1, r.parallel))
 }
 
 // cacheSlots keeps stable addresses for generation and scoring caches, even
