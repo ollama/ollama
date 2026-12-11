@@ -43,11 +43,11 @@ if (j >= Hidden) {
 }
 float acc = 0.0f;
 for (uint k = 0; k < TopK; ++k) {
-    acc += float(down[(row * TopK + k) * Hidden + j]) * float(scores[row * TopK + k]);
+    acc += float(down[size_t(row * TopK + k) * Hidden + j]) * float(scores[row * TopK + k]);
 }
 float g = float(gate[row]);
-acc += float(shared[row * Hidden + j]) / (1.0f + metal::precise::exp(-g));
-out[row * Hidden + j] = T(acc);
+acc += float(shared[size_t(row) * Hidden + j]) / (1.0f + metal::precise::exp(-g));
+out[size_t(row) * Hidden + j] = T(acc);
 `},
 })
 
@@ -62,10 +62,13 @@ func MoECombineSorted(down, slots, scores, shared, gate *mlx.Array, topK int) *m
 	if !mlx.MetalIsAvailable() || down.NumDims() != 2 || slots.NumDims() != 1 {
 		return nil
 	}
+	if topK < 1 {
+		return nil
+	}
 	routes, hidden := down.Dim(0), down.Dim(1)
 	rows := routes / topK
 	dtype := shared.DType()
-	if topK < 1 || rows*topK != routes || rows < 1 || hidden < 1 || hidden > 1<<20 || slots.Size() != routes {
+	if rows*topK != routes || rows < 1 || hidden < 1 || hidden > 1<<20 || slots.Size() != routes {
 		return nil
 	}
 	if slots.DType() != mlx.DTypeInt32 {
@@ -100,10 +103,10 @@ if (j >= Hidden) {
 float acc = 0.0f;
 for (uint k = 0; k < TopK; ++k) {
     const uint slot = uint(slots[row * TopK + k]);
-    acc += float(down[slot * Hidden + j]) * float(scores[row * TopK + k]);
+    acc += float(down[size_t(slot) * Hidden + j]) * float(scores[row * TopK + k]);
 }
 float g = float(gate[row]);
-acc += float(shared[row * Hidden + j]) / (1.0f + metal::precise::exp(-g));
-out[row * Hidden + j] = T(acc);
+acc += float(shared[size_t(row) * Hidden + j]) / (1.0f + metal::precise::exp(-g));
+out[size_t(row) * Hidden + j] = T(acc);
 `},
 })

@@ -46,6 +46,7 @@ func TestMoECombineMatchesGraph(t *testing.T) {
 // same routed rows, read through the slot map the inverse permutation would
 // have materialized.
 func TestMoECombineSortedMatchesPermuted(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("Metal unavailable")

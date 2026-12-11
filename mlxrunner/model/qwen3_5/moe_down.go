@@ -26,11 +26,11 @@ const moeDownChannels = 8
 // routes through threadgroup memory.
 func MoEDownCombine(hidden, weight, scales, global, indices, scores, shared, gate *mlx.Array, topK int) *mlx.Array {
 	bf16 := func(a *mlx.Array) bool { return a != nil && a.DType() == mlx.DTypeBFloat16 }
-	if !mlx.MetalIsAvailable() || !bf16(hidden) || !bf16(scores) || !bf16(shared) || !bf16(gate) || topK > 16 ||
+	if !mlx.MetalIsAvailable() || !bf16(hidden) || !bf16(scores) || !bf16(shared) || !bf16(gate) || topK < 1 || topK > 16 ||
 		hidden.NumDims() != 2 || indices.NumDims() < 2 || indices.DType() != mlx.DTypeUint32 || global == nil ||
 		global.DType() != mlx.DTypeFloat32 || weight.NumDims() != 3 || scales.NumDims() != 3 ||
 		weight.DType() != mlx.DTypeUint32 || scales.DType() != mlx.DTypeUint8 || weight.Dim(0) != scales.Dim(0) ||
-		global.Size() != weight.Dim(0) {
+		weight.Dim(1) != scales.Dim(1) || global.Size() != weight.Dim(0) {
 		return nil
 	}
 	routes, width, out := hidden.Dim(0), hidden.Dim(1), weight.Dim(1)
@@ -67,8 +67,8 @@ var moeDownKernel = mlx.NewKernel(mlx.KernelSpec{
 })
 
 // moeDownSource writes the down kernel's body for channels output channels
-// per threadgroup. Lane l covers the hidden values [16 l, 16 l + 16) of the
-// SIMD group's route, one scale block per channel.
+// per threadgroup. Lane l covers the hidden values [16 l, 16 l + 16) of each
+// 512-wide block of the SIMD group's route, one scale block per channel.
 func moeDownSource(channels int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `
@@ -81,23 +81,31 @@ const device uint* h = (const device uint*)hidden + size_t(row * TopK + route) *
 const device uint* w = weight + size_t(expert) * Out * (Width / 8);
 const device uchar* s = scales + size_t(expert) * Out * (Width / 16);
 float score = float(scores[row * TopK + route]) * global[expert] * nvfp4_global_unit;
-uint4 low = *(const device uint4*)(h + lane * 8);
-uint4 high = *(const device uint4*)(h + lane * 8 + 4);
-float4 xa = float4(bf16_low(low.x), bf16_high(low.x), bf16_low(low.y), bf16_high(low.y));
-float4 xb = float4(bf16_low(low.z), bf16_high(low.z), bf16_low(low.w), bf16_high(low.w));
-float4 xc = float4(bf16_low(high.x), bf16_high(high.x), bf16_low(high.y), bf16_high(high.y));
-float4 xd = float4(bf16_low(high.z), bf16_high(high.z), bf16_low(high.w), bf16_high(high.w));
-`, channels, channels)
+float partial[%d] = {};
+for (uint base = 0; base < Width; base += 512) {
+    uint4 low = *(const device uint4*)(h + base / 2 + lane * 8);
+    uint4 high = *(const device uint4*)(h + base / 2 + lane * 8 + 4);
+    float4 xa = float4(bf16_low(low.x), bf16_high(low.x), bf16_low(low.y), bf16_high(low.y));
+    float4 xb = float4(bf16_low(low.z), bf16_high(low.z), bf16_low(low.w), bf16_high(low.w));
+    float4 xc = float4(bf16_low(high.x), bf16_high(high.x), bf16_low(high.y), bf16_high(high.y));
+    float4 xd = float4(bf16_low(high.z), bf16_high(high.z), bf16_low(high.w), bf16_high(high.w));
+`, channels, channels, channels)
+	for c := range channels {
+		fmt.Fprintf(&b, `    {
+        uint2 wv = *(const device uint2*)(w + (first + %d) * (Width / 8) + base / 8 + lane * 2);
+        partial[%d] += e4m3(s[(first + %d) * (Width / 16) + base / 16 + lane]) * (dot8(xa, xb, wv.x) + dot8(xc, xd, wv.y));
+    }
+`, c, c, c)
+	}
+	b.WriteString("}\n")
 	for c := range channels {
 		fmt.Fprintf(&b, `{
-    uint2 wv = *(const device uint2*)(w + (first + %d) * (Width / 8) + lane * 2);
-    float product = e4m3(s[(first + %d) * (Width / 16) + lane]) * (dot8(xa, xb, wv.x) + dot8(xc, xd, wv.y));
-    float total = simd_sum(product);
+    float total = simd_sum(partial[%d]);
     if (lane == %d) {
         routed[route][%d] = score * total;
     }
 }
-`, c, c, c, c)
+`, c, c, c)
 	}
 	b.WriteString(`
 threadgroup_barrier(mem_flags::mem_threadgroup);

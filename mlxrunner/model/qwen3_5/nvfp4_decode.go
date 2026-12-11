@@ -14,8 +14,13 @@ inline half2 e2m1_codes(uint word) {
     return as_type<half2>(((word << 12) & 0x80008000u) | ((word << 9) & 0x0E000E00u)) * 16384.0h;
 }
 
+// e4m3 decodes an E4M3 block scale: the sign moves to binary16's sign bit,
+// and the NaN code (all seven low bits set) carries into binary16's top
+// exponent bit, so it stays NaN.
 inline float e4m3(uchar bits) {
-    return float(as_type<half>(ushort(ushort(bits) << 7))) * 256.0f;
+    ushort b = bits;
+    ushort nan = ((b & 0x7f) + 1) & 0x80;
+    return float(as_type<half>(ushort(((b & 0x80) << 8) | ((b & 0x7f) << 7) | (nan << 7)))) * 256.0f;
 }
 
 inline float bf16_low(uint pair) {

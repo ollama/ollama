@@ -24,11 +24,10 @@ const (
 // ship: E2M1 codes packed [experts, outputs, width/8], E4M3 block scales
 // that are powers of two [experts, outputs, width/16], and no global scale.
 func nvfp4Expert(seed, experts, outputs, width int) (weight, scales *mlx.Array) {
+	random := rand.New(rand.NewPCG(uint64(seed), uint64(outputs)))
 	packed := make([]uint32, experts*outputs*width/8)
 	for i := range packed {
-		for j := range 8 {
-			packed[i] |= uint32((i*7+j*13+seed)%16) << (4 * j)
-		}
+		packed[i] = random.Uint32()
 	}
 	blocks := make([]uint8, experts*outputs*width/16)
 	for i := range blocks {
@@ -141,6 +140,7 @@ func requireMoEClose(t *mlxtest.T, label string, got, want *mlx.Array, rel float
 // dense banks the combine kernel; both take the route scatter and the sorted
 // combine on long ones.
 func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("Metal unavailable")

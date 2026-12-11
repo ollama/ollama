@@ -27,7 +27,7 @@ const (
 // caller holds them. The result is [rows*topK, mid] in BF16, or nil when the
 // Metal kernel cannot take the inputs.
 func MoEGateUpSwiGLU(x, weight, scales, global, indices *mlx.Array, topK int) *mlx.Array {
-	if !mlx.MetalIsAvailable() || x.NumDims() < 2 || x.DType() != mlx.DTypeBFloat16 || indices.NumDims() < 2 ||
+	if !mlx.MetalIsAvailable() || topK < 1 || x.NumDims() < 2 || x.DType() != mlx.DTypeBFloat16 || indices.NumDims() < 2 ||
 		indices.DType() != mlx.DTypeUint32 || global == nil || global.DType() != mlx.DTypeFloat32 ||
 		indices.Dim(indices.NumDims()-1) != topK || weight.NumDims() != 3 || scales.NumDims() != 3 ||
 		weight.DType() != mlx.DTypeUint32 || scales.DType() != mlx.DTypeUint8 || weight.Dim(0) != scales.Dim(0) ||
@@ -119,7 +119,7 @@ for (uint step = 0; step < Hidden / 512; ++step) {
 	}
 	b.WriteString("}\n")
 	for c := range pairs {
-		fmt.Fprintf(&b, "{ float g = outer * simd_sum(gate%d), u = outer * simd_sum(up%d); if (lane == %d) hidden[route * Mid + first + %d] = T(g / (1.0f + metal::precise::exp(-g)) * u); }\n", c, c, c, c)
+		fmt.Fprintf(&b, "{ float g = outer * simd_sum(gate%d), u = outer * simd_sum(up%d); if (lane == %d) hidden[size_t(route) * Mid + first + %d] = T(g / (1.0f + metal::precise::exp(-g)) * u); }\n", c, c, c, c)
 	}
 	return b.String()
 }

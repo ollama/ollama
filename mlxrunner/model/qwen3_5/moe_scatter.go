@@ -156,7 +156,7 @@ const uint chunks = uint(Hidden) * 2 / 16;
 const device uint4* src = reinterpret_cast<const device uint4*>(
     (const device bfloat16_t*)x + (route / uint(topK)) * x_strides[0]);
 device uint4* dst = reinterpret_cast<device uint4*>(
-    (device bfloat16_t*)x_sorted + slot * uint(Hidden));
+    (device bfloat16_t*)x_sorted + size_t(slot) * Hidden);
 for (uint c = tid; c < chunks; c += 256) {
     dst[c] = src[c];
 }
