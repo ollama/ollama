@@ -49,11 +49,11 @@ Add a local configuration block to `~/.factory/config.json`:
 
 ## Cloud Models
 
-To use `kimi-k2.6` through your local Ollama server, sign in and pull the cloud model:
+To use `deepseek-v4.1-flash` through your local Ollama server, sign in and pull the cloud model:
 
 ```bash
 ollama signin
-ollama pull kimi-k2.6:cloud
+ollama pull deepseek-v4.1-flash:cloud
 ```
 
 Add the cloud configuration block to `~/.factory/config.json`:
@@ -62,8 +62,8 @@ Add the cloud configuration block to `~/.factory/config.json`:
 {
   "custom_models": [
     {
-      "model_display_name": "kimi-k2.6 [Ollama's cloud]",
-      "model": "kimi-k2.6:cloud",
+      "model_display_name": "deepseek-v4.1-flash [Ollama's cloud]",
+      "model": "deepseek-v4.1-flash:cloud",
       "base_url": "http://localhost:11434/v1/",
       "api_key": "not-needed",
       "provider": "generic-chat-completion-api",
@@ -82,8 +82,8 @@ Add the cloud configuration block to `~/.factory/config.json`:
    {
      "custom_models": [
        {
-         "model_display_name": "kimi-k2.6 [Ollama's cloud]",
-         "model": "kimi-k2.6",
+         "model_display_name": "deepseek-v4.1-flash [Ollama's cloud]",
+         "model": "deepseek-v4.1-flash",
          "base_url": "https://ollama.com/v1/",
          "api_key": "OLLAMA_API_KEY",
          "provider": "generic-chat-completion-api",
