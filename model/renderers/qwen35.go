@@ -296,7 +296,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 			}
 			sb.WriteString(imStartTag + message.Role + "\n" + content + imEndTag + "\n")
 		} else if message.Role == "assistant" {
-			renderAssistantThinkBlock := r.alwaysRenderAssistantThinkBlock || (isThinking && i > lastQueryIndex)
+			renderAssistantThinkBlock := r.alwaysRenderAssistantThinkBlock || i > lastQueryIndex
 			contentReasoning, content := splitQwen35ReasoningContent(
 				content,
 				message.Thinking,
