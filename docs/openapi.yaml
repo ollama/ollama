@@ -2500,6 +2500,8 @@ paths:
         Generate a message with the Anthropic-compatible API. The local server accepts unauthenticated
         requests. Direct cloud requests require an Ollama API key in the bearer or x-api-key header.
         See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: anthropicCreateMessage
       servers:
         - url: http://localhost:11434
@@ -2586,20 +2588,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "401":
-          description: Missing or invalid credentials for a cloud request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
         "402":
           description: A paid plan or available usage credits are required for the cloud request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "403":
-          description: Cloud access is disabled or the account lacks permission.
           content:
             application/json:
               schema:
@@ -2610,32 +2600,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "413":
-          description: The hosted request exceeds the allowed size.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
         "429":
           description: A cloud rate or usage limit was reached.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "500":
-          description: The server could not complete the request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "502":
-          description: The server could not reach the upstream service.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "503":
-          description: The server is overloaded or temporarily unavailable.
           content:
             application/json:
               schema:
