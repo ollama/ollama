@@ -104,16 +104,18 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 
 // attend uses each request's own sparse-selection budget and history length.
 // The projections remain batched; attention does not pad or copy KV histories.
+// A packed batch slices each request's query segment and joins the outputs
+// along the query axis.
 func (a *fullAttention) attend(b *batch.Batch, q, indexQ *mlx.Array, main, index *nn.KVHistory, cfg *Config) *mlx.Array {
 	if rows := main.Rows(); rows != nil {
 		outputs := make([]*mlx.Array, len(rows))
 		for i, row := range rows {
 			outputs[i] = a.attend(b.Row(i),
-				q.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()),
-				indexQ.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()),
+				b.RowSlice(q, i, 2),
+				b.RowSlice(indexQ, i, 2),
 				row, index.Rows()[i], cfg)
 		}
-		return mlx.Concatenate(outputs, 0)
+		return mlx.Concatenate(outputs, b.RowConcatenateAxis(2))
 	}
 	keyLength := int32(q.Dim(2))
 	for _, offset := range b.SeqOffsets {
@@ -146,14 +148,25 @@ func (a *attentionIndexer) Forward(x, cos, sin *mlx.Array, cfg *Config) (*mlx.Ar
 	return q, k
 }
 
-// canonicalRopePositionRows returns exact [B, 1, L, 3] position rows. MRoPE
-// input is the channel-major [B][3][L] layout used by the vision path.
+// canonicalRopePositionRows returns exact position rows for every token of
+// the forward: [B, 1, L, 3] rectangularly, or [1, 1, L, 3] for a packed
+// batch, whose L covers several requests' segments. MRoPE input is the
+// channel-major [B][3][L] layout used by the vision path, which is
+// rectangular-only.
 func canonicalRopePositionRows(b *batch.Batch, L int32, mrope []int32) *mlx.Array {
 	B := len(b.SeqOffsets)
-	rows := make([]int32, B*int(L)*3)
+	size := B * int(L) * 3
+	if b.Packed() {
+		size = int(L) * 3
+	}
+	rows := make([]int32, size)
 	for r, base := range b.SeqOffsets {
-		for i := range int(L) {
-			row := (r*int(L) + i) * 3
+		start, count := r*int(L), int(L)
+		if b.Packed() {
+			start, count = b.RowExtent(r)
+		}
+		for i := range count {
+			row := (start + i) * 3
 			if mrope == nil {
 				p := base + int32(i)
 				rows[row], rows[row+1], rows[row+2] = p, p, p
@@ -164,6 +177,9 @@ func canonicalRopePositionRows(b *batch.Batch, L int32, mrope []int32) *mlx.Arra
 			rows[row+1] = channel[int(L)+i]
 			rows[row+2] = channel[2*int(L)+i]
 		}
+	}
+	if b.Packed() {
+		return mlx.FromValues(rows, 1, 1, int(L), 3)
 	}
 	return mlx.FromValues(rows, B, 1, int(L), 3)
 }
@@ -246,15 +262,30 @@ func qsaCompressedKeys(rawKeys, positions *mlx.Array, indexer *attentionIndexer,
 	return applyQwenRoPE(pooled, cos, sin, cfg.RopeDim)
 }
 
-// qsaLogicalBlocks reproduces the reference's compressed-block top-k.
-// Blocks outside a query's causal history are represented by -1; queryEnds
-// lets attention append the incomplete causal block without expanding the
-// selected blocks into per-token indices.
-func qsaLogicalBlocks(scores *mlx.Array, b *batch.Batch, keyLength int32, cfg *Config) (selected, queryEnds *mlx.Array) {
-	B, L := int32(scores.Dim(0)), int32(scores.Dim(1))
-	ratio := cfg.IndexerCompressRatio
-	blocks := keyLength / ratio
-	blockIDs := mlx.Reshape(mlx.Arange(0, float64(blocks), 1, mlx.DTypeInt32), 1, 1, blocks)
+// qsaBlockFrame holds what the compressed-block top-k derives from the batch
+// and the history length alone. Every attention layer of a forward selects
+// from the same frame, so it is built once per forward on the batch memo.
+type qsaBlockFrame struct {
+	blockIDs, visibleBlocks *mlx.Array
+	// fill stands in for a block outside the causal history when it is
+	// ranked; invalid marks the selected blocks that fall there.
+	fill, invalid *mlx.Array
+	queryEnds     *mlx.Array
+}
+
+type qsaBlockKey struct {
+	keyLength, ratio, budget int32
+	dtype                    mlx.DType
+}
+
+func qsaSharedBlockFrame(b *batch.Batch, keyLength int32, L int32, dtype mlx.DType, cfg *Config) qsaBlockFrame {
+	key := qsaBlockKey{keyLength: keyLength, ratio: cfg.IndexerCompressRatio, budget: cfg.IndexerBudget, dtype: dtype}
+	if cached, ok := b.Memo.Get(key); ok {
+		return cached.(qsaBlockFrame)
+	}
+	B := int32(len(b.SeqOffsets))
+	blocks := keyLength / key.ratio
+	frame := qsaBlockFrame{blockIDs: mlx.Reshape(mlx.Arange(0, float64(blocks), 1, mlx.DTypeInt32), 1, 1, blocks)}
 
 	visibleValues := make([]int32, int(B*L))
 	for r, offset := range b.SeqOffsets {
@@ -263,22 +294,37 @@ func qsaLogicalBlocks(scores *mlx.Array, b *batch.Batch, keyLength int32, cfg *C
 		}
 	}
 	visibleTokens := mlx.FromValues(visibleValues, int(B), int(L), 1)
-	visibleBlocks := mlx.FloorDivideScalar(visibleTokens, ratio)
-	blockValid := blockIDs.Less(visibleBlocks)
+	frame.visibleBlocks = mlx.FloorDivideScalar(visibleTokens, key.ratio)
+	frame.queryEnds = mlx.Reshape(visibleTokens, B, L)
+	selectedCount := min(blocks, key.budget/key.ratio)
+	frame.fill = mlx.AddScalar(mlx.Zeros(key.dtype, int(B), int(L), int(blocks)), -float32(math.MaxFloat32))
+	frame.invalid = mlx.AddScalar(mlx.Zeros(mlx.DTypeInt32, int(B), int(L), int(selectedCount)), -1)
+	b.Memo.Put(key, frame)
+	return frame
+}
 
-	selectedCount := min(blocks, cfg.IndexerBudget/ratio)
+// qsaLogicalBlocks reproduces the reference's compressed-block top-k.
+// Blocks outside a query's causal history are represented by -1; queryEnds
+// lets attention append the incomplete causal block without expanding the
+// selected blocks into per-token indices.
+func qsaLogicalBlocks(scores *mlx.Array, b *batch.Batch, keyLength int32, cfg *Config) (selected, queryEnds *mlx.Array) {
+	B, L := int32(scores.Dim(0)), int32(scores.Dim(1))
+	frame := qsaSharedBlockFrame(b, keyLength, L, scores.DType(), cfg)
+	ratio, budget := cfg.IndexerCompressRatio, cfg.IndexerBudget
+	blocks := keyLength / ratio
+	blockValid := frame.blockIDs.Less(frame.visibleBlocks)
+
+	selectedCount := min(blocks, budget/ratio)
 	if blocks > selectedCount {
-		fill := mlx.AddScalar(mlx.Zeros(scores.DType(), int(B), int(L), int(blocks)), -float32(math.MaxFloat32))
-		masked := mlx.Where(blockValid, scores, fill)
+		masked := mlx.Where(blockValid, scores, frame.fill)
 		partitioned := mlx.Argpartition(mlx.Neg(masked), int(selectedCount)-1, -1)
 		selected = partitioned.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(selectedCount)))
 	} else {
-		selected = mlx.Tile(blockIDs, []int32{B, L, 1})
+		selected = mlx.Tile(frame.blockIDs, []int32{B, L, 1})
 	}
-	blockValid = selected.Less(visibleBlocks)
-	invalid := mlx.AddScalar(mlx.Zeros(mlx.DTypeInt32, int(B), int(L), int(selectedCount)), -1)
-	selected = mlx.Where(blockValid, selected, invalid).AsType(mlx.DTypeInt32)
-	return selected, mlx.Reshape(visibleTokens, B, L).AsType(mlx.DTypeInt32)
+	blockValid = selected.Less(frame.visibleBlocks)
+	selected = mlx.Where(blockValid, selected, frame.invalid).AsType(mlx.DTypeInt32)
+	return selected, frame.queryEnds
 }
 
 func qsaSparseAttention(q *mlx.Array, history *nn.KVHistory, blocks, queryEnds *mlx.Array, cfg *Config) *mlx.Array {

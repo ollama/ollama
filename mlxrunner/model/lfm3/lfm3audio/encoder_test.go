@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"strings"
 	"testing"
 
@@ -11,6 +12,15 @@ import (
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/model"
 )
+
+// LFM3 Audio and Omni runners disable TF32, which otherwise rounds blocked and
+// whole-clip runs differently. MLX reads this once per process.
+func TestMain(m *testing.M) {
+	if err := os.Setenv("MLX_ENABLE_TF32", "0"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
 
 func tinyConfig() Config {
 	cfg := defaultConfig()

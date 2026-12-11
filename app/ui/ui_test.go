@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -560,6 +561,17 @@ func TestGetErrorServerResponse(t *testing.T) {
 				t.Errorf("getError() = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestGetErrorInterruptedStream(t *testing.T) {
+	err := fmt.Errorf("generation stream ended before receiving done: %w", io.ErrUnexpectedEOF)
+	want := responses.ErrorEvent{
+		EventName: "error",
+		Error:     "The request was interrupted.",
+	}
+	if got := (&Server{}).getError(err); got != want {
+		t.Errorf("getError() = %+v, want %+v", got, want)
 	}
 }
 

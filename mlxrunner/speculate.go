@@ -63,10 +63,27 @@ type speculation struct {
 	// false: every verify row costs more than the draft it rejects).
 	confidenceCut bool
 
+	// packedVerify reports whether the target's Forward accepts packed
+	// batches, so a shared verification forward can carry a different row
+	// count per request.
+	packedVerify bool
+
 	// depth selects each request's draft length and owns the cost/acceptance
 	// models and probe cadence it learns across requests.
 	depth *depthController
+
+	// deferRollbacks reports whether a verified round's rollback may run after
+	// the next round's proposal: true unless the draft model attends the
+	// target's history, whose caches the next proposal would then read before
+	// the rollback.
+	deferRollbacks bool
 }
+
+// targetHistoryDraft is implemented by a draft model that attends over the
+// target's history (DraftModel.Forward's targetCaches). Its rounds roll back
+// before the next proposal, since the proposal reads the very caches the
+// rollback restores.
+type targetHistoryDraft interface{ AttendsTargetHistory() bool }
 
 // drafter is the persistent half of a drafting implementation, opening each
 // request's drafting session with the request's per-row layout state.
@@ -85,7 +102,10 @@ func newSpeculation(r *Runner, slotID int, draft model.DraftModel, targets, draf
 	if draft == nil {
 		return nil
 	}
-	s := &speculation{r: r, slotID: slotID, draft: draft, targets: targets, draftKV: draftKV, depth: newDepthController()}
+	s := &speculation{r: r, slotID: slotID, draft: draft, targets: targets, draftKV: draftKV, depth: newDepthController(), deferRollbacks: true}
+	if td, ok := draft.(targetHistoryDraft); ok && td.AttendsTargetHistory() {
+		s.deferRollbacks = false
+	}
 	if bd, ok := draft.(model.BlockDraft); ok {
 		s.drafter = newDFlashDrafter(s, bd)
 		if selector, ok := bd.(interface {
@@ -101,6 +121,9 @@ func newSpeculation(r *Runner, slotID int, draft model.DraftModel, targets, draf
 	}
 	if t, ok := r.Model.(interface{ AdaptiveDraftDepth() bool }); ok && !t.AdaptiveDraftDepth() {
 		s.confidenceCut = true
+	}
+	if t, ok := r.Model.(interface{ PackedRows() bool }); ok {
+		s.packedVerify = t.PackedRows()
 	}
 	s.depth.drafterLimit = s.drafter.draftLimit()
 	return s
@@ -128,6 +151,67 @@ type speculationSession struct {
 	lastRoundStart time.Time
 	prevDrafts     int
 	roundDrafts    int
+
+	// pendingRollback defers the last verified shared round's cache rollback
+	// (a lone round commits inline): the next round's proposal runs first, so the rollback rides under the draft's GPU
+	// window instead of the round boundary the GPU would otherwise idle
+	// through. Nil once drained; at most one plan is outstanding because a
+	// session accepts at most one round per scheduler tick.
+	pendingRollback *rollbackPlan
+}
+
+// rollbackPlan is one verified round's deferred cache rollback: the same
+// commitSpeculation call the inline path would run, held until the next round
+// is proposed.
+type rollbackPlan struct {
+	caches     []cache.Cache
+	accepted   int
+	draftCount int
+	before     int
+}
+
+// deferRollback schedules (or, for drafts that attend the target's history,
+// runs) the verified round's rollback. accepted is the committed prefix;
+// draftCount the round's verify rows past before.
+func (s *speculationSession) deferRollback(accepted, draftCount, before int) {
+	if s.pendingRollback != nil {
+		// Two verified rounds without a drain between them cannot happen
+		// (every acceptDrafts and every decoder hand-off drains first), but
+		// the older rollback runs here rather than being lost.
+		s.drainRollback()
+	}
+	if !s.spec.deferRollbacks {
+		commitSpeculation(s.spec.targets, accepted, draftCount, before)
+		return
+	}
+	s.pendingRollback = &rollbackPlan{caches: s.spec.targets, accepted: accepted, draftCount: draftCount, before: before}
+}
+
+// drainRollback runs the pending rollback, if any. Every path that builds a
+// target forward or hands the slot's caches to a new request must drain
+// first: the next verify, a parked plain decode, the decoder's close.
+func (s *speculationSession) drainRollback() {
+	if s == nil || s.pendingRollback == nil {
+		return
+	}
+	plan := s.pendingRollback
+	s.pendingRollback = nil
+	commitSpeculation(plan.caches, plan.accepted, plan.draftCount, plan.before)
+	// A deferred rollback follows a shared round, whose rows are gathers of
+	// the batch's states: own them now, so a request that pauses after this
+	// round holds none of its peers' state.
+	mlx.AsyncEval(cacheStates(plan.caches)...)
+}
+
+// cacheStates returns the caches' state arrays.
+func cacheStates(caches []cache.Cache) []*mlx.Array {
+	var state []*mlx.Array
+	for _, c := range caches {
+		if c != nil {
+			state = append(state, c.State()...)
+		}
+	}
+	return state
 }
 
 // open returns the speculation cursor for this request or nil when the model ships
@@ -268,7 +352,7 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 			// land that extra token within it rather than overshooting. At
 			// remaining 1 the cap is 0 and the last token decodes plainly.
 			candidates = s.drafter.propose(st.current.Token, min(s.limit, remaining-1))
-			if s.fixedDepth && s.spec.confidenceCut {
+			if s.cutsDrafts() {
 				// The fixed-depth block drafter's confidence cut: verification
 				// rows cost more than the drafts they reject.
 				candidates = cutCandidates(candidates)
@@ -338,12 +422,16 @@ func (st *speculativeDecoder) park(remaining int) ([]sampler.Result, error) {
 func (st *speculativeDecoder) pipeline() *pipelinedDecoder {
 	if st.inner == nil {
 		s := st.s
+		// A parked stretch decodes plainly over the target caches, so any
+		// rollback still pending from the last verified round lands first.
+		s.drainRollback()
 		st.inner = s.spec.r.pipelinedDecoder(s.spec.slotID, s, s.spec.targets, st.current.Token.ExpandDims(-1), st.position, s.layout, st.grammar)
 	}
 	return st.inner
 }
 
 func (st *speculativeDecoder) batched(result sampler.Result) {
+	st.s.drainRollback()
 	st.advance(result)
 	// Contention is not a sample of this request's isolated drafting cost.
 	st.s.lastRoundStart = time.Time{}
@@ -371,6 +459,9 @@ func (st *speculativeDecoder) close() {
 		// the drafter level with the caches' resting offset.
 		st.s.settle(st.current.Token)
 	}
+	// The slot's caches go back to the pool (and a completed turn's
+	// checkpoint may capture them) with the last round rolled back.
+	st.s.drainRollback()
 	st.scope.Close()
 	st.s.logStats()
 }
@@ -399,7 +490,10 @@ func (c *draftCandidates) Arrays() []*mlx.Array {
 
 // scheduleSpeculation schedules per-token snapshots at offsets
 // [before, before+draftCount) on every cache, so the speculative forward
-// captures a rollback point before each draft token's write.
+// captures a rollback point before each draft token's write. Caches that
+// restore by recomputing (the model declared ReplayRollback) schedule one
+// rollback point before the forward instead, and the forward's layer retains
+// the rows to recompute from.
 func scheduleSpeculation(caches []cache.Cache, before, draftCount int) {
 	offsets := make([]int, draftCount)
 	for i := range offsets {
@@ -475,18 +569,48 @@ type draftOutcome struct {
 	err                error
 }
 
+// raggedVerify reports whether these rounds share one packed verification
+// forward with different row counts: every round verifies packed and at least
+// two row counts differ. Other rounds keep the equal-length forward, whose
+// rows all carry the widest round's count.
+func raggedVerify(rounds []draftRound) bool {
+	if len(rounds) < 2 {
+		return false
+	}
+	distinct := false
+	for _, round := range rounds {
+		if !round.s.verifiesPacked() {
+			return false
+		}
+		if round.candidates.tokens.Dim(1) != rounds[0].candidates.tokens.Dim(1) {
+			distinct = true
+		}
+	}
+	return distinct
+}
+
 func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	outcomes := make([]draftOutcome, len(rounds))
 	if len(rounds) == 0 {
 		return outcomes
 	}
+	// The verify forward builds over the caches the last round's deferred
+	// rollback restores; the scheduler drains earlier so this is a no-op, but
+	// every other entry (a resumed request's first round) still finds it here.
+	for _, round := range rounds {
+		round.s.drainRollback()
+	}
+	packed := raggedVerify(rounds)
+	// A shared round verifies several requests in one forward; a lone round
+	// keeps the plain inline rollback, which costs it less than deferring.
+	shared := len(rounds) > 1
 	draftCount := rounds[0].candidates.tokens.Dim(1)
 	owners := make([][]cache.Cache, len(rounds))
 	ids := make([]*mlx.Array, len(rounds))
 	offsets, lengths := make([]int32, len(rounds)), make([]int32, len(rounds))
 	var layout []any
 	for i, round := range rounds {
-		if round.candidates.tokens.Dim(1) != draftCount {
+		if !packed && round.candidates.tokens.Dim(1) != draftCount {
 			for j := range outcomes {
 				outcomes[j].err = fmt.Errorf("speculation: verification rows have different lengths")
 			}
@@ -494,7 +618,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		owners[i] = round.s.spec.targets
 		ids[i] = round.current.Token.ExpandDims(-1).Concatenate(1, round.candidates.tokens)
-		offsets[i], lengths[i] = int32(*round.position), int32(draftCount+1)
+		offsets[i], lengths[i] = int32(*round.position), int32(round.candidates.tokens.Dim(1)+1)
 		if len(round.s.layout) > 0 {
 			if layout == nil {
 				layout = make([]any, len(rounds))
@@ -510,10 +634,16 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		return outcomes
 	}
 
+	// A shared verification round defers its recurrent inputs and resolves
+	// them once acceptance picks each row's rollback boundary: the scan runs
+	// unsegmented and a rolled-back row recomputes instead of capturing
+	// per-token states. Short drafts keep the cheaper direct captures.
 	var replay *cache.SpeculativeBatch
-	// Short drafts need at most two interior states. Capture those directly
-	// instead of paying for another recurrent pass after acceptance.
-	if draftCount > 2 {
+	deepest := 0
+	for _, round := range rounds {
+		deepest = max(deepest, round.candidates.tokens.Dim(1))
+	}
+	if deepest > 2 {
 		replay = cache.NewSpeculativeBatch(layers)
 	}
 	if replay != nil {
@@ -523,35 +653,32 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	resolved := false
 	committed := make([]bool, len(rounds))
 	for i, round := range rounds {
-		scheduleSpeculation(round.s.spec.targets, int(offsets[i])+1, draftCount)
+		scheduleSpeculation(round.s.spec.targets, int(offsets[i])+1, int(lengths[i])-1)
 	}
-	rollbackUncommitted := func() {
+	defer func() {
 		for i, round := range rounds {
 			if committed[i] {
 				continue
 			}
 			round.s.failedVerification = true
-			anchor := int(offsets[i]) + 1
-			for _, c := range round.s.spec.targets {
-				if c == nil {
-					continue
-				}
-				// A deferred write has not computed an anchor on an abort.
-				// Leave its prior owner valid and discard only the schedule.
-				if replay != nil && !resolved && c.Offset() < anchor {
+			if replay != nil && !resolved {
+				// Only a panic leaves a deferred round unresolved, and the
+				// runner re-panics: discard the schedule, touch no cache state.
+				for _, c := range round.s.spec.targets {
+					if c == nil {
+						continue
+					}
 					for _, snapshot := range c.TakeSnapshots() {
 						if snapshot != nil {
 							snapshot.Close()
 						}
 					}
-					continue
 				}
-				commitSpeculation([]cache.Cache{c}, 0, draftCount, anchor)
+				continue
 			}
-			committed[i] = true
+			round.s.deferRollback(0, int(lengths[i])-1, int(offsets[i])+1)
 		}
-	}
-	defer rollbackUncommitted()
+	}()
 
 	type verification struct {
 		acceptedMask, residualTokens, bonusToken *mlx.Array
@@ -565,10 +692,18 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	verified := make([]verification, len(rounds))
 	var auxHiddenSeq *mlx.Array
 	var retainedFeatures []*mlx.Array
+	var input *mlx.Array
+	if packed {
+		// One forward over the concatenated rows: each request contributes its
+		// own (keep + 1) rows, so the round costs their sum instead of the
+		// request count times the widest round.
+		input = mlx.Concatenate(ids, 1)
+	} else {
+		input = mlx.Concatenate(ids, 0)
+	}
+	forward := &batch.Batch{InputIDs: input, SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout}
 	mlx.ScopedEval(func() []*mlx.Array {
-		hidden, aux := r.Model.Forward(&batch.Batch{
-			InputIDs: mlx.Concatenate(ids, 0), SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout,
-		}, layers)
+		hidden, aux := r.Model.Forward(forward, layers)
 		auxHiddenSeq = aux
 		constrained, slots := false, make([]int, len(rounds))
 		for i, round := range rounds {
@@ -581,7 +716,13 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			v := &verified[i]
 			v.draftIDs = round.candidates.tokens.Ints()
 			v.constrained = round.grammar.constraining()
-			rowLogits := logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+			var rowLogits *mlx.Array
+			if packed {
+				// A packed forward concatenates the rows, so request i's logits are its own segment.
+				rowLogits = forward.RowSlice(logits, i, 1)
+			} else {
+				rowLogits = logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+			}
 			if v.constrained {
 				var errs []error
 				rowLogits, errs = r.grammarEngine.mask([]*grammar{round.grammar}, rowLogits, [][]int32{v.draftIDs})
@@ -592,10 +733,20 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			slot := round.s.spec.slotID
 			targetDist := r.Sampler.Distribution(slot, rowLogits, round.candidates.tokens)
 			draftDist := round.candidates.dist
-			v.acceptedMask = r.sampleAcceptedMask(slot, targetDist.SliceRows(0, draftCount), draftDist, round.candidates.tokens)
-			v.residualTokens = r.Sampler.SampleDistribution(slot, targetDist.SliceRows(0, draftCount).ResidualAgainst(draftDist))
-			v.bonusToken = r.sampleTokenAt(slot, targetDist, draftCount)
+			drafts := len(v.draftIDs)
+			v.acceptedMask = r.sampleAcceptedMask(slot, targetDist.SliceRows(0, drafts), draftDist, round.candidates.tokens)
+			v.residualTokens = r.Sampler.SampleDistribution(slot, targetDist.SliceRows(0, drafts).ResidualAgainst(draftDist))
+			v.bonusToken = r.sampleTokenAt(slot, targetDist, drafts)
 			arrays = append(arrays, v.acceptedMask, v.residualTokens, v.bonusToken)
+		}
+		// A shared round's deferred recurrent end states are part of the
+		// forward's graph but not of its outputs. Evaluating them in this
+		// scope's one eval walks their tape while the GPU still has the queued
+		// chunks to run, rather than with the GPU drained at the round
+		// boundary. A lone round commits inline and leaves them to its next
+		// forward, which is cheaper than evaluating them here.
+		if shared {
+			arrays = append(arrays, replay.State()...)
 		}
 		return arrays
 	})
@@ -605,17 +756,18 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		if out.err != nil {
 			continue
 		}
+		drafts := len(v.draftIDs)
 		for _, ok := range v.acceptedMask.Ints() {
 			if ok == 0 {
 				break
 			}
 			out.accepted++
 		}
-		if out.accepted > draftCount {
-			out.err = fmt.Errorf("speculation validation accepted %d tokens for %d draft tokens", out.accepted, draftCount)
+		if out.accepted > drafts {
+			out.err = fmt.Errorf("speculation validation accepted %d tokens for %d draft tokens", out.accepted, drafts)
 			continue
 		}
-		out.observed = draftCount
+		out.observed = drafts
 		commitIDs := make([]int32, 0, out.accepted+1)
 		keep := out.accepted
 		done := false
@@ -631,7 +783,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		var nextID int32
 		if !done {
-			if out.accepted < draftCount {
+			if out.accepted < drafts {
 				nextID = v.residualTokens.Ints()[out.accepted]
 			} else {
 				nextID = v.bonusToken.Int()
@@ -663,15 +815,33 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		keep, commitIDs, nextID, done := v.keep, v.commitIDs, v.nextID, v.done
 		before := int(offsets[i])
-		commitSpeculation(round.s.spec.targets, keep, draftCount, before+1)
+		drafts := len(v.draftIDs)
 		committed[i] = true
+		if shared {
+			round.s.deferRollback(keep, drafts, before+1)
+		} else {
+			// A lone round's rollback is cheaper inline: deferring it forces the
+			// retained inputs and resolved states into eager evals at the round
+			// boundary instead of riding inside the next verify forward.
+			commitSpeculation(round.s.spec.targets, keep, drafts, before+1)
+		}
 		*round.position = before + 1 + keep
 		runIDs := append([]int32{round.current.Token.Int()}, commitIDs[:keep]...)
-		features := auxHiddenSeq.Slice(mlx.Slice(), mlx.Slice(0, len(runIDs)), mlx.Slice())
-		if len(rounds) > 1 {
+		var features *mlx.Array
+		if packed {
+			// A packed forward concatenates the rows, so request i's features are its own segment.
+			features = forward.RowSlice(auxHiddenSeq, i, 1).Slice(mlx.Slice(), mlx.Slice(0, len(runIDs)), mlx.Slice())
+		} else {
+			features = auxHiddenSeq.Slice(mlx.Slice(), mlx.Slice(0, len(runIDs)), mlx.Slice())
+		}
+		if shared {
 			// Draft sessions retain these features between rounds. Own the row
 			// so a paused request cannot keep its peers' feature buffer alive.
-			features = features.TakeAxis(mlx.FromValues([]int32{int32(i)}, 1), 0)
+			row := i
+			if packed {
+				row = 0
+			}
+			features = features.TakeAxis(mlx.FromValues([]int32{int32(row)}, 1), 0)
 			retainedFeatures = append(retainedFeatures, features)
 		}
 		round.s.drafter.committed(mlx.FromValues(runIDs, 1, len(runIDs)), features, before, nil)
@@ -681,13 +851,17 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		r.Sampler.Commit(round.s.spec.slotID, commitIDs)
 	}
-	rollbackUncommitted()
-	if len(rounds) > 1 {
-		// Materialize owned features and cache state before a reader can pause.
-		state := retainedFeatures
-		for _, layer := range layers {
-			if layer != nil {
-				state = append(state, layer.State()...)
+	if shared {
+		// Materialize the owned feature rows and the resolved cache states
+		// before a reader can pause; the replayed states are new graphs the
+		// resolve just built, and the scope's eval only walked the inputs.
+		// A deferred rollback materializes its rows when it drains, after its
+		// captured snapshots are spent; evaluating them here would compute
+		// every snapshot the rollback discards.
+		state := append(retainedFeatures, replay.State()...)
+		for _, round := range rounds {
+			if round.s.pendingRollback == nil {
+				state = append(state, cacheStates(round.s.spec.targets)...)
 			}
 		}
 		mlx.AsyncEval(state...)

@@ -90,7 +90,7 @@ func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden
 	if len(draftCaches) > 1 {
 		side = draftCaches[1]
 	}
-	multi := m.MTP.Layer.Forward(backbone, b, main, side,
+	multi, _ := m.MTP.Layer.Forward(backbone, b, main, side,
 		newRopeTables(m.Config, ropePositions, backbone.DType()), m.Config)
 	sample := m.MTP.Mixer.Reduce(multi, m.Config)
 	return sample, multi

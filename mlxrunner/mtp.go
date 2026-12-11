@@ -214,12 +214,12 @@ func (d *mtpDraftSession) queueCacheWrites(tokens, hiddens *mlx.Array) {
 }
 
 // flush writes the pending pairs to the draft caches in one head forward,
-// dropping speculative entries past the committed range first and holding
-// the last row's logits and aux hidden for the next proposal chain.
+// holding the last row's logits and aux hidden for the next proposal chain.
+// The speculative entries a proposal writes past the committed range are
+// dropped first, with or without a pending pair: a request can end with a
+// proposal whose round never verified, and its draft caches must still end
+// level with the target's.
 func (d *mtpDraftSession) flush() {
-	if len(d.pendingTokens) == 0 {
-		return
-	}
 	spec := d.drafter.spec
 	for _, c := range spec.draftKV {
 		if c.Offset() > d.committedDraftOffset {
@@ -227,6 +227,9 @@ func (d *mtpDraftSession) flush() {
 				panic(fmt.Sprintf("mtp: draft cache rewind to %d failed", d.committedDraftOffset))
 			}
 		}
+	}
+	if len(d.pendingTokens) == 0 {
+		return
 	}
 
 	// Evaluating the state forces the draft writes: a session that never

@@ -174,7 +174,7 @@ func TestCheckpointRestoreAllLayersAndReadyState(t *testing.T) {
 			session := c.beginScore([]int32{1, 2, 3}, nil)
 			checkpointTestFeed(c.caches, session.remaining)
 			session.close()
-			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restore-steps"), 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restore-steps"), 0, checkpointDiskTTL)
 			if err != nil {
 				t.Fatal(err)
 			}
