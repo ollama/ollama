@@ -3,15 +3,18 @@ package discover
 /*
 #cgo CFLAGS: -x objective-c
 #cgo LDFLAGS: -framework Foundation -framework CoreGraphics -framework Metal
+#include <dispatch/dispatch.h>
 #include "gpu_info_darwin.h"
 */
 import "C"
 
 import (
-	"log/slog"
-	"syscall"
+	"errors"
+	"os"
+	"time"
 
 	"github.com/ollama/ollama/format"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -26,29 +29,47 @@ func GetCPUMem() (memInfo, error) {
 	}, nil
 }
 
-func GetCPUDetails() []CPU {
-	query := "hw.perflevel0.physicalcpu"
-	perfCores, err := syscall.SysctlUint32(query)
-	if err != nil {
-		slog.Warn("failed to discover physical CPU details", "query", query, "error", err)
-	}
-	query = "hw.perflevel1.physicalcpu"
-	efficiencyCores, _ := syscall.SysctlUint32(query) // On x86 xeon this wont return data
-
-	// Determine thread count
-	query = "hw.logicalcpu"
-	logicalCores, _ := syscall.SysctlUint32(query)
-
-	return []CPU{
-		{
-			CoreCount:           int(perfCores + efficiencyCores),
-			EfficiencyCoreCount: int(efficiencyCores),
-			ThreadCount:         int(logicalCores),
-		},
-	}
-}
-
 func IsNUMA() bool {
 	// numa support in ggml is linux only
 	return false
+}
+
+// readMemoryHeadroom keeps the existing scheduler estimate separate.
+func readMemoryHeadroom() (MemoryHeadroom, int64, error) {
+	var available, immediate, compressed C.uint64_t
+	if C.getMemoryHeadroom(&available, &immediate, &compressed) == 0 {
+		return MemoryHeadroom{}, 0, errors.New("reading host memory statistics")
+	}
+	pages, err := unix.SysctlUint32("vm.vm_page_free_target")
+	if err != nil {
+		return MemoryHeadroom{}, 0, err
+	}
+	margin := memoryHeadroom(uint64(immediate), uint64(pages)*uint64(os.Getpagesize()))
+	// The sysctl reports dispatch pressure flags, not the kernel's internal
+	// enum. Compression can grow while this level remains normal.
+	pressure := PressureUnknown
+	if level, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level"); err == nil {
+		switch level {
+		case C.DISPATCH_MEMORYPRESSURE_NORMAL:
+			pressure = PressureNormal
+		case C.DISPATCH_MEMORYPRESSURE_WARN:
+			pressure = PressureElevated
+		case C.DISPATCH_MEMORYPRESSURE_CRITICAL:
+			pressure = PressureCritical
+		}
+	}
+	// Keep the physical-shortfall safeguard even if the pressure query is
+	// unavailable. Failure to classify pressure does not discard capacity data.
+	if margin < 0 {
+		pressure = max(pressure, PressureElevated)
+	}
+	return MemoryHeadroom{
+		SampledAt: time.Now(), RAMLimit: int64(C.getPhysicalMemory()),
+		AvailableRAM: int64(available), FreeMemoryAboveTarget: &margin,
+		Pressure: pressure,
+	}, int64(compressed), nil
+}
+
+func memoryHeadroom(available, freeTarget uint64) int64 {
+	return int64(available) - int64(freeTarget)
 }

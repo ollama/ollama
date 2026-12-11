@@ -218,6 +218,12 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	// increase the buffer size to avoid running out of space
 	scanBuf := make([]byte, 0, maxBufferSize)
 	scanner.Buffer(scanBuf, maxBufferSize)
+	var unterminatedLine bool
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		unterminatedLine = atEOF && advance > 0 && data[advance-1] != '\n'
+		return advance, token, err
+	})
 	for scanner.Scan() {
 		var errorResponse struct {
 			Error     string `json:"error,omitempty"`
@@ -231,6 +237,16 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 					StatusCode:   response.StatusCode,
 					Status:       response.Status,
 					ErrorMessage: string(bts),
+				}
+			}
+			// ScanLines can emit a partial final line after a body read error.
+			var syntaxErr *json.SyntaxError
+			if unterminatedLine && errors.As(err, &syntaxErr) {
+				if readErr := scanner.Err(); readErr != nil {
+					return readErr
+				}
+				if err := json.NewDecoder(bytes.NewReader(bts)).Decode(&errorResponse); errors.Is(err, io.ErrUnexpectedEOF) {
+					return fmt.Errorf("incomplete JSON in stream response: %w", err)
 				}
 			}
 			return errors.New(string(bts))
@@ -259,7 +275,34 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+
+	if response.StatusCode == http.StatusUnauthorized {
+		return AuthorizationError{StatusCode: response.StatusCode, Status: response.Status}
+	}
+	if response.StatusCode >= http.StatusBadRequest {
+		return StatusError{StatusCode: response.StatusCode, Status: response.Status}
+	}
+
 	return nil
+}
+
+func (c *Client) streamGeneration(ctx context.Context, path string, req any, requireDone bool, fn func([]byte) (bool, error)) error {
+	var done bool
+	err := c.stream(ctx, http.MethodPost, path, req, func(data []byte) error {
+		finished, err := fn(data)
+		done = done || finished
+		return err
+	})
+	if err != nil || !requireDone || done {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("generation stream ended before receiving done: %w", io.ErrUnexpectedEOF)
 }
 
 // GenerateResponseFunc is a function that [Client.Generate] invokes every time
@@ -271,13 +314,14 @@ type GenerateResponseFunc func(GenerateResponse) error
 // be populated with prompt details. fn is called for each response (there may
 // be multiple responses, e.g. in case streaming is enabled).
 func (c *Client) Generate(ctx context.Context, req *GenerateRequest, fn GenerateResponseFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/generate", req, func(bts []byte) error {
+	requireDone := req != nil && !req.DebugRenderOnly && (req.Stream == nil || *req.Stream)
+	return c.streamGeneration(ctx, "/api/generate", req, requireDone, func(bts []byte) (bool, error) {
 		var resp GenerateResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Done, fn(resp)
 	})
 }
 
@@ -291,13 +335,14 @@ type ChatResponseFunc func(ChatResponse) error
 // fn is called for each response (there may be multiple responses, e.g. if case
 // streaming is enabled).
 func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn ChatResponseFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/chat", req, func(bts []byte) error {
+	requireDone := req != nil && !req.DebugRenderOnly && (req.Stream == nil || *req.Stream)
+	return c.streamGeneration(ctx, "/api/chat", req, requireDone, func(bts []byte) (bool, error) {
 		var resp ChatResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Done, fn(resp)
 	})
 }
 
@@ -388,12 +433,14 @@ func (c *Client) ListRunning(ctx context.Context) (*ProcessResponse, error) {
 }
 
 // Copy copies a model - creating a model with another name from an existing
-// model.
-func (c *Client) Copy(ctx context.Context, req *CopyRequest) error {
-	if err := c.do(ctx, http.MethodPost, "/api/copy", req, nil); err != nil {
-		return err
+// model. Status carries a warning when the copy drops manifest list children
+// that are not held locally.
+func (c *Client) Copy(ctx context.Context, req *CopyRequest) (*ProgressResponse, error) {
+	var resp ProgressResponse
+	if err := c.do(ctx, http.MethodPost, "/api/copy", req, &resp); err != nil {
+		return nil, err
 	}
-	return nil
+	return &resp, nil
 }
 
 // Delete deletes a model and its data.
@@ -413,6 +460,21 @@ func (c *Client) Show(ctx context.Context, req *ShowRequest) (*ShowResponse, err
 	return &resp, nil
 }
 
+// ShowManifests obtains model information for all manifests in a manifest list.
+func (c *Client) ShowManifests(ctx context.Context, req *ShowRequest) (*ShowManifestsResponse, error) {
+	showReq := &ShowRequest{AllManifests: true}
+	if req != nil {
+		*showReq = *req
+		showReq.AllManifests = true
+	}
+
+	var resp ShowManifestsResponse
+	if err := c.do(ctx, http.MethodPost, "/api/show", showReq, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // Heartbeat checks if the server has started and is responsive; if yes, it
 // returns nil, otherwise an error.
 func (c *Client) Heartbeat(ctx context.Context) error {
@@ -420,6 +482,15 @@ func (c *Client) Heartbeat(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// SystemOne answers typed questions about a state with a decision model.
+func (c *Client) SystemOne(ctx context.Context, req *SystemOneRequest) (*SystemOneResponse, error) {
+	var resp SystemOneResponse
+	if err := c.do(ctx, http.MethodPost, "/v1/systemone", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 // Embed generates embeddings from a model.
@@ -446,6 +517,19 @@ func (c *Client) CreateBlob(ctx context.Context, digest string, r io.Reader) err
 	return c.do(ctx, http.MethodPost, fmt.Sprintf("/api/blobs/%s", digest), r, nil)
 }
 
+// HeadBlob checks if a blob exists on the server. It returns false for a 404
+// and an error for any unexpected response.
+func (c *Client) HeadBlob(ctx context.Context, digest string) (bool, error) {
+	if err := c.do(ctx, http.MethodHead, fmt.Sprintf("/api/blobs/%s", digest), nil, nil); err != nil {
+		var statusErr StatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // Version returns the Ollama server version as a string.
 func (c *Client) Version(ctx context.Context) (string, error) {
 	var version struct {
@@ -467,6 +551,26 @@ func (c *Client) CloudStatusExperimental(ctx context.Context) (*StatusResponse, 
 	}
 
 	return &status, nil
+}
+
+// WebSearchExperimental searches the web through the local server's
+// experimental web search endpoint.
+func (c *Client) WebSearchExperimental(ctx context.Context, req *WebSearchRequest) (*WebSearchResponse, error) {
+	var resp WebSearchResponse
+	if err := c.do(ctx, http.MethodPost, "/api/experimental/web_search", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// WebFetchExperimental fetches web page content through the local server's
+// experimental web fetch endpoint.
+func (c *Client) WebFetchExperimental(ctx context.Context, req *WebFetchRequest) (*WebFetchResponse, error) {
+	var resp WebFetchResponse
+	if err := c.do(ctx, http.MethodPost, "/api/experimental/web_fetch", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 // Signout will signout a client for a local ollama server.

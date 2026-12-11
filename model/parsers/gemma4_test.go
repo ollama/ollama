@@ -103,6 +103,23 @@ func TestGemma4Parser(t *testing.T) {
 			},
 		},
 		{
+			name:  "tool_call_with_null_arg",
+			input: `<|tool_call>call:set_optional{value:null,nested:{value:null}}<tool_call|>`,
+			expectedToolCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "set_optional",
+						Arguments: testArgs(map[string]any{
+							"value": nil,
+							"nested": map[string]any{
+								"value": nil,
+							},
+						}),
+					},
+				},
+			},
+		},
+		{
 			name:  "tool_call_with_nested_object",
 			input: `<|tool_call>call:process{config:{enabled:true,name:<|"|>test<|"|>}}<tool_call|>`,
 			expectedToolCalls: []api.ToolCall{
@@ -505,6 +522,26 @@ func TestGemma4Parser_Streaming(t *testing.T) {
 
 	if finalThinking.String() != "Let me think..." {
 		t.Errorf("expected thinking %q, got %q", "Let me think...", finalThinking.String())
+	}
+}
+
+func TestGemma4Parser_ToolResponseContinuationStartsInThinking(t *testing.T) {
+	parser := &Gemma4Parser{hasThinkingSupport: true}
+	parser.Init(nil, &api.Message{Role: "tool", Content: "go.mod\ngo.sum\n"}, &api.ThinkValue{Value: true})
+
+	content, thinking, toolCalls, err := parser.Add("The user asked for files.<channel|>go.mod and go.sum", true)
+	if err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+
+	if diff := cmp.Diff("go.mod and go.sum", content); diff != "" {
+		t.Errorf("content mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff("The user asked for files.", thinking); diff != "" {
+		t.Errorf("thinking mismatch (-want +got):\n%s", diff)
+	}
+	if len(toolCalls) != 0 {
+		t.Fatalf("expected no tool calls, got %+v", toolCalls)
 	}
 }
 
@@ -1462,5 +1499,73 @@ func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
 
 	if diff := cmp.Diff(want, got, argsComparer); diff != "" {
 		t.Fatalf("tool call mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
+	parser := &Gemma4Parser{hasThinkingSupport: true}
+	parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+	input := `<|tool_call>call:request_user_input{questions:[{header:<|"|>Scope<|"|>,id:<|"|>scope<|"|>,options:[{label:<|"|>All<|"|>,description:<|"|>Every item<|"|>},{label:<|"|>Some<|"|>,description:<|"|>A subset<|"|>}],question:<|"|>Which items [A or B]?<|"|>]}<tool_call|>`
+	content, _, toolCalls, err := parser.Add(input, true)
+	if err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	if content != "" {
+		t.Errorf("content = %q, want empty", content)
+	}
+
+	want := []api.ToolCall{{
+		Function: api.ToolCallFunction{
+			Name: "request_user_input",
+			Arguments: testArgs(map[string]any{
+				"questions": []any{map[string]any{
+					"header": "Scope",
+					"id":     "scope",
+					"options": []any{
+						map[string]any{"label": "All", "description": "Every item"},
+						map[string]any{"label": "Some", "description": "A subset"},
+					},
+					"question": "Which items [A or B]?",
+				}},
+			}),
+		},
+	}}
+	if diff := cmp.Diff(want, toolCalls, argsComparer); diff != "" {
+		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
+	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
+
+	tests := []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "closed_call", chunks: []string{"Let me ask.<|tool_call>call:request_user_input" + args + "<tool_call|>"}},
+		{name: "unclosed_call_at_done", chunks: []string{"<|tool_call>call:request_user_input" + args}},
+		{name: "streamed_call", chunks: []string{"<|tool_call>call:request_user_input{questions:[", args[len("{questions:["):], "<tool_call|>"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &Gemma4Parser{hasThinkingSupport: true}
+			parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+			var err error
+			for i, chunk := range tt.chunks {
+				_, _, _, err = parser.Add(chunk, i == len(tt.chunks)-1)
+				if err != nil {
+					break
+				}
+			}
+			if err == nil {
+				t.Fatal("Add() error = nil, want an invalid tool call error")
+			}
+			if !strings.Contains(err.Error(), `invalid arguments in call to tool "request_user_input"`) {
+				t.Errorf("error = %q, want it to name the tool", err)
+			}
+		})
 	}
 }

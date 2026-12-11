@@ -6,10 +6,15 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 )
 
 type GlmOcrRenderer struct {
 	useImgTags bool
+}
+
+func (r *GlmOcrRenderer) LeadingBOS() string {
+	return ""
 }
 
 func (r *GlmOcrRenderer) renderContent(message api.Message, imageOffset int) (string, int) {
@@ -121,4 +126,8 @@ func renderGlmOcrToolArguments(args api.ToolCallFunctionArguments) string {
 	}
 
 	return sb.String()
+}
+
+func (r *GlmOcrRenderer) Thinking() *model.Thinking {
+	return &model.Thinking{Values: []any{false}, Default: false}
 }

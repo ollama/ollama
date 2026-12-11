@@ -36,6 +36,11 @@ func TestStatusWriterCapturesErrorLine(t *testing.T) {
 				"\tgolang.org/x/sync@v0.17.0/errgroup/errgroup.go:93 +0x50\n",
 			want: "panic: mlx: Failed to compile kernel: nvrtc: error: invalid value for --gpu-architecture (-arch)",
 		},
+		{
+			name: "graph reserve failure",
+			log:  "ggml_backend_sched_alloc_splits: failed to reserve graph buffers\n",
+			want: "ggml_backend_sched_alloc_splits: failed to reserve graph buffers",
+		},
 	}
 
 	for _, tt := range tests {
@@ -64,5 +69,26 @@ func TestStatusWriterAccumulatesErrorLines(t *testing.T) {
 	want := "error: failed to initialize the Metal library\nGGML_ASSERT([rsets->data count] == 0) failed"
 	if got := w.LastError(); got != want {
 		t.Fatalf("LastError = %q, want %q", got, want)
+	}
+}
+
+func TestIsOutOfMemoryMessage(t *testing.T) {
+	tests := []struct {
+		msg  string
+		want bool
+	}{
+		{"cudaMalloc failed: out of memory", true},
+		{"error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", true},
+		{"failed to allocate context", true},
+		{"ggml_backend_sched_alloc_splits: failed to reserve graph buffers", true},
+		{"failed to reserve graph for quantization check", true},
+		{"failed to reserve table", false},
+		{"model loaded successfully", false},
+	}
+
+	for _, tt := range tests {
+		if got := IsOutOfMemoryMessage(tt.msg); got != tt.want {
+			t.Fatalf("IsOutOfMemoryMessage(%q) = %v, want %v", tt.msg, got, tt.want)
+		}
 	}
 }

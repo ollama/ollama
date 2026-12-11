@@ -25,7 +25,7 @@ type stubEditorRunner struct {
 	editErr  error
 }
 
-func (s *stubEditorRunner) Run(model string, args []string) error {
+func (s *stubEditorRunner) Run(model string, _ []LaunchModel, args []string) error {
 	s.ranModel = model
 	return nil
 }
@@ -34,11 +34,11 @@ func (s *stubEditorRunner) String() string { return "StubEditor" }
 
 func (s *stubEditorRunner) Paths() []string { return nil }
 
-func (s *stubEditorRunner) Edit(models []string) error {
+func (s *stubEditorRunner) Edit(models []LaunchModel) error {
 	if s.editErr != nil {
 		return s.editErr
 	}
-	cloned := append([]string(nil), models...)
+	cloned := launchModelNames(models)
 	s.edited = append(s.edited, cloned)
 	return nil
 }
@@ -57,14 +57,21 @@ func TestIntegrationLookup(t *testing.T) {
 		{"claude mixed case", "Claude", true, "Claude Code"},
 		{"claude desktop", "claude-desktop", true, "Claude Desktop"},
 		{"claude desktop alias", "claude-app", true, "Claude Desktop"},
-		{"codex", "codex", true, "Codex"},
-		{"codex app", "codex-app", true, "Codex App"},
-		{"codex app desktop alias", "codex-desktop", true, "Codex App"},
-		{"codex app gui alias", "codex-gui", true, "Codex App"},
+		{"codex", "codex", true, "Codex CLI"},
+		{"chatgpt", "chatgpt", true, "ChatGPT"},
+		{"codex app legacy alias", "codex-app", true, "ChatGPT"},
+		{"codex app desktop alias", "codex-desktop", true, "ChatGPT"},
+		{"codex app gui alias", "codex-gui", true, "ChatGPT"},
+		{"hermes desktop", "hermes-desktop", true, "Hermes Desktop"},
 		{"kimi", "kimi", true, "Kimi Code CLI"},
+		{"muse", "muse", true, "Muse Code"},
+		{"muse alias", "muse-code", true, "Muse Code"},
 		{"droid", "droid", true, "Droid"},
+		{"dsh", "dsh", true, "DeepSeek Harness"},
+		{"deepseek harness alias", "deepseek-harness", true, "DeepSeek Harness"},
 		{"opencode", "opencode", true, "OpenCode"},
-		{"pool", "pool", true, "Pool"},
+		{"omp", "omp", true, "Oh My Pi"},
+		{"pool", "pool", true, "Poolside"},
 		{"unknown integration", "unknown", false, ""},
 		{"empty string", "", false, ""},
 	}
@@ -83,7 +90,7 @@ func TestIntegrationLookup(t *testing.T) {
 }
 
 func TestIntegrationRegistry(t *testing.T) {
-	expectedIntegrations := []string{"claude", "claude-desktop", "codex", "codex-app", "kimi", "droid", "opencode", "hermes", "pool"}
+	expectedIntegrations := []string{"claude", "claude-desktop", "cline", "codex", "chatgpt", "kimi", "muse", "droid", "dsh", "opencode", "omp", "hermes", "hermes-desktop", "pool", "qwen"}
 	for _, name := range expectedIntegrations {
 		t.Run(name, func(t *testing.T) {
 			r, ok := integrations[name]
@@ -97,10 +104,34 @@ func TestIntegrationRegistry(t *testing.T) {
 	}
 }
 
+func TestChatGPTMigratesLegacyCodexAppLaunchConfig(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	if err := config.SaveIntegration(codexAppIntegrationName, []string{"qwen3.5"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.MarkIntegrationOnboarded(codexAppIntegrationName); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := loadStoredIntegrationConfig(chatGPTIntegrationName)
+	if err != nil {
+		t.Fatalf("loadStoredIntegrationConfig returned error: %v", err)
+	}
+	if diff := compareStrings(got.Models, []string{"qwen3.5"}); diff != "" {
+		t.Fatalf("migrated models mismatch: %s", diff)
+	}
+	if !got.Onboarded {
+		t.Fatal("migrated integration should remain onboarded")
+	}
+	if _, err := config.LoadIntegration(chatGPTIntegrationName); err != nil {
+		t.Fatalf("canonical ChatGPT config was not written: %v", err)
+	}
+}
+
 func TestHiddenIntegrationsExcludedFromVisibleLists(t *testing.T) {
 	for _, info := range ListIntegrationInfos() {
 		switch info.Name {
-		case "cline", "vscode", "kimi":
+		case "claude-desktop", "vscode", "kimi", "muse":
 			t.Fatalf("hidden integration %q should not appear in ListIntegrationInfos", info.Name)
 		}
 	}
@@ -206,7 +237,7 @@ func TestAllIntegrations_HaveRequiredMethods(t *testing.T) {
 			if displayName == "" {
 				t.Error("String() should not return empty")
 			}
-			var _ func(string, []string) error = r.Run
+			var _ func(string, []LaunchModel, []string) error = r.Run
 		})
 	}
 }
@@ -481,11 +512,11 @@ func TestBuildModelList_ExistingRecommendedMarked(t *testing.T) {
 func TestBuildModelList_PreservesRecommendationRequiredPlanForExistingCloudModel(t *testing.T) {
 	recommendations := []ModelItem{
 		{
-			Name:          "glm-5:cloud",
-			Description:   "Reasoning and code generation",
-			Recommended:   true,
-			RequiredPlan:  "pro",
-			ContextLength: 202_752,
+			Name:         "glm-5:cloud",
+			Description:  "Reasoning and code generation",
+			Recommended:  true,
+			RequiredPlan: "pro",
+			Details:      api.ModelDetails{ContextLength: 202_752},
 		},
 	}
 	existing := []modelInfo{{Name: "glm-5:cloud", Remote: true}}
@@ -866,7 +897,7 @@ func TestPrepareEditorIntegration_SavesOnlyAfterSuccessfulEdit(t *testing.T) {
 	}
 
 	editor := &stubEditorRunner{editErr: errors.New("boom")}
-	err := prepareEditorIntegration("droid", editor, []string{"new-model"})
+	err := prepareEditorIntegration("droid", editor, testLaunchModels("new-model"))
 	if err == nil || !strings.Contains(err.Error(), "setup failed") {
 		t.Fatalf("expected setup failure, got %v", err)
 	}
@@ -1033,7 +1064,7 @@ func TestShowOrPullWithPolicy_ModelNotFound_AutoPullPolicyPullsWithoutPrompt(t *
 	}
 }
 
-func TestShowOrPullWithPolicy_CloudModelNotFound_FailsEarlyForAllPolicies(t *testing.T) {
+func TestShowOrPullWithPolicy_CloudModelUnavailable_FailsEarlyForAllPolicies(t *testing.T) {
 	oldHook := DefaultConfirmPrompt
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
 		t.Fatal("confirm prompt should not be called for explicit cloud models")
@@ -1041,41 +1072,96 @@ func TestShowOrPullWithPolicy_CloudModelNotFound_FailsEarlyForAllPolicies(t *tes
 	}
 	defer func() { DefaultConfirmPrompt = oldHook }()
 
-	for _, policy := range []missingModelPolicy{missingModelPromptPull, missingModelAutoPull, missingModelFail} {
-		t.Run(fmt.Sprintf("policy=%d", policy), func(t *testing.T) {
-			var pullCalled bool
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/api/show":
-					w.WriteHeader(http.StatusNotFound)
-					fmt.Fprintf(w, `{"error":"model not found"}`)
-				case "/api/status":
-					w.WriteHeader(http.StatusNotFound)
-					fmt.Fprintf(w, `{"error":"not found"}`)
-				case "/api/pull":
-					pullCalled = true
-					w.WriteHeader(http.StatusOK)
-					fmt.Fprintf(w, `{"status":"success"}`)
-				default:
-					w.WriteHeader(http.StatusNotFound)
+	for _, status := range []struct {
+		name string
+		code int
+		body string
+		want string
+	}{
+		{"missing", http.StatusNotFound, `{"error":"model not found"}`, `model "glm-5.1:cloud" not found`},
+		{"retired", http.StatusGone, `{"error":"model was retired; try replacement:cloud"}`, "model was retired; try replacement:cloud"},
+	} {
+		for _, policy := range []missingModelPolicy{missingModelPromptPull, missingModelAutoPull, missingModelFail} {
+			t.Run(fmt.Sprintf("%s/policy=%d", status.name, policy), func(t *testing.T) {
+				var pullCalled bool
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/api/show":
+						w.WriteHeader(status.code)
+						fmt.Fprint(w, status.body)
+					case "/api/status":
+						w.WriteHeader(http.StatusNotFound)
+						fmt.Fprintf(w, `{"error":"not found"}`)
+					case "/api/pull":
+						pullCalled = true
+						w.WriteHeader(http.StatusOK)
+						fmt.Fprintf(w, `{"status":"success"}`)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer srv.Close()
+
+				u, _ := url.Parse(srv.URL)
+				client := api.NewClient(u, srv.Client())
+
+				err := showOrPullWithPolicy(context.Background(), client, "glm-5.1:cloud", policy, true)
+				if err == nil {
+					t.Fatalf("expected cloud model unavailable error for policy %d", policy)
 				}
-			}))
-			defer srv.Close()
+				if !strings.Contains(err.Error(), status.want) {
+					t.Fatalf("expected unavailable error containing %q for policy %d, got %v", status.want, policy, err)
+				}
+				if pullCalled {
+					t.Fatalf("expected pull not to be called for cloud model with policy %d", policy)
+				}
+			})
+		}
+	}
+}
 
-			u, _ := url.Parse(srv.URL)
-			client := api.NewClient(u, srv.Client())
+func TestShowOrPullWithPolicy_CloudModelShowUnavailableAllowsSelection(t *testing.T) {
+	oldHook := DefaultConfirmPrompt
+	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
+		t.Fatal("confirm prompt should not be called for explicit cloud models")
+		return false, nil
+	}
+	defer func() { DefaultConfirmPrompt = oldHook }()
 
-			err := showOrPullWithPolicy(context.Background(), client, "glm-5.1:cloud", policy, true)
-			if err == nil {
-				t.Fatalf("expected cloud model not-found error for policy %d", policy)
-			}
-			if !strings.Contains(err.Error(), `model "glm-5.1:cloud" not found`) {
-				t.Fatalf("expected not-found error for policy %d, got %v", policy, err)
-			}
-			if pullCalled {
-				t.Fatalf("expected pull not to be called for cloud model with policy %d", policy)
-			}
-		})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/show":
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprintf(w, `{"error":"temporary failure"}`)
+		case "/api/status":
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprintf(w, `{"error":"temporary failure"}`)
+		case "/api/pull":
+			t.Fatal("pull should not be called for explicit cloud models")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	client := api.NewClient(u, srv.Client())
+
+	if err := showOrPullWithPolicy(context.Background(), client, "glm-5.1:cloud", missingModelFail, true); err != nil {
+		t.Fatalf("showOrPullWithPolicy returned error: %v", err)
+	}
+}
+
+func TestShowOrPullWithPolicy_CloudModelShowUnreachableAllowsSelection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected request after server close: %s %s", r.Method, r.URL.Path)
+	}))
+	u, _ := url.Parse(srv.URL)
+	client := api.NewClient(u, srv.Client())
+	srv.Close()
+
+	if err := showOrPullWithPolicy(context.Background(), client, "glm-5.1:cloud", missingModelFail, true); err != nil {
+		t.Fatalf("showOrPullWithPolicy returned error: %v", err)
 	}
 }
 
@@ -1461,7 +1547,7 @@ func TestApplyAccountStateToSelectionItems_BadgesOnlyWhenActionRequired(t *testi
 	if freeUser[0].AvailabilityBadge != "" {
 		t.Fatalf("signed-in account model should not be badged, got %q", freeUser[0].AvailabilityBadge)
 	}
-	if freeUser[1].AvailabilityBadge != "Upgrade required" {
+	if freeUser[1].AvailabilityBadge != "Use usage credits or upgrade your plan" {
 		t.Fatalf("subscription cloud free-plan badge = %q", freeUser[1].AvailabilityBadge)
 	}
 	if freeUser[4].AvailabilityBadge != "" {
@@ -1741,9 +1827,9 @@ func TestIntegration_InstallHint(t *testing.T) {
 			wantURL: "https://developers.openai.com/codex/cli/",
 		},
 		{
-			name:    "codex app has hint",
-			input:   "codex-app",
-			wantURL: "https://developers.openai.com/codex/quickstart",
+			name:    "chatgpt has hint",
+			input:   "chatgpt",
+			wantURL: "https://chatgpt.com/download",
 		},
 		{
 			name:    "openclaw has hint",
@@ -1759,6 +1845,11 @@ func TestIntegration_InstallHint(t *testing.T) {
 			name:      "unknown has no hint",
 			input:     "unknown",
 			wantEmpty: true,
+		},
+		{
+			name:    "qwen uses official install page",
+			input:   "qwen",
+			wantURL: "https://qwen.ai/qwencode",
 		},
 		{
 			name:      "empty name has no hint",
@@ -1824,7 +1915,7 @@ func TestListIntegrationInfos(t *testing.T) {
 		if codexAppSupported() != nil {
 			filtered := make([]string, 0, len(want))
 			for _, name := range want {
-				if name != "codex-app" {
+				if name != "chatgpt" {
 					filtered = append(filtered, name)
 				}
 			}
@@ -1841,9 +1932,9 @@ func TestListIntegrationInfos(t *testing.T) {
 		for _, info := range infos {
 			got = append(got, info.Name)
 		}
-		wantPrefix := []string{"claude", "codex-app", "hermes", "openclaw"}
+		wantPrefix := []string{"claude", "chatgpt", "hermes", "openclaw", "opencode", "hermes-desktop", "codex", "copilot", "omp"}
 		if codexAppSupported() != nil {
-			wantPrefix = []string{"claude", "hermes", "openclaw", "opencode"}
+			wantPrefix = slices.DeleteFunc(wantPrefix, func(name string) bool { return name == "chatgpt" })
 		}
 		if len(got) < len(wantPrefix) {
 			t.Fatalf("expected at least %d integrations, got %v", len(wantPrefix), got)
@@ -1865,9 +1956,9 @@ func TestListIntegrationInfos(t *testing.T) {
 	})
 
 	t.Run("includes known integrations", func(t *testing.T) {
-		known := map[string]bool{"claude": false, "codex": false, "opencode": false}
+		known := map[string]bool{"claude": false, "cline": false, "codex": false, "opencode": false, "omp": false}
 		if codexAppSupported() == nil {
-			known["codex-app"] = false
+			known["chatgpt"] = false
 		}
 		if poolsideGOOS != "windows" {
 			known["pool"] = false
@@ -1891,6 +1982,15 @@ func TestListIntegrationInfos(t *testing.T) {
 			}
 		}
 		t.Fatal("expected hermes to be included in ListIntegrationInfos")
+	})
+
+	t.Run("includes hermes desktop", func(t *testing.T) {
+		for _, info := range infos {
+			if info.Name == "hermes-desktop" {
+				return
+			}
+		}
+		t.Fatal("expected hermes-desktop to be included in ListIntegrationInfos")
 	})
 
 	t.Run("hermes still resolves explicitly", func(t *testing.T) {
@@ -1919,11 +2019,19 @@ func TestListIntegrationInfos_HidesPoolsideOnWindows(t *testing.T) {
 	}
 }
 
-func TestListIntegrationInfos_HidesClaudeDesktop(t *testing.T) {
-	for _, info := range ListIntegrationInfos() {
-		if info.Name == "claude-desktop" {
-			t.Fatal("expected hidden claude-desktop to be absent")
-		}
+func TestListIntegrationInfos_HidesClaudeDesktopOnUnsupportedPlatform(t *testing.T) {
+	for _, goos := range []string{"linux", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			previous := claudeDesktopGOOS
+			claudeDesktopGOOS = goos
+			t.Cleanup(func() { claudeDesktopGOOS = previous })
+
+			for _, info := range ListIntegrationInfos() {
+				if info.Name == "claude-desktop" {
+					t.Fatal("expected claude-desktop to be absent on unsupported platforms")
+				}
+			}
+		})
 	}
 }
 
@@ -1991,6 +2099,7 @@ func TestIntegration_Editor(t *testing.T) {
 		{"claude", false},
 		{"claude-desktop", false},
 		{"codex", false},
+		{"omp", false},
 		{"nonexistent", false},
 	}
 	for _, tt := range tests {
@@ -2015,10 +2124,14 @@ func TestIntegration_AutoInstallable(t *testing.T) {
 		{"openclaw", true},
 		{"pi", true},
 		{"hermes", true},
-		{"claude", false},
+		{"hermes-desktop", true},
+		{"cline", true},
+		{"qwen", true},
+		{"claude", true},
 		{"claude-desktop", false},
 		{"codex", false},
-		{"opencode", false},
+		{"opencode", true},
+		{"omp", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -6,25 +6,30 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/config"
+	"github.com/ollama/ollama/cmd/internal/fileutil"
 )
 
 type launcherEditorRunner struct {
 	paths    []string
+	models   []string
 	edited   [][]string
 	ranModel string
 }
 
-func (r *launcherEditorRunner) Run(model string, args []string) error {
+func (r *launcherEditorRunner) Run(model string, _ []LaunchModel, args []string) error {
 	r.ranModel = model
 	return nil
 }
@@ -33,23 +38,188 @@ func (r *launcherEditorRunner) String() string { return "LauncherEditor" }
 
 func (r *launcherEditorRunner) Paths() []string { return r.paths }
 
-func (r *launcherEditorRunner) Edit(models []string) error {
-	r.edited = append(r.edited, append([]string(nil), models...))
+func (r *launcherEditorRunner) Edit(models []LaunchModel) error {
+	names := launchModelNames(models)
+	r.edited = append(r.edited, names)
 	return nil
 }
 
-func (r *launcherEditorRunner) Models() []string { return nil }
+func (r *launcherEditorRunner) Models() []string {
+	return append([]string(nil), r.models...)
+}
+
+func TestResolveRunModelsCarriesRecommendationThinkingMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[{"model":"deepseek-v4-flash:cloud","description":"Coding","context_length":1048576,"max_output_tokens":65536,"thinking":{"values":[false,true,"max"],"default":true}}]}`)
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[{"name":"deepseek-v4-flash:cloud","remote_model":"deepseek-v4-flash"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+
+	client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := client.resolveRunModels(context.Background(), "test", []string{"deepseek-v4-flash:cloud"})
+	if len(models) != 1 || models[0].Thinking == nil {
+		t.Fatalf("resolved models = %#v, want recommendation thinking metadata", models)
+	}
+	if !slices.Equal(models[0].Thinking.Values, []any{false, true, "max"}) || models[0].Thinking.Default != true {
+		t.Fatalf("thinking = %#v, want exact endpoint values/default", models[0].Thinking)
+	}
+}
+
+func TestResolveRunModelsCodexIncludesInstalledToolModels(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cloud disabled=%t", disabled), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/tags":
+					fmt.Fprint(w, `{"models":[{"name":"qwen3:latest","capabilities":["completion","tools"]},{"name":"qwen3:4b","capabilities":["completion","tools"]},{"name":"embedding:latest","capabilities":["embedding"]},{"name":"custom:cloud","remote_model":"custom","capabilities":["completion","tools"]}]}`)
+				case "/api/experimental/model-recommendations":
+					fmt.Fprint(w, `{"recommendations":[]}`)
+				case "/api/status":
+					fmt.Fprintf(w, `{"cloud":{"disabled":%t}}`, disabled)
+				case "/api/show":
+					fmt.Fprint(w, `{}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			models := client.resolveRunModels(t.Context(), "codex", []string{"qwen3"})
+			want := []string{"qwen3:latest", "qwen3:4b"}
+			if !disabled {
+				want = append(want, "custom:cloud")
+			}
+			// The writer collapses the requested alias and installed canonical name.
+			catalog := codexCatalogModels("qwen3", models)
+			want[0] = "qwen3"
+			if got := launchModelNames(catalog); !slices.Equal(got, want) {
+				t.Fatalf("catalog = %v, want %v", got, want)
+			}
+			if got := launchModelNames(client.resolveRunModels(t.Context(), "test", []string{"qwen3"})); !slices.Equal(got, []string{"qwen3:latest"}) {
+				t.Fatalf("other integration received extra models: %v", got)
+			}
+		})
+	}
+}
+
+func TestResolveRunModelsUsesThinkingDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, show     string
+		integration    string
+		recommendation bool
+		want           []any
+	}{
+		{"local custom CLI model", `{"thinking":{"values":[false,true,"medium"],"default":true}}`, "codex", false, []any{false, true, "medium"}},
+		{"local custom desktop model", `{"thinking":{"values":[false,true,"medium"],"default":true}}`, "chatgpt", false, []any{false, true, "medium"}},
+		{"local custom OpenCode model", `{"thinking":{"values":[false,true,"medium"],"default":true}}`, "opencode", false, []any{false, true, "medium"}},
+		{"show overrides recommendation", `{"thinking":{"values":[false,true,"medium"],"default":true}}`, "codex", true, []any{false, true, "medium"}},
+		{"invalid metadata preserves recommendation", `{"thinking":{"values":[false,true],"default":"missing"}}`, "codex", true, []any{false, true}},
+		{"missing metadata preserves recommendation", `{}`, "codex", true, []any{false, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			showCalls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/experimental/model-recommendations":
+					if tc.recommendation {
+						fmt.Fprint(w, `{"recommendations":[{"model":"custom-local","thinking":{"values":[false,true],"default":true}}]}`)
+					} else {
+						fmt.Fprint(w, `{"recommendations":[]}`)
+					}
+				case "/api/tags":
+					fmt.Fprint(w, `{"models":[{"name":"custom-local:latest","capabilities":["completion","thinking"]}]}`)
+				case "/api/show":
+					showCalls++
+					fmt.Fprint(w, tc.show)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			models := client.resolveRunModels(t.Context(), tc.integration, []string{"custom-local"})
+			if len(models) != 1 || models[0].Thinking == nil || !slices.Equal(models[0].Thinking.Values, tc.want) || showCalls != 1 {
+				t.Fatalf("models=%+v showCalls=%d", models, showCalls)
+			}
+			contract := codexAppThinkingContractForModel(models[0])
+			if !slices.Equal(contract.controls.Values, tc.want) {
+				t.Fatalf("desktop controls=%+v, want %v", contract.controls, tc.want)
+			}
+		})
+	}
+}
+
+type thinkingDeadlineTransport struct {
+	t     *testing.T
+	calls int
+}
+
+func (transport *thinkingDeadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	transport.calls++
+	deadline, ok := r.Context().Deadline()
+	if !ok || time.Until(deadline) > 5*time.Second {
+		transport.t.Error("thinking discovery request must have a bounded deadline")
+	}
+	return nil, context.DeadlineExceeded
+}
+
+func TestResolveRunModelsThinkingDiscoveryTimeout(t *testing.T) {
+	client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &thinkingDeadlineTransport{t: t}
+	client.apiClient = api.NewClient(&url.URL{Scheme: "http", Host: "thinking.test"}, &http.Client{Transport: transport})
+	client.recommendationsLoaded = true
+	// Seed the existing inventory so this test isolates the new best-effort lookup.
+	client.inventory = newModelInventory(client.apiClient)
+	client.inventory.loaded = true
+	client.inventory.models = []LaunchModel{{Name: "custom-local", Thinking: &api.ModelRecommendationThinking{Values: []any{false, true}, Default: true}}}
+	models := client.resolveRunModels(t.Context(), "codex", []string{"custom-local"})
+	if len(models) != 1 || models[0].Thinking == nil || models[0].Thinking.Default != true {
+		t.Fatalf("failed discovery lost existing metadata: %+v", models)
+	}
+	if transport.calls != 1 {
+		t.Fatalf("show calls=%d, want 1", transport.calls)
+	}
+}
 
 type launcherSingleRunner struct {
 	ranModel string
 }
 
-func (r *launcherSingleRunner) Run(model string, args []string) error {
+func (r *launcherSingleRunner) Run(model string, _ []LaunchModel, args []string) error {
 	r.ranModel = model
 	return nil
 }
 
 func (r *launcherSingleRunner) String() string { return "StubSingle" }
+
+func selectionItemNames(items []SelectionItem) []string {
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		names = append(names, item.Name)
+	}
+	return names
+}
 
 type launcherRestorableRunner struct {
 	launcherSingleRunner
@@ -72,6 +242,7 @@ type launcherManagedRunner struct {
 	currentModel         string
 	configured           []string
 	ranModel             string
+	ranModels            []LaunchModel
 	onboarded            bool
 	onboardCalls         int
 	onboardingComplete   bool
@@ -82,8 +253,9 @@ type launcherManagedRunner struct {
 	skipModelReadiness   bool
 }
 
-func (r *launcherManagedRunner) Run(model string, args []string) error {
+func (r *launcherManagedRunner) Run(model string, models []LaunchModel, args []string) error {
 	r.ranModel = model
+	r.ranModels = cloneLaunchModels(models)
 	return nil
 }
 
@@ -130,11 +302,28 @@ func (r *launcherHeadlessManagedRunner) RequiresInteractiveOnboarding() bool { r
 type launcherManagedListRunner struct {
 	launcherManagedRunner
 	configuredModelLists [][]string
+	configuredModels     [][]LaunchModel
 }
 
-func (r *launcherManagedListRunner) ConfigureWithModels(primary string, models []string) error {
-	r.configuredModelLists = append(r.configuredModelLists, append([]string(nil), models...))
+func (r *launcherManagedListRunner) ConfigureWithModels(primary string, models []LaunchModel) error {
+	r.configuredModelLists = append(r.configuredModelLists, launchModelNames(models))
+	r.configuredModels = append(r.configuredModels, cloneLaunchModels(models))
 	return r.Configure(primary)
+}
+
+type launcherCanonicalManagedListRunner struct {
+	launcherManagedListRunner
+}
+
+func (r *launcherCanonicalManagedListRunner) ConfigureWithModels(primary string, models []LaunchModel) error {
+	r.configuredModelLists = append(r.configuredModelLists, launchModelNames(models))
+	r.configured = append(r.configured, primary)
+	if selected, ok := findLaunchModel(models, primary); ok {
+		r.currentModel = selected.Name
+	} else {
+		r.currentModel = primary
+	}
+	return nil
 }
 
 type launcherManagedAutodiscoveryRunner struct {
@@ -209,7 +398,6 @@ func withLauncherHooks(t *testing.T) {
 	oldMultiWithUpdates := DefaultMultiSelectorWithUpdates
 	oldConfirm := DefaultConfirmPrompt
 	oldSignIn := DefaultSignIn
-	oldUpgrade := DefaultUpgrade
 	t.Cleanup(func() {
 		DefaultSingleSelector = oldSingle
 		DefaultSingleSelectorWithUpdates = oldSingleWithUpdates
@@ -217,7 +405,6 @@ func withLauncherHooks(t *testing.T) {
 		DefaultMultiSelectorWithUpdates = oldMultiWithUpdates
 		DefaultConfirmPrompt = oldConfirm
 		DefaultSignIn = oldSignIn
-		DefaultUpgrade = oldUpgrade
 	})
 }
 
@@ -296,6 +483,104 @@ func TestBuildLauncherState_ManagedSingleIntegrationUsesCurrentModel(t *testing.
 	}
 	if !state.Integrations["pi"].ModelUsable {
 		t.Fatal("expected managed current model to be usable")
+	}
+}
+
+func TestBuildLauncherState_DeprecatedSavedModelIsUsable(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+
+	if err := config.SetLastModel("qwen2.5:14b"); err != nil {
+		t.Fatalf("failed to seed last model: %v", err)
+	}
+	if err := config.SaveIntegration("codex", []string{"llama3.2:latest"}); err != nil {
+		t.Fatalf("failed to seed codex config: %v", err)
+	}
+
+	var showCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[{"name":"qwen2.5:14b"},{"name":"llama3.2:latest"}]}`)
+		case "/api/show":
+			showCalls.Add(1)
+			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	state, err := BuildLauncherState(context.Background())
+	if err != nil {
+		t.Fatalf("BuildLauncherState returned error: %v", err)
+	}
+	if !state.RunModelUsable {
+		t.Fatal("expected deprecated saved run model to stay usable")
+	}
+	if state.Integrations["codex"].CurrentModel != "llama3.2:latest" {
+		t.Fatalf("expected saved integration model to remain visible, got %q", state.Integrations["codex"].CurrentModel)
+	}
+	if !state.Integrations["codex"].ModelUsable {
+		t.Fatal("expected deprecated saved integration model to stay usable")
+	}
+	if showCalls.Load() != 0 {
+		t.Fatalf("saved models present in tags should not require /api/show, got %d calls", showCalls.Load())
+	}
+}
+
+func TestLoadSelectableModelsFiltersDeprecatedModels(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[`+
+				`{"model":"qwen2.5-coder:32b","description":"old coding model"},`+
+				`{"model":"qwen3.5","description":"new local model"}`+
+				`]}`)
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[`+
+				`{"name":"qwen2.5:14b"},`+
+				`{"name":"llama3.2:latest"},`+
+				`{"name":"custom-local:latest"},`+
+				`{"name":"qwen3.5"}`+
+				`]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	client, err := newLauncherClient(defaultLaunchPolicy(true, false))
+	if err != nil {
+		t.Fatalf("newLauncherClient returned error: %v", err)
+	}
+	items, orderedChecked, err := client.loadSelectableModels(context.Background(), []string{"qwen2.5:14b", "custom-local"}, "qwen2.5:14b", "no models available")
+	if err != nil {
+		t.Fatalf("loadSelectableModels returned error: %v", err)
+	}
+
+	got := names(items)
+	for _, deprecated := range []string{"qwen2.5:14b", "llama3.2", "qwen2.5-coder:32b"} {
+		if slices.Contains(got, deprecated) {
+			t.Fatalf("deprecated model %q should be filtered from selectable models: %v", deprecated, got)
+		}
+	}
+	if !slices.Contains(got, "qwen3.5") {
+		t.Fatalf("expected newer recommendation to remain selectable, got %v", got)
+	}
+	if !slices.Contains(got, "custom-local") {
+		t.Fatalf("expected custom local model to remain selectable, got %v", got)
+	}
+	if slices.Contains(orderedChecked, "qwen2.5:14b") {
+		t.Fatalf("deprecated prechecked model should be filtered, got %v", orderedChecked)
+	}
+	if !slices.Contains(orderedChecked, "custom-local") {
+		t.Fatalf("non-deprecated prechecked model should remain, got %v", orderedChecked)
 	}
 }
 
@@ -394,6 +679,113 @@ func TestLaunchIntegration_ManagedSingleIntegrationConfiguresOnboardsAndRuns(t *
 	}
 	if diff := compareStrings(saved.Models, []string{"gemma4"}); diff != "" {
 		t.Fatalf("saved models mismatch: %s", diff)
+	}
+}
+
+func TestLaunchManagedSingleIntegrationReusesThinkingDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		showStatus    int
+		configureOnly bool
+		unchanged     bool
+	}{
+		{name: "configure and run", showStatus: http.StatusOK},
+		{name: "failed discovery keeps fallback", showStatus: http.StatusServiceUnavailable},
+		{name: "configure only", showStatus: http.StatusOK, configureOnly: true},
+		{name: "unchanged configuration", showStatus: http.StatusOK, unchanged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setLaunchTestHome(t, t.TempDir())
+			withInteractiveSession(t, true)
+			withLauncherHooks(t)
+			DefaultConfirmPrompt = func(string, ConfirmOptions) (bool, error) { return true, nil }
+
+			var primaryCalls, secondaryCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/show":
+					var request api.ShowRequest
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+						t.Error(err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					switch request.Model {
+					case "custom-primary:latest":
+						primaryCalls.Add(1)
+					case "custom-secondary:latest":
+						secondaryCalls.Add(1)
+					default:
+						t.Errorf("unexpected show model %q", request.Model)
+					}
+					w.WriteHeader(tc.showStatus)
+					fmt.Fprint(w, `{"thinking":{"values":[false,"medium","xhigh"],"default":"xhigh"}}`)
+				case "/api/status":
+					fmt.Fprint(w, `{"cloud":{"disabled":false}}`)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			client, err := newLauncherClient(defaultLaunchPolicy(true, false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fallback := &api.ModelRecommendationThinking{Values: []any{false, true}, Default: true}
+			client.recommendationsLoaded = true
+			client.recommendationItems = []ModelItem{{Name: "custom-primary", Thinking: fallback}}
+			client.inventory.loaded = true
+			client.inventory.models = []LaunchModel{{Name: "custom-primary:latest"}, {Name: "custom-secondary:latest"}}
+			runner := &launcherManagedListRunner{launcherManagedRunner: launcherManagedRunner{
+				currentModel:       "custom-primary",
+				onboardingComplete: true,
+				skipModelReadiness: true,
+			}}
+			saved := &config.IntegrationConfig{Models: []string{"custom-primary"}, Onboarded: true}
+			request := IntegrationLaunchRequest{ModelOverride: "custom-primary", ConfigureOnly: tc.configureOnly}
+			if tc.unchanged {
+				request.ModelOverride = ""
+			}
+			if err := client.launchManagedSingleIntegration(t.Context(), chatGPTIntegrationName, runner, runner, saved, request); err != nil {
+				t.Fatal(err)
+			}
+			if got := primaryCalls.Load(); got != 1 {
+				t.Fatalf("primary show calls = %d, want 1", got)
+			}
+			wantSecondary := int32(1)
+			if tc.unchanged {
+				wantSecondary = 0
+			}
+			if got := secondaryCalls.Load(); got != wantSecondary {
+				t.Fatalf("secondary show calls = %d, want %d", got, wantSecondary)
+			}
+			wantThinking := &api.ModelRecommendationThinking{Values: []any{false, "medium", "xhigh"}, Default: "xhigh"}
+			if tc.showStatus != http.StatusOK {
+				wantThinking = fallback
+			}
+			if !tc.unchanged {
+				if len(runner.configuredModels) != 1 || len(runner.configuredModels[0]) != 2 {
+					t.Fatalf("configured models = %+v, want both selected models once", runner.configuredModels)
+				}
+				if diff := cmp.Diff(wantThinking, runner.configuredModels[0][0].Thinking); diff != "" {
+					t.Fatalf("configured thinking mismatch (-want +got):\n%s", diff)
+				}
+			}
+			if tc.configureOnly {
+				if runner.ranModel != "" {
+					t.Fatal("configure-only flow launched the runner")
+				}
+				return
+			}
+			if runner.ranModel != "custom-primary" || len(runner.ranModels) != 1 || runner.ranModels[0].Name != "custom-primary:latest" {
+				t.Fatalf("run model=%q models=%+v, want only the primary model", runner.ranModel, runner.ranModels)
+			}
+			if diff := cmp.Diff(wantThinking, runner.ranModels[0].Thinking); diff != "" {
+				t.Fatalf("run thinking mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -526,6 +918,81 @@ func TestLaunchIntegration_ManagedSingleIntegrationPrintsConfigurationSuccessAft
 	}
 	if strings.Contains(stderr, "run restore command") {
 		t.Fatalf("restore hint should not print separately after configure, got %q", stderr)
+	}
+}
+
+func TestLaunchIntegration_QwenConfiguresSingleModel(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+	withInteractiveSession(t, true)
+	withLauncherHooks(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[]}`)
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[{"name":"gemma4"}]}`)
+		case "/api/show":
+			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	binDir := filepath.Join(tmpDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("failed to create bin dir: %v", err)
+	}
+	writeFakeBinary(t, binDir, "qwen")
+	t.Setenv("PATH", binDir)
+
+	DefaultSingleSelector = func(title string, items []SelectionItem, current string) (string, error) {
+		return "gemma4", nil
+	}
+	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
+		return true, nil
+	}
+
+	if err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{
+		Name:          "qwen",
+		ConfigureOnly: true,
+	}); err != nil {
+		t.Fatalf("LaunchIntegration returned error: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(tmpDir, ".qwen", "settings.json"))
+	if err != nil {
+		t.Fatalf("failed to read qwen config: %v", err)
+	}
+
+	var cfg map[string]any
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("failed to parse qwen config: %v", err)
+	}
+
+	modelCfg := cfg["model"].(map[string]any)
+	if modelCfg["name"] != "gemma4" {
+		t.Fatalf("expected model.name gemma4, got %v", modelCfg["name"])
+	}
+
+	modelProviders := cfg["modelProviders"].(map[string]any)
+	openai := modelProviders["openai"].([]any)
+	if len(openai) != 1 {
+		t.Fatalf("expected one provider, got %d", len(openai))
+	}
+
+	saved, err := config.LoadIntegration("qwen")
+	if err != nil {
+		t.Fatalf("failed to reload qwen integration config: %v", err)
+	}
+	if diff := compareStrings(saved.Models, []string{"gemma4"}); diff != "" {
+		t.Fatalf("saved models mismatch: %s", diff)
+	}
+	if !saved.Onboarded {
+		t.Fatal("expected qwen integration to be marked onboarded")
 	}
 }
 
@@ -899,6 +1366,51 @@ func TestLaunchIntegration_ManagedSingleIntegrationCanConfigureWithModelList(t *
 	}
 	if diff := compareStrings(runner.configured, []string{"gemma4"}); diff != "" {
 		t.Fatalf("configured primary mismatch: %s", diff)
+	}
+}
+
+func TestLaunchIntegration_ManagedSingleIntegrationSavesCanonicalModel(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+	withInteractiveSession(t, true)
+	withLauncherHooks(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[]}`)
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[{"name":"qwen3.5:latest"}]}`)
+		case "/api/show":
+			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	runner := &launcherCanonicalManagedListRunner{}
+	withIntegrationOverride(t, "stubmanaged", runner)
+
+	request := IntegrationLaunchRequest{Name: "stubmanaged", ModelOverride: "qwen3.5"}
+	if err := LaunchIntegration(context.Background(), request); err != nil {
+		t.Fatalf("first LaunchIntegration returned error: %v", err)
+	}
+
+	saved, err := config.LoadIntegration("stubmanaged")
+	if err != nil {
+		t.Fatalf("failed to reload managed integration config: %v", err)
+	}
+	if diff := compareStrings(saved.Models, []string{"qwen3.5:latest"}); diff != "" {
+		t.Fatalf("saved models mismatch: %s", diff)
+	}
+
+	if err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "stubmanaged"}); err != nil {
+		t.Fatalf("second LaunchIntegration returned error: %v", err)
+	}
+	if diff := compareStrings(runner.configured, []string{"qwen3.5"}); diff != "" {
+		t.Fatalf("expected second launch to skip configuration: %s", diff)
 	}
 }
 
@@ -1324,7 +1836,7 @@ func TestBuildLauncherState_InstalledAndCloudDisabled(t *testing.T) {
 	if err := config.SaveIntegration("claude", []string{"glm-5:cloud"}); err != nil {
 		t.Fatalf("failed to save claude config: %v", err)
 	}
-	if err := config.SaveIntegration("opencode", []string{"glm-5:cloud", "llama3.2"}); err != nil {
+	if err := config.SaveIntegration("opencode", []string{"glm-5:cloud", "sample-model"}); err != nil {
 		t.Fatalf("failed to save opencode config: %v", err)
 	}
 
@@ -1333,7 +1845,7 @@ func TestBuildLauncherState_InstalledAndCloudDisabled(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/status":
 			fmt.Fprint(w, `{"cloud":{"disabled":true,"source":"config"}}`)
 		default:
@@ -1363,7 +1875,7 @@ func TestBuildLauncherState_InstalledAndCloudDisabled(t *testing.T) {
 	if !state.Integrations["opencode"].ModelUsable {
 		t.Fatal("expected editor config with a remaining local model to stay usable")
 	}
-	if state.Integrations["opencode"].CurrentModel != "llama3.2" {
+	if state.Integrations["opencode"].CurrentModel != "sample-model" {
 		t.Fatalf("expected editor current model to fall back to remaining local model, got %q", state.Integrations["opencode"].CurrentModel)
 	}
 }
@@ -1372,10 +1884,10 @@ func TestBuildLauncherState_MigratesLegacyOpenclawAliasConfig(t *testing.T) {
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
-	if err := config.SaveIntegration("clawdbot", []string{"llama3.2"}); err != nil {
+	if err := config.SaveIntegration("clawdbot", []string{"sample-model"}); err != nil {
 		t.Fatalf("failed to seed legacy alias config: %v", err)
 	}
-	if err := config.SaveAliases("clawdbot", map[string]string{"primary": "llama3.2"}); err != nil {
+	if err := config.SaveAliases("clawdbot", map[string]string{"primary": "sample-model"}); err != nil {
 		t.Fatalf("failed to seed legacy alias map: %v", err)
 	}
 	if err := config.MarkIntegrationOnboarded("clawdbot"); err != nil {
@@ -1387,7 +1899,7 @@ func TestBuildLauncherState_MigratesLegacyOpenclawAliasConfig(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1399,7 +1911,7 @@ func TestBuildLauncherState_MigratesLegacyOpenclawAliasConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildLauncherState returned error: %v", err)
 	}
-	if state.Integrations["openclaw"].CurrentModel != "llama3.2" {
+	if state.Integrations["openclaw"].CurrentModel != "sample-model" {
 		t.Fatalf("expected openclaw state to reuse legacy alias config, got %q", state.Integrations["openclaw"].CurrentModel)
 	}
 
@@ -1407,10 +1919,10 @@ func TestBuildLauncherState_MigratesLegacyOpenclawAliasConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected canonical config to be migrated, got %v", err)
 	}
-	if !slices.Equal(migrated.Models, []string{"llama3.2"}) {
+	if !slices.Equal(migrated.Models, []string{"sample-model"}) {
 		t.Fatalf("unexpected migrated models: %v", migrated.Models)
 	}
-	if migrated.Aliases["primary"] != "llama3.2" {
+	if migrated.Aliases["primary"] != "sample-model" {
 		t.Fatalf("expected aliases to migrate, got %v", migrated.Aliases)
 	}
 	if !migrated.Onboarded {
@@ -1422,7 +1934,7 @@ func TestBuildLauncherState_ToleratesInventoryFailure(t *testing.T) {
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
-	if err := config.SetLastModel("llama3.2"); err != nil {
+	if err := config.SetLastModel("sample-model"); err != nil {
 		t.Fatalf("failed to seed last model: %v", err)
 	}
 	if err := config.SaveIntegration("claude", []string{"qwen3:8b"}); err != nil {
@@ -1462,12 +1974,59 @@ func TestBuildLauncherState_ToleratesInventoryFailure(t *testing.T) {
 	}
 }
 
+func TestBuildLauncherState_UsesTagsInventoryWithoutShow(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+
+	if err := config.SetLastModel("sample-model"); err != nil {
+		t.Fatalf("failed to seed last model: %v", err)
+	}
+	if err := config.SaveIntegration("codex", []string{"qwen3:8b"}); err != nil {
+		t.Fatalf("failed to seed codex config: %v", err)
+	}
+
+	var showCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[`+
+				`{"name":"sample-model","capabilities":["completion","tools"],"context_length":131072,"size":3200000000},`+
+				`{"name":"qwen3:8b","capabilities":["completion","tools"],"context_length":65536,"size":4500000000}`+
+				`]}`)
+		case "/api/show":
+			showCalls.Add(1)
+			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	state, err := BuildLauncherState(context.Background())
+	if err != nil {
+		t.Fatalf("BuildLauncherState returned error: %v", err)
+	}
+	if !state.RunModelUsable {
+		t.Fatal("expected saved run model to be usable from tags inventory")
+	}
+	if state.Integrations["codex"].CurrentModel != "qwen3:8b" {
+		t.Fatalf("expected codex current model from saved config, got %q", state.Integrations["codex"].CurrentModel)
+	}
+	if !state.Integrations["codex"].ModelUsable {
+		t.Fatal("expected saved codex model to be usable from tags inventory")
+	}
+	if got := showCalls.Load(); got != 0 {
+		t.Fatalf("show calls = %d, want 0 for broad launcher state", got)
+	}
+}
+
 func TestResolveRunModel_UsesSavedModelWithoutSelector(t *testing.T) {
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 	withLauncherHooks(t)
 
-	if err := config.SetLastModel("llama3.2"); err != nil {
+	if err := config.SetLastModel("sample-model"); err != nil {
 		t.Fatalf("failed to save last model: %v", err)
 	}
 
@@ -1482,9 +2041,9 @@ func TestResolveRunModel_UsesSavedModelWithoutSelector(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/show":
-			fmt.Fprint(w, `{"model":"llama3.2"}`)
+			fmt.Fprint(w, `{"model":"sample-model"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1496,7 +2055,7 @@ func TestResolveRunModel_UsesSavedModelWithoutSelector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveRunModel returned error: %v", err)
 	}
-	if model != "llama3.2" {
+	if model != "sample-model" {
 		t.Fatalf("expected saved model, got %q", model)
 	}
 	if selectorCalled {
@@ -1529,7 +2088,7 @@ func TestResolveRunModel_HeadlessYesAutoPicksLastModel(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/show":
 			var req apiShowRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1593,7 +2152,7 @@ func TestResolveRunModel_UsesRequestPolicy(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/show":
 			var req apiShowRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1636,14 +2195,14 @@ func TestResolveRunModel_ForcePickerAlwaysUsesSelector(t *testing.T) {
 	setLaunchTestHome(t, tmpDir)
 	withLauncherHooks(t)
 
-	if err := config.SetLastModel("llama3.2"); err != nil {
+	if err := config.SetLastModel("sample-model"); err != nil {
 		t.Fatalf("failed to save last model: %v", err)
 	}
 
 	var selectorCalls int
 	DefaultSingleSelector = func(title string, items []SelectionItem, current string) (string, error) {
 		selectorCalls++
-		if current != "llama3.2" {
+		if current != "sample-model" {
 			t.Fatalf("expected current selection to be last model, got %q", current)
 		}
 		return "qwen3:8b", nil
@@ -1654,7 +2213,7 @@ func TestResolveRunModel_ForcePickerAlwaysUsesSelector(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"},{"name":"qwen3:8b"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"},{"name":"qwen3:8b"}]}`)
 		case "/api/show":
 			fmt.Fprint(w, `{"model":"qwen3:8b"}`)
 		default:
@@ -1846,7 +2405,7 @@ func TestResolveRunModel_MetadataSignedOutUsesSignInHook(t *testing.T) {
 	}
 }
 
-func TestResolveRunModel_SubscriptionModelUsesUpgradeHook(t *testing.T) {
+func TestResolveRunModel_PaidModelContinuesWithoutPlanChange(t *testing.T) {
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 	withLauncherHooks(t)
@@ -1864,8 +2423,8 @@ func TestResolveRunModel_SubscriptionModelUsesUpgradeHook(t *testing.T) {
 		}
 		for _, item := range items {
 			if item.Name == "kimi-k2.6:cloud" {
-				if item.AvailabilityBadge != "Upgrade required" {
-					t.Fatalf("availability badge = %q, want Upgrade required", item.AvailabilityBadge)
+				if item.AvailabilityBadge != "Use usage credits or upgrade your plan" {
+					t.Fatalf("availability badge = %q, want Use usage credits or upgrade your plan", item.AvailabilityBadge)
 				}
 				return "kimi-k2.6:cloud", nil
 			}
@@ -1878,18 +2437,17 @@ func TestResolveRunModel_SubscriptionModelUsesUpgradeHook(t *testing.T) {
 		return "", nil
 	}
 
-	plan := "free"
-	upgradeCalled := false
-	DefaultUpgrade = func(modelName, requiredPlan string) (string, error) {
-		upgradeCalled = true
-		if modelName != "kimi-k2.6:cloud" {
-			t.Fatalf("unexpected model passed to upgrade: %q", modelName)
+	withInteractiveSession(t, true)
+	paymentConfirmed := false
+	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
+		paymentConfirmed = true
+		if !strings.Contains(prompt, "This model requires usage credits or a paid plan.") || !strings.Contains(prompt, "kimi-k2.6:cloud") {
+			t.Fatalf("unexpected payment prompt: %q", prompt)
 		}
-		if requiredPlan != "pro" {
-			t.Fatalf("unexpected required plan: %q", requiredPlan)
+		if options.YesLabel != "Continue" || options.NoLabel != "Choose another model" || options.Default != ConfirmDefaultYes {
+			t.Fatalf("unexpected payment actions: %+v", options)
 		}
-		plan = "max"
-		return plan, nil
+		return true, nil
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1904,7 +2462,7 @@ func TestResolveRunModel_SubscriptionModelUsesUpgradeHook(t *testing.T) {
 		case "/api/show":
 			fmt.Fprint(w, `{"remote_model":"kimi-k2.6"}`)
 		case "/api/me":
-			fmt.Fprintf(w, `{"name":"test-user","plan":%q}`, plan)
+			fmt.Fprint(w, `{"name":"test-user","plan":"free"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1919,12 +2477,12 @@ func TestResolveRunModel_SubscriptionModelUsesUpgradeHook(t *testing.T) {
 	if model != "kimi-k2.6:cloud" {
 		t.Fatalf("expected selected cloud model, got %q", model)
 	}
-	if !upgradeCalled {
-		t.Fatal("expected upgrade hook to be used for subscription-gated cloud model")
+	if !paymentConfirmed {
+		t.Fatal("expected payment guidance before continuing with the free account")
 	}
 }
 
-func TestResolveRunModel_UpgradeCancelledReturnsToModelSelector(t *testing.T) {
+func TestResolveRunModel_PaymentDeclinedReturnsToModelSelector(t *testing.T) {
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 	withLauncherHooks(t)
@@ -1936,14 +2494,15 @@ func TestResolveRunModel_UpgradeCancelledReturnsToModelSelector(t *testing.T) {
 		case 1:
 			return "kimi-k2.6:cloud", nil
 		case 2:
-			return "llama3.2", nil
+			return "sample-model", nil
 		default:
 			t.Fatalf("selector called too many times: %d", selectorCalls)
 			return "", nil
 		}
 	}
-	DefaultUpgrade = func(modelName, requiredPlan string) (string, error) {
-		return "", ErrCancelled
+	withInteractiveSession(t, true)
+	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
+		return false, nil
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1951,7 +2510,7 @@ func TestResolveRunModel_UpgradeCancelledReturnsToModelSelector(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[{"model":"kimi-k2.6:cloud","description":"Coding","context_length":262144,"max_output_tokens":262144,"required_plan":"pro"}]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/status":
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"not found"}`)
@@ -1972,15 +2531,15 @@ func TestResolveRunModel_UpgradeCancelledReturnsToModelSelector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveRunModel returned error: %v", err)
 	}
-	if model != "llama3.2" {
-		t.Fatalf("model = %q, want llama3.2", model)
+	if model != "sample-model" {
+		t.Fatalf("model = %q, want sample-model", model)
 	}
 	if selectorCalls != 2 {
 		t.Fatalf("selector calls = %d, want 2", selectorCalls)
 	}
 }
 
-func TestResolveRunModel_SubscriptionModelUnavailableWhoamiFailsGracefully(t *testing.T) {
+func TestResolveRunModel_SubscriptionModelUnavailableWhoamiAllowsSelection(t *testing.T) {
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 	withLauncherHooks(t)
@@ -1988,9 +2547,9 @@ func TestResolveRunModel_SubscriptionModelUnavailableWhoamiFailsGracefully(t *te
 	DefaultSingleSelector = func(title string, items []SelectionItem, current string) (string, error) {
 		return "kimi-k2.6:cloud", nil
 	}
-	DefaultUpgrade = func(modelName, requiredPlan string) (string, error) {
-		t.Fatalf("did not expect upgrade hook when plan could not be verified")
-		return "", nil
+	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
+		t.Fatalf("did not expect payment guidance when account could not be verified")
+		return false, nil
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2002,6 +2561,8 @@ func TestResolveRunModel_SubscriptionModelUnavailableWhoamiFailsGracefully(t *te
 		case "/api/status":
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"not found"}`)
+		case "/api/show":
+			fmt.Fprint(w, `{"remote_model":"kimi-k2.6"}`)
 		case "/api/me":
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"temporary failure"}`)
@@ -2012,12 +2573,12 @@ func TestResolveRunModel_SubscriptionModelUnavailableWhoamiFailsGracefully(t *te
 	defer srv.Close()
 	t.Setenv("OLLAMA_HOST", srv.URL)
 
-	_, err := ResolveRunModel(context.Background(), RunModelRequest{ForcePicker: true})
-	if err == nil {
-		t.Fatal("expected plan verification error")
+	model, err := ResolveRunModel(context.Background(), RunModelRequest{ForcePicker: true})
+	if err != nil {
+		t.Fatalf("ResolveRunModel returned error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "Could not verify your plan. Try again in a moment.") {
-		t.Fatalf("unexpected error: %v", err)
+	if model != "kimi-k2.6:cloud" {
+		t.Fatalf("expected selected cloud model, got %q", model)
 	}
 }
 
@@ -2030,13 +2591,17 @@ func TestLaunchIntegration_EditorForceConfigure(t *testing.T) {
 	writeFakeBinary(t, binDir, "droid")
 	t.Setenv("PATH", binDir)
 
-	editor := &launcherEditorRunner{paths: []string{"/tmp/settings.json"}}
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(settingsPath, []byte("{}"), 0o644); err != nil {
+		t.Fatalf("failed to seed editor settings: %v", err)
+	}
+	editor := &launcherEditorRunner{paths: []string{settingsPath}}
 	withIntegrationOverride(t, "droid", editor)
 
 	var multiCalled bool
 	DefaultMultiSelector = func(title string, items []SelectionItem, preChecked []string) ([]string, error) {
 		multiCalled = true
-		return []string{"llama3.2", "qwen3:8b"}, nil
+		return []string{"sample-model", "qwen3:8b"}, nil
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2044,7 +2609,7 @@ func TestLaunchIntegration_EditorForceConfigure(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"},{"name":"qwen3:8b"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"},{"name":"qwen3:8b"}]}`)
 		case "/api/show":
 			var req apiShowRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -2066,18 +2631,98 @@ func TestLaunchIntegration_EditorForceConfigure(t *testing.T) {
 	if !multiCalled {
 		t.Fatal("expected multi selector to be used for forced editor configure")
 	}
-	if diff := compareStringSlices(editor.edited, [][]string{{"llama3.2", "qwen3:8b"}}); diff != "" {
+	if diff := compareStringSlices(editor.edited, [][]string{{"sample-model", "qwen3:8b"}}); diff != "" {
 		t.Fatalf("unexpected edited models (-want +got):\n%s", diff)
 	}
-	if editor.ranModel != "llama3.2" {
+	if editor.ranModel != "sample-model" {
 		t.Fatalf("expected launch to use first selected model, got %q", editor.ranModel)
 	}
 	saved, err := config.LoadIntegration("droid")
 	if err != nil {
 		t.Fatalf("failed to reload saved config: %v", err)
 	}
-	if diff := compareStrings(saved.Models, []string{"llama3.2", "qwen3:8b"}); diff != "" {
+	if diff := compareStrings(saved.Models, []string{"sample-model", "qwen3:8b"}); diff != "" {
 		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
+	}
+}
+
+func TestLaunchIntegration_ClineRewritesWhenLiveProviderDrifted(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+	withLauncherHooks(t)
+
+	binDir := t.TempDir()
+	writeFakeBinary(t, binDir, "cline")
+	t.Setenv("PATH", binDir)
+
+	if err := config.SaveIntegration("cline", []string{"sample-model"}); err != nil {
+		t.Fatalf("failed to seed saved config: %v", err)
+	}
+
+	providersPath := clineProvidersPath(tmpDir)
+	if err := os.MkdirAll(filepath.Dir(providersPath), 0o755); err != nil {
+		t.Fatalf("failed to create providers dir: %v", err)
+	}
+	existingProviders := map[string]any{
+		"version":          float64(1),
+		"lastUsedProvider": "openai-codex-cli",
+		"providers": map[string]any{
+			"openai-codex-cli": map[string]any{
+				"settings": map[string]any{
+					"provider":  "openai-codex-cli",
+					"model":     "gpt-5.5",
+					"reasoning": "medium",
+				},
+				"updatedAt":   "2026-06-01T12:00:00Z",
+				"tokenSource": "manual",
+			},
+		},
+	}
+	data, _ := json.Marshal(existingProviders)
+	if err := os.WriteFile(providersPath, data, 0o644); err != nil {
+		t.Fatalf("failed to seed providers config: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/show":
+			var req apiShowRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			fmt.Fprintf(w, `{"model":%q}`, req.Model)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	if err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{
+		Name: "cline",
+	}); err != nil {
+		t.Fatalf("LaunchIntegration returned error: %v", err)
+	}
+
+	providersConfig, err := fileutil.ReadJSON(providersPath)
+	if err != nil {
+		t.Fatalf("failed to read providers config: %v", err)
+	}
+	if providersConfig["lastUsedProvider"] != clineLaunchProvider {
+		t.Fatalf("lastUsedProvider = %v, want %s", providersConfig["lastUsedProvider"], clineLaunchProvider)
+	}
+	providers, _ := providersConfig["providers"].(map[string]any)
+	if _, ok := providers["openai-codex-cli"]; !ok {
+		t.Fatal("expected existing openai-codex-cli provider to be preserved")
+	}
+	ollamaProvider, _ := providers[clineLaunchProvider].(map[string]any)
+	settings, _ := ollamaProvider["settings"].(map[string]any)
+	if settings["provider"] != clineLaunchProvider {
+		t.Fatalf("ollama settings.provider = %v, want %s", settings["provider"], clineLaunchProvider)
+	}
+	if settings["model"] != "sample-model" {
+		t.Fatalf("ollama settings.model = %v, want sample-model", settings["model"])
+	}
+	if settings["baseUrl"] != srv.URL+"/v1" {
+		t.Fatalf("ollama settings.baseUrl = %v, want %s/v1", settings["baseUrl"], srv.URL)
 	}
 }
 
@@ -2090,7 +2735,7 @@ func TestLaunchIntegration_EditorForceConfigure_FloatsCheckedModelsInPicker(t *t
 	writeFakeBinary(t, binDir, "droid")
 	t.Setenv("PATH", binDir)
 
-	editor := &launcherEditorRunner{}
+	editor := &launcherEditorRunner{models: []string{"sample-model", "missing-local"}}
 	withIntegrationOverride(t, "droid", editor)
 
 	if err := config.SaveIntegration("droid", []string{"qwen3.5:cloud", "qwen3.5"}); err != nil {
@@ -2164,7 +2809,7 @@ func TestLaunchIntegration_EditorModelOverridePreservesExtras(t *testing.T) {
 	editor := &launcherEditorRunner{}
 	withIntegrationOverride(t, "droid", editor)
 
-	if err := config.SaveIntegration("droid", []string{"llama3.2", "mistral"}); err != nil {
+	if err := config.SaveIntegration("droid", []string{"sample-model", "mistral"}); err != nil {
 		t.Fatalf("failed to seed config: %v", err)
 	}
 
@@ -2187,7 +2832,7 @@ func TestLaunchIntegration_EditorModelOverridePreservesExtras(t *testing.T) {
 		t.Fatalf("LaunchIntegration returned error: %v", err)
 	}
 
-	want := []string{"qwen3:8b", "llama3.2", "mistral"}
+	want := []string{"qwen3:8b", "sample-model", "mistral"}
 	saved, err := config.LoadIntegration("droid")
 	if err != nil {
 		t.Fatalf("failed to reload saved config: %v", err)
@@ -2222,7 +2867,7 @@ func TestLaunchIntegration_EditorCloudDisabledFallsBackToSelector(t *testing.T) 
 	var multiCalled bool
 	DefaultMultiSelector = func(title string, items []SelectionItem, preChecked []string) ([]string, error) {
 		multiCalled = true
-		return []string{"llama3.2"}, nil
+		return []string{"sample-model"}, nil
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2232,9 +2877,9 @@ func TestLaunchIntegration_EditorCloudDisabledFallsBackToSelector(t *testing.T) 
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/show":
-			fmt.Fprint(w, `{"model":"llama3.2"}`)
+			fmt.Fprint(w, `{"model":"sample-model"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2344,22 +2989,24 @@ func TestLaunchIntegration_EditorConfigureMultiSkipsUnauthedCloudAndPersistsAcce
 	withIntegrationOverride(t, "droid", editor)
 
 	DefaultMultiSelector = func(title string, items []SelectionItem, preChecked []string) ([]string, error) {
-		return []string{"llama3.2", "glm-5:cloud"}, nil
+		return []string{"sample-model", "glm-5:cloud"}, nil
 	}
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
 		t.Fatalf("unexpected prompt: %q", prompt)
 		return false, nil
 	}
+	signInCalls := 0
 	DefaultSignIn = func(modelName, signInURL string) (string, error) {
+		signInCalls++
 		return "", ErrCancelled
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/experimental/model-recommendations":
-			fmt.Fprint(w, `{"recommendations":[]}`)
+			fmt.Fprint(w, `{"recommendations":[{"model":"glm-5:cloud","context_length":262144,"max_output_tokens":32768,"required_plan":"pro"}]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"},{"name":"glm-5:cloud","remote_model":"glm-5"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"},{"name":"glm-5:cloud","remote_model":"glm-5"}]}`)
 		case "/api/status":
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"not found"}`)
@@ -2367,8 +3014,8 @@ func TestLaunchIntegration_EditorConfigureMultiSkipsUnauthedCloudAndPersistsAcce
 			var req apiShowRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			switch req.Model {
-			case "llama3.2":
-				fmt.Fprint(w, `{"model":"llama3.2"}`)
+			case "sample-model":
+				fmt.Fprint(w, `{"model":"sample-model"}`)
 			case "glm-5:cloud":
 				fmt.Fprint(w, `{"remote_model":"glm-5"}`)
 			default:
@@ -2394,17 +3041,20 @@ func TestLaunchIntegration_EditorConfigureMultiSkipsUnauthedCloudAndPersistsAcce
 	if launchErr != nil {
 		t.Fatalf("LaunchIntegration returned error: %v", launchErr)
 	}
-	if editor.ranModel != "llama3.2" {
+	if signInCalls != 1 {
+		t.Fatalf("sign-in calls = %d, want 1", signInCalls)
+	}
+	if editor.ranModel != "sample-model" {
 		t.Fatalf("expected launch to use local primary, got %q", editor.ranModel)
 	}
 	saved, err := config.LoadIntegration("droid")
 	if err != nil {
 		t.Fatalf("failed to reload saved config: %v", err)
 	}
-	if diff := compareStrings(saved.Models, []string{"llama3.2"}); diff != "" {
+	if diff := compareStrings(saved.Models, []string{"sample-model"}); diff != "" {
 		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
 	}
-	if diff := compareStringSlices(editor.edited, [][]string{{"llama3.2"}}); diff != "" {
+	if diff := compareStringSlices(editor.edited, [][]string{{"sample-model"}}); diff != "" {
 		t.Fatalf("unexpected edited models (-want +got):\n%s", diff)
 	}
 	if !strings.Contains(stderr, "Skipped glm-5:cloud: sign in was cancelled") {
@@ -2412,7 +3062,7 @@ func TestLaunchIntegration_EditorConfigureMultiSkipsUnauthedCloudAndPersistsAcce
 	}
 }
 
-func TestLaunchIntegration_EditorConfigureUpgradeCancelledReturnsToModelSelector(t *testing.T) {
+func TestLaunchIntegration_EditorConfigurePaymentDeclinedReturnsToModelSelector(t *testing.T) {
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 	withLauncherHooks(t)
@@ -2434,18 +3084,19 @@ func TestLaunchIntegration_EditorConfigureUpgradeCancelledReturnsToModelSelector
 			if diff := compareStrings(preChecked, []string{"kimi-k2.6:cloud"}); diff != "" {
 				t.Fatalf("second selector preChecked (-want +got):\n%s", diff)
 			}
-			return []string{"llama3.2"}, nil
+			return []string{"sample-model"}, nil
 		default:
 			t.Fatalf("selector called too many times: %d", selectorCalls)
 			return nil, nil
 		}
 	}
-	DefaultUpgrade = func(modelName, requiredPlan string) (string, error) {
-		return "", ErrCancelled
-	}
+	withInteractiveSession(t, true)
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
 		if prompt == "Proceed?" {
 			return true, nil
+		}
+		if options.NoLabel == "Choose another model" {
+			return false, ErrCancelled
 		}
 		t.Fatalf("unexpected prompt: %q", prompt)
 		return false, nil
@@ -2456,7 +3107,7 @@ func TestLaunchIntegration_EditorConfigureUpgradeCancelledReturnsToModelSelector
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[{"model":"kimi-k2.6:cloud","description":"Coding","context_length":262144,"max_output_tokens":262144,"required_plan":"pro"}]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/status":
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"not found"}`)
@@ -2482,10 +3133,10 @@ func TestLaunchIntegration_EditorConfigureUpgradeCancelledReturnsToModelSelector
 	if selectorCalls != 2 {
 		t.Fatalf("selector calls = %d, want 2", selectorCalls)
 	}
-	if editor.ranModel != "llama3.2" {
+	if editor.ranModel != "sample-model" {
 		t.Fatalf("expected launch to use local model, got %q", editor.ranModel)
 	}
-	if diff := compareStringSlices(editor.edited, [][]string{{"llama3.2"}}); diff != "" {
+	if diff := compareStringSlices(editor.edited, [][]string{{"sample-model"}}); diff != "" {
 		t.Fatalf("unexpected edited models (-want +got):\n%s", diff)
 	}
 }
@@ -2502,7 +3153,7 @@ func TestLaunchIntegration_EditorConfigureMultiRemovesReselectedFailingModel(t *
 	editor := &launcherEditorRunner{}
 	withIntegrationOverride(t, "droid", editor)
 
-	if err := config.SaveIntegration("droid", []string{"glm-5:cloud", "llama3.2"}); err != nil {
+	if err := config.SaveIntegration("droid", []string{"glm-5:cloud", "sample-model"}); err != nil {
 		t.Fatalf("failed to seed config: %v", err)
 	}
 	DefaultMultiSelector = func(title string, items []SelectionItem, preChecked []string) ([]string, error) {
@@ -2521,7 +3172,7 @@ func TestLaunchIntegration_EditorConfigureMultiRemovesReselectedFailingModel(t *
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"glm-5:cloud","remote_model":"glm-5"},{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"glm-5:cloud","remote_model":"glm-5"},{"name":"sample-model"}]}`)
 		case "/api/status":
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"not found"}`)
@@ -2532,8 +3183,8 @@ func TestLaunchIntegration_EditorConfigureMultiRemovesReselectedFailingModel(t *
 				fmt.Fprint(w, `{"remote_model":"glm-5"}`)
 				return
 			}
-			if req.Model == "llama3.2" {
-				fmt.Fprint(w, `{"model":"llama3.2"}`)
+			if req.Model == "sample-model" {
+				fmt.Fprint(w, `{"model":"sample-model"}`)
 				return
 			}
 			http.NotFound(w, r)
@@ -2557,17 +3208,17 @@ func TestLaunchIntegration_EditorConfigureMultiRemovesReselectedFailingModel(t *
 	if launchErr != nil {
 		t.Fatalf("LaunchIntegration returned error: %v", launchErr)
 	}
-	if editor.ranModel != "llama3.2" {
+	if editor.ranModel != "sample-model" {
 		t.Fatalf("expected launch to use surviving model, got %q", editor.ranModel)
 	}
-	if diff := compareStringSlices(editor.edited, [][]string{{"llama3.2"}}); diff != "" {
+	if diff := compareStringSlices(editor.edited, [][]string{{"sample-model"}}); diff != "" {
 		t.Fatalf("unexpected edited models (-want +got):\n%s", diff)
 	}
 	saved, loadErr := config.LoadIntegration("droid")
 	if loadErr != nil {
 		t.Fatalf("failed to reload saved config: %v", loadErr)
 	}
-	if diff := compareStrings(saved.Models, []string{"llama3.2"}); diff != "" {
+	if diff := compareStrings(saved.Models, []string{"sample-model"}); diff != "" {
 		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
 	}
 	if !strings.Contains(stderr, "Skipped glm-5:cloud: sign in was cancelled") {
@@ -2587,7 +3238,7 @@ func TestLaunchIntegration_EditorConfigureMultiAllFailuresKeepsExistingAndSkipsL
 	editor := &launcherEditorRunner{}
 	withIntegrationOverride(t, "droid", editor)
 
-	if err := config.SaveIntegration("droid", []string{"llama3.2"}); err != nil {
+	if err := config.SaveIntegration("droid", []string{"sample-model"}); err != nil {
 		t.Fatalf("failed to seed config: %v", err)
 	}
 
@@ -2645,7 +3296,7 @@ func TestLaunchIntegration_EditorConfigureMultiAllFailuresKeepsExistingAndSkipsL
 	if err != nil {
 		t.Fatalf("failed to reload saved config: %v", err)
 	}
-	if diff := compareStrings(saved.Models, []string{"llama3.2"}); diff != "" {
+	if diff := compareStrings(saved.Models, []string{"sample-model"}); diff != "" {
 		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
 	}
 	if !strings.Contains(stderr, "Skipped missing-local-a:") {
@@ -2665,10 +3316,10 @@ func TestLaunchIntegration_ConfiguredEditorLaunchValidatesPrimaryOnly(t *testing
 	writeFakeBinary(t, binDir, "droid")
 	t.Setenv("PATH", binDir)
 
-	editor := &launcherEditorRunner{}
+	editor := &launcherEditorRunner{models: []string{"sample-model", "missing-local"}}
 	withIntegrationOverride(t, "droid", editor)
 
-	if err := config.SaveIntegration("droid", []string{"llama3.2", "missing-local"}); err != nil {
+	if err := config.SaveIntegration("droid", []string{"sample-model", "missing-local"}); err != nil {
 		t.Fatalf("failed to seed config: %v", err)
 	}
 
@@ -2686,8 +3337,8 @@ func TestLaunchIntegration_ConfiguredEditorLaunchValidatesPrimaryOnly(t *testing
 		var req apiShowRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		switch req.Model {
-		case "llama3.2":
-			fmt.Fprint(w, `{"model":"llama3.2"}`)
+		case "sample-model":
+			fmt.Fprint(w, `{"model":"sample-model"}`)
 		case "missing-local":
 			missingShowCalled = true
 			w.WriteHeader(http.StatusNotFound)
@@ -2705,7 +3356,7 @@ func TestLaunchIntegration_ConfiguredEditorLaunchValidatesPrimaryOnly(t *testing
 	if missingShowCalled {
 		t.Fatal("expected configured launch to validate only the primary model")
 	}
-	if editor.ranModel != "llama3.2" {
+	if editor.ranModel != "sample-model" {
 		t.Fatalf("expected launch to use saved primary model, got %q", editor.ranModel)
 	}
 	if len(editor.edited) != 0 {
@@ -2716,7 +3367,7 @@ func TestLaunchIntegration_ConfiguredEditorLaunchValidatesPrimaryOnly(t *testing
 	if err != nil {
 		t.Fatalf("failed to reload saved config: %v", err)
 	}
-	if diff := compareStrings(saved.Models, []string{"llama3.2", "missing-local"}); diff != "" {
+	if diff := compareStrings(saved.Models, []string{"sample-model", "missing-local"}); diff != "" {
 		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
 	}
 }
@@ -2730,10 +3381,14 @@ func TestLaunchIntegration_ConfiguredEditorLaunchSkipsReconfigure(t *testing.T) 
 	writeFakeBinary(t, binDir, "droid")
 	t.Setenv("PATH", binDir)
 
-	editor := &launcherEditorRunner{paths: []string{"/tmp/settings.json"}}
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(settingsPath, []byte("{}"), 0o644); err != nil {
+		t.Fatalf("failed to seed editor settings: %v", err)
+	}
+	editor := &launcherEditorRunner{paths: []string{settingsPath}, models: []string{"sample-model", "qwen3:8b"}}
 	withIntegrationOverride(t, "droid", editor)
 
-	if err := config.SaveIntegration("droid", []string{"llama3.2", "qwen3:8b"}); err != nil {
+	if err := config.SaveIntegration("droid", []string{"sample-model", "qwen3:8b"}); err != nil {
 		t.Fatalf("failed to seed config: %v", err)
 	}
 
@@ -2760,7 +3415,7 @@ func TestLaunchIntegration_ConfiguredEditorLaunchSkipsReconfigure(t *testing.T) 
 	if len(editor.edited) != 0 {
 		t.Fatalf("expected normal launch to skip editor rewrites, got %v", editor.edited)
 	}
-	if editor.ranModel != "llama3.2" {
+	if editor.ranModel != "sample-model" {
 		t.Fatalf("expected launch to use saved primary model, got %q", editor.ranModel)
 	}
 
@@ -2768,7 +3423,59 @@ func TestLaunchIntegration_ConfiguredEditorLaunchSkipsReconfigure(t *testing.T) 
 	if err != nil {
 		t.Fatalf("failed to reload saved config: %v", err)
 	}
-	if diff := compareStrings(saved.Models, []string{"llama3.2", "qwen3:8b"}); diff != "" {
+	if diff := compareStrings(saved.Models, []string{"sample-model", "qwen3:8b"}); diff != "" {
+		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
+	}
+}
+
+func TestLaunchIntegration_ConfiguredEditorLaunchRewritesDriftedLiveConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+	withLauncherHooks(t)
+
+	binDir := t.TempDir()
+	writeFakeBinary(t, binDir, "droid")
+	t.Setenv("PATH", binDir)
+
+	editor := &launcherEditorRunner{models: []string{"qwen3:8b"}}
+	withIntegrationOverride(t, "droid", editor)
+
+	if err := config.SaveIntegration("droid", []string{"sample-model", "mistral"}); err != nil {
+		t.Fatalf("failed to seed config: %v", err)
+	}
+
+	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
+		t.Fatalf("did not expect prompt during a normal editor launch: %s", prompt)
+		return false, nil
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/show" {
+			var req apiShowRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			fmt.Fprintf(w, `{"model":%q}`, req.Model)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	if err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "droid"}); err != nil {
+		t.Fatalf("LaunchIntegration returned error: %v", err)
+	}
+	if diff := cmp.Diff([][]string{{"sample-model", "mistral"}}, editor.edited); diff != "" {
+		t.Fatalf("expected editor config rewrite when live config drifts (-want +got):\n%s", diff)
+	}
+	if editor.ranModel != "sample-model" {
+		t.Fatalf("expected launch to use saved primary model, got %q", editor.ranModel)
+	}
+
+	saved, err := config.LoadIntegration("droid")
+	if err != nil {
+		t.Fatalf("failed to reload saved config: %v", err)
+	}
+	if diff := compareStrings(saved.Models, []string{"sample-model", "mistral"}); diff != "" {
 		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
 	}
 }
@@ -2782,10 +3489,10 @@ func TestLaunchIntegration_OpenclawPreservesExistingModelList(t *testing.T) {
 	writeFakeBinary(t, binDir, "openclaw")
 	t.Setenv("PATH", binDir)
 
-	editor := &launcherEditorRunner{}
+	editor := &launcherEditorRunner{models: []string{"sample-model", "mistral"}}
 	withIntegrationOverride(t, "openclaw", editor)
 
-	if err := config.SaveIntegration("openclaw", []string{"llama3.2", "mistral"}); err != nil {
+	if err := config.SaveIntegration("openclaw", []string{"sample-model", "mistral"}); err != nil {
 		t.Fatalf("failed to seed config: %v", err)
 	}
 
@@ -2807,7 +3514,7 @@ func TestLaunchIntegration_OpenclawPreservesExistingModelList(t *testing.T) {
 	if len(editor.edited) != 0 {
 		t.Fatalf("expected launch to preserve the existing OpenClaw config, got rewrites %v", editor.edited)
 	}
-	if editor.ranModel != "llama3.2" {
+	if editor.ranModel != "sample-model" {
 		t.Fatalf("expected launch to use first saved model, got %q", editor.ranModel)
 	}
 
@@ -2815,7 +3522,7 @@ func TestLaunchIntegration_OpenclawPreservesExistingModelList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to reload saved config: %v", err)
 	}
-	if diff := compareStrings(saved.Models, []string{"llama3.2", "mistral"}); diff != "" {
+	if diff := compareStrings(saved.Models, []string{"sample-model", "mistral"}); diff != "" {
 		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
 	}
 }
@@ -2833,7 +3540,7 @@ func TestLaunchIntegration_OpenclawInstallsBeforeConfigSideEffects(t *testing.T)
 	selectorCalled := false
 	DefaultMultiSelector = func(title string, items []SelectionItem, preChecked []string) ([]string, error) {
 		selectorCalled = true
-		return []string{"llama3.2"}, nil
+		return []string{"sample-model"}, nil
 	}
 
 	err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "openclaw"})
@@ -2867,7 +3574,7 @@ func TestLaunchIntegration_PiInstallsBeforeConfigSideEffects(t *testing.T) {
 	selectorCalled := false
 	DefaultMultiSelector = func(title string, items []SelectionItem, preChecked []string) ([]string, error) {
 		selectorCalled = true
-		return []string{"llama3.2"}, nil
+		return []string{"sample-model"}, nil
 	}
 
 	err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "pi"})
@@ -2898,7 +3605,7 @@ func TestLaunchIntegration_ConfigureOnlyDoesNotRequireInstalledBinary(t *testing
 	withIntegrationOverride(t, "droid", editor)
 
 	DefaultMultiSelector = func(title string, items []SelectionItem, preChecked []string) ([]string, error) {
-		return []string{"llama3.2"}, nil
+		return []string{"sample-model"}, nil
 	}
 
 	var prompts []string
@@ -2915,9 +3622,9 @@ func TestLaunchIntegration_ConfigureOnlyDoesNotRequireInstalledBinary(t *testing
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/show":
-			fmt.Fprint(w, `{"model":"llama3.2"}`)
+			fmt.Fprint(w, `{"model":"sample-model"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2932,7 +3639,7 @@ func TestLaunchIntegration_ConfigureOnlyDoesNotRequireInstalledBinary(t *testing
 	}); err != nil {
 		t.Fatalf("LaunchIntegration returned error: %v", err)
 	}
-	if diff := compareStringSlices(editor.edited, [][]string{{"llama3.2"}}); diff != "" {
+	if diff := compareStringSlices(editor.edited, [][]string{{"sample-model"}}); diff != "" {
 		t.Fatalf("unexpected edited models (-want +got):\n%s", diff)
 	}
 	if editor.ranModel != "" {
@@ -3057,7 +3764,7 @@ func TestLaunchIntegration_ClaudeForceConfigureMissingSelectionDoesNotSave(t *te
 	writeFakeBinary(t, binDir, "claude")
 	t.Setenv("PATH", binDir)
 
-	if err := config.SaveIntegration("claude", []string{"llama3.2"}); err != nil {
+	if err := config.SaveIntegration("claude", []string{"sample-model"}); err != nil {
 		t.Fatalf("failed to seed config: %v", err)
 	}
 
@@ -3077,7 +3784,7 @@ func TestLaunchIntegration_ClaudeForceConfigureMissingSelectionDoesNotSave(t *te
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/show":
 			var req apiShowRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -3106,7 +3813,7 @@ func TestLaunchIntegration_ClaudeForceConfigureMissingSelectionDoesNotSave(t *te
 	if loadErr != nil {
 		t.Fatalf("failed to reload saved config: %v", loadErr)
 	}
-	if diff := compareStrings(saved.Models, []string{"llama3.2"}); diff != "" {
+	if diff := compareStrings(saved.Models, []string{"sample-model"}); diff != "" {
 		t.Fatalf("unexpected saved models (-want +got):\n%s", diff)
 	}
 }
@@ -3179,6 +3886,294 @@ func TestLaunchIntegration_ClaudeModelOverrideSkipsSelector(t *testing.T) {
 	}
 }
 
+func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+	withLauncherHooks(t)
+	withInteractiveSession(t, true)
+
+	binDir := t.TempDir()
+	writeFakeBinary(t, binDir, "claude")
+	t.Setenv("PATH", binDir)
+
+	var replacementShown atomic.Bool
+	var prompt string
+	var promptOptions ConfirmOptions
+	DefaultConfirmPrompt = func(p string, options ConfirmOptions) (bool, error) {
+		prompt = p
+		promptOptions = options
+		return false, nil
+	}
+	var selectorCalls int
+	DefaultSingleSelector = func(title string, items []SelectionItem, current string) (string, error) {
+		selectorCalls++
+		if replacementShown.Load() {
+			t.Fatal("model readiness must wait for picker selection")
+		}
+		if title != "Select model for Claude Code:" {
+			t.Fatalf("picker title = %q, want Claude Code model picker", title)
+		}
+		if current != "llama3.2" {
+			t.Fatalf("picker current = %q, want deprecated override", current)
+		}
+		itemNames := selectionItemNames(items)
+		if slices.Contains(itemNames, "llama3.2") {
+			t.Fatalf("expected deprecated override to be hidden from picker, got %v", itemNames)
+		}
+		for _, model := range []string{"best-cloud:cloud", "best-local"} {
+			if !slices.Contains(itemNames, model) {
+				t.Fatalf("expected compatible model %q in picker, got %v", model, itemNames)
+			}
+		}
+		return "best-local", nil
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[`+
+				`{"model":"best-cloud:cloud","description":"Cloud rec","context_length":262144,"max_output_tokens":32768},`+
+				`{"model":"best-local","description":"Local rec"}`+
+				`]}`)
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[{"name":"llama3.2"},{"name":"best-local"}]}`)
+		case "/api/show":
+			var req api.ShowRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode show request: %v", err)
+				return
+			}
+			if req.Model != "best-local" {
+				t.Errorf("expected only the selected replacement to be shown, got %q", req.Model)
+			}
+			replacementShown.Store(true)
+			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		case "/api/pull":
+			t.Error("installed replacement must not trigger a download")
+			http.Error(w, "unexpected download", http.StatusBadRequest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	if err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{
+		Name:          "claude",
+		ModelOverride: "llama3.2",
+	}); err != nil {
+		t.Fatalf("LaunchIntegration returned error: %v", err)
+	}
+	for _, want := range []string{"llama3.2 does not work well with Claude Code", "best-cloud:cloud", "best-local", "ollama launch claude --model best-cloud:cloud"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt %q does not contain %q", prompt, want)
+		}
+	}
+	if promptOptions.YesLabel != "Launch anyway" || promptOptions.NoLabel != "Pick another model" || promptOptions.Default != ConfirmDefaultNo {
+		t.Fatalf("unexpected deprecation prompt options: %+v", promptOptions)
+	}
+	if selectorCalls != 1 {
+		t.Fatalf("expected picker to open after declining override, got %d calls", selectorCalls)
+	}
+	// Claude also refreshes context metadata after readiness. Both lookups must
+	// stay scoped to the selected replacement, not the rejected override.
+	if !replacementShown.Load() {
+		t.Fatal("expected replacement model readiness to call /api/show")
+	}
+	saved, err := config.LoadIntegration("claude")
+	if err != nil {
+		t.Fatalf("failed to reload saved config: %v", err)
+	}
+	if got := primaryModelFromConfig(saved); got != "best-local" {
+		t.Fatalf("expected picked model to replace deprecated override, got %q", got)
+	}
+}
+
+func TestLaunchIntegration_SavedDeprecatedDeclineOpensPicker(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+	withLauncherHooks(t)
+	withInteractiveSession(t, true)
+
+	if err := config.SaveIntegration("droid", []string{"llama3.2"}); err != nil {
+		t.Fatalf("failed to seed saved config: %v", err)
+	}
+
+	binDir := t.TempDir()
+	writeFakeBinary(t, binDir, "droid")
+	t.Setenv("PATH", binDir)
+
+	runner := &launcherSingleRunner{}
+	withIntegrationOverride(t, "droid", runner)
+
+	var prompt string
+	DefaultConfirmPrompt = func(p string, options ConfirmOptions) (bool, error) {
+		prompt = p
+		return false, nil
+	}
+
+	var selectorCalls int
+	var selectorCurrent string
+	DefaultSingleSelector = func(title string, items []SelectionItem, current string) (string, error) {
+		selectorCalls++
+		selectorCurrent = current
+		itemNames := selectionItemNames(items)
+		if slices.Contains(itemNames, "llama3.2") {
+			t.Fatalf("expected saved deprecated model to be hidden from picker, got %v", itemNames)
+		}
+		if !slices.Contains(itemNames, "best-local") {
+			t.Fatalf("expected replacement model to remain selectable, got %v", itemNames)
+		}
+		return "best-local", nil
+	}
+
+	var showCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[`+
+				`{"model":"best-cloud:cloud","description":"Cloud rec","context_length":262144,"max_output_tokens":32768},`+
+				`{"model":"best-local","description":"Local rec"}`+
+				`]}`)
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[{"name":"llama3.2"},{"name":"best-local"}]}`)
+		case "/api/show":
+			showCalls.Add(1)
+			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	if err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "droid"}); err != nil {
+		t.Fatalf("LaunchIntegration returned error: %v", err)
+	}
+	if !strings.Contains(prompt, "llama3.2 does not work well with StubSingle") {
+		t.Fatalf("expected saved deprecated model prompt before picker, got %q", prompt)
+	}
+	if selectorCalls != 1 {
+		t.Fatalf("expected picker to open after declining saved deprecated model, got %d calls", selectorCalls)
+	}
+	if selectorCurrent != "llama3.2" {
+		t.Fatalf("expected saved deprecated model as picker current value, got %q", selectorCurrent)
+	}
+	if showCalls.Load() != 1 {
+		t.Fatalf("expected only replacement model readiness to call /api/show, got %d calls", showCalls.Load())
+	}
+	if runner.ranModel != "best-local" {
+		t.Fatalf("expected integration to run with replacement model, got %q", runner.ranModel)
+	}
+	saved, err := config.LoadIntegration("droid")
+	if err != nil {
+		t.Fatalf("failed to reload saved config: %v", err)
+	}
+	if got := primaryModelFromConfig(saved); got != "best-local" {
+		t.Fatalf("expected replacement model to be saved, got %q", got)
+	}
+}
+
+func TestLaunchIntegration_ModelOverrideDeprecatedConfirmRuns(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+	withLauncherHooks(t)
+	withInteractiveSession(t, true)
+
+	binDir := t.TempDir()
+	writeFakeBinary(t, binDir, "droid")
+	t.Setenv("PATH", binDir)
+
+	runner := &launcherSingleRunner{}
+	withIntegrationOverride(t, "droid", runner)
+
+	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
+		if !strings.Contains(prompt, "qwen2.5-coder:32b does not work well with StubSingle") {
+			t.Fatalf("unexpected deprecated model prompt: %q", prompt)
+		}
+		return true, nil
+	}
+	var showCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[`+
+				`{"model":"best-cloud:cloud","description":"Cloud rec","context_length":262144,"max_output_tokens":32768},`+
+				`{"model":"best-local","description":"Local rec"}`+
+				`]}`)
+		case "/api/show":
+			showCalls.Add(1)
+			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{
+		Name:          "droid",
+		ModelOverride: "qwen2.5-coder:32b",
+	})
+	if err != nil {
+		t.Fatalf("expected deprecated model override confirmation to continue, got %v", err)
+	}
+	if showCalls.Load() == 0 {
+		t.Fatal("expected confirmed deprecated override to continue to /api/show")
+	}
+	if runner.ranModel != "qwen2.5-coder:32b" {
+		t.Fatalf("expected integration to run with confirmed deprecated model, got %q", runner.ranModel)
+	}
+}
+
+func TestLaunchIntegration_ModelOverrideDeprecatedSuggestsLocalWhenCloudDisabled(t *testing.T) {
+	tmpDir := t.TempDir()
+	setLaunchTestHome(t, tmpDir)
+	withLauncherHooks(t)
+	withInteractiveSession(t, true)
+
+	binDir := t.TempDir()
+	writeFakeBinary(t, binDir, "droid")
+	t.Setenv("PATH", binDir)
+
+	runner := &launcherSingleRunner{}
+	withIntegrationOverride(t, "droid", runner)
+
+	var prompt string
+	DefaultConfirmPrompt = func(p string, options ConfirmOptions) (bool, error) {
+		prompt = p
+		return false, nil
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/experimental/model-recommendations":
+			fmt.Fprint(w, `{"recommendations":[`+
+				`{"model":"best-cloud:cloud","description":"Cloud rec","context_length":262144,"max_output_tokens":32768},`+
+				`{"model":"best-local","description":"Local rec"}`+
+				`]}`)
+		case "/api/status":
+			fmt.Fprint(w, `{"cloud":{"disabled":true,"source":"config"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+
+	err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{
+		Name:          "droid",
+		ModelOverride: "llama3.2",
+	})
+	if err == nil {
+		t.Fatal("expected deprecated model override to fail")
+	}
+	if !strings.Contains(prompt, "ollama launch droid --model best-local") {
+		t.Fatalf("expected local replacement command when cloud is disabled, got %q", prompt)
+	}
+	if strings.Contains(prompt, "ollama launch droid --model best-cloud:cloud") {
+		t.Fatalf("did not expect cloud replacement command when cloud is disabled, got %q", prompt)
+	}
+}
+
 func TestLaunchIntegration_ConfigureOnlyPrompt(t *testing.T) {
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
@@ -3188,7 +4183,7 @@ func TestLaunchIntegration_ConfigureOnlyPrompt(t *testing.T) {
 	withIntegrationOverride(t, "stubsingle", runner)
 
 	DefaultSingleSelector = func(title string, items []SelectionItem, current string) (string, error) {
-		return "llama3.2", nil
+		return "sample-model", nil
 	}
 
 	var prompts []string
@@ -3205,9 +4200,9 @@ func TestLaunchIntegration_ConfigureOnlyPrompt(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/show":
-			fmt.Fprint(w, `{"model":"llama3.2"}`)
+			fmt.Fprint(w, `{"model":"sample-model"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3431,7 +4426,7 @@ func TestLaunchIntegration_HeadlessSelectorFlowFailsWithoutPrompt(t *testing.T) 
 		case "/api/experimental/model-recommendations":
 			fmt.Fprint(w, `{"recommendations":[]}`)
 		case "/api/tags":
-			fmt.Fprint(w, `{"models":[{"name":"llama3.2"}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"sample-model"}]}`)
 		case "/api/show":
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"model not found"}`)
@@ -3488,4 +4483,64 @@ func compareStringSlices(got, want [][]string) string {
 		}
 	}
 	return ""
+}
+
+func TestResolveSingleIntegrationTargetPaymentGuidance(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		current     string
+		mode        LaunchConfirmMode
+		proceed     bool
+		wantModel   string
+		wantPrompts int
+		wantError   string
+	}{
+		{name: "new selection continues with free plan", mode: LaunchConfirmPrompt, proceed: true, wantModel: "paid:cloud", wantPrompts: 1},
+		{name: "saved selection skips payment prompt", current: "paid:cloud", mode: LaunchConfirmPrompt, wantModel: "paid:cloud"},
+		{name: "yes approves payment guidance", mode: LaunchConfirmAutoApprove, wantModel: "paid:cloud"},
+		{name: "headless requires yes", mode: LaunchConfirmRequireYes, wantError: "Continue with paid:cloud; re-run with --yes to continue"},
+		{name: "decline returns to picker", mode: LaunchConfirmPrompt, wantModel: "local-model", wantPrompts: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withLauncherHooks(t)
+			DefaultSingleSelectorWithUpdates = nil
+			DefaultSingleSelector = func(string, []SelectionItem, string) (string, error) { return "local-model", nil }
+			prompts := 0
+			DefaultConfirmPrompt = func(string, ConfirmOptions) (bool, error) {
+				prompts++
+				return tt.proceed, nil
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/me":
+					fmt.Fprint(w, `{"name":"test-user","plan":"free"}`)
+				case "/api/tags":
+					fmt.Fprint(w, `{"models":[{"name":"local-model"}]}`)
+				case "/api/show":
+					fmt.Fprint(w, `{"remote_model":"paid"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			t.Setenv("OLLAMA_HOST", srv.URL)
+			client, err := newLauncherClient(LaunchPolicy{Confirm: tt.mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.recommendationsLoaded = true
+			client.recommendationItems = []ModelItem{{Name: "paid:cloud", RequiredPlan: "pro"}}
+			model, _, err := client.resolveSingleIntegrationTarget(context.Background(), "claude", &Claude{}, tt.current, IntegrationLaunchRequest{ModelOverride: "paid:cloud"})
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+					t.Fatalf("error = %v, want %q", err, tt.wantError)
+				}
+			} else if err != nil || model != tt.wantModel {
+				t.Fatalf("model = %q, error = %v; want %q", model, err, tt.wantModel)
+			}
+			if prompts != tt.wantPrompts {
+				t.Fatalf("payment prompts = %d, want %d", prompts, tt.wantPrompts)
+			}
+		})
+	}
 }
