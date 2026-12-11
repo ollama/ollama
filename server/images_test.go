@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -1260,6 +1262,41 @@ func TestModelCheckCapabilities(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRegistryTransportClosesSilentHTTP2Connection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer peer.Close()
+		go io.Copy(io.Discard, peer) // Accept requests and pings without replying.
+
+		tr := registryTransport.Clone()
+		tr.Proxy = nil
+		tr.Protocols = new(http.Protocols)
+		tr.Protocols.SetUnencryptedHTTP2(true)
+		tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			return client, nil
+		}
+		defer tr.CloseIdleConnections()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://registry.test/v2/test/model/manifests/latest", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := tr.RoundTrip(req)
+		if err == nil {
+			res.Body.Close()
+			t.Fatal("received a response from a silent peer")
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("request still waiting for the peer when the caller timed out: %v", err)
+		}
+		if !strings.Contains(err.Error(), "connection lost") {
+			t.Fatalf("expected a lost HTTP/2 connection, got %v", err)
+		}
+	})
 }
 
 func TestPullModelManifest(t *testing.T) {
