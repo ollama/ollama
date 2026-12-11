@@ -290,6 +290,7 @@ console.log(response.message.content);
 - [Discord-Ollama Chat Bot](https://github.com/kevinthedang/discord-ollama) - TypeScript Discord bot
 - [Ollama Telegram Bot](https://github.com/ruecat/ollama-telegram) - Telegram bot
 - [LLM Telegram Bot](https://github.com/innightwolfsleep/llm_telegram_bot) - Telegram bot for roleplay
+- [Nia Teams Agent Bridge](https://github.com/nia-teams/agent-bridge) - Use local Ollama models in team group chats and direct conversations on web, mobile, and WeChat ([Ollama](https://github.com/nia-teams/agent-bridge/tree/main/packages/ollama))
 
 ### Terminal & CLI
 
