@@ -69,6 +69,14 @@ func TestEditorRunsDoNotRewriteConfig(t *testing.T) {
 				return filepath.Join(home, ".omp", "agent", "models.yml")
 			},
 		},
+		{
+			name:   "nodecode",
+			binary: "nodecode",
+			runner: &Nodecode{},
+			checkPath: func(home string) string {
+				return filepath.Join(home, ".nodecode", "config.jsonc")
+			},
+		},
 	}
 
 	for _, tt := range tests {
