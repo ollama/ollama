@@ -887,19 +887,41 @@ func appendContextShiftArgs(params []string, opts api.Options, enabled bool) []s
 const (
 	draftTypeMTP    = "draft-mtp"
 	draftTypeEagle3 = "draft-eagle3"
+
+	// draftTypeNGram is llama-server's n-gram self-speculation, which looks up
+	// tokens that followed earlier matches in the context. It is also what
+	// llama-server's own --spec-default turns on.
+	draftTypeNGram = "ngram-mod"
 )
 
 func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options) []string {
-	if draftType == "" && draftModelPath == "" {
-		return params
+	useDraft := (draftType != "" || draftModelPath != "") && opts.DraftNumPredict > 0
+	useNGram := opts.DraftNGram
+	if useNGram && useDraft && draftType == "" {
+		// llama-server only infers an untyped draft model's type when no
+		// --spec-type is given, so adding n-gram here would turn the draft
+		// model off. Keep the draft model.
+		slog.Warn("draft_ngram is ignored for this model: its draft model type is detected by llama-server")
+		useNGram = false
 	}
-	if opts.DraftNumPredict <= 0 {
+	if !useDraft && !useNGram {
 		return params
 	}
 
-	if draftType != "" {
-		params = append(params, "--spec-type", draftType)
+	var types []string
+	if useDraft && draftType != "" {
+		types = append(types, draftType)
 	}
+	if useNGram {
+		types = append(types, draftTypeNGram)
+	}
+	if len(types) > 0 {
+		params = append(params, "--spec-type", strings.Join(types, ","))
+	}
+	if !useDraft {
+		return params
+	}
+
 	params = append(params, "--spec-draft-n-max", strconv.Itoa(opts.DraftNumPredict))
 	if draftType == draftTypeMTP {
 		params = append(params, "--spec-draft-backend-sampling")

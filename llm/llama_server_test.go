@@ -2685,6 +2685,41 @@ func TestAppendDraftArgs(t *testing.T) {
 			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 0}},
 			want:      []string{"base"},
 		},
+		{
+			name: "n-gram drafting needs no draft model",
+			opts: api.Options{Runner: api.Runner{DraftNumPredict: 4, DraftNGram: true}},
+			want: []string{"base", "--spec-type", "ngram-mod"},
+		},
+		{
+			name: "n-gram drafting does not need a draft depth",
+			opts: api.Options{Runner: api.Runner{DraftNGram: true}},
+			want: []string{"base", "--spec-type", "ngram-mod"},
+		},
+		{
+			name:      "n-gram drafting combines with embedded MTP",
+			draftType: draftTypeMTP,
+			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 4, DraftNGram: true}},
+			want:      []string{"base", "--spec-type", "draft-mtp,ngram-mod", "--spec-draft-n-max", "4", "--spec-draft-backend-sampling"},
+		},
+		{
+			name:      "n-gram drafting combines with an Eagle3 draft model",
+			draftType: draftTypeEagle3,
+			draftPath: "draft.gguf",
+			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 4, DraftNGram: true}},
+			want:      []string{"base", "--spec-type", "draft-eagle3,ngram-mod", "--spec-draft-n-max", "4", "--spec-draft-model", "draft.gguf"},
+		},
+		{
+			name:      "n-gram drafting keeps working when the draft depth is zero",
+			draftType: draftTypeMTP,
+			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 0, DraftNGram: true}},
+			want:      []string{"base", "--spec-type", "ngram-mod"},
+		},
+		{
+			name:      "n-gram drafting is skipped so llama-server can infer an untyped draft",
+			draftPath: "draft.gguf",
+			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 4, DraftNGram: true}},
+			want:      []string{"base", "--spec-draft-n-max", "4", "--spec-draft-model", "draft.gguf"},
+		},
 	}
 
 	for _, tt := range tests {
