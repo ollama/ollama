@@ -77,6 +77,12 @@ type LlamaServer interface {
 	ContextLength() int
 }
 
+// BatchEmbedder is optionally implemented by runners that can embed multiple
+// plain-text inputs in a single request.
+type BatchEmbedder interface {
+	EmbeddingBatch(ctx context.Context, inputs []string) ([][]float32, int, error)
+}
+
 type LlamaServerConfig struct {
 	DisableJinja         bool
 	ContextShift         bool
