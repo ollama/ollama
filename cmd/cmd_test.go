@@ -1777,6 +1777,7 @@ func TestPushHandler(t *testing.T) {
 						{Status: "preparing manifest"},
 						{Digest: "sha256:abc123456789", Total: 100, Completed: 50},
 						{Digest: "sha256:abc123456789", Total: 100, Completed: 100},
+						{Status: "success"},
 					}
 
 					for _, resp := range responses {

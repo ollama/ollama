@@ -289,7 +289,7 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	return nil
 }
 
-func (c *Client) streamGeneration(ctx context.Context, path string, req any, requireDone bool, fn func([]byte) (bool, error)) error {
+func (c *Client) streamUntil(ctx context.Context, path string, req any, requireDone bool, incompleteMsg string, fn func([]byte) (bool, error)) error {
 	var done bool
 	err := c.stream(ctx, http.MethodPost, path, req, func(data []byte) error {
 		finished, err := fn(data)
@@ -302,7 +302,7 @@ func (c *Client) streamGeneration(ctx context.Context, path string, req any, req
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return fmt.Errorf("generation stream ended before receiving done: %w", io.ErrUnexpectedEOF)
+	return fmt.Errorf("%s: %w", incompleteMsg, io.ErrUnexpectedEOF)
 }
 
 // GenerateResponseFunc is a function that [Client.Generate] invokes every time
@@ -315,7 +315,7 @@ type GenerateResponseFunc func(GenerateResponse) error
 // be multiple responses, e.g. in case streaming is enabled).
 func (c *Client) Generate(ctx context.Context, req *GenerateRequest, fn GenerateResponseFunc) error {
 	requireDone := req != nil && !req.DebugRenderOnly && (req.Stream == nil || *req.Stream)
-	return c.streamGeneration(ctx, "/api/generate", req, requireDone, func(bts []byte) (bool, error) {
+	return c.streamUntil(ctx, "/api/generate", req, requireDone, "generation stream ended before receiving done", func(bts []byte) (bool, error) {
 		var resp GenerateResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
 			return false, err
@@ -336,7 +336,7 @@ type ChatResponseFunc func(ChatResponse) error
 // streaming is enabled).
 func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn ChatResponseFunc) error {
 	requireDone := req != nil && !req.DebugRenderOnly && (req.Stream == nil || *req.Stream)
-	return c.streamGeneration(ctx, "/api/chat", req, requireDone, func(bts []byte) (bool, error) {
+	return c.streamUntil(ctx, "/api/chat", req, requireDone, "generation stream ended before receiving done", func(bts []byte) (bool, error) {
 		var resp ChatResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
 			return false, err
@@ -355,13 +355,14 @@ type PullProgressFunc func(ProgressResponse) error
 // progress is made on the request and can be used to display a progress bar,
 // etc.
 func (c *Client) Pull(ctx context.Context, req *PullRequest, fn PullProgressFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/pull", req, func(bts []byte) error {
+	requireSuccess := req != nil && (req.Stream == nil || *req.Stream)
+	return c.streamUntil(ctx, "/api/pull", req, requireSuccess, "progress stream ended before receiving success", func(bts []byte) (bool, error) {
 		var resp ProgressResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Status == "success", fn(resp)
 	})
 }
 
@@ -374,13 +375,14 @@ type PushProgressFunc func(ProgressResponse) error
 // and adding a public key first. fn is called each time progress is made on
 // the request and can be used to display a progress bar, etc.
 func (c *Client) Push(ctx context.Context, req *PushRequest, fn PushProgressFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/push", req, func(bts []byte) error {
+	requireSuccess := req != nil && (req.Stream == nil || *req.Stream)
+	return c.streamUntil(ctx, "/api/push", req, requireSuccess, "progress stream ended before receiving success", func(bts []byte) (bool, error) {
 		var resp ProgressResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Status == "success", fn(resp)
 	})
 }
 
@@ -394,13 +396,14 @@ type CreateProgressFunc func(ProgressResponse) error
 //
 // [Modelfile]: https://github.com/ollama/ollama/blob/main/docs/modelfile.mdx
 func (c *Client) Create(ctx context.Context, req *CreateRequest, fn CreateProgressFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/create", req, func(bts []byte) error {
+	requireSuccess := req != nil && (req.Stream == nil || *req.Stream)
+	return c.streamUntil(ctx, "/api/create", req, requireSuccess, "progress stream ended before receiving success", func(bts []byte) (bool, error) {
 		var resp ProgressResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Status == "success", fn(resp)
 	})
 }
 
