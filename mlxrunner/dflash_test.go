@@ -760,6 +760,48 @@ func TestBlockSelectorProposalAndRejection(t *testing.T) {
 	}
 }
 
+// A sampled selector proposal is verified at its tempered distribution, but
+// the confidence cut must judge the drafter's untempered distribution. At a
+// low non-zero temperature the tempered top probability stays near one and
+// would keep every draft; the untempered probability crosses the cut.
+func TestSampledSelectorCutUsesUntemperedConfidence(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		r := &Runner{Sampler: sampler.New(1024)}
+		defer r.Sampler.Free()
+		const slot = 0
+		r.Sampler.Add(slot, sampler.Options{Temperature: 0.2, UseSeed: true, Seed: 42}, nil)
+
+		// Every row drafts the highest-scoring candidate. Its proposal
+		// probability is sharpened by the low temperature, while the
+		// drafter's own distribution keeps enough mass elsewhere to trip the
+		// cut after two drafts.
+		rows := 3
+		ids := mlx.BroadcastTo(mlx.FromValues([]int32{10, 20, 30, 40}, 1, 4), int32(rows), 4)
+		scores := mlx.BroadcastTo(mlx.FromValues([]float32{1, 0, 0, 0}, 1, 4), int32(rows), 4)
+		_, dist := r.Sampler.SampleCandidates(slot, ids, scores)
+		tokens := mlx.FromValues([]int32{10, 10, 10}, 1, rows)
+
+		c := r.selectorCandidates(slot, tokens, ids, dist.Probs)
+		if keep := draftKeep(c); keep != 2 {
+			t.Fatalf("kept %d of %d sampled drafts, want 2 past the untempered cut", keep, rows)
+		}
+		if c.confidence == nil {
+			t.Fatal("sampled selector lost the drafter confidence for the cut")
+		}
+		wantTop := float32(1 / (1 + 3*math.Exp(-1)))
+		if q := chosenProbs(c); math.Abs(float64(q[0]-wantTop)) > 1e-5 {
+			t.Fatalf("cut confidence top probability = %v, want untempered %v", q[0], wantTop)
+		}
+		// The verification proposal stays tempered.
+		probs := mlx.Contiguous(dist.Probs, false)
+		mlx.Eval(probs)
+		wantTempered := float32(1 / (1 + 3*math.Exp(-5)))
+		if got := probs.Floats()[0]; math.Abs(float64(got-wantTempered)) > 1e-5 {
+			t.Fatalf("proposal probability = %v, want tempered %v", got, wantTempered)
+		}
+	})
+}
+
 // A selector draft opens at the fixed DFlash2 depth and keeps it whatever a
 // round accepts, without training the depth controller; a plain block draft
 // still takes the controller's depth.
