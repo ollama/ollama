@@ -1200,6 +1200,28 @@ func TestRunEmbeddingModelWithFlags(t *testing.T) {
 	if diff := cmp.Diff(expectOutput, out); diff != "" {
 		t.Errorf("unexpected output (-want +got):\n%s", diff)
 	}
+
+	t.Run("negative dimensions", func(t *testing.T) {
+		if err := cmd.Flags().Set("dimensions", "-2"); err != nil {
+			t.Fatal(err)
+		}
+
+		var err error
+		out := captureStdout(t, func() {
+			err = RunHandler(cmd, []string{"test-embedding-model", "test", "input"})
+		})
+		if err == nil || !strings.Contains(err.Error(), "--dimensions must not be negative") {
+			t.Errorf("got error %v, want negative dimensions error", err)
+		}
+		if out != "" {
+			t.Errorf("got output %q, want none", out)
+		}
+		select {
+		case <-reqCh:
+			t.Error("server received an embed request for negative dimensions")
+		default:
+		}
+	})
 }
 
 func TestRunEmbeddingModelPipedInput(t *testing.T) {
