@@ -17,7 +17,10 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-const inkling2ModelType = "inkling2_loop"
+// isInkling2ModelType matches Inkling 2 Mini (looped) and Small.
+func isInkling2ModelType(modelType string) bool {
+	return modelType == "inkling2_loop" || modelType == "inkling2"
+}
 
 func canonicalQuantType(quantType string) string {
 	return strings.ToLower(strings.TrimSpace(quantType))
@@ -185,7 +188,7 @@ func getParameterCountFromManifest(mf *manifest.Manifest, modelType string) (int
 	var total int64
 	for _, tensor := range tensors {
 		// Inkling packages its separate DSpark draft in the same manifest.
-		if modelType == inkling2ModelType && strings.HasPrefix(tensor.Name, "draft.") {
+		if isInkling2ModelType(modelType) && strings.HasPrefix(tensor.Name, "draft.") {
 			continue
 		}
 		if len(tensor.Shape) == 0 {
@@ -274,7 +277,7 @@ func getTensorInfoFromManifest(mf *manifest.Manifest, modelType string) ([]api.T
 			}
 
 			// Inkling's dense tensors retain their own dtype in a quantized blob.
-			if info.QuantType != "" && (modelType != inkling2ModelType || info.Dtype == "U32") {
+			if info.QuantType != "" && (!isInkling2ModelType(modelType) || info.Dtype == "U32") {
 				quantType := canonicalQuantType(info.QuantType)
 
 				shape := make([]uint64, len(info.Shape))
@@ -438,7 +441,7 @@ func parseSafetensorsAllHeaders(r io.Reader, modelType string) ([]safetensorsTen
 	// Collect all main tensor entries (sorted for deterministic output)
 	var mainNames []string
 	for name := range header {
-		if modelType == inkling2ModelType {
+		if isInkling2ModelType(modelType) {
 			if isInkling2CompanionTensor(name, headerKeys) {
 				continue
 			}

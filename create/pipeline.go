@@ -102,7 +102,7 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	if err != nil {
 		return err
 	}
-	if inv.Config.Architecture() == inkling2Architecture {
+	if isInkling2Architecture(inv.Config.Architecture()) {
 		inv.RawConfig, err = inkling2ContextConfig(inv.RawConfig)
 		if err != nil {
 			return err

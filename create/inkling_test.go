@@ -142,7 +142,7 @@ func TestInkling2Int8AttentionScope(t *testing.T) {
 		{"4-bit groups", "model.llm.layers.3.attn.wq_du.weight", "BF16", []int32{2, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inv := newInventory(sourceModelConfig{Architectures: []string{inkling2Architecture}}, map[string]string{
+			inv := newInventory(sourceModelConfig{Architectures: []string{inkling2MiniArchitecture}}, map[string]string{
 				tc.weight: "U32", tc.weight + ".scales": tc.scales, tc.weight + ".biases": "BF16",
 			})
 			for name, shape := range map[string][]int32{tc.weight: {2, 16}, tc.weight + ".scales": tc.shape, tc.weight + ".biases": tc.shape} {
@@ -219,7 +219,8 @@ func TestInkling2DraftQuantization(t *testing.T) {
 func TestInkling2BankScope(t *testing.T) {
 	for _, tc := range []struct{ arch, weight string }{
 		{"Qwen3ForCausalLM", "model.llm.layers.6.mlp.experts.w13_weight"},
-		{inkling2Architecture, "model.llm.layers.6.mlp_sconv.down_weight"},
+		{inkling2MiniArchitecture, "model.llm.layers.6.mlp_sconv.down_weight"},
+		{inkling2SmallArchitecture, "model.llm.layers.6.mlp_sconv.down_weight"},
 	} {
 		t.Run(tc.arch, func(t *testing.T) {
 			inv := newInventory(sourceModelConfig{Architectures: []string{tc.arch}}, map[string]string{
@@ -257,7 +258,7 @@ func TestInkling2BankScope(t *testing.T) {
 func TestInkling2RejectsMalformedPackedBank(t *testing.T) {
 	const bank = "model.llm.layers.6.mlp.experts.w13_weight"
 	for _, shape := range [][]int32{{1, 16}, {1, 1, 7}} {
-		inv := newInventory(sourceModelConfig{Architectures: []string{inkling2Architecture}}, map[string]string{
+		inv := newInventory(sourceModelConfig{Architectures: []string{inkling2MiniArchitecture}}, map[string]string{
 			bank: "U8", bank + "_scale": "F8_E4M3",
 		})
 		weight := inv.Tensors[bank]
