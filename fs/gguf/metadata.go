@@ -214,20 +214,12 @@ func (m *Metadata) OmittedKeys() []string {
 	return slices.Clone(m.omitted)
 }
 
-func (m *Metadata) TensorInfos(prefix ...string) []TensorInfo {
+// TensorInfos returns all tensors, or tensors whose names start with any supplied prefix.
+func (m *Metadata) TensorInfos(prefixes ...string) []TensorInfo {
 	if m == nil {
 		return nil
 	}
-	if len(prefix) == 0 {
-		return cloneTensorInfos(m.tensors)
-	}
-	var tensors []TensorInfo
-	for _, tensor := range m.tensors {
-		if strings.HasPrefix(tensor.Name, prefix[0]) {
-			tensors = append(tensors, cloneTensorInfo(tensor))
-		}
-	}
-	return tensors
+	return selectTensorInfos(m.tensors, prefixes)
 }
 
 func (m *Metadata) Values() map[string]any {
