@@ -305,13 +305,19 @@ func (r *Runner) selectorChoice(slotID int, ids, scores *mlx.Array) (*mlx.Array,
 // selectorCandidates keeps the proposal distribution separate from the
 // drafter confidence used to shorten a block before verification.
 // Under greedy decoding the point mass is rebuilt from the chosen tokens
-// wherever the selector reports its candidate IDs.
+// wherever the selector reports its candidate IDs. A sampled proposal stays
+// tempered for verification, but the cut reads the drafter's untempered
+// distribution, recovered as softmax(T * log p) over the same candidates.
 func (r *Runner) selectorCandidates(slotID int, tokens, ids, probs *mlx.Array) *draftCandidates {
 	c := &draftCandidates{tokens: tokens}
-	if ids != nil && r.Sampler.Greedy(slotID) {
-		c.confidence = probs
-		chosen := ids.Equal(tokens.Reshape(-1, 1)).AsType(mlx.DTypeInt32).Argmax(-1, true)
-		probs = mlx.Arange(0, float64(ids.Dim(-1)), 1, mlx.DTypeInt32).Equal(chosen).AsType(mlx.DTypeFloat32)
+	if ids != nil {
+		if r.Sampler.Greedy(slotID) {
+			c.confidence = probs
+			chosen := ids.Equal(tokens.Reshape(-1, 1)).AsType(mlx.DTypeInt32).Argmax(-1, true)
+			probs = mlx.Arange(0, float64(ids.Dim(-1)), 1, mlx.DTypeInt32).Equal(chosen).AsType(mlx.DTypeFloat32)
+		} else {
+			c.confidence = mlx.SoftmaxAxis(mlx.MulScalar(mlx.Log(probs.AsType(mlx.DTypeFloat32)), r.Sampler.Temperature(slotID)), -1, true)
+		}
 	}
 	c.dist = sample.Distribution{IDs: ids, Probs: probs}
 	return c

@@ -542,6 +542,13 @@ func (s *Sampler) Greedy(seqID int) bool {
 	return s.mustSlot("Greedy", seqID).opts.Temperature <= 0
 }
 
+// Temperature returns seqID's configured sampling temperature. A proposal's
+// candidate probabilities are scaled by it, so callers undo that scaling to
+// recover the drafter's untempered distribution.
+func (s *Sampler) Temperature(seqID int) float32 {
+	return s.mustSlot("Temperature", seqID).opts.Temperature
+}
+
 func (s *Sampler) mustSlot(caller string, seqID int) *slotState {
 	slot, ok := s.byID[seqID]
 	if !ok {
