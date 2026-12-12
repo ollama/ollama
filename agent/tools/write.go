@@ -11,7 +11,6 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-// Write replaces a whole file. Edit is preferable for changing an existing file.
 type Write struct{}
 
 func (*Write) Name() string { return "write" }
@@ -27,7 +26,7 @@ func (w *Write) Schema() api.ToolFunction {
 	return api.ToolFunction{Name: w.Name(), Description: w.Description(), Parameters: api.ToolFunctionParameters{Type: "object", Properties: props, Required: []string{"path", "content"}}}
 }
 
-func (*Write) RequiresApproval(map[string]any) bool { return true }
+func (*Write) RequiresApproval(map[string]any, string) bool { return true }
 
 func (w *Write) ApprovalScopeIn(args map[string]any, wd string) string {
 	path, _ := args["path"].(string)
@@ -53,11 +52,11 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		return result, err
 	}
 	defer root.Close()
-	mode := os.FileMode(0600)
+	mode := os.FileMode(0o600)
 	info, err := regularRootFileInfo(root, rel, path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		if err = root.MkdirAll(filepath.Dir(rel), 0755); err != nil {
+		if err = root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
 			return result, err
 		}
 	case err != nil:

@@ -11,8 +11,7 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-// Compaction wire-format. These constants and helpers are the single canonical
-// definition of how a compacted turn is represented in message history.
+// Saved conversations identify compaction by this synthetic tool exchange.
 const (
 	CompactionSummaryMessagePrefix = "Conversation summary:\n"
 	CompactionToolName             = "summary"
@@ -26,23 +25,10 @@ const (
 	defaultCompactionThreshold           = 0.8
 	compactOnlySummaryContextTokens      = 16000
 
-	// defaultCompactionChopHistoryTokens is the estimated conversation-history
-	// size above which tool exchanges in the archive are chopped down before
-	// building the summarization prompt. A summarization request at this scale
-	// is a guaranteed cache miss on the entire history, so shipping raw tool
-	// outputs and oversized arguments is disproportionately expensive for
-	// content the summary cannot preserve anyway.
 	defaultCompactionChopHistoryTokens = 300_000
 
-	// compactionChoppedToolCallArgumentRunes caps each string tool-call
-	// argument kept in a chopped archive. Short arguments (paths, commands)
-	// survive intact so the summary can still name what ran; long arguments
-	// (file bodies, patches) are cut to a head plus marker.
 	compactionChoppedToolCallArgumentRunes = 200
 
-	// compactionChopNotice is prepended to the summarization prompt when the
-	// archive was chopped, so the model reads omission markers as intentional
-	// redaction instead of missing data.
 	compactionChopNotice = "Note: tool outputs and long tool-call arguments in the archived messages were omitted to keep this prompt small. Markers show what was removed; tools are still identified by name and call ID. Summarize what each tool call aimed to do and accomplished rather than quoting raw output."
 
 	maxCompactionSummaryRunes = 16 * 1024
@@ -53,16 +39,11 @@ const (
 type Compactor interface {
 	MaybeCompact(context.Context, CompactionRequest) (CompactionResult, error)
 
-	// ContextWindowTokens returns the effective context window size in
-	// tokens, resolving runtime options against configured defaults.
 	ContextWindowTokens(options map[string]any) int
 
-	// Threshold returns the compaction threshold as a fraction of the
-	// context window (e.g. 0.8 means compact at 80% capacity).
+	// Threshold is a fraction of the context window.
 	Threshold() float64
 
-	// ShouldCompact reports whether a compaction should run and returns the
-	// typed trigger reason. An empty trigger means compaction is not needed.
 	ShouldCompact(req CompactionRequest) (trigger CompactionTrigger, should bool)
 }
 
@@ -70,10 +51,7 @@ type CompactionOptions struct {
 	ContextWindowTokens int
 	KeepUserTurns       int
 	Threshold           float64
-	// ChopToolExchangeHistoryTokens is the estimated history size in tokens
-	// above which tool exchanges in the archive are chopped before
-	// summarization. Zero uses the default; a negative value disables
-	// chopping entirely.
+	// Zero uses the default chop threshold. A negative value disables chopping.
 	ChopToolExchangeHistoryTokens int
 }
 
@@ -89,15 +67,8 @@ type CompactionRequest struct {
 	ContinueTask  bool
 	KeepUserTurns *int
 	Progress      func(CompactionProgress)
-	// Budget carries the resolved context window, compaction threshold, and
-	// bound prompt shape (system prompt, tools, format) used for the due-ness
-	// estimate. A zero-value budget is valid when Force is set: assessDue
-	// short-circuits on Force before touching the budget.
+	// A zero budget uses the compactor's configured threshold.
 	Budget PromptBudget
-}
-
-type CompactionProgress struct {
-	Tokens int
 }
 
 type CompactionResult struct {
@@ -106,10 +77,7 @@ type CompactionResult struct {
 	Due       bool
 	Summary   string
 	Reason    string
-	// Chopped reports that the summarization prompt was built from a chopped
-	// archive (tool exchanges omitted) because the history exceeded the chop
-	// threshold. The resulting history is not affected either way: kept
-	// suffix messages are preserved verbatim.
+	// Chopped describes the archive sent to the summarizer. The retained suffix stays verbatim.
 	Chopped bool
 }
 
@@ -179,13 +147,6 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 	return result, nil
 }
 
-// assessDue is the single due-ness decider shared by ShouldCompact and
-// MaybeCompact. It prefers the request's pre-resolved Budget (built once per
-// run by the Session); when Budget is unset — e.g. manual compaction or a
-// caller that didn't build one — it falls back to deriving the threshold from
-// the compactor's own config, preserving the former behavior. The estimate
-// uses the budget's bound prompt shape when present, otherwise counts only the
-// messages.
 func (c *SimpleCompactor) assessDue(req CompactionRequest) (due bool, trigger CompactionTrigger) {
 	if req.Force {
 		return true, CompactionTriggerForce
@@ -210,8 +171,6 @@ func (c *SimpleCompactor) contextWindowTokens(options map[string]any) int {
 	return ResolveContextWindowTokens(options, c.Options.ContextWindowTokens)
 }
 
-// ContextWindowTokens resolves the effective context window from runtime
-// options or configured defaults. Satisfies the Compactor interface.
 func (c *SimpleCompactor) ContextWindowTokens(options map[string]any) int {
 	if c == nil {
 		return 0
@@ -223,8 +182,6 @@ func (c *SimpleCompactor) threshold() float64 {
 	return ResolveCompactionThreshold(c.Options.Threshold)
 }
 
-// Threshold returns the configured compaction threshold fraction. Satisfies
-// the Compactor interface.
 func (c *SimpleCompactor) Threshold() float64 {
 	if c == nil {
 		return 0
@@ -232,8 +189,6 @@ func (c *SimpleCompactor) Threshold() float64 {
 	return c.threshold()
 }
 
-// ShouldCompact reports whether compaction is due and the typed trigger.
-// Satisfies the Compactor interface.
 func (c *SimpleCompactor) ShouldCompact(req CompactionRequest) (CompactionTrigger, bool) {
 	if c == nil {
 		return "", false
@@ -242,8 +197,6 @@ func (c *SimpleCompactor) ShouldCompact(req CompactionRequest) (CompactionTrigge
 	return trigger, due
 }
 
-// chopHistoryTokens resolves the history size above which archive tool
-// exchanges are chopped. A negative configured value disables chopping.
 func (c *SimpleCompactor) chopHistoryTokens() int {
 	if c.Options.ChopToolExchangeHistoryTokens < 0 {
 		return -1
@@ -345,9 +298,6 @@ func (c *SimpleCompactor) summarizeEmptyFallback(ctx context.Context, req Compac
 	return c.summarize(ctx, retry, previousSummary, archive, chopped)
 }
 
-// isUnsupportedThinkError reports whether a chat request failed because the
-// model or server rejects the think parameter, e.g. a model without thinking
-// support or a proxy that does not accept think=false.
 func isUnsupportedThinkError(err error) bool {
 	if err == nil {
 		return false
@@ -363,8 +313,6 @@ func isUnsupportedThinkError(err error) bool {
 	return strings.Contains(text, "does not support") || strings.Contains(text, "not supported") || strings.Contains(text, "unsupported")
 }
 
-// compactionSummaryMessageForTask renders a compaction summary as the content
-// string stored on the synthetic tool-result message.
 func compactionSummaryMessageForTask(summary string, continueTask bool) string {
 	content := CompactionSummaryMessagePrefix + strings.TrimSpace(summary)
 	if continueTask {
@@ -373,9 +321,7 @@ func compactionSummaryMessageForTask(summary string, continueTask bool) string {
 	return content
 }
 
-// CompactionSummaryMessages renders a compaction summary as the assistant
-// tool-call plus tool-result pair that represents a compacted turn in the
-// message history.
+// CompactionSummaryMessages encodes a summary as a matched tool call and result in history.
 func CompactionSummaryMessages(summary string, continueTask bool) []api.Message {
 	return []api.Message{
 		{
@@ -442,11 +388,6 @@ func estimateMessagesTokens(messages []api.Message) int {
 	return total
 }
 
-// estimatePromptTokens approximates the token count of a chat prompt
-// composed of a system prompt, messages, tools, and format. It mirrors the
-// request payload the model would receive (marshal + chars/4 heuristic). It is
-// decoupled from CompactionRequest so PromptBudget can call it with its bound
-// prompt shape.
 func estimatePromptTokens(systemPrompt string, messages []api.Message, tools api.Tools, format string) int {
 	requestMessages := sanitizeMessagesForEstimate(messages)
 	if strings.TrimSpace(systemPrompt) != "" {
@@ -501,9 +442,7 @@ func (s *Session) checkPostCompactionPromptBudget(budget PromptBudget, opts RunO
 func sanitizeMessagesForEstimate(messages []api.Message) []api.Message {
 	requestMessages := sanitizeMessagesForRequest(messages)
 	for i := range requestMessages {
-		// Image token accounting is model-specific. Without the active model's
-		// tokenizer and vision accounting, raw image bytes/base64 make the
-		// estimate look much larger than the prompt the model actually sees.
+		// Raw image bytes would inflate the text estimate. Image token counts depend on the model.
 		requestMessages[i].Images = nil
 	}
 	return requestMessages
@@ -589,14 +528,7 @@ func largestCompactionContentMessage(messages []api.Message) int {
 	return idx
 }
 
-// chopArchiveToolExchanges returns a copy of archive with tool result bodies
-// fully omitted and oversized string tool-call arguments truncated to a head
-// plus marker. Tool names and call IDs are retained so the summarizer can
-// still report which tools ran; message roles and assistant prose are
-// untouched. The chopped copy is used only for the summarization prompt —
-// the resulting history keeps its suffix verbatim — and the input messages
-// are never mutated. The second return value reports whether anything was
-// actually chopped, so callers can note the redaction in the prompt.
+// Chop a copy for the summarizer so the caller retains the original tool exchanges.
 func chopArchiveToolExchanges(archive []api.Message) ([]api.Message, bool) {
 	chopped := make([]api.Message, len(archive))
 	didChop := false
@@ -698,14 +630,10 @@ func isCompactionSummary(msg api.Message) bool {
 		strings.HasPrefix(msg.Content, CompactionSummaryMessagePrefix)
 }
 
-// IsCompactionSummary reports whether msg uses the canonical compaction
-// summary message representation.
 func IsCompactionSummary(msg api.Message) bool {
 	return isCompactionSummary(msg)
 }
 
-// CompactionSummaryContent returns the user-visible summary from msg when it
-// is a canonical compaction summary.
 func CompactionSummaryContent(msg api.Message) (string, bool) {
 	if !isCompactionSummary(msg) {
 		return "", false
@@ -713,14 +641,10 @@ func CompactionSummaryContent(msg api.Message) (string, bool) {
 	return CompactionSummaryText(msg.Content), true
 }
 
-// IsCompactionToolResult reports whether msg is the synthetic tool result used
-// to represent compaction in message history.
 func IsCompactionToolResult(msg api.Message) bool {
 	return msg.Role == "tool" && (isCompactionToolName(msg.ToolName) || msg.ToolCallID == CompactionToolCallID)
 }
 
-// IsCompactionToolCall reports whether msg is the synthetic assistant tool
-// call paired with a compaction summary result.
 func IsCompactionToolCall(msg api.Message) bool {
 	return isCompactionToolCall(msg)
 }
@@ -737,9 +661,7 @@ func isCompactionToolCall(msg api.Message) bool {
 	return false
 }
 
-// CompactionSummaryText reverses CompactionSummaryMessages, returning the
-// user-visible summary text with the prefix and any continuation instruction
-// removed.
+// CompactionSummaryText strips the history prefix and continuation instruction for display.
 func CompactionSummaryText(content string) string {
 	return strings.TrimSpace(strings.TrimSuffix(
 		strings.TrimSpace(strings.TrimPrefix(content, CompactionSummaryMessagePrefix)),

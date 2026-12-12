@@ -48,8 +48,12 @@ func (w *WebSearch) Schema() api.ToolFunction {
 	}
 }
 
-func (w *WebSearch) RequiresApproval(map[string]any) bool {
+func (w *WebSearch) RequiresApproval(map[string]any, string) bool {
 	return true
+}
+
+func (w *WebSearch) ApprovalScopeIn(map[string]any, string) string {
+	return w.Name()
 }
 
 func (w *WebSearch) Execute(ctx context.Context, _ agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
@@ -128,8 +132,12 @@ func (w *WebFetch) Schema() api.ToolFunction {
 	}
 }
 
-func (w *WebFetch) RequiresApproval(map[string]any) bool {
+func (w *WebFetch) RequiresApproval(map[string]any, string) bool {
 	return true
+}
+
+func (w *WebFetch) ApprovalScopeIn(map[string]any, string) string {
+	return w.Name()
 }
 
 func (w *WebFetch) Execute(ctx context.Context, _ agent.ToolContext, args map[string]any) (agent.ToolResult, error) {

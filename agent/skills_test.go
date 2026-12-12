@@ -48,7 +48,6 @@ func TestDiscoverSkillsSkipsMalformedEntries(t *testing.T) {
 	dir := t.TempDir()
 	writeCatalogSkill(t, dir, "valid", "do the useful thing")
 	writeCatalogSkill(t, dir, "mismatched", "---\nname: whatever\ndescription: wrong name\n---\nbody")
-	// Genuinely malformed front matter (a line without a key:value pair) is still rejected.
 	writeCatalogSkill(t, dir, "broken", "---\nname: broken\ndescription\n---\nnope")
 	writeCatalogSkill(t, dir, "missing-name", "---\ndescription: missing name\n---\nbody")
 	writeCatalogSkill(t, dir, "missing-description", "---\nname: missing-description\n---\nbody")
@@ -176,14 +175,11 @@ func TestLoadDefaultSkillsPrecedenceAndCollisions(t *testing.T) {
 	projectAgents := filepath.Join(project, ".agents", "skills")
 	projectOllama := filepath.Join(project, ".ollama", "skills")
 
-	// release-notes exists in all four roots; project ollama must win.
 	writeCatalogSkill(t, userAgents, "release-notes", "from user agents")
 	writeCatalogSkill(t, userOllama, "release-notes", "from user ollama")
 	writeCatalogSkill(t, projectOllama, "release-notes", "from project ollama")
-	// code-review exists in both project roots; project ollama beats project agents.
 	writeCatalogSkill(t, projectAgents, "code-review", "from project agents")
 	writeCatalogSkill(t, projectOllama, "code-review", "from project ollama")
-	// unique appears only in user ollama (via env override).
 	writeCatalogSkill(t, userOllama, "unique", "only here")
 
 	catalog, err := LoadDefaultSkills(project)
@@ -201,7 +197,6 @@ func TestLoadDefaultSkillsPrecedenceAndCollisions(t *testing.T) {
 	if _, err := catalog.Load("unique"); err != nil {
 		t.Fatalf("unique should load from user ollama: %v", err)
 	}
-	// Collisions are resolved silently by precedence — no diagnostics.
 	for _, d := range catalog.Diagnostics() {
 		if strings.Contains(d.Error(), "shadows") {
 			t.Fatalf("unexpected shadow diagnostic: %v", d)

@@ -771,6 +771,7 @@ func TestSimpleCompactorCarriesPreviousToolSummaryAndPlacesNewSummaryBeforeKeptS
 		t.Fatalf("kept suffix = %#v", result.Messages)
 	}
 }
+
 func TestSimpleCompactorChopsToolExchangesForHugeHistory(t *testing.T) {
 	bigToolOutput := strings.Repeat("t", 40000)
 	bigArg := strings.Repeat("a", 40000)
@@ -842,8 +843,6 @@ func TestSimpleCompactorChopsToolExchangesForHugeHistory(t *testing.T) {
 		t.Fatal("chopped prompt should keep short tool arguments like paths")
 	}
 
-	// The kept suffix must be verbatim, and the caller's history must be
-	// untouched by chopping.
 	foundRecentToolOutput := false
 	for _, msg := range result.Messages {
 		if msg.Content == "recent tool output" {
@@ -928,21 +927,18 @@ func TestChopArchiveToolExchanges(t *testing.T) {
 	if !didChop {
 		t.Fatal("expected chopping")
 	}
-	// Compaction's own summary pair is never chopped.
 	if chopped[0].ToolCalls[0].Function.Name != CompactionToolName {
 		t.Fatalf("summary pair assistant message changed: %#v", chopped[0])
 	}
 	if chopped[1].Content != summaryPair[1].Content {
 		t.Fatalf("summary pair tool result changed: %#v", chopped[1])
 	}
-	// Tool result bodies become omission markers.
 	if !strings.HasPrefix(chopped[3].Content, toolOutputFullOmissionPrefix) {
 		t.Fatalf("chopped tool result = %.80q", chopped[3].Content)
 	}
 	if chopped[3].ToolName != "write" || chopped[3].ToolCallID != "call-1" {
 		t.Fatalf("chopped tool result lost identity: %#v", chopped[3])
 	}
-	// Oversized string arguments truncate; short ones and prose survive.
 	arg, _ := chopped[2].ToolCalls[0].Function.Arguments.Get("content")
 	choppedArg, ok := arg.(string)
 	if !ok || !strings.Contains(choppedArg, "[tool argument truncated:") || len(choppedArg) >= len(bigArg) {
@@ -955,7 +951,6 @@ func TestChopArchiveToolExchanges(t *testing.T) {
 	if chopped[2].Content != "prose" || chopped[4].Content != "plain user text" {
 		t.Fatal("prose should survive chopping")
 	}
-	// No mutation of the input.
 	if archive[3].Content != bigOutput {
 		t.Fatal("input archive was mutated")
 	}

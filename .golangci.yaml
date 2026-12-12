@@ -23,6 +23,23 @@ linters:
   settings:
     depguard:
       rules:
+        agent-core:
+          files:
+            - "**/agent/*.go"
+            - "**/agent/**/*.go"
+          deny:
+            - pkg: github.com/ollama/ollama/cmd
+              desc: Keep command and terminal dependencies in the CLI adapter
+            - pkg: github.com/charmbracelet/
+              desc: Send events through the agent interfaces instead of rendering them
+            - pkg: github.com/spf13/cobra
+              desc: Parse CLI flags in cmd
+        chat-ui:
+          files:
+            - "**/cmd/tui/chat/*.go"
+          deny:
+            - pkg: github.com/ollama/ollama/agent/tools
+              desc: Register and execute concrete tools outside the chat UI
         test-only-packages:
           files:
             - $all

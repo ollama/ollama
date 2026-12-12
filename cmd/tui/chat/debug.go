@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 type chatPromptDebug struct {
@@ -123,7 +124,7 @@ func (m *chatPromptDebug) promptDebugLines(width int) []string {
 
 func promptDebugFieldLine(label, value string, width int) string {
 	labelText := label + ":"
-	value = strings.TrimSpace(clean(value))
+	value = strings.TrimSpace(tui.TerminalText(value))
 	if value == "" {
 		value = "_empty_"
 	}
@@ -132,7 +133,7 @@ func promptDebugFieldLine(label, value string, width int) string {
 }
 
 func promptDebugMessageLines(index int, msg api.Message, width int) []string {
-	role := clean(promptMessageLabel(msg))
+	role := tui.TerminalText(promptMessageLabel(msg))
 	header := fmt.Sprintf("%d. %s", index, role)
 	lines := []string{historyRoleStyle(msg.Role).Render(header)}
 
@@ -149,10 +150,10 @@ func promptDebugMessageLines(index int, msg api.Message, width int) []string {
 	}
 	if msg.Role == "tool" {
 		if msg.ToolName != "" {
-			lines = append(lines, "  "+chatHistoryLabelStyle.Render("tool_name:")+" "+chatHistoryTextStyle.Render(clean(msg.ToolName)))
+			lines = append(lines, "  "+chatHistoryLabelStyle.Render("tool_name:")+" "+chatHistoryTextStyle.Render(tui.TerminalText(msg.ToolName)))
 		}
 		if msg.ToolCallID != "" {
-			lines = append(lines, "  "+chatHistoryLabelStyle.Render("tool_call_id:")+" "+chatHistoryTextStyle.Render(clean(msg.ToolCallID)))
+			lines = append(lines, "  "+chatHistoryLabelStyle.Render("tool_call_id:")+" "+chatHistoryTextStyle.Render(tui.TerminalText(msg.ToolCallID)))
 		}
 		lines = append(lines, promptDebugBlockLines("tool result", promptDebugToolResult(msg.Content), width, chatHistoryTextStyle)...)
 	}
@@ -234,7 +235,7 @@ func promptDebugToolLines(index int, tool api.Tool, width int) []string {
 }
 
 func promptDebugToolCallLines(index int, call api.ToolCall, width int) []string {
-	name := strings.TrimSpace(clean(call.Function.Name))
+	name := strings.TrimSpace(tui.TerminalText(call.Function.Name))
 	if name == "" {
 		name = "_unnamed_"
 	}
@@ -284,9 +285,9 @@ func promptDebugValueLine(indent int, label string, value any, width int) []stri
 }
 
 func promptDebugTextLine(indent int, label, value string, width int) []string {
-	label = clean(label)
+	label = tui.TerminalText(label)
 	prefix := strings.Repeat(" ", indent) + chatHistoryLabelStyle.Render(label+":")
-	value = strings.TrimSpace(clean(value))
+	value = strings.TrimSpace(tui.TerminalText(value))
 	if value == "" {
 		value = "_empty_"
 	}
@@ -333,7 +334,7 @@ func promptDebugValueText(value any) string {
 }
 
 func promptDebugBlockLines(label, value string, width int, style lipgloss.Style) []string {
-	value = clean(value)
+	value = tui.TerminalText(value)
 	lines := []string{"  " + chatHistoryLabelStyle.Render(label+":")}
 	if value == "" {
 		return append(lines, "    "+chatMetaStyle.Render("_empty_"))

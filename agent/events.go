@@ -23,24 +23,13 @@ const (
 	EventCompactionSkipped  EventType = "compaction_skipped"
 	EventRunFinished        EventType = "run_finished"
 	EventError              EventType = "error"
-	// EventMetrics is emitted after each completed Ollama chat POST (one
-	// per tool-loop round) with that round's final streaming chunk usage:
-	// input tokens evaluated, output tokens generated, and — when the
-	// server reports it — how many input tokens were served from the KV
-	// cache. UIs use it to keep I/O and cache-hit readouts current.
-	EventMetrics EventType = "metrics"
-	// EventApprovalReviewed is emitted when auto mode's review model graded
-	// a batch of tool calls (allowed or denied). It carries the decision on
-	// the Review field.
+	// EventMetrics reports token usage for a completed model round when available.
+	EventMetrics          EventType = "metrics"
 	EventApprovalReviewed EventType = "approval_reviewed"
-	// EventModelRetry is emitted before a model request that failed
-	// transiently is resent. Attempt counts retries within the model step,
-	// RetryDelayMs is the wait before the resend, and Error is the failure.
+	// Attempt counts retries within the current model step.
 	EventModelRetry EventType = "model_retry"
 )
 
-// ToolStatus is the typed lifecycle state for a tool call, carried on
-// Event.ToolStatus for tool events.
 type ToolStatus string
 
 const (
@@ -52,8 +41,6 @@ const (
 	ToolStatusSkipped  ToolStatus = "skipped"
 )
 
-// RunStatus is the typed terminal outcome of a run, carried on Event.Status for
-// run_finished events.
 type RunStatus string
 
 const (
@@ -62,8 +49,6 @@ const (
 	RunStatusCanceled RunStatus = "canceled"
 )
 
-// CompactionTrigger is the typed reason a compaction ran or was attempted,
-// carried on Event.CompactionTrigger for compaction events.
 type CompactionTrigger string
 
 const (
@@ -75,8 +60,6 @@ const (
 	CompactionTriggerDue        CompactionTrigger = "due"
 )
 
-// ReviewDecision is the auto-review model's verdict on a batch of tool
-// calls, surfaced to UIs via approval_reviewed events.
 type ReviewDecision struct {
 	Model     string        `json:"model,omitempty"`
 	Outcome   string        `json:"outcome"` // allow | deny
@@ -87,33 +70,118 @@ type ReviewDecision struct {
 }
 
 type Event struct {
-	Type              EventType         `json:"type"`
-	RunID             string            `json:"runId,omitempty"`
-	ChatID            string            `json:"chatId,omitempty"`
-	Model             string            `json:"model,omitempty"`
-	Status            RunStatus         `json:"status,omitempty"`
-	ToolStatus        ToolStatus        `json:"toolStatus,omitempty"`
-	CompactionTrigger CompactionTrigger `json:"compactionTrigger,omitempty"`
-	ToolCallID        string            `json:"toolCallId,omitempty"`
-	ToolName          string            `json:"toolName,omitempty"`
-	WorkingDir        string            `json:"workingDir,omitempty"`
-	Content           string            `json:"content,omitempty"`
-	Thinking          string            `json:"thinking,omitempty"`
-	ToolCalls         []api.ToolCall    `json:"toolCalls,omitempty"`
-	Messages          []api.Message     `json:"messages,omitempty"`
-	Args              map[string]any    `json:"args,omitempty"`
-	Tokens            int               `json:"tokens,omitempty"`
-	// Metrics carries the completed chat POST's usage; set on metrics
-	// events only. PromptEvalCachedCount is nil when the server does not
-	// report cached tokens.
-	Metrics *api.Metrics `json:"metrics,omitempty"`
-	Error   string       `json:"error,omitempty"`
-	// Review carries the auto-review verdict on approval_reviewed events.
-	Review *ReviewDecision `json:"review,omitempty"`
-	// Attempt and RetryDelayMs are set on model_retry events.
-	Attempt      int   `json:"attempt,omitempty"`
-	RetryDelayMs int64 `json:"retryDelayMs,omitempty"`
+	EventMetadata
+	Payload EventPayload
 }
+
+type EventMetadata struct {
+	RunID  string `json:"runId,omitempty"`
+	ChatID string `json:"chatId,omitempty"`
+	Model  string `json:"model,omitempty"`
+}
+
+// EventPayload is the closed set of messages emitted by a session.
+type EventPayload interface{ eventType() EventType }
+
+func (e Event) Type() EventType {
+	if e.Payload == nil {
+		return ""
+	}
+	return e.Payload.eventType()
+}
+
+type MessageDelta struct {
+	Content string `json:"content,omitempty"`
+}
+
+type ThinkingDelta struct {
+	Thinking string `json:"thinking,omitempty"`
+}
+
+type ToolCallDetected struct {
+	ToolCalls []api.ToolCall `json:"toolCalls,omitempty"`
+}
+
+type ToolOutput struct {
+	ToolCallID string `json:"toolCallId,omitempty"`
+	ToolName   string `json:"toolName,omitempty"`
+	Content    string `json:"content,omitempty"`
+}
+
+type ToolStarted struct {
+	ToolCallID string         `json:"toolCallId,omitempty"`
+	ToolName   string         `json:"toolName,omitempty"`
+	WorkingDir string         `json:"workingDir,omitempty"`
+	Args       map[string]any `json:"args,omitempty"`
+	ToolStatus ToolStatus     `json:"toolStatus,omitempty"`
+}
+
+type ToolFinished struct {
+	ToolCallID string         `json:"toolCallId,omitempty"`
+	ToolName   string         `json:"toolName,omitempty"`
+	WorkingDir string         `json:"workingDir,omitempty"`
+	Args       map[string]any `json:"args,omitempty"`
+	ToolStatus ToolStatus     `json:"toolStatus,omitempty"`
+	Content    string         `json:"content,omitempty"`
+	Error      string         `json:"error,omitempty"`
+}
+
+type CompactionStarted struct {
+	CompactionTrigger CompactionTrigger `json:"compactionTrigger,omitempty"`
+}
+
+type CompactionProgress struct {
+	Tokens int `json:"tokens,omitempty"`
+}
+
+type Compacted struct {
+	CompactionTrigger CompactionTrigger `json:"compactionTrigger,omitempty"`
+	Messages          []api.Message     `json:"messages,omitempty"`
+	Content           string            `json:"content,omitempty"`
+}
+
+type CompactionSkipped struct {
+	CompactionTrigger CompactionTrigger `json:"compactionTrigger,omitempty"`
+	Content           string            `json:"content,omitempty"`
+}
+
+type RunFinished struct {
+	Status RunStatus `json:"status,omitempty"`
+}
+
+type RunError struct {
+	Error string `json:"error,omitempty"`
+}
+
+type MetricsEvent struct {
+	Metrics *api.Metrics `json:"metrics,omitempty"`
+}
+
+type ApprovalReviewed struct {
+	Review *ReviewDecision `json:"review,omitempty"`
+}
+
+type ModelRetry struct {
+	Attempt      int    `json:"attempt,omitempty"`
+	RetryDelayMs int64  `json:"retryDelayMs,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+func (*MessageDelta) eventType() EventType       { return EventMessageDelta }
+func (*ThinkingDelta) eventType() EventType      { return EventThinkingDelta }
+func (*ToolCallDetected) eventType() EventType   { return EventToolCallDetected }
+func (*ToolOutput) eventType() EventType         { return EventToolOutput }
+func (*ToolStarted) eventType() EventType        { return EventToolStarted }
+func (*ToolFinished) eventType() EventType       { return EventToolFinished }
+func (*CompactionStarted) eventType() EventType  { return EventCompactionStarted }
+func (*CompactionProgress) eventType() EventType { return EventCompactionProgress }
+func (*Compacted) eventType() EventType          { return EventCompacted }
+func (*CompactionSkipped) eventType() EventType  { return EventCompactionSkipped }
+func (*RunFinished) eventType() EventType        { return EventRunFinished }
+func (*RunError) eventType() EventType           { return EventError }
+func (*MetricsEvent) eventType() EventType       { return EventMetrics }
+func (*ApprovalReviewed) eventType() EventType   { return EventApprovalReviewed }
+func (*ModelRetry) eventType() EventType         { return EventModelRetry }
 
 type EventSink interface {
 	Emit(Event) error
@@ -128,81 +196,12 @@ func (fn EventSinkFunc) Emit(event Event) error {
 	return fn(event)
 }
 
-// eventMetadata carries the run identification fields shared by all events.
-type eventMetadata struct {
-	runID  string
-	chatID string
-	model  string
+func newEventMetadata(runID string, opts RunOptions) EventMetadata {
+	return EventMetadata{RunID: runID, ChatID: opts.ChatID, Model: opts.Model}
 }
 
-func newEventMetadata(runID string, opts RunOptions) eventMetadata {
-	return eventMetadata{runID: runID, chatID: opts.ChatID, model: opts.Model}
-}
-
-func newMessageDelta(m eventMetadata, content string) Event {
-	return Event{Type: EventMessageDelta, RunID: m.runID, ChatID: m.chatID, Model: m.model, Content: content}
-}
-
-func newThinkingDelta(m eventMetadata, thinking string) Event {
-	return Event{Type: EventThinkingDelta, RunID: m.runID, ChatID: m.chatID, Model: m.model, Thinking: thinking}
-}
-
-func newApprovalReviewed(m eventMetadata, review *ReviewDecision) Event {
-	return Event{Type: EventApprovalReviewed, RunID: m.runID, ChatID: m.chatID, Model: m.model, Review: review}
-}
-
-func newToolCallDetected(m eventMetadata, calls []api.ToolCall) Event {
-	return Event{Type: EventToolCallDetected, RunID: m.runID, ChatID: m.chatID, Model: m.model, ToolCalls: calls}
-}
-
-func newToolStarted(m eventMetadata, callID, toolName, workingDir string, args map[string]any) Event {
-	return Event{Type: EventToolStarted, RunID: m.runID, ChatID: m.chatID, Model: m.model, ToolStatus: ToolStatusRunning, ToolCallID: callID, ToolName: toolName, WorkingDir: workingDir, Args: args}
-}
-
-func newToolFinished(m eventMetadata, status ToolStatus, callID, toolName, workingDir string, args map[string]any, content, errMsg string) Event {
-	ev := Event{Type: EventToolFinished, RunID: m.runID, ChatID: m.chatID, Model: m.model, ToolStatus: status, ToolCallID: callID, ToolName: toolName, WorkingDir: workingDir, Args: args, Content: content}
-	if errMsg != "" {
-		ev.Error = errMsg
-	}
-	return ev
-}
-
-func newRunFinished(m eventMetadata, status RunStatus) Event {
-	return Event{Type: EventRunFinished, RunID: m.runID, ChatID: m.chatID, Model: m.model, Status: status}
-}
-
-// newMetricsEvent carries a completed chat round's usage metrics. It copies
-// the metrics so later stream responses cannot mutate the emitted event.
-func newMetricsEvent(m eventMetadata, metrics *api.Metrics) Event {
-	var copy api.Metrics
-	if metrics != nil {
-		copy = *metrics
-	}
-	return Event{Type: EventMetrics, RunID: m.runID, ChatID: m.chatID, Model: m.model, Metrics: &copy}
-}
-
-func newModelRetry(m eventMetadata, attempt int, delay time.Duration, errMsg string) Event {
-	return Event{Type: EventModelRetry, RunID: m.runID, ChatID: m.chatID, Model: m.model, Attempt: attempt, RetryDelayMs: delay.Milliseconds(), Error: errMsg}
-}
-
-func newErrorEvent(m eventMetadata, errMsg string) Event {
-	return Event{Type: EventError, RunID: m.runID, ChatID: m.chatID, Model: m.model, Error: errMsg}
-}
-
-func newCompactionProgress(m eventMetadata, tokens int) Event {
-	return Event{Type: EventCompactionProgress, RunID: m.runID, ChatID: m.chatID, Model: m.model, Tokens: tokens}
-}
-
-func newCompactionStarted(m eventMetadata, trigger CompactionTrigger) Event {
-	return Event{Type: EventCompactionStarted, RunID: m.runID, ChatID: m.chatID, Model: m.model, CompactionTrigger: trigger}
-}
-
-func newCompactionSkipped(m eventMetadata, trigger CompactionTrigger, content string) Event {
-	return Event{Type: EventCompactionSkipped, RunID: m.runID, ChatID: m.chatID, Model: m.model, CompactionTrigger: trigger, Content: content}
-}
-
-func newCompacted(m eventMetadata, messages []api.Message, trigger CompactionTrigger, content string) Event {
-	return Event{Type: EventCompacted, RunID: m.runID, ChatID: m.chatID, Model: m.model, CompactionTrigger: trigger, Content: content, Messages: messages}
+func (m EventMetadata) event(payload EventPayload) Event {
+	return Event{EventMetadata: m, Payload: payload}
 }
 
 func (s *Session) emit(event Event) error {

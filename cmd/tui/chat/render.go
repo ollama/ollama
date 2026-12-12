@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 type layout struct {
@@ -23,6 +24,10 @@ func (l layout) printBlock(text string) tea.Cmd {
 }
 
 func (m *chatModel) View() string {
+	return inlineStart + m.view()
+}
+
+func (m *chatModel) view() string {
 	l := m.layout
 	if m.overlay.fullscreen() {
 		return m.overlay.view(l)
@@ -44,18 +49,24 @@ func (m *chatModel) View() string {
 		lines = m.transcript.visibleLines(l.width, available)
 		notice = ""
 	case running:
-		lines = m.transcript.visibleLines(l.width, available)
+		suggestions := renderCompletions(m.composer.slashCompletions(m.state), m.composer.complete, l.width, max(1, available-2))
+		lines = m.transcript.visibleLines(l.width, available-len(suggestions))
 		if notice == "" {
 			notice = m.transcript.live.status
 		}
-		if notice == "" && len(lines) > 0 && len(lines) < available {
+		if len(suggestions) > 0 {
+			if m.notice == "" {
+				notice = ""
+			}
+			lines = append(lines, suggestions...)
+		} else if notice == "" && len(lines) > 0 && len(lines) < available {
 			lines = append(lines, "")
 		}
 	default:
 		lines = m.composer.completionLines(m.state, l)
 	}
 	if notice != "" {
-		lines = append(lines, chatMetaStyle.Render(ansi.Truncate(clean(notice), l.width, "…")))
+		lines = append(lines, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(notice), l.width, "…")))
 	}
 	lines = lines[max(0, len(lines)-available):]
 	lines = append(lines, box...)
@@ -76,13 +87,10 @@ func contextLabel(tokens int) string {
 
 func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	width := l.width
-	footer := clean(s.Model)
+	footer := tui.TerminalText(s.Model)
 	mode := ""
 	if s.Permissions != nil {
-		mode = s.Permissions.Mode().String()
-		if mode == "auto" && s.Reviewer == "" {
-			mode = "ask"
-		}
+		mode = s.Permissions.EffectiveMode(s.Reviewer != "").String()
 		footer += "  ·  " + mode
 	}
 	context := ""
@@ -103,7 +111,7 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 		hint = ""
 	}
 	if mode == "auto" && s.Reviewer != "" {
-		reviewer := " (" + clean(s.Reviewer) + ")"
+		reviewer := " (" + tui.TerminalText(s.Reviewer) + ")"
 		if lipgloss.Width(footer+reviewer+context) <= width {
 			footer += reviewer
 		}
@@ -126,5 +134,5 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	if mode == "full" {
 		footerStyle = chatFullAccessStyle
 	}
-	return footerStyle.Render(ansi.Truncate(clean(footer), width, "…"))
+	return footerStyle.Render(ansi.Truncate(tui.TerminalText(footer), width, "…"))
 }

@@ -19,7 +19,6 @@ type chatClipboardCopiedMsg struct {
 	chars int
 }
 
-// copyCountedCmd copies text and reports success with a character count.
 func copyCountedCmd(ctx context.Context, text string) tea.Cmd {
 	return func() tea.Msg {
 		if err := writeClipboard(ctx, text); err != nil {

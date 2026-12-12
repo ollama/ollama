@@ -2,12 +2,15 @@ package chat
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
@@ -37,7 +40,7 @@ func TestApprovalStopsOrDeniesWithoutRunning(t *testing.T) {
 			m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
 			select {
 			case a := <-msg.answer:
-				if a.Allow != (key == "y") || a.Continue != (key == "n") {
+				if a.Allowed() != (key == "y") || (a.Decision == agent.DenyAndContinue) != (key == "n") {
 					t.Errorf("%s yielded %+v", key, a)
 				}
 			default:
@@ -49,19 +52,19 @@ func TestApprovalStopsOrDeniesWithoutRunning(t *testing.T) {
 }
 
 func TestApprovalSelector(t *testing.T) {
+	const scope = "bash\x00/project\x00go test"
 	for _, tc := range []struct {
-		name            string
-		keys            []tea.KeyType
-		want            string
-		allow, remember bool
+		name     string
+		keys     []tea.KeyType
+		want     string
+		decision agent.ApprovalDecision
 	}{
-		{"once", nil, "› 1. Approve once", true, false},
-		{"remember", []tea.KeyType{tea.KeyDown}, "› 2. Always allow this command", true, true},
-		{"deny", []tea.KeyType{tea.KeyUp}, "› 3. Deny", false, false},
-		{"wrap", []tea.KeyType{tea.KeyLeft, tea.KeyTab}, "› 1. Approve once", true, false},
+		{"once", nil, "› 1. Approve once", agent.ApproveOnce},
+		{"remember", []tea.KeyType{tea.KeyDown}, "› 2. Always allow this command", agent.ApproveScopes{scope}},
+		{"deny", []tea.KeyType{tea.KeyUp}, "› 3. Deny", agent.DenyAndContinue},
+		{"wrap", []tea.KeyType{tea.KeyLeft, tea.KeyTab}, "› 1. Approve once", agent.ApproveOnce},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const scope = "bash\x00/project\x00go test"
 			msg := approvalMsg{answer: make(chan agent.Approval, 1)}
 			msg.req.AddToolCall("a", "bash", scope, map[string]any{"command": "go test"})
 			m := chatModel{layout: newLayout(60, 16), turn: testTurn(t), composer: composer{draft: draft{input: []rune("draft")}}}
@@ -77,8 +80,8 @@ func TestApprovalSelector(t *testing.T) {
 			m.key(tea.KeyMsg{Type: tea.KeyEnter})
 			select {
 			case result := <-msg.answer:
-				if result.Allow != tc.allow || result.Continue == tc.allow || result.AllowAll || tc.remember != (len(result.AllowScopes) == 1 && result.AllowScopes[0] == scope) {
-					t.Fatalf("unexpected approval: %+v", result)
+				if !reflect.DeepEqual(result.Decision, tc.decision) {
+					t.Fatalf("decision = %#v, want %#v", result.Decision, tc.decision)
 				}
 			default:
 				t.Fatal("Enter did not resolve the request")
@@ -86,8 +89,9 @@ func TestApprovalSelector(t *testing.T) {
 		})
 	}
 }
+
 func TestComposerHistoryPasteAndCompletion(t *testing.T) {
-	m := chatModel{state: State{Commands: []string{"/help", "/model", "/reviewer"}}, layout: newLayout(40, 12)}
+	m := chatModel{state: State{Commands: []Command{{Name: "/help"}, {Name: "/model"}, {Name: "/reviewer"}}}, layout: newLayout(40, 12)}
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/rev")})
 	m.key(tea.KeyMsg{Type: tea.KeyTab})
 	if string(m.composer.input) != "/reviewer" {
@@ -145,6 +149,27 @@ func TestContextInFooter(t *testing.T) {
 	}
 }
 
+func TestAutoFooterFollowsReviewerAvailability(t *testing.T) {
+	m := chatModel{layout: newLayout(100, 20), state: State{Model: "writer", Permissions: &agent.ApprovalState{}}}
+	m.state.Permissions.SetMode(agent.ApprovalModeAuto)
+	if got := stripChatANSI(m.View()); !strings.Contains(got, "·  ask") {
+		t.Fatalf("expected fallback to ask while no reviewer is available: %s", got)
+	}
+	m.state.Reviewer = "writer:local"
+	if got := stripChatANSI(m.View()); !strings.Contains(got, "auto (writer:local)") {
+		t.Fatalf("auto did not resume when reviewer became available: %s", got)
+	}
+}
+
+func TestLoadEmptyModelResetsTranscript(t *testing.T) {
+	m := chatModel{layout: newLayout(100, 20), turn: testTurn(t)}
+	m.loadTranscript([]api.Message{{Role: "assistant", Content: "last answer"}})
+	m.Update(doneMsg{reply: Reply{Action: Load(nil)}})
+	if m.transcript.lastAnswer != "" || len(m.transcript.entries) != 0 {
+		t.Fatal("loading an empty model kept the previous transcript")
+	}
+}
+
 func TestRunningComposerPreservesDraft(t *testing.T) {
 	m := chatModel{layout: newLayout(55, 12), turn: testTurn(t), transcript: transcript{live: liveResponse{status: "Working…"}}}
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("my next prompt")})
@@ -155,16 +180,16 @@ func TestRunningComposerPreservesDraft(t *testing.T) {
 		t.Fatal("started a second turn while streaming")
 	}
 	for _, event := range []agent.Event{
-		{Type: agent.EventThinkingDelta, Thinking: "Thinking about this"},
-		{Type: agent.EventMessageDelta, Content: "A response"},
-		{Type: agent.EventToolCallDetected},
-		{Type: agent.EventToolStarted, ToolName: "bash"},
-		{Type: agent.EventToolOutput, Content: strings.Repeat("line\n", 80)},
-		{Type: agent.EventCompactionStarted},
+		{Payload: &agent.ThinkingDelta{Thinking: "Thinking about this"}},
+		{Payload: &agent.MessageDelta{Content: "A response"}},
+		{Payload: &agent.ToolCallDetected{}},
+		{Payload: &agent.ToolStarted{ToolName: "bash"}},
+		{Payload: &agent.ToolOutput{Content: strings.Repeat("line\n", 80)}},
+		{Payload: &agent.CompactionStarted{}},
 	} {
 		m.Update(event)
 		if view := stripChatANSI(m.View()); !strings.Contains(view, "│ my next promp[") {
-			t.Fatalf("%s lost the draft:\n%s", event.Type, view)
+			t.Fatalf("%s lost the draft:\n%s", event.Type(), view)
 		}
 	}
 	m.Update(doneMsg{})
@@ -173,10 +198,56 @@ func TestRunningComposerPreservesDraft(t *testing.T) {
 	}
 }
 
+func TestThinkingRowsAreStyledIndependently(t *testing.T) {
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(profile)
+
+	m := chatModel{turn: testTurn(t), layout: newLayout(24, 12)}
+	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: strings.Repeat("abc", 21)}})
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "Normal answer"}})
+	for _, width := range []int{24, 35} {
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 12})
+		lines := m.transcript.live.lines
+		for _, line := range lines[:len(lines)-1] {
+			if line != chatMetaStyle.Render(ansi.Strip(line)) {
+				t.Fatalf("thinking row depends on surrounding terminal style: %q", line)
+			}
+		}
+		if got := lines[len(lines)-1]; got != "Normal answer" {
+			t.Fatalf("answer picked up thinking style: %q", got)
+		}
+	}
+}
+
+func TestRunningSlashCompletionKeepsTheTurnAndDraft(t *testing.T) {
+	worker := testTurn(t)
+	m := chatModel{turn: worker, layout: newLayout(60, 11), state: State{
+		Commands: []Command{{Name: "/model"}, {Name: "/clear"}, {Name: "/copy", Local: CopyAnswer}},
+	}}
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "Still streaming"}})
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m.key(tea.KeyMsg{Type: tea.KeyDown})
+	if view := stripChatANSI(m.View()); !strings.Contains(view, "› /clear") || !strings.Contains(view, "Still streaming") {
+		t.Fatalf("missing completion or active reply:\n%s", view)
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.turn != worker || worker.ctx.Err() != nil || string(m.composer.input) != "/clear" || m.notice == "" {
+		t.Fatal("a blocked command must leave the draft and turn intact and explain why")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyCtrlU})
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/copy")})
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(m.composer.input) != 0 || m.notice != "No response to copy" || m.turn != worker {
+		t.Fatal("copy should use the previous completed answer without replacing the turn")
+	}
+}
+
 func TestStreamingMarkdownAndComposerFitAfterResize(t *testing.T) {
 	m := chatModel{state: State{WordWrap: true}, layout: newLayout(88, 24), turn: testTurn(t)}
-	m.Update(agent.Event{Type: agent.EventMessageDelta, Content: strings.Repeat("body\n", 50) + "```go\npackage"})
-	m.Update(agent.Event{Type: agent.EventMessageDelta, Content: " main\n```\n\n**Live tail**"})
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: strings.Repeat("body\n", 50) + "```go\npackage"}})
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: " main\n```\n\n**Live tail**"}})
 	for _, size := range []tea.WindowSizeMsg{{Width: 88, Height: 24}, {Width: 32, Height: 9}} {
 		m.Update(size)
 		view := stripChatANSI(m.View())
@@ -198,12 +269,12 @@ func TestStreamingMarkdownAndComposerFitAfterResize(t *testing.T) {
 
 func TestStreamingScrollStaysAnchored(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 10), turn: testTurn(t)}
-	m.Update(agent.Event{Type: agent.EventMessageDelta, Content: "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten"})
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten"}})
 	m.key(tea.KeyMsg{Type: tea.KeyPgUp})
 	if view := stripChatANSI(m.View()); !strings.HasPrefix(view, "one\n") {
 		t.Fatal(view)
 	}
-	m.Update(agent.Event{Type: agent.EventMessageDelta, Content: "\nnew tail"})
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "\nnew tail"}})
 	if view := stripChatANSI(m.View()); !strings.HasPrefix(view, "one\n") || strings.Contains(view, "new tail") {
 		t.Fatalf("scrolled text moved while reading:\n%s", view)
 	}
@@ -219,17 +290,17 @@ func TestFastStreamRetainsTextThroughToolBoundary(t *testing.T) {
 	m := chatModel{ctx: ctx, layout: newLayout(74, 15)}
 	m.exec = func(ctx context.Context, _ Input, sink agent.EventSink, _ agent.ApprovalPrompter) (Reply, error) {
 		for _, event := range []agent.Event{
-			{Type: agent.EventMessageDelta, Content: "Before the tool"},
-			{Type: agent.EventToolCallDetected},
-			{Type: agent.EventToolStarted, ToolName: "read"},
-			{Type: agent.EventToolFinished, ToolName: "read", Content: "file text", ToolStatus: agent.ToolStatusDone},
+			{Payload: &agent.MessageDelta{Content: "Before the tool"}},
+			{Payload: &agent.ToolCallDetected{}},
+			{Payload: &agent.ToolStarted{ToolName: "read"}},
+			{Payload: &agent.ToolFinished{ToolName: "read", Content: "file text", ToolStatus: agent.ToolStatusDone}},
 		} {
 			if err := sink.Emit(event); err != nil {
 				return Reply{}, err
 			}
 		}
 		for range 4096 {
-			if err := sink.Emit(agent.Event{Type: agent.EventMessageDelta, Content: "ab"}); err != nil {
+			if err := sink.Emit(agent.Event{Payload: &agent.MessageDelta{Content: "ab"}}); err != nil {
 				return Reply{}, err
 			}
 		}
@@ -284,7 +355,11 @@ func TestApprovalPagingAndBatchScopes(t *testing.T) {
 		t.Fatal(view())
 	}
 	result := p.choose(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
-	if result == nil || strings.Join(result.AllowScopes, ",") != "cmd,file" || result.AllowAll {
+	if result == nil {
+		t.Fatal("missing decision")
+	}
+	scopes, _ := result.Decision.(agent.ApproveScopes)
+	if strings.Join(scopes, ",") != "cmd,file" {
 		t.Fatalf("%+v", result)
 	}
 	msg.req.AddToolCall("d", "home", "", nil)
@@ -304,8 +379,8 @@ func TestHiddenThinkingStaysPrivateWhenExpanded(t *testing.T) {
 		t.Fatal("loaded transcript was not restored")
 	}
 	m.transcript.expanded = true
-	m.transcript.event(agent.Event{Type: agent.EventThinkingDelta, Thinking: "private"}, m.state, m.layout)
-	m.Update(doneMsg{reply: Reply{State: state, Preview: &api.ChatRequest{Messages: msgs}}})
+	m.transcript.event(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "private"}}, m.state, m.layout)
+	m.Update(doneMsg{reply: Reply{State: state, Action: Preview{Request: api.ChatRequest{Messages: msgs}}}})
 	if strings.Contains(strings.Join(m.overlay.preview.promptDebugLines(80), "\n"), "private") || msgs[0].Thinking != "private" {
 		t.Fatal("request display exposed thinking or mutated the model's messages")
 	}
@@ -319,7 +394,7 @@ func TestHiddenThinkingStaysPrivateWhenExpanded(t *testing.T) {
 func TestToolAndPreviewEscapeControlSequences(t *testing.T) {
 	const payload = "abc\x1b[2J\a"
 	m := chatModel{layout: newLayout(80, 15)}
-	m.transcript.event(agent.Event{Type: agent.EventToolFinished, ToolName: payload, Args: map[string]any{payload: payload}, Content: payload}, m.state, m.layout)
+	m.transcript.event(agent.Event{Payload: &agent.ToolFinished{ToolName: payload, Args: map[string]any{payload: payload}, Content: payload}}, m.state, m.layout)
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
 	lines := append(m.transcript.history.lines, promptDebugMessageLines(1, api.Message{Role: "tool", Content: payload, ToolName: payload, ToolCallID: payload}, 80)...)
 	if strings.Contains(strings.Join(lines, "\n"), "\x1b[2J") || strings.Contains(strings.Join(lines, "\n"), "\a") {
@@ -438,7 +513,7 @@ func TestLiveScrollCannotHideApproval(t *testing.T) {
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
 	select {
 	case a := <-msg.answer:
-		if !a.Allow {
+		if !a.Allowed() {
 			t.Fatal("approval did not reach the turn")
 		}
 	default:
@@ -448,23 +523,92 @@ func TestLiveScrollCannotHideApproval(t *testing.T) {
 
 func TestModelPickerRefreshKeepsFocus(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 24)}
-	reply := Reply{Picker: "/model", State: State{Model: "a:local"}, Items: []tui.SelectItem{{Name: "a:local"}, {Name: "b:local"}},
+	picker := Picker{
+		Command: "/model", Title: "Select a model", Current: "a:local", Items: []tui.SelectItem{{Name: "a:local"}, {Name: "b:local"}},
 		RefreshItems: func() ([]tui.SelectItem, error) {
 			return []tui.SelectItem{{Name: "b:local"}, {Name: "a:local"}, {Name: "c:local"}}, nil
 		},
 	}
-	refresh := m.overlay.open(reply)
+	refresh := picker.apply(&m)
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("local")})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
 	m.Update(refresh())
 	if item, ok := m.overlay.picker.SelectedItem(); !ok || item.Name != "b:local" || m.overlay.picker.Filter() != "local" || !strings.Contains(m.View(), "c:local") {
 		t.Fatalf("refresh moved selection or reset the filter: %s", m.View())
 	}
-	late := m.overlay.open(reply)
+	late := picker.apply(&m)
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
-	m.overlay.open(Reply{Picker: "/think", Items: []tui.SelectItem{{Name: "auto"}}})
+	Picker{Command: "/think", Title: "Thinking mode", Items: []tui.SelectItem{{Name: "auto"}}}.apply(&m)
 	m.Update(late())
 	if item, ok := m.overlay.picker.SelectedItem(); !ok || item.Name != "auto" {
 		t.Fatalf("late model refresh replaced thinking options: %s", m.View())
+	}
+}
+
+func TestCommandPresentation(t *testing.T) {
+	s := State{Commands: []Command{
+		{Name: "/grade", Description: "Choose reviewer", Arguments: []string{"model", "default"}, Picker: "/grade model"},
+		{Name: "/close", Local: Quit},
+	}}
+	m := chatModel{state: s}
+	m.composer.insertInputRunes([]rune("/grade mo"))
+	if !m.composer.completeInput(s) || string(m.composer.input) != "/grade model" {
+		t.Fatal("missing argument completion")
+	}
+	if !s.opensPicker("/grade  model") || s.opensPicker("/grade model name") {
+		t.Fatal("only picker invocation should suppress progress")
+	}
+	m.composer.reset()
+	m.composer.insertInputRunes([]rune("/close"))
+	if _, ok := m.submit()().(tea.QuitMsg); !ok {
+		t.Fatal("local quit alias was dispatched to the worker")
+	}
+}
+
+func TestToolOutcomesSurviveHistoryGrouping(t *testing.T) {
+	var tr transcript
+	l := newLayout(96, 24)
+	for _, e := range []agent.Event{
+		{Payload: &agent.ToolFinished{ToolName: "bash", ToolStatus: agent.ToolStatusSkipped, Error: "Tool execution skipped because the run was canceled."}},
+		{Payload: &agent.ToolFinished{ToolName: "bash", ToolStatus: agent.ToolStatusDenied, Error: "The user declined this action."}},
+		{Payload: &agent.ToolFinished{ToolName: "read", ToolStatus: agent.ToolStatusDone, Content: "tool execution denied"}},
+	} {
+		tr.event(e, State{}, l)
+	}
+	if got := toolStatusLine(tr.entries[0]); !strings.Contains(got, "skipped") {
+		t.Errorf("canceled call: %q", got)
+	}
+	tr.openHistory("ctrl+o", l, true)
+	got := stripChatANSI(tr.renderTranscript(l.width))
+	if !strings.Contains(got, "Skipped a command, denied a command, and read a file") || strings.Contains(got, "Ran 1 command") {
+		t.Errorf("incorrect tool summary: %s", got)
+	}
+}
+
+func TestStreamFrameKeepsToolCallIdentity(t *testing.T) {
+	worker := testTurn(t)
+	worker.events = make(chan tea.Msg, 3)
+	output := func(id, content string) agent.Event {
+		return agent.Event{
+			EventMetadata: agent.EventMetadata{RunID: "turn"},
+			Payload:       &agent.ToolOutput{ToolCallID: id, ToolName: "bash", Content: content},
+		}
+	}
+	first := output("a", "first ")
+	second := output("a", "call")
+	boundary := output("b", "second call")
+	for _, event := range []agent.Event{first, second, boundary} {
+		if err := worker.Emit(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	frame := worker.wait()().(streamFrame)
+	got := frame.delta.Payload.(*agent.ToolOutput)
+	if got.Content != "first call" || got.ToolCallID != "a" || frame.next != boundary {
+		t.Fatalf("frame = %+v, boundary = %+v", got, frame.next)
+	}
+	if first.Payload.(*agent.ToolOutput).Content != "first " {
+		t.Fatal("display batching mutated the event seen by other sinks")
 	}
 }

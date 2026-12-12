@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 func entryHasExpandableOutput(entry chatEntry) bool {
@@ -67,23 +69,7 @@ func renderToolGroupLines(entry chatEntry, width int) []string {
 }
 
 func toolGroupChildStatusLine(entry chatEntry) string {
-	label := toolGroupChildStatusLabel(entry)
-
-	segment := renderToolStatusSegment(entry)
-	if segment == "" {
-		return boldToolInvocationName(label)
-	}
-	return fmt.Sprintf("%s %s", boldToolInvocationName(label), segment)
-}
-
-func toolGroupChildStatusLabel(entry chatEntry) string {
-	if strings.TrimSpace(entry.label) != "" {
-		return entry.label
-	}
-	if strings.TrimSpace(entry.detail) != "" {
-		return toolInvocationLabel(entry.detail, entry.args)
-	}
-	return toolEntryStatusLabel(entry)
+	return boldToolInvocationName(toolStatusLine(entry))
 }
 
 func boldToolInvocationName(label string) string {
@@ -194,78 +180,37 @@ func diffLineStyle(line string) lipgloss.Style {
 	}
 }
 
-func isToolActiveStatus(status string) bool {
-	return status == "queued" || status == "running" || status == "approval"
+func isToolActiveStatus(status agent.ToolStatus) bool {
+	return status == agent.ToolStatusRunning
 }
 
-func isToolResultStatus(status string) bool {
-	return status == "done" || status == "error" || status == "denied" || status == "disabled"
-}
-
-// renderToolStatusSegment returns the styled status text for a tool entry,
-// or "" when the entry has no status word to show (e.g. a completed or failed
-// tool, where the colored dot alone conveys the result).
-func renderToolStatusSegment(entry chatEntry) string {
-	s := toolStatusLabel(entry)
-	if s == "" {
-		return ""
+func isToolResultStatus(status agent.ToolStatus) bool {
+	switch status {
+	case agent.ToolStatusDone, agent.ToolStatusFailed, agent.ToolStatusDenied, agent.ToolStatusDisabled, agent.ToolStatusSkipped:
+		return true
 	}
-	return chatMetaStyle.Render(s)
+	return false
 }
 
 func toolStatusLine(entry chatEntry) string {
-	label := toolEntryStatusLabel(entry)
-
-	segment := renderToolStatusSegment(entry)
-	if segment == "" {
-		return label
+	label := entry.label
+	if label == "" {
+		label = toolInvocationLabel(entry.detail, entry.args)
 	}
-	return fmt.Sprintf("%s %s", label, segment)
-}
-
-func toolEntryStatusLabel(entry chatEntry) string {
-	if isShellToolName(entry.detail) {
-		switch entry.status {
-		case "approval":
-			if entry.label != "" {
-				return entry.label
-			}
-			return toolInvocationLabel(entry.detail, entry.args)
-		case "denied":
-			if entry.label != "" {
-				return entry.label + " denied"
-			}
-			return toolInvocationLabel(entry.detail, entry.args) + " denied"
-		case "queued", "running", "done", "error":
-			if entry.label != "" {
-				return entry.label
-			}
-			return toolInvocationLabel(entry.detail, entry.args)
-		}
+	switch entry.status {
+	case agent.ToolStatusDenied:
+		return label + " denied"
+	case agent.ToolStatusSkipped, agent.ToolStatusDisabled:
+		return label + " skipped"
 	}
-	if entry.status == "denied" {
-		if entry.label != "" {
-			return entry.label + " denied"
-		}
-		return toolDisplayName(entry.detail) + " denied"
-	}
-	if entry.label != "" {
-		return entry.label
-	}
-	return toolDisplayName(entry.detail)
+	return label
 }
 
 func toolGroupStatusLine(entry chatEntry) string {
-	label := entry.label
-	if label == "" || strings.HasPrefix(label, "Tool calls (") {
-		label = toolGroupSummary(entry.tools)
+	if entry.label == "" || strings.HasPrefix(entry.label, "Tool calls (") {
+		return toolGroupSummary(entry.tools)
 	}
-
-	segment := renderToolStatusSegment(entry)
-	if segment == "" {
-		return label
-	}
-	return fmt.Sprintf("%s %s", label, segment)
+	return entry.label
 }
 
 func toolGroupSummary(tools []chatEntry) string {
@@ -298,61 +243,27 @@ func toolGroupSummary(tools []chatEntry) string {
 }
 
 func toolActionForEntry(tool chatEntry) string {
-	if tool.status == "denied" {
-		if isShellToolName(tool.detail) || strings.Contains(strings.ToLower(tool.label), "bash(") || strings.Contains(strings.ToLower(tool.label), "powershell(") {
+	switch tool.status {
+	case agent.ToolStatusDenied:
+		if isShellToolName(tool.detail) {
 			return "denied_command"
 		}
 		return "denied_tool"
-	}
-	if tool.status == "disabled" {
-		if isShellToolName(tool.detail) || strings.Contains(strings.ToLower(tool.label), "bash(") || strings.Contains(strings.ToLower(tool.label), "powershell(") {
-			return "disabled_command"
+	case agent.ToolStatusDisabled, agent.ToolStatusSkipped:
+		if isShellToolName(tool.detail) {
+			return "skipped_command"
 		}
-		return "disabled_tool"
+		return "skipped_tool"
 	}
-	action := toolAction(tool.detail)
-	if action == "" {
-		action = toolAction(tool.label)
-	}
-	if action == "" {
-		action = "tool"
-	}
-	return action
-}
-
-func toolAction(name string) string {
-	name = strings.TrimSpace(strings.ToLower(name))
-	switch {
-	case isShellToolName(name):
+	switch tool.detail {
+	case "bash", "powershell":
 		return "command"
-	case strings.Contains(name, "bash") || strings.Contains(name, "powershell"):
-		return "command"
-	case strings.HasPrefix(name, "edit("):
-		return "edit"
-	case strings.HasPrefix(name, "read("):
-		return "read"
-	case strings.HasPrefix(name, "list("):
-		return "list"
-	case strings.HasPrefix(name, "web search("):
-		return "search"
-	case strings.HasPrefix(name, "web fetch("):
-		return "fetch"
-	case strings.HasPrefix(name, "skill("):
-		return "skill"
-	}
-	switch name {
-	case "edit":
-		return "edit"
-	case "read":
-		return "read"
-	case "list":
-		return "list"
+	case "read", "write", "edit", "list", "skill":
+		return tool.detail
 	case "web_search":
 		return "search"
 	case "web_fetch":
 		return "fetch"
-	case "skill":
-		return "skill"
 	default:
 		return "tool"
 	}
@@ -371,12 +282,12 @@ func toolActionPhrase(action string, count int) string {
 			return fmt.Sprintf("Denied %d tools", count)
 		}
 		return "Denied a tool"
-	case "disabled_command":
+	case "skipped_command":
 		if plural {
 			return fmt.Sprintf("Skipped %d commands", count)
 		}
 		return "Skipped a command"
-	case "disabled_tool":
+	case "skipped_tool":
 		if plural {
 			return fmt.Sprintf("Skipped %d tools", count)
 		}
@@ -386,6 +297,11 @@ func toolActionPhrase(action string, count int) string {
 			return fmt.Sprintf("Ran %d commands", count)
 		}
 		return "Ran 1 command"
+	case "write":
+		if plural {
+			return fmt.Sprintf("Wrote %d files", count)
+		}
+		return "Wrote a file"
 	case "edit":
 		if plural {
 			return fmt.Sprintf("Edited %d files", count)
@@ -450,55 +366,29 @@ func lowerInitial(s string) string {
 }
 
 func toolGroupPrefixStyle(entry chatEntry) lipgloss.Style {
-	succeeded, failed, denied := toolGroupResultCounts(entry.tools)
-	switch {
-	case succeeded > 0 && (failed > 0 || denied > 0):
+	var success, other bool
+	for _, tool := range entry.tools {
+		if tool.status == agent.ToolStatusDone {
+			success = true
+		} else {
+			other = true
+		}
+	}
+	if success && other {
 		return chatToolMixedStyle
-	case succeeded > 0:
-		return chatToolDoneStyle
-	case denied > 0 && failed == 0:
-		return toolStatusStyle("denied")
-	default:
-		return toolStatusStyle(entry.status)
 	}
+	return toolStatusStyle(entry.status)
 }
 
-func toolGroupResultCounts(tools []chatEntry) (succeeded int, failed int, denied int) {
-	for _, tool := range tools {
-		if tool.status == "denied" || tool.status == "disabled" {
-			denied++
-			continue
-		}
-		if tool.err != "" || tool.status == "error" {
-			failed++
-			continue
-		}
-		if tool.status == "done" {
-			succeeded++
-		}
-	}
-	return succeeded, failed, denied
-}
-
-func toolStatusLabel(entry chatEntry) string {
-	if entry.status == "approval" {
-		return "needs approval"
-	}
-	if entry.status == "running" || entry.status == "queued" {
-		return ""
-	}
-	return ""
-}
-
-func toolStatusStyle(status string) lipgloss.Style {
+func toolStatusStyle(status agent.ToolStatus) lipgloss.Style {
 	switch status {
-	case "queued", "running", "approval":
+	case agent.ToolStatusRunning:
 		return chatToolRunningStyle
-	case "done":
+	case agent.ToolStatusDone:
 		return chatToolDoneStyle
-	case "error":
+	case agent.ToolStatusFailed:
 		return chatErrorStyle
-	case "denied", "disabled":
+	case agent.ToolStatusDenied, agent.ToolStatusDisabled, agent.ToolStatusSkipped:
 		return chatToolMixedStyle
 	default:
 		return chatMetaStyle
@@ -562,7 +452,7 @@ func renderToolCallDetailLines(entry chatEntry, width int) []string {
 	}
 	if isShellToolName(entry.detail) {
 		if command, ok := rawStringArg(entry.args, "command"); ok {
-			return renderToolCallArgLine(shellPromptPrefix(entry.detail)+clean(command), width)
+			return renderToolCallArgLine(shellPromptPrefix(entry.detail)+tui.TerminalText(command), width)
 		}
 	}
 	switch entry.detail {
@@ -615,7 +505,7 @@ func renderToolCallArgs(args map[string]any, width int) []string {
 	for _, key := range keys {
 		value := toolArgDisplayValue(args[key])
 		if strings.Contains(value, "\n") {
-			lines = append(lines, chatMetaStyle.Render(clean(key)+":"))
+			lines = append(lines, chatMetaStyle.Render(tui.TerminalText(key)+":"))
 			lines = append(lines, indentLines(renderToolCallArgLine(value, max(20, width-2)), "  ")...)
 			continue
 		}
@@ -625,7 +515,7 @@ func renderToolCallArgs(args map[string]any, width int) []string {
 }
 
 func renderToolCallArgLine(line string, width int) []string {
-	wrapped := wrapChatText(clean(line), width)
+	wrapped := wrapChatText(tui.TerminalText(line), width)
 	for i := range wrapped {
 		wrapped[i] = chatMetaStyle.Render(wrapped[i])
 	}
@@ -652,16 +542,6 @@ func rawStringArg(args map[string]any, key string) (string, bool) {
 		return "", false
 	}
 	return value, true
-}
-
-func isDeniedToolResult(value string) bool {
-	value = strings.ToLower(strings.TrimSpace(value))
-	return strings.Contains(value, "tool execution denied") ||
-		strings.Contains(value, "tool approval canceled")
-}
-
-func isDisabledToolResult(value string) bool {
-	return strings.Contains(strings.ToLower(strings.TrimSpace(value)), "tool execution disabled")
 }
 
 func groupCompletedToolEntries(entries []chatEntry, detected ...chatEntry) []chatEntry {
@@ -703,9 +583,6 @@ func groupCompletedToolEntries(entries []chatEntry, detected ...chatEntry) []cha
 			startedAt:  firstToolStartedAt(tools),
 			finishedAt: lastToolFinishedAt(tools),
 			tools:      tools,
-		}
-		if group.status == "error" {
-			group.err = "one or more tool calls failed"
 		}
 		grouped = append(grouped, newChatEntry(group))
 	}
@@ -781,20 +658,6 @@ func toolSummaryEntries(tools []chatEntry, detected []chatEntry, visible map[str
 	return summary
 }
 
-func entryHasActiveTool(entry chatEntry) bool {
-	switch entry.role {
-	case "tool":
-		return isToolActiveStatus(entry.status)
-	case "tool_group":
-		for _, tool := range entry.tools {
-			if isToolActiveStatus(tool.status) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func flattenToolHistory(entries []chatEntry) []chatEntry {
 	var tools []chatEntry
 	for _, entry := range entries {
@@ -808,27 +671,21 @@ func flattenToolHistory(entries []chatEntry) []chatEntry {
 	return tools
 }
 
-func aggregateToolStatus(tools []chatEntry) string {
-	denied := false
-	active := false
+func aggregateToolStatus(tools []chatEntry) agent.ToolStatus {
+	status := agent.ToolStatusDone
 	for _, tool := range tools {
-		if tool.err != "" || tool.status == "error" {
-			return "error"
-		}
-		if tool.status == "denied" {
-			denied = true
-		}
-		if isToolActiveStatus(tool.status) {
-			active = true
+		switch tool.status {
+		case agent.ToolStatusFailed:
+			return agent.ToolStatusFailed
+		case agent.ToolStatusDenied:
+			status = agent.ToolStatusDenied
+		case agent.ToolStatusSkipped, agent.ToolStatusDisabled:
+			if status == agent.ToolStatusDone {
+				status = tool.status
+			}
 		}
 	}
-	if denied {
-		return "denied"
-	}
-	if active {
-		return "running"
-	}
-	return "done"
+	return status
 }
 
 func firstToolStartedAt(tools []chatEntry) time.Time {

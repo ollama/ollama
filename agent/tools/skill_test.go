@@ -14,7 +14,7 @@ import (
 func TestSkillLoadsCoreCatalogWithApproval(t *testing.T) {
 	catalog := testSkillCatalog(t)
 	tool := &Skill{Catalog: catalog}
-	if !agent.ToolRequiresApproval(tool, map[string]any{"name": "release-notes"}) {
+	if !tool.RequiresApproval(map[string]any{"name": "release-notes"}, "") {
 		t.Fatal("model-initiated skill loading should require approval")
 	}
 	result, err := tool.Execute(context.Background(), agent.ToolContext{}, map[string]any{"name": "release-notes"})
@@ -32,8 +32,8 @@ func TestModelSkillLoadRequiresApproval(t *testing.T) {
 		wantPrompts int
 		wantResult  string
 	}{
-		{name: "rejected", approval: agent.Approval{Reason: "Skill loading denied."}, prompt: true, wantCalls: 1, wantPrompts: 1, wantResult: "Skill loading denied."},
-		{name: "approved", approval: agent.Approval{Allow: true}, prompt: true, wantCalls: 2, wantPrompts: 1, wantResult: "Use concise bullets."},
+		{name: "rejected", approval: agent.Approval{Decision: agent.Deny, Reason: "Skill loading denied."}, prompt: true, wantCalls: 1, wantPrompts: 1, wantResult: "Skill loading denied."},
+		{name: "approved", approval: agent.Approval{Decision: agent.ApproveOnce}, prompt: true, wantCalls: 2, wantPrompts: 1, wantResult: "Use concise bullets."},
 		{name: "headless denied", wantCalls: 1, wantResult: "Tool execution requires approval"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

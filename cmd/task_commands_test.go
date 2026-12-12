@@ -146,12 +146,22 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	if session.reviewer() != "independent:local" {
 		t.Error("reviewer did not survive switch")
 	}
-	execute("/reviewer default")
-	if session.reviewer() != "" {
-		t.Error("stale reviewer after reset")
+	reset := execute("/reviewer default")
+	if session.reviewer() != "" || !strings.Contains(reset.Text, "Approval mode: ask") {
+		t.Errorf("reviewer reset without eligible local model: %q", reset.Text)
+	}
+	if got := execute("/compact").Text; got != "Context compacted" {
+		t.Fatalf("compaction: %q", got)
+	}
+	<-prompts // the summarization request
+	if !slices.ContainsFunc(session.conversation.prompt, func(m api.Message) bool {
+		summary, ok := agent.CompactionSummaryContent(m)
+		return ok && strings.Contains(summary, "ok")
+	}) {
+		t.Fatal("compaction did not replace the working context")
 	}
 	execute("/save saved")
-	if saved := <-saves; len(saved.Messages) != 5 || saved.Messages[0].Content != "original" {
+	if saved := <-saves; len(saved.Messages) != 5 || saved.Messages[0].Content != "original" || saved.Messages[3].Content != "continue" {
 		t.Fatalf("save includes prompt or missing messages: %+v", saved.Messages)
 	}
 	execute("/clear")
@@ -171,7 +181,7 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 		t.Fatalf("saved conversation after /clear: %+v", saved.Messages)
 	}
 	execute("/load saved")
-	if len(session.messages) != 1 || session.messages[0].Content != "original" {
+	if len(session.conversation.prompt) != 1 || session.conversation.prompt[0].Content != "original" {
 		t.Fatal("load did not reset messages")
 	}
 	execute("/set parameter temperature 0.3")
@@ -185,7 +195,7 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 
 func TestTaskToolsAndWorkspacePromptAreOptIn(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("project instruction"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("project instruction"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	session := taskSession{dir: dir, window: 8192, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
@@ -213,15 +223,17 @@ func TestTaskImportAndInvokeSkill(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("OLLAMA_SKILLS", filepath.Join(home, "destination"))
 	dir := filepath.Join(home, ".codex", "skills", "release-notes")
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: release-notes\ndescription: Write release notes.\n---\nKeep it short."), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: release-notes\ndescription: Write release notes.\n---\nKeep it short."), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	session := taskSession{dir: t.TempDir(), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
 	reply, err := session.execute(t.Context(), chatui.Input{Text: "/skills import codex"}, nil, nil)
-	if err != nil || !slices.Contains(reply.State.Commands, "/release-notes") {
+	if err != nil || !slices.ContainsFunc(reply.State.Commands, func(c chatui.Command) bool {
+		return c.Name == "/release-notes" && c.Description == "Write release notes."
+	}) {
 		t.Fatalf("%q: %v", reply.Text, err)
 	}
 	for _, tc := range []struct{ in, skill, prompt string }{
@@ -234,5 +246,28 @@ func TestTaskImportAndInvokeSkill(t *testing.T) {
 		if got != tc.skill || prompt != tc.prompt {
 			t.Errorf("%q got %q, %q", tc.in, got, prompt)
 		}
+	}
+}
+
+func TestTaskCommandCatalog(t *testing.T) {
+	s := taskSession{info: &api.ShowResponse{}}
+	help, err := s.execute(t.Context(), chatui.Input{Text: "/?"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, c := range help.State.Commands {
+		if names[c.Name] || c.Description == "" || !slices.Contains(strings.Fields(help.Text), c.Name) {
+			t.Errorf("duplicate or undocumented command %q", c.Name)
+		}
+		names[c.Name] = true
+	}
+	for _, c := range s.commands() {
+		if (c.local != 0) == (c.run != nil) {
+			t.Errorf("%s must have exactly one command handler", c.name)
+		}
+	}
+	if !names["/new"] || !names["/quit"] || !names["/exit"] {
+		t.Error("missing compatibility aliases")
 	}
 }

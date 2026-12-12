@@ -33,8 +33,6 @@ var (
 	chatBlankCursorStyle = lipgloss.NewStyle().
 				Faint(true)
 
-	chatNotificationStyle = chatMetaStyle
-
 	chatUserStyle = lipgloss.NewStyle()
 
 	chatUserBlockStyle = lipgloss.NewStyle().
@@ -69,9 +67,6 @@ var (
 	chatToolDoneStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color(chatAnsiGreen))
 
-	// chatToolMixedStyle marks a tool group with both succeeded and failed
-	// calls (partial success). Amber/orange is distinct from green (success),
-	// red (failure), and yellow (running).
 	chatToolMixedStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("208"))
 
@@ -101,8 +96,6 @@ var (
 				Foreground(lipgloss.AdaptiveColor{Light: "#9f5f5f", Dark: "#b87373"})
 
 	chatCommandNameStyle = lipgloss.NewStyle()
-
-	chatPickerTextStyle = lipgloss.NewStyle()
 
 	chatPickerTitleStyle = lipgloss.NewStyle().
 				Bold(true)

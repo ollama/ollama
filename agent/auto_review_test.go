@@ -37,17 +37,17 @@ func TestValidateAutoReviewDecision(t *testing.T) {
 
 func TestAutoReviewDecisionApproval(t *testing.T) {
 	allow := autoReviewDecision{RiskLevel: "low", Outcome: "allow", Rationale: "routine"}
-	if !allow.approval().Allow {
+	if !allow.approval().Allowed() {
 		t.Fatal("low-risk allow should allow")
 	}
 
 	critical := autoReviewDecision{RiskLevel: "critical", Outcome: "allow", Rationale: "wipes the repo"}
-	if critical.approval().Allow {
+	if critical.approval().Allowed() {
 		t.Fatal("critical risk must never auto-run")
 	}
 
 	deny := autoReviewDecision{RiskLevel: "high", Outcome: "deny", Rationale: "exfiltrates secrets"}.approval()
-	if deny.Allow {
+	if deny.Allowed() {
 		t.Fatal("deny outcome should deny")
 	}
 	if !strings.Contains(deny.Reason, "exfiltrates secrets") {
@@ -99,7 +99,7 @@ func TestAutoReviewerGradesWithModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review should not error: %v", err)
 	}
-	if approval.Allow {
+	if approval.Allowed() {
 		t.Fatal("force push should be denied")
 	}
 	if !strings.Contains(approval.Reason, "shared history") {
@@ -143,7 +143,7 @@ func TestAutoReviewerRequestsLowestThinkLevel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review should not error: %v", err)
 	}
-	if !approval.Allow {
+	if !approval.Allowed() {
 		t.Fatal("build should be allowed")
 	}
 	if len(client.requests) != 1 {
@@ -176,7 +176,7 @@ func TestAutoReviewerFallsBackAndCachesWhenThinkLowRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review should retry with a default request: %v", err)
 	}
-	if approval.Allow {
+	if approval.Allowed() {
 		t.Fatal("force push should be denied")
 	}
 	if len(client.requests) != 2 {
@@ -189,8 +189,6 @@ func TestAutoReviewerFallsBackAndCachesWhenThinkLowRejected(t *testing.T) {
 		t.Fatalf("retry should use the default think behavior, got %#v", client.requests[1].Think)
 	}
 
-	// The rejection is cached in memory: later reviews of the same model
-	// skip the think-low request entirely.
 	cached := &scriptedCompactionClient{responses: [][]api.ChatResponse{
 		{decisionResponse("allow", "low", "ordinary build")},
 	}}
@@ -199,7 +197,7 @@ func TestAutoReviewerFallsBackAndCachesWhenThinkLowRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cached model should grade without think low: %v", err)
 	}
-	if !approval.Allow {
+	if !approval.Allowed() {
 		t.Fatal("cached review should allow an ordinary build")
 	}
 	if len(cached.requests) != 1 {
@@ -234,13 +232,11 @@ func TestAutoReviewerDoesNotCacheOtherErrors(t *testing.T) {
 		t.Fatalf("non-think errors should not retry, got %d calls", len(client.requests))
 	}
 
-	// Only think rejections are cached, so the next review still asks for
-	// the lowest think level.
 	approval, err := reviewer.Review(context.Background(), req)
 	if err != nil {
 		t.Fatalf("second review should grade: %v", err)
 	}
-	if !approval.Allow {
+	if !approval.Allowed() {
 		t.Fatal("second review should allow")
 	}
 	if len(client.requests) != 2 {
@@ -264,7 +260,7 @@ func TestAutoReviewerAllows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review should not error: %v", err)
 	}
-	if !approval.Allow {
+	if !approval.Allowed() {
 		t.Fatal("allow decision should allow")
 	}
 }
@@ -284,10 +280,10 @@ func TestAutoReviewerTextFallback(t *testing.T) {
 		Calls:      []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "go test ./..."}}},
 	}
 
-	if approval, err := reviewer.Review(context.Background(), req); err != nil || !approval.Allow {
+	if approval, err := reviewer.Review(context.Background(), req); err != nil || !approval.Allowed() {
 		t.Fatalf("full text decision should allow, got %+v, %v", approval, err)
 	}
-	if approval, err := reviewer.Review(context.Background(), req); err != nil || !approval.Allow {
+	if approval, err := reviewer.Review(context.Background(), req); err != nil || !approval.Allowed() {
 		t.Fatalf("compact text allow should allow, got %+v, %v", approval, err)
 	}
 	if _, err := reviewer.Review(context.Background(), req); err == nil {
@@ -338,7 +334,6 @@ func (p recordingPrompter) PromptApproval(_ context.Context, req ApprovalRequest
 	return p.approval, nil
 }
 
-// cancelingPrompter cancels the run while the human prompt is open.
 type cancelingPrompter struct{ cancel context.CancelFunc }
 
 func (p cancelingPrompter) PromptApproval(ctx context.Context, _ ApprovalRequest) (Approval, error) {
@@ -354,10 +349,10 @@ func TestAutoReviewPrompterModes(t *testing.T) {
 		state := &ApprovalState{}
 		state.SetMode(ApprovalModeReview)
 		called := false
-		next := recordingPrompter{called: &called, approval: Approval{Allow: true}}
+		next := recordingPrompter{called: &called, approval: Approval{Decision: ApproveOnce}}
 		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{}, State: state, Next: next}
 		approval, err := prompter.PromptApproval(context.Background(), req)
-		if err != nil || !approval.Allow || !called {
+		if err != nil || !approval.Allowed() || !called {
 			t.Fatalf("review mode should delegate to next, got %+v, %v, called=%v", approval, err, called)
 		}
 	})
@@ -366,13 +361,13 @@ func TestAutoReviewPrompterModes(t *testing.T) {
 		state := &ApprovalState{}
 		state.SetMode(ApprovalModeAuto)
 		called := false
-		next := recordingPrompter{called: &called, approval: Approval{Allow: true}}
+		next := recordingPrompter{called: &called, approval: Approval{Decision: ApproveOnce}}
 		client := &fakeClient{responses: [][]api.ChatResponse{
 			{decisionResponse("allow", "low", "requested test run")},
 		}}
 		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next}
 		approval, err := prompter.PromptApproval(context.Background(), req)
-		if err != nil || !approval.Allow {
+		if err != nil || !approval.Allowed() {
 			t.Fatalf("auto mode should allow on allow decision, got %+v, %v", approval, err)
 		}
 		if called {
@@ -384,10 +379,10 @@ func TestAutoReviewPrompterModes(t *testing.T) {
 		state := &ApprovalState{}
 		state.SetMode(ApprovalModeAuto)
 		called := false
-		next := recordingPrompter{called: &called, approval: Approval{Allow: false, Reason: "human denied"}}
-		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{}, State: state, Next: next}
+		next := recordingPrompter{called: &called, approval: Approval{Decision: Deny, Reason: "human denied"}}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Model: "broken"}, State: state, Next: next}
 		approval, err := prompter.PromptApproval(context.Background(), req)
-		if err != nil || approval.Allow || !called {
+		if err != nil || approval.Allowed() || !called {
 			t.Fatalf("grader failure should delegate to next, got %+v, %v, called=%v", approval, err, called)
 		}
 	})
@@ -395,28 +390,28 @@ func TestAutoReviewPrompterModes(t *testing.T) {
 	t.Run("grader failure denies when headless", func(t *testing.T) {
 		state := &ApprovalState{}
 		state.SetMode(ApprovalModeAuto)
-		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{}, State: state, DenyOnFailure: true}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Model: "broken"}, State: state}
 		approval, err := prompter.PromptApproval(context.Background(), req)
-		if err != nil || approval.Allow {
-			t.Fatalf("grader failure with DenyOnFailure should deny, got %+v, %v", approval, err)
+		if err != nil || approval.Allowed() {
+			t.Fatalf("grader failure should deny, got %+v, %v", approval, err)
 		}
 		if !strings.Contains(approval.Reason, "Auto review failed") {
 			t.Fatalf("deny reason should explain the failure, got %q", approval.Reason)
 		}
 	})
 
-	t.Run("deny escalates to next when enabled", func(t *testing.T) {
+	t.Run("noncritical deny asks the human", func(t *testing.T) {
 		state := &ApprovalState{}
 		state.SetMode(ApprovalModeAuto)
 		called := false
 		var got ApprovalRequest
-		next := recordingPrompter{called: &called, request: &got, approval: Approval{Allow: true}}
+		next := recordingPrompter{called: &called, request: &got, approval: Approval{Decision: ApproveOnce}}
 		client := &fakeClient{responses: [][]api.ChatResponse{
 			{decisionResponse("deny", "high", "force pushing rewrites shared history")},
 		}}
-		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next, EscalateDeny: true}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next}
 		approval, err := prompter.PromptApproval(context.Background(), req)
-		if err != nil || !approval.Allow {
+		if err != nil || !approval.Allowed() {
 			t.Fatalf("escalated deny should follow the human decision, got %+v, %v", approval, err)
 		}
 		if !called {
@@ -438,7 +433,7 @@ func TestAutoReviewPrompterModes(t *testing.T) {
 		client := &fakeClient{responses: [][]api.ChatResponse{
 			{decisionResponse("deny", "high", "out of scope")},
 		}}
-		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next, EscalateDeny: true}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next}
 		if _, err := prompter.PromptApproval(ctx, req); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled human prompt should surface the cancel, got %v", err)
 		}
@@ -448,35 +443,17 @@ func TestAutoReviewPrompterModes(t *testing.T) {
 		state := &ApprovalState{}
 		state.SetMode(ApprovalModeAuto)
 		called := false
-		next := recordingPrompter{called: &called, approval: Approval{Allow: true}}
+		next := recordingPrompter{called: &called, approval: Approval{Decision: ApproveOnce}}
 		client := &fakeClient{responses: [][]api.ChatResponse{
 			{decisionResponse("deny", "critical", "wipes the repo")},
 		}}
-		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next, EscalateDeny: true}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next}
 		approval, err := prompter.PromptApproval(context.Background(), req)
-		if err != nil || approval.Allow {
+		if err != nil || approval.Allowed() {
 			t.Fatalf("critical deny should stay final, got %+v, %v", approval, err)
 		}
 		if called {
 			t.Fatal("critical deny should not escalate")
-		}
-	})
-
-	t.Run("deny stays final without escalation", func(t *testing.T) {
-		state := &ApprovalState{}
-		state.SetMode(ApprovalModeAuto)
-		called := false
-		next := recordingPrompter{called: &called, approval: Approval{Allow: true}}
-		client := &fakeClient{responses: [][]api.ChatResponse{
-			{decisionResponse("deny", "high", "out of scope")},
-		}}
-		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, Next: next}
-		approval, err := prompter.PromptApproval(context.Background(), req)
-		if err != nil || approval.Allow {
-			t.Fatalf("deny without EscalateDeny should stay final, got %+v, %v", approval, err)
-		}
-		if called {
-			t.Fatal("deny without EscalateDeny should not consult next")
 		}
 	})
 
@@ -486,13 +463,12 @@ func TestAutoReviewPrompterModes(t *testing.T) {
 		client := &fakeClient{responses: [][]api.ChatResponse{
 			{decisionResponse("deny", "high", "out of scope")},
 		}}
-		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state, EscalateDeny: true}
+		prompter := AutoReviewPrompter{Reviewer: &AutoReviewer{Client: client, Model: "m"}, State: state}
 		approval, err := prompter.PromptApproval(context.Background(), req)
-		if err != nil || approval.Allow {
+		if err != nil || approval.Allowed() {
 			t.Fatalf("deny without Next should stay final, got %+v, %v", approval, err)
 		}
 	})
-
 }
 
 func TestApprovalStateModes(t *testing.T) {
@@ -520,6 +496,20 @@ func TestApprovalStateModes(t *testing.T) {
 	state.Set(false, nil)
 	if state.Mode() != ApprovalModeReview {
 		t.Fatal("Set should reset to review mode")
+	}
+}
+
+func TestEffectiveModeTracksReviewerAvailability(t *testing.T) {
+	var state ApprovalState
+	state.SetMode(ApprovalModeAuto)
+	if state.EffectiveMode(false) != ApprovalModeReview || state.EffectiveMode(true) != ApprovalModeAuto {
+		t.Fatal("Auto should ask while the reviewer is unavailable and resume when it returns")
+	}
+	if state.Cycle(false) != ApprovalModeFull || state.EffectiveMode(false) != ApprovalModeFull {
+		t.Fatal("cycling from Ask with no eligible reviewer should grant Full")
+	}
+	if state.Cycle(true) != ApprovalModeReview || state.EffectiveMode(true) != ApprovalModeReview {
+		t.Fatal("cycling from Full should ask even when a reviewer is available")
 	}
 }
 
@@ -567,7 +557,7 @@ func TestSessionEmitsApprovalReviewedEvent(t *testing.T) {
 	registry := &Registry{}
 	registry.Register(namedApprovalTestTool{name: "needs-approval"})
 	review := &ReviewDecision{Model: "grader", Outcome: "allow", Risk: "low", Rationale: "requested edit", Calls: 1}
-	prompter := &recordingApprovalPrompter{results: []Approval{{Allow: true, Review: review}}}
+	prompter := &recordingApprovalPrompter{results: []Approval{{Decision: ApproveOnce, Review: review}}}
 	events := &recordingEventSink{}
 	session := &Session{
 		Client:           client,
@@ -585,13 +575,13 @@ func TestSessionEmitsApprovalReviewedEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var reviewEvents []Event
-	var firstToolStarted = -1
+	var reviewEvents []*ApprovalReviewed
+	firstToolStarted := -1
 	for i, event := range events.events {
-		if event.Type == EventApprovalReviewed {
-			reviewEvents = append(reviewEvents, event)
+		if reviewed, ok := event.Payload.(*ApprovalReviewed); ok {
+			reviewEvents = append(reviewEvents, reviewed)
 		}
-		if event.Type == EventToolStarted && firstToolStarted < 0 {
+		if event.Type() == EventToolStarted && firstToolStarted < 0 {
 			firstToolStarted = i
 		}
 	}
@@ -603,7 +593,7 @@ func TestSessionEmitsApprovalReviewedEvent(t *testing.T) {
 		t.Fatalf("review event payload = %+v", got)
 	}
 	for i, event := range events.events {
-		if event.Type == EventApprovalReviewed && firstToolStarted >= 0 && i > firstToolStarted {
+		if event.Type() == EventApprovalReviewed && firstToolStarted >= 0 && i > firstToolStarted {
 			t.Fatal("approval_reviewed should be emitted before tool_started")
 		}
 	}

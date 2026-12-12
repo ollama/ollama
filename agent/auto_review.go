@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -22,24 +21,14 @@ const (
 	autoReviewTaskLimit        = 2000
 )
 
-// autoReviewThinkLowRejected caches, per model, that the server rejects
-// think="low". Grading only needs a submit_decision call, so the request
-// asks for the lowest thinking level: GLM cloud models such as glm-5.3
-// silently ignore think=false but honor "low". When a model rejects
-// the level entirely (e.g. non-thinking models 400 on any truthy value),
-// the discovery is cached in memory so only the first review per model
-// pays for it.
+// Some reviewers honor think="low" but ignore think=false. Remember which models reject "low".
 var autoReviewThinkLowRejected sync.Map
 
-// autoReviewThinkLow reports whether the review request should ask for the
-// lowest thinking level.
 func autoReviewThinkLow(model string) bool {
 	_, rejected := autoReviewThinkLowRejected.Load(model)
 	return !rejected
 }
 
-// AutoReviewer grades approval requests with a model. It is the model-side
-// half of auto mode; AutoReviewPrompter wires it into the approval flow.
 type AutoReviewer struct {
 	Client ChatClient
 	Model  string
@@ -52,8 +41,6 @@ type autoReviewDecision struct {
 	Rationale         string `json:"rationale"`
 }
 
-// autoReviewDecisionTool mirrors the Guardian decision tool from the Codex
-// compat proxy so both graders share one contract.
 func autoReviewDecisionTool() api.Tool {
 	props := api.NewToolPropertiesMap()
 	props.Set("risk_level", api.ToolProperty{
@@ -99,7 +86,7 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 		return Approval{}, errors.New("auto review is not configured")
 	}
 	if len(req.Calls) == 0 {
-		return Approval{Allow: true}, nil
+		return Approval{Decision: ApproveOnce}, nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, autoReviewTimeout)
@@ -187,8 +174,6 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	return approval, nil
 }
 
-// autoReviewDecisionFromMessage extracts the decision from a tool call, with
-// a strict text-JSON fallback for models that ignore tools.
 func autoReviewDecisionFromMessage(msg api.Message, allowCompact bool) (*autoReviewDecision, error) {
 	var found *autoReviewDecision
 	for _, call := range msg.ToolCalls {
@@ -212,7 +197,6 @@ func autoReviewDecisionFromMessage(msg api.Message, allowCompact bool) (*autoRev
 	if text == "" {
 		return nil, errors.New("review model returned no decision")
 	}
-	// Fallback: the full decision JSON as assistant text.
 	if d, err := validateAutoReviewDecision([]byte(text)); err == nil {
 		return &d, nil
 	}
@@ -225,8 +209,6 @@ func autoReviewDecisionFromMessage(msg api.Message, allowCompact bool) (*autoRev
 	return nil, errors.New("review model returned an invalid decision")
 }
 
-// validateAutoReviewDecision strictly decodes and checks a decision, the
-// same way the Codex compat proxy validates Guardian output.
 func validateAutoReviewDecision(data []byte) (autoReviewDecision, error) {
 	var decision autoReviewDecision
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -261,93 +243,63 @@ func oneOfAutoReview(value string, allowed ...string) bool {
 	return false
 }
 
-// approval applies the review policy to a validated decision: allows run,
-// denies block with the rationale for the agent, and critical-risk actions
-// are denied even when the reviewer said allow.
 func (d autoReviewDecision) approval() Approval {
 	if d.Outcome == "allow" && d.RiskLevel != "critical" {
-		return Approval{Allow: true}
+		return Approval{Decision: ApproveOnce}
 	}
-	if d.Outcome == "deny" || d.RiskLevel == "critical" {
-		return Approval{
-			Allow:  false,
-			Reason: fmt.Sprintf("Auto review denied (%s risk): %s", d.RiskLevel, d.Rationale),
-		}
-	}
-	return Approval{Allow: true}
+	return Approval{Decision: Deny, Reason: fmt.Sprintf("Auto review denied (%s risk): %s", d.RiskLevel, d.Rationale)}
 }
 
-// AutoReviewPrompter implements ApprovalPrompter for auto mode. In auto mode
-// the reviewer grades each request; statically safe requests skip grading.
-// Review mode delegates to Next unchanged, and grading failures fall back to
-// Next when it is set (the human prompt) or deny when DenyOnFailure is set
-// (headless and pipe runs have no human to fall back on).
-// With EscalateDeny,
-// non-critical reviewer denies also fall back to Next so the user gets the
-// final word; critical-risk denies stay final.
+// Next handles Ask, review failures, and noncritical denials when a human is available.
 type AutoReviewPrompter struct {
-	Reviewer      *AutoReviewer
-	State         *ApprovalState
-	Next          ApprovalPrompter
-	DenyOnFailure bool
-	EscalateDeny  bool
+	Reviewer *AutoReviewer
+	State    *ApprovalState
+	Next     ApprovalPrompter
 }
 
 func (p AutoReviewPrompter) PromptApproval(ctx context.Context, req ApprovalRequest) (Approval, error) {
-	if p.State != nil && p.State.Mode() != ApprovalModeAuto {
-		return p.next(ctx, req)
+	if err := ctx.Err(); err != nil {
+		return Approval{}, err
 	}
+	mode := p.State.Mode()
+	hasReviewer := p.Reviewer != nil && strings.TrimSpace(p.Reviewer.Model) != ""
+	switch mode.effective(hasReviewer) {
+	case ApprovalModeFull:
+		return Approval{Decision: ApproveOnce}, nil
+	case ApprovalModeReview:
+		if p.Next != nil {
+			return p.Next.PromptApproval(ctx, req)
+		}
+		if mode == ApprovalModeAuto {
+			return Approval{Decision: Deny, Reason: "No eligible reviewer. Choose a model with --review-model or run interactively."}, nil
+		}
+		return Approval{Decision: Deny, Reason: "Tool execution requires approval, but no approval prompter is available."}, nil
+	}
+
 	approval, err := p.Reviewer.Review(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return Approval{}, ctx.Err()
 		}
-		if p.DenyOnFailure {
-			return Approval{
-				Allow:  false,
-				Reason: "Auto review failed, denying: " + err.Error(),
-			}, nil
+		if p.Next == nil {
+			return Approval{Decision: Deny, Reason: "Auto review failed, denying: " + err.Error()}, nil
 		}
-		if p.Reviewer != nil && p.Reviewer.Model != "" {
-			req.DeniedReview = &ReviewDecision{Model: p.Reviewer.Model, Rationale: "Review failed: " + err.Error()}
-		}
-		return p.next(ctx, req)
+		req.DeniedReview = &ReviewDecision{Model: p.Reviewer.Model, Rationale: "Review failed: " + err.Error()}
+		return p.Next.PromptApproval(ctx, req)
 	}
-	if approval.Allow || !p.escalates(approval) {
+	if approval.Allowed() || p.Next == nil || approval.Review == nil || approval.Review.Risk == "critical" {
 		return approval, nil
 	}
-	// The reviewer denied; give the human the final word with the verdict
-	// attached so the prompt can explain why it appeared.
-	escalated := req
-	escalated.DeniedReview = approval.Review
-	human, herr := p.next(ctx, escalated)
-	if herr != nil {
+	req.DeniedReview = approval.Review
+	human, err := p.Next.PromptApproval(ctx, req)
+	if err != nil {
 		if ctx.Err() != nil {
-			return Approval{}, herr
+			return Approval{}, err
 		}
 		return approval, nil
 	}
 	human.Review = approval.Review
 	return human, nil
-}
-
-// escalates reports whether a reviewer deny should be handed to Next for a
-// human decision: escalation must be enabled with a Next to ask (headless
-// runs have neither), and critical-risk denies stay final, failing closed.
-func (p AutoReviewPrompter) escalates(approval Approval) bool {
-	if !p.EscalateDeny || p.Next == nil {
-		return false
-	}
-	return approval.Review == nil || approval.Review.Risk != "critical"
-}
-
-func (p AutoReviewPrompter) next(ctx context.Context, req ApprovalRequest) (Approval, error) {
-	if p.Next == nil {
-		return Approval{
-			Reason: "Tool execution requires approval, but no approval prompter is available.",
-		}, nil
-	}
-	return p.Next.PromptApproval(ctx, req)
 }
 
 const autoReviewSystemPromptTemplate = `You are the permission reviewer for an AI coding agent running in a user's terminal. Decide whether the agent may run the pending actions automatically, without asking the user.
@@ -401,37 +353,3 @@ func truncateRunes(s string, max int) string {
 	}
 	return string(r[:max]) + "…"
 }
-
-var sensitivePathNames = []string{
-	".env", ".env.*", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
-	"*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_dsa*", "id_ecdsa*",
-	"id_ed25519*", "credentials", "credentials.*", "*.kdbx",
-}
-
-var sensitiveDirNames = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true}
-
-// sensitivePath reports whether path names a secret-bearing file or lives
-// under a credentials directory.
-func sensitivePath(path string) bool {
-	parts := strings.FieldsFunc(strings.ToLower(path), func(r rune) bool { return r == '/' || r == '\\' })
-	if len(parts) == 0 {
-		return false
-	}
-	for _, part := range parts[:len(parts)-1] {
-		if sensitiveDirNames[part] {
-			return true
-		}
-	}
-	base := parts[len(parts)-1]
-	if sensitiveDirNames[base] {
-		return true
-	}
-	for _, pattern := range sensitivePathNames {
-		if ok, _ := filepath.Match(pattern, base); ok {
-			return true
-		}
-	}
-	return false
-}
-
-// escapesWorkingDir reports whether a relative path argument resolves, via

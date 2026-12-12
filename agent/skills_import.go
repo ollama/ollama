@@ -11,8 +11,7 @@ import (
 	"strings"
 )
 
-// SkillImportResult describes one import attempt. Failed skills do not prevent
-// other valid skills in the same source root from being imported.
+// SkillImportResult includes individual failures so other skills can still be imported.
 type SkillImportResult struct {
 	Source      string
 	SourceDir   string
@@ -22,17 +21,12 @@ type SkillImportResult struct {
 	Failures    []SkillImportFailure
 }
 
-// SkillImportFailure identifies a source skill that was deliberately skipped.
-// The destination is never changed for a failed skill.
 type SkillImportFailure struct {
 	Name string
 	Err  error
 }
 
-// ImportSkills imports skills from a conventional coding-agent source into the
-// canonical Ollama skills directory. Supported sources are codex and claude.
-// Existing skills are left untouched. An identical directory is reported
-// as existing and a differing one is reported as a conflict.
+// ImportSkills keeps existing directories intact and reports differing contents as a conflict.
 func ImportSkills(source string) (SkillImportResult, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

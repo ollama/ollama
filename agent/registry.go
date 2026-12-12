@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/ollama/ollama/api"
 )
@@ -11,19 +12,14 @@ import (
 type ToolContext struct {
 	Output     func(string)
 	WorkingDir string
-	// SupportsImages reports whether the active model accepts image input.
-	// Tools that can return image data (e.g. read on an image file) should
-	// only attach it when set.
+	// Only attach image data when the active model accepts it.
 	SupportsImages bool
-	// ToolCallID is the ID of the call being executed, set by the session.
-	ToolCallID string
+	ToolCallID     string
 }
 type ToolResult struct {
 	Content    string
 	WorkingDir string
-	// Images carries image data returned by the tool. It is attached to the
-	// tool result message so vision-capable models can see it.
-	Images []api.ImageData
+	Images     []api.ImageData
 }
 
 type Tool interface {
@@ -31,22 +27,9 @@ type Tool interface {
 	Description() string
 	Schema() api.ToolFunction
 	Execute(context.Context, ToolContext, map[string]any) (ToolResult, error)
-}
-
-type ApprovalRequired interface {
-	RequiresApproval(map[string]any) bool
-}
-
-// ScopedTool is implemented by tools that need per-invocation approval
-// scoping beyond the tool name (e.g. shell commands scoped to the exact
-// command string). Tools that don't implement this are scoped by name only.
-type ScopedTool interface {
-	ApprovalScope(args map[string]any) string
-}
-
-// ContextScopedTool optionally narrows the approval scope with the tool's
-// execution context. toolApprovalScope prefers it over ScopedTool.
-type ContextScopedTool interface {
+	RequiresApproval(args map[string]any, workingDir string) bool
+	// ApprovalScopeIn identifies the grant remembered for this invocation.
+	// An empty scope permits one-time approval only.
 	ApprovalScopeIn(args map[string]any, workingDir string) string
 }
 
@@ -54,14 +37,23 @@ type Registry struct {
 	tools map[string]Tool
 }
 
+// Register adds a tool during setup. It panics for invalid or duplicate
+// declarations so a tool cannot silently replace another tool's policy.
 func (r *Registry) Register(tool Tool) {
-	if r == nil || tool == nil {
-		return
+	if tool == nil {
+		panic("agent: cannot register a nil tool")
+	}
+	name := tool.Name()
+	if name == "" || strings.TrimSpace(name) != name {
+		panic(fmt.Sprintf("agent: invalid tool name %q", name))
+	}
+	if _, exists := r.tools[name]; exists {
+		panic(fmt.Sprintf("agent: tool %q already registered", name))
 	}
 	if r.tools == nil {
 		r.tools = make(map[string]Tool)
 	}
-	r.tools[tool.Name()] = tool
+	r.tools[name] = tool
 }
 
 func (r *Registry) Get(name string) (Tool, bool) {
@@ -116,14 +108,4 @@ func (r *Registry) Execute(ctx context.Context, toolCtx ToolContext, call api.To
 		return ToolResult{}, fmt.Errorf("unknown tool: %s", call.Function.Name)
 	}
 	return tool.Execute(ctx, toolCtx, call.Function.Arguments.ToMap())
-}
-
-func ToolRequiresApproval(tool Tool, args map[string]any) bool {
-	if tool == nil {
-		return false
-	}
-	if t, ok := tool.(ApprovalRequired); ok {
-		return t.RequiresApproval(args)
-	}
-	return false
 }

@@ -64,21 +64,15 @@ func truncateToolResultContentTo(content string, maxRunes int) string {
 	})
 }
 
-// TruncateConfig configures content truncation via Truncate.
 type TruncateConfig struct {
-	MaxRunes           int    // rune limit; <= 0 means full omission
-	HeadTail           bool   // true = head + tail split; false = head only
-	HeadPct            int    // percentage of MaxRunes for head (e.g. 75); tail gets the rest
-	Label              string // e.g. "tool output", "summary", "stdout"
+	MaxRunes           int // rune limit; <= 0 means full omission
+	HeadTail           bool
+	HeadPct            int // percentage of MaxRunes for head (e.g. 75); tail gets the rest
+	Label              string
 	Hint               string // guidance text appended to marker (optional)
 	FullOmissionPrefix string // marker prefix when MaxRunes <= 0
 }
 
-// Truncate truncates content to at most cfg.MaxRunes runes. When HeadTail is
-// true, it preserves the first HeadPct% and last (100-HeadPct)% of the budget
-// with a marker between; otherwise it keeps only the head. MaxRunes <= 0
-// triggers full omission using FullOmissionPrefix. All token counts in
-// markers use ApproximateTokens.
 func Truncate(content string, cfg TruncateConfig) string {
 	runes := []rune(content)
 	total := len(runes)
@@ -114,9 +108,6 @@ func truncHint(hint string) string {
 	return " " + hint
 }
 
-// TruncMarker formats a truncation marker with consistent wording. head and
-// tail are rune counts; omitted is the count of runes removed. headTail
-// selects the head+tail vs head-only format. hint is optional guidance text.
 func TruncMarker(label string, head, tail, omitted int, headTail bool, hint string) string {
 	var b strings.Builder
 	b.WriteString("\n\n[")
@@ -138,9 +129,7 @@ func toolOutputFullyOmitted(content string) bool {
 	return strings.HasPrefix(content, toolOutputFullOmissionPrefix)
 }
 
-// ApproximateTokens estimates token count from a character/byte count using
-// the standard ~4 chars-per-token heuristic. It is intentionally rough; all
-// callers use it only for sizing/truncation decisions, not billing.
+// ApproximateTokens is a sizing estimate from character count.
 func ApproximateTokens(n int) int {
 	if n <= 0 {
 		return 0

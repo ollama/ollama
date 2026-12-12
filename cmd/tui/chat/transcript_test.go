@@ -7,16 +7,17 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
+	"github.com/ollama/ollama/agent"
 )
 
 func TestChatMixedToolGroupUsesMixedPrefix(t *testing.T) {
 	entry := newChatEntry(chatEntry{
 		role:   "tool_group",
 		label:  "Tool calls (2)",
-		status: "error",
+		status: agent.ToolStatusFailed,
 		tools: []chatEntry{
-			newChatEntry(chatEntry{role: "tool", status: "done"}),
-			newChatEntry(chatEntry{role: "tool", status: "error", err: "failed"}),
+			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusDone}),
+			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusFailed}),
 		},
 	})
 
@@ -36,7 +37,7 @@ func TestChatToolStatusLineDoesNotUseDisclosureGlyph(t *testing.T) {
 	entry := newChatEntry(chatEntry{
 		role:       "tool",
 		label:      `Web Search("who is parth sareen")`,
-		status:     "done",
+		status:     agent.ToolStatusDone,
 		content:    "hidden result",
 		startedAt:  startedAt,
 		finishedAt: startedAt.Add(812 * time.Millisecond),
@@ -61,7 +62,7 @@ func TestChatCompletedToolStatusLineUsesResultStyle(t *testing.T) {
 		role:   "tool",
 		detail: "bash",
 		label:  `Bash("pwd")`,
-		status: "done",
+		status: agent.ToolStatusDone,
 	})
 
 	if line := toolStatusLine(entry); line != `Bash("pwd")` {
@@ -85,7 +86,7 @@ func TestChatToolStatusMarkerUsesStateColors(t *testing.T) {
 		role:   "tool",
 		detail: "bash",
 		label:  `Bash("pwd")`,
-		status: "running",
+		status: agent.ToolStatusRunning,
 	})
 	if line := toolStatusLine(running); line != `Bash("pwd")` {
 		t.Fatalf("running tool status line = %q, want command label", line)
@@ -99,7 +100,7 @@ func TestChatToolStatusMarkerUsesStateColors(t *testing.T) {
 		role:   "tool",
 		detail: "bash",
 		label:  `Bash("pwd")`,
-		status: "done",
+		status: agent.ToolStatusDone,
 	})
 	if line := toolGroupChildStatusLine(child); line != boldToolInvocationName(`Bash("pwd")`) {
 		t.Fatalf("tool group child line = %q, want neutral invocation", line)
@@ -111,13 +112,13 @@ func TestChatToolGroupStatusOmitsResultCounts(t *testing.T) {
 	entry := newChatEntry(chatEntry{
 		role:       "tool_group",
 		label:      "Tool calls (3)",
-		status:     "error",
+		status:     agent.ToolStatusFailed,
 		startedAt:  startedAt,
 		finishedAt: startedAt.Add(3 * time.Second),
 		tools: []chatEntry{
-			newChatEntry(chatEntry{role: "tool", status: "done"}),
-			newChatEntry(chatEntry{role: "tool", status: "done"}),
-			newChatEntry(chatEntry{role: "tool", status: "error", err: "failed"}),
+			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusDone}),
+			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusDone}),
+			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusFailed}),
 		},
 	})
 
@@ -136,10 +137,10 @@ func TestChatToolGroupStatusShowsAllSuccessCount(t *testing.T) {
 	entry := newChatEntry(chatEntry{
 		role:   "tool_group",
 		label:  "Tool calls (2)",
-		status: "done",
+		status: agent.ToolStatusDone,
 		tools: []chatEntry{
-			newChatEntry(chatEntry{role: "tool", status: "done"}),
-			newChatEntry(chatEntry{role: "tool", status: "done"}),
+			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusDone}),
+			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusDone}),
 		},
 	})
 
@@ -157,16 +158,16 @@ func TestChatToolGroupStatusRecomputesCachedLabel(t *testing.T) {
 		newChatEntry(chatEntry{
 			role:   "tool_group",
 			label:  "Ran 1 command",
-			status: "done",
+			status: agent.ToolStatusDone,
 			tools: []chatEntry{
-				newChatEntry(chatEntry{role: "tool", detail: "bash", label: `Bash("pwd")`, status: "done"}),
+				newChatEntry(chatEntry{role: "tool", detail: "bash", label: `Bash("pwd")`, status: agent.ToolStatusDone}),
 			},
 		}),
 		newChatEntry(chatEntry{
 			role:   "tool",
 			detail: "bash",
 			label:  `Bash("ls")`,
-			status: "done",
+			status: agent.ToolStatusDone,
 		}),
 	})
 
@@ -183,9 +184,9 @@ func TestChatToolGroupStatusKeepsHiddenDetectedCount(t *testing.T) {
 	entry := newChatEntry(chatEntry{
 		role:   "tool_group",
 		label:  "Ran 2 commands",
-		status: "done",
+		status: agent.ToolStatusDone,
 		tools: []chatEntry{
-			newChatEntry(chatEntry{role: "tool", detail: "bash", label: `Bash("pwd")`, status: "done"}),
+			newChatEntry(chatEntry{role: "tool", detail: "bash", label: `Bash("pwd")`, status: agent.ToolStatusDone}),
 		},
 	})
 	entry.tools[0].args = map[string]any{"command": "pwd"}
@@ -213,12 +214,13 @@ func TestChatToolOutputRendersUnifiedDiff(t *testing.T) {
 		"-var old = true",
 		"+var newer = true",
 	}, "\n")
-	m := transcript{wordWrap: true,
+	m := transcript{
+		wordWrap: true,
 		entries: []chatEntry{{
 			role:    "tool",
 			detail:  "bash",
 			label:   "Bash(\"git diff\")",
-			status:  "done",
+			status:  agent.ToolStatusDone,
 			content: diff,
 		}},
 	}
@@ -241,7 +243,7 @@ func TestChatToolOutputHidesInternalTruncationMarker(t *testing.T) {
 	entry := chatEntry{
 		role:     "tool",
 		detail:   "bash",
-		status:   "done",
+		status:   agent.ToolStatusDone,
 		expanded: true,
 		content:  "head\n\n[tool output truncated: showing first ~10 tokens and last ~10 tokens; omitted ~25 tokens. Use a narrower command, line range, or search query if more detail is needed.]\n\ntail",
 	}
@@ -256,7 +258,8 @@ func TestChatToolOutputHidesInternalTruncationMarker(t *testing.T) {
 }
 
 func TestChatRenderTranscriptCachesEntryLinesUntilDirty(t *testing.T) {
-	m := transcript{wordWrap: true,
+	m := transcript{
+		wordWrap: true,
 		entries: []chatEntry{
 			newChatEntry(chatEntry{role: "assistant", content: "**hello**"}),
 		},
@@ -341,6 +344,7 @@ func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
 		t.Fatalf("later streamed content should reuse completed block highlighting: %q", got)
 	}
 }
+
 func TestActiveSlashToken(t *testing.T) {
 	for _, tc := range []struct {
 		input     string
@@ -352,8 +356,8 @@ func TestActiveSlashToken(t *testing.T) {
 		{"please /rel", 11, "/rel", 7, true},
 		{"/rel", 4, "/rel", 0, true},
 		{"please x", 8, "", 0, false},
-		{"please /rel now", 11, "/rel", 7, true}, // cursor inside the token
-		{"a/b", 3, "", 0, false},                 // no leading slash token... actually starts with 'a'
+		{"please /rel now", 11, "/rel", 7, true},
+		{"a/b", 3, "", 0, false},
 		{"/", 1, "/", 0, true},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
@@ -367,8 +371,7 @@ func TestActiveSlashToken(t *testing.T) {
 }
 
 func TestMidLineSlashCompletionShowsOnMatchOnly(t *testing.T) {
-
-	s := State{Commands: []string{"/release-notes"}}
+	s := State{Commands: []Command{{Name: "/release-notes"}}}
 	m := composer{draft: draft{input: []rune("draft notes with /rel")}}
 	lines := m.completionLines(s, newLayout(81, 24))
 	if len(lines) == 0 {
@@ -385,8 +388,7 @@ func TestMidLineSlashCompletionShowsOnMatchOnly(t *testing.T) {
 }
 
 func TestMidLineTabCompletionReplacesTokenKeepingRest(t *testing.T) {
-
-	s := State{Commands: []string{"/release-notes"}}
+	s := State{Commands: []Command{{Name: "/release-notes"}}}
 	m := composer{draft: draft{input: []rune("please /rel today"), inputCursor: len("please /rel"), inputCursorSet: true}}
 	if !m.completeInput(s) {
 		t.Fatal("Tab should complete the matched token")
@@ -398,7 +400,6 @@ func TestMidLineTabCompletionReplacesTokenKeepingRest(t *testing.T) {
 		t.Fatalf("cursor = %d", m.normalizedInputCursor())
 	}
 
-	// no match: Tab must leave the line alone
 	m.input = []rune("please /zzz today")
 	m.inputCursor = len("please /zzz")
 	if m.completeInput(s) {

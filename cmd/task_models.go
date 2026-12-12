@@ -37,7 +37,6 @@ func (t *taskSession) replaceInventory(inv modelInventory) {
 	t.inventory = inv
 }
 
-// A cloud-stub check or /list may already have fetched a fresh list.
 func (t *taskSession) refreshModels(installed *api.ListResponse) {
 	if installed != nil {
 		inv := t.inventory
@@ -75,7 +74,16 @@ func (t *taskSession) refreshModels(installed *api.ListResponse) {
 	}()
 }
 
-func (t *taskSession) modelPicker(cmd string) (chatui.Reply, error) {
+func (t *taskSession) reviewerPicker(cmd string) (chatui.Picker, error) {
+	picker, err := t.modelPicker(cmd)
+	picker.Title, picker.Current = "Select a reviewer", t.reviewer()
+	return picker, err
+}
+
+func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
+	if cmd == "/cloud" && !t.cloudEnabled {
+		return chatui.Picker{}, errors.New("cloud is disabled")
+	}
 	if p := t.modelRefresh; p != nil {
 		select {
 		case <-p.ready:
@@ -88,9 +96,9 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Reply, error) {
 	}
 	cloud := t.cloudEnabled
 	items, err := t.inventory.items(cmd, cloud)
-	reply := chatui.Reply{Picker: cmd, Items: items}
+	picker := chatui.Picker{Command: cmd, Title: "Select a model", Current: agent.InteractiveModelID(t.opts.Model, t.cloud), Items: items}
 	if p := t.modelRefresh; p != nil {
-		reply.RefreshItems = func() ([]tui.SelectItem, error) {
+		picker.RefreshItems = func() ([]tui.SelectItem, error) {
 			<-p.ready
 			if p.err != nil {
 				if len(items) > 0 {
@@ -101,9 +109,9 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Reply, error) {
 			return p.inventory.items(cmd, cloud)
 		}
 	} else if err != nil {
-		return chatui.Reply{}, err
+		return chatui.Picker{}, err
 	}
-	return reply, nil
+	return picker, nil
 }
 
 func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem, error) {
@@ -115,7 +123,7 @@ func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem
 		}
 		id := agent.InteractiveModelID(name, cloud)
 		if !seen[id] {
-			items = append(items, tui.SelectItem{Name: id, Description: terminalText(desc)})
+			items = append(items, tui.SelectItem{Name: id, Description: tui.TerminalText(desc)})
 			seen[id] = true
 		}
 	}

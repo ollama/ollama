@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 type approvalChoice struct {
@@ -26,11 +27,11 @@ type approvalPrompt struct {
 
 func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
 	p := &approvalPrompt{approvalMsg: msg}
-	p.choices = append(p.choices, approvalChoice{"Approve once", agent.Approval{Allow: true}})
+	p.choices = append(p.choices, approvalChoice{"Approve once", agent.Approval{Decision: agent.ApproveOnce}})
 	if scopes := approvalScopes(msg.req); len(scopes) > 0 {
-		p.choices = append(p.choices, approvalChoice{approvalScopeLabel(msg.req), agent.Approval{Allow: true, AllowScopes: scopes}})
+		p.choices = append(p.choices, approvalChoice{approvalScopeLabel(msg.req), agent.Approval{Decision: agent.ApproveScopes(scopes)}})
 	}
-	p.choices = append(p.choices, approvalChoice{"Deny", agent.Approval{Continue: true, Reason: "The user declined this action."}})
+	p.choices = append(p.choices, approvalChoice{"Deny", agent.Approval{Decision: agent.DenyAndContinue, Reason: "The user declined this action."}})
 	return p
 }
 
@@ -50,7 +51,7 @@ func approvalScopeLabel(req agent.ApprovalRequest) string {
 	case "web_fetch":
 		return "Always allow web fetches"
 	default:
-		return "Always allow " + clean(name)
+		return "Always allow " + tui.TerminalText(name)
 	}
 }
 
@@ -84,20 +85,20 @@ func approvalText(req agent.ApprovalRequest, width int) string {
 				header += " · " + review.Model
 			}
 		}
-		lines = append(lines, clean(strings.TrimSpace(header+" "+review.Rationale)))
+		lines = append(lines, tui.TerminalText(strings.TrimSpace(header+" "+review.Rationale)))
 	}
 	for _, c := range req.Calls {
-		lines = append(lines, clean(c.ToolName))
+		lines = append(lines, tui.TerminalText(c.ToolName))
 		if isShellToolName(c.ToolName) && len(c.Args) == 1 {
 			if command, ok := rawStringArg(c.Args, "command"); ok {
-				lines = append(lines, shellPromptPrefix(c.ToolName)+clean(command))
+				lines = append(lines, shellPromptPrefix(c.ToolName)+tui.TerminalText(command))
 				continue
 			}
 		}
 		// Put the target first, even when a large write takes several pages.
 		args := c.Args
 		if path, ok := rawStringArg(c.Args, "path"); ok {
-			lines = append(lines, "path: "+clean(path))
+			lines = append(lines, "path: "+tui.TerminalText(path))
 			args = maps.Clone(args)
 			delete(args, "path")
 		}
@@ -111,9 +112,6 @@ func approvalText(req agent.ApprovalRequest, width int) string {
 	return strings.Join(lines, "\n")
 }
 
-// editApprovalSummary summarizes edit tool arguments for the approval dialog:
-// the edit count and total sizes for the edits array form, or the legacy
-// top-level old_text/new_text sizes.
 func editApprovalSummary(args map[string]any) string {
 	edits := rawEditEntries(args)
 	if len(edits) > 0 {
@@ -144,8 +142,6 @@ func editApprovalSummary(args map[string]any) string {
 	return strings.Join(lines, "\n")
 }
 
-// rawEditEntries extracts the edits array entries from tool arguments,
-// tolerating a JSON string encoding and camelCase keys.
 func rawEditEntries(args map[string]any) []map[string]any {
 	raw, ok := args["edits"]
 	if !ok {

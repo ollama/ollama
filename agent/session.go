@@ -31,10 +31,7 @@ type Session struct {
 	ApprovalState    *ApprovalState
 	WorkingDir       string
 	Compactor        Compactor
-	// SupportsImages reports whether the active model accepts image input.
-	// It is forwarded to tools via ToolContext so tools like read can return
-	// image files as image data on the tool result message.
-	SupportsImages bool
+	SupportsImages   bool
 }
 
 type RunOptions struct {
@@ -48,13 +45,9 @@ type RunOptions struct {
 	Options             map[string]any
 	Think               *api.ThinkValue
 	KeepAlive           *api.Duration
-	// SkillName loads a catalog skill as an ordered synthetic tool call/result
-	// before the first model request for this run.
+	// SkillName injects a skill call and result before the first model request.
 	SkillName string
-	// MaxToolRounds limits consecutive model/tool cycles. A positive value is
-	// an explicit limit. Zero selects the model-specific default: local models
-	// use the default guard and cloud models are unlimited. A negative value
-	// disables the guard for tests or special callers.
+	// MaxToolRounds defaults to a local limit or unlimited cloud rounds. Negative values disable the limit.
 	MaxToolRounds int
 }
 
@@ -88,10 +81,6 @@ type toolBatchResult struct {
 	overflows []toolOutputOverflow
 }
 
-// toolExecutionStop is the batch-level outcome for a group of tool calls,
-// distinct from per-call Event.Status values. The values overlap with
-// runFinish.status ("denied", "canceled") because a denied or canceled
-// batch also terminates the run with the matching status.
 type toolExecutionStop string
 
 const (
@@ -110,7 +99,6 @@ const (
 	runPhaseDone
 )
 
-// run owns the mutable state for a single Session.Run invocation.
 type run struct {
 	session *Session
 
@@ -139,10 +127,7 @@ type run struct {
 
 	finish runFinish
 
-	// deniedTools refuses re-asking about calls a human already denied in
-	// this run, keyed by toolArgsKey; the value is the model-facing denial
-	// text. Denials keep the run alive, so a model that retries the same
-	// call must get the refusal back instead of another prompt.
+	// Remember refusals for this run so retrying the same call cannot prompt the user again.
 	deniedTools map[string]string
 }
 
@@ -188,13 +173,13 @@ func (s *Session) Run(ctx context.Context, opts RunOptions) (*RunResult, error) 
 	}
 	activatedSkill, err := s.activateSkill(ctx, runID, opts)
 	if err != nil {
-		s.emit(newErrorEvent(newEventMetadata(runID, opts), err.Error()))
+		s.emit(newEventMetadata(runID, opts).event(&RunError{Error: err.Error()}))
 		return nil, err
 	}
 	if len(activatedSkill) > 0 {
 		messages = append(messages, activatedSkill...)
 		if err := s.checkPreflightPromptBudget(budget, opts, messages); err != nil {
-			s.emit(newErrorEvent(newEventMetadata(runID, opts), err.Error()))
+			s.emit(newEventMetadata(runID, opts).event(&RunError{Error: err.Error()}))
 			return nil, err
 		}
 	}
@@ -240,8 +225,6 @@ func (r *run) abort(ctx context.Context, err error) {
 	r.finishError(err)
 }
 
-// unansweredToolResults returns a tool result for every tool call in the
-// trailing assistant turn that has no result yet.
 func unansweredToolResults(messages []api.Message, content string) []api.Message {
 	last := -1
 	for i := len(messages) - 1; i >= 0; i-- {
@@ -268,7 +251,6 @@ func unansweredToolResults(messages []api.Message, content string) []api.Message
 	return out
 }
 
-// validateRun checks the preconditions for a run.
 func (s *Session) validateRun(opts RunOptions) error {
 	if s == nil {
 		return errors.New("nil session")
@@ -282,9 +264,6 @@ func (s *Session) validateRun(opts RunOptions) error {
 	return nil
 }
 
-// buildRunMessages sanitizes the provided message history, runs the preflight
-// prompt-budget check, and returns the initial message list for the run. It
-// emits an EventError and returns it if the preflight check fails.
 func (s *Session) buildRunMessages(ctx context.Context, runID string, opts RunOptions, budget PromptBudget) ([]api.Message, error) {
 	messages := make([]api.Message, 0, len(opts.Messages)+len(opts.NewMessages))
 	for _, msg := range opts.Messages {
@@ -301,20 +280,12 @@ func (s *Session) buildRunMessages(ctx context.Context, runID string, opts RunOp
 		}
 	}
 	if err := s.checkPreflightPromptBudget(budget, opts, messages); err != nil {
-		s.emit(newErrorEvent(newEventMetadata(runID, opts), err.Error()))
+		s.emit(newEventMetadata(runID, opts).event(&RunError{Error: err.Error()}))
 		return nil, err
 	}
 	return messages, nil
 }
 
-// runBudget builds the per-run PromptBudget from the compactor's configured
-// capacity (resolved against runtime options) and binds the run's prompt
-// shape (system prompt, tools, format) so estimation needs only messages. A
-// nil compactor yields a budget with the prompt shape bound but a zero context
-// window, which disables sizing, matching the previous behavior.
-// ResolveCompactionThreshold is applied so a zero configured threshold falls
-// back to the default fraction, preserving the former compactionThresholdTokens
-// behavior relied on by compactor implementations that report 0.
 func (s *Session) runBudget(opts RunOptions) PromptBudget {
 	if s.Compactor == nil {
 		return NewPromptBudget(0, 0, opts.SystemPrompt, s.availableTools(), opts.Format)
@@ -333,8 +304,6 @@ func (r *run) runModelStep(ctx context.Context) error {
 		case messageEmpty(assistant) && !r.recoveredContext && contextOverflow(err) && r.recoverContext(ctx, false):
 			return nil
 		case errors.As(err, &statusErr) && isToolCallParseError(statusErr) && r.consecutiveModelErrors < 2:
-			// The model produced output the server could not parse; tell it so
-			// it can correct itself, rather than resending the same request.
 			r.consecutiveModelErrors++
 			r.messages = append(r.messages, api.Message{
 				Role:    "user",
@@ -342,11 +311,10 @@ func (r *run) runModelStep(ctx context.Context) error {
 			})
 			return nil
 		case messageEmpty(assistant) && isTransientModelError(err) && r.modelRetries < len(modelRetryDelays):
-			// Nothing streamed, so the same request can be resent without
-			// leaving partial output behind in any UI.
+			// Retry only before any output has reached the UI.
 			delay := modelRetryDelays[r.modelRetries]
 			r.modelRetries++
-			_ = r.session.emit(newModelRetry(meta, r.modelRetries, delay, err.Error()))
+			_ = r.session.emit(meta.event(&ModelRetry{Attempt: r.modelRetries, RetryDelayMs: delay.Milliseconds(), Error: err.Error()}))
 			select {
 			case <-time.After(delay):
 				return nil
@@ -354,7 +322,7 @@ func (r *run) runModelStep(ctx context.Context) error {
 				return ctx.Err()
 			}
 		}
-		r.session.emit(newErrorEvent(meta, err.Error()))
+		r.session.emit(meta.event(&RunError{Error: err.Error()}))
 		return err
 	}
 	r.consecutiveModelErrors = 0
@@ -382,7 +350,7 @@ func (r *run) runModelStep(ctx context.Context) error {
 	if canceled {
 		skipped, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, toolSkippedCanceled)
 		if skipErr != nil {
-			r.session.emit(newErrorEvent(meta, skipErr.Error()))
+			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
 		r.messages = append(r.messages, skipped...)
@@ -396,7 +364,7 @@ func (r *run) runModelStep(ctx context.Context) error {
 		}
 		batch, skipErr := r.session.disabledToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls)
 		if skipErr != nil {
-			r.session.emit(newErrorEvent(meta, skipErr.Error()))
+			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
 		r.messages = append(r.messages, batch.messages...)
@@ -414,12 +382,12 @@ func (r *run) runModelStep(ctx context.Context) error {
 		content := fmt.Sprintf("Tool execution skipped because the max tool-round limit of %d was reached. Send another message to continue.", r.maxToolRounds)
 		toolMessages, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, content)
 		if skipErr != nil {
-			r.session.emit(newErrorEvent(meta, skipErr.Error()))
+			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
 		r.messages = append(r.messages, toolMessages...)
 		err := fmt.Errorf("tool round limit reached after %d rounds; send another message to continue", r.maxToolRounds)
-		r.session.emit(newErrorEvent(meta, err.Error()))
+		r.session.emit(meta.event(&RunError{Error: err.Error()}))
 		r.finishError(err)
 		return nil
 	}
@@ -431,7 +399,7 @@ func (r *run) runModelStep(ctx context.Context) error {
 func (r *run) runToolStep(ctx context.Context) error {
 	batch, err := r.session.executeToolCalls(ctx, r.runID, r.opts, r.budget, r.messages, r.pendingToolCalls, r.deniedTools)
 	if err != nil {
-		r.session.emit(newErrorEvent(newEventMetadata(r.runID, r.opts), err.Error()))
+		r.session.emit(newEventMetadata(r.runID, r.opts).event(&RunError{Error: err.Error()}))
 		return err
 	}
 
@@ -454,7 +422,7 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 	}
 	r.messages = compactedMessages
 	if err != nil {
-		r.session.emit(newErrorEvent(meta, err.Error()))
+		r.session.emit(meta.event(&RunError{Error: err.Error()}))
 		r.finishError(err)
 		return nil
 	}
@@ -486,7 +454,7 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 func (r *run) finishRun(ctx context.Context) (*RunResult, error) {
 	result := &RunResult{Status: r.finish.status, Messages: r.messages, Latest: r.latest, WorkingDir: r.session.WorkingDir}
 	if r.finish.status != "" {
-		event := newRunFinished(newEventMetadata(r.runID, r.opts), r.finish.status)
+		event := newEventMetadata(r.runID, r.opts).event(&RunFinished{Status: r.finish.status})
 		var err error
 		if r.finish.ignoreCanceled {
 			err = r.session.emitIgnoringCanceled(ctx, event)
@@ -500,8 +468,7 @@ func (r *run) finishRun(ctx context.Context) (*RunResult, error) {
 	return result, r.finish.err
 }
 
-// ChatRequest prepares one model round, including the active tools and context limits.
-// The TUI uses the same request builder for its local prompt preview.
+// ChatRequest also builds the TUI preview so it shows the same prompt the model receives.
 func (s *Session) ChatRequest(opts RunOptions, messages []api.Message) api.ChatRequest {
 	var tools api.Tools
 	if !s.DisableTools && opts.Format == "" {
@@ -547,14 +514,14 @@ func (s *Session) chatRound(ctx context.Context, runID string, opts RunOptions, 
 
 		if response.Message.Thinking != "" {
 			thinking.WriteString(response.Message.Thinking)
-			if err := s.emit(newThinkingDelta(meta, response.Message.Thinking)); err != nil {
+			if err := s.emit(meta.event(&ThinkingDelta{Thinking: response.Message.Thinking})); err != nil {
 				return err
 			}
 		}
 
 		if response.Message.Content != "" {
 			content.WriteString(response.Message.Content)
-			if err := s.emit(newMessageDelta(meta, response.Message.Content)); err != nil {
+			if err := s.emit(meta.event(&MessageDelta{Content: response.Message.Content})); err != nil {
 				return err
 			}
 		}
@@ -567,7 +534,7 @@ func (s *Session) chatRound(ctx context.Context, runID string, opts RunOptions, 
 			}
 			assistant.ToolCalls = append(assistant.ToolCalls, response.Message.ToolCalls...)
 			pendingToolCalls = append(pendingToolCalls, response.Message.ToolCalls...)
-			if err := s.emit(newToolCallDetected(meta, response.Message.ToolCalls)); err != nil {
+			if err := s.emit(meta.event(&ToolCallDetected{ToolCalls: response.Message.ToolCalls})); err != nil {
 				return err
 			}
 		}
@@ -584,20 +551,13 @@ func (s *Session) chatRound(ctx context.Context, runID string, opts RunOptions, 
 		return assistant, pendingToolCalls, false, err
 	}
 
-	// Report the round's usage to UIs: the final streaming chunk carries the
-	// Ollama metrics (input tokens, output tokens, and cached prompt tokens
-	// when the server reports them). Skip rounds with no usage at all —
-	// e.g. cloud models that report nothing — so silent UIs stay silent.
 	if metrics := latest.Metrics; hasUsageMetrics(metrics) {
-		_ = s.emit(newMetricsEvent(meta, &metrics))
+		_ = s.emit(meta.event(&MetricsEvent{Metrics: &metrics}))
 	}
 
 	return assistant, pendingToolCalls, false, nil
 }
 
-// hasUsageMetrics reports whether the final streaming chunk carried any
-// token counts. Metrics that only measure wall-clock durations still count:
-// input/output token display is the point, so require at least one count.
 func hasUsageMetrics(metrics api.Metrics) bool {
 	return metrics.PromptEvalCount > 0 || metrics.EvalCount > 0 ||
 		(metrics.PromptEvalCachedCount != nil && *metrics.PromptEvalCachedCount > 0)

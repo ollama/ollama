@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -97,15 +96,6 @@ func useAgentSession(tty bool, opts runOptions, info *api.ShowResponse) bool {
 		!(opts.MultiModal && hasAudio(opts.Prompt))
 }
 
-func terminalText(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r != '\n' && r != '\t' && unicode.IsControl(r) {
-			return '�'
-		}
-		return r
-	}, s)
-}
-
 func taskCloudAccess(ctx context.Context, client *api.Client) (enabled, signedIn bool) {
 	if envconfig.NoCloud() {
 		return false, false
@@ -120,8 +110,7 @@ func taskCloudAccess(ctx context.Context, client *api.Client) (enabled, signedIn
 }
 
 type taskSession struct {
-	// Picker refreshes outlive the slash command that started them.
-	sessionCtx   context.Context
+	sessionCtx   context.Context //nolint:containedctx // Picker refreshes live until the session exits, across multiple commands.
 	inventory    modelInventory
 	modelRefresh *modelRefresh
 
@@ -134,7 +123,7 @@ type taskSession struct {
 	toolsOff, systemOff, verbose, history, homePending bool
 	allocated, window                                  int
 	skills                                             *agent.SkillCatalog
-	messages                                           []api.Message
+	conversation                                       taskConversation
 	approvals                                          agent.ApprovalState
 }
 
@@ -154,7 +143,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		if !terminal {
 			return errors.New("run from a project folder to use tools without a terminal")
 		}
-		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", terminalText(opts.Model)))
+		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", tui.TerminalText(opts.Model)))
 		if errors.Is(err, tui.ErrCancelled) || err == nil && !ok {
 			return nil
 		}
@@ -178,7 +167,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		defer cancel()
 		t.sessionCtx = ctx
 		t.refreshModels(installed)
-		return chatui.Run(ctx, t.state(), t.messages, t.execute)
+		return chatui.Run(ctx, t.state(), t.conversation.prompt, t.execute)
 	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
@@ -194,33 +183,33 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	var display displayResponseState
 	var metrics api.Metrics
 	sink := agent.EventSinkFunc(func(e agent.Event) error {
-		switch e.Type {
-		case agent.EventMessageDelta:
+		switch data := e.Payload.(type) {
+		case *agent.MessageDelta:
 			if opts.WordWrap && opts.Format == "" {
-				displayResponse(terminalText(e.Content), true, &display)
+				displayResponse(tui.TerminalText(data.Content), true, &display)
 			} else {
-				text := e.Content
+				text := data.Content
 				if terminal {
-					text = terminalText(text)
+					text = tui.TerminalText(text)
 				}
 				_, err := fmt.Fprint(os.Stdout, text)
 				return err
 			}
-		case agent.EventThinkingDelta:
+		case *agent.ThinkingDelta:
 			if !opts.HideThinking {
-				fmt.Fprint(os.Stderr, terminalText(e.Thinking))
+				fmt.Fprint(os.Stderr, tui.TerminalText(data.Thinking))
 			}
-		case agent.EventMetrics:
-			if e.Metrics != nil {
-				metrics = *e.Metrics
+		case *agent.MetricsEvent:
+			if data.Metrics != nil {
+				metrics = *data.Metrics
 			}
-		case agent.EventToolOutput:
+		case *agent.ToolOutput:
 			if t.verbose {
-				fmt.Fprint(os.Stderr, terminalText(e.Content))
+				fmt.Fprint(os.Stderr, tui.TerminalText(data.Content))
 			}
-		case agent.EventToolFinished:
-			if e.ToolStatus == agent.ToolStatusDenied || t.verbose {
-				fmt.Fprintln(os.Stderr, terminalText(e.ToolName+" · "+string(e.ToolStatus)+" · "+e.Content))
+		case *agent.ToolFinished:
+			if data.ToolStatus == agent.ToolStatusDenied || t.verbose {
+				fmt.Fprintln(os.Stderr, tui.TerminalText(data.ToolName+" · "+string(data.ToolStatus)+" · "+data.Content))
 			}
 		}
 		return nil
@@ -246,12 +235,11 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	t.cloud = info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(t.opts.Model)
 	applyShowResponseToRunOptions(&t.opts, info)
 	if load {
-		t.messages = slices.Clone(info.Messages)
-		t.opts.Messages = nil
+		t.conversation.load(info.Messages)
 		t.opts.System = info.System
-	} else {
-		t.opts.LoadedMessages = nil
 	}
+	// The legacy run options also track history. Keep it out of agent turns.
+	t.opts.Messages, t.opts.LoadedMessages = nil, nil
 	t.window = info.ServingContextLength
 	if t.window == 0 {
 		t.window = info.Details.ContextLength
@@ -285,8 +273,8 @@ func (t *taskSession) loadSkills() {
 	t.skills, _ = agent.LoadDefaultSkills(t.dir)
 	if t.skills != nil {
 		var reserved []string
-		for _, cmd := range taskCommands {
-			reserved = append(reserved, strings.TrimPrefix(cmd, "/"))
+		for _, cmd := range t.commandMetadata() {
+			reserved = append(reserved, strings.TrimPrefix(cmd.Name, "/"))
 		}
 		t.skills.ExcludeNames(reserved)
 	}
@@ -357,15 +345,18 @@ func (t *taskSession) setMode(mode string) {
 }
 
 func (t *taskSession) state() chatui.State {
-	s := chatui.State{Model: agent.InteractiveModelID(t.opts.Model, t.cloud), Dir: t.dir, History: t.history, Verbose: t.verbose, MultiModal: t.opts.MultiModal, HideThinking: t.opts.HideThinking, SuppressThinking: t.suppressThinking, Context: t.window, WordWrap: t.opts.WordWrap, Commands: slices.Clone(taskCommands)}
+	s := chatui.State{
+		Model: agent.InteractiveModelID(t.opts.Model, t.cloud), Dir: t.dir, Context: t.window,
+		History: t.history, Verbose: t.verbose, MultiModal: t.opts.MultiModal, WordWrap: t.opts.WordWrap,
+		HideThinking: t.opts.HideThinking, SuppressThinking: t.suppressThinking,
+		Commands: t.commandMetadata(),
+	}
 	if t.enabled() {
 		s.Permissions = &t.approvals
 		s.Reviewer = t.reviewer()
 		if t.skills != nil {
-			s.SkillDescriptions = map[string]string{}
 			for _, sk := range t.skills.List() {
-				s.SkillDescriptions["/"+sk.Name] = sk.Description
-				s.Commands = append(s.Commands, "/"+sk.Name)
+				s.Commands = append(s.Commands, chatui.Command{Name: "/" + sk.Name, Description: sk.Description})
 			}
 		}
 	}
@@ -395,8 +386,14 @@ func (t *taskSession) privacy() string {
 }
 
 func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
-	s := &agent.Session{Client: t.client, WorkingDir: t.dir, DisableTools: !t.enabled(), SupportsImages: t.opts.MultiModal, ApprovalState: &t.approvals}
-	opts := agent.RunOptions{Model: t.opts.Model, Messages: t.messages, SystemPrompt: t.opts.System, Options: t.opts.Options, Think: t.opts.Think, Format: t.opts.Format, IgnoreModelMessages: true}
+	s := &agent.Session{
+		Client: t.client, WorkingDir: t.dir, DisableTools: !t.enabled(),
+		SupportsImages: t.opts.MultiModal, ApprovalState: &t.approvals,
+	}
+	opts := agent.RunOptions{
+		Model: t.opts.Model, Messages: t.conversation.prompt, SystemPrompt: t.opts.System,
+		Options: t.opts.Options, Think: t.opts.Think, Format: t.opts.Format, IgnoreModelMessages: true,
+	}
 	if t.off && !t.cloud {
 		// The server can prepend saved messages itself on an ordinary one-shot run.
 		opts.Messages = nil
@@ -428,7 +425,6 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 
 type taskApproval struct {
 	session *taskSession
-	state   *agent.ApprovalState
 	next    agent.ApprovalPrompter
 }
 
@@ -437,11 +433,11 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 	if t.approvals.Mode() == agent.ApprovalModeAuto && t.override == "" && !t.cloud {
 		t.checkAllocation(ctx)
 	}
-	reviewer := t.reviewer()
-	if t.approvals.Mode() == agent.ApprovalModeAuto && reviewer == "" && a.next == nil {
-		return agent.Approval{Reason: "No eligible reviewer. Choose a model with --review-model or run interactively."}, nil
+	p := agent.AutoReviewPrompter{
+		State:    &t.approvals,
+		Reviewer: &agent.AutoReviewer{Client: t.client, Model: t.reviewer()},
+		Next:     a.next,
 	}
-	p := agent.AutoReviewPrompter{State: a.state, Reviewer: &agent.AutoReviewer{Client: t.client, Model: reviewer}, Next: a.next, DenyOnFailure: a.next != nil, EscalateDeny: a.next != nil}
 	return p.PromptApproval(ctx, req)
 }
 
@@ -456,7 +452,7 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 		if err != nil {
 			return err
 		}
-		if !a.Allow {
+		if a.Decision != agent.ApproveOnce && a.Decision != agent.ApproveAll {
 			return errors.New("home folder access declined")
 		}
 		t.homePending = false
@@ -476,22 +472,18 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 	options.NewMessages = []api.Message{user}
 	var answer strings.Builder
 	s.EventSinks = []agent.EventSink{sink, agent.EventSinkFunc(func(e agent.Event) error {
-		if e.Type == agent.EventMessageDelta {
-			answer.WriteString(e.Content)
+		if data, ok := e.Payload.(*agent.MessageDelta); ok {
+			answer.WriteString(data.Content)
 		}
 		return nil
 	})}
-	s.ApprovalPrompter = taskApproval{t, s.ApprovalState, human}
+	s.ApprovalPrompter = taskApproval{session: t, next: human}
 	result, err := s.Run(ctx, options)
 	if !t.off && !t.cloud && t.allocated == 0 && ctx.Err() == nil {
 		t.checkAllocation(ctx)
 	}
 	if result != nil {
-		t.messages = result.Messages
-		t.opts.Messages = append(t.opts.Messages, user)
-		if answer.Len() > 0 {
-			t.opts.Messages = append(t.opts.Messages, api.Message{Role: "assistant", Content: answer.String()})
-		}
+		t.conversation.applyTurn(result, user, answer.String())
 		if result.Status == agent.RunStatusDenied {
 			return errors.New("tool execution denied")
 		}

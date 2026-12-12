@@ -125,9 +125,7 @@ type markdownInlineRune struct {
 	style markdownInlineStyle
 }
 
-// wrapMarkdownInline parses a complete source line before wrapping it. That
-// keeps emphasis intact when its opening and closing delimiters land on
-// different visual lines.
+// Parse emphasis before wrapping so delimiters can span visual lines.
 func wrapMarkdownInline(line string, width int) []string {
 	return wrapInlineRunes(parseMarkdownInline(line), width)
 }
@@ -206,21 +204,14 @@ func parseMarkdownInline(line string) []markdownInlineRune {
 	return out
 }
 
-// markdownLinkParts parses a Markdown link of the form [text](target) (the
-// target may carry an optional "title"). It returns the link text, the
-// remaining source after the link, and ok.
 func markdownLinkParts(line string) (string, string, bool) {
 	return markdownLinkLike(line, "[")
 }
 
-// markdownImageParts parses a Markdown image ![alt](src) and returns the alt
-// text, the remaining source, and ok.
 func markdownImageParts(line string) (string, string, bool) {
 	return markdownLinkLike(line, "![")
 }
 
-// markdownLinkLike is the shared bracket-matching core for links and images.
-// open is the leading delimiter ("[" or "![").
 func markdownLinkLike(line, open string) (string, string, bool) {
 	if !strings.HasPrefix(line, open) {
 		return "", line, false
@@ -236,8 +227,6 @@ func markdownLinkLike(line, open string) (string, string, bool) {
 	return line[len(open):close], line[end+1:], true
 }
 
-// markdownMatchBracket finds the index of the bracket that closes the one at
-// start, honoring backslash escapes and nesting.
 func markdownMatchBracket(line string, start int, open, close byte) (int, bool) {
 	depth := 1
 	i := start
@@ -259,9 +248,7 @@ func markdownMatchBracket(line string, start int, open, close byte) (int, bool) 
 	return 0, false
 }
 
-// canOpenMarkdownStrong keeps delimiter-like text in bare URLs and identifiers
-// literal, only treating ** / __ as strong emphasis at the common
-// whitespace- or punctuation-delimited form.
+// Keep delimiter-like text in bare URLs and identifiers literal.
 func canOpenMarkdownStrong(out []markdownInlineRune) bool {
 	if len(out) == 0 {
 		return true
@@ -329,8 +316,6 @@ func renderMarkdownRunes(runes []markdownInlineRune) string {
 	return b.String()
 }
 
-// markdownThematicBreak reports whether a line is a Markdown thematic break
-// (---, ***, ___ with three or more matching characters and optional spaces).
 func markdownThematicBreak(line string) bool {
 	line = strings.TrimSpace(line)
 	if len(line) < 3 {
@@ -344,7 +329,7 @@ func markdownThematicBreak(line string) bool {
 		return false
 	}
 	count := 0
-	for i := 0; i < len(line); i++ {
+	for i := range len(line) {
 		switch line[i] {
 		case ch:
 			count++
@@ -357,14 +342,10 @@ func markdownThematicBreak(line string) bool {
 	return count >= 3
 }
 
-// markdownBlockquoteStart reports whether a line begins a Markdown blockquote.
 func markdownBlockquoteStart(line string) bool {
 	return strings.HasPrefix(strings.TrimSpace(line), ">")
 }
 
-// renderMarkdownBlockquote consumes a run of '>'-prefixed lines, strips one
-// level of quote marker, and renders the inner Markdown recursively (so
-// nested blockquotes, lists, and tables work) under a faint rule prefix.
 func renderMarkdownBlockquote(lines []string, width int) ([]string, int) {
 	var inner []string
 	consumed := 0
@@ -391,7 +372,6 @@ func renderMarkdownBlockquote(lines []string, width int) ([]string, int) {
 	return out, consumed
 }
 
-// markdownListMarker describes a single list-item line's marker.
 type markdownListMarker struct {
 	indent  int
 	ordered bool
@@ -400,9 +380,7 @@ type markdownListMarker struct {
 	content string
 }
 
-// markdownListItemMatch parses a line into a list marker, returning ok=false
-// for lines that are not list items. A space (or end-of-line) must follow the
-// marker, so values like "1.5" or "value__x__" are not mistaken for lists.
+// Require a space or line ending after the marker so decimals stay plain text.
 func markdownListItemMatch(line string) (markdownListMarker, bool) {
 	indent := 0
 	for indent < len(line) && line[indent] == ' ' {
@@ -444,9 +422,6 @@ func markdownListItemMatch(line string) (markdownListMarker, bool) {
 	}
 }
 
-// renderMarkdownList consumes a list block (siblings at the same base indent,
-// plus nested sub-lists and continuation paragraphs) and renders it with
-// bullets, numbers, and hanging indents. It recurses for nested lists.
 func renderMarkdownList(lines []string, width int) ([]string, int) {
 	first, ok := markdownListItemMatch(lines[0])
 	if !ok {
@@ -491,10 +466,6 @@ func renderMarkdownList(lines []string, width int) ([]string, int) {
 	return rendered, consumed
 }
 
-// renderMarkdownListItem renders a single item: its first content line with the
-// marker, wrapped continuation lines, continuation paragraphs, and any nested
-// sub-list that belongs to it. It returns the rendered lines and the number of
-// source lines consumed.
 func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 	item, _ := markdownListItemMatch(lines[0])
 	contentIndent := item.indent + len(item.marker) + 1
@@ -534,7 +505,7 @@ func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 				continue
 			}
 			if !isNextItem && indentOf(nextLine) >= contentIndent {
-				consumed++ // consume the blank line
+				consumed++
 				para, paraConsumed := markdownContinuationParagraph(lines[consumed:], contentIndent, width)
 				if paraConsumed > 0 {
 					rendered = append(rendered, "")
@@ -566,8 +537,6 @@ func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 	return rendered, consumed
 }
 
-// markdownContinuationParagraph collects a run of indented, non-blank, non-item
-// lines into a wrapped paragraph indented to contentIndent.
 func markdownContinuationParagraph(lines []string, contentIndent, width int) ([]string, int) {
 	var para []string
 	consumed := 0
@@ -602,8 +571,6 @@ func markdownContinuationParagraph(lines []string, contentIndent, width int) ([]
 	return out, consumed
 }
 
-// markdownListBullet returns the bullet glyph for an item, cycling by nesting
-// depth. Ordered items use their number followed by a period.
 func markdownListBullet(item markdownListMarker) string {
 	if item.ordered {
 		return item.number + "."
@@ -619,7 +586,6 @@ func markdownListBullet(item markdownListMarker) string {
 	}
 }
 
-// indentOf reports the count of leading spaces on a line.
 func indentOf(line string) int {
 	n := 0
 	for n < len(line) && line[n] == ' ' {
@@ -883,8 +849,6 @@ func wrapMarkdownTableCell(cell string, width int) []string {
 	return lines
 }
 
-// markdownInlineWidth reports the visible width of a cell once Markdown
-// delimiters are parsed away, so columns size to rendered content.
 func markdownInlineWidth(cell string) int {
 	width := 0
 	for _, item := range parseMarkdownInline(cell) {

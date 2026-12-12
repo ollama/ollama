@@ -61,8 +61,17 @@ func TestSessionSkillActivationPreservesCallAndResultOrder(t *testing.T) {
 	}
 	var skillEvents []EventType
 	for _, event := range events.events {
-		if event.ToolName == "skill" || event.Type == EventToolCallDetected {
-			skillEvents = append(skillEvents, event.Type)
+		switch payload := event.Payload.(type) {
+		case *ToolCallDetected:
+			skillEvents = append(skillEvents, event.Type())
+		case *ToolStarted:
+			if payload.ToolName == "skill" && payload.ToolCallID == call.ToolCalls[0].ID {
+				skillEvents = append(skillEvents, event.Type())
+			}
+		case *ToolFinished:
+			if payload.ToolName == "skill" && payload.ToolCallID == call.ToolCalls[0].ID {
+				skillEvents = append(skillEvents, event.Type())
+			}
 		}
 	}
 	if len(skillEvents) < 3 {

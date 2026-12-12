@@ -34,7 +34,6 @@ func TestEditReplacesUniqueText(t *testing.T) {
 	if !strings.Contains(result.Content, "Updated note.txt") {
 		t.Fatalf("result = %q", result.Content)
 	}
-	// Single edits also append a unified diff of the change.
 	for _, want := range []string{
 		"Updated note.txt (1 edit, 1 replacement).\n--- a/note.txt\n+++ b/note.txt\n",
 		"@@ -1 +1 @@\n-hello world\n+hi world\n",
@@ -245,7 +244,6 @@ func TestEditAcceptsJSONStringEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Some models serialize array arguments as a JSON string.
 	_, err := (&Edit{}).Execute(context.Background(), agent.ToolContext{WorkingDir: dir}, map[string]any{
 		"path":  "note.txt",
 		"edits": `[{"oldText": "hello", "newText": "hi"}, {"oldText": "world", "newText": "earth"}]`,
@@ -304,7 +302,6 @@ func TestEditRejectsNoChange(t *testing.T) {
 	if !strings.Contains(err.Error(), "no changes") {
 		t.Fatalf("err = %v", err)
 	}
-	// The no-change path fails before any diff is built, so the error stays bare.
 	if strings.Contains(err.Error(), "--- a/") || strings.Contains(err.Error(), "diff lines elided") {
 		t.Fatalf("no-change error should not carry diff info: %v", err)
 	}
@@ -358,23 +355,20 @@ func TestEditAppendsUnifiedDiffForReplaceAll(t *testing.T) {
 	}
 }
 
-// TestEditTruncatesLargeDiff builds three hunks around a giant middle hunk
-// and checks the result stays capped, keeping the outer hunks and eliding the
-// middle one behind a single note.
 func TestEditTruncatesLargeDiff(t *testing.T) {
 	dir := t.TempDir()
 
 	var content strings.Builder
 	content.WriteString("alpha\n")
-	for i := 0; i < 38; i++ {
+	for i := range 38 {
 		fmt.Fprintf(&content, "fill-a-%02d\n", i)
 	}
 	content.WriteString("charlie\n")
-	for i := 0; i < 38; i++ {
+	for i := range 38 {
 		fmt.Fprintf(&content, "fill-b-%02d\n", i)
 	}
 	content.WriteString("echo\n")
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		fmt.Fprintf(&content, "fill-c-%02d\n", i)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte(content.String()), 0o644); err != nil {
@@ -437,8 +431,6 @@ func TestEditTruncatesLargeDiff(t *testing.T) {
 	}
 }
 
-// TestEditTrimsOversizedSingleHunk covers a rewrite too large to keep even as
-// one hunk: its opening lines survive with the range header recomputed.
 func TestEditTrimsOversizedSingleHunk(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("alpha\ncharlie\ndelta\n"), 0o644); err != nil {
@@ -473,7 +465,6 @@ func TestEditTrimsOversizedSingleHunk(t *testing.T) {
 		t.Fatalf("missing message and diff header, result = %q", result.Content)
 	}
 
-	// The trimmed hunk's range header must match the lines it shows.
 	header := lines[3]
 	var oldStart, oldCount, newStart, newCount int
 	if n, err := fmt.Sscanf(header, "@@ -%d,%d +%d,%d @@", &oldStart, &oldCount, &newStart, &newCount); err != nil || n != 4 {
@@ -502,18 +493,15 @@ func TestEditTrimsOversizedSingleHunk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The original line's trailing newline survives the replacement.
 	if string(got) != "alpha\n"+bulk+"\ndelta\n" {
 		t.Fatal("file content does not match the edited version")
 	}
 }
 
 func TestEditUnifiedDiff(t *testing.T) {
-	// Identical content yields no diff.
 	if diff := editUnifiedDiff("x.txt", "same\n", "same\n"); diff != "" {
 		t.Fatalf("diff = %q, want empty", diff)
 	}
-	// Content beyond the byte cap yields no diff on either side.
 	big := strings.Repeat("a", editDiffMaxBytes+1)
 	if diff := editUnifiedDiff("x.txt", big, "same\n"); diff != "" {
 		t.Fatalf("oversized original gave diff %q", diff)
@@ -634,9 +622,26 @@ func TestReadRejectsParentOutsideCurrentWorkingDir(t *testing.T) {
 	}
 }
 
-func TestReadRequiresApproval(t *testing.T) {
-	if !agent.ToolRequiresApproval((&Read{}), map[string]any{"path": "note.txt"}) {
-		t.Fatal("read should require approval")
+func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
+	dir := t.TempDir()
+	tool := &Read{}
+	for _, name := range []string{"README.md", ".ENV.local", "private.pem"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("text"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ask := tool.RequiresApproval(map[string]any{"path": name}, dir)
+		if ask != (name != "README.md") {
+			t.Errorf("%q prompted = %t", name, ask)
+		}
+	}
+	outside := filepath.Join(t.TempDir(), "README.md")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"", "missing", outside} {
+		if !tool.RequiresApproval(map[string]any{"path": path}, dir) {
+			t.Errorf("read %q bypassed approval", path)
+		}
 	}
 }
 
@@ -847,19 +852,13 @@ func TestFileApprovalScopesUseResolvedTargets(t *testing.T) {
 		t.Fatalf("absolute edit path collapsed into the relative scope: %q", got)
 	}
 
-	escapeA := read.ApprovalScopeIn(map[string]any{"path": "../a"}, dir)
-	escapeB := read.ApprovalScopeIn(map[string]any{"path": "../b"}, dir)
-	if escapeA == escapeB {
-		t.Fatalf("escaping paths collapsed to the same scope: %q", escapeA)
+	for _, path := range []string{"", "../a", "../b"} {
+		if got := read.ApprovalScopeIn(map[string]any{"path": path}, dir); got != "" {
+			t.Errorf("invalid read path %q has a remembered scope %q", path, got)
+		}
 	}
-	if want := "read\x00" + root + "\x00../a"; escapeA != want {
-		t.Fatalf("escaping scope = %q, want %q", escapeA, want)
-	}
-	if got := read.ApprovalScopeIn(map[string]any{}, dir); got != "read" {
-		t.Fatalf("empty path scope = %q, want read", got)
-	}
-	if got := edit.ApprovalScopeIn(map[string]any{}, dir); got != "edit" {
-		t.Fatalf("empty path scope = %q, want edit", got)
+	if got := edit.ApprovalScopeIn(map[string]any{}, dir); got != "" {
+		t.Fatalf("missing edit path has a remembered scope %q", got)
 	}
 }
 

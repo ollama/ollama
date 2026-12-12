@@ -13,9 +13,6 @@ type externalClosedMsg struct{ err error }
 
 var diffViewerLookPath = exec.LookPath
 
-// buildDiffViewerCmd returns the process that opens the user's nvim diff
-// viewer. Default: `nvim -c DiffviewOpen` in the working directory; OLLAMA_DIFF
-// overrides the whole command (run through the shell).
 func buildDiffViewerCmd(workingDir string) (*exec.Cmd, error) {
 	if override := strings.TrimSpace(os.Getenv("OLLAMA_DIFF")); override != "" {
 		cmd := exec.Command("sh", "-c", override)
@@ -32,9 +29,6 @@ func buildDiffViewerCmd(workingDir string) (*exec.Cmd, error) {
 
 var editorLookPath = exec.LookPath
 
-// buildEditorCmd returns the process that opens a plain nvim session (no
-// DiffviewOpen) in the working directory; OLLAMA_EDITOR overrides the whole command
-// (run through the shell), mirroring OLLAMA_DIFF for the diff viewer.
 func buildEditorCmd(workingDir string) (*exec.Cmd, error) {
 	if override := strings.TrimSpace(os.Getenv("OLLAMA_EDITOR")); override != "" {
 		cmd := exec.Command("sh", "-c", override)

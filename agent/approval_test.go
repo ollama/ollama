@@ -1,92 +1,29 @@
 package agent
 
-import (
-	"context"
-	"strings"
-	"testing"
+import "testing"
 
-	"github.com/ollama/ollama/api"
-)
-
-type mockTool struct {
-	name string
-}
-
-func (m mockTool) Name() string        { return m.name }
-func (m mockTool) Description() string { return "" }
-func (m mockTool) Schema() api.ToolFunction {
-	return api.ToolFunction{Name: m.name}
-}
-
-func (m mockTool) Execute(context.Context, ToolContext, map[string]any) (ToolResult, error) {
-	return ToolResult{}, nil
-}
-
-func TestToolApprovalScopeUsesScopedTool(t *testing.T) {
-	shellTool := mockScopedTool{
-		mockTool: mockTool{name: "bash"},
-		scope: func(args map[string]any) string {
-			if cmd, ok := args["command"].(string); ok {
-				cmd = strings.TrimSpace(cmd)
-				if cmd != "" {
-					return "bash\x00" + cmd
-				}
-			}
-			return "bash"
-		},
-	}
-	plainTool := mockTool{name: "edit"}
-	contextTool := mockContextScopedTool{
-		mockScopedTool: shellTool,
-		scopeIn: func(args map[string]any, workingDir string) string {
-			cmd, _ := args["command"].(string)
-			return "bash\x00" + workingDir + "\x00" + strings.TrimSpace(cmd)
-		},
-	}
-
-	tests := []struct {
-		tool Tool
-		name string
-		args map[string]any
-		want string
-	}{
-		{shellTool, "bash", map[string]any{"command": " pwd "}, "bash\x00pwd"},
-		{shellTool, "bash", map[string]any{"command": "Get-ChildItem"}, "bash\x00Get-ChildItem"},
-		{contextTool, "bash", map[string]any{"command": " pwd "}, "bash\x00/work\x00pwd"},
-		{plainTool, "edit", map[string]any{"path": "README.md"}, "edit"},
-	}
-	for _, tt := range tests {
-		if got := toolApprovalScope(tt.tool, tt.name, tt.args, "/work"); got != tt.want {
-			t.Fatalf("toolApprovalScope(%q) = %q, want %q", tt.name, got, tt.want)
+func TestRegistryRejectsDuplicateTool(t *testing.T) {
+	var registry Registry
+	first := &namedApprovalTestTool{name: "read"}
+	registry.Register(first)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("duplicate tool registration succeeded")
 		}
-	}
-}
-
-type mockScopedTool struct {
-	mockTool
-	scope func(args map[string]any) string
-}
-
-func (m mockScopedTool) ApprovalScope(args map[string]any) string {
-	return m.scope(args)
-}
-
-type mockContextScopedTool struct {
-	mockScopedTool
-	scopeIn func(args map[string]any, workingDir string) string
-}
-
-func (m mockContextScopedTool) ApprovalScopeIn(args map[string]any, workingDir string) string {
-	return m.scopeIn(args, workingDir)
+		if got, ok := registry.Get("read"); !ok || got != first {
+			t.Fatal("the duplicate registration replaced the original tool")
+		}
+	}()
+	registry.Register(&namedApprovalTestTool{name: "read"})
 }
 
 func TestSessionApplyApprovalScopes(t *testing.T) {
-	session := &Session{}
-	result := Approval{AllowScopes: []string{"edit", "bash\x00pwd", " "}}
+	session := &Session{ApprovalState: &ApprovalState{}}
+	result := Approval{Decision: ApproveScopes{"edit", "bash\x00pwd"}}
 
-	session.applyApproval(&result)
+	session.ApprovalState.Apply(result)
 
-	if !result.Allow {
+	if !result.Allowed() {
 		t.Fatal("scoped approval should allow the current request")
 	}
 	if !session.allows("edit") || !session.allows("bash\x00pwd") {
@@ -101,12 +38,49 @@ func TestSessionApplyApprovalScopes(t *testing.T) {
 }
 
 func TestSessionApplyApprovalAllowAll(t *testing.T) {
-	session := &Session{}
-	result := Approval{AllowAll: true}
+	session := &Session{ApprovalState: &ApprovalState{}}
+	result := Approval{Decision: ApproveAll}
 
-	session.applyApproval(&result)
+	session.ApprovalState.Apply(result)
 
-	if !result.Allow || !session.allows("anything") {
+	if !result.Allowed() || !session.allows("anything") {
 		t.Fatalf("allow all = %v result = %#v, want allow all", session.ApprovalState.AllGranted(), result)
+	}
+}
+
+func TestInvalidApprovalsFailClosed(t *testing.T) {
+	request := ApprovalRequest{}
+	request.AddToolCall("1", "write", "one", nil)
+	request.AddToolCall("2", "write", "two", nil)
+	for _, decision := range []ApprovalDecision{nil, approvalAction(99), ApproveScopes{}, ApproveScopes{"one", ""}, ApproveScopes{"one"}, ApproveScopes{"one", "two", "extra"}} {
+		var state ApprovalState
+		s := Session{ApprovalState: &state, ApprovalPrompter: &recordingApprovalPrompter{results: []Approval{{Decision: decision}}}}
+		got, err := s.authorizeToolCalls(t.Context(), request)
+		if err != nil || got.Allowed() || got.Decision == DenyAndContinue || state.AllGranted() || state.Allows("one") || state.Allows("extra") {
+			t.Fatalf("decision %#v yielded %+v, error %v", decision, got, err)
+		}
+	}
+}
+
+func TestApprovalCyclePreservesRememberedScopes(t *testing.T) {
+	const scope = "bash\x00/project\x00pwd"
+	var state ApprovalState
+	state.Set(true, map[string]bool{scope: true})
+	for _, step := range []struct {
+		hasReviewer bool
+		want        ApprovalMode
+	}{
+		{true, ApprovalModeReview},
+		{true, ApprovalModeAuto},
+		{true, ApprovalModeFull},
+		{false, ApprovalModeReview},
+		{false, ApprovalModeFull},
+	} {
+		if got := state.Cycle(step.hasReviewer); got != step.want || state.Mode() != step.want {
+			t.Fatalf("cycling permissions with reviewer=%t returned %v and stored %v, want %v", step.hasReviewer, got, state.Mode(), step.want)
+		}
+		if !state.Allows(scope) || state.Allows("other") != (step.want == ApprovalModeFull) {
+			t.Fatalf("unexpected scope grants in %v mode", step.want)
+		}
 	}
 }

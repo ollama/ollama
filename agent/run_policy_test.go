@@ -2,8 +2,6 @@ package agent
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -57,22 +55,8 @@ func TestReviewUnsupportedToolsRequiresCompleteJSON(t *testing.T) {
 		if len(next.Tools) > 0 || !strings.Contains(next.Messages[1].Content, " end") || next.Truncate == nil || *next.Truncate || next.Shift == nil || *next.Shift || !next.IgnoreModelMessages {
 			t.Fatal("review dropped action details or allowed truncation")
 		}
-		if strings.Contains(text, "risk_level") != (err == nil && approval.Allow) {
+		if strings.Contains(text, "risk_level") != (err == nil && approval.Allowed()) {
 			t.Errorf("decision %s yielded %+v, %v", text, approval, err)
-		}
-	}
-}
-
-func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
-	dir := t.TempDir()
-	s := Session{ApprovalState: &ApprovalState{}}
-	for _, name := range []string{"README.md", ".ENV.local", "private.pem"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("text"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		ask := s.needsApproval(namedApprovalTestTool{name: "read"}, "read", map[string]any{"path": name}, dir)
-		if ask != (name != "README.md") {
-			t.Errorf("%q prompted = %t", name, ask)
 		}
 	}
 }

@@ -46,7 +46,10 @@ func TestTaskPickerInventory(t *testing.T) {
 	}
 	check := func(cmd string, want ...string) {
 		t.Helper()
-		r := run(cmd)
+		r, ok := run(cmd).Action.(chatui.Picker)
+		if !ok {
+			t.Fatalf("%s did not open a picker", cmd)
+		}
 		if r.RefreshItems != nil {
 			var err error
 			r.Items, err = r.RefreshItems()
@@ -58,7 +61,7 @@ func TestTaskPickerInventory(t *testing.T) {
 		for _, item := range r.Items {
 			got = append(got, item.Name)
 		}
-		if r.Picker != cmd || !slices.Equal(got, want) {
+		if r.Command != cmd || !slices.Equal(got, want) {
 			t.Fatalf("%s got %q, want %q", cmd, got, want)
 		}
 	}
@@ -74,7 +77,7 @@ func TestTaskPickerInventory(t *testing.T) {
 		t.Fatalf("/list returned %q", got)
 	}
 	check("/local", "local2:local")
-	s.opts.Messages = []api.Message{{Role: "user", Content: "Remember this"}}
+	s.conversation.load([]api.Message{{Role: "user", Content: "Remember this"}})
 	run("/save snapshot")
 	check("/load", "local3:local", "remote:cloud")
 	s.cloudEnabled = false
@@ -107,7 +110,7 @@ func TestTaskPickerRefresh(t *testing.T) {
 	base, _ := url.Parse(server.URL)
 	s := &taskSession{sessionCtx: ctx, client: api.NewClient(base, server.Client())}
 	s.inventory.list = &api.ListResponse{Models: []api.ListModelResponse{{Name: "old:latest"}}}
-	open := func() chatui.Reply {
+	open := func() chatui.Picker {
 		t.Helper()
 		r, err := s.modelPicker("/model")
 		if err != nil || r.RefreshItems == nil || len(r.Items) != 1 || r.Items[0].Name != "old:local" {
@@ -123,7 +126,7 @@ func TestTaskPickerRefresh(t *testing.T) {
 	}
 	second := open()
 	close(release)
-	for _, r := range []chatui.Reply{first, second} {
+	for _, r := range []chatui.Picker{first, second} {
 		if got, err := r.RefreshItems(); err != nil || !slices.Equal(got, r.Items) {
 			t.Fatalf("failed refresh discarded previous choices: %v, %v", got, err)
 		}

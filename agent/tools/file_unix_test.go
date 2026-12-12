@@ -102,8 +102,7 @@ func TestReadRejectsSymlinkInsideWorkingDirToOutside(t *testing.T) {
 	if err := os.WriteFile(target, []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// A symlink to a sibling file still resolves inside the root; Read must
-	// reject it regardless, consistent with Edit's rejectFinalSymlink.
+	// Even a symlink that stays inside the root requires the caller to name its target.
 	link := filepath.Join(root, "alias")
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)

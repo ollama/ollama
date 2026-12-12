@@ -16,10 +16,7 @@ func RequiredStringArg(args map[string]any, key string) (string, error) {
 	return value, nil
 }
 
-// OptionalIntArg returns the integer argument at key and whether it was
-// supplied. JSON numbers arrive as float64 and are accepted when whole;
-// numeric strings are parsed after trimming. A supplied value that cannot be
-// read as an integer is an error.
+// OptionalIntArg accepts whole JSON numbers and numeric strings. A malformed supplied value is an error.
 func OptionalIntArg(args map[string]any, key string) (int, bool, error) {
 	value, ok := args[key]
 	if !ok {
@@ -50,8 +47,7 @@ func OptionalIntArg(args map[string]any, key string) (int, bool, error) {
 	}
 }
 
-// OptionalBoolArg returns the boolean argument at key and whether it was
-// supplied as a bool; a missing or non-boolean value yields false.
+// OptionalBoolArg reports false for missing or non-boolean values.
 func OptionalBoolArg(args map[string]any, key string) (bool, bool) {
 	value, ok := args[key].(bool)
 	return value, ok

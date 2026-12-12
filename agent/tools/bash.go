@@ -47,38 +47,21 @@ func (b *Bash) Schema() api.ToolFunction {
 	}
 }
 
-func (b *Bash) RequiresApproval(map[string]any) bool {
+func (b *Bash) RequiresApproval(map[string]any, string) bool {
 	return true
 }
 
-// ApprovalScope scopes shell approval to the exact, trimmed command string
-// using a NUL separator: "<tool>\x00<command>". "Always allow this command"
-// matches ONLY that precise string — any whitespace, quoting, or casing
-// variant re-prompts. The NUL separator is safe because a shell command
-// string cannot contain a literal NUL.
-func (b *Bash) ApprovalScope(args map[string]any) string {
-	name := b.Name()
-	if command, ok := args["command"].(string); ok {
-		command = strings.TrimSpace(command)
-		if command != "" {
-			return name + "\x00" + command
-		}
-	}
-	return name
-}
-
-// ApprovalScopeIn also keys on the canonical working directory, so a grant
-// made in one directory does not carry over after a cd elsewhere.
+// ApprovalScopeIn keys grants to the trimmed command and canonical working directory.
 func (b *Bash) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	name := b.Name()
 	command, _ := args["command"].(string)
 	command = strings.TrimSpace(command)
 	if command == "" {
-		return name
+		return ""
 	}
 	wd, err := workingDirAbs(workingDir)
 	if err != nil {
-		wd = strings.TrimSpace(workingDir)
+		return ""
 	}
 	return name + "\x00" + wd + "\x00" + command
 }
@@ -157,13 +140,7 @@ func bashContentWithError(content, msg string) string {
 	return content + "\n\n" + msg
 }
 
-// rejectUnsafeShellCommand applies a best-effort blocklist for obviously
-// destructive or credential-exfiltrating commands. It is defense-in-depth
-// ONLY: the interactive approval prompt is the real security control, and
-// this check must not be relied upon as a sandbox. Sophisticated or novel
-// dangerous commands (e.g. find / -delete, dd, fork bombs, custom binaries)
-// are NOT caught here and will simply be routed through approval like any
-// other command. Keep the approval prompt as the gate.
+// This blocklist catches common dangerous commands. Tool approval remains the permission boundary.
 func rejectUnsafeShellCommand(command string) error {
 	switch {
 	case hasUnsafeRecursiveDelete(command):
@@ -176,14 +153,7 @@ func rejectUnsafeShellCommand(command string) error {
 }
 
 func hasUnsafeRecursiveDelete(command string) bool {
-	// Check each command segment independently. shellSafetyText flattens
-	// separators (; & | newlines) to spaces, which would otherwise let the
-	// rm target scan bleed across command boundaries — e.g.
-	// "rm -rf build && echo ~/.ssh/config" flattened to one token stream
-	// would treat the unrelated ~/.ssh/config (a ~/-prefixed "unsafe
-	// target") as an rm argument. Splitting on separators first restores
-	// command boundaries while still catching multi-target single commands
-	// like "rm -rf build /etc".
+	// Scan segments separately to keep later commands' arguments out of the deletion targets.
 	for _, segment := range shellSegments(command) {
 		fields := shellSafetyFields(segment)
 		for i, field := range fields {
@@ -198,14 +168,7 @@ func hasUnsafeRecursiveDelete(command string) bool {
 	return false
 }
 
-// shellSegments splits a command on shell control operators (;, &, |, &&,
-// ||) and newlines, returning the individual command segments. It operates on
-// the lowercased raw command before quote/separator normalization so that
-// command boundaries are preserved for per-segment checks. Subshell parens are
-// intentionally NOT treated as separators: splitting on them would fragment
-// command substitutions like "rm -rf $(echo /)" into "rm -rf $" and "echo /",
-// hiding the destructive "/" target from the per-segment scan. Empty segments
-// are dropped.
+// Keep parentheses in the segment so a command substitution remains part of the target being checked.
 func shellSegments(command string) []string {
 	command = strings.ToLower(command)
 	var segments []string

@@ -3,9 +3,9 @@ package chat
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
-	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ollama/ollama/agent"
@@ -14,13 +14,12 @@ import (
 )
 
 type State struct {
-	SkillDescriptions                                    map[string]string
 	Permissions                                          *agent.ApprovalState
 	SuppressThinking                                     bool
 	Model, Dir, Reviewer                                 string
 	Context                                              int
 	MultiModal, HideThinking, Verbose, History, WordWrap bool
-	Commands                                             []string
+	Commands                                             []Command
 }
 
 type Input struct {
@@ -29,25 +28,36 @@ type Input struct {
 }
 
 type Reply struct {
-	Preview      *api.ChatRequest
-	Estimate     int
-	Loaded       []api.Message
-	State        State
-	Text         string
-	Clear        bool
-	Picker       string
-	Items        []tui.SelectItem
-	RefreshItems func() ([]tui.SelectItem, error)
+	State  State
+	Text   string
+	Action ReplyAction
+}
+
+// A command can request one terminal action, applied on the UI goroutine.
+type ReplyAction interface {
+	apply(*chatModel) tea.Cmd
+}
+
+type Load []api.Message
+
+func (messages Load) apply(m *chatModel) tea.Cmd {
+	m.loadTranscript(messages)
+	return nil
+}
+
+type Clear struct{}
+
+func (Clear) apply(m *chatModel) tea.Cmd {
+	m.transcript = transcript{}
+	return tea.ClearScreen
 }
 
 // Execute runs on a worker. The UI owns the terminal and serializes commands,
 // streamed events, approval decisions, and the final state of each turn.
 type Execute func(context.Context, Input, agent.EventSink, agent.ApprovalPrompter) (Reply, error)
 
-// chatModel owns focus and routes Bubble Tea messages. The worker only
-// receives an Input and the turn's event and approval interfaces.
 type chatModel struct {
-	ctx   context.Context
+	ctx   context.Context //nolint:containedctx // Bubble Tea callbacks start workers under the terminal session lifetime.
 	exec  Execute
 	state State
 
@@ -69,12 +79,11 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 		layout:   newLayout(80, 24),
 	}
 	m.loadTranscript(initial)
-	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithoutSignalHandler()).Run()
+	_, err := tea.NewProgram(m, tea.WithOutput(&inlineOutput{File: os.Stdout}), tea.WithContext(ctx), tea.WithoutSignalHandler()).Run()
 	return err
 }
 
-// An explicit --hidethinking also applies to the expandable transcript
-// and request preview. Never change the messages sent back to the model.
+// --hidethinking hides reasoning in the transcript and preview while preserving the model history.
 func (s State) displayMessages(messages []api.Message) []api.Message {
 	if !s.SuppressThinking {
 		return messages
@@ -94,14 +103,12 @@ func (m *chatModel) loadTranscript(messages []api.Message) {
 }
 
 func (m *chatModel) Init() tea.Cmd {
-	return m.layout.printBlock(chatHeaderStyle.Render("Ollama") + "  " + clean(m.state.Model) + "\n" + chatMetaStyle.Render(clean(m.state.Dir)) + "\n")
+	return m.layout.printBlock(chatHeaderStyle.Render("Ollama") + "  " + tui.TerminalText(m.state.Model) + "\n" + chatMetaStyle.Render(tui.TerminalText(m.state.Dir)) + "\n")
 }
 
 func (m *chatModel) start(in Input) tea.Cmd {
 	m.notice = ""
-	switch in.Text {
-	case "/model", "/local", "/cloud", "/load", "/reviewer model":
-	default:
+	if !m.state.opensPicker(in.Text) {
 		m.transcript.live.status = "Working…"
 	}
 	m.turn = startTurn(m.ctx, m.exec, in)
@@ -133,17 +140,18 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case doneMsg:
 		m.turn.cancel()
 		m.turn = nil
+		// Display settings belong to the event loop and can change mid-turn.
+		v.reply.State.History = m.state.History
+		v.reply.State.Verbose = m.state.Verbose
+		v.reply.State.WordWrap = m.state.WordWrap
 		m.state = v.reply.State
 		m.notice = ""
-		open := m.overlay.open(v.reply)
-		if v.reply.Loaded != nil {
-			m.loadTranscript(v.reply.Loaded)
+		m.overlay = overlay{}
+		var action tea.Cmd
+		if v.err == nil && v.reply.Action != nil {
+			action = v.reply.Action.apply(m)
 		}
-		if v.reply.Clear {
-			m.transcript = transcript{}
-			return m, tea.ClearScreen
-		}
-		return m, tea.Sequence(m.transcript.finish(v.reply.Text, v.err, m.layout), open)
+		return m, tea.Sequence(m.transcript.finish(v.reply.Text, v.err, m.layout), action)
 	case pickerItemsMsg:
 		if v.picker == m.overlay.picker {
 			if v.err != nil {
@@ -215,7 +223,7 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		switch key {
 		case "ctrl+o", "ctrl+home", "ctrl+end", "pgup", "pgdown":
 			return m.transcript.liveKey(key, m.state, m.layout)
-		case "enter", "ctrl+d", "ctrl+r", "ctrl+l", "ctrl+g", "ctrl+t":
+		case "ctrl+d", "ctrl+r", "ctrl+l", "ctrl+g", "ctrl+t":
 			return nil
 		}
 	}
@@ -252,7 +260,10 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	case "enter":
 		return m.submit()
 	default:
-		if err := m.composer.edit(k, m.state, running); err != nil {
+		if running && m.turn.ctx.Err() == nil {
+			m.notice = ""
+		}
+		if err := m.composer.edit(k, m.state); err != nil {
 			m.notice = err.Error()
 		}
 	}
@@ -260,13 +271,31 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 }
 
 func (m *chatModel) submit() tea.Cmd {
-	raw, in := m.composer.take(m.state)
-	switch raw {
-	case "":
+	raw := strings.TrimSpace(string(m.composer.input))
+	if strings.HasPrefix(raw, "/") && m.composer.completeInput(m.state) {
 		return nil
-	case "/bye", "/exit", "/quit":
+	}
+	name, arg, _ := strings.Cut(raw, " ")
+	command := m.state.command(name)
+	if command.Apply != nil && command.Apply(&m.state, strings.TrimSpace(arg)) {
+		m.composer.reset()
+		m.notice = ""
+		return m.transcript.reflow(m.state, m.layout)
+	}
+	if m.turn != nil && m.state.command(raw).Local != CopyAnswer {
+		if command.Name != "" {
+			m.notice = "Press enter after this response to run " + name
+		}
+		return nil
+	}
+	raw, in := m.composer.take(m.state)
+	if raw == "" {
+		return nil
+	}
+	switch m.state.command(raw).Local {
+	case Quit:
 		return tea.Quit
-	case "/copy":
+	case CopyAnswer:
 		if m.transcript.lastAnswer == "" {
 			m.notice = "No response to copy"
 			return nil
@@ -277,15 +306,6 @@ func (m *chatModel) submit() tea.Cmd {
 		m.composer.remember(in.Text)
 	}
 	return tea.Sequence(m.transcript.user(raw, m.layout), m.start(in))
-}
-
-func clean(text string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) && r != '\n' && r != '\t' {
-			return '�'
-		}
-		return r
-	}, text)
 }
 
 func clamp(n, lo, hi int) int { return min(max(n, lo), hi) }

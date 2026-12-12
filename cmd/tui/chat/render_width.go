@@ -8,34 +8,10 @@ import (
 	"github.com/mattn/go-runewidth"
 )
 
-func allBlankLines(lines []string) bool {
-	for _, l := range lines {
-		if strings.TrimSpace(stripChatANSI(l)) != "" {
-			return false
-		}
-	}
-	return true
-}
-
 var chatANSISequencePattern = regexp.MustCompile(`\x1b\[[0-9;:]*[A-Za-z]`)
 
 func stripChatANSI(s string) string {
 	return chatANSISequencePattern.ReplaceAllString(s, "")
-}
-
-func displayColumnToRuneIndex(line string, col int) int {
-	if col <= 0 {
-		return 0
-	}
-	width := 0
-	for i, r := range []rune(line) {
-		next := width + runewidth.RuneWidth(r)
-		if col < next {
-			return i
-		}
-		width = next
-	}
-	return len([]rune(line))
 }
 
 func truncateRunes(value string, limit int) string {

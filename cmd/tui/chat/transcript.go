@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	coreagent "github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 type chatEntry struct {
@@ -17,8 +18,7 @@ type chatEntry struct {
 	content    string
 	label      string
 	detail     string
-	status     string
-	err        string
+	status     coreagent.ToolStatus
 	toolID     string
 	args       map[string]any
 	expanded   bool
@@ -104,9 +104,9 @@ func (m *transcript) transcriptLines(width int) []string {
 func renderEntry(entry chatEntry) (string, string) {
 	switch entry.role {
 	case "user":
-		return "", clean(entry.content)
+		return "", tui.TerminalText(entry.content)
 	case "assistant":
-		return "", clean(entry.content)
+		return "", tui.TerminalText(entry.content)
 	case "thinking":
 		return chatMetaStyle.Render("•") + " ", thinkingStatusLine(entry)
 	case "review":
@@ -115,8 +115,7 @@ func renderEntry(entry chatEntry) (string, string) {
 	case "slash":
 		return chatMetaStyle.Render("•") + " ", entry.content
 	case "compaction_summary":
-		prefix := toolStatusStyle(entry.status).Render("•") + " "
-		return prefix, compactionSummaryStatusLine(entry)
+		return chatToolDoneStyle.Render("•") + " ", "Compacted summary"
 	case "tool":
 		prefix := toolStatusStyle(entry.status).Render("•") + " "
 		return prefix, toolStatusLine(entry)
@@ -126,9 +125,9 @@ func renderEntry(entry chatEntry) (string, string) {
 	case "error":
 		return chatErrorStyle.Render("err ") + " ", entry.content
 	case "system":
-		return "", clean(entry.content)
+		return "", tui.TerminalText(entry.content)
 	default:
-		return "", clean(entry.content)
+		return "", tui.TerminalText(entry.content)
 	}
 }
 
@@ -139,7 +138,7 @@ func (m *transcript) renderEntryLines(entry chatEntry, body string, width int, c
 	switch entry.role {
 	case "assistant":
 		if !m.wordWrap {
-			return splitRenderedBody(ansi.Hardwrap(clean(body), width, true))
+			return splitRenderedBody(ansi.Hardwrap(tui.TerminalText(body), width, true))
 		}
 		innerWidth := max(1, width-lipgloss.Width(chatMessageIndent))
 		lines := indentLines(splitRenderedBody(renderMarkdownForViewWithCodeCache(body, innerWidth, codeCache)), chatMessageIndent)
@@ -154,7 +153,7 @@ func (m *transcript) renderEntryLines(entry chatEntry, body string, width int, c
 	case "user":
 		return renderUserMessageLines(body, width)
 	case "compaction_summary":
-		return renderCompactionSummaryLines(entry, width)
+		return renderCompactionSummaryLines(entry, body, width)
 	case "tool":
 		if entryHasExpandableOutput(entry) {
 			return renderToolResultLines(entry, width)
@@ -254,8 +253,8 @@ func historyRoleStyle(role string) lipgloss.Style {
 	}
 }
 
-func renderCompactionSummaryLines(entry chatEntry, width int) []string {
-	lines := wrapChatText(compactionSummaryStatusLine(entry), width)
+func renderCompactionSummaryLines(entry chatEntry, label string, width int) []string {
+	lines := wrapChatText(label, width)
 	if !entry.expanded || strings.TrimSpace(entry.content) == "" {
 		return lines
 	}
@@ -264,16 +263,6 @@ func renderCompactionSummaryLines(entry chatEntry, width int) []string {
 	return lines
 }
 
-func compactionSummaryStatusLine(entry chatEntry) string {
-	segment := toolStatusStyle(entry.status).Render(toolStatusLabel(entry))
-	if segment == "" {
-		return "Compacted summary"
-	}
-	return fmt.Sprintf("Compacted summary %s", segment)
-}
-
-// reviewStatusLabel formats the auto-review verdict for the transcript.
-// The grading model is named when it differs from the session model.
 func reviewStatusLabel(review *coreagent.ReviewDecision, sessionModel string) string {
 	if review == nil {
 		return ""
@@ -314,7 +303,7 @@ func renderThinkingLines(entry chatEntry, width int) []string {
 
 func thinkingStatusLine(entry chatEntry) string {
 	if strings.TrimSpace(entry.label) != "" {
-		return clean(entry.label)
+		return tui.TerminalText(entry.label)
 	}
 	return "Thinking"
 }
@@ -326,12 +315,6 @@ func formatTokenCount(count int) string {
 	return fmt.Sprintf("%d tokens", count)
 }
 
-// turnMetricsStatus renders the last chat POST's usage segment for the
-// status line: input tokens the server evaluated (the full prompt on
-// servers that report cached tokens), output tokens it generated, and the
-// cache hit rate as a percentage of the input. The segment is omitted
-// until Ollama reports usage, and the cache hit is omitted when the server
-// does not report cached tokens (older local servers and Ollama Cloud).
 func (m *transcript) turnMetricsStatus() string {
 	metrics := m.lastTurnMetrics
 	if metrics == nil {
@@ -390,19 +373,6 @@ func formatInteger(value int) string {
 	return b.String()
 }
 
-func renderFullFrame(content string, width, height int) string {
-	width, height = defaultSize(width, height)
-	rendered := lipgloss.NewStyle().MaxWidth(width).Render(content)
-	lines := strings.Split(strings.TrimRight(rendered, "\n"), "\n")
-	if len(lines) > height {
-		lines = lines[:height]
-	}
-	for len(lines) < height {
-		lines = append(lines, "")
-	}
-	return strings.Join(lines, "\n")
-}
-
 func renderFrameLines(lines []string, width, height int) string {
 	width, height = defaultSize(width, height)
 	if len(lines) > height {
@@ -439,8 +409,8 @@ func clipRenderedLine(line string, width int) string {
 }
 
 func newChatEntry(entry chatEntry) chatEntry {
-	entry.label, entry.detail = clean(entry.label), clean(entry.detail)
-	entry.content, entry.err = clean(entry.content), clean(entry.err)
+	entry.label, entry.detail = tui.TerminalText(entry.label), tui.TerminalText(entry.detail)
+	entry.content = tui.TerminalText(entry.content)
 	if entry.version <= 0 {
 		entry.version = 1
 	}
@@ -474,7 +444,6 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 				entries = append(entries, newChatEntry(chatEntry{
 					role:    "compaction_summary",
 					content: summary,
-					status:  "done",
 				}))
 				continue
 			}
@@ -485,7 +454,6 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 					role:    "thinking",
 					content: msg.Thinking,
 					label:   "Thinking",
-					status:  "done",
 				}))
 			}
 			for _, call := range msg.ToolCalls {
@@ -501,7 +469,6 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 				entries = append(entries, newChatEntry(chatEntry{
 					role:    "compaction_summary",
 					content: summary,
-					status:  "done",
 				}))
 				continue
 			}
@@ -513,18 +480,12 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 				}
 				args = call.Function.Arguments.ToMap()
 			}
-			status := "done"
-			if isDisabledToolResult(msg.Content) {
-				status = "disabled"
-			} else if isDeniedToolResult(msg.Content) {
-				status = "denied"
-			}
 			entries = append(entries, newChatEntry(chatEntry{
 				role:    "tool",
 				content: msg.Content,
 				label:   toolInvocationLabel(toolName, args),
 				detail:  toolName,
-				status:  status,
+				status:  importedToolStatus(msg.Content),
 				toolID:  msg.ToolCallID,
 				args:    args,
 			}))
@@ -551,6 +512,7 @@ func indentLines(lines []string, prefix string) []string {
 	}
 	return out
 }
+
 func splitRenderedBody(body string) []string {
 	body = strings.TrimRight(body, "\n")
 	if body == "" {
@@ -559,24 +521,25 @@ func splitRenderedBody(body string) []string {
 	return strings.Split(body, "\n")
 }
 
-func toolFinishedStatus(event coreagent.Event) string {
-	switch event.ToolStatus {
-	case coreagent.ToolStatusDenied:
-		return "denied"
-	case coreagent.ToolStatusDisabled:
-		return "disabled"
-	case coreagent.ToolStatusDone:
-		return "done"
+// Stored model messages predate typed tool events. Only interpret text
+// while importing them, never when a live tool returns arbitrary file data.
+func importedToolStatus(content string) coreagent.ToolStatus {
+	text := strings.ToLower(strings.TrimSpace(content))
+	switch {
+	case strings.HasPrefix(text, "tool execution disabled"):
+		return coreagent.ToolStatusDisabled
+	case strings.HasPrefix(text, "tool execution skipped"):
+		return coreagent.ToolStatusSkipped
+	case strings.HasPrefix(text, "tool execution denied"), strings.HasPrefix(text, "tool approval canceled"),
+		strings.HasPrefix(text, "the user declined this action."), strings.HasPrefix(text, "auto review denied"):
+		return coreagent.ToolStatusDenied
+	case strings.HasPrefix(text, "error: "):
+		return coreagent.ToolStatusFailed
+	default:
+		return coreagent.ToolStatusDone
 	}
-	// failed/skipped/unknown: derive from content and error fields.
-	if isDeniedToolResult(event.Content) || isDeniedToolResult(event.Error) {
-		return "denied"
-	}
-	if event.Error != "" {
-		return "error"
-	}
-	return "done"
 }
+
 func defaultSize(width, height int) (int, int) {
 	if width <= 0 {
 		width = defaultViewWidth
@@ -586,6 +549,7 @@ func defaultSize(width, height int) (int, int) {
 	}
 	return width, height
 }
+
 func pluralSuffix(count int) string {
 	if count == 1 {
 		return ""

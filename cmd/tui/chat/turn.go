@@ -20,8 +20,8 @@ type doneMsg struct {
 }
 
 type turn struct {
-	parent context.Context
-	ctx    context.Context
+	parent context.Context //nolint:containedctx // The UI drains final outcomes until the program exits.
+	ctx    context.Context //nolint:containedctx // Esc cancels only this worker and its in-flight approval.
 	cancel context.CancelFunc
 	events chan tea.Msg
 }
@@ -36,9 +36,8 @@ func (t *turn) send(ctx context.Context, msg tea.Msg) error {
 }
 
 func (t *turn) Emit(event agent.Event) error {
-	// A canceled batch still settles each call. Deliver those outcomes in
-	// order before doneMsg, even when Esc stopped the worker.
-	if event.Type == agent.EventToolFinished {
+	// Deliver each canceled call's final outcome before doneMsg.
+	if _, final := event.Payload.(*agent.ToolFinished); final {
 		return t.send(t.parent, event)
 	}
 	return t.send(t.ctx, event)
@@ -57,8 +56,7 @@ func (t *turn) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (a
 	}
 }
 
-// The worker runs on a child context. The UI keeps draining the channel
-// after Esc so it can receive doneMsg and release the active turn.
+// Esc cancels the worker. Keep draining on the parent context until doneMsg arrives.
 func startTurn(parent context.Context, exec Execute, in Input) *turn {
 	ctx, cancel := context.WithCancel(parent)
 	t := &turn{parent: parent, ctx: ctx, cancel: cancel, events: make(chan tea.Msg, 32)}
@@ -69,8 +67,7 @@ func startTurn(parent context.Context, exec Execute, in Input) *turn {
 	return t
 }
 
-// Hold at most one display frame of adjacent text. Stop immediately at a
-// boundary so a tool, approval or final reply can never overtake its text.
+// Stop the display frame at the first boundary so approvals and tool events stay in order.
 type streamFrame struct {
 	delta agent.Event
 	next  tea.Msg
@@ -86,36 +83,61 @@ func (t *turn) wait() tea.Cmd {
 			return nil
 		}
 		first, ok := msg.(agent.Event)
-		if !ok || (first.Type != agent.EventMessageDelta && first.Type != agent.EventThinkingDelta && first.Type != agent.EventToolOutput) {
+		if !ok {
 			return msg
+		}
+		firstText, stream := streamChunk(first, first)
+		if !stream {
+			return first
 		}
 		timer := time.NewTimer(time.Second / 60)
 		defer timer.Stop()
 		var text strings.Builder
-		current := first
+		text.WriteString(firstText)
 		for {
-			if first.Type == agent.EventThinkingDelta {
-				text.WriteString(current.Thinking)
-			} else {
-				text.WriteString(current.Content)
-			}
 			select {
 			case msg = <-events:
-				current, ok = msg.(agent.Event)
-				if ok && current.Type == first.Type {
-					continue
+				if next, ok := msg.(agent.Event); ok {
+					if chunk, matches := streamChunk(first, next); matches {
+						text.WriteString(chunk)
+						continue
+					}
 				}
 			case <-timer.C:
 				msg = nil
 			case <-ctx.Done():
 				return nil
 			}
-			if first.Type == agent.EventThinkingDelta {
-				first.Thinking = text.String()
-			} else {
-				first.Content = text.String()
+			// Other sinks also receive the original payload. Build the display
+			// frame without mutating it.
+			switch data := first.Payload.(type) {
+			case *agent.MessageDelta:
+				first.Payload = &agent.MessageDelta{Content: text.String()}
+			case *agent.ThinkingDelta:
+				first.Payload = &agent.ThinkingDelta{Thinking: text.String()}
+			case *agent.ToolOutput:
+				frame := *data
+				frame.Content = text.String()
+				first.Payload = &frame
 			}
 			return streamFrame{delta: first, next: msg}
 		}
+	}
+}
+
+func streamChunk(first, next agent.Event) (string, bool) {
+	if first.EventMetadata != next.EventMetadata || first.Type() != next.Type() {
+		return "", false
+	}
+	switch data := next.Payload.(type) {
+	case *agent.MessageDelta:
+		return data.Content, true
+	case *agent.ThinkingDelta:
+		return data.Thinking, true
+	case *agent.ToolOutput:
+		source, ok := first.Payload.(*agent.ToolOutput)
+		return data.Content, ok && source.ToolCallID == data.ToolCallID && source.ToolName == data.ToolName
+	default:
+		return "", false
 	}
 }

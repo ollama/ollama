@@ -21,15 +21,10 @@ import (
 
 const (
 	maxReadBytes = 200000
-	// maxReadImageBytes caps image attachments, mirroring the 100MB limit the
-	// chat input path applies to pasted/dropped images (filedata.GetData).
+	// Match the chat input limit for image attachments.
 	maxReadImageBytes = 100 * 1024 * 1024
-	// editDiffMaxLines caps the unified diff appended to a successful edit
-	// result; whole middle hunks are elided beyond it.
-	editDiffMaxLines = 200
-	// editDiffMaxBytes skips the appended diff when either content version is
-	// too large to diff cheaply. The edit path already rejects files over
-	// maxReadBytes, so this guards the diff rendering itself.
+	editDiffMaxLines  = 200
+	// Skip diff generation for large inputs even when the edit itself fits.
 	editDiffMaxBytes = 1 << 20
 )
 
@@ -68,8 +63,55 @@ func (r *Read) Schema() api.ToolFunction {
 	}
 }
 
-func (r *Read) RequiresApproval(map[string]any) bool {
-	return true
+func (r *Read) RequiresApproval(args map[string]any, workingDir string) bool {
+	path, _ := args["path"].(string)
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return true
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(workingDir, path)
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil || sensitivePath(target) {
+		return true
+	}
+	root, err := filepath.EvalSymlinks(workingDir)
+	if err != nil {
+		return true
+	}
+	rel, err := filepath.Rel(root, target)
+	return err != nil || !filepath.IsLocal(rel)
+}
+
+var sensitivePathNames = []string{
+	".env", ".env.*", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+	"*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_dsa*", "id_ecdsa*",
+	"id_ed25519*", "credentials", "credentials.*", "*.kdbx",
+}
+
+var sensitiveDirNames = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true}
+
+func sensitivePath(path string) bool {
+	parts := strings.FieldsFunc(strings.ToLower(path), func(r rune) bool { return r == '/' || r == '\\' })
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts[:len(parts)-1] {
+		if sensitiveDirNames[part] {
+			return true
+		}
+	}
+	base := parts[len(parts)-1]
+	if sensitiveDirNames[base] {
+		return true
+	}
+	for _, pattern := range sensitivePathNames {
+		if ok, _ := filepath.Match(pattern, base); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Read) ApprovalScopeIn(args map[string]any, workingDir string) string {
@@ -125,9 +167,6 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	return agent.ToolResult{Content: content}, nil
 }
 
-// readImageResult serves a read call on an image file. When the model
-// supports images the raw bytes are returned as image data the model can
-// see; otherwise the call fails cleanly instead of returning binary noise.
 func readImageResult(toolCtx agent.ToolContext, file *os.File, path, kind string, size int64, args map[string]any) (agent.ToolResult, error) {
 	selection, err := readSelectionFromArgs(args)
 	if err != nil {
@@ -152,16 +191,12 @@ func readImageResult(toolCtx agent.ToolContext, file *os.File, path, kind string
 	}, nil
 }
 
-// readImageKinds maps sniffed content types to a short display name. Matches
-// the image types accepted by the chat input path (filedata.GetData).
 var readImageKinds = map[string]string{
 	"image/jpeg": "JPEG",
 	"image/png":  "PNG",
 	"image/webp": "WEBP",
 }
 
-// sniffImageKind detects whether file is a supported image from its first
-// bytes, restoring the read offset before returning.
 func sniffImageKind(file *os.File) (string, error) {
 	buf := make([]byte, 512)
 	n, err := file.Read(buf)
@@ -224,7 +259,7 @@ func (e *Edit) Schema() api.ToolFunction {
 	}
 }
 
-func (e *Edit) RequiresApproval(map[string]any) bool {
+func (e *Edit) RequiresApproval(map[string]any, string) bool {
 	return true
 }
 
@@ -283,9 +318,7 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		updated = strings.ReplaceAll(content, edits[0].OldText, edits[0].NewText)
 		replacements = matches
 	} else {
-		// Every edit is matched against the original file content rather
-		// than the output of earlier edits, so each edit must match exactly
-		// once and edits must target disjoint regions.
+		// Match edits against the original content so their target ranges are unambiguous.
 		matched := make([]editMatch, 0, len(edits))
 		for i, edit := range edits {
 			count := strings.Count(content, edit.OldText)
@@ -338,13 +371,11 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	return agent.ToolResult{Content: message}, nil
 }
 
-// editReplacement is one targeted replacement within an edit call.
 type editReplacement struct {
 	OldText string
 	NewText string
 }
 
-// editMatch locates one editReplacement within the original file content.
 type editMatch struct {
 	editIndex int
 	offset    int
@@ -352,9 +383,6 @@ type editMatch struct {
 	newText   string
 }
 
-// parseEditArgs normalizes edit arguments from a tool call into a list of
-// replacements. It accepts the `edits` array form and tolerates legacy
-// top-level old_text/new_text arguments and stringified JSON.
 func parseEditArgs(args map[string]any) ([]editReplacement, bool, error) {
 	replaceAll, _ := agent.OptionalBoolArg(args, "replace_all")
 
@@ -421,8 +449,6 @@ func parseEditArray(raw any) ([]editReplacement, error) {
 	return edits, nil
 }
 
-// editTextArg reads the first present string key, tolerating both snake_case
-// and camelCase spellings that models emit.
 func editTextArg(entry map[string]any, keys ...string) (string, bool) {
 	for _, key := range keys {
 		if value, ok := entry[key].(string); ok {
@@ -446,10 +472,6 @@ func editAmbiguousError(path string, editIndex, totalEdits, occurrences int) err
 	return fmt.Errorf("edits[%d].old_text matched %d times in %s; each edit must match exactly once, so provide more surrounding context", editIndex, occurrences, path)
 }
 
-// editUnifiedDiff renders a standard unified diff (--- a/<path>, +++ b/<path>,
-// @@ hunks, three context lines) from the original file content to the edited
-// content. It returns "" when there is nothing to append: identical content,
-// or content too large to diff.
 func editUnifiedDiff(path, original, updated string) string {
 	if len(original) > editDiffMaxBytes || len(updated) > editDiffMaxBytes {
 		return ""
@@ -467,9 +489,7 @@ func editUnifiedDiff(path, original, updated string) string {
 	return truncateUnifiedDiff(text, editDiffMaxLines)
 }
 
-// diffLines splits content into newline-terminated lines so every line the
-// diff prints ends with a newline. Unlike difflib.SplitLines it emits no
-// phantom trailing line for content that already ends with a newline.
+// A trailing newline must not introduce a phantom line into the diff.
 func diffLines(s string) []string {
 	lines := strings.SplitAfter(s, "\n")
 	if len(lines) == 0 {
@@ -483,9 +503,6 @@ func diffLines(s string) []string {
 	return lines
 }
 
-// truncateUnifiedDiff caps a complete unified diff at maxLines. Whole middle
-// hunks are dropped behind a single elision line; when even the first hunk
-// does not fit, its opening lines are kept with the range header recomputed.
 func truncateUnifiedDiff(text string, maxLines int) string {
 	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 	if len(lines) <= maxLines {
@@ -546,8 +563,6 @@ func truncateUnifiedDiff(text string, maxLines int) string {
 	return out.String()
 }
 
-// unifiedDiffHunks splits unified diff lines into the ---/+++ file headers and
-// the hunks, with each hunk running from its @@ range line to the next.
 func unifiedDiffHunks(lines []string) (header []string, hunks [][]string) {
 	var hunk []string
 	for _, line := range lines {
@@ -570,9 +585,7 @@ func unifiedDiffHunks(lines []string) (header []string, hunks [][]string) {
 	return header, hunks
 }
 
-// trimHunk keeps only the opening lineLimit lines of an oversized hunk
-// (counting its @@ range line), recomputing the range counts so the
-// shortened hunk stays parseable.
+// Recompute the range counts so the shortened hunk stays parseable.
 func trimHunk(hunk []string, lineLimit int) ([]string, bool) {
 	if lineLimit <= 1 || len(hunk) <= lineLimit {
 		return nil, false
@@ -597,9 +610,6 @@ func trimHunk(hunk []string, lineLimit int) ([]string, bool) {
 	return append([]string{header}, body...), true
 }
 
-// rewriteHunkRange rebuilds a hunk header with new line counts. It accepts
-// headers difflib emits, including single-line ranges lacking a count such as
-// `@@ -5 +5,20 @@`, and drops any leading count for the trimmed range.
 func rewriteHunkRange(header string, oldCount, newCount int) (string, bool) {
 	rest, ok := strings.CutPrefix(header, "@@ -")
 	if !ok {
@@ -624,8 +634,6 @@ func rewriteHunkRange(header string, oldCount, newCount int) (string, bool) {
 	return fmt.Sprintf("@@ -%d,%d +%d,%d @@", oldStart, oldCount, newStart, newCount), true
 }
 
-// parseHunkRange parses the leading <start>[,<count>] of a hunk range,
-// returning the start line and the remainder.
 func parseHunkRange(s string) (int, string, bool) {
 	start, rest, ok := scanInt(s)
 	if !ok {
@@ -641,7 +649,6 @@ func parseHunkRange(s string) (int, string, bool) {
 	return start, rest, true
 }
 
-// scanInt reads a leading non-negative integer, returning the remainder.
 func scanInt(s string) (int, string, bool) {
 	end := 0
 	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
@@ -672,9 +679,7 @@ func cleanRelativePath(path string) (string, error) {
 	return cleaned, nil
 }
 
-// resolveWithinWorkingDir maps an absolute path to a path relative to the
-// canonical working directory, rejecting paths outside it. Relative paths are
-// returned after the existing escape checks.
+// Accept absolute paths within the working directory and reject escapes.
 func resolveWithinWorkingDir(workingDir, path string) (string, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -716,15 +721,15 @@ func resolveToolPath(workingDir, path string, allowAbsolute bool) (string, error
 func fileApprovalScope(toolName, workingDir, path string, allowAbsolute bool) string {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return toolName
+		return ""
 	}
 	root, err := workingDirAbs(workingDir)
 	if err != nil {
-		return toolName + "\x00" + strings.TrimSpace(workingDir) + "\x00" + path
+		return ""
 	}
 	rel, err := resolveToolPath(workingDir, path, allowAbsolute)
 	if err != nil {
-		return toolName + "\x00" + root + "\x00" + path
+		return ""
 	}
 	return toolName + "\x00" + filepath.Join(root, rel)
 }
@@ -768,12 +773,7 @@ func regularRootFileInfo(root *os.Root, rel, path string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, rootPathError(err)
 	}
-	// Reject symlinks outright. os.Root.Open follows symlinks via openat
-	// without O_NOFOLLOW, so a symlink inside the working root that points
-	// outside it (e.g. ./notes -> ~/.ssh/id_rsa) would otherwise be read
-	// transparently, bypassing the working-directory confinement that the
-	// bash denylist enforces for direct credential reads. The caller must
-	// operate on the real target file instead.
+	// Require the final path component to name the file itself, even for symlinks within the root.
 	if info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("%s is a symlink; read the target file directly", path)
 	}

@@ -9,8 +9,6 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-// scriptedClient plays one step per Chat call: stream the responses, then
-// return the error.
 type scriptedClient struct {
 	steps    []scriptedStep
 	requests []*api.ChatRequest
@@ -57,7 +55,7 @@ func runScripted(t *testing.T, steps ...scriptedStep) (*RunResult, *scriptedClie
 func countEvents(events []Event, kind EventType) int {
 	n := 0
 	for _, ev := range events {
-		if ev.Type == kind {
+		if ev.Type() == kind {
 			n++
 		}
 	}

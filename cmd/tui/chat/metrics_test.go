@@ -82,14 +82,11 @@ func TestTurnMetricsStatusClampsAndCompacts(t *testing.T) {
 
 func TestApplyAgentEventMetricsFeedsStatusLine(t *testing.T) {
 	m := chatModel{turn: testTurn(t), layout: newLayout(120, 24)}
-	m.Update(coreagent.Event{
-		Type: coreagent.EventMetrics,
-		Metrics: &api.Metrics{
-			PromptEvalCount:       68,
-			EvalCount:             11,
-			PromptEvalCachedCount: cachedTokens(40),
-		},
-	})
+	m.Update(coreagent.Event{Payload: &coreagent.MetricsEvent{Metrics: &api.Metrics{
+		PromptEvalCount:       68,
+		EvalCount:             11,
+		PromptEvalCachedCount: cachedTokens(40),
+	}}})
 	if m.transcript.lastTurnMetrics == nil || m.transcript.lastTurnMetrics.PromptEvalCount != 68 {
 		t.Fatalf("lastTurnMetrics = %#v", m.transcript.lastTurnMetrics)
 	}
@@ -99,8 +96,7 @@ func TestApplyAgentEventMetricsFeedsStatusLine(t *testing.T) {
 		t.Fatalf("status line without model = %q, want metrics segment", line)
 	}
 
-	// A nil-metrics event must not clobber the last known usage.
-	m.Update(coreagent.Event{Type: coreagent.EventMetrics})
+	m.Update(coreagent.Event{Payload: &coreagent.MetricsEvent{}})
 	if m.transcript.lastTurnMetrics == nil {
 		t.Fatal("nil metrics event clobbered last known usage")
 	}
@@ -108,15 +104,12 @@ func TestApplyAgentEventMetricsFeedsStatusLine(t *testing.T) {
 
 func TestApplyAgentEventMetricsClearsOnNewChat(t *testing.T) {
 	m := chatModel{turn: testTurn(t), layout: newLayout(120, 24)}
-	m.Update(coreagent.Event{
-		Type: coreagent.EventMetrics,
-		Metrics: &api.Metrics{
-			PromptEvalCount: 68,
-			EvalCount:       11,
-		},
-	})
+	m.Update(coreagent.Event{Payload: &coreagent.MetricsEvent{Metrics: &api.Metrics{
+		PromptEvalCount: 68,
+		EvalCount:       11,
+	}}})
 
-	m.Update(doneMsg{reply: Reply{Clear: true}})
+	m.Update(doneMsg{reply: Reply{Action: Clear{}}})
 	if m.transcript.lastTurnMetrics != nil {
 		t.Fatalf("metrics survived /new: %#v", m.transcript.lastTurnMetrics)
 	}

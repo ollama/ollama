@@ -6,6 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/tui"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/readline"
 )
@@ -94,7 +95,7 @@ func (m *composer) take(s State) (string, Input) {
 	return raw, in
 }
 
-func (m *composer) edit(k tea.KeyMsg, s State, running bool) error {
+func (m *composer) edit(k tea.KeyMsg, s State) error {
 	key := k.String()
 	switch key {
 	case "ctrl+j", "alt+enter", "shift+enter":
@@ -106,7 +107,7 @@ func (m *composer) edit(k tea.KeyMsg, s State, running bool) error {
 		if key == "up" || key == "ctrl+p" {
 			delta = -1
 		}
-		if (running || !m.moveCompletion(s, delta)) && !m.moveInputCursorVertical(delta) {
+		if !m.moveCompletion(s, delta) && !m.moveInputCursorVertical(delta) {
 			m.movePromptHistory(delta)
 		}
 	case "left", "ctrl+b":
@@ -157,5 +158,5 @@ func (m *composer) box(l layout, approving bool) []string {
 	if approving {
 		bodyLines = 1
 	}
-	return renderInputBoxLines(clean(string(m.input)), cursor, width, bodyLines, placeholder)
+	return renderInputBoxLines(tui.TerminalText(string(m.input)), cursor, width, bodyLines, placeholder)
 }

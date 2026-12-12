@@ -129,12 +129,35 @@ def run(server, root, binary, screens):
             assert "│" not in plain.split("╭─")[0], f"{name}: stale input border\n{plain}"
         assert "Cloud receives" not in plain and "Cloud review sends" not in plain and "1024K" not in plain
         print(f"PASS {name} ({elapsed:.3f}s)", flush=True)
+        return plain
+
+    def resized(name, width, *expected):
+        # One spare column for auto-wrap and two corners.
+        line = "─" * (width - 3)
+        return screen(name, *expected, "╭" + line + "╮", "╰" + line + "╯")
 
     try:
-        tm("new-session", "-d", "-x", "100", "-y", "20", "-c", str(project),
+        tm("new-session", "-d", "-x", "202", "-y", "30", "-c", str(project),
            shlex.join([str(binary), "run", "writer"]))
-        screen("01-start", "Message Ollama", "1M", "shift+tab permissions")
+        resized("01-start", 202, "Message Ollama", "1M", "shift+tab permissions")
         assert tags_requested.wait(2), "picker inventory was not prefetched"
+        send("hello")
+        screen("01-answer", "Finished hello", "Message Ollama")
+        side = tm("split-window", "-dhP", "-F", "#{pane_id}", "-l", "101").strip()
+        pane = resized("01-split", 100, "Message Ollama")
+        assert pane.count("Message Ollama") == 1 and pane.rstrip().endswith("shift+tab permissions"), pane
+        tm("send-keys", "-l", "keep this draft")
+        screen("01-split-draft", "│ keep this draft", "shift+tab permissions")
+        tm("kill-pane", "-t", side)
+        resized("01-joined", 202, "│ keep this draft")
+        tm("send-keys", "C-u")
+        send("/prompt")
+        screen("01-preview", "Request preview", editor=False)
+        tm("resize-window", "-x", "100", "-y", "20")
+        tm("send-keys", "Escape")
+        resized("01-preview-back", 100, "Message Ollama", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("Finished hello") == history.count("Message Ollama") == 1, history
         send("/model")
         screen("01-picker", "Select a model", "Type to filter", editor=False)
         tm("send-keys", "-l", "edit")
@@ -162,6 +185,10 @@ def run(server, root, binary, screens):
         assert before == after, f"Shift+Tab changed the transcript:\n{after}"
         tm("send-keys", "Enter")
         screen("02-thinking", "Thinking", "esc stop")
+        tm("resize-window", "-x", "48")
+        resized("02-thinking-narrow", 48, "Thinking", "esc stop")
+        tm("resize-window", "-x", "100")
+        resized("02-thinking-wide", 100, "Thinking", "esc stop")
         tm("send-keys", "BTab")
         screen("02-live-full", "·  full", "Thinking", "esc stop")
         tm("send-keys", "BTab")
@@ -180,9 +207,9 @@ def run(server, root, binary, screens):
         send("my next prompt")
         screen("04-draft", "│ my next prompt", "Ready for review", "esc stop")
         tm("resize-window", "-x", "42", "-y", "10")
-        screen("05-narrow", "│ my next prompt", "Ready for review", "1M", "esc stop", "╭" + "─"*39 + "╮")
+        resized("05-narrow", 42, "│ my next prompt", "Ready for review", "1M", "esc stop")
         tm("resize-window", "-x", "100", "-y", "20")
-        screen("06-wide", "Change 239", "│ my next prompt", "╭" + "─"*97 + "╮")
+        resized("06-wide", 100, "Change 239", "│ my next prompt")
         finish.set()
         screen("07-complete", "All checks passed.", "│ my next prompt", "shift+tab permissions")
         history = tm("capture-pane", "-p", "-S", "-")
@@ -201,6 +228,10 @@ def run(server, root, binary, screens):
         screen("11-ask", "·  ask", "shift+tab permissions")
         send("Run the check")
         screen("12-approval", "Allow this action?", "$ echo checking", "› 1. Approve once", "2. Always allow this command", "3. Deny")
+        tm("resize-window", "-x", "48")
+        resized("12-narrow", 48, "Allow this action?", "› 1. Approve once")
+        tm("resize-window", "-x", "100")
+        resized("12-wide", 100, "Allow this action?", "› 1. Approve once")
         tm("send-keys", "Enter")
         screen("13-tool", "Running…", "checking\n", "esc stop")
         (project / "ready").touch()

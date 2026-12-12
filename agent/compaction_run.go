@@ -118,21 +118,21 @@ func (s *Session) compactionRequest(runID string, opts RunOptions, budget Prompt
 		ContinueTask: true,
 		Budget:       budget,
 		Progress: func(progress CompactionProgress) {
-			_ = s.emit(newCompactionProgress(meta, progress.Tokens))
+			_ = s.emit(meta.event(&progress))
 		},
 	}
 }
 
 func (s *Session) emitCompactionStarted(runID string, opts RunOptions, trigger CompactionTrigger) {
-	_ = s.emit(newCompactionStarted(newEventMetadata(runID, opts), trigger))
+	_ = s.emit(newEventMetadata(runID, opts).event(&CompactionStarted{CompactionTrigger: trigger}))
 }
 
 func (s *Session) emitCompactionSkipped(runID string, opts RunOptions, trigger CompactionTrigger, reason string) {
-	_ = s.emit(newCompactionSkipped(newEventMetadata(runID, opts), trigger, CompactionSkippedMessage(reason)))
+	_ = s.emit(newEventMetadata(runID, opts).event(&CompactionSkipped{CompactionTrigger: trigger, Content: CompactionSkippedMessage(reason)}))
 }
 
 func (s *Session) emitCompacted(runID string, opts RunOptions, messages []api.Message, trigger CompactionTrigger, summary string) {
-	_ = s.emit(newCompacted(newEventMetadata(runID, opts), messages, trigger, summary))
+	_ = s.emit(newEventMetadata(runID, opts).event(&Compacted{Messages: messages, CompactionTrigger: trigger, Content: summary}))
 }
 
 func (s *Session) autoCompactionTrigger(req CompactionRequest) CompactionTrigger {

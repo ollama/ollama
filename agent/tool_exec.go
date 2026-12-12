@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/ollama/ollama/api"
 	"strings"
+
+	"github.com/ollama/ollama/api"
 )
 
 const (
@@ -13,14 +14,12 @@ const (
 	toolSkippedBatchDenied = "Tool execution skipped because another tool call in this batch was denied."
 )
 
-// toolCallPlan is one tool call resolved against the registry.
 type toolCallPlan struct {
 	call     api.ToolCall
 	tool     Tool // nil when the model named an unknown tool
 	toolName string
 	args     map[string]any
-	// workingDir is where the call runs: the session directory when its
-	// batch started.
+	// Snapshot the directory at the start of the batch.
 	workingDir string
 }
 
@@ -69,35 +68,36 @@ func toolDisabled() toolSettlement {
 	return toolSettlement{status: ToolStatusDisabled, content: toolExecutionDisabledMessage, errMsg: toolExecutionDisabledMessage}
 }
 
-// toolBatch settles one batch of tool calls into tool result messages,
-// keeping a running token estimate so each result is fitted against the
-// history plus the results already settled.
+// Count settled results against the space available to the rest of the batch.
 type toolBatch struct {
 	session    *Session
-	ctx        context.Context
-	runID      string
-	meta       eventMetadata
+	meta       EventMetadata
 	budget     PromptBudget
 	baseTokens int
 	result     toolBatchResult
 }
 
-func (s *Session) newToolBatch(ctx context.Context, runID string, opts RunOptions, budget PromptBudget, messages []api.Message) *toolBatch {
+func (s *Session) newToolBatch(runID string, opts RunOptions, budget PromptBudget, messages []api.Message) *toolBatch {
 	return &toolBatch{
 		session:    s,
-		ctx:        ctx,
-		runID:      runID,
 		meta:       newEventMetadata(runID, opts),
 		budget:     budget,
 		baseTokens: budget.Estimate(messages),
 	}
 }
 
-// settle records a call's outcome and appends its fitted result message.
-func (b *toolBatch) settle(plan toolCallPlan, out toolSettlement) error {
+func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettlement) error {
 	msg := b.budget.FitToolResult(plan.toolName, plan.call.ID, out.content, b.baseTokens, CeilingThreshold)
 	msg.Images = out.images
-	if err := b.session.emitIgnoringCanceled(b.ctx, newToolFinished(b.meta, out.status, plan.call.ID, plan.toolName, plan.workingDir, plan.args, msg.Content, out.errMsg)); err != nil {
+	if err := b.session.emitIgnoringCanceled(ctx, b.meta.event(&ToolFinished{
+		ToolStatus: out.status,
+		ToolCallID: plan.call.ID,
+		ToolName:   plan.toolName,
+		WorkingDir: plan.workingDir,
+		Args:       plan.args,
+		Content:    msg.Content,
+		Error:      out.errMsg,
+	})); err != nil {
 		return err
 	}
 	b.result.messages = append(b.result.messages, msg)
@@ -108,9 +108,9 @@ func (b *toolBatch) settle(plan toolCallPlan, out toolSettlement) error {
 	return nil
 }
 
-func (b *toolBatch) cancel(plans []toolCallPlan) (toolBatchResult, error) {
+func (b *toolBatch) cancel(ctx context.Context, plans []toolCallPlan) (toolBatchResult, error) {
 	for _, plan := range plans {
-		if err := b.settle(plan, toolSkipped(toolSkippedCanceled)); err != nil {
+		if err := b.settle(ctx, plan, toolSkipped(toolSkippedCanceled)); err != nil {
 			return toolBatchResult{}, err
 		}
 	}
@@ -119,24 +119,25 @@ func (b *toolBatch) cancel(plans []toolCallPlan) (toolBatchResult, error) {
 }
 
 func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOptions, budget PromptBudget, messages []api.Message, calls []api.ToolCall, denied map[string]string) (toolBatchResult, error) {
-	b := s.newToolBatch(ctx, runID, opts, budget, messages)
+	b := s.newToolBatch(runID, opts, budget, messages)
 	workingDir := s.currentWorkingDir()
 	plans := make([]toolCallPlan, 0, len(calls))
-	prompted := make([]bool, 0, len(calls))
+	prompted := make([]bool, len(calls))
 	approvalReq := ApprovalRequest{RunID: runID, WorkingDir: workingDir, Task: latestUserMessageContent(opts.NewMessages)}
 	if approvalReq.Task == "" {
 		approvalReq.Task = latestUserMessageContent(messages)
 	}
-	for _, call := range calls {
+	for i, call := range calls {
 		plan := s.planToolCall(call, workingDir)
 		plans = append(plans, plan)
 		_, wasDenied := denied[toolArgsKey(plan.toolName, plan.args)]
-		// Calls already refused this run get the refusal back below
-		// without another prompt.
-		ask := !wasDenied && plan.tool != nil && s.needsApproval(plan.tool, plan.toolName, plan.args, workingDir)
-		prompted = append(prompted, ask)
-		if ask {
-			approvalReq.AddToolCall(call.ID, plan.toolName, toolApprovalScope(plan.tool, plan.toolName, plan.args, workingDir), plan.args)
+		if wasDenied || plan.tool == nil || !plan.tool.RequiresApproval(plan.args, workingDir) {
+			continue
+		}
+		scope := plan.tool.ApprovalScopeIn(plan.args, workingDir)
+		if !s.allows(scope) {
+			prompted[i] = true
+			approvalReq.AddToolCall(call.ID, plan.toolName, scope, plan.args)
 		}
 	}
 
@@ -144,25 +145,25 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 		approval, err := s.authorizeToolCalls(ctx, approvalReq)
 		if err != nil {
 			if ctx.Err() != nil {
-				return b.cancel(plans)
+				return b.cancel(ctx, plans)
 			}
 			return toolBatchResult{}, err
 		}
 		if approval.Review != nil {
-			if err := s.emit(newApprovalReviewed(b.meta, approval.Review)); err != nil {
+			if err := s.emit(b.meta.event(&ApprovalReviewed{Review: approval.Review})); err != nil {
 				return toolBatchResult{}, err
 			}
 		}
-		if !approval.Allow {
-			return b.deny(plans, prompted, approval, denied)
+		if !approval.Allowed() {
+			return b.deny(ctx, plans, prompted, approval, denied)
 		}
 	}
 
 	for i, plan := range plans {
 		if ctx.Err() != nil {
-			return b.cancel(plans[i:])
+			return b.cancel(ctx, plans[i:])
 		}
-		if err := b.execute(plan, denied); err != nil {
+		if err := b.execute(ctx, plan, denied); err != nil {
 			return toolBatchResult{}, err
 		}
 	}
@@ -172,15 +173,10 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 	return b.result, nil
 }
 
-// deny settles a batch whose approval was refused. The calls the human saw
-// are denied; the rest of the batch is skipped, since running part of a
-// batch the model planned as a unit is not what anyone approved.
-func (b *toolBatch) deny(plans []toolCallPlan, prompted []bool, approval Approval, denied map[string]string) (toolBatchResult, error) {
-	content := deniedToolContent(approval.Reason, approval.Continue)
-	if approval.Continue && denied != nil {
-		// A continuing deny refuses the calls the human saw for the rest of
-		// the run, so a model that retries them gets the refusal back
-		// instead of re-prompting.
+// A refusal skips the rest of the batch too. Approval covered the planned actions as a unit.
+func (b *toolBatch) deny(ctx context.Context, plans []toolCallPlan, prompted []bool, approval Approval, denied map[string]string) (toolBatchResult, error) {
+	content := deniedToolContent(approval.Reason, approval.Decision == DenyAndContinue)
+	if approval.Decision == DenyAndContinue && denied != nil {
 		for i, plan := range plans {
 			if prompted[i] {
 				denied[toolArgsKey(plan.toolName, plan.args)] = content
@@ -194,45 +190,49 @@ func (b *toolBatch) deny(plans []toolCallPlan, prompted []bool, approval Approva
 		} else if reason, ok := denied[toolArgsKey(plan.toolName, plan.args)]; ok {
 			out = toolDenied(reason)
 		}
-		if err := b.settle(plan, out); err != nil {
+		if err := b.settle(ctx, plan, out); err != nil {
 			return toolBatchResult{}, err
 		}
 	}
-	if !approval.Continue {
+	if approval.Decision != DenyAndContinue {
 		b.result.stop = toolExecutionDenied
 	}
 	return b.result, nil
 }
 
-// execute runs one approved call, or hands back a refusal for calls denied
-// earlier in the run.
-func (b *toolBatch) execute(plan toolCallPlan, denied map[string]string) error {
+func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[string]string) error {
 	s := b.session
 	if plan.tool == nil {
-		return b.settle(plan, toolUnknown(plan.toolName))
+		return b.settle(ctx, plan, toolUnknown(plan.toolName))
 	}
 	key := toolArgsKey(plan.toolName, plan.args)
 	if reason, ok := denied[key]; ok {
-		return b.settle(plan, toolDenied(reason))
+		return b.settle(ctx, plan, toolDenied(reason))
 	}
-	if err := s.emit(newToolStarted(b.meta, plan.call.ID, plan.toolName, plan.workingDir, plan.args)); err != nil {
+	if err := s.emit(b.meta.event(&ToolStarted{
+		ToolCallID: plan.call.ID,
+		ToolName:   plan.toolName,
+		WorkingDir: plan.workingDir,
+		Args:       plan.args,
+		ToolStatus: ToolStatusRunning,
+	})); err != nil {
 		return err
 	}
-	result, err := s.Tools.Execute(b.ctx, ToolContext{Output: func(chunk string) {
-		_ = s.emit(Event{Type: EventToolOutput, RunID: b.runID, Model: b.meta.model, ToolCallID: plan.call.ID, ToolName: plan.toolName, Content: chunk})
+	result, err := s.Tools.Execute(ctx, ToolContext{Output: func(chunk string) {
+		_ = s.emit(b.meta.event(&ToolOutput{ToolCallID: plan.call.ID, ToolName: plan.toolName, Content: chunk}))
 	}, WorkingDir: plan.workingDir, SupportsImages: s.SupportsImages, ToolCallID: plan.call.ID}, plan.call)
 	if err != nil {
-		return b.settle(plan, toolFailed(err))
+		return b.settle(ctx, plan, toolFailed(err))
 	}
 	s.applyToolWorkingDir(result.WorkingDir)
-	return b.settle(plan, toolDone(result))
+	return b.settle(ctx, plan, toolDone(result))
 }
 
 func (s *Session) disabledToolCalls(ctx context.Context, runID string, opts RunOptions, budget PromptBudget, messages []api.Message, calls []api.ToolCall) (toolBatchResult, error) {
-	b := s.newToolBatch(ctx, runID, opts, budget, messages)
+	b := s.newToolBatch(runID, opts, budget, messages)
 	workingDir := s.currentWorkingDir()
 	for _, call := range calls {
-		if err := b.settle(s.planToolCall(call, workingDir), toolDisabled()); err != nil {
+		if err := b.settle(ctx, s.planToolCall(call, workingDir), toolDisabled()); err != nil {
 			return toolBatchResult{}, err
 		}
 	}
@@ -240,10 +240,10 @@ func (s *Session) disabledToolCalls(ctx context.Context, runID string, opts RunO
 }
 
 func (s *Session) skipToolCalls(ctx context.Context, runID string, opts RunOptions, budget PromptBudget, messages []api.Message, calls []api.ToolCall, reason string) ([]api.Message, error) {
-	b := s.newToolBatch(ctx, runID, opts, budget, messages)
+	b := s.newToolBatch(runID, opts, budget, messages)
 	workingDir := s.currentWorkingDir()
 	for _, call := range calls {
-		if err := b.settle(s.planToolCall(call, workingDir), toolSkipped(reason)); err != nil {
+		if err := b.settle(ctx, s.planToolCall(call, workingDir), toolSkipped(reason)); err != nil {
 			return nil, err
 		}
 	}

@@ -222,7 +222,7 @@ func TestBashApprovalScopeInIncludesWorkingDir(t *testing.T) {
 	if got, want := bash.ApprovalScopeIn(map[string]any{"command": " pwd "}, dir), "bash\x00"+root+"\x00pwd"; got != want {
 		t.Fatalf("scope = %q, want %q", got, want)
 	}
-	if got, want := bash.ApprovalScopeIn(map[string]any{}, dir), "bash"; got != want {
+	if got, want := bash.ApprovalScopeIn(map[string]any{}, dir), ""; got != want {
 		t.Fatalf("empty command scope = %q, want %q", got, want)
 	}
 }

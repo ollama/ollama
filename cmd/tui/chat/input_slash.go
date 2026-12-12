@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 type chatCompletion struct {
@@ -18,13 +19,15 @@ type chatCompletion struct {
 }
 
 func (m *composer) completionLines(s State, l layout) []string {
-	completions := m.completions(s)
-	width := l.width
+	return renderCompletions(m.completions(s), m.complete, l.width, max(1, l.height-5))
+}
+
+func renderCompletions(completions []chatCompletion, selected, width, limit int) []string {
 	if len(completions) == 0 {
 		return nil
 	}
-	selected := clamp(m.complete, 0, len(completions)-1)
-	start, end := completionWindow(len(completions), selected, max(1, min(6, l.height-5)))
+	selected = clamp(selected, 0, len(completions)-1)
+	start, end := completionWindow(len(completions), selected, min(6, limit))
 	completions = completions[start:end]
 
 	nameWidth := 0
@@ -38,9 +41,9 @@ func (m *composer) completionLines(s State, l layout) []string {
 		if start+i == selected {
 			marker = "› "
 		}
-		name := chatCommandNameStyle.Render(clean(completion.label))
+		name := chatCommandNameStyle.Render(tui.TerminalText(completion.label))
 		padding := strings.Repeat(" ", max(1, nameWidth-lipgloss.Width(completion.label)+2))
-		line := marker + name + padding + chatMetaStyle.Render(clean(completion.description))
+		line := marker + name + padding + chatMetaStyle.Render(tui.TerminalText(completion.description))
 		lines = append(lines, truncateRenderedLine(line, width))
 	}
 	return lines
@@ -67,8 +70,6 @@ func (m *composer) completions(s State) []chatCompletion {
 	if completions := m.slashCompletions(s); len(completions) > 0 {
 		return completions
 	}
-	// mid-line: complete the token at the cursor when it is a "/..." token
-	// with matches (bare unmatched tokens just stay text — no dropdown)
 	if start, token, ok := activeSlashToken(m.input, m.normalizedInputCursor()); ok && start > 0 {
 		if matches := s.slashNameCompletions(token); len(matches) > 0 {
 			return matches
@@ -263,32 +264,46 @@ func (m *composer) applyTokenSlashCompletion(s State) bool {
 	return true
 }
 
-var commandHelp = map[string]string{
-	"/model": "switch models", "/cloud": "choose a cloud model", "/local": "choose a local model",
-	"/clear": "clear this conversation", "/new": "start a new chat", "/copy": "copy the last answer", "/help": "show commands",
-	"/reviewer": "set permissions or choose a reviewer", "/web": "manage web tools", "/think": "set thinking mode",
-	"/tools": "toggle tools", "/system": "show or toggle the built-in prompt", "/prompt": "inspect the request",
-	"/skills": "list skills", "/list": "list models", "/load": "load a saved conversation", "/save": "save as a model",
-	"/compact": "summarize older messages", "/set": "change settings", "/show": "show details", "/hotkeys": "show keyboard shortcuts",
-	"/bye": "exit", "/exit": "exit", "/quit": "exit", "/?": "show commands",
+// LocalCommand handles actions that need the terminal or the visible transcript.
+type LocalCommand uint8
+
+const (
+	CopyAnswer LocalCommand = iota + 1
+	Quit
+)
+
+type Command struct {
+	Name, Description string
+	Arguments         []string
+	Local             LocalCommand
+	Picker            string // Exact invocation that opens a selector without a progress message.
+	// Apply handles UI-only arguments on the event loop, including during a turn.
+	Apply func(*State, string) bool
 }
-var commandArgs = map[string][]string{
-	"/skills":   {"import codex", "import claude"},
-	"/reviewer": {"model", "ask", "auto", "full", "default"},
-	"/system":   {"on", "off"}, "/tools": {"on", "off"}, "/web": {"on", "off"},
-	"/show": {"info", "license", "modelfile", "parameters", "system", "template", "prompt", "privacy"},
-	"/set":  {"system", "parameter", "format json", "noformat", "verbose", "quiet", "history", "nohistory", "wordwrap", "nowordwrap", "think", "nothink", "tools on", "tools off"},
+
+func (s State) command(name string) Command {
+	for _, c := range s.Commands {
+		if c.Name == name {
+			return c
+		}
+	}
+	return Command{}
+}
+
+func (s State) opensPicker(text string) bool {
+	if !strings.HasPrefix(text, "/") {
+		return false
+	}
+	fields := strings.Fields(text)
+	return len(fields) <= 2 && s.command(fields[0]).Picker == strings.Join(fields, " ")
 }
 
 func (s State) slashNameCompletions(prefix string) []chatCompletion {
 	var out []chatCompletion
-	for _, name := range s.Commands {
-		if strings.HasPrefix(name, strings.ToLower(prefix)) {
-			description := commandHelp[name]
-			if description == "" {
-				description = s.SkillDescriptions[name]
-			}
-			out = append(out, chatCompletion{value: name, label: name, description: description})
+	prefix = strings.ToLower(prefix)
+	for _, c := range s.Commands {
+		if strings.HasPrefix(c.Name, prefix) {
+			out = append(out, chatCompletion{value: c.Name, label: c.Name, description: c.Description})
 		}
 	}
 	return out
@@ -302,7 +317,7 @@ func (m *composer) slashCompletions(s State) []chatCompletion {
 	cmd, _, args := strings.Cut(text, " ")
 	if args {
 		var out []chatCompletion
-		for _, arg := range commandArgs[cmd] {
+		for _, arg := range s.command(cmd).Arguments {
 			name := cmd + " " + arg
 			if strings.HasPrefix(name, text) {
 				out = append(out, chatCompletion{label: name, value: name})
@@ -318,12 +333,8 @@ func (m *composer) completeInput(s State) bool {
 	if slash && start > 0 {
 		return m.applyTokenSlashCompletion(s)
 	}
-	if slash {
-		for _, name := range s.Commands {
-			if name == token {
-				return false
-			}
-		}
+	if slash && s.command(token).Name != "" {
+		return false
 	}
 	options := m.completions(s)
 	if len(options) == 0 || options[clamp(m.complete, 0, len(options)-1)].value == string(m.input) {

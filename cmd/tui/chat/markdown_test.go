@@ -221,7 +221,6 @@ func TestRenderMarkdownThematicBreak(t *testing.T) {
 }
 
 func TestRenderMarkdownThematicBreakNotSetextOrDecimal(t *testing.T) {
-	// A decimal-looking line must not become a list or break.
 	plain := stripChatANSI(renderMarkdownForView("1.5", 80))
 	if strings.Contains(plain, "•") {
 		t.Fatalf("1.5 rendered as list: %q", plain)

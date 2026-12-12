@@ -3,6 +3,7 @@ package chat
 import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
 )
 
@@ -22,31 +23,33 @@ type pickerItemsMsg struct {
 	err     error
 }
 
-func (o *overlay) open(r Reply) tea.Cmd {
-	*o = overlay{}
-	switch {
-	case r.Preview != nil:
-		o.preview = &chatPromptDebug{request: *r.Preview, tokens: r.Estimate, window: r.State.Context}
-		o.preview.request.Messages = r.State.displayMessages(r.Preview.Messages)
-		return enterReader()
-	case r.Picker != "":
-		title, current := "Select a model", r.State.Model
-		switch r.Picker {
-		case "/reviewer model":
-			title, current = "Select a reviewer", r.State.Reviewer
-		case "/think":
-			title, current = "Thinking mode", ""
-		}
-		picker := tui.NewModelSelectorModel(title, r.Items, current, "")
-		o.picker, o.command = &picker, r.Picker
-		if r.RefreshItems != nil {
-			return func() tea.Msg {
-				items, err := r.RefreshItems()
-				return pickerItemsMsg{picker: &picker, current: current, items: items, err: err}
-			}
-		}
+type Preview struct {
+	Request  api.ChatRequest
+	Estimate int
+}
+
+func (p Preview) apply(m *chatModel) tea.Cmd {
+	p.Request.Messages = m.state.displayMessages(p.Request.Messages)
+	m.overlay.preview = &chatPromptDebug{request: p.Request, tokens: p.Estimate, window: m.state.Context}
+	return enterReader()
+}
+
+type Picker struct {
+	Command, Title, Current string
+	Items                   []tui.SelectItem
+	RefreshItems            func() ([]tui.SelectItem, error)
+}
+
+func (p Picker) apply(m *chatModel) tea.Cmd {
+	picker := tui.NewModelSelectorModel(p.Title, p.Items, p.Current, "")
+	m.overlay.picker, m.overlay.command = &picker, p.Command
+	if p.RefreshItems == nil {
+		return nil
 	}
-	return nil
+	return func() tea.Msg {
+		items, err := p.RefreshItems()
+		return pickerItemsMsg{picker: &picker, current: p.Current, items: items, err: err}
+	}
 }
 
 func (o *overlay) fullscreen() bool {
@@ -95,7 +98,7 @@ func (o *overlay) permissionKey(k tea.KeyMsg, s State) bool {
 			return false
 		}
 		if s.Permissions.Cycle(s.Reviewer != "") == agent.ApprovalModeFull && o.approval != nil {
-			decision = &agent.Approval{Allow: true}
+			decision = &agent.Approval{Decision: agent.ApproveOnce}
 		}
 	} else if o.approval != nil {
 		decision = o.approval.choose(k)

@@ -14,11 +14,7 @@ import (
 )
 
 const (
-	// SkillsDirEnv overrides the user-level Ollama-owned skills directory. The
-	// cross-client .agents/skills/ convention and project-level .ollama/skills/
-	// are also scanned (see LoadDefaultSkills); on a name collision, Ollama-owned
-	// directories take precedence over .agents/skills/, and project-level takes
-	// precedence over user-level.
+	// SkillsDirEnv overrides the user-level Ollama skills directory.
 	SkillsDirEnv  = "OLLAMA_SKILLS"
 	skillFilename = "SKILL.md"
 	maxSkillBytes = 1 << 20
@@ -26,7 +22,6 @@ const (
 
 var skillName = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
-// SkillsDir returns the canonical runtime-owned skill directory.
 func SkillsDir() (string, error) {
 	if path := strings.TrimSpace(os.Getenv(SkillsDirEnv)); path != "" {
 		return filepath.Abs(path)
@@ -41,8 +36,7 @@ func SkillsDir() (string, error) {
 	return filepath.Join(home, ".ollama", "skills"), nil
 }
 
-// Skill is a validated, loadable instruction set. It never grants tool
-// permissions; it is supplied to the model as ordinary tool-result content.
+// Skill instructions are model input. Loading a skill grants no permissions.
 type Skill struct {
 	Name         string
 	Description  string
@@ -69,8 +63,7 @@ func (s Skill) Content() string {
 	return b.String()
 }
 
-// resources lists bundled files one level deep under scripts/, references/,
-// and assets/ without reading them, so the model can load them on demand.
+// List bundled resources without reading their contents into the prompt.
 func (s Skill) resources() []string {
 	if s.Path == "" {
 		return nil
@@ -93,8 +86,6 @@ func (s Skill) resources() []string {
 	return resources
 }
 
-// SkillCatalog contains valid skills and diagnostics for ignored invalid
-// entries, so one malformed skill cannot hide the rest.
 type SkillCatalog struct {
 	dir         string
 	skills      map[string]Skill
@@ -116,8 +107,7 @@ func DiscoverSkills(dir string) (*SkillCatalog, error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		// Follow symlinks so users can point at shared skill repositories.
-		// The link name (not the target) is the canonical skill name.
+		// A symlink can point to a shared skill. Its name in this directory is the catalog name.
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -146,18 +136,8 @@ func DiscoverSkills(dir string) (*SkillCatalog, error) {
 	return catalog, nil
 }
 
-// LoadDefaultSkills discovers skills from the spec's scopes, merged with
-// deterministic precedence. Roots are scanned lowest-precedence first so later
-// roots override earlier ones on name collisions (recording a diagnostic):
-//
-//  1. ~/.agents/skills/              (user, cross-client)
-//  2. user Ollama skills dir          (user, Ollama-owned; SkillsDir)
-//  3. <project>/.agents/skills/      (project, cross-client)
-//  4. <project>/.ollama/skills/      (project, Ollama-owned)
-//
-// Project-level overrides user-level, and within a scope Ollama-owned
-// directories override .agents/skills/. projectDir is the agent's working
-// directory at startup (discovery is a session-start snapshot per the spec).
+// LoadDefaultSkills gives project skills precedence over user skills. Within each scope,
+// Ollama skills override .agents/skills entries with the same name.
 func LoadDefaultSkills(projectDir string) (*SkillCatalog, error) {
 	roots, err := defaultSkillRoots(projectDir)
 	if err != nil {
@@ -172,9 +152,6 @@ func LoadDefaultSkills(projectDir string) (*SkillCatalog, error) {
 		}
 		catalog.diagnostics = append(catalog.diagnostics, sub.diagnostics...)
 		for _, skill := range sub.skills {
-			// Name collisions across roots are expected precedence resolution,
-			// not errors: later (higher-precedence) roots legitimately override
-			// earlier ones. The skill is still loaded; no diagnostic needed.
 			catalog.skills[skill.Name] = skill
 		}
 	}
@@ -185,9 +162,6 @@ type skillRoot struct {
 	path string
 }
 
-// defaultSkillRoots returns skill directories ordered lowest- to
-// highest-precedence. Non-existent directories are scanned harmlessly
-// (DiscoverSkills skips them).
 func defaultSkillRoots(projectDir string) ([]skillRoot, error) {
 	var roots []skillRoot
 
@@ -239,8 +213,7 @@ func (c *SkillCatalog) Diagnostics() []error {
 	return append([]error(nil), c.diagnostics...)
 }
 
-// ExcludeNames removes skills whose names are reserved by a caller. It returns
-// the excluded names in sorted order.
+// ExcludeNames returns the removed names in sorted order.
 func (c *SkillCatalog) ExcludeNames(names []string) []string {
 	if c == nil {
 		return nil
@@ -299,7 +272,6 @@ func (c *SkillCatalog) SystemContext() string {
 }
 
 func parseSkill(path, directoryName string) (Skill, error) {
-	// Stat (not Lstat) so a symlinked SKILL.md resolves to its target file.
 	info, err := os.Stat(path)
 	if err != nil {
 		return Skill{}, err
