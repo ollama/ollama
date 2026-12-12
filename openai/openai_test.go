@@ -62,6 +62,17 @@ func TestFromChatRequest_Basic(t *testing.T) {
 	}
 }
 
+func TestFromChatRequest_InvalidStopArray(t *testing.T) {
+	_, err := FromChatRequest(ChatCompletionRequest{
+		Model:    "test-model",
+		Messages: []Message{{Role: "user", Content: "Hello"}},
+		Stop:     []any{"END", float64(42)},
+	})
+	if err == nil || err.Error() != "invalid type for 'stop' field: float64" {
+		t.Fatalf("got error %v, want invalid stop type error", err)
+	}
+}
+
 func TestFromChatRequest_ReasoningEffort(t *testing.T) {
 	effort := func(s string) *string { return &s }
 
