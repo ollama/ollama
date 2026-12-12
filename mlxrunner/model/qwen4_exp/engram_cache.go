@@ -42,6 +42,9 @@ func (c *engramCache) setHistory(value *mlx.Array) {
 	c.scope.Attach(value)
 	c.scope.Discard(c.history)
 	c.history = value
+	// The host-side n-gram hash reads the history's values between forwards;
+	// keep it materialized so that read is a copy, not a device wait.
+	mlx.AsyncEval(value)
 }
 
 func (c *engramCache) setConvHistory(value *mlx.Array) {

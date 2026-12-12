@@ -180,10 +180,13 @@ func TestReadersFollowStrides(t *testing.T) {
 		}
 		for _, tc := range cases {
 			Scoped(func() {
-				ints, floats := tc.view(DTypeInt32), tc.view(DTypeFloat32)
+				ints, longs, floats := tc.view(DTypeInt32), tc.view(DTypeInt64), tc.view(DTypeFloat32)
 				live := LiveArrays()
 				if got := ints.Ints(); !slices.Equal(got, tc.want) {
 					t.Errorf("%s: Ints() = %v, want %v", tc.name, got, tc.want)
+				}
+				if got := longs.Int64s(); !slices.EqualFunc(got, tc.want, func(l int64, i int32) bool { return l == int64(i) }) {
+					t.Errorf("%s: Int64s() = %v, want %v", tc.name, got, tc.want)
 				}
 				if got := floats.Floats(); !slices.EqualFunc(got, tc.want, func(f float32, i int32) bool { return f == float32(i) }) {
 					t.Errorf("%s: Floats() = %v, want %v", tc.name, got, tc.want)
