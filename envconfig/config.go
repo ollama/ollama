@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -40,8 +41,8 @@ func Host() *url.URL {
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
 		host, port = "127.0.0.1", defaultPort
-		if ip := net.ParseIP(strings.Trim(hostport, "[]")); ip != nil {
-			host = ip.String()
+		if ip, err := netip.ParseAddr(strings.Trim(hostport, "[]")); err == nil {
+			host = ip.Unmap().String()
 		} else if hostport != "" {
 			host = hostport
 		}
