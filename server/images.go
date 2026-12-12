@@ -1657,7 +1657,7 @@ func pullModelManifest(ctx context.Context, n model.Name, regOpts *registryOptio
 
 	headers := make(http.Header)
 	headers.Set("Accept", strings.Join([]string{manifest.MediaTypeManifestList, manifest.MediaTypeManifest}, ", "))
-	resp, err := makeRequestWithRetry(ctx, http.MethodGet, requestURL, headers, nil, regOpts)
+	resp, err := makeRegistryRequest(ctx, http.MethodGet, requestURL, headers, nil, regOpts, isHFManifestRegistry(requestURL.Hostname()))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1690,7 +1690,63 @@ func GetSHA256Digest(r io.Reader) (string, int64) {
 var errUnauthorized = errors.New("unauthorized: access denied")
 
 func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.URL, headers http.Header, body io.ReadSeeker, regOpts *registryOptions) (*http.Response, error) {
-	for range 2 {
+	return makeRegistryRequest(ctx, method, requestURL, headers, body, regOpts, false)
+}
+
+func isHFManifestRegistry(host string) bool {
+	return strings.EqualFold(host, "hf.co") || strings.EqualFold(host, "huggingface.co")
+}
+
+// hfManifestRetryAfter accepts the two HTTP Retry-After forms. Saturating at
+// MaxInt64 prevents a huge delay-seconds value from overflowing time.Duration.
+func hfManifestRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		const maxDuration = time.Duration(1<<63 - 1)
+		if seconds > uint64(maxDuration/time.Second) {
+			return maxDuration
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, date.Sub(now))
+	}
+	return 0
+}
+
+// hfManifestRateLimitDelay also honors the documented Hugging Face Hub
+// RateLimit reset hint when a 429 does not include Retry-After. When both
+// are present, use the longer cooldown.
+func hfManifestRateLimitDelay(h http.Header, now time.Time) time.Duration {
+	delay := hfManifestRetryAfter(h.Get("Retry-After"), now)
+	for _, values := range h.Values("RateLimit") {
+		for item := range strings.SplitSeq(values, ",") {
+			bucket, params, ok := strings.Cut(item, ";")
+			switch strings.TrimSpace(bucket) {
+			case `"api"`, `"pages"`, `"resolvers"`:
+			default:
+				continue
+			}
+			if !ok {
+				continue
+			}
+			for param := range strings.SplitSeq(params, ";") {
+				reset, ok := strings.CutPrefix(strings.TrimSpace(param), "t=")
+				if !ok {
+					continue
+				}
+				if _, err := strconv.ParseUint(reset, 10, 64); err == nil {
+					delay = max(delay, hfManifestRetryAfter(reset, now))
+				}
+			}
+		}
+	}
+	return delay
+}
+
+func makeRegistryRequest(ctx context.Context, method string, requestURL *url.URL, headers http.Header, body io.ReadSeeker, regOpts *registryOptions, retryHFManifest bool) (*http.Response, error) {
+	limitRetried := false
+	for authChallenges := 0; authChallenges < 2; {
 		resp, err := makeRequest(ctx, method, requestURL, headers, body, regOpts)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
@@ -1703,8 +1759,10 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized:
 			resp.Body.Close()
+			authChallenges++
 
-			// Handle authentication error with one retry
+			// Preserve both token lookups and their errors, even though only
+			// the first challenge is followed by another registry request.
 			challenge := parseRegistryChallenge(resp.Header.Get("www-authenticate"))
 			token, err := getAuthorizationToken(ctx, challenge, requestURL.Host)
 			if err != nil {
@@ -1720,6 +1778,34 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 		case resp.StatusCode == http.StatusNotFound:
 			resp.Body.Close()
 			return nil, os.ErrNotExist
+		case resp.StatusCode == http.StatusTooManyRequests && retryHFManifest && isHFManifestRegistry(resp.Request.URL.Hostname()):
+			resp.Body.Close()
+			delay := hfManifestRateLimitDelay(resp.Header, time.Now())
+			// Retry only if Hugging Face gave us a short, explicit cooldown.
+			// Do not guess a delay, shorten the origin's wait, or retry again.
+			if !limitRetried && delay > 0 && delay <= 5*time.Second {
+				limitRetried = true
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					continue
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				}
+			}
+			if delay > 0 {
+				seconds := (delay-1)/time.Second + 1
+				unit := "seconds"
+				if seconds == 1 {
+					unit = "second"
+				}
+				return nil, fmt.Errorf("429: Hugging Face rate limited the manifest request; retry after %d %s", seconds, unit)
+			}
+			return nil, errors.New("429: Hugging Face rate limited the manifest request; retry later")
 		case resp.StatusCode >= http.StatusBadRequest:
 			defer resp.Body.Close()
 			responseBody, err := io.ReadAll(resp.Body)
