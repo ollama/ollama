@@ -579,7 +579,8 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 			curr = next
 		}
 
-		if strconv.IsPrint(r) {
+		// Join controls carry meaning in words and emoji sequences.
+		if strconv.IsPrint(r) || (curr == stateValue && (r == '\u200c' || r == '\u200d')) {
 			if _, err := b.WriteRune(r); err != nil {
 				return nil, err
 			}
