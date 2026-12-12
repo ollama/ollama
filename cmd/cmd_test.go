@@ -1029,6 +1029,18 @@ func TestListRunningHandlerShowsRunner(t *testing.T) {
 			t.Fatalf("output missing %q:\n%s", want, got)
 		}
 	}
+
+	t.Run("case-insensitive filter", func(t *testing.T) {
+		got := captureStdout(t, func() {
+			err = ListRunningHandler(cmd, []string{"TEST"})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(got, "test-model:latest") {
+			t.Fatalf("output missing model matching TEST:\n%s", got)
+		}
+	})
 }
 
 func TestRunHandlerRunnerFlag(t *testing.T) {
