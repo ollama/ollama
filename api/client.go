@@ -241,8 +241,13 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 			}
 			// ScanLines can emit a partial final line after a body read error.
 			var syntaxErr *json.SyntaxError
-			if readErr := scanner.Err(); unterminatedLine && readErr != nil && errors.As(err, &syntaxErr) {
-				return readErr
+			if unterminatedLine && errors.As(err, &syntaxErr) {
+				if readErr := scanner.Err(); readErr != nil {
+					return readErr
+				}
+				if err := json.NewDecoder(bytes.NewReader(bts)).Decode(&errorResponse); errors.Is(err, io.ErrUnexpectedEOF) {
+					return fmt.Errorf("incomplete JSON in stream response: %w", err)
+				}
 			}
 			return errors.New(string(bts))
 		}
@@ -274,7 +279,30 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 		return err
 	}
 
+	if response.StatusCode == http.StatusUnauthorized {
+		return AuthorizationError{StatusCode: response.StatusCode, Status: response.Status}
+	}
+	if response.StatusCode >= http.StatusBadRequest {
+		return StatusError{StatusCode: response.StatusCode, Status: response.Status}
+	}
+
 	return nil
+}
+
+func (c *Client) streamGeneration(ctx context.Context, path string, req any, requireDone bool, fn func([]byte) (bool, error)) error {
+	var done bool
+	err := c.stream(ctx, http.MethodPost, path, req, func(data []byte) error {
+		finished, err := fn(data)
+		done = done || finished
+		return err
+	})
+	if err != nil || !requireDone || done {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("generation stream ended before receiving done: %w", io.ErrUnexpectedEOF)
 }
 
 // GenerateResponseFunc is a function that [Client.Generate] invokes every time
@@ -286,13 +314,14 @@ type GenerateResponseFunc func(GenerateResponse) error
 // be populated with prompt details. fn is called for each response (there may
 // be multiple responses, e.g. in case streaming is enabled).
 func (c *Client) Generate(ctx context.Context, req *GenerateRequest, fn GenerateResponseFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/generate", req, func(bts []byte) error {
+	requireDone := req != nil && !req.DebugRenderOnly && (req.Stream == nil || *req.Stream)
+	return c.streamGeneration(ctx, "/api/generate", req, requireDone, func(bts []byte) (bool, error) {
 		var resp GenerateResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Done, fn(resp)
 	})
 }
 
@@ -306,13 +335,14 @@ type ChatResponseFunc func(ChatResponse) error
 // fn is called for each response (there may be multiple responses, e.g. if case
 // streaming is enabled).
 func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn ChatResponseFunc) error {
-	return c.stream(ctx, http.MethodPost, "/api/chat", req, func(bts []byte) error {
+	requireDone := req != nil && !req.DebugRenderOnly && (req.Stream == nil || *req.Stream)
+	return c.streamGeneration(ctx, "/api/chat", req, requireDone, func(bts []byte) (bool, error) {
 		var resp ChatResponse
 		if err := json.Unmarshal(bts, &resp); err != nil {
-			return err
+			return false, err
 		}
 
-		return fn(resp)
+		return resp.Done, fn(resp)
 	})
 }
 

@@ -27,12 +27,16 @@ const compatTokenizerPath = "tokenizer-compat/tokenizer.json"
 
 const (
 	// forwardDispatchChunk is how many decoder layers are built before the
-	// completed group is dispatched to the GPU. Smaller groups overlap more of
-	// the host build; 2 and 4 measured the same, so 4 keeps fewer dispatches.
+	// completed group is dispatched to the GPU. Smaller groups overlap more
+	// of the host build; 4 keeps the dispatch count down.
 	forwardDispatchChunk = 4
 	// forwardDispatchRows bounds the dispatch-ahead path to decode-sized
-	// batches; prefill keeps a single graph.
-	forwardDispatchRows = 8
+	// batches; prefill keeps a single graph. Verify forwards carry up to
+	// 8 rows per request (dflash2Depth + 1), so 40 covers a shared verify
+	// of up to five concurrent requests, whose single-graph build would
+	// otherwise leave the GPU idle behind the host; wider shared verifies
+	// keep the single graph.
+	forwardDispatchRows = 40
 )
 
 // loadTokenizer uses the root tokenizer.json when the manifest has one, as
@@ -63,6 +67,7 @@ func loadTokenizer(root *model.Root, configData []byte) (*tokenizer.Tokenizer, e
 var (
 	_ model.Model               = (*Model)(nil)
 	_ model.SkippedTensorsModel = (*Model)(nil)
+	_ model.PLEPrefetcher       = (*Model)(nil)
 	_ model.SelfDraft           = (*Model)(nil)
 	_ model.DraftModel          = (*mtpDraft)(nil)
 	_ model.MediaModel          = (*Model)(nil)
@@ -87,6 +92,8 @@ type Model struct {
 	hostPLE         map[string]*hostPLETable
 	numCaches       int
 	auxHiddenLayers []int
+	tapLayerInputs  bool
+	hostPLELayers   []int
 }
 
 // NewModel validates the publisher config before constructing runtime state.
@@ -105,7 +112,7 @@ func NewModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 	group, bits, mode, tensorQuant := root.Quantization()
-	hostPLE, err := openHostPLETables(root, &cfg)
+	hostPLE, err := openHostPLETables(root, &cfg, pleCacheRows)
 	if err != nil {
 		return nil, fmt.Errorf("open host-backed PLE: %w", err)
 	}
@@ -155,6 +162,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if layer.PLE != nil {
 			layer.pleCache = m.numCaches
 			m.numCaches++
+			if layer.PLE.hostEmbedding != nil {
+				m.hostPLELayers = append(m.hostPLELayers, i)
+			}
 		}
 	}
 	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
@@ -221,7 +231,12 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	rope := newRopeTables(m.Config, canonicalRopePositionRows(b, L, mrope), embedding.DType())
 	hidden := expandStreams(embedding, m.Config)
 
-	var features []*mlx.Array
+	// The streamed PLE tables' stages read only the batch's tokens and the
+	// caches' histories, so kick them before the first layer builds: the
+	// reads run off this thread and overlap the layers built before the PLE
+	// layer, which waits on the finished result instead of staging inline.
+	pleStaged := m.kickPLEStages(b, caches)
+	taps := m.newTaps()
 	for i, layer := range m.Layers {
 		if layer.PLE != nil {
 			var tokens engramState
@@ -232,7 +247,16 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 				defer temporary.Free()
 				tokens = temporary
 			}
-			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config))
+			// The layers built so far go out first, and the GPU runs them
+			// while the host builds the PLE's projections.
+			if dispatchAhead {
+				mlx.AsyncEval(hidden)
+			}
+			var staged *pleStageTicket
+			if pleStaged != nil {
+				staged = pleStaged[i]
+			}
+			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config, staged))
 		}
 		var c, side cache.Layer
 		if len(caches) > 0 {
@@ -241,11 +265,12 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 				side = caches[layer.indexerCache]
 			}
 		}
-		hidden = layer.Forward(hidden, b, c, side, rope, m.Config)
-		if slices.Contains(m.auxHiddenLayers, i) {
-			features = append(features, meanStreams(hidden, m.Config))
-		}
-		if dispatchAhead && (i+1)%forwardDispatchChunk == 0 && i+1 < len(m.Layers) {
+		var input *mlx.Array
+		hidden, input = layer.Forward(hidden, b, c, side, rope, m.Config)
+		taps.layer(i, input, hidden)
+		// A layer carrying the host-backed embedding is its own boundary: the
+		// layers after it reach the GPU sooner than a full chunk would.
+		if dispatchAhead && (layer.PLE != nil || (i+1)%forwardDispatchChunk == 0) && i+1 < len(m.Layers) {
 			// Dispatch this group now: the next group's host build overlaps the
 			// GPU running it, so a decode round's graph build does not leave the
 			// GPU idle behind a single monolithic eval.
@@ -254,33 +279,113 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	}
 	multiHidden := hidden
 	hidden = m.OutputMixer.Reduce(multiHidden, m.Config)
-	if len(features) > 0 {
+	if features := taps.finish(hidden); len(features) > 0 {
 		return hidden, mlx.Concatenate(features, -1)
 	}
 	return hidden, multiHidden
 }
 
-// meanStreams drops the residual streams, the form a block drafter reads its
-// tapped target layers in. When taps are set they replace the multi-stream
-// hidden the MTP head consumes; only one draft ever loads.
-func meanStreams(hidden *mlx.Array, cfg *Config) *mlx.Array {
-	dims := hidden.Dims()
-	streams := mlx.Reshape(hidden, int32(dims[0]), int32(dims[1]), cfg.HCCount, cfg.HiddenSize)
-	return mlx.Mean(streams, 2, false)
+// layerTaps collects a block drafter's view of the tapped layers' outputs.
+// Drafts trained on the layer output read the mean of its residual streams;
+// drafts trained on the next layer's input read the single stream that
+// layer's attention connection mixes, or the final mixer's output after the
+// last layer, taken as the forward computes them.
+type layerTaps struct {
+	ids      []int
+	inputs   bool
+	cfg      *Config
+	pending  bool
+	features []*mlx.Array
+}
+
+func (m *Model) newTaps() *layerTaps {
+	return &layerTaps{ids: m.auxHiddenLayers, inputs: m.tapLayerInputs, cfg: m.Config}
+}
+
+// layer records layer i, given the stream its attention connection mixed
+// from the incoming residual and the layer's output streams.
+func (t *layerTaps) layer(i int, input, output *mlx.Array) {
+	if t.pending {
+		t.features = append(t.features, input)
+		t.pending = false
+	}
+	if !slices.Contains(t.ids, i) {
+		return
+	}
+	if t.inputs {
+		t.pending = true
+		return
+	}
+	dims := output.Dims()
+	streams := mlx.Reshape(output, int32(dims[0]), int32(dims[1]), t.cfg.HCCount, t.cfg.HiddenSize)
+	t.features = append(t.features, mlx.Mean(streams, 2, false))
+}
+
+// finish returns the features, given the final mixer's output for a tap on
+// the last layer.
+func (t *layerTaps) finish(mixed *mlx.Array) []*mlx.Array {
+	if t.pending {
+		t.features = append(t.features, mixed)
+	}
+	return t.features
 }
 
 func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 	return m.LMHead.Forward(hidden)
 }
 
+// kickPLEStages starts the streamed PLE tables' row stages for this batch,
+// one ticket per layer index. A load-time shape pass (no caches) stages
+// inline instead.
+func (m *Model) kickPLEStages(b *batch.Batch, caches []cache.Layer) []*pleStageTicket {
+	if len(m.hostPLELayers) == 0 || len(caches) == 0 {
+		return nil
+	}
+	tickets := make([]*pleStageTicket, len(m.Layers))
+	for _, i := range m.hostPLELayers {
+		layer := m.Layers[i]
+		tickets[i] = layer.PLE.kickStage(b, caches[layer.pleCache].(engramState), m.Config)
+	}
+	return tickets
+}
+
+// PrefetchPLE pre-stages the n-gram rows the next forward will read for
+// tokens, given the token stream immediately preceding them: the stage runs
+// now, overlapping the work before that forward, whose PLE layer adopts it
+// when its row IDs match. A pre-stage that never matches is abandoned; its
+// reads complete harmlessly and fill the cache.
+func (m *Model) PrefetchPLE(history, tokens []int32) {
+	for _, i := range m.hostPLELayers {
+		m.Layers[i].PLE.prefetchRows(history, tokens)
+	}
+}
+
 // NumLayers is the depth a block drafter's tap ids are validated against.
 func (m *Model) NumLayers() int { return len(m.Layers) }
 
-// SetAuxHiddenLayers taps the listed layers' outputs, which Forward then
-// returns concatenated as the draft-conditioning features.
+// SetAuxHiddenLayers taps the listed layers, which Forward then returns
+// concatenated as the draft-conditioning features in place of the
+// multi-stream hidden the MTP head consumes; only one draft ever loads.
 func (m *Model) SetAuxHiddenLayers(layers []int) {
 	m.auxHiddenLayers = append([]int(nil), layers...)
 }
+
+// TapLayerInputs makes the taps read the next layer's input; false, the
+// default, reads the layer outputs.
+func (m *Model) TapLayerInputs(inputs bool) { m.tapLayerInputs = inputs }
+
+// AdaptiveDraftDepth keeps a block draft's fixed depth with its confidence
+// cut: every extra verify row reads more experts, so rows the draft itself
+// doubts cost more than they return.
+func (m *Model) AdaptiveDraftDepth() bool { return false }
+
+// PackedRows declares that Forward accepts packed batches: several requests'
+// rows concatenated along the token axis of a single-row InputIDs, one
+// SeqOffsets and SeqQueryLens entry per request. Every request-owned part
+// (attention, gated-delta recurrence, Engram history, caches) reads its own
+// segment, so a shared verification forward costs the sum of the requests'
+// rows instead of the widest row times the request count.
+func (m *Model) PackedRows() bool { return true }
 
 // TokenEmbeddings is the raw lookup, for a draft that embeds with the
 // target's table.
@@ -288,6 +393,18 @@ func (m *Model) TokenEmbeddings(ids *mlx.Array) *mlx.Array { return m.EmbedToken
 
 // RawLogits is the head projection without any output decoration.
 func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array { return m.LMHead.Forward(hidden) }
+
+// DraftHead is a 4-bit copy of the 8-bit head for a block draft: drafting
+// reads half the head bytes, and the target's own head still decides every
+// committed token. Other heads are shared as they are.
+func (m *Model) DraftHead() nn.LinearLayer {
+	q, ok := m.LMHead.(*nn.QuantizedLinear)
+	if !ok || q.Bits != 8 {
+		return m.LMHead
+	}
+	w := mlx.Dequantize(q.Weight, q.Scales, q.QBiases, q.GroupSize, q.Bits, q.Mode, q.GlobalScale).AsType(mlx.DTypeBFloat16)
+	return nn.NewQuantizedLinear(w, nil, 64, 4, "affine")
+}
 
 func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 
@@ -353,8 +470,11 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 	return l, nil
 }
 
-func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) *mlx.Array {
-	branch, state := l.AttentionConnection.Prepare(x, cfg)
+// Forward returns the layer's output streams and the stream its attention
+// connection mixed from x, the input a layer-input tap reads.
+func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) (out, input *mlx.Array) {
+	input, state := l.AttentionConnection.Prepare(x, cfg)
+	branch := input
 	if l.Linear != nil {
 		branch = l.Linear.Forward(branch, b, c, cfg)
 	} else {
@@ -364,5 +484,5 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope 
 
 	branch, state = l.MLPConnection.Prepare(x, cfg)
 	branch = l.MoE.Forward(branch, cfg)
-	return l.MLPConnection.Inject(state, branch, cfg)
+	return l.MLPConnection.Inject(state, branch, cfg), input
 }

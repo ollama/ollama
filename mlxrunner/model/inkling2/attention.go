@@ -147,13 +147,13 @@ func (a selfAttention) prologueProjection() *mlx.Array {
 // inputsConv returns relativeAttentionInputs' results with the key and
 // value convolutions fused in, or nils where that launch cannot run.
 func (a selfAttention) inputsConv(qp, kp, vp, tokenTau *mlx.Array, b *batch.Batch, keyCache, valueCache cache.Layer) (q, k, v, table, sink *mlx.Array) {
-	rows, tokens := qp.Dim(0), qp.Dim(1)
+	tokens := qp.Dim(1)
 	kvWidth := a.kvHeads * a.headDim
 	if a.Projection == nil || a.QueryRows == nil || a.KeyRows == nil || a.KeyConv.Weight == nil || a.ValueConv.Weight == nil ||
 		a.QueryScale == nil || a.RelativeScale == nil || a.PositionProjection == nil {
 		return
 	}
-	if rows != 1 || qp.Dim(2) != a.Projection.Weight.Dim(0) || qp.DType() != mlx.DTypeBFloat16 ||
+	if qp.Dim(2) != a.Projection.Weight.Dim(0) || qp.DType() != mlx.DTypeBFloat16 ||
 		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
 		return
 	}

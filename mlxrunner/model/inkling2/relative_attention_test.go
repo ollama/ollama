@@ -38,15 +38,21 @@ func TestRelativeSplitConfig(t *testing.T) {
 	}{
 		{"applegpu_g17s", 1, 1024, 3, relativeAttentionBlockPart, 32},
 		{"applegpu_g17s", 8, 4096, 3, relativeAttentionBlockPart, 32},
-		{"applegpu_g17s", 8, 4097, 3, relativeAttentionSharedPart, 64},
-		{"applegpu_g17s", 1, 16384, 3, relativeAttentionBlockPart, 64},
-		{"applegpu_g17s", 4, 32768, 3, relativeAttentionSharedPart, 128},
-		{"applegpu_g17d", 4, 32768, 3, relativeAttentionPart, 128},
+		{"applegpu_g17s", 8, 4097, 3, relativeAttentionMMAPart, 32},
+		{"applegpu_g17s", 1, 16384, 3, relativeAttentionMMAPart, 32},
+		{"applegpu_g17s", 1, 16385, 3, relativeAttentionMMAPart, 128},
+		{"applegpu_g17s", 1, 4096, 3, relativeAttentionBlockPart, 32},
+		{"applegpu_g17s", 4, 32768, 3, relativeAttentionMMAPart, 128},
+		{"applegpu_g17d", 1, 1024, 3, relativeAttentionBlockPart, 64},
+		{"applegpu_g17d", 8, 4097, 3, relativeAttentionMMAPart, 128},
+		{"applegpu_g17d", 4, 32768, 3, relativeAttentionMMAPart, 128},
+		{"applegpu_g16s", 8, 4097, 3, relativeAttentionSharedPart, 64},
 		{"applegpu_g16s", 4, 32768, 3, relativeAttentionSharedPart, 128},
 		{"applegpu_g15d", 4, 32768, 3, relativeAttentionPart, 128},
 		{"applegpu_g14d", 1, 1024, 3, relativeAttentionPart, 128},
 		{"applegpu_g18g", 1, 1024, 3, relativeAttentionPart, 32},
 		// Inkling 2 Small: six query heads per KV head.
+		{"applegpu_g17d", 1, 4096, 6, relativeAttentionPart, 128},
 		{"applegpu_g17d", 1, 16383, 6, relativeAttentionPart, 128},
 		{"applegpu_g17d", 1, 16384, 6, relativeAttentionPart, 512},
 		{"applegpu_g17d", 8, 65535, 6, relativeAttentionPart, 512},
@@ -58,9 +64,12 @@ func TestRelativeSplitConfig(t *testing.T) {
 		{"applegpu_g14s", 1, 65537, 6, relativeAttentionPart, 1024},
 		{"applegpu_g18g", 1, 1024, 6, relativeAttentionPart, 64},
 		{"applegpu_g17s", 1, 4096, 6, none, 0},
+		{"applegpu_g16s", 1, 4096, 6, none, 0},
 		// Other groupings MLX partitions differently.
-		{"applegpu_g17d", 1, 8193, 2, relativeAttentionPart, 256},
-		{"applegpu_g17d", 1, 8192, 2, relativeAttentionPart, 128},
+		{"applegpu_g15d", 1, 8193, 2, relativeAttentionPart, 256},
+		{"applegpu_g15d", 1, 8192, 2, relativeAttentionPart, 128},
+		{"applegpu_g17d", 1, 8193, 2, relativeAttentionMMAPart, 128},
+		{"applegpu_g17d", 8, 4097, 4, relativeAttentionMMAPart, 128},
 		{"applegpu_g18g", 1, 1024, 4, relativeAttentionPart, 64},
 		{"applegpu_g17d", 1, 16384, 5, relativeAttentionPart, 128},
 		{"applegpu_g14s", 1, 1025, 5, relativeAttentionPart, 128},
@@ -108,10 +117,10 @@ func requireStockAttention(label string, got, want *mlx.Array, kernel *mlx.Kerne
 
 // Draft verification must score each query exactly as single-token decode does
 // at its position, so which drafts are accepted cannot depend on the block
-// width. Cover blocks that straddle a history length where the split changes,
-// long blocks past it, and a local window. Windows under 1,024 keys take the
-// stock graph for both decode and verification, so the cases use Inkling's
-// 1,024-key local window or none.
+// width. Cover blocks that straddle a history length where the kernel or the
+// partition count changes, long blocks past it, and a local window. Windows
+// under 1,024 keys take the stock graph for both decode and verification, so
+// the cases use Inkling's 1,024-key local window or none.
 func TestRelativeAttentionBlockMatchesDecode(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		if relativeAttentionParts() == 0 {
@@ -138,40 +147,43 @@ func TestRelativeAttentionBlockMatchesDecode(t *testing.T) {
 			{8, 1027, 0, false},
 			{8, 1500, 1024, false},
 		} {
-			mlx.Scoped(func() {
-				q, k, v, table, sink := relativeAttentionTestInputs(tc.queries, tc.keys, 24, 8, 128, 1024)
-				q = q.AsType(mlx.DTypeFloat32)
-				first := tc.keys - tc.queries
-				start := func(end int) int {
-					if tc.rolling {
-						return max(0, end-tc.window)
+			for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
+				mlx.Scoped(func() {
+					q, k, v, table, sink := relativeAttentionTestInputs(tc.queries, tc.keys, 24, 8, 128, 1024)
+					q = q.AsType(dtype)
+					first := tc.keys - tc.queries
+					start := func(end int) int {
+						if tc.rolling {
+							return max(0, end-tc.window)
+						}
+						return 0
 					}
-					return 0
-				}
-				view := func(x *mlx.Array, from, to int) *mlx.Array {
-					return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(from, to), mlx.Slice())
-				}
-				from := start(first + 1)
-				block := relativePositionAttention(q, view(k, from, tc.keys), view(v, from, tc.keys), table, sink, tc.window, scale)
-				if block == nil {
-					t.Fatalf("%d queries over %d keys declined", tc.queries, tc.keys)
-				}
-				for j := range tc.queries {
-					query := func(x *mlx.Array) *mlx.Array {
-						return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(j, j+1), mlx.Slice())
+					view := func(x *mlx.Array, from, to int) *mlx.Array {
+						return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(from, to), mlx.Slice())
 					}
-					end := first + j + 1
-					single := relativePositionAttention(query(q), view(k, start(end), end), view(v, start(end), end), query(table), query(sink), tc.window, scale)
-					got, want := mlx.Contiguous(query(block), false).Floats(), mlx.Contiguous(single, false).Floats()
-					for i := range want {
-						if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
-							t.Errorf("%d queries over %d keys, window %d: query %d value %d is %v, single-token decode gives %v",
-								tc.queries, tc.keys, tc.window, j, i, got[i], want[i])
-							return
+					from := start(first + 1)
+					block := relativePositionAttention(q, view(k, from, tc.keys), view(v, from, tc.keys), table, sink, tc.window, scale)
+					if block == nil {
+						t.Fatalf("%d queries over %d keys declined", tc.queries, tc.keys)
+					}
+					for j := range tc.queries {
+						query := func(x *mlx.Array) *mlx.Array {
+							return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(j, j+1), mlx.Slice())
+						}
+						end := first + j + 1
+						single := relativePositionAttention(query(q), view(k, start(end), end), view(v, start(end), end), query(table), query(sink), tc.window, scale)
+						got := mlx.Contiguous(query(block), false).AsType(mlx.DTypeFloat32).Floats()
+						want := mlx.Contiguous(single, false).AsType(mlx.DTypeFloat32).Floats()
+						for i := range want {
+							if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+								t.Errorf("%v: %d queries over %d keys, window %d: query %d value %d is %v, single-token decode gives %v",
+									dtype, tc.queries, tc.keys, tc.window, j, i, got[i], want[i])
+								return
+							}
 						}
 					}
-				}
-			})
+				})
+			}
 		}
 	})
 }
@@ -195,7 +207,7 @@ func TestRelativeAttentionLongHistories(t *testing.T) {
 						t.Fatalf("%d queries over %d keys declined", queries, keys)
 					}
 					want := stockRelativeAttention(q, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, 0, scale)
-					kernel, parts := relativeSplit(queries, keys, 3)
+					kernel, parts := relativeSplit(queries, keys, miniSharing)
 					label := fmt.Sprintf("%d queries over %d keys (%s, %d parts)", queries, keys, kernel.Spec().Name, parts)
 					if err := requireStockAttention(label, got, want, kernel, parts, keys, miniSharing, relativeAttentionFP32Tol); err != nil {
 						t.Fatal(err)
@@ -216,6 +228,7 @@ func TestRelativeAttentionSplitKernels(t *testing.T) {
 		scale := float32(1 / math.Sqrt(128))
 		kernels := map[string]*mlx.Kernel{
 			"per-key": relativeAttentionPart, "block": relativeAttentionBlockPart, "shared": relativeAttentionSharedPart,
+			"mma": relativeAttentionMMAPart,
 		}
 		// Short histories leave partitions empty, down to one visible key for
 		// the first query of a block.
@@ -404,7 +417,7 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 			if got == nil {
 				t.Fatal("short history declined")
 			}
-			kernel, parts := relativeSplit(width, 1023, 3)
+			kernel, parts := relativeSplit(width, 1023, miniSharing)
 			want := stockRelativeAttention(q, short(k), short(v), table, sink, 0, scale)
 			if err := requireStockAttention(fmt.Sprintf("width %d short history", width), got, want, kernel, parts, 1023, miniSharing, relativeAttentionBF16Tol); err != nil {
 				t.Fatal(err)
@@ -526,12 +539,12 @@ func TestRelativeAttentionGatedMatchesSeparateGate(t *testing.T) {
 		const heads, kvHeads, width = 24, 8, 128
 		scale := float32(1 / math.Sqrt(width))
 		pattern, covered := uint16(0), 0
-		// The last pair of histories straddles a partition-count change on
-		// devices whose split follows the history length; each request must
-		// still match its own separate merge.
-		for _, lengths := range [][2]int{{37, 300}, {1031, 1098}, {3000, 5000}} {
+		// The last pair of histories straddles a kernel or partition-count
+		// change on devices whose split follows the history length; each
+		// request must still match its own separate merge.
+		for _, lengths := range [][4]int{{37, 300, 811, 129}, {1031, 1098, 1500, 1040}, {3000, 5000, 4500, 6000}} {
 			for _, window := range []int{1024, 0} {
-				for _, requests := range []int{1, 2} {
+				for _, requests := range []int{1, 2, 3, 4} {
 					for _, queries := range []int{1, 3, 4, 8} {
 						mlx.Scoped(func() {
 							label := fmt.Sprintf("histories %v, window %d, %d requests, %d queries", lengths, window, requests, queries)
@@ -590,7 +603,7 @@ func TestRelativeAttentionGatedMatchesSeparateGate(t *testing.T) {
 		}{
 			{"FP32 gate", one(q), one(k), one(v), one(table), one(sink), gate.AsType(mlx.DTypeFloat32)},
 			{"narrow gate", one(q), one(k), one(v), one(table), one(sink), gate.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, heads*width-128))},
-			{"three requests", []*mlx.Array{q, q, q}, []*mlx.Array{k, k, k}, []*mlx.Array{v, v, v}, []*mlx.Array{table, table, table}, []*mlx.Array{sink, sink, sink}, mlx.Zeros(mlx.DTypeBFloat16, 3, 4, heads*width)},
+			{"five requests", []*mlx.Array{q, q, q, q, q}, []*mlx.Array{k, k, k, k, k}, []*mlx.Array{v, v, v, v, v}, []*mlx.Array{table, table, table, table, table}, []*mlx.Array{sink, sink, sink, sink, sink}, mlx.Zeros(mlx.DTypeBFloat16, 5, 4, heads*width)},
 		} {
 			if relativePositionAttentionGated(tc.q, tc.k, tc.v, tc.table, tc.sink, tc.gate, 0, scale) != nil {
 				t.Fatalf("%s unexpectedly launched", tc.name)

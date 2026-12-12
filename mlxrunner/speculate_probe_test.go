@@ -140,7 +140,9 @@ func TestBatchSchedulerProbeSurvivesRequestBudget(t *testing.T) {
 					}
 				})
 				start = len(m.forwards)
-				for range 4 {
+				// Two prefill ticks, a proposal tick and the tick that
+				// verifies it.
+				for range 5 {
 					mlx.Scoped(func() { s.step() })
 				}
 				for i := start; i < len(m.forwards); i++ {

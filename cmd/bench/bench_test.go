@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -367,6 +368,10 @@ func TestBenchmarkChatWarmupPhases(t *testing.T) {
 			var calls, finished atomic.Int32
 			both := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/generate" {
+					writeJSON(w, api.GenerateResponse{Done: true})
+					return
+				}
 				if r.URL.Path != "/api/chat" && r.URL.Path != "/chat/completions" {
 					fmt.Fprintln(w, `{}`)
 					return
@@ -421,6 +426,10 @@ func TestBenchmarkChatWarmupContinuesAfterFailure(t *testing.T) {
 		t.Run(transport, func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/generate" {
+					writeJSON(w, api.GenerateResponse{Done: true})
+					return
+				}
 				if r.URL.Path != "/api/chat" && r.URL.Path != "/chat/completions" {
 					fmt.Fprintln(w, `{}`)
 					return
@@ -563,7 +572,11 @@ func TestBenchmarkModel_Timeout(t *testing.T) {
 	fOpt.timeout = &shortTimeout
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/show" || r.URL.Path == "/api/ps" || r.URL.Path == "/api/generate" {
+		if r.URL.Path == "/api/generate" {
+			writeJSON(w, api.GenerateResponse{Done: true})
+			return
+		}
+		if r.URL.Path == "/api/show" || r.URL.Path == "/api/ps" {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{})
 			return
@@ -602,7 +615,7 @@ func TestBenchmarkModel_Timeout(t *testing.T) {
 	}
 }
 
-func TestBenchmarkModel_NoMetrics(t *testing.T) {
+func TestBenchmarkModel_IncompleteResponse(t *testing.T) {
 	fOpt := createTestFlagOptions()
 
 	server := createMockOllamaServer(t, mockServerOptions{
@@ -610,7 +623,6 @@ func TestBenchmarkModel_NoMetrics(t *testing.T) {
 			{
 				Model:   "test-model",
 				Message: api.Message{Role: "assistant", Content: "test response"},
-				Done:    false, // Never sends Done=true
 			},
 		},
 	})
@@ -620,13 +632,13 @@ func TestBenchmarkModel_NoMetrics(t *testing.T) {
 
 	output := captureOutput(func() {
 		err := BenchmarkModel(fOpt)
-		if err == nil || !strings.Contains(err.Error(), "incomplete response stream") {
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Errorf("Expected incomplete stream error, got %v", err)
 		}
 	})
 
-	if !strings.Contains(output, "No metrics received") {
-		t.Errorf("Expected no metrics error message, got: %s", output)
+	if !strings.Contains(output, "generation stream ended before receiving done") {
+		t.Errorf("Expected incomplete stream error, got: %s", output)
 	}
 }
 

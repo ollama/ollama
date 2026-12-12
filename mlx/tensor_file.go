@@ -133,9 +133,10 @@ func NewTensorFile(dir string) (*TensorFile, error) {
 
 func (f *TensorFile) Path() string { return f.path }
 
-// Seal writes bounded metadata and flushes a complete checkpoint to disk.
+// Seal finishes a complete checkpoint without forcing it to physical storage.
+// The OS handles writeback; a system crash may lose recent cache entries.
 // It performs only file I/O and may run on a writer goroutine after all tensor writes finish.
-// Call it before taking any shared publication lock: flushing can be slow.
+// Call it before taking any shared publication lock: file I/O can still block.
 func (f *TensorFile) Seal(metadata []byte) error {
 	if f.file == nil {
 		return os.ErrClosed
@@ -151,9 +152,6 @@ func (f *TensorFile) Seal(metadata []byte) error {
 	if _, err := f.file.WriteAt(append(metadata, footer...), f.size); err != nil {
 		return err
 	}
-	if err := f.file.Sync(); err != nil {
-		return err
-	}
 	name := f.file.Name()
 	// Close before rename so Windows does not require delete sharing on the
 	// staging handle. Readers open the final name only after publication.
@@ -167,9 +165,9 @@ func (f *TensorFile) Seal(metadata []byte) error {
 	return nil
 }
 
-// Publish atomically exposes a sealed checkpoint. Callers can hold a shared
+// Publish exposes a sealed checkpoint under its final name. Callers can hold a shared
 // quota lock across publication and reservation release without holding it
-// during the data flush in Seal.
+// during the file I/O in Seal.
 func (f *TensorFile) Publish() error {
 	if f.closed {
 		return os.ErrClosed

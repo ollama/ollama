@@ -3,6 +3,8 @@ package format
 import (
 	"fmt"
 	"math"
+	"math/big"
+	"strings"
 )
 
 const (
@@ -17,6 +19,31 @@ const (
 	MebiByte = KibiByte * 1024
 	GibiByte = MebiByte * 1024
 )
+
+// ParseBytes accepts a nonnegative byte count, optionally followed by a decimal
+// (KB, MB, GB, TB) or binary (KiB, MiB, GiB, TiB) unit. Fractional quantities
+// must resolve to whole bytes.
+func ParseBytes(s string) (int64, error) {
+	value := strings.TrimSpace(s)
+	i := strings.IndexFunc(value, func(r rune) bool { return (r < '0' || r > '9') && r != '.' })
+	if i < 0 {
+		i = len(value)
+	}
+	units := map[string]int64{
+		"": 1, "B": 1, "KB": KiloByte, "MB": MegaByte, "GB": GigaByte, "TB": TeraByte,
+		"KIB": KibiByte, "MIB": MebiByte, "GIB": GibiByte, "TIB": 1 << 40,
+	}
+	multiplier, ok := units[strings.ToUpper(strings.TrimSpace(value[i:]))]
+	n, parsed := new(big.Rat).SetString(value[:i])
+	if !ok || !parsed {
+		return 0, fmt.Errorf("invalid byte size %q", s)
+	}
+	n.Mul(n, new(big.Rat).SetInt64(multiplier))
+	if !n.IsInt() || !n.Num().IsInt64() || n.Sign() < 0 {
+		return 0, fmt.Errorf("byte size %q is not a nonnegative whole-byte count within int64", s)
+	}
+	return n.Num().Int64(), nil
+}
 
 func HumanBytes(b int64) string {
 	var value float64
