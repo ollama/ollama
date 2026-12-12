@@ -365,6 +365,29 @@ func TestTranscriptionVerboseJSON(t *testing.T) {
 	}
 }
 
+func TestAudioTextVerboseJSONEmptySegments(t *testing.T) {
+	for _, endpoint := range []string{"transcriptions", "translations"} {
+		t.Run(endpoint, func(t *testing.T) {
+			s, _ := audioTestServer(t, "lfm3-audio", true, func(int, string) string { return "" })
+			w := serveAudioText(s, audioTextRequest(t, "/v1/audio/"+endpoint,
+				map[string]string{"model": "speech-test", "response_format": "verbose_json"}, testSpeech(1, 16000)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body)
+			}
+			var got struct {
+				Text     string
+				Segments json.RawMessage
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Text != "" || string(got.Segments) != "[]" {
+				t.Fatalf("got text %q and segments %s, want empty text and an empty array", got.Text, got.Segments)
+			}
+		})
+	}
+}
+
 func TestTranslationVerboseJSONLanguage(t *testing.T) {
 	// Translations report the output language, as OpenAI does.
 	for _, tt := range []struct {
