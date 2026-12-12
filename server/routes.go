@@ -133,6 +133,16 @@ func init() {
 
 var errRequired = errors.New("is required")
 
+// parserDoneReason is the done reason reported to parsers. The runner reports
+// a matched stop sequence as "stop", the same as the end of the model's turn,
+// so with stop sequences configured a "stop" is reported as unknown.
+func parserDoneReason(reason llm.DoneReason, stop []string) string {
+	if reason == llm.DoneReasonStop && len(stop) > 0 {
+		return ""
+	}
+	return reason.String()
+}
+
 func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Options, error) {
 	return s.modelOptionsWithEmbeddingBatchDefault(model, requestOpts, shouldApplyEmbeddingBatchDefault(model, requestOpts))
 }
@@ -791,6 +801,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			}
 
 			if builtinParser != nil {
+				if dr, ok := builtinParser.(parsers.DoneReasonReceiver); ok && cr.Done {
+					dr.SetDoneReason(parserDoneReason(cr.DoneReason, opts.Stop))
+				}
 				content, thinking, toolCalls, err := builtinParser.Add(cr.Content, cr.Done)
 				if err != nil {
 					parserErr = err
@@ -3370,6 +3383,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	if po, ok := builtinParser.(parsers.PromptObserver); ok {
+		po.ObservePrompt(prompt)
+	}
 
 	// If debug mode is enabled, return the rendered template instead of calling the model
 	if req.DebugRenderOnly {
@@ -3455,6 +3471,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			if builtinParser != nil {
 				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
 
+				if dr, ok := builtinParser.(parsers.DoneReasonReceiver); ok && r.Done {
+					dr.SetDoneReason(parserDoneReason(r.DoneReason, opts.Stop))
+				}
 				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done)
 				if err != nil {
 					parserErr = err

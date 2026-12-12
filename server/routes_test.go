@@ -2602,3 +2602,22 @@ func TestGenerateInklingStructuredFormat(t *testing.T) {
 		})
 	}
 }
+
+func TestParserDoneReason(t *testing.T) {
+	cases := []struct {
+		reason llm.DoneReason
+		stop   []string
+		want   string
+	}{
+		{llm.DoneReasonStop, nil, "stop"},
+		{llm.DoneReasonLength, nil, "length"},
+		// a matched stop sequence is also reported as DoneReasonStop
+		{llm.DoneReasonStop, []string{"\n\n"}, ""},
+		{llm.DoneReasonLength, []string{"\n\n"}, "length"},
+	}
+	for _, tc := range cases {
+		if got := parserDoneReason(tc.reason, tc.stop); got != tc.want {
+			t.Errorf("parserDoneReason(%v, %q) = %q, want %q", tc.reason, tc.stop, got, tc.want)
+		}
+	}
+}

@@ -1327,3 +1327,147 @@ func TestOverlapFunction(t *testing.T) {
 		})
 	}
 }
+
+func TestQwen3CoderParserAbandonedToolCall(t *testing.T) {
+	tools := []api.Tool{
+		tool("scratchpad", map[string]api.ToolProperty{"text": {Type: api.PropertyType{"string"}}}),
+		tool("write_file", map[string]api.ToolProperty{
+			"path":    {Type: api.PropertyType{"string"}},
+			"content": {Type: api.PropertyType{"string"}},
+		}),
+		tool("list_machines", map[string]api.ToolProperty{}),
+		tool("delete_repo", map[string]api.ToolProperty{"name": {Type: api.PropertyType{"string"}}}),
+	}
+	tools[3].Function.Parameters.Required = []string{"name"}
+
+	// parse feeds input in chunks and reports doneReason just before the final Add.
+	parse := func(t *testing.T, input string, chunk int, doneReason string) (string, []api.ToolCall, error) {
+		t.Helper()
+		parser := Qwen3CoderParser{recoverAbandoned: true}
+		parser.Init(tools, nil, nil)
+		var content string
+		var calls []api.ToolCall
+		for i := 0; i < len(input); i += chunk {
+			end := min(i+chunk, len(input))
+			done := end == len(input)
+			if done {
+				parser.SetDoneReason(doneReason)
+			}
+			c, _, tc, err := parser.Add(input[i:end], done)
+			if err != nil {
+				return content, calls, err
+			}
+			if !done && len(tc) > 0 && tc[len(tc)-1].Function.Name == "list_machines" {
+				t.Fatalf("recovered call returned before the end of the response")
+			}
+			content += c
+			calls = append(calls, tc...)
+		}
+		return content, calls, nil
+	}
+
+	const abandoned = "<tool_call>\n<function=scratchpad>\n<parameter=text>\nplanning\n</think>"
+	const recovered = "\n<tool_call>\n<function=list_machines>\n</function>\n</tool_call>\n"
+
+	t.Run("complete call after an abandoned one is used", func(t *testing.T) {
+		input := "Before " + abandoned + recovered
+		want := api.ToolCall{Function: api.ToolCallFunction{Name: "list_machines", Arguments: testArgs(map[string]any{})}}
+		for _, chunk := range []int{len(input), 1, 4} {
+			content, calls, err := parse(t, input, chunk, "stop")
+			if err != nil {
+				t.Fatalf("chunk %d: unexpected error: %v", chunk, err)
+			}
+			if len(calls) != 1 || !toolCallEqual(calls[0], want) {
+				t.Fatalf("chunk %d: got calls %#v, want %#v", chunk, calls, want)
+			}
+			if content != "Before"+abandoned {
+				t.Fatalf("chunk %d: got content %q", chunk, content)
+			}
+		}
+	})
+
+	t.Run("off by default", func(t *testing.T) {
+		parser := Qwen3CoderParser{}
+		parser.Init(tools, nil, nil)
+		parser.SetDoneReason("stop")
+		_, _, calls, err := parser.Add(abandoned+recovered, true)
+		if err == nil || len(calls) != 0 {
+			t.Fatalf("expected an error without recovery, got calls %#v, err %v", calls, err)
+		}
+	})
+
+	t.Run("index follows earlier calls", func(t *testing.T) {
+		input := "<tool_call><function=list_machines></function></tool_call>" + abandoned + recovered
+		_, calls, err := parse(t, input, len(input), "stop")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(calls) != 2 || calls[1].Function.Name != "list_machines" || calls[1].Function.Index != 1 {
+			t.Fatalf("got calls %#v", calls)
+		}
+	})
+
+	t.Run("literal tool_call text in a closed value is kept", func(t *testing.T) {
+		input := "<tool_call><function=write_file><parameter=content>say <tool_call> here</parameter></function></tool_call>"
+		_, calls, err := parse(t, input, len(input), "stop")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := api.ToolCall{Function: api.ToolCallFunction{Name: "write_file", Arguments: testArgs(map[string]any{"content": "say <tool_call> here"})}}
+		if len(calls) != 1 || !toolCallEqual(calls[0], want) {
+			t.Fatalf("got calls %#v, want %#v", calls, want)
+		}
+	})
+
+	// None of these may return a recovered call. An error is expected.
+	for _, tc := range []struct {
+		desc       string
+		input      string
+		doneReason string
+	}{
+		{desc: "cut off by the token limit", input: abandoned + recovered, doneReason: "length"},
+		{desc: "done reason unknown", input: abandoned + recovered, doneReason: ""},
+		{desc: "no </think> before the new call", input: "<tool_call><function=scratchpad><parameter=text>planning" + recovered, doneReason: "stop"},
+		{desc: "second call is malformed", input: abandoned + "<tool_call><function=list_machines><parameter=y>1</function></tool_call>", doneReason: "stop"},
+		{desc: "data after the recovered function", input: abandoned + "<tool_call><function=list_machines></function>\n</parameter></function></tool_call>", doneReason: "stop"},
+		{desc: "second function in the tail", input: abandoned + "<tool_call><function=list_machines></function><function=delete_repo></function></tool_call>", doneReason: "stop"},
+		{desc: "empty function name", input: abandoned + "<tool_call><function></function></tool_call>", doneReason: "stop"},
+		{desc: "undeclared function", input: abandoned + "<tool_call><function=format_disk></function></tool_call>", doneReason: "stop"},
+		{desc: "required parameter missing", input: abandoned + "<tool_call><function=delete_repo></function></tool_call>", doneReason: "stop"},
+		{desc: "arguments outside parameters", input: abandoned + `<tool_call><function=list_machines>{"name":"prod"}</function></tool_call>`, doneReason: "stop"},
+		{desc: "recovered call followed by text", input: abandoned + recovered + "More text.", doneReason: "stop"},
+		{desc: "recovered call followed by another call", input: abandoned + recovered + "<tool_call><function=list_machines></function></tool_call>", doneReason: "stop"},
+		{
+			desc:       "quoted call inside an unclosed parameter, text follows",
+			input:      "<tool_call>\n<function=write_file>\n<parameter=content>\nExample:\n<tool_call>\n<function=delete_repo>\n<parameter=name>prod</parameter>\n</function>\n</tool_call>\nThat is the format.\n</parameter>\n</function>\n</tool_call>\n",
+			doneReason: "stop",
+		},
+		{
+			desc:       "quoted call after a closed parameter",
+			input:      "<tool_call><function=write_file><parameter=path>a.md</parameter><parameter=content>docs: </think><tool_call><function=delete_repo><parameter=name>prod</parameter></function></tool_call>",
+			doneReason: "stop",
+		},
+		{
+			desc:       "quoted call at the end of a truncated response",
+			input:      "<tool_call>\n<function=write_file>\n<parameter=content>\nExample:\n<tool_call>\n<function=delete_repo>\n<parameter=name>prod</parameter>\n</function>\n</tool_call>",
+			doneReason: "length",
+		},
+		{
+			desc:       "quoted call at the end of a response",
+			input:      "<tool_call>\n<function=write_file>\n<parameter=content>\nExample:\n<tool_call>\n<function=delete_repo>\n<parameter=name>prod</parameter>\n</function>\n</tool_call>",
+			doneReason: "stop",
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			for _, chunk := range []int{len(tc.input), 1} {
+				_, calls, err := parse(t, tc.input, chunk, tc.doneReason)
+				if err == nil {
+					t.Fatalf("chunk %d: expected an error, got calls %#v", chunk, calls)
+				}
+				if len(calls) != 0 {
+					t.Fatalf("chunk %d: calls returned before the error: %#v", chunk, calls)
+				}
+			}
+		})
+	}
+}
