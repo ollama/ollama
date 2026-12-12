@@ -60,17 +60,34 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 	return a, nil
 }
 
+// project computes one forward's query/gate, key, value and indexer
+// projections, which all read x: one rows launch when every weight is MXFP8
+// or unquantized BF16, per weight through mxfp8Project otherwise.
+func (a *fullAttention) project(x *mlx.Array) (qg, k, v, index *mlx.Array) {
+	slots := [4]*mxfp8RowsSlot{
+		rowsSlot(a.QProj, 0, 0),
+		rowsSlot(a.KProj, 1, 0),
+		rowsSlot(a.VProj, 2, 0),
+		rowsSlot(a.Indexer.QKProj, 3, 0),
+	}
+	if outs := projectMulti(x, slots); outs != nil {
+		return outs[0], outs[1], outs[2], outs[3]
+	}
+	return mxfp8Project(a.QProj, x), mxfp8Project(a.KProj, x), mxfp8Project(a.VProj, x), mxfp8Project(a.Indexer.QKProj, x)
+}
+
 func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
-	qg := mlx.Reshape(a.QProj.Forward(x), B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
+	qgFlat, kFlat, vFlat, indexFlat := a.project(x)
+	qg := mlx.Reshape(qgFlat, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
 	q := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(cfg.HeadDim)))
 	gate := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(int(cfg.HeadDim), mlx.End))
 	gate = mlx.Reshape(gate, B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 
-	k := mlx.Reshape(a.KProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
-	v := mlx.Reshape(a.VProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	k := mlx.Reshape(kFlat, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	v := mlx.Reshape(vFlat, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
 	q = a.QNorm.Forward(q, cfg.RMSNormEps)
 	k = a.KNorm.Forward(k, cfg.RMSNormEps)
 	q = mlx.Transpose(q, 0, 2, 1, 3)
@@ -79,7 +96,7 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	q = applyQwenRoPE(q, rope.cos, rope.sin, cfg.RopeDim)
 	k = applyQwenRoPE(k, rope.cos, rope.sin, cfg.RopeDim)
 
-	indexQ, rawIndexK := a.Indexer.Forward(x, rope.cos, rope.sin, cfg)
+	indexQ, rawIndexK := a.Indexer.Forward(indexFlat, rope.cos, rope.sin, cfg)
 
 	var mainHistory, indexHistory *nn.KVHistory
 	if c != nil {
@@ -99,7 +116,7 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	}
 	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 	out = mlx.Mul(out, mlx.Sigmoid(gate))
-	return a.OProj.Forward(out)
+	return mxfp8Project(a.OProj, out)
 }
 
 // attend uses each request's own sparse-selection budget and history length.
@@ -133,9 +150,8 @@ func (a *fullAttention) attend(b *batch.Batch, q, indexQ *mlx.Array, main, index
 	return qsaSparseAttention(q, main, blocks, queryEnds, cfg)
 }
 
-func (a *attentionIndexer) Forward(x, cos, sin *mlx.Array, cfg *Config) (*mlx.Array, *mlx.Array) {
-	B, L := int32(x.Dim(0)), int32(x.Dim(1))
-	projected := a.QKProj.Forward(x)
+func (a *attentionIndexer) Forward(projected, cos, sin *mlx.Array, cfg *Config) (*mlx.Array, *mlx.Array) {
+	B, L := int32(projected.Dim(0)), int32(projected.Dim(1))
 	split := int(cfg.IndexerNumHeads * cfg.IndexerHeadDim)
 	q := projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, split))
 	k := projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(split, int((cfg.IndexerNumHeads+cfg.IndexerKVHeads)*cfg.IndexerHeadDim)))

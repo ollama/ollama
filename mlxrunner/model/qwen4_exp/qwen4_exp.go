@@ -480,9 +480,9 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope 
 	} else {
 		branch = l.Attention.Forward(branch, b, c, side, rope, cfg)
 	}
-	x = l.AttentionConnection.Inject(state, branch, cfg)
+	x, normed := l.AttentionConnection.InjectNorm(state, branch, l.MLPConnection.Norm, cfg)
 
-	branch, state = l.MLPConnection.Prepare(x, cfg)
+	branch, state = l.MLPConnection.PrepareNormed(x, normed, cfg)
 	branch = l.MoE.Forward(branch, cfg)
 	return l.MLPConnection.Inject(state, branch, cfg), input
 }
