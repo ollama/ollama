@@ -1276,12 +1276,12 @@ components:
                 description: Defer loading on clients and deployments that support client-side tool search
         thinking:
           type: object
-          description: "Enable or disable extended thinking for supported models. This setting takes precedence over output_config.effort on the local server."
+          description: "Control extended thinking for supported models. On the local server, enabled and disabled take precedence over output_config.effort."
           properties:
             type:
               type: string
-              description: "Use enabled to request thinking or disabled to turn it off where supported."
-              enum: [enabled, disabled]
+              description: "Use adaptive to follow output_config.effort or the model default. Use enabled or disabled for explicit control."
+              enum: [enabled, disabled, adaptive]
             budget_tokens:
               type: integer
               description: Accepted for compatibility. The local server does not enforce this budget.
