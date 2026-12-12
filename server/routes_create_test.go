@@ -1717,6 +1717,10 @@ func TestCreateAndShowRemoteModel(t *testing.T) {
 		t.Errorf("embed len: expected %d, actual %d", 2880, int(embedlen))
 	}
 
+	if !strings.Contains(resp.Modelfile, "\nFROM test:latest\n") {
+		t.Errorf("Modelfile = %q, want an active FROM test:latest line", resp.Modelfile)
+	}
+
 	fmt.Printf("resp = %#v\n", resp)
 }
 
