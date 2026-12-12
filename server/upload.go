@@ -392,10 +392,17 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 	if !ok {
 		requestURL := n.BaseURL()
 		requestURL = requestURL.JoinPath("v2", n.DisplayNamespaceModel(), "blobs/uploads/")
+		// Deferred so a panic in Prepare doesn't leave the digest stuck.
+		prepared := false
+		defer func() {
+			if !prepared {
+				blobUploadManager.Delete(layer.Digest)
+			}
+		}()
 		if err := upload.Prepare(ctx, requestURL, opts); err != nil {
-			blobUploadManager.Delete(layer.Digest)
 			return err
 		}
+		prepared = true
 
 		//nolint:contextcheck
 		go upload.Run(context.Background(), opts)

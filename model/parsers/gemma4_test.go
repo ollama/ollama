@@ -473,17 +473,30 @@ Do not enable "mxfp8" by default.
 			thinkingEnabled:  true,
 		},
 		{
+			name:            "tool_call_after_commentary",
+			input:           "<|channel>commentary\nChecking.<channel|><|tool_call>call:get_weather{}<tool_call|>",
+			expectedContent: "Checking.",
+			expectedToolCalls: []api.ToolCall{{
+				Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{})},
+			}},
+		},
+		{
 			name:            "commentary_channel_with_thinking_disabled_is_content",
 			input:           "<|channel>commentary\nThe answer is 42.",
 			expectedContent: "The answer is 42.",
 			thinkingEnabled: false,
 		},
 		{
-			name:             "unnamed_channel_line_stays_thinking",
-			input:            "<|channel>Thinking, with no name line\nmore<channel|>Answer.",
+			name:             "single_word_unnamed_channel_stays_thinking",
+			input:            "<|channel>okay\nmore<channel|>Answer.",
 			expectedContent:  "Answer.",
-			expectedThinking: "Thinking, with no name line\nmore",
+			expectedThinking: "okay\nmore",
 			thinkingEnabled:  true,
+		},
+		{
+			name:            "unnamed_channel_hidden_with_thinking_disabled",
+			input:           "<|channel>okay\nmore<channel|>Answer.",
+			expectedContent: "Answer.",
 		},
 		{
 			name:            "prefill_content_only",
@@ -767,6 +780,7 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 		chunks           []string
 		expectedContent  string
 		expectedThinking string
+		disableThinking  bool
 	}{
 		{
 			name: "split_channel_open_tag",
@@ -786,12 +800,36 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 			expectedContent:  "content",
 			expectedThinking: "thinking here",
 		},
+		{
+			name:             "split_commentary_after_thought",
+			chunks:           strings.Split("<|channel>thought\nPlan.<channel|><|channel>commentary\nChecking.", ""),
+			expectedContent:  "Checking.",
+			expectedThinking: "Plan.",
+		},
+		{
+			name:            "split_commentary_with_thinking_disabled",
+			chunks:          strings.Split("<|channel>commentary\nFirst.<channel|>Second.", ""),
+			expectedContent: "First.Second.",
+			disableThinking: true,
+		},
+		{
+			name:             "split_unnamed_reasoning",
+			chunks:           strings.Split("<|channel>okay\nmore<channel|>Done.", ""),
+			expectedContent:  "Done.",
+			expectedThinking: "okay\nmore",
+		},
+		{
+			name:            "split_unnamed_reasoning_with_thinking_disabled",
+			chunks:          strings.Split("<|channel>okay\nmore<channel|>Done.", ""),
+			expectedContent: "Done.",
+			disableThinking: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parser := &Gemma4Parser{hasThinkingSupport: true}
-			parser.Init(nil, nil, &api.ThinkValue{Value: true})
+			parser.Init(nil, nil, &api.ThinkValue{Value: !tt.disableThinking})
 
 			var finalContent, finalThinking strings.Builder
 			for i, chunk := range tt.chunks {
@@ -1532,64 +1570,69 @@ func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
 	}
 }
 
-func TestGemma4Parser_StreamingNamedChannels(t *testing.T) {
+func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
+	parser := &Gemma4Parser{hasThinkingSupport: true}
+	parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+	input := `<|tool_call>call:request_user_input{questions:[{header:<|"|>Scope<|"|>,id:<|"|>scope<|"|>,options:[{label:<|"|>All<|"|>,description:<|"|>Every item<|"|>},{label:<|"|>Some<|"|>,description:<|"|>A subset<|"|>}],question:<|"|>Which items [A or B]?<|"|>]}<tool_call|>`
+	content, _, toolCalls, err := parser.Add(input, true)
+	if err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	if content != "" {
+		t.Errorf("content = %q, want empty", content)
+	}
+
+	want := []api.ToolCall{{
+		Function: api.ToolCallFunction{
+			Name: "request_user_input",
+			Arguments: testArgs(map[string]any{
+				"questions": []any{map[string]any{
+					"header": "Scope",
+					"id":     "scope",
+					"options": []any{
+						map[string]any{"label": "All", "description": "Every item"},
+						map[string]any{"label": "Some", "description": "A subset"},
+					},
+					"question": "Which items [A or B]?",
+				}},
+			}),
+		},
+	}}
+	if diff := cmp.Diff(want, toolCalls, argsComparer); diff != "" {
+		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
+	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
+
 	tests := []struct {
-		name             string
-		input            string
-		thinkingEnabled  bool
-		expectedContent  string
-		expectedThinking string
+		name   string
+		chunks []string
 	}{
-		{
-			name:             "unclosed_commentary_after_thought",
-			input:            "<|channel>thought\nPlan the call.<channel|><|channel>commentary\nChecking the forecast first.\n```json\n{}\n```",
-			thinkingEnabled:  true,
-			expectedContent:  "Checking the forecast first.\n```json\n{}\n```",
-			expectedThinking: "Plan the call.",
-		},
-		{
-			name:             "closed_commentary_then_content",
-			input:            "<|channel>thought\nPlan.<channel|><|channel>commentary\nFirst part.<channel|>Second part.",
-			thinkingEnabled:  true,
-			expectedContent:  "First part.Second part.",
-			expectedThinking: "Plan.",
-		},
-		{
-			name:             "thought_channel_still_thinking",
-			input:            "<|channel>thought\nLet me think...<channel|>The answer is 42.",
-			thinkingEnabled:  true,
-			expectedContent:  "The answer is 42.",
-			expectedThinking: "Let me think...",
-		},
-		{
-			name:            "commentary_with_thinking_disabled",
-			input:           "<|channel>commentary\nThe answer is 42.",
-			expectedContent: "The answer is 42.",
-		},
+		{name: "closed_call", chunks: []string{"Let me ask.<|tool_call>call:request_user_input" + args + "<tool_call|>"}},
+		{name: "unclosed_call_at_done", chunks: []string{"<|tool_call>call:request_user_input" + args}},
+		{name: "streamed_call", chunks: []string{"<|tool_call>call:request_user_input{questions:[", args[len("{questions:["):], "<tool_call|>"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// One byte at a time, so every name, newline and tag is split.
 			parser := &Gemma4Parser{hasThinkingSupport: true}
-			parser.Init(nil, nil, &api.ThinkValue{Value: tt.thinkingEnabled})
+			parser.Init(nil, nil, &api.ThinkValue{Value: false})
 
-			var finalContent, finalThinking strings.Builder
-			for i := range len(tt.input) {
-				done := i == len(tt.input)-1
-				content, thinking, _, err := parser.Add(tt.input[i:i+1], done)
+			var err error
+			for i, chunk := range tt.chunks {
+				_, _, _, err = parser.Add(chunk, i == len(tt.chunks)-1)
 				if err != nil {
-					t.Fatalf("Add() error at byte %d: %v", i, err)
+					break
 				}
-				finalContent.WriteString(content)
-				finalThinking.WriteString(thinking)
 			}
-
-			if diff := cmp.Diff(tt.expectedContent, finalContent.String()); diff != "" {
-				t.Errorf("content mismatch (-want +got):\n%s", diff)
+			if err == nil {
+				t.Fatal("Add() error = nil, want an invalid tool call error")
 			}
-			if diff := cmp.Diff(tt.expectedThinking, finalThinking.String()); diff != "" {
-				t.Errorf("thinking mismatch (-want +got):\n%s", diff)
+			if !strings.Contains(err.Error(), `invalid arguments in call to tool "request_user_input"`) {
+				t.Errorf("error = %q, want it to name the tool", err)
 			}
 		})
 	}

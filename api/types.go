@@ -926,7 +926,8 @@ type ShowRequest struct {
 // ShowResponse is the response returned from [Client.Show].
 type ShowResponse struct {
 	Thinking       *model.Thinking    `json:"thinking,omitempty"`
-	License        string             `json:"license,omitempty"`
+	License        string             `json:"license,omitempty"`  // Deprecated: use Licenses
+	Licenses       []string           `json:"licenses,omitempty"` // one entry per license layer; License joins them
 	Modelfile      string             `json:"modelfile,omitempty"`
 	Parameters     string             `json:"parameters,omitempty"`
 	Template       string             `json:"template,omitempty"`
@@ -946,6 +947,11 @@ type ShowResponse struct {
 	Manifests      []ManifestSummary  `json:"manifests,omitempty"`
 	ModifiedAt     time.Time          `json:"modified_at,omitempty"`
 	Requires       string             `json:"requires,omitempty"`
+
+	// ServingContextLength is the per-request local context limit when an
+	// explicit configuration makes it known without loading the model. Zero
+	// means unknown; the architecture maximum remains in ModelInfo.
+	ServingContextLength int `json:"serving_context_length,omitempty"`
 }
 
 // ManifestSummary describes one child manifest available through a model tag.

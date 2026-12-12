@@ -402,6 +402,27 @@ components:
         done:
           type: boolean
           description: True for the final event in the stream
+        done_reason:
+          type: string
+          description: Reason the stream ended (e.g. "stop", "length")
+        total_duration:
+          type: integer
+          description: Time spent generating the response in nanoseconds
+        load_duration:
+          type: integer
+          description: Time spent loading the model in nanoseconds
+        prompt_eval_count:
+          type: integer
+          description: Number of input tokens in the prompt
+        prompt_eval_duration:
+          type: integer
+          description: Time spent evaluating uncached prompt tokens in nanoseconds
+        eval_count:
+          type: integer
+          description: Number of output tokens generated in the response
+        eval_duration:
+          type: integer
+          description: Time spent generating tokens in nanoseconds
     ThinkValue:
       description: Controls a model's thinking output. Use `/api/show` to discover the supported values and default for the selected model. `true` requests thinking, `false` requests no thinking output, and `null` uses the model default. String values are model-defined; supported names must match `/api/show` exactly. Numbers are not supported.
       oneOf:
@@ -624,7 +645,13 @@ components:
           description: Model parameter settings serialized as text
         license:
           type: string
-          description: The license of the model
+          deprecated: true
+          description: All license text for the model, with multiple licenses joined by newlines. Use `licenses` instead.
+        licenses:
+          type: array
+          items:
+            type: string
+          description: One entry per license layer, in manifest order (for example, a base model and a draft model from different publishers)
         modified_at:
           type: string
           description: Last modified timestamp in ISO 8601 format
@@ -1790,6 +1817,8 @@ paths:
               example:
                 parameters: "temperature 0.7\nnum_ctx 2048"
                 license: "Gemma Terms of Use \n\nLast modified: February 21, 2024..."
+                licenses:
+                  - "Gemma Terms of Use \n\nLast modified: February 21, 2024..."
                 capabilities:
                   - "completion"
                   - "thinking"

@@ -1,6 +1,7 @@
 package mlxrunner
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,6 +27,22 @@ type mediaItem struct {
 	length int
 	fold   uint32
 	item   *model.PreparedItem
+	digest [32]byte // persistent reuse must not rely on the short trie fold
+}
+
+func persistentMediaDigest(data []byte, dims []int) [32]byte {
+	h := sha256.New()
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(len(data)))
+	h.Write(b[:])
+	h.Write(data)
+	for _, d := range dims {
+		binary.LittleEndian.PutUint64(b[:], uint64(d))
+		h.Write(b[:])
+	}
+	var digest [32]byte
+	copy(digest[:], h.Sum(nil))
+	return digest
 }
 
 // foldValue derives the trie-key substitute for a media item: a hash of the
@@ -52,9 +69,10 @@ type requestMedia struct {
 
 	// manifest is the request-scoped batch view of items; Features is
 	// toggled in place so every batch shares the same slice.
-	manifest []batch.MediaItem
-	features []*mlx.Array // parallel to items; nil until encoded
-	scope    *mlx.Scope
+	manifest  []batch.MediaItem
+	features  []*mlx.Array // parallel to items; nil until encoded
+	scope     *mlx.Scope
+	grounding model.GroundingState // owns document-mode features; this view borrows them
 
 	// layout is the request's one-row Batch.Layout, shared by every batch
 	// like the manifest; nil when the model returned no layout.
@@ -134,9 +152,14 @@ func (m *requestMedia) batchMedia(pos, n int) []batch.MediaItem {
 		if m.features[i] == nil {
 			m.features[i] = mlx.ScopedArrays(func() []*mlx.Array {
 				data := mlx.FromValues(item.item.MediaData, item.item.Dims...)
+				if m.grounding != nil {
+					return []*mlx.Array{m.grounding.EncodeMedia(item.item, data)}
+				}
 				return []*mlx.Array{m.model.EncodeMedia(item.item, data)}
 			})[0]
-			m.scope.Attach(m.features[i])
+			if m.grounding == nil {
+				m.scope.Attach(m.features[i])
+			}
 			// The upload copied the pixels; free them here — release never
 			// passes the end of an expansion reaching the prompt's last token.
 			item.item.MediaData = nil
@@ -156,7 +179,9 @@ func (m *requestMedia) free(pos int) {
 		if item.pos+item.length <= pos {
 			item.item.MediaData = nil
 			if m.features[i] != nil {
-				m.scope.Discard(m.features[i])
+				if m.grounding == nil {
+					m.scope.Discard(m.features[i])
+				}
 				m.features[i] = nil
 				m.manifest[i].Features = nil
 			}
@@ -251,6 +276,7 @@ func bindItems(prepared *model.PreparedRequest, segments []model.Segment) ([]med
 			length: rg[1] - rg[0],
 			fold:   foldValue(segments[item.Source].Data, item.Dims),
 			item:   item,
+			digest: persistentMediaDigest(segments[item.Source].Data, item.Dims),
 		})
 	}
 	for s, seg := range segments {

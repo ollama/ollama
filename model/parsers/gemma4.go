@@ -3,6 +3,7 @@ package parsers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -19,9 +20,7 @@ const (
 	Gemma4CollectingThinking
 	Gemma4CollectingToolCall
 	Gemma4IgnoringPostToolCallNoise
-	// Gemma4CollectingChannelContent collects the body of a channel other than
-	// "thought" (for example "commentary"), which is part of the answer.
-	Gemma4CollectingChannelContent
+	Gemma4CollectingCommentary
 )
 
 const (
@@ -31,11 +30,6 @@ const (
 	gemma4ToolCallCloseTag = "<tool_call|>"
 	gemma4ToolResponseTag  = "<|tool_response>"
 	gemma4StringDelimiter  = `<|"|>`
-
-	gemma4ThoughtChannel = "thought"
-	// gemma4MaxChannelNameLen bounds how long the parser waits for a channel
-	// name's newline before treating the block as an unnamed thought.
-	gemma4MaxChannelNameLen = 32
 )
 
 var gemma4QuotedStringRe = regexp.MustCompile(`(?s)<\|"\|>(.*?)<\|"\|>`)
@@ -48,7 +42,7 @@ type Gemma4Parser struct {
 	hasThinkingSupport    bool
 	thinkingEnabled       bool // true when both model supports and user requested thinking
 	contentPrefill        bool // true when the prompt continues assistant content
-	needsChannelNameStrip bool // true when we just entered thinking and need to strip "thought\n"
+	needsChannelNameStrip bool // true immediately after a channel opening tag
 }
 
 func (p *Gemma4Parser) HasToolSupport() bool {
@@ -120,13 +114,15 @@ type gemma4EventContent struct {
 	content string
 }
 
-type gemma4EventToolCall struct {
-	toolCall api.ToolCall
+// gemma4EventRawToolCall is the text between <|tool_call> and <tool_call|>,
+// parsed in Add so a parse error can be returned to the caller.
+type gemma4EventRawToolCall struct {
+	content string
 }
 
 func (gemma4EventThinkingContent) isGemma4Event() {}
 func (gemma4EventContent) isGemma4Event()         {}
-func (gemma4EventToolCall) isGemma4Event()        {}
+func (gemma4EventRawToolCall) isGemma4Event()     {}
 
 func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
@@ -137,8 +133,13 @@ func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string
 	var thinkingSb strings.Builder
 	for _, event := range events {
 		switch event := event.(type) {
-		case gemma4EventToolCall:
-			toolCalls = append(toolCalls, event.toolCall)
+		case gemma4EventRawToolCall:
+			toolCall, err := parseGemma4ToolCall(event.content, p.tools)
+			if err != nil {
+				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", event.content)
+				return "", "", nil, err
+			}
+			toolCalls = append(toolCalls, toolCall)
 		case gemma4EventThinkingContent:
 			if p.thinkingEnabled {
 				thinkingSb.WriteString(event.content)
@@ -249,118 +250,44 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		}
 		return events, false
 
-	case Gemma4CollectingThinking:
-		// Strip the channel name line after <|channel>. Gemma 4 writes its
-		// reasoning as <|channel>thought\n...<channel|>, but it sometimes opens
-		// another channel, such as <|channel>commentary\n, for text meant for
-		// the user. Only "thought" is reasoning; any other named channel is
-		// answer content. A block with no name line stays thinking. In
-		// streaming mode the name and its newline may arrive in separate chunks.
+	case Gemma4CollectingThinking, Gemma4CollectingCommentary:
 		if p.needsChannelNameStrip {
-			name, rest, status := gemma4ChannelName(bufStr, done)
-			if status == gemma4ChannelNamePending {
+			const thought, commentary = "thought\n", "commentary\n"
+			switch {
+			case strings.HasPrefix(bufStr, thought):
+				bufStr = bufStr[len(thought):]
+			case strings.HasPrefix(bufStr, commentary):
+				bufStr = bufStr[len(commentary):]
+				p.state = Gemma4CollectingCommentary
+			case !done && (strings.HasPrefix(thought, bufStr) || strings.HasPrefix(commentary, bufStr)):
 				return events, false
 			}
 			p.needsChannelNameStrip = false
-			if status == gemma4ChannelNameFound {
-				bufStr = rest
-				p.buffer.Reset()
-				p.buffer.WriteString(bufStr)
-				if name != gemma4ThoughtChannel {
-					p.state = Gemma4CollectingChannelContent
-					return events, true
-				}
-			}
 		}
 
-		if strings.Contains(bufStr, gemma4ThinkingCloseTag) {
-			split := strings.SplitN(bufStr, gemma4ThinkingCloseTag, 2)
-			thinking := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			remaining := strings.TrimLeftFunc(split[1], unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+		// An unlabelled block is reasoning. Only explicit commentary is visible.
+		commentary := p.state == Gemma4CollectingCommentary
+		body, remaining, closed := strings.Cut(bufStr, gemma4ThinkingCloseTag)
+		if closed {
+			body = strings.TrimRightFunc(body, unicode.IsSpace)
+			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
 			p.state = Gemma4CollectingContent
-
-			if len(thinking) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: thinking})
-			}
-			return events, true
+		} else if !done {
+			// Wait for a split close tag and whitespace that it may trim.
+			n := len(body) - overlap(body, gemma4ThinkingCloseTag)
+			n -= trailingWhitespaceLen(body[:n])
+			body, remaining = body[:n], body[n:]
 		}
-
-		// Check for partial close tag
-		if !done {
-			if overlapLen := overlap(bufStr, gemma4ThinkingCloseTag); overlapLen > 0 {
-				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
-				trailingLen := trailingWhitespaceLen(beforePartialTag)
-				ambiguousStart := len(beforePartialTag) - trailingLen
-
-				unambiguous := bufStr[:ambiguousStart]
-				ambiguous := bufStr[ambiguousStart:]
-				p.buffer.Reset()
-				p.buffer.WriteString(ambiguous)
-				if len(unambiguous) > 0 {
-					events = append(events, gemma4EventThinkingContent{content: unambiguous})
-				}
-				return events, false
-			}
-		}
-
-		// No close tag, emit thinking content (hold back trailing whitespace)
-		if !done {
-			whitespaceLen := trailingWhitespaceLen(bufStr)
-			ambiguousStart := len(bufStr) - whitespaceLen
-
-			unambiguous := bufStr[:ambiguousStart]
-			ambiguous := bufStr[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: unambiguous})
-			}
-		} else {
-			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: bufStr})
-			}
-		}
-		return events, false
-
-	case Gemma4CollectingChannelContent:
-		if idx := strings.Index(bufStr, gemma4ThinkingCloseTag); idx != -1 {
-			content := strings.TrimRightFunc(bufStr[:idx], unicode.IsSpace)
-			remaining := strings.TrimLeftFunc(bufStr[idx+len(gemma4ThinkingCloseTag):], unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = Gemma4CollectingContent
-
-			if len(content) > 0 {
-				events = append(events, gemma4EventContent{content: content})
-			}
-			return events, true
-		}
-
-		// Hold back a partial close tag and trailing whitespace, which is
-		// trimmed if the close tag follows.
-		if !done {
-			heldBack := overlap(bufStr, gemma4ThinkingCloseTag)
-			heldBack += trailingWhitespaceLen(bufStr[:len(bufStr)-heldBack])
-			unambiguous := bufStr[:len(bufStr)-heldBack]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(bufStr[len(unambiguous):])
-			if len(unambiguous) > 0 {
-				events = append(events, gemma4EventContent{content: unambiguous})
-			}
-			return events, false
-		}
-
-		// The model stopped without closing the channel: the body is still
-		// the answer.
 		p.buffer.Reset()
-		events = append(events, gemma4EventContent{content: bufStr})
-		return events, false
+		p.buffer.WriteString(remaining)
+		if body != "" {
+			if commentary {
+				events = append(events, gemma4EventContent{content: body})
+			} else {
+				events = append(events, gemma4EventThinkingContent{content: body})
+			}
+		}
+		return events, closed
 
 	case Gemma4CollectingToolCall:
 		if idx := strings.Index(bufStr, gemma4ToolCallCloseTag); idx != -1 {
@@ -372,11 +299,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			p.buffer.WriteString(remaining)
 			p.state = Gemma4IgnoringPostToolCallNoise
 
-			if toolCall, err := parseGemma4ToolCall(toolCallContent, p.tools); err == nil {
-				events = append(events, gemma4EventToolCall{toolCall: toolCall})
-			} else {
-				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", toolCallContent)
-			}
+			events = append(events, gemma4EventRawToolCall{content: toolCallContent})
 			return events, true
 		}
 
@@ -385,11 +308,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		if done && len(bufStr) > 0 {
 			p.buffer.Reset()
 			p.state = Gemma4CollectingContent
-			if toolCall, err := parseGemma4ToolCall(bufStr, p.tools); err == nil {
-				events = append(events, gemma4EventToolCall{toolCall: toolCall})
-			} else {
-				slog.Warn("gemma4 tool call flush on done failed", "error", err, "content", bufStr)
-			}
+			events = append(events, gemma4EventRawToolCall{content: bufStr})
 			return events, false
 		}
 
@@ -445,39 +364,6 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	return events, false
 }
 
-type gemma4ChannelNameStatus int
-
-const (
-	gemma4ChannelNamePending gemma4ChannelNameStatus = iota
-	gemma4ChannelNameFound
-	gemma4ChannelNameAbsent
-)
-
-// gemma4ChannelName reads the channel name line at the start of a channel
-// block: a lowercase word followed by a newline, such as "thought\n". It
-// returns the name and the text after the newline. It reports pending while
-// the text so far could still become a name line, and absent when the block
-// does not start with one.
-func gemma4ChannelName(s string, done bool) (name, rest string, status gemma4ChannelNameStatus) {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '\n' && i > 0:
-			return s[:i], s[i+1:], gemma4ChannelNameFound
-		case c >= 'a' && c <= 'z' || c == '_':
-			if i >= gemma4MaxChannelNameLen {
-				return "", s, gemma4ChannelNameAbsent
-			}
-		default:
-			return "", s, gemma4ChannelNameAbsent
-		}
-	}
-	if done || len(s) > gemma4MaxChannelNameLen {
-		return "", s, gemma4ChannelNameAbsent
-	}
-	return "", s, gemma4ChannelNamePending
-}
-
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
 // call:NAME{key:value,key:value}
 func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error) {
@@ -503,7 +389,7 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 	if err := json.Unmarshal([]byte(jsonStr), &args); err != nil {
 		repairedArgs, repairErr := repairGemma4ToolCallArgs(argsStr, toolName, tools)
 		if repairErr != nil {
-			return api.ToolCall{}, errors.Join(err, repairErr)
+			return api.ToolCall{}, fmt.Errorf("invalid arguments in call to tool %q: %w", toolName, errors.Join(err, repairErr))
 		}
 		args = repairedArgs
 	}
@@ -632,11 +518,61 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	addCandidate(argsStr, false)
+	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
+		addCandidate(closed, false)
+	}
 	if raw, ok := repairGemma4RawTerminalStringValue(argsStr, toolName, tools); ok {
 		addCandidate(raw, true)
 	}
 
 	return candidates
+}
+
+// repairGemma4UnclosedObjectInArray adds the "}" the model left out when it
+// closes an array while an object inside it is still open:
+//
+//	{items:[{label:<|"|>a<|"|>]}  ->  {items:[{label:<|"|>a<|"|>}]}
+//
+// It fixes only the first occurrence.
+func repairGemma4UnclosedObjectInArray(s string) (string, bool) {
+	var open []byte // the '{' and '[' not yet closed, innermost last
+	for i := 0; i < len(s); i++ {
+		if end := gemma4StringEnd(s, i); end != -1 {
+			i = end - 1 // skip the string; brackets inside it don't count
+			continue
+		}
+
+		switch s[i] {
+		case '{', '[':
+			open = append(open, s[i])
+		case '}', ']':
+			n := len(open)
+			if s[i] == ']' && n >= 2 && open[n-1] == '{' && open[n-2] == '[' {
+				return s[:i] + "}" + s[i:], true
+			}
+			if n == 0 {
+				return s, false
+			}
+			open = open[:n-1]
+		}
+	}
+	return s, false
+}
+
+// gemma4StringEnd returns the index just past the Gemma (<|"|>...<|"|>) or
+// JSON ("...") string that starts at s[i], or -1 if none starts there.
+func gemma4StringEnd(s string, i int) int {
+	if strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+		start := i + len(gemma4StringDelimiter)
+		if end := strings.Index(s[start:], gemma4StringDelimiter); end != -1 {
+			return start + end + len(gemma4StringDelimiter)
+		}
+		return -1
+	}
+	if s[i] == '"' {
+		return gemma4JSONQuotedStringEnd(s, i)
+	}
+	return -1
 }
 
 // repairGemma4MissingStringDelimiter closes an unbalanced Gemma string marker.

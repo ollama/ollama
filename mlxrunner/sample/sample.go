@@ -536,6 +536,12 @@ func (s *Sampler) Bernoulli(seqID int, p *mlx.Array) *mlx.Array {
 	return mlx.BernoulliWithKey(p, slot.nextRandomKey())
 }
 
+// Greedy reports whether seqID decodes greedily, where SampleCandidates
+// proposes point masses.
+func (s *Sampler) Greedy(seqID int) bool {
+	return s.mustSlot("Greedy", seqID).opts.Temperature <= 0
+}
+
 func (s *Sampler) mustSlot(caller string, seqID int) *slotState {
 	slot, ok := s.byID[seqID]
 	if !ok {
