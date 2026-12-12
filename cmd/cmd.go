@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/containerd/console"
 	"github.com/mattn/go-runewidth"
@@ -1414,41 +1415,52 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	return showInfo(resp, verbose, os.Stdout)
 }
 
-// showLicenses returns the license layers to display. Older servers send
+// showLicenses formats the license layers for display. Older servers send
 // only the joined License string and no list, so fall back to it.
 func showLicenses(resp *api.ShowResponse) []string {
-	if len(resp.Licenses) > 0 {
-		return resp.Licenses
+	raw := resp.Licenses
+	if len(raw) == 0 && resp.License != "" {
+		raw = []string{resp.License}
 	}
-	if resp.License != "" {
-		return []string{resp.License}
+	var licenses []string
+	for _, license := range raw {
+		license = strings.TrimSpace(license)
+		if license == "" {
+			continue
+		}
+		lines := strings.Split(license, "\n")
+		for i, line := range lines {
+			lines[i] = strings.TrimRightFunc(line, unicode.IsSpace)
+		}
+		licenses = append(licenses, strings.Join(lines, "\n"))
 	}
-	return nil
+	return licenses
 }
 
 // printLicense writes the license text. When a model carries more than one
 // license, each is printed under its own header so the boundaries are clear.
 func printLicense(w io.Writer, resp *api.ShowResponse) {
 	licenses := showLicenses(resp)
-	if len(licenses) > 1 {
-		for i, license := range licenses {
+	for i, license := range licenses {
+		if len(licenses) > 1 {
 			if i > 0 {
 				fmt.Fprintln(w)
 			}
 			fmt.Fprintf(w, "License %d of %d\n\n", i+1, len(licenses))
-			fmt.Fprintln(w, strings.TrimRight(license, "\n"))
 		}
-		return
-	}
-	if len(licenses) == 1 {
-		fmt.Fprintln(w, licenses[0])
+		fmt.Fprintln(w, license)
 	}
 }
 
 func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 	tableRender := func(header string, rows func() [][]string) {
 		fmt.Fprintln(w, " ", header)
-		table := tablewriter.NewWriter(w)
+		var licenseTable bytes.Buffer
+		out := w
+		if header == "License" {
+			out = &licenseTable
+		}
+		table := tablewriter.NewWriter(out)
 		table.SetAlignment(tablewriter.ALIGN_LEFT)
 		table.SetBorder(false)
 		table.SetNoWhiteSpace(true)
@@ -1461,6 +1473,12 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 
 		table.AppendBulk(rows())
 		table.Render()
+		// Table padding can wrap the license text onto extra terminal lines.
+		if licenseTable.Len() > 0 {
+			for line := range strings.SplitSeq(strings.TrimSuffix(licenseTable.String(), "\n"), "\n") {
+				fmt.Fprintln(w, strings.TrimRight(line, " "))
+			}
+		}
 		fmt.Fprintln(w)
 	}
 
@@ -1699,10 +1717,8 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 				return head(licenses[0], 2)
 			}
 			for _, license := range licenses {
-				line, _, _ := strings.Cut(strings.TrimSpace(license), "\n")
-				if line != "" {
-					rows = append(rows, []string{"", line})
-				}
+				line, _, _ := strings.Cut(license, "\n")
+				rows = append(rows, []string{"", line})
 			}
 			return rows
 		})
