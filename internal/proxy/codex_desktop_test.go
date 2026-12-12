@@ -769,6 +769,7 @@ func TestCodexDesktopReportsInvalidAutoReviewResponse(t *testing.T) {
 
 	catalog := writeCatalogWithAutoReview(t, "gemma4:e2b", "gemma4:e2b")
 	handler := newTestCodexDesktop(t, upstream.URL, upstream.URL, catalog)
+	handler.activityLogPath = filepath.Join(t.TempDir(), "activity.log")
 	req := httptest.NewRequest(http.MethodPost, CodexDesktopPathPrefix+"/v1/responses",
 		strings.NewReader(`{"model":"codex-auto-review","input":[{"role":"user","content":"review"}]}`))
 	req.RemoteAddr = "127.0.0.1:1234"
@@ -790,6 +791,13 @@ func TestCodexDesktopReportsInvalidAutoReviewResponse(t *testing.T) {
 	if response.Error.Code != "invalid_auto_review_response" || response.Error.Message == "" ||
 		strings.Contains(response.Error.Message, "untrusted model output") {
 		t.Fatalf("unexpected bridge error: %s", recorder.Body)
+	}
+	activity, err := os.ReadFile(handler.activityLogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(activity, []byte("result=invalid_auto_review_response")) || bytes.Contains(activity, []byte("untrusted model output")) {
+		t.Fatalf("unexpected activity log: %s", activity)
 	}
 }
 
