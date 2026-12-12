@@ -300,9 +300,12 @@ func abortCloudProxyResponse(c *gin.Context) {
 	if u, ok := w.(interface{ Unwrap() http.ResponseWriter }); ok {
 		w = u.Unwrap()
 	}
-	if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
-		conn.Close()
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		slog.Warn("failed to abort cloud proxy response", "path", c.Request.URL.Path, "error", err)
+		return
 	}
+	conn.Close()
 }
 
 func replaceJSONModelField(body []byte, model string) ([]byte, error) {
