@@ -658,7 +658,7 @@ components:
           type: array
           items:
             type: string
-          description: Available voice names for speech models. Returned only by the local Ollama server.
+          description: Voice names available for a local speech model. Omitted when no voices are listed.
         model_info:
           type: object
           description: Additional model metadata
