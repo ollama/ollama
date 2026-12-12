@@ -373,6 +373,7 @@ func probeROCmSysfsLinux() ([]nativeProbeDevice, error) {
 			DeviceID:            sysfsDevice.pciID,
 			Integrated:          sysfsDevice.integrated,
 			IntegratedKnown:     sysfsDevice.known,
+			DedicatedMemory:     sysfsDevice.vramTotal,
 			GFXTarget:           gfxTarget,
 		})
 	}

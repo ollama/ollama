@@ -11,10 +11,9 @@ import (
 )
 
 type memInfo struct {
-	TotalMemory    uint64 `json:"total_memory,omitempty"`
-	PhysicalMemory uint64 `json:"physical_memory,omitempty"` // not reduced by a cgroup limit
-	FreeMemory     uint64 `json:"free_memory,omitempty"`
-	FreeSwap       uint64 `json:"free_swap,omitempty"` // TODO split this out for system only
+	TotalMemory uint64 `json:"total_memory,omitempty"`
+	FreeMemory  uint64 `json:"free_memory,omitempty"`
+	FreeSwap    uint64 `json:"free_swap,omitempty"` // TODO split this out for system only
 }
 
 func LogDetails(devices []ml.DeviceInfo) {

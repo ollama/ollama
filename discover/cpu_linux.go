@@ -52,7 +52,6 @@ func getCPUMem() (memInfo, error) {
 		}
 	}
 	mem.TotalMemory = total * format.KibiByte
-	mem.PhysicalMemory = mem.TotalMemory
 	mem.FreeSwap = freeSwap * format.KibiByte
 	if available > 0 {
 		mem.FreeMemory = available * format.KibiByte

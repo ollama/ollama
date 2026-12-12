@@ -16,11 +16,9 @@ const (
 )
 
 func GetCPUMem() (memInfo, error) {
-	physical := uint64(C.getPhysicalMemory())
 	return memInfo{
-		TotalMemory:    physical,
-		PhysicalMemory: physical,
-		FreeMemory:     uint64(C.getFreeMemory()),
+		TotalMemory: uint64(C.getPhysicalMemory()),
+		FreeMemory:  uint64(C.getFreeMemory()),
 		// FreeSwap omitted as Darwin uses dynamic paging
 	}, nil
 }

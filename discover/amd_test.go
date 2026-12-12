@@ -22,6 +22,7 @@ func TestApplyLinuxROCmRefinement(t *testing.T) {
 		applied        bool
 		wantIntegrated []bool
 		wantPCIIDs     []string
+		wantDedicated  []uint64
 	}{
 		{
 			name: "apu is integrated",
@@ -39,6 +40,26 @@ func TestApplyLinuxROCmRefinement(t *testing.T) {
 			}},
 			applied:        true,
 			wantIntegrated: []bool{true},
+			wantDedicated:  []uint64{2 << 30},
+		},
+		{
+			name: "apu with large carve-out keeps backend integrated flag and reports dedicated memory",
+			nodes: []fakeROCmNode{{
+				node:        1,
+				renderMinor: 128,
+				gfxVersion:  "110501",
+				vramTotal:   96 << 30,
+				gttTotal:    15 << 30,
+			}},
+			devices: []ml.DeviceInfo{{
+				DeviceID:   ml.DeviceID{ID: "0", Library: "ROCm"},
+				Name:       "ROCm0",
+				GFXTarget:  "gfx1151",
+				Integrated: true,
+			}},
+			applied:        true,
+			wantIntegrated: []bool{true},
+			wantDedicated:  []uint64{96 << 30},
 		},
 		{
 			name: "low vram dgpu is not integrated",
@@ -58,6 +79,7 @@ func TestApplyLinuxROCmRefinement(t *testing.T) {
 			}},
 			applied:        true,
 			wantIntegrated: []bool{false},
+			wantDedicated:  []uint64{4 << 30},
 		},
 		{
 			name: "mixed system follows kfd order not drm order",
@@ -177,6 +199,11 @@ func TestApplyLinuxROCmRefinement(t *testing.T) {
 			for i, want := range tt.wantPCIIDs {
 				if devices[i].PCIID != want {
 					t.Fatalf("device %d PCIID = %q, want %q", i, devices[i].PCIID, want)
+				}
+			}
+			for i, want := range tt.wantDedicated {
+				if devices[i].DedicatedMemory != want {
+					t.Fatalf("device %d DedicatedMemory = %d, want %d", i, devices[i].DedicatedMemory, want)
 				}
 			}
 		})
