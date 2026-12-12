@@ -649,6 +649,11 @@ components:
           type: boolean
           description: "Return incremental results as server-sent events."
           default: false
+        truncation:
+          type: string
+          enum: [auto, disabled]
+          default: disabled
+          description: Set to auto to let the local server truncate inputs that exceed the context window.
         max_output_tokens:
           type: integer
           description: "Maximum number of tokens to generate."
