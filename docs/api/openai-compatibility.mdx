@@ -228,7 +228,7 @@ curl -X POST http://localhost:11434/v1/chat/completions \
   - [x] Text `content`
   - [x] Image `content`
     - [x] Base64 encoded image
-    - [ ] Image URL
+    - [x] Image URL
   - [x] Array of `content` parts
 - [x] `frequency_penalty`
 - [x] `presence_penalty`
@@ -383,16 +383,32 @@ Translates speech into text in another language.
 
 `POST /v1/responses`
 
+`GET /v1/responses/{response_id}`
+
+`DELETE /v1/responses/{response_id}`
+
+`GET /v1/responses/{response_id}/input_items`
+
 > Note: Added in Ollama v0.13.3
 
-Ollama supports the [OpenAI Responses API](https://platform.openai.com/docs/api-reference/responses). Only the non-stateful flavor is supported (i.e., there is no `previous_response_id` or `conversation` support).
+Ollama supports the [OpenAI Responses API](https://platform.openai.com/docs/api-reference/responses), including stateful requests with `previous_response_id`. Responses are stored by default (`store: true`) in the server's memory: they are lost when Ollama restarts, and the least recently used responses are removed once stored responses exceed 256 MiB. Send `store: false` to skip storing a response. The `conversation` parameter is not supported.
+
+```python
+first = client.responses.create(model="qwen3:8b", input="My name is Ada.")
+second = client.responses.create(
+    model="qwen3:8b",
+    previous_response_id=first.id,
+    input="What is my name?",
+)
+```
 
 #### Supported features
 
 - [x] Streaming
 - [x] Tools (function calling)
 - [x] Reasoning summaries (for thinking models)
-- [ ] Stateful requests
+- [x] Stateful requests
+- [x] Images (base64 data URLs and http(s) URLs)
 
 #### Supported request fields
 
@@ -407,8 +423,9 @@ Ollama supports the [OpenAI Responses API](https://platform.openai.com/docs/api-
 - [x] `reasoning`
   - [x] `effort` (model-defined names and compatibility aliases)
 - [x] `think` (Ollama extension; boolean, model-defined string, or `null`)
-- [ ] `previous_response_id` (stateful v1/responses not supported)
-- [ ] `conversation` (stateful v1/responses not supported)
+- [x] `previous_response_id`
+- [x] `store`
+- [ ] `conversation`
 - [ ] `truncation`
 
 ## Models

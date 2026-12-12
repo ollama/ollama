@@ -10,14 +10,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
+	"github.com/ollama/ollama/version"
 )
 
 func GenerateChatCompletionID() string {
@@ -838,10 +841,52 @@ func nameFromToolCallID(messages []Message, toolCallID string) string {
 	return ""
 }
 
-// decodeImageURL decodes a base64 data URI into raw image bytes.
+// maxImageURLSize limits the size of an image downloaded from an image URL.
+const maxImageURLSize = 20 << 20
+
+// imageURLClient is shared so repeated downloads reuse connections.
+var imageURLClient = &http.Client{Timeout: 30 * time.Second}
+
+// fetchImageURL downloads an http(s) image and checks that it is a supported format.
+func fetchImageURL(url string) (api.ImageData, error) {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("invalid image URL: %w", err)
+	}
+	// Many image hosts reject requests without a descriptive User-Agent.
+	req.Header.Set("User-Agent", fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version()))
+	req.Header.Set("Accept", "image/jpeg, image/png, image/webp")
+
+	resp, err := imageURLClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download image from URL: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("failed to download image from URL: status %d", resp.StatusCode)
+	}
+
+	img, err := io.ReadAll(io.LimitReader(resp.Body, maxImageURLSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to download image from URL: %w", err)
+	}
+	if len(img) > maxImageURLSize {
+		return nil, fmt.Errorf("image from URL exceeds the %d MiB limit", maxImageURLSize>>20)
+	}
+
+	switch http.DetectContentType(img) {
+	case "image/jpeg", "image/png", "image/webp":
+		return img, nil
+	default:
+		return nil, errors.New("invalid image input: URL must point to a jpeg, png or webp image")
+	}
+}
+
+// decodeImageURL decodes a base64 data URI, or downloads an http(s) URL, into raw image bytes.
 func decodeImageURL(url string) (api.ImageData, error) {
 	if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
-		return nil, errors.New("image URLs are not currently supported, please use base64 encoded data instead")
+		return fetchImageURL(url)
 	}
 
 	types := []string{"jpeg", "jpg", "png", "webp"}
