@@ -42,7 +42,7 @@ func hcUpMix(l nn.LinearLayer, x, normed *mlx.Array, streams, hidden int, count 
 	rows := x.Size() / inputs
 	outputs := streams * hidden
 	blocks := inputs / 32
-	if normed.Size() != rows*outputs || rows < 1 || rows > 32 || hidden < 8 || hidden%8 != 0 || streams < 1 || streams > 32 ||
+	if normed.Size() != rows*outputs || rows < 1 || rows > 32 || hidden < 8 || hidden%8 != 0 || streams < 1 || streams > mxfp8MMAMaxSimdgroups ||
 		inputs%32 != 0 || blocks < 1 || q.Weight.Dim(0) != outputs || q.Weight.Dim(1) != inputs/4 ||
 		q.Scales.NumDims() != 2 || q.Scales.Dim(0) != outputs || q.Scales.Dim(1) != blocks {
 		return nil
@@ -115,8 +115,10 @@ for (uint i = sg; i < RowTiles * 2; i += Streams) {
 
 // hcMix is a connection's branch input: the streams of normed
 // [B, L, streams*hidden], each gated by sigmoid(mix of the same shape),
-// averaged over the S streams. It returns [B, L, hidden] in normed's dtype, or
-// nil when the Metal kernel cannot take the inputs.
+// averaged over the S streams. Each step rounds to normed's dtype in the
+// graph's order, so the result matches hcUpMix's fused epilogue at any row
+// count. It returns [B, L, hidden] in normed's dtype, or nil when the Metal
+// kernel cannot take the inputs.
 func hcMix(normed, mix *mlx.Array, streams, hidden int) *mlx.Array {
 	if !mlx.MetalIsAvailable() || normed.NumDims() != 2 && normed.NumDims() != 3 || mix.NumDims() != 2 && mix.NumDims() != 3 {
 		return nil
@@ -143,17 +145,18 @@ var hcMixKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "qwen4_exp_hc_mix",
 	Inputs:  []string{"normed", "mix"},
 	Outputs: []string{"branch"},
-	Metal: mlx.KernelSource{Source: `
+	Metal: mlx.KernelSource{Header: mlxSigmoidMetal, Source: `
 uint j = thread_position_in_grid.x, row = thread_position_in_grid.y;
 if (j >= Hidden) {
     return;
 }
-float acc = 0.0f;
+T sum = T(0.0f);
 for (uint s = 0; s < Streams; ++s) {
     uint i = (row * Streams + s) * Hidden + j;
-    acc += float(normed[i]) / (1.0f + metal::precise::exp(-float(mix[i])));
+    T gated = T(float(normed[i]) * float(mlx_sigmoid<T>(float(mix[i]))));
+    sum = T(float(sum) + float(gated));
 }
-branch[row * Hidden + j] = T(acc / float(Streams));
+branch[row * Hidden + j] = T(float(sum) / float(Streams));
 `},
 })
 

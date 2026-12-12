@@ -11,7 +11,7 @@ import (
 // exponent and mantissa land in a binary16 number's sign, low exponent bits
 // and top mantissa bits, at a bias 8 binades too low that also maps the
 // E4M3 subnormals onto binary16 subnormals. The x256 that restores the bias
-// folds into the block scale. As in MLX's MXFP8 matmul kernels, the NaN code
+// folds into the block scale. As in MLX's fp_qmv_mma kernel, the NaN code
 // decodes as 480: carrying it would slow every decode, and quantizing finite
 // weights never produces it.
 const mxfp8DecodeMetal = `
@@ -25,10 +25,30 @@ inline float4 e4m3_word(uint w) {
 }
 
 // mxfp8_scale decodes an E8M0 block scale times the 256 e4m3_word leaves
-// out, 2^(s - 119), which is a normal float for every scale finite weights
-// produce. Code 255 is NaN; codes past 246 saturate to infinity.
-inline float mxfp8_scale(uchar s) {
-    return as_type<float>(s == 0xff ? 0x7fc00000u : min(uint(s) + 8u, 255u) << 23);
+// out, 2^(s - 119), as two factors: scales past 246 need a larger exponent
+// than a float has, and the second factor carries the excess. Code 255 is NaN.
+inline float2 mxfp8_scale(uchar s) {
+    uint e = min(uint(s) + 8u, 254u);
+    return float2(as_type<float>(s == 0xff ? 0x7fc00000u : e << 23), as_type<float>((uint(s) + 135u - e) << 23));
+}
+
+// The four codes of a word at their block's scale. Applying the factors in
+// turn gives every code its exact value, overflowing only where that value
+// does. The second factor, at most 2^9, multiplies the binary16 codes, where
+// it is exact (Metal keeps binary16 subnormals) and cheaper than a second
+// float multiply.
+inline float4 mxfp8_word(uint w, float2 scale) {
+    half2 excess = half2(half(scale.y));
+    return float4(float2(e4m3_pair(w) * excess), float2(e4m3_pair(w >> 16) * excess)) * scale.x;
+}
+
+// The bf16 values in the low and high halves of a word of activations.
+inline float bf16_low(uint pair) {
+    return as_type<float>(pair << 16);
+}
+
+inline float bf16_high(uint pair) {
+    return as_type<float>(pair & 0xffff0000u);
 }
 
 `
@@ -83,8 +103,8 @@ for (uint t = 0; t < RowTiles; ++t) {
 }
 for (uint b = part * PerPart; b < (part + 1) * PerPart; ++b) {
     uint2 codes = *(const device uint2*)(wrow + b * 32 + fn * 4);
-    float scale = mxfp8_scale(srow[b]);
-    float4 lo = e4m3_word(codes.x) * scale, hi = e4m3_word(codes.y) * scale;
+    float2 scale = mxfp8_scale(srow[b]);
+    float4 lo = mxfp8_word(codes.x, scale), hi = mxfp8_word(codes.y, scale);
     uint4 xs[RowTiles * 2];
 #pragma unroll
     for (uint i = 0; i < RowTiles * 2; ++i) {

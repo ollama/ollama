@@ -13,6 +13,14 @@ import (
 // requireBF16Match checks got against want within bf16 rounding, logging the
 // fraction of outputs equal bit for bit: both arrive in BF16, where equal
 // fp32 values are equal bits. It returns that fraction.
+// requireBF16Identical requires got to equal want bit for bit.
+func requireBF16Identical(t *mlxtest.T, label string, got, want *mlx.Array) {
+	t.Helper()
+	if same := logBF16Identical(t, label, got, want); same != 1 {
+		t.Fatalf("%s: %.4f of outputs equal the graph's bit for bit, want all", label, same)
+	}
+}
+
 func requireBF16Match(t *mlxtest.T, label string, got, want *mlx.Array) float64 {
 	t.Helper()
 	requireBF16Close(t, label, got, want)
@@ -31,15 +39,16 @@ func TestHyperConnectionKernelsMatchGraph(t *testing.T) {
 		}
 		f32 := func(a *mlx.Array) *mlx.Array { return a.AsType(mlx.DTypeFloat32) }
 		count := mlx.NewScalarArray(float32(streams))
-		for _, rows := range []int{1, 8} {
+		// 33 rows is past the fused up+mix, where hcMix runs.
+		for _, rows := range []int{1, 8, 33} {
 			normed := bf(combinePattern(rows*streams*hidden, 37, 0.03), rows, streams*hidden)
 			mix := bf(combinePattern(rows*streams*hidden, 53, 0.05), rows, streams*hidden)
-			want := hyperConnectionMix(f32(normed).Reshape(1, rows, streams, hidden), f32(mix).Reshape(1, rows, streams, hidden), count)
+			want := hyperConnectionMix(normed.Reshape(1, rows, streams, hidden), mix.Reshape(1, rows, streams, hidden), count.AsType(mlx.DTypeBFloat16))
 			mixed := hcMix(normed, mix, streams, hidden)
 			if mixed == nil {
 				t.Fatal("mix declined a supported shape")
 			}
-			requireBF16Close(t, "mix", mixed, want.Reshape(rows, hidden))
+			requireBF16Identical(t, "mix", mixed, want.Reshape(rows, hidden))
 
 			residual := bf(combinePattern(rows*streams*hidden, 29, 0.04), rows, streams*hidden)
 			branch := bf(combinePattern(rows*hidden, 19, 0.02), rows, hidden)
@@ -144,9 +153,9 @@ func requireInjectClose(t *mlxtest.T, label string, got, want, residual, branch 
 }
 
 // The up projection with the stream mix folded into its epilogue matches the
-// graph path — the same projection through mxfp8Project, then the compiled
-// sigmoid, product, sum and divide — at the model's real dimensions across
-// verify row counts.
+// graph path bit for bit — the same projection through mxfp8Project, then the
+// compiled sigmoid, product, sum and divide — at the model's real dimensions
+// across verify row counts.
 func TestHCUpMixMatchesGraph(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
@@ -174,8 +183,7 @@ func TestHCUpMixMatchesGraph(t *testing.T) {
 				t.Fatalf("rows %d: fused up+mix declined a supported shape", rows)
 			}
 			label := fmt.Sprintf("up mix rows %d", rows)
-			requireMixClose(t, label, got, want, normed)
-			logBF16Identical(t, label, got, want)
+			requireBF16Identical(t, label, got, want)
 		}
 	})
 }
@@ -269,6 +277,11 @@ func TestHCKernelsDecline(t *testing.T) {
 			{"up mix past 32 rows", func() bool {
 				return hcUpMix(up.linear(), rows(33, lowRank), rows(33, streams*hidden),
 					streams, hidden, float32(streams)) == nil
+			}},
+			{"up mix past the SIMD group cap", func() bool {
+				const wide = mxfp8MMAMaxSimdgroups + 1
+				w := randomMXFP8(random, wide*hidden, lowRank)
+				return hcUpMix(w.linear(), rows(1, lowRank), rows(1, wide*hidden), wide, hidden, wide) == nil
 			}},
 			{"mix size mismatch", func() bool {
 				return hcMix(rows(1, streams*hidden), rows(2, streams*hidden), streams, hidden) == nil

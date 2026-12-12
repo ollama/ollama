@@ -45,66 +45,68 @@ func TestMXFP8RowsMatchesQuantizedMatmul(t *testing.T) {
 	})
 }
 
-// The kernels decode the E8M0 edge scales as the stock quantized matmul does:
-// the smallest (2^-127), the largest finite weights produce (2^119), and NaN.
-func TestMXFP8EdgeCodesMatchQuantizedMatmul(t *testing.T) {
+// Every E8M0 scale times every E4M3 code against its exact value: each
+// output repeats one pair across a row of ones, so its sum is exact too.
+// Weights below float's normal range flush to zero, as Metal's float
+// arithmetic flushes them, and the NaN code decodes as 480.
+func TestMXFP8DecodesEveryCode(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("Metal unavailable")
 		}
-		const outputs, inputs = 16, 512
-		random := rand.New(rand.NewPCG(3, 5))
-		for _, c := range []struct {
-			name  string
-			scale uint8
-			code  func() uint8 // an E4M3 code
-			nan   bool
-		}{
-			{"smallest scale", 0x00, func() uint8 { return uint8(random.IntN(0x7f)) | uint8(random.IntN(2))<<7 }, false},
-			{"largest finite scale", 0xf6, func() uint8 { return uint8(random.IntN(0x10)) | uint8(random.IntN(2))<<7 }, false},
-			{"nan scale", 0xff, func() uint8 { return uint8(random.IntN(0x7f)) }, true},
-		} {
-			codes := make([]uint8, outputs*inputs)
-			for i := range codes {
-				codes[i] = c.code()
+		const inputs, outputs = 512, 256 * 256
+		packed := make([]uint32, outputs*inputs/4)
+		scales := make([]uint8, outputs*inputs/32)
+		want := make([]float32, outputs)
+		for o := range outputs {
+			s, c := o/256, o%256
+			for i := range inputs / 4 {
+				packed[o*inputs/4+i] = uint32(c) * 0x01010101
 			}
-			packed := make([]uint32, outputs*inputs/4)
-			for i := range packed {
-				packed[i] = uint32(codes[4*i]) | uint32(codes[4*i+1])<<8 | uint32(codes[4*i+2])<<16 | uint32(codes[4*i+3])<<24
+			for i := range inputs / 32 {
+				scales[o*inputs/32+i] = uint8(s)
 			}
-			scales := make([]uint8, outputs*inputs/32)
-			for i := range scales {
-				scales[i] = c.scale
+			v := float64(c&7) / 8
+			if e := c >> 3 & 15; e > 0 {
+				v = math.Ldexp(1+v, e-7)
+			} else {
+				v = math.Ldexp(v, -6)
 			}
-			w := mxfp8Weight{mlx.FromValues(packed, outputs, inputs/4), mlx.FromValues(scales, outputs, inputs/32)}
-			for _, rows := range []int{1, 32} {
-				values := make([]float32, rows*inputs)
-				for i := range values {
-					values[i] = float32(random.NormFloat64())
+			if c&0x7f == 0x7f {
+				v = 480
+			}
+			if c&0x80 != 0 {
+				v = -v
+			}
+			w := math.Ldexp(v, s-127)
+			if s == 0xff {
+				w = math.NaN()
+			} else if math.Abs(w) < 0x1p-126 {
+				w = 0
+			}
+			want[o] = float32(inputs * w)
+		}
+		w := mxfp8Weight{mlx.FromValues(packed, outputs, inputs/4), mlx.FromValues(scales, outputs, inputs/32)}
+		for _, rows := range []int{1, 32} {
+			ones := make([]float32, rows*inputs)
+			for i := range ones {
+				ones[i] = 1
+			}
+			x := mlx.FromValues(ones, rows, inputs).AsType(mlx.DTypeBFloat16)
+			kernels := map[string]*mlx.Array{"mma": mmaMXFP8(x, w)}
+			if rows <= 8 {
+				kernels["rows"] = mxfp8Rows(x, w.w, w.scales, 1, 2)
+			}
+			for kernel, got := range kernels {
+				if got == nil {
+					t.Fatalf("%s rows %d: kernel declined", kernel, rows)
 				}
-				x := mlx.FromValues(values, rows, inputs).AsType(mlx.DTypeBFloat16)
-				want := stockMXFP8(x, w)
-				for kernel, got := range map[string]*mlx.Array{
-					"mma":  mmaMXFP8(x, w),
-					"rows": mxfp8Rows(x, w.w, w.scales, 1, 2),
-				} {
-					label := fmt.Sprintf("%s %s rows %d", c.name, kernel, rows)
-					if got == nil {
-						if kernel == "rows" && rows > 8 {
-							continue
-						}
-						t.Fatalf("%s: kernel declined", label)
-					}
-					if !c.nan {
-						requireBF16Close(t, label, got, want)
-						continue
-					}
-					g := got.AsType(mlx.DTypeFloat32)
-					mlx.Eval(g)
-					for i, v := range g.Floats() {
-						if !math.IsNaN(float64(v)) {
-							t.Fatalf("%s: output %d = %v, want NaN", label, i, v)
-						}
+				got = got.AsType(mlx.DTypeFloat32)
+				mlx.Eval(got)
+				for i, g := range got.Floats() {
+					o := i % outputs
+					if g != want[o] && !(math.IsNaN(float64(g)) && math.IsNaN(float64(want[o]))) {
+						t.Fatalf("%s rows %d: scale %#02x code %#02x = %v, want %v", kernel, rows, o/256, o%256, g, want[o])
 					}
 				}
 			}

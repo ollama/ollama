@@ -64,7 +64,7 @@ var mxfp8RowsKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "qwen4_exp_mxfp8_rows",
 	Inputs:  []string{"x", "weight", "scales"},
 	Outputs: []string{"out"},
-	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal + nvfp4DecodeMetal, Source: `
+	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal, Source: `
 constexpr uint Words = Inputs / 4;
 constexpr uint Blocks = Inputs / 32;
 uint lane = thread_index_in_simdgroup;
@@ -88,7 +88,7 @@ for (uint r = 0; r < Rows; ++r) {
 }
 for (uint step = 0; step < Inputs / 512; ++step) {
     uint4 wv[Channels];
-    float sc[Channels];
+    float2 sc[Channels];
 #pragma unroll
     for (uint c = 0; c < Channels; ++c) {
         wv[c] = *(const device uint4*)(wrow[c] + step * 128);
@@ -99,7 +99,7 @@ for (uint step = 0; step < Inputs / 512; ++step) {
         float4 w4[Channels];
 #pragma unroll
         for (uint c = 0; c < Channels; ++c) {
-            w4[c] = e4m3_word(wv[c][sub]) * sc[c];
+            w4[c] = mxfp8_word(wv[c][sub], sc[c]);
         }
 #pragma unroll
         for (uint r = 0; r < Rows; ++r) {
@@ -308,7 +308,7 @@ var mxfp8RowsMultiKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "qwen4_exp_mxfp8_rows_multi",
 	Inputs:  []string{"x", "w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
 	Outputs: []string{"out0", "out1", "out2", "out3"},
-	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal + nvfp4DecodeMetal, Source: `
+	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal, Source: `
 constexpr uint Words = Inputs / 4;
 constexpr uint Blocks = Inputs / 32;
 // Slot i covers the concatenated channels [Base_i, Base_i + Out_i), writing
@@ -399,7 +399,7 @@ for (uint r = 0; r < Rows; ++r) {
 }
 for (uint step = 0; step < Inputs / 512; ++step) {
     uint4 wv[Channels];
-    float sc[Channels];
+    float2 sc[Channels];
 #pragma unroll
     for (uint c = 0; c < Channels; ++c) {
         if (wkind[c] == 0) {
@@ -413,7 +413,7 @@ for (uint step = 0; step < Inputs / 512; ++step) {
 #pragma unroll
         for (uint c = 0; c < Channels; ++c) {
             if (wkind[c] == 0) {
-                w4[c] = e4m3_word(wv[c][sub]) * sc[c];
+                w4[c] = mxfp8_word(wv[c][sub], sc[c]);
             } else {
                 uint2 wp = *(const device uint2*)(wrow[c] + step * 256 + sub * 2);
                 w4[c] = float4(bf16_low(wp.x), bf16_high(wp.x), bf16_low(wp.y), bf16_high(wp.y));
