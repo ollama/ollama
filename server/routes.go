@@ -1839,6 +1839,12 @@ func (s *Server) ShowHandler(c *gin.Context) {
 			writeShowError(c, req.Model, err)
 			return
 		}
+		if modelRef.Source == modelSourceLocal && slices.ContainsFunc(resp.Manifests, func(m api.ShowManifest) bool {
+			return m.RemoteHost != ""
+		}) {
+			writeShowError(c, modelRef.Original, os.ErrNotExist)
+			return
+		}
 
 		c.JSON(http.StatusOK, resp)
 		return
@@ -1855,7 +1861,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceLocal && resp.RemoteHost != "" {
-		c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("model '%s' not found", modelRef.Original)})
+		writeShowError(c, modelRef.Original, os.ErrNotExist)
 		return
 	}
 
