@@ -704,6 +704,13 @@ func (m *Model) String() string {
 		})
 	}
 
+	if requires := strings.TrimPrefix(m.Config.Requires, "v"); semver.IsValid("v" + requires) {
+		modelfile.Commands = append(modelfile.Commands, parser.Command{
+			Name: "requires",
+			Args: requires,
+		})
+	}
+
 	for k, v := range m.Options {
 		switch v := v.(type) {
 		case []any:

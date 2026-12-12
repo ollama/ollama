@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/api"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/parser"
 	"github.com/ollama/ollama/template"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
@@ -782,6 +783,43 @@ func TestPullModelManifestListDownloadsSelectedChildOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("unselected child manifest blob exists: %v", err)
+	}
+}
+
+func TestModelStringRequires(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, digest := createBinFile(t, nil, nil)
+	blob, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		requires string
+		want     string
+	}{
+		{"0.14.0", "0.14.0"},
+		{"v0.20.0-rc.1", "0.20.0-rc.1"},
+		{"", ""},
+		{"not-semver", ""},
+	} {
+		t.Run(tc.requires, func(t *testing.T) {
+			m := Model{ModelPath: blob, Config: model.ConfigV2{Requires: tc.requires}}
+			mf, err := parser.ParseFile(strings.NewReader(m.String()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := mf.CreateRequest(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.Files[blob] != digest {
+				t.Fatalf("expected FROM to reference the model blob, got %v", req.Files)
+			}
+			if req.Requires != tc.want {
+				t.Errorf("round-tripped Requires = %q, want %q", req.Requires, tc.want)
+			}
+		})
 	}
 }
 
