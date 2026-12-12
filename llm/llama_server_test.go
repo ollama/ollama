@@ -4265,8 +4265,8 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 
 
 func TestMemoryParsingWriterHandlesLinesSplitAcrossWrites(t *testing.T) {
-	logOutput := "load_tensors: CUDA0 model buffer size = 474.00 MiB\\n" +
-		"load_tensors: CUDA0 KV buffer size = 366.00 MiB\\n"
+	logOutput := "load_tensors: CUDA0 model buffer size = 474.00 MiB\n" +
+		"load_tensors: CUDA0 KV buffer size = 366.00 MiB\n"
 
 	wantVRAM := uint64(840 * 1024 * 1024)
 	for cut := 1; cut < len(logOutput); cut++ {
