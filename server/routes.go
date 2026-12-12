@@ -740,6 +740,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
+	// The deprecated context costs a tokenize call over the full prompt and
+	// response. Skip it when the caller cannot return it to the client.
+	omitContext := c.GetBool("omit_context")
+
 	ch := make(chan any)
 	go func() {
 		// TODO (jmorganca): avoid building the response twice both here and below
@@ -817,7 +821,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 
-				if !req.Raw {
+				if !req.Raw && !omitContext {
 					tokens, err := r.Tokenize(c.Request.Context(), prompt+sb.String())
 					if err != nil {
 						ch <- gin.H{"error": err.Error()}
