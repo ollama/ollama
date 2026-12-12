@@ -528,9 +528,14 @@ func unmarshalResponsesInputItem(data []byte) (ResponsesInputItem, error) {
 type ResponsesInput struct {
 	Text  string               // set if input was a plain string
 	Items []ResponsesInputItem // set if input was an array
+
+	// Raw is the input as sent, kept so stored responses can replay and list it.
+	Raw json.RawMessage `json:"-"`
 }
 
 func (r *ResponsesInput) UnmarshalJSON(data []byte) error {
+	r.Raw = append(json.RawMessage(nil), data...)
+
 	// Try string first
 	var s string
 	if err := json.Unmarshal(data, &s); err == nil {
@@ -606,6 +611,13 @@ type ResponsesRequest struct {
 	// for us: not supported
 	Conversation json.RawMessage `json:"conversation"`
 
+	// optional, continues the conversation from a stored response
+	PreviousResponseID string `json:"previous_response_id,omitempty"`
+
+	// optional, default is true; stores the response for later retrieval
+	// and for use as a previous_response_id
+	Store *bool `json:"store,omitempty"`
+
 	// originally: string[]
 	// for us: ignored
 	Include []string `json:"include"`
@@ -644,6 +656,18 @@ type ResponsesRequest struct {
 
 	// optional, default is false
 	Stream *bool `json:"stream,omitempty"`
+}
+
+// Stored reports whether the response to r is stored (OpenAI defaults to true).
+func (r ResponsesRequest) Stored() bool {
+	return r.Store == nil || *r.Store
+}
+
+func (r ResponsesRequest) previousResponseID() *string {
+	if r.PreviousResponseID == "" {
+		return nil
+	}
+	return &r.PreviousResponseID
 }
 
 // FromResponsesRequest converts a ResponsesRequest to api.ChatRequest.
@@ -1205,7 +1229,7 @@ func convertResponsesContent(contents []ResponsesContent) (string, []api.ImageDa
 					content += "\n\n" + responsesUnavailableImageNotice + "\n\n"
 					continue
 				}
-				return "", nil, fmt.Errorf("content[%d]: image input requires image_url as a base64 data URL", i)
+				return "", nil, fmt.Errorf("content[%d]: image input requires image_url as an http(s) URL or base64 data URL", i)
 			}
 			img, err := decodeImageURL(v.ImageURL)
 			if err != nil {
@@ -1474,7 +1498,7 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 		Status:             "completed",
 		IncompleteDetails:  nil, // Only populated if response incomplete
 		Model:              model,
-		PreviousResponseID: nil, // Not supported
+		PreviousResponseID: request.previousResponseID(),
 		Instructions:       instructions,
 		Output:             output,
 		Error:              nil, // Only populated on failure
@@ -1498,8 +1522,8 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 			OutputTokensDetails: ResponsesOutputTokensDetails{ReasoningTokens: 0},
 		},
 		MaxOutputTokens:  request.MaxOutputTokens,
-		MaxToolCalls:     nil,   // Not supported
-		Store:            false, // We don't store responses
+		MaxToolCalls:     nil, // Not supported
+		Store:            request.Stored(),
 		Background:       request.Background,
 		ServiceTier:      "default", // Default value
 		Metadata:         map[string]any{},
@@ -1684,7 +1708,7 @@ func (c *ResponsesStreamConverter) buildResponseObject(status string, output []a
 		"status":               status,
 		"incomplete_details":   nil,
 		"model":                c.model,
-		"previous_response_id": nil,
+		"previous_response_id": c.request.previousResponseID(),
 		"instructions":         instructions,
 		"output":               output,
 		"error":                nil,
@@ -1702,7 +1726,7 @@ func (c *ResponsesStreamConverter) buildResponseObject(status string, output []a
 		"usage":                usage,
 		"max_output_tokens":    c.request.MaxOutputTokens,
 		"max_tool_calls":       nil,
-		"store":                false,
+		"store":                c.request.Stored(),
 		"background":           c.request.Background,
 		"service_tier":         "default",
 		"metadata":             map[string]any{},

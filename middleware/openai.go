@@ -522,9 +522,17 @@ type ResponsesWriter struct {
 	responseID string
 	itemID     string
 	request    openai.ResponsesRequest
+
+	// save stores the completed response; nil when the request has store: false.
+	save func(response any)
 }
 
 func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
+	if eventType == "response.completed" && w.save != nil {
+		if m, ok := data.(map[string]any); ok {
+			w.save(m["response"])
+		}
+	}
 	d, err := json.Marshal(data)
 	if err != nil {
 		return err
@@ -575,6 +583,9 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	response := openai.ToResponse(w.model, w.responseID, w.itemID, chatResponse, w.request)
 	completedAt := time.Now().Unix()
 	response.CompletedAt = &completedAt
+	if w.save != nil {
+		w.save(response)
+	}
 	return len(data), json.NewEncoder(w.ResponseWriter).Encode(response)
 }
 
@@ -1109,6 +1120,9 @@ func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse
 		response.Usage.TotalTokens = usage.PromptEvalCount + usage.EvalCount
 		response.Usage.InputTokensDetails.CachedTokens = optionalIntValue(usage.PromptEvalCachedCount)
 	}
+	if w.inner.save != nil {
+		w.inner.save(response)
+	}
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
 	w.done = true
 	return json.NewEncoder(w.ResponseWriter).Encode(response)
@@ -1264,6 +1278,24 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
+		// The input as sent, before any stored history is prepended.
+		input := req.Input.Raw
+		if req.PreviousResponseID != "" {
+			if len(req.Conversation) > 0 && string(req.Conversation) != "null" {
+				c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "Mutually exclusive parameters: Ensure you are only providing one of: 'previous_response_id' or 'conversation'."))
+				return
+			}
+			history, err := defaultResponsesStore.withHistory(req.PreviousResponseID, input)
+			if errors.Is(err, errResponseNotFound) {
+				c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, fmt.Sprintf("Previous response with id '%s' not found.", req.PreviousResponseID)))
+				return
+			} else if err != nil {
+				c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
+				return
+			}
+			req.Input = history
+		}
+
 		thinking := modelThinking(thinkingLookup, req.Model)
 		chatReq, err := openai.FromResponsesRequest(req, thinking)
 		if err != nil {
@@ -1302,6 +1334,13 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			responseID: responseID,
 			itemID:     itemID,
 			request:    req,
+		}
+		if req.Stored() {
+			w.save = func(response any) {
+				if err := defaultResponsesStore.save(responseID, req.PreviousResponseID, input, response); err != nil {
+					slog.Warn("failed to store response", "id", responseID, "error", err)
+				}
+			}
 		}
 
 		// Set headers based on streaming mode

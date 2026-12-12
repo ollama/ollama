@@ -2483,6 +2483,9 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.GET("/v1/models/:model", cloudModelPathPassthroughMiddleware(cloudErrRemoteModelDetailsUnavailable), middleware.RetrieveMiddleware(), s.ShowHandler)
 	r.POST("/v1/responses", s.withInferenceRequestLogging("/v1/responses", s.responsesCompactionMiddleware(), cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ResponsesMiddleware(lookupThinking), s.ChatHandler)...)
 	r.POST("/v1/responses/compact", s.ResponsesCompactHandler)
+	r.GET("/v1/responses/:id", middleware.ResponsesRetrieveHandler)
+	r.DELETE("/v1/responses/:id", middleware.ResponsesDeleteHandler)
+	r.GET("/v1/responses/:id/input_items", middleware.ResponsesInputItemsHandler)
 	// OpenAI-compatible audio endpoints
 	r.POST("/v1/audio/transcriptions", s.TranscriptionHandler)
 	r.POST("/v1/audio/translations", s.TranslationHandler)
