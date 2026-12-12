@@ -1836,6 +1836,41 @@ func TestShowAllManifestsNonListReturnsSingleManifest(t *testing.T) {
 	}
 }
 
+func TestShowAllManifestsRespectsLocalModelSource(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_NO_CLOUD", "0")
+
+	var s Server
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{
+		Model:      "remote-stub",
+		From:       "example",
+		RemoteHost: "http://127.0.0.1:1",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("create status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	w = createRequest(t, s.ShowHandler, api.ShowRequest{
+		Model:        "remote-stub",
+		AllManifests: true,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unqualified show status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	const localModel = "remote-stub:latest:local"
+	for _, allManifests := range []bool{false, true} {
+		w := createRequest(t, s.ShowHandler, api.ShowRequest{
+			Model:        localModel,
+			AllManifests: allManifests,
+		})
+		if w.Code != http.StatusNotFound || w.Body.String() != `{"error":"model 'remote-stub:latest:local' not found"}` {
+			t.Errorf("local show with all_manifests=%t: got %d %s, want 404 model not found", allManifests, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestShowAllManifestsManifestListDedupesLicenses(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
