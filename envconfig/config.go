@@ -23,13 +23,10 @@ func Host() *url.URL {
 	defaultPort := "11434"
 
 	s := strings.TrimSpace(Var("OLLAMA_HOST"))
-	scheme, hostport, ok := strings.Cut(s, "://")
+	scheme, hostport, hasScheme := strings.Cut(s, "://")
 	switch {
-	case !ok:
+	case !hasScheme:
 		scheme, hostport = "http", s
-		if s == "ollama.com" {
-			scheme, hostport = "https", "ollama.com:443"
-		}
 	case scheme == "http":
 		defaultPort = "80"
 	case scheme == "https":
@@ -37,6 +34,10 @@ func Host() *url.URL {
 	}
 
 	hostport, path, _ := strings.Cut(hostport, "/")
+	if !hasScheme && hostport == "ollama.com" {
+		scheme, defaultPort = "https", "443"
+	}
+
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
 		host, port = "127.0.0.1", defaultPort
