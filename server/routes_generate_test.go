@@ -22,6 +22,7 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/ml"
 	ollamatemplate "github.com/ollama/ollama/template"
 	"github.com/ollama/ollama/types/model"
@@ -63,6 +64,7 @@ type mockRunner struct {
 	Template      string
 	TemplateFn    func(context.Context, llm.ChatRequest) (string, error)
 	DetokenizeFn  func(context.Context, []int) (string, error)
+	TokenizeFn    func(context.Context, string) ([]int, error)
 	contextLength int
 }
 
@@ -99,7 +101,11 @@ func (m *mockRunner) Detokenize(ctx context.Context, tokens []int) (string, erro
 	return "", nil
 }
 
-func (mockRunner) Tokenize(_ context.Context, s string) (tokens []int, err error) {
+func (m mockRunner) Tokenize(ctx context.Context, s string) (tokens []int, err error) {
+	if m.TokenizeFn != nil {
+		return m.TokenizeFn(ctx, s)
+	}
+
 	for range strings.Fields(s) {
 		tokens = append(tokens, len(tokens))
 	}
@@ -820,6 +826,82 @@ func TestGenerateInklingImageAfterContext(t *testing.T) {
 	want := strings.LastIndex(got.Prompt, "[img-0]")
 	if !strings.HasPrefix(got.Prompt, prefix) || want < len(prefix) || len(got.Media) != 1 || !slices.Equal(got.Media[0].TagOffsets, []int{want}) {
 		t.Fatalf("generate prompt %q, media %+v; want attachment only at %d", got.Prompt, got.Media, want)
+	}
+}
+
+func TestGenerateContextTokenize(t *testing.T) {
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+	gin.SetMode(gin.TestMode)
+
+	const response = "generated-response-text"
+
+	var mu sync.Mutex
+	var contextTokenizeCalls int
+	mock := mockRunner{
+		CompletionResponse: llm.CompletionResponse{
+			Content:    response,
+			Done:       true,
+			DoneReason: llm.DoneReasonStop,
+		},
+		TokenizeFn: func(_ context.Context, s string) ([]int, error) {
+			// Only the deprecated context tokenizes the generated response.
+			if strings.Contains(s, response) {
+				mu.Lock()
+				contextTokenizeCalls++
+				mu.Unlock()
+			}
+			return []int{1, 2, 3}, nil
+		},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createMinimalGGUFModel(t, s, "test", nil, "{{ .Prompt }}", nil)
+
+	router := gin.New()
+	router.POST("/api/generate", s.GenerateHandler)
+	router.POST("/v1/completions", middleware.CompletionsMiddleware(), s.GenerateHandler)
+
+	cases := []struct {
+		name      string
+		path      string
+		body      string
+		wantCalls int
+	}{
+		{"api generate keeps context", "/api/generate", `{"model":"test","prompt":"hello","stream":false}`, 1},
+		{"openai completions skips context", "/v1/completions", `{"model":"test","prompt":"hello"}`, 0},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			contextTokenizeCalls = 0
+			mu.Unlock()
+
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), response) {
+				t.Fatalf("response body = %s, want it to contain %q", w.Body.String(), response)
+			}
+
+			mu.Lock()
+			got := contextTokenizeCalls
+			mu.Unlock()
+			if got != tt.wantCalls {
+				t.Errorf("context tokenize calls = %d, want %d", got, tt.wantCalls)
+			}
+
+			if tt.wantCalls > 0 {
+				var res api.GenerateResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(res.Context, []int{1, 2, 3}) {
+					t.Errorf("context = %v, want [1 2 3]", res.Context)
+				}
+			}
+		})
 	}
 }
 
