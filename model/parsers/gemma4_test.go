@@ -467,8 +467,8 @@ Do not enable "mxfp8" by default.
 		},
 		{
 			name:             "closed_commentary_channel_then_content",
-			input:            "<|channel>thought\nPlan.<channel|><|channel>commentary\nFirst part.<channel|>Second part.",
-			expectedContent:  "First part.Second part.",
+			input:            "<|channel>thought\nPlan.<channel|><|channel>commentary\nFirst part.<channel|> Second part.",
+			expectedContent:  "First part. Second part.",
 			expectedThinking: "Plan.",
 			thinkingEnabled:  true,
 		},
@@ -808,8 +808,8 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 		},
 		{
 			name:            "split_commentary_with_thinking_disabled",
-			chunks:          strings.Split("<|channel>commentary\nFirst.<channel|>Second.", ""),
-			expectedContent: "First.Second.",
+			chunks:          strings.Split("<|channel>commentary\nFirst. <channel|>Second.", ""),
+			expectedContent: "First. Second.",
 			disableThinking: true,
 		},
 		{

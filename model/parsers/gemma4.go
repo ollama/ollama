@@ -269,8 +269,10 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		commentary := p.state == Gemma4CollectingCommentary
 		body, remaining, closed := strings.Cut(bufStr, gemma4ThinkingCloseTag)
 		if closed {
-			body = strings.TrimRightFunc(body, unicode.IsSpace)
-			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+			if !commentary {
+				body = strings.TrimRightFunc(body, unicode.IsSpace)
+				remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+			}
 			p.state = Gemma4CollectingContent
 		} else if !done {
 			// Wait for a split close tag and whitespace that it may trim.
