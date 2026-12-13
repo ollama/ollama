@@ -611,6 +611,73 @@ func TestCollate(t *testing.T) {
 	}
 }
 
+func TestCollatePreservesConsecutiveAssistantToolCalls(t *testing.T) {
+	firstArgs := api.NewToolCallFunctionArguments()
+	firstArgs.Set("city", "Paris")
+	secondArgs := api.NewToolCallFunctionArguments()
+	secondArgs.Set("unit", "celsius")
+
+	newMessages := func() []api.Message {
+		return []api.Message{
+			{Role: "user", Content: "Check the weather in Paris and the temperature in Tokyo."},
+			{
+				Role:    "assistant",
+				Content: "Let me check.",
+				ToolCalls: []api.ToolCall{{
+					ID: "call_1",
+					Function: api.ToolCallFunction{
+						Name:      "get_weather",
+						Arguments: firstArgs,
+					},
+				}},
+			},
+			{
+				Role: "assistant",
+				ToolCalls: []api.ToolCall{{
+					ID: "call_2",
+					Function: api.ToolCallFunction{
+						Name:      "get_temperature",
+						Arguments: secondArgs,
+					},
+				}},
+			},
+			{Role: "tool", Content: "sunny", ToolCallID: "call_1"},
+			{Role: "tool", Content: "21C", ToolCallID: "call_2"},
+		}
+	}
+
+	_, collated := collate(newMessages())
+	if len(collated) != 4 {
+		t.Fatalf("expected 4 collated messages, got %d", len(collated))
+	}
+
+	if got, want := len(collated[1].ToolCalls), 2; got != want {
+		t.Fatalf("expected %d tool calls on the collated assistant message, got %d", want, got)
+	}
+
+	want := []string{"get_weather", "get_temperature"}
+	for i, name := range want {
+		if got := collated[1].ToolCalls[i].Function.Name; got != name {
+			t.Errorf("tool call %d name mismatch: got %q, want %q", i, got, name)
+		}
+	}
+
+	tmpl := `{{- range .Messages }}{{- range .ToolCalls }}{{ .Function.Name }} {{ end }}{{- end }}`
+	template, err := Parse(tmpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := template.Execute(&buf, Values{Messages: newMessages()}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := buf.String(), "get_weather get_temperature "; got != want {
+		t.Errorf("executed template tool calls mismatch: got %q, want %q", got, want)
+	}
+}
+
 func TestTemplateArgumentsJSON(t *testing.T) {
 	// Test that {{ .Function.Arguments }} outputs valid JSON, not map[key:value]
 	tmpl := `{{- range .Messages }}{{- range .ToolCalls }}{{ .Function.Arguments }}{{- end }}{{- end }}`
