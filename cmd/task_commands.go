@@ -32,7 +32,8 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 		return reply, err
 	case chatui.Skill:
 		in.Text = command.Prompt
-		return reply, t.run(ctx, in, sink, human, command.Name)
+		_, err = t.run(ctx, in, sink, human, command.Name)
+		return reply, err
 	case nil:
 	default:
 		return reply, errors.New("terminal command cannot execute on the session worker")
@@ -43,7 +44,8 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 		return reply, fmt.Errorf("unknown command %s. Use /help for commands", cmd)
 	}
 	in.Text = prompt
-	return reply, t.run(ctx, in, sink, human, name)
+	reply.Followup, err = t.run(ctx, in, sink, human, name)
+	return reply, err
 }
 
 func (t *taskSession) commandPrompt(context.Context, string, string) (reply chatui.Result, err error) {

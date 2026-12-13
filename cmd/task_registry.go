@@ -175,6 +175,7 @@ func (t *taskSession) reviewerRoute() taskResolver {
 func (t *taskSession) showRoute() taskResolver {
 	fields := t.modelFields()
 	cloud, enabled, web := t.cloud, t.enabled(), t.web && t.cloudEnabled
+	suggestions := cloud && t.cloudEnabled && t.sessionCtx != nil
 
 	return func(name, arg string) chatui.Invocation {
 		switch arg {
@@ -182,7 +183,11 @@ func (t *taskSession) showRoute() taskResolver {
 			return work(t.commandSystem)(name, "")
 		case "privacy":
 			return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
-				return chatui.Result{Text: taskPrivacy(cloud, enabled, s.Mode == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(s.Reviewer), web)}
+				text := taskPrivacy(cloud, enabled, s.Mode == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(s.Reviewer), web)
+				if suggestions {
+					text += "\nPrompt suggestions use " + suggestionCloudModel + " with folder-type clues at launch and short excerpts of your latest request and answer after a turn."
+				}
+				return chatui.Result{Text: text}
 			}}
 		}
 		if result, ok := fields[arg]; ok {

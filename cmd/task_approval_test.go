@@ -32,7 +32,7 @@ func TestHomeConfirmationRejectsToolGrant(t *testing.T) {
 		homePending: true,
 	}
 	human := taskApprovalPrompt{decision: agent.ApproveScopes{"read one file"}}
-	err := s.run(t.Context(), chatui.Input{Text: "check the project"}, nil, &human, "")
+	_, err := s.run(t.Context(), chatui.Input{Text: "check the project"}, nil, &human, "")
 	if err == nil || err.Error() != "home folder access declined" || !s.homePending || len(human.requests) != 1 {
 		t.Fatalf("home pending = %v, prompts = %d, error = %v", s.homePending, len(human.requests), err)
 	}

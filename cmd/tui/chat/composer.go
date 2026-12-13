@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
 	"github.com/ollama/ollama/envconfig"
@@ -29,6 +30,7 @@ type draft struct {
 }
 
 type composer struct {
+	suggestion string
 	draft
 	imageID, audioID, pastedTextID int
 	complete                       int
@@ -142,10 +144,11 @@ func (m *composer) edit(k tea.KeyMsg, s State) error {
 func (m *composer) box(l layout, approving bool) []string {
 	width, height := l.width, l.height
 	cursor := m.normalizedInputCursor()
-	placeholder := "Message Ollama   / for commands"
-	if width < len(placeholder)+4 {
+	placeholder := m.suggestion
+	if placeholder == "" {
 		placeholder = "Message Ollama"
 	}
+	placeholder = ansi.Truncate(placeholder, width-2-2*inputBoxHorizontalPadding, "…")
 	if approving {
 		cursor, placeholder = -1, ""
 	}

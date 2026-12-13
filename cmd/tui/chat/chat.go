@@ -20,6 +20,7 @@ type Preferences struct {
 type State struct {
 	SessionState
 	Preferences
+	InitialSuggestion Suggest
 }
 
 type SessionState struct {
@@ -40,7 +41,8 @@ type Input struct {
 }
 
 type Reply struct {
-	State SessionState
+	State    SessionState
+	Followup Suggest
 	Result
 }
 
@@ -85,6 +87,7 @@ type chatModel struct {
 
 	notice, armedKey string
 	pendingEffort    string
+	suggestion       *suggestionRequest
 }
 
 func Run(ctx context.Context, state State, initial []api.Message, exec Execute) error {
@@ -94,6 +97,9 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 		ctx: ctx, exec: exec, state: state,
 		composer: newComposer(state.History),
 		layout:   newLayout(80, 24),
+	}
+	if len(initial) != 0 {
+		m.state.InitialSuggestion = nil
 	}
 	m.loadTranscript(initial)
 	_, err := tea.NewProgram(m, tea.WithOutput(&inlineOutput{File: os.Stdout}), tea.WithContext(ctx), tea.WithoutSignalHandler()).Run()
@@ -120,10 +126,14 @@ func (m *chatModel) loadTranscript(messages []api.Message) {
 }
 
 func (m *chatModel) Init() tea.Cmd {
-	return m.layout.printBlock(chatHeaderStyle.Render("Ollama") + "  " + tui.TerminalText(m.state.Model) + "\n" + chatMetaStyle.Render(tui.TerminalText(m.state.Dir)) + "\n")
+	header := m.layout.printBlock(chatHeaderStyle.Render("Ollama") + "  " + tui.TerminalText(m.state.Model) + "\n" + chatMetaStyle.Render(tui.TerminalText(m.state.Dir)) + "\n")
+	suggest := m.requestSuggestion(m.state.InitialSuggestion)
+	m.state.InitialSuggestion = nil
+	return tea.Batch(header, suggest)
 }
 
 func (m *chatModel) start(in Input) tea.Cmd {
+	m.dismissSuggestion()
 	m.notice = ""
 	in.ThinkingEffort, m.pendingEffort = m.pendingEffort, ""
 	if work, ok := in.Command.(Work); !ok || !work.Picker {
@@ -135,6 +145,13 @@ func (m *chatModel) start(in Input) tea.Cmd {
 
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
+	case suggestionMsg:
+		if v.request == m.suggestion && v.request != nil {
+			m.suggestion = nil
+			if m.canSuggest() {
+				m.composer.suggestion = v.text
+			}
+		}
 	case tea.WindowSizeMsg:
 		m.layout = newLayout(v.Width, v.Height)
 		if reader := m.transcript.toolView; reader != nil {
@@ -161,6 +178,10 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agent.Event:
 		return m, tea.Sequence(m.transcript.event(v, m.state, m.layout), m.turn.wait())
 	case doneMsg:
+		followup := v.reply.Followup
+		if v.err != nil || m.turn.ctx.Err() != nil {
+			followup = nil
+		}
 		m.turn.cancel()
 		if m.state.Model != v.reply.State.Model {
 			m.pendingEffort = ""
@@ -178,7 +199,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			action = v.reply.Action.apply(m)
 		}
 		m.turn = nil
-		return m, tea.Sequence(closeViewer, finish, action)
+		return m, tea.Sequence(closeViewer, finish, action, m.requestSuggestion(followup))
 	case pickerItemsMsg:
 		if v.picker == m.overlay.picker {
 			if v.err != nil {
@@ -228,6 +249,14 @@ func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
 
 func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	key := k.String()
+	if key == "tab" && !k.Paste && m.composer.suggestion != "" && m.canSuggest() {
+		m.composer.insertInputRunes([]rune(m.composer.suggestion))
+		m.dismissSuggestion()
+		return nil
+	}
+	if key != "enter" || len(m.composer.input) != 0 {
+		m.dismissSuggestion()
+	}
 	if m.armedKey != "" && m.armedKey != key {
 		m.armedKey, m.notice = "", ""
 	}

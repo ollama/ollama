@@ -973,11 +973,6 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 
 	installed := ensureCloudStub(cmd.Context(), client, name)
 
-	opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, thinkFlag.Changed)
-	if err != nil {
-		return err
-	}
-
 	applyShowResponseToRunOptions(&opts, info)
 
 	capability := runCapability(info.Capabilities, cmd.Flags().Changed("voice"))
@@ -1004,6 +999,12 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	}
 
 	agentChat := capability == model.CapabilityCompletion && useAgentSession(terminal, opts, info)
+	if !agentChat || opts.Prompt != "" {
+		opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, thinkFlag.Changed)
+		if err != nil {
+			return err
+		}
+	}
 	tools := opts.Format == "" && agent.SupportsTasks(info.Capabilities)
 	if taskFlag != "" && !(agentChat && tools) {
 		return fmt.Errorf("--%s requires a tool-capable task session", taskFlag)

@@ -170,6 +170,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap, HideThinking: t.opts.HideThinking,
 		}}
+		state.InitialSuggestion = t.suggestion("", "")
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
@@ -217,7 +218,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		}
 		return nil
 	})
-	err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, prompt, "")
+	_, err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, prompt, "")
 	if err == nil {
 		fmt.Println()
 	}
@@ -463,19 +464,19 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 	return p.PromptApproval(ctx, req)
 }
 
-func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.EventSink, human agent.ApprovalPrompter, skill string) error {
+func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.EventSink, human agent.ApprovalPrompter, skill string) (chatui.Suggest, error) {
 	if t.enabled() && t.homePending {
 		if human == nil {
-			return errors.New("confirm home folder access in a terminal")
+			return nil, errors.New("confirm home folder access in a terminal")
 		}
 		req := agent.ApprovalRequest{WorkingDir: t.dir}
 		req.AddToolCall("", "Work in your home folder? The model could read your files.", "", map[string]any{"path": t.dir})
 		a, err := human.PromptApproval(ctx, req)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if a.Decision != agent.ApproveOnce && a.Decision != agent.ApproveAll {
-			return errors.New("home folder access declined")
+			return nil, errors.New("home folder access declined")
 		}
 		t.homePending = false
 		t.loadSkills()
@@ -483,7 +484,7 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 	if t.opts.MultiModal {
 		text, imgs, err := filedata.Extract(in.Text)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		in.Text = text
 		in.Images = append(in.Images, imgs...)
@@ -507,11 +508,14 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 	if result != nil {
 		t.conversation.applyTurn(result, user, answer.String())
 		if result.Status == agent.RunStatusDenied {
-			return errors.New("tool execution denied")
+			return nil, errors.New("tool execution denied")
 		}
 		if result.Status == agent.RunStatusCanceled {
-			return context.Canceled
+			return nil, context.Canceled
 		}
 	}
-	return err
+	if err != nil || ctx.Err() != nil {
+		return nil, err
+	}
+	return t.followupSuggestion(result, user, skill), nil
 }
