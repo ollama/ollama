@@ -1,6 +1,8 @@
 package parsers
 
 import (
+	"encoding/json"
+	"math"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -197,4 +199,26 @@ func trailingWhitespaceLen(s string) int {
 		remaining = remaining[:len(remaining)-size]
 	}
 	return total
+}
+
+// toolArgumentValue converts JSON integers at or beyond float64's exact integer
+// range back to json.Number, including numbers nested in objects and arrays.
+func toolArgumentValue(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		f, _ := v.Float64() // the decoder already validated the number
+		if math.Abs(f) >= 1<<53 && !strings.ContainsAny(v.String(), ".eE") {
+			return v
+		}
+		return f
+	case []any:
+		for i, item := range v {
+			v[i] = toolArgumentValue(item)
+		}
+	case map[string]any:
+		for key, item := range v {
+			v[key] = toolArgumentValue(item)
+		}
+	}
+	return value
 }

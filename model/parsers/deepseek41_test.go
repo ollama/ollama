@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -51,6 +52,54 @@ func TestDeepSeekV41ParserEverySplit(t *testing.T) {
 		if filters, _ := calls[1].Function.Arguments.Get("filters"); !equalDeepSeek41JSON(filters, map[string]any{"private": false}) {
 			t.Fatalf("split %d: filters = %v", split, filters)
 		}
+	}
+}
+
+func TestDeepSeekV41ParserIntegerPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want any
+	}{
+		{"beyond exact integer range", "9007199254740993", json.Number("9007199254740993")},
+		{"negative beyond exact integer range", "-9007199254740993", json.Number("-9007199254740993")},
+		{"exact integer boundary", "9007199254740992", json.Number("9007199254740992")},
+		{"nested object", `{"account":9007199254740993,"enabled":true}`, map[string]any{"account": json.Number("9007199254740993"), "enabled": true}},
+		{"array", `[9007199254740993,1.5,"x"]`, []any{json.Number("9007199254740993"), 1.5, "x"}},
+		{"safe integer", "2", float64(2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := deepseek41CallsOpen + "\n" +
+				deepseek41InvokeOpen + "store\">\n" +
+				deepseek41ParamOpen + "id\" string=\"false\">" + tc.raw + deepseek41ParamEnd + "\n" +
+				deepseek41InvokeEnd + "\n" + deepseek41CallsClose
+			p := &DeepSeekV41Parser{}
+			p.Init(nil, nil, &api.ThinkValue{Value: false})
+			_, _, calls, err := p.Add(output, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("calls = %+v", calls)
+			}
+			got, _ := calls[0].Function.Arguments.Get("id")
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("id = %v (%T), want %v (%T)", got, got, tc.want, tc.want)
+			}
+			wantArgs := api.NewToolCallFunctionArguments()
+			wantArgs.Set("id", tc.want)
+			gotJSON, err := json.Marshal(calls[0].Function.Arguments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantJSON, err := json.Marshal(wantArgs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotJSON) != string(wantJSON) {
+				t.Fatalf("arguments = %s, want %s", gotJSON, wantJSON)
+			}
+		})
 	}
 }
 

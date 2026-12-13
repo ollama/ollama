@@ -155,9 +155,16 @@ func parseDeepSeek41Calls(block string, firstIndex int) ([]api.ToolCall, error) 
 			}
 			var value any = params[:valueEnd]
 			if stringValue == "false" {
-				if err := json.Unmarshal([]byte(params[:valueEnd]), &value); err != nil {
+				raw := params[:valueEnd]
+				dec := json.NewDecoder(strings.NewReader(raw))
+				dec.UseNumber()
+				if err := dec.Decode(&value); err != nil {
 					return nil, fmt.Errorf("DeepSeek V4.1 parameter %q: %w", key, err)
 				}
+				if trailing := strings.TrimSpace(raw[dec.InputOffset():]); trailing != "" {
+					return nil, fmt.Errorf("DeepSeek V4.1 parameter %q: unexpected trailing data", key)
+				}
+				value = toolArgumentValue(value)
 			} else if stringValue != "true" {
 				return nil, fmt.Errorf("invalid DeepSeek V4.1 parameter type %q", stringValue)
 			}
