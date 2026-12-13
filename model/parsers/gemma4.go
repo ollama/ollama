@@ -3,6 +3,7 @@ package parsers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -112,13 +113,15 @@ type gemma4EventContent struct {
 	content string
 }
 
-type gemma4EventToolCall struct {
-	toolCall api.ToolCall
+// gemma4EventRawToolCall is the text between <|tool_call> and <tool_call|>,
+// parsed in Add so a parse error can be returned to the caller.
+type gemma4EventRawToolCall struct {
+	content string
 }
 
 func (gemma4EventThinkingContent) isGemma4Event() {}
 func (gemma4EventContent) isGemma4Event()         {}
-func (gemma4EventToolCall) isGemma4Event()        {}
+func (gemma4EventRawToolCall) isGemma4Event()     {}
 
 func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
@@ -129,8 +132,13 @@ func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string
 	var thinkingSb strings.Builder
 	for _, event := range events {
 		switch event := event.(type) {
-		case gemma4EventToolCall:
-			toolCalls = append(toolCalls, event.toolCall)
+		case gemma4EventRawToolCall:
+			toolCall, err := parseGemma4ToolCall(event.content, p.tools)
+			if err != nil {
+				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", event.content)
+				return "", "", nil, err
+			}
+			toolCalls = append(toolCalls, toolCall)
 		case gemma4EventThinkingContent:
 			if p.thinkingEnabled {
 				thinkingSb.WriteString(event.content)
@@ -323,11 +331,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			p.buffer.WriteString(remaining)
 			p.state = Gemma4IgnoringPostToolCallNoise
 
-			if toolCall, err := parseGemma4ToolCall(toolCallContent, p.tools); err == nil {
-				events = append(events, gemma4EventToolCall{toolCall: toolCall})
-			} else {
-				slog.Warn("gemma4 tool call parsing failed", "error", err, "content", toolCallContent)
-			}
+			events = append(events, gemma4EventRawToolCall{content: toolCallContent})
 			return events, true
 		}
 
@@ -336,11 +340,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		if done && len(bufStr) > 0 {
 			p.buffer.Reset()
 			p.state = Gemma4CollectingContent
-			if toolCall, err := parseGemma4ToolCall(bufStr, p.tools); err == nil {
-				events = append(events, gemma4EventToolCall{toolCall: toolCall})
-			} else {
-				slog.Warn("gemma4 tool call flush on done failed", "error", err, "content", bufStr)
-			}
+			events = append(events, gemma4EventRawToolCall{content: bufStr})
 			return events, false
 		}
 
@@ -421,7 +421,7 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 	if err := json.Unmarshal([]byte(jsonStr), &args); err != nil {
 		repairedArgs, repairErr := repairGemma4ToolCallArgs(argsStr, toolName, tools)
 		if repairErr != nil {
-			return api.ToolCall{}, errors.Join(err, repairErr)
+			return api.ToolCall{}, fmt.Errorf("invalid arguments in call to tool %q: %w", toolName, errors.Join(err, repairErr))
 		}
 		args = repairedArgs
 	}
@@ -550,11 +550,61 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	addCandidate(argsStr, false)
+	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
+		addCandidate(closed, false)
+	}
 	if raw, ok := repairGemma4RawTerminalStringValue(argsStr, toolName, tools); ok {
 		addCandidate(raw, true)
 	}
 
 	return candidates
+}
+
+// repairGemma4UnclosedObjectInArray adds the "}" the model left out when it
+// closes an array while an object inside it is still open:
+//
+//	{items:[{label:<|"|>a<|"|>]}  ->  {items:[{label:<|"|>a<|"|>}]}
+//
+// It fixes only the first occurrence.
+func repairGemma4UnclosedObjectInArray(s string) (string, bool) {
+	var open []byte // the '{' and '[' not yet closed, innermost last
+	for i := 0; i < len(s); i++ {
+		if end := gemma4StringEnd(s, i); end != -1 {
+			i = end - 1 // skip the string; brackets inside it don't count
+			continue
+		}
+
+		switch s[i] {
+		case '{', '[':
+			open = append(open, s[i])
+		case '}', ']':
+			n := len(open)
+			if s[i] == ']' && n >= 2 && open[n-1] == '{' && open[n-2] == '[' {
+				return s[:i] + "}" + s[i:], true
+			}
+			if n == 0 {
+				return s, false
+			}
+			open = open[:n-1]
+		}
+	}
+	return s, false
+}
+
+// gemma4StringEnd returns the index just past the Gemma (<|"|>...<|"|>) or
+// JSON ("...") string that starts at s[i], or -1 if none starts there.
+func gemma4StringEnd(s string, i int) int {
+	if strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+		start := i + len(gemma4StringDelimiter)
+		if end := strings.Index(s[start:], gemma4StringDelimiter); end != -1 {
+			return start + end + len(gemma4StringDelimiter)
+		}
+		return -1
+	}
+	if s[i] == '"' {
+		return gemma4JSONQuotedStringEnd(s, i)
+	}
+	return -1
 }
 
 // repairGemma4MissingStringDelimiter closes an unbalanced Gemma string marker.

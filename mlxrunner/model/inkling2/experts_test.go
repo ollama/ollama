@@ -143,8 +143,8 @@ func TestGroupedNVFP4ExpertsPreserveRouting(t *testing.T) {
 			x := mlx.FromValues(input, rows, width).AsType(mlx.DTypeBFloat16)
 			ids := mlx.FromValues(indices, rows, topK)
 			gains := mlx.FromValues(weights, rows, topK)
-			want := e.combine(x, ids, gains, false).AsType(mlx.DTypeFloat32).Floats()
-			got := e.combine(x, ids, gains, true).AsType(mlx.DTypeFloat32).Floats()
+			want := e.combine(x, ids, gains, 1, false).AsType(mlx.DTypeFloat32).Floats()
+			got := e.combine(x, ids, gains, 1, true).AsType(mlx.DTypeFloat32).Floats()
 			// The sorted products round to BF16 before the outer scale, which can
 			// move a value across an NVFP4 boundary. Misrouted rows differ wholesale.
 			var diff, scale float64

@@ -420,12 +420,16 @@ func TestWriteBlobsQuantizeGemma4PublisherNames(t *testing.T) {
 	const (
 		gateUpName = "model.language_model.layers.0.experts.gate_up_proj"
 		downName   = "model.language_model.layers.0.experts.down_proj"
+		pleName    = "model.language_model.embed_tokens_per_layer.weight"
+		projection = "model.language_model.per_layer_model_projection.weight"
 	)
 	dir := t.TempDir()
 	writeConfigJSON(t, dir, `{"architectures":["Gemma4ForCausalLM"],"num_hidden_layers":30,"num_experts":128}`)
 	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
 		st.NewTensorDataFromBytes(gateUpName, "BF16", []int32{8, 256, 128}, make([]byte, 8*256*128*2)),
 		st.NewTensorDataFromBytes(downName, "BF16", []int32{8, 128, 128}, make([]byte, 8*128*128*2)),
+		st.NewTensorDataFromBytes(pleName, "BF16", []int32{8, 128}, make([]byte, 8*128*2)),
+		st.NewTensorDataFromBytes(projection, "BF16", []int32{128, 64}, make([]byte, 128*64*2)),
 	})
 
 	inv, err := ReadInventory(dir)
@@ -445,7 +449,10 @@ func TestWriteBlobsQuantizeGemma4PublisherNames(t *testing.T) {
 		t.Fatalf("WriteBlobs() error = %v", err)
 	}
 
-	for name, wantQuantize := range map[string]string{gateUpName: "int4", downName: "int8"} {
+	if got := blobHeader(t, store.blobs[projection])[projection].Dtype; got != "BF16" {
+		t.Errorf("shared projection dtype = %q, want BF16", got)
+	}
+	for name, wantQuantize := range map[string]string{gateUpName: "int4", downName: "int8", pleName: "int8"} {
 		blob, ok := store.blobs[name]
 		if !ok {
 			t.Fatalf("missing publisher-named blob %q; got %v", name, store.names())

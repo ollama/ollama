@@ -16,6 +16,18 @@ const dflashPendingFlushTokens = 256
 // DFlash2's learned selector uses seven proposals per round.
 const dflash2Depth = 7
 
+// dflashBatchSelector advances independent selector states together. Each
+// choose call receives an equal, contiguous run of candidate rows per request.
+// Results follow BlockSelector.Select: candidate IDs may be nil only for
+// probabilities in full vocabulary order.
+type dflashBatchSelector interface {
+	SelectBatch(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array)
+}
+
+type dflashBatchModel interface {
+	ForwardBatch([]*batch.Batch, [][]cache.Cache) *mlx.Array
+}
+
 // dflashDrafter drafts with a block-diffusion draft model (DFlash): one
 // forward proposes a whole block. A context-cache entry depends only on its
 // own position, so the trie keys need no look-ahead.
@@ -157,60 +169,117 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	if n <= 0 || d.ctxOffset+d.pendingCount == 0 {
 		return nil
 	}
-	d.commitBlock()
-
-	// Changing the mask count changes a bidirectional draft's predictions.
-	// An adaptive selector consumes a prefix after the full draft forward.
-	rows := n
-	if spec.depth.block {
-		rows = blockSize - 1
-	}
 	var candidates *draftCandidates
 	mlx.ScopedArrays(func() []*mlx.Array {
-		masks := make([]int32, rows)
-		for i := range masks {
-			masks[i] = d.drafter.maskToken
-		}
-		block := current.ExpandDims(-1).Concatenate(1, mlx.FromValues(masks, 1, len(masks)))
-
-		offset := d.ctxOffset
-		features := d.takePending()
-
-		scheduleSpeculation(spec.draftKV, d.ctxOffset, 1)
-		d.blockOutstanding = true
-
-		hidden, _ := spec.draft.Forward(&batch.Batch{
-			InputIDs:     block,
-			SeqOffsets:   []int32{int32(offset)},
-			SeqQueryLens: []int32{int32(rows + 1)},
-			Hidden:       features,
-			Layout:       d.layout,
-		}, cache.Layers(spec.targets), cache.Layers(spec.draftKV))
+		hidden, _ := spec.draft.Forward(d.prepareBlock(current, n), cache.Layers(spec.targets), cache.Layers(spec.draftKV))
+		// The GPU runs the draft layer while the host builds the head and
+		// the selection.
+		mlx.AsyncEval(hidden)
 		candidates = d.selectBlock(hidden, current, n)
 		return candidates.Arrays()
 	})
 	return candidates
 }
 
+func (d *dflashDraftSession) prepareBlock(current *mlx.Array, n int) *batch.Batch {
+	d.commitBlock()
+	// Changing the mask count changes a bidirectional draft's predictions.
+	// An adaptive selector consumes a prefix after the full draft forward.
+	if d.drafter.spec.depth.block {
+		n = d.drafter.blockSize - 1
+	}
+	masks := make([]int32, n)
+	for i := range masks {
+		masks[i] = d.drafter.maskToken
+	}
+	offset := d.ctxOffset
+	features := d.takePending()
+	b := &batch.Batch{
+		InputIDs:     current.ExpandDims(-1).Concatenate(1, mlx.FromValues(masks, 1, n)),
+		SeqOffsets:   []int32{int32(offset)},
+		SeqQueryLens: []int32{int32(n + 1)},
+		Hidden:       features,
+		Layout:       d.layout,
+	}
+	scheduleSpeculation(d.drafter.spec.draftKV, d.ctxOffset, 1)
+	d.blockOutstanding = true
+	return b
+}
+
+// proposeDFlashBatch shares the forward and vocabulary projection, while each
+// row keeps its own selector sampling stream and rollback boundary. The
+// forward drafts n masks; only the first selected are projected and proposed.
+func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n, selected int) []*draftCandidates {
+	spec := sessions[0].drafter.spec
+	draft := spec.draft.(dflashBatchModel)
+	candidates := make([]*draftCandidates, len(sessions))
+	mlx.ScopedAsyncEval(func() []*mlx.Array {
+		rows := make([]*batch.Batch, len(sessions))
+		caches := make([][]cache.Cache, len(sessions))
+		for i, session := range sessions {
+			rows[i] = session.prepareBlock(current[i], n)
+			caches[i] = session.drafter.spec.draftKV
+		}
+		hidden := draft.ForwardBatch(rows, caches).Slice(mlx.Slice(), mlx.Slice(1, selected+1), mlx.Slice())
+		logits := spec.draft.Unembed(hidden)
+		if selector, ok := draft.(dflashBatchSelector); ok {
+			anchor := mlx.Concatenate(current, 0)
+			tokens, ids, probabilities := selector.SelectBatch(hidden, logits, anchor, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+				tokens, distributions := make([]*mlx.Array, len(sessions)), make([]*mlx.Array, len(sessions))
+				per := ids.Dim(0) / len(sessions)
+				for i, session := range sessions {
+					row := mlx.Slice(i*per, (i+1)*per)
+					tokens[i], distributions[i] = spec.r.selectorChoice(session.drafter.spec.slotID,
+						ids.Slice(row, mlx.Slice()), scores.Slice(row, mlx.Slice()))
+				}
+				return mlx.Concatenate(tokens, 0), mlx.Concatenate(distributions, 0)
+			})
+			var arrays []*mlx.Array
+			for i := range sessions {
+				row := mlx.Slice(i, i+1)
+				var candidateIDs *mlx.Array
+				if ids != nil {
+					candidateIDs = ids.Slice(row, mlx.Slice(), mlx.Slice()).Squeeze(0)
+				}
+				candidates[i] = spec.r.selectorCandidates(sessions[i].drafter.spec.slotID,
+					tokens.Slice(row, mlx.Slice()), candidateIDs,
+					probabilities.Slice(row, mlx.Slice(), mlx.Slice()).Squeeze(0))
+				arrays = append(arrays, candidates[i].Arrays()...)
+			}
+			return arrays
+		}
+		var arrays []*mlx.Array
+		for i, session := range sessions {
+			h := hidden.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+			l := logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+			candidates[i] = session.selectCandidates(h, l, current[i])
+			arrays = append(arrays, candidates[i].Arrays()...)
+		}
+		return arrays
+	})
+	return candidates
+}
+
 // selectBlock samples the proposal from a draft forward's block rows.
 func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, n int) *draftCandidates {
-	spec := d.drafter.spec
-	r := spec.r
-
 	// Row i predicts the token at its own position; the anchor row is unused.
 	// An adaptive selector consumes only the first n rows, so only they are
 	// projected onto the vocabulary.
 	hidden = hidden.Slice(mlx.Slice(), mlx.Slice(1, n+1), mlx.Slice())
-	logits := spec.draft.Unembed(hidden)
+	return d.selectCandidates(hidden, d.drafter.spec.draft.Unembed(hidden), current)
+}
+
+func (d *dflashDraftSession) selectCandidates(hidden, logits, current *mlx.Array) *draftCandidates {
+	spec := d.drafter.spec
+	r := spec.r
 	if selector, ok := spec.draft.(model.BlockSelector); ok {
 		tokens, ids, probs := selector.Select(hidden, logits, current, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
-			tokens, dist := r.Sampler.SampleCandidates(spec.slotID, ids, scores)
-			return tokens, dist.Probs
+			return r.selectorChoice(spec.slotID, ids, scores)
 		})
 		if ids != nil {
 			ids = ids.Squeeze(0)
 		}
-		return &draftCandidates{tokens: tokens, dist: sample.Distribution{IDs: ids, Probs: probs.Squeeze(0)}}
+		return r.selectorCandidates(spec.slotID, tokens, ids, probs.Squeeze(0))
 	}
 	// Independent DFlash rows see the committed history, without the other
 	// rows of the block contributing to penalties.
@@ -220,4 +289,30 @@ func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, n int) *dra
 		tokens: tokens.ExpandDims(0),
 		dist:   dist,
 	}
+}
+
+// selectorChoice draws one request's tokens from a selector's candidate scores.
+// A greedy draw is a point mass, so its probabilities are the drafter's
+// softmax, which the confidence cut reads in place of the point mass.
+func (r *Runner) selectorChoice(slotID int, ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+	tokens, dist := r.Sampler.SampleCandidates(slotID, ids, scores)
+	if r.Sampler.Greedy(slotID) {
+		return tokens, mlx.SoftmaxAxis(scores.AsType(mlx.DTypeFloat32), -1, true)
+	}
+	return tokens, dist.Probs
+}
+
+// selectorCandidates keeps the proposal distribution separate from the
+// drafter confidence used to shorten a block before verification.
+// Under greedy decoding the point mass is rebuilt from the chosen tokens
+// wherever the selector reports its candidate IDs.
+func (r *Runner) selectorCandidates(slotID int, tokens, ids, probs *mlx.Array) *draftCandidates {
+	c := &draftCandidates{tokens: tokens}
+	if ids != nil && r.Sampler.Greedy(slotID) {
+		c.confidence = probs
+		chosen := ids.Equal(tokens.Reshape(-1, 1)).AsType(mlx.DTypeInt32).Argmax(-1, true)
+		probs = mlx.Arange(0, float64(ids.Dim(-1)), 1, mlx.DTypeInt32).Equal(chosen).AsType(mlx.DTypeFloat32)
+	}
+	c.dist = sample.Distribution{IDs: ids, Probs: probs}
+	return c
 }

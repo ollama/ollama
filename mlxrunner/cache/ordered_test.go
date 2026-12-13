@@ -321,7 +321,10 @@ func TestOrderedWindowAppendsInPlace(t *testing.T) {
 				if speculate && !inPlace {
 					compactedSpeculating++
 				}
-				// Measure from an empty allocator cache so earlier writes' buffers do not count.
+				// Eval waits for values, but completion handlers can still hold the
+				// previous write's buffers and prevent donation. Settle them before
+				// measuring this write against an empty allocator cache.
+				mlx.DefaultStream().Synchronize()
 				mlx.ClearCache()
 				before := mlx.ActiveMemory()
 				peak := mlx.MeasurePeakMemory(func() {

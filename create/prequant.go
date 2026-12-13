@@ -260,6 +260,9 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 		if spec, ok := inkling2ExpertBank(name, inv); ok {
 			return spec, []string{name + "_scale"}, true
 		}
+		if spec, consumed, ok := inkling2Int8Blob(name, inv); ok {
+			return spec, consumed, true
+		}
 	}
 	for _, p := range prequantPatterns {
 		base, ok := strings.CutSuffix(name, p.weightSuffix)

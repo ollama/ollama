@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -10,6 +11,7 @@ import (
 )
 
 func TestSparseMoEGlobalScales(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	const experts, hidden, intermediate = 3, 64, 32
 	for _, tc := range []struct {
 		name, prefix, weightSuffix, scaleSuffix string
@@ -56,11 +58,16 @@ func TestSparseMoEGlobalScales(t *testing.T) {
 						dense[i] = mlx.Mul(dense[i], mlx.Reshape(gs, int32(len(p.global)), 1, 1))
 					}
 				}
-				m := &Model{Config: &Config{HiddenSize: hidden, NumExpertsPerTok: 2}}
+				m := &Model{Config: &Config{HiddenSize: hidden, NumExperts: experts, NumExpertsPerTok: 2}}
 				m.quantGroup, m.quantBits, m.quantMode = 16, 4, "nvfp4"
 				moe, err := m.loadSparseMoE(model.NewLinearFactory(tensors, 16, 4, "nvfp4", nil), tensors, tc.prefix)
 				if err != nil {
 					t.Fatal(err)
+				}
+				mismatched := &Model{Config: &Config{HiddenSize: hidden, NumExperts: experts + 1, NumExpertsPerTok: 2}}
+				mismatched.quantGroup, mismatched.quantBits, mismatched.quantMode = 16, 4, "nvfp4"
+				if _, err := mismatched.loadSparseMoE(model.NewLinearFactory(tensors, 16, 4, "nvfp4", nil), tensors, tc.prefix); err == nil || !strings.Contains(err.Error(), "num_experts") {
+					t.Fatalf("num_experts %d over %d expert banks: err = %v, want a num_experts mismatch", experts+1, experts, err)
 				}
 				reference := *moe
 				reference.GateUp = &expertProjection{Weight: mlx.Transpose(dense[0], 0, 2, 1)}

@@ -442,7 +442,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	params = appendMMProjArgs(params, launch)
 	params = appendDraftArgs(params, launch.draftType, launch.config.DraftModelPath, launch.opts)
 
-	params = append(params, qwenVLServerArgs(launch.modelArch)...)
+	params = append(params, imageTokenServerArgs(launch.modelArch)...)
 
 	for _, adapter := range launch.adapters {
 		slog.Warn("LoRA adapters are deprecated and will be removed in a future release", "adapter", adapter)
@@ -1128,12 +1128,16 @@ func (s *llamaServerRunner) startProcess() error {
 	return nil
 }
 
-func qwenVLServerArgs(modelArch string) []string {
+func imageTokenServerArgs(modelArch string) []string {
 	switch modelArch {
 	case "qwen2vl", "qwen25vl", "qwen3vl", "qwen3vlmoe":
 		// Upstream mtmd warns that Qwen-VL needs at least 1024 image tokens for
 		// correct grounding/counting behavior; the GGUF metadata default is too low.
 		return []string{"--image-min-tokens", "1024"}
+	case "gemma-embedding2":
+		// The reference processor resizes every image to its 280-token budget;
+		// mtmd's Gemma 4 default keeps small images as small as 70 tokens.
+		return []string{"--image-min-tokens", "280", "--image-max-tokens", "280"}
 	default:
 		return nil
 	}

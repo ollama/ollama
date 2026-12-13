@@ -4,6 +4,7 @@ package openai
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -18,6 +19,14 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
 )
+
+func GenerateChatCompletionID() string {
+	return "chatcmpl-" + rand.Text()
+}
+
+func GenerateCompletionID() string {
+	return "cmpl-" + rand.Text()
+}
 
 type Error struct {
 	Message string  `json:"message"`

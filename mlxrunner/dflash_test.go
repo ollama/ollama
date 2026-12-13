@@ -486,6 +486,220 @@ func TestProposalProjectsOnlyConsumedRows(t *testing.T) {
 	})
 }
 
+type batchedSelectedBlockDraft struct {
+	*selectedBlockDraft
+	batches, headRows []int
+}
+
+func (d *batchedSelectedBlockDraft) ForwardBatch(rows []*batch.Batch, caches [][]cache.Cache) *mlx.Array {
+	d.batches = append(d.batches, len(rows))
+	hidden := make([]*mlx.Array, len(rows))
+	for i, row := range rows {
+		hidden[i], _ = d.Forward(row, nil, cache.Layers(caches[i]))
+	}
+	return mlx.Concatenate(hidden, 0)
+}
+
+func (d *batchedSelectedBlockDraft) Unembed(hidden *mlx.Array) *mlx.Array {
+	d.headRows = append(d.headRows, hidden.Dim(0))
+	return hidden
+}
+
+type batchedAdaptiveBlockDraft struct{ *batchedSelectedBlockDraft }
+
+func (*batchedAdaptiveBlockDraft) AdaptiveDraftDepth() bool { return true }
+
+type batchedRecurrentBlockDraft struct {
+	*batchedAdaptiveBlockDraft
+	selections []int
+	sparse     bool
+}
+
+// A recurrent selector chooses one position at a time. Its next scores depend
+// on the previous choice, so sharing a forward must preserve each row's stream.
+func (d *batchedRecurrentBlockDraft) Select(_ *mlx.Array, logits, anchor *mlx.Array, choose func(*mlx.Array, *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+	rows, length, vocab := logits.Dim(0), logits.Dim(1), logits.Dim(2)
+	candidates := mlx.BroadcastTo(mlx.Arange(0, float64(vocab), 1, mlx.DTypeInt32), int32(rows), int32(vocab))
+	if d.sparse {
+		candidates = candidates.Slice(mlx.Slice(), mlx.Slice(1, vocab))
+	}
+	sequence, distributions := make([]*mlx.Array, length), make([]*mlx.Array, length)
+	last := anchor
+	for i := range length {
+		unary := logits.Slice(mlx.Slice(), mlx.Slice(i, i+1), mlx.Slice()).Squeeze(1).Argmax(-1, true)
+		scores := mlx.MulScalar(candidates.Equal(unary).AsType(mlx.DTypeFloat32), .5)
+		scores = scores.Add(mlx.MulScalar(candidates.Equal(last.ExpandDims(-1)).AsType(mlx.DTypeFloat32), .25))
+		last, distributions[i] = choose(candidates, scores)
+		sequence[i] = last
+	}
+	if d.sparse {
+		ids = mlx.BroadcastTo(candidates.ExpandDims(1), int32(rows), int32(length), int32(candidates.Dim(1)))
+	}
+	return mlx.Stack(sequence, 1), ids, mlx.Stack(distributions, 1)
+}
+
+func (d *batchedRecurrentBlockDraft) SelectBatch(hidden, logits, anchor *mlx.Array, choose func(*mlx.Array, *mlx.Array) (*mlx.Array, *mlx.Array)) (*mlx.Array, *mlx.Array, *mlx.Array) {
+	d.selections = append(d.selections, hidden.Dim(0))
+	return d.Select(hidden, logits, anchor, choose)
+}
+
+func TestDFlashBatchPreservesSamplingAndBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		adaptive, sharedSelector, sparse bool
+	}{
+		{"adaptive=false", false, false, false},
+		{"adaptive=true", true, false, false},
+		{"shared-selector", true, true, false},
+		{"shared-sparse-selector", true, true, true},
+	} {
+		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
+			var schedulers []*batchScheduler
+			var drafts []*batchedSelectedBlockDraft
+			var controller *depthController
+			if tc.adaptive {
+				controller = newBlockDepthController()
+				controller.scheduled = 3
+			}
+			depth := dflash2Depth
+			if controller != nil {
+				depth = controller.scheduled
+			}
+			for range 2 {
+				draft := &batchedSelectedBlockDraft{selectedBlockDraft: &selectedBlockDraft{fakeBlockDraft: &fakeBlockDraft{
+					predict: map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5, 5: 1}, blockSize: 8, maskToken: 6,
+				}}}
+				var proposalModel model.DraftModel = draft
+				if tc.adaptive {
+					proposalModel = &batchedAdaptiveBlockDraft{draft}
+				}
+				if tc.sharedSelector {
+					proposalModel = &batchedRecurrentBlockDraft{batchedAdaptiveBlockDraft: &batchedAdaptiveBlockDraft{draft}, sparse: tc.sparse}
+				}
+				r := &Runner{Sampler: sampler.New(4096)}
+				defer r.Sampler.Free()
+				r.spec = newSpeculation(r, 0, proposalModel, nil, nil)
+				s := &batchScheduler{r: r}
+				// These unused slots differ from the active rows, catching callbacks
+				// that confuse a batch index or the lead spec with a sampler slot.
+				r.Sampler.Add(0, sampler.Options{Temperature: 2, UseSeed: true, Seed: 91}, nil)
+				r.Sampler.Add(1, sampler.Options{Temperature: 2, UseSeed: true, Seed: 92}, nil)
+				for i, count := range []int{1, 3, 2} {
+					slot := []int{2, 7, 11}[i]
+					opts := sampler.Options{Temperature: float32(i), UseSeed: true, Seed: 42 + i, RepeatLastN: 8, PresencePenalty: 2}
+					r.Sampler.Add(slot, opts, []int32{int32(i + 1), int32(i + 1)})
+					kv := cache.NewKVCache()
+					defer kv.Free()
+					spec := newSpeculation(r, slot, proposalModel, nil, []cache.Cache{kv}).open(request{SamplerOpts: opts}, nil)
+					defer spec.close()
+					d := spec.drafter.(*dflashDraftSession)
+					ids := make([]int32, count)
+					for j := range ids {
+						ids[j] = int32(i + 1)
+					}
+					d.committed(mlx.FromValues(ids, 1, count), oneHotLogits(ids), 0, nil)
+					decoder := spec.decoder(mlx.FromValues([]int32{int32(i + 1)}, 1), count, nil)
+					defer decoder.scope.Close()
+					budget := 100
+					if i == 2 {
+						budget = depth
+					}
+					s.slots = append(s.slots, &batchSlot{id: slot, request: &batchRequest{spec: spec, decoder: decoder, output: &generationOutput{limit: budget}}})
+				}
+				schedulers, drafts = append(schedulers, s), append(drafts, draft)
+			}
+			serial, together := schedulers[0], schedulers[1]
+			for round := range 2 {
+				historyScores := make([][]float32, 2)
+				for i := range 2 {
+					historyScores[i] = together.r.Sampler.SpeculativeScores(together.slots[i].id, mlx.Zeros(mlx.DTypeFloat32, 1, mtpTestVocab), nil).Floats()
+				}
+				got := together.proposeDFlash(together.slots, controller)
+				if len(got) != 2 || got[together.slots[2]] != nil {
+					t.Fatalf("round %d proposed %d rows, want only the two full-budget rows", round, len(got))
+				}
+				for i := range 2 {
+					d := serial.slots[i].request.decoder.(*speculativeDecoder)
+					want := d.s.drafter.propose(d.current.Token, depth)
+					candidate := got[together.slots[i]]
+					if !slices.Equal(candidate.tokens.Ints(), want.tokens.Ints()) {
+						t.Fatalf("round %d row %d batch proposal differs from isolated sampling", round, i)
+					}
+					if tc.sharedSelector && !tc.sparse {
+						if candidate.dist.IDs != nil || want.dist.IDs != nil {
+							t.Fatal("dense selector returned sparse support")
+						}
+					} else if candidate.dist.IDs == nil || want.dist.IDs == nil || !slices.Equal(candidate.dist.IDs.Ints(), want.dist.IDs.Ints()) {
+						t.Fatalf("round %d row %d proposal support differs", round, i)
+					}
+					probabilities := mlx.Contiguous(candidate.dist.Probs, false).Floats()
+					if !slices.Equal(probabilities, mlx.Contiguous(want.dist.Probs, false).Floats()) {
+						t.Fatalf("round %d row %d proposal probabilities differ", round, i)
+					}
+					if (candidate.confidence == nil) != (want.confidence == nil) {
+						t.Fatalf("round %d row %d lost selector confidence", round, i)
+					}
+					if want.confidence != nil {
+						actual := mlx.Contiguous(candidate.confidence, false).Floats()
+						expected := mlx.Contiguous(want.confidence, false).Floats()
+						if !slices.Equal(actual, expected) || draftKeep(candidate) != draftKeep(want) {
+							t.Fatalf("round %d row %d batch confidence or retained draft count differs", round, i)
+						}
+					}
+					for _, p := range probabilities {
+						if math.IsNaN(float64(p)) || math.IsInf(float64(p), 0) {
+							t.Fatalf("round %d row %d has non-finite probability %g", round, i, p)
+						}
+					}
+					for _, s := range []*batchScheduler{serial, together} {
+						if scores := s.r.Sampler.SpeculativeScores(s.slots[i].id, mlx.Zeros(mlx.DTypeFloat32, 1, mtpTestVocab), nil).Floats(); !slices.Equal(scores, historyScores[i]) {
+							t.Fatalf("round %d row %d proposal modified target history", round, i)
+						}
+						session := s.slots[i].request.spec.drafter.(*dflashDraftSession)
+						// Different accepted lengths become different pending feature counts.
+						ids := make([]int32, i+1)
+						for j := range ids {
+							ids[j] = int32(i + 2)
+						}
+						session.committed(mlx.FromValues(ids, 1, len(ids)), oneHotLogits(ids), session.ctxOffset, nil)
+						s.r.Sampler.Commit(s.slots[i].id, ids)
+					}
+				}
+			}
+			if !slices.Equal(drafts[1].batches, []int{2, 2}) || !slices.Equal(drafts[1].headRows, []int{2, 2}) {
+				t.Fatalf("draft batches %v head rows %v, want two shared two-row forwards", drafts[1].batches, drafts[1].headRows)
+			}
+			if tc.sharedSelector {
+				if d := together.r.spec.draft.(*batchedRecurrentBlockDraft); !slices.Equal(d.selections, []int{2, 2}) {
+					t.Fatalf("shared selector calls %v, want two two-row calls", d.selections)
+				}
+			}
+			for _, call := range drafts[1].calls {
+				if call.block != nil && len(call.block) != 8 {
+					t.Fatalf("shared forward shortened the trained block to %d rows", len(call.block))
+				}
+			}
+			for i := range 2 {
+				a := together.slots[i].request.spec.drafter.(*dflashDraftSession)
+				b := serial.slots[i].request.spec.drafter.(*dflashDraftSession)
+				a.settle(nil)
+				b.settle(nil)
+				if a.ctxOffset != b.ctxOffset || !slices.Equal(a.drafter.spec.draftKV[0].State()[0].Floats(), b.drafter.spec.draftKV[0].State()[0].Floats()) {
+					t.Fatalf("row %d batch rollback/context differs from isolated drafting", i)
+				}
+			}
+			short := together.slots[2].request.spec.drafter.(*dflashDraftSession)
+			if short.ctxOffset != 0 || short.pendingCount != 2 || short.blockOutstanding {
+				t.Fatalf("short-budget row was modified: offset %d pending %d outstanding %v", short.ctxOffset, short.pendingCount, short.blockOutstanding)
+			}
+			together.slots[1].request.output.limit = depth
+			if got := together.proposeDFlash(together.slots, controller); got != nil || len(drafts[1].batches) != 2 {
+				t.Fatal("singleton proposal should stay on the ordinary path")
+			}
+		})
+	}
+}
+
 func TestBlockSelectorProposalAndRejection(t *testing.T) {
 	for _, tc := range []struct {
 		slot        int

@@ -14,18 +14,17 @@ func (m *memoryPlatform) Read() (MemoryHeadroom, error) {
 	if err != nil {
 		return MemoryHeadroom{}, err
 	}
-	observation.ReclaimBytes = m.observeCompression(compressed)
-	if observation.ReclaimBytes > 0 {
-		observation.Pressure = PressureElevated
-	}
+	observation.ReclaimBytes = m.observeCompression(compressed, observation.Pressure)
 	return observation, nil
 }
 
-func (m *memoryPlatform) observeCompression(current int64) int64 {
+func (m *memoryPlatform) observeCompression(current int64, pressure PressureLevel) int64 {
 	var growth int64
-	if m.observed {
+	if m.observed && pressure >= PressureElevated {
 		growth = max(0, current-m.compressed)
 	}
+	// Advance even during normal pressure, so a later warning does not charge
+	// the runner for compression accumulated while the system was healthy.
 	m.compressed, m.observed = current, true
 	return growth
 }

@@ -67,7 +67,7 @@ func TestShortVocabularyLogitsTileRequests(t *testing.T) {
 		mlx.Scoped(func() {
 			const width, block, copies, logitCap = 2304, 1000, 33, 30
 			rng := rand.New(rand.NewPCG(53, 59))
-			// A vocabulary-sized head takes ShortMatmul's staged rows. Scaled
+			// A vocabulary-sized head takes shortMatmul's staged rows. Scaled
 			// copies of one random block keep its columns distinct without a
 			// large host buffer.
 			gains := mlx.AddScalar(mlx.MulScalar(mlx.Arange(0, copies, 1, mlx.DTypeFloat32), 1.0/32), 1).AsType(mlx.DTypeBFloat16)
