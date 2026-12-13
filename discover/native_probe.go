@@ -191,6 +191,9 @@ func mergeNativeProbeDevice(dst *nativeProbeDevice, src nativeProbeDevice) {
 	if dst.FreeMemory == 0 {
 		dst.FreeMemory = src.FreeMemory
 	}
+	if dst.DedicatedMemory == 0 {
+		dst.DedicatedMemory = src.DedicatedMemory
+	}
 	if dst.ComputeMajor == 0 && src.ComputeMajor != 0 {
 		dst.ComputeMajor = src.ComputeMajor
 		dst.ComputeMinor = src.ComputeMinor
