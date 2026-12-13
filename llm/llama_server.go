@@ -1501,6 +1501,7 @@ func (s *llamaServerRunner) lastErrMsg() string {
 
 // llamaServerCompletionRequest is the request format for llama-server's POST /completion endpoint.
 type llamaServerCompletionRequest struct {
+	ReturnProgress  bool            `json:"return_progress,omitempty"`
 	Prompt          any             `json:"prompt"`
 	Stream          bool            `json:"stream"`
 	CachePrompt     bool            `json:"cache_prompt"`
@@ -1656,6 +1657,7 @@ type llamaServerMultimodalPrompt struct {
 
 // llamaServerCompletionResponse is the response format from llama-server's /completion endpoint.
 type llamaServerCompletionResponse struct {
+	PromptProgress          *api.PromptProgress    `json:"prompt_progress"`
 	Content                 string                 `json:"content"`
 	Stop                    bool                   `json:"stop"`
 	StopType                string                 `json:"stop_type"`
@@ -1684,9 +1686,10 @@ type llamaServerChatChoice struct {
 }
 
 type llamaServerChatResponse struct {
-	Choices []llamaServerChatChoice `json:"choices"`
-	Timings llamaServerTimings      `json:"timings"`
-	Error   any                     `json:"error"`
+	PromptProgress *api.PromptProgress     `json:"prompt_progress"`
+	Choices        []llamaServerChatChoice `json:"choices"`
+	Timings        llamaServerTimings      `json:"timings"`
+	Error          any                     `json:"error"`
 }
 
 type llamaServerTimings struct {
@@ -1749,6 +1752,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 
 	// Build the llama-server request
 	lsReq := llamaServerCompletionRequest{
+		ReturnProgress:  req.ReturnProgress,
 		Prompt:          prompt,
 		Stream:          true,
 		CachePrompt:     true,
@@ -1890,6 +1894,14 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			var lsResp llamaServerCompletionResponse
 			if err := json.Unmarshal(evt, &lsResp); err != nil {
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
+			}
+			if lsResp.PromptProgress != nil {
+				if req.ReturnProgress {
+					fn(CompletionResponse{PromptProgress: lsResp.PromptProgress})
+				}
+				if lsResp.Content == "" && !lsResp.Stop {
+					continue
+				}
 			}
 
 			// Token repeat detection
@@ -2205,6 +2217,9 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 			if lsResp.Error != nil {
 				return fmt.Errorf("llama-server chat error: %v", lsResp.Error)
 			}
+			if req.ReturnProgress && lsResp.PromptProgress != nil {
+				fn(ChatResponse{PromptProgress: lsResp.PromptProgress})
+			}
 			if len(lsResp.Choices) == 0 {
 				continue
 			}
@@ -2388,6 +2403,9 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 		"presence_penalty":  req.Options.PresencePenalty,
 		"typical_p":         req.Options.TypicalP,
 		"seed":              req.Options.Seed,
+	}
+	if stream && req.ReturnProgress {
+		body["return_progress"] = true
 	}
 	if len(req.Tools) > 0 {
 		body["tools"] = req.Tools

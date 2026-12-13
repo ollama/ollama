@@ -137,6 +137,9 @@ type GenerateRequest struct {
 
 // ChatRequest describes a request sent by [Client.Chat].
 type ChatRequest struct {
+	// ReturnProgress includes prompt evaluation progress in streaming responses when supported by the runner.
+	ReturnProgress bool `json:"return_progress,omitempty"`
+
 	// Model is the model name, as in [GenerateRequest].
 	Model string `json:"model"`
 
@@ -641,9 +644,18 @@ type Logprob struct {
 	TopLogprobs []TokenLogprob `json:"top_logprobs,omitempty"`
 }
 
+// PromptProgress reports the runner's token counts, including cached tokens in Processed.
+type PromptProgress struct {
+	Total     int   `json:"total"`
+	Cache     int   `json:"cache"`
+	Processed int   `json:"processed"`
+	TimeMS    int64 `json:"time_ms"`
+}
+
 // ChatResponse is the response returned by [Client.Chat]. Its fields are
 // similar to [GenerateResponse].
 type ChatResponse struct {
+	PromptProgress *PromptProgress `json:"prompt_progress,omitempty"`
 	// Model is the model name that generated the response.
 	Model string `json:"model"`
 

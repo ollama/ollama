@@ -13,6 +13,21 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestChatPrefillProgress(t *testing.T) {
+	request, err := FromChatRequest(ChatCompletionRequest{
+		Model: "fixture", Stream: true, ReturnProgress: true,
+		Messages: []Message{{Role: "user", Content: "hello"}},
+	})
+	if err != nil || !request.ReturnProgress {
+		t.Fatalf("expected progress opt-in to reach native chat: %v, %v", request, err)
+	}
+	progress := &api.PromptProgress{Total: 120, Cache: 20, Processed: 30}
+	chunks := ToStreamChunks("chatcmpl-fixture", api.ChatResponse{PromptProgress: progress}, true)
+	if len(chunks) != 1 || chunks[0].PromptProgress != progress || chunks[0].Choices == nil || len(chunks[0].Choices) != 0 {
+		t.Fatalf("progress was not forwarded in the chat chunk: %+v", chunks)
+	}
+}
+
 // testArgs creates ToolCallFunctionArguments from a map (convenience function for tests)
 func testArgs(m map[string]any) api.ToolCallFunctionArguments {
 	args := api.NewToolCallFunctionArguments()

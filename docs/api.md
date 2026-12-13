@@ -512,7 +512,43 @@ Advanced parameters (optional):
 - `format`: the format to return a response in. Format can be `json` or a JSON schema.
 - `options`: additional model parameters listed in the documentation for the [Modelfile](./modelfile.mdx#valid-parameters-and-values) such as `temperature`
 - `stream`: if `false` the response will be returned as a single response object, rather than a stream of objects
+- `return_progress`: include prompt evaluation progress in streaming chat responses on supported runners (default: `false`)
 - `keep_alive`: controls how long the model will stay loaded into memory following the request (default: `5m`)
+
+### Prompt evaluation progress
+
+Set `return_progress` and `stream` to `true` to receive progress while llama-server evaluates the prompt. Each progress
+update includes a `prompt_progress` object with four fields:
+
+| Field | Meaning |
+| --- | --- |
+| `total` | Number of tokens in the rendered prompt. |
+| `cache` | Number of prompt tokens already available in the cache. |
+| `processed` | Number of prompt tokens ready so far, including cached tokens. |
+| `time_ms` | Elapsed prompt processing time in milliseconds. |
+
+Use `processed / total` when `total` is positive to display progress. Updates follow the runner's progress events.
+Omitting the flag, disabling streaming, or using a runner without this capability gives the usual chat response.
+
+For native chat:
+
+```shell
+curl -N http://localhost:11434/api/chat -H 'Content-Type: application/json' -d '{
+  "model": "llama3.2",
+  "messages": [{"role": "user", "content": "Explain why the sky is blue."}],
+  "stream": true,
+  "return_progress": true
+}'
+```
+
+A progress line looks like this in the NDJSON stream:
+
+```json
+{"model":"llama3.2","created_at":"2026-01-01T00:00:00Z","message":{"role":"","content":""},"done":false,"prompt_progress":{"total":1024,"cache":512,"processed":768,"time_ms":120}}
+```
+
+Send the same body to `/v1/chat/completions` for server-sent events. Progress comes in chunks with `choices: []`.
+Generated content, the finish reason, and requested usage arrive in the usual chunks.
 
 ### Tool calling
 

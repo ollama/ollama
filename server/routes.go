@@ -3413,6 +3413,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 		thinkingClose, formatFrames := prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
 		err := r.Completion(ctx, llm.CompletionRequest{
+			ReturnProgress:  req.ReturnProgress && (req.Stream == nil || *req.Stream),
 			Prompt:          prompt,
 			Media:           media,
 			Format:          req.Format,
@@ -3429,6 +3430,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			FormatFrames:    formatFrames,
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
+				return
+			}
+			if r.PromptProgress != nil {
+				sendChatPromptProgress(ctx, ch, req.Model, r.PromptProgress)
 				return
 			}
 			res := api.ChatResponse{
@@ -3543,17 +3548,25 @@ func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, 
 	return nativeReq, err
 }
 
+func sendChatPromptProgress(ctx context.Context, ch chan<- any, model string, progress *api.PromptProgress) {
+	select {
+	case ch <- api.ChatResponse{Model: model, CreatedAt: time.Now().UTC(), PromptProgress: progress}:
+	case <-ctx.Done():
+	}
+}
+
 func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time) {
 	truncate := req.Truncate == nil || *req.Truncate
 	nativeReq, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
-		Messages:    msgs,
-		Tools:       req.Tools,
-		Format:      req.Format,
-		Options:     opts,
-		Think:       req.Think,
-		Shift:       req.Shift == nil || *req.Shift,
-		Logprobs:    req.Logprobs,
-		TopLogprobs: req.TopLogprobs,
+		ReturnProgress: req.ReturnProgress && (req.Stream == nil || *req.Stream),
+		Messages:       msgs,
+		Tools:          req.Tools,
+		Format:         req.Format,
+		Options:        opts,
+		Think:          req.Think,
+		Shift:          req.Shift == nil || *req.Shift,
+		Logprobs:       req.Logprobs,
+		TopLogprobs:    req.TopLogprobs,
 	}, truncate)
 	if err != nil {
 		slog.Error("chat template prompt error", "error", err)
@@ -3594,6 +3607,10 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		defer close(ch)
 
 		err := r.Chat(c.Request.Context(), nativeReq, func(r llm.ChatResponse) {
+			if r.PromptProgress != nil {
+				sendChatPromptProgress(c.Request.Context(), ch, req.Model, r.PromptProgress)
+				return
+			}
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
