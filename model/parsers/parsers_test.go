@@ -87,6 +87,7 @@ func TestThinkingClose(t *testing.T) {
 		{parser: "qwen3-vl-thinking", lastMessage: contentPrefill},
 		{parser: "qwen3-vl-instruct", think: think(true)},
 		{parser: "deepseek3", think: think(true), want: thinkTag},
+		{parser: "deepseek3", think: think(true), lastMessage: toolResponse},
 		{parser: "deepseek3"},
 		{parser: "cogito", think: think(true), want: thinkTag},
 		{parser: "cogito", think: think(true), tools: []api.Tool{tool}},
