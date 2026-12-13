@@ -12,18 +12,23 @@ import (
 // four-head score tensor. This kernel reads that score tensor once, does the
 // ReLU head-sum in registers, and selects the top blocks directly.
 //
-// Each block's score is packed with its index into one 64-bit key: the fp32
-// bit pattern of the non-negative ReLU head-sum, divided exactly as the
-// graph path divides it, above the one's-complement of the block index. Positive fp32 bit patterns compare as unsigned integers, so
-// descending key order is descending score with the lower index first among
-// equal scores — the same stable order MLX's merge sort leaves the stock
-// path with. Keys are unique, and the selection is a pair of binary searches
-// over the key space (the score bits, then the index bits of the boundary
-// score) followed by a collection pass, all over per-thread registers: the
-// selected set and its order are exact, not sampled.
+// Each block's rank is packed with its index into one 64-bit key, the rank
+// above the one's-complement of the block index, so descending key order is
+// descending rank with the lower index first among equal ranks — the same
+// stable order MLX's merge sort leaves the stock path with. The ranks order
+// blocks as the stock path's sort of the negated, masked head-sums does:
+//   - a visible block ranks two plus the fp32 bits of its non-negative ReLU
+//     head-sum, divided exactly as the graph path divides it (non-negative
+//     fp32 bit patterns compare as unsigned integers);
+//   - a block outside the query's history ranks one, as its -MaxFloat mask
+//     sorts after every score, and is written back as the stock path's -1;
+//   - a visible block with a NaN head score ranks zero: MLX's ReLU keeps NaN
+//     and its sort places NaN after every number.
 //
-// A query that cannot see budget/ratio blocks keeps pad keys — the stock
-// path's -1 slots — which sort last and are written back as -1.
+// Keys are unique, and the selection is a pair of binary searches over the
+// key space (the ranks, then the index bits of the boundary rank) followed
+// by a collection pass, all over per-thread registers: the selected set and
+// its order are exact, not sampled.
 
 const (
 	// qsaSelectTopK is the compiled selection width, the model's
@@ -103,8 +108,8 @@ var qsaSelectKernel = mlx.NewKernel(mlx.KernelSpec{
 #include <metal_simdgroup>
 using namespace metal;
 
-// Count the real keys whose score bits are at least bound, over the calling
-// thread's registers. Every probe costs two barriers: the warp partials,
+// Count the keys whose rank is at least bound, over the calling thread's
+// registers. Every probe costs two barriers: the warp partials,
 // then the total the next probe and the loop bounds read. All callers probe
 // uniformly, so the barriers are legal.
 template <int Keys>
@@ -135,11 +140,11 @@ using namespace metal;
 
 constexpr int Threads = 256;
 constexpr int Warps = 8;
-// One block's score and index packed into a unique key: the fp32 bits of the
-// non-negative ReLU head-sum above the one's-complement of the block index,
-// so descending key order is descending score with lower index first among
-// ties. Blocks count at most 256*KeysPerThread, well inside the 21 index
-// bits, and a real key is never zero: only the pad is.
+// One block's rank and index packed into a unique key: the rank above the
+// one's-complement of the block index, so descending key order is
+// descending rank with lower index first among ties. Blocks count at most
+// 256*KeysPerThread, well inside the 21 index bits, so a block's key is never
+// zero: only an unused register slot's is.
 constexpr int IndexBits = 21;
 constexpr uint IndexMask = (1u << IndexBits) - 1;
 
@@ -177,21 +182,26 @@ uint myBits = 0;
   for (int k = 0; k < KeysPerThread; ++k) {
     const int block = tid + k * Threads;
     key[k] = 0;
-    if (k >= perThread || block >= visible) continue;
-    float sum = 0.0f;
-    for (int h = 0; h < heads; ++h) {
-      const float s = base[h * scores_strides[1] + block * blockStride];
-      sum += s > 0.0f ? s : 0.0f;
+    if (k >= perThread || block >= blocks) continue;
+    uint rank = 1;
+    if (block < visible) {
+      // The ReLU keeps NaN, as MLX's does, so one check covers the heads.
+      float sum = 0.0f;
+      for (int h = 0; h < heads; ++h) {
+        const float s = base[h * scores_strides[1] + block * blockStride];
+        sum += s <= 0.0f ? 0.0f : s;
+      }
+      const float score = sum / float(divisor);
+      rank = isnan(score) ? 0 : as_type<uint>(score) + 2;
     }
-    const uint bits = as_type<uint>(sum / float(divisor));
-    key[k] = ((uint64_t)bits) << IndexBits | (uint64_t)(IndexMask - block);
-    myBits = metal::max(myBits, bits);
+    key[k] = ((uint64_t)rank) << IndexBits | (uint64_t)(IndexMask - block);
+    myBits = metal::max(myBits, rank);
   }
 }
 
-// The boundary score: the largest bits with at least TopK real keys at or
-// above them. A query that cannot see TopK blocks keeps lo at zero and the
-// later passes fall through to its pad tail.
+// The boundary rank: the largest rank with at least TopK keys at or above
+// it. Every block holds a key and there are more blocks than TopK, so rank
+// zero always qualifies.
 myBits = simd_max(myBits);
 if (lane == 0) partials[warp] = myBits;
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -216,10 +226,8 @@ while (lo + 1 < hi) {
 const uint boundaryBits = uint(lo);
 const uint above = qsaSelectCount<KeysPerThread>(key, true, boundaryBits + 1, 0, lane, warp, tid, partials, &total);
 
-// The index cut inside the boundary score: the need-th largest index
-// complement among the keys at that score. With no keys left above, or a
-// query short of TopK visible blocks, the cut stays at zero and collection
-// takes every remaining key.
+// The index cut inside the boundary rank: the need-th largest index
+// complement among the keys at that rank.
 uint need = 0;
 uint indexCut = 0;
 if (above < TopK) {
@@ -242,9 +250,8 @@ if (above < TopK) {
   indexCut = uint(lo);
 }
 
-// Collect exactly the selected keys: everything above the boundary score
-// plus the boundary score's top indexes. The list starts padded so a query
-// short of TopK visible blocks keeps its -1 tail.
+// Collect exactly the selected keys: everything above the boundary rank
+// plus the boundary rank's top indexes.
 for (int i = tid; i < TopK; i += Threads) list[i] = 0;
 if (tid == 0) atomic_store_explicit(&slot, 0, memory_order_relaxed);
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -259,9 +266,9 @@ for (int k = 0; k < KeysPerThread; ++k) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-// Bitonic sort ascending: the pads and the lowest scores land first, so the
-// write-back walks the list from the far end to emit descending score
-// order with the lowest index first among ties.
+// Bitonic sort ascending: the lowest ranks land first, so the write-back
+// walks the list from the far end to emit descending rank order with the
+// lowest index first among ties.
 for (int size = 2; size <= TopK; size <<= 1) {
   for (int stride = size >> 1; stride >= 1; stride >>= 1) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -285,7 +292,7 @@ const int length = int(scores_shape[2]);
 for (int i = tid; i < TopK; i += Threads) {
   const uint64_t k = list[TopK - 1 - i];
   ((device int*)selected)[(size_t)(batch * length + position) * TopK + i] =
-      k == 0 ? -1 : int(IndexMask - uint(k & IndexMask));
+      (k >> IndexBits) == 1 ? -1 : int(IndexMask - uint(k & IndexMask));
 }
 `},
 })

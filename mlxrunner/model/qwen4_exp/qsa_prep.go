@@ -36,7 +36,7 @@ func qsaPrep(qg, k, v, index, cos, sin, qWeight, kWeight, indexQWeight *mlx.Arra
 	ropeDim := int(cfg.RopeDim)
 	if headDim != 256 || indexDim != 128 || ropeDim != 64 ||
 		qg.Dim(2) != heads*2*headDim || k.Size() != rows*kvHeads*headDim || v.Size() != rows*kvHeads*headDim ||
-		index.Size() < rows*(indexHeads+indexKVHeads)*indexDim || index.Dim(index.NumDims()-1) < (indexHeads+indexKVHeads)*indexDim ||
+		index.Dim(index.NumDims()-1) < (indexHeads+indexKVHeads)*indexDim || index.Size() != rows*index.Dim(index.NumDims()-1) ||
 		cos.Size() != rows*ropeDim || sin.Size() != rows*ropeDim ||
 		k.DType() != qg.DType() || v.DType() != qg.DType() || index.DType() != qg.DType() ||
 		cos.DType() != qg.DType() || sin.DType() != qg.DType() ||

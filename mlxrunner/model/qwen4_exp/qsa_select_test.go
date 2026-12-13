@@ -25,6 +25,8 @@ type qsaSelectCase struct {
 	alphabet float64
 	// bf16 rounds the drawn scores to bf16, as the model's real inputs are.
 	bf16 bool
+	// nanRate is the chance each head score is NaN.
+	nanRate float64
 }
 
 // qsaSelectScores draws the raw per-head score tensor [B, heads, L, blocks]
@@ -39,6 +41,9 @@ func qsaSelectScores(tc qsaSelectCase, random *rand.Rand) (scores4, ends *mlx.Ar
 			values[i] = float32(random.IntN(64) / 8.0)
 		default:
 			values[i] = float32(tc.alphabet) * float32(random.IntN(5))
+		}
+		if tc.nanRate > 0 && random.Float64() < tc.nanRate {
+			values[i] = float32(math.NaN())
 		}
 	}
 	scores4 = mlx.FromValues(values, tc.batch, tc.heads, tc.L, tc.blocks)
@@ -76,7 +81,9 @@ func qsaSelectStock(scores4, ends *mlx.Array, selectedCount, ratio int) *mlx.Arr
 // TestQSASelectBlocksMatchesStock checks the fused selection against the
 // graph path element for element: the selected set and its order are exact,
 // including queries that cannot see a full budget of blocks, exact score
-// ties, and bf16-valued scores like the model's real inputs.
+// ties, bf16-valued scores like the model's real inputs, and NaN head scores,
+// which the stock sort ranks below every other block, even when it has to
+// select them.
 func TestQSASelectBlocksMatchesStock(t *testing.T) {
 	for _, tc := range []qsaSelectCase{
 		{name: "continuous", batch: 1, offsets: []int32{3000}, L: 32, blocks: 1024, heads: 4},
@@ -87,6 +94,8 @@ func TestQSASelectBlocksMatchesStock(t *testing.T) {
 		{name: "one_head", batch: 1, offsets: []int32{1200}, L: 16, blocks: 1024, heads: 1},
 		{name: "tied", batch: 1, offsets: []int32{2600}, L: 16, blocks: 1024, heads: 4, alphabet: 0.5},
 		{name: "bf16_scores", batch: 1, offsets: []int32{2600}, L: 16, blocks: 2048, heads: 4, bf16: true},
+		{name: "nan_scores", batch: 1, offsets: []int32{2600}, L: 16, blocks: 1024, heads: 4, alphabet: 0.5, nanRate: 0.01},
+		{name: "mostly_nan", batch: 1, offsets: []int32{2400}, L: 16, blocks: 1024, heads: 4, nanRate: 0.5},
 	} {
 		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
 			if !mlx.MetalIsAvailable() {

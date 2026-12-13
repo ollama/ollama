@@ -110,8 +110,9 @@ func qsaDeclineValues(n int) *mlx.Array {
 }
 
 // TestQSAPrepDeclines checks the prep launch's input predicates: a query/gate
-// projection of the wrong rank and a key projection too small for the model's
-// KV heads must decline, leaving the graph path.
+// projection of the wrong rank, a key projection too small for the model's
+// KV heads and an indexer projection with fewer rows than the queries must
+// decline, leaving the graph path.
 func TestQSAPrepDeclines(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
@@ -143,6 +144,13 @@ func TestQSAPrepDeclines(t *testing.T) {
 		}
 		if prep(qgFlat, qsaDeclineValues(256).Reshape(1, 1, 256)) {
 			t.Fatal("prep launch took keys too small for the KV heads")
+		}
+		// One row of a double-width indexer projection holds as many values as
+		// two rows need, but the kernel strides rows by the projection's width.
+		rows2 := func(n int) *mlx.Array { return qsaDeclineValues(2*n).Reshape(1, 2, n) }
+		if _, ok := qsaPrep(rows2(16*512), rows2(2*256), rows2(2*256), qsaDeclineValues(1280).Reshape(1, 1, 1280),
+			qsaDeclineValues(128), qsaDeclineValues(128), qWeight, kWeight, indexWeight, cfg); ok {
+			t.Fatal("prep launch took an indexer projection with fewer rows than the queries")
 		}
 	})
 }
