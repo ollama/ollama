@@ -391,6 +391,30 @@ func TestFunctionGemmaParser(t *testing.T) {
 			},
 			expectedText: "Some text here",
 		},
+		{
+			name: "interleaved_prose_and_calls_single_chunk",
+			chunks: []string{
+				"<start_function_call>call:first{}<end_function_call>" +
+					"Next call:<start_function_call>call:second{}<end_function_call>",
+			},
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Index:     0,
+						Name:      "first",
+						Arguments: api.NewToolCallFunctionArguments(),
+					},
+				},
+				{
+					Function: api.ToolCallFunction{
+						Index:     1,
+						Name:      "second",
+						Arguments: api.NewToolCallFunctionArguments(),
+					},
+				},
+			},
+			expectedText: "Next call:",
+		},
 	}
 
 	for _, tt := range tests {
