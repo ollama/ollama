@@ -66,7 +66,11 @@ MinVersion=10.0.10240
 ; MinVersion=10.0.18362
 
 ; quiet...
-DisableDirPage=yes
+; Allow picking the install destination during an interactive install
+; (the default remains %LOCALAPPDATA%\Programs\Ollama). Silent installs,
+; including in-app upgrades, automatically skip this page and keep the
+; previously chosen location; the /DIR= command line parameter overrides it.
+DisableDirPage=no
 DisableFinishedPage=yes
 DisableReadyMemo=yes
 DisableReadyPage=yes
