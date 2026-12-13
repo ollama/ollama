@@ -148,6 +148,43 @@ func TestCohereParsePrefillContinuation(t *testing.T) {
 	}
 }
 
+func TestCohereParseEmptyAssistantPrefillContinuation(t *testing.T) {
+	// An empty final assistant message still makes the renderer leave an open
+	// <|START_TEXT|> for continuation, so the parser must start in content
+	// mode rather than treating the continuation as thinking.
+	p := &CohereParser{}
+	last := &api.Message{Role: "assistant", Content: ""}
+	p.Init(nil, last, nil)
+
+	content, thinking, _ := cohereAddAll(t, p, []string{"42<|END_TEXT|>"})
+	if thinking != "" {
+		t.Errorf("thinking = %q", thinking)
+	}
+	if content != "42" {
+		t.Errorf("content = %q", content)
+	}
+}
+
+func TestCohereParseAssistantToolCallNotPrefill(t *testing.T) {
+	// A final assistant message with tool calls is rendered as a closed action
+	// block followed by the thinking prompt, so the parser must not treat the
+	// continuation as prefilled content.
+	p := &CohereParser{}
+	last := &api.Message{
+		Role:      "assistant",
+		ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "t"}}},
+	}
+	p.Init(nil, last, nil)
+
+	content, thinking, _ := cohereAddAll(t, p, []string{"plan<|END_THINKING|><|START_TEXT|>answer<|END_TEXT|>"})
+	if thinking != "plan" {
+		t.Errorf("thinking = %q", thinking)
+	}
+	if content != "answer" {
+		t.Errorf("content = %q", content)
+	}
+}
+
 func TestCohereParserRegistered(t *testing.T) {
 	p := ParserForName("cohere")
 	if p == nil {
