@@ -20,14 +20,6 @@ func entryHasExpandableOutput(entry chatEntry) bool {
 		(entry.role == "compaction_summary" && strings.TrimSpace(entry.content) != "")
 }
 
-func entryHasToolOutputMode(entry chatEntry) bool {
-	return (entry.role == "tool" && (isToolActiveStatus(entry.status) || isToolResultStatus(entry.status) || entry.content != "" || len(entry.tools) > 0)) ||
-		(entry.role == "tool_group" && len(entry.tools) > 0) ||
-		(entry.role == "compaction_summary" && strings.TrimSpace(entry.content) != "") ||
-		(entry.role == "review" && strings.TrimSpace(entry.content) != "") ||
-		(entry.role == "thinking" && strings.TrimSpace(entry.content) != "")
-}
-
 func renderToolResultLines(entry chatEntry, width int) []string {
 	lines := wrapChatText(toolStatusLine(entry), width)
 	if !entry.expanded {
@@ -82,7 +74,7 @@ func boldToolInvocationName(label string) string {
 
 func renderToolOutputLines(entry chatEntry, output string, width int) []string {
 	output = stripInternalToolTruncationMarkers(output)
-	output = truncateCtrlOToolOutput(output)
+	output = truncateToolPreview(output)
 	if looksLikeUnifiedDiff(output) {
 		return splitRenderedBody(renderDiffForView(output, width))
 	}
@@ -99,12 +91,12 @@ func styleLines(lines []string, style lipgloss.Style) []string {
 	return lines
 }
 
-func truncateCtrlOToolOutput(output string) string {
+func truncateToolPreview(output string) string {
 	runes := []rune(output)
-	if len(runes) <= maxCtrlOToolOutputRunes {
+	if len(runes) <= maxToolPreviewRunes {
 		return output
 	}
-	return string(runes[:maxCtrlOToolOutputRunes-3]) + "..."
+	return string(runes[:maxToolPreviewRunes-3]) + "..."
 }
 
 func stripInternalToolTruncationMarkers(output string) string {
@@ -178,10 +170,6 @@ func diffLineStyle(line string) lipgloss.Style {
 	default:
 		return chatToolStyle
 	}
-}
-
-func isToolActiveStatus(status agent.ToolStatus) bool {
-	return status == agent.ToolStatusRunning
 }
 
 func isToolResultStatus(status agent.ToolStatus) bool {

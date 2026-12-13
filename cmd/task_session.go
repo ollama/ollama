@@ -167,7 +167,10 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		defer cancel()
 		t.sessionCtx = ctx
 		t.refreshModels(installed)
-		return chatui.Run(ctx, t.state(), t.conversation.prompt, t.execute)
+		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
+			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap, HideThinking: t.opts.HideThinking,
+		}}
+		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
@@ -273,8 +276,10 @@ func (t *taskSession) loadSkills() {
 	t.skills, _ = agent.LoadDefaultSkills(t.dir)
 	if t.skills != nil {
 		var reserved []string
-		for _, cmd := range t.commandMetadata() {
-			reserved = append(reserved, strings.TrimPrefix(cmd.Name, "/"))
+		for _, cmd := range t.commands() {
+			for _, name := range append([]string{cmd.Name}, cmd.Aliases...) {
+				reserved = append(reserved, strings.TrimPrefix(name, "/"))
+			}
 		}
 		t.skills.ExcludeNames(reserved)
 	}
@@ -332,31 +337,44 @@ func (t *taskSession) resolveReviewer(ctx context.Context, name string) (string,
 	return id, nil
 }
 
-func (t *taskSession) setMode(mode string) {
-	t.off = mode == "off"
+func approvalMode(mode string) (agent.ApprovalMode, bool) {
 	switch mode {
+	case "ask":
+		return agent.ApprovalModeReview, true
 	case "auto":
-		t.approvals.SetMode(agent.ApprovalModeAuto)
+		return agent.ApprovalModeAuto, true
 	case "full":
-		t.approvals.SetMode(agent.ApprovalModeFull)
+		return agent.ApprovalModeFull, true
 	default:
-		t.approvals.SetMode(agent.ApprovalModeReview)
+		return agent.ApprovalModeReview, false
 	}
 }
 
-func (t *taskSession) state() chatui.State {
-	s := chatui.State{
+func (t *taskSession) setMode(mode string) {
+	t.off = mode == "off"
+	value, _ := approvalMode(mode)
+	t.approvals.SetMode(value)
+}
+
+func (t *taskSession) state() chatui.SessionState {
+	s := chatui.SessionState{
 		Model: agent.InteractiveModelID(t.opts.Model, t.cloud), Dir: t.dir, Context: t.window,
-		History: t.history, Verbose: t.verbose, MultiModal: t.opts.MultiModal, WordWrap: t.opts.WordWrap,
-		HideThinking: t.opts.HideThinking, SuppressThinking: t.suppressThinking,
-		Commands: t.commandMetadata(),
+		MultiModal:       t.opts.MultiModal,
+		SuppressThinking: t.suppressThinking,
+		Commands:         t.commands(),
+	}
+	if t.opts.Think != nil {
+		s.ThinkingEffort = fmt.Sprint(t.opts.Think.Value)
 	}
 	if t.enabled() {
 		s.Permissions = &t.approvals
 		s.Reviewer = t.reviewer()
 		if t.skills != nil {
 			for _, sk := range t.skills.List() {
-				s.Commands = append(s.Commands, chatui.Command{Name: "/" + sk.Name, Description: sk.Description})
+				s.Commands = append(s.Commands, chatui.Command{Name: "/" + sk.Name, Description: sk.Description, Resolve: func(name, arg string) chatui.Invocation {
+					skill := strings.TrimPrefix(name, "/")
+					return chatui.Skill{Name: skill, Prompt: skillPrompt(skill, arg)}
+				}})
 			}
 		}
 	}
@@ -366,17 +384,21 @@ func (t *taskSession) state() chatui.State {
 const cloudReviewNotice = "Cloud review sends your request and proposed actions, including tool arguments, to Ollama Cloud."
 
 func (t *taskSession) privacy() string {
+	return taskPrivacy(t.cloud, t.enabled(), t.approvals.Mode() == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(t.reviewer()), t.web && t.cloudEnabled)
+}
+
+func taskPrivacy(cloud, tools, review, web bool) string {
 	var lines []string
-	if t.cloud {
+	if cloud {
 		lines = append(lines, "Cloud chat sends the conversation, attachments and tool results to Ollama Cloud.")
-		if t.enabled() {
+		if tools {
 			lines = append(lines, "The system prompt can include project instructions and skill descriptions.")
 		}
 	}
-	if t.enabled() && t.approvals.Mode() == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(t.reviewer()) {
+	if tools && review {
 		lines = append(lines, cloudReviewNotice)
 	}
-	if t.enabled() && t.web && t.cloudEnabled {
+	if tools && web {
 		lines = append(lines, "Web tools send queries and URLs to Ollama Cloud when used.")
 	}
 	if len(lines) == 0 {

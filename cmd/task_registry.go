@@ -2,148 +2,242 @@ package cmd
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"github.com/ollama/ollama/agent"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
+	"github.com/ollama/ollama/internal/modelref"
 )
-
-type taskCommand struct {
-	name, description  string
-	aliases, arguments []string
-	picker             func(string) (chatui.Picker, error)
-	pickerArg          string
-	local              chatui.LocalCommand
-	apply              func(*chatui.State, string) bool
-	run                func(context.Context, string, string) (chatui.Reply, error)
-}
 
 var (
 	showFields = []string{"info", "license", "modelfile", "parameters", "system", "template", "prompt", "privacy"}
 	showHelp   = "/show " + strings.Join(showFields, " | ")
 )
 
-func (t *taskSession) commands() []taskCommand {
-	return []taskCommand{
-		{name: "/help", aliases: []string{"/?"}, description: "Show commands", run: t.commandHelp},
-		{name: "/model", description: "Switch models and keep the conversation", picker: t.modelPicker, run: t.commandModel},
-		{name: "/local", description: "Choose a local model", picker: t.modelPicker, run: t.commandModel},
-		{name: "/cloud", description: "Choose a cloud model", picker: t.modelPicker, run: t.commandModel},
-		{
-			name: "/reviewer", description: "Set permissions or choose a reviewer", run: t.commandReviewer, apply: applyApprovalMode,
-			arguments: []string{"model", "ask", "auto", "full", "default"},
-			picker:    t.reviewerPicker, pickerArg: "model",
-		},
-		{name: "/clear", aliases: []string{"/new"}, description: "Clear this conversation", run: t.commandClear},
-		{name: "/compact", description: "Summarize older messages", run: t.commandCompact},
-		{name: "/think", description: "Set thinking mode", picker: t.thinkPicker, run: t.commandThink},
-		{name: "/tools", description: "Toggle tools", arguments: []string{"on", "off"}, run: t.commandTools},
-		{name: "/system", description: "Show or toggle the built-in prompt", arguments: []string{"on", "off"}, run: t.commandSystem},
-		{name: "/prompt", description: "Inspect the request and tools", run: t.commandPrompt},
-		{name: "/copy", description: "Copy the last answer", local: chatui.CopyAnswer},
-		{name: "/save", description: "Save this conversation as a model", run: t.commandSave},
-		{name: "/load", description: "Load a saved conversation", picker: t.modelPicker, run: t.commandModel},
-		{name: "/list", description: "List models", run: t.commandList},
-		{name: "/show", description: "Show model details", arguments: showFields, run: t.commandShow},
-		{
-			name: "/set", description: "Change settings", run: t.commandSet, apply: applyDisplaySetting,
-			arguments: []string{
-				"system", "parameter", "format json", "noformat", "verbose", "quiet",
-				"history", "nohistory", "wordwrap", "nowordwrap", "think", "nothink", "tools on", "tools off",
-			},
-		},
-		{name: "/skills", description: "List or import skills", arguments: []string{"import codex", "import claude"}, run: t.commandSkills},
-		{name: "/web", description: "Manage web tools", arguments: []string{"on", "off"}, run: t.commandWeb},
-		{name: "/hotkeys", description: "Show keyboard shortcuts", run: t.commandHotkeys},
-		{name: "/bye", aliases: []string{"/exit", "/quit"}, description: "Exit Ollama", local: chatui.Quit},
+type (
+	taskHandler  func(context.Context, string, string) (chatui.Result, error)
+	taskResolver = func(string, string) chatui.Invocation
+)
+
+func work(handler taskHandler) taskResolver {
+	return func(name, arg string) chatui.Invocation {
+		return chatui.Work{Run: func(ctx context.Context) (chatui.Result, error) {
+			return handler(ctx, name, arg)
+		}}
 	}
 }
 
-func applyApprovalMode(s *chatui.State, arg string) bool {
-	if s.Permissions == nil {
-		return false
-	}
-	switch arg {
-	case "ask":
-		s.Permissions.SetMode(agent.ApprovalModeReview)
-	case "auto":
-		s.Permissions.SetMode(agent.ApprovalModeAuto)
-	case "full":
-		s.Permissions.SetMode(agent.ApprovalModeFull)
-	default:
-		return false
-	}
-	return true
+func picker(open func(string) (chatui.Picker, error), invocation string) chatui.Work {
+	return chatui.Work{Picker: true, Run: func(context.Context) (chatui.Result, error) {
+		result, err := open(invocation)
+		return chatui.Result{Action: result}, err
+	}}
 }
 
-func applyDisplaySetting(s *chatui.State, arg string) bool {
-	switch arg {
-	case "verbose", "quiet":
-		s.Verbose = arg == "verbose"
-	case "history", "nohistory":
-		s.History = arg == "history"
-	case "wordwrap", "nowordwrap":
-		s.WordWrap = arg == "wordwrap"
-	default:
-		return false
-	}
-	return true
+func textResult(text string) chatui.Local {
+	return chatui.Local{Run: func(chatui.Snapshot) chatui.Result { return chatui.Result{Text: text} }}
 }
 
-func (c taskCommand) pickerCommand(name string) string {
-	if c.picker == nil {
-		return ""
-	}
-	if c.pickerArg == "" {
-		return name
-	}
-	return name + " " + c.pickerArg
+func localAction(action chatui.ReplyAction) chatui.Local {
+	return chatui.Local{Run: func(chatui.Snapshot) chatui.Result { return chatui.Result{Action: action} }}
 }
 
-func (t *taskSession) commandMetadata() []chatui.Command {
-	commands := t.commands()
-	out := make([]chatui.Command, 0, len(commands))
-	for _, c := range commands {
-		item := chatui.Command{Name: c.name, Description: c.description, Arguments: c.arguments, Local: c.local, Picker: c.pickerCommand(c.name), Apply: c.apply}
-		out = append(out, item)
-		for _, alias := range c.aliases {
-			item.Name = alias
-			item.Picker = c.pickerCommand(alias)
-			out = append(out, item)
+func (t *taskSession) commands() chatui.Catalog {
+	// Resolve runs on the UI thread. Capture model capabilities and read-only
+	// command output here, while the session belongs to the worker.
+	efforts := t.thinkingArguments()
+	setUsage := t.setUsage()
+	model := func(name, arg string) chatui.Invocation {
+		if arg == "" {
+			return picker(t.modelPicker, name)
 		}
+		return work(t.commandModel)(name, arg)
 	}
-	return out
-}
-
-func (t *taskSession) commandHelp(_ context.Context, _, arg string) (chatui.Reply, error) {
-	switch strings.TrimPrefix(arg, "/") {
-	case "set":
-		text, err := t.set("")
-		return chatui.Reply{Text: text}, err
-	case "show":
-		return chatui.Reply{Text: showHelp}, nil
-	case "shortcuts", "shortcut":
-		return chatui.Reply{Text: hotkeys}, nil
+	return chatui.Catalog{
+		{Name: "/help", Aliases: []string{"/?"}, Description: "Show commands", Resolve: helpRoute(setUsage)},
+		{Name: "/model", Description: "Switch models and keep the conversation", Resolve: model},
+		{Name: "/local", Description: "Choose a local model", Resolve: model},
+		{Name: "/cloud", Description: "Choose a cloud model", Resolve: model},
+		{
+			Name: "/reviewer", Description: "Set permissions or choose a reviewer", Arguments: []string{"model", "ask", "auto", "full", "default"},
+			Resolve: t.reviewerRoute(),
+		},
+		{Name: "/clear", Aliases: []string{"/new"}, Description: "Clear this conversation", Resolve: withoutArgs(work(t.commandClear))},
+		{Name: "/compact", Description: "Summarize older messages", Resolve: withoutArgs(work(t.commandCompact))},
+		{Name: "/think", Description: "Show thinking or set model effort", Arguments: efforts, Resolve: func(name, arg string) chatui.Invocation {
+			return chatui.ThinkingSettings(name, arg, efforts)
+		}},
+		{Name: "/tools", Description: "Toggle tools", Arguments: []string{"on", "off"}, Resolve: work(t.commandTools)},
+		{Name: "/system", Description: "Show or toggle the built-in prompt", Arguments: []string{"on", "off"}, Resolve: work(t.commandSystem)},
+		{Name: "/prompt", Description: "Inspect the request and tools", Resolve: withoutArgs(work(t.commandPrompt))},
+		{Name: "/copy", Description: "Copy the last answer", Resolve: withoutArgs(func(_, _ string) chatui.Invocation { return localAction(chatui.CopyAnswer{}) })},
+		{Name: "/save", Description: "Save this conversation as a model", Resolve: work(t.commandSave)},
+		{Name: "/load", Description: "Load a saved conversation", Resolve: model},
+		{Name: "/list", Description: "List models", Resolve: work(t.commandList)},
+		{Name: "/show", Description: "Show model details", Arguments: showFields, Resolve: t.showRoute()},
+		{Name: "/set", Description: "Change settings", Arguments: []string{
+			"system", "parameter", "format json", "noformat", "verbose", "quiet",
+			"history", "nohistory", "wordwrap", "nowordwrap", "think", "nothink", "tools on", "tools off",
+		}, Resolve: t.setRoute(setUsage)},
+		{Name: "/skills", Description: "List or import skills", Arguments: []string{"import codex", "import claude"}, Resolve: readOrWork(t.skillList(), t.commandSkills)},
+		{Name: "/web", Description: "Manage web tools", Arguments: []string{"on", "off"}, Resolve: readOrWork(webStatus(t.web), t.commandWeb)},
+		{Name: "/hotkeys", Description: "Show keyboard shortcuts", Resolve: func(_, _ string) chatui.Invocation { return textResult(hotkeys) }},
+		{Name: "/bye", Aliases: []string{"/exit", "/quit"}, Description: "Exit Ollama", Resolve: withoutArgs(func(_, _ string) chatui.Invocation {
+			return chatui.Local{IdleOnly: true, Run: func(chatui.Snapshot) chatui.Result { return chatui.Result{Action: chatui.Exit{}} }}
+		})},
 	}
-	var b strings.Builder
-	for _, c := range t.commands() {
-		names := strings.Join(append([]string{c.name}, c.aliases...), " ")
-		fmt.Fprintf(&b, "%-18s  %s\n", names, c.description)
-	}
-	return chatui.Reply{Text: strings.TrimSuffix(b.String(), "\n")}, nil
 }
 
-func (t *taskSession) commandHotkeys(context.Context, string, string) (chatui.Reply, error) {
-	return chatui.Reply{Text: hotkeys}, nil
-}
-
-func (t *taskSession) commandShow(_ context.Context, _, arg string) (chatui.Reply, error) {
-	text, err := t.show(arg)
-	return chatui.Reply{Text: text}, err
-}
-
-func (t *taskSession) commandSet(_ context.Context, _, arg string) (chatui.Reply, error) {
+func (t *taskSession) commandSet(_ context.Context, _, arg string) (chatui.Result, error) {
 	text, err := t.set(arg)
-	return chatui.Reply{Text: text}, err
+	return chatui.Result{Text: text}, err
+}
+
+const reviewerUsage = "/reviewer ask | auto | full | model <name> | default"
+
+func reviewerStatus(mode, effective agent.ApprovalMode, reviewer string, usage bool) string {
+	text := "Approval mode: " + effective.String()
+	if effective == agent.ApprovalModeAuto || usage && reviewer != "" {
+		text += " · reviewer " + reviewer
+	} else if effective == agent.ApprovalModeReview && mode == agent.ApprovalModeAuto {
+		text += " · Auto resumes when a reviewer is available"
+	}
+	if usage {
+		text += "\n" + reviewerUsage
+	}
+	return text
+}
+
+func (t *taskSession) reviewerStatus() string {
+	r := t.reviewer()
+	return reviewerStatus(t.approvals.Mode(), t.approvals.EffectiveMode(r != ""), r, false)
+}
+
+func helpRoute(setUsage string) taskResolver {
+	return func(_, arg string) chatui.Invocation {
+		switch strings.TrimPrefix(arg, "/") {
+		case "set":
+			return textResult(setUsage)
+		case "show":
+			return textResult(showHelp)
+		case "shortcuts", "shortcut":
+			return textResult(hotkeys)
+		}
+		return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result { return chatui.Result{Text: s.Help} }}
+	}
+}
+
+func (t *taskSession) reviewerRoute() taskResolver {
+	enabled := t.enabled()
+	disabledStatus := reviewerStatus(t.approvals.Mode(), t.approvals.EffectiveMode(t.reviewer() != ""), t.reviewer(), true)
+	return func(name, arg string) chatui.Invocation {
+		switch arg {
+		case "":
+			return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
+				if enabled {
+					return chatui.Result{Text: reviewerStatus(s.Mode, s.EffectiveMode, s.Reviewer, true)}
+				}
+				return chatui.Result{Text: disabledStatus}
+			}}
+		case "model":
+			return picker(t.reviewerPicker, name+" model")
+		case "cycle":
+			if !enabled {
+				return localAction(chatui.Notice("tools are off"))
+			}
+			cycle := localAction(chatui.CyclePermissions{})
+			cycle.IdleOnly = true
+			return cycle
+		}
+		if mode, ok := approvalMode(arg); ok {
+			if enabled {
+				return localAction(chatui.PermissionMode(mode))
+			}
+			return chatui.Work{Run: func(context.Context) (chatui.Result, error) {
+				t.setMode(arg)
+				return chatui.Result{Text: t.reviewerStatus()}, nil
+			}}
+		}
+		key, value := chatui.SplitCommand(arg)
+		if arg == "default" || key == "model" && value == "default" {
+			return chatui.Work{Run: func(context.Context) (chatui.Result, error) {
+				t.override = ""
+				return chatui.Result{Text: t.reviewerStatus()}, nil
+			}}
+		}
+		if key == "model" && len(strings.Fields(value)) == 1 {
+			return chatui.Work{Run: func(ctx context.Context) (chatui.Result, error) { return t.chooseReviewer(ctx, value) }}
+		}
+		return localAction(chatui.Notice(reviewerUsage))
+	}
+}
+
+func (t *taskSession) showRoute() taskResolver {
+	fields := t.modelFields()
+	cloud, enabled, web := t.cloud, t.enabled(), t.web && t.cloudEnabled
+
+	return func(name, arg string) chatui.Invocation {
+		switch arg {
+		case "prompt":
+			return work(t.commandSystem)(name, "")
+		case "privacy":
+			return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
+				return chatui.Result{Text: taskPrivacy(cloud, enabled, s.Mode == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(s.Reviewer), web)}
+			}}
+		}
+		if result, ok := fields[arg]; ok {
+			return result
+		}
+		return textResult(showHelp)
+	}
+}
+
+func (t *taskSession) setRoute(setUsage string) taskResolver {
+	return func(name, arg string) chatui.Invocation {
+		key, value := chatui.SplitCommand(arg)
+		var change func(*chatui.Preferences)
+		switch key {
+		case "verbose", "quiet":
+			change = func(p *chatui.Preferences) { p.Verbose = key == "verbose" }
+		case "history", "nohistory":
+			change = func(p *chatui.Preferences) { p.History = key == "history" }
+		case "wordwrap", "nowordwrap":
+			change = func(p *chatui.Preferences) { p.WordWrap = key == "wordwrap" }
+		case "noformat", "nothink":
+			if value != "" {
+				return localAction(chatui.Notice("use /set " + key + " without arguments"))
+			}
+			return work(t.commandSet)(name, arg)
+		case "system", "parameter", "format", "think", "tools":
+			return work(t.commandSet)(name, arg)
+		default:
+			return textResult(setUsage)
+		}
+		if value != "" {
+			return localAction(chatui.Notice("use /set " + key + " without arguments"))
+		}
+		return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
+			change(&s.Preferences)
+			return chatui.Result{Action: chatui.DisplayChange{Preferences: s.Preferences, Notice: "Updated " + key}}
+		}}
+	}
+}
+
+func readOrWork(text string, handler taskHandler) taskResolver {
+	run := work(handler)
+	return func(name, arg string) chatui.Invocation {
+		if arg == "" {
+			return textResult(text)
+		}
+		return run(name, arg)
+	}
+}
+
+func withoutArgs(run taskResolver) taskResolver {
+	return func(name, arg string) chatui.Invocation {
+		if arg != "" {
+			return localAction(chatui.Notice("use " + name + " without arguments"))
+		}
+		return run(name, arg)
+	}
 }

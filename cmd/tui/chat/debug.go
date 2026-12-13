@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/ollama/ollama/api"
@@ -15,60 +14,11 @@ import (
 type chatPromptDebug struct {
 	request        api.ChatRequest
 	tokens, window int
-	scroll         int
 	lines          []string
 	linesWidth     int
 }
 
 const maxPromptDebugToolResultRunes = 400
-
-func (m *chatPromptDebug) move(delta int, l layout) {
-	limit := max(0, len(m.promptDebugLines(l.width))-l.height+4)
-	m.scroll = clamp(m.scroll+delta, 0, limit)
-}
-
-func (m *chatPromptDebug) key(k tea.KeyMsg, l layout) {
-	page := max(1, l.height-5)
-	switch k.Type {
-	case tea.KeyUp, tea.KeyCtrlP:
-		m.move(-1, l)
-	case tea.KeyDown, tea.KeyCtrlN:
-		m.move(1, l)
-	case tea.KeyPgUp:
-		m.move(-page, l)
-	case tea.KeyPgDown:
-		m.move(page, l)
-	case tea.KeyHome, tea.KeyCtrlHome:
-		m.scroll = 0
-	case tea.KeyEnd, tea.KeyCtrlEnd:
-		m.move(len(m.promptDebugLines(l.width)), l)
-	}
-}
-
-func (m *chatPromptDebug) render(l layout) string {
-	width, height := l.width, l.height
-	header := []string{
-		chatPickerTitleStyle.Render("Prompt"),
-		chatPickerMetaStyle.Render("Request preview"),
-		"",
-	}
-	footer := chatPickerMetaStyle.Render("↑/↓ scroll • pgup/pgdn page • enter/esc close")
-	bodyHeight := max(0, height-len(header)-1)
-	body := m.promptDebugLines(width)
-	maxScroll := max(0, len(body)-bodyHeight)
-	scroll := clamp(m.scroll, 0, maxScroll)
-	if bodyHeight < len(body) {
-		body = body[scroll:min(len(body), scroll+bodyHeight)]
-	}
-
-	lines := slices.Clone(header)
-	lines = append(lines, body...)
-	for len(lines) < height-1 {
-		lines = append(lines, "")
-	}
-	lines = append(lines, footer)
-	return renderFrameLines(lines, width, height)
-}
 
 func (m *chatPromptDebug) promptDebugLines(width int) []string {
 	if m.lines != nil && m.linesWidth == width {

@@ -32,6 +32,9 @@ func (m *chatModel) view() string {
 	if m.overlay.fullscreen() {
 		return m.overlay.view(l)
 	}
+	if v := m.transcript.toolView; v != nil {
+		return v.view(l)
+	}
 	approving := m.overlay.approval != nil
 	running := m.turn != nil
 	box := m.composer.box(l, approving)
@@ -49,19 +52,13 @@ func (m *chatModel) view() string {
 		lines = m.transcript.visibleLines(l.width, available)
 		notice = ""
 	case running:
-		suggestions := renderCompletions(m.composer.slashCompletions(m.state), m.composer.complete, l.width, max(1, available-2))
-		lines = m.transcript.visibleLines(l.width, available-len(suggestions))
-		if notice == "" {
-			notice = m.transcript.live.status
-		}
-		if len(suggestions) > 0 {
-			if m.notice == "" {
-				notice = ""
-			}
-			lines = append(lines, suggestions...)
-		} else if notice == "" && len(lines) > 0 && len(lines) < available {
+		page, controls := m.liveViewport(len(box))
+		lines = m.transcript.visibleLines(l.width, page)
+		if len(controls) == 0 && len(lines) > 0 && len(lines) < page {
 			lines = append(lines, "")
 		}
+		lines = append(lines, controls...)
+		notice = ""
 	default:
 		lines = m.composer.completionLines(m.state, l)
 	}
@@ -72,6 +69,23 @@ func (m *chatModel) view() string {
 	lines = append(lines, box...)
 	lines = append(lines, l.footer(m.state, &m.transcript, running, approving))
 	return strings.Join(lines, "\n")
+}
+
+// Scrolling and rendering share the rows left above the live controls.
+func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
+	l := m.layout
+	available := max(0, l.height-boxHeight-1)
+	suggestions := renderCompletions(m.composer.slashCompletions(m.state), m.composer.complete, l.width, max(1, available-2))
+	var controls []string
+	if status := m.transcript.live.status; status != "" && len(suggestions) < available {
+		controls = append(controls, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(status), l.width, "…")))
+	}
+	controls = append(controls, suggestions...)
+	if m.notice != "" {
+		controls = append(controls, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(m.notice), l.width, "…")))
+	}
+	controls = controls[max(0, len(controls)-available):]
+	return available - len(controls), controls
 }
 
 func contextLabel(tokens int) string {
@@ -118,7 +132,7 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	}
 	footer += context
 	if t.history != nil {
-		hint = "pgup/pgdn scroll   ctrl+o toggle   esc close"
+		hint = "pgup/pgdn scroll   ctrl+o tools   esc close"
 	}
 	if metrics := t.turnMetricsStatus(); metrics != "" && lipgloss.Width(footer+metrics+hint)+7 < width {
 		footer += "  ·  " + metrics

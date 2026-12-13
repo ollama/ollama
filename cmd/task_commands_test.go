@@ -35,7 +35,7 @@ func TestTaskApprovalsLastOnlyForCurrentChat(t *testing.T) {
 	if ask.ApprovalState.AllGranted() {
 		t.Fatal("full access survived changing to ask")
 	}
-	if _, err := session.execute(t.Context(), chatui.Input{Text: "/clear"}, nil, nil); err != nil {
+	if _, err := executeTask(t.Context(), &session, "/clear"); err != nil {
 		t.Fatal(err)
 	}
 	cleared, _ := session.core()
@@ -62,7 +62,7 @@ func TestTaskWebRequiresDaemonSignIn(t *testing.T) {
 	defer server.Close()
 	base, _ := url.Parse(server.URL)
 	s := taskSession{client: api.NewClient(base, server.Client()), info: &api.ShowResponse{}, web: true}
-	_, err := s.execute(t.Context(), chatui.Input{Text: "/web on"}, nil, nil)
+	_, err := executeTask(t.Context(), &s, "/web on")
 	if err == nil || !strings.Contains(err.Error(), "ollama signin") || s.web {
 		t.Fatalf("/web on while signed out: web = %v, error = %v", s.web, err)
 	}
@@ -108,7 +108,7 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	session.selectModel(ctx, "local-chat", &info, true)
 	execute := func(text string) chatui.Reply {
 		t.Helper()
-		reply, err := session.execute(ctx, chatui.Input{Text: text}, agent.EventSinkFunc(nil), nil)
+		reply, err := executeTask(ctx, &session, text)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +165,7 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 		t.Fatalf("save includes prompt or missing messages: %+v", saved.Messages)
 	}
 	execute("/clear")
-	if _, err := session.execute(ctx, chatui.Input{Text: "/save blank"}, nil, nil); err == nil || err.Error() != "no conversation to save" {
+	if _, err := executeTask(ctx, &session, "/save blank"); err == nil || err.Error() != "no conversation to save" {
 		t.Fatalf("/save after /clear: %v", err)
 	}
 	if len(saves) != 0 {
@@ -230,7 +230,7 @@ func TestTaskImportAndInvokeSkill(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := taskSession{dir: t.TempDir(), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
-	reply, err := session.execute(t.Context(), chatui.Input{Text: "/skills import codex"}, nil, nil)
+	reply, err := executeTask(t.Context(), &session, "/skills import codex")
 	if err != nil || !slices.ContainsFunc(reply.State.Commands, func(c chatui.Command) bool {
 		return c.Name == "/release-notes" && c.Description == "Write release notes."
 	}) {
@@ -247,27 +247,129 @@ func TestTaskImportAndInvokeSkill(t *testing.T) {
 			t.Errorf("%q got %q, %q", tc.in, got, prompt)
 		}
 	}
+	requests := make(chan api.ChatRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var request api.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		requests <- request
+		json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "ok"}})
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	session.client, session.window, session.allocated = api.NewClient(base, server.Client()), 8192, 8192
+	session.opts.Model = "writer"
+	if _, err := executeTask(t.Context(), &session, "/release-notes write this"); err != nil {
+		t.Fatal(err)
+	}
+	request := <-requests
+	if !slices.ContainsFunc(request.Messages, func(m api.Message) bool { return m.Role == "user" && m.Content == "write this" }) ||
+		!slices.ContainsFunc(request.Messages, func(m api.Message) bool { return m.Role == "tool" && strings.Contains(m.Content, "Keep it short.") }) {
+		t.Fatalf("skill invocation missing prompt or instructions: %+v", request.Messages)
+	}
 }
 
 func TestTaskCommandCatalog(t *testing.T) {
 	s := taskSession{info: &api.ShowResponse{}}
-	help, err := s.execute(t.Context(), chatui.Input{Text: "/?"}, nil, nil)
+	help, err := executeTask(t.Context(), &s, "/?")
 	if err != nil {
 		t.Fatal(err)
 	}
 	names := map[string]bool{}
 	for _, c := range help.State.Commands {
-		if names[c.Name] || c.Description == "" || !slices.Contains(strings.Fields(help.Text), c.Name) {
-			t.Errorf("duplicate or undocumented command %q", c.Name)
-		}
-		names[c.Name] = true
-	}
-	for _, c := range s.commands() {
-		if (c.local != 0) == (c.run != nil) {
-			t.Errorf("%s must have exactly one command handler", c.name)
+		for _, name := range append([]string{c.Name}, c.Aliases...) {
+			if names[name] || c.Description == "" || !slices.Contains(strings.Fields(help.Text), name) || help.State.Commands.Resolve(name) == nil {
+				t.Errorf("duplicate, unhandled or undocumented command %q", name)
+			}
+			names[name] = true
+			for _, arg := range append([]string{""}, c.Arguments...) {
+				switch invocation := help.State.Commands.Resolve(name + " " + arg).(type) {
+				case chatui.Local:
+					if invocation.Run == nil {
+						t.Errorf("%s %s missing local handler", name, arg)
+					}
+				case chatui.Work:
+					if invocation.Run == nil {
+						t.Errorf("%s %s missing worker handler", name, arg)
+					}
+				default:
+					t.Errorf("%s %s has no builtin handler", name, arg)
+				}
+			}
 		}
 	}
 	if !names["/new"] || !names["/quit"] || !names["/exit"] {
 		t.Error("missing compatibility aliases")
+	}
+}
+
+func executeTask(ctx context.Context, s *taskSession, text string) (chatui.Reply, error) {
+	state := s.state()
+	in := chatui.Input{Text: text}
+	switch invocation := state.Commands.Resolve(text).(type) {
+	case chatui.Local:
+		view := chatui.State{SessionState: state}
+		return chatui.Reply{State: state, Result: invocation.Run(view.Snapshot())}, nil
+	default:
+		in.Command = invocation
+	}
+	return s.execute(ctx, in, agent.EventSinkFunc(nil), nil)
+}
+
+func TestTaskCommandInvocation(t *testing.T) {
+	s := taskSession{info: &api.ShowResponse{License: "original", Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}, web: true}
+	s.setMode("ask")
+	state := chatui.State{SessionState: s.state()}
+	s.info.License, s.web = "replaced", false
+	for _, tc := range []struct {
+		text   string
+		action chatui.ReplyAction
+		output string
+	}{
+		{"/show license", nil, "original"},
+		{"/web", nil, webStatus(true)},
+		{"/reviewer", nil, "Approval mode: ask"},
+		{"/reviewer full", chatui.PermissionMode(agent.ApprovalModeFull), ""},
+		{"/reviewer full extra", chatui.Notice(reviewerUsage), ""},
+		{"/reviewer model name extra", chatui.Notice(reviewerUsage), ""},
+		{"/set nohistory extra", chatui.Notice("use /set nohistory without arguments"), ""},
+		{"/new extra", chatui.Notice("use /clear without arguments"), ""},
+		{"/? show", nil, showHelp},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			local, ok := state.Commands.Resolve(tc.text).(chatui.Local)
+			if !ok {
+				t.Fatal("expected immediate handler")
+			}
+			got := local.Run(state.Snapshot())
+			if got.Action != tc.action || !strings.Contains(got.Text, tc.output) {
+				t.Fatalf("result = %+v", got)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		text   string
+		picker bool
+	}{
+		{"/model", true},
+		{"/model writer", false},
+		{"/reviewer\tmodel", true},
+		{"/reviewer model writer", false},
+		{"/set parameter temperature 0.2", false},
+		{"/show prompt", false},
+		{"/new", false},
+	} {
+		if work, ok := state.Commands.Resolve(tc.text).(chatui.Work); !ok || work.Run == nil || work.Picker != tc.picker {
+			t.Errorf("%s: expected worker, picker=%v", tc.text, tc.picker)
+		}
+	}
+	if s.approvals.Mode() != agent.ApprovalModeReview {
+		t.Fatal("resolving a command changed the permission policy")
 	}
 }

@@ -225,9 +225,9 @@ func TestChatToolOutputRendersUnifiedDiff(t *testing.T) {
 		}},
 	}
 
-	m.openHistory("ctrl+o", newLayout(101, 24), true)
-
-	rendered := m.renderTranscript(100)
+	chat := chatModel{transcript: m, layout: newLayout(101, 24)}
+	chat.openToolView()
+	rendered := chat.View()
 	body := stripChatANSI(rendered)
 	if !strings.Contains(body, "diff --git a/file.go b/file.go") ||
 		!strings.Contains(body, "-var old = true") ||
@@ -285,11 +285,11 @@ func TestChatRenderTranscriptCachesEntryLinesUntilDirty(t *testing.T) {
 func TestHistoryWrapChangeInvalidatesCachedLines(t *testing.T) {
 	tr := transcript{entries: []chatEntry{newChatEntry(chatEntry{role: "assistant", content: "**hello**"})}}
 	l := newLayout(80, 20)
-	tr.openHistory("ctrl+o", l, true)
+	tr.openHistory("pgup", l, true)
 	if strings.Contains(strings.Join(tr.history.lines, "\n"), "**hello**") {
 		t.Fatal("expected rendered Markdown")
 	}
-	tr.openHistory("ctrl+o", l, false)
+	tr.openHistory("pgup", l, false)
 	if !strings.Contains(strings.Join(tr.history.lines, "\n"), "**hello**") {
 		t.Fatal("history reused Markdown after disabling wrap")
 	}
@@ -371,7 +371,7 @@ func TestActiveSlashToken(t *testing.T) {
 }
 
 func TestMidLineSlashCompletionShowsOnMatchOnly(t *testing.T) {
-	s := State{Commands: []Command{{Name: "/release-notes"}}}
+	s := State{SessionState: SessionState{Commands: Catalog{{Name: "/release-notes"}}}}
 	m := composer{draft: draft{input: []rune("draft notes with /rel")}}
 	lines := m.completionLines(s, newLayout(81, 24))
 	if len(lines) == 0 {
@@ -388,7 +388,7 @@ func TestMidLineSlashCompletionShowsOnMatchOnly(t *testing.T) {
 }
 
 func TestMidLineTabCompletionReplacesTokenKeepingRest(t *testing.T) {
-	s := State{Commands: []Command{{Name: "/release-notes"}}}
+	s := State{SessionState: SessionState{Commands: Catalog{{Name: "/release-notes"}}}}
 	m := composer{draft: draft{input: []rune("please /rel today"), inputCursor: len("please /rel"), inputCursorSet: true}}
 	if !m.completeInput(s) {
 		t.Fatal("Tab should complete the matched token")

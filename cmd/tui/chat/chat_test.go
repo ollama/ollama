@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,7 +92,7 @@ func TestApprovalSelector(t *testing.T) {
 }
 
 func TestComposerHistoryPasteAndCompletion(t *testing.T) {
-	m := chatModel{state: State{Commands: []Command{{Name: "/help"}, {Name: "/model"}, {Name: "/reviewer"}}}, layout: newLayout(40, 12)}
+	m := chatModel{state: State{SessionState: SessionState{Commands: Catalog{{Name: "/help"}, {Name: "/model"}, {Name: "/reviewer"}}}}, layout: newLayout(40, 12)}
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/rev")})
 	m.key(tea.KeyMsg{Type: tea.KeyTab})
 	if string(m.composer.input) != "/reviewer" {
@@ -137,7 +138,7 @@ func TestContextInFooter(t *testing.T) {
 		{2097152, "2M"},
 	} {
 		m := chatModel{
-			state:      State{Model: "writer:cloud", Permissions: &agent.ApprovalState{}, Reviewer: "reviewer:cloud", Context: tc.tokens},
+			state:      State{SessionState: SessionState{Model: "writer:cloud", Permissions: &agent.ApprovalState{}, Reviewer: "reviewer:cloud", Context: tc.tokens}},
 			transcript: transcript{tokens: tc.tokens / 4}, layout: newLayout(110, 24),
 		}
 		m.state.Permissions.SetMode(agent.ApprovalModeAuto)
@@ -150,7 +151,7 @@ func TestContextInFooter(t *testing.T) {
 }
 
 func TestAutoFooterFollowsReviewerAvailability(t *testing.T) {
-	m := chatModel{layout: newLayout(100, 20), state: State{Model: "writer", Permissions: &agent.ApprovalState{}}}
+	m := chatModel{layout: newLayout(100, 20), state: State{SessionState: SessionState{Model: "writer", Permissions: &agent.ApprovalState{}}}}
 	m.state.Permissions.SetMode(agent.ApprovalModeAuto)
 	if got := stripChatANSI(m.View()); !strings.Contains(got, "·  ask") {
 		t.Fatalf("expected fallback to ask while no reviewer is available: %s", got)
@@ -164,7 +165,7 @@ func TestAutoFooterFollowsReviewerAvailability(t *testing.T) {
 func TestLoadEmptyModelResetsTranscript(t *testing.T) {
 	m := chatModel{layout: newLayout(100, 20), turn: testTurn(t)}
 	m.loadTranscript([]api.Message{{Role: "assistant", Content: "last answer"}})
-	m.Update(doneMsg{reply: Reply{Action: Load(nil)}})
+	m.Update(doneMsg{reply: Reply{Result: Result{Action: Load(nil)}}})
 	if m.transcript.lastAnswer != "" || len(m.transcript.entries) != 0 {
 		t.Fatal("loading an empty model kept the previous transcript")
 	}
@@ -220,11 +221,66 @@ func TestThinkingRowsAreStyledIndependently(t *testing.T) {
 	}
 }
 
+func TestThinkingSettingsDuringTurn(t *testing.T) {
+	worker := testTurn(t)
+	state := State{Preferences: Preferences{HideThinking: true}, SessionState: SessionState{Model: "writer", Commands: Catalog{
+		{Name: "/think", Resolve: func(name, arg string) Invocation {
+			return ThinkingSettings(name, arg, []string{"show", "hide", "auto", "low", "high"})
+		}},
+	}}}
+	m := chatModel{ctx: t.Context(), turn: worker, state: state, layout: newLayout(90, 24)}
+	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "already buffered"}})
+	submit := func(cmd string) {
+		m.composer.insertInputRunes([]rune(cmd))
+		m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	}
+	submit("/think")
+	if view := stripChatANSI(m.View()); !strings.Contains(view, "Show thinking · off") || !strings.Contains(view, "Model effort · high") {
+		t.Fatalf("thinking settings = %s", view)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(m.View(), "already buffered") || m.state.HideThinking {
+		t.Fatal("picker did not update the current frame")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	submit("/think show")
+	if !strings.Contains(m.View(), "already buffered") {
+		t.Fatal("explicit show did not display the buffered reasoning")
+	}
+	submit("/think hide")
+	submit("/think high")
+	if strings.Contains(m.View(), "already buffered") || m.turn != worker || m.pendingEffort != "high" {
+		t.Fatal("setting effort disturbed the display or current worker")
+	}
+	submit("/think")
+	m.Update(approvalMsg{answer: make(chan agent.Approval, 1)})
+	if m.overlay.picker != nil || m.overlay.approval == nil {
+		t.Fatal("thinking picker concealed an approval")
+	}
+	m.Update(doneMsg{reply: Reply{State: state.SessionState}})
+	got := make(chan Input, 1)
+	m.exec = func(_ context.Context, in Input, _ agent.EventSink, _ agent.ApprovalPrompter) (Reply, error) {
+		got <- in
+		return Reply{State: state.SessionState}, nil
+	}
+	m.Update(m.start(Input{Text: "next"})())
+	if in := <-got; in.Text != "next" || in.ThinkingEffort != "high" || !m.state.HideThinking {
+		t.Fatalf("next input = %+v, hide = %v", in, m.state.HideThinking)
+	}
+	m.state.SuppressThinking = true
+	submit("/think show")
+	if !m.state.HideThinking || !strings.Contains(m.notice, "--hidethinking") {
+		t.Fatal("hard hide was overridden")
+	}
+}
+
 func TestRunningSlashCompletionKeepsTheTurnAndDraft(t *testing.T) {
 	worker := testTurn(t)
-	m := chatModel{turn: worker, layout: newLayout(60, 11), state: State{
-		Commands: []Command{{Name: "/model"}, {Name: "/clear"}, {Name: "/copy", Local: CopyAnswer}},
-	}}
+	m := chatModel{turn: worker, layout: newLayout(60, 11), state: State{SessionState: SessionState{
+		Commands: Catalog{{Name: "/model"}, {Name: "/clear", Resolve: func(_, _ string) Invocation { return Work{} }}, {Name: "/copy", Resolve: func(_, _ string) Invocation {
+			return Local{Run: func(Snapshot) Result { return Result{Action: CopyAnswer{}} }}
+		}}},
+	}}}
 	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "Still streaming"}})
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
@@ -245,7 +301,7 @@ func TestRunningSlashCompletionKeepsTheTurnAndDraft(t *testing.T) {
 }
 
 func TestStreamingMarkdownAndComposerFitAfterResize(t *testing.T) {
-	m := chatModel{state: State{WordWrap: true}, layout: newLayout(88, 24), turn: testTurn(t)}
+	m := chatModel{state: State{Preferences: Preferences{WordWrap: true}}, layout: newLayout(88, 24), turn: testTurn(t)}
 	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: strings.Repeat("body\n", 50) + "```go\npackage"}})
 	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: " main\n```\n\n**Live tail**"}})
 	for _, size := range []tea.WindowSizeMsg{{Width: 88, Height: 24}, {Width: 32, Height: 9}} {
@@ -320,7 +376,7 @@ func TestFastStreamRetainsTextThroughToolBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
-	if !strings.Contains(strings.Join(m.transcript.history.lines, "\n"), "file text") || m.transcript.lastAnswer != strings.Repeat("ab", 4096) || m.turn != nil {
+	if !strings.Contains(m.View(), "file text") || m.transcript.lastAnswer != strings.Repeat("ab", 4096) || m.turn != nil {
 		t.Fatalf("entries %d, %d response bytes, running %v", len(m.transcript.entries), len(m.transcript.lastAnswer), m.turn != nil)
 	}
 }
@@ -363,7 +419,7 @@ func TestApprovalPagingAndBatchScopes(t *testing.T) {
 		t.Fatalf("%+v", result)
 	}
 	msg.req.AddToolCall("d", "home", "", nil)
-	m := chatModel{state: State{Permissions: &agent.ApprovalState{}}, overlay: overlay{approval: newApprovalPrompt(msg)}}
+	m := chatModel{state: State{SessionState: SessionState{Permissions: &agent.ApprovalState{}}}, overlay: overlay{approval: newApprovalPrompt(msg)}}
 	m.key(tea.KeyMsg{Type: tea.KeyShiftTab})
 	if m.overlay.approval == nil || len(m.overlay.approval.choices) != 2 || m.state.Permissions.AllGranted() {
 		t.Fatal("unscoped confirmation was bypassed")
@@ -371,22 +427,21 @@ func TestApprovalPagingAndBatchScopes(t *testing.T) {
 }
 
 func TestHiddenThinkingStaysPrivateWhenExpanded(t *testing.T) {
-	state := State{SuppressThinking: true}
+	state := State{SessionState: SessionState{SuppressThinking: true}}
 	msgs := []api.Message{{Role: "assistant", Thinking: "private", Content: "previous answer"}}
 	m := chatModel{layout: newLayout(80, 15), state: state, turn: testTurn(t)}
 	m.loadTranscript(msgs)
 	if m.transcript.lastAnswer != "previous answer" || len(m.transcript.entries) != 1 {
 		t.Fatal("loaded transcript was not restored")
 	}
-	m.transcript.expanded = true
 	m.transcript.event(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "private"}}, m.state, m.layout)
-	m.Update(doneMsg{reply: Reply{State: state, Action: Preview{Request: api.ChatRequest{Messages: msgs}}}})
-	if strings.Contains(strings.Join(m.overlay.preview.promptDebugLines(80), "\n"), "private") || msgs[0].Thinking != "private" {
+	m.Update(doneMsg{reply: Reply{State: state.SessionState, Result: Result{Action: Preview{Request: api.ChatRequest{Messages: msgs}}}}})
+	if strings.Contains(strings.Join(m.overlay.page.lines(80), "\n"), "private") || msgs[0].Thinking != "private" {
 		t.Fatal("request display exposed thinking or mutated the model's messages")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
-	if strings.Contains(strings.Join(m.transcript.history.lines, "\n"), "private") {
+	if strings.Contains(m.View(), "private") {
 		t.Fatal("expanded transcript exposed thinking")
 	}
 }
@@ -396,7 +451,7 @@ func TestToolAndPreviewEscapeControlSequences(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 15)}
 	m.transcript.event(agent.Event{Payload: &agent.ToolFinished{ToolName: payload, Args: map[string]any{payload: payload}, Content: payload}}, m.state, m.layout)
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
-	lines := append(m.transcript.history.lines, promptDebugMessageLines(1, api.Message{Role: "tool", Content: payload, ToolName: payload, ToolCallID: payload}, 80)...)
+	lines := append(m.transcript.toolView.lines, promptDebugMessageLines(1, api.Message{Role: "tool", Content: payload, ToolName: payload, ToolCallID: payload}, 80)...)
 	if strings.Contains(strings.Join(lines, "\n"), "\x1b[2J") || strings.Contains(strings.Join(lines, "\n"), "\a") {
 		t.Fatal("untrusted terminal controls in transcript")
 	}
@@ -416,11 +471,12 @@ func TestApprovalDetails(t *testing.T) {
 }
 
 func TestReaderScrollAndQuitGuards(t *testing.T) {
-	m := chatModel{layout: newLayout(64, 16), state: State{History: true}}
+	m := chatModel{layout: newLayout(64, 16), state: State{Preferences: Preferences{History: true}}}
 	m.loadTranscript([]api.Message{{Role: "user", Content: "earlier prompt"}, {Role: "assistant", Content: strings.Repeat("paragraph\n", 100)}})
-	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
+	m.key(tea.KeyMsg{Type: tea.KeyPgUp})
+	initial := m.transcript.history.scroll
 	m.scrollWheel(tea.MouseMsg{Type: tea.MouseWheelUp})
-	if m.transcript.history.scroll != 3 {
+	if m.transcript.history.scroll != initial+3 {
 		t.Fatalf("scroll = %d", m.transcript.history.scroll)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
@@ -448,7 +504,7 @@ func TestHistoryRestoresPastedDraft(t *testing.T) {
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(paste), Paste: true})
 	m.key(tea.KeyMsg{Type: tea.KeyUp})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
-	_, in := m.composer.take(m.state)
+	in := m.composer.submission(string(m.composer.input))
 	if got := in.Text; got != paste {
 		t.Fatalf("recalling history lost pasted text: %q", got)
 	}
@@ -466,7 +522,7 @@ func TestHistoryRestoresAttachmentAndCursor(t *testing.T) {
 	}
 	c.movePromptHistory(1)
 	c.insertInputRunes([]rune("x"))
-	_, in := c.take(State{MultiModal: true})
+	in := c.submission(string(c.input))
 	if in.Text != "axb" || len(in.Images) != 1 || string(in.Images[0]) != "pixels" {
 		t.Fatalf("restored input = %+v", in)
 	}
@@ -536,6 +592,7 @@ func TestModelPickerRefreshKeepsFocus(t *testing.T) {
 	if item, ok := m.overlay.picker.SelectedItem(); !ok || item.Name != "b:local" || m.overlay.picker.Filter() != "local" || !strings.Contains(m.View(), "c:local") {
 		t.Fatalf("refresh moved selection or reset the filter: %s", m.View())
 	}
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
 	late := picker.apply(&m)
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
 	Picker{Command: "/think", Title: "Thinking mode", Items: []tui.SelectItem{{Name: "auto"}}}.apply(&m)
@@ -546,16 +603,18 @@ func TestModelPickerRefreshKeepsFocus(t *testing.T) {
 }
 
 func TestCommandPresentation(t *testing.T) {
-	s := State{Commands: []Command{
-		{Name: "/grade", Description: "Choose reviewer", Arguments: []string{"model", "default"}, Picker: "/grade model"},
-		{Name: "/close", Local: Quit},
-	}}
+	s := State{SessionState: SessionState{Commands: Catalog{
+		{Name: "/grade", Description: "Choose reviewer", Arguments: []string{"model", "default"}, Resolve: func(_, arg string) Invocation { return Work{Picker: arg == "model"} }},
+		{Name: "/close", Resolve: func(_, _ string) Invocation {
+			return Local{Run: func(Snapshot) Result { return Result{Action: Exit{}} }}
+		}},
+	}}}
 	m := chatModel{state: s}
 	m.composer.insertInputRunes([]rune("/grade mo"))
 	if !m.composer.completeInput(s) || string(m.composer.input) != "/grade model" {
 		t.Fatal("missing argument completion")
 	}
-	if !s.opensPicker("/grade  model") || s.opensPicker("/grade model name") {
+	if !s.Commands.Resolve("/grade  model").(Work).Picker || s.Commands.Resolve("/grade model name").(Work).Picker {
 		t.Fatal("only picker invocation should suppress progress")
 	}
 	m.composer.reset()
@@ -578,7 +637,7 @@ func TestToolOutcomesSurviveHistoryGrouping(t *testing.T) {
 	if got := toolStatusLine(tr.entries[0]); !strings.Contains(got, "skipped") {
 		t.Errorf("canceled call: %q", got)
 	}
-	tr.openHistory("ctrl+o", l, true)
+	tr.openHistory("pgup", l, true)
 	got := stripChatANSI(tr.renderTranscript(l.width))
 	if !strings.Contains(got, "Skipped a command, denied a command, and read a file") || strings.Contains(got, "Ran 1 command") {
 		t.Errorf("incorrect tool summary: %s", got)
@@ -610,5 +669,66 @@ func TestStreamFrameKeepsToolCallIdentity(t *testing.T) {
 	}
 	if first.Payload.(*agent.ToolOutput).Content != "first " {
 		t.Fatal("display batching mutated the event seen by other sinks")
+	}
+}
+
+func TestCatalogAdditionDuringTurn(t *testing.T) {
+	reads := 0
+	command := Command{Name: "/inspect", Aliases: []string{"/i"}, Description: "Inspect this model", Resolve: func(name, arg string) Invocation {
+		return Local{Run: func(s Snapshot) Result {
+			reads++
+			return Result{Text: name + " " + arg + " on " + s.Model}
+		}}
+	}}
+	m := chatModel{state: State{SessionState: SessionState{Model: "writer", Commands: Catalog{command}}}, layout: newLayout(60, 12)}
+	if bare, alias := m.state.slashNameCompletions("/"), m.state.slashNameCompletions("/i"); len(bare) != 1 || len(alias) != 2 || !strings.Contains(m.state.Snapshot().Help, "/inspect /i") {
+		t.Fatal("catalog addition missing from help or completion")
+	}
+	m.composer.insertInputRunes([]rune("/i idle"))
+	m.submit()
+	worker := testTurn(t)
+	m.turn = worker
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: strings.Repeat("answer\n", 30)}})
+	m.composer.insertInputRunes([]rune("/i live"))
+	m.submit()
+	if m.turn != worker || worker.ctx.Err() != nil || reads != 2 || !strings.Contains(m.View(), "/inspect live on writer") {
+		t.Fatal("alias did not show the snapshot result while overflowed")
+	}
+	m.Update(approvalMsg{answer: make(chan agent.Approval, 1)})
+	if m.overlay.page != nil || m.overlay.approval == nil || !strings.Contains(m.View(), "Allow this action?") {
+		t.Fatal("command output concealed a new approval")
+	}
+	m.Update(doneMsg{reply: Reply{State: m.state.SessionState}})
+	var text []string
+	for _, entry := range m.transcript.entries {
+		if entry.role == "slash" {
+			text = append(text, entry.content)
+		}
+	}
+	if !slices.Equal(text, []string{"/inspect idle on writer", "/inspect live on writer"}) {
+		t.Fatalf("command results in history = %q", text)
+	}
+}
+
+func TestReviewerSelectionRespectsLatestPermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*chatModel)
+		want   agent.ApprovalMode
+	}{
+		{"default to auto", func(*chatModel) {}, agent.ApprovalModeAuto},
+		{"explicit ask again", func(m *chatModel) { PermissionMode(agent.ApprovalModeReview).apply(m) }, agent.ApprovalModeReview},
+		{"shift tab", func(m *chatModel) { m.key(tea.KeyMsg{Type: tea.KeyShiftTab}) }, agent.ApprovalModeFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := chatModel{state: State{SessionState: SessionState{Permissions: &agent.ApprovalState{}}}, layout: newLayout(80, 16), turn: testTurn(t)}
+			tc.change(&m)
+			next := m.state.SessionState
+			next.Reviewer = "other:local"
+			m.Update(doneMsg{reply: Reply{State: next, Result: Result{Action: ReviewerSelected{}}}})
+			if m.state.Permissions.Mode() != tc.want || m.state.Reviewer != next.Reviewer {
+				t.Fatalf("selected reviewer = %s, mode = %s", m.state.Reviewer, m.state.Permissions.Mode())
+			}
+		})
 	}
 }

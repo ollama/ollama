@@ -34,9 +34,9 @@ type chatEntry struct {
 }
 
 const (
-	chatMessageIndent       = "  "
-	chatUserMessagePrefix   = ""
-	maxCtrlOToolOutputRunes = 400
+	chatMessageIndent     = "  "
+	chatUserMessagePrefix = ""
+	maxToolPreviewRunes   = 400
 
 	defaultViewWidth  = 80
 	defaultViewHeight = 24

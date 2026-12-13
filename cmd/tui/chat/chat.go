@@ -13,22 +13,38 @@ import (
 	"github.com/ollama/ollama/cmd/tui"
 )
 
+type Preferences struct {
+	HideThinking, Verbose, History, WordWrap bool
+}
+
 type State struct {
-	Permissions                                          *agent.ApprovalState
-	SuppressThinking                                     bool
-	Model, Dir, Reviewer                                 string
-	Context                                              int
-	MultiModal, HideThinking, Verbose, History, WordWrap bool
-	Commands                                             []Command
+	SessionState
+	Preferences
+}
+
+type SessionState struct {
+	Permissions          *agent.ApprovalState
+	SuppressThinking     bool
+	Model, Dir, Reviewer string
+	ThinkingEffort       string
+	Context              int
+	MultiModal           bool
+	Commands             Catalog
 }
 
 type Input struct {
-	Text   string
-	Images []api.ImageData
+	Text           string
+	Command        Invocation
+	Images         []api.ImageData
+	ThinkingEffort string
 }
 
 type Reply struct {
-	State  State
+	State SessionState
+	Result
+}
+
+type Result struct {
 	Text   string
 	Action ReplyAction
 }
@@ -68,6 +84,7 @@ type chatModel struct {
 	layout     layout
 
 	notice, armedKey string
+	pendingEffort    string
 }
 
 func Run(ctx context.Context, state State, initial []api.Message, exec Execute) error {
@@ -108,7 +125,8 @@ func (m *chatModel) Init() tea.Cmd {
 
 func (m *chatModel) start(in Input) tea.Cmd {
 	m.notice = ""
-	if !m.state.opensPicker(in.Text) {
+	in.ThinkingEffort, m.pendingEffort = m.pendingEffort, ""
+	if work, ok := in.Command.(Work); !ok || !work.Picker {
 		m.transcript.live.status = "Working…"
 	}
 	m.turn = startTurn(m.ctx, m.exec, in)
@@ -119,6 +137,9 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.layout = newLayout(v.Width, v.Height)
+		if reader := m.transcript.toolView; reader != nil {
+			reader.reflow(m.layout)
+		}
 		return m, m.transcript.reflow(m.state, m.layout)
 	case tea.MouseMsg:
 		m.scrollWheel(v)
@@ -126,7 +147,9 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.key(v)
 	case approvalMsg:
 		if m.turn.ctx.Err() == nil {
-			m.overlay.approval = newApprovalPrompt(v)
+			closeViewer := m.transcript.closeToolView()
+			m.overlay = overlay{approval: newApprovalPrompt(v)}
+			return m, tea.Sequence(closeViewer, m.turn.wait())
 		}
 		return m, m.turn.wait()
 	case streamFrame:
@@ -139,19 +162,23 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Sequence(m.transcript.event(v, m.state, m.layout), m.turn.wait())
 	case doneMsg:
 		m.turn.cancel()
-		m.turn = nil
-		// Display settings belong to the event loop and can change mid-turn.
-		v.reply.State.History = m.state.History
-		v.reply.State.Verbose = m.state.Verbose
-		v.reply.State.WordWrap = m.state.WordWrap
-		m.state = v.reply.State
+		if m.state.Model != v.reply.State.Model {
+			m.pendingEffort = ""
+			m.overlay = overlay{}
+		}
+		m.state.SessionState = v.reply.State
+		m.overlay.approval = nil
 		m.notice = ""
-		m.overlay = overlay{}
-		var action tea.Cmd
+		var closeViewer, action tea.Cmd
+		if v.err == nil && v.reply.Action != nil {
+			closeViewer = m.transcript.closeToolView()
+		}
+		finish := m.transcript.finish(v.reply.Text, v.err, m.layout)
 		if v.err == nil && v.reply.Action != nil {
 			action = v.reply.Action.apply(m)
 		}
-		return m, tea.Sequence(m.transcript.finish(v.reply.Text, v.err, m.layout), action)
+		m.turn = nil
+		return m, tea.Sequence(closeViewer, finish, action)
 	case pickerItemsMsg:
 		if v.picker == m.overlay.picker {
 			if v.err != nil {
@@ -183,11 +210,20 @@ func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
 	default:
 		return
 	}
-	if p := m.overlay.preview; p != nil {
+	if p := m.overlay.page; p != nil {
 		p.move(-delta, m.layout)
 		return
 	}
-	m.transcript.scrollWheel(delta, m.layout)
+	if v := m.transcript.toolView; v != nil {
+		v.move(-delta, m.layout)
+		return
+	}
+	if h := m.transcript.history; h != nil {
+		h.scroll = clamp(h.scroll+delta, 0, max(0, len(h.lines)-m.layout.height+4))
+	} else if live := &m.transcript.live; live.overflow && m.overlay.approval == nil {
+		page, _ := m.liveViewport(len(m.composer.box(m.layout, false)))
+		live.scroll = clamp(live.scroll+delta, 0, max(0, len(live.lines)-max(1, page)))
+	}
 }
 
 func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
@@ -198,9 +234,15 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	if m.overlay.fullscreen() {
 		selected, cmd := m.overlay.key(k, m.layout)
 		if selected != "" {
-			return m.start(Input{Text: selected})
+			return m.dispatch(Input{Text: selected}, false)
 		}
 		return cmd
+	}
+	if m.transcript.toolView != nil {
+		return m.toolViewKey(k)
+	}
+	if key == "ctrl+o" && m.overlay.approval == nil && (m.turn == nil || m.turn.ctx.Err() == nil) {
+		return m.openToolView()
 	}
 	if m.transcript.history != nil {
 		return m.transcript.historyKey(k, m.layout)
@@ -214,15 +256,17 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	if m.overlay.approval != nil || key == "shift+tab" {
-		if m.overlay.permissionKey(k, m.state) {
+		if m.permissionKey(k) {
 			m.transcript.live.status = "Working…"
 		}
 		return nil
 	}
 	if running {
 		switch key {
-		case "ctrl+o", "ctrl+home", "ctrl+end", "pgup", "pgdown":
-			return m.transcript.liveKey(key, m.state, m.layout)
+		case "ctrl+home", "ctrl+end", "pgup", "pgdown":
+			page, _ := m.liveViewport(len(m.composer.box(m.layout, false)))
+			m.transcript.liveKey(key, page)
+			return nil
 		case "ctrl+d", "ctrl+r", "ctrl+l", "ctrl+g", "ctrl+t":
 			return nil
 		}
@@ -247,12 +291,12 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		}
 		m.armedKey, m.notice = "", ""
 		m.composer.reset()
-	case "ctrl+o", "ctrl+home", "pgup":
+	case "ctrl+home", "pgup":
 		return m.transcript.openHistory(key, m.layout, m.state.WordWrap)
 	case "ctrl+l":
 		return tea.ClearScreen
 	case "ctrl+r":
-		return m.start(Input{Text: "/model"})
+		return m.dispatch(Input{Text: "/model"}, false)
 	case "ctrl+g", "ctrl+t":
 		cmd, notice := openExternal(key, m.state.Dir)
 		m.notice = notice
@@ -260,7 +304,7 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	case "enter":
 		return m.submit()
 	default:
-		if running && m.turn.ctx.Err() == nil {
+		if !running || m.turn.ctx.Err() == nil {
 			m.notice = ""
 		}
 		if err := m.composer.edit(k, m.state); err != nil {
@@ -272,40 +316,13 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 
 func (m *chatModel) submit() tea.Cmd {
 	raw := strings.TrimSpace(string(m.composer.input))
-	if strings.HasPrefix(raw, "/") && m.composer.completeInput(m.state) {
+	if raw == "" || m.turn != nil && !strings.HasPrefix(raw, "/") {
 		return nil
 	}
-	name, arg, _ := strings.Cut(raw, " ")
-	command := m.state.command(name)
-	if command.Apply != nil && command.Apply(&m.state, strings.TrimSpace(arg)) {
-		m.composer.reset()
-		m.notice = ""
-		return m.transcript.reflow(m.state, m.layout)
-	}
-	if m.turn != nil && m.state.command(raw).Local != CopyAnswer {
-		if command.Name != "" {
-			m.notice = "Press enter after this response to run " + name
-		}
+	if m.composer.completeInput(m.state) {
 		return nil
 	}
-	raw, in := m.composer.take(m.state)
-	if raw == "" {
-		return nil
-	}
-	switch m.state.command(raw).Local {
-	case Quit:
-		return tea.Quit
-	case CopyAnswer:
-		if m.transcript.lastAnswer == "" {
-			m.notice = "No response to copy"
-			return nil
-		}
-		return copyCountedCmd(m.ctx, m.transcript.lastAnswer)
-	}
-	if m.state.History {
-		m.composer.remember(in.Text)
-	}
-	return tea.Sequence(m.transcript.user(raw, m.layout), m.start(in))
+	return m.dispatch(m.composer.submission(raw), true)
 }
 
 func clamp(n, lo, hi int) int { return min(max(n, lo), hi) }

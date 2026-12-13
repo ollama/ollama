@@ -25,6 +25,8 @@ ROWS = [f"Change {n:03d}   Confirmed the expected output." for n in range(240)]
 BURST = "\n".join(ROWS) + "\n\n```go\npackage main\n```\n\n**Ready for review**"
 start_burst, finish, stop = (threading.Event() for _ in range(3))
 tags_requested, release_tags = threading.Event(), threading.Event()
+reviewer_lookup, release_reviewer = threading.Event(), threading.Event()
+finish_viewport, viewer_burst, viewer_approval, check_finished = (threading.Event() for _ in range(4))
 
 
 class Model(BaseHTTPRequestHandler):
@@ -41,8 +43,13 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(value).encode() + b"\n")
 
         if self.path == "/api/show":
+            if body.get("model") == "slow-reviewer:cloud":
+                reviewer_lookup.set()
+                if not release_reviewer.wait(20):
+                    return
             send({"remote_model": "writer", "remote_host": "https://ollama.com",
                   "capabilities": ["completion", "tools", "thinking"],
+                  "thinking": {"values": ["low", "high"], "default": "low"},
                   "model_info": {"writer.context_length": 1048576}})
         elif self.path == "/api/me":
             send({"name": "tester"})
@@ -56,12 +63,13 @@ class Model(BaseHTTPRequestHandler):
         elif self.path == "/api/chat":
             messages = body["messages"]
             prompt = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            self.server.efforts[prompt] = body.get("think")
 
             def delta(**fields):
                 return json.dumps({"model": MODEL, "message": {"role": "assistant", **fields}}).encode() + b"\n"
 
             if prompt == PROMPT:
-                self.wfile.write(delta(thinking="Checking the changes"))
+                self.wfile.write(delta(thinking="Checking the changes " + "carefully " * 11 + "before replying"))
                 if not start_burst.wait(20):
                     return
                 # One character per NDJSON frame, written in one unpaced burst.
@@ -75,6 +83,21 @@ class Model(BaseHTTPRequestHandler):
                 return
             elif prompt == "Count":
                 self.wfile.write(b"".join(delta(content=f"Counted {n:03d}\n") for n in range(400)))
+            elif prompt == "Check the viewport":
+                self.wfile.write(delta(thinking="REASONING-0 paused on server"))
+                self.wfile.write(delta(content="\n".join(f"answer row {n:03d}" for n in range(70))))
+                if not finish_viewport.wait(20):
+                    return
+            elif prompt == "Exercise viewer":
+                if messages[-1]["role"] == "tool":
+                    self.wfile.write(delta(content="\n".join(f"Viewer answer {n:03d}" for n in range(70))))
+                    viewer_burst.set()
+                    if not viewer_approval.wait(20):
+                        return
+                    command = "echo second action"
+                else:
+                    command = "echo begin && while [ ! -e viewer-ready ]; do sleep 0.05; done && echo end"
+                self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": command}}}]))
             elif prompt.startswith("Run the check") and messages[-1]["role"] != "tool":
                 command = "echo checking && while [ ! -e ready ]; do sleep 0.05; done && echo passed"
                 if prompt.endswith("changed"):
@@ -85,6 +108,8 @@ class Model(BaseHTTPRequestHandler):
                 self.wfile.write(delta(content="Finished " + prompt))
             send({"model": MODEL, "done": True, "done_reason": "stop", "message": {"role": "assistant"},
                   "prompt_eval_count": 100, "eval_count": 30})
+            if prompt == "Run the check" and messages[-1]["role"] == "tool":
+                check_finished.set()
         else:
             send({})
 
@@ -93,6 +118,7 @@ class Model(BaseHTTPRequestHandler):
 
 def run(server, root, binary, screens):
     server.tags_requests = 0
+    server.efforts = {}
     home, project = root / "home", root / "project"
     home.mkdir()
     project.mkdir()
@@ -110,7 +136,7 @@ def run(server, root, binary, screens):
         tm("send-keys", "-l", text)
         tm("send-keys", "Enter")
 
-    def screen(name, *expected, editor=True):
+    def screen(name, *expected, editor=True, absent=()):
         start = time.monotonic()
         while True:
             capture = tm("capture-pane", "-ep")
@@ -118,12 +144,14 @@ def run(server, root, binary, screens):
             if name in ("01-picker", "01-filter", "01-reopen"):
                 assert "Working…" not in plain and "(no matches)" not in plain, plain
             elapsed = time.monotonic() - start
-            if all(part in plain for part in expected) or elapsed > 5:
+            if (all(part in plain for part in expected) and all(part not in plain for part in absent)) or elapsed > 5:
                 break
             time.sleep(.025)
         (screens / (name + ".ansi")).write_text(capture)
         for part in expected:
             assert part in plain, f"{name}: missing {part!r}\n{plain}"
+        for part in absent:
+            assert part not in plain, f"{name}: unexpected {part!r}\n{plain}"
         if editor:
             assert plain.count("╭─") == plain.count("╰─") == 1, plain
             assert "│" not in plain.split("╭─")[0], f"{name}: stale input border\n{plain}"
@@ -141,6 +169,21 @@ def run(server, root, binary, screens):
            shlex.join([str(binary), "run", "writer"]))
         resized("01-start", 202, "Message Ollama", "1M", "shift+tab permissions")
         assert tags_requested.wait(2), "picker inventory was not prefetched"
+        tm("send-keys", "-l", "/")
+        screen("01-commands", "› /help", "/model", absent=("/?",))
+        tm("send-keys", "-l", "?")
+        screen("01-help-alias", "› /?", "Show commands")
+        tm("send-keys", "C-u")
+        send("/reviewer ask")
+        screen("01-idle-ask", "·  ask", "Message Ollama")
+        send("/reviewer full extra")
+        screen("01-invalid-mode", "/reviewer ask | auto | full", "·  ask", absent=("·  full",))
+        send("/set verbose extra")
+        screen("01-invalid-setting", "use /set verbose without arguments", "Message Ollama")
+        send("/think impossible")
+        screen("01-invalid-effort", "Unsupported thinking effort", "Message Ollama")
+        send("/reviewer auto")
+        screen("01-idle-auto", "·  auto", "Message Ollama")
         send("hello")
         screen("01-answer", "Finished hello", "Message Ollama")
         side = tm("split-window", "-dhP", "-F", "#{pane_id}", "-l", "101").strip()
@@ -195,15 +238,63 @@ def run(server, root, binary, screens):
         screen("02-live-ask", "·  ask", "Thinking", "esc stop")
         tm("send-keys", "BTab")
         screen("02-live-auto", "·  auto", "Thinking", "esc stop")
+        tm("send-keys", "-l", "/rev")
+        screen("02-command", "Thinking", "› /reviewer", "esc stop")
+        tm("send-keys", "Tab", "Space", "Down")
+        screen("02-argument", "› /reviewer ask", "esc stop")
+        tm("send-keys", "Enter", "Enter")
+        screen("02-ask", "·  ask", "Thinking", "Message Ollama", "esc stop")
+        send("/reviewer full extra")
+        screen("02-invalid-mode", "/reviewer ask | auto | full", "·  ask", "esc stop")
+        send("/reviewer model")
+        screen("02-reviewer-blocked", "│ /reviewer model", "after this response", "esc stop")
+        tm("send-keys", "C-u")
+        send("/set format json")
+        screen("02-format-blocked", "│ /set format json", "after this response", "esc stop")
+        tm("send-keys", "C-u")
+        send("/? shortcuts")
+        screen("02-shortcuts-now", "Open or close tool output", "Thinking", "esc stop")
+        send("/reviewer auto")
+        screen("02-auto", "·  auto", "Thinking", "Message Ollama", "esc stop")
+        tm("send-keys", "C-o")
+        screen("02-no-tools", "No tool output yet", "esc stop", absent=("Checking the changes",))
+        send("/think")
+        screen("02-think-menu", "Show thinking · off", "Model effort · high", editor=False)
+        tm("send-keys", "Enter")
+        screen("02-think-toggle", "Checking the changes", "Thinking shown")
+        tm("send-keys", "C-o")
+        screen("02-think-still-shown", "No tool output yet", "Checking the changes", "esc stop")
+        send("/think show")
+        screen("02-think-show", "Checking the changes", "Thinking shown")
+        send("/think hide")
+        screen("02-think-hide", "Thinking hidden", "esc stop", absent=("Checking the changes",))
+        send("/think high")
+        screen("02-think-effort", "Model effort high for the next request", absent=("Checking the changes",))
+        send("/think show")
+        screen("02-think-expand", "Checking the changes", "before replying")
         start_burst.set()
         screen("03-burst", "package main", "Ready for review", "esc stop")
+        send("/set nowordwrap")
+        screen("03-plain", "**Ready for review**", "Message Ollama", "esc stop")
+        send("/set wordwrap")
+        screen("03-markdown", "\nReady for review\n", "Message Ollama", "esc stop")
+        send("/clear")
+        screen("03-blocked", "Ready for review", "│ /clear", "after this response", "esc stop")
+        tm("send-keys", "C-u")
         tm("send-keys", "PageUp")
         screen("03-paged", "Change 215", "esc stop")
         tm("send-keys", "PageDown")
         tm("send-keys", "C-Home")
-        screen("03-top", "Change 000", "esc stop")
+        screen("03-top", "before replying", "Change 000", "esc stop")
+        styled = (screens / "03-top.ansi").read_text()
+        assert "before replying\x1b[0m\nChange 000" in styled, styled
         tm("send-keys", "C-End")
         screen("03-tail", "Ready for review", "esc stop")
+        tm("send-keys", "C-o")
+        screen("03-tail-no-tools", "Ready for review", "No tool output yet", "esc stop")
+        send("/think hide")
+        send("/set verbose")
+        screen("03-verbose", "Updated verbose", "Ready for review", "esc stop")
         send("my next prompt")
         screen("04-draft", "│ my next prompt", "Ready for review", "esc stop")
         tm("resize-window", "-x", "42", "-y", "10")
@@ -216,7 +307,9 @@ def run(server, root, binary, screens):
         assert re.findall(r"Change \d{3}[^\n]+", history) == ROWS, "lost, reordered or duplicated rows in scrollback"
         assert history.count("Ready for review") == 1, history[-1200:]
         tm("send-keys", "Enter")
-        screen("08-instant", "Finished my next prompt", "Message Ollama", "shift+tab permissions")
+        screen("08-instant", "Finished my next prompt\n\n100 input · 30 output tokens", "Message Ollama", "shift+tab permissions")
+        assert server.efforts["my next prompt"] == "high", server.efforts
+        send("/set quiet")
         send("Wait here")
         screen("09-wait", "Waiting for more data", "esc stop")
         tm("send-keys", "-l", "keep me")
@@ -234,8 +327,15 @@ def run(server, root, binary, screens):
         resized("12-wide", 100, "Allow this action?", "› 1. Approve once")
         tm("send-keys", "Enter")
         screen("13-tool", "Running…", "checking\n", "esc stop")
+        tm("send-keys", "C-o")
+        frozen = screen("13-tool-snapshot", "Tool output", "\nchecking\n", "esc close", editor=False)
         (project / "ready").touch()
+        assert check_finished.wait(5), "tool viewer blocked the next model step"
+        assert screen("13-tool-finished-behind-view", "Tool output", "esc close", editor=False) == frozen
+        tm("send-keys", "Escape")
         screen("14-result", "Finished Run the check", "passed", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("Finished Run the check") == 1 and len(re.findall(r"(?m)^\s*passed$", history)) == 1, history[-1500:]
         send("Count")
         screen("15-immediate", "Counted 399", "shift+tab permissions")
         history = tm("capture-pane", "-p", "-S", "-")
@@ -260,7 +360,7 @@ def run(server, root, binary, screens):
         screen("23-denied", "Finished Run the check changed", "denied", "shift+tab permissions")
         assert not (project / "refused.txt").exists()
         tm("send-keys", "C-o")
-        screen("24-expanded", "refused.txt", "esc close")
+        screen("24-expanded", "Tool output", "refused.txt", "esc close", editor=False)
         tm("send-keys", "C-o")
         screen("25-collapsed", "shift+tab permissions")
         send("/prompt")
@@ -314,9 +414,66 @@ def run(server, root, binary, screens):
         tm("send-keys", "C-r")
         screen("44-cloud-picker", "reader:cloud", "editor:local", editor=False)
         assert server.tags_requests == 2, "cloud launch fetched the same model list twice"
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--think=high"]))
+        tm("resize-window", "-x", "96", "-y", "19")
+        resized("45-viewport", 96, "Message Ollama")
+        send("Check the viewport")
+        screen("45-tail", "answer row 069", "esc stop", absent=("REASONING-0",))
+        send("/?")
+        screen("45-live-help", "Command output", "/help /?", "Show commands", editor=False)
+        tm("send-keys", "C-End")
+        screen("45-live-help-end", "Exit Ollama", "enter/esc close", editor=False)
+        tm("send-keys", "Escape")
+        screen("45-live-help-close", "answer row 069", "Message Ollama", "esc stop")
+        tm("send-keys", "-l", "keep my draft")
+        tm("send-keys", "C-o")
+        screen("45-no-tools", "No tool output yet", "│ keep my draft", absent=("REASONING-0",))
+        tm("send-keys", "C-Home")
+        screen("45-head", "REASONING-0 paused on server\nanswer row 000", "No tool output yet", "│ keep my draft")
+        tm("send-keys", "C-End")
+        screen("45-return", "answer row 069", "│ keep my draft", absent=("REASONING-0",))
+        finish_viewport.set()
+        screen("45-idle", "shift+tab permissions", "│ keep my draft")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("Set permissions or choose a reviewer") == 1, history[-4000:]
+        assert re.findall(r"answer row (\d{3})", history) == [f"{n:03d}" for n in range(70)]
+        tm("send-keys", "C-u")
+        send("/reviewer ask")
+        screen("46-ask", "·  ask", "Message Ollama")
+        send("Exercise viewer")
+        screen("46-first-approval", "Allow this action?", "echo begin")
+        tm("send-keys", "Enter")
+        screen("46-running", "Running…", "\nbegin\n", "esc stop")
+        tm("send-keys", "-l", "keep draft again")
+        tm("send-keys", "C-o")
+        frozen = screen("46-view", "Tool output", "\nbegin\n", "esc close", editor=False)
+        (project / "viewer-ready").touch()
+        assert viewer_burst.wait(5), "model stalled behind tool viewer"
+        assert screen("46-stable", "Tool output", "esc close", editor=False) == frozen
+        tm("send-keys", "Escape")
+        screen("46-overflow", "Viewer answer 069", "│ keep draft again", "esc stop")
+        tm("send-keys", "C-o")
+        screen("46-result-view", "Tool output", "\nend\n", "esc close", editor=False)
+        viewer_approval.set()
+        screen("46-interrupted", "Allow this action?", "echo second action", absent=("esc close",))
+        tm("send-keys", "Escape")
+        screen("46-stopped", "Interrupted", "│ keep draft again", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert re.findall(r"Viewer answer (\d{3})", history) == [f"{n:03d}" for n in range(70)], history[-3500:]
+        assert len(re.findall(r"(?m)^\s*end$", history)) == 1, history[-3500:]
+        tm("send-keys", "C-u")
+        send("/reviewer model slow-reviewer:cloud")
+        assert reviewer_lookup.wait(5), "reviewer lookup did not reach the daemon"
+        send("/reviewer ask")
+        screen("47-live-permission", "·  ask", "Message Ollama", "esc stop")
+        release_reviewer.set()
+        screen("47-reviewer-done", "Approval mode: ask", "·  ask", "shift+tab permissions")
+        send("/reviewer")
+        screen("47-reviewer-read", "Approval mode: ask · reviewer slow-reviewer:cloud", "·  ask")
     finally:
         (project / "ready").touch()
-        for event in (start_burst, finish, stop, release_tags):
+        (project / "viewer-ready").touch()
+        for event in (start_burst, finish, stop, release_tags, finish_viewport, viewer_approval, release_reviewer):
             event.set()
         tm("kill-server", check=False)
 

@@ -81,18 +81,13 @@ func (m *composer) reset() {
 	m.resetPromptHistoryCursor()
 }
 
-func (m *composer) take(s State) (string, Input) {
-	raw := strings.TrimSpace(string(m.input))
-	if raw == "" || m.completeInput(s) {
-		return "", Input{}
-	}
+func (m *composer) submission(raw string) Input {
 	in := Input{Text: m.expandPastedTextPlaceholders(raw)}
 	for _, a := range m.activeInputAttachmentsFor(raw) {
 		in.Images = append(in.Images, a.data)
 		in.Text = strings.ReplaceAll(in.Text, a.placeholder, "")
 	}
-	m.reset()
-	return raw, in
+	return in
 }
 
 func (m *composer) edit(k tea.KeyMsg, s State) error {

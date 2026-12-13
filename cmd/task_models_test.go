@@ -38,7 +38,7 @@ func TestTaskPickerInventory(t *testing.T) {
 	s := &taskSession{sessionCtx: t.Context(), client: api.NewClient(base, server.Client()), info: &api.ShowResponse{}, cloudEnabled: true}
 	run := func(text string) chatui.Reply {
 		t.Helper()
-		r, err := s.execute(t.Context(), chatui.Input{Text: text}, nil, nil)
+		r, err := executeTask(t.Context(), s, text)
 		if err != nil {
 			t.Fatal(err)
 		}

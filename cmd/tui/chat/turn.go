@@ -20,10 +20,11 @@ type doneMsg struct {
 }
 
 type turn struct {
-	parent context.Context //nolint:containedctx // The UI drains final outcomes until the program exits.
-	ctx    context.Context //nolint:containedctx // Esc cancels only this worker and its in-flight approval.
-	cancel context.CancelFunc
-	events chan tea.Msg
+	permissionsEdited bool            // Owned by the event loop.
+	parent            context.Context //nolint:containedctx // The UI drains final outcomes until the program exits.
+	ctx               context.Context //nolint:containedctx // Esc cancels only this worker and its in-flight approval.
+	cancel            context.CancelFunc
+	events            chan tea.Msg
 }
 
 func (t *turn) send(ctx context.Context, msg tea.Msg) error {

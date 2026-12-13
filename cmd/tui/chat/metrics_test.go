@@ -109,7 +109,7 @@ func TestApplyAgentEventMetricsClearsOnNewChat(t *testing.T) {
 		EvalCount:       11,
 	}}})
 
-	m.Update(doneMsg{reply: Reply{Action: Clear{}}})
+	m.Update(doneMsg{reply: Reply{Result: Result{Action: Clear{}}}})
 	if m.transcript.lastTurnMetrics != nil {
 		t.Fatalf("metrics survived /new: %#v", m.transcript.lastTurnMetrics)
 	}

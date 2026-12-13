@@ -59,6 +59,7 @@ var ErrCancelled = launch.ErrCancelled
 
 type SelectItem struct {
 	Name              string
+	Value             string // Optional command argument when the label differs.
 	Description       string
 	Recommended       bool
 	AvailabilityBadge string

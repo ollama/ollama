@@ -264,46 +264,17 @@ func (m *composer) applyTokenSlashCompletion(s State) bool {
 	return true
 }
 
-// LocalCommand handles actions that need the terminal or the visible transcript.
-type LocalCommand uint8
-
-const (
-	CopyAnswer LocalCommand = iota + 1
-	Quit
-)
-
-type Command struct {
-	Name, Description string
-	Arguments         []string
-	Local             LocalCommand
-	Picker            string // Exact invocation that opens a selector without a progress message.
-	// Apply handles UI-only arguments on the event loop, including during a turn.
-	Apply func(*State, string) bool
-}
-
-func (s State) command(name string) Command {
-	for _, c := range s.Commands {
-		if c.Name == name {
-			return c
-		}
-	}
-	return Command{}
-}
-
-func (s State) opensPicker(text string) bool {
-	if !strings.HasPrefix(text, "/") {
-		return false
-	}
-	fields := strings.Fields(text)
-	return len(fields) <= 2 && s.command(fields[0]).Picker == strings.Join(fields, " ")
-}
-
 func (s State) slashNameCompletions(prefix string) []chatCompletion {
 	var out []chatCompletion
 	prefix = strings.ToLower(prefix)
 	for _, c := range s.Commands {
-		if strings.HasPrefix(c.Name, prefix) {
-			out = append(out, chatCompletion{value: c.Name, label: c.Name, description: c.Description})
+		for _, name := range append([]string{c.Name}, c.Aliases...) {
+			if prefix == "/" && name != c.Name {
+				continue
+			}
+			if strings.HasPrefix(name, prefix) {
+				out = append(out, chatCompletion{value: name, label: name, description: c.Description})
+			}
 		}
 	}
 	return out
@@ -317,7 +288,7 @@ func (m *composer) slashCompletions(s State) []chatCompletion {
 	cmd, _, args := strings.Cut(text, " ")
 	if args {
 		var out []chatCompletion
-		for _, arg := range s.command(cmd).Arguments {
+		for _, arg := range s.Commands.lookup(cmd).Arguments {
 			name := cmd + " " + arg
 			if strings.HasPrefix(name, text) {
 				out = append(out, chatCompletion{label: name, value: name})
@@ -333,7 +304,7 @@ func (m *composer) completeInput(s State) bool {
 	if slash && start > 0 {
 		return m.applyTokenSlashCompletion(s)
 	}
-	if slash && s.command(token).Name != "" {
+	if slash && s.Commands.lookup(token).Name != "" {
 		return false
 	}
 	options := m.completions(s)

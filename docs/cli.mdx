@@ -22,7 +22,9 @@ Use the arrow keys and Enter or press a number to approve once, remember an acti
 
 Remembered permissions last until you clear the conversation, load or switch models, or exit. They apply to the exact shell command in the current folder, the selected file operation and path, an individual skill, or all calls to the selected web tool.
 
-Press Ctrl+O to inspect tool calls, results, and thinking. PgUp opens conversation history. Type `@` to complete a path in the current folder. Use `/think` to choose a thinking mode, `/prompt` to preview the request, `/tools` to toggle tools, or `/system off` to disable the built-in instructions. Use `/skills import codex` or `/skills import claude` to copy skills into your Ollama skills directory. Existing skills are preserved.
+Press Ctrl+O to open a scrollable snapshot of tool calls and their available output. The chat continues while you read. Press Ctrl+O or Esc to return to it. PgUp opens conversation history. Use `/think show` or `/think hide` to change the display during a response. The `/think` menu also lists the model's supported effort settings. A new effort takes effect on the next request. Starting with `--hidethinking` keeps reasoning hidden throughout the session.
+
+Type `@` to complete a path in the current folder. Use `/prompt` to preview the request, `/tools` to toggle tools, or `/system off` to disable the built-in instructions. Use `/skills import codex` or `/skills import claude` to copy skills into your Ollama skills directory. Existing skills are preserved.
 
 Use `/help` for commands, `/hotkeys` for shortcuts, and Esc to stop a response or cancel a tool. When idle, press Esc twice to clear a draft or Ctrl+D twice to quit. Use `/skills` to see available skills and `/show prompt` to inspect the instructions. Conversations last for the session. Use `/save NAME` to save the conversation as an Ollama model, `/load NAME` to load one, `/compact` to summarize context, or `/clear` to start fresh. Use `OLLAMA_NOHISTORY=1` to disable prompt history.
 
