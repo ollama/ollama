@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [Media Tagger](https://github.com/Liwindo/media-tagger) - Windows app that tags photos, videos and memes with local vision models for the Nextcloud search
 
 ### Observability & Monitoring
 
