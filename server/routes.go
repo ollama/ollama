@@ -1234,7 +1234,11 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
+	g, ctx := errgroup.WithContext(c.Request.Context())
+	if runner, ok := r.(interface{ EmbeddingConcurrency() int }); ok {
+		// Tokenization also calls the runner, before Embedding acquires a slot.
+		g.SetLimit(runner.EmbeddingConcurrency())
+	}
 
 	adjustTokenLimit := func(tokens []int, limit int) int {
 		if bos := m.metadata.Int("tokenizer.ggml.bos_token_id"); len(tokens) > 0 && tokens[0] != int(bos) && m.metadata.Bool("add_bos_token", true) {
@@ -1353,7 +1357,6 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return r.Embedding(ctx, truncated, item.media)
 	}
 
-	var g errgroup.Group
 	embeddings := make([][]float32, len(input))
 	var totalTokens uint64
 	for i, item := range input {
