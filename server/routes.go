@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -2734,12 +2735,28 @@ func (s *Server) StatusHandler(c *gin.Context) {
 // It covers tuning values only; paths, hosts, origins and proxies stay out.
 func (s *Server) serverSettings() *api.ServerSettings {
 	sources := make(map[string]string)
-	source := func(field, env string) {
-		if envconfig.Var(env) != "" {
+	// source labels a field "env" only when its getter took the value. The
+	// numeric and duration getters log a warning and fall back to their
+	// default on a value they cannot parse, so such a value is "default".
+	source := func(field, env string, parses func(string) bool) {
+		if v := envconfig.Var(env); v != "" && (parses == nil || parses(v)) {
 			sources[field] = "env"
 		} else {
 			sources[field] = "default"
 		}
+	}
+	// Same parsing as envconfig.Uint.
+	parsesUint := func(v string) bool {
+		_, err := strconv.ParseUint(v, 10, 64)
+		return err == nil
+	}
+	// Same parsing as envconfig.KeepAlive and envconfig.LoadTimeout.
+	parsesDuration := func(v string) bool {
+		if _, err := time.ParseDuration(v); err == nil {
+			return true
+		}
+		_, err := strconv.ParseInt(v, 10, 64)
+		return err == nil
 	}
 
 	settings := &api.ServerSettings{
@@ -2765,15 +2782,17 @@ func (s *Server) serverSettings() *api.ServerSettings {
 		}
 	}
 
-	source("context_length", "OLLAMA_CONTEXT_LENGTH")
-	source("num_parallel", "OLLAMA_NUM_PARALLEL")
-	source("max_loaded_models", "OLLAMA_MAX_LOADED_MODELS")
-	source("max_queue", "OLLAMA_MAX_QUEUE")
-	source("keep_alive", "OLLAMA_KEEP_ALIVE")
-	source("load_timeout", "OLLAMA_LOAD_TIMEOUT")
-	source("flash_attention", "OLLAMA_FLASH_ATTENTION")
-	source("kv_cache_type", "OLLAMA_KV_CACHE_TYPE")
-	source("sched_spread", "OLLAMA_SCHED_SPREAD")
+	source("context_length", "OLLAMA_CONTEXT_LENGTH", parsesUint)
+	source("num_parallel", "OLLAMA_NUM_PARALLEL", parsesUint)
+	source("max_loaded_models", "OLLAMA_MAX_LOADED_MODELS", parsesUint)
+	source("max_queue", "OLLAMA_MAX_QUEUE", parsesUint)
+	source("keep_alive", "OLLAMA_KEEP_ALIVE", parsesDuration)
+	source("load_timeout", "OLLAMA_LOAD_TIMEOUT", parsesDuration)
+	// The boolean getters treat any value they cannot parse as true, and
+	// the cache type is used as given, so any set value takes effect.
+	source("flash_attention", "OLLAMA_FLASH_ATTENTION", nil)
+	source("kv_cache_type", "OLLAMA_KV_CACHE_TYPE", nil)
+	source("sched_spread", "OLLAMA_SCHED_SPREAD", nil)
 
 	return settings
 }

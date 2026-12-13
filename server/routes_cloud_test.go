@@ -169,6 +169,33 @@ func TestStatusHandlerSettings(t *testing.T) {
 			t.Fatalf("expected keep_alive -1, got %s", got)
 		}
 	})
+
+	t.Run("rejected values report the default source", func(t *testing.T) {
+		for _, k := range settingsEnv {
+			t.Setenv(k, "")
+		}
+		// Each getter logs "invalid environment variable, using default"
+		// for these, so the value in effect is the default.
+		t.Setenv("OLLAMA_CONTEXT_LENGTH", "big")
+		t.Setenv("OLLAMA_NUM_PARALLEL", "two")
+		t.Setenv("OLLAMA_MAX_LOADED_MODELS", "-1")
+		t.Setenv("OLLAMA_MAX_QUEUE", "lots")
+		t.Setenv("OLLAMA_KEEP_ALIVE", "forever")
+		t.Setenv("OLLAMA_LOAD_TIMEOUT", "soon")
+
+		got := status(t, &Server{defaultNumCtx: 32768}).Settings
+		if got.NumParallel != 0 || got.MaxQueue != 512 || got.ContextLength != 32768 {
+			t.Fatalf("expected default values, got %+v", got)
+		}
+		for _, field := range []string{
+			"context_length", "num_parallel", "max_loaded_models",
+			"max_queue", "keep_alive", "load_timeout",
+		} {
+			if got.Sources[field] != "default" {
+				t.Errorf("expected %s source default, got %q", field, got.Sources[field])
+			}
+		}
+	})
 }
 
 func TestCloudDisabledBlocksRemoteOperations(t *testing.T) {
