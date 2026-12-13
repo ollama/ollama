@@ -181,6 +181,38 @@ get_weather(location="New York")</function_calls>`,
 			},
 		},
 		{
+			name:  "tool call with quoted dict key beginning with colon",
+			input: `<function_calls>inspect(headers={":path":"/"})</function_calls>`,
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "inspect",
+						Arguments: testArgs(map[string]any{
+							"headers": map[string]any{
+								":path": "/",
+							},
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:  "tool call with single-quoted dict key beginning with colon",
+			input: `<function_calls>inspect(headers={':method':'GET'})</function_calls>`,
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "inspect",
+						Arguments: testArgs(map[string]any{
+							"headers": map[string]any{
+								":method": "GET",
+							},
+						}),
+					},
+				},
+			},
+		},
+		{
 			name:  "tool call with no arguments",
 			input: `<function_calls>get_current_time()</function_calls>`,
 			expectedCalls: []api.ToolCall{

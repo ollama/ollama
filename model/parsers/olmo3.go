@@ -429,6 +429,54 @@ func parseOlmo3Array(s string) ([]any, error) {
 	return arr, nil
 }
 
+// findOlmo3ObjectSeparator returns the index of the key/value colon in an object
+// entry, skipping colons inside quoted strings or nested brackets.
+func findOlmo3ObjectSeparator(s string) int {
+	inString := false
+	stringChar := byte(0)
+	escaped := false
+	depth := 0
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inString {
+			escaped = true
+			continue
+		}
+		if (c == '"' || c == '\'') && !inString {
+			inString = true
+			stringChar = c
+			continue
+		}
+		if c == stringChar && inString {
+			inString = false
+			stringChar = 0
+			continue
+		}
+		if inString {
+			continue
+		}
+
+		switch c {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ':':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+
+	return -1
+}
+
 func parseOlmo3Object(s string) (map[string]any, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -444,8 +492,8 @@ func parseOlmo3Object(s string) (map[string]any, error) {
 			continue
 		}
 
-		// Find colon separator
-		colonIdx := strings.Index(part, ":")
+		// Find the colon separator, ignoring colons inside quoted keys
+		colonIdx := findOlmo3ObjectSeparator(part)
 		if colonIdx == -1 {
 			return nil, fmt.Errorf("invalid object entry: %s", part)
 		}
