@@ -137,6 +137,18 @@ func TestDeepSeekV41ParserChatAndIncompleteCall(t *testing.T) {
 	}
 }
 
+func TestDeepSeekV41RejectsParameterWithoutType(t *testing.T) {
+	const block = "<｜DSML｜ calls><｜DSML｜ invoke name=\"say\">" +
+		"<｜DSML｜ parameter name=\"text\">first</｜DSML｜ parameter></｜DSML｜ invoke>" +
+		"<｜DSML｜ invoke name=\"next\"><｜DSML｜ parameter name=\"text\" string=\"true\">second</｜DSML｜ parameter>" +
+		"</｜DSML｜ invoke></｜DSML｜ calls>"
+	p := &DeepSeekV41Parser{}
+	p.Init(nil, nil, &api.ThinkValue{Value: false})
+	if _, _, calls, err := p.Add(block, true); len(calls) != 0 || err == nil {
+		t.Fatalf("malformed block returned calls=%v error=%v", calls, err)
+	}
+}
+
 func TestDeepSeekV41ParserDecodedToolToken(t *testing.T) {
 	tok, err := tokenizer.LoadFromBytes([]byte(`{
 		"model":{"type":"BPE","vocab":{},"merges":[]},

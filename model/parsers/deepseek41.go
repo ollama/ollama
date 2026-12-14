@@ -179,13 +179,13 @@ func (p *DeepSeekV41Parser) consumeToolBlock() (bool, error) {
 			continue
 		}
 		if after, ok := strings.CutPrefix(p.buffer, deepseek41ParamOpen); ok {
-			key, afterKey, ok := strings.Cut(after, "\" string=\"")
+			header, rest, ok := strings.Cut(after, "\">")
 			if !ok {
 				return false, nil
 			}
-			flag, rest, ok := strings.Cut(afterKey, "\">")
+			key, flag, ok := strings.Cut(header, "\" string=\"")
 			if !ok {
-				return false, nil
+				return false, fmt.Errorf("missing DeepSeek V4.1 parameter type")
 			}
 			if flag != "true" && flag != "false" {
 				return false, fmt.Errorf("invalid DeepSeek V4.1 parameter type %q", flag)
