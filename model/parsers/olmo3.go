@@ -207,10 +207,12 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 // OLMo3 also permits bare string values. A quote starts a quoted string at
 // the beginning of a value or collection element, but can be part of bare text.
 type olmo3ArgumentContext struct {
-	inCall     bool
-	assigned   bool
-	valueStart bool
-	containers []olmo3Container
+	inCall      bool
+	assigned    bool
+	valueStart  bool
+	bareQuote   rune
+	bareEscaped bool
+	containers  []olmo3Container
 }
 
 type olmo3Container struct {
@@ -220,6 +222,17 @@ type olmo3Container struct {
 }
 
 func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
+	if c.bareQuote != 0 {
+		switch {
+		case c.bareEscaped:
+			c.bareEscaped = false
+		case r == '\\':
+			c.bareEscaped = true
+		case r == c.bareQuote:
+			c.bareQuote = 0
+		}
+		return false
+	}
 	if unicode.IsSpace(r) {
 		return false
 	}
@@ -249,6 +262,11 @@ func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
 			c.valueStart, current.hasColon = true, false
 		case r == ':' && current.values && current.close == '}' && !current.hasColon:
 			c.valueStart, current.hasColon = true, true
+		case !current.values && (r == '\'' || r == '"'):
+			// Follow the argument decoder's nesting inside a bare
+			// expression without treating it as a quoted tool value.
+			c.bareQuote = r
+			return false
 		}
 	}
 	var close rune

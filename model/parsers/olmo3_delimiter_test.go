@@ -112,3 +112,34 @@ func TestOlmo3BareExpressionBeforeQuotedArgument(t *testing.T) {
 		t.Fatalf("msg=%#v", msg)
 	}
 }
+
+func TestOlmo3QuotesInsideBareExpressions(t *testing.T) {
+	tests := []struct {
+		input string
+		want  any
+	}{
+		{`say(expr=f("), a="))`, `f("), a=")`},
+		{`say(expr=[f("), ")])`, []any{`f("), ")`}},
+	}
+	for _, tt := range tests {
+		input := olmo3FuncCallsOpenTag + tt.input + olmo3FuncCallsCloseTag + "Tail."
+		p := ParserForName("olmo3")
+		p.Init(nil, nil, nil)
+		var content string
+		var calls []api.ToolCall
+		for i := range len(input) {
+			text, _, parsed, err := p.Add(input[i:i+1], false)
+			if err != nil {
+				t.Fatalf("%s: %v", tt.input, err)
+			}
+			content += text
+			calls = append(calls, parsed...)
+		}
+		if len(calls) != 1 || content != "Tail." {
+			t.Fatalf("%s: content=%q calls=%v", tt.input, content, calls)
+		}
+		if got, _ := calls[0].Function.Arguments.Get("expr"); !reflect.DeepEqual(got, tt.want) {
+			t.Fatalf("%s: expr=%#v, want %#v", tt.input, got, tt.want)
+		}
+	}
+}
