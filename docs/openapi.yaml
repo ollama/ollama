@@ -1226,8 +1226,7 @@ components:
           description: Return each vector as an array of numbers or a base64-encoded sequence of little-endian float32 values.
         dimensions:
           type: integer
-          minimum: 1
-          description: Requested number of output dimensions. Supported values depend on the model. Omit to return the model's full vector.
+          description: Set `dimensions` to a positive, model-supported vector length. Omit `dimensions` or set it to `0` to return the full vector.
     OpenAIEmbeddingList:
       type: object
       required: [object, data, model, usage]
@@ -3290,7 +3289,10 @@ paths:
   /v1/models:
     get:
       summary: List OpenAI-compatible models
-      description: "List installed models on the local server or cloud models at https://ollama.com."
+      description: |
+        List installed models on the local server or cloud models at https://ollama.com.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiListModels
       servers:
         - url: http://localhost:11434
@@ -3322,12 +3324,6 @@ paths:
                     object: model
                     created: 1775001600
                     owned_by: library
-        "500":
-          description: Could not list models.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OpenAIModelEndpointError"
   /v1/models/{model}:
     get:
       summary: Retrieve an OpenAI-compatible model
@@ -3336,6 +3332,8 @@ paths:
         To look up a cloud model through the local server, sign in to Ollama and use the model's `:cloud` name.
 
         See the [Errors guide](/api/errors) for other HTTP statuses.
+
+        If the local server returns `401` with a `signin_url`, open it to sign in. If Ollama Cloud returns `410`, choose a model from the current list.
       operationId: openaiRetrieveModel
       servers:
         - url: http://localhost:11434
@@ -3379,24 +3377,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "401":
-          description: Sign in to look up a cloud model through the local server. The response may include a `signin_url`.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error:
+                  message: invalid model name
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           description: Model not found.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "410":
-          description: The cloud model has been retired.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OpenAIModelEndpointError"
+              example:
+                error:
+                  message: model 'example-model' not found
+                  type: not_found_error
+                  param: null
+                  code: null
         default:
           description: Could not retrieve the model. The local proxy can return the native Ollama error format.
           content:
@@ -3405,10 +3403,15 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/OpenAIModelEndpointError"
                   - $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: 'ollama cloud is disabled: remote model details are unavailable'
   /v1/embeddings:
     post:
       summary: Generate OpenAI-compatible embeddings
-      description: "Generate embeddings from text with a local Ollama server. Send one string or a list of strings."
+      description: |
+        Generate embeddings from text with a local Ollama server. Send one string or a list of strings.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateEmbedding
       x-mint:
         metadata:
@@ -3453,24 +3456,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
+              example:
+                error:
+                  message: 'Invalid value for ''encoding_format'' = hex. Supported values: [''float'', ''base64''].'
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           description: Model not found. Download the model to the local server before requesting embeddings.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "500":
-          description: Could not load the model or generate embeddings.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "503":
-          description: The local server's request queue is full.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OpenAIModelEndpointError"
+              example:
+                error:
+                  message: model 'example-model' not found
+                  type: not_found_error
+                  param: null
+                  code: null
   /api/tags:
     get:
       summary: List models
