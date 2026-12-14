@@ -591,6 +591,89 @@ components:
                 description: "Log probabilities for generated tokens, when requested and available."
         usage:
           $ref: "#/components/schemas/OpenAIGenerationUsage"
+    OpenAIResponsesInputMessage:
+      title: Message
+      type: object
+      required: [role]
+      properties:
+        type:
+          const: message
+          description: Omit `type` to send a message using `role` and `content`.
+        role:
+          type: string
+          description: Sender role for the message.
+        content:
+          description: Message text or content parts such as `input_text` and `input_image`.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+    OpenAIResponsesFunctionCall:
+      title: Function call
+      type: object
+      required: [type, call_id, name, arguments]
+      properties:
+        type:
+          const: function_call
+        id:
+          type: string
+          description: Item ID from the earlier response, when present.
+        call_id:
+          type: string
+          description: Call ID from the earlier response. Use the same ID in the corresponding function output.
+        name:
+          type: string
+          description: Name of the function the model called.
+        namespace:
+          type: string
+          description: Namespace from the earlier response, when present.
+        arguments:
+          type: string
+          description: Function arguments as a JSON-encoded string.
+          examples: ['{"city":"Paris"}']
+    OpenAIResponsesFunctionCallOutput:
+      title: Function output
+      type: object
+      required: [type, output]
+      if:
+        not:
+          required: [call_id]
+          properties:
+            call_id:
+              type: string
+      then:
+        required: [name]
+      properties:
+        type:
+          const: function_call_output
+        id:
+          type: string
+          description: Optional ID for this output item.
+        call_id:
+          type: [string, "null"]
+          description: Call ID of the function whose result this item returns. Use `name` for a standalone output.
+        name:
+          type: string
+          description: Function name for a standalone output. Required when `call_id` is omitted or null.
+        namespace:
+          type: string
+          description: Optional function namespace for a standalone output.
+        output:
+          description: Result from your function as a string or an array of content parts.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                required: [type]
+                properties:
+                  type:
+                    type: string
+                    description: Content part type, such as `input_text`.
+                  text:
+                    type: string
+                    description: Text for a text content part.
     OpenAIResponsesRequest:
       type: object
       required: [model]
@@ -599,30 +682,24 @@ components:
           type: string
           description: "Name of the model to use for the response."
         input:
-          description: Text prompt or input items, such as messages and function call outputs
+          description: Text prompt or ordered input items, including messages, function calls, and function results.
           oneOf:
             - type: string
             - type: array
               items:
-                type: object
-                properties:
-                  type:
-                    type: string
-                    description: "Kind of input item. Use message for a conversation message, function_call to replay a call, and function_call_output to supply its result."
-                    examples: [message, function_call, function_call_output]
-                  role:
-                    type: string
-                    description: "Sender role for a message input item."
-                  content:
-                    description: Message content as text or parts such as input_text and input_image
-                    oneOf:
-                      - type: string
-                      - type: array
-                        items:
-                          type: object
-                  call_id:
-                    type: string
-                    description: "Identifier that links a function call output to the earlier call."
+                oneOf:
+                  - $ref: "#/components/schemas/OpenAIResponsesInputMessage"
+                  - $ref: "#/components/schemas/OpenAIResponsesFunctionCall"
+                  - $ref: "#/components/schemas/OpenAIResponsesFunctionCallOutput"
+                  - title: Other input item
+                    type: object
+                    required: [type]
+                    properties:
+                      type:
+                        type: string
+                        description: Another input item type supported by the selected server and model.
+                        not:
+                          enum: [message, function_call, function_call_output]
         instructions:
           type: string
           description: "Instructions inserted before the input as a system message."
@@ -2381,6 +2458,10 @@ paths:
       description: |
         Generate a response from text or input items using the OpenAI-compatible Responses API.
         Requests are stateless. Send relevant conversation history in `input`.
+
+        To return a function result, send the earlier `function_call` and a matching `function_call_output` in `input`.
+        Reuse the `call_id` from the response.
+
         Direct cloud requests require an Ollama bearer API key. Built-in web search through
         this endpoint is unavailable on the hosted API.
 
@@ -2405,9 +2486,41 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/OpenAIResponsesRequest"
-            example:
-              model: gemma4:31b
-              input: Say hello in one sentence.
+            examples:
+              text:
+                summary: Text prompt
+                value:
+                  model: gemma4:31b
+                  input: Say hello in one sentence.
+              request_function_call:
+                summary: Request a function call
+                value:
+                  model: gemma4:31b
+                  input: What's the weather in Paris?
+                  tools:
+                    - type: function
+                      name: get_weather
+                      description: Get the current weather in a city.
+                      parameters:
+                        type: object
+                        properties:
+                          city:
+                            type: string
+                        required: [city]
+              return_function_output:
+                summary: Return a function result
+                value:
+                  model: gemma4:31b
+                  input:
+                    - role: user
+                      content: What's the weather in Paris?
+                    - type: function_call
+                      call_id: call_weather
+                      name: get_weather
+                      arguments: '{"city":"Paris"}'
+                    - type: function_call_output
+                      call_id: call_weather
+                      output: '{"temperature_c":18,"conditions":"sunny"}'
       responses:
         "200":
           description: A response or a stream of response events
@@ -2415,24 +2528,43 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIResponsesResponse"
-              example:
-                id: resp_example
-                object: response
-                created_at: 1780000000
-                completed_at: 1780000001
-                status: completed
-                model: gemma4:31b
-                output:
-                  - id: msg_example
-                    type: message
+              examples:
+                text:
+                  summary: Text response
+                  value:
+                    id: resp_example
+                    object: response
+                    created_at: 1780000000
+                    completed_at: 1780000001
                     status: completed
-                    role: assistant
-                    content:
-                      - type: output_text
-                        text: Hello there!
-                        annotations: []
-                        logprobs: []
-                usage: {input_tokens: 12, output_tokens: 4, total_tokens: 16}
+                    model: gemma4:31b
+                    output:
+                      - id: msg_example
+                        type: message
+                        status: completed
+                        role: assistant
+                        content:
+                          - type: output_text
+                            text: Hello there!
+                            annotations: []
+                            logprobs: []
+                    usage: {input_tokens: 12, output_tokens: 4, total_tokens: 16}
+                function_call:
+                  summary: Function call response
+                  value:
+                    id: resp_weather
+                    object: response
+                    created_at: 1780000000
+                    completed_at: 1780000001
+                    status: completed
+                    model: gemma4:31b
+                    output:
+                      - id: fc_resp_weather_0
+                        type: function_call
+                        status: completed
+                        call_id: call_weather
+                        name: get_weather
+                        arguments: '{"city":"Paris"}'
             text/event-stream:
               schema:
                 type: string
