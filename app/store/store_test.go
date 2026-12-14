@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package store
 
@@ -6,11 +6,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/internal/onboarding"
 )
+
+func skipPairedOnboardingOnLinux(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "linux" {
+		t.Skip("CLI onboarding uses the config marker on Linux")
+	}
+}
 
 func TestStore(t *testing.T) {
 	s, cleanup := setupTestStore(t)
@@ -290,6 +298,7 @@ func TestSettingsSurviveInvalidOnboardingMarker(t *testing.T) {
 }
 
 func TestAppCompletionReachesCLI(t *testing.T) {
+	skipPairedOnboardingOnLinux(t)
 	for _, source := range []string{"app", "existing database"} {
 		t.Run(source, func(t *testing.T) {
 			s := setupPairedOnboarding(t)
@@ -318,6 +327,7 @@ func TestAppCompletionReachesCLI(t *testing.T) {
 }
 
 func TestLegacyAppCompletionReachesCLI(t *testing.T) {
+	skipPairedOnboardingOnLinux(t)
 	for _, schema := range []int{1, 16, 17, 0} {
 		t.Run(fmt.Sprint(schema), func(t *testing.T) {
 			s := setupPairedOnboarding(t)
@@ -347,6 +357,7 @@ func TestLegacyAppCompletionReachesCLI(t *testing.T) {
 }
 
 func TestCLICompletionReachesApp(t *testing.T) {
+	skipPairedOnboardingOnLinux(t)
 	for _, installed := range []bool{false, true} {
 		s := setupPairedOnboarding(t)
 		stale := Settings{SelectedModel: "saved-model"}

@@ -1,9 +1,10 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package server
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -381,7 +382,7 @@ time=2025-06-30T09:25:56.197-07:00 level=DEBUG source=ggml.go:155 msg="key not f
 	}
 }
 
-func TestGetInferenceInfoTimeout(t *testing.T) {
+func TestGetInferenceInfoNoData(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
 	tmpDir := t.TempDir()
@@ -390,11 +391,139 @@ func TestGetInferenceInfoTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to write log file %s: %s", serverLogPath, err)
 	}
-	_, err = GetInferenceInfo(ctx)
-	if err == nil {
-		t.Fatal("expected timeout")
-	}
-	if !strings.Contains(err.Error(), "timeout") {
+	info, err := GetInferenceInfo(ctx)
+	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
+	}
+	if len(info.Computes) != 0 || info.DefaultContextLength != 0 {
+		t.Fatalf("expected empty inference info, got %+v", info)
+	}
+}
+
+func TestSplitCommandLine(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+		want []string
+	}{
+		{"plain", "/usr/local/bin/ollama serve", []string{"/usr/local/bin/ollama", "serve"}},
+		{"quoted path", `"/opt/Ollama App/ollama" serve`, []string{"/opt/Ollama App/ollama", "serve"}},
+		{"escaped quote", `"C:\\Ollama\\ollama" serve`, []string{"C:\\Ollama\\ollama", "serve"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := splitCommandLine(tt.line); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("splitCommandLine(%q) = %#v, want %#v", tt.line, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestScanUsesLatestStartup(t *testing.T) {
+	parser := newInferenceParser()
+	log := `time=2025-07-01T10:00:00Z level=INFO source=types.go:130 msg="inference compute" id=0 library=cpu variant="" compute="" driver=0.0 name="" total="16.0 GiB" available="15.0 GiB"
+time=2025-07-01T10:00:00Z level=INFO source=routes.go:1721 msg="vram-based default context" total_vram="16.0 GiB" default_num_ctx=4096
+time=2025-07-01T11:00:00Z level=INFO source=types.go:130 msg="inference compute" id=0 library=cuda variant=v12 compute=8.6 driver=12.8 name="NVIDIA RTX" total="24.0 GiB" available="23.0 GiB"
+time=2025-07-01T11:00:00Z level=INFO source=routes.go:1721 msg="vram-based default context" total_vram="24.0 GiB" default_num_ctx=8192
+`
+	info := &InferenceInfo{}
+	if !parser.scan(strings.NewReader(log), info) {
+		t.Fatal("scan returned false")
+	}
+	if len(info.Computes) != 1 || info.Computes[0].Library != "cuda" {
+		t.Errorf("computes = %#v, want the cuda block", info.Computes)
+	}
+	if info.DefaultContextLength != 8192 {
+		t.Errorf("DefaultContextLength = %d, want 8192", info.DefaultContextLength)
+	}
+}
+
+func TestSplitCommandLineKeepsWindowsBackslashes(t *testing.T) {
+	line := `"C:\Ollama\ollama.exe" serve`
+	want := []string{`C:\Ollama\ollama.exe`, "serve"}
+	if got := splitCommandLine(line); !reflect.DeepEqual(got, want) {
+		t.Errorf("splitCommandLine(%q) = %#v, want %#v", line, got, want)
+	}
+}
+
+func TestServerCmdDoesNotInheritWildcard(t *testing.T) {
+	t.Setenv("OLLAMA_HOST", "0.0.0.0:11434")
+	t.Setenv("OLLAMA_ORIGINS", "*")
+
+	tmpDir := t.TempDir()
+	st := &store.Store{DBPath: filepath.Join(tmpDir, "db.sqlite")}
+	defer st.Close()
+	if err := st.SetSettings(store.Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: st}
+
+	cmd, err := s.cmd(t.Context())
+	if err != nil {
+		t.Fatalf("s.cmd() error = %v", err)
+	}
+	host, origins := "", ""
+	for _, env := range cmd.Env {
+		if strings.HasPrefix(env, "OLLAMA_HOST=") {
+			host = env
+		}
+		if strings.HasPrefix(env, "OLLAMA_ORIGINS=") {
+			origins = env
+		}
+	}
+	if host != "OLLAMA_HOST=127.0.0.1:11434" {
+		t.Errorf("OLLAMA_HOST = %q, want loopback with the same port", host)
+	}
+	if origins != "" {
+		t.Errorf("inherited wildcard origins were kept: %q", origins)
+	}
+}
+
+func TestRestrictedHost(t *testing.T) {
+	tests := []struct {
+		endpoint string
+		want     string
+		ok       bool
+	}{
+		{"http://0.0.0.0:11434", "127.0.0.1", true},
+		{"http://127.0.0.1:11434", "", false},
+		{"http://[::]:11434", "::1", true},
+		{"http://[::1]:11434", "", false},
+		{"http://:11434", "127.0.0.1", true},
+		{"unix:///tmp/ollama.sock", "", false},
+	}
+	for _, tt := range tests {
+		u, err := url.Parse(tt.endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := restrictedHost(u)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("restrictedHost(%q) = (%q, %v), want (%q, %v)", tt.endpoint, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+func TestServerCmdExposeIPv6(t *testing.T) {
+	t.Setenv("OLLAMA_HOST", "http://[::]:11434")
+	tmpDir := t.TempDir()
+	st := &store.Store{DBPath: filepath.Join(tmpDir, "db.sqlite")}
+	defer st.Close()
+	if err := st.SetSettings(store.Settings{Expose: true}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{store: st}
+	cmd, err := s.cmd(t.Context())
+	if err != nil {
+		t.Fatalf("s.cmd() error = %v", err)
+	}
+	host := ""
+	for _, env := range cmd.Env {
+		if strings.HasPrefix(env, "OLLAMA_HOST=") {
+			host = env
+		}
+	}
+	if host != "OLLAMA_HOST=[::]:11434" {
+		t.Errorf("OLLAMA_HOST = %q, want an IPv6 wildcard", host)
 	}
 }

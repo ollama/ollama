@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package tools
 
@@ -428,7 +428,7 @@ func wrapLines(text string, width int) []string {
 func (b *Browser) displayPage(page *responses.Page, cursor, loc, numLines int) (string, error) {
 	totalLines := len(page.Lines)
 
-	if loc >= totalLines {
+	if loc < 0 || loc >= totalLines {
 		return "", fmt.Errorf("invalid location: %d (max: %d)", loc, totalLines-1)
 	}
 
