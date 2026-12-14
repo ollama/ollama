@@ -373,6 +373,7 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 		body        string
 		contentType string
 		encoding    string
+		length      string
 		upstream    string
 		cut         bool
 		wantStatus  int
@@ -403,6 +404,15 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 			wantStatus:  http.StatusBadGateway,
 		},
 		{
+			name:        "declared length before the body",
+			path:        "/v1/chat/completions",
+			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "application/json",
+			length:      "4096",
+			cut:         true,
+			wantStatus:  http.StatusBadGateway,
+		},
+		{
 			name:        "complete stream",
 			path:        "/v1/chat/completions",
 			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
@@ -416,6 +426,9 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 				w.Header().Set("Content-Type", tt.contentType)
 				if tt.encoding != "" {
 					w.Header().Set("Content-Encoding", tt.encoding)
+				}
+				if tt.length != "" {
+					w.Header().Set("Content-Length", tt.length)
 				}
 				_, _ = io.WriteString(w, tt.upstream)
 				w.(http.Flusher).Flush()
