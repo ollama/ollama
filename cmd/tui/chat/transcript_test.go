@@ -3,7 +3,6 @@ package chat
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
@@ -33,14 +32,11 @@ func TestChatMixedToolGroupUsesMixedPrefix(t *testing.T) {
 }
 
 func TestChatToolStatusLineDoesNotUseDisclosureGlyph(t *testing.T) {
-	startedAt := time.Date(2026, 6, 22, 13, 0, 0, 0, time.UTC)
 	entry := newChatEntry(chatEntry{
-		role:       "tool",
-		label:      `Web Search("who is parth sareen")`,
-		status:     agent.ToolStatusDone,
-		content:    "hidden result",
-		startedAt:  startedAt,
-		finishedAt: startedAt.Add(812 * time.Millisecond),
+		role:    "tool",
+		label:   `Web Search("who is parth sareen")`,
+		status:  agent.ToolStatusDone,
+		content: "hidden result",
 	})
 
 	line := stripChatANSI(toolStatusLine(entry))
@@ -95,26 +91,13 @@ func TestChatToolStatusMarkerUsesStateColors(t *testing.T) {
 	if prefix != chatToolRunningStyle.Render("•")+" " {
 		t.Fatalf("running tool prefix = %q, want running-styled marker", prefix)
 	}
-
-	child := newChatEntry(chatEntry{
-		role:   "tool",
-		detail: "bash",
-		label:  `Bash("pwd")`,
-		status: agent.ToolStatusDone,
-	})
-	if line := toolGroupChildStatusLine(child); line != boldToolInvocationName(`Bash("pwd")`) {
-		t.Fatalf("tool group child line = %q, want neutral invocation", line)
-	}
 }
 
 func TestChatToolGroupStatusOmitsResultCounts(t *testing.T) {
-	startedAt := time.Date(2026, 6, 15, 17, 0, 0, 0, time.UTC)
 	entry := newChatEntry(chatEntry{
-		role:       "tool_group",
-		label:      "Tool calls (3)",
-		status:     agent.ToolStatusFailed,
-		startedAt:  startedAt,
-		finishedAt: startedAt.Add(3 * time.Second),
+		role:   "tool_group",
+		label:  "Tool calls (3)",
+		status: agent.ToolStatusFailed,
 		tools: []chatEntry{
 			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusDone}),
 			newChatEntry(chatEntry{role: "tool", status: agent.ToolStatusDone}),
@@ -179,30 +162,6 @@ func TestChatToolGroupStatusRecomputesCachedLabel(t *testing.T) {
 	}
 }
 
-func TestChatToolGroupStatusKeepsHiddenDetectedCount(t *testing.T) {
-	args := map[string]any{"command": "ls"}
-	entry := newChatEntry(chatEntry{
-		role:   "tool_group",
-		label:  "Ran 2 commands",
-		status: agent.ToolStatusDone,
-		tools: []chatEntry{
-			newChatEntry(chatEntry{role: "tool", detail: "bash", label: `Bash("pwd")`, status: agent.ToolStatusDone}),
-		},
-	})
-	entry.tools[0].args = map[string]any{"command": "pwd"}
-	detected := []chatEntry{
-		newChatEntry(chatEntry{role: "tool", detail: "bash", label: `Bash("ls")`, status: "queued", args: args}),
-	}
-
-	grouped := groupCompletedToolEntries([]chatEntry{entry}, detected...)
-	if len(grouped) != 1 || grouped[0].role != "tool_group" || len(grouped[0].tools) != 1 {
-		t.Fatalf("grouped entries = %#v, want visible finished child only", grouped)
-	}
-	if line := stripChatANSI(toolGroupStatusLine(grouped[0])); line != "Ran 2 commands" {
-		t.Fatalf("group status = %q, want hidden detected command counted", line)
-	}
-}
-
 func TestChatToolOutputRendersUnifiedDiff(t *testing.T) {
 	diff := strings.Join([]string{
 		"diff --git a/file.go b/file.go",
@@ -241,14 +200,13 @@ func TestChatToolOutputRendersUnifiedDiff(t *testing.T) {
 
 func TestChatToolOutputHidesInternalTruncationMarker(t *testing.T) {
 	entry := chatEntry{
-		role:     "tool",
-		detail:   "bash",
-		status:   agent.ToolStatusDone,
-		expanded: true,
-		content:  "head\n\n[tool output truncated: showing first ~10 tokens and last ~10 tokens; omitted ~25 tokens. Use a narrower command, line range, or search query if more detail is needed.]\n\ntail",
+		role:    "tool",
+		detail:  "bash",
+		status:  agent.ToolStatusDone,
+		content: "head\n\n[tool output truncated: showing first ~10 tokens and last ~10 tokens; omitted ~25 tokens. Use a narrower command, line range, or search query if more detail is needed.]\n\ntail",
 	}
 
-	rendered := stripChatANSI(strings.Join(renderToolResultLines(entry, 80), "\n"))
+	rendered := stripChatANSI(strings.Join(renderToolOutputLines(entry, entry.content, 80), "\n"))
 	if strings.Contains(rendered, "tool output truncated") || strings.Contains(rendered, "omitted ~25 tokens") {
 		t.Fatalf("internal truncation marker should be hidden from tool output: %q", rendered)
 	}
@@ -257,7 +215,7 @@ func TestChatToolOutputHidesInternalTruncationMarker(t *testing.T) {
 	}
 }
 
-func TestChatRenderTranscriptCachesEntryLinesUntilDirty(t *testing.T) {
+func TestChatRenderTranscriptCachesImmutableEntries(t *testing.T) {
 	m := transcript{
 		wordWrap: true,
 		entries: []chatEntry{
@@ -274,23 +232,20 @@ func TestChatRenderTranscriptCachesEntryLinesUntilDirty(t *testing.T) {
 	if got := stripChatANSI(m.renderTranscript(80)); !strings.Contains(got, "cached line") {
 		t.Fatalf("render should reuse cached lines for unchanged entry: %q", got)
 	}
-
-	m.entries[0].content = "**changed**"
-	m.markEntryDirty(0)
-	if got := stripChatANSI(m.renderTranscript(80)); strings.Contains(got, "cached line") || !strings.Contains(got, "changed") {
-		t.Fatalf("dirty entry should re-render instead of using stale cache: %q", got)
-	}
 }
 
 func TestHistoryWrapChangeInvalidatesCachedLines(t *testing.T) {
 	tr := transcript{entries: []chatEntry{newChatEntry(chatEntry{role: "assistant", content: "**hello**"})}}
 	l := newLayout(80, 20)
-	tr.openHistory("pgup", l, true)
-	if strings.Contains(strings.Join(tr.history.lines, "\n"), "**hello**") {
+	m := chatModel{transcript: tr, layout: l}
+	m.state.WordWrap = true
+	m.openHistory("pgup")
+	if strings.Contains(strings.Join(m.transcript.history.lines, "\n"), "**hello**") {
 		t.Fatal("expected rendered Markdown")
 	}
-	tr.openHistory("pgup", l, false)
-	if !strings.Contains(strings.Join(tr.history.lines, "\n"), "**hello**") {
+	m.state.WordWrap = false
+	m.openHistory("pgup")
+	if !strings.Contains(strings.Join(m.transcript.history.lines, "\n"), "**hello**") {
 		t.Fatal("history reused Markdown after disabling wrap")
 	}
 }
@@ -322,25 +277,20 @@ func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	defer lipgloss.SetColorProfile(profile)
 
-	m := transcript{wordWrap: true, entries: []chatEntry{newChatEntry(chatEntry{
-		role: "assistant",
-		content: strings.Join([]string{
-			"```go",
-			"package main",
-			"```",
-		}, "\n"),
-	})}}
-	m.renderTranscript(80)
-	if got := len(m.entries[0].codeBlocks); got != 1 {
-		t.Fatalf("completed block cache entries = %d, want 1", got)
+	var m transcript
+	l := newLayout(80, 24)
+	state := State{Preferences: Preferences{WordWrap: true}}
+	m.live.answer = "```go\npackage main\n```\n"
+	m.reflow(state, l)
+	if len(m.live.codeBlocks) != 1 {
+		t.Fatalf("completed block cache entries = %d, want 1", len(m.live.codeBlocks))
 	}
-	for key := range m.entries[0].codeBlocks {
-		m.entries[0].codeBlocks[key] = "\x1b[31mcached code\x1b[0m"
+	for key := range m.live.codeBlocks {
+		m.live.codeBlocks[key] = "\x1b[31mcached code\x1b[0m"
 	}
-
-	m.entries[0].content += "\ncontinued response"
-	m.markEntryDirty(0)
-	if got := stripChatANSI(m.renderTranscript(80)); !strings.Contains(got, "cached code") {
+	m.live.answer += "continued response"
+	m.reflow(state, l)
+	if got := stripChatANSI(strings.Join(m.live.lines, "\n")); !strings.Contains(got, "cached code") {
 		t.Fatalf("later streamed content should reuse completed block highlighting: %q", got)
 	}
 }

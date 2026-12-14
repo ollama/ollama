@@ -111,33 +111,22 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return agent.ToolResult{Content: bashContentWithError(sb.String(), "Error: command timed out after "+bashTimeout.String())}, nil
-		}
-		if ctx.Err() == context.Canceled {
-			return agent.ToolResult{Content: bashContentWithError(sb.String(), "Error: command was canceled")}, nil
-		}
-		if errors.Is(err, exec.ErrWaitDelay) {
+		switch {
+		case errors.Is(err, exec.ErrWaitDelay):
 			_ = killBashCommand(cmd)
-			return agent.ToolResult{Content: bashContentWithError(sb.String(), "Error: command output pipes did not close after "+bashWaitDelay.String())}, nil
+			err = fmt.Errorf("command output pipes did not close after %s: %w", bashWaitDelay, err)
+		case ctx.Err() == context.DeadlineExceeded:
+			err = fmt.Errorf("command timed out: %w", ctx.Err())
+		case ctx.Err() != nil:
+			err = ctx.Err()
 		}
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return agent.ToolResult{Content: bashContentWithError(sb.String(), fmt.Sprintf("Exit code: %d", exitErr.ExitCode()))}, nil
-		}
-		return agent.ToolResult{Content: sb.String()}, fmt.Errorf("executing command: %w", err)
+		return agent.ToolResult{Content: sb.String()}, err
 	}
 
 	if sb.Len() == 0 {
 		return agent.ToolResult{Content: "(no output)"}, nil
 	}
 	return agent.ToolResult{Content: sb.String()}, nil
-}
-
-func bashContentWithError(content, msg string) string {
-	if content == "" {
-		return msg
-	}
-	return content + "\n\n" + msg
 }
 
 // This blocklist catches common dangerous commands. Tool approval remains the permission boundary.

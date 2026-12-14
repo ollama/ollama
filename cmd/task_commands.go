@@ -186,8 +186,10 @@ func (t *taskSession) chooseReviewer(ctx context.Context, value string) (chatui.
 func (t *taskSession) commandWeb(ctx context.Context, _, arg string) (reply chatui.Result, err error) {
 	switch arg {
 	case "on":
+		t.webSetting = arg
 		wasEnabled := t.cloudEnabled
-		t.cloudEnabled, t.web = taskCloudAccess(ctx, t.client)
+		t.cloudEnabled = taskCloudEnabled(ctx, t.client)
+		t.web = t.cloudEnabled && taskSignedIn(ctx, t.client)
 		if wasEnabled != t.cloudEnabled {
 			t.replaceInventory(modelInventory{})
 		}
@@ -198,6 +200,7 @@ func (t *taskSession) commandWeb(ctx context.Context, _, arg string) (reply chat
 			return reply, errors.New("run ollama signin to use web tools")
 		}
 	case "off":
+		t.webSetting = arg
 		t.web = false
 	default:
 		return reply, errors.New("use /web on or /web off")
@@ -324,6 +327,7 @@ func (t *taskSession) set(arg string) (string, error) {
 	key, value := chatui.SplitCommand(arg)
 	switch key {
 	case "system":
+		t.systemSet = true
 		t.opts.System = strings.TrimSuffix(strings.TrimPrefix(value, "\"\"\""), "\"\"\"")
 	case "parameter":
 		name, raw := chatui.SplitCommand(value)

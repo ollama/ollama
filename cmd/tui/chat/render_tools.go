@@ -3,74 +3,14 @@ package chat
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/cmd/tui"
 )
-
-func entryHasExpandableOutput(entry chatEntry) bool {
-	return (entry.role == "tool" && (len(entry.args) > 0 || strings.TrimSpace(entry.content) != "" || len(entry.tools) > 0)) ||
-		(entry.role == "tool_group" && len(entry.tools) > 0) ||
-		(entry.role == "compaction_summary" && strings.TrimSpace(entry.content) != "")
-}
-
-func renderToolResultLines(entry chatEntry, width int) []string {
-	lines := wrapChatText(toolStatusLine(entry), width)
-	if !entry.expanded {
-		return lines
-	}
-
-	detailLines := renderToolCallDetailLines(entry, width)
-	if len(detailLines) > 0 {
-		lines = append(lines, "")
-		lines = append(lines, detailLines...)
-	}
-	if strings.TrimSpace(entry.content) != "" {
-		lines = append(lines, "")
-		lines = append(lines, renderToolOutputLines(entry, entry.content, width)...)
-	}
-	return lines
-}
-
-func renderToolGroupLines(entry chatEntry, width int) []string {
-	lines := wrapChatText(toolGroupStatusLine(entry), width)
-	if !entry.expanded {
-		return lines
-	}
-
-	for i, tool := range entry.tools {
-		if i > 0 {
-			lines = append(lines, "")
-		}
-		lines = append(lines, "  "+toolGroupChildStatusLine(tool))
-		if detailLines := renderToolCallDetailLines(tool, width-4); len(detailLines) > 0 {
-			lines = append(lines, indentLines(detailLines, "    ")...)
-		}
-		if strings.TrimSpace(tool.content) == "" {
-			continue
-		}
-		lines = append(lines, indentLines(renderToolOutputLines(tool, tool.content, width-4), "    ")...)
-	}
-	return lines
-}
-
-func toolGroupChildStatusLine(entry chatEntry) string {
-	return boldToolInvocationName(toolStatusLine(entry))
-}
-
-func boldToolInvocationName(label string) string {
-	name, rest, ok := strings.Cut(label, "(")
-	if !ok || name == "" {
-		return chatHeaderStyle.Render(label)
-	}
-	return chatHeaderStyle.Render(name) + "(" + rest
-}
 
 func renderToolOutputLines(entry chatEntry, output string, width int) []string {
 	output = stripInternalToolTruncationMarkers(output)
@@ -186,6 +126,8 @@ func toolStatusLine(entry chatEntry) string {
 		label = toolInvocationLabel(entry.detail, entry.args)
 	}
 	switch entry.status {
+	case agent.ToolStatusFailed:
+		return label + " failed"
 	case agent.ToolStatusDenied:
 		return label + " denied"
 	case agent.ToolStatusSkipped, agent.ToolStatusDisabled:
@@ -232,6 +174,10 @@ func toolGroupSummary(tools []chatEntry) string {
 
 func toolActionForEntry(tool chatEntry) string {
 	switch tool.status {
+	case agent.ToolStatusFailed:
+		if isShellToolName(tool.detail) {
+			return "failed_command"
+		}
 	case agent.ToolStatusDenied:
 		if isShellToolName(tool.detail) {
 			return "denied_command"
@@ -260,6 +206,11 @@ func toolActionForEntry(tool chatEntry) string {
 func toolActionPhrase(action string, count int) string {
 	plural := count != 1
 	switch action {
+	case "failed_command":
+		if plural {
+			return fmt.Sprintf("Ran %d commands with errors", count)
+		}
+		return "Ran a command with errors"
 	case "denied_command":
 		if plural {
 			return fmt.Sprintf("Denied %d commands", count)
@@ -532,9 +483,8 @@ func rawStringArg(args map[string]any, key string) (string, bool) {
 	return value, true
 }
 
-func groupCompletedToolEntries(entries []chatEntry, detected ...chatEntry) []chatEntry {
+func groupCompletedToolEntries(entries []chatEntry) []chatEntry {
 	grouped := make([]chatEntry, 0, len(entries))
-	visibleToolIDs := visibleToolIDs(entries)
 	for i := 0; i < len(entries); {
 		if !isGroupableToolHistoryEntry(entries[i]) {
 			grouped = append(grouped, entries[i])
@@ -542,121 +492,33 @@ func groupCompletedToolEntries(entries []chatEntry, detected ...chatEntry) []cha
 			continue
 		}
 
-		start := i
 		var tools []chatEntry
-		for i < len(entries) {
-			if isGroupableToolHistoryEntry(entries[i]) {
-				tools = append(tools, flattenToolHistory([]chatEntry{entries[i]})...)
-				i++
-				continue
+		for i < len(entries) && isGroupableToolHistoryEntry(entries[i]) {
+			if entries[i].role == "tool_group" {
+				tools = append(tools, entries[i].tools...)
+			} else {
+				tools = append(tools, entries[i])
 			}
-			if isInvisibleToolGroupingBoundary(entries[i]) && nextGroupableToolHistoryIndex(entries, i+1) >= 0 {
-				i++
-				continue
-			}
-			break
+			i++
 		}
-
-		summaryTools := toolSummaryEntries(tools, detected, visibleToolIDs)
-		if len(summaryTools) <= 1 {
-			grouped = append(grouped, flattenToolHistory(entries[start:i])...)
+		if len(tools) == 1 {
+			grouped = append(grouped, tools[0])
 			continue
 		}
-
 		group := chatEntry{
-			role:       "tool_group",
-			label:      toolGroupSummary(summaryTools),
-			status:     aggregateToolStatus(tools),
-			expanded:   anyToolExpanded(tools),
-			startedAt:  firstToolStartedAt(tools),
-			finishedAt: lastToolFinishedAt(tools),
-			tools:      tools,
+			role:   "tool_group",
+			label:  toolGroupSummary(tools),
+			status: aggregateToolStatus(tools),
+			tools:  tools,
 		}
 		grouped = append(grouped, newChatEntry(group))
 	}
 	return grouped
 }
 
-func isInvisibleToolGroupingBoundary(entry chatEntry) bool {
-	switch entry.role {
-	case "assistant":
-		return strings.TrimSpace(entry.content) == "" &&
-			strings.TrimSpace(entry.label) == "" &&
-			strings.TrimSpace(entry.detail) == "" &&
-			entry.metrics == nil
-	case "thinking":
-		return !entry.expanded
-	default:
-		return false
-	}
-}
-
-func nextGroupableToolHistoryIndex(entries []chatEntry, index int) int {
-	for index < len(entries) && isInvisibleToolGroupingBoundary(entries[index]) {
-		index++
-	}
-	if index < len(entries) && isGroupableToolHistoryEntry(entries[index]) {
-		return index
-	}
-	return -1
-}
-
-func anyToolExpanded(tools []chatEntry) bool {
-	for _, tool := range tools {
-		if tool.expanded {
-			return true
-		}
-	}
-	return false
-}
-
 func isGroupableToolHistoryEntry(entry chatEntry) bool {
 	return (entry.role == "tool" && isToolResultStatus(entry.status)) ||
 		(entry.role == "tool_group" && len(entry.tools) > 0)
-}
-
-func visibleToolIDs(entries []chatEntry) map[string]struct{} {
-	ids := map[string]struct{}{}
-	for _, tool := range flattenToolHistory(entries) {
-		if tool.toolID != "" {
-			ids[tool.toolID] = struct{}{}
-		}
-	}
-	return ids
-}
-
-func toolSummaryEntries(tools []chatEntry, detected []chatEntry, visible map[string]struct{}) []chatEntry {
-	if len(detected) == 0 {
-		return tools
-	}
-	seen := make(map[string]struct{}, len(visible)+len(tools))
-	for id := range visible {
-		seen[id] = struct{}{}
-	}
-	summary := slices.Clone(tools)
-	for _, tool := range detected {
-		if tool.toolID != "" {
-			if _, ok := seen[tool.toolID]; ok {
-				continue
-			}
-			seen[tool.toolID] = struct{}{}
-		}
-		summary = append(summary, tool)
-	}
-	return summary
-}
-
-func flattenToolHistory(entries []chatEntry) []chatEntry {
-	var tools []chatEntry
-	for _, entry := range entries {
-		switch entry.role {
-		case "tool":
-			tools = append(tools, entry)
-		case "tool_group":
-			tools = append(tools, entry.tools...)
-		}
-	}
-	return tools
 }
 
 func aggregateToolStatus(tools []chatEntry) agent.ToolStatus {
@@ -674,22 +536,4 @@ func aggregateToolStatus(tools []chatEntry) agent.ToolStatus {
 		}
 	}
 	return status
-}
-
-func firstToolStartedAt(tools []chatEntry) time.Time {
-	for _, tool := range tools {
-		if !tool.startedAt.IsZero() {
-			return tool.startedAt
-		}
-	}
-	return time.Time{}
-}
-
-func lastToolFinishedAt(tools []chatEntry) time.Time {
-	for i := len(tools) - 1; i >= 0; i-- {
-		if !tools[i].finishedAt.IsZero() {
-			return tools[i].finishedAt
-		}
-	}
-	return time.Time{}
 }

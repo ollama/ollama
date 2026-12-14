@@ -167,6 +167,7 @@ func TestAutoReviewerFallsBackAndCachesWhenThinkLowRejected(t *testing.T) {
 		},
 	}
 	reviewer := &AutoReviewer{Client: client, Model: "think-low-reject-model"}
+	t.Cleanup(func() { autoReviewThinkLowRejected.Delete(reviewer.Model) })
 	req := ApprovalRequest{
 		WorkingDir: "/repo",
 		Calls:      []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "git push --force"}}},
@@ -283,11 +284,43 @@ func TestAutoReviewerTextFallback(t *testing.T) {
 	if approval, err := reviewer.Review(context.Background(), req); err != nil || !approval.Allowed() {
 		t.Fatalf("full text decision should allow, got %+v, %v", approval, err)
 	}
-	if approval, err := reviewer.Review(context.Background(), req); err != nil || !approval.Allowed() {
-		t.Fatalf("compact text allow should allow, got %+v, %v", approval, err)
+	if _, err := reviewer.Review(context.Background(), req); err == nil {
+		t.Fatal("incomplete text decision must fail closed")
 	}
 	if _, err := reviewer.Review(context.Background(), req); err == nil {
 		t.Fatal("prose without a decision must fail closed")
+	}
+}
+
+func TestIncompleteReviewRequiresHumanApproval(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		human ApprovalDecision
+	}{
+		{name: "headless"},
+		{name: "refused", human: Deny},
+		{name: "confirmed", human: ApproveOnce},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var executed, asked bool
+			tool := approvalTestTool{called: &executed}
+			client := &fakeClient{responses: [][]api.ChatResponse{
+				{{Done: true, Message: api.Message{Content: `{"outcome":"allow"}`}}},
+			}}
+			state := &ApprovalState{}
+			state.SetMode(ApprovalModeAuto)
+			p := AutoReviewPrompter{State: state, Reviewer: &AutoReviewer{Client: client, Model: "reviewer"}}
+			if tt.human != nil {
+				p.Next = recordingPrompter{called: &asked, approval: Approval{Decision: tt.human}}
+			}
+			s := Session{Tools: &Registry{}, ApprovalState: state, ApprovalPrompter: p}
+			s.Tools.Register(tool)
+			calls := []api.ToolCall{{ID: "1", Function: api.ToolCallFunction{Name: tool.Name()}}}
+			_, err := s.executeToolCalls(t.Context(), "run", RunOptions{}, PromptBudget{}, nil, calls, nil)
+			if err != nil || asked != (tt.human != nil) || executed != (tt.human == ApproveOnce) {
+				t.Fatalf("asked = %t, executed = %t, err = %v", asked, executed, err)
+			}
+		})
 	}
 }
 

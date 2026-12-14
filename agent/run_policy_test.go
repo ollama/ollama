@@ -65,7 +65,7 @@ func TestSmallContextPreservesCurrentRequest(t *testing.T) {
 	for _, failure := range []string{"preflight", "overflow", "length"} {
 		t.Run(failure, func(t *testing.T) {
 			client := &scriptedClient{}
-			history := "old question"
+			history := strings.Repeat("old question ", 80)
 			switch failure {
 			case "preflight":
 				history = strings.Repeat("old ", 12500)

@@ -1386,7 +1386,7 @@ func TestSessionStopsWhenCompactedHistoryStillExceedsContext(t *testing.T) {
 		t.Fatalf("error = %q, want actionable post-compaction guidance", err.Error())
 	}
 	if result == nil {
-		t.Fatal("expected partial result with compacted messages")
+		t.Fatal("expected partial result with original messages")
 	}
 	if client.calls != 1 || len(client.requests) != 1 {
 		t.Fatalf("client calls = %d requests = %d, want no request after oversized compaction", client.calls, len(client.requests))
@@ -1394,14 +1394,14 @@ func TestSessionStopsWhenCompactedHistoryStillExceedsContext(t *testing.T) {
 	if len(compactor.requests) != 1 {
 		t.Fatalf("compactor requests = %d, want 1", len(compactor.requests))
 	}
-	if !hasEventType(events.events, EventCompacted) {
-		t.Fatalf("events missing compacted event: %#v", events.events)
+	if hasEventType(events.events, EventCompacted) || !hasEventType(events.events, EventCompactionSkipped) {
+		t.Fatal("oversized compaction was not reported as skipped")
 	}
 	if !hasEventType(events.events, EventError) {
 		t.Fatalf("events missing post-compaction error: %#v", events.events)
 	}
-	if len(result.Messages) == 0 || !strings.Contains(result.Messages[len(result.Messages)-1].Content, "Conversation summary:") {
-		t.Fatalf("result should retain compacted summary messages: %#v", result.Messages)
+	if len(result.Messages) != 3 || result.Messages[0].Content != "use a tool" || result.Messages[2].ToolCallID != "call-1" {
+		t.Fatalf("result should retain original messages: %#v", result.Messages)
 	}
 }
 
@@ -1466,7 +1466,7 @@ func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 					},
 				}}},
 			}},
-			{{Message: api.Message{Role: "assistant", Content: "older history summarized"}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Content: "older history summarized"}}},
 			{{Message: api.Message{Role: "assistant", Content: "done with result"}}},
 		},
 	}
@@ -1498,9 +1498,10 @@ func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 	}
 
 	nextRequestMessages := client.requests[2].Messages
-	if len(nextRequestMessages) != 4 {
-		t.Fatalf("next model request messages = %#v, want summary pair plus tool call/result", nextRequestMessages)
+	if len(nextRequestMessages) != 5 || nextRequestMessages[0].Content != "use a large tool" {
+		t.Fatalf("want active request, summary and tool exchange, got %#v", nextRequestMessages)
 	}
+	nextRequestMessages = nextRequestMessages[1:]
 	if nextRequestMessages[0].Role != "assistant" || len(nextRequestMessages[0].ToolCalls) != 1 || nextRequestMessages[0].ToolCalls[0].Function.Name != CompactionToolName {
 		t.Fatalf("first message should be compaction summary tool call: %#v", nextRequestMessages[0])
 	}
@@ -1541,7 +1542,7 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 					},
 				}}},
 			}},
-			{{Message: api.Message{Role: "assistant", Content: "summary"}, Metrics: api.Metrics{EvalCount: 7}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Content: "summary"}, Metrics: api.Metrics{EvalCount: 7}}},
 			{{Message: api.Message{Role: "assistant", Content: "done"}}},
 		},
 	}
@@ -1561,6 +1562,7 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 
 	if _, err := session.Run(context.Background(), RunOptions{
 		Model:       "model",
+		Messages:    []api.Message{{Role: "user", Content: strings.Repeat("earlier ", 50)}},
 		NewMessages: []api.Message{{Role: "user", Content: "use a tool"}},
 	}); err != nil {
 		t.Fatal(err)

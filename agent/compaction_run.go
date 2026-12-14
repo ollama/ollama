@@ -17,30 +17,24 @@ func (s *Session) maybeCompact(ctx context.Context, runID string, opts RunOption
 		s.emitCompactionStarted(runID, opts, trigger)
 	}
 	result, err := s.Compactor.MaybeCompact(ctx, req)
-	if err != nil {
-		if result.Due && !skipNotified {
-			if trigger == "" {
-				trigger = CompactionTriggerError
-			}
-			s.emitCompactionSkipped(runID, opts, trigger, result.Reason)
-			skipNotified = true
-		}
-		return messages, false, skipNotified, nil
-	}
-	if !result.Compacted {
+	if err != nil || !result.Compacted {
 		if result.Due && !skipNotified {
 			if trigger == "" {
 				trigger = CompactionTriggerDue
+				if err != nil {
+					trigger = CompactionTriggerError
+				}
 			}
 			s.emitCompactionSkipped(runID, opts, trigger, result.Reason)
 			skipNotified = true
 		}
 		return messages, false, skipNotified, nil
 	}
-	s.emitCompacted(runID, opts, result.Messages, trigger, result.Summary)
 	if err := s.checkPostCompactionPromptBudget(budget, opts, result.Messages); err != nil {
-		return result.Messages, true, skipNotified, err
+		s.emitCompactionSkipped(runID, opts, trigger, err.Error())
+		return messages, false, true, err
 	}
+	s.emitCompacted(runID, opts, result.Messages, trigger, result.Summary)
 	return result.Messages, true, skipNotified, nil
 }
 
@@ -56,14 +50,7 @@ func (s *Session) compactForToolOutputOverflow(ctx context.Context, runID string
 	s.emitCompactionStarted(runID, opts, CompactionTriggerToolOutput)
 
 	result, err := s.Compactor.MaybeCompact(ctx, req)
-	if err != nil {
-		if result.Due && !skipNotified {
-			s.emitCompactionSkipped(runID, opts, CompactionTriggerToolOutput, result.Reason)
-			skipNotified = true
-		}
-		return messages, false, skipNotified, nil
-	}
-	if !result.Compacted {
+	if err != nil || !result.Compacted {
 		if result.Due && !skipNotified {
 			s.emitCompactionSkipped(runID, opts, CompactionTriggerToolOutput, result.Reason)
 			skipNotified = true
@@ -98,10 +85,11 @@ func (s *Session) compactForToolOutputOverflow(ctx context.Context, runID string
 		batchTokens += estimateMessagesTokens([]api.Message{refit})
 	}
 
-	s.emitCompacted(runID, opts, compacted, CompactionTriggerToolOutput, result.Summary)
 	if err := s.checkPostCompactionPromptBudget(budget, opts, compacted); err != nil {
-		return compacted, true, skipNotified, err
+		s.emitCompactionSkipped(runID, opts, CompactionTriggerToolOutput, err.Error())
+		return messages, false, true, err
 	}
+	s.emitCompacted(runID, opts, compacted, CompactionTriggerToolOutput, result.Summary)
 	return compacted, true, skipNotified, nil
 }
 
@@ -164,54 +152,51 @@ func contextOverflow(err error) bool {
 	return strings.Contains(text, "context length") || strings.Contains(text, "context window") || strings.Contains(text, "input too long") || strings.Contains(text, "prompt too long")
 }
 
-// summarizeHistory compacts completed history separately so a new request
-// always reaches the model verbatim, even when switching to a smaller model.
-func (s *Session) summarizeHistory(ctx context.Context, id string, opts RunOptions, budget PromptBudget, history []api.Message) ([]api.Message, bool) {
+// Only publish a summary after the full request, including the active turn, fits.
+func (r *run) compactHistory(ctx context.Context, history, turn []api.Message) bool {
+	s := r.session
 	if s.Compactor == nil || len(history) == 0 {
-		return history, false
+		return false
 	}
-	req := s.compactionRequest(id, opts, budget, history, api.ChatResponse{})
+	req := s.compactionRequest(r.runID, r.opts, r.budget, history, api.ChatResponse{})
 	keep := 0
 	req.KeepUserTurns = &keep
 	req.ContinueTask = false
 	req.Force = true
-	s.emitCompactionStarted(id, opts, CompactionTriggerForce)
+	s.emitCompactionStarted(r.runID, r.opts, CompactionTriggerForce)
 	result, err := s.Compactor.MaybeCompact(ctx, req)
 	if err != nil || !result.Compacted {
-		s.emitCompactionSkipped(id, opts, CompactionTriggerForce, result.Reason)
-		return history, false
+		s.emitCompactionSkipped(r.runID, r.opts, CompactionTriggerForce, result.Reason)
+		return false
 	}
-	s.emitCompacted(id, opts, result.Messages, CompactionTriggerForce, result.Summary)
-	return result.Messages, true
+	next := append(result.Messages, turn...)
+	if err := s.checkPostCompactionPromptBudget(r.budget, r.opts, next); err != nil {
+		s.emitCompactionSkipped(r.runID, r.opts, CompactionTriggerForce, err.Error())
+		return false
+	}
+	r.turnStart = len(result.Messages)
+	r.messages = next
+	s.emitCompacted(r.runID, r.opts, next, CompactionTriggerForce, result.Summary)
+	return true
 }
 
 func (r *run) recoverContext(ctx context.Context, partial bool) bool {
 	r.recoveredContext = true
-	n := len(r.messages)
+	history := r.messages
+	var turn []api.Message
 	if !partial && r.toolRounds == 0 {
-		n -= len(r.opts.NewMessages)
-	}
-	if n <= 0 {
-		return false
-	}
-	summary, ok := r.session.summarizeHistory(ctx, r.runID, r.opts, r.budget, r.messages[:n])
-	if !ok {
-		return false
-	}
-	if n < len(r.messages) {
-		summary = append(summary, r.messages[n:]...)
+		history, turn = r.messages[:r.turnStart], r.messages[r.turnStart:]
 	} else {
 		task := latestUserMessageContent(r.opts.NewMessages)
 		instruction := "Continue the current task from the summary. Do not repeat completed actions."
 		if partial {
 			instruction += " Continue from the last response without repeating text."
 		}
-		summary = append(summary, api.Message{Role: "user", Content: task + "\n" + instruction})
+		turn = []api.Message{{Role: "user", Content: task + "\n" + instruction}}
 	}
-	if r.budget.ContextWindow() > 0 && r.budget.Estimate(summary) >= r.budget.ContextWindow() {
+	if !r.compactHistory(ctx, history, turn) {
 		return false
 	}
-	r.messages = summary
 	r.latest = api.ChatResponse{}
 	return true
 }

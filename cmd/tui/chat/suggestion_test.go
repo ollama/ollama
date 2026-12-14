@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/ollama/ollama/agent"
 )
 
 func TestComposerSuggestion(t *testing.T) {
@@ -92,5 +93,46 @@ func TestFollowupRequiresIdleComposerAndSuccessfulTurn(t *testing.T) {
 			}
 			m.dismissSuggestion()
 		})
+	}
+}
+
+func TestSuggestionVisibleBeforeAllocation(t *testing.T) {
+	m := chatModel{ctx: t.Context(), layout: newLayout(90, 18)}
+	m.state.Model = "first"
+	m.state.ReviewerAfterWarmup = func(context.Context) func() SessionState {
+		return func() SessionState {
+			t.Fatal("stale allocation committed after a model switch")
+			return SessionState{}
+		}
+	}
+	suggest := m.requestSuggestion(func(context.Context) string { return "Explain the tests." })
+	_, lookup := m.Update(suggest())
+	if lookup == nil || !strings.Contains(m.View(), "Explain the tests.") {
+		t.Fatal("waiting for allocation blocked the suggestion")
+	}
+	m.exec = func(context.Context, Input, agent.EventSink, agent.ApprovalPrompter) (Reply, error) {
+		return Reply{State: SessionState{Model: "second"}}, nil
+	}
+	done := m.start(Input{Text: "/model second"})
+	m.Update(done())
+	m.Update(lookup())
+	if m.state.Model != "second" {
+		t.Fatal("late result changed the selected model")
+	}
+}
+
+func TestAccountCommitWaitsForWorker(t *testing.T) {
+	m := chatModel{ctx: t.Context(), layout: newLayout(90, 18), turn: testTurn(t)}
+	applied := false
+	m.Update(accountMsg(func() SessionState {
+		applied = true
+		return SessionState{Model: "current", Reviewer: "available"}
+	}))
+	if applied {
+		t.Fatal("account discovery touched the active worker's session")
+	}
+	m.Update(doneMsg{reply: Reply{State: SessionState{Model: "current"}}})
+	if !applied || m.state.Reviewer != "available" {
+		t.Fatal("account state was lost at turn completion")
 	}
 }

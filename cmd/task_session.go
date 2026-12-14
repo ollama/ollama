@@ -68,20 +68,6 @@ func hasAudio(prompt string) bool {
 	return false
 }
 
-func agentThinking(think *api.ThinkValue) string {
-	if think == nil {
-		return ""
-	}
-	switch think.Value {
-	case true, "true":
-		return "medium"
-	case false, "false":
-		return "off"
-	default:
-		return think.String()
-	}
-}
-
 func useAgentSession(tty bool, opts runOptions, info *api.ShowResponse) bool {
 	if !slices.Contains(info.Capabilities, model.CapabilityCompletion) || (!tty && opts.Prompt == "") {
 		return false
@@ -89,24 +75,34 @@ func useAgentSession(tty bool, opts runOptions, info *api.ShowResponse) bool {
 	if opts.Prompt == "" && slices.Contains(info.Capabilities, model.CapabilityAudio) && !agent.SupportsTasks(info.Capabilities) {
 		return false
 	}
-	if opts.Think != nil && !slices.Contains([]string{"off", "minimal", "low", "medium", "high", "xhigh"}, agentThinking(opts.Think)) {
-		return false
+	if opts.Think.IsString() {
+		if info.Thinking.Valid() {
+			if !info.Thinking.Supports(opts.Think.Value) {
+				return false
+			}
+		} else if !slices.Contains(info.Capabilities, model.CapabilityThinking) {
+			return false
+		}
 	}
 	return (opts.Format == "" || opts.Format == "json") && opts.KeepAlive == nil && opts.Runner == "" &&
 		!(opts.MultiModal && hasAudio(opts.Prompt))
 }
 
-func taskCloudAccess(ctx context.Context, client *api.Client) (enabled, signedIn bool) {
+func taskCloudEnabled(ctx context.Context, client *api.Client) bool {
 	if envconfig.NoCloud() {
-		return false, false
+		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if status, err := client.CloudStatusExperimental(ctx); err == nil && status.Cloud.Disabled {
-		return false, false
-	}
+	status, err := client.CloudStatusExperimental(ctx)
+	return err == nil && !status.Cloud.Disabled
+}
+
+func taskSignedIn(ctx context.Context, client *api.Client) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	user, err := client.Whoami(ctx)
-	return true, err == nil && user != nil && (user.Name != "" || user.Email != "")
+	return err == nil && user != nil && (user.Name != "" || user.Email != "")
 }
 
 type taskSession struct {
@@ -120,7 +116,9 @@ type taskSession struct {
 	dir, override                                      string
 	off, suppressThinking                              bool
 	cloud, cloudEnabled, web                           bool
+	webSetting                                         string
 	toolsOff, systemOff, verbose, history, homePending bool
+	systemSet                                          bool
 	allocated, window                                  int
 	skills                                             *agent.SkillCatalog
 	conversation                                       taskConversation
@@ -152,27 +150,49 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		}
 		t.homePending = false
 	}
-	if mode != "off" || modelref.HasExplicitCloudSource(opts.Model) || info.RemoteHost != "" {
-		t.cloudEnabled, t.web = taskCloudAccess(ctx, client)
+	raw, _ := cmd.Flags().GetString("review-model")
+	remote := info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(opts.Model)
+	discover := opts.Prompt == "" && !remote && mode != "off"
+	if remote || mode != "off" && (!discover || raw != "") {
+		t.cloudEnabled = taskCloudEnabled(ctx, client)
+		if t.cloudEnabled && !discover {
+			t.web = taskSignedIn(ctx, client)
+		}
 	}
-	if raw, _ := cmd.Flags().GetString("review-model"); raw != "" {
+	if raw != "" {
 		t.override, err = t.resolveReviewer(ctx, raw)
 		if err != nil {
 			return err
 		}
 	}
-	t.selectModel(ctx, opts.Model, info, true)
 	if opts.Prompt == "" {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		t.sessionCtx = ctx
-		t.refreshModels(installed)
+		t.selectModel(ctx, opts.Model, info, true)
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap, HideThinking: t.opts.HideThinking,
 		}}
+		if discover {
+			state.DiscoverAccount = t.discoverAccount()
+			t.inventory.list = installed
+		} else {
+			t.refreshModels(installed)
+		}
 		state.InitialSuggestion = t.suggestion("", "")
+		if !t.off && !t.cloud {
+			model := t.opts.Model
+			state.ReviewerAfterWarmup = func(ctx context.Context) func() chatui.SessionState {
+				allocated := activeAllocation(ctx, client, model)
+				return func() chatui.SessionState {
+					t.setAllocation(allocated)
+					return t.state()
+				}
+			}
+		}
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
+	t.selectModel(ctx, opts.Model, info, true)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
 	var prompt agent.ApprovalPrompter
@@ -228,11 +248,33 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	return err
 }
 
+func (t *taskSession) discoverAccount() chatui.SessionRefresh {
+	client, allowed := t.client, t.cloudEnabled
+	return func(ctx context.Context) func() chatui.SessionState {
+		enabled := allowed || taskCloudEnabled(ctx, client)
+		signedIn := enabled && taskSignedIn(ctx, client)
+		return func() chatui.SessionState {
+			// /web on has already checked both services more recently.
+			if t.webSetting != "on" {
+				if t.cloudEnabled != enabled {
+					t.replaceInventory(modelInventory{list: t.inventory.list})
+				}
+				t.cloudEnabled, t.web = enabled, signedIn && t.webSetting != "off"
+			}
+			if t.modelRefresh == nil && t.inventory.expires.IsZero() {
+				t.refreshModels(t.inventory.list)
+			}
+			return t.state()
+		}
+	}
+}
+
 func (t *taskSession) enabled() bool {
 	return !t.toolsOff && !t.off && t.opts.Format == "" && agent.SupportsTasks(t.info.Capabilities)
 }
 
 func (t *taskSession) selectModel(ctx context.Context, name string, info *api.ShowResponse, load bool) {
+	starting := t.sessionCtx != nil && t.info == nil
 	t.approvals.ClearScopes()
 	t.info = info
 	t.opts.Model = agent.ModelID(name)
@@ -240,6 +282,9 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	applyShowResponseToRunOptions(&t.opts, info)
 	if load {
 		t.conversation.load(info.Messages)
+		t.systemSet = false
+	}
+	if !t.systemSet {
 		t.opts.System = info.System
 	}
 	// The legacy run options also track history. Keep it out of agent turns.
@@ -259,7 +304,7 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 		}
 	}
 	t.allocated = 0
-	if !t.off && !t.cloud {
+	if !starting && !t.off && !t.cloud {
 		t.checkAllocation(ctx)
 	}
 	if t.window == 0 && !t.cloud {
@@ -287,15 +332,24 @@ func (t *taskSession) loadSkills() {
 }
 
 func (t *taskSession) checkAllocation(ctx context.Context) {
-	t.allocated = 0
+	t.setAllocation(activeAllocation(ctx, t.client, t.opts.Model))
+}
+
+func (t *taskSession) setAllocation(allocated int) {
+	t.allocated = allocated
+	if allocated > 0 {
+		t.window = allocated
+	}
+}
+
+func activeAllocation(ctx context.Context, client *api.Client, model string) int {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if ps, err := t.client.ListRunning(ctx); err == nil {
-		t.allocated = agent.Allocation(t.opts.Model, ps.Models, time.Now())
-		if t.allocated > 0 {
-			t.window = t.allocated
-		}
+	ps, err := client.ListRunning(ctx)
+	if err != nil {
+		return 0
 	}
+	return agent.Allocation(model, ps.Models, time.Now())
 }
 
 func (t *taskSession) reviewer() string {
@@ -370,6 +424,7 @@ func (t *taskSession) state() chatui.SessionState {
 	if t.enabled() {
 		s.Permissions = &t.approvals
 		s.Reviewer = t.reviewer()
+		s.ReviewerPending = !t.cloud && t.override == "" && t.allocated == 0
 		if t.skills != nil {
 			for _, sk := range t.skills.List() {
 				s.Commands = append(s.Commands, chatui.Command{Name: "/" + sk.Name, Description: sk.Description, Resolve: func(name, arg string) chatui.Invocation {
@@ -443,6 +498,11 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 			opts.SystemPrompt = agent.TaskPrompt(t.opts.System, t.dir, s.Tools, s.Skills, t.window)
 		}
 	}
+	// Without a leading system message the daemon restores the Modelfile SYSTEM,
+	// even when IgnoreModelMessages is set.
+	if t.systemSet && opts.SystemPrompt == "" {
+		opts.Messages = append([]api.Message{{Role: "system"}}, opts.Messages...)
+	}
 	return s, opts
 }
 
@@ -455,6 +515,13 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 	t := a.session
 	if t.approvals.Mode() == agent.ApprovalModeAuto && t.override == "" && !t.cloud {
 		t.checkAllocation(ctx)
+		if reporter, ok := a.next.(interface {
+			ReportReviewer(ctx context.Context, reviewer string, window int) error
+		}); ok {
+			if err := reporter.ReportReviewer(ctx, t.reviewer(), t.window); err != nil {
+				return agent.Approval{}, err
+			}
+		}
 	}
 	p := agent.AutoReviewPrompter{
 		State:    &t.approvals,
@@ -506,6 +573,9 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 		t.checkAllocation(ctx)
 	}
 	if result != nil {
+		if t.systemSet && options.SystemPrompt == "" && len(result.Messages) > 0 && result.Messages[0].Role == "system" && result.Messages[0].Content == "" {
+			result.Messages = result.Messages[1:]
+		}
 		t.conversation.applyTurn(result, user, answer.String())
 		if result.Status == agent.RunStatusDenied {
 			return nil, errors.New("tool execution denied")

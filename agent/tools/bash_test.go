@@ -2,14 +2,17 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
 )
 
 func TestBashKeepsSessionWorkingDir(t *testing.T) {
@@ -123,21 +126,68 @@ func TestBoundedOutputDropsMalformedUTF8(t *testing.T) {
 	}
 }
 
-func TestBashReportsCanceledCommand(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+func TestBashToolOutcomes(t *testing.T) {
+	for _, tt := range []struct {
+		name, command string
+		status        agent.ToolStatus
+		want          string
+	}{
+		{"success", "echo hello", agent.ToolStatusDone, "hello"},
+		{"failed", "echo before; exit 7", agent.ToolStatusFailed, "before"},
+		{"canceled", "echo unreachable", agent.ToolStatusSkipped, "canceled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			bash := &Bash{}
+			args := api.NewToolCallFunctionArguments()
+			args.Set("command", tt.command)
+			call := api.ToolCall{ID: "shell-1", Function: api.ToolCallFunction{Name: bash.Name(), Arguments: args}}
+			client := &scriptedToolClient{responses: [][]api.ChatResponse{
+				{{Done: true, Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{call}}}},
+				{{Done: true, Message: api.Message{Role: "assistant", Content: "done"}}},
+			}}
+			var finished *agent.ToolFinished
+			sink := agent.EventSinkFunc(func(event agent.Event) error {
+				switch data := event.Payload.(type) {
+				case *agent.ToolStarted:
+					if tt.status == agent.ToolStatusSkipped {
+						cancel()
+					}
+				case *agent.ToolFinished:
+					finished = data
+				}
+				return nil
+			})
+			s := agent.Session{
+				Client:        client,
+				WorkingDir:    t.TempDir(),
+				Tools:         &agent.Registry{},
+				ApprovalState: &agent.ApprovalState{},
+				EventSinks:    []agent.EventSink{sink},
+			}
+			s.ApprovalState.GrantAll()
+			s.Tools.Register(bash)
+			result, err := s.Run(ctx, agent.RunOptions{Model: "test", NewMessages: []api.Message{{Role: "user", Content: "run"}}})
+			if err != nil || finished == nil || finished.ToolStatus != tt.status || !strings.Contains(finished.Content, tt.want) {
+				t.Fatalf("finished = %+v, err = %v", finished, err)
+			}
+			if tt.status == agent.ToolStatusFailed && (!strings.Contains(finished.Error, "7") || !strings.Contains(finished.Content, "7")) {
+				t.Fatalf("missing exit code: %+v", finished)
+			}
+			if len(result.Messages) < 3 || result.Messages[2].ToolCallID != call.ID || result.Messages[2].Content != finished.Content {
+				t.Fatalf("history did not preserve tool result: %#v", result.Messages)
+			}
+		})
+	}
+}
 
-	result, err := (&Bash{}).Execute(ctx, agent.ToolContext{WorkingDir: t.TempDir()}, map[string]any{
-		"command": shellTestCommand("sleep 10", "Start-Sleep -Seconds 10"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(result.Content, "Error: command was canceled") {
-		t.Fatalf("content = %q, want canceled message", result.Content)
-	}
-	if strings.Contains(result.Content, "Exit code: -1") {
-		t.Fatalf("content = %q, should not mask cancellation as exit code", result.Content)
+func TestBashReportsTimeout(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, err := (&Bash{}).Execute(ctx, agent.ToolContext{WorkingDir: t.TempDir()}, map[string]any{"command": "echo unreachable"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout = %v", err)
 	}
 }
 

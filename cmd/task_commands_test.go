@@ -114,7 +114,8 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 		}
 		return reply
 	}
-	execute("hello")
+	longRequest := strings.Repeat("Describe this part of the package. ", 80) + "Thanks."
+	execute(longRequest)
 	req := <-prompts
 	if !req.IgnoreModelMessages || len(req.Messages) != 3 || req.Messages[1].Content != "original" {
 		t.Fatal("stored messages did not appear exactly once")
@@ -129,7 +130,7 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	}
 	execute("continue")
 	req = <-prompts
-	if len(req.Messages) != 5 || req.Messages[1].Content != "original" || req.Messages[2].Content != "hello" {
+	if len(req.Messages) != 5 || req.Messages[1].Content != "original" || req.Messages[2].Content != longRequest {
 		t.Fatal("lost prior turns on cloud switch")
 	}
 	if strings.Contains(req.Messages[0].Content, dir) {
@@ -161,7 +162,7 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 		t.Fatal("compaction did not replace the working context")
 	}
 	execute("/save saved")
-	if saved := <-saves; len(saved.Messages) != 5 || saved.Messages[0].Content != "original" || saved.Messages[3].Content != "continue" {
+	if saved := <-saves; len(saved.Messages) != 5 || saved.Messages[0].Content != "original" || saved.Messages[1].Content != longRequest || saved.Messages[3].Content != "continue" {
 		t.Fatalf("save includes prompt or missing messages: %+v", saved.Messages)
 	}
 	execute("/clear")
@@ -371,5 +372,129 @@ func TestTaskCommandInvocation(t *testing.T) {
 	}
 	if s.approvals.Mode() != agent.ApprovalModeReview {
 		t.Fatal("resolving a command changed the permission policy")
+	}
+}
+
+func TestTaskModelSystemAndThinking(t *testing.T) {
+	caps := []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}
+	controls := &model.Thinking{Values: []any{false, "none", "high", "max"}, Default: "high"}
+	requests := make(chan api.ChatRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ps":
+			json.NewEncoder(w).Encode(api.ProcessResponse{})
+		case "/api/show":
+			var req api.ShowRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			json.NewEncoder(w).Encode(api.ShowResponse{
+				Capabilities: caps, Thinking: controls, System: "default " + req.Model,
+				Messages: []api.Message{{Role: "user", Content: "saved " + req.Model}},
+			})
+		case "/api/chat":
+			var req api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			requests <- req
+			json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "ok"}})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	s := taskSession{client: api.NewClient(base, server.Client()), dir: t.TempDir(), cloudEnabled: true}
+	s.selectModel(t.Context(), "first", &api.ShowResponse{Capabilities: caps, System: "private local default"}, true)
+	execute := func(text string) chatui.Reply {
+		t.Helper()
+		reply, err := executeTask(t.Context(), &s, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	send := func(system, first string, count int, think string) {
+		t.Helper()
+		in := chatui.Input{Text: "continue"}
+		if think != "" {
+			r := execute("/think " + think)
+			in.ThinkingEffort = string(r.Action.(chatui.NextEffort))
+		}
+		if _, err := s.execute(t.Context(), in, agent.EventSinkFunc(nil), nil); err != nil {
+			t.Fatal(err)
+		}
+		req := <-requests
+		if len(req.Messages) != count || req.Messages[0].Role != "system" || req.Messages[0].Content != system || req.Messages[1].Content != first {
+			t.Fatalf("request after switch: %+v", req.Messages)
+		}
+		for _, msg := range req.Messages[1:] {
+			if msg.Role == "system" || strings.Contains(msg.Content, "private local default") {
+				t.Fatalf("leaked system: %+v", msg)
+			}
+		}
+		if (req.Think == nil) != (think == "") || req.Think != nil && req.Think.Value != think {
+			t.Fatalf("got think %#v, want %v", req.Think, think)
+		}
+	}
+	execute("before")
+	<-requests
+	execute("/cloud writer")
+	send("default writer:cloud", "before", 4, "none")
+	execute("/local second")
+	send("default second:local", "before", 6, "max")
+	execute("/set system explicit")
+	execute("/model plain")
+	send("explicit", "before", 8, "")
+	execute("/set system")
+	execute("/cloud writer")
+	send("", "before", 10, "")
+	send("", "before", 12, "")
+	execute("/load saved")
+	send("default saved", "saved saved", 3, "")
+}
+
+func TestIncompleteCompactPreservesNextTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		done   bool
+		reason string
+	}{
+		{"stream interrupted", false, ""},
+		{"length limit", true, "length"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := make(chan api.ChatRequest, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req api.ChatRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				requests <- req
+				response := api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "answer"}}
+				if req.Messages[len(req.Messages)-1].Content != "continue" {
+					response.Done, response.DoneReason = tc.done, tc.reason
+					response.Message.Content = "partial summary"
+				}
+				json.NewEncoder(w).Encode(response)
+			}))
+			defer server.Close()
+			base, _ := url.Parse(server.URL)
+			s := taskSession{client: api.NewClient(base, server.Client()), info: &api.ShowResponse{}, opts: runOptions{Model: "writer"}, window: 8192, allocated: 8192}
+			original := strings.Repeat("earlier user request ", 100)
+			s.conversation.load([]api.Message{{Role: "user", Content: original}, {Role: "assistant", Content: "first answer"}})
+			if _, err := executeTask(t.Context(), &s, "/compact"); err == nil {
+				t.Fatal("incomplete compaction succeeded")
+			}
+			<-requests
+			if _, err := executeTask(t.Context(), &s, "continue"); err != nil {
+				t.Fatal(err)
+			}
+			got := (<-requests).Messages
+			if len(got) != 3 || got[0].Content != original || got[1].Content != "first answer" || got[2].Content != "continue" {
+				t.Fatalf("incomplete summary replaced working context: %+v", got)
+			}
+		})
 	}
 }

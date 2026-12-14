@@ -77,11 +77,13 @@ type Invocation interface{ invocation() }
 type Local struct {
 	Run      func(Snapshot) Result
 	IdleOnly bool
+	WhenIdle *Work
 }
 
 type Work struct {
-	Run    func(context.Context) (Result, error)
-	Picker bool
+	Run         func(context.Context) (Result, error)
+	Picker      bool
+	BeforeStart ReplyAction
 }
 
 // Skills enter the normal model turn with its event sink and approval prompter.
@@ -181,7 +183,10 @@ func (m *chatModel) dispatch(in Input, fromComposer bool) tea.Cmd {
 		invocation = m.state.Commands.Resolve(in.Text)
 	}
 	if local, ok := invocation.(Local); ok && (!local.IdleOnly || m.turn == nil) {
-		return m.runLocal(local, in.Text, fromComposer)
+		if m.turn != nil || local.WhenIdle == nil {
+			return m.runLocal(local, in.Text, fromComposer)
+		}
+		invocation = *local.WhenIdle
 	}
 	if m.turn != nil {
 		if invocation != nil {

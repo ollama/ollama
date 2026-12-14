@@ -14,6 +14,11 @@ type approvalMsg struct {
 	answer chan agent.Approval
 }
 
+type reviewerMsg struct {
+	reviewer string
+	window   int
+}
+
 type doneMsg struct {
 	reply Reply
 	err   error
@@ -55,6 +60,10 @@ func (t *turn) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (a
 	case <-ctx.Done():
 		return agent.Approval{}, ctx.Err()
 	}
+}
+
+func (t *turn) ReportReviewer(ctx context.Context, reviewer string, window int) error {
+	return t.send(ctx, reviewerMsg{reviewer: reviewer, window: window})
 }
 
 // Esc cancels the worker. Keep draining on the parent context until doneMsg arrives.

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -48,12 +49,21 @@ func toolDone(result ToolResult) toolSettlement {
 	return toolSettlement{status: ToolStatusDone, content: result.Content, images: result.Images}
 }
 
-func toolFailed(err error) toolSettlement {
-	return toolSettlement{status: ToolStatusFailed, content: fmt.Sprintf("Error: %v", err), errMsg: err.Error()}
+func toolFailed(err error, output string) toolSettlement {
+	status := ToolStatusFailed
+	if errors.Is(err, context.Canceled) {
+		status = ToolStatusSkipped
+	}
+	// Keep the failure visible even when the output is truncated.
+	content := "Error: " + err.Error()
+	if output != "" {
+		content += "\n\n" + output
+	}
+	return toolSettlement{status: status, content: content, errMsg: err.Error()}
 }
 
 func toolUnknown(name string) toolSettlement {
-	return toolFailed(fmt.Errorf("unknown tool: %s", name))
+	return toolFailed(fmt.Errorf("unknown tool: %s", name), "")
 }
 
 func toolDenied(reason string) toolSettlement {
@@ -222,7 +232,7 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 		_ = s.emit(b.meta.event(&ToolOutput{ToolCallID: plan.call.ID, ToolName: plan.toolName, Content: chunk}))
 	}, WorkingDir: plan.workingDir, SupportsImages: s.SupportsImages, ToolCallID: plan.call.ID}, plan.call)
 	if err != nil {
-		return b.settle(ctx, plan, toolFailed(err))
+		return b.settle(ctx, plan, toolFailed(err, result.Content))
 	}
 	s.applyToolWorkingDir(result.WorkingDir)
 	return b.settle(ctx, plan, toolDone(result))

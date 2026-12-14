@@ -129,16 +129,25 @@ func helpRoute(setUsage string) taskResolver {
 
 func (t *taskSession) reviewerRoute() taskResolver {
 	enabled := t.enabled()
+	localDefault := enabled && !t.cloud && t.override == ""
 	disabledStatus := reviewerStatus(t.approvals.Mode(), t.approvals.EffectiveMode(t.reviewer() != ""), t.reviewer(), true)
 	return func(name, arg string) chatui.Invocation {
 		switch arg {
 		case "":
-			return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
+			local := chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
 				if enabled {
 					return chatui.Result{Text: reviewerStatus(s.Mode, s.EffectiveMode, s.Reviewer, true)}
 				}
 				return chatui.Result{Text: disabledStatus}
 			}}
+			if localDefault {
+				local.WhenIdle = &chatui.Work{Run: func(ctx context.Context) (chatui.Result, error) {
+					t.checkAllocation(ctx)
+					r := t.reviewer()
+					return chatui.Result{Text: reviewerStatus(t.approvals.Mode(), t.approvals.EffectiveMode(r != ""), r, true)}, nil
+				}}
+			}
+			return local
 		case "model":
 			return picker(t.reviewerPicker, name+" model")
 		case "cycle":
@@ -151,7 +160,14 @@ func (t *taskSession) reviewerRoute() taskResolver {
 		}
 		if mode, ok := approvalMode(arg); ok {
 			if enabled {
-				return localAction(chatui.PermissionMode(mode))
+				local := localAction(chatui.PermissionMode(mode))
+				if localDefault && mode == agent.ApprovalModeAuto {
+					local.WhenIdle = &chatui.Work{BeforeStart: chatui.PermissionMode(mode), Run: func(ctx context.Context) (chatui.Result, error) {
+						t.checkAllocation(ctx)
+						return chatui.Result{Text: t.reviewerStatus()}, nil
+					}}
+				}
+				return local
 			}
 			return chatui.Work{Run: func(context.Context) (chatui.Result, error) {
 				t.setMode(arg)
@@ -175,7 +191,6 @@ func (t *taskSession) reviewerRoute() taskResolver {
 func (t *taskSession) showRoute() taskResolver {
 	fields := t.modelFields()
 	cloud, enabled, web := t.cloud, t.enabled(), t.web && t.cloudEnabled
-	suggestions := cloud && t.cloudEnabled && t.sessionCtx != nil
 
 	return func(name, arg string) chatui.Invocation {
 		switch arg {
@@ -183,11 +198,8 @@ func (t *taskSession) showRoute() taskResolver {
 			return work(t.commandSystem)(name, "")
 		case "privacy":
 			return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
-				text := taskPrivacy(cloud, enabled, s.Mode == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(s.Reviewer), web)
-				if suggestions {
-					text += "\nPrompt suggestions use " + suggestionCloudModel + " with folder-type clues at launch and short excerpts of your latest request and answer after a turn."
-				}
-				return chatui.Result{Text: text}
+				review := s.Mode == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(s.Reviewer)
+				return chatui.Result{Text: taskPrivacy(cloud, enabled, review, web)}
 			}}
 		}
 		if result, ok := fields[arg]; ok {

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 )
@@ -88,12 +90,7 @@ type SimpleCompactor struct {
 
 func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionRequest) (CompactionResult, error) {
 	result := CompactionResult{Messages: req.Messages}
-	if c == nil {
-		return result, nil
-	}
-
-	due, _ := c.assessDue(req)
-	result.Due = due
+	_, result.Due = c.ShouldCompact(req)
 	if !result.Due {
 		return result, nil
 	}
@@ -123,78 +120,84 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 		result.Reason = err.Error()
 		return result, err
 	}
-	summary = truncateCompactionSummary(strings.TrimSpace(summary))
+	summary = strings.TrimSpace(summary)
 	if summary == "" {
 		summary, err = c.summarizeEmptyFallback(ctx, req, previousSummary, archive, chopped)
 		if err != nil {
 			result.Reason = err.Error()
 			return result, err
 		}
-		summary = truncateCompactionSummary(strings.TrimSpace(summary))
+		summary = strings.TrimSpace(summary)
 	}
 	if summary == "" {
 		result.Reason = "summary was empty"
 		return result, nil
 	}
 
-	compacted := make([]api.Message, 0, len(prefix)+len(suffix)+2)
+	// When the whole active turn was summarized, retain its request before
+	// the summary so the model can see both the goal and the work already done.
+	compacted := make([]api.Message, 0, len(prefix)+len(suffix)+3)
 	compacted = append(compacted, prefix...)
+	if req.ContinueTask && len(suffix) == 0 {
+		for i := len(archive) - 1; i >= 0; i-- {
+			if archive[i].Role == "user" {
+				compacted = append(compacted, archive[i])
+				break
+			}
+		}
+	}
 	compacted = append(compacted, CompactionSummaryMessages(summary, req.ContinueTask)...)
 	compacted = append(compacted, suffix...)
+	window := req.Budget.ContextWindow()
+	if window <= 0 {
+		window = c.ContextWindowTokens(req.Options)
+	}
+	size := req.Budget.Estimate(compacted)
+	if size >= window || size >= req.Budget.Estimate(req.Messages) {
+		result.Reason = "compaction did not free enough context"
+		return result, nil
+	}
 	result.Messages = compacted
 	result.Compacted = true
 	result.Summary = summary
 	return result, nil
 }
 
-func (c *SimpleCompactor) assessDue(req CompactionRequest) (due bool, trigger CompactionTrigger) {
+func (c *SimpleCompactor) ShouldCompact(req CompactionRequest) (CompactionTrigger, bool) {
+	if c == nil {
+		return "", false
+	}
 	if req.Force {
-		return true, CompactionTriggerForce
+		return CompactionTriggerForce, true
 	}
 	threshold := req.Budget.Threshold()
 	if threshold <= 0 {
-		threshold = int(float64(c.contextWindowTokens(req.Options)) * c.threshold())
+		threshold = int(float64(c.ContextWindowTokens(req.Options)) * c.Threshold())
 		if threshold <= 0 {
-			return false, ""
+			return "", false
 		}
 	}
 	if req.Latest.PromptEvalCount > 0 && req.Latest.PromptEvalCount >= threshold {
-		return true, CompactionTriggerPromptEval
+		return CompactionTriggerPromptEval, true
 	}
 	if req.Budget.Estimate(req.Messages) >= threshold {
-		return true, CompactionTriggerEstimate
+		return CompactionTriggerEstimate, true
 	}
-	return false, ""
-}
-
-func (c *SimpleCompactor) contextWindowTokens(options map[string]any) int {
-	return ResolveContextWindowTokens(options, c.Options.ContextWindowTokens)
+	return "", false
 }
 
 func (c *SimpleCompactor) ContextWindowTokens(options map[string]any) int {
 	if c == nil {
 		return 0
 	}
-	return c.contextWindowTokens(options)
-}
-
-func (c *SimpleCompactor) threshold() float64 {
-	return ResolveCompactionThreshold(c.Options.Threshold)
+	return ResolveContextWindowTokens(options, c.Options.ContextWindowTokens)
 }
 
 func (c *SimpleCompactor) Threshold() float64 {
 	if c == nil {
 		return 0
 	}
-	return c.threshold()
-}
-
-func (c *SimpleCompactor) ShouldCompact(req CompactionRequest) (CompactionTrigger, bool) {
-	if c == nil {
-		return "", false
-	}
-	due, trigger := c.assessDue(req)
-	return trigger, due
+	return ResolveCompactionThreshold(c.Options.Threshold)
 }
 
 func (c *SimpleCompactor) chopHistoryTokens() int {
@@ -208,7 +211,7 @@ func (c *SimpleCompactor) chopHistoryTokens() int {
 }
 
 func (c *SimpleCompactor) keepUserTurns(options map[string]any) int {
-	contextWindow := c.contextWindowTokens(options)
+	contextWindow := c.ContextWindowTokens(options)
 	if contextWindow > 0 && contextWindow < compactOnlySummaryContextTokens {
 		return 0
 	}
@@ -257,15 +260,24 @@ func (c *SimpleCompactor) summarize(ctx context.Context, req CompactionRequest, 
 				Content: body,
 			},
 		},
-		Options: req.Options,
+		Options: make(map[string]any, len(req.Options)+1),
 		Think:   req.Think,
 	}
+	maps.Copy(chatReq.Options, req.Options)
+	delete(chatReq.Options, "stop")
+	remaining := c.ContextWindowTokens(req.Options) - estimateMessagesTokens(chatReq.Messages)
+	chatReq.Options["num_predict"] = max(1, min(maxCompactionSummaryRunes/4, remaining))
 	if req.KeepAlive != nil {
 		chatReq.KeepAlive = req.KeepAlive
 	}
 
 	var summary strings.Builder
+	var done bool
 	if err := c.Client.Chat(ctx, chatReq, func(response api.ChatResponse) error {
+		if response.DoneReason == "length" {
+			return errors.New("compaction summary reached the output limit")
+		}
+		done = response.Done
 		summary.WriteString(response.Message.Content)
 		if req.Progress != nil {
 			tokens := response.EvalCount
@@ -277,6 +289,12 @@ func (c *SimpleCompactor) summarize(ctx context.Context, req CompactionRequest, 
 		return nil
 	}); err != nil {
 		return "", err
+	}
+	if !done {
+		return "", errors.New("compaction summary stream ended early")
+	}
+	if utf8.RuneCountInString(summary.String()) > maxCompactionSummaryRunes {
+		return "", errors.New("compaction summary was too long")
 	}
 	return summary.String(), nil
 }
@@ -343,8 +361,8 @@ func CompactionSummaryMessages(summary string, continueTask bool) []api.Message 
 }
 
 func (c *SimpleCompactor) compactionPromptBodyBudgetTokens(options map[string]any) int {
-	contextWindow := c.contextWindowTokens(options)
-	threshold := int(float64(contextWindow) * c.threshold())
+	contextWindow := c.ContextWindowTokens(options)
+	threshold := int(float64(contextWindow) * c.Threshold())
 	if threshold <= 0 {
 		return 0
 	}
@@ -355,13 +373,6 @@ func (c *SimpleCompactor) compactionPromptBodyBudgetTokens(options map[string]an
 		return 0
 	}
 	return budget
-}
-
-func truncateCompactionSummary(summary string) string {
-	return Truncate(summary, TruncateConfig{
-		MaxRunes: maxCompactionSummaryRunes,
-		Label:    "summary",
-	})
 }
 
 func estimateCompactionTokens(text string) int {
@@ -389,11 +400,14 @@ func estimateMessagesTokens(messages []api.Message) int {
 }
 
 func estimatePromptTokens(systemPrompt string, messages []api.Message, tools api.Tools, format string) int {
-	requestMessages := sanitizeMessagesForEstimate(messages)
-	if strings.TrimSpace(systemPrompt) != "" {
-		requestMessages = make([]api.Message, 0, len(messages)+1)
-		requestMessages = append(requestMessages, api.Message{Role: "system", Content: strings.TrimSpace(systemPrompt)})
-		requestMessages = append(requestMessages, sanitizeMessagesForEstimate(messages)...)
+	requestMessages := make([]api.Message, 0, len(messages)+1)
+	if system := strings.TrimSpace(systemPrompt); system != "" {
+		requestMessages = append(requestMessages, api.Message{Role: "system", Content: system})
+	}
+	for _, msg := range messages {
+		// Image bytes would inflate the text estimate. Image token counts depend on the model.
+		msg.Images = nil
+		requestMessages = append(requestMessages, sanitizeMessageForRun(msg))
 	}
 
 	payload := struct {
@@ -437,15 +451,6 @@ func (s *Session) checkPostCompactionPromptBudget(budget PromptBudget, opts RunO
 		return nil
 	}
 	return fmt.Errorf("history is still too large after compaction (~%d/%d tokens). Start a fresh request, reduce the system prompt or history, or use a model with a larger context", estimated, budget.ContextWindow())
-}
-
-func sanitizeMessagesForEstimate(messages []api.Message) []api.Message {
-	requestMessages := sanitizeMessagesForRequest(messages)
-	for i := range requestMessages {
-		// Raw image bytes would inflate the text estimate. Image token counts depend on the model.
-		requestMessages[i].Images = nil
-	}
-	return requestMessages
 }
 
 func compactionFormatForEstimate(format string) (json.RawMessage, bool) {

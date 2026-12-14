@@ -3,52 +3,60 @@ package chat
 import tea "github.com/charmbracelet/bubbletea"
 
 type historyView struct {
-	lines  []string
-	scroll int
+	lines        []string
+	rows, scroll int
 }
 
-// Keep native scrollback intact while browsing or expanding previous calls.
-func (m *transcript) openHistory(key string, l layout, wrap bool) tea.Cmd {
-	if len(m.entries) == 0 {
+func (h *historyView) limit() int { return max(0, len(h.lines)-h.rows) }
+
+func (m *chatModel) openHistory(key string) tea.Cmd {
+	if len(m.transcript.entries) == 0 {
 		return nil
 	}
-	m.history = &historyView{}
-	m.wordWrap = wrap
-	m.layoutHistory(l)
-	switch key {
-	case "pgup":
-		m.history.scroll = min(max(0, len(m.history.lines)-l.height+4), max(1, l.height-5))
-	case "ctrl+home":
-		m.history.scroll = max(0, len(m.history.lines)-l.height+4)
+	h := &historyView{}
+	m.transcript.history = h
+	m.transcript.entries = groupCompletedToolEntries(m.transcript.entries)
+	m.layoutHistory()
+	h.scroll = h.limit()
+	if key == "pgup" {
+		h.scroll = min(h.scroll, max(1, h.rows-1))
 	}
 	return enterReader()
 }
 
-func (m *transcript) layoutHistory(l layout) {
-	m.entries = groupCompletedToolEntries(m.entries)
-	m.history.lines = m.transcriptLines(l.width)
+func (m *chatModel) layoutHistory() {
+	h := m.transcript.history
+	atTop := h.scroll > 0 && h.scroll == h.limit()
+	m.transcript.wordWrap = m.state.WordWrap
+	h.lines = m.transcript.transcriptLines(m.layout.width)
+	h.rows = m.layout.contentRows(len(m.composer.box(m.layout, false)))
+	h.scroll = min(h.scroll, h.limit())
+	if atTop {
+		h.scroll = h.limit()
+	}
 }
 
-func (m *transcript) historyKey(k tea.KeyMsg, l layout) tea.Cmd {
-	page := max(1, l.height-5)
-	limit := max(0, len(m.history.lines)-l.height+4)
+func (m *transcript) historyKey(k tea.KeyMsg) tea.Cmd {
+	h := m.history
+	page := max(1, h.rows-1)
+	limit := h.limit()
 	switch k.String() {
 	case "up", "ctrl+p":
-		m.history.scroll = min(limit, m.history.scroll+1)
+		h.scroll = min(limit, h.scroll+1)
 		return nil
 	case "down", "ctrl+n":
-		m.history.scroll = max(0, m.history.scroll-1)
+		h.scroll = max(0, h.scroll-1)
 		return nil
 	case "pgup":
-		m.history.scroll = min(limit, m.history.scroll+page)
+		h.scroll = min(limit, h.scroll+page)
 		return nil
 	case "pgdown":
-		m.history.scroll = max(0, m.history.scroll-page)
-		if m.history.scroll > 0 {
+		h.scroll = max(0, h.scroll-page)
+		if h.scroll > 0 {
 			return nil
 		}
 	case "home", "ctrl+home":
-		m.history.scroll = limit
+		h.scroll = limit
 		return nil
 	case "esc", "ctrl+c", "end", "ctrl+end":
 	default:

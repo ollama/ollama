@@ -12,7 +12,7 @@ Run `ollama run` to pick a model, or `ollama run MODEL` to start directly. Use `
 
 In interactive chat, models that support tools can read, edit, and write files in the current folder and run shell commands. Shell commands can access files outside that folder. Signed-in users can search and fetch web pages through Ollama Cloud. Use `/web off` to disable those tools.
 
-A fresh interactive chat can suggest a first message. Press Tab to edit it and Enter to send. Local chat asks the selected model once. Cloud chat uses `deepseek-v4.1-flash:cloud` at launch and for follow-ups after successful text turns. At launch, folder clues can identify a project type or the presence of tests or documentation. Follow-ups use short excerpts of your latest request and the final answer.
+A fresh interactive chat can suggest a first message. Press Tab to edit it and Enter to send. Local chat asks the selected model once. Cloud chat uses `deepseek-v4.1-flash:cloud` at launch and for follow-ups after successful text turns. Startup suggestions can include a short tree of relative file and folder names from the current folder. For cloud chat, these names go to Ollama Cloud. Follow-ups use short excerpts of your latest request and the final answer.
 
 **Press Shift+Tab to change permissions.** Ordinary reads in the project can run without prompting. Ask prompts for other actions. Auto sends your request and proposed tool arguments to a reviewer. Full allows tools without asking. Use `/show privacy` to see what your current settings share with Ollama Cloud.
 

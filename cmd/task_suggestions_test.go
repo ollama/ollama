@@ -65,6 +65,9 @@ func TestSuggestionRequest(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "docs"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "guide.md"), []byte("PRIVATE-DOC"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	requests := make(chan api.ChatRequest, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req api.ChatRequest
@@ -75,7 +78,11 @@ func TestSuggestionRequest(t *testing.T) {
 			t.Error(err)
 		}
 		requests <- req
-		json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Thinking: "INTERNAL", Content: "Show me how to run the tests."}})
+		content := "Show me how to run the tests."
+		if req.Model == "writer:local" {
+			content = `{"suggestion":"Show me how to run the tests."}`
+		}
+		json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Thinking: "INTERNAL", Content: content}})
 	}))
 	defer server.Close()
 	base, _ := url.Parse(server.URL)
@@ -90,30 +97,63 @@ func TestSuggestionRequest(t *testing.T) {
 			t.Fatalf("suggestion %q", got)
 		}
 		req := <-requests
+		wantFormat := ""
+		if model == "writer:local" {
+			wantFormat = suggestionSchema
+		}
 		if req.Model != model || req.Think == nil || req.Think.Value != think || req.Options["num_predict"] != float64(budget) || len(req.Options) != 1 ||
-			len(req.Tools) != 0 || !req.IgnoreModelMessages || len(req.Messages) != 2 || req.Messages[0].Role != "system" || req.Messages[1].Role != "user" {
+			string(req.Format) != wantFormat || len(req.Tools) != 0 || !req.IgnoreModelMessages || len(req.Messages) != 2 ||
+			req.Messages[0].Role != "system" || req.Messages[1].Role != "user" {
 			t.Fatalf("unexpected suggestion request: %+v", req)
 		}
+		if !strings.Contains(req.Messages[0].Content, "next task in the current folder") {
+			t.Fatalf("suggestion instruction = %q", req.Messages[0].Content)
+		}
 		body, _ := json.Marshal(req)
-		for _, secret := range []string{dir, home, "go.mod", "PRIVATE-MODULE", "HIDDEN-SYSTEM", "OLD-HISTORY", "TOOL-RESULT", "PRIVATE-THINKING", "TAIL-MARKER", "unrelated:cloud"} {
+		for _, secret := range []string{dir, home, "PRIVATE-MODULE", "PRIVATE-DOC", "HIDDEN-SYSTEM", "OLD-HISTORY", "TOOL-RESULT", "PRIVATE-THINKING", "TAIL-MARKER", "unrelated:cloud"} {
 			if strings.Contains(string(body), secret) {
 				t.Fatalf("suggestion sent %q", secret)
 			}
 		}
 		return req.Messages[1].Content
 	}
-	if text := get(s.suggestion("", ""), "writer:local", "low", 512); !strings.Contains(text, "Go module, documentation") {
-		t.Fatal(text)
-	}
-	s.cloud = true
-	if text := get(s.suggestion("", ""), suggestionCloudModel, false, 64); !strings.Contains(text, "Go module") {
-		t.Fatal(text)
-	}
-	for _, change := range []func(){func() { s.toolsOff = true }, func() { s.toolsOff = false; s.homePending = true }, func() { s.homePending = false; s.dir = home }} {
-		change()
-		if text := get(s.suggestion("", ""), suggestionCloudModel, false, 64); strings.Contains(text, "Go module") {
-			t.Fatal("unauthorized folder clues")
+	const startupPrompt = "Suggest a useful first request for the current folder."
+	startup := func() string {
+		t.Helper()
+		s.cloud = false
+		local := get(s.suggestion("", ""), "writer:local", "low", 512)
+		s.cloud = true
+		cloud := get(s.suggestion("", ""), suggestionCloudModel, false, 64)
+		if local != cloud {
+			t.Fatalf("startup user prompts differ\nlocal: %q\ncloud: %q", local, cloud)
 		}
+		return local
+	}
+	if text := startup(); text != startupPrompt+"\n\n"+suggestionTreeHeader+"\ndocs/\n  guide.md\ngo.mod" {
+		t.Fatal(text)
+	}
+	for _, change := range []func(){
+		func() { s.toolsOff = true },
+		func() { s.toolsOff = false; s.homePending = true },
+		func() { s.homePending = false; s.dir = home },
+		func() { s.dir = filepath.VolumeName(dir) + string(filepath.Separator) },
+	} {
+		change()
+		if text := startup(); text != startupPrompt {
+			t.Fatalf("startup prompt without tree = %q", text)
+		}
+	}
+	s.dir = dir
+	for i := range 25 {
+		name := string(rune('a'+i)) + strings.Repeat("界", 75)
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := startup()
+	tree, ok := strings.CutPrefix(text, startupPrompt+"\n\n")
+	if !ok || len(tree)/4 > 1000 || !strings.HasSuffix(text, "\n[truncated]") || strings.Count(text, "\n[truncated]") != 1 {
+		t.Fatalf("unexpected truncated prompt (%d bytes of tree): %q", len(tree), text)
 	}
 	user := api.Message{Role: "user", Content: "Latest request " + strings.Repeat("界", 240) + "TAIL-MARKER"}
 	result := &agent.RunResult{Status: agent.RunStatusDone, Messages: []api.Message{
@@ -121,7 +161,7 @@ func TestSuggestionRequest(t *testing.T) {
 		{Role: "tool", Content: "TOOL-RESULT"},
 		{Role: "assistant", Thinking: "PRIVATE-THINKING", Content: "Visible answer " + strings.Repeat("界", 320) + "TAIL-MARKER"},
 	}}
-	if text := get(s.followupSuggestion(result, user, ""), suggestionCloudModel, false, 64); !strings.Contains(text, "Latest request") || !strings.Contains(text, "Visible answer") || strings.Contains(text, "clues") {
+	if text := get(s.followupSuggestion(result, user, ""), suggestionCloudModel, false, 64); text != "User request: Latest request "+strings.Repeat("界", 225)+"\nFinal answer: Visible answer "+strings.Repeat("界", 305) {
 		t.Fatal(text)
 	}
 	if s.followupSuggestion(result, user, "notes") != nil || s.followupSuggestion(result, api.Message{Content: "/clear"}, "") != nil {
@@ -196,7 +236,8 @@ func TestValidSuggestion(t *testing.T) {
 	}
 }
 
-func TestSuggestionStopsAtCompleteLine(t *testing.T) {
+func TestCloudSuggestionStopsAtCompleteLine(t *testing.T) {
+	t.Setenv("OLLAMA_NO_CLOUD", "false")
 	closed := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req api.ChatRequest
@@ -212,7 +253,7 @@ func TestSuggestionStopsAtCompleteLine(t *testing.T) {
 	}))
 	defer server.Close()
 	base, _ := url.Parse(server.URL)
-	s := taskSession{sessionCtx: t.Context(), client: api.NewClient(base, server.Client()), info: &api.ShowResponse{}, opts: runOptions{Model: "writer"}}
+	s := taskSession{sessionCtx: t.Context(), client: api.NewClient(base, server.Client()), info: &api.ShowResponse{}, cloud: true, cloudEnabled: true}
 	if text := s.suggestion("", "")(t.Context()); text != "Explain the tests." {
 		t.Fatalf("got %q", text)
 	}
@@ -220,5 +261,47 @@ func TestSuggestionStopsAtCompleteLine(t *testing.T) {
 	case <-closed:
 	case <-time.After(3 * time.Second):
 		t.Fatal("complete suggestion kept the speculative request alive")
+	}
+}
+
+func TestLocalSuggestionStructuredResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+		want   string
+	}{
+		{"split JSON", []string{`{"sugge`, "stion\":\n", `"Explain this module."}`}, "Explain this module."},
+		{"plain text", []string{"Explain this module."}, ""},
+		{"truncated JSON", []string{`{"suggestion":"Explain this module.`}, ""},
+		{"invalid content", []string{`{"suggestion":"/quit"}`}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req api.ChatRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				if req.Model != "basic:local" || string(req.Format) != suggestionSchema || len(req.Tools) != 0 ||
+					req.Think != nil || req.Options["num_predict"] != float64(64) {
+					t.Errorf("unexpected request: %+v", req)
+				}
+				enc := json.NewEncoder(w)
+				for _, chunk := range tc.chunks {
+					enc.Encode(api.ChatResponse{Message: api.Message{Role: "assistant", Content: chunk}})
+				}
+				enc.Encode(api.ChatResponse{Done: true, DoneReason: "stop"})
+			}))
+			defer server.Close()
+			base, _ := url.Parse(server.URL)
+			s := taskSession{
+				sessionCtx: t.Context(), client: api.NewClient(base, server.Client()),
+				info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}},
+				opts: runOptions{Model: "basic"},
+			}
+			if got := s.suggestion("", "")(t.Context()); got != tc.want {
+				t.Fatalf("suggestion = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

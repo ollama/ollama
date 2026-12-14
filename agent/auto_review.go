@@ -123,7 +123,7 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 			if !resp.Done {
 				return nil
 			}
-			d, err := autoReviewDecisionFromMessage(resp.Message, len(tools) > 0)
+			d, err := autoReviewDecisionFromMessage(resp.Message)
 			if err != nil {
 				return err
 			}
@@ -174,7 +174,7 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	return approval, nil
 }
 
-func autoReviewDecisionFromMessage(msg api.Message, allowCompact bool) (*autoReviewDecision, error) {
+func autoReviewDecisionFromMessage(msg api.Message) (*autoReviewDecision, error) {
 	var found *autoReviewDecision
 	for _, call := range msg.ToolCalls {
 		if call.Function.Name != autoReviewDecisionToolName {
@@ -197,16 +197,11 @@ func autoReviewDecisionFromMessage(msg api.Message, allowCompact bool) (*autoRev
 	if text == "" {
 		return nil, errors.New("review model returned no decision")
 	}
-	if d, err := validateAutoReviewDecision([]byte(text)); err == nil {
-		return &d, nil
+	d, err := validateAutoReviewDecision([]byte(text))
+	if err != nil {
+		return nil, errors.New("review model returned an invalid decision")
 	}
-	if allowCompact {
-		var compact map[string]string
-		if json.Unmarshal([]byte(text), &compact) == nil && len(compact) == 1 && compact["outcome"] == "allow" {
-			return &autoReviewDecision{Outcome: "allow", Rationale: "Allowed by reviewer."}, nil
-		}
-	}
-	return nil, errors.New("review model returned an invalid decision")
+	return &d, nil
 }
 
 func validateAutoReviewDecision(data []byte) (autoReviewDecision, error) {

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +77,87 @@ func TestAgentSessionCompatibility(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := useAgentSession(tt.tty, tt.opts, tt.info); got != tt.want {
 				t.Fatalf("task session = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAgentThinkingDispatch(t *testing.T) {
+	chat := &api.ShowResponse{
+		Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityThinking},
+		Thinking:     &model.Thinking{Values: []any{false, "none", "high", "max", "future"}, Default: "high"},
+	}
+	for _, tc := range []struct {
+		value any
+		want  bool
+	}{
+		{"none", true}, {"max", true}, {"future", true}, {true, true}, {false, true}, {"low", false},
+	} {
+		opts := runOptions{Think: &api.ThinkValue{Value: tc.value}}
+		if useAgentSession(true, opts, chat) != tc.want {
+			t.Errorf("unexpected dispatch for --think=%v", tc.value)
+		}
+	}
+	chat.Thinking = nil
+	if !useAgentSession(true, runOptions{Think: &api.ThinkValue{Value: "high"}}, chat) {
+		t.Error("old server no longer accepts explicit level")
+	}
+}
+
+func TestLocalAccountDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		status, account           int
+		disabled, off, cloud, web bool
+	}{
+		{name: "signed in", status: http.StatusOK, account: http.StatusOK, cloud: true, web: true},
+		{name: "status failed", status: http.StatusServiceUnavailable},
+		{name: "cloud disabled", status: http.StatusOK, disabled: true},
+		{name: "identity failed", status: http.StatusOK, account: http.StatusServiceUnavailable, cloud: true},
+		{name: "newer web preference", status: http.StatusOK, account: http.StatusOK, off: true, cloud: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_NO_CLOUD", "false")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/status":
+					w.WriteHeader(tc.status)
+					var status api.StatusResponse
+					status.Cloud.Disabled = tc.disabled
+					json.NewEncoder(w).Encode(status)
+				case "/api/me":
+					if tc.account == 0 {
+						t.Error("checked identity without cloud access")
+						http.Error(w, "disabled", http.StatusForbidden)
+						return
+					}
+					w.WriteHeader(tc.account)
+					json.NewEncoder(w).Encode(api.UserResponse{Name: "tester"})
+				case "/api/tags", "/api/experimental/model-recommendations":
+					json.NewEncoder(w).Encode(api.ListResponse{})
+				default:
+					t.Errorf("unexpected request to %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			base, _ := url.Parse(server.URL)
+			s := taskSession{sessionCtx: t.Context(), client: api.NewClient(base, server.Client()), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+			commit := s.discoverAccount()(t.Context())
+			if s.web || s.cloudEnabled {
+				t.Fatal("background lookup mutated session before commit")
+			}
+			if tc.off {
+				if _, err := executeTask(t.Context(), &s, "/web off"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			commit()
+			if s.modelRefresh != nil {
+				<-s.modelRefresh.ready
+			}
+			session, _ := s.core()
+			if s.cloudEnabled != tc.cloud || slices.Contains(session.Tools.Names(), "web_search") != tc.web || slices.Contains(session.Tools.Names(), "web_fetch") != tc.web {
+				t.Fatalf("cloud %v, tools %v", s.cloudEnabled, session.Tools.Names())
 			}
 		})
 	}

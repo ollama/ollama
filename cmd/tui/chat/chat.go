@@ -17,16 +17,23 @@ type Preferences struct {
 	HideThinking, Verbose, History, WordWrap bool
 }
 
+// A refresh performs I/O off the UI thread and returns a commit to run
+// only while the turn worker is idle.
+type SessionRefresh func(context.Context) func() SessionState
+
 type State struct {
 	SessionState
 	Preferences
-	InitialSuggestion Suggest
+	InitialSuggestion   Suggest
+	ReviewerAfterWarmup SessionRefresh
+	DiscoverAccount     SessionRefresh
 }
 
 type SessionState struct {
 	Permissions          *agent.ApprovalState
 	SuppressThinking     bool
 	Model, Dir, Reviewer string
+	ReviewerPending      bool
 	ThinkingEffort       string
 	Context              int
 	MultiModal           bool
@@ -88,6 +95,7 @@ type chatModel struct {
 	notice, armedKey string
 	pendingEffort    string
 	suggestion       *suggestionRequest
+	pendingAccount   accountMsg
 }
 
 func Run(ctx context.Context, state State, initial []api.Message, exec Execute) error {
@@ -129,17 +137,46 @@ func (m *chatModel) Init() tea.Cmd {
 	header := m.layout.printBlock(chatHeaderStyle.Render("Ollama") + "  " + tui.TerminalText(m.state.Model) + "\n" + chatMetaStyle.Render(tui.TerminalText(m.state.Dir)) + "\n")
 	suggest := m.requestSuggestion(m.state.InitialSuggestion)
 	m.state.InitialSuggestion = nil
-	return tea.Batch(header, suggest)
+	var account, allocation tea.Cmd
+	if discover := m.state.DiscoverAccount; discover != nil {
+		account = func() tea.Msg { return accountMsg(discover(m.ctx)) }
+		m.state.DiscoverAccount = nil
+	}
+	if suggest == nil {
+		allocation = m.warmupAllocation()
+	}
+	return tea.Batch(header, suggest, account, allocation)
+}
+
+type (
+	accountMsg    func() SessionState
+	allocationMsg func() SessionState
+)
+
+func (m *chatModel) warmupAllocation() tea.Cmd {
+	if refresh := m.state.ReviewerAfterWarmup; refresh != nil {
+		return func() tea.Msg { return allocationMsg(refresh(m.ctx)) }
+	}
+	return nil
 }
 
 func (m *chatModel) start(in Input) tea.Cmd {
+	m.state.ReviewerAfterWarmup = nil
 	m.dismissSuggestion()
 	m.notice = ""
 	in.ThinkingEffort, m.pendingEffort = m.pendingEffort, ""
-	if work, ok := in.Command.(Work); !ok || !work.Picker {
+	work, _ := in.Command.(Work)
+	var before tea.Cmd
+	if work.BeforeStart != nil {
+		before = work.BeforeStart.apply(m)
+	}
+	if !work.Picker {
 		m.transcript.live.status = "Working…"
 	}
 	m.turn = startTurn(m.ctx, m.exec, in)
+	if before != nil {
+		return tea.Sequence(before, m.turn.wait())
+	}
 	return m.turn.wait()
 }
 
@@ -152,8 +189,24 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.composer.suggestion = v.text
 			}
 		}
+		return m, m.warmupAllocation()
+	case allocationMsg:
+		if m.state.ReviewerAfterWarmup != nil && m.turn == nil {
+			m.state.ReviewerAfterWarmup = nil
+			m.state.SessionState = v()
+		}
+	case accountMsg:
+		if m.turn != nil {
+			m.pendingAccount = v
+		} else {
+			m.state.SessionState = v()
+		}
 	case tea.WindowSizeMsg:
 		m.layout = newLayout(v.Width, v.Height)
+		if m.transcript.history != nil {
+			m.layoutHistory()
+			return m, nil
+		}
 		if reader := m.transcript.toolView; reader != nil {
 			reader.reflow(m.layout)
 		}
@@ -162,6 +215,10 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.scrollWheel(v)
 	case tea.KeyMsg:
 		return m, m.key(v)
+	case reviewerMsg:
+		m.state.Reviewer, m.state.Context = v.reviewer, v.window
+		m.state.ReviewerPending = false
+		return m, m.turn.wait()
 	case approvalMsg:
 		if m.turn.ctx.Err() == nil {
 			closeViewer := m.transcript.closeToolView()
@@ -188,6 +245,10 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.overlay = overlay{}
 		}
 		m.state.SessionState = v.reply.State
+		if m.pendingAccount != nil {
+			m.state.SessionState = m.pendingAccount()
+			m.pendingAccount = nil
+		}
 		m.overlay.approval = nil
 		m.notice = ""
 		var closeViewer, action tea.Cmd
@@ -240,7 +301,7 @@ func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
 		return
 	}
 	if h := m.transcript.history; h != nil {
-		h.scroll = clamp(h.scroll+delta, 0, max(0, len(h.lines)-m.layout.height+4))
+		h.scroll = clamp(h.scroll+delta, 0, h.limit())
 	} else if live := &m.transcript.live; live.overflow && m.overlay.approval == nil {
 		page, _ := m.liveViewport(len(m.composer.box(m.layout, false)))
 		live.scroll = clamp(live.scroll+delta, 0, max(0, len(live.lines)-max(1, page)))
@@ -274,7 +335,7 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		return m.openToolView()
 	}
 	if m.transcript.history != nil {
-		return m.transcript.historyKey(k, m.layout)
+		return m.transcript.historyKey(k)
 	}
 
 	running := m.turn != nil
@@ -321,7 +382,7 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		m.armedKey, m.notice = "", ""
 		m.composer.reset()
 	case "ctrl+home", "pgup":
-		return m.transcript.openHistory(key, m.layout, m.state.WordWrap)
+		return m.openHistory(key)
 	case "ctrl+l":
 		return tea.ClearScreen
 	case "ctrl+r":

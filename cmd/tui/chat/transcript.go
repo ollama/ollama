@@ -14,20 +14,15 @@ import (
 )
 
 type chatEntry struct {
-	role       string
-	content    string
-	label      string
-	detail     string
-	status     coreagent.ToolStatus
-	toolID     string
-	args       map[string]any
-	expanded   bool
-	startedAt  time.Time
-	finishedAt time.Time
-	tools      []chatEntry
-	metrics    *api.Metrics
+	role    string
+	content string
+	label   string
+	detail  string
+	status  coreagent.ToolStatus
+	args    map[string]any
+	tools   []chatEntry
+	metrics *api.Metrics
 
-	version     int
 	renderKey   chatEntryRenderKey
 	renderLines []string
 	codeBlocks  map[markdownCodeBlockCacheKey]string
@@ -45,7 +40,6 @@ const (
 type chatEntryRenderKey struct {
 	wordWrap bool
 	width    int
-	version  int
 }
 
 func (m *transcript) renderTranscript(width int) string {
@@ -82,7 +76,7 @@ func (m *transcript) renderTranscript(width int) string {
 
 func (m *transcript) renderEntryLinesCached(index int, entry chatEntry, body string, width int) []string {
 	cached := &m.entries[index]
-	key := chatEntryRenderKey{width: width, version: entry.version, wordWrap: m.wordWrap}
+	key := chatEntryRenderKey{width: width, wordWrap: m.wordWrap}
 	if cached.renderKey == key && cached.renderLines != nil {
 		return cached.renderLines
 	}
@@ -103,12 +97,6 @@ func (m *transcript) transcriptLines(width int) []string {
 
 func renderEntry(entry chatEntry) (string, string) {
 	switch entry.role {
-	case "user":
-		return "", tui.TerminalText(entry.content)
-	case "assistant":
-		return "", tui.TerminalText(entry.content)
-	case "thinking":
-		return chatMetaStyle.Render("•") + " ", thinkingStatusLine(entry)
 	case "review":
 		prefix := chatMetaStyle.Render("⟳ ") + " "
 		return prefix, entry.label
@@ -124,14 +112,15 @@ func renderEntry(entry chatEntry) (string, string) {
 		return prefix, toolGroupStatusLine(entry)
 	case "error":
 		return chatErrorStyle.Render("err ") + " ", entry.content
-	case "system":
-		return "", tui.TerminalText(entry.content)
 	default:
 		return "", tui.TerminalText(entry.content)
 	}
 }
 
 func (m *transcript) renderEntryLines(entry chatEntry, body string, width int, codeCache *map[markdownCodeBlockCacheKey]string) []string {
+	if entry.role == "metrics" {
+		return renderMetricsLines(entry.metrics, width)
+	}
 	if width < 20 {
 		width = 20
 	}
@@ -141,29 +130,13 @@ func (m *transcript) renderEntryLines(entry chatEntry, body string, width int, c
 			return splitRenderedBody(ansi.Hardwrap(tui.TerminalText(body), width, true))
 		}
 		innerWidth := max(1, width-lipgloss.Width(chatMessageIndent))
-		lines := indentLines(splitRenderedBody(renderMarkdownForViewWithCodeCache(body, innerWidth, codeCache)), chatMessageIndent)
-		lines = append(lines, indentLines(renderMetricsLines(entry.metrics, innerWidth), chatMessageIndent)...)
-		return lines
+		return indentLines(splitRenderedBody(renderMarkdownForViewWithCodeCache(body, innerWidth, codeCache)), chatMessageIndent)
 	case "thinking":
-		return renderThinkingLines(entry, width)
-	case "review":
-		return renderReviewLines(entry, width)
+		return nil
 	case "system", "slash":
 		return splitRenderedBody(renderMarkdownForViewWithCodeCache(body, width, codeCache))
 	case "user":
 		return renderUserMessageLines(body, width)
-	case "compaction_summary":
-		return renderCompactionSummaryLines(entry, body, width)
-	case "tool":
-		if entryHasExpandableOutput(entry) {
-			return renderToolResultLines(entry, width)
-		}
-		if isToolResultStatus(entry.status) {
-			return renderToolResultLines(entry, width)
-		}
-		return wrapChatText(body, width)
-	case "tool_group":
-		return renderToolGroupLines(entry, width)
 	default:
 		return wrapChatText(body, width)
 	}
@@ -188,54 +161,14 @@ func renderUserMessageLines(content string, width int) []string {
 }
 
 func renderMetricsLines(metrics *api.Metrics, width int) []string {
-	summary := metricsSummaryLines(metrics)
-	if len(summary) == 0 {
+	if metrics == nil {
 		return nil
 	}
 	var lines []string
-	for _, line := range summary {
-		for _, wrapped := range wrapChatText(line, width) {
-			lines = append(lines, chatMetaStyle.Render(wrapped))
-		}
+	for _, line := range metrics.SummaryLines() {
+		lines = append(lines, styledRows(line, width, chatMetaStyle)...)
 	}
 	return lines
-}
-
-func metricsSummaryLines(metrics *api.Metrics) []string {
-	if metrics == nil || metricsEmpty(*metrics) {
-		return nil
-	}
-	var lines []string
-	if metrics.TotalDuration > 0 {
-		lines = append(lines, fmt.Sprintf("total duration:       %v", metrics.TotalDuration))
-	}
-	if metrics.LoadDuration > 0 {
-		lines = append(lines, fmt.Sprintf("load duration:        %v", metrics.LoadDuration))
-	}
-	if metrics.PromptEvalCount > 0 {
-		lines = append(lines, fmt.Sprintf("prompt eval count:    %d token(s)", metrics.PromptEvalCount))
-	}
-	if metrics.PromptEvalDuration > 0 {
-		lines = append(lines, fmt.Sprintf("prompt eval duration: %s", metrics.PromptEvalDuration))
-		lines = append(lines, fmt.Sprintf("prompt eval rate:     %.2f tokens/s", float64(metrics.PromptEvalCount)/metrics.PromptEvalDuration.Seconds()))
-	}
-	if metrics.EvalCount > 0 {
-		lines = append(lines, fmt.Sprintf("eval count:           %d token(s)", metrics.EvalCount))
-	}
-	if metrics.EvalDuration > 0 {
-		lines = append(lines, fmt.Sprintf("eval duration:        %s", metrics.EvalDuration))
-		lines = append(lines, fmt.Sprintf("eval rate:            %.2f tokens/s", float64(metrics.EvalCount)/metrics.EvalDuration.Seconds()))
-	}
-	return lines
-}
-
-func metricsEmpty(metrics api.Metrics) bool {
-	return metrics.TotalDuration <= 0 &&
-		metrics.LoadDuration <= 0 &&
-		metrics.PromptEvalCount <= 0 &&
-		metrics.PromptEvalDuration <= 0 &&
-		metrics.EvalCount <= 0 &&
-		metrics.EvalDuration <= 0
 }
 
 func historyRoleStyle(role string) lipgloss.Style {
@@ -251,16 +184,6 @@ func historyRoleStyle(role string) lipgloss.Style {
 	default:
 		return chatHistoryTitleStyle
 	}
-}
-
-func renderCompactionSummaryLines(entry chatEntry, label string, width int) []string {
-	lines := wrapChatText(label, width)
-	if !entry.expanded || strings.TrimSpace(entry.content) == "" {
-		return lines
-	}
-	lines = append(lines, "")
-	lines = append(lines, indentLines(splitRenderedBody(renderMarkdownForView(entry.content, width-2)), "  ")...)
-	return lines
 }
 
 func reviewStatusLabel(review *coreagent.ReviewDecision, sessionModel string) string {
@@ -279,33 +202,6 @@ func reviewStatusLabel(review *coreagent.ReviewDecision, sessionModel string) st
 		label += " · graded by " + review.Model
 	}
 	return label
-}
-
-func renderReviewLines(entry chatEntry, width int) []string {
-	lines := wrapChatText(strings.TrimSpace(entry.label), width)
-	if !entry.expanded || strings.TrimSpace(entry.content) == "" {
-		return lines
-	}
-	lines = append(lines, "")
-	lines = append(lines, indentLines(wrapChatText(entry.content, width-2), "  ")...)
-	return lines
-}
-
-func renderThinkingLines(entry chatEntry, width int) []string {
-	if !entry.expanded || strings.TrimSpace(entry.content) == "" {
-		return nil
-	}
-	lines := wrapChatText(thinkingStatusLine(entry), width)
-	lines = append(lines, "")
-	lines = append(lines, indentLines(splitRenderedBody(renderMarkdownForView(entry.content, width-2)), "  ")...)
-	return lines
-}
-
-func thinkingStatusLine(entry chatEntry) string {
-	if strings.TrimSpace(entry.label) != "" {
-		return tui.TerminalText(entry.label)
-	}
-	return "Thinking"
 }
 
 func formatTokenCount(count int) string {
@@ -411,27 +307,11 @@ func clipRenderedLine(line string, width int) string {
 func newChatEntry(entry chatEntry) chatEntry {
 	entry.label, entry.detail = tui.TerminalText(entry.label), tui.TerminalText(entry.detail)
 	entry.content = tui.TerminalText(entry.content)
-	if entry.version <= 0 {
-		entry.version = 1
-	}
 	return entry
 }
 
 func newSlashEntry(content string) chatEntry {
 	return newChatEntry(chatEntry{role: "slash", content: content})
-}
-
-func (m *transcript) markEntryDirty(index int) {
-	if index < 0 || index >= len(m.entries) {
-		return
-	}
-	entry := &m.entries[index]
-	entry.version++
-	if entry.version <= 0 {
-		entry.version = 1
-	}
-	entry.renderKey = chatEntryRenderKey{}
-	entry.renderLines = nil
 }
 
 func entriesFromMessages(messages []api.Message) []chatEntry {
@@ -440,22 +320,12 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 	for _, msg := range messages {
 		switch msg.Role {
 		case "user", "system":
-			if summary, ok := compactionSummaryContent(msg); ok {
-				entries = append(entries, newChatEntry(chatEntry{
-					role:    "compaction_summary",
-					content: summary,
-				}))
+			if _, ok := coreagent.CompactionSummaryContent(msg); ok {
+				entries = append(entries, newChatEntry(chatEntry{role: "compaction_summary"}))
 				continue
 			}
 			entries = append(entries, newChatEntry(chatEntry{role: msg.Role, content: msg.Content}))
 		case "assistant":
-			if strings.TrimSpace(msg.Thinking) != "" {
-				entries = append(entries, newChatEntry(chatEntry{
-					role:    "thinking",
-					content: msg.Thinking,
-					label:   "Thinking",
-				}))
-			}
 			for _, call := range msg.ToolCalls {
 				if call.ID != "" {
 					toolCalls[call.ID] = call
@@ -465,11 +335,8 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 				entries = append(entries, newChatEntry(chatEntry{role: "assistant", content: msg.Content}))
 			}
 		case "tool":
-			if summary, ok := compactionSummaryContent(msg); ok {
-				entries = append(entries, newChatEntry(chatEntry{
-					role:    "compaction_summary",
-					content: summary,
-				}))
+			if _, ok := coreagent.CompactionSummaryContent(msg); ok {
+				entries = append(entries, newChatEntry(chatEntry{role: "compaction_summary"}))
 				continue
 			}
 			toolName := msg.ToolName
@@ -486,16 +353,11 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 				label:   toolInvocationLabel(toolName, args),
 				detail:  toolName,
 				status:  importedToolStatus(msg.Content),
-				toolID:  msg.ToolCallID,
 				args:    args,
 			}))
 		}
 	}
 	return groupCompletedToolEntries(entries)
-}
-
-func compactionSummaryContent(msg api.Message) (string, bool) {
-	return coreagent.CompactionSummaryContent(msg)
 }
 
 func indentLines(lines []string, prefix string) []string {

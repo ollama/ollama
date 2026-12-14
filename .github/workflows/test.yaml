@@ -461,6 +461,27 @@ jobs:
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
+      - name: Exercise ollama run in tmux
+        id: chat_terminal
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+          go build -mod=readonly -buildvcs=false -o "$RUNNER_TEMP/ollama" .
+          python3 -I -B cmd/tui/chat/testdata/streaming "$RUNNER_TEMP/ollama" "$RUNNER_TEMP/chat-screens"
+          test -s "$RUNNER_TEMP/chat-screens/01-start.ansi"
+
+      - name: Retain terminal captures on failure
+        if: failure() && steps.chat_terminal.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-terminal
+          path: ${{ runner.temp }}/chat-screens/*.ansi
+          retention-days: 7
+
       - name: go test
         if: always()
         # Smoke-run each benchmark once to catch panics and bit rot; this does

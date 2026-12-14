@@ -151,14 +151,31 @@ func TestContextInFooter(t *testing.T) {
 }
 
 func TestAutoFooterFollowsReviewerAvailability(t *testing.T) {
-	m := chatModel{layout: newLayout(100, 20), state: State{SessionState: SessionState{Model: "writer", Permissions: &agent.ApprovalState{}}}}
-	m.state.Permissions.SetMode(agent.ApprovalModeAuto)
-	if got := stripChatANSI(m.View()); !strings.Contains(got, "·  ask") {
-		t.Fatalf("expected fallback to ask while no reviewer is available: %s", got)
-	}
-	m.state.Reviewer = "writer:local"
-	if got := stripChatANSI(m.View()); !strings.Contains(got, "auto (writer:local)") {
-		t.Fatalf("auto did not resume when reviewer became available: %s", got)
+	for _, tc := range []struct {
+		name              string
+		mode              agent.ApprovalMode
+		pending, approval bool
+		reviewer, want    string
+	}{
+		{name: "cold Auto", mode: agent.ApprovalModeAuto, pending: true, want: "auto"},
+		{name: "loaded without eligible reviewer", mode: agent.ApprovalModeAuto, want: "ask"},
+		{name: "approval during warmup", mode: agent.ApprovalModeAuto, pending: true, approval: true, want: "ask"},
+		{name: "available", mode: agent.ApprovalModeAuto, reviewer: "writer:local", want: "auto (writer:local)"},
+		{name: "explicit Ask", mode: agent.ApprovalModeReview, pending: true, want: "ask"},
+		{name: "explicit Full", mode: agent.ApprovalModeFull, pending: true, want: "full"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLayout(100, 20)
+			state := State{SessionState: SessionState{
+				Model: "writer", Context: 8192, Permissions: &agent.ApprovalState{},
+				ReviewerPending: tc.pending, Reviewer: tc.reviewer,
+			}}
+			state.Permissions.SetMode(tc.mode)
+			want := "writer  ·  " + tc.want + "  ·  0% of 8K"
+			if got := stripChatANSI(l.footer(state, &transcript{}, false, tc.approval)); !strings.HasPrefix(got, want) {
+				t.Fatalf("footer = %q, want prefix %q", got, want)
+			}
+		})
 	}
 }
 
@@ -637,8 +654,9 @@ func TestToolOutcomesSurviveHistoryGrouping(t *testing.T) {
 	if got := toolStatusLine(tr.entries[0]); !strings.Contains(got, "skipped") {
 		t.Errorf("canceled call: %q", got)
 	}
-	tr.openHistory("pgup", l, true)
-	got := stripChatANSI(tr.renderTranscript(l.width))
+	m := chatModel{transcript: tr, layout: l}
+	m.openHistory("pgup")
+	got := stripChatANSI(m.View())
 	if !strings.Contains(got, "Skipped a command, denied a command, and read a file") || strings.Contains(got, "Ran 1 command") {
 		t.Errorf("incorrect tool summary: %s", got)
 	}
@@ -730,5 +748,56 @@ func TestReviewerSelectionRespectsLatestPermissions(t *testing.T) {
 				t.Fatalf("selected reviewer = %s, mode = %s", m.state.Reviewer, m.state.Permissions.Mode())
 			}
 		})
+	}
+}
+
+func TestHistoryWithMultilineDraft(t *testing.T) {
+	m := chatModel{layout: newLayout(88, 19)}
+	m.loadTranscript([]api.Message{{Role: "user", Content: "first prompt"}, {Role: "assistant", Content: strings.Repeat("line in the answer\n", 60)}})
+	const draft = "first draft line\nsecond draft line\nlast draft line"
+	m.composer.insertInputRunes([]rune(draft))
+	atStart := func(want bool) {
+		t.Helper()
+		view := stripChatANSI(m.View())
+		if strings.Contains(view, "first prompt") != want || !strings.Contains(view, "last draft line") || strings.Count(view, "\n") >= m.layout.height {
+			t.Fatalf("first row visible = %t expected:\n%s", want, view)
+		}
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyCtrlHome})
+	atStart(true)
+	m.Update(tea.WindowSizeMsg{Width: 38, Height: 13})
+	atStart(true)
+	m.Update(tea.MouseMsg{Type: tea.MouseWheelDown})
+	atStart(false)
+	m.Update(tea.MouseMsg{Type: tea.MouseWheelUp})
+	atStart(true)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 27})
+	atStart(true)
+	m.key(tea.KeyMsg{Type: tea.KeyPgDown})
+	atStart(false)
+	m.key(tea.KeyMsg{Type: tea.KeyPgUp})
+	atStart(true)
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.transcript.history != nil || string(m.composer.input) != draft {
+		t.Fatal("draft lost when returning from history")
+	}
+}
+
+func TestShellOutcomesPreserveOutput(t *testing.T) {
+	m := chatModel{layout: newLayout(100, 18)}
+	for _, status := range []agent.ToolStatus{agent.ToolStatusFailed, agent.ToolStatusSkipped} {
+		entry := &agent.ToolFinished{ToolName: "bash", ToolStatus: status, Args: map[string]any{"command": "echo partial"}, Content: "Error: " + string(status) + "\npartial output"}
+		print := m.transcript.event(agent.Event{Payload: entry}, m.state, m.layout)
+		if print == nil || !strings.Contains(toolStatusLine(m.transcript.entries[len(m.transcript.entries)-1]), string(status)) {
+			t.Fatalf("missing %v shell outcome", status)
+		}
+	}
+	m.openHistory("ctrl+home")
+	if got := stripChatANSI(m.View()); !strings.Contains(got, "Ran a command with errors and skipped a command") {
+		t.Fatal(got)
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
+	if got := stripChatANSI(m.View()); strings.Count(got, "partial output") != 2 || !strings.Contains(got, "· failed") || !strings.Contains(got, "· skipped") {
+		t.Fatal(got)
 	}
 }

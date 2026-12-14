@@ -109,10 +109,6 @@ func (m *transcript) finish(text string, err error, l layout) tea.Cmd {
 }
 
 func (m *transcript) reflow(s State, l layout) tea.Cmd {
-	if m.history != nil {
-		m.layoutHistory(l)
-		return nil
-	}
 	if m.live.answer == "" && m.live.thinking == "" {
 		return nil
 	}
@@ -156,9 +152,6 @@ func styledRows(text string, width int, style lipgloss.Style) []string {
 func (m *transcript) flush() tea.Cmd {
 	text := strings.Join(m.live.lines, "\n")
 	m.live.lines = nil
-	if m.live.thinking != "" {
-		m.entries = append(m.entries, newChatEntry(chatEntry{role: "thinking", content: tui.TerminalText(m.live.thinking)}))
-	}
 	if m.live.answer != "" {
 		m.entries = append(m.entries, newChatEntry(chatEntry{role: "assistant", content: tui.TerminalText(m.live.answer)}))
 		m.lastAnswer = m.live.answer
@@ -199,7 +192,11 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 			m.lastTurnMetrics = data.Metrics
 			m.tokens = data.Metrics.PromptEvalCount + data.Metrics.EvalCount
 			if s.Verbose {
-				return tea.Sequence(m.flush(), m.printBlock(l, chatMetaStyle.Render(fmt.Sprintf("%d input · %d output tokens · %s", data.Metrics.PromptEvalCount, data.Metrics.EvalCount, data.Metrics.TotalDuration))))
+				entry := newChatEntry(chatEntry{role: "metrics", metrics: data.Metrics})
+				print := m.flush()
+				m.entries = append(m.entries, entry)
+				lines := renderMetricsLines(data.Metrics, l.width)
+				return tea.Sequence(print, m.commit(strings.Join(lines, "\n")))
 			}
 		}
 	case *agent.ToolCallDetected:
@@ -216,11 +213,11 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		m.live.status = "Working…"
 		m.live.tool, m.live.output = nil, ""
 		m.live.pending = slices.DeleteFunc(m.live.pending, func(c api.ToolCall) bool { return c.ID == data.ToolCallID })
-		entry := newChatEntry(chatEntry{role: "tool", content: strings.TrimSpace(data.Content), label: toolInvocationLabel(data.ToolName, data.Args), toolID: data.ToolCallID, detail: data.ToolName, status: data.ToolStatus, args: data.Args})
+		entry := newChatEntry(chatEntry{role: "tool", content: strings.TrimSpace(data.Content), label: toolInvocationLabel(data.ToolName, data.Args), detail: data.ToolName, status: data.ToolStatus, args: data.Args})
 		m.entries = append(m.entries, entry)
 		width := max(12, l.width-3)
-		prefix, _ := renderEntry(entry)
-		lines := renderToolResultLines(entry, width)
+		prefix, label := renderEntry(entry)
+		lines := wrapChatText(label, width)
 		if entry.content != "" {
 			// Keep a short result in native scrollback. Ctrl+O opens the details.
 			out := renderToolOutputLines(entry, entry.content, width)
@@ -232,7 +229,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		return m.printBlock(l, prefix+strings.Join(lines, "\n  "))
 	case *agent.ApprovalReviewed:
 		if data.Review != nil {
-			m.entries = append(m.entries, newChatEntry(chatEntry{role: "review", label: tui.TerminalText(reviewStatusLabel(data.Review, e.Model)), content: tui.TerminalText(data.Review.Rationale)}))
+			m.entries = append(m.entries, newChatEntry(chatEntry{role: "review", label: tui.TerminalText(reviewStatusLabel(data.Review, e.Model))}))
 		}
 		if data.Review != nil && (s.Verbose || data.Review.Outcome != "allow") {
 			return m.printBlock(l, chatMetaStyle.Render(tui.TerminalText(data.Review.Model+" · "+data.Review.Outcome+" · "+data.Review.Rationale)))
@@ -242,7 +239,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 	case *agent.CompactionProgress:
 		m.live.status = fmt.Sprintf("Compacting context… %d tokens", data.Tokens)
 	case *agent.Compacted:
-		m.entries = append(m.entries, newChatEntry(chatEntry{role: "compaction_summary", content: tui.TerminalText(data.Content)}))
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "compaction_summary"}))
 		m.tokens = 0
 		return m.printBlock(l, chatMetaStyle.Render("Context compacted"))
 	case *agent.CompactionSkipped:

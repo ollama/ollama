@@ -63,13 +63,16 @@ func Allocation(name string, runners []api.ProcessModelResponse, now time.Time) 
 	return size
 }
 
-const DefaultCloudReviewer = "deepseek-v4.1-flash:cloud"
+const (
+	DefaultCloudReviewer    = "deepseek-v4.1-flash:cloud"
+	LocalReviewerMinContext = 128 * 1024
+)
 
 func DefaultReviewer(name string, cloud bool, allocated int) string {
 	if cloud || modelref.HasExplicitCloudSource(ModelID(name)) {
 		return DefaultCloudReviewer
 	}
-	if allocated >= 128*1024 {
+	if allocated >= LocalReviewerMinContext {
 		return InteractiveModelID(name, false)
 	}
 	return ""

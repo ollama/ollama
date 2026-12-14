@@ -40,7 +40,7 @@ func TestModelSkillLoadRequiresApproval(t *testing.T) {
 			catalog := testSkillCatalog(t)
 			args := api.NewToolCallFunctionArguments()
 			args.Set("name", "release-notes")
-			client := &skillTestClient{responses: [][]api.ChatResponse{
+			client := &scriptedToolClient{responses: [][]api.ChatResponse{
 				{{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
 					ID:       "call_skill_1",
 					Function: api.ToolCallFunction{Name: "skill", Arguments: args},
@@ -95,7 +95,7 @@ func TestModelSkillLoadRequiresApproval(t *testing.T) {
 
 func TestExplicitSkillActivationBypassesApproval(t *testing.T) {
 	catalog := testSkillCatalog(t)
-	client := &skillTestClient{responses: [][]api.ChatResponse{{{Message: api.Message{Role: "assistant", Content: "done"}}}}}
+	client := &scriptedToolClient{responses: [][]api.ChatResponse{{{Message: api.Message{Role: "assistant", Content: "done"}}}}}
 	prompter := &skillApprovalPrompter{result: agent.Approval{}}
 	result, err := (&agent.Session{
 		Client:           client,
@@ -134,12 +134,12 @@ func testSkillCatalog(t *testing.T) *agent.SkillCatalog {
 	return catalog
 }
 
-type skillTestClient struct {
+type scriptedToolClient struct {
 	responses [][]api.ChatResponse
 	calls     int
 }
 
-func (c *skillTestClient) Chat(_ context.Context, _ *api.ChatRequest, fn api.ChatResponseFunc) error {
+func (c *scriptedToolClient) Chat(_ context.Context, _ *api.ChatRequest, fn api.ChatResponseFunc) error {
 	if c.calls >= len(c.responses) {
 		return nil
 	}

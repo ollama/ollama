@@ -53,7 +53,7 @@ func assertCompactionSummaryPair(t *testing.T, messages []api.Message) {
 func TestSimpleCompactorSummarizesOldMessages(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -65,7 +65,7 @@ func TestSimpleCompactorSummarizesOldMessages(t *testing.T) {
 	messages := []api.Message{
 		{Role: "system", Content: "stay pinned"},
 		{Role: "user", Content: "old request"},
-		{Role: "assistant", Content: "old answer", Thinking: "hidden"},
+		{Role: "assistant", Content: strings.Repeat("old answer ", 50), Thinking: "hidden"},
 		{Role: "user", Content: "recent one"},
 		{Role: "assistant", Content: "recent answer"},
 		{Role: "user", Content: "recent two"},
@@ -105,10 +105,10 @@ func TestSimpleCompactorSummarizesOldMessages(t *testing.T) {
 	}
 }
 
-func TestSimpleCompactorKeepsOnlySummaryForSmallContext(t *testing.T) {
+func TestSimpleCompactorKeepsActiveRequestForSmallContext(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "small context summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "small context summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -124,7 +124,7 @@ func TestSimpleCompactorKeepsOnlySummaryForSmallContext(t *testing.T) {
 		Messages: []api.Message{
 			{Role: "system", Content: "pinned"},
 			{Role: "user", Content: "old request"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "latest request"},
 		},
 		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 12000}},
@@ -135,26 +135,26 @@ func TestSimpleCompactorKeepsOnlySummaryForSmallContext(t *testing.T) {
 	if !result.Compacted {
 		t.Fatal("expected compaction")
 	}
-	if len(result.Messages) != 3 {
-		t.Fatalf("messages = %#v, want system plus compaction summary pair", result.Messages)
+	if len(result.Messages) != 4 || result.Messages[1].Content != "latest request" {
+		t.Fatalf("messages = %#v, want system, active request and summary", result.Messages)
 	}
 	if result.Messages[0].Content != "pinned" {
 		t.Fatalf("leading system message not kept: %#v", result.Messages)
 	}
-	assertCompactionSummaryPair(t, result.Messages[1:])
-	if !strings.Contains(result.Messages[2].Content, CompactionContinueInstruction) {
-		t.Fatalf("tool result missing continue instruction: %q", result.Messages[2].Content)
+	assertCompactionSummaryPair(t, result.Messages[2:])
+	if !strings.Contains(result.Messages[3].Content, CompactionContinueInstruction) {
+		t.Fatalf("tool result missing continue instruction: %q", result.Messages[3].Content)
 	}
 }
 
 func TestSimpleCompactorAddsContinueTaskInstructionOnlyToToolResult(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
-		ContextWindowTokens: 100,
+		ContextWindowTokens: 512,
 		KeepUserTurns:       1,
 		Threshold:           0.5,
 	}}
@@ -165,10 +165,10 @@ func TestSimpleCompactorAddsContinueTaskInstructionOnlyToToolResult(t *testing.T
 		ContinueTask: true,
 		Messages: []api.Message{
 			{Role: "user", Content: "old request"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "recent request"},
 		},
-		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 75}},
+		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 300}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +176,7 @@ func TestSimpleCompactorAddsContinueTaskInstructionOnlyToToolResult(t *testing.T
 	if result.Summary != "summary" {
 		t.Fatalf("result summary = %q", result.Summary)
 	}
-	content := result.Messages[1].Content
+	content := result.Messages[len(result.Messages)-1].Content
 	if !strings.Contains(content, CompactionContinueInstruction) {
 		t.Fatalf("tool result missing continue instruction: %q", content)
 	}
@@ -185,51 +185,62 @@ func TestSimpleCompactorAddsContinueTaskInstructionOnlyToToolResult(t *testing.T
 	}
 }
 
-func TestSimpleCompactorTruncatesOversizedSummary(t *testing.T) {
-	longSummary := strings.Repeat("x", maxCompactionSummaryRunes+1024)
-	client := &fakeClient{
-		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: longSummary}},
-		}},
+func TestCompactionRequiresCompleteSmallerSummary(t *testing.T) {
+	for _, tt := range []struct {
+		name, summary, reason string
+		done                  bool
+	}{
+		{"token limit", "partial", "length", true},
+		{"early EOF", "partial", "", false},
+		{"empty", "", "stop", true},
+		{"larger than original", strings.Repeat("x", 1200), "stop", true},
+		{"oversized", strings.Repeat("x", maxCompactionSummaryRunes+1), "stop", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			response := api.ChatResponse{Done: tt.done, DoneReason: tt.reason, Message: api.Message{Content: tt.summary}}
+			client := &fakeClient{responses: [][]api.ChatResponse{{response}, {response}}}
+			c := SimpleCompactor{Client: client}
+			old := strings.Repeat("x", 1000)
+			if tt.name == "oversized" {
+				old = strings.Repeat("x", maxCompactionSummaryRunes*2)
+			}
+			result, err := c.MaybeCompact(t.Context(), CompactionRequest{
+				Messages: []api.Message{{Role: "user", Content: old}}, Force: true,
+			})
+			if result.Compacted || result.Reason == "" || len(result.Messages) != 1 || result.Messages[0].Content != old {
+				t.Fatalf("bad summary replaced the original or lacked a reason: compacted=%t reason=%q err=%v", result.Compacted, result.Reason, err)
+			}
+		})
 	}
-	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
-		ContextWindowTokens: 100,
-		KeepUserTurns:       1,
-		Threshold:           0.5,
-	}}
+}
 
-	result, err := compactor.MaybeCompact(context.Background(), CompactionRequest{
-		ChatID: "chat-1",
-		Model:  "model",
-		Messages: []api.Message{
-			{Role: "user", Content: "old one"},
-			{Role: "assistant", Content: "old answer"},
-			{Role: "user", Content: "recent one"},
-		},
-		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 75}},
+func TestCompactionUsesIndependentOutputBudget(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{{
+		{Message: api.Message{Content: "complete"}},
+		{Done: true, DoneReason: "stop"},
+	}}}
+	c := SimpleCompactor{Client: client}
+	options := map[string]any{"num_ctx": 8192, "num_predict": 1, "stop": []string{"complete"}}
+	result, err := c.MaybeCompact(t.Context(), CompactionRequest{
+		Messages: []api.Message{{Role: "user", Content: strings.Repeat("earlier work ", 200)}}, Force: true, Options: options,
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !result.Compacted || result.Summary != "complete" {
+		t.Fatalf("summary = %q, reason = %q, err = %v", result.Summary, result.Reason, err)
 	}
-	if !result.Compacted {
-		t.Fatal("expected compaction")
+	got := client.requests[0].Options
+	if n, ok := got["num_predict"].(int); !ok || n <= 1 || n >= 8192 || got["stop"] != nil || got["num_ctx"] != 8192 {
+		t.Errorf("summary options = %v", got)
 	}
-	if runeCount := len([]rune(result.Summary)); runeCount > maxCompactionSummaryRunes+200 {
-		t.Fatalf("summary runes = %d, want <= %d (plus marker)", runeCount, maxCompactionSummaryRunes)
-	}
-	if !strings.Contains(result.Summary, "[summary truncated:") {
-		t.Fatalf("summary missing truncation marker: %q", result.Summary)
-	}
-	if !strings.Contains(result.Messages[1].Content, "[summary truncated:") {
-		t.Fatalf("compacted message missing truncation marker: %#v", result.Messages)
+	if options["num_predict"] != 1 || options["stop"] == nil {
+		t.Errorf("modified chat options: %v", options)
 	}
 }
 
 func TestSimpleCompactorRetriesEmptySummaryWithThinkFalse(t *testing.T) {
 	client := &scriptedCompactionClient{
 		responses: [][]api.ChatResponse{
-			{{Message: api.Message{Role: "assistant", Thinking: "internal summary plan"}}},
-			{{Message: api.Message{Role: "assistant", Content: "fallback summary"}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Thinking: "internal summary plan"}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Content: "fallback summary"}}},
 		},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -242,7 +253,7 @@ func TestSimpleCompactorRetriesEmptySummaryWithThinkFalse(t *testing.T) {
 		Model: "model",
 		Messages: []api.Message{
 			{Role: "user", Content: "old request"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "recent request"},
 		},
 		Force: true,
@@ -267,7 +278,7 @@ func TestSimpleCompactorRetriesEmptySummaryWithThinkFalse(t *testing.T) {
 func TestSimpleCompactorIgnoresUnsupportedThinkFalseFallback(t *testing.T) {
 	client := &scriptedCompactionClient{
 		responses: [][]api.ChatResponse{
-			{{Message: api.Message{Role: "assistant", Thinking: "internal summary plan"}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Thinking: "internal summary plan"}}},
 			nil,
 		},
 		errs: []error{
@@ -285,7 +296,7 @@ func TestSimpleCompactorIgnoresUnsupportedThinkFalseFallback(t *testing.T) {
 		Model: "model",
 		Messages: []api.Message{
 			{Role: "user", Content: "old request"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "recent request"},
 		},
 		Force: true,
@@ -307,9 +318,9 @@ func TestSimpleCompactorIgnoresUnsupportedThinkFalseFallback(t *testing.T) {
 func TestSimpleCompactorFallsBackToUnsetThinkWhenThinkFalseUnsupported(t *testing.T) {
 	client := &scriptedCompactionClient{
 		responses: [][]api.ChatResponse{
-			{{Message: api.Message{Role: "assistant", Thinking: "internal summary plan"}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Thinking: "internal summary plan"}}},
 			nil,
-			{{Message: api.Message{Role: "assistant", Content: "unset think summary"}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Content: "unset think summary"}}},
 		},
 		errs: []error{
 			nil,
@@ -328,7 +339,7 @@ func TestSimpleCompactorFallsBackToUnsetThinkWhenThinkFalseUnsupported(t *testin
 		Model: "model",
 		Messages: []api.Message{
 			{Role: "user", Content: "old request"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "recent request"},
 		},
 		Think: thinkHigh,
@@ -357,7 +368,7 @@ func TestSimpleCompactorFallsBackToUnsetThinkWhenThinkFalseUnsupported(t *testin
 func TestSimpleCompactorKeepsFewerTurnsForShortChats(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "short summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "short summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -371,7 +382,7 @@ func TestSimpleCompactorKeepsFewerTurnsForShortChats(t *testing.T) {
 		Model:  "model",
 		Messages: []api.Message{
 			{Role: "user", Content: "old request"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "latest request"},
 		},
 		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 12000}},
@@ -394,7 +405,7 @@ func TestSimpleCompactorKeepsFewerTurnsForShortChats(t *testing.T) {
 func TestSimpleCompactorCanArchiveWholeShortChat(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "whole summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "whole summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -408,7 +419,7 @@ func TestSimpleCompactorCanArchiveWholeShortChat(t *testing.T) {
 		Model:  "model",
 		Messages: []api.Message{
 			{Role: "user", Content: "only request"},
-			{Role: "assistant", Content: "only answer"},
+			{Role: "assistant", Content: strings.Repeat("only answer ", 40)},
 		},
 		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 75}},
 	})
@@ -463,7 +474,7 @@ func TestSimpleCompactorSkipsBelowThreshold(t *testing.T) {
 func TestSimpleCompactorUsesEstimatedMessagesWhenPromptEvalMissing(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "estimated summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "estimated summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -476,7 +487,7 @@ func TestSimpleCompactorUsesEstimatedMessagesWhenPromptEvalMissing(t *testing.T)
 		Model: "model",
 		Messages: []api.Message{
 			{Role: "user", Content: "old request"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "read large output"},
 			{Role: "assistant", ToolCalls: []api.ToolCall{{
 				ID: "call-1",
@@ -504,14 +515,14 @@ func TestSimpleCompactorEstimateIncludesRequestPreamble(t *testing.T) {
 		Threshold:           0.8,
 	}}
 
-	if due, _ := compactor.assessDue(CompactionRequest{
+	if _, due := compactor.ShouldCompact(CompactionRequest{
 		Messages: []api.Message{{Role: "user", Content: "tiny"}},
 		Budget:   NewPromptBudget(100, 0.8, strings.Repeat("system ", 360), nil, ""),
 	}); !due {
 		t.Fatal("system prompt should count toward compaction estimate")
 	}
 
-	if due, _ := compactor.assessDue(CompactionRequest{
+	if _, due := compactor.ShouldCompact(CompactionRequest{
 		Messages: []api.Message{{Role: "user", Content: "tiny"}},
 		Budget: NewPromptBudget(100, 0.8, "", api.Tools{{
 			Type: "function",
@@ -632,7 +643,7 @@ func TestResolveContextWindowTokensPrefersExplicitNumCtx(t *testing.T) {
 func TestSimpleCompactorForceCompactsWithoutPromptEvalCount(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "forced summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "forced summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -645,7 +656,7 @@ func TestSimpleCompactorForceCompactsWithoutPromptEvalCount(t *testing.T) {
 		Model: "model",
 		Messages: []api.Message{
 			{Role: "user", Content: "old"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "recent"},
 		},
 		Force: true,
@@ -664,7 +675,7 @@ func TestSimpleCompactorForceCompactsWithoutPromptEvalCount(t *testing.T) {
 func TestSimpleCompactorDefaultsToKeepingThreeUserTurns(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -677,7 +688,7 @@ func TestSimpleCompactorDefaultsToKeepingThreeUserTurns(t *testing.T) {
 		Model:  "model",
 		Messages: []api.Message{
 			{Role: "user", Content: "old"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "one"},
 			{Role: "assistant", Content: "one answer"},
 			{Role: "user", Content: "two"},
@@ -701,7 +712,7 @@ func TestSimpleCompactorDefaultsToKeepingThreeUserTurns(t *testing.T) {
 func TestSimpleCompactorCarriesPreviousSummary(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "new summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "new summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -715,7 +726,7 @@ func TestSimpleCompactorCarriesPreviousSummary(t *testing.T) {
 		Messages: []api.Message{
 			{Role: "system", Content: CompactionSummaryMessagePrefix + "old summary"},
 			{Role: "user", Content: "old"},
-			{Role: "assistant", Content: "old answer"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 50)},
 			{Role: "user", Content: "recent"},
 		},
 		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 12000}},
@@ -734,7 +745,7 @@ func TestSimpleCompactorCarriesPreviousSummary(t *testing.T) {
 func TestSimpleCompactorCarriesPreviousToolSummaryAndPlacesNewSummaryBeforeKeptSuffix(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "new summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "new summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -777,7 +788,7 @@ func TestSimpleCompactorChopsToolExchangesForHugeHistory(t *testing.T) {
 	bigArg := strings.Repeat("a", 40000)
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
@@ -864,7 +875,7 @@ func TestSimpleCompactorChopsToolExchangesForHugeHistory(t *testing.T) {
 func TestSimpleCompactorKeepsToolExchangesBelowChopThreshold(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{{
-			{Message: api.Message{Role: "assistant", Content: "summary"}},
+			{Done: true, Message: api.Message{Role: "assistant", Content: "summary"}},
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client}

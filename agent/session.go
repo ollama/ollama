@@ -107,8 +107,9 @@ type run struct {
 
 	phase runPhase
 
-	messages []api.Message
-	latest   api.ChatResponse
+	messages  []api.Message
+	turnStart int
+	latest    api.ChatResponse
 
 	budget PromptBudget
 
@@ -164,35 +165,18 @@ func (s *Session) Run(ctx context.Context, opts RunOptions) (*RunResult, error) 
 	if s.ApprovalState == nil {
 		s.ApprovalState = &ApprovalState{}
 	}
-	runID := uuid.NewString()
-
-	budget := s.runBudget(opts)
-	messages, err := s.buildRunMessages(ctx, runID, opts, budget)
-	if err != nil {
-		return nil, err
-	}
-	activatedSkill, err := s.activateSkill(ctx, runID, opts)
-	if err != nil {
-		s.emit(newEventMetadata(runID, opts).event(&RunError{Error: err.Error()}))
-		return nil, err
-	}
-	if len(activatedSkill) > 0 {
-		messages = append(messages, activatedSkill...)
-		if err := s.checkPreflightPromptBudget(budget, opts, messages); err != nil {
-			s.emit(newEventMetadata(runID, opts).event(&RunError{Error: err.Error()}))
-			return nil, err
-		}
-	}
-
 	r := &run{
 		session:       s,
-		runID:         runID,
+		runID:         uuid.NewString(),
 		opts:          opts,
 		phase:         runPhaseModel,
-		messages:      messages,
-		budget:        budget,
+		budget:        s.runBudget(opts),
 		maxToolRounds: resolvedMaxToolRounds(opts.Model, opts.MaxToolRounds),
 		deniedTools:   make(map[string]string),
+	}
+	if err := r.prepareMessages(ctx); err != nil {
+		s.emit(newEventMetadata(r.runID, opts).event(&RunError{Error: err.Error()}))
+		return nil, err
 	}
 	return r.run(ctx)
 }
@@ -264,26 +248,28 @@ func (s *Session) validateRun(opts RunOptions) error {
 	return nil
 }
 
-func (s *Session) buildRunMessages(ctx context.Context, runID string, opts RunOptions, budget PromptBudget) ([]api.Message, error) {
-	messages := make([]api.Message, 0, len(opts.Messages)+len(opts.NewMessages))
-	for _, msg := range opts.Messages {
-		messages = append(messages, sanitizeMessageForRun(msg))
+func (r *run) prepareMessages(ctx context.Context) error {
+	skill, err := r.session.activateSkill(ctx, r.runID, r.opts)
+	if err != nil {
+		return err
 	}
-	for _, msg := range opts.NewMessages {
-		msg = sanitizeMessageForRun(msg)
-		messages = append(messages, msg)
+	r.messages = make([]api.Message, 0, len(r.opts.Messages)+len(r.opts.NewMessages)+len(skill))
+	for _, msg := range r.opts.Messages {
+		r.messages = append(r.messages, sanitizeMessageForRun(msg))
 	}
+	r.turnStart = len(r.messages)
+	for _, msg := range r.opts.NewMessages {
+		r.messages = append(r.messages, sanitizeMessageForRun(msg))
+	}
+	r.messages = append(r.messages, skill...)
 
-	if n := len(opts.Messages); n > 0 && len(opts.NewMessages) > 0 && budget.Threshold() > 0 && budget.Estimate(messages) >= budget.ContextWindow() && budget.Estimate(opts.NewMessages) < budget.Threshold() {
-		if history, ok := s.summarizeHistory(ctx, runID, opts, budget, messages[:n]); ok {
-			messages = append(history, messages[n:]...)
+	if err := r.session.checkPreflightPromptBudget(r.budget, r.opts, r.messages); err != nil {
+		turn := r.messages[r.turnStart:]
+		if len(turn) == 0 || r.budget.Estimate(turn) >= r.budget.Threshold() || !r.compactHistory(ctx, r.messages[:r.turnStart], turn) {
+			return err
 		}
 	}
-	if err := s.checkPreflightPromptBudget(budget, opts, messages); err != nil {
-		s.emit(newEventMetadata(runID, opts).event(&RunError{Error: err.Error()}))
-		return nil, err
-	}
-	return messages, nil
+	return nil
 }
 
 func (s *Session) runBudget(opts RunOptions) PromptBudget {

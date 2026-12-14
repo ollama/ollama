@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/cmd/tui"
 )
 
@@ -18,6 +19,8 @@ type layout struct {
 func newLayout(width, height int) layout {
 	return layout{width: max(12, width-1), height: max(5, height)}
 }
+
+func (l layout) contentRows(boxHeight int) int { return max(0, l.height-boxHeight-1) }
 
 func (l layout) printBlock(text string) tea.Cmd {
 	return tea.Println(ansi.Hardwrap(text, l.width, true))
@@ -38,7 +41,7 @@ func (m *chatModel) view() string {
 	approving := m.overlay.approval != nil
 	running := m.turn != nil
 	box := m.composer.box(l, approving)
-	available := l.height - len(box) - 1
+	available := l.contentRows(len(box))
 	var lines []string
 	notice := m.notice
 	switch {
@@ -74,7 +77,7 @@ func (m *chatModel) view() string {
 // Scrolling and rendering share the rows left above the live controls.
 func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	l := m.layout
-	available := max(0, l.height-boxHeight-1)
+	available := l.contentRows(boxHeight)
 	suggestions := renderCompletions(m.composer.slashCompletions(m.state), m.composer.complete, l.width, max(1, available-2))
 	var controls []string
 	if status := m.transcript.live.status; status != "" && len(suggestions) < available {
@@ -105,6 +108,9 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	mode := ""
 	if s.Permissions != nil {
 		mode = s.Permissions.EffectiveMode(s.Reviewer != "").String()
+		if s.ReviewerPending && !approving && s.Permissions.Mode() == agent.ApprovalModeAuto {
+			mode = "auto"
+		}
 		footer += "  ·  " + mode
 	}
 	context := ""
