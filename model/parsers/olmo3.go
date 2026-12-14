@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/logutil"
@@ -144,7 +145,8 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = olmo3StateToolCalls
-			p.toolClose = pythonToolDelimiter{allowBareQuotes: true}
+			var arguments olmo3ArgumentContext
+			p.toolClose = pythonToolDelimiter{startsQuote: arguments.startsQuote}
 
 			if len(content) > 0 {
 				events = append(events, olmo3ParserEventContent{content: content})
@@ -200,6 +202,73 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 	}
 
 	return events, false
+}
+
+// OLMo3 also permits bare string values. A quote starts a quoted string at
+// the beginning of a value or collection element, but can be part of bare text.
+type olmo3ArgumentContext struct {
+	inCall     bool
+	assigned   bool
+	valueStart bool
+	containers []olmo3Container
+}
+
+type olmo3Container struct {
+	close    rune
+	hasColon bool
+}
+
+func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
+	if unicode.IsSpace(r) {
+		return false
+	}
+	if !c.inCall {
+		c.inCall = r == '('
+		return false
+	}
+	valueStart := c.valueStart
+	c.valueStart = false
+	depth := len(c.containers)
+	if depth == 0 {
+		switch r {
+		case '=':
+			c.valueStart = !c.assigned
+			c.assigned = true
+		case ',':
+			c.assigned = false
+		case ')':
+			c.inCall, c.assigned = false, false
+		}
+	} else {
+		current := &c.containers[depth-1]
+		switch {
+		case r == current.close:
+			c.containers = c.containers[:depth-1]
+		case r == ',':
+			c.valueStart, current.hasColon = true, false
+		case r == ':' && current.close == '}' && !current.hasColon:
+			c.valueStart, current.hasColon = true, true
+		}
+	}
+	if !valueStart {
+		return false
+	}
+	var close rune
+	switch r {
+	case '\'', '"':
+		return true
+	case '(':
+		close = ')'
+	case '[':
+		close = ']'
+	case '{':
+		close = '}'
+	}
+	if close != 0 {
+		c.containers = append(c.containers, olmo3Container{close: close})
+		c.valueStart = true
+	}
+	return false
 }
 
 // parseOlmo3FunctionCalls parses function calls in Python-esque format:

@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -49,14 +50,38 @@ func TestOlmo3ToolDelimiterInQuotedArgument(t *testing.T) {
 }
 
 func TestOlmo3BareApostropheDoesNotOpenQuote(t *testing.T) {
-	p := ParserForName("olmo3")
-	p.Init(nil, nil, nil)
-	content, _, calls, err := p.Add(`<function_calls>say(text=it's)</function_calls>Tail.`, false)
-	if err != nil || content != "Tail." || len(calls) != 1 {
-		t.Fatalf("content=%q calls=%v error=%v", content, calls, err)
+	for _, want := range []string{"it's", "Note: 'quoted", "smile ('"} {
+		p := ParserForName("olmo3")
+		p.Init(nil, nil, nil)
+		content, _, calls, err := p.Add("<function_calls>say(text="+want+")</function_calls>Tail.", false)
+		if err != nil || content != "Tail." || len(calls) != 1 {
+			t.Fatalf("text=%q content=%q calls=%v error=%v", want, content, calls, err)
+		}
+		if got, _ := calls[0].Function.Arguments.Get("text"); got != want {
+			t.Fatalf("text=%#v, want %q", got, want)
+		}
 	}
-	if got, _ := calls[0].Function.Arguments.Get("text"); got != "it's" {
-		t.Fatalf("text=%#v, want it's", got)
+}
+
+func TestOlmo3NestedToolDelimiterInQuotedArgument(t *testing.T) {
+	const want = "literal </function_calls> inside collection"
+	const input = `<function_calls>say(data={"items": ["` + want + `"]})</function_calls>Tail.`
+	for split := 0; split <= len(input); split++ {
+		p := ParserForName("olmo3")
+		p.Init(nil, nil, nil)
+		before, _, calls, err := p.Add(input[:split], false)
+		if err != nil {
+			t.Fatalf("split %d: %v", split, err)
+		}
+		after, _, more, err := p.Add(input[split:], false)
+		calls = append(calls, more...)
+		if err != nil || before+after != "Tail." || len(calls) != 1 {
+			t.Fatalf("split %d: content=%q calls=%v error=%v", split, before+after, calls, err)
+		}
+		got, _ := calls[0].Function.Arguments.Get("data")
+		if !reflect.DeepEqual(got, map[string]any{"items": []any{want}}) {
+			t.Fatalf("split %d: data=%#v", split, got)
+		}
 	}
 }
 
