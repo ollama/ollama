@@ -140,3 +140,157 @@ func TestEvictAllAndWaitIgnoresStaleUnloadedCh(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, srvA.closed.Load(), "evictAllAndWait returned before runner Close() completed")
 }
+
+type channelGatedCloseLlm struct {
+	*mockLlm
+	entered chan struct{}
+	release chan struct{}
+	closed  atomic.Bool
+}
+
+func (c *channelGatedCloseLlm) Close() error {
+	close(c.entered)
+	<-c.release
+	c.closed.Store(true)
+	return c.mockLlm.Close()
+}
+
+func TestEvictAllAndWaitMultiRunnerStaleEvents(t *testing.T) {
+	for _, staleCount := range []int{0, 1, 3} {
+		t.Run(
+			map[int]string{0: "no_stale", 1: "one_stale", 3: "three_stale"}[staleCount],
+			func(t *testing.T) {
+				ctx, done := context.WithTimeout(t.Context(), 5*time.Second)
+				defer done()
+
+				s := InitScheduler(ctx)
+				s.waitForRecovery = 10 * time.Millisecond
+				s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo { return nil }
+
+				srvA := &channelGatedCloseLlm{
+					mockLlm: &mockLlm{modelPath: "/fake/a"},
+					entered: make(chan struct{}),
+					release: make(chan struct{}),
+				}
+				srvB := &channelGatedCloseLlm{
+					mockLlm: &mockLlm{modelPath: "/fake/b"},
+					entered: make(chan struct{}),
+					release: make(chan struct{}),
+				}
+				rA := &runnerRef{modelPath: "/fake/a", modelKey: "/fake/a", llama: srvA, sessionDuration: time.Hour, pid: 201}
+				rA.model.Store(&Model{Name: "a", ModelPath: "/fake/a"})
+				rB := &runnerRef{modelPath: "/fake/b", modelKey: "/fake/b", llama: srvB, sessionDuration: time.Hour, pid: 202}
+				rB.model.Store(&Model{Name: "b", ModelPath: "/fake/b"})
+
+				s.loadedMu.Lock()
+				s.loaded["/fake/a"] = rA
+				s.loaded["/fake/b"] = rB
+				s.loadedMu.Unlock()
+
+				go s.processCompleted(ctx)
+
+				for i := 0; i < staleCount; i++ {
+					select {
+					case s.unloadedCh <- struct{}{}:
+					default:
+					}
+				}
+
+				evictDone := make(chan bool, 1)
+				go func() {
+					evictDone <- s.evictAllAndWait(ctx, "/fake/other")
+				}()
+
+				// Wait until at least one runner has entered Close() and verify evictAllAndWait is still blocked.
+				select {
+				case <-srvA.entered:
+					select {
+					case <-evictDone:
+						t.Fatal("evictAllAndWait returned while runner A Close() was still blocked")
+					default:
+					}
+					close(srvA.release)
+					<-srvB.entered
+					select {
+					case <-evictDone:
+						t.Fatal("evictAllAndWait returned while runner B Close() was still blocked")
+					default:
+					}
+					close(srvB.release)
+				case <-srvB.entered:
+					select {
+					case <-evictDone:
+						t.Fatal("evictAllAndWait returned while runner B Close() was still blocked")
+					default:
+					}
+					close(srvB.release)
+					<-srvA.entered
+					select {
+					case <-evictDone:
+						t.Fatal("evictAllAndWait returned while runner A Close() was still blocked")
+					default:
+					}
+					close(srvA.release)
+				case <-ctx.Done():
+					t.Fatal("timeout waiting for runners to enter Close()")
+				}
+
+				select {
+				case ok := <-evictDone:
+					require.True(t, ok)
+				case <-ctx.Done():
+					t.Fatal("timeout waiting for evictAllAndWait to finish")
+				}
+
+				require.True(t, srvA.closed.Load(), "runner A Close() did not complete")
+				require.True(t, srvB.closed.Load(), "runner B Close() did not complete")
+			},
+		)
+	}
+}
+
+func TestEvictAllAndWaitCancellationWhileCloseBlocked(t *testing.T) {
+	schedCtx, schedDone := context.WithTimeout(t.Context(), 5*time.Second)
+	defer schedDone()
+
+	s := InitScheduler(schedCtx)
+	s.waitForRecovery = 10 * time.Millisecond
+	s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo { return nil }
+
+	srvA := &channelGatedCloseLlm{
+		mockLlm: &mockLlm{modelPath: "/fake/cancel"},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(srvA.release)
+
+	rA := &runnerRef{modelPath: "/fake/cancel", modelKey: "/fake/cancel", llama: srvA, sessionDuration: time.Hour, pid: 301}
+	rA.model.Store(&Model{Name: "cancel", ModelPath: "/fake/cancel"})
+
+	s.loadedMu.Lock()
+	s.loaded["/fake/cancel"] = rA
+	s.loadedMu.Unlock()
+
+	go s.processCompleted(schedCtx)
+
+	evictCtx, evictCancel := context.WithCancel(schedCtx)
+	evictDone := make(chan bool, 1)
+	go func() {
+		evictDone <- s.evictAllAndWait(evictCtx, "/fake/other")
+	}()
+
+	select {
+	case <-srvA.entered:
+	case <-schedCtx.Done():
+		t.Fatal("timeout waiting for runner Close() to begin")
+	}
+
+	evictCancel()
+
+	select {
+	case ok := <-evictDone:
+		require.False(t, ok, "evictAllAndWait should return false on context cancellation")
+	case <-schedCtx.Done():
+		t.Fatal("evictAllAndWait did not return after context cancellation while Close() was blocked")
+	}
+}
