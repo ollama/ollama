@@ -249,6 +249,18 @@ func qwen35RendererNameFromTemplate(chatTemplate string) string {
 	return "qwen3.5"
 }
 
+// Gemma 4 fine-tunes share architecture IDs. Recognize the publisher's
+// content-before-tool-calls template from its output expressions, not the
+// local model name or the presence of thinking controls shared by other variants.
+func gemma4RendererNameFromTemplate(chatTemplate string) string {
+	content := strings.Index(chatTemplate, "{{- captured_content -}}")
+	toolCall := strings.Index(chatTemplate, "'<|tool_call>call:'")
+	if content >= 0 && toolCall > content {
+		return "gemma4-nemotron"
+	}
+	return "gemma4"
+}
+
 func lagunaRendererParserNameFromTemplate(modelDir, chatTemplate string) (string, error) {
 	const poolsideV1Marker = "laguna_glm_thinking_v8"
 
@@ -369,7 +381,7 @@ func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error)
 	case strings.Contains(s, "molmo3"):
 		return "molmo3", nil
 	case strings.Contains(s, "gemma4"):
-		return "gemma4", nil
+		return gemma4RendererNameFromTemplate(chatTemplate), nil
 	case strings.Contains(s, "glm4") || strings.Contains(s, "glm-4"):
 		return "glm-4.7", nil
 	case strings.Contains(s, "deepseek"):
