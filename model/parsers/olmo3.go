@@ -144,7 +144,7 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = olmo3StateToolCalls
-			p.toolClose = pythonToolDelimiter{}
+			p.toolClose = pythonToolDelimiter{allowBareQuotes: true}
 
 			if len(content) > 0 {
 				events = append(events, olmo3ParserEventContent{content: content})

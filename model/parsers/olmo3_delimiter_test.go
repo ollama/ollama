@@ -47,3 +47,26 @@ func TestOlmo3ToolDelimiterInQuotedArgument(t *testing.T) {
 	}
 	t.Run("byte-by-byte", func(t *testing.T) { check(t, chunks) })
 }
+
+func TestOlmo3BareApostropheDoesNotOpenQuote(t *testing.T) {
+	p := ParserForName("olmo3")
+	p.Init(nil, nil, nil)
+	content, _, calls, err := p.Add(`<function_calls>say(text=it's)</function_calls>Tail.`, false)
+	if err != nil || content != "Tail." || len(calls) != 1 {
+		t.Fatalf("content=%q calls=%v error=%v", content, calls, err)
+	}
+	if got, _ := calls[0].Function.Arguments.Get("text"); got != "it's" {
+		t.Fatalf("text=%#v, want it's", got)
+	}
+}
+
+func TestOlmo3UnfinishedQuoteDoesNotEmitPartialCall(t *testing.T) {
+	p := ParserForName("olmo3")
+	p.Init(nil, nil, nil)
+	for i, input := range []string{`<function_calls>say(text="before )</function_calls> after`, ""} {
+		content, _, calls, err := p.Add(input, i == 1)
+		if err != nil || content != "" || len(calls) != 0 {
+			t.Fatalf("chunk %d: content=%q calls=%v error=%v", i, content, calls, err)
+		}
+	}
+}

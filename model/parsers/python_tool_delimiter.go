@@ -1,13 +1,17 @@
 package parsers
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // pythonToolDelimiter scans an append-only tool frame for a delimiter
-// outside single- and double-quoted argument strings.
+// starting with '<' outside single- and double-quoted argument strings.
 type pythonToolDelimiter struct {
-	offset  int
-	quote   byte
-	escaped bool
+	offset          int
+	quote           byte
+	escaped         bool
+	allowBareQuotes bool
 }
 
 func (s *pythonToolDelimiter) find(buf, delimiter string) int {
@@ -26,6 +30,13 @@ func (s *pythonToolDelimiter) find(buf, delimiter string) int {
 		} else {
 			switch c {
 			case '\'', '"':
+				if s.allowBareQuotes {
+					// A quote can be ordinary text in a bare value.
+					before := strings.TrimRightFunc(buf[:s.offset], unicode.IsSpace)
+					if len(before) > 0 && !strings.ContainsRune("([{,:=", rune(before[len(before)-1])) {
+						break
+					}
+				}
 				s.quote = c
 			case '<':
 				if strings.HasPrefix(rest, delimiter) {
