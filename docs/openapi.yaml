@@ -4070,7 +4070,10 @@ paths:
   /api/create:
     post:
       summary: Create a model
-      description: "Create a model from an existing model or uploaded files. After streaming starts, failures arrive as an NDJSON line with an error field."
+      description: |
+        Create a model from an existing model or uploaded files. After streaming starts, failures arrive as an NDJSON line with an error field.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: create
       x-mint:
         metadata:
@@ -4132,12 +4135,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: The server could not create the model.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: invalid model name
   /api/blobs/{digest}:
     head:
       summary: Check if a blob exists
@@ -4150,25 +4149,16 @@ paths:
           description: Blob exists
         "400":
           description: Invalid digest
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Blob not found
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Failed to inspect blob
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
     post:
       summary: Push a blob
-      description: "Upload a blob to the local server by digest."
+      description: |
+        Upload a blob to the local server by digest.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: createBlob
       parameters:
         - $ref: "#/components/parameters/DigestParam"
@@ -4190,12 +4180,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: Failed to write blob
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: invalid digest format
   /api/copy:
     post:
       summary: Copy a model
@@ -4237,16 +4223,23 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: destination "" is invalid
         "404":
           description: Source model not found
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: model "example-model" not found
   /api/pull:
     post:
       summary: Pull a model
-      description: "Download a model to the local server. After streaming starts, failures arrive as an NDJSON line with an error field."
+      description: |
+        Download a model to the local server. After streaming starts, failures arrive as an NDJSON line with an error field.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: pull
       x-mint:
         metadata:
@@ -4294,16 +4287,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: The server could not download the model.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: invalid model name
   /api/push:
     post:
       summary: Push a model
-      description: "Upload a local model to a registry. After streaming starts, failures arrive as an NDJSON line with an error field."
+      description: |
+        Upload a local model to a registry. After streaming starts, failures arrive as an NDJSON line with an error field.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: push
       x-mint:
         metadata:
@@ -4351,16 +4343,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: The server could not upload the model.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: model is required
   /api/delete:
     delete:
       summary: Delete a model
-      description: "Delete a model from the local server."
+      description: |
+        Delete a model from the local server.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: delete
       x-mint:
         metadata:
@@ -4390,18 +4381,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: missing request body
         "404":
           description: The local model was not found.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: The server could not delete the model.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: model 'example-model' not found
   /api/version:
     get:
       summary: Get version
