@@ -1299,8 +1299,7 @@ components:
           description: Return each vector as an array of numbers or a base64-encoded sequence of little-endian float32 values.
         dimensions:
           type: integer
-          minimum: 1
-          description: Requested number of output dimensions. Supported values depend on the model. Omit to return the model's full vector.
+          description: Set `dimensions` to a positive, model-supported vector length. Omit `dimensions` or set it to `0` to return the full vector.
     OpenAIEmbeddingList:
       type: object
       required: [object, data, model, usage]
@@ -2333,36 +2332,26 @@ components:
           type: string
           description: Error message describing what went wrong
   responses:
-    OpenAIGenerationBadRequest:
-      description: Invalid request or unsupported model capability.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationPaymentRequired:
-      description: A paid plan or available usage credits are required for the cloud request.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
     OpenAIGenerationNotFound:
       description: The requested model was not found.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationRateLimited:
-      description: A cloud rate or usage limit was reached.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+          example:
+            error:
+              message: model 'example-model' not found
+              type: not_found_error
+              param: null
+              code: null
     OpenAIGenerationUnexpectedError:
       description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+          example:
+            error: 'ollama cloud is disabled: remote model is unavailable'
     OpenAIAudioTextSuccess:
       description: The transcription or translation in the requested format.
       content:
@@ -2391,24 +2380,48 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+          example:
+            error:
+              message: audio file is empty
+              type: invalid_request_error
+              param: null
+              code: null
     OpenAIAudioModelNotFound:
       description: Model not found.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+          example:
+            error:
+              message: model "example-model" not found, try pulling it first
+              type: not_found_error
+              param: null
+              code: null
     OpenAIAudioUploadTooLarge:
       description: The multipart upload exceeds 512 MiB.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+          example:
+            error:
+              message: audio uploads are limited to 512 MB
+              type: api_error
+              param: null
+              code: null
     OpenAIAudioUnexpectedError:
       description: An Ollama error returned before the audio response starts.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+          example:
+            error:
+              message: server busy, please try again.  maximum pending requests exceeded
+              type: api_error
+              param: null
+              code: null
 paths:
   /v1/systemone:
     post:
@@ -2645,13 +2658,19 @@ paths:
 
                 data: [DONE]
         "400":
-          $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "402":
-          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+          description: Invalid request or unsupported model capability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+              example:
+                error:
+                  message: '[] is too short - ''messages'''
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "429":
-          $ref: "#/components/responses/OpenAIGenerationRateLimited"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/completions:
@@ -2709,13 +2728,19 @@ paths:
                   With `stream: true`, `data:` lines contain JSON text_completion objects.
                   Read updates from `choices[].text`. A successful stream ends with `data: [DONE]`.
         "400":
-          $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "402":
-          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+          description: Invalid request or unsupported model capability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+              example:
+                error:
+                  message: 'invalid type for ''stop'' field: float64'
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "429":
-          $ref: "#/components/responses/OpenAIGenerationRateLimited"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/responses:
@@ -2784,13 +2809,19 @@ paths:
                   `response.output_text.delta`. A `response.completed` event contains the final
                   response. A stream can report a failure with `response.failed`.
         "400":
-          $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "402":
-          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+          description: Invalid request or unsupported model capability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+              example:
+                error:
+                  message: 'input[0]: input item missing required ''type'' field'
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "429":
-          $ref: "#/components/responses/OpenAIGenerationRateLimited"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /api/generate:
@@ -3178,7 +3209,10 @@ paths:
   /v1/models:
     get:
       summary: List OpenAI-compatible models
-      description: "List installed models on the local server or cloud models at https://ollama.com."
+      description: |
+        List installed models on the local server or cloud models at https://ollama.com.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiListModels
       servers:
         - url: http://localhost:11434
@@ -3210,12 +3244,6 @@ paths:
                     object: model
                     created: 1775001600
                     owned_by: library
-        "500":
-          description: Could not list models.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OpenAIModelEndpointError"
   /v1/models/{model}:
     get:
       summary: Retrieve an OpenAI-compatible model
@@ -3224,6 +3252,8 @@ paths:
         To look up a cloud model through the local server, sign in to Ollama and use the model's `:cloud` name.
 
         See the [Errors guide](/api/errors) for other HTTP statuses.
+
+        If the local server returns `401` with a `signin_url`, open it to sign in. If Ollama Cloud returns `410`, choose a model from the current list.
       operationId: openaiRetrieveModel
       servers:
         - url: http://localhost:11434
@@ -3267,24 +3297,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "401":
-          description: Sign in to look up a cloud model through the local server. The response may include a `signin_url`.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error:
+                  message: invalid model name
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           description: Model not found.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "410":
-          description: The cloud model has been retired.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OpenAIModelEndpointError"
+              example:
+                error:
+                  message: model 'example-model' not found
+                  type: not_found_error
+                  param: null
+                  code: null
         default:
           description: Could not retrieve the model. The local proxy can return the native Ollama error format.
           content:
@@ -3293,10 +3323,15 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/OpenAIModelEndpointError"
                   - $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: 'ollama cloud is disabled: remote model details are unavailable'
   /v1/embeddings:
     post:
       summary: Generate OpenAI-compatible embeddings
-      description: "Generate embeddings from text with a local Ollama server. Send one string or a list of strings."
+      description: |
+        Generate embeddings from text with a local Ollama server. Send one string or a list of strings.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: openaiCreateEmbedding
       x-mint:
         metadata:
@@ -3341,24 +3376,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
+              example:
+                error:
+                  message: 'Invalid value for ''encoding_format'' = hex. Supported values: [''float'', ''base64''].'
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           description: Model not found. Download the model to the local server before requesting embeddings.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "500":
-          description: Could not load the model or generate embeddings.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OpenAIModelEndpointError"
-        "503":
-          description: The local server's request queue is full.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OpenAIModelEndpointError"
+              example:
+                error:
+                  message: model 'example-model' not found
+                  type: not_found_error
+                  param: null
+                  code: null
   /api/tags:
     get:
       summary: List models
@@ -3575,7 +3610,10 @@ paths:
   /api/create:
     post:
       summary: Create a model
-      description: "Create a model from an existing model or uploaded files. After streaming starts, failures arrive as an NDJSON line with an error field."
+      description: |
+        Create a model from an existing model or uploaded files. After streaming starts, failures arrive as an NDJSON line with an error field.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: create
       x-mint:
         metadata:
@@ -3637,12 +3675,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: The server could not create the model.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: invalid model name
   /api/blobs/{digest}:
     head:
       summary: Check if a blob exists
@@ -3655,25 +3689,16 @@ paths:
           description: Blob exists
         "400":
           description: Invalid digest
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Blob not found
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Failed to inspect blob
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
     post:
       summary: Push a blob
-      description: "Upload a blob to the local server by digest."
+      description: |
+        Upload a blob to the local server by digest.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: createBlob
       parameters:
         - $ref: "#/components/parameters/DigestParam"
@@ -3695,12 +3720,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: Failed to write blob
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: invalid digest format
   /api/copy:
     post:
       summary: Copy a model
@@ -3742,16 +3763,23 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: destination "" is invalid
         "404":
           description: Source model not found
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: model "example-model" not found
   /api/pull:
     post:
       summary: Pull a model
-      description: "Download a model to the local server. After streaming starts, failures arrive as an NDJSON line with an error field."
+      description: |
+        Download a model to the local server. After streaming starts, failures arrive as an NDJSON line with an error field.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: pull
       x-mint:
         metadata:
@@ -3799,16 +3827,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: The server could not download the model.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: invalid model name
   /api/push:
     post:
       summary: Push a model
-      description: "Upload a local model to a registry. After streaming starts, failures arrive as an NDJSON line with an error field."
+      description: |
+        Upload a local model to a registry. After streaming starts, failures arrive as an NDJSON line with an error field.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: push
       x-mint:
         metadata:
@@ -3856,16 +3883,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: The server could not upload the model.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: model is required
   /api/delete:
     delete:
       summary: Delete a model
-      description: "Delete a model from the local server."
+      description: |
+        Delete a model from the local server.
+
+        See the [Errors guide](/api/errors) for other HTTP statuses.
       operationId: delete
       x-mint:
         metadata:
@@ -3895,18 +3921,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: missing request body
         "404":
           description: The local model was not found.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "500":
-          description: The server could not delete the model.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: model 'example-model' not found
   /api/version:
     get:
       summary: Get version
@@ -3973,30 +3997,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "402":
-          description: Payment is required to continue using web search.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "429":
-          description: A rate or usage limit was reached.
-          headers:
-            Retry-After:
-              description: Seconds to wait before retrying, when provided.
-              schema:
-                type: integer
-                minimum: 1
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: query is required
   /api/web_fetch:
     post:
       summary: Fetch a web page
       description: |
         Retrieve the content and links from a single web page.
         See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
+
+        If the service finds no page content for the URL, it returns `404`.
       operationId: webFetch
       servers:
         - url: https://ollama.com
@@ -4033,30 +4043,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "402":
-          description: Payment is required to continue using web fetch.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "404":
-          description: No page content was found for the URL.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "429":
-          description: A rate or usage limit was reached.
-          headers:
-            Retry-After:
-              description: Seconds to wait before retrying, when provided.
-              schema:
-                type: integer
-                minimum: 1
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: url is required
   /v1/audio/speech:
     post:
       summary: Generate speech
@@ -4098,7 +4086,17 @@ paths:
                 type: string
                 format: binary
         "400":
-          $ref: "#/components/responses/OpenAIAudioBadRequest"
+          description: Invalid request or a model without the required audio capability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+              example:
+                error:
+                  message: input is required
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
         default:
@@ -4349,30 +4347,32 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "402":
-          description: A paid plan or available usage credits are required for the cloud request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+              example:
+                type: error
+                error:
+                  type: invalid_request_error
+                  message: max_tokens is required and must be positive
+                request_id: req_8d3a4f1289bc56e701d9a342
         "404":
           description: The requested model was not found.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "429":
-          description: A cloud rate or usage limit was reached.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+              example:
+                type: error
+                error:
+                  type: not_found_error
+                  message: model 'example-model' not found
+                request_id: req_8d3a4f1289bc56e701d9a342
         default:
           description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+              example:
+                error: 'ollama cloud is disabled: remote model is unavailable'
   /api/balance:
     get:
       summary: Balance
