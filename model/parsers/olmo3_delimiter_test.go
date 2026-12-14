@@ -120,6 +120,8 @@ func TestOlmo3QuotesInsideBareExpressions(t *testing.T) {
 	}{
 		{`say(expr=f("), a="))`, `f("), a=")`},
 		{`say(expr=[f("), ")])`, []any{`f("), ")`}},
+		{`say(expr=a "b, c=" d)`, `a "b, c=" d`},
+		{`say(expr=[a "b, " c])`, []any{`a "b, " c`}},
 	}
 	for _, tt := range tests {
 		input := olmo3FuncCallsOpenTag + tt.input + olmo3FuncCallsCloseTag + "Tail."

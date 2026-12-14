@@ -242,6 +242,14 @@ func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
 	}
 	valueStart := c.valueStart
 	c.valueStart = false
+	if r == '\'' || r == '"' {
+		if !valueStart {
+			// Follow the decoder's quote state for nesting and separators
+			// in bare text without hiding the frame's closing marker.
+			c.bareQuote = r
+		}
+		return valueStart
+	}
 	depth := len(c.containers)
 	if depth == 0 {
 		switch r {
@@ -262,17 +270,10 @@ func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
 			c.valueStart, current.hasColon = true, false
 		case r == ':' && current.values && current.close == '}' && !current.hasColon:
 			c.valueStart, current.hasColon = true, true
-		case !current.values && (r == '\'' || r == '"'):
-			// Follow the argument decoder's nesting inside a bare
-			// expression without treating it as a quoted tool value.
-			c.bareQuote = r
-			return false
 		}
 	}
 	var close rune
 	switch r {
-	case '\'', '"':
-		return valueStart
 	case '(':
 		close = ')'
 	case '[':
