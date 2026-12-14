@@ -1,0 +1,90 @@
+package parsers
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/api"
+)
+
+func TestJSONToolDelimiterInArgument(t *testing.T) {
+	tests := []struct {
+		parser      string
+		open        string
+		body        string
+		close       string
+		thinking    string
+		thinkingEnd string
+	}{
+		{
+			parser: "qwen3-vl-instruct",
+			open:   "<tool_call>",
+			body:   `{"name":%q,"arguments":{"text":%s}}`,
+			close:  "</tool_call>",
+		},
+		{
+			parser:      "qwen3-vl-thinking",
+			open:        "<tool_call>",
+			body:        `{"name":%q,"arguments":{"text":%s}}`,
+			close:       "</tool_call>",
+			thinking:    "Plan.",
+			thinkingEnd: "</think>",
+		},
+		{
+			parser: "cohere",
+			open:   "<|START_ACTION|>",
+			body:   `[{"tool_call_id":"0","tool_name":%q,"parameters":{"text":%s}}]`,
+			close:  "<|END_ACTION|>",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.parser, func(t *testing.T) {
+			wantValue := `before "雪" ` + tt.close + ` after \` + tt.close + `\`
+			first := tt.open + fmt.Sprintf(tt.body, "say", strconv.Quote(wantValue)) + tt.close
+			second := tt.open + fmt.Sprintf(tt.body, "echo", strconv.Quote("second")) + tt.close
+			input := tt.thinking + tt.thinkingEnd + first + second + "Tail."
+			check := func(chunks []string) error {
+				p := ParserForName(tt.parser)
+				p.Init(nil, nil, &api.ThinkValue{Value: tt.thinking != ""})
+				var content, thinking strings.Builder
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					c, th, parsed, err := p.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						return err
+					}
+					content.WriteString(c)
+					thinking.WriteString(th)
+					calls = append(calls, parsed...)
+				}
+				if content.String() != "Tail." || thinking.String() != tt.thinking || len(calls) != 2 {
+					return fmt.Errorf("content=%q thinking=%q calls=%d", content.String(), thinking.String(), len(calls))
+				}
+				for i, wantName := range []string{"say", "echo"} {
+					call := calls[i].Function
+					got, _ := call.Arguments.Get("text")
+					wantText := []string{wantValue, "second"}[i]
+					if call.Index != i || call.Name != wantName || got != wantText {
+						return fmt.Errorf("call %d has name %q, index %d, text %#v, want %q, %d, %q",
+							i, call.Name, call.Index, got, wantName, i, wantText)
+					}
+				}
+				return nil
+			}
+			for split := 0; split <= len(input); split++ {
+				if err := check([]string{input[:split], input[split:]}); err != nil {
+					t.Fatalf("split at byte %d: %v", split, err)
+				}
+			}
+			chunks := make([]string, len(input)+1)
+			for i := range len(input) {
+				chunks[i] = input[i : i+1]
+			}
+			if err := check(chunks); err != nil {
+				t.Fatalf("one byte at a time: %v", err)
+			}
+		})
+	}
+}

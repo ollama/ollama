@@ -20,6 +20,7 @@ type CohereParser struct {
 	state     cohereParserState
 	buffer    strings.Builder
 	callIndex int
+	toolClose jsonDelimiterScanner
 }
 
 type cohereParserState int
@@ -73,6 +74,7 @@ func (p *CohereParser) PreservedTokens() []string {
 func (p *CohereParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.buffer.Reset()
 	p.callIndex = 0
+	p.toolClose = jsonDelimiterScanner{}
 
 	// The template enables reasoning by default; nil means default.
 	thinkingEnabled := thinkValue == nil || thinkValue.Bool()
@@ -199,10 +201,11 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 		return content, "", nil, false
 
 	case cohereCollectingAction:
-		if idx := strings.Index(buf, cohereEndAction); idx != -1 {
+		if idx := p.toolClose.find(buf, cohereEndAction); idx >= 0 {
 			payload := buf[:idx]
 			p.resetBuffer(buf[idx+len(cohereEndAction):])
 			p.state = cohereAwaitingBlock
+			p.toolClose = jsonDelimiterScanner{}
 			calls = parseCohereActions(payload)
 			return "", "", calls, true
 		}
@@ -210,6 +213,7 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 			// Best effort on truncated output.
 			calls = parseCohereActions(buf)
 			p.buffer.Reset()
+			p.toolClose = jsonDelimiterScanner{}
 			return "", "", calls, false
 		}
 		return "", "", nil, false

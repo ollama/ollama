@@ -27,12 +27,10 @@ const (
 )
 
 type RippleParser struct {
-	state      rippleState
-	buffer     string
-	callIndex  int
-	toolScan   int
-	toolString bool
-	toolEscape bool
+	state     rippleState
+	buffer    string
+	callIndex int
+	toolClose jsonDelimiterScanner
 }
 
 func (p *RippleParser) Init(tools []api.Tool, _ *api.Message, _ *api.ThinkValue) []api.Tool {
@@ -96,7 +94,7 @@ parse:
 				}
 				p.buffer = p.buffer[i+len(rippleToolOpen):]
 				p.state = rippleTool
-				p.toolScan, p.toolString, p.toolEscape = 0, false, false
+				p.toolClose = jsonDelimiterScanner{}
 			} else {
 				n := len(p.buffer)
 				if !done {
@@ -109,7 +107,7 @@ parse:
 				return content, thinking, calls, nil
 			}
 		case rippleTool:
-			if i := p.toolEnd(); i >= 0 {
+			if i := p.toolClose.find(p.buffer, rippleToolClose); i >= 0 {
 				call, parseErr := parseRippleTool(p.buffer[:i])
 				p.buffer = p.buffer[i+len(rippleToolClose):]
 				p.state = rippleContent
@@ -132,34 +130,6 @@ parse:
 		return content, thinking, calls, fmt.Errorf("ripple: unterminated tool call")
 	}
 	return content, thinking, calls, nil
-}
-
-// toolEnd ignores closing tags inside JSON strings, including escaped quotes.
-func (p *RippleParser) toolEnd() int {
-	for p.toolScan < len(p.buffer) {
-		i := p.toolScan
-		c := p.buffer[i]
-		if p.toolString {
-			if p.toolEscape {
-				p.toolEscape = false
-			} else if c == '\\' {
-				p.toolEscape = true
-			} else if c == '"' {
-				p.toolString = false
-			}
-		} else if c == '"' {
-			p.toolString = true
-		} else if c == '<' {
-			if strings.HasPrefix(p.buffer[i:], rippleToolClose) {
-				return i
-			}
-			if strings.HasPrefix(rippleToolClose, p.buffer[i:]) {
-				return -1
-			}
-		}
-		p.toolScan++
-	}
-	return -1
 }
 
 func parseRippleTool(raw string) (api.ToolCall, error) {
