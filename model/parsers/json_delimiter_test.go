@@ -88,3 +88,27 @@ func TestJSONToolDelimiterInArgument(t *testing.T) {
 		})
 	}
 }
+
+func TestUnbalancedQuoteAtToolEOF(t *testing.T) {
+	t.Run("qwen3-vl", func(t *testing.T) {
+		p := ParserForName("qwen3-vl-instruct")
+		p.Init(nil, nil, nil)
+		if _, _, calls, err := p.Add(`<tool_call>{"name":"say","arguments":{"text":"a"b"}}</tool_call>Tail.`, false); err != nil || len(calls) != 0 {
+			t.Fatalf("before EOF: calls=%v error=%v", calls, err)
+		}
+		if _, _, calls, err := p.Add("", true); err == nil || len(calls) != 0 {
+			t.Fatalf("at EOF: calls=%v error=%v", calls, err)
+		}
+	})
+	t.Run("cohere", func(t *testing.T) {
+		p := ParserForName("cohere")
+		p.Init(nil, nil, &api.ThinkValue{Value: false})
+		if _, _, calls, err := p.Add("<|START_ACTION|>", false); err != nil || len(calls) != 0 {
+			t.Fatalf("opening block: calls=%v error=%v", calls, err)
+		}
+		content, _, calls, err := p.Add(`[{"tool_call_id":"0","tool_name":"say","parameters":{"text":"a"b"}}]<|END_ACTION|><|START_TEXT|>Tail.<|END_TEXT|>`, true)
+		if err != nil || len(calls) != 0 || content != "Tail." {
+			t.Fatalf("at EOF: content=%q calls=%v error=%v", content, calls, err)
+		}
+	})
+}

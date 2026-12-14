@@ -201,7 +201,13 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 		return content, "", nil, false
 
 	case cohereCollectingAction:
-		if idx := p.toolClose.find(buf, cohereEndAction); idx >= 0 {
+		idx := p.toolClose.find(buf, cohereEndAction)
+		if idx < 0 && done && p.toolClose.inString {
+			// An unbalanced quote can hide the closing marker from the
+			// scanner. Keep the existing best-effort action recovery.
+			idx = strings.Index(buf, cohereEndAction)
+		}
+		if idx >= 0 {
 			payload := buf[:idx]
 			p.resetBuffer(buf[idx+len(cohereEndAction):])
 			p.state = cohereAwaitingBlock

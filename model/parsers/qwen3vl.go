@@ -88,6 +88,16 @@ func (qwenEventThinkingContent) isQwenEvent() {}
 func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
 	events := p.parseEvents()
+	if done && p.state == CollectingToolContent && p.toolClose.inString {
+		if before, _, ok := strings.Cut(p.buffer.String(), toolCloseTag); ok {
+			// Preserve the JSON error for an unterminated string that
+			// swallowed the apparent close. No partial call is emitted.
+			events = append(events, qwenEventRawToolCall{raw: before})
+			p.buffer.Reset()
+			p.toolClose = jsonDelimiterScanner{}
+			p.state = CollectingContent
+		}
+	}
 
 	var contentSb strings.Builder
 	var thinkingSb strings.Builder
