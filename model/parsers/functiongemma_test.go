@@ -425,6 +425,48 @@ func TestFunctionGemmaParser(t *testing.T) {
 	}
 }
 
+func TestFunctionGemmaParser_LoneEscapeTag(t *testing.T) {
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "save"}}}
+	tests := []struct {
+		name  string
+		input string
+		want  map[string]any
+	}{
+		{
+			name:  "lone_escape_value",
+			input: "<start_function_call>call:save{text:<escape>}<end_function_call>",
+			want:  map[string]any{"text": "<escape>"},
+		},
+		{
+			name:  "lone_escape_in_array",
+			input: "<start_function_call>call:save{items:[<escape>]}<end_function_call>",
+			want:  map[string]any{"items": []any{"<escape>"}},
+		},
+		{
+			name:  "empty_escaped_string",
+			input: "<start_function_call>call:save{text:<escape><escape>}<end_function_call>",
+			want:  map[string]any{"text": ""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &FunctionGemmaParser{}
+			parser.Init(tools, nil, nil)
+
+			// A model can emit a stray <escape> tag. Parsing it must not panic,
+			// since the parser runs on the server's completion goroutine.
+			_, _, calls, err := parser.Add(tt.input, true)
+			assert.NoError(t, err)
+
+			want := []api.ToolCall{{Function: api.ToolCallFunction{Name: "save", Arguments: testArgs(tt.want)}}}
+			if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+				t.Errorf("calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestFunctionGemmaParser_HasSupport(t *testing.T) {
 	parser := &FunctionGemmaParser{}
 	assert.True(t, parser.HasToolSupport())
