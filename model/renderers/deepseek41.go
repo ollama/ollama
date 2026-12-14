@@ -106,7 +106,7 @@ func deepseek41Thinking(think *api.ThinkValue) (bool, int, error) {
 	case "low":
 		return true, 50, nil
 	case "medium":
-		return true, 62, nil
+		return true, 75, nil
 	case "max":
 		return true, 100, nil
 	default:

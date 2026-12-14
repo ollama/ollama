@@ -101,13 +101,23 @@ func TestDeepSeekV41DeveloperWithTools(t *testing.T) {
 }
 
 func TestDeepSeekV41DefaultThinkingPrompt(t *testing.T) {
-	got, err := RenderWithRenderer("deepseek-v41", []api.Message{{Role: "user", Content: "hello"}}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	want := "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜Assistant｜><think>"
-	if got != want {
-		t.Fatalf("prompt = %q, want %q", got, want)
+	for _, tc := range []struct {
+		name  string
+		think *api.ThinkValue
+	}{
+		{name: "default"},
+		{name: "medium", think: &api.ThinkValue{Value: "medium"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := RenderWithRenderer("deepseek-v41", []api.Message{{Role: "user", Content: "hello"}}, nil, tc.think)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("prompt = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
