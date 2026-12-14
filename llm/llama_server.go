@@ -439,7 +439,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		// sequences occupy non-adjacent slots, which happens whenever
 		// requests of different lengths overlap.
 		if launch.numParallel > 1 {
-			params = append(params, "--kv-unified")
+			// Keep the request's context limit even though slots share a pool.
+			params = append(params, "--kv-unified", "--kv-unified-per-slot", strconv.Itoa(launch.opts.NumCtx))
 		}
 	}
 	params = appendLlamaServerLogArgs(params)
