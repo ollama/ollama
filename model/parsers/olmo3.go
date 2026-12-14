@@ -29,6 +29,7 @@ type Olmo3Parser struct {
 	state     olmo3ParserState
 	buffer    strings.Builder
 	callIndex int
+	toolClose pythonToolDelimiter
 }
 
 func (p *Olmo3Parser) HasToolSupport() bool {
@@ -53,6 +54,7 @@ func (p *Olmo3Parser) PreservedTokens() []string {
 func (p *Olmo3Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.state = olmo3StateContent
 	p.callIndex = 0
+	p.toolClose = pythonToolDelimiter{}
 	return tools
 }
 
@@ -142,6 +144,7 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = olmo3StateToolCalls
+			p.toolClose = pythonToolDelimiter{}
 
 			if len(content) > 0 {
 				events = append(events, olmo3ParserEventContent{content: content})
@@ -167,11 +170,9 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 		}
 
 	case olmo3StateToolCalls:
-		if strings.Contains(bufStr, olmo3FuncCallsCloseTag) {
-			// Found </function_calls> tag
-			split := strings.SplitN(bufStr, olmo3FuncCallsCloseTag, 2)
-			toolCallsStr := split[0]
-			remaining := split[1]
+		if idx := p.toolClose.find(bufStr, olmo3FuncCallsCloseTag); idx >= 0 {
+			toolCallsStr := bufStr[:idx]
+			remaining := bufStr[idx+len(olmo3FuncCallsCloseTag):]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -185,11 +186,7 @@ func (p *Olmo3Parser) eat() ([]olmo3ParserEvent, bool) {
 				events = append(events, olmo3ParserEventToolCalls{calls: calls})
 			}
 			return events, true
-		} else if overlapLen := overlap(bufStr, olmo3FuncCallsCloseTag); overlapLen > 0 {
-			// Partial </function_calls> tag - wait for more
-			return events, false
 		}
-		// Still collecting tool calls, wait for close tag
 		return events, false
 
 	case olmo3StateToolCallsDone:
