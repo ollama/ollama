@@ -15,7 +15,9 @@ import (
 )
 
 func init() {
-	model.Register("Inkling2LoopForConditionalGeneration", newModel)
+	// Mini and Small share one implementation; loop_config sets the layer order.
+	model.Register(loopArchitecture, newModel)
+	model.Register(smallArchitecture, newModel)
 }
 
 type targetModel struct {
@@ -63,13 +65,17 @@ func newModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 	var cfg struct {
-		Text   textConfig    `json:"text_config"`
-		Vision *visionConfig `json:"vision_config"`
+		Architectures []string      `json:"architectures"`
+		Text          textConfig    `json:"text_config"`
+		Vision        *visionConfig `json:"vision_config"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse Inkling2 config: %w", err)
 	}
 	if err := cfg.Text.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Text.checkArchitecture(cfg.Architectures); err != nil {
 		return nil, err
 	}
 	plan, err := cfg.Text.executionPlan()
