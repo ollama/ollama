@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 // package ui implements a chat interface for Ollama
 package ui
@@ -117,6 +117,8 @@ type Server struct {
 	IntegrationInstalled func(string) bool
 	IntegrationModels    http.Handler
 	ListCloudModels      func(context.Context) (*api.ListResponse, error)
+	// ServiceStatus reports whether server settings can be applied by the app.
+	ServiceStatus func() responses.ServiceStatus
 }
 
 func (s *Server) log() *slog.Logger {
@@ -1546,6 +1548,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "application/json")
 	return json.NewEncoder(w).Encode(responses.SettingsResponse{
 		Settings: settings,
+		Service:  s.serviceStatus(),
 	})
 }
 
@@ -1574,6 +1577,15 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) error {
 		settings.ClaudeDesktopUsed = old.ClaudeDesktopUsed
 	} else {
 		settings.ClaudeDesktopUsed = *request.ClaudeDesktopUsed
+	}
+
+	if s.ServiceStatus != nil && s.ServiceStatus().ReadOnly {
+		if old.Expose != settings.Expose ||
+			old.Models != settings.Models ||
+			old.ContextLength != settings.ContextLength ||
+			old.Browser != settings.Browser {
+			return errors.New("these settings are read-only while Ollama is managed outside the app")
+		}
 	}
 
 	if err := s.Store.SetSettings(settings); err != nil {
@@ -1606,14 +1618,25 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) error {
 
 	if old.ContextLength != settings.ContextLength ||
 		old.Models != settings.Models ||
-		old.Expose != settings.Expose {
+		old.Expose != settings.Expose ||
+		old.Browser != settings.Browser {
 		s.Restart()
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	return json.NewEncoder(w).Encode(responses.SettingsResponse{
 		Settings: settings,
+		Service:  s.serviceStatus(),
 	})
+}
+
+// serviceStatus reports whether the app can apply server settings. The POST
+// response carries it too so the UI keeps the read-only state after saving.
+func (s *Server) serviceStatus() responses.ServiceStatus {
+	if s.ServiceStatus != nil {
+		return s.ServiceStatus()
+	}
+	return responses.ServiceStatus{Mode: "app"}
 }
 
 func (s *Server) cloudSetting(w http.ResponseWriter, r *http.Request) error {
@@ -1622,6 +1645,10 @@ func (s *Server) cloudSetting(w http.ResponseWriter, r *http.Request) error {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		return fmt.Errorf("invalid request body: %w", err)
+	}
+
+	if s.ServiceStatus != nil && s.ServiceStatus().ReadOnly {
+		return errors.New("the cloud setting is read-only while Ollama is managed outside the app")
 	}
 
 	if err := s.Store.SetCloudEnabled(req.Enabled); err != nil {

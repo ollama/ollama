@@ -426,6 +426,7 @@ export async function* sendMessage(
 
 export async function getSettings(): Promise<{
   settings: Settings;
+  service?: { mode: string; readOnly: boolean };
 }> {
   const response = await fetch(`${API_BASE}/api/v1/settings`);
   if (!response.ok) {
@@ -434,6 +435,12 @@ export async function getSettings(): Promise<{
   const data = await response.json();
   return {
     settings: new Settings(data.settings),
+    service: data.service
+      ? {
+          mode: String(data.service.mode ?? "app"),
+          readOnly: Boolean(data.service.readOnly),
+        }
+      : undefined,
   };
 }
 

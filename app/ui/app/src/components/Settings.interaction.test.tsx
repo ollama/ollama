@@ -72,6 +72,7 @@ vi.mock("@/hooks/useCloudStatus", () => ({
 
 vi.mock("@/lib/platform", () => ({
   isWindowsPlatform: () => mocks.isWindows,
+  isLinuxPlatform: () => false,
 }));
 
 vi.mock("@tanstack/react-router", () => ({

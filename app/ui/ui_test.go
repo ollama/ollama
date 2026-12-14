@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package ui
 
@@ -187,7 +187,18 @@ func TestGetIntegrationStatuses(t *testing.T) {
 	if _, ok := byID["chatgpt"]; ok {
 		t.Fatal("ChatGPT should be excluded from onboarding integrations")
 	}
-	wantCount := len(launch.ListIntegrationInfos()) + 1 // Claude Desktop and Terminal replace omitted ChatGPT.
+	infos := launch.ListIntegrationInfos()
+	hasChatGPT := false
+	for _, info := range infos {
+		if info.Name == "chatgpt" {
+			hasChatGPT = true
+			break
+		}
+	}
+	wantCount := len(infos) + 1 // Claude Desktop and Terminal replace omitted ChatGPT.
+	if !hasChatGPT {
+		wantCount++ // Linux does not expose ChatGPT in the launcher list.
+	}
 	if len(got) != wantCount {
 		t.Fatalf("got %d integrations, want %d launcher entries", len(got), wantCount)
 	}

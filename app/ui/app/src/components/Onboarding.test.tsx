@@ -45,7 +45,15 @@ let queryClient: QueryClient;
 beforeEach(() => {
   queryClient = new QueryClient();
 });
-afterEach(() => queryClient.clear());
+afterEach(() => {
+  queryClient.clear();
+  vi.unstubAllGlobals();
+});
+
+function stubMacPlatform() {
+  vi.stubGlobal("navigator", { platform: "MacIntel" });
+  vi.stubGlobal("window", { OLLAMA_PLATFORM: "darwin" });
+}
 
 vi.mock("@tanstack/react-query", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tanstack/react-query")>();
@@ -450,6 +458,7 @@ describe("Onboarding", () => {
   });
 
   it("offers ChatGPT when the catalog has no desktop metadata", () => {
+    stubMacPlatform();
     const html = renderToStaticMarkup(
       <ConnectAppsScreen initialIntegrations={appsIntegrations(true)} />,
     );
@@ -457,6 +466,7 @@ describe("Onboarding", () => {
   });
 
   it("shows initial Claude recovery guidance without error styling", () => {
+    stubMacPlatform();
     const html = renderToStaticMarkup(
       <ConnectAppsScreen
         completionError={null}

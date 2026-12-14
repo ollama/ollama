@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package responses
 
@@ -93,8 +93,14 @@ type ErrorEvent struct {
 	Details   string `json:"details,omitempty"` // Optional additional details
 }
 
+type ServiceStatus struct {
+	Mode     string `json:"mode"`
+	ReadOnly bool   `json:"readOnly"`
+}
+
 type SettingsResponse struct {
 	Settings store.Settings `json:"settings"`
+	Service  ServiceStatus  `json:"service"`
 }
 
 type HealthResponse struct {
