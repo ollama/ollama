@@ -24,11 +24,8 @@ the surrounding code:
 - no new helper that duplicates an existing one; extend the existing surface instead
 - no test-only abstraction layers
 
-For syntax and validation findings, check the surrounding file or repository
-configuration before treating a declaration absent from the diff as missing.
-If a finding depends on a language version, specification version, dialect,
-or tool setting, cite the evidence that establishes which one applies. Skip
-the finding if the context needed to verify it is unavailable.
+Before flagging a syntax issue, check the surrounding code and configuration
+for the applicable version or dialect.
 
 For changes to the native build (`cmake/`, `mlx/`, `llama/`, and the pinned
 `*_VERSION` files), review how the versions and patches are wired. Do not
