@@ -40,6 +40,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/image/webp"
@@ -2042,6 +2043,12 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 	return result
 }
 
+// isDroppedConnection reports whether err means the peer closed the
+// connection before the request was answered.
+func isDroppedConnection(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
+}
+
 func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatRequest) (string, error) {
 	data, err := s.llamaServerChatRequest(req, false)
 	if err != nil {
@@ -2054,16 +2061,26 @@ func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatReque
 	}
 
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d/apply-template", s.port)
-	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return "", fmt.Errorf("error creating chat template request: %v", err)
-	}
-	serverReq.Header.Set("Content-Type", "application/json")
+	var res *http.Response
+	for attempt := 0; ; attempt++ {
+		serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return "", fmt.Errorf("error creating chat template request: %v", err)
+		}
+		serverReq.Header.Set("Content-Type", "application/json")
 
-	res, err := s.httpClient().Do(serverReq)
-	if err != nil {
+		res, err = s.httpClient().Do(serverReq)
+		if err == nil {
+			break
+		}
 		if errors.Is(err, context.Canceled) {
 			return "", err
+		}
+		// Rendering a template has no side effects, so a request whose
+		// connection was dropped by llama-server can be sent again (#19293).
+		if attempt == 0 && isDroppedConnection(err) && ctx.Err() == nil {
+			slog.Debug("llama-server dropped the apply-template connection, retrying", "error", err)
+			continue
 		}
 		return "", fmt.Errorf("llama-server apply-template error: %w", err)
 	}

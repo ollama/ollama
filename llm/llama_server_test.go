@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -4259,6 +4260,91 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 					t.Fatalf("n_predict = %d, want %d", *nPredict, want)
 				}
 			})
+		})
+	}
+}
+
+// failingTransport fails the first failures requests with err before they
+// reach the server, as a connection closed by llama-server would.
+type failingTransport struct {
+	failures int
+	err      error
+	calls    atomic.Int32
+}
+
+func (f *failingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if int(f.calls.Add(1)) <= f.failures {
+		if r.Body != nil {
+			r.Body.Close()
+		}
+		return nil, f.err
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestApplyChatTemplateRetriesDroppedConnection(t *testing.T) {
+	brokenPipe := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)}
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+
+	tests := []struct {
+		name      string
+		failures  int
+		err       error
+		wantErr   bool
+		wantCalls int32
+		wantHits  int32
+	}{
+		{name: "broken pipe is retried", failures: 1, err: brokenPipe, wantCalls: 2, wantHits: 1},
+		{name: "connection reset is retried", failures: 1, err: reset, wantCalls: 2, wantHits: 1},
+		{name: "retried only once", failures: 2, err: brokenPipe, wantErr: true, wantCalls: 2},
+		{name: "other errors are not retried", failures: 1, err: refused, wantErr: true, wantCalls: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/apply-template" {
+					t.Errorf("unexpected path: %s", r.URL.Path)
+					return
+				}
+				hits.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("invalid request body: %v", err)
+				}
+				fmt.Fprint(w, `{"prompt":"rendered chat"}`)
+			}))
+			defer srv.Close()
+
+			transport := &failingTransport{failures: tt.failures, err: tt.err}
+			runner := &llamaServerRunner{
+				port:   srv.Listener.Addr().(*net.TCPAddr).Port,
+				client: &http.Client{Transport: transport},
+			}
+
+			prompt, err := runner.ApplyChatTemplate(t.Context(), ChatRequest{
+				Messages: []api.Message{{Role: "user", Content: "hello"}},
+			})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if prompt != "rendered chat" {
+					t.Fatalf("prompt = %q, want %q", prompt, "rendered chat")
+				}
+			}
+			if got := transport.calls.Load(); got != tt.wantCalls {
+				t.Fatalf("requests sent = %d, want %d", got, tt.wantCalls)
+			}
+			if got := hits.Load(); got != tt.wantHits {
+				t.Fatalf("server hits = %d, want %d", got, tt.wantHits)
+			}
 		})
 	}
 }
