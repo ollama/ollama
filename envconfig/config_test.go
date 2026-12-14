@@ -293,6 +293,26 @@ func TestLoadTimeout(t *testing.T) {
 	}
 }
 
+func TestMLXCacheLimit(t *testing.T) {
+	cases := map[string]int64{
+		"":             0,
+		"0":            0,
+		"-1":           0,
+		"invalid":      0,
+		"1073741824":   1073741824,
+		" 1073741824 ": 1073741824,
+	}
+
+	for tt, expect := range cases {
+		t.Run(tt, func(t *testing.T) {
+			t.Setenv("OLLAMA_MLX_CACHE_LIMIT", tt)
+			if actual := MLXCacheLimit(); actual != expect {
+				t.Errorf("%s: expected %d, got %d", tt, expect, actual)
+			}
+		})
+	}
+}
+
 func TestVar(t *testing.T) {
 	cases := map[string]string{
 		"value":       "value",
