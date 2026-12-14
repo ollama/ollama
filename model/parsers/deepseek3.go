@@ -257,7 +257,7 @@ func (p *DeepSeek3Parser) eat(done bool) ([]deepseekEvent, bool) {
 		}
 
 		if done && listEnd < 0 {
-			listEnd = deepSeekMalformedListEnd(bufStr, deepseekToolSepTag, deepseekToolCallEndTag, deepseekToolCallsEndTag)
+			listEnd = deepSeekMalformedListEnd(bufStr, deepseekToolSepTag, "", deepseekToolCallEndTag, deepseekToolCallsEndTag)
 		}
 		if listEnd >= 0 {
 			remaining := bufStr[listEnd+len(deepseekToolCallsEndTag):]

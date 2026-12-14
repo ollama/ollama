@@ -65,13 +65,15 @@ func TestDeepSeekStyleToolListRecovery(t *testing.T) {
 	for _, tt := range deepSeekStyleToolTestCases {
 		t.Run(tt.parser, func(t *testing.T) {
 			t.Run("malformed quote at EOF", func(t *testing.T) {
-				for _, tail := range []string{"Tail.", `A 3/4" bolt.`} {
-					p := ParserForName(tt.parser)
-					p.Init(nil, nil, nil)
-					input := tt.open + tt.call + `{"text":"unterminated}` + tt.jsonEnd + end + tail
-					content, _, calls, err := p.Add(input, true)
-					if err != nil || content != tail || len(calls) != 0 {
-						t.Fatalf("content=%q calls=%v error=%v, want %q and no calls", content, calls, err, tail)
+				for _, payload := range []string{`{"text":"unterminated}`, `{"text":"closed"}"`} {
+					for _, tail := range []string{"Tail.", `A 3/4" bolt.`} {
+						p := ParserForName(tt.parser)
+						p.Init(nil, nil, nil)
+						input := tt.open + tt.call + payload + tt.jsonEnd + end + tail
+						content, _, calls, err := p.Add(input, true)
+						if err != nil || content != tail || len(calls) != 0 {
+							t.Fatalf("payload=%q content=%q calls=%v error=%v, want %q and no calls", payload, content, calls, err, tail)
+						}
 					}
 				}
 			})

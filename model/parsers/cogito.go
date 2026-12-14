@@ -27,6 +27,7 @@ const (
 	cogitoToolCallEndTag      = "<｜tool▁call▁end｜>"
 	cogitoToolSepTag          = "<｜tool▁sep｜>"
 	cogitoToolJSONFence       = "\n```json\n"
+	cogitoToolJSONEnd         = "```"
 	cogitoToolOutputBeginTag  = "<｜tool▁output▁begin｜>"
 	cogitoToolOutputEndTag    = "<｜tool▁output▁end｜>"
 	cogitoToolOutputsBeginTag = "<｜tool▁outputs▁begin｜>"
@@ -267,7 +268,7 @@ func (p *CogitoParser) eat(done bool) ([]cogitoEvent, bool) {
 		}
 
 		if done && listEnd < 0 {
-			listEnd = deepSeekMalformedListEnd(bufStr, cogitoToolJSONFence, cogitoToolCallEndTag, cogitoToolCallsEndTag)
+			listEnd = deepSeekMalformedListEnd(bufStr, cogitoToolJSONFence, cogitoToolJSONEnd, cogitoToolCallEndTag, cogitoToolCallsEndTag)
 		}
 		if listEnd >= 0 {
 			remaining := bufStr[listEnd+len(cogitoToolCallsEndTag):]
@@ -329,7 +330,7 @@ func (p *CogitoParser) parseToolCallContent(content string) (api.ToolCall, error
 	toolName := strings.TrimSpace(nameAndArgs[:jsonStart])
 	jsonContent := nameAndArgs[jsonStart+len(cogitoToolJSONFence):]
 
-	jsonEnd := strings.Index(jsonContent, "\n```")
+	jsonEnd := strings.Index(jsonContent, "\n"+cogitoToolJSONEnd)
 	if jsonEnd == -1 {
 		return api.ToolCall{}, errors.New("invalid format")
 	}
