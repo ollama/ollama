@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -78,7 +77,7 @@ func getAuthorizationToken(ctx context.Context, challenge registryChallenge, ori
 	}
 	defer response.Body.Close()
 
-	body, err := io.ReadAll(response.Body)
+	body, err := readRegistryBody(response.Body, maxRegistryResponseSize)
 	if err != nil {
 		return "", fmt.Errorf("%d: %v", response.StatusCode, err)
 	}
