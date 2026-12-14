@@ -62,7 +62,7 @@ func (m *Model) scorePrompt(input llm.ScoreRequest, question *llm.ScoreQuestion)
 	return prompt, start, nil
 }
 
-func (m *Model) prepareRow(input llm.ScoreRequest, question *llm.ScoreQuestion) (*model.PreparedRequest, []model.Segment, int, error) {
+func (m *Model) prepareRow(input llm.ScoreRequest, question *llm.ScoreQuestion, stateEnd int) (*model.PreparedRequest, []model.Segment, int, error) {
 	prompt, bodyStart, err := m.scorePrompt(input, question)
 	if err != nil {
 		return nil, nil, 0, err
@@ -84,8 +84,7 @@ func (m *Model) prepareRow(input llm.ScoreRequest, question *llm.ScoreQuestion) 
 		return nil, nil, 0, err
 	}
 
-	stateEnd := 0
-	if m.config.AttentionMode == prefixBidir {
+	if m.config.AttentionMode == prefixBidir && stateEnd == 0 {
 		stateEnd = m.stateBoundary(prompt, bodyStart, input, len(prepared.Tokens))
 	}
 	return prepared, segments, stateEnd, nil
@@ -119,6 +118,7 @@ func (m *Model) Score(ctx context.Context, input llm.ScoreRequest, forward model
 		return badRequest(fmt.Errorf("invalid d3 question count or context limit"))
 	}
 
+	stateEnd := 0
 	var group *model.PreparedRequest
 	var media []model.Segment
 	var layout *prefixLayout
@@ -144,10 +144,11 @@ func (m *Model) Score(ctx context.Context, input llm.ScoreRequest, forward model
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		prepared, segments, stateEnd, err := m.prepareRow(input, row.Question)
+		prepared, segments, boundary, err := m.prepareRow(input, row.Question, stateEnd)
 		if err != nil {
 			return badRequest(fmt.Errorf("question %d: %w", i, err))
 		}
+		stateEnd = boundary
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
