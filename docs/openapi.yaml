@@ -3384,14 +3384,14 @@ paths:
                   param: null
                   code: null
         "404":
-          description: Model not found.
+          description: Model not found. The example shows the local server response.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpenAIModelEndpointError"
               example:
                 error:
-                  message: model 'example-model' not found
+                  message: model 'example-model:latest' not found
                   type: not_found_error
                   param: null
                   code: null
