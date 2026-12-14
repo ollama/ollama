@@ -202,10 +202,8 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 
 	case cohereCollectingAction:
 		idx := p.toolClose.find(buf, cohereEndAction)
-		if idx < 0 && done && p.toolClose.inString {
-			// An unbalanced quote can hide the closing marker from the
-			// scanner. Keep the existing best-effort action recovery.
-			idx = strings.Index(buf, cohereEndAction)
+		if idx >= 0 || done {
+			idx = cohereActionEnd(buf, idx, done)
 		}
 		if idx >= 0 {
 			payload := buf[:idx]
@@ -226,6 +224,46 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 	}
 
 	return "", "", nil, false
+}
+
+// An unbalanced JSON quote can hide the action closer and swallow a later
+// response block. Fall back only on a malformed payload, and protect any
+// complete JSON objects that best-effort parsing can still use.
+func cohereActionEnd(buf string, outside int, done bool) int {
+	first := strings.Index(buf, cohereEndAction)
+	if first < 0 || (outside >= 0 && first >= outside) {
+		return outside
+	}
+	limit := len(buf)
+	if outside >= 0 {
+		limit = outside
+	}
+	if json.Valid([]byte(buf[:limit])) {
+		return outside
+	}
+
+	objects := scanJSONObjects(buf[:limit])
+	for start := first; start < limit; {
+		after := start + len(cohereEndAction)
+		tail := strings.TrimLeftFunc(buf[after:], unicode.IsSpace)
+		if strings.HasPrefix(tail, cohereStartText) || strings.HasPrefix(tail, cohereStartResponse) ||
+			strings.HasPrefix(tail, cohereStartAction) || strings.HasPrefix(tail, cohereEndOfTurn) ||
+			(done && outside < 0 && strings.HasSuffix(strings.TrimRightFunc(buf[:start], unicode.IsSpace), "]")) {
+			for len(objects) > 0 && objects[0].end <= start {
+				objects = objects[1:]
+			}
+			if len(objects) == 0 || objects[0].start > start ||
+				!json.Valid([]byte(buf[objects[0].start:objects[0].end])) {
+				return start
+			}
+		}
+		next := strings.Index(buf[after:limit], cohereEndAction)
+		if next < 0 {
+			break
+		}
+		start = after + next
+	}
+	return outside
 }
 
 func (p *CohereParser) resetBuffer(s string) {
@@ -284,7 +322,8 @@ func parseCohereActions(payload string) []api.ToolCall {
 	}
 
 	var calls []api.ToolCall
-	for _, obj := range scanJSONObjects(payload) {
+	for _, span := range scanJSONObjects(payload) {
+		obj := payload[span.start:span.end]
 		var c cohereToolCall
 		if err := json.Unmarshal([]byte(obj), &c); err != nil {
 			if len(obj) > 200 {
@@ -298,10 +337,14 @@ func parseCohereActions(payload string) []api.ToolCall {
 	return calls
 }
 
-// scanJSONObjects returns the balanced top-level {...} chunks of s, tracking
+type jsonObjectSpan struct {
+	start, end int
+}
+
+// scanJSONObjects returns the balanced top-level {...} spans of s, tracking
 // strings and escapes so braces inside values don't split objects.
-func scanJSONObjects(s string) []string {
-	var objects []string
+func scanJSONObjects(s string) []jsonObjectSpan {
+	var objects []jsonObjectSpan
 	depth, start := 0, -1
 	inString, escaped := false, false
 	for i := range len(s) {
@@ -322,7 +365,7 @@ func scanJSONObjects(s string) []string {
 			if depth > 0 {
 				depth--
 				if depth == 0 && start >= 0 {
-					objects = append(objects, s[start:i+1])
+					objects = append(objects, jsonObjectSpan{start, i + 1})
 					start = -1
 				}
 			}

@@ -91,24 +91,60 @@ func TestJSONToolDelimiterInArgument(t *testing.T) {
 
 func TestUnbalancedQuoteAtToolEOF(t *testing.T) {
 	t.Run("qwen3-vl", func(t *testing.T) {
-		p := ParserForName("qwen3-vl-instruct")
-		p.Init(nil, nil, nil)
-		if _, _, calls, err := p.Add(`<tool_call>{"name":"say","arguments":{"text":"a"b"}}</tool_call>Tail.`, false); err != nil || len(calls) != 0 {
-			t.Fatalf("before EOF: calls=%v error=%v", calls, err)
-		}
-		if _, _, calls, err := p.Add("", true); err == nil || len(calls) != 0 {
-			t.Fatalf("at EOF: calls=%v error=%v", calls, err)
+		for _, tail := range []string{"Tail.", `A 3/4" bolt.`} {
+			p := ParserForName("qwen3-vl-instruct")
+			p.Init(nil, nil, nil)
+			if _, _, calls, err := p.Add(`<tool_call>{"name":"say","arguments":{"text":"a"b"}}</tool_call>`+tail, false); err != nil || len(calls) != 0 {
+				t.Fatalf("before EOF, tail %q: calls=%v error=%v", tail, calls, err)
+			}
+			if _, _, calls, err := p.Add("", true); err == nil || len(calls) != 0 {
+				t.Fatalf("at EOF, tail %q: calls=%v error=%v", tail, calls, err)
+			}
 		}
 	})
-	t.Run("cohere", func(t *testing.T) {
+
+	const malformed = `[{"tool_call_id":"0","tool_name":"say","parameters":{"text":"a"b"}}]<|END_ACTION|>`
+	for _, tt := range []struct {
+		name   string
+		tail   string
+		next   string
+		done   bool
+		nCalls int
+	}{
+		{"cohere at EOF", "Tail.", "", true, 0},
+		{"cohere at EOF with later quote", `A 3/4" bolt.`, "", true, 0},
+		{"cohere before a valid action", `A 3/4" bolt.`, `<|START_ACTION|>[{"tool_call_id":"1","tool_name":"next","parameters":{}}]<|END_ACTION|>`, false, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := ParserForName("cohere")
+			p.Init(nil, nil, &api.ThinkValue{Value: false})
+			if _, _, calls, err := p.Add("<|START_ACTION|>", false); err != nil || len(calls) != 0 {
+				t.Fatalf("opening block: calls=%v error=%v", calls, err)
+			}
+			content, _, calls, err := p.Add(malformed+"<|START_TEXT|>"+tt.tail+"<|END_TEXT|>"+tt.next, tt.done)
+			if err != nil || len(calls) != tt.nCalls || content != tt.tail {
+				t.Fatalf("content=%q calls=%v error=%v", content, calls, err)
+			}
+			if len(calls) == 1 && calls[0].Function.Name != "next" {
+				t.Fatalf("call=%+v, want next", calls[0])
+			}
+		})
+	}
+	t.Run("cohere preserves complete objects in a malformed array", func(t *testing.T) {
 		p := ParserForName("cohere")
 		p.Init(nil, nil, &api.ThinkValue{Value: false})
 		if _, _, calls, err := p.Add("<|START_ACTION|>", false); err != nil || len(calls) != 0 {
 			t.Fatalf("opening block: calls=%v error=%v", calls, err)
 		}
-		content, _, calls, err := p.Add(`[{"tool_call_id":"0","tool_name":"say","parameters":{"text":"a"b"}}]<|END_ACTION|><|START_TEXT|>Tail.<|END_TEXT|>`, true)
-		if err != nil || len(calls) != 0 || content != "Tail." {
-			t.Fatalf("at EOF: content=%q calls=%v error=%v", content, calls, err)
+		const want = "literal ]<|END_ACTION|><|START_TEXT|> markup"
+		input := `[{"tool_call_id":"0","tool_name":"say","parameters":{"text":` + strconv.Quote(want) +
+			`}}{"tool_call_id":"1","tool_name":"next","parameters":{}}]<|END_ACTION|>`
+		content, _, calls, err := p.Add(input, true)
+		if err != nil || len(calls) != 2 || content != "" {
+			t.Fatalf("content=%q calls=%v error=%v", content, calls, err)
+		}
+		if text, _ := calls[0].Function.Arguments.Get("text"); text != want || calls[1].Function.Name != "next" {
+			t.Fatalf("first text=%#v, second call=%+v", text, calls[1])
 		}
 	})
 }
