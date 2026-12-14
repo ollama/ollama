@@ -1073,8 +1073,10 @@ func TestSchedNeedsReloadUsesEffectiveExplicitContext(t *testing.T) {
 
 	require.False(t, runner.needsReload(ctx, req))
 
+	// A smaller explicit num_ctx (1024 <= 2048) is subsumed by the already-loaded
+	// runner's KV cache and no longer triggers a destructive reload.
 	req.opts.NumCtx = 1024
-	require.True(t, runner.needsReload(ctx, req))
+	require.False(t, runner.needsReload(ctx, req))
 }
 
 func TestSchedNeedsReloadIgnoresAutomaticNumBatchDerivation(t *testing.T) {
