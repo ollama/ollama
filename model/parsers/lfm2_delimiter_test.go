@@ -8,6 +8,7 @@ import (
 )
 
 func TestLFM2ToolDelimiterInQuotedArgument(t *testing.T) {
+	// LFM2 returns the existing raw escape spelling in quoted arguments.
 	const firstText = `escaped \" before <|tool_call_end|> after\\`
 	const secondRaw = `single \'<literal>\' and <|tool_call_end|>`
 	const first = lfm2ToolCallStartTag + `[say(text="` + firstText + `")]` + lfm2ToolCallEndTag
