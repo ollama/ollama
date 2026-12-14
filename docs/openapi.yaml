@@ -2483,30 +2483,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "402":
-          description: Payment is required to continue using web search.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "429":
-          description: A rate or usage limit was reached.
-          headers:
-            Retry-After:
-              description: Seconds to wait before retrying, when provided.
-              schema:
-                type: integer
-                minimum: 1
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: query is required
   /api/web_fetch:
     post:
       summary: Fetch a web page
       description: |
         Retrieve the content and links from a single web page.
         See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
+
+        If the service finds no page content for the URL, it returns `404`.
       operationId: webFetch
       servers:
         - url: https://ollama.com
@@ -2543,30 +2529,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-        "402":
-          description: Payment is required to continue using web fetch.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "404":
-          description: No page content was found for the URL.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "429":
-          description: A rate or usage limit was reached.
-          headers:
-            Retry-After:
-              description: Seconds to wait before retrying, when provided.
-              schema:
-                type: integer
-                minimum: 1
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: url is required
   /api/usage:
     get:
       summary: Cloud usage
