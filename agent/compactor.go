@@ -248,8 +248,7 @@ func (c *SimpleCompactor) summarize(ctx context.Context, req CompactionRequest, 
 	}
 
 	chatReq := &api.ChatRequest{
-		IgnoreModelMessages: true,
-		Model:               req.Model,
+		Model: req.Model,
 		Messages: []api.Message{
 			{
 				Role:    "system",

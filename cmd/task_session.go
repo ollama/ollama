@@ -277,10 +277,15 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	starting := t.sessionCtx != nil && t.info == nil
 	t.approvals.ClearScopes()
 	t.info = info
-	t.opts.Model = agent.ModelID(name)
-	t.cloud = info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(t.opts.Model)
+	t.cloud = info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(name)
+	if t.cloud {
+		name = agent.ModelID(name)
+	}
+	t.opts.Model = name
 	applyShowResponseToRunOptions(&t.opts, info)
 	if load {
+		// The server also prepends Modelfile MESSAGE entries, including /save history.
+		// They can appear twice after /load and reappear after /clear or /compact.
 		t.conversation.load(info.Messages)
 		t.systemSet = false
 	}
@@ -366,14 +371,10 @@ func (t *taskSession) reviewer() string {
 }
 
 func (t *taskSession) resolveReviewer(ctx context.Context, name string) (string, error) {
-	id, err := agent.ReviewerOverride(name)
-	if err != nil || id == "" {
+	if id, err := agent.ReviewerOverride(name); err != nil || id == "" {
 		return "", err
 	}
-	if modelref.HasExplicitCloudSource(id) && !t.cloudEnabled {
-		return "", errors.New("cloud is disabled")
-	}
-	info, err := t.client.Show(ctx, &api.ShowRequest{Model: id})
+	info, id, err := showRunModel(ctx, t.client, strings.TrimSpace(name), "", t.cloudEnabled)
 	var status api.StatusError
 	if t.cloudEnabled && errors.As(err, &status) && status.StatusCode == 404 && slices.Contains([]string{"deepseek-v4.1-flash", "kimi-k3.1-pro", "glm-5.3"}, id) {
 		id += ":cloud"
@@ -470,12 +471,11 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 	}
 	opts := agent.RunOptions{
 		Model: t.opts.Model, Messages: t.conversation.prompt, SystemPrompt: t.opts.System,
-		Options: t.opts.Options, Think: t.opts.Think, Format: t.opts.Format, IgnoreModelMessages: true,
+		Options: t.opts.Options, Think: t.opts.Think, Format: t.opts.Format,
 	}
 	if t.off && !t.cloud {
 		// The server can prepend saved messages itself on an ordinary one-shot run.
 		opts.Messages = nil
-		opts.IgnoreModelMessages = false
 		opts.SystemPrompt = ""
 	}
 	if !t.off && t.opts.Format == "" {
@@ -498,8 +498,7 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 			opts.SystemPrompt = agent.TaskPrompt(t.opts.System, t.dir, s.Tools, s.Skills, t.window)
 		}
 	}
-	// Without a leading system message the daemon restores the Modelfile SYSTEM,
-	// even when IgnoreModelMessages is set.
+	// A leading empty system message prevents the server from restoring the Modelfile SYSTEM.
 	if t.systemSet && opts.SystemPrompt == "" {
 		opts.Messages = append([]api.Message{{Role: "system"}}, opts.Messages...)
 	}

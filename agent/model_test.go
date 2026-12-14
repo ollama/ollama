@@ -30,10 +30,12 @@ func TestInteractiveModelID(t *testing.T) {
 		name, want string
 		remote     bool
 	}{
-		{"inkling-2-mini:latest", "inkling-2-mini:local", false},
-		{"org/gemma:31b", "org/gemma:31b:local", false},
-		{"gemma:31b:local", "gemma:31b:local", false},
-		{"cloud/org/gemma:31b", "org/gemma:31b:cloud", false},
+		{"inkling-2-mini:latest", "inkling-2-mini", false},
+		{"org/gemma:31b", "org/gemma:31b", false},
+		{"gemma:31b:local", "gemma:31b", false},
+		{"cloud/literal:latest", "cloud/literal", false},
+		{"cloud/org/gemma:31b", "org/gemma:31b:cloud", true},
+		{"org/gemma:31b:cloud", "org/gemma:31b:cloud", false},
 		{"alias:latest", "alias:cloud", true},
 	} {
 		if got := InteractiveModelID(tc.name, tc.remote); got != tc.want {

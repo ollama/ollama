@@ -65,23 +65,23 @@ func TestTaskPickerInventory(t *testing.T) {
 			t.Fatalf("%s got %q, want %q", cmd, got, want)
 		}
 	}
-	check("/model", "local1:local", "remote:cloud", "extra:cloud")
-	check("/local", "local1:local")
+	check("/model", "local1", "remote:cloud", "extra:cloud")
+	check("/local", "local1")
 	check("/cloud", "remote:cloud", "extra:cloud")
-	check("/load", "local1:local", "remote:cloud")
-	check("/reviewer model", "local1:local", "remote:cloud", "extra:cloud")
+	check("/load", "local1", "remote:cloud")
+	check("/reviewer model", "local1", "remote:cloud", "extra:cloud")
 	if tags.Load() != 1 || recommendations.Load() != 1 {
 		t.Fatalf("requests: tags %d, recommendations %d", tags.Load(), recommendations.Load())
 	}
 	if got := run("/list").Text; got != "local2:latest\nremote:cloud" {
 		t.Fatalf("/list returned %q", got)
 	}
-	check("/local", "local2:local")
+	check("/local", "local2")
 	s.conversation.load([]api.Message{{Role: "user", Content: "Remember this"}})
 	run("/save snapshot")
-	check("/load", "local3:local", "remote:cloud")
+	check("/load", "local3", "remote:cloud")
 	s.cloudEnabled = false
-	check("/model", "local3:local")
+	check("/model", "local3")
 }
 
 func TestTaskPickerRefresh(t *testing.T) {
@@ -113,7 +113,7 @@ func TestTaskPickerRefresh(t *testing.T) {
 	open := func() chatui.Picker {
 		t.Helper()
 		r, err := s.modelPicker("/model")
-		if err != nil || r.RefreshItems == nil || len(r.Items) != 1 || r.Items[0].Name != "old:local" {
+		if err != nil || r.RefreshItems == nil || len(r.Items) != 1 || r.Items[0].Name != "old" {
 			t.Fatalf("expected previous inventory during refresh, got %+v, %v", r, err)
 		}
 		return r
@@ -135,7 +135,7 @@ func TestTaskPickerRefresh(t *testing.T) {
 		t.Fatal("overlapping pickers did not share the refresh")
 	}
 	items, err := open().RefreshItems()
-	if err != nil || len(items) != 1 || items[0].Name != "new:local" {
+	if err != nil || len(items) != 1 || items[0].Name != "new" {
 		t.Fatalf("retry returned %+v, %v", items, err)
 	}
 	r, err := s.modelPicker("/model")

@@ -160,7 +160,7 @@ func TestAutoFooterFollowsReviewerAvailability(t *testing.T) {
 		{name: "cold Auto", mode: agent.ApprovalModeAuto, pending: true, want: "auto"},
 		{name: "loaded without eligible reviewer", mode: agent.ApprovalModeAuto, want: "ask"},
 		{name: "approval during warmup", mode: agent.ApprovalModeAuto, pending: true, approval: true, want: "ask"},
-		{name: "available", mode: agent.ApprovalModeAuto, reviewer: "writer:local", want: "auto (writer:local)"},
+		{name: "available", mode: agent.ApprovalModeAuto, reviewer: "writer", want: "auto (writer)"},
 		{name: "explicit Ask", mode: agent.ApprovalModeReview, pending: true, want: "ask"},
 		{name: "explicit Full", mode: agent.ApprovalModeFull, pending: true, want: "full"},
 	} {
@@ -597,16 +597,16 @@ func TestLiveScrollCannotHideApproval(t *testing.T) {
 func TestModelPickerRefreshKeepsFocus(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 24)}
 	picker := Picker{
-		Command: "/model", Title: "Select a model", Current: "a:local", Items: []tui.SelectItem{{Name: "a:local"}, {Name: "b:local"}},
+		Command: "/model", Title: "Select a model", Current: "local-a", Items: []tui.SelectItem{{Name: "local-a"}, {Name: "local-b"}},
 		RefreshItems: func() ([]tui.SelectItem, error) {
-			return []tui.SelectItem{{Name: "b:local"}, {Name: "a:local"}, {Name: "c:local"}}, nil
+			return []tui.SelectItem{{Name: "local-b"}, {Name: "local-a"}, {Name: "local-c"}}, nil
 		},
 	}
 	refresh := picker.apply(&m)
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("local")})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
 	m.Update(refresh())
-	if item, ok := m.overlay.picker.SelectedItem(); !ok || item.Name != "b:local" || m.overlay.picker.Filter() != "local" || !strings.Contains(m.View(), "c:local") {
+	if item, ok := m.overlay.picker.SelectedItem(); !ok || item.Name != "local-b" || m.overlay.picker.Filter() != "local" || !strings.Contains(m.View(), "local-c") {
 		t.Fatalf("refresh moved selection or reset the filter: %s", m.View())
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
@@ -742,7 +742,7 @@ func TestReviewerSelectionRespectsLatestPermissions(t *testing.T) {
 			m := chatModel{state: State{SessionState: SessionState{Permissions: &agent.ApprovalState{}}}, layout: newLayout(80, 16), turn: testTurn(t)}
 			tc.change(&m)
 			next := m.state.SessionState
-			next.Reviewer = "other:local"
+			next.Reviewer = "other"
 			m.Update(doneMsg{reply: Reply{State: next, Result: Result{Action: ReviewerSelected{}}}})
 			if m.state.Permissions.Mode() != tc.want || m.state.Reviewer != next.Reviewer {
 				t.Fatalf("selected reviewer = %s, mode = %s", m.state.Reviewer, m.state.Permissions.Mode())

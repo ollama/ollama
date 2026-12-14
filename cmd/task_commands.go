@@ -130,18 +130,18 @@ func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply 
 	if cmd == "/cloud" && !t.cloudEnabled {
 		return reply, errors.New("cloud is disabled")
 	}
-	name := agent.ModelID(arg)
+	name := arg
 	if cmd == "/cloud" || cmd == "/local" {
 		ref, e := modelref.ParseRef(name)
 		if e != nil {
 			return reply, e
 		}
-		name = ref.Base + ":" + cmd[1:]
+		name = ref.Base
+		if cmd == "/cloud" {
+			name = agent.InteractiveModelID(name, true)
+		}
 	}
-	if modelref.HasExplicitCloudSource(name) && !t.cloudEnabled {
-		return reply, errors.New("cloud is disabled")
-	}
-	info, e := t.client.Show(ctx, &api.ShowRequest{Model: name})
+	info, name, e := showRunModel(ctx, t.client, name, "", cmd != "/local" && t.cloudEnabled)
 	if e != nil {
 		return reply, e
 	}

@@ -62,7 +62,7 @@ func (t *taskSession) suggestion(user, answer string) chatui.Suggest {
 			return ""
 		}
 		req := api.ChatRequest{
-			Model: id, Think: think, IgnoreModelMessages: true, Format: format,
+			Model: id, Think: think, Format: format,
 			Messages: []api.Message{{Role: "system", Content: instruction}, {Role: "user", Content: prompt}},
 			Options:  map[string]any{"num_predict": budget},
 		}

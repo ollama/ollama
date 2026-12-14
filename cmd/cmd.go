@@ -824,22 +824,14 @@ func hasListedModelName(models []api.ListModelResponse, name string) bool {
 // name the caller should continue with. verb is the user-facing command
 // ("run" or "pull") used in hint text.
 func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string, insecure bool, verb string) (*api.ShowResponse, string, error) {
-	ref, _ := modelref.ParseRef(name)
-	legacyPrefix := strings.HasPrefix(name, "cloud/") && ref.Source == modelref.ModelSourceUnspecified
-	info, err := client.Show(cmd.Context(), &api.ShowRequest{Model: name, Runner: runner})
+	info, name, err := showRunModel(cmd.Context(), client, name, runner, true)
 	if err == nil {
-		if legacyPrefix && info.RemoteHost == "" && info.RemoteModel == "" {
-			name += ":local"
-		}
 		return info, name, nil
 	}
 
 	var se api.StatusError
 	if !errors.As(err, &se) || se.StatusCode != http.StatusNotFound || modelref.HasExplicitCloudSource(name) {
 		return nil, name, err
-	}
-	if alias := agent.ModelID(name); legacyPrefix && alias != name {
-		return showOrPullModel(cmd, client, alias, runner, insecure, verb)
 	}
 
 	resolved, err := pullWithCloudSuggestion(cmd.Context(), client, name, runner, insecure, verb)
@@ -2711,7 +2703,7 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().Lookup("think").NoOptDefVal = "true"
 	runCmd.Flags().Bool("hidethinking", false, "Hide thinking output (if provided)")
 	const autoHelp = "Enable tools with auto review (default in interactive chat)"
-	const reviewHelp = "Choose an Ollama model for Auto review (MODEL:local or MODEL:cloud)"
+	const reviewHelp = "Choose an Ollama model for Auto review (MODEL or MODEL:cloud)"
 	runCmd.Flags().String("review-model", "", reviewHelp)
 	runCmd.Flags().String("permission-mode", "", "Select the agent's approval mode: ask, auto, or full (allow every action)")
 	runCmd.Flags().Bool("auto", false, autoHelp)

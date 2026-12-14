@@ -20,7 +20,11 @@ func ModelID(name string) string {
 }
 
 func InteractiveModelID(name string, remote bool) string {
-	ref, err := modelref.ParseRef(ModelID(name))
+	// A resolved local model can literally be named cloud/foo.
+	if remote {
+		name = ModelID(name)
+	}
+	ref, err := modelref.ParseRef(name)
 	if err != nil {
 		return name
 	}
@@ -28,7 +32,7 @@ func InteractiveModelID(name string, remote bool) string {
 	if remote || ref.Source == modelref.ModelSourceCloud {
 		return base + ":cloud"
 	}
-	return base + ":local"
+	return base
 }
 
 func SupportsTasks(caps []model.Capability) bool {
@@ -69,7 +73,7 @@ const (
 )
 
 func DefaultReviewer(name string, cloud bool, allocated int) string {
-	if cloud || modelref.HasExplicitCloudSource(ModelID(name)) {
+	if cloud || modelref.HasExplicitCloudSource(name) {
 		return DefaultCloudReviewer
 	}
 	if allocated >= LocalReviewerMinContext {

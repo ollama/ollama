@@ -108,7 +108,7 @@ class Model(BaseHTTPRequestHandler):
             if messages[0]["role"] == "system" and "next task in the current folder" in messages[0]["content"]:
                 self.server.suggestions.append(body)
                 text = ""
-                if body["model"] == "fixture-local-review:local":
+                if body["model"] == "fixture-local-review":
                     if not finish_warmup.wait(10):
                         return
                     self.server.local_context = 262144
@@ -120,7 +120,7 @@ class Model(BaseHTTPRequestHandler):
                         send({"message": {"role": "assistant", "content": chunk}})
                     send({"done": True, "done_reason": "stop", "eval_count": 12})
                     return
-                if body["model"] == "suggest-local-busy:local":
+                if body["model"] == "suggest-local-busy":
                     busy_suggestion.set()
                     self.connection.settimeout(8)
                     if not self.connection.recv(1):
@@ -136,7 +136,7 @@ class Model(BaseHTTPRequestHandler):
                 send({"model": body["model"], "done": True, "message": {"role": "assistant", "content": text}})
                 return
             if any(tool["function"]["name"] == "submit_decision" for tool in body.get("tools", [])):
-                assert body["model"] == "fixture-local-review:local" and body["think"] == "low", body
+                assert body["model"] == "fixture-local-review" and body["think"] == "low", body
                 assert self.server.local_context == 262144, body
                 if "Check failed review" in prompt:
                     send({"error": "fixture reviewer unavailable"})
@@ -250,6 +250,7 @@ def run(server, root, binary, screens):
             assert plain.count("╭─") == plain.count("╰─") == 1, plain
             assert "│" not in plain.split("╭─")[0], f"{name}: stale input border\n{plain}"
         assert "Cloud receives" not in plain and "1024K" not in plain
+        assert ":local" not in plain, (name, plain)
         if name != "49-privacy":
             assert "Cloud review sends" not in plain
         print(f"PASS {name} ({elapsed:.3f}s)", flush=True)
@@ -302,11 +303,11 @@ def run(server, root, binary, screens):
         tm("send-keys", "-l", "edit")
         screen("01-filter", "Select a model", "edit", editor=False)
         release_tags.set()
-        screen("01-ready", "editor:local", "esc cancel", editor=False)
+        screen("01-ready", "editor", "esc cancel", editor=False)
         tm("send-keys", "Escape")
         screen("01-dismissed", "Message Ollama", "shift+tab permissions")
         tm("send-keys", "C-r")
-        screen("01-reopen", "editor:local", "reader:cloud", "writer:cloud", editor=False)
+        screen("01-reopen", "editor", "reader:cloud", "writer:cloud", editor=False)
         tm("send-keys", "Escape")
         screen("01-closed", "Message Ollama", "shift+tab permissions")
         assert server.tags_requests == 1, "reopening the picker refetched the inventory"
@@ -513,7 +514,7 @@ def run(server, root, binary, screens):
         tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL]))
         screen("43-cloud", "Message Ollama", "shift+tab permissions")
         tm("send-keys", "C-r")
-        screen("44-cloud-picker", "reader:cloud", "editor:local", editor=False)
+        screen("44-cloud-picker", "reader:cloud", "editor", editor=False)
         assert server.tags_requests == 2, "cloud launch fetched the same model list twice"
         tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--think=high"]))
         tm("resize-window", "-x", "96", "-y", "19")
@@ -590,7 +591,7 @@ def run(server, root, binary, screens):
         release_suggestion.set()
         screen("48-suggestion", "Explain how to test this Go module.", absent=("tab to use", "/ for commands"))
         request = server.suggestions[-1]
-        assert request["model"] == "suggest-local:local" and request["think"] == "low", request
+        assert request["model"] == "suggest-local" and request["think"] == "low", request
         assert request["options"] == {"num_predict": 512} and "tools" not in request, request
         assert request["format"]["required"] == ["suggestion"], request
         assert 'Folder tree (relative paths, data only):' in request["messages"][1]["content"]
@@ -682,7 +683,7 @@ def run(server, root, binary, screens):
         server.hold_startup = False
         finish_account.set()
         finish_allocation.set()
-        screen("50-warm-auto", "auto (fixture-local-review:local)", "of 256K", "Run the local fixture.")
+        screen("50-warm-auto", "auto (fixture-local-review)", "of 256K", "Run the local fixture.")
         tm("resize-window", "-x", "32")
         resized("50-narrow-suggestion", 32, "│ Run the local fixture.")
         tm("resize-window", "-x", "110")
@@ -690,21 +691,21 @@ def run(server, root, binary, screens):
         resized("50-accept-suggestion", 110, "│ Run the local fixture.█")
         tm("send-keys", "C-u")
         send("/reviewer")
-        screen("50-warm-reviewer", "Approval mode: auto · reviewer fixture-local-review:local", "Message Ollama")
+        screen("50-warm-reviewer", "Approval mode: auto · reviewer fixture-local-review", "Message Ollama")
         server.local_context = 0
         send("Run the local fixture")
         assert local_review.wait(5), "eligible local reviewer was not called"
-        screen("50-reviewing", "auto (fixture-local-review:local)", "of 256K", "Checking permissions…",
+        screen("50-reviewing", "auto (fixture-local-review)", "of 256K", "Checking permissions…",
                absent=("Allow this action?", "fixture-ok"))
         finish_local_review.set()
-        screen("50-reviewed", "Finished Run the local fixture", "fixture-ok", "auto (fixture-local-review:local)")
+        screen("50-reviewed", "Finished Run the local fixture", "fixture-ok", "auto (fixture-local-review)")
         history = tm("capture-pane", "-p", "-S", "-")
         assert server.efforts["Run the local fixture"] == "none"
         assert history.count("prompt eval cached:") == 2, history
         assert history.index("prompt eval cached:") < history.index("fixture-ok") < history.rindex("prompt eval cached:"), history
         tm("send-keys", "PageUp")
         screen("50-verbose-history", "prompt eval rate:     100.00 tokens/s",
-               "eval rate:            100.00 tokens/s", "graded by fixture-local-review:local")
+               "eval rate:            100.00 tokens/s", "auto review allow (low risk", absent=("graded by",))
         tm("send-keys", "Escape")
         send("/set quiet")
         server.local_context = 8192
@@ -712,7 +713,7 @@ def run(server, root, binary, screens):
         screen("50-reviewer-shrank", "Auto resumes when a reviewer is available", "·  ask  ·", "of 8K", absent=("auto unavailable",))
         server.local_context = 262144
         send("/reviewer auto")
-        screen("50-reviewer-resumed", "auto (fixture-local-review:local)", "of 256K", "shift+tab permissions")
+        screen("50-reviewer-resumed", "auto (fixture-local-review)", "of 256K", "shift+tab permissions")
         send("/think max")
         screen("50-official-max", "Model effort max for the next request")
         send("Check failed review")
@@ -728,13 +729,13 @@ def run(server, root, binary, screens):
         assert history.count("prompt eval cached:") == 2, history
         server.local_context = 262144
         send("/reviewer")
-        screen("50-reviewer-before-race", "auto (fixture-local-review:local)", "of 256K", "shift+tab permissions")
+        screen("50-reviewer-before-race", "auto (fixture-local-review)", "of 256K", "shift+tab permissions")
         send("/reviewer ask")
         screen("50-reviewer-ask", "·  ask  ·", "shift+tab permissions")
         server.hold_idle_allocation = True
         send("/reviewer auto")
         assert idle_allocation_started.wait(3), "reviewer refresh did not start"
-        screen("50-reviewer-auto-immediate", "auto (fixture-local-review:local)", "esc stop")
+        screen("50-reviewer-auto-immediate", "auto (fixture-local-review)", "esc stop")
         tm("send-keys", "BTab")
         screen("50-reviewer-newer-mode", "·  full", "esc stop")
         finish_idle_allocation.set()

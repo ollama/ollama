@@ -25,7 +25,8 @@ func TestDefaultReviewerUsesActiveAllocation(t *testing.T) {
 		{"writer", []api.ProcessModelResponse{expired}, ""},
 		{"writer", []api.ProcessModelResponse{active, short}, ""},
 		{"writer:q4", []api.ProcessModelResponse{active}, ""},
-		{"writer:local", []api.ProcessModelResponse{active}, "writer:local"},
+		{"writer", []api.ProcessModelResponse{active}, "writer"},
+		{"writer:local", []api.ProcessModelResponse{active}, "writer"},
 		{"writer:cloud", []api.ProcessModelResponse{active}, "deepseek-v4.1-flash:cloud"},
 	} {
 		got := DefaultReviewer(test.name, false, Allocation(test.name, test.runners, now))
@@ -52,7 +53,7 @@ func TestReviewUnsupportedToolsRequiresCompleteJSON(t *testing.T) {
 			t.Fatalf("requests %d, error %v", len(client.requests), err)
 		}
 		next := client.requests[1]
-		if len(next.Tools) > 0 || !strings.Contains(next.Messages[1].Content, " end") || next.Truncate == nil || *next.Truncate || next.Shift == nil || *next.Shift || !next.IgnoreModelMessages {
+		if len(next.Tools) > 0 || !strings.Contains(next.Messages[1].Content, " end") || next.Truncate == nil || *next.Truncate || next.Shift == nil || *next.Shift {
 			t.Fatal("review dropped action details or allowed truncation")
 		}
 		if strings.Contains(text, "risk_level") != (err == nil && approval.Allowed()) {

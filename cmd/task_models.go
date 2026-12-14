@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/ollama/ollama/agent"
@@ -11,6 +12,22 @@ import (
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/internal/modelref"
 )
+
+func showRunModel(ctx context.Context, client *api.Client, name, runner string, allowCloud bool) (*api.ShowResponse, string, error) {
+	if !allowCloud && modelref.HasExplicitCloudSource(name) {
+		return nil, name, errors.New("cloud is disabled")
+	}
+	info, err := client.Show(ctx, &api.ShowRequest{Model: name, Runner: runner})
+	// An installed model takes precedence over the legacy cloud/ alias.
+	var status api.StatusError
+	if allowCloud && strings.HasPrefix(name, "cloud/") && errors.As(err, &status) && status.StatusCode == 404 {
+		if alias := agent.ModelID(name); alias != name {
+			name = alias
+			info, err = client.Show(ctx, &api.ShowRequest{Model: name, Runner: runner})
+		}
+	}
+	return info, name, err
+}
 
 // The command loop owns the cache. A refresh publishes a separate snapshot
 // by closing ready, so an open picker can keep using the previous rows.

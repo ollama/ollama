@@ -117,8 +117,8 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	longRequest := strings.Repeat("Describe this part of the package. ", 80) + "Thanks."
 	execute(longRequest)
 	req := <-prompts
-	if !req.IgnoreModelMessages || len(req.Messages) != 3 || req.Messages[1].Content != "original" {
-		t.Fatal("stored messages did not appear exactly once")
+	if len(req.Messages) != 3 || req.Messages[1].Content != "original" {
+		t.Fatal("the CLI should send stored messages exactly once")
 	}
 	switched := execute("/cloud writer")
 	state := switched.State
@@ -136,15 +136,15 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	if strings.Contains(req.Messages[0].Content, dir) {
 		t.Fatal("cloud system prompt includes the absolute working directory")
 	}
-	state = execute("/reviewer model independent:local").State
-	if state.Reviewer != "independent:local" {
+	state = execute("/reviewer model independent").State
+	if state.Reviewer != "independent" {
 		t.Errorf("override %s", state.Reviewer)
 	}
 	execute("/local writer")
 	if text := execute("/show privacy").Text; strings.Contains(text, "proposed actions") || strings.Contains(text, "conversation") {
 		t.Fatalf("stale cloud disclosure = %q", text)
 	}
-	if session.reviewer() != "independent:local" {
+	if session.reviewer() != "independent" {
 		t.Error("reviewer did not survive switch")
 	}
 	reset := execute("/reviewer default")
@@ -174,8 +174,8 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	}
 	execute("fresh start")
 	req = <-prompts
-	if !req.IgnoreModelMessages || len(req.Messages) != 2 || req.Messages[1].Content != "fresh start" {
-		t.Fatalf("first request after /clear includes unexpected history: %+v", req.Messages)
+	if len(req.Messages) != 2 || req.Messages[1].Content != "fresh start" {
+		t.Fatalf("the CLI sent unexpected history after /clear: %+v", req.Messages)
 	}
 	execute("/save fresh")
 	if saved := <-saves; len(saved.Messages) != 2 || saved.Messages[0].Content != "fresh start" || saved.Messages[1].Content != "ok" {
@@ -375,6 +375,54 @@ func TestTaskCommandInvocation(t *testing.T) {
 	}
 }
 
+func TestTaskLocalModelNames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req api.ShowRequest
+		if r.URL.Path != "/api/show" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			return
+		}
+		info := api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}}
+		switch req.Model {
+		case "cloud/literal", "writer:7b":
+		case "cloud/missing":
+			http.NotFound(w, r)
+			return
+		case "missing:cloud", "stub":
+			info.RemoteHost = "https://ollama.com"
+		default:
+			t.Errorf("unexpected model %q", req.Model)
+		}
+		json.NewEncoder(w).Encode(info)
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	s := taskSession{client: api.NewClient(base, server.Client()), cloudEnabled: true, off: true}
+	ctx := t.Context()
+	for _, tc := range []struct{ cmd, name string }{
+		{"/model", "cloud/literal"},
+		{"/local", "writer:7b"},
+	} {
+		if _, err := s.commandModel(ctx, tc.cmd, tc.name); err != nil {
+			t.Fatal(err)
+		}
+		if s.cloud || s.opts.Model != tc.name || s.state().Model != tc.name {
+			t.Fatalf("%s %s resolved to %q (cloud %v)", tc.cmd, tc.name, s.opts.Model, s.cloud)
+		}
+		if reviewer, err := s.resolveReviewer(ctx, tc.name); err != nil || reviewer != tc.name {
+			t.Errorf("reviewer for %q = %q, %v", tc.name, reviewer, err)
+		}
+	}
+	for _, name := range []string{"stub", "cloud/missing"} {
+		if _, err := s.commandModel(ctx, "/local", name); err == nil || s.opts.Model != "writer:7b" {
+			t.Errorf("/local %s must leave the current model unchanged", name)
+		}
+	}
+	if _, err := s.commandModel(ctx, "/model", "cloud/missing"); err != nil || s.opts.Model != "missing:cloud" || !s.cloud {
+		t.Fatalf("cloud alias resolved to %q, %v", s.opts.Model, err)
+	}
+}
+
 func TestTaskModelSystemAndThinking(t *testing.T) {
 	caps := []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}
 	controls := &model.Thinking{Values: []any{false, "none", "high", "max"}, Default: "high"}
@@ -443,7 +491,7 @@ func TestTaskModelSystemAndThinking(t *testing.T) {
 	execute("/cloud writer")
 	send("default writer:cloud", "before", 4, "none")
 	execute("/local second")
-	send("default second:local", "before", 6, "max")
+	send("default second", "before", 6, "max")
 	execute("/set system explicit")
 	execute("/model plain")
 	send("explicit", "before", 8, "")

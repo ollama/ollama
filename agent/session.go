@@ -35,16 +35,15 @@ type Session struct {
 }
 
 type RunOptions struct {
-	IgnoreModelMessages bool
-	ChatID              string
-	Model               string
-	SystemPrompt        string
-	Messages            []api.Message
-	NewMessages         []api.Message
-	Format              string
-	Options             map[string]any
-	Think               *api.ThinkValue
-	KeepAlive           *api.Duration
+	ChatID       string
+	Model        string
+	SystemPrompt string
+	Messages     []api.Message
+	NewMessages  []api.Message
+	Format       string
+	Options      map[string]any
+	Think        *api.ThinkValue
+	KeepAlive    *api.Duration
 	// SkillName injects a skill call and result before the first model request.
 	SkillName string
 	// MaxToolRounds defaults to a local limit or unlimited cloud rounds. Negative values disable the limit.
@@ -563,12 +562,11 @@ func buildChatRequest(opts RunOptions, messages []api.Message, tools api.Tools) 
 	}
 
 	req := api.ChatRequest{
-		IgnoreModelMessages: opts.IgnoreModelMessages,
-		Model:               opts.Model,
-		Messages:            requestMessages,
-		Format:              json.RawMessage(format),
-		Options:             opts.Options,
-		Think:               opts.Think,
+		Model:    opts.Model,
+		Messages: requestMessages,
+		Format:   json.RawMessage(format),
+		Options:  opts.Options,
+		Think:    opts.Think,
 	}
 	if opts.KeepAlive != nil {
 		req.KeepAlive = opts.KeepAlive

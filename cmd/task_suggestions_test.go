@@ -79,7 +79,7 @@ func TestSuggestionRequest(t *testing.T) {
 		}
 		requests <- req
 		content := "Show me how to run the tests."
-		if req.Model == "writer:local" {
+		if req.Model == "writer" {
 			content = `{"suggestion":"Show me how to run the tests."}`
 		}
 		json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Thinking: "INTERNAL", Content: content}})
@@ -98,11 +98,11 @@ func TestSuggestionRequest(t *testing.T) {
 		}
 		req := <-requests
 		wantFormat := ""
-		if model == "writer:local" {
+		if model == "writer" {
 			wantFormat = suggestionSchema
 		}
 		if req.Model != model || req.Think == nil || req.Think.Value != think || req.Options["num_predict"] != float64(budget) || len(req.Options) != 1 ||
-			string(req.Format) != wantFormat || len(req.Tools) != 0 || !req.IgnoreModelMessages || len(req.Messages) != 2 ||
+			string(req.Format) != wantFormat || len(req.Tools) != 0 || len(req.Messages) != 2 ||
 			req.Messages[0].Role != "system" || req.Messages[1].Role != "user" {
 			t.Fatalf("unexpected suggestion request: %+v", req)
 		}
@@ -121,7 +121,7 @@ func TestSuggestionRequest(t *testing.T) {
 	startup := func() string {
 		t.Helper()
 		s.cloud = false
-		local := get(s.suggestion("", ""), "writer:local", "low", 512)
+		local := get(s.suggestion("", ""), "writer", "low", 512)
 		s.cloud = true
 		cloud := get(s.suggestion("", ""), suggestionCloudModel, false, 64)
 		if local != cloud {
@@ -282,7 +282,7 @@ func TestLocalSuggestionStructuredResponse(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if req.Model != "basic:local" || string(req.Format) != suggestionSchema || len(req.Tools) != 0 ||
+				if req.Model != "basic" || string(req.Format) != suggestionSchema || len(req.Tools) != 0 ||
 					req.Think != nil || req.Options["num_predict"] != float64(64) {
 					t.Errorf("unexpected request: %+v", req)
 				}
