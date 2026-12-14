@@ -215,6 +215,7 @@ type olmo3ArgumentContext struct {
 
 type olmo3Container struct {
 	close    rune
+	values   bool
 	hasColon bool
 }
 
@@ -244,19 +245,16 @@ func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
 		switch {
 		case r == current.close:
 			c.containers = c.containers[:depth-1]
-		case r == ',':
+		case r == ',' && current.values:
 			c.valueStart, current.hasColon = true, false
-		case r == ':' && current.close == '}' && !current.hasColon:
+		case r == ':' && current.values && current.close == '}' && !current.hasColon:
 			c.valueStart, current.hasColon = true, true
 		}
-	}
-	if !valueStart {
-		return false
 	}
 	var close rune
 	switch r {
 	case '\'', '"':
-		return true
+		return valueStart
 	case '(':
 		close = ')'
 	case '[':
@@ -265,8 +263,10 @@ func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
 		close = '}'
 	}
 	if close != 0 {
-		c.containers = append(c.containers, olmo3Container{close: close})
-		c.valueStart = true
+		// The argument decoder counts nesting in bare expressions too.
+		// Only containers that start a value can introduce quoted elements.
+		c.containers = append(c.containers, olmo3Container{close: close, values: valueStart})
+		c.valueStart = valueStart
 	}
 	return false
 }

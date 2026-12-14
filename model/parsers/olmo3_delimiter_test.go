@@ -95,3 +95,20 @@ func TestOlmo3UnfinishedQuoteDoesNotEmitPartialCall(t *testing.T) {
 		}
 	}
 }
+
+func TestOlmo3BareExpressionBeforeQuotedArgument(t *testing.T) {
+	p := ParserForName("olmo3")
+	p.Init(nil, nil, nil)
+	const input = `<function_calls>say(expr=max(a), msg="use f(x=') here")</function_calls>Tail.`
+	content, _, calls, err := p.Add(input, false)
+	if err != nil || len(calls) != 1 || content != "Tail." {
+		t.Fatalf("content=%q calls=%v error=%v", content, calls, err)
+	}
+	args := calls[0].Function.Arguments
+	if expr, _ := args.Get("expr"); expr != "max(a)" {
+		t.Fatalf("expr=%#v", expr)
+	}
+	if msg, _ := args.Get("msg"); msg != "use f(x=') here" {
+		t.Fatalf("msg=%#v", msg)
+	}
+}
