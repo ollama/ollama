@@ -145,3 +145,28 @@ func TestOlmo3QuotesInsideBareExpressions(t *testing.T) {
 		}
 	}
 }
+
+func TestOlmo3BareQuoteBeforeAnotherCall(t *testing.T) {
+	const input = `<function_calls>say(text=it's)` + "\n" +
+		`say(text='a, b="c')</function_calls>Tail.`
+	p := ParserForName("olmo3")
+	p.Init(nil, nil, nil)
+	var content string
+	var calls []api.ToolCall
+	for i := range len(input) {
+		text, _, parsed, err := p.Add(input[i:i+1], false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content += text
+		calls = append(calls, parsed...)
+	}
+	if len(calls) != 2 || content != "Tail." {
+		t.Fatalf("content=%q calls=%v", content, calls)
+	}
+	for i, want := range []string{"it's", `a, b="c`} {
+		if text, _ := calls[i].Function.Arguments.Get("text"); text != want {
+			t.Fatalf("call %d: text=%#v, want %q", i, text, want)
+		}
+	}
+}

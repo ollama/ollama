@@ -222,6 +222,11 @@ type olmo3Container struct {
 }
 
 func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
+	if r == '\n' {
+		// The decoder parses one call per line.
+		*c = olmo3ArgumentContext{containers: c.containers[:0]}
+		return false
+	}
 	if c.bareQuote != 0 {
 		switch {
 		case c.bareEscaped:
@@ -258,8 +263,6 @@ func (c *olmo3ArgumentContext) startsQuote(r rune) bool {
 			c.assigned = true
 		case ',':
 			c.assigned = false
-		case ')':
-			c.inCall, c.assigned = false, false
 		}
 	} else {
 		current := &c.containers[depth-1]
