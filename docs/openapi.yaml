@@ -2034,36 +2034,26 @@ components:
           type: string
           description: Error message describing what went wrong
   responses:
-    OpenAIGenerationBadRequest:
-      description: Invalid request or unsupported model capability.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationPaymentRequired:
-      description: A paid plan or available usage credits are required for the cloud request.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
     OpenAIGenerationNotFound:
       description: The requested model was not found.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-    OpenAIGenerationRateLimited:
-      description: A cloud rate or usage limit was reached.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+          example:
+            error:
+              message: model 'example-model' not found
+              type: not_found_error
+              param: null
+              code: null
     OpenAIGenerationUnexpectedError:
       description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+          example:
+            error: 'ollama cloud is disabled: remote model is unavailable'
 paths:
   /v1/systemone:
     post:
@@ -2300,13 +2290,19 @@ paths:
 
                 data: [DONE]
         "400":
-          $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "402":
-          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+          description: Invalid request or unsupported model capability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+              example:
+                error:
+                  message: '[] is too short - ''messages'''
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "429":
-          $ref: "#/components/responses/OpenAIGenerationRateLimited"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/completions:
@@ -2364,13 +2360,19 @@ paths:
                   With `stream: true`, `data:` lines contain JSON text_completion objects.
                   Read updates from `choices[].text`. A successful stream ends with `data: [DONE]`.
         "400":
-          $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "402":
-          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+          description: Invalid request or unsupported model capability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+              example:
+                error:
+                  message: 'invalid type for ''stop'' field: float64'
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "429":
-          $ref: "#/components/responses/OpenAIGenerationRateLimited"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/responses:
@@ -2439,13 +2441,19 @@ paths:
                   `response.output_text.delta`. A `response.completed` event contains the final
                   response. A stream can report a failure with `response.failed`.
         "400":
-          $ref: "#/components/responses/OpenAIGenerationBadRequest"
-        "402":
-          $ref: "#/components/responses/OpenAIGenerationPaymentRequired"
+          description: Invalid request or unsupported model capability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIGenerationHTTPError"
+              example:
+                error:
+                  message: 'input[0]: input item missing required ''type'' field'
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        "429":
-          $ref: "#/components/responses/OpenAIGenerationRateLimited"
         default:
           $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /api/generate:
