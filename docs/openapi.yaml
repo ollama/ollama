@@ -2418,24 +2418,48 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+          example:
+            error:
+              message: audio file is empty
+              type: invalid_request_error
+              param: null
+              code: null
     OpenAIAudioModelNotFound:
       description: Model not found.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+          example:
+            error:
+              message: model "example-model" not found, try pulling it first
+              type: not_found_error
+              param: null
+              code: null
     OpenAIAudioUploadTooLarge:
       description: The multipart upload exceeds 512 MiB.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+          example:
+            error:
+              message: audio uploads are limited to 512 MB
+              type: api_error
+              param: null
+              code: null
     OpenAIAudioUnexpectedError:
       description: An Ollama error returned before the audio response starts.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+          example:
+            error:
+              message: server busy, please try again.  maximum pending requests exceeded
+              type: api_error
+              param: null
+              code: null
 paths:
   /v1/systemone:
     post:
@@ -3154,7 +3178,17 @@ paths:
                 type: string
                 format: binary
         "400":
-          $ref: "#/components/responses/OpenAIAudioBadRequest"
+          description: Invalid request or a model without the required audio capability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIAudioErrorResponse"
+              example:
+                error:
+                  message: input is required
+                  type: invalid_request_error
+                  param: null
+                  code: null
         "404":
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
         default:
