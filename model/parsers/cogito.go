@@ -125,7 +125,7 @@ func (cogitoEventToolCall) isCogitoEvent()        {}
 
 func (p *CogitoParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
-	events := p.parseEvents()
+	events := p.parseEvents(done)
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -149,13 +149,13 @@ func (p *CogitoParser) Add(s string, done bool) (content string, thinking string
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
 }
 
-func (p *CogitoParser) parseEvents() []cogitoEvent {
+func (p *CogitoParser) parseEvents(done bool) []cogitoEvent {
 	var all []cogitoEvent
 
 	keepLooping := true
 	for keepLooping {
 		var events []cogitoEvent
-		events, keepLooping = p.eat()
+		events, keepLooping = p.eat(done)
 		if len(events) > 0 {
 			all = append(all, events...)
 		}
@@ -164,7 +164,7 @@ func (p *CogitoParser) parseEvents() []cogitoEvent {
 	return all
 }
 
-func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
+func (p *CogitoParser) eat(done bool) ([]cogitoEvent, bool) {
 	var events []cogitoEvent
 	bufStr := p.buffer.String()
 	if bufStr == "" {
@@ -266,6 +266,9 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			}
 		}
 
+		if done && listEnd < 0 {
+			listEnd = deepSeekMalformedListEnd(bufStr, cogitoToolJSONFence, cogitoToolCallEndTag, cogitoToolCallsEndTag)
+		}
 		if listEnd >= 0 {
 			remaining := bufStr[listEnd+len(cogitoToolCallsEndTag):]
 			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)

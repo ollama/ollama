@@ -5,17 +5,18 @@ import (
 	"testing"
 )
 
+var deepSeekStyleToolTestCases = []struct {
+	parser  string
+	open    string
+	call    string
+	jsonEnd string
+}{
+	{"deepseek3", deepseekToolCallsBeginTag, deepseekToolCallBeginTag + "say" + deepseekToolSepTag, ""},
+	{"cogito", cogitoToolCallsBeginTag, cogitoToolCallBeginTag + "function" + cogitoToolSepTag + "say\n```json\n", "\n```"},
+}
+
 func TestDeepSeekStyleToolDelimitersInJSON(t *testing.T) {
-	tests := []struct {
-		parser  string
-		open    string
-		call    string
-		jsonEnd string
-	}{
-		{"deepseek3", deepseekToolCallsBeginTag, deepseekToolCallBeginTag + "say" + deepseekToolSepTag, ""},
-		{"cogito", cogitoToolCallsBeginTag, cogitoToolCallBeginTag + "function" + cogitoToolSepTag + "say\n```json\n", "\n```"},
-	}
-	for _, tt := range tests {
+	for _, tt := range deepSeekStyleToolTestCases {
 		t.Run(tt.parser, func(t *testing.T) {
 			want := `before "雪" ` + deepseekToolCallEndTag + ` \` + deepseekToolCallsEndTag
 			first := tt.call + `{"text":` + strconv.Quote(want) + "}" + tt.jsonEnd + deepseekToolCallEndTag
@@ -55,6 +56,50 @@ func TestDeepSeekStyleToolDelimitersInJSON(t *testing.T) {
 				chunks[i] = body[i : i+1]
 			}
 			t.Run("byte-by-byte", func(t *testing.T) { check(t, chunks) })
+		})
+	}
+}
+
+func TestDeepSeekStyleToolListRecovery(t *testing.T) {
+	const end = deepseekToolCallEndTag + deepseekToolCallsEndTag
+	for _, tt := range deepSeekStyleToolTestCases {
+		t.Run(tt.parser, func(t *testing.T) {
+			t.Run("malformed quote at EOF", func(t *testing.T) {
+				for _, tail := range []string{"Tail.", `A 3/4" bolt.`} {
+					p := ParserForName(tt.parser)
+					p.Init(nil, nil, nil)
+					input := tt.open + tt.call + `{"text":"unterminated}` + tt.jsonEnd + end + tail
+					content, _, calls, err := p.Add(input, true)
+					if err != nil || content != tail || len(calls) != 0 {
+						t.Fatalf("content=%q calls=%v error=%v, want %q and no calls", content, calls, err, tail)
+					}
+				}
+			})
+			t.Run("valid payload without wrapper", func(t *testing.T) {
+				p := ParserForName(tt.parser)
+				p.Init(nil, nil, nil)
+				input := tt.open + tt.call + `{"text":` + strconv.Quote("literal "+end+" after") + "}" + tt.jsonEnd
+				content, _, calls, err := p.Add(input, true)
+				if err != nil || content != "" || len(calls) != 0 {
+					t.Fatalf("content=%q calls=%v error=%v, want no content or calls", content, calls, err)
+				}
+			})
+			t.Run("close before incomplete call in the next list", func(t *testing.T) {
+				p := ParserForName(tt.parser)
+				p.Init(nil, nil, nil)
+				_, _, calls, err := p.Add(tt.open, false)
+				if err != nil || len(calls) != 0 {
+					t.Fatalf("initial list returned calls=%v error=%v", calls, err)
+				}
+				content, _, calls, err := p.Add(deepseekToolCallsEndTag+"Between."+tt.open+tt.call+`{"text":`, false)
+				if err != nil || content != "Between." || len(calls) != 0 {
+					t.Fatalf("between lists: content=%q calls=%v error=%v", content, calls, err)
+				}
+				_, _, calls, err = p.Add(`"second"}`+tt.jsonEnd+end, true)
+				if err != nil || len(calls) != 1 {
+					t.Fatalf("second list returned calls=%v error=%v", calls, err)
+				}
+			})
 		})
 	}
 }

@@ -1,6 +1,10 @@
 package parsers
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+	"unicode"
+)
 
 // deepSeekToolFrame scans an individual call's JSON payload for the first
 // structural closer. Its buffer may grow across chunks until the caller
@@ -18,6 +22,11 @@ func (f *deepSeekToolFrame) find(raw, callOpen, jsonHeader, callClose, listClose
 	}
 	start = open + len(callOpen)
 	callEnd, listEnd = f.ends(raw[start:], jsonHeader, callClose, listClose)
+	if callEnd < 0 {
+		if before := strings.Index(raw[:open], listClose); before >= 0 {
+			return -1, -1, before
+		}
+	}
 	if callEnd >= 0 {
 		callEnd += start
 	}
@@ -25,6 +34,31 @@ func (f *deepSeekToolFrame) find(raw, callOpen, jsonHeader, callClose, listClose
 		listEnd += start
 	}
 	return start, callEnd, listEnd
+}
+
+// When malformed JSON obscures both closers, recover following content at EOF
+// without producing a call from the malformed frame.
+func deepSeekMalformedListEnd(raw, jsonHeader, callClose, listClose string) int {
+	_, payload, ok := strings.Cut(raw, jsonHeader)
+	if !ok {
+		return -1
+	}
+	var value json.RawMessage
+	if json.NewDecoder(strings.NewReader(payload)).Decode(&value) == nil {
+		return -1
+	}
+	for from := len(raw) - len(payload); from < len(raw); {
+		at := strings.Index(raw[from:], callClose)
+		if at < 0 {
+			return -1
+		}
+		from += at + len(callClose)
+		after := strings.TrimLeftFunc(raw[from:], unicode.IsSpace)
+		if strings.HasPrefix(after, listClose) {
+			return len(raw) - len(after)
+		}
+	}
+	return -1
 }
 
 func (f *deepSeekToolFrame) ends(raw, jsonHeader, callClose, listClose string) (callEnd, listEnd int) {
