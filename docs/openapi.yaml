@@ -2588,30 +2588,32 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "402":
-          description: A paid plan or available usage credits are required for the cloud request.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+              example:
+                type: error
+                error:
+                  type: invalid_request_error
+                  message: max_tokens is required and must be positive
+                request_id: req_8d3a4f1289bc56e701d9a342
         "404":
           description: The requested model was not found.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-        "429":
-          description: A cloud rate or usage limit was reached.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+              example:
+                type: error
+                error:
+                  type: not_found_error
+                  message: model 'example-model' not found
+                request_id: req_8d3a4f1289bc56e701d9a342
         default:
           description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+              example:
+                error: 'ollama cloud is disabled: remote model is unavailable'
   /api/balance:
     get:
       summary: Balance
