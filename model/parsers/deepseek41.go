@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 )
@@ -27,9 +29,18 @@ const (
 )
 
 type DeepSeekV41Parser struct {
-	state     deepseek41ParserState
-	buffer    string
-	callIndex int
+	state      deepseek41ParserState
+	buffer     string
+	callIndex  int
+	blockCalls []api.ToolCall
+	invocation *api.ToolCall
+	parameter  *deepseek41Parameter
+}
+
+type deepseek41Parameter struct {
+	name     string
+	isString bool
+	scanFrom int
 }
 
 func (*DeepSeekV41Parser) HasToolSupport() bool     { return true }
@@ -47,8 +58,7 @@ func (p *DeepSeekV41Parser) ThinkingClose() []string {
 }
 
 func (p *DeepSeekV41Parser) Init(tools []api.Tool, lastMessage *api.Message, think *api.ThinkValue) []api.Tool {
-	p.buffer, p.callIndex = "", 0
-	p.state = deepseek41Reasoning
+	*p = DeepSeekV41Parser{state: deepseek41Reasoning}
 	if (think != nil && think.Value != nil && !think.Bool()) || (lastMessage != nil && lastMessage.Role == "assistant") {
 		p.state = deepseek41Content
 	}
@@ -93,79 +103,100 @@ func (p *DeepSeekV41Parser) Add(chunk string, done bool) (content, thinking stri
 			}
 			return content, thinking, calls, nil
 		case deepseek41Calls:
-			at := strings.Index(p.buffer, deepseek41CallsClose)
-			if at < 0 {
+			complete, err := p.consumeToolBlock()
+			if err != nil {
+				return content, thinking, calls, err
+			}
+			if !complete {
 				if done {
 					return content, thinking, calls, fmt.Errorf("incomplete DeepSeek V4.1 tool call block")
 				}
 				return content, thinking, calls, nil
 			}
-			parsed, parseErr := parseDeepSeek41Calls(p.buffer[:at], p.callIndex)
-			if parseErr != nil {
-				return content, thinking, calls, parseErr
-			}
-			calls = append(calls, parsed...)
-			p.callIndex += len(parsed)
-			p.buffer = p.buffer[at+len(deepseek41CallsClose):]
+			calls = append(calls, p.blockCalls...)
+			p.callIndex += len(p.blockCalls)
+			p.blockCalls = nil
 			p.state = deepseek41Content
 			continue
 		}
 	}
 }
 
-func parseDeepSeek41Calls(block string, firstIndex int) ([]api.ToolCall, error) {
-	var calls []api.ToolCall
-	for remaining := strings.TrimSpace(block); remaining != ""; {
-		if !strings.HasPrefix(remaining, deepseek41InvokeOpen) {
-			return nil, fmt.Errorf("invalid DeepSeek V4.1 tool invocation")
-		}
-		remaining = remaining[len(deepseek41InvokeOpen):]
-		nameEnd := strings.Index(remaining, "\">")
-		if nameEnd < 0 {
-			return nil, fmt.Errorf("incomplete DeepSeek V4.1 tool name")
-		}
-		name := remaining[:nameEnd]
-		remaining = remaining[nameEnd+2:]
-		invokeEnd := strings.Index(remaining, deepseek41InvokeEnd)
-		if invokeEnd < 0 {
-			return nil, fmt.Errorf("incomplete DeepSeek V4.1 tool invocation")
-		}
-		params := strings.TrimSpace(remaining[:invokeEnd])
-		args := api.NewToolCallFunctionArguments()
-		for params != "" {
-			if !strings.HasPrefix(params, deepseek41ParamOpen) {
-				return nil, fmt.Errorf("invalid DeepSeek V4.1 tool parameter")
+// consumeToolBlock reads one level of the grammar at a time. While a parameter
+// is open, invocation and block closing tags belong to the parameter value.
+func (p *DeepSeekV41Parser) consumeToolBlock() (bool, error) {
+	for {
+		if param := p.parameter; param != nil {
+			at := strings.Index(p.buffer[param.scanFrom:], deepseek41ParamEnd)
+			if at < 0 {
+				param.scanFrom = max(0, len(p.buffer)-len(deepseek41ParamEnd)+1)
+				return false, nil
 			}
-			params = params[len(deepseek41ParamOpen):]
-			keyEnd := strings.Index(params, "\" string=\"")
-			if keyEnd < 0 {
-				return nil, fmt.Errorf("incomplete DeepSeek V4.1 parameter name")
-			}
-			key := params[:keyEnd]
-			params = params[keyEnd+len("\" string=\""):]
-			flagEnd := strings.Index(params, "\">")
-			if flagEnd < 0 {
-				return nil, fmt.Errorf("incomplete DeepSeek V4.1 parameter type")
-			}
-			stringValue := params[:flagEnd]
-			params = params[flagEnd+2:]
-			valueEnd := strings.Index(params, deepseek41ParamEnd)
-			if valueEnd < 0 {
-				return nil, fmt.Errorf("incomplete DeepSeek V4.1 parameter value")
-			}
-			var value any = params[:valueEnd]
-			if stringValue == "false" {
-				if err := json.Unmarshal([]byte(params[:valueEnd]), &value); err != nil {
-					return nil, fmt.Errorf("DeepSeek V4.1 parameter %q: %w", key, err)
+			at += param.scanFrom
+			raw := p.buffer[:at]
+			var value any = raw
+			if !param.isString {
+				if err := json.Unmarshal([]byte(raw), &value); err != nil {
+					return false, fmt.Errorf("DeepSeek V4.1 parameter %q: %w", param.name, err)
 				}
-			} else if stringValue != "true" {
-				return nil, fmt.Errorf("invalid DeepSeek V4.1 parameter type %q", stringValue)
 			}
-			args.Set(key, value)
-			params = strings.TrimSpace(params[valueEnd+len(deepseek41ParamEnd):])
+			p.invocation.Function.Arguments.Set(param.name, value)
+			p.buffer = p.buffer[at+len(deepseek41ParamEnd):]
+			p.parameter = nil
+			continue
 		}
-		calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{Index: firstIndex + len(calls), Name: name, Arguments: args}})
-		remaining = strings.TrimSpace(remaining[invokeEnd+len(deepseek41InvokeEnd):])
+
+		p.buffer = strings.TrimLeftFunc(p.buffer, unicode.IsSpace)
+		if !utf8.FullRuneInString(p.buffer) {
+			return false, nil
+		}
+		if p.invocation == nil {
+			if after, ok := strings.CutPrefix(p.buffer, deepseek41CallsClose); ok {
+				p.buffer = after
+				return true, nil
+			}
+			if after, ok := strings.CutPrefix(p.buffer, deepseek41InvokeOpen); ok {
+				name, rest, ok := strings.Cut(after, "\">")
+				if !ok {
+					return false, nil
+				}
+				p.invocation = &api.ToolCall{Function: api.ToolCallFunction{
+					Index: p.callIndex + len(p.blockCalls), Name: name, Arguments: api.NewToolCallFunctionArguments(),
+				}}
+				p.buffer = rest
+				continue
+			}
+			if strings.HasPrefix(deepseek41CallsClose, p.buffer) || strings.HasPrefix(deepseek41InvokeOpen, p.buffer) {
+				return false, nil
+			}
+			return false, fmt.Errorf("invalid DeepSeek V4.1 tool invocation")
+		}
+
+		if after, ok := strings.CutPrefix(p.buffer, deepseek41InvokeEnd); ok {
+			p.blockCalls = append(p.blockCalls, *p.invocation)
+			p.invocation = nil
+			p.buffer = after
+			continue
+		}
+		if after, ok := strings.CutPrefix(p.buffer, deepseek41ParamOpen); ok {
+			key, afterKey, ok := strings.Cut(after, "\" string=\"")
+			if !ok {
+				return false, nil
+			}
+			flag, rest, ok := strings.Cut(afterKey, "\">")
+			if !ok {
+				return false, nil
+			}
+			if flag != "true" && flag != "false" {
+				return false, fmt.Errorf("invalid DeepSeek V4.1 parameter type %q", flag)
+			}
+			p.parameter = &deepseek41Parameter{name: key, isString: flag == "true"}
+			p.buffer = rest
+			continue
+		}
+		if strings.HasPrefix(deepseek41InvokeEnd, p.buffer) || strings.HasPrefix(deepseek41ParamOpen, p.buffer) {
+			return false, nil
+		}
+		return false, fmt.Errorf("invalid DeepSeek V4.1 tool parameter")
 	}
-	return calls, nil
 }

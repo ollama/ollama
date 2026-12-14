@@ -60,6 +60,67 @@ func equalDeepSeek41JSON(a, b any) bool {
 	return errX == nil && errY == nil && string(x) == string(y)
 }
 
+func TestDeepSeekV41OuterMarkersInParameter(t *testing.T) {
+	const text = "before </｜DSML｜ invoke> and </｜DSML｜ calls> after"
+	const block = "<｜DSML｜ calls>\u3000" +
+		"<｜DSML｜ invoke name=\"say\">" +
+		"<｜DSML｜ parameter name=\"text\" string=\"true\">" + text + "</｜DSML｜ parameter>" +
+		"<｜DSML｜ parameter name=\"filters\" string=\"false\">{\"text\":\"" + text + "\"}</｜DSML｜ parameter>" +
+		"</｜DSML｜ invoke>" +
+		"<｜DSML｜ invoke name=\"next\"></｜DSML｜ invoke>"
+	const closing = "</｜DSML｜ calls>"
+	const input = "Lead." + block + closing + "Tail."
+	think := &api.ThinkValue{Value: false}
+	check := func(t *testing.T, chunks []string) {
+		t.Helper()
+		p := &DeepSeekV41Parser{}
+		p.Init(nil, nil, think)
+		var content string
+		var calls []api.ToolCall
+		for i, chunk := range chunks {
+			got, thought, parsed, err := p.Add(chunk, i == len(chunks)-1)
+			if err != nil || thought != "" {
+				t.Fatalf("chunk %d: thinking=%q error=%v", i, thought, err)
+			}
+			content += got
+			if len(parsed) != 0 && len(parsed) != 2 {
+				t.Fatalf("chunk %d emitted part of the block: %v", i, parsed)
+			}
+			calls = append(calls, parsed...)
+		}
+		if content != "Lead.Tail." || len(calls) != 2 {
+			t.Fatalf("content=%q calls=%v", content, calls)
+		}
+		first, second := calls[0].Function, calls[1].Function
+		if first.Name != "say" || first.Index != 0 || second.Name != "next" || second.Index != 1 {
+			t.Fatalf("calls=%+v", calls)
+		}
+		if got, _ := first.Arguments.Get("text"); got != text {
+			t.Fatalf("text=%#v, want %q", got, text)
+		}
+		if got, _ := first.Arguments.Get("filters"); !equalDeepSeek41JSON(got, map[string]any{"text": text}) {
+			t.Fatalf("filters=%#v", got)
+		}
+	}
+	for split := 0; split <= len(input); split++ {
+		check(t, []string{input[:split], input[split:]})
+	}
+	chunks := make([]string, len(input)+1)
+	for i := range len(input) {
+		chunks[i] = input[i : i+1]
+	}
+	check(t, chunks)
+
+	p := &DeepSeekV41Parser{}
+	p.Init(nil, nil, think)
+	if _, _, calls, err := p.Add(block, false); err != nil || len(calls) != 0 {
+		t.Fatalf("incomplete block emitted calls=%v error=%v", calls, err)
+	}
+	if _, _, calls, err := p.Add("", true); err == nil || len(calls) != 0 {
+		t.Fatalf("incomplete block at EOF returned calls=%v error=%v", calls, err)
+	}
+}
+
 func TestDeepSeekV41ParserChatAndIncompleteCall(t *testing.T) {
 	p := &DeepSeekV41Parser{}
 	p.Init(nil, nil, &api.ThinkValue{Value: false})
