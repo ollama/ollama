@@ -832,12 +832,12 @@ func orderParallelResults(input []Message) []Message {
 	out := input
 	cloned := false
 	for i, msg := range input {
-		if msg.Role != "assistant" || len(msg.ToolCalls) < 2 {
+		if !strings.EqualFold(msg.Role, "assistant") || len(msg.ToolCalls) < 2 {
 			continue
 		}
 		start := i + 1
 		end := start
-		for end < len(input) && input[end].Role == "tool" {
+		for end < len(input) && strings.EqualFold(input[end].Role, "tool") {
 			end++
 		}
 		if end-start != len(msg.ToolCalls) {

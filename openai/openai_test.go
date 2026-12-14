@@ -1514,6 +1514,16 @@ func TestFromChatRequestParallelToolTurns(t *testing.T) {
 		t.Errorf("tool results (-want +got):\n%s", diff)
 	}
 
+	t.Run("mixed case roles", func(t *testing.T) {
+		assistant, result := first, b
+		assistant.Role = "Assistant"
+		result.Role = "TOOL"
+		got := orderParallelResults([]Message{assistant, result, a})
+		if diff := cmp.Diff([]Message{assistant, a, result}, got); diff != "" {
+			t.Errorf("message order (-want +got):\n%s", diff)
+		}
+	})
+
 	for name, messages := range map[string][]Message{
 		"incomplete":        {{Role: "assistant", ToolCalls: append(first.ToolCalls, call("c", "date"))}, b, a},
 		"duplicate calls":   {{Role: "assistant", ToolCalls: []ToolCall{call("a", "one"), call("a", "two")}}, b, a},
