@@ -1811,6 +1811,25 @@ func TestGemma4RendererMatchesJinja2ExpandedParity(t *testing.T) {
 			think: thinkTrue(),
 		},
 		{
+			name:     "schema_keywords_as_property_names",
+			messages: []api.Message{{Role: "user", Content: "Define fields"}},
+			tools: []api.Tool{{Type: "function", Function: api.ToolFunction{
+				Name:        "define",
+				Description: "Define fields",
+				Parameters: api.ToolFunctionParameters{
+					Type:     "object",
+					Required: []string{"type"},
+					Properties: propsMap(`{
+						"type": {"type": "string"},
+						"properties": {"type": "object", "properties": {"description": {"type": "string"}}},
+						"fields": {"type": "array", "items": {"type": "object", "properties": {
+							"required": {"type": "boolean"}, "nullable": {"type": "boolean"}
+						}}}
+					}`),
+				},
+			}}},
+		},
+		{
 			name: "array_items_object_with_required",
 			messages: []api.Message{
 				{Role: "user", Content: "Upsert entries"},
@@ -2130,6 +2149,7 @@ func TestGemma4RendererNullable(t *testing.T) {
 	var tool api.Tool
 	if err := json.Unmarshal([]byte(`{"type":"function","function":{"name":"find","parameters":{"type":"object","properties":{
 		"note":{"type":"string","nullable":true},
+		"nullable":{"type":"boolean"},
 		"venue":{"type":"object","properties":{"city":{"type":"string","nullable":true}}}
 	}}}}`), &tool); err != nil {
 		t.Fatal(err)
@@ -2139,5 +2159,5 @@ func TestGemma4RendererNullable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assert.Contains(t, rendered, `properties:{note:{nullable:true,type:<|"|>STRING<|"|>},venue:{properties:{city:{nullable:true,type:<|"|>STRING<|"|>}},type:<|"|>OBJECT<|"|>}}`)
+	assert.Contains(t, rendered, `properties:{note:{nullable:true,type:<|"|>STRING<|"|>},nullable:{type:<|"|>BOOLEAN<|"|>},venue:{properties:{city:{nullable:true,type:<|"|>STRING<|"|>}},type:<|"|>OBJECT<|"|>}}`)
 }
