@@ -111,9 +111,10 @@ func TestRelativePrefillTileRowsExact(t *testing.T) {
 		}
 		const scale = 0.08838834624319813
 		check := func(queries, keys, window int) {
-			for _, rows := range []int{24, 32} {
+			for _, c := range []struct{ rows, heads int }{{24, miniHeads}, {32, miniHeads}, {24, smallHeads}, {32, smallHeads}} {
+				rows := c.rows
 				mlx.Scoped(func() {
-					q, k, v, table, sink := relativeAttentionTestInputs(queries+3, keys, 24, 8, 128, 1024)
+					q, k, v, table, sink := relativeAttentionTestInputs(queries+3, keys, c.heads, inkling2KVHeads, 128, 1024)
 					q = q.AsType(mlx.DTypeFloat32)
 					crop := func(x *mlx.Array) *mlx.Array {
 						return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(3, queries+3), mlx.Slice())
@@ -122,10 +123,10 @@ func TestRelativePrefillTileRowsExact(t *testing.T) {
 					want := relativeAttentionPrefillRows(16, q, k, v, table, sink, 0, window, scale)
 					got := relativeAttentionPrefillRows(rows, q, k, v, table, sink, 0, window, scale)
 					if want == nil || got == nil {
-						t.Fatalf("rows %d queries %d keys %d window %d: want=%v got=%v", rows, queries, keys, window, want != nil, got != nil)
+						t.Fatalf("heads %d rows %d queries %d keys %d window %d: want=%v got=%v", c.heads, rows, queries, keys, window, want != nil, got != nil)
 					}
 					if err := requireExact("wide tile", mlx.Contiguous(got, false), mlx.Contiguous(want, false)); err != nil {
-						t.Errorf("rows %d queries %d keys %d window %d: %v", rows, queries, keys, window, err)
+						t.Errorf("heads %d rows %d queries %d keys %d window %d: %v", c.heads, rows, queries, keys, window, err)
 					}
 				})
 			}
@@ -156,67 +157,69 @@ func TestRelativeProfileInlineBiasExact(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		const heads, kvHeads, width, relDim, distances = 24, 8, 128, 16, 1024
-		stride := heads*(2*width+relDim+1) + 2*kvHeads*width
-		projection := leverUniform(8, relDim, distances).AsType(mlx.DTypeBFloat16)
-		mlx.Eval(projection)
-		for _, tokens := range []int{64, 100, 33, 9} {
-			for _, withTau := range []bool{false, true} {
-				mlx.Scoped(func() {
-					source := leverUniform(9, 1, tokens, stride).AsType(mlx.DTypeBFloat16)
-					k := leverUniform(10, 1, tokens, kvHeads*width).AsType(mlx.DTypeBFloat16)
-					v := leverUniform(11, 1, tokens, kvHeads*width).AsType(mlx.DTypeBFloat16)
-					queryScale := leverUniform(12, heads*width)
-					relativeScale := leverUniform(13, heads*relDim)
-					var tau *mlx.Array
-					if withTau {
-						tau = leverUniform(14, 1, tokens)
-					}
-					want := make([]*mlx.Array, 5)
-					want[0], want[1], want[2], want[3], want[4] = relativeAttentionInputs(source, k, v, queryScale, relativeScale,
-						projection, tau, heads, kvHeads, 22.627417, 8.0, 1e-6)
-					got := make([]*mlx.Array, 5)
-					got[0], got[1], got[2], got[3], got[4] = relativeAttentionProfile(source, k, v, queryScale, relativeScale,
-						projection, tau, heads, kvHeads, 22.627417, 8.0, 1e-6)
-					if want[0] == nil || got[0] == nil {
-						t.Fatalf("tokens %d: table=%v profile=%v", tokens, want[0] != nil, got[0] != nil)
-					}
-					got[3] = relativeTableFromProfile(got[3], projection)
-					for i, name := range []string{"q", "k", "v", "table from profile", "sink"} {
-						if err := requireExact(fmt.Sprintf("tokens=%d tau=%v %s", tokens, withTau, name),
-							mlx.Contiguous(got[i], false), mlx.Contiguous(want[i], false)); err != nil {
+		const kvHeads, width, relDim, distances = inkling2KVHeads, 128, 16, 1024
+		for _, heads := range []int{miniHeads, smallHeads} {
+			stride := heads*(2*width+relDim+1) + 2*kvHeads*width
+			projection := leverUniform(8, relDim, distances).AsType(mlx.DTypeBFloat16)
+			mlx.Eval(projection)
+			for _, tokens := range []int{64, 100, 33, 9} {
+				for _, withTau := range []bool{false, true} {
+					mlx.Scoped(func() {
+						source := leverUniform(9, 1, tokens, stride).AsType(mlx.DTypeBFloat16)
+						k := leverUniform(10, 1, tokens, kvHeads*width).AsType(mlx.DTypeBFloat16)
+						v := leverUniform(11, 1, tokens, kvHeads*width).AsType(mlx.DTypeBFloat16)
+						queryScale := leverUniform(12, heads*width)
+						relativeScale := leverUniform(13, heads*relDim)
+						var tau *mlx.Array
+						if withTau {
+							tau = leverUniform(14, 1, tokens)
+						}
+						want := make([]*mlx.Array, 5)
+						want[0], want[1], want[2], want[3], want[4] = relativeAttentionInputs(source, k, v, queryScale, relativeScale,
+							projection, tau, heads, kvHeads, 22.627417, 8.0, 1e-6)
+						got := make([]*mlx.Array, 5)
+						got[0], got[1], got[2], got[3], got[4] = relativeAttentionProfile(source, k, v, queryScale, relativeScale,
+							projection, tau, heads, kvHeads, 22.627417, 8.0, 1e-6)
+						if want[0] == nil || got[0] == nil {
+							t.Fatalf("tokens %d: table=%v profile=%v", tokens, want[0] != nil, got[0] != nil)
+						}
+						got[3] = relativeTableFromProfile(got[3], projection)
+						for i, name := range []string{"q", "k", "v", "table from profile", "sink"} {
+							if err := requireExact(fmt.Sprintf("tokens=%d tau=%v %s", tokens, withTau, name),
+								mlx.Contiguous(got[i], false), mlx.Contiguous(want[i], false)); err != nil {
+								t.Error(err)
+							}
+						}
+					})
+				}
+			}
+			if !mlx.HasMetalTensorOps() {
+				continue
+			}
+			const scale = 0.08838834624319813
+			projectionT := transposedPositionProjection(projection)
+			check := func(queries, keys, window int) {
+				for _, rows := range []int{16, 32} {
+					mlx.Scoped(func() {
+						q := leverUniform(15, 1, heads, queries, width)
+						kk := leverUniform(16, 1, kvHeads, keys, width).AsType(mlx.DTypeBFloat16)
+						vv := leverUniform(17, 1, kvHeads, keys, width).AsType(mlx.DTypeBFloat16)
+						profile := mlx.MulScalar(leverUniform(18, 1, heads, queries, relDim), 4).AsType(mlx.DTypeBFloat16)
+						sink := leverUniform(19, 1, heads, queries, 1).AsType(mlx.DTypeBFloat16)
+						table := relativeTableFromProfile(profile, projection)
+						want := relativeAttentionPrefillRows(16, q, kk, vv, table, sink, 0, window, scale)
+						got := relativeAttentionPrefillCore(rows, true, q, kk, vv, profile, projectionT, sink, 0, window, scale)
+						if want == nil || got == nil {
+							t.Fatalf("rows %d queries %d keys %d window %d: want=%v got=%v", rows, queries, keys, window, want != nil, got != nil)
+						}
+						if err := requireExact(fmt.Sprintf("inline rows=%d queries=%d keys=%d window=%d", rows, queries, keys, window),
+							mlx.Contiguous(got, false), mlx.Contiguous(want, false)); err != nil {
 							t.Error(err)
 						}
-					}
-				})
+					})
+				}
 			}
+			relativePrefillTileShapes(check)
 		}
-		if !mlx.HasMetalTensorOps() {
-			return
-		}
-		const scale = 0.08838834624319813
-		projectionT := transposedPositionProjection(projection)
-		check := func(queries, keys, window int) {
-			for _, rows := range []int{16, 32} {
-				mlx.Scoped(func() {
-					q := leverUniform(15, 1, heads, queries, width)
-					kk := leverUniform(16, 1, kvHeads, keys, width).AsType(mlx.DTypeBFloat16)
-					vv := leverUniform(17, 1, kvHeads, keys, width).AsType(mlx.DTypeBFloat16)
-					profile := mlx.MulScalar(leverUniform(18, 1, heads, queries, relDim), 4).AsType(mlx.DTypeBFloat16)
-					sink := leverUniform(19, 1, heads, queries, 1).AsType(mlx.DTypeBFloat16)
-					table := relativeTableFromProfile(profile, projection)
-					want := relativeAttentionPrefillRows(16, q, kk, vv, table, sink, 0, window, scale)
-					got := relativeAttentionPrefillCore(rows, true, q, kk, vv, profile, projectionT, sink, 0, window, scale)
-					if want == nil || got == nil {
-						t.Fatalf("rows %d queries %d keys %d window %d: want=%v got=%v", rows, queries, keys, window, want != nil, got != nil)
-					}
-					if err := requireExact(fmt.Sprintf("inline rows=%d queries=%d keys=%d window=%d", rows, queries, keys, window),
-						mlx.Contiguous(got, false), mlx.Contiguous(want, false)); err != nil {
-						t.Error(err)
-					}
-				})
-			}
-		}
-		relativePrefillTileShapes(check)
 	})
 }
