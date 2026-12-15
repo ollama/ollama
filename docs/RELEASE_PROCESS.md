@@ -33,6 +33,23 @@
 - **定位与策略**：
   - `latest-preview` 始终标记为 **Pre-release**（不会抢占正式版 Latest 位置），每次更新会强制移动同名 Tag 到目标 Commit 并覆盖全部附件。
   - **正式版本号**（`vX.Y.Z-kirin-x90` / `vX.Y.Z-harmonyos-arm64`）一旦公开发布后遵循**只增不改**原则（修复问题请递增版本号，或在发布前先用 Draft 草稿核对无误后再 Publish）。
+- **一键本地安装 `.app` 签发脚本（API 26.0.1 `installer` 模式）**：
+  鸿蒙 PC 本地侧载安装（[官方指导](https://developer.huawei.com/consumer/cn/doc/doccenter-getting-started/local-app-install)）要求使用 **API 26.0.1+** 工具链（`app_packing_tool.jar --mode installer` 生成 `manifest.json` + `Contents/<bundleName>/entry-default.hap` 结构，`hap-sign-tool.jar` 开启 `-signCode 1 -permSign 1`），并用 **Developer ID Release** 证书签发。仓库内置了 [sign_local_installer.py](../harmonyos/tools/sign_local_installer.py)（密码通过环境变量 `HO_SIGN_PWD` 传入，证书保存在代码仓外）：
+  ```bash
+  CLT=/path/to/command-line-tools-26.0.1.450
+  HO_SIGN_PWD='<keystore-password>' python3 harmonyos/tools/sign_local_installer.py \
+    --hap /tmp/release-ho-ollama/packaged/ollama.hap \
+    --sdk-toolchains "$CLT/sdk/default/openharmony/toolchains/lib" \
+    --java "$CLT/tool/jre/bin/java" \
+    --keystore /path/outside-repo/signing/ho-ollama/ho-ollama.p12 \
+    --key-alias ho-ollama \
+    --cert /path/outside-repo/signing/ho-ollama/ho-ollama-developer-id.cer \
+    --profile /path/outside-repo/signing/ho-ollama/ho-ollama-developer-id-profileRelease.p7b \
+    --out-dir /tmp/release-signed \
+    --prefix ollama-harmonyos-arm64
+  ```
+  *注：GitHub Releases 服务端禁止直接上传 `.app` 后缀（返回 HTTP 422），上传到 GitHub Releases 时以无损 `ZIP_STORED` 封装为 `.app.zip`；用户下载解压即得原始 `.app`。*
+
 - **一键覆盖脚本（零外部依赖，无需安装 `gh` CLI）**：
   仓库内置了 [publish_preview_release.py](../harmonyos/tools/publish_preview_release.py)，自动读取 `GITHUB_TOKEN`/`GH_TOKEN` 或本地 `git credential` 完成强推 Tag + 更新 Pre-release + 清理旧附件 + 上传新附件：
   ```bash

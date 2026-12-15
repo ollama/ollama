@@ -3,7 +3,7 @@
     "products": [
       {
         "name": "default",
-        "compileSdkVersion": "6.1.0(23)",
+        "compileSdkVersion": "26.0.1",
         "compatibleSdkVersion": "6.1.0(23)",
         "runtimeOS": "HarmonyOS"
       }
