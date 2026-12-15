@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/model"
 )
 
 // The methods below let a DFlash draft (model/dflash) run on this target.
@@ -57,4 +58,23 @@ func (m *targetModel) SetDraftSelectorTopK(topK int) {
 // adaptive prefix.
 func (m *targetModel) AdaptiveDraftDepth() bool {
 	return false
+}
+
+// DraftAttentionKeyBucket reduces the number of CUDA graph shapes the
+// Inkling draft uses on Spark. Keep the tuned range specific to this draft.
+func (*targetModel) DraftAttentionKeyBucket(shape model.DraftAttentionShape) (minKeys, multiple int) {
+	if shape != (model.DraftAttentionShape{
+		HiddenSize: 2304, Layers: 5, QueryHeads: 32, KVHeads: 8,
+		HeadDim: 128, SlidingWindow: 2048, BlockSize: 8,
+	}) || !mlx.CUDAIsAvailable() || mlx.MetalIsAvailable() || mlx.KernelArchitecture() != "sm_121" {
+		return 0, 0
+	}
+	return 128, 256
+}
+
+// PreferPlainDecodeBatch opts this target into ordinary shared decode when
+// fixed-depth DFlash verification costs more than ordinary decoding on Spark.
+// Its isolated request path keeps the fixed draft and confidence cut.
+func (*targetModel) PreferPlainDecodeBatch() bool {
+	return mlx.KernelArchitecture() == "sm_121"
 }

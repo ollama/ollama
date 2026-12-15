@@ -9,7 +9,7 @@ import (
 // rmsNormRoundBF16 normalizes the last axis of x in FP32, applies an optional
 // FP32 weight and rounds once to BF16. It matches RMSNormFn on an FP32 copy
 // of x followed by a cast, without materializing either intermediate.
-// It returns nil when the Metal kernel cannot run.
+// It returns nil if the custom kernel cannot run.
 func rmsNormRoundBF16(x, weight *mlx.Array, eps float32) *mlx.Array {
 	return rmsNormRound(x, nil, weight, eps)
 }
@@ -24,7 +24,8 @@ func rmsNormPairRoundBF16(a, b *mlx.Array, eps float32) *mlx.Array {
 }
 
 func rmsNormRound(a, b, weight *mlx.Array, eps float32) *mlx.Array {
-	if !mlx.MetalIsAvailable() || a == nil || a.NumDims() == 0 {
+	useCUDA := mlx.CUDAIsAvailable()
+	if (!mlx.MetalIsAvailable() && !useCUDA) || a == nil || a.NumDims() == 0 {
 		return nil
 	}
 	width := a.Dim(-1)
@@ -60,12 +61,27 @@ func rmsNormRound(a, b, weight *mlx.Array, eps float32) *mlx.Array {
 	}
 	shape[len(shape)-1] = int32(sources * width)
 	threads := (width/8 + 31) / 32 * 32
-	out, ok := rmsNormRoundKernel.ApplyMetal(mlx.KernelLaunch{
+	launch := mlx.KernelLaunch{
 		Inputs:  []*mlx.Array{a, second, w},
 		Ints:    []mlx.KernelIntArg{{Name: "Width", Value: width}, {Name: "Sources", Value: sources}, {Name: "HasWeight", Value: hasWeight}, {Name: "EpsBits", Value: int(math.Float32bits(eps))}},
 		Outputs: []mlx.KernelOutput{{Name: "rms_norm_round", Shape: shape, DType: mlx.DTypeBFloat16}},
 		Grid:    [3]int{threads, rows, sources}, ThreadGroup: [3]int{threads, 1, 1},
-	})
+	}
+	var (
+		out []*mlx.Array
+		ok  bool
+	)
+	if useCUDA {
+		// Include the input dtypes in the CUDA kernel's compilation key.
+		launch.DTypes = []mlx.KernelDTypeArg{
+			{Name: "T", DType: mlx.DTypeBFloat16},
+			{Name: "In0", DType: a.DType()},
+			{Name: "In1", DType: second.DType()},
+		}
+		out, ok = rmsNormRoundKernel.ApplyCUDA(launch)
+	} else {
+		out, ok = rmsNormRoundKernel.ApplyMetal(launch)
+	}
 	if !ok {
 		return nil
 	}
@@ -102,6 +118,39 @@ for (uint i = 0; i < 8; ++i) {
     float y = v[i] * inv;
     if (HasWeight) y = float(weight[t * 8 + i]) * y;
     out[dst + i] = bfloat(y);
+}
+`},
+	CUDA: mlx.KernelSource{Source: `
+const int groups = (Width / 8 + 31) / 32;
+const int t = threadIdx.x;
+const int row = blockIdx.y;
+const int source = blockIdx.z;
+const int lane = threadIdx.x % 32;
+const int warp = threadIdx.x / 32;
+bool active = t * 8 < Width;
+size_t at = (size_t)row * Width + t * 8;
+float v[8];
+float sum = 0.0f;
+#pragma unroll
+for (int i = 0; i < 8; ++i) {
+    v[i] = !active ? 0.0f : (source == 0 ? (float)x0[at + i] : (float)x1[at + i]);
+    sum += v[i] * v[i];
+}
+__shared__ float partial[groups];
+#pragma unroll
+for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+if (lane == 0) partial[warp] = sum;
+__syncthreads();
+float total = 0.0f;
+for (int g = 0; g < groups; ++g) total += partial[g];
+float inv = rsqrtf(total / (float)Width + __uint_as_float(EpsBits));
+if (!active) return;
+size_t dst = ((size_t)row * Sources + source) * Width + t * 8;
+#pragma unroll
+for (int i = 0; i < 8; ++i) {
+    float y = v[i] * inv;
+    if (HasWeight) y = (float)weight[t * 8 + i] * y;
+    out[dst + i] = static_cast<T>(y);
 }
 `},
 })

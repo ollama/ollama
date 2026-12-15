@@ -53,6 +53,8 @@ type Config struct {
 	LayerTypes        []string
 	NoRoPELayers      []int
 
+	draftAttentionBucket draftAttentionBucket
+
 	BlockSize      int
 	MaskTokenID    int32
 	VocabSize      int32
@@ -831,7 +833,13 @@ func (a *Attention) Forward(x, ctxK, ctxV *mlx.Array, c cache.Layer, bb *batch.B
 	// writes would force a wrapped rotating cache to copy its window out.
 	hist := c.(cache.Attention).Update(bb, k, v)
 
-	out := nn.ScaledDotProductAttention(bb, q, cfg.Scale, nn.WithKVHistory(hist), nn.WithMask(mask))
+	var out *mlx.Array
+	if cfg.draftAttentionBucket.multiple != 0 {
+		out = bucketedDraftAttention(cfg, bb, q, hist, mask)
+	}
+	if out == nil {
+		out = nn.ScaledDotProductAttention(bb, q, cfg.Scale, nn.WithKVHistory(hist), nn.WithMask(mask))
+	}
 	if a.GProj != nil {
 		// Per-head softplus output gate, applied before the head merge.
 		gate := mlx.ExpandDims(mlx.SoftplusF32(a.GProj.Forward(x)), -1)

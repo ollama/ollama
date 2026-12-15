@@ -16,8 +16,12 @@ const shortTargetRows = 8
 // batch cannot change the kernel either. Larger prefill forwards keep the
 // usual projection path.
 func projectTarget(projection *nn.Linear, x *mlx.Array) *mlx.Array {
+	return projectTargetWithFallback(projection, x, projection.Forward)
+}
+
+func projectTargetWithFallback(projection *nn.Linear, x *mlx.Array, fallback func(*mlx.Array) *mlx.Array) *mlx.Array {
 	if x.NumDims() != 3 || x.Dim(1) > shortTargetRows || x.Dim(0)*x.Dim(1) == 0 {
-		return projection.Forward(x)
+		return fallback(x)
 	}
 	return projectTiles(x, func(tile *mlx.Array, n int) *mlx.Array {
 		if projection.Bias == nil {
@@ -28,7 +32,7 @@ func projectTarget(projection *nn.Linear, x *mlx.Array) *mlx.Array {
 		if n < shortTargetRows {
 			tile = mlx.PadConstant(tile, []int{0}, []int{0}, []int{shortTargetRows - n})
 		}
-		result := projection.Forward(tile)
+		result := fallback(tile)
 		if n < shortTargetRows {
 			result = result.Slice(mlx.Slice(0, n), mlx.Slice())
 		}

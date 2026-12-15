@@ -62,15 +62,21 @@ func requireAbsolute(label string, got, want *mlx.Array, tol float64) error {
 }
 
 // requireRelative compares arrays of the same shape within rel times max|want|,
-// reading views in logical order. NaN in either array fails.
+// reading views in logical order. Both arrays must be nonempty and finite.
 func requireRelative(label string, got, want *mlx.Array, rel float64) error {
 	if !slices.Equal(got.Dims(), want.Dims()) {
 		return fmt.Errorf("%s shape = %v, want %v", label, got.Dims(), want.Dims())
+	}
+	if want.Size() == 0 {
+		return fmt.Errorf("%s: cannot compare empty arrays", label)
 	}
 	got, want = mlx.Contiguous(got.AsType(mlx.DTypeFloat32), false), mlx.Contiguous(want.AsType(mlx.DTypeFloat32), false)
 	scale := 0.0
 	for _, v := range want.Floats() {
 		scale = max(scale, math.Abs(float64(v))) // max propagates NaN
+	}
+	if math.IsNaN(scale) || math.IsInf(scale, 0) {
+		return fmt.Errorf("%s: reference contains nonfinite values", label)
 	}
 	return requireAbsolute(label, got, want, rel*scale)
 }
@@ -103,6 +109,8 @@ func TestRequireRelative(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		nan := float32(math.NaN())
 		want := mlx.FromValues([]float32{1, -2, 3, 4}, 2, 2)
+		inf := mlx.FromValues([]float32{1, float32(math.Inf(1)), 3, 4}, 2, 2)
+		empty := mlx.Zeros(mlx.DTypeFloat32, 0)
 		for _, tc := range []struct {
 			name string
 			got  *mlx.Array
@@ -121,6 +129,9 @@ func TestRequireRelative(t *testing.T) {
 		}{
 			{"nan_got", mlx.FromValues([]float32{1, nan, 3, 4}, 2, 2), want},
 			{"nan_want", want, mlx.FromValues([]float32{1, nan, 3, 4}, 2, 2)},
+			{"inf_got", inf, want},
+			{"inf_want", want, inf},
+			{"empty", empty, empty},
 			{"broadcast", mlx.FromValues([]float32{1, -2}, 2), want},
 			{"shape", mlx.FromValues([]float32{1, -2, 3, 4}, 4), want},
 			{"beyond", mlx.FromValues([]float32{1, -2, 3, 4.05}, 2, 2), want},

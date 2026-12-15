@@ -54,14 +54,22 @@ func (in gateUpInputs) eager() *mlx.Array {
 }
 
 func TestNVFP4SwiGLUQuantize(t *testing.T) {
-	for _, tc := range []struct{ rows, topK int }{{2, 8}, {16, 1}} {
-		t.Run(fmt.Sprintf("rows%d/top%d", tc.rows, tc.topK), func(t *testing.T) {
+	for _, tc := range []struct {
+		rows, topK int
+		input      mlx.DType
+	}{
+		{2, 8, mlx.DTypeFloat32},
+		{2, 8, mlx.DTypeBFloat16},
+		{16, 1, mlx.DTypeFloat32},
+	} {
+		t.Run(fmt.Sprintf("rows%d/top%d/%v", tc.rows, tc.topK, tc.input), func(t *testing.T) {
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				mlx.Scoped(func() {
-					if !mlx.MetalIsAvailable() {
-						t.Skip("Metal epilogue required")
+					if !mlx.MetalIsAvailable() && !mlx.CUDAIsAvailable() {
+						t.Skip("GPU epilogue required")
 					}
 					in := gateUpInputsFor(tc.rows, tc.topK)
+					in.inner = in.inner.AsType(tc.input)
 					wantValues, wantMax := mlx.QuantizeNVFP4Activation4Over6(in.eager(), nvfp4ActivationDenominator)
 					inner := in.inner.Reshape(tc.rows*tc.topK, 2304)
 					values, maxima := nvfp4SwiGLUQuantize(inner, in.xmax, in.wmax, in.denominator, in.ids.Reshape(-1),
@@ -93,6 +101,27 @@ func TestNVFP4SwiGLUQuantize(t *testing.T) {
 	}
 }
 
+func TestNVFP4SwiGLUQuantizeDeclinesTallCUDAGrid(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.CUDAIsAvailable() {
+			t.Skip("requires CUDA")
+		}
+		// Verify the hardware boundary independently of the production guard.
+		const routes = 65536
+		inner := mlx.Zeros(mlx.DTypeFloat32, routes, 32)
+		xmax := mlx.Zeros(mlx.DTypeFloat32, routes)
+		maxima := mlx.Zeros(mlx.DTypeFloat32, 1)
+		denominator := mlx.FromValue(float32(nvfp4ActivationDenominator))
+		ids := mlx.Zeros(mlx.DTypeUint32, routes)
+		scores := mlx.Zeros(mlx.DTypeFloat32, routes)
+		values, amax := nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores,
+			1, 4, 25, nvfp4ActivationDenominator, mlx.DTypeFloat32)
+		if values != nil || amax != nil {
+			t.Fatal("selected the CUDA epilogue beyond the grid height limit")
+		}
+	})
+}
+
 func TestGateUpFloatBank(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
@@ -101,7 +130,7 @@ func TestGateUpFloatBank(t *testing.T) {
 			flat := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 2, 64), 1)
 			ids := mlx.FromValues([]uint32{1, 0}, 2, 1)
 			scores := mlx.FromValues([]float32{0.25, 0.75}, 2, 1)
-			got := e.gateUpInput(flat, ids, scores)
+			got := e.gateUpInput(flat, ids, nil, scores, false)
 			pair := mlx.GatherMM(flat.Reshape(2, 1, 1, 64), weight.Transpose(0, 2, 1), nil, ids, false)
 			gate, up := splitGateUp(pair)
 			want := weightedSwiGLU(gate, up, scores, 2, 7, mlx.DTypeFloat32)
@@ -109,5 +138,24 @@ func TestGateUpFloatBank(t *testing.T) {
 				t.Error("float bank changed on the existing GatherMM route")
 			}
 		})
+	})
+}
+
+func TestWeightedSwiGLUModelCaps(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.CUDAIsAvailable() {
+			t.Skip("requires CUDA")
+		}
+		gate := mlx.FromValues([]float32{-4, 0, 1, 10, 2, -8, 7, 3}, 2, 1, 1, 4)
+		up := mlx.FromValues([]float32{3, -5, 9, 2, -12, 0, 1, 4}, 2, 1, 1, 4)
+		scores := mlx.FromValues([]float32{0.25, 0.75}, 2, 1)
+		for _, caps := range [][2]float32{{2, 7}, {4, 25}, {0, 7}, {2, 0}} {
+			got := weightedSwiGLU(gate, up, scores, caps[0], caps[1], mlx.DTypeBFloat16)
+			want := weightedSwiGLUGraph(gate, up, scores, caps[0], caps[1], mlx.DTypeBFloat16)
+			actual, expected := got.AsType(mlx.DTypeFloat32).Floats(), want.AsType(mlx.DTypeFloat32).Floats()
+			if got.DType() != want.DType() || !slices.Equal(actual, expected) {
+				t.Errorf("caps %v: got %v, want %v", caps, actual, expected)
+			}
+		}
 	})
 }

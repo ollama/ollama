@@ -34,14 +34,18 @@ inline float expert_swiglu(float gate, float up, float scale, float score, float
 // and round to BF16 again before the 4-over-6
 // quantization of QuantizeNVFP4Activation4Over6. It returns the reconstructed
 // values [routes, width] in dtype and their FP32 row maxima [routes], or nils
-// when the Metal kernel cannot run.
+// when no supported kernel can run.
 func nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *mlx.Array, xmaxStride int,
 	gateCap, upCap float32, maxProduct int, dtype mlx.DType,
 ) (values, amax *mlx.Array) {
-	if !mlx.MetalIsAvailable() || inner == nil || inner.NumDims() != 2 || ids == nil || scores == nil {
+	if (!mlx.MetalIsAvailable() && !mlx.CUDAIsAvailable()) || inner == nil || inner.NumDims() != 2 || ids == nil || scores == nil {
 		return nil, nil
 	}
 	routes, width := inner.Dim(0), inner.Dim(1)/2
+	cuda := mlx.CUDAIsAvailable()
+	if cuda && routes > 65535 {
+		return nil, nil // CUDA grid Y has one block per route.
+	}
 	if routes < 1 || width < 16 || width%16 != 0 || width > 16*1024 || inner.Dim(1) != 2*width ||
 		ids.Size() != routes || scores.Size() != routes || xmaxStride < 1 || xmax.Size()*xmaxStride != routes ||
 		maxima.DType() != mlx.DTypeFloat32 || denominator.DType() != mlx.DTypeFloat32 || scores.DType() != mlx.DTypeFloat32 ||
@@ -49,7 +53,10 @@ func nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *mlx.Arra
 		return nil, nil
 	}
 	arch := mlx.KernelArchitecture()
-	per := mlx.TuneNVFP4Quantize(routes, width, arch)
+	per := 16
+	if mlx.MetalIsAvailable() {
+		per = mlx.TuneNVFP4Quantize(routes, width, arch)
+	}
 	workers := (width/per + 31) / 32 * 32
 	// Kernels index every input; a 0-d array would arrive as a scalar.
 	denominator = denominator.Reshape(1)
@@ -58,7 +65,7 @@ func nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *mlx.Arra
 	// staged variant runs instead from this many routes,
 	// staging the route's row through threadgroup memory with vector loads.
 	// Bit-exact with the scalar kernel.
-	if routes >= swigluStageRoutes && per == 16 {
+	if mlx.MetalIsAvailable() && routes >= swigluStageRoutes && per == 16 {
 		if out, ok := nvfp4SwiGLUQuantizeStaged.ApplyMetal(mlx.KernelLaunch{
 			Inputs: []*mlx.Array{inner, xmax, maxima, denominator, ids, scores},
 			DTypes: []mlx.KernelDTypeArg{{Name: "InT", DType: inner.DType()}, {Name: "OutT", DType: dtype}},
@@ -81,25 +88,49 @@ func nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, ids, scores *mlx.Arra
 			return out[0], out[1]
 		}
 	}
-	out, ok := nvfp4SwiGLUQuantizeKernel.ApplyMetal(mlx.KernelLaunch{
-		Inputs: []*mlx.Array{inner, xmax, maxima, denominator, ids, scores},
-		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}},
-		Ints: []mlx.KernelIntArg{
-			{Name: "Width", Value: width},
-			{Name: "Per", Value: per},
-			{Name: "Workers", Value: workers},
-			{Name: "XmaxStride", Value: xmaxStride},
-			{Name: "MaxProduct", Value: maxProduct},
-			{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
-			{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
-		},
-		Outputs: []mlx.KernelOutput{
-			{Name: "nvfp4_swiglu_values", Shape: []int32{int32(routes), int32(width)}, DType: dtype},
-			{Name: "nvfp4_swiglu_amax", Shape: []int32{int32(routes)}, DType: mlx.DTypeFloat32},
-		},
-		Grid:        [3]int{workers, routes, 1},
-		ThreadGroup: [3]int{workers, 1, 1},
-	})
+	var out []*mlx.Array
+	var ok bool
+	if cuda {
+		out, ok = nvfp4SwiGLUQuantizeKernel.ApplyCUDA(mlx.KernelLaunch{
+			Inputs: []*mlx.Array{inner, xmax, maxima, denominator, ids, scores},
+			DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}, {Name: "InT", DType: inner.DType()}},
+			Ints: []mlx.KernelIntArg{
+				{Name: "Width", Value: width},
+				{Name: "Per", Value: per},
+				{Name: "Workers", Value: workers},
+				{Name: "XmaxStride", Value: xmaxStride},
+				{Name: "MaxProduct", Value: maxProduct},
+				{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
+				{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
+			},
+			Outputs: []mlx.KernelOutput{
+				{Name: "nvfp4_swiglu_values", Shape: []int32{int32(routes), int32(width)}, DType: dtype},
+				{Name: "nvfp4_swiglu_amax", Shape: []int32{int32(routes)}, DType: mlx.DTypeFloat32},
+			},
+			Grid:        [3]int{workers, routes, 1},
+			ThreadGroup: [3]int{workers, 1, 1},
+		})
+	} else {
+		out, ok = nvfp4SwiGLUQuantizeKernel.ApplyMetal(mlx.KernelLaunch{
+			Inputs: []*mlx.Array{inner, xmax, maxima, denominator, ids, scores},
+			DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}},
+			Ints: []mlx.KernelIntArg{
+				{Name: "Width", Value: width},
+				{Name: "Per", Value: per},
+				{Name: "Workers", Value: workers},
+				{Name: "XmaxStride", Value: xmaxStride},
+				{Name: "MaxProduct", Value: maxProduct},
+				{Name: "GateCapBits", Value: int(math.Float32bits(gateCap))},
+				{Name: "UpCapBits", Value: int(math.Float32bits(upCap))},
+			},
+			Outputs: []mlx.KernelOutput{
+				{Name: "nvfp4_swiglu_values", Shape: []int32{int32(routes), int32(width)}, DType: dtype},
+				{Name: "nvfp4_swiglu_amax", Shape: []int32{int32(routes)}, DType: mlx.DTypeFloat32},
+			},
+			Grid:        [3]int{workers, routes, 1},
+			ThreadGroup: [3]int{workers, 1, 1},
+		})
+	}
 	if !ok {
 		return nil, nil
 	}
@@ -165,6 +196,76 @@ if (active) {
 `},
 })
 
+const expertSwiGLUCUDAHeader = `
+__device__ float nvfp4_round_e4m3(float input) {
+    unsigned exponent = __float_as_uint(input) >> 23;
+    int spacing_exponent = int(exponent > 121 ? exponent : 121) - 130;
+    float spacing = ldexpf(1.0f, spacing_exponent);
+    return nearbyintf(__fdiv_rn(input, spacing)) * spacing;
+}
+__device__ float nvfp4_round_e2m1(float input) {
+    float magnitude = fabsf(input);
+    float value = magnitude > 0.25f ? 0.5f : 0.0f;
+    if (magnitude >= 0.75f) value = 1.0f;
+    if (magnitude > 1.25f) value = 1.5f;
+    if (magnitude >= 1.75f) value = 2.0f;
+    if (magnitude > 2.5f) value = 3.0f;
+    if (magnitude >= 3.5f) value = 4.0f;
+    if (magnitude > 5.0f) value = 6.0f;
+    return input < 0.0f ? -value : value;
+}
+__device__ float softcapped_swiglu(float g, float u, float gate_cap, float up_cap) {
+    float sigmoid = 1.0f / (1.0f + expf(-g));
+    float gate = gate_cap > 0.0f ? tanhf(g / gate_cap) * gate_cap : g;
+    float up = up_cap > 0.0f ? tanhf(u / up_cap) * up_cap : u;
+    return (gate * sigmoid) * up;
+}
+__device__ float expert_swiglu(float gate, float up, float scale, float score, float gate_cap, float up_cap) {
+    float g = (float)(__nv_bfloat16)(gate * scale);
+    float u = (float)(__nv_bfloat16)(up * scale);
+    return (float)(__nv_bfloat16)(softcapped_swiglu(g, u, gate_cap, up_cap) * score);
+}
+`
+
+const expertSwiGLUCUDAInputs = `
+const int route = blockIdx.y;
+const int worker = threadIdx.x;
+const int lane = threadIdx.x % 32;
+const int warp = threadIdx.x / 32;
+bool active = worker < Width / Per;
+float gateCap = __uint_as_float(GateCapBits), upCap = __uint_as_float(UpCapBits);
+float scale = (xmax[route / XmaxStride] * maxima[(int)ids[route]]) / (denominator[0] * (float)MaxProduct);
+float score = scores[route];
+float data[Per];
+float block_max = 0.0f;
+for (int i = 0; i < Per; ++i) {
+    float value = 0.0f;
+    if (active) {
+        size_t at = (size_t)route * (2 * Width) + 2 * (worker * Per + i);
+        value = expert_swiglu((float)inner[at], (float)inner[at + 1], scale, score, gateCap, upCap);
+    }
+    data[i] = value;
+    block_max = fmaxf(block_max, fabsf(value));
+}
+for (int offset = 1; offset < 16 / Per; offset *= 2) {
+    block_max = fmaxf(block_max, __shfl_xor_sync(0xffffffff, block_max, offset));
+}
+__shared__ float partial[Workers / 32];
+float warp_amax = block_max;
+for (int stride = 16; stride; stride >>= 1) warp_amax = fmaxf(warp_amax, __shfl_down_sync(0xffffffff, warp_amax, stride));
+if (lane == 0) partial[warp] = warp_amax;
+__syncthreads();
+float row_max = lane < Workers / 32 ? partial[lane] : 0.0f;
+for (int stride = 16; stride; stride >>= 1) row_max = fmaxf(row_max, __shfl_down_sync(0xffffffff, row_max, stride));
+row_max = __shfl_sync(0xffffffff, row_max, 0);
+if (worker == 0) amax[route] = row_max;
+if (!active) return;
+float float_max = __uint_as_float(0x7f7fffff);
+float normalizer = fminf(__fdiv_rn((float)MaxProduct, row_max), float_max);
+float decoder = __fdiv_rn(1.0f, normalizer);
+float outer = __fmul_rn(row_max, 1.0f / (float)MaxProduct);
+`
+
 var nvfp4SwiGLUQuantizeKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "inkling2_nvfp4_swiglu_quantize",
 	Inputs:  []string{"inner", "xmax", "maxima", "denominator", "ids", "scores"},
@@ -207,6 +308,25 @@ if (active) {
     size_t start = size_t(route) * Width + worker * Per;
     for (uint i = 0; i < Per; ++i) values[start + i] = OutT(quantized[i]);
 }
+`},
+	CUDA: mlx.KernelSource{Header: expertSwiGLUCUDAHeader, Source: expertSwiGLUCUDAInputs + `float cand[2][Per], errors[2];
+for (int candidate = 0; candidate < 2; ++candidate) {
+    float reciprocal = candidate == 0 ? 1.0f / 6.0f : 0.25f;
+    float limit = __fmul_rn(block_max, __fmul_rn(normalizer, reciprocal));
+    float qscale = nvfp4_round_e4m3(fminf(limit, 448.0f));
+    float inverse = fminf(__fdiv_rn(1.0f, __fmul_rn(qscale, decoder)), float_max);
+    float partial4[4] = {};
+    for (int i = 0; i < Per; ++i) {
+        float quantized = nvfp4_round_e2m1(__fmul_rn(data[i], inverse));
+        cand[candidate][i] = __fmul_rn(quantized, qscale);
+        float restored = __fmul_rn(cand[candidate][i], outer);
+        partial4[i / 4] += fabsf(__fsub_rn(data[i], restored));
+    }
+    errors[candidate] = (partial4[0] + partial4[2]) + (partial4[1] + partial4[3]);
+}
+int selected = errors[1] < errors[0];
+size_t start = (size_t)route * Width + worker * Per;
+for (int i = 0; i < Per; ++i) values[start + i] = (OutT)cand[selected][i];
 `},
 })
 
@@ -268,7 +388,7 @@ values[size_t(route) * Width + c] = OutT(mxfp8_value(v, block_max));
 // Each route rounds to BF16, the sum is FP32 and the result is BF16.
 // It returns nil when the Metal kernel cannot run.
 func expertSum(inner, amax, maxima, denominator, ids, order *mlx.Array, topK, maxProduct int) *mlx.Array {
-	if !mlx.MetalIsAvailable() || inner == nil || inner.NumDims() != 2 || topK < 1 || inner.Dim(0)%topK != 0 ||
+	if (!mlx.MetalIsAvailable() && !mlx.CUDAIsAvailable()) || inner == nil || inner.NumDims() != 2 || topK < 1 || inner.Dim(0)%topK != 0 ||
 		uint64(inner.Size()) > math.MaxInt32 {
 		return nil
 	}
@@ -289,8 +409,9 @@ func expertSum(inner, amax, maxima, denominator, ids, order *mlx.Array, topK, ma
 	} else if order.Size() != routes {
 		return nil
 	}
-	out, ok := expertSumKernel.ApplyMetal(mlx.KernelLaunch{
+	launch := mlx.KernelLaunch{
 		Inputs: []*mlx.Array{inner, amax, maxima, denominator, ids, order},
+		DTypes: []mlx.KernelDTypeArg{{Name: "T", DType: mlx.DTypeBFloat16}},
 		Ints: []mlx.KernelIntArg{
 			{Name: "Width", Value: width},
 			{Name: "TopK", Value: topK},
@@ -301,7 +422,15 @@ func expertSum(inner, amax, maxima, denominator, ids, order *mlx.Array, topK, ma
 		Outputs:     []mlx.KernelOutput{{Name: "expert_sum", Shape: []int32{int32(routes / topK), int32(width)}, DType: mlx.DTypeBFloat16}},
 		Grid:        [3]int{width, routes / topK, 1},
 		ThreadGroup: [3]int{min(width, 256), 1, 1},
-	})
+	}
+	var out []*mlx.Array
+	var ok bool
+	if mlx.CUDAIsAvailable() {
+		launch.DTypes = append(launch.DTypes, mlx.KernelDTypeArg{Name: "InT", DType: inner.DType()})
+		out, ok = expertSumKernel.ApplyCUDA(launch)
+	} else {
+		out, ok = expertSumKernel.ApplyMetal(launch)
+	}
 	if !ok {
 		return nil
 	}
@@ -328,5 +457,22 @@ for (uint k = 0; k < TopK; ++k) {
     sum = k == 0 ? value : sum + value;
 }
 out[size_t(token) * Width + c] = bfloat(sum);
+`},
+	CUDA: mlx.KernelSource{Source: `
+const int c = blockIdx.x * blockDim.x + threadIdx.x;
+const int token = blockIdx.y;
+if (c >= Width) return;
+float sum = 0.0f;
+for (int k = 0; k < TopK; ++k) {
+    int route = token * TopK + k;
+    if (Reorder) route = (int)order[route];
+    float value = (float)inner[(size_t)route * Width + c];
+    if (Scaled) {
+        value *= ((float)amax[route] * (float)maxima[(int)ids[route]]) / ((float)denominator[0] * (float)MaxProduct);
+    }
+    value = (float)(__nv_bfloat16)value;
+    sum = k == 0 ? value : sum + value;
+}
+out[(size_t)token * Width + c] = static_cast<T>(sum);
 `},
 })

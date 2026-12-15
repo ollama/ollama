@@ -133,7 +133,7 @@ func newDraft(root *model.Root, target model.Model) (model.DraftModel, error) {
 }
 
 func (d *draft) LoadWeights(tensors map[string]*mlx.Array) error {
-	if mlx.MetalIsAvailable() {
+	if mlx.MetalIsAvailable() || mlx.CUDAIsAvailable() {
 		return d.loadWeights(tensors, draftBits, draftVocabularyBits)
 	}
 	return d.loadWeights(tensors, 0, 0)
@@ -212,7 +212,11 @@ func (d *draft) loadWeights(tensors map[string]*mlx.Array, bits, vocabularyBits 
 			if d.target.ShortOutput != nil {
 				head = d.target.ShortOutput.Weight
 			}
-			d.Vocabulary = newDraftProjection(vocabularyBits, head.AsType(mlx.DTypeBFloat16))
+			weight := head.AsType(mlx.DTypeBFloat16)
+			if mlx.CUDAIsAvailable() {
+				weight = padVocabWeight(weight, d.target.config.UnpaddedVocab)
+			}
+			d.Vocabulary = newDraftProjection(vocabularyBits, weight)
 		}
 	}
 	d.correct = compiledCorrection(d.target.config.LogitCap, draftProposalMinP)
@@ -500,7 +504,11 @@ func (d *draft) Unembed(h *mlx.Array) *mlx.Array {
 		vocabulary = d.sharedVocabulary
 	}
 	if vocabulary != nil {
-		return vocabulary.forward(hidden)[0]
+		logits := vocabulary.forward(hidden)[0]
+		if mlx.CUDAIsAvailable() && logits.Dim(-1) != d.target.config.UnpaddedVocab {
+			logits = logits.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, d.target.config.UnpaddedVocab))
+		}
+		return logits
 	}
 	if logits := d.target.shortVocabularyProjection(hidden); logits != nil {
 		return logits.AsType(mlx.DTypeBFloat16)

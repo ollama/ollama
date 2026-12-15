@@ -60,14 +60,20 @@ func TestBlockResidualMixMatchesGraph(t *testing.T) {
 					} else {
 						got = blockResidualMix(sources, query, 1e-6)
 					}
-					if arch := mlx.KernelArchitecture(); !blockResidualMixRuns(tc.tokens, norm, arch) {
+					cuda := mlx.CUDAIsAvailable()
+					arch := mlx.KernelArchitecture()
+					wantFused := !norm
+					if !cuda {
+						wantFused = blockResidualMixRuns(tc.tokens, norm, arch)
+					}
+					if !wantFused {
 						if got != nil {
-							t.Fatalf("selected the Metal residual mixer on %s for %d tokens", arch, tc.tokens)
+							t.Fatalf("selected the residual mixer on %s for %d tokens", arch, tc.tokens)
 						}
 						return
 					}
 					if got == nil {
-						t.Fatal("eligible Metal inputs did not select the residual mixer")
+						t.Fatalf("eligible inputs did not select the residual mixer on %s", arch)
 					}
 
 					// Reproduce the release graph, including scaling the query in its original
@@ -98,7 +104,14 @@ func TestBlockResidualMixMatchesGraph(t *testing.T) {
 						t.Fatalf("got %v %v, want %v %v", got.DType(), got.Dims(), wantType, want.Dims())
 					}
 					// Query matrices return a view of query-major storage.
-					if err := requireExact(name, mlx.Contiguous(got, false), want); err != nil {
+					// The Metal mixer reproduces the reference bit for bit;
+					// CUDA reduces in its own warp order, so its sums stay
+					// within the BF16 rounding of the reference values.
+					if cuda {
+						if err := requireRelative(name, mlx.Contiguous(got, false), want, 1e-5); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := requireExact(name, mlx.Contiguous(got, false), want); err != nil {
 						t.Fatal(err)
 					}
 				})
@@ -136,7 +149,7 @@ func TestBlockResidualMixFallback(t *testing.T) {
 			{"nonfinite_epsilon", valid, q, float32(math.NaN())},
 		} {
 			if got := blockResidualMix(tc.sources, tc.query, tc.epsilon); got != nil {
-				t.Errorf("%s selected the Metal residual mixer", tc.name)
+				t.Errorf("%s selected the residual mixer", tc.name)
 			}
 		}
 	})

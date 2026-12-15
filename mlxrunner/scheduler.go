@@ -977,6 +977,15 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 	if s.r.spec == nil {
 		return s.decodePlain(ready)
 	}
+	if len(ready) > 1 && s.r.spec.preferPlainBatches {
+		// A second ready request can join while the first has a draft in flight.
+		// Retire that round before advancing either request with plain decode.
+		if len(s.pending) > 0 {
+			s.flushPending()
+		}
+		s.drafting.reset()
+		return s.decodePlain(ready)
+	}
 	// Stage 1 — verify the rounds the last tick proposed. Their drafts have
 	// run under the tick boundary, so the cut readback finds them done or
 	// nearly. The results are consumed but their delivery is held: it lands
