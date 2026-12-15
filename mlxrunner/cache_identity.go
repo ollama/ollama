@@ -163,6 +163,9 @@ func cacheIdentity(m *manifest.Manifest, c *prefixCache, layout cacheLayout) (st
 		return "", "", err
 	}
 	fmt.Fprintln(h, c.draftLookahead, mlx.GPUIsAvailable(), envconfig.Var("MLX_ENABLE_TF32"))
+	if a := c.adapter; a != (manifest.AdapterRef{}) {
+		fmt.Fprintf(h, "adapter %q %q\n", a.Config, a.Weights)
+	}
 	layout.writeTo(h)
 	for _, layer := range c.caches {
 		fmt.Fprintf(h, "%T\n", layer)

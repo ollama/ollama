@@ -480,7 +480,7 @@ func TestCreateModelRetainsSplitGGUF(t *testing.T) {
 		}
 	}
 
-	inheritedLayers, inheritedConfig, err := parseFromModel(t.Context(), name, func(api.ProgressResponse) {})
+	inheritedLayers, inheritedConfig, err := parseFromModel(t.Context(), name, "", func(api.ProgressResponse) {})
 	if err != nil {
 		t.Fatal(err)
 	}

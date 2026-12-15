@@ -10,6 +10,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/lora"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
@@ -38,6 +39,7 @@ type targetModel struct {
 	// made at load where the scorer kernels can run and shared with the DFlash
 	// drafter's vocabulary; nil where the head cannot run. Collect frees it.
 	Head4      *draftProjection
+	headLoRA   *lora.Factors
 	fp32Output bool
 	Layers     []decoderLayer
 }
@@ -268,16 +270,20 @@ func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 }
 
 func (m *targetModel) Unembed(hidden *mlx.Array) *mlx.Array {
-	if logits := m.shortVocabularyLogits(hidden); logits != nil {
-		return logits
+	if m.headLoRA == nil {
+		if logits := m.shortVocabularyLogits(hidden); logits != nil {
+			return logits
+		}
 	}
-	if logits := m.shortVocabularyProjection(hidden); logits != nil {
-		return softcap(logits, m.config.LogitCap)
+	logits := m.shortVocabularyProjection(hidden)
+	if logits == nil {
+		input := hidden
+		if m.fp32Output {
+			input = hidden.AsType(mlx.DTypeFloat32)
+		}
+		logits = projectTarget(m.Output, input).AsType(mlx.DTypeFloat32)
 	}
-	if m.fp32Output {
-		hidden = hidden.AsType(mlx.DTypeFloat32)
-	}
-	return softcap(projectTarget(m.Output, hidden).AsType(mlx.DTypeFloat32), m.config.LogitCap)
+	return softcap(m.headLoRA.Add(logits, hidden), m.config.LogitCap)
 }
 
 func modelRMS(x, weight *mlx.Array, epsilon float32) *mlx.Array {
@@ -362,7 +368,7 @@ func (l decoderLayer) attentionResidual(state residualStream, messages *mlx.Arra
 ) (subtotal residualStream, attention *mlx.Array, ok bool) {
 	rows, tokens := state.partial.Dim(0), state.partial.Dim(1)
 	recurrent, isRecurrent := caches[3].(cache.Recurrent)
-	if !isRecurrent || rows != 1 || tokens > 8 || l.Attention.Output.Bias != nil || !mlx.MetalIsAvailable() ||
+	if !isRecurrent || rows != 1 || tokens > 8 || l.Attention.outputLoRA != nil || l.Attention.Output.Bias != nil || !mlx.MetalIsAvailable() ||
 		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
 		return residualStream{}, nil, false
 	}
@@ -408,6 +414,9 @@ func selectMessage(inputs *mlx.Array, index int) *mlx.Array {
 // product launch scales each group's FP32 sums by its input's inverse RMS. It
 // returns nil where the separate products apply.
 func (l decoderLayer) stackedProjection(state residualStream, messages *mlx.Array, cfg textConfig) *mlx.Array {
+	if l.Attention.lora != nil {
+		return nil
+	}
 	query := l.AttentionQuery
 	if query == nil || len(state.blocks) == 0 || !cfg.NormalizeResidualValues ||
 		state.partial.NumDims() != 3 || state.partial.Dim(1) > shortTargetRows {

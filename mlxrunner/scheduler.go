@@ -22,6 +22,7 @@ type snapshotAlignedPrefill interface {
 }
 
 type batchSlot struct {
+	adapter     *adapterView
 	id          int
 	cache       *prefixCache
 	targets     []cache.Cache
@@ -278,6 +279,7 @@ func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) err
 					if slot.scoreCache != nil {
 						slot.scoreCache.close()
 					}
+					slot.releaseAdapter(r.checkpoints)
 				}
 			})
 			return nil
@@ -350,7 +352,7 @@ rounds:
 				// simultaneous timer wake discard it before lookup.
 				admitted = s.admitPending() || admitted
 				if snapshotChanged && !admitted {
-					s.trimSnapshots(nil, -1)
+					s.trimSnapshots(nil, -1, 0)
 				}
 				step := func() {
 					worked := s.step()
@@ -417,7 +419,10 @@ func (s *batchScheduler) admit(pending queuedRequest) bool {
 	// Choose the destination before trimming so retention uses the same local
 	// cache and peer-checkpoint rules as the request that follows.
 	index := s.selectSlot(pending)
-	s.trimSnapshots(pending, index)
+	if err := s.prepareSlot(index, pending); err != nil {
+		pending.reject(err)
+		return false
+	}
 	switch req := pending.(type) {
 	case request:
 		s.admitGeneration(req, index)
@@ -431,7 +436,7 @@ func (s *batchScheduler) admit(pending queuedRequest) bool {
 	// The first prefix cache is created during admission. Seed the observation
 	// before its first forward so that any resulting compression remains visible.
 	if s.snapshotTimer == nil {
-		s.trimSnapshots(pending, index)
+		s.trimSnapshots(pending, index, 0)
 	}
 	return true
 }
@@ -444,13 +449,19 @@ func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 	if generation {
 		keys = effectiveKeyTokens(req.Tokens, req.MediaItems)
 	}
-	best, bestMatch := -1, -1
+	ref := requestAdapter(pending)
+	best, bestMatch := -1, -3
 	for i, slot := range s.slots {
 		if slot != nil && slot.busy() {
 			continue
 		}
 		matched := 0
-		if len(keys) > 0 && slot != nil && slot.cache != nil && slot.cache.root != nil {
+		if slot.adapterRef() != ref {
+			matched = -2
+			if slot == nil {
+				matched = -1
+			}
+		} else if len(keys) > 0 && slot != nil && slot.cache != nil && slot.cache.root != nil {
 			plan := slot.cache.prefillPlan(len(req.Tokens), req.MediaItems)
 			_, matched = findBestMatch(slot.cache.root, plan.tag(slot.cache.key(keys)))
 			matched = plan.restoreOffset(matched)
@@ -473,25 +484,27 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 		slot = &batchSlot{id: best}
 		s.slots[best] = slot
 	}
+	r := slot.runner(s.r)
 	if slot.cache == nil {
-		targets := s.r.Model.NewCaches()
+		targets := r.Model.NewCaches()
 		var draft []cache.Cache
-		if s.r.spec != nil {
-			draft = newDraftCaches(s.r.spec.draft)
+		if r.spec != nil {
+			draft = newDraftCaches(r.spec.draft)
 		}
 		slot.targets = targets
 		slot.cache = newPrefixCache(slices.Concat(targets, draft))
-		_, slot.cache.alignPrefill = s.r.Model.(snapshotAlignedPrefill)
+		slot.cache.adapter = slot.adapterRef()
+		_, slot.cache.alignPrefill = r.Model.(snapshotAlignedPrefill)
 		slot.cache.limitBytes = s.r.snapshotLimit()
-		if s.r.spec != nil {
-			slot.speculation = newSpeculation(s.r, slot.id, s.r.spec.draft, targets, draft)
-			slot.cache.draftLookahead = s.r.cache.draftLookahead
+		if r.spec != nil {
+			slot.speculation = newSpeculation(r, slot.id, r.spec.draft, targets, draft)
+			slot.cache.draftLookahead = r.cache.draftLookahead
 		}
 		s.slots[best] = slot
 	}
 	req := &batchRequest{request: request}
 	if request.JSONDocument {
-		m, ok := s.r.Model.(model.GroundingModel)
+		m, ok := r.Model.(model.GroundingModel)
 		if !ok {
 			request.reject(fmt.Errorf("model does not support grounding document output"))
 			return
@@ -512,7 +525,7 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 	}
 	var peers []*prefixCache
 	for _, other := range s.slots {
-		if other != nil && other != slot && other.cache != nil {
+		if other != nil && other != slot && other.adapter == slot.adapter && other.cache != nil {
 			peers = append(peers, other.cache)
 		}
 	}
@@ -666,9 +679,10 @@ func (s *batchScheduler) finishRestore(event checkpointRestoreFinished) error {
 
 func (s *batchScheduler) startPrefill(slot *batchSlot) {
 	req := slot.request
-	req.media = s.r.openMedia(req.request)
+	r := slot.runner(s.r)
+	req.media = r.openMedia(req.request)
 	req.spec = slot.speculation.open(req.request, req.media.rowLayout())
-	req.prefill = s.r.newPrefill(req.session, req.spec, req.media)
+	req.prefill = r.newPrefill(req.session, req.spec, req.media)
 	if req.grounding != nil && len(req.request.MediaItems) > 0 {
 		req.media.grounding = req.grounding
 		req.prefill.grounding = req.grounding
@@ -853,11 +867,11 @@ func (s *batchScheduler) step() bool {
 			req.promptEval += time.Since(started)
 			s.r.Sampler.Add(slot.id, req.request.SamplerOpts, req.request.Tokens)
 			if req.grounding != nil && len(req.request.MediaItems) > 0 {
-				req.decoder = newGroundingDecoder(s.r, slot.id, req.spec, slot.targets, seed, req.prefill.position, req.media.rowLayout(), req.grounding)
+				req.decoder = newGroundingDecoder(slot.runner(s.r), slot.id, req.spec, slot.targets, seed, req.prefill.position, req.media.rowLayout(), req.grounding)
 			} else if req.spec != nil {
 				req.decoder = req.spec.decoder(seed, req.prefill.position, req.grammar)
 			} else {
-				req.decoder = s.r.pipelinedDecoder(slot.id, nil, slot.targets, seed.ExpandDims(-1), req.prefill.position, req.media.rowLayout(), req.grammar)
+				req.decoder = slot.runner(s.r).pipelinedDecoder(slot.id, nil, slot.targets, seed.ExpandDims(-1), req.prefill.position, req.media.rowLayout(), req.grammar)
 			}
 			req.output = newGenerationOutput(s.r, req.request, req.session, req.promptEval)
 			req.prefill = nil
@@ -877,6 +891,16 @@ func (s *batchScheduler) step() bool {
 		}
 		active++
 		if slot.request.prefill == nil && slot.request.restore == nil && len(slot.request.responses) == 0 {
+			// Adapter matmuls need an individual forward to keep rounding
+			// independent of the other rows in a batch.
+			if slot.adapter != nil {
+				req := slot.request
+				s.drafting.interrupt()
+				results, err := req.decoder.next(req.output.limit - req.output.generated)
+				s.emit(slot, results, err)
+				progressed = true
+				continue
+			}
 			ready = append(ready, slot)
 			if _, ok := slot.request.decoder.(*groundingDecoder); ok {
 				hasGrounding = true

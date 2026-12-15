@@ -90,6 +90,7 @@ func routeExperts(logits, bias *mlx.Array, topK int, scale float32) (indices, we
 }
 
 type routedExperts struct {
+	lora       *expertLoRA
 	Router     *mlx.Array
 	Bias       *mlx.Array
 	GateUp     expertBank
@@ -132,6 +133,9 @@ func (e routedExperts) routerLogits(x *mlx.Array) *mlx.Array {
 // combine evaluates the selected experts and sums them for each token.
 // Grouped routes are sorted by expert for the Metal path.
 func (e routedExperts) combine(flat, indices, weights *mlx.Array, batch int, grouped bool) *mlx.Array {
+	if e.lora != nil {
+		return e.combineLoRA(flat, indices, weights)
+	}
 	if out := e.combineQuantized(flat, indices, weights, batch, grouped); out != nil {
 		return out
 	}
@@ -243,7 +247,7 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 func (e routedExperts) expertTail(x, residual *mlx.Array, dtype mlx.DType, conv shortConv, b *batch.Batch, layerCache cache.Layer) *mlx.Array {
 	batchSize, tokens, width := x.Dim(0), x.Dim(1), x.Dim(2)
 	recurrent, ok := layerCache.(cache.Recurrent)
-	if !ok || batchSize != 1 || tokens > 8 || e.GateUp.Maxima == nil || e.Down.Maxima == nil ||
+	if !ok || batchSize != 1 || tokens > 8 || e.lora != nil || e.GateUp.Maxima == nil || e.Down.Maxima == nil ||
 		x.DType() != mlx.DTypeBFloat16 || !mlx.MetalIsAvailable() ||
 		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
 		return nil
