@@ -135,6 +135,78 @@ func TestRelativePrefillTileRowsExact(t *testing.T) {
 	})
 }
 
+// TestRelativePrefillChainExact checks the prefill core split into launches
+// over key ranges against one launch bit for bit: 16 and 32 row tiles, the
+// table and inline bias, a leading partial block, partial query tiles, query
+// tiles whose newest block is below the top launch's range, launch sizes
+// that divide the blocks evenly or leave a partial top launch, the default
+// launch size, and inputs that are strided views. Each full-history call
+// declines without the part kernel; a window shorter than the history does not.
+func TestRelativePrefillChainExact(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() || !mlx.HasMetalTensorOps() {
+			t.Skip("requires Metal tensor ops")
+		}
+		const heads, kvHeads, width, relDim, distances = miniHeads, inkling2KVHeads, 128, 16, 1024
+		const scale = 0.08838834624319813
+		projection := leverUniform(20, relDim, distances).AsType(mlx.DTypeBFloat16)
+		projectionT := transposedPositionProjection(projection)
+		mlx.Eval(projection, projectionT)
+		part, unavailable := relativeAttentionBF16ProbabilitiesPart, unavailableKernel()
+		defer func() { relativeAttentionBF16ProbabilitiesPart = part }()
+		cut := func(a *mlx.Array, n int) *mlx.Array {
+			return a.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+		}
+		// spare rows are cut from the end of every input, leaving strided views.
+		for _, c := range []struct{ queries, keys, firstKey, window, spare int }{
+			{40, 1000, 0, 1000, 0},
+			{40, 1000, 61, 1000, 0},
+			{300, 1300, 0, 1800, 0},
+			{130, 1024, 0, 1024, 0},
+			{1000, 1100, 7, 1100, 0},
+			{96, 1280, 0, 1280, 9},
+			{40, relativePrefillLaunchKeys + 128, 0, relativePrefillLaunchKeys + 128, 0},
+			{40, relativePrefillLaunchKeys + 128, 0, inkling2Window, 0},
+		} {
+			for _, inline := range []bool{false, true} {
+				for _, rows := range []int{16, 32} {
+					mlx.Scoped(func() {
+						q := cut(leverUniform(21, 1, heads, c.queries+c.spare, width), c.queries)
+						k := cut(leverUniform(22, 1, kvHeads, c.keys+c.spare, width).AsType(mlx.DTypeBFloat16), c.keys)
+						v := cut(leverUniform(23, 1, kvHeads, c.keys+c.spare, width).AsType(mlx.DTypeBFloat16), c.keys)
+						profile := mlx.MulScalar(leverUniform(24, 1, heads, c.queries+c.spare, relDim), 4).AsType(mlx.DTypeBFloat16)
+						sink := cut(leverUniform(25, 1, heads, c.queries+c.spare, 1).AsType(mlx.DTypeBFloat16), c.queries)
+						table, projT := cut(relativeTableFromProfile(profile, projection), c.queries), (*mlx.Array)(nil)
+						if inline {
+							table, projT = cut(profile, c.queries), projectionT
+						}
+						want := relativeAttentionPrefillCore(rows, 1<<30, inline, q, k, v, table, projT, sink, c.firstKey, c.window, scale)
+						for _, launchKeys := range []int{0, 128, 384, 512} {
+							if launchKeys == 0 && c.keys <= relativePrefillLaunchKeys {
+								continue
+							}
+							got := relativeAttentionPrefillCore(rows, launchKeys, inline, q, k, v, table, projT, sink, c.firstKey, c.window, scale)
+							label := fmt.Sprintf("%+v inline=%v rows=%d launch keys=%d", c, inline, rows, launchKeys)
+							if want == nil || got == nil {
+								t.Fatalf("%s: want=%v got=%v", label, want != nil, got != nil)
+							}
+							if err := requireExact(label, mlx.Contiguous(got, false), mlx.Contiguous(want, false)); err != nil {
+								t.Error(err)
+							}
+							relativeAttentionBF16ProbabilitiesPart = unavailable
+							chained := relativeAttentionPrefillCore(rows, launchKeys, inline, q, k, v, table, projT, sink, c.firstKey, c.window, scale) == nil
+							relativeAttentionBF16ProbabilitiesPart = part
+							if chained != (c.window >= c.keys) {
+								t.Errorf("%s: chained=%v", label, chained)
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+}
+
 // relativePrefillTileShapes covers the prefill core's tiling cases at small
 // sizes: a window inside the chunk, history past the window, the 1,024-key
 // local window over a longer history, a full window whose distances clip past
@@ -208,7 +280,7 @@ func TestRelativeProfileInlineBiasExact(t *testing.T) {
 						sink := leverUniform(19, 1, heads, queries, 1).AsType(mlx.DTypeBFloat16)
 						table := relativeTableFromProfile(profile, projection)
 						want := relativeAttentionPrefillRows(16, q, kk, vv, table, sink, 0, window, scale)
-						got := relativeAttentionPrefillCore(rows, true, q, kk, vv, profile, projectionT, sink, 0, window, scale)
+						got := relativeAttentionPrefillCore(rows, 0, true, q, kk, vv, profile, projectionT, sink, 0, window, scale)
 						if want == nil || got == nil {
 							t.Fatalf("rows %d queries %d keys %d window %d: want=%v got=%v", rows, queries, keys, window, want != nil, got != nil)
 						}
