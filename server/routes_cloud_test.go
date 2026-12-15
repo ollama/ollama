@@ -818,6 +818,17 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 
 func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	for _, reason := range []string{"stop", "length"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", reason, stream), func(t *testing.T) {
+				testCloudResponsesWebSearch(t, stream, reason)
+			})
+		}
+	}
+}
+
+func testCloudResponsesWebSearch(t *testing.T, stream bool, reason string) {
+	t.Helper()
 	setTestHome(t, t.TempDir())
 
 	chatCalls := 0
@@ -826,13 +837,30 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/chat":
 			chatCalls++
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			if chatCalls == 1 {
-				_, _ = io.WriteString(w, `{"message":{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"web_search","arguments":{"query":"latest Ollama release"}}}]},"done":false}`+"\n")
-				_, _ = io.WriteString(w, `{"message":{"role":"assistant"},"done":true,"prompt_eval_count":12,"prompt_eval_cached_count":5,"eval_count":4}`+"\n")
+			var request api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			_, _ = io.WriteString(w, `{"message":{"role":"assistant","content":"Ollama [release](https://ollama.com/release)."},"done":true,"prompt_eval_count":20,"prompt_eval_cached_count":17,"eval_count":6}`)
+			if got := request.Options["num_predict"]; got != 16.0 {
+				t.Errorf("num_predict = %v, want 16", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if stream {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+			}
+			if chatCalls == 1 {
+				const call = `"tool_calls":[{"id":"call_1","function":{"name":"web_search","arguments":{"query":"latest Ollama release"}}}]`
+				if stream {
+					_, _ = io.WriteString(w, `{"message":{"role":"assistant",`+call+`},"done":false}`+"\n")
+					_, _ = io.WriteString(w, `{"message":{"role":"assistant"},"done":true,"prompt_eval_count":12,"prompt_eval_cached_count":5,"eval_count":4}`+"\n")
+				} else {
+					_, _ = io.WriteString(w, `{"message":{"role":"assistant",`+call+`},"done":true,"prompt_eval_count":12,"prompt_eval_cached_count":5,"eval_count":4}`)
+				}
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"message":{"role":"assistant","content":"Ollama [release](https://ollama.com/release)."},"done":true,"done_reason":%q,"prompt_eval_count":20,"prompt_eval_cached_count":17,"eval_count":6}`+"\n", reason)
 		case "/api/web_search":
 			searchCalls++
 			w.Header().Set("Content-Type", "application/json")
@@ -861,12 +889,13 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	defer local.Close()
 	t.Setenv("OLLAMA_HOST", local.URL)
 
-	reqBody := `{
+	reqBody := fmt.Sprintf(`{
 		"model":"kimi-k2.5:cloud",
 		"input":"Find the latest Ollama release",
-		"stream":true,
+		"max_output_tokens":16,
+		"stream":%t,
 		"tools":[{"type":"web_search","external_web_access":false}]
-	}`
+	}`, stream)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, local.URL+"/v1/responses", bytes.NewBufferString(reqBody))
 	if err != nil {
 		t.Fatal(err)
@@ -885,7 +914,7 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	if chatCalls != 2 || searchCalls != 1 {
 		t.Fatalf("chat calls = %d, search calls = %d; want 2 and 1", chatCalls, searchCalls)
 	}
-	if !bytes.Contains(body, []byte("response.web_search_call.completed")) || !bytes.Contains(body, []byte("https://ollama.com/release")) {
+	if stream && !bytes.Contains(body, []byte("response.web_search_call.completed")) || !bytes.Contains(body, []byte("https://ollama.com/release")) {
 		t.Fatalf("missing native web search result and citation: %s", body)
 	}
 	if bytes.Contains(body, []byte("response.function_call_arguments")) || bytes.Contains(body, []byte(`"type":"function_call"`)) {
@@ -894,6 +923,7 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	if !bytes.Contains(body, []byte(`"input_tokens_details":{"cached_tokens":22}`)) {
 		t.Fatalf("missing aggregated cached token usage: %s", body)
 	}
+	assertResponsesCompletion(t, string(body), stream, reason == "length", "Ollama [release](https://ollama.com/release).")
 }
 
 func TestCloudResponsesUnsupportedWebSearchPassthrough(t *testing.T) {

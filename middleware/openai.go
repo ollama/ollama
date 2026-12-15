@@ -573,8 +573,6 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	// Non-streaming response
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
 	response := openai.ToResponse(w.model, w.responseID, w.itemID, chatResponse, w.request)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	return len(data), json.NewEncoder(w.ResponseWriter).Encode(response)
 }
 
@@ -1100,8 +1098,6 @@ func formatResponsesWebSearchResults(results []api.WebSearchResult) string {
 
 func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse, calls []openai.ResponsesWebSearchCall, usage api.Metrics) error {
 	response := openai.ToResponse(w.inner.model, w.inner.responseID, w.inner.itemID, final, w.req)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	response.Output = buildResponsesWebSearchOutput(response.Output, w.preSearchThinking, w.preSearchContent, calls, w.otherToolCalls)
 	if response.Usage != nil {
 		response.Usage.InputTokens = usage.PromptEvalCount
