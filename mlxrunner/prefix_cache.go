@@ -306,7 +306,22 @@ func (c *prefixCache) switchToPath(newPath []*trieNode, matched int) {
 	c.rewind(rewindTarget)
 	pageInCount := c.restoreSnapshots(newPath, matched, ancestorOffset)
 	c.activePath = newPath
-	minOff := c.alignCaches()
+	minOff, aligned := c.tryAlignCaches()
+	if !aligned {
+		// A wrapped whole-state cache cannot follow sliceable layers to an
+		// interior match point. Restore the deepest complete checkpoint at or
+		// below the match instead of discarding the whole cache.
+		if boundary := restoreBoundary(newPath, matched, c.caches); boundary != nil {
+			c.freeAll()
+			pageInCount = c.restoreSnapshots(newPath, boundary.endOffset, ancestorOffset)
+			minOff, aligned = c.tryAlignCaches()
+		}
+	}
+	if !aligned {
+		slog.Warn("failed to restore cache, freeing all caches", "offset", minOff)
+		c.freeAll()
+		minOff = 0
+	}
 
 	// If the live offset falls inside the last node, split it so the reused
 	// head stays on the active path and only the unused tail can be evicted.
@@ -395,15 +410,41 @@ func (c *prefixCache) restoreSnapshots(path []*trieNode, matched, ancestorOffset
 }
 
 func (c *prefixCache) alignCaches() int {
+	offset, ok := c.tryAlignCaches()
+	if !ok {
+		slog.Warn("failed to restore cache, freeing all caches", "offset", offset)
+		c.freeAll()
+		return 0
+	}
+	return offset
+}
+
+// tryAlignCaches brings every cache to the same offset without freeing them on
+// failure, so a caller can retry from an earlier complete checkpoint.
+func (c *prefixCache) tryAlignCaches() (int, bool) {
 	offset := c.minCacheOffset()
 	for _, kv := range c.caches {
 		if kv != nil && kv.Offset() != offset && !kv.Restore(nil, offset) {
-			slog.Warn("failed to restore cache, freeing all caches", "offset", offset)
-			c.freeAll()
-			return 0
+			return offset, false
 		}
 	}
-	return offset
+	return offset, true
+}
+
+// restoreBoundary returns the deepest node at or below offset whose snapshots
+// cover every cache layer, or nil when no saved edge provides a full restore
+// point.
+func restoreBoundary(path []*trieNode, offset int, caches []cache.Cache) *trieNode {
+	var boundary *trieNode
+	for _, node := range path {
+		if node == nil || node.endOffset > offset {
+			break
+		}
+		if node.parent != nil && hasAllSnapshots(node, caches) {
+			boundary = node
+		}
+	}
+	return boundary
 }
 
 // schedulePrefillSnapshots schedules every cache to capture snapshots as the
