@@ -40,7 +40,7 @@ type LFM2Parser struct {
 	needsContentLeadingTrim  bool // trim leading whitespace after </think> tag
 	toolNames                map[string]struct{}
 	hasTools                 bool
-	toolClose                pythonToolDelimiter
+	toolClose                lfm2DelimiterScanner
 }
 
 func (p *LFM2Parser) HasToolSupport() bool {
@@ -92,7 +92,7 @@ func (p *LFM2Parser) setInitialState(lastMessage *api.Message, thinkValue *api.T
 func (p *LFM2Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.toolNames = make(map[string]struct{}, len(tools))
 	p.callIndex = 0
-	p.toolClose = pythonToolDelimiter{}
+	p.toolClose = lfm2DelimiterScanner{}
 	p.hasTools = len(tools) > 0
 	for _, tool := range tools {
 		if tool.Function.Name != "" {
@@ -151,11 +151,6 @@ func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, 
 		case lfm2EventContent:
 			contentSb.WriteString(event.content)
 		}
-	}
-
-	if done && p.state == LFM2CollectingContent {
-		contentSb.WriteString(p.buffer.String())
-		p.buffer.Reset()
 	}
 
 	// Fallback for models that emit bare tool calls without <|tool_call_*|> wrappers.
@@ -317,36 +312,47 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 			}
 		}
 
-		if before, remaining, ok := strings.Cut(bufStr, lfm2ToolCallStartTag); ok {
-			contentBefore := strings.TrimRightFunc(before, unicode.IsSpace)
+		if strings.Contains(bufStr, lfm2ToolCallStartTag) { // content[<|tool_call_start|>] -> tool calls
+			split := strings.SplitN(bufStr, lfm2ToolCallStartTag, 2)
+			contentBefore := strings.TrimRightFunc(split[0], unicode.IsSpace)
+			remaining := split[1]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 			p.state = LFM2CollectingToolCalls
-			p.toolClose = pythonToolDelimiter{}
+			p.toolClose = lfm2DelimiterScanner{}
 
 			if len(contentBefore) > 0 {
 				events = append(events, lfm2EventContent{content: contentBefore})
 			}
 			return events, true
+		} else { // otherwise its content
+			p.buffer.Reset()
+			if len(bufStr) > 0 {
+				events = append(events, lfm2EventContent{content: bufStr})
+			}
+			return events, false
 		}
-		end := len(bufStr) - overlap(bufStr, lfm2ToolCallStartTag)
-		p.buffer.Reset()
-		p.buffer.WriteString(bufStr[end:])
-		if end > 0 {
-			events = append(events, lfm2EventContent{content: bufStr[:end]})
-		}
-		return events, false
 
 	case LFM2CollectingToolCalls:
-		if idx := p.toolClose.find(bufStr, lfm2ToolCallEndTag); idx >= 0 {
+		if idx := p.toolClose.find(bufStr); idx >= 0 {
 			toolCallContent := bufStr[:idx]
 
 			if toolCalls, err := p.parseToolCallsContent(toolCallContent); err == nil && len(toolCalls) > 0 {
 				remaining := bufStr[idx+len(lfm2ToolCallEndTag):]
+
+				// Check if there's another tool call
+				if strings.HasPrefix(remaining, lfm2ToolCallStartTag) {
+					remaining = remaining[len(lfm2ToolCallStartTag):]
+					p.toolClose = lfm2DelimiterScanner{}
+				} else {
+					// No more tool calls, go back to content
+					remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+					p.state = LFM2CollectingContent
+				}
+
 				p.buffer.Reset()
-				p.buffer.WriteString(strings.TrimLeftFunc(remaining, unicode.IsSpace))
-				p.state = LFM2CollectingContent
+				p.buffer.WriteString(remaining)
 
 				for _, tc := range toolCalls {
 					events = append(events, lfm2EventToolCall{toolCall: tc})
@@ -361,6 +367,45 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 	}
 
 	return events, false
+}
+
+// lfm2DelimiterScanner finds a tool closing tag outside quoted arguments.
+// It resumes at offset when more bytes arrive for the same tool call.
+type lfm2DelimiterScanner struct {
+	offset  int
+	quote   byte
+	escaped bool
+}
+
+func (s *lfm2DelimiterScanner) find(buf string) int {
+	for s.offset < len(buf) {
+		rest := buf[s.offset:]
+		c := rest[0]
+		if s.quote != 0 {
+			switch {
+			case s.escaped:
+				s.escaped = false
+			case c == '\\':
+				s.escaped = true
+			case c == s.quote:
+				s.quote = 0
+			}
+		} else {
+			switch c {
+			case '\'', '"':
+				s.quote = c
+			case '<':
+				if strings.HasPrefix(rest, lfm2ToolCallEndTag) {
+					return s.offset
+				}
+				if strings.HasPrefix(lfm2ToolCallEndTag, rest) {
+					return -1
+				}
+			}
+		}
+		s.offset++
+	}
+	return -1
 }
 
 // parseToolCallsContent parses one or more Python-style tool calls.

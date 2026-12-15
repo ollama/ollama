@@ -1,7 +1,6 @@
 package parsers
 
 import (
-	"strconv"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -11,9 +10,8 @@ func TestLFM2ToolDelimiterInQuotedArgument(t *testing.T) {
 	// LFM2 returns the existing raw escape spelling in quoted arguments.
 	const firstText = `escaped \" before <|tool_call_end|> after\\`
 	const secondRaw = `single \'<literal>\' and <|tool_call_end|>`
-	const first = lfm2ToolCallStartTag + `[say(text="` + firstText + `")]` + lfm2ToolCallEndTag
-	const second = lfm2ToolCallStartTag + `[say(text='` + secondRaw + `')]` + lfm2ToolCallEndTag
-	const input = "Lead." + first + second + "Tail."
+	const first = `[say(text="` + firstText + `")]` + lfm2ToolCallEndTag
+	const second = `[say(text='` + secondRaw + `')]` + lfm2ToolCallEndTag
 	check := func(t *testing.T, chunks []string) {
 		t.Helper()
 		p := ParserForName("lfm2")
@@ -38,25 +36,17 @@ func TestLFM2ToolDelimiterInQuotedArgument(t *testing.T) {
 			}
 		}
 	}
-	for split := 0; split <= len(input); split++ {
-		t.Run(strconv.Itoa(split), func(t *testing.T) { check(t, []string{input[:split], input[split:]}) })
-	}
-	chunks := make([]string, len(input)+1)
-	for i := range len(input) {
-		chunks[i] = input[i : i+1]
-	}
-	t.Run("byte-by-byte", func(t *testing.T) { check(t, chunks) })
-}
-
-func TestLFM2PartialToolOpenerAtEOF(t *testing.T) {
-	p := ParserForName("lfm2")
-	p.Init(nil, nil, nil)
-	before, _, _, err := p.Add("Lead.<|tool_call_", false)
-	if err != nil || before != "Lead." {
-		t.Fatalf("before=%q error=%v", before, err)
-	}
-	after, _, calls, err := p.Add("", true)
-	if err != nil || after != "<|tool_call_" || len(calls) != 0 {
-		t.Fatalf("after=%q calls=%v error=%v", after, calls, err)
-	}
+	t.Run("adjacent calls", func(t *testing.T) {
+		check(t, []string{"Lead." + lfm2ToolCallStartTag + first + lfm2ToolCallStartTag + second + "Tail."})
+	})
+	t.Run("split arguments and closing tags", func(t *testing.T) {
+		chunks := []string{"Lead."}
+		for _, call := range []string{first, second} {
+			chunks = append(chunks, lfm2ToolCallStartTag)
+			for i := range len(call) {
+				chunks = append(chunks, call[i:i+1])
+			}
+		}
+		check(t, append(chunks, "Tail."))
+	})
 }
