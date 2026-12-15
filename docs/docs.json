@@ -304,20 +304,6 @@
             ]
           },
           {
-            "group": "Web tools",
-            "pages": [
-              "POST /api/web_search",
-              "POST /api/web_fetch"
-            ]
-          },
-          {
-            "group": "Usage & credits",
-            "pages": [
-              "/api/cloud-usage",
-              "/api/balance"
-            ]
-          },
-          {
             "group": "Compatibility",
             "pages": [
               {
@@ -342,6 +328,20 @@
                   "POST /v1/messages"
                 ]
               }
+            ]
+          },
+          {
+            "group": "Web tools",
+            "pages": [
+              "POST /api/web_search",
+              "POST /api/web_fetch"
+            ]
+          },
+          {
+            "group": "Administration",
+            "pages": [
+              "/api/cloud-usage",
+              "/api/balance"
             ]
           }
         ]
