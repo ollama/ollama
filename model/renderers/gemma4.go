@@ -103,7 +103,9 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 		contentFirst := r.contentBeforeToolCalls && role == "model" && len(message.ToolCalls) > 0
 		messageHadContent := false
 		if contentFirst {
-			messageHadContent = r.renderMessageContent(&sb, message, role, &imageOffset)
+			// Text before the calls does not close the model turn after tool
+			// responses. Only content emitted after those responses does.
+			r.renderMessageContent(&sb, message, role, &imageOffset)
 		}
 
 		if len(message.ToolCalls) > 0 {

@@ -594,7 +594,6 @@ jobs:
               type=registry,ref=ollama/release:cache-arm64-llama-server-cuda_v12
               type=registry,ref=ollama/release:cache-arm64-llama-server-cuda_v13
               type=registry,ref=ollama/release:cache-arm64-jetpack-6
-              type=registry,ref=${{ vars.DOCKER_REPO }}:latest
           - os: linux
             arch: amd64
             archive-target: archive
@@ -613,7 +612,6 @@ jobs:
               type=registry,ref=ollama/release:cache-amd64-mlx
               type=registry,ref=ollama/release:cache-amd64-llama-server-rocm_v7_2
               type=registry,ref=ollama/release:cache-amd64-llama-server-vulkan
-              type=registry,ref=${{ vars.DOCKER_REPO }}:latest
           - os: linux
             arch: amd64
             suffix: '-rocm'
@@ -630,7 +628,6 @@ jobs:
             cache-from: |
               type=registry,ref=ollama/release:cache-amd64-llama-server-cpu
               type=registry,ref=ollama/release:cache-amd64-llama-server-rocm_v7_2
-              type=registry,ref=${{ vars.DOCKER_REPO }}:latest
     runs-on: ${{ matrix.arch == 'arm64' && format('{0}-{1}', matrix.os, matrix.arch) || matrix.os }}
     environment: release
     needs: [setup-environment, linux-depends]
@@ -638,12 +635,7 @@ jobs:
       GOFLAGS: ${{ needs.setup-environment.outputs.GOFLAGS }}
     steps:
       - uses: actions/checkout@v4
-      # Pin: v0.38.x deadlocks on the ~7.5GB type=local archive export
-      # (moby/buildkit#2950, grpc/grpc-go#9330). Unpin once a buildx release
-      # vendors grpc-go >= v1.85.0.
       - uses: docker/setup-buildx-action@v3
-        with:
-          version: v0.37.2
       - uses: docker/login-action@v3
         with:
           username: ${{ vars.DOCKER_USER }}
@@ -657,7 +649,10 @@ jobs:
           sbom: false
           build-args: ${{ matrix.build-args }}
           outputs: type=image,name=${{ vars.DOCKER_REPO }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: ${{ matrix.cache-from }}
+          # vars.DOCKER_REPO resolves empty inside strategy.matrix, so reference it at step level.
+          cache-from: |
+            type=registry,ref=${{ vars.DOCKER_REPO }}:latest
+            ${{ matrix.cache-from }}
           cache-to: type=inline
       - run: |
           mkdir -p ${{ matrix.os }}-${{ matrix.arch }}
@@ -677,7 +672,9 @@ jobs:
           sbom: false
           build-args: ${{ matrix.build-args }}
           outputs: type=local,dest=dist/${{ matrix.os }}-${{ matrix.arch }}
-          cache-from: ${{ matrix.cache-from }}
+          cache-from: |
+            type=registry,ref=${{ vars.DOCKER_REPO }}:latest
+            ${{ matrix.cache-from }}
       - name: Verify Linux build payloads
         shell: bash
         run: |

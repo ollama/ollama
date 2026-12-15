@@ -21,11 +21,6 @@ func globalScaleFactor(scale *Array) *Array {
 	return DivScalar(scale, Nvfp4MaxProduct)
 }
 
-// identityGlobalScale leaves a value unchanged.
-func identityGlobalScale() *Array {
-	return FromValue(float32(Nvfp4MaxProduct))
-}
-
 // scaleAndCast applies a global scale to an output and casts back, fusing the
 // divide, multiply and cast into one kernel. Eagerly this is several: MLX
 // promotes binary operands with an astype, so a bf16 input times a float32
@@ -102,8 +97,10 @@ func Dequantize(w, scales, biases *Array, groupSize, bits int, mode string, glob
 	return out
 }
 
-// QuantizedMatmul applies globalScale to the output; MLX's quantized_matmul
-// has none of its own.
+// QuantizedMatmul passes globalScale to MLX's quantized_matmul, which applies
+// it to the fp32 accumulator inside the kernel. MLX accepts only a scalar
+// float32 scale in nvfp4 mode, so other shapes (per-row, per-bank) fall back
+// to scaling the output here.
 func QuantizedMatmul(x, w, scales, biases *Array, transpose bool, groupSize, bits int, mode string, globalScale *Array) *Array {
 	cMode := C.CString(mode)
 	defer C.free(unsafe.Pointer(cMode))
@@ -115,10 +112,21 @@ func QuantizedMatmul(x, w, scales, biases *Array, transpose bool, groupSize, bit
 		b = biases.ctx
 	}
 
+	// The native argument requires a scalar float32 scale and nvfp4 mode;
+	// globalScale is stored in that representation (ToMLXGlobalScale) but
+	// callers may hold other shapes.
+	var gs C.mlx_array
+	fallback := false
+	if globalScale != nil && (mode != "nvfp4" || globalScale.Size() != 1) {
+		fallback = true
+	} else if globalScale != nil {
+		gs = globalScale.ctx
+	}
+
 	out := New("QUANTIZED_MATMUL")
-	mlxCheck(C.mlx_quantized_matmul(&out.ctx, x.ctx, w.ctx, scales.ctx, b, C.bool(transpose), optGroupSize, optBits, cMode, DefaultStream().ctx))
-	if globalScale != nil {
-		out = scaleAndCast(out, globalScale)
+	mlxCheck(C.mlx_quantized_matmul(&out.ctx, x.ctx, w.ctx, scales.ctx, b, C.bool(transpose), optGroupSize, optBits, cMode, gs, DefaultStream().ctx))
+	if fallback {
+		return scaleAndCast(out, globalScale)
 	}
 	return out
 }

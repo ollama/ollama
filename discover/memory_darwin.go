@@ -15,21 +15,17 @@ func (m *memoryPlatform) Read() (MemoryHeadroom, error) {
 	if err != nil {
 		return MemoryHeadroom{}, err
 	}
-	observation.ReclaimBytes = m.observePressure(compressed, swappedOut)
-	if observation.ReclaimBytes > 0 {
-		observation.Pressure = PressureElevated
-	}
+	observation.ReclaimBytes = m.observePressure(compressed, swappedOut, observation.Pressure)
 	return observation, nil
 }
 
-func (m *memoryPlatform) observePressure(compressed, swappedOut int64) int64 {
+func (m *memoryPlatform) observePressure(compressed, swappedOut int64, pressure PressureLevel) int64 {
 	var growth int64
-	if m.observed {
-		// Swapping can reduce the compressor's resident count even while the
-		// system remains under pressure. Report new swap-outs independently so
-		// the consumer can release cold history in that situation as well.
+	if m.observed && pressure >= PressureElevated {
 		growth = max(0, compressed-m.compressed) + max(0, swappedOut-m.swappedOut)
 	}
+	// Advance both baselines even when pressure is normal so a later warning
+	// does not charge the runner for earlier activity.
 	m.compressed, m.swappedOut, m.observed = compressed, swappedOut, true
 	return growth
 }

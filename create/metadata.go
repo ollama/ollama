@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ollama/ollama/mlxrunner/model/deepseek_v41"
 	modelparsers "github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/thinking"
 	"github.com/ollama/ollama/types/model"
@@ -17,6 +18,16 @@ import (
 // server-side safetensors imports. Explicit parser and renderer values take
 // precedence when compatible with the source model's scoring format.
 func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverride, rendererOverride string) (model.ConfigV2, error) {
+	if cfg.Architecture() == "DeepseekV41ForCausalLM" {
+		path := filepath.Join(modelDir, "config.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return model.ConfigV2{}, fmt.Errorf("read %s: %w", path, err)
+		}
+		if err := deepseek_v41.ValidateConfig(data); err != nil {
+			return model.ConfigV2{}, fmt.Errorf("unsupported DeepSeek V4.1 source config: %w", err)
+		}
+	}
 	chatTemplate, err := readChatTemplateStrict(modelDir)
 	if err != nil {
 		return model.ConfigV2{}, err
@@ -93,6 +104,12 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 		capabilities = []string{"speech"}
 	} else {
 		capabilities = inferCompletionCapabilitiesFromConfig(cfg, chatTemplate, parserName)
+	}
+	if cfg.Architecture() == "DeepseekV41ForCausalLM" {
+		capabilities = []string{"completion"}
+		if cfg.VisionConfig != nil {
+			capabilities = append(capabilities, "vision")
+		}
 	}
 	if rendererName == "lfm3-omni" || rendererName == "lfm3-audio" {
 		capabilities = lfm3AudioCapabilities(capabilities)
@@ -214,7 +231,14 @@ func isQwen35Family(s string) bool {
 
 func isQwen4Family(s string) bool {
 	s = strings.ToLower(s)
-	return strings.Contains(s, "qwen4exp") || strings.Contains(s, "qwen4_exp")
+	return strings.Contains(s, "qwen4exp") || strings.Contains(s, "qwen4_exp") || isQwen4Moe(s)
+}
+
+// isQwen4Moe matches the open-source Qwen4 architecture, which has its own chat
+// encoding; qwen4_exp checkpoints keep the qwen3.8 format.
+func isQwen4Moe(s string) bool {
+	s = strings.ToLower(s)
+	return strings.Contains(s, "qwen4moe") || strings.Contains(s, "qwen4_moe")
 }
 
 func qwen35RendererNameFromTemplate(chatTemplate string) string {
@@ -223,6 +247,18 @@ func qwen35RendererNameFromTemplate(chatTemplate string) string {
 		return "qwen3.8"
 	}
 	return "qwen3.5"
+}
+
+// Gemma 4 fine-tunes share architecture IDs. Recognize the publisher's
+// content-before-tool-calls template from its output expressions, not the
+// local model name or the presence of thinking controls shared by other variants.
+func gemma4RendererNameFromTemplate(chatTemplate string) string {
+	content := strings.Index(chatTemplate, "{{- captured_content -}}")
+	toolCall := strings.Index(chatTemplate, "'<|tool_call>call:'")
+	if content >= 0 && toolCall > content {
+		return "gemma4-nemotron"
+	}
+	return "gemma4"
 }
 
 func lagunaRendererParserNameFromTemplate(modelDir, chatTemplate string) (string, error) {
@@ -282,6 +318,8 @@ func parserNameForConfig(modelDir string, cfg sourceModelConfig, chatTemplate st
 func parserNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 	s = strings.ToLower(s)
 	switch {
+	case s == "deepseekv41forcausallm" || s == "deepseek_v41":
+		return "deepseek-v41", nil
 	case s == "ricursiveforcausallm" || s == "ricursive":
 		return "ripple", nil
 	case strings.Contains(s, "flint"):
@@ -300,6 +338,8 @@ func parserNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 		return "deepseek3", nil
 	case strings.Contains(s, "gemma4"):
 		return "gemma4", nil
+	case isQwen4Moe(s):
+		return "qwen4", nil
 	case isQwen4Family(s), isQwen35Family(s):
 		return "qwen3.5", nil
 	case strings.Contains(s, "qwen3"):
@@ -324,6 +364,8 @@ func rendererNameForConfig(modelDir string, cfg sourceModelConfig, chatTemplate 
 func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 	s = strings.ToLower(s)
 	switch {
+	case s == "deepseekv41forcausallm" || s == "deepseek_v41":
+		return "deepseek-v41", nil
 	case s == "ricursiveforcausallm" || s == "ricursive":
 		return "ripple", nil
 	case strings.Contains(s, "flint"):
@@ -336,12 +378,16 @@ func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error)
 		return lagunaRendererParserNameFromTemplate(modelDir, chatTemplate)
 	case strings.Contains(s, "cohere2moe") || strings.Contains(s, "cohere2_moe"):
 		return "cohere", nil
+	case strings.Contains(s, "molmo3"):
+		return "molmo3", nil
 	case strings.Contains(s, "gemma4"):
-		return "gemma4", nil
+		return gemma4RendererNameFromTemplate(chatTemplate), nil
 	case strings.Contains(s, "glm4") || strings.Contains(s, "glm-4"):
 		return "glm-4.7", nil
 	case strings.Contains(s, "deepseek"):
 		return "deepseek3", nil
+	case isQwen4Moe(s):
+		return "qwen4", nil
 	case isQwen4Family(s):
 		return "qwen3.8", nil
 	case isQwen35Family(s):

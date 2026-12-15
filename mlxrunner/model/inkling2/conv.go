@@ -28,7 +28,7 @@ func (s shortConv) forward(x, dynamic *mlx.Array, b *batch.Batch, layerCache cac
 			terms += taps
 		}
 		history := recurrent.Get(b, x.DType())
-		y, next := mlx.ShortConvolution(history.ConvState(), x, s.Weight, dynamic, s.heads, float32(1/math.Sqrt(float64(terms))))
+		y, next := shortConvolution(history.ConvState(), x, s.Weight, dynamic, s.heads, float32(1/math.Sqrt(float64(terms))))
 		if y != nil {
 			putConvStates(recurrent, b, history, x, next)
 			return y
@@ -68,7 +68,7 @@ func (s shortConv) forwardAdd(x, residual *mlx.Array, dtype mlx.DType, b *batch.
 		!slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
 		history := recurrent.Get(b, x.DType())
 		scale := float32(1 / math.Sqrt(float64(s.Weight.Dim(0)+1)))
-		if sum, next := mlx.ShortConvolutionAdd(history.ConvState(), x, s.Weight, residual, scale, dtype); sum != nil {
+		if sum, next := shortConvolutionAdd(history.ConvState(), x, s.Weight, residual, scale, dtype); sum != nil {
 			putConvStates(recurrent, b, history, x, next)
 			return sum
 		}
@@ -78,18 +78,37 @@ func (s shortConv) forwardAdd(x, residual *mlx.Array, dtype mlx.DType, b *batch.
 
 // putConvStates stores a kernel's final conv state. A forward with snapshot
 // splits, such as draft verification, also stores the state after each split:
-// the trailing inputs of [state; x] through it. Short forwards keep them as
-// views of one small concat; longer ones copy them out, so a held snapshot
-// does not keep the whole forward's input alive.
+// the trailing inputs of [state; x] through it. A split at or past the state's
+// tail reads only x, so it stays a view. Earlier splits share one concat of
+// the prior state and the short x prefix they need, never the whole input.
+// Longer forwards copy them out, so a held snapshot does not keep the whole
+// forward's input alive.
 func putConvStates(recurrent cache.Recurrent, b *batch.Batch, history *nn.RecurrentHistory, x, next *mlx.Array) {
+	// A speculative batch selects each row's state after acceptance from
+	// the prior states and inputs, rather than keeping one per boundary.
+	if d, ok := recurrent.(cache.ConvDeferrer); ok && d.DeferConv(b, history.ConvState(), x) {
+		return
+	}
 	splits := recurrent.SnapshotSplits(x.Dim(1))
 	states := make([]*mlx.Array, 0, len(splits)+1)
 	if len(splits) > 0 {
 		prior := history.ConvState()
 		tail := prior.Dim(1)
-		full := mlx.Concatenate([]*mlx.Array{prior, x}, 1)
+		early := 0
 		for _, split := range splits {
-			state := full.Slice(mlx.Slice(), mlx.Slice(split, split+tail), mlx.Slice())
+			if split < tail {
+				early = max(early, split)
+			}
+		}
+		window := prior
+		if early > 0 {
+			window = mlx.Concatenate([]*mlx.Array{prior, x.Slice(mlx.Slice(), mlx.Slice(0, early), mlx.Slice())}, 1)
+		}
+		for _, split := range splits {
+			state := window.Slice(mlx.Slice(), mlx.Slice(split, split+tail), mlx.Slice())
+			if split >= tail {
+				state = x.Slice(mlx.Slice(), mlx.Slice(split-tail, split), mlx.Slice())
+			}
 			if x.Dim(1) > shortTargetRows {
 				state = mlx.Contiguous(state, false)
 			}

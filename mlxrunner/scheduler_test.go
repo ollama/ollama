@@ -304,14 +304,15 @@ type schedulingDraft struct {
 
 func (d *schedulingDraft) NewCaches() []cache.Cache { return []cache.Cache{cache.NewKVCache()} }
 func (d *schedulingDraft) Forward(b *batch.Batch, _, cs []cache.Layer) (*mlx.Array, *mlx.Array) {
-	L := b.InputIDs.Dim(1)
-	kv := b.InputIDs.AsType(mlx.DTypeFloat32).Reshape(1, 1, L, 1)
+	B, L := b.InputIDs.Dim(0), b.InputIDs.Dim(1)
+	d.batches = append(d.batches, B)
+	kv := b.InputIDs.AsType(mlx.DTypeFloat32).Reshape(B, 1, L, 1)
 	cs[0].(cache.Attention).Update(b, kv, kv)
 	ids := b.InputIDs.Ints()
 	for i, id := range ids {
 		ids[i] = d.predict[id]
 	}
-	out := oneHotLogits(ids)
+	out := oneHotLogits(ids).Reshape(B, L, mtpTestVocab)
 	return out, out
 }
 
@@ -319,7 +320,7 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 	for _, tc := range []struct {
 		draft  string
 		reject bool
-	}{{"mtp", false}, {"mtp", true}, {"mtp-cache", false}, {"mtp-cache", true}, {"dflash", false}, {"dflash", true}, {"dflash2", true}} {
+	}{{"mtp", false}, {"mtp", true}, {"mtp-cache", false}, {"mtp-cache", true}, {"mtp-cache-batch", false}, {"mtp-cache-batch", true}, {"dflash", false}, {"dflash", true}, {"dflash2", true}, {"dflash2-batch", true}} {
 		t.Run(fmt.Sprintf("%s/reject=%t", tc.draft, tc.reject), func(t *testing.T) {
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				predict := map[int32]int32{0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 1}
@@ -332,16 +333,28 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 				r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096), parallel: 2}
 				r.cache = newPrefixCache(m.NewCaches())
 				var draft model.DraftModel = &fakeMTPDraft{predict: draftPredict}
+				var batchDraft *batchedSelectedBlockDraft
+				var sharedMTP *schedulingDraft
 				switch tc.draft {
-				case "mtp-cache":
-					draft = &schedulingDraft{fakeMTPDraft: fakeMTPDraft{predict: draftPredict}}
+				case "mtp-cache", "mtp-cache-batch":
+					head := &schedulingDraft{fakeMTPDraft: fakeMTPDraft{predict: draftPredict}}
+					draft = head
+					if tc.draft == "mtp-cache-batch" {
+						sharedMTP = head
+					}
 				case "dflash":
 					draft = &fakeBlockDraft{predict: draftPredict, blockSize: 8, maskToken: 7}
-				case "dflash2":
+				case "dflash2", "dflash2-batch":
 					// The selector intentionally proposes wrong tokens to exercise
 					// sparse-proposal rejection across the same mode transitions.
-					draft = &selectedBlockDraft{&fakeBlockDraft{predict: draftPredict, blockSize: 8, maskToken: 7}}
+					selected := &selectedBlockDraft{&fakeBlockDraft{predict: draftPredict, blockSize: 8, maskToken: 7}}
+					draft = selected
+					if tc.draft == "dflash2-batch" {
+						batchDraft = &batchedSelectedBlockDraft{selectedBlockDraft: selected}
+						draft = batchDraft
+					}
 				}
+				_, fixedDepth := draft.(model.BlockSelector)
 				r.spec = newSpeculation(r, pipelineSlot, draft, r.cache.caches, nil)
 				s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
 				defer func() {
@@ -372,9 +385,13 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 								continue
 							}
 							req := slot.request
-							if tc.draft == "dflash2" && (!req.spec.fixedDepth || req.spec.limit != dflash2Depth) {
+							if fixedDepth && (!req.spec.fixedDepth || req.spec.limit != dflash2Depth) {
 								t.Fatalf("slot %d lost DFlash2 depth: fixed=%t limit=%d", slot.id, req.spec.fixedDepth, req.spec.limit)
 							}
+							// The scheduler defers a verified round's rollback
+							// under the next draft; the committed chain these
+							// assertions walk is what remains once it has run.
+							req.spec.drainRollback()
 							// Every target write follows the request's own token chain,
 							// even across speculative rejection, join, leave and cancel.
 							want := slices.Clone(req.request.Tokens)
@@ -397,8 +414,21 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 						s.admitGeneration(req, s.selectSlot(req))
 						for _, slot := range s.slots {
 							if slot != nil && slot.request != nil && !slot.request.spec.fixedDepth {
-								pinDraftLimit(slot.request.spec, 3)
+								if sharedMTP != nil {
+									// Seed the initial solo step, while retaining the actual adaptive controller.
+									slot.request.spec.limit = 3
+								} else {
+									pinDraftLimit(slot.request.spec, 3)
+								}
 							}
+						}
+						if sharedMTP != nil {
+							// Keep the handoff path deterministic: these tests validate state, not the cost predictor.
+							c := newDepthController()
+							c.cost.observe(0, time.Second)
+							c.cost.observe(1, time.Microsecond)
+							c.scheduled = 1
+							s.drafting.depths = map[draftBatchSize]*depthController{{rows: 2, drafting: 2}: c}
 						}
 					})
 				}
@@ -430,6 +460,20 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 				if !sharedVerification {
 					t.Fatal("requests never shared a multi-token verification forward")
 				}
+				if tc.draft == "mtp" && draft.(*fakeMTPDraft).anchorChecks == 0 {
+					t.Fatal("cacheless anchor contract was never checked")
+				}
+				if batchDraft != nil && !slices.Contains(batchDraft.batches, 2) {
+					t.Fatalf("overlapping requests never shared a draft forward: batches %v", batchDraft.batches)
+				}
+				if sharedMTP != nil {
+					if !slices.Contains(sharedMTP.batches, 2) {
+						t.Fatalf("enabled cached MTP never shared proposals: %v", sharedMTP.batches)
+					}
+					if tc.reject && first.spec.stats.accepted >= first.spec.stats.drafted {
+						t.Fatal("shared MTP rejection was not exercised")
+					}
+				}
 				for range 3 {
 					step()
 				}
@@ -439,13 +483,36 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 				before = second.spec.stats.drafted
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
+				batchesBeforeCancel := 0
+				if batchDraft != nil {
+					batchesBeforeCancel = len(batchDraft.batches)
+				}
+				mtpBeforeCancel := 0
+				if sharedMTP != nil {
+					mtpBeforeCancel = len(sharedMTP.batches)
+				}
 				c := newRequest(ctx, 6, 30)
 				admit(c)
 				third := s.slots[0].request
 				step()
 				step()
+				if sharedMTP != nil {
+					// The survivor may first settle its parked single-row pipeline.
+					for range c.Options.NumPredict {
+						if third.finished || slices.Contains(sharedMTP.batches[mtpBeforeCancel:], 2) {
+							break
+						}
+						step()
+					}
+					if !slices.Contains(sharedMTP.batches[mtpBeforeCancel:], 2) || third.finished {
+						t.Fatal("cancelled row did not enter an enabled shared MTP forward")
+					}
+				}
 				if second.spec.stats.drafted <= before {
 					t.Fatal("second request stopped drafting while third was active")
+				}
+				if batchDraft != nil && !slices.Contains(batchDraft.batches[batchesBeforeCancel:], 2) {
+					t.Fatalf("cancelled request never shared a draft forward: batches %v", batchDraft.batches[batchesBeforeCancel:])
 				}
 				cancel()
 				for range 70 {
@@ -635,7 +702,7 @@ func TestBatchSchedulerShutdownWithBlockedReaders(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- r.runBatchRequests(ctx) }()
+	go func() { done <- r.runBatchRequests(ctx, ctx.Done()) }()
 	responses := []chan CompletionResponse{make(chan CompletionResponse, 1), make(chan CompletionResponse, 1)}
 	for i, ch := range responses {
 		req := request{Ctx: context.Background(), Tokens: []int32{int32(i + 1)}, Responses: ch, CompletionRequest: CompletionRequest{Options: api.Options{NumPredict: 1000}}}
@@ -740,6 +807,69 @@ func TestBatchSchedulerMaterializesParkedState(t *testing.T) {
 	})
 }
 
+// A shared round that ends its request on a stop string must not propose
+// another round for it.
+func TestBatchSchedulerStopStringEndsDrafting(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tok := newTestTokenizer(t, []int32{7})
+		m := &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}
+		r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096), parallel: 2}
+		r.cache = newPrefixCache(m.NewCaches())
+		r.spec = newSpeculation(r, pipelineSlot, &fakeMTPDraft{}, r.cache.caches, nil)
+		s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
+		// Price plain decode out so every shared tick drafts and the stop lands
+		// in a verified round, not on the plain path.
+		c := newDepthController()
+		c.drafterLimit = 1
+		c.cost.observe(0, time.Second)
+		c.cost.observe(1, time.Microsecond)
+		s.drafting.depths = map[draftBatchSize]*depthController{{rows: 2, drafting: 2}: c}
+		defer func() {
+			for _, slot := range s.slots {
+				if slot.request != nil {
+					s.finish(slot, context.Canceled)
+				}
+				slot.cache.close()
+			}
+			r.cache.close()
+			r.Sampler.Free()
+		}()
+		var stopped *batchRequest
+		mlx.Scoped(func() {
+			for i, token := range []int32{1, 2} {
+				options := api.Options{NumPredict: 1000}
+				if i == 0 {
+					// The model repeats its prompt token, so this stops mid-stream.
+					options.Stop = []string{strings.Repeat("1", 12)}
+				}
+				s.admit(request{
+					Ctx: context.Background(), Tokens: []int32{token, token}, Responses: make(chan CompletionResponse, 256),
+					CompletionRequest: CompletionRequest{Options: options},
+					SamplerOpts:       sample.Options{Temperature: 0},
+				})
+			}
+			stopped = s.slots[0].request
+		})
+		for range 40 {
+			mlx.Scoped(func() { s.step() })
+			if stopped.finished {
+				break
+			}
+		}
+		if !stopped.finished || stopped.output.final.DoneReason != 0 {
+			t.Fatal("the stop string did not finish the request")
+		}
+		if stopped.spec.stats.drafted == 0 {
+			t.Fatal("the request finished before sharing a speculative round")
+		}
+		for _, g := range s.pending {
+			if slices.Contains(g.slots, s.slots[0]) {
+				t.Fatal("a request finished by a stop string proposed another round")
+			}
+		}
+	})
+}
+
 // Cold slots must discover a useful speculative depth while both clients remain
 // active, without learning peer costs as single-request costs.
 func TestBatchSchedulerLearnsDraftDepth(t *testing.T) {
@@ -806,6 +936,9 @@ func TestBatchSchedulerLearnsDraftDepth(t *testing.T) {
 				}
 				if !shared {
 					t.Fatal("cold slots never shared speculative verification")
+				}
+				if !logprobs && !slices.Contains(r.spec.draft.(*fakeMTPDraft).batches, 2) {
+					t.Fatal("concurrent controller never shared MTP proposals")
 				}
 				for _, slot := range s.slots {
 					req := slot.request
@@ -913,7 +1046,7 @@ func TestBatchSchedulerBlockAcceptanceFollowsEachRow(t *testing.T) {
 		r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096), parallel: 3}
 		r.cache = newPrefixCache(m.NewCaches())
 		selector := &selectedBlockDraft{&fakeBlockDraft{predict: predict, blockSize: 8, maskToken: 7}}
-		draft := &adaptiveBlockSelector{&observeProposalRows{selectedBlockDraft: selector}}
+		draft := &batchedAdaptiveBlockDraft{&batchedSelectedBlockDraft{selectedBlockDraft: selector}}
 		r.spec = newSpeculation(r, pipelineSlot, draft, r.cache.caches, nil)
 		if !r.spec.depth.block || !r.spec.depth.acc.pooled {
 			t.Fatal("an adaptive block selector's speculation lacks the pooled block depth controller")
@@ -940,6 +1073,9 @@ func TestBatchSchedulerBlockAcceptanceFollowsEachRow(t *testing.T) {
 		})
 		for range 16 {
 			mlx.Scoped(func() { s.step() })
+		}
+		if !slices.Contains(draft.batches, 2) {
+			t.Fatal("adaptive rows never shared a draft forward")
 		}
 		for i, slot := range s.slots {
 			session := slot.request.spec
@@ -977,9 +1113,19 @@ func TestBatchSchedulerBlockAcceptanceFollowsEachRow(t *testing.T) {
 			t.Fatal("blocked request learned from another row's verification")
 		}
 		blocked.request.Responses = responses
+		before := len(draft.batches)
 		mlx.Scoped(func() { s.step() })
 		if !slices.Contains(s.drafting.requests, blocked) || s.drafting.depths[draftBatchSize{rows: 3, drafting: 2}].cost != oldCosts {
 			t.Fatal("returning request failed to rejoin the previous batch shape")
+		}
+		for range 8 {
+			if len(draft.batches) > before {
+				break
+			}
+			mlx.Scoped(func() { s.step() })
+		}
+		if !slices.Contains(draft.batches[before:], 2) {
+			t.Fatal("returning request never rejoined a shared draft forward")
 		}
 	})
 }

@@ -2,8 +2,46 @@ package create
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 )
+
+// Qwen4 MoE checkpoints keep the publisher's tiktoken tokenizer at the root and
+// the HF-compatible tokenizer.json only under tokenizer-compat/.
+const qwen4CompatTokenizer = "tokenizer-compat/tokenizer.json"
+
+// qwen4CompatTokenizerFiles lists that tokenizer, at its publisher path, for a
+// Qwen4 MoE checkpoint without a root tokenizer.json. Other checkpoints get
+// nothing.
+func qwen4CompatTokenizerFiles(dir string, names []string) ([]string, error) {
+	if slices.Contains(names, "tokenizer.json") {
+		return nil, nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, "config.json")); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	cfg, _, err := readSourceModelConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Architecture() != "Qwen4MoeForConditionalGeneration" {
+		return nil, nil
+	}
+	info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(qwen4CompatTokenizer)))
+	if err != nil {
+		return nil, fmt.Errorf("Qwen4 checkpoint without tokenizer.json requires %s: %w", qwen4CompatTokenizer, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("Qwen4 tokenizer %s must be a regular file", qwen4CompatTokenizer)
+	}
+	return []string{qwen4CompatTokenizer}, nil
+}
 
 type qwen4ExpImportTransform struct{}
 

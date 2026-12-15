@@ -1832,27 +1832,24 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 	return c.Do(req)
 }
 
+// getValue returns the value of key in a WWW-Authenticate challenge. The
+// header comes from the registry, so malformed input must not panic.
 func getValue(header, key string) string {
-	startIdx := strings.Index(header, key+"=")
-	if startIdx == -1 {
+	_, v, ok := strings.Cut(header, key+"=")
+	if !ok {
 		return ""
 	}
 
-	// Move the index to the starting quote after the key.
-	startIdx += len(key) + 2
-	endIdx := startIdx
-
-	for endIdx < len(header) {
-		if header[endIdx] == '"' {
-			if endIdx+1 < len(header) && header[endIdx+1] != ',' { // If the next character isn't a comma, continue
-				endIdx++
-				continue
-			}
-			break
+	if v, ok := strings.CutPrefix(v, `"`); ok {
+		// A quoted value ends at the first `",` or at a closing quote at the end.
+		if i := strings.Index(v, `",`); i >= 0 {
+			return v[:i]
 		}
-		endIdx++
+		return strings.TrimSuffix(v, `"`)
 	}
-	return header[startIdx:endIdx]
+
+	v, _, _ = strings.Cut(v, ",")
+	return v
 }
 
 func parseRegistryChallenge(authStr string) registryChallenge {

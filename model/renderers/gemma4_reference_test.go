@@ -33,8 +33,9 @@ import (
 const (
 	gemma4E2BTemplate = "testdata/gemma4_e2b_chat_template.jinja2"
 	gemma431BTemplate = "testdata/gemma4_31b_chat_template.jinja2"
-	// Copied byte-for-byte from the publisher's chat_template.jinja.
-	// SHA-256: 35b7d0641b6fb4ee41c3bc623e85bdb7d583c40f6ae9f24514ae58a9d57119f3.
+	// chat_template.jinja from nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16
+	// at a72c56a64fbff24246ca8ffb44e7e445c1d08631, copied byte-for-byte.
+	// SHA-256: eb6e372b1e1dbdb3782d3c264a292afb446df162d3afaed6a8d7052c570fb571.
 	gemma4NemotronTemplate = "testdata/gemma4_nemotron_chat_template.jinja2"
 )
 
@@ -1689,6 +1690,32 @@ func TestGemma4RendererCanonicalToolContinuations(t *testing.T) {
 			assert.NotContains(t, got, "First.<turn|>\n<|tool_call>")
 			assert.NotContains(t, got, "Checking.<turn|>\nDone.")
 		})
+	}
+}
+
+func TestGemma4NemotronMixedToolResult(t *testing.T) {
+	messages := []api.Message{
+		{Role: "user", Content: "List files"},
+		{Role: "assistant", Content: "Checking.", ToolCalls: []api.ToolCall{{
+			ID: "call1", Function: api.ToolCallFunction{Name: "bash", Arguments: testArgs(map[string]any{"command": "ls"})},
+		}}},
+		{Role: "tool", ToolCallID: "call1", Content: "file1.txt"},
+	}
+	// The text precedes the call. It must not close the turn after the result.
+	const suffix = `<|turn>model` + "\nChecking." +
+		`<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>` +
+		`<|tool_response>response:bash{value:<|"|>file1.txt<|"|>}<tool_response|>`
+	for _, think := range []*api.ThinkValue{thinkFalse(), thinkTrue()} {
+		got, err := RenderWithRenderer("gemma4-nemotron", messages, bashSmallTool(), think)
+		assert.NoError(t, err)
+		want := suffix
+		if think.Bool() {
+			want += "<|channel>thought\n"
+		}
+		assert.True(t, strings.HasSuffix(got, want), "want suffix %q, got %q", want, got)
+		if os.Getenv("VERIFY_JINJA2") != "" {
+			assert.Equal(t, renderWithJinja2Template(t, gemma4NemotronTemplate, messages, bashSmallTool(), think), got)
+		}
 	}
 }
 

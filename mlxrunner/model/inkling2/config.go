@@ -44,6 +44,11 @@ type textConfig struct {
 	ValueNorm    bool    `json:"use_value_norm_no_gamma"`
 	QueryBias    bool    `json:"q_bias"`
 	OutputBias   bool    `json:"o_bias"`
+
+	// A second norm weight applied before normalizing, which the runtime
+	// doesn't load. Small sets both false; Mini omits them.
+	PreNormPreAffine   bool `json:"pre_norm_pre_affine"`
+	FinalNormPreAffine bool `json:"final_norm_pre_affine"`
 }
 
 func (c textConfig) validate() error {
@@ -62,6 +67,28 @@ func (c textConfig) validate() error {
 	}
 	if c.SharedExperts != 0 || c.QueryBias || c.OutputBias || !c.ValueNorm {
 		return fmt.Errorf("unsupported Inkling2 expert, attention bias or value normalization configuration")
+	}
+	if c.PreNormPreAffine || c.FinalNormPreAffine {
+		return fmt.Errorf("unsupported Inkling2 pre-affine norms")
+	}
+	return nil
+}
+
+const (
+	loopArchitecture  = "Inkling2LoopForConditionalGeneration"
+	smallArchitecture = "Inkling2ForConditionalGeneration"
+)
+
+// checkArchitecture rejects a looped architecture without a loop_config and
+// Small's with one, so neither runs the wrong layer order.
+func (c textConfig) checkArchitecture(architectures []string) error {
+	for _, arch := range architectures {
+		switch {
+		case arch == loopArchitecture && c.Loop == nil:
+			return fmt.Errorf("%s config has no loop_config", arch)
+		case arch == smallArchitecture && c.Loop != nil:
+			return fmt.Errorf("%s config has a loop_config", arch)
+		}
 	}
 	return nil
 }
