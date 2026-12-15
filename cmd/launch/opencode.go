@@ -16,25 +16,25 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/cmd/internal/fileutil"
 	"github.com/ollama/ollama/envconfig"
 	"golang.org/x/mod/semver"
 )
 
-const openCodeInstallScript = "curl -fsSL https://opencode.ai/install | bash"
+const openCodeInstallScript = "curl -fsSL https://opencode.ai/v2/install | bash"
 
 const openCodeDefaultMaxOutputTokens = 32_000
 
 var openCodeGOOS = runtime.GOOS
 
-// OpenCode implements Runner and Editor for OpenCode integration.
-// Config is passed via OPENCODE_CONFIG_CONTENT env var at launch time
-// instead of writing to opencode's config files.
-type OpenCode struct {
-	configContent string // JSON config built by Edit, passed to Run via env var
+// openCodeV1 owns the released OpenCode 1 setup for a single launch.
+type openCodeV1 struct {
+	binary        openCodeBinary
+	configContent string
 }
 
-func (o *OpenCode) String() string { return "OpenCode" }
+func (o *openCodeV1) String() string { return "OpenCode" }
 
 // findOpenCode returns the opencode binary path, checking PATH first then the
 // curl installer location (~/.opencode/bin) which may not be on PATH yet.
@@ -57,37 +57,92 @@ func findOpenCode() (string, bool) {
 	return "", false
 }
 
-func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error {
-	opencodePath, err := ensureOpenCodeInstalled()
+func (c *launcherClient) launchOpenCodeV1(ctx context.Context, openCode *openCodeV1, saved *config.IntegrationConfig) error {
+	installed, err := c.modelInventory().Load(ctx)
+	if err != nil {
+		return fmt.Errorf("list Ollama models: %w", err)
+	}
+	preferred := append(readModelJSONModels(), editorPreCheckedModels(saved, "")...)
+	cloudDisabled, _ := cloudStatusDisabled(ctx, c.apiClient)
+	if cloudDisabled {
+		installed = slices.DeleteFunc(installed, func(model LaunchModel) bool {
+			return model.Remote || isCloudModelName(model.Name)
+		})
+	}
+	names := launchModelNames(installed)
+	if !cloudDisabled {
+		// A previously selected cloud model can be available even without a local tag.
+		for _, name := range preferred {
+			if isCloudModelName(name) {
+				names = append(names, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return openCode.Run("", nil, nil)
+	}
+
+	models := c.resolveRunModels(ctx, "opencode", names)
+	primary := openCodeV1DefaultModel(models, preferred)
+	openCode.configContent, err = buildInlineConfig(primary, models)
 	if err != nil {
 		return err
 	}
+	models = openCodeRuntimeModels(models, c.recommendations(ctx))
+	return openCode.Run(primary.Name, models, nil)
+}
+
+func openCodeV1DefaultModel(models []LaunchModel, preferred []string) LaunchModel {
+	supportsChat := func(model LaunchModel) bool {
+		return len(model.Capabilities) == 0 || model.HasCapability("completion") || model.ToolCapable
+	}
+	for _, name := range preferred {
+		if model, ok := findLaunchModel(models, name); ok && supportsChat(model) {
+			return model
+		}
+	}
+
+	var local, cloud LaunchModel
+	for _, model := range models {
+		if !supportsChat(model) {
+			continue
+		}
+		if model.Remote || isCloudModelName(model.Name) {
+			if cloud.Name == "" {
+				cloud = model
+			}
+			continue
+		}
+		if model.ToolCapable && !isDeprecatedLaunchModel(model.Name) {
+			return model
+		}
+		if local.Name == "" {
+			local = model
+		}
+	}
+	if local.Name != "" {
+		return local
+	}
+	return cloud
+}
+
+func (o *openCodeV1) Run(model string, models []LaunchModel, args []string) error {
 	content, err := o.runContent(model, models, args...)
 	if err != nil {
 		return err
 	}
-	version := openCodeVersion(opencodePath)
-	content, err = openCodeConfigForVersion(content, version, models)
+	content, err = openCodeV1ConfigForVersion(content, o.binary.version, models)
 	if err != nil {
 		return err
 	}
 	if len(args) == 0 && model != "" {
-		switch semver.Major(version) {
-		case "v2":
-			// The shared v2 service does not inherit this launch's inline config.
-			args = []string{"--standalone"}
-		case "v1":
-			// V1 needs an explicit selection to override an agent's configured model.
-			if primary, ok := findLaunchModel(models, model); ok {
-				model = primary.Name
-			}
-			args = []string{"--model", "ollama/" + model}
+		if primary, ok := findLaunchModel(models, model); ok {
+			model = primary.Name
 		}
+		args = []string{"--model", "ollama/" + model}
 	}
-	cmd := exec.Command(opencodePath, args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd := exec.Command(o.binary.path, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = os.Environ()
 	if content != "" {
 		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+content)
@@ -95,18 +150,12 @@ func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error 
 	return cmd.Run()
 }
 
-// An unknown version retains the legacy config and adds no version-specific flags.
-func openCodeVersion(path string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func openCodeVersion(ctx context.Context, path string) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "--version")
-	cmd.WaitDelay = time.Second
-	data, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
+	data, err := openCodeOutput(ctx, path, "--version")
 	fields := strings.Fields(string(data))
-	if len(fields) == 0 {
+	if err != nil || len(fields) == 0 {
 		return ""
 	}
 	version := "v" + strings.TrimPrefix(fields[len(fields)-1], "v")
@@ -122,17 +171,10 @@ var (
 )
 
 // Let OpenCode resolve its configuration layers, including JSONC and project settings.
-func readOpenCodeConfig() ([]byte, error) {
-	path, ok := findOpenCode()
-	if !ok {
-		return nil, fmt.Errorf("could not find the OpenCode executable")
-	}
+func readOpenCodeConfig(path string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "debug", "config")
-	// npm's launcher can leave a child holding the output pipes after cancellation.
-	cmd.WaitDelay = time.Second
-	data, err := cmd.Output()
+	data, err := openCodeOutput(ctx, path, "debug", "config")
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -194,7 +236,7 @@ func openCodeConfigDiagnostic(stderr []byte) string {
 // runContent refreshes only the selected local model's limits after loading it.
 // Edit remains metadata-only; other picker entries are not loaded, and their
 // limits must not inherit the selected model's allocation.
-func (o *OpenCode) runContent(model string, models []LaunchModel, args ...string) (string, error) {
+func (o *openCodeV1) runContent(model string, models []LaunchModel, args ...string) (string, error) {
 	content := o.resolveContent(model, models)
 	// Forwarded arguments may select another model, resume a session, or run a
 	// utility. Leave those invocations entirely to OpenCode.
@@ -230,7 +272,7 @@ func (o *OpenCode) runContent(model string, models []LaunchModel, args ...string
 		fmt.Fprintf(os.Stderr, "Warning: could not read the context size for %s. Continuing with existing settings; long chats may lose earlier messages.\n", model)
 		return content, nil
 	}
-	data, err := openCodeReadConfig()
+	data, err := openCodeReadConfig(o.binary.path)
 	if err != nil {
 		return "", fmt.Errorf("could not read OpenCode configuration: %w", err)
 	}
@@ -276,45 +318,19 @@ func (o *OpenCode) runContent(model string, models []LaunchModel, args ...string
 
 type openCodeModelLimits struct{ Input, Output *int }
 
-// V1 debug config returns a resolved object; V2 returns normalized source
-// entries from lowest to highest priority. Read only Ollama model limits.
+// Read the model limits from OpenCode 1's resolved configuration.
 func openCodeConfiguredLimits(data []byte) (map[string]openCodeModelLimits, error) {
-	type providers map[string]struct {
-		Models map[string]struct{ Limit openCodeModelLimits }
+	var config struct {
+		Provider map[string]struct {
+			Models map[string]struct{ Limit openCodeModelLimits }
+		}
 	}
-	var sources []providers
-	if strings.HasPrefix(strings.TrimSpace(string(data)), "[") {
-		var entries []struct {
-			Type string
-			Info struct{ Providers providers }
-		}
-		if err := json.Unmarshal(data, &entries); err != nil {
-			return nil, err
-		}
-		for _, entry := range entries {
-			if entry.Type == "document" {
-				sources = append(sources, entry.Info.Providers)
-			}
-		}
-	} else {
-		var config struct{ Provider providers }
-		if err := json.Unmarshal(data, &config); err != nil {
-			return nil, err
-		}
-		sources = append(sources, config.Provider)
+	if err := json.Unmarshal(data, &config); err != nil {
+		return nil, err
 	}
 	limits := make(map[string]openCodeModelLimits)
-	for _, source := range sources {
-		for name, model := range source["ollama"].Models {
-			limit := limits[name]
-			if model.Limit.Input != nil {
-				limit.Input = model.Limit.Input
-			}
-			if model.Limit.Output != nil {
-				limit.Output = model.Limit.Output
-			}
-			limits[name] = limit
-		}
+	for name, model := range config.Provider["ollama"].Models {
+		limits[name] = model.Limit
 	}
 	return limits, nil
 }
@@ -363,9 +379,7 @@ func ensureOpenCodeInstalled() (string, error) {
 
 	fmt.Fprintf(os.Stderr, "\nInstalling OpenCode...\n")
 	cmd := exec.Command(bin, args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("failed to install opencode: %w", err)
 	}
@@ -380,22 +394,19 @@ func ensureOpenCodeInstalled() (string, error) {
 }
 
 func checkOpenCodeInstallerDependencies() error {
-	switch openCodeGOOS {
-	case "windows":
-		if _, err := exec.LookPath("npm"); err != nil {
-			return fmt.Errorf("opencode is not installed and required dependencies are missing\n\nInstall the following first:\n  npm (Node.js): https://nodejs.org/\n\nThen re-run:\n  ollama launch opencode")
+	type dependency struct{ binary, hint string }
+	deps := []dependency{{"curl", "curl: https://curl.se/"}, {"bash", "bash: https://www.gnu.org/software/bash/"}}
+	if openCodeGOOS == "windows" {
+		deps = []dependency{{"npm", "npm (Node.js): https://nodejs.org/"}}
+	}
+	var missing []string
+	for _, dep := range deps {
+		if _, err := exec.LookPath(dep.binary); err != nil {
+			missing = append(missing, dep.hint)
 		}
-	default:
-		var missing []string
-		if _, err := exec.LookPath("curl"); err != nil {
-			missing = append(missing, "curl: https://curl.se/")
-		}
-		if _, err := exec.LookPath("bash"); err != nil {
-			missing = append(missing, "bash: https://www.gnu.org/software/bash/")
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("opencode is not installed and required dependencies are missing\n\nInstall the following first:\n  %s\n\nThen re-run:\n  ollama launch opencode", strings.Join(missing, "\n  "))
-		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("opencode is not installed and required dependencies are missing\n\nInstall the following first:\n  %s\n\nThen re-run:\n  ollama launch opencode", strings.Join(missing, "\n  "))
 	}
 	return nil
 }
@@ -403,7 +414,7 @@ func checkOpenCodeInstallerDependencies() error {
 func openCodeInstallerCommand(goos string) (string, []string, error) {
 	switch goos {
 	case "windows":
-		return "npm", []string{"install", "-g", "opencode-ai@latest"}, nil
+		return "npm", []string{"install", "-g", "@opencode/cli@2"}, nil
 	case "darwin", "linux":
 		return "bash", []string{"-c", "set -o pipefail; " + openCodeInstallScript}, nil
 	default:
@@ -414,7 +425,7 @@ func openCodeInstallerCommand(goos string) (string, []string, error) {
 // resolveContent returns the inline config to send via OPENCODE_CONFIG_CONTENT.
 // Returns content built by Edit if available, otherwise builds from model.json
 // with the requested model as primary (e.g. re-launch with saved config).
-func (o *OpenCode) resolveContent(model string, models []LaunchModel) string {
+func (o *openCodeV1) resolveContent(model string, models []LaunchModel) string {
 	if o.configContent != "" {
 		return o.configContent
 	}
@@ -456,16 +467,7 @@ func resolveOpenCodeRunModels(primary string, models []LaunchModel, stateModels 
 	return resolved
 }
 
-func hasLaunchModel(models []LaunchModel, name string) bool {
-	for _, model := range models {
-		if launchModelMatches(model.Name, name) || launchModelMatches(name, model.Name) {
-			return true
-		}
-	}
-	return false
-}
-
-func (o *OpenCode) Paths() []string {
+func (o *openCodeV1) Paths() []string {
 	sp, err := openCodeStatePath()
 	if err != nil {
 		return nil
@@ -487,7 +489,7 @@ func openCodeStatePath() (string, error) {
 	return filepath.Join(home, ".local", "state", "opencode", "model.json"), nil
 }
 
-func (o *OpenCode) Edit(models []LaunchModel) error {
+func (o *openCodeV1) Edit(models []LaunchModel) error {
 	modelList := launchModelNames(models)
 	if len(modelList) == 0 {
 		return nil
@@ -563,15 +565,15 @@ func (o *OpenCode) Edit(models []LaunchModel) error {
 	return fileutil.WriteWithBackup(statePath, stateData, "opencode")
 }
 
-func (o *OpenCode) Models() []string {
+func (o *openCodeV1) Models() []string {
 	return nil
 }
 
 // buildInlineConfig produces the JSON string for OPENCODE_CONFIG_CONTENT.
-// primary is the model to launch with, models is the full list of available models.
+// Set primary only when Ollama is selecting the starting model.
 func buildInlineConfig(primary LaunchModel, models []LaunchModel) (string, error) {
-	if primary.Name == "" || len(models) == 0 {
-		return "", fmt.Errorf("buildInlineConfig: primary and models are required")
+	if len(models) == 0 {
+		return "", fmt.Errorf("buildInlineConfig: models are required")
 	}
 
 	config := map[string]any{
@@ -586,7 +588,9 @@ func buildInlineConfig(primary LaunchModel, models []LaunchModel) (string, error
 				"models": buildModelEntries(models),
 			},
 		},
-		"model": "ollama/" + primary.Name,
+	}
+	if primary.Name != "" {
+		config["model"] = "ollama/" + primary.Name
 	}
 	data, err := json.Marshal(config)
 	if err != nil {
@@ -597,14 +601,13 @@ func buildInlineConfig(primary LaunchModel, models []LaunchModel) (string, error
 
 // Newer clients can declare the supported efforts, replacing their fallback list.
 // Older v1 clients still need the legacy disabled variants.
-func openCodeConfigForVersion(content, version string, modelList []LaunchModel) (string, error) {
-	v2 := semver.Major(version) == "v2"
-	if content == "" || (!v2 && (semver.Major(version) != "v1" || semver.Compare(version, "v1.19.3") < 0)) {
+func openCodeV1ConfigForVersion(content, version string, modelList []LaunchModel) (string, error) {
+	if content == "" || semver.Compare(version, "v1.19.3") < 0 {
 		return content, nil
 	}
 	var config struct {
 		Schema   string                    `json:"$schema"`
-		Model    string                    `json:"model"`
+		Model    string                    `json:"model,omitempty"`
 		Provider map[string]map[string]any `json:"provider"`
 	}
 	if err := json.Unmarshal([]byte(content), &config); err != nil {
@@ -621,14 +624,12 @@ func openCodeConfigForVersion(content, version string, modelList []LaunchModel) 
 	}
 	for name, raw := range models {
 		model, _ := findLaunchModel(modelList, name)
-		metadataKnown := model.Thinking.Valid()
-		if !v2 && !metadataKnown {
+		if !model.Thinking.Valid() {
 			continue
 		}
 		entry := raw.(map[string]any)
 		variants, _ := entry["variants"].(map[string]any)
 		efforts := []string{}
-		nativeVariants := []any{}
 		labels := slices.SortedFunc(maps.Keys(variants), func(a, b string) int {
 			return cmp.Or(cmp.Compare(rank(a), rank(b)), strings.Compare(a, b))
 		})
@@ -643,46 +644,13 @@ func openCodeConfigForVersion(content, version string, modelList []LaunchModel) 
 			if effort, ok := variant["reasoningEffort"].(string); ok && effort == label {
 				efforts = append(efforts, effort)
 			}
-			nativeVariants = append(nativeVariants, map[string]any{"id": label, "settings": variant})
 		}
-		if !v2 {
-			entry["reasoning_options"] = []any{}
-			if len(efforts) > 0 {
-				entry["reasoning_options"] = []any{map[string]any{"type": "effort", "values": efforts}}
-			}
-			continue
+		entry["reasoning_options"] = []any{}
+		if len(efforts) > 0 {
+			entry["reasoning_options"] = []any{map[string]any{"type": "effort", "values": efforts}}
 		}
-		capabilities, _ := entry["modalities"].(map[string]any)
-		if capabilities == nil {
-			capabilities = map[string]any{}
-		}
-		if metadataKnown {
-			// Native reasoning declarations replace existing variants. Without metadata,
-			// retain user-configured controls instead of declaring the fallback authoritative.
-			reasoning := map[string]any{"supported": entry["reasoning"] == true}
-			if entry["reasoning"] == true {
-				reasoning["effort"] = efforts
-			}
-			capabilities["reasoning"] = reasoning
-		}
-		entry["capabilities"] = capabilities
-		entry["variants"] = nativeVariants
-		if options, ok := entry["options"]; ok {
-			entry["settings"] = options
-		}
-		delete(entry, "options")
-		delete(entry, "modalities")
-		delete(entry, "reasoning")
 	}
-	if !v2 {
-		data, err := json.Marshal(config)
-		return string(data), err
-	}
-	provider["package"] = "@opencode/ai/providers/openai-compatible"
-	provider["settings"] = provider["options"]
-	delete(provider, "npm")
-	delete(provider, "options")
-	data, err := json.Marshal(map[string]any{"$schema": config.Schema, "model": config.Model, "providers": config.Provider})
+	data, err := json.Marshal(config)
 	return string(data), err
 }
 

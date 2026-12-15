@@ -17,7 +17,7 @@ import (
 )
 
 func TestOpenCodeIntegration(t *testing.T) {
-	o := &OpenCode{}
+	o := &openCodeV1{}
 
 	t.Run("String", func(t *testing.T) {
 		if got := o.String(); got != "OpenCode" {
@@ -27,6 +27,7 @@ func TestOpenCodeIntegration(t *testing.T) {
 
 	t.Run("implements Runner", func(t *testing.T) {
 		var _ Runner = o
+		var _ Runner = &OpenCode{}
 	})
 
 	t.Run("implements Editor", func(t *testing.T) {
@@ -37,7 +38,7 @@ func TestOpenCodeIntegration(t *testing.T) {
 func TestOpenCodeEdit(t *testing.T) {
 	t.Run("builds config content with provider", func(t *testing.T) {
 		setTestHome(t, t.TempDir())
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("llama3.2")); err != nil {
 			t.Fatal(err)
 		}
@@ -71,7 +72,7 @@ func TestOpenCodeEdit(t *testing.T) {
 
 	t.Run("multiple models", func(t *testing.T) {
 		setTestHome(t, t.TempDir())
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("llama3.2", "qwen3:32b")); err != nil {
 			t.Fatal(err)
 		}
@@ -96,7 +97,7 @@ func TestOpenCodeEdit(t *testing.T) {
 
 	t.Run("empty models is no-op", func(t *testing.T) {
 		setTestHome(t, t.TempDir())
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels()); err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +109,7 @@ func TestOpenCodeEdit(t *testing.T) {
 	t.Run("does not write config files", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		setTestHome(t, tmpDir)
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		o.Edit(testLaunchModels("llama3.2"))
 
 		configDir := filepath.Join(tmpDir, ".config", "opencode")
@@ -123,7 +124,7 @@ func TestOpenCodeEdit(t *testing.T) {
 
 	t.Run("cloud model has limits", func(t *testing.T) {
 		setTestHome(t, t.TempDir())
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("glm-4.7:cloud")); err != nil {
 			t.Fatal(err)
 		}
@@ -150,7 +151,7 @@ func TestOpenCodeEdit(t *testing.T) {
 
 	t.Run("local model has no limits", func(t *testing.T) {
 		setTestHome(t, t.TempDir())
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		o.Edit(testLaunchModels("llama3.2"))
 
 		var cfg map[string]any
@@ -408,7 +409,7 @@ func TestBuildModelEntries(t *testing.T) {
 }
 
 func TestOpenCodeModels_ReturnsNil(t *testing.T) {
-	o := &OpenCode{}
+	o := &openCodeV1{}
 	if models := o.Models(); models != nil {
 		t.Errorf("Models() = %v, want nil", models)
 	}
@@ -419,7 +420,7 @@ func TestOpenCodePaths(t *testing.T) {
 		tmpDir := t.TempDir()
 		setTestHome(t, tmpDir)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if paths := o.Paths(); paths != nil {
 			t.Errorf("Paths() = %v, want nil", paths)
 		}
@@ -433,7 +434,7 @@ func TestOpenCodePaths(t *testing.T) {
 		os.MkdirAll(stateDir, 0o755)
 		os.WriteFile(filepath.Join(stateDir, "model.json"), []byte(`{}`), 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		paths := o.Paths()
 		if len(paths) != 1 {
 			t.Fatalf("Paths() returned %d paths, want 1", len(paths))
@@ -692,7 +693,7 @@ exit 0
 		if err != nil {
 			t.Fatalf("failed to read install log: %v", err)
 		}
-		if !strings.Contains(string(logData), "install -g opencode-ai@latest") {
+		if !strings.Contains(string(logData), "install -g @opencode/cli@2") {
 			t.Fatalf("expected npm install command in log, got:\n%s", string(logData))
 		}
 	})
@@ -734,19 +735,19 @@ func TestOpenCodeInstallerCommand(t *testing.T) {
 			name:      "linux",
 			goos:      "linux",
 			wantBin:   "bash",
-			wantParts: []string{"-c", "set -o pipefail", "https://opencode.ai/install"},
+			wantParts: []string{"-c", "set -o pipefail", "https://opencode.ai/v2/install"},
 		},
 		{
 			name:      "darwin",
 			goos:      "darwin",
 			wantBin:   "bash",
-			wantParts: []string{"-c", "set -o pipefail", "https://opencode.ai/install"},
+			wantParts: []string{"-c", "set -o pipefail", "https://opencode.ai/v2/install"},
 		},
 		{
 			name:      "windows",
 			goos:      "windows",
 			wantBin:   "npm",
-			wantParts: []string{"install", "-g", "opencode-ai@latest"},
+			wantParts: []string{"install", "-g", "@opencode/cli@2"},
 		},
 		{
 			name:    "unsupported",
@@ -780,10 +781,8 @@ func TestOpenCodeInstallerCommand(t *testing.T) {
 	}
 }
 
-// Verify that the BackfillsCloudModelLimitOnExistingEntry test from the old
-// file-based approach is covered by the new inline config approach.
 func TestOpenCodeEdit_CloudModelLimitStructure(t *testing.T) {
-	o := &OpenCode{}
+	o := &openCodeV1{}
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 
@@ -813,7 +812,7 @@ func TestOpenCodeEdit_CloudModelLimitStructure(t *testing.T) {
 }
 
 func TestOpenCodeEdit_SpecialCharsInModelName(t *testing.T) {
-	o := &OpenCode{}
+	o := &openCodeV1{}
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 
@@ -911,7 +910,7 @@ func TestOpenCodeResolveContent(t *testing.T) {
 		tmpDir := t.TempDir()
 		setTestHome(t, tmpDir)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("gemma4")); err != nil {
 			t.Fatal(err)
 		}
@@ -948,7 +947,7 @@ func TestOpenCodeResolveContent(t *testing.T) {
 		data, _ := json.MarshalIndent(state, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		content := o.resolveContent("llama3.2", nil)
 		if content == "" {
 			t.Fatal("resolveContent returned empty")
@@ -982,7 +981,7 @@ func TestOpenCodeResolveContent(t *testing.T) {
 		data, _ := json.MarshalIndent(state, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		content := o.resolveContent("qwen3:32b", nil)
 
 		var cfg map[string]any
@@ -1006,7 +1005,7 @@ func TestOpenCodeResolveContent(t *testing.T) {
 		data, _ := json.MarshalIndent(state, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		content := o.resolveContent("gemma4", nil)
 
 		var cfg map[string]any
@@ -1026,7 +1025,7 @@ func TestOpenCodeResolveContent(t *testing.T) {
 		tmpDir := t.TempDir()
 		setTestHome(t, tmpDir)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if got := o.resolveContent("", nil); got != "" {
 			t.Errorf("resolveContent(\"\") = %q, want empty", got)
 		}
@@ -1046,7 +1045,7 @@ func TestOpenCodeResolveContent(t *testing.T) {
 		data, _ := json.MarshalIndent(state, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		content := o.resolveContent("gemma4", []LaunchModel{
 			{
 				Name:            "gemma4",
@@ -1091,7 +1090,7 @@ func TestOpenCodeResolveContent(t *testing.T) {
 		data, _ := json.MarshalIndent(state, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		_ = o.resolveContent("llama3.2", nil)
 		if o.configContent != "" {
 			t.Errorf("resolveContent should not mutate configContent, got %q", o.configContent)
@@ -1100,9 +1099,17 @@ func TestOpenCodeResolveContent(t *testing.T) {
 }
 
 func TestBuildInlineConfig(t *testing.T) {
-	t.Run("returns error for empty primary", func(t *testing.T) {
-		if _, err := buildInlineConfig(LaunchModel{}, testLaunchModels("llama3.2")); err == nil {
-			t.Error("expected error for empty primary")
+	t.Run("leaves the starting model unset without a primary", func(t *testing.T) {
+		content, err := buildInlineConfig(LaunchModel{}, testLaunchModels("llama3.2"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var config map[string]any
+		if err := json.Unmarshal([]byte(content), &config); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := config["model"]; exists {
+			t.Fatalf("unrequested starting model in %s", content)
 		}
 	})
 
@@ -1141,7 +1148,7 @@ func TestOpenCodeEdit_PreservesRecentEntries(t *testing.T) {
 		data, _ := json.MarshalIndent(initial, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("new-X")); err != nil {
 			t.Fatal(err)
 		}
@@ -1175,7 +1182,7 @@ func TestOpenCodeEdit_PreservesRecentEntries(t *testing.T) {
 		data, _ := json.MarshalIndent(initial, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("X", "Y", "Z")); err != nil {
 			t.Fatal(err)
 		}
@@ -1212,7 +1219,7 @@ func TestOpenCodeEdit_PreservesRecentEntries(t *testing.T) {
 		data, _ := json.MarshalIndent(initial, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("qwen3:32b")); err != nil {
 			t.Fatal(err)
 		}
@@ -1249,7 +1256,7 @@ func TestOpenCodeEdit_PreservesRecentEntries(t *testing.T) {
 		data, _ := json.MarshalIndent(initial, "", "  ")
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("llama3.2")); err != nil {
 			t.Fatal(err)
 		}
@@ -1291,7 +1298,7 @@ func TestOpenCodeEdit_PreservesRecentEntries(t *testing.T) {
 		os.WriteFile(filepath.Join(stateDir, "model.json"), data, 0o644)
 
 		// Add 5 new models — should cap at 10 total
-		o := &OpenCode{}
+		o := &openCodeV1{}
 		if err := o.Edit(testLaunchModels("new-0", "new-1", "new-2", "new-3", "new-4")); err != nil {
 			t.Fatal(err)
 		}
@@ -1308,7 +1315,7 @@ func TestOpenCodeEdit_PreservesRecentEntries(t *testing.T) {
 }
 
 func TestOpenCodeEdit_BaseURL(t *testing.T) {
-	o := &OpenCode{}
+	o := &openCodeV1{}
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 
@@ -1363,7 +1370,7 @@ func TestOpenCodeEdit_DefaultVariant(t *testing.T) {
 				}
 			}
 
-			o := &OpenCode{}
+			o := &openCodeV1{}
 			if err := o.Edit([]LaunchModel{{
 				Name:         "binary-thinker:local",
 				Capabilities: []model.Capability{model.CapabilityThinking},
@@ -1432,7 +1439,7 @@ func TestOpenCodeEdit_BooleanThinkingSemantics(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			setTestHome(t, t.TempDir())
 			thinking := &api.ModelRecommendationThinking{Values: tt.values, Default: tt.defaultValue}
-			o := &OpenCode{}
+			o := &openCodeV1{}
 			if err := o.Edit([]LaunchModel{{Name: "fixture", Capabilities: []model.Capability{model.CapabilityThinking}, Thinking: thinking}}); err != nil {
 				t.Fatal(err)
 			}
@@ -1489,7 +1496,7 @@ func TestOpenCodeEdit_BooleanThinkingSemantics(t *testing.T) {
 
 func TestOpenCodeEdit_FalseOnlyThinking(t *testing.T) {
 	setTestHome(t, t.TempDir())
-	o := &OpenCode{}
+	o := &openCodeV1{}
 	if err := o.Edit([]LaunchModel{{Name: "qwen3-coder", Thinking: &api.ModelRecommendationThinking{Values: []any{false}, Default: false}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -1522,7 +1529,7 @@ func TestOpenCodeEdit_FalseOnlyThinking(t *testing.T) {
 	}
 }
 
-func TestOpenCodeConfigForVersion(t *testing.T) {
+func TestOpenCodeV1ConfigForVersion(t *testing.T) {
 	reservedThinking := &api.ModelRecommendationThinking{Values: []any{"default", "default-2", "high"}, Default: "high"}
 	models := []LaunchModel{
 		{Name: "glm", ContextLength: 1024, MaxOutputTokens: 256, Thinking: &api.ModelRecommendationThinking{Values: []any{"low", "high", "max"}, Default: "max"}},
@@ -1544,13 +1551,13 @@ func TestOpenCodeConfigForVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, version := range []string{"", "v1.18.35", "v1.19.2", "v1.19.3-beta.1", "v1.19.3", "v2.2.6"} {
+	for _, version := range []string{"", "v1.18.35", "v1.19.2", "v1.19.3-beta.1", "v1.19.3"} {
 		t.Run(version, func(t *testing.T) {
-			got, err := openCodeConfigForVersion(content, version, models)
+			got, err := openCodeV1ConfigForVersion(content, version, models)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if version != "v1.19.3" && version != "v2.2.6" {
+			if version != "v1.19.3" {
 				if got != content {
 					t.Fatal("legacy client configuration changed")
 				}
@@ -1560,37 +1567,20 @@ func TestOpenCodeConfigForVersion(t *testing.T) {
 			if err := json.Unmarshal([]byte(got), &config); err != nil {
 				t.Fatal(err)
 			}
-			providerKey, optionsKey := "provider", "options"
-			if version == "v2.2.6" {
-				providerKey, optionsKey = "providers", "settings"
-				if _, exists := config["provider"]; exists {
-					t.Fatal("v2 config still contains a legacy provider")
-				}
-			}
-			provider := config[providerKey].(map[string]any)["ollama"].(map[string]any)
-			if provider[optionsKey].(map[string]any)["baseURL"] == nil {
+			provider := config["provider"].(map[string]any)["ollama"].(map[string]any)
+			if provider["options"].(map[string]any)["baseURL"] == nil {
 				t.Fatal("provider connection settings lost")
 			}
 			entries := provider["models"].(map[string]any)
 			for _, name := range []string{"unknown", "thinking-unknown"} {
 				entry := entries[name].(map[string]any)
-				if version == "v2.2.6" {
-					if _, exists := entry["capabilities"].(map[string]any)["reasoning"]; exists {
-						t.Fatalf("%s replaces configured reasoning without metadata", name)
-					}
-				} else if _, exists := entry["reasoning_options"]; exists {
+				if _, exists := entry["reasoning_options"]; exists {
 					t.Fatalf("%s replaces configured reasoning without metadata", name)
 				}
 			}
 			limits := entries["glm"].(map[string]any)["limit"].(map[string]any)
 			if limits["context"] != float64(1024) || limits["output"] != float64(256) {
 				t.Fatalf("model limits changed: %v", limits)
-			}
-			if version == "v2.2.6" {
-				input := entries["collision"].(map[string]any)["capabilities"].(map[string]any)["input"].([]any)
-				if !slices.Equal(input, []any{"text", "image"}) {
-					t.Fatalf("vision capability changed: %v", input)
-				}
 			}
 			for name, want := range map[string]map[string]any{
 				"glm":                       {"high": "high", "low": "low", "max": "max"},
@@ -1608,28 +1598,14 @@ func TestOpenCodeConfigForVersion(t *testing.T) {
 			} {
 				entry := entries[name].(map[string]any)
 				variants := map[string]map[string]any{}
-				var labels []string
+				if raw, ok := entry["variants"].(map[string]any); ok {
+					for label, variant := range raw {
+						variants[label] = variant.(map[string]any)
+					}
+				}
 				var efforts []any
-				if version == "v2.2.6" {
-					for _, raw := range entry["variants"].([]any) {
-						variant := raw.(map[string]any)
-						labels = append(labels, variant["id"].(string))
-						variants[variant["id"].(string)] = variant["settings"].(map[string]any)
-					}
-					reasoning := entry["capabilities"].(map[string]any)["reasoning"].(map[string]any)
-					if reasoning["supported"] != (name != "coder") {
-						t.Fatalf("%s thinking support = %v", name, reasoning)
-					}
-					efforts, _ = reasoning["effort"].([]any)
-				} else {
-					if raw, ok := entry["variants"].(map[string]any); ok {
-						for label, variant := range raw {
-							variants[label] = variant.(map[string]any)
-						}
-					}
-					if options := entry["reasoning_options"].([]any); len(options) > 0 {
-						efforts = options[0].(map[string]any)["values"].([]any)
-					}
+				if options := entry["reasoning_options"].([]any); len(options) > 0 {
+					efforts = options[0].(map[string]any)["values"].([]any)
 				}
 				if len(variants) != len(want) {
 					t.Fatalf("%s variants = %v, want %v", name, variants, want)
@@ -1638,10 +1614,6 @@ func TestOpenCodeConfigForVersion(t *testing.T) {
 					wantEfforts := []any{"none", "minimal", "low", "medium", "high", "xhigh", "max", "alpha", "zeta"}
 					if !slices.Equal(efforts, wantEfforts) {
 						t.Errorf("native efforts = %v, want %v", efforts, wantEfforts)
-					}
-					wantLabels := []string{"none", "thinking", "minimal", "low", "medium", "high", "xhigh", "max", "alpha", "zeta"}
-					if version == "v2.2.6" && !slices.Equal(labels, wantLabels) {
-						t.Errorf("native variants = %v, want %v", labels, wantLabels)
 					}
 				}
 				model, _ := findLaunchModel(models, name)
@@ -1659,7 +1631,7 @@ func TestOpenCodeConfigForVersion(t *testing.T) {
 						t.Fatalf("%s variant %s resolved to %v, want %v", name, label, resolved, wantValue)
 					}
 				}
-				options, _ := entry[optionsKey].(map[string]any)
+				options, _ := entry["options"].(map[string]any)
 				defaultEffort, _ := options["reasoningEffort"].(string)
 				requested, err := openai.ThinkingFromReasoningEffort(defaultEffort, model.Thinking)
 				if err != nil {

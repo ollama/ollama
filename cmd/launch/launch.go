@@ -334,10 +334,14 @@ Examples:
 			if len(args) > 0 && launchCommandIsClaudeDesktop(args[0]) {
 				return fmt.Errorf("Claude Desktop can only be restored from the command line: ollama launch claude-desktop --restore")
 			}
+			if len(args) == 1 && strings.EqualFold(args[0], "opencode") && !configFlag && modelFlag == "" && isInteractiveSession() {
+				fmt.Fprintln(cmd.ErrOrStderr(), "Starting OpenCode...")
+			}
 			return checkServerHeartbeat(cmd, args)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			policy := defaultLaunchPolicy(isInteractiveSession(), yesFlag)
+			interactive := isInteractiveSession()
+			policy := defaultLaunchPolicy(interactive, yesFlag)
 			// reset when done to make sure state doesn't leak between launches
 			restoreConfirmPolicy := withLaunchConfirmPolicy(policy.confirmPolicy())
 			defer restoreConfirmPolicy()
@@ -372,38 +376,41 @@ Examples:
 			}
 
 			canonical, _, _ := LookupIntegration(name)
+			req := IntegrationLaunchRequest{
+				Name:          name,
+				ModelOverride: modelFlag,
+				ConfigureOnly: configFlag,
+				Restore:       restoreFlag,
+				ExtraArgs:     passArgs,
+				Policy:        &policy,
+			}
 			piOverride := canonical == "pi" && piHasModelArgs(passArgs)
-			if modelFlag != "" && isCloudModelName(modelFlag) && !piOverride && !(canonical == "pi" && configFlag) {
+			if canonical != "opencode" && modelFlag != "" && isCloudModelName(modelFlag) && !piOverride && !(canonical == "pi" && configFlag) {
 				if client, err := api.ClientFromEnvironment(); err == nil {
 					if disabled, _ := cloudStatusDisabled(cmd.Context(), client); disabled {
 						if canonical == "pi" {
 							return fmt.Errorf("cloud is disabled; enable cloud to use %s", modelFlag)
 						}
 						fmt.Fprintf(os.Stderr, "Warning: ignoring --model %s because cloud is disabled\n", modelFlag)
-						modelFlag = ""
+						req.ModelOverride = ""
 					}
 				}
 			}
 
-			headlessYes := yesFlag && !isInteractiveSession()
-			forceConfigure := configFlag || (modelFlag == "" && !headlessYes)
-			if forceConfigure && !configFlag && modelFlag == "" {
+			headlessYes := yesFlag && !interactive
+			forceConfigure := configFlag || (req.ModelOverride == "" && !headlessYes)
+			if forceConfigure && !configFlag && req.ModelOverride == "" {
 				if _, runner, err := LookupIntegration(name); err == nil {
 					switch runner.(type) {
 					case ManagedAutodiscoveryIntegration, *Pi:
 						forceConfigure = false
+					case *OpenCode:
+						forceConfigure = len(passArgs) > 0
 					}
 				}
 			}
-			err := LaunchIntegration(cmd.Context(), IntegrationLaunchRequest{
-				Name:           name,
-				ModelOverride:  modelFlag,
-				ForceConfigure: forceConfigure,
-				ConfigureOnly:  configFlag,
-				Restore:        restoreFlag,
-				ExtraArgs:      passArgs,
-				Policy:         &policy,
-			})
+			req.ForceConfigure = forceConfigure
+			err := LaunchIntegration(cmd.Context(), req)
 			if errors.Is(err, ErrCancelled) {
 				return nil
 			}
@@ -493,6 +500,22 @@ func LaunchIntegration(ctx context.Context, req IntegrationLaunchRequest) error 
 	policy := launchIntegrationPolicy(req)
 	if req.Restore {
 		return restoreIntegration(name, runner, req)
+	}
+	if openCode, ok := runner.(*OpenCode); ok {
+		binary := findVersionedOpenCode(ctx)
+		if !binary.isV1() {
+			return openCode.launchV2(ctx, binary, req, policy)
+		}
+		runner = &openCodeV1{binary: binary}
+		if req.ModelOverride != "" && isCloudModelName(req.ModelOverride) {
+			if client, err := api.ClientFromEnvironment(); err == nil {
+				if disabled, _ := cloudStatusDisabled(ctx, client); disabled {
+					fmt.Fprintf(os.Stderr, "Warning: ignoring --model %s because cloud is disabled\n", req.ModelOverride)
+					req.ModelOverride = ""
+					req.ForceConfigure = req.ForceConfigure || policy.Confirm != LaunchConfirmAutoApprove || isInteractiveSession()
+				}
+			}
+		}
 	}
 	if policy.Confirm == LaunchConfirmAutoApprove && !isInteractiveSession() && req.ModelOverride == "" {
 		if _, ok := runner.(ManagedAutodiscoveryIntegration); !ok {
@@ -618,21 +641,24 @@ func (c *launcherClient) buildLauncherIntegrationState(ctx context.Context, info
 	}
 	var currentModel string
 	var usable bool
-	if autodiscovery, ok := integration.spec.Runner.(ManagedAutodiscoveryIntegration); ok {
-		currentModel, usable, err = c.launcherManagedAutodiscoveryState(ctx, info.Name, autodiscovery)
-		if err != nil {
-			return LauncherIntegrationState{}, err
+	changeable := integration.installed || integration.autoInstallable
+	editor := integration.editor
+	switch runner := integration.spec.Runner.(type) {
+	case *OpenCode:
+		editor = findVersionedOpenCode(ctx).isV1()
+		changeable = editor
+		if editor {
+			currentModel, usable, err = c.launcherModelState(ctx, info.Name, true)
 		}
-	} else if managed, ok := integration.spec.Runner.(ManagedSingleModel); ok {
-		currentModel, usable, err = c.launcherManagedModelState(ctx, info.Name, managed)
-		if err != nil {
-			return LauncherIntegrationState{}, err
-		}
-	} else {
+	case ManagedAutodiscoveryIntegration:
+		currentModel, usable, err = c.launcherManagedAutodiscoveryState(ctx, info.Name, runner)
+	case ManagedSingleModel:
+		currentModel, usable, err = c.launcherManagedModelState(ctx, info.Name, runner)
+	default:
 		currentModel, usable, err = c.launcherModelState(ctx, info.Name, integration.editor)
-		if err != nil {
-			return LauncherIntegrationState{}, err
-		}
+	}
+	if err != nil {
+		return LauncherIntegrationState{}, err
 	}
 
 	return LauncherIntegrationState{
@@ -642,11 +668,11 @@ func (c *launcherClient) buildLauncherIntegrationState(ctx context.Context, info
 		Installed:       integration.installed,
 		AutoInstallable: integration.autoInstallable,
 		Selectable:      integration.installed || integration.autoInstallable,
-		Changeable:      integration.installed || integration.autoInstallable,
+		Changeable:      changeable,
 		CurrentModel:    currentModel,
 		ModelUsable:     usable,
 		InstallHint:     integration.installHint,
-		Editor:          integration.editor,
+		Editor:          editor,
 	}, nil
 }
 
@@ -775,6 +801,9 @@ func (c *launcherClient) launchSingleIntegration(ctx context.Context, name strin
 func (c *launcherClient) launchEditorIntegration(ctx context.Context, name string, runner Runner, editor Editor, saved *config.IntegrationConfig, req IntegrationLaunchRequest) error {
 	if pi, ok := editor.(*Pi); ok {
 		return c.launchPiIntegration(ctx, pi, saved, req)
+	}
+	if openCode, ok := editor.(*openCodeV1); ok && !req.ForceConfigure && !req.ConfigureOnly && req.ModelOverride == "" && len(req.ExtraArgs) == 0 {
+		return c.launchOpenCodeV1(ctx, openCode, saved)
 	}
 	previous := editorPreCheckedModels(saved, "")
 	models, needsConfigure := c.resolveEditorLaunchModels(ctx, saved, req)

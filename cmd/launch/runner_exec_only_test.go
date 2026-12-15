@@ -24,7 +24,7 @@ func TestEditorRunsDoNotRewriteConfig(t *testing.T) {
 		{
 			name:   "opencode",
 			binary: "opencode",
-			runner: &OpenCode{},
+			runner: &openCodeV1{},
 			checkPath: func(home string) string {
 				return filepath.Join(home, ".local", "state", "opencode", "model.json")
 			},
@@ -95,6 +95,13 @@ func TestEditorRunsDoNotRewriteConfig(t *testing.T) {
 				writeFakeBinary(t, binDir, "bash")
 			}
 			t.Setenv("PATH", binDir)
+			if runner, ok := tt.runner.(*openCodeV1); ok {
+				path, found := findOpenCode()
+				if !found {
+					t.Fatal("test OpenCode executable is missing")
+				}
+				runner.binary = openCodeBinary{path: path, version: "v1.19.3"}
+			}
 
 			configPath := tt.checkPath(home)
 			if err := tt.runner.Run("llama3.2", nil, nil); err != nil {
