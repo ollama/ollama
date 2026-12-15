@@ -26,7 +26,49 @@
 
 ---
 
-## 3. 标准发布操作步骤（基于 `gh` CLI）
+## 2.5 滚动内测发布（`latest-preview` Pre-release，每次覆盖）
+
+在正式发版前，推荐使用固定的滚动 Pre-release 标签 **`latest-preview`** 进行每日/每次构建覆盖，避免在验证期产生大量废旧正式版本号：
+
+- **定位与策略**：
+  - `latest-preview` 始终标记为 **Pre-release**（不会抢占正式版 Latest 位置），每次更新会强制移动同名 Tag 到目标 Commit 并覆盖全部附件。
+  - **正式版本号**（`vX.Y.Z-kirin-x90` / `vX.Y.Z-harmonyos-arm64`）一旦公开发布后遵循**只增不改**原则（修复问题请递增版本号，或在发布前先用 Draft 草稿核对无误后再 Publish）。
+- **一键覆盖脚本（零外部依赖，无需安装 `gh` CLI）**：
+  仓库内置了 [publish_preview_release.py](../harmonyos/tools/publish_preview_release.py)，自动读取 `GITHUB_TOKEN`/`GH_TOKEN` 或本地 `git credential` 完成强推 Tag + 更新 Pre-release + 清理旧附件 + 上传新附件：
+  ```bash
+  # 示例：覆盖发布 ho-llama-models 的 latest-preview 插件包
+  python3 harmonyos/tools/publish_preview_release.py \
+    --repo hkrc-agents/ho-llama-models \
+    --repo-dir /path/to/ho-llama-models \
+    --tag latest-preview \
+    --target main \
+    --title "Kirin X90 NPU Plugin (latest-preview)" \
+    --notes-file /tmp/release-preview-kirin-npu/RELEASE_NOTES.md \
+    --asset /tmp/release-preview-kirin-npu/libllama-kirin-npu.so \
+    --asset /tmp/release-preview-kirin-npu/omc_manifest.json \
+    --asset /tmp/release-preview-kirin-npu/SHA256SUMS.txt \
+    --prune-unlisted
+  ```
+- **等价的 `gh` CLI 覆盖命令**：
+  ```bash
+  git tag -fa latest-preview -m "latest-preview update"
+  git push origin refs/tags/latest-preview --force
+  gh release upload latest-preview \
+    libllama-kirin-npu.so omc_manifest.json SHA256SUMS.txt \
+    --clobber
+  ```
+- **消费侧下载 `latest-preview` 插件（无需 CANN SDK）**：
+  ```bash
+  mkdir -p /tmp/plugin-preview && cd /tmp/plugin-preview
+  curl -fLO https://github.com/hkrc-agents/ho-llama-models/releases/download/latest-preview/libllama-kirin-npu.so
+  curl -fLO https://github.com/hkrc-agents/ho-llama-models/releases/download/latest-preview/omc_manifest.json
+  curl -fLO https://github.com/hkrc-agents/ho-llama-models/releases/download/latest-preview/SHA256SUMS.txt
+  sha256sum -c SHA256SUMS.txt
+  ```
+
+---
+
+## 3. 标准正式发布操作步骤（基于 `gh` CLI）
 
 ### 步骤 1：发布 `ho-llama-models` NPU 插件 Release
 在装有 CANN 9.3.0 Mobile SDK 与 HarmonyOS SDK 的编译机上，基于干净 `main` 分支从头编译并发布：
