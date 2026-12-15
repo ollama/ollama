@@ -271,6 +271,7 @@
         "openapi": "/openapi.yaml",
         "pages": [
           "/api/introduction",
+          "/api/authentication",
           {
             "group": "Ollama",
             "pages": [
@@ -294,7 +295,6 @@
               {
                 "group": "Using the API",
                 "pages": [
-                  "/api/authentication",
                   "/api/streaming",
                   "/api/errors",
                   "/api/usage",
