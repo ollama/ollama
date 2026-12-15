@@ -798,3 +798,28 @@ func TestChatPromptTruncationSkipsLeadingToolResults(t *testing.T) {
 		})
 	}
 }
+
+func TestChatPromptKeepsLeadingToolResultWithoutTruncation(t *testing.T) {
+	tokenize := func(_ context.Context, s string) ([]int, error) {
+		return make([]int, len(strings.Fields(s))), nil
+	}
+
+	// A caller can send history that already starts with a tool result. When
+	// it fits, nothing is truncated, so the tool result must stay.
+	msgs := []api.Message{
+		{Role: "tool", ToolName: "get_weather", ToolCallID: "call_1", Content: "sunny"},
+		{Role: "user", Content: "and tomorrow?"},
+	}
+
+	m := Model{Config: testConfigWithRenderer("qwen3.5")}
+	opts := api.Options{Runner: api.Runner{NumCtx: 1000}}
+	prompt, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, msgs, nil, &api.ThinkValue{Value: false}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"sunny", "and tomorrow?"} {
+		if !strings.Contains(prompt, s) {
+			t.Errorf("prompt %q is missing %q", prompt, s)
+		}
+	}
+}
