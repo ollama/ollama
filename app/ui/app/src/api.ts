@@ -24,6 +24,7 @@ import type {
 declare module "@/gotypes" {
   interface Model {
     isCloud(): boolean;
+    size?: number;
   }
 }
 
@@ -199,11 +200,15 @@ export async function getModels(query?: string): Promise<Model[]> {
         // Remove the latest tag from the returned model
         const modelName = m.name.replace(/:latest$/, "");
 
-        return new Model({
+        const model = new Model({
           model: modelName,
           digest: m.digest,
           modified_at: m.modified_at ? new Date(m.modified_at) : undefined,
         });
+        if (typeof m.size === "number" && m.size > 0) {
+          model.size = m.size;
+        }
+        return model;
       });
 
     // Filter by query if provided
@@ -288,9 +293,7 @@ export async function getClaudeDesktopAvailableModels(
     const seen = new Set<string>();
     return [...localModels, ...cloudModels]
       .filter((model: ModelResponse) => {
-        const base = model.name
-          .replace(/:latest$/, "")
-          .replace(/:cloud$/, "");
+        const base = model.name.replace(/:latest$/, "").replace(/:cloud$/, "");
         if (!base || seen.has(base)) return false;
 
         const families = model.details?.families;
