@@ -305,6 +305,7 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
             onKeyDown={(e) => {
               if (e.key === "Escape" && searchQuery) {
                 e.preventDefault();
+                e.stopPropagation();
                 setSearchQuery("");
                 setRowLimit(CHAT_BATCH_SIZE);
               }
