@@ -914,7 +914,7 @@ func testCloudResponsesWebSearch(t *testing.T, stream bool, reason string) {
 	if chatCalls != 2 || searchCalls != 1 {
 		t.Fatalf("chat calls = %d, search calls = %d; want 2 and 1", chatCalls, searchCalls)
 	}
-	if stream && !bytes.Contains(body, []byte("response.web_search_call.completed")) || !bytes.Contains(body, []byte("https://ollama.com/release")) {
+	if (stream && !bytes.Contains(body, []byte("response.web_search_call.completed"))) || !bytes.Contains(body, []byte("https://ollama.com/release")) {
 		t.Fatalf("missing native web search result and citation: %s", body)
 	}
 	if bytes.Contains(body, []byte("response.function_call_arguments")) || bytes.Contains(body, []byte(`"type":"function_call"`)) {
