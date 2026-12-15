@@ -50,6 +50,10 @@ func (p *RippleParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *RippleParser) ToolCallOpen() []string {
+	return []string{rippleToolOpen}
+}
+
 func (p *RippleParser) PreservedTokens() []string {
 	return []string{rippleThinkOpen, rippleThinkClose, rippleToolOpen, rippleToolClose}
 }

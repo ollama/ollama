@@ -55,6 +55,10 @@ func (p *Qwen35Parser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *Qwen35Parser) ToolCallOpen() []string {
+	return []string{qwen35ToolCallOpenTag}
+}
+
 func (p *Qwen35Parser) PreservedTokens() []string {
 	return []string{
 		qwen35ThinkingOpenTag,
