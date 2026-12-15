@@ -24,6 +24,19 @@ type Parser struct {
 	state  toolsState
 	buffer []byte
 	n      int
+
+	// args and doneScan resume scanning the buffer where the previous Add
+	// left off. They must be reset whenever the buffer is not simply
+	// appended to.
+	args     argumentScanner
+	doneScan closeScanner
+}
+
+// resetScans discards incremental scan state after the buffer was replaced
+// or advanced.
+func (p *Parser) resetScans() {
+	p.args = argumentScanner{}
+	p.doneScan = closeScanner{}
 }
 
 func (p *Parser) GetBuffer() []byte {
@@ -68,6 +81,7 @@ func (p *Parser) Add(s string) (calls []api.ToolCall, content string) {
 			content = string(p.buffer[:i])
 			p.buffer = p.buffer[i:]
 		}
+		p.resetScans()
 
 		// for models where { or [ are used as tool calling
 		// tags, we only support parsing tools if the first non-
@@ -99,6 +113,7 @@ func (p *Parser) Add(s string) (calls []api.ToolCall, content string) {
 		p.state = toolsState_Done
 		content = string(p.buffer)
 		p.buffer = []byte{}
+		p.resetScans()
 	}
 
 	return calls, content
@@ -132,7 +147,7 @@ func (p *Parser) parseToolCall() *api.ToolCall {
 	}
 
 	var argsMap map[string]any
-	if found, i := findArguments(tool, p.buffer); found == nil {
+	if found, i := p.args.scan(tool, p.buffer); found == nil {
 		return nil
 	} else {
 		argsMap = found
@@ -156,6 +171,7 @@ func (p *Parser) parseToolCall() *api.ToolCall {
 
 	p.n++
 	p.buffer = p.buffer[end:]
+	p.resetScans()
 	return tc
 }
 
@@ -232,114 +248,140 @@ func findTool(tools []api.Tool, buf []byte) (*api.Tool, int) {
 // e.g. `{"name": "get_conditions", "arguments": {}}` will work but
 // `{"name": "get_conditions"}` will not currently work
 func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
+	var s argumentScanner
+	return s.scan(tool, buffer)
+}
+
+// argumentScanner finds the first JSON object in a buffer that appears to be
+// tool arguments. It remembers its position so that, when the buffer has only
+// been appended to, scanning resumes where it stopped instead of starting over.
+type argumentScanner struct {
+	pos      int
+	start    int
+	braces   int
+	inString bool
+	escaped  bool
+	started  bool
+}
+
+func (s *argumentScanner) scan(tool *api.Tool, buffer []byte) (map[string]any, int) {
 	if len(buffer) == 0 {
 		return nil, 0
 	}
 
-	start := -1
-	var braces int
-	var inString, escaped bool
+	if !s.started || s.pos > len(buffer) {
+		*s = argumentScanner{start: -1, started: true}
+	}
 
-	for i := range buffer {
+	for i := s.pos; i < len(buffer); i++ {
 		c := buffer[i]
 
-		if escaped {
-			escaped = false
+		if s.escaped {
+			s.escaped = false
 			continue
 		}
 
 		if c == '\\' {
-			escaped = true
+			s.escaped = true
 			continue
 		}
 
 		if c == '"' {
-			inString = !inString
+			s.inString = !s.inString
 			continue
 		}
 
-		if inString {
+		if s.inString {
 			continue
 		}
 
 		if c == '{' {
-			if braces == 0 {
-				start = i
+			if s.braces == 0 {
+				s.start = i
 			}
-			braces++
+			s.braces++
 		} else if c == '}' {
-			braces--
-			if braces == 0 && start != -1 {
-				object := buffer[start : i+1]
+			s.braces--
+			if s.braces == 0 && s.start != -1 {
+				object := buffer[s.start : i+1]
 
 				var data map[string]any
 				if err := json.Unmarshal(object, &data); err != nil {
 					// not a valid object, keep looking
-					start = -1
+					s.start = -1
 					continue
 				}
 
-				var findObject func(obj map[string]any) (map[string]any, bool)
-				findObject = func(obj map[string]any) (map[string]any, bool) {
-					findMap := func(name string, obj map[string]any) (map[string]any, bool) {
-						if args, ok := obj[name].(map[string]any); ok {
-							return args, true
-						}
-						if argsStr, ok := obj[name].(string); ok {
-							var argsData map[string]interface{}
-							if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
-								return argsData, ok
-							}
-						}
-						return nil, false
-					}
-					if _, hasName := obj["name"]; hasName {
-						if args, ok := findMap("arguments", obj); ok {
-							return args, true
-						}
-						if args, ok := findMap("parameters", obj); ok {
-							return args, true
-						}
-						return nil, true
-					}
-					if args, ok := findMap(tool.Function.Name, obj); ok {
-						return args, true
-					}
-
-					for _, v := range obj {
-						switch child := v.(type) {
-						case map[string]any:
-							if result, found := findObject(child); found {
-								return result, true
-							}
-						case []any:
-							for _, item := range child {
-								if childObj, ok := item.(map[string]any); ok {
-									if result, found := findObject(childObj); found {
-										return result, true
-									}
-								}
-							}
-						}
-					}
-
-					return nil, false
-				}
-
-				if args, found := findObject(data); found {
-					return args, i
-				}
-
-				return data, i
+				// The caller advances the buffer after a match, so start over.
+				*s = argumentScanner{}
+				return findObjectArguments(tool, data), i
 			}
 
-			if braces < 0 {
-				braces = 0
+			if s.braces < 0 {
+				s.braces = 0
 			}
 		}
 	}
 
+	s.pos = len(buffer)
 	return nil, 0
+}
+
+// findObjectArguments returns the arguments for tool found in a decoded
+// object, or the object itself if no more specific arguments are found.
+func findObjectArguments(tool *api.Tool, data map[string]any) map[string]any {
+	var findObject func(obj map[string]any) (map[string]any, bool)
+	findObject = func(obj map[string]any) (map[string]any, bool) {
+		findMap := func(name string, obj map[string]any) (map[string]any, bool) {
+			if args, ok := obj[name].(map[string]any); ok {
+				return args, true
+			}
+			if argsStr, ok := obj[name].(string); ok {
+				var argsData map[string]interface{}
+				if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
+					return argsData, ok
+				}
+			}
+			return nil, false
+		}
+		if _, hasName := obj["name"]; hasName {
+			if args, ok := findMap("arguments", obj); ok {
+				return args, true
+			}
+			if args, ok := findMap("parameters", obj); ok {
+				return args, true
+			}
+			return nil, true
+		}
+		if args, ok := findMap(tool.Function.Name, obj); ok {
+			return args, true
+		}
+
+		for _, v := range obj {
+			switch child := v.(type) {
+			case map[string]any:
+				if result, found := findObject(child); found {
+					return result, true
+				}
+			case []any:
+				for _, item := range child {
+					if childObj, ok := item.(map[string]any); ok {
+						if result, found := findObject(childObj); found {
+							return result, true
+						}
+					}
+				}
+			}
+		}
+
+		return nil, false
+	}
+
+	if args, found := findObject(data); found {
+		return args
+	}
+
+	return data
 }
 
 // done checks if the parser is done parsing by looking
@@ -347,7 +389,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 // for closing tags as {} or [] pairs may not always
 // represent tool calls and we need to send the content back
 func (p *Parser) done() bool {
-	var open, close rune
+	var open, close byte
 	switch p.tag {
 	case "{":
 		open, close = '{', '}'
@@ -357,34 +399,54 @@ func (p *Parser) done() bool {
 		return false
 	}
 
-	var count int
-	var inString, escaped bool
-	for _, c := range p.buffer {
-		if escaped {
-			escaped = false
+	return p.doneScan.scan(p.buffer, open, close)
+}
+
+// closeScanner tracks bracket depth outside of JSON strings, resuming where it
+// stopped when the buffer has only been appended to.
+type closeScanner struct {
+	pos      int
+	count    int
+	inString bool
+	escaped  bool
+}
+
+func (s *closeScanner) scan(buffer []byte, open, close byte) bool {
+	if s.pos > len(buffer) {
+		*s = closeScanner{}
+	}
+
+	for i := s.pos; i < len(buffer); i++ {
+		c := buffer[i]
+		if s.escaped {
+			s.escaped = false
 			continue
 		}
 		if c == '\\' {
-			escaped = true
+			s.escaped = true
 			continue
 		}
 		if c == '"' {
-			inString = !inString
+			s.inString = !s.inString
 			continue
 		}
-		if inString {
+		if s.inString {
 			continue
 		}
-		if c == byte(open) {
-			count++
-		} else if c == byte(close) {
-			count--
-			if count == 0 {
+		if c == open {
+			s.count++
+		} else if c == close {
+			s.count--
+			if s.count == 0 {
+				// A repeated scan of the same buffer reports done again.
+				s.pos = i
+				s.count = 1
 				return true
 			}
 		}
 	}
 
+	s.pos = len(buffer)
 	return false
 }
 

@@ -29,10 +29,13 @@ const (
 )
 
 type Qwen3CoderParser struct {
-	state     qwenParserState
-	acc       strings.Builder
-	tools     []api.Tool
-	callIndex int
+	state qwenParserState
+	acc   strings.Builder
+	// closeScanned is how much of acc has already been searched for
+	// toolCloseTag without a match, so each chunk only scans the new bytes.
+	closeScanned int
+	tools        []api.Tool
+	callIndex    int
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -74,6 +77,7 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
 		}
 		p.acc.Reset()
+		p.closeScanned = 0
 		p.state = qwenParserState_LookingForToolStart
 	}
 
@@ -162,6 +166,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			}
 			after := split[1]
 			p.acc.Reset()
+			p.closeScanned = 0
 			p.acc.WriteString(after)
 			p.state = qwenParserState_CollectingToolContent
 			return events, true
@@ -175,6 +180,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			unambiguous := p.acc.String()[:ambiguousStart]
 			ambiguous := p.acc.String()[ambiguousStart:]
 			p.acc.Reset()
+			p.closeScanned = 0
 			p.acc.WriteString(ambiguous)
 			if len(unambiguous) > 0 {
 				events = append(events, qwenEventContent{content: unambiguous})
@@ -188,6 +194,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			unambiguous := p.acc.String()[:ambiguousStart]
 			ambiguous := p.acc.String()[ambiguousStart:]
 			p.acc.Reset()
+			p.closeScanned = 0
 			p.acc.WriteString(ambiguous)
 			if len(unambiguous) > 0 {
 				events = append(events, qwenEventContent{content: unambiguous})
@@ -195,7 +202,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			return events, false
 		}
 	case qwenParserState_CollectingToolContent:
-		if strings.Contains(p.acc.String(), toolCloseTag) {
+		if p.containsCloseTag() {
 			split := strings.SplitN(p.acc.String(), toolCloseTag, 2)
 			before := split[0]
 			if len(before) == 0 {
@@ -204,6 +211,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			// remove any whitespace between the tool call and any content after it
 			after := strings.TrimLeftFunc(split[1], unicode.IsSpace)
 			p.acc.Reset()
+			p.closeScanned = 0
 			p.acc.WriteString(after)
 			events = append(events, qwenEventRawToolCall{raw: before})
 			p.state = qwenParserState_LookingForToolStart
@@ -218,6 +226,24 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 	default:
 		panic("unreachable")
 	}
+}
+
+// containsCloseTag reports whether acc contains toolCloseTag. It resumes from
+// where the previous call stopped, backing up by the tag length so a tag split
+// across chunks is still found. closeScanned is reset whenever acc is.
+func (p *Qwen3CoderParser) containsCloseTag() bool {
+	acc := p.acc.String()
+	if p.closeScanned > len(acc) {
+		p.closeScanned = 0
+	}
+
+	from := max(p.closeScanned-(len(toolCloseTag)-1), 0)
+	if strings.Contains(acc[from:], toolCloseTag) {
+		return true
+	}
+
+	p.closeScanned = len(acc)
+	return false
 }
 
 type XMLFunctionCall struct {
