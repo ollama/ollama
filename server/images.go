@@ -1711,7 +1711,7 @@ var testMakeRequestDialContext func(ctx context.Context, network, addr string) (
 var errBlockedRedirect = errors.New("blocked redirect to a different host")
 
 // isAllowedHost reports whether host may receive cross-host redirects.
-var allowedRedirectHosts = []string{"ollama.com", "ollama.ai", "hf.co", "huggingface.co"}
+var allowedRedirectHosts = []string{"ollama.com", "ollama.ai", "hf.co", "huggingface.co", "modelscope.cn"}
 
 func isAllowedHost(host string) bool {
 	for _, h := range allowedRedirectHosts {

@@ -86,6 +86,9 @@ def main():
     active_pulls_patch = ADAPTER/"harmony-active-pulls.patch"
     if subprocess.run(["git", "apply", "--reverse", "--check", str(active_pulls_patch)], cwd=source, capture_output=True).returncode != 0:
         subprocess.run(["git", "apply", str(active_pulls_patch)], cwd=source, check=True)
+    modelscope_patch = ADAPTER/"harmony-modelscope-redirect.patch"
+    if subprocess.run(["git", "apply", "--reverse", "--check", str(modelscope_patch)], cwd=source, capture_output=True).returncode != 0:
+        subprocess.run(["git", "apply", str(modelscope_patch)], cwd=source, check=True)
     think_evidence = prepare_think_false(source)
     # The final correction changes lines also used by historical reverse
     # checks. Remove only our exact correction before replaying that chain.

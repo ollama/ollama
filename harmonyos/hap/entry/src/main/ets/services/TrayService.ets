@@ -50,6 +50,12 @@ export class TrayService {
       TrayService.record(context, 'unavailable: ' + String(error));
     }
   }
+  static async reinstall(context: common.UIAbilityContext): Promise<void> {
+    TrayService.installed = false;
+    for (const map of TrayService.maps) map.release();
+    TrayService.maps = [];
+    await TrayService.install(context);
+  }
   static async remove(context: common.UIAbilityContext): Promise<void> {
     if (!TrayService.installed) return;
     await new Promise<void>((resolve, reject) => {
@@ -69,7 +75,11 @@ export class TrayService {
     AppStorage.setOrCreate('passiveInferenceWindow', true);
     try {
       await main.setWindowFocusable(false);
-      await context.showAbility();
+      try {
+        await context.showAbility();
+      } catch (error) {
+        hilog.warn(0, 'OllamaTray', 'showPassive showAbility fallback: %{public}s', String(error));
+      }
       if (TrayService.status === window.WindowStatusType.MINIMIZE) await main.restore();
       if (TrayService.passiveFocusable === undefined) TrayService.passiveFocusable = original;
       // Remain nonfocusable until the user explicitly opens the tray window.
@@ -85,7 +95,11 @@ export class TrayService {
       await stage.getMainWindowSync().setWindowFocusable(TrayService.passiveFocusable);
       TrayService.passiveFocusable = undefined;
     }
-    await context.showAbility();
+    try {
+      await context.showAbility();
+    } catch (error) {
+      hilog.warn(0, 'OllamaTray', 'show showAbility fallback: %{public}s', String(error));
+    }
     if (TrayService.status === window.WindowStatusType.MINIMIZE) await stage.getMainWindowSync().restore();
     await stage.getMainWindowSync().show();
   }

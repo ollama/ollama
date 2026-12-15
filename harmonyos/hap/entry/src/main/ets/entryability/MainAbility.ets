@@ -31,6 +31,7 @@ export default class MainAbility extends UIAbility {
     AppStorage.setOrCreate('autoStartOllama', want.parameters?.['action'] !== 'stop');
   }
   onForeground(): void {
+    if (!this.hiding) this.hidden = false;
     LoginStartupService.refresh(this.context);
     if (AppRuntime.task) ProcessPowerPolicy.request();
   }
@@ -38,6 +39,9 @@ export default class MainAbility extends UIAbility {
     this.stage = stage;
     InferenceAdmission.install(this.context, () => this.prepareInference());
     stage.getMainWindowSync().on('windowStatusChange', (status: window.WindowStatusType) => {
+      if (status !== window.WindowStatusType.MINIMIZE && status !== window.WindowStatusType.UNDEFINED && !this.hiding) {
+        this.hidden = false;
+      }
       if (status === window.WindowStatusType.MINIMIZE && InferenceAdmission.busy()) {
         this.prepareInference(true).catch((error: Error) => hilog.warn(0, 'InferenceAdmission', '%{public}s', String(error)));
       }
@@ -97,9 +101,32 @@ export default class MainAbility extends UIAbility {
       try {
         if (!TrayService.installed || !AppRuntime.task) throw new Error('托盘或后台任务尚未就绪，窗口暂不关闭');
         await ProcessPowerPolicy.request();
-        await this.context.hideAbility();
+        let hideReason = reason;
+        try {
+          await this.context.hideAbility();
+        } catch (hideErr) {
+          hilog.warn(0, 'OllamaTray', 'hideAbility failed: %{public}s', String(hideErr));
+          let hid = false;
+          if (typeof TrayService.reinstall === 'function') {
+            try {
+              await TrayService.reinstall(this.context);
+              await this.context.hideAbility();
+              hid = true;
+            } catch (retryErr) {
+              hilog.warn(0, 'OllamaTray', 'hideAbility retry failed: %{public}s', String(retryErr));
+            }
+          }
+          if (!hid) {
+            if (this.stage) {
+              await this.stage.getMainWindowSync().minimize();
+              hideReason = reason + ':minimize-fallback';
+            } else {
+              throw new Error(String(hideErr));
+            }
+          }
+        }
         this.hidden = true;
-        this.recordLifecycle('hidden', reason);
+        this.recordLifecycle('hidden', hideReason);
         // Notification delivery must not block later tray actions.
         BackgroundNotice.publish(this.context);
       } catch (error) {

@@ -1375,6 +1375,9 @@ func TestPullManifestRedirectPolicy(t *testing.T) {
 		{name: "hf to cdn sibling", origin: "hf.co", target: "us.aws.cdn.hf.co", allowed: true},
 		{name: "hf to huggingface", origin: "hf.co", target: "huggingface.co", allowed: true},
 		{name: "ollama registry to cdn", origin: "registry.ollama.ai", target: "cdn.ollama.com", allowed: true},
+		{name: "modelscope to ollama subdomain", origin: "modelscope.cn", target: "ollama.modelscope.cn", allowed: true},
+		{name: "modelscope to lfs cdn", origin: "modelscope.cn", target: "cdn-lfs-cn-1.modelscope.cn", allowed: true},
+		{name: "modelscope to third party blocked", origin: "modelscope.cn", target: "cdn.example.com", allowed: false},
 		{name: "public third party", origin: "hf.co", target: "93.184.216.34", allowed: false},
 		{name: "other registry cross-host", origin: "registry.example.com", target: "cdn.example.com", allowed: false},
 	} {

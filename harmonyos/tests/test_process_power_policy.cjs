@@ -128,9 +128,26 @@ async function main() {
     abilityContext.InferenceAdmission.busy = () => false;
     abilityContext.BuildProfile.DEBUG = false;
     events.length = 0;
-    abilityContext.hilog = { warn: () => {} };
+    abilityContext.hilog = { warn: () => {}, error: () => {} };
     await tray.dispatch({ parameters: { action: 'diagnostic-power-tray', powerMode: 2 } });
     assert.deepStrictEqual(events, []);
+    // When hideAbility fails with StartOptions check failed (e.g. after sceneboard restart),
+    // hideToTray must reinstall tray and fall back to minimize so Close is never dead.
+    let reinstalled = 0, minimized = 0;
+    abilityContext.TrayService.reinstall = async () => { reinstalled++; };
+    const fallbackTray = new abilityContext.exports.default();
+    fallbackTray.stage = { getMainWindowSync: () => ({ minimize: async () => { minimized++; } }) };
+    fallbackTray.context = { hideAbility: async () => { throw Error('The StartOptions check failed.'); } };
+    const fallbackStates = [];
+    fallbackTray.recordLifecycle = (state, reason) => fallbackStates.push([state, reason]);
+    await fallbackTray.hideToTray('windowStageClose');
+    assert.strictEqual(reinstalled, 1);
+    assert.strictEqual(minimized, 1);
+    assert.strictEqual(fallbackTray.hidden, true);
+    assert.deepStrictEqual(fallbackStates[0], ['hidden', 'windowStageClose:minimize-fallback']);
+    abilityContext.LoginStartupService = { refresh: () => {} };
+    fallbackTray.onForeground();
+    assert.strictEqual(fallbackTray.hidden, false);
     let completeStartup, launched = 0, trayInstalls = 0;
     const startup = new Promise(resolve => { completeStartup = resolve; });
     const entrySource = path.resolve(__dirname, '../hap/entry/src/main/ets/entryability/EntryAbility.ets');
