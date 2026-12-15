@@ -368,9 +368,11 @@ func TestChatHistoryTruncationKeepsToolExchanges(t *testing.T) {
 	}{
 		{"drop the older exchange", []api.Message{rules, call, first, second, latest}, []api.Message{rules, latest}, 4, true},
 		{"leave room for generation", []api.Message{rules, call, first, second, latest}, []api.Message{rules, latest}, 8, true},
+		{"leave room for bos", []api.Message{rules, call, first, second, latest}, []api.Message{rules, latest}, 9, true},
 		{"keep the latest exchange even when it cannot fit", []api.Message{rules, latest, call, first, second}, []api.Message{rules, call, first, second}, 3, false},
 		{"keep matching IDs across a system message", []api.Message{call, first, rules, second, latest}, []api.Message{rules, latest}, 3, true},
 		{"keep an ID-less exchange", []api.Message{latest, idlessCall, idlessResult}, []api.Message{idlessCall, idlessResult}, 2, false},
+		{"keep an ID-less exchange across system instructions", []api.Message{latest, idlessCall, rules, idlessResult}, []api.Message{idlessCall, rules, idlessResult}, 2, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}

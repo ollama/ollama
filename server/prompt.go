@@ -127,6 +127,8 @@ func chatHistoryCutPoints(msgs []api.Message) (cuts []int, lastToolResult int) {
 			if call >= 0 {
 				lastResult[call] = i
 			}
+		case "system":
+			// System instructions do not start a new tool exchange.
 		default:
 			adjacentCall = -1
 		}
@@ -143,8 +145,11 @@ func chatHistoryCutPoints(msgs []api.Message) (cuts []int, lastToolResult int) {
 }
 
 func chatHistoryFits(tokens, contextLength int, hasToolResults bool) bool {
-	// Leave room for generation when the runner cannot trim the prompt further.
-	return tokens < contextLength || (tokens == contextLength && !hasToolResults)
+	if hasToolResults {
+		// Leave room for a potential BOS token and one generated token.
+		return tokens <= contextLength-2
+	}
+	return tokens <= contextLength
 }
 
 func imageTaggedMessages(m *Model, msgs []api.Message, start int, clearImages bool) ([]api.Message, []llm.MediaData, error) {
