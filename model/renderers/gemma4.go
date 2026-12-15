@@ -368,9 +368,6 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 
 	first := true
 	for _, name := range keys {
-		if isSchemaStandardKey(name) {
-			continue
-		}
 		prop, ok := r.asSchemaMap(props[name])
 		if !ok {
 			continue
@@ -632,15 +629,6 @@ func isBareTypeOnlyToolProperty(prop api.ToolProperty) bool {
 		len(prop.Enum) == 0 &&
 		prop.Properties == nil &&
 		len(prop.Required) == 0
-}
-
-func isSchemaStandardKey(key string) bool {
-	switch key {
-	case "description", "type", "properties", "required", "nullable":
-		return true
-	default:
-		return false
-	}
 }
 
 func normalizeTypeNames(value any) []string {
