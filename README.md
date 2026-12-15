@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [Ollama-Turbo-RTX](https://github.com/Masterm3u/Ollama-Turbo-RTX) - Windows PowerShell & WPF GUI optimizer for NVIDIA RTX GPUs (Flash Attention + Q8 KV Cache + Stock vs. Turbo benchmark)
 
 ### Observability & Monitoring
 
