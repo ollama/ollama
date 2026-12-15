@@ -73,6 +73,7 @@ func TestFromChatRequest_MaxCompletionTokens(t *testing.T) {
 		{name: "legacy field", fields: `,"max_tokens":12`, want: 12},
 		{name: "both fields", fields: `,"max_tokens":12,"max_completion_tokens":1`, want: 1},
 		{name: "null", fields: `,"max_tokens":12,"max_completion_tokens":null`, want: 12},
+		{name: "nonpositive modern value alone", fields: `,"max_completion_tokens":0`},
 		{name: "nonpositive modern value", fields: `,"max_tokens":12,"max_completion_tokens":0`, want: 12},
 		{name: "legacy sentinel", fields: `,"max_tokens":-1,"max_completion_tokens":-1`, want: -1},
 	} {
