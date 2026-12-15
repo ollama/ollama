@@ -23,6 +23,7 @@ OMC_DIR_ARG=""
 REBUILD_OMC=0
 DIAGNOSTIC_BUNDLE=0
 WITH_LLAMA_SIMPLE=0
+WITH_ONBOARDING=0
 NO_TLS=0
 SKIP_NPM_CI=0
 CACHE_DIR=""
@@ -48,6 +49,7 @@ Optional:
   --rebuild-omc                  Force recompilation of all 3 .omc blobs (ignores source-hash cache)
   --diagnostic-bundle            Build with com.hkrc.deviceprobe bundleName (for local diagnostic signing profiles)
   --with-llama-simple            Also build/bundle llama-simple example binary (off by default)
+  --with-onboarding              Keep upstream first-run onboarding flow (skipped by default; opens main Chat+Sidebar directly)
   --no-tls                       Disable LibreSSL HTTPS build (minimal dev build only)
   --skip-npm-ci                  Skip 'npm ci' if frontend node_modules is already cached
   --cache <dir>                  Shared build cache directory (default: <out>/cache)
@@ -71,6 +73,7 @@ while [[ $# -gt 0 ]]; do
         --rebuild-omc)       REBUILD_OMC=1; shift ;;
         --diagnostic-bundle) DIAGNOSTIC_BUNDLE=1; shift ;;
         --with-llama-simple) WITH_LLAMA_SIMPLE=1; shift ;;
+        --with-onboarding)   WITH_ONBOARDING=1; shift ;;
         --no-tls)            NO_TLS=1; shift ;;
         --skip-npm-ci)       SKIP_NPM_CI=1; shift ;;
         --cache)             CACHE_DIR="$2"; shift 2 ;;
@@ -219,6 +222,9 @@ APP_ARGS=(
 )
 if [[ "$SKIP_NPM_CI" -eq 1 ]]; then
     APP_ARGS+=(--skip-npm-ci)
+fi
+if [[ "$WITH_ONBOARDING" -eq 1 ]]; then
+    APP_ARGS+=(--with-onboarding)
 fi
 python3 "$OLLAMA_ROOT/harmonyos/tools/build_official_app.py" "${APP_ARGS[@]}"
 

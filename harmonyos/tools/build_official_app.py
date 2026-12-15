@@ -22,6 +22,8 @@ def main():
                         help='Build an unqualified ARM64 application candidate')
     parser.add_argument('--preserve-cli', action='store_true',
                         help='Keep the hash-verified base CLI for an APP-only candidate')
+    parser.add_argument('--with-onboarding', action='store_true',
+                        help='Keep the upstream first-run onboarding screen (skipped by default on HarmonyOS)')
     parser.add_argument('--base-app-identity', type=Path,
                         help='Explicit identity of a later APP payload layered on the pinned CPU runtime')
     args = parser.parse_args()
@@ -95,7 +97,11 @@ def build(args, source, output, payload):
                CXX=f'{sdk}/llvm/bin/clang++ --target={triple} --sysroot={sdk}/sysroot{arch_flags}')
     # Normally rebuild both. An APP-only candidate explicitly retains the
     # verified CLI, so it must remain compatible with that onboarding contract.
-    run([go, 'build', '-tags=harmonyos,netcgo', '-o', runs/'ollama-app', './app/cmd/harmony'], env=env, log='go-app.log')
+    app_build_cmd = [go, 'build', '-tags=harmonyos,netcgo']
+    if args.with_onboarding:
+        app_build_cmd.append('-ldflags=-X main.harmonySkipOnboarding=0')
+    app_build_cmd += ['-o', runs/'ollama-app', './app/cmd/harmony']
+    run(app_build_cmd, env=env, log='go-app.log')
     if not args.preserve_cli:
         run([go, 'build', '-tags=harmonyos,netcgo', '-o', runs/'ollama', '.'], env=env, log='go-cli.log')
     target = output/'payload'

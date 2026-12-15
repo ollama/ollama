@@ -56,11 +56,12 @@ func modelManagementHandler(app http.Handler, token string, downloads *harmonyDo
 	}
 	if downloads == nil {
 		mux.Handle("POST /api/pull", protected)
+		mux.Handle("/", app)
 	} else {
 		mux.Handle("POST /api/pull", protect(http.HandlerFunc(downloads.pull)))
 		mux.Handle("GET /api/harmony/downloads", protect(http.HandlerFunc(downloads.list)))
 		mux.Handle("DELETE /api/harmony/downloads", protect(http.HandlerFunc(downloads.forget)))
+		mux.Handle("/", downloads.wrapChatDownloads(app))
 	}
-	mux.Handle("/", app)
 	return mux
 }

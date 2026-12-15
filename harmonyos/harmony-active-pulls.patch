@@ -1,0 +1,27 @@
+diff --git a/server/images.go b/server/images.go
+index 7df4dd17..34142f60 100644
+--- a/server/images.go
++++ b/server/images.go
+@@ -1146,7 +1146,9 @@ func pushLayersForManifestList(parent manifest.Manifest) ([]manifest.Layer, erro
+ 	return layers, nil
+ }
+ 
+-func PullModel(ctx context.Context, name string, runner string, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
++func PullModel(ctx context.Context, name string, runner string, regOpts *registryOptions, fn func(api.ProgressResponse)) (pullErr error) {
++	fn, finishPull := harmonyTrackPull(name, fn)
++	defer func() { finishPull(pullErr) }()
+ 	n := model.ParseName(name)
+ 
+ 	// build deleteMap to prune unused layers
+diff --git a/server/routes.go b/server/routes.go
+index a7ff9df4..f167bada 100644
+--- a/server/routes.go
++++ b/server/routes.go
+@@ -2179,6 +2179,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
+ 
+ 	// Inference
+ 	r.GET("/api/ps", s.PsHandler)
++	registerHarmonyPullRoutes(r)
+ 	r.POST("/api/generate", s.withInferenceRequestLogging("/api/generate", s.GenerateHandler)...)
+ 	r.POST("/api/chat", s.withInferenceRequestLogging("/api/chat", s.ChatHandler)...)
+ 	r.POST("/api/embed", s.EmbedHandler)

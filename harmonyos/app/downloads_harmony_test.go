@@ -909,3 +909,76 @@ func TestDownloadJournalStreamFaultsRemainStorageErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestHarmonyChatDownloadVisibility(t *testing.T) {
+	dir := t.TempDir()
+	downloads := openHarmonyDownloads(dir)
+	const tok = "test-token"
+	progressSent := make(chan struct{})
+	releaseStream := make(chan struct{})
+
+	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/chat/downloading":
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = w.Write([]byte("{\"eventName\":\"download\",\"total\":10485760,\"completed\":3145728,\"done\":false}\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			close(progressSent)
+			<-releaseStream
+			_, _ = w.Write([]byte("{\"eventName\":\"download\",\"total\":10485760,\"completed\":10485760,\"done\":true}\n"))
+		case "/api/v1/chat/normal":
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = w.Write([]byte("{\"eventName\":\"chat\",\"content\":\"hi\"}\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	handler := modelManagementHandler(app, tok, downloads, nil)
+
+	// 1. Normal chat without download events must not create a download record.
+	reqNormal := httptest.NewRequest(http.MethodPost, "/api/v1/chat/normal", strings.NewReader(`{"model":"qwen3.5:9b","prompt":"hi"}`))
+	recNormal := httptest.NewRecorder()
+	handler.ServeHTTP(recNormal, reqNormal)
+	if _, err := os.Stat(filepath.Join(dir, "downloads.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected no downloads.json for normal chat, stat err=%v", err)
+	}
+
+	// 2. Chat auto-pull must appear immediately in GET /api/harmony/downloads while in flight.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/chat/downloading", strings.NewReader(`{"model":"qwen3.5:9b","prompt":"hi"}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+	}()
+	<-progressSent
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/harmony/downloads", nil)
+	listReq.AddCookie(&http.Cookie{Name: "token", Value: tok})
+	listRec := httptest.NewRecorder()
+	handler.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/harmony/downloads failed: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listed struct {
+		Downloads []harmonyDownload `json:"downloads"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode downloads list: %v", err)
+	}
+	if len(listed.Downloads) != 1 || listed.Downloads[0].Model != "qwen3.5:9b" || listed.Downloads[0].Status != "downloading" {
+		t.Fatalf("expected active qwen3.5:9b download, got %+v", listed.Downloads)
+	}
+	if p := listed.Downloads[0].Digests["chat-download"]; p.Total != 10485760 || p.Completed != 3145728 {
+		t.Fatalf("expected 3145728/10485760 progress, got %+v", p)
+	}
+
+	// 3. Completing the download transitions status to completed.
+	close(releaseStream)
+	<-done
+	if tasks := storedDownloads(t, dir).Downloads; len(tasks) != 1 || tasks[0].Status != "completed" {
+		t.Fatalf("expected completed status after done=true, got %+v", tasks)
+	}
+}

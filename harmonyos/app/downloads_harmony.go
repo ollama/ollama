@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -247,16 +248,103 @@ func harmonyDownloadError(w http.ResponseWriter, status int, message string) {
 
 func (s *harmonyDownloads) list(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.initErr != nil || s.writeErr != nil {
+		s.mu.Unlock()
 		harmonyDownloadError(w, http.StatusServiceUnavailable, "download persistence unavailable")
 		return
 	}
+	records := s.recordsLocked()
+	s.mu.Unlock()
+	records = mergeHarmonyCorePulls(r.Context(), records)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(struct {
 		Downloads []*harmonyDownload `json:"downloads"`
-	}{s.recordsLocked()})
+	}{records})
+}
+
+func mergeHarmonyCorePulls(ctx context.Context, local []*harmonyDownload) []*harmonyDownload {
+	target := *envconfig.ConnectableHost()
+	target.Path = "/api/harmony/active-pulls"
+	reqCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return local
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return local
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return local
+	}
+	var payload struct {
+		Downloads []*harmonyDownload `json:"downloads"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil || len(payload.Downloads) == 0 {
+		return local
+	}
+	byKey := make(map[string]*harmonyDownload, len(local)+len(payload.Downloads))
+	for _, rec := range local {
+		if k, err := harmonyModelKey(rec.Model); err == nil {
+			byKey[k] = rec
+		}
+	}
+	for _, live := range payload.Downloads {
+		if live == nil {
+			continue
+		}
+		k, err := harmonyModelKey(live.Model)
+		if err != nil {
+			continue
+		}
+		if live.Digests == nil {
+			live.Digests = make(map[string]harmonyDigestProgress)
+		}
+		prev := byKey[k]
+		// Live downloading state from ollama serve (CLI, API, Chat, create, or UI)
+		// always takes precedence; paused/failed core records fill in when no local record exists.
+		if prev == nil || live.Status == "downloading" || prev.Status == "completed" {
+			byKey[k] = live
+		}
+	}
+	out := make([]*harmonyDownload, 0, len(byKey))
+	for _, rec := range byKey {
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].Model < out[j].Model
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
+func forgetHarmonyCorePull(ctx context.Context, modelName string) int {
+	target := *envconfig.ConnectableHost()
+	target.Path = "/api/harmony/active-pulls"
+	body, err := json.Marshal(map[string]string{"model": modelName})
+	if err != nil {
+		return 0
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, target.String(), bytes.NewReader(body))
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
 }
 
 func (s *harmonyDownloads) forget(w http.ResponseWriter, r *http.Request) {
@@ -274,26 +362,38 @@ func (s *harmonyDownloads) forget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.initErr != nil {
+		s.mu.Unlock()
 		harmonyDownloadError(w, http.StatusServiceUnavailable, "download persistence unavailable")
 		return
 	}
 	if s.active[key] {
+		s.mu.Unlock()
 		harmonyDownloadError(w, http.StatusConflict, "download is active")
 		return
 	}
 	previous := s.tasks[key]
 	if previous == nil {
-		harmonyDownloadError(w, http.StatusNotFound, "download not found")
+		s.mu.Unlock()
+		switch forgetHarmonyCorePull(r.Context(), body.Model) {
+		case http.StatusNoContent:
+			w.WriteHeader(http.StatusNoContent)
+		case http.StatusConflict:
+			harmonyDownloadError(w, http.StatusConflict, "download is active")
+		default:
+			harmonyDownloadError(w, http.StatusNotFound, "download not found")
+		}
 		return
 	}
 	delete(s.tasks, key)
 	if err := s.saveLocked(); err != nil {
 		s.tasks[key] = previous
+		s.mu.Unlock()
 		harmonyDownloadError(w, http.StatusServiceUnavailable, "cannot persist download removal")
 		return
 	}
+	s.mu.Unlock()
+	_ = forgetHarmonyCorePull(r.Context(), body.Model)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -545,4 +645,202 @@ func (s *harmonyDownloads) pull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+type harmonyDownloadStreamObserver struct {
+	http.ResponseWriter
+	downloads *harmonyDownloads
+	modelName string
+	isChat    bool
+	buf       bytes.Buffer
+	key       string
+	started   bool
+	finished  bool
+}
+
+func (o *harmonyDownloadStreamObserver) Unwrap() http.ResponseWriter {
+	return o.ResponseWriter
+}
+
+func (o *harmonyDownloadStreamObserver) Flush() {
+	if flusher, ok := o.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (o *harmonyDownloadStreamObserver) Write(p []byte) (int, error) {
+	n, err := o.ResponseWriter.Write(p)
+	if n > 0 {
+		o.buf.Write(p[:n])
+		for {
+			data := o.buf.Bytes()
+			idx := bytes.IndexByte(data, '\n')
+			if idx < 0 {
+				break
+			}
+			line := append([]byte(nil), data[:idx]...)
+			o.buf.Next(idx + 1)
+			o.observeLine(bytes.TrimSpace(line))
+		}
+	}
+	return n, err
+}
+
+func (o *harmonyDownloadStreamObserver) observeLine(line []byte) {
+	if len(line) == 0 || o.finished {
+		return
+	}
+	if o.isChat {
+		var ev struct {
+			EventName string `json:"eventName"`
+			Total     int64  `json:"total"`
+			Completed int64  `json:"completed"`
+			Done      bool   `json:"done"`
+			Error     string `json:"error"`
+		}
+		if json.Unmarshal(line, &ev) != nil {
+			return
+		}
+		switch ev.EventName {
+		case "download":
+			if !o.started {
+				key, _, err := o.downloads.begin(o.modelName)
+				if err != nil {
+					return
+				}
+				o.key = key
+				o.started = true
+			}
+			if ev.Done {
+				o.finished = true
+				_ = o.downloads.finish(o.key, "completed", "")
+				return
+			}
+			total, completed := ev.Total, ev.Completed
+			_ = o.downloads.progress(o.key, harmonyPullEvent{
+				Status:    "downloading",
+				Digest:    "chat-download",
+				Total:     &total,
+				Completed: &completed,
+			})
+		case "error":
+			if o.started && !o.finished {
+				msg := ev.Error
+				if msg == "" {
+					msg = "model download failed"
+				}
+				o.finished = true
+				_ = o.downloads.finish(o.key, "failed", msg)
+			}
+		}
+		return
+	}
+
+	// POST /api/v1/models/pull JSONL progress stream
+	var ev struct {
+		Status    string `json:"status"`
+		Digest    string `json:"digest"`
+		Total     *int64 `json:"total"`
+		Completed *int64 `json:"completed"`
+		Done      bool   `json:"done"`
+		Error     string `json:"error"`
+	}
+	if json.Unmarshal(line, &ev) != nil {
+		return
+	}
+	if !o.started && (ev.Status != "" || ev.Digest != "" || ev.Total != nil || ev.Completed != nil) {
+		key, _, err := o.downloads.begin(o.modelName)
+		if err != nil {
+			return
+		}
+		o.key = key
+		o.started = true
+	}
+	if !o.started {
+		return
+	}
+	if ev.Error != "" {
+		o.finished = true
+		_ = o.downloads.finish(o.key, "failed", ev.Error)
+		return
+	}
+	if ev.Done || ev.Status == "success" {
+		o.finished = true
+		_ = o.downloads.finish(o.key, "completed", "")
+		return
+	}
+	digest := ev.Digest
+	if digest == "" {
+		digest = "pull-download"
+	}
+	_ = o.downloads.progress(o.key, harmonyPullEvent{
+		Status:    ev.Status,
+		Digest:    digest,
+		Total:     ev.Total,
+		Completed: ev.Completed,
+	})
+}
+
+func (o *harmonyDownloadStreamObserver) finalize(ctxErr error) {
+	if o.buf.Len() > 0 {
+		o.observeLine(bytes.TrimSpace(o.buf.Bytes()))
+		o.buf.Reset()
+	}
+	if o.started && !o.finished {
+		o.finished = true
+		if ctxErr != nil {
+			_ = o.downloads.finish(o.key, "paused", "")
+		} else {
+			_ = o.downloads.finish(o.key, "failed", "download stream ended before completion")
+		}
+	}
+}
+
+// wrapChatDownloads observes Chat-initiated auto-pulls (POST /api/v1/chat/*)
+// and POST /api/v1/models/pull so active/paused downloads initiated outside the
+// Models page are visible in GET /api/harmony/downloads and the Models UI.
+func (s *harmonyDownloads) wrapChatDownloads(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next.ServeHTTP(w, r)
+			return
+		}
+		isChat := strings.HasPrefix(r.URL.Path, "/api/v1/chat/")
+		isModelsPull := r.URL.Path == "/api/v1/models/pull"
+		if !isChat && !isModelsPull {
+			next.ServeHTTP(w, r)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			next.ServeHTTP(w, r)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var req struct {
+			Model string `json:"model"`
+			Name  string `json:"name"`
+		}
+		if json.Unmarshal(body, &req) != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		modelName := strings.TrimSpace(req.Model)
+		if modelName == "" {
+			modelName = strings.TrimSpace(req.Name)
+		}
+		if modelName == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		obs := &harmonyDownloadStreamObserver{
+			ResponseWriter: w,
+			downloads:      s,
+			modelName:      modelName,
+			isChat:         isChat,
+		}
+		defer func() { obs.finalize(r.Context().Err()) }()
+		next.ServeHTTP(obs, r)
+	})
 }

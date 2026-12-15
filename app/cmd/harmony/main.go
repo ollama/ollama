@@ -18,12 +18,38 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ollama/ollama/app/store"
 	"github.com/ollama/ollama/app/ui"
 )
+
+// harmonySkipOnboarding controls whether fresh HarmonyOS installs skip the
+// upstream /onboarding flow (which lands on RunOllamaScreen without a sidebar)
+// and open directly into the main Chat + Sidebar UI.
+// Enabled by default ("1"); override at compile time with:
+//   -ldflags "-X main.harmonySkipOnboarding=0" (or --with-onboarding).
+var harmonySkipOnboarding = "1"
+
+func ensureHarmonyInitialSettings(database *store.Store) {
+	if harmonySkipOnboarding == "0" || strings.EqualFold(harmonySkipOnboarding, "false") {
+		return
+	}
+	settings, err := database.Settings()
+	if err != nil {
+		slog.Warn("read settings for default onboarding skip", "error", err)
+		return
+	}
+	if settings.OnboardingVersion < store.CurrentOnboardingVersion {
+		settings.OnboardingVersion = store.CurrentOnboardingVersion
+		settings.SidebarOpen = true
+		if err := database.SetSettings(settings); err != nil {
+			slog.Warn("persist default onboarding skip", "error", err)
+		}
+	}
+}
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--model-store-worker" {
@@ -101,6 +127,7 @@ func main() {
 	// Same private database/onboarding location as the CLI's read-only lookup.
 	database := &store.Store{}
 	defer database.Close()
+	ensureHarmonyInitialSettings(database)
 	restart := make(chan struct{}, 1)
 	s := &ui.Server{Store: database, Token: token, Logger: slog.Default(), Restart: func() {
 		select {

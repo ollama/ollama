@@ -80,8 +80,12 @@ def main():
     badge_patch = ADAPTER/"kirin-npu-ready-badge.patch"
     if subprocess.run(["git", "apply", "--reverse", "--check", str(badge_patch)], cwd=source, capture_output=True).returncode != 0:
         subprocess.run(["git", "apply", str(badge_patch)], cwd=source, check=True)
-    for name in ("kirin_npu_prepack_harmony.go", "kirin_npu_prepack_default.go"):
+    for name in ("kirin_npu_prepack_harmony.go", "kirin_npu_prepack_default.go",
+                 "active_pulls_harmony.go", "active_pulls_default.go", "active_pulls_harmony_test.go"):
         shutil.copyfile(ADAPTER.parent/"server"/name, source/"server"/name)
+    active_pulls_patch = ADAPTER/"harmony-active-pulls.patch"
+    if subprocess.run(["git", "apply", "--reverse", "--check", str(active_pulls_patch)], cwd=source, capture_output=True).returncode != 0:
+        subprocess.run(["git", "apply", str(active_pulls_patch)], cwd=source, check=True)
     think_evidence = prepare_think_false(source)
     # The final correction changes lines also used by historical reverse
     # checks. Remove only our exact correction before replaying that chain.
@@ -195,6 +199,7 @@ def main():
                  "serve_guard_harmony_test.go", "serve_guard_default_test.go"):
         shutil.copyfile(ADAPTER.parent/"cmd"/name, source/"cmd"/name)
     for name, dest in (("main.go", "app/cmd/harmony/main.go"),
+                       ("onboarding_skip_harmony_test.go", "app/cmd/harmony/onboarding_skip_harmony_test.go"),
                        ("command_path.go", "app/cmd/harmony/command_path.go"),
                        ("command_path_test.go", "app/cmd/harmony/command_path_test.go"),
                        ("runtime_layout_harmony.go", "app/cmd/harmony/runtime_layout_harmony.go"),

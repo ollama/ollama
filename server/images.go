@@ -1146,7 +1146,9 @@ func pushLayersForManifestList(parent manifest.Manifest) ([]manifest.Layer, erro
 	return layers, nil
 }
 
-func PullModel(ctx context.Context, name string, runner string, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
+func PullModel(ctx context.Context, name string, runner string, regOpts *registryOptions, fn func(api.ProgressResponse)) (pullErr error) {
+	fn, finishPull := harmonyTrackPull(name, fn)
+	defer func() { finishPull(pullErr) }()
 	n := model.ParseName(name)
 
 	// build deleteMap to prune unused layers

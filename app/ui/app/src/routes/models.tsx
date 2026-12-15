@@ -63,7 +63,11 @@ export function ModelsPage() {
       (running.models || []).map((m: ModelEntry) => m.name)),
       downloads: (jobs.downloads || []) as DownloadEntry[], imports: (imports.imports || []) as ImportEntry[],
       importIssues: (imports.issues || []) as {file: string; error: string}[] };
-  }, refetchInterval: busy ? false : 5000 });
+  }, refetchInterval: q => {
+    if (busy) return false;
+    const active = q.state.data?.downloads?.some(task => task.status === "downloading");
+    return active ? 1500 : 5000;
+  } });
   async function action(name: string, operation: "load" | "unload" | "delete") {
     setBusy(name); setError("");
     try {
