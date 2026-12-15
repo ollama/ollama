@@ -94,9 +94,11 @@ def main():
         after = {n: z.read(n) for n in z.namelist() if not n.endswith('/')}
     if set(after) != set(native) | {hnp_name} or any(after[n] != data for n, data in native.items()) or after[hnp_name] != target.read_bytes():
         raise ValueError('Packaged HAP changed SDK content')
+    has_npu = 'lib/libllama-kirin-npu.so' in files
+    scope = 'Fresh ARM64 runtime packaging with Kirin NPU plugin' if has_npu else 'Fresh CPU runtime packaging; no NPU integration'
     (a.out/'identity.json').write_text(json.dumps({'hap_sha256': sha((a.out/'ollama.hap').read_bytes()), 'runtime_files': files,
         'arch': arch, 'bundle': module['app']['bundleName'],
-        'signed': False, 'device_qualified': False, 'scope': 'Fresh CPU runtime packaging; no NPU integration'}, indent=2) + '\n')
+        'signed': False, 'device_qualified': False, 'scope': scope}, indent=2) + '\n')
     print(a.out/'ollama.hap')
 
 if __name__ == '__main__':

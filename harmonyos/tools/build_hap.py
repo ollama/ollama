@@ -27,6 +27,9 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--app', type=Path, help='Isolated diagnostic source copy, not the normal APP')
     parser.add_argument('--mode', choices=['debug', 'release'], default='debug')
+    parser.add_argument('--arch', choices=['x86_64', 'arm64'], default='x86_64',
+                        help='Target ABI for native libollamabridge.so (default: x86_64)')
+    parser.add_argument('--bundle-name', help='Optional bundleName override for staged AppScope/app.json5')
     parser.add_argument('--tools-dir', type=Path, default=Path(os.environ.get('HARMONY_TOOLS_BIN', 'command-line-tools/bin')))
     parser.add_argument('--java-home', type=Path, default=Path(os.environ.get('JAVA_HOME', os.environ.get('JAVA_HOME', '/usr/lib/jvm/default-java'))))
     parser.add_argument('--sdk-root', type=Path)
@@ -42,6 +45,16 @@ def main():
         app = args.app.resolve() if args.app else args.out/'app'
         if args.app is None:
             shutil.copytree(APP, app, ignore=shutil.ignore_patterns(*GENERATED_DIRS, 'oh-package-lock.json5'))
+            if args.arch == 'arm64':
+                profile = app/'entry/build-profile.json5'
+                data = json.loads(profile.read_text())
+                data['buildOption']['externalNativeOptions']['abiFilters'] = ['arm64-v8a']
+                profile.write_text(json.dumps(data, indent=2) + '\n')
+            if args.bundle_name:
+                app_cfg = app/'AppScope/app.json5'
+                data = json.loads(app_cfg.read_text())
+                data['app']['bundleName'] = args.bundle_name
+                app_cfg.write_text(json.dumps(data, indent=2) + '\n')
         build(args, app)
 
 def build(args, app):

@@ -1,4 +1,8 @@
-# ho-ollama: HarmonyOS PC CPU port
+# ho-ollama: HarmonyOS PC port (CPU & Kirin X90 NPU)
+
+> **Building & Releasing the full ARM64 + Kirin X90 9B NPU HAP across all 3 repositories (`ho-ollama` + `ho-llama.cpp` + `ho-llama-models`)?**  
+> - Unified Build Guide: [docs/BUILD_KIRIN_NPU_HAP.md](docs/BUILD_KIRIN_NPU_HAP.md) and one-click script [harmonyos/tools/build_kirin_npu_hap.sh](harmonyos/tools/build_kirin_npu_hap.sh)  
+> - Release & Artifact Management: [docs/RELEASE_PROCESS.md](docs/RELEASE_PROCESS.md)
 
 This official-upstream fork contains the HarmonyOS Go/React adapters,
 ArkWeb/ArkTS HAP shell, model-storage and service supervision code, patches, tests and build tools.
