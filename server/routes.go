@@ -685,7 +685,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					prompt = b.String()
 				}
 			} else {
-				prompt, media, _, err = chatPrompt(c.Request.Context(), m, r.Tokenize, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				prompt, media, err = chatPrompt(c.Request.Context(), m, r.Tokenize, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -3364,7 +3364,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, tokenTruncate, err := chatPrompt(c.Request.Context(), m, r.Tokenize, promptOpts, msgs, processedTools, req.Think, truncate)
+	prompt, media, err := chatPrompt(c.Request.Context(), m, r.Tokenize, promptOpts, msgs, processedTools, req.Think, truncate)
 	if err != nil {
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -3419,7 +3419,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			JSONDocument:    jsonDocument,
 			Options:         opts,
 			Shift:           req.Shift == nil || *req.Shift,
-			Truncate:        tokenTruncate,
+			Truncate:        truncate,
 			Logprobs:        req.Logprobs,
 			TopLogprobs:     req.TopLogprobs,
 			PreservedTokens: preservedTokensForCompletion(builtinParser),
@@ -3640,12 +3640,11 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		return req.Messages, nil
 	}
 
+	lastMsgIdx := len(req.Messages) - 1
 	currMsgIdx := 0
 	var system []api.Message
 
-	cuts, lastToolResult := chatHistoryCutPoints(req.Messages)
-	for _, i := range cuts {
-		currMsgIdx = i
+	for i := 0; i <= lastMsgIdx; i++ {
 		system = system[:0]
 		for j := range i {
 			if req.Messages[j].Role == "system" {
@@ -3672,7 +3671,12 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			}
 		}
 
-		if chatHistoryFits(ctxLen, opts.NumCtx, i <= lastToolResult) {
+		if ctxLen <= opts.NumCtx {
+			currMsgIdx = i
+			break
+		}
+		if i == lastMsgIdx {
+			currMsgIdx = lastMsgIdx
 			break
 		}
 	}

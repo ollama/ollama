@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -11,7 +10,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/template"
 	"github.com/ollama/ollama/types/model"
 )
@@ -249,7 +247,7 @@ func TestChatPrompt(t *testing.T) {
 			model := tt.model
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
 			think := false
-			prompt, images, _, err := chatPrompt(t.Context(), &model, mockRunner{}.Tokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, tt.truncate)
+			prompt, images, err := chatPrompt(t.Context(), &model, mockRunner{}.Tokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, tt.truncate)
 			if tt.error == nil && err != nil {
 				t.Fatal(err)
 			} else if tt.error != nil && err != tt.error {
@@ -332,64 +330,13 @@ func TestChatPromptTokenizeCalls(t *testing.T) {
 
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
 			think := false
-			_, _, _, err := chatPrompt(t.Context(), &model, countingTokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, true)
+			_, _, err := chatPrompt(t.Context(), &model, countingTokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			if tokenizeCount > tt.maxTokenizes {
 				t.Errorf("tokenize called %d times, expected at most %d", tokenizeCount, tt.maxTokenizes)
-			}
-		})
-	}
-}
-
-func TestChatHistoryTruncationKeepsToolExchanges(t *testing.T) {
-	tmpl, err := template.Parse(`{{ range .Messages }}{{ .Content }} {{ end }}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := Model{Template: tmpl}
-	runner := mockRunner{TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
-		return renderPrompt(&m, req.Messages, nil, nil)
-	}}
-	call := api.Message{Role: "assistant", Content: "calling two tools now", ToolCalls: []api.ToolCall{{ID: "call_1"}, {ID: "call_2"}}}
-	first := api.Message{Role: "tool", Content: "first", ToolCallID: "call_1"}
-	second := api.Message{Role: "tool", Content: "second", ToolCallID: "call_2"}
-	latest := api.Message{Role: "user", Content: "latest"}
-	rules := api.Message{Role: "system", Content: "rules"}
-	idlessCall := api.Message{Role: "assistant", Content: "calling a tool", ToolCalls: []api.ToolCall{{}}}
-	idlessResult := api.Message{Role: "tool", Content: "result"}
-	for _, tt := range []struct {
-		name          string
-		history, want []api.Message
-		limit         int
-		tokenTruncate bool
-	}{
-		{"drop the older exchange", []api.Message{rules, call, first, second, latest}, []api.Message{rules, latest}, 4, true},
-		{"leave room for generation", []api.Message{rules, call, first, second, latest}, []api.Message{rules, latest}, 8, true},
-		{"leave room for bos", []api.Message{rules, call, first, second, latest}, []api.Message{rules, latest}, 9, true},
-		{"keep the latest exchange even when it cannot fit", []api.Message{rules, latest, call, first, second}, []api.Message{rules, call, first, second}, 3, false},
-		{"keep matching IDs across a system message", []api.Message{call, first, rules, second, latest}, []api.Message{rules, latest}, 3, true},
-		{"keep an ID-less exchange", []api.Message{latest, idlessCall, idlessResult}, []api.Message{idlessCall, idlessResult}, 2, false},
-		{"keep an ID-less exchange across system instructions", []api.Message{latest, idlessCall, rules, idlessResult}, []api.Message{idlessCall, rules, idlessResult}, 2, false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
-			want, err := renderPrompt(&m, tt.want, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			prompt, _, tokenTruncate, err := chatPrompt(t.Context(), &m, runner.Tokenize, &opts, tt.history, nil, nil, true)
-			if err != nil || prompt != want || tokenTruncate != tt.tokenTruncate {
-				t.Fatalf("rendered prompt = %q, token truncation = %t, err = %v, want %q and %t", prompt, tokenTruncate, err, want, tt.tokenTruncate)
-			}
-			got, err := truncateNativeChatMessages(t.Context(), &m, &runner, &opts, llm.ChatRequest{Messages: tt.history}, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("native history = %#v, want %#v", got, tt.want)
 			}
 		})
 	}
@@ -412,7 +359,7 @@ func TestChatPromptRendererDoesNotRewriteMessageContent(t *testing.T) {
 	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 	think := false
 
-	prompt, images, _, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
+	prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +393,7 @@ func TestChatPromptGLMOcrRendererAddsImageTags(t *testing.T) {
 	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 	think := false
 
-	prompt, images, _, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
+	prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +492,7 @@ func TestChatPromptRendererAddsToolImageTags(t *testing.T) {
 			opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 			think := false
 
-			prompt, images, _, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
+			prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -620,7 +567,7 @@ func TestChatPromptRendererPreservesExplicitImagePlaceholders(t *testing.T) {
 			opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 			think := false
 
-			prompt, images, _, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
+			prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -645,7 +592,7 @@ func TestChatPromptInklingImageOffsetsAfterTruncation(t *testing.T) {
 	}
 	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "inkling2"}}
 	opts := api.Options{Runner: api.Runner{NumCtx: 30}}
-	prompt, media, _, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, messages, nil, nil, true)
+	prompt, media, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, messages, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -671,7 +618,7 @@ func TestChatPromptLFM3PreservesIndexedImagePlaceholders(t *testing.T) {
 		ProjectorPaths: []string{"vision"},
 	}
 	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
-	prompt, images, _, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: false}, true)
+	prompt, images, err := chatPrompt(t.Context(), &m, mockRunner{}.Tokenize, &opts, msgs, nil, &api.ThinkValue{Value: false}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -696,7 +643,7 @@ func TestChatPromptMolmo3IgnoresSystemMessages(t *testing.T) {
 	}
 	original := slices.Clone(messages)
 	opts := api.DefaultOptions()
-	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, messages), nil, nil, false)
+	prompt, media, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, messages), nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
