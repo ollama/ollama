@@ -207,7 +207,7 @@ func SafetensorsConfigFiles(dir string) ([]string, error) {
 		}
 		name := entry.Name()
 		hasLaya = hasLaya || name == "rl_agent_config.json"
-		if filepath.Ext(name) == ".json" || name == "chat_template.jinja" {
+		if filepath.Ext(name) == ".json" || name == "chat_template.jinja" || name == "decision_template.jinja" {
 			names = append(names, name)
 		}
 	}

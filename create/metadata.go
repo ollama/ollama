@@ -14,6 +14,15 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+// ValidateDecisionOverrides protects the Nemotron scoring route when deriving
+// a tag with FROM, where the original architecture metadata is unavailable.
+func ValidateDecisionOverrides(sourceRenderer, renderer, parser string) error {
+	if sourceRenderer == "nemotron-decision" && (renderer != sourceRenderer || parser != "") {
+		return fmt.Errorf("Nemotron decision models require renderer %q and no parser", sourceRenderer)
+	}
+	return nil
+}
+
 // inferSafetensorsConfig derives the manifest config shared by local and
 // server-side safetensors imports. Explicit parser and renderer values take
 // precedence when compatible with the source model's scoring format.
@@ -57,6 +66,10 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 		sourceDecisionName = "Qwen3.5 decision models"
 		decisionModel = true
 		decisionVision = cfg.VisionConfig != nil
+	case "NemotronForDecision":
+		rendererName, decisionModel = "nemotron-decision", true
+		sourceDecisionRenderer = rendererName
+		sourceDecisionName = "Nemotron decision models"
 	case "ClefForDecision", "Clef2ForDecision":
 		rendererName, decisionModel = "clef", true
 		decisionVision = cfg.VisionConfig != nil
