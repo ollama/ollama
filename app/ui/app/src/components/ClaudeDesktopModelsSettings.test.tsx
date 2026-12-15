@@ -174,4 +174,38 @@ describe("ClaudeDesktopModelsSettings", () => {
 
     expect(html).toBe("");
   });
+
+  it("shows the model picker after a failed first connection", () => {
+    const html = renderToStaticMarkup(
+      <ClaudeDesktopModelsSettings
+        initialStatus={status({
+          used: false,
+          configured: false,
+          connected: false,
+          startFailed: true,
+          error:
+            "Cloud models are off. Choose an installed model in Ollama Settings",
+          models: [
+            {
+              name: "qwen3:8b",
+              displayName: "qwen3:8b",
+              selected: true,
+              availability: "available",
+            },
+          ],
+          mappings: routes.map((route, index) => ({
+            ...route,
+            model: index === 0 ? "qwen3:8b" : undefined,
+          })),
+        })}
+        initialLocalModels={["qwen3:8b"]}
+      />,
+    );
+
+    expect(html).toContain(">Claude</h2>");
+    expect(html).toContain("qwen3:8b");
+    expect(html).toContain(
+      "Cloud models are off. Choose an installed model in Ollama Settings",
+    );
+  });
 });

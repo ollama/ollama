@@ -28,6 +28,7 @@ func TestMain(m *testing.M) {
 	previousLoader := claudeModelsLoader
 	previousAccessResolver := claudeAccessStateResolver
 	previousLocalResolver := claudeLocalModelsResolver
+	previousChatResolver := claudeLocalChatModelsResolver
 	previousCloudResolver := claudeCloudModelsResolver
 	claudeModelsLoader = func(context.Context) ([]proxy.ClaudeDesktopModel, string) {
 		return proxy.DefaultClaudeDesktopModels(), "fallback"
@@ -40,11 +41,13 @@ func TestMain(m *testing.M) {
 		}, nil
 	}
 	claudeLocalModelsResolver = func(context.Context) ([]string, error) { return nil, nil }
+	claudeLocalChatModelsResolver = func(context.Context) ([]string, error) { return nil, nil }
 	claudeCloudModelsResolver = func(context.Context) ([]proxy.ClaudeDesktopModel, error) { return nil, nil }
 	code := m.Run()
 	claudeModelsLoader = previousLoader
 	claudeAccessStateResolver = previousAccessResolver
 	claudeLocalModelsResolver = previousLocalResolver
+	claudeLocalChatModelsResolver = previousChatResolver
 	claudeCloudModelsResolver = previousCloudResolver
 	os.Exit(code)
 }
@@ -1570,6 +1573,7 @@ func TestResetClaudeDesktopMappingsDoesNotOpenStoppedClaude(t *testing.T) {
 		}, nil
 	}
 	claudeLocalModelsResolver = func(context.Context) ([]string, error) { return nil, nil }
+	claudeLocalChatModelsResolver = func(context.Context) ([]string, error) { return nil, nil }
 	claudeCloudModelsResolver = func(context.Context) ([]proxy.ClaudeDesktopModel, error) { return nil, nil }
 	t.Cleanup(func() {
 		stopClaudeAppProxy()
@@ -1737,6 +1741,7 @@ func testResetClaudeDesktopMappingsSerializesLifecycleChange(t *testing.T, name 
 		}, nil
 	}
 	claudeLocalModelsResolver = func(context.Context) ([]string, error) { return nil, nil }
+	claudeLocalChatModelsResolver = func(context.Context) ([]string, error) { return nil, nil }
 	claudeCloudModelsResolver = func(context.Context) ([]proxy.ClaudeDesktopModel, error) { return nil, nil }
 	t.Cleanup(func() {
 		stopClaudeAppProxy()
