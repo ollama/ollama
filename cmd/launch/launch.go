@@ -494,6 +494,16 @@ func LaunchIntegration(ctx context.Context, req IntegrationLaunchRequest) error 
 	if req.Restore {
 		return restoreIntegration(name, runner, req)
 	}
+	if openCode, ok := runner.(*OpenCode); ok && !req.ConfigureOnly {
+		binary, err := selectOpenCodeProfileBinary(ctx)
+		if err != nil {
+			return err
+		}
+		// The registry runner is shared. Keep the selection local to this launch.
+		launch := *openCode
+		launch.profileBinary = &binary
+		runner = &launch
+	}
 	if policy.Confirm == LaunchConfirmAutoApprove && !isInteractiveSession() && req.ModelOverride == "" {
 		if _, ok := runner.(ManagedAutodiscoveryIntegration); !ok {
 			return fmt.Errorf("headless --yes launch for %s requires --model <model>", name)
