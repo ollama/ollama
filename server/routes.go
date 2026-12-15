@@ -749,6 +749,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		ctx, cancel := context.WithCancel(c.Request.Context())
 		defer cancel()
 		var parserErr error
+		var unclosedThinking strings.Builder
 
 		// A raw prompt gives no way to tell where the response starts, so the
 		// format applies from its first token.
@@ -801,6 +802,21 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.Thinking = thinking
 				if cr.Done && len(toolCalls) > 0 {
 					res.ToolCalls = toolCalls
+				}
+
+				if reporter, ok := builtinParser.(parsers.ThinkingStateReporter); ok {
+					if reporter.UnclosedThinking() {
+						unclosedThinking.WriteString(thinking)
+						// Recover an answer only when the model stopped on its own.
+						// Length-capped or disconnected generations remain thinking.
+						if cr.Done && cr.DoneReason == llm.DoneReasonStop &&
+							res.Response == "" && len(toolCalls) == 0 && unclosedThinking.Len() > 0 {
+							slog.Log(ctx, logutil.LevelTrace, "promoting unclosed thinking to content", "parser", parserName, "len", unclosedThinking.Len())
+							res.Response = unclosedThinking.String()
+						}
+					} else {
+						unclosedThinking.Reset()
+					}
 				}
 			} else if thinkTagParser != nil {
 				thinking, content := thinkTagParser.AddContent(cr.Content)
@@ -3410,6 +3426,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		defer cancel()
 
 		var parserErr error
+		var unclosedThinking strings.Builder
 
 		thinkingClose, formatFrames := prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
 		err := r.Completion(ctx, llm.CompletionRequest{
@@ -3468,6 +3485,21 @@ func (s *Server) ChatHandler(c *gin.Context) {
 					toolCalls[i].ID = toolCallId()
 				}
 				res.Message.ToolCalls = toolCalls
+
+				if reporter, ok := builtinParser.(parsers.ThinkingStateReporter); ok {
+					if reporter.UnclosedThinking() {
+						unclosedThinking.WriteString(thinking)
+						// Recover an answer only when the model stopped on its own.
+						// Length-capped or disconnected generations remain thinking.
+						if r.Done && r.DoneReason == llm.DoneReasonStop &&
+							res.Message.Content == "" && len(res.Message.ToolCalls) == 0 && unclosedThinking.Len() > 0 {
+							slog.Log(ctx, logutil.LevelTrace, "promoting unclosed thinking to content", "parser", parserName, "len", unclosedThinking.Len())
+							res.Message.Content = unclosedThinking.String()
+						}
+					} else {
+						unclosedThinking.Reset()
+					}
+				}
 
 				if res.Message.Content != "" || res.Message.Thinking != "" || len(res.Message.ToolCalls) > 0 || r.Done || len(res.Logprobs) > 0 {
 					slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
