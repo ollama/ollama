@@ -990,8 +990,9 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("%s is not a speech model, so it can't use --voice", name)
 	}
 
-	agentChat := capability == model.CapabilityCompletion && useAgentSession(terminal, opts, info)
-	if !agentChat || opts.Prompt != "" {
+	mode := runPermissionMode(cmd, interactive)
+	agentChat := mode != "off" && capability == model.CapabilityCompletion && useAgentSession(interactive, opts, info)
+	if !agentChat || !interactive {
 		opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, thinkFlag.Changed)
 		if err != nil {
 			return err
@@ -999,13 +1000,12 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	}
 	tools := opts.Format == "" && agent.SupportsTasks(info.Capabilities)
 	if taskFlag != "" && !(agentChat && tools) {
+		if taskFlag == "review-model" && mode == "off" && tools {
+			return errors.New("use --auto with --review-model for a one-shot run")
+		}
 		return fmt.Errorf("--%s requires a tool-capable task session", taskFlag)
 	}
 	if agentChat {
-		mode := runPermissionMode(cmd, opts.Prompt == "")
-		if mode == "off" && cmd.Flags().Changed("review-model") {
-			return errors.New("use --auto with --review-model for a one-shot run")
-		}
 		return runAgentSession(cmd, client, opts, info, mode, installed)
 	}
 	switch capability {
@@ -2020,8 +2020,30 @@ func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 }
 
 type displayResponseState struct {
-	lineLength int
-	wordBuffer string
+	lineLength      int
+	wordBuffer      string
+	thinking        bool
+	thinkingNewline bool
+}
+
+func (s *displayResponseState) showThinking(text string, wordWrap, plainText bool) {
+	if !s.thinking {
+		fmt.Print(thinkingOutputOpeningText(plainText))
+		s.thinking = true
+	}
+	s.thinkingNewline = strings.HasSuffix(text, "\n")
+	displayResponse(text, wordWrap, s)
+}
+
+func (s *displayResponseState) endThinking(plainText bool) {
+	if !s.thinking {
+		return
+	}
+	if !s.thinkingNewline {
+		fmt.Println()
+	}
+	fmt.Print(thinkingOutputClosingText(plainText))
+	*s = displayResponseState{}
 }
 
 func displayResponse(content string, wordWrap bool, state *displayResponseState) {
@@ -2123,8 +2145,6 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	var thinkingContent strings.Builder
 	var latest api.ChatResponse
 	var fullResponse strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
 
 	role := "assistant"
 
@@ -2137,24 +2157,13 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 
 		role = response.Message.Role
 		if response.Message.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(false))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
 			thinkingContent.WriteString(response.Message.Thinking)
-			displayResponse(response.Message.Thinking, opts.WordWrap, state)
+			state.showThinking(response.Message.Thinking, opts.WordWrap, false)
 		}
 
 		content := response.Message.Content
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.Message.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(false))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
+		if content != "" || len(response.Message.ToolCalls) > 0 {
+			state.endThinking(false)
 		}
 		// purposefully not putting thinking blocks in the response, which would
 		// only be needed if we later added tool calling to the cli (they get
@@ -2254,9 +2263,6 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 	}()
 
 	var state *displayResponseState = &displayResponseState{}
-	var thinkingContent strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
 
 	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
 
@@ -2269,23 +2275,10 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 		}
 
 		if response.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(plainText))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
-			thinkingContent.WriteString(response.Thinking)
-			displayResponse(response.Thinking, opts.WordWrap, state)
+			state.showThinking(response.Thinking, opts.WordWrap, plainText)
 		}
-
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(plainText))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
+		if content != "" || len(response.ToolCalls) > 0 {
+			state.endThinking(plainText)
 		}
 
 		displayResponse(content, opts.WordWrap, state)

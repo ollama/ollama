@@ -68,8 +68,8 @@ func hasAudio(prompt string) bool {
 	return false
 }
 
-func useAgentSession(tty bool, opts runOptions, info *api.ShowResponse) bool {
-	if !slices.Contains(info.Capabilities, model.CapabilityCompletion) || (!tty && opts.Prompt == "") {
+func useAgentSession(interactive bool, opts runOptions, info *api.ShowResponse) bool {
+	if !slices.Contains(info.Capabilities, model.CapabilityCompletion) || (!interactive && opts.Prompt == "") {
 		return false
 	}
 	if opts.Prompt == "" && slices.Contains(info.Capabilities, model.CapabilityAudio) && !agent.SupportsTasks(info.Capabilities) {
@@ -114,7 +114,6 @@ type taskSession struct {
 	opts                                               runOptions
 	info                                               *api.ShowResponse
 	dir, override                                      string
-	off, suppressThinking                              bool
 	cloud, cloudEnabled, web                           bool
 	webSetting                                         string
 	toolsOff, systemOff, verbose, history, homePending bool
@@ -132,9 +131,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		return err
 	}
 	terminal := isInteractiveTerminal() && term.IsTerminal(int(os.Stderr.Fd()))
-	suppressThinking := opts.HideThinking
-	opts.HideThinking = opts.HideThinking || !cmd.Flags().Changed("think") && !cmd.Flags().Changed("verbose")
-	t := &taskSession{client: client, dir: dir, suppressThinking: suppressThinking, opts: opts, history: !envconfig.NoHistory(), homePending: inHome(dir) && mode != "off" && mode != "full"}
+	t := &taskSession{client: client, dir: dir, opts: opts, history: !envconfig.NoHistory(), homePending: inHome(dir) && mode != "full"}
 	t.setMode(mode)
 	t.verbose, _ = cmd.Flags().GetBool("verbose")
 	if t.homePending && agent.SupportsTasks(info.Capabilities) && opts.Format == "" {
@@ -152,8 +149,8 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	raw, _ := cmd.Flags().GetString("review-model")
 	remote := info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(opts.Model)
-	discover := opts.Prompt == "" && !remote && mode != "off"
-	if remote || mode != "off" && (!discover || raw != "") {
+	discover := opts.Prompt == "" && !remote
+	if !discover || raw != "" {
 		t.cloudEnabled = taskCloudEnabled(ctx, client)
 		if t.cloudEnabled && !discover {
 			t.web = taskSignedIn(ctx, client)
@@ -171,7 +168,8 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		t.sessionCtx = ctx
 		t.selectModel(ctx, opts.Model, info, true)
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
-			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap, HideThinking: t.opts.HideThinking,
+			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap,
+			HideThinking: opts.HideThinking || !cmd.Flags().Changed("think") && !cmd.Flags().Changed("verbose"),
 		}}
 		if discover {
 			state.DiscoverAccount = t.discoverAccount()
@@ -180,7 +178,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			t.refreshModels(installed)
 		}
 		state.InitialSuggestion = t.suggestion("", "")
-		if !t.off && !t.cloud {
+		if !t.cloud {
 			model := t.opts.Model
 			state.ReviewerAfterWarmup = func(ctx context.Context) func() chatui.SessionState {
 				allocated := activeAllocation(ctx, client, model)
@@ -205,10 +203,12 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		fmt.Fprintln(os.Stderr, cloudReviewNotice)
 	}
 	var display displayResponseState
+	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
 	var metrics api.Metrics
 	sink := agent.EventSinkFunc(func(e agent.Event) error {
 		switch data := e.Payload.(type) {
 		case *agent.MessageDelta:
+			display.endThinking(plainText)
 			if opts.WordWrap && opts.Format == "" {
 				displayResponse(tui.TerminalText(data.Content), true, &display)
 			} else {
@@ -221,8 +221,10 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			}
 		case *agent.ThinkingDelta:
 			if !opts.HideThinking {
-				fmt.Fprint(os.Stderr, tui.TerminalText(data.Thinking))
+				display.showThinking(tui.TerminalText(data.Thinking), opts.WordWrap, plainText)
 			}
+		case *agent.ToolCallDetected:
+			display.endThinking(plainText)
 		case *agent.MetricsEvent:
 			if data.Metrics != nil {
 				metrics = *data.Metrics
@@ -239,6 +241,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		return nil
 	})
 	_, err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, prompt, "")
+	display.endThinking(plainText)
 	if err == nil {
 		fmt.Println()
 	}
@@ -270,7 +273,7 @@ func (t *taskSession) discoverAccount() chatui.SessionRefresh {
 }
 
 func (t *taskSession) enabled() bool {
-	return !t.toolsOff && !t.off && t.opts.Format == "" && agent.SupportsTasks(t.info.Capabilities)
+	return !t.toolsOff && t.opts.Format == "" && agent.SupportsTasks(t.info.Capabilities)
 }
 
 func (t *taskSession) selectModel(ctx context.Context, name string, info *api.ShowResponse, load bool) {
@@ -309,7 +312,7 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 		}
 	}
 	t.allocated = 0
-	if !starting && !t.off && !t.cloud {
+	if !starting && !t.cloud {
 		t.checkAllocation(ctx)
 	}
 	if t.window == 0 && !t.cloud {
@@ -407,7 +410,6 @@ func approvalMode(mode string) (agent.ApprovalMode, bool) {
 }
 
 func (t *taskSession) setMode(mode string) {
-	t.off = mode == "off"
 	value, _ := approvalMode(mode)
 	t.approvals.SetMode(value)
 }
@@ -416,7 +418,7 @@ func (t *taskSession) state() chatui.SessionState {
 	s := chatui.SessionState{
 		Model: agent.InteractiveModelID(t.opts.Model, t.cloud), Dir: t.dir, Context: t.window,
 		MultiModal:       t.opts.MultiModal,
-		SuppressThinking: t.suppressThinking,
+		SuppressThinking: t.opts.HideThinking,
 		Commands:         t.commands(),
 	}
 	if t.opts.Think != nil {
@@ -473,12 +475,7 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 		Model: t.opts.Model, Messages: t.conversation.prompt, SystemPrompt: t.opts.System,
 		Options: t.opts.Options, Think: t.opts.Think, Format: t.opts.Format,
 	}
-	if t.off && !t.cloud {
-		// The server can prepend saved messages itself on an ordinary one-shot run.
-		opts.Messages = nil
-		opts.SystemPrompt = ""
-	}
-	if !t.off && t.opts.Format == "" {
+	if t.opts.Format == "" {
 		s.Compactor = &agent.SimpleCompactor{Client: s.Client, Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
 	}
 	if t.enabled() {
@@ -568,7 +565,7 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 	})}
 	s.ApprovalPrompter = taskApproval{session: t, next: human}
 	result, err := s.Run(ctx, options)
-	if !t.off && !t.cloud && t.allocated == 0 && ctx.Err() == nil {
+	if !t.cloud && t.allocated == 0 && ctx.Err() == nil {
 		t.checkAllocation(ctx)
 	}
 	if result != nil {

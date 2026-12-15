@@ -50,6 +50,86 @@ func TestLauncherRunsEmbeddingModel(t *testing.T) {
 	}
 }
 
+func TestHeadlessRunOutput(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("OLLAMA_NO_CLOUD", "true")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/show":
+			json.NewEncoder(w).Encode(api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools, model.CapabilityThinking}})
+		case "/api/ps":
+			json.NewEncoder(w).Encode(api.ProcessResponse{})
+		case "/api/generate":
+			var req api.GenerateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Prompt != "hello" || req.System != "" {
+				t.Errorf("unexpected generate request: %+v, %v", req, err)
+			}
+			answer := "generated"
+			if string(req.Format) == `"json"` {
+				answer = `{"answer":1}`
+			}
+			json.NewEncoder(w).Encode(api.GenerateResponse{Thinking: "first"})
+			json.NewEncoder(w).Encode(api.GenerateResponse{Thinking: " thought", Response: answer, Done: true})
+		case "/api/chat":
+			var req api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Tools) == 0 {
+				t.Errorf("expected agent tools, got %d, %v", len(req.Tools), err)
+			}
+			json.NewEncoder(w).Encode(api.ChatResponse{Message: api.Message{Role: "assistant", Thinking: "first"}})
+			json.NewEncoder(w).Encode(api.ChatResponse{Message: api.Message{Role: "assistant", Thinking: " thought\n", Content: "agent"}, Done: true, Metrics: api.Metrics{EvalCount: 1}})
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	const thinking = "Thinking...\nfirst thought\n...done thinking.\n\n"
+	for _, tc := range []struct {
+		name, stdin string
+		args        []string
+		want        string
+	}{
+		{"single prompt", "", []string{"hello"}, thinking + "generated"},
+		{"pipe", "hello", nil, thinking + "generated"},
+		{"plain JSON", "hello", []string{"--format", "json", "--hidethinking"}, `{"answer":1}`},
+		{"agent", "", []string{"--auto", "hello"}, thinking + "agent"},
+		{"agent pipe", "hello", []string{"--permission-mode", "ask", "--verbose"}, thinking + "agent"},
+		{"agent hidden", "hello", []string{"--yolo", "--think", "--hidethinking", "--verbose"}, "agent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, _, err := NewCLI().Find([]string{"run"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd.SetContext(t.Context())
+			if err := cmd.ParseFlags(append([]string{"writer"}, tc.args...)); err != nil {
+				t.Fatal(err)
+			}
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			w.WriteString(tc.stdin)
+			w.Close()
+			stdin := os.Stdin
+			os.Stdin = r
+			defer func() { os.Stdin = stdin }()
+			var out string
+			diagnostics := captureStderr(t, func() {
+				out = captureStdout(t, func() { err = RunHandler(cmd, cmd.Flags().Args()) })
+			})
+			if err != nil || strings.TrimSpace(out) != tc.want || strings.Contains(diagnostics, "first thought") {
+				t.Fatalf("stdout %q, stderr %q, error %v", out, diagnostics, err)
+			}
+			if cmd.Flags().Changed("verbose") && !strings.Contains(diagnostics, "eval count:") {
+				t.Fatalf("missing metrics on stderr: %q", diagnostics)
+			}
+		})
+	}
+}
+
 func TestAgentSessionCompatibility(t *testing.T) {
 	chat := &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}
 	for _, tt := range []struct {

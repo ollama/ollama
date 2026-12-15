@@ -102,6 +102,10 @@ class Model(BaseHTTPRequestHandler):
                 if not finish_idle_allocation.wait(10):
                     return
             send({"models": [{"name": "fixture-local-review:latest", "context_length": self.server.local_context}]})
+        elif self.path == "/api/generate":
+            prompt = body["prompt"]
+            self.server.efforts[prompt] = body.get("think", THINK_OMITTED)
+            send({"model": body["model"], "response": "Finished " + prompt, "done": True})
         elif self.path == "/api/chat":
             messages = body["messages"]
             prompt = next(m["content"] for m in reversed(messages) if m["role"] == "user")

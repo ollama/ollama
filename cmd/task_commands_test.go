@@ -200,15 +200,15 @@ func TestTaskToolsAndWorkspacePromptAreOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := taskSession{dir: dir, window: 8192, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
-	for _, mode := range []string{"off", "ask", "auto", "full"} {
+	session.toolsOff = true
+	core, opts := session.core()
+	if len(core.Tools.Names()) > 0 || strings.Contains(opts.SystemPrompt, "project instruction") {
+		t.Fatal("disabled tools picked up project context")
+	}
+	session.toolsOff = false
+	for _, mode := range []string{"ask", "auto", "full"} {
 		session.setMode(mode)
 		core, opts := session.core()
-		if mode == "off" {
-			if len(core.Tools.Names()) > 0 || strings.Contains(opts.SystemPrompt, "project instruction") {
-				t.Fatal("one-shot request picked up project context")
-			}
-			continue
-		}
 		shell := (&tools.Bash{}).Name()
 		names := []string{shell, "edit", "read", "write"}
 		slices.Sort(names)
@@ -377,6 +377,10 @@ func TestTaskCommandInvocation(t *testing.T) {
 
 func TestTaskLocalModelNames(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/ps" {
+			json.NewEncoder(w).Encode(api.ProcessResponse{})
+			return
+		}
 		var req api.ShowRequest
 		if r.URL.Path != "/api/show" || json.NewDecoder(r.Body).Decode(&req) != nil {
 			t.Errorf("unexpected request: %s", r.URL.Path)
@@ -397,7 +401,7 @@ func TestTaskLocalModelNames(t *testing.T) {
 	}))
 	defer server.Close()
 	base, _ := url.Parse(server.URL)
-	s := taskSession{client: api.NewClient(base, server.Client()), cloudEnabled: true, off: true}
+	s := taskSession{client: api.NewClient(base, server.Client()), cloudEnabled: true}
 	ctx := t.Context()
 	for _, tc := range []struct{ cmd, name string }{
 		{"/model", "cloud/literal"},
