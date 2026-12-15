@@ -63,10 +63,11 @@ func selectOpenCodeProfileBinary(ctx context.Context) (openCodeProfileBinary, er
 			return openCodeProfileBinary{path: path, version: version}, nil
 		}
 	}
+	recovery := "Use a compatible OpenCode V2 CLI with this profile, or set XDG_DATA_HOME to a separate directory for V1 (unset OPENCODE_DB if set)."
 	if primary == "" {
-		return openCodeProfileBinary{}, fmt.Errorf("this OpenCode profile uses a V2 database. Install an OpenCode V2 CLI and rerun `ollama launch opencode`")
+		recovery = "Install an OpenCode V2 CLI, then rerun `ollama launch opencode`."
 	}
-	return openCodeProfileBinary{}, fmt.Errorf("this OpenCode profile uses a V2 database. Use a compatible OpenCode V2 CLI with this profile, or set XDG_DATA_HOME to a separate directory for V1 (unset OPENCODE_DB if set)")
+	return openCodeProfileBinary{}, fmt.Errorf("this OpenCode profile uses a V2 database. %s\nOpenCode V2 install instructions at https://opencode.ai/terminal", recovery)
 }
 
 func openCodeAlternativePaths() []string {
