@@ -586,7 +586,6 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 
 	prompt := req.Prompt
 	var leadingBOS string
-	tokenTruncate := req.Truncate == nil || *req.Truncate
 	if !req.Raw {
 		tmpl := m.Template
 		if req.Template != "" {
@@ -686,7 +685,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					prompt = b.String()
 				}
 			} else {
-				prompt, media, tokenTruncate, err = chatPrompt(c.Request.Context(), m, r.Tokenize, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				prompt, media, _, err = chatPrompt(c.Request.Context(), m, r.Tokenize, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -765,7 +764,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			Format:          req.Format,
 			Options:         opts,
 			Shift:           req.Shift == nil || *req.Shift,
-			Truncate:        tokenTruncate,
+			Truncate:        req.Truncate == nil || *req.Truncate,
 			Logprobs:        req.Logprobs,
 			TopLogprobs:     req.TopLogprobs,
 			PreservedTokens: preservedTokensForCompletion(builtinParser),
@@ -3644,7 +3643,8 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	currMsgIdx := 0
 	var system []api.Message
 
-	for _, i := range chatHistoryCutPoints(req.Messages) {
+	cuts, lastToolResult := chatHistoryCutPoints(req.Messages)
+	for _, i := range cuts {
 		currMsgIdx = i
 		system = system[:0]
 		for j := range i {
@@ -3672,7 +3672,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			}
 		}
 
-		if ctxLen <= opts.NumCtx {
+		if chatHistoryFits(ctxLen, opts.NumCtx, i <= lastToolResult) {
 			break
 		}
 	}

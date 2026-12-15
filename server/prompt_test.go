@@ -367,6 +367,7 @@ func TestChatHistoryTruncationKeepsToolExchanges(t *testing.T) {
 		tokenTruncate bool
 	}{
 		{"drop the older exchange", []api.Message{rules, call, first, second, latest}, []api.Message{rules, latest}, 4, true},
+		{"leave room for generation", []api.Message{rules, call, first, second, latest}, []api.Message{rules, latest}, 8, true},
 		{"keep the latest exchange even when it cannot fit", []api.Message{rules, latest, call, first, second}, []api.Message{rules, call, first, second}, 3, false},
 		{"keep matching IDs across a system message", []api.Message{call, first, rules, second, latest}, []api.Message{rules, latest}, 3, true},
 		{"keep an ID-less exchange", []api.Message{latest, idlessCall, idlessResult}, []api.Message{idlessCall, idlessResult}, 2, false},
