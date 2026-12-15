@@ -100,6 +100,7 @@ func resetResponsesRequestBody(r *http.Request, body []byte) {
 
 func (s *Server) handleResponsesCompaction(c *gin.Context, plan *openai.ResponsesCompactionPlan, stream bool) {
 	var validationErr error
+	var lastValidationErr error
 	overflowRetried := false
 	for {
 		repair := ""
@@ -128,8 +129,11 @@ func (s *Server) handleResponsesCompaction(c *gin.Context, plan *openai.Response
 		result, err := plan.Complete(response.body.Bytes())
 		if err != nil {
 			if validationErr != nil {
+				lastValidationErr = err
+				slog.WarnContext(c.Request.Context(), "compaction summary rejected twice", "model", plan.Model, "first_error", validationErr.Error(), "retry_error", err.Error())
 				break
 			}
+			slog.DebugContext(c.Request.Context(), "compaction summary rejected; retrying with repair", "model", plan.Model, "error", err.Error())
 			validationErr = err
 			continue
 		}
@@ -143,7 +147,11 @@ func (s *Server) handleResponsesCompaction(c *gin.Context, plan *openai.Response
 		return
 	}
 
-	writeResponsesCompactionError(c, http.StatusInternalServerError, "compaction_failed", "compaction failed; the selected model did not return a valid summary and the original conversation is unchanged")
+	message := "compaction failed; the selected model did not return a valid summary and the original conversation is unchanged"
+	if lastValidationErr != nil {
+		message = "compaction failed: " + lastValidationErr.Error() + "; the original conversation is unchanged"
+	}
+	writeResponsesCompactionError(c, http.StatusInternalServerError, "compaction_failed", message)
 }
 
 var (
