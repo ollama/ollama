@@ -22,6 +22,7 @@ const (
 	qwen3ParserStateCollectingContent
 	qwen3ParserStateToolStartedEatingWhitespace
 	qwen3ParserStateCollectingToolContent
+	qwen3ParserStateToolDoneEatingWhitespace
 )
 
 const (
@@ -332,10 +333,13 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 				slog.Warn("qwen3 tool call closing tag found but no content before it")
 			}
 			events = append(events, qwen3EventRawToolCall{raw: toolContent})
-			p.state = qwen3ParserStateCollectingContent
+			p.state = qwen3ParserStateToolDoneEatingWhitespace
 			return events, true
 		}
 		return events, false
+
+	case qwen3ParserStateToolDoneEatingWhitespace:
+		return p.eatLeadingWhitespaceAndTransitionTo(qwen3ParserStateCollectingContent)
 
 	default:
 		panic("unreachable")

@@ -26,6 +26,7 @@ const (
 const (
 	qwenParserState_LookingForToolStart qwenParserState = iota
 	qwenParserState_CollectingToolContent
+	qwenParserState_ToolDoneEatingWhitespace
 )
 
 type Qwen3CoderParser struct {
@@ -201,12 +202,10 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			if len(before) == 0 {
 				slog.Warn("qwen tool call closing tag found but no content before it")
 			}
-			// remove any whitespace between the tool call and any content after it
-			after := strings.TrimLeftFunc(split[1], unicode.IsSpace)
 			p.acc.Reset()
-			p.acc.WriteString(after)
+			p.acc.WriteString(split[1])
 			events = append(events, qwenEventRawToolCall{raw: before})
-			p.state = qwenParserState_LookingForToolStart
+			p.state = qwenParserState_ToolDoneEatingWhitespace
 			return events, true
 		} else {
 			// note that we don't need to check the overlap here because we only plan
@@ -215,6 +214,17 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			// here
 			return events, false
 		}
+	case qwenParserState_ToolDoneEatingWhitespace:
+		// remove any whitespace between the tool call and any content after it,
+		// which may arrive over several chunks
+		after := strings.TrimLeftFunc(p.acc.String(), unicode.IsSpace)
+		p.acc.Reset()
+		if after == "" {
+			return events, false
+		}
+		p.acc.WriteString(after)
+		p.state = qwenParserState_LookingForToolStart
+		return events, true
 	default:
 		panic("unreachable")
 	}
