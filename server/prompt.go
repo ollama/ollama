@@ -19,8 +19,9 @@ type tokenizeFunc func(context.Context, string) ([]int, error)
 
 // chatPrompt accepts a list of messages and returns the prompt and media that should be used for the next chat turn.
 // chatPrompt truncates any messages that exceed the context window of the model, making sure to always include 1) the
-// latest message and 2) system messages
-func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, _ error) {
+// latest message, its matching tool call and results, and 2) system messages.
+// tokenTruncate indicates whether the runner can also truncate the rendered tokens.
+func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, tokenTruncate bool, _ error) {
 	var system []api.Message
 
 	// TODO: This is only a truncation heuristic; llama-server handles the
@@ -29,12 +30,12 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	// Clip images are represented as 768 tokens, each an embedding.
 	imageNumTokens := 768
 
-	lastMsgIdx := len(msgs) - 1
 	currMsgIdx := 0
 
 	if truncate {
 		// Start with all messages and remove from the front until it fits in context
-		for i := 0; i <= lastMsgIdx; i++ {
+		for _, i := range chatHistoryCutPoints(msgs) {
+			currMsgIdx = i
 			// Collect system messages from the portion we're about to skip
 			system = make([]api.Message, 0)
 			for j := range i {
@@ -45,12 +46,12 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 
 			p, err := renderPrompt(m, append(system, msgs[i:]...), tools, think)
 			if err != nil {
-				return "", nil, err
+				return "", nil, false, err
 			}
 
 			s, err := tokenize(ctx, p)
 			if err != nil {
-				return "", nil, err
+				return "", nil, false, err
 			}
 
 			ctxLen := len(s)
@@ -61,45 +62,82 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 			}
 
 			if ctxLen <= opts.NumCtx {
-				currMsgIdx = i
-				break
-			}
-
-			// Must always include at least the last message
-			if i == lastMsgIdx {
-				currMsgIdx = lastMsgIdx
 				break
 			}
 		}
 	}
 
 	if currMsgIdx > 0 {
-		slog.Debug("truncating input messages which exceed context length", "truncated", len(msgs[currMsgIdx:]))
+		slog.Debug("truncating input messages which exceed context length", "truncated", currMsgIdx)
 	}
 
 	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
 	if err != nil {
-		return "", nil, err
+		return "", nil, false, err
 	}
 
+	// Token-level truncation could split a tool exchange that survived the message cut.
+	tokenTruncate = truncate && !slices.ContainsFunc(msgs[currMsgIdx:], func(msg api.Message) bool { return msg.Role == "tool" })
 	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
 	if len(media) > 0 && m.IsMLX() && m.Config.Renderer == "inkling2" {
 		prompt, offsets, err := renderers.RenderInkling2WithImages(renderMsgs, tools, think)
 		if err != nil {
-			return "", nil, err
+			return "", nil, false, err
 		}
 		for i := range media {
 			media[i].TagOffsets = offsets[media[i].ID]
 		}
-		return prompt, media, nil
+		return prompt, media, tokenTruncate, nil
 	}
 
 	p, err := renderPrompt(m, renderMsgs, tools, think)
 	if err != nil {
-		return "", nil, err
+		return "", nil, false, err
 	}
 
-	return p, media, nil
+	return p, media, tokenTruncate, nil
+}
+
+// chatHistoryCutPoints returns suffix starts that keep each tool exchange intact.
+// The final candidate retains the latest message and any tool history it needs.
+func chatHistoryCutPoints(msgs []api.Message) []int {
+	lastResult := make([]int, len(msgs))
+	calls := make(map[string]int)
+	adjacentCall := -1
+	for i, msg := range msgs {
+		switch msg.Role {
+		case "assistant":
+			adjacentCall = -1
+			if len(msg.ToolCalls) > 0 {
+				adjacentCall = i
+			}
+			for _, call := range msg.ToolCalls {
+				if call.ID != "" {
+					calls[call.ID] = i
+				}
+			}
+		case "tool":
+			call, ok := calls[msg.ToolCallID]
+			if !ok {
+				call = adjacentCall // native histories can omit IDs
+			}
+			if call >= 0 {
+				lastResult[call] = i
+			}
+		default:
+			adjacentCall = -1
+		}
+	}
+
+	var cuts []int
+	protectedThrough := -1
+	for i := range msgs {
+		if i > protectedThrough {
+			cuts = append(cuts, i)
+		}
+		protectedThrough = max(protectedThrough, lastResult[i])
+	}
+	return cuts
 }
 
 func imageTaggedMessages(m *Model, msgs []api.Message, start int, clearImages bool) ([]api.Message, []llm.MediaData, error) {

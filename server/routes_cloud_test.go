@@ -46,6 +46,44 @@ func TestStatusHandler(t *testing.T) {
 	}
 }
 
+func TestCloudResponsesWebSearchContextLengthError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+	const message = "The prompt is too long: 301, model maximum context length: 300 (ref: fixture)"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			t.Errorf("upstream path = %q, want /api/chat", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+	}))
+	defer upstream.Close()
+	previousURL, previousSign := cloudProxyBaseURL, cloudProxySignRequest
+	cloudProxyBaseURL = upstream.URL
+	cloudProxySignRequest = func(context.Context, *http.Request) error { return nil }
+	t.Cleanup(func() {
+		cloudProxyBaseURL, cloudProxySignRequest = previousURL, previousSign
+	})
+
+	s := Server{}
+	router, err := s.GenerateRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"kimi-k2.5:cloud","input":"hello","truncation":"disabled","stream":%t,"tools":[{"type":"web_search"}]}`, stream)
+			w := NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+			}
+			assertResponsesContextError(t, w.Body.Bytes(), message, "context_length_exceeded")
+		})
+	}
+}
+
 func TestCloudDisabledBlocksRemoteOperations(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())

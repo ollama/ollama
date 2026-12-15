@@ -602,9 +602,22 @@ func (w *ResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), json.NewEncoder(w.ResponseWriter).Encode(openai.NewResponsesAuthenticationError(authorizationError.SigninURL))
 	}
 	if code != http.StatusOK {
+		message, ok := streamErrorMessage(data)
+		if ok && openai.IsContextLengthError(code, message) {
+			return len(data), writeResponsesContextLengthError(w.ResponseWriter, code, message)
+		}
 		return w.writeError(data)
 	}
 	return w.writeResponse(data)
+}
+
+func writeResponsesContextLengthError(w gin.ResponseWriter, status int, message string) error {
+	response := openai.NewError(status, message)
+	response.Error.Type = "invalid_request_error"
+	response.Error.Code = new(openai.ContextLengthExceededCode)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	return json.NewEncoder(w).Encode(response)
 }
 
 // WebSearchResponsesWriter runs the built-in Responses web_search tool on the
@@ -1192,12 +1205,19 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 		signinURL = authorizationError.SigninURL
 	case errors.As(err, &statusError):
 		status = statusError.StatusCode
-		if status == http.StatusTooManyRequests {
+		if openai.IsContextLengthError(status, statusError.ErrorMessage) {
+			errorCode = openai.ContextLengthExceededCode
+			message = statusError.ErrorMessage
+		} else if status == http.StatusTooManyRequests {
 			errorCode = "rate_limit_exceeded"
 		} else if status == http.StatusUnauthorized {
 			errorCode = "authentication_error"
 			message = openai.ResponsesSignInMessage
 		}
+	}
+	if errorCode == openai.ContextLengthExceededCode && !w.ResponseWriter.Written() {
+		w.done = true
+		return writeResponsesContextLengthError(w.ResponseWriter, status, message)
 	}
 	if !w.inner.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "application/json")

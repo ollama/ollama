@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,70 @@ import (
 	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/openai"
 )
+
+func TestResponsesContextLengthError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tt := range []struct {
+		name, message string
+		status        int
+		native        bool
+		wantCode      string
+	}{
+		{"MLX", "input length (301 tokens) exceeds the model's maximum context length (300 tokens)", http.StatusBadRequest, false, "context_length_exceeded"},
+		{"llama-server", "request (301 tokens) exceeds the available context size (300 tokens), try increasing it", http.StatusBadRequest, true, "context_length_exceeded"},
+		{"body size", "http: request body too large", http.StatusRequestEntityTooLarge, false, ""},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tt.name, stream), func(t *testing.T) {
+				t.Setenv("OLLAMA_MODELS", t.TempDir())
+				t.Setenv("OLLAMA_GO_TEMPLATE", "")
+				runnerError := api.StatusError{StatusCode: tt.status, ErrorMessage: tt.message}
+				mock := mockRunner{
+					ChatFn: func(_ context.Context, _ llm.ChatRequest, _ func(llm.ChatResponse)) error {
+						return runnerError
+					},
+					CompletionFn: func(_ context.Context, req llm.CompletionRequest, _ func(llm.CompletionResponse)) error {
+						if req.Truncate {
+							t.Error("request enabled truncation")
+						}
+						return runnerError
+					},
+				}
+				s := newServerWithMockRunner(t, &mock)
+				var metadata gguftest.KV
+				if tt.native {
+					metadata = gguftest.KV{"tokenizer.chat_template": "{{ messages }}"}
+				}
+				createMinimalGGUFModel(t, s, "limit-test", metadata, "{{ .Prompt }}", nil)
+				router := gin.New()
+				router.POST("/v1/responses", s.responsesCompactionMiddleware(), middleware.ResponsesMiddleware(), s.ChatHandler)
+				body := fmt.Sprintf(`{"model":"limit-test","truncation":"disabled","input":"hello","stream":%t}`, stream)
+				req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+				w := NewRecorder()
+				router.ServeHTTP(w, req)
+				if w.Code != tt.status {
+					t.Fatalf("status = %d, want %d: %s", w.Code, tt.status, w.Body.String())
+				}
+				assertResponsesContextError(t, w.Body.Bytes(), tt.message, tt.wantCode)
+			})
+		}
+	}
+}
+
+func assertResponsesContextError(t *testing.T, body []byte, wantMessage, wantCode string) {
+	t.Helper()
+	var response openai.ErrorResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatalf("decode response: %v: %s", err, body)
+	}
+	var code string
+	if response.Error.Code != nil {
+		code = *response.Error.Code
+	}
+	if response.Error.Message != wantMessage || code != wantCode {
+		t.Fatalf("error = %+v, code = %q, want %q and %q", response.Error, code, wantMessage, wantCode)
+	}
+}
 
 func TestResponsesLocalCompactionOverflowRecovery(t *testing.T) {
 	gin.SetMode(gin.TestMode)
