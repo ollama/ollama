@@ -22,6 +22,7 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 		{"migrated with both versions", "session_v2", "1.19.6", "matching", "2.5.1 --standalone"},
 		{"migrated with V1 only", "session_v2", "1.19.6", "", ""},
 		{"migrated with V2 using another database", "session_v2", "1.19.6", "different", ""},
+		{"migrated with no CLI installed", "session_v2", "", "", ""},
 		{"V1 profile with both versions", "session", "1.19.6", "matching", "1.19.6"},
 		{"V2 first keeps its alternate profile", "session_v2", "2.5.1", "different", "2.5.1"},
 		{"unknown version keeps the original CLI", "session_v2", "dev", "matching", "dev"},
@@ -68,7 +69,9 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			writeCLI(primaryDir, tc.primaryVersion)
+			if tc.primaryVersion != "" {
+				writeCLI(primaryDir, tc.primaryVersion)
+			}
 			if tc.alternative != "" {
 				reportedDB := dbPath
 				if tc.alternative == "different" {
@@ -79,9 +82,13 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 			}
 
 			if tc.want == "" {
+				recovery := "set XDG_DATA_HOME to a separate directory for V1"
+				if tc.primaryVersion == "" {
+					recovery = "Install an OpenCode V2 CLI and rerun `ollama launch opencode`"
+				}
 				err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "opencode"})
-				if err == nil || !strings.Contains(err.Error(), "V2 database") || !strings.Contains(err.Error(), "XDG_DATA_HOME") {
-					t.Fatalf("expected V2 profile recovery message, got %v", err)
+				if err == nil || !strings.Contains(err.Error(), "V2 database") || !strings.Contains(err.Error(), recovery) {
+					t.Fatalf("expected V2 profile recovery message containing %q, got %v", recovery, err)
 				}
 				if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("expected no CLI to start, marker stat error: %v", err)
