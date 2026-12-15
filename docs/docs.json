@@ -271,69 +271,83 @@
         "openapi": "/openapi.yaml",
         "pages": [
           "/api/introduction",
-          "/api/authentication",
-          "/api/streaming",
-          "/api/usage",
-          "/api/errors",
           {
-            "group": "Ollama API",
+            "group": "Ollama",
             "pages": [
+              {
+                "group": "API basics",
+                "pages": [
+                  "/api/authentication",
+                  "/api/streaming",
+                  "/api/errors",
+                  "/api/usage",
+                  "GET /api/version"
+                ]
+              },
               {
                 "group": "Inference",
                 "expanded": true,
                 "pages": [
-                  "POST /api/generate",
                   "POST /api/chat",
+                  "POST /api/generate",
                   "POST /api/embed",
                   "POST /v1/systemone"
                 ]
               },
               {
                 "group": "Models",
-                "expanded": true,
                 "pages": [
                   "GET /api/tags",
                   "POST /api/show",
                   "GET /api/ps",
-                  "POST /api/create",
-                  "POST /api/copy",
                   "POST /api/pull",
                   "POST /api/push",
+                  "POST /api/create",
+                  "POST /api/copy",
                   "DELETE /api/delete"
                 ]
               },
-              "GET /api/version"
+              {
+                "group": "Web tools",
+                "pages": [
+                  "POST /api/web_search",
+                  "POST /api/web_fetch"
+                ]
+              },
+              {
+                "group": "Usage & credits",
+                "pages": [
+                  "/api/cloud-usage",
+                  "/api/balance"
+                ]
+              }
             ]
           },
           {
-            "group": "Ollama Cloud",
+            "group": "Compatibility",
             "pages": [
-              "/api/cloud-usage",
-              "/api/balance",
-              "POST /api/web_search",
-              "POST /api/web_fetch"
-            ]
-          },
-          {
-            "group": "OpenAI-compatible",
-            "pages": [
-              "/api/openai-compatibility",
-              "POST /v1/chat/completions",
-              "POST /v1/responses",
-              "POST /v1/completions",
-              "GET /v1/models",
-              "GET /v1/models/{model}",
-              "POST /v1/embeddings",
-              "POST /v1/audio/speech",
-              "POST /v1/audio/transcriptions",
-              "POST /v1/audio/translations"
-            ]
-          },
-          {
-            "group": "Anthropic-compatible",
-            "pages": [
-              "/api/anthropic-compatibility",
-              "POST /v1/messages"
+              {
+                "group": "OpenAI",
+                "pages": [
+                  "/api/openai-compatibility",
+                  "POST /v1/chat/completions",
+                  "POST /v1/responses",
+                  "POST /v1/completions",
+                  "GET /v1/models",
+                  "GET /v1/models/{model}",
+                  "POST /v1/embeddings",
+                  "POST /v1/audio/speech",
+                  "POST /v1/audio/transcriptions",
+                  "POST /v1/audio/translations"
+                ]
+              },
+              {
+                "group": "Anthropic",
+                "pages": [
+                  "/api/anthropic-compatibility",
+                  "POST /v1/messages"
+                ]
+              }
             ]
           }
         ]

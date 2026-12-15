@@ -2518,7 +2518,8 @@ paths:
         href: /api/systemone
         metadata:
           title: System One
-          sidebarTitle: /v1/systemone
+          sidebarTitle: System One
+          hideApiMarker: true
         content: |
           - Returns one JSON response; streaming, video, tools, and generation controls are not supported.
           - Local requests' text and schema, excluding images, must fit within 64 KiB, and the whole request within 32 MiB, including base64 and JSON. The complete input must fit the loaded context window. Nimble and Tev also require two token positions for scoring. Input is never truncated.
@@ -2642,7 +2643,8 @@ paths:
         href: /api/openai-chat-completions
         metadata:
           title: Create an OpenAI-compatible chat completion
-          sidebarTitle: /v1/chat/completions
+          sidebarTitle: Chat completions
+          hideApiMarker: true
       requestBody:
         required: true
         content:
@@ -2771,7 +2773,8 @@ paths:
         href: /api/openai-completions
         metadata:
           title: Create an OpenAI-compatible text completion
-          sidebarTitle: /v1/completions
+          sidebarTitle: Text completions
+          hideApiMarker: true
       requestBody:
         required: true
         content:
@@ -2847,7 +2850,8 @@ paths:
         href: /api/openai-responses
         metadata:
           title: Create an OpenAI-compatible response
-          sidebarTitle: /v1/responses
+          sidebarTitle: Responses
+          hideApiMarker: true
       requestBody:
         required: true
         content:
@@ -2971,7 +2975,8 @@ paths:
         - bearerAuth: []
       x-mint:
         metadata:
-          sidebarTitle: /api/generate
+          sidebarTitle: Generate
+          hideApiMarker: true
         href: /api/generate
       x-codeSamples:
         - lang: bash
@@ -3102,7 +3107,8 @@ paths:
         - bearerAuth: []
       x-mint:
         metadata:
-          sidebarTitle: /api/chat
+          sidebarTitle: Chat
+          hideApiMarker: true
         href: /api/chat
       x-codeSamples:
         - lang: bash
@@ -3268,7 +3274,8 @@ paths:
       operationId: embed
       x-mint:
         metadata:
-          sidebarTitle: /api/embed
+          sidebarTitle: Embeddings
+          hideApiMarker: true
         href: /api/embed
       x-codeSamples:
         - lang: bash
@@ -3353,7 +3360,8 @@ paths:
           description: Ollama's cloud
       x-mint:
         metadata:
-          sidebarTitle: /v1/models
+          sidebarTitle: List models
+          hideApiMarker: true
         href: /api/openai-models
       x-codeSamples:
         - lang: bash
@@ -3394,7 +3402,8 @@ paths:
           description: Ollama's cloud
       x-mint:
         metadata:
-          sidebarTitle: /v1/models/{model}
+          sidebarTitle: Model details
+          hideApiMarker: true
         href: /api/openai-retrieve-model
       x-codeSamples:
         - lang: bash
@@ -3467,7 +3476,8 @@ paths:
       operationId: openaiCreateEmbedding
       x-mint:
         metadata:
-          sidebarTitle: /v1/embeddings
+          sidebarTitle: Embeddings
+          hideApiMarker: true
         href: /api/openai-embeddings
       x-codeSamples:
         - lang: bash
@@ -3538,7 +3548,8 @@ paths:
           description: Ollama's cloud
       x-mint:
         metadata:
-          sidebarTitle: /api/tags
+          sidebarTitle: List models
+          hideApiMarker: true
         href: /api/tags
       x-codeSamples:
         - lang: bash
@@ -3573,7 +3584,8 @@ paths:
       operationId: ps
       x-mint:
         metadata:
-          sidebarTitle: /api/ps
+          sidebarTitle: Running models
+          hideApiMarker: true
         href: /api/ps
       x-codeSamples:
         - lang: bash
@@ -3617,7 +3629,8 @@ paths:
       x-mint:
         href: /api/show
         metadata:
-          sidebarTitle: /api/show
+          sidebarTitle: Model details
+          hideApiMarker: true
       x-codeSamples:
         - lang: bash
           label: Default
@@ -3749,7 +3762,8 @@ paths:
       operationId: create
       x-mint:
         metadata:
-          sidebarTitle: /api/create
+          sidebarTitle: Create model
+          hideApiMarker: true
         href: /api/create
       x-codeSamples:
         - lang: bash
@@ -3861,7 +3875,8 @@ paths:
       operationId: copy
       x-mint:
         metadata:
-          sidebarTitle: /api/copy
+          sidebarTitle: Copy model
+          hideApiMarker: true
         href: /api/copy
       x-codeSamples:
         - lang: bash
@@ -3915,7 +3930,8 @@ paths:
       operationId: pull
       x-mint:
         metadata:
-          sidebarTitle: /api/pull
+          sidebarTitle: Pull model
+          hideApiMarker: true
         href: /api/pull
       x-codeSamples:
         - lang: bash
@@ -3971,7 +3987,8 @@ paths:
       operationId: push
       x-mint:
         metadata:
-          sidebarTitle: /api/push
+          sidebarTitle: Push model
+          hideApiMarker: true
         href: /api/push
       x-codeSamples:
         - lang: bash
@@ -4027,7 +4044,8 @@ paths:
       operationId: delete
       x-mint:
         metadata:
-          sidebarTitle: /api/delete
+          sidebarTitle: Delete model
+          hideApiMarker: true
         href: /api/delete
       x-codeSamples:
         - lang: bash
@@ -4071,7 +4089,8 @@ paths:
       x-mint:
         href: /api/version
         metadata:
-          sidebarTitle: /api/version
+          sidebarTitle: Server version
+          hideApiMarker: true
       x-codeSamples:
         - lang: bash
           label: Default
@@ -4101,7 +4120,8 @@ paths:
       x-mint:
         href: /api/web-search
         metadata:
-          sidebarTitle: /api/web_search
+          sidebarTitle: Web search
+          hideApiMarker: true
       requestBody:
         required: true
         content:
@@ -4148,7 +4168,8 @@ paths:
       x-mint:
         href: /api/web-fetch
         metadata:
-          sidebarTitle: /api/web_fetch
+          sidebarTitle: Fetch page
+          hideApiMarker: true
       requestBody:
         required: true
         content:
@@ -4187,7 +4208,8 @@ paths:
       x-mint:
         href: /api/audio-speech
         metadata:
-          sidebarTitle: /v1/audio/speech
+          sidebarTitle: Generate speech
+          hideApiMarker: true
       x-codeSamples:
         - lang: bash
           label: Save speech to a WAV file
@@ -4246,7 +4268,8 @@ paths:
       x-mint:
         href: /api/audio-transcriptions
         metadata:
-          sidebarTitle: /v1/audio/transcriptions
+          sidebarTitle: Transcribe audio
+          hideApiMarker: true
       x-codeSamples:
         - lang: bash
           label: Transcribe a WAV file
@@ -4284,7 +4307,8 @@ paths:
       x-mint:
         href: /api/audio-translations
         metadata:
-          sidebarTitle: /v1/audio/translations
+          sidebarTitle: Translate audio
+          hideApiMarker: true
       x-codeSamples:
         - lang: bash
           label: Translate a WAV file into Spanish
@@ -4414,7 +4438,8 @@ paths:
         href: /api/anthropic-messages
         metadata:
           title: Create an Anthropic message
-          sidebarTitle: /v1/messages
+          sidebarTitle: Create message
+          hideApiMarker: true
       requestBody:
         required: true
         content:
