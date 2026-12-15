@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/mod/semver"
+	"golang.org/x/term"
 )
 
 type openCodeProfileBinary struct {
@@ -63,11 +64,20 @@ func selectOpenCodeProfileBinary(ctx context.Context) (openCodeProfileBinary, er
 			return openCodeProfileBinary{path: path, version: version}, nil
 		}
 	}
-	recovery := "Use a compatible OpenCode V2 CLI with this profile, or set XDG_DATA_HOME to a separate directory for V1 (unset OPENCODE_DB if set)."
+	installLink := openCodeV2InstallLink(term.IsTerminal(int(os.Stderr.Fd())))
+	recovery := "Use a compatible " + installLink + " with this profile, or set XDG_DATA_HOME to a separate directory for V1 (unset OPENCODE_DB if set)."
 	if primary == "" {
-		recovery = "Install an OpenCode V2 CLI, then rerun `ollama launch opencode`."
+		recovery = "Install an " + installLink + ", then rerun `ollama launch opencode`."
 	}
-	return openCodeProfileBinary{}, fmt.Errorf("this OpenCode profile uses a V2 database. %s\nOpenCode V2 install instructions at https://opencode.ai/terminal", recovery)
+	return openCodeProfileBinary{}, fmt.Errorf("this OpenCode profile uses a V2 database. %s", recovery)
+}
+
+func openCodeV2InstallLink(terminal bool) string {
+	const label, url = "OpenCode V2 CLI", "https://opencode.ai/terminal"
+	if !terminal {
+		return label + " (" + url + ")"
+	}
+	return "\x1b[4m" + hyperlink(url, label) + "\x1b[24m"
 }
 
 func openCodeAlternativePaths() []string {

@@ -84,7 +84,7 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 			if tc.want == "" {
 				recovery := "set XDG_DATA_HOME to a separate directory for V1"
 				if tc.primaryVersion == "" {
-					recovery = "Install an OpenCode V2 CLI, then rerun `ollama launch opencode`"
+					recovery = "then rerun `ollama launch opencode`"
 				}
 				err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "opencode"})
 				if err == nil || !strings.Contains(err.Error(), "V2 database") || !strings.Contains(err.Error(), recovery) {
@@ -92,6 +92,9 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), "https://opencode.ai/terminal") {
 					t.Fatalf("expected OpenCode V2 install link, got %v", err)
+				}
+				if strings.Contains(err.Error(), "\n") {
+					t.Fatalf("expected the install link inline, got %q", err)
 				}
 				if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("expected no CLI to start, marker stat error: %v", err)
@@ -115,5 +118,15 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 				t.Fatalf("launch marker = %q, %v, want %q", data, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestOpenCodeV2InstallLink(t *testing.T) {
+	const url = "https://opencode.ai/terminal"
+	if got := openCodeV2InstallLink(true); got != "\x1b[4m\x1b]8;;"+url+"\x1b\\OpenCode V2 CLI\x1b]8;;\x1b\\\x1b[24m" {
+		t.Errorf("terminal install link = %q", got)
+	}
+	if got := openCodeV2InstallLink(false); got != "OpenCode V2 CLI ("+url+")" {
+		t.Errorf("plain install link = %q", got)
 	}
 }
