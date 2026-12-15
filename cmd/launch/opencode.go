@@ -64,7 +64,7 @@ func openCodeInstallerPath() string {
 
 func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error {
 	if o.profileBinary == nil {
-		binary, err := selectOpenCodeProfileBinary(context.Background())
+		binary, err := selectOpenCodeProfileBinary(context.Background(), args)
 		if err != nil {
 			return err
 		}
@@ -91,7 +91,17 @@ func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error 
 	if err != nil {
 		return err
 	}
-	if len(args) == 0 && (model != "" || o.profileBinary.path != "") {
+	if o.profileBinary.path != "" {
+		// The replacement was selected for this database. Its shared service
+		// may be running with different settings or a different database.
+		options := args
+		if end := slices.Index(args, "--"); end >= 0 {
+			options = args[:end]
+		}
+		if !slices.Contains(options, "--standalone") && !slices.Contains(options, "--standalone=true") {
+			args = append([]string{"--standalone"}, args...)
+		}
+	} else if len(args) == 0 && model != "" {
 		switch semver.Major(version) {
 		case "v2":
 			// The shared v2 service does not inherit this launch's inline config.
@@ -179,6 +189,9 @@ func readOpenCodeConfigAt(path string, standalone bool) ([]byte, error) {
 	if errors.As(err, &exitErr) {
 		if diagnostic := openCodeConfigDiagnostic(exitErr.Stderr); diagnostic != "" {
 			err = fmt.Errorf("%w: %s", err, diagnostic)
+		}
+		if standalone {
+			return nil, fmt.Errorf("%w\nRun debug config --standalone with the selected OpenCode executable at %q for details.", err, path)
 		}
 		return nil, fmt.Errorf("%w\nRun `opencode debug config` for details.", err)
 	}

@@ -21,20 +21,33 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, schema, primaryVersion, alternative, want string
+		args                                            []string
 	}{
-		{"migrated with both versions", "session_v2", "1.19.6", "matching", "2.5.1 --standalone"},
-		{"migrated with V1 only", "session_v2", "1.19.6", "", ""},
-		{"migrated with V2 using another database", "session_v2", "1.19.6", "different", ""},
-		{"V1 profile with both versions", "session", "1.19.6", "matching", "1.19.6 --model ollama/local-model"},
-		{"V2 first keeps its alternate profile", "session_v2", "2.5.1", "different", "2.5.1 --standalone"},
-		{"unknown version keeps the original CLI", "session_v2", "dev", "matching", "dev"},
+		{"migrated with both versions", "session_v2", "1.19.6", "matching", "2.5.1 --standalone", nil},
+		{"migrated with V1 only", "session_v2", "1.19.6", "", "", nil},
+		{"migrated with V2 using another database", "session_v2", "1.19.6", "different", "", nil},
+		{"V1 profile with both versions", "session", "1.19.6", "matching", "1.19.6 --model ollama/local-model", nil},
+		{"V2 first keeps its alternate profile", "session_v2", "2.5.1", "different", "2.5.1 --standalone", nil},
+		{"unknown version keeps the original CLI", "session_v2", "dev", "matching", "dev", nil},
+		{"migrated profile keeps V1 help", "session_v2", "1.19.6", "", "1.19.6 --help", []string{"--help"}},
+		{"migrated profile keeps V1 attach", "session_v2", "1.19.6", "", "1.19.6 --pure attach http://localhost:4096", []string{"--pure", "attach", "http://localhost:4096"}},
+		{"migrated profile keeps V1 attached run", "session_v2", "1.19.6", "", "1.19.6 --pure run --attach=http://localhost:4096 status", []string{"--pure", "run", "--attach=http://localhost:4096", "status"}},
+		{"migrated profile keeps V1 completions", "session_v2", "1.19.6", "", "1.19.6 completion", []string{"completion"}},
+		{"migrated profile keeps V1 debug paths", "session_v2", "1.19.6", "", "1.19.6 debug paths", []string{"debug", "paths"}},
+		{"migrated profile reads debug config with V2", "session_v2", "1.19.6", "matching", "2.5.1 --standalone debug config", []string{"debug", "config"}},
+		{"migrated profile lists models with V2", "session_v2", "1.19.6", "matching", "2.5.1 --standalone models", []string{"models"}},
+		{"migrated profile guards local resume", "session_v2", "1.19.6", "", "", []string{"--session", "local-session"}},
+		{"migrated profile guards local run with an option in the prompt", "session_v2", "1.19.6", "", "", []string{"run", "--", "--attach=http://localhost:4096"}},
+		{"migrated profile resumes with a private V2 server", "session_v2", "1.19.6", "matching", "2.5.1 --standalone --session local-session", []string{"--session", "local-session"}},
+		{"migrated profile lists sessions with a private V2 server", "session_v2", "1.19.6", "matching", "2.5.1 --standalone session list", []string{"session", "list"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			setTestHome(t, home)
 			t.Setenv("XDG_DATA_HOME", filepath.Join(home, "custom", "data"))
-			t.Setenv("OPENCODE_DB", "sessions ?#.db")
-			dbPath := filepath.Join(home, "custom", "data", "opencode", "sessions ?#.db")
+			const dbName = "sessions ?#.db "
+			t.Setenv("OPENCODE_DB", dbName)
+			dbPath := filepath.Join(home, "custom", "data", "opencode", dbName)
 			if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -61,11 +74,12 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 				script := "#!/bin/sh\n" +
 					"case \"$1\" in\n" +
 					"--version) echo " + version + " ;;\n" +
-					"debug) case \"$2\" in\n" +
-					"paths) printf '%s\\n' \"$OPENCODE_TEST_DATABASE\" ;;\n" +
-					"config) [ \"$3\" = --standalone ] && [ \"$OPENCODE_DB\" = :memory: ] || exit 1; echo '[]' ;;\n" +
+					"debug) case \"$2 $3\" in\n" +
+					"'paths db') printf '%s\\n' \"$OPENCODE_TEST_DATABASE\" ;;\n" +
+					"'config --standalone') [ \"$OPENCODE_DB\" = :memory: ] || exit 1; echo '[]' ;;\n" +
+					"'paths ') echo " + version + " \"$@\" > \"$OPENCODE_TEST_MARKER\" ;;\n" +
 					"esac ;;\n" +
-					"*) [ \"$OPENCODE_DB\" = 'sessions ?#.db' ] || exit 1; echo " + version + " \"$@\" > \"$OPENCODE_TEST_MARKER\" ;;\n" +
+					"*) [ \"$OPENCODE_DB\" = '" + dbName + "' ] || exit 1; echo " + version + " \"$@\" > \"$OPENCODE_TEST_MARKER\" ;;\n" +
 					"esac\n"
 				if err := os.WriteFile(filepath.Join(dir, "opencode"), []byte(script), 0o755); err != nil {
 					t.Fatal(err)
@@ -103,7 +117,7 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 			openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
 			t.Cleanup(func() { openCodeLoadedContextLength = oldLoad })
 
-			err = LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "opencode"})
+			err = LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "opencode", ExtraArgs: tc.args})
 			if tc.want == "" {
 				if err == nil || !strings.Contains(err.Error(), "V2 database") || !strings.Contains(err.Error(), "XDG_DATA_HOME") {
 					t.Fatalf("expected V2 profile recovery message, got %v", err)

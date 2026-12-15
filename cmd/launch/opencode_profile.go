@@ -18,7 +18,10 @@ type openCodeProfileBinary struct {
 	path, version string
 }
 
-func selectOpenCodeProfileBinary(ctx context.Context) (openCodeProfileBinary, error) {
+func selectOpenCodeProfileBinary(ctx context.Context, args []string) (openCodeProfileBinary, error) {
+	if !openCodeUsesLocalProfile(args) {
+		return openCodeProfileBinary{}, nil
+	}
 	dbPath := openCodeDatabasePath()
 	info, err := os.Stat(dbPath)
 	if err != nil || !info.Mode().IsRegular() || !openCodeHasV2Schema(ctx, dbPath) {
@@ -54,7 +57,11 @@ func selectOpenCodeProfileBinary(ctx context.Context) (openCodeProfileBinary, er
 		if err != nil {
 			continue
 		}
-		reported, err := filepath.Abs(strings.TrimSpace(string(data)))
+		reportedPath := strings.TrimSuffix(string(data), "\n")
+		if openCodeGOOS == "windows" {
+			reportedPath = strings.TrimSuffix(reportedPath, "\r")
+		}
+		reported, err := filepath.Abs(reportedPath)
 		if err != nil {
 			continue
 		}
@@ -64,6 +71,51 @@ func selectOpenCodeProfileBinary(ctx context.Context) (openCodeProfileBinary, er
 		}
 	}
 	return openCodeProfileBinary{}, fmt.Errorf("this OpenCode profile uses a V2 database. Use a compatible OpenCode V2 CLI with this profile, or set XDG_DATA_HOME to a separate directory for V1 (unset OPENCODE_DB if set)")
+}
+
+// Preserve the user's CLI for commands that do not use the local session
+// database and commands that manage the CLI itself.
+func openCodeUsesLocalProfile(args []string) bool {
+	var command, subcommand string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			break
+		}
+		option, value, assigned := strings.Cut(args[i], "=")
+		switch option {
+		case "--attach", "--server", "--completions", "--wizard":
+			return false
+		case "-h", "--help", "-v", "--version":
+			if !assigned || value == "true" {
+				return false
+			}
+		case "--standalone":
+			if assigned && value == "false" {
+				return false
+			}
+		case "--log-level", "-m", "--model", "-s", "--session", "--prompt",
+			"--agent", "--port", "--hostname", "--mdns-domain", "--cors", "--replay-limit":
+			if !assigned && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		default:
+			if !strings.HasPrefix(option, "-") {
+				if command == "" {
+					command = args[i]
+				} else if subcommand == "" {
+					subcommand = args[i]
+				}
+			}
+		}
+	}
+	switch command {
+	case "attach", "completion", "service", "uninstall", "update", "upgrade":
+		return false
+	case "debug":
+		return subcommand != "paths"
+	default:
+		return true
+	}
 }
 
 func openCodeAlternativePaths() []string {

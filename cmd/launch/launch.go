@@ -495,7 +495,7 @@ func LaunchIntegration(ctx context.Context, req IntegrationLaunchRequest) error 
 		return restoreIntegration(name, runner, req)
 	}
 	if openCode, ok := runner.(*OpenCode); ok && !req.ConfigureOnly {
-		binary, err := selectOpenCodeProfileBinary(ctx)
+		binary, err := selectOpenCodeProfileBinary(ctx, req.ExtraArgs)
 		if err != nil {
 			return err
 		}
