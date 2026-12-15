@@ -3,7 +3,17 @@
 package server
 
 /*
+#ifdef __GLIBC__
 #include <malloc.h>
+#endif
+
+static int ollama_malloc_trim(void) {
+#ifdef __GLIBC__
+	return malloc_trim(0);
+#else
+	return 0;
+#endif
+}
 */
 import "C"
 
@@ -53,7 +63,7 @@ func (s *Server) RejuvenateHandler(c *gin.Context) {
 
 	runtime.GC()
 	debug.FreeOSMemory()
-	trimmed := int(C.malloc_trim(0))
+	trimmed := int(C.ollama_malloc_trim())
 
 	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 	c.JSON(http.StatusOK, gin.H{

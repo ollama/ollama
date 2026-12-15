@@ -14,6 +14,7 @@ import (
 
 func TestRejuvenateHandlerTier15(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	lastRejuvenateUnixNano.Store(0)
 	s := &Server{}
 	r := gin.New()
 	r.POST("/api/rejuvenate", s.RejuvenateHandler)
