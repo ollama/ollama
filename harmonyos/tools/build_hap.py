@@ -53,8 +53,17 @@ def main():
             if args.bundle_name:
                 app_cfg = app/'AppScope/app.json5'
                 data = json.loads(app_cfg.read_text())
+                old_bundle = data['app']['bundleName']
                 data['app']['bundleName'] = args.bundle_name
                 app_cfg.write_text(json.dumps(data, indent=2) + '\n')
+                for rel in (
+                    'entry/src/main/ets/entryability/EntryAbility.ets',
+                    'entry/src/main/ets/pages/TrayMenu.ets',
+                    'entry/src/main/ets/services/AppRuntime.ets',
+                ):
+                    p = app/rel
+                    if p.is_file():
+                        p.write_text(p.read_text().replace(f"'{old_bundle}'", f"'{args.bundle_name}'"))
         build(args, app)
 
 def build(args, app):
