@@ -295,7 +295,7 @@
                 ]
               },
               {
-                "group": "Models",
+                "group": "Model management",
                 "pages": [
                   "GET /api/tags",
                   "POST /api/show",
@@ -306,21 +306,21 @@
                   "POST /api/copy",
                   "DELETE /api/delete"
                 ]
-              },
-              {
-                "group": "Web tools",
-                "pages": [
-                  "POST /api/web_search",
-                  "POST /api/web_fetch"
-                ]
-              },
-              {
-                "group": "Usage & credits",
-                "pages": [
-                  "/api/cloud-usage",
-                  "/api/balance"
-                ]
               }
+            ]
+          },
+          {
+            "group": "Web tools",
+            "pages": [
+              "POST /api/web_search",
+              "POST /api/web_fetch"
+            ]
+          },
+          {
+            "group": "Usage & credits",
+            "pages": [
+              "/api/cloud-usage",
+              "/api/balance"
             ]
           },
           {
