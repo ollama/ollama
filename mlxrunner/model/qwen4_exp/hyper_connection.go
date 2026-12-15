@@ -15,6 +15,10 @@ type hyperConnection struct {
 	BlockInject  nn.LinearLayer
 	PackedInput  nn.LinearLayer
 	MixDownDim   int32
+	// Count is the stream-count divisor in the activation dtype. It is built
+	// once at load: a forward that rebuilt it would launch a cast kernel per
+	// connection instead of reusing a constant.
+	Count *mlx.Array
 }
 
 type hyperConnectionState struct {
@@ -29,6 +33,9 @@ func loadHyperConnection(linears model.LinearFactory, tensors map[string]*mlx.Ar
 	if h.Norm, err = loadStreamNorm(tensors, prefix+".hc_norm", cfg); err != nil {
 		return nil, err
 	}
+	// The norm weight is the residual's activation dtype, which is also what
+	// every connection arithmetic runs in.
+	h.Count = mlx.NewScalarArray(float32(cfg.HCCount)).AsType(h.Norm.Weight.DType())
 	if h.InputMixDown, err = requiredLinear(linears, prefix+".input_mix_weight_down"); err != nil {
 		return nil, err
 	}
@@ -130,12 +137,11 @@ func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array,
 	} else {
 		down = h.InputMixDown.Forward(normed)
 	}
-	count := mlx.NewScalarArray(float32(cfg.HCCount)).AsType(down.DType())
+	count := h.countFor(down.DType())
 	mixHidden := hyperConnectionSiLU(down, count)
 	mix := h.InputMixUp.Forward(mixHidden)
 	mix = mlx.Reshape(mix, B, L, cfg.HCCount, cfg.HiddenSize)
 	streams := mlx.Reshape(normed, B, L, cfg.HCCount, cfg.HiddenSize)
-	count = mlx.NewScalarArray(float32(cfg.HCCount)).AsType(streams.DType())
 	branch := hyperConnectionMix(streams, mix, count)
 	return branch, hyperConnectionState{residual: residual, normed: normed, inject: inject}
 }
@@ -150,10 +156,19 @@ func (h *hyperConnection) Inject(state hyperConnectionState, branch *mlx.Array, 
 	if logits == nil {
 		logits = h.BlockInject.Forward(state.normed)
 	}
-	count := mlx.NewScalarArray(float32(cfg.HCCount)).AsType(logits.DType())
 	residual := mlx.Reshape(state.residual, B, L, cfg.HCCount, cfg.HiddenSize)
-	out := hyperConnectionInject(residual, branch, logits, count)[0]
+	out := hyperConnectionInject(residual, branch, logits, h.countFor(logits.DType()))[0]
 	return mlx.Reshape(out, B, L, cfg.HCCount*cfg.HiddenSize)
+}
+
+// countFor is the load-time stream-count constant in dtype. A model whose
+// activation dtype differs from the norm weight's still gets the right count,
+// it just pays the cast the load-time constant avoids.
+func (h *hyperConnection) countFor(dtype mlx.DType) *mlx.Array {
+	if h.Count.DType() == dtype {
+		return h.Count
+	}
+	return h.Count.AsType(dtype)
 }
 
 // Reduce applies the trained input mixer as the final stream reduction. The
@@ -165,6 +180,10 @@ func (h *hyperConnection) Reduce(residual *mlx.Array, cfg *Config) *mlx.Array {
 
 type streamRMSNorm struct {
 	Weight *mlx.Array
+	// EpsArray holds the load-time epsilon scalar so a forward does not build
+	// and upload one per call.
+	Eps    float32
+	EpsArr *mlx.Array
 }
 
 func loadStreamNorm(tensors map[string]*mlx.Array, name string, cfg *Config) (*streamRMSNorm, error) {
@@ -176,7 +195,7 @@ func loadStreamNorm(tensors map[string]*mlx.Array, name string, cfg *Config) (*s
 		return nil, fmt.Errorf("%s has %d elements, want %d", name, weight.Size(), cfg.HCCount*cfg.HiddenSize)
 	}
 	weight = mlx.Reshape(mlx.AddScalar(weight, 1), cfg.HCCount, cfg.HiddenSize)
-	return &streamRMSNorm{Weight: weight}, nil
+	return &streamRMSNorm{Weight: weight, Eps: cfg.RMSNormEps, EpsArr: mlx.NewScalarArray(cfg.RMSNormEps)}, nil
 }
 
 var streamRMSNormFn = mlx.Compile(
@@ -199,7 +218,15 @@ func (n *streamRMSNorm) Forward(x *mlx.Array, eps float32) *mlx.Array {
 		shape = append(shape, n.Weight.Dim(0), n.Weight.Dim(1))
 		x = x.Reshape(shape...)
 	}
-	epsArray := mlx.NewScalarArray(eps)
+	// One fused launch where the backend supports it; the compiled graph below
+	// is the fallback and stays the reference for equivalence tests.
+	if out := mlx.StreamRMSNorm(x, n.Weight, eps); out != nil {
+		return out.Reshape(originalShape...)
+	}
+	epsArray := n.EpsArr
+	if epsArray == nil || eps != n.Eps {
+		epsArray = mlx.NewScalarArray(eps)
+	}
 	normalized := streamRMSNormFn(x, n.Weight, epsArray)[0]
 	return normalized.Reshape(originalShape...)
 }

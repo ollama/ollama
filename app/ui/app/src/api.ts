@@ -384,18 +384,43 @@ export async function* sendMessage(
     signal,
   });
 
-  for await (const event of parseJsonlFromResponse<ChatEventUnion>(response)) {
-    switch (event.eventName) {
-      case "download":
-        yield new DownloadEvent(event);
-        break;
-      case "error":
-        yield new ErrorEvent(event);
-        break;
-      default:
-        yield new ChatEvent(event);
-        break;
+  const events = parseJsonlFromResponse<
+    ChatEventUnion | { eventName?: undefined; error?: unknown }
+  >(response);
+  let terminalEventReceived = false;
+  try {
+    for await (const event of events) {
+      if (!event.eventName && typeof event.error === "string") {
+        if (terminalEventReceived) continue;
+        terminalEventReceived = true;
+        yield new ErrorEvent({ eventName: "error", error: event.error });
+        continue;
+      }
+
+      terminalEventReceived ||=
+        event.eventName === "done" || event.eventName === "error";
+      switch (event.eventName) {
+        case "download":
+          yield new DownloadEvent(event);
+          break;
+        case "error":
+          yield new ErrorEvent(event);
+          break;
+        default:
+          yield new ChatEvent(event);
+          break;
+      }
     }
+  } catch (error) {
+    if (terminalEventReceived || signal?.aborted) return;
+    console.error("chat stream failed", error);
+  }
+
+  if (!terminalEventReceived && !signal?.aborted) {
+    yield new ErrorEvent({
+      eventName: "error",
+      error: "The request was interrupted.",
+    });
   }
 }
 

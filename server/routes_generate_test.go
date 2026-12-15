@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,7 @@ import (
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/openai"
 	ollamatemplate "github.com/ollama/ollama/template"
 	"github.com/ollama/ollama/types/model"
 )
@@ -188,6 +190,91 @@ func newServerWithMockRunner(t *testing.T, mock *mockRunner) *Server {
 	go s.sched.Run(t.Context())
 
 	return s
+}
+
+func TestOpenAICompletionsStreamRunnerError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	createParserModel(t, &Server{}, "stream-error", "")
+
+	const partial = "partial text"
+	const failure = "runner failed during generation"
+	for _, tc := range []struct {
+		name        string
+		sendPartial bool
+		status      int
+		contentType string
+	}{
+		{"before output", false, http.StatusInternalServerError, "application/json"},
+		{"after partial output", true, http.StatusOK, "text/event-stream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockRunner{
+				CompletionFn: func(_ context.Context, _ llm.CompletionRequest, yield func(llm.CompletionResponse)) error {
+					if tc.sendPartial {
+						yield(llm.CompletionResponse{Content: partial})
+					}
+					return errors.New(failure)
+				},
+			}
+			s := newServerWithMockRunner(t, mock)
+			routes, err := s.GenerateRoutes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(routes)
+			defer srv.Close()
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/completions",
+				strings.NewReader(`{"model":"stream-error","prompt":"test","stream":true}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.status || !strings.HasPrefix(resp.Header.Get("Content-Type"), tc.contentType) {
+				t.Fatalf("status = %d, Content-Type = %q, body = %q", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+			}
+
+			payload := string(body)
+			if tc.sendPartial {
+				frames := strings.Split(strings.TrimSpace(payload), "\n\n")
+				if len(frames) != 3 || frames[2] != "data: [DONE]" {
+					t.Fatalf("expected content, error, and [DONE] frames, got %q", frames)
+				}
+				content, contentOK := strings.CutPrefix(frames[0], "data: ")
+				eventError, errorOK := strings.CutPrefix(frames[1], "data: ")
+				if !contentOK || !errorOK {
+					t.Fatalf("expected SSE data frames, got %q", frames)
+				}
+				var chunk openai.CompletionChunk
+				if err := json.Unmarshal([]byte(content), &chunk); err != nil {
+					t.Fatal(err)
+				}
+				if len(chunk.Choices) != 1 || chunk.Choices[0].Text != partial {
+					t.Fatalf("expected partial text %q, got %+v", partial, chunk.Choices)
+				}
+				payload = eventError
+			}
+
+			var envelope openai.ErrorResponse
+			if err := json.Unmarshal([]byte(payload), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if envelope.Error.Type != "api_error" || envelope.Error.Message != failure {
+				t.Fatalf("expected api_error with message %q, got %+v", failure, envelope.Error)
+			}
+		})
+	}
 }
 
 func TestEmbeddingHandlersUseRunnerSelection(t *testing.T) {
@@ -796,6 +883,31 @@ func TestGenerateHandlerChatTemplateRoute(t *testing.T) {
 			t.Fatalf("second image media = %#v", mock.CompletionRequest.Media[1])
 		}
 	})
+}
+
+func TestGenerateInklingImageAfterContext(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const name = "inkling-generate"
+	const prefix = "prior 🖼\x00<|content_image|>[img-0]<|end_message|>"
+	mock := mockRunner{
+		DetokenizeFn:       func(context.Context, []int) (string, error) { return prefix, nil },
+		CompletionResponse: llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonStop},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, name, model.ConfigV2{
+		ModelFormat: "safetensors", Renderer: "inkling2", Capabilities: []string{"completion", "vision"},
+	}, nil)
+	w := createRequest(t, s.GenerateHandler, api.GenerateRequest{
+		Model: name, Prompt: "look[img]", Images: []api.ImageData{{1}}, Context: []int{1}, Stream: new(false),
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("generate status %d: %s", w.Code, w.Body)
+	}
+	got := mock.CompletionRequest
+	want := strings.LastIndex(got.Prompt, "[img-0]")
+	if !strings.HasPrefix(got.Prompt, prefix) || want < len(prefix) || len(got.Media) != 1 || !slices.Equal(got.Media[0].TagOffsets, []int{want}) {
+		t.Fatalf("generate prompt %q, media %+v; want attachment only at %d", got.Prompt, got.Media, want)
+	}
 }
 
 func TestGenerateChatRemote(t *testing.T) {

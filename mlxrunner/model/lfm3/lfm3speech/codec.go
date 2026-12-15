@@ -287,7 +287,7 @@ func (c *Codec) frames(codes [][]int32, caches []cache.Cache, offset int) ([]flo
 		phase := mlx.SliceStartStop(spec, []int32{0, 0, bins}, []int32{1, L, 2 * bins})
 		mag := mlx.Exp(logMag)
 		parts := mlx.Concatenate([]*mlx.Array{mlx.Mul(mag, mlx.Cos(phase)), mlx.Mul(mag, mlx.Sin(phase))}, 2)
-		frames := mlx.Contiguous(mlx.Matmul(parts, c.Basis), false)
+		frames := mlx.Matmul(parts, c.Basis)
 		eval := []*mlx.Array{frames}
 		for _, lc := range caches {
 			eval = append(eval, lc.State()...)

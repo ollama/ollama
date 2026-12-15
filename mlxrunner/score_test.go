@@ -256,8 +256,8 @@ func TestScoreHandlerScratchCache(t *testing.T) {
 	}
 }
 
-// Value tests already own an MLX thread. Drive the real admission/step methods
-// there while the CPU scoring caller waits for its evaluation.
+// Value tests already own an MLX thread. Drive evaluation there without
+// host-pressure eviction so cached and uncached results can be compared.
 type scoreTestRunner struct {
 	Runner
 	batchSlot
@@ -276,7 +276,7 @@ func (r *scoreTestRunner) run(f func() error) error {
 		case err := <-done:
 			return err
 		case req := <-r.Requests:
-			s.admit(req)
+			s.admitEvaluation(req.(*evaluationRequest), s.selectSlot(req))
 			for r.evaluation != nil {
 				s.stepEvaluation(&r.batchSlot)
 			}
@@ -314,7 +314,7 @@ func startTestScheduler(t *testing.T, r *Runner) func() {
 	r.Requests = make(chan queuedRequest)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- r.runBatchRequests(ctx) }()
+	go func() { done <- r.runBatchRequests(ctx, ctx.Done()) }()
 	stop := func() {
 		cancel()
 		select {

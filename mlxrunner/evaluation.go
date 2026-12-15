@@ -2,6 +2,7 @@ package mlxrunner
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
@@ -15,8 +16,8 @@ type activeEvaluation struct {
 	state   *evaluationState
 }
 
-func (r *Runner) scheduleEvaluation(ctx context.Context, open func(*batchSlot) (*evaluationState, error)) error {
-	request := &evaluationRequest{ctx: ctx, open: open, done: make(chan error, 1)}
+func (r *Runner) scheduleEvaluation(ctx context.Context, tokens []int32, items []mediaItem, open func(*batchSlot, []*prefixCache) (*evaluationState, error)) error {
+	request := &evaluationRequest{ctx: ctx, tokens: tokens, items: items, open: open, done: make(chan error, 1)}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -27,39 +28,60 @@ func (r *Runner) scheduleEvaluation(ctx context.Context, open func(*batchSlot) (
 	return <-request.done
 }
 
-func (s *batchScheduler) admitEvaluation(request *evaluationRequest) {
+func (s *batchScheduler) admitEvaluation(request *evaluationRequest, index int) {
 	if err := request.ctx.Err(); err != nil {
 		request.reject(err)
 		return
 	}
-	for i, slot := range s.slots {
-		if slot != nil && slot.busy() {
-			continue
+	slot := s.slots[index]
+	if slot == nil {
+		slot = &batchSlot{id: index}
+		s.slots[index] = slot
+	}
+	var peers []*prefixCache
+	for _, other := range s.slots {
+		if other != nil && other != slot && other.scoreCache != nil {
+			peers = append(peers, other.scoreCache)
 		}
-		if slot == nil {
-			slot = &batchSlot{id: i}
-			s.slots[i] = slot
-		}
-		p, err := request.open(slot)
-		if err != nil {
-			request.done <- err
-			return
-		}
-		slot.evaluation = &activeEvaluation{request: request, state: p}
+	}
+	p, err := request.open(slot, peers)
+	if err != nil {
+		request.done <- err
 		return
 	}
-	panic("scheduler admitted evaluation request without a free slot")
+	slot.evaluation = &activeEvaluation{request: request, state: p}
+	if event, ok := s.chooseRestore(slot); ok {
+		if err := s.startRestore(event); err == nil {
+			return
+		} else {
+			slog.Debug("KV disk restore missed; recomputing", "error", err)
+		}
+	}
+	if p.session != nil {
+		p.preparePrefill()
+	}
 }
 
 func (s *batchScheduler) finishEvaluation(slot *batchSlot, err error) {
 	p := slot.evaluation
 	s.keepScratch = p.state.keepScratch && err == nil
 	p.state.close()
+	if err == nil {
+		s.r.checkpoints.completed(p.state.session)
+	}
 	slot.evaluation = nil
 	p.request.done <- err
 }
 
 func (s *batchScheduler) stepEvaluation(slot *batchSlot) {
+	if slot.evaluation.state.restore != nil {
+		if event, ready := s.restoreProgress(slot); ready {
+			if err := s.finishRestore(event); err != nil {
+				s.finishEvaluation(slot, err)
+			}
+		}
+		return
+	}
 	if rows, n := s.cachedForwardSlots(slot); len(rows) > 1 {
 		s.cachedForward(rows, n)
 		return
@@ -82,17 +104,21 @@ func (r *Runner) forwardHidden(ctx context.Context, input *model.PreparedRequest
 	if err != nil {
 		return 0, err
 	}
-	cached := 0
-	err = r.scheduleEvaluation(ctx, func(slot *batchSlot) (*evaluationState, error) {
-		p := r.openEvaluation(slot, input, items, consume)
+	var evaluation *evaluationState
+	err = r.scheduleEvaluation(ctx, input.Tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
+		p := r.openEvaluation(slot, input, items, consume, peers...)
 		p.keepScratch = true
-		cached = p.position
+		evaluation = p
 		return p, nil
 	})
+	cached := 0
+	if evaluation != nil {
+		cached = evaluation.cached
+	}
 	return cached, err
 }
 
-func (r *Runner) openEvaluation(slot *batchSlot, input *model.PreparedRequest, items []mediaItem, consume func(*mlx.Array) error) *evaluationState {
+func (r *Runner) openEvaluation(slot *batchSlot, input *model.PreparedRequest, items []mediaItem, consume func(*mlx.Array) error, peers ...*prefixCache) *evaluationState {
 	p := &evaluationState{r: r, input: input, consume: consume}
 	p.media = r.openMedia(request{Tokens: input.Tokens, MediaItems: items, Layout: input.Layout})
 	if slot.scoreCache == nil {
@@ -100,15 +126,12 @@ func (r *Runner) openEvaluation(slot *batchSlot, input *model.PreparedRequest, i
 		if len(cs) > 0 {
 			slot.scoreHidden = cache.NewHiddenCache()
 			slot.scoreCache = newPrefixCache(append(cs, slot.scoreHidden))
-			slot.scoreCache.limitBytes = maxPagedOutBytes / int64(max(1, r.parallel))
+			slot.scoreCache.limitBytes = r.snapshotLimit()
 		}
 	}
 	if slot.scoreCache != nil {
-		p.session = slot.scoreCache.beginScore(input.Tokens, items)
-		p.session.schedulePrefillSnapshots(scoreSnapshots(len(input.Tokens), input.ScorePrefix))
+		p.session = slot.scoreCache.beginScore(input.Tokens, items, peers...)
 		p.hidden = slot.scoreHidden
-		p.position = len(input.Tokens) - len(p.session.remaining)
-		p.media.free(p.position)
 	}
 	return p
 }
@@ -122,6 +145,15 @@ type evaluationState struct {
 	media       *requestMedia
 	position    int
 	keepScratch bool
+	restore     *checkpointRestore
+	cached      int
+}
+
+func (p *evaluationState) preparePrefill() {
+	p.session.schedulePrefillSnapshots(scoreSnapshots(len(p.input.Tokens), p.input.ScorePrefix))
+	p.position = len(p.input.Tokens) - len(p.session.remaining)
+	p.cached = p.position
+	p.media.free(p.position)
 }
 
 func (p *evaluationState) step(ctx context.Context) (bool, error) {
@@ -170,6 +202,10 @@ func (p *evaluationState) inputBatch(offset, n int) *batch.Batch {
 }
 
 func (p *evaluationState) close() {
+	if p.restore != nil {
+		p.restore.close(false)
+		p.restore = nil
+	}
 	if p.session != nil {
 		p.session.close()
 	}
@@ -248,7 +284,7 @@ func forwardBatch(slots []*batchSlot, length int) *batch.Batch {
 
 func (s *batchScheduler) cachedForwardSlots(first *batchSlot) ([]*batchSlot, int) {
 	p := first.evaluation.state
-	if p.session == nil || p.position == len(p.input.Tokens) {
+	if p.session == nil || p.restore != nil || p.position == len(p.input.Tokens) {
 		return nil, 0
 	}
 	slots := []*batchSlot{first}
@@ -258,7 +294,7 @@ func (s *batchScheduler) cachedForwardSlots(first *batchSlot) ([]*batchSlot, int
 			continue
 		}
 		other := slot.evaluation.state
-		if other.session == nil || other.position == len(other.input.Tokens) {
+		if other.session == nil || other.restore != nil || other.position == len(other.input.Tokens) {
 			continue
 		}
 		candidate := min(n, len(other.input.Tokens)-other.position, prefillChunkSize()/(len(slots)+1))
