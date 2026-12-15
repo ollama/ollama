@@ -709,6 +709,10 @@ type Options struct {
 	PresencePenalty  float32  `json:"presence_penalty,omitempty"`
 	FrequencyPenalty float32  `json:"frequency_penalty,omitempty"`
 	Stop             []string `json:"stop,omitempty"`
+
+	// IDSlot pins the request to a llama-server parallel slot. The runner waits
+	// for the slot if it is busy; nil lets it choose an idle slot.
+	IDSlot *int `json:"id_slot,omitempty"`
 }
 
 // Runner options which must be set when the model is loaded into memory
