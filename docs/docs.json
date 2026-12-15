@@ -274,26 +274,10 @@
           {
             "group": "Ollama",
             "pages": [
-              {
-                "group": "API basics",
-                "pages": [
-                  "/api/authentication",
-                  "/api/streaming",
-                  "/api/errors",
-                  "/api/usage",
-                  "GET /api/version"
-                ]
-              },
-              {
-                "group": "Inference",
-                "expanded": true,
-                "pages": [
-                  "POST /api/chat",
-                  "POST /api/generate",
-                  "POST /api/embed",
-                  "POST /v1/systemone"
-                ]
-              },
+              "POST /api/chat",
+              "POST /api/generate",
+              "POST /api/embed",
+              "POST /v1/systemone",
               {
                 "group": "Model management",
                 "pages": [
@@ -305,6 +289,16 @@
                   "POST /api/create",
                   "POST /api/copy",
                   "DELETE /api/delete"
+                ]
+              },
+              {
+                "group": "Using the API",
+                "pages": [
+                  "/api/authentication",
+                  "/api/streaming",
+                  "/api/errors",
+                  "/api/usage",
+                  "GET /api/version"
                 ]
               }
             ]
