@@ -50,6 +50,10 @@ namespace llama_ollama_compat::detail {
 
 // -- gguf_context KV helpers --
 bool has_key(const gguf_context * meta, const char * key);
+// Data of the array KV `kid` if its elements are `type`, else nullptr (also
+// for kid < 0). INT32 and UINT32 match each other: published files store the
+// 4-byte integer arrays the handlers read as either.
+const void * typed_arr_data(const gguf_context * meta, int64_t kid, gguf_type type);
 void copy_u32_kv(gguf_context * meta, const char * src, const char * dst);
 void copy_f32_kv(gguf_context * meta, const char * src, const char * dst);
 // Generic copy that preserves the source's gguf_type. Skips if `src` is
