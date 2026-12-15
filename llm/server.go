@@ -223,6 +223,8 @@ type CompletionRequest struct {
 	ThinkingClose []string
 	FormatFrames  *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
 
+	Grammar string // plain GBNF for tool-call syntax when Format is empty
+
 	// Logprobs specifies whether to include log probabilities in the response
 	Logprobs bool
 

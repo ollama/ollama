@@ -123,9 +123,11 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 }
 
 type CompletionRequest struct {
-	Prompt       string
-	Media        []llm.MediaData
-	Format       json.RawMessage
+	Prompt string
+	Media  []llm.MediaData
+	Format json.RawMessage
+	// Grammar is a plain GBNF grammar.
+	Grammar      string `json:"grammar,omitempty"`
 	Options      api.Options
 	Logprobs     bool
 	TopLogprobs  int
@@ -251,6 +253,9 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		Logprobs:     req.Logprobs,
 		TopLogprobs:  req.TopLogprobs,
 		JSONDocument: req.JSONDocument,
+	}
+	if creq.Format == nil && !req.JSONDocument {
+		creq.Grammar = req.Grammar
 	}
 	if req.Options != nil {
 		creq.Options = *req.Options

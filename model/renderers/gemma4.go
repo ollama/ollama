@@ -6,8 +6,19 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/gbnf"
 	"github.com/ollama/ollama/types/model"
 )
+
+func init() {
+	frames := gbnf.GemmaToolCallFrames()
+	small := func() Renderer { return &Gemma4Renderer{useImgTags: RenderImgTags} }
+	registerToolCallRenderer("gemma4", small, frames, "gemma4", "gemma4-no-thinking")
+	registerToolCallRenderer("gemma4-small", small, frames, "gemma4", "gemma4-no-thinking")
+	registerToolCallRenderer("gemma4-large", func() Renderer {
+		return &Gemma4Renderer{useImgTags: RenderImgTags, emptyBlockOnNothink: true, transcribeThenTranslate: true}
+	}, frames, "gemma4", "gemma4-no-thinking")
+}
 
 // Gemma4Renderer renders prompts using Gemma 4's chat format with
 // <|turn>/<turn|> markers, <|"|> string delimiters, and <|tool>/
@@ -690,7 +701,7 @@ func normalizeSlice(value any) []any {
 
 func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 	var sb strings.Builder
-	sb.WriteString("<|tool_call>call:" + tc.Function.Name + "{")
+	sb.WriteString(gbnf.GemmaToolOpen + tc.Function.Name + "{")
 
 	first := true
 	for key, value := range sortedToolCallArgumentValues(tc.Function.Arguments) {
@@ -701,7 +712,7 @@ func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 		sb.WriteString(key + ":" + r.formatArgValue(value))
 	}
 
-	sb.WriteString("}<tool_call|>")
+	sb.WriteString("}" + gbnf.GemmaToolClose)
 	return sb.String()
 }
 

@@ -60,6 +60,11 @@ func (p *Gemma4Parser) ThinkingClose() []string {
 	return nil
 }
 
+// ToolCallThinking reports the initial thought state after Init and before Add.
+func (p *Gemma4Parser) ToolCallThinking() bool {
+	return p.state == Gemma4CollectingThinking
+}
+
 func (p *Gemma4Parser) PreservedTokens() []string {
 	return []string{
 		gemma4ThinkingOpenTag,
@@ -499,7 +504,9 @@ func gemma4BareKeyEnd(s string, start int) int {
 	i := start
 	for i < len(s) {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		// Gemma can emit bare keys with punctuation and Unicode symbols.
+		if !(r == '_' || r == '.' || r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			r >= '\u00a1' && !unicode.IsSpace(r)) {
 			break
 		}
 		i += size
@@ -813,14 +820,7 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 		}
 
 		keyStart := gemma4SkipSpace(s, i+1)
-		keyEnd := keyStart
-		for keyEnd < len(s) {
-			r, size := utf8.DecodeRuneInString(s[keyEnd:])
-			if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
-				break
-			}
-			keyEnd += size
-		}
+		keyEnd := gemma4BareKeyEnd(s, keyStart)
 		if keyEnd == keyStart {
 			continue
 		}

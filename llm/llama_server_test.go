@@ -1277,10 +1277,12 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 }
 
 func TestLlamaServerCompletionRequestFormat(t *testing.T) {
+	const toolGrammar = `root ::= "call"`
 	tests := []struct {
 		name           string
 		format         string
-		wantGrammar    bool
+		grammar        string
+		wantGrammar    string
 		wantJsonSchema bool
 		wantErr        bool
 	}{
@@ -1296,13 +1298,20 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 			format: `""`,
 		},
 		{
+			name:        "plain tool grammar",
+			grammar:     toolGrammar,
+			wantGrammar: toolGrammar,
+		},
+		{
 			name:        "json format",
 			format:      `"json"`,
-			wantGrammar: true,
+			grammar:     toolGrammar,
+			wantGrammar: grammarJSON,
 		},
 		{
 			name:           "json schema",
 			format:         `{"type":"object","properties":{"name":{"type":"string"}}}`,
+			grammar:        toolGrammar,
 			wantJsonSchema: true,
 		},
 		{
@@ -1342,6 +1351,7 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 			req := CompletionRequest{
 				Prompt:  "test",
 				Options: &opts,
+				Grammar: tt.grammar,
 			}
 			if tt.format != "" {
 				req.Format = json.RawMessage(tt.format)
@@ -1359,14 +1369,11 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
-			if tt.wantGrammar && capturedReq.Grammar == "" {
-				t.Error("expected grammar to be set")
+			if capturedReq.Grammar != tt.wantGrammar {
+				t.Errorf("grammar = %q, want %q", capturedReq.Grammar, tt.wantGrammar)
 			}
 			if tt.wantJsonSchema && capturedReq.JsonSchema == nil {
 				t.Error("expected json_schema to be set")
-			}
-			if !tt.wantGrammar && !tt.wantJsonSchema && capturedReq.Grammar != "" {
-				t.Errorf("unexpected grammar: %s", capturedReq.Grammar)
 			}
 		})
 	}
