@@ -142,7 +142,7 @@ download_and_extract() {
 
     set --
     if { [ -L "$dest_dir/bin" ] || [ -L "$dest_dir/lib" ]; } &&
-        $SUDO tar --help | grep -q -- '--keep-directory-symlink'; then
+        $SUDO tar --help 2>&1 | grep -q -- '--keep-directory-symlink'; then
         set -- --keep-directory-symlink
     fi
 
