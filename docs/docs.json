@@ -293,7 +293,7 @@
                 ]
               },
               {
-                "group": "Using the API",
+                "group": "API behavior",
                 "pages": [
                   "/api/streaming",
                   "/api/errors",
@@ -331,7 +331,7 @@
             ]
           },
           {
-            "group": "Web tools",
+            "group": "Tools",
             "pages": [
               "POST /api/web_search",
               "POST /api/web_fetch"
