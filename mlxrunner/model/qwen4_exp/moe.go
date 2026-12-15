@@ -39,12 +39,42 @@ type expertProjection struct {
 	Mode        string
 }
 
+// MLX's Metal GatherQMM runs its sorted kernel only for at least
+// sortedKernelMinRoutes routes averaging sortedKernelRoutes an expert
+// (GatherQMM::eval_gpu in mlx/backend/metal/quantized.cpp).
+// TestSortedKernelThreshold fails when MLX moves them.
+const (
+	sortedKernelMinRoutes = 16
+	sortedKernelRoutes    = 4
+)
+
+func sortedKernelThreshold(experts int) int {
+	return max(sortedKernelMinRoutes, sortedKernelRoutes*experts)
+}
+
 func (p *expertProjection) Forward(x, indices *mlx.Array, sorted bool) *mlx.Array {
-	if p.Scales != nil {
-		return mlx.GatherQMM(x, p.Weight, p.Scales, p.Biases,
-			nil, indices, true, p.GroupSize, p.Bits, p.Mode, p.GlobalScale, sorted)
+	if p.Scales == nil {
+		return mlx.GatherMM(x, p.Weight, nil, indices, sorted)
 	}
-	return mlx.GatherMM(x, p.Weight, nil, indices, sorted)
+	// A sorted batch under Metal's threshold runs the slower per-route
+	// kernel. Repeating the last expert keeps the order and lifts the batch
+	// over the threshold; the padded products are dropped. Batches under
+	// half the threshold, and CUDA, are unmeasured and left alone.
+	routes, pad := indices.Dim(0), 0
+	if threshold := sortedKernelThreshold(p.Weight.Dim(0)); sorted && 2*routes >= threshold && mlx.MetalIsAvailable() {
+		pad = max(threshold-routes, 0)
+	}
+	if pad > 0 {
+		x = mlx.PadConstant(x, []int{0}, []int{0}, []int{pad})
+		// "edge" repeats the last row; the pad value is unused.
+		indices = mlx.Pad(indices, []int{0}, []int{0}, []int{pad}, mlx.NewScalarArray(0), "edge")
+	}
+	out := mlx.GatherQMM(x, p.Weight, p.Scales, p.Biases,
+		nil, indices, true, p.GroupSize, p.Bits, p.Mode, p.GlobalScale, sorted)
+	if pad > 0 {
+		out = out.Slice(mlx.Slice(0, routes), mlx.Slice(), mlx.Slice(), mlx.Slice())
+	}
+	return out
 }
 
 func (m *Model) loadExpertProjection(tensors map[string]*mlx.Array, base string) (*expertProjection, error) {
