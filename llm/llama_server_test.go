@@ -4361,3 +4361,43 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 		})
 	}
 }
+
+
+func TestMemoryParsingWriterHandlesLinesSplitAcrossWrites(t *testing.T) {
+	logOutput := "load_tensors: CUDA0 model buffer size = 474.00 MiB\n" +
+		"load_tensors: CUDA0 KV buffer size = 366.00 MiB\n"
+
+	wantVRAM := uint64(840 * 1024 * 1024)
+	for cut := 1; cut < len(logOutput); cut++ {
+		t.Run(fmt.Sprintf("cut_at_%d", cut), func(t *testing.T) {
+			runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+			w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+
+			if _, err := w.Write([]byte(logOutput[:cut])); err != nil {
+				t.Fatalf("first Write() error = %v", err)
+			}
+			if _, err := w.Write([]byte(logOutput[cut:])); err != nil {
+				t.Fatalf("second Write() error = %v", err)
+			}
+
+			if got := runner.vramByDevice["CUDA0"]; got != wantVRAM {
+				t.Errorf("vramByDevice[CUDA0] = %d, want %d", got, wantVRAM)
+			}
+		})
+	}
+
+	t.Run("one_byte_writes", func(t *testing.T) {
+		runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+		w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+
+		for i := range []byte(logOutput) {
+			if _, err := w.Write([]byte{logOutput[i]}); err != nil {
+				t.Fatalf("Write() at byte %d error = %v", i, err)
+			}
+		}
+
+		if got := runner.vramByDevice["CUDA0"]; got != wantVRAM {
+			t.Errorf("vramByDevice[CUDA0] = %d, want %d", got, wantVRAM)
+		}
+	})
+}
