@@ -90,9 +90,12 @@ func testDeepSeekV41PublisherJinjaParity(t *testing.T, template string) {
 		{name: "default thinking", messages: []api.Message{user}},
 		{name: "thinking true", messages: []api.Message{user}, think: &api.ThinkValue{Value: true}},
 		{name: "chat false", messages: []api.Message{user}, think: &api.ThinkValue{Value: false}},
+		{name: "none effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "none"}},
+		{name: "minimal effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "minimal"}},
 		{name: "low effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "low"}},
 		{name: "medium effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "medium"}},
 		{name: "high effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "high"}},
+		{name: "xhigh effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "xhigh"}},
 		{name: "max effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "max"}},
 		{name: "empty transcript"},
 		{name: "empty user content", messages: []api.Message{{Role: "user"}}},
@@ -179,9 +182,10 @@ func renderDeepSeekV41Jinja(t *testing.T, template string, messages []api.Messag
 	}
 	payload := map[string]any{"messages": messages, "tools": tools, "add_generation_prompt": true}
 	if think != nil && think.Value != nil {
-		payload["enable_thinking"] = think.Bool()
 		if think.IsString() {
 			payload["reasoning_effort"] = think.Value
+		} else {
+			payload["enable_thinking"] = think.Bool()
 		}
 	}
 	return renderDeepSeekV41JinjaPayload(t, template, payload)
