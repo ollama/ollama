@@ -24,6 +24,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/hardware"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -88,6 +89,9 @@ func TestModelRecommendationsCacheRefreshAppliesServerSideChanges(t *testing.T) 
 			t.Fatalf("query does not contain only the signed timestamp: %q", req.URL.RawQuery)
 		}
 		verifySignedOllamaRequest(t, req)
+		if got, want := req.Header.Get("X-Ollama-Client-Hardware"), hardware.Model(); got != want {
+			t.Fatalf("X-Ollama-Client-Hardware = %q, want %q", got, want)
+		}
 
 		calls++
 		payload := api.ModelRecommendationsResponse{Recommendations: first}
@@ -133,6 +137,41 @@ func TestModelRecommendationsCacheRefreshAppliesServerSideChanges(t *testing.T) 
 	}
 	if !slices.Equal(snapshot.Recommendations, second) {
 		t.Fatalf("snapshot recommendations = %#v, want %#v", snapshot.Recommendations, second)
+	}
+}
+
+func TestModelRecommendationsRefreshReportsMemory(t *testing.T) {
+	setupModelRecommendationsTestEnv(t, "")
+
+	cases := []struct {
+		name         string
+		memory, vram uint64
+		want         map[string]string
+	}{
+		{"known", 128 << 30, 96 << 30, map[string]string{"X-Ollama-Client-Memory": "137438953472", "X-Ollama-Client-VRAM": "103079215104"}},
+		{"unknown", 0, 0, map[string]string{"X-Ollama-Client-Memory": "", "X-Ollama-Client-VRAM": ""}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			var got http.Header
+			cache := newModelRecommendationsCache()
+			cache.memory, cache.vram = tt.memory, tt.vram
+			cache.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				got = req.Header.Clone()
+				return jsonHTTPResponse(http.StatusOK, `{}`), nil
+			})}
+
+			// Only the request headers matter here.
+			_ = cache.refresh(t.Context())
+			if got == nil {
+				t.Fatal("no request was sent")
+			}
+			for k, v := range tt.want {
+				if g := got.Get(k); g != v {
+					t.Errorf("%s = %q, want %q", k, g, v)
+				}
+			}
+		})
 	}
 }
 

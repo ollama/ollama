@@ -12,6 +12,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/hardware"
 )
 
 func TestClientFromEnvironment(t *testing.T) {
@@ -699,4 +702,88 @@ func (r *failingReader) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	return n, r.err
+}
+
+func TestClientSendsHardwareHeader(t *testing.T) {
+	t.Cleanup(envconfig.ReloadServerConfig) // runs after HOME is restored
+	t.Setenv("HOME", t.TempDir())
+	envconfig.ReloadServerConfig()
+
+	for _, noCloud := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noCloud=%v", noCloud), func(t *testing.T) {
+			if noCloud {
+				t.Setenv("OLLAMA_NO_CLOUD", "1")
+			}
+			var got []string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = append(got, r.Header.Get("X-Ollama-Client-Hardware"))
+				fmt.Fprint(w, `{"version":"0.0.0","done":true}`)
+			}))
+			defer ts.Close()
+
+			u, err := url.Parse(ts.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := NewClient(u, ts.Client())
+			if _, err := client.Version(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Chat(t.Context(), &ChatRequest{Model: "m"}, func(ChatResponse) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+
+			// Both the plain and the streaming path set it, unless cloud is disabled.
+			want := hardware.Model()
+			if noCloud {
+				want = ""
+			}
+			if !slices.Equal(got, []string{want, want}) {
+				t.Fatalf("X-Ollama-Client-Hardware = %q, want %q twice", got, want)
+			}
+		})
+	}
+}
+
+func TestHardwareFor(t *testing.T) {
+	t.Cleanup(envconfig.ReloadServerConfig) // runs after HOME is restored
+	t.Setenv("HOME", t.TempDir())
+	envconfig.ReloadServerConfig()
+
+	m := hardware.Model()
+	cases := map[string]string{
+		"127.0.0.1":          m,
+		"::1":                m,
+		"0.0.0.0":            m,
+		"localhost":          m,
+		"ollama.com":         m,
+		"gpu.example.com":    "",
+		"192.168.1.10":       "",
+		"ollama.com.example": "",
+	}
+	for host, want := range cases {
+		if got := hardwareFor(host); got != want {
+			t.Errorf("hardwareFor(%q) = %q, want %q", host, got, want)
+		}
+	}
+
+	t.Setenv("OLLAMA_NO_CLOUD", "1")
+	if got := hardwareFor("localhost"); got != "" {
+		t.Errorf("with cloud disabled, hardwareFor(localhost) = %q, want none", got)
+	}
+}
+
+func TestClientSkipsHardwareHeaderForOtherHosts(t *testing.T) {
+	var got string
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		got = r.Header.Get("X-Ollama-Client-Hardware")
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"version":"0.0.0"}`))}, nil
+	})
+	client := NewClient(&url.URL{Scheme: "http", Host: "gpu.example.com:11434"}, &http.Client{Transport: rt})
+	if _, err := client.Version(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got != "" {
+		t.Fatalf("X-Ollama-Client-Hardware = %q, want none for another host", got)
+	}
 }

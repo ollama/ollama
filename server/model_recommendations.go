@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,17 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/hardware"
 )
 
 const modelRecommendationsURL = "https://ollama.com/api/experimental/model-recommendations"
+
+// Headers that describe this machine to ollama.com.
+const (
+	clientHardwareHeader = "X-Ollama-Client-Hardware"
+	clientMemoryHeader   = "X-Ollama-Client-Memory"
+	clientVRAMHeader     = "X-Ollama-Client-VRAM"
+)
 
 var (
 	modelRecommendationsRefreshInterval     = 4 * time.Hour
@@ -43,6 +52,9 @@ type modelRecommendationsCache struct {
 	nextReadRefreshAfter time.Time
 	once                 sync.Once
 	client               *http.Client
+
+	// memory and vram, in bytes, are sent with each fetch. Set them before Start.
+	memory, vram uint64
 }
 
 func newModelRecommendationsCache() *modelRecommendationsCache {
@@ -59,6 +71,7 @@ func (c *modelRecommendationsCache) Start(ctx context.Context) {
 			"refresh_interval", modelRecommendationsRefreshInterval.String(),
 			"fetch_timeout", modelRecommendationsFetchTimeout.String(),
 		)
+		c.loadSnapshot()
 		go c.run(ctx)
 	})
 }
@@ -149,8 +162,6 @@ func (c *modelRecommendationsCache) triggerRefreshOnRead(ctx context.Context) {
 }
 
 func (c *modelRecommendationsCache) run(ctx context.Context) {
-	c.loadSnapshot()
-
 	failures := 0
 	for {
 		started, err := c.refreshIfIdle(ctx)
@@ -199,6 +210,15 @@ func (c *modelRecommendationsCache) refresh(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
+	if m := hardware.Model(); m != "" {
+		req.Header.Set(clientHardwareHeader, m)
+	}
+	if c.memory > 0 {
+		req.Header.Set(clientMemoryHeader, strconv.FormatUint(c.memory, 10))
+	}
+	if c.vram > 0 {
+		req.Header.Set(clientVRAMHeader, strconv.FormatUint(c.vram, 10))
+	}
 	if err := cloudProxySignRequest(reqCtx, req); err != nil {
 		return fmt.Errorf("sign model recommendations request: %w", err)
 	}

@@ -185,9 +185,11 @@ docker run -d -e HTTPS_PROXY=https://my.proxy.example.com -p 11434:11434 ollama-
 
 Ollama runs locally. We don't see your prompts or data when you run locally. When using cloud-hosted models, we process your prompts and responses to provide the service but do not store or log that content and never train on it. We collect basic account info and limited usage metadata to provide the service that does not include prompt or response content. We don't sell your data. You can delete your account anytime.
 
+Unless cloud features are turned off, Ollama also tells ollama.com about your computer's hardware: the Mac model identifier (on macOS), total memory and GPU memory. This helps us see which models people can run locally.
+
 ## How do I disable Ollama's cloud features? {#how-do-i-disable-ollama-cloud-features}
 
-Ollama can run in local only mode by disabling Ollama's cloud features. By turning off Ollama's cloud features, you will lose the ability to use Ollama's cloud models and web search. 
+Ollama can run in local only mode by disabling Ollama's cloud features. By turning off Ollama's cloud features, you will lose the ability to use Ollama's cloud models and web search. Ollama also stops sending hardware details to ollama.com. 
 
 Set `disable_ollama_cloud` in `~/.ollama/server.json`:
 

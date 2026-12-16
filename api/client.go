@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -30,6 +31,7 @@ import (
 	"github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/hardware"
 	"github.com/ollama/ollama/version"
 )
 
@@ -93,6 +95,25 @@ func getAuthorizationToken(ctx context.Context, challenge string) (string, error
 	return token, nil
 }
 
+// clientHardwareHeader reports the machine model, such as Mac17,6.
+const clientHardwareHeader = "X-Ollama-Client-Hardware"
+
+// hardwareFor returns the machine model to send to host, or "" if cloud is
+// disabled or host is neither this machine, whose server forwards it on Cloud
+// requests, nor ollama.com.
+func hardwareFor(host string) string {
+	if envconfig.NoCloud() {
+		return ""
+	}
+	if host != "localhost" && host != "ollama.com" {
+		ip := net.ParseIP(host)
+		if ip == nil || !(ip.IsLoopback() || ip.IsUnspecified()) {
+			return ""
+		}
+	}
+	return hardware.Model()
+}
+
 func (c *Client) do(ctx context.Context, method, path string, reqData, respData any) error {
 	var reqBody io.Reader
 	var data []byte
@@ -137,6 +158,9 @@ func (c *Client) do(ctx context.Context, method, path string, reqData, respData 
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version()))
+	if m := hardwareFor(c.base.Hostname()); m != "" {
+		request.Header.Set(clientHardwareHeader, m)
+	}
 
 	if token != "" {
 		request.Header.Set("Authorization", token)
@@ -203,6 +227,9 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/x-ndjson")
 	request.Header.Set("User-Agent", fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version()))
+	if m := hardwareFor(c.base.Hostname()); m != "" {
+		request.Header.Set(clientHardwareHeader, m)
+	}
 
 	if token != "" {
 		request.Header.Set("Authorization", token)
