@@ -378,86 +378,109 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 		first = false
 
 		sb.WriteString(name + ":{")
+		r.writeSchemaPropertyBody(sb, prop)
+		sb.WriteString("}")
+	}
+}
 
-		addComma := false
-		if description, ok := prop["description"].(string); ok && description != "" {
-			sb.WriteString("description:" + g4Q + description + g4Q)
-			addComma = true
+func (r *Gemma4Renderer) writeSchemaPropertyBody(sb *strings.Builder, prop map[string]any) {
+	typeNames := normalizeTypeNames(prop["type"])
+	typeName := ""
+	if len(typeNames) > 0 {
+		typeName = typeNames[0]
+	}
+
+	keys := make([]string, 0, len(prop)+1)
+	for k := range prop {
+		keys = append(keys, k)
+	}
+	if typeName == "OBJECT" {
+		hasProperties := false
+		for _, k := range keys {
+			if k == "properties" {
+				hasProperties = true
+				break
+			}
 		}
-
-		typeNames := normalizeTypeNames(prop["type"])
-		typeName := ""
-		if len(typeNames) > 0 {
-			typeName = typeNames[0]
+		if !hasProperties {
+			keys = append(keys, "properties")
 		}
+	}
+	sort.Strings(keys)
 
-		switch typeName {
-		case "STRING":
-			if enumValues := normalizeSlice(prop["enum"]); len(enumValues) > 0 {
-				if addComma {
-					sb.WriteString(",")
-				} else {
-					addComma = true
-				}
+	first := true
+	writeComma := func() {
+		if !first {
+			sb.WriteString(",")
+		}
+		first = false
+	}
+
+	for _, key := range keys {
+		value := prop[key]
+		switch key {
+		case "description":
+			if description, ok := value.(string); ok && description != "" {
+				writeComma()
+				sb.WriteString("description:" + g4Q + description + g4Q)
+			}
+		case "enum":
+			if typeName != "STRING" {
+				continue
+			}
+			if enumValues := normalizeSlice(value); len(enumValues) > 0 {
+				writeComma()
 				sb.WriteString("enum:[")
-				for i, value := range enumValues {
+				for i, enumValue := range enumValues {
 					if i > 0 {
 						sb.WriteString(",")
 					}
-					sb.WriteString(g4Q + fmt.Sprintf("%v", value) + g4Q)
+					sb.WriteString(g4Q + fmt.Sprintf("%v", enumValue) + g4Q)
 				}
 				sb.WriteString("]")
 			}
-		case "ARRAY":
-			if items, ok := r.asSchemaMap(prop["items"]); ok && len(items) > 0 {
-				if addComma {
-					sb.WriteString(",")
-				} else {
-					addComma = true
-				}
+		case "items":
+			if typeName != "ARRAY" {
+				continue
+			}
+			if items, ok := r.asSchemaMap(value); ok && len(items) > 0 {
+				writeComma()
 				sb.WriteString("items:{")
 				r.writeSchemaItemsSpec(sb, items)
 				sb.WriteString("}")
 			}
-		}
-
-		if nullable, ok := prop["nullable"].(bool); ok && nullable {
-			if addComma {
-				sb.WriteString(",")
-			} else {
-				addComma = true
+		case "nullable":
+			if nullable, ok := value.(bool); ok && nullable {
+				writeComma()
+				sb.WriteString("nullable:true")
 			}
-			sb.WriteString("nullable:true")
-		}
-
-		if typeName == "OBJECT" {
-			if nestedProps, ok := r.asSchemaMap(prop["properties"]); ok {
-				if addComma {
-					sb.WriteString(",")
-				} else {
-					addComma = true
-				}
-				sb.WriteString("properties:{")
+		case "properties":
+			if typeName != "OBJECT" {
+				continue
+			}
+			writeComma()
+			sb.WriteString("properties:{")
+			if nestedProps, ok := r.asSchemaMap(value); ok {
 				r.writeSchemaProperties(sb, nestedProps)
-				sb.WriteString("}")
 			} else {
-				if addComma {
-					sb.WriteString(",")
-				} else {
-					addComma = true
+				filtered := make(map[string]any, len(prop))
+				for k, v := range prop {
+					switch k {
+					case "description", "type", "properties", "required", "nullable":
+						continue
+					}
+					filtered[k] = v
 				}
-				sb.WriteString("properties:{")
-				r.writeSchemaProperties(sb, prop)
-				sb.WriteString("}")
+				r.writeSchemaProperties(sb, filtered)
 			}
-
-			required := normalizeStringSlice(prop["required"])
+			sb.WriteString("}")
+		case "required":
+			if typeName != "OBJECT" {
+				continue
+			}
+			required := normalizeStringSlice(value)
 			if len(required) > 0 {
-				if addComma {
-					sb.WriteString(",")
-				} else {
-					addComma = true
-				}
+				writeComma()
 				sb.WriteString("required:[")
 				for i, req := range required {
 					if i > 0 {
@@ -467,27 +490,29 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 				}
 				sb.WriteString("]")
 			}
-		}
-
-		if len(typeNames) > 0 {
-			if addComma {
-				sb.WriteString(",")
-			}
-			if len(typeNames) == 1 {
-				sb.WriteString("type:" + g4Q + typeNames[0] + g4Q)
-			} else {
-				sb.WriteString("type:[")
-				for i, name := range typeNames {
-					if i > 0 {
-						sb.WriteString(",")
+		case "type":
+			if len(typeNames) > 0 {
+				writeComma()
+				if len(typeNames) == 1 {
+					sb.WriteString("type:" + g4Q + typeNames[0] + g4Q)
+				} else {
+					sb.WriteString("type:[")
+					for i, name := range typeNames {
+						if i > 0 {
+							sb.WriteString(",")
+						}
+						sb.WriteString(g4Q + name + g4Q)
 					}
-					sb.WriteString(g4Q + name + g4Q)
+					sb.WriteString("]")
 				}
-				sb.WriteString("]")
 			}
+		default:
+			if value == nil {
+				continue
+			}
+			writeComma()
+			sb.WriteString(key + ":" + r.formatSchemaValue(value))
 		}
-
-		sb.WriteString("}")
 	}
 }
 
@@ -541,8 +566,8 @@ func schemaValueFromToolProperty(prop api.ToolProperty) map[string]any {
 	if len(prop.Required) > 0 {
 		out["required"] = prop.Required
 	}
-	if nullable, ok := prop.Extra["nullable"]; ok {
-		out["nullable"] = nullable
+	for key, value := range prop.Extra {
+		out[key] = value
 	}
 	return out
 }
@@ -575,8 +600,8 @@ func topLevelTypedSchemaValueFromToolProperty(prop api.ToolProperty) map[string]
 	if len(prop.Required) > 0 {
 		out["required"] = prop.Required
 	}
-	if nullable, ok := prop.Extra["nullable"]; ok {
-		out["nullable"] = nullable
+	for key, value := range prop.Extra {
+		out[key] = value
 	}
 	return out
 }
