@@ -211,3 +211,69 @@ func TestGLM53ParserKeepsReasoningAtLowestEffort(t *testing.T) {
 		t.Fatalf("parsed call %#v, want %#v", calls[0], want)
 	}
 }
+
+func TestGLM47ParserFlushesWithheldTextAtEnd(t *testing.T) {
+	// The parser withholds text that could start a tag. When the stream ends
+	// (for example at num_predict) no tag can complete, so that text must be
+	// returned instead of dropped.
+	tests := []struct {
+		name         string
+		think        bool
+		chunks       []string
+		wantContent  string
+		wantThinking string
+	}{
+		{
+			name:        "partial tool tag in content, empty final chunk",
+			chunks:      []string{"Compare a ", "<t", ""},
+			wantContent: "Compare a <t",
+		},
+		{
+			name:        "partial tool tag in content, single final chunk",
+			chunks:      []string{"Compare a <tool_c"},
+			wantContent: "Compare a <tool_c",
+		},
+		{
+			name:        "partial think tag before content",
+			chunks:      []string{"<thi"},
+			wantContent: "<thi",
+		},
+		{
+			name:        "trailing whitespace is still dropped",
+			chunks:      []string{"Answer\n", ""},
+			wantContent: "Answer",
+		},
+		{
+			name:         "partial close tag in thinking",
+			think:        true,
+			chunks:       []string{"Reasoning </th", ""},
+			wantThinking: "Reasoning </th",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := GLM47Parser{}
+			parser.Init(nil, nil, &api.ThinkValue{Value: tt.think})
+
+			var content, thinking string
+			for i, chunk := range tt.chunks {
+				c, th, calls, err := parser.Add(chunk, i == len(tt.chunks)-1)
+				if err != nil {
+					t.Fatalf("parse failed: %v", err)
+				}
+				if len(calls) != 0 {
+					t.Fatalf("expected no tool calls, got %d", len(calls))
+				}
+				content += c
+				thinking += th
+			}
+			if content != tt.wantContent {
+				t.Errorf("content = %q, want %q", content, tt.wantContent)
+			}
+			if thinking != tt.wantThinking {
+				t.Errorf("thinking = %q, want %q", thinking, tt.wantThinking)
+			}
+		})
+	}
+}
