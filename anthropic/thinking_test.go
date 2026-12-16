@@ -13,7 +13,11 @@ func TestThinkingConversionMetadata(t *testing.T) {
 		thinking *model.Thinking
 		generic  bool
 	}{
-		{"named", &model.Thinking{Values: []any{false, "high", "max"}, Default: "high"}, true},
+		{"named", &model.Thinking{
+			Values:   []any{false, "low", "high", "max", "off"},
+			Default:  "high",
+			Disabled: []string{"off"},
+		}, true},
 		{"nil", nil, false},
 		{"invalid", &model.Thinking{Values: []any{"high"}, Default: "missing"}, false},
 	} {
@@ -24,14 +28,17 @@ func TestThinkingConversionMetadata(t *testing.T) {
 			{"omitted", ``, nil, nil},
 			{"empty", `,"output_config":{"effort":""}`, nil, nil},
 			{"supported", `,"output_config":{"effort":"max"}`, "max", "max"},
-			{"unsupported", `,"output_config":{"effort":"low"}`, "low", "low"},
+			{"unsupported", `,"output_config":{"effort":"medium"}`, "medium", "medium"},
 			{"xhigh", `,"output_config":{"effort":"xhigh"}`, "xhigh", "high"},
 			{"minimal", `,"output_config":{"effort":"minimal"}`, "minimal", nil},
 			{"future", `,"output_config":{"effort":"future"}`, "future", nil},
 			{"exact spelling", `,"output_config":{"effort":" HIGH "}`, " HIGH ", "high"},
 			{"adaptive", `,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}`, "xhigh", "high"},
-			{"enabled precedence", `,"thinking":{"type":"enabled"},"output_config":{"effort":"xhigh"}`, true, true},
-			{"disabled precedence", `,"thinking":{"type":"disabled"},"output_config":{"effort":"xhigh"}`, false, false},
+			{"enabled without effort", `,"thinking":{"type":"enabled"}`, true, true},
+			{"enabled with supported effort", `,"thinking":{"type":"enabled"},"output_config":{"effort":"low"}`, "low", true},
+			{"enabled with unsupported effort", `,"thinking":{"type":"enabled"},"output_config":{"effort":"xhigh"}`, true, true},
+			{"enabled with disabled level", `,"thinking":{"type":"enabled"},"output_config":{"effort":"off"}`, true, true},
+			{"disabled precedence", `,"thinking":{"type":"disabled"},"output_config":{"effort":"low"}`, false, false},
 		} {
 			t.Run(metadata.name+"/"+tt.name, func(t *testing.T) {
 				var req MessagesRequest
