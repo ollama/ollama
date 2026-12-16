@@ -2455,7 +2455,7 @@ paths:
           See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
         href: /api/web-search
         metadata:
-          sidebarTitle: /api/web_search
+          sidebarTitle: Search the web
       x-codeSamples:
         - lang: bash
           label: "Search the web"
@@ -2513,7 +2513,7 @@ paths:
           See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
         href: /api/web-fetch
         metadata:
-          sidebarTitle: /api/web_fetch
+          sidebarTitle: Fetch a web page
       x-codeSamples:
         - lang: bash
           label: "Fetch a web page"
