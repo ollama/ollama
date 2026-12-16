@@ -140,7 +140,7 @@ func TestQwen4X90Helper(t *testing.T) {
 			if req.Mode == nil {
 				os.Exit(6)
 			}
-			if req.Type == "chat" && (*req.Mode != 3 || req.Max != 256 || len(req.Messages) != 2 || req.Messages[1].Role != "user") {
+			if req.Type == "chat" && (*req.Mode != 3 || req.Max != 4096 || len(req.Messages) != 2 || req.Messages[1].Role != "user") {
 				os.Exit(7)
 			}
 			if req.Prompt == "<rendered>\n你好" && (*req.Mode != 0 || req.Max != 7) {

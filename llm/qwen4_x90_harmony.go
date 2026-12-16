@@ -435,7 +435,9 @@ func (s *x90Server) generate(ctx context.Context, req map[string]any, opts *api.
 		return x90Unsupported("log probabilities or structured output")
 	}
 	var stops []string
-	limit := 256
+	// Desktop chat leaves num_predict unset. Allow a document answer to
+	// finish at EOS while keeping a finite ceiling on unattended generation.
+	limit := 4096
 	if opts != nil {
 		if opts.NumPredict > 0 {
 			limit = min(opts.NumPredict, s.capacity)
