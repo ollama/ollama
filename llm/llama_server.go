@@ -1022,6 +1022,7 @@ func NewLlamaServerRunner(
 		serverEnvs[k] = v
 	}
 	serverEnvs["LLAMA_MEDIA_MARKER"] = mediaMarker
+	applyArchServerEnvs(serverEnvs, arch)
 
 	launch := llamaServerLaunchConfig{
 		modelPath:    splitModel.modelPath,
@@ -1126,6 +1127,51 @@ func (s *llamaServerRunner) startProcess() error {
 	}(s.cmd, s.done)
 
 	return nil
+}
+
+// ggmlCublasComputeTypeEnv is ggml's process-wide cuBLAS compute-type
+// override, read by ggml_cuda_mul_mat_cublas (ggml-cuda.cu, shared by the
+// CUDA and HIP backends). Without it, f16-weight mul_mats run with
+// compute_type = src0->type, i.e. fp16 accumulation.
+const ggmlCublasComputeTypeEnv = "GGML_CUDA_CUBLAS_COMPUTE_TYPE"
+
+// applyArchServerEnvs adds per-architecture environment overrides for the
+// llama-server subprocess. Each runner serves one model, so a process-wide
+// ggml knob is effectively model-scoped here.
+//
+// qwen2vl, qwen25vl: the mtmd vision tower runs its f16-weight matmuls as
+// fp16-accumulate cuBLAS GEMMs on CUDA/HIP, and on specific images the
+// partial sums overflow fp16. The NaN image embeddings decode as a run of
+// '?': qwen2.5vl:3b returns '?'x31, or "Unexpected empty grammar stack"
+// under a format schema, and the runner can keep returning garbage for later
+// requests. The CPU backend accumulates in fp32 and serves the same images
+// correctly. Forcing f32 compute keeps every cuBLAS GEMM in fp32
+// accumulation, matching CPU numerics. Text-side cost is negligible for
+// quantized tags (MMQ/MMVQ carry the quantized matmuls and the f16 decode
+// vector kernels already accumulate in fp32); f16 text tags pay an
+// fp32-GEMM prefill cost. Diagnosis and measurements:
+// https://github.com/ollama/ollama/pull/18070; a user report of the same
+// failure: https://github.com/ollama/ollama/issues/18369.
+//
+// Both spellings are gated because general.architecture names the
+// converter's model class, not the checkpoint. Ollama's library Qwen2.5-VL
+// models read "qwen25vl", but llama.cpp's converter writes "qwen2vl" for
+// Qwen2-VL, Qwen2.5-VL and Qwen2.5-Omni alike, so a self-converted
+// Qwen2.5-VL GGUF arrives here as "qwen2vl" with a qwen2.5vl_merger
+// projector. mtmd builds both projector types with the same graph
+// (mtmd_graph_qwen2vl), so genuine Qwen2-VL runs the same fp16-accumulate
+// GEMMs and is gated with it.
+//
+// An operator-set GGML_CUDA_CUBLAS_COMPUTE_TYPE always wins: without this
+// guard SetupLlamaServerCommandEnv would overwrite the inherited value with
+// ours, and =f16 is the way to reproduce stock behavior.
+func applyArchServerEnvs(serverEnvs map[string]string, modelArch string) {
+	switch modelArch {
+	case "qwen2vl", "qwen25vl":
+		if _, ok := os.LookupEnv(ggmlCublasComputeTypeEnv); !ok {
+			serverEnvs[ggmlCublasComputeTypeEnv] = "f32"
+		}
+	}
 }
 
 func imageTokenServerArgs(modelArch string) []string {
