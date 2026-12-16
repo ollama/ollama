@@ -3221,7 +3221,7 @@ paths:
         content: |
           Translations default to English. Set `to_language` to translate into another language.
 
-          Translations use the same response formats and streaming events as [audio transcriptions](/api/audio-transcriptions). In a non-streaming `verbose_json` response, `task` is `translate` and `language` is the output language.
+          Translations use the same response formats and streaming events as [audio transcriptions](/api/audio-transcriptions).
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-translations
