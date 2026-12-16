@@ -311,6 +311,15 @@ func (c *RotatingKVCache) Free() {
 
 func (c *RotatingKVCache) Offset() int { return c.offset }
 
+// OrderedWindow is how many of the newest positions a query attends when
+// View returns the rows oldest first, and 0 when the buffer can be a ring.
+func (c *RotatingKVCache) OrderedWindow() int {
+	if !c.ordered {
+		return 0
+	}
+	return c.maxSize
+}
+
 func (c *RotatingKVCache) PrepareSnapshots(offsets []int) { c.snapshots.prepare(c.offset, offsets) }
 func (c *RotatingKVCache) TakeSnapshots() []Snapshot      { return c.snapshots.take() }
 

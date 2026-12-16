@@ -85,10 +85,10 @@ func runRaggedVerify(t *mlxtest.T, m model.Model, tok *tokenizer.Tokenizer, case
 	}
 	var outcomes []draftOutcome
 	if shared {
-		outcomes = r.acceptDrafts(rounds)
+		outcomes = r.acceptDrafts(rounds, 0)
 	} else {
 		for _, round := range rounds {
-			outcomes = append(outcomes, r.acceptDrafts([]draftRound{round})...)
+			outcomes = append(outcomes, r.acceptDrafts([]draftRound{round}, 0)...)
 		}
 	}
 	out := make([]raggedOutcome, len(rounds))

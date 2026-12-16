@@ -70,11 +70,138 @@ type dflashDraftSession struct {
 	// blockOutstanding tracks the proposal's scheduled rollback point, which
 	// commitBlock has to drain even when it needs no rewind.
 	blockOutstanding bool
+
+	// ahead is the next proposal, drafted behind the verification that
+	// decides its context.
+	ahead *dflashAhead
+	// verified is every row of the lone verification whose accepted rows are
+	// all that is pending, or nil.
+	verified *mlx.Array
+}
+
+var _ aheadSession = (*dflashDraftSession)(nil)
+
+// dflashAheadModel is a block draft that can propose before the host knows
+// how many of the verified rows were accepted.
+type dflashAheadModel interface {
+	ForwardAhead(b *batch.Batch, count *mlx.Array, caches []cache.Layer) (hidden *mlx.Array, keys, values []*mlx.Array)
+	CommitContext(offset, rows int, keys, values []*mlx.Array, caches []cache.Layer)
+}
+
+// dflashVerifiedModel drafts after a verification from every row it
+// verified, as a block drafted ahead does.
+type dflashVerifiedModel interface {
+	ForwardVerified(b *batch.Batch, rows int, caches []cache.Layer) *mlx.Array
+}
+
+// dflashAhead is a proposal built on a verification's unread outcome.
+type dflashAhead struct {
+	scope      *mlx.Scope
+	candidates *draftCandidates
+	// keys and values are every layer's context rows for the verified rows;
+	// count of them were accepted, and current is the token after them.
+	keys, values   []*mlx.Array
+	count, current *mlx.Array
+	position, n    int
+	// draws spans the proposal's place in the seeded RNG stream, which it
+	// takes only on adoption.
+	draws [2]uint64
+}
+
+func (a *dflashAhead) arrays() []*mlx.Array {
+	arrays := append(a.candidates.Arrays(), a.count, a.current)
+	return append(append(arrays, a.keys...), a.values...)
+}
+
+// proposeAhead drafts the next round's block from a verification still on
+// the device. features are every verified row's taps; the accepted prefix,
+// which the host has not read, masks them and picks the token the block
+// follows. The GPU then runs the proposal right behind the verification
+// instead of idling while the host reads the outcome and builds it. n is the
+// next round's draft count and cut its confidence cut. It returns the
+// proposal's count and token, queued before its draft so adoption reads them
+// without waiting for it, and the draft's arrays; nils when the round cannot
+// take the path.
+func (d *dflashDraftSession) proposeAhead(features, accepted, residual, bonus *mlx.Array, position, n int, cut bool) (outcome, drafted []*mlx.Array) {
+	d.dropAhead()
+	spec := d.drafter.spec
+	draft, ok := spec.draft.(dflashAheadModel)
+	if !ok || d.pendingCount != 0 || d.ctxOffset != position || features.Dim(0) != 1 {
+		return nil, nil
+	}
+	n = min(n, d.drafter.blockSize-1)
+	d.commitBlock()
+	// The first rejected draft's place is how many were accepted.
+	one := mlx.FromValues([]int32{1}, 1)
+	rejected := one.Subtract(mlx.Flatten(accepted).AsType(mlx.DTypeInt32))
+	keep := rejected.Concatenate(0, one).Argmax(0, false).AsType(mlx.DTypeInt32).Reshape(1)
+	count := keep.Add(one)
+	current := mlx.Flatten(residual).Concatenate(0, mlx.Flatten(bonus)).AsType(mlx.DTypeInt32).TakeAxis(keep, 0)
+	mlx.AsyncEval(count, current)
+	hidden, keys, values := draft.ForwardAhead(d.block(current, features, position, n), count, cache.Layers(spec.draftKV))
+	if hidden == nil {
+		return nil, nil
+	}
+	// The proposal's draws are provisional: a dropped proposal leaves the
+	// seeded stream where drafting after the verification would find it.
+	sampler, slot := spec.r.Sampler, spec.slotID
+	from := sampler.RandomPosition(slot)
+	candidates := d.selectBlock(hidden, current, n)
+	to := sampler.RandomPosition(slot)
+	sampler.SetRandomPosition(slot, from)
+	if cut && candidates.dist.IDs != nil && candidates.dist.Probs != nil {
+		candidates.chosen = chosenProbsGraph(candidates)
+	}
+	d.ahead = &dflashAhead{candidates: candidates, keys: keys, values: values, count: count, current: current, position: position, n: n, draws: [2]uint64{from, to}}
+	return []*mlx.Array{count, current}, d.ahead.arrays()
+}
+
+// holdAhead keeps the proposal's arrays past the round that built them.
+func (d *dflashDraftSession) holdAhead() {
+	if d.ahead != nil && d.ahead.scope == nil {
+		d.ahead.scope = mlx.NewScope()
+		d.ahead.scope.Attach(d.ahead.arrays()...)
+	}
+}
+
+func (d *dflashDraftSession) dropAhead() {
+	if d.ahead != nil {
+		d.ahead.scope.Close()
+		d.ahead = nil
+	}
+}
+
+// adoptAhead returns the proposal drafted behind the last verification when
+// the round it assumed is the one that happened: the same accepted rows, the
+// same next token, the same block, and no draw from the seeded stream since.
+// Its context rows then go to the caches and its draws to the stream.
+func (d *dflashDraftSession) adoptAhead(current *mlx.Array, n int) *draftCandidates {
+	a := d.ahead
+	if a == nil || a.scope == nil {
+		return nil
+	}
+	spec := d.drafter.spec
+	sampler, slot := spec.r.Sampler, spec.slotID
+	if n != a.n || d.ctxOffset != a.position || d.blockOutstanding || sampler.RandomPosition(slot) != a.draws[0] ||
+		d.pendingCount != int(a.count.Int()) || a.current.Int() != current.Int() {
+		d.dropAhead()
+		return nil
+	}
+	rows := d.pendingCount
+	d.ahead = nil
+	sampler.SetRandomPosition(slot, a.draws[1])
+	spec.draft.(dflashAheadModel).CommitContext(d.ctxOffset, rows, a.keys, a.values, cache.Layers(spec.draftKV))
+	d.dropPending()
+	// The caller owns the proposal as it owns one drafted the usual way.
+	a.scope.Detach(a.candidates.Arrays()...)
+	a.scope.Close()
+	return a.candidates
 }
 
 // committed ignores the media manifest: a context row derives from the
 // target hidden at its slot, which already carries any image content.
 func (d *dflashDraftSession) committed(tokens, features *mlx.Array, position int, _ []batch.MediaItem) {
+	d.verified = nil
 	n := tokens.Dim(1)
 	// Skip leading rows the session already has (a restored prefix). A run
 	// that starts past the frontier would leave a gap, which is a bug.
@@ -96,6 +223,19 @@ func (d *dflashDraftSession) committed(tokens, features *mlx.Array, position int
 	}
 }
 
+// committedVerified is committed for a lone verification's accepted rows,
+// with every row it verified. While those rows are all that is pending, the
+// next block projects every verified row and keeps the accepted ones, as a
+// block drafted ahead does, so drafting ahead or after gives the same bits.
+func (d *dflashDraftSession) committedVerified(tokens, features, verified *mlx.Array, position int) {
+	fresh := d.pendingCount == 0 && d.ctxOffset == position
+	d.committed(tokens, features, position, nil)
+	if fresh && d.pendingCount == tokens.Dim(1) && verified.Dim(0) == 1 {
+		d.pending.Attach(verified)
+		d.verified = verified
+	}
+}
+
 // settle writes buffered rows through, leveling the draft caches with the
 // target's; next is unused.
 func (d *dflashDraftSession) settle(_ *mlx.Array) {
@@ -103,6 +243,7 @@ func (d *dflashDraftSession) settle(_ *mlx.Array) {
 }
 
 func (d *dflashDraftSession) close() {
+	d.dropAhead()
 	d.flush()
 }
 
@@ -112,12 +253,16 @@ func (d *dflashDraftSession) takePending() *mlx.Array {
 		return nil
 	}
 	features := mlx.Concatenate(d.pendingFeatures, 1)
+	d.dropPending()
+	return features
+}
+
+// dropPending advances ctxOffset past the buffered rows and releases them.
+func (d *dflashDraftSession) dropPending() {
 	d.pending.Close()
-	d.pending = nil
-	d.pendingFeatures = nil
+	d.pending, d.pendingFeatures, d.verified = nil, nil, nil
 	d.ctxOffset += d.pendingCount
 	d.pendingCount = 0
-	return features
 }
 
 // commitBlock rewinds the round's block out of the draft caches; the caches
@@ -169,9 +314,15 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	if n <= 0 || d.ctxOffset+d.pendingCount == 0 {
 		return nil
 	}
+	if adopted := d.adoptAhead(current, n); adopted != nil {
+		return adopted
+	}
 	var candidates *draftCandidates
 	mlx.ScopedArrays(func() []*mlx.Array {
-		hidden, _ := spec.draft.Forward(d.prepareBlock(current, n), cache.Layers(spec.targets), cache.Layers(spec.draftKV))
+		hidden := d.forwardVerified(current, n)
+		if hidden == nil {
+			hidden, _ = spec.draft.Forward(d.prepareBlock(current, n), cache.Layers(spec.targets), cache.Layers(spec.draftKV))
+		}
 		// The GPU runs the draft layer while the host builds the head and
 		// the selection.
 		mlx.AsyncEval(hidden)
@@ -181,8 +332,26 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	return candidates
 }
 
-func (d *dflashDraftSession) prepareBlock(current *mlx.Array, n int) *batch.Batch {
+// forwardVerified drafts the block from every row of the verification whose
+// accepted rows are pending, writing those rows, or returns nil.
+func (d *dflashDraftSession) forwardVerified(current *mlx.Array, n int) *mlx.Array {
+	spec := d.drafter.spec
+	draft, ok := spec.draft.(dflashVerifiedModel)
+	if !ok || d.verified == nil {
+		return nil
+	}
+	d.dropAhead()
 	d.commitBlock()
+	hidden := draft.ForwardVerified(d.block(current, d.verified, d.ctxOffset, n), d.pendingCount, cache.Layers(spec.draftKV))
+	if hidden != nil {
+		d.dropPending()
+	}
+	return hidden
+}
+
+// block is the draft input for n drafts after current, with context
+// features at position.
+func (d *dflashDraftSession) block(current, features *mlx.Array, position, n int) *batch.Batch {
 	// Changing the mask count changes a bidirectional draft's predictions.
 	// An adaptive selector consumes a prefix after the full draft forward.
 	if d.drafter.spec.depth.block {
@@ -192,15 +361,20 @@ func (d *dflashDraftSession) prepareBlock(current *mlx.Array, n int) *batch.Batc
 	for i := range masks {
 		masks[i] = d.drafter.maskToken
 	}
-	offset := d.ctxOffset
-	features := d.takePending()
-	b := &batch.Batch{
+	return &batch.Batch{
 		InputIDs:     current.ExpandDims(-1).Concatenate(1, mlx.FromValues(masks, 1, n)),
-		SeqOffsets:   []int32{int32(offset)},
+		SeqOffsets:   []int32{int32(position)},
 		SeqQueryLens: []int32{int32(n + 1)},
 		Hidden:       features,
 		Layout:       d.layout,
 	}
+}
+
+func (d *dflashDraftSession) prepareBlock(current *mlx.Array, n int) *batch.Batch {
+	d.dropAhead()
+	d.commitBlock()
+	offset := d.ctxOffset
+	b := d.block(current, d.takePending(), offset, n)
 	scheduleSpeculation(d.drafter.spec.draftKV, d.ctxOffset, 1)
 	d.blockOutstanding = true
 	return b

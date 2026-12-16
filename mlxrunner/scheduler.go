@@ -1151,6 +1151,14 @@ type heldEmit struct {
 // consumed but undelivered.
 func (s *batchScheduler) verifyPending() []heldEmit {
 	var held []heldEmit
+	// With other requests in the batch, the next tick drafts them together
+	// and would discard a block drafted behind one verification.
+	requests := 0
+	for _, slot := range s.slots {
+		if slot != nil && slot.request != nil && !slot.request.finished {
+			requests++
+		}
+	}
 	verify := func(g specGroup) (complete bool) {
 		defer g.scope.Close()
 		var live specGroup
@@ -1172,7 +1180,12 @@ func (s *batchScheduler) verifyPending() []heldEmit {
 			return
 		}
 		cutRounds(live.rounds)
-		outcomes := s.r.acceptDrafts(live.rounds)
+		remaining := 0
+		if requests == 1 {
+			out := live.slots[0].request.output
+			remaining = out.limit - out.generated
+		}
+		outcomes := s.r.acceptDrafts(live.rounds, remaining)
 		for i, out := range outcomes {
 			slot := live.slots[i]
 			d := slot.request.decoder.(*speculativeDecoder)
