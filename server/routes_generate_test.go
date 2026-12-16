@@ -619,6 +619,54 @@ func TestChatHandlerTemplateEnvUsesRenderedRoute(t *testing.T) {
 	}
 }
 
+func TestChatHandlerFallbackParserKeepsTextAndToolCalls(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+	t.Setenv("OLLAMA_GO_TEMPLATE", "1")
+
+	const content = "Let me check the weather. "
+	mock := mockRunner{CompletionResponse: llm.CompletionResponse{
+		Content:    content + `<tool_call>{"name":"get_weather","arguments":{"location":"Paris"}}</tool_call>`,
+		Done:       true,
+		DoneReason: llm.DoneReasonStop,
+	}}
+	s := newServerWithMockRunner(t, &mock)
+	createMinimalGGUFModel(t, s, "tagged-tools", nil, `{{if .Tools}}{{.Tools}}{{end}}
+{{range .Messages}}{{.Content}}{{if .ToolCalls}}<tool_call>{{range .ToolCalls}}{"name":"{{.Function.Name}}","arguments":{{.Function.Arguments}}}{{end}}</tool_call>{{end}}{{end}}`, nil)
+
+	for _, tt := range []struct {
+		name   string
+		stream bool
+	}{{"streaming", true}, {"non-streaming", false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := createRequest(t, s.ChatHandler, api.ChatRequest{
+				Model:    "tagged-tools",
+				Messages: []api.Message{{Role: "user", Content: "Weather in Paris?"}},
+				Tools:    getTestTools()[:1],
+				Stream:   &tt.stream,
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+			}
+			var response api.ChatResponse
+			if err := json.NewDecoder(w.Body).Decode(&response); err != nil {
+				t.Fatal(err)
+			}
+			if got := response.Message.Content; got != content {
+				t.Errorf("content = %q, want %q", got, content)
+			}
+			calls := response.Message.ToolCalls
+			if len(calls) != 1 || calls[0].ID == "" || calls[0].Function.Name != "get_weather" {
+				t.Fatalf("tool calls = %+v, want a get_weather call with an ID", calls)
+			}
+			if got, _ := calls[0].Function.Arguments.Get("location"); got != "Paris" {
+				t.Errorf("location = %v, want Paris", got)
+			}
+		})
+	}
+}
+
 func TestChatHandlerHarmonyPreservesStructuralTokens(t *testing.T) {
 	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
 	t.Setenv("OLLAMA_GO_TEMPLATE", "")
