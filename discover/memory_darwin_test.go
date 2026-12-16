@@ -81,7 +81,8 @@ func TestSwapOutPressureIsReportedOnce(t *testing.T) {
 		{100, 200, 0},  // Existing pressure is baseline, not a new event.
 		{110, 200, 10}, // Compression increased without swapping.
 		{105, 230, 30}, // Swapping can rise even as compression falls.
-		{115, 240, 20}, // Both signals can rise between samples.
+		{112, 233, 7},  // Compression grew more than swap-outs.
+		{115, 240, 7},  // Swap-outs grew more than compression.
 		{115, 240, 0},  // An unchanged sample must not replay pressure.
 		{100, 10, 0},   // A reset counter starts a new baseline.
 		{100, 17, 7},

@@ -22,7 +22,8 @@ func (m *memoryPlatform) Read() (MemoryHeadroom, error) {
 func (m *memoryPlatform) observePressure(compressed, swappedOut int64, pressure PressureLevel) int64 {
 	var growth int64
 	if m.observed && pressure >= PressureElevated {
-		growth = max(0, compressed-m.compressed) + max(0, swappedOut-m.swappedOut)
+		// Compression and swap-outs can reflect the same memory pressure.
+		growth = max(0, compressed-m.compressed, swappedOut-m.swappedOut)
 	}
 	// Advance both baselines even when pressure is normal so a later warning
 	// does not charge the runner for earlier activity.
