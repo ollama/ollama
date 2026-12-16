@@ -47,8 +47,8 @@ Optional:
   --qwen4-x90-dir <path>         Verified pair of ARM64 Qwen4 workers and qwen4-x90.json
   --mode <debug|release>         HAP build mode (default: debug)
   --cann-sdk <path>              CANN 9.3.0 Mobile SDK root (required when building from --models-src without prebuilt --omc-dir)
-  --omc-dir <path>               Directory containing prebuilt .omc blobs (skips Stage 0 if all 3 .omc exist)
-  --rebuild-omc                  Force recompilation of all 3 .omc blobs (ignores source-hash cache)
+  --omc-dir <path>               Directory containing prebuilt .omc blobs (skips Stage 0 if all 4 .omc exist)
+  --rebuild-omc                  Force recompilation of all 4 .omc blobs (ignores source-hash cache)
   --diagnostic-bundle            Build with com.hkrc.deviceprobe bundleName (for local diagnostic signing profiles)
   --with-llama-simple            Also build/bundle llama-simple example binary (off by default)
   --with-onboarding              Keep upstream first-run onboarding flow (skipped by default; opens main Chat+Sidebar directly)
@@ -148,7 +148,7 @@ if [[ -z "$PLUGIN_SO" ]]; then
     if [[ "$REBUILD_OMC" -eq 1 ]]; then
         NEED_OMC_BUILD=1
     else
-        for f in x90_qwen9b_prefill_prod.omc x90_qwen9b_decode_prod.omc x90_qwen9b_lmhead_prod.omc; do
+        for f in x90_qwen9b_prefill_prod.omc x90_qwen9b_decode_prod.omc x90_qwen9b_lmhead_prod.omc x90_qwen9b_vit_prod.omc; do
             if [[ ! -f "$OMC_DIR/$f" ]]; then
                 NEED_OMC_BUILD=1
                 break
@@ -161,7 +161,7 @@ if [[ -z "$PLUGIN_SO" ]]; then
             exit 2
         fi
         echo ""
-        echo "[Stage 0/5] Compiling 3 Kirin X90 Qwen3.5-9B production OMCs from AscendC source..."
+        echo "[Stage 0/5] Compiling 4 Kirin X90 Qwen3.5-9B production OMCs from AscendC source..."
         OMC_ARGS=(
             --cann-sdk "$CANN_SDK"
             --build-dir "$CACHE_DIR/omc-build"

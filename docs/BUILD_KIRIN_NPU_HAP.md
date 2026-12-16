@@ -12,7 +12,7 @@ Models 页面按需下载原版 GGUF。签发可本地安装的 `.app` 需要 26
 
 | 仓库 | 目标分支 | 职责 | 产出 |
 |---|---|---|---|
-| **ho-llama-models** | `main` | 麒麟 X90 9B Prefill/Decode/LMHead AscendC 融合算子、`.omc` 编译及自包含 NPU 插件 | `libllama-kirin-npu.so`（内嵌 3 个无权重 `.omc`） |
+| **ho-llama-models** | `main` | 麒麟 X90 9B Paged Prefill(>256K)/Batch Decode(Q4_K_M Asym)/LMHead/ViT AscendC 融合算子、`.omc` 编译及自包含 NPU 插件 | `libllama-kirin-npu.so`（内嵌 4 个无权重 `.omc`） |
 | **ho-llama.cpp** | `harmonyos` | `libllama` 鸿蒙 CPU 优化（双 ISA / KleidiAI BF16 / 物理核策略）与纯 C `dlopen` NPU 插件钩子 | 由 `ho-ollama` 驱动编译为 `libllama`、`llama-server/cli/bench/quantize` |
 | **ho-ollama** | `harmonyos` | Go 桌面前端与后台服务、ArkTS/NAPI HAP 壳、HNP 打包与构建流水线 | `ollama.hnp` 与完整 `ollama.hap` |
 
@@ -35,7 +35,7 @@ Models 页面按需下载原版 GGUF。签发可本地安装的 `.app` 需要 26
 3. **Node.js 22+（建议 24）与 npm**（编译 Ollama React 前端）。
 4. **JDK 17**（供 `hvigorw` 与 `app_packing_tool.jar` 使用）。
 5. **基础工具**：Git、Python 3.10+、CMake 3.16+、Ninja/Make。
-6. **CANN 9.3.0 Mobile SDK**（+ Python `onnx`）：从源码编译 `ho-llama-models` 的 3 个 `.omc` 时需要（`.omc` 属于编译产物，不入库）。如果团队内部通过制品库分发预编好的 `libllama-kirin-npu.so`，应用侧同学可直接传 `--kirin-npu-plugin <.so>`，无需安装 CANN SDK。
+6. **CANN 9.3.0 Mobile SDK**（+ Python `onnx`）：从源码编译 `ho-llama-models` 的 4 个 `.omc` 时需要（`.omc` 属于编译产物，不入库）。如果团队内部通过制品库分发预编好的 `libllama-kirin-npu.so`，应用侧同学可直接传 `--kirin-npu-plugin <.so>`，无需安装 CANN SDK。
 7. **外部签名证书 / DevEco Studio 签名工程**：仓库不包含任何私钥与证书；构建产出为未签名 `ollama.hap`，签名步骤见第 5 节。
 
 ---
@@ -81,12 +81,12 @@ chmod +x harmonyos/tools/build_kirin_npu_hap.sh
 ```bash
 cd /path/to/ho-llama-models
 
-# 1. 编译 3 个无权重 .omc（产物不入库，由源码编译生成）：
+# 1. 编译 4 个无权重 .omc（产物不入库，由源码编译生成）：
 python3 runtime/kirin_npu_plugin/build_omcs.py \
   --cann-sdk /path/to/cann-9.3.0 \
   --out-dir /tmp/kirin-build/omc
 
-# 2. 编译自包含 ARM64 插件（内嵌上述 3 个 .omc）：
+# 2. 编译自包含 ARM64 插件（内嵌上述 4 个 .omc）：
 ./runtime/kirin_npu_plugin/build_plugin.sh \
   --sdk /path/to/command-line-tools/sdk/default \
   --omc-dir /tmp/kirin-build/omc \

@@ -294,9 +294,14 @@ func prepareKirinNPUCacheForBlob(ctx context.Context, ggufPath string, fn func(a
 	}
 }
 
+func isKirinNPUPrepackMediaType(mediaType string) bool {
+	return mediaType == "application/vnd.ollama.image.model" ||
+		mediaType == "application/vnd.ollama.image.projector"
+}
+
 func prepareKirinNPUCacheForLayers(ctx context.Context, layers []manifest.Layer, fn func(api.ProgressResponse)) {
 	for _, layer := range layers {
-		if layer.MediaType != "application/vnd.ollama.image.model" || layer.Digest == "" {
+		if !isKirinNPUPrepackMediaType(layer.MediaType) || layer.Digest == "" {
 			continue
 		}
 		blobPath, err := manifest.BlobsPath(layer.Digest)
@@ -309,7 +314,7 @@ func prepareKirinNPUCacheForLayers(ctx context.Context, layers []manifest.Layer,
 
 func prepareKirinNPUCacheForModelLayers(ctx context.Context, layers []*modelLayer, fn func(api.ProgressResponse)) {
 	for _, layer := range layers {
-		if layer == nil || layer.MediaType != "application/vnd.ollama.image.model" || layer.Digest == "" {
+		if layer == nil || !isKirinNPUPrepackMediaType(layer.MediaType) || layer.Digest == "" {
 			continue
 		}
 		blobPath, err := manifest.BlobsPath(layer.Digest)
