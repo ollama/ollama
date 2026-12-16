@@ -4,8 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"slices"
 
+	"github.com/ollama/ollama/anthropic"
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/types/model"
@@ -18,23 +23,7 @@ func (s *Server) thinkingInputError(ctx context.Context, name string, inputErr e
 	}
 	var thinking *model.Thinking
 	if ref.Source == modelSourceCloud {
-		if disabled, _ := cloud.Status(); disabled {
-			return inputErr
-		}
-		cache := newModelShowCache()
-		if s.modelCaches != nil && s.modelCaches.show != nil {
-			cache = s.modelCaches.show
-		}
-		key := modelShowCloudKeyForModel(ref.Base, false)
-		info, ok := cache.getCloud(key)
-		if !ok {
-			info, err = cache.fetchCloudShow(ctx, ref.Base, false)
-			if err != nil {
-				return inputErr
-			}
-			cache.setCloud(key, info)
-		}
-		thinking = info.Thinking
+		thinking = s.cloudModelThinking(ctx, ref.Base)
 	} else if name, err := getExistingName(ref.Name); err == nil {
 		if m, err := GetModel(name.String()); err == nil {
 			thinking = m.Thinking()
@@ -45,6 +34,27 @@ func (s *Server) thinkingInputError(ctx context.Context, name string, inputErr e
 	}
 	values, _ := json.Marshal(thinking.Values)
 	return fmt.Errorf("%w; supported values: %s", inputErr, values)
+}
+
+func (s *Server) cloudModelThinking(ctx context.Context, name string) *model.Thinking {
+	if disabled, _ := cloud.Status(); disabled {
+		return nil
+	}
+	cache := newModelShowCache()
+	if s.modelCaches != nil && s.modelCaches.show != nil {
+		cache = s.modelCaches.show
+	}
+	key := modelShowCloudKeyForModel(name, false)
+	info, ok := cache.getCloud(key)
+	if !ok {
+		var err error
+		info, err = cache.fetchCloudShow(ctx, name, false)
+		if err != nil {
+			return nil
+		}
+		cache.setCloud(key, info)
+	}
+	return info.Thinking
 }
 
 // Exact template identities keep legacy metadata from leaking to custom templates.
@@ -109,7 +119,11 @@ func lookupThinking(name string) *model.Thinking {
 	if err != nil || ref.Source == modelSourceCloud {
 		return nil
 	}
-	canonical, err := getExistingName(ref.Name)
+	return lookupThinkingModel(ref.Name).genericThinking()
+}
+
+func lookupThinkingModel(name model.Name) *Model {
+	canonical, err := getExistingName(name)
 	if err != nil {
 		return nil
 	}
@@ -117,5 +131,53 @@ func lookupThinking(name string) *model.Thinking {
 	if err != nil {
 		return nil
 	}
+	return m
+}
+
+func (s *Server) lookupAnthropicThinking(ctx context.Context, req anthropic.MessagesRequest) *model.Thinking {
+	if req.Thinking == nil || req.Thinking.Type != "enabled" || req.OutputConfig == nil || req.OutputConfig.Effort == "" {
+		return lookupThinking(req.Model)
+	}
+	// Remote show responses omit the names that disable thinking.
+	switch req.OutputConfig.Effort {
+	case "none", "off":
+		return lookupThinking(req.Model)
+	}
+
+	ref, err := parseAndValidateModelRef(req.Model)
+	if err != nil {
+		return nil
+	}
+	if ref.Source == modelSourceCloud {
+		return s.cloudModelThinking(ctx, ref.Base)
+	}
+	m := lookupThinkingModel(ref.Name)
+	if m == nil {
+		return nil
+	}
+	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" && ref.Source != modelSourceLocal {
+		return installedRemoteThinking(ctx, m)
+	}
+	if shouldUseHarmony(m) {
+		return m.Thinking()
+	}
 	return m.genericThinking()
+}
+
+func installedRemoteThinking(ctx context.Context, m *Model) *model.Thinking {
+	if disabled, _ := cloud.Status(); disabled {
+		return nil
+	}
+	remoteURL, err := url.Parse(m.Config.RemoteHost)
+	if err != nil || !slices.Contains(envconfig.Remotes(), remoteURL.Hostname()) {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, modelShowCloudFetchTimeout)
+	defer cancel()
+	info, err := api.NewClient(remoteURL, http.DefaultClient).Show(ctx, &api.ShowRequest{Model: m.Config.RemoteModel})
+	if err != nil {
+		return nil
+	}
+	return info.Thinking
 }
