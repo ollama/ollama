@@ -1050,6 +1050,62 @@ func TestCheckpointRetentionPressure(t *testing.T) {
 	}
 }
 
+func TestPendingCheckpointSurvivesSoftEviction(t *testing.T) {
+	long := make([]int32, 64)
+	for i := range long {
+		long[i] = int32(100 + i)
+	}
+	for _, tc := range []struct {
+		name     string
+		incoming queuedRequest
+		dest     int
+	}{
+		{"maintenance", nil, -1},
+		{"admission", request{Tokens: long}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTransformerEnv()
+			pc := env.pc
+			defer pc.close()
+			simulateRequest(t, pc, []int32{1, 2, 3, 4, 5, 6, 7, 8}, []int32{20, 21})
+			offTip, offEpoch := pc.activePath[len(pc.activePath)-1], pc.epoch
+			simulateRequest(t, pc, []int32{11, 12, 13, 14, 15, 16, 17, 18}, []int32{30, 31})
+			onTip, onEpoch := pc.activePath[len(pc.activePath)-1], pc.epoch
+			simulateRequest(t, pc, long, []int32{200, 201})
+
+			pending := testRunnerCheckpoints(t.TempDir())
+			defer pending.close()
+			for _, q := range []*pendingCheckpoint{
+				{cache: pc, epoch: offEpoch, tip: offTip, end: offTip.endOffset, nodes: []*trieNode{offTip}, store: &checkpointCache{}, writeAfter: time.Now().Add(time.Hour)},
+				{cache: pc, epoch: onEpoch, tip: onTip, end: onTip.endOffset, nodes: []*trieNode{onTip}, store: &checkpointCache{}, writeAfter: time.Now().Add(time.Hour)},
+			} {
+				pending.pending = append(pending.pending, q)
+			}
+			s := &batchScheduler{r: &Runner{parallel: 1, checkpoints: pending}, slots: []*batchSlot{{cache: pc}}}
+			caches := []*prefixCache{pc}
+			preferred := s.matchingHistory(tc.incoming, tc.dest)
+			for evictColdHistory(caches, caches, preferred, true) {
+			}
+			for name, tip := range map[string]*trieNode{"think off": offTip, "think on": onTip} {
+				if !checkpointRetained(pc, tip) {
+					t.Fatalf("%s history was evicted before its pending checkpoint was written", name)
+				}
+			}
+			// Once the checkpoint is published, the resident branch is ordinary
+			// cold history and remains eligible for reclamation.
+			for _, q := range pending.pending {
+				q.nodes = nil
+			}
+			preferred = s.matchingHistory(tc.incoming, tc.dest)
+			for evictColdHistory(caches, caches, preferred, true) {
+			}
+			if checkpointRetained(pc, offTip) || checkpointRetained(pc, onTip) {
+				t.Fatal("published checkpoint kept resident history after reclamation")
+			}
+		})
+	}
+}
+
 func TestCheckpointWarningPrunesOldHistory(t *testing.T) {
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
