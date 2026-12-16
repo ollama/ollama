@@ -52,8 +52,10 @@ func TestNemotronLimits(t *testing.T) {
 	}{
 		{"score", `[` + strings.Repeat("0,", 255) + `0]`, true},
 		{"score", `[` + strings.Repeat("0,", 256) + `0]`, false},
-		{"choice", `{"x":1}`, false}, {"choice", `{"":0,"x":1}`, false},
-		{"noul", `{"yes":true}`, false}, {"noul", `{"false":null}`, true},
+		{"choice", `{"x":1}`, false},
+		{"choice", `{"":0,"x":1}`, false},
+		{"noul", `{"yes":true}`, false},
+		{"noul", `{"false":null}`, true},
 	} {
 		q := Question{Type: tc.kind, Instructions: json.RawMessage(`"q"`), Criteria: json.RawMessage(tc.criteria)}
 		if _, err := NemotronChoices(q); (err == nil) != tc.valid {

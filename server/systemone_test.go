@@ -561,9 +561,7 @@ func TestSystemOneHandlerCloudPassthrough(t *testing.T) {
 }
 
 func TestNemotronMetadataBounded(t *testing.T) {
-	for _, file := range []string{"decision.json", "decision_template.jinja"} {
-		if !isSafetensorsMetadataFile(file) {
-			t.Errorf("no size limit for %s", file)
-		}
+	if !isSafetensorsMetadataFile("decision.json") {
+		t.Error("no size limit for decision.json")
 	}
 }

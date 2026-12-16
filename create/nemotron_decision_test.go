@@ -26,24 +26,15 @@ func TestNemotronDecisionImport(t *testing.T) {
         "llama_4_scaling_beta":0.1,"mscale":1,"mscale_all_dim":1},
         "architectures":["NemotronForDecision"]
     }`)
-	template, err := os.ReadFile("testdata/nemotron_decision_template.jinja")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for file, data := range map[string][]byte{
-		"decision_template.jinja": template,
-		"decision.json": []byte(`{
+	if err := os.WriteFile(filepath.Join(dir, "decision.json"), []byte(`{
         "decision_attention_layout":"state_sees_own_question","max_input_tokens":131072,
         "max_questions":512,"max_candidates_per_read":1024,
         "readout_token_id":100,"state_end_token_id":101,
         "noul_options":["false","true"],
         "temperature":{"choice":1,"score":1,"noul":1},
         "labels":{"choice":["A","B"],"score":["A","B"],"noul":["A","B"]}
-    }`),
-	} {
-		if err := os.WriteFile(filepath.Join(dir, file), data, 0600); err != nil {
-			t.Fatal(err)
-		}
+    }`), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
 		st.NewTensorDataFromBytes("lm_head.weight", "BF16", []int32{2, 2}, make([]byte, 8)),
@@ -52,8 +43,8 @@ func TestNemotronDecisionImport(t *testing.T) {
 		t.Error("unregistered decision model")
 	}
 	names, err := SafetensorsConfigFiles(dir)
-	if err != nil || !slices.Contains(names, "decision_template.jinja") {
-		t.Errorf("missing template for remote create: %v %v", names, err)
+	if err != nil || !slices.Contains(names, "decision.json") {
+		t.Errorf("missing decision metadata for remote create: %v %v", names, err)
 	}
 	store := newCaptureStore()
 	var info ManifestInfo
@@ -82,12 +73,7 @@ func TestNemotronDecisionRejectsIncompatibleMetadata(t *testing.T) {
 			t.Errorf("accepted incompatible overrides: %+v", tt)
 		}
 	}
-	for _, file := range []string{"decision.json", "decision_template.jinja"} {
-		if err := os.WriteFile(filepath.Join(dir, file), []byte("{}"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := nemotronDecisionConfig(Inventory{Dir: dir, RawConfig: json.RawMessage(`{}`)}); err == nil || !strings.Contains(err.Error(), "decision_template.jinja") {
-		t.Fatalf("expected rejection of unknown template, got %v", err)
+	if _, err := nemotronDecisionConfig(Inventory{Dir: dir}); err == nil || !strings.Contains(err.Error(), "decision.json") {
+		t.Fatalf("expected missing decision.json, got %v", err)
 	}
 }
