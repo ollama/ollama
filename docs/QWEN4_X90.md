@@ -6,7 +6,7 @@
 
 ## 通过 USB 安装 HDC 调试预览版
 
-1. 从 [Qwen4 HDC 预览版](https://github.com/hkrc-agents/ho-ollama/releases/tag/v0.2.0-harmonyos-arm64-hdc.1)
+1. 从 [Qwen4 HDC 预览版](https://github.com/hkrc-agents/ho-ollama/releases/tag/hdc-v0.2.0-harmonyos-arm64.1)
    下载 **Ollama-X90-HDC.zip**，用同页的 `SHA256SUMS.txt` 核对文件并解压。
    工程内已包含完整的未签名 HAP，无需额外下载 HNP、算子或模型。
 2. 在开发电脑上用 DevEco Studio 26.0.1 Release 打开 `OllamaDebug`，
@@ -16,6 +16,9 @@
 3. 选择 `entry` 和目标设备并运行 Debug。也可以构建已签名的 HAP 后，在工程根目录执行
    `hdc install -r entry/build/default/outputs/default/entry-default-signed.hap`。
    工程通过仓库的 SignHap 钩子校验并签发内置的完整 HAP。请保管好本地签名文件。
+
+升级时请沿用原来的应用包名和签名，直接覆盖安装。已下载到应用内的完整模型可继续使用。
+如果系统提示签名不兼容，请先核对签名和数据备份，避免卸载后丢失模型或对话记录。
 
 如果出现安装错误 9568407，请先排查其他演示应用是否已占用 `ollama` 等公共命令。
 确认冲突应用及数据备份后再处理，避免手动删除系统目录中的链接。
@@ -27,7 +30,8 @@
 2. 下载期间请保留 Models 页面，等待两片 GGUF 全部下载并通过 SHA-256 校验。
    如果切换页面或网络中断导致下载暂停，请回到 Models 页面点 **Resume download**。
    客户端会检查已下载的部分并从断点继续。
-3. 在新对话的模型选择框选中 **qwen4:35b**，发送“你好”。首次加载需要在
+3. 若这是首次下载的本地模型，客户端将自动选中 **qwen4:35b**。
+   否则请在新对话的模型选择框手动选中它，发送“你好”。首次加载需要在
    本机准备运行时权重，耗时高于模型已就绪时的首字时延。
    之后可直接继续对话。
 
