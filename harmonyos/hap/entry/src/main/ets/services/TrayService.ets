@@ -78,6 +78,9 @@ export class TrayService {
       try {
         await context.showAbility();
       } catch (error) {
+        // Only a minimized window has an alternate restore path. Otherwise
+        // roll back its focus state and fail the pending inference admission.
+        if (TrayService.status !== window.WindowStatusType.MINIMIZE) throw new Error(String(error));
         hilog.warn(0, 'OllamaTray', 'showPassive showAbility fallback: %{public}s', String(error));
       }
       if (TrayService.status === window.WindowStatusType.MINIMIZE) await main.restore();

@@ -9,13 +9,22 @@ async function run(fail) {
  const calls=[], store=new Map(); let focusable=true;
  const main={getWindowProperties:()=>({focusable}),setWindowFocusable:async v=>{focusable=v;calls.push(['focusable',v]);},
  show:async()=>calls.push(['show'])};
- const ctx={exports:{},AppStorage:{get:k=>store.get(k),setOrCreate:(k,v)=>store.set(k,v)},
+ const ctx={exports:{},hilog:{warn:()=>{}},AppStorage:{get:k=>store.get(k),setOrCreate:(k,v)=>store.set(k,v)},
  window:{WindowStatusType:{UNDEFINED:0,MINIMIZE:1}}};vm.runInNewContext(code,ctx);
  const stage={getMainWindowSync:()=>main};
  const context={showAbility:async()=>{calls.push(['ability']);if(fail)throw Error('show failed');}};
  if(fail) {
   await assert.rejects(ctx.exports.TrayService.showPassive(stage,context),/show failed/);
   assert.strictEqual(focusable,true);assert.strictEqual(store.get('passiveInferenceWindow'),false);
+  const tray=ctx.exports.TrayService;
+  tray.status=ctx.window.WindowStatusType.MINIMIZE;
+  main.restore=async()=>{throw Error('restore failed');};
+  await assert.rejects(tray.showPassive(stage,context),/restore failed/);
+  assert.strictEqual(focusable,true);assert.strictEqual(store.get('passiveInferenceWindow'),false);
+  main.restore=async()=>calls.push(['restore']);
+  await tray.showPassive(stage,context);
+  assert.deepStrictEqual(calls.slice(-2),[['ability'],['restore']]);
+  assert.strictEqual(focusable,false);assert.strictEqual(store.get('passiveInferenceWindow'),true);
  } else {
   await ctx.exports.TrayService.showPassive(stage,context);
   assert.strictEqual(focusable,false);assert.strictEqual(store.get('passiveInferenceWindow'),true);
