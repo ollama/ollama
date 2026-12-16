@@ -48,6 +48,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/contextlength"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -329,7 +330,7 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 
 	if !s.launch.config.ContextShift || !req.Shift {
-		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: contextlength.PromptTooLongMessage}
 	}
 
 	nKeep := req.Options.NumKeep
@@ -364,7 +365,7 @@ func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
 func noShiftNumPredict(numPredict, numCtx, promptTokens int) (int, error) {
 	remaining := numCtx - promptTokens
 	if remaining <= 0 {
-		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: contextlength.PromptTooLongMessage}
 	}
 	if numPredict < 0 || numPredict > remaining {
 		return remaining, nil
@@ -2715,8 +2716,6 @@ func extractLlamaServerErrorMessage(body []byte) string {
 
 	return ""
 }
-
-const promptTooLongMessage = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
 
 func isEmbeddingInputLimitError(errMsg string) bool {
 	msg := strings.ToLower(errMsg)

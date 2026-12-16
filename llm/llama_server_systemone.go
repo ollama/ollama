@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/contextlength"
 )
 
 func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json.RawMessage, images []api.ImageData) (answers, usage json.RawMessage, err error) {
@@ -61,7 +62,7 @@ func (s *llamaServerRunner) SystemOne(ctx context.Context, state, questions json
 		// Decision models that read a whole prompt in one batch run with a batch
 		// as large as the context, so outgrowing it means outgrowing the context.
 		if strings.Contains(msg, "physical batch size") {
-			return nil, nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+			return nil, nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: contextlength.PromptTooLongMessage}
 		}
 		return nil, nil, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: msg}
 	}
