@@ -33,7 +33,8 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 		return model.ConfigV2{}, err
 	}
 
-	var parserName, rendererName, sourceDecisionRenderer string
+	config := model.ConfigV2{ModelFormat: "safetensors"}
+	var parserName, rendererName, sourceDecisionRenderer, sourceDecisionName string
 	var decisionModel, decisionVision bool
 	switch cfg.Architecture() {
 	case "Qwen3_5Model":
@@ -53,11 +54,17 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 			rendererName = "d3"
 		}
 		sourceDecisionRenderer = rendererName
+		sourceDecisionName = "Qwen3.5 decision models"
 		decisionModel = true
 		decisionVision = cfg.VisionConfig != nil
-	case "ClefForDecision":
+	case "ClefForDecision", "Clef2ForDecision":
 		rendererName, decisionModel = "clef", true
 		decisionVision = cfg.VisionConfig != nil
+		if cfg.Architecture() == "Clef2ForDecision" {
+			sourceDecisionRenderer = rendererName
+			sourceDecisionName = "Clef 2 imports"
+			config.ModelFamily = "clef2"
+		}
 	case "StrandsDeciderForDecision":
 		rendererName, decisionModel = "strands", true
 	case "KevForDecision":
@@ -87,8 +94,8 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 	if rendererOverride != "" {
 		rendererName = rendererOverride
 	}
-	if cfg.Architecture() == "Qwen3_5Model" && (rendererName != sourceDecisionRenderer || parserName != "") {
-		return model.ConfigV2{}, fmt.Errorf("Qwen3.5 decision models require renderer %q and no parser (got renderer %q, parser %q)", sourceDecisionRenderer, rendererName, parserName)
+	if sourceDecisionRenderer != "" && (rendererName != sourceDecisionRenderer || parserName != "") {
+		return model.ConfigV2{}, fmt.Errorf("%s require renderer %q and no parser (got renderer %q, parser %q)", sourceDecisionName, sourceDecisionRenderer, rendererName, parserName)
 	}
 
 	var capabilities []string
@@ -119,13 +126,10 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 		return model.ConfigV2{}, err
 	}
 
-	config := model.ConfigV2{
-		ModelFormat:        "safetensors",
-		Parser:             parserName,
-		Renderer:           rendererName,
-		Capabilities:       capabilities,
-		GenerationDefaults: generationDefaults,
-	}
+	config.Parser = parserName
+	config.Renderer = rendererName
+	config.Capabilities = capabilities
+	config.GenerationDefaults = generationDefaults
 	return config, nil
 }
 
