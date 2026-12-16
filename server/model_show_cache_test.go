@@ -470,6 +470,29 @@ func TestModelShowCacheCloudDisabledDoesNotServeStale(t *testing.T) {
 	}
 }
 
+func TestModelShowCacheRetriesExpiredThinkingMiss(t *testing.T) {
+	cache := newModelShowCache()
+	key := remoteThinkingKey{Host: "http://127.0.0.1", Model: "test"}
+	if got := cache.getRemoteThinking(t.Context(), key, func(context.Context) (*modelpkg.Thinking, error) {
+		return nil, errors.New("temporarily unavailable")
+	}); got != nil {
+		t.Fatalf("failed discovery returned %#v", got)
+	}
+
+	cache.mu.Lock()
+	entry := cache.remoteThinking[key]
+	entry.expires = time.Now().Add(-time.Second)
+	cache.remoteThinking[key] = entry
+	cache.mu.Unlock()
+
+	got := cache.getRemoteThinking(t.Context(), key, func(context.Context) (*modelpkg.Thinking, error) {
+		return &modelpkg.Thinking{Values: []any{false, "low", "high"}, Default: "high"}, nil
+	})
+	if !got.Supports("low") {
+		t.Fatalf("expected refreshed thinking levels after expiry, got %#v", got)
+	}
+}
+
 func createShowCacheModel(t *testing.T, name string, kv map[string]any) {
 	t.Helper()
 	_, digest := createBinFile(t, kv, nil)

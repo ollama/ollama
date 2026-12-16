@@ -40,21 +40,26 @@ func (s *Server) cloudModelThinking(ctx context.Context, name string) *model.Thi
 	if disabled, _ := cloud.Status(); disabled {
 		return nil
 	}
-	cache := newModelShowCache()
-	if s.modelCaches != nil && s.modelCaches.show != nil {
-		cache = s.modelCaches.show
-	}
+	cache := s.thinkingShowCache()
 	key := modelShowCloudKeyForModel(name, false)
-	info, ok := cache.getCloud(key)
-	if !ok {
-		var err error
-		info, err = cache.fetchCloudShow(ctx, name, false)
+	if info, ok := cache.getCloud(key); ok {
+		return info.Thinking
+	}
+	return cache.getRemoteThinking(ctx, remoteThinkingKey{Model: key.Model}, func(ctx context.Context) (*model.Thinking, error) {
+		info, err := cache.fetchCloudShow(ctx, key.Model, false)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		cache.setCloud(key, info)
+		return info.Thinking, nil
+	})
+}
+
+func (s *Server) thinkingShowCache() *modelShowCache {
+	if s.modelCaches != nil && s.modelCaches.show != nil {
+		return s.modelCaches.show
 	}
-	return info.Thinking
+	return newModelShowCache()
 }
 
 // Exact template identities keep legacy metadata from leaking to custom templates.
@@ -138,7 +143,8 @@ func (s *Server) lookupAnthropicThinking(ctx context.Context, req anthropic.Mess
 	if req.Thinking == nil || req.Thinking.Type != "enabled" || req.OutputConfig == nil || req.OutputConfig.Effort == "" {
 		return lookupThinking(req.Model)
 	}
-	// Remote show responses omit the names that disable thinking.
+	// Remote show responses omit Thinking.Disabled. These are the disabled
+	// effort names advertised by Ollama renderers.
 	switch req.OutputConfig.Effort {
 	case "none", "off":
 		return lookupThinking(req.Model)
@@ -156,7 +162,7 @@ func (s *Server) lookupAnthropicThinking(ctx context.Context, req anthropic.Mess
 		return nil
 	}
 	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" && ref.Source != modelSourceLocal {
-		return installedRemoteThinking(ctx, m)
+		return s.installedRemoteThinking(ctx, m)
 	}
 	if shouldUseHarmony(m) {
 		return m.Thinking()
@@ -164,7 +170,7 @@ func (s *Server) lookupAnthropicThinking(ctx context.Context, req anthropic.Mess
 	return m.genericThinking()
 }
 
-func installedRemoteThinking(ctx context.Context, m *Model) *model.Thinking {
+func (s *Server) installedRemoteThinking(ctx context.Context, m *Model) *model.Thinking {
 	if disabled, _ := cloud.Status(); disabled {
 		return nil
 	}
@@ -173,11 +179,11 @@ func installedRemoteThinking(ctx context.Context, m *Model) *model.Thinking {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, modelShowCloudFetchTimeout)
-	defer cancel()
-	info, err := api.NewClient(remoteURL, http.DefaultClient).Show(ctx, &api.ShowRequest{Model: m.Config.RemoteModel})
-	if err != nil {
-		return nil
-	}
-	return info.Thinking
+	return s.thinkingShowCache().getRemoteThinking(ctx, remoteThinkingKey{Host: remoteURL.String(), Model: m.Config.RemoteModel}, func(ctx context.Context) (*model.Thinking, error) {
+		info, err := api.NewClient(remoteURL, http.DefaultClient).Show(ctx, &api.ShowRequest{Model: m.Config.RemoteModel})
+		if err != nil {
+			return nil, err
+		}
+		return info.Thinking, nil
+	})
 }
