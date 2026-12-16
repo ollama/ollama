@@ -2646,7 +2646,7 @@ paths:
         href: /api/openai-chat-completions
         metadata:
           title: Create an OpenAI-compatible chat completion
-          sidebarTitle: Create a chat completion
+          sidebarTitle: Chat Completions
       x-codeSamples:
         - lang: bash
           label: "Local chat"
@@ -2894,7 +2894,7 @@ paths:
         href: /api/openai-completions
         metadata:
           title: Create an OpenAI-compatible text completion
-          sidebarTitle: Create a text completion
+          sidebarTitle: Text Completions
       x-codeSamples:
         - lang: bash
           label: "Local completion"
@@ -2990,7 +2990,7 @@ paths:
         href: /api/openai-responses
         metadata:
           title: Create an OpenAI-compatible response
-          sidebarTitle: Create a response
+          sidebarTitle: Responses
       x-codeSamples:
         - lang: bash
           label: "Local text prompt"
@@ -3202,7 +3202,7 @@ paths:
         content: |
           For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
-          sidebarTitle: Generate from a prompt
+          sidebarTitle: Run a prompt
         href: /api/generate
       x-codeSamples:
         - lang: bash
@@ -3346,7 +3346,7 @@ paths:
         content: |
           For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
-          sidebarTitle: Chat
+          sidebarTitle: Chat with a model
         href: /api/chat
       x-codeSamples:
         - lang: bash
