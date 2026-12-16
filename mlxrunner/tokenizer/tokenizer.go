@@ -42,6 +42,7 @@ type Tokenizer struct {
 	normalizeNFC           bool
 	normalizeSpaces        bool
 	ignoreMerges           bool
+	nativeRankCount        int
 	metaspace              *metaspace
 }
 

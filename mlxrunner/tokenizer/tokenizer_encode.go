@@ -70,9 +70,25 @@ func (t *Tokenizer) appendEncodedChunk(ids []int32, c encodeChunk) []int32 {
 	return t.encodeChunkInto(c.text, ids)
 }
 
+// EncodeLiteral preserves added-token boundaries but encodes the text in
+// each span with ordinary BPE instead of substituting an added-token ID.
+func (t *Tokenizer) EncodeLiteral(s string) []int32 {
+	parts := t.splitAddedTokens(s)
+	for i, part := range parts {
+		if part.isSpecial {
+			// The matcher returns the dictionary spelling, not its normalized key.
+			parts[i] = encodeChunk{text: t.normalize(part.text)}
+		}
+	}
+	return t.encodeParts(parts, len(s), false)
+}
+
 // Encode tokenizes text to token IDs.
-// Parallel encoding is used only for very large inputs with enough chunks per worker.
 func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
+	return t.encodeParts(t.splitAddedTokens(s), len(s), addBOS)
+}
+
+func (t *Tokenizer) splitAddedTokens(s string) []encodeChunk {
 	// Match normalized=false tokens first so normalization cannot change their
 	// identity. Normalized tokens match anywhere in the remaining text, before
 	// pretokenizer prefixes are inserted.
@@ -93,6 +109,10 @@ func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
 		}
 		parts = normalized
 	}
+	return parts
+}
+
+func (t *Tokenizer) encodeParts(parts []encodeChunk, inputBytes int, addBOS bool) []int32 {
 	if t.metaspace != nil {
 		for i, part := range parts {
 			if part.isSpecial {
@@ -107,7 +127,7 @@ func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
 	}
 
 	// Fast path: encode sequentially without materializing chunk slices.
-	if len(s) < encodeParallelMinInputBytes || runtime.GOMAXPROCS(0) == 1 {
+	if inputBytes < encodeParallelMinInputBytes || runtime.GOMAXPROCS(0) == 1 {
 		var ids []int32
 		for _, part := range parts {
 			if part.isSpecial {

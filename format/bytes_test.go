@@ -1,6 +1,7 @@
 package format
 
 import (
+	"strconv"
 	"testing"
 )
 
@@ -88,4 +89,55 @@ func TestHumanBytes2(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseBytes(t *testing.T) {
+	for _, tt := range []struct {
+		input string
+		want  int64
+	}{
+		{"0", 0},
+		{"123456", 123456},
+		{"20GiB", 20 << 30},
+		{"1.5 GiB", 3 << 29},
+		{"2gb", 2000000000},
+		{"1KiB", 1024},
+		{"1.25 MB", 1250000},
+		{"1TB", 1000000000000},
+		{"1TiB", 1 << 40},
+		{"9223372036854775807", 9223372036854775807},
+	} {
+		t.Run(tt.input, func(t *testing.T) {
+			got, err := ParseBytes(tt.input)
+			if err != nil || got != tt.want {
+				t.Fatalf("ParseBytes(%q) = %d, %v; want %d", tt.input, got, err, tt.want)
+			}
+		})
+	}
+	for _, value := range []string{"", "GiB", "-1", "NaN", "Inf", "10%", "1e3", "1/2GiB", "0.1B", "9223372036854775808", "8388608TiB", "1..0GiB"} {
+		t.Run(value, func(t *testing.T) {
+			if got, err := ParseBytes(value); err == nil {
+				t.Fatalf("accepted %q as %d", value, got)
+			}
+		})
+	}
+}
+
+func FuzzParseBytes(f *testing.F) {
+	for _, seed := range []string{"0", "20GiB", "1.5 GiB", "1.1B", "9223372036854775807", "-1", "10%"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		n, err := ParseBytes(input)
+		if err != nil {
+			return
+		}
+		if n < 0 {
+			t.Fatalf("negative byte count: %d", n)
+		}
+		got, err := ParseBytes(strconv.FormatInt(n, 10))
+		if err != nil || got != n {
+			t.Fatalf("byte round trip: got %d, %v; want %d", got, err, n)
+		}
+	})
 }

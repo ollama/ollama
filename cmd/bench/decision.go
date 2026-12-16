@@ -292,10 +292,7 @@ func writeDecisionSummary(out io.Writer, model string, samples []decisionSample,
 	}
 	slices.Sort(durations)
 	if len(durations) > 0 {
-		percentile := func(p float64) float64 {
-			return float64(durations[int(math.Ceil(p*float64(len(durations))))-1]) / float64(time.Millisecond)
-		}
-		s.P50, s.P95, s.P99 = percentile(.5), percentile(.95), percentile(.99)
+		s.P50, s.P95, s.P99 = nearestRankMS(durations, .5), nearestRankMS(durations, .95), nearestRankMS(durations, .99)
 	}
 	data, _ := json.Marshal(s)
 	fmt.Fprintln(out, string(data))

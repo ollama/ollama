@@ -62,6 +62,37 @@ func TestFromChatRequest_Basic(t *testing.T) {
 	}
 }
 
+func TestFromChatRequest_MaxCompletionTokens(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		fields string
+		want   any
+	}{
+		{name: "omitted"},
+		{name: "modern field", fields: `,"max_completion_tokens":1`, want: 1},
+		{name: "legacy field", fields: `,"max_tokens":12`, want: 12},
+		{name: "both fields", fields: `,"max_tokens":12,"max_completion_tokens":1`, want: 1},
+		{name: "null", fields: `,"max_tokens":12,"max_completion_tokens":null`, want: 12},
+		{name: "nonpositive modern value alone", fields: `,"max_completion_tokens":0`},
+		{name: "nonpositive modern value", fields: `,"max_tokens":12,"max_completion_tokens":0`, want: 12},
+		{name: "legacy sentinel", fields: `,"max_tokens":-1,"max_completion_tokens":-1`, want: -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var req ChatCompletionRequest
+			if err := json.Unmarshal([]byte(`{"messages":[{"role":"user","content":"Hello"}]`+tt.fields+`}`), &req); err != nil {
+				t.Fatal(err)
+			}
+			chat, err := FromChatRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := chat.Options["num_predict"]; got != tt.want {
+				t.Fatalf("num_predict = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFromChatRequest_ReasoningEffort(t *testing.T) {
 	effort := func(s string) *string { return &s }
 

@@ -61,6 +61,9 @@ func ParserForName(name string) Parser {
 		p = &Qwen3Parser{hasThinkingSupport: true, defaultThinking: true}
 	case "qwen3.5":
 		p = &Qwen35Parser{}
+	case "qwen4":
+		// qwen4 answers into the same open think block and XML tool markup
+		p = &Qwen35Parser{closedThinkPrefill: true}
 	case "ornith":
 		p = &Qwen35Parser{}
 	case "qwen3-coder":
@@ -79,6 +82,8 @@ func ParserForName(name string) Parser {
 		return &CogitoParser{}
 	case "deepseek3":
 		return &DeepSeek3Parser{hasThinkingSupport: true}
+	case "deepseek-v41":
+		return &DeepSeekV41Parser{}
 	case "olmo3":
 		return &Olmo3Parser{}
 	case "olmo3-think":

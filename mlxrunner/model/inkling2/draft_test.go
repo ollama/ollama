@@ -1,6 +1,8 @@
 package inkling2
 
 import (
+	"fmt"
+	"math"
 	"slices"
 	"testing"
 
@@ -10,6 +12,73 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
+
+func TestDraftFeatureBatchSnapshotOwnsRow(t *testing.T) {
+	for _, real := range []int{8, 4} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("real=%d", real), func(t *mlxtest.T) {
+			const rows, tokens, width, keep = 8, 8, 8192, 3
+			rowBytes := 2 * real * width * 4
+			mlx.DefaultStream().Synchronize()
+			mlx.ClearCache()
+			baseline := mlx.ActiveMemory()
+			var snapshot cache.Snapshot
+			defer func() {
+				if snapshot != nil {
+					snapshot.Close()
+				}
+			}()
+			mlx.Scoped(func() {
+				c := &draftFeatureBatch{rows: make([]cache.Cache, rows), lengths: make([]int, rows)}
+				b := &batch.Batch{
+					InputIDs:   mlx.Zeros(mlx.DTypeInt32, rows, tokens),
+					SeqOffsets: make([]int32, rows), SeqQueryLens: make([]int32, rows),
+				}
+				data := make([]float32, rows*tokens*width)
+				for i := range rows {
+					c.rows[i] = cache.NewRotatingKVCache(1)
+					defer c.rows[i].Free()
+					c.lengths[i], b.SeqQueryLens[i] = tokens, tokens
+					for j := range tokens {
+						for k := range width {
+							data[(i*tokens+j)*width+k] = float32(i*tokens + j + 1)
+						}
+					}
+				}
+				c.lengths[keep] = real
+				features := mlx.FromValues(data, rows, 1, tokens, width)
+				c.Update(b, features, features)
+				mlx.Eval(c.State()...)
+				if offset := c.rows[keep].Offset(); offset != real {
+					t.Fatalf("feature cache offset %d, want %d", offset, real)
+				}
+				snapshot = c.rows[keep].Snapshot(0)
+			})
+			mlx.DefaultStream().Synchronize()
+			mlx.ClearCache()
+			// A multi-row update retains the real incoming features until its
+			// next write, as in the serial cache. It must not retain its peers.
+			if retained := mlx.ActiveMemory() - baseline; retained > rowBytes+64*1024 {
+				t.Fatalf("one %d-byte feature row retains %d bytes after all owners are freed", rowBytes, retained)
+			}
+			if got := snapshot.Size(); got != rowBytes {
+				t.Fatalf("snapshot accounts for %d bytes, want %d real feature bytes", got, rowBytes)
+			}
+			mlx.Scoped(func() {
+				restored := cache.NewRotatingKVCache(1)
+				defer restored.Free()
+				if !restored.Restore(snapshot, real) {
+					t.Fatal("could not restore the surviving feature cache")
+				}
+				last := restored.View(&batch.Batch{SeqOffsets: []int32{int32(real)}, SeqQueryLens: []int32{1}}).V()
+				for i, value := range last.Floats() {
+					if want := float32(keep*tokens + real); value != want {
+						t.Fatalf("feature %d = %g, want last real feature %g", i, value, want)
+					}
+				}
+			})
+		})
+	}
+}
 
 func TestDraftEmbedsAnchorWithTargetNorm(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
@@ -49,14 +118,15 @@ func TestDraftBlockKeepsFullPrecedingWindow(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
 			const bf16 = mlx.DTypeBFloat16
-			zero := nn.NewLinear(mlx.Zeros(bf16, 2, 2), nil)
-			identity := nn.NewLinear(mlx.FromValues([]float32{1, 0, 0, 1}, 2, 2).AsType(bf16), nil)
+			zero := mlx.Zeros(bf16, 2, 2)
+			identity := mlx.FromValues([]float32{1, 0, 0, 1}, 2, 2).AsType(bf16)
 			norm := mlx.FromValues([]float32{1, 1}, 2).AsType(bf16)
 			d := &draft{
 				config: draftConfig{Window: 2, Heads: 1, KVHeads: 1, HeadDim: 2, RopeTheta: 10000, Epsilon: 1e-6},
 				Layers: []draftLayer{{
 					local: true, InputNorm: norm, FfNorm: norm, QueryNorm: norm, KeyNorm: norm,
-					Query: zero, Key: zero, Value: zero, AttentionOutput: identity, Gate: zero, Up: zero, Down: zero,
+					QKV: newDraftProjection(0, zero, zero, zero), Output: newDraftProjection(0, identity),
+					GateUp: newDraftProjection(0, zero, zero), Down: newDraftProjection(0, zero),
 				}},
 			}
 			states := d.NewCaches()
@@ -104,11 +174,12 @@ func TestDraftRoundsCorrectedScoresToBF16(t *testing.T) {
 		mlx.Scoped(func() {
 			const bf16 = mlx.DTypeBFloat16
 			d := &draft{
-				config:    draftConfig{Width: 1, StateWidth: 1},
-				target:    &targetModel{config: textConfig{LogitCap: 30}},
-				Previous:  nn.NewEmbedding(mlx.Zeros(bf16, 2, 1)),
-				Recurrent: nn.NewLinear(mlx.Zeros(bf16, 3, 4), nil),
-				Folded:    nn.NewLinear(mlx.Zeros(bf16, 2, 1), mlx.FromValues([]float32{0, 1.0 / 256}, 2).AsType(bf16)),
+				config:     draftConfig{Width: 1, StateWidth: 1},
+				Previous:   nn.NewEmbedding(mlx.Zeros(bf16, 2, 1)),
+				Recurrent:  nn.NewLinear(mlx.Zeros(bf16, 3, 4), nil),
+				Folded:     newDraftProjection(0, mlx.Zeros(bf16, 2, 1)),
+				FoldedBias: mlx.FromValues([]float32{0, 1.0 / 256}, 2).AsType(bf16),
+				correct:    compiledCorrection(30, 0),
 			}
 			hidden := mlx.Zeros(bf16, 1, 1, 2)
 			base := mlx.FromValues([]float32{2, 2}, 1, 1, 2).AsType(bf16)
@@ -129,6 +200,31 @@ func TestDraftRoundsCorrectedScoresToBF16(t *testing.T) {
 			}
 			if got := tokens.Ints(); !slices.Equal(got, []int32{0}) {
 				t.Errorf("greedy token = %v, want [0]", got)
+			}
+		})
+	})
+}
+
+func TestDraftRestrictsProposalCandidates(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			const bf16 = mlx.DTypeBFloat16
+			d := &draft{
+				config:     draftConfig{Width: 1, StateWidth: 1},
+				Previous:   nn.NewEmbedding(mlx.Zeros(bf16, 3, 1)),
+				Recurrent:  nn.NewLinear(mlx.Zeros(bf16, 3, 4), nil),
+				Folded:     newDraftProjection(0, mlx.Zeros(bf16, 3, 1)),
+				FoldedBias: mlx.Zeros(bf16, 3),
+				correct:    compiledCorrection(30, 0.1),
+			}
+			// ln 0.1 = -2.30: token 1 sits 1 below the best and stays, token 2 sits 3 below and drops.
+			base := mlx.FromValues([]float32{2, 1, -1}, 1, 1, 3).AsType(bf16)
+			_, _, scores := d.Select(mlx.Zeros(bf16, 1, 1, 2), base, mlx.FromValues([]int32{0}, 1), func(_, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+				return scores.Argmax(-1, false).AsType(mlx.DTypeInt32), scores.AsType(mlx.DTypeFloat32)
+			})
+			got := scores.Floats()
+			if got[0] != 2 || got[1] != 1 || !math.IsInf(float64(got[2]), -1) {
+				t.Errorf("restricted scores = %v, want [2 1 -Inf]", got)
 			}
 		})
 	})
