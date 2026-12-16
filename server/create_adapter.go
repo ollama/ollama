@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/mlxrunner/model/inkling2"
 	"github.com/ollama/ollama/mlxrunner/model/lora"
 	"github.com/ollama/ollama/types/model"
 )
@@ -27,7 +28,7 @@ func peftLayers(base []*modelLayer, cfg model.ConfigV2, files map[string]string)
 	if err != nil {
 		return nil, err
 	}
-	layout, err := lora.ModelLayout(raw)
+	layout, err := inkling2.ParseAdapterLayout(raw)
 	if err != nil {
 		return nil, err
 	}

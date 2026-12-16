@@ -3,6 +3,7 @@ package inkling2
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -14,9 +15,48 @@ import (
 
 func TestLoRALayoutRejectsMissingLoop(t *testing.T) {
 	config := fmt.Sprintf(`{"architectures":[%q],"text_config":%s}`, loopArchitecture, smallTextConfig)
-	if _, err := lora.ModelLayout([]byte(config)); err == nil {
+	if _, err := ParseAdapterLayout([]byte(config)); err == nil {
 		t.Fatal("accepted a looped architecture without loop_config")
 	}
+}
+
+func TestLoRAVerificationMatchesDecode(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			const width, rank, output = 2304, 16, 128
+			rng := rand.New(rand.NewPCG(23, 42))
+			weights := func(rows, columns int) *mlx.Array {
+				values := make([]float32, rows*columns)
+				for i := range values {
+					values[i] = rng.Float32() - 0.5
+				}
+				return mlx.FromValues(values, rows, columns)
+			}
+			input := weights(shortTargetRows, width).AsType(mlx.DTypeBFloat16)
+			a := weights(rank, width).Transpose(1, 0)
+			b := weights(output, rank).Transpose(1, 0)
+			m := targetModel{
+				Output:   nn.NewLinear(mlx.Zeros(mlx.DTypeFloat32, output, width), nil),
+				headLoRA: &lora.Factors{AT: a, BT: b, Scale: 2},
+			}
+			expert := &lora.Factors{AT: a, BT: b.ExpandDims(0), Scale: 2}
+			// The same token must get the same logits and routed update
+			// whether decoded alone or followed by draft proposals.
+			var logits, routed []float32
+			for n := 1; n <= shortTargetRows; n++ {
+				x := input.Slice(mlx.Slice(0, n), mlx.Slice())
+				head := m.Unembed(x.Reshape(1, n, width)).Floats()[:output]
+				delta := addExpert(mlx.FromValue(float32(0)), x.Reshape(n, 1, 1, width), mlx.Zeros(mlx.DTypeInt32, n, 1), expert).Floats()[:output]
+				if n == 1 {
+					logits, routed = head, delta
+					continue
+				}
+				if !slices.Equal(logits, head) || !slices.Equal(routed, delta) {
+					t.Errorf("verification width %d changed LoRA results (head=%t expert=%t)", n, !slices.Equal(logits, head), !slices.Equal(routed, delta))
+				}
+			}
+		})
+	})
 }
 
 func TestLoRAExpertRoutes(t *testing.T) {

@@ -51,7 +51,9 @@ func (r *Runner) scoreHandler(w http.ResponseWriter, req *http.Request) {
 
 func (r *Runner) score(ctx context.Context, input llm.ScoreRequest) (llm.ScoreResponse, error) {
 	if scorer, ok := r.Model.(model.Scorer); ok {
-		return scorer.Score(ctx, input, r.forwardHidden)
+		return scorer.Score(ctx, input, func(ctx context.Context, p *model.PreparedRequest, segments []model.Segment, consume func(*mlx.Array) error) (int, error) {
+			return r.forwardHidden(ctx, input.Adapter, p, segments, func(_ model.Model, h *mlx.Array) error { return consume(h) })
+		})
 	}
 	var result llm.ScoreResponse
 	badRequest := func(format string, args ...any) (llm.ScoreResponse, error) {
@@ -122,29 +124,23 @@ func (r *Runner) scoreRows(ctx context.Context, ref manifest.AdapterRef, rows []
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		var evaluation *evaluationState
-		err := r.scheduleEvaluation(ctx, ref, row.tokens, nil, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
-			view := slot.runner(r)
-			p := r.openEvaluation(slot, &model.PreparedRequest{Tokens: row.tokens, ScorePrefix: prefix}, nil, func(hidden *mlx.Array) error {
-				last := hidden.Slice(mlx.Slice(), mlx.Slice(len(row.tokens)-1, len(row.tokens)), mlx.Slice())
-				ids := mlx.FromValues(row.candidates, len(row.candidates))
-				var selected *mlx.Array
-				if m, ok := view.Model.(candidateUnembedder); ok {
-					selected = m.UnembedCandidates(last, ids)
-				} else {
-					selected = view.Model.Unembed(last).Reshape(-1).TakeAxis(ids, 0)
-				}
-				result[i] = selected.AsType(mlx.DTypeFloat32).Floats()
-				return nil
-			}, peers...)
-			p.keepScratch = true
-			evaluation = p
-			return p, nil
+		input := &model.PreparedRequest{Tokens: row.tokens, ScorePrefix: prefix}
+		restored, err := r.forwardHidden(ctx, ref, input, nil, func(target model.Model, hidden *mlx.Array) error {
+			last := hidden.Slice(mlx.Slice(), mlx.Slice(len(row.tokens)-1, len(row.tokens)), mlx.Slice())
+			ids := mlx.FromValues(row.candidates, len(row.candidates))
+			var selected *mlx.Array
+			if m, ok := target.(candidateUnembedder); ok {
+				selected = m.UnembedCandidates(last, ids)
+			} else {
+				selected = target.Unembed(last).Reshape(-1).TakeAxis(ids, 0)
+			}
+			result[i] = selected.AsType(mlx.DTypeFloat32).Floats()
+			return nil
 		})
 		if err != nil {
 			return nil, 0, err
 		}
-		cached += evaluation.cached
+		cached += restored
 	}
 	return result, cached, ctx.Err()
 }

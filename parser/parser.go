@@ -24,6 +24,7 @@ import (
 	"golang.org/x/text/transform"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -314,15 +315,13 @@ func fileDigestMap(path string) (map[string]string, error) {
 	return fl, nil
 }
 
-// Hash only the two exported PEFT files. As with model directories, a
-// symlink inside an adapter must resolve within the selected directory.
 func adapterDigestMap(dir string) (map[string]string, error) {
 	root, err := canonicalLocalPath(dir)
 	if err != nil {
 		return nil, err
 	}
 	files := make(map[string]string, 2)
-	for _, name := range []string{"adapter_config.json", "adapter_model.safetensors"} {
+	for _, name := range []string{manifest.AdapterConfigName, manifest.AdapterWeightsName} {
 		path := filepath.Join(root, name)
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {

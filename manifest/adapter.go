@@ -32,33 +32,16 @@ func (m *Manifest) AdapterSize() int64 {
 	return 0
 }
 
-// The original PEFT importer used ordinary JSON for the config. Recognize
-// that form only alongside separate PEFT weights, since native architectures
-// such as AutoTrust also use adapter_config.json as a base-model input.
-func (m *Manifest) usesLegacyPEFTConfig() bool {
-	hasWeights := false
+func (m *Manifest) Adapter() (AdapterRef, error) {
+	var ref AdapterRef
 	for _, l := range m.Layers {
 		switch l.MediaType {
 		case MediaTypePEFTConfig:
-			return false
-		case MediaTypePEFTAdapter:
-			hasWeights = true
-		}
-	}
-	return hasWeights
-}
-
-func (m *Manifest) Adapter() (AdapterRef, error) {
-	var ref AdapterRef
-	legacy := m.usesLegacyPEFTConfig()
-	for _, l := range m.Layers {
-		switch {
-		case l.MediaType == MediaTypePEFTConfig || legacy && l.MediaType == MediaTypeImageJSON && l.Name == AdapterConfigName:
 			if ref.Config != "" {
 				return ref, fmt.Errorf("duplicate adapter config")
 			}
 			ref.Config = l.Digest
-		case l.MediaType == MediaTypePEFTAdapter:
+		case MediaTypePEFTAdapter:
 			if ref.Weights != "" {
 				return ref, fmt.Errorf("multiple PEFT adapters are unsupported")
 			}
@@ -77,9 +60,8 @@ func (m *Manifest) MLXBaseKey(draft *model.Draft) string {
 	h := sha256.New()
 	enc := json.NewEncoder(h)
 	_ = enc.Encode(draft)
-	legacy := m.usesLegacyPEFTConfig()
 	for _, l := range m.Layers {
-		if l.MediaType == MediaTypeImageTensor || l.MediaType == MediaTypeImageJSON && !(legacy && l.Name == AdapterConfigName) {
+		if l.MediaType == MediaTypeImageTensor || l.MediaType == MediaTypeImageJSON {
 			_ = enc.Encode([3]string{l.MediaType, l.Name, l.Digest})
 		}
 	}

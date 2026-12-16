@@ -323,7 +323,7 @@ func (r *scoreTestRunner) scoreHiddenRow(ctx context.Context, input *model.Prepa
 	var cached int
 	err := r.run(func() error {
 		var err error
-		cached, err = r.forwardHidden(ctx, input, segments, func(h *mlx.Array) error {
+		cached, err = r.forwardHidden(ctx, r.adapterRef(), input, segments, func(_ model.Model, h *mlx.Array) error {
 			hidden = h.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice())
 			return nil
 		})

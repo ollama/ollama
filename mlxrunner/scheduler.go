@@ -441,8 +441,7 @@ func (s *batchScheduler) admit(pending queuedRequest) bool {
 	return true
 }
 
-// Generation prefers the longest local match; other requests use the first
-// available slot. A completed response still draining to its reader is busy.
+// Prefer the longest prefix for this adapter, then an empty slot, then eviction.
 func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 	var keys []uint32
 	req, generation := pending.(request)
@@ -450,18 +449,19 @@ func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 		keys = effectiveKeyTokens(req.Tokens, req.MediaItems)
 	}
 	ref := requestAdapter(pending)
-	best, bestMatch := -1, -3
+	best, bestMatch, fallback := -1, -1, -1
 	for i, slot := range s.slots {
 		if slot != nil && slot.busy() {
 			continue
 		}
-		matched := 0
 		if slot.adapterRef() != ref {
-			matched = -2
-			if slot == nil {
-				matched = -1
+			if fallback == -1 || slot == nil && s.slots[fallback] != nil {
+				fallback = i
 			}
-		} else if len(keys) > 0 && slot != nil && slot.cache != nil && slot.cache.root != nil {
+			continue
+		}
+		matched := 0
+		if len(keys) > 0 && slot != nil && slot.cache != nil && slot.cache.root != nil {
 			plan := slot.cache.prefillPlan(len(req.Tokens), req.MediaItems)
 			_, matched = findBestMatch(slot.cache.root, plan.tag(slot.cache.key(keys)))
 			matched = plan.restoreOffset(matched)
@@ -469,6 +469,9 @@ func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 		if matched > bestMatch {
 			best, bestMatch = i, matched
 		}
+	}
+	if best == -1 {
+		return fallback
 	}
 	return best
 }
@@ -488,17 +491,18 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 	if slot.cache == nil {
 		targets := r.Model.NewCaches()
 		var draft []cache.Cache
-		if r.spec != nil {
-			draft = newDraftCaches(r.spec.draft)
+		if s.r.spec != nil {
+			draft = newDraftCaches(s.r.spec.draft)
 		}
 		slot.targets = targets
 		slot.cache = newPrefixCache(slices.Concat(targets, draft))
 		slot.cache.adapter = slot.adapterRef()
 		_, slot.cache.alignPrefill = r.Model.(snapshotAlignedPrefill)
 		slot.cache.limitBytes = s.r.snapshotLimit()
-		if r.spec != nil {
-			slot.speculation = newSpeculation(r, slot.id, r.spec.draft, targets, draft)
-			slot.cache.draftLookahead = r.cache.draftLookahead
+		if s.r.spec != nil {
+			// The draft is shared. The slot's target verifies its proposals.
+			slot.speculation = newSpeculation(r, slot.id, s.r.spec.draft, targets, draft)
+			slot.cache.draftLookahead = s.r.cache.draftLookahead
 		}
 		s.slots[best] = slot
 	}
@@ -884,7 +888,7 @@ func (s *batchScheduler) step() bool {
 	}
 	var ready []*batchSlot
 	active := 0
-	hasGrounding := false
+	hasIndividualRows := false
 	for _, slot := range s.slots {
 		if slot == nil || slot.request == nil || slot.request.finished {
 			continue
@@ -902,8 +906,8 @@ func (s *batchScheduler) step() bool {
 				continue
 			}
 			ready = append(ready, slot)
-			if _, ok := slot.request.decoder.(*groundingDecoder); ok {
-				hasGrounding = true
+			if slot.decodeIndividually() {
+				hasIndividualRows = true
 			}
 		}
 	}
@@ -912,8 +916,8 @@ func (s *batchScheduler) step() bool {
 		return progressed
 	}
 	var err error
-	if hasGrounding {
-		err = s.decodeWithGrounding(ready, active)
+	if hasIndividualRows {
+		err = s.decodeMixed(ready, active)
 	} else {
 		err = s.decode(ready, active)
 	}
@@ -959,20 +963,25 @@ func (s *batchScheduler) deliver(h heldEmit) {
 	}
 }
 
-// decodeWithGrounding advances grounding rows individually before ordinary rows.
+func (slot *batchSlot) decodeIndividually() bool {
+	_, grounding := slot.request.decoder.(*groundingDecoder)
+	return grounding || slot.adapter != nil
+}
+
 // Keep ready intact so the caller can fail the complete cohort on an error.
-func (s *batchScheduler) decodeWithGrounding(ready []*batchSlot, active int) error {
+func (s *batchScheduler) decodeMixed(ready []*batchSlot, active int) error {
 	ordinary := make([]*batchSlot, 0, len(ready))
 	for _, slot := range ready {
-		if d, ok := slot.request.decoder.(*groundingDecoder); ok {
+		if slot.decodeIndividually() {
 			s.drafting.interrupt()
-			results, err := d.next(slot.request.output.limit - slot.request.output.generated)
+			req := slot.request
+			results, err := req.decoder.next(req.output.limit - req.output.generated)
 			s.emit(slot, results, err)
 		} else {
 			ordinary = append(ordinary, slot)
 		}
 	}
-	if len(ordinary) == 0 {
+	if len(ordinary) == 0 && len(s.pending) == 0 {
 		s.drafting.reset()
 		return nil
 	}

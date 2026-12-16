@@ -102,14 +102,16 @@ func (s *batchScheduler) stepEvaluation(slot *batchSlot) {
 // forwardHidden evaluates the input and consumes its hidden states on the MLX
 // worker. No MLX array crosses back to the handler. Cacheless models consume whole rows;
 // causal models retain prefix reuse and yield between prompt chunks.
-func (r *Runner) forwardHidden(ctx context.Context, input *model.PreparedRequest, segments []model.Segment, consume func(*mlx.Array) error) (int, error) {
+func (r *Runner) forwardHidden(ctx context.Context, ref manifest.AdapterRef, input *model.PreparedRequest, segments []model.Segment, consume func(model.Model, *mlx.Array) error) (int, error) {
 	items, err := bindItems(input, segments)
 	if err != nil {
 		return 0, err
 	}
 	var evaluation *evaluationState
-	err = r.scheduleEvaluation(ctx, manifest.AdapterRef{}, input.Tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
-		p := r.openEvaluation(slot, input, items, consume, peers...)
+	err = r.scheduleEvaluation(ctx, ref, input.Tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
+		p := r.openEvaluation(slot, input, items, func(hidden *mlx.Array) error {
+			return consume(slot.runner(r).Model, hidden)
+		}, peers...)
 		p.keepScratch = true
 		evaluation = p
 		return p, nil

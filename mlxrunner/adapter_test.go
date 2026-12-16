@@ -1,9 +1,7 @@
 package mlxrunner
 
 import (
-	"context"
 	"fmt"
-	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -15,12 +13,40 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/batch"
-	"github.com/ollama/ollama/mlxrunner/model/qwen3"
+	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/lora"
 	"github.com/ollama/ollama/mlxrunner/sample"
 )
 
-// Each token embeds to e0. The value adapter maps e0 to a different axis
-// before it enters KV, so borrowing another adapter's prefix changes logits.
+// Reading the first cached value makes a prefix borrowed from another adapter
+// change every subsequent prediction.
+type adapterTestModel struct {
+	schedulingModel
+	value *lora.Factors
+}
+
+func (m *adapterTestModel) AdapterLayout() lora.Layout {
+	return lora.Layout{"value": {Input: 1, Output: mtpTestVocab}}
+}
+
+func (m *adapterTestModel) WithAdapter(f map[string]*lora.Factors) model.Model {
+	view := *m
+	view.value = f["value"]
+	return &view
+}
+
+func (m *adapterTestModel) Forward(b *batch.Batch, cs []cache.Layer) (*mlx.Array, *mlx.Array) {
+	n := int32(b.InputIDs.Dim(1))
+	x := mlx.BroadcastTo(mlx.FromValue(float32(1)), 1, n, 1)
+	base := mlx.FromValues([]float32{1, 0, 0, 0, 0, 0, 0, 0}, 1, 1, mtpTestVocab)
+	values := m.value.Add(mlx.BroadcastTo(base, 1, n, mtpTestVocab), x)
+	history := cs[0].(cache.Attention).Update(b, x.ExpandDims(1), values.ExpandDims(1))
+	first := history.V().Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, 1), mlx.Slice()).Squeeze(1)
+	out := mlx.BroadcastTo(first, 1, n, mtpTestVocab)
+	return out, out
+}
+
 func TestLoRARequestIsolation(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	dir := t.TempDir()
@@ -28,38 +54,10 @@ func TestLoRARequestIsolation(t *testing.T) {
 	ctx := t.Context()
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
-			const width = 32
-			const vocab = 8
-			const eps = 1e-6
 			tok := newTestTokenizer(t, []int32{7})
-			m := &qwen3.Model{Config: &qwen3.Config{HiddenSize: width, HeadDim: width, NumAttentionHeads: 1, NumKeyValueHeads: 1, NumHiddenLayers: 1, IntermediateSize: width, VocabSize: vocab, RMSNormEps: eps, QKNormEps: eps, Scale: float32(1 / math.Sqrt(width)), RopeTheta: 10000}, Layers: make([]*qwen3.Layer, 1)}
-			embed, head := make([]float32, vocab*width), make([]float32, vocab*width)
-			for i := range vocab {
-				embed[i*width] = 1
-			}
-			head[0], head[width+1], head[2*width+2] = 1, 2, 2
-			identity := make([]float32, width*width)
-			for i := range width {
-				identity[i*width+i] = 1
-			}
-			norm := mlx.FromValues(slices.Repeat([]float32{1}, width), width)
-			w := map[string]*mlx.Array{"model.embed_tokens.weight": mlx.FromValues(embed, vocab, width), "lm_head.weight": mlx.FromValues(head, vocab, width), "model.norm.weight": norm}
-			for _, name := range []string{"input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"} {
-				w["model.layers.0."+name+".weight"] = norm
-			}
-			for _, name := range []string{"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"} {
-				w["model.layers.0."+name+".weight"] = mlx.Zeros(mlx.DTypeFloat32, width, width)
-			}
-			w["model.layers.0.self_attn.o_proj.weight"] = mlx.FromValues(identity, width, width)
-			if err := m.LoadWeights(w); err != nil {
-				t.Fatal(err)
-			}
-			baseConfig, err := manifest.NewLayer(strings.NewReader(`{"architectures":["Qwen3ForCausalLM"],"hidden_size":32,"num_attention_heads":1,"num_hidden_layers":1,"intermediate_size":32,"vocab_size":8}`), manifest.MediaTypeImageJSON)
-			if err != nil {
-				t.Fatal(err)
-			}
-			baseConfig.Name = "config.json"
-			r := &Runner{baseManifest: &manifest.Manifest{Layers: []manifest.Layer{baseConfig}}, Model: m, Tokenizer: tok, Sampler: sample.New(4096), contextLength: 4096, parallel: 2}
+			m := &adapterTestModel{}
+			m.tok = tok
+			r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096), contextLength: 4096, parallel: 2}
 			defer r.Sampler.Free()
 			s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
 			defer func() {
@@ -79,15 +77,18 @@ func TestLoRARequestIsolation(t *testing.T) {
 			}()
 
 			makeAdapter := func(rank, axis int, dtype mlx.DType) manifest.AdapterRef {
-				cfg, err := manifest.NewLayer(strings.NewReader(fmt.Sprintf(`{"peft_type":"LORA","r":%d,"lora_alpha":%d,"target_modules":["v_proj"]}`, rank, 2*rank)), manifest.MediaTypeImageJSON)
+				cfg, err := manifest.NewLayer(strings.NewReader(fmt.Sprintf(`{"peft_type":"LORA","r":%d,"lora_alpha":%d,"target_modules":["value"]}`, rank, 2*rank)), manifest.MediaTypePEFTConfig)
 				if err != nil {
 					t.Fatal(err)
 				}
-				a, b := make([]float32, rank*width), make([]float32, rank*width)
+				a, b := make([]float32, rank), make([]float32, rank*mtpTestVocab)
 				a[0], b[axis*rank] = 1, 1
-				const prefix = "base_model.model.model.layers.0.self_attn.v_proj.lora_"
+				const prefix = "base_model.model.value.lora_"
 				path := fmt.Sprintf("%s/%d.safetensors", dir, rank)
-				err = mlx.SaveSafetensors(path, map[string]*mlx.Array{prefix + "A.weight": mlx.FromValues(a, rank, width).AsType(dtype), prefix + "B.weight": mlx.FromValues(b, width, rank).AsType(dtype)})
+				err = mlx.SaveSafetensors(path, map[string]*mlx.Array{
+					prefix + "A.weight": mlx.FromValues(a, rank, 1).AsType(dtype),
+					prefix + "B.weight": mlx.FromValues(b, mtpTestVocab, rank).AsType(dtype),
+				})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -99,57 +100,46 @@ func TestLoRARequestIsolation(t *testing.T) {
 			}
 			a := makeAdapter(2, 1, mlx.DTypeFloat16)
 			b := makeAdapter(3, 2, mlx.DTypeBFloat16)
-			// Check the full next-token logits against the two RMS norms and
-			// W + (alpha/r) B A, independently of the streaming decoder.
-			u := 2 / math.Sqrt(1.0/width+eps)
-			n := math.Sqrt((1+u*u)/width + eps)
-			for i, ref := range []manifest.AdapterRef{a, b} {
-				checkpoint, err := r.inspectAdapter(ref)
-				if err != nil {
-					t.Fatal(err)
-				}
-				view, err := r.loadAdapter(ref, checkpoint)
-				if err != nil {
-					t.Fatal(err)
-				}
-				hidden, _ := view.runner.Model.Forward(&batch.Batch{InputIDs: mlx.FromValues([]int32{0}, 1, 1), SeqOffsets: []int32{0}, SeqQueryLens: []int32{1}}, nil)
-				got := view.runner.Model.Unembed(hidden).Floats()
-				want := make([]float64, vocab)
-				want[0], want[i+1] = 1/n, 2*u/n
-				for j, v := range got {
-					if math.IsNaN(float64(v)) || math.Abs(float64(v)-want[j]) > 1e-4 {
-						t.Fatalf("adapter %d logit %d = %g, want %g", i, j, v, want[j])
-					}
-				}
-				view.weights.Close()
-			}
+
 			type trace struct {
-				text  string
-				probs []llm.Logprob
+				text              string
+				probs             []llm.Logprob
+				drafted, accepted int
+				restored          bool
 			}
-			var restored bool
-			run := func(refs ...manifest.AdapterRef) []trace {
-				var requests []request
-				for _, ref := range refs {
-					req := request{Ctx: context.Background(), Tokens: make([]int32, 300), Responses: make(chan CompletionResponse, 16), CompletionRequest: CompletionRequest{Adapter: ref, Options: api.Options{NumPredict: 6}}, SamplerOpts: sample.Options{Temperature: 0, Logprobs: true, TopLogprobs: 3}}
+			logprobs := sample.Options{Temperature: 0, Logprobs: true, TopLogprobs: 3}
+			run := func(opts sample.Options, refs ...manifest.AdapterRef) []trace {
+				t.Helper()
+				results := make([]trace, len(refs))
+				var requests []*batchRequest
+				for i, ref := range refs {
+					req := request{
+						Ctx:               ctx,
+						Tokens:            make([]int32, 300),
+						Responses:         make(chan CompletionResponse, 16),
+						CompletionRequest: CompletionRequest{Adapter: ref, Options: api.Options{NumPredict: 6}},
+						SamplerOpts:       opts,
+					}
 					mlx.Scoped(func() {
 						index := s.selectSlot(req)
 						if !s.admit(req) {
 							t.Fatal("failed to admit adapter request")
 						}
-						restored = s.slots[index].request.restore != nil
+						results[i].restored = s.slots[index].request.restore != nil
+						requests = append(requests, s.slots[index].request)
 					})
-					requests = append(requests, req)
 				}
 				for i := 0; i < 40 && slices.ContainsFunc(s.slots, func(slot *batchSlot) bool { return slot != nil && slot.busy() }); i++ {
 					mlx.Scoped(func() { s.step() })
 				}
-				var results []trace
-				for _, req := range requests {
-					var got trace
+				for i, req := range requests {
+					got := &results[i]
 					var done bool
-					for len(req.Responses) > 0 {
-						resp := <-req.Responses
+					if req.spec != nil {
+						got.drafted, got.accepted = req.spec.stats.drafted, req.spec.stats.accepted
+					}
+					for len(req.request.Responses) > 0 {
+						resp := <-req.request.Responses
 						if resp.Error != nil {
 							t.Fatal(resp.Error)
 						}
@@ -157,10 +147,9 @@ func TestLoRARequestIsolation(t *testing.T) {
 						got.probs = append(got.probs, resp.Logprobs...)
 						done = resp.Done
 					}
-					if !done || len(got.probs) != 6 || len(got.probs[0].TopLogprobs) != 3 {
+					if !done || opts.Logprobs && (len(got.probs) != 6 || len(got.probs[0].TopLogprobs) != opts.TopLogprobs) {
 						t.Fatalf("incomplete generation: %+v", got)
 					}
-					results = append(results, got)
 				}
 				return results
 			}
@@ -170,22 +159,22 @@ func TestLoRARequestIsolation(t *testing.T) {
 				ref  manifest.AdapterRef
 				text string
 			}{{a, "111111"}, {b, "222222"}, {base, "000000"}} {
-				got := run(tc.ref)[0]
+				got := run(logprobs, tc.ref)[0]
 				if got.text != tc.text {
 					t.Fatalf("got %q, want %q", got.text, tc.text)
 				}
 				isolated[tc.ref] = got
 			}
 			for _, refs := range [][]manifest.AdapterRef{{a, b}, {a, a}, {base, a}, {b, base}} {
-				for i, got := range run(refs...) {
+				for i, got := range run(logprobs, refs...) {
 					if want := isolated[refs[i]]; !reflect.DeepEqual(got, want) {
 						t.Fatalf("overlapping request %d for %v differs from isolated result: got %+v, want %+v", i, refs[i], got, want)
 					}
 				}
 			}
-			// Reopen the disk store with empty slots. The same prompt can resume
-			// only when both the weights and their scaling config match.
-			rescaled, err := manifest.NewLayer(strings.NewReader(`{"peft_type":"LORA","r":2,"lora_alpha":1,"target_modules":["v_proj"]}`), manifest.MediaTypePEFTConfig)
+
+			// Disk reuse requires both the weights and the scaling config to match.
+			rescaled, err := manifest.NewLayer(strings.NewReader(`{"peft_type":"LORA","r":2,"lora_alpha":1,"target_modules":["value"]}`), manifest.MediaTypePEFTConfig)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -198,28 +187,39 @@ func TestLoRARequestIsolation(t *testing.T) {
 						s.slots[j] = nil
 					}
 				}
-				got := run(ref)[0]
-				if restored != wantRestore {
-					t.Fatalf("disk restore for ref %v = %v, want %v", ref, restored, wantRestore)
+				got := run(logprobs, ref)[0]
+				if got.restored != wantRestore {
+					t.Fatalf("disk restore for ref %v = %v, want %v", ref, got.restored, wantRestore)
 				}
-				if ref == a && !reflect.DeepEqual(got, isolated[a]) {
+				if ref == a && (got.text != isolated[a].text || !reflect.DeepEqual(got.probs, isolated[a].probs)) {
 					t.Fatal("checkpointed generation changed adapted logits")
 				}
 			}
-			r.checkpoints = testRunnerCheckpoints(disk)
+			// Load a different tag first after the restart.
+			checkpoints := func(launch manifest.AdapterRef) *runnerCheckpoints {
+				m := manifest.Manifest{Layers: []manifest.Layer{
+					{MediaType: manifest.MediaTypeImageTensor, Digest: "base"},
+					{MediaType: manifest.MediaTypePEFTConfig, Digest: launch.Config},
+					{MediaType: manifest.MediaTypePEFTAdapter, Digest: launch.Weights},
+				}}
+				p := testRunnerCheckpoints(disk)
+				p.baseKey = m.MLXBaseKey(nil)
+				return p
+			}
+			r.checkpoints = checkpoints(a)
 			checkDisk(a, false)
 			if err := r.flushCheckpoints(ctx); err != nil {
 				t.Fatal(err)
 			}
 			r.checkpoints.close()
-			r.checkpoints = testRunnerCheckpoints(disk)
+			r.checkpoints = checkpoints(b)
 			checkDisk(base, false)
 			checkDisk(manifest.AdapterRef{Config: rescaled.Digest, Weights: a.Weights}, false)
 			checkDisk(otherWeights, false)
 			checkDisk(a, true)
-			// Bind both slots to A. Its disk lease must survive the first
-			// switch; after the second, only the base index should remain.
-			run(a, a)
+
+			// Only the last slot releasing A may close its disk lease.
+			run(logprobs, a, a)
 			store := r.checkpoints.open(s.slots[0].cache)
 			for i, wantStores := range []int{2, 1} {
 				if err := s.prepareSlot(i, request{}); err != nil {
@@ -237,6 +237,24 @@ func TestLoRARequestIsolation(t *testing.T) {
 				if q.cache.adapter != base {
 					t.Fatal("queued checkpoint retained an evicted adapter")
 				}
+			}
+
+			// The shared draft always proposes 1. Only A should accept it.
+			r.checkpoints.close()
+			r.checkpoints = nil
+			draft := &fakeBlockDraft{blockSize: 8, maskToken: 7, predict: map[int32]int32{0: 1, 1: 1, 2: 1}}
+			r.cache = newPrefixCache(m.NewCaches())
+			r.spec = newSpeculation(r, pipelineSlot, &vocabularyBlockSelector{&selectedBlockDraft{draft}}, r.cache.caches, nil)
+			defer r.cache.close()
+			got := run(sample.Options{}, a, b)
+			if got[0].text != isolated[a].text || got[0].accepted == 0 {
+				t.Fatalf("adapter A did not accept matching draft tokens: %+v", got[0])
+			}
+			if got[1].text != isolated[b].text || got[1].drafted == 0 || got[1].accepted != 0 {
+				t.Fatalf("adapter B did not reject mismatched draft tokens: %+v", got[1])
+			}
+			if got := run(logprobs, b, a); !reflect.DeepEqual(got, []trace{isolated[b], isolated[a]}) {
+				t.Fatal("logprobs changed or proposals continued after switching back to plain decode")
 			}
 		})
 	})

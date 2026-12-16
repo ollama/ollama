@@ -11,43 +11,14 @@ import (
 	"github.com/ollama/ollama/manifest"
 )
 
-// Projection describes the exported PEFT factors, before any native packing.
-// An expert dimension of one means the factor is shared across routed experts.
+// Projection describes a PEFT target before native packing.
 type Projection struct {
-	Input, Output  int
-	Experts        int
-	OutputLimit    int  // unpadded vocabulary, when the native head trims padding
-	ExcludeFromAll bool // PEFT all-linear normally excludes the language head
+	Input, Output int
+	Experts       int // Nonzero for routed projections with optional per-expert factors.
+	OutputLimit   int // Trim a padded vocabulary after checking the exported shape.
 }
 
 type Layout map[string]Projection
-
-var layouts = map[string]func(json.RawMessage) (Layout, error){}
-
-// RegisterLayout is called by architecture packages at initialization.
-func RegisterLayout(arch string, layout func(json.RawMessage) (Layout, error)) {
-	if layouts[arch] != nil {
-		panic("duplicate LoRA layout for " + arch)
-	}
-	layouts[arch] = layout
-}
-
-func ModelLayout(data json.RawMessage) (Layout, error) {
-	var cfg struct {
-		Architectures []string `json:"architectures"`
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, err
-	}
-	if len(cfg.Architectures) == 0 {
-		return nil, fmt.Errorf("missing base architecture")
-	}
-	layout := layouts[cfg.Architectures[0]]
-	if layout == nil {
-		return nil, fmt.Errorf("MLX LoRA is unsupported for %s", cfg.Architectures[0])
-	}
-	return layout(data)
-}
 
 type config struct {
 	Rank    int             `json:"r"`
@@ -64,13 +35,12 @@ func parseConfig(data []byte) (config, []string, error) {
 	if c.Type != "LORA" || c.Rank <= 0 || c.Alpha == nil {
 		return c, nil, fmt.Errorf("expected PEFT LORA with positive r and numeric lora_alpha")
 	}
-	var fields map[string]json.RawMessage
+	var fields map[string]any
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return c, nil, err
 	}
-	// Training metadata does not change the exported B A product. Reject
-	// other nondefault options rather than silently applying a different delta.
-	for key, raw := range fields {
+	// Unknown non-default options can change the meaning of B @ A.
+	for key, value := range fields {
 		switch key {
 		case "r", "lora_alpha", "peft_type", "target_modules", "task_type",
 			"auto_mapping", "base_model_name_or_path", "revision", "peft_version",
@@ -78,19 +48,15 @@ func parseConfig(data []byte) (config, []string, error) {
 			continue
 		case "init_lora_weights":
 			// PiSSA, OLoRA and other decompositions also modify the base weights.
-			switch string(raw) {
-			case "true", "false", `"gaussian"`, `"orthogonal"`, `"eva"`, `"mica"`, `"nora"`:
+			switch value {
+			case true, false, "gaussian", "orthogonal", "eva", "mica", "nora":
 				continue
 			}
-			return c, nil, fmt.Errorf("unsupported init_lora_weights=%s; export the adapter as standard LoRA", raw)
+			return c, nil, fmt.Errorf("unsupported init_lora_weights=%v; export the adapter as standard LoRA", value)
 		case "bias":
-			if string(raw) == `"none"` {
+			if value == "none" {
 				continue
 			}
-		}
-		var value any
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return c, nil, err
 		}
 		switch v := value.(type) {
 		case nil:
@@ -108,7 +74,7 @@ func parseConfig(data []byte) (config, []string, error) {
 				continue
 			}
 		}
-		return c, nil, fmt.Errorf("unsupported PEFT option %s=%s", key, raw)
+		return c, nil, fmt.Errorf("unsupported PEFT option %s=%v", key, value)
 	}
 	if string(c.Targets) == `"all-linear"` {
 		return c, nil, nil
@@ -134,9 +100,11 @@ type Checkpoint struct {
 	Bytes int64 // Factor storage before vocabulary trimming.
 }
 
-// Inspect reads just the bounded config and safetensors header. Create and
-// inference use the same validation, including for externally supplied manifests.
+// Inspect validates the config and tensor headers before allocating GPU memory.
 func Inspect(ref manifest.AdapterRef, layout Layout) (*Checkpoint, error) {
+	if len(layout) == 0 {
+		return nil, fmt.Errorf("model does not support MLX LoRA")
+	}
 	configPath, err := manifest.BlobsPath(ref.Config)
 	if err != nil {
 		return nil, err
@@ -169,26 +137,21 @@ func Inspect(ref manifest.AdapterRef, layout Layout) (*Checkpoint, error) {
 }
 
 func (layout Layout) targets(targets []string) (Layout, error) {
-	expected := make(map[string]Projection)
-	matched := make(map[string]bool)
-	for name, p := range layout {
-		if targets == nil && !p.ExcludeFromAll {
-			expected[name] = p
-		}
-		for _, target := range targets {
+	if targets == nil {
+		return layout, nil
+	}
+	expected := make(Layout)
+	for _, target := range targets {
+		matched := false
+		for name, projection := range layout {
 			if target != "" && (name == target || strings.HasSuffix(name, "."+target)) {
-				expected[name] = p
-				matched[target] = true
+				expected[name] = projection
+				matched = true
 			}
 		}
-	}
-	for _, target := range targets {
-		if !matched[target] {
+		if !matched {
 			return nil, fmt.Errorf("unsupported target module %q", target)
 		}
-	}
-	if len(expected) == 0 {
-		return nil, fmt.Errorf("adapter selects no projections")
 	}
 	return expected, nil
 }

@@ -129,7 +129,7 @@ func (a selfAttention) output(gated *mlx.Array, deferOutput bool) *mlx.Array {
 	if deferOutput {
 		return gated
 	}
-	return a.outputLoRA.Add(projectTargetQ8(a.Output, a.OutputQ8, gated), gated)
+	return addLoRA(a.outputLoRA, projectTargetQ8(a.Output, a.OutputQ8, gated), gated)
 }
 
 // inlineBias hands the visit's relative profile from attend to the attention
@@ -271,7 +271,7 @@ func gatedShortAttention(b *batch.Batch, q, table, sink, gate *mlx.Array, histor
 	return relativePositionAttentionGated(qs, ks, vs, tables, sinks, gate, window, scale)
 }
 
-// project applies the three row groups to their inputs. Inputs shared by all
+// projectBase applies the three row groups to their inputs. Inputs shared by all
 // groups take one product over the whole stack, and q then holds every column.
 func (a selfAttention) projectBase(qInput, kInput, vInput *mlx.Array) (q, k, v *mlx.Array) {
 	if qInput == kInput && kInput == vInput {

@@ -26,7 +26,7 @@ import (
 // runnerCheckpoints shares one disk index per cache layout across all slots.
 // The scheduler is its sole owner; only bounded file operations run elsewhere.
 type runnerCheckpoints struct {
-	manifest  *manifest.Manifest
+	baseKey   string
 	layout    cacheLayout
 	dir       string
 	ready     chan struct{}
@@ -57,7 +57,7 @@ type pendingCheckpoint struct {
 	saved      string // file covering the complete live state, if one was saved
 }
 
-func newRunnerCheckpoints(m *manifest.Manifest) *runnerCheckpoints {
+func newRunnerCheckpoints(baseKey string) *runnerCheckpoints {
 	policy, enabled, err := loadCachePolicy()
 	if err != nil {
 		slog.Warn("Persistent KV cache unavailable", "error", err)
@@ -81,7 +81,7 @@ func newRunnerCheckpoints(m *manifest.Manifest) *runnerCheckpoints {
 		return nil
 	}
 	return &runnerCheckpoints{
-		manifest:  m,
+		baseKey:   baseKey,
 		dir:       policy.dir,
 		ready:     make(chan struct{}, 1),
 		stores:    make(map[checkpointStoreKey]*checkpointCache),
@@ -106,7 +106,7 @@ func (p *runnerCheckpoints) open(c *prefixCache) *checkpointCache {
 		return d
 	}
 	p.stores[key] = nil // An unavailable store never fails the model load.
-	runtimeID, modelID, err := cacheIdentity(p.manifest, c, p.layout)
+	runtimeID, modelID, err := cacheIdentity(p.baseKey, c, p.layout)
 	if err != nil {
 		slog.Warn("Persistent KV identity unavailable", "error", err)
 		return nil

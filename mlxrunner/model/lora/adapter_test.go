@@ -71,7 +71,7 @@ func TestInspectPEFT(t *testing.T) {
 	}
 }
 
-func TestAdaptQuantizedLinear(t *testing.T) {
+func TestLoRAFactorPrecision(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
 			const width = 64
@@ -89,7 +89,7 @@ func TestAdaptQuantizedLinear(t *testing.T) {
 			a := make([]float32, width*2)
 			a[0], a[1] = 1+1.0/4096, 1
 			f := &Factors{AT: mlx.FromValues(a, width, 2), BT: mlx.FromValues([]float32{2048, -4096, -2048, 4096}, 2, 2), Scale: 1.5}
-			out := AdaptLinear(base, f).Forward(x)
+			out := f.Add(base.Forward(x), x)
 			if got := out.AsType(mlx.DTypeFloat32).Floats(); out.DType() != mlx.DTypeFloat16 || !slices.Equal(got, []float32{46.5, 87}) {
 				t.Fatalf("adapted output = %v (%v), want [46.5 87] (FP16)", got, out.DType())
 			}

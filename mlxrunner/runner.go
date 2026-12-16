@@ -109,7 +109,7 @@ type Runner struct {
 	parallel         int
 	parallelContext  int
 	fullContextBytes int64 // Estimated per-client storage at the projected context size.
-	baseManifest     *manifest.Manifest
+	adapterBytes     int64
 	Model            model.Model
 	weights          *mlx.Scope
 	Tokenizer        *tokenizer.Tokenizer
@@ -178,7 +178,7 @@ func (r *Runner) loadModel(modelName, manifestDigest string) (weights []*mlx.Arr
 			}
 		}()
 
-		r.baseManifest = root.Manifest
+		r.adapterBytes = root.Manifest.AdapterSize()
 
 		var skippedTensors []string
 		if s, ok := m.(model.SkippedTensorsModel); ok {
@@ -232,7 +232,7 @@ func (r *Runner) loadModel(modelName, manifestDigest string) (weights []*mlx.Arr
 		}
 
 		r.Model = m
-		r.checkpoints = newRunnerCheckpoints(root.Manifest)
+		r.checkpoints = newRunnerCheckpoints(root.Manifest.MLXBaseKey(root.Draft))
 		if r.checkpoints != nil {
 			r.checkpoints.layout = r.cacheLayout
 		}

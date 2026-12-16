@@ -39,7 +39,7 @@ import (
 
 var (
 	errNoFilesProvided        = errors.New("no files provided to convert")
-	errAdaptersUnsupported    = errors.New("ADAPTER requires a PEFT safetensors directory and FROM a native MLX model tag")
+	errAdaptersUnsupported    = errors.New("ADAPTER requires a PEFT safetensors directory and an Inkling 2 Mini MLX base tag")
 	errOnlyGGUFSupported      = errors.New("supplied file was not in GGUF format")
 	errUnknownType            = errors.New("unknown type")
 	errNeitherFromOrFiles     = errors.New("neither 'from' or 'files' was specified")
@@ -105,7 +105,9 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		return
 	}
 	if len(r.Adapters) > 0 {
-		if r.From == "" || len(r.Files)+len(r.List)+len(r.DraftFiles) > 0 || r.RemoteHost != "" || len(r.Adapters) != 2 || r.Adapters[manifest.AdapterConfigName] == "" || r.Adapters[manifest.AdapterWeightsName] == "" {
+		fromTag := r.From != "" && r.RemoteHost == "" && len(r.Files)+len(r.List)+len(r.DraftFiles) == 0
+		peft := len(r.Adapters) == 2 && r.Adapters[manifest.AdapterConfigName] != "" && r.Adapters[manifest.AdapterWeightsName] != ""
+		if !fromTag || !peft {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": errAdaptersUnsupported.Error()})
 			return
 		}

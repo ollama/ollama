@@ -1,9 +1,6 @@
 package lora
 
-import (
-	"github.com/ollama/ollama/mlx"
-	"github.com/ollama/ollama/mlxrunner/nn"
-)
+import "github.com/ollama/ollama/mlx"
 
 // Factors holds the transposed A and B matrices in their exported precision.
 type Factors struct {
@@ -48,17 +45,3 @@ func (f *Factors) Add(base, input *mlx.Array) *mlx.Array {
 	delta := input.AsType(f.AT.DType()).Matmul(f.AT).Matmul(f.BT)
 	return base.AsType(mlx.DTypeFloat32).Add(mlx.MulScalar(delta, f.Scale)).AsType(base.DType())
 }
-
-type linear struct {
-	nn.LinearLayer
-	factors *Factors
-}
-
-func AdaptLinear(base nn.LinearLayer, factors *Factors) nn.LinearLayer {
-	if factors == nil {
-		return base
-	}
-	return &linear{base, factors}
-}
-
-func (l *linear) Forward(x *mlx.Array) *mlx.Array { return l.factors.Add(l.LinearLayer.Forward(x), x) }

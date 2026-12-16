@@ -232,10 +232,10 @@ func readCreateModelfile(cmd *cobra.Command) (*parser.Modelfile, string, error) 
 }
 
 func safetensorsCreateOptions(modelfile *parser.Modelfile, filename, modelName string) (createOptions, bool, error) {
-	if slices.ContainsFunc(modelfile.Commands, func(c parser.Command) bool { return c.Name == "adapter" }) {
+	modelDir, mfConfig, err := configFromModelfile(modelfile)
+	if errors.Is(err, errAdaptersUnsupported) {
 		return createOptions{}, false, nil
 	}
-	modelDir, mfConfig, err := configFromModelfile(modelfile)
 	if err != nil {
 		return createOptions{}, false, err
 	}
@@ -284,7 +284,7 @@ func safetensorsCreateOptions(modelfile *parser.Modelfile, filename, modelName s
 }
 
 var (
-	errAdaptersUnsupported = errors.New("ADAPTER requires a PEFT safetensors directory and FROM a native MLX model tag")
+	errAdaptersUnsupported = errors.New("ADAPTER requires a PEFT safetensors directory and an Inkling 2 Mini MLX base tag")
 	errForceLocalOnly      = errors.New("--force is only supported for local MLX safetensors imports")
 	errTypicalPDeprecated  = errors.New("typical_p is deprecated and cannot be set as a model parameter; pass it as a request option instead")
 )

@@ -14,7 +14,6 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/discover"
-	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/cache"
@@ -23,7 +22,14 @@ import (
 )
 
 func testRunnerCheckpoints(dir string) *runnerCheckpoints {
-	return &runnerCheckpoints{manifest: &manifest.Manifest{}, dir: dir, ready: make(chan struct{}, 1), stores: make(map[checkpointStoreKey]*checkpointCache), idleAge: time.Hour, diskTTL: checkpointDiskTTL}
+	return &runnerCheckpoints{
+		baseKey: "test",
+		dir:     dir,
+		ready:   make(chan struct{}, 1),
+		stores:  make(map[checkpointStoreKey]*checkpointCache),
+		idleAge: time.Hour,
+		diskTTL: checkpointDiskTTL,
+	}
 }
 
 func TestCheckpointWakeDeadlines(t *testing.T) {

@@ -283,7 +283,7 @@ func (m *targetModel) Unembed(hidden *mlx.Array) *mlx.Array {
 		}
 		logits = projectTarget(m.Output, input).AsType(mlx.DTypeFloat32)
 	}
-	return softcap(m.headLoRA.Add(logits, hidden), m.config.LogitCap)
+	return softcap(addLoRA(m.headLoRA, logits, hidden), m.config.LogitCap)
 }
 
 func modelRMS(x, weight *mlx.Array, epsilon float32) *mlx.Array {
