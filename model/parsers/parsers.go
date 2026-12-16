@@ -28,6 +28,20 @@ type Parser interface {
 	HasThinkingSupport() bool
 }
 
+// PromptObserver is implemented by parsers that need to see the rendered
+// prompt, for example to learn which thinking mode it ends in. The server calls
+// ObservePrompt after rendering and before generation.
+type PromptObserver interface {
+	ObservePrompt(prompt string)
+}
+
+// DoneReasonReceiver is implemented by parsers whose output on the final chunk
+// depends on why generation ended. The server calls SetDoneReason with the done
+// reason ("stop", "length", ...) just before the final Add.
+type DoneReasonReceiver interface {
+	SetDoneReason(reason string)
+}
+
 type ParserConstructor func() Parser
 
 type ParserRegistry struct {

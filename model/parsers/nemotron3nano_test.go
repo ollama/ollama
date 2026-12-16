@@ -546,3 +546,172 @@ func TestNemotron3NanoParser_ToolCallWithoutThinkClose(t *testing.T) {
 		t.Errorf("calls mismatch (-got +want):\n%s", diff)
 	}
 }
+
+// With thinking off, Nemotron 3 Nano sometimes starts reasoning inside a tool
+// call, never closes it, emits </think>, and then makes the real call. Shape
+// taken from a captured nemotron-3-nano:30b-a3b reply (temperature 0).
+func TestNemotron3NanoParserAbandonedToolCallThinkingOff(t *testing.T) {
+	abandoned := "<tool_call>\n<function=scratchpad>\n<parameter=text>\nWe need to run three benchmarks in order.\n\nThus step 1: list machines.\n\nWe'll call list_machines.\n\n\n</think>"
+	input := abandoned + "\n<tool_call>\n<function=list_machines>\n</function>\n</tool_call>\n"
+	tools := []api.Tool{
+		tool("scratchpad", map[string]api.ToolProperty{"text": {Type: api.PropertyType{"string"}}}),
+		tool("list_machines", map[string]api.ToolProperty{}),
+	}
+	want := api.ToolCall{Function: api.ToolCallFunction{Name: "list_machines", Arguments: testArgs(map[string]any{})}}
+
+	for _, chunk := range []int{len(input), 1, 5} {
+		p := &Nemotron3NanoParser{}
+		p.Init(tools, nil, &api.ThinkValue{Value: false})
+		p.ObservePrompt("<|im_start|>assistant\n<think></think>")
+		var content string
+		var calls []api.ToolCall
+		for i := 0; i < len(input); i += chunk {
+			end := min(i+chunk, len(input))
+			if end == len(input) {
+				p.SetDoneReason("stop")
+			}
+			c, _, tc, err := p.Add(input[i:end], end == len(input))
+			if err != nil {
+				t.Fatalf("chunk %d: unexpected error: %v", chunk, err)
+			}
+			content += c
+			calls = append(calls, tc...)
+		}
+		if len(calls) != 1 || !toolCallEqual(calls[0], want) {
+			t.Fatalf("chunk %d: got calls %#v, want %#v", chunk, calls, want)
+		}
+		if content != abandoned {
+			t.Fatalf("chunk %d: got content %q, want %q", chunk, content, abandoned)
+		}
+	}
+}
+
+// Recovery must never return a quoted, malformed or undeclared call.
+func TestNemotron3NanoParserRecoveryIsConservative(t *testing.T) {
+	const scratch = "<tool_call><function=scratchpad><parameter=text>notes</think>\n"
+	const outer = "<tool_call><function=write_file><parameter=content>Example: "
+	const fragment = "<tool_call><function=list_machines></function>"
+	const closeCall = "</tool_call>"
+	const list = fragment + closeCall
+
+	tools := []api.Tool{
+		tool("write_file", map[string]api.ToolProperty{"content": {Type: api.PropertyType{"string"}}}),
+		tool("scratchpad", map[string]api.ToolProperty{"text": {Type: api.PropertyType{"string"}}}),
+		tool("list_machines", map[string]api.ToolProperty{}),
+	}
+	for _, tc := range []struct {
+		name         string
+		input        string
+		think        bool
+		wantRecovery bool
+		allowOuter   bool
+		doneReason   string
+	}{
+		{name: "captured_shape", input: scratch + list, wantRecovery: true},
+		// The outer call closes normally. Only the example lacks </tool_call>.
+		{name: "fragment_in_closed_argument", allowOuter: true, input: outer + fragment + " is a fragment.</parameter></function>" + closeCall},
+		{name: "fragment_after_thinking", allowOuter: true, think: true, input: "done</think>" + outer + fragment + "</parameter></function>" + closeCall},
+		// A response ending at the example's last token, by stop or by length.
+		{name: "quoted_call_at_end", input: outer + list},
+		{name: "quoted_call_at_end_length", input: outer + list, doneReason: "length"},
+		{name: "captured_shape_length", input: scratch + list, doneReason: "length"},
+		{name: "malformed_suffix_after_think", input: scratch + fragment + "<function=other>" + closeCall},
+		{name: "missing_name", input: scratch + "<tool_call><function></function>" + closeCall},
+		{name: "undeclared_tool", input: scratch + "<tool_call><function=other></function>" + closeCall},
+	} {
+		for _, mode := range []string{"whole", "bytewise"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				p := &Nemotron3NanoParser{}
+				p.Init(tools, nil, &api.ThinkValue{Value: tc.think})
+				if tc.think {
+					p.ObservePrompt("<|im_start|>assistant\n<think>\n")
+				} else {
+					p.ObservePrompt("<|im_start|>assistant\n<think></think>")
+				}
+				var calls []api.ToolCall
+				var err error
+				add := func(s string, done bool) {
+					t.Helper()
+					if err != nil {
+						return
+					}
+					if done {
+						reason := tc.doneReason
+						if reason == "" {
+							reason = "stop"
+						}
+						p.SetDoneReason(reason)
+					}
+					_, _, got, e := p.Add(s, done)
+					if tc.wantRecovery && !done && len(got) > 0 {
+						t.Fatalf("call returned before end of response: %q", got[0].Function.Name)
+					}
+					calls = append(calls, got...)
+					err = e
+				}
+				if mode == "whole" {
+					add(tc.input, true)
+				} else {
+					for i := 0; i < len(tc.input); i++ {
+						add(tc.input[i:i+1], false)
+					}
+					add("", true)
+				}
+				if tc.wantRecovery {
+					if err != nil || len(calls) != 1 || calls[0].Function.Name != "list_machines" {
+						t.Fatalf("expected one list_machines call, got %#v, err %v", calls, err)
+					}
+					return
+				}
+				// An error or plain content is acceptable. Never dispatch a
+				// quoted, malformed or unavailable function as a recovered call.
+				for _, call := range calls {
+					if !tc.allowOuter || call.Function.Name != "write_file" {
+						t.Errorf("unexpected tool call %q", call.Function.Name)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The renderer honors inline /think and /no_think, so the parser follows the
+// thinking mode of the rendered prompt rather than the request's think value.
+func TestNemotron3NanoParserObservePrompt(t *testing.T) {
+	tools := []api.Tool{
+		tool("scratchpad", map[string]api.ToolProperty{"text": {Type: api.PropertyType{"string"}}}),
+		tool("list_machines", map[string]api.ToolProperty{}),
+	}
+	const captured = "<tool_call><function=scratchpad><parameter=text>notes</think>\n<tool_call><function=list_machines></function></tool_call>"
+
+	for _, tc := range []struct {
+		name     string
+		think    *api.ThinkValue
+		prompt   string
+		wantCall bool
+	}{
+		{name: "think false, prompt off", think: &api.ThinkValue{Value: false}, prompt: "...<think></think>", wantCall: true},
+		{name: "think default, inline /no_think", think: nil, prompt: "...<think></think>", wantCall: true},
+		{name: "think false, inline /think", think: &api.ThinkValue{Value: false}, prompt: "...<think>\n"},
+		{name: "prompt not observed", think: &api.ThinkValue{Value: false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Nemotron3NanoParser{}
+			p.Init(tools, nil, tc.think)
+			if tc.prompt != "" {
+				p.ObservePrompt(tc.prompt)
+			}
+			p.SetDoneReason("stop")
+			_, _, calls, err := p.Add(captured, true)
+			if tc.wantCall {
+				if err != nil || len(calls) != 1 || calls[0].Function.Name != "list_machines" {
+					t.Fatalf("expected the recovered call, got %#v, err %v", calls, err)
+				}
+				return
+			}
+			if len(calls) != 0 {
+				t.Fatalf("expected no recovered call, got %#v", calls)
+			}
+		})
+	}
+}

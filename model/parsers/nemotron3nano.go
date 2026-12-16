@@ -49,13 +49,17 @@ func (p *Nemotron3NanoParser) PreservedTokens() []string {
 }
 
 func (p *Nemotron3NanoParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	thinkingEnabled := thinkValue == nil || thinkValue.Bool()
+
+	// The state chosen below can be overridden by ObservePrompt, which sees the
+	// rendered prompt. Recovery of abandoned tool calls is turned on there, once
+	// the prompt shows that thinking is off.
 	p.toolParser = &Qwen3CoderParser{}
 	p.toolParser.Init(tools, nil, nil)
 	p.buffer.Reset()
 	p.maybeThinkingOpenAtBOL = false
 	p.skipThinkingLeadingWS = false
 
-	thinkingEnabled := thinkValue == nil || thinkValue.Bool()
 	prefill := lastMessage != nil && lastMessage.Role == "assistant"
 
 	if !thinkingEnabled || (prefill && lastMessage.Content != "") {
@@ -66,6 +70,42 @@ func (p *Nemotron3NanoParser) Init(tools []api.Tool, lastMessage *api.Message, t
 	}
 
 	return tools
+}
+
+// ObservePrompt aligns the parser with the thinking mode of the rendered
+// prompt. The renderer also honors inline /think and /no_think, which Init
+// can't see, so the prompt is the source of truth: it ends in
+// "<think></think>" when thinking is off and in "<think>" when it is on. This
+// also covers an assistant prefill, which the renderer closes before opening a
+// new turn. Prompts ending in anything else keep the state Init chose.
+//
+// With thinking off, the model sometimes reasons inside a tool call it never
+// closes before making the real call, so recoverAbandonedToolCall is enabled
+// only then.
+func (p *Nemotron3NanoParser) ObservePrompt(prompt string) {
+	if p.toolParser == nil {
+		return
+	}
+	prompt = strings.TrimRightFunc(prompt, unicode.IsSpace)
+	switch {
+	case strings.HasSuffix(prompt, nemotronThinkOpen+nemotronThinkClose):
+		p.state = Nemotron3NanoCollectingContent
+		p.maybeThinkingOpenAtBOL = false
+		p.toolParser.recoverAbandoned = true
+	case strings.HasSuffix(prompt, nemotronThinkOpen):
+		p.state = Nemotron3NanoCollectingThinking
+		p.maybeThinkingOpenAtBOL = true
+		p.toolParser.recoverAbandoned = false
+	default:
+		p.toolParser.recoverAbandoned = false
+	}
+}
+
+// SetDoneReason passes why generation ended to the tool call parser.
+func (p *Nemotron3NanoParser) SetDoneReason(reason string) {
+	if p.toolParser != nil {
+		p.toolParser.SetDoneReason(reason)
+	}
 }
 
 func (p *Nemotron3NanoParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {

@@ -33,6 +33,22 @@ type Qwen3CoderParser struct {
 	acc       strings.Builder
 	tools     []api.Tool
 	callIndex int
+	// recoverAbandoned enables recoverAbandonedToolCall. It is off by default so
+	// that models without this failure keep strict parsing.
+	recoverAbandoned bool
+	// doneReason is why generation ended ("stop", "length", ...), set by
+	// SetDoneReason before the final Add. A recovered call is only returned on
+	// "stop".
+	doneReason string
+	// recovered holds a tool call recovered from an abandoned one. It is only
+	// returned if nothing else follows it before the response ends.
+	recovered *qwenRecoveredCall
+}
+
+type qwenRecoveredCall struct {
+	abandoned string       // returned as content
+	call      api.ToolCall // returned as the tool call
+	err       error        // the original parse error, returned if recovery is given up
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -57,6 +73,8 @@ func (p *Qwen3CoderParser) PreservedTokens() []string {
 func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.callIndex = 0
+	p.recovered = nil
+	p.doneReason = ""
 	return tools // Qwen doesn't modify tools
 }
 
@@ -82,8 +100,18 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 	for _, event := range events {
 		switch event := event.(type) {
 		case qwenEventRawToolCall:
+			if p.recovered != nil {
+				return "", "", nil, p.failRecovered()
+			}
 			toolCall, err := parseToolCall(event, p.tools)
 			if err != nil {
+				if p.recoverAbandoned {
+					if recovered, ok := recoverAbandonedToolCall(event, p.tools); ok {
+						recovered.err = err
+						p.recovered = recovered
+						continue
+					}
+				}
 				slog.Warn("qwen tool call parsing failed", "error", err)
 				return "", "", nil, err
 			}
@@ -91,6 +119,12 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 			p.callIndex++
 			toolCalls = append(toolCalls, toolCall)
 		case qwenEventContent:
+			if p.recovered != nil {
+				if strings.TrimSpace(event.content) != "" {
+					return "", "", nil, p.failRecovered()
+				}
+				continue
+			}
 			// TODO(drifkin): if the same turn contains multiple interleaved content
 			// events, we naively append them together here. See the note below about
 			// `qwenEvent`s for more details
@@ -98,7 +132,38 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 		}
 	}
 
+	if done && p.recovered != nil {
+		if p.doneReason != "stop" {
+			// A response cut off right after a quoted call looks the same as an
+			// abandoned one, so only a natural stop is trusted.
+			return "", "", nil, p.failRecovered()
+		}
+		slog.Warn("qwen tool call: recovered the call after an unclosed one, returning the unclosed one as content", "error", p.recovered.err)
+		sb.WriteString(p.recovered.abandoned)
+		toolCall := p.recovered.call
+		toolCall.Function.Index = p.callIndex
+		p.callIndex++
+		toolCalls = append(toolCalls, toolCall)
+		p.recovered = nil
+	}
+
 	return sb.String(), "", toolCalls, nil
+}
+
+// SetDoneReason records why generation ended. The server calls it before the
+// final Add.
+func (p *Qwen3CoderParser) SetDoneReason(reason string) {
+	p.doneReason = reason
+}
+
+// failRecovered gives up on a recovered tool call, because more output
+// followed it or generation didn't stop naturally, and returns the original
+// parse error.
+func (p *Qwen3CoderParser) failRecovered() error {
+	err := p.recovered.err
+	p.recovered = nil
+	slog.Warn("qwen tool call parsing failed", "error", err)
+	return err
 }
 
 func (p *Qwen3CoderParser) parseEvents() []qwenEvent {
@@ -217,6 +282,103 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 		}
 	default:
 		panic("unreachable")
+	}
+}
+
+// recoverAbandonedToolCall handles a model that opens a tool call, leaves it
+// unclosed, closes its reasoning, and then makes a complete call:
+//
+//	<tool_call><function=a><parameter=x>...</think>
+//	<tool_call><function=b></function></tool_call>
+//
+// Because the first </tool_call> ends the raw call, both land in it and parsing
+// fails. Nemotron 3 Nano does this with thinking off.
+//
+// The call after the last <tool_call> is used only if all of these hold:
+//   - the text before it ends with </think> and closes no </parameter> or
+//     </function>
+//   - the text after it is exactly one <function=...>...</function> element,
+//     with nothing but parameters inside and nothing around it, that parses
+//     on its own
+//   - its function is one of the declared tools, and every required
+//     parameter is present
+//
+// The caller also requires the recovered call to end the response, with a
+// natural stop. The abandoned text is returned as content, unparsed, as an
+// unclosed tool call at the end of a response already is.
+//
+// These rules reject the ways a quoted example usually differs from this
+// failure, but not all of them: a first parameter that quotes text ending in
+// </think> followed by a complete call, with the model's turn ending right
+// after it, looks the same and is recovered.
+func recoverAbandonedToolCall(raw qwenEventRawToolCall, tools []api.Tool) (*qwenRecoveredCall, bool) {
+	idx := strings.LastIndex(raw.raw, toolOpenTag)
+	if idx == -1 {
+		return nil, false
+	}
+	abandoned := strings.TrimRightFunc(raw.raw[:idx], unicode.IsSpace)
+	if !strings.HasSuffix(abandoned, "</think>") ||
+		strings.Contains(abandoned, "</parameter>") || strings.Contains(abandoned, "</function>") {
+		return nil, false
+	}
+
+	tail := strings.TrimSpace(raw.raw[idx+len(toolOpenTag):])
+	if !strings.HasPrefix(tail, "<function=") || !strings.HasSuffix(tail, "</function>") ||
+		strings.Count(tail, "<function=") != 1 || strings.Count(tail, "</function>") != 1 {
+		return nil, false
+	}
+	call, err := parseToolCall(qwenEventRawToolCall{raw: tail}, tools)
+	if err != nil || call.Function.Name == "" {
+		return nil, false
+	}
+	if !qwenFunctionBodyIsOnlyParameters(tail) {
+		return nil, false
+	}
+	var declared *api.Tool
+	for i := range tools {
+		if tools[i].Function.Name == call.Function.Name {
+			declared = &tools[i]
+			break
+		}
+	}
+	if declared == nil {
+		return nil, false
+	}
+	for _, name := range declared.Function.Parameters.Required {
+		if _, ok := call.Function.Arguments.Get(name); !ok {
+			return nil, false
+		}
+	}
+
+	return &qwenRecoveredCall{
+		abandoned: toolOpenTag + abandoned,
+		call:      call,
+	}, true
+}
+
+// qwenFunctionBodyIsOnlyParameters reports whether a <function=...>...</function>
+// element holds nothing but <parameter=...>...</parameter> elements and
+// whitespace. The xml parser silently drops other text, such as JSON arguments.
+func qwenFunctionBodyIsOnlyParameters(fn string) bool {
+	start := strings.IndexByte(fn, '>')
+	end := strings.LastIndex(fn, "</function>")
+	if start == -1 || end < start {
+		return false
+	}
+	body := fn[start+1 : end]
+	for {
+		body = strings.TrimSpace(body)
+		if body == "" {
+			return true
+		}
+		if !strings.HasPrefix(body, "<parameter=") {
+			return false
+		}
+		closeIdx := strings.Index(body, "</parameter>")
+		if closeIdx == -1 {
+			return false
+		}
+		body = body[closeIdx+len("</parameter>"):]
 	}
 }
 
