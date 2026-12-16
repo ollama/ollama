@@ -24,10 +24,17 @@ type markdownCodeBlockCacheKey struct {
 }
 
 func renderMarkdownForViewWithCodeCache(markdown string, width int, codeCache *map[markdownCodeBlockCacheKey]string) string {
-	if width < 20 {
-		width = 20
-	}
+	return markdownRenderer{width: width, codeCache: codeCache}.render(markdown)
+}
 
+type markdownRenderer struct {
+	width      int
+	scrollback bool
+	codeCache  *map[markdownCodeBlockCacheKey]string
+}
+
+func (r markdownRenderer) render(markdown string) string {
+	r.width = max(r.width, 20)
 	source := strings.Split(strings.TrimRight(markdown, "\n"), "\n")
 	var rendered []string
 	inCodeBlock := false
@@ -39,7 +46,7 @@ func renderMarkdownForViewWithCodeCache(markdown string, width int, codeCache *m
 
 		if strings.HasPrefix(trimmed, "```") {
 			if inCodeBlock {
-				rendered = append(rendered, renderMarkdownCodeBlock(codeLines, codeLanguage, width, codeCache, true)...)
+				rendered = append(rendered, r.codeBlock(codeLines, codeLanguage)...)
 				codeLines = nil
 				inCodeBlock = false
 				codeLanguage = ""
@@ -54,25 +61,29 @@ func renderMarkdownForViewWithCodeCache(markdown string, width int, codeCache *m
 			continue
 		}
 
-		if table, consumed := renderMarkdownTable(source[i:], width); consumed > 0 {
+		if table, consumed := renderMarkdownTable(source[i:], r.width); consumed > 0 {
 			rendered = append(rendered, table...)
 			i += consumed - 1
 			continue
 		}
 
 		if markdownThematicBreak(trimmed) {
-			rendered = append(rendered, chatMetaStyle.Render(strings.Repeat("─", width)))
+			rendered = append(rendered, chatMetaStyle.Render(strings.Repeat("─", r.width)))
 			continue
 		}
 		if markdownBlockquoteStart(line) {
-			if quoted, consumed := renderMarkdownBlockquote(source[i:], width); consumed > 0 {
+			if quoted, consumed := r.blockquote(source[i:]); consumed > 0 {
 				rendered = append(rendered, quoted...)
 				i += consumed - 1
 				continue
 			}
 		}
-		if _, ok := markdownListItemMatch(line); ok {
-			if listed, consumed := renderMarkdownList(source[i:], width); consumed > 0 {
+		if item, ok := markdownListItemMatch(line); ok {
+			if r.scrollback {
+				rendered = append(rendered, item.prefix()+renderMarkdownRunes(parseMarkdownInline(item.content)))
+				continue
+			}
+			if listed, consumed := renderMarkdownList(source[i:], r.width); consumed > 0 {
 				rendered = append(rendered, listed...)
 				i += consumed - 1
 				continue
@@ -88,10 +99,15 @@ func renderMarkdownForViewWithCodeCache(markdown string, width int, codeCache *m
 			rendered = append(rendered, "")
 			continue
 		}
-		rendered = append(rendered, wrapMarkdownInline(line, width)...)
+		if r.scrollback {
+			rendered = append(rendered, renderMarkdownRunes(parseMarkdownInline(line)))
+		} else {
+			rendered = append(rendered, wrapMarkdownInline(line, r.width)...)
+		}
 	}
 	if inCodeBlock {
-		rendered = append(rendered, renderMarkdownCodeBlock(codeLines, codeLanguage, width, codeCache, false)...)
+		// Avoid re-lexing the growing block on every streamed delta.
+		rendered = append(rendered, r.codeBlock(codeLines, "")...)
 	}
 	return strings.Join(rendered, "\n")
 }
@@ -346,7 +362,7 @@ func markdownBlockquoteStart(line string) bool {
 	return strings.HasPrefix(strings.TrimSpace(line), ">")
 }
 
-func renderMarkdownBlockquote(lines []string, width int) ([]string, int) {
+func (r markdownRenderer) blockquote(lines []string) ([]string, int) {
 	var inner []string
 	consumed := 0
 	for consumed < len(lines) {
@@ -362,8 +378,8 @@ func renderMarkdownBlockquote(lines []string, width int) ([]string, int) {
 	if len(inner) == 0 {
 		return nil, 0
 	}
-	innerWidth := max(1, width-2)
-	rendered := renderMarkdownForView(strings.Join(inner, "\n"), innerWidth)
+	r.width -= 2
+	rendered := r.render(strings.Join(inner, "\n"))
 	prefix := chatBlockquoteStyle.Render("▎") + " "
 	out := make([]string, 0, len(rendered))
 	for _, line := range strings.Split(rendered, "\n") {
@@ -466,10 +482,13 @@ func renderMarkdownList(lines []string, width int) ([]string, int) {
 	return rendered, consumed
 }
 
+func (item markdownListMarker) prefix() string {
+	return strings.Repeat(" ", item.indent) + markdownListBullet(item) + " "
+}
+
 func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 	item, _ := markdownListItemMatch(lines[0])
 	contentIndent := item.indent + len(item.marker) + 1
-	bullet := markdownListBullet(item)
 	textWidth := max(1, width-contentIndent)
 
 	var rendered []string
@@ -477,8 +496,7 @@ func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 	if len(first) == 0 {
 		first = []string{""}
 	}
-	indent := strings.Repeat(" ", item.indent)
-	rendered = append(rendered, indent+bullet+" "+first[0])
+	rendered = append(rendered, item.prefix()+first[0])
 	contIndent := strings.Repeat(" ", contentIndent)
 	for _, l := range first[1:] {
 		rendered = append(rendered, contIndent+l)
@@ -594,12 +612,21 @@ func indentOf(line string) int {
 	return n
 }
 
-func renderMarkdownCodeBlock(source []string, language string, width int, codeCache *map[markdownCodeBlockCacheKey]string, complete bool) []string {
-	codeWidth := max(1, width-2)
+func (r markdownRenderer) codeBlock(source []string, language string) []string {
 	code := strings.Join(source, "\n")
-	lines := wrapChatText(code, codeWidth)
-	if highlighted, ok := highlightMarkdownCodeBlock(language, code, codeCache, complete); ok {
+	highlighted, ok := highlightMarkdownCodeBlock(language, code, r.codeCache)
+	if r.scrollback {
+		if ok {
+			return []string{highlighted}
+		}
+		return source
+	}
+	codeWidth := r.width - 2
+	var lines []string
+	if ok {
 		lines = wrapHighlightedMarkdownCode(highlighted, codeWidth)
+	} else {
+		lines = wrapChatText(code, codeWidth)
 	}
 	for i, wrapped := range lines {
 		lines[i] = "  " + chatCodeBlockStyle.Render(wrapped)
@@ -615,7 +642,7 @@ func markdownCodeFenceLanguage(fence string) string {
 	return strings.Fields(info)[0]
 }
 
-func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdownCodeBlockCacheKey]string, complete bool) (string, bool) {
+func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdownCodeBlockCacheKey]string) (string, bool) {
 	if language == "" || source == "" || lipgloss.ColorProfile() == termenv.Ascii {
 		return source, false
 	}
@@ -626,7 +653,7 @@ func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdown
 		formatter: markdownCodeFormatter(),
 		style:     markdownCodeStyle(),
 	}
-	if complete && codeCache != nil && *codeCache != nil {
+	if codeCache != nil {
 		if highlighted, ok := (*codeCache)[key]; ok {
 			return highlighted, true
 		}
@@ -637,7 +664,7 @@ func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdown
 		return source, false
 	}
 	highlighted := strings.TrimSuffix(rendered.String(), "\n")
-	if complete && codeCache != nil {
+	if codeCache != nil {
 		if *codeCache == nil {
 			*codeCache = make(map[markdownCodeBlockCacheKey]string)
 		}

@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/cmd/tui"
 )
 
@@ -44,7 +45,7 @@ func renderCompletions(completions []chatCompletion, selected, width, limit int)
 		name := chatCommandNameStyle.Render(tui.TerminalText(completion.label))
 		padding := strings.Repeat(" ", max(1, nameWidth-lipgloss.Width(completion.label)+2))
 		line := marker + name + padding + chatMetaStyle.Render(tui.TerminalText(completion.description))
-		lines = append(lines, truncateRenderedLine(line, width))
+		lines = append(lines, ansi.Truncate(line, width, "…"))
 	}
 	return lines
 }

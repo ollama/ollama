@@ -73,6 +73,8 @@ var (
 	chatToolOutputStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#666666", Dark: "#a0a0a0"})
 
+	chatThinkingStyle = chatToolOutputStyle.Faint(true)
+
 	chatDiffMetaStyle = lipgloss.NewStyle().
 				Faint(true)
 

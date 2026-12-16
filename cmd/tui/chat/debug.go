@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
@@ -25,25 +26,24 @@ func (m *chatPromptDebug) promptDebugLines(width int) []string {
 		return m.lines
 	}
 	req := m.request
-	innerWidth := max(20, width-2)
 	lines := []string{
 		chatHeaderStyle.Render("Request"),
-		promptDebugFieldLine("model", req.Model, innerWidth),
-		promptDebugFieldLine("estimated prompt", m.promptTokenText(m.tokens), innerWidth),
-		promptDebugFieldLine("messages", fmt.Sprint(len(req.Messages)), innerWidth),
-		promptDebugFieldLine("tools", fmt.Sprint(len(req.Tools)), innerWidth),
+		promptDebugFieldLine("model", req.Model),
+		promptDebugFieldLine("estimated prompt", m.promptTokenText(m.tokens)),
+		promptDebugFieldLine("messages", fmt.Sprint(len(req.Messages))),
+		promptDebugFieldLine("tools", fmt.Sprint(len(req.Tools))),
 	}
 	if len(req.Format) > 0 {
-		lines = append(lines, promptDebugFieldLine("format", strings.TrimSpace(string(req.Format)), innerWidth))
+		lines = append(lines, promptDebugFieldLine("format", strings.TrimSpace(string(req.Format))))
 	}
 	if req.Options != nil {
-		lines = append(lines, promptDebugMapLines("options", req.Options, innerWidth)...)
+		lines = append(lines, promptDebugMapLines("options", req.Options, width)...)
 	}
 	if req.Think != nil {
-		lines = append(lines, promptDebugBlockLines("think", fmt.Sprint(req.Think.Value), innerWidth, chatHistoryTextStyle)...)
+		lines = append(lines, promptDebugBlockLines("think", fmt.Sprint(req.Think.Value), width, chatHistoryTextStyle)...)
 	}
 	if req.KeepAlive != nil {
-		lines = append(lines, promptDebugFieldLine("keep_alive", fmt.Sprint(req.KeepAlive.Duration), innerWidth))
+		lines = append(lines, promptDebugFieldLine("keep_alive", fmt.Sprint(req.KeepAlive.Duration)))
 	}
 	lines = append(lines, "", chatHeaderStyle.Render("Messages"))
 	if len(req.Messages) == 0 {
@@ -53,7 +53,7 @@ func (m *chatPromptDebug) promptDebugLines(width int) []string {
 			if i > 0 {
 				lines = append(lines, "")
 			}
-			lines = append(lines, promptDebugMessageLines(i+1, msg, innerWidth)...)
+			lines = append(lines, promptDebugMessageLines(i+1, msg, width)...)
 		}
 	}
 	lines = append(lines, "", chatHeaderStyle.Render("Tools"))
@@ -64,22 +64,22 @@ func (m *chatPromptDebug) promptDebugLines(width int) []string {
 			if i > 0 {
 				lines = append(lines, "")
 			}
-			lines = append(lines, promptDebugToolLines(i+1, tool, innerWidth)...)
+			lines = append(lines, promptDebugToolLines(i+1, tool, width)...)
 		}
 	}
-	m.lines = lines
+	// Fold full styled rows so long labels and values remain readable in narrow panes.
+	m.lines = strings.Split(ansi.Hardwrap(strings.Join(lines, "\n"), width, true), "\n")
 	m.linesWidth = width
 	return m.lines
 }
 
-func promptDebugFieldLine(label, value string, width int) string {
+func promptDebugFieldLine(label, value string) string {
 	labelText := label + ":"
 	value = strings.TrimSpace(tui.TerminalText(value))
 	if value == "" {
 		value = "_empty_"
 	}
-	line := chatHistoryLabelStyle.Render(labelText) + " " + chatHistoryTextStyle.Render(value)
-	return truncateRenderedLine(line, width)
+	return chatHistoryLabelStyle.Render(labelText) + " " + chatHistoryTextStyle.Render(value)
 }
 
 func promptDebugMessageLines(index int, msg api.Message, width int) []string {
@@ -138,7 +138,7 @@ func promptDebugMapLines(label string, values map[string]any, width int) []strin
 }
 
 func promptDebugToolLines(index int, tool api.Tool, width int) []string {
-	name := strings.TrimSpace(tool.Function.Name)
+	name := strings.TrimSpace(tui.TerminalText(tool.Function.Name))
 	if name == "" {
 		name = "_unnamed_"
 	}
@@ -149,7 +149,7 @@ func promptDebugToolLines(index int, tool api.Tool, width int) []string {
 
 	params := tool.Function.Parameters
 	if params.Type != "" || params.Properties != nil {
-		kind := params.Type
+		kind := tui.TerminalText(params.Type)
 		if kind == "" {
 			kind = "object"
 		}

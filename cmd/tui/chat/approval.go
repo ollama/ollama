@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"strings"
 
@@ -72,44 +71,42 @@ func approvalScopes(request agent.ApprovalRequest) []string {
 	return scopes
 }
 
-func approvalText(req agent.ApprovalRequest, width int) string {
+func approvalLines(req agent.ApprovalRequest, width int) []string {
 	var lines []string
-	if review := req.DeniedReview; review != nil {
-		header := review.Model
-		if review.Outcome == "deny" {
-			header = "auto review denied"
-			if review.Risk != "" {
-				header += " (" + review.Risk + " risk)"
-			}
-			if review.Model != "" {
-				header += " · " + review.Model
-			}
-		}
-		lines = append(lines, tui.TerminalText(strings.TrimSpace(header+" "+review.Rationale)))
+	if req.DeniedReview != nil {
+		lines = reviewLines(req.DeniedReview, width)
 	}
 	for _, c := range req.Calls {
-		lines = append(lines, tui.TerminalText(c.ToolName))
-		if isShellToolName(c.ToolName) && len(c.Args) == 1 {
-			if command, ok := rawStringArg(c.Args, "command"); ok {
-				lines = append(lines, shellPromptPrefix(c.ToolName)+tui.TerminalText(command))
-				continue
-			}
+		if len(lines) > 0 {
+			lines = append(lines, "")
 		}
-		// Put the target first, even when a large write takes several pages.
-		args := c.Args
-		if path, ok := rawStringArg(c.Args, "path"); ok {
-			lines = append(lines, "path: "+tui.TerminalText(path))
-			args = maps.Clone(args)
-			delete(args, "path")
-		}
-		if c.ToolName == "edit" {
-			if summary := editApprovalSummary(args); summary != "" {
-				lines = append(lines, summary)
-			}
-		}
-		lines = append(lines, renderToolCallArgs(args, width)...)
+		lines = append(lines, toolCallLines(c.ToolName, c.Args, "", width)...)
 	}
-	return strings.Join(lines, "\n")
+	return lines
+}
+
+func reviewLines(review *agent.ReviewDecision, width int) []string {
+	title := "Auto review"
+	switch review.Outcome {
+	case "deny":
+		title += " denied"
+	case "allow":
+		title += " allowed"
+	}
+	var meta string
+	if review.Risk != "" {
+		meta += " (" + review.Risk + " risk)"
+	}
+	if review.Model != "" {
+		meta += " · " + review.Model
+	}
+	header := chatHeaderStyle.Render(title) + chatMetaStyle.Render(tui.TerminalText(meta))
+	lines := strings.Split(ansi.Wrap(header, width, ""), "\n")
+	if reason := strings.TrimSpace(review.Rationale); reason != "" {
+		text := ansi.Wrap(tui.TerminalText(reason), width-2, "")
+		lines = append(lines, indentLines(strings.Split(text, "\n"), "  ")...)
+	}
+	return lines
 }
 
 func editApprovalSummary(args map[string]any) string {
@@ -192,6 +189,10 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 		p.offset = max(0, p.offset-p.page)
 	case tea.KeyPgDown:
 		p.offset = min(p.maxOffset, p.offset+p.page)
+	case tea.KeyHome, tea.KeyCtrlHome:
+		p.offset = 0
+	case tea.KeyEnd, tea.KeyCtrlEnd:
+		p.offset = p.maxOffset
 	case tea.KeyEnter:
 		return &p.choices[p.cursor].decision
 	case tea.KeyRunes:
@@ -210,14 +211,21 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 }
 
 func (p *approvalPrompt) lines(width, height int) []string {
-	detail := strings.Split(ansi.Hardwrap(approvalText(p.req, width), width, true), "\n")
+	detail := approvalLines(p.req, width)
 	room := height - len(p.choices)
 	p.page = max(1, room-2)
 	p.maxOffset = max(0, len(detail)-p.page)
 	p.offset = min(p.offset, p.maxOffset)
 	var lines []string
 	if room >= 2 {
-		lines = append(lines, chatHeaderStyle.Render(ansi.Truncate("Allow this action?", width, "…")))
+		title := "Allow this action?"
+		if room == 2 && p.maxOffset > 0 {
+			title = "Allow?  pgup/pgdn"
+		}
+		lines = append(lines, chatHeaderStyle.Render(ansi.Truncate(title, width, "…")))
+		if len(detail)+2 <= p.page {
+			lines = append(lines, "")
+		}
 	}
 	lines = append(lines, detail[p.offset:min(len(detail), p.offset+p.page)]...)
 	if len(lines)+len(p.choices)+1 < height {

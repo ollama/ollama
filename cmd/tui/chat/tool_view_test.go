@@ -5,9 +5,57 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 )
+
+func TestToolViewerOpensAtFullCallBeforeLongOutput(t *testing.T) {
+	m := chatModel{layout: newLayout(42, 13), turn: testTurn(t)}
+	command := "printf '" + strings.Repeat("a", 32) + "    " + strings.Repeat("b", 65) + " THE-END'"
+	args := map[string]any{"command": command, "timeout": 30}
+	m.Update(agent.Event{Payload: &agent.ToolFinished{
+		ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args,
+		Content: strings.Repeat("output\n", 80) + "final result",
+	}})
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	view := strings.ReplaceAll(stripChatANSI(m.View()), "\n", "")
+	if !strings.Contains(view, "$ "+command) || !strings.Contains(view, "timeout: 30") || strings.Count(view, "printf") != 1 {
+		t.Fatalf("expected the whole call once above its output, got %q", view)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	if !strings.Contains(m.View(), "final result") {
+		t.Fatal("cannot reach the end of tool output")
+	}
+}
+
+func TestApprovalPagesPreserveCommandAndExtraArguments(t *testing.T) {
+	m := chatModel{layout: newLayout(29, 12), turn: testTurn(t)}
+	msg := approvalMsg{answer: make(chan agent.Approval, 1)}
+	command := "printf '" + strings.Repeat("abc  def ", 20) + "END'"
+	msg.req.AddToolCall("shell", "bash", "scope", map[string]any{"command": command, "timeout": 45})
+	m.Update(msg)
+	view := func() string {
+		text := stripChatANSI(m.View())
+		for _, row := range strings.Split(text, "\n") {
+			if lipgloss.Width(row) > m.layout.width {
+				t.Fatalf("clipped approval row %q", row)
+			}
+		}
+		return text
+	}
+	if first := view(); !strings.Contains(first, "$ printf") || !strings.Contains(first, "pgup/pgdn") {
+		t.Fatal(first)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	if last := view(); !strings.Contains(last, "END'") || !strings.Contains(last, "timeout: 45") || !strings.Contains(last, "› 1. Approve once") {
+		t.Fatal(last)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyHome})
+	if !strings.Contains(view(), "$ printf") || len(msg.answer) != 0 {
+		t.Fatal("navigation should return to the beginning without approving")
+	}
+}
 
 func TestToolViewerDoesNotChangeThinking(t *testing.T) {
 	for _, hide := range []bool{false, true} {

@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
 )
@@ -68,6 +67,20 @@ func TestSuggestionRequest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "docs", "guide.md"), []byte("PRIVATE-DOC"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	for name, content := range map[string]string{
+		".gitignore":      "private/\n**/*.log\n!credentials.json\n",
+		"docs/.gitignore": "/draft.md\n",
+		"docs/draft.md":   "", "docs/output.log": "", "private/customer.md": "",
+		".env.local": "", "credentials.json": "", "service.PEM": "", "id_ed25519": "",
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	requests := make(chan api.ChatRequest, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req api.ChatRequest
@@ -110,7 +123,7 @@ func TestSuggestionRequest(t *testing.T) {
 			t.Fatalf("suggestion instruction = %q", req.Messages[0].Content)
 		}
 		body, _ := json.Marshal(req)
-		for _, secret := range []string{dir, home, "PRIVATE-MODULE", "PRIVATE-DOC", "HIDDEN-SYSTEM", "OLD-HISTORY", "TOOL-RESULT", "PRIVATE-THINKING", "TAIL-MARKER", "unrelated:cloud"} {
+		for _, secret := range []string{dir, home, "PRIVATE-MODULE", "PRIVATE-DOC", "HIDDEN-SYSTEM", "unrelated:cloud"} {
 			if strings.Contains(string(body), secret) {
 				t.Fatalf("suggestion sent %q", secret)
 			}
@@ -121,9 +134,9 @@ func TestSuggestionRequest(t *testing.T) {
 	startup := func() string {
 		t.Helper()
 		s.cloud = false
-		local := get(s.suggestion("", ""), "writer", "low", 512)
+		local := get(s.suggestion(), "writer", "low", 512)
 		s.cloud = true
-		cloud := get(s.suggestion("", ""), suggestionCloudModel, false, 64)
+		cloud := get(s.suggestion(), suggestionCloudModel, false, 64)
 		if local != cloud {
 			t.Fatalf("startup user prompts differ\nlocal: %q\ncloud: %q", local, cloud)
 		}
@@ -155,38 +168,13 @@ func TestSuggestionRequest(t *testing.T) {
 	if !ok || len(tree)/4 > 1000 || !strings.HasSuffix(text, "\n[truncated]") || strings.Count(text, "\n[truncated]") != 1 {
 		t.Fatalf("unexpected truncated prompt (%d bytes of tree): %q", len(tree), text)
 	}
-	user := api.Message{Role: "user", Content: "Latest request " + strings.Repeat("界", 240) + "TAIL-MARKER"}
-	result := &agent.RunResult{Status: agent.RunStatusDone, Messages: []api.Message{
-		{Role: "user", Content: "OLD-HISTORY"},
-		{Role: "tool", Content: "TOOL-RESULT"},
-		{Role: "assistant", Thinking: "PRIVATE-THINKING", Content: "Visible answer " + strings.Repeat("界", 320) + "TAIL-MARKER"},
-	}}
-	if text := get(s.followupSuggestion(result, user, ""), suggestionCloudModel, false, 64); text != "User request: Latest request "+strings.Repeat("界", 225)+"\nFinal answer: Visible answer "+strings.Repeat("界", 305) {
-		t.Fatal(text)
-	}
-	if s.followupSuggestion(result, user, "notes") != nil || s.followupSuggestion(result, api.Message{Content: "/clear"}, "") != nil {
-		t.Fatal("slash or skill scheduled a follow-up")
-	}
-	user.Images = []api.ImageData{{0, 1, 2}}
-	if s.followupSuggestion(result, user, "") != nil {
-		t.Fatal("attachment scheduled follow-up")
-	}
-	user.Images = nil
-	result.Status = agent.RunStatusCanceled
-	if s.followupSuggestion(result, user, "") != nil {
-		t.Fatal("canceled turn scheduled follow-up")
-	}
-	result.Status = agent.RunStatusDone
 	s.cloudEnabled = false
-	if s.suggestion("", "") != nil || s.followupSuggestion(result, user, "") != nil {
+	if s.suggestion() != nil {
 		t.Fatal("cloud disabled")
 	}
 	s.cloud = false
-	if s.followupSuggestion(result, user, "") != nil {
-		t.Fatal("local follow-up")
-	}
 	s.sessionCtx = nil
-	if s.suggestion("", "") != nil {
+	if s.suggestion() != nil {
 		t.Fatal("noninteractive suggestion")
 	}
 }
@@ -208,7 +196,7 @@ func TestSuggestionCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan string, 1)
-	go func() { done <- s.suggestion("", "")(ctx) }()
+	go func() { done <- s.suggestion()(ctx) }()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
@@ -254,7 +242,7 @@ func TestCloudSuggestionStopsAtCompleteLine(t *testing.T) {
 	defer server.Close()
 	base, _ := url.Parse(server.URL)
 	s := taskSession{sessionCtx: t.Context(), client: api.NewClient(base, server.Client()), info: &api.ShowResponse{}, cloud: true, cloudEnabled: true}
-	if text := s.suggestion("", "")(t.Context()); text != "Explain the tests." {
+	if text := s.suggestion()(t.Context()); text != "Explain the tests." {
 		t.Fatalf("got %q", text)
 	}
 	select {
@@ -299,7 +287,7 @@ func TestLocalSuggestionStructuredResponse(t *testing.T) {
 				info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}},
 				opts: runOptions{Model: "basic"},
 			}
-			if got := s.suggestion("", "")(t.Context()); got != tc.want {
+			if got := s.suggestion()(t.Context()); got != tc.want {
 				t.Fatalf("suggestion = %q, want %q", got, tc.want)
 			}
 		})

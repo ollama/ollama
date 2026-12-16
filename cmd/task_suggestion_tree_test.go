@@ -61,6 +61,62 @@ func TestSuggestionDirectoryTree(t *testing.T) {
 	}
 }
 
+func TestSuggestionIgnoreScope(t *testing.T) {
+	dir := t.TempDir()
+	for name, data := range map[string]string{
+		".gitignore":        "/local.txt\n*.csv\n!sample.csv\ncache/\nsrc/**/generated.*\nexport/**\n!export/public.txt\n",
+		"export/public.txt": "", "export/internal.txt": "",
+		"local.txt": "", "sample.csv": "", "client.csv": "", "cache/data": "",
+		"src/local.txt": "", "src/generated.go": "", "src/code/generated.js": "",
+		"src/.gitignore": "old.md\n", "src/old.md": "", "test/old.md": "",
+	} {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := suggestionDirectoryTree(t.Context(), dir), suggestionTreeHeader+"\nexport/\n  public.txt\nsample.csv\nsrc/\n  code/\n  local.txt\ntest/\n  old.md"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestSuggestionRecursiveIgnores(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, name string
+		want          bool
+	}{
+		{"**/*.log", "app.log", true},
+		{"src/**/generated.*", "src/a/b/generated.go", true},
+		{"src/*/generated.*", "src/a/b/generated.go", false},
+		{"src/**/file/?.go", "src/file/file/é.go", true},
+		{"**/lib/**/data[0-9]", "pkg/lib/local/lib/data9", true},
+		{"**/lib/**/data[0-9]", "pkg/lib/local/lib/datax", false},
+	} {
+		if got := matchSuggestionPath(tc.pattern, tc.name); got != tc.want {
+			t.Errorf("match %q against %q = %v, want %v", tc.pattern, tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSuggestionOmitsTreeWhenIgnoreFileIsUnsafe(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "report.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ignore := filepath.Join(dir, ".gitignore")
+	for _, rules := range []string{"[broken", strings.Repeat("#", 65536) + "\nreport.txt"} {
+		if err := os.WriteFile(ignore, []byte(rules), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if tree := suggestionDirectoryTree(t.Context(), dir); tree != "" {
+			t.Fatalf("unfiltered suggestion tree: %q", tree)
+		}
+	}
+}
+
 func TestSuggestionDirectoryTreeBudget(t *testing.T) {
 	dir := t.TempDir()
 	makeFile := func(i, length int) {

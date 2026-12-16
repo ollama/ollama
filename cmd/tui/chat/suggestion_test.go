@@ -34,6 +34,40 @@ func TestComposerSuggestion(t *testing.T) {
 	}
 }
 
+func TestSuggestionSurvivesArrowNavigation(t *testing.T) {
+	for _, when := range []string{"before history", "in history", "after history"} {
+		t.Run(when, func(t *testing.T) {
+			m := chatModel{ctx: t.Context(), layout: newLayout(80, 15)}
+			m.composer.addPromptHistory("Older prompt")
+			const text = "Explain the tests."
+			ready := m.requestSuggestion(func(context.Context) string { return text })
+			if when == "before history" {
+				m.Update(ready())
+			}
+			m.key(tea.KeyMsg{Type: tea.KeyLeft})
+			m.key(tea.KeyMsg{Type: tea.KeyUp})
+			if when == "in history" {
+				m.Update(ready())
+			}
+			if string(m.composer.input) != "Older prompt" || strings.Contains(m.View(), text) {
+				t.Fatal("suggestion replaced recalled input")
+			}
+			m.key(tea.KeyMsg{Type: tea.KeyDown})
+			m.key(tea.KeyMsg{Type: tea.KeyRight})
+			if when == "after history" {
+				m.Update(ready())
+			}
+			if !strings.Contains(m.View(), text) || len(m.composer.input) != 0 {
+				t.Fatal("returning to the empty draft lost the suggestion")
+			}
+			m.key(tea.KeyMsg{Type: tea.KeyTab})
+			if string(m.composer.input) != text || m.turn != nil {
+				t.Fatal("Tab should restore an editable draft")
+			}
+		})
+	}
+}
+
 func TestSuggestionIgnoresLateResult(t *testing.T) {
 	m := chatModel{ctx: t.Context(), layout: newLayout(36, 10), state: State{SessionState: SessionState{Commands: Catalog{{Name: "/help", Description: "Show commands"}}}}}
 	var requestCtx context.Context
@@ -64,35 +98,6 @@ func TestSuggestionIgnoresLateResult(t *testing.T) {
 	m.key(tea.KeyMsg{Type: tea.KeyTab})
 	if got := string(m.composer.input); got != strings.Repeat("界", 60) {
 		t.Fatalf("accepted %q", got)
-	}
-}
-
-func TestFollowupRequiresIdleComposerAndSuccessfulTurn(t *testing.T) {
-	for _, tc := range []struct {
-		name                    string
-		draft, canceled, failed bool
-		want                    bool
-	}{
-		{"fresh", false, false, false, true}, {"draft", true, false, false, false}, {"interrupted", false, true, false, false}, {"failed", false, false, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := chatModel{ctx: t.Context(), layout: newLayout(80, 15), turn: testTurn(t)}
-			if tc.draft {
-				m.composer.insertInputRunes([]rune("keep my draft"))
-			}
-			if tc.canceled {
-				m.turn.cancel()
-			}
-			done := doneMsg{reply: Reply{Followup: func(context.Context) string { return "Suggest a follow-up." }}}
-			if tc.failed {
-				done.err = context.DeadlineExceeded
-			}
-			m.Update(done)
-			if (m.suggestion != nil) != tc.want || tc.draft && string(m.composer.input) != "keep my draft" {
-				t.Fatal("unexpected follow-up or lost draft")
-			}
-			m.dismissSuggestion()
-		})
 	}
 }
 

@@ -66,8 +66,6 @@ func TestTaskPickerInventory(t *testing.T) {
 		}
 	}
 	check("/model", "local1", "remote:cloud", "extra:cloud")
-	check("/local", "local1")
-	check("/cloud", "remote:cloud", "extra:cloud")
 	check("/load", "local1", "remote:cloud")
 	check("/reviewer model", "local1", "remote:cloud", "extra:cloud")
 	if tags.Load() != 1 || recommendations.Load() != 1 {
@@ -76,7 +74,7 @@ func TestTaskPickerInventory(t *testing.T) {
 	if got := run("/list").Text; got != "local2:latest\nremote:cloud" {
 		t.Fatalf("/list returned %q", got)
 	}
-	check("/local", "local2")
+	check("/model", "local2", "remote:cloud", "extra:cloud")
 	s.conversation.load([]api.Message{{Role: "user", Content: "Remember this"}})
 	run("/save snapshot")
 	check("/load", "local3", "remote:cloud")

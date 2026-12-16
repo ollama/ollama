@@ -48,8 +48,7 @@ type Input struct {
 }
 
 type Reply struct {
-	State    SessionState
-	Followup Suggest
+	State SessionState
 	Result
 }
 
@@ -73,7 +72,7 @@ func (messages Load) apply(m *chatModel) tea.Cmd {
 type Clear struct{}
 
 func (Clear) apply(m *chatModel) tea.Cmd {
-	m.transcript = transcript{}
+	m.transcript.load(nil)
 	return tea.ClearScreen
 }
 
@@ -103,8 +102,9 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 	defer cancel()
 	m := &chatModel{
 		ctx: ctx, exec: exec, state: state,
-		composer: newComposer(state.History),
-		layout:   newLayout(80, 24),
+		composer:   newComposer(state.History),
+		transcript: transcript{tmux: os.Getenv("TMUX") != ""},
+		layout:     newLayout(80, 24),
 	}
 	if len(initial) != 0 {
 		m.state.InitialSuggestion = nil
@@ -134,7 +134,7 @@ func (m *chatModel) loadTranscript(messages []api.Message) {
 }
 
 func (m *chatModel) Init() tea.Cmd {
-	header := m.layout.printBlock(chatHeaderStyle.Render("Ollama") + "  " + tui.TerminalText(m.state.Model) + "\n" + chatMetaStyle.Render(tui.TerminalText(m.state.Dir)) + "\n")
+	header := m.transcript.printBlock(m.layout, chatHeaderStyle.Render("Ollama")+"  "+tui.TerminalText(m.state.Model)+"\n"+chatMetaStyle.Render(tui.TerminalText(m.state.Dir))+"\n")
 	suggest := m.requestSuggestion(m.state.InitialSuggestion)
 	m.state.InitialSuggestion = nil
 	var account, allocation tea.Cmd
@@ -185,9 +185,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case suggestionMsg:
 		if v.request == m.suggestion && v.request != nil {
 			m.suggestion = nil
-			if m.canSuggest() {
-				m.composer.suggestion = v.text
-			}
+			m.composer.suggestion = v.text
 		}
 		return m, m.warmupAllocation()
 	case allocationMsg:
@@ -235,10 +233,6 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agent.Event:
 		return m, tea.Sequence(m.transcript.event(v, m.state, m.layout), m.turn.wait())
 	case doneMsg:
-		followup := v.reply.Followup
-		if v.err != nil || m.turn.ctx.Err() != nil {
-			followup = nil
-		}
 		m.turn.cancel()
 		if m.state.Model != v.reply.State.Model {
 			m.pendingEffort = ""
@@ -255,12 +249,12 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if v.err == nil && v.reply.Action != nil {
 			closeViewer = m.transcript.closeToolView()
 		}
-		finish := m.transcript.finish(v.reply.Text, v.err, m.layout)
+		finish := m.transcript.finish(v.reply.Text, v.err, m.state, m.layout)
 		if v.err == nil && v.reply.Action != nil {
 			action = v.reply.Action.apply(m)
 		}
 		m.turn = nil
-		return m, tea.Sequence(closeViewer, finish, action, m.requestSuggestion(followup))
+		return m, tea.Sequence(closeViewer, finish, action)
 	case pickerItemsMsg:
 		if v.picker == m.overlay.picker {
 			if v.err != nil {
@@ -300,9 +294,13 @@ func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
 		v.move(-delta, m.layout)
 		return
 	}
+	if p := m.overlay.approval; p != nil {
+		p.offset = clamp(p.offset-delta, 0, p.maxOffset)
+		return
+	}
 	if h := m.transcript.history; h != nil {
 		h.scroll = clamp(h.scroll+delta, 0, h.limit())
-	} else if live := &m.transcript.live; live.overflow && m.overlay.approval == nil {
+	} else if live := &m.transcript.live; live.screen == liveReader {
 		page, _ := m.liveViewport(len(m.composer.box(m.layout, false)))
 		live.scroll = clamp(live.scroll+delta, 0, max(0, len(live.lines)-max(1, page)))
 	}
@@ -315,7 +313,13 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		m.dismissSuggestion()
 		return nil
 	}
-	if key != "enter" || len(m.composer.input) != 0 {
+	switch key {
+	case "up", "down", "left", "right":
+	case "enter":
+		if len(m.composer.input) != 0 {
+			m.dismissSuggestion()
+		}
+	default:
 		m.dismissSuggestion()
 	}
 	if m.armedKey != "" && m.armedKey != key {
@@ -384,6 +388,7 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	case "ctrl+home", "pgup":
 		return m.openHistory(key)
 	case "ctrl+l":
+		m.transcript.recent = nil
 		return tea.ClearScreen
 	case "ctrl+r":
 		return m.dispatch(Input{Text: "/model"}, false)

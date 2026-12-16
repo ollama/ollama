@@ -3,6 +3,7 @@ package chat
 import (
 	"strings"
 	"testing"
+	"time"
 
 	coreagent "github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
@@ -23,7 +24,7 @@ func TestTurnMetricsStatus(t *testing.T) {
 				EvalCount:             11,
 				PromptEvalCachedCount: cachedTokens(40),
 			},
-			want: "in 68  out 11  ch 59%",
+			want: "68 in · 11 out · 59% cached",
 		},
 		{
 			name: "no cache hit yet",
@@ -32,7 +33,7 @@ func TestTurnMetricsStatus(t *testing.T) {
 				EvalCount:             11,
 				PromptEvalCachedCount: cachedTokens(0),
 			},
-			want: "in 68  out 11  ch 0%",
+			want: "68 in · 11 out · 0% cached",
 		},
 		{
 			name: "cache hit not reported",
@@ -40,7 +41,17 @@ func TestTurnMetricsStatus(t *testing.T) {
 				PromptEvalCount: 68,
 				EvalCount:       11,
 			},
-			want: "in 68  out 11",
+			want: "68 in · 11 out",
+		},
+		{
+			name:    "slow generation with output only",
+			metrics: &api.Metrics{EvalCount: 1, EvalDuration: 4 * time.Second},
+			want:    "1 out · 0.25 tok/s",
+		},
+		{
+			name:    "invalid cache and duration are omitted",
+			metrics: &api.Metrics{PromptEvalCount: 68, EvalCount: 11, EvalDuration: -time.Second, PromptEvalCachedCount: cachedTokens(69)},
+			want:    "68 in · 11 out",
 		},
 		{
 			name:    "no usage reported",
@@ -56,27 +67,43 @@ func TestTurnMetricsStatus(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m := transcript{lastTurnMetrics: tc.metrics}
-			if got := m.turnMetricsStatus(); got != tc.want {
+			if got := m.turnMetricsStatus(120); got != tc.want {
 				t.Fatalf("turnMetricsStatus = %q, want %q", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestTurnMetricsStatusClampsAndCompacts(t *testing.T) {
-	m := transcript{lastTurnMetrics: &api.Metrics{
-		PromptEvalCount:       20480,
-		EvalCount:             1,
-		PromptEvalCachedCount: cachedTokens(20480),
+func TestFooterMetricsFitWithoutDisplacingStatusOrHint(t *testing.T) {
+	state := State{SessionState: SessionState{Model: "writer", Context: 8192}}
+	transcript := transcript{lastTurnMetrics: &api.Metrics{
+		PromptEvalCount:       2921,
+		EvalCount:             103,
+		EvalDuration:          2450 * time.Millisecond,
+		PromptEvalCachedCount: cachedTokens(2892),
 	}}
-	if got := m.turnMetricsStatus(); got != "in 20k  out 1  ch 100%" {
-		t.Fatalf("turnMetricsStatus = %q", got)
-	}
-
-	m.lastTurnMetrics.PromptEvalCount = 100
-	*m.lastTurnMetrics.PromptEvalCachedCount = 120
-	if got := m.turnMetricsStatus(); got != "in 100  out 1  ch 100%" {
-		t.Fatalf("over-reporting cache clamp = %q, want clamped 100%%", got)
+	for _, tc := range []struct {
+		width int
+		want  string
+	}{
+		{100, "2,921 in · 103 out · 99% cached · 42 tok/s"},
+		{70, "2,921 in · 103 out · 42 tok/s"},
+		{60, "2,921 in · 42 tok/s"},
+		{49, "42 tok/s"},
+		{40, ""},
+	} {
+		line := stripChatANSI(newLayout(tc.width, 24).footer(state, &transcript, false, false))
+		left, ok := strings.CutSuffix(line, "/ for commands")
+		if !ok {
+			t.Fatalf("width %d lost command hint: %q", tc.width, line)
+		}
+		want := "writer  ·  0% of 8K"
+		if tc.want != "" {
+			want += "  ·  " + tc.want
+		}
+		if got := strings.TrimSpace(left); got != want {
+			t.Errorf("width %d footer = %q, want %q", tc.width, got, want)
+		}
 	}
 }
 
@@ -92,13 +119,22 @@ func TestApplyAgentEventMetricsFeedsStatusLine(t *testing.T) {
 	}
 
 	line := strings.TrimSpace(stripChatANSI(m.View()))
-	if !strings.Contains(line, "in 68  out 11  ch 59%") {
+	if !strings.Contains(line, "68 in · 11 out · 59% cached") {
 		t.Fatalf("status line without model = %q, want metrics segment", line)
 	}
 
 	m.Update(coreagent.Event{Payload: &coreagent.MetricsEvent{}})
 	if m.transcript.lastTurnMetrics == nil {
 		t.Fatal("nil metrics event clobbered last known usage")
+	}
+
+	m.Update(coreagent.Event{Payload: &coreagent.MetricsEvent{Metrics: &api.Metrics{
+		EvalCount:     24,
+		EvalDuration:  2 * time.Second,
+		TotalDuration: 12 * time.Second,
+	}}})
+	if line := stripChatANSI(m.View()); !strings.Contains(line, "24 out · 12 tok/s") || strings.Contains(line, "59% cached") {
+		t.Fatalf("status line after second generation = %q, want latest metrics", line)
 	}
 }
 
@@ -113,7 +149,7 @@ func TestApplyAgentEventMetricsClearsOnNewChat(t *testing.T) {
 	if m.transcript.lastTurnMetrics != nil {
 		t.Fatalf("metrics survived /new: %#v", m.transcript.lastTurnMetrics)
 	}
-	if line := stripChatANSI(m.View()); strings.Contains(line, "in ") {
+	if line := stripChatANSI(m.View()); strings.Contains(line, "68 in") {
 		t.Fatalf("status line still shows metrics after /new: %q", line)
 	}
 }

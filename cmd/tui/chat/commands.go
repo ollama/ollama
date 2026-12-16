@@ -58,6 +58,7 @@ func (c Catalog) help() string {
 // Local handlers only see values captured on the event loop.
 type Snapshot struct {
 	Preferences
+	Width                         int
 	Model, Reviewer, Effort, Help string
 	Mode, EffectiveMode           agent.ApprovalMode
 	SuppressThinking              bool
@@ -209,6 +210,7 @@ func (m *chatModel) dispatch(in Input, fromComposer bool) tea.Cmd {
 
 func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cmd {
 	snapshot := m.state.Snapshot()
+	snapshot.Width = m.layout.width
 	if m.pendingEffort != "" {
 		snapshot.Effort = m.pendingEffort
 	}
@@ -226,7 +228,7 @@ func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cm
 			echo = m.transcript.user(text, m.layout)
 		}
 		print = m.transcript.commandText(result.Text, m.layout)
-		if m.transcript.live.overflow && result.Action == nil {
+		if m.transcript.live.screen == liveReader && result.Action == nil {
 			name, _ := SplitCommand(text)
 			m.overlay.page = commandPage(name, result.Text)
 		}

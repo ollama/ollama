@@ -46,8 +46,7 @@ func (m *chatModel) openToolView() tea.Cmd {
 	m.notice = ""
 	t.toolView = v
 	v.reflow(m.layout)
-	v.offset = v.limit(m.layout)
-	if fromHistory || t.live.overflow {
+	if fromHistory || t.live.screen == liveReader {
 		return nil
 	}
 	return enterReader()
@@ -58,26 +57,32 @@ func (m *transcript) closeToolView() tea.Cmd {
 		return nil
 	}
 	m.toolView = nil
-	if m.live.overflow {
+	if m.live.screen == liveReader {
 		return nil
 	}
-	return tea.Sequence(leaveReader(), m.commit(""))
+	if m.live.screen == livePreview {
+		return tea.DisableMouse
+	}
+	return tea.Sequence(leaveReader(), m.printCommitted())
 }
 
 func (v *toolViewer) reflow(l layout) {
+	opening := v.lines == nil
 	v.lines = nil
 	for i, call := range v.calls {
 		if i > 0 {
 			v.lines = append(v.lines, "")
 		}
-		label := tui.TerminalText(toolInvocationLabel(call.detail, call.args))
+		if opening && i == len(v.calls)-1 {
+			v.offset = len(v.lines)
+		}
 		status := string(call.status)
 		if status == "" {
 			status = "pending"
 		}
-		v.lines = append(v.lines, styledRows(label+" · "+status, l.width, chatHeaderStyle)...)
-		v.lines = append(v.lines, renderToolCallDetailLines(call, l.width)...)
+		v.lines = append(v.lines, toolCallLines(call.detail, call.args, status, l.width)...)
 		if content := tui.TerminalText(strings.TrimRight(call.content, "\n")); content != "" {
+			v.lines = append(v.lines, "")
 			if looksLikeUnifiedDiff(content) {
 				v.lines = append(v.lines, splitRenderedBody(renderDiffForView(content, l.width))...)
 			} else {
@@ -97,7 +102,7 @@ func (v *toolViewer) move(delta int, l layout) {
 func (v *toolViewer) view(l layout) string {
 	rows := []string{chatHeaderStyle.Render("Tool output")}
 	rows = append(rows, v.lines[v.offset:min(len(v.lines), v.offset+l.height-2)]...)
-	rows = append(rows, chatMetaStyle.Render(ansi.Truncate("↑/↓ scroll   pgup/pgdn page   ctrl+o / esc close", l.width, "…")))
+	rows = append(rows, chatMetaStyle.Render(ansi.Truncate("↑↓ scroll   pgup/pgdn page   ctrl+o/esc close", l.width, "…")))
 	return strings.Join(rows, "\n")
 }
 

@@ -120,7 +120,7 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	if len(req.Messages) != 3 || req.Messages[1].Content != "original" {
 		t.Fatal("the CLI should send stored messages exactly once")
 	}
-	switched := execute("/cloud writer")
+	switched := execute("/model writer:cloud")
 	state := switched.State
 	if !strings.Contains(switched.Text, "conversation") || state.Reviewer != agent.DefaultCloudReviewer {
 		t.Fatalf("cloud switch = %+v", switched)
@@ -140,7 +140,7 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	if state.Reviewer != "independent" {
 		t.Errorf("override %s", state.Reviewer)
 	}
-	execute("/local writer")
+	execute("/model writer")
 	if text := execute("/show privacy").Text; strings.Contains(text, "proposed actions") || strings.Contains(text, "conversation") {
 		t.Fatalf("stale cloud disclosure = %q", text)
 	}
@@ -276,6 +276,70 @@ func TestTaskImportAndInvokeSkill(t *testing.T) {
 	}
 }
 
+func TestTaskSkillDescriptionDisplay(t *testing.T) {
+	dir := t.TempDir()
+	skill := filepath.Join(dir, "review")
+	if err := os.Mkdir(skill, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	description := "Review\n  changes " + strings.Repeat("界", 40) + " including tests."
+	data := "---\nname: review\ndescription: |\n  " + description + "\n---\nRead the diff."
+	if err := os.WriteFile(filepath.Join(skill, "SKILL.md"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skills, err := agent.DiscoverSkills(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := taskSession{dir: dir, skills: skills, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	want := "Review changes " + strings.Repeat("界", 20) + "…"
+	for _, name := range []string{"/skills", "/help"} {
+		reply, err := executeTask(t.Context(), &s, name)
+		if err != nil || !strings.Contains(reply.Text, want) || strings.Contains(reply.Text, "including tests") {
+			t.Fatalf("%s: %q, %v", name, reply.Text, err)
+		}
+	}
+	_, opts := s.core()
+	if !strings.Contains(opts.SystemPrompt, "Review\nchanges "+strings.Repeat("界", 40)+" including tests.") {
+		t.Fatalf("shortened skill in request: %q", opts.SystemPrompt)
+	}
+}
+
+func TestTaskPromptScreens(t *testing.T) {
+	s := taskSession{dir: t.TempDir(), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	s.opts.System = "Use Go."
+	run := func(text string) chatui.Reply {
+		t.Helper()
+		reply, err := executeTask(t.Context(), &s, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	system := run("/system")
+	body, ok := system.Action.(chatui.SystemPrompt)
+	if !ok || system.Text != "" || !strings.HasPrefix(string(body), "Use Go.") || body == "Use Go." {
+		t.Fatalf("system screen = %+v", system.Result)
+	}
+	prompt := run("/prompt")
+	preview, ok := prompt.Action.(chatui.Preview)
+	if !ok || prompt.Text != "" || len(preview.Request.Tools) == 0 || len(preview.Request.Messages) != 1 || preview.Request.Messages[0].Content != string(body) {
+		t.Fatalf("request preview = %+v", prompt.Result)
+	}
+	if run("/system off").Text != "Built-in prompt off" || run("/system").Action != chatui.SystemPrompt("Use Go.") {
+		t.Fatal("disabling built-in prompt must keep explicit system instructions")
+	}
+	if run("/system on").Text != "Built-in prompt on" || run("/system").Action != body {
+		t.Fatal("enabling built-in prompt did not restore full instructions")
+	}
+	s.homePending = true
+	for _, name := range []string{"/system", "/prompt"} {
+		if reply, err := executeTask(t.Context(), &s, name); err == nil || reply.Action != nil || reply.Text != "" {
+			t.Fatalf("%s opened before home confirmation: %+v, %v", name, reply.Result, err)
+		}
+	}
+}
+
 func TestTaskCommandCatalog(t *testing.T) {
 	s := taskSession{info: &api.ShowResponse{}}
 	help, err := executeTask(t.Context(), &s, "/?")
@@ -307,6 +371,14 @@ func TestTaskCommandCatalog(t *testing.T) {
 	}
 	if !names["/new"] || !names["/quit"] || !names["/exit"] {
 		t.Error("missing compatibility aliases")
+	}
+	for _, name := range []string{"/local", "/cloud"} {
+		if names[name] || slices.Contains(strings.Fields(help.Text), name) || help.State.Commands.Resolve(name+" writer") != nil {
+			t.Errorf("obsolete model command %q is still available", name)
+		}
+		if _, err := executeTask(t.Context(), &s, name+" writer"); err == nil || !strings.Contains(err.Error(), "unknown command") {
+			t.Errorf("%s should be unknown, got %v", name, err)
+		}
 	}
 }
 
@@ -403,25 +475,24 @@ func TestTaskLocalModelNames(t *testing.T) {
 	base, _ := url.Parse(server.URL)
 	s := taskSession{client: api.NewClient(base, server.Client()), cloudEnabled: true}
 	ctx := t.Context()
-	for _, tc := range []struct{ cmd, name string }{
-		{"/model", "cloud/literal"},
-		{"/local", "writer:7b"},
-	} {
-		if _, err := s.commandModel(ctx, tc.cmd, tc.name); err != nil {
+	for _, name := range []string{"cloud/literal", "writer:7b"} {
+		if _, err := s.commandModel(ctx, "/model", name); err != nil {
 			t.Fatal(err)
 		}
-		if s.cloud || s.opts.Model != tc.name || s.state().Model != tc.name {
-			t.Fatalf("%s %s resolved to %q (cloud %v)", tc.cmd, tc.name, s.opts.Model, s.cloud)
+		if s.cloud || s.opts.Model != name || s.state().Model != name {
+			t.Fatalf("/model %s resolved to %q (cloud %v)", name, s.opts.Model, s.cloud)
 		}
-		if reviewer, err := s.resolveReviewer(ctx, tc.name); err != nil || reviewer != tc.name {
-			t.Errorf("reviewer for %q = %q, %v", tc.name, reviewer, err)
-		}
-	}
-	for _, name := range []string{"stub", "cloud/missing"} {
-		if _, err := s.commandModel(ctx, "/local", name); err == nil || s.opts.Model != "writer:7b" {
-			t.Errorf("/local %s must leave the current model unchanged", name)
+		if reviewer, err := s.resolveReviewer(ctx, name); err != nil || reviewer != name {
+			t.Errorf("reviewer for %q = %q, %v", name, reviewer, err)
 		}
 	}
+	s.cloudEnabled = false
+	for _, name := range []string{"stub", "missing:cloud"} {
+		if _, err := s.commandModel(ctx, "/model", name); err == nil || err.Error() != "cloud is disabled" || s.opts.Model != "writer:7b" || s.cloud {
+			t.Errorf("/model %s with cloud disabled changed the model to %q or returned an unexpected error: %v", name, s.opts.Model, err)
+		}
+	}
+	s.cloudEnabled = true
 	if _, err := s.commandModel(ctx, "/model", "cloud/missing"); err != nil || s.opts.Model != "missing:cloud" || !s.cloud {
 		t.Fatalf("cloud alias resolved to %q, %v", s.opts.Model, err)
 	}
@@ -492,15 +563,15 @@ func TestTaskModelSystemAndThinking(t *testing.T) {
 	}
 	execute("before")
 	<-requests
-	execute("/cloud writer")
+	execute("/model writer:cloud")
 	send("default writer:cloud", "before", 4, "none")
-	execute("/local second")
+	execute("/model second")
 	send("default second", "before", 6, "max")
 	execute("/set system explicit")
 	execute("/model plain")
 	send("explicit", "before", 8, "")
 	execute("/set system")
-	execute("/cloud writer")
+	execute("/model writer:cloud")
 	send("", "before", 10, "")
 	send("", "before", 12, "")
 	execute("/load saved")

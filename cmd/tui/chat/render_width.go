@@ -61,6 +61,9 @@ func chatDisplayWidthCut(line string, width int) int {
 		}
 		i += size
 	}
+	if hardCut == len(line) {
+		return hardCut
+	}
 	if spaceCut > 0 && spaceWidth > 0 {
 		return spaceCut
 	}

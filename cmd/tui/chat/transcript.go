@@ -105,11 +105,11 @@ func renderEntry(entry chatEntry) (string, string) {
 	case "compaction_summary":
 		return chatToolDoneStyle.Render("•") + " ", "Compacted summary"
 	case "tool":
-		prefix := toolStatusStyle(entry.status).Render("•") + " "
+		prefix := chatMessageIndent + toolStatusStyle(entry.status).Render("•") + " "
 		return prefix, toolStatusLine(entry)
 	case "tool_group":
-		prefix := toolGroupPrefixStyle(entry).Render("•") + " "
-		return prefix, toolGroupStatusLine(entry)
+		prefix := chatMessageIndent + toolGroupPrefixStyle(entry).Render("•") + " "
+		return prefix, chatToolOutputStyle.Render(toolGroupStatusLine(entry))
 	case "error":
 		return chatErrorStyle.Render("err ") + " ", entry.content
 	default:
@@ -133,6 +133,8 @@ func (m *transcript) renderEntryLines(entry chatEntry, body string, width int, c
 		return indentLines(splitRenderedBody(renderMarkdownForViewWithCodeCache(body, innerWidth, codeCache)), chatMessageIndent)
 	case "thinking":
 		return nil
+	case "tool", "tool_group":
+		return strings.Split(ansi.Wrap(body, width, ""), "\n")
 	case "system", "slash":
 		return splitRenderedBody(renderMarkdownForViewWithCodeCache(body, width, codeCache))
 	case "user":
@@ -211,38 +213,53 @@ func formatTokenCount(count int) string {
 	return fmt.Sprintf("%d tokens", count)
 }
 
-func (m *transcript) turnMetricsStatus() string {
+func (m *transcript) turnMetricsStatus(width int) string {
 	metrics := m.lastTurnMetrics
-	if metrics == nil {
+	if metrics == nil || width <= 0 {
 		return ""
 	}
-	input := max(metrics.PromptEvalCount, 0)
-	output := max(metrics.EvalCount, 0)
-	if input <= 0 && output <= 0 {
-		return ""
+	var input, output, cache, speed string
+	if metrics.PromptEvalCount > 0 {
+		input = formatInteger(metrics.PromptEvalCount) + " in"
+		if cached := metrics.PromptEvalCachedCount; cached != nil && *cached >= 0 && *cached <= metrics.PromptEvalCount {
+			cache = fmt.Sprintf("%.0f%% cached", 100*float64(*cached)/float64(metrics.PromptEvalCount))
+		}
 	}
-	status := "in " + formatContextTokenCount(input) + "  out " + formatContextTokenCount(output)
-	if metrics.PromptEvalCachedCount != nil && input > 0 {
-		cached := max(0, *metrics.PromptEvalCachedCount)
-		hit := (cached*100 + input/2) / input
-		status += fmt.Sprintf("  ch %d%%", min(hit, 100))
+	if metrics.EvalCount > 0 {
+		output = formatInteger(metrics.EvalCount) + " out"
+		if metrics.EvalDuration > 0 {
+			rate := float64(metrics.EvalCount) / metrics.EvalDuration.Seconds()
+			switch {
+			case rate < 0.01:
+				speed = "<0.01 tok/s"
+			case rate < 1:
+				speed = fmt.Sprintf("%.2f tok/s", rate)
+			case rate < 10:
+				speed = fmt.Sprintf("%.1f tok/s", rate)
+			default:
+				speed = fmt.Sprintf("%.0f tok/s", rate)
+			}
+		}
 	}
-	return status
-}
 
-func formatContextTokenCount(value int) string {
-	sign := ""
-	if value < 0 {
-		sign = "-"
-		value = -value
+	const separator = " · "
+	remaining := width + lipgloss.Width(separator)
+	for _, field := range []*string{&speed, &input, &output, &cache} {
+		cost := lipgloss.Width(*field) + lipgloss.Width(separator)
+		if cost > remaining {
+			*field = ""
+		}
+		if *field != "" {
+			remaining -= cost
+		}
 	}
-	if value >= 950_000 {
-		return fmt.Sprintf("%s%dM", sign, int(float64(value)/1_000_000+0.5))
+	var fields []string
+	for _, field := range []string{input, output, cache, speed} {
+		if field != "" {
+			fields = append(fields, field)
+		}
 	}
-	if value >= 10_240 {
-		return fmt.Sprintf("%s%dk", sign, int(float64(value)/1024+0.5))
-	}
-	return sign + formatInteger(value)
+	return strings.Join(fields, separator)
 }
 
 func formatInteger(value int) string {
@@ -282,13 +299,6 @@ func renderFrameLines(lines []string, width, height int) string {
 		out = append(out, strings.Repeat(" ", width))
 	}
 	return strings.Join(out, "\n")
-}
-
-func truncateRenderedLine(line string, width int) string {
-	if width <= 0 || lipgloss.Width(line) <= width {
-		return line
-	}
-	return lipgloss.NewStyle().MaxWidth(width).Render(line)
 }
 
 func clipRenderedLine(line string, width int) string {
@@ -350,7 +360,6 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 			entries = append(entries, newChatEntry(chatEntry{
 				role:    "tool",
 				content: msg.Content,
-				label:   toolInvocationLabel(toolName, args),
 				detail:  toolName,
 				status:  importedToolStatus(msg.Content),
 				args:    args,

@@ -26,7 +26,17 @@ type transcript struct {
 	wordWrap        bool
 	toolView        *toolViewer
 	committed       []string
+	tmux            bool
+	recent          []string
 }
+
+type liveScreen uint8
+
+const (
+	liveInline liveScreen = iota
+	livePreview
+	liveReader
+)
 
 type liveResponse struct {
 	status, output   string
@@ -35,38 +45,40 @@ type liveResponse struct {
 	pending          []api.ToolCall
 	lines            []string
 	scroll           int
-	overflow         bool
+	screen           liveScreen
 	codeBlocks       map[markdownCodeBlockCacheKey]string
 }
 
-// Bubble Tea discards Println on the alternate screen. Keep only finished
-// scrollback blocks until the chat returns to the primary screen.
-func (m *transcript) commit(text string) tea.Cmd {
-	if m.toolView != nil || m.live.overflow {
-		if text != "" {
-			m.committed = append(m.committed, text)
+func (m *transcript) commit(l layout, text string) tea.Cmd {
+	if text != "" {
+		m.committed = append(m.committed, text)
+		if m.tmux {
+			// The alternate screen starts blank. Retain one screen of context.
+			m.recent = append(m.recent, strings.Split(ansi.Hardwrap(text, l.width, true), "\n")...)
+			if len(m.recent) > l.height {
+				m.recent = slices.Clone(m.recent[len(m.recent)-l.height:])
+			}
 		}
+	}
+	return m.printCommitted()
+}
+
+// Bubble Tea discards Println on the alternate screen.
+func (m *transcript) printCommitted() tea.Cmd {
+	if m.toolView != nil || m.live.screen != liveInline || len(m.committed) == 0 {
 		return nil
 	}
-	if len(m.committed) > 0 {
-		if text != "" {
-			m.committed = append(m.committed, text)
-		}
-		text = strings.Join(m.committed, "\n")
-		m.committed = nil
-	}
-	if text == "" {
-		return nil
-	}
+	text := strings.Join(m.committed, "\n")
+	m.committed = nil
 	return tea.Println(text)
 }
 
 func (m *transcript) printBlock(l layout, text string) tea.Cmd {
-	return m.commit(ansi.Hardwrap(text, l.width, true))
+	return m.commit(l, ansi.Hardwrap(text, l.width, true))
 }
 
 func (m *transcript) load(messages []api.Message) {
-	*m = transcript{entries: entriesFromMessages(messages)}
+	*m = transcript{tmux: m.tmux, entries: entriesFromMessages(messages)}
 	for _, entry := range m.entries {
 		if entry.role == "assistant" {
 			m.lastAnswer = entry.content
@@ -87,8 +99,8 @@ func (m *transcript) commandText(text string, l layout) tea.Cmd {
 	return m.printBlock(l, text)
 }
 
-func (m *transcript) finish(text string, err error, l layout) tea.Cmd {
-	print := m.flush()
+func (m *transcript) finish(text string, err error, s State, l layout) tea.Cmd {
+	print := m.flush(s, l)
 	m.live = liveResponse{}
 	var cmds []tea.Cmd
 	if print != nil {
@@ -114,7 +126,7 @@ func (m *transcript) reflow(s State, l layout) tea.Cmd {
 	}
 	var lines []string
 	if m.live.thinking != "" && !s.HideThinking && !s.SuppressThinking {
-		lines = styledRows(tui.TerminalText(m.live.thinking), l.width, chatMetaStyle)
+		lines = styledRows(tui.TerminalText(m.live.thinking), l.width, chatThinkingStyle)
 	}
 	if m.live.answer != "" {
 		text := tui.TerminalText(m.live.answer)
@@ -129,12 +141,20 @@ func (m *transcript) reflow(s State, l layout) tea.Cmd {
 		m.live.scroll = max(0, m.live.scroll+len(m.live.lines)-previous)
 	}
 
-	// A terminal resize can push a tall live view into native scrollback.
-	// Keep it on the alternate screen until the answer is committed once.
-	if !m.live.overflow && len(m.live.lines) > max(1, l.height-4) {
-		m.live.overflow = true
+	if m.live.screen == liveReader {
+		return nil
+	}
+	if len(lines) > max(1, l.height-4) {
+		m.live.screen = liveReader
 		if m.toolView == nil {
 			return enterReader()
+		}
+	} else if m.tmux && m.live.screen == liveInline && len(lines) > 0 {
+		// tmux may push even one unfinished line into scrollback before
+		// SIGWINCH. Isolate it until commit, leaving mouse tracking off.
+		m.live.screen = livePreview
+		if m.toolView == nil {
+			return tea.EnterAltScreen
 		}
 	}
 	return nil
@@ -149,27 +169,42 @@ func styledRows(text string, width int, style lipgloss.Style) []string {
 	return lines
 }
 
-func (m *transcript) flush() tea.Cmd {
-	text := strings.Join(m.live.lines, "\n")
+func (m *transcript) flush(s State, l layout) tea.Cmd {
+	// Committing the preview rows would turn every visual wrap into a newline
+	// when selecting text in the terminal. Let the terminal wrap logical lines.
+	var blocks []string
+	if m.live.thinking != "" && !s.HideThinking && !s.SuppressThinking {
+		blocks = styleLines(strings.Split(tui.TerminalText(m.live.thinking), "\n"), chatThinkingStyle)
+	}
 	m.live.lines = nil
 	if m.live.answer != "" {
-		m.entries = append(m.entries, newChatEntry(chatEntry{role: "assistant", content: tui.TerminalText(m.live.answer)}))
+		answer := tui.TerminalText(m.live.answer)
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "assistant", content: answer}))
 		m.lastAnswer = m.live.answer
+		if s.WordWrap {
+			r := markdownRenderer{width: l.width - 1, scrollback: true, codeCache: &m.live.codeBlocks}
+			answer = r.render(answer)
+		}
+		blocks = append(blocks, answer)
 	}
 	m.live.answer, m.live.thinking = "", ""
 	m.live.scroll = 0
 	var leave tea.Cmd
-	if m.live.overflow {
-		m.live.overflow = false
-		if m.toolView == nil {
+	if m.toolView == nil {
+		switch m.live.screen {
+		case liveReader:
 			leave = leaveReader()
+		case livePreview:
+			leave = tea.ExitAltScreen
 		}
 	}
+	m.live.screen = liveInline
 	m.live.codeBlocks = nil
+	text := strings.Join(blocks, "\n")
 	if text != "" {
 		text += "\n"
 	}
-	return tea.Sequence(leave, m.commit(text))
+	return tea.Sequence(leave, m.commit(l, text))
 }
 
 func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
@@ -193,16 +228,16 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 			m.tokens = data.Metrics.PromptEvalCount + data.Metrics.EvalCount
 			if s.Verbose {
 				entry := newChatEntry(chatEntry{role: "metrics", metrics: data.Metrics})
-				print := m.flush()
+				print := m.flush(s, l)
 				m.entries = append(m.entries, entry)
 				lines := renderMetricsLines(data.Metrics, l.width)
-				return tea.Sequence(print, m.commit(strings.Join(lines, "\n")))
+				return tea.Sequence(print, m.commit(l, strings.Join(lines, "\n")))
 			}
 		}
 	case *agent.ToolCallDetected:
 		m.live.pending = append(m.live.pending, data.ToolCalls...)
 		m.live.status = "Checking permissions…"
-		return m.flush()
+		return m.flush(s, l)
 	case *agent.ToolStarted:
 		m.live.status = "Running…"
 		m.live.tool = data
@@ -213,26 +248,15 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		m.live.status = "Working…"
 		m.live.tool, m.live.output = nil, ""
 		m.live.pending = slices.DeleteFunc(m.live.pending, func(c api.ToolCall) bool { return c.ID == data.ToolCallID })
-		entry := newChatEntry(chatEntry{role: "tool", content: strings.TrimSpace(data.Content), label: toolInvocationLabel(data.ToolName, data.Args), detail: data.ToolName, status: data.ToolStatus, args: data.Args})
+		entry := newChatEntry(chatEntry{role: "tool", content: strings.TrimSpace(data.Content), detail: data.ToolName, status: data.ToolStatus, args: data.Args})
 		m.entries = append(m.entries, entry)
-		width := max(12, l.width-3)
-		prefix, label := renderEntry(entry)
-		lines := wrapChatText(label, width)
-		if entry.content != "" {
-			// Keep a short result in native scrollback. Ctrl+O opens the details.
-			out := renderToolOutputLines(entry, entry.content, width)
-			if len(out) > 5 {
-				out = append(out[:5], "… ctrl+o to expand")
-			}
-			lines = append(lines, out...)
-		}
-		return m.printBlock(l, prefix+strings.Join(lines, "\n  "))
+		return m.printBlock(l, strings.Join(toolPreview(entry, l.width), "\n")+"\n")
 	case *agent.ApprovalReviewed:
 		if data.Review != nil {
 			m.entries = append(m.entries, newChatEntry(chatEntry{role: "review", label: tui.TerminalText(reviewStatusLabel(data.Review, e.Model))}))
 		}
 		if data.Review != nil && (s.Verbose || data.Review.Outcome != "allow") {
-			return m.printBlock(l, chatMetaStyle.Render(tui.TerminalText(data.Review.Model+" · "+data.Review.Outcome+" · "+data.Review.Rationale)))
+			return m.printBlock(l, strings.Join(reviewLines(data.Review, l.width), "\n")+"\n")
 		}
 	case *agent.CompactionStarted:
 		m.live.status = "Compacting context…"
@@ -255,12 +279,8 @@ func (m *transcript) visibleLines(width, available int) []string {
 	if m.history != nil {
 		lines, scroll = m.history.lines, m.history.scroll
 	} else if tool := m.live.tool; tool != nil {
-		title := styledRows("• "+tui.TerminalText(toolInvocationLabel(tool.ToolName, tool.Args)), width, chatHeaderStyle)
-		output := strings.TrimRight(m.live.output, "\n")
-		if output == "" {
-			return title
-		}
-		return append(title, styledRows(output, width, chatMetaStyle)...)
+		entry := chatEntry{role: "tool", detail: tool.ToolName, args: tool.Args, status: tool.ToolStatus, content: m.live.output}
+		return toolPreview(entry, width)
 	}
 	end := clamp(len(lines)-scroll, min(available, len(lines)), len(lines))
 	// The caller appends editor rows. Do not let append overwrite scrolled content.

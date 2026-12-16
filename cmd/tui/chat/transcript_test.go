@@ -22,7 +22,7 @@ func TestChatMixedToolGroupUsesMixedPrefix(t *testing.T) {
 
 	prefix, body := renderEntry(entry)
 
-	if prefix != chatToolMixedStyle.Render("•")+" " {
+	if prefix != "  "+chatToolMixedStyle.Render("•")+" " {
 		t.Fatalf("prefix = %q, want mixed-styled bullet", prefix)
 	}
 	body = stripChatANSI(body)
@@ -34,7 +34,8 @@ func TestChatMixedToolGroupUsesMixedPrefix(t *testing.T) {
 func TestChatToolStatusLineDoesNotUseDisclosureGlyph(t *testing.T) {
 	entry := newChatEntry(chatEntry{
 		role:    "tool",
-		label:   `Web Search("who is parth sareen")`,
+		detail:  "web_search",
+		args:    map[string]any{"query": "who is parth sareen"},
 		status:  agent.ToolStatusDone,
 		content: "hidden result",
 	})
@@ -57,16 +58,53 @@ func TestChatCompletedToolStatusLineUsesResultStyle(t *testing.T) {
 	entry := newChatEntry(chatEntry{
 		role:   "tool",
 		detail: "bash",
-		label:  `Bash("pwd")`,
+		args:   map[string]any{"command": "pwd"},
 		status: agent.ToolStatusDone,
 	})
 
-	if line := toolStatusLine(entry); line != `Bash("pwd")` {
+	if line := stripChatANSI(toolStatusLine(entry)); line != `Bash("pwd")` {
 		t.Fatalf("tool status line = %q, want command label", line)
 	}
 	prefix, _ := renderEntry(entry)
-	if prefix != chatToolDoneStyle.Render("•")+" " {
+	if prefix != "  "+chatToolDoneStyle.Render("•")+" " {
 		t.Fatalf("tool prefix = %q, want done-styled marker", prefix)
+	}
+}
+
+func TestToolPreviewKeepsOnlyLatestOutputInChat(t *testing.T) {
+	entry := chatEntry{
+		role: "tool", detail: "bash", args: map[string]any{"command": "echo " + strings.Repeat("界", 60)},
+		content: "first line\n" + strings.Repeat("logging\n", 50) + "finished\n",
+	}
+	for _, status := range []agent.ToolStatus{agent.ToolStatusRunning, agent.ToolStatusDone} {
+		entry.status = status
+		for _, width := range []int{12, 28, 47, 100} {
+			lines := toolPreview(entry, width)
+			if len(lines) != 2 || lipgloss.Width(lines[0]) > width || stripChatANSI(lines[1]) != "    finished" {
+				t.Fatalf("%s preview at %d columns: %q", status, width, lines)
+			}
+			if width >= 28 && !strings.Contains(lines[0], "ctrl+o") {
+				t.Fatalf("missing expansion hint: %q", lines)
+			}
+		}
+	}
+}
+
+func TestToolPreviewDistinguishesFailureFromArguments(t *testing.T) {
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(profile)
+
+	entry := chatEntry{
+		role: "tool", detail: "read", args: map[string]any{"path": "main.go"},
+		status: agent.ToolStatusFailed, content: "Error: path escapes working directory",
+	}
+	preview := strings.Join(toolPreview(entry, 80), "\n")
+	if !strings.Contains(preview, chatToolOutputStyle.Render(`Read("main.go")`)+" "+chatErrorStyle.Bold(true).Render("failed")) {
+		t.Fatalf("expected muted tool and prominent failure: %q", preview)
+	}
+	if got := stripChatANSI(preview); got != "  • Read(\"main.go\") failed\n    Error: path escapes working directory" {
+		t.Fatalf("unexpected tool spacing: %q", got)
 	}
 }
 
@@ -81,14 +119,14 @@ func TestChatToolStatusMarkerUsesStateColors(t *testing.T) {
 	running := newChatEntry(chatEntry{
 		role:   "tool",
 		detail: "bash",
-		label:  `Bash("pwd")`,
+		args:   map[string]any{"command": "pwd"},
 		status: agent.ToolStatusRunning,
 	})
-	if line := toolStatusLine(running); line != `Bash("pwd")` {
+	if line := stripChatANSI(toolStatusLine(running)); line != `Bash("pwd")` {
 		t.Fatalf("running tool status line = %q, want command label", line)
 	}
 	prefix, _ := renderEntry(running)
-	if prefix != chatToolRunningStyle.Render("•")+" " {
+	if prefix != "  "+chatToolRunningStyle.Render("•")+" " {
 		t.Fatalf("running tool prefix = %q, want running-styled marker", prefix)
 	}
 }
@@ -143,13 +181,12 @@ func TestChatToolGroupStatusRecomputesCachedLabel(t *testing.T) {
 			label:  "Ran 1 command",
 			status: agent.ToolStatusDone,
 			tools: []chatEntry{
-				newChatEntry(chatEntry{role: "tool", detail: "bash", label: `Bash("pwd")`, status: agent.ToolStatusDone}),
+				newChatEntry(chatEntry{role: "tool", detail: "bash", status: agent.ToolStatusDone}),
 			},
 		}),
 		newChatEntry(chatEntry{
 			role:   "tool",
 			detail: "bash",
-			label:  `Bash("ls")`,
 			status: agent.ToolStatusDone,
 		}),
 	})
@@ -178,13 +215,17 @@ func TestChatToolOutputRendersUnifiedDiff(t *testing.T) {
 		entries: []chatEntry{{
 			role:    "tool",
 			detail:  "bash",
-			label:   "Bash(\"git diff\")",
+			args:    map[string]any{"command": "git diff"},
 			status:  agent.ToolStatusDone,
 			content: diff,
 		}},
 	}
 
 	chat := chatModel{transcript: m, layout: newLayout(101, 24)}
+	preview := stripChatANSI(strings.Join(toolPreview(m.entries[0], 100), "\n"))
+	if !strings.Contains(preview, "-var old = true") || !strings.Contains(preview, "+var newer = true") {
+		t.Fatalf("diff reduced to a single output row: %q", preview)
+	}
 	chat.openToolView()
 	rendered := chat.View()
 	body := stripChatANSI(rendered)
@@ -206,12 +247,12 @@ func TestChatToolOutputHidesInternalTruncationMarker(t *testing.T) {
 		content: "head\n\n[tool output truncated: showing first ~10 tokens and last ~10 tokens; omitted ~25 tokens. Use a narrower command, line range, or search query if more detail is needed.]\n\ntail",
 	}
 
-	rendered := stripChatANSI(strings.Join(renderToolOutputLines(entry, entry.content, 80), "\n"))
+	rendered := stripChatANSI(strings.Join(toolPreview(entry, 80), "\n"))
 	if strings.Contains(rendered, "tool output truncated") || strings.Contains(rendered, "omitted ~25 tokens") {
 		t.Fatalf("internal truncation marker should be hidden from tool output: %q", rendered)
 	}
-	if !strings.Contains(rendered, "head") || !strings.Contains(rendered, "tail") {
-		t.Fatalf("tool output should keep visible content: %q", rendered)
+	if !strings.Contains(rendered, "ctrl+o") || !strings.Contains(rendered, "tail") {
+		t.Fatalf("tool output should show the tail and how to see more: %q", rendered)
 	}
 }
 
@@ -280,7 +321,12 @@ func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
 	var m transcript
 	l := newLayout(80, 24)
 	state := State{Preferences: Preferences{WordWrap: true}}
-	m.live.answer = "```go\npackage main\n```\n"
+	m.live.answer = "```go\npackage main\n"
+	m.reflow(state, l)
+	if got := strings.Join(m.live.lines, "\n"); strings.TrimSpace(got) != "package main" || len(m.live.codeBlocks) != 0 {
+		t.Fatalf("open fence should stream plain code without caching, got %q", got)
+	}
+	m.live.answer += "```\n"
 	m.reflow(state, l)
 	if len(m.live.codeBlocks) != 1 {
 		t.Fatalf("completed block cache entries = %d, want 1", len(m.live.codeBlocks))
@@ -292,6 +338,46 @@ func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
 	m.reflow(state, l)
 	if got := stripChatANSI(strings.Join(m.live.lines, "\n")); !strings.Contains(got, "cached code") {
 		t.Fatalf("later streamed content should reuse completed block highlighting: %q", got)
+	}
+}
+
+func TestChatScrollbackPreservesLogicalLines(t *testing.T) {
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(profile)
+
+	const prose = "This paragraph extends past the terminal edge."
+	const code = "func example() {\n    println(\"a long line of code that must stay intact\")\n}"
+	const command = "go test -count=1 -run TestChatScrollbackPreservesLogicalLines ./cmd/tui/chat"
+	const answer = "**" + prose + "**\n\n```go\n" + code + "\n```\n\n```\n" + command + "\n```"
+	const rendered = prose + "\n\n" + code + "\n\n" + command
+
+	for _, tc := range []struct {
+		name  string
+		state State
+		want  string
+	}{
+		{"markdown", State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, rendered},
+		{"plain", State{SessionState: SessionState{SuppressThinking: true}}, answer},
+		{"thinking", State{Preferences: Preferences{WordWrap: true}}, prose + "\n" + rendered},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The tool viewer holds the exact output queued for terminal scrollback.
+			m := transcript{toolView: &toolViewer{}}
+			m.live.answer, m.live.thinking = answer, prose
+			l := newLayout(32, 12)
+			m.reflow(tc.state, l)
+			if strings.Contains(stripChatANSI(strings.Join(m.live.lines, "\n")), command) {
+				t.Fatal("live preview did not wrap the command")
+			}
+			m.flush(tc.state, l)
+			if len(m.committed) != 1 || stripChatANSI(m.committed[0]) != tc.want+"\n" {
+				t.Fatalf("scrollback = %q, want %q", m.committed, tc.want+"\n")
+			}
+			if m.lastAnswer != answer {
+				t.Fatalf("/copy source changed to %q", m.lastAnswer)
+			}
+		})
 	}
 }
 

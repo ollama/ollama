@@ -228,7 +228,7 @@ func TestThinkingRowsAreStyledIndependently(t *testing.T) {
 		m.Update(tea.WindowSizeMsg{Width: width, Height: 12})
 		lines := m.transcript.live.lines
 		for _, line := range lines[:len(lines)-1] {
-			if line != chatMetaStyle.Render(ansi.Strip(line)) {
+			if line != chatThinkingStyle.Render(ansi.Strip(line)) {
 				t.Fatalf("thinking row depends on surrounding terminal style: %q", line)
 			}
 		}
@@ -337,6 +337,44 @@ func TestStreamingMarkdownAndComposerFitAfterResize(t *testing.T) {
 				t.Fatalf("wrapped outside terminal: %q", line)
 			}
 		}
+	}
+}
+
+func TestShortResponseKeepsInlineScrollbackOutsideTmux(t *testing.T) {
+	var tr transcript
+	l := newLayout(80, 20)
+	if cmd := tr.event(agent.Event{Payload: &agent.MessageDelta{Content: "Reply"}}, State{}, l); cmd != nil {
+		t.Fatal("a short answer switched terminal modes")
+	}
+	if cmd := tr.commandText("Command result", l); cmd == nil {
+		t.Fatal("inline output was deferred until the end of the turn")
+	}
+}
+
+func TestTmuxPreviewReturnsFromToolViewer(t *testing.T) {
+	m := chatModel{turn: testTurn(t), layout: newLayout(80, 16), transcript: transcript{tmux: true}}
+	m.transcript.user("Run the tests", m.layout)
+	m.Update(agent.Event{Payload: &agent.ToolFinished{ToolName: "bash", Content: "passed", ToolStatus: agent.ToolStatusDone}})
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "Tests finished"}})
+	m.composer.insertInputRunes([]rune("keep this draft"))
+	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
+	if view := stripChatANSI(m.View()); !strings.Contains(view, "Tool output") || strings.Contains(view, "Tests finished") {
+		t.Fatal(view)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 42, Height: 14})
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	if cmd := m.transcript.commandText("Command result", m.layout); cmd != nil {
+		t.Fatal("printed into native scrollback before leaving the preview")
+	}
+	view := stripChatANSI(m.View())
+	for _, text := range []string{"Run the tests", "passed", "Command result", "Tests finished", "keep this draft"} {
+		if strings.Count(view, text) != 1 {
+			t.Fatalf("missing or duplicate %q after returning to the preview:\n%s", text, view)
+		}
+	}
+	m.Update(doneMsg{})
+	if len(m.transcript.committed) != 0 || strings.Contains(m.View(), "Tests finished") || !strings.Contains(m.View(), "keep this draft") {
+		t.Fatal("completion left pending output or changed the draft")
 	}
 }
 
@@ -479,8 +517,8 @@ func TestApprovalDetails(t *testing.T) {
 	req.AddToolCall("", "edit", "edit", map[string]any{"path": "example.go", "edits": []any{map[string]any{"oldText": "a", "newText": "ab"}}})
 	req.AddToolCall("", "bash", "bash", map[string]any{"command": "pwd"})
 	req.AddToolCall("", "skill", "skill", map[string]any{"name": "release-notes"})
-	view := stripChatANSI(approvalText(req, 80))
-	for _, want := range []string{"auto review denied (high risk)", "would replace files", "path: example.go", "edits: 1 (old: 1 chars, new: 2 chars)", "$ pwd", "name: release-notes"} {
+	view := stripChatANSI(strings.Join(approvalLines(req, 80), "\n"))
+	for _, want := range []string{"Auto review denied (high risk)", "would replace files", "path: example.go", "edits: 1 (old: 1 chars, new: 2 chars)", "$ pwd", "name: release-notes"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q in %s", want, view)
 		}

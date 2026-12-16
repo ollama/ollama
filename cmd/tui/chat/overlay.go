@@ -4,9 +4,9 @@ import (
 	"slices"
 	"strings"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
@@ -26,18 +26,34 @@ type pickerItemsMsg struct {
 	err     error
 }
 
+type SystemPrompt string
+
+func (p SystemPrompt) apply(m *chatModel) tea.Cmd {
+	text := tui.TerminalText(string(p))
+	if text == "" {
+		text = "No system prompt"
+	}
+	return m.overlay.openReader("System prompt", "Current system instructions", func(width int) []string {
+		return strings.Split(ansi.Wrap(text, width, ""), "\n")
+	})
+}
+
 type Preview struct {
 	Request  api.ChatRequest
 	Estimate int
 }
 
 func (p Preview) apply(m *chatModel) tea.Cmd {
-	if m.overlay.fullscreen() {
-		return nil
-	}
 	p.Request.Messages = m.state.displayMessages(p.Request.Messages)
 	debug := &chatPromptDebug{request: p.Request, tokens: p.Estimate, window: m.state.Context}
-	m.overlay.page = &textPage{title: "Prompt", subtitle: "Request preview", lines: debug.promptDebugLines, alternate: true}
+	return m.overlay.openReader("Prompt", "Request preview", debug.promptDebugLines)
+}
+
+func (o *overlay) openReader(title, subtitle string, lines func(int) []string) tea.Cmd {
+	if o.fullscreen() {
+		return nil
+	}
+	o.page = &textPage{title: title, subtitle: subtitle, lines: lines, alternate: true}
 	return enterReader()
 }
 
@@ -145,11 +161,11 @@ func commandPage(name, text string) *textPage {
 
 func (m *textPage) move(delta int, l layout) {
 	limit := max(0, len(m.lines(l.width))-l.height+4)
-	m.scroll = clamp(m.scroll+delta, 0, limit)
+	m.scroll = clamp(clamp(m.scroll, 0, limit)+delta, 0, limit)
 }
 
 func (m *textPage) key(k tea.KeyMsg, l layout) {
-	page := max(1, l.height-5)
+	page := max(1, l.height-4)
 	switch k.Type {
 	case tea.KeyUp, tea.KeyCtrlP:
 		m.move(-1, l)
@@ -173,7 +189,7 @@ func (m *textPage) render(l layout) string {
 		chatPickerMetaStyle.Render(m.subtitle),
 		"",
 	}
-	footer := chatPickerMetaStyle.Render("↑/↓ scroll • pgup/pgdn page • enter/esc close")
+	footer := chatPickerMetaStyle.Render("enter/esc close • ↑/↓ scroll • pgup/pgdn page")
 	bodyHeight := max(0, height-len(header)-1)
 	body := m.lines(width)
 	maxScroll := max(0, len(body)-bodyHeight)

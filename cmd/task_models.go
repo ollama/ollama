@@ -98,9 +98,6 @@ func (t *taskSession) reviewerPicker(cmd string) (chatui.Picker, error) {
 }
 
 func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
-	if cmd == "/cloud" && !t.cloudEnabled {
-		return chatui.Picker{}, errors.New("cloud is disabled")
-	}
 	if p := t.modelRefresh; p != nil {
 		select {
 		case <-p.ready:
@@ -135,7 +132,7 @@ func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem
 	var items []tui.SelectItem
 	seen := map[string]bool{}
 	add := func(name, desc string, cloud bool) {
-		if cloud && (!cloudEnabled || cmd == "/local") || !cloud && cmd == "/cloud" {
+		if cloud && !cloudEnabled {
 			return
 		}
 		id := agent.InteractiveModelID(name, cloud)
@@ -149,7 +146,7 @@ func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem
 			add(m.Name, m.Details.ParameterSize, m.RemoteHost != "" || modelref.HasExplicitCloudSource(m.Name))
 		}
 	}
-	if cloudEnabled && cmd != "/local" && cmd != "/load" {
+	if cloudEnabled && cmd != "/load" {
 		for _, m := range inv.recommendations {
 			if modelref.HasExplicitCloudSource(m.Model) {
 				add(m.Model, m.Description, true)

@@ -56,8 +56,6 @@ func (t *taskSession) commands() chatui.Catalog {
 	return chatui.Catalog{
 		{Name: "/help", Aliases: []string{"/?"}, Description: "Show commands", Resolve: helpRoute(setUsage)},
 		{Name: "/model", Description: "Switch models and keep the conversation", Resolve: model},
-		{Name: "/local", Description: "Choose a local model", Resolve: model},
-		{Name: "/cloud", Description: "Choose a cloud model", Resolve: model},
 		{
 			Name: "/reviewer", Description: "Set permissions or choose a reviewer", Arguments: []string{"model", "ask", "auto", "full", "default"},
 			Resolve: t.reviewerRoute(),
@@ -80,7 +78,7 @@ func (t *taskSession) commands() chatui.Catalog {
 			"history", "nohistory", "wordwrap", "nowordwrap", "think", "nothink", "tools on", "tools off",
 		}, Resolve: t.setRoute(setUsage)},
 		{Name: "/skills", Description: "List or import skills", Arguments: []string{"import codex", "import claude"}, Resolve: readOrWork(t.skillList(), t.commandSkills)},
-		{Name: "/web", Description: "Manage web tools", Arguments: []string{"on", "off"}, Resolve: readOrWork(webStatus(t.web), t.commandWeb)},
+		{Name: "/web", Description: "Manage web tools", Arguments: []string{"on", "off"}, Resolve: readOrWork(textResult(webStatus(t.web)), t.commandWeb)},
 		{Name: "/hotkeys", Description: "Show keyboard shortcuts", Resolve: func(_, _ string) chatui.Invocation { return textResult(hotkeys) }},
 		{Name: "/bye", Aliases: []string{"/exit", "/quit"}, Description: "Exit Ollama", Resolve: withoutArgs(func(_, _ string) chatui.Invocation {
 			return chatui.Local{IdleOnly: true, Run: func(chatui.Snapshot) chatui.Result { return chatui.Result{Action: chatui.Exit{}} }}
@@ -240,11 +238,11 @@ func (t *taskSession) setRoute(setUsage string) taskResolver {
 	}
 }
 
-func readOrWork(text string, handler taskHandler) taskResolver {
+func readOrWork(read chatui.Local, handler taskHandler) taskResolver {
 	run := work(handler)
 	return func(name, arg string) chatui.Invocation {
 		if arg == "" {
-			return textResult(text)
+			return read
 		}
 		return run(name, arg)
 	}

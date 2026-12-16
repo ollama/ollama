@@ -2,9 +2,9 @@ package chat
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
@@ -21,10 +21,6 @@ func newLayout(width, height int) layout {
 }
 
 func (l layout) contentRows(boxHeight int) int { return max(0, l.height-boxHeight-1) }
-
-func (l layout) printBlock(text string) tea.Cmd {
-	return tea.Println(ansi.Hardwrap(text, l.width, true))
-}
 
 func (m *chatModel) View() string {
 	return inlineStart + m.view()
@@ -59,6 +55,11 @@ func (m *chatModel) view() string {
 		lines = m.transcript.visibleLines(l.width, page)
 		if len(controls) == 0 && len(lines) > 0 && len(lines) < page {
 			lines = append(lines, "")
+		}
+		if m.transcript.live.screen == livePreview && len(lines) < page {
+			recent := m.transcript.recent
+			recent = recent[max(0, len(recent)-(page-len(lines))):]
+			lines = append(slices.Clip(recent), lines...)
 		}
 		lines = append(lines, controls...)
 		notice = ""
@@ -123,7 +124,7 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	}
 	if running {
 		hint = "esc stop"
-		if t.live.overflow && lipgloss.Width(footer+context)+32 < width {
+		if t.live.screen == liveReader && lipgloss.Width(footer+context)+32 < width {
 			hint = "pgup/pgdn scroll   esc stop"
 		}
 	}
@@ -140,12 +141,17 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	if t.history != nil {
 		hint = "pgup/pgdn scroll   ctrl+o tools   esc close"
 	}
-	if metrics := t.turnMetricsStatus(); metrics != "" && lipgloss.Width(footer+metrics+hint)+7 < width {
-		footer += "  ·  " + metrics
-	}
 	if running && lipgloss.Width(footer)+len(hint)+3 > width {
 		hint = "esc stop"
 		footer = strings.ReplaceAll(footer, "  ·  ", " · ")
+	}
+	const metricsSeparator = "  ·  "
+	spaceForMetrics := width - lipgloss.Width(footer+metricsSeparator)
+	if hint != "" {
+		spaceForMetrics -= len(hint) + 2
+	}
+	if metrics := t.turnMetricsStatus(spaceForMetrics); metrics != "" {
+		footer += metricsSeparator + metrics
 	}
 	if space := width - lipgloss.Width(footer) - len(hint); hint != "" && space >= 2 {
 		footer += strings.Repeat(" ", space) + hint

@@ -3,25 +3,77 @@ package chat
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-func renderToolOutputLines(entry chatEntry, output string, width int) []string {
-	output = stripInternalToolTruncationMarkers(output)
-	output = truncateToolPreview(output)
-	if looksLikeUnifiedDiff(output) {
-		return splitRenderedBody(renderDiffForView(output, width))
+func toolPreview(entry chatEntry, width int) []string {
+	prefix, label := renderEntry(entry)
+	indent := strings.Repeat(" ", lipgloss.Width(prefix))
+	width = max(1, width-len(indent))
+	output := strings.TrimSpace(entry.content)
+	if entry.status != agent.ToolStatusRunning {
+		output = stripInternalToolTruncationMarkers(output)
+		diff := looksLikeUnifiedDiff(output)
+		if entry.status != agent.ToolStatusDone || diff {
+			lines := strings.Split(ansi.Hardwrap(label, width, true), "\n")
+			if output != "" {
+				lines = append(lines, toolDetailPreview(output, width, diff)...)
+			}
+			lines[0] = prefix + lines[0]
+			for i := 1; i < len(lines); i++ {
+				lines[i] = indent + lines[i]
+			}
+			return lines
+		}
 	}
-	if toolOutputUsesMarkdown(entry.detail) {
-		return styleLines(splitRenderedBody(renderMarkdownForView(output, width)), chatToolOutputStyle)
+
+	last := strings.LastIndexByte(output, '\n')
+	tail := strings.ReplaceAll(strings.TrimSpace(output[last+1:]), "\t", "    ")
+	hint := ""
+	if last >= 0 || ansi.StringWidth(tail) > width || ansi.StringWidth(label) > width {
+		if width >= 32 {
+			hint = chatMetaStyle.Render("  ctrl+o to expand")
+		} else if width >= 18 {
+			hint = chatMetaStyle.Render("  ctrl+o")
+		}
 	}
-	return styleLines(wrapChatText(output, width), chatToolOutputStyle)
+	lines := []string{prefix + ansi.Truncate(label, width-lipgloss.Width(hint), "…") + hint}
+	if tail != "" {
+		lines = append(lines, indent+chatToolOutputStyle.Render(ansi.Truncate(tail, width, "…")))
+	}
+	return lines
+}
+
+func toolDetailPreview(output string, width int, diff bool) []string {
+	runes := []rune(output)
+	truncated := len(runes) > maxToolPreviewRunes
+	if truncated {
+		output = string(runes[:maxToolPreviewRunes])
+	}
+	var rows []string
+	limit := 5
+	if diff {
+		limit = 10
+		rows = splitRenderedBody(renderDiffForView(output, width))
+	} else {
+		rows = styledRows(output, width, chatToolOutputStyle)
+	}
+	if len(rows) > limit {
+		rows = rows[:limit]
+		truncated = true
+	}
+	if truncated {
+		rows = append(rows, chatMetaStyle.Render(ansi.Truncate("… ctrl+o to expand", width, "…")))
+	}
+	return rows
 }
 
 func styleLines(lines []string, style lipgloss.Style) []string {
@@ -31,15 +83,10 @@ func styleLines(lines []string, style lipgloss.Style) []string {
 	return lines
 }
 
-func truncateToolPreview(output string) string {
-	runes := []rune(output)
-	if len(runes) <= maxToolPreviewRunes {
+func stripInternalToolTruncationMarkers(output string) string {
+	if !strings.Contains(output, "[tool output truncated: ") {
 		return output
 	}
-	return string(runes[:maxToolPreviewRunes-3]) + "..."
-}
-
-func stripInternalToolTruncationMarkers(output string) string {
 	lines := strings.Split(output, "\n")
 	filtered := lines[:0]
 	for _, line := range lines {
@@ -53,11 +100,10 @@ func stripInternalToolTruncationMarkers(output string) string {
 }
 
 func looksLikeUnifiedDiff(output string) bool {
-	lines := strings.Split(output, "\n")
 	hasOldFile := false
 	hasNewFile := false
 	hasHunk := false
-	for _, line := range lines {
+	for line := range strings.SplitSeq(output, "\n") {
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
 			return true
@@ -73,16 +119,11 @@ func looksLikeUnifiedDiff(output string) bool {
 }
 
 func renderDiffForView(diff string, width int) string {
-	if width < 20 {
-		width = 20
-	}
 	lines := strings.Split(strings.TrimRight(diff, "\n"), "\n")
 	rendered := make([]string, 0, len(lines))
 	for _, line := range lines {
 		style := diffLineStyle(line)
-		for _, wrapped := range wrapChatText(line, width) {
-			rendered = append(rendered, style.Render(wrapped))
-		}
+		rendered = append(rendered, styledRows(line, width, style)...)
 	}
 	return strings.Join(rendered, "\n")
 }
@@ -121,17 +162,15 @@ func isToolResultStatus(status agent.ToolStatus) bool {
 }
 
 func toolStatusLine(entry chatEntry) string {
-	label := entry.label
-	if label == "" {
-		label = toolInvocationLabel(entry.detail, entry.args)
-	}
+	label := chatToolOutputStyle.Render(toolInvocationLabel(entry.detail, entry.args))
+	style := toolStatusStyle(entry.status).Bold(true)
 	switch entry.status {
 	case agent.ToolStatusFailed:
-		return label + " failed"
+		return label + " " + style.Render("failed")
 	case agent.ToolStatusDenied:
-		return label + " denied"
+		return label + " " + style.Render("denied")
 	case agent.ToolStatusSkipped, agent.ToolStatusDisabled:
-		return label + " skipped"
+		return label + " " + style.Render("skipped")
 	}
 	return label
 }
@@ -335,7 +374,7 @@ func toolStatusStyle(status agent.ToolStatus) lipgloss.Style {
 }
 
 func toolInvocationLabel(name string, args map[string]any) string {
-	displayName := toolDisplayName(name)
+	displayName := tui.TerminalText(toolDisplayName(name))
 	for _, key := range []string{"query", "url", "command", "path", "name"} {
 		if value, ok := rawStringArg(args, key); ok {
 			if isShellToolName(name) && key == "command" {
@@ -347,7 +386,7 @@ func toolInvocationLabel(name string, args map[string]any) string {
 	if len(args) == 0 {
 		return displayName
 	}
-	return fmt.Sprintf("%s(%s)", displayName, formatDisplayArgs(args))
+	return fmt.Sprintf("%s(%s)", displayName, tui.TerminalText(formatDisplayArgs(args)))
 }
 
 func toolDisplayName(name string) string {
@@ -376,35 +415,56 @@ func toolDisplayName(name string) string {
 	}
 }
 
-func toolOutputUsesMarkdown(name string) bool {
-	switch name {
-	case "read", "skill", "web_search", "web_fetch":
-		return true
-	default:
-		return false
+// Approvals and Ctrl+O must show every argument, including whitespace inside commands.
+func toolCallLines(name string, args map[string]any, status string, width int) []string {
+	header := chatHeaderStyle.Render(tui.TerminalText(toolDisplayName(name)))
+	if status != "" {
+		header += chatMetaStyle.Render(" · " + tui.TerminalText(status))
 	}
+	lines := strings.Split(ansi.Hardwrap(header, width, true), "\n")
+	// Put the target first, even when a large write takes several pages.
+	first, prefix := "path", "path: "
+	if isShellToolName(name) {
+		first, prefix = "command", shellPromptPrefix(name)
+	}
+	value, hasFirst := rawStringArg(args, first)
+	if hasFirst {
+		lines = append(lines, toolArgumentRows(prefix+value, width)...)
+	}
+	if name == "edit" {
+		if summary := editApprovalSummary(args); summary != "" {
+			lines = append(lines, styledRows(summary, width, chatMetaStyle)...)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(args)) {
+		if hasFirst && key == first {
+			continue
+		}
+		value := toolArgDisplayValue(args[key])
+		if strings.Contains(value, "\n") {
+			lines = append(lines, toolArgumentRows(key+":", width)...)
+			lines = append(lines, indentLines(toolArgumentRows(value, width-2), "  ")...)
+			continue
+		}
+		lines = append(lines, toolArgumentRows(key+": "+value, width)...)
+	}
+	return lines
 }
 
-func renderToolCallDetailLines(entry chatEntry, width int) []string {
-	if len(entry.args) == 0 {
-		return nil
-	}
-	if isShellToolName(entry.detail) {
-		if command, ok := rawStringArg(entry.args, "command"); ok {
-			return renderToolCallArgLine(shellPromptPrefix(entry.detail)+tui.TerminalText(command), width)
+func toolArgumentRows(value string, width int) []string {
+	text := strings.ReplaceAll(tui.TerminalText(value), "\t", "    ")
+	var rows []string
+	for line := range strings.SplitSeq(text, "\n") {
+		for {
+			cut := chatDisplayWidthCut(line, width)
+			rows = append(rows, line[:cut])
+			if cut == len(line) {
+				break
+			}
+			line = line[cut:]
 		}
 	}
-	switch entry.detail {
-	case "web_search":
-		if query, ok := rawStringArg(entry.args, "query"); ok {
-			return renderToolCallArgLine("query: "+query, width)
-		}
-	case "web_fetch":
-		if targetURL, ok := rawStringArg(entry.args, "url"); ok {
-			return renderToolCallArgLine("url: "+targetURL, width)
-		}
-	}
-	return renderToolCallArgs(entry.args, width)
+	return rows
 }
 
 func isShellToolName(name string) bool {
@@ -412,14 +472,8 @@ func isShellToolName(name string) bool {
 }
 
 func formatDisplayArgs(args map[string]any) string {
-	keys := make([]string, 0, len(args))
-	for key := range args {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	parts := make([]string, 0, len(keys))
-	for _, key := range keys {
+	parts := make([]string, 0, len(args))
+	for _, key := range slices.Sorted(maps.Keys(args)) {
 		value := truncateRunes(fmt.Sprintf("%v", args[key]), 100)
 		parts = append(parts, fmt.Sprintf("%s=%s", key, strconv.Quote(value)))
 	}
@@ -431,34 +485,6 @@ func shellPromptPrefix(toolName string) string {
 		return "PS> "
 	}
 	return "$ "
-}
-
-func renderToolCallArgs(args map[string]any, width int) []string {
-	keys := make([]string, 0, len(args))
-	for key := range args {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	var lines []string
-	for _, key := range keys {
-		value := toolArgDisplayValue(args[key])
-		if strings.Contains(value, "\n") {
-			lines = append(lines, chatMetaStyle.Render(tui.TerminalText(key)+":"))
-			lines = append(lines, indentLines(renderToolCallArgLine(value, max(20, width-2)), "  ")...)
-			continue
-		}
-		lines = append(lines, renderToolCallArgLine(key+": "+value, width)...)
-	}
-	return lines
-}
-
-func renderToolCallArgLine(line string, width int) []string {
-	wrapped := wrapChatText(tui.TerminalText(line), width)
-	for i := range wrapped {
-		wrapped[i] = chatMetaStyle.Render(wrapped[i])
-	}
-	return wrapped
 }
 
 func toolArgDisplayValue(value any) string {

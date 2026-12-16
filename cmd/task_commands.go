@@ -9,9 +9,12 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/internal/filedata"
+	"github.com/ollama/ollama/cmd/tui"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/types/model"
@@ -32,7 +35,7 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 		return reply, err
 	case chatui.Skill:
 		in.Text = command.Prompt
-		_, err = t.run(ctx, in, sink, human, command.Name)
+		err = t.run(ctx, in, sink, human, command.Name)
 		return reply, err
 	case nil:
 	default:
@@ -44,7 +47,7 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 		return reply, fmt.Errorf("unknown command %s. Use /help for commands", cmd)
 	}
 	in.Text = prompt
-	reply.Followup, err = t.run(ctx, in, sink, human, name)
+	err = t.run(ctx, in, sink, human, name)
 	return reply, err
 }
 
@@ -116,9 +119,10 @@ func (t *taskSession) commandSystem(_ context.Context, name, arg string) (reply 
 			return reply, errors.New("confirm home folder access first")
 		}
 		_, opts := t.core()
-		reply.Text = opts.SystemPrompt
-		if name == "/system" && reply.Text == "" {
-			reply.Text = "No system prompt"
+		if name == "/system" {
+			reply.Action = chatui.SystemPrompt(opts.SystemPrompt)
+		} else {
+			reply.Text = opts.SystemPrompt
 		}
 	default:
 		return reply, errors.New("use /system [on|off]")
@@ -127,21 +131,7 @@ func (t *taskSession) commandSystem(_ context.Context, name, arg string) (reply 
 }
 
 func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply chatui.Result, err error) {
-	if cmd == "/cloud" && !t.cloudEnabled {
-		return reply, errors.New("cloud is disabled")
-	}
-	name := arg
-	if cmd == "/cloud" || cmd == "/local" {
-		ref, e := modelref.ParseRef(name)
-		if e != nil {
-			return reply, e
-		}
-		name = ref.Base
-		if cmd == "/cloud" {
-			name = agent.InteractiveModelID(name, true)
-		}
-	}
-	info, name, e := showRunModel(ctx, t.client, name, "", cmd != "/local" && t.cloudEnabled)
+	info, name, e := showRunModel(ctx, t.client, arg, "", t.cloudEnabled)
 	if e != nil {
 		return reply, e
 	}
@@ -151,9 +141,6 @@ func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply 
 	remote := info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(name)
 	if remote && !t.cloudEnabled {
 		return reply, errors.New("cloud is disabled")
-	}
-	if cmd == "/local" && remote {
-		return reply, fmt.Errorf("%s is a cloud model", name)
 	}
 	t.opts.Think = nil
 	movingToCloud := !t.cloud && remote
@@ -284,20 +271,32 @@ func (t *taskSession) commandSkills(_ context.Context, _, arg string) (reply cha
 	return reply, nil
 }
 
-func (t *taskSession) skillList() string {
-	var lines []string
-	if t.enabled() && t.skills != nil {
-		for _, sk := range t.skills.List() {
-			lines = append(lines, "/"+sk.Name+"  "+sk.Description)
+func skillDescription(text string) string {
+	return ansi.Truncate(tui.TerminalText(strings.Join(strings.Fields(text), " ")), 56, "…")
+}
+
+func (t *taskSession) skillList() chatui.Local {
+	if !t.enabled() || t.skills == nil {
+		return textResult("No skills available")
+	}
+	skills, diagnostics := t.skills.List(), t.skills.Diagnostics()
+	if len(skills) == 0 && len(diagnostics) == 0 {
+		return textResult("No skills available")
+	}
+	return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
+		var lines []string
+		for _, sk := range skills {
+			line := "/" + sk.Name + "  " + skillDescription(sk.Description)
+			if s.Width > 0 {
+				line = ansi.Truncate(line, s.Width, "…")
+			}
+			lines = append(lines, line)
 		}
-		for _, e := range t.skills.Diagnostics() {
+		for _, e := range diagnostics {
 			lines = append(lines, e.Error())
 		}
-	}
-	if len(lines) == 0 {
-		lines = append(lines, "No skills available")
-	}
-	return strings.Join(lines, "\n")
+		return chatui.Result{Text: strings.Join(lines, "\n")}
+	}}
 }
 
 func (t *taskSession) modelFields() map[string]chatui.Local {
