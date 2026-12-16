@@ -261,6 +261,27 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 }
 
 // parseEvents loops calling eat() until it returns false
+// flushText returns the text eat withholds while it waits to see whether a
+// [TOOL_CALLS], [THINK] or [/THINK] tag follows. When the stream ends no tag
+// can complete, so that text belongs to the content or thinking it was taken
+// from.
+func (p *MinistralParser) flushText() []ministralEvent {
+	rest := p.buffer.String()
+	switch p.state {
+	case ministralCollectingContent:
+		p.buffer.Reset()
+		if strings.TrimSpace(rest) != "" {
+			return []ministralEvent{ministralEventContent{content: rest}}
+		}
+	case ministralCollectingThinkingContent:
+		p.buffer.Reset()
+		if rest != "" {
+			return []ministralEvent{ministralEventThinking{thinking: rest}}
+		}
+	}
+	return nil
+}
+
 func (p *MinistralParser) parseEvents() []ministralEvent {
 	var all []ministralEvent
 	keepLooping := true
@@ -276,6 +297,9 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 	p.buffer.WriteString(s)
 
 	events := p.parseEvents()
+	if done {
+		events = append(events, p.flushText()...)
+	}
 
 	var contentBuilder, thinkingBuilder strings.Builder
 	var toolCalls []api.ToolCall
