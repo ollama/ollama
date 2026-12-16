@@ -121,6 +121,10 @@ func rendererForName(name string) Renderer {
 		return &Gemma4Renderer{useImgTags: RenderImgTags, contentBeforeToolCalls: true}
 	case "functiongemma":
 		return &FunctionGemmaRenderer{}
+	case "glm-5.3":
+		return &glm53Renderer{}
+	case "glm-5.3-flash":
+		return &glm53Renderer{vision: true, imageTags: RenderImgTags}
 	case "glm-4.7":
 		return &GLM47Renderer{}
 	case "flint":

@@ -294,28 +294,32 @@ func TestWriteBlobsModelOptMXFP8(t *testing.T) {
 	}
 }
 
-func TestWriteBlobsFlintModelOptExpertBank(t *testing.T) {
+func TestWriteBlobsModelOptExpertBank(t *testing.T) {
 	for _, tc := range []struct {
-		weightDtype string
-		weightShape []int32
-		scaleDtype  string
+		architecture string
+		prefix       string
+		globalShapes [2][]int32
+		weightDtype  string
+		weightShape  []int32
+		scaleDtype   string
 	}{
-		{"U32", []int32{2, 2}, "U8"},
-		{"U8", []int32{2, 8}, "U8"},
-		{"U32", []int32{2, 2}, "F8_E4M3"},
-		{"U8", []int32{2, 8}, "F8_E4M3"},
+		{"FlintForCausalLM", "model.layers.2.mlp.experts", [2][]int32{{1}, {1}}, "U32", []int32{2, 2}, "U8"},
+		{"FlintForCausalLM", "model.layers.2.mlp.experts", [2][]int32{{1}, {1}}, "U8", []int32{2, 8}, "U8"},
+		{"FlintForCausalLM", "model.layers.2.mlp.experts", [2][]int32{{1}, {1}}, "U32", []int32{2, 2}, "F8_E4M3"},
+		{"FlintForCausalLM", "model.layers.2.mlp.experts", [2][]int32{{1}, {1}}, "U8", []int32{2, 8}, "F8_E4M3"},
+		{"TestModel", "model.language_model.layers.2.mlp.experts", [2][]int32{nil, {1}}, "U8", []int32{2, 8}, "F8_E4M3"},
 	} {
-		t.Run(tc.weightDtype+"/"+tc.scaleDtype, func(t *testing.T) {
+		t.Run(tc.architecture+"/"+tc.weightDtype+"/"+tc.scaleDtype, func(t *testing.T) {
 			dir := t.TempDir()
-			writeConfigJSON(t, dir, `{"architectures":["FlintForCausalLM"]}`)
-			const prefix = "model.layers.2.mlp.experts"
+			writeConfigJSON(t, dir, fmt.Sprintf(`{"architectures":[%q]}`, tc.architecture))
+			prefix := tc.prefix
 			var tensors []*st.TensorData
 			for expert := range 2 {
 				stem := fmt.Sprintf("%s.%d.gate_proj", prefix, expert)
 				tensors = append(tensors,
 					st.NewTensorDataFromBytes(stem+".weight", tc.weightDtype, tc.weightShape, bytes.Repeat([]byte{byte(expert + 1)}, 16)),
 					st.NewTensorDataFromBytes(stem+".weight_scale", tc.scaleDtype, []int32{2, 1}, []byte{byte(expert + 3), byte(expert + 4)}),
-					st.NewTensorDataFromBytes(stem+".weight_scale_2", "F32", []int32{1}, f32le(float32(expert+1)/4)),
+					st.NewTensorDataFromBytes(stem+".weight_scale_2", "F32", tc.globalShapes[expert], f32le(float32(expert+1)/4)),
 					st.NewTensorDataFromBytes(stem+".input_scale", "F32", []int32{1}, f32le(8)),
 				)
 			}
