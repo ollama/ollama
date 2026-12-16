@@ -3202,7 +3202,7 @@ paths:
         content: |
           For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
-          sidebarTitle: Generate Response
+          sidebarTitle: Generate response
         href: /api/generate
       x-codeSamples:
         - lang: bash
