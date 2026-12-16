@@ -79,7 +79,14 @@ async function configure({cwd, agentDir: override, model, args, offline, plugin,
             packages.addSourceToSettings(plugin);
         } else {
             delete process.env.PI_OFFLINE;
-            await packages.installAndPersist(plugin);
+            try {
+                await packages.installAndPersist(plugin);
+            } catch (error) {
+                if (error?.code === "ENOENT" && error.path === "git") {
+                    throw new Error("Ollama needs Git to install the Pi plugin.\nInstall Git. Then run:\n  ollama launch pi");
+                }
+                throw error;
+            }
         }
     }
     if (id) {

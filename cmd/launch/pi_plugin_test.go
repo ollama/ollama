@@ -248,6 +248,31 @@ func TestPiNativePluginSetup(t *testing.T) {
 		})
 	}
 	path := filepath.Join(agent, "settings.json")
+	t.Run("install without Git", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("uses a POSIX PATH with only Node")
+		}
+		node, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("requires Node to run Pi without Git")
+		}
+		binDir := t.TempDir()
+		if err := os.Symlink(node, filepath.Join(binDir, "node")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		const original = `{"defaultProvider":"other","defaultModel":"some-model"}`
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const want = "Pi setup failed: Ollama needs Git to install the Pi plugin.\nInstall Git. Then run:\n  ollama launch pi"
+		if err := configurePi(bin, IntegrationLaunchRequest{}, false); err == nil || err.Error() != want {
+			t.Fatalf("expected missing-Git guidance, got %v", err)
+		}
+		if after, err := os.ReadFile(path); err != nil || string(after) != original {
+			t.Fatalf("Pi settings changed: %s (%v)", after, err)
+		}
+	})
 	t.Run("offline launch requires an installed extension", func(t *testing.T) {
 		const missing = `{"packages":["git:github.com/ollama/pi-ollama@release"]}`
 		if err := os.WriteFile(path, []byte(missing), 0o600); err != nil {

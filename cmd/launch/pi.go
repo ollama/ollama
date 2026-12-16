@@ -5,6 +5,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -207,6 +208,10 @@ func runPiSetupCommand(cmd *exec.Cmd, marker string) error {
 	}
 	if msg == "" {
 		return err
+	}
+	if marker != "" {
+		// The setup extension emits a user-facing diagnostic on stderr.
+		return errors.New(msg)
 	}
 	return fmt.Errorf("%w: %s", err, msg)
 }
