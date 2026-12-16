@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"mime"
 	"strings"
 )
@@ -123,49 +122,8 @@ func canonicalJSON(raw string) (string, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return "", errors.New("expected a single JSON value")
 	}
-	encoded, err := json.Marshal(normalizeJSONNumbers(value))
+	encoded, err := json.Marshal(value)
 	return string(encoded), err
-}
-
-func normalizeJSONNumbers(value any) any {
-	switch value := value.(type) {
-	case json.Number:
-		return normalizeJSONNumber(value)
-	case []any:
-		for i, item := range value {
-			value[i] = normalizeJSONNumbers(item)
-		}
-	case map[string]any:
-		for key, item := range value {
-			value[key] = normalizeJSONNumbers(item)
-		}
-	}
-	return value
-}
-
-// Use an integer coefficient and a decimal exponent so equivalent spellings
-// compare equal without rounding or expanding large exponents.
-func normalizeJSONNumber(number json.Number) json.Number {
-	mantissa, exponent, _ := strings.Cut(strings.ToLower(number.String()), "e")
-	mantissa, negative := strings.CutPrefix(mantissa, "-")
-	whole, fraction, _ := strings.Cut(mantissa, ".")
-	digits := strings.TrimLeft(whole+fraction, "0")
-	if digits == "" {
-		return "0"
-	}
-	coefficient := strings.TrimRight(digits, "0")
-	var power big.Int
-	if exponent != "" {
-		power.SetString(exponent, 10)
-	}
-	power.Add(&power, big.NewInt(int64(len(digits)-len(coefficient)-len(fraction))))
-	if negative {
-		coefficient = "-" + coefficient
-	}
-	if power.Sign() == 0 {
-		return json.Number(coefficient)
-	}
-	return json.Number(coefficient + "e" + power.String())
 }
 
 func decodeObject(problems *problemList, source string, data []byte) (map[string]any, bool) {
