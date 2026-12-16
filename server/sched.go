@@ -1840,6 +1840,7 @@ type loadedModel struct {
 	runner        string
 	size          int64
 	sizeVRAM      int64
+	cacheSize     int64
 	contextLength int
 	expiresAt     time.Time
 }
@@ -1877,6 +1878,9 @@ func (s *Scheduler) loadedModels() []loadedModel {
 			total, vram := r.llama.MemorySize()
 			lm.size = int64(total)
 			lm.sizeVRAM = int64(vram)
+			if c, ok := r.llama.(llm.CacheSizer); ok {
+				lm.cacheSize = int64(min(c.CacheSize(), total))
+			}
 		}
 		// The scheduler waits to set expiresAt, so a model that is still
 		// loading may have the zero value. Estimate expiration from the

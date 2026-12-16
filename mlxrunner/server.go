@@ -128,6 +128,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			Progress:      100,
 			ContextLength: runner.contextLength,
 			Memory:        memoryCache.Memory(),
+			CacheSize:     runner.cacheStats.bytes.Load(),
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
 			resp.EmbeddingDimensions = em.EmbeddingDimensions()

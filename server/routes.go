@@ -2898,6 +2898,7 @@ func (s *Server) PsHandler(c *gin.Context) {
 			Name:          displayName,
 			Size:          v.size,
 			SizeVRAM:      v.sizeVRAM,
+			SizeCache:     v.cacheSize,
 			Digest:        digest,
 			Details:       modelDetails,
 			ExpiresAt:     v.expiresAt,

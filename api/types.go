@@ -1077,6 +1077,7 @@ type ProcessModelResponse struct {
 	Details       ModelDetails `json:"details,omitempty"`
 	ExpiresAt     time.Time    `json:"expires_at"`
 	SizeVRAM      int64        `json:"size_vram"`
+	SizeCache     int64        `json:"size_cache,omitempty"` // part of Size held by caches such as the KV cache
 	ContextLength int          `json:"context_length"`
 	Runner        string       `json:"runner,omitempty"`
 }

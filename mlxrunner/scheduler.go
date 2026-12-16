@@ -375,9 +375,11 @@ rounds:
 			// are freed, once all responses have drained.
 			for _, slot := range s.slots {
 				if slot != nil && slot.busy() {
+					s.publishCacheStats(false)
 					return nil
 				}
 			}
+			s.publishCacheStats(true)
 			if s.keepScratch && mlx.MetalIsAvailable() {
 				mlx.DefaultStream().Synchronize()
 				if mlx.CacheMemory() <= scoreScratchLimit {

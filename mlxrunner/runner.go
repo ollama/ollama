@@ -127,6 +127,9 @@ type Runner struct {
 
 	// Last retention observation for new slots; accessed on the MLX worker.
 	snapshotLimitBytes int64
+
+	// Cache size reported by /v1/status.
+	cacheStats cacheStats
 }
 
 func (r *Runner) Load(modelName string) error {
