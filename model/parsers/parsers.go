@@ -82,6 +82,8 @@ func ParserForName(name string) Parser {
 		return &CogitoParser{}
 	case "deepseek3":
 		return &DeepSeek3Parser{hasThinkingSupport: true}
+	case "deepseek-v41":
+		return &DeepSeekV41Parser{}
 	case "olmo3":
 		return &Olmo3Parser{}
 	case "olmo3-think":
@@ -90,6 +92,8 @@ func ParserForName(name string) Parser {
 		return &Nemotron3NanoParser{}
 	case "functiongemma":
 		return &FunctionGemmaParser{}
+	case "glm-5.3":
+		return &glm53Parser{}
 	case "glm-4.7":
 		return &GLM47Parser{}
 	case "flint":

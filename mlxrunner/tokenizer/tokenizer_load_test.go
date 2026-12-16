@@ -127,3 +127,51 @@ func TestIgnoreMerges(t *testing.T) {
 		})
 	}
 }
+
+func TestEncodeLiteral(t *testing.T) {
+	tok, err := LoadFromBytes([]byte(`{"model":{"type":"BPE","ignore_merges":true,"vocab":{"a":0,"<":1,"x":2,">":3,"y":4,"a<":5},"merges":[]},"added_tokens":[{"id":6,"content":"<x>","special":true},{"id":7,"content":"<y>","special":false}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const s = "a<x><y>a"
+	if got := tok.EncodeLiteral(s); !slices.Equal(got, []int32{0, 1, 2, 3, 1, 4, 3, 0}) {
+		t.Errorf("literal: %v", got)
+	}
+	if got := tok.Encode(s, false); !slices.Equal(got, []int32{0, 6, 7, 0}) {
+		t.Errorf("ordinary encode changed: %v", got)
+	}
+}
+
+func TestEncodeLiteralNormalizedBoundaries(t *testing.T) {
+	for _, ignore := range []bool{false, true} {
+		// A whole-word shortcut or the higher-priority a+b merge would cross
+		// the boundary before bc. The b+c merge within it is still legal.
+		tok, err := LoadFromBytes([]byte(fmt.Sprintf(`{
+			"model":{"type":"BPE","ignore_merges":%t,"vocab":{"a":0,"b":1,"c":2,"ab":3,"bc":4,"abc":5},"merges":["a b","b c","ab c"]},
+			"added_tokens":[{"id":6,"content":"bc","normalized":true}]
+		}`, ignore)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := tok.EncodeLiteral("abc"); !slices.Equal(got, []int32{0, 4}) {
+			t.Errorf("ignore_merges=%v: literal %v, want [0 4]", ignore, got)
+		}
+		if got := tok.Encode("abc", false); !slices.Equal(got, []int32{0, 6}) {
+			t.Errorf("ignore_merges=%v: ordinary %v, want [0 6]", ignore, got)
+		}
+	}
+}
+
+func TestEncodeLiteralNormalizedSpelling(t *testing.T) {
+	tok, err := LoadFromBytes([]byte(`{
+		"model":{"type":"BPE","ignore_merges":true,"vocab":{"a":0,"Ã©":1,"aÃ©":2},"merges":[]},
+		"normalizer":{"type":"NFC"},
+		"added_tokens":[{"id":3,"content":"e\u0301","normalized":true}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tok.EncodeLiteral("aée\u0301"); !slices.Equal(got, []int32{0, 1, 1}) {
+		t.Errorf("literal %v, want normalized spans [0 1 1]", got)
+	}
+}

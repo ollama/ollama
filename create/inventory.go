@@ -223,11 +223,15 @@ func SafetensorsConfigFiles(dir string) ([]string, error) {
 			names = append(names, name)
 		}
 	}
-	compatTokenizer, err := qwen4CompatTokenizerFiles(dir, names)
+	tokenizerFiles, err := qwen4TokenizerFiles(dir, names)
 	if err != nil {
 		return nil, err
 	}
-	names = append(names, compatTokenizer...)
+	if slices.Contains(tokenizerFiles, qwen4NativeTokenizer) {
+		// The native ranks are the source of the generated manifest layer.
+		names = slices.DeleteFunc(names, func(name string) bool { return name == qwen4NativeTokenizerLayer })
+	}
+	names = append(names, tokenizerFiles...)
 	if codecDir, err := lfm3CodecDir(dir); err != nil {
 		return nil, err
 	} else if codecDir != "" {

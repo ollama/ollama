@@ -19,6 +19,9 @@ type RotatingKVCache struct {
 	maxSize      int
 	idx          int
 	ordered      bool
+	// appendRows is the longest write an ordered cache appends in place
+	// (orderedAppendRows by default).
+	appendRows int
 
 	snapshots pendingSnapshots
 
@@ -43,20 +46,27 @@ func NewRotatingKVCache(maxSize int) *RotatingKVCache {
 // place and return a view of the window; the buffer is compacted only when
 // that capacity runs out.
 func NewOrderedWindowKVCache(maxSize int) *RotatingKVCache {
+	return NewOrderedWindowKVCacheAppending(maxSize, orderedAppendRows)
+}
+
+// NewOrderedWindowKVCacheAppending is NewOrderedWindowKVCache with writes of
+// up to appendRows rows appended in place.
+func NewOrderedWindowKVCacheAppending(maxSize, appendRows int) *RotatingKVCache {
 	c := NewRotatingKVCache(maxSize)
 	c.ordered = true
+	c.appendRows = appendRows
 	return c
 }
 
-// orderedAppendRows is the longest write an ordered cache appends in place:
-// decode and draft verification blocks (Inkling verifies up to 8 positions).
+// orderedAppendRows is NewOrderedWindowKVCache's appendRows: decode and draft
+// verification blocks (Inkling verifies up to 8 positions).
 // Longer writes are prefill chunks, which keep a contiguous window.
 const orderedAppendRows = 8
 
 // Assumes B = 1; heterogeneous batches are not supported.
 func (c *RotatingKVCache) Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
 	start := c.offset
-	inPlace := c.ordered && keys.Dim(2) <= orderedAppendRows
+	inPlace := c.ordered && keys.Dim(2) <= c.appendRows
 	c.captureStartBoundary(start, inPlace)
 
 	linearized := keys.Dim(2) > 1 || c.ordered

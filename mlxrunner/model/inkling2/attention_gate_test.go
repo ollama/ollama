@@ -72,6 +72,7 @@ func relativeAttentionQualified() bool {
 // local and global caches and every short block width, with the gate a column
 // view of the stacked projection as in forward.
 func TestGatedShortAttentionMatchesStockGate(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !relativeAttentionQualified() {
 			t.Skip("requires a qualified relative-attention Metal device")
@@ -250,6 +251,7 @@ func TestRelativeSDPABlockMatchesDecodeAcrossThreshold(t *testing.T) {
 // A rectangular single-request history uses the fused merge and gate too:
 // its BF16 output matches relativeSDPA followed by the graph gate exactly.
 func TestGatedShortAttentionSingleRequestMatchesStockGate(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !relativeAttentionQualified() {
 			t.Skip("requires a qualified relative-attention Metal device")

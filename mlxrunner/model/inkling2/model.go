@@ -15,7 +15,9 @@ import (
 )
 
 func init() {
-	model.Register("Inkling2LoopForConditionalGeneration", newModel)
+	// Mini and Small share one implementation; loop_config sets the layer order.
+	model.Register(loopArchitecture, newModel)
+	model.Register(smallArchitecture, newModel)
 }
 
 type targetModel struct {
@@ -63,13 +65,17 @@ func newModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 	var cfg struct {
-		Text   textConfig    `json:"text_config"`
-		Vision *visionConfig `json:"vision_config"`
+		Architectures []string      `json:"architectures"`
+		Text          textConfig    `json:"text_config"`
+		Vision        *visionConfig `json:"vision_config"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse Inkling2 config: %w", err)
 	}
 	if err := cfg.Text.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Text.checkArchitecture(cfg.Architectures); err != nil {
 		return nil, err
 	}
 	plan, err := cfg.Text.executionPlan()
@@ -163,14 +169,19 @@ func (m *targetModel) embedTokens(ids *mlx.Array) *mlx.Array {
 	return modelRMS(m.Embed.Forward(ids), m.EmbedNorm, m.config.NormEps)
 }
 
+// batchedRequests is the most requests batched short forwards were measured
+// with: early submission and the two-stage head's row bound cover up to this
+// many requests' blocks.
+const batchedRequests = 4
+
 // submitsEarly reports whether a target or draft forward submits work before
 // it finishes building, so Metal executes it while the host builds the rest of
-// the round. It is limited to the decode, verification and proposal rounds it
-// was measured on: one or two requests, short blocks, each past its prompt. The
-// load-time shape check runs at offset zero and evaluates nothing, so it must
-// not queue GPU work.
+// the round. It is limited to the short forwards it was measured on: up to
+// batchedRequests requests, blocks of at most shortTargetRows positions, each
+// past its prompt. The load-time shape check runs at offset zero and evaluates
+// nothing, so it must not queue GPU work.
 func submitsEarly(b *batch.Batch) bool {
-	if b.InputIDs.Dim(0) > 2 || b.InputIDs.Dim(1) > shortTargetRows || !mlx.MetalIsAvailable() {
+	if b.InputIDs.Dim(0) > batchedRequests || b.InputIDs.Dim(1) > shortTargetRows || !mlx.MetalIsAvailable() {
 		return false
 	}
 	return len(b.SeqOffsets) > 0 && !slices.Contains(b.SeqOffsets, 0)
@@ -229,7 +240,7 @@ func (m *targetModel) shortVocabularyProjection(hidden *mlx.Array) *mlx.Array {
 
 // shortVocabularyLogits is Unembed for short forwards in launches that read
 // the BF16 rows and apply the FP32 softcap to their sums, one per
-// shortTargetRows flattened rows. It returns nil where they cannot run.
+// vocabularyRows flattened rows. It returns nil where they cannot run.
 func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 	if m.ShortOutput == nil || hidden.NumDims() != 3 || hidden.Dim(1) > shortTargetRows {
 		return nil
@@ -238,10 +249,10 @@ func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 	total := rows * tokens
 	flat := hidden.Reshape(total, hidden.Dim(2))
 	var tiles []*mlx.Array
-	for begin := 0; begin < total; begin += shortTargetRows {
+	for begin := 0; begin < total; begin += vocabularyRows {
 		tile := flat
-		if total > shortTargetRows {
-			tile = flat.Slice(mlx.Slice(begin, min(total, begin+shortTargetRows)), mlx.Slice())
+		if total > vocabularyRows {
+			tile = flat.Slice(mlx.Slice(begin, min(total, begin+vocabularyRows)), mlx.Slice())
 		}
 		logits := shortMatmulSoftcap(tile, m.ShortOutput.Weight, m.config.LogitCap)
 		if logits == nil {

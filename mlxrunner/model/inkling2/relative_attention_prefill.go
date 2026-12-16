@@ -111,7 +111,7 @@ bias[(pos.z * queries + pos.y) * keys + pos.x] = T(masked ? -INFINITY : shifted)
 // firstKey is the absolute token position of the first retained key, including after eviction.
 // The query tile height is the device plan's (relativePrefillTileRows).
 func relativePositionAttentionBF16Probabilities(q, k, v, table, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
-	return relativeAttentionPrefillCore(0, false, q, k, v, table, nil, sink, firstKey, window, scale)
+	return relativeAttentionPrefillCore(0, 0, false, q, k, v, table, nil, sink, firstKey, window, scale)
 }
 
 // relativeAttentionInlineBias is the prefill core with the bias recomputed
@@ -119,16 +119,18 @@ func relativePositionAttentionBF16Probabilities(q, k, v, table, sink *mlx.Array,
 // rows, BF16) and projectionT [distances, relDim] (BF16) instead of read from
 // a materialized table, at the same device tile height.
 func relativeAttentionInlineBias(q, k, v, profile, projectionT, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
-	return relativeAttentionPrefillCore(0, true, q, k, v, profile, projectionT, sink, firstKey, window, scale)
+	return relativeAttentionPrefillCore(0, 0, true, q, k, v, profile, projectionT, sink, firstKey, window, scale)
 }
 
 // relativeAttentionPrefillRows is the prefill core at an explicit query tile
 // height, with the bias read from table, for tests.
 func relativeAttentionPrefillRows(rows int, q, k, v, table, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
-	return relativeAttentionPrefillCore(rows, false, q, k, v, table, nil, sink, firstKey, window, scale)
+	return relativeAttentionPrefillCore(rows, 0, false, q, k, v, table, nil, sink, firstKey, window, scale)
 }
 
-func relativeAttentionPrefillCore(rows int, inline bool, q, k, v, table, projectionT, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
+// relativeAttentionPrefillCore runs the core at a query tile height of rows
+// and at most launchKeys keys per launch; zero takes the defaults.
+func relativeAttentionPrefillCore(rows, launchKeys int, inline bool, q, k, v, table, projectionT, sink *mlx.Array, firstKey, window int, scale float32) *mlx.Array {
 	if firstKey < 0 || window < 1 || window > math.MaxInt32 {
 		return nil
 	}
@@ -182,18 +184,73 @@ func relativeAttentionPrefillCore(rows int, inline bool, q, k, v, table, project
 	if inline {
 		distances, relDim, projection = projectionT.Dim(0), projectionT.Dim(1), projectionT
 	}
-	shape := mlx.FromValues([]int32{int32(queries), int32(keys), int32(distances), int32(window), int32(leading), int32(heads / kvHeads), int32(paddedQueries), int32(paddedKeys)}, 8)
-	result, ok := relativeAttentionBF16Probabilities.ApplyMetal(mlx.KernelLaunch{
-		Inputs:  []*mlx.Array{q, k, v, table, sink, mlx.FromValue(scale), shape, projection},
-		Ints:    []mlx.KernelIntArg{{Name: "Groups", Value: groups}, {Name: "Rows", Value: tileRows}, {Name: "InlineBias", Value: inlineBias}, {Name: "RelDim", Value: relDim}},
-		Outputs: []mlx.KernelOutput{{Name: "attention", Shape: []int32{1, int32(heads), int32(queries), width}, DType: mlx.DTypeFloat32}},
-		Grid:    [3]int{paddedQueries / tileRows * groups * 32, heads, 1}, ThreadGroup: [3]int{groups * 32, 1, 1},
-	})
-	if !ok {
-		return nil
+	if launchKeys == 0 {
+		launchKeys = relativePrefillLaunchKeys
 	}
-	return result[0]
+	ints := []mlx.KernelIntArg{{Name: "Groups", Value: groups}, {Name: "Rows", Value: tileRows}, {Name: "InlineBias", Value: inlineBias}, {Name: "RelDim", Value: relDim}}
+	grid, threads := [3]int{paddedQueries / tileRows * groups * 32, heads, 1}, [3]int{groups * 32, 1, 1}
+	params := func(extra ...int32) *mlx.Array {
+		values := append([]int32{int32(queries), int32(keys), int32(distances), int32(window), int32(leading), int32(heads / kvHeads), int32(paddedQueries), int32(paddedKeys)}, extra...)
+		return mlx.FromValues(values, len(values))
+	}
+	blocks, step := paddedKeys/width, max(1, launchKeys/width)
+	// Only a full history is split, so every query tile's scan ends in block 0.
+	if window < keys || blocks <= step {
+		result, ok := relativeAttentionBF16Probabilities.ApplyMetal(mlx.KernelLaunch{
+			Inputs:  []*mlx.Array{q, k, v, table, sink, mlx.FromValue(scale), params(), projection},
+			Ints:    ints,
+			Outputs: []mlx.KernelOutput{{Name: "attention", Shape: []int32{1, int32(heads), int32(queries), width}, DType: mlx.DTypeFloat32}},
+			Grid:    grid, ThreadGroup: threads,
+		})
+		if !ok {
+			return nil
+		}
+		return result[0]
+	}
+	// macOS aborts a command buffer it cannot preempt in time
+	// (kIOGPUCommandBufferCallbackErrorImpactingInteractivity), which a GPU
+	// full of these threadgroups, each scanning the whole history, reaches
+	// past about 110K keys on M2 Ultra. Scan it in launches of step blocks,
+	// newest first, carrying each row's accumulator, running maximum and
+	// denominator; the results are bit identical. A launch reads a
+	// row-contiguous view in place and copies any other input, so copy those
+	// once here; Contiguous would also copy a row view of a larger buffer.
+	hoist := func(a *mlx.Array) *mlx.Array { return a.Flatten(0, a.NumDims()-1).Reshape(a.Dims()...) }
+	q, k, v, table, sink = hoist(q), hoist(k), hoist(v), hoist(table), hoist(sink)
+	projection = table
+	if inline {
+		projection = hoist(projectionT)
+	}
+	carry, norms := q, q
+	for lo := (blocks - 1) / step * step; lo >= 0; lo -= step {
+		rowsOut := paddedQueries
+		if lo == 0 {
+			rowsOut = queries
+		}
+		result, ok := relativeAttentionBF16ProbabilitiesPart.ApplyMetal(mlx.KernelLaunch{
+			Inputs: []*mlx.Array{
+				q, k, v, table, sink, mlx.FromValue(scale),
+				params(int32(lo), int32(min(blocks, lo+step)-1)), projection, carry, norms,
+			},
+			Ints: ints,
+			Outputs: []mlx.KernelOutput{
+				{Name: "attention", Shape: []int32{1, int32(heads), int32(rowsOut), width}, DType: mlx.DTypeFloat32},
+				{Name: "norms", Shape: []int32{int32(heads * paddedQueries * 2)}, DType: mlx.DTypeFloat32},
+			},
+			Grid: grid, ThreadGroup: threads,
+		})
+		if !ok {
+			return nil
+		}
+		carry, norms = result[0], result[1]
+	}
+	return carry
 }
+
+// relativePrefillLaunchKeys is the most keys one prefill core launch scans.
+// 4,096 was fastest or tied from 4K to 256K keys on M2 Ultra and M5 Max:
+// 15% faster than one launch at 128K keys on M2 Ultra, 21% at 256K on M5 Max.
+const relativePrefillLaunchKeys = 4096
 
 // relativePrefillTileRows is the prefill attention core's query tile height for
 // a call over keys history keys with a window. 32 rows halve the K/V each
@@ -227,11 +284,27 @@ var relativeAttentionBF16Probabilities = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "inkling2_relative_attention_bf16_probabilities",
 	Inputs:  []string{"query", "key", "value", "table", "sink", "scale", "shape", "projection"},
 	Outputs: []string{"out"},
-	Metal: mlx.KernelSource{Header: `
+	Metal:   mlx.KernelSource{Header: relativePrefillHeader + "#define CHAIN 0\n", Source: relativePrefillSource},
+})
+
+// relativeAttentionBF16ProbabilitiesPart is the core over key blocks
+// [shape[8], shape[9]], resuming from the part above it through carry and
+// norms unless it holds the newest block, and writing its state to out and
+// norms_out unless it ends in block 0.
+var relativeAttentionBF16ProbabilitiesPart = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "inkling2_relative_attention_bf16_probabilities_part",
+	Inputs:  []string{"query", "key", "value", "table", "sink", "scale", "shape", "projection", "carry", "norms"},
+	Outputs: []string{"out", "norms_out"},
+	Metal:   mlx.KernelSource{Header: relativePrefillHeader + "#define CHAIN 1\n", Source: relativePrefillSource},
+})
+
+const relativePrefillHeader = `
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
-`, Source: `
+`
+
+const relativePrefillSource = `
 using namespace mpp::tensor_ops;
 using dims = dextents<int, 2>;
 using strides = array<int, 2>;
@@ -243,6 +316,12 @@ matmul2d<valueShape, execution_simdgroup> weightedValue;
 
 const int Queries=shape[0], Keys=shape[1], Distances=shape[2], Window=shape[3];
 const int Leading=shape[4], Sharing=shape[5], QPad=shape[6], KPad=shape[7];
+#if CHAIN
+const int BlockLo = shape[8], BlockHi = shape[9];
+const bool resume = BlockHi < KPad / width - 1, last = BlockLo == 0;
+#else
+const int BlockLo = 0, BlockHi = KPad / width - 1;
+#endif
 const int head = threadgroup_position_in_grid.y;
 const int rowStart = threadgroup_position_in_grid.x * rows;
 const int group = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -256,12 +335,25 @@ threadgroup bfloat probabilities[rows * width];
 float accumulator[rows][channels / 32] = {};
 float peaks[rows / Groups], denominators[rows / Groups] = {};
 for (int i = 0; i < rows / Groups; ++i) peaks[i] = -INFINITY;
+#if CHAIN
+if (resume) {
+    for (int r = 0; r < rows; ++r) {
+        const int offset = (head * QPad + rowStart + r) * width + columnStart + lane;
+        for (int j = 0; j < channels / 32; ++j) accumulator[r][j] = carry[offset + j * 32];
+    }
+    for (int i = 0; i < rows / Groups; ++i) {
+        const int row = head * QPad + rowStart + group + i * Groups;
+        peaks[i] = norms[2 * row];
+        denominators[i] = norms[2 * row + 1];
+    }
+}
+#endif
 tensor<device float, dims, tensor_inline> queries((device float*)query + (head * QPad + rowStart) * width,
     dims(width, rows), strides{1, width});
 tensor<threadgroup float, dims, tensor_inline> output(tile + columnStart, dims(channels, rows), strides{1, width});
 tensor<threadgroup bfloat, dims, tensor_inline> p(probabilities, dims(width, rows), strides{1, width});
 
-for (int block = newest; block >= oldest; --block) {
+for (int block = min(newest, BlockHi); block >= max(oldest, BlockLo); --block) {
     const int base = ((head / Sharing) * KPad + block * width) * width;
     tensor<device bfloat, dims, tensor_inline> keys((device bfloat*)key + base + columnStart * width,
         dims(width, channels), strides{1, width});
@@ -340,9 +432,22 @@ for (int block = newest; block >= oldest; --block) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+#if CHAIN
+if (!last) {
+    for (int r = 0; r < rows; ++r) {
+        const int offset = (head * QPad + rowStart + r) * width + columnStart + lane;
+        for (int j = 0; j < channels / 32; ++j) out[offset + j * 32] = accumulator[r][j];
+    }
+    for (int i = 0; i < rows / Groups && lane == 0; ++i) {
+        const int row = head * QPad + rowStart + group + i * Groups;
+        norms_out[2 * row] = peaks[i];
+        norms_out[2 * row + 1] = denominators[i];
+    }
+    return;
+}
+#endif
 for (int r = 0; r < min(rows, Queries - rowStart); ++r) {
     const int offset = (head * Queries + rowStart + r) * width + columnStart + lane;
     for (int j = 0; j < channels / 32; ++j) out[offset + j * 32] = (accumulator[r][j] / denominator[r]) * sinkWeight[r];
 }
-`},
-})
+`

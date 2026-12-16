@@ -255,6 +255,7 @@ func TestSelectorConditionalProbabilities(t *testing.T) {
 }
 
 func TestFourTapConvolutionOracle(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
 		for _, length := range []int{1, 2, 3, 4, 8, 16} {
 			mlxtest.RunSubtest(t, fmt.Sprintf("%v length %d", dtype, length), func(t *mlxtest.T) {

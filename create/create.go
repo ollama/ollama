@@ -432,6 +432,7 @@ var tensorImportTransformRegistry = map[string]tensorImportTransformFactory{
 	"AutoTrustDecision":                     newQwen35DecisionImportTransform,
 	"StrandsDeciderForDecision":             newQwen35DecisionImportTransform,
 	"ClefForDecision":                       newQwen35DecisionImportTransform,
+	"Clef2ForDecision":                      newClef2ImportTransform,
 	"Qwen3_5ForCausalLM":                    newQwen35ImportTransform,
 	"Qwen3_5ForConditionalGeneration":       newQwen35ImportTransform,
 	"Qwen3NextForCausalLM":                  newQwen35ImportTransform,

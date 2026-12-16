@@ -494,6 +494,16 @@ func LaunchIntegration(ctx context.Context, req IntegrationLaunchRequest) error 
 	if req.Restore {
 		return restoreIntegration(name, runner, req)
 	}
+	if openCode, ok := runner.(*OpenCode); ok && !req.ConfigureOnly {
+		binary, err := selectOpenCodeProfileBinary(ctx)
+		if err != nil {
+			return err
+		}
+		// The registry runner is shared. Keep the selection local to this launch.
+		launch := *openCode
+		launch.profileBinary = &binary
+		runner = &launch
+	}
 	if policy.Confirm == LaunchConfirmAutoApprove && !isInteractiveSession() && req.ModelOverride == "" {
 		if _, ok := runner.(ManagedAutodiscoveryIntegration); !ok {
 			return fmt.Errorf("headless --yes launch for %s requires --model <model>", name)
@@ -1575,6 +1585,7 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 	for i := range resolved {
 		if integration == "claude" {
 			resolved[i].ServingContextLength = 0
+			resolved[i].claudeContextFormat = ""
 			if resolved[i].Remote || isCloudModelName(resolved[i].Name) {
 				continue
 			}
@@ -1586,10 +1597,18 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 				}
 				// Serving limits must be fresh and come from this launch's server.
 				// Architecture metadata and automatic targets are not allocations.
-				if integration == "claude" && show.RemoteHost == "" && show.RemoteModel == "" && show.ServingContextLength > 0 {
+				if integration != "claude" || show.RemoteHost != "" || show.RemoteModel != "" {
+					continue
+				}
+				if show.ServingContextLength > 0 {
 					maximum, known := modelInfoContextLength(show.ModelInfo)
 					if !known || show.ServingContextLength <= maximum {
 						resolved[i].ServingContextLength = show.ServingContextLength
+					}
+				} else if show.ServingContextLength == 0 && slices.Contains(show.Capabilities, modelpkg.CapabilityCompletion) {
+					switch show.Details.Format {
+					case "gguf", "safetensors":
+						resolved[i].claudeContextFormat = show.Details.Format
 					}
 				}
 			}

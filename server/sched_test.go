@@ -24,12 +24,22 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Mock runners still trigger real cache cleanup through the scheduler.
+	cacheDir, err := os.MkdirTemp("", "ollama-server-kv-")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("OLLAMA_KV_CACHE_DIR", cacheDir); err != nil {
+		_ = os.RemoveAll(cacheDir)
+		panic(err)
+	}
 	os.Setenv("OLLAMA_DEBUG", "1")
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	slog.SetDefault(logger)
 	restoreMigrators := compatmigrate.SetMigratorsForTesting(nil)
 	code := m.Run()
 	restoreMigrators()
+	_ = os.RemoveAll(cacheDir)
 	os.Exit(code)
 }
 
@@ -57,6 +67,22 @@ func TestModelFileSize(t *testing.T) {
 	second := writeFile("three")
 	require.Equal(t, uint64(8), modelFileSize(first, second))
 	require.Zero(t, modelFileSize(first, second+"-missing"))
+}
+
+func TestLoadedMmapModelSize(t *testing.T) {
+	loaded := func(m *Model, total, vram uint64, useMmap *bool) *runnerRef {
+		r := &runnerRef{totalSize: total, vramSize: vram, Options: &api.Options{Runner: api.Runner{UseMMap: useMmap}}}
+		r.model.Store(m)
+		return r
+	}
+	noMmap := false
+	s := &Scheduler{loaded: map[string]*runnerRef{
+		"mlx":       loaded(&Model{Config: model.ConfigV2{ModelFormat: "safetensors"}}, 300, 200, nil),
+		"gguf":      loaded(&Model{}, 150, 125, nil),
+		"disabled":  loaded(&Model{}, 900, 0, &noMmap),
+		"unloading": loaded(nil, 500, 400, nil),
+	}}
+	require.Equal(t, uint64(150), s.loadedMmapModelSizeLocked())
 }
 
 func TestSchedLoad(t *testing.T) {
@@ -318,7 +344,8 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	slog.Info("a")
 	s.pendingReqCh <- a.req
 	require.Len(t, s.pendingReqCh, 1)
-	s.Run(ctx)
+	// Leave cleanup events queued so model loads can be distinguished from reuse.
+	go s.processPending(ctx)
 	select {
 	case resp := <-a.req.successCh:
 		require.Equal(t, resp.llama, a.srv)
@@ -329,6 +356,9 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
+
+	require.Len(t, s.cachePruneCh, 1)
+	<-s.cachePruneCh
 
 	// Same runner as first request due to not needing a reload
 	s.newServerFn = b.newServer
@@ -344,6 +374,7 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
+	require.Empty(t, s.cachePruneCh, "reusing a loaded runner must not trigger disk cleanup")
 }
 
 func TestSchedRequestsSimpleReloadSameModel(t *testing.T) {

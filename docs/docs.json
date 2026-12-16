@@ -129,6 +129,7 @@
               "/capabilities/structured-outputs",
               "/capabilities/decision",
               "/capabilities/vision",
+              "/capabilities/audio",
               "/capabilities/embeddings",
               "/capabilities/speech",
               "/capabilities/tool-calling",
@@ -144,6 +145,16 @@
               "/cloud/usage",
               "/cloud/model-lifecycle",
               "/cloud/faq"
+            ]
+          },
+          {
+            "group": "Teams",
+            "pages": [
+              "/teams",
+              "/teams/settings",
+              "/teams/members",
+              "/teams/usage",
+              "/teams/api-keys"
             ]
           },
           {

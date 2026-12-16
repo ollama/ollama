@@ -75,11 +75,11 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 	if err != nil {
 		return nil, err
 	}
-	var tensorBytes int64
-	for _, layer := range modelManifest.TensorLayers() {
-		tensorBytes += layer.Size
+	tensorBytes, err := modelGPUBytes(modelManifest)
+	if err != nil {
+		return nil, err
 	}
-	c.memory.Store(uint64(tensorBytes))
+	c.memory.Store(tensorBytes)
 
 	return c, nil
 }
@@ -311,13 +311,16 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := scanner.Err(); err != nil {
 		if errMsg := c.status.LastError(); errMsg != "" {
 			return fmt.Errorf("mlx runner failed: %s", errMsg)
 		}
 		return err
 	}
-	return nil
+	return fmt.Errorf("mlx runner stream ended without a final response: %w", io.ErrUnexpectedEOF)
 }
 
 func (c *Client) Chat(ctx context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
@@ -502,6 +505,15 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	if runtime.GOOS == "darwin" {
 		if _, ok := os.LookupEnv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS"); !ok {
 			setEnv(cmd, "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "1000")
+		}
+	}
+
+	// Cache JIT-compiled custom CUDA kernels on disk so later runner processes
+	// skip recompiling them. MLX reads this through its config layer, which
+	// consults the environment, so the runner subprocess must carry it.
+	if runtime.GOOS != "darwin" {
+		if _, ok := os.LookupEnv("MLX_CUDA_CACHE_CUSTOM_KERNELS"); !ok {
+			setEnv(cmd, "MLX_CUDA_CACHE_CUSTOM_KERNELS", "1")
 		}
 	}
 

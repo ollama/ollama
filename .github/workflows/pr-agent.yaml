@@ -1,0 +1,167 @@
+name: PR Agent
+
+# Reviews a pull request once CI has been allowed to run on it, or when a
+# maintainer comments `/review` on the pull request. Both paths run in the
+# context of the default branch, so they have access to secrets even for fork
+# pull requests.
+
+on:
+  workflow_run:
+    workflows: [Review Gate]
+    types: [completed]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  review:
+    # A gate run that was skipped (push, draft, bot) or is still waiting for
+    # approval must not lead to a review; only a successful run does. A
+    # comment must be on a pull request, come from a person, and be `/review`.
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       github.event.sender.type != 'Bot' &&
+       github.event.comment.body == '/review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: pr-agent-${{ github.event.issue.number || format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
+      cancel-in-progress: true
+    permissions:
+      actions: read
+      pull-requests: read
+      issues: write
+    steps:
+      # PR Agent resolves the pull request of a workflow_run from
+      # workflow_run.pull_requests, which GitHub leaves empty when the run
+      # came from a fork. The gate passes the number instead; write a copy of
+      # the event with that field filled in, and without the gate's own
+      # conclusion so it is not reported to the reviewer as CI status.
+      - name: Read gate result
+        id: gate-artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: review-gate-pr
+          path: ${{ runner.temp }}/review-gate-pr
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Record gate result
+        id: gate
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_FILE: ${{ runner.temp }}/review-gate-pr/number
+          EVENT_PATH: ${{ github.event_path }}
+          EVENT_OUT: ${{ github.workspace }}/.pr-agent/event.json
+        run: |
+          set -euo pipefail
+          pr=$(tr -d '[:space:]' < "$PR_FILE")
+          [[ "$pr" =~ ^[0-9]+$ ]] || { echo "invalid PR number in gate artifact: '$pr'" >&2; exit 1; }
+          # The PR may have been closed or merged since the gate ran, gone back
+          # to draft, or picked up an opt-out label. Nothing to review then.
+          if ! pr_json=$(gh api "repos/${REPOSITORY}/pulls/${pr}") ||
+             ! jq -e '
+               .state == "open" and
+               .draft == false and
+               ([.labels[].name] | index("skip-review") | not)
+             ' <<<"$pr_json" >/dev/null; then
+            echo "pull request $pr is not open for review"
+            exit 0
+          fi
+          mkdir -p "$(dirname "$EVENT_OUT")"
+          jq --arg url "$(jq -r '.url' <<<"$pr_json")" '
+            .workflow_run.pull_requests = [{url: $url}]
+            | .workflow_run.conclusion = null
+          ' "$EVENT_PATH" > "$EVENT_OUT"
+          {
+            echo "allow=true"
+            echo "event_path=/github/workspace/.pr-agent/event.json"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Authorize comment
+        id: comment
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          set -euo pipefail
+
+          deny() {
+            gh api --method POST "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content="confused" >/dev/null
+            exit 0
+          }
+
+          if ! pr_json="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")"; then
+            deny
+          fi
+          if ! jq -e '
+            .state == "open" and
+            .draft == false and
+            ([.labels[].name] | index("skip-review") | not)
+          ' <<<"$pr_json" >/dev/null; then
+            deny
+          fi
+
+          if ! permission="$(gh api "repos/${REPOSITORY}/collaborators/${COMMENTER}/permission" --jq '.permission')"; then
+            deny
+          fi
+          if [[ "$permission" != "write" && "$permission" != "admin" ]]; then
+            deny
+          fi
+
+          gh api --method POST "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content="eyes" >/dev/null
+          echo "allow=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create reviewer app token
+        id: agent-token
+        if: steps.gate.outputs.allow == 'true' || steps.comment.outputs.allow == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.OLLAMA_PR_AGENT_APP_ID }}
+          private-key: ${{ secrets.OLLAMA_PR_AGENT_PRIVATE_KEY }}
+          owner: ollama
+          repositories: ollama
+          permission-contents: read
+          permission-issues: write
+          permission-metadata: read
+          permission-pull-requests: write
+
+      - name: Run PR Agent
+        if: steps.gate.outputs.allow == 'true' || steps.comment.outputs.allow == 'true'
+        # pragent/pr-agent:0.50.0-github_action
+        uses: docker://pragent/pr-agent@sha256:548e894a88071180832b2f4233f734d0acd0db1a879e2fcbaa70bac8b8372ebe
+        env:
+          GITHUB_TOKEN: ${{ steps.agent-token.outputs.token }}
+          GITHUB__AGENT_LOGIN: '${{ steps.agent-token.outputs.app-slug }}[bot]'
+          GITHUB_EVENT_PATH: ${{ steps.gate.outputs.event_path || github.event_path }}
+          OPENAI__KEY: ${{ secrets.OLLAMA_CODE_REVIEW }}
+          OPENAI__API_BASE: https://ollama.com/v1
+          CONFIG__MODEL: openai/kimi-k3.1-pro
+          CONFIG__FALLBACK_MODELS: '["openai/glm-5.3"]'
+          CONFIG__CUSTOM_MODEL_MAX_TOKENS: '131072'
+          CONFIG__MAX_MODEL_TOKENS: '131072'
+          CONFIG__MAX_OUTPUT_TOKENS: '32768'
+          CONFIG__AI_TIMEOUT: '600'
+          CONFIG__RETRY_SAME_MODEL_ON_TIMEOUT: 'false'
+          CONFIG__TEMPERATURE: '1.0'
+          GITHUB_ACTION_CONFIG__AUTO_DESCRIBE: 'false'
+          GITHUB_ACTION_CONFIG__AUTO_IMPROVE: 'false'
+          PR_REVIEWER__ENABLE_REVIEW_LABELS_SECURITY: 'false'
+          PR_REVIEWER__ENABLE_REVIEW_LABELS_EFFORT: 'false'
+          CONFIG__LOG_LEVEL: WARNING
+          OTEL__IS_ENABLED: 'false'
+          LITELLM__ENABLE_CALLBACKS: 'false'
+          LITELLM__CUSTOM_LLM_PROVIDER: openai
+          LITELLM__FORCE_STREAMING_CUSTOM_LLM_PROVIDER: openai
+          LITELLM__FORCE_STREAMING_API_BASE_SUBSTRINGS: '["ollama.com"]'

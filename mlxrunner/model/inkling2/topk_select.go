@@ -18,7 +18,8 @@ const topKSlice = 1024
 // of every slice of topKSlice values as (value, index) pairs
 // [rows, slices, k], ordered by value descending and then index ascending,
 // which is a stable descending sort's order. indices [rows, n] carries each
-// value's index; nil means the position itself.
+// value's index; nil means the position itself. It returns nils when Metal
+// declines the launch.
 func topKSelect(values, indices *mlx.Array, k int) (outValues, outIndices *mlx.Array) {
 	rows, n := values.Dim(0), values.Dim(1)
 	slices := (n + topKSlice - 1) / topKSlice
@@ -27,7 +28,7 @@ func topKSelect(values, indices *mlx.Array, k int) (outValues, outIndices *mlx.A
 		indices, positions = values, 1
 	}
 	const simdgroups = 8
-	out := topKSelectKernel.Run(mlx.KernelLaunch{
+	out, ok := topKSelectKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{values, indices},
 		DTypes: []mlx.KernelDTypeArg{{Name: "ValueT", DType: values.DType()}, {Name: "IndexT", DType: indices.DType()}},
 		Ints: []mlx.KernelIntArg{
@@ -43,6 +44,9 @@ func topKSelect(values, indices *mlx.Array, k int) (outValues, outIndices *mlx.A
 		Grid:        [3]int{(slices + simdgroups - 1) / simdgroups * 32 * simdgroups, rows, 1},
 		ThreadGroup: [3]int{32 * simdgroups, 1, 1},
 	})
+	if !ok {
+		return nil, nil
+	}
 	return out[0], out[1]
 }
 
@@ -60,7 +64,7 @@ func topKFast(a *mlx.Array, k int) (values, indices *mlx.Array) {
 	}
 	rows := a.Size() / n
 	values, indices = topKSelect(a.Reshape(rows, n), nil, k)
-	for values.Dim(1) > k {
+	for values != nil && values.Dim(1) > k {
 		values, indices = topKSelect(values, indices, k)
 	}
 	return values, indices

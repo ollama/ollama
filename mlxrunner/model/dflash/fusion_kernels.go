@@ -72,7 +72,7 @@ var normRopeKernel = mlx.NewKernel(mlx.KernelSpec{
 // rms_norm arithmetic) and the split-half RoPE of a [B, T, H, D] BF16
 // projection into the transposed [B, H, T, D] layout the attention path
 // consumes. positions is int32 [B], each row's starting position. It returns
-// nil when the pattern does not match or Metal is unavailable.
+// nil when the pattern does not match or Metal declines the launch.
 func normRope(x, weight, positions *mlx.Array, heads, seqLen, headDim int, theta float32, interleaved bool, eps float32) *mlx.Array {
 	const perThread = 4
 	if !mlx.MetalIsAvailable() || x == nil || x.NumDims() != 4 || x.DType() != mlx.DTypeBFloat16 ||
@@ -85,7 +85,7 @@ func normRope(x, weight, positions *mlx.Array, heads, seqLen, headDim int, theta
 	if t != seqLen || h != heads {
 		return nil
 	}
-	return normRopeKernel.Run(mlx.KernelLaunch{
+	out, ok := normRopeKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{x, weight, positions},
 		Ints: []mlx.KernelIntArg{
 			{Name: "D", Value: headDim},
@@ -98,7 +98,11 @@ func normRope(x, weight, positions *mlx.Array, heads, seqLen, headDim int, theta
 		Outputs:     []mlx.KernelOutput{{Name: "y", Shape: []int32{int32(b), int32(heads), int32(seqLen), int32(headDim)}, DType: mlx.DTypeBFloat16}},
 		Grid:        [3]int{headDim / perThread, b * seqLen * heads, 1},
 		ThreadGroup: [3]int{headDim / perThread, 1, 1},
-	})[0]
+	})
+	if !ok {
+		return nil
+	}
+	return out[0]
 }
 
 func equalDims(a, b *mlx.Array) bool {
@@ -178,7 +182,7 @@ var convAddNormKernel = mlx.NewKernel(mlx.KernelSpec{
 // and the RMSNorm of the sum. h and x are contiguous [B, T, Width] BF16; d is
 // the projection output [B, T, 2, Kernel, Width/Group]; base is [2, Kernel,
 // Width]. It returns the summed residual and the normalized values, or nils
-// when the pattern does not match.
+// when the pattern does not match or Metal declines the launch.
 func convAddNorm(x, h, d *mlx.Array, conv *convolution, norm *nn.RMSNorm, eps float32) (sum, normed *mlx.Array) {
 	const perThread = 4
 	// One threadgroup of width/4 threads (up to 32 SIMD groups, the
@@ -200,7 +204,7 @@ func convAddNorm(x, h, d *mlx.Array, conv *convolution, norm *nn.RMSNorm, eps fl
 		return nil, nil
 	}
 	rows := x.Dim(0) * x.Dim(1)
-	out := convAddNormKernel.Run(mlx.KernelLaunch{
+	out, ok := convAddNormKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{x, h, d, base, weight},
 		Ints: []mlx.KernelIntArg{
 			{Name: "Width", Value: width},
@@ -218,5 +222,8 @@ func convAddNorm(x, h, d *mlx.Array, conv *convolution, norm *nn.RMSNorm, eps fl
 		Grid:        [3]int{width / perThread, rows, 1},
 		ThreadGroup: [3]int{width / perThread, 1, 1},
 	})
+	if !ok {
+		return nil, nil
+	}
 	return out[0], out[1]
 }

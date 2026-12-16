@@ -8,6 +8,8 @@ import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { ChatsResponse } from "@/gotypes";
 import { AppNavigation } from "@/components/AppSidebar";
 
+const CHAT_BATCH_SIZE = 50;
+
 // there's a hidden debug feature to copy a chat's data to the clipboard by
 // holding shift and clicking this many times within this many seconds
 const DEBUG_SHIFT_CLICKS_REQUIRED = 5;
@@ -26,6 +28,9 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [shiftClicks, setShiftClicks] = useState<Record<string, number[]>>({});
   const [copiedChatId, setCopiedChatId] = useState<string | null>(null);
+  const [rowLimit, setRowLimit] = useState(CHAT_BATCH_SIZE);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
 
   const handleMouseEnter = useCallback(
     (chatId: string) => {
@@ -162,6 +167,34 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
     ].filter((group) => group.chats.length > 0);
   }, [groupedChats]);
 
+  const visibleGroups = useMemo(() => {
+    let remaining = rowLimit;
+    return chatGroups.flatMap((group) => {
+      const chats = group.chats.slice(0, remaining);
+      remaining -= chats.length;
+      return chats.length > 0 ? [{ name: group.name, chats }] : [];
+    });
+  }, [chatGroups, rowLimit]);
+  const hasMoreChats = rowLimit < sortedChats.length;
+
+  useEffect(() => {
+    if (!hasMoreChats) return;
+    const root = scrollRef.current;
+    const sentinel = sentinelRef.current;
+    if (!root || !sentinel) return;
+
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          setRowLimit(rowLimit + CHAT_BATCH_SIZE);
+        }
+      },
+      { root, rootMargin: "0px 0px 160px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMoreChats, rowLimit]);
+
   const handleDeleteChat = useCallback(
     async (chatId: string) => {
       const confirmed = window.confirm(
@@ -246,14 +279,17 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
       <header className="flex flex-col gap-0.5 px-4 pb-2">
         <AppNavigation current="chat" />
       </header>
-      <div className="flex flex-1 flex-col px-4 py-1 overflow-y-auto overscroll-auto scrollbar-gutter">
-        {error ? (
+      <div
+        ref={scrollRef}
+        className="flex flex-1 flex-col px-4 py-1 overflow-y-auto overscroll-auto scrollbar-gutter"
+      >
+        {error && sortedChats.length === 0 ? (
           <div className="px-2 pt-4 text-sm text-red-500">
             Error loading chats
           </div>
         ) : (
           <div className="flex flex-col gap-3 pt-4">
-            {chatGroups.map((group) => (
+            {visibleGroups.map((group) => (
               <div key={group.name} className="flex flex-col gap-0.5">
                 <h3 className="text-xs font-medium text-neutral-400 dark:text-neutral-500 px-2 py-1 select-none">
                   {group.name}
@@ -330,6 +366,9 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
                 ))}
               </div>
             ))}
+            {hasMoreChats && (
+              <div ref={sentinelRef} aria-hidden="true" className="h-px" />
+            )}
           </div>
         )}
       </div>

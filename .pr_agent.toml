@@ -1,0 +1,30 @@
+# Repository settings for PR Agent (https://github.com/qodo-ai/pr-agent).
+# Read from the default branch, so a pull request cannot change how it is
+# reviewed.
+
+[pr_reviewer]
+# Appended to the built-in review prompt, which already covers bugs, security
+# and tests in general terms.
+extra_instructions = """
+Priorities for this repository, beyond the general review:
+- concurrency: data races, deadlocks, and goroutine, channel or context
+  lifecycle errors; nothing should be left running after the request that
+  started it ends
+- error handling: swallowed errors, missing wrapping, and resource leaks on
+  error paths
+- performance on hot paths: the request scheduler, model runners, and token
+  handling
+- privacy: never retain, log, or send elsewhere user prompts, model output,
+  or request metadata
+
+The repository is written in Go. Check that new Go code is idiomatic and fits
+the surrounding code:
+- table-driven tests rather than copy-pasted cases
+- error wrapping with `%w` and `errors.Is`/`errors.As` where callers need to inspect the cause
+- no new helper that duplicates an existing one; extend the existing surface instead
+- no test-only abstraction layers
+
+For changes to the native build (`cmake/`, `mlx/`, `llama/`, and the pinned
+`*_VERSION` files), review how the versions and patches are wired. Do not
+review the upstream code itself.
+"""

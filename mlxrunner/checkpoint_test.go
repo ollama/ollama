@@ -77,7 +77,7 @@ func TestCheckpointRestartAndRestore(t *testing.T) {
 			s.schedulePrefillSnapshots([]int{4})
 			checkpointTestFeed(c.caches, s.remaining)
 			s.close()
-			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restart"), 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("restart"), 0, checkpointDiskTTL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +101,7 @@ func TestCheckpointRestartAndRestore(t *testing.T) {
 
 			c = newPrefixCache(checkpointTestCaches())
 			defer c.close()
-			store, err = openCacheDiskStore(ctx, root, cacheTestNamespace("restart"), 0)
+			store, err = openCacheDiskStore(ctx, root, cacheTestNamespace("restart"), 0, checkpointDiskTTL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -116,6 +116,23 @@ func TestCheckpointRestartAndRestore(t *testing.T) {
 				if p == nil {
 					t.Fatalf("restart missed %v", tokens)
 				}
+				path := p.saved.file.Path()
+				old := time.Now().Add(-2 * checkpointDiskTTL)
+				if err := os.Chtimes(path, old, old); err != nil {
+					t.Fatal(err)
+				}
+				guard, err := store.lock(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = store.trim(ctx, 0, false)
+				guard.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(path); err != nil {
+					t.Fatalf("cleanup removed an active restore: %v", err)
+				}
 				for {
 					var done bool
 					var err error
@@ -129,6 +146,9 @@ func TestCheckpointRestartAndRestore(t *testing.T) {
 				}
 				if err := p.commit(); err != nil {
 					t.Fatal(err)
+				}
+				if info, err := os.Stat(path); err != nil || !info.ModTime().After(old) {
+					t.Fatalf("successful restore did not renew TTL: %v", err)
 				}
 				if c.minCacheOffset() != len(tokens)-1 {
 					t.Fatalf("restored %d tokens, want %d", c.minCacheOffset(), len(tokens)-1)
@@ -177,7 +197,7 @@ func TestCheckpointInterruptedByNextRequest(t *testing.T) {
 			s := c.beginScore([]int32{1, 2, 3}, nil)
 			checkpointTestFeed(c.caches, s.remaining)
 			s.close()
-			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("interrupt"), 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("interrupt"), 0, checkpointDiskTTL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -230,7 +250,7 @@ func TestCheckpointDiskChurn(t *testing.T) {
 		mlx.Scoped(func() {
 			c := newPrefixCache(checkpointTestCaches())
 			defer c.close()
-			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("churn"), 0)
+			store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("churn"), 0, checkpointDiskTTL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -357,7 +377,7 @@ func TestCheckpointPartialRestoreFailure(t *testing.T) {
 					s := c.beginScore(tokens, nil)
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("failure"), 0)
+					store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("failure"), 0, checkpointDiskTTL)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -450,12 +470,9 @@ func TestCheckpointAtomicMediaBoundary(t *testing.T) {
 			saved.record.Media = []checkpointMedia{{Position: 1, Length: 3, Digest: items[0].digest}}
 		}
 		d := &checkpointCache{saved: []*savedCheckpoint{saved}}
-		p := d.restore(c, tokens, items, len(tokens), 0)
+		p := d.findRestore(c, tokens, items, len(tokens), 0)
 		if (p != nil) != (end != 2) {
 			t.Fatalf("atomic media restore at %d: %v", end, p != nil)
-		}
-		if p != nil {
-			p.close(false)
 		}
 	}
 }
@@ -488,5 +505,82 @@ func TestCheckpointAlignedPrefill(t *testing.T) {
 				t.Fatalf("restore at %d: got %v, want %v", tc.end, got != nil, tc.want)
 			}
 		})
+	}
+}
+
+func TestCheckpointTouchProtectsRecentReuse(t *testing.T) {
+	file, err := mlx.NewTensorFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := file.Seal([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(file.Path(), old, old); err != nil {
+		t.Fatal(err)
+	}
+	saved := &savedCheckpoint{file: file}
+	if !saved.touch() {
+		t.Fatal("failed to refresh checkpoint")
+	}
+	if removeCacheCheckpoint(file.Path(), old) {
+		t.Fatal("stale cleanup deleted a reused checkpoint")
+	}
+	if !removeCacheCheckpoint(file.Path(), time.Time{}) {
+		t.Fatal("idle checkpoint could not be removed")
+	}
+	if saved.touch() {
+		t.Fatal("missing checkpoint counted as saved")
+	}
+}
+
+func TestCheckpointIndexTrimKeepsDiskFile(t *testing.T) {
+	file, err := mlx.NewTensorFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := file.Seal([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	saved := &savedCheckpoint{file: file, size: file.Size(), metadata: maxCheckpointMetadata, pins: 1}
+	d := &checkpointCache{saved: []*savedCheckpoint{saved}, bytes: saved.size, metadata: saved.metadata}
+	if d.trim() || len(d.saved) != 1 {
+		t.Fatal("trim discarded an active restore")
+	}
+	saved.pins--
+	if !d.trim() || len(d.saved) != 0 || d.bytes != 0 || d.metadata != 0 {
+		t.Fatal("trim did not release the idle index entry")
+	}
+	if _, err := os.Stat(file.Path()); err != nil {
+		t.Fatalf("local index trimming removed the shared checkpoint: %v", err)
+	}
+}
+
+func BenchmarkCheckpointTouch(b *testing.B) {
+	file, err := mlx.NewTensorFile(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer file.Close()
+	if err := file.Seal([]byte("{}")); err != nil {
+		b.Fatal(err)
+	}
+	if err := file.Publish(); err != nil {
+		b.Fatal(err)
+	}
+	saved := &savedCheckpoint{file: file}
+	for b.Loop() {
+		if !saved.touch() {
+			b.Fatal("failed to refresh checkpoint")
+		}
 	}
 }

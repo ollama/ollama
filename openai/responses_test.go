@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/ollama/ollama/api"
 )
 
@@ -2784,6 +2786,34 @@ func TestFromResponsesRequest_TextFormatText(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_TextFormatJsonObject(t *testing.T) {
+	// The older JSON mode maps to the "json" format, as it does for
+	// response_format in chat completions
+	reqJSON := `{
+		"model": "gpt-oss:20b",
+		"input": "List three colors as JSON",
+		"text": {
+			"format": {
+				"type": "json_object"
+			}
+		}
+	}`
+
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		t.Fatalf("failed to unmarshal request: %v", err)
+	}
+
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatalf("failed to convert request: %v", err)
+	}
+
+	if string(chatReq.Format) != `"json"` {
+		t.Errorf("Format = %q, want %q", string(chatReq.Format), `"json"`)
+	}
+}
+
 func TestResponsesInputMessage_ShorthandFormats(t *testing.T) {
 	t.Run("string content shorthand", func(t *testing.T) {
 		// Content can be a plain string instead of an array of content items
@@ -3495,5 +3525,60 @@ func TestResponsesStreamConverter_ItemIDsAreUnique(t *testing.T) {
 		if counts[prefix] != responses {
 			t.Errorf("got %d %s_ items, want %d (counts: %v)", counts[prefix], prefix, responses, counts)
 		}
+	}
+}
+
+func TestResponsesStreamConverter_PinsCreatedAt(t *testing.T) {
+	converter := NewResponsesStreamConverter("resp_123", "msg_456", "test", ResponsesRequest{})
+
+	first := time.Unix(1700000000, 0)
+	events := converter.Process(api.ChatResponse{CreatedAt: first, Message: api.Message{Content: "Hello"}})
+	// The final response arrives later; created_at must not move with it.
+	events = append(events, converter.Process(api.ChatResponse{CreatedAt: first.Add(5 * time.Second), Done: true})...)
+
+	var checked int
+	for _, event := range events {
+		switch event.Event {
+		case "response.created", "response.in_progress", "response.completed":
+			checked++
+			response := event.Data.(map[string]any)["response"].(map[string]any)
+			if got := response["created_at"].(int64); got != first.Unix() {
+				t.Errorf("%s created_at = %d, want %d", event.Event, got, first.Unix())
+			}
+		}
+	}
+	if checked != 3 {
+		t.Fatalf("checked %d response events, want 3", checked)
+	}
+}
+
+func TestToResponse_TextWithToolCalls(t *testing.T) {
+	resp := ToResponse("m", "resp_1", "msg_1", api.ChatResponse{
+		Message: api.Message{
+			Role:     "assistant",
+			Thinking: "Need the weather.",
+			Content:  "Let me check.",
+			ToolCalls: []api.ToolCall{{
+				ID:       "call_1",
+				Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{"city": "Paris"})},
+			}},
+		},
+		Done: true,
+	}, ResponsesRequest{})
+
+	var got []string
+	for _, item := range resp.Output {
+		switch item.Type {
+		case "message":
+			got = append(got, "message:"+item.Content[0].Text)
+		case "function_call":
+			got = append(got, "function_call:"+item.CallID)
+		default:
+			got = append(got, item.Type)
+		}
+	}
+	want := []string{"reasoning", "message:Let me check.", "function_call:call_1"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("output mismatch (-want +got):\n%s", diff)
 	}
 }

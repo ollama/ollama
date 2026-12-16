@@ -2866,6 +2866,65 @@ func TestApplyShowResponseToRunOptions(t *testing.T) {
 	}
 }
 
+func TestApplyShowResponseRetainsThinkingControls(t *testing.T) {
+	info := &api.ShowResponse{Thinking: &model.Thinking{
+		Values:  []any{false, "low", "high"},
+		Default: "high",
+	}}
+	var opts runOptions
+	applyShowResponseToRunOptions(&opts, info)
+	if diff := cmp.Diff(info.Thinking, opts.ThinkingControls); diff != "" {
+		t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+	}
+	info.Thinking.Values[1] = "max"
+	if opts.ThinkingControls.Values[1] != "low" {
+		t.Fatal("thinking controls must not share the show response's values")
+	}
+}
+
+func TestApplyShowResponseTracksNoThinking(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		info api.ShowResponse
+		want bool
+	}{
+		{"known nonthinking", api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}}, true},
+		{"false-only descriptor", api.ShowResponse{Thinking: &model.Thinking{Values: []any{false}, Default: false}}, true},
+		{"thinking", api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}}, false},
+		{"unknown capabilities", api.ShowResponse{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := runOptions{NoThinking: !tt.want}
+			applyShowResponseToRunOptions(&opts, &tt.info)
+			if opts.NoThinking != tt.want {
+				t.Fatalf("NoThinking = %t, want %t", opts.NoThinking, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyShowResponseReplacesThinkingControls(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		next *model.Thinking
+		want *model.Thinking
+	}{
+		{"different model", &model.Thinking{Values: []any{false, true}, Default: true}, &model.Thinking{Values: []any{false, true}, Default: true}},
+		{"no metadata", nil, nil},
+		{"invalid metadata", &model.Thinking{Values: []any{false, false}, Default: false}, nil},
+		{"nonthinking model", &model.Thinking{Values: []any{false}, Default: false}, &model.Thinking{Values: []any{false}, Default: false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts runOptions
+			applyShowResponseToRunOptions(&opts, &api.ShowResponse{Thinking: &model.Thinking{Values: []any{false, "low"}, Default: "low"}})
+			applyShowResponseToRunOptions(&opts, &api.ShowResponse{Thinking: tt.next})
+			if diff := cmp.Diff(tt.want, opts.ThinkingControls); diff != "" {
+				t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestApplyShowResponseRefreshesMultimodal(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -2901,6 +2960,24 @@ func TestApplyShowResponseRefreshesMultimodal(t *testing.T) {
 				t.Fatal("loading a text-only model did not disable media input")
 			}
 		})
+	}
+}
+
+func TestRunOptionsCopyThinkingControls(t *testing.T) {
+	original := runOptions{ThinkingControls: &model.Thinking{
+		Values:  []any{false, "low"},
+		Default: "low",
+	}}
+	copied := original.Copy()
+	if diff := cmp.Diff(original.ThinkingControls, copied.ThinkingControls); diff != "" {
+		t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+	}
+	original.ThinkingControls.Values[1] = "high"
+	if copied.ThinkingControls.Values[1] != "low" {
+		t.Fatal("copied thinking controls must be independent")
+	}
+	if !(runOptions{NoThinking: true}).Copy().NoThinking {
+		t.Fatal("copied thinking support must match the original")
 	}
 }
 
@@ -3418,7 +3495,10 @@ func TestLoadOrUnloadModel_CloudModelAuth(t *testing.T) {
 						}
 					}
 				case "/api/generate":
-					w.WriteHeader(http.StatusOK)
+					w.Header().Set("Content-Type", "application/json")
+					if err := json.NewEncoder(w).Encode(api.GenerateResponse{Model: tt.model, Done: true, DoneReason: "load"}); err != nil {
+						t.Errorf("encode model load response: %v", err)
+					}
 				default:
 					http.NotFound(w, r)
 				}

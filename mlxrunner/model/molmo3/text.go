@@ -113,6 +113,7 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		}
 	}
 	bias := make([]float32, cfg.VocabSize)
+	end := make([]bool, cfg.VocabSize)
 	suppress := false
 	for _, id := range []int32{
 		m.Config.PointPatchID, m.Config.PointSubpatchID, m.Config.PointLocID,
@@ -120,11 +121,16 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	} {
 		if id > 0 && id < cfg.VocabSize {
 			bias[id] = float32(math.Inf(-1))
+			end[id] = true
 			suppress = true
 		}
 	}
 	if suppress {
 		m.SuppressLogitBias = mlx.FromValues(bias, 1, 1, int(cfg.VocabSize))
+		if eos := m.tok.EOS(); eos >= 0 && eos < cfg.VocabSize {
+			end[eos] = true
+			m.EndMask = mlx.FromValues(end, 1, 1, int(cfg.VocabSize))
+		}
 	}
 	return nil
 }

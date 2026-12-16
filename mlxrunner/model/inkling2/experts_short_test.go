@@ -77,6 +77,7 @@ func stockShortExperts(e routedExperts, flat, indices, weights *mlx.Array) *mlx.
 // result matches the per-route gathers bit for bit; elsewhere it may differ
 // by an FP32 rounding that a quantizer can carry to a nearby code.
 func TestShortExpertsMatchStockGather(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	for _, nvfp4 := range []bool{true, false} {
 		name := "mxfp8"
 		if nvfp4 {
@@ -174,6 +175,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 }
 
 func TestHybridNVFP4ExpertsMatchStockGather(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
 			// The primitive tests exercise the hybrid projections directly.
