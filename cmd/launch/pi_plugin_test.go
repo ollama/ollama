@@ -25,14 +25,18 @@ func TestPiLaunchArgsPreserveExplicitAndResumeArguments(t *testing.T) {
 		want  []string
 	}{
 		{"", nil, nil},
-		{"qwen3.6:latest", []string{"-p", "Explain this project"}, []string{"--model", "ollama/qwen3.6:latest", "-p", "Explain this project"}},
-		{"cloud/glm-5.3-flash", nil, []string{"--model", "ollama/cloud/glm-5.3-flash"}},
-		{"ollama/local:latest", []string{"--continue"}, []string{"--model", "ollama/local:latest", "--continue"}},
+		{"qwen3.6:latest", []string{"-p", "Explain this project"}, []string{"--provider", "ollama", "--model", "ollama/qwen3.6:latest", "-p", "Explain this project"}},
+		{"cloud/glm-5.3-flash", nil, []string{"--provider", "ollama", "--model", "ollama/cloud/glm-5.3-flash"}},
+		{"ollama/local:latest", []string{"--continue"}, []string{"--provider", "ollama", "--model", "ollama/local:latest", "--continue"}},
 		{"", []string{"--continue", "--session", "a path/session.jsonl"}, []string{"--continue", "--session", "a path/session.jsonl"}},
 		{"", []string{"--model", "other/model"}, []string{"--model", "other/model"}},
-		{"one", []string{"--model=two"}, []string{"--model", "ollama/one", "--model=two"}},
-		{"one", []string{"--model", "two"}, []string{"--model", "ollama/one", "--model", "two"}},
-		{"one", []string{"-m", "two"}, []string{"--model", "ollama/one", "-m", "two"}},
+		{"one", []string{"--model=two"}, []string{"--provider", "ollama", "--model", "ollama/one", "--model=two"}},
+		{"one", []string{"--model", "two"}, []string{"--model", "two"}},
+		{"one", []string{"-m", "two"}, []string{"--provider", "ollama", "--model", "ollama/one", "-m", "two"}},
+		{"one", []string{"--model", "other/two"}, []string{"--model", "other/two"}},
+		{"one", []string{"--provider", "other"}, []string{"--provider", "ollama", "--model", "ollama/one", "--provider", "other"}},
+		{"one", []string{"--provider", "other", "--model", "two"}, []string{"--provider", "other", "--model", "two"}},
+		{"one", []string{"--", "--model", "two"}, []string{"--provider", "ollama", "--model", "ollama/one", "--", "--model", "two"}},
 	} {
 		if got := piLaunchArgs(tc.model, tc.args); !slices.Equal(got, tc.want) {
 			t.Fatalf("piLaunchArgs(%q, %q) = %q; want %q", tc.model, tc.args, got, tc.want)
@@ -53,7 +57,7 @@ if [ "$1" = "--version" ]; then echo 1.5.2; exit 0; fi
 if [ "$1" = "--no-extensions" ]; then echo "unexpected setup" >&2; exit 1; fi
 echo "color=$FORCE_COLOR" >> %q
 if [ "$#" = 0 ]; then echo launched >> %q; echo "launch=$OLLAMA_LAUNCH_PI" >> %q; echo session-output; exit 0; fi
-if [ "$1" = "--model" ]; then echo "launch=$OLLAMA_LAUNCH_PI" >> %q; exit 0; fi
+if [ "$1 $2 $3 $4" = "--provider ollama --model ollama/cloud/fixture" ]; then echo "launch=$OLLAMA_LAUNCH_PI" >> %q; exit 0; fi
 exit 1
 `, logPath, logPath, logPath, logPath, logPath)
 	if err := os.WriteFile(filepath.Join(root, "pi"), []byte(script), 0o755); err != nil {

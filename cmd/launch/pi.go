@@ -105,14 +105,19 @@ func checkPiVersion(bin string) error {
 }
 
 func piLaunchArgs(model string, args []string) []string {
-	var forward []string
-	if model != "" {
-		if !strings.HasPrefix(model, "ollama/") {
-			model = "ollama/" + model
-		}
-		forward = append(forward, "--model", model)
+	if model == "" {
+		return args
 	}
-	return append(forward, args...)
+	model = "ollama/" + strings.TrimPrefix(model, "ollama/")
+	nativeArgs := args
+	if end := slices.Index(args, "--"); end >= 0 {
+		nativeArgs = args[:end]
+	}
+	if idx := slices.Index(nativeArgs, "--model"); idx >= 0 && idx+1 < len(nativeArgs) {
+		return args
+	}
+	// Pi treats a qualified model ID as a hint unless the provider is explicit.
+	return append([]string{"--provider", "ollama", "--model", model}, args...)
 }
 
 //go:embed pi_setup.mjs
