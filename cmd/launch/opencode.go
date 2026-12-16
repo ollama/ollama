@@ -113,7 +113,7 @@ func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error 
 		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+content)
 	}
 	if o.profileBinary.path != "" {
-		fmt.Fprintln(os.Stderr, "Opening the shared profile in OpenCode V2.")
+		fmt.Fprintln(os.Stderr, "Switching to OpenCode V2.")
 	}
 	return cmd.Run()
 }
@@ -182,6 +182,9 @@ func readOpenCodeConfigAt(path string, standalone bool) ([]byte, error) {
 	if errors.As(err, &exitErr) {
 		if diagnostic := openCodeConfigDiagnostic(exitErr.Stderr); diagnostic != "" {
 			err = fmt.Errorf("%w: %s", err, diagnostic)
+		}
+		if standalone {
+			return nil, fmt.Errorf("%w\nRun `debug config --standalone` with OpenCode V2 at %q for details.", err, path)
 		}
 		return nil, fmt.Errorf("%w\nRun `opencode debug config` for details.", err)
 	}

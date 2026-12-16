@@ -119,7 +119,7 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 			if runErr != nil {
 				t.Fatal(runErr)
 			}
-			if notices := strings.Count(stderr, "Opening the shared profile in OpenCode V2."); notices != wantNotices {
+			if notices := strings.Count(stderr, "Switching to OpenCode V2."); notices != wantNotices {
 				t.Fatalf("V2 fallback notices = %d, want %d, stderr: %q", notices, wantNotices, stderr)
 			}
 			data, err := os.ReadFile(marker)
