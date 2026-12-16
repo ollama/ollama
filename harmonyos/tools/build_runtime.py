@@ -281,7 +281,9 @@ def main():
         '-DLLAMA_BUILD_EXAMPLES=' + ('ON' if options.with_llama_simple else 'OFF'),
         '-DLLAMA_BUILD_TOOLS=ON',
         '-DLLAMA_BUILD_SERVER=ON', '-DLLAMA_BUILD_APP=OFF', '-DLLAMA_BUILD_UI=OFF',
-        '-DLLAMA_BUILD_HTML=OFF',
+        # Match the HarmonyOS CLI build. An unpinned upstream web UI can be
+        # fetched even with BUILD_UI off. Ollama packages its own desktop UI.
+        '-DLLAMA_USE_PREBUILT_UI=OFF', '-DLLAMA_BUILD_HTML=OFF',
         f'-DPICO_OLLAMA_SOURCE={ollama}',
         f'-DCMAKE_PROJECT_INCLUDE={ADAPTER}/tools/runner_compat.cmake')
     if options.tls:
