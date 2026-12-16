@@ -151,7 +151,7 @@ func TestFromMessagesRequest_WithSystemPromptArray(t *testing.T) {
 		System: []any{
 			map[string]any{"type": "text", "text": "You are helpful."},
 			map[string]any{"type": "text", "text": ""},
-			map[string]any{"type": "text", "text": "Be concise."},
+			map[string]any{"type": "text", "text": " Be concise."},
 		},
 		Messages: []MessageParam{
 			{Role: "user", Content: textContent("Hello")},
@@ -167,7 +167,7 @@ func TestFromMessagesRequest_WithSystemPromptArray(t *testing.T) {
 		t.Fatalf("expected 2 messages, got %d", len(result.Messages))
 	}
 
-	if result.Messages[0].Content != "You are helpful.\nBe concise." {
+	if result.Messages[0].Content != "You are helpful.\n Be concise." {
 		t.Errorf("unexpected system message content: %q", result.Messages[0].Content)
 	}
 }
