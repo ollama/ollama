@@ -26,6 +26,10 @@ func loadSafetensorsStream() C.mlx_stream {
 
 // LoadSafetensorsNative loads a safetensors file using MLX's native loader.
 func LoadSafetensorsNative(path string) (*SafetensorsFile, error) {
+	return loadSafetensors(path, false)
+}
+
+func loadSafetensors(path string, uncached bool) (*SafetensorsFile, error) {
 	var arrays C.mlx_map_string_to_array
 	var metadata C.mlx_map_string_to_string
 
@@ -38,6 +42,16 @@ func LoadSafetensorsNative(path string) (*SafetensorsFile, error) {
 	}
 	defer freeStream(stream)
 
+	if uncached {
+		if reader, ok := newUncachedReader(cPath); ok {
+			// Arrays keep the reader alive until their payloads are loaded.
+			defer C.mlx_io_reader_free(reader)
+			if err := mlxError(C.mlx_load_safetensors_reader(&arrays, &metadata, reader, stream)); err != nil {
+				return nil, fmt.Errorf("failed to load safetensors %s: %w", path, err)
+			}
+			return &SafetensorsFile{arrays: arrays, metadata: metadata}, nil
+		}
+	}
 	if err := mlxError(C.mlx_load_safetensors(&arrays, &metadata, cPath, stream)); err != nil {
 		return nil, fmt.Errorf("failed to load safetensors %s: %w", path, err)
 	}
@@ -92,9 +106,16 @@ func (s *SafetensorsFile) Free() {
 	freeStringMap(s.metadata)
 }
 
-func Load(path string) iter.Seq2[string, *Array] {
+// Load lazily loads the arrays of a safetensors file.
+func Load(path string) iter.Seq2[string, *Array] { return load(path, false) }
+
+// LoadUncached is Load without filling the page cache where the platform
+// supports it. See LoadUncachedHelps for when that is worth it.
+func LoadUncached(path string) iter.Seq2[string, *Array] { return load(path, true) }
+
+func load(path string, uncached bool) iter.Seq2[string, *Array] {
 	return func(yield func(string, *Array) bool) {
-		sf, err := LoadSafetensorsNative(path)
+		sf, err := loadSafetensors(path, uncached)
 		if err != nil {
 			return
 		}
