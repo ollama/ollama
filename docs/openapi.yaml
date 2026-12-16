@@ -2503,11 +2503,20 @@ paths:
           title: System One
           sidebarTitle: System One
         content: |
-          Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples.
+          System One returns one JSON response. It accepts text and, on vision-capable decision models, images. Streaming, video, tools, and generation controls are unsupported. See the [Decision guide](/capabilities/decision) for examples.
 
-          - Returns one JSON response; streaming, video, tools, and generation controls are not supported.
-          - Local requests' text and schema, excluding images, must fit within 64 KiB, and the whole request within 32 MiB, including base64 and JSON. The complete input must fit the loaded context window. Nimble and Tev also require two token positions for scoring. Input is never truncated.
-          - Cloud models need a paid plan or purchased [usage credits](https://ollama.com/pricing). Cloud requests accept up to 64 questions, named with up to 100 ASCII letters, digits, `_`, `.`, or `-`, and up to 4 images of at most 4 MiB and 16 megapixels each, 8 MiB in total. Requests must fit within 13 MiB, and input must fit the model's 65,536-token context window.
+          ### Local requests
+
+          Use Ollama v0.35.0 or later. The request body can be up to 32 MiB, including base64-encoded images. The non-image portion is capped at 64 KiB by default and 1 MiB for models that use the `kev` or `d1` renderer. Ollama rejects input that exceeds the loaded context window. Nimble and Tev also require two token positions for scoring.
+
+          ### Cloud requests
+
+          Use Ollama v0.40.5 or later to run `clef:cloud` through a signed-in local server. For direct requests to `ollama.com`, use an Ollama API key. Cloud models require a paid plan or purchased [usage credits](https://ollama.com/pricing).
+
+          The request body can be up to 13 MiB, including base64-encoded images. Input must fit the model’s 65,536-token context window.
+
+          - Send up to 64 questions. Each question name can use up to 100 ASCII letters, digits, `_`, `.`, or `-`.
+          - Send up to 4 images. Each image can be up to 4 MiB and 16 megapixels, with a total image limit of 8 MiB.
       x-codeSamples:
         - lang: bash
           label: Choose a label
@@ -3176,7 +3185,7 @@ paths:
         - bearerAuth: []
       x-mint:
         content: |
-          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
+          To use a cloud model through the local server, run `ollama signin` and send your request to `http://localhost:11434` with the cloud model name. See [Authentication](/api/authentication#signing-in).
         metadata:
           sidebarTitle: Generate a response
         href: /api/generate
@@ -3325,7 +3334,7 @@ paths:
         - bearerAuth: []
       x-mint:
         content: |
-          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
+          To use a cloud model through the local server, run `ollama signin` and send your request to `http://localhost:11434` with the cloud model name. See [Authentication](/api/authentication#signing-in).
         metadata:
           sidebarTitle: Chat with a model
         href: /api/chat
@@ -3996,7 +4005,7 @@ paths:
       operationId: create
       x-mint:
         content: |
-          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+          If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
@@ -4163,7 +4172,7 @@ paths:
       operationId: pull
       x-mint:
         content: |
-          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+          If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
@@ -4220,7 +4229,7 @@ paths:
       operationId: push
       x-mint:
         content: |
-          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+          If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
@@ -4457,7 +4466,7 @@ paths:
       operationId: openaiCreateSpeech
       x-mint:
         content: |
-          The response streams binary audio. The curl example saves the default WAV response to `speech.wav`. If generation fails after audio starts, the connection closes and the output may be incomplete.
+          Audio streams as the model generates it. If generation fails midstream, the saved file may be incomplete.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-speech
@@ -4507,9 +4516,9 @@ paths:
       operationId: openaiCreateTranscription
       x-mint:
         content: |
-          Long recordings are split into pieces based on the model's clip limit.
+          Ollama splits recordings that exceed the model's clip limit.
 
-          With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object and ends without a done event.
+          With `stream=true`, Ollama sends a `transcript.text.delta` event whenever a clip produces text. On success, `transcript.text.done` contains the full transcript. If the stream fails after it starts, Ollama sends an OpenAI-style `error` object and ends the stream.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-transcriptions
@@ -4544,9 +4553,9 @@ paths:
       operationId: openaiCreateTranslation
       x-mint:
         content: |
-          The target language defaults to English. Set `to_language` to choose another language.
+          Translations default to English. Set `to_language` to translate into another language.
 
-          The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
+          Translations use the same response formats and streaming events as [audio transcriptions](/api/audio-transcriptions). In a non-streaming `verbose_json` response, `task` is `translate` and `language` is the output language.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-translations
@@ -4672,7 +4681,7 @@ paths:
           example: "2023-06-01"
       x-mint:
         content: |
-          The local server requires no API key. Direct calls to `https://ollama.com` require an Ollama API key in the bearer or `x-api-key` header.
+          For direct requests to `ollama.com`, you can also send your Ollama API key in `x-api-key`.
 
           See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
 
