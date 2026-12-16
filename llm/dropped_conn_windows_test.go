@@ -17,7 +17,8 @@ func TestIsDroppedConnectionWindows(t *testing.T) {
 		}
 	}
 
-	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connectex", syscall.Errno(10061)) // WSAECONNREFUSED}
+	// 10061 is WSAECONNREFUSED, which the syscall package does not name.
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connectex", syscall.Errno(10061))}
 	if isDroppedConnection(refused) {
 		t.Errorf("isDroppedConnection(%v) = true, want false", refused)
 	}
