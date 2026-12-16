@@ -622,6 +622,43 @@ func TestFromResponsesRequest_Tools(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_ToolSchemaNumbers(t *testing.T) {
+	const input = `{
+		"model": "test", "input": "lookup",
+		"tools": [
+			{"type": "function", "name": "lookup", "parameters": {
+				"type": "object", "properties": {
+					"id": {"type": "integer", "default": 9007199254740993, "maximum": 9223372036854775807}
+				}
+			}},
+			{"type": "namespace", "name": "shop", "tools": [
+				{"type": "function", "name": "quote", "parameters": {
+					"type": "object", "properties": {
+						"price": {"type": "number", "multipleOf": 0.1234567890123456789}
+					}
+				}}
+			]}
+		]
+	}`
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(input), &req); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := json.Marshal(chat.Tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"default":9007199254740993`, `"maximum":9223372036854775807`, `"multipleOf":0.1234567890123456789`} {
+		if !strings.Contains(string(tools), want) {
+			t.Errorf("missing %s in %s", want, tools)
+		}
+	}
+}
+
 func TestFromResponsesRequest_WebSearchTool(t *testing.T) {
 	var req ResponsesRequest
 	if err := json.Unmarshal([]byte(`{
