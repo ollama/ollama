@@ -425,6 +425,66 @@ func TestFunctionGemmaParser(t *testing.T) {
 	}
 }
 
+func TestFunctionGemmaParser_FlushesAtEnd(t *testing.T) {
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "save"}}}
+	call := api.ToolCall{Function: api.ToolCallFunction{Name: "save", Arguments: testArgs(map[string]any{"text": "a"})}}
+
+	tests := []struct {
+		name      string
+		chunks    []string
+		wantText  string
+		wantCalls []api.ToolCall
+	}{
+		{
+			name:     "partial open tag ends content",
+			chunks:   []string{"Compare a ", "<start_function", ""},
+			wantText: "Compare a <start_function",
+		},
+		{
+			name:     "lone angle bracket ends content",
+			chunks:   []string{"x <"},
+			wantText: "x <",
+		},
+		{
+			name:     "unterminated call is returned as text",
+			chunks:   []string{"<start_function_call>call:save{text:<escape>a", ""},
+			wantText: "<start_function_call>call:save{text:<escape>a",
+		},
+		{
+			name:      "unterminated call after a complete one",
+			chunks:    []string{"<start_function_call>call:save{text:<escape>a<escape>}<end_function_call><start_function_call>call:save{", ""},
+			wantText:  "<start_function_call>call:save{",
+			wantCalls: []api.ToolCall{call},
+		},
+		{
+			name:      "complete call is unchanged",
+			chunks:    []string{"<start_function_call>call:save{text:<escape>a<escape>}<end_function_call>", ""},
+			wantCalls: []api.ToolCall{call},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &FunctionGemmaParser{}
+			parser.Init(tools, nil, nil)
+
+			var text string
+			var calls []api.ToolCall
+			for i, chunk := range tt.chunks {
+				content, _, c, err := parser.Add(chunk, i == len(tt.chunks)-1)
+				assert.NoError(t, err)
+				text += content
+				calls = append(calls, c...)
+			}
+
+			assert.Equal(t, tt.wantText, text)
+			if diff := cmp.Diff(tt.wantCalls, calls, argsComparer); diff != "" {
+				t.Errorf("calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestFunctionGemmaParser_HasSupport(t *testing.T) {
 	parser := &FunctionGemmaParser{}
 	assert.True(t, parser.HasToolSupport())
