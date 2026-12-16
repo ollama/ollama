@@ -112,6 +112,9 @@ func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error 
 	if content != "" {
 		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+content)
 	}
+	if o.profileBinary.path != "" {
+		fmt.Fprintln(os.Stderr, "Opening the shared profile in OpenCode V2.")
+	}
 	return cmd.Run()
 }
 

@@ -103,15 +103,24 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 			}
 			var model string
 			var models []LaunchModel
+			wantNotices := 0
 			if tc.want == "2.5.1 --standalone" {
 				oldLoad := openCodeLoadedContextLength
 				openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
 				t.Cleanup(func() { openCodeLoadedContextLength = oldLoad })
 				model = "local-model"
 				models = []LaunchModel{{Name: model}}
+				wantNotices = 1
 			}
-			if err := (&OpenCode{}).Run(model, models, nil); err != nil {
-				t.Fatal(err)
+			var runErr error
+			stderr := captureStderr(t, func() {
+				runErr = (&OpenCode{}).Run(model, models, nil)
+			})
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+			if notices := strings.Count(stderr, "Opening the shared profile in OpenCode V2."); notices != wantNotices {
+				t.Fatalf("V2 fallback notices = %d, want %d, stderr: %q", notices, wantNotices, stderr)
 			}
 			data, err := os.ReadFile(marker)
 			if err != nil || strings.TrimSpace(string(data)) != tc.want {
