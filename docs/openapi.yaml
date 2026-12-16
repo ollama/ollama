@@ -708,7 +708,7 @@ components:
           description: "Instructions inserted before the input as a system message."
         tools:
           type: array
-          description: "Tool definitions available to the model."
+          description: "Tool definitions available to the model. Built-in web search is available on Ollama Cloud for accounts with access."
           items:
             type: object
             required: [type]
@@ -2604,7 +2604,7 @@ paths:
 
           To return a function result, send the earlier `function_call` and a matching `function_call_output` in `input`. Reuse the `call_id` from the response.
 
-          For direct cloud requests, send an Ollama bearer API key. Ollama Cloud supports the built-in `web_search` tool when web search is available to your account. Include `{"type":"web_search"}` in `tools`.
+          For direct cloud requests, send an Ollama bearer API key.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/openai-responses
