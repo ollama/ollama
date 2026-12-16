@@ -120,16 +120,30 @@ type Model struct {
 	tok    *tokenizer.Tokenizer
 }
 
+func parseFullConfig(data []byte) (textConfig, error) {
+	var cfg textConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return textConfig{}, fmt.Errorf("parse GLM configuration: %w", err)
+	}
+	if err := cfg.validate(); err != nil {
+		return textConfig{}, err
+	}
+	return cfg, nil
+}
+
+// ValidateConfig checks whether the GLM 5.3 Full runner supports the source config.
+func ValidateConfig(data []byte) error {
+	_, err := parseFullConfig(data)
+	return err
+}
+
 func newModel(root *model.Root) (model.Model, error) {
 	data, err := root.Manifest.ReadConfig("config.json")
 	if err != nil {
 		return nil, err
 	}
-	var cfg textConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse GLM configuration: %w", err)
-	}
-	if err := cfg.validate(); err != nil {
+	cfg, err := parseFullConfig(data)
+	if err != nil {
 		return nil, err
 	}
 	tok, err := root.LoadTokenizer(data)
