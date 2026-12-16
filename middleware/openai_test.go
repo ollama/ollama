@@ -1832,6 +1832,25 @@ func zstdCompress(t *testing.T, data []byte) []byte {
 	return buf.Bytes()
 }
 
+func TestResponsesJSONMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var capturedRequest api.ChatRequest
+	router := gin.New()
+	router.POST("/v1/responses", ResponsesMiddleware(), captureRequestMiddleware(&capturedRequest), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	body := `{"model":"test-model","input":"Return JSON","text":{"format":{"type":"json_object"}}}`
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.Code, resp.Body.String())
+	}
+	if got := string(capturedRequest.Format); got != `"json"` {
+		t.Fatalf("chat format = %q, want %q", got, `"json"`)
+	}
+}
+
 func TestResponsesMiddlewareZstd(t *testing.T) {
 	tests := []struct {
 		name        string

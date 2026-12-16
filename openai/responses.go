@@ -914,10 +914,12 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 		}
 	}
 
-	// Handle text format (e.g. json_schema)
+	// Handle structured text formats.
 	var format json.RawMessage
 	if r.Text != nil && r.Text.Format != nil {
 		switch r.Text.Format.Type {
+		case "json_object":
+			format = json.RawMessage(`"json"`)
 		case "json_schema":
 			if r.Text.Format.Schema != nil {
 				format = r.Text.Format.Schema
