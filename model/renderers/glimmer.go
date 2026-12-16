@@ -71,7 +71,15 @@ func glimmerReasoningStrength(think *api.ThinkValue) string {
 		return "none"
 	}
 	if think.IsString() {
-		return think.String()
+		// Untrained tier names map onto the trained strengths.
+		switch strength := think.String(); strength {
+		case "minimal":
+			return "low"
+		case "xhigh", "ultra":
+			return "max"
+		default:
+			return strength
+		}
 	}
 	return "high"
 }
@@ -369,5 +377,9 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 }
 
 func (r *GlimmerRenderer) Thinking() *model.Thinking {
-	return &model.Thinking{Values: []any{false, "low", "medium", "high", "max"}, Default: "high"}
+	return &model.Thinking{
+		Values:   []any{false, "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"},
+		Default:  "high",
+		Disabled: []string{"none"},
+	}
 }

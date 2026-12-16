@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"slices"
 	"strings"
@@ -78,7 +77,27 @@ func (w *BaseWriter) writeError(data []byte) (int, error) {
 	return len(data), nil
 }
 
+func (w *BaseWriter) writeMidStreamError(message string, dataLen int) (int, error) {
+	d, err := json.Marshal(openai.NewError(http.StatusInternalServerError, message))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte(fmt.Sprintf("data: %s\n\n", d))); err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte("data: [DONE]\n\n")); err != nil {
+		return 0, err
+	}
+	return dataLen, nil
+}
+
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
 	var chatResponse api.ChatResponse
 	err := json.Unmarshal(data, &chatResponse)
 	if err != nil {
@@ -185,6 +204,12 @@ func (w *ChatWriter) Write(data []byte) (int, error) {
 }
 
 func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
 	var generateResponse api.GenerateResponse
 	err := json.Unmarshal(data, &generateResponse)
 	if err != nil {
@@ -386,7 +411,7 @@ func CompletionsMiddleware() gin.HandlerFunc {
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("cmpl-%d", rand.Intn(999)),
+			id:            openai.GenerateCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -479,7 +504,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("chatcmpl-%d", rand.Intn(999)),
+			id:            openai.GenerateChatCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -1266,8 +1291,8 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		c.Request.Body = io.NopCloser(&b)
 
-		responseID := fmt.Sprintf("resp_%d", rand.Intn(999999))
-		itemID := fmt.Sprintf("msg_%d", rand.Intn(999999))
+		responseID := openai.GenerateResponseID()
+		itemID := openai.GenerateMessageID()
 
 		w := &ResponsesWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},
@@ -1301,116 +1326,6 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		} else {
 			c.Writer = w
 		}
-		c.Next()
-	}
-}
-
-// TranscriptionWriter collects streamed chat responses and outputs a transcription response.
-type TranscriptionWriter struct {
-	BaseWriter
-	responseFormat string
-	text           strings.Builder
-}
-
-func (w *TranscriptionWriter) Write(data []byte) (int, error) {
-	code := w.ResponseWriter.Status()
-	if code != http.StatusOK {
-		return w.writeError(data)
-	}
-
-	var chatResponse api.ChatResponse
-	if err := json.Unmarshal(data, &chatResponse); err != nil {
-		return 0, err
-	}
-
-	w.text.WriteString(chatResponse.Message.Content)
-
-	if chatResponse.Done {
-		text := strings.TrimSpace(w.text.String())
-
-		if w.responseFormat == "text" {
-			w.ResponseWriter.Header().Set("Content-Type", "text/plain")
-			_, err := w.ResponseWriter.Write([]byte(text))
-			if err != nil {
-				return 0, err
-			}
-			return len(data), nil
-		}
-
-		w.ResponseWriter.Header().Set("Content-Type", "application/json")
-		resp := openai.TranscriptionResponse{Text: text}
-		if err := json.NewEncoder(w.ResponseWriter).Encode(resp); err != nil {
-			return 0, err
-		}
-	}
-
-	return len(data), nil
-}
-
-// TranscriptionMiddleware handles /v1/audio/transcriptions requests.
-// It accepts multipart/form-data with an audio file and converts it to a chat request.
-func TranscriptionMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		// Parse multipart form (limit 25MB).
-		if err := c.Request.ParseMultipartForm(25 << 20); err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "failed to parse multipart form: "+err.Error()))
-			return
-		}
-
-		model := c.Request.FormValue("model")
-		if model == "" {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "model is required"))
-			return
-		}
-
-		file, _, err := c.Request.FormFile("file")
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "file is required: "+err.Error()))
-			return
-		}
-		defer file.Close()
-
-		audioData, err := io.ReadAll(file)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, "failed to read audio file"))
-			return
-		}
-
-		if len(audioData) == 0 {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "audio file is empty"))
-			return
-		}
-
-		req := openai.TranscriptionRequest{
-			Model:          model,
-			AudioData:      audioData,
-			ResponseFormat: c.Request.FormValue("response_format"),
-			Language:       c.Request.FormValue("language"),
-			Prompt:         c.Request.FormValue("prompt"),
-		}
-
-		chatReq, err := openai.FromTranscriptionRequest(req)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
-			return
-		}
-
-		var b bytes.Buffer
-		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
-			return
-		}
-
-		c.Request.Body = io.NopCloser(&b)
-		c.Request.ContentLength = int64(b.Len())
-		c.Request.Header.Set("Content-Type", "application/json")
-
-		w := &TranscriptionWriter{
-			BaseWriter:     BaseWriter{ResponseWriter: c.Writer},
-			responseFormat: req.ResponseFormat,
-		}
-
-		c.Writer = w
 		c.Next()
 	}
 }

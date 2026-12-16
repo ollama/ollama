@@ -53,12 +53,17 @@ func ParserForName(name string) Parser {
 	var p Parser
 
 	switch name {
+	case "ripple":
+		p = &RippleParser{}
 	case "qwen3":
 		p = &Qwen3Parser{hasThinkingSupport: false, defaultThinking: false}
 	case "qwen3-thinking":
 		p = &Qwen3Parser{hasThinkingSupport: true, defaultThinking: true}
 	case "qwen3.5":
 		p = &Qwen35Parser{}
+	case "qwen4":
+		// qwen4 answers into the same open think block and XML tool markup
+		p = &Qwen35Parser{closedThinkPrefill: true}
 	case "ornith":
 		p = &Qwen35Parser{}
 	case "qwen3-coder":
@@ -77,6 +82,8 @@ func ParserForName(name string) Parser {
 		return &CogitoParser{}
 	case "deepseek3":
 		return &DeepSeek3Parser{hasThinkingSupport: true}
+	case "deepseek-v41":
+		return &DeepSeekV41Parser{}
 	case "olmo3":
 		return &Olmo3Parser{}
 	case "olmo3-think":
@@ -99,6 +106,12 @@ func ParserForName(name string) Parser {
 		return &LFM2Parser{hasThinkingSupport: false}
 	case "lfm2-thinking":
 		return &LFM2Parser{hasThinkingSupport: true}
+	case "lfm3":
+		return &LFM3Parser{}
+	case "lfm3-omni":
+		return &Qwen3CoderParser{}
+	case "lfm3-audio":
+		return &LFM3AudioParser{}
 	case "laguna":
 		return &LagunaParser{}
 	case "poolside-v1":

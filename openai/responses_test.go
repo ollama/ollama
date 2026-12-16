@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/ollama/ollama/api"
 )
 
@@ -454,7 +456,8 @@ func TestFromResponsesRequestAgentMessage(t *testing.T) {
 			{"type": "function_call_output", "call_id": "call_spawn", "output": "{\"task_name\":\"/root/worker\"}"},
 			{"type": "agent_message", "id": "amsg_1", "author": "/root", "recipient": "/root/worker", "content": [
 				{"type": "input_text", "text": "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n"},
-				{"type": "encrypted_content", "encrypted_content": "Analyze the parser module and report issues."}
+				{"type": "encrypted_content", "encrypted_content": "Analyze the parser module and report issues."},
+				{"type": "input_image", "file_id": "file_stale", "image_url": "data:image/png;base64,Zml4dHVyZQ=="}
 			]}
 		]
 	}`), &req)
@@ -471,10 +474,14 @@ func TestFromResponsesRequestAgentMessage(t *testing.T) {
 	}
 
 	agentMsg := chat.Messages[3]
-	want := "Agent message from \"/root\" to \"/root/worker\":\n" +
-		"Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n" +
-		"Analyze the parser module and report issues."
-	if agentMsg.Role != "user" || agentMsg.Content != want {
+	want := api.Message{
+		Role: "user",
+		Content: "Agent message from \"/root\" to \"/root/worker\":\n" +
+			"Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n" +
+			"Analyze the parser module and report issues.",
+		Images: []api.ImageData{[]byte("fixture")},
+	}
+	if !reflect.DeepEqual(agentMsg, want) {
 		t.Fatalf("agent message = %#v", agentMsg)
 	}
 }
@@ -2614,6 +2621,79 @@ func TestFromResponsesRequest_MaxOutputTokens(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_Truncation(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+
+	tests := []struct {
+		name      string
+		reqJSON   string
+		wantTrunc *bool
+		wantErr   bool
+	}{
+		{
+			name: "default is disabled",
+			reqJSON: `{
+				"model": "gpt-oss:20b",
+				"input": "hello"
+			}`,
+			wantTrunc: boolPtr(false),
+		},
+		{
+			name: "explicitly disabled",
+			reqJSON: `{
+				"model": "gpt-oss:20b",
+				"input": "hello",
+				"truncation": "disabled"
+			}`,
+			wantTrunc: boolPtr(false),
+		},
+		{
+			name: "explicitly auto",
+			reqJSON: `{
+				"model": "gpt-oss:20b",
+				"input": "hello",
+				"truncation": "auto"
+			}`,
+			wantTrunc: boolPtr(true),
+		},
+		{
+			name: "unknown truncation strategy",
+			reqJSON: `{
+				"model": "gpt-oss:20b",
+				"input": "hello",
+				"truncation": "invalid_strategy"
+			}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req ResponsesRequest
+			if err := json.Unmarshal([]byte(tt.reqJSON), &req); err != nil {
+				t.Fatalf("failed to unmarshal request: %v", err)
+			}
+
+			chatReq, err := FromResponsesRequest(req)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if chatReq.Truncate == nil {
+				t.Fatal("expected Truncate to be set, got nil")
+			}
+			if *chatReq.Truncate != *tt.wantTrunc {
+				t.Errorf("Truncate = %v, want %v", *chatReq.Truncate, *tt.wantTrunc)
+			}
+		})
+	}
+}
+
 func TestFromResponsesRequest_TextFormatJsonSchema(t *testing.T) {
 	reqJSON := `{
 		"model": "gpt-oss:20b",
@@ -3336,5 +3416,141 @@ func TestFromResponsesRequestAcceptsEncryptedContentPart(t *testing.T) {
 	}
 	if len(chat.Messages) != 1 || chat.Messages[0].Content != "prefix opaque to us" {
 		t.Fatalf("messages = %#v", chat.Messages)
+	}
+}
+
+func TestResponsesReportRequestedSampling(t *testing.T) {
+	value := func(v float64) *float64 { return &v }
+	tests := []struct {
+		name              string
+		temperature, topP *float64
+		want              map[string]any
+	}{
+		// The model's defaults applied; the response must not claim others.
+		{"omitted", nil, nil, map[string]any{"temperature": nil, "top_p": nil}},
+		{"explicit", value(0.3), value(0.7), map[string]any{"temperature": 0.3, "top_p": 0.7}},
+		{"explicit zero", value(0), value(0), map[string]any{"temperature": 0.0, "top_p": 0.0}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := ResponsesRequest{Model: "m", Temperature: tt.temperature, TopP: tt.topP}
+			chat := api.ChatResponse{Message: api.Message{Content: "hi"}, Done: true}
+			created := NewResponsesStreamConverter("resp_1", "item_1", "m", request).Process(chat)[0]
+			for builder, response := range map[string]any{
+				"ToResponse": ToResponse("m", "resp_1", "item_1", chat, request),
+				"stream":     created.Data.(map[string]any)["response"],
+			} {
+				data, err := json.Marshal(response)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fields map[string]any
+				if err := json.Unmarshal(data, &fields); err != nil {
+					t.Fatal(err)
+				}
+				for key, want := range tt.want {
+					if got, ok := fields[key]; !ok || got != want {
+						t.Errorf("%s %s = %v (present %v), want %v", builder, key, got, ok, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestResponsesStreamConverter_ItemIDsAreUnique(t *testing.T) {
+	// Clients replay output items in later requests, so item IDs must stay
+	// unique across responses. The response ID is fixed here so that only the
+	// randomness of the item IDs is exercised.
+	const responses = 2
+
+	request := ResponsesRequest{Tools: []ResponsesTool{{Type: "tool_search", Execution: "client"}}}
+	seen := make(map[string]bool)
+	counts := make(map[string]int)
+	for range responses {
+		converter := NewResponsesStreamConverter("resp_test", "msg_test", "test", request)
+		events := converter.Process(api.ChatResponse{Message: api.Message{Thinking: "Look it up."}})
+		events = append(events, converter.Process(api.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{
+			{ID: "call_search", Function: api.ToolCallFunction{Name: "tool_search", Arguments: testArgs(map[string]any{"query": "orders"})}},
+			{ID: "call_weather", Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{"city": "Paris"})}},
+		}}})...)
+
+		for _, event := range events {
+			if event.Event != "response.output_item.done" {
+				continue
+			}
+			id := event.Data.(map[string]any)["item"].(map[string]any)["id"].(string)
+			prefix, suffix, _ := strings.Cut(id, "_")
+			randomPart, _, _ := strings.Cut(suffix, "_")
+			if !strings.ContainsAny(randomPart, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+				t.Fatalf("item ID %q lacks a random text suffix", id)
+			}
+			counts[prefix]++
+			if seen[id] {
+				t.Fatalf("duplicate item id %q", id)
+			}
+			seen[id] = true
+		}
+	}
+
+	for _, prefix := range []string{"rs", "tsc", "fc"} {
+		if counts[prefix] != responses {
+			t.Errorf("got %d %s_ items, want %d (counts: %v)", counts[prefix], prefix, responses, counts)
+		}
+	}
+}
+
+func TestResponsesStreamConverter_PinsCreatedAt(t *testing.T) {
+	converter := NewResponsesStreamConverter("resp_123", "msg_456", "test", ResponsesRequest{})
+
+	first := time.Unix(1700000000, 0)
+	events := converter.Process(api.ChatResponse{CreatedAt: first, Message: api.Message{Content: "Hello"}})
+	// The final response arrives later; created_at must not move with it.
+	events = append(events, converter.Process(api.ChatResponse{CreatedAt: first.Add(5 * time.Second), Done: true})...)
+
+	var checked int
+	for _, event := range events {
+		switch event.Event {
+		case "response.created", "response.in_progress", "response.completed":
+			checked++
+			response := event.Data.(map[string]any)["response"].(map[string]any)
+			if got := response["created_at"].(int64); got != first.Unix() {
+				t.Errorf("%s created_at = %d, want %d", event.Event, got, first.Unix())
+			}
+		}
+	}
+	if checked != 3 {
+		t.Fatalf("checked %d response events, want 3", checked)
+	}
+}
+
+func TestToResponse_TextWithToolCalls(t *testing.T) {
+	resp := ToResponse("m", "resp_1", "msg_1", api.ChatResponse{
+		Message: api.Message{
+			Role:     "assistant",
+			Thinking: "Need the weather.",
+			Content:  "Let me check.",
+			ToolCalls: []api.ToolCall{{
+				ID:       "call_1",
+				Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{"city": "Paris"})},
+			}},
+		},
+		Done: true,
+	}, ResponsesRequest{})
+
+	var got []string
+	for _, item := range resp.Output {
+		switch item.Type {
+		case "message":
+			got = append(got, "message:"+item.Content[0].Text)
+		case "function_call":
+			got = append(got, "function_call:"+item.CallID)
+		default:
+			got = append(got, item.Type)
+		}
+	}
+	want := []string{"reasoning", "message:Let me check.", "function_call:call_1"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("output mismatch (-want +got):\n%s", diff)
 	}
 }

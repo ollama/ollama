@@ -38,6 +38,7 @@ func gatedDeltaReference(in gatedDeltaTestInputs, captureAll bool) (y, nextState
 // metal::exp a float ulp apart, which after bf16 rounding leaves rare
 // differing inputs (beta sigmoid at -6.84375); the lattice here avoids them.
 func TestGatedDeltaMatchesGraph(t *testing.T) {
+	skipHeavy(t)
 	withMLXThread(t, func(t *mlxthreadtest.T) {
 		testGatedDeltaMatchesGraph(t)
 	})

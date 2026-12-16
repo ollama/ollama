@@ -31,7 +31,7 @@ curl https://ollama.com/v1/messages \
   }'
 ```
 
-Read text blocks from `content`. The cloud endpoint requires `Authorization: Bearer`; it does not accept `x-api-key` alone.
+Read text blocks from `content`. You can also send your Ollama API key in `x-api-key`. A valid `Authorization` credential takes precedence. If the header is missing or empty, or the credential is invalid, Ollama tries `x-api-key`.
 
 Compatible models support messages, streaming, and function calling. Tool-choice controls, deferred tools, and hosted web search are not fully supported.
 
@@ -293,7 +293,7 @@ See the [Claude Code guide](/integrations/claude-code) for Ollama Launch and [di
   - [x] Image `content` (base64)
   - [x] Array of content blocks
   - [x] `tool_use` blocks
-  - [x] `tool_result` blocks
+  - [x] `tool_result` blocks (including `tool_reference` blocks from client-side tool search)
   - [x] `thinking` blocks
 - [x] `system` (string or array)
 - [x] `stream`
@@ -302,6 +302,7 @@ See the [Claude Code guide](/integrations/claude-code) for Ollama Launch and [di
 - [x] `top_k`
 - [x] `stop_sequences`
 - [x] `tools`
+  - [x] `defer_loading` (a deferred tool is offered to the model only after a `tool_reference` loads it)
 - [x] `thinking`
 - [x] `output_config`
   - [x] `effort` (model-defined names)
@@ -329,7 +330,7 @@ See the [Claude Code guide](/integrations/claude-code) for Ollama Launch and [di
 - [x] `ping`
 - [x] `error`
 
-Use `/api/show` to discover a model's supported thinking values and default. `thinking.type: "enabled"` and `"disabled"` act as explicit on/off controls. When a model uses its metadata to resolve named levels, supported `output_config.effort` names are applied exactly and unsupported names resolve to the model default. Models without metadata keep the existing compatibility behavior, which trims and lowercases effort names and maps `"xhigh"` to `"high"`.
+Use `/api/show` to discover a model's supported thinking values and default. `thinking.type: "enabled"` and `"disabled"` act as explicit on/off controls. Models that cannot disable thinking use their lowest supported level for `"disabled"`. When a model uses its metadata to resolve named levels, supported `output_config.effort` names are applied exactly and unsupported names resolve to the model default. Models without metadata keep the existing compatibility behavior, which trims and lowercases effort names and maps `"xhigh"` to `"high"`.
 
 ## Models
 
@@ -376,7 +377,7 @@ curl http://localhost:11434/v1/messages \
 
 ### Behavior differences
 
-- The local server does not validate API keys. Direct cloud inference requires a valid bearer token.
+- The local server does not validate API keys. Direct cloud inference requires a valid Ollama API key.
 - The hosted endpoint rejects `anthropic-version` values older than `2023-06-01`. Use `2023-06-01` in requests.
 - Token counts are approximations based on the underlying model's tokenizer
 

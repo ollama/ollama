@@ -429,8 +429,10 @@ type tensorImportTransformFactory func(rawConfig json.RawMessage) (quantizePolic
 var tensorImportTransformRegistry = map[string]tensorImportTransformFactory{
 	"Qwen3_5Model":                          newPplxImportTransform,
 	"KevForDecision":                        newQwen35DecisionImportTransform,
+	"AutoTrustDecision":                     newQwen35DecisionImportTransform,
 	"StrandsDeciderForDecision":             newQwen35DecisionImportTransform,
 	"ClefForDecision":                       newQwen35DecisionImportTransform,
+	"Clef2ForDecision":                      newClef2ImportTransform,
 	"Qwen3_5ForCausalLM":                    newQwen35ImportTransform,
 	"Qwen3_5ForConditionalGeneration":       newQwen35ImportTransform,
 	"Qwen3NextForCausalLM":                  newQwen35ImportTransform,
@@ -440,6 +442,7 @@ var tensorImportTransformRegistry = map[string]tensorImportTransformFactory{
 	"Qwen3NextMoeForCausalLM":               newQwen35ImportTransform,
 	"Qwen3NextMoeForConditionalGeneration":  newQwen35ImportTransform,
 	"Qwen4ExpForConditionalGeneration":      newQwen4ExpImportTransform,
+	"Qwen4MoeForConditionalGeneration":      newQwen4ExpImportTransform,
 	"Gemma4ForCausalLM":                     newGemma4ImportTransform,
 	"Gemma4ForConditionalGeneration":        newGemma4ImportTransform,
 	"Gemma4UnifiedForCausalLM":              newGemma4ImportTransform,
@@ -448,6 +451,7 @@ var tensorImportTransformRegistry = map[string]tensorImportTransformFactory{
 	"gemma4_unified_text":                   newGemma4ImportTransform,
 	"LagunaForCausalLM":                     newLagunaImportTransform,
 	"MuseGlimmerForConditionalGeneration":   newGlimmerImportTransform,
+	"Molmo3ForConditionalGeneration":        newMolmo3ImportTransform,
 	"Cohere2MoeForCausalLM":                 newCohere2MoeImportTransform,
 	"Gemma4AssistantForCausalLM":            newGemma4ImportTransform,
 	"Gemma4UnifiedAssistantForCausalLM":     newGemma4ImportTransform,
@@ -457,6 +461,10 @@ var tensorImportTransformRegistry = map[string]tensorImportTransformFactory{
 	"NemotronH_Omni_Reasoning_V3":           newNemotronHImportTransform,
 	"NemotronHForCausalLM":                  newNemotronHImportTransform,
 	"EmbeddingGemma2Model":                  newGemma4EmbeddingImportTransform,
+	"Lfm3VlForConditionalGeneration":        newLFM3ImportTransform,
+	"Lfm3OmniForConditionalGeneration":      newLFM3OmniImportTransform,
+	"Lfm3AudioForConditionalGeneration":     newLFM3AudioImportTransform,
+	"D1Model":                               newLFM3ImportTransform,
 }
 
 func newTensorImportTransform(inv Inventory) (quantizePolicy, error) {

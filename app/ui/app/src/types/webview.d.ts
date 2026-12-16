@@ -66,6 +66,7 @@ interface CodexDesktopStatus {
   supported: boolean;
   installed: boolean;
   connected: boolean;
+  disconnectPending?: boolean;
   running: boolean;
   model?: string;
   models?: string[];
@@ -152,8 +153,6 @@ declare global {
     ) => Promise<CodexDesktopModelsSettingsResult>;
     resetCodexDesktopModels?: () => Promise<CodexDesktopModelsSettingsResult>;
     installClaudeDesktop?: () => Promise<ClaudeDesktopInstallResult>;
-    getShowAppsInMenu?: () => Promise<boolean>;
-    setShowAppsInMenu?: (visible: boolean) => Promise<void>;
     applyClaudeDesktopMappings?: (
       mappings: Record<string, string>,
       restartConfirmed: boolean,

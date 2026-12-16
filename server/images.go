@@ -167,15 +167,18 @@ func (m *Model) Capabilities() []model.Capability {
 	return capabilities
 }
 
-// publicCapabilities limits decision models to decision and the vision they
-// declare or ship a projector for, not vision inherited from a base model.
-// Serving still uses Capabilities.
+// publicCapabilities limits decision models to decision and the vision and
+// audio they declare or ship a projector for, not media inherited from a base
+// model. Serving still uses Capabilities.
 func (m *Model) publicCapabilities() []model.Capability {
 	capabilities := m.Capabilities()
 	if slices.Contains(capabilities, model.CapabilityDecision) {
 		public := []model.Capability{model.CapabilityDecision}
 		if slices.Contains(m.Config.Capabilities, "vision") || len(m.ProjectorPaths) > 0 {
 			public = append(public, model.CapabilityVision)
+		}
+		if slices.Contains(m.Config.Capabilities, "audio") {
+			public = append(public, model.CapabilityAudio)
 		}
 		return public
 	}
@@ -442,7 +445,14 @@ func (m *Model) projectorCapabilities(capabilities []model.Capability) []model.C
 		return capabilities
 	}
 
-	capabilities = appendCapability(capabilities, model.CapabilityVision)
+	// Audio-only projectors (LFM3-Audio) don't make a model see; one that
+	// couldn't be read keeps vision.
+	audioOnly := len(m.projectorMetadata) == len(m.ProjectorPaths) && !slices.ContainsFunc(m.projectorMetadata, func(md ggufMetadata) bool {
+		return !projectorHasAudio(md) || projectorHasVision(md)
+	})
+	if !audioOnly {
+		capabilities = appendCapability(capabilities, model.CapabilityVision)
+	}
 	for _, md := range m.projectorMetadata {
 		if projectorHasAudio(md) && !projectorSuppressesAudioCapability(md) {
 			capabilities = appendCapability(capabilities, model.CapabilityAudio)
@@ -553,6 +563,22 @@ func projectorHasAudio(md ggufMetadata) bool {
 			if b, ok := md.KV[key].(bool); ok && b {
 				return true
 			}
+		}
+	}
+
+	return false
+}
+
+// projectorHasVision reports a vision encoder, flagged or implied by vision keys.
+func projectorHasVision(md ggufMetadata) bool {
+	for _, key := range md.Keys() {
+		if key == "has_vision_encoder" || strings.HasSuffix(key, ".has_vision_encoder") {
+			if b, ok := md.KV[key].(bool); ok && b {
+				return true
+			}
+		}
+		if strings.HasPrefix(key, "vision.") || strings.Contains(key, ".vision.") {
+			return true
 		}
 	}
 
@@ -1806,27 +1832,24 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 	return c.Do(req)
 }
 
+// getValue returns the value of key in a WWW-Authenticate challenge. The
+// header comes from the registry, so malformed input must not panic.
 func getValue(header, key string) string {
-	startIdx := strings.Index(header, key+"=")
-	if startIdx == -1 {
+	_, v, ok := strings.Cut(header, key+"=")
+	if !ok {
 		return ""
 	}
 
-	// Move the index to the starting quote after the key.
-	startIdx += len(key) + 2
-	endIdx := startIdx
-
-	for endIdx < len(header) {
-		if header[endIdx] == '"' {
-			if endIdx+1 < len(header) && header[endIdx+1] != ',' { // If the next character isn't a comma, continue
-				endIdx++
-				continue
-			}
-			break
+	if v, ok := strings.CutPrefix(v, `"`); ok {
+		// A quoted value ends at the first `",` or at a closing quote at the end.
+		if i := strings.Index(v, `",`); i >= 0 {
+			return v[:i]
 		}
-		endIdx++
+		return strings.TrimSuffix(v, `"`)
 	}
-	return header[startIdx:endIdx]
+
+	v, _, _ = strings.Cut(v, ",")
+	return v
 }
 
 func parseRegistryChallenge(authStr string) registryChallenge {

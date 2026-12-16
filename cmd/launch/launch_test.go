@@ -125,6 +125,7 @@ func TestResolveRunModelsUsesThinkingDiscovery(t *testing.T) {
 	}{
 		{"local custom CLI model", `{"thinking":{"values":[false,true,"medium"],"default":true}}`, "codex", false, []any{false, true, "medium"}},
 		{"local custom desktop model", `{"thinking":{"values":[false,true,"medium"],"default":true}}`, "chatgpt", false, []any{false, true, "medium"}},
+		{"local custom OpenCode model", `{"thinking":{"values":[false,true,"medium"],"default":true}}`, "opencode", false, []any{false, true, "medium"}},
 		{"show overrides recommendation", `{"thinking":{"values":[false,true,"medium"],"default":true}}`, "codex", true, []any{false, true, "medium"}},
 		{"invalid metadata preserves recommendation", `{"thinking":{"values":[false,true],"default":"missing"}}`, "codex", true, []any{false, true}},
 		{"missing metadata preserves recommendation", `{}`, "codex", true, []any{false, true}},
@@ -3895,7 +3896,7 @@ func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *te
 	writeFakeBinary(t, binDir, "claude")
 	t.Setenv("PATH", binDir)
 
-	var showCalls atomic.Int32
+	var replacementShown atomic.Bool
 	var prompt string
 	var promptOptions ConfirmOptions
 	DefaultConfirmPrompt = func(p string, options ConfirmOptions) (bool, error) {
@@ -3906,6 +3907,9 @@ func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *te
 	var selectorCalls int
 	DefaultSingleSelector = func(title string, items []SelectionItem, current string) (string, error) {
 		selectorCalls++
+		if replacementShown.Load() {
+			t.Fatal("model readiness must wait for picker selection")
+		}
 		if title != "Select model for Claude Code:" {
 			t.Fatalf("picker title = %q, want Claude Code model picker", title)
 		}
@@ -3933,8 +3937,19 @@ func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *te
 		case "/api/tags":
 			fmt.Fprint(w, `{"models":[{"name":"llama3.2"},{"name":"best-local"}]}`)
 		case "/api/show":
-			showCalls.Add(1)
+			var req api.ShowRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode show request: %v", err)
+				return
+			}
+			if req.Model != "best-local" {
+				t.Errorf("expected only the selected replacement to be shown, got %q", req.Model)
+			}
+			replacementShown.Store(true)
 			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		case "/api/pull":
+			t.Error("installed replacement must not trigger a download")
+			http.Error(w, "unexpected download", http.StatusBadRequest)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3959,8 +3974,10 @@ func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *te
 	if selectorCalls != 1 {
 		t.Fatalf("expected picker to open after declining override, got %d calls", selectorCalls)
 	}
-	if showCalls.Load() != 1 {
-		t.Fatalf("expected only replacement model readiness to call /api/show, got %d calls", showCalls.Load())
+	// Claude also refreshes context metadata after readiness. Both lookups must
+	// stay scoped to the selected replacement, not the rejected override.
+	if !replacementShown.Load() {
+		t.Fatal("expected replacement model readiness to call /api/show")
 	}
 	saved, err := config.LoadIntegration("claude")
 	if err != nil {
@@ -4481,7 +4498,7 @@ func TestResolveSingleIntegrationTargetPaymentGuidance(t *testing.T) {
 		{name: "new selection continues with free plan", mode: LaunchConfirmPrompt, proceed: true, wantModel: "paid:cloud", wantPrompts: 1},
 		{name: "saved selection skips payment prompt", current: "paid:cloud", mode: LaunchConfirmPrompt, wantModel: "paid:cloud"},
 		{name: "yes approves payment guidance", mode: LaunchConfirmAutoApprove, wantModel: "paid:cloud"},
-		{name: "headless requires yes", mode: LaunchConfirmRequireYes, wantError: "Continue with paid:cloud? requires confirmation; re-run with --yes to continue"},
+		{name: "headless requires yes", mode: LaunchConfirmRequireYes, wantError: "Continue with paid:cloud; re-run with --yes to continue"},
 		{name: "decline returns to picker", mode: LaunchConfirmPrompt, wantModel: "local-model", wantPrompts: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
