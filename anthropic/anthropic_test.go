@@ -1105,7 +1105,8 @@ func TestMapStopReason(t *testing.T) {
 		{"length", false, "max_tokens"},
 		{"stop", true, "tool_use"},
 		{"length", true, "max_tokens"},
-		{"other", false, "stop_sequence"},
+		{"load", false, "end_turn"},
+		{"unload", false, "end_turn"},
 		{"", false, ""},
 	}
 
