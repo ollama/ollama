@@ -15,9 +15,20 @@ on:
     branches:
       - main
     paths:
-      - '**/*'
-      - '!docs/**'
-      - '!README.md'
+      - 'go.mod'
+      - 'go.sum'
+      - 'LLAMA_CPP_VERSION'
+      - 'MLX_VERSION'
+      - 'MLX_C_VERSION'
+      - 'cmake/local.cmake'
+      - 'cmake/apply-git-patches.cmake'
+      - 'cmake/mlx/CMakeLists.txt'
+      - 'cmake/mlx/CMakePresets.json'
+      - 'mlx/CMakeLists.txt'
+      - 'mlx/compat/**'
+      - 'mlxrunner/xgrammar/native/**'
+      - '.github/scripts/prepare_mlx_darwin.sh'
+      - '.github/workflows/test.yaml'
   pull_request:
     paths:
       - '**/*'
@@ -25,7 +36,37 @@ on:
       - '!README.md'
 
 jobs:
+  cache:
+    if: github.event_name == 'push'
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache-dependency-path: |
+            go.sum
+            LLAMA_CPP_VERSION
+            MLX_VERSION
+            MLX_C_VERSION
+      - name: Download Go modules
+        run: go mod download
+      - name: Cache MLX Darwin release payload
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        uses: actions/cache@v4
+        with:
+          path: .cache/mlx-darwin-release
+          # Key on every payload input so a source-built payload survives pushes.
+          key: mlx-darwin-${{ hashFiles('MLX_VERSION', 'MLX_C_VERSION', 'cmake/local.cmake', 'cmake/apply-git-patches.cmake', 'cmake/mlx/CMakeLists.txt', 'cmake/mlx/CMakePresets.json', 'mlx/CMakeLists.txt', 'mlx/compat/**', 'mlxrunner/xgrammar/native/**') }}
+      - name: Prepare MLX Darwin release payload
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        run: .github/scripts/prepare_mlx_darwin.sh
+
   changes:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.changes.outputs.changed }}
@@ -39,18 +80,9 @@ jobs:
       - id: changes
         run: |
           changed() {
-            local BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
-            local HEAD="${{ github.event.pull_request.head.sha || github.sha }}"
-            local MERGE_BASE
-            if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-              MERGE_BASE=$(git rev-parse "${HEAD}^" 2>/dev/null || echo "")
-            else
-              MERGE_BASE=$(git merge-base "$BASE" "$HEAD" 2>/dev/null || echo "")
-            fi
-            if [ -z "$MERGE_BASE" ]; then
-              echo "True"
-              return
-            fi
+            local BASE=${{ github.event.pull_request.base.sha }}
+            local HEAD=${{ github.event.pull_request.head.sha }}
+            local MERGE_BASE=$(git merge-base $BASE $HEAD)
             git diff-tree -r --no-commit-id --name-only "$MERGE_BASE" "$HEAD" \
               | xargs python3 -c "import sys; from pathlib import Path; print(any(Path(x).match(glob) for x in sys.argv[1:] for glob in '$*'.split(' ')))"
           }
@@ -407,7 +439,7 @@ jobs:
 
   go_license:
     needs: [changes]
-    if: github.event_name == 'pull_request' && needs.changes.outputs.go_mod_changed == 'True'
+    if: needs.changes.outputs.go_mod_changed == 'True'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
