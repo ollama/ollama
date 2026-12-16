@@ -7,10 +7,17 @@ concurrency:
   # For non-PR pushes, concurrency.group needs to be unique for every distinct
   # CI run we want to have happen. Use run_id, which in practice means all
   # non-PR CI runs will be allowed to run without preempting each other.
-  group: ${{ github.workflow }}-$${{ github.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*'
+      - '!docs/**'
+      - '!README.md'
   pull_request:
     paths:
       - '**/*'
@@ -32,9 +39,18 @@ jobs:
       - id: changes
         run: |
           changed() {
-            local BASE=${{ github.event.pull_request.base.sha }}
-            local HEAD=${{ github.event.pull_request.head.sha }}
-            local MERGE_BASE=$(git merge-base $BASE $HEAD)
+            local BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+            local HEAD="${{ github.event.pull_request.head.sha || github.sha }}"
+            local MERGE_BASE
+            if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+              MERGE_BASE=$(git rev-parse "${HEAD}^" 2>/dev/null || echo "")
+            else
+              MERGE_BASE=$(git merge-base "$BASE" "$HEAD" 2>/dev/null || echo "")
+            fi
+            if [ -z "$MERGE_BASE" ]; then
+              echo "True"
+              return
+            fi
             git diff-tree -r --no-commit-id --name-only "$MERGE_BASE" "$HEAD" \
               | xargs python3 -c "import sys; from pathlib import Path; print(any(Path(x).match(glob) for x in sys.argv[1:] for glob in '$*'.split(' ')))"
           }
@@ -60,6 +76,7 @@ jobs:
           echo enginehash=$(cat LLAMA_CPP_VERSION)-$(cat MLX_VERSION)-$(cat MLX_C_VERSION) | tee -a $GITHUB_OUTPUT
 
   patches:
+    if: github.event_name == 'pull_request'
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -381,6 +398,7 @@ jobs:
             throw "missing installed llama-quantize.exe"
           }
   go_mod_tidy:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -389,7 +407,7 @@ jobs:
 
   go_license:
     needs: [changes]
-    if: needs.changes.outputs.go_mod_changed == 'True'
+    if: github.event_name == 'pull_request' && needs.changes.outputs.go_mod_changed == 'True'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -474,6 +492,7 @@ jobs:
       - uses: golangci/golangci-lint-action@v9
 
   race:
+    if: github.event_name == 'pull_request'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
