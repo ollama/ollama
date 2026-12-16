@@ -1855,7 +1855,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationStatusError(res.StatusCode, bodyBytes)
 	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
@@ -2001,6 +2001,19 @@ func llamaServerStreamLimitError(label string, err error) error {
 	}
 
 	return fmt.Errorf("llama-server %s stream event exceeded %d MB limit", label, llamaServerStreamMaxBufferSize/(1000*1000))
+}
+
+func (s *llamaServerRunner) generationStatusError(status int, body []byte) api.StatusError {
+	err := api.StatusError{StatusCode: status, ErrorMessage: s.statusErrorMessage(body)}
+	var response struct {
+		Error struct {
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &response) == nil && response.Error.Type == "exceed_context_size_error" {
+		err.Code = api.ContextLengthExceededCode
+	}
+	return err
 }
 
 func (s *llamaServerRunner) statusErrorMessage(body []byte) string {
@@ -2187,7 +2200,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationStatusError(res.StatusCode, bodyBytes)
 	}
 
 	scanner := bufio.NewScanner(res.Body)

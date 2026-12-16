@@ -42,6 +42,7 @@ func TestResponsesLocalCompactionOverflowRecovery(t *testing.T) {
 			t.Setenv("OLLAMA_GO_TEMPLATE", "")
 
 			const contextLength = 300
+			const structuredMessage = "Runner rejected the prompt"
 			var prompts []string
 			mock := mockRunner{contextLength: contextLength}
 			mock.TemplateFn = func(_ context.Context, req llm.ChatRequest) (string, error) {
@@ -58,7 +59,11 @@ func TestResponsesLocalCompactionOverflowRecovery(t *testing.T) {
 					return err
 				}
 				prompts = append(prompts, prompt)
-				if tokens := len(strings.Fields(prompt)); tokens >= contextLength {
+				tokens := len(strings.Fields(prompt))
+				if tokens == contextLength {
+					return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: structuredMessage, Code: api.ContextLengthExceededCode}
+				}
+				if tokens > contextLength {
 					return api.StatusError{
 						StatusCode:   http.StatusBadRequest,
 						ErrorMessage: fmt.Sprintf("request (%d tokens) exceeds the available context size (%d tokens), try increasing it", tokens, contextLength),
@@ -106,18 +111,24 @@ func TestResponsesLocalCompactionOverflowRecovery(t *testing.T) {
 			}
 
 			if path == "/v1/responses" {
-				const tokens = contextLength + 1
-				message := fmt.Sprintf("request (%d tokens) exceeds the available context size (%d tokens), try increasing it", tokens, contextLength)
-				for _, stream := range []bool{false, true} {
-					body := fmt.Sprintf(`{"model":"local-summary","truncation":"disabled","input":%q,"stream":%t}`, strings.Repeat("word ", tokens), stream)
-					request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-					request.Header.Set("Content-Type", "application/json")
-					response := NewRecorder()
-					router.ServeHTTP(response, request)
-					if response.Code != http.StatusBadRequest {
-						t.Fatalf("stream=%t status=%d body=%s", stream, response.Code, response.Body.String())
+				for _, test := range []struct {
+					tokens  int
+					message string
+				}{
+					{contextLength, structuredMessage},
+					{contextLength + 1, "request (301 tokens) exceeds the available context size (300 tokens), try increasing it"},
+				} {
+					for _, stream := range []bool{false, true} {
+						body := fmt.Sprintf(`{"model":"local-summary","truncation":"disabled","input":%q,"stream":%t}`, strings.Repeat("word ", test.tokens), stream)
+						request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+						request.Header.Set("Content-Type", "application/json")
+						response := NewRecorder()
+						router.ServeHTTP(response, request)
+						if response.Code != http.StatusBadRequest {
+							t.Fatalf("tokens=%d stream=%t status=%d body=%s", test.tokens, stream, response.Code, response.Body.String())
+						}
+						assertResponsesContextError(t, response.Body.Bytes(), test.message, "context_length_exceeded")
 					}
-					assertResponsesContextError(t, response.Body.Bytes(), message, "context_length_exceeded")
 				}
 			}
 		})

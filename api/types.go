@@ -22,11 +22,14 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+const ContextLengthExceededCode = "context_length_exceeded"
+
 // StatusError is an error with an HTTP status code and message.
 type StatusError struct {
 	StatusCode   int
 	Status       string
 	ErrorMessage string `json:"error"`
+	Code         string `json:"-"`
 }
 
 func (e StatusError) Error() string {
