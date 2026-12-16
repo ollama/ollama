@@ -102,6 +102,12 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	if err != nil {
 		return err
 	}
+	if inv.Config.Architecture() == "NemotronForDecision" {
+		inv.RawConfig, err = nemotronDecisionConfig(inv)
+		if err != nil {
+			return err
+		}
+	}
 	if isInkling2Architecture(inv.Config.Architecture()) {
 		inv.RawConfig, err = inkling2ContextConfig(inv.RawConfig)
 		if err != nil {
@@ -208,6 +214,15 @@ func importConfigBlobs(ctx context.Context, modelDir, namePrefix string, configO
 	for _, name := range names {
 		if err := checkContext(ctx); err != nil {
 			return nil, LayerInfo{}, err
+		}
+		if name == qwen4NativeTokenizer {
+			fn(fmt.Sprintf("importing tokenizer %s", name))
+			layer, err := importQwen4NativeTokenizer(ctx, modelDir, namePrefix, store)
+			if err != nil {
+				return nil, LayerInfo{}, fmt.Errorf("import %s: %w", name, err)
+			}
+			layers = append(layers, layer)
+			continue
 		}
 		if !strings.HasSuffix(name, ".json") || name == "model.safetensors.index.json" {
 			continue

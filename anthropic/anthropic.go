@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -409,6 +410,12 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 	var think *api.ThinkValue
 	if r.Thinking != nil && r.Thinking.Type == "enabled" {
 		think = &api.ThinkValue{Value: true}
+		if r.OutputConfig != nil && len(thinking) > 0 && thinking[0].Valid() {
+			effort := r.OutputConfig.Effort
+			if thinking[0].Supports(effort) && !slices.Contains(thinking[0].Disabled, effort) {
+				think.Value = effort
+			}
+		}
 	}
 	if r.Thinking != nil && r.Thinking.Type == "disabled" {
 		think = &api.ThinkValue{Value: false}
