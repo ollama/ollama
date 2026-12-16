@@ -242,52 +242,41 @@
       {
         "tab": "API Reference",
         "openapi": "/openapi.yaml",
-        "groups": [
+        "pages": [
+          "/api/introduction",
+          "/api/authentication",
+          "/api/streaming",
+          "/api/usage",
+          "/api/errors",
           {
-            "group": "Guides",
+            "group": "Ollama",
             "pages": [
-              "/api/introduction",
-              "/api/authentication",
-              "/api/streaming",
-              "/api/usage",
-              "/api/errors"
-            ]
-          },
-          {
-            "group": "Ollama API",
-            "pages": [
-              {
-                "group": "Inference",
-                "expanded": true,
-                "pages": [
-                  "POST /api/generate",
-                  "POST /api/chat",
-                  "POST /api/embed",
-                  "POST /v1/systemone"
-                ]
-              },
+              "POST /api/chat",
+              "POST /api/generate",
+              "POST /api/embed",
+              "POST /v1/systemone",
               {
                 "group": "Models",
-                "expanded": true,
                 "pages": [
                   "GET /api/tags",
                   "POST /api/show",
+                  "POST /api/pull",
                   "GET /api/ps",
                   "POST /api/create",
                   "POST /api/copy",
-                  "POST /api/pull",
                   "POST /api/push",
                   "DELETE /api/delete"
-                ]
-              },
-              "GET /api/version"
+                ],
+                "expanded": true
+              }
             ]
           },
           {
-            "group": "Ollama Cloud",
+            "group": "Administration",
             "pages": [
               "/api/cloud-usage",
-              "/api/balance"
+              "/api/balance",
+              "GET /api/version"
             ]
           },
           {
