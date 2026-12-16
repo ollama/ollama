@@ -42,7 +42,7 @@ components:
           type: string
           minLength: 1
           maxLength: 4096
-          description: Nonblank text to speak.
+          description: Text to speak. Must contain at least one non-whitespace character.
         voice:
           type: string
           description: Voice name from `ollama show`. Omit it to use the model's default voice.
@@ -53,12 +53,12 @@ components:
           description: Use `pcm` for raw audio without a WAV header.
         speed:
           type: number
-          description: "Playback speed. The endpoint accepts only 1 for compatibility."
+          description: "Optional. Omit this field or set it to `1`. Other speeds return `400`."
           const: 1
           default: 1
         stream_format:
           type: string
-          description: "Stream format. The endpoint accepts only audio for compatibility."
+          description: "Optional. Omit this field or set it to `audio`. The `sse` format returns `400`."
           const: audio
           default: audio
     OpenAIAudioTextRequest:
