@@ -671,10 +671,15 @@ jobs:
           provenance: false
           sbom: false
           build-args: ${{ matrix.build-args }}
-          outputs: type=local,dest=dist/${{ matrix.os }}-${{ matrix.arch }}
+          outputs: type=tar,dest=${{ runner.temp }}/${{ matrix.os }}-${{ matrix.arch }}.tar
           cache-from: |
             type=registry,ref=${{ vars.DOCKER_REPO }}:latest
             ${{ matrix.cache-from }}
+      - name: Extract build payloads
+        run: |
+          mkdir -p dist/${{ matrix.os }}-${{ matrix.arch }}
+          tar -xpf ${{ runner.temp }}/${{ matrix.os }}-${{ matrix.arch }}.tar -C dist/${{ matrix.os }}-${{ matrix.arch }}
+          rm -f ${{ runner.temp }}/${{ matrix.os }}-${{ matrix.arch }}.tar
       - name: Verify Linux build payloads
         shell: bash
         run: |
