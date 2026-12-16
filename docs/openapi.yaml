@@ -2517,7 +2517,7 @@ paths:
           example: "2023-06-01"
       x-mint:
         content: |
-          The local server requires no API key. Direct calls to `https://ollama.com` require an Ollama API key in the bearer or `x-api-key` header.
+          For direct requests to `ollama.com`, you can also send your Ollama API key in `x-api-key`.
 
           See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
 
