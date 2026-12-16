@@ -41,6 +41,8 @@ class Workers(unittest.TestCase):
         result = runtime.stage_qwen4_workers(self.root, self.payload, 'arm64')
         self.assertEqual(hashlib.sha256(self.manifest.read_bytes()).hexdigest(), result)
         self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, self.images)
+        self.assertEqual((self.payload/'licenses/QWEN4-NOTICES.txt').read_bytes(),
+                         (runtime.ADAPTER/'licenses/QWEN4-NOTICES.txt').read_bytes())
         self.assertTrue(all(p.stat().st_mode & 0o111 for p in self.target.iterdir()))
 
     def test_optional(self):

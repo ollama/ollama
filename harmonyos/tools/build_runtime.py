@@ -59,6 +59,9 @@ def stage_qwen4_workers(folder, payload, arch):
         path = payload / 'lib/ollama' / name
         path.write_bytes(binary)
         path.chmod(0o755)
+    notices = payload / 'licenses'
+    notices.mkdir(exist_ok=True)
+    shutil.copyfile(ADAPTER / 'licenses/QWEN4-NOTICES.txt', notices / 'QWEN4-NOTICES.txt')
     return hashlib.sha256(data).hexdigest()
 
 
