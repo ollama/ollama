@@ -72,12 +72,12 @@ inline bool controller_dense(const constant int* shape, const constant int64_t* 
 // It returns nil when the Metal kernel cannot run.
 func loopControllerDown(input *mlx.Array, inputs int, message *mlx.Array, first, count int, weight *mlx.Array, epsilon float32) *mlx.Array {
 	rows, width, ok := controllerShapes(input, inputs, message, first, count)
-	columns := loopControllerDownConfig(mlx.KernelArchitecture())
+	columns, tile := loopControllerDownConfig(mlx.KernelArchitecture(), rows)
 	if !ok || columns == 0 || weight == nil || weight.NumDims() != 3 || weight.DType() != mlx.DTypeBFloat16 ||
 		weight.Dim(0) != count || weight.Dim(2) != 2*width || weight.Dim(1)%columns != 0 {
 		return nil
 	}
-	rank, tile := weight.Dim(1), min(rows, controllerRows)
+	rank := weight.Dim(1)
 	out, launched := loopControllerDownKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{input, message, weight},
 		Ints: []mlx.KernelIntArg{
@@ -101,21 +101,37 @@ func loopControllerDown(input *mlx.Array, inputs int, message *mlx.Array, first,
 }
 
 // loopControllerDownConfig returns the compressed values each threadgroup of
-// loopControllerDown computes, or 0 where the separate normalization and down
-// products apply.
-func loopControllerDownConfig(architecture string) int {
+// loopControllerDown computes for rows, or 0 where the separate normalization
+// and down products apply, and the rows one threadgroup covers.
+func loopControllerDownConfig(architecture string, rows int) (columns, tile int) {
 	generation, _ := mlx.AppleGPU(architecture)
 	if generation < 15 {
 		// M2 can reject these register-heavy 256-thread groups when they are
 		// evaluated; no fallback catches that.
-		return 0
+		return 0, 0
 	} else if generation == 16 {
 		// M4 Pro: the separate products made one- and two-request forwards
 		// 1-3% faster than the fused controllers.
-		return 0
+		return 0, 0
+	}
+	if spreadControllers(architecture, rows) {
+		// One value per threadgroup over four rows measured faster on the
+		// Ultras than four values over eight.
+		return 1, min(rows, 4)
 	}
 	// Four values beat one or two at 1-8 rows on M5 Max.
-	return 4
+	return 4, min(rows, controllerRows)
+}
+
+// spreadControllers reports whether a short forward's loop controllers
+// spread over more threadgroups than their rows fill: on an Ultra a
+// controller's 64 compressed values and its gates' few rows leave most of
+// the GPU idle at up to two requests' verification rows. Past that, and on
+// smaller GPUs, sharing each weight load across the rows is faster. Each
+// row's sums run in the same order either way.
+func spreadControllers(architecture string, rows int) bool {
+	_, size := mlx.AppleGPU(architecture)
+	return size == 'd' && rows <= 2*controllerRows
 }
 
 // loopControllerGate returns the gated inputs [count, rows, width] in FP32
@@ -151,7 +167,13 @@ func loopControllerGateLaunch(input *mlx.Array, inputs int, message *mlx.Array, 
 		uint64(count)*uint64(rows)*uint64(width) > math.MaxInt32 {
 		return nil, nil
 	}
-	scaled, perGroup, squaresShape, dtype := 0, min(rows, controllerRows), []int32{1}, mlx.DTypeFloat32
+	// Spread short forwards one row per threadgroup, which measured faster
+	// on the Ultras than one group of eight.
+	perGroup := min(rows, controllerRows)
+	if spreadControllers(mlx.KernelArchitecture(), rows) {
+		perGroup = 1
+	}
+	scaled, squaresShape, dtype := 0, []int32{1}, mlx.DTypeFloat32
 	if norm != nil {
 		if norm.DType() != mlx.DTypeFloat32 || norm.Size() != count*width {
 			return nil, nil
@@ -468,7 +490,7 @@ func groupedShortMatmul(x *mlx.Array, rows, rowStride, groupStride int, ends [2]
 		squares = weight
 	}
 	const simdgroups = 8
-	tile := min(rows, controllerRows)
+	tile := shortRowsCompiled(min(rows, controllerRows))
 	inputs := []*mlx.Array{x, squares, weight}
 	if scales != nil {
 		inputs = append(inputs, scales, biases)
