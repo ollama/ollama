@@ -3302,7 +3302,7 @@ paths:
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
-          sidebarTitle: /v1/models
+          sidebarTitle: List models
         href: /api/openai-models
       x-codeSamples:
         - lang: bash
@@ -3343,7 +3343,7 @@ paths:
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
-          sidebarTitle: /v1/models/{model}
+          sidebarTitle: Retrieve a model
         href: /api/openai-retrieve-model
       x-codeSamples:
         - lang: bash
@@ -3417,7 +3417,7 @@ paths:
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
-          sidebarTitle: /v1/embeddings
+          sidebarTitle: Generate embeddings
         href: /api/openai-embeddings
       x-codeSamples:
         - lang: bash
