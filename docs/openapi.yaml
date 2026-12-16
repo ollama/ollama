@@ -2521,7 +2521,7 @@ paths:
         href: /api/systemone
         metadata:
           title: System One
-          sidebarTitle: Answer typed questions
+          sidebarTitle: Classify and score
         content: |
           - Returns one JSON response; streaming, video, tools, and generation controls are not supported.
           - Local requests' text and schema, excluding images, must fit within 64 KiB, and the whole request within 32 MiB, including base64 and JSON. The complete input must fit the loaded context window. Nimble and Tev also require two token positions for scoring. Input is never truncated.
@@ -3202,7 +3202,7 @@ paths:
         content: |
           For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
-          sidebarTitle: Generate a response
+          sidebarTitle: Generate from a prompt
         href: /api/generate
       x-codeSamples:
         - lang: bash
@@ -3346,7 +3346,7 @@ paths:
         content: |
           For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
-          sidebarTitle: Generate a chat message
+          sidebarTitle: Chat
         href: /api/chat
       x-codeSamples:
         - lang: bash

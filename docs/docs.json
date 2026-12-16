@@ -281,21 +281,20 @@
               "POST /api/chat",
               "POST /api/generate",
               "POST /api/embed",
-              "POST /v1/systemone",
-              {
-                "group": "Model management",
-                "pages": [
-                  "GET /api/tags",
-                  "POST /api/show",
-                  "POST /api/pull",
-                  "GET /api/ps",
-                  "POST /api/create",
-                  "POST /api/copy",
-                  "POST /api/push",
-                  "DELETE /api/delete"
-                ]
-              },
-              "GET /api/version"
+              "POST /v1/systemone"
+            ]
+          },
+          {
+            "group": "Models",
+            "pages": [
+              "GET /api/tags",
+              "POST /api/show",
+              "POST /api/pull",
+              "GET /api/ps",
+              "POST /api/create",
+              "POST /api/copy",
+              "POST /api/push",
+              "DELETE /api/delete"
             ]
           },
           {
@@ -309,7 +308,8 @@
             "group": "Administration",
             "pages": [
               "/api/cloud-usage",
-              "/api/balance"
+              "/api/balance",
+              "GET /api/version"
             ]
           },
           {
