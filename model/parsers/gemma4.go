@@ -550,6 +550,9 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	addCandidate(argsStr, false)
+	if repaired, ok := repairGemma4DuplicateStringDelimiter(argsStr); ok {
+		addCandidate(repaired, false)
+	}
 	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
 		addCandidate(closed, false)
 	}
@@ -558,6 +561,44 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	return candidates
+}
+
+// repairGemma4DuplicateStringDelimiter drops a stray Gemma string delimiter
+// that immediately follows a closing delimiter and is followed only by closing
+// braces/brackets, as in status:<|"|>pending<|"|><|"|>}]}.
+func repairGemma4DuplicateStringDelimiter(s string) (string, bool) {
+	i := gemma4TrimRightSpaceIndex(s)
+	sawClosing := false
+	for i > 0 {
+		switch s[i-1] {
+		case '}', ']':
+			sawClosing = true
+		case ' ', '\t', '\n', '\r':
+		default:
+			goto found
+		}
+		i--
+	}
+
+found:
+	if !sawClosing {
+		return s, false
+	}
+
+	delimiterPair := gemma4StringDelimiter + gemma4StringDelimiter
+	if !strings.HasSuffix(s[:i], delimiterPair) {
+		return s, false
+	}
+
+	beforePair := s[:i-len(delimiterPair)]
+	// The first delimiter of the pair closes a string only when an odd number
+	// of delimiters precede it; otherwise the pair is a valid empty string.
+	if strings.Count(beforePair, gemma4StringDelimiter)%2 == 0 {
+		return s, false
+	}
+
+	dropAt := i - len(gemma4StringDelimiter)
+	return s[:dropAt] + s[i:], true
 }
 
 // repairGemma4UnclosedObjectInArray adds the "}" the model left out when it
