@@ -3149,7 +3149,7 @@ paths:
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-speech
         metadata:
-          sidebarTitle: /v1/audio/speech
+          sidebarTitle: Generate speech
       x-codeSamples:
         - lang: bash
           label: Save speech to a WAV file
@@ -3209,7 +3209,7 @@ paths:
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-transcriptions
         metadata:
-          sidebarTitle: /v1/audio/transcriptions
+          sidebarTitle: Transcribe audio
       x-codeSamples:
         - lang: bash
           label: Transcribe a WAV file
@@ -3248,7 +3248,7 @@ paths:
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-translations
         metadata:
-          sidebarTitle: /v1/audio/translations
+          sidebarTitle: Translate audio
       x-codeSamples:
         - lang: bash
           label: Translate a WAV file into Spanish
