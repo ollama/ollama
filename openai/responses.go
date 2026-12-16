@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -593,6 +594,15 @@ type ResponsesTool struct {
 	// Responses API groups related tools by domain under a namespace tool
 	// whose nested tools array holds the real function definitions.
 	Tools []ResponsesTool `json:"tools,omitempty"`
+}
+
+// UnmarshalJSON preserves numbers in the parameter schema until convertTool
+// decodes it into api.ToolFunctionParameters.
+func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
+	type plain ResponsesTool
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode((*plain)(t))
 }
 
 type ResponsesRequest struct {
