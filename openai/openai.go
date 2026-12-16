@@ -631,12 +631,13 @@ func ThinkingFromReasoningEffort(effort string, thinking ...*model.Thinking) (*a
 // An optional thinking descriptor preserves model-defined effort names for rendering.
 func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api.ChatRequest, error) {
 	var messages []api.Message
-	for _, msg := range r.Messages {
+	input := orderParallelResults(r.Messages)
+	for i, msg := range input {
 		toolName := ""
 		if strings.ToLower(msg.Role) == "tool" {
 			toolName = msg.Name
 			if toolName == "" && msg.ToolCallID != "" {
-				toolName = nameFromToolCallID(r.Messages, msg.ToolCallID)
+				toolName = nameFromToolCallID(input[:i], msg.ToolCallID)
 			}
 		}
 		content := msg.Content
@@ -825,6 +826,60 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 		DebugRenderOnly: r.DebugRenderOnly,
 		KeepAlive:       r.KeepAlive,
 	}, nil
+}
+
+// orderParallelResults matches complete result groups before a multipart
+// result can expand into several messages. Positional templates need results
+// in call order. Leave ambiguous groups and the caller's slice untouched.
+func orderParallelResults(input []Message) []Message {
+	out := input
+	cloned := false
+	for i, msg := range input {
+		if !strings.EqualFold(msg.Role, "assistant") || len(msg.ToolCalls) < 2 {
+			continue
+		}
+		start := i + 1
+		end := start
+		for end < len(input) && strings.EqualFold(input[end].Role, "tool") {
+			end++
+		}
+		if end-start != len(msg.ToolCalls) {
+			continue
+		}
+
+		positions := make(map[string]int, end-start)
+		for j := start; j < end; j++ {
+			if id := input[j].ToolCallID; id != "" {
+				positions[id] = j
+			}
+		}
+		if len(positions) != end-start {
+			continue
+		}
+
+		order := make([]int, 0, end-start)
+		changed := false
+		for j, call := range msg.ToolCalls {
+			pos, ok := positions[call.ID]
+			if !ok {
+				break
+			}
+			delete(positions, call.ID)
+			order = append(order, pos)
+			changed = changed || pos != start+j
+		}
+		if !changed || len(order) != end-start {
+			continue
+		}
+		if !cloned {
+			out = slices.Clone(input)
+			cloned = true
+		}
+		for j, pos := range order {
+			out[start+j] = input[pos]
+		}
+	}
+	return out
 }
 
 func nameFromToolCallID(messages []Message, toolCallID string) string {

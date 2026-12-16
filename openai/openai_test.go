@@ -1511,3 +1511,71 @@ func TestNonStreamingResponsesOmitTimings(t *testing.T) {
 		t.Errorf("completion unexpectedly contains timings: %s", completion)
 	}
 }
+
+func TestFromChatRequestParallelToolTurns(t *testing.T) {
+	call := func(id, name string) ToolCall {
+		tc := ToolCall{ID: id, Type: "function"}
+		tc.Function.Name = name
+		tc.Function.Arguments = "{}"
+		return tc
+	}
+	first := Message{Role: "assistant", ToolCalls: []ToolCall{call("a", "weather"), call("b", "time")}}
+	a := Message{Role: "tool", ToolCallID: "a", Content: "sunny"}
+	b := Message{Role: "tool", ToolCallID: "b", Content: []any{map[string]any{"type": "text", "text": "noon"}}}
+	input := []Message{
+		first, b, a,
+		{Role: "assistant", ToolCalls: []ToolCall{call("a", "temperature")}},
+		{Role: "tool", ToolCallID: "a", Content: "25"},
+	}
+	req, err := FromChatRequest(ChatCompletionRequest{Messages: input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input[1].ToolCallID != "b" || input[2].ToolCallID != "a" {
+		t.Fatal("modified input order")
+	}
+	var got [][3]string
+	for _, m := range req.Messages {
+		if m.Role == "tool" {
+			got = append(got, [3]string{m.ToolCallID, m.ToolName, m.Content})
+		}
+	}
+	want := [][3]string{{"a", "weather", "sunny"}, {"b", "time", "noon"}, {"a", "temperature", "25"}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("tool results (-want +got):\n%s", diff)
+	}
+
+	t.Run("mixed case roles", func(t *testing.T) {
+		assistant, result := first, b
+		assistant.Role = "Assistant"
+		result.Role = "TOOL"
+		got := orderParallelResults([]Message{assistant, result, a})
+		if diff := cmp.Diff([]Message{assistant, a, result}, got); diff != "" {
+			t.Errorf("message order (-want +got):\n%s", diff)
+		}
+	})
+
+	for name, messages := range map[string][]Message{
+		"incomplete":        {{Role: "assistant", ToolCalls: append(first.ToolCalls, call("c", "date"))}, b, a},
+		"duplicate calls":   {{Role: "assistant", ToolCalls: []ToolCall{call("a", "one"), call("a", "two")}}, b, a},
+		"duplicate results": {first, b, b, a},
+		"unknown":           {first, b, {Role: "tool", ToolCallID: "x", Content: "other"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var before, after []string
+			for _, m := range messages[1:] {
+				before = append(before, m.ToolCallID)
+			}
+			req, err := FromChatRequest(ChatCompletionRequest{Messages: messages})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range req.Messages[1:] {
+				after = append(after, m.ToolCallID)
+			}
+			if diff := cmp.Diff(before, after); diff != "" {
+				t.Errorf("changed ambiguous group (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
