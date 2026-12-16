@@ -2443,9 +2443,7 @@ paths:
   /api/web_search:
     post:
       summary: Search the web
-      description: |
-        Search the web for a query and return matching pages with content snippets.
-        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
+      description: "Search the web for relevant pages and snippets."
       operationId: webSearch
       servers:
         - url: https://ollama.com
@@ -2453,9 +2451,22 @@ paths:
       security:
         - bearerAuth: []
       x-mint:
+        content: |
+          See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
         href: /api/web-search
         metadata:
           sidebarTitle: /api/web_search
+      x-codeSamples:
+        - lang: bash
+          label: "Search the web"
+          source: |
+            curl https://ollama.com/api/web_search \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "query": "What is Ollama?",
+              "max_results": 3
+            }'
       requestBody:
         required: true
         content:
@@ -2488,11 +2499,7 @@ paths:
   /api/web_fetch:
     post:
       summary: Fetch a web page
-      description: |
-        Retrieve the content and links from a single web page.
-        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
-
-        If the service finds no page content for the URL, it returns `404`.
+      description: "Retrieve the content and links from a web page."
       operationId: webFetch
       servers:
         - url: https://ollama.com
@@ -2500,9 +2507,23 @@ paths:
       security:
         - bearerAuth: []
       x-mint:
+        content: |
+          If the service finds no page content for the URL, it returns `404`.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
         href: /api/web-fetch
         metadata:
           sidebarTitle: /api/web_fetch
+      x-codeSamples:
+        - lang: bash
+          label: "Fetch a web page"
+          source: |
+            curl https://ollama.com/api/web_fetch \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "url": "https://ollama.com/"
+            }'
       requestBody:
         required: true
         content:
