@@ -11,30 +11,10 @@ import { useSelectedModel } from "@/hooks/useSelectedModel";
 import { useCloudStatus } from "@/hooks/useCloudStatus";
 import { useQueryClient } from "@tanstack/react-query";
 import { getModelUpstreamInfo } from "@/api";
+import { formatModelSize } from "@/utils/modelSize";
 import { ArrowDownTrayIcon } from "@heroicons/react/24/outline";
 
 const stalenessCheckCache = new Map<string, number>();
-
-function formatModelSize(bytes: number): string {
-  const units: Array<[number, string]> = [
-    [1e12, "TB"],
-    [1e9, "GB"],
-    [1e6, "MB"],
-    [1e3, "KB"],
-  ];
-
-  for (const [threshold, unit] of units) {
-    if (bytes >= threshold) {
-      const value = bytes / threshold;
-      if (value >= 10 || Number.isInteger(value)) {
-        return `${Math.trunc(value)} ${unit}`;
-      }
-      return `${value.toFixed(1)} ${unit}`;
-    }
-  }
-
-  return `${bytes} B`;
-}
 
 export const ModelPicker = forwardRef<
   HTMLButtonElement,
