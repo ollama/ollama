@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -161,7 +162,11 @@ func openHarmonyDownloads(directory string) *harmonyDownloads {
 func (s *harmonyDownloads) recordsLocked() []*harmonyDownload {
 	tasks := make([]*harmonyDownload, 0, len(s.tasks))
 	for _, task := range s.tasks {
-		tasks = append(tasks, task)
+		// The HTTP list merges active pulls and encodes JSON after unlocking.
+		// A concurrent progress update can mutate both the task and its map.
+		snapshot := *task
+		snapshot.Digests = maps.Clone(task.Digests)
+		tasks = append(tasks, &snapshot)
 	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Model < tasks[j].Model })
 	return tasks

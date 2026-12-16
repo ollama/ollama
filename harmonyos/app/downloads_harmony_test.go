@@ -97,6 +97,45 @@ func TestDownloadAuthenticationAndValidation(t *testing.T) {
 	}
 }
 
+// The desktop queries core activity when listing downloads, separately from
+// any pull stream. Keep the stream counters scoped to actual POSTs.
+func downloadCoreFixture(t *testing.T, pull http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
+			t.Error("desktop credentials forwarded to core")
+		}
+		switch {
+		case r.URL.Path == "/api/harmony/active-pulls" && r.Method == "GET":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"downloads":[]}`)
+		case r.URL.Path == "/api/pull" && r.Method == "POST":
+			pull(w, r)
+		default:
+			t.Errorf("unexpected core request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func TestDownloadSnapshotOwnsProgress(t *testing.T) {
+	s := openHarmonyDownloads(t.TempDir())
+	key, _, err := s.begin("qwen4:35b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	task := s.tasks[key]
+	task.Digests["first"] = harmonyDigestProgress{Total: 10, Completed: 3}
+	before := s.recordsLocked()
+	task.Status = "paused"
+	task.Digests["first"] = harmonyDigestProgress{Total: 10, Completed: 7}
+	s.mu.Unlock()
+	if len(before) != 1 || before[0].Status != "downloading" || before[0].Digests["first"].Completed != 3 {
+		t.Fatal("list changed after releasing lock")
+	}
+}
+
 func TestDownloadTerminalStatesAndPersistence(t *testing.T) {
 	for _, tc := range []struct {
 		name, tail, state, message string
@@ -114,7 +153,7 @@ func TestDownloadTerminalStatesAndPersistence(t *testing.T) {
 			progress := "{\"status\":\"pulling\",\"digest\":\"sha256:a\",\"total\":100,\"completed\":10}\n" +
 				"{\"status\":\"pulling\",\"digest\":\"sha256:b\",\"total\":50,\"completed\":20}\n" +
 				"{\"status\":\"pulling\",\"digest\":\"sha256:a\",\"completed\":90}\n"
-			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			core := downloadCoreFixture(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/api/pull" || r.Method != "POST" || r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
 					t.Error("unexpected core request/credentials")
 				}
@@ -129,7 +168,7 @@ func TestDownloadTerminalStatesAndPersistence(t *testing.T) {
 					io.WriteString(w, progress)
 				}
 				io.WriteString(w, tc.tail)
-			}))
+			})
 			defer core.Close()
 			t.Setenv("OLLAMA_HOST", core.URL)
 			handler := withModelManagementStore(http.NotFoundHandler(), "secret", directory)
@@ -175,7 +214,7 @@ func TestDownloadCancelConcurrencyAndResume(t *testing.T) {
 	directory := t.TempDir()
 	progressSent := make(chan struct{})
 	var calls atomic.Int32
-	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	core := downloadCoreFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		if calls.Add(1) == 1 {
 			io.WriteString(w, "{\"digest\":\"sha256:a\",\"total\":100,\"completed\":37}\n")
@@ -185,7 +224,7 @@ func TestDownloadCancelConcurrencyAndResume(t *testing.T) {
 		} else {
 			io.WriteString(w, "{\"digest\":\"sha256:a\",\"total\":100,\"completed\":100}\n{\"status\":\"success\"}\n")
 		}
-	}))
+	})
 	defer core.Close()
 	t.Setenv("OLLAMA_HOST", core.URL)
 	handler := withModelManagementStore(http.NotFoundHandler(), "secret", directory)
@@ -454,7 +493,7 @@ func TestDownloadProgressWriteThrottle(t *testing.T) {
 func TestDownloadCoreDisconnectAndRetry(t *testing.T) {
 	directory := t.TempDir()
 	var calls atomic.Int32
-	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	core := downloadCoreFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		if calls.Add(1) == 1 {
 			io.WriteString(w, "{\"digest\":\"sha256:a\",\"total\":100,\"completed\":31}\n")
@@ -468,7 +507,7 @@ func TestDownloadCoreDisconnectAndRetry(t *testing.T) {
 			return
 		}
 		io.WriteString(w, "{\"status\":\"success\"}\n")
-	}))
+	})
 	defer core.Close()
 	t.Setenv("OLLAMA_HOST", core.URL)
 	handler := withModelManagementStore(http.NotFoundHandler(), "secret", directory)
