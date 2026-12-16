@@ -3289,7 +3289,7 @@ paths:
   /v1/models:
     get:
       summary: List OpenAI-compatible models
-      description: "List models available on the selected server."
+      description: "List installed local or cloud models"
       operationId: openaiListModels
       servers:
         - url: http://localhost:11434
