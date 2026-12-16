@@ -17,6 +17,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: API Key
+      description: "Use an Ollama API key for direct requests to `https://ollama.com`. The local server does not require an API key."
     anthropicApiKey:
       type: apiKey
       in: header
@@ -1199,7 +1200,7 @@ components:
         max_tokens:
           type: integer
           minimum: 1
-          description: Maximum number of tokens to generate
+          description: Maximum number of tokens to generate. Must be at least 1.
         messages:
           type: array
           description: "Conversation history in order."
@@ -2641,14 +2642,6 @@ paths:
                   type: not_found_error
                   message: model 'example-model' not found
                 request_id: req_8d3a4f1289bc56e701d9a342
-        default:
-          description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-              example:
-                error: 'ollama cloud is disabled: remote model is unavailable'
   /api/balance:
     get:
       summary: Balance
