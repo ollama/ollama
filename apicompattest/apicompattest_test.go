@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/api"
 )
 
 func sse(events ...any) []byte {
@@ -183,6 +185,44 @@ func TestResponsesStreamToolCall(t *testing.T) {
 			case tt.wantError == "" && err != nil:
 				t.Errorf("valid stream rejected: %v", err)
 			case tt.wantError != "" && (err == nil || !strings.Contains(err.Error(), tt.wantError)):
+				t.Errorf("got %v, want error containing %q", err, tt.wantError)
+			}
+		})
+	}
+}
+
+func TestResponsesToolCallNumericArguments(t *testing.T) {
+	scenario := New("tool", Stop, ToolCall)
+	arguments := api.NewToolCallFunctionArguments()
+	arguments.Set("id", json.Number("9007199254740993"))
+	arguments.Set("limits", []any{json.Number("0.1234567890123456789")})
+	scenario.Segments[0].Call.Function.Arguments = arguments
+	for _, tt := range []struct {
+		name      string
+		arguments string
+		wantError string
+	}{
+		{"equal numbers", `{"limits":[1234567890123456789e-19],"id":9007199254740993.0}`, ""},
+		{"rounded id", `{"id":9007199254740992,"limits":[0.1234567890123456789]}`, "tool call"},
+		{"rounded decimal", `{"id":9007199254740993,"limits":[0.12345678901234568]}`, "tool call"},
+		{"trailing value", `{"id":9007199254740993,"limits":[0.1234567890123456789]} {}`, "are not JSON"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := json.Marshal(m{
+				"object": "response",
+				"output": []m{{
+					"type": "function_call", "name": "get_weather", "arguments": tt.arguments,
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = Responses.Check(scenario, false, Response{Status: 200, ContentType: "application/json", Body: body})
+			if tt.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantError) {
 				t.Errorf("got %v, want error containing %q", err, tt.wantError)
 			}
 		})
