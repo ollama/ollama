@@ -2554,6 +2554,41 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 	}
 }
 
+func TestShouldRetryMMProjCPUOffloadFallsBackFromSpeculativeDecoding(t *testing.T) {
+	launchWithoutProjector := llamaServerLaunchConfig{
+		opts: api.DefaultOptions(),
+		config: LlamaServerConfig{
+			DraftModelPath: "draft.gguf",
+		},
+	}
+	runner := &llamaServerRunner{launch: launchWithoutProjector}
+	if !runner.shouldRetryMMProjCPUOffload(errors.New("out of memory")) {
+		t.Fatal("draft-only startup OOM should schedule speculative decoding fallback")
+	}
+
+	launchAfterProjectorRetry := llamaServerLaunchConfig{
+		modelArch:    "qwen3vl",
+		projectors:   []string{"mmproj.gguf"},
+		opts:         api.DefaultOptions(),
+		gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 24 << 30}},
+		mmprojMemory: 933 << 20,
+		modelLayers:  81,
+		config:       LlamaServerConfig{DraftModelPath: "draft.gguf"},
+	}
+	runner = &llamaServerRunner{
+		launch:                  launchAfterProjectorRetry,
+		mmprojOffloadOOMRetried: true,
+	}
+	if !runner.shouldRetryMMProjCPUOffload(errors.New("out of memory")) {
+		t.Fatal("OOM after projector CPU offload retry should schedule speculative decoding fallback")
+	}
+
+	runner.launch.opts.DraftNumPredict = 0
+	if runner.shouldRetryMMProjCPUOffload(errors.New("out of memory")) {
+		t.Fatal("startup OOM retries should stop when no optional fallback remains")
+	}
+}
+
 func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 	t.Setenv(llamaArgFitTargetEnv, "")
 	_ = os.Unsetenv(llamaArgFitTargetEnv)
@@ -2621,6 +2656,73 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 			t.Fatalf("user env should not be overridden, got extra env %q", got[llamaArgFitTargetEnv])
 		}
 	})
+}
+
+func TestDFlashDraftFitTargetExtraEnvs(t *testing.T) {
+	t.Setenv(llamaArgFitTargetEnv, "")
+	_ = os.Unsetenv(llamaArgFitTargetEnv)
+
+	const (
+		projectorMemoryMiB = uint64(933)
+		projectorPadMiB    = projectorMemoryMiB + mmprojOffloadHeadroom/bytesPerMiB
+		headroom           = uint64(1 << 30)
+		numCtx             = 4096
+	)
+
+	draftPath, draftModel := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":           "dflash",
+		"dflash.block_count":             uint32(2),
+		"dflash.embedding_length":        uint32(64),
+		"dflash.attention.head_count":    uint32(8),
+		"dflash.attention.head_count_kv": uint32(2),
+	}, []*gguftest.Tensor{
+		testGGUFTensor("blk.0.attn_q.weight", gguf.TensorTypeF32, []uint64{16}),
+	})
+
+	opts := api.DefaultOptions()
+	opts.NumCtx = numCtx
+	launch := llamaServerLaunchConfig{
+		modelPath:    "model.gguf",
+		projectors:   []string{"model.gguf"},
+		mmprojMemory: projectorMemoryMiB * bytesPerMiB,
+		opts:         opts,
+		numParallel:  1,
+		gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 8 << 30}},
+		modelLayers:  81,
+		config:       LlamaServerConfig{DraftModelPath: draftPath},
+	}
+
+	draftMemory := PredictServerVRAM(draftPath, draftModel, numCtx) + headroom
+	wantDraftPadMiB := (draftMemory + bytesPerMiB - 1) / bytesPerMiB
+
+	got := launch.extraEnvsForStart()
+	if got[llamaArgFitTargetEnv] != fmt.Sprint(projectorPadMiB+wantDraftPadMiB) {
+		t.Fatalf("fit target = %q, want %d (projector %d + dflash draft %d)",
+			got[llamaArgFitTargetEnv], projectorPadMiB+wantDraftPadMiB, projectorPadMiB, wantDraftPadMiB)
+	}
+
+	launch.opts.DraftNumPredict = 0
+	got = launch.extraEnvsForStart()
+	if got[llamaArgFitTargetEnv] != fmt.Sprint(projectorPadMiB) {
+		t.Fatalf("fit target without active draft = %q, want %d", got[llamaArgFitTargetEnv], projectorPadMiB)
+	}
+
+	launch.opts = opts
+	selfContainedPath, _ := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":           "dflash",
+		"dflash.block_count":             uint32(2),
+		"dflash.embedding_length":        uint32(64),
+		"dflash.attention.head_count":    uint32(8),
+		"dflash.attention.head_count_kv": uint32(2),
+	}, []*gguftest.Tensor{
+		testGGUFTensor("token_embd.weight", gguf.TensorTypeF32, []uint64{16}),
+		testGGUFTensor("output.weight", gguf.TensorTypeF32, []uint64{16}),
+	})
+	launch.config.DraftModelPath = selfContainedPath
+	got = launch.extraEnvsForStart()
+	if got[llamaArgFitTargetEnv] != fmt.Sprint(projectorPadMiB) {
+		t.Fatalf("fit target for self-contained dflash draft = %q, want %d", got[llamaArgFitTargetEnv], projectorPadMiB)
+	}
 }
 
 func TestMMProjMemoryRequirement(t *testing.T) {

@@ -87,6 +87,9 @@ const (
 
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
 	mmprojOffloadHeadroom = 1 << 30
+	// draftOffloadHeadroom leaves 1 GiB for draft compute buffers and allocator
+	// padding beyond the draft weight and KV cache estimate.
+	draftOffloadHeadroom = 1 << 30
 )
 
 // LlamaServerBatch resolves the batch size and extra memory allowance used
@@ -191,9 +194,10 @@ type llamaServerRunner struct {
 
 	sem *semaphore.Weighted
 
-	launch                  llamaServerLaunchConfig
-	output                  *memoryParsingWriter
-	mmprojOffloadOOMRetried bool
+	launch                        llamaServerLaunchConfig
+	output                        *memoryParsingWriter
+	mmprojOffloadOOMRetried       bool
+	speculativeDecodingOOMRetried bool
 }
 
 type llamaServerLaunchConfig struct {
@@ -214,6 +218,8 @@ type llamaServerLaunchConfig struct {
 	gpuLibs              []string
 	extraEnvs            map[string]string
 	forceNoMMProjOffload bool
+	draftFitMemory       uint64
+	draftFitMemorySet    bool
 }
 
 func newLlamaServerHTTPClient() *http.Client {
@@ -790,7 +796,7 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 }
 
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
+	pad, ok := launch.fitTargetMiB()
 	if !ok {
 		return launch.extraEnvs
 	}
@@ -818,6 +824,20 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	return envs
 }
 
+func (launch llamaServerLaunchConfig) fitTargetMiB() (uint64, bool) {
+	var total uint64
+	ok := false
+	if pad, okProjector := launch.mmprojFitTargetMiB(); okProjector {
+		total += pad
+		ok = true
+	}
+	if pad, okDraft := launch.draftFitTargetMiB(); okDraft {
+		total += pad
+		ok = true
+	}
+	return total, ok
+}
+
 func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
 	if len(launch.projectors) == 0 || launch.mmprojMemory == 0 {
 		return 0, false
@@ -828,6 +848,67 @@ func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
 
 	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
 	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
+}
+
+func (launch llamaServerLaunchConfig) draftFitTargetMiB() (uint64, bool) {
+	if !launch.speculativeDecodingEnabled() || launch.config.DraftModelPath == "" {
+		return 0, false
+	}
+
+	memory := launch.draftFitMemory
+	if !launch.draftFitMemorySet {
+		draftModel, err := LoadModel(launch.config.DraftModelPath, 1, launch.config.DraftModelShardPaths...)
+		if err != nil {
+			slog.Warn("failed to read draft model metadata for fit target", "model", launch.config.DraftModelPath, "error", err)
+			return 0, false
+		}
+		if !draftRequiresTargetContext(draftModel) {
+			return 0, false
+		}
+		memory = draftFitTargetMemory(launch.config.DraftModelPath, draftModel, launch.opts.NumCtx*max(launch.numParallel, 1))
+	}
+	if memory == 0 {
+		return 0, false
+	}
+	return (memory + bytesPerMiB - 1) / bytesPerMiB, true
+}
+
+func (launch llamaServerLaunchConfig) speculativeDecodingEnabled() bool {
+	if launch.opts.DraftNumPredict <= 0 {
+		return false
+	}
+	return launch.draftType != "" || launch.config.DraftModelPath != ""
+}
+
+// draftRequiresTargetContext reports whether llama.cpp's fit probe cannot
+// measure this draft model because creating its context requires the target
+// context (ctx_other). In that case fit silently drops the draft from its
+// memory budget, so Ollama reserves the draft memory in the fit target margin.
+func draftRequiresTargetContext(f *gguf.Model) bool {
+	if f == nil {
+		return false
+	}
+	switch f.KV().Architecture() {
+	case "gemma4-assistant":
+		return true
+	case "eagle3", "dflash":
+		return !modelHasTensor(f, "token_embd.weight") || !modelHasTensor(f, "output.weight")
+	default:
+		return false
+	}
+}
+
+func modelHasTensor(f *gguf.Model, name string) bool {
+	for _, tensor := range f.Tensors().Items() {
+		if tensor.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func draftFitTargetMemory(modelPath string, f *gguf.Model, numCtx int) uint64 {
+	return PredictServerVRAM(modelPath, f, numCtx) + draftOffloadHeadroom
 }
 
 // mmprojMemoryRequirement is a stopgap until fit accounts for mmproj memory directly.
@@ -911,17 +992,29 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
 }
 
 func externalDraftType(path string, shards ...string) (string, error) {
+	f, err := loadExternalDraftModel(path, shards...)
+	if err != nil {
+		return "", err
+	}
+	return externalDraftTypeForModel(f), nil
+}
+
+func loadExternalDraftModel(path string, shards ...string) (*gguf.Model, error) {
 	f, err := LoadModel(path, 1, shards...)
 	if err != nil {
-		return "", fmt.Errorf("load draft model metadata: %w", err)
+		return nil, fmt.Errorf("load draft model metadata: %w", err)
 	}
+	return f, nil
+}
+
+func externalDraftTypeForModel(f *gguf.Model) string {
 	if hasMTPDraft(f) {
-		return draftTypeMTP, nil
+		return draftTypeMTP
 	}
 	if f.KV().Architecture() == "eagle3" {
-		return draftTypeEagle3, nil
+		return draftTypeEagle3
 	}
-	return "", nil
+	return ""
 }
 
 func hasMTPDraft(f *gguf.Model) bool {
@@ -997,10 +1090,18 @@ func NewLlamaServerRunner(
 	if config.EnableMTP {
 		draftType = draftTypeMTP
 	}
+	var draftFitMemory uint64
+	draftFitMemorySet := false
 	if config.DraftModelPath != "" {
-		draftType, err = externalDraftType(config.DraftModelPath, config.DraftModelShardPaths...)
+		var draftModel *gguf.Model
+		draftModel, err = loadExternalDraftModel(config.DraftModelPath, config.DraftModelShardPaths...)
 		if err != nil {
 			return nil, err
+		}
+		draftType = externalDraftTypeForModel(draftModel)
+		draftFitMemorySet = true
+		if draftRequiresTargetContext(draftModel) {
+			draftFitMemory = draftFitTargetMemory(config.DraftModelPath, draftModel, opts.NumCtx*max(numParallel, 1))
 		}
 	}
 	splitModel, err := materializeSplitModels(f.Files(), projectors, config)
@@ -1024,22 +1125,24 @@ func NewLlamaServerRunner(
 	serverEnvs["LLAMA_MEDIA_MARKER"] = mediaMarker
 
 	launch := llamaServerLaunchConfig{
-		modelPath:    splitModel.modelPath,
-		modelArch:    arch,
-		draftType:    draftType,
-		projectors:   slices.Clone(splitModel.projectors),
-		mmprojMemory: mmprojMemory,
-		modelLayers:  f.KV().BlockCount() + 1,
-		adapters:     slices.Clone(adapters),
-		opts:         opts,
-		numParallel:  numParallel,
-		kvCacheType:  kvCacheType,
-		embedding:    isEmbedding,
-		decision:     decisionType != "",
-		config:       config,
-		gpus:         slices.Clone(gpus),
-		gpuLibs:      slices.Clone(gpuLibs),
-		extraEnvs:    cloneStringMap(serverEnvs),
+		modelPath:         splitModel.modelPath,
+		modelArch:         arch,
+		draftType:         draftType,
+		projectors:        slices.Clone(splitModel.projectors),
+		mmprojMemory:      mmprojMemory,
+		modelLayers:       f.KV().BlockCount() + 1,
+		adapters:          slices.Clone(adapters),
+		opts:              opts,
+		numParallel:       numParallel,
+		kvCacheType:       kvCacheType,
+		embedding:         isEmbedding,
+		decision:          decisionType != "",
+		config:            config,
+		gpus:              slices.Clone(gpus),
+		gpuLibs:           slices.Clone(gpuLibs),
+		extraEnvs:         cloneStringMap(serverEnvs),
+		draftFitMemory:    draftFitMemory,
+		draftFitMemorySet: draftFitMemorySet,
 	}
 
 	s := &llamaServerRunner{
@@ -1151,15 +1254,34 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	slog.Info("loading model via llama-server", "model", s.modelPath)
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
-		retried, retryErr := s.retryWithMMProjCPUOffload(err)
-		if retryErr != nil {
-			return nil, retryErr
+		retryDescription := ""
+		for s.shouldRetryStartupOOM(err) {
+			var retried bool
+			var retryErr error
+			switch {
+			case s.canRetryMMProjCPUOffload():
+				retryDescription = "projector CPU offload retry"
+				retried, retryErr = s.retryWithMMProjCPUOffload(err)
+			case s.canRetryWithoutSpeculativeDecoding():
+				retryDescription = "speculative decoding fallback retry"
+				retried, retryErr = s.retryWithoutSpeculativeDecoding(err)
+			}
+			if retryErr != nil {
+				return nil, retryErr
+			}
+			if !retried {
+				break
+			}
+			err = s.WaitUntilRunning(ctx)
+			if err == nil {
+				break
+			}
 		}
-		if !retried {
+		if err != nil {
+			if retryDescription != "" {
+				return nil, fmt.Errorf("llama-server startup failed after %s: %w", retryDescription, err)
+			}
 			return nil, err
-		}
-		if err := s.WaitUntilRunning(ctx); err != nil {
-			return nil, fmt.Errorf("llama-server startup failed after projector CPU offload retry: %w", err)
 		}
 	}
 	if err := s.removeSplitDirs(); err != nil {
@@ -1190,7 +1312,7 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 }
 
 func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, error) {
-	if !s.shouldRetryMMProjCPUOffload(loadErr) {
+	if !IsOutOfMemory(loadErr) || !s.canRetryMMProjCPUOffload() {
 		return false, nil
 	}
 
@@ -1198,19 +1320,63 @@ func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, erro
 	s.mmprojOffloadOOMRetried = true
 	s.launch.forceNoMMProjOffload = true
 
-	if err := s.stopProcess(); err != nil {
-		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error stopping failed process: %v", loadErr, err)
-	}
-	s.resetLoadAccounting()
-
-	if err := s.startProcess(); err != nil {
-		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error starting retry: %v", loadErr, err)
+	if err := s.restartAfterLoadFailure(loadErr, "projector CPU offload retry"); err != nil {
+		return false, err
 	}
 	return true, nil
 }
 
+func (s *llamaServerRunner) retryWithoutSpeculativeDecoding(loadErr error) (bool, error) {
+	if !IsOutOfMemory(loadErr) || !s.canRetryWithoutSpeculativeDecoding() {
+		return false, nil
+	}
+
+	slog.Warn("llama-server startup failed with speculative decoding; retrying without it", "model", s.modelPath, "error", loadErr)
+	s.speculativeDecodingOOMRetried = true
+	s.disableSpeculativeDecoding()
+
+	if err := s.restartAfterLoadFailure(loadErr, "speculative decoding fallback retry"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *llamaServerRunner) restartAfterLoadFailure(loadErr error, description string) error {
+	if err := s.stopProcess(); err != nil {
+		return fmt.Errorf("llama-server startup failed before %s: %w; error stopping failed process: %v", description, loadErr, err)
+	}
+	s.resetLoadAccounting()
+
+	if err := s.startProcess(); err != nil {
+		return fmt.Errorf("llama-server startup failed before %s: %w; error starting retry: %v", description, loadErr, err)
+	}
+	return nil
+}
+
+func (s *llamaServerRunner) disableSpeculativeDecoding() {
+	s.launch.draftType = ""
+	s.launch.config.DraftModelPath = ""
+	s.launch.config.DraftModelShardPaths = nil
+	s.launch.config.EnableMTP = false
+	s.launch.opts.DraftNumPredict = 0
+	s.launch.draftFitMemory = 0
+	s.launch.draftFitMemorySet = true
+	s.options.DraftNumPredict = 0
+}
+
+func (s *llamaServerRunner) shouldRetryStartupOOM(err error) bool {
+	if err == nil || !IsOutOfMemory(err) {
+		return false
+	}
+	return s.canRetryMMProjCPUOffload() || s.canRetryWithoutSpeculativeDecoding()
+}
+
 func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
-	if err == nil || s.mmprojOffloadOOMRetried || !IsOutOfMemory(err) || len(s.launch.projectors) == 0 {
+	return s.shouldRetryStartupOOM(err)
+}
+
+func (s *llamaServerRunner) canRetryMMProjCPUOffload() bool {
+	if s.mmprojOffloadOOMRetried || len(s.launch.projectors) == 0 {
 		return false
 	}
 	if s.launch.requiresMMProjGPUOffload() {
@@ -1221,6 +1387,13 @@ func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
 	// projector on CPU so the scheduler can keep the text model placement.
 	disabled, _ := s.launch.mmprojOffloadDisabled()
 	return !disabled
+}
+
+func (s *llamaServerRunner) canRetryWithoutSpeculativeDecoding() bool {
+	if s.speculativeDecodingOOMRetried {
+		return false
+	}
+	return s.launch.speculativeDecodingEnabled()
 }
 
 func (s *llamaServerRunner) resetLoadAccounting() {
