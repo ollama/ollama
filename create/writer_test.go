@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	st "github.com/ollama/ollama/fs/safetensors"
@@ -508,5 +509,82 @@ func TestWriteBlobsBlockFP8Decode(t *testing.T) {
 	}
 	if _, leaked := store.blobs["model.layers.0.mlp.down_proj.weight_scale_inv"]; leaked {
 		t.Error("fp8 scale companion leaked as its own blob")
+	}
+}
+
+func TestWriteBlobsModelOptScalarFP8(t *testing.T) {
+	dir := t.TempDir()
+	// The tensor layout is sufficient; no per-layer recipe is needed.
+	writeConfigJSON(t, dir, `{"architectures":["TestModel"],"quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION"}}`)
+	weight := bytes.Repeat([]byte{0x38, 0xb8, 0x30, 0x40}, 32)
+	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("linear.weight", "F8_E4M3", []int32{2, 64}, weight),
+		st.NewTensorDataFromBytes("linear.weight_scale", "F32", nil, f32le(0.375)),
+		st.NewTensorDataFromBytes("linear.input_scale", "F32", nil, f32le(0.125)),
+		st.NewTensorDataFromBytes("linear.input_global_scale", "F32", []int32{1}, f32le(0.25)),
+		st.NewTensorDataFromBytes("other.weight", "U8", []int32{2, 32}, make([]byte, 64)),
+		st.NewTensorDataFromBytes("other.weight_scale", "F8_E4M3", []int32{2, 4}, make([]byte, 8)),
+		st.NewTensorDataFromBytes("other.weight_scale_2", "F32", nil, f32le(0.5)),
+	})
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Classify(inv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Kind != SourcePrequantized || c.Quantize != "" {
+		t.Errorf("mixed classification: %+v", c)
+	}
+	specs, err := Plan(inv, c, defaultQuantPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newCaptureStore()
+	if _, err := WriteBlobs(t.Context(), specs, dir, store); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.blobs) != 2 || blobMetadata(t, store.blobs["other.weight"])["quant_type"] != "nvfp4" {
+		t.Fatalf("wrong blobs: %v", store.names())
+	}
+	blob := store.blobs["linear.weight"]
+	hdr := blobHeader(t, blob)
+	if md := blobMetadata(t, blob); md["quant_type"] != "mxfp8" || md["group_size"] != "32" {
+		t.Fatalf("wrong metadata: %v", md)
+	}
+	if w := hdr["linear.weight"]; w.Dtype != "U32" || !slices.Equal(w.Shape, []int32{2, 16}) {
+		t.Fatal(w)
+	}
+	if s := hdr["linear.weight.scale"]; s.Dtype != "U8" || !slices.Equal(s.Shape, []int32{2, 2}) {
+		t.Fatal(s)
+	}
+	for suffix, want := range map[string][]byte{"": weight, ".scale": {127, 127, 127, 127}, ".global_scale": f32le(0.375)} {
+		if got := readPackedTensorRaw(t, blob, "linear.weight"+suffix); !bytes.Equal(got, want) {
+			t.Fatalf("%s changed: %v", suffix, got)
+		}
+	}
+}
+
+func TestWriteBlobsRejectsNonFiniteScalarFP8(t *testing.T) {
+	for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		dir := t.TempDir()
+		writeConfigJSON(t, dir, `{"architectures":["TestModel"],"quantization_config":{"quant_method":"modelopt"}}`)
+		createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
+			st.NewTensorDataFromBytes("linear.weight", "F8_E4M3", []int32{1, 32}, make([]byte, 32)),
+			st.NewTensorDataFromBytes("linear.weight_scale", "F32", []int32{1}, f32le(float32(value))),
+		})
+		inv, err := ReadInventory(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		specs, err := planPrequantized(inv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := newCaptureStore()
+		if _, err := WriteBlobs(t.Context(), specs, dir, store); err == nil || !strings.Contains(err.Error(), "finite") || len(store.blobs) != 0 {
+			t.Errorf("scale %v: wrote %v, error %v", value, store.names(), err)
+		}
 	}
 }
