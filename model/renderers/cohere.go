@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -32,11 +31,11 @@ func cohereToolJSON(tool api.Tool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	name, err := json.Marshal(tool.Function.Name)
+	name, err := marshalJSON(tool.Function.Name)
 	if err != nil {
 		return "", err
 	}
-	desc, err := json.Marshal(tool.Function.Description)
+	desc, err := marshalJSON(tool.Function.Description)
 	if err != nil {
 		return "", err
 	}

@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -55,7 +54,7 @@ func (r *GLM47Renderer) Render(messages []api.Message, tools []api.Tool, thinkVa
 		sb.WriteString("You are provided with function signatures within <tools></tools> XML tags:\n")
 		sb.WriteString("<tools>\n")
 		for _, tool := range tools {
-			d, _ := json.Marshal(tool)
+			d, _ := marshalJSON(tool)
 			sb.WriteString(formatGLM47ToolJSON(d))
 			sb.WriteString("\n")
 		}
@@ -122,7 +121,7 @@ func renderGLM47ToolArguments(args api.ToolCallFunctionArguments) string {
 		if str, ok := value.(string); ok {
 			valueStr = str
 		} else {
-			jsonBytes, err := json.Marshal(value)
+			jsonBytes, err := marshalJSON(value)
 			if err != nil {
 				valueStr = fmt.Sprintf("%v", value)
 			} else {

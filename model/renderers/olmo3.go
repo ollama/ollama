@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -116,7 +115,7 @@ func (r *Olmo3Renderer) Render(messages []api.Message, tools []api.Tool, _ *api.
 							sb.WriteString(", ")
 						}
 						val, _ := tc.Function.Arguments.Get(key)
-						value, err := json.Marshal(val)
+						value, err := marshalJSON(val)
 						if err != nil {
 							return "", err
 						}
