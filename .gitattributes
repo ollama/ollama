@@ -16,3 +16,4 @@ llama/build-info.cpp linguist-generated
 
 # Unified diff context adds one space before tab-indented Go source.
 harmonyos/*.patch whitespace=-space-before-tab
+harmonyos/ark/*.patch whitespace=-space-before-tab

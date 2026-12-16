@@ -1,0 +1,145 @@
+--- a/entry/src/main/cpp/bridge.cpp
++++ b/entry/src/main/cpp/bridge.cpp
+@@ -1,2 +1,9 @@
++#include <sys/socket.h>
++#include <dlfcn.h>
++#include <memory>
++#include <cstring>
++#include <cstdio>
++#include <poll.h>
++#include <pthread.h>
+ #include <napi/native_api.h>
+ #include <spawn.h>
+@@ -477,5 +484,5 @@
+     return "starting pid=" + std::to_string(pid);
+ }
+-std::string RequestAppStartLocked(const std::string& dir,int corePort) {
++[[maybe_unused]] std::string RequestAppStartLocked(const std::string& dir,int corePort) {
+ #ifdef PICO_ELF_SUPERVISION
+     pico_elf::StartIntent(appDesired,appRunGeneration,appIntentEpoch);
+@@ -484,5 +491,5 @@
+     return StartAppLocked(dir,corePort);
+ }
+-std::string RequestAppStopLocked(const std::string& dir) {
++[[maybe_unused]] std::string RequestAppStopLocked(const std::string& dir) {
+ #ifdef PICO_ELF_SUPERVISION
+     pico_elf::StopIntent(appDesired,appIntentEpoch);
+@@ -494,4 +501,6 @@
+     return stopping ? "stopping" : "stopped";
+ }
++#include "ark_host.inc"
++#include "ark_child.inc"
+ napi_value AppStart(napi_env env, napi_callback_info info) {
+ #ifdef __OHOS__
+@@ -515,5 +524,5 @@
+     if (count == 3) tlsCaDirectory = caDirectory;
+ #endif
+-    return Result(env,RequestAppStartLocked(dir,corePort));
++    return Result(env,ark::begin(dir));
+ }
+ napi_value AppStop(napi_env env, napi_callback_info info) {
+@@ -523,5 +532,6 @@
+     if (!ValidDir(dir)) return Result(env, "error: app directory");
+     std::lock_guard<std::mutex> lock(lifecycleMutex);
+-    return Result(env,RequestAppStopLocked(dir));
++    ark::stop();
++    return Result(env,"stopping");
+ }
+ napi_value AppToken(napi_env env, napi_callback_info info) {
+@@ -535,8 +545,5 @@
+     std::lock_guard<std::mutex> lock(lifecycleMutex);
+ #endif
+-    if (!ValidDir(dir) || OwnedApp(dir) <= 0) return Result(env, "");
+-#ifdef PICO_ELF_SUPERVISION
+-    if(appLifelines.find(OwnedApp(dir))==appLifelines.end())return Result(env,"");
+-#endif
++    if(!ValidDir(dir) || !ark::active(dir))return Result(env,"");
+     std::ifstream in(dir + "/desktop/app-token");
+     std::string token; in >> token;
+@@ -548,4 +555,5 @@
+ // then observe APP proc disappearance (the direct-child reaper owns waitpid).
+ std::string AppShutdownState(const std::string &dir) {
++    if(!ark::drain())return "stopping";
+ #ifdef PICO_ELF_SUPERVISION
+     if(appDrainBlocked||!appLifelines.empty())return "stopping";
+@@ -613,21 +621,12 @@
+             napi_get_value_string_utf8(env, args[1], ticks, sizeof(ticks), &size);
+             if (Unsigned(ticks, expected)) {
+-                const int proc = open(("/proc/" + std::to_string(pid)).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+-                if (proc < 0) {
+-                    if (errno == ENOENT || errno == ESRCH) state = 0;
+-                } else {
+-                    struct stat identity{};
+-                    std::string text; uint64_t actual = 0;
+-                    if (fstat(proc, &identity) == 0 && identity.st_uid == getuid() && ReadProcFile(proc, "stat", text)) {
+-                        if (ParseStartTicks(text, pid, actual)) state = actual == expected ? 1 : 0;
+-                        else {
+-                            const auto end = text.rfind(')');
+-                            if (end != std::string::npos) {
+-                                std::istringstream fields(text.substr(end + 1)); std::string status;
+-                                if ((fields >> status) && (status == "Z" || status == "X")) state = 0;
+-                            }
+-                        }
++                std::lock_guard<std::mutex> lock(lifecycleMutex);
++                state=0;
++                for(const auto &entry:ark::services) {
++                    const auto &service=entry.second;
++                    if(service.pid==pid && service.start==expected && !ark::hungUp(service.control)) {
++                        state=1;
++                        break;
+                     }
+-                    close(proc);
+                 }
+             }
+@@ -639,4 +638,7 @@
+     napi_property_descriptor props[] = {
+         {"processIdentityState", nullptr, ProcessIdentityState, nullptr, nullptr, nullptr, napi_default, nullptr},
++        {"arkNext",nullptr,ark::Next,nullptr,nullptr,nullptr,napi_default,nullptr},
++        {"arkCommit",nullptr,ark::Commit,nullptr,nullptr,nullptr,napi_default,nullptr},
++        {"arkChild",nullptr,ark::Child,nullptr,nullptr,nullptr,napi_default,nullptr},
+         {"start", nullptr, Start, nullptr, nullptr, nullptr, napi_default, nullptr},
+         {"stop", nullptr, Stop, nullptr, nullptr, nullptr, napi_default, nullptr},
+--- a/entry/src/main/cpp/CMakeLists.txt
++++ b/entry/src/main/cpp/CMakeLists.txt
+@@ -7,5 +7,5 @@
+   target_compile_definitions(ollamabridge PRIVATE PICO_ELF_SUPERVISION=1)
+   set(PICO_ELF_SOURCE_PARTS "")
+-  foreach(part bridge.cpp elf_supervision.h storage_permission_audit.cpp storage_permission_audit.h CMakeLists.txt)
++  foreach(part bridge.cpp ark_child.inc ark_host.inc elf_supervision.h storage_permission_audit.cpp storage_permission_audit.h CMakeLists.txt)
+     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${part}")
+     file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${part}" part_sha)
+--- a/entry/src/main/cpp/types/libollamabridge/index.d.ts
++++ b/entry/src/main/cpp/types/libollamabridge/index.d.ts
+@@ -15,2 +15,6 @@
+
+ export const processIdentityState: (pid: number, startTicks: string) => number;
++
++export const arkNext: () => string;
++export const arkCommit: (pid: number) => string;
++export const arkChild: (role: string, dir: string, ca: string, session: string, port: number, control: number, channel: number) => string;
+--- a/entry/src/main/ets/services/AppRuntime.ets
++++ b/entry/src/main/ets/services/AppRuntime.ets
+@@ -1,2 +1,3 @@
++import { ArkRuntime } from './ArkRuntime';
+ import { common } from '@kit.AbilityKit';
+ import preferences from '@ohos.data.preferences';
+@@ -73,5 +74,5 @@
+       AppRuntime.recordObserver('ready');
+     } catch (_) {
+-      if (AppRuntime.desired) {
++      if (AppRuntime.desired && !(AppStorage.get<string>('serviceStatus') || '').startsWith('failed:')) {
+         AppStorage.setOrCreate('serviceStatus', 'recovering');
+         AppRuntime.recordObserver('recovering');
+@@ -125,5 +126,5 @@
+         AppRuntime.task = true;
+       }
+-      const result = bridge.appStart(AppRuntime.context.filesDir, AppRuntime.port, AppRuntime.systemCaDirectory);
++      const result = await ArkRuntime.begin(AppRuntime.context.filesDir, AppRuntime.port, AppRuntime.systemCaDirectory);
+       if (result.startsWith('error:')) throw new Error(result);
+       // APP readiness is independent of core readiness: users must still be
+@@ -159,4 +160,5 @@
+     InferenceAdmission.setAccepting(false);
+     if (AppRuntime.starting) { try { await AppRuntime.starting; } catch (_) {} }
++    ArkRuntime.drain();
+     const appResult = bridge.appStop(AppRuntime.context.filesDir);
+     if (appResult.startsWith('error:')) throw new Error(appResult);

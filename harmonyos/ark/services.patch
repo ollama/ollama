@@ -1,0 +1,81 @@
+--- a/app/cmd/harmony/main.go
++++ b/app/cmd/harmony/main.go
+@@ -126,5 +126,5 @@
+ 	}
+ 	// Same private database/onboarding location as the CLI's read-only lookup.
+-	database := &store.Store{}
++	database := &store.Store{DBPath: filepath.Join(os.Getenv("HOME"), ".ollama", "db.sqlite")}
+ 	defer database.Close()
+ 	ensureHarmonyInitialSettings(database)
+--- a/app/cmd/harmony/runtime_layout_exec_harmony.go
++++ b/app/cmd/harmony/runtime_layout_exec_harmony.go
+@@ -1,3 +1,3 @@
+-//go:build harmonyos
++//go:build harmonyos && !harmony_ark
+
+ package main
+--- a/llm/qwen4_x90_harmony.go
++++ b/llm/qwen4_x90_harmony.go
+@@ -51,9 +51,5 @@
+
+ func x90Executable(numCtx int) (string, int, error) {
+-	self, err := os.Executable()
+-	if err != nil {
+-		return "", 0, err
+-	}
+-	return x90BundledExecutable(self, numCtx)
++	return arkX90Library(numCtx)
+ }
+
+@@ -91,22 +87,9 @@
+ 		}
+ 	}
+-	exe, capacity, err := x90Executable(numCtx)
+-	if err != nil {
+-		return nil, err
+-	}
+-	cmd := exec.Command(exe, "--model", first, "--split", shards[0])
+-	// Inherit the core's process group for service shutdown. The runner only
+-	// needs its runtime libraries and local process environment.
+-	dir := filepath.Dir(exe)
+-	cmd.Env = []string{"LD_LIBRARY_PATH=" + strings.Join([]string{dir, filepath.Dir(dir)}, ":")}
+-	for _, k := range []string{"HOME", "TMPDIR", "LANG", "LC_ALL"} {
+-		if v, ok := os.LookupEnv(k); ok {
+-			cmd.Env = append(cmd.Env, k+"="+v)
+-		}
+-	}
+-	return startX90(first, capacity, cmd)
++	return startArkX90(first, shards[0], numCtx)
+ }
+
+ type x90Server struct {
++	arkPID    int
+ 	path      string
+ 	capacity  int
+@@ -162,7 +145,12 @@
+ }
+
+-func (s *x90Server) ModelPath() string                              { return s.path }
+-func (s *x90Server) ContextLength() int                             { return s.capacity }
+-func (s *x90Server) Pid() int                                       { return s.cmd.Process.Pid }
++func (s *x90Server) ModelPath() string  { return s.path }
++func (s *x90Server) ContextLength() int { return s.capacity }
++func (s *x90Server) Pid() int {
++	if s.arkPID > 0 {
++		return s.arkPID
++	}
++	return s.cmd.Process.Pid
++}
+ func (s *x90Server) GetPort() int                                   { return 0 }
+ func (s *x90Server) GetDeviceInfos(context.Context) []ml.DeviceInfo { return nil }
+@@ -218,5 +206,9 @@
+ func (s *x90Server) abort() {
+ 	s.stopped.Store(true)
+-	_ = s.cmd.Process.Kill()
++	if s.arkPID > 0 {
++		_ = s.in.Close()
++	} else if s.cmd != nil {
++		_ = s.cmd.Process.Kill()
++	}
+ 	_ = s.out.Close()
+ }

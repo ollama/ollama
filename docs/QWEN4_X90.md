@@ -4,6 +4,22 @@
 可用磁盘空间，另为应用、系统和其他模型留出余量。长上下文需要更多可用内存。
 本机运行文本对话，无需另起推理服务器。
 
+## 在鸿蒙 PC 上双击安装
+
+适用于支持[华为本地安装](https://developer.huawei.com/consumer/cn/doc/doccenter-getting-started/local-app-install)
+的鸿蒙 PC。已在系统 7.0.0.136 的麒麟 X90 真机测试。
+
+1. 在 [GitHub Releases](https://github.com/hkrc-agents/ho-ollama/releases) 中选择
+   **X90 本地安装版**。下载 `Ollama-X90.app.zip` 和同页的 `SHA256SUMS.txt`。
+2. 在鸿蒙电脑上解压，核对文件校验值，双击 `Ollama-X90.app`，确认系统安装提示。
+   安装包已使用 Developer ID 签名，使用者无需自行签名。
+3. 打开 Ollama，展开左上角侧栏，进入 **Models**，按下方步骤下载 35B。
+
+此版本仅包含 Qwen4 35B 的本地文本推理服务，使用应用私有目录。如果需要其他模型、
+命令行程序或自选存储目录，请使用 HDC 版本。两版的包名相同，签名不同。
+已经使用其中一版的电脑请沿用同一分发渠道升级。跨渠道覆盖可能失败，直接卸载会丢失
+模型和会话，请先备份。
+
 ## 通过 USB 安装 HDC 调试预览版
 
 ### 已有适用于目标设备的签名包
@@ -41,7 +57,7 @@ hdc install -r Ollama-X90.hap
 ## 在鸿蒙 PC 上下载模型
 
 1. 打开 Ollama，进入 **Models**，在 **Qwen4 35B A3B** 卡片点击 **Download**。
-   也可以在模型输入框填写 `qwen4:35b`。安装包不包含模型权重。
+   HDC 版也可以在模型输入框填写 `qwen4:35b`。安装包不包含模型权重。
 2. 下载期间请保留 Models 页面，等待两片 GGUF 全部下载并通过 SHA-256 校验。
    如果切换页面或网络中断导致下载暂停，请回到 Models 页面点 **Resume download**。
    客户端会检查已下载的部分并从断点继续。
@@ -82,7 +98,8 @@ hdc install -r Ollama-X90.hap
 
 ## 构建
 
-按[整包构建说明](BUILD_KIRIN_NPU_HAP.md)准备 ARM64 release 构建。
+本地安装版的构建与验收请看 [ArkTS 子进程构建说明](../harmonyos/ark/README.md)。
+下方为 HDC 版构建步骤。按[整包构建说明](BUILD_KIRIN_NPU_HAP.md)准备 ARM64 release 构建。
 在原有 `--kirin-npu-plugin` 参数外，给
 `harmonyos/tools/build_kirin_npu_hap.sh` 传入
 `--qwen4-x90-dir "$VERIFIED_WORKERS"`。目录中应有配套的

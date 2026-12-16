@@ -1,0 +1,110 @@
+--- a/server/kirin_npu_prepack_harmony.go
++++ b/server/kirin_npu_prepack_harmony.go
+@@ -403,5 +403,5 @@
+ func mergeKirinNPUModelRecommendations(recs []api.ModelRecommendation) []api.ModelRecommendation {
+ 	if qwen4X90Available() {
+-		recs = recommendQwen4X90(recs)
++		return recommendQwen4X90(nil)
+ 	}
+ 	if !hasKirinNPUPluginBinary() {
+--- a/server/images.go
++++ b/server/images.go
+@@ -1156,4 +1156,9 @@
+ 	defer func() { finishPull(pullErr) }()
+ 	n := model.ParseName(name)
++	// This installer only includes the X90 pair. Never fall back to
++	// another registry or download a model without an installed runner.
++	if !n.EqualFold(model.ParseName(qwen4X90Name)) || !qwen4X90Available() {
++		return fmt.Errorf("this X90 installer supports only qwen4:35b with both local workers installed")
++	}
+
+ 	// build deleteMap to prune unused layers
+--- a/app/ui/app/src/components/Settings.tsx
++++ b/app/ui/app/src/components/Settings.tsx
+@@ -1,5 +1,4 @@
+ import { HarmonyLoginStartup } from "@/lib/login-startup";
+ import { HarmonyServices } from "@/lib/services";
+-import { HarmonyModelStorage } from "@/lib/model-storage";
+ import { useEffect, useState, useCallback, useRef } from "react";
+ import { Switch } from "@/components/ui/switch";
+@@ -499,5 +498,4 @@
+           {isHarmonyOS && <HarmonyLoginStartup />}
+           {isHarmonyOS && <HarmonyServices />}
+-          {isHarmonyOS && <HarmonyModelStorage />}
+           {/* Connect Ollama Account */}
+           <div className="overflow-hidden rounded-xl bg-white dark:bg-neutral-800">
+--- a/app/ui/app/src/lib/services.tsx
++++ b/app/ui/app/src/lib/services.tsx
+@@ -40,5 +40,5 @@
+   return <details aria-label="Inference service" className="rounded-xl bg-white dark:bg-neutral-800 p-4 space-y-4">
+     <summary className="cursor-pointer font-medium dark:text-white">Inference service</summary>
+-    <p className="text-sm text-neutral-500">Ollama manages local model loading and hardware acceleration over loopback TCP. Standalone llama.cpp tools (llama-server, llama-cli, llama-bench, llama-quantize) can be run directly from the command line.</p>
++    <p className="text-sm text-neutral-500">Qwen4 35B runs locally on Kirin X90. Models and chats are stored in the private app folder.</p>
+     <div className="space-y-2">
+       <div className="flex items-center justify-between gap-4 dark:text-white">
+--- a/app/ui/app/src/hooks/useModels.ts
++++ b/app/ui/app/src/hooks/useModels.ts
+@@ -22,6 +22,6 @@
+
+   const allModels = useMemo(() => {
+-    const local = localQuery.data || [];
+-    const featured = (recommendations || []).map((r) => r.model);
++    const local = (localQuery.data || []).filter((m) => m.model === "qwen4:35b");
++    const featured = (recommendations || []).filter((r) => r.model === "qwen4:35b").map((r) => r.model);
+     const featuredSet = new Set(featured);
+
+--- a/app/ui/app/src/routes/models.tsx
++++ b/app/ui/app/src/routes/models.tsx
+@@ -11,4 +11,6 @@
+ import { importGGUF } from "@/lib/model-import";
+ import { HarmonyModelExport } from "@/lib/model-export";
++
++const x90Only = true;
+
+ function normalizeModelName(name: string) {
+@@ -114,5 +116,5 @@
+       }
+     } catch (e) {
+-      if (controller.signal.aborted) setDownloadStatus("Download cancelled; downloaded data is retained by Ollama for retry.");
++      if (controller.signal.aborted) setDownloadStatus("Download paused. Resume to keep the data already saved.");
+       else { setError(String(e)); setDownloadStatus("Download failed"); }
+     } finally {
+@@ -175,5 +177,5 @@
+     <div className="flex-1 overflow-y-auto p-6 space-y-4">
+       <div className="flex items-center justify-between">
+-        <p className="text-sm text-neutral-500">Downloaded models managed by Ollama</p>
++        <p className="text-sm text-neutral-500">Kirin X90 · Qwen4 35B text chat</p>
+         <Button color="white" onClick={() => void query.refetch()} disabled={!!busy}>Refresh</Button>
+       </div>
+@@ -187,4 +189,8 @@
+           disabled={!!busy} onClick={() => void pull(qwen4.model)}>Download</Button>
+       </section>}
++      {download.current && <Button color="white" type="button"
++        onClick={() => download.current?.abort()}>Pause download</Button>}
++      {downloadStatus && <p role="status" className="text-sm dark:text-white">{downloadStatus}</p>}
++      {!x90Only && <>
+       <form className="space-y-2" onSubmit={event => { event.preventDefault(); void pull(); }}>
+         <label htmlFor="download-model" className="text-sm dark:text-white">Download an Ollama model</label>
+@@ -210,4 +216,5 @@
+         {importStatus && <p role="status" className="text-sm dark:text-white">{importStatus}</p>}
+       </section>
++      </>}
+       {query.data?.importIssues?.map(issue => <section key={issue.file} className="space-y-2">
+         <p role="alert" className="text-sm text-red-600">Import record {issue.file}: {issue.error}</p>
+@@ -253,6 +260,7 @@
+         </section>;
+       })}
+-      {query.data?.models.length === 0 && <p>No downloaded models. Download one above or use the original Ollama CLI through HDC to import a model.</p>}
+-      {query.data?.models.map(model => <section key={model.name}
++      {query.data?.models.length === 0 && !offerQwen4 && query.data.downloads.length === 0 &&
++        <p role="status">Waiting for the local Qwen4 service. Check its status in Settings.</p>}
++      {query.data?.models.filter(m => m.name === "qwen4:35b").map(model => <section key={model.name}
+         className="rounded-xl border border-neutral-200 dark:border-neutral-700 p-4 space-y-3">
+         <h2 className="text-base font-medium dark:text-white flex items-center gap-1.5">
+@@ -282,5 +290,5 @@
+             onClick={() => setConfirm(model.name)}>Delete</Button>
+         </div>
+-        <HarmonyModelExport model={model.name} disabled={!!busy} />
++        {!x90Only && <HarmonyModelExport model={model.name} disabled={!!busy} />}
+         {confirm === model.name && <div role="dialog" aria-label={"Confirm deletion of " + model.name}
+           className="rounded-lg bg-neutral-100 dark:bg-neutral-800 p-3 space-y-2">

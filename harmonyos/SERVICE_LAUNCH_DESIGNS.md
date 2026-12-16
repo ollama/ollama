@@ -1,5 +1,10 @@
 # HarmonyOS service launch designs
 
+The [X90 text-only local installer](ark/README.md) uses
+`childProcessManager.startArkChildProcess` to run the desktop, core and one
+model worker in dedicated processes. Only this separate build applies the
+adapters in `ark/`. No HNP or external executable is launched by this path.
+
 The current CPU build uses executable processes. An earlier experiment used
 HAP-managed native-child shared libraries. Both designs have to supervise APP,
 core, inference runner and independent server lifetimes, with explicit

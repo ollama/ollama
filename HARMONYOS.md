@@ -13,7 +13,7 @@ Keep generic fixes separate from downstream product work when preparing future u
 [Supported build paths](harmonyos/STATUS.md)
 
 See [HarmonyOS service launch designs](harmonyos/SERVICE_LAUNCH_DESIGNS.md) for the
-maintained executable path and the earlier HAP-managed native-child experiment.
+maintained HNP path and the [X90 local installer](harmonyos/ark/README.md).
 
 ## Dependencies
 

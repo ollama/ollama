@@ -27,6 +27,7 @@ jobs:
       - name: Test request middleware and lease protocol
         run: |
           go test -race ./harmonyos/go/admission
+          go test -race -tags harmonyos,harmony_ark ./harmonyos/ark/go/internal/harmonychild
           CGO_ENABLED=0 go test -tags harmonyos server/inference_admission_harmony.go server/inference_admission_harmony_test.go
       - name: Test portable build and lifecycle contracts
         env:
