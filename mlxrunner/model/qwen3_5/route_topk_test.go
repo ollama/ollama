@@ -13,8 +13,8 @@ import (
 // softmax weights.
 func TestRouteSoftmaxTopKMatchesGraph(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		const experts, topK = 256, 8
 		for _, rows := range []int{1, 8, 33} {
@@ -64,8 +64,8 @@ func TestRouteSoftmaxTopKMatchesGraph(t *testing.T) {
 // the routed set and a swapped pair changes the accumulation order.
 func TestRouteSoftmaxTopKRankOrder(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		const topK = 8
 		for _, experts := range []int{256, 200, 32, 8} {

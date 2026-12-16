@@ -14,8 +14,8 @@ import (
 // is a permutation, and each slot's activation row is the route's own row.
 func TestMoERouteScatterMatchesSort(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		const rows, topK, experts, hidden = 2048, 8, 256, 128
 		ids := make([]int32, rows*topK)
@@ -92,8 +92,8 @@ func TestMoERouteScatterMatchesSort(t *testing.T) {
 // TestMoERouteScatterDeclines checks the shape gate.
 func TestMoERouteScatterDeclines(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		indices := mlx.FromValues([]int32{0, 1, 2, 3}, 2, 2)
 		x := mlx.Zeros(mlx.DTypeBFloat16, 2, 12)
@@ -110,8 +110,8 @@ func TestMoERouteScatterDeclines(t *testing.T) {
 // the model actually runs.
 func TestMoERouteScatterEngagesAtModelWidth(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		const rows, topK, experts, hidden = 2048, 8, 256, 2048
 		ids := make([]int32, rows*topK)
@@ -131,6 +131,74 @@ func TestMoERouteScatterEngagesAtModelWidth(t *testing.T) {
 			slot := int(slot32)
 			if slot < 0 || slot >= rows*topK || seen[slot] {
 				t.Fatalf("route %d maps to bad slot %d", route, slot)
+			}
+			seen[slot] = true
+		}
+	})
+}
+
+// TestMoERouteScatterStridedAndWideGrid checks non-contiguous activation views
+// (strided rows) and route counts exceeding CUDA's 65535 gridDim.y limit.
+func TestMoERouteScatterStridedAndWideGrid(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
+		}
+		// Strided slices of x along the inner dimension (non-unit row stride).
+		// On CUDA, also cover an offset not aligned to 16 bytes (uint4 fallback).
+		const rows, topK, experts, hidden = 16, 4, 32, 24
+		full := testPattern(rows, hidden+16, 0.3)
+		ids := make([]int32, rows*topK)
+		for i := range ids {
+			ids[i] = int32((i*5 + 3) % experts)
+		}
+		indices := mlx.FromValues(ids, rows, topK)
+		offsets := []int{8}
+		if mlx.CUDAIsAvailable() {
+			offsets = append(offsets, 1)
+		}
+		for _, off := range offsets {
+			xView := full.Slice(mlx.Slice(), mlx.Slice(off, off+hidden))
+			mlx.Eval(full, xView, indices)
+
+			xSorted, idsSorted, slots := MoERouteScatter(xView, indices, topK, experts)
+			if xSorted == nil {
+				t.Fatalf("scatter declined a strided view (offset %d)", off)
+			}
+			mlx.Eval(xSorted, idsSorted, slots)
+			xv := xView.AsType(mlx.DTypeFloat32).Floats()
+			xsv := xSorted.AsType(mlx.DTypeFloat32).Floats()
+			slotv := slots.Ints()
+			for route, slot32 := range slotv {
+				slot := int(slot32)
+				row := route / topK
+				for d := range hidden {
+					if xsv[slot*hidden+d] != xv[row*hidden+d] {
+						t.Fatalf("offset %d strided slot %d dim %d = %v, want %v", off, slot, d, xsv[slot*hidden+d], xv[row*hidden+d])
+					}
+				}
+			}
+		}
+
+		// Exceed CUDA's 65535 gridDim.y cap (8192 * 8 = 65536 routes).
+		const wideRows, wideTopK, wideExperts, wideHidden = 8192, 8, 256, 16
+		wideIDs := make([]int32, wideRows*wideTopK)
+		for i := range wideIDs {
+			wideIDs[i] = int32((i*7 + i/13) % wideExperts)
+		}
+		wideIdx := mlx.FromValues(wideIDs, wideRows, wideTopK)
+		wideX := testPattern(wideRows, wideHidden, 0.3)
+		mlx.Eval(wideIdx, wideX)
+		wxs, wids, wslots := MoERouteScatter(wideX, wideIdx, wideTopK, wideExperts)
+		if wxs == nil {
+			t.Fatal("scatter declined 65536 routes")
+		}
+		mlx.Eval(wxs, wids, wslots)
+		seen := make([]bool, wideRows*wideTopK)
+		for route, slot32 := range wslots.Ints() {
+			slot := int(slot32)
+			if slot < 0 || slot >= wideRows*wideTopK || seen[slot] {
+				t.Fatalf("wide route %d maps to bad slot %d", route, slot)
 			}
 			seen[slot] = true
 		}

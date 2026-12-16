@@ -1,6 +1,8 @@
 package qwen3_5
 
 import (
+	"math"
+
 	"github.com/ollama/ollama/mlx"
 )
 
@@ -23,15 +25,15 @@ import (
 // activations every route of a row reads. It returns the expert-major
 // activation [rows*topK, hidden], the expert-major ids [rows*topK, 1]
 // int32, and the slot map [rows*topK] int32 (route position -> expert-major
-// slot), or nils when the Metal kernels cannot take the shape.
+// slot), or nils when no GPU kernel can take the shape.
 func MoERouteScatter(x, indices *mlx.Array, topK, experts int) (xSorted, idsSorted, slots *mlx.Array) {
-	if !mlx.MetalIsAvailable() || indices.NumDims() != 2 || x.NumDims() != 2 ||
+	if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) || indices.NumDims() != 2 || x.NumDims() != 2 ||
 		x.DType() != mlx.DTypeBFloat16 || topK < 1 || experts < 1 || experts > 256 ||
 		(indices.DType() != mlx.DTypeUint32 && indices.DType() != mlx.DTypeInt32) {
 		return nil, nil, nil
 	}
 	routes := indices.Dim(0) * indices.Dim(1)
-	if x.Dim(0)*topK != routes || routes < 1 || x.Dim(1)%8 != 0 {
+	if x.Dim(0)*topK != routes || routes < 1 || routes > math.MaxInt32/256 || x.Dim(1)%8 != 0 {
 		return nil, nil, nil
 	}
 	ids := indices
@@ -40,21 +42,20 @@ func MoERouteScatter(x, indices *mlx.Array, topK, experts int) (xSorted, idsSort
 	}
 	// The histogram: per-expert counts and their prefix, plus the zeroed
 	// per-expert cursors the scatter's atomics advance.
-	counts, ok := moeRouteCountKernel.ApplyMetal(mlx.KernelLaunch{
+	counts := moeRouteCountKernel.Run(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{ids, mlx.FromValue(experts)},
 		Outputs: []mlx.KernelOutput{
 			{Name: "offsets", Shape: []int32{int32(experts + 1)}, DType: mlx.DTypeInt32},
 			{Name: "cursor", Shape: []int32{int32(experts)}, DType: mlx.DTypeInt32},
 		},
-		ZeroOutputs: true,
 		Grid:        [3]int{256, 1, 1},
 		ThreadGroup: [3]int{256, 1, 1},
 	})
-	if !ok {
+	if counts[0] == nil {
 		return nil, nil, nil
 	}
 	hidden := x.Dim(1)
-	out, ok := moeRouteScatterKernel.ApplyMetal(mlx.KernelLaunch{
+	out := moeRouteScatterKernel.Run(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{
 			x, ids, counts[0], counts[1],
 			mlx.FromValue(experts), mlx.FromValue(topK),
@@ -65,10 +66,11 @@ func MoERouteScatter(x, indices *mlx.Array, topK, experts int) (xSorted, idsSort
 			{Name: "ids_sorted", Shape: []int32{int32(routes), 1}, DType: mlx.DTypeInt32},
 			{Name: "slots", Shape: []int32{int32(routes)}, DType: mlx.DTypeInt32},
 		},
-		Grid:        [3]int{256, routes, 1},
+		// One axis avoids CUDA's 65535 grid-height limit on long prompts.
+		Grid:        [3]int{256 * routes, 1, 1},
 		ThreadGroup: [3]int{256, 1, 1},
 	})
-	if !ok {
+	if out[0] == nil {
 		return nil, nil, nil
 	}
 	return out[0], out[1], out[2]
@@ -78,8 +80,9 @@ var moeRouteCountKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "qwen3_5_moe_route_count",
 	Inputs:  []string{"ids", "Experts"},
 	Outputs: []string{"offsets", "cursor"},
-	// ZeroOutputs clears both, so the kernel only counts and prefixes; the
-	// ids arrive contiguous (the router materializes them).
+	// The kernel writes every element of offsets[0..experts] and
+	// cursor[0..experts-1]; the ids arrive contiguous (the router materializes
+	// them).
 	Metal: mlx.KernelSource{Source: `
 using namespace metal;
 
@@ -110,6 +113,32 @@ if (tid == 0) {
     offsets[experts] = running;
 }
 `},
+	CUDA: mlx.KernelSource{Source: `
+const unsigned int tid = threadIdx.x;
+const int experts = *Experts;
+const unsigned int count = static_cast<unsigned int>(ids_shape[0]) * static_cast<unsigned int>(ids_shape[1]);
+
+__shared__ unsigned int hist[256];
+hist[tid] = 0u;
+__syncthreads();
+for (unsigned int at = tid; at < count; at += 256u) {
+    const int expert = ids[at];
+    if (expert >= 0 && expert < experts) {
+        atomicAdd(&hist[expert], 1u);
+    }
+}
+__syncthreads();
+if (tid == 0u) {
+    int running = 0;
+    for (int e = 0; e < experts; ++e) {
+        offsets[e] = running;
+        cursor[e] = 0;
+        running += static_cast<int>(hist[e]);
+    }
+    offsets[experts] = running;
+}
+`},
+	Fallback: func(mlx.KernelLaunch) []*mlx.Array { return make([]*mlx.Array, 2) },
 })
 
 var moeRouteScatterKernel = mlx.NewKernel(mlx.KernelSpec{
@@ -124,7 +153,7 @@ using namespace metal;
 // atomic, then the group copies the route's activation row to its slot.
 // A route reads the row its (row, k) position names, so the caller hands
 // over the unduplicated activations.
-const uint route = threadgroup_position_in_grid.y;
+const uint route = threadgroup_position_in_grid.x;
 const uint tid = thread_index_in_threadgroup;
 const int experts = int(Experts);
 const int topK = int(TopK);
@@ -161,4 +190,50 @@ for (uint c = tid; c < chunks; c += 256) {
     dst[c] = src[c];
 }
 `},
+	CUDA: mlx.KernelSource{Source: `
+const unsigned int route = blockIdx.x;
+const unsigned int tid = threadIdx.x;
+const int experts = *Experts;
+const int topK = *TopK;
+
+const unsigned int row = route / static_cast<unsigned int>(topK);
+const unsigned int k = route - row * static_cast<unsigned int>(topK);
+const int expert = ids[static_cast<size_t>(row) * ids_strides[0] + static_cast<size_t>(k) * ids_strides[1]];
+
+__shared__ int taken;
+if (tid == 0u) {
+    taken = (expert >= 0 && expert < experts)
+        ? offsets[expert] + atomicAdd(const_cast<int*>(cursor) + expert, 1)
+        : -1;
+}
+__syncthreads();
+const int slot = taken;
+if (tid == 0u) {
+    slots[route] = slot;
+    if (slot >= 0) {
+        ids_sorted[slot] = expert;
+    }
+}
+if (slot < 0) {
+    return;
+}
+
+const auto* src_row = x + static_cast<size_t>(row) * x_strides[0];
+auto* dst_row = x_sorted + static_cast<size_t>(slot) * Hidden;
+if (x_strides[1] == 1 &&
+    ((reinterpret_cast<uintptr_t>(src_row) | reinterpret_cast<uintptr_t>(dst_row)) & 15u) == 0u) {
+    const unsigned int chunks = static_cast<unsigned int>(Hidden) * 2u / 16u;
+    const uint4* src = reinterpret_cast<const uint4*>(src_row);
+    uint4* dst = reinterpret_cast<uint4*>(dst_row);
+    for (unsigned int c = tid; c < chunks; c += 256u) {
+        dst[c] = src[c];
+    }
+} else {
+    const int64_t col_stride = x_strides[1];
+    for (unsigned int j = tid; j < static_cast<unsigned int>(Hidden); j += 256u) {
+        dst_row[j] = src_row[static_cast<size_t>(j) * col_stride];
+    }
+}
+`},
+	Fallback: func(mlx.KernelLaunch) []*mlx.Array { return make([]*mlx.Array, 3) },
 })
