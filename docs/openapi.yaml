@@ -3132,7 +3132,7 @@ paths:
       operationId: openaiCreateSpeech
       x-mint:
         content: |
-          The response streams binary audio. The curl example saves the default WAV response to `speech.wav`. If generation fails after audio starts, the connection closes and the output may be incomplete.
+          Audio streams as the model generates it. If generation fails midstream, the saved file may be incomplete.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-speech
@@ -3182,9 +3182,9 @@ paths:
       operationId: openaiCreateTranscription
       x-mint:
         content: |
-          Long recordings are split into pieces based on the model's clip limit.
+          Ollama splits recordings that exceed the model's clip limit.
 
-          With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object and ends without a done event.
+          With `stream=true`, Ollama sends a `transcript.text.delta` event whenever a clip produces text. On success, `transcript.text.done` contains the full transcript. If the stream fails after it starts, Ollama sends an OpenAI-style `error` object and ends the stream.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-transcriptions
@@ -3219,9 +3219,9 @@ paths:
       operationId: openaiCreateTranslation
       x-mint:
         content: |
-          The target language defaults to English. Set `to_language` to choose another language.
+          Translations default to English. Set `to_language` to translate into another language.
 
-          The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
+          Translations use the same response formats and streaming events as [audio transcriptions](/api/audio-transcriptions). In a non-streaming `verbose_json` response, `task` is `translate` and `language` is the output language.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-translations
