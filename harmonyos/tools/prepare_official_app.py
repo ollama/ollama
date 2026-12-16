@@ -124,6 +124,8 @@ def main():
     shutil.copyfile(ADAPTER/"ui/useSelectedModel.test.tsx", source/"app/ui/app/src/hooks/useSelectedModel.test.tsx")
     shutil.copyfile(ADAPTER/"ui/useSettings.test.tsx", source/"app/ui/app/src/hooks/useSettings.test.tsx")
     shutil.copyfile(ADAPTER/"ui/ModelPicker.npu.test.tsx", source/"app/ui/app/src/components/ModelPicker.npu.test.tsx")
+    for name in ("ModelLoadDialog.tsx", "ModelLoadDialog.test.tsx"):
+        shutil.copyfile(ADAPTER/"ui"/name, source/"app/ui/app/src/components"/name)
     selected_model_sync_patch = ADAPTER/"ui-selected-model-sync.patch"
     if subprocess.run(["git", "apply", "--unidiff-zero", "--recount", "--reverse", "--check", str(selected_model_sync_patch)], cwd=source, capture_output=True).returncode != 0:
         subprocess.run(["git", "apply", "--unidiff-zero", "--recount", "--check", str(selected_model_sync_patch)], cwd=source, check=True)

@@ -1,5 +1,6 @@
 import Logo from "@/components/Logo";
 import { ModelPicker } from "@/components/ModelPicker";
+import { useModelLoadDialog } from "@/components/ModelLoadDialog";
 import { WebSearchButton } from "@/components/WebSearchButton";
 import { ImageThumbnail } from "@/components/ImageThumbnail";
 import { isImageFile } from "@/utils/imageUtils";
@@ -113,6 +114,7 @@ function ChatForm({
   const cancelMessage = useCancelMessage();
   const isDownloading = isDownloadingModel;
   const { selectedModel } = useSelectedModel();
+  const modelLoad = useModelLoadDialog(selectedModel, chatId, message);
   const hasVisionCapability = useHasVisionCapability(selectedModel?.model);
   const { isAuthenticated, isLoading: isLoadingUser } = useUser();
   const [loginPromptFeature, setLoginPromptFeature] = useState<
@@ -373,6 +375,7 @@ function ChatForm({
 
   // Global keyboard and paste event handlers
   useEffect(() => {
+    if (modelLoad.busy) return;
     const focusTextareaIfAppropriate = (target: HTMLElement) => {
       if (
         !textareaRef.current ||
@@ -466,7 +469,7 @@ function ChatForm({
       window.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("paste", handlePaste);
     };
-  }, [isStreaming, editingMessage, onCancelEdit, navigateToNextElement]);
+  }, [isStreaming, editingMessage, onCancelEdit, navigateToNextElement, modelLoad.busy]);
 
   const handleSubmit = async () => {
     if (!message.content.trim() || isStreaming || isDownloading) return;
@@ -479,6 +482,8 @@ function ChatForm({
     if (shouldShowLoginBanner) {
       return;
     }
+
+    if (modelLoad.local && !(await modelLoad.prepare())) return;
 
     // Prepare attachments for submission, excluding unsupported images
     const attachmentsToSend: FileAttachment[] = message.attachments
@@ -692,6 +697,7 @@ function ChatForm({
   };
   return (
     <div className={`pb-3 px-3 ${hasMessages ? "mt-auto" : "my-auto"}`}>
+      {modelLoad.dialog}
       {chatId === "new" && <Logo />}
 
       {shouldShowLoginBanner && (
@@ -861,6 +867,7 @@ function ChatForm({
             value={message.content}
             onChange={handleTextareaChange}
             placeholder="Send a message"
+            readOnly={modelLoad.busy}
             disabled={isDisabled}
             className={`allow-context-menu w-full overflow-y-auto text-neutral-700 outline-none resize-none border-none bg-transparent dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 min-h-[24px] leading-6 transition-opacity duration-300 ${
               editingMessage ? "animate-fade-in" : ""
@@ -955,7 +962,7 @@ function ChatForm({
               chatId={chatId}
               onModelSelect={focusChatFormInput}
               onEscape={focusChatFormInput}
-              isDisabled={isDisabled}
+              isDisabled={isDisabled || modelLoad.busy}
               onDropdownToggle={handleModelPickerDropdownToggle}
             />
             <button
@@ -967,6 +974,7 @@ function ChatForm({
                 !isStreaming &&
                 !isDownloading &&
                 (!message.content.trim() ||
+                  modelLoad.busy ||
                   shouldShowLoginBanner ||
                   (cloudDisabled && selectedModel?.isCloud()) ||
                   message.fileErrors.length > 0)
