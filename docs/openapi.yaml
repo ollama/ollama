@@ -1276,18 +1276,18 @@ components:
                 description: Defer loading on clients and deployments that support client-side tool search
         thinking:
           type: object
-          description: "Control extended thinking for supported models. On the local server, enabled and disabled take precedence over output_config.effort."
+          description: "Control extended thinking for supported models. With `enabled`, the local server honors `output_config.effort` if the model supports that effort and it keeps thinking on. With `disabled`, the local server applies the model's disabled thinking behavior regardless of `output_config.effort`."
           properties:
             type:
               type: string
-              description: "Use adaptive to follow output_config.effort or the model default. Use enabled or disabled for explicit control."
+              description: "Use `adaptive` to follow `output_config.effort` or the model default. Use `enabled` or `disabled` to turn thinking on or off."
               enum: [enabled, disabled, adaptive]
             budget_tokens:
               type: integer
               description: Accepted for compatibility. The local server does not enforce this budget.
         output_config:
           type: object
-          description: "Set the model's reasoning effort through the effort field. When thinking is explicitly enabled or disabled, that setting takes precedence on the local server."
+          description: "Set the model's reasoning effort through `effort`."
           properties:
             effort:
               type: string
@@ -2496,12 +2496,7 @@ paths:
   /v1/messages:
     post:
       summary: Create a message
-      description: |
-        Generate a message with the Anthropic-compatible API. The local server accepts unauthenticated
-        requests. Direct cloud requests require an Ollama API key in the bearer or x-api-key header.
-        See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Generate a message with the Anthropic-compatible API."
       operationId: anthropicCreateMessage
       servers:
         - url: http://localhost:11434
@@ -2515,15 +2510,55 @@ paths:
       parameters:
         - name: anthropic-version
           in: header
-          description: Anthropic API version. Use `2023-06-01` for hosted requests.
+          description: "Anthropic API version. Use `2023-06-01` when calling `https://ollama.com/v1/messages` directly."
           schema:
             type: string
           example: "2023-06-01"
       x-mint:
+        content: |
+          The local server requires no API key. Direct calls to `https://ollama.com` require an Ollama API key in the bearer or `x-api-key` header.
+
+          See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/anthropic-messages
         metadata:
           title: Create an Anthropic message
           sidebarTitle: /v1/messages
+      x-codeSamples:
+        - lang: bash
+          label: "Local message"
+          source: |
+            curl http://localhost:11434/v1/messages \
+              -H 'anthropic-version: 2023-06-01' \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "max_tokens": 128,
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Say hello in one sentence."
+                }
+              ]
+            }'
+        - lang: bash
+          label: "Cloud message"
+          source: |
+            curl https://ollama.com/v1/messages \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'anthropic-version: 2023-06-01' \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "max_tokens": 128,
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Say hello in one sentence."
+                }
+              ]
+            }'
       requestBody:
         required: true
         content:
