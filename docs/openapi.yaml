@@ -489,6 +489,9 @@ components:
                   tool_call_id:
                     type: string
                     description: "ID of the assistant tool call answered by this tool message."
+            max_completion_tokens:
+              type: [integer, "null"]
+              description: "Maximum number of generated tokens, including reasoning. A positive value takes precedence over `max_tokens`. Otherwise the server uses `max_tokens` when supplied."
             response_format:
               type: object
               description: "Request plain text, a JSON object, or output that conforms to a JSON schema."
@@ -503,7 +506,7 @@ components:
                   description: "Schema configuration used when type is json_schema. The local server uses the schema field."
                   properties:
                     schema:
-                      type: [object, boolean]
+                      type: object
                       description: "JSON Schema the generated output should conform to."
             tools:
               type: array
@@ -853,7 +856,7 @@ components:
             properties:
               type:
                 type: string
-                description: Use function for a custom function with JSON arguments
+                description: Use `function` for a custom function or `web_search` for built-in search.
               name:
                 type: string
                 description: "Name the model uses to call the function."
@@ -909,7 +912,7 @@ components:
                   type: string
                   description: "Name of the JSON schema, echoed in the format metadata when present."
                 schema:
-                  type: [object, boolean]
+                  type: object
                   description: "JSON Schema the generated output should conform to."
                 strict:
                   type: boolean
@@ -2243,18 +2246,18 @@ components:
                 description: Defer loading on clients and deployments that support client-side tool search
         thinking:
           type: object
-          description: "Control extended thinking for supported models. On the local server, enabled and disabled take precedence over output_config.effort."
+          description: "Control extended thinking for supported models. With `enabled`, the local server honors `output_config.effort` if the model supports that effort and it keeps thinking on. With `disabled`, the local server applies the model's disabled thinking behavior regardless of `output_config.effort`."
           properties:
             type:
               type: string
-              description: "Use adaptive to follow output_config.effort or the model default. Use enabled or disabled for explicit control."
+              description: "Use `adaptive` to follow `output_config.effort` or the model default. Use `enabled` or `disabled` to turn thinking on or off."
               enum: [enabled, disabled, adaptive]
             budget_tokens:
               type: integer
               description: Accepted for compatibility. The local server does not enforce this budget.
         output_config:
           type: object
-          description: "Set the model's reasoning effort through the effort field. When thinking is explicitly enabled or disabled, that setting takes precedence on the local server."
+          description: "Set the model's reasoning effort through `effort`."
           properties:
             effort:
               type: string
@@ -2624,12 +2627,7 @@ paths:
   /v1/chat/completions:
     post:
       summary: Create a chat completion
-      description: |
-        Generate a reply to a list of messages using the OpenAI-compatible API.
-        Direct cloud requests require an Ollama bearer API key. See the
-        [OpenAI compatibility guide](/api/openai-compatibility) for supported features.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Generate a reply to chat messages."
       operationId: openaiCreateChatCompletion
       servers:
         - url: http://localhost:11434
@@ -2640,11 +2638,136 @@ paths:
         - {}
         - bearerAuth: []
       x-mint:
+        content: |
+          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
+
+          See the [OpenAI compatibility guide](/api/openai-compatibility) for supported features.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/openai-chat-completions
         metadata:
           title: Create an OpenAI-compatible chat completion
           sidebarTitle: Chat completions
           hideApiMarker: true
+      x-codeSamples:
+        - lang: bash
+          label: "Local chat"
+          source: |
+            curl http://localhost:11434/v1/chat/completions \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Say hello in one sentence."
+                }
+              ]
+            }'
+        - lang: bash
+          label: "Cloud chat"
+          source: |
+            curl https://ollama.com/v1/chat/completions \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Say hello in one sentence."
+                }
+              ]
+            }'
+        - lang: bash
+          label: "Tool calling"
+          source: |
+            curl http://localhost:11434/v1/chat/completions \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "What is the weather in Paris?"
+                }
+              ],
+              "tools": [
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "get_weather",
+                    "description": "Get the current weather for a city.",
+                    "parameters": {
+                      "type": "object",
+                      "properties": {
+                        "city": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "city"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }'
+        - lang: bash
+          label: "Image input"
+          source: |
+            curl http://localhost:11434/v1/chat/completions \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "What color is this square?"
+                    },
+                    {
+                      "type": "image_url",
+                      "image_url": {
+                        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
+                      }
+                    }
+                  ]
+                }
+              ]
+            }'
+        - lang: bash
+          label: "Structured output"
+          source: |
+            curl http://localhost:11434/v1/chat/completions \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Return the capital of France in the answer field."
+                }
+              ],
+              "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                  "schema": {
+                    "type": "object",
+                    "properties": {
+                      "answer": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "answer"
+                    ]
+                  }
+                }
+              }
+            }'
       requestBody:
         required: true
         content:
@@ -2755,11 +2878,7 @@ paths:
   /v1/completions:
     post:
       summary: Create a text completion
-      description: |
-        Complete a text prompt using the OpenAI-compatible API. The prompt is a string.
-        Direct cloud requests require an Ollama bearer API key.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Complete a text prompt."
       operationId: openaiCreateCompletion
       servers:
         - url: http://localhost:11434
@@ -2770,11 +2889,37 @@ paths:
         - {}
         - bearerAuth: []
       x-mint:
+        content: |
+          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/openai-completions
         metadata:
           title: Create an OpenAI-compatible text completion
           sidebarTitle: Text completions
           hideApiMarker: true
+      x-codeSamples:
+        - lang: bash
+          label: "Local completion"
+          source: |
+            curl http://localhost:11434/v1/completions \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "prompt": "Finish this sentence: The sky is",
+              "max_tokens": 16
+            }'
+        - lang: bash
+          label: "Cloud completion"
+          source: |
+            curl https://ollama.com/v1/completions \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "prompt": "Finish this sentence: The sky is",
+              "max_tokens": 16
+            }'
       requestBody:
         required: true
         content:
@@ -2826,17 +2971,7 @@ paths:
   /v1/responses:
     post:
       summary: Create a response
-      description: |
-        Generate a response from text or input items using the OpenAI-compatible Responses API.
-        Requests are stateless. Send relevant conversation history in `input`.
-
-        To return a function result, send the earlier `function_call` and a matching `function_call_output` in `input`.
-        Reuse the `call_id` from the response.
-
-        Direct cloud requests require an Ollama bearer API key. Built-in web search through
-        this endpoint is unavailable on the hosted API.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Generate a response from text or input items."
       operationId: openaiCreateResponse
       servers:
         - url: http://localhost:11434
@@ -2847,11 +2982,97 @@ paths:
         - {}
         - bearerAuth: []
       x-mint:
+        content: |
+          Requests are stateless. Send relevant conversation history in `input`.
+
+          To return a function result, send the earlier `function_call` and a matching `function_call_output` in `input`. Reuse the `call_id` from the response.
+
+          For direct cloud requests, send an Ollama bearer API key. Ollama Cloud supports the built-in `web_search` tool when web search is available to your account. Include `{"type":"web_search"}` in `tools`.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/openai-responses
         metadata:
           title: Create an OpenAI-compatible response
           sidebarTitle: Responses
           hideApiMarker: true
+      x-codeSamples:
+        - lang: bash
+          label: "Local text prompt"
+          source: |
+            curl http://localhost:11434/v1/responses \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "input": "Say hello in one sentence."
+            }'
+        - lang: bash
+          label: "Cloud web search"
+          source: |
+            curl https://ollama.com/v1/responses \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "input": "Use web search to find the latest Ollama release and its source URL.",
+              "tools": [
+                {
+                  "type": "web_search"
+                }
+              ],
+              "stream": false
+            }'
+        - lang: bash
+          label: "Request a function call"
+          source: |
+            curl http://localhost:11434/v1/responses \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "input": "What'"'"'s the weather in Paris?",
+              "tools": [
+                {
+                  "type": "function",
+                  "name": "get_weather",
+                  "description": "Get the current weather in a city.",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "city": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "city"
+                    ]
+                  }
+                }
+              ]
+            }'
+        - lang: bash
+          label: "Return a function result"
+          source: |
+            curl http://localhost:11434/v1/responses \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "input": [
+                {
+                  "role": "user",
+                  "content": "What'"'"'s the weather in Paris?"
+                },
+                {
+                  "type": "function_call",
+                  "call_id": "call_weather",
+                  "name": "get_weather",
+                  "arguments": "{\"city\":\"Paris\"}"
+                },
+                {
+                  "type": "function_call_output",
+                  "call_id": "call_weather",
+                  "output": "{\"temperature_c\":18,\"conditions\":\"sunny\"}"
+                }
+              ]
+            }'
       requestBody:
         required: true
         content:
@@ -2893,6 +3114,14 @@ paths:
                     - type: function_call_output
                       call_id: call_weather
                       output: '{"temperature_c":18,"conditions":"sunny"}'
+              web_search:
+                summary: Search the web in Ollama Cloud
+                value:
+                  model: gemma4:31b
+                  input: Use web search to find the latest Ollama release and its source URL.
+                  tools:
+                    - type: web_search
+                  stream: false
       responses:
         "200":
           description: A response or a stream of response events
@@ -2963,7 +3192,7 @@ paths:
   /api/generate:
     post:
       summary: Generate a response
-      description: "Generate a response for a prompt. Direct cloud requests require an Ollama bearer API key."
+      description: "Generate a response for a prompt."
       operationId: generate
       servers:
         - url: http://localhost:11434
@@ -2974,6 +3203,8 @@ paths:
         - {}
         - bearerAuth: []
       x-mint:
+        content: |
+          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
           sidebarTitle: Generate
           hideApiMarker: true
@@ -3061,6 +3292,17 @@ paths:
               "model": "gemma4:31b",
               "keep_alive": 0
             }'
+        - lang: bash
+          label: "Cloud request"
+          source: |
+            curl https://ollama.com/api/generate \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "prompt": "Why is the sky blue?",
+              "stream": false
+            }'
       requestBody:
         required: true
         content:
@@ -3095,7 +3337,7 @@ paths:
   /api/chat:
     post:
       summary: Generate a chat message
-      description: "Generate the next assistant message in a conversation. Direct cloud requests require an Ollama bearer API key."
+      description: "Generate the next assistant message in a conversation."
       operationId: chat
       servers:
         - url: http://localhost:11434
@@ -3106,6 +3348,8 @@ paths:
         - {}
         - bearerAuth: []
       x-mint:
+        content: |
+          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
           sidebarTitle: Chat
           hideApiMarker: true
@@ -3231,6 +3475,22 @@ paths:
                 }
               ]
             }'
+        - lang: bash
+          label: "Cloud request"
+          source: |
+            curl https://ollama.com/api/chat \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Why is the sky blue?"
+                }
+              ],
+              "stream": false
+            }'
       requestBody:
         required: true
         content:
@@ -3348,10 +3608,7 @@ paths:
   /v1/models:
     get:
       summary: List OpenAI-compatible models
-      description: |
-        List installed models on the local server or cloud models at https://ollama.com.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "List models available on the selected server."
       operationId: openaiListModels
       servers:
         - url: http://localhost:11434
@@ -3359,6 +3616,10 @@ paths:
         - url: https://ollama.com
           description: Ollama's cloud
       x-mint:
+        content: |
+          The local server lists installed models. Ollama Cloud lists models in its catalog.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: List models
           hideApiMarker: true
@@ -3387,13 +3648,7 @@ paths:
   /v1/models/{model}:
     get:
       summary: Retrieve an OpenAI-compatible model
-      description: |
-        Returns metadata for one model. Use an identifier from [List OpenAI-compatible models](/api/openai-models) for the same server.
-        To look up a cloud model through the local server, sign in to Ollama and use the model's `:cloud` name.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
-
-        If the local server returns `401` with a `signin_url`, open it to sign in. If Ollama Cloud returns `410`, choose a model from the current list.
+      description: "Get metadata for one model."
       operationId: openaiRetrieveModel
       servers:
         - url: http://localhost:11434
@@ -3401,6 +3656,12 @@ paths:
         - url: https://ollama.com
           description: Ollama's cloud
       x-mint:
+        content: |
+          Use an identifier from [List OpenAI-compatible models](/api/openai-models) for the same server. To look up a cloud model through the local server, sign in to Ollama and use its `:cloud` name.
+
+          If the local server returns `401` with a `signin_url`, open it to sign in. If Ollama Cloud returns `410`, choose a model from the current list.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Model details
           hideApiMarker: true
@@ -3469,12 +3730,13 @@ paths:
   /v1/embeddings:
     post:
       summary: Generate OpenAI-compatible embeddings
-      description: |
-        Generate embeddings from text with a local Ollama server. Send one string or a list of strings.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Generate embeddings from text with a local Ollama server."
       operationId: openaiCreateEmbedding
       x-mint:
+        content: |
+          Send one string or a list of strings.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Embeddings
           hideApiMarker: true
@@ -3755,12 +4017,13 @@ paths:
   /api/create:
     post:
       summary: Create a model
-      description: |
-        Create a model from an existing model or uploaded files. After streaming starts, failures arrive as an NDJSON line with an error field.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Create a model from an existing model or uploaded files."
       operationId: create
       x-mint:
+        content: |
+          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Create model
           hideApiMarker: true
@@ -3923,12 +4186,13 @@ paths:
   /api/pull:
     post:
       summary: Pull a model
-      description: |
-        Download a model to the local server. After streaming starts, failures arrive as an NDJSON line with an error field.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Download a model to the local server."
       operationId: pull
       x-mint:
+        content: |
+          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Pull model
           hideApiMarker: true
@@ -3980,12 +4244,13 @@ paths:
   /api/push:
     post:
       summary: Push a model
-      description: |
-        Upload a local model to a registry. After streaming starts, failures arrive as an NDJSON line with an error field.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Upload a local model to a registry."
       operationId: push
       x-mint:
+        content: |
+          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Push model
           hideApiMarker: true
@@ -4037,12 +4302,11 @@ paths:
   /api/delete:
     delete:
       summary: Delete a model
-      description: |
-        Delete a model from the local server.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Delete a model from the local server."
       operationId: delete
       x-mint:
+        content: |
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Delete model
           hideApiMarker: true
@@ -4108,9 +4372,7 @@ paths:
   /api/web_search:
     post:
       summary: Search the web
-      description: |
-        Search the web for a query and return matching pages with content snippets.
-        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
+      description: "Search the web for relevant pages and snippets."
       operationId: webSearch
       servers:
         - url: https://ollama.com
@@ -4118,10 +4380,23 @@ paths:
       security:
         - bearerAuth: []
       x-mint:
+        content: |
+          See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
         href: /api/web-search
         metadata:
           sidebarTitle: Web search
           hideApiMarker: true
+      x-codeSamples:
+        - lang: bash
+          label: "Search the web"
+          source: |
+            curl https://ollama.com/api/web_search \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "query": "What is Ollama?",
+              "max_results": 3
+            }'
       requestBody:
         required: true
         content:
@@ -4154,11 +4429,7 @@ paths:
   /api/web_fetch:
     post:
       summary: Fetch a web page
-      description: |
-        Retrieve the content and links from a single web page.
-        See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
-
-        If the service finds no page content for the URL, it returns `404`.
+      description: "Retrieve the content and links from a web page."
       operationId: webFetch
       servers:
         - url: https://ollama.com
@@ -4166,10 +4437,24 @@ paths:
       security:
         - bearerAuth: []
       x-mint:
+        content: |
+          If the service finds no page content for the URL, it returns `404`.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
         href: /api/web-fetch
         metadata:
           sidebarTitle: Fetch page
           hideApiMarker: true
+      x-codeSamples:
+        - lang: bash
+          label: "Fetch a web page"
+          source: |
+            curl https://ollama.com/api/web_fetch \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "url": "https://ollama.com/"
+            }'
       requestBody:
         required: true
         content:
@@ -4201,11 +4486,13 @@ paths:
   /v1/audio/speech:
     post:
       summary: Generate speech
-      description: |
-        Turn text into speech with a [local speech model](/capabilities/speech). The server sends audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Turn text into speech with a local model."
       operationId: openaiCreateSpeech
       x-mint:
+        content: |
+          The server streams audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-speech
         metadata:
           sidebarTitle: Generate speech
@@ -4258,14 +4545,15 @@ paths:
   /v1/audio/transcriptions:
     post:
       summary: Transcribe audio
-      description: |
-        Transcribe a WAV recording in the spoken language with the local server. Long recordings are split into pieces based on the model's clip limit.
-
-        With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object in a data frame and ends without a done event.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Transcribe a WAV recording in its original language."
       operationId: openaiCreateTranscription
       x-mint:
+        content: |
+          Long recordings are split into pieces based on the model's clip limit.
+
+          With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object and ends without a done event.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-transcriptions
         metadata:
           sidebarTitle: Transcribe audio
@@ -4297,14 +4585,15 @@ paths:
   /v1/audio/translations:
     post:
       summary: Translate audio
-      description: |
-        Translate a WAV recording with the local server. The target language defaults to English. Set `to_language` to choose another language.
-
-        The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Translate a WAV recording."
       operationId: openaiCreateTranslation
       x-mint:
+        content: |
+          The target language defaults to English. Set `to_language` to choose another language.
+
+          The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-translations
         metadata:
           sidebarTitle: Translate audio
@@ -4411,12 +4700,7 @@ paths:
   /v1/messages:
     post:
       summary: Create a message
-      description: |
-        Generate a message with the Anthropic-compatible API. The local server accepts unauthenticated
-        requests. Direct cloud requests require an Ollama API key in the bearer or x-api-key header.
-        See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Generate a message with the Anthropic-compatible API."
       operationId: anthropicCreateMessage
       servers:
         - url: http://localhost:11434
@@ -4430,16 +4714,56 @@ paths:
       parameters:
         - name: anthropic-version
           in: header
-          description: Anthropic API version. Use `2023-06-01` for hosted requests.
+          description: "Anthropic API version. Use `2023-06-01` when calling `https://ollama.com/v1/messages` directly."
           schema:
             type: string
           example: "2023-06-01"
       x-mint:
+        content: |
+          The local server requires no API key. Direct calls to `https://ollama.com` require an Ollama API key in the bearer or `x-api-key` header.
+
+          See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/anthropic-messages
         metadata:
           title: Create an Anthropic message
           sidebarTitle: Create message
           hideApiMarker: true
+      x-codeSamples:
+        - lang: bash
+          label: "Local message"
+          source: |
+            curl http://localhost:11434/v1/messages \
+              -H 'anthropic-version: 2023-06-01' \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "max_tokens": 128,
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Say hello in one sentence."
+                }
+              ]
+            }'
+        - lang: bash
+          label: "Cloud message"
+          source: |
+            curl https://ollama.com/v1/messages \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'anthropic-version: 2023-06-01' \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "max_tokens": 128,
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Say hello in one sentence."
+                }
+              ]
+            }'
       requestBody:
         required: true
         content:

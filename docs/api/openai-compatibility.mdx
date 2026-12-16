@@ -35,7 +35,7 @@ response = client.responses.create(
 print(response.output_text)
 ```
 
-Choose a [cloud model](https://ollama.com/search?c=cloud). The cloud API does not support stateful Responses, built-in web search through `/v1/responses`, or custom/freeform tool-call replay.
+Choose a [cloud model](https://ollama.com/search?c=cloud). When web search is available to your account, include `{"type":"web_search"}` in `tools` to use built-in web search with `/v1/responses`. The cloud API does not support stateful Responses or custom/freeform tool-call replay.
 
 ## Local server usage
 
@@ -242,6 +242,7 @@ curl -X POST http://localhost:11434/v1/chat/completions \
 - [x] `temperature`
 - [x] `top_p`
 - [x] `max_tokens`
+- [x] `max_completion_tokens` (a positive value takes precedence over `max_tokens` and both limit total generated tokens, including reasoning tokens)
 - [x] `tools`
 - [x] `reasoning_effort` (model-defined names and compatibility aliases)
 - [x] `reasoning`
