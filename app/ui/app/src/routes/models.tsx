@@ -5,6 +5,7 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 import { AppSidebar } from "@/components/AppSidebar";
 import { SidebarLayout } from "@/components/layout/layout";
 import { Button } from "@/components/ui/button";
+import { useFeaturedModels } from "@/hooks/useFeaturedModels";
 import { useSettings } from "@/hooks/useSettings";
 import { downloadModel } from "@/lib/model-download";
 import { importGGUF } from "@/lib/model-import";
@@ -46,6 +47,7 @@ export function requireHarmonyModelsRoute() {
 export const Route = createFileRoute("/models")({ beforeLoad: requireHarmonyModelsRoute, component: ModelsPage });
 export function ModelsPage() {
   const queryClient = useQueryClient();
+  const { data: recommendations } = useFeaturedModels();
   const { settings, setSettings } = useSettings();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -154,12 +156,29 @@ export function ModelsPage() {
     } catch (e) { setError(String(e)); }
     finally { setBusy(""); }
   }
+  // The HarmonyOS core advertises this local source only with the X90
+  // runner installed. A registry entry with the same tag is not sufficient.
+  const qwen4 = recommendations?.find(r => r.model === "qwen4:35b" &&
+    r.description?.includes("Unsloth UD-Q4_K_M") &&
+    r.description.includes("ModelScope") && r.description.includes("Kirin X90"));
+  const offerQwen4 = qwen4 && query.data &&
+    !query.data.models.some(m => m.name.toLowerCase() === qwen4.model) &&
+    !query.data.downloads.some(d => d.model.toLowerCase() === qwen4.model && d.status !== "completed");
   return <SidebarLayout title="Models" sidebar={<AppSidebar current="models" />}>
     <div className="flex-1 overflow-y-auto p-6 space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-sm text-neutral-500">Downloaded models managed by Ollama</p>
         <Button color="white" onClick={() => void query.refetch()} disabled={!!busy}>Refresh</Button>
       </div>
+      {offerQwen4 && <section aria-label="Qwen4 35B A3B" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200 p-4 dark:border-neutral-700">
+        <div className="space-y-1">
+          <h2 className="text-sm font-medium dark:text-white">Qwen4 35B A3B</h2>
+          <p className="text-sm text-neutral-600 dark:text-neutral-300">Unsloth UD-Q4_K_M · ModelScope · 35.18 GB</p>
+          <p className="text-xs text-neutral-500">For Kirin X90 PCs with 32 GB of RAM</p>
+        </div>
+        <Button color="white" type="button" aria-label="Download Qwen4 35B A3B"
+          disabled={!!busy} onClick={() => void pull(qwen4.model)}>Download</Button>
+      </section>}
       <form className="space-y-2" onSubmit={event => { event.preventDefault(); void pull(); }}>
         <label htmlFor="download-model" className="text-sm dark:text-white">Download an Ollama model</label>
         <div className="flex gap-2">

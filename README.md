@@ -1,4 +1,5 @@
 > **HarmonyOS downstream: [ho-ollama](https://github.com/hkrc-agents/ho-ollama).**
+> [在麒麟 X90 上安装并下载 Qwen4 35B A3B](docs/QWEN4_X90.md)
 > Start with [HARMONYOS.md](HARMONYOS.md) for CPU builds, packaging and qualification status.
 > This is a community fork, not an official upstream release.
 

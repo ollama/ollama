@@ -489,6 +489,11 @@ func (m *Model) modelFamilyCapabilities(capabilities []model.Capability) []model
 }
 
 func (m *Model) filterUnsupportedCapabilities(capabilities []model.Capability, modelArch string) []model.Capability {
+	if isQwen4X90TextModel(m) {
+		// This local runner handles text only, even if the upstream GGUF
+		// chat template advertises other capabilities.
+		return []model.Capability{model.CapabilityCompletion}
+	}
 	if m.metadata.String("decision.type") != "" {
 		capabilities = slices.DeleteFunc(capabilities, func(c model.Capability) bool {
 			return c == model.CapabilityCompletion || c == model.CapabilityInsert ||
@@ -1173,6 +1178,10 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 	}
 
 	fn(api.ProgressResponse{Status: "pulling manifest"})
+
+	if handled, err := pullQwen4X90(ctx, n, runner, deleteMap, fn); handled {
+		return err
+	}
 
 	mf, manifestData, err := pullModelManifest(ctx, n, regOpts)
 	if err != nil {

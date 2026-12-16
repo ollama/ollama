@@ -13,6 +13,7 @@ OUT_DIR=""
 LLAMA_SRC=""
 MODELS_SRC=""
 PLUGIN_SO=""
+QWEN4_X90_DIR=""
 SDK_ROOT="${DEVECO_SDK_HOME:-}"
 TOOLS_DIR="${HARMONY_TOOLS_BIN:-}"
 GO_BIN="${PICO_GO:-$(command -v go || true)}"
@@ -43,6 +44,7 @@ Required:
   --java-home <path>             JDK 17 root directory (or JAVA_HOME)
 
 Optional:
+  --qwen4-x90-dir <path>         Verified pair of ARM64 Qwen4 workers and qwen4-x90.json
   --mode <debug|release>         HAP build mode (default: debug)
   --cann-sdk <path>              CANN 9.3.0 Mobile SDK root (required when building from --models-src without prebuilt --omc-dir)
   --omc-dir <path>               Directory containing prebuilt .omc blobs (skips Stage 0 if all 3 .omc exist)
@@ -62,6 +64,7 @@ while [[ $# -gt 0 ]]; do
         --out)               OUT_DIR="$2"; shift 2 ;;
         --llama-src)         LLAMA_SRC="$2"; shift 2 ;;
         --models-src)        MODELS_SRC="$2"; shift 2 ;;
+        --qwen4-x90-dir)     QWEN4_X90_DIR="$2"; shift 2 ;;
         --kirin-npu-plugin)  PLUGIN_SO="$2"; shift 2 ;;
         --sdk-root)          SDK_ROOT="$2"; shift 2 ;;
         --tools-dir)         TOOLS_DIR="$2"; shift 2 ;;
@@ -200,6 +203,9 @@ RUNTIME_ARGS=(
     --cache "$CACHE_DIR"
     --out "$OUT_DIR/runtime"
 )
+if [[ -n "$QWEN4_X90_DIR" ]]; then
+    RUNTIME_ARGS+=(--qwen4-x90-dir "$QWEN4_X90_DIR")
+fi
 if [[ "$NO_TLS" -eq 0 ]]; then
     RUNTIME_ARGS+=(--tls)
 fi

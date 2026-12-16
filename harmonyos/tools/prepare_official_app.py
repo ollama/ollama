@@ -69,7 +69,8 @@ def main():
     if subprocess.run(["git", "apply", "--reverse", "--check", str(budget_patch)], cwd=source, capture_output=True).returncode != 0:
         subprocess.run(["git", "apply", str(budget_patch)], cwd=source, check=True)
     for name in ("thread_budget_harmony.go", "thread_budget_default.go",
-                 "kirin_npu_harmony.go", "kirin_npu_default.go"):
+                 "kirin_npu_harmony.go", "kirin_npu_default.go",
+                 "qwen4_x90_harmony.go", "qwen4_x90_default.go", "qwen4_x90_harmony_test.go"):
         shutil.copyfile(ADAPTER.parent/"llm"/name, source/"llm"/name)
     prepack_patch = ADAPTER/"kirin-npu-prepack.patch"
     if subprocess.run(["git", "apply", "--reverse", "--check", str(prepack_patch)], cwd=source, capture_output=True).returncode != 0:
@@ -81,7 +82,9 @@ def main():
     if subprocess.run(["git", "apply", "--reverse", "--check", str(badge_patch)], cwd=source, capture_output=True).returncode != 0:
         subprocess.run(["git", "apply", str(badge_patch)], cwd=source, check=True)
     for name in ("kirin_npu_prepack_harmony.go", "kirin_npu_prepack_default.go",
-                 "active_pulls_harmony.go", "active_pulls_default.go", "active_pulls_harmony_test.go"):
+                 "active_pulls_harmony.go", "active_pulls_default.go", "active_pulls_harmony_test.go",
+                 "qwen4_x90_harmony.go", "qwen4_x90_default.go", "qwen4_x90_harmony_test.go",
+                 "x90_runner_harmony_test.go"):
         shutil.copyfile(ADAPTER.parent/"server"/name, source/"server"/name)
     active_pulls_patch = ADAPTER/"harmony-active-pulls.patch"
     if subprocess.run(["git", "apply", "--reverse", "--check", str(active_pulls_patch)], cwd=source, capture_output=True).returncode != 0:
@@ -89,6 +92,10 @@ def main():
     modelscope_patch = ADAPTER/"harmony-modelscope-redirect.patch"
     if subprocess.run(["git", "apply", "--reverse", "--check", str(modelscope_patch)], cwd=source, capture_output=True).returncode != 0:
         subprocess.run(["git", "apply", str(modelscope_patch)], cwd=source, check=True)
+    qwen4_patch = ADAPTER/"qwen4-x90.patch"
+    if subprocess.run(["git", "apply", "--reverse", "--check", str(qwen4_patch)], cwd=source, capture_output=True).returncode != 0:
+        subprocess.run(["git", "apply", "--check", str(qwen4_patch)], cwd=source, check=True)
+        subprocess.run(["git", "apply", str(qwen4_patch)], cwd=source, check=True)
     think_evidence = prepare_think_false(source)
     # The final correction changes lines also used by historical reverse
     # checks. Remove only our exact correction before replaying that chain.
@@ -269,6 +276,11 @@ def main():
     diff = subprocess.check_output(["git", "diff", "--binary"], cwd=source)
     (args.evidence/"upstream-tracked.patch").write_bytes(diff)
     (args.evidence/"source-adaptation.json").write_text(json.dumps({
+        "qwen4_x90_patch_sha256": hashlib.sha256(qwen4_patch.read_bytes()).hexdigest(),
+        "qwen4_x90_files": {str(p.relative_to(source)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in [*sorted((source/"llm").glob("qwen4_x90_*.go")),
+                      *sorted((source/"server").glob("qwen4_x90_*.go")),
+                      source/"server/x90_runner_harmony_test.go"]},
         "inference_admission_files": {str(p.relative_to(source)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in [source/'server/inference_admission_harmony.go', source/'server/inference_admission_default.go',
                       *sorted((source/'harmonyos/go/admission').glob('*.go'))]},

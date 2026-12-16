@@ -76,6 +76,8 @@ type Scheduler struct {
 	loaded        map[string]*runnerRef
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
+	matchX90Fn      func(string, []string) bool
+	newX90ServerFn  func(string, []string, int) (llm.LlamaServer, error)
 	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
@@ -97,6 +99,8 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		expiredCh:       make(chan *runnerRef, maxQueue),
 		unloadedCh:      make(chan any, maxQueue),
 		loaded:          make(map[string]*runnerRef),
+		matchX90Fn:      llm.IsQwen4X90,
+		newX90ServerFn:  llm.NewQwen4X90,
 		newServerFn:     llm.NewLlamaServer,
 		getGpuFn:        discover.GPUDevices,
 		getSystemInfoFn: discover.GetSystemInfo,
@@ -104,6 +108,10 @@ func InitScheduler(ctx context.Context) *Scheduler {
 	}
 	sched.loadFn = sched.load
 	return sched
+}
+
+func (s *Scheduler) usesX90(m *Model) bool {
+	return s != nil && s.matchX90Fn != nil && m != nil && s.matchX90Fn(m.ModelPath, m.ModelShardPaths)
 }
 
 // schedulerModelKey returns the scheduler map key for a model.
@@ -250,14 +258,17 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			}
 			logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
 
-			for {
+			for pending.ctx.Err() == nil {
 				var runnerToExpire *runnerRef
+				exclusive := s.usesX90(pending.model)
 				pendingKey := schedulerModelKey(pending.model)
 				s.loadedMu.Lock()
 				runner := s.loaded[pendingKey]
 				loadedCount := len(s.loaded)
+				// The X90 runner owns the device's shared memory while resident.
 				runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
 				for _, r := range s.loaded {
+					exclusive = exclusive || r.x90
 					runnersSnapshot = append(runnersSnapshot, r)
 				}
 				s.loadedMu.Unlock()
@@ -272,7 +283,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						pending.useLoadedRunner(runner, s.finishedReqCh)
 						break
 					}
-				} else if maxRunners > 0 && loadedCount >= int(maxRunners) {
+				} else if (exclusive && loadedCount > 0) || (maxRunners > 0 && loadedCount >= int(maxRunners)) {
 					slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
 					runnerToExpire = s.findRunnerToUnload()
 				} else {
@@ -352,6 +363,11 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					runnerToExpire.expireTimer = nil
 				}
 				runnerToExpire.sessionDuration = 0
+				if exclusive {
+					// Queue later arrivals behind the context or model switch
+					// instead of letting them reset this runner's idle timer.
+					runnerToExpire.draining = true
+				}
 				if runnerToExpire.refCount <= 0 {
 					s.expiredCh <- runnerToExpire
 				}
@@ -505,6 +521,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 // (if any). Returns whether the scheduler needs to evict a model to make this one fit.
 func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
 	numParallel := max(int(envconfig.NumParallel()), 1)
+	x90 := s.usesX90(req.model)
 	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
 
 	// Embedding models should always be loaded with parallel=1
@@ -532,7 +549,16 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 	if llama == nil {
 		var err error
-		if !req.model.IsMLX() {
+		if x90 {
+			// Pass the original blob paths directly. The native runner manages
+			// its own allocation and does not need a llama.cpp metadata load.
+			numParallel, loadGpus = 1, nil
+			if len(req.model.AdapterPaths) != 0 || len(req.model.ProjectorPaths) != 0 || req.model.DraftPath != "" {
+				err = errors.New("Qwen4 X90 does not support external adapters, projectors or draft models")
+			} else {
+				llama, err = s.newX90ServerFn(req.model.ModelPath, req.model.ModelShardPaths, req.opts.NumCtx)
+			}
+		} else if !req.model.IsMLX() {
 			var loadErr error
 			f, loadErr = llm.LoadModel(req.model.ModelPath, 1024, req.model.ModelShardPaths...)
 			if loadErr != nil {
@@ -640,8 +666,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
-				s.activeLoading.Close()
-				s.activeLoading = nil
+				s.closeFailedLoad()
 				req.errCh <- err
 				return false
 			}
@@ -649,12 +674,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 
 		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
-		s.activeLoading.Close()
-		s.activeLoading = nil
-
-		s.loadedMu.Lock()
-		loadedCount := len(s.loaded)
-		s.loadedMu.Unlock()
+		loadedCount := s.closeFailedLoad()
 		otherLoaded := loadedCount > 0
 		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
 			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, numParallel, completion, systemInfo, loadGpus, launchOpts); ok {
@@ -724,6 +744,7 @@ iGPUScan:
 		totalSize:       totalSize,
 		vramSize:        vramSize,
 		loading:         true,
+		x90:             x90,
 		pid:             llama.Pid(),
 		numCtxAuto:      req.numCtxAuto,
 		numBatchAuto:    req.numBatchAuto,
@@ -1365,6 +1386,8 @@ type runnerRef struct {
 	llama        llm.LlamaServer
 	pid          int
 	loading      bool          // True only during initial load, then false forever
+	x90          bool          // This runner uses the exclusive X90 worker
+	draining     bool          // Queue new requests until this runner has stopped
 	gpus         []ml.DeviceID // Recorded at time of provisioning
 	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
 	runner       string
@@ -1412,7 +1435,7 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool 
 		timeout = 2 * time.Minute // Initial load can take a long time for big models on slow systems...
 	}
 
-	if runner.Options == nil {
+	if runner.Options == nil || runner.draining {
 		return true
 	}
 
@@ -1420,6 +1443,10 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool 
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
+	if runner.x90 && (optsExisting.NumCtx > 32768) == (optsNew.NumCtx > 32768) {
+		// Context truncation is per request, the process has two fixed sizes.
+		optsNew.NumCtx = optsExisting.NumCtx
+	}
 	if runner.numCtxAuto && req.numCtxAuto {
 		optsNew.NumCtx = optsExisting.NumCtx
 	}
@@ -1720,6 +1747,18 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 	// None appear idle, just wait for the one with the shortest duration
 	slog.Debug("no idle runners, picking the shortest duration", "runner_count", len(runnerList), "runner", runnerList[0])
 	return runnerList[0]
+}
+
+// Shutdown may already have interrupted a blocked Load and cleared the
+// active runner. Serialize both paths so its process is closed only once.
+func (s *Scheduler) closeFailedLoad() int {
+	s.loadedMu.Lock()
+	defer s.loadedMu.Unlock()
+	if s.activeLoading != nil {
+		s.activeLoading.Close()
+		s.activeLoading = nil
+	}
+	return len(s.loaded)
 }
 
 func (s *Scheduler) unloadAllRunners() {

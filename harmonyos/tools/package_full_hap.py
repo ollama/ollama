@@ -17,12 +17,20 @@ def verified_files(payload, expected):
         if f.is_symlink():
             raise ValueError('Payload symlinks are forbidden')
         if f.is_file():
+            with f.open('rb') as stream:
+                magic = stream.read(4)
+            if (magic == b'GGUF' or f.suffix.lower() in {
+                    '.gguf', '.safetensors', '.omc', '.p12', '.pfx', '.pem', '.jks', '.key'}):
+                raise ValueError('Weights, external OMCs and signing files are forbidden in the runtime')
             actual[str(f.relative_to(payload))] = sha(f.read_bytes())
     if actual != expected:
         raise ValueError('Payload differs from its identity')
     for name in ['bin/ollama', 'bin/ollama-app', 'bin/pico-service-launcher', 'bin/pico-storage-probe', 'lib/ollama/llama-server', 'bin/llama-cli', 'bin/llama-bench', 'bin/llama-quantize']:
         if name not in actual:
             raise ValueError('Missing runtime component: ' + name)
+    workers = {'lib/ollama/ollama-qwen4-x90', 'lib/ollama/ollama-qwen4-x90-long'}
+    if workers.intersection(actual) and not workers.issubset(actual):
+        raise ValueError('Incomplete X90 worker payload')
     return actual
 
 def main():
@@ -63,7 +71,7 @@ def main():
     hnp_links.append({'source': 'lib/ollama/llama-server', 'target': 'llama-server'})
     if 'bin/llama-simple' in files:
         hnp_links.append({'source': 'bin/llama-simple', 'target': 'llama-simple'})
-    (root / 'hnp.json').write_text(json.dumps({'type': 'hnp-config', 'name': 'ollama', 'version': '1.0',
+    (root / 'hnp.json').write_text(json.dumps({'type': 'hnp-config', 'name': 'ollama', 'version': '1.1',
         'install': {'links': hnp_links}}, indent=2) + '\n')
     packed = a.out / 'hnp-packed'
     packed.mkdir()
@@ -96,6 +104,8 @@ def main():
         raise ValueError('Packaged HAP changed SDK content')
     has_npu = 'lib/libllama-kirin-npu.so' in files
     scope = 'Fresh ARM64 runtime packaging with Kirin NPU plugin' if has_npu else 'Fresh CPU runtime packaging; no NPU integration'
+    if 'lib/ollama/ollama-qwen4-x90' in files:
+        scope = 'ARM64 runtime with Qwen4 text workers' + (' and Kirin NPU plugin' if has_npu else '')
     (a.out/'identity.json').write_text(json.dumps({'hap_sha256': sha((a.out/'ollama.hap').read_bytes()), 'runtime_files': files,
         'arch': arch, 'bundle': module['app']['bundleName'],
         'signed': False, 'device_qualified': False, 'scope': scope}, indent=2) + '\n')

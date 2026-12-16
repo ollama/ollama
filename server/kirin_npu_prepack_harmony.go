@@ -228,6 +228,9 @@ func (h *kirinNPUPrepackHandle) init() bool {
 }
 
 func prepareKirinNPUCacheForBlob(ctx context.Context, ggufPath string, fn func(api.ProgressResponse)) {
+	if isQwen4X90Blob(ggufPath) {
+		return
+	}
 	if ggufPath == "" || !kirinNPUPrepacker.init() {
 		return
 	}
@@ -398,6 +401,9 @@ func isCloudRecommendationName(name string) bool {
 }
 
 func mergeKirinNPUModelRecommendations(recs []api.ModelRecommendation) []api.ModelRecommendation {
+	if qwen4X90Available() {
+		recs = recommendQwen4X90(recs)
+	}
 	if !hasKirinNPUPluginBinary() {
 		return recs
 	}
@@ -437,6 +443,9 @@ func mergeKirinNPUModelRecommendations(recs []api.ModelRecommendation) []api.Mod
 }
 
 func isKirinNPUCacheReadyForGGUF(ggufPath string) bool {
+	if isQwen4X90Blob(ggufPath) {
+		return qwen4X90Ready(ggufPath)
+	}
 	if ggufPath == "" || !hasKirinNPUPluginBinary() {
 		return false
 	}

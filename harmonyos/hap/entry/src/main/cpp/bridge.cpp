@@ -41,10 +41,10 @@ extern char **environ;
 namespace {
 std::string StartAppLocked(const std::string&,int);
 #ifndef PICO_ELF_BINARY
-#define PICO_ELF_BINARY "/data/service/hnp/ollama.org/ollama_1.0/bin/ollama"
+#define PICO_ELF_BINARY "/data/service/hnp/ollama.org/ollama_1.1/bin/ollama"
 #endif
 #ifndef PICO_ELF_APP_BINARY
-#define PICO_ELF_APP_BINARY "/data/service/hnp/ollama.org/ollama_1.0/bin/ollama-app"
+#define PICO_ELF_APP_BINARY "/data/service/hnp/ollama.org/ollama_1.1/bin/ollama-app"
 #endif
 constexpr const char *binary = PICO_ELF_BINARY;
 constexpr const char *appBinary = PICO_ELF_APP_BINARY;
@@ -59,7 +59,8 @@ bool ValidCaDirectory(const std::string &path) {
     return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
 }
 bool TlsEnvironmentName(const std::string &value) {
-    return value.rfind("LLAMA_OHOS_CA_DIRECTORY=", 0) == 0;
+    return value.rfind("LLAMA_OHOS_CA_DIRECTORY=", 0) == 0 ||
+           value.rfind("SSL_CERT_DIR=", 0) == 0 || value.rfind("SSL_CERT_FILE=", 0) == 0;
 }
 #endif
 struct ProcessIdentity {
@@ -308,7 +309,11 @@ int Spawn(const std::string &dir, const std::string &models, int port,
     }
 #endif
 #ifdef __OHOS__
-    if (!tlsCaDirectory.empty()) vars.push_back("LLAMA_OHOS_CA_DIRECTORY=" + tlsCaDirectory);
+    if (!tlsCaDirectory.empty()) {
+        vars.push_back("LLAMA_OHOS_CA_DIRECTORY=" + tlsCaDirectory);
+        // The Go HTTP client uses crypto/x509 for the HTTPS model download.
+        vars.push_back("SSL_CERT_DIR=" + tlsCaDirectory);
+    }
 #endif
 #ifdef PICO_ELF_SUPERVISION
     vars.push_back("PICO_PARENT_LIFELINE_FD="+std::to_string(inherited));

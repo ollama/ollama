@@ -27,6 +27,41 @@ def native_target(arch, native_only, experimental_arm64_go=False):
             'cmake_abi': 'arm64-v8a' if arch == 'arm64' else 'x86_64'}
 
 
+def stage_qwen4_workers(folder, payload, arch):
+    """Bind the two executables to their release receipt before sealing the HNP."""
+    if not folder:
+        return None
+    if arch != 'arm64':
+        raise ValueError('The X90 text workers require ARM64')
+    manifest = folder / 'qwen4-x90.json'
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError('Missing X90 worker receipt')
+    data = manifest.read_bytes()
+    record = json.loads(data)
+    if record.get('protocol') != 1:
+        raise ValueError('Unsupported X90 worker protocol')
+    expected = {'ollama-qwen4-x90': 32768, 'ollama-qwen4-x90-long': 262144}
+    if set(record.get('workers', {})) != set(expected):
+        raise ValueError('Expected the short and long X90 workers')
+    programs = {}
+    for name, context in expected.items():
+        path = folder / name
+        entry = record['workers'][name]
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size > (128 << 20)
+                or entry.get('context') != context):
+            raise ValueError('Invalid X90 worker: '+name)
+        binary = path.read_bytes()
+        if (binary[:7] != b'\x7fELF\x02\x01\x01' or binary[16:20] != b'\x03\x00\xb7\x00'
+                or hashlib.sha256(binary).hexdigest() != entry.get('sha256')):
+            raise ValueError('Invalid X90 ARM64 executable or mismatched digest: '+name)
+        programs[name] = binary
+    for name, binary in programs.items():
+        path = payload / 'lib/ollama' / name
+        path.write_bytes(binary)
+        path.chmod(0o755)
+    return hashlib.sha256(data).hexdigest()
+
+
 def validate_native_output(arch, out):
     # An existing x86 payload can contain a Go CLI which --native-only would
     # otherwise leave behind and incorrectly label as an ARM64 bundle.
@@ -61,7 +96,10 @@ def materialize_source(objects, commit, destination):
     actual = subprocess.check_output(['git', 'rev-parse', commit+'^{commit}'], cwd=objects, text=True).strip()
     if actual != commit or destination.exists():
         raise RuntimeError('Expected a pinned commit and a fresh source destination')
-    run('git', 'clone', '--no-hardlinks', '--single-branch', '--no-checkout', objects, destination)
+    # A shallow downstream clone may keep the pin outside its current branch.
+    # Fetch that exact object without copying any downstream working tree.
+    run('git', 'init', '-q', destination)
+    run('git', 'fetch', '--no-tags', '--depth=1', objects, commit, cwd=destination)
     run('git', 'checkout', '--detach', commit, cwd=destination)
     if subprocess.check_output(['git', 'status', '--porcelain'], cwd=destination):
         raise RuntimeError('Fresh source is unexpectedly dirty')
@@ -148,6 +186,8 @@ def main():
     parser.add_argument('--router', action='store_true',
                         help='Candidate only: enable upstream subprocess/router support')
     parser.add_argument('--no-kleidiai', action='store_true', help='Build the GGML-only control')
+    parser.add_argument('--qwen4-x90-dir', type=Path,
+                        help='Directory with both ARM64 Qwen4 text workers and qwen4-x90.json')
     parser.add_argument('--kirin-npu-plugin', type=Path,
                         help='Optional ARM64 Kirin NPU fused plugin (.so) to bundle into payload/lib/libllama-kirin-npu.so')
     parser.add_argument('--with-llama-simple', action='store_true',
@@ -257,6 +297,7 @@ def main():
     for name in llama_tools:
         shutil.copy2(build / 'bin' / name, payload / 'bin' / name)
     shutil.copy2(build / 'bin/llama-server', payload / 'lib/ollama/llama-server')
+    qwen4_receipt = stage_qwen4_workers(options.qwen4_x90_dir, payload, options.arch)
     sdk = out / 'sdk'
     (sdk / 'include').mkdir(parents=True, exist_ok=True)
     (sdk / 'lib').mkdir(parents=True, exist_ok=True)
@@ -308,6 +349,7 @@ def main():
                 'runtime_qualified': False, 'product_qualified': False,
                 'platform_patches': {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                                      for p in (own_patch, affinity, *((kleidiai_patch,) if kleidiai else ()))},
+                'qwen4_x90_receipt_sha256': qwen4_receipt,
                 'sdk_files': {str(p.relative_to(sdk)): hashlib.sha256(p.read_bytes()).hexdigest()
                               for p in sdk.rglob('*') if p.is_file()},
                 'features_requested': {'tls_libressl': options.tls, 'subprocess_router': options.router,

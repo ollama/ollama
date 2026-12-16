@@ -19,4 +19,8 @@ export CXX="$sdk_native/llvm/bin/clang++ --target=$target_triple --sysroot=$sdk_
 # Experimental Linux Go runtime + OHOS C bindings, not a native GOOS port.
 # Prefer the target libc resolver without requiring a diagnostic GODEBUG setting.
 # Keep upstream net unchanged; CGO_ENABLED=1 is required above.
-exec "$go_bin" build -tags=harmonyos,netcgo -o "$output_file" .
+go_flags=(-tags=harmonyos,netcgo -trimpath)
+if [[ "$target_arch" == arm64 ]]; then
+  go_flags+=(-buildmode=pie)
+fi
+exec "$go_bin" build "${go_flags[@]}" -o "$output_file" .

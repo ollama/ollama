@@ -1,0 +1,406 @@
+diff --git a/server/images.go b/server/images.go
+index e3816ce..3cdfb20 100644
+--- a/server/images.go
++++ b/server/images.go
+@@ -489,6 +489,11 @@ func (m *Model) modelFamilyCapabilities(capabilities []model.Capability) []model
+ }
+
+ func (m *Model) filterUnsupportedCapabilities(capabilities []model.Capability, modelArch string) []model.Capability {
++	if isQwen4X90TextModel(m) {
++		// This local runner handles text only, even if the upstream GGUF
++		// chat template advertises other capabilities.
++		return []model.Capability{model.CapabilityCompletion}
++	}
+ 	if m.metadata.String("decision.type") != "" {
+ 		capabilities = slices.DeleteFunc(capabilities, func(c model.Capability) bool {
+ 			return c == model.CapabilityCompletion || c == model.CapabilityInsert ||
+@@ -1174,6 +1179,10 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
+
+ 	fn(api.ProgressResponse{Status: "pulling manifest"})
+
++	if handled, err := pullQwen4X90(ctx, n, runner, deleteMap, fn); handled {
++		return err
++	}
++
+ 	mf, manifestData, err := pullModelManifest(ctx, n, regOpts)
+ 	if err != nil {
+ 		return fmt.Errorf("pull model manifest: %s", err)
+diff --git a/server/routes.go b/server/routes.go
+index f167bad..0e34cb9 100644
+--- a/server/routes.go
++++ b/server/routes.go
+@@ -278,6 +278,11 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
+ 	if err != nil {
+ 		return nil, nil, nil, err
+ 	}
++	// The HAP starts the core at 1024. Legacy desktop defaults may be 4096.
++	// Keep explicit per-request and model choices for prompt truncation.
++	if s.sched.usesX90(m) && (numCtxAuto || ((opts.NumCtx == 1024 || opts.NumCtx == 4096) && !hasOption(requestOpts, "num_ctx") && !hasOption(m.Options, "num_ctx"))) {
++		opts.NumCtx = 32768
++	}
+
+ 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+ 	var runner *runnerRef
+@@ -285,6 +290,8 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
+ 	case runner = <-runnerCh:
+ 	case err = <-errCh:
+ 		return nil, nil, nil, err
++	case <-ctx.Done():
++		return nil, nil, nil, ctx.Err()
+ 	}
+
+ 	return runner.llama, m, &opts, nil
+@@ -506,6 +513,14 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 		return
+ 	}
+
++	if s.sched.usesX90(m) {
++		if len(req.Images) != 0 {
++			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Qwen4 X90 supports text only. Remove images to continue."})
++			return
++		}
++		req.Think = nil
++	}
++
+ 	thinking := m.genericThinking()
+ 	if thinking == nil {
+ 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
+@@ -740,12 +755,13 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 	}
+
+ 	ch := make(chan any)
++	requestCtx := c.Request.Context()
+ 	go func() {
+ 		// TODO (jmorganca): avoid building the response twice both here and below
+ 		var sb strings.Builder
+ 		defer close(ch)
+
+-		ctx, cancel := context.WithCancel(c.Request.Context())
++		ctx, cancel := context.WithCancel(requestCtx)
+ 		defer cancel()
+ 		var parserErr error
+
+@@ -803,7 +819,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 			}
+
+ 			if _, err := sb.WriteString(cr.Content); err != nil {
+-				ch <- gin.H{"error": err.Error()}
++				sendRunnerResponse(requestCtx, ch, gin.H{"error": err.Error()})
+ 			}
+
+ 			if cr.Done {
+@@ -812,9 +828,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
+
+ 				if !req.Raw {
+-					tokens, err := r.Tokenize(c.Request.Context(), prompt+sb.String())
++					tokens, err := r.Tokenize(requestCtx, prompt+sb.String())
+ 					if err != nil {
+-						ch <- gin.H{"error": err.Error()}
++						sendRunnerResponse(requestCtx, ch, gin.H{"error": err.Error()})
+ 						return
+ 					}
+ 					res.Context = tokens
+@@ -826,26 +842,26 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 				// visible content, otherwise generate logprobs disappear for models with
+ 				// builtin thinking/tool parsers.
+ 				if res.Response != "" || res.Thinking != "" || res.Done || len(res.ToolCalls) > 0 || len(res.Logprobs) > 0 {
+-					ch <- res
++					sendRunnerResponse(requestCtx, ch, res)
+ 				}
+
+ 				return
+ 			}
+
+-			ch <- res
++			sendRunnerResponse(requestCtx, ch, res)
+ 		}); err != nil {
+ 			if parserErr == nil {
+ 				s.sched.expireRunnersForRuntimeOOM(m, err)
+ 				var serr api.StatusError
+ 				if errors.As(err, &serr) {
+-					ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
++					sendRunnerResponse(requestCtx, ch, gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode})
+ 				} else {
+-					ch <- gin.H{"error": err.Error()}
++					sendRunnerResponse(requestCtx, ch, gin.H{"error": err.Error()})
+ 				}
+ 			}
+ 		}
+ 		if parserErr != nil {
+-			ch <- gin.H{"error": parserErr.Error()}
++			sendRunnerResponse(requestCtx, ch, gin.H{"error": parserErr.Error()})
+ 		}
+ 	}()
+
+@@ -1348,22 +1364,21 @@ func (s *Server) PullHandler(c *gin.Context) {
+ 		return
+ 	}
+
++	ctx, cancel := context.WithCancel(c.Request.Context())
++	defer cancel()
+ 	ch := make(chan any)
+ 	go func() {
+ 		defer close(ch)
+ 		fn := func(r api.ProgressResponse) {
+-			ch <- r
++			sendRunnerResponse(ctx, ch, r)
+ 		}
+
+ 		regOpts := &registryOptions{
+ 			Insecure: req.Insecure,
+ 		}
+
+-		ctx, cancel := context.WithCancel(c.Request.Context())
+-		defer cancel()
+-
+ 		if err := PullModel(ctx, name.DisplayShortest(), runner, regOpts, fn); err != nil {
+-			ch <- gin.H{"error": err.Error()}
++			sendRunnerResponse(ctx, ch, gin.H{"error": err.Error()})
+ 			return
+ 		}
+
+@@ -2376,6 +2391,15 @@ func waitForStream(c *gin.Context, ch chan any) {
+ 	c.JSON(http.StatusOK, latest)
+ }
+
++// A disconnected streaming client stops reading the channel. Let a pull or
++// inference callback unwind so its owner can release resources.
++func sendRunnerResponse(ctx context.Context, ch chan<- any, response any) {
++	select {
++	case ch <- response:
++	case <-ctx.Done():
++	}
++}
++
+ func streamResponse(c *gin.Context, ch chan any) {
+ 	c.Header("Content-Type", "application/x-ndjson")
+ 	c.Stream(func(w io.Writer) bool {
+@@ -2943,6 +2967,16 @@ func (s *Server) ChatHandler(c *gin.Context) {
+ 		return
+ 	}
+
++	if s.sched.usesX90(m) {
++		if len(req.Tools) != 0 || countChatImages(req.Messages) > 0 {
++			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Qwen4 X90 supports text only. Remove images and tools to continue."})
++			return
++		}
++		// Some clients carry the previous model's thinking setting across
++		// a switch. The text-only runner does not emit a thinking channel.
++		req.Think = nil
++	}
++
+ 	thinking := m.genericThinking()
+ 	if thinking == nil {
+ 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
+@@ -3264,10 +3298,11 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
+ 	}
+
+ 	ch := make(chan any)
++	requestCtx := c.Request.Context()
+ 	go func() {
+ 		defer close(ch)
+
+-		err := r.Chat(c.Request.Context(), nativeReq, func(r llm.ChatResponse) {
++		err := r.Chat(requestCtx, nativeReq, func(r llm.ChatResponse) {
+ 			res := api.ChatResponse{
+ 				Model:     req.Model,
+ 				CreatedAt: time.Now().UTC(),
+@@ -3293,15 +3328,15 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
+ 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
+ 			}
+
+-			ch <- res
++			sendRunnerResponse(requestCtx, ch, res)
+ 		})
+ 		if err != nil {
+ 			s.sched.expireRunnersForRuntimeOOM(m, err)
+ 			var serr api.StatusError
+ 			if errors.As(err, &serr) {
+-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
++				sendRunnerResponse(requestCtx, ch, gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode})
+ 			} else {
+-				ch <- gin.H{"error": err.Error()}
++				sendRunnerResponse(requestCtx, ch, gin.H{"error": err.Error()})
+ 			}
+ 		}
+ 	}()
+diff --git a/server/sched.go b/server/sched.go
+index 5f5cb51..2c4c53f 100644
+--- a/server/sched.go
++++ b/server/sched.go
+@@ -76,6 +76,8 @@ type Scheduler struct {
+ 	loaded        map[string]*runnerRef
+
+ 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
++	matchX90Fn      func(string, []string) bool
++	newX90ServerFn  func(string, []string, int) (llm.LlamaServer, error)
+ 	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
+ 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
+ 	getSystemInfoFn func() ml.SystemInfo
+@@ -97,6 +99,8 @@ func InitScheduler(ctx context.Context) *Scheduler {
+ 		expiredCh:       make(chan *runnerRef, maxQueue),
+ 		unloadedCh:      make(chan any, maxQueue),
+ 		loaded:          make(map[string]*runnerRef),
++		matchX90Fn:      llm.IsQwen4X90,
++		newX90ServerFn:  llm.NewQwen4X90,
+ 		newServerFn:     llm.NewLlamaServer,
+ 		getGpuFn:        discover.GPUDevices,
+ 		getSystemInfoFn: discover.GetSystemInfo,
+@@ -106,6 +110,10 @@ func InitScheduler(ctx context.Context) *Scheduler {
+ 	return sched
+ }
+
++func (s *Scheduler) usesX90(m *Model) bool {
++	return s != nil && s.matchX90Fn != nil && m != nil && s.matchX90Fn(m.ModelPath, m.ModelShardPaths)
++}
++
+ // schedulerModelKey returns the scheduler map key for a model.
+ // GGUF-backed models use ModelPath; safetensors/image models without a
+ // ModelPath use the selected manifest digest so distinct child manifests don't
+@@ -250,14 +258,17 @@ func (s *Scheduler) processPending(ctx context.Context) {
+ 			}
+ 			logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
+
+-			for {
++			for pending.ctx.Err() == nil {
+ 				var runnerToExpire *runnerRef
++				exclusive := s.usesX90(pending.model)
+ 				pendingKey := schedulerModelKey(pending.model)
+ 				s.loadedMu.Lock()
+ 				runner := s.loaded[pendingKey]
+ 				loadedCount := len(s.loaded)
++				// The X90 runner owns the device's shared memory while resident.
+ 				runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
+ 				for _, r := range s.loaded {
++					exclusive = exclusive || r.x90
+ 					runnersSnapshot = append(runnersSnapshot, r)
+ 				}
+ 				s.loadedMu.Unlock()
+@@ -272,7 +283,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
+ 						pending.useLoadedRunner(runner, s.finishedReqCh)
+ 						break
+ 					}
+-				} else if maxRunners > 0 && loadedCount >= int(maxRunners) {
++				} else if (exclusive && loadedCount > 0) || (maxRunners > 0 && loadedCount >= int(maxRunners)) {
+ 					slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
+ 					runnerToExpire = s.findRunnerToUnload()
+ 				} else {
+@@ -352,6 +363,11 @@ func (s *Scheduler) processPending(ctx context.Context) {
+ 					runnerToExpire.expireTimer = nil
+ 				}
+ 				runnerToExpire.sessionDuration = 0
++				if exclusive {
++					// Queue later arrivals behind the context or model switch
++					// instead of letting them reset this runner's idle timer.
++					runnerToExpire.draining = true
++				}
+ 				if runnerToExpire.refCount <= 0 {
+ 					s.expiredCh <- runnerToExpire
+ 				}
+@@ -505,6 +521,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
+ // (if any). Returns whether the scheduler needs to evict a model to make this one fit.
+ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
+ 	numParallel := max(int(envconfig.NumParallel()), 1)
++	x90 := s.usesX90(req.model)
+ 	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
+
+ 	// Embedding models should always be loaded with parallel=1
+@@ -532,7 +549,16 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
+
+ 	if llama == nil {
+ 		var err error
+-		if !req.model.IsMLX() {
++		if x90 {
++			// Pass the original blob paths directly. The native runner manages
++			// its own allocation and does not need a llama.cpp metadata load.
++			numParallel, loadGpus = 1, nil
++			if len(req.model.AdapterPaths) != 0 || len(req.model.ProjectorPaths) != 0 || req.model.DraftPath != "" {
++				err = errors.New("Qwen4 X90 does not support external adapters, projectors or draft models")
++			} else {
++				llama, err = s.newX90ServerFn(req.model.ModelPath, req.model.ModelShardPaths, req.opts.NumCtx)
++			}
++		} else if !req.model.IsMLX() {
+ 			var loadErr error
+ 			f, loadErr = llm.LoadModel(req.model.ModelPath, 1024, req.model.ModelShardPaths...)
+ 			if loadErr != nil {
+@@ -640,8 +666,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
+ 			if !requireFull {
+ 				// No other models loaded, yet we still don't fit, so report an error
+ 				slog.Info("model is too large for system memory", "requireFull", requireFull)
+-				s.activeLoading.Close()
+-				s.activeLoading = nil
++				s.closeFailedLoad()
+ 				req.errCh <- err
+ 				return false
+ 			}
+@@ -649,12 +674,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
+ 		}
+
+ 		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
+-		s.activeLoading.Close()
+-		s.activeLoading = nil
+-
+-		s.loadedMu.Lock()
+-		loadedCount := len(s.loaded)
+-		s.loadedMu.Unlock()
++		loadedCount := s.closeFailedLoad()
+ 		otherLoaded := loadedCount > 0
+ 		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
+ 			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, numParallel, completion, systemInfo, loadGpus, launchOpts); ok {
+@@ -724,6 +744,7 @@ iGPUScan:
+ 		totalSize:       totalSize,
+ 		vramSize:        vramSize,
+ 		loading:         true,
++		x90:             x90,
+ 		pid:             llama.Pid(),
+ 		numCtxAuto:      req.numCtxAuto,
+ 		numBatchAuto:    req.numBatchAuto,
+@@ -1365,6 +1386,8 @@ type runnerRef struct {
+ 	llama        llm.LlamaServer
+ 	pid          int
+ 	loading      bool          // True only during initial load, then false forever
++	x90          bool          // This runner uses the exclusive X90 worker
++	draining     bool          // Queue new requests until this runner has stopped
+ 	gpus         []ml.DeviceID // Recorded at time of provisioning
+ 	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
+ 	runner       string
+@@ -1412,7 +1435,7 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool
+ 		timeout = 2 * time.Minute // Initial load can take a long time for big models on slow systems...
+ 	}
+
+-	if runner.Options == nil {
++	if runner.Options == nil || runner.draining {
+ 		return true
+ 	}
+
+@@ -1420,6 +1443,10 @@ func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool
+ 	optsExisting := runner.Options.Runner
+ 	optsNew := req.opts.Runner
+ 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
++	if runner.x90 && (optsExisting.NumCtx > 32768) == (optsNew.NumCtx > 32768) {
++		// Context truncation is per request, the process has two fixed sizes.
++		optsNew.NumCtx = optsExisting.NumCtx
++	}
+ 	if runner.numCtxAuto && req.numCtxAuto {
+ 		optsNew.NumCtx = optsExisting.NumCtx
+ 	}
+@@ -1722,6 +1749,18 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
+ 	return runnerList[0]
+ }
+
++// Shutdown may already have interrupted a blocked Load and cleared the
++// active runner. Serialize both paths so its process is closed only once.
++func (s *Scheduler) closeFailedLoad() int {
++	s.loadedMu.Lock()
++	defer s.loadedMu.Unlock()
++	if s.activeLoading != nil {
++		s.activeLoading.Close()
++		s.activeLoading = nil
++	}
++	return len(s.loaded)
++}
++
+ func (s *Scheduler) unloadAllRunners() {
+ 	s.loadedMu.Lock()
+ 	defer s.loadedMu.Unlock()

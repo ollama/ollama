@@ -58,7 +58,7 @@ void work(Job j) {
                 std::vector<std::string> vars;
                 for(char **p=environ;*p;p++){std::string s=*p;if(s.rfind("HOME=",0)&&s.rfind("OLLAMA_HOST=",0)&&s.rfind("LD_LIBRARY_PATH=",0))vars.push_back(s);}
                 vars.push_back("HOME="+j.root);vars.push_back("OLLAMA_HOST=127.0.0.1:11434");
-                vars.push_back("LD_LIBRARY_PATH=/data/service/hnp/ollama.org/ollama_1.0/lib");
+                vars.push_back("LD_LIBRARY_PATH=/data/service/hnp/ollama.org/ollama_1.1/lib");
                 std::vector<char*> env;for(auto &s:vars)env.push_back(s.data());env.push_back(nullptr);
                 std::vector<std::string> av={"/data/service/hnp/pico_client_guard.org/pico_client_guard_1.0/bin/pico-client-guard","1536",j.path};
                 for(size_t i=1;i<j.args.size();i++)av.push_back(j.args[i]);

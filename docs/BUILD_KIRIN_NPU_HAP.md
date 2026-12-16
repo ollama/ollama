@@ -1,5 +1,9 @@
 # Ollama for HarmonyOS PC（含麒麟 X90 9B NPU 插件）统一构建指南
 
+如需包含 **Qwen4 35B A3B**，请同时传入 `--qwen4-x90-dir "$VERIFIED_WORKERS"`，
+目录结构和配套版本见[35B 构建与安装说明](QWEN4_X90.md)。应用启动后通过
+Models 页面按需下载原版 GGUF。签发可本地安装的 `.app` 需要 26.0.1 或更新版工具链。
+
 本文档提供**从零干净重建**鸿蒙 PC ARM64 版 Ollama HAP（内置 `Qwen3.5-9B` Kirin X90 NPU 融合加速插件、`ollama` CLI 转发代理及独立 `llama.cpp` 原生命令行）的完整说明，覆盖全部 3 个仓库的分支、依赖关系、一键构建脚本、手工分步命令、签名及 `hdc` 部署。
 
 ---

@@ -1,6 +1,8 @@
 # ho-ollama: HarmonyOS PC port (CPU & Kirin X90 NPU)
 
-> **Building & Releasing the full ARM64 + Kirin X90 9B NPU HAP across all 3 repositories (`ho-ollama` + `ho-llama.cpp` + `ho-llama-models`)?**  
+[Qwen4 35B A3B on X90 · 安装、下载与使用](docs/QWEN4_X90.md)
+
+> **Building & Releasing the full ARM64 + Kirin X90 NPU HAP across all 3 repositories (`ho-ollama` + `ho-llama.cpp` + `ho-llama-models`)?**
 > - Unified Build Guide: [docs/BUILD_KIRIN_NPU_HAP.md](docs/BUILD_KIRIN_NPU_HAP.md) and one-click script [harmonyos/tools/build_kirin_npu_hap.sh](harmonyos/tools/build_kirin_npu_hap.sh)  
 > - Release & Artifact Management: [docs/RELEASE_PROCESS.md](docs/RELEASE_PROCESS.md)
 
@@ -16,7 +18,7 @@ maintained executable path and the earlier HAP-managed native-child experiment.
 ## Dependencies
 
 Linux/WSL, Git, Python 3.10+, CMake, Ninja or Make, Go 1.26.0, Node 22+ (tested with 24), npm,
-JDK 17, official HarmonyOS command-line tools/SDK (API23 for the existing HAP), and the
+JDK 17, official HarmonyOS command-line tools/SDK (26.0.1 for the desktop installer, compatible API 23), and the
 [ho-llama.cpp](https://github.com/hkrc-agents/ho-llama.cpp) `harmonyos` branch.
 Dependencies are external; keep SDKs and generated results outside tracked source.
 Obtain the SDK using the [official command-line tools instructions](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-commandline-get). Install [Go](https://go.dev/dl/), [Node.js](https://nodejs.org/en/download) and JDK 17 externally; select their paths explicitly.

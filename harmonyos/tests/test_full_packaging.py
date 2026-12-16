@@ -22,6 +22,29 @@ class FreshPayload(unittest.TestCase):
     def test_complete_payload(self):
         self.assertEqual(verified_files(self.root, self.expected), self.expected)
 
+    def add(self, name, data):
+        path = self.root / name
+        path.write_bytes(data)
+        self.expected[name] = hashlib.sha256(data).hexdigest()
+        return path
+
+    def test_x90_requires_both_executables(self):
+        self.add('lib/ollama/ollama-qwen4-x90', b'short')
+        with self.assertRaisesRegex(ValueError, 'Incomplete X90'):
+            verified_files(self.root, self.expected)
+        self.add('lib/ollama/ollama-qwen4-x90-long', b'long')
+        self.assertEqual(verified_files(self.root, self.expected), self.expected)
+
+    def test_forbidden_payload_even_with_matching_hash(self):
+        for name in ('first.GGUF', 'model.safetensors', 'test.omc', 'signing.p12',
+                     'demo.pem', 'sha256-' + 'a' * 64):
+            with self.subTest(name=name):
+                path = self.add(name, b'GGUF' if name.startswith('sha256-') else b'fixture')
+                with self.assertRaisesRegex(ValueError, 'forbidden'):
+                    verified_files(self.root, self.expected)
+                path.unlink()
+                del self.expected[name]
+
     def test_changed_bytes(self):
         (self.root / 'bin/ollama').write_bytes(b'changed')
         with self.assertRaises(ValueError):

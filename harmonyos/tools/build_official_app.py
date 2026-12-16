@@ -97,13 +97,18 @@ def build(args, source, output, payload):
                CXX=f'{sdk}/llvm/bin/clang++ --target={triple} --sysroot={sdk}/sysroot{arch_flags}')
     # Normally rebuild both. An APP-only candidate explicitly retains the
     # verified CLI, so it must remain compatible with that onboarding contract.
-    app_build_cmd = [go, 'build', '-tags=harmonyos,netcgo']
+    # OHOS Clang defaults to PIE. Match Go's relocation model explicitly so
+    # runtime function pointers survive ASLR even with newer SDKs.
+    go_build = [go, 'build', '-tags=harmonyos,netcgo', '-trimpath']
+    if arch == 'arm64':
+        go_build.append('-buildmode=pie')
+    app_build_cmd = go_build.copy()
     if args.with_onboarding:
         app_build_cmd.append('-ldflags=-X main.harmonySkipOnboarding=0')
     app_build_cmd += ['-o', runs/'ollama-app', './app/cmd/harmony']
     run(app_build_cmd, env=env, log='go-app.log')
     if not args.preserve_cli:
-        run([go, 'build', '-tags=harmonyos,netcgo', '-o', runs/'ollama', '.'], env=env, log='go-cli.log')
+        run([*go_build, '-o', runs/'ollama', '.'], env=env, log='go-cli.log')
     target = output/'payload'
     shutil.copytree(payload, target, dirs_exist_ok=True)
     for name in ('ollama-app', 'ollama'):

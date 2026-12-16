@@ -278,6 +278,11 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// The HAP starts the core at 1024. Legacy desktop defaults may be 4096.
+	// Keep explicit per-request and model choices for prompt truncation.
+	if s.sched.usesX90(m) && (numCtxAuto || ((opts.NumCtx == 1024 || opts.NumCtx == 4096) && !hasOption(requestOpts, "num_ctx") && !hasOption(m.Options, "num_ctx"))) {
+		opts.NumCtx = 32768
+	}
 
 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
 	var runner *runnerRef
@@ -285,6 +290,8 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	case runner = <-runnerCh:
 	case err = <-errCh:
 		return nil, nil, nil, err
+	case <-ctx.Done():
+		return nil, nil, nil, ctx.Err()
 	}
 
 	return runner.llama, m, &opts, nil
@@ -504,6 +511,14 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	if req.Raw && (req.Template != "" || req.System != "" || len(req.Context) > 0) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "raw mode does not support template, system, or context"})
 		return
+	}
+
+	if s.sched.usesX90(m) {
+		if len(req.Images) != 0 {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Qwen4 X90 supports text only. Remove images to continue."})
+			return
+		}
+		req.Think = nil
 	}
 
 	thinking := m.genericThinking()
@@ -740,12 +755,13 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	ch := make(chan any)
+	requestCtx := c.Request.Context()
 	go func() {
 		// TODO (jmorganca): avoid building the response twice both here and below
 		var sb strings.Builder
 		defer close(ch)
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
+		ctx, cancel := context.WithCancel(requestCtx)
 		defer cancel()
 		var parserErr error
 
@@ -803,7 +819,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			}
 
 			if _, err := sb.WriteString(cr.Content); err != nil {
-				ch <- gin.H{"error": err.Error()}
+				sendRunnerResponse(requestCtx, ch, gin.H{"error": err.Error()})
 			}
 
 			if cr.Done {
@@ -812,9 +828,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 
 				if !req.Raw {
-					tokens, err := r.Tokenize(c.Request.Context(), prompt+sb.String())
+					tokens, err := r.Tokenize(requestCtx, prompt+sb.String())
 					if err != nil {
-						ch <- gin.H{"error": err.Error()}
+						sendRunnerResponse(requestCtx, ch, gin.H{"error": err.Error()})
 						return
 					}
 					res.Context = tokens
@@ -826,26 +842,26 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				// visible content, otherwise generate logprobs disappear for models with
 				// builtin thinking/tool parsers.
 				if res.Response != "" || res.Thinking != "" || res.Done || len(res.ToolCalls) > 0 || len(res.Logprobs) > 0 {
-					ch <- res
+					sendRunnerResponse(requestCtx, ch, res)
 				}
 
 				return
 			}
 
-			ch <- res
+			sendRunnerResponse(requestCtx, ch, res)
 		}); err != nil {
 			if parserErr == nil {
 				s.sched.expireRunnersForRuntimeOOM(m, err)
 				var serr api.StatusError
 				if errors.As(err, &serr) {
-					ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
+					sendRunnerResponse(requestCtx, ch, gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode})
 				} else {
-					ch <- gin.H{"error": err.Error()}
+					sendRunnerResponse(requestCtx, ch, gin.H{"error": err.Error()})
 				}
 			}
 		}
 		if parserErr != nil {
-			ch <- gin.H{"error": parserErr.Error()}
+			sendRunnerResponse(requestCtx, ch, gin.H{"error": parserErr.Error()})
 		}
 	}()
 
@@ -1348,22 +1364,21 @@ func (s *Server) PullHandler(c *gin.Context) {
 		return
 	}
 
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
 		fn := func(r api.ProgressResponse) {
-			ch <- r
+			sendRunnerResponse(ctx, ch, r)
 		}
 
 		regOpts := &registryOptions{
 			Insecure: req.Insecure,
 		}
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
-		defer cancel()
-
 		if err := PullModel(ctx, name.DisplayShortest(), runner, regOpts, fn); err != nil {
-			ch <- gin.H{"error": err.Error()}
+			sendRunnerResponse(ctx, ch, gin.H{"error": err.Error()})
 			return
 		}
 
@@ -2376,6 +2391,15 @@ func waitForStream(c *gin.Context, ch chan any) {
 	c.JSON(http.StatusOK, latest)
 }
 
+// A disconnected streaming client stops reading the channel. Let a pull or
+// inference callback unwind so its owner can release resources.
+func sendRunnerResponse(ctx context.Context, ch chan<- any, response any) {
+	select {
+	case ch <- response:
+	case <-ctx.Done():
+	}
+}
+
 func streamResponse(c *gin.Context, ch chan any) {
 	c.Header("Content-Type", "application/x-ndjson")
 	c.Stream(func(w io.Writer) bool {
@@ -2943,6 +2967,16 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	if s.sched.usesX90(m) {
+		if len(req.Tools) != 0 || countChatImages(req.Messages) > 0 {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Qwen4 X90 supports text only. Remove images and tools to continue."})
+			return
+		}
+		// Some clients carry the previous model's thinking setting across
+		// a switch. The text-only runner does not emit a thinking channel.
+		req.Think = nil
+	}
+
 	thinking := m.genericThinking()
 	if thinking == nil {
 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
@@ -3264,10 +3298,11 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	}
 
 	ch := make(chan any)
+	requestCtx := c.Request.Context()
 	go func() {
 		defer close(ch)
 
-		err := r.Chat(c.Request.Context(), nativeReq, func(r llm.ChatResponse) {
+		err := r.Chat(requestCtx, nativeReq, func(r llm.ChatResponse) {
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
@@ -3293,15 +3328,15 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 			}
 
-			ch <- res
+			sendRunnerResponse(requestCtx, ch, res)
 		})
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
 			var serr api.StatusError
 			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
+				sendRunnerResponse(requestCtx, ch, gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode})
 			} else {
-				ch <- gin.H{"error": err.Error()}
+				sendRunnerResponse(requestCtx, ch, gin.H{"error": err.Error()})
 			}
 		}
 	}()
