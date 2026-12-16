@@ -188,6 +188,32 @@ func TestFromChatRequest_WithImage(t *testing.T) {
 	}
 }
 
+func TestFromChatRequest_ReusedToolCallID(t *testing.T) {
+	var req ChatCompletionRequest
+	if err := json.Unmarshal([]byte(`{"model":"test-model","messages":[
+		{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"sunny"},
+		{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":[{"type":"text","text":"noon"}]}
+	]}`), &req); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := FromChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Messages) != 4 {
+		t.Fatalf("got %d messages, want 4", len(result.Messages))
+	}
+	if got := result.Messages[1].ToolName; got != "get_weather" {
+		t.Errorf("first tool result name = %q, want get_weather", got)
+	}
+	if got := result.Messages[3].ToolName; got != "get_time" {
+		t.Errorf("second tool result name = %q, want get_time", got)
+	}
+}
+
 func TestFromChatRequest_ToolMessageArrayContent(t *testing.T) {
 	var req ChatCompletionRequest
 	if err := json.Unmarshal([]byte(`{"model":"test-model","messages":[
