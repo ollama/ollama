@@ -2126,14 +2126,6 @@ components:
               type: not_found_error
               param: null
               code: null
-    OpenAIGenerationUnexpectedError:
-      description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-          example:
-            error: 'ollama cloud is disabled: remote model is unavailable'
 paths:
   /v1/systemone:
     post:
@@ -2503,8 +2495,6 @@ paths:
                   code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        default:
-          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/completions:
     post:
       summary: Create a text completion
@@ -2595,8 +2585,6 @@ paths:
                   code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        default:
-          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/responses:
     post:
       summary: Create a response
@@ -2815,8 +2803,6 @@ paths:
                   code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        default:
-          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /api/generate:
     post:
       summary: Generate a response
