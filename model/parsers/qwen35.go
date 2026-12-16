@@ -38,6 +38,11 @@ type Qwen35Parser struct {
 	// closedThinkPrefill continues every final assistant turn as content: its
 	// renderer closes the think block even when the turn has no content.
 	closedThinkPrefill bool
+	// thinkingInCodeSpan tracks whether the thinking text consumed so far sits
+	// inside an unclosed backtick span (odd backtick parity). A think close
+	// tag the model writes inside such a span is a quoted example of its own
+	// marker, not the end of thinking (#20440).
+	thinkingInCodeSpan bool
 }
 
 func (p *Qwen35Parser) HasToolSupport() bool {
@@ -68,6 +73,7 @@ func (p *Qwen35Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkVal
 	p.buffer.Reset()
 	p.toolParser = Qwen3CoderParser{}
 	p.toolParser.Init(tools, nil, nil)
+	p.thinkingInCodeSpan = false
 
 	thinkingEnabled := thinkValue != nil && thinkValue.Bool()
 	if thinkValue == nil {
@@ -151,6 +157,14 @@ func (p *Qwen35Parser) splitAtTag(tag string, trimAfter bool) (string, string) {
 	return splitAtTag(&p.buffer, tag, trimAfter)
 }
 
+// trackThinkingBackticks folds the backticks of consumed thinking text into
+// the code-span parity so later close-tag occurrences can be classified.
+func (p *Qwen35Parser) trackThinkingBackticks(s string) {
+	if strings.Count(s, "`")%2 == 1 {
+		p.thinkingInCodeSpan = !p.thinkingInCodeSpan
+	}
+}
+
 func (p *Qwen35Parser) eatLeadingWhitespaceAndTransitionTo(nextState qwen35ParserState) ([]qwen35Event, bool) {
 	trimmed := strings.TrimLeftFunc(p.buffer.String(), unicode.IsSpace)
 	p.buffer.Reset()
@@ -211,7 +225,28 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 			p.trimLeadingThinkingSpace = false
 		}
 
-		if strings.Contains(acc, qwen35ThinkingCloseTag) {
+		if idx := strings.Index(acc, qwen35ThinkingCloseTag); idx >= 0 {
+			// Combined backtick parity: spans opened before this chunk plus
+			// backticks in the unconsumed prefix up to the candidate tag.
+			parity := 0
+			if p.thinkingInCodeSpan {
+				parity = 1
+			}
+			if (parity+strings.Count(acc[:idx], "`"))%2 == 1 {
+				// The close tag sits inside a backtick-quoted span, so the model is
+				// writing out its own marker as an example (e.g. ` IPL... please`)
+				// rather than ending thinking (#20440). Pass it through as literal
+				// thinking text and keep scanning for the real close tag.
+				p.trackThinkingBackticks(acc[:idx])
+				quoted := acc[:idx+len(qwen35ThinkingCloseTag)]
+				p.buffer.Reset()
+				p.buffer.WriteString(acc[idx+len(qwen35ThinkingCloseTag):])
+				if len(quoted) > 0 {
+					events = append(events, qwen35EventThinkingContent{content: quoted})
+				}
+				return events, true
+			}
+
 			thinking, remaining := p.splitAtTag(qwen35ThinkingCloseTag, true)
 			if len(thinking) > 0 {
 				events = append(events, qwen35EventThinkingContent{content: thinking})
@@ -229,6 +264,7 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 
 			unambiguous := acc[:ambiguousStart]
 			ambiguous := acc[ambiguousStart:]
+			p.trackThinkingBackticks(unambiguous)
 			p.buffer.Reset()
 			p.buffer.WriteString(ambiguous)
 			if len(unambiguous) > 0 {
@@ -249,6 +285,7 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 		ambiguousStart := len(acc) - whitespaceLen
 		unambiguous := acc[:ambiguousStart]
 		ambiguous := acc[ambiguousStart:]
+		p.trackThinkingBackticks(unambiguous)
 		p.buffer.Reset()
 		p.buffer.WriteString(ambiguous)
 		if len(unambiguous) > 0 {

@@ -177,3 +177,78 @@ func TestQwen4ParserCapabilities(t *testing.T) {
 		t.Fatalf("ThinkingClose() = %v", got)
 	}
 }
+
+func TestQwen4ParserQuotedThinkCloseMidReasoning(t *testing.T) {
+	// #20440: while reasoning, the model can write out its own end-of-thinking
+	// marker as an example. A close tag quoted inside inline code is text, not
+	// the end of thinking, and must not leak into content.
+	const quotedExample = "`" + qwen4TestThinkOpen + qwen4TestThinkClose + "`"
+	const continuation = "The user asks about my markers. Qwen models use " + quotedExample +
+		" to wrap reasoning. Anyway, moving on." + qwen4TestThinkClose + "Final answer."
+
+	assertResult := func(t *testing.T, chunks []string) {
+		t.Helper()
+		var content, thinking strings.Builder
+		parser := ParserForName("qwen4")
+		if parser == nil {
+			t.Fatal("qwen4 parser is not registered")
+		}
+		parser.Init(nil, nil, &api.ThinkValue{Value: true})
+		for i, chunk := range chunks {
+			chunkContent, chunkThinking, _, err := parser.Add(chunk, i == len(chunks)-1)
+			if err != nil {
+				t.Fatalf("chunk %d parse failed: %v", i, err)
+			}
+			content.WriteString(chunkContent)
+			thinking.WriteString(chunkThinking)
+		}
+
+		wantThinking := "The user asks about my markers. Qwen models use " + quotedExample +
+			" to wrap reasoning. Anyway, moving on."
+		if got := thinking.String(); got != wantThinking {
+			t.Fatalf("thinking = %q, want %q", got, wantThinking)
+		}
+		if got := content.String(); got != "Final answer." {
+			t.Fatalf("content = %q, want %q", got, "Final answer.")
+		}
+	}
+
+	assertResult(t, []string{continuation})
+
+	// A chunk boundary inside the quoted close tag must not change the result.
+	mid := len("The user asks about my markers. Qwen models use `" + qwen4TestThinkOpen + "</")
+	assertResult(t, []string{continuation[:mid], continuation[mid:]})
+
+	var runeChunks []string
+	for _, r := range continuation {
+		runeChunks = append(runeChunks, string(r))
+	}
+	assertResult(t, runeChunks)
+}
+
+func TestQwen4ParserQuotedThinkCloseInsideFencedCode(t *testing.T) {
+	// A close tag inside a fenced code block is an example too; the fence's
+	// backticks must not swallow the real close tag afterwards.
+	const continuation = "Here is the shape I recall:\n```\n" + qwen4TestThinkOpen +
+		"\nreasoning\n" + qwen4TestThinkClose + "\n```\nThat is the marker." +
+		qwen4TestThinkClose + "Answer."
+
+	parser := ParserForName("qwen4")
+	if parser == nil {
+		t.Fatal("qwen4 parser is not registered")
+	}
+	parser.Init(nil, nil, &api.ThinkValue{Value: true})
+	content, thinking, _, err := parser.Add(continuation, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantThinking := "Here is the shape I recall:\n```\n" + qwen4TestThinkOpen +
+		"\nreasoning\n" + qwen4TestThinkClose + "\n```\nThat is the marker."
+	if thinking != wantThinking {
+		t.Fatalf("thinking = %q, want %q", thinking, wantThinking)
+	}
+	if content != "Answer." {
+		t.Fatalf("content = %q, want %q", content, "Answer.")
+	}
+}
