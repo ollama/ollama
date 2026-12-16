@@ -3140,11 +3140,13 @@ paths:
   /v1/audio/speech:
     post:
       summary: Generate speech
-      description: |
-        Turn text into speech with a [local speech model](/capabilities/speech). The server sends audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Turn text into speech with a local model."
       operationId: openaiCreateSpeech
       x-mint:
+        content: |
+          The server streams audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-speech
         metadata:
           sidebarTitle: /v1/audio/speech
@@ -3196,14 +3198,15 @@ paths:
   /v1/audio/transcriptions:
     post:
       summary: Transcribe audio
-      description: |
-        Transcribe a WAV recording in the spoken language with the local server. Long recordings are split into pieces based on the model's clip limit.
-
-        With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object in a data frame and ends without a done event.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Transcribe a WAV recording in its original language."
       operationId: openaiCreateTranscription
       x-mint:
+        content: |
+          Long recordings are split into pieces based on the model's clip limit.
+
+          With `stream=true`, the server sends `transcript.text.delta` events as pieces finish and a `transcript.text.done` event with the full text. If processing fails after an event is sent, the stream sends an OpenAI-style `error` object and ends without a done event.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-transcriptions
         metadata:
           sidebarTitle: /v1/audio/transcriptions
@@ -3234,14 +3237,15 @@ paths:
   /v1/audio/translations:
     post:
       summary: Translate audio
-      description: |
-        Translate a WAV recording with the local server. The target language defaults to English. Set `to_language` to choose another language.
-
-        The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Translate a WAV recording."
       operationId: openaiCreateTranslation
       x-mint:
+        content: |
+          The target language defaults to English. Set `to_language` to choose another language.
+
+          The response formats and server-sent events match [audio transcriptions](/api/audio-transcriptions). The `verbose_json` response sets `task` to `translate` and reports the target language.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-translations
         metadata:
           sidebarTitle: /v1/audio/translations
