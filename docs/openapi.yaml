@@ -1181,7 +1181,6 @@ components:
           description: When this chunk was created (ISO 8601)
         message:
           type: object
-          description: "Assistant message content or tool calls delivered in this chunk."
           properties:
             role:
               type: string
@@ -3285,7 +3284,7 @@ paths:
   /api/generate:
     post:
       summary: Generate a response
-      description: "Generate a response for a prompt. Direct cloud requests require an Ollama bearer API key."
+      description: "Generate a response for a prompt."
       operationId: generate
       servers:
         - url: http://localhost:11434
@@ -3296,6 +3295,8 @@ paths:
         - {}
         - bearerAuth: []
       x-mint:
+        content: |
+          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
           sidebarTitle: Generate a response
         href: /api/generate
@@ -3382,6 +3383,17 @@ paths:
               "model": "gemma4:31b",
               "keep_alive": 0
             }'
+        - lang: bash
+          label: "Cloud request"
+          source: |
+            curl https://ollama.com/api/generate \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "prompt": "Why is the sky blue?",
+              "stream": false
+            }'
       requestBody:
         required: true
         content:
@@ -3416,7 +3428,7 @@ paths:
   /api/chat:
     post:
       summary: Generate a chat message
-      description: "Generate the next assistant message in a conversation. Direct cloud requests require an Ollama bearer API key."
+      description: "Generate the next assistant message in a conversation."
       operationId: chat
       servers:
         - url: http://localhost:11434
@@ -3427,6 +3439,8 @@ paths:
         - {}
         - bearerAuth: []
       x-mint:
+        content: |
+          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
         metadata:
           sidebarTitle: Chat with a model
         href: /api/chat
@@ -3550,6 +3564,22 @@ paths:
                   ]
                 }
               ]
+            }'
+        - lang: bash
+          label: "Cloud request"
+          source: |
+            curl https://ollama.com/api/chat \
+              -H "Authorization: Bearer $OLLAMA_API_KEY" \
+              -H 'Content-Type: application/json' \
+              -d '{
+              "model": "gemma4:31b",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Why is the sky blue?"
+                }
+              ],
+              "stream": false
             }'
       requestBody:
         required: true
@@ -4070,12 +4100,13 @@ paths:
   /api/create:
     post:
       summary: Create a model
-      description: |
-        Create a model from an existing model or uploaded files. After streaming starts, failures arrive as an NDJSON line with an error field.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Create a model from an existing model or uploaded files."
       operationId: create
       x-mint:
+        content: |
+          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Create a model
         href: /api/create
@@ -4236,12 +4267,13 @@ paths:
   /api/pull:
     post:
       summary: Pull a model
-      description: |
-        Download a model to the local server. After streaming starts, failures arrive as an NDJSON line with an error field.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Download a model to the local server."
       operationId: pull
       x-mint:
+        content: |
+          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Pull a model
         href: /api/pull
@@ -4292,12 +4324,13 @@ paths:
   /api/push:
     post:
       summary: Push a model
-      description: |
-        Upload a local model to a registry. After streaming starts, failures arrive as an NDJSON line with an error field.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Upload a local model to a registry."
       operationId: push
       x-mint:
+        content: |
+          After streaming starts, failures arrive as an NDJSON line with an `error` field.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Push a model
         href: /api/push
@@ -4348,12 +4381,11 @@ paths:
   /api/delete:
     delete:
       summary: Delete a model
-      description: |
-        Delete a model from the local server.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Delete a model from the local server."
       operationId: delete
       x-mint:
+        content: |
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Delete a model
         href: /api/delete
