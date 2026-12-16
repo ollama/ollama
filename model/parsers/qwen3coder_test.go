@@ -387,6 +387,41 @@ func TestQwenToolParser(t *testing.T) {
 
 	steps := []step{
 		{
+			// Seen from qwen4 with thinking enabled (#16383): the first argument is
+			// written as `name = "value"` and closed with no open parameter.
+			name: "stray parameter close before the first parameter",
+			tools: []api.Tool{tool("write_file_content", map[string]api.ToolProperty{
+				"path":    {Type: api.PropertyType{"string"}},
+				"content": {Type: api.PropertyType{"string"}},
+			})},
+			rawToolCall: `<function=write_file_content>
+path = "solution.py"
+</parameter>
+<parameter=path>
+solution.py
+</parameter>
+<parameter=content>
+print(1)
+</parameter>
+</function>`,
+			wantToolCall: api.ToolCall{Function: api.ToolCallFunction{
+				Name:      "write_file_content",
+				Arguments: testArgs(map[string]any{"path": "solution.py", "content": "print(1)"}),
+			}},
+		},
+		{
+			name: "stray parameter close between parameters",
+			tools: []api.Tool{tool("write", map[string]api.ToolProperty{
+				"path":    {Type: api.PropertyType{"string"}},
+				"content": {Type: api.PropertyType{"string"}},
+			})},
+			rawToolCall: `<function=write><parameter=path>a.py</parameter></parameter><parameter=content>x = 1</parameter></function>`,
+			wantToolCall: api.ToolCall{Function: api.ToolCallFunction{
+				Name:      "write",
+				Arguments: testArgs(map[string]any{"path": "a.py", "content": "x = 1"}),
+			}},
+		},
+		{
 			name: "literal function close in string parameter",
 			tools: []api.Tool{tool("write", map[string]api.ToolProperty{
 				"content": {Type: api.PropertyType{"string"}},
@@ -1205,6 +1240,32 @@ func TestQwen3CoderParserRejectsMalformedParameters(t *testing.T) {
 		if err == nil || len(calls) != 0 {
 			t.Errorf("raw=%q: expected rejection without tool calls, got calls=%#v, err=%v", raw, calls, err)
 		}
+	}
+}
+
+func TestQwen3CoderParserRecoversStrayParameterClose(t *testing.T) {
+	// End to end through Add: before, this returned "element <function> closed
+	// by </parameter>" and the server answered with HTTP 500 (#16383).
+	raw := "<function=write>\npath = \"a.py\"\n</parameter>\n<parameter=path>\na.py\n</parameter>\n</function>"
+
+	parser := Qwen3CoderParser{}
+	parser.Init([]api.Tool{tool("write", map[string]api.ToolProperty{
+		"path": {Type: api.PropertyType{"string"}},
+	})}, nil, nil)
+
+	content, _, calls, err := parser.Add(toolOpenTag+raw+toolCloseTag, true)
+	if err != nil {
+		t.Fatalf("Add returned error: %v", err)
+	}
+	if content != "" {
+		t.Errorf("content = %q, want empty", content)
+	}
+	want := api.ToolCall{Function: api.ToolCallFunction{
+		Name:      "write",
+		Arguments: testArgs(map[string]any{"path": "a.py"}),
+	}}
+	if len(calls) != 1 || !toolCallEqual(calls[0], want) {
+		t.Fatalf("calls = %#v, want [%#v]", calls, want)
 	}
 }
 

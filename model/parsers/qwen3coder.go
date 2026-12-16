@@ -450,6 +450,14 @@ func transformToXML(raw string) string {
 			parameterDepth++
 		case tag == "</parameter>" && parameterDepth > 0:
 			parameterDepth--
+		case tag == "</parameter>":
+			// A close with no open parameter. Qwen models sometimes write an
+			// argument as `name = "value"` right after `<function=...>` and then
+			// close it, mostly with thinking enabled. Nothing between parameters
+			// is part of a value, so drop the stray tag instead of failing the
+			// whole call with "element <function> closed by </parameter>".
+			lastIdx = loc[1]
+			continue
 		}
 		// Only a function-level close ends the call. A parameter can contain
 		// this literal text, but still needs its own closing tag.
