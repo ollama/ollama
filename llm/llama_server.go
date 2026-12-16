@@ -2046,7 +2046,7 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 // isDroppedConnection reports whether err means the peer closed the
 // connection before the request was answered.
 func isDroppedConnection(err error) bool {
-	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || isDroppedConnectionPlatform(err)
 }
 
 func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatRequest) (string, error) {
