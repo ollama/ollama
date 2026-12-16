@@ -201,6 +201,7 @@ console.log(response.message.content);
 - [Kerlig AI](https://www.kerlig.com/) - AI writing assistant for macOS
 - [Hillnote](https://hillnote.com) - Markdown-first AI workspace
 - [Perfect Memory AI](https://www.perfectmemory.ai/) - Productivity AI personalized by screen and meeting history
+- [purr](https://github.com/axiads/purr) - Desktop chat, document parsing and coding agent for Linux, Windows, and macOS, tuned for small local models
 
 #### Mobile
 
