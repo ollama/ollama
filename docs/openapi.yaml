@@ -849,7 +849,7 @@ components:
           description: "Instructions inserted before the input as a system message."
         tools:
           type: array
-          description: "Tool definitions available to the model."
+          description: "Tool definitions available to the model. Built-in web search is available on Ollama Cloud for accounts with access."
           items:
             type: object
             required: [type]
@@ -2424,14 +2424,6 @@ components:
               type: not_found_error
               param: null
               code: null
-    OpenAIGenerationUnexpectedError:
-      description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIGenerationHTTPError"
-          example:
-            error: 'ollama cloud is disabled: remote model is unavailable'
     OpenAIAudioTextSuccess:
       description: The transcription or translation in the requested format.
       content:
@@ -2871,8 +2863,6 @@ paths:
                   code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        default:
-          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/completions:
     post:
       summary: Create a text completion
@@ -2963,8 +2953,6 @@ paths:
                   code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        default:
-          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /v1/responses:
     post:
       summary: Create a response
@@ -2984,7 +2972,7 @@ paths:
 
           To return a function result, send the earlier `function_call` and a matching `function_call_output` in `input`. Reuse the `call_id` from the response.
 
-          For direct cloud requests, send an Ollama bearer API key. Ollama Cloud supports the built-in `web_search` tool when web search is available to your account. Include `{"type":"web_search"}` in `tools`.
+          For direct cloud requests, send an Ollama bearer API key.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/openai-responses
@@ -3183,8 +3171,6 @@ paths:
                   code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
-        default:
-          $ref: "#/components/responses/OpenAIGenerationUnexpectedError"
   /api/generate:
     post:
       summary: Generate a response
