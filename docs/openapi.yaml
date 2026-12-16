@@ -3289,10 +3289,7 @@ paths:
   /v1/models:
     get:
       summary: List OpenAI-compatible models
-      description: |
-        List installed models on the local server or cloud models at https://ollama.com.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "List models available on the selected server."
       operationId: openaiListModels
       servers:
         - url: http://localhost:11434
@@ -3300,6 +3297,10 @@ paths:
         - url: https://ollama.com
           description: Ollama's cloud
       x-mint:
+        content: |
+          The local server lists installed models. Ollama Cloud lists models in its catalog.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: /v1/models
         href: /api/openai-models
@@ -3327,13 +3328,7 @@ paths:
   /v1/models/{model}:
     get:
       summary: Retrieve an OpenAI-compatible model
-      description: |
-        Returns metadata for one model. Use an identifier from [List OpenAI-compatible models](/api/openai-models) for the same server.
-        To look up a cloud model through the local server, sign in to Ollama and use the model's `:cloud` name.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
-
-        If the local server returns `401` with a `signin_url`, open it to sign in. If Ollama Cloud returns `410`, choose a model from the current list.
+      description: "Get metadata for one model."
       operationId: openaiRetrieveModel
       servers:
         - url: http://localhost:11434
@@ -3341,6 +3336,12 @@ paths:
         - url: https://ollama.com
           description: Ollama's cloud
       x-mint:
+        content: |
+          Use an identifier from [List OpenAI-compatible models](/api/openai-models) for the same server. To look up a cloud model through the local server, sign in to Ollama and use its `:cloud` name.
+
+          If the local server returns `401` with a `signin_url`, open it to sign in. If Ollama Cloud returns `410`, choose a model from the current list.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: /v1/models/{model}
         href: /api/openai-retrieve-model
@@ -3408,12 +3409,13 @@ paths:
   /v1/embeddings:
     post:
       summary: Generate OpenAI-compatible embeddings
-      description: |
-        Generate embeddings from text with a local Ollama server. Send one string or a list of strings.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Generate embeddings from text with a local Ollama server."
       operationId: openaiCreateEmbedding
       x-mint:
+        content: |
+          Send one string or a list of strings.
+
+          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: /v1/embeddings
         href: /api/openai-embeddings
