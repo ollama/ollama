@@ -17,6 +17,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: API Key
+      description: "Use an Ollama API key for direct requests to `https://ollama.com`. The local server does not require an API key."
     anthropicApiKey:
       type: apiKey
       in: header
@@ -2169,7 +2170,7 @@ components:
         max_tokens:
           type: integer
           minimum: 1
-          description: Maximum number of tokens to generate
+          description: Maximum number of tokens to generate. Must be at least 1.
         messages:
           type: array
           description: "Conversation history in order."
@@ -2482,24 +2483,11 @@ components:
               type: api_error
               param: null
               code: null
-    OpenAIAudioUnexpectedError:
-      description: An Ollama error returned before the audio response starts.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/OpenAIAudioErrorResponse"
-          example:
-            error:
-              message: server busy, please try again.  maximum pending requests exceeded
-              type: api_error
-              param: null
-              code: null
 paths:
   /v1/systemone:
     post:
       summary: Answer typed questions
-      description: |
-        Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud. Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples.
+      description: "Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud."
       operationId: systemone
       servers:
         - url: http://localhost:11434
@@ -2515,6 +2503,8 @@ paths:
           title: System One
           sidebarTitle: System One
         content: |
+          Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples.
+
           - Returns one JSON response; streaming, video, tools, and generation controls are not supported.
           - Local requests' text and schema, excluding images, must fit within 64 KiB, and the whole request within 32 MiB, including base64 and JSON. The complete input must fit the loaded context window. Nimble and Tev also require two token positions for scoring. Input is never truncated.
           - Cloud models need a paid plan or purchased [usage credits](https://ollama.com/pricing). Cloud requests accept up to 64 questions, named with up to 100 ASCII letters, digits, `_`, `.`, or `-`, and up to 4 images of at most 4 MiB and 16 megapixels each, 8 MiB in total. Requests must fit within 13 MiB, and input must fit the model's 65,536-token context window.
@@ -3192,7 +3182,7 @@ paths:
         href: /api/generate
       x-codeSamples:
         - lang: bash
-          label: Default
+          label: Local streaming
           source: |
             curl http://localhost:11434/api/generate -d '{
               "model": "gemma4:31b",
@@ -3303,7 +3293,7 @@ paths:
               example:
                 model: "gemma4:31b"
                 created_at: "2025-10-17T23:14:07.414671Z"
-                response: "Hello! How can I help you today?"
+                response: "The sky looks blue because air scatters blue light more than red light."
                 done: true
                 done_reason: "stop"
                 total_duration: 174560334
@@ -3315,6 +3305,11 @@ paths:
             application/x-ndjson:
               schema:
                 $ref: "#/components/schemas/GenerateStreamEvent"
+              example:
+                model: gemma4:31b
+                created_at: '2025-10-17T23:14:07.414671Z'
+                response: The sky looks blue
+                done: false
   /api/chat:
     post:
       summary: Generate a chat message
@@ -3336,7 +3331,7 @@ paths:
         href: /api/chat
       x-codeSamples:
         - lang: bash
-          label: Default
+          label: Local streaming
           source: |
             curl http://localhost:11434/api/chat -d '{
               "model": "gemma4:31b",
@@ -3495,7 +3490,7 @@ paths:
                 created_at: "2025-10-17T23:14:07.414671Z"
                 message:
                   role: "assistant"
-                  content: "Hello! How can I help you today?"
+                  content: "The sky looks blue because air scatters blue light more than red light."
                 done: true
                 done_reason: "stop"
                 total_duration: 174560334
@@ -3507,6 +3502,13 @@ paths:
             application/x-ndjson:
               schema:
                 $ref: "#/components/schemas/ChatStreamEvent"
+              example:
+                model: gemma4:31b
+                created_at: '2025-10-17T23:14:07.414671Z'
+                message:
+                  role: assistant
+                  content: The sky looks blue
+                done: false
   /api/embed:
     post:
       summary: Generate embeddings
@@ -4076,11 +4078,11 @@ paths:
           description: Failed to inspect blob
     post:
       summary: Push a blob
-      description: |
-        Upload a blob to the local server by digest.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Upload a blob to the local server by digest."
       operationId: createBlob
+      x-mint:
+        content: |
+          See the [Errors guide](/api/errors) for other HTTP statuses.
       parameters:
         - $ref: "#/components/parameters/DigestParam"
       requestBody:
@@ -4455,7 +4457,7 @@ paths:
       operationId: openaiCreateSpeech
       x-mint:
         content: |
-          The server streams audio as the model generates it. If generation fails after audio starts, the connection closes and the output may be incomplete.
+          The response streams binary audio. The curl example saves the default WAV response to `speech.wav`. If generation fails after audio starts, the connection closes and the output may be incomplete.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/audio-speech
@@ -4482,14 +4484,8 @@ paths:
         "200":
           description: Streamed 16-bit mono audio at 24 kHz. WAV is the default and its header indicates an unknown length. PCM returns raw little-endian samples.
           content:
-            audio/wav:
-              schema:
-                type: string
-                format: binary
-            audio/pcm:
-              schema:
-                type: string
-                format: binary
+            audio/wav: {}
+            audio/pcm: {}
         "400":
           description: Invalid request or a model without the required audio capability.
           content:
@@ -4504,8 +4500,6 @@ paths:
                   code: null
         "404":
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
-        default:
-          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /v1/audio/transcriptions:
     post:
       summary: Transcribe audio
@@ -4543,8 +4537,6 @@ paths:
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
         "413":
           $ref: "#/components/responses/OpenAIAudioUploadTooLarge"
-        default:
-          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /v1/audio/translations:
     post:
       summary: Translate audio
@@ -4583,8 +4575,6 @@ paths:
           $ref: "#/components/responses/OpenAIAudioModelNotFound"
         "413":
           $ref: "#/components/responses/OpenAIAudioUploadTooLarge"
-        default:
-          $ref: "#/components/responses/OpenAIAudioUnexpectedError"
   /api/usage:
     get:
       summary: Cloud usage
@@ -4807,14 +4797,6 @@ paths:
                   type: not_found_error
                   message: model 'example-model' not found
                 request_id: req_8d3a4f1289bc56e701d9a342
-        default:
-          description: The request failed. Local errors before compatibility handling can use the native Ollama error format.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
-              example:
-                error: 'ollama cloud is disabled: remote model is unavailable'
   /api/balance:
     get:
       summary: Balance
