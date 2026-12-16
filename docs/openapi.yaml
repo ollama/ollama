@@ -3140,7 +3140,7 @@ paths:
   /v1/audio/speech:
     post:
       summary: Generate speech
-      description: "Turn text into speech with a local model."
+      description: "Turn text into speech with a [local speech model](/capabilities/speech)."
       operationId: openaiCreateSpeech
       x-mint:
         content: |
