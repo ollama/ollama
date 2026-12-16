@@ -36,8 +36,8 @@ function isHarmonyPlatform(): boolean {
 
 export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
   const isHarmony = isHarmonyPlatform();
-  const { settings, setSettings } = useSettings();
-  const { data: allAvailableModels = [], isLoading: isAllModelsLoading } =
+  const { settings, settingsData, setSettings } = useSettings();
+  const { data: allAvailableModels = [], isLoading: isAllModelsLoading, isError: modelsError } =
     useModels("");
   const { data: models = [], isLoading } = useModels(searchQuery || "");
   const { cloudDisabled } = useCloudStatus();
@@ -48,7 +48,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
   const { data: inferenceComputeResponse } = useQuery({
     queryKey: ["inferenceCompute"],
     queryFn: getInferenceCompute,
-    enabled: !settings.selectedModel, // Only fetch if no model is selected
+    enabled: !isHarmony && !settings.selectedModel,
   });
 
   const inferenceComputes = inferenceComputeResponse?.inferenceComputes || [];
@@ -165,7 +165,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
   // local or recommended models (e.g. after deleting a model), so chat never
   // keeps a deleted ghost model selected.
   useEffect(() => {
-    if (!isHarmony || isAllModelsLoading || !settings.selectedModel) {
+    if (!isHarmony || isAllModelsLoading || modelsError || !settings.selectedModel) {
       return;
     }
     const exists = allAvailableModels.some((m) =>
@@ -180,6 +180,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
   }, [
     isHarmony,
     isAllModelsLoading,
+    modelsError,
     allAvailableModels,
     settings.selectedModel,
     setSettings,
@@ -192,7 +193,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
       return;
     }
 
-    if (isHarmony && isAllModelsLoading) {
+    if (isHarmony && (isAllModelsLoading || modelsError || !settingsData)) {
       return;
     }
 
@@ -230,6 +231,8 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
     isChatLoading,
     isHarmony,
     isAllModelsLoading,
+    modelsError,
+    settingsData,
     allAvailableModels,
     settings.selectedModel,
     setSettings,
@@ -237,6 +240,15 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
 
   // On initial load, if no model is selected, set default model
   useEffect(() => {
+    if (isHarmony) {
+      // On a fresh install, wait for a local download instead of persisting
+      // a remote recommendation. A search filter must not change the default.
+      if (!settingsData || settings.selectedModel || isAllModelsLoading || modelsError) return;
+      if (currentChatId && currentChatId !== "new") return;
+      const local = allAvailableModels.find((m) => m.digest && !m.isCloud());
+      if (local) void setSettings({ SelectedModel: local.model });
+      return;
+    }
     if (
       isLoading ||
       inferenceComputes.length === 0 ||
@@ -258,6 +270,13 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
       setSettings({ SelectedModel: defaultModel.model });
     }
   }, [
+    isHarmony,
+    settingsData,
+    isAllModelsLoading,
+    modelsError,
+    allAvailableModels,
+    currentChatId,
+    setSettings,
     isLoading,
     inferenceComputes.length,
     models.length,

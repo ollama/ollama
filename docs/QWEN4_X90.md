@@ -4,17 +4,30 @@
 可用磁盘空间，另为应用、系统和其他模型留出余量。长上下文需要更多可用内存。
 本机运行文本对话，无需另起推理服务器。
 
-## 安装和下载
+## 通过 USB 安装 HDC 调试预览版
 
-1. 从 [HarmonyOS 预览版](https://github.com/hkrc-agents/ho-ollama/releases/tag/latest-preview)
-   下载 `ollama-harmonyos-arm64-signed.app.zip`。可用同页的 `SHA256SUMS.txt`
-   核对下载文件。解压后在鸿蒙 PC 上打开签名的 `.app` 并完成安装。
-2. 打开 Ollama，进入 **Models**，在 **Qwen4 35B A3B** 卡片点击 **Download**。
+1. 从 [Qwen4 HDC 预览版](https://github.com/hkrc-agents/ho-ollama/releases/tag/v0.2.0-harmonyos-arm64-hdc.1)
+   下载 **Ollama-X90-HDC.zip**，用同页的 `SHA256SUMS.txt` 核对文件并解压。
+   工程内已包含完整的未签名 HAP，无需额外下载 HNP、算子或模型。
+2. 在开发电脑上用 DevEco Studio 26.0.1 Release 打开 `OllamaDebug`，
+   通过 USB 连接目标鸿蒙 PC 并确认调试授权。进入 **File → Project Structure →
+   Project → Signing Configs**，登录有权签名 `com.pico.ollama` 的开发者账号，
+   选择自动生成签名并应用 `default` 调试配置。调试签名需要覆盖当前设备。
+3. 选择 `entry` 和目标设备并运行 Debug。也可以构建已签名的 HAP 后，在工程根目录执行
+   `hdc install -r entry/build/default/outputs/default/entry-default-signed.hap`。
+   工程通过仓库的 SignHap 钩子校验并签发内置的完整 HAP。请保管好本地签名文件。
+
+如果出现安装错误 9568407，请先排查其他演示应用是否已占用 `ollama` 等公共命令。
+确认冲突应用及数据备份后再处理，避免手动删除系统目录中的链接。
+
+## 在鸿蒙 PC 上下载模型
+
+1. 打开 Ollama，进入 **Models**，在 **Qwen4 35B A3B** 卡片点击 **Download**。
    也可以在模型输入框填写 `qwen4:35b`。安装包不包含模型权重。
-3. 下载期间请保留 Models 页面，等待两片 GGUF 全部下载并通过 SHA-256 校验。
+2. 下载期间请保留 Models 页面，等待两片 GGUF 全部下载并通过 SHA-256 校验。
    如果切换页面或网络中断导致下载暂停，请回到 Models 页面点 **Resume download**。
    客户端会检查已下载的部分并从断点继续。
-4. 在新对话的模型选择框选中 **qwen4:35b**，发送“你好”。首次加载需要在
+3. 在新对话的模型选择框选中 **qwen4:35b**，发送“你好”。首次加载需要在
    本机准备运行时权重，耗时高于模型已就绪时的首字时延。
    之后可直接继续对话。
 

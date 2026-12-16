@@ -105,6 +105,13 @@ export function ModelsPage() {
         setDownloadStatus(event.status + bytes);
       });
       setDownloadStatus("Download complete");
+      if (name === "qwen4:35b" && query.data?.models.length === 0 && !controller.signal.aborted) {
+        try {
+          await setSettings({ SelectedModel: name });
+        } catch {
+          setError("Download complete. Select qwen4:35b in a new chat.");
+        }
+      }
     } catch (e) {
       if (controller.signal.aborted) setDownloadStatus("Download cancelled; downloaded data is retained by Ollama for retry.");
       else { setError(String(e)); setDownloadStatus("Download failed"); }

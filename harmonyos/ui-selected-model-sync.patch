@@ -79,13 +79,13 @@ index 2dba77d8..405156ed 100644
              </div>
            );
 diff --git a/app/ui/app/src/hooks/useSelectedModel.ts b/app/ui/app/src/hooks/useSelectedModel.ts
-index abc288e2..5fe9c08f 100644
+index abc288e..325cf47 100644
 --- a/app/ui/app/src/hooks/useSelectedModel.ts
 +++ b/app/ui/app/src/hooks/useSelectedModel.ts
 @@ -19,8 +19,26 @@ export function recommendDefaultModel(totalVRAM: number): string {
    return "gpt-oss:20b";
  }
- 
+
 +function normalizeModelName(name: string): string {
 +  const trimmed = name.trim();
 +  if (!trimmed) return "";
@@ -102,17 +102,27 @@ index abc288e2..5fe9c08f 100644
 +}
 +
  export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
+-  const { settings, setSettings } = useSettings();
 +  const isHarmony = isHarmonyPlatform();
-   const { settings, setSettings } = useSettings();
-+  const { data: allAvailableModels = [], isLoading: isAllModelsLoading } =
++  const { settings, settingsData, setSettings } = useSettings();
++  const { data: allAvailableModels = [], isLoading: isAllModelsLoading, isError: modelsError } =
 +    useModels("");
    const { data: models = [], isLoading } = useModels(searchQuery || "");
    const { cloudDisabled } = useCloudStatus();
    const { data: chatData, isLoading: isChatLoading } = useChat(
+@@ -30,7 +48,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
+   const { data: inferenceComputeResponse } = useQuery({
+     queryKey: ["inferenceCompute"],
+     queryFn: getInferenceCompute,
+-    enabled: !settings.selectedModel, // Only fetch if no model is selected
++    enabled: !isHarmony && !settings.selectedModel,
+   });
+
+   const inferenceComputes = inferenceComputeResponse?.inferenceComputes || [];
 @@ -86,8 +104,21 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
        );
      }
- 
+
 +    const matchedModel =
 +      models.find((m) => matchesModelName(m.model, settings.selectedModel)) ||
 +      allAvailableModels.find((m) =>
@@ -142,15 +152,15 @@ index abc288e2..5fe9c08f 100644
      settings.selectedModel,
      cloudDisabled,
      recommendedModel,
-@@ -127,6 +161,30 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
+@@ -127,6 +161,31 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
      settings.selectedModel,
    ]);
- 
+
 +  // On HarmonyOS, clear persisted SelectedModel if it no longer exists in
 +  // local or recommended models (e.g. after deleting a model), so chat never
 +  // keeps a deleted ghost model selected.
 +  useEffect(() => {
-+    if (!isHarmony || isAllModelsLoading || !settings.selectedModel) {
++    if (!isHarmony || isAllModelsLoading || modelsError || !settings.selectedModel) {
 +      return;
 +    }
 +    const exists = allAvailableModels.some((m) =>
@@ -165,6 +175,7 @@ index abc288e2..5fe9c08f 100644
 +  }, [
 +    isHarmony,
 +    isAllModelsLoading,
++    modelsError,
 +    allAvailableModels,
 +    settings.selectedModel,
 +    setSettings,
@@ -173,18 +184,18 @@ index abc288e2..5fe9c08f 100644
    // Set model from chat history when chat data loads
    useEffect(() => {
      // Only run this effect if we have a valid currentChatId
-@@ -134,6 +192,10 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
+@@ -134,6 +193,10 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
        return;
      }
- 
-+    if (isHarmony && isAllModelsLoading) {
+
++    if (isHarmony && (isAllModelsLoading || modelsError || !settingsData)) {
 +      return;
 +    }
 +
      if (
        chatData?.chat?.messages &&
        !isChatLoading &&
-@@ -144,8 +206,13 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
+@@ -144,8 +207,13 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
        for (const message of messages) {
          if (message.model) {
            const chatModelName = message.model;
@@ -193,19 +204,124 @@ index abc288e2..5fe9c08f 100644
 +            allAvailableModels.some((m) =>
 +              matchesModelName(m.model, chatModelName),
 +            );
- 
+
 -          if (chatModelName !== settings.selectedModel) {
 +          if (chatModelAvailable && !matchesModelName(chatModelName, settings.selectedModel)) {
              setSettings({ SelectedModel: chatModelName });
            }
- 
-@@ -161,6 +228,9 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
+
+@@ -161,12 +229,26 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
      currentChatId,
      chatData,
      isChatLoading,
 +    isHarmony,
 +    isAllModelsLoading,
++    modelsError,
++    settingsData,
 +    allAvailableModels,
      settings.selectedModel,
      setSettings,
    ]);
+
+   // On initial load, if no model is selected, set default model
+   useEffect(() => {
++    if (isHarmony) {
++      // On a fresh install, wait for a local download instead of persisting
++      // a remote recommendation. A search filter must not change the default.
++      if (!settingsData || settings.selectedModel || isAllModelsLoading || modelsError) return;
++      if (currentChatId && currentChatId !== "new") return;
++      const local = allAvailableModels.find((m) => m.digest && !m.isCloud());
++      if (local) void setSettings({ SelectedModel: local.model });
++      return;
++    }
+     if (
+       isLoading ||
+       inferenceComputes.length === 0 ||
+@@ -188,6 +270,13 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
+       setSettings({ SelectedModel: defaultModel.model });
+     }
+   }, [
++    isHarmony,
++    settingsData,
++    isAllModelsLoading,
++    modelsError,
++    allAvailableModels,
++    currentChatId,
++    setSettings,
+     isLoading,
+     inferenceComputes.length,
+     models.length,
+diff --git a/app/ui/app/src/hooks/useSettings.ts b/app/ui/app/src/hooks/useSettings.ts
+index bfed164..055aea2 100644
+--- a/app/ui/app/src/hooks/useSettings.ts
++++ b/app/ui/app/src/hooks/useSettings.ts
+@@ -39,12 +39,39 @@ export function useSettings({
+     refetchInterval,
+   });
+
+-  // Update settings with useMutation
+-  const updateSettingsMutation = useMutation({
+-    mutationFn: updateSettings,
+-    onSuccess: () => {
+-      // Invalidate the query to ensure fresh data
+-      queryClient.invalidateQueries({ queryKey: ["settings"] });
++  const harmony =
++    typeof window !== "undefined" && window.OLLAMA_PLATFORM === "harmonyos";
++  // The API replaces a complete settings document. Multiple mounted hooks
++  // must merge their changes with the result of the previous write.
++  const { mutateAsync: saveSettings } = useMutation({
++    scope: harmony ? { id: "harmony-settings" } : undefined,
++    mutationFn: async (updates: SettingsUpdate) => {
++      let current = settingsData?.settings;
++      if (harmony) {
++        const cached = queryClient.getQueryData<Awaited<ReturnType<typeof getSettings>>>(["settings"]);
++        const latest = cached ?? await queryClient.fetchQuery({
++          queryKey: ["settings"], queryFn: getSettings,
++        });
++        current = latest?.settings;
++      }
++      if (!current) return;
++      if (
++        harmony &&
++        (Object.keys(updates) as (keyof SettingsUpdate)[]).every(
++          (key) => current[key] === updates[key],
++        )
++      ) return;
++      return updateSettings(new Settings({ ...current, ...updates }));
++    },
++    onSuccess: async (saved) => {
++      if (!saved) return;
++      if (harmony) {
++        // A background GET begun before this POST can still hold the old model.
++        await queryClient.cancelQueries({ queryKey: ["settings"], exact: true });
++        queryClient.setQueryData(["settings"], saved);
++      } else {
++        queryClient.invalidateQueries({ queryKey: ["settings"] });
++      }
+     },
+   });
+
+@@ -63,19 +90,13 @@ export function useSettings({
+     [settingsData?.settings],
+   );
+
+-  // Single function to update most settings
++  // Depending on the mutation result object here re-triggers effects on
++  // every transition to pending, including the home view persistence effect.
+   const setSettings = useCallback(
+     async (updates: SettingsUpdate) => {
+-      if (!settingsData?.settings) return;
+-
+-      const updatedSettings = new Settings({
+-        ...settingsData.settings,
+-        ...updates,
+-      });
+-
+-      await updateSettingsMutation.mutateAsync(updatedSettings);
++      await saveSettings(updates);
+     },
+-    [settingsData?.settings, updateSettingsMutation],
++    [saveSettings],
+   );
+
+   return useMemo(

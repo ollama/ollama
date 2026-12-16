@@ -65,8 +65,25 @@ describe("HarmonyOS X90 recommendation", () => {
     expect(mocks.download).not.toHaveBeenCalled();
     await act(async () => tree.root.findByProps(download).props.onClick());
     expect(mocks.download).toHaveBeenCalledWith("qwen4:35b", expect.any(AbortSignal), expect.any(Function));
+    expect(mocks.setSettings).not.toHaveBeenCalled();
     expect(mocks.refetch).toHaveBeenCalled();
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({queryKey: ["models"]});
+  });
+  it("selects the first local model after a successful resume", async () => {
+    mocks.models = [];
+    mocks.selectedModel = "kimi-k2.6:cloud";
+    mocks.tasks[0].model = local.model;
+    await render();
+    await act(async () => tree.root.findByProps({"aria-label":"Resume download qwen4:35b"}).props.onClick());
+    expect(mocks.setSettings).toHaveBeenCalledExactlyOnceWith({SelectedModel: local.model});
+  });
+  it("does not select an incomplete local model", async () => {
+    mocks.models = [];
+    mocks.recommendations = [local];
+    mocks.download.mockRejectedValueOnce(new Error("interrupted"));
+    await render();
+    await act(async () => tree.root.findByProps(download).props.onClick());
+    expect(mocks.setSettings).not.toHaveBeenCalled();
   });
   it("does not advertise the local download for a generic registry tag", async () => {
     mocks.recommendations = [{ ...local, description: "Library model" }];

@@ -39,12 +39,39 @@ export function useSettings({
     refetchInterval,
   });
 
-  // Update settings with useMutation
-  const updateSettingsMutation = useMutation({
-    mutationFn: updateSettings,
-    onSuccess: () => {
-      // Invalidate the query to ensure fresh data
-      queryClient.invalidateQueries({ queryKey: ["settings"] });
+  const harmony =
+    typeof window !== "undefined" && window.OLLAMA_PLATFORM === "harmonyos";
+  // The API replaces a complete settings document. Multiple mounted hooks
+  // must merge their changes with the result of the previous write.
+  const { mutateAsync: saveSettings } = useMutation({
+    scope: harmony ? { id: "harmony-settings" } : undefined,
+    mutationFn: async (updates: SettingsUpdate) => {
+      let current = settingsData?.settings;
+      if (harmony) {
+        const cached = queryClient.getQueryData<Awaited<ReturnType<typeof getSettings>>>(["settings"]);
+        const latest = cached ?? await queryClient.fetchQuery({
+          queryKey: ["settings"], queryFn: getSettings,
+        });
+        current = latest?.settings;
+      }
+      if (!current) return;
+      if (
+        harmony &&
+        (Object.keys(updates) as (keyof SettingsUpdate)[]).every(
+          (key) => current[key] === updates[key],
+        )
+      ) return;
+      return updateSettings(new Settings({ ...current, ...updates }));
+    },
+    onSuccess: async (saved) => {
+      if (!saved) return;
+      if (harmony) {
+        // A background GET begun before this POST can still hold the old model.
+        await queryClient.cancelQueries({ queryKey: ["settings"], exact: true });
+        queryClient.setQueryData(["settings"], saved);
+      } else {
+        queryClient.invalidateQueries({ queryKey: ["settings"] });
+      }
     },
   });
 
@@ -63,19 +90,13 @@ export function useSettings({
     [settingsData?.settings],
   );
 
-  // Single function to update most settings
+  // Depending on the mutation result object here re-triggers effects on
+  // every transition to pending, including the home view persistence effect.
   const setSettings = useCallback(
     async (updates: SettingsUpdate) => {
-      if (!settingsData?.settings) return;
-
-      const updatedSettings = new Settings({
-        ...settingsData.settings,
-        ...updates,
-      });
-
-      await updateSettingsMutation.mutateAsync(updatedSettings);
+      await saveSettings(updates);
     },
-    [settingsData?.settings, updateSettingsMutation],
+    [saveSettings],
   );
 
   return useMemo(

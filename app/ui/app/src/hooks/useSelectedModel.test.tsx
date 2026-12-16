@@ -6,6 +6,8 @@ import { useSelectedModel } from "./useSelectedModel";
 const mocks = vi.hoisted(() => ({
   models: [] as Model[],
   modelsLoading: false,
+  modelsError: false,
+  settingsReady: true,
   selectedModel: "",
   setSettings: vi.fn().mockResolvedValue(undefined),
   chatData: undefined as { chat?: { messages?: Array<{ model?: string }> } } | undefined,
@@ -17,11 +19,12 @@ vi.mock("@tanstack/react-query", () => ({
 }));
 
 vi.mock("./useModels", () => ({
-  useModels: () => ({ data: mocks.models, isLoading: mocks.modelsLoading }),
+  useModels: () => ({ data: mocks.models, isLoading: mocks.modelsLoading, isError: mocks.modelsError }),
 }));
 
 vi.mock("./useSettings.ts", () => ({
   useSettings: () => ({
+    settingsData: mocks.settingsReady ? {} : undefined,
     settings: {
       selectedModel: mocks.selectedModel,
       turboEnabled: false,
@@ -49,6 +52,8 @@ function Probe({ chatId }: { chatId?: string }) {
 beforeEach(() => {
   mocks.models = [];
   mocks.modelsLoading = false;
+  mocks.modelsError = false;
+  mocks.settingsReady = true;
   mocks.selectedModel = "";
   mocks.setSettings.mockReset().mockResolvedValue(undefined);
   mocks.chatData = undefined;
@@ -64,6 +69,26 @@ afterEach(async () => {
 });
 
 describe("useSelectedModel on HarmonyOS", () => {
+  it("waits for settings and a downloaded model even without VRAM discovery", async () => {
+    mocks.models = [new Model({ model: "kimi-k2.6:cloud" }), new Model({ model: "qwen4:35b" })];
+    await act(async () => { tree = create(<Probe />); });
+    expect(mocks.setSettings).not.toHaveBeenCalled();
+    mocks.settingsReady = false;
+    mocks.models = [...mocks.models.slice(0, 1), new Model({ model: "qwen4:35b", digest: "sha256:abc" })];
+    await act(async () => tree.update(<Probe />));
+    expect(mocks.setSettings).not.toHaveBeenCalled();
+    mocks.settingsReady = true;
+    await act(async () => tree.update(<Probe />));
+    expect(mocks.setSettings).toHaveBeenCalledExactlyOnceWith({ SelectedModel: "qwen4:35b" });
+  });
+
+  it("keeps a saved choice when the model list could not be fetched", async () => {
+    mocks.modelsError = true;
+    mocks.selectedModel = "qwen4:35b";
+    await act(async () => { tree = create(<Probe />); });
+    expect(mocks.setSettings).not.toHaveBeenCalled();
+  });
+
   it("drops a deleted model from dropdown and clears SelectedModel", async () => {
     mocks.selectedModel = "qwen3.5-9b-npu:latest";
     mocks.models = [new Model({ model: "gemma3:4b" })];
