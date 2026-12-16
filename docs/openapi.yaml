@@ -2278,7 +2278,7 @@ paths:
         href: /api/openai-chat-completions
         metadata:
           title: Create an OpenAI-compatible chat completion
-          sidebarTitle: /v1/chat/completions
+          sidebarTitle: Chat Completions
       x-codeSamples:
         - lang: bash
           label: "Local chat"
@@ -2526,7 +2526,7 @@ paths:
         href: /api/openai-completions
         metadata:
           title: Create an OpenAI-compatible text completion
-          sidebarTitle: /v1/completions
+          sidebarTitle: Text Completions
       x-codeSamples:
         - lang: bash
           label: "Local completion"
@@ -2622,7 +2622,7 @@ paths:
         href: /api/openai-responses
         metadata:
           title: Create an OpenAI-compatible response
-          sidebarTitle: /v1/responses
+          sidebarTitle: Responses
       x-codeSamples:
         - lang: bash
           label: "Local text prompt"
