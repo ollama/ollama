@@ -2483,8 +2483,7 @@ paths:
   /v1/systemone:
     post:
       summary: Answer typed questions
-      description: |
-        Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud. Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples.
+      description: "Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud."
       operationId: systemone
       servers:
         - url: http://localhost:11434
@@ -2500,6 +2499,8 @@ paths:
           title: System One
           sidebarTitle: System One
         content: |
+          Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples.
+
           - Returns one JSON response; streaming, video, tools, and generation controls are not supported.
           - Local requests' text and schema, excluding images, must fit within 64 KiB, and the whole request within 32 MiB, including base64 and JSON. The complete input must fit the loaded context window. Nimble and Tev also require two token positions for scoring. Input is never truncated.
           - Cloud models need a paid plan or purchased [usage credits](https://ollama.com/pricing). Cloud requests accept up to 64 questions, named with up to 100 ASCII letters, digits, `_`, `.`, or `-`, and up to 4 images of at most 4 MiB and 16 megapixels each, 8 MiB in total. Requests must fit within 13 MiB, and input must fit the model's 65,536-token context window.
@@ -3302,7 +3303,7 @@ paths:
         href: /api/generate
       x-codeSamples:
         - lang: bash
-          label: Default
+          label: Local streaming
           source: |
             curl http://localhost:11434/api/generate -d '{
               "model": "gemma4:31b",
@@ -3413,7 +3414,7 @@ paths:
               example:
                 model: "gemma4:31b"
                 created_at: "2025-10-17T23:14:07.414671Z"
-                response: "Hello! How can I help you today?"
+                response: "The sky looks blue because air scatters blue light more than red light."
                 done: true
                 done_reason: "stop"
                 total_duration: 174560334
@@ -3425,6 +3426,11 @@ paths:
             application/x-ndjson:
               schema:
                 $ref: "#/components/schemas/GenerateStreamEvent"
+              example:
+                model: gemma4:31b
+                created_at: '2025-10-17T23:14:07.414671Z'
+                response: The sky looks blue
+                done: false
   /api/chat:
     post:
       summary: Generate a chat message
@@ -3446,7 +3452,7 @@ paths:
         href: /api/chat
       x-codeSamples:
         - lang: bash
-          label: Default
+          label: Local streaming
           source: |
             curl http://localhost:11434/api/chat -d '{
               "model": "gemma4:31b",
@@ -3605,7 +3611,7 @@ paths:
                 created_at: "2025-10-17T23:14:07.414671Z"
                 message:
                   role: "assistant"
-                  content: "Hello! How can I help you today?"
+                  content: "The sky looks blue because air scatters blue light more than red light."
                 done: true
                 done_reason: "stop"
                 total_duration: 174560334
@@ -3617,6 +3623,13 @@ paths:
             application/x-ndjson:
               schema:
                 $ref: "#/components/schemas/ChatStreamEvent"
+              example:
+                model: gemma4:31b
+                created_at: '2025-10-17T23:14:07.414671Z'
+                message:
+                  role: assistant
+                  content: The sky looks blue
+                done: false
   /api/embed:
     post:
       summary: Generate embeddings
@@ -4186,11 +4199,11 @@ paths:
           description: Failed to inspect blob
     post:
       summary: Push a blob
-      description: |
-        Upload a blob to the local server by digest.
-
-        See the [Errors guide](/api/errors) for other HTTP statuses.
+      description: "Upload a blob to the local server by digest."
       operationId: createBlob
+      x-mint:
+        content: |
+          See the [Errors guide](/api/errors) for other HTTP statuses.
       parameters:
         - $ref: "#/components/parameters/DigestParam"
       requestBody:
