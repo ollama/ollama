@@ -3619,3 +3619,34 @@ func TestFormerAgentEntryPointsAreRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveLoadedModelSettings(t *testing.T) {
+	opts := runOptions{Model: "custom"}
+	info := &api.ShowResponse{
+		Details:        api.ModelDetails{ParentModel: "base"},
+		System:         "loaded system",
+		Template:       "custom {{ .Prompt }}",
+		TemplateSource: "go_template",
+	}
+	applyShowResponseToRunOptions(&opts, info)
+	req := NewCreateRequest("saved", opts.Copy())
+	if req.From != "base" || req.System != info.System || req.Template != info.Template {
+		t.Fatalf("saved from %q with system %q and template %q", req.From, req.System, req.Template)
+	}
+
+	opts.System = "session override"
+	if got := NewCreateRequest("saved", opts).System; got != opts.System {
+		t.Fatalf("saved system = %q, want %q", got, opts.System)
+	}
+
+	opts.System = ""
+	applyShowResponseToRunOptions(&opts, &api.ShowResponse{
+		Details:        api.ModelDetails{ParentModel: "other"},
+		Template:       "{% for message in messages %}",
+		TemplateSource: "gguf_chat_template",
+	})
+	req = NewCreateRequest("saved", opts)
+	if req.System != "" || req.Template != "" {
+		t.Fatalf("unexpected system %q or template %q after loading another model", req.System, req.Template)
+	}
+}
