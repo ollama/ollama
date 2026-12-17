@@ -18,6 +18,11 @@ beforeEach(() => {
 afterEach(async () => {if(tree) await act(async()=>tree!.unmount());tree=undefined;listener=undefined;vi.unstubAllGlobals();vi.useRealTimers();});
 async function mount(node: React.ReactNode) {await act(async()=>{tree=create(node);});}
 function button(label:string) {return tree!.root.findAllByType("button").find(b=>b.children.includes(label))!;}
+function expectSingleServiceNotice() {
+  const notice = tree!.root.findByProps({role:"dialog"}).findAllByType("p")[0].children.join("");
+  expect(notice).toContain("Stop the Ollama service");
+  expect(notice).not.toMatch(/both inference services|standalone|llama-server/i);
+}
 it("aligns storage with the other settings cards", async()=>{
   await mount(<HarmonyModelStorage/>);
   const card=tree!.root.findByType("details");
@@ -53,6 +58,7 @@ it("returns to the retained private library only after explicit confirmation",as
   Object.assign(state,{root:"/chosen/library",configured_root:"/chosen/library",mode:"custom"});
   await mount(<HarmonyModelStorage/>);
   await act(async()=>button("Use default private folder").props.onClick());
+  expectSingleServiceNotice();
   expect(JSON.stringify(tree!.toJSON())).toContain("not copied or merged");
   expect(fetch).not.toHaveBeenCalledWith("/api/harmony/storage/migrate",expect.anything());
   await act(async()=>button("Confirm migration").props.onClick());
@@ -74,7 +80,7 @@ it("requires confirmation and passes a selection id, never an arbitrary target p
   selection.persisted=true;selection.activated=true;
   await mount(<HarmonyModelStorage/>);
   await act(async()=>button("Migrate model library").props.onClick());
-  expect(tree!.root.findByProps({role:"dialog"})).toBeDefined();
+  expectSingleServiceNotice();
   await act(async()=>button("Confirm migration").props.onClick());
   expect(fetch).toHaveBeenCalledWith("/api/harmony/storage/migrate",expect.objectContaining({method:"POST",body:'{"selection_id":"selection","confirm":true}'}));
 });

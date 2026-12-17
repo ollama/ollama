@@ -18,7 +18,51 @@ function load(api) {
     vm.runInNewContext(output, context);
     return { policy: context.exports.ProcessPowerPolicy, states, warnings };
 }
+function checkDesktopLogsAndMenu() {
+    const ets = path.resolve(__dirname, '../hap/entry/src/main/ets');
+    const logs = fs.readFileSync(path.join(ets, 'components/DesktopLogs.ets'), 'utf8');
+    // Execute the component's non-UI methods without requiring an ArkUI renderer.
+    const methods = logs.slice(logs.indexOf('private tail('), logs.indexOf('  build()'));
+    const code = ts.transpileModule(`class Logs { ${methods} }\nnew Logs()`, {
+        compilerOptions: { target: ts.ScriptTarget.ES2018 }
+    }).outputText;
+    const opened = [];
+    const closed = [];
+    const component = vm.runInNewContext(code, {
+        AppRuntime: { context: { filesDir: '/app' } },
+        fs: {
+            OpenMode: { READ_ONLY: 0 },
+            openSync(name) {
+                opened.push(name);
+                if (name.endsWith('ollama-app.log')) throw Error('missing');
+                return { fd: 42 };
+            },
+            statSync: () => ({ size: 70000 }),
+            readSync(fd, buffer, options) {
+                assert.strictEqual(options.offset, 70000 - 65536);
+                assert.strictEqual(buffer.byteLength, 65536);
+                return 0;
+            },
+            closeSync: file => closed.push(file.fd)
+        },
+        util: { TextDecoder: class { decodeWithStream() { return 'core output'; } } }
+    });
+    component.aboutToAppear();
+    assert.deepStrictEqual(opened, ['/app/ollama-app.log', '/app/.ollama/logs/server.log']);
+    assert.deepStrictEqual(closed, [42]);
+    assert.match(component.contents, /Log unavailable: .*missing/);
+    assert.match(component.contents, /core output/);
+    assert.doesNotMatch(component.contents, /llama-server/);
+
+    const menu = fs.readFileSync(path.join(ets, 'pages/TrayMenu.ets'), 'utf8');
+    const entries = [...menu.matchAll(/MenuItem\(\{ content: '([^']+)' \}\)[\s\S]*?this\.open\('([^']+)'\)/g)];
+    assert.deepStrictEqual(entries.map(([, label, action]) => [label, action]), [
+        ['Open Ollama', 'show'], ['Settings', 'settings'], ['View logs', 'logs'], ['Quit Ollama', 'quit']
+    ]);
+    assert.doesNotMatch(menu, /\.contentFont\(\s*\{\s*size:\s*18\b/);
+}
 async function main() {
+    checkDesktopLogsAndMenu();
     const calls = [];
     const api = { PowerSaveMode: { EFFICIENCY_MODE: 1, DEFAULT_MODE: 2 },
         setPowerSaveMode: async (pid, mode) => { calls.push([pid, mode]); },

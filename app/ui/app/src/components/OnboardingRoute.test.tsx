@@ -6,7 +6,7 @@ import * as api from "@/api";
 import { Settings } from "@/gotypes";
 import { CURRENT_ONBOARDING_VERSION } from "@/lib/onboarding";
 import { Route } from "@/routes/onboarding";
-import { WelcomeScreen } from "./Onboarding";
+import { RunOllamaScreen, WelcomeScreen } from "./Onboarding";
 
 const mocks = vi.hoisted(() => ({ navigate: vi.fn(), authenticated: true }));
 vi.mock("@tanstack/react-router", async (importOriginal) =>
@@ -35,12 +35,12 @@ afterEach(() => {
 
 // Use the real settings mutation: query notifications replace callbacks and
 // must not automatically retry a failed handoff after authentication.
-async function renderOnboarding(authenticated: boolean) {
+async function renderOnboarding(authenticated: boolean, platform = "darwin") {
   mocks.authenticated = authenticated;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("navigator", { platform: "MacIntel" });
   vi.stubGlobal("window", {
-    OLLAMA_PLATFORM: "darwin",
+    OLLAMA_PLATFORM: platform,
     location: { search: "" },
     setOnboardingWindow: vi.fn(),
   });
@@ -127,11 +127,11 @@ describe("Onboarding completion", () => {
     }
   });
 
-  it("keeps the app's own local completion screen visible", async () => {
+  it.each(["darwin", "windows"])("keeps the local command screen on %s", async (platform) => {
     const save = vi
       .spyOn(api, "updateSettings")
       .mockImplementation(async (settings) => ({ settings }));
-    const onboarding = await renderOnboarding(false);
+    const onboarding = await renderOnboarding(false, platform);
     try {
       await onboarding.continue();
       await act(async () => {
@@ -144,7 +144,77 @@ describe("Onboarding completion", () => {
         }),
       );
       await onboarding.receiveCompletion();
+      expect(onboarding.root.findByType(RunOllamaScreen)).toBeTruthy();
       expect(mocks.navigate).not.toHaveBeenCalled();
+    } finally {
+      await onboarding.unmount();
+    }
+  });
+
+  it("ignores late sign-in after choosing local mode on HarmonyOS", async () => {
+    const save = vi.spyOn(api, "updateSettings").mockImplementation(async (settings) => ({ settings }));
+    const onboarding = await renderOnboarding(false, "harmonyos");
+    try {
+      await onboarding.continue();
+      await act(async () => {
+        onboarding.root.findByType(WelcomeScreen).props.onLocal();
+      });
+      await onboarding.authenticate();
+      await flushQueryNotifications();
+      expect(save).toHaveBeenCalledOnce();
+      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/" });
+    } finally {
+      await onboarding.unmount();
+    }
+  });
+
+  it("waits for one local save before opening chat on HarmonyOS", async () => {
+    let resolveSave!: (value: { settings: Settings }) => void;
+    const save = vi.spyOn(api, "updateSettings").mockImplementation(
+      () => new Promise((resolve) => { resolveSave = resolve; }),
+    );
+    const onboarding = await renderOnboarding(false, "harmonyos");
+    try {
+      await onboarding.continue();
+      await act(async () => {
+        const { onLocal } = onboarding.root.findByType(WelcomeScreen).props;
+        onLocal();
+        onLocal();
+      });
+      expect(save).toHaveBeenCalledOnce();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+      expect(onboarding.root.findAllByType(RunOllamaScreen)).toHaveLength(0);
+      await act(async () => {
+        resolveSave({ settings: save.mock.calls[0][0] });
+      });
+      await onboarding.receiveCompletion();
+      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/" });
+    } finally {
+      await onboarding.unmount();
+    }
+  });
+
+  it("retries a failed local save on HarmonyOS without opening Apps", async () => {
+    const save = vi
+      .spyOn(api, "updateSettings")
+      .mockRejectedValueOnce(new Error("disk full"))
+      .mockImplementation(async (settings) => ({ settings }));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const onboarding = await renderOnboarding(false, "harmonyos");
+    try {
+      await onboarding.continue();
+      await act(async () => {
+        onboarding.root.findByType(WelcomeScreen).props.onLocal();
+      });
+      expect(onboarding.root.findAllByType(RunOllamaScreen)).toHaveLength(0);
+      expect(onboarding.root.findByProps({ role: "alert" })).toBeTruthy();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+      await act(async () => {
+        onboarding.root.findByType(WelcomeScreen).props.onRetryCompletion();
+      });
+      await onboarding.receiveCompletion();
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/" });
     } finally {
       await onboarding.unmount();
     }

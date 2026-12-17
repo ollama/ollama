@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -102,16 +101,4 @@ func harmonyCoreShouldStart() (bool, error) {
 	defer elfIntentMutex.Unlock()
 	value, err := readElfIntent()
 	return value.Core, err
-}
-func harmonyRestoreStandalone(ctx context.Context, s *harmonyServer) error {
-	elfIntentMutex.Lock()
-	value, err := readElfIntent()
-	elfIntentMutex.Unlock()
-	if err != nil {
-		return err
-	}
-	if value.Standalone {
-		return s.start(ctx, value.Config)
-	}
-	return nil
 }

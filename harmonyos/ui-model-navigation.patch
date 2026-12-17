@@ -13,3 +13,130 @@ diff --git a/app/ui/app/src/components/AppSidebar.tsx b/app/ui/app/src/component
 @@ -18,1 +19,1 @@
 -        <span className="truncate">Apps</span>
 +        <span className="truncate">{harmony ? "Models" : "Apps"}</span>
+diff --git a/app/ui/app/src/components/Onboarding.tsx b/app/ui/app/src/components/Onboarding.tsx
+--- a/app/ui/app/src/components/Onboarding.tsx
++++ b/app/ui/app/src/components/Onboarding.tsx
+@@ -1247 +1247,2 @@
+-  if (step === "run") {
++  // HarmonyOS already runs Ollama in the app. Keep the welcome page until saved.
++  if (step === "run" && window.OLLAMA_PLATFORM !== "harmonyos") {
+@@ -1273,2 +1274,2 @@
+-      isLeaving={isLeaving}
+-      onRetryCompletion={() => void leave()}
++      isLeaving={isLeaving || (step === "run" && !props.completionError)}
++      onRetryCompletion={step === "run" ? props.onRetryCompletion : () => void leave()}
+diff --git a/app/ui/app/src/components/OnboardingRoute.test.tsx b/app/ui/app/src/components/OnboardingRoute.test.tsx
+--- a/app/ui/app/src/components/OnboardingRoute.test.tsx
++++ b/app/ui/app/src/components/OnboardingRoute.test.tsx
+@@ -9 +9 @@
+-import { WelcomeScreen } from "./Onboarding";
++import { RunOllamaScreen, WelcomeScreen } from "./Onboarding";
+@@ -38 +38 @@
+-async function renderOnboarding(authenticated: boolean) {
++async function renderOnboarding(authenticated: boolean, platform = "darwin") {
+@@ -43 +43 @@
+-    OLLAMA_PLATFORM: "darwin",
++    OLLAMA_PLATFORM: platform,
+@@ -130 +130 @@
+-  it("keeps the app's own local completion screen visible", async () => {
++  it.each(["darwin", "windows"])("keeps the local command screen on %s", async (platform) => {
+@@ -134 +134 @@
+-    const onboarding = await renderOnboarding(false);
++    const onboarding = await renderOnboarding(false, platform);
+@@ -146,0 +147 @@
++      expect(onboarding.root.findByType(RunOllamaScreen)).toBeTruthy();
+@@ -152,0 +154,69 @@
++  it("ignores late sign-in after choosing local mode on HarmonyOS", async () => {
++    const save = vi.spyOn(api, "updateSettings").mockImplementation(async (settings) => ({ settings }));
++    const onboarding = await renderOnboarding(false, "harmonyos");
++    try {
++      await onboarding.continue();
++      await act(async () => {
++        onboarding.root.findByType(WelcomeScreen).props.onLocal();
++      });
++      await onboarding.authenticate();
++      await flushQueryNotifications();
++      expect(save).toHaveBeenCalledOnce();
++      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/" });
++    } finally {
++      await onboarding.unmount();
++    }
++  });
++
++  it("waits for one local save before opening chat on HarmonyOS", async () => {
++    let resolveSave!: (value: { settings: Settings }) => void;
++    const save = vi.spyOn(api, "updateSettings").mockImplementation(
++      () => new Promise((resolve) => { resolveSave = resolve; }),
++    );
++    const onboarding = await renderOnboarding(false, "harmonyos");
++    try {
++      await onboarding.continue();
++      await act(async () => {
++        const { onLocal } = onboarding.root.findByType(WelcomeScreen).props;
++        onLocal();
++        onLocal();
++      });
++      expect(save).toHaveBeenCalledOnce();
++      expect(mocks.navigate).not.toHaveBeenCalled();
++      expect(onboarding.root.findAllByType(RunOllamaScreen)).toHaveLength(0);
++      await act(async () => {
++        resolveSave({ settings: save.mock.calls[0][0] });
++      });
++      await onboarding.receiveCompletion();
++      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/" });
++    } finally {
++      await onboarding.unmount();
++    }
++  });
++
++  it("retries a failed local save on HarmonyOS without opening Apps", async () => {
++    const save = vi
++      .spyOn(api, "updateSettings")
++      .mockRejectedValueOnce(new Error("disk full"))
++      .mockImplementation(async (settings) => ({ settings }));
++    vi.spyOn(console, "error").mockImplementation(() => {});
++    const onboarding = await renderOnboarding(false, "harmonyos");
++    try {
++      await onboarding.continue();
++      await act(async () => {
++        onboarding.root.findByType(WelcomeScreen).props.onLocal();
++      });
++      expect(onboarding.root.findAllByType(RunOllamaScreen)).toHaveLength(0);
++      expect(onboarding.root.findByProps({ role: "alert" })).toBeTruthy();
++      expect(mocks.navigate).not.toHaveBeenCalled();
++      await act(async () => {
++        onboarding.root.findByType(WelcomeScreen).props.onRetryCompletion();
++      });
++      await onboarding.receiveCompletion();
++      expect(save).toHaveBeenCalledTimes(2);
++      expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/" });
++    } finally {
++      await onboarding.unmount();
++    }
++  });
++
+diff --git a/app/ui/app/src/routes/onboarding.tsx b/app/ui/app/src/routes/onboarding.tsx
+--- a/app/ui/app/src/routes/onboarding.tsx
++++ b/app/ui/app/src/routes/onboarding.tsx
+@@ -90,3 +90,7 @@
+-  const finishSetup = useCallback(() => {
+-    void completeOnboarding();
+-  }, [completeOnboarding]);
++  const finishSetup = useCallback(async () => {
++    const harmony = window.OLLAMA_PLATFORM === "harmonyos";
++    if (harmony && completedHereRef.current) return;
++    if ((await completeOnboarding()) && harmony) {
++      await navigate({ to: "/" });
++    }
++  }, [completeOnboarding, navigate]);
+@@ -100,4 +103,0 @@
+-  const retryCompletion = useCallback(() => {
+-    void completeOnboarding();
+-  }, [completeOnboarding]);
+-
+@@ -140 +140 @@
+-    finishSetup();
++    void finishSetup();
+@@ -213 +213 @@
+-      onRetryCompletion={retryCompletion}
++      onRetryCompletion={finishSetup}

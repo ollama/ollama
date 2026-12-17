@@ -1244,7 +1244,8 @@ export default function Onboarding(props: OnboardingProps) {
     void leave();
   }, [step, props.isAuthenticated, leave]);
 
-  if (step === "run") {
+  // HarmonyOS already runs Ollama in the app. Keep the welcome page until saved.
+  if (step === "run" && window.OLLAMA_PLATFORM !== "harmonyos") {
     return (
       <RunOllamaScreen
         completionError={props.completionError}
@@ -1270,8 +1271,8 @@ export default function Onboarding(props: OnboardingProps) {
   return (
     <WelcomeScreen
       {...props}
-      isLeaving={isLeaving}
-      onRetryCompletion={() => void leave()}
+      isLeaving={isLeaving || (step === "run" && !props.completionError)}
+      onRetryCompletion={step === "run" ? props.onRetryCompletion : () => void leave()}
       onLocal={() => {
         if (leavingRef.current) return;
         props.onUseLocal();

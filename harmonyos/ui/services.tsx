@@ -39,7 +39,7 @@ export function HarmonyServices() {
   }
   return <details aria-label="Inference service" className="rounded-xl bg-white dark:bg-neutral-800 p-4 space-y-4">
     <summary className="cursor-pointer font-medium dark:text-white">Inference service</summary>
-    <p className="text-sm text-neutral-500">Ollama manages local model loading and hardware acceleration over loopback TCP. Standalone llama.cpp tools (llama-server, llama-cli, llama-bench, llama-quantize) can be run directly from the command line.</p>
+    <p className="text-sm text-neutral-500">Ollama manages local model loading and hardware acceleration over loopback TCP.</p>
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-4 dark:text-white">
         <span>Ollama service</span>

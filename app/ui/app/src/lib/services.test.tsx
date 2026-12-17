@@ -19,13 +19,15 @@ it("renders only Ollama service lifecycle controls without independent llama-ser
   expect(tree!.root.findByProps({ "aria-label": "ollama service status" }).children).toEqual(["ready"]);
   expect(tree!.root.findAllByProps({ "aria-label": "llama service status" })).toHaveLength(0);
   expect(tree!.root.findAllByProps({ "aria-label": "Standalone GGUF path" })).toHaveLength(0);
+  expect(JSON.stringify(tree!.toJSON())).not.toMatch(/standalone|llama-server/i);
 });
-it("dispatches Ollama service restart action", async () => {
+it.each(["start", "stop", "restart"])("dispatches only the Ollama %s action", async (action) => {
   await mount();
-  await act(async () => tree!.root.findByProps({ "aria-label": "restart ollama service" }).props.onClick());
+  await act(async () => tree!.root.findByProps({ "aria-label": `${action} ollama service` }).props.onClick());
   const requests = vi.mocked(fetch).mock.calls.filter(c => c[1]?.method === "POST");
+  expect(requests).toHaveLength(1);
   const body = JSON.parse(requests[0][1]!.body as string);
-  expect(body).toEqual({ service: "ollama", action: "restart" });
+  expect(body).toEqual({ service: "ollama", action });
 });
 it("reports service request errors", async () => {
   await mount(); vi.mocked(fetch).mockResolvedValueOnce({ ok: false, text: async () => "service busy" } as Response);

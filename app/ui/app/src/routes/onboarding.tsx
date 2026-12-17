@@ -87,19 +87,19 @@ function OnboardingRoute() {
     }
   }, [setSettings, settingsData]);
 
-  const finishSetup = useCallback(() => {
-    void completeOnboarding();
-  }, [completeOnboarding]);
+  const finishSetup = useCallback(async () => {
+    const harmony = window.OLLAMA_PLATFORM === "harmonyos";
+    if (harmony && completedHereRef.current) return;
+    if ((await completeOnboarding()) && harmony) {
+      await navigate({ to: "/" });
+    }
+  }, [completeOnboarding, navigate]);
 
   const openApps = useCallback(async (): Promise<boolean> => {
     if (!(await completeOnboarding())) return false;
     await navigate({ to: "/connect" });
     return true;
   }, [completeOnboarding, navigate]);
-
-  const retryCompletion = useCallback(() => {
-    void completeOnboarding();
-  }, [completeOnboarding]);
 
   const authenticate = useCallback(
     async (mode: OnboardingAuthMode) => {
@@ -137,7 +137,7 @@ function OnboardingRoute() {
     authAttemptRef.current += 1;
     setIsAwaitingAuth(false);
     setSignInError(null);
-    finishSetup();
+    void finishSetup();
   }, [finishSetup]);
 
   useEffect(() => {
@@ -210,7 +210,7 @@ function OnboardingRoute() {
       onOpenApps={openApps}
       onSignIn={signIn}
       onSignUp={signUp}
-      onRetryCompletion={retryCompletion}
+      onRetryCompletion={finishSetup}
       onUseLocal={useLocal}
     />
   );

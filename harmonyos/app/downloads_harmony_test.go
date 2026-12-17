@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -133,6 +134,88 @@ func TestDownloadSnapshotOwnsProgress(t *testing.T) {
 	s.mu.Unlock()
 	if len(before) != 1 || before[0].Status != "downloading" || before[0].Digests["first"].Completed != 3 {
 		t.Fatal("list changed after releasing lock")
+	}
+}
+
+func TestDownloadListConcurrentSnapshotsOnCoreFailure(t *testing.T) {
+	s := openHarmonyDownloads(t.TempDir())
+	keys := make([]string, 0, 2)
+	for _, name := range []string{"first:latest", "second:latest"} {
+		key, _, err := s.begin(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+		for _, digest := range []string{"sha256:a", "sha256:b"} {
+			if err := s.progress(key, harmonyPullEvent{Digest: digest, Completed: new(int64(10))}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "core unavailable", http.StatusServiceUnavailable)
+	}))
+	defer core.Close()
+	t.Setenv("OLLAMA_HOST", core.URL)
+	var wg sync.WaitGroup
+	for _, key := range keys {
+		wg.Go(func() {
+			for n := int64(11); n <= 100; n++ {
+				if err := s.progress(key, harmonyPullEvent{Digest: "sha256:a", Completed: &n}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	defer wg.Wait()
+	for range 12 {
+		rows := downloadList(t, http.HandlerFunc(s.list))
+		if len(rows) != 2 || rows[0].Model == rows[1].Model {
+			t.Fatalf("expected both local models: %+v", rows)
+		}
+		for _, row := range rows {
+			n := row.Digests["sha256:a"].Completed
+			if n < 10 || n > 100 || row.Digests["sha256:b"].Completed != 10 || row.Status != "downloading" {
+				t.Fatalf("invalid local snapshot: %+v", row)
+			}
+		}
+	}
+}
+
+func TestDownloadListSnapshotDuringCoreQuery(t *testing.T) {
+	dir := t.TempDir()
+	s := openHarmonyDownloads(dir)
+	key, _, err := s.begin("test:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance the download after list has captured the local records, before encoding.
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		completed := int64(37)
+		if err := s.progress(key, harmonyPullEvent{Digest: "sha256:a", Completed: &completed}); err != nil {
+			t.Error(err)
+		}
+		if err := s.finish(key, "paused", ""); err != nil {
+			t.Error(err)
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/api/harmony/active-pulls" {
+			t.Errorf("unexpected core request: %s %s", r.Method, r.URL.Path)
+		}
+		io.WriteString(w, `{"downloads":[]}`)
+	}))
+	defer core.Close()
+	t.Setenv("OLLAMA_HOST", core.URL)
+	got := downloadList(t, http.HandlerFunc(s.list))
+	if len(got) != 1 {
+		t.Fatalf("expected one download, got %d", len(got))
+	}
+	if got[0].Status != "downloading" || len(got[0].Digests) != 0 {
+		t.Fatalf("local snapshot changed during core query: %+v", got[0])
+	}
+	tasks := storedDownloads(t, dir).Downloads
+	if len(tasks) != 1 || tasks[0].Status != "paused" || tasks[0].Digests["sha256:a"].Completed != 37 {
+		t.Fatalf("missing concurrent update: %+v", tasks)
 	}
 }
 

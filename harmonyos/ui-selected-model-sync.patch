@@ -36,7 +36,7 @@ index da900225..e770c597 100644
        });
  
 diff --git a/app/ui/app/src/components/ModelPicker.tsx b/app/ui/app/src/components/ModelPicker.tsx
-index 2dba77d8..405156ed 100644
+index 2dba77d8..201c1b7c 100644
 --- a/app/ui/app/src/components/ModelPicker.tsx
 +++ b/app/ui/app/src/components/ModelPicker.tsx
 @@ -12,6 +12,7 @@ import { useCloudStatus } from "@/hooks/useCloudStatus";
@@ -60,7 +60,26 @@ index 2dba77d8..405156ed 100644
  
    // When searching, scroll to top of list
    useEffect(() => {
-@@ -337,6 +339,17 @@ export const ModelList = forwardRef(function ModelList(
+@@ -168,6 +170,18 @@ export const ModelPicker = forwardRef<
+               ? "Loading..."
+               : selectedModel?.model || "Select a model"}
+           </span>
++          {!isDisabled &&
++            selectedModel?.digest !== undefined &&
++            !selectedModel.isCloud() &&
++            selectedModel.npu_ready && (
++              <span
++                title="Kirin NPU accelerated"
++                aria-label="Kirin NPU accelerated"
++                className="inline-flex items-center shrink-0"
++              >
++                <BoltIcon className="h-4 w-4 text-amber-500 dark:text-amber-400" />
++              </span>
++            )}
+         </div>
+         <svg
+           className="h-3 w-3 opacity-70"
+@@ -337,6 +351,17 @@ export const ModelList = forwardRef(function ModelList(
                        strokeWidth={1.75}
                      />
                    )}

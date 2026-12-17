@@ -170,6 +170,18 @@ export const ModelPicker = forwardRef<
               ? "Loading..."
               : selectedModel?.model || "Select a model"}
           </span>
+          {!isDisabled &&
+            selectedModel?.digest !== undefined &&
+            !selectedModel.isCloud() &&
+            selectedModel.npu_ready && (
+              <span
+                title="Kirin NPU accelerated"
+                aria-label="Kirin NPU accelerated"
+                className="inline-flex items-center shrink-0"
+              >
+                <BoltIcon className="h-4 w-4 text-amber-500 dark:text-amber-400" />
+              </span>
+            )}
         </div>
         <svg
           className="h-3 w-3 opacity-70"

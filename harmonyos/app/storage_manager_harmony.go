@@ -254,17 +254,12 @@ func (m *harmonyStorageManager) configure(config serverConfig) error {
 func (m *harmonyStorageManager) hooks(check func() error) migrationHooks {
 	return migrationHooks{Save: m.save, Stop: m.stopped, SetRoot: m.setRoot, GetRoot: m.core.selectedModelRoot, ConfigureServer: m.configure, CheckSelection: check,
 		Space: func(path string, size int64) error { return harmonyGGUFSpace(path, (size+1)/2) },
-		Start: func(_ context.Context, record *migrationRecord, forward bool) error {
+		Start: func(_ context.Context, record *migrationRecord, _ bool) error {
 			if err := m.lifetime.Err(); err != nil {
 				return err
 			}
 			if record.CoreReady {
-				if err := m.core.Start(m.lifetime); err != nil {
-					return err
-				}
-			}
-			if record.ServerReady {
-				return m.server.start(m.lifetime, migrationMappedConfig(record, forward))
+				return m.core.Start(m.lifetime)
 			}
 			return nil
 		}}

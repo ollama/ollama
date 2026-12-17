@@ -31,15 +31,15 @@ struct TrayMenu {
   build() {
     Menu() {
       MenuItemGroup() {
-        MenuItem({ content: 'Open Ollama' }).contentFont({ size: 18 })
+        MenuItem({ content: 'Open Ollama' })
           .padding({ left: 18, right: 18 }).onClick(() => this.open('show'))
-        MenuItem({ content: 'Settings' }).contentFont({ size: 18 })
+        MenuItem({ content: 'Settings' })
           .padding({ left: 18, right: 18 }).onClick(() => this.open('settings'))
-        MenuItem({ content: 'View logs' }).contentFont({ size: 18 })
+        MenuItem({ content: 'View logs' })
           .padding({ left: 18, right: 18 }).onClick(() => this.open('logs'))
       }
       MenuItemGroup() {
-        MenuItem({ content: 'Quit Ollama' }).contentFont({ size: 18 })
+        MenuItem({ content: 'Quit Ollama' })
           .padding({ left: 18, right: 18 }).onClick(() => this.open('quit'))
       }
     }.width('100%').onAreaChange((_oldArea: Area, area: Area) => this.resize(Number(area.height)))

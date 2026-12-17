@@ -145,7 +145,7 @@ func main() {
 	gguf := newHarmonyGGUF(*data)
 	storage := newHarmonyStorageManager(*data, token, coreService, standalone, ctx)
 	gguf.inspect = storage.verifiedModel
-	server := &http.Server{Addr: *address, Handler: storage.wrap(withStorageProbe(withHarmonyServices(withModelManagementStore(s.Handler(), token, *data, gguf), token, standalone, coreService, ctx, storage.inventory), token, *data, ctx)), ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Addr: *address, Handler: storage.wrap(withStorageProbe(withHarmonyServices(withModelManagementStore(s.Handler(), token, *data, gguf), token, coreService, ctx, storage.inventory), token, *data, ctx)), ReadHeaderTimeout: 10 * time.Second}
 	// Cancelling the host also cancels active request-scoped native workers.
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	listener, err := net.Listen("tcp", *address)
@@ -180,9 +180,6 @@ func main() {
 					slog.Warn("import recovery", "error", err)
 				}
 			}()
-		}
-		if err := harmonyRestoreStandalone(ctx, standalone); err != nil {
-			slog.Error("standalone desired-state recovery", "error", err)
 		}
 		harmonyServiceActions.Unlock()
 		storage.gate.RUnlock()

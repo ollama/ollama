@@ -22,8 +22,7 @@ export struct DesktopLogs {
   }
   private refresh(): void {
     this.contents = 'APP — last 64 KiB\n' + this.tail('ollama-app.log') +
-      '\n\nCore — last 64 KiB\n' + this.tail('.ollama/logs/server.log') +
-      '\n\nIndependent llama-server — last 64 KiB\n' + this.tail('desktop/llama-server.log');
+      '\n\nCore — last 64 KiB\n' + this.tail('.ollama/logs/server.log');
   }
   aboutToAppear(): void { this.refresh(); }
   build() {

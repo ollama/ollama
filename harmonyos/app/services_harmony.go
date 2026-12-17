@@ -122,6 +122,7 @@ func (b *serverBindReceipt) proves(i *serverIdentity) bool {
 }
 
 type harmonyServer struct {
+	allowStart            bool                 // Only lifecycle test fixtures may launch an independent server.
 	backend               harmonyServerBackend // non-nil only in the explicit official-SO build
 	op                    sync.Mutex
 	mu                    sync.Mutex
@@ -480,6 +481,9 @@ func (s *harmonyServer) start(ctx context.Context, c serverConfig) error {
 	return nil
 }
 func (s *harmonyServer) startLocked(ctx context.Context, c serverConfig) error {
+	if !s.allowStart {
+		return errors.New("independent llama-server is disabled")
+	}
 	if s.backend != nil {
 		return s.backend.Start(ctx, c)
 	}
@@ -865,7 +869,7 @@ func hexDigest(value string) (string, error) {
 
 var harmonyServiceActions sync.Mutex
 
-func withHarmonyServices(next http.Handler, token string, server *harmonyServer, core *harmonyCore, root context.Context, inventory ...func() ([]serverModel, error)) http.Handler {
+func withHarmonyServices(next http.Handler, token string, core *harmonyCore, root context.Context, inventory ...func() ([]serverModel, error)) http.Handler {
 	// Persist user intent and dispatch in the same control-plane order. This
 	// does not serialize public inference requests or change the core API.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -893,35 +897,12 @@ func withHarmonyServices(next http.Handler, token string, server *harmonyServer,
 					models = []serverModel{}
 				}
 			}
-			json.NewEncoder(w).Encode(map[string]any{"llama": server.snapshot(), "ollama": core.Snapshot(), "models": models, "model_error": message})
-		case r.Method == "GET" && r.URL.Path == "/api/harmony/services/logs":
-			f, e := os.Open(filepath.Join(server.directory, "llama-server.log"))
-			if e != nil {
-				json.NewEncoder(w).Encode(map[string]string{"log": "No standalone server log yet"})
-				return
-			}
-			defer f.Close()
-			st, e := f.Stat()
-			if e != nil {
-				http.Error(w, e.Error(), 500)
-				return
-			}
-			if st.Size() > 65536 {
-				f.Seek(st.Size()-65536, io.SeekStart)
-			}
-			b, _ := io.ReadAll(io.LimitReader(f, 65536))
-			json.NewEncoder(w).Encode(map[string]string{"log": string(b)})
+			json.NewEncoder(w).Encode(map[string]any{"ollama": core.Snapshot(), "models": models, "model_error": message})
 		case r.Method == "POST" && r.URL.Path == "/api/harmony/services":
 			if root.Err() != nil {
 				http.Error(w, "APP is shutting down", http.StatusServiceUnavailable)
 				return
 			}
-			// Startup is cancelled by either the requester or APP shutdown. After
-			// readiness, main's service stop owns the running child's lifetime.
-			requestCtx, cancel := context.WithCancel(root)
-			stopRequest := context.AfterFunc(r.Context(), cancel)
-			defer stopRequest()
-			defer cancel()
 			var request struct {
 				Service string       `json:"service"`
 				Action  string       `json:"action"`
@@ -938,7 +919,7 @@ func withHarmonyServices(next http.Handler, token string, server *harmonyServer,
 				http.Error(w, "trailing service request", 400)
 				return
 			}
-			if request.Service != "llama" && request.Service != "ollama" {
+			if request.Service != "ollama" {
 				http.Error(w, "unknown service", 400)
 				return
 			}
@@ -946,46 +927,27 @@ func withHarmonyServices(next http.Handler, token string, server *harmonyServer,
 				http.Error(w, "unknown action", 400)
 				return
 			}
-			if root.Err() != nil || r.Context().Err() != nil || requestCtx.Err() != nil {
+			if root.Err() != nil || r.Context().Err() != nil {
 				http.Error(w, "service request cancelled or APP shutting down", http.StatusServiceUnavailable)
 				return
 			}
 			harmonyServiceActions.Lock()
 			defer harmonyServiceActions.Unlock()
-			if root.Err() != nil || requestCtx.Err() != nil {
+			if root.Err() != nil || r.Context().Err() != nil {
 				http.Error(w, "service request cancelled", http.StatusServiceUnavailable)
 				return
-			}
-			if request.Service == "llama" {
-				if request.Action != "stop" {
-					if err := validateServerConfig(request.Config, server.executable); err != nil {
-						http.Error(w, err.Error(), 409)
-						return
-					}
-				}
 			}
 			if err := recordHarmonyServiceIntent(request.Service, request.Action, request.Config); err != nil {
 				http.Error(w, err.Error(), 409)
 				return
 			}
-			if request.Service == "llama" {
-				switch request.Action {
-				case "stop":
-					e = server.stop()
-				case "start":
-					e = server.start(requestCtx, request.Config)
-				case "restart":
-					e = server.restart(requestCtx, request.Config)
-				}
-			} else {
-				switch request.Action {
-				case "stop":
-					e = core.Stop()
-				case "start":
-					e = core.Start(root)
-				case "restart":
-					e = core.Restart(root)
-				}
+			switch request.Action {
+			case "stop":
+				e = core.Stop()
+			case "start":
+				e = core.Start(root)
+			case "restart":
+				e = core.Restart(root)
 			}
 			if e != nil {
 				http.Error(w, e.Error(), 409)

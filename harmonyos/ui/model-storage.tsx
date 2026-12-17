@@ -52,8 +52,8 @@ export function HarmonyModelStorage() {
     <Button color="white" disabled={!authorized || !state || busy || state.running || !!state.blocked || !!state.error} onClick={() => setConfirm("custom")}>Migrate model library</Button>
     {confirm && <div role="dialog" aria-label="Confirm model migration" className="space-y-2">
       <p className="text-sm dark:text-white">{confirm === "private" ?
-        "Stop both inference services and switch to the retained private library. Models in the custom folder remain there; they are not copied or merged. A running standalone server can restart only if its model exists in the private library; otherwise the switch rolls back. Export any models you need before switching." :
-        "Stop both inference services, clear in-memory sessions, copy and verify the library into a new dedicated folder, then switch. The old library is retained. Additional disk space is required; do not edit either library with external tools during migration."}</p>
+        "Stop the Ollama service and switch to the retained private library. Models in the custom folder remain there; they are not copied or merged. Export any models you need before switching." :
+        "Stop the Ollama service, clear in-memory sessions, copy and verify the library into a new dedicated folder, then switch. The old library is retained. Additional disk space is required; do not edit either library with external tools during migration."}</p>
       {confirm === "private" && <p className="text-sm break-all dark:text-white">Default library: {state?.default_root}</p>}
       <Button color="white" disabled={busy || !!state?.running || !!state?.blocked || (confirm === "custom" && (!authorized || !!state?.error))} onClick={() => void act("migrate", confirm === "private" ? {mode: "private", confirm: true} : {selection_id: selection?.id, confirm: true})}>Confirm migration</Button>
       <Button color="white" disabled={busy} onClick={() => setConfirm(null)}>Keep current library</Button>

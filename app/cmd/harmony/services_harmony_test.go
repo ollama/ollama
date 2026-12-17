@@ -63,6 +63,7 @@ func fixtureServer(t *testing.T) (*harmonyServer, serverConfig) {
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
 	s := newHarmonyServer(root, exe)
+	s.allowStart = true
 	t.Cleanup(func() {
 		if t.Failed() {
 			if b, e := os.ReadFile(filepath.Join(root, "llama-server.log")); e == nil {
@@ -266,9 +267,8 @@ func TestStandaloneInterruptedStart(t *testing.T) {
 	}
 }
 func TestServiceAPIPrivateBoundaryAndValidation(t *testing.T) {
-	s, _ := fixtureServer(t)
-	handler := withHarmonyServices(http.NotFoundHandler(), "secret", s, nil, context.Background())
-	for _, body := range []string{`{}`, `{"service":"llama","action":"unknown"}`, `{"service":"llama","action":"stop","extra":true}`, `{} {}`} {
+	handler := withHarmonyServices(http.NotFoundHandler(), "secret", nil, context.Background())
+	for _, body := range []string{`{}`, `{"service":"ollama","action":"unknown"}`, `{"service":"ollama","action":"stop","extra":true}`, `{"service":"ollama","action":"stop"} {}`} {
 		r := httptest.NewRequest("POST", "/api/harmony/services", strings.NewReader(body))
 		r.AddCookie(&http.Cookie{Name: "token", Value: "secret"})
 		w := httptest.NewRecorder()
@@ -651,8 +651,8 @@ func TestServiceAPIRejectsShutdownMutation(t *testing.T) {
 	root, cancel := context.WithCancel(context.Background())
 	cancel()
 	// Nil controllers prove rejection happens before any lifecycle call.
-	handler := withHarmonyServices(http.NotFoundHandler(), "secret", nil, nil, root)
-	r := httptest.NewRequest("POST", "/api/harmony/services", strings.NewReader(`{"service":"llama","action":"start"}`))
+	handler := withHarmonyServices(http.NotFoundHandler(), "secret", nil, root)
+	r := httptest.NewRequest("POST", "/api/harmony/services", strings.NewReader(`{"service":"ollama","action":"start"}`))
 	r.AddCookie(&http.Cookie{Name: "token", Value: "secret"})
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, r)
@@ -661,46 +661,135 @@ func TestServiceAPIRejectsShutdownMutation(t *testing.T) {
 	}
 }
 
-func TestServiceAPICancelsStartupFromRootOrRequest(t *testing.T) {
-	for _, source := range []string{"root", "request"} {
-		t.Run(source, func(t *testing.T) {
-			s, c := fixtureServer(t)
-			s.listenerOwned = func(*serverIdentity, int) bool { return false }
-			t.Setenv("PICO_HELPER_NO_BIND_EVENT", "1")
-			root, cancelRoot := context.WithCancel(context.Background())
-			defer cancelRoot()
-			requestCtx, cancelRequest := context.WithCancel(context.Background())
-			defer cancelRequest()
-			handler := withHarmonyServices(http.NotFoundHandler(), "secret", s, nil, root)
-			body, err := json.Marshal(map[string]any{"service": "llama", "action": "start", "config": c})
-			if err != nil {
-				t.Fatal(err)
+func TestServiceAPIOnlyManagesOllama(t *testing.T) {
+	t.Setenv("PICO_HAP_SESSION", "")
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	core := &harmonyCore{snapshot: coreSnapshot{State: "ready"}}
+	handler := withHarmonyServices(http.NotFoundHandler(), "secret", core, t.Context())
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"GET", "", "", http.StatusOK},
+		{"GET", "/logs", "", http.StatusNotFound},
+		{"POST", "", `{"service":"ollama","action":"stop"}`, http.StatusOK},
+		{"POST", "", `{"service":"llama","action":"start"}`, http.StatusBadRequest},
+		{"POST", "", `{"service":"llama","action":"restart"}`, http.StatusBadRequest},
+		{"POST", "", `{"service":"llama","action":"stop"}`, http.StatusBadRequest},
+	} {
+		r := httptest.NewRequest(tc.method, "/api/harmony/services"+tc.path, strings.NewReader(tc.body))
+		r.AddCookie(&http.Cookie{Name: "token", Value: "secret"})
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Fatalf("%s %s: %d %s", tc.path, tc.body, w.Code, w.Body.String())
+		}
+		if tc.method == "GET" && w.Code == http.StatusOK {
+			var result map[string]json.RawMessage
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result["ollama"] == nil || result["llama"] != nil {
+				t.Fatal(w.Body.String(), err)
 			}
-			r := httptest.NewRequest("POST", "/api/harmony/services", strings.NewReader(string(body))).WithContext(requestCtx)
-			r.AddCookie(&http.Cookie{Name: "token", Value: "secret"})
-			w := httptest.NewRecorder()
-			done := make(chan struct{})
-			go func() { handler.ServeHTTP(w, r); close(done) }()
-			deadline := time.Now().Add(3 * time.Second)
-			for s.snapshot().Identity == nil && time.Now().Before(deadline) {
-				time.Sleep(10 * time.Millisecond)
-			}
-			if s.snapshot().Identity == nil {
-				t.Fatal("startup did not publish identity")
-			}
-			if source == "root" {
-				cancelRoot()
-			} else {
-				cancelRequest()
-			}
-			select {
-			case <-done:
-			case <-time.After(4 * time.Second):
-				t.Fatal("cancelled request left startup active")
-			}
-			if w.Code != http.StatusConflict || sameServer(s.snapshot().Identity) {
-				t.Fatal(w.Code, s.snapshot())
-			}
-		})
+		}
+	}
+}
+
+func TestServiceAPILifecycleAndLegacyIntent(t *testing.T) {
+	m := storageManagerFixture(t)
+	t.Setenv("PICO_HAP_SESSION", "test-session")
+	legacy := serverConfig{Model: "/old/model.gguf", Port: 18482}
+	if err := recordHarmonyServiceIntent("llama", "start", legacy); err != nil {
+		t.Fatal(err)
+	}
+	core := coreTestControl(t)
+	var starts atomic.Int32
+	core.run = func(ctx context.Context) error {
+		starts.Add(1)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	handler := withHarmonyServices(http.NotFoundHandler(), "secret", core, t.Context())
+	for _, tc := range []struct {
+		service, action string
+		cancel          bool
+		code            int
+		state           string
+		wanted          bool
+	}{
+		{"ollama", "start", false, 200, "ready", true},
+		{"ollama", "stop", true, 503, "ready", true},
+		{"llama", "stop", false, 400, "ready", true},
+		{"ollama", "restart", false, 200, "ready", true},
+		{"ollama", "stop", false, 200, "stopped", false},
+		{"ollama", "start", true, 503, "stopped", false},
+	} {
+		body := fmt.Sprintf(`{"service":%q,"action":%q}`, tc.service, tc.action)
+		ctx, cancel := context.WithCancel(t.Context())
+		if tc.cancel {
+			cancel()
+		}
+		r := httptest.NewRequestWithContext(ctx, "POST", "/api/harmony/services", strings.NewReader(body))
+		r.AddCookie(&http.Cookie{Name: "token", Value: "secret"})
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		cancel()
+		intent, err := readElfIntent()
+		if w.Code != tc.code || core.Snapshot().State != tc.state || err != nil || intent.Core != tc.wanted {
+			t.Fatalf("%+v: HTTP %d %s, core=%+v intent=%+v err=%v", tc, w.Code, w.Body, core.Snapshot(), intent, err)
+		}
+		if tc.service == "llama" && (!intent.Standalone || intent.Config != legacy) {
+			t.Fatalf("rejected request modified legacy intent: %+v", intent)
+		}
+	}
+	if starts.Load() != 2 {
+		t.Fatalf("expected one start and one restart, got %d launches", starts.Load())
+	}
+	if _, err := os.Stat(filepath.Join(m.directory, "llama-server-instance.json")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected standalone instance: %v", err)
+	}
+}
+
+func TestMigrationDoesNotRestartLegacyStandalone(t *testing.T) {
+	for _, forward := range []bool{true, false} {
+		for _, ready := range []bool{false, true} {
+			t.Run(fmt.Sprintf("forward=%t/core=%t", forward, ready), func(t *testing.T) {
+				m := storageManagerFixture(t)
+				m.core = coreTestControl(t)
+				record := &migrationRecord{ServerReady: true, CoreReady: ready}
+				if err := m.hooks(nil).Start(t.Context(), record, forward); err != nil {
+					t.Fatal(err)
+				}
+				if (m.core.Snapshot().State == "ready") != ready || m.server.snapshot().State != "stopped" {
+					t.Fatalf("core=%+v standalone=%+v", m.core.Snapshot(), m.server.snapshot())
+				}
+			})
+		}
+	}
+}
+
+func TestMigrationCoreRestoreFailure(t *testing.T) {
+	m := storageManagerFixture(t)
+	m.core = coreTestControl(t)
+	record := &migrationRecord{CoreReady: true, ServerReady: true}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	t.Setenv("OLLAMA_HOST", listener.Addr().String())
+	if err := m.hooks(nil).Start(t.Context(), record, true); err == nil || !strings.Contains(err.Error(), "port unavailable") {
+		t.Fatalf("core startup error not propagated: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m.lifetime = ctx
+	if err := m.hooks(nil).Start(t.Context(), record, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rollback during shutdown: %v", err)
+	}
+}
+
+func TestStandaloneDisabledByDefault(t *testing.T) {
+	s := newHarmonyServer(t.TempDir(), "/unused/llama-server")
+	if err := s.start(t.Context(), serverConfig{}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected disabled server, got %v", err)
 	}
 }
