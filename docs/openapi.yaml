@@ -1410,14 +1410,7 @@ components:
             cache_read_input_tokens:
               type: integer
               description: "Number of input tokens reused from cache, when reported."
-    AnthropicMessagesHTTPError:
-      oneOf:
-        - $ref: "#/components/schemas/AnthropicMessagesError"
-        - title: Ollama error
-          allOf:
-            - $ref: "#/components/schemas/ErrorResponse"
     AnthropicMessagesError:
-      title: Anthropic error
       type: object
       required: [type, error]
       properties:
@@ -2525,7 +2518,7 @@ paths:
 
           See the [Anthropic compatibility guide](/api/anthropic-compatibility) for supported features.
 
-          See the [Errors guide](/api/errors) for other HTTP statuses.
+          The local server can also return a plain `error` string. See [Error messages](/api/errors#error-messages) for both formats.
         href: /api/anthropic-messages
         metadata:
           title: Create an Anthropic message
@@ -2627,7 +2620,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+                $ref: "#/components/schemas/AnthropicMessagesError"
               example:
                 type: error
                 error:
@@ -2639,7 +2632,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AnthropicMessagesHTTPError"
+                $ref: "#/components/schemas/AnthropicMessagesError"
               example:
                 type: error
                 error:
