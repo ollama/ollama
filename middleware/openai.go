@@ -415,6 +415,9 @@ func CompletionsMiddleware() gin.HandlerFunc {
 			streamOptions: req.StreamOptions,
 		}
 
+		// The completions response has no field for the deprecated context.
+		c.Set("omit_context", true)
+
 		c.Writer = w
 		c.Next()
 	}
