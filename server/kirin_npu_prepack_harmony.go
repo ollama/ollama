@@ -474,3 +474,53 @@ func isKirinNPUCacheReadyForGGUF(ggufPath string) bool {
 	st := C.kirin_npu_call_probe(kirinNPUPrepacker.probeFn, cGGUF, cDir, &info)
 	return st == 0 && info.supported != 0 && info.cache_ready != 0
 }
+
+const (
+	kirinNPUMaxBatchSlots     = 16
+	kirinNPUDefaultBatchSlots = 4
+	kirinNPUMaxTotalKVTokens  = 282624 // 12 banks * 368 pages * 64 tokens
+)
+
+func kirinNPUSafeParallelCap(numCtx int, requested int, explicit bool) int {
+	limit := kirinNPUMaxBatchSlots
+	if numCtx > 0 {
+		byKV := kirinNPUMaxTotalKVTokens / numCtx
+		if byKV < limit {
+			limit = byKV
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	target := requested
+	if !explicit {
+		target = kirinNPUDefaultBatchSlots
+	}
+	if target < 1 {
+		target = 1
+	}
+	if target > limit {
+		target = limit
+	}
+	return target
+}
+
+func kirinNPUResolveParallel(modelPath string, modelFamily string, numCtx int, requested int) (int, bool) {
+	if modelFamily != "qwen35" || modelPath == "" || !hasKirinNPUPluginBinary() {
+		return 0, false
+	}
+	if !kirinNPUPrepacker.init() {
+		return 0, false
+	}
+	cGGUF := C.CString(modelPath)
+	defer C.free(unsafe.Pointer(cGGUF))
+	cDir := C.CString(resolveKirinNPUCacheDirServer())
+	defer C.free(unsafe.Pointer(cDir))
+
+	var info C.kirin_npu_probe_info_t
+	if C.kirin_npu_call_probe(kirinNPUPrepacker.probeFn, cGGUF, cDir, &info) != 0 || info.supported == 0 {
+		return 0, false
+	}
+	_, explicit := os.LookupEnv("OLLAMA_NUM_PARALLEL")
+	return kirinNPUSafeParallelCap(numCtx, requested, explicit), true
+}

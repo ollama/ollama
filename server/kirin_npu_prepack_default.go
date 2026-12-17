@@ -24,3 +24,7 @@ func mergeKirinNPUModelRecommendations(recs []api.ModelRecommendation) []api.Mod
 func isKirinNPUCacheReadyForGGUF(_ string) bool {
 	return false
 }
+
+func kirinNPUResolveParallel(_ string, _ string, _ int, _ int) (int, bool) {
+	return 0, false
+}

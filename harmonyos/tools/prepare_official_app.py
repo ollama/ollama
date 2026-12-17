@@ -82,6 +82,7 @@ def main():
     if subprocess.run(["git", "apply", "--reverse", "--check", str(badge_patch)], cwd=source, capture_output=True).returncode != 0:
         subprocess.run(["git", "apply", str(badge_patch)], cwd=source, check=True)
     for name in ("kirin_npu_prepack_harmony.go", "kirin_npu_prepack_default.go",
+                 "kirin_npu_parallel_harmony_test.go",
                  "active_pulls_harmony.go", "active_pulls_default.go", "active_pulls_harmony_test.go",
                  "qwen4_x90_harmony.go", "qwen4_x90_default.go", "qwen4_x90_harmony_test.go",
                  "x90_runner_harmony_test.go"):
@@ -96,6 +97,10 @@ def main():
     if subprocess.run(["git", "apply", "--reverse", "--check", str(qwen4_patch)], cwd=source, capture_output=True).returncode != 0:
         subprocess.run(["git", "apply", "--check", str(qwen4_patch)], cwd=source, check=True)
         subprocess.run(["git", "apply", str(qwen4_patch)], cwd=source, check=True)
+    kirin_parallel_patch = ADAPTER/"kirin-npu-parallel.patch"
+    if subprocess.run(["git", "apply", "--reverse", "--check", str(kirin_parallel_patch)], cwd=source, capture_output=True).returncode != 0:
+        subprocess.run(["git", "apply", "--check", str(kirin_parallel_patch)], cwd=source, check=True)
+        subprocess.run(["git", "apply", str(kirin_parallel_patch)], cwd=source, check=True)
     think_evidence = prepare_think_false(source)
     # The final correction changes lines also used by historical reverse
     # checks. Remove only our exact correction before replaying that chain.
