@@ -783,6 +783,10 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 			return preferred[n] > 0
 		}
 		last := len(c.activePath) - 1
+		// A full batch may precede both terminal states.
+		if c.alignPrefill && last >= 2 && n == c.activePath[last-2] {
+			return true
+		}
 		return n == c.activePath[last] || last > 0 && n == c.activePath[last-1]
 	}
 	var owner *prefixCache
