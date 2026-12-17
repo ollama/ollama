@@ -1849,6 +1849,37 @@ func TestEstimateTokens_WithTools(t *testing.T) {
 	}
 }
 
+func TestEstimateTokens_WebSearchHistory(t *testing.T) {
+	estimate := func(query, title, url, encrypted string) int {
+		result := WebSearchResult{Type: "web_search_result", Title: title, URL: url, EncryptedContent: encrypted}
+		return EstimateCountTokens(CountTokensRequest{
+			Messages: []MessageParam{{
+				Role: "assistant",
+				Content: []ContentBlock{
+					{Type: "server_tool_use", ID: "srvtoolu_1", Name: "web_search", Input: makeArgs("query", query)},
+					{Type: "web_search_tool_result", ToolUseID: "srvtoolu_1", Content: []WebSearchResult{result}},
+				},
+			}},
+		})
+	}
+
+	const url = "https://example.com/"
+	base := estimate("topic", "title", url, "")
+	extra := strings.Repeat("x", 400)
+	for field, got := range map[string]int{
+		"query": estimate("topic"+extra, "title", url, ""),
+		"title": estimate("topic", "title"+extra, url, ""),
+		"url":   estimate("topic", "title", url+extra, ""),
+	} {
+		if got <= base {
+			t.Errorf("longer %s should increase the estimate, got %d (base %d)", field, got, base)
+		}
+	}
+	if got := estimate("topic", "title", url, extra); got != base {
+		t.Errorf("encrypted content is not sent to the model, got %d tokens, want %d", got, base)
+	}
+}
+
 func TestEstimateTokens_WithThinking(t *testing.T) {
 	req := CountTokensRequest{
 		Model: "test-model",
