@@ -436,7 +436,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 			}
 		}
 	})
-	t.Run("pinned Git fallback in an existing custom profile", func(t *testing.T) {
+	t.Run("npm exits successfully without installing the plugin", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("uses a POSIX Git wrapper")
 		}
@@ -458,6 +458,23 @@ func TestPiNativePluginSetup(t *testing.T) {
 		// Check that setup requests the production pin, then use the fixture commit.
 		binDir := t.TempDir()
 		_, pin, _ := strings.Cut(piPluginGitFallback, "@")
+		npm, err := exec.LookPath("npm")
+		if err != nil {
+			t.Skip("requires npm")
+		}
+		npmLog := filepath.Join(binDir, "npm-install.log")
+		npmWrapper := fmt.Sprintf(`#!/bin/sh
+case "$1:$2" in
+  install:@ollama/pi|install:@ollama/pi@*)
+    echo "npm plugin install" >> %q
+    exit 0
+    ;;
+esac
+exec %q "$@"
+`, npmLog, npm)
+		if err := os.WriteFile(filepath.Join(binDir, "npm"), []byte(npmWrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		wrapper := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "checkout" ] && [ "$2" = %q ]; then
     exec %q checkout release
@@ -500,6 +517,72 @@ exec %q "$@"
 			!slices.Equal(settings.Extensions, []string{"./my-extension.ts"}) ||
 			!slices.Equal(settings.Packages, []string{piPluginGitFallback}) {
 			t.Fatalf("unexpected settings after fallback and relaunch: %s (%v)", data, err)
+		}
+		if calls, err := os.ReadFile(npmLog); err != nil || string(calls) != "npm plugin install\n" {
+			t.Fatalf("expected one npm install attempt, got %q (%v)", calls, err)
+		}
+	})
+	t.Run("Git fallback does not prompt on HTTP 401", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("uses POSIX npm and askpass wrappers")
+		}
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("requires Git")
+		}
+		requests := make(chan struct{}, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case requests <- struct{}{}:
+			default:
+			}
+			w.Header().Set("WWW-Authenticate", `Basic realm="fixture"`)
+			http.Error(w, "authorization required", http.StatusUnauthorized)
+		}))
+		defer server.Close()
+		binDir := t.TempDir()
+		askpassLog := filepath.Join(binDir, "askpass.log")
+		askpass := fmt.Sprintf("#!/bin/sh\necho asked > %q\nexit 1\n", askpassLog)
+		askpassPath := filepath.Join(binDir, "askpass")
+		for name, script := range map[string]string{
+			askpassPath:                  askpass,
+			filepath.Join(binDir, "npm"): "#!/bin/sh\necho fixture npm install failed >&2\nexit 1\n",
+		} {
+			if err := os.WriteFile(name, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+		t.Setenv("GIT_CONFIG_COUNT", "1")
+		t.Setenv("GIT_CONFIG_KEY_0", "url."+server.URL+"/pi-ollama.insteadOf")
+		t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/ollama/pi-ollama")
+		t.Setenv("GIT_ALLOW_PROTOCOL", "http")
+		t.Setenv("GIT_TERMINAL_PROMPT", "1")
+		t.Setenv("GIT_ASKPASS", askpassPath)
+		freshAgent := t.TempDir()
+		t.Setenv("PI_CODING_AGENT_DIR", freshAgent)
+		path := filepath.Join(freshAgent, "settings.json")
+		const original = `{"theme":"light"}`
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := configurePi(bin, IntegrationLaunchRequest{}, false)
+		select {
+		case <-requests:
+		default:
+			t.Fatal("Git did not reach the HTTP 401 fixture")
+		}
+		if _, statErr := os.Stat(askpassLog); !os.IsNotExist(statErr) {
+			t.Fatalf("Git unexpectedly ran the askpass program: %v", statErr)
+		}
+		if err == nil || !strings.Contains(err.Error(), "fixture npm install failed") ||
+			!strings.Contains(err.Error(), "Git fallback failed") ||
+			!strings.Contains(err.Error(), "terminal prompts disabled") {
+			t.Fatalf("expected both install errors and no prompt, got %v", err)
+		}
+		if after, err := os.ReadFile(path); err != nil || string(after) != original {
+			t.Fatalf("Pi settings changed: %s (%v)", after, err)
 		}
 	})
 }

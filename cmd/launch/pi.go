@@ -163,7 +163,9 @@ func configurePi(bin string, req IntegrationLaunchRequest, offline bool) error {
 	// the real profile without running user extensions or starting a session.
 	cmd := exec.Command(bin, "--no-extensions", "--no-approve", "--no-mcp", "-e", probe, "--help")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+dir, "PI_OFFLINE=1")
+	// Plugin setup uses a public Git repository and cannot answer credential prompts.
+	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+dir, "PI_OFFLINE=1",
+		"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "GCM_INTERACTIVE=never")
 	cmd.Stdin = bytes.NewReader(input)
 	if err := runPiSetupCommand(cmd, "ollama-pi-ready"); err != nil {
 		return fmt.Errorf("Pi setup failed: %w", err)
