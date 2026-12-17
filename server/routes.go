@@ -1276,7 +1276,10 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		}
 
 		if ctxLen <= 0 {
-			return "", false, fmt.Errorf("input after truncation exceeds maximum context length")
+			return "", false, api.StatusError{
+				StatusCode:   http.StatusBadRequest,
+				ErrorMessage: "input after truncation exceeds maximum context length",
+			}
 		}
 		if len(tokens) <= ctxLen {
 			return text, false, nil
@@ -1301,7 +1304,10 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 				return nil, 0, err
 			}
 			if ctxLen <= 0 {
-				return nil, 0, fmt.Errorf("input after truncation exceeds maximum context length")
+				return nil, 0, api.StatusError{
+					StatusCode:   http.StatusBadRequest,
+					ErrorMessage: "input after truncation exceeds maximum context length",
+				}
 			}
 			if len(tokens) > ctxLen {
 				return nil, 0, api.StatusError{
@@ -1345,7 +1351,10 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			// media expansion past the text the truncator sees, so the
 			// runner's 413 is the honest error.
 			if len(item.media) == 0 {
-				return nil, 0, fmt.Errorf("input exceeds maximum context length and cannot be truncated further")
+				return nil, 0, api.StatusError{
+					StatusCode:   http.StatusBadRequest,
+					ErrorMessage: "input exceeds maximum context length and cannot be truncated further",
+				}
 			}
 			return nil, 0, err
 		}
@@ -1369,7 +1378,10 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			}
 			if req.Dimensions > 0 {
 				if req.Dimensions > len(embedding) {
-					return fmt.Errorf("dimensions %d exceeds embedding length %d", req.Dimensions, len(embedding))
+					return api.StatusError{
+						StatusCode:   http.StatusBadRequest,
+						ErrorMessage: fmt.Sprintf("dimensions %d exceeds embedding length %d", req.Dimensions, len(embedding)),
+					}
 				}
 				// If the runner declares a trained matryoshka set, restrict to it.
 				if ed, ok := r.(interface{ EmbeddingDimensions() []int }); ok {
@@ -1403,7 +1415,18 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			return
 		}
 
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+		// The client went away mid-request. Same status as a cancellation
+		// while scheduling (scheduleError), so it isn't counted as a 5xx.
+		if errors.Is(err, context.Canceled) {
+			c.AbortWithStatusJSON(499, gin.H{"error": "request canceled"})
+			return
+		}
+
+		// Errors caused by the request are api.StatusErrors by now. Anything
+		// else failed on the server side (the runner crashed or stopped
+		// responding, its response could not be read, the model produced
+		// NaN), so report it as such: clients retry 5xx, not 400.
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
 			"error": strings.TrimSpace(err.Error()),
 		})
 		return
