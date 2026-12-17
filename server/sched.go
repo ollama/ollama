@@ -303,6 +303,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 
 			for {
 				var runnerToExpire *runnerRef
+				makingRoom := false
 				pendingKey := schedulerModelKey(pending.model)
 				s.loadedMu.Lock()
 				runner := s.loaded[pendingKey]
@@ -326,6 +327,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				} else if maxRunners > 0 && loadedCount >= int(maxRunners) {
 					slog.Debug("max runners achieved, unloading one to make room", "runner_count", loadedCount)
 					runnerToExpire = s.findRunnerToUnload()
+					makingRoom = true
 				} else {
 					// Either no models are loaded or below envconfig.MaxRunners
 					// Get a refreshed GPU list
@@ -387,6 +389,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					}
 
 					runnerToExpire = s.findRunnerToUnload()
+					makingRoom = true
 				}
 
 				if runnerToExpire == nil {
@@ -408,7 +411,33 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					s.expiredCh <- runnerToExpire
 				}
 				runnerToExpire.refMu.Unlock()
-				// Wait for the specific runner's unload to complete
+
+				if makingRoom {
+					// In the make-room path, any currently loaded runner finishing
+					// its unload frees a slot. Wait on the barriers of all loaded
+					// runners so a faster-finishing busy runner unblocks this loop
+					// immediately while still ignoring stale unloadedCh events.
+					barriers := []<-chan struct{}{waitUnload}
+					s.loadedMu.Lock()
+					for _, r := range s.loaded {
+						if r == runnerToExpire {
+							continue
+						}
+						r.refMu.Lock()
+						barriers = append(barriers, r.unloadDoneChLocked())
+						r.refMu.Unlock()
+					}
+					s.loadedMu.Unlock()
+					slog.Debug("waiting for any loaded runner to unload to make room", "picked", runnerToExpire, "barriers", len(barriers))
+					if !waitAnyUnload(ctx, barriers) {
+						slog.Debug("shutting down scheduler pending loop")
+						return
+					}
+					slog.Debug("unload completed (make room)", "picked", runnerToExpire)
+					continue
+				}
+
+				// Reload path: wait for this specific runner's unload to complete
 				slog.Debug("waiting for pending requests to complete and unload to occur", "runner", runnerToExpire)
 				select {
 				case <-ctx.Done():
@@ -424,6 +453,36 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			slog.Debug("ignoring unload event with no pending requests")
 		}
 	}
+}
+
+// waitAnyUnload blocks until either ctx is cancelled or any of the provided
+// per-runner unload barriers closes. Returns true if a barrier closed, false
+// if ctx was cancelled.
+func waitAnyUnload(ctx context.Context, barriers []<-chan struct{}) bool {
+	if len(barriers) == 0 {
+		return ctx.Err() == nil
+	}
+	if len(barriers) == 1 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-barriers[0]:
+			return true
+		}
+	}
+	cases := make([]reflect.SelectCase, 0, len(barriers)+1)
+	cases = append(cases, reflect.SelectCase{
+		Dir:  reflect.SelectRecv,
+		Chan: reflect.ValueOf(ctx.Done()),
+	})
+	for _, ch := range barriers {
+		cases = append(cases, reflect.SelectCase{
+			Dir:  reflect.SelectRecv,
+			Chan: reflect.ValueOf(ch),
+		})
+	}
+	chosen, _, _ := reflect.Select(cases)
+	return chosen != 0
 }
 
 func (s *Scheduler) processCompleted(ctx context.Context) {
