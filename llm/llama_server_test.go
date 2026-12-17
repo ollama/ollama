@@ -3946,6 +3946,14 @@ func TestLlamaServerChatTemplateKwargs(t *testing.T) {
 				"reasoning_effort": "high",
 			},
 		},
+		{
+			name:  "xhigh reaches the template verbatim",
+			think: &api.ThinkValue{Value: "xhigh"},
+			want: map[string]any{
+				"enable_thinking":  true,
+				"reasoning_effort": "xhigh",
+			},
+		},
 	}
 
 	for _, tt := range tests {
