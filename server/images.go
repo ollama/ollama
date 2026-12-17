@@ -509,6 +509,12 @@ func (m *Model) modelFamilyCapabilities(capabilities []model.Capability) []model
 }
 
 func (m *Model) filterUnsupportedCapabilities(capabilities []model.Capability, modelArch string) []model.Capability {
+	// MolmoWeb2 emits fixed browser actions as text, not caller-defined tools.
+	if m.Config.Renderer == "molmoweb2" {
+		capabilities = slices.DeleteFunc(capabilities, func(c model.Capability) bool {
+			return c == model.CapabilityTools || c == model.CapabilityThinking
+		})
+	}
 	if m.metadata.String("decision.type") != "" {
 		capabilities = slices.DeleteFunc(capabilities, func(c model.Capability) bool {
 			return c == model.CapabilityCompletion || c == model.CapabilityInsert ||
