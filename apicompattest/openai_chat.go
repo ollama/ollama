@@ -17,7 +17,7 @@ func chatRequest(stream bool) []byte {
 	body, err := json.Marshal(map[string]any{
 		"model":    Model,
 		"stream":   stream,
-		"messages": []any{map[string]any{"role": "user", "content": "Hi"}},
+		"messages": []any{map[string]any{"role": "user", "content": firstPrompt}},
 		"tools": []any{
 			map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "description": "Get the weather", "parameters": schema("location")}},
 			map[string]any{"type": "function", "function": map[string]any{"name": "get_time", "description": "Get the time", "parameters": schema("timezone")}},
@@ -58,7 +58,7 @@ type chatToolCall struct {
 	arguments strings.Builder
 }
 
-func checkChatStream(problems *problemList, scenario Scenario, body []byte) {
+func checkChatStream(problems *problemList, scenario Scenario, body []byte) (Output, []*chatToolCall) {
 	events, complete := parseSSE(body)
 	if !complete {
 		problems.add("stream ends partway through an event")
@@ -175,6 +175,7 @@ func checkChatStream(problems *problemList, scenario Scenario, body []byte) {
 		got.ToolCalls = append(got.ToolCalls, newCall(problems, call.name, call.arguments.String()))
 	}
 	compareOutput(problems, "streamed deltas", scenario.Want(), got)
+	return got, calls
 }
 
 func checkChatCompletion(problems *problemList, scenario Scenario, body []byte) {
