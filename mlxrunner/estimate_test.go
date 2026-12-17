@@ -224,6 +224,56 @@ func TestPredictMemoryMLA(t *testing.T) {
 	}
 }
 
+func TestPredictMemorySparseIndexer(t *testing.T) {
+	// GLM 5: a full layer caches its index keys beside the latent, and a
+	// shared layer one placeholder element.
+	config := `{
+		"num_hidden_layers": 3,
+		"num_attention_heads": 64,
+		"kv_lora_rank": 512,
+		"qk_rope_head_dim": 64,
+		"index_head_dim": 128,
+		"indexer_types": ["full", "shared", "shared"],
+		"dtype": "bfloat16"
+	}`
+	got, err := predictMemory(testManifest(1), []byte(config), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := uint64((3*(512+64) + 128 + 2*1) * 2 * 1000); got.KVCache != want {
+		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
+	}
+}
+
+func TestPredictMemoryPooledIndexerAndDeltaAttention(t *testing.T) {
+	// GLM 5 Flash: pooled index keys carry a gate of the same width, and
+	// the linear layers keep a float32 convolution tail and state whose
+	// shape sits under linear_attn_config.
+	config := `{"text_config": {
+		"num_hidden_layers": 4,
+		"num_attention_heads": 64,
+		"head_dim": 0,
+		"kv_lora_rank": 512,
+		"qk_rope_head_dim": 0,
+		"index_head_dim": 128,
+		"index_kpool": 4,
+		"indexer_types": ["full", "full", "full", "full"],
+		"layer_types": ["linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention"],
+		"linear_attn_config": {"num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4},
+		"dtype": "bfloat16"
+	}}`
+	got, err := predictMemory(testManifest(1), []byte(config), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := uint64((512 + 2*128) * 2 * 1000); got.KVCache != want {
+		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
+	}
+	if want := uint64(3 * (3*3*64*128*4 + 64*128*128*4)); got.Recurrent != want {
+		t.Errorf("Recurrent = %d, want %d", got.Recurrent, want)
+	}
+}
+
 func TestPredictMemoryFloat32(t *testing.T) {
 	config := `{
 		"num_hidden_layers": 1,

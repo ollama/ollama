@@ -78,6 +78,20 @@ type kvConfig struct {
 	// compressed KV and the rope keys as one head.
 	KVLoraRank    int `json:"kv_lora_rank"`
 	QKRopeHeadDim int `json:"qk_rope_head_dim"`
+
+	// Sparse attention indexer (glm5). IndexerTypes is per layer: "full"
+	// layers cache index keys beside the latent, "shared" layers reuse the
+	// selection of the last full one.
+	IndexerTypes []string `json:"indexer_types"`
+	IndexHeadDim int      `json:"index_head_dim"`
+	IndexKPool   int      `json:"index_kpool"`
+
+	// Kimi delta attention state (glm5 Flash).
+	LinearAttn struct {
+		NumHeads            int `json:"num_heads"`
+		HeadDim             int `json:"head_dim"`
+		ShortConvKernelSize int `json:"short_conv_kernel_size"`
+	} `json:"linear_attn_config"`
 }
 
 type layerKind int
@@ -124,10 +138,11 @@ func predictMemory(m *manifest.Manifest, configData []byte, numCtx int) (MemoryE
 		estimate.NumCtx = cfg.MaxPositionEmbeddings
 	}
 
-	for _, kind := range cfg.layerKinds() {
+	for i, kind := range cfg.layerKinds() {
 		switch kind {
 		case layerFullAttention:
 			estimate.KVCache += cfg.attentionBytes(estimate.NumCtx, cfg.fullHeadDim())
+			estimate.KVCache += cfg.indexerBytes(i, estimate.NumCtx)
 		case layerSlidingAttention:
 			estimate.KVCache += cfg.attentionBytes(min(estimate.NumCtx, cfg.SlidingWindow), cfg.headDim())
 		case layerRecurrent:
@@ -311,12 +326,40 @@ func (cfg *kvConfig) attentionBytes(tokens, headDim int) uint64 {
 	return uint64(tokens) * perToken
 }
 
+// indexerBytes is what layer i of a sparse-attention model caches beside
+// its latent for tokens of context. GLM 5 puts it in the cache's values
+// slot: the index keys on a full layer, with a pooling gate of the same
+// width when keys are pooled, and one placeholder element on a shared layer.
+func (cfg *kvConfig) indexerBytes(i, tokens int) uint64 {
+	if tokens <= 0 || len(cfg.IndexerTypes) != cfg.NumHiddenLayers {
+		return 0
+	}
+
+	width := 1
+	if cfg.IndexerTypes[i] == "full" {
+		width = cfg.IndexHeadDim
+		if cfg.IndexKPool > 1 {
+			width *= 2
+		}
+	}
+
+	return uint64(tokens) * uint64(width) * cfg.elementSize()
+}
+
 // recurrentBytes is one layer's fixed state: a convolution tail in the
 // activation dtype and a float32 recurrent state, mirroring
 // cache.NewRecurrentCache's arguments in each architecture.
 func (cfg *kvConfig) recurrentBytes() uint64 {
 	var convTail, convDim, stateElems int
+	convElementSize := cfg.elementSize()
 	switch {
+	case cfg.LinearAttn.ShortConvKernelSize > 0:
+		heads, width := cfg.LinearAttn.NumHeads, cfg.LinearAttn.HeadDim
+		convTail = cfg.LinearAttn.ShortConvKernelSize - 1
+		convDim = 3 * heads * width
+		stateElems = heads * width * width
+		// Kimi delta attention keeps its convolution tail in float32.
+		convElementSize = 4
 	case cfg.LinearConvKernelDim > 0:
 		convTail = cfg.LinearConvKernelDim - 1
 		convDim = 2*cfg.LinearNumKeyHeads*cfg.LinearKeyHeadDim + cfg.LinearNumValueHeads*cfg.LinearValueHeadDim
@@ -333,5 +376,5 @@ func (cfg *kvConfig) recurrentBytes() uint64 {
 		return 0
 	}
 
-	return uint64(convTail)*uint64(convDim)*cfg.elementSize() + uint64(stateElems)*4
+	return uint64(convTail)*uint64(convDim)*convElementSize + uint64(stateElems)*4
 }
