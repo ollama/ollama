@@ -253,37 +253,54 @@
       {
         "tab": "API Reference",
         "openapi": "/openapi.yaml",
-        "groups": [
+        "pages": [
+          "/api/introduction",
+          "/api/authentication",
+          "/api/streaming",
+          "/api/usage",
+          "/api/errors",
           {
-            "group": "API Reference",
+            "group": "Ollama",
             "pages": [
-              "/api/introduction",
-              "/api/authentication",
-              "/api/streaming",
-              "/api/usage",
-              "/api/errors",
-              "/api/openai-compatibility",
-              "/api/anthropic-compatibility"
+              "POST /api/chat",
+              "POST /api/generate",
+              "POST /api/embed",
+              "POST /v1/systemone",
+              {
+                "group": "Models",
+                "pages": [
+                  "GET /api/tags",
+                  "POST /api/show",
+                  "POST /api/pull",
+                  "GET /api/ps",
+                  "POST /api/create",
+                  "POST /api/copy",
+                  "POST /api/push",
+                  "DELETE /api/delete"
+                ],
+                "expanded": true
+              }
             ]
           },
           {
-            "group": "Endpoints",
+            "group": "Administration",
             "pages": [
-              "POST /api/generate",
-              "POST /api/chat",
-              "POST /api/embed",
-              "POST /v1/systemone",
-              "GET /api/tags",
-              "GET /api/ps",
-              "POST /api/show",
-              "POST /api/create",
-              "POST /api/copy",
-              "POST /api/pull",
-              "POST /api/push",
-              "DELETE /api/delete",
-              "GET /api/version",
               "/api/cloud-usage",
-              "/api/balance"
+              "/api/balance",
+              "GET /api/version"
+            ]
+          },
+          {
+            "group": "OpenAI-compatible",
+            "pages": [
+              "/api/openai-compatibility"
+            ]
+          },
+          {
+            "group": "Anthropic-compatible",
+            "pages": [
+              "/api/anthropic-compatibility",
+              "POST /v1/messages"
             ]
           }
         ]
