@@ -1069,6 +1069,14 @@ func TestLlamaServerStatusErrorMessageIncludesOOMStatus(t *testing.T) {
 	}
 }
 
+func TestLlamaServerGenerationStatusError(t *testing.T) {
+	runner := &llamaServerRunner{status: &StatusWriter{}}
+	err := runner.generationStatusError(http.StatusBadRequest, []byte(`{"error":{"code":400,"message":"Runner rejected the prompt","type":"exceed_context_size_error"}}`))
+	if err.StatusCode != http.StatusBadRequest || err.ErrorMessage != "Runner rejected the prompt" || err.Code != api.ContextLengthExceededCode {
+		t.Fatalf("unexpected error: %+v", err)
+	}
+}
+
 func TestLlamaServerWaitUntilRunningUsesStatusWhenDoneErrIsNil(t *testing.T) {
 	done := make(chan struct{})
 	close(done)

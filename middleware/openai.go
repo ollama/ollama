@@ -602,9 +602,16 @@ func (w *ResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), json.NewEncoder(w.ResponseWriter).Encode(openai.NewResponsesAuthenticationError(authorizationError.SigninURL))
 	}
 	if code != http.StatusOK {
-		message, ok := streamErrorMessage(data)
-		if ok && openai.IsContextLengthError(code, message) {
-			return len(data), writeResponsesContextLengthError(w.ResponseWriter, code, message)
+		var body struct {
+			Error     *string         `json:"error"`
+			ErrorCode json.RawMessage `json:"error_code"`
+		}
+		if json.Unmarshal(data, &body) == nil && body.Error != nil {
+			var errorCode string
+			_ = json.Unmarshal(body.ErrorCode, &errorCode)
+			if errorCode == openai.ContextLengthExceededCode || openai.IsContextLengthError(code, *body.Error) {
+				return len(data), writeResponsesContextLengthError(w.ResponseWriter, code, *body.Error)
+			}
 		}
 		return w.writeError(data)
 	}
@@ -1205,7 +1212,7 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 		signinURL = authorizationError.SigninURL
 	case errors.As(err, &statusError):
 		status = statusError.StatusCode
-		if openai.IsContextLengthError(status, statusError.ErrorMessage) {
+		if statusError.Code == openai.ContextLengthExceededCode || openai.IsContextLengthError(status, statusError.ErrorMessage) {
 			errorCode = openai.ContextLengthExceededCode
 			message = statusError.ErrorMessage
 		} else if status == http.StatusTooManyRequests {
@@ -1252,8 +1259,9 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 
 func decodeWebSearchResponseError(status int, data []byte) error {
 	var response struct {
-		Error     string `json:"error"`
-		SigninURL string `json:"signin_url"`
+		Error     string          `json:"error"`
+		SigninURL string          `json:"signin_url"`
+		ErrorCode json.RawMessage `json:"error_code"`
 	}
 	if err := json.Unmarshal(data, &response); err != nil {
 		response.Error = string(data)
@@ -1261,7 +1269,9 @@ func decodeWebSearchResponseError(status int, data []byte) error {
 	if status == http.StatusUnauthorized {
 		return api.AuthorizationError{StatusCode: status, Status: response.Error, SigninURL: response.SigninURL}
 	}
-	return api.StatusError{StatusCode: status, ErrorMessage: response.Error}
+	var code string
+	_ = json.Unmarshal(response.ErrorCode, &code)
+	return api.StatusError{StatusCode: status, ErrorMessage: response.Error, Code: code}
 }
 
 func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {

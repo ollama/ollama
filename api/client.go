@@ -226,8 +226,9 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	})
 	for scanner.Scan() {
 		var errorResponse struct {
-			Error     string `json:"error,omitempty"`
-			SigninURL string `json:"signin_url,omitempty"`
+			Error     string          `json:"error,omitempty"`
+			SigninURL string          `json:"signin_url,omitempty"`
+			Code      json.RawMessage `json:"error_code,omitempty"`
 		}
 
 		bts := scanner.Bytes()
@@ -259,10 +260,13 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 				SigninURL:  errorResponse.SigninURL,
 			}
 		} else if response.StatusCode >= http.StatusBadRequest {
+			var code string
+			_ = json.Unmarshal(errorResponse.Code, &code)
 			return StatusError{
 				StatusCode:   response.StatusCode,
 				Status:       response.Status,
 				ErrorMessage: errorResponse.Error,
+				Code:         code,
 			}
 		}
 

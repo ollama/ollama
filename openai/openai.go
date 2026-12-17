@@ -270,7 +270,7 @@ func NewError(code int, message string) ErrorResponse {
 	return ErrorResponse{Error{Type: etype, Message: message}}
 }
 
-const ContextLengthExceededCode = "context_length_exceeded"
+const ContextLengthExceededCode = api.ContextLengthExceededCode
 
 var contextLengthMessages = []*regexp.Regexp{
 	regexp.MustCompile(`^The prompt is too long: [0-9]+, model maximum context length: [0-9]+(?: \(ref: [^()]+\))?$`),

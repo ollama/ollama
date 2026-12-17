@@ -2688,11 +2688,12 @@ func streamResponse(c *gin.Context, ch chan any) {
 					status = http.StatusInternalServerError
 				}
 
+				body := responseErrorBody(h, e)
 				if !c.Writer.Written() {
 					c.Header("Content-Type", "application/json")
-					c.JSON(status, gin.H{"error": e})
+					c.JSON(status, body)
 				} else {
-					if err := json.NewEncoder(c.Writer).Encode(gin.H{"error": e}); err != nil {
+					if err := json.NewEncoder(c.Writer).Encode(body); err != nil {
 						slog.Error("streamResponse failed to encode json error", "error", err)
 					}
 				}
@@ -3026,6 +3027,22 @@ func shouldUseGoTemplate(m *Model) bool {
 	return !m.PreferChatTemplate && envconfig.GoTemplate(true)
 }
 
+func chatRunnerError(err error) gin.H {
+	var statusError api.StatusError
+	if errors.As(err, &statusError) {
+		return gin.H{"error": statusError.ErrorMessage, "status": statusError.StatusCode, "error_code": statusError.Code}
+	}
+	return gin.H{"error": err.Error()}
+}
+
+func responseErrorBody(fields gin.H, message string) gin.H {
+	body := gin.H{"error": message}
+	if code, ok := fields["error_code"].(string); ok && code != "" {
+		body["error_code"] = code
+	}
+	return body
+}
+
 func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 	if req.Stream != nil && !*req.Stream {
 		var resp api.ChatResponse
@@ -3056,7 +3073,7 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 					status = http.StatusInternalServerError
 				}
 
-				c.JSON(status, gin.H{"error": msg})
+				c.JSON(status, responseErrorBody(t, msg))
 				return
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "unexpected response"})
@@ -3525,12 +3542,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
-			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
-			} else {
-				ch <- gin.H{"error": err.Error()}
-			}
+			ch <- chatRunnerError(err)
 		}
 	}()
 
@@ -3623,12 +3635,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		})
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
-			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
-			} else {
-				ch <- gin.H{"error": err.Error()}
-			}
+			ch <- chatRunnerError(err)
 		}
 	}()
 
