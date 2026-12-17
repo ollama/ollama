@@ -36,7 +36,10 @@ func serveArk(conn *os.File) error {
 	if err := json.NewDecoder(io.LimitReader(conn, 16384)).Decode(&opt); err != nil {
 		return err
 	}
-	if opt.Bind != os.Getenv("OLLAMA_HOST") && opt.Bind != "0.0.0.0:11434" {
+	expected := os.Getenv("OLLAMA_HOST")
+	_, port, err := net.SplitHostPort(expected)
+	wildcard := net.JoinHostPort("0.0.0.0", port)
+	if err != nil || (opt.Bind != expected && opt.Bind != wildcard) {
 		return errors.New("invalid selected bind address")
 	}
 	os.Setenv("OLLAMA_HOST", opt.Bind)
@@ -60,7 +63,7 @@ func serveArk(conn *os.File) error {
 		return err
 	}
 	defer ln.Close()
-	if ln.Addr().String() != opt.Bind && opt.Bind != "0.0.0.0:11434" {
+	if ln.Addr().String() != opt.Bind && opt.Bind != wildcard {
 		return errors.New("unexpected listener")
 	}
 	if err = json.NewEncoder(conn).Encode(child.Bind{PID: os.Getpid(), Address: opt.Bind}); err != nil {

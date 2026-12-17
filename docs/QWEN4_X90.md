@@ -71,6 +71,28 @@ hdc install -r Ollama-X90.hap
 关闭窗口可能只会隐藏应用。需要释放常驻模型时可在托盘退出 Ollama，或在 Models 页点
 **Unload**。卸载内存中的模型不会删除已下载的权重。切换至其他大模型时也可能自动释放。
 
+## 用本机终端下载和对话
+
+在本地安装版 0.2.19 中，保持 Ollama 在前台，展开 **Settings → Inference service**。
+等服务显示 `ready`，将下方第一行改为 **Local API** 显示的地址。默认端口为 11434，
+如启动时被占用会改用 12434。每次从托盘退出后再打开，都会重新检查默认端口。
+
+```sh
+API=http://127.0.0.1:12434
+curl --noproxy '*' -sSN "$API/api/pull" -d '{"model":"qwen4:35b"}'
+curl --noproxy '*' -sSN "$API/api/chat" -d '{"model":"qwen4:35b","messages":[{"role":"user","content":"你好"}]}'
+```
+
+等下载返回 `success` 后再发送对话。已有完整模型时可跳过下载。重复拉取会重新校验
+两片文件，显示 `verifying sha256 digest` 期间网络下载速度可以为零。
+命令行会直接加载模型。带独立 CLI 的鸿蒙版可在连接本工程服务端后使用
+`ollama pull qwen4:35b` 和 `ollama run qwen4:35b "你好"`。
+
+如果收到 `User agreement has not been accepted`，先在托盘退出 Ollama，再运行
+`curl --noproxy '*' -i --max-time 5 http://127.0.0.1:11434/api/version`。
+退出后仍有 HTTP 响应，说明另有服务使用该端口。请重新打开 Ollama，以设置中显示的
+地址为准。旧的本地安装版可用同签名新版覆盖升级，无需先卸载或清除数据。
+
 ## 权重来源
 
 使用 [Unsloth 发布的 ModelScope GGUF](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF)
@@ -89,8 +111,9 @@ hdc install -r Ollama-X90.hap
 
 - 默认使用 32,768 个输入词元的文本引擎。显式请求更大的 `num_ctx`
   会切换到长上下文引擎，输入上限 262,144 个词元。切换引擎需要重新加载模型。
-- 支持普通文本、纯文本文件内容、流式输出和多轮历史。暂不支持图像、
-  工具调用、嵌入、结构化输出和独立的思考模式。
+- 支持普通文本、纯文本文件内容、流式输出、多轮历史以及思维链推理强度控制
+  （`off`、`low`、`high`、`xhigh`，默认 `off`）。暂不支持图像、工具调用、
+  嵌入和结构化输出。
 - 使用固定的贪心解码和内置多词元预测。采样温度等随机采样选项不会改变此路径。
   默认输出上限为 4,096 个词元，可通过请求的 `num_predict` 指定上限。
 - 同一时刻运行一个 35B 会话。其他模型与它切换时会释放旧模型的内存。

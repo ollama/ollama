@@ -1,23 +1,67 @@
+diff --git a/app/cmd/harmony/core_control_harmony.go b/app/cmd/harmony/core_control_harmony.go
+index a0c474f..032ef7f 100644
+--- a/app/cmd/harmony/core_control_harmony.go
++++ b/app/cmd/harmony/core_control_harmony.go
+@@ -232,9 +232,7 @@ func (c *harmonyCore) endpoint() (string, *url.URL, error) {
+ 			return "", nil, err
+ 		}
+-		// Upstream Server.cmd sets OLLAMA_HOST=0.0.0.0 (without a port)
+-		// when Expose is selected, overriding even a custom environment port.
++		// Keep the port selected by the Ark host when changing the interface.
+ 		if settings.Expose {
+-			bind = "0.0.0.0:11434"
+-			u = &url.URL{Scheme: "http", Host: "127.0.0.1:11434"}
++			bind = net.JoinHostPort("0.0.0.0", u.Port())
+ 		}
+ 	}
+diff --git a/app/cmd/harmony/main.go b/app/cmd/harmony/main.go
+index b0b13a6..c9fc1a2 100644
 --- a/app/cmd/harmony/main.go
 +++ b/app/cmd/harmony/main.go
-@@ -126,5 +126,5 @@
+@@ -126,5 +126,5 @@ func main() {
  	}
  	// Same private database/onboarding location as the CLI's read-only lookup.
 -	database := &store.Store{}
 +	database := &store.Store{DBPath: filepath.Join(os.Getenv("HOME"), ".ollama", "db.sqlite")}
  	defer database.Close()
  	ensureHarmonyInitialSettings(database)
+@@ -146,5 +146,8 @@ func main() {
+ 	storage := newHarmonyStorageManager(*data, token, coreService, standalone, ctx)
+ 	gguf.inspect = storage.verifiedModel
+-	server := &http.Server{Addr: *address, Handler: storage.wrap(withStorageProbe(withHarmonyServices(withModelManagementStore(s.Handler(), token, *data, gguf), token, standalone, coreService, ctx, storage.inventory), token, *data, ctx)), ReadHeaderTimeout: 10 * time.Second}
++	models := withModelManagementStore(s.Handler(), token, *data, gguf)
++	services := withHarmonyServices(coreService.guardArkRequests(models), token, standalone, coreService, ctx, storage.inventory)
++	handler := storage.wrap(withStorageProbe(services, token, *data, ctx))
++	server := &http.Server{Addr: *address, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+ 	// Cancelling the host also cancels active request-scoped native workers.
+ 	server.BaseContext = func(net.Listener) context.Context { return ctx }
+diff --git a/app/cmd/harmony/runtime_layout_exec_harmony.go b/app/cmd/harmony/runtime_layout_exec_harmony.go
+index e44c04b..b6b5234 100644
 --- a/app/cmd/harmony/runtime_layout_exec_harmony.go
 +++ b/app/cmd/harmony/runtime_layout_exec_harmony.go
 @@ -1,3 +1,3 @@
 -//go:build harmonyos
 +//go:build harmonyos && !harmony_ark
-
+ 
  package main
+diff --git a/app/cmd/harmony/services_harmony.go b/app/cmd/harmony/services_harmony.go
+index aea25ff..0016970 100644
+--- a/app/cmd/harmony/services_harmony.go
++++ b/app/cmd/harmony/services_harmony.go
+@@ -894,5 +894,6 @@ func withHarmonyServices(next http.Handler, token string, server *harmonyServer,
+ 				}
+ 			}
+-			json.NewEncoder(w).Encode(map[string]any{"llama": server.snapshot(), "ollama": core.Snapshot(), "models": models, "model_error": message})
++			snap := core.Snapshot()
++			json.NewEncoder(w).Encode(map[string]any{"llama": server.snapshot(), "ollama": snap, "local_api": core.arkLocalAPI(snap), "models": models, "model_error": message})
+ 		case r.Method == "GET" && r.URL.Path == "/api/harmony/services/logs":
+ 			f, e := os.Open(filepath.Join(server.directory, "llama-server.log"))
+diff --git a/llm/qwen4_x90_harmony.go b/llm/qwen4_x90_harmony.go
+index 2deba82..9a0df85 100644
 --- a/llm/qwen4_x90_harmony.go
 +++ b/llm/qwen4_x90_harmony.go
-@@ -51,9 +51,5 @@
-
+@@ -51,9 +51,5 @@ func IsQwen4X90(first string, shards []string) bool {
+ 
  func x90Executable(numCtx int) (string, int, error) {
 -	self, err := os.Executable()
 -	if err != nil {
@@ -26,8 +70,8 @@
 -	return x90BundledExecutable(self, numCtx)
 +	return arkX90Library(numCtx)
  }
-
-@@ -91,22 +87,9 @@
+ 
+@@ -91,22 +87,9 @@ func NewQwen4X90(first string, shards []string, numCtx int) (LlamaServer, error)
  		}
  	}
 -	exe, capacity, err := x90Executable(numCtx)
@@ -47,14 +91,14 @@
 -	return startX90(first, capacity, cmd)
 +	return startArkX90(first, shards[0], numCtx)
  }
-
+ 
  type x90Server struct {
 +	arkPID    int
  	path      string
  	capacity  int
-@@ -162,7 +145,12 @@
+@@ -162,7 +145,12 @@ func startX90(path string, capacity int, cmd *exec.Cmd) (*x90Server, error) {
  }
-
+ 
 -func (s *x90Server) ModelPath() string                              { return s.path }
 -func (s *x90Server) ContextLength() int                             { return s.capacity }
 -func (s *x90Server) Pid() int                                       { return s.cmd.Process.Pid }
@@ -68,7 +112,7 @@
 +}
  func (s *x90Server) GetPort() int                                   { return 0 }
  func (s *x90Server) GetDeviceInfos(context.Context) []ml.DeviceInfo { return nil }
-@@ -218,5 +206,9 @@
+@@ -218,5 +206,9 @@ func (s *x90Server) Load(ctx context.Context, _ ml.SystemInfo, _ []ml.DeviceInfo
  func (s *x90Server) abort() {
  	s.stopped.Store(true)
 -	_ = s.cmd.Process.Kill()
@@ -79,3 +123,191 @@
 +	}
  	_ = s.out.Close()
  }
+@@ -258,5 +250,6 @@ type x90Reply struct {
+ 	ID               *int    `json:"id"`
+ 	Hex              *string `json:"hex"`
+ 	Reason           string  `json:"reason"`
+ 	PromptTokens     int     `json:"prompt_tokens"`
++	PreparedID       uint64  `json:"prepared_id,omitempty"`
+ 	CompletionTokens int     `json:"completion_tokens"`
+@@ -384,6 +377,7 @@ func (s *x90Server) Detokenize(ctx context.Context, tokens []int) (string, error
+ 
+ type x90Message struct {
+-	Role    string `json:"role"`
+-	Content string `json:"content"`
++	Role     string `json:"role"`
++	Content  string `json:"content"`
++	Thinking string `json:"thinking,omitempty"`
+ }
+ 
+@@ -398,4 +392,7 @@ func x90Messages(req ChatRequest) ([]x90Message, error) {
+ 		}
+ 		messages[i] = x90Message{Role: m.Role, Content: m.Content}
++		if m.Role == "assistant" {
++			messages[i].Thinking = m.Thinking
++		}
+ 	}
+ 	return messages, nil
+@@ -407,5 +404,5 @@ func (s *x90Server) ApplyChatTemplate(ctx context.Context, req ChatRequest) (str
+ 		return "", err
+ 	}
+-	return s.text(ctx, map[string]any{"type": "template", "messages": msgs})
++	return s.text(ctx, x90TemplatePayload(msgs, x90Effort(req.Think), false))
+ }
+ 
+@@ -415,7 +412,20 @@ func (s *x90Server) Chat(ctx context.Context, req ChatRequest, fn func(ChatRespo
+ 		return err
+ 	}
+-	return s.generate(ctx, map[string]any{"type": "chat", "messages": msgs}, req.Options, req.Format, req.Logprobs, func(r CompletionResponse) {
++	effort := x90Effort(req.Think)
++	payload := x90ChatPayload(s, msgs, effort)
++	var parser *x90ThinkStream
++	if effort != "off" {
++		parser = newX90ThinkStream()
++	}
++	return s.generate(ctx, payload, req.Options, req.Format, req.Logprobs, func(r CompletionResponse) {
++		thinking, content := "", r.Content
++		if parser != nil {
++			thinking, content = parser.add(r.Content, r.Done)
++			if !r.Done && thinking == "" && content == "" {
++				return
++			}
++		}
+ 		fn(ChatResponse{
+-			Message: api.Message{Role: "assistant", Content: r.Content}, Done: r.Done, DoneReason: r.DoneReason,
++			Message: api.Message{Role: "assistant", Content: content, Thinking: thinking}, Done: r.Done, DoneReason: r.DoneReason,
+ 			PromptEvalCount: r.PromptEvalCount, PromptEvalDuration: r.PromptEvalDuration,
+ 			EvalCount: r.EvalCount, EvalDuration: r.EvalDuration,
+diff --git a/server/model_thinking.go b/server/model_thinking.go
+index 88d1347..3531f9f 100644
+--- a/server/model_thinking.go
++++ b/server/model_thinking.go
+@@ -59,4 +59,11 @@ var legacyThinking = map[string]model.Thinking{
+ }
+ 
++func qwen4X90Thinking() *model.Thinking {
++	return &model.Thinking{
++		Values:  []any{"off", "low", "high", "xhigh"},
++		Default: "off",
++	}
++}
++
+ // Thinking returns the effective local serving contract. Remote models obtain
+ // their current contract from the remote show response.
+@@ -65,4 +72,7 @@ func (m *Model) Thinking() *model.Thinking {
+ 		return nil
+ 	}
++	if isQwen4X90TextModel(m) {
++		return qwen4X90Thinking()
++	}
+ 	if shouldUseHarmony(m) {
+ 		return renderers.ThinkingForRenderer("harmony")
+@@ -97,5 +107,11 @@ func (m *Model) Thinking() *model.Thinking {
+ // genericThinking excludes Harmony and template-only paths from new fallback rules.
+ func (m *Model) genericThinking() *model.Thinking {
+-	if m == nil || m.Config.Renderer == "" || shouldUseHarmony(m) {
++	if m == nil || shouldUseHarmony(m) {
++		return nil
++	}
++	if isQwen4X90TextModel(m) {
++		return qwen4X90Thinking()
++	}
++	if m.Config.Renderer == "" {
+ 		return nil
+ 	}
+diff --git a/server/routes.go b/server/routes.go
+index 0e34cb9..19137a2 100644
+--- a/server/routes.go
++++ b/server/routes.go
+@@ -519,8 +519,15 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 			return
+ 		}
+-		req.Think = nil
++		if slices.Contains(m.Capabilities(), model.CapabilityThinking) {
++			req.Think = normalizeQwen4X90Thinking(req.Think)
++		} else {
++			req.Think = nil
++		}
+ 	}
+ 
+ 	thinking := m.genericThinking()
++	if thinking == nil && s.sched.usesX90(m) && slices.Contains(m.Capabilities(), model.CapabilityThinking) {
++		thinking = qwen4X90Thinking()
++	}
+ 	if thinking == nil {
+ 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
+@@ -744,5 +751,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 	if builtinParser == nil {
+ 		openingTag, closingTag := thinkingparser.InferTags(m.Template.Template)
+-		if req.Think != nil && req.Think.Bool() && openingTag != "" && closingTag != "" {
++		if isQwen4X90TextModel(m) || (s.sched.usesX90(m) && slices.Contains(m.Capabilities(), model.CapabilityThinking)) {
++			openingTag, closingTag = "<think>", "</think>"
++		}
++		if req.Think != nil && req.Think.Bool() && req.Think.String() != "off" && openingTag != "" && closingTag != "" {
+ 			thinkTagParser = &thinkingparser.Parser{
+ 				OpeningTag: openingTag,
+@@ -848,4 +858,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
+ 				return
+ 			}
++			if thinkTagParser != nil && res.Response == "" && res.Thinking == "" && !res.Done && len(res.Logprobs) == 0 {
++				return
++			}
+ 
+ 			sendRunnerResponse(requestCtx, ch, res)
+@@ -2973,10 +2986,15 @@ func (s *Server) ChatHandler(c *gin.Context) {
+ 			return
+ 		}
+-		// Some clients carry the previous model's thinking setting across
+-		// a switch. The text-only runner does not emit a thinking channel.
+-		req.Think = nil
++		if slices.Contains(m.Capabilities(), model.CapabilityThinking) {
++			req.Think = normalizeQwen4X90Thinking(req.Think)
++		} else {
++			req.Think = nil
++		}
+ 	}
+ 
+ 	thinking := m.genericThinking()
++	if thinking == nil && s.sched.usesX90(m) && slices.Contains(m.Capabilities(), model.CapabilityThinking) {
++		thinking = qwen4X90Thinking()
++	}
+ 	if thinking == nil {
+ 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
+@@ -3364,15 +3382,8 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
+ 		renderReq := req
+ 		renderReq.Messages = append(slices.Clone(system), req.Messages[i:]...)
+-		prompt, err := r.ApplyChatTemplate(ctx, renderReq)
++		ctxLen, err := llm.NativeChatTokenCount(ctx, r, renderReq)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-
+-		tokens, err := r.Tokenize(ctx, prompt)
+-		if err != nil {
+-			return nil, err
+-		}
+-
+-		ctxLen := len(tokens)
+ 		if m != nil && m.ProjectorPaths != nil {
+ 			for _, msg := range renderReq.Messages {
+@@ -3404,4 +3415,20 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
+ }
+ 
++func normalizeQwen4X90Thinking(think *api.ThinkValue) *api.ThinkValue {
++	if think == nil {
++		return nil
++	}
++	switch think.Value {
++	case "medium":
++		return &api.ThinkValue{Value: "high"}
++	case "max":
++		return &api.ThinkValue{Value: "xhigh"}
++	case "minimal":
++		return &api.ThinkValue{Value: "low"}
++	default:
++		return think
++	}
++}
++
+ func countChatImages(msgs []api.Message) int {
+ 	var count int

@@ -7,6 +7,15 @@ export class ArkRuntime {
   private static busy: boolean = false;
   private static timer: number = -1;
 
+  static corePort(configured: number): number {
+    if (configured !== 11434 || ArkRuntime.timer >= 0) return configured;
+    const selected = bridge.arkCorePort();
+    if (selected === 0) {
+      throw new Error('Ollama 无法使用本机端口 11434 和 12434，请检查端口占用后重试。');
+    }
+    return selected;
+  }
+
   static async begin(dir: string, port: number, ca: string): Promise<string> {
     const result = bridge.appStart(dir, port, ca);
     if (result.startsWith('error:')) return result;

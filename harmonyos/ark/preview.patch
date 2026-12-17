@@ -1,24 +1,55 @@
---- a/server/kirin_npu_prepack_harmony.go
-+++ b/server/kirin_npu_prepack_harmony.go
-@@ -403,5 +403,5 @@
- func mergeKirinNPUModelRecommendations(recs []api.ModelRecommendation) []api.ModelRecommendation {
- 	if qwen4X90Available() {
--		recs = recommendQwen4X90(recs)
-+		return recommendQwen4X90(nil)
- 	}
- 	if !hasKirinNPUPluginBinary() {
---- a/server/images.go
-+++ b/server/images.go
-@@ -1156,4 +1156,9 @@
- 	defer func() { finishPull(pullErr) }()
- 	n := model.ParseName(name)
-+	// This installer only includes the X90 pair. Never fall back to
-+	// another registry or download a model without an installed runner.
-+	if !n.EqualFold(model.ParseName(qwen4X90Name)) || !qwen4X90Available() {
-+		return fmt.Errorf("this X90 installer supports only qwen4:35b with both local workers installed")
-+	}
-
- 	// build deleteMap to prune unused layers
+diff --git a/app/ui/app/src/components/ChatForm.tsx b/app/ui/app/src/components/ChatForm.tsx
+index 8b9097a..5324b86 100644
+--- a/app/ui/app/src/components/ChatForm.tsx
++++ b/app/ui/app/src/components/ChatForm.tsx
+@@ -34,5 +34,5 @@ import type { ImageData } from "@/types/webview";
+ import { PlusIcon } from "@heroicons/react/24/outline";
+ 
+-export type ThinkingLevel = "low" | "medium" | "high";
++export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
+ 
+ interface FileAttachment {
+@@ -156,9 +156,18 @@ function ChatForm({
+ 
+   const supportsWebSearch = useHasToolsCapability(selectedModel?.model);
+-  // Use per-chat thinking level instead of global
+-  const thinkLevel: ThinkingLevel =
+-    settingsThinkLevel === "none" || !settingsThinkLevel
+-      ? "medium"
+-      : (settingsThinkLevel as ThinkingLevel);
++  const isQwen4Model =
++    selectedModel?.model.toLowerCase().startsWith("qwen4") || false;
++  const availableThinkingLevels: readonly ThinkingLevel[] = isQwen4Model
++    ? ["off", "low", "high", "xhigh"]
++    : ["low", "medium", "high"];
++  const thinkLevel: ThinkingLevel = isQwen4Model
++    ? availableThinkingLevels.includes(settingsThinkLevel as ThinkingLevel)
++      ? (settingsThinkLevel as ThinkingLevel)
++      : settingsThinkLevel === "medium"
++        ? "high"
++        : "off"
++    : availableThinkingLevels.includes(settingsThinkLevel as ThinkingLevel)
++      ? (settingsThinkLevel as ThinkingLevel)
++      : "medium";
+   const setThinkingLevel = (newLevel: ThinkingLevel) => {
+     setSettings({ ThinkLevel: newLevel });
+@@ -166,5 +175,7 @@ function ChatForm({
+ 
+   const modelSupportsThinkingLevels =
+-    selectedModel?.model.toLowerCase().startsWith("gpt-oss") || false;
++    isQwen4Model ||
++    selectedModel?.model.toLowerCase().startsWith("gpt-oss") ||
++    false;
+   const supportsThinkToggling =
+     selectedModel?.model.toLowerCase().startsWith("deepseek-v3.1") || false;
+@@ -903,4 +914,5 @@ function ChatForm({
+                       isVisible={modelSupportsThinkingLevels}
+                       currentLevel={thinkLevel}
++                      levels={availableThinkingLevels}
+                       onLevelChange={setThinkingLevel}
+                       onDropdownToggle={handleThinkingLevelDropdownToggle}
+diff --git a/app/ui/app/src/components/Settings.tsx b/app/ui/app/src/components/Settings.tsx
+index 1d3ac39..6f17eed 100644
 --- a/app/ui/app/src/components/Settings.tsx
 +++ b/app/ui/app/src/components/Settings.tsx
 @@ -1,5 +1,4 @@
@@ -27,56 +58,286 @@
 -import { HarmonyModelStorage } from "@/lib/model-storage";
  import { useEffect, useState, useCallback, useRef } from "react";
  import { Switch } from "@/components/ui/switch";
-@@ -499,5 +498,4 @@
+@@ -499,5 +498,4 @@ export default function Settings() {
            {isHarmonyOS && <HarmonyLoginStartup />}
            {isHarmonyOS && <HarmonyServices />}
 -          {isHarmonyOS && <HarmonyModelStorage />}
            {/* Connect Ollama Account */}
            <div className="overflow-hidden rounded-xl bg-white dark:bg-neutral-800">
---- a/app/ui/app/src/lib/services.tsx
-+++ b/app/ui/app/src/lib/services.tsx
-@@ -40,5 +40,5 @@
-   return <details aria-label="Inference service" className="rounded-xl bg-white dark:bg-neutral-800 p-4 space-y-4">
-     <summary className="cursor-pointer font-medium dark:text-white">Inference service</summary>
--    <p className="text-sm text-neutral-500">Ollama manages local model loading and hardware acceleration over loopback TCP. Standalone llama.cpp tools (llama-server, llama-cli, llama-bench, llama-quantize) can be run directly from the command line.</p>
-+    <p className="text-sm text-neutral-500">Qwen4 35B runs locally on Kirin X90. Models and chats are stored in the private app folder.</p>
-     <div className="space-y-2">
-       <div className="flex items-center justify-between gap-4 dark:text-white">
+diff --git a/app/ui/app/src/components/ThinkButton.tsx b/app/ui/app/src/components/ThinkButton.tsx
+index ff94026..6ee70f0 100644
+--- a/app/ui/app/src/components/ThinkButton.tsx
++++ b/app/ui/app/src/components/ThinkButton.tsx
+@@ -2,15 +2,17 @@ import { forwardRef, useState, useRef, useEffect } from "react";
+ import type { ThinkingLevel } from "./ChatForm";
+ 
+-const THINKING_LEVELS = {
+-  LOW: "low",
+-  MEDIUM: "medium",
+-  HIGH: "high",
+-} as const;
++const DEFAULT_THINKING_LEVELS: readonly ThinkingLevel[] = [
++  "low",
++  "medium",
++  "high",
++];
+ 
+-const THINKING_LEVEL_LABELS = {
++const THINKING_LEVEL_LABELS: Record<ThinkingLevel, string> = {
++  off: "Off",
+   low: "Low",
+   medium: "Medium",
+   high: "High",
+-} as const;
++  xhigh: "XHigh",
++};
+ 
+ interface ThinkButtonProps {
+@@ -19,4 +21,5 @@ interface ThinkButtonProps {
+   isActive?: boolean;
+   currentLevel?: ThinkingLevel;
++  levels?: readonly ThinkingLevel[];
+   onToggle?: () => void;
+   onLevelChange?: (level: ThinkingLevel) => void;
+@@ -31,4 +34,5 @@ export const ThinkButton = forwardRef<HTMLButtonElement, ThinkButtonProps>(
+       isActive,
+       currentLevel,
++      levels = DEFAULT_THINKING_LEVELS,
+       onToggle,
+       onLevelChange,
+@@ -52,5 +56,10 @@ export const ThinkButton = forwardRef<HTMLButtonElement, ThinkButtonProps>(
+ 
+     useEffect(() => {
+-      if (mode !== "thinkingLevel" || !isDropdownOpen) return;
++      if (
++        mode !== "thinkingLevel" ||
++        !isDropdownOpen ||
++        typeof document === "undefined"
++      )
++        return;
+ 
+       function handleClickOutside(event: MouseEvent) {
+@@ -108,5 +117,9 @@ export const ThinkButton = forwardRef<HTMLButtonElement, ThinkButtonProps>(
+             onDropdownToggle?.(newState);
+           }}
+-          className={`select-none flex items-center justify-center gap-1 rounded-full h-9 px-3 bg-white dark:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer transition-all whitespace-nowrap border border-transparent text-[rgba(0,115,255,1)] dark:text-[rgba(70,155,255,1)]`}
++          className={`select-none flex items-center justify-center gap-1 rounded-full h-9 px-3 bg-white dark:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer transition-all whitespace-nowrap border border-transparent ${
++            currentLevel === "off"
++              ? "text-neutral-500 dark:text-neutral-400"
++              : "text-[rgba(0,115,255,1)] dark:text-[rgba(70,155,255,1)]"
++          }`}
+         >
+           <div className="justify-center items-center flex space-x-2">
+@@ -138,5 +151,5 @@ export const ThinkButton = forwardRef<HTMLButtonElement, ThinkButtonProps>(
+         {isDropdownOpen && (
+           <div className="absolute bottom-full mb-2 text-[15px] rounded-2xl overflow-hidden bg-white border border-neutral-100 text-neutral-800 shadow-xl shadow-black/5 backdrop-blur-lg dark:border-neutral-600/40 dark:bg-neutral-800 dark:text-white dark:ring-black/20 min-w-[120px]">
+-            {Object.entries(THINKING_LEVELS).map(([, level]) => (
++            {levels.map((level) => (
+               <button
+                 key={level}
+diff --git a/app/ui/app/src/hooks/useModels.ts b/app/ui/app/src/hooks/useModels.ts
+index 89860a3..97e8794 100644
 --- a/app/ui/app/src/hooks/useModels.ts
 +++ b/app/ui/app/src/hooks/useModels.ts
-@@ -22,6 +22,6 @@
-
+@@ -22,6 +22,6 @@ export function useModels(searchQuery = "") {
+ 
    const allModels = useMemo(() => {
 -    const local = localQuery.data || [];
 -    const featured = (recommendations || []).map((r) => r.model);
 +    const local = (localQuery.data || []).filter((m) => m.model === "qwen4:35b");
 +    const featured = (recommendations || []).filter((r) => r.model === "qwen4:35b").map((r) => r.model);
      const featuredSet = new Set(featured);
-
+ 
+diff --git a/app/ui/app/src/lib/models.test.tsx b/app/ui/app/src/lib/models.test.tsx
+index 2d50e43..888f120 100644
+--- a/app/ui/app/src/lib/models.test.tsx
++++ b/app/ui/app/src/lib/models.test.tsx
+@@ -114,4 +114,68 @@ describe("HarmonyOS X90 recommendation", () => {
+ });
+ 
++describe("X90 local installer", () => {
++  it("shows only the supported model, its acceleration flag and no generic import", async () => {
++    mocks.models = [
++      { name: "qwen3.5:9b", size: 1, npu_ready: true },
++      { name: "qwen4:35b", size: 35184587040, npu_ready: true },
++    ];
++    await render();
++    expect(tree.root.findAllByProps({ "aria-label": "GGUF file to import" })).toHaveLength(0);
++    expect(tree.root.findAllByProps({ "aria-label": "Load qwen3.5:9b" })).toHaveLength(0);
++    expect(tree.root.findAllByProps({ "aria-label": "Kirin NPU accelerated qwen4:35b" })).toHaveLength(1);
++  });
++
++  it("replaces a paused task with live progress across both files until paused again", async () => {
++    mocks.models = [];
++    mocks.tasks[0].model = "qwen4:35b";
++    let report!: (event: object) => void;
++    mocks.download.mockImplementationOnce((_name, signal: AbortSignal, update) => {
++      report = update;
++      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("paused"))));
++    });
++    await render();
++    const resume = { "aria-label": "Resume download qwen4:35b" };
++    await act(async () => { tree.root.findByProps(resume).props.onClick(); });
++    await act(async () => {
++      report({ digest: "a", total: 23664328800, status: "pulling a" });
++      report({ digest: "b", total: 11520258240, status: "pulling b" });
++      report({ digest: "a", total: 23664328800, completed: 23664328800, status: "verifying sha256 digest" });
++    });
++    expect(tree.root.findAllByProps(resume)).toHaveLength(0);
++    expect(JSON.stringify(tree.toJSON())).not.toContain("Download paused");
++    expect(tree.root.findByProps({ role: "status" }).children.join("")).toBe("Verifying SHA-256 · 23.66 / 35.18 GB");
++    await act(async () => report({ digest: "b", total: 11520258240, completed: 2000000000, status: "retrying b" }));
++    expect(tree.root.findByProps({ role: "status" }).children.join("")).toBe("Retrying download · 25.66 / 35.18 GB");
++    await act(async () => tree.root.findAllByType("button").find(b => b.children.includes("Pause download"))!.props.onClick());
++    expect(tree.root.findAllByProps(resume)).toHaveLength(1);
++    expect(mocks.setSettings).not.toHaveBeenCalled();
++  });
++  it("renders Qwen4 official off/low/high/xhigh thinking levels cleanly", async () => {
++    const { ThinkButton } = await import("@/components/ThinkButton");
++    const chosen: string[] = [];
++    let btn!: ReturnType<typeof create>;
++    await act(async () => {
++      btn = create(
++        <ThinkButton
++          mode="thinkingLevel"
++          isVisible={true}
++          currentLevel="off"
++          levels={["off", "low", "high", "xhigh"]}
++          onLevelChange={(lvl) => chosen.push(lvl)}
++        />,
++      );
++    });
++    const trigger = btn.root.findByProps({ title: "Thinking level: Off" });
++    await act(async () => { trigger.props.onClick(); });
++    const labels = btn.root.findAllByType("button").slice(1).map((b) => b.children.join(""));
++    expect(labels).toEqual(["Off", "Low", "High", "XHigh"]);
++    await act(async () => {
++      btn.root.findAllByType("button").find((b) => b.children.includes("XHigh"))!.props.onClick();
++    });
++    expect(chosen).toEqual(["xhigh"]);
++  });
++});
++
++
+ describe("persistent incomplete downloads", () => {
+   it.each(["windows", "darwin", undefined])("rejects the HarmonyOS route on %s before fetching", platform => {
+diff --git a/app/ui/app/src/lib/services.tsx b/app/ui/app/src/lib/services.tsx
+index 8663211..4329eff 100644
+--- a/app/ui/app/src/lib/services.tsx
++++ b/app/ui/app/src/lib/services.tsx
+@@ -3,5 +3,5 @@ import { Button } from "@/components/ui/button";
+ 
+ type State = { state: string; error?: string; identity?: { pid: number; start_ticks: string } };
+-type Services = { ollama: State };
++type Services = { ollama: State; local_api?: string };
+ async function serviceRequest(path: string, data?: object) {
+   const response = await fetch("/api/harmony/services" + path, {
+@@ -40,5 +40,8 @@ export function HarmonyServices() {
+   return <details aria-label="Inference service" className="rounded-xl bg-white dark:bg-neutral-800 p-4 space-y-4">
+     <summary className="cursor-pointer font-medium dark:text-white">Inference service</summary>
+-    <p className="text-sm text-neutral-500">Ollama manages local model loading and hardware acceleration over loopback TCP. Standalone llama.cpp tools (llama-server, llama-cli, llama-bench, llama-quantize) can be run directly from the command line.</p>
++    <p className="text-sm text-neutral-500">Qwen4 35B runs locally on Kirin X90. Models and chats are stored in the private app folder.</p>
++    {services?.ollama.state === "ready" && services.local_api && (
++      <p className="text-sm dark:text-white">Local API <code className="select-text">{services.local_api}</code></p>
++    )}
+     <div className="space-y-2">
+       <div className="flex items-center justify-between gap-4 dark:text-white">
+diff --git a/app/ui/app/src/routes/models.tsx b/app/ui/app/src/routes/models.tsx
+index b34ad28..fa6b907 100644
 --- a/app/ui/app/src/routes/models.tsx
 +++ b/app/ui/app/src/routes/models.tsx
-@@ -11,4 +11,6 @@
+@@ -8,8 +8,34 @@ import { Button } from "@/components/ui/button";
+ import { useFeaturedModels } from "@/hooks/useFeaturedModels";
+ import { useSettings } from "@/hooks/useSettings";
+-import { downloadModel } from "@/lib/model-download";
++import { downloadModel, type PullProgress } from "@/lib/model-download";
  import { importGGUF } from "@/lib/model-import";
  import { HarmonyModelExport } from "@/lib/model-export";
-+
+ 
 +const x90Only = true;
-
++
++// The core announces both totals before it sends per-shard updates. A
++// resumed prefix is hashed again, so label that phase separately.
++function downloadProgress() {
++  const shards = new Map<string, { total: number; completed: number }>();
++  return (event: PullProgress) => {
++    if (event.digest && event.total && event.total > 0) {
++      const previous = shards.get(event.digest)?.completed ?? 0;
++      shards.set(event.digest, { total: event.total, completed: event.completed ?? previous });
++    }
++    if (event.status === "writing manifest") return "Saving model…";
++    if (event.status === "success") return "Download complete";
++    const phase = event.status.startsWith("verifying") ? "Verifying SHA-256" :
++      event.status.startsWith("retrying") ? "Retrying download" :
++      event.status.startsWith("using existing") ? "Reusing verified data" : "Downloading";
++    if (shards.size < 2) return phase + "…";
++    let done = 0, total = 0;
++    for (const shard of shards.values()) {
++      done += shard.completed;
++      total += shard.total;
++    }
++    return phase + " · " + (done / 1e9).toFixed(2) + " / " + (total / 1e9).toFixed(2) + " GB";
++  };
++}
++
  function normalizeModelName(name: string) {
-@@ -114,5 +116,5 @@
+   const trimmed = name.trim();
+@@ -31,6 +57,6 @@ interface DownloadEntry {
+ }
+ interface ImportEntry { model: string; digest: string; size: number; status: string }
+-async function call(path: string, data?: object, method?: string) {
+-  const result = await fetch(path, { method: method || (data ? "POST" : "GET"),
++async function call(path: string, data?: object, method?: string, signal?: AbortSignal) {
++  const result = await fetch(path, { signal, method: method || (data ? "POST" : "GET"),
+     headers: { "Content-Type": "application/json" },
+     body: data ? JSON.stringify(data) : undefined });
+@@ -60,6 +86,8 @@ export function ModelsPage() {
+   const download = useRef<AbortController | null>(null);
+   useEffect(() => () => download.current?.abort(), []);
+-  const query = useQuery({ queryKey: ["harmony-model-management"], queryFn: async () => {
+-    const [tags, running, jobs, imports] = await Promise.all([call("/api/tags"), call("/api/ps"), call("/api/harmony/downloads"), call("/api/harmony/imports")]);
++  const query = useQuery({ queryKey: ["harmony-model-management"], retry: false, queryFn: async () => {
++    const signal = AbortSignal.timeout(10000);
++    const read = (path: string) => call(path, undefined, undefined, signal);
++    const [tags, running, jobs, imports] = await Promise.all([read("/api/tags"), read("/api/ps"), read("/api/harmony/downloads"), read("/api/harmony/imports")]);
+     return { models: (tags.models || []) as ModelEntry[], loaded: new Set<string>(
+       (running.models || []).map((m: ModelEntry) => m.name)),
+@@ -100,8 +128,7 @@ export function ModelsPage() {
+     setBusy("download:" + name); setError(""); setDownloadStatus("Starting download…");
+     try {
++      const progress = downloadProgress();
+       await downloadModel(name, controller.signal, event => {
+-        const bytes = typeof event.total === "number" && event.total > 0 && typeof event.completed === "number"
+-          ? ` · ${(event.completed / 1024 / 1024).toFixed(1)} / ${(event.total / 1024 / 1024).toFixed(1)} MiB` : "";
+-        setDownloadStatus(event.status + bytes);
++        if (!controller.signal.aborted) setDownloadStatus(progress(event));
+       });
+       setDownloadStatus("Download complete");
+@@ -114,8 +141,10 @@ export function ModelsPage() {
        }
      } catch (e) {
 -      if (controller.signal.aborted) setDownloadStatus("Download cancelled; downloaded data is retained by Ollama for retry.");
-+      if (controller.signal.aborted) setDownloadStatus("Download paused. Resume to keep the data already saved.");
++      if (controller.signal.aborted) setDownloadStatus("Download paused. Resume to continue from the saved data.");
        else { setError(String(e)); setDownloadStatus("Download failed"); }
      } finally {
-@@ -175,5 +177,5 @@
+-      download.current = null; setBusy(""); await query.refetch();
++      download.current = null;
++      await query.refetch().catch(() => setError("Refresh the model list to see the latest status."));
++      setBusy("");
+       await queryClient.invalidateQueries({ queryKey: ["models"] });
+     }
+@@ -175,8 +204,8 @@ export function ModelsPage() {
      <div className="flex-1 overflow-y-auto p-6 space-y-4">
        <div className="flex items-center justify-between">
 -        <p className="text-sm text-neutral-500">Downloaded models managed by Ollama</p>
 +        <p className="text-sm text-neutral-500">Kirin X90 · Qwen4 35B text chat</p>
          <Button color="white" onClick={() => void query.refetch()} disabled={!!busy}>Refresh</Button>
        </div>
-@@ -187,4 +189,8 @@
+-      {offerQwen4 && <section aria-label="Qwen4 35B A3B" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200 p-4 dark:border-neutral-700">
++      {offerQwen4 && !download.current && <section aria-label="Qwen4 35B A3B" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200 p-4 dark:border-neutral-700">
+         <div className="space-y-1">
+           <h2 className="text-sm font-medium dark:text-white">Qwen4 35B A3B</h2>
+@@ -187,4 +216,8 @@ export function ModelsPage() {
            disabled={!!busy} onClick={() => void pull(qwen4.model)}>Download</Button>
        </section>}
 +      {download.current && <Button color="white" type="button"
@@ -85,13 +346,29 @@
 +      {!x90Only && <>
        <form className="space-y-2" onSubmit={event => { event.preventDefault(); void pull(); }}>
          <label htmlFor="download-model" className="text-sm dark:text-white">Download an Ollama model</label>
-@@ -210,4 +216,5 @@
+@@ -210,4 +243,5 @@ export function ModelsPage() {
          {importStatus && <p role="status" className="text-sm dark:text-white">{importStatus}</p>}
        </section>
 +      </>}
        {query.data?.importIssues?.map(issue => <section key={issue.file} className="space-y-2">
          <p role="alert" className="text-sm text-red-600">Import record {issue.file}: {issue.error}</p>
-@@ -253,6 +260,7 @@
+@@ -230,5 +264,7 @@ export function ModelsPage() {
+       {(error || query.error) && <p role="alert" className="text-red-600">{error || String(query.error)}</p>}
+       {query.isLoading && <p>Loading models…</p>}
+-      {query.data?.downloads.filter(task => task.status !== "completed").map(task => {
++      {query.data?.downloads.filter(task =>
++        task.status !== "completed" && busy !== "download:" + task.model
++      ).map(task => {
+         const values = Object.values(task.digests);
+         const completed = values.reduce((sum, value) => sum + value.completed, 0);
+@@ -238,5 +274,5 @@ export function ModelsPage() {
+           <h2 className="text-base font-medium dark:text-white">{task.model}</h2>
+           <p className="text-sm dark:text-white">{task.status === "downloading" ? "Downloading" : task.status === "failed" ? "Download interrupted" : "Download paused"}</p>
+-          <p className="text-xs text-neutral-500">Last reported: {(completed / 1024 / 1024).toFixed(1)} / {(total / 1024 / 1024).toFixed(1)} MiB of known blobs. Shared data is not exclusive disk usage.</p>
++          {total > 0 && <p className="text-xs text-neutral-500">{(completed / 1e9).toFixed(2)} / {(total / 1e9).toFixed(2)} GB</p>}
+           {task.error && <p className="text-sm text-red-600">{task.error}</p>}
+           <div className="flex gap-2">
+@@ -253,6 +289,7 @@ export function ModelsPage() {
          </section>;
        })}
 -      {query.data?.models.length === 0 && <p>No downloaded models. Download one above or use the original Ollama CLI through HDC to import a model.</p>}
@@ -101,10 +378,68 @@
 +      {query.data?.models.filter(m => m.name === "qwen4:35b").map(model => <section key={model.name}
          className="rounded-xl border border-neutral-200 dark:border-neutral-700 p-4 space-y-3">
          <h2 className="text-base font-medium dark:text-white flex items-center gap-1.5">
-@@ -282,5 +290,5 @@
+@@ -282,5 +319,5 @@ export function ModelsPage() {
              onClick={() => setConfirm(model.name)}>Delete</Button>
          </div>
 -        <HarmonyModelExport model={model.name} disabled={!!busy} />
 +        {!x90Only && <HarmonyModelExport model={model.name} disabled={!!busy} />}
          {confirm === model.name && <div role="dialog" aria-label={"Confirm deletion of " + model.name}
            className="rounded-lg bg-neutral-100 dark:bg-neutral-800 p-3 space-y-2">
+diff --git a/server/images.go b/server/images.go
+index 2374315..5cdddb4 100644
+--- a/server/images.go
++++ b/server/images.go
+@@ -491,7 +491,7 @@ func (m *Model) modelFamilyCapabilities(capabilities []model.Capability) []model
+ func (m *Model) filterUnsupportedCapabilities(capabilities []model.Capability, modelArch string) []model.Capability {
+ 	if isQwen4X90TextModel(m) {
+-		// This local runner handles text only, even if the upstream GGUF
+-		// chat template advertises other capabilities.
+-		return []model.Capability{model.CapabilityCompletion}
++		// This local runner handles text chat and reasoning effort only,
++		// even if the upstream GGUF chat template advertises tools or media.
++		return []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}
+ 	}
+ 	if m.metadata.String("decision.type") != "" {
+@@ -1156,4 +1156,9 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
+ 	defer func() { finishPull(pullErr) }()
+ 	n := model.ParseName(name)
++	// This installer only includes the X90 pair. Never fall back to
++	// another registry or download a model without an installed runner.
++	if !n.EqualFold(model.ParseName(qwen4X90Name)) || !qwen4X90Available() {
++		return fmt.Errorf("this X90 installer supports only qwen4:35b with both local workers installed")
++	}
+ 
+ 	// build deleteMap to prune unused layers
+diff --git a/server/kirin_npu_prepack_harmony.go b/server/kirin_npu_prepack_harmony.go
+index fb77288..7e4767c 100644
+--- a/server/kirin_npu_prepack_harmony.go
++++ b/server/kirin_npu_prepack_harmony.go
+@@ -403,5 +403,5 @@ func isCloudRecommendationName(name string) bool {
+ func mergeKirinNPUModelRecommendations(recs []api.ModelRecommendation) []api.ModelRecommendation {
+ 	if qwen4X90Available() {
+-		recs = recommendQwen4X90(recs)
++		return recommendQwen4X90(nil)
+ 	}
+ 	if !hasKirinNPUPluginBinary() {
+diff --git a/server/qwen4_x90_harmony.go b/server/qwen4_x90_harmony.go
+index ae4be4e..299c8cc 100644
+--- a/server/qwen4_x90_harmony.go
++++ b/server/qwen4_x90_harmony.go
+@@ -215,5 +215,5 @@ func (d qwen4Download) pull(ctx context.Context, n model.Name, stale map[string]
+ 		ModelFormat: manifest.FormatGGUF, ModelFamily: "qwen4exp", ModelFamilies: []string{"qwen4exp"},
+ 		ModelType: "35B", FileType: "UD-Q4_K_M", BaseName: "Qwen4-35B-A3B",
+-		ContextLen: qwen4X90Context, EmbedLen: 2048, Capabilities: []string{"completion"},
++		ContextLen: qwen4X90Context, EmbedLen: 2048, Capabilities: []string{"completion", "thinking"},
+ 	}
+ 	data, err := json.Marshal(cfg)
+diff --git a/server/qwen4_x90_harmony_test.go b/server/qwen4_x90_harmony_test.go
+index 7278d68..9be5b00 100644
+--- a/server/qwen4_x90_harmony_test.go
++++ b/server/qwen4_x90_harmony_test.go
+@@ -136,5 +136,5 @@ func TestQwen4X90ResumeInstallReuseDelete(t *testing.T) {
+ 	if err != nil || json.Unmarshal(cfg, &meta) != nil || meta.ModelFamily != "qwen4exp" ||
+ 		meta.ModelFormat != "gguf" || meta.FileType != "UD-Q4_K_M" || meta.RemoteHost != "" || meta.RemoteModel != "" ||
+-		!slices.Equal(meta.Capabilities, []string{"completion"}) {
++		!slices.Equal(meta.Capabilities, []string{"completion", "thinking"}) {
+ 		t.Fatalf("wrong config %q %v", cfg, err)
+ 	}

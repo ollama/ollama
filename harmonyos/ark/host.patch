@@ -1,6 +1,7 @@
 --- a/entry/src/main/cpp/bridge.cpp
 +++ b/entry/src/main/cpp/bridge.cpp
-@@ -1,2 +1,9 @@
+@@ -1,2 +1,10 @@
++#include <netinet/in.h>
 +#include <sys/socket.h>
 +#include <dlfcn.h>
 +#include <memory>
@@ -91,9 +92,10 @@
 -                    close(proc);
                  }
              }
-@@ -639,4 +638,7 @@
+@@ -639,4 +639,8 @@
      napi_property_descriptor props[] = {
          {"processIdentityState", nullptr, ProcessIdentityState, nullptr, nullptr, nullptr, napi_default, nullptr},
++        {"arkCorePort",nullptr,ark::CorePort,nullptr,nullptr,nullptr,napi_default,nullptr},
 +        {"arkNext",nullptr,ark::Next,nullptr,nullptr,nullptr,napi_default,nullptr},
 +        {"arkCommit",nullptr,ark::Commit,nullptr,nullptr,nullptr,napi_default,nullptr},
 +        {"arkChild",nullptr,ark::Child,nullptr,nullptr,nullptr,napi_default,nullptr},
@@ -110,10 +112,11 @@
      file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${part}" part_sha)
 --- a/entry/src/main/cpp/types/libollamabridge/index.d.ts
 +++ b/entry/src/main/cpp/types/libollamabridge/index.d.ts
-@@ -15,2 +15,6 @@
+@@ -15,2 +15,7 @@
 
  export const processIdentityState: (pid: number, startTicks: string) => number;
 +
++export const arkCorePort: () => number;
 +export const arkNext: () => string;
 +export const arkCommit: (pid: number) => string;
 +export const arkChild: (role: string, dir: string, ca: string, session: string, port: number, control: number, channel: number) => string;
@@ -130,14 +133,15 @@
 +      if (AppRuntime.desired && !(AppStorage.get<string>('serviceStatus') || '').startsWith('failed:')) {
          AppStorage.setOrCreate('serviceStatus', 'recovering');
          AppRuntime.recordObserver('recovering');
-@@ -125,5 +126,5 @@
+@@ -125,5 +126,6 @@
          AppRuntime.task = true;
        }
 -      const result = bridge.appStart(AppRuntime.context.filesDir, AppRuntime.port, AppRuntime.systemCaDirectory);
++      AppRuntime.port = ArkRuntime.corePort(AppRuntime.port);
 +      const result = await ArkRuntime.begin(AppRuntime.context.filesDir, AppRuntime.port, AppRuntime.systemCaDirectory);
        if (result.startsWith('error:')) throw new Error(result);
        // APP readiness is independent of core readiness: users must still be
-@@ -159,4 +160,5 @@
+@@ -159,4 +161,5 @@
      InferenceAdmission.setAccepting(false);
      if (AppRuntime.starting) { try { await AppRuntime.starting; } catch (_) {} }
 +    ArkRuntime.drain();

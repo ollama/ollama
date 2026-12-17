@@ -15,10 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	core "github.com/ollama/ollama/app/server"
+	"github.com/ollama/ollama/envconfig"
 	child "github.com/ollama/ollama/internal/harmonychild"
 	"golang.org/x/sys/unix"
 )
@@ -184,6 +186,43 @@ func configureHarmonyCore(c *harmonyCore) *harmonyCore {
 	c.proof = s.proof
 	c.run = func(ctx context.Context) error { return s.run(ctx, c) }
 	return c
+}
+
+// Keep history and the service controls accessible even if another application
+// has taken the loopback port. Never proxy a model request to that listener.
+func arkNeedsCore(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/api/tags", "/api/ps", "/api/show", "/api/status", "/api/version",
+		"/api/experimental/model-recommendations", "/api/harmony/downloads",
+		"/api/generate", "/api/chat", "/api/pull", "/api/delete",
+		"/api/v1/models/pull", "/api/v1/model/upstream", "/api/v1/inference-compute",
+		"/api/me", "/api/signout":
+		return true
+	}
+	return r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/chat/")
+}
+
+func (c *harmonyCore) arkLocalAPI(snap coreSnapshot) string {
+	if snap.State != "ready" || snap.ReadinessProof != "ark-private-channel-bind+http" {
+		return ""
+	}
+	endpoint := envconfig.ConnectableHost()
+	id, err := c.observe(c.executable)
+	if err != nil || id.PID != snap.PID || id.StartTicks != snap.StartTicks ||
+		c.proof(id, endpoint.Host) != "ark-private-channel-bind" {
+		return ""
+	}
+	return endpoint.String()
+}
+
+func (c *harmonyCore) guardArkRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if arkNeedsCore(r) && c.arkLocalAPI(c.Snapshot()) == "" {
+			http.Error(w, "Ollama is not ready. Check Settings → Inference service, then refresh Models.", http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // The local installer has no public HNP or standalone llama-server.

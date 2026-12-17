@@ -28,6 +28,34 @@ std::string root, session;
 bool stopping = false;
 bool uncertain = false;
 
+// Probe by binding only. Never send a request to a pre-existing listener.
+// The Go core still has to bind the chosen port and prove ownership.
+int loopbackBindError(uint16_t port) {
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return errno;
+    const int reuse = 1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    int err = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0 ||
+        bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) < 0)
+        err = errno;
+    close(fd);
+    return err;
+}
+
+napi_value CorePort(napi_env env, napi_callback_info) {
+    int port = 11434;
+    if (loopbackBindError(port) == EADDRINUSE)
+        port = loopbackBindError(12434) == 0 ? 12434 : 0;
+    napi_value value;
+    napi_create_int32(env, port, &value);
+    return value;
+}
+
 int identity(pid_t pid, uint64_t &stamp) {
     if (pid <= 1)
         return -1;
