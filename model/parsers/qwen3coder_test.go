@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -1214,6 +1215,188 @@ func TestQwen3CoderParserRejectsMalformedParameters(t *testing.T) {
 		if err != nil || len(calls) != 0 || content != input {
 			t.Errorf("raw=%q without tools: content=%q calls=%#v err=%v", raw, content, calls, err)
 		}
+	}
+}
+
+func TestQwen3CoderParserImplicitToolCall(t *testing.T) {
+	tools := []api.Tool{
+		tool("Read", map[string]api.ToolProperty{
+			"file_path": {Type: api.PropertyType{"string"}},
+		}),
+		tool("Glob", map[string]api.ToolProperty{
+			"pattern": {Type: api.PropertyType{"string"}},
+		}),
+	}
+
+	readCall := api.ToolCall{Function: api.ToolCallFunction{
+		Name:      "Read",
+		Arguments: testArgs(map[string]any{"file_path": "models.txt"}),
+	}}
+	globCall := api.ToolCall{Function: api.ToolCallFunction{
+		Name:      "Glob",
+		Arguments: testArgs(map[string]any{"pattern": "*.go"}),
+		Index:     1,
+	}}
+
+	const implicitRead = `<function=Read>
+<parameter=file_path>
+models.txt
+</parameter>
+</function>`
+
+	const sentence = "I need to read the models.txt file to find which model has the local-coder alias."
+
+	type step struct {
+		input string
+		done  bool
+	}
+
+	cases := []struct {
+		name        string
+		tools       []api.Tool
+		steps       []step
+		wantContent string
+		wantCalls   []api.ToolCall
+	}{
+		{
+			name:  "single add with text before implicit call and trailing close tag",
+			tools: tools,
+			steps: []step{{
+				input: sentence + "\n\n" + implicitRead + "\n</tool_call>",
+				done:  true,
+			}},
+			wantContent: sentence,
+			wantCalls:   []api.ToolCall{readCall},
+		},
+		{
+			name:  "implicit call ends at done without closing tag",
+			tools: tools,
+			steps: []step{{
+				input: sentence + "\n\n" + implicitRead,
+				done:  true,
+			}},
+			wantContent: sentence,
+			wantCalls:   []api.ToolCall{readCall},
+		},
+		{
+			name:  "streamed implicit call with split opener",
+			tools: tools,
+			steps: []step{
+				{input: "pre <"},
+				{input: "function=Read>"},
+				{input: "\n<parameter=file_path>\nmodels.txt\n</parameter>\n"},
+				{input: "</function>"},
+				{input: "\n</tool_call>", done: true},
+			},
+			wantContent: "pre",
+			wantCalls:   []api.ToolCall{readCall},
+		},
+		{
+			name:  "streamed implicit call with partial tool name",
+			tools: tools,
+			steps: []step{
+				{input: sentence + "\n\n<function=Re"},
+				{input: "ad>\n<parameter=file_path>\nmodels.txt\n</parameter>\n</function>\n</tool_call>", done: true},
+			},
+			wantContent: sentence,
+			wantCalls:   []api.ToolCall{readCall},
+		},
+		{
+			name:  "unknown function name stays content with tools registered",
+			tools: tools,
+			steps: []step{{
+				input: "before<function=Unknown>\n<parameter=x>1</parameter>\n</function></tool_call>",
+				done:  true,
+			}},
+			wantContent: "before<function=Unknown>\n<parameter=x>1</parameter>\n</function></tool_call>",
+		},
+		{
+			name:  "no tools keeps implicit function markup as content",
+			tools: nil,
+			steps: []step{{
+				input: sentence + "\n\n" + implicitRead + "\n</tool_call>",
+				done:  true,
+			}},
+			wantContent: sentence + "\n\n" + implicitRead + "\n</tool_call>",
+		},
+		{
+			name:  "explicit tool call behavior unchanged",
+			tools: tools,
+			steps: []step{{
+				input: "before<tool_call>" + implicitRead + "</tool_call>after",
+				done:  true,
+			}},
+			wantContent: "beforeafter",
+			wantCalls:   []api.ToolCall{readCall},
+		},
+		{
+			name:  "buffered partial opener flushed on done",
+			tools: tools,
+			steps: []step{{
+				input: "hello <function=",
+				done:  true,
+			}},
+			wantContent: "hello <function=",
+		},
+		{
+			name:  "buffered partial tool name flushed on done",
+			tools: tools,
+			steps: []step{{
+				input: "hello <function=Re",
+				done:  true,
+			}},
+			wantContent: "hello <function=Re",
+		},
+		{
+			name:  "buffered partial opener flushed when not a call",
+			tools: tools,
+			steps: []step{
+				{input: "hello <function="},
+				{input: "NotATool>", done: true},
+			},
+			wantContent: "hello <function=NotATool>",
+		},
+		{
+			name:  "multiple implicit calls with closing tags",
+			tools: tools,
+			steps: []step{{
+				input: implicitRead + "\n</tool_call>\n" +
+					`<function=Glob>` + "\n<parameter=pattern>\n*.go\n</parameter>\n</function>\n</tool_call>",
+				done: true,
+			}},
+			wantContent: "",
+			wantCalls:   []api.ToolCall{readCall, globCall},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parser := Qwen3CoderParser{}
+			parser.Init(tc.tools, nil, nil)
+
+			var content strings.Builder
+			var calls []api.ToolCall
+			for i, st := range tc.steps {
+				gotContent, _, gotCalls, err := parser.Add(st.input, st.done)
+				if err != nil {
+					t.Fatalf("step %d add failed: %v", i, err)
+				}
+				content.WriteString(gotContent)
+				calls = append(calls, gotCalls...)
+			}
+
+			if content.String() != tc.wantContent {
+				t.Errorf("content = %q, want %q", content.String(), tc.wantContent)
+			}
+			if len(calls) != len(tc.wantCalls) {
+				t.Fatalf("got %d calls, want %d: %#v", len(calls), len(tc.wantCalls), calls)
+			}
+			for i := range tc.wantCalls {
+				if !toolCallEqual(calls[i], tc.wantCalls[i]) {
+					t.Errorf("call %d mismatch: got %#v, want %#v", i, calls[i], tc.wantCalls[i])
+				}
+			}
+		})
 	}
 }
 
