@@ -19,21 +19,32 @@ function checkSettings(settings) {
     }
 }
 
-async function hasPlugin(packages, cwd, agentDir, plugin, explicit) {
+async function hasPlugin(packages, cwd, agentDir, npmSource, gitFallback, explicit) {
     const declared = packages.listConfiguredPackages();
     if (declared.some(pkg => isPlugin(pkg.installedPath))) return true;
     // Ask Pi to match the package identity, including pins, in a disposable
     // copy of the declarations. A missing checkout still counts as configured.
     const settings = SettingsManager.inMemory({packages: [...declared.map(pkg => pkg.source), ...explicit]});
     const copy = new DefaultPackageManager({cwd, agentDir, settingsManager: settings});
-    if (copy.removeSourceFromSettings(plugin) || copy.removeSourceFromSettings("npm:@ollama/pi")) return true;
+    if (copy.removeSourceFromSettings(npmSource) || copy.removeSourceFromSettings(gitFallback)) return true;
     const {extensions} = await packages.resolve();
     if (extensions.some(entry => isPlugin(entry.path))) return true;
     const temporary = await packages.resolveExtensionSources(explicit, {temporary: true});
     return temporary.extensions.some(entry => isPlugin(entry.path));
 }
 
-async function configure({cwd, agentDir: override, model, args, offline, plugin, configureOnly}) {
+async function installPlugin(packages, cwd, agentDir, source) {
+    await packages.install(source);
+    // Resolve the new source before writing it to the user's settings.
+    const settingsManager = SettingsManager.inMemory({packages: [source]});
+    const probe = new DefaultPackageManager({cwd, agentDir, settingsManager});
+    const {extensions} = await probe.resolve(async () => "skip");
+    if (!extensions.some(entry => entry.enabled && entry.metadata.source === source && isPlugin(entry.metadata.packageRoot ?? entry.path))) {
+        throw new Error(`The install completed, but Pi could not find the Ollama extension in ${source}.`);
+    }
+}
+
+async function configure({cwd, agentDir: override, model, args, offline, npmSource, gitFallback, configureOnly}) {
     process.chdir(cwd);
     if (override) process.env.PI_CODING_AGENT_DIR = override;
     else delete process.env.PI_CODING_AGENT_DIR;
@@ -74,20 +85,27 @@ async function configure({cwd, agentDir: override, model, args, offline, plugin,
         }
         return;
     }
-    if (!options.noExtensions && !await hasPlugin(packages, cwd, agentDir, plugin, options.extensions ?? [])) {
-        if (offline) {
-            packages.addSourceToSettings(plugin);
-        } else {
-            delete process.env.PI_OFFLINE;
+    // Offline configuration can save a model. Leave installation to the next online launch.
+    if (!offline && !options.noExtensions && !await hasPlugin(packages, cwd, agentDir, npmSource, gitFallback, options.extensions ?? [])) {
+        delete process.env.PI_OFFLINE;
+        let source = npmSource;
+        try {
+            await installPlugin(packages, cwd, agentDir, npmSource);
+        } catch (npmError) {
+            if (npmError?.code === "ENOENT" && npmError.path === "npm") {
+                throw new Error("npm was not found on PATH. Install Node.js LTS (includes npm) from https://nodejs.org/, then rerun `ollama launch pi`.");
+            }
+            source = gitFallback;
             try {
-                await packages.installAndPersist(plugin);
-            } catch (error) {
-                if (error?.code === "ENOENT" && error.path === "git") {
-                    throw new Error("Ollama needs Git to install the Pi plugin.\nInstall Git. Then run:\n  ollama launch pi");
-                }
-                throw error;
+                await installPlugin(packages, cwd, agentDir, gitFallback);
+            } catch (gitError) {
+                const reason = gitError?.code === "ENOENT" && gitError.path === "git"
+                    ? "Git is missing. Install Git to use the fallback."
+                    : gitError.message;
+                throw new Error(`Could not install the Ollama Pi plugin from npm: ${npmError.message}\nGit fallback failed: ${reason}`);
             }
         }
+        packages.addSourceToSettings(source);
     }
     if (id) {
         settings.setDefaultModelAndProvider("ollama", id);
