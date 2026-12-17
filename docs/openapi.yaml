@@ -1413,12 +1413,16 @@ components:
     AnthropicMessagesHTTPError:
       oneOf:
         - $ref: "#/components/schemas/AnthropicMessagesError"
-        - $ref: "#/components/schemas/ErrorResponse"
+        - title: Ollama error
+          allOf:
+            - $ref: "#/components/schemas/ErrorResponse"
     AnthropicMessagesError:
+      title: Anthropic error
       type: object
       required: [type, error]
       properties:
         type:
+          type: string
           const: error
           description: "Object type. The value is error."
         error:
