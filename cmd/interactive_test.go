@@ -139,9 +139,44 @@ func TestNormalizeFilePath(t *testing.T) {
 			want: `d:\path with\spaces\seven.JPEG`,
 		},
 		{
-			name: "windows escaped space",
+			name: "windows space starts a segment",
 			in:   `C:\photos\my\ photo.jpg`,
-			want: `C:\photos\my photo.jpg`,
+			want: `C:\photos\my\ photo.jpg`,
+		},
+		{
+			name: "unc path keeps separators",
+			in:   `\\nas\photos\a.jpg`,
+			want: `\\nas\photos\a.jpg`,
+		},
+		{
+			name: "windows parens are a directory",
+			in:   `C:\photos\(2024)\a.jpg`,
+			want: `C:\photos\(2024)\a.jpg`,
+		},
+		{
+			name: "windows brackets are a directory",
+			in:   `C:\proj\[draft]\a.png`,
+			want: `C:\proj\[draft]\a.png`,
+		},
+		{
+			name: "windows braces dollar ampersand quote tilde",
+			in:   `C:\photos\{set}\$cache\&co\'24\~draft\a.jpg`,
+			want: `C:\photos\{set}\$cache\&co\'24\~draft\a.jpg`,
+		},
+		{
+			name: "windows semicolon starts a segment",
+			in:   `C:\photos\;notes\a.jpg`,
+			want: `C:\photos\;notes\a.jpg`,
+		},
+		{
+			name: "forward slash drive keeps parens",
+			in:   `C:/photos/\(2024)\a.jpg`,
+			want: `C:/photos/\(2024)\a.jpg`,
+		},
+		{
+			name: "forward slash drive unescapes spaces",
+			in:   `C:/photos/my\ photo.jpg`,
+			want: `C:/photos/my photo.jpg`,
 		},
 		{
 			name: "windows bang is a filename character",
@@ -228,6 +263,20 @@ func TestExtractFileDataDraggedPaths(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Len(t, imgs, 1)
 		assert.Equal(t, "see  now", cleaned)
+	})
+
+	t.Run("unc", func(t *testing.T) {
+		dir := t.TempDir()
+		// On non-Windows, '\' is not a separator, so this is one filename.
+		name := `\\nas\photos\a.jpg`
+		writeJPEG(t, filepath.Join(dir, name))
+		t.Chdir(dir)
+		names := extractFileNames("see " + name + " please")
+		assert.Equal(t, []string{name}, names)
+		cleaned, imgs, err := extractFileData("see " + name + " please")
+		assert.NoError(t, err)
+		assert.Len(t, imgs, 1)
+		assert.Equal(t, "see  please", cleaned)
 	})
 
 	t.Run("colon and slash in prompt", func(t *testing.T) {

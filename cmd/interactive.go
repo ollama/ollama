@@ -691,27 +691,37 @@ func normalizeFilePath(fp string) string {
 	// Only an unescaped leading tilde means the home directory. A dragged
 	// path like \~/file.png is a literal directory named "~".
 	expandTilde := fp == "~" || strings.HasPrefix(fp, "~/") || strings.HasPrefix(fp, `~\`)
-	// On Windows, '\' is a separator. Characters that are legal in a Windows
-	// name and were not historically unescaped must stay escaped there, so
-	// C:\photos\!vacation\a.jpg and C:\proj\@scope\logo.png keep their slashes.
-	// Unix drag-and-drop still unescapes those bytes.
-	windowsPath := isWindowsPath(fp)
+	// '\' is the separator in UNC and drive paths. The byte after it starts
+	// a path segment, so \\nas\photos\a.jpg and C:\photos\(2024)\a.jpg must
+	// keep every backslash.
+	if windowsSeparatorPath(fp) {
+		return fp
+	}
 	// Linux drag-and-drop writes an embedded apostrophe as the four-character
 	// sequence '\'' (end quote, escaped quote, start quote). Collapse that
 	// before backslash unescaping so it becomes one apostrophe, not three.
-	fp = strings.ReplaceAll(fp, `'\''`, `'`)
-	fp = unescapeShellMetacharacters(fp, windowsPath)
+	fp = strings.ReplaceAll(fp, `'\''`, "'")
+	fp = unescapeShellMetacharacters(fp, isWindowsPath(fp))
 	if !expandTilde {
 		return fp
 	}
 	return expandLeadingTilde(fp)
 }
 
-func isWindowsPath(fp string) bool {
+// windowsSeparatorPath reports paths that use '\' as a separator: UNC
+// (\\server\share\...) and drive paths (C:\...).
+func windowsSeparatorPath(fp string) bool {
 	if strings.HasPrefix(fp, `\\`) {
 		return true
 	}
-	return len(fp) >= 3 && isASCIILetter(fp[0]) && fp[1] == ':' && (fp[2] == '\\' || fp[2] == '/')
+	return len(fp) >= 3 && isASCIILetter(fp[0]) && fp[1] == ':' && fp[2] == '\\'
+}
+
+func isWindowsPath(fp string) bool {
+	if windowsSeparatorPath(fp) {
+		return true
+	}
+	return len(fp) >= 3 && isASCIILetter(fp[0]) && fp[1] == ':' && fp[2] == '/'
 }
 
 func isASCIILetter(c byte) bool {
@@ -719,19 +729,20 @@ func isASCIILetter(c byte) bool {
 }
 
 // shellUnescape reports whether a backslash before c is a drag-and-drop
-// escape. Letters and digits are never escapes, so Windows separators such
-// as \path stay intact. windowsPath limits the set to characters the
-// previous replacer already unescaped.
+// escape. Letters and digits are never escapes. windowsPath is a drive path
+// written with '/' (C:/...), so '\' still escapes a space but not a byte
+// that can start a Windows path segment.
 func shellUnescape(c byte, windowsPath bool) bool {
 	switch c {
-	case ' ', '\\', '(', ')', '[', ']', '{', '}', '$', '&', ';', '\'', '*', '?', '~':
+	case ' ', '*', '?':
 		return true
 	}
 	if windowsPath {
 		return false
 	}
 	switch c {
-	case '\t', '!', '"', '#', '%', ':', '<', '>', '@', '^', '`', '|':
+	case '\t', '\\', '!', '"', '#', '$', '%', '&', '\'', '(', ')',
+		':', ';', '<', '>', '@', '[', ']', '^', '`', '{', '|', '}', '~':
 		return true
 	default:
 		return false
