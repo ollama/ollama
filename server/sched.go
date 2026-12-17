@@ -62,6 +62,7 @@ type Scheduler struct {
 	finishedReqCh chan *LlmRequest
 	expiredCh     chan *runnerRef
 	unloadedCh    chan any
+	cachePruneCh  chan struct{}
 
 	// loadedMu protects loaded and activeLoading
 	loadedMu sync.Mutex
@@ -143,6 +144,7 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		finishedReqCh:   make(chan *LlmRequest, maxQueue),
 		expiredCh:       make(chan *runnerRef, maxQueue),
 		unloadedCh:      make(chan any, maxQueue),
+		cachePruneCh:    make(chan struct{}, 1),
 		loaded:          make(map[string]*runnerRef),
 		newServerFn:     llm.NewLlamaServer,
 		newMLXServerFn:  newMLXServer,
@@ -281,6 +283,7 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 // Returns immediately, spawns go routines for the scheduler which will shutdown when ctx is done
 func (s *Scheduler) Run(ctx context.Context) {
 	slog.Debug("starting llm scheduler")
+	go mlxrunner.RunCacheCleanup(ctx, s.cachePruneCh)
 	go func() {
 		s.processPending(ctx)
 	}()
@@ -288,6 +291,14 @@ func (s *Scheduler) Run(ctx context.Context) {
 	go func() {
 		s.processCompleted(ctx)
 	}()
+}
+
+// Cleanup never delays a request or queues more than one follow-up scan.
+func (s *Scheduler) pruneCache() {
+	select {
+	case s.cachePruneCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Scheduler) processPending(ctx context.Context) {
@@ -537,6 +548,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				<-finished
 				runner.refMu.Unlock()
 				slog.Debug("sending an unloaded event", "runner", runner)
+				s.pruneCache()
 				s.unloadedCh <- struct{}{}
 			}
 		}
@@ -675,6 +687,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 
 		s.activeLoading = llama
+		s.pruneCache()
 	} else {
 		wantPath := req.model.ModelPath
 		if wantPath == "" {
@@ -1390,7 +1403,16 @@ func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 		if !runnerUsesMmap(r) {
 			continue
 		}
-		if size := modelFileSize(r.model.Load().modelPaths()...); size > 0 {
+		m := r.model.Load()
+		if m == nil {
+			continue
+		}
+		if m.IsMLX() {
+			// MLX host-backed tables are sparsely accessed. Neither their
+			// mapped size nor GPU allocation estimates llama.cpp mmap pressure.
+			continue
+		}
+		if size := modelFileSize(m.modelPaths()...); size > 0 {
 			total += size
 		} else {
 			total += r.totalSize

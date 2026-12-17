@@ -42,6 +42,9 @@ func (c *engramCache) setHistory(value *mlx.Array) {
 	c.scope.Attach(value)
 	c.scope.Discard(c.history)
 	c.history = value
+	// The host-side n-gram hash reads the history's values between forwards;
+	// keep it materialized so that read is a copy, not a device wait.
+	mlx.AsyncEval(value)
 }
 
 func (c *engramCache) setConvHistory(value *mlx.Array) {
@@ -140,6 +143,16 @@ func (c *engramCache) Free() {
 
 func (c *engramCache) Offset() int { return c.offset }
 
+// EstimateMemory counts the bounded tails like recurrent state: the live
+// tails, a copy on resume or rewind, and one pair per prompt checkpoint.
+func (c *engramCache) EstimateMemory(tokens, checkpoints int) (int64, bool) {
+	if c.history == nil || c.convHistory == nil {
+		return 0, false
+	}
+	bytes := int64(c.history.NumBytes() + c.convHistory.NumBytes())
+	return bytes * int64(2+checkpoints), true
+}
+
 func (c *engramCache) PrepareSnapshots(offsets []int) {
 	if c.captured != nil {
 		panic("Engram cache: previous snapshot schedule was not drained")
@@ -235,6 +248,19 @@ type engramState interface {
 }
 
 type engramBatch struct{ rows []*engramCache }
+
+// rowCaches exposes a batched view's per-request rows as cache.Cache for
+// packed forwards.
+func rowCaches[T cache.Cache](rows []T) []cache.Cache {
+	out := make([]cache.Cache, len(rows))
+	for i, row := range rows {
+		out[i] = row
+	}
+	return out
+}
+
+// RowCaches exposes the per-request engram caches for packed forwards.
+func (c *engramBatch) RowCaches() []cache.Cache { return rowCaches(c.rows) }
 
 func (c *engramCache) Batch(owners []cache.Cache) (cache.Layer, error) {
 	view := &engramBatch{rows: make([]*engramCache, len(owners))}

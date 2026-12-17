@@ -6,6 +6,7 @@ package dflash
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 
@@ -81,6 +82,15 @@ type Config struct {
 	// or the corrected scores when SoftcapAfterCorrection.
 	FinalLogitSoftcap      float32
 	SoftcapAfterCorrection bool
+}
+
+// layerInputTapper is a target whose layer output and the next layer's input
+// differ, as a hyper-connection target's residual streams and the mixed
+// branch input do.
+type layerInputTapper interface {
+	// TapLayerInputs makes SetAuxHiddenLayers' ids select the hidden state
+	// entering the layer after each id; false keeps the layer outputs.
+	TapLayerInputs(bool)
 }
 
 // draftTarget is what dflash requires of its target beyond model.Model.
@@ -366,6 +376,25 @@ func newModel(root *model.Root, targetModel model.Model, ctxLayerNorm bool) (*Mo
 		return nil, fmt.Errorf("dflash mask token %d outside the target's %d-token vocabulary", cfg.MaskTokenID, vocab)
 	}
 	target.SetAuxHiddenLayers(cfg.TargetLayerIDs)
+	if t, ok := target.(layerInputTapper); ok {
+		// Only a target whose layer inputs differ from its outputs reads the
+		// draft's capture format: a SpecForge/SGLang export trained on the
+		// hidden state entering each tapped layer, any other export on the
+		// layer output, the default.
+		var artifact struct {
+			SpecforgeArtifact struct {
+				Format string `json:"format"`
+			} `json:"specforge_artifact"`
+		}
+		_ = json.Unmarshal(configData, &artifact)
+		format := artifact.SpecforgeArtifact.Format
+		t.TapLayerInputs(format == "sglang")
+		if format != "" && format != "sglang" {
+			// Unknown exporters keep the layer-output taps; a draft trained on
+			// other captures would draft poorly rather than fail.
+			slog.Warn("dflash draft has an unrecognized specforge_artifact format; tapping layer outputs", "format", format)
+		}
+	}
 
 	tensorPrefix := root.Draft.TensorPrefix
 	if tensorPrefix == "" {
@@ -395,6 +424,8 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if m.LMHead == nil {
 			return fmt.Errorf("dflash config requires its own lm_head weight")
 		}
+	} else if t, ok := m.target.(interface{ DraftHead() nn.LinearLayer }); ok {
+		m.LMHead = t.DraftHead()
 	}
 	for name, dst := range map[string]**nn.RMSNorm{
 		"hidden_norm.weight": &m.HiddenNorm,
@@ -620,15 +651,18 @@ func (m *Model) NewCaches() []cache.Cache {
 	if target, ok := m.target.(interface{ DraftWindow() int }); ok {
 		draftWindow = target.DraftWindow()
 	}
+	// A round writes the accepted context rows and the next block, each at
+	// most a block wide; longer writes are prefill chunks.
+	appendRows := 2 * m.BlockSize
 	for i, layer := range m.Layers {
 		if layer.IsSliding {
 			window := int(m.SlidingWindow)
 			if draftWindow > 0 {
 				window = min(window, draftWindow)
 			}
-			caches[i] = cache.NewRotatingKVCache(window)
+			caches[i] = cache.NewOrderedWindowKVCacheAppending(window, appendRows)
 		} else if draftWindow > 0 {
-			caches[i] = cache.NewRotatingKVCache(draftWindow)
+			caches[i] = cache.NewOrderedWindowKVCacheAppending(draftWindow, appendRows)
 		} else {
 			caches[i] = cache.NewKVCache()
 		}

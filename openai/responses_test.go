@@ -622,6 +622,43 @@ func TestFromResponsesRequest_Tools(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_ToolSchemaNumbers(t *testing.T) {
+	const input = `{
+		"model": "test", "input": "lookup",
+		"tools": [
+			{"type": "function", "name": "lookup", "parameters": {
+				"type": "object", "properties": {
+					"id": {"type": "integer", "default": 9007199254740993, "maximum": 9223372036854775807}
+				}
+			}},
+			{"type": "namespace", "name": "shop", "tools": [
+				{"type": "function", "name": "quote", "parameters": {
+					"type": "object", "properties": {
+						"price": {"type": "number", "multipleOf": 0.1234567890123456789}
+					}
+				}}
+			]}
+		]
+	}`
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(input), &req); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := json.Marshal(chat.Tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"default":9007199254740993`, `"maximum":9223372036854775807`, `"multipleOf":0.1234567890123456789`} {
+		if !strings.Contains(string(tools), want) {
+			t.Errorf("missing %s in %s", want, tools)
+		}
+	}
+}
+
 func TestFromResponsesRequest_WebSearchTool(t *testing.T) {
 	var req ResponsesRequest
 	if err := json.Unmarshal([]byte(`{
@@ -2783,6 +2820,34 @@ func TestFromResponsesRequest_TextFormatText(t *testing.T) {
 	// Format should be nil for "text" type
 	if chatReq.Format != nil {
 		t.Errorf("expected Format to be nil for text type, got %s", string(chatReq.Format))
+	}
+}
+
+func TestFromResponsesRequest_TextFormatJsonObject(t *testing.T) {
+	// The older JSON mode maps to the "json" format, as it does for
+	// response_format in chat completions
+	reqJSON := `{
+		"model": "gpt-oss:20b",
+		"input": "List three colors as JSON",
+		"text": {
+			"format": {
+				"type": "json_object"
+			}
+		}
+	}`
+
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		t.Fatalf("failed to unmarshal request: %v", err)
+	}
+
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatalf("failed to convert request: %v", err)
+	}
+
+	if string(chatReq.Format) != `"json"` {
+		t.Errorf("Format = %q, want %q", string(chatReq.Format), `"json"`)
 	}
 }
 

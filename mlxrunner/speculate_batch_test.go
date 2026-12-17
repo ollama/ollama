@@ -175,7 +175,7 @@ func TestAcceptDraftBatchGrammarFailureIsolated(t *testing.T) {
 func TestAcceptDraftBatchGrammarFailureRecurrent(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		tok := newTestTokenizer(t, []int32{7})
-		m := &collectiveRecurrentModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5}}}
+		m := &collectiveRecurrentModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5}}, conv: collectiveConv()}
 		r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096)}
 		defer r.Sampler.Free()
 		// The digit-only fixture cannot produce the opening quote for a string.

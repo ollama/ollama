@@ -957,6 +957,21 @@ func TestChatMiddleware(t *testing.T) {
 			},
 		},
 		{
+			name: "max completion tokens takes precedence",
+			body: `{
+				"model": "test-model",
+				"messages": [{"role": "user", "content": "Hello"}],
+				"max_tokens": 999,
+				"max_completion_tokens": 1
+			}`,
+			req: api.ChatRequest{
+				Model:    "test-model",
+				Messages: []api.Message{{Role: "user", Content: "Hello"}},
+				Options:  map[string]any{"num_predict": 1.0},
+				Stream:   &False,
+			},
+		},
+		{
 			name: "chat handler with streaming usage",
 			body: `{
 				"model": "test-model",

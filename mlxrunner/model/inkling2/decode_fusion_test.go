@@ -238,3 +238,72 @@ func TestInputsConvMatchesSeparate(t *testing.T) {
 		})
 	}
 }
+
+// TestInputsConvBatchedMatchesRows covers the fused attention-input
+// prologue over several sequences in one launch: each row must match that
+// row's own launch bit for bit, so a batched verify row computes what a lone
+// one does.
+func TestInputsConvBatchedMatchesRows(t *testing.T) {
+	const heads, kvHeads, relDim, distances, taps = 2, 1, 16, 128, 4
+	const width, rows = 128, 3
+	kvWidth := kvHeads * width
+	extra := kvHeads * taps
+	qRows := heads * (2*width + relDim + 1)
+	kRows, vRows := kvWidth+extra, kvWidth+extra
+	stride := qRows + kRows + vRows
+	scale := float32(1 / math.Sqrt(float64(2*taps+1)))
+	for _, tokens := range []int{1, 4} {
+		for _, withTau := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%dtokens/tau=%v", tokens, withTau), func(t *testing.T) {
+				withMLXThread(t, func(t *mlxtest.T) {
+					requireMetal(t)
+					rng := rand.New(rand.NewPCG(37, 41))
+					mlx.Scoped(func() {
+						all := draftTestValues(rng, 1, rows, tokens, stride)
+						kState := draftTestValues(rng, 0.2, rows, taps-1, kvWidth)
+						vState := draftTestValues(rng, 0.2, rows, taps-1, kvWidth)
+						kWeight := patternArray(mlx.DTypeBFloat16, []int{taps, kvWidth}, 0.5, 0.1, 3, 107)
+						vWeight := patternArray(mlx.DTypeBFloat16, []int{taps, kvWidth}, 0.4, 0.1, 5, 101)
+						qScale := patternArray(mlx.DTypeFloat32, []int{heads, width}, 1, 0.1, 3, 13)
+						rScale := patternArray(mlx.DTypeFloat32, []int{heads, relDim}, 1, 0.1, 7, 23)
+						projection := patternArray(mlx.DTypeBFloat16, []int{relDim, distances}, 0.1, 0.01, 11, 29)
+						var tau *mlx.Array
+						if withTau {
+							tau = patternArray(mlx.DTypeFloat32, []int{rows, tokens}, 1, 0.05, 3, 17)
+						}
+						got := make([]*mlx.Array, 7)
+						got[0], got[1], got[2], got[3], got[4], got[5], got[6] = relativeAttentionInputsConv(all, qRows, qRows+kRows, true,
+							kState, vState, kWeight, vWeight, qScale, rScale, projection, tau, heads, kvHeads, 22.6, 8, 1e-6, scale)
+						if got[0] == nil {
+							t.Fatal("the batched launch declined")
+						}
+						parts := make([][]*mlx.Array, 7)
+						for r := range rows {
+							row := func(a *mlx.Array) *mlx.Array {
+								return mlx.Contiguous(a.Slice(mlx.Slice(r, r+1), mlx.Slice(), mlx.Slice()), false)
+							}
+							var rowTau *mlx.Array
+							if tau != nil {
+								rowTau = mlx.Contiguous(tau.Slice(mlx.Slice(r, r+1), mlx.Slice()), false)
+							}
+							one := make([]*mlx.Array, 7)
+							one[0], one[1], one[2], one[3], one[4], one[5], one[6] = relativeAttentionInputsConv(row(all), qRows, qRows+kRows, true,
+								row(kState), row(vState), kWeight, vWeight, qScale, rScale, projection, rowTau, heads, kvHeads, 22.6, 8, 1e-6, scale)
+							if one[0] == nil {
+								t.Fatal("a single-row launch declined")
+							}
+							for i := range one {
+								parts[i] = append(parts[i], one[i])
+							}
+						}
+						want := make([]*mlx.Array, 7)
+						for i := range parts {
+							want[i] = mlx.Concatenate(parts[i], 0)
+						}
+						checkExact(t, "batched_inputs_conv", got, want)
+					})
+				})
+			})
+		}
+	}
+}

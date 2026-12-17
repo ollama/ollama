@@ -268,11 +268,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output install.exe "${{ matrix.install }}"
+            $installerPath = Join-Path $env:RUNNER_TEMP "cuda-installer.exe"
+            curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output "$installerPath" "${{ matrix.install }}"
             if ($LASTEXITCODE -ne 0) { throw "CUDA download failed: $LASTEXITCODE" }
             $subpackages = @(${{ join(matrix.cuda-components, ', ') }}) | Foreach-Object {"${_}_${{ matrix.cuda-version }}"}
-            Start-Process -FilePath .\install.exe -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait
-            Remove-Item install.exe
+            Start-Process -FilePath "$installerPath" -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait
           }
 
           $cudaPath = (Resolve-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*").path
@@ -282,9 +282,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "install.exe" -MaximumRetryCount 3 -RetryIntervalSec 2
-            Start-Process -FilePath .\install.exe -ArgumentList '-install' -NoNewWindow -Wait
-            Remove-Item install.exe
+            $rocmInstallerPath = Join-Path $env:RUNNER_TEMP "rocm-installer.exe"
+            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "$rocmInstallerPath" -MaximumRetryCount 3 -RetryIntervalSec 2
+            Start-Process -FilePath "$rocmInstallerPath" -ArgumentList '-install' -NoNewWindow -Wait
           }
 
           $hipPath = (Resolve-Path "C:\Program Files\AMD\ROCm\*").path
@@ -299,9 +299,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "install.exe" -MaximumRetryCount 3 -RetryIntervalSec 2
-            Start-Process -FilePath .\install.exe -ArgumentList "-c","--am","--al","in" -NoNewWindow -Wait
-            Remove-Item install.exe
+            $vulkanInstallerPath = Join-Path $env:RUNNER_TEMP "vulkan-installer.exe"
+            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "$vulkanInstallerPath" -MaximumRetryCount 3 -RetryIntervalSec 2
+            Start-Process -FilePath "$vulkanInstallerPath" -ArgumentList "-c","--am","--al","in" -NoNewWindow -Wait
           }
 
           $vulkanPath = (Resolve-Path "C:\VulkanSDK\*").path

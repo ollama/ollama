@@ -1048,7 +1048,7 @@ line3</arg_value>`,
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotToolCall, err := parseGLM46ToolCall(glm46EventRawToolCall{raw: tc.rawToolCall}, tc.tools)
+			gotToolCall, err := parseGLM46ToolCall(glm46EventRawToolCall{raw: tc.rawToolCall}, tc.tools, false)
 			if err != nil {
 				t.Errorf("case %d (%s): %v", i, tc.name, err)
 			}

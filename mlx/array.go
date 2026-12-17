@@ -216,26 +216,46 @@ func (t *Array) Float() float32 {
 	return float32(item)
 }
 
+// readRowMajor copies t's elements to the host in row-major order. A view
+// whose strides are not row-major (a broadcast, a transpose, a column slice)
+// is first copied through Contiguous; reading its buffer directly would skip
+// elements or run past the end of it.
+func readRowMajor[T int32 | int64 | float32](t *Array) []T {
+	out := make([]T, t.Size())
+	Eval(t)
+	var rowMajor C.bool
+	mlxCheck(C._mlx_array_is_row_contiguous(&rowMajor, t.ctx))
+	if !rowMajor {
+		s := enterScope()
+		defer exitScope(s)
+		t = Contiguous(t, false)
+		Eval(t)
+	}
+	// The typed mlx-c getters only cast the same base pointer.
+	data := mlxCheck(C.mlx_array_data_uint8(t.ctx))
+	copy(out, unsafe.Slice((*T)(unsafe.Pointer(data)), len(out)))
+	return out
+}
+
 func (t *Array) Ints() []int32 {
 	if dt := t.DType(); dt != DTypeInt32 {
 		panic(fmt.Sprintf("mlx: Ints requires DTypeInt32, got %v", dt))
 	}
-	Eval(t)
-	data := mlxCheck(C.mlx_array_data_int32(t.ctx))
-	ints := make([]int32, t.Size())
-	copy(ints, unsafe.Slice((*int32)(unsafe.Pointer(data)), len(ints)))
-	return ints
+	return readRowMajor[int32](t)
+}
+
+func (t *Array) Int64s() []int64 {
+	if dt := t.DType(); dt != DTypeInt64 {
+		panic(fmt.Sprintf("mlx: Int64s requires DTypeInt64, got %v", dt))
+	}
+	return readRowMajor[int64](t)
 }
 
 func (t *Array) Floats() []float32 {
 	if dt := t.DType(); dt != DTypeFloat32 {
 		panic(fmt.Sprintf("mlx: Floats requires DTypeFloat32, got %v", dt))
 	}
-	Eval(t)
-	data := mlxCheck(C.mlx_array_data_float32(t.ctx))
-	floats := make([]float32, t.Size())
-	copy(floats, unsafe.Slice((*float32)(unsafe.Pointer(data)), len(floats)))
-	return floats
+	return readRowMajor[float32](t)
 }
 
 func (t *Array) Save(name string) error {

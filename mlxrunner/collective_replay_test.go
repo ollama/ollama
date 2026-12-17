@@ -20,6 +20,17 @@ type collectiveRecurrentModel struct {
 	fakeMTPModel
 	deferredWrites  int
 	panicAfterWrite bool
+	conv            *nn.Conv1d
+}
+
+// collectiveConv builds the fake's depthwise conv. The model owns it for the
+// whole run, built outside any function scope.
+func collectiveConv() *nn.Conv1d {
+	vals := make([]float32, 3*3)
+	for i := range vals {
+		vals[i] = 0.05 + 0.011*float32(i)
+	}
+	return nn.NewConv1d(mlx.ExpandDims(mlx.FromValues(vals, 3, 3).AsType(mlx.DTypeBFloat16), 2), nil, 1, 0, 1, 3)
 }
 
 func (m *collectiveRecurrentModel) NewCaches() []cache.Cache {
@@ -27,43 +38,55 @@ func (m *collectiveRecurrentModel) NewCaches() []cache.Cache {
 }
 
 func (m *collectiveRecurrentModel) Forward(b *batch.Batch, layers []cache.Layer) (*mlx.Array, *mlx.Array) {
-	const packedDim = 128
+	const packedDim, convTail, convDim = 128, 2, 3
 	B, L := b.InputIDs.Dim(0), b.InputIDs.Dim(1)
 	ids := b.InputIDs.Ints()
 	packed := make([]float32, len(ids)*packedDim)
+	convRows := make([]float32, len(ids)*convDim)
 	predictions := make([]int32, len(ids))
 	for i, id := range ids {
 		predictions[i] = m.predict[id]
 		for j := range packedDim {
 			packed[i*packedDim+j] = float32(math.Sin(float64(id+1)*.13+float64(j)*.07) * .2)
 		}
+		for j := range convDim {
+			convRows[i*convDim+j] = float32(math.Cos(float64(id+1)*.11+float64(j)*.05) * .2)
+		}
 	}
 	c := layers[0].(cache.Recurrent)
 	history := c.Get(b, mlx.DTypeBFloat16)
-	splits := c.SnapshotSplits(L)
-	options := []nn.RecurrentOption{nn.WithRecurrentHistory(history), nn.WithSnapshotSplits(splits)}
+	// A deferring round runs its conv unsegmented and keeps the window; an
+	// ordinary round segments at the scheduled splits and captures each
+	// boundary's tail, exactly like the real models.
+	deferred, canDefer := c.(cache.RecurrentReplay)
+	canDefer = canDefer && B > 1 && L > 1
+	options := []nn.RecurrentOption{nn.WithRecurrentHistory(history), nn.WithConvSiLU()}
+	if !canDefer {
+		if splits := c.SnapshotSplits(L); len(splits) > 0 {
+			options = append(options, nn.WithSnapshotSplits(splits))
+		}
+	}
 	x := mlx.FromValues(packed, B, L, packedDim).AsType(mlx.DTypeBFloat16)
+	convInput := mlx.FromValues(convRows, B, L, convDim).AsType(mlx.DTypeBFloat16)
 	ba := mlx.AddScalar(mlx.Zeros(mlx.DTypeBFloat16, B, L, 4), .1)
 	dt := mlx.Zeros(mlx.DTypeBFloat16, 2)
 	a := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 2), .2)
-	conv := make([]*mlx.Array, len(splits)+1)
-	for i, boundary := range append(splits, L) {
-		conv[i] = mlx.AddScalar(history.ConvState(), float32(boundary))
-	}
 	var y *mlx.Array
-	if deferred, ok := c.(cache.RecurrentReplay); ok && B > 1 && L > 1 && len(splits) == L-1 {
+	if canDefer {
+		_, window := nn.CausalConv1DWindow(b, convInput, m.conv, convTail, options...)
 		var end *mlx.Array
 		var inputs nn.GatedDeltaReplay
 		y, end, inputs = nn.GatedDeltaForReplay(b, x, ba, dt, a, options...)
-		deferred.PutReplay(b, conv, end, inputs)
+		deferred.PutReplay(b, window, end, inputs)
 		m.deferredWrites++
 		if m.panicAfterWrite {
 			panic("collective fixture abort")
 		}
 	} else {
 		var states []*mlx.Array
+		_, convStates := nn.CausalConv1D(b, convInput, m.conv, convTail, options...)
 		y, states = nn.GatedDelta(b, x, ba, dt, a, options...)
-		c.Put(b, conv, states)
+		c.Put(b, convStates, states)
 	}
 	out := oneHotLogits(predictions).Reshape(B, L, mtpTestVocab)
 	out = out.Add(mlx.MulScalar(mlx.Sum(y.AsType(mlx.DTypeFloat32).Reshape(-1), 0, false), 0))
@@ -73,7 +96,7 @@ func (m *collectiveRecurrentModel) Forward(b *batch.Batch, layers []cache.Layer)
 func TestCollectiveReplayAbortBeforeResolve(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		tok := newTestTokenizer(t, []int32{7})
-		m := &collectiveRecurrentModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: map[int32]int32{1: 1}}, panicAfterWrite: true}
+		m := &collectiveRecurrentModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: map[int32]int32{1: 1}}, panicAfterWrite: true, conv: collectiveConv()}
 		r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096)}
 		defer r.Sampler.Free()
 		rounds := make([]draftRound, 2)
@@ -117,7 +140,7 @@ func TestCollectiveReplayAcceptanceContinuation(t *testing.T) {
 	for _, depth := range []int{1, 2} {
 		mlxtest.RunSubtest(t, fmt.Sprintf("short-depth-%d", depth), func(t *mlxtest.T) {
 			tok := newTestTokenizer(t, []int32{6})
-			m := &collectiveRecurrentModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5, 5: 6}}}
+			m := &collectiveRecurrentModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5, 5: 6}}, conv: collectiveConv()}
 			r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096)}
 			defer r.Sampler.Free()
 			owners, references := make([][]cache.Cache, 3), make([][]cache.Cache, 3)

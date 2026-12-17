@@ -27,12 +27,19 @@ const (
 	// TransformRelabelU8 relabels an F8_E4M3 scale as U8 so the loader reads
 	// its raw bytes; the bytes themselves are unchanged.
 	TransformRelabelU8 Transform = "relabel_u8"
+
+	// TransformUnitE8M0 supplies unit group scales for a scalar-scaled FP8 matrix.
+	TransformUnitE8M0 Transform = "unit_e8m0"
+
 	// TransformExpandE8M0 repeats each 32-row block scale for every output
 	// row, preserving its E8M0 byte value for MLX's row-wise MXFP8 layout.
 	TransformExpandE8M0 Transform = "expand_e8m0"
 	// TransformScalarF32 validates that the source is a scalar F32 and copies
 	// it through (a global scale stored as-is).
 	TransformScalarF32 Transform = "scalar_f32"
+
+	// ModelOpt scalar FP8 also requires a finite weight multiplier.
+	transformFP8Multiplier Transform = "fp8_multiplier"
 
 	// TransformF32 preserves an F32 vector scale bank with one value per expert.
 	TransformF32 Transform = "f32"

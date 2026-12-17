@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -511,5 +512,76 @@ func TestQwen35ParserThinkingTruncatedWithoutCloseTag(t *testing.T) {
 	}
 	if len(calls) != 0 {
 		t.Fatalf("expected no tool calls, got %d", len(calls))
+	}
+}
+
+func qwen35ParseChunks(tools []api.Tool, think *api.ThinkValue, chunks []string) (content, thinking string, calls []api.ToolCall, err error) {
+	p := ParserForName("qwen3.5")
+	p.Init(tools, nil, think)
+	for i, chunk := range chunks {
+		c, th, tc, err := p.Add(chunk, i == len(chunks)-1)
+		if err != nil {
+			return "", "", nil, err
+		}
+		content += c
+		thinking += th
+		calls = append(calls, tc...)
+	}
+	return content, thinking, calls, nil
+}
+
+// Fine-tunes such as MolmoWeb 2 write JSON tool calls and parse the text
+// themselves, so their clients send no tools.
+func TestQwen35ParserUnparsedToolCallWithoutToolsIsContent(t *testing.T) {
+	const thought = "I need to find the year the Eiffel Tower was completed."
+	const jsonCall = "\n" + `{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [364.1, 48.6]}}` + "\n"
+
+	for _, tt := range []struct{ name, input string }{
+		{"json", thought + "\n" + toolOpenTag + jsonCall + toolCloseTag},
+		{"malformed xml", "Clicking.\n" + toolOpenTag + "\n<function=computer_use>\n<parameter=action>\nleft_click\n</function>\n" + toolCloseTag + "\nDone."},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The text comes back exactly as written: clients send it back
+			// in the next turn's history.
+			for _, chunks := range rippleChunkings(tt.input) {
+				content, thinking, calls, err := qwen35ParseChunks(nil, &api.ThinkValue{Value: false}, chunks)
+				if err != nil || content != tt.input || thinking != "" || len(calls) != 0 {
+					t.Fatalf("chunks %q: content=%q thinking=%q calls=%v err=%v", chunks, content, thinking, calls, err)
+				}
+			}
+		})
+	}
+
+	// With thinking on, the model skips </think>; the call is still not lost.
+	t.Run("thinking", func(t *testing.T) {
+		input := thought + "\n" + toolOpenTag + jsonCall + toolCloseTag
+		for _, chunks := range [][]string{{input}, strings.SplitAfter(input, "\n")} {
+			content, thinking, calls, err := qwen35ParseChunks(nil, nil, chunks)
+			if err != nil || len(calls) != 0 || !strings.Contains(thinking+content, strings.TrimSpace(jsonCall)) {
+				t.Fatalf("chunks %q: content=%q thinking=%q calls=%v err=%v", chunks, content, thinking, calls, err)
+			}
+		}
+	})
+}
+
+func TestQwen35ParserToolCallWithTools(t *testing.T) {
+	tools := []api.Tool{tool("computer_use", map[string]api.ToolProperty{
+		"action": {Type: api.PropertyType{"string"}},
+	})}
+	think := &api.ThinkValue{Value: false}
+
+	input := "Clicking.\n<tool_call>\n<function=computer_use>\n<parameter=action>\nleft_click\n</parameter>\n</function>\n</tool_call>"
+	want := api.ToolCall{Function: api.ToolCallFunction{Name: "computer_use", Arguments: testArgs(map[string]any{"action": "left_click"})}}
+	for _, chunks := range rippleChunkings(input) {
+		content, _, calls, err := qwen35ParseChunks(tools, think, chunks)
+		if err != nil || content != "Clicking." || len(calls) != 1 || !toolCallEqual(calls[0], want) {
+			t.Fatalf("chunks %q: content=%q calls=%#v err=%v", chunks, content, calls, err)
+		}
+	}
+
+	// With tools, a call that doesn't parse is still an error.
+	_, _, calls, err := qwen35ParseChunks(tools, think, []string{toolOpenTag + `{"name": "computer_use", "arguments": {}}` + toolCloseTag})
+	if err == nil || len(calls) != 0 {
+		t.Fatalf("calls=%#v err=%v; want an error", calls, err)
 	}
 }

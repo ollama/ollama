@@ -51,7 +51,7 @@ func Classify(inv Inventory, requested string) (Classification, error) {
 	}
 
 	kind := detectKind(inv)
-	if inv.Config.Architecture() == inkling2Architecture {
+	if isInkling2Architecture(inv.Config.Architecture()) {
 		kind, err = classifyInkling2Banks(inv, kind)
 		if err != nil {
 			return Classification{}, err

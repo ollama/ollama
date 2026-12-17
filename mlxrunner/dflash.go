@@ -16,9 +16,10 @@ const dflashPendingFlushTokens = 256
 // DFlash2's learned selector uses seven proposals per round.
 const dflash2Depth = 7
 
-// dflashBatchSelector advances independent selector states together. Each choose
-// call receives one candidate row per request. Results follow BlockSelector.Select:
-// candidate IDs may be nil only for probabilities in full vocabulary order.
+// dflashBatchSelector advances independent selector states together. Each
+// choose call receives an equal, contiguous run of candidate rows per request.
+// Results follow BlockSelector.Select: candidate IDs may be nil only for
+// probabilities in full vocabulary order.
 type dflashBatchSelector interface {
 	SelectBatch(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array)
 }
@@ -171,6 +172,9 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	var candidates *draftCandidates
 	mlx.ScopedArrays(func() []*mlx.Array {
 		hidden, _ := spec.draft.Forward(d.prepareBlock(current, n), cache.Layers(spec.targets), cache.Layers(spec.draftKV))
+		// The GPU runs the draft layer while the host builds the head and
+		// the selection.
+		mlx.AsyncEval(hidden)
 		candidates = d.selectBlock(hidden, current, n)
 		return candidates.Arrays()
 	})
@@ -203,8 +207,9 @@ func (d *dflashDraftSession) prepareBlock(current *mlx.Array, n int) *batch.Batc
 }
 
 // proposeDFlashBatch shares the forward and vocabulary projection, while each
-// row keeps its own selector sampling stream and rollback boundary.
-func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n int) []*draftCandidates {
+// row keeps its own selector sampling stream and rollback boundary. The
+// forward drafts n masks; only the first selected are projected and proposed.
+func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n, selected int) []*draftCandidates {
 	spec := sessions[0].drafter.spec
 	draft := spec.draft.(dflashBatchModel)
 	candidates := make([]*draftCandidates, len(sessions))
@@ -215,14 +220,15 @@ func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n 
 			rows[i] = session.prepareBlock(current[i], n)
 			caches[i] = session.drafter.spec.draftKV
 		}
-		hidden := draft.ForwardBatch(rows, caches).Slice(mlx.Slice(), mlx.Slice(1, n+1), mlx.Slice())
+		hidden := draft.ForwardBatch(rows, caches).Slice(mlx.Slice(), mlx.Slice(1, selected+1), mlx.Slice())
 		logits := spec.draft.Unembed(hidden)
 		if selector, ok := draft.(dflashBatchSelector); ok {
 			anchor := mlx.Concatenate(current, 0)
 			tokens, ids, probabilities := selector.SelectBatch(hidden, logits, anchor, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 				tokens, distributions := make([]*mlx.Array, len(sessions)), make([]*mlx.Array, len(sessions))
+				per := ids.Dim(0) / len(sessions)
 				for i, session := range sessions {
-					row := mlx.Slice(i, i+1)
+					row := mlx.Slice(i*per, (i+1)*per)
 					tokens[i], distributions[i] = spec.r.selectorChoice(session.drafter.spec.slotID,
 						ids.Slice(row, mlx.Slice()), scores.Slice(row, mlx.Slice()))
 				}

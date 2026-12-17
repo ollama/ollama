@@ -388,6 +388,10 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 							if fixedDepth && (!req.spec.fixedDepth || req.spec.limit != dflash2Depth) {
 								t.Fatalf("slot %d lost DFlash2 depth: fixed=%t limit=%d", slot.id, req.spec.fixedDepth, req.spec.limit)
 							}
+							// The scheduler defers a verified round's rollback
+							// under the next draft; the committed chain these
+							// assertions walk is what remains once it has run.
+							req.spec.drainRollback()
 							// Every target write follows the request's own token chain,
 							// even across speculative rejection, join, leave and cancel.
 							want := slices.Clone(req.request.Tokens)
@@ -799,6 +803,69 @@ func TestBatchSchedulerMaterializesParkedState(t *testing.T) {
 		rowBytes := s.slots[0].targets[0].State()[1].NumBytes()
 		if held := mlx.ActiveMemory() - before; held >= 2*rowBytes {
 			t.Fatalf("parked row retained %d bytes, want one %d-byte state plus small sampling buffers", held, rowBytes)
+		}
+	})
+}
+
+// A shared round that ends its request on a stop string must not propose
+// another round for it.
+func TestBatchSchedulerStopStringEndsDrafting(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tok := newTestTokenizer(t, []int32{7})
+		m := &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}
+		r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096), parallel: 2}
+		r.cache = newPrefixCache(m.NewCaches())
+		r.spec = newSpeculation(r, pipelineSlot, &fakeMTPDraft{}, r.cache.caches, nil)
+		s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
+		// Price plain decode out so every shared tick drafts and the stop lands
+		// in a verified round, not on the plain path.
+		c := newDepthController()
+		c.drafterLimit = 1
+		c.cost.observe(0, time.Second)
+		c.cost.observe(1, time.Microsecond)
+		s.drafting.depths = map[draftBatchSize]*depthController{{rows: 2, drafting: 2}: c}
+		defer func() {
+			for _, slot := range s.slots {
+				if slot.request != nil {
+					s.finish(slot, context.Canceled)
+				}
+				slot.cache.close()
+			}
+			r.cache.close()
+			r.Sampler.Free()
+		}()
+		var stopped *batchRequest
+		mlx.Scoped(func() {
+			for i, token := range []int32{1, 2} {
+				options := api.Options{NumPredict: 1000}
+				if i == 0 {
+					// The model repeats its prompt token, so this stops mid-stream.
+					options.Stop = []string{strings.Repeat("1", 12)}
+				}
+				s.admit(request{
+					Ctx: context.Background(), Tokens: []int32{token, token}, Responses: make(chan CompletionResponse, 256),
+					CompletionRequest: CompletionRequest{Options: options},
+					SamplerOpts:       sample.Options{Temperature: 0},
+				})
+			}
+			stopped = s.slots[0].request
+		})
+		for range 40 {
+			mlx.Scoped(func() { s.step() })
+			if stopped.finished {
+				break
+			}
+		}
+		if !stopped.finished || stopped.output.final.DoneReason != 0 {
+			t.Fatal("the stop string did not finish the request")
+		}
+		if stopped.spec.stats.drafted == 0 {
+			t.Fatal("the request finished before sharing a speculative round")
+		}
+		for _, g := range s.pending {
+			if slices.Contains(g.slots, s.slots[0]) {
+				t.Fatal("a request finished by a stop string proposed another round")
+			}
 		}
 	})
 }

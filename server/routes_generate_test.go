@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,7 @@ import (
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/openai"
 	ollamatemplate "github.com/ollama/ollama/template"
 	"github.com/ollama/ollama/types/model"
 )
@@ -188,6 +190,91 @@ func newServerWithMockRunner(t *testing.T, mock *mockRunner) *Server {
 	go s.sched.Run(t.Context())
 
 	return s
+}
+
+func TestOpenAICompletionsStreamRunnerError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	createParserModel(t, &Server{}, "stream-error", "")
+
+	const partial = "partial text"
+	const failure = "runner failed during generation"
+	for _, tc := range []struct {
+		name        string
+		sendPartial bool
+		status      int
+		contentType string
+	}{
+		{"before output", false, http.StatusInternalServerError, "application/json"},
+		{"after partial output", true, http.StatusOK, "text/event-stream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockRunner{
+				CompletionFn: func(_ context.Context, _ llm.CompletionRequest, yield func(llm.CompletionResponse)) error {
+					if tc.sendPartial {
+						yield(llm.CompletionResponse{Content: partial})
+					}
+					return errors.New(failure)
+				},
+			}
+			s := newServerWithMockRunner(t, mock)
+			routes, err := s.GenerateRoutes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(routes)
+			defer srv.Close()
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/v1/completions",
+				strings.NewReader(`{"model":"stream-error","prompt":"test","stream":true}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.status || !strings.HasPrefix(resp.Header.Get("Content-Type"), tc.contentType) {
+				t.Fatalf("status = %d, Content-Type = %q, body = %q", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+			}
+
+			payload := string(body)
+			if tc.sendPartial {
+				frames := strings.Split(strings.TrimSpace(payload), "\n\n")
+				if len(frames) != 3 || frames[2] != "data: [DONE]" {
+					t.Fatalf("expected content, error, and [DONE] frames, got %q", frames)
+				}
+				content, contentOK := strings.CutPrefix(frames[0], "data: ")
+				eventError, errorOK := strings.CutPrefix(frames[1], "data: ")
+				if !contentOK || !errorOK {
+					t.Fatalf("expected SSE data frames, got %q", frames)
+				}
+				var chunk openai.CompletionChunk
+				if err := json.Unmarshal([]byte(content), &chunk); err != nil {
+					t.Fatal(err)
+				}
+				if len(chunk.Choices) != 1 || chunk.Choices[0].Text != partial {
+					t.Fatalf("expected partial text %q, got %+v", partial, chunk.Choices)
+				}
+				payload = eventError
+			}
+
+			var envelope openai.ErrorResponse
+			if err := json.Unmarshal([]byte(payload), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if envelope.Error.Type != "api_error" || envelope.Error.Message != failure {
+				t.Fatalf("expected api_error with message %q, got %+v", failure, envelope.Error)
+			}
+		})
+	}
 }
 
 func TestEmbeddingHandlersUseRunnerSelection(t *testing.T) {
@@ -529,6 +616,54 @@ func TestChatHandlerTemplateEnvUsesRenderedRoute(t *testing.T) {
 	}
 	if !strings.Contains(mock.CompletionRequest.Prompt, "user: hello") {
 		t.Fatalf("expected rendered prompt, got %q", mock.CompletionRequest.Prompt)
+	}
+}
+
+func TestChatHandlerFallbackParserKeepsTextAndToolCalls(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+	t.Setenv("OLLAMA_GO_TEMPLATE", "1")
+
+	const content = "Let me check the weather. "
+	mock := mockRunner{CompletionResponse: llm.CompletionResponse{
+		Content:    content + `<tool_call>{"name":"get_weather","arguments":{"location":"Paris"}}</tool_call>`,
+		Done:       true,
+		DoneReason: llm.DoneReasonStop,
+	}}
+	s := newServerWithMockRunner(t, &mock)
+	createMinimalGGUFModel(t, s, "tagged-tools", nil, `{{if .Tools}}{{.Tools}}{{end}}
+{{range .Messages}}{{.Content}}{{if .ToolCalls}}<tool_call>{{range .ToolCalls}}{"name":"{{.Function.Name}}","arguments":{{.Function.Arguments}}}{{end}}</tool_call>{{end}}{{end}}`, nil)
+
+	for _, tt := range []struct {
+		name   string
+		stream bool
+	}{{"streaming", true}, {"non-streaming", false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := createRequest(t, s.ChatHandler, api.ChatRequest{
+				Model:    "tagged-tools",
+				Messages: []api.Message{{Role: "user", Content: "Weather in Paris?"}},
+				Tools:    getTestTools()[:1],
+				Stream:   &tt.stream,
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+			}
+			var response api.ChatResponse
+			if err := json.NewDecoder(w.Body).Decode(&response); err != nil {
+				t.Fatal(err)
+			}
+			if got := response.Message.Content; got != content {
+				t.Errorf("content = %q, want %q", got, content)
+			}
+			calls := response.Message.ToolCalls
+			if len(calls) != 1 || calls[0].ID == "" || calls[0].Function.Name != "get_weather" {
+				t.Fatalf("tool calls = %+v, want a get_weather call with an ID", calls)
+			}
+			if got, _ := calls[0].Function.Arguments.Get("location"); got != "Paris" {
+				t.Errorf("location = %v, want Paris", got)
+			}
+		})
 	}
 }
 
