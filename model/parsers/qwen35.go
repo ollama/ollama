@@ -271,13 +271,33 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 				events = append(events, qwen35EventThinkingContent{content: unambiguous})
 			}
 			return events, false
-		} else if strings.Contains(acc, qwen35ToolCallOpenTag) {
-			// qwen3.5:9b model forgets sometimes to use </think> tag before the <tool_call> block starts
-			// this condition ends the Think block and continues with the <tool_call> when the tag
+		} else if idx := strings.Index(acc, qwen35ToolCallOpenTag); idx >= 0 {
+			// qwen3.5:9b model forgets sometimes to use  czu tag before the  Na block starts
+			// this condition ends the Think block and continues with the  Na when the tag
 			// is found
-			thinking, tooling := p.splitAtTag(qwen35ToolCallOpenTag, true)
+			//
+			// #20440: the thinking ends HERE — do not go back through the close
+			// tag search. Re-entering the search with the inserted  czu would
+			// classify the inserted tag itself against the backtick parity: with
+			// an odd count the inserted tag reads as quoted thinking, the parity
+			// never changes and every pass inserts another  czu (parseEvents
+			// never returns). Thinking text carried over the parity keeps its
+			// classification: whatever span it closed or opened is content of
+			// the thinking, and a real close tag after the inserted one ends
+			// nothing — the block already ended.
+			//
+			// Everything before the tag leaves the parity with the text itself
+			// (fold it like any other thinking text); the tool markup starts a
+			// fresh answer, where the tool parser owns backtick handling.
+			p.trackThinkingBackticks(acc[:idx])
+			thinking := strings.TrimRightFunc(acc[:idx], unicode.IsSpace)
 			p.buffer.Reset()
-			p.buffer.WriteString(thinking + qwen35ThinkingCloseTag + qwen35ToolCallOpenTag + tooling)
+			p.buffer.WriteString(qwen35ToolCallOpenTag + acc[idx+len(qwen35ToolCallOpenTag):])
+			if len(thinking) > 0 {
+				events = append(events, qwen35EventThinkingContent{content: thinking})
+			}
+			p.thinkingInCodeSpan = false
+			p.state = qwen35ParserStateCollectingContent
 			return events, true
 		}
 
