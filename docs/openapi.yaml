@@ -286,7 +286,7 @@ components:
           description: "Maximum number of tokens to generate."
         seed:
           type: integer
-          description: "Seed for sampling. Reuse it with the same request and model settings for reproducible output."
+          description: "Seed for sampling locally. Reuse it with the same request and model settings for reproducible output."
         stop:
           description: "A string or list of strings that stop generation when matched."
           oneOf:
@@ -2604,7 +2604,7 @@ paths:
 
           To return a function result, send the earlier `function_call` and a matching `function_call_output` in `input`. Reuse the `call_id` from the response.
 
-          For direct cloud requests, send an Ollama bearer API key.
+          For direct cloud requests, send an Ollama bearer API key. The local server requires no API key.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
         href: /api/openai-responses
