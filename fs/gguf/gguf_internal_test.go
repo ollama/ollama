@@ -137,6 +137,7 @@ func TestCurrentTensorTypes(t *testing.T) {
 		{value: TensorTypeNVFP4, number: 40, name: "nvfp4", blockSize: 64, typeSize: 36},
 		{value: TensorTypeQ1_0, number: 41, name: "q1_0", blockSize: 128, typeSize: 18},
 		{value: TensorTypeQ2_0, number: 42, name: "q2_0", blockSize: 64, typeSize: 18},
+		{value: TensorType(43), number: 43, name: "f8_e4m3", blockSize: 1, typeSize: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := uint32(tt.value); got != tt.number {
@@ -152,6 +153,44 @@ func TestCurrentTensorTypes(t *testing.T) {
 				t.Fatalf("typeSize() = %d, want %d", got, tt.typeSize)
 			}
 		})
+	}
+}
+
+func TestReadFileMetadataSupportsF8E4M3Tensor(t *testing.T) {
+	var b bytes.Buffer
+	writeInternalRaw(t, &b, []byte("GGUF"))
+	writeInternalRaw(t, &b, uint32(3))
+	writeInternalRaw(t, &b, uint64(1)) // tensors
+	writeInternalRaw(t, &b, uint64(0)) // key-values
+	writeInternalString(t, &b, "blk.0.attn_qkv.weight")
+	writeInternalRaw(t, &b, uint32(1)) // dimensions
+	writeInternalRaw(t, &b, uint64(4))
+	writeInternalRaw(t, &b, uint32(43)) // F8_E4M3
+	writeInternalRaw(t, &b, uint64(0))
+	for b.Len()%32 != 0 {
+		b.WriteByte(0)
+	}
+	writeInternalRaw(t, &b, []byte{1, 2, 3, 4})
+
+	metadata, err := ReadFileMetadata(writeTempFile(t, b.Bytes()), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := metadata.NumTensors(); got != 1 {
+		t.Fatalf("tensor count = %d, want 1", got)
+	}
+	if got := metadata.ParameterCount(); got != 4 {
+		t.Fatalf("parameter count = %d, want 4", got)
+	}
+	tensors := metadata.TensorInfos()
+	if len(tensors) != 1 {
+		t.Fatalf("tensor infos = %d, want 1", len(tensors))
+	}
+	if got := tensors[0].NumBytes(); got != 4 {
+		t.Fatalf("tensor NumBytes() = %d, want 4", got)
+	}
+	if got := tensors[0].Type; got != TensorType(43) {
+		t.Fatalf("tensor type = %d, want 43", got)
 	}
 }
 
