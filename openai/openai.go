@@ -12,12 +12,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/contextlength"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -272,21 +272,12 @@ func NewError(code int, message string) ErrorResponse {
 
 const ContextLengthExceededCode = "context_length_exceeded"
 
-var contextLengthMessages = []*regexp.Regexp{
-	regexp.MustCompile(`^The prompt is too long: [0-9]+, model maximum context length: [0-9]+(?: \(ref: [^()]+\))?$`),
-	regexp.MustCompile(`^request \([0-9]+ tokens\) exceeds the available context size \([0-9]+ tokens\), try increasing it$`),
-	regexp.MustCompile(`^(?:molmo3: )?input length \([0-9]+ tokens\) exceeds the model's maximum context length \([0-9]+ tokens\)$`),
-}
-
 // IsContextLengthError recognizes token limits in native inference errors.
 func IsContextLengthError(status int, message string) bool {
 	if status != http.StatusBadRequest && status != http.StatusRequestEntityTooLarge {
 		return false
 	}
-	if message == "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length" {
-		return true
-	}
-	return slices.ContainsFunc(contextLengthMessages, func(pattern *regexp.Regexp) bool { return pattern.MatchString(message) })
+	return contextlength.Matches(message)
 }
 
 // ToUsage converts an api.ChatResponse to Usage

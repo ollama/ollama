@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/ml"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/contextlength"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -1865,8 +1866,8 @@ func TestLlamaServerSystemOnePromptOverContext(t *testing.T) {
 
 	_, _, err := runner.SystemOne(t.Context(), json.RawMessage(`"x"`), json.RawMessage(`{"q":{"type":"noul","instructions":"q"}}`), nil)
 	var serr api.StatusError
-	if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest || serr.ErrorMessage != promptTooLongMessage {
-		t.Fatalf("err = %v, want 400 %q", err, promptTooLongMessage)
+	if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest || serr.ErrorMessage != contextlength.PromptTooLongMessage {
+		t.Fatalf("err = %v, want 400 %q", err, contextlength.PromptTooLongMessage)
 	}
 }
 

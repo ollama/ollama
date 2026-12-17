@@ -34,6 +34,8 @@ func TestIsCompactionContextLimit(t *testing.T) {
 		{"without reference", 400, `{"error":{"message":"The prompt is too long: 100, model maximum context length: 90"}}`, true},
 		{"local runner error", 400, `{"error":{"message":"request (887 tokens) exceeds the available context size (300 tokens), try increasing it","code":null}}`, true},
 		{"MLX runner error", 400, `{"error":{"message":"input length (887 tokens) exceeds the model's maximum context length (300 tokens)","code":null}}`, true},
+		{"MLX media error", 400, `{"error":{"message":"molmo3: input length (887 tokens) exceeds the model's maximum context length (300 tokens)","code":null}}`, true},
+		{"llama-server prompt error", 400, `{"error":{"message":"the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length","code":null}}`, true},
 		{"structured code", 400, `{"error":{"message":"input too large","code":"context_length_exceeded"}}`, true},
 		{"structured 413", 413, `{"error":{"code":"context_length_exceeded"}}`, true},
 		{"wrong status", 500, `{"error":{"code":"context_length_exceeded"}}`, false},

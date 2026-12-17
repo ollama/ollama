@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/internal/contextlength"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
@@ -161,7 +162,7 @@ func (r *Runner) Prepare(request *request) (err error) {
 	}
 
 	if len(tokens) >= r.contextLength {
-		return fmt.Errorf("input length (%d tokens) exceeds the model's maximum context length (%d tokens)", len(tokens), r.contextLength)
+		return fmt.Errorf(contextlength.MLXInputLengthFormat, len(tokens), r.contextLength)
 	}
 
 	// Cap generation to stay within the model's context length
