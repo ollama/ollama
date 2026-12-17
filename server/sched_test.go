@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"sync"
@@ -82,7 +83,7 @@ func TestLoadedMmapModelSize(t *testing.T) {
 		"disabled":  loaded(&Model{}, 900, 0, &noMmap),
 		"unloading": loaded(nil, 500, 400, nil),
 	}}
-	require.Equal(t, uint64(150), s.loadedMmapModelSizeLocked())
+	require.Equal(t, uint64(150), s.loadedMmapModelSize())
 }
 
 func TestSchedLoad(t *testing.T) {
@@ -2520,4 +2521,334 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
+}
+
+func TestSchedLoadDoesNotHoldLoadedLock(t *testing.T) {
+	t.Run("already-loaded getRunner and concurrent unload proceed while newServerFn blocks", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		s.getGpuFn = getGpuFn
+		s.getSystemInfoFn = getSystemInfoFn
+
+		// Pre-load two already-running models: modelA (served concurrently) and modelExpire (unloaded concurrently).
+		scA := newScenarioRequest(t, ctx, "loaded-a", 100*format.MebiByte, &api.Duration{Duration: time.Minute}, nil)
+		optsA := scA.req.opts
+		optsA.NumCtx = max(optsA.NumCtx, minimumRunnerContextLength(scA.req.model))
+		runnerA := &runnerRef{
+			modelPath:       scA.req.model.ModelPath,
+			modelKey:        schedulerModelKey(scA.req.model),
+			llama:           scA.srv,
+			Options:         &optsA,
+			sessionDuration: time.Minute,
+			numParallel:     1,
+			pid:             2001,
+			contextShift:    launchContextShift(scA.req.shift, scA.req.model),
+		}
+		runnerA.model.Store(scA.req.model)
+
+		expClose := &mockLlm{modelPath: "expiring-model"}
+		runnerExp := &runnerRef{
+			modelPath: "expiring-model",
+			modelKey:  "expiring-model",
+			llama:     expClose,
+			pid:       2002,
+		}
+		runnerExp.model.Store(&Model{Name: "expiring", ModelPath: "expiring-model"})
+
+		s.loadedMu.Lock()
+		s.loaded[runnerA.modelKey] = runnerA
+		s.loaded[runnerExp.modelKey] = runnerExp
+		s.loadedMu.Unlock()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var startOnce sync.Once
+		scB := newScenarioRequest(t, ctx, "loading-b", 100*format.MebiByte, &api.Duration{Duration: time.Minute}, nil)
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			startOnce.Do(func() { close(started) })
+			<-release
+			return scB.srv, nil
+		}
+		s.Run(ctx)
+
+		reqBCtx, reqBCancel := context.WithCancel(ctx)
+		defer reqBCancel()
+		chB, errB := s.getRunner(reqBCtx, scB.req.model, scB.req.opts, scB.req.sessionDuration, false, false, nil)
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("newServerFn did not start")
+		}
+
+		// 1. loadedMu must NOT be held across newServerFn, and /api/ps (loadedModels) must not block.
+		if !s.loadedMu.TryLock() {
+			close(release)
+			t.Fatal("s.load holds global loadedMu while newServerFn blocks")
+		}
+		s.loadedMu.Unlock()
+		require.Len(t, s.loadedModels(), 2, "loadedModels (/api/ps) must reflect currently loaded runners while B spawns")
+
+		// 2. Concurrent getRunner for already-loaded model A must complete immediately without waiting for B.
+		reqACtx, reqACancel := context.WithCancel(ctx)
+		chA, errA := s.getRunner(reqACtx, scA.req.model, scA.req.opts, scA.req.sessionDuration, false, false, nil)
+		select {
+		case gotA := <-chA:
+			require.Equal(t, runnerA, gotA)
+		case err := <-errA:
+			close(release)
+			t.Fatalf("unexpected error getting already-loaded runner A: %v", err)
+		case <-time.After(500 * time.Millisecond):
+			close(release)
+			t.Fatal("getRunner for already-loaded model A blocked on model B load")
+		}
+		reqACancel()
+
+		// 3. Stale state: expiring runnerExp must complete unload even while B is still inside newServerFn.
+		s.expiredCh <- runnerExp
+		deadline := time.After(500 * time.Millisecond)
+		for !expClose.closeCalled.Load() {
+			select {
+			case <-deadline:
+				close(release)
+				t.Fatal("concurrent unload of expired runner blocked while model B was loading")
+			default:
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+
+		// Release model B and verify clean completion.
+		close(release)
+		select {
+		case gotB := <-chB:
+			require.Equal(t, scB.req.model.ModelPath, gotB.modelPath)
+		case err := <-errB:
+			t.Fatalf("model B failed: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("model B did not finish loading after release")
+		}
+
+		s.loadedMu.Lock()
+		_, hasExp := s.loaded[runnerExp.modelKey]
+		_, hasA := s.loaded[runnerA.modelKey]
+		_, hasB := s.loaded[schedulerModelKey(scB.req.model)]
+		s.loadedMu.Unlock()
+		require.False(t, hasExp, "expired runner must not remain in loaded map")
+		require.True(t, hasA, "model A must remain loaded")
+		require.True(t, hasB, "model B must be loaded")
+	})
+
+	t.Run("concurrent requests for same unloaded model never duplicate load", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		s.getGpuFn = getGpuFn
+		s.getSystemInfoFn = getSystemInfoFn
+
+		var spawnCount atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		sc := newScenarioRequest(t, ctx, "shared-model", 100*format.MebiByte, &api.Duration{Duration: time.Minute}, nil)
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			if spawnCount.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return sc.srv, nil
+		}
+		s.Run(ctx)
+
+		const callers = 4
+		var wg sync.WaitGroup
+		results := make([]*runnerRef, callers)
+		errs := make([]error, callers)
+		reqCancels := make([]context.CancelFunc, callers)
+		for i := range callers {
+			rctx, rcancel := context.WithCancel(ctx)
+			reqCancels[i] = rcancel
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				ch, ech := s.getRunner(rctx, sc.req.model, sc.req.opts, sc.req.sessionDuration, false, false, nil)
+				select {
+				case r := <-ch:
+					results[idx] = r
+				case e := <-ech:
+					errs[idx] = e
+				case <-ctx.Done():
+					errs[idx] = ctx.Err()
+				}
+			}(i)
+		}
+		defer func() {
+			for _, c := range reqCancels {
+				c()
+			}
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first load did not start")
+		}
+		// Give remaining goroutines time to enqueue while first load is in flight.
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		require.Equal(t, int32(1), spawnCount.Load(), "same unloaded model must only spawn once")
+		for i := range callers {
+			require.NoError(t, errs[i])
+			require.Same(t, results[0], results[i], "all concurrent callers must share the single loaded runner")
+		}
+	})
+
+	t.Run("cancellation during slow load cleans up and allows subsequent loads", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		s.getGpuFn = getGpuFn
+		s.getSystemInfoFn = getSystemInfoFn
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		scCancel := newScenarioRequest(t, ctx, "canceled-model", 100*format.MebiByte, &api.Duration{Duration: time.Minute}, nil)
+		scNext := newScenarioRequest(t, ctx, "next-model", 100*format.MebiByte, &api.Duration{Duration: time.Minute}, nil)
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			if model == scCancel.req.model.ModelPath {
+				close(started)
+				<-release
+				return scCancel.srv, nil
+			}
+			return scNext.srv, nil
+		}
+		s.Run(ctx)
+
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		ch1, err1 := s.getRunner(reqCtx, scCancel.req.model, scCancel.req.opts, scCancel.req.sessionDuration, false, false, nil)
+		<-started
+		reqCancel()
+		close(release)
+
+		select {
+		case <-ch1:
+		case err := <-err1:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled load did not settle")
+		}
+
+		// Subsequent load must succeed cleanly with no wedged lock or activeLoading leak.
+		req2Ctx, req2Cancel := context.WithCancel(ctx)
+		defer req2Cancel()
+		ch2, err2 := s.getRunner(req2Ctx, scNext.req.model, scNext.req.opts, scNext.req.sessionDuration, false, false, nil)
+		select {
+		case got := <-ch2:
+			require.Equal(t, scNext.req.model.ModelPath, got.modelPath)
+		case err := <-err2:
+			t.Fatalf("subsequent load failed: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("subsequent load deadlocked after canceled load")
+		}
+	})
+
+	t.Run("shutdown concurrent with failing load has no data race or deadlock", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		s.getGpuFn = getGpuFn
+		s.getSystemInfoFn = getSystemInfoFn
+
+		sc := newScenarioRequest(t, ctx, "failing-model", 100*format.MebiByte, &api.Duration{Duration: time.Minute}, nil)
+		sc.srv.loadErr = errors.New("simulated load failure")
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			return sc.srv, nil
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.load(sc.req, getSystemInfoFn(), getGpuFn(ctx, nil), false)
+		}()
+		s.unloadAllRunners()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("load deadlocked with unloadAllRunners")
+		}
+	})
+
+	t.Run("unloadAllRunners during in-flight newServerFn closes runner and prevents orphan leak", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		s := InitScheduler(ctx)
+		s.waitForRecovery = 10 * time.Millisecond
+		s.getGpuFn = getGpuFn
+		s.getSystemInfoFn = getSystemInfoFn
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		sc := newScenarioRequest(t, ctx, "shutdown-during-spawn", 100*format.MebiByte, &api.Duration{Duration: time.Minute}, nil)
+		s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			close(started)
+			<-release
+			return sc.srv, nil
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.load(sc.req, getSystemInfoFn(), getGpuFn(ctx, nil), false)
+		}()
+
+		<-started
+		// Shutdown runs while newServerFn is still in flight (loadedMu unlocked).
+		s.unloadAllRunners()
+		close(release)
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("load did not finish after shutdown during spawn")
+		}
+		select {
+		case err := <-sc.req.errCh:
+			require.ErrorIs(t, err, context.Canceled)
+		default:
+			t.Fatal("expected context.Canceled on req.errCh")
+		}
+		require.True(t, sc.srv.closeCalled.Load(), "newly created server must be closed immediately when unloadAllRunners ran during spawn")
+		s.loadedMu.Lock()
+		require.Nil(t, s.activeLoading, "activeLoading must not retain server after shutdown")
+		require.Empty(t, s.loaded, "loaded map must remain empty after shutdown")
+		s.loadedMu.Unlock()
+	})
+}
+
+func BenchmarkSchedLoadedMmapModelSize(b *testing.B) {
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b.Cleanup(func() { slog.SetDefault(prev) })
+
+	s := InitScheduler(b.Context())
+	r1 := &runnerRef{modelKey: "m1", totalSize: 512 * format.MebiByte}
+	r1.model.Store(&Model{Name: "m1"})
+	r2 := &runnerRef{modelKey: "m2", totalSize: 2 * format.GigaByte}
+	r2.model.Store(&Model{Name: "m2"})
+	s.loaded["m1"] = r1
+	s.loaded["m2"] = r2
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.loadedMmapModelSize()
+	}
 }

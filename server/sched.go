@@ -73,6 +73,7 @@ type Scheduler struct {
 	// happen in parallel
 	activeLoading llm.LlamaServer
 	loaded        map[string]*runnerRef
+	unloadGen     uint64
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
 	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
@@ -578,6 +579,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 	s.loadedMu.Lock()
 	llama := s.activeLoading
+	unloadGen := s.unloadGen
+	s.loadedMu.Unlock()
+
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
@@ -590,7 +594,6 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if loadErr != nil {
 				slog.Info("failed to load model metadata", "model", req.model.ModelPath, "error", loadErr)
 				req.errCh <- loadErr
-				s.loadedMu.Unlock()
 				return false
 			}
 
@@ -608,7 +611,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			// Pre-flight check: estimate whether the model fits in remaining memory.
 			// llama-server auto-detects layers based on available VRAM, so if
 			// we predict it won't fit, evict before spawning.
-			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
+			s.loadedMu.Lock()
+			hasLoaded := len(s.loaded) > 0
+			s.loadedMu.Unlock()
+			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && hasLoaded && len(loadGpus) > 0 {
 				freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 				// Use 80% of free memory as threshold to leave headroom.
 				if predictedForLoad > freeMemory*80/100 {
@@ -620,7 +626,6 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 						"gpu_free", format.HumanBytes2(gpuFreeMemory),
 						"system_free", format.HumanBytes2(systemInfo.FreeMemory),
 						"system_limited", systemLimited)
-					s.loadedMu.Unlock()
 					return true
 				}
 				slog.Info("llama-server model fits alongside existing models",
@@ -635,6 +640,11 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
 
+			if err := req.ctx.Err(); err != nil {
+				req.errCh <- err
+				return false
+			}
+
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
@@ -647,28 +657,41 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				}
 			}
 		} else {
+			if err := req.ctx.Err(); err != nil {
+				req.errCh <- err
+				return false
+			}
 			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
 		}
 		if err != nil {
 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
 			req.errCh <- err
-			s.loadedMu.Unlock()
 			return false
 		}
 
+		s.loadedMu.Lock()
+		if s.unloadGen != unloadGen || req.ctx.Err() != nil {
+			s.loadedMu.Unlock()
+			llama.Close()
+			if err := req.ctx.Err(); err != nil {
+				req.errCh <- err
+			} else {
+				req.errCh <- context.Canceled
+			}
+			return false
+		}
 		s.activeLoading = llama
+		s.loadedMu.Unlock()
 		s.pruneCache()
 	} else {
 		wantPath := req.model.ModelPath
 		if wantPath == "" {
 			wantPath = req.model.ShortName
 		}
-		if s.activeLoading.ModelPath() != wantPath {
-			panic(fmt.Errorf("attempting to load different model after eviction (original %v new %v)", s.activeLoading.ModelPath(), wantPath))
+		if llama.ModelPath() != wantPath {
+			panic(fmt.Errorf("attempting to load different model after eviction (original %v new %v)", llama.ModelPath(), wantPath))
 		}
 	}
-
-	s.loadedMu.Unlock()
 
 	systemTotalMemory := systemInfo.TotalMemory
 	systemFreeMemory := systemInfo.FreeMemory
@@ -693,8 +716,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
-				s.activeLoading.Close()
-				s.activeLoading = nil
+				s.closeActiveLoading()
 				req.errCh <- err
 				return false
 			}
@@ -702,8 +724,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 
 		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
-		s.activeLoading.Close()
-		s.activeLoading = nil
+		s.closeActiveLoading()
 
 		s.loadedMu.Lock()
 		loadedCount := len(s.loaded)
@@ -798,6 +819,14 @@ iGPUScan:
 		oldRunner.refMu.Unlock()
 	}
 	s.loadedMu.Lock()
+	if s.unloadGen != unloadGen {
+		s.activeLoading = nil
+		s.loadedMu.Unlock()
+		runner.refMu.Unlock()
+		llama.Close()
+		req.errCh <- context.Canceled
+		return false
+	}
 	s.activeLoading = nil
 	s.loaded[runner.modelKey] = runner
 	slog.Info("loaded runners", "count", len(s.loaded))
@@ -1254,9 +1283,19 @@ func allDevicesLibrary(gpus []ml.DeviceInfo, library string) bool {
 	return true
 }
 
+func (s *Scheduler) closeActiveLoading() {
+	s.loadedMu.Lock()
+	loading := s.activeLoading
+	s.activeLoading = nil
+	s.loadedMu.Unlock()
+	if loading != nil {
+		loading.Close()
+	}
+}
+
 func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) {
 	modelSize := modelFileSize(req.model.modelPaths()...)
-	loadedMmapSize := s.loadedMmapModelSizeLocked()
+	loadedMmapSize := s.loadedMmapModelSize()
 	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
 	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
@@ -1331,14 +1370,23 @@ func modelFileSize(paths ...string) uint64 {
 	return size
 }
 
-func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
-	var total uint64
+func (s *Scheduler) loadedMmapModelSize() uint64 {
+	s.loadedMu.Lock()
+	runners := make([]*runnerRef, 0, len(s.loaded))
 	for _, r := range s.loaded {
-		if !runnerUsesMmap(r) {
-			continue
-		}
+		runners = append(runners, r)
+	}
+	s.loadedMu.Unlock()
+
+	var total uint64
+	for _, r := range runners {
+		r.refMu.Lock()
+		usesMmap := runnerUsesMmap(r)
 		m := r.model.Load()
-		if m == nil {
+		totalSize := r.totalSize
+		r.refMu.Unlock()
+
+		if !usesMmap || m == nil {
 			continue
 		}
 		if m.IsMLX() {
@@ -1349,7 +1397,7 @@ func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 		if size := modelFileSize(m.modelPaths()...); size > 0 {
 			total += size
 		} else {
-			total += r.totalSize
+			total += totalSize
 		}
 	}
 	return total
@@ -1781,6 +1829,7 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 
 func (s *Scheduler) unloadAllRunners() {
 	s.loadedMu.Lock()
+	s.unloadGen++
 	runners := make([]llm.LlamaServer, 0, len(s.loaded)+1)
 	if s.activeLoading != nil {
 		slog.Debug("shutting down currently loading runner")
