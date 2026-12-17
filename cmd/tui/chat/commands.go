@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
 )
 
 type Command struct {
@@ -58,6 +59,7 @@ func (c Catalog) help() string {
 // Local handlers only see values captured on the event loop.
 type Snapshot struct {
 	Preferences
+	Request                       *api.ChatRequest
 	Width                         int
 	Model, Reviewer, Effort, Help string
 	Mode, EffectiveMode           agent.ApprovalMode
@@ -211,6 +213,9 @@ func (m *chatModel) dispatch(in Input, fromComposer bool) tea.Cmd {
 func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cmd {
 	snapshot := m.state.Snapshot()
 	snapshot.Width = m.layout.width
+	if m.turn != nil {
+		snapshot.Request = m.turn.request
+	}
 	if m.pendingEffort != "" {
 		snapshot.Effort = m.pendingEffort
 	}
@@ -230,7 +235,7 @@ func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cm
 		print = m.transcript.commandText(result.Text, m.layout)
 		if m.transcript.live.screen == liveReader && result.Action == nil {
 			name, _ := SplitCommand(text)
-			m.overlay.page = commandPage(name, result.Text)
+			m.transcript.page = commandPage(name, result.Text)
 		}
 	}
 	if result.Action != nil {

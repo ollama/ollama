@@ -25,6 +25,7 @@ type transcript struct {
 	history         *historyView
 	wordWrap        bool
 	toolView        *toolViewer
+	page            *textPage
 	committed       []string
 	tmux            bool
 	recent          []string
@@ -65,7 +66,7 @@ func (m *transcript) commit(l layout, text string) tea.Cmd {
 
 // Bubble Tea discards Println on the alternate screen.
 func (m *transcript) printCommitted() tea.Cmd {
-	if m.toolView != nil || m.live.screen != liveInline || len(m.committed) == 0 {
+	if m.reading() || m.live.screen != liveInline || len(m.committed) == 0 {
 		return nil
 	}
 	text := strings.Join(m.committed, "\n")
@@ -146,14 +147,14 @@ func (m *transcript) reflow(s State, l layout) tea.Cmd {
 	}
 	if len(lines) > max(1, l.height-4) {
 		m.live.screen = liveReader
-		if m.toolView == nil {
+		if !m.reading() {
 			return enterReader()
 		}
 	} else if m.tmux && m.live.screen == liveInline && len(lines) > 0 {
 		// tmux may push even one unfinished line into scrollback before
 		// SIGWINCH. Isolate it until commit, leaving mouse tracking off.
 		m.live.screen = livePreview
-		if m.toolView == nil {
+		if !m.reading() {
 			return tea.EnterAltScreen
 		}
 	}
@@ -190,7 +191,7 @@ func (m *transcript) flush(s State, l layout) tea.Cmd {
 	m.live.answer, m.live.thinking = "", ""
 	m.live.scroll = 0
 	var leave tea.Cmd
-	if m.toolView == nil {
+	if !m.reading() {
 		switch m.live.screen {
 		case liveReader:
 			leave = leaveReader()

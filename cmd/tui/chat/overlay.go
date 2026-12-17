@@ -14,7 +14,6 @@ import (
 
 type overlay struct {
 	approval *approvalPrompt
-	page     *textPage
 	picker   *tui.SelectorModel
 	command  string
 }
@@ -33,7 +32,7 @@ func (p SystemPrompt) apply(m *chatModel) tea.Cmd {
 	if text == "" {
 		text = "No system prompt"
 	}
-	return m.overlay.openReader("System prompt", "Current system instructions", func(width int) []string {
+	return m.openPage("System prompt", "Current system instructions", func(width int) []string {
 		return strings.Split(ansi.Wrap(text, width, ""), "\n")
 	})
 }
@@ -46,15 +45,43 @@ type Preview struct {
 func (p Preview) apply(m *chatModel) tea.Cmd {
 	p.Request.Messages = m.state.displayMessages(p.Request.Messages)
 	debug := &chatPromptDebug{request: p.Request, tokens: p.Estimate, window: m.state.Context}
-	return m.overlay.openReader("Prompt", "Request preview", debug.promptDebugLines)
+	return m.openPage("Prompt", "Request preview", debug.promptDebugLines)
 }
 
-func (o *overlay) openReader(title, subtitle string, lines func(int) []string) tea.Cmd {
-	if o.fullscreen() {
+func (m *chatModel) openPage(title, subtitle string, lines func(int) []string) tea.Cmd {
+	if m.overlay.picker != nil || m.overlay.approval != nil || m.transcript.reading() {
 		return nil
 	}
-	o.page = &textPage{title: title, subtitle: subtitle, lines: lines, alternate: true}
+	m.transcript.page = &textPage{title: title, subtitle: subtitle, lines: lines}
+	return m.transcript.enterReader()
+}
+
+func (t *transcript) reading() bool {
+	return t.toolView != nil || t.page != nil
+}
+
+func (t *transcript) enterReader() tea.Cmd {
+	switch t.live.screen {
+	case liveReader:
+		return nil
+	case livePreview:
+		return tea.EnableMouseCellMotion
+	}
 	return enterReader()
+}
+
+func (t *transcript) closeReader() tea.Cmd {
+	if !t.reading() {
+		return nil
+	}
+	t.toolView, t.page = nil, nil
+	switch t.live.screen {
+	case liveReader:
+		return nil
+	case livePreview:
+		return tea.DisableMouse
+	}
+	return tea.Sequence(leaveReader(), t.printCommitted())
 }
 
 type Picker struct {
@@ -64,7 +91,7 @@ type Picker struct {
 }
 
 func (p Picker) apply(m *chatModel) tea.Cmd {
-	if m.overlay.fullscreen() {
+	if m.overlay.picker != nil || m.transcript.reading() {
 		return nil
 	}
 	picker := tui.NewModelSelectorModel(p.Title, p.Items, p.Current, "")
@@ -78,31 +105,7 @@ func (p Picker) apply(m *chatModel) tea.Cmd {
 	}
 }
 
-func (o *overlay) fullscreen() bool {
-	return o.picker != nil || o.page != nil
-}
-
-func (o *overlay) view(l layout) string {
-	if o.page != nil {
-		return o.page.render(l)
-	}
-	return o.picker.RenderCompactContent(max(2, min(9, l.height-6)))
-}
-
-func (o *overlay) key(k tea.KeyMsg, l layout) (string, tea.Cmd) {
-	if o.page != nil {
-		switch k.Type {
-		case tea.KeyEsc, tea.KeyCtrlC, tea.KeyEnter:
-			alternate := o.page.alternate
-			o.page = nil
-			if alternate {
-				return "", leaveReader()
-			}
-		default:
-			o.page.key(k, l)
-		}
-		return "", nil
-	}
+func (o *overlay) pickerKey(k tea.KeyMsg) string {
 	switch k.String() {
 	case "esc", "ctrl+c":
 		*o = overlay{}
@@ -114,12 +117,12 @@ func (o *overlay) key(k tea.KeyMsg, l layout) (string, tea.Cmd) {
 			}
 			command := o.command + " " + arg
 			*o = overlay{}
-			return command, nil
+			return command
 		}
 	default:
 		o.picker.UpdateNavigation(k)
 	}
-	return "", nil
+	return ""
 }
 
 // A home-folder confirmation has no grantable scope. It must always get
@@ -149,7 +152,6 @@ type textPage struct {
 	title, subtitle string
 	lines           func(width int) []string
 	scroll          int
-	alternate       bool
 }
 
 func commandPage(name, text string) *textPage {

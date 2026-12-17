@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
 )
 
 type approvalMsg struct {
@@ -25,7 +26,8 @@ type doneMsg struct {
 }
 
 type turn struct {
-	permissionsEdited bool            // Owned by the event loop.
+	permissionsEdited bool // Owned by the event loop.
+	request           *api.ChatRequest
 	parent            context.Context //nolint:containedctx // The UI drains final outcomes until the program exits.
 	ctx               context.Context //nolint:containedctx // Esc cancels only this worker and its in-flight approval.
 	cancel            context.CancelFunc
@@ -64,6 +66,10 @@ func (t *turn) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (a
 
 func (t *turn) ReportReviewer(ctx context.Context, reviewer string, window int) error {
 	return t.send(ctx, reviewerMsg{reviewer: reviewer, window: window})
+}
+
+func (t *turn) ReportRequest(ctx context.Context, req api.ChatRequest) error {
+	return t.send(ctx, req)
 }
 
 // Esc cancels the worker. Keep draining on the parent context until doneMsg arrives.

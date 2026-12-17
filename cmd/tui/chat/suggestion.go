@@ -19,8 +19,8 @@ type (
 
 func (m *chatModel) canSuggest() bool {
 	return m.turn == nil && m.armedKey == "" && len(m.composer.input) == 0 &&
-		!m.overlay.fullscreen() && m.overlay.approval == nil &&
-		m.transcript.toolView == nil && m.transcript.history == nil
+		m.overlay.picker == nil && m.overlay.approval == nil &&
+		!m.transcript.reading() && m.transcript.history == nil
 }
 
 func (m *chatModel) requestSuggestion(generate Suggest) tea.Cmd {

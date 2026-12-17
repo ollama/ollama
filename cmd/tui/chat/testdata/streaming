@@ -40,6 +40,7 @@ COPY_CODE = 'func example() {\n    println("a long line of code that extends wel
 COPY_COMMAND = "go test -count=1 -run TestTaskToolsAndWorkspacePromptAreOptIn -v ./cmd"
 LONG_COMMAND = "printf '%s\\n' " + " ".join(f"row-{i:02d}" for i in range(40)) + " LAST-ARG"
 finish_viewport, viewer_burst, viewer_approval, check_finished = (threading.Event() for _ in range(4))
+request_tool, finish_preview, preview_done = (threading.Event() for _ in range(3))
 
 
 class Model(BaseHTTPRequestHandler):
@@ -184,6 +185,17 @@ class Model(BaseHTTPRequestHandler):
                 self.wfile.write(delta(content=answer))
                 if not finish_copy.wait(20):
                     return
+            elif prompt == "Inspect the active request":
+                if messages[-1]["role"] == "tool":
+                    self.wfile.write(delta(content="Received the tool result."))
+                    if not finish_preview.wait(20):
+                        return
+                    self.wfile.write(delta(content=" Done inspecting."))
+                else:
+                    self.wfile.write(delta(thinking="PRIVATE-REASONING", content="Checking the project."))
+                    if not request_tool.wait(20):
+                        return
+                    self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": "printf preview-ok"}}}]))
             elif prompt == "Inspect long call" and messages[-1]["role"] != "tool":
                 self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": LONG_COMMAND}}}]))
             elif prompt == "Wait here":
@@ -224,6 +236,8 @@ class Model(BaseHTTPRequestHandler):
                   "prompt_eval_duration": 600_000_000, "eval_duration": 300_000_000})
             if prompt == "Run the check" and messages[-1]["role"] == "tool":
                 check_finished.set()
+            if prompt == "Inspect the active request" and messages[-1]["role"] == "tool":
+                preview_done.set()
         else:
             send({})
 
@@ -861,7 +875,48 @@ def run(server, root, binary, screens):
         history = tm("capture-pane", "-p", "-S", "-")
         assert "You are Ollama" not in history and "migration steps" not in history, history
         assert history.count("Finished Check this release") == 1, history
+
+        (project / "AGENTS.md").write_text("Use the instructions from launch.")
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--hidethinking", "--permission-mode", "ask"]))
+        tm("resize-window", "-x", "124", "-y", "54")
+        resized("54-ready", 124, "writer:cloud")
+        send("Inspect the active request")
+        screen("54-live", "Checking the project.", "esc stop")
+        (project / "AGENTS.md").write_text("Updated after the request started.")
+        send("/system off")
+        screen("54-toggle-blocked", "│ /system off", "after this response", "esc stop")
+        tm("send-keys", "C-u")
+        send("/system")
+        screen("54-system", "System prompt", "Use the instructions from launch.", "enter/esc close", editor=False,
+               absent=("Updated after", "PRIVATE-REASONING"))
+        tm("send-keys", "Escape")
+        screen("54-system-back", "Checking the project.", "esc stop", "Message Ollama")
+        send("/prompt")
+        screen("54-prompt", "Request preview", "Inspect the active request", "Use the instructions from launch.", "Tools",
+               editor=False, absent=("Updated after", "Checking the project.", "PRIVATE-REASONING"))
+        request_tool.set()
+        screen("54-approval", "Allow this action?", "printf preview-ok", absent=("Request preview", "PRIVATE-REASONING"))
+        tm("send-keys", "Enter")
+        screen("54-next-round", "Received the tool result.", "esc stop")
+        send("/prompt")
+        screen("54-next-request", "Request preview", "Inspect the active request", "Checking the project.", "tool result:", "preview-ok",
+               editor=False, absent=("Received the tool result.", "PRIVATE-REASONING"))
+        finish_preview.set()
+        assert preview_done.wait(5), "server did not finish behind the preview"
+        tm("resize-window", "-x", "82", "-y", "18")
+        tm("send-keys", "End")
+        screen("54-finished", "Request preview", "Full text to write.", "enter/esc close", editor=False)
+        tm("send-keys", "Enter")
+        resized("54-return", 82, "Received the tool result. Done inspecting.", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("Checking the project.") == history.count("Done inspecting.") == 1, history
+        assert "PRIVATE-REASONING" not in history and "Request preview" not in history, history
+        assert tm("display-message", "-p", "#{alternate_on}").strip() == "0"
+        send("/system")
+        screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
     finally:
+        request_tool.set()
+        finish_preview.set()
         finish_hello.set()
         finish_copy.set()
         (project / "ready").touch()

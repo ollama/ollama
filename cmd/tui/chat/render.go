@@ -28,8 +28,11 @@ func (m *chatModel) View() string {
 
 func (m *chatModel) view() string {
 	l := m.layout
-	if m.overlay.fullscreen() {
-		return m.overlay.view(l)
+	if picker := m.overlay.picker; picker != nil {
+		return picker.RenderCompactContent(max(2, min(9, l.height-6)))
+	}
+	if p := m.transcript.page; p != nil {
+		return p.render(l)
 	}
 	if v := m.transcript.toolView; v != nil {
 		return v.view(l)

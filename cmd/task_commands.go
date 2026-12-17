@@ -56,10 +56,13 @@ func (t *taskSession) commandPrompt(context.Context, string, string) (reply chat
 		return reply, errors.New("confirm home folder access first")
 	}
 	session, opts := t.core()
-	req := session.ChatRequest(opts, opts.Messages)
-	estimate := agent.NewPromptBudget(t.window, 0, opts.SystemPrompt, req.Tools, opts.Format).Estimate(opts.Messages)
-	reply.Action = chatui.Preview{Request: req, Estimate: estimate}
+	reply.Action = requestPreview(session.ChatRequest(opts, opts.Messages))
 	return reply, nil
+}
+
+func requestPreview(req api.ChatRequest) chatui.Preview {
+	budget := agent.NewPromptBudget(0, 0, "", req.Tools, string(req.Format))
+	return chatui.Preview{Request: req, Estimate: budget.Estimate(req.Messages)}
 }
 
 func (t *taskSession) thinkingArguments() []string {

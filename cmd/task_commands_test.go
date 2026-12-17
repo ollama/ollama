@@ -340,6 +340,41 @@ func TestTaskPromptScreens(t *testing.T) {
 	}
 }
 
+func TestTaskLivePromptCommands(t *testing.T) {
+	s := taskSession{info: &api.ShowResponse{}}
+	s.opts.System = "idle instructions"
+	commands := s.state().Commands
+	active := chatui.Snapshot{Request: &api.ChatRequest{
+		Model: "writer", Messages: []api.Message{{Role: "system", Content: "sent instructions"}, {Role: "user", Content: "current question"}},
+	}}
+	for _, name := range []string{"/system", "/prompt"} {
+		local, ok := commands.Resolve(name).(chatui.Local)
+		if !ok || local.WhenIdle == nil {
+			t.Fatalf("%s should inspect locally during a run and use the session while idle", name)
+		}
+		if _, ok := local.Run(chatui.Snapshot{}).Action.(chatui.Notice); !ok {
+			t.Fatalf("%s showed a stale preview without an active request", name)
+		}
+		result := local.Run(active)
+		if name == "/system" {
+			if result.Action != chatui.SystemPrompt("sent instructions") {
+				t.Fatalf("live system prompt = %+v", result)
+			}
+		} else if p, ok := result.Action.(chatui.Preview); !ok || p.Estimate <= 0 || len(p.Request.Messages) != 2 || p.Request.Messages[1].Content != "current question" {
+			t.Fatalf("live request = %+v", result)
+		}
+	}
+	plain := chatui.Snapshot{Request: &api.ChatRequest{Messages: active.Request.Messages[1:]}}
+	if cmd := commands.Resolve("/system").(chatui.Local); cmd.Run(plain).Action != chatui.SystemPrompt("") {
+		t.Fatal("plain chat displayed a user message or idle instructions as the system prompt")
+	}
+	for _, name := range []string{"/system on", "/system off"} {
+		if _, ok := commands.Resolve(name).(chatui.Work); !ok {
+			t.Fatalf("%s must wait until idle", name)
+		}
+	}
+}
+
 func TestTaskCommandCatalog(t *testing.T) {
 	s := taskSession{info: &api.ShowResponse{}}
 	help, err := executeTask(t.Context(), &s, "/?")
@@ -387,6 +422,10 @@ func executeTask(ctx context.Context, s *taskSession, text string) (chatui.Reply
 	in := chatui.Input{Text: text}
 	switch invocation := state.Commands.Resolve(text).(type) {
 	case chatui.Local:
+		if invocation.WhenIdle != nil {
+			in.Command = *invocation.WhenIdle
+			break
+		}
 		view := chatui.State{SessionState: state}
 		return chatui.Reply{State: state, Result: invocation.Run(view.Snapshot())}, nil
 	default:

@@ -66,8 +66,8 @@ func (t *taskSession) commands() chatui.Catalog {
 			return chatui.ThinkingSettings(name, arg, efforts)
 		}},
 		{Name: "/tools", Description: "Toggle tools", Arguments: []string{"on", "off"}, Resolve: work(t.commandTools)},
-		{Name: "/system", Description: "Show or toggle the built-in prompt", Arguments: []string{"on", "off"}, Resolve: work(t.commandSystem)},
-		{Name: "/prompt", Description: "Inspect the request and tools", Resolve: withoutArgs(work(t.commandPrompt))},
+		{Name: "/system", Description: "Show or toggle the built-in prompt", Arguments: []string{"on", "off"}, Resolve: inspectRequest(t.commandSystem)},
+		{Name: "/prompt", Description: "Inspect the request and tools", Resolve: withoutArgs(inspectRequest(t.commandPrompt))},
 		{Name: "/copy", Description: "Copy the last answer", Resolve: withoutArgs(func(_, _ string) chatui.Invocation { return localAction(chatui.CopyAnswer{}) })},
 		{Name: "/save", Description: "Save this conversation as a model", Resolve: work(t.commandSave)},
 		{Name: "/load", Description: "Load a saved conversation", Resolve: model},
@@ -83,6 +83,30 @@ func (t *taskSession) commands() chatui.Catalog {
 		{Name: "/bye", Aliases: []string{"/exit", "/quit"}, Description: "Exit Ollama", Resolve: withoutArgs(func(_, _ string) chatui.Invocation {
 			return chatui.Local{IdleOnly: true, Run: func(chatui.Snapshot) chatui.Result { return chatui.Result{Action: chatui.Exit{}} }}
 		})},
+	}
+}
+
+func inspectRequest(handler taskHandler) taskResolver {
+	return func(name, arg string) chatui.Invocation {
+		idle := chatui.Work{Run: func(ctx context.Context) (chatui.Result, error) {
+			return handler(ctx, name, arg)
+		}}
+		if arg != "" {
+			return idle
+		}
+		return chatui.Local{WhenIdle: &idle, Run: func(s chatui.Snapshot) chatui.Result {
+			if s.Request == nil {
+				return chatui.Result{Action: chatui.Notice("No active model request")}
+			}
+			if name == "/system" {
+				var system string
+				if messages := s.Request.Messages; len(messages) > 0 && messages[0].Role == "system" {
+					system = messages[0].Content
+				}
+				return chatui.Result{Action: chatui.SystemPrompt(system)}
+			}
+			return chatui.Result{Action: requestPreview(*s.Request)}
+		}}
 	}
 }
 

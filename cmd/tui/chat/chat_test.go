@@ -491,7 +491,7 @@ func TestHiddenThinkingStaysPrivateWhenExpanded(t *testing.T) {
 	}
 	m.transcript.event(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "private"}}, m.state, m.layout)
 	m.Update(doneMsg{reply: Reply{State: state.SessionState, Result: Result{Action: Preview{Request: api.ChatRequest{Messages: msgs}}}}})
-	if strings.Contains(strings.Join(m.overlay.page.lines(80), "\n"), "private") || msgs[0].Thinking != "private" {
+	if strings.Contains(strings.Join(m.transcript.page.lines(80), "\n"), "private") || msgs[0].Thinking != "private" {
 		t.Fatal("request display exposed thinking or mutated the model's messages")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
@@ -751,7 +751,7 @@ func TestCatalogAdditionDuringTurn(t *testing.T) {
 		t.Fatal("alias did not show the snapshot result while overflowed")
 	}
 	m.Update(approvalMsg{answer: make(chan agent.Approval, 1)})
-	if m.overlay.page != nil || m.overlay.approval == nil || !strings.Contains(m.View(), "Allow this action?") {
+	if m.transcript.page != nil || m.overlay.approval == nil || !strings.Contains(m.View(), "Allow this action?") {
 		t.Fatal("command output concealed a new approval")
 	}
 	m.Update(doneMsg{reply: Reply{State: m.state.SessionState}})

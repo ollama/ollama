@@ -527,6 +527,22 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 	return p.PromptApproval(ctx, req)
 }
 
+type requestReporter interface {
+	ReportRequest(context.Context, api.ChatRequest) error
+}
+
+type previewClient struct {
+	agent.ChatClient
+	reporter requestReporter
+}
+
+func (c previewClient) Chat(ctx context.Context, req *api.ChatRequest, fn api.ChatResponseFunc) error {
+	if err := c.reporter.ReportRequest(ctx, *req); err != nil {
+		return err
+	}
+	return c.ChatClient.Chat(ctx, req, fn)
+}
+
 func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.EventSink, human agent.ApprovalPrompter, skill string) error {
 	if t.enabled() && t.homePending {
 		if human == nil {
@@ -553,6 +569,10 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 		in.Images = append(in.Images, imgs...)
 	}
 	s, options := t.core()
+	// Only the conversation client participates. Review and compaction have private prompts.
+	if reporter, ok := sink.(requestReporter); ok {
+		s.Client = previewClient{ChatClient: s.Client, reporter: reporter}
+	}
 	options.SkillName = skill
 	user := api.Message{Role: "user", Content: in.Text, Images: in.Images}
 	options.NewMessages = []api.Message{user}

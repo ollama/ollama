@@ -46,24 +46,10 @@ func (m *chatModel) openToolView() tea.Cmd {
 	m.notice = ""
 	t.toolView = v
 	v.reflow(m.layout)
-	if fromHistory || t.live.screen == liveReader {
+	if fromHistory {
 		return nil
 	}
-	return enterReader()
-}
-
-func (m *transcript) closeToolView() tea.Cmd {
-	if m.toolView == nil {
-		return nil
-	}
-	m.toolView = nil
-	if m.live.screen == liveReader {
-		return nil
-	}
-	if m.live.screen == livePreview {
-		return tea.DisableMouse
-	}
-	return tea.Sequence(leaveReader(), m.printCommitted())
+	return t.enterReader()
 }
 
 func (v *toolViewer) reflow(l layout) {
@@ -111,7 +97,7 @@ func (m *chatModel) toolViewKey(k tea.KeyMsg) tea.Cmd {
 	l := m.layout
 	switch k.String() {
 	case "esc", "ctrl+o", "ctrl+c":
-		return m.transcript.closeToolView()
+		return m.transcript.closeReader()
 	case "up", "ctrl+p":
 		v.move(-1, l)
 	case "down", "ctrl+n":

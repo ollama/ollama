@@ -213,13 +213,16 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.scrollWheel(v)
 	case tea.KeyMsg:
 		return m, m.key(v)
+	case api.ChatRequest:
+		m.turn.request = &v
+		return m, m.turn.wait()
 	case reviewerMsg:
 		m.state.Reviewer, m.state.Context = v.reviewer, v.window
 		m.state.ReviewerPending = false
 		return m, m.turn.wait()
 	case approvalMsg:
 		if m.turn.ctx.Err() == nil {
-			closeViewer := m.transcript.closeToolView()
+			closeViewer := m.transcript.closeReader()
 			m.overlay = overlay{approval: newApprovalPrompt(v)}
 			return m, tea.Sequence(closeViewer, m.turn.wait())
 		}
@@ -247,7 +250,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.notice = ""
 		var closeViewer, action tea.Cmd
 		if v.err == nil && v.reply.Action != nil {
-			closeViewer = m.transcript.closeToolView()
+			closeViewer = m.transcript.closeReader()
 		}
 		finish := m.transcript.finish(v.reply.Text, v.err, m.state, m.layout)
 		if v.err == nil && v.reply.Action != nil {
@@ -286,7 +289,7 @@ func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
 	default:
 		return
 	}
-	if p := m.overlay.page; p != nil {
+	if p := m.transcript.page; p != nil {
 		p.move(-delta, m.layout)
 		return
 	}
@@ -325,12 +328,19 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	if m.armedKey != "" && m.armedKey != key {
 		m.armedKey, m.notice = "", ""
 	}
-	if m.overlay.fullscreen() {
-		selected, cmd := m.overlay.key(k, m.layout)
-		if selected != "" {
+	if m.overlay.picker != nil {
+		if selected := m.overlay.pickerKey(k); selected != "" {
 			return m.dispatch(Input{Text: selected}, false)
 		}
-		return cmd
+		return nil
+	}
+	if page := m.transcript.page; page != nil {
+		switch k.Type {
+		case tea.KeyEsc, tea.KeyCtrlC, tea.KeyEnter:
+			return m.transcript.closeReader()
+		}
+		page.key(k, m.layout)
+		return nil
 	}
 	if m.transcript.toolView != nil {
 		return m.toolViewKey(k)
