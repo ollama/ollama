@@ -22,9 +22,12 @@ import (
 type Pi struct{}
 
 const (
-	piNpmPackage   = "@earendil-works/pi-coding-agent"
-	piMinVersion   = "1.5.2"
-	piOllamaSource = "git:github.com/ollama/pi-ollama"
+	piNpmPackage = "@earendil-works/pi-coding-agent"
+	piMinVersion = "1.5.2"
+	piPluginNPM  = "npm:@ollama/pi"
+	piPluginGit  = "git:github.com/ollama/pi-ollama"
+	// Match the source of the first public npm release.
+	piPluginGitFallback = piPluginGit + "@2964c03d8aadc5a8702b2b403e90953d6d499248"
 )
 
 func (p *Pi) String() string { return "Pi" }
@@ -64,7 +67,7 @@ func preparePi(req IntegrationLaunchRequest) (string, error) {
 	return bin, nil
 }
 
-// Recognize the source Launch installs even when its checkout is missing.
+// Recognize either source Launch installs even when it is missing locally.
 // Pi handles other source formats, manual extensions and project trust.
 func piPluginDeclared() bool {
 	dir := os.Getenv("PI_CODING_AGENT_DIR")
@@ -84,8 +87,12 @@ func piPluginDeclared() bool {
 		if filtered, ok := pkg.(map[string]any); ok {
 			pkg = filtered["source"]
 		}
-		if source, ok := pkg.(string); ok && (source == piOllamaSource || strings.HasPrefix(source, piOllamaSource+"@")) {
-			return true
+		if source, ok := pkg.(string); ok {
+			for _, managed := range []string{piPluginNPM, piPluginGit} {
+				if source == managed || strings.HasPrefix(source, managed+"@") {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -146,7 +153,8 @@ func configurePi(bin string, req IntegrationLaunchRequest, offline bool) error {
 	}
 	input, err := json.Marshal(map[string]any{
 		"cwd": cwd, "agentDir": os.Getenv("PI_CODING_AGENT_DIR"), "args": req.ExtraArgs,
-		"offline": offline, "configureOnly": req.ConfigureOnly, "model": strings.TrimPrefix(model, "ollama/"), "plugin": piOllamaSource,
+		"offline": offline, "configureOnly": req.ConfigureOnly, "model": strings.TrimPrefix(model, "ollama/"),
+		"npmSource": piPluginNPM, "gitFallback": piPluginGitFallback,
 	})
 	if err != nil {
 		return err
