@@ -889,18 +889,27 @@ func TestBenchmarkModel_ModelInfo(t *testing.T) {
 	}
 }
 
-func TestBenchmarkModel_VRAM(t *testing.T) {
+func TestBenchmarkModel_ExactTag(t *testing.T) {
 	fOpt := createTestFlagOptions()
+	*fOpt.models = "test-model:4b"
 
 	server := createMockOllamaServer(t, mockServerOptions{
 		chatResponses: defaultChatResponses(),
 		psResponse: &api.ProcessResponse{
 			Models: []api.ProcessModelResponse{
 				{
-					Name:     "test-model",
-					Model:    "test-model",
-					Size:     4080218931,
-					SizeVRAM: 4080218931,
+					Name:          "test-model:4b-q4",
+					Model:         "test-model:4b-q4",
+					Size:          3000000000,
+					SizeVRAM:      3000000000,
+					ContextLength: 32768,
+				},
+				{
+					Name:          "test-model:4b",
+					Model:         "test-model:4b",
+					Size:          4080218931,
+					SizeVRAM:      4080218931,
+					ContextLength: 8192,
 				},
 			},
 		},
@@ -916,9 +925,12 @@ func TestBenchmarkModel_VRAM(t *testing.T) {
 		}
 	})
 
-	// VRAM should appear in model info header
+	// Both values should come from the exact match, even when a prefix match appears first.
 	if !strings.Contains(output, "VRAM: 4080218931") {
 		t.Errorf("Expected VRAM in model info header, got: %s", output)
+	}
+	if !strings.Contains(output, "NumCtx: 8192") {
+		t.Errorf("Expected context length for test-model:4b, got: %s", output)
 	}
 }
 
@@ -2306,7 +2318,7 @@ func TestOutputModelInfo_Unknown(t *testing.T) {
 	}
 }
 
-func TestFetchMemoryUsage_PrefixMatch(t *testing.T) {
+func TestFetchRunningModelInfo_PrefixMatch(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/ps" {
@@ -2331,7 +2343,7 @@ func TestFetchMemoryUsage_PrefixMatch(t *testing.T) {
 		t.Fatalf("Failed to create client: %v", err)
 	}
 
-	size, vram := fetchMemoryUsage(t.Context(), client, "gemma3:27b")
+	size, vram, _ := fetchRunningModelInfo(t.Context(), client, "gemma3:27b")
 
 	if size != 21634043438 {
 		t.Errorf("Expected size 21634043438, got %d", size)
@@ -2341,7 +2353,7 @@ func TestFetchMemoryUsage_PrefixMatch(t *testing.T) {
 	}
 }
 
-func TestFetchMemoryUsage_CPUSpill(t *testing.T) {
+func TestFetchRunningModelInfo_CPUSpill(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/ps" {
@@ -2366,7 +2378,7 @@ func TestFetchMemoryUsage_CPUSpill(t *testing.T) {
 		t.Fatalf("Failed to create client: %v", err)
 	}
 
-	size, vram := fetchMemoryUsage(t.Context(), client, "qwen3-coder:30b-a3b-q4_K_M")
+	size, vram, _ := fetchRunningModelInfo(t.Context(), client, "qwen3-coder:30b-a3b-q4_K_M")
 
 	if size != 22000000000 {
 		t.Errorf("Expected total size 22000000000, got %d", size)

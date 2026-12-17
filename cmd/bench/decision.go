@@ -164,8 +164,7 @@ func benchmarkDecisionModel(opts flagOptions, client *api.Client, name string, c
 	measureMemory = measureMemory && *opts.keepAlive <= 0
 	if measureMemory && *opts.warmup > 0 {
 		memCtx, memCancel := context.WithTimeout(ctx, 5*time.Second)
-		info.SizeBytes, info.VRAMBytes = fetchMemoryUsage(memCtx, client, name)
-		info.NumCtx = fetchContextLength(memCtx, client, name)
+		info.SizeBytes, info.VRAMBytes, info.NumCtx = fetchRunningModelInfo(memCtx, client, name)
 		memCancel()
 	}
 	if csvOut == nil {
@@ -231,8 +230,7 @@ func benchmarkDecisionModel(opts flagOptions, client *api.Client, name string, c
 	}
 	if measureMemory && *opts.warmup == 0 {
 		memCtx, memCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		info.SizeBytes, info.VRAMBytes = fetchMemoryUsage(memCtx, client, name)
-		info.NumCtx = fetchContextLength(memCtx, client, name)
+		info.SizeBytes, info.VRAMBytes, info.NumCtx = fetchRunningModelInfo(memCtx, client, name)
 		memCancel()
 	}
 	if csvOut == nil {
