@@ -321,7 +321,7 @@ func ToToolCalls(tc []api.ToolCall) []ToolCall {
 
 		args, err := json.Marshal(tc.Function.Arguments)
 		if err != nil {
-			slog.Error("could not marshall function arguments to json", "error", err)
+			slog.Error("could not marshal function arguments to json", "error", err)
 			continue
 		}
 
