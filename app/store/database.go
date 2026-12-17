@@ -14,7 +14,7 @@ import (
 
 // currentSchemaVersion defines the current database schema version.
 // Increment this when making schema changes that require migrations.
-const currentSchemaVersion = 19
+const currentSchemaVersion = 20
 
 // database wraps the SQLite connection.
 // SQLite handles its own locking for concurrent access:
@@ -91,6 +91,7 @@ func (db *database) init() error {
 		auto_update_enabled BOOLEAN NOT NULL DEFAULT 1,
 		claude_desktop_used BOOLEAN NOT NULL DEFAULT 0,
 		codex_desktop_used BOOLEAN NOT NULL DEFAULT 0,
+		chat_settings TEXT NOT NULL DEFAULT '',
 		schema_version INTEGER NOT NULL DEFAULT %d
 	);
 
@@ -291,6 +292,11 @@ func (db *database) migrate() error {
 				return fmt.Errorf("migrate v18 to v19: %w", err)
 			}
 			version = 19
+		case 19:
+			if err := db.migrateV19ToV20(); err != nil {
+				return fmt.Errorf("migrate v19 to v20: %w", err)
+			}
+			version = 20
 		default:
 			// If we have a version we don't recognize, just set it to current
 			// This might happen during development
@@ -602,6 +608,17 @@ func (db *database) migrateV18ToV19() error {
 	return err
 }
 
+// migrateV19ToV20 keeps the chat app's own settings: its effort levels,
+// when tools ask, its folders and the kind of work.
+func (db *database) migrateV19ToV20() error {
+	_, err := db.conn.Exec(`ALTER TABLE settings ADD COLUMN chat_settings TEXT NOT NULL DEFAULT ''`)
+	if err != nil && !duplicateColumnError(err) {
+		return fmt.Errorf("add chat_settings column: %w", err)
+	}
+	_, err = db.conn.Exec(`UPDATE settings SET schema_version = 20`)
+	return err
+}
+
 // cleanupOrphanedData removes orphaned records that may exist due to the foreign key bug
 func (db *database) cleanupOrphanedData() error {
 	_, err := db.conn.Exec(`
@@ -811,15 +828,6 @@ func (db *database) saveChat(chat Chat) error {
 	return tx.Commit()
 }
 
-// updateChatBrowserState updates only the browser_state for a chat
-func (db *database) updateChatBrowserState(chatID string, state json.RawMessage) error {
-	_, err := db.conn.Exec(`UPDATE chats SET browser_state = ? WHERE id = ?`, string(state), chatID)
-	if err != nil {
-		return fmt.Errorf("update chat browser state: %w", err)
-	}
-	return nil
-}
-
 func (db *database) deleteChat(id string) error {
 	_, err := db.conn.Exec("DELETE FROM chats WHERE id = ?", id)
 	if err != nil {
@@ -829,120 +837,6 @@ func (db *database) deleteChat(id string) error {
 	_, _ = db.conn.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 
 	return nil
-}
-
-func (db *database) updateLastMessage(chatID string, msg Message) error {
-	tx, err := db.conn.Begin()
-	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
-	}
-	defer tx.Rollback()
-
-	// Get the ID of the last message
-	var messageID int64
-	err = tx.QueryRow(`
-		SELECT MAX(id) FROM messages WHERE chat_id = ?
-	`, chatID).Scan(&messageID)
-	if err != nil {
-		return fmt.Errorf("get last message id: %w", err)
-	}
-
-	query := `
-		UPDATE messages 
-		SET content = ?, thinking = ?, model_name = ?, updated_at = ?, thinking_time_start = ?, thinking_time_end = ?, tool_result = ?
-		WHERE id = ?
-	`
-
-	var thinkingTimeStart, thinkingTimeEnd sql.NullTime
-	if msg.ThinkingTimeStart != nil {
-		thinkingTimeStart = sql.NullTime{Time: *msg.ThinkingTimeStart, Valid: true}
-	}
-	if msg.ThinkingTimeEnd != nil {
-		thinkingTimeEnd = sql.NullTime{Time: *msg.ThinkingTimeEnd, Valid: true}
-	}
-
-	var modelName sql.NullString
-	if msg.Model != "" {
-		modelName = sql.NullString{String: msg.Model, Valid: true}
-	}
-
-	var toolResultJSON sql.NullString
-	if msg.ToolResult != nil {
-		resultBytes, err := json.Marshal(msg.ToolResult)
-		if err != nil {
-			return fmt.Errorf("marshal tool result: %w", err)
-		}
-		toolResultJSON = sql.NullString{String: string(resultBytes), Valid: true}
-	}
-
-	result, err := tx.Exec(query,
-		msg.Content,
-		msg.Thinking,
-		modelName,
-		msg.UpdatedAt,
-		thinkingTimeStart,
-		thinkingTimeEnd,
-		toolResultJSON,
-		messageID,
-	)
-	if err != nil {
-		return fmt.Errorf("update last message: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("get rows affected: %w", err)
-	}
-	if rowsAffected == 0 {
-		return fmt.Errorf("no message found to update")
-	}
-
-	_, err = tx.Exec("DELETE FROM attachments WHERE message_id = ?", messageID)
-	if err != nil {
-		return fmt.Errorf("delete existing attachments: %w", err)
-	}
-	for _, att := range msg.Attachments {
-		err := db.insertAttachment(tx, messageID, att)
-		if err != nil {
-			return fmt.Errorf("insert attachment: %w", err)
-		}
-	}
-
-	_, err = tx.Exec("DELETE FROM tool_calls WHERE message_id = ?", messageID)
-	if err != nil {
-		return fmt.Errorf("delete existing tool calls: %w", err)
-	}
-	for _, toolCall := range msg.ToolCalls {
-		err := db.insertToolCall(tx, messageID, toolCall)
-		if err != nil {
-			return fmt.Errorf("insert tool call: %w", err)
-		}
-	}
-
-	return tx.Commit()
-}
-
-func (db *database) appendMessage(chatID string, msg Message) error {
-	tx, err := db.conn.Begin()
-	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
-	}
-	defer tx.Rollback()
-
-	messageID, err := db.insertMessage(tx, chatID, msg)
-	if err != nil {
-		return fmt.Errorf("insert message: %w", err)
-	}
-
-	// Insert tool calls if any
-	for _, toolCall := range msg.ToolCalls {
-		err := db.insertToolCall(tx, messageID, toolCall)
-		if err != nil {
-			return fmt.Errorf("insert tool call: %w", err)
-		}
-	}
-
-	return tx.Commit()
 }
 
 func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Message, error) {
@@ -1281,6 +1175,21 @@ func (db *database) markOnboardingCompleted() error {
 	return err
 }
 
+func (db *database) getChatSettings() (string, error) {
+	var s string
+	if err := db.conn.QueryRow("SELECT chat_settings FROM settings").Scan(&s); err != nil {
+		return "", fmt.Errorf("get chat settings: %w", err)
+	}
+	return s, nil
+}
+
+func (db *database) setChatSettings(s string) error {
+	if _, err := db.conn.Exec("UPDATE settings SET chat_settings = ?", s); err != nil {
+		return fmt.Errorf("set chat settings: %w", err)
+	}
+	return nil
+}
+
 func (db *database) markCodexDesktopUsed() error {
 	_, err := db.conn.Exec(`UPDATE settings SET codex_desktop_used = 1`)
 	return err
@@ -1359,47 +1268,6 @@ func (db *database) setSchemaVersion(version int) error {
 	_, err := db.conn.Exec("UPDATE settings SET schema_version = ?", version)
 	if err != nil {
 		return fmt.Errorf("set schema version: %w", err)
-	}
-	return nil
-}
-
-func (db *database) getUser() (*User, error) {
-	var user User
-	err := db.conn.QueryRow(`
-		SELECT name, email, plan, cached_at
-		FROM users
-		LIMIT 1
-	`).Scan(&user.Name, &user.Email, &user.Plan, &user.CachedAt)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil // No user cached yet
-		}
-		return nil, fmt.Errorf("get user: %w", err)
-	}
-
-	return &user, nil
-}
-
-func (db *database) setUser(user User) error {
-	if err := db.clearUser(); err != nil {
-		return fmt.Errorf("before set: %w", err)
-	}
-
-	_, err := db.conn.Exec(`
-		INSERT INTO users (name, email, plan, cached_at)
-		VALUES (?, ?, ?, ?)
-	`, user.Name, user.Email, user.Plan, user.CachedAt)
-	if err != nil {
-		return fmt.Errorf("set user: %w", err)
-	}
-
-	return nil
-}
-
-func (db *database) clearUser() error {
-	_, err := db.conn.Exec("DELETE FROM users")
-	if err != nil {
-		return fmt.Errorf("clear user: %w", err)
 	}
 	return nil
 }

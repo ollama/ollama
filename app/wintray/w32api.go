@@ -2,110 +2,134 @@
 
 package wintray
 
-import (
-	"runtime"
-
-	"golang.org/x/sys/windows"
-)
+import "golang.org/x/sys/windows"
 
 var (
-	k32 = windows.NewLazySystemDLL("Kernel32.dll")
-	u32 = windows.NewLazySystemDLL("User32.dll")
-	s32 = windows.NewLazySystemDLL("Shell32.dll")
+	user32  = windows.NewLazySystemDLL("user32.dll")
+	shell32 = windows.NewLazySystemDLL("shell32.dll")
 
-	pCreatePopupMenu       = u32.NewProc("CreatePopupMenu")
-	pCreateWindowEx        = u32.NewProc("CreateWindowExW")
-	pDefWindowProc         = u32.NewProc("DefWindowProcW")
-	pDestroyWindow         = u32.NewProc("DestroyWindow")
-	pDispatchMessage       = u32.NewProc("DispatchMessageW")
-	pFindWindow            = u32.NewProc("FindWindowW")
-	pGetCursorPos          = u32.NewProc("GetCursorPos")
-	pGetMessage            = u32.NewProc("GetMessageW")
-	pGetModuleHandle       = k32.NewProc("GetModuleHandleW")
-	pInsertMenuItem        = u32.NewProc("InsertMenuItemW")
-	pLoadCursor            = u32.NewProc("LoadCursorW")
-	pLoadIcon              = u32.NewProc("LoadIconW")
-	pLoadImage             = u32.NewProc("LoadImageW")
-	pPostMessage           = u32.NewProc("PostMessageW")
-	pPostQuitMessage       = u32.NewProc("PostQuitMessage")
-	pRegisterClass         = u32.NewProc("RegisterClassExW")
-	pRegisterWindowMessage = u32.NewProc("RegisterWindowMessageW")
-	pSendMessage           = u32.NewProc("SendMessageW")
-	pSetForegroundWindow   = u32.NewProc("SetForegroundWindow")
-	pSetMenuInfo           = u32.NewProc("SetMenuInfo")
-	pSetMenuItemInfo       = u32.NewProc("SetMenuItemInfoW")
-	pShellNotifyIcon       = s32.NewProc("Shell_NotifyIconW")
-	pShowWindow            = u32.NewProc("ShowWindow")
-	pTrackPopupMenu        = u32.NewProc("TrackPopupMenu")
-	pTranslateMessage      = u32.NewProc("TranslateMessage")
-	pUnregisterClass       = u32.NewProc("UnregisterClassW")
-	pUpdateWindow          = u32.NewProc("UpdateWindow")
+	pAllowSetForegroundWindow     = user32.NewProc("AllowSetForegroundWindow")
+	pAppendMenu                   = user32.NewProc("AppendMenuW")
+	pCreateIconFromResourceEx     = user32.NewProc("CreateIconFromResourceEx")
+	pCreatePopupMenu              = user32.NewProc("CreatePopupMenu")
+	pCreateWindowEx               = user32.NewProc("CreateWindowExW")
+	pDefWindowProc                = user32.NewProc("DefWindowProcW")
+	pDestroyIcon                  = user32.NewProc("DestroyIcon")
+	pDestroyMenu                  = user32.NewProc("DestroyMenu")
+	pDestroyWindow                = user32.NewProc("DestroyWindow")
+	pDispatchMessage              = user32.NewProc("DispatchMessageW")
+	pFindWindow                   = user32.NewProc("FindWindowW")
+	pGetDpiForWindow              = user32.NewProc("GetDpiForWindow")
+	pGetMessage                   = user32.NewProc("GetMessageW")
+	pGetSystemMetrics             = user32.NewProc("GetSystemMetrics")
+	pGetSystemMetricsForDpi       = user32.NewProc("GetSystemMetricsForDpi")
+	pPostMessage                  = user32.NewProc("PostMessageW")
+	pPostQuitMessage              = user32.NewProc("PostQuitMessage")
+	pRegisterClassEx              = user32.NewProc("RegisterClassExW")
+	pRegisterWindowMessage        = user32.NewProc("RegisterWindowMessageW")
+	pSendMessage                  = user32.NewProc("SendMessageW")
+	pSetForegroundWindow          = user32.NewProc("SetForegroundWindow")
+	pSetMenuDefaultItem           = user32.NewProc("SetMenuDefaultItem")
+	pSetThreadDpiAwarenessContext = user32.NewProc("SetThreadDpiAwarenessContext")
+	pTrackPopupMenuEx             = user32.NewProc("TrackPopupMenuEx")
+	pTranslateMessage             = user32.NewProc("TranslateMessage")
+	pGetModuleHandle              = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetModuleHandleW")
+	pShellNotifyIcon              = shell32.NewProc("Shell_NotifyIconW")
 )
 
 const (
-	CS_HREDRAW          = 0x0002
-	CS_VREDRAW          = 0x0001
-	CW_USEDEFAULT       = 0x80000000
-	IDC_ARROW           = 32512 // Standard arrow
-	IDI_APPLICATION     = 32512
-	IMAGE_ICON          = 1          // Loads an icon
-	LR_DEFAULTSIZE      = 0x00000040 // Loads default-size icon for windows(SM_CXICON x SM_CYICON) if cx, cy are set to zero
-	LR_LOADFROMFILE     = 0x00000010 // Loads the stand-alone image from the file
-	MFS_DISABLED        = 0x00000003
-	MFT_SEPARATOR       = 0x00000800
-	MFT_STRING          = 0x00000000
-	MIIM_BITMAP         = 0x00000080
-	MIIM_FTYPE          = 0x00000100
-	MIIM_ID             = 0x00000002
-	MIIM_STATE          = 0x00000001
-	MIIM_STRING         = 0x00000040
-	MIIM_SUBMENU        = 0x00000004
-	MIM_APPLYTOSUBMENUS = 0x80000000
-	NIF_ICON            = 0x00000002
-	NIF_TIP             = 0x00000004
-	NIF_INFO            = 0x00000010
-	NIF_MESSAGE         = 0x00000001
-	SW_HIDE             = 0
-	TPM_BOTTOMALIGN     = 0x0020
-	TPM_LEFTALIGN       = 0x0000
-	TPM_RIGHTBUTTON     = 0x0002
-	WM_CLOSE            = 0x0010
-	WM_RBUTTONUP        = 0x0205
-	WM_LBUTTONUP        = 0x0202
-	WM_COMMAND          = 0x0111
-	WM_ENDSESSION       = 0x0016
-	WM_QUIT             = 0x0012
-	WM_DESTROY          = 0x0002
-	WM_MOUSEMOVE        = 0x0200
-	WM_LBUTTONDOWN      = 0x0201
-	WM_USER             = 0x0400
-	WM_COPYDATA         = 0x004A
-	WS_CAPTION          = 0x00C00000
-	WS_MAXIMIZEBOX      = 0x00010000
-	WS_MINIMIZEBOX      = 0x00020000
-	WS_OVERLAPPED       = 0x00000000
-	WS_OVERLAPPEDWINDOW = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
-	WS_SYSMENU          = 0x00080000
-	WS_THICKFRAME       = 0x00040000
-	MB_OK               = 0x00000000
-	MB_ICONINFORMATION  = 0x00000040
+	WM_NULL          = 0x0000
+	WM_DESTROY       = 0x0002
+	WM_CLOSE         = 0x0010
+	WM_ENDSESSION    = 0x0016
+	WM_SETTINGCHANGE = 0x001a
+	WM_COPYDATA      = 0x004a
+	WM_CONTEXTMENU   = 0x007b
+	WM_DPICHANGED    = 0x02e0
+	WM_USER          = 0x0400
+
+	NIN_SELECT           = WM_USER + 0
+	NIN_KEYSELECT        = WM_USER + 1
+	NIN_BALLOONUSERCLICK = WM_USER + 5
+
+	NIM_ADD        = 0
+	NIM_MODIFY     = 1
+	NIM_DELETE     = 2
+	NIM_SETVERSION = 4
+
+	NIF_MESSAGE = 0x01
+	NIF_ICON    = 0x02
+	NIF_TIP     = 0x04
+	NIF_INFO    = 0x10
+	NIF_SHOWTIP = 0x80
+
+	NIIF_USER               = 0x04
+	NIIF_LARGE_ICON         = 0x20
+	NIIF_RESPECT_QUIET_TIME = 0x80
+
+	NOTIFYICON_VERSION_4 = 4
+
+	MF_STRING    = 0x0000
+	MF_SEPARATOR = 0x0800
+
+	TPM_RIGHTALIGN  = 0x0008
+	TPM_RIGHTBUTTON = 0x0002
+	TPM_NONOTIFY    = 0x0080
+	TPM_RETURNCMD   = 0x0100
+
+	SM_CXICON            = 11
+	SM_CXSMICON          = 49
+	SM_MENUDROPALIGNMENT = 40
+
+	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, which is -4.
+	dpiAwarenessPerMonitorV2 = ^uintptr(3)
 )
 
-// Not sure if this is actually needed on windows
-func init() {
-	runtime.LockOSThread()
+// notifyIconData is NOTIFYICONDATAW.
+type notifyIconData struct {
+	size             uint32
+	wnd              windows.HWND
+	id, flags        uint32
+	callbackMessage  uint32
+	icon             windows.Handle
+	tip              [128]uint16
+	state, stateMask uint32
+	info             [256]uint16
+	version          uint32 // or uTimeout, which Windows ignores
+	infoTitle        [64]uint16
+	infoFlags        uint32
+	guidItem         windows.GUID
+	balloonIcon      windows.Handle
 }
 
-// The POINT structure defines the x- and y- coordinates of a point.
-// https://msdn.microsoft.com/en-us/library/windows/desktop/dd162805(v=vs.85).aspx
-type point struct {
-	X, Y int32
+// copyData is COPYDATASTRUCT.
+type copyData struct {
+	kind uintptr
+	size uint32
+	data *byte
 }
 
-// COPYDATASTRUCT contains data to be passed to another application by WM_COPYDATA
-// https://docs.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-copydatastruct
-type COPYDATASTRUCT struct {
-	DwData uintptr
-	CbData uint32
-	LpData uintptr
+type wndClassEx struct {
+	size       uint32
+	style      uint32
+	wndProc    uintptr
+	clsExtra   int32
+	wndExtra   int32
+	instance   windows.Handle
+	icon       windows.Handle
+	cursor     windows.Handle
+	background windows.Handle
+	menuName   *uint16
+	className  *uint16
+	iconSm     windows.Handle
+}
+
+type msg struct {
+	hwnd     windows.HWND
+	message  uint32
+	wParam   uintptr
+	lParam   uintptr
+	time     uint32
+	pt       struct{ x, y int32 }
+	lPrivate uint32
 }

@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
-	appui "github.com/ollama/ollama/app/ui"
+	"github.com/ollama/ollama/app/ui"
 	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/cmd/launch"
 	"github.com/ollama/ollama/internal/modelref"
@@ -55,7 +55,7 @@ var (
 	codexDesktopAccessState                                    = currentClaudeDesktopAccessState
 	codexDesktopRecommendationsClient                          = &http.Client{Timeout: 3 * time.Second}
 	codexDesktopRecommendationsEndpoint                        = func() string {
-		return strings.TrimRight(appui.OllamaDotCom, "/") + "/api/experimental/model-recommendations?app=codex-desktop"
+		return strings.TrimRight(ui.OllamaDotCom, "/") + "/api/experimental/model-recommendations?app=codex-desktop"
 	}
 	codexDesktopModelLoadAttempts = 20
 	codexDesktopModelRetryWait    = 250 * time.Millisecond

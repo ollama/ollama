@@ -1,120 +1,583 @@
 @import "tailwindcss";
-@plugin "@tailwindcss/typography";
-@import "katex/dist/katex.min.css";
 
-@custom-variant dark {
-  @media (prefers-color-scheme: dark) {
-    &:not(.light-only, .light-only *) {
-      @slot;
+/* Ollama's look: white surfaces, near-black text, thin
+   neutral borders, round pills, 16-point reading text, gray reply bubbles
+   and black message bubbles, and floating glass for what's over the page.
+   Components use these names (bg-bubble, text-muted, border-line, ...)
+   rather than raw colors, so the look changes here. */
+
+@theme {
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+    "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --color-page: #fff;
+  --color-ink: rgb(10, 10, 10);
+  --color-text2: rgb(64, 64, 64);
+  --color-prose: rgb(64, 64, 64);
+  --color-muted: rgb(115, 115, 115);
+  --color-subtle: rgb(163, 163, 163);
+  --color-line: rgb(230, 230, 230);
+  --color-line2: rgb(212, 212, 212);
+  --color-side: rgb(250, 250, 250);
+  --color-card: #fff;
+  --color-hover: rgb(245, 245, 245);
+  --color-active: rgb(236, 236, 236);
+  --color-glass-hover: rgba(0, 0, 0, 0.04);
+  --color-glass-active: rgba(0, 0, 0, 0.08);
+  --color-bubble: rgb(244, 244, 245);
+  --color-blue: rgb(37, 99, 235);
+  --color-blue-bg: rgb(239, 246, 255);
+  /* The person's messages: Apple's system blue, as Messages' bubbles are
+     (#0a84ff in dark mode). */
+  --color-mine: #007aff;
+  --color-cyan: rgb(14, 116, 144);
+  --color-cyan-bg: rgb(236, 254, 255);
+  --color-green: rgb(20, 120, 69);
+  --color-green-bg: rgb(235, 250, 240);
+  --color-red: rgb(185, 28, 28);
+
+  /* Springs as SwiftUI's spring(response:dampingFraction:)
+     moves: press (0.22, 0.5), arrive (0.35, 0.75), card (0.35, 0.86),
+     pop (0.42, 0.55) and pane (0.42, 0.86). Each runs for as long as its
+     spring takes to settle. WKWebView and WebView2 both know linear(). */
+  --ease-press: linear(
+    0,
+    0.057,
+    0.188,
+    0.358,
+    0.566,
+    0.737,
+    0.884,
+    0.999,
+    1.081,
+    1.132,
+    1.155,
+    1.156,
+    1.14,
+    1.116,
+    1.088,
+    1.059,
+    1.033,
+    1.009,
+    0.993,
+    0.983,
+    0.977,
+    0.975,
+    0.976,
+    0.979,
+    0.984,
+    0.988,
+    0.993,
+    0.997,
+    1,
+    1.002,
+    1.003,
+    1.004,
+    1.004,
+    1.004,
+    1.003,
+    1.002,
+    1.002,
+    1.001,
+    1,
+    1,
+    1
+  );
+  --ease-arrive: linear(
+    0,
+    0.023,
+    0.077,
+    0.163,
+    0.251,
+    0.343,
+    0.435,
+    0.535,
+    0.616,
+    0.69,
+    0.755,
+    0.819,
+    0.866,
+    0.906,
+    0.938,
+    0.967,
+    0.986,
+    1,
+    1.011,
+    1.019,
+    1.023,
+    1.025,
+    1.026,
+    1.025,
+    1.024,
+    1.022,
+    1.019,
+    1.017,
+    1.014,
+    1.012,
+    1.01,
+    1.008,
+    1.006,
+    1.005,
+    1.003,
+    1.002,
+    1.002,
+    1.001,
+    1,
+    1,
+    1
+  );
+  --ease-card: linear(
+    0,
+    0.023,
+    0.075,
+    0.146,
+    0.227,
+    0.311,
+    0.396,
+    0.477,
+    0.553,
+    0.622,
+    0.683,
+    0.738,
+    0.786,
+    0.827,
+    0.861,
+    0.891,
+    0.915,
+    0.935,
+    0.951,
+    0.964,
+    0.973,
+    0.982,
+    0.988,
+    0.993,
+    0.997,
+    0.999,
+    1.001,
+    1.002,
+    1.003,
+    1.004,
+    1.004,
+    1.004,
+    1.004,
+    1.003,
+    1.003,
+    1.003,
+    1.002,
+    1.002,
+    1.002,
+    1.002,
+    1
+  );
+  --ease-pane: linear(
+    0,
+    0.02,
+    0.068,
+    0.133,
+    0.209,
+    0.29,
+    0.37,
+    0.458,
+    0.532,
+    0.6,
+    0.661,
+    0.716,
+    0.764,
+    0.806,
+    0.843,
+    0.873,
+    0.9,
+    0.921,
+    0.939,
+    0.954,
+    0.966,
+    0.977,
+    0.984,
+    0.99,
+    0.994,
+    0.998,
+    1,
+    1.002,
+    1.003,
+    1.003,
+    1.004,
+    1.004,
+    1.004,
+    1.004,
+    1.003,
+    1.003,
+    1.003,
+    1.003,
+    1.002,
+    1.002,
+    1
+  );
+
+  --animate-arrive: arrive 0.48s var(--ease-arrive);
+  --animate-rise: rise 0.3s ease-out;
+  --animate-grow: grow 0.46s var(--ease-card);
+  --animate-fade: fade 0.2s;
+  --animate-spin: spin 0.8s linear infinite;
+  --animate-typing: typing 1.2s infinite;
+  --animate-wiggle: wiggle 0.64s ease-out;
+  --animate-blink: blink 0.4s ease-in-out;
+
+  @keyframes wiggle {
+    20% {
+      transform: rotate(-10deg);
+    }
+    45% {
+      transform: rotate(7deg);
+    }
+    70% {
+      transform: rotate(-3deg);
+    }
+    to {
+      transform: rotate(0);
+    }
+  }
+  @keyframes blink {
+    15% {
+      transform: scaleY(0.4);
+    }
+    40% {
+      transform: scaleY(0.01);
+    }
+    65% {
+      transform: scaleY(0.4);
+    }
+  }
+
+  @keyframes typing {
+    0%,
+    40%,
+    100% {
+      opacity: 0.4;
+      transform: none;
+    }
+    20% {
+      opacity: 1;
+      transform: translateY(-2px);
+    }
+  }
+
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      transform: scale(0.9);
+    }
+  }
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+  @keyframes grow {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+  }
+  @keyframes fade {
+    from {
+      opacity: 0;
     }
   }
 }
 
-@theme {
-  --font-sans: ui-sans-serif, system-ui, "Segoe UI", sans-serif;
-  --font-rounded:
-    "SF Pro Rounded", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-page: rgb(22, 22, 22);
+    --color-ink: rgb(245, 245, 245);
+    --color-text2: rgb(200, 200, 200);
+    --color-prose: rgb(220, 220, 220);
+    --color-muted: rgb(150, 150, 150);
+    --color-subtle: rgb(110, 110, 110);
+    --color-line: rgb(48, 48, 48);
+    --color-line2: rgb(64, 64, 64);
+    --color-side: rgb(28, 28, 28);
+    --color-card: rgb(38, 38, 38);
+    --color-hover: rgb(38, 38, 38);
+    --color-active: rgb(48, 48, 48);
+    --color-glass-hover: rgba(255, 255, 255, 0.06);
+    --color-glass-active: rgba(255, 255, 255, 0.11);
+    --color-bubble: rgb(38, 38, 40);
+    --color-blue: rgb(96, 165, 250);
+    --color-mine: #0a84ff;
+    --color-blue-bg: rgba(96, 165, 250, 0.14);
+    --color-cyan: rgb(103, 232, 249);
+    --color-cyan-bg: rgba(103, 232, 249, 0.12);
+    --color-green: rgb(74, 222, 128);
+    --color-green-bg: rgba(74, 222, 128, 0.12);
+    --color-red: rgb(248, 113, 113);
+  }
+}
+
+/* win: styles what differs on Windows, where the page sits under a native
+   title bar instead of running under the window's buttons (bridge.ts sets
+   data-platform). */
+@custom-variant win (&:where([data-platform="windows"], [data-platform="windows"] *));
+
+/* Floating glass, for what's over the page, after macOS's Liquid Glass. */
+@utility glass {
+  background: color-mix(in srgb, var(--color-page) 70%, transparent);
+  backdrop-filter: blur(20px) saturate(1.9) brightness(1.04);
+  -webkit-backdrop-filter: blur(20px) saturate(1.9) brightness(1.04);
+  border: 0.5px solid rgba(0, 0, 0, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.6),
+    0 8px 24px rgba(0, 0, 0, 0.08),
+    0 1px 3px rgba(0, 0, 0, 0.05);
+}
+
+/* A light passes over text, for what's at work now, such as Thinking. */
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+@utility shimmer {
+  background: linear-gradient(
+      90deg,
+      var(--color-muted) 35%,
+      var(--color-ink) 50%,
+      var(--color-muted) 65%
+    )
+    0 0 / 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 1.8s linear infinite;
+}
+
+/* The system's accent color, as the caret is, for a menu's check marks. */
+@utility text-accent {
+  color: #007aff;
+  color: AccentColor;
+}
+
+/* A row of buttons in the title bar, beside the window's own buttons: on a
+   Mac its middle stays level with theirs as the page zooms (--zoom), as
+   far as it fits. Windows has a title bar of its own above the page. */
+@utility title-row {
+  top: max(2px, calc(22px / var(--zoom, 1) - 14px));
+  @variant win {
+    top: 8px;
+  }
+}
+
+/* The chat fades in under the window's top, from --fade-from to --fade-to,
+   and ends behind the middle of the message box: --cut, which the chat
+   sets, is how far that is from the bottom. Nothing shows between the box
+   and the model button. */
+@utility fade-edges {
+  /* The fade leaves out the scroll bar's strip at the right (10px), so the
+     scroll bar runs the window's full height. */
+  mask-image:
+    linear-gradient(
+      to bottom,
+      transparent 0,
+      transparent var(--fade-from, 16px),
+      #000 var(--fade-to, 110px),
+      #000 calc(100% - var(--cut, 38px)),
+      transparent calc(100% - var(--cut, 38px))
+    ),
+    linear-gradient(#000, #000);
+  mask-size:
+    calc(100% - 10px) 100%,
+    10px 100%;
+  mask-position:
+    0 0,
+    100% 0;
+  mask-repeat: no-repeat;
 }
 
 @layer base {
-  :root {
-    color-scheme: light dark;
+  * {
+    overscroll-behavior: contain;
   }
-
-  .light-only {
-    color-scheme: light;
+  html,
+  body,
+  #root {
+    height: 100%;
   }
-
-  a[href],
-  button:not(:disabled),
-  [role="button"]:not([aria-disabled="true"]) {
-    cursor: pointer;
+  /* The page behaves like a Mac window, not a web page. Its text is drawn
+     thin (antialiased), as Claude's are. */
+  body {
+    @apply bg-page font-sans text-[14px] leading-[1.4] text-ink antialiased;
+    cursor: default;
+    user-select: none;
+    overflow: hidden;
+    overscroll-behavior: none;
   }
-
-  button:disabled,
-  [role="button"][aria-disabled="true"] {
-    cursor: not-allowed;
+  textarea,
+  input,
+  select {
+    user-select: text;
+  }
+  /* The caret is the system's accent color, as in a native text field. */
+  textarea,
+  input {
+    caret-color: #007aff;
+    caret-color: AccentColor;
+  }
+  a {
+    cursor: default;
+  }
+  img,
+  svg {
+    -webkit-user-drag: none;
+  }
+  /* Every button squeezes while it's pressed and springs back. */
+  button {
+    cursor: default;
+    transition: transform 0.48s var(--ease-press);
+  }
+  button:active:not(:disabled) {
+    transform: scale(0.95);
+  }
+  button:disabled {
+    opacity: 0.5;
+  }
+  button:focus:not(:focus-visible) {
+    outline: none;
+  }
+  /* Scroll bars are thin and show while the pointer is over what scrolls. */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 5px;
+    background-clip: padding-box;
+  }
+  :hover::-webkit-scrollbar-thumb {
+    background-color: color-mix(in srgb, var(--color-ink) 18%, transparent);
+  }
+  ::-webkit-scrollbar-thumb:active {
+    background-color: color-mix(in srgb, var(--color-ink) 32%, transparent);
+  }
+  /* Not on what has nothing to scroll, which says so (data-short). */
+  [data-short]::-webkit-scrollbar-thumb,
+  [data-short]:hover::-webkit-scrollbar-thumb {
+    background-color: transparent;
   }
 }
 
-/* messaging-style typing indicator animation */
-@keyframes typing {
-  0%,
-  60%,
-  100% {
+/* Once the drawer's list has scrolled (data-scrolled, which the drawer
+   sets), its rows fade out under the search rather than ending at its
+   edge. At rest, nothing's under it. */
+@layer components {
+  .drawer-shade::after {
+    content: "";
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    height: 24px;
+    background: linear-gradient(var(--color-page), transparent);
+    pointer-events: none;
     opacity: 0;
+    transition: opacity 0.15s;
   }
-  30% {
+  .drawer-shade[data-scrolled]::after {
     opacity: 1;
   }
 }
 
-@keyframes claude-connected-backdrop-in {
-  from {
-    opacity: 0;
+/* Markdown in a reply. */
+@layer components {
+  .md {
+    user-select: text;
   }
-}
-
-@keyframes claude-connected-dialog-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.98);
+  .md > :first-child {
+    margin-top: 0;
   }
-}
-
-.claude-connected-backdrop {
-  animation: claude-connected-backdrop-in 280ms ease-in-out both;
-}
-
-.claude-connected-dialog {
-  animation: claude-connected-dialog-in 345ms cubic-bezier(0.4, 0, 0.2, 1) both;
-  will-change: opacity, transform;
-}
-
-.apps-copy-hint {
-  transition:
-    opacity 320ms ease-in-out,
-    transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.apps-copy-hint[data-closed] {
-  opacity: 0;
-  transform: translateX(16px);
-}
-
-.apps-copy-hint[data-leave] {
-  transition-duration: 400ms;
-  transition-timing-function: ease-in-out;
-}
-
-@keyframes apps-copy-card-flash {
-  0%,
-  100% {
-    opacity: 0;
+  .md > :last-child {
+    margin-bottom: 0;
   }
-  25%,
-  50% {
-    opacity: 1;
+  .md p {
+    margin: 0 0 12px;
   }
-}
-
-.apps-copy-card-feedback {
-  animation: apps-copy-card-flash 1800ms ease-in-out both;
+  .md :is(h1, h2, h3, h4) {
+    margin: 16px 0 8px;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--color-ink);
+  }
+  .md :is(ul, ol) {
+    margin: 0 0 12px;
+    padding-left: 22px;
+  }
+  .md ul {
+    list-style: disc;
+  }
+  .md ol {
+    list-style: decimal;
+  }
+  .md li + li {
+    margin-top: 8px;
+  }
+  .md li > :is(ul, ol) {
+    margin: 8px 0 0;
+  }
+  .md strong {
+    font-weight: 600;
+    color: var(--color-ink);
+  }
+  .md code {
+    border-radius: 5px;
+    background: rgba(127, 127, 127, 0.12);
+    padding: 1px 4px;
+    font: 14px var(--font-mono);
+  }
+  .md pre {
+    margin: 0 0 12px;
+    overflow-x: auto;
+    border: 1px solid var(--color-line);
+    border-radius: 8px;
+    background: var(--color-page);
+    padding: 12px;
+  }
+  .md pre code {
+    background: none;
+    padding: 0;
+    font-size: 14px;
+    line-height: 21px;
+  }
+  .md blockquote {
+    margin: 0 0 12px;
+    border-left: 3px solid var(--color-line2);
+    padding-left: 12px;
+  }
+  .md a {
+    color: var(--color-blue);
+  }
+  .md table {
+    margin: 0 0 12px;
+    border-collapse: collapse;
+    font-size: 14px;
+  }
+  .md :is(th, td) {
+    border: 1px solid var(--color-line);
+    padding: 4px 8px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .claude-connected-backdrop,
-  .claude-connected-dialog,
-  .apps-copy-card-feedback {
-    animation: none;
-  }
-
-  .apps-copy-hint,
-  .apps-copy-hint[data-leave] {
-    transition: none;
-  }
-
-  .apps-copy-hint[data-closed] {
-    transform: none;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }

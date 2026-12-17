@@ -1,0 +1,36 @@
+#include <stdbool.h>
+#include <stdint.h>
+
+// The window shows the page in a WKWebView. These run on any thread.
+
+// openWindow shows the window, making it and loading the page the first
+// time. devURL loads the page from Vite's dev server instead of the binary.
+void openWindow(const char *devURL, bool inspectable);
+// closeWindow hides the window, keeping the page.
+void closeWindow(void);
+// sendEvent passes an event to the page as an argument, never as script.
+void sendEvent(const char *json);
+// replyToPage answers the page's message call with a JSON result, or with
+// an error when error isn't NULL.
+void replyToPage(long call, const char *result, const char *error);
+
+// From Go.
+
+// pageCall runs the page's message, a JSON object with op and args, and
+// answers with replyToPage(call, ...).
+void pageCall(long call, char *message);
+// pageAsset returns one of the page's files, or NULL. The caller frees the
+// bytes and the content type.
+void *pageAsset(char *path, int *length, char **contentType);
+// toggleView turns one of the page's view options on or off, by name, as
+// the View menu does: thinking shows the model's thinking.
+void toggleView(char *name);
+
+// ShowThinkingMenuTag tags View > Show Thinking, which the page ticks.
+#define ShowThinkingMenuTag 7101
+
+// From app_darwin.m.
+
+// confirmAlert asks the person to confirm message, as the page's confirm()
+// does, with the app's wording for restarting Claude and ChatGPT.
+bool confirmAlert(const char *message);

@@ -192,13 +192,6 @@ _build_macapp() {
         exit 1
     fi
 
-    if ! command -v tsc &> /dev/null; then
-        echo "Installing TypeScript compiler..."
-        npm install -g typescript
-    fi
-
-    echo "Installing required Go tools..."
-
     cd app/ui/app
     npm install
     npm run build

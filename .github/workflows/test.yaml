@@ -438,10 +438,7 @@ jobs:
       - name: Install UI dependencies
         working-directory: ./app/ui/app
         run: npm ci
-      - name: Install tscriptify
-        run: |
-          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
-      - name: Run UI tests
+      - name: Check the UI's types and formatting
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         working-directory: ./app/ui/app
         run: npm test
@@ -456,10 +453,6 @@ jobs:
             mlx/include/mlx/c
       - name: Run go generate
         run: go generate ./...
-
-      - name: Verify UI generated types are current
-        if: ${{ startsWith(matrix.os, 'ubuntu') }}
-        run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
       - name: go test
         if: always()
