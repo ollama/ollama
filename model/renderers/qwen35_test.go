@@ -28,6 +28,16 @@ func TestMolmoWeb2Renderer(t *testing.T) {
 		if got != want {
 			t.Errorf("think=%v: got %q, want %q", think, got, want)
 		}
+
+		const prefix = "<tool_call>"
+		prefilled := append(msgs, api.Message{Role: "assistant", Content: prefix})
+		got, err = RenderWithRenderer("molmoweb2", prefilled, nil, think)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want+prefix {
+			t.Errorf("prefill with think=%v: got %q, want %q", think, got, want+prefix)
+		}
 	}
 	if ThinkingForRenderer("molmoweb2") != nil {
 		t.Error("MolmoWeb2 must not advertise thinking")

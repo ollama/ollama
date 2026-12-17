@@ -307,7 +307,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 				r.variant == qwen35RendererDefault,
 			)
 
-			if renderAssistantThinkBlock {
+			if renderAssistantThinkBlock || (prefill && r.variant == qwen35RendererMolmoWeb2) {
 				sb.WriteString(imStartTag + message.Role + "\n<think>\n" + contentReasoning + "\n</think>\n\n" + content)
 			} else {
 				sb.WriteString(imStartTag + message.Role + "\n" + content)
