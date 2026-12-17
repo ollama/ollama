@@ -29,25 +29,26 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 			return reply, err
 		}
 	}
+	var skill string
 	switch command := in.Command.(type) {
 	case chatui.Work:
 		reply.Result, err = command.Run(ctx)
 		return reply, err
 	case chatui.Skill:
-		in.Text = command.Prompt
-		err = t.run(ctx, in, sink, human, command.Name)
-		return reply, err
+		skill, in.Text = command.Name, command.Prompt
 	case nil:
+		cmd, _ := chatui.SplitCommand(in.Text)
+		skill, in.Text = t.skillInvocation(in.Text)
+		if skill == "" && strings.HasPrefix(cmd, "/") && len(in.Images) == 0 && !(t.opts.MultiModal && len(filedata.ExtractNames(cmd)) > 0) {
+			return reply, fmt.Errorf("unknown command %s. Use /help for commands", cmd)
+		}
 	default:
 		return reply, errors.New("terminal command cannot execute on the session worker")
 	}
-	name, prompt := t.skillInvocation(in.Text)
-	cmd, _ := chatui.SplitCommand(in.Text)
-	if name == "" && strings.HasPrefix(cmd, "/") && len(in.Images) == 0 && !(t.opts.MultiModal && len(filedata.ExtractNames(cmd)) > 0) {
-		return reply, fmt.Errorf("unknown command %s. Use /help for commands", cmd)
+	err = t.run(ctx, in, sink, human, skill)
+	if ctx.Err() == nil {
+		reply.RefreshAllocation = t.allocationRefresh()
 	}
-	in.Text = prompt
-	err = t.run(ctx, in, sink, human, name)
 	return reply, err
 }
 

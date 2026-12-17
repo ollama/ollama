@@ -23,6 +23,31 @@ func testTurn(t *testing.T) *turn {
 	return &turn{ctx: ctx, parent: t.Context(), cancel: cancel}
 }
 
+func TestLateAllocationAfterAnotherTurn(t *testing.T) {
+	m := chatModel{ctx: t.Context(), layout: newLayout(100, 20)}
+	m.exec = func(_ context.Context, in Input, _ agent.EventSink, _ agent.ApprovalPrompter) (Reply, error) {
+		return Reply{
+			State: SessionState{Model: "writer"},
+			RefreshAllocation: func(context.Context) func() SessionState {
+				return func() SessionState {
+					if in.Text == "first" {
+						t.Fatal("applied a stale allocation for the same model")
+					}
+					return SessionState{Model: "writer", Context: 64 << 10}
+				}
+			},
+		}, nil
+	}
+	_, first := m.Update(m.start(Input{Text: "first"})())
+	late := first()
+	_, second := m.Update(m.start(Input{Text: "second"})())
+	m.Update(late)
+	m.Update(second())
+	if m.state.Context != 64<<10 {
+		t.Fatalf("context = %d, want the second turn's 64K", m.state.Context)
+	}
+}
+
 func TestApprovalStopsOrDeniesWithoutRunning(t *testing.T) {
 	for _, key := range []string{"esc", "n", "y"} {
 		ctx, cancel := context.WithCancel(context.Background())

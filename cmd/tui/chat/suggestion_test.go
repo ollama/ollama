@@ -104,7 +104,7 @@ func TestSuggestionIgnoresLateResult(t *testing.T) {
 func TestSuggestionVisibleBeforeAllocation(t *testing.T) {
 	m := chatModel{ctx: t.Context(), layout: newLayout(90, 18)}
 	m.state.Model = "first"
-	m.state.ReviewerAfterWarmup = func(context.Context) func() SessionState {
+	m.state.InitialAllocation = func(context.Context) func() SessionState {
 		return func() SessionState {
 			t.Fatal("stale allocation committed after a model switch")
 			return SessionState{}

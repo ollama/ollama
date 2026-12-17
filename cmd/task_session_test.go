@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,6 +182,72 @@ func TestAgentThinkingDispatch(t *testing.T) {
 	chat.Thinking = nil
 	if !useAgentSession(true, runOptions{Think: &api.ThinkValue{Value: "high"}}, chat) {
 		t.Error("old server no longer accepts explicit level")
+	}
+}
+
+func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
+	for _, tc := range []struct {
+		name, selectCmd, override string
+		before, after             int
+		reviewer                  string
+	}{
+		{"smaller runner", "", "", 128 << 10, 64 << 10, ""},
+		{"return via model", "/model", "", 4096, 128 << 10, "writer"},
+		{"return via load", "/load", "", 4096, 128 << 10, "writer"},
+		{"independent reviewer", "", "checker", 128 << 10, 64 << 10, "checker"},
+		{"evicted", "", "", 128 << 10, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			info := api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}
+			var allocation atomic.Int32
+			allocation.Store(int32(tc.before))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/show":
+					json.NewEncoder(w).Encode(info)
+				case "/api/ps":
+					json.NewEncoder(w).Encode(api.ProcessResponse{Models: []api.ProcessModelResponse{
+						{Name: "writer:latest", ContextLength: int(allocation.Load())},
+					}})
+				case "/api/chat":
+					allocation.Store(int32(tc.after))
+					json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "ok"}})
+				default:
+					t.Errorf("unexpected request to %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			base, _ := url.Parse(server.URL)
+			ctx := t.Context()
+			s := taskSession{client: api.NewClient(base, server.Client()), sessionCtx: ctx, dir: t.TempDir(), override: tc.override}
+			s.setMode("auto")
+			s.selectModel(ctx, "writer", &info, true)
+			s.checkAllocation(ctx)
+			if tc.selectCmd != "" {
+				for _, cmd := range []string{"/model other", tc.selectCmd + " writer"} {
+					if _, err := executeTask(ctx, &s, cmd); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			reply, err := executeTask(ctx, &s, "plain message")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reply.State.Context != tc.before || reply.RefreshAllocation == nil {
+				t.Fatalf("expected an asynchronous refresh from %d, got %d", tc.before, reply.State.Context)
+			}
+			commit := reply.RefreshAllocation(ctx)
+			if s.window != tc.before {
+				t.Fatal("lookup modified the session before the UI committed it")
+			}
+			state := commit()
+			if state.Reviewer != tc.reviewer || tc.after > 0 && state.Context != tc.after {
+				t.Fatalf("context = %d, reviewer = %q", state.Context, state.Reviewer)
+			}
+		})
 	}
 }
 

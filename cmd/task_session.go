@@ -178,16 +178,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			t.refreshModels(installed)
 		}
 		state.InitialSuggestion = t.suggestion()
-		if !t.cloud {
-			model := t.opts.Model
-			state.ReviewerAfterWarmup = func(ctx context.Context) func() chatui.SessionState {
-				allocated := activeAllocation(ctx, client, model)
-				return func() chatui.SessionState {
-					t.setAllocation(allocated)
-					return t.state()
-				}
-			}
-		}
+		state.InitialAllocation = t.allocationRefresh()
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
 	t.selectModel(ctx, opts.Model, info, true)
@@ -336,6 +327,20 @@ func (t *taskSession) loadSkills() {
 			}
 		}
 		t.skills.ExcludeNames(reserved)
+	}
+}
+
+func (t *taskSession) allocationRefresh() chatui.SessionRefresh {
+	if t.cloud {
+		return nil
+	}
+	client, model := t.client, t.opts.Model
+	return func(ctx context.Context) func() chatui.SessionState {
+		allocated := activeAllocation(ctx, client, model)
+		return func() chatui.SessionState {
+			t.setAllocation(allocated)
+			return t.state()
+		}
 	}
 }
 
@@ -585,9 +590,6 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 	})}
 	s.ApprovalPrompter = taskApproval{session: t, next: human}
 	result, err := s.Run(ctx, options)
-	if !t.cloud && t.allocated == 0 && ctx.Err() == nil {
-		t.checkAllocation(ctx)
-	}
 	if result != nil {
 		if t.systemSet && options.SystemPrompt == "" && len(result.Messages) > 0 && result.Messages[0].Role == "system" && result.Messages[0].Content == "" {
 			result.Messages = result.Messages[1:]

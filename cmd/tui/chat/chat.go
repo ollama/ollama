@@ -24,9 +24,9 @@ type SessionRefresh func(context.Context) func() SessionState
 type State struct {
 	SessionState
 	Preferences
-	InitialSuggestion   Suggest
-	ReviewerAfterWarmup SessionRefresh
-	DiscoverAccount     SessionRefresh
+	InitialSuggestion Suggest
+	InitialAllocation SessionRefresh
+	DiscoverAccount   SessionRefresh
 }
 
 type SessionState struct {
@@ -50,6 +50,7 @@ type Input struct {
 type Reply struct {
 	State SessionState
 	Result
+	RefreshAllocation SessionRefresh
 }
 
 type Result struct {
@@ -95,6 +96,7 @@ type chatModel struct {
 	pendingEffort    string
 	suggestion       *suggestionRequest
 	pendingAccount   accountMsg
+	allocation       *allocationRequest
 }
 
 func Run(ctx context.Context, state State, initial []api.Message, exec Execute) error {
@@ -143,25 +145,40 @@ func (m *chatModel) Init() tea.Cmd {
 		m.state.DiscoverAccount = nil
 	}
 	if suggest == nil {
-		allocation = m.warmupAllocation()
+		allocation = m.refreshAllocation(m.state.InitialAllocation)
 	}
 	return tea.Batch(header, suggest, account, allocation)
 }
 
-type (
-	accountMsg    func() SessionState
-	allocationMsg func() SessionState
-)
+type accountMsg func() SessionState
 
-func (m *chatModel) warmupAllocation() tea.Cmd {
-	if refresh := m.state.ReviewerAfterWarmup; refresh != nil {
-		return func() tea.Msg { return allocationMsg(refresh(m.ctx)) }
+type allocationRequest struct{ cancel context.CancelFunc }
+
+type allocationMsg struct {
+	request *allocationRequest
+	commit  func() SessionState
+}
+
+func (m *chatModel) refreshAllocation(refresh SessionRefresh) tea.Cmd {
+	m.state.InitialAllocation = nil
+	if refresh == nil {
+		return nil
 	}
-	return nil
+	ctx, cancel := context.WithCancel(m.ctx)
+	request := &allocationRequest{cancel: cancel}
+	m.allocation = request
+	return func() tea.Msg {
+		defer cancel()
+		return allocationMsg{request, refresh(ctx)}
+	}
 }
 
 func (m *chatModel) start(in Input) tea.Cmd {
-	m.state.ReviewerAfterWarmup = nil
+	m.state.InitialAllocation = nil
+	if m.allocation != nil {
+		m.allocation.cancel()
+		m.allocation = nil
+	}
 	m.dismissSuggestion()
 	m.notice = ""
 	in.ThinkingEffort, m.pendingEffort = m.pendingEffort, ""
@@ -187,11 +204,11 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.suggestion = nil
 			m.composer.suggestion = v.text
 		}
-		return m, m.warmupAllocation()
+		return m, m.refreshAllocation(m.state.InitialAllocation)
 	case allocationMsg:
-		if m.state.ReviewerAfterWarmup != nil && m.turn == nil {
-			m.state.ReviewerAfterWarmup = nil
-			m.state.SessionState = v()
+		if m.allocation == v.request && m.turn == nil {
+			m.allocation = nil
+			m.state.SessionState = v.commit()
 		}
 	case accountMsg:
 		if m.turn != nil {
@@ -257,7 +274,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			action = v.reply.Action.apply(m)
 		}
 		m.turn = nil
-		return m, tea.Sequence(closeViewer, finish, action)
+		return m, tea.Batch(tea.Sequence(closeViewer, finish, action), m.refreshAllocation(v.reply.RefreshAllocation))
 	case pickerItemsMsg:
 		if v.picker == m.overlay.picker {
 			if v.err != nil {

@@ -34,6 +34,7 @@ finish_warmup = threading.Event()
 account_started, finish_account = threading.Event(), threading.Event()
 allocation_started, finish_allocation = threading.Event(), threading.Event()
 idle_allocation_started, finish_idle_allocation = threading.Event(), threading.Event()
+reload_started, finish_reload = threading.Event(), threading.Event()
 finish_hello, finish_copy = threading.Event(), threading.Event()
 COPY_PROSE = "Select this paragraph in the terminal and paste it without adding a newline in the middle of a sentence."
 COPY_CODE = 'func example() {\n    println("a long line of code that extends well past the right edge of the terminal")\n}'
@@ -99,6 +100,10 @@ class Model(BaseHTTPRequestHandler):
         elif self.path == "/api/experimental/model-recommendations":
             send({"recommendations": [{"model": "reader:cloud"}]})
         elif self.path == "/api/ps":
+            if self.server.local_context == 65536:
+                reload_started.set()
+                if not finish_reload.wait(10):
+                    return
             if self.server.hold_startup:
                 allocation_started.set()
                 if not finish_allocation.wait(10):
@@ -163,7 +168,10 @@ class Model(BaseHTTPRequestHandler):
             def delta(**fields):
                 return json.dumps({"model": MODEL, "message": {"role": "assistant", **fields}}).encode() + b"\n"
 
-            if prompt == PROMPT:
+            if prompt in ("Shrink the window", "Grow the window"):
+                self.server.local_context = 65536 if prompt == "Shrink the window" else 131072
+                self.wfile.write(delta(content="Finished " + prompt))
+            elif prompt == PROMPT:
                 self.wfile.write(delta(thinking="Checking the changes " + "carefully " * 11 + "before replying"))
                 if not start_burst.wait(20):
                     return
@@ -797,6 +805,23 @@ def run(server, root, binary, screens):
         finish_idle_allocation.set()
         screen("50-reviewer-refresh-done", "Approval mode: full", "·  full", "shift+tab permissions")
 
+        server.hold_idle_allocation = False
+        server.local_context = 131072
+        send("/reviewer auto")
+        screen("50-before-reload", "auto (fixture-local-review)", "of 128K", "shift+tab permissions")
+        send("Shrink the window")
+        assert reload_started.wait(5), "ordinary local turn did not refresh its allocation"
+        tm("send-keys", "-l", "keep my draft")
+        screen("50-reload-pending", "Finished Shrink the window", "│ keep my draft", "shift+tab permissions")
+        finish_reload.set()
+        screen("50-reload-small", "│ keep my draft", "·  ask  ·", "of 64K", absent=("auto (fixture-local-review)",))
+        tm("send-keys", "C-u")
+        server.local_context = 4096
+        send("/load fixture-local-review")
+        screen("50-loaded-small", "Loaded fixture-local-review", "·  ask  ·", "of 4K")
+        send("Grow the window")
+        screen("50-reload-large", "Finished Grow the window", "auto (fixture-local-review)", "of 128K")
+
         tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--permission-mode", "ask"]))
         tm("resize-window", "-x", "64", "-y", "26")
         resized("51-copy-ready", 64, "1M")
@@ -922,7 +947,7 @@ def run(server, root, binary, screens):
         (project / "ready").touch()
         (project / "viewer-ready").touch()
         for event in (start_burst, close_fence, finish, stop, release_tags, finish_viewport, viewer_approval, release_reviewer, release_suggestion,
-                      finish_local_review, finish_warmup, finish_idle_allocation, finish_account, finish_allocation):
+                      finish_local_review, finish_warmup, finish_idle_allocation, finish_reload, finish_account, finish_allocation):
             event.set()
         tm("kill-server", check=False)
 
