@@ -345,11 +345,7 @@ func (cs *chats) session(ctx context.Context, c chat) (*agent.Session, agent.Run
 		return s, opts, reviewer, nil
 	}
 	s.Tools = &agent.Registry{}
-	var read agent.Tool = &tools.Read{}
-	if holdsHome(c.Folder) {
-		read = &homeRead{}
-	}
-	for _, tool := range []agent.Tool{read, &tools.Edit{}, &tools.Write{}, &tools.Bash{}} {
+	for _, tool := range []agent.Tool{&tools.Read{}, &tools.Edit{}, &tools.Write{}, &tools.Bash{}} {
 		s.Tools.Register(tool)
 	}
 	if online {
@@ -504,7 +500,7 @@ func (a asker) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (a
 		return agent.Approval{}, context.Canceled
 	}
 	for _, call := range req.Calls {
-		b := cs.tool(v, call.ToolCallID, call.ToolName, call.Args, "waiting", review(req.DeniedReview), alwaysLabel(call, v.info.Folder))
+		b := cs.tool(v, call.ToolCallID, call.ToolName, call.Args, "waiting", review(req.DeniedReview), alwaysLabel(call))
 		t.waiting[b.ID] = waiting{answers: answers, scope: call.ApprovalScope}
 		blocks = append(blocks, b.ID)
 	}

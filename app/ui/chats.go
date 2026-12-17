@@ -4,7 +4,6 @@ package ui
 
 import (
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -432,17 +431,11 @@ func asking(name string, args map[string]any) string {
 	return "Use " + name
 }
 
-// alwaysLabel says what always allowing a call in folder covers, or
-// nothing if it can only be allowed once.
-func alwaysLabel(call agent.ApprovalToolCall, folder string) string {
-	switch {
-	case call.ApprovalScope == "":
+// alwaysLabel says what always allowing a call covers, or nothing if it
+// can only be allowed once.
+func alwaysLabel(call agent.ApprovalToolCall) string {
+	if call.ApprovalScope == "" {
 		return ""
-	case call.ApprovalScope == homeScope:
-		if home, _ := os.UserHomeDir(); folder != home {
-			return "Always allow in " + folder
-		}
-		return "Always allow in your home folder"
 	}
 	switch strings.ToLower(call.ToolName) {
 	case "bash", "powershell":
