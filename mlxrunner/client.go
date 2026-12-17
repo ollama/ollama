@@ -190,7 +190,7 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 		schema = json.RawMessage(`{"type":"object"}`)
 	}
 	format := `{"type":"json_schema","json_schema":` + string(schema) + `}`
-	if req.FormatFrames == nil && len(req.ToolCallOpen) > 0 {
+	if len(req.ToolCallOpen) > 0 {
 		var openers []string
 		for _, open := range req.ToolCallOpen {
 			if open == "" {
@@ -207,8 +207,10 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 				opener = `{"type":"or","elements":[` + strings.Join(openers, ",") + `]}`
 			}
 			toolCall := grammarSequence(opener, `{"type":"any_text"}`)
+			// Allow leading blank lines / indentation before either branch, bounded
+			// to prevent runaway whitespace loops.
 			format = grammarSequence(
-				`{"type":"regex","pattern":`+jsonString(`[ \t\r\n]{0,4}`)+`}`,
+				`{"type":"regex","pattern":`+jsonString(`[ \t\r\n]{0,16}`)+`}`,
 				`{"type":"or","elements":[`+format+`,`+toolCall+`]}`,
 			)
 		}

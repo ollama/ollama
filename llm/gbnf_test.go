@@ -90,7 +90,7 @@ func TestFormatGrammarWithToolCallOpen(t *testing.T) {
 		"root ::= ollama-thinking-0\n",
 		"ollama-thinking-7 ::= | [^<>] ollama-thinking-0 | [<] ollama-thinking-1 | [>] ollama-output\n",
 		"ollama-output ::= ollama-ws (ollama-format | ollama-tool)\n",
-		"ollama-ws ::= [ \\t\\r\\n]{0,4}\n",
+		"ollama-ws ::= [ \\t\\r\\n]{0,16}\n",
 		"ollama-tool ::= (\"<tool_call>\") ollama-any\n",
 		"ollama-any ::= | . ollama-any\n",
 		"ollama-format ::= \"{\" space \"}\"\nspace ::= | \" \"\n",

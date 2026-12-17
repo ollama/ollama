@@ -79,7 +79,9 @@ func formatGrammar(closings, toolOpens []string, format string) string {
 	if len(opens) > 0 {
 		ws, tool, anyRule := prefix+"ws", prefix+"tool", prefix+"any"
 		fmt.Fprintf(&b, "%s ::= %s (%s | %s)\n", target, ws, formatted, tool)
-		fmt.Fprintf(&b, "%s ::= [ \\t\\r\\n]{0,4}\n", ws)
+		// Allow leading blank lines / indentation before either branch, bounded
+		// to prevent runaway whitespace loops (matching llama.cpp JSON space).
+		fmt.Fprintf(&b, "%s ::= [ \\t\\r\\n]{0,16}\n", ws)
 		lits := make([]string, len(opens))
 		for i, open := range opens {
 			lits[i] = gbnfLiteral(open)
