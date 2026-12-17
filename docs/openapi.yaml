@@ -3196,7 +3196,7 @@ paths:
           source: |
             curl http://localhost:11434/v1/audio/transcriptions \
               -F 'model=gemma4:e2b' \
-              -F 'file=@recording.wav'
+              -F 'file=@audio.wav'
       requestBody:
         required: true
         content:
@@ -3233,7 +3233,7 @@ paths:
           source: |
             curl http://localhost:11434/v1/audio/translations \
               -F 'model=gemma4:e2b' \
-              -F 'file=@recording.wav' \
+              -F 'file=@audio.wav' \
               -F 'to_language=es'
       requestBody:
         required: true
