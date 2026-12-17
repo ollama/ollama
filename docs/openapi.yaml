@@ -224,7 +224,6 @@ components:
           description: Used for fill-in-the-middle models, text that appears after the user prompt and before the model response
         images:
           type: array
-          description: "Base64-encoded images to include in the prompt for a multimodal model."
           items:
             type: string
             description: Base64-encoded images for models that support image input
@@ -374,7 +373,6 @@ components:
       properties:
         function:
           type: object
-          description: "Function name and argument values requested by the model."
           required: [name]
           properties:
             name:
@@ -396,7 +394,6 @@ components:
           description: Type of tool (always `function`)
         function:
           type: object
-          description: "Function name, description, and schema for its arguments."
           required: [name, parameters]
           properties:
             name:
@@ -1088,7 +1085,6 @@ components:
           $ref: "#/components/schemas/ModelOptions"
         stream:
           type: boolean
-          description: "When true, returns a stream of partial responses."
           default: true
         think:
           $ref: "#/components/schemas/ThinkValue"
@@ -1115,7 +1111,6 @@ components:
           description: Timestamp of response creation (ISO 8601)
         message:
           type: object
-          description: "Assistant message returned by the model, including its text or requested tool calls."
           properties:
             role:
               type: string
@@ -1572,7 +1567,7 @@ components:
           description: Model name to show
         verbose:
           type: boolean
-          description: If true, includes large verbose fields in the response.
+          description: For local models, set to `true` to include tensor information and expanded model metadata where available.
     ShowResponse:
       type: object
       properties:
@@ -1672,7 +1667,6 @@ components:
       properties:
         models:
           type: array
-          description: "Models installed locally or listed in the cloud catalog, depending on the host."
           items:
             $ref: "#/components/schemas/ModelSummary"
     Ps:
@@ -1826,7 +1820,6 @@ components:
       properties:
         type:
           type: string
-          description: "Ask the model to choose one of the supplied labels."
           enum: [choice]
         instructions:
           $ref: "#/components/schemas/SystemOneContent"
@@ -1846,7 +1839,6 @@ components:
       properties:
         type:
           type: string
-          description: "Ask the model to choose between true and false."
           enum: [noul]
         instructions:
           $ref: "#/components/schemas/SystemOneContent"
@@ -1856,10 +1848,8 @@ components:
           properties:
             "false":
               type: string
-              description: "Condition under which the answer should be false."
             "true":
               type: string
-              description: "Condition under which the answer should be true."
           additionalProperties: false
     SystemOneScoreQuestion:
       title: Score
@@ -1868,7 +1858,6 @@ components:
       properties:
         type:
           type: string
-          description: "Ask the model to assign a numeric score."
           enum: [score]
         instructions:
           $ref: "#/components/schemas/SystemOneContent"
@@ -1931,7 +1920,6 @@ components:
       properties:
         type:
           type: string
-          description: "Identifies an answer that selects a label."
           enum: [choice]
         choice:
           type: string
@@ -1947,7 +1935,6 @@ components:
       properties:
         type:
           type: string
-          description: "Identifies a true or false answer."
           enum: [noul]
         noul:
           type: number
@@ -1961,7 +1948,6 @@ components:
       properties:
         type:
           type: string
-          description: "Identifies a numeric score answer."
           enum: [score]
         score:
           type: number
@@ -1995,7 +1981,6 @@ components:
               - $ref: "#/components/schemas/SystemOneScoreAnswer"
         usage:
           type: object
-          description: "Input and output token counts for the scoring request."
           required: [input_tokens, output_tokens]
           properties:
             input_tokens:
@@ -2114,7 +2099,6 @@ components:
           description: Included credits available for the full period in USD.
         period:
           type: object
-          description: "Billing period for the included monthly credits."
           required: [from, until]
           properties:
             from:
@@ -2145,24 +2129,18 @@ components:
       properties:
         session:
           $ref: "#/components/schemas/LegacyBalanceLimit"
-          description: "Included usage balance for the current session window."
         weekly:
           $ref: "#/components/schemas/LegacyBalanceLimit"
-          description: "Included usage balance for the current weekly window."
     BalanceResponse:
       type: object
       required: [included, purchased]
       properties:
         included:
-          description: "Usage credits included with the current plan. The shape depends on the plan."
           oneOf:
             - $ref: "#/components/schemas/IncludedBalance"
-              title: "Included credits"
             - $ref: "#/components/schemas/LegacyIncludedBalance"
-              title: "Legacy plan limits"
         purchased:
           type: object
-          description: "Remaining purchased usage credits."
           required: [balance_usd]
           properties:
             balance_usd:
@@ -2492,7 +2470,7 @@ paths:
   /v1/systemone:
     post:
       summary: Answer typed questions
-      description: "Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud."
+      description: "Classify inputs, answer yes/no questions, or assign scores using a System One model."
       operationId: systemone
       servers:
         - url: http://localhost:11434
@@ -2508,11 +2486,11 @@ paths:
           title: System One
           sidebarTitle: System One
         content: |
-          System One returns one JSON response. It accepts text and, on vision-capable decision models, images. Streaming, video, tools, and generation controls are unsupported. See the [Decision guide](/capabilities/decision) for examples.
+          System One returns a single JSON response. Streaming, video, tools, and generation controls are unsupported. See the [Decision guide](/capabilities/decision) for examples.
 
           ### Local requests
 
-          Use Ollama v0.35.0 or later. The request body can be up to 32 MiB, including base64-encoded images. The non-image portion is capped at 64 KiB by default and 1 MiB for models that use the `kev` or `d1` renderer. Ollama rejects input that exceeds the loaded context window. Nimble and Tev also require two token positions for scoring.
+          Use Ollama v0.35.0 or later. The request body can be up to 32 MiB, including base64-encoded images. Excluding images, the limit is 64 KiB by default. Some models support up to 1 MiB. Input must fit the loaded context window. For Nimble and Tev1, leave room for two additional tokens for scoring.
 
           ### Cloud requests
 
@@ -2606,7 +2584,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "413":
-          description: Local text and schema exceed 64 KiB or the request exceeds 32 MiB, or a cloud request exceeds 13 MiB or the model's context window.
+          description: The request exceeds the size limit for the model or server, or the input exceeds the cloud model’s context window.
           content:
             application/json:
               schema:
@@ -3303,7 +3281,7 @@ paths:
   /api/generate:
     post:
       summary: Generate a response
-      description: "Generate a response for a prompt."
+      description: "Generate a response from a prompt."
       operationId: generate
       servers:
         - url: http://localhost:11434
@@ -3315,7 +3293,7 @@ paths:
         - bearerAuth: []
       x-mint:
         content: |
-          To run a cloud model through `http://localhost:11434`, sign in with `ollama signin` and use a model name like `gemma4:cloud`. For direct requests to `https://ollama.com`, use an [API key](/api/authentication#api-keys) and a model name like `gemma4:31b`.
+          See [Cloud models](/cloud/models) for model names and authentication requirements.
         metadata:
           sidebarTitle: Generate a response
         href: /api/generate
@@ -3464,7 +3442,7 @@ paths:
         - bearerAuth: []
       x-mint:
         content: |
-          To run a cloud model through `http://localhost:11434`, sign in with `ollama signin` and use a model name like `gemma4:cloud`. For direct requests to `https://ollama.com`, use an [API key](/api/authentication#api-keys) and a model name like `gemma4:31b`.
+          See [Cloud models](/cloud/models) for model names and authentication requirements.
         metadata:
           sidebarTitle: Chat with a model
         href: /api/chat
@@ -3654,6 +3632,8 @@ paths:
       description: "Generate vector embeddings for input text on the local Ollama server."
       operationId: embed
       x-mint:
+        content: |
+          Ollama returns L2-normalized (unit-length) embeddings. See [Embeddings](/capabilities/embeddings) for examples.
         metadata:
           sidebarTitle: Generate embeddings
         href: /api/embed
@@ -3918,7 +3898,7 @@ paths:
   /api/tags:
     get:
       summary: List models
-      description: "List installed models on the local server or cloud models at https://ollama.com."
+      description: "List models installed on the local server or available in Ollama Cloud."
       operationId: list
       servers:
         - url: http://localhost:11434
@@ -3958,7 +3938,7 @@ paths:
   /api/ps:
     get:
       summary: List running models
-      description: "List models currently loaded by the local server."
+      description: "List models currently loaded into memory on the local server."
       operationId: ps
       x-mint:
         metadata:
@@ -3996,7 +3976,7 @@ paths:
   /api/show:
     post:
       summary: Show model details
-      description: "Get details about a model installed locally or available in the cloud catalog."
+      description: "Get a model's configuration, capabilities, and metadata."
       operationId: show
       servers:
         - url: http://localhost:11434
@@ -4004,6 +3984,8 @@ paths:
         - url: https://ollama.com
           description: Ollama's cloud
       x-mint:
+        content: |
+          Use `capabilities` to check whether a model supports features such as vision, thinking, or tool calling.
         href: /api/show
         metadata:
           sidebarTitle: Show model details
@@ -4125,10 +4107,12 @@ paths:
   /api/create:
     post:
       summary: Create a model
-      description: "Create a model from an existing model or uploaded files."
+      description: "Create a custom model from an existing model or uploaded files."
       operationId: create
       x-mint:
         content: |
+          See [Importing a model](/import) for instructions on creating a model from Safetensors or GGUF files.
+
           If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
@@ -4244,6 +4228,8 @@ paths:
       description: "Copy a local model to a new name."
       operationId: copy
       x-mint:
+        content: |
+          The copy shares the original model's weights, so it uses minimal additional disk space.
         metadata:
           sidebarTitle: Copy a model
         href: /api/copy
@@ -4292,10 +4278,12 @@ paths:
   /api/pull:
     post:
       summary: Pull a model
-      description: "Download a model to the local server."
+      description: "Download or update a model on the local server."
       operationId: pull
       x-mint:
         content: |
+          To update a model, pull it again with the same tag. Ollama downloads only the files missing from the local server.
+
           If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
@@ -4353,6 +4341,8 @@ paths:
       operationId: push
       x-mint:
         content: |
+          To publish to ollama.com, [sign in](/api/authentication#signing-in) and prefix the model name with your username, such as `myuser/mymodel`. Use [Copy a model](/api/copy) to give an existing model a new name.
+
           If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
 
           See the [Errors guide](/api/errors) for other HTTP statuses.
@@ -4410,6 +4400,8 @@ paths:
       operationId: delete
       x-mint:
         content: |
+          Files shared with other models are kept.
+
           See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Delete a model
