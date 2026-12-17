@@ -1251,14 +1251,16 @@ components:
     ModelProgressStreamEvent:
       description: A progress update or an error sent after streaming begins.
       oneOf:
-        - $ref: "#/components/schemas/StatusEvent"
-          title: Progress
-          required:
-            - status
-        - $ref: "#/components/schemas/ErrorResponse"
-          title: Error
-          required:
-            - error
+        - title: Progress
+          type: object
+          required: [status]
+          allOf:
+            - $ref: "#/components/schemas/StatusEvent"
+        - title: Error
+          type: object
+          required: [error]
+          allOf:
+            - $ref: "#/components/schemas/ErrorResponse"
     StatusEvent:
       type: object
       properties:
