@@ -3253,7 +3253,7 @@ paths:
   /api/generate:
     post:
       summary: Generate a response
-      description: Generate a response from a prompt.
+      description: Generates a response for the provided prompt.
       operationId: generate
       x-mint:
         content: |
@@ -3540,7 +3540,7 @@ paths:
   /api/embed:
     post:
       summary: Generate embeddings
-      description: Generate vector embeddings for input text on the local Ollama server.
+      description: Creates vector embeddings representing the input text.
       operationId: embed
       x-mint:
         content: |
@@ -3619,7 +3619,7 @@ paths:
   /v1/models:
     get:
       summary: List OpenAI-compatible models
-      description: "List installed local or cloud models"
+      description: "List installed local or cloud models."
       operationId: openaiListModels
       servers:
         - url: http://localhost:11434
@@ -4018,10 +4018,6 @@ paths:
       x-mint:
         content: |
           See [Importing a model](/import) for instructions on creating a model from Safetensors or GGUF files.
-
-          If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
-
-          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Create a model
         href: /api/create
@@ -4188,10 +4184,6 @@ paths:
       x-mint:
         content: |
           To update a model, pull it again with the same tag. Ollama downloads only the files missing from the local server.
-
-          If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
-
-          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Pull a model
         href: /api/pull
@@ -4239,10 +4231,6 @@ paths:
       x-mint:
         content: |
           To publish to ollama.com, [sign in](/api/authentication#signing-in) and prefix the model name with your username, such as `myuser/mymodel`. Use [Copy a model](/api/copy) to give an existing model a new name.
-
-          If the operation fails midstream, the final JSON line contains an `error` field. The HTTP status stays the same.
-
-          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Push a model
         href: /api/push
@@ -4290,8 +4278,6 @@ paths:
       x-mint:
         content: |
           Files shared with other models are kept.
-
-          See the [Errors guide](/api/errors) for other HTTP statuses.
         metadata:
           sidebarTitle: Delete a model
         href: /api/delete
