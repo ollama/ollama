@@ -3356,6 +3356,46 @@ func TestMemoryParsingWriterIgnoresOutputActivityAfterLoadTrackingStops(t *testi
 	}
 }
 
+func TestStopProcessWaitsForExitWhenKillFails(t *testing.T) {
+	killErr := errors.New("TerminateProcess: Access is denied.")
+	origKill, origWait := killProcess, stopProcessExitWait
+	t.Cleanup(func() { killProcess, stopProcessExitWait = origKill, origWait })
+	killProcess = func(*os.Process) error { return killErr }
+	stopProcessExitWait = time.Second
+
+	start := func(t *testing.T) *llamaServerRunner {
+		t.Helper()
+		// The test binary with no matching tests exits right away; until Wait
+		// is called its ProcessState stays nil, like a process that is exiting.
+		cmd := exec.Command(os.Args[0], "-test.run=^$")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		// Reap after stopProcess returns: it reads ProcessState, which Wait writes.
+		t.Cleanup(func() { _ = cmd.Wait() })
+		return &llamaServerRunner{cmd: cmd, done: make(chan struct{})}
+	}
+
+	t.Run("process exits", func(t *testing.T) {
+		s := start(t)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			close(s.done)
+		}()
+		if err := s.stopProcess(); err != nil {
+			t.Fatalf("stopProcess() = %v, want nil once the process exits", err)
+		}
+	})
+
+	t.Run("process does not exit", func(t *testing.T) {
+		s := start(t)
+		stopProcessExitWait = 50 * time.Millisecond
+		if err := s.stopProcess(); !errors.Is(err, killErr) {
+			t.Fatalf("stopProcess() = %v, want %v", err, killErr)
+		}
+	})
+}
+
 func TestResetLoadAccountingDropsFailedAttemptBuffers(t *testing.T) {
 	runner := &llamaServerRunner{}
 	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
@@ -4333,44 +4373,4 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestStopProcessWaitsForExitWhenKillFails(t *testing.T) {
-	killErr := errors.New("TerminateProcess: Access is denied.")
-	origKill, origWait := killProcess, stopProcessExitWait
-	t.Cleanup(func() { killProcess, stopProcessExitWait = origKill, origWait })
-	killProcess = func(*os.Process) error { return killErr }
-	stopProcessExitWait = time.Second
-
-	start := func(t *testing.T) *llamaServerRunner {
-		t.Helper()
-		// The test binary with no matching tests exits right away; until Wait
-		// is called its ProcessState stays nil, like a process that is exiting.
-		cmd := exec.Command(os.Args[0], "-test.run=^$")
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		// Reap after stopProcess returns: it reads ProcessState, which Wait writes.
-		t.Cleanup(func() { _ = cmd.Wait() })
-		return &llamaServerRunner{cmd: cmd, done: make(chan struct{})}
-	}
-
-	t.Run("process exits", func(t *testing.T) {
-		s := start(t)
-		go func() {
-			time.Sleep(50 * time.Millisecond)
-			close(s.done)
-		}()
-		if err := s.stopProcess(); err != nil {
-			t.Fatalf("stopProcess() = %v, want nil once the process exits", err)
-		}
-	})
-
-	t.Run("process does not exit", func(t *testing.T) {
-		s := start(t)
-		stopProcessExitWait = 50 * time.Millisecond
-		if err := s.stopProcess(); !errors.Is(err, killErr) {
-			t.Fatalf("stopProcess() = %v, want %v", err, killErr)
-		}
-	})
 }
