@@ -81,6 +81,9 @@ async function configure({cwd, agentDir: override, model, args, offline, npmSour
         try {
             await packages.install(npmSource);
         } catch (npmError) {
+            if (npmError?.code === "ENOENT" && npmError.path === "npm") {
+                throw new Error("npm was not found on PATH. Install Node.js LTS (includes npm) from https://nodejs.org/, then rerun `ollama launch pi`.");
+            }
             source = gitFallback;
             try {
                 await packages.install(gitFallback);

@@ -259,7 +259,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 		})
 	}
 	path := filepath.Join(agent, "settings.json")
-	t.Run("both sources unavailable", func(t *testing.T) {
+	t.Run("Pi installed without npm or Git", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("uses a POSIX PATH with only Node")
 		}
@@ -276,10 +276,9 @@ func TestPiNativePluginSetup(t *testing.T) {
 		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := configurePi(bin, IntegrationLaunchRequest{}, false); err == nil ||
-			!strings.Contains(err.Error(), "Could not install the Ollama Pi plugin from npm") ||
-			!strings.Contains(err.Error(), "Git fallback failed: Git is missing") {
-			t.Fatalf("expected both install failures, got %v", err)
+		const want = "Pi setup failed: npm was not found on PATH. Install Node.js LTS (includes npm) from https://nodejs.org/, then rerun `ollama launch pi`."
+		if err := configurePi(bin, IntegrationLaunchRequest{}, false); err == nil || err.Error() != want {
+			t.Fatalf("expected Node.js installation guidance, got %v", err)
 		}
 		if after, err := os.ReadFile(path); err != nil || string(after) != original {
 			t.Fatalf("Pi settings changed: %s (%v)", after, err)
