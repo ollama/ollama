@@ -107,7 +107,11 @@ func readServerConfigCloudDisabled() (bool, error) {
 }
 
 func serverConfigPath() (string, error) {
-	return filepath.Join(envconfig.Home(), serverConfigFilename), nil
+	dir, err := envconfig.HomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve Ollama home directory: %w", err)
+	}
+	return filepath.Join(dir, serverConfigFilename), nil
 }
 
 func cloudStatusSource(envDisabled bool, configDisabled bool) string {

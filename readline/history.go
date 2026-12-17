@@ -39,7 +39,11 @@ func NewHistory() (*History, error) {
 }
 
 func (h *History) Init() error {
-	path := filepath.Join(envconfig.Home(), "history")
+	dir, err := envconfig.HomeDir()
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "history")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

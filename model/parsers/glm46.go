@@ -2,13 +2,17 @@ package parsers
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"log/slog"
+	"reflect"
+	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/orderedmap"
 	"github.com/ollama/ollama/logutil"
 )
 
@@ -29,13 +33,19 @@ const (
 	glm46ThinkingCloseTag = "</think>"
 	glm46ToolOpenTag      = "<tool_call>"
 	glm46ToolCloseTag     = "</tool_call>"
+	glm46ArgKeyOpenTag    = "<arg_key>"
+	glm46ArgKeyCloseTag   = "</arg_key>"
+	glm46ArgValueOpenTag  = "<arg_value>"
+	glm46ArgValueCloseTag = "</arg_value>"
 )
 
 type GLM46Parser struct {
-	state     glm46ParserState
-	buffer    strings.Builder
-	tools     []api.Tool
-	callIndex int
+	state           glm46ParserState
+	buffer          strings.Builder
+	tools           []api.Tool
+	callIndex       int
+	thinkingEnabled bool
+	preserveHistory bool
 }
 
 func (p *GLM46Parser) HasToolSupport() bool {
@@ -46,10 +56,32 @@ func (p *GLM46Parser) HasThinkingSupport() bool {
 	return true
 }
 
-// func (p *GLM46Parser) Init(tools []api.Tool, lastMessage *api.Message) []api.Tool {
+func (p *GLM46Parser) ThinkingClose() []string {
+	if p.thinkingEnabled {
+		return []string{glm46ThinkingCloseTag}
+	}
+	return nil
+}
+
+func (p *GLM46Parser) PreservedTokens() []string {
+	return []string{
+		glm46ThinkingOpenTag,
+		glm46ThinkingCloseTag,
+		glm46ToolOpenTag,
+		glm46ToolCloseTag,
+		glm46ArgKeyOpenTag,
+		glm46ArgKeyCloseTag,
+		glm46ArgValueOpenTag,
+		glm46ArgValueCloseTag,
+	}
+}
+
 func (p *GLM46Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
+	p.buffer.Reset()
+	p.state = glm46ParserState_LookingForThinkingOpen
 	p.tools = tools
 	p.callIndex = 0
+	p.thinkingEnabled = thinkValue == nil || thinkValue.Bool()
 	return tools
 }
 
@@ -79,6 +111,14 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 	p.buffer.WriteString(s)
 	events := p.parseEvents()
 
+	if done && (p.state == glm46ParserState_ToolStartedEatingWhitespace || p.state == glm46ParserState_CollectingToolContent) {
+		event, err := p.finalizeToolCall()
+		if err != nil {
+			return "", "", nil, fmt.Errorf("incomplete GLM tool call: %v", err)
+		}
+		events = append(events, event)
+	}
+
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
 	var thinkingSb strings.Builder
@@ -86,7 +126,7 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 	for _, event := range events {
 		switch event := event.(type) {
 		case glm46EventRawToolCall:
-			toolCall, err := parseGLM46ToolCall(event, p.tools)
+			toolCall, err := parseGLM46ToolCall(event, p.tools, p.preserveHistory)
 			if err != nil {
 				slog.Warn("glm-4.6 tool call parsing failed", "error", err)
 				return "", "", nil, err
@@ -104,6 +144,67 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 	}
 
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
+}
+
+func (p *GLM46Parser) finalizeToolCall() (glm46EventRawToolCall, error) {
+	raw := p.buffer.String()
+	if overlapLen := overlap(raw, glm46ToolCloseTag); overlapLen > 0 {
+		raw = strings.TrimRightFunc(raw[:len(raw)-overlapLen], unicode.IsSpace)
+	}
+
+	escaped := escapeGLM46Content(raw, p.preserveHistory)
+	var parsed GLMToolCallXML
+	if err := xml.Unmarshal([]byte("<tool_call>"+escaped+"</tool_call>"), &parsed); err != nil {
+		return glm46EventRawToolCall{}, err
+	}
+	if err := validateFinalGLM46ToolCall(parsed, p.tools, p.preserveHistory); err != nil {
+		return glm46EventRawToolCall{}, err
+	}
+
+	p.buffer.Reset()
+	p.state = glm46ParserState_CollectingContent
+	return glm46EventRawToolCall{raw: raw}, nil
+}
+
+// validateFinalGLM46ToolCall is intentionally stricter than normal GLM parsing.
+// At end-of-stream only the outer closing tag may be missing; repairing a
+// truncated argument could turn partial model output into a mutating tool call.
+func validateFinalGLM46ToolCall(parsed GLMToolCallXML, tools []api.Tool, preserveHistory bool) error {
+	functionName := strings.TrimSpace(parsed.Content)
+	if functionName == "" {
+		return fmt.Errorf("empty function name")
+	}
+	if len(parsed.Keys) != len(parsed.Values) {
+		return fmt.Errorf("mismatched arg_key and arg_value counts: %d keys, %d values", len(parsed.Keys), len(parsed.Values))
+	}
+
+	var declaredTool *api.Tool
+	for i := range tools {
+		if tools[i].Function.Name == functionName {
+			declaredTool = &tools[i]
+			break
+		}
+	}
+	if declaredTool == nil {
+		return fmt.Errorf("tool %q is not declared", functionName)
+	}
+
+	seen := make(map[string]struct{}, len(parsed.Keys))
+	for _, rawKey := range parsed.Keys {
+		key := glmToolArgumentName(rawKey, declaredTool.Function.Parameters.Properties, preserveHistory)
+		_, declared := declaredTool.Function.Parameters.Properties.Get(key)
+		if key == "" || (preserveHistory && !declared && strings.TrimSpace(key) == "") {
+			return fmt.Errorf("empty argument name")
+		}
+		seen[key] = struct{}{}
+	}
+
+	for _, required := range declaredTool.Function.Parameters.Required {
+		if _, ok := seen[required]; !ok {
+			return fmt.Errorf("required argument %q is missing for tool %q", required, functionName)
+		}
+	}
+	return nil
 }
 
 func (p *GLM46Parser) parseEvents() []glm46Event {
@@ -139,12 +240,14 @@ func (p *GLM46Parser) eatLeadingWhitespaceAndTransitionTo(nextState glm46ParserS
 	return nil, true // Successfully transitioned
 }
 
-// glm46SplitAtTag splits the buffer at the given tag, returns the content before (trimmed of trailing whitespace),
-// the content after (optionally trimmed of leading whitespace), and updates the buffer
-func glm46SplitAtTag(p *GLM46Parser, tag string, trimAfter bool) (string, string) {
+// glm46SplitAtTag splits the buffer at the tag, optionally trimming each
+// side, and updates the buffer to contain the remaining text.
+func glm46SplitAtTag(p *GLM46Parser, tag string, trimBefore, trimAfter bool) (string, string) {
 	split := strings.SplitN(p.buffer.String(), tag, 2)
 	before := split[0]
-	before = strings.TrimRightFunc(before, unicode.IsSpace)
+	if trimBefore {
+		before = strings.TrimRightFunc(before, unicode.IsSpace)
+	}
 	after := split[1]
 	if trimAfter {
 		after = strings.TrimLeftFunc(after, unicode.IsSpace)
@@ -191,7 +294,7 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 	case glm46ParserState_CollectingThinking:
 		acc := p.buffer.String()
 		if strings.Contains(acc, glm46ThinkingCloseTag) {
-			thinking, remaining := glm46SplitAtTag(p, glm46ThinkingCloseTag, true)
+			thinking, remaining := glm46SplitAtTag(p, glm46ThinkingCloseTag, !p.preserveHistory, true)
 			if len(thinking) > 0 {
 				events = append(events, glm46EventThinkingContent{content: thinking})
 			}
@@ -235,7 +338,7 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 
 	case glm46ParserState_CollectingContent:
 		if strings.Contains(p.buffer.String(), glm46ToolOpenTag) {
-			before, after := glm46SplitAtTag(p, glm46ToolOpenTag, true)
+			before, after := glm46SplitAtTag(p, glm46ToolOpenTag, true, true)
 			if len(before) > 0 {
 				events = append(events, glm46EventContent{content: before})
 			}
@@ -278,7 +381,7 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 	case glm46ParserState_CollectingToolContent:
 		acc := p.buffer.String()
 		if strings.Contains(acc, glm46ToolCloseTag) {
-			toolContent, _ := glm46SplitAtTag(p, glm46ToolCloseTag, true)
+			toolContent, _ := glm46SplitAtTag(p, glm46ToolCloseTag, true, true)
 			if len(toolContent) == 0 {
 				slog.Warn("glm46 tool call closing tag found but no content before it")
 			}
@@ -305,19 +408,29 @@ type GLMToolCallXML struct {
 }
 
 // escapeGLM46Content escapes XML entities in text content while preserving arg_key/arg_value tags
-func escapeGLM46Content(s string) string {
+func escapeGLM46Content(s string, preserveHistory bool) string {
 	var result strings.Builder
 	inTag := false
+	var closing string
 
 	for i := range len(s) {
 		ch := s[i]
 
 		if ch == '<' {
-			// Check if this is a known tag
-			if strings.HasPrefix(s[i:], "<arg_key>") ||
-				strings.HasPrefix(s[i:], "</arg_key>") ||
-				strings.HasPrefix(s[i:], "<arg_value>") ||
-				strings.HasPrefix(s[i:], "</arg_value>") {
+			switch {
+			case preserveHistory && closing != "":
+				// The publisher writes string arguments verbatim.
+				if strings.HasPrefix(s[i:], closing) {
+					inTag, closing = true, ""
+				}
+			case preserveHistory && strings.HasPrefix(s[i:], glm46ArgKeyOpenTag):
+				inTag, closing = true, glm46ArgKeyCloseTag
+			case preserveHistory && strings.HasPrefix(s[i:], glm46ArgValueOpenTag):
+				inTag, closing = true, glm46ArgValueCloseTag
+			case strings.HasPrefix(s[i:], glm46ArgKeyOpenTag) ||
+				strings.HasPrefix(s[i:], glm46ArgKeyCloseTag) ||
+				strings.HasPrefix(s[i:], glm46ArgValueOpenTag) ||
+				strings.HasPrefix(s[i:], glm46ArgValueCloseTag):
 				inTag = true
 			}
 		}
@@ -336,6 +449,13 @@ func escapeGLM46Content(s string) string {
 				result.WriteString("&lt;")
 			case '>':
 				result.WriteString("&gt;")
+			case '\r':
+				if preserveHistory {
+					// XML decoding otherwise normalizes literal carriage returns.
+					result.WriteString("&#13;")
+				} else {
+					result.WriteByte(ch)
+				}
 			default:
 				result.WriteByte(ch)
 			}
@@ -369,7 +489,7 @@ const (
 // When a tag is missing, it inserts the tag and consumes any text in between.
 func repairGLM46XML(s string) string {
 	// tagCycle is the repeating sequence of tags after the function name.
-	tagCycle := [phaseCount]string{"<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"}
+	tagCycle := [phaseCount]string{glm46ArgKeyOpenTag, glm46ArgKeyCloseTag, glm46ArgValueOpenTag, glm46ArgValueCloseTag}
 
 	// findNextTag returns the index and identity of the earliest known tag in s.
 	findNextTag := func(s string) (int, string) {
@@ -407,11 +527,11 @@ func repairGLM46XML(s string) string {
 	// the function name and key content (e.g. "weather city</arg_key>").
 	// Function names cannot contain space, so split at the first space.
 	phase := phaseArgKeyOpen
-	if firstTag != "<arg_key>" {
+	if firstTag != glm46ArgKeyOpenTag {
 		if spIdx := strings.IndexFunc(prefix, unicode.IsSpace); spIdx != -1 {
 			result.WriteString(prefix[:spIdx])
 			keyContent := strings.TrimLeftFunc(prefix[spIdx:], unicode.IsSpace)
-			result.WriteString("<arg_key>")
+			result.WriteString(glm46ArgKeyOpenTag)
 			result.WriteString(keyContent)
 			phase = phaseArgKeyClose
 		} else {
@@ -492,23 +612,23 @@ func repairGLM46XML(s string) string {
 	// If we stopped mid-pair (after an opening tag), close it
 	switch phase {
 	case phaseArgKeyClose: // after <arg_key>, expecting text/</arg_key>
-		result.WriteString("</arg_key>")
-		result.WriteString("<arg_value>")
-		result.WriteString("</arg_value>")
+		result.WriteString(glm46ArgKeyCloseTag)
+		result.WriteString(glm46ArgValueOpenTag)
+		result.WriteString(glm46ArgValueCloseTag)
 	case phaseArgValOpen: // after </arg_key>, expecting <arg_value>
-		result.WriteString("<arg_value>")
-		result.WriteString("</arg_value>")
+		result.WriteString(glm46ArgValueOpenTag)
+		result.WriteString(glm46ArgValueCloseTag)
 	case phaseArgValClose: // after <arg_value>, expecting text/</arg_value>
-		result.WriteString("</arg_value>")
+		result.WriteString(glm46ArgValueCloseTag)
 	}
 
 	return result.String()
 }
 
-func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
+func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHistory bool) (api.ToolCall, error) {
 	// Escape any unescaped entities in text content
 	// We need to escape text between tags, but not the tags themselves
-	escaped := escapeGLM46Content(raw.raw)
+	escaped := escapeGLM46Content(raw.raw, preserveHistory)
 
 	// Wrap the content in a root element to make it valid XML
 	xmlString := "<tool_call>" + escaped + "</tool_call>"
@@ -516,6 +636,9 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCa
 	// Parse XML into struct, retrying once with repaired XML if it fails
 	var parsed GLMToolCallXML
 	if err := xml.Unmarshal([]byte(xmlString), &parsed); err != nil {
+		if preserveHistory {
+			return api.ToolCall{}, fmt.Errorf("failed to parse XML: %w", err)
+		}
 		parsed = GLMToolCallXML{}
 		repaired := "<tool_call>" + repairGLM46XML(escaped) + "</tool_call>"
 		if err2 := xml.Unmarshal([]byte(repaired), &parsed); err2 != nil {
@@ -551,28 +674,154 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool) (api.ToolCa
 		},
 	}
 
+	var properties *api.ToolPropertiesMap
+	if matchedTool != nil {
+		properties = matchedTool.Function.Parameters.Properties
+	}
+	var structures map[string]json.RawMessage
 	for i := range parsed.Keys {
-		key := strings.TrimSpace(parsed.Keys[i])
+		key := glmToolArgumentName(parsed.Keys[i], properties, preserveHistory)
 		value := parsed.Values[i] // Don't trim here - parseValue handles it
 
 		// Look up parameter type
 		var paramType api.PropertyType
-		if matchedTool != nil && matchedTool.Function.Parameters.Properties != nil {
-			if prop, ok := matchedTool.Function.Parameters.Properties.Get(key); ok {
-				// Handle anyOf by collecting all types from the union
-				if len(prop.AnyOf) > 0 {
-					for _, anyOfProp := range prop.AnyOf {
-						paramType = append(paramType, anyOfProp.Type...)
-					}
-				} else {
-					paramType = prop.Type
+		if prop, ok := properties.Get(key); ok {
+			// Handle anyOf by collecting all types from the union
+			if len(prop.AnyOf) > 0 {
+				for _, anyOfProp := range prop.AnyOf {
+					paramType = append(paramType, anyOfProp.Type...)
 				}
+			} else {
+				paramType = prop.Type
 			}
 		}
 
-		// Parse value with type coercion
-		toolCall.Function.Arguments.Set(key, parseValue(value, paramType))
+		var argument any
+		switch {
+		case len(paramType) == 1 && paramType[0] == "string":
+			argument = value
+		case preserveHistory:
+			argument = parseGLM53ToolArgument(value, paramType)
+		default:
+			argument = parseValue(value, paramType)
+		}
+		toolCall.Function.Arguments.Set(key, argument)
+		if preserveHistory {
+			switch argument.(type) {
+			case map[string]any, []any:
+				if structures == nil {
+					structures = make(map[string]json.RawMessage)
+				}
+				structures[key] = json.RawMessage(value)
+			default:
+				delete(structures, key)
+			}
+		}
+	}
+	if len(structures) != 0 {
+		if err := retainGLM53ArgumentOrder(&toolCall.Function.Arguments, structures); err != nil {
+			return api.ToolCall{}, fmt.Errorf("tool %q arguments: %w", functionName, err)
+		}
 	}
 
 	return toolCall, nil
+}
+
+func retainGLM53ArgumentOrder(arguments *api.ToolCallFunctionArguments, structures map[string]json.RawMessage) error {
+	// Decode the structured arguments through the SDK's order-preserving path.
+	// Keep the parser's scalar types and copy precise numbers into those same
+	// nested containers so JSON serialization retains the recorded key order.
+	source := orderedmap.New[string, json.RawMessage]()
+	for key := range arguments.All() {
+		source.Set(key, structures[key])
+	}
+	data, err := json.Marshal(source)
+	if err != nil {
+		return err
+	}
+	var ordered api.ToolCallFunctionArguments
+	if err := json.Unmarshal(data, &ordered); err != nil {
+		// Generated arguments can carry json.Number values beyond the SDK
+		// request decoder's float64 range. Keep the parsed values in that case.
+		if typeErr, ok := err.(*json.UnmarshalTypeError); ok && typeErr.Type == reflect.TypeFor[float64]() {
+			return nil
+		}
+		return err
+	}
+	for key, value := range arguments.All() {
+		if _, ok := structures[key]; !ok {
+			ordered.Set(key, value)
+			continue
+		}
+		decoded, _ := ordered.Get(key)
+		copyGLM53ArgumentNumbers(decoded, value)
+	}
+	*arguments = ordered
+	return nil
+}
+
+func copyGLM53ArgumentNumbers(decoded, exact any) any {
+	switch v := exact.(type) {
+	case json.Number:
+		return v
+	case map[string]any:
+		fields := decoded.(map[string]any)
+		for key, value := range v {
+			fields[key] = copyGLM53ArgumentNumbers(fields[key], value)
+		}
+	case []any:
+		items := decoded.([]any)
+		for i, value := range v {
+			items[i] = copyGLM53ArgumentNumbers(items[i], value)
+		}
+	}
+	return decoded
+}
+
+func glmToolArgumentName(raw string, properties *api.ToolPropertiesMap, preserveHistory bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if !preserveHistory || trimmed == raw {
+		return trimmed
+	}
+	if _, ok := properties.Get(raw); ok {
+		return raw
+	}
+	// Accept surrounding model whitespace when it identifies a declared property.
+	if _, ok := properties.Get(trimmed); ok {
+		return trimmed
+	}
+	return raw
+}
+
+func parseGLM53ToolArgument(raw string, paramType api.PropertyType) any {
+	if len(paramType) == 0 {
+		return parseTypedToolValue(raw, paramType)
+	}
+	input := strings.Trim(raw, " \t\r\n")
+	if len(input) != 0 && json.Valid([]byte(input)) {
+		switch input[0] {
+		case '[', '{':
+			want := "array"
+			if input[0] == '{' {
+				want = "object"
+			}
+			if slices.Contains(paramType, want) {
+				d := json.NewDecoder(strings.NewReader(input))
+				d.UseNumber()
+				var value any
+				if d.Decode(&value) == nil {
+					return value
+				}
+			}
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			if slices.Contains(paramType, "number") {
+				return json.Number(input)
+			}
+		}
+	}
+	value := parseTypedToolValue(input, paramType)
+	if _, ok := value.(string); ok {
+		return raw
+	}
+	return value
 }

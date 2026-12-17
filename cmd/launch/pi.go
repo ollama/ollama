@@ -1,10 +1,12 @@
 package launch
 
 import (
+	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,254 +14,222 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/cmd/internal/fileutil"
-	"github.com/ollama/ollama/envconfig"
-	"github.com/ollama/ollama/types/model"
+	"golang.org/x/mod/semver"
+	"golang.org/x/term"
 )
 
-// Pi implements Runner and Editor for Pi (Pi Coding Agent) integration
+// Pi implements Runner for Pi (Pi Coding Agent) integration.
 type Pi struct{}
+
+const (
+	piNpmPackage   = "@earendil-works/pi-coding-agent"
+	piMinVersion   = "1.5.2"
+	piOllamaSource = "git:github.com/ollama/pi-ollama"
+)
 
 func (p *Pi) String() string { return "Pi" }
 
-func (p *Pi) Run(model string, args []string) error {
-	if _, err := exec.LookPath("pi"); err != nil {
-		return fmt.Errorf("pi is not installed, install with: npm install -g @mariozechner/pi-coding-agent")
+func (p *Pi) Run(model string, _ []LaunchModel, args []string) error {
+	forward := piLaunchArgs(model, args)
+	bin, err := preparePi(IntegrationLaunchRequest{ExtraArgs: args})
+	if err != nil {
+		return err
 	}
-
-	cmd := exec.Command("pi", args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd := exec.Command(bin, forward...)
+	cmd.Env = append(os.Environ(), "OLLAMA_LAUNCH_PI=1")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }
 
-func (p *Pi) Paths() []string {
-	home, err := os.UserHomeDir()
+func preparePi(req IntegrationLaunchRequest) (string, error) {
+	offlineEnv := strings.ToLower(os.Getenv("PI_OFFLINE"))
+	offline := slices.Contains(req.ExtraArgs, "--offline") || offlineEnv == "1" || offlineEnv == "true" || offlineEnv == "yes"
+	if offline {
+		if _, err := exec.LookPath("pi"); err != nil {
+			return "", fmt.Errorf("Pi is missing and offline setup was requested; install Pi online first")
+		}
+	}
+	bin, err := ensurePiInstalled()
 	if err != nil {
-		return nil
+		return "", err
 	}
-
-	var paths []string
-	modelsPath := filepath.Join(home, ".pi", "agent", "models.json")
-	if _, err := os.Stat(modelsPath); err == nil {
-		paths = append(paths, modelsPath)
+	if err := checkPiVersion(bin); err != nil {
+		return "", err
 	}
-	settingsPath := filepath.Join(home, ".pi", "agent", "settings.json")
-	if _, err := os.Stat(settingsPath); err == nil {
-		paths = append(paths, settingsPath)
+	if req.ConfigureOnly || offline || !piPluginDeclared() {
+		if err := configurePi(bin, req, offline); err != nil {
+			return "", err
+		}
 	}
-	return paths
+	return bin, nil
 }
 
-func (p *Pi) Edit(models []string) error {
-	if len(models) == 0 {
-		return nil
-	}
-
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-
-	configPath := filepath.Join(home, ".pi", "agent", "models.json")
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
-		return err
-	}
-
-	config := make(map[string]any)
-	if data, err := os.ReadFile(configPath); err == nil {
-		_ = json.Unmarshal(data, &config)
-	}
-
-	providers, ok := config["providers"].(map[string]any)
-	if !ok {
-		providers = make(map[string]any)
-	}
-
-	ollama, ok := providers["ollama"].(map[string]any)
-	if !ok {
-		ollama = map[string]any{
-			"baseUrl": envconfig.Host().String() + "/v1",
-			"api":     "openai-completions",
-			"apiKey":  "ollama",
+// Recognize the source Launch installs even when its checkout is missing.
+// Pi handles other source formats, manual extensions and project trust.
+func piPluginDeclared() bool {
+	dir := os.Getenv("PI_CODING_AGENT_DIR")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
 		}
+		dir = filepath.Join(home, ".pi", "agent")
 	}
-
-	existingModels, ok := ollama["models"].([]any)
-	if !ok {
-		existingModels = make([]any, 0)
+	data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	var settings struct{ Packages []any }
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		return false
 	}
-
-	// Build set of selected models to track which need to be added
-	selectedSet := make(map[string]bool, len(models))
-	for _, m := range models {
-		selectedSet[m] = true
-	}
-
-	// Build new models list:
-	// 1. Keep user-managed models (no _launch marker) - untouched
-	// 2. Keep ollama-managed models (_launch marker) that are still selected,
-	//    except stale cloud entries that should be rebuilt below
-	// 3. Add new ollama-managed models
-	var newModels []any
-	for _, m := range existingModels {
-		if modelObj, ok := m.(map[string]any); ok {
-			if id, ok := modelObj["id"].(string); ok {
-				// User-managed model (no _launch marker) - always preserve
-				if !isPiOllamaModel(modelObj) {
-					newModels = append(newModels, m)
-				} else if selectedSet[id] {
-					// Rebuild stale managed cloud entries so createConfig refreshes
-					// the whole entry instead of patching it in place.
-					if !hasContextWindow(modelObj) {
-						if _, ok := lookupCloudModelLimit(id); ok {
-							continue
-						}
-					}
-					newModels = append(newModels, m)
-					selectedSet[id] = false
-				}
-			}
+	for _, pkg := range settings.Packages {
+		if filtered, ok := pkg.(map[string]any); ok {
+			pkg = filtered["source"]
 		}
-	}
-
-	// Add newly selected models that weren't already in the list
-	client := api.NewClient(envconfig.Host(), http.DefaultClient)
-	ctx := context.Background()
-	for _, model := range models {
-		if selectedSet[model] {
-			newModels = append(newModels, createConfig(ctx, client, model))
+		if source, ok := pkg.(string); ok && (source == piOllamaSource || strings.HasPrefix(source, piOllamaSource+"@")) {
+			return true
 		}
-	}
-
-	ollama["models"] = newModels
-	providers["ollama"] = ollama
-	config["providers"] = providers
-
-	configData, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := fileutil.WriteWithBackup(configPath, configData); err != nil {
-		return err
-	}
-
-	// Update settings.json with default provider and model
-	settingsPath := filepath.Join(home, ".pi", "agent", "settings.json")
-	settings := make(map[string]any)
-	if data, err := os.ReadFile(settingsPath); err == nil {
-		_ = json.Unmarshal(data, &settings)
-	}
-
-	settings["defaultProvider"] = "ollama"
-	settings["defaultModel"] = models[0]
-
-	settingsData, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return err
-	}
-	return fileutil.WriteWithBackup(settingsPath, settingsData)
-}
-
-func (p *Pi) Models() []string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-
-	configPath := filepath.Join(home, ".pi", "agent", "models.json")
-	config, err := fileutil.ReadJSON(configPath)
-	if err != nil {
-		return nil
-	}
-
-	providers, _ := config["providers"].(map[string]any)
-	ollama, _ := providers["ollama"].(map[string]any)
-	models, _ := ollama["models"].([]any)
-
-	var result []string
-	for _, m := range models {
-		if modelObj, ok := m.(map[string]any); ok {
-			if id, ok := modelObj["id"].(string); ok {
-				result = append(result, id)
-			}
-		}
-	}
-	slices.Sort(result)
-	return result
-}
-
-// isPiOllamaModel reports whether a model config entry is managed by ollama launch
-func isPiOllamaModel(cfg map[string]any) bool {
-	if v, ok := cfg["_launch"].(bool); ok && v {
-		return true
 	}
 	return false
 }
 
-func hasContextWindow(cfg map[string]any) bool {
-	switch v := cfg["contextWindow"].(type) {
-	case float64:
-		return v > 0
-	case int:
-		return v > 0
-	case int64:
-		return v > 0
-	default:
-		return false
+func checkPiVersion(bin string) error {
+	output, err := exec.Command(bin, "--version").Output()
+	version := "v" + strings.TrimPrefix(strings.TrimSpace(string(output)), "v")
+	upgrade := "Update Pi:\n  npm install -g " + piNpmPackage + "@latest"
+	if err != nil || !semver.IsValid(version) {
+		return fmt.Errorf("could not verify Pi %s or newer\n\n%s", piMinVersion, upgrade)
 	}
+	if semver.Compare(version, "v"+piMinVersion) < 0 {
+		return fmt.Errorf("Pi %s or newer is required (found %s)\n\n%s", piMinVersion, strings.TrimPrefix(version, "v"), upgrade)
+	}
+	return nil
 }
 
-// createConfig builds Pi model config with capability detection
-func createConfig(ctx context.Context, client *api.Client, modelID string) map[string]any {
-	cfg := map[string]any{
-		"id":      modelID,
-		"_launch": true,
+func piLaunchArgs(model string, args []string) []string {
+	if model == "" {
+		return args
 	}
-	if l, ok := lookupCloudModelLimit(modelID); ok {
-		cfg["contextWindow"] = l.Context
+	model = "ollama/" + strings.TrimPrefix(model, "ollama/")
+	nativeArgs := args
+	if end := slices.Index(args, "--"); end >= 0 {
+		nativeArgs = args[:end]
 	}
+	if idx := slices.Index(nativeArgs, "--model"); idx >= 0 && idx+1 < len(nativeArgs) {
+		return args
+	}
+	// Pi treats a qualified model ID as a hint unless the provider is explicit.
+	return append([]string{"--provider", "ollama", "--model", model}, args...)
+}
 
-	applyCloudContextFallback := func() {
-		if l, ok := lookupCloudModelLimit(modelID); ok {
-			cfg["contextWindow"] = l.Context
-		}
-	}
+//go:embed pi_setup.mjs
+var piSetupExtension []byte
 
-	resp, err := client.Show(ctx, &api.ShowRequest{Model: modelID})
+func configurePi(bin string, req IntegrationLaunchRequest, offline bool) error {
+	model := ""
+	if req.ConfigureOnly {
+		model = req.ModelOverride
+	}
+	if model == "ollama/" {
+		return fmt.Errorf("missing model name after ollama/")
+	}
+	dir, err := os.MkdirTemp("", "ollama-pi-setup-")
 	if err != nil {
-		applyCloudContextFallback()
-		return cfg
+		return err
+	}
+	defer os.RemoveAll(dir)
+	probe := filepath.Join(dir, "setup.mjs")
+	if err := os.WriteFile(probe, piSetupExtension, 0o600); err != nil {
+		return err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	input, err := json.Marshal(map[string]any{
+		"cwd": cwd, "agentDir": os.Getenv("PI_CODING_AGENT_DIR"), "args": req.ExtraArgs,
+		"offline": offline, "configureOnly": req.ConfigureOnly, "model": strings.TrimPrefix(model, "ollama/"), "plugin": piOllamaSource,
+	})
+	if err != nil {
+		return err
+	}
+	// Load only our setup extension. It uses the installed Pi SDK to inspect
+	// the real profile without running user extensions or starting a session.
+	cmd := exec.Command(bin, "--no-extensions", "--no-approve", "--no-mcp", "-e", probe, "--help")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+dir, "PI_OFFLINE=1")
+	cmd.Stdin = bytes.NewReader(input)
+	if err := runPiSetupCommand(cmd, "ollama-pi-ready"); err != nil {
+		return fmt.Errorf("Pi setup failed: %w", err)
+	}
+	return nil
+}
+
+func ensurePiInstalled() (string, error) {
+	if _, err := exec.LookPath("pi"); err == nil {
+		return "pi", nil
 	}
 
-	// Set input types based on vision capability
-	if slices.Contains(resp.Capabilities, model.CapabilityVision) {
-		cfg["input"] = []string{"text", "image"}
-	} else {
-		cfg["input"] = []string{"text"}
+	if _, err := exec.LookPath("npm"); err != nil {
+		return "", fmt.Errorf("pi is not installed and required dependencies are missing\n\nInstall the following first:\n  npm (Node.js): https://nodejs.org/\n\nThen re-run:\n  ollama launch pi")
 	}
 
-	// Set reasoning based on thinking capability
-	if slices.Contains(resp.Capabilities, model.CapabilityThinking) {
-		cfg["reasoning"] = true
+	ok, err := ConfirmPrompt("Install Pi with npm?")
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("pi installation cancelled")
 	}
 
-	// Extract context window from ModelInfo. For known cloud models, the
-	// pre-filled shared limit remains unless the server provides a positive value.
-	hasContextWindow := false
-	for key, val := range resp.ModelInfo {
-		if strings.HasSuffix(key, ".context_length") {
-			if ctxLen, ok := val.(float64); ok && ctxLen > 0 {
-				cfg["contextWindow"] = int(ctxLen)
-				hasContextWindow = true
-			}
-			break
+	if err := runPiSetupCommand(exec.Command("npm", "install", "-g", piNpmPackage+"@latest"), ""); err != nil {
+		return "", fmt.Errorf("failed to install pi: %w", err)
+	}
+	if _, err := exec.LookPath("pi"); err != nil {
+		return "", fmt.Errorf("pi was installed but the binary was not found on PATH\n\nYou may need to restart your shell")
+	}
+	return "pi", nil
+}
+
+func runPiSetupCommand(cmd *exec.Cmd, marker string) error {
+	if isInteractiveSession() && term.IsTerminal(int(os.Stderr.Fd())) {
+		// Keep stdin in normal mode so Ctrl+C interrupts the installer.
+		defer defaultSpinner("Preparing Pi").Stop()
+	}
+	var diagnostics bytes.Buffer
+	cmd.Stderr = &diagnostics
+	out, err := cmd.Output()
+	if err == nil && marker != "" {
+		// Pi can print help and exit successfully if the setup extension failed to load.
+		out = bytes.TrimSpace(out)
+		if string(out[bytes.LastIndexByte(out, '\n')+1:]) != marker {
+			err = fmt.Errorf("Pi did not complete Ollama plugin setup")
 		}
 	}
-	if !hasContextWindow {
-		applyCloudContextFallback()
+	if err == nil {
+		return nil
+	}
+	msg := strings.TrimSpace(diagnostics.String())
+	if msg == "" && marker == "" {
+		msg = strings.TrimSpace(string(out))
+	}
+	if msg == "" {
+		return err
+	}
+	if marker != "" {
+		// The setup extension emits a user-facing diagnostic on stderr.
+		return errors.New(msg)
+	}
+	return fmt.Errorf("%w: %s", err, msg)
+}
+
+func shouldManageOllamaWebSearch() bool {
+	client, err := api.ClientFromEnvironment()
+	if err != nil {
+		return true
 	}
 
-	return cfg
+	disabled, known := cloudStatusDisabled(context.Background(), client)
+	if known && disabled {
+		return false
+	}
+	return true
 }

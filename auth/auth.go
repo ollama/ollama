@@ -20,7 +20,11 @@ import (
 const defaultPrivateKey = "id_ed25519"
 
 func GetPublicKey() (string, error) {
-	keyPath := filepath.Join(envconfig.Home(), defaultPrivateKey)
+	dir, err := envconfig.HomeDir()
+	if err != nil {
+		return "", err
+	}
+	keyPath := filepath.Join(dir, defaultPrivateKey)
 	privateKeyFile, err := os.ReadFile(keyPath)
 	if err != nil {
 		slog.Info(fmt.Sprintf("Failed to load private key: %v", err))
@@ -47,7 +51,11 @@ func NewNonce(r io.Reader, length int) (string, error) {
 }
 
 func Sign(ctx context.Context, bts []byte) (string, error) {
-	keyPath := filepath.Join(envconfig.Home(), defaultPrivateKey)
+	dir, err := envconfig.HomeDir()
+	if err != nil {
+		return "", err
+	}
+	keyPath := filepath.Join(dir, defaultPrivateKey)
 	privateKeyFile, err := os.ReadFile(keyPath)
 	if err != nil {
 		slog.Info(fmt.Sprintf("Failed to load private key: %v", err))

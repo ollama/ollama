@@ -19,7 +19,13 @@ import (
 
 var (
 	pidFile       = filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Ollama", "ollama.pid")
-	serverLogPath = filepath.Join(envconfig.Home(), "logs", "server.log")
+	serverLogPath = func() string {
+		dir, err := envconfig.HomeDir()
+		if err != nil {
+			dir = ".ollama"
+		}
+		return filepath.Join(dir, "logs", "server.log")
+	}()
 )
 
 func commandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
@@ -48,7 +54,17 @@ func terminated(pid int) (bool, error) {
 	return false, nil
 }
 
-// reapServers kills all ollama processes except our own
+func ollamaServeProcess(pid int) bool {
+	output, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
+	if err != nil {
+		slog.Debug("failed to inspect ollama process", "pid", pid, "err", err)
+		return false
+	}
+
+	return ollamaServeArgs(strings.Fields(strings.TrimSpace(string(output))))
+}
+
+// reapServers kills external ollama serve processes except our own.
 func reapServers() error {
 	// Get our own PID to avoid killing ourselves
 	currentPID := os.Getpid()
@@ -82,6 +98,9 @@ func reapServers() error {
 			continue
 		}
 		if pid == currentPID {
+			continue
+		}
+		if !ollamaServeProcess(pid) {
 			continue
 		}
 

@@ -3,11 +3,10 @@ package renderers
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 )
 
 type LFM2Renderer struct {
@@ -18,6 +17,8 @@ type LFM2Renderer struct {
 const lfm2BOSToken = "<|startoftext|>"
 
 const (
+	lfm2ThinkingOpenTag      = "<think>"
+	lfm2ThinkingCloseTag     = "</think>"
 	lfm2ToolListStartTag     = "<|tool_list_start|>"
 	lfm2ToolListEndTag       = "<|tool_list_end|>"
 	lfm2ToolCallStartTag     = "<|tool_call_start|>"
@@ -25,6 +26,10 @@ const (
 	lfm2ToolResponseStartTag = "<|tool_response_start|>"
 	lfm2ToolResponseEndTag   = "<|tool_response_end|>"
 )
+
+func (r *LFM2Renderer) LeadingBOS() string {
+	return lfm2BOSToken
+}
 
 func lfm2RenderSystemContent(content any) string {
 	switch v := content.(type) {
@@ -169,17 +174,12 @@ func lfm2RenderToolCalls(calls []api.ToolCall) string {
 		sb.WriteString(tc.Function.Name)
 		sb.WriteString("(")
 
-		keys := make([]string, 0, tc.Function.Arguments.Len())
-		for key := range tc.Function.Arguments.All() {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-
-		for j, key := range keys {
-			if j > 0 {
+		first := true
+		for key, value := range sortedToolCallArgumentValues(tc.Function.Arguments) {
+			if !first {
 				sb.WriteString(",")
 			}
-			value, _ := tc.Function.Arguments.Get(key)
+			first = false
 			sb.WriteString(key)
 			sb.WriteString("=")
 			sb.WriteString(lfm2ToolCallArgument(value))
@@ -199,19 +199,18 @@ func (r *LFM2Renderer) renderMessageContent(message api.Message, imageOffset int
 		return content
 	}
 
-	var sb strings.Builder
 	if r.useImgTags {
-		for i := range message.Images {
-			sb.WriteString(fmt.Sprintf("[img-%d]", imageOffset+i))
-		}
-	} else {
-		placeholder := lfm2ImagePlaceholder(false)
-		if strings.Contains(content, placeholder) {
-			return content
-		}
-		for range message.Images {
-			sb.WriteString(placeholder)
-		}
+		content, _ = renderContentWithImageTags(content, len(message.Images), imageOffset)
+		return content
+	}
+
+	var sb strings.Builder
+	placeholder := lfm2ImagePlaceholder(false)
+	if strings.Contains(content, placeholder) {
+		return content
+	}
+	for range message.Images {
+		sb.WriteString(placeholder)
 	}
 	sb.WriteString(content)
 	return sb.String()
@@ -283,16 +282,28 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 
 		content := r.renderMessageContent(message, imageOffset)
 		imageOffset += len(message.Images)
-		if message.Role == "assistant" && !keepPastThinking && i != lastAssistantIndex {
-			if idx := strings.LastIndex(content, "</think>"); idx >= 0 {
-				content = strings.TrimSpace(content[idx+len("</think>"):])
-			}
-		}
 		if message.Role == "assistant" && len(message.ToolCalls) > 0 && !strings.Contains(content, lfm2ToolCallStartTag) {
 			if strings.TrimSpace(content) == "" {
 				content = lfm2RenderToolCalls(message.ToolCalls) + content
 			} else {
 				content = lfm2RenderToolCalls(message.ToolCalls) + "\n" + content
+			}
+		}
+		// Reconstruct the inline <think>...</think> block from the separate
+		// Thinking field so reasoning turns round-trip in the model's own format:
+		// thinking precedes any tool calls and content. A direct answer carries no
+		// Thinking, so nothing is added. Only the thinking variant emits these tags;
+		// the non-thinking renderer must never send them, including for a trailing
+		// assistant prefill (which is exempt from the stripping below).
+		if r.IsThinking && message.Role == "assistant" && message.Thinking != "" && !strings.Contains(content, lfm2ThinkingCloseTag) {
+			content = lfm2ThinkingOpenTag + message.Thinking + lfm2ThinkingCloseTag + content
+		}
+		// Drop reasoning from earlier assistant turns unless thinking is kept; the
+		// <think>...</think> block is a clean prefix, so everything after the close
+		// tag (tool calls and content) is preserved.
+		if message.Role == "assistant" && !keepPastThinking && i != lastAssistantIndex {
+			if idx := strings.LastIndex(content, lfm2ThinkingCloseTag); idx >= 0 {
+				content = strings.TrimSpace(content[idx+len(lfm2ThinkingCloseTag):])
 			}
 		}
 		if message.Role == "tool" && !strings.Contains(content, lfm2ToolResponseStartTag) {
@@ -317,4 +328,8 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 	}
 
 	return sb.String(), nil
+}
+
+func (r *LFM2Renderer) Thinking() *model.Thinking {
+	return &model.Thinking{Values: []any{r.IsThinking}, Default: r.IsThinking}
 }
