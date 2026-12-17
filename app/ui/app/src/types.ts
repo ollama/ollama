@@ -15,8 +15,9 @@ export type Block = {
   output?: string;
   review?: Review;
   patch?: string;
-  // scoped says a waiting call can be allowed from now on, not just once.
-  scoped?: boolean;
+  // always says what always allowing a waiting call covers, if it can be
+  // allowed more than once.
+  always?: string;
   model?: string;
   local?: boolean;
   // problem is set on an error the person can do something about, such

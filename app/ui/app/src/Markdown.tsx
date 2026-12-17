@@ -4,7 +4,8 @@ import remarkGfm from "remark-gfm";
 
 // Markdown draws a reply, styled by .md in index.css. react-markdown builds
 // React elements rather than HTML, so a reply can't put markup in the page.
-// Links open in the browser.
+// Links open in the browser. An image shows as its description: loading it
+// would tell its site whatever the model put in the address.
 //
 // A reply streaming in (live) shows at a steady pace however its words
 // arrive, drawn up to a hard edge with nothing fading, and its markdown
@@ -28,6 +29,7 @@ export const Markdown = memo(function Markdown({
               {children}
             </a>
           ),
+          img: ({ alt }) => (alt ? <span>{alt}</span> : null),
         }}
       >
         {moving ? tidy(shown) : tidy(text, true)}

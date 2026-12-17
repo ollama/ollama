@@ -36,18 +36,18 @@ type turn struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	// waiting are the tool calls waiting for the person, by their blocks.
-	waiting map[string]chan answer
+	waiting map[string]waiting
 	// answer is what the model wrote since its last tool call.
 	answer  strings.Builder
 	failed  bool
 	stopped bool
 }
 
-// answer is the person's answer to a tool call, by its block. always
-// allows calls like it in the chat from now on.
-type answer struct {
-	block         string
-	allow, always bool
+// waiting is a tool call waiting for an answer. scope is what always
+// allowing it covers, or empty if it can only be allowed once.
+type waiting struct {
+	answers chan bool
+	scope   string
 }
 
 // message is what the person sent: text, the files it came with as the page
@@ -129,7 +129,7 @@ func (cs *chats) send(ctx context.Context, id string, m message, p Prefs) error 
 	v.approvals.SetMode(mode(p.policy()))
 
 	run, cancel := context.WithCancel(context.Background())
-	t = &turn{cancel: cancel, done: make(chan struct{}), waiting: make(map[string]chan answer)}
+	t = &turn{cancel: cancel, done: make(chan struct{}), waiting: make(map[string]waiting)}
 	v.turn = t
 	v.writing, v.note = "", ""
 	// A model may use a call's ID again in a later turn.
@@ -177,8 +177,8 @@ func (cs *chats) stop(id string) error {
 }
 
 // approve answers a tool call waiting for the person, by its block. always
-// allows calls like it in the chat from now on: the same command, or the
-// same change to the same file.
+// allows calls like it in the chat from now on, such as the same command,
+// and the ones waiting with it.
 func (cs *chats) approve(id, block string, allow, always bool) error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
@@ -186,19 +186,28 @@ func (cs *chats) approve(id, block string, allow, always bool) error {
 	if v == nil || v.turn == nil {
 		return errNothingWaiting
 	}
-	ch, ok := v.turn.waiting[block]
+	w, ok := v.turn.waiting[block]
 	if !ok {
 		return errNothingWaiting
 	}
-	delete(v.turn.waiting, block)
-	if b := v.block(block); b != nil {
-		b.State = "running"
-		if !allow {
-			b.State = "denied"
-		}
-		cs.emit(v, b)
+	always = allow && always && w.scope != ""
+	if always {
+		v.approvals.GrantScopes([]string{w.scope})
 	}
-	ch <- answer{block: block, allow: allow, always: always}
+	for id, other := range v.turn.waiting {
+		if id != block && !(always && other.scope == w.scope) {
+			continue
+		}
+		delete(v.turn.waiting, id)
+		if b := v.block(id); b != nil {
+			b.State = "running"
+			if !allow {
+				b.State = "denied"
+			}
+			cs.emit(v, b)
+		}
+		other.answers <- allow
+	}
 	return nil
 }
 
@@ -336,12 +345,16 @@ func (cs *chats) session(ctx context.Context, c chat) (*agent.Session, agent.Run
 		return s, opts, reviewer, nil
 	}
 	s.Tools = &agent.Registry{}
-	for _, tool := range []agent.Tool{&tools.Read{}, &tools.Edit{}, &tools.Write{}, &tools.Bash{}} {
+	var read agent.Tool = &tools.Read{}
+	if holdsHome(c.Folder) {
+		read = &homeRead{}
+	}
+	for _, tool := range []agent.Tool{read, &tools.Edit{}, &tools.Write{}, &tools.Bash{}} {
 		s.Tools.Register(tool)
 	}
 	if online {
 		s.Tools.Register(&tools.WebSearch{Client: cs.client})
-		s.Tools.Register(&tools.WebFetch{Client: cs.client})
+		s.Tools.Register(&eachFetch{tools.WebFetch{Client: cs.client}})
 	}
 	if skills, _ := agent.LoadDefaultSkills(c.Folder); skills != nil && len(skills.List()) > 0 {
 		s.Skills = skills
@@ -428,13 +441,13 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		cs.write(v, "thinking", p.Thinking)
 	case *agent.ToolStarted:
 		t.answer.Reset()
-		cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "running", nil, false)
+		cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "running", nil, "")
 		v.note = doing(p.ToolName, p.Args)
 		cs.changed(v)
 	case *agent.ToolFinished:
 		b := v.block(v.calls[p.ToolCallID])
 		if b == nil {
-			b = cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "", nil, false)
+			b = cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "", nil, "")
 		}
 		b.State = map[agent.ToolStatus]string{
 			agent.ToolStatusDone:    "done",
@@ -483,19 +496,17 @@ type asker struct {
 
 func (a asker) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
 	cs, v, t := a.cs, a.v, a.t
-	answers := make(chan answer, len(req.Calls))
+	answers := make(chan bool, len(req.Calls))
 	var blocks []string
-	scopes := make(map[string]string)
 	cs.mu.Lock()
 	if v.turn != t {
 		cs.mu.Unlock()
 		return agent.Approval{}, context.Canceled
 	}
 	for _, call := range req.Calls {
-		b := cs.tool(v, call.ToolCallID, call.ToolName, call.Args, "waiting", review(req.DeniedReview), call.ApprovalScope != "")
-		t.waiting[b.ID] = answers
+		b := cs.tool(v, call.ToolCallID, call.ToolName, call.Args, "waiting", review(req.DeniedReview), alwaysLabel(call, v.info.Folder))
+		t.waiting[b.ID] = waiting{answers: answers, scope: call.ApprovalScope}
 		blocks = append(blocks, b.ID)
-		scopes[b.ID] = call.ApprovalScope
 	}
 	if len(req.Calls) > 0 {
 		v.note = asking(req.Calls[0].ToolName, req.Calls[0].Args)
@@ -505,14 +516,9 @@ func (a asker) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (a
 	cs.mu.Unlock()
 
 	allow := true
-	var always []string
 	for range blocks {
 		select {
-		case ans := <-answers:
-			allow = allow && ans.allow
-			if ans.always && scopes[ans.block] != "" {
-				always = append(always, scopes[ans.block])
-			}
+		case allow = <-answers:
 		case <-ctx.Done():
 			return agent.Approval{}, ctx.Err()
 		}
@@ -537,7 +543,6 @@ func (a asker) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (a
 		}
 		return agent.Approval{Decision: agent.DenyAndContinue, Reason: reason}, nil
 	}
-	v.approvals.GrantScopes(always)
 	return agent.Approval{Decision: agent.ApproveOnce}, nil
 }
 
@@ -564,7 +569,7 @@ func (r reviewed) PromptApproval(ctx context.Context, req agent.ApprovalRequest)
 		state = "denied"
 	}
 	for _, call := range req.Calls {
-		r.cs.tool(r.v, call.ToolCallID, call.ToolName, call.Args, state, review(a.Review), false)
+		r.cs.tool(r.v, call.ToolCallID, call.ToolName, call.Args, state, review(a.Review), "")
 	}
 	return a, nil
 }

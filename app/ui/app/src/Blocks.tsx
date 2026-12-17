@@ -377,26 +377,6 @@ function askTitle(b: Block): string {
   return "Use " + b.name;
 }
 
-// alwaysLabel says what allowing a call from now on covers, as ollama run
-// does.
-function alwaysLabel(b: Block): string {
-  switch ((b.name ?? "").toLowerCase()) {
-    case "bash":
-      return "Always allow this command";
-    case "read":
-    case "write":
-    case "edit":
-      return "Always allow for this file";
-    case "skill":
-      return "Always allow this skill";
-    case "web_search":
-      return "Always allow web searches";
-    case "web_fetch":
-      return "Always allow web pages";
-  }
-  return "Always allow";
-}
-
 export function askDetail(b: Block): string {
   switch ((b.name ?? "").toLowerCase()) {
     case "web_search":
@@ -473,9 +453,9 @@ export function Approval({ chat, block: b }: { chat: Summary; block: Block }) {
       )}
       <div className="mt-3 flex justify-end gap-2">
         <Pill onClick={() => approve(chat.id, b.id, false)}>Don't allow</Pill>
-        {b.scoped && (
+        {b.always && (
           <Pill onClick={() => approve(chat.id, b.id, true, true)}>
-            {alwaysLabel(b)}
+            {b.always}
           </Pill>
         )}
         <Pill primary onClick={() => approve(chat.id, b.id, true)}>

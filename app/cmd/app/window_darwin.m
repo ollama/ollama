@@ -10,7 +10,7 @@ static NSString *const PageScheme = @"ollama-app";
 static NSString *const PageHost = @"app";
 static NSString *const PagePolicy =
     @"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    @"img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; "
+    @"img-src 'self' data: https://ollama.com; font-src 'self' data:; connect-src 'self'; "
     @"base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 // Context menu items that would leave the page or open other windows.

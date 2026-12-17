@@ -94,6 +94,7 @@ const sample: Snapshot = {
       name: "bash",
       args: { command: "find ~/Projects -name .DS_Store -delete" },
       state: "waiting",
+      always: "Always allow this command",
       review: {
         model: "deepseek-v4.1-flash:cloud",
         outcome: "unavailable",

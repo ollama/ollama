@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 // it keeps what it was asked. Asked to name a conversation, as the main
 // chat's topic is named, it says "Title: Saying hello.". With command set,
 // asked to "run it", it first asks to run the command, then says hello.
+// Asked to "read" files, it first asks to read them all at once.
 type model struct {
 	mu       sync.Mutex
 	requests []string
@@ -72,6 +74,15 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":[%s]},"done":true,"done_reason":"stop"}`+"\n", call)
 		return
 	}
+	if last := req.Messages[len(req.Messages)-1]; last.Role == "user" && strings.HasPrefix(last.Content, "read ") {
+		var calls []map[string]any
+		for i, path := range strings.Fields(last.Content)[1:] {
+			calls = append(calls, map[string]any{"id": fmt.Sprintf("call_%d", i), "function": map[string]any{"name": "read", "arguments": map[string]any{"path": path}}})
+		}
+		data, _ := json.Marshal(calls)
+		fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":%s},"done":true,"done_reason":"stop"}`+"\n", data)
+		return
+	}
 	fmt.Fprintln(w, `{"model":"fake","message":{"role":"assistant","content":"Hello from the model."},"done":false}`)
 	fmt.Fprintln(w, `{"model":"fake","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}`)
 }
@@ -90,7 +101,9 @@ func (m *model) last() string {
 func newServer(t *testing.T, path string) *Server {
 	t.Helper()
 	// Skills come from the home folder.
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	st := &store.Store{DBPath: path}
 	t.Cleanup(func() { st.Close() })
 	settings, err := st.Settings()
@@ -400,7 +413,7 @@ func TestApproval(t *testing.T) {
 	chat := handle[Summary](t, s, "chat.new", nil)
 	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "run it"})
 	b := waitFor(t, s, chat.ID, func(b Block) bool { return b.Kind == "tool" && b.State == "waiting" })
-	if !b.Scoped {
+	if b.Always != "Always allow this command" {
 		t.Errorf("a command can't be always allowed: %+v", b)
 	}
 	handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true, "always": true})
@@ -409,6 +422,59 @@ func TestApproval(t *testing.T) {
 	snap := waitDone(t, s, chat.ID)
 	if tool := snap.Blocks[len(snap.Blocks)-3]; tool.Kind != "tool" || tool.State != "done" {
 		t.Errorf("the second time, tool = %+v", tool)
+	}
+}
+
+// TestReadHome checks a chat in the home folder asks before it reads, that
+// always allowing it answers every file waiting and the ones after, and
+// that a hidden file still asks.
+func TestReadHome(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", "b.txt", ".token"} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("inside "+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := s.saved()
+	p.Folder = home
+	if err := s.setPrefs(p); err != nil {
+		t.Fatal(err)
+	}
+
+	chat := handle[Summary](t, s, "chat.new", nil)
+	waiting := func(b Block) bool { return b.Kind == "tool" && b.State == "waiting" }
+	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "read a.txt b.txt"})
+	b := waitFor(t, s, chat.ID, waiting)
+	if b.Always != "Always allow in your home folder" {
+		t.Errorf("always = %q", b.Always)
+	}
+	handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true, "always": true})
+	snap := waitDone(t, s, chat.ID)
+	for _, b := range snap.Blocks[1:3] {
+		if b.State != "done" || !strings.Contains(b.Output, "inside") {
+			t.Errorf("after always allowing, read = %+v", b)
+		}
+	}
+
+	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "read b.txt"})
+	waitDone(t, s, chat.ID)
+
+	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "read .token"})
+	b = waitFor(t, s, chat.ID, waiting)
+	if b.Always != "Always allow for this file" {
+		t.Errorf("a hidden file's always = %q", b.Always)
+	}
+	handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": false})
+	if b := waitDone(t, s, chat.ID).Blocks; strings.Contains(fmt.Sprint(b), "inside .token") {
+		t.Errorf("a declined file was read: %+v", b)
 	}
 }
 

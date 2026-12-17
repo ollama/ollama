@@ -4,6 +4,7 @@ package ui
 
 import (
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
 )
@@ -42,8 +44,9 @@ type Block struct {
 	Problem *Problem `json:"problem,omitempty"`
 	// Files are what a user block's message came with.
 	Files []Attached `json:"files,omitempty"`
-	// Scoped says a waiting call can be allowed from now on, not just once.
-	Scoped bool `json:"scoped,omitempty"`
+	// Always says what always allowing a waiting call covers, or is empty
+	// if it can only be allowed once.
+	Always string `json:"always,omitempty"`
 }
 
 // Review is what Auto review said about a tool call.
@@ -324,19 +327,19 @@ func (cs *chats) write(v *view, kind, delta string) {
 }
 
 // tool sets a tool call's block to state, adding the block the first time
-// the call comes up. scoped says the call can be always allowed.
-func (cs *chats) tool(v *view, id, name string, args map[string]any, state string, review *Review, scoped bool) *Block {
+// the call comes up. always is the block's Always.
+func (cs *chats) tool(v *view, id, name string, args map[string]any, state string, review *Review, always string) *Block {
 	v.writing = ""
 	if b := v.block(v.calls[id]); b != nil {
 		b.State = state
-		b.Scoped = b.Scoped || scoped
+		b.Always = always
 		if review != nil {
 			b.Review = review
 		}
 		cs.emit(v, b)
 		return b
 	}
-	b := cs.add(v, Block{Kind: "tool", Name: name, Args: args, State: state, Review: review, Scoped: scoped})
+	b := cs.add(v, Block{Kind: "tool", Name: name, Args: args, State: state, Review: review, Always: always})
 	v.calls[id] = b.ID
 	return b
 }
@@ -427,6 +430,31 @@ func asking(name string, args map[string]any) string {
 		return "Run a command"
 	}
 	return "Use " + name
+}
+
+// alwaysLabel says what always allowing a call in folder covers, or
+// nothing if it can only be allowed once.
+func alwaysLabel(call agent.ApprovalToolCall, folder string) string {
+	switch {
+	case call.ApprovalScope == "":
+		return ""
+	case call.ApprovalScope == homeScope:
+		if home, _ := os.UserHomeDir(); folder != home {
+			return "Always allow in " + folder
+		}
+		return "Always allow in your home folder"
+	}
+	switch strings.ToLower(call.ToolName) {
+	case "bash", "powershell":
+		return "Always allow this command"
+	case "read", "write", "edit":
+		return "Always allow for this file"
+	case "skill":
+		return "Always allow this skill"
+	case "web_search":
+		return "Always allow web searches"
+	}
+	return "Always allow"
 }
 
 // file is the name of the file a call works on.

@@ -53,9 +53,10 @@ const (
 	pageURL  = "https://" + pageHost + "/"
 	devURL   = "http://localhost:5173/"
 
-	// pagePolicy is the page's Content-Security-Policy, as on macOS.
+	// pagePolicy is the page's Content-Security-Policy, as on macOS. Account
+	// pictures are on ollama.com.
 	pagePolicy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-		"img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; " +
+		"img-src 'self' data: https://ollama.com; font-src 'self' data:; connect-src 'self'; " +
 		"base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 	// The window's client size, in 96 DPI pixels.
