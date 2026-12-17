@@ -2508,7 +2508,7 @@ paths:
         - bearerAuth: []
       x-mint:
         content: |
-          If the service finds no page content for the URL, it returns `404`.
+          If the service finds no results for the URL, it returns `404`.
 
           See the [Errors guide](/api/errors) for other HTTP statuses. Some errors can return a plain-text body.
         href: /api/web-fetch
