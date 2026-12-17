@@ -1,14 +1,13 @@
-# HarmonyOS build and test tools
+# HarmonyOS Build & Packaging Tools
 
-See ../../HARMONYOS.md for complete commands and external dependency links.
+See [../../HARMONYOS.md](../../HARMONYOS.md) and [../../docs/BUILD_KIRIN_NPU_HAP.md](../../docs/BUILD_KIRIN_NPU_HAP.md) for complete build commands and prerequisite setup.
 
-- build_runtime.py builds the matched native CPU tools and Go CLI from pinned upstream Git objects plus the owned platform patches. Pass the llama.cpp checkout and SDK explicitly. --prepare-only creates isolated source trees without compiling. --tls enables LibreSSL and the explicit CA-directory adapter; --router enables the upstream subprocess route.
-- prepare_official_app.py installs the maintained Go/React port into the pinned source or its downstream descendant. Keep common platform-independent behavior unchanged.
-- build_official_app.py validates the input payload, rebuilds the frontend before Go embedding, compiles the APP/CLI and native helpers, and writes local identities.
-- build_hap.py stages the HAP project under `--out`, builds it with explicit SDK, Java and command-line tools, and exports the unsigned HAP there.
-- package_full_hap.py creates the complete HNP/HAP from fresh hash-checked outputs. hap_contract.py validates archives and the executable runtime contract.
-- build_test_client.py builds the independent CLI/HNP test HAP. run_hnp_automation.py submits bounded argv/I/O requests through it, using an explicitly selected HDC target.
-- run_app_host_tests.py builds the required real subprocess fixtures, runs the APP/server race suite and portable contracts. It requires a prepared source with real frontend assets.
-- verify_harmonyos_go_test_portability.py and audit_harmonyos_go_test_portability.py exercise desktop test fixture portability; confined_exec.py supplies Linux host-test confinement.
+- `build_kirin_npu_hap.sh`: End-to-end clean builder orchestrating NPU plugin compilation, `ho-llama.cpp` runtime build, React/Go desktop app build, ArkTS HAP shell compilation, and HNP/HAP packaging.
+- `build_runtime.py`: Builds native `llama.cpp` tools/libraries and the `ollama` Go CLI from pinned upstream Git commits (`harmonyos/upstream-lock.json`) plus the owned HarmonyOS patches.
+- `prepare_official_app.py` & `build_official_app.py`: Applies HarmonyOS Go/React adaptations, builds the React UI, and compiles `ollama-app` and C helpers.
+- `build_hap.py` & `package_full_hap.py`: Builds the native ArkTS/NAPI HAP shell, packages `ollama.hnp`, and verifies archive contracts via `hap_contract.py`.
+- `sign_local_installer.py` & `stage_packaged_hap_signing.py`: Signs sideloadable HarmonyOS PC `.app` installers (API 26.0.1+) or stages `ollama.hap` into an external DevEco signing project.
+- `build_local_x90_app.py`: Builds the ArkTS child-process `.app` variant for `Qwen4 35B A3B`.
+- `publish_preview_release.py`: Publishes or updates GitHub Release assets with SHA-256 verification.
 
-Generated packages, logs and result JSON are local outputs, not source files. These tools do not install applications, sign releases or qualify device inference as part of ordinary compilation.
+Keep all generated packages, intermediate directories, signing keys, and logs outside tracked source.

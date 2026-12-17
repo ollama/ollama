@@ -1,7 +1,0 @@
-{
-  "name": "entry",
-  "version": "1.0.0",
-  "dependencies": {
-    "libclienthnp.so": "file:./src/main/cpp/types/libclienthnp"
-  }
-}
