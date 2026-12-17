@@ -97,18 +97,23 @@ func (f Format) CheckReplay(s Scenario, messages []api.Message) error {
 	var got Output
 	var callIDs []string
 
-	// Responses can split the turn across multiple assistant messages.
 	turn := messages[1 : len(messages)-1]
-	for len(turn) > 0 && turn[0].Role == "assistant" {
-		msg := turn[0]
+	// Only Responses can represent one reply as multiple assistant messages.
+	var assistants int
+	for assistants < len(turn) && turn[assistants].Role == "assistant" {
+		msg := turn[assistants]
 		got.Text += msg.Content
 		got.Thinking += msg.Thinking
 		for _, call := range msg.ToolCalls {
 			callIDs = append(callIDs, call.ID)
 			got.ToolCalls = append(got.ToolCalls, newCall(&problems, call.Function.Name, call.Function.Arguments.String()))
 		}
-		turn = turn[1:]
+		assistants++
 	}
+	if assistants == 0 || (f.Name != Responses.Name && assistants != 1) {
+		problems.add("replayed a single turn as %d assistant messages", assistants)
+	}
+	results := turn[assistants:]
 
 	want := s.Want()
 	var wantIDs []string
@@ -129,11 +134,11 @@ func (f Format) CheckReplay(s Scenario, messages []api.Message) error {
 	}
 
 	// The client answered in reverse order so pairing by position cannot pass.
-	if len(turn) != len(wantIDs) {
-		problems.add("got %d tool results, want %d", len(turn), len(wantIDs))
+	if len(results) != len(wantIDs) {
+		problems.add("got %d tool results, want %d", len(results), len(wantIDs))
 		return problems.err()
 	}
-	for i, msg := range turn {
+	for i, msg := range results {
 		call := len(wantIDs) - 1 - i
 		id := wantIDs[call]
 		if msg.Role != "tool" || msg.ToolCallID != id || msg.Content != "result for "+id {

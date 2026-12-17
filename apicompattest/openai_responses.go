@@ -292,5 +292,5 @@ func checkResponsesStream(problems *problemList, scenario Scenario, body []byte)
 		}
 		compareOutput(problems, lastEvent+" output", want, responsesOutput(problems, output))
 	}
-	return asArray(finalResponse["output"])
+	return doneItems
 }
