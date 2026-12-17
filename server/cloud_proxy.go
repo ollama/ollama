@@ -258,9 +258,20 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		// The Responses writer expects one complete JSON error per write.
 		var errorBody []byte
 		errorBody, err = io.ReadAll(io.LimitReader(resp.Body, maxCloudErrorBodySize+1))
-		if len(errorBody) > maxCloudErrorBodySize {
-			err = fmt.Errorf("error body exceeds %d bytes", maxCloudErrorBodySize)
-		} else if err == nil && len(errorBody) > 0 {
+		overLimit := err == nil && len(errorBody) > maxCloudErrorBodySize
+		if overLimit || errors.Is(err, io.ErrUnexpectedEOF) {
+			// Keep a complete error even if the read stopped in trailing whitespace.
+			errorBody = errorBody[:min(len(errorBody), maxCloudErrorBodySize)]
+			var response struct {
+				Error *string `json:"error"`
+			}
+			if json.Unmarshal(errorBody, &response) == nil && response.Error != nil {
+				err = nil
+			} else if overLimit {
+				err = fmt.Errorf("error body exceeds %d bytes", maxCloudErrorBodySize)
+			}
+		}
+		if err == nil && len(errorBody) > 0 {
 			_, err = c.Writer.Write(errorBody)
 		}
 	default:
