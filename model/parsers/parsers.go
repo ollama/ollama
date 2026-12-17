@@ -92,6 +92,8 @@ func ParserForName(name string) Parser {
 		return &Nemotron3NanoParser{}
 	case "functiongemma":
 		return &FunctionGemmaParser{}
+	case "glm-5.3":
+		return &glm53Parser{}
 	case "glm-4.7":
 		return &GLM47Parser{}
 	case "flint":

@@ -2,10 +2,48 @@ package mlxrunner
 
 import (
 	"encoding/json"
+	"log/slog"
 
+	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/model"
 )
+
+func useUncachedMetalWeightReads(weights int64) bool {
+	if !mlx.MetalIsAvailable() {
+		return false
+	}
+	limit, _ := mlx.MaxRecommendedWorkingSetSize()
+	var memory discover.MemoryHeadroom
+	if monitor, err := discover.NewMemoryMonitor(); err == nil {
+		defer monitor.Close()
+		memory, _ = monitor.Read()
+	}
+	uncached := shouldUseUncachedWeightReads(weights, int64(limit), memory)
+	slog.Debug("MLX Metal weight loading", "uncached", uncached, "weights", weights, "working_set", limit,
+		"available_ram", memory.AvailableRAM, "pressure", memory.Pressure)
+	return uncached
+}
+
+func shouldUseUncachedWeightReads(weights, metalLimit int64, memory discover.MemoryHeadroom) bool {
+	if weights <= 0 || metalLimit <= 0 && memory.RAMLimit <= 0 {
+		return false
+	}
+	budget := metalLimit
+	if memory.RAMLimit > 0 {
+		budget = max(0, memory.AvailableRAM)
+		if metalLimit > 0 {
+			budget = min(budget, metalLimit)
+		}
+		if memory.Pressure >= discover.PressureElevated && memory.FreeMemoryAboveTarget != nil {
+			budget = min(budget, max(0, *memory.FreeMemoryAboveTarget))
+		}
+	}
+	// The same weights may occupy both the file cache and MLX buffers
+	// during startup. Avoid caching the read if two copies may exceed the budget.
+	return weights > budget/2
+}
 
 // modelGPUBytes excludes tensor layers the model will read from host storage,
 // and counts the host memory that serves them.

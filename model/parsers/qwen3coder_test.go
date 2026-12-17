@@ -129,7 +129,7 @@ func TestQwenParserStreaming(t *testing.T) {
 					input: "abc\n<tool_call>def</tool_call>",
 					wantEvents: []qwenEvent{
 						qwenEventContent{content: "abc"},
-						qwenEventRawToolCall{raw: "def"},
+						qwenEventRawToolCall{raw: "def", spaceBefore: "\n"},
 					},
 				},
 			},
@@ -155,7 +155,7 @@ func TestQwenParserStreaming(t *testing.T) {
 				{
 					input: "<tool_call>abc</tool_call>\ndef",
 					wantEvents: []qwenEvent{
-						qwenEventRawToolCall{raw: "abc"},
+						qwenEventRawToolCall{raw: "abc", spaceAfter: "\n"},
 						qwenEventContent{content: "def"},
 					},
 				},
@@ -167,7 +167,7 @@ func TestQwenParserStreaming(t *testing.T) {
 				{
 					input: "\n<tool_call>abc</tool_call>",
 					wantEvents: []qwenEvent{
-						qwenEventRawToolCall{raw: "abc"},
+						qwenEventRawToolCall{raw: "abc", spaceBefore: "\n"},
 					},
 				},
 			},
@@ -309,7 +309,7 @@ func TestQwenParserStreaming(t *testing.T) {
 				{
 					input: "</tool_call>def",
 					wantEvents: []qwenEvent{
-						qwenEventRawToolCall{raw: "abc"},
+						qwenEventRawToolCall{raw: "abc", spaceBefore: "\u3000"},
 						qwenEventContent{content: "def"},
 					},
 				},
@@ -1199,11 +1199,20 @@ func TestQwen3CoderParserRejectsMalformedParameters(t *testing.T) {
 <parameter=newText>after</parameter>
 </function>`,
 	} {
+		input := toolOpenTag + raw + toolCloseTag
 		parser := Qwen3CoderParser{}
-		parser.Init(nil, nil, nil)
-		_, _, calls, err := parser.Add(toolOpenTag+raw+toolCloseTag, true)
+		parser.Init([]api.Tool{tool("write", nil), tool("edit", nil)}, nil, nil)
+		_, _, calls, err := parser.Add(input, true)
 		if err == nil || len(calls) != 0 {
 			t.Errorf("raw=%q: expected rejection without tool calls, got calls=%#v, err=%v", raw, calls, err)
+		}
+
+		// Without tools, the text goes back as content.
+		parser = Qwen3CoderParser{}
+		parser.Init(nil, nil, nil)
+		content, _, calls, err := parser.Add(input, true)
+		if err != nil || len(calls) != 0 || content != input {
+			t.Errorf("raw=%q without tools: content=%q calls=%#v err=%v", raw, content, calls, err)
 		}
 	}
 }

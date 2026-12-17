@@ -97,7 +97,8 @@ var prequantPatterns = []prequantPattern{
 func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 	fused := make(map[string]BlobSpec)
 	consumed := make(map[string]bool)
-	for _, name := range sortedTensorNames(inv) {
+	names := sortedTensorNames(inv)
+	for _, name := range names {
 		spec, sources, ok := matchPrequant(name, inv)
 		if !ok {
 			continue
@@ -131,32 +132,41 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 		}
 	}
 
-	// Model Optimizer keeps Flint's publisher-native per-expert tensor names.
-	// As with float imports, the Ollama artifact needs one bank per projection.
-	// Stack its packed words and calibrated scales without requantizing them.
+	// The standard MLP expert namespace accepts a bank per projection.
+	// Other namespaces, such as ".moe.experts", can require indexed tensors.
 	expertGroups := make(map[string][]SourceTensor)
-	if slices.Contains(inv.Config.Architectures, "FlintForCausalLM") {
-		for _, name := range sortedTensorNames(inv) {
-			if group, ok := perExpertGroup(name); ok && strings.HasSuffix(name, ".weight") {
-				expertGroups[group] = append(expertGroups[group], inv.Tensors[name])
-			}
+	for _, name := range names {
+		if group, ok := perExpertGroup(name); ok && strings.HasSuffix(group, ".mlp.experts") {
+			expertGroups[group] = append(expertGroups[group], inv.Tensors[name])
 		}
 	}
 	var specs []BlobSpec
 	for _, group := range sortedKeys(expertGroups) {
 		experts := expertGroups[group]
-		quantized := 0
+		nvfp4, floating, recognized := 0, 0, 0
 		for _, weight := range experts {
-			if _, ok := fused[weight.Name]; ok {
-				quantized++
+			if spec, ok := fused[weight.Name]; ok {
+				recognized++
+				// Unlike MLX's ".scales", ModelOpt matches ".weight_scale".
+				if spec.Metadata["quant_type"] == "nvfp4" && inv.Has(weight.Name+"_scale") {
+					nvfp4++
+				}
+			} else if matchesDtype(weight.Dtype, []string{"BF16", "F16", "F32"}) {
+				floating++
+				recognized++
 			}
 		}
-		if quantized != 0 && quantized != len(experts) {
-			return nil, fmt.Errorf("prequantized expert group %s has %d of %d projections with scales", group, quantized, len(experts))
+		if nvfp4 != len(experts) && floating != len(experts) {
+			if nvfp4 != 0 && recognized != len(experts) {
+				return nil, fmt.Errorf("prequantized expert group %s is missing weight scales", group)
+			}
+			// A single stacked blob has common quantization metadata.
+			// Keep mixed-format experts in their existing per-tensor blobs.
+			continue
 		}
 		var groupSpecs []BlobSpec
 		var err error
-		if quantized == 0 {
+		if nvfp4 == 0 {
 			groupSpecs, err = planExpertGroup(group, experts, "", defaultQuantPolicy{})
 		} else {
 			groupSpecs, err = planPrequantExpertGroup(group, experts, fused)
@@ -170,7 +180,7 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 		}
 	}
 
-	for _, name := range sortedTensorNames(inv) {
+	for _, name := range names {
 		if consumed[name] {
 			continue
 		}
@@ -243,8 +253,11 @@ func planPrequantExpertGroup(group string, weights []SourceTensor, fused map[str
 			s, g := scale.Sources[0], global.Sources[0]
 			scaleIsU8 := s.Dtype == "U8" && scale.Transform == TransformNone
 			scaleIsFP8 := isE4M3Dtype(s.Dtype) && scale.Transform == TransformRelabelU8 && scale.OutDtype == "U8"
-			if (!scaleIsU8 && !scaleIsFP8) || len(s.Shape) != 2 || g.Dtype != "F32" || !slices.Equal(g.Shape, []int32{1}) ||
-				(index > 0 && (s.Dtype != scaleSources[0].Dtype || !slices.Equal(s.Shape, scaleSources[0].Shape) || !slices.Equal(g.Shape, globalSources[0].Shape))) {
+			// ModelOpt exports a scalar as either [] or [1]. Both have
+			// the same four F32 bytes in the stacked global-scale vector.
+			scalar := len(g.Shape) == 0 || slices.Equal(g.Shape, []int32{1})
+			if (!scaleIsU8 && !scaleIsFP8) || len(s.Shape) != 2 || g.Dtype != "F32" || !scalar ||
+				(index > 0 && (s.Dtype != scaleSources[0].Dtype || !slices.Equal(s.Shape, scaleSources[0].Shape))) {
 				return nil, fmt.Errorf("prequantized expert %s differs from the NVFP4 bank layout", weight.Name)
 			}
 			if bank.Metadata != nil && !maps.Equal(bank.Metadata, part.Metadata) {

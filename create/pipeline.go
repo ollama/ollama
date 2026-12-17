@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/mod/semver"
 
+	"github.com/ollama/ollama/mlxrunner/model/glm5"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -41,6 +42,11 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	inv, err := ReadInventory(modelDir)
 	if err != nil {
 		return fmt.Errorf("read model: %w", err)
+	}
+	if inv.Config.Architecture() == "GlmMoeDsaForCausalLM" {
+		if err := glm5.ValidateConfig(inv.RawConfig); err != nil {
+			return fmt.Errorf("unsupported GLM 5.3 source config: %w", err)
+		}
 	}
 	if inv.Config.Architecture() == gradiumPhononArchitecture {
 		inv, err = prepareGradiumPhononInventory(inv)
