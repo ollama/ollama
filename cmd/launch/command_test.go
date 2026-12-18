@@ -393,6 +393,15 @@ func TestLaunchCmdChatGPT(t *testing.T) {
 			if got := strings.Contains(stderr, codexAppConfigurationSuccess); got != tt.routerReady {
 				t.Fatalf("configuration success = %v, want %v; stderr=%q", got, tt.routerReady, stderr)
 			}
+			for _, hint := range []string{
+				"This configuration persists between launches.",
+				"Keep Ollama running for ChatGPT Codex mode",
+				"ollama launch chatgpt --restore",
+			} {
+				if got := strings.Contains(stderr, hint); got != tt.routerReady {
+					t.Fatalf("launch output contains %q = %v, want %v; stderr=%q", hint, got, tt.routerReady, stderr)
+				}
+			}
 			if tt.routerReady {
 				if got := (&CodexApp{}).CurrentModel(); got != "qwen3:8b" {
 					t.Fatalf("configured model = %q, want qwen3:8b", got)
