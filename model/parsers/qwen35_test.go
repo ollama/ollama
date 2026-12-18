@@ -1,11 +1,37 @@
 package parsers
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 )
+
+func TestMolmoWeb2Parser(t *testing.T) {
+	p := ParserForName("molmoweb2")
+	if p == nil {
+		t.Fatal("missing molmoweb2 parser")
+	}
+	p.Init(nil, nil, nil)
+	if p.HasToolSupport() || p.HasThinkingSupport() {
+		t.Fatal("expected browser actions in content only")
+	}
+	if got := p.PreservedTokens(); !slices.Equal(got, []string{"<tool_call>", "</tool_call>"}) {
+		t.Fatalf("preserved tokens = %q", got)
+	}
+	chunks := []string{
+		"Type the markup.\n<tool_call>\n",
+		`{"name":"computer_use","arguments":{"action":"type","text":"<function=example></function>"}}`,
+		"\n</tool_call>",
+	}
+	for i, chunk := range chunks {
+		text, thinking, calls, err := p.Add(chunk, i == len(chunks)-1)
+		if err != nil || text != chunk || thinking != "" || len(calls) != 0 {
+			t.Fatalf("chunk %d: text=%q thinking=%q calls=%v err=%v", i, text, thinking, calls, err)
+		}
+	}
+}
 
 func TestQwen35ParserXMLToolCall(t *testing.T) {
 	parser := ParserForName("qwen3.5")

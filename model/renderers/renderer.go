@@ -72,6 +72,8 @@ func rendererForName(name string) Renderer {
 	case "qwen3-vl-thinking":
 		renderer := &Qwen3VLRenderer{isThinking: true, useImgTags: RenderImgTags}
 		return renderer
+	case "molmoweb2":
+		return &Qwen35Renderer{variant: qwen35RendererMolmoWeb2, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
 	case "qwen3.5", "tev1":
 		renderer := &Qwen35Renderer{isThinking: true, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
 		return renderer

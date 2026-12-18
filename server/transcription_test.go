@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"mime/multipart"
 	"net/http"
@@ -505,5 +506,19 @@ func TestTranscriptionModelNotFound(t *testing.T) {
 		map[string]string{"model": "missing"}, testSpeech(1, 16000)))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+}
+
+func TestChatReturnsCloudCopyError(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "4096")
+		fmt.Fprintln(w, `{"message":{"content":"partial"}}`)
+	}))
+	defer upstream.Close()
+	withCloudProxyBaseURL(t, upstream.URL)
+	err := (&Server{}).chat(t.Context(), api.ChatRequest{Model: "test:cloud"}, func(api.ChatResponse) error { return nil })
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("got %v, want an interrupted response", err)
 	}
 }

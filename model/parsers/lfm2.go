@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/logutil"
 )
 
 type LFM2ParserState int
@@ -359,7 +360,8 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 				}
 				return events, true
 			} else if err != nil {
-				slog.Warn("lfm2 tool call parsing failed", "error", err, "content", toolCallContent)
+				slog.Warn("lfm2 tool call parsing failed", "error", err)
+				logutil.Trace("lfm2 tool call parsing failed", "content", toolCallContent)
 			}
 		}
 
