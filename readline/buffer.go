@@ -28,9 +28,17 @@ func NewBuffer(prompt *Prompt) (*Buffer, error) {
 		width, height = termWidth, termHeight
 	}
 
-	lwidth := width - len(prompt.prompt())
+	return newBuffer(prompt, width, height), nil
+}
 
-	b := &Buffer{
+func newBuffer(prompt *Prompt, width, height int) *Buffer {
+	promptWidth := len(prompt.prompt())
+	// A terminal can report zero columns even when GetSize succeeds.
+	if width <= promptWidth {
+		width = max(80, promptWidth+1)
+	}
+
+	return &Buffer{
 		DisplayPos:   0,
 		Pos:          0,
 		Buf:          arraylist.New[rune](),
@@ -38,10 +46,8 @@ func NewBuffer(prompt *Prompt) (*Buffer, error) {
 		Prompt:       prompt,
 		Width:        width,
 		Height:       height,
-		LineWidth:    lwidth,
+		LineWidth:    width - promptWidth,
 	}
-
-	return b, nil
 }
 
 func (b *Buffer) GetLineSpacing(line int) bool {
