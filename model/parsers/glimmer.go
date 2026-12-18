@@ -504,11 +504,14 @@ func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionA
 		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM invoke name")
 	}
 	params := rest[:len(rest)-len(glimmerATEMInvokeClose)]
-	params = strings.TrimPrefix(params, "\n")
-	params = strings.TrimSuffix(params, "\n")
 
 	args := api.NewToolCallFunctionArguments()
-	for params != "" {
+	for {
+		// Skip whitespace between tags, but preserve it inside parameter values.
+		params = strings.TrimLeft(params, " \t\r\n")
+		if params == "" {
+			break
+		}
 		if !strings.HasPrefix(params, glimmerATEMParamOpen) {
 			return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM parameter")
 		}
@@ -525,7 +528,6 @@ func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionA
 		}
 		value := params[:valueEnd]
 		params = params[valueEnd+len(glimmerATEMParamClose):]
-		params = strings.TrimPrefix(params, "\n")
 
 		var paramType api.PropertyType
 		if tool.Function.Parameters.Properties != nil {
