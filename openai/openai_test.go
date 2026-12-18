@@ -1494,6 +1494,24 @@ func TestFromChatRequest_KeepAlive(t *testing.T) {
 	}
 }
 
+func TestToTimingsFractionalMilliseconds(t *testing.T) {
+	got := ToTimings(api.Metrics{
+		PromptEvalCount:    2,
+		PromptEvalDuration: 500 * time.Microsecond,
+		EvalCount:          2,
+		EvalDuration:       12500 * time.Microsecond,
+	})
+	if got == nil {
+		t.Fatal("ToTimings returned nil")
+	}
+	if got.PromptMS != 0.5 || got.PromptPerTokenMS != 0.25 || got.PromptPerSecond != 4000 {
+		t.Errorf("unexpected prompt timings: %+v", got)
+	}
+	if got.PredictedMS != 12.5 || got.PredictedPerTokenMS != 6.25 || got.PredictedPerSecond != 160 {
+		t.Errorf("unexpected generation timings: %+v", got)
+	}
+}
+
 func TestToTimings(t *testing.T) {
 	if got := ToTimings(api.Metrics{}); got != nil {
 		t.Fatalf("ToTimings(empty) = %+v, want nil", got)
