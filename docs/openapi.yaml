@@ -2453,7 +2453,7 @@ paths:
     post:
       summary: Answer typed questions
       description: |
-        Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud. Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples.
+        Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud. Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples
       operationId: systemone
       servers:
         - url: http://localhost:11434
@@ -2572,7 +2572,7 @@ paths:
   /v1/chat/completions:
     post:
       summary: Create a chat completion
-      description: "Generate a reply to chat messages."
+      description: "Generate a reply to chat messages"
       operationId: openaiCreateChatCompletion
       servers:
         - url: http://localhost:11434
@@ -2820,7 +2820,7 @@ paths:
   /v1/completions:
     post:
       summary: Create a text completion
-      description: "Complete a text prompt."
+      description: "Complete a text prompt"
       operationId: openaiCreateCompletion
       servers:
         - url: http://localhost:11434
@@ -2910,7 +2910,7 @@ paths:
   /v1/responses:
     post:
       summary: Create a response
-      description: "Generate a response from text or input items."
+      description: "Generate a response from text or input items"
       operationId: openaiCreateResponse
       servers:
         - url: http://localhost:11434
@@ -3128,7 +3128,7 @@ paths:
   /v1/audio/speech:
     post:
       summary: Generate speech
-      description: "Turn text into speech with a [local speech model](/capabilities/speech)."
+      description: "Turn text into speech with a [local speech model](/capabilities/speech)"
       operationId: openaiCreateSpeech
       x-mint:
         content: |
@@ -3178,7 +3178,7 @@ paths:
   /v1/audio/transcriptions:
     post:
       summary: Transcribe audio
-      description: "Transcribe a WAV recording in its original language."
+      description: "Transcribe a WAV recording in its original language"
       operationId: openaiCreateTranscription
       x-mint:
         content: |
@@ -3215,7 +3215,7 @@ paths:
   /v1/audio/translations:
     post:
       summary: Translate audio
-      description: "Translate a WAV recording."
+      description: "Translate a WAV recording"
       operationId: openaiCreateTranslation
       x-mint:
         content: |
@@ -3256,6 +3256,8 @@ paths:
       description: Generates a response for the provided prompt
       operationId: generate
       x-mint:
+        content: |
+          See [Cloud models](/cloud/models) for model names and authentication requirements.
         metadata:
           sidebarTitle: Generate a response
         href: /api/generate
@@ -3376,9 +3378,11 @@ paths:
   /api/chat:
     post:
       summary: Generate a chat message
-      description: Generate the next chat message in a conversation between a user and an assistant.
+      description: Generate the next chat message in a conversation between a user and an assistant
       operationId: chat
       x-mint:
+        content: |
+          See [Cloud models](/cloud/models) for model names and authentication requirements.
         metadata:
           sidebarTitle: Chat with a model
         href: /api/chat
@@ -3539,6 +3543,8 @@ paths:
       description: Creates vector embeddings representing the input text
       operationId: embed
       x-mint:
+        content: |
+          Ollama returns L2-normalized (unit-length) embeddings. See [Embeddings](/capabilities/embeddings) for examples.
         metadata:
           sidebarTitle: Generate embeddings
         href: /api/embed
@@ -3652,7 +3658,7 @@ paths:
   /v1/models/{model}:
     get:
       summary: Retrieve an OpenAI-compatible model
-      description: "Get metadata for one model."
+      description: "Get metadata for one model"
       operationId: openaiRetrieveModel
       servers:
         - url: http://localhost:11434
@@ -3733,7 +3739,7 @@ paths:
   /v1/embeddings:
     post:
       summary: Generate OpenAI-compatible embeddings
-      description: "Generate embeddings from text with a local Ollama server."
+      description: "Generate embeddings from text with a local Ollama server"
       operationId: openaiCreateEmbedding
       x-mint:
         content: |
@@ -3803,7 +3809,7 @@ paths:
   /api/tags:
     get:
       summary: List models
-      description: Fetch a list of models and their details
+      description: List models installed on the local server or available in Ollama Cloud
       operationId: list
       x-mint:
         metadata:
@@ -3838,7 +3844,7 @@ paths:
   /api/ps:
     get:
       summary: List running models
-      description: Retrieve a list of models that are currently running
+      description: List models currently loaded into memory on the local server
       operationId: ps
       x-mint:
         metadata:
@@ -3876,8 +3882,11 @@ paths:
   /api/show:
     post:
       summary: Show model details
+      description: Get a model's configuration, capabilities, and metadata
       operationId: show
       x-mint:
+        content: |
+          Use `capabilities` to check whether a model supports features such as vision, thinking, or tool calling.
         metadata:
           sidebarTitle: Show model details
       x-codeSamples:
@@ -4004,8 +4013,11 @@ paths:
   /api/create:
     post:
       summary: Create a model
+      description: Create a custom model from an existing model or uploaded files
       operationId: create
       x-mint:
+        content: |
+          See [Importing a model](/import) for instructions on creating a model from Safetensors or GGUF files.
         metadata:
           sidebarTitle: Create a model
         href: /api/create
@@ -4118,8 +4130,11 @@ paths:
   /api/copy:
     post:
       summary: Copy a model
+      description: Copy a local model to a new name
       operationId: copy
       x-mint:
+        content: |
+          The copy shares the original model's weights, so it uses minimal additional disk space.
         metadata:
           sidebarTitle: Copy a model
         href: /api/copy
@@ -4164,8 +4179,11 @@ paths:
   /api/pull:
     post:
       summary: Pull a model
+      description: Download or update a model on the local server
       operationId: pull
       x-mint:
+        content: |
+          To update a model, pull it again with the same tag. Ollama downloads only the files missing from the local server.
         metadata:
           sidebarTitle: Pull a model
         href: /api/pull
@@ -4208,8 +4226,11 @@ paths:
   /api/push:
     post:
       summary: Push a model
+      description: Upload a local model to a registry
       operationId: push
       x-mint:
+        content: |
+          To publish to ollama.com, [sign in](/api/authentication#signing-in) and prefix the model name with your username, such as `myuser/mymodel`. Use [Copy a model](/api/copy) to give an existing model a new name.
         metadata:
           sidebarTitle: Push a model
         href: /api/push
@@ -4252,8 +4273,11 @@ paths:
   /api/delete:
     delete:
       summary: Delete a model
+      description: Delete a model from the local server
       operationId: delete
       x-mint:
+        content: |
+          Files shared with other models are kept.
         metadata:
           sidebarTitle: Delete a model
         href: /api/delete
@@ -4278,7 +4302,7 @@ paths:
   /api/version:
     get:
       summary: Get version
-      description: Retrieve the version of the Ollama
+      description: Get the version of the local Ollama server
       operationId: version
       x-mint:
         metadata:
@@ -4300,7 +4324,7 @@ paths:
   /api/web_search:
     post:
       summary: Search the web
-      description: "Search the web for relevant pages and snippets."
+      description: "Search the web for relevant pages and snippets"
       operationId: webSearch
       servers:
         - url: https://ollama.com
@@ -4356,7 +4380,7 @@ paths:
   /api/web_fetch:
     post:
       summary: Fetch a web page
-      description: "Retrieve the content and links from a web page."
+      description: "Retrieve the content and links from a web page"
       operationId: webFetch
       servers:
         - url: https://ollama.com
@@ -4412,7 +4436,7 @@ paths:
   /api/usage:
     get:
       summary: Cloud usage
-      description: Usage statistics for cloud inference, web search, and web fetch.
+      description: Usage statistics for cloud inference, web search, and web fetch
       operationId: usage
       servers:
         - url: https://ollama.com
@@ -4486,7 +4510,7 @@ paths:
   /v1/messages:
     post:
       summary: Create a message
-      description: "Generate a message with the Anthropic-compatible API."
+      description: "Generate a message with the Anthropic-compatible API"
       operationId: anthropicCreateMessage
       servers:
         - url: http://localhost:11434
@@ -4634,7 +4658,7 @@ paths:
   /api/balance:
     get:
       summary: Balance
-      description: Check your remaining usage credits.
+      description: Check your remaining usage credits
       operationId: balance
       servers:
         - url: https://ollama.com
