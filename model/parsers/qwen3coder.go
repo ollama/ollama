@@ -35,6 +35,8 @@ type Qwen3CoderParser struct {
 	callIndex int
 	// callSpace is the whitespace trimmed before the call being collected.
 	callSpace string
+	// confirmToolStart lets XML layouts distinguish a bare tag in prose.
+	confirmToolStart bool
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -155,6 +157,34 @@ type qwenEventContent struct {
 func (qwenEventContent) isQwenEvent()     {}
 func (qwenEventRawToolCall) isQwenEvent() {}
 
+// qwenXMLToolStart returns the start of a confirmed call and the length of a
+// suffix that could still start one. Keep accepting legacy XML and JSON bodies
+// so the existing parse-error and no-tools recovery behavior still applies.
+func qwenXMLToolStart(s string) (index, partial int) {
+	for offset := 0; offset < len(s); {
+		at := strings.Index(s[offset:], toolOpenTag)
+		if at == -1 {
+			break
+		}
+		at += offset
+		offset = at + len(toolOpenTag)
+		body := strings.TrimLeftFunc(s[offset:], unicode.IsSpace)
+		if strings.HasPrefix(body, "{") {
+			return at, 0
+		}
+		if suffix, ok := strings.CutPrefix(body, "<function"); ok && len(suffix) > 0 {
+			switch suffix[0] {
+			case '=', '>', ' ', '\t', '\r', '\n':
+				return at, 0
+			}
+		}
+		if strings.HasPrefix("<function", body) {
+			return -1, len(s) - at
+		}
+	}
+	return -1, overlap(s, toolOpenTag)
+}
+
 // eat consumes the parser's buffer, and returns a list of any unambiguous
 // events from the current parser state. If the parser transitions to another
 // state, it may have additional events to emit on the next call, which is what
@@ -164,26 +194,30 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 
 	switch p.state {
 	case qwenParserState_LookingForToolStart:
-		if strings.Contains(p.acc.String(), toolOpenTag) {
+		text := p.acc.String()
+		at, partial := strings.Index(text, toolOpenTag), overlap(text, toolOpenTag)
+		if p.confirmToolStart {
+			at, partial = qwenXMLToolStart(text)
+		}
+		if at >= 0 {
 			// we found a full tool open tag, so we can emit the content before the
 			// tag, being sure to trim any trailing whitespace
-			split := strings.SplitN(p.acc.String(), toolOpenTag, 2)
-			before := split[0]
+			before := text[:at]
 			before = strings.TrimRightFunc(before, unicode.IsSpace)
-			p.callSpace = split[0][len(before):]
+			p.callSpace = text[len(before):at]
 			if len(before) > 0 {
 				events = append(events, qwenEventContent{content: before})
 			}
-			after := split[1]
+			after := text[at+len(toolOpenTag):]
 			p.acc.Reset()
 			p.acc.WriteString(after)
 			p.state = qwenParserState_CollectingToolContent
 			return events, true
-		} else if overlap := overlap(p.acc.String(), toolOpenTag); overlap > 0 {
+		} else if partial > 0 {
 			// we found a partial tool open tag, so we can emit the unambiguous part,
 			// which is the (trailing-whitespace trimmed) content before the partial
 			// tool open tag
-			beforePartialTag := p.acc.String()[:len(p.acc.String())-overlap]
+			beforePartialTag := text[:len(text)-partial]
 			trailingWhitespaceLen := trailingWhitespaceLen(beforePartialTag)
 			ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen
 			unambiguous := p.acc.String()[:ambiguousStart]

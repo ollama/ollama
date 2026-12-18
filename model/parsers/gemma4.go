@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/gbnf"
 	"github.com/ollama/ollama/logutil"
 )
 
@@ -58,6 +59,17 @@ func (p *Gemma4Parser) ThinkingClose() []string {
 		return []string{gemma4ThinkingCloseTag}
 	}
 	return nil
+}
+
+// ToolCallGrammar returns the format-only grammar for a tool request after
+// Init and before Add. Use the final rendered prompt, including truncation.
+func (p *Gemma4Parser) ToolCallGrammar(prompt string) string {
+	thinking := p.state == Gemma4CollectingThinking
+	// Truncation can leave a tool result without its opening assistant turn.
+	if len(p.tools) == 0 || thinking != strings.HasSuffix(prompt, gemma4ThinkingOpenTag+"thought\n") {
+		return ""
+	}
+	return gbnf.GemmaToolGrammar(thinking)
 }
 
 func (p *Gemma4Parser) PreservedTokens() []string {
@@ -195,10 +207,13 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 	switch p.state {
 	case Gemma4CollectingContent:
-		// Check for thinking open tag
-		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ThinkingOpenTag):]
+		// A call can contain a literal channel marker in a string. Start
+		// with the first complete opener in the stream.
+		callAt := strings.Index(bufStr, gbnf.GemmaToolOpen)
+		thoughtAt := strings.Index(bufStr, gemma4ThinkingOpenTag)
+		if thoughtAt >= 0 && (callAt < 0 || thoughtAt < callAt) {
+			contentBefore := bufStr[:thoughtAt]
+			remaining := bufStr[thoughtAt+len(gemma4ThinkingOpenTag):]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -212,9 +227,9 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		}
 
 		// Check for tool call open tag
-		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ToolCallOpenTag):]
+		if callAt >= 0 {
+			contentBefore := bufStr[:callAt]
+			remaining := bufStr[callAt+len(gemma4ToolCallOpenTag):]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -228,7 +243,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// Check for partial tag overlap
 		if !done {
-			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag); overlapLen > 0 {
+			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gbnf.GemmaToolOpen); overlapLen > 0 {
 				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
 				trailingLen := trailingWhitespaceLen(beforePartialTag)
 				ambiguousStart := len(beforePartialTag) - trailingLen
@@ -496,15 +511,20 @@ func quoteGemma4BareKeys(s string) string {
 }
 
 func gemma4BareKeyEnd(s string, start int) int {
-	i := start
-	for i < len(s) {
+	end := start
+	for i := start; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		if r == ' ' && i > start {
+			i += size
+			continue
+		}
+		if !gbnf.GemmaBareKeyChar(r) {
 			break
 		}
 		i += size
+		end = i
 	}
-	return i
+	return end
 }
 
 // repairGemma4ToolCallArgs is a best-effort repair after strict parsing fails.
@@ -813,14 +833,7 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 		}
 
 		keyStart := gemma4SkipSpace(s, i+1)
-		keyEnd := keyStart
-		for keyEnd < len(s) {
-			r, size := utf8.DecodeRuneInString(s[keyEnd:])
-			if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
-				break
-			}
-			keyEnd += size
-		}
+		keyEnd := gemma4BareKeyEnd(s, keyStart)
 		if keyEnd == keyStart {
 			continue
 		}

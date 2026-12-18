@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
@@ -40,6 +41,7 @@ type grammarEngine struct {
 	// order the compiler's release against in-flight compiles.
 	compileMu sync.Mutex
 	compiler  *xgrammar.Compiler
+	tokenizer *tokenizer.Tokenizer
 
 	// words is the width of one packed mask row, ceil(vocab/32).
 	words int
@@ -74,7 +76,7 @@ func newGrammarEngine(logitsWidth int, tokenizer *tokenizer.Tokenizer) *grammarE
 		slog.Warn("Structured output is unavailable", "error", err)
 		return nil
 	}
-	e := &grammarEngine{compiler: compiler}
+	e := &grammarEngine{compiler: compiler, tokenizer: tokenizer}
 	e.initMask(logitsWidth)
 	slog.Info("Structured output initialized", "library", "xgrammar", "version", compiler.Version(), "vocab_size", logitsWidth, "path", compiler.Path())
 	return e
@@ -126,19 +128,31 @@ func (e *grammarEngine) close() {
 	e.maskTable, e.byteShifts = nil, nil
 }
 
-// prepare parses a request format and, when it asks for structured output,
-// launches and returns the grammar compilation; a format that asks for none
-// returns nil. Safe on a nil subsystem, which reports structured output
-// unavailable.
-func (e *grammarEngine) prepare(format json.RawMessage) (*grammarCompilation, error) {
+// prepare launches compilation before prefill. Automatically installed tool
+// syntax is best effort. An explicit output format keeps its request errors.
+func (e *grammarEngine) prepare(format json.RawMessage, toolGrammar string) (*grammarCompilation, error) {
 	source, err := parseGrammar(format)
-	if err != nil || source == "" {
+	if err != nil {
 		return nil, err
 	}
-	if e == nil {
-		return nil, api.StatusError{StatusCode: http.StatusNotImplemented, ErrorMessage: "structured output is unavailable"}
+	if source != "" {
+		if e == nil {
+			return nil, api.StatusError{StatusCode: http.StatusNotImplemented, ErrorMessage: "structured output is unavailable"}
+		}
+		return e.compile(source, ""), nil
 	}
-	return e.compile(source), nil
+	if toolGrammar == "" {
+		return nil, nil
+	}
+	if e == nil {
+		slog.Warn("tool calls cannot be constrained because xgrammar is unavailable")
+		return nil, nil
+	}
+	return e.compile(toolGrammarTag(toolGrammar), toolGrammar), nil
+}
+
+func toolGrammarTag(source string) string {
+	return `{"type":"structural_tag","format":{"type":"grammar","grammar":` + jsonString(source) + `}}`
 }
 
 // parseGrammar returns the format's structural tag, or "" when the format
@@ -208,7 +222,7 @@ func parseGrammar(format json.RawMessage) (string, error) {
 	return string(format), nil
 }
 
-func (e *grammarEngine) compile(source string) *grammarCompilation {
+func (e *grammarEngine) compile(source, toolGrammar string) *grammarCompilation {
 	c := &grammarCompilation{done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
@@ -223,10 +237,21 @@ func (e *grammarEngine) compile(source string) *grammarCompilation {
 			return
 		}
 		if e.compiler == nil {
-			c.err = errors.New("grammar engine closed")
+			if toolGrammar == "" {
+				c.err = errors.New("grammar engine closed")
+			}
 			return
 		}
+		start := time.Now()
 		matcher, err := e.compiler.Compile(source)
+		if toolGrammar != "" {
+			if err != nil {
+				slog.Warn("tool calls cannot be constrained because the format grammar failed to compile")
+				slog.Debug("tool call format grammar error", "error", err)
+				return
+			}
+			slog.Debug("tool call format grammar", "compile", time.Since(start))
+		}
 		if err != nil {
 			// A grammar can pass parseGrammar yet be rejected by the engine
 			// (e.g. an empty enum); that is still a request error.
@@ -428,6 +453,9 @@ func (e *grammarEngine) fill(g *grammar, packed []int32, ids []int32) (bool, err
 			break
 		}
 		advanced++
+		if e.tokenizer != nil && e.tokenizer.IsEOS(ids[i]) {
+			break
+		}
 	}
 	if err := g.m.Rollback(advanced); err != nil && walkErr == nil {
 		walkErr = fmt.Errorf("grammar: rollback draft tokens: %w", err)

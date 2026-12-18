@@ -115,7 +115,7 @@ func (r *Runner) Prepare(request *request) (err error) {
 
 	// Launched first so the compile overlaps tokenization and media
 	// preparation as well as prefill.
-	grammar, err := r.grammarEngine.prepare(request.Format)
+	grammar, err := r.grammarEngine.prepare(request.Format, request.CompletionRequest.Grammar)
 	if err != nil {
 		return err
 	}

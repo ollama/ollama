@@ -20,6 +20,23 @@ func TestGemma4Parser(t *testing.T) {
 		lastMessage       *api.Message
 	}{
 		{
+			name:            "literal_tool_opener",
+			input:           "The literal opener is <|tool_call>.",
+			expectedContent: "The literal opener is <|tool_call>.",
+		},
+		{
+			name:            "literal_opener_then_call_with_special_keys",
+			input:           `The opener is <|tool_call>. <|tool_call>call:record{display name:"Ada",$filter:<|"|>active<|"|>,"a\u003cb":{nested key:true},text:<|"|>literal <|channel><|"|>}<tool_call|>`,
+			expectedContent: "The opener is <|tool_call>.",
+			expectedToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name: "record",
+				Arguments: testArgs(map[string]any{
+					"display name": "Ada", "$filter": "active",
+					"a<b": map[string]any{"nested key": true}, "text": "literal <|channel>",
+				}),
+			}}},
+		},
+		{
 			name:            "simple_content",
 			input:           "This is a simple response.",
 			expectedContent: "This is a simple response.",
@@ -489,6 +506,35 @@ Do not enable "mxfp8" by default.
 				t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestGemma4ToolCallGrammarMatchesRenderedPrompt(t *testing.T) {
+	p := ParserForName("gemma4").(*Gemma4Parser)
+	think := &api.ThinkValue{Value: true}
+	user := &api.Message{Role: "user"}
+	toolResult := &api.Message{Role: "tool"}
+	const contentPrompt = "<|turn>model\n"
+	const thoughtPrompt = "<|channel>thought\n"
+
+	p.Init(nil, user, think)
+	if got := p.ToolCallGrammar(contentPrompt); got != "" {
+		t.Fatal("request without tools received an automatic grammar")
+	}
+	tools := api.Tools{tool("record", nil)}
+	p.Init(tools, user, think)
+	if got := p.ToolCallGrammar(contentPrompt); !strings.HasPrefix(got, "root ::= conversation") {
+		t.Fatal("normal generation did not receive the content grammar")
+	}
+	if got := p.ToolCallGrammar(thoughtPrompt); got != "" {
+		t.Fatal("a content parser cannot start from an open thought")
+	}
+	p.Init(tools, toolResult, think)
+	if got := p.ToolCallGrammar(thoughtPrompt); !strings.HasPrefix(got, "root ::= thoughtText") {
+		t.Fatal("an open thought did not receive the thinking grammar")
+	}
+	if got := p.ToolCallGrammar(contentPrompt); got != "" {
+		t.Fatal("an orphaned tool result enabled the thinking grammar")
 	}
 }
 
