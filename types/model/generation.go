@@ -64,7 +64,7 @@ func ParseHFGenerationDefaults(data []byte) (GenerationDefaults, error) {
 	for _, mapping := range generationDefaultMappings {
 		for _, key := range mapping.hfKeys {
 			b, ok := raw[key]
-			if !ok {
+			if !ok || string(b) == "null" {
 				continue
 			}
 
