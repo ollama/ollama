@@ -1334,6 +1334,8 @@ func TestSigninHandlerBrowser(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OLLAMA_HOST", server.URL)
+	// Skip request signing so the test does not depend on a local keypair.
+	t.Setenv("OLLAMA_AUTH", "0")
 
 	for _, tt := range []struct {
 		name, display, wayland string
