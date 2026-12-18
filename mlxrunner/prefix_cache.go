@@ -45,6 +45,7 @@ const prefillSnapshotInterval = 8192
 const maxPagedOutBytes int64 = 8 << 30 // 8 GiB eviction threshold for paged-out snapshot memory
 
 type prefixCache struct {
+	branchEpoch   uint64      // at most one protected aligned branch per cache
 	root          *trieNode   // root of the prefix trie
 	activePath    []*trieNode // current root→leaf path with live MLX arrays
 	caches        []cache.Cache
@@ -68,12 +69,13 @@ type pendingSnapshot struct {
 // Generation appends generated tokens to outputs; both paths defer close
 // to save the evaluated state.
 type cacheSession struct {
-	cache     *prefixCache
-	inputs    []int32
-	effInputs []uint32 // inputs' key alphabet, media folds applied
-	items     []mediaItem
-	outputs   []int32
-	prefill   prefillPlan
+	branchOffset int // aligned restore point for a divergence inside a batch
+	cache        *prefixCache
+	inputs       []int32
+	effInputs    []uint32 // inputs' key alphabet, media folds applied
+	items        []mediaItem
+	outputs      []int32
+	prefill      prefillPlan
 
 	caches    []cache.Cache
 	remaining []int32
@@ -178,6 +180,21 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 		prefill:   plan,
 		caches:    c.caches,
 		remaining: remaining,
+	}
+
+	// An append normally matches up to the start of the changed terminal
+	// batch. A mismatch inside a batch instead identifies a shared prefix.
+	// Keep its rounded restore point across ordinary appends and retries.
+	if c.alignPrefill && maxReuse < len(inputs) && source == nil &&
+		matched > 0 && matched < originalMatched && originalMatched < maxReuse {
+		if prefix == matched {
+			n := c.activePath[len(c.activePath)-1]
+			if n.endOffset == matched && hasAllSnapshots(n, c.caches) {
+				c.protectBranch(n)
+			}
+		} else if prefix < matched {
+			session.branchOffset = matched
+		}
 	}
 
 	// Schedule a snapshot at the branch point during prefill so future
@@ -526,6 +543,9 @@ func (s *cacheSession) attachPrefillSnapshots() {
 			frontier.user = true
 		}
 		s.attachCapturedSnapshots(frontier, rows[i])
+		if p.offset == s.branchOffset && hasAllSnapshots(frontier, c.caches) {
+			c.protectBranch(frontier)
+		}
 		c.compactPath()
 	}
 	c.enforceEvictionPolicy()
@@ -596,6 +616,18 @@ func (c *prefixCache) advancePath(frontier *trieNode, tokens []trieKey, endOffse
 	return dest
 }
 
+// Rotate the guard without retaining a pointer to a detached subtree.
+// A merge inherits the child's epoch, and a split leaves it on the tail.
+func (c *prefixCache) protectBranch(n *trieNode) {
+	c.branchEpoch = c.epoch
+	n.branchEpoch = c.epoch
+	slog.Debug("protecting aligned branch", "offset", n.endOffset)
+}
+
+func (c *prefixCache) protectsBranch(n *trieNode) bool {
+	return c.branchEpoch != 0 && n.branchEpoch == c.branchEpoch
+}
+
 // compactPath absorbs the active path's last node into its parent when the
 // parent is a non-user node with no other children, keeping consecutive
 // non-user segments compressed into one node.
@@ -605,7 +637,7 @@ func (c *prefixCache) compactPath() {
 		return
 	}
 	parent := c.activePath[n-2]
-	if parent == c.root || parent.user || len(parent.children) != 1 {
+	if parent == c.root || parent.user || c.protectsBranch(parent) || len(parent.children) != 1 {
 		return
 	}
 	mergeWithChild(parent, c.caches, &c.pagedOutBytes)
@@ -779,10 +811,17 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 	// between requests, each slot's frontier and the checkpoint before it.
 	// Discarding that would not lower the request's peak.
 	keep := func(c *prefixCache, n *trieNode) bool {
+		if c.protectsBranch(n) {
+			return true
+		}
 		if preferred != nil {
 			return preferred[n] > 0
 		}
 		last := len(c.activePath) - 1
+		// A full batch may precede both terminal states.
+		if c.alignPrefill && last >= 2 && n == c.activePath[last-2] {
+			return true
+		}
 		return n == c.activePath[last] || last > 0 && n == c.activePath[last-1]
 	}
 	var owner *prefixCache
