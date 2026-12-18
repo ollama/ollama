@@ -45,24 +45,41 @@ func nemoChonkEffort(think *api.ThinkValue) (string, error) {
 	return "", fmt.Errorf("nemochonk: unknown reasoning effort %v (want low, high or max)", think.Value)
 }
 
-func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
-	effort, err := nemoChonkEffort(think)
+func (r *NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
+	segments, err := r.RenderSegments(messages, tools, think)
 	if err != nil {
 		return "", err
 	}
+	return JoinSegments(segments), nil
+}
+
+// RenderSegments marks message text, tool definitions, calls and results as
+// content, as mistral_common encodes them.
+func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Tool, think *api.ThinkValue) ([]Segment, error) {
+	effort, err := nemoChonkEffort(think)
+	if err != nil {
+		return nil, err
+	}
 	// The tool list and the settings go before the first user turn, and a
 	// conversation without one has neither.
-	header := `[MODEL_SETTINGS]{"reasoning_effort": "` + effort + `"}[/MODEL_SETTINGS]`
+	var header []Segment
 	if len(tools) > 0 {
 		encoded, err := nemoChonkTools(tools)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		header = "[AVAILABLE_TOOLS]" + encoded + "[/AVAILABLE_TOOLS]" + header
+		header = append(header, Segment{Text: "[AVAILABLE_TOOLS]"}, Segment{Text: encoded, Content: true}, Segment{Text: "[/AVAILABLE_TOOLS]"})
+	}
+	header = append(header, Segment{Text: `[MODEL_SETTINGS]{"reasoning_effort": "` + effort + `"}[/MODEL_SETTINGS]`})
+	writeHeader := func(b *segmentBuilder) {
+		for _, s := range header {
+			b.write(s.Text, s.Content)
+		}
+		header = nil
 	}
 
-	var b strings.Builder
-	b.WriteString("<s>")
+	var b segmentBuilder
+	b.control("<s>")
 	// Like mistral_common's v15 normalizer, consecutive messages of one role
 	// form one turn, and a turn's tool results follow its calls' order.
 	var callIDs []string
@@ -70,7 +87,7 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 		j := i
 		for j < len(messages) && messages[j].Role == messages[i].Role {
 			if len(messages[j].Images) > 0 {
-				return "", fmt.Errorf("nemochonk: image input is not supported yet")
+				return nil, fmt.Errorf("nemochonk: image input is not supported yet")
 			}
 			j++
 		}
@@ -78,59 +95,70 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 		switch messages[i].Role {
 		case "system":
 			for _, m := range turn {
-				b.WriteString("[SYSTEM_PROMPT]" + m.Content + "[/SYSTEM_PROMPT]")
+				b.control("[SYSTEM_PROMPT]")
+				b.content(m.Content)
+				b.control("[/SYSTEM_PROMPT]")
 			}
 		case "user":
-			b.WriteString(header)
-			header = ""
+			writeHeader(&b)
 			var texts []string
 			for _, m := range turn {
 				if m.Content != "" {
 					texts = append(texts, m.Content)
 				}
 			}
-			b.WriteString("[INST]" + strings.Join(texts, "\n\n") + "[/INST]")
+			b.control("[INST]")
+			b.content(strings.Join(texts, "\n\n"))
+			b.control("[/INST]")
 		case "assistant":
-			var out strings.Builder
+			var out segmentBuilder
 			var calls []api.ToolCall
 			thinking := false
 			text := false // the turn's last chunk is text, so the next text is a new paragraph
 			for _, m := range turn {
 				if m.Thinking != "" {
-					out.WriteString("[THINK]" + m.Thinking + "[/THINK]")
+					out.control("[THINK]")
+					out.content(m.Thinking)
+					out.control("[/THINK]")
 					thinking, text = true, false
 				}
 				if m.Content != "" {
 					if text {
-						out.WriteString("\n\n")
+						out.content("\n\n")
 					}
-					out.WriteString(m.Content)
+					out.content(m.Content)
 					text = true
 				}
 				calls = append(calls, m.ToolCalls...)
 			}
 			prefill := j == len(messages) && len(calls) == 0
-			if prefill && !thinking {
+			segments := out.Segments()
+			if prefill && !thinking && len(segments) > 0 {
 				// mistral_common strips the trailing spaces of a text prefill.
-				b.WriteString(strings.TrimRight(out.String(), " "))
-			} else {
-				b.WriteString(out.String())
+				last := &segments[len(segments)-1]
+				last.Text = strings.TrimRight(last.Text, " ")
+			}
+			for _, s := range segments {
+				b.write(s.Text, s.Content)
 			}
 			for _, call := range calls {
 				args, err := toolargs.RenderOrderedValues(&call.Function.Arguments)
 				if err != nil {
-					return "", err
+					return nil, err
 				}
 				encoded, err := PythonJSON(args, 0)
 				if err != nil {
-					return "", err
+					return nil, err
 				}
-				b.WriteString("[TOOL_CALLS]" + call.Function.Name + "[ARGS]" + encoded)
+				b.control("[TOOL_CALLS]")
+				b.content(call.Function.Name)
+				b.control("[ARGS]")
+				b.content(encoded)
 				callIDs = append(callIDs, call.ID)
 			}
 			// A final assistant turn is a prefill the model continues.
 			if !prefill {
-				b.WriteString("</s>")
+				b.control("</s>")
 			}
 		case "tool":
 			// The format carries no call IDs, so results must follow the calls'
@@ -150,15 +178,17 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 			results := slices.Clone(turn)
 			slices.SortStableFunc(results, func(x, y api.Message) int { return rank(x) - rank(y) })
 			for _, m := range results {
-				b.WriteString("[TOOL_RESULTS]" + m.Content + "[/TOOL_RESULTS]")
+				b.control("[TOOL_RESULTS]")
+				b.content(m.Content)
+				b.control("[/TOOL_RESULTS]")
 			}
 			callIDs = nil
 		default:
-			return "", fmt.Errorf("nemochonk: unsupported role %q", messages[i].Role)
+			return nil, fmt.Errorf("nemochonk: unsupported role %q", messages[i].Role)
 		}
 		i = j
 	}
-	return b.String(), nil
+	return b.Segments(), nil
 }
 
 // nemoChonkTools encodes the tool list as mistral_common does: the tool type

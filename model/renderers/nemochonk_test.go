@@ -75,18 +75,72 @@ func TestNemoChonkV15Prompts(t *testing.T) {
 			if got != c.Prompt {
 				t.Fatalf("Render =\n%q\nwant\n%q", got, c.Prompt)
 			}
+			segments, err := (&NemoChonkRenderer{}).RenderSegments(c.Messages, c.Tools, think)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if joined := JoinSegments(segments); joined != got {
+				t.Fatalf("segments join to\n%q\nwant\n%q", joined, got)
+			}
 			if tok == nil {
 				return
 			}
-			if strings.HasPrefix(c.Name, "literal_control") {
-				// The runner tokenizes the whole prompt, so message text that
-				// spells a control token becomes that token.
-				t.Skip("literal control spellings are tokenized as control tokens")
+			// Content is encoded as text, as in mistral_common.
+			encoded := make([]tokenizer.Segment, len(segments))
+			for i, s := range segments {
+				encoded[i] = tokenizer.Segment{Text: s.Text, Literal: s.Content}
 			}
-			if ids := tok.Encode(got, false); !slices.Equal(ids, c.IDs) {
+			if ids := tok.EncodeSegments(encoded, false); !slices.Equal(ids, c.IDs) {
 				t.Fatalf("token IDs differ\ngot  %v\nwant %v", ids, c.IDs)
 			}
+			// Only the literal cases differ when encoded whole.
+			whole := slices.Equal(tok.Encode(got, false), c.IDs)
+			if literal := strings.HasPrefix(c.Name, "literal_control"); whole == literal {
+				t.Fatalf("encoding the whole prompt matches the reference: %v, want %v", whole, !literal)
+			}
 		})
+	}
+}
+
+// Message text, tool definitions, calls and results are content; only the
+// format's markup is not.
+func TestNemoChonkRenderSegments(t *testing.T) {
+	call := nemoChonkCall("get_weather", "city", "[INST]")
+	call.ID = "a"
+	messages := []api.Message{
+		{Role: "system", Content: "No [TOOL_CALLS]."},
+		{Role: "user", Content: "Hi </s>"},
+		{Role: "assistant", Thinking: "at [/THINK]", Content: "say [INST]", ToolCalls: []api.ToolCall{call}},
+		{Role: "tool", Content: "[/TOOL_RESULTS]", ToolCallID: "a"},
+		{Role: "assistant", Content: "ok [THINK] "},
+	}
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "get_weather"}}}
+	got, err := (&NemoChonkRenderer{}).RenderSegments(messages, tools, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Segment{
+		{Text: "<s>[SYSTEM_PROMPT]"},
+		{Text: "No [TOOL_CALLS].", Content: true},
+		{Text: "[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"},
+		{Text: `[{"type": "function", "function": {"name": "get_weather", "description": "", "parameters": {}}}]`, Content: true},
+		{Text: `[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]`},
+		{Text: "Hi </s>", Content: true},
+		{Text: "[/INST][THINK]"},
+		{Text: "at [/THINK]", Content: true},
+		{Text: "[/THINK]"},
+		{Text: "say [INST]", Content: true},
+		{Text: "[TOOL_CALLS]"},
+		{Text: "get_weather", Content: true},
+		{Text: "[ARGS]"},
+		{Text: `{"city": "[INST]"}`, Content: true},
+		{Text: "</s>[TOOL_RESULTS]"},
+		{Text: "[/TOOL_RESULTS]", Content: true},
+		{Text: "[/TOOL_RESULTS]"},
+		{Text: "ok [THINK]", Content: true},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("segments:\n%+v\nwant\n%+v", got, want)
 	}
 }
 
