@@ -409,12 +409,16 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 
 	var think *api.ThinkValue
 	if r.Thinking != nil && r.Thinking.Type == "enabled" {
+		// budget_tokens is a bound, not a level: it goes where bounds go.
 		think = &api.ThinkValue{Value: true}
 		if r.OutputConfig != nil && len(thinking) > 0 && thinking[0].Valid() {
 			effort := r.OutputConfig.Effort
 			if thinking[0].Supports(effort) && !slices.Contains(thinking[0].Disabled, effort) {
 				think.Value = effort
 			}
+		}
+		if r.Thinking.BudgetTokens > 0 {
+			options["think_budget"] = r.Thinking.BudgetTokens
 		}
 	}
 	if r.Thinking != nil && r.Thinking.Type == "disabled" {
