@@ -324,6 +324,15 @@ func gatedDeltaRecurrence(q, k, v, g, beta, state *Array) (y, nextState *Array) 
 	return y, nextState
 }
 
+// GatedDeltaRecurrence runs the gated delta rule over prepared inputs: q and k
+// [B, T, Hk, Dk] already normalized and scaled, v [B, T, Hv, Dv], the decay
+// multiplier g and the update strength beta [B, T, Hv], from state
+// [B, Hv, Dv, Dk]. Each step decays the state, applies one delta update and
+// reads it with q. It returns the per-step outputs and the final state.
+func GatedDeltaRecurrence(q, k, v, g, beta, state *Array) (y, nextState *Array) {
+	return gatedDeltaRecurrence(q, k, v, g, beta, state)
+}
+
 // supportsFastGatedDeltaUpdate reports whether MLX's Metal kernel is available
 // for this geometry. Short scans stay on Ollama's whole-step kernel, which also
 // serves MTP.

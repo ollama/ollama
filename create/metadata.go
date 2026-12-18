@@ -339,6 +339,8 @@ func parserNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 		return "glm-5.3", nil
 	case s == "deepseekv41forcausallm" || s == "deepseek_v41":
 		return "deepseek-v41", nil
+	case s == "nemochonkforcausallm" || s == "nemochonk":
+		return "nemochonk", nil
 	case s == "ricursiveforcausallm" || s == "ricursive":
 		return "ripple", nil
 	case strings.Contains(s, "flint"):
@@ -389,6 +391,8 @@ func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error)
 		return "glm-5.3-flash", nil
 	case s == "deepseekv41forcausallm" || s == "deepseek_v41":
 		return "deepseek-v41", nil
+	case s == "nemochonkforcausallm" || s == "nemochonk":
+		return "nemochonk", nil
 	case s == "ricursiveforcausallm" || s == "ricursive":
 		return "ripple", nil
 	case strings.Contains(s, "flint"):

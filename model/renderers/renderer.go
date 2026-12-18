@@ -93,6 +93,8 @@ func rendererForName(name string) Renderer {
 		return renderer
 	case "deepseek-v41":
 		return &DeepSeekV41Renderer{}
+	case "nemochonk":
+		return &NemoChonkRenderer{}
 	case "molmo3":
 		return &Molmo3Renderer{useImgTags: RenderImgTags}
 	case "olmo3":

@@ -76,6 +76,8 @@ func ParserForName(name string) Parser {
 		p = &Qwen3VLParser{hasThinkingSupport: true}
 	case "ministral":
 		p = &MinistralParser{hasThinkingSupport: false}
+	case "nemochonk":
+		p = &NemoChonkParser{}
 	case "passthrough":
 		return &PassthroughParser{}
 	case "harmony":
