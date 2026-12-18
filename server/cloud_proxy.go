@@ -262,10 +262,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		if overLimit || errors.Is(err, io.ErrUnexpectedEOF) {
 			// Keep a complete error even if the read stopped in trailing whitespace.
 			errorBody = errorBody[:min(len(errorBody), maxCloudErrorBodySize)]
-			var response struct {
-				Error *string `json:"error"`
-			}
-			if json.Unmarshal(errorBody, &response) == nil && response.Error != nil {
+			if json.Valid(errorBody) {
 				err = nil
 			} else if overLimit {
 				err = fmt.Errorf("error body exceeds %d bytes", maxCloudErrorBodySize)

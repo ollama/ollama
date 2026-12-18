@@ -101,6 +101,7 @@ func TestCloudResponsesWebSearchErrorBody(t *testing.T) {
 	}
 
 	const signin = `{"error":"unauthorized","signin_url":"https://ollama.com/signin/test"}`
+	const signinOnly = `{"signin_url":"https://ollama.com/signin/test"}`
 	const rateLimit = `{"error":"slow down"}`
 	padding := strings.Repeat(" ", maxCloudErrorBodySize-len(rateLimit)+1)
 	for _, test := range []struct {
@@ -115,7 +116,7 @@ func TestCloudResponsesWebSearchErrorBody(t *testing.T) {
 		{"complete before EOF", 429, rateLimit, true, 429, `"message":"slow down"`},
 		{"object over limit", 429, padding + rateLimit, false, 502, "failed to read cloud response"},
 		{"incomplete at EOF", 429, rateLimit[:len(rateLimit)-1], true, 502, "failed to read cloud response"},
-		{"non-error JSON at EOF", 429, `{}`, true, 502, "failed to read cloud response"},
+		{"sign-in URL only at EOF", 401, signinOnly, true, 401, `"signin_url":"https://ollama.com/signin/test"`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
