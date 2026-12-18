@@ -631,7 +631,9 @@ func (s *Server) getError(err error) responses.ErrorEvent {
 	}
 
 	var statusErr api.StatusError
-	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusPaymentRequired && strings.HasPrefix(statusErr.ErrorMessage, "this model is not included in your free usage") {
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusPaymentRequired &&
+		(strings.HasPrefix(statusErr.ErrorMessage, "this model is not included in your free usage") ||
+			strings.HasPrefix(statusErr.ErrorMessage, "Add usage credits or subscribe")) {
 		return responses.ErrorEvent{
 			EventName: "error",
 			Error:     "This model is not included in your free usage. Upgrade your plan: https://ollama.com/upgrade or add usage credits to pay as you go: https://ollama.com/settings",

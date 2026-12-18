@@ -497,6 +497,22 @@ func TestGetErrorServerResponse(t *testing.T) {
 			wantError: "This model is not included in your free usage. Upgrade your plan: https://ollama.com/upgrade or add usage credits to pay as you go: https://ollama.com/settings",
 		},
 		{
+			name:      "add usage credits or subscribe",
+			status:    http.StatusPaymentRequired,
+			message:   "Add usage credits or subscribe: https://ollama.com/plans (ref: test-request)",
+			wantError: "This model is not included in your free usage. Upgrade your plan: https://ollama.com/upgrade or add usage credits to pay as you go: https://ollama.com/settings",
+		},
+		{
+			name:    "usage credits for web search",
+			status:  http.StatusPaymentRequired,
+			message: "Add usage credits to use web search, or subscribe: https://ollama.com/plans",
+		},
+		{
+			name:    "add usage credits or subscribe on a rate limit",
+			status:  http.StatusTooManyRequests,
+			message: "Add usage credits or subscribe: https://ollama.com/plans",
+		},
+		{
 			name:    "free usage text in an unrelated error",
 			status:  http.StatusBadRequest,
 			message: "this model is not included in your free usage",
