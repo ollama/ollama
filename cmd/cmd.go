@@ -1504,6 +1504,12 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 			rows = append(rows, []string{"", "parameters", resp.Details.ParameterSize})
 		}
 		rows = append(rows, []string{"", "quantization", resp.Details.QuantizationLevel})
+		if resp.SourceURL != "" {
+			rows = append(rows, []string{"", "source", resp.SourceURL})
+		}
+		if resp.SourceRevision != "" {
+			rows = append(rows, []string{"", "source revision", resp.SourceRevision})
+		}
 		if resp.Requires != "" {
 			rows = append(rows, []string{"", "requires", resp.Requires})
 		}

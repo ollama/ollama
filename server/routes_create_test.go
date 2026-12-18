@@ -3060,6 +3060,8 @@ func TestCreateFromRemoteModelPreservesRoutingAndMetadata(t *testing.T) {
 			"embedding_length":   2880,
 			"quantization_level": "MXFP4",
 			"parameter_size":     "20.9B",
+			"source_url":         "https://huggingface.co/openai/gpt-oss-20b",
+			"source_revision":    "6cee5e81ee83917806bbde320786a8fb61efebee",
 		},
 		Stream: &stream,
 	})
@@ -3067,6 +3069,9 @@ func TestCreateFromRemoteModelPreservesRoutingAndMetadata(t *testing.T) {
 		t.Fatalf("create remote source status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
 	}
 	sourceConfig := readCreatedModelConfig(t, "remote-source")
+	if sourceConfig.SourceURL != "https://huggingface.co/openai/gpt-oss-20b" || sourceConfig.SourceRevision != "6cee5e81ee83917806bbde320786a8fb61efebee" {
+		t.Fatalf("source = %q at %q, want the upstream URL and revision from info", sourceConfig.SourceURL, sourceConfig.SourceRevision)
+	}
 
 	w = createRequest(t, s.CreateHandler, api.CreateRequest{
 		Model:  "remote-derived",
@@ -3079,6 +3084,18 @@ func TestCreateFromRemoteModelPreservesRoutingAndMetadata(t *testing.T) {
 
 	if diff := gocmp.Diff(sourceConfig, readCreatedModelConfig(t, "remote-derived")); diff != "" {
 		t.Fatalf("derived remote config mismatch (-want +got):\n%s", diff)
+	}
+
+	w = createRequest(t, s.ShowHandler, api.ShowRequest{Model: "remote-derived"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("show derived remote status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	var show api.ShowResponse
+	if err := json.NewDecoder(w.Body).Decode(&show); err != nil {
+		t.Fatal(err)
+	}
+	if show.SourceURL != sourceConfig.SourceURL || show.SourceRevision != sourceConfig.SourceRevision {
+		t.Fatalf("show source = %q at %q, want %q at %q", show.SourceURL, show.SourceRevision, sourceConfig.SourceURL, sourceConfig.SourceRevision)
 	}
 }
 
