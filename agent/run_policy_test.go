@@ -80,8 +80,10 @@ func TestSmallContextPreservesCurrentRequest(t *testing.T) {
 			}
 			reg := &Registry{}
 			reg.Register(staticTool{})
-			s := Session{Client: client, Tools: reg, Compactor: &SimpleCompactor{Client: client, Options: CompactionOptions{ContextWindowTokens: 8192}}}
-			result, err := s.Run(context.Background(), RunOptions{Model: "writer", Messages: []api.Message{{Role: "user", Content: history}, {Role: "assistant", Content: "ok"}}, NewMessages: []api.Message{{Role: "user", Content: "keep this request"}}})
+			events := &recordingEventSink{}
+			s := Session{Client: client, Tools: reg, EventSinks: []EventSink{events}, Compactor: &SimpleCompactor{Client: client, Options: CompactionOptions{ContextWindowTokens: 8192}}}
+			opts := RunOptions{Model: "writer", Messages: []api.Message{{Role: "user", Content: history}, {Role: "assistant", Content: "ok"}}, NewMessages: []api.Message{{Role: "user", Content: "keep this request"}}}
+			result, err := s.Run(context.Background(), opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,6 +91,14 @@ func TestSmallContextPreservesCurrentRequest(t *testing.T) {
 				t.Fatalf("last response %q after %d requests", result.Latest.Message.Content, len(client.requests))
 			}
 			last := client.requests[len(client.requests)-1]
+			compacted := singleCompaction(t, events.events)
+			budget := s.PromptBudget(opts)
+			if compacted.AfterTokens != budget.Estimate(last.Messages) || compacted.KeptTurns != 0 {
+				t.Fatalf("estimate omitted the active request: %+v", compacted.CompactionStats)
+			}
+			if failure != "length" && compacted.BeforeTokens != budget.Estimate(append(opts.Messages, opts.NewMessages...)) {
+				t.Fatalf("estimate omitted the original request: %+v", compacted.CompactionStats)
+			}
 			if !strings.Contains(last.Messages[len(last.Messages)-1].Content, "keep this request") {
 				t.Fatal("current task lost")
 			}

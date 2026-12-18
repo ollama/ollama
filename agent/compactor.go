@@ -73,7 +73,14 @@ type CompactionRequest struct {
 	Budget PromptBudget
 }
 
+type CompactionStats struct {
+	BeforeTokens int `json:"beforeTokens,omitempty"`
+	AfterTokens  int `json:"afterTokens,omitempty"`
+	KeptTurns    int `json:"keptTurns,omitempty"`
+}
+
 type CompactionResult struct {
+	CompactionStats
 	Messages  []api.Message
 	Compacted bool
 	Due       bool
@@ -103,7 +110,7 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 	if req.KeepUserTurns != nil {
 		keepUserTurns = *req.KeepUserTurns
 	}
-	prefix, previousSummary, archive, suffix, _, ok := splitCompactionMessages(req.Messages, keepUserTurns)
+	prefix, previousSummary, archive, suffix, kept, ok := splitCompactionMessages(req.Messages, keepUserTurns)
 	if !ok || len(archive) == 0 {
 		result.Reason = "nothing to compact"
 		return result, nil
@@ -152,12 +159,13 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 	if window <= 0 {
 		window = c.ContextWindowTokens(req.Options)
 	}
-	size := req.Budget.Estimate(compacted)
-	if size >= window || size >= req.Budget.Estimate(req.Messages) {
+	before, after := req.Budget.Estimate(req.Messages), req.Budget.Estimate(compacted)
+	if after >= window || after >= before {
 		result.Reason = "compaction did not free enough context"
 		return result, nil
 	}
 	result.Messages = compacted
+	result.CompactionStats = CompactionStats{BeforeTokens: before, AfterTokens: after, KeptTurns: kept}
 	result.Compacted = true
 	result.Summary = summary
 	return result, nil
@@ -439,17 +447,6 @@ func (s *Session) checkPreflightPromptBudget(budget PromptBudget, opts RunOption
 		return nil
 	}
 	return fmt.Errorf("prompt is too large for the current context (~%d/%d tokens). Reduce the system prompt or message history, compact the conversation, or use a model with a larger context", estimated, budget.ContextWindow())
-}
-
-func (s *Session) checkPostCompactionPromptBudget(budget PromptBudget, opts RunOptions, messages []api.Message) error {
-	if budget.ContextWindow() <= 0 {
-		return nil
-	}
-	estimated := budget.Estimate(messages)
-	if estimated < budget.ContextWindow() {
-		return nil
-	}
-	return fmt.Errorf("history is still too large after compaction (~%d/%d tokens). Start a fresh request, reduce the system prompt or history, or use a model with a larger context", estimated, budget.ContextWindow())
 }
 
 func compactionFormatForEstimate(format string) (json.RawMessage, bool) {

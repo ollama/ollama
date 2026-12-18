@@ -169,7 +169,7 @@ func (s *Session) Run(ctx context.Context, opts RunOptions) (*RunResult, error) 
 		runID:         uuid.NewString(),
 		opts:          opts,
 		phase:         runPhaseModel,
-		budget:        s.runBudget(opts),
+		budget:        s.PromptBudget(opts),
 		maxToolRounds: resolvedMaxToolRounds(opts.Model, opts.MaxToolRounds),
 		deniedTools:   make(map[string]string),
 	}
@@ -271,7 +271,7 @@ func (r *run) prepareMessages(ctx context.Context) error {
 	return nil
 }
 
-func (s *Session) runBudget(opts RunOptions) PromptBudget {
+func (s *Session) PromptBudget(opts RunOptions) PromptBudget {
 	if s.Compactor == nil {
 		return NewPromptBudget(0, 0, opts.SystemPrompt, s.availableTools(), opts.Format)
 	}
@@ -464,7 +464,7 @@ func (s *Session) ChatRequest(opts RunOptions, messages []api.Message) api.ChatR
 		reject := false
 		req.Truncate = &reject
 		req.Shift = &reject
-		budget := s.runBudget(opts)
+		budget := s.PromptBudget(opts)
 		if size := budget.ContextWindow(); size > 0 && size <= 32768 && !hasExplicitOutputLimit(opts.Options) {
 			remaining := size - budget.Estimate(messages) - 128
 			if remaining > 0 {

@@ -151,8 +151,14 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	if session.reviewer() != "" || !strings.Contains(reset.Text, "Approval mode: ask") {
 		t.Errorf("reviewer reset without eligible local model: %q", reset.Text)
 	}
-	if got := execute("/compact").Text; got != "Context compacted" {
-		t.Fatalf("compaction: %q", got)
+	core, opts := session.core()
+	budget := core.PromptBudget(opts)
+	before := budget.Estimate(session.conversation.prompt)
+	reply := execute("/compact")
+	compacted, ok := reply.Action.(chatui.Compaction)
+	if !ok || reply.Text != "" || compacted.Summary != "ok" || compacted.Stats.BeforeTokens != before ||
+		compacted.Stats.AfterTokens != budget.Estimate(session.conversation.prompt) || compacted.Stats.AfterTokens >= before {
+		t.Fatalf("compaction: %+v", reply.Result)
 	}
 	<-prompts // the summarization request
 	if !slices.ContainsFunc(session.conversation.prompt, func(m api.Message) bool {
@@ -206,6 +212,11 @@ func TestTaskToolsAndWorkspacePromptAreOptIn(t *testing.T) {
 		t.Fatal("disabled tools picked up project context")
 	}
 	session.toolsOff = false
+	session.homePending = true
+	if _, opts := session.core(); strings.Contains(opts.SystemPrompt, "project instruction") {
+		t.Fatal("building a compaction budget read project context before home approval")
+	}
+	session.homePending = false
 	for _, mode := range []string{"ask", "auto", "full"} {
 		session.setMode(mode)
 		core, opts := session.core()
@@ -646,8 +657,8 @@ func TestIncompleteCompactPreservesNextTurn(t *testing.T) {
 			s := taskSession{client: api.NewClient(base, server.Client()), info: &api.ShowResponse{}, opts: runOptions{Model: "writer"}, window: 8192, allocated: 8192}
 			original := strings.Repeat("earlier user request ", 100)
 			s.conversation.load([]api.Message{{Role: "user", Content: original}, {Role: "assistant", Content: "first answer"}})
-			if _, err := executeTask(t.Context(), &s, "/compact"); err == nil {
-				t.Fatal("incomplete compaction succeeded")
+			if reply, err := executeTask(t.Context(), &s, "/compact"); err == nil || reply.Action != nil {
+				t.Fatalf("incomplete compaction: %+v, %v", reply.Result, err)
 			}
 			<-requests
 			if _, err := executeTask(t.Context(), &s, "continue"); err != nil {

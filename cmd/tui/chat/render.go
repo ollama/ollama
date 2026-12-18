@@ -84,8 +84,12 @@ func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	available := l.contentRows(boxHeight)
 	suggestions := renderCompletions(m.composer.slashCompletions(m.state), m.composer.complete, l.width, max(1, available-2))
 	var controls []string
-	if status := m.transcript.live.status; status != "" && len(suggestions) < available {
-		controls = append(controls, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(status), l.width, "…")))
+	if live := &m.transcript.live; len(suggestions) < available {
+		if live.activity != nil && live.activity.elapsed > 0 {
+			controls = append(controls, live.activity.line(l.width))
+		} else if live.status != "" {
+			controls = append(controls, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(live.status), l.width, "…")))
+		}
 	}
 	controls = append(controls, suggestions...)
 	if m.notice != "" {
@@ -119,7 +123,15 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	}
 	context := ""
 	if s.Context > 0 {
-		context = fmt.Sprintf("  ·  %d%% of %s", 100*t.tokens/s.Context, contextLabel(s.Context))
+		percent := 100 * t.tokens / s.Context
+		usage := fmt.Sprintf("%d%%", percent)
+		if t.estimated {
+			usage = "~" + usage
+			if percent == 0 {
+				usage = "<1%"
+			}
+		}
+		context = fmt.Sprintf("  ·  %s of %s", usage, contextLabel(s.Context))
 	}
 	hint := "shift+tab permissions"
 	if mode == "" {

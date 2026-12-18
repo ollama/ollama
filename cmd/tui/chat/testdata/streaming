@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Run cmd/tui/chat/testdata/streaming ./ollama /tmp/chat-screens.
 
+Append --compaction to run just the summary checks.
 Requires tmux. Captures the real terminal grid (including ANSI colors) at
 each checkpoint. The loopback server cannot finish a turn until the test
 has observed the corresponding in-flight screen.
 """
 
+import argparse
 import json
 import re
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -42,6 +43,8 @@ COPY_COMMAND = "go test -count=1 -run TestTaskToolsAndWorkspacePromptAreOptIn -v
 LONG_COMMAND = "printf '%s\\n' " + " ".join(f"row-{i:02d}" for i in range(40)) + " LAST-ARG"
 finish_viewport, viewer_burst, viewer_approval, check_finished = (threading.Event() for _ in range(4))
 request_tool, finish_preview, preview_done = (threading.Event() for _ in range(3))
+MANUAL_SUMMARY = "Checked the parser.\nNext, test empty input."
+AUTO_SUMMARY = "Empty input is handled.\nOnly the timeout test remains."
 
 
 class Model(BaseHTTPRequestHandler):
@@ -120,6 +123,10 @@ class Model(BaseHTTPRequestHandler):
         elif self.path == "/api/chat":
             messages = body["messages"]
             prompt = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            if messages[0]["role"] == "system" and "Summarize the archived part" in messages[0]["content"]:
+                summary = AUTO_SUMMARY if "Test empty input" in prompt else MANUAL_SUMMARY
+                send({"done": True, "done_reason": "stop", "message": {"role": "assistant", "content": summary}})
+                return
             if messages[0]["role"] == "system" and "next task in the current folder" in messages[0]["content"]:
                 self.server.suggestions.append(body)
                 text = ""
@@ -168,7 +175,20 @@ class Model(BaseHTTPRequestHandler):
             def delta(**fields):
                 return json.dumps({"model": MODEL, "message": {"role": "assistant", **fields}}).encode() + b"\n"
 
-            if prompt in ("Shrink the window", "Grow the window"):
+            if prompt in ("Check the parser", "Test empty input", "What remains?"):
+                summaries = [m["content"] for m in messages if m.get("tool_name") == "summary"]
+                if prompt == "Check the parser":
+                    self.wfile.write(delta(content="\n".join(ROWS[:10] + ["Parser checks complete."])))
+                elif prompt == "Test empty input":
+                    assert summaries == ["Conversation summary:\n" + MANUAL_SUMMARY], messages
+                    self.wfile.write(delta(content="\n".join(ROWS[10:20] + ["Input checks complete."])))
+                    send({"done": True, "done_reason": "stop", "prompt_eval_count": 7000, "eval_count": 240})
+                    return
+                else:
+                    assert len(summaries) == 1 and summaries[0].startswith("Conversation summary:\n" + AUTO_SUMMARY), messages
+                    assert "Context compacted" not in str(messages) and "Change 000" not in str(messages), messages
+                    self.wfile.write(delta(content="Run the timeout test."))
+            elif prompt in ("Shrink the window", "Grow the window"):
                 self.server.local_context = 65536 if prompt == "Shrink the window" else 131072
                 self.wfile.write(delta(content="Finished " + prompt))
             elif prompt == PROMPT:
@@ -252,7 +272,7 @@ class Model(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST
 
 
-def run(server, root, binary, screens):
+def run(server, root, binary, screens, compaction_only):
     server.tags_requests = 0
     server.efforts = {}
     server.suggestions = []
@@ -307,7 +327,54 @@ def run(server, root, binary, screens):
         line = "─" * (width - 3)
         return screen(name, *expected, "╭" + line + "╮", "╰" + line + "╯")
 
+    def check_compaction():
+        command = shlex.join([str(binary), "run", "suggest-local-saved"])
+        if compaction_only:
+            release_tags.set()
+            tm("new-session", "-d", "-x", "110", "-y", "42", "-c", str(project), command)
+        else:
+            tm("new-window", "-c", str(project), command)
+            tm("resize-window", "-x", "110", "-y", "42")
+        resized("55-ready", 110, "Message Ollama", "of 8K")
+        send("Check the parser")
+        screen("55-answer", "Parser checks complete.", "shift+tab permissions")
+        send("/compact")
+        manual = screen("55-manual", "• Context compacted", "tokens  ctrl+o to expand", "Checked the parser.",
+                        "shift+tab permissions", absent=("Next, test empty input.",))
+        assert re.search(r"~[\d.,K]+ → ~[\d.,K]+ tokens", manual) and re.search(r"~[1-9]\d*% of 8K", manual), manual
+        tm("send-keys", "-l", "Test empty input")
+        tm("send-keys", "C-o")
+        hidden = ("Conversation summary:", "continue the task in progress", "Change 000")
+        screen("55-manual-detail", "Tool output", "Manual · /compact", *MANUAL_SUMMARY.splitlines(), editor=False, absent=hidden)
+        tm("send-keys", "Escape")
+        screen("55-draft", "│ Test empty input", "Checked the parser.", absent=("Next, test empty input.",))
+        tm("send-keys", "Enter")
+        auto = screen("55-auto", "Input checks complete.", "Empty input is handled.", "shift+tab permissions",
+                      absent=("Only the timeout test remains.",))
+        assert auto.count("• Context compacted") == 2 and auto.index("Input checks complete.") < auto.rindex("• Context compacted"), auto
+        assert re.search(r"~[1-9]\d*% of 8K", auto), auto
+        tm("send-keys", "PageUp")
+        screen("55-history", "Checked the parser.", "Empty input is handled.", "ctrl+o tools", absent=hidden[:2])
+        tm("send-keys", "C-o")
+        screen("55-both", "Manual · /compact", *MANUAL_SUMMARY.splitlines(), "Automatic", *AUTO_SUMMARY.splitlines(),
+               editor=False, absent=hidden)
+        tm("resize-window", "-x", "50", "-y", "8")
+        tm("send-keys", "Home")
+        screen("55-top", "Manual · /compact", "Next, test empty input.", editor=False, absent=("Automatic",))
+        tm("send-keys", "End")
+        screen("55-end", "Automatic", "Only the timeout test remains.", editor=False, absent=("Manual · /compact",))
+        tm("resize-window", "-x", "110", "-y", "42")
+        screen("55-resized", "Manual · /compact", "Only the timeout test remains.", editor=False, absent=hidden)
+        tm("send-keys", "C-o")
+        screen("55-return", "Message Ollama", "Empty input is handled.", absent=("Only the timeout test remains.",))
+        send("What remains?")
+        screen("55-measured", "Run the timeout test.", "1% of 8K", "shift+tab permissions", absent=("~1% of 8K",))
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("• Context compacted") == 2 and history.count("Input checks complete.") == 1, history
+
     try:
+        if compaction_only:
+            return check_compaction()
         tm("new-session", "-d", "-x", "202", "-y", "30", "-c", str(project),
            shlex.join([str(binary), "run", "writer"]))
         resized("01-start", 202, "Message Ollama", "1M", "shift+tab permissions")
@@ -375,7 +442,11 @@ def run(server, root, binary, screens):
         after = tm("capture-pane", "-p", "-S", "-").split("╭─")[0]
         assert before == after, f"Shift+Tab changed the transcript:\n{after}"
         tm("send-keys", "Enter")
-        screen("02-thinking", "Thinking", "esc stop")
+        paused = screen("02-thinking", "Thinking…", "~37 tokens", "esc stop", absent=("Checking the changes",))
+        spinner = re.search(r"[\u2800-\u28ff] Thinking…", paused)
+        assert spinner, paused
+        screen("02-thinking-motion", "Thinking…", "~37 tokens", "esc stop", absent=(spinner[0], "Checking the changes"))
+        screen("02-thinking-elapsed", "Thinking…", "~37 tokens", "esc stop", absent=("<1s", "Checking the changes"))
         tm("resize-window", "-x", "48")
         resized("02-thinking-narrow", 48, "Thinking", "esc stop")
         tm("resize-window", "-x", "100")
@@ -421,7 +492,7 @@ def run(server, root, binary, screens):
         send("/think show")
         screen("02-think-expand", "Checking the changes", "before replying")
         start_burst.set()
-        screen("03-open-fence", "package main", "Message Ollama", "esc stop", absent=("Ready for review",))
+        screen("03-open-fence", "package main", "Message Ollama", "esc stop", absent=("Ready for review", "Thinking…"))
         assert "package main" in (screens / "03-open-fence.ansi").read_text(), "syntax colors inside open fence"
         close_fence.set()
         screen("03-burst", "package main", "Ready for review", "esc stop")
@@ -458,6 +529,7 @@ def run(server, root, binary, screens):
         history = tm("capture-pane", "-p", "-S", "-")
         assert re.findall(r"Change \d{3}[^\n]+", history) == ROWS, "lost, reordered or duplicated rows in scrollback"
         assert history.count("Ready for review") == 1, history[-1200:]
+        assert "~37 tokens" not in history and "Thinking…" not in history, history[-1200:]
         tm("send-keys", "Enter")
         screen("08-instant", "Finished my next prompt", "total duration:       1.370024834s",
                "load duration:        20ms", "prompt eval count:    100 token(s)",
@@ -939,6 +1011,8 @@ def run(server, root, binary, screens):
         assert tm("display-message", "-p", "#{alternate_on}").strip() == "0"
         send("/system")
         screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
+
+        check_compaction()
     finally:
         request_tool.set()
         finish_preview.set()
@@ -953,11 +1027,16 @@ def run(server, root, binary, screens):
 
 
 if __name__ == "__main__":
-    binary, screens = [Path(arg).resolve() for arg in sys.argv[1:]]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("screens", type=Path)
+    parser.add_argument("--compaction", action="store_true", help="Run only the compaction checkpoints")
+    args = parser.parse_args()
+    binary, screens = args.binary.resolve(), args.screens.resolve()
     screens.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            run(server, Path(root), binary, screens)
+            run(server, Path(root), binary, screens, args.compaction)
         finally:
             server.shutdown()

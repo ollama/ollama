@@ -29,22 +29,19 @@ func (c *taskConversation) applyTurn(result *agent.RunResult, user api.Message, 
 	}
 }
 
-func (c *taskConversation) compact(ctx context.Context, compactor agent.Compactor, opts runOptions) (string, error) {
+func (c *taskConversation) compact(ctx context.Context, session *agent.Session, opts agent.RunOptions) (agent.CompactionResult, error) {
 	if len(c.prompt) == 0 {
-		return "", errors.New("no messages to compact")
+		return agent.CompactionResult{}, errors.New("no messages to compact")
 	}
 	keep := 0
-	result, err := compactor.MaybeCompact(ctx, agent.CompactionRequest{
+	result, err := session.Compactor.MaybeCompact(ctx, agent.CompactionRequest{
 		Model: opts.Model, Messages: c.prompt, Options: opts.Options, Force: true, KeepUserTurns: &keep,
+		Budget: session.PromptBudget(opts),
 	})
-	if err != nil {
-		return "", err
+	if err == nil && result.Compacted {
+		c.prompt = result.Messages
 	}
-	if !result.Compacted {
-		return agent.CompactionSkippedMessage(result.Reason), nil
-	}
-	c.prompt = result.Messages
-	return "Context compacted", nil
+	return result, err
 }
 
 func (c *taskConversation) createRequest(name string, opts runOptions) (*api.CreateRequest, error) {

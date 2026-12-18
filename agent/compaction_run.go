@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -30,11 +31,9 @@ func (s *Session) maybeCompact(ctx context.Context, runID string, opts RunOption
 		}
 		return messages, false, skipNotified, nil
 	}
-	if err := s.checkPostCompactionPromptBudget(budget, opts, result.Messages); err != nil {
-		s.emitCompactionSkipped(runID, opts, trigger, err.Error())
+	if err := s.emitCompacted(runID, opts, budget, trigger, result); err != nil {
 		return messages, false, true, err
 	}
-	s.emitCompacted(runID, opts, result.Messages, trigger, result.Summary)
 	return result.Messages, true, skipNotified, nil
 }
 
@@ -85,11 +84,10 @@ func (s *Session) compactForToolOutputOverflow(ctx context.Context, runID string
 		batchTokens += estimateMessagesTokens([]api.Message{refit})
 	}
 
-	if err := s.checkPostCompactionPromptBudget(budget, opts, compacted); err != nil {
-		s.emitCompactionSkipped(runID, opts, CompactionTriggerToolOutput, err.Error())
+	result.Messages = compacted
+	if err := s.emitCompacted(runID, opts, budget, CompactionTriggerToolOutput, result); err != nil {
 		return messages, false, true, err
 	}
-	s.emitCompacted(runID, opts, compacted, CompactionTriggerToolOutput, result.Summary)
 	return compacted, true, skipNotified, nil
 }
 
@@ -119,8 +117,18 @@ func (s *Session) emitCompactionSkipped(runID string, opts RunOptions, trigger C
 	_ = s.emit(newEventMetadata(runID, opts).event(&CompactionSkipped{CompactionTrigger: trigger, Content: CompactionSkippedMessage(reason)}))
 }
 
-func (s *Session) emitCompacted(runID string, opts RunOptions, messages []api.Message, trigger CompactionTrigger, summary string) {
-	_ = s.emit(newEventMetadata(runID, opts).event(&Compacted{Messages: messages, CompactionTrigger: trigger, Content: summary}))
+func (s *Session) emitCompacted(runID string, opts RunOptions, budget PromptBudget, trigger CompactionTrigger, result CompactionResult) error {
+	// Recovery can reattach the current turn or refit tools after summarization.
+	result.AfterTokens = budget.Estimate(result.Messages)
+	if window := budget.ContextWindow(); window > 0 && result.AfterTokens >= window {
+		err := fmt.Errorf("history is still too large after compaction (~%d/%d tokens). Start a fresh request, reduce the system prompt or history, or use a model with a larger context", result.AfterTokens, window)
+		s.emitCompactionSkipped(runID, opts, trigger, err.Error())
+		return err
+	}
+	_ = s.emit(newEventMetadata(runID, opts).event(&Compacted{
+		Messages: result.Messages, CompactionTrigger: trigger, Content: result.Summary, CompactionStats: result.CompactionStats,
+	}))
+	return nil
 }
 
 func (s *Session) autoCompactionTrigger(req CompactionRequest) CompactionTrigger {
@@ -169,14 +177,14 @@ func (r *run) compactHistory(ctx context.Context, history, turn []api.Message) b
 		s.emitCompactionSkipped(r.runID, r.opts, CompactionTriggerForce, result.Reason)
 		return false
 	}
-	next := append(result.Messages, turn...)
-	if err := s.checkPostCompactionPromptBudget(r.budget, r.opts, next); err != nil {
-		s.emitCompactionSkipped(r.runID, r.opts, CompactionTriggerForce, err.Error())
+	turnStart := len(result.Messages)
+	result.BeforeTokens = r.budget.Estimate(r.messages)
+	result.Messages = append(result.Messages, turn...)
+	if err := s.emitCompacted(r.runID, r.opts, r.budget, CompactionTriggerForce, result); err != nil {
 		return false
 	}
-	r.turnStart = len(result.Messages)
-	r.messages = next
-	s.emitCompacted(r.runID, r.opts, next, CompactionTriggerForce, result.Summary)
+	r.turnStart = turnStart
+	r.messages = result.Messages
 	return true
 }
 

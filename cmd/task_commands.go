@@ -250,9 +250,20 @@ func (t *taskSession) commandClear(context.Context, string, string) (reply chatu
 }
 
 func (t *taskSession) commandCompact(ctx context.Context, _, _ string) (reply chatui.Result, err error) {
-	compactor := &agent.SimpleCompactor{Client: t.client, Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
-	reply.Text, err = t.conversation.compact(ctx, compactor, t.opts)
-	return reply, err
+	session, opts := t.core()
+	if session.Compactor == nil {
+		session.Compactor = t.compactor()
+	}
+	result, err := t.conversation.compact(ctx, session, opts)
+	if err != nil {
+		return reply, err
+	}
+	if !result.Compacted {
+		reply.Text = agent.CompactionSkippedMessage(result.Reason)
+	} else {
+		reply.Action = chatui.Compaction{Summary: result.Summary, Stats: result.CompactionStats}
+	}
+	return reply, nil
 }
 
 func (t *taskSession) commandSkills(_ context.Context, _, arg string) (reply chatui.Result, err error) {

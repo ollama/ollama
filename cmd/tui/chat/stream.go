@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -21,6 +22,7 @@ type transcript struct {
 	lastAnswer      string
 	lastTurnMetrics *api.Metrics
 	tokens          int
+	estimated       bool
 	live            liveResponse
 	history         *historyView
 	wordWrap        bool
@@ -40,6 +42,7 @@ const (
 )
 
 type liveResponse struct {
+	activity         *modelActivity
 	status, output   string
 	tool             *agent.ToolStarted
 	thinking, answer string
@@ -171,6 +174,7 @@ func styledRows(text string, width int, style lipgloss.Style) []string {
 }
 
 func (m *transcript) flush(s State, l layout) tea.Cmd {
+	m.live.activity = nil
 	// Committing the preview rows would turn every visual wrap into a newline
 	// when selecting text in the terminal. Let the terminal wrap logical lines.
 	var blocks []string
@@ -212,6 +216,9 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 	switch data := e.Payload.(type) {
 	case *agent.ThinkingDelta:
 		m.live.status = "Thinking…"
+		if a := m.live.activity; a != nil {
+			a.runes += utf8.RuneCountInString(data.Thinking)
+		}
 		if s.SuppressThinking {
 			return nil
 		}
@@ -220,6 +227,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 			return m.reflow(s, l)
 		}
 	case *agent.MessageDelta:
+		m.live.activity = nil
 		m.live.status = ""
 		m.live.answer += data.Content
 		return m.reflow(s, l)
@@ -227,6 +235,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		if data.Metrics != nil {
 			m.lastTurnMetrics = data.Metrics
 			m.tokens = data.Metrics.PromptEvalCount + data.Metrics.EvalCount
+			m.estimated = false
 			if s.Verbose {
 				entry := newChatEntry(chatEntry{role: "metrics", metrics: data.Metrics})
 				print := m.flush(s, l)
@@ -261,15 +270,17 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		}
 	case *agent.CompactionStarted:
 		m.live.status = "Compacting context…"
+		return m.flush(s, l)
 	case *agent.CompactionProgress:
 		m.live.status = fmt.Sprintf("Compacting context… %d tokens", data.Tokens)
 	case *agent.Compacted:
-		m.entries = append(m.entries, newChatEntry(chatEntry{role: "compaction_summary"}))
-		m.tokens = 0
-		return m.printBlock(l, chatMetaStyle.Render("Context compacted"))
+		m.live.status = "Working…"
+		return m.compacted(l, Compaction{Summary: data.Content, Stats: data.CompactionStats}, "Automatic")
 	case *agent.CompactionSkipped:
+		m.live.status = "Working…"
 		return m.printBlock(l, tui.TerminalText(data.Content))
 	case *agent.ModelRetry:
+		m.live.activity = nil
 		m.live.status = fmt.Sprintf("Retrying in %d s…", data.RetryDelayMs/1000)
 	}
 	return nil

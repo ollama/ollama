@@ -707,6 +707,9 @@ func TestSimpleCompactorDefaultsToKeepingThreeUserTurns(t *testing.T) {
 	if got := result.Messages[2].Content; got != "one" {
 		t.Fatalf("first kept turn = %q, want one", got)
 	}
+	if result.KeptTurns != 3 || result.BeforeTokens <= result.AfterTokens || result.AfterTokens <= 0 {
+		t.Fatalf("stats = %+v", result.CompactionStats)
+	}
 }
 
 func TestSimpleCompactorCarriesPreviousSummary(t *testing.T) {

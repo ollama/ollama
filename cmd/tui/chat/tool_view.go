@@ -19,7 +19,7 @@ func (m *chatModel) openToolView() tea.Cmd {
 	v := &toolViewer{}
 	for _, entry := range t.entries {
 		switch entry.role {
-		case "tool":
+		case "tool", "compaction_summary":
 			v.calls = append(v.calls, entry)
 		case "tool_group":
 			v.calls = append(v.calls, entry.tools...)
@@ -61,6 +61,16 @@ func (v *toolViewer) reflow(l layout) {
 		}
 		if opening && i == len(v.calls)-1 {
 			v.offset = len(v.lines)
+		}
+		if call.role == "compaction_summary" {
+			v.lines = append(v.lines, compactionHeading(call, l.width, false))
+			if call.detail != "" {
+				v.lines = append(v.lines, chatMetaStyle.Render(ansi.Truncate("    "+call.detail, l.width, "…")))
+			}
+			v.lines = append(v.lines, "")
+			body := strings.ReplaceAll(call.content, "\t", "    ")
+			v.lines = append(v.lines, indentLines(strings.Split(ansi.Hardwrap(body, l.width-4, true), "\n"), "    ")...)
+			continue
 		}
 		status := string(call.status)
 		if status == "" {

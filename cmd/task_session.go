@@ -471,6 +471,10 @@ func taskPrivacy(cloud, tools, review, web bool) string {
 	return strings.Join(lines, "\n")
 }
 
+func (t *taskSession) compactor() *agent.SimpleCompactor {
+	return &agent.SimpleCompactor{Client: t.client, Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
+}
+
 func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 	s := &agent.Session{
 		Client: t.client, WorkingDir: t.dir, DisableTools: !t.enabled(),
@@ -481,7 +485,7 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 		Options: t.opts.Options, Think: t.opts.Think, Format: t.opts.Format,
 	}
 	if t.opts.Format == "" {
-		s.Compactor = &agent.SimpleCompactor{Client: s.Client, Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
+		s.Compactor = t.compactor()
 	}
 	if t.enabled() {
 		s.Tools = &agent.Registry{}
@@ -496,7 +500,7 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 		if t.skills != nil && len(t.skills.List()) > 0 {
 			s.Tools.Register(&tools.Skill{Catalog: t.skills})
 		}
-		if !t.systemOff {
+		if !t.systemOff && !t.homePending {
 			opts.SystemPrompt = agent.TaskPrompt(t.opts.System, t.dir, s.Tools, s.Skills, t.window)
 		}
 	}

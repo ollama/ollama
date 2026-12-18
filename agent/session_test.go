@@ -1453,6 +1453,23 @@ func TestSessionContextCapsToolResultBeforeCompaction(t *testing.T) {
 	}
 }
 
+func singleCompaction(t *testing.T, events []Event) *Compacted {
+	t.Helper()
+	var result *Compacted
+	for _, e := range events {
+		if c, ok := e.Payload.(*Compacted); ok {
+			if result != nil {
+				t.Fatal("duplicate compaction event")
+			}
+			result = c
+		}
+	}
+	if result == nil {
+		t.Fatal("missing compaction event")
+	}
+	return result
+}
+
 func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 	args := api.NewToolCallFunctionArguments()
 	client := &fakeClient{
@@ -1482,11 +1499,14 @@ func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 		}},
 	}
 
-	result, err := session.Run(context.Background(), RunOptions{
+	events := &recordingEventSink{}
+	session.EventSinks = []EventSink{events}
+	opts := RunOptions{
 		Model:       "model",
 		Messages:    []api.Message{{Role: "user", Content: strings.Repeat("history ", 2000)}},
 		NewMessages: []api.Message{{Role: "user", Content: "use a large tool"}},
-	})
+	}
+	result, err := session.Run(context.Background(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1498,6 +1518,10 @@ func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 	}
 
 	nextRequestMessages := client.requests[2].Messages
+	compacted := singleCompaction(t, events.events)
+	if compacted.AfterTokens != session.PromptBudget(opts).Estimate(nextRequestMessages) || compacted.Content != "older history summarized" {
+		t.Fatalf("compaction omitted refitted tool output: %+v", compacted.CompactionStats)
+	}
 	if len(nextRequestMessages) != 5 || nextRequestMessages[0].Content != "use a large tool" {
 		t.Fatalf("want active request, summary and tool exchange, got %#v", nextRequestMessages)
 	}

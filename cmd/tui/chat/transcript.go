@@ -102,8 +102,6 @@ func renderEntry(entry chatEntry) (string, string) {
 		return prefix, entry.label
 	case "slash":
 		return chatMetaStyle.Render("•") + " ", entry.content
-	case "compaction_summary":
-		return chatToolDoneStyle.Render("•") + " ", "Compacted summary"
 	case "tool":
 		prefix := chatMessageIndent + toolStatusStyle(entry.status).Render("•") + " "
 		return prefix, toolStatusLine(entry)
@@ -118,6 +116,9 @@ func renderEntry(entry chatEntry) (string, string) {
 }
 
 func (m *transcript) renderEntryLines(entry chatEntry, body string, width int, codeCache *map[markdownCodeBlockCacheKey]string) []string {
+	if entry.role == "compaction_summary" {
+		return compactionPreview(entry, width)
+	}
 	if entry.role == "metrics" {
 		return renderMetricsLines(entry.metrics, width)
 	}
@@ -328,12 +329,12 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 	entries := make([]chatEntry, 0, len(messages))
 	toolCalls := make(map[string]api.ToolCall)
 	for _, msg := range messages {
+		if summary, ok := coreagent.CompactionSummaryContent(msg); ok {
+			entries = append(entries, newChatEntry(chatEntry{role: "compaction_summary", content: summary}))
+			continue
+		}
 		switch msg.Role {
 		case "user", "system":
-			if _, ok := coreagent.CompactionSummaryContent(msg); ok {
-				entries = append(entries, newChatEntry(chatEntry{role: "compaction_summary"}))
-				continue
-			}
 			entries = append(entries, newChatEntry(chatEntry{role: msg.Role, content: msg.Content}))
 		case "assistant":
 			for _, call := range msg.ToolCalls {
@@ -345,10 +346,6 @@ func entriesFromMessages(messages []api.Message) []chatEntry {
 				entries = append(entries, newChatEntry(chatEntry{role: "assistant", content: msg.Content}))
 			}
 		case "tool":
-			if _, ok := coreagent.CompactionSummaryContent(msg); ok {
-				entries = append(entries, newChatEntry(chatEntry{role: "compaction_summary"}))
-				continue
-			}
 			toolName := msg.ToolName
 			var args map[string]any
 			if call, ok := toolCalls[msg.ToolCallID]; ok {

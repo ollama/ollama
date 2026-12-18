@@ -135,6 +135,7 @@ type CompactionProgress struct {
 }
 
 type Compacted struct {
+	CompactionStats
 	CompactionTrigger CompactionTrigger `json:"compactionTrigger,omitempty"`
 	Messages          []api.Message     `json:"messages,omitempty"`
 	Content           string            `json:"content,omitempty"`

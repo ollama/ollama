@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ollama/ollama/agent"
@@ -232,13 +233,25 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.key(v)
 	case api.ChatRequest:
 		m.turn.request = &v
-		return m, m.turn.wait()
+		if m.turn.ctx.Err() != nil {
+			return m, m.turn.wait()
+		}
+		a := &modelActivity{started: time.Now()}
+		m.transcript.live.activity = a
+		m.transcript.live.status = "Working…"
+		return m, tea.Batch(m.turn.wait(), a.tick(300*time.Millisecond))
+	case activityTick:
+		if a := m.transcript.live.activity; a != nil && a == v.request {
+			a.elapsed = v.at.Sub(a.started)
+			return m, a.tick(activityInterval)
+		}
 	case reviewerMsg:
 		m.state.Reviewer, m.state.Context = v.reviewer, v.window
 		m.state.ReviewerPending = false
 		return m, m.turn.wait()
 	case approvalMsg:
 		if m.turn.ctx.Err() == nil {
+			m.transcript.live.activity = nil
 			closeViewer := m.transcript.closeReader()
 			m.overlay = overlay{approval: newApprovalPrompt(v)}
 			return m, tea.Sequence(closeViewer, m.turn.wait())
@@ -372,6 +385,8 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	running := m.turn != nil
 	if running && (key == "esc" || key == "ctrl+c") {
 		m.turn.cancel()
+		m.transcript.live.activity = nil
+		m.transcript.live.status = ""
 		m.overlay.approval = nil
 		m.notice = "Stopping…"
 		return nil
