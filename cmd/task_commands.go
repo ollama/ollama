@@ -151,9 +151,9 @@ func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply 
 	t.selectModel(ctx, name, info, cmd == "/load")
 	if cmd == "/load" {
 		reply.Action = chatui.Load(slices.Clone(t.conversation.prompt))
-		reply.Text = fmt.Sprintf("Loaded %s · %d messages", name, len(t.conversation.prompt))
+		reply.Text = fmt.Sprintf("Loaded %s · %d messages", t.modelTitle(name), len(t.conversation.prompt))
 	} else {
-		reply.Text = "Switched to " + agent.InteractiveModelID(name, remote)
+		reply.Text = "Switched to " + t.modelTitle(agent.InteractiveModelID(name, remote))
 	}
 	if movingToCloud && len(t.conversation.prompt) > 0 {
 		reply.Text += "\nYour next message sends this conversation to Ollama Cloud."
@@ -356,6 +356,9 @@ func (t *taskSession) set(arg string) (string, error) {
 			t.opts.Options = map[string]any{}
 		}
 		maps.Copy(t.opts.Options, params)
+		if _, changed := params["num_ctx"]; changed && t.opts.picker.Local != nil {
+			t.allocated = 0
+		}
 	case "format":
 		if value != "json" {
 			return "", errors.New("use /set format json")

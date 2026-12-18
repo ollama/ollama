@@ -175,6 +175,24 @@ func TestContextInFooter(t *testing.T) {
 	}
 }
 
+func TestFooterWithRecommendedModel(t *testing.T) {
+	const tag = "gemma4:26b-a4b-it-mtp-q4_K_M"
+	state := State{SessionState: SessionState{
+		Model: tag, ModelLabel: "gemma4:26b", Reviewer: tag, Permissions: &agent.ApprovalState{},
+	}}
+	state.Permissions.SetMode(agent.ApprovalModeAuto)
+	footer := func() string {
+		return stripChatANSI(newLayout(110, 20).footer(state, &transcript{}, false, false))
+	}
+	if got := footer(); !strings.HasPrefix(got, "gemma4:26b  ·  auto") || strings.Contains(got, tag) {
+		t.Fatalf("same reviewer footer = %q", got)
+	}
+	state.Reviewer = "other:cloud"
+	if got := footer(); !strings.Contains(got, "auto (other:cloud)") {
+		t.Fatalf("independent reviewer footer = %q", got)
+	}
+}
+
 func TestAutoFooterFollowsReviewerAvailability(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

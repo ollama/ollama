@@ -8,6 +8,7 @@ import (
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/launch"
 	"github.com/ollama/ollama/cmd/tui"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/internal/modelref"
@@ -55,11 +56,17 @@ func (t *taskSession) replaceInventory(inv modelInventory) {
 }
 
 func (t *taskSession) refreshModels(installed *api.ListResponse) {
+	// Account discovery may still be pending. Filter cloud rows when building the picker.
+	initial := t.opts.picker.Recommendations
+	t.opts.picker.Recommendations = nil
+	if initial != nil {
+		t.inventory.recommendations = initial
+	}
 	if installed != nil {
 		inv := t.inventory
 		inv.list = installed
 		t.replaceInventory(inv)
-		if !t.cloudEnabled {
+		if !t.cloudEnabled || initial != nil {
 			t.inventory.expires = time.Now().Add(modelInventoryTTL)
 			return
 		}
@@ -82,7 +89,7 @@ func (t *taskSession) refreshModels(installed *api.ListResponse) {
 			}
 			pending.inventory.list = list
 		}
-		if cloud {
+		if cloud && initial == nil {
 			if recs, err := client.ModelRecommendationsExperimental(ctx); err == nil {
 				pending.inventory.recommendations = recs.Recommendations
 			}
@@ -109,7 +116,8 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
 		t.refreshModels(nil)
 	}
 	cloud := t.cloudEnabled
-	items, err := t.inventory.items(cmd, cloud)
+	pick := t.opts.picker.Local
+	items, err := t.inventory.items(cmd, cloud, pick)
 	picker := chatui.Picker{Command: cmd, Title: "Select a model", Current: agent.InteractiveModelID(t.opts.Model, t.cloud), Items: items}
 	if p := t.modelRefresh; p != nil {
 		picker.RefreshItems = func() ([]tui.SelectItem, error) {
@@ -120,7 +128,7 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
 				}
 				return nil, p.err
 			}
-			return p.inventory.items(cmd, cloud)
+			return p.inventory.items(cmd, cloud, pick)
 		}
 	} else if err != nil {
 		return chatui.Picker{}, err
@@ -128,7 +136,7 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
 	return picker, nil
 }
 
-func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem, error) {
+func (inv modelInventory) items(cmd string, cloudEnabled bool, pick *api.LocalModelRecommendation) ([]tui.SelectItem, error) {
 	var items []tui.SelectItem
 	seen := map[string]bool{}
 	add := func(name, desc string, cloud bool) {
@@ -137,7 +145,7 @@ func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem
 		}
 		id := agent.InteractiveModelID(name, cloud)
 		if !seen[id] {
-			items = append(items, tui.SelectItem{Name: id, Description: tui.TerminalText(desc)})
+			items = append(items, tui.SelectItem{Name: id, Label: launch.RunModelLabel(id, pick), Description: tui.TerminalText(desc)})
 			seen[id] = true
 		}
 	}

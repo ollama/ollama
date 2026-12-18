@@ -53,12 +53,44 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        if self.server.sizing and self.path == "/api/show" and not self.server.pulled:
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"model not found"}')
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson" if self.path == "/api/chat" else "application/json")
         self.end_headers()
 
         def send(value):
             self.wfile.write(json.dumps(value).encode() + b"\n")
+
+        if self.server.sizing:
+            if self.path == "/api/experimental/run-picker":
+                send({"local": {"model": "gemma4:e4b-it-q4_K_M", "context_length": 131072},
+                      "recommendations": [{"model": "other-local"},
+                                          {"model": "other:cloud", "context_length": 32768, "max_output_tokens": 4096}]})
+            elif self.path == "/api/tags":
+                send({"models": [{"name": self.server.pulled}] if self.server.pulled else []})
+            elif self.path == "/api/pull":
+                self.server.pulled = body.get("model") or body["name"]
+                send({"status": "success"})
+            elif self.path == "/api/status":
+                send({"cloud": {"disabled": True}})
+            elif self.path == "/api/show":
+                send({"capabilities": ["completion", "tools"], "details": {"context_length": 262144}})
+            elif self.path == "/api/ps":
+                send({"models": [{"name": "gemma4:e4b-it-q4_K_M", "context_length": 65536}]})
+            elif self.path == "/api/chat":
+                self.server.sized_requests.append(body)
+                if body.get("format"):
+                    send({"done": True, "message": {"role": "assistant", "content": '{"suggestion":"Review this project."}'}})
+                else:
+                    send({"done": True, "message": {"role": "assistant", "content": "Project reviewed"}})
+            else:
+                send({})
+            return
 
         if self.path == "/api/show":
             if body.get("model") == "fixture-local-review":
@@ -273,6 +305,9 @@ class Model(BaseHTTPRequestHandler):
 
 
 def run(server, root, binary, screens, compaction_only):
+    server.sizing = False
+    server.pulled = None
+    server.sized_requests = []
     server.tags_requests = 0
     server.efforts = {}
     server.suggestions = []
@@ -1013,6 +1048,26 @@ def run(server, root, binary, screens, compaction_only):
         screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
 
         check_compaction()
+
+        server.sizing = True
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run"]))
+        tm("resize-window", "-x", "95", "-y", "20")
+        picker = screen("56-local-pick", "▸ gemma4:e4b", "Recommended for this computer",
+                        "other-local", "(not downloaded)", editor=False, absent=("other:cloud", "gemma4:e4b-", "128K", "context"))
+        assert picker.index("gemma4:e4b") < picker.index("other-local"), picker
+        tm("send-keys", "Enter")
+        screen("56-download", "Download gemma4:e4b?", editor=False, absent=("gemma4:e4b-",))
+        assert not server.pulled
+        tm("send-keys", "Enter")
+        screen("56-sized-warmup", "Ollama  gemma4:e4b", "Review this project.", "64K",
+               "gemma4:e4b  ·  ask", absent=("128K", "256K", "gemma4:e4b-"))
+        assert server.pulled == "gemma4:e4b-it-q4_K_M", server.pulled
+        send("Review this project")
+        screen("56-sized-turn", "Project reviewed", "64K", absent=("128K", "256K"))
+        assert len(server.sized_requests) == 2, server.sized_requests
+        for req in server.sized_requests:
+            assert req["model"] == server.pulled, req
+            assert req.get("use_recommended_context") and "num_ctx" not in (req.get("options") or {}), req
     finally:
         request_tool.set()
         finish_preview.set()

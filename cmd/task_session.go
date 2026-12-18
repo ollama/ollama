@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/internal/filedata"
+	"github.com/ollama/ollama/cmd/launch"
 	"github.com/ollama/ollama/cmd/tui"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/envconfig"
@@ -138,7 +140,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		if !terminal {
 			return errors.New("run from a project folder to use tools without a terminal")
 		}
-		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", tui.TerminalText(opts.Model)))
+		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", tui.TerminalText(t.modelTitle(opts.Model))))
 		if errors.Is(err, tui.ErrCancelled) || err == nil && !ok {
 			return nil
 		}
@@ -250,7 +252,7 @@ func (t *taskSession) discoverAccount() chatui.SessionRefresh {
 		return func() chatui.SessionState {
 			// /web on has already checked both services more recently.
 			if t.webSetting != "on" {
-				if t.cloudEnabled != enabled {
+				if t.cloudEnabled != enabled && t.inventory.recommendations == nil {
 					t.replaceInventory(modelInventory{list: t.inventory.list})
 				}
 				t.cloudEnabled, t.web = enabled, signedIn && t.webSetting != "off"
@@ -300,6 +302,11 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 					break
 				}
 			}
+		}
+	}
+	if info.ServingContextLength == 0 && t.useLocalPick() {
+		if target := t.opts.picker.Local.ContextLength; t.window == 0 || t.window > target {
+			t.window = target
 		}
 	}
 	t.allocated = 0
@@ -426,6 +433,7 @@ func (t *taskSession) state() chatui.SessionState {
 		SuppressThinking: t.opts.HideThinking,
 		Commands:         t.commands(),
 	}
+	s.ModelLabel = launch.RunModelLabel(s.Model, t.opts.picker.Local)
 	if t.opts.Think != nil {
 		s.ThinkingEffort = fmt.Sprint(t.opts.Think.Value)
 	}
@@ -472,12 +480,44 @@ func taskPrivacy(cloud, tools, review, web bool) string {
 }
 
 func (t *taskSession) compactor() *agent.SimpleCompactor {
-	return &agent.SimpleCompactor{Client: t.client, Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
+	return &agent.SimpleCompactor{Client: t.chatClient(), Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
+}
+
+func (t *taskSession) modelTitle(id string) string {
+	return cmp.Or(launch.RunModelLabel(id, t.opts.picker.Local), id)
+}
+
+func (t *taskSession) useLocalPick() bool {
+	_, explicit := t.opts.Options["num_ctx"]
+	return !explicit && t.sessionCtx != nil && !t.cloud && t.opts.picker.Local != nil &&
+		strings.EqualFold(t.opts.Model, t.opts.picker.Local.Model)
+}
+
+type localRunClient struct {
+	*api.Client
+	model string
+}
+
+func (c localRunClient) Chat(ctx context.Context, req *api.ChatRequest, fn api.ChatResponseFunc) error {
+	if _, explicit := req.Options["num_ctx"]; !explicit && strings.EqualFold(req.Model, c.model) {
+		sized := *req
+		sized.UseRecommendedContext = true
+		req = &sized
+	}
+	return c.Client.Chat(ctx, req, fn)
+}
+
+// Warmup, review and compaction can all load the same runner as a turn.
+func (t *taskSession) chatClient() agent.ChatClient {
+	if t.useLocalPick() {
+		return localRunClient{t.client, t.opts.Model}
+	}
+	return t.client
 }
 
 func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 	s := &agent.Session{
-		Client: t.client, WorkingDir: t.dir, DisableTools: !t.enabled(),
+		Client: t.chatClient(), WorkingDir: t.dir, DisableTools: !t.enabled(),
 		SupportsImages: t.opts.MultiModal, ApprovalState: &t.approvals,
 	}
 	opts := agent.RunOptions{
@@ -530,7 +570,7 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 	}
 	p := agent.AutoReviewPrompter{
 		State:    &t.approvals,
-		Reviewer: &agent.AutoReviewer{Client: t.client, Model: t.reviewer()},
+		Reviewer: &agent.AutoReviewer{Client: t.chatClient(), Model: t.reviewer()},
 		Next:     a.next,
 	}
 	return p.PromptApproval(ctx, req)

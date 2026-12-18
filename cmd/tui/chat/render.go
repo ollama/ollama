@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -112,7 +113,7 @@ func contextLabel(tokens int) string {
 
 func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	width := l.width
-	footer := tui.TerminalText(s.Model)
+	footer := tui.TerminalText(cmp.Or(s.ModelLabel, s.Model))
 	mode := ""
 	if s.Permissions != nil {
 		mode = s.Permissions.EffectiveMode(s.Reviewer != "").String()
@@ -146,7 +147,8 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	if approving {
 		hint = ""
 	}
-	if mode == "auto" && s.Reviewer != "" {
+	sameReviewer := s.ModelLabel != "" && strings.EqualFold(s.Reviewer, s.Model)
+	if mode == "auto" && s.Reviewer != "" && !sameReviewer {
 		reviewer := " (" + tui.TerminalText(s.Reviewer) + ")"
 		if lipgloss.Width(footer+reviewer+context) <= width {
 			footer += reviewer

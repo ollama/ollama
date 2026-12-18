@@ -134,6 +134,7 @@ func ApplyAccountStateToSelectionItems(items []ModelItem, state AccountState) []
 	for i, item := range items {
 		out[i] = SelectionItem{
 			Name:              item.Name,
+			Label:             item.Label,
 			Description:       item.Description,
 			Recommended:       item.Recommended,
 			AvailabilityBadge: availabilityBadge(item, state),

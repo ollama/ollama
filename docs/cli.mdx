@@ -4,6 +4,10 @@ title: CLI Reference
 
 ### Run a model
 
+Run `ollama run` without a model to open the interactive picker. On supported hardware, the picker marks a local model as “Recommended for this computer”. Ollama chooses a context window based on available memory. The chat footer shows the actual context window once the model loads.
+
+To choose a model directly, pass its name.
+
 ```
 ollama run gemma4
 ```

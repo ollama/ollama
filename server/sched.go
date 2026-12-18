@@ -42,9 +42,8 @@ type LlmRequest struct {
 	// evict-all-and-retry. Prevents infinite retry on persistent load failures.
 	oomRetryAttempted bool
 
-	// numCtxAuto is true when NumCtx came from Ollama's automatic VRAM-tier
-	// default rather than explicit request, model, or environment config.
 	numCtxAuto bool
+	sizing     *runSizing
 
 	// numBatchAuto is true when NumBatch came from Ollama's default options
 	// rather than an explicit request or model option.
@@ -231,26 +230,16 @@ func minimumRunnerContextLength(m *Model) int {
 	return 4
 }
 
-func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
-	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
-
-	req := &LlmRequest{
-		ctx:             c,
-		model:           m,
-		opts:            opts,
-		sessionDuration: sessionDuration,
-		successCh:       make(chan *runnerRef, 1),
-		errCh:           make(chan error, 1),
-		numCtxAuto:      numCtxAuto,
-		numBatchAuto:    numBatchAuto,
-		shift:           shift,
-	}
+func (s *Scheduler) getRunner(req *LlmRequest) (chan *runnerRef, chan error) {
+	req.opts.NumCtx = max(req.opts.NumCtx, minimumRunnerContextLength(req.model))
+	req.successCh = make(chan *runnerRef, 1)
+	req.errCh = make(chan error, 1)
 
 	key := schedulerModelKey(req.model)
 	s.loadedMu.Lock()
 	runner := s.loaded[key]
 	s.loadedMu.Unlock()
-	if runner != nil && !runner.needsReload(c, req) {
+	if runner != nil && !runner.needsReload(req.ctx, req) {
 		req.useLoadedRunner(runner, s.finishedReqCh)
 	} else {
 		select {
@@ -354,6 +343,9 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					// Update free memory from currently loaded models
 					logutil.Trace("updating free space", "gpu_count", len(gpus), "model", pending.model.ModelPath)
 					s.updateFreeSpace(gpus)
+					if pending.sizing != nil && !pending.oomRetryAttempted {
+						pending.opts.NumCtx = pending.sizing.loadContext(gpus, systemInfo)
+					}
 
 					if loadedCount == 0 {
 						// No models loaded. Load the model but prefer the best fit.
@@ -777,6 +769,7 @@ iGPUScan:
 		loading:         true,
 		pid:             llama.Pid(),
 		numCtxAuto:      req.numCtxAuto,
+		recommended:     req.sizing != nil,
 		numBatchAuto:    req.numBatchAuto,
 		useMMapAuto:     req.useMMapAuto,
 		contextShift:    req.model.ModelPath != "" && launchContextShift(req.shift, req.model),
@@ -1428,6 +1421,7 @@ type runnerRef struct {
 	modelKey     string
 	numParallel  int
 	numCtxAuto   bool
+	recommended  bool
 	numBatchAuto bool
 	useMMapAuto  bool
 	contextShift bool
@@ -1473,6 +1467,10 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
+	// An automatically reduced window can be reused within the same policy.
+	if runner.recommended != (req.sizing != nil) && optsNew.NumCtx != optsExisting.NumCtx {
+		return "context policy changed"
+	}
 	if runner.numCtxAuto && req.numCtxAuto {
 		optsNew.NumCtx = optsExisting.NumCtx
 	}

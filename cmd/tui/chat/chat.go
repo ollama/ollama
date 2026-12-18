@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -34,6 +35,7 @@ type SessionState struct {
 	Permissions          *agent.ApprovalState
 	SuppressThinking     bool
 	Model, Dir, Reviewer string
+	ModelLabel           string
 	ReviewerPending      bool
 	ThinkingEffort       string
 	Context              int
@@ -137,7 +139,7 @@ func (m *chatModel) loadTranscript(messages []api.Message) {
 }
 
 func (m *chatModel) Init() tea.Cmd {
-	header := m.transcript.printBlock(m.layout, chatHeaderStyle.Render("Ollama")+"  "+tui.TerminalText(m.state.Model)+"\n"+chatMetaStyle.Render(tui.TerminalText(m.state.Dir))+"\n")
+	header := m.transcript.printBlock(m.layout, chatHeaderStyle.Render("Ollama")+"  "+tui.TerminalText(cmp.Or(m.state.ModelLabel, m.state.Model))+"\n"+chatMetaStyle.Render(tui.TerminalText(m.state.Dir))+"\n")
 	suggest := m.requestSuggestion(m.state.InitialSuggestion)
 	m.state.InitialSuggestion = nil
 	var account, allocation tea.Cmd

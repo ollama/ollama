@@ -140,6 +140,9 @@ type ChatRequest struct {
 	// Model is the model name, as in [GenerateRequest].
 	Model string `json:"model"`
 
+	// UseRecommendedContext opts into the local recommendation when context is automatic.
+	UseRecommendedContext bool `json:"use_recommended_context,omitempty"`
+
 	// Runner selects a runner variant from a manifest list.
 	Runner string `json:"runner,omitempty"`
 
@@ -1023,6 +1026,18 @@ type ListResponse struct {
 type ModelRecommendationsResponse struct {
 	Recommendations []ModelRecommendation        `json:"recommendations"`
 	Mappings        *ModelRecommendationMappings `json:"mappings,omitempty"`
+}
+
+// RunPickerResponse combines an optional server-sized pick with the cached catalog.
+type RunPickerResponse struct {
+	Local           *LocalModelRecommendation `json:"local,omitempty"`
+	Recommendations []ModelRecommendation     `json:"recommendations"`
+}
+
+// LocalModelRecommendation pairs a model with a suggested window on this server.
+type LocalModelRecommendation struct {
+	Model         string `json:"model"`
+	ContextLength int    `json:"context_length"`
 }
 
 // ModelRecommendationMapping defines one app-specific route preference.

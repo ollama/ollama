@@ -423,6 +423,15 @@ func (c *Client) ModelRecommendationsExperimental(ctx context.Context) (*ModelRe
 	return &resp, nil
 }
 
+// RunPickerExperimental returns the interactive run picker without refreshing the remote catalog.
+func (c *Client) RunPickerExperimental(ctx context.Context) (*RunPickerResponse, error) {
+	var resp RunPickerResponse
+	if err := c.do(ctx, http.MethodGet, "/api/experimental/run-picker", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // ListRunning lists running models.
 func (c *Client) ListRunning(ctx context.Context) (*ProcessResponse, error) {
 	var lr ProcessResponse

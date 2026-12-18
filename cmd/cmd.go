@@ -844,11 +844,12 @@ func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string
 }
 
 func RunHandler(cmd *cobra.Command, args []string) error {
+	var picker api.RunPickerResponse
 	if len(args) == 0 {
 		if !isInteractiveTerminal() {
 			return errors.New("ollama run needs a model, like: ollama run gemma4")
 		}
-		name, err := launch.ResolveRunModel(cmd.Context(), launch.RunModelRequest{ForcePicker: true})
+		name, pick, err := launch.PickRunModel(cmd.Context())
 		if errors.Is(err, tui.ErrCancelled) {
 			return nil
 		}
@@ -856,9 +857,11 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 			return err
 		}
 		args = []string{name}
+		picker = pick
 	}
 
 	opts := runOptions{
+		picker:  picker,
 		Model:   args[0],
 		Options: map[string]any{},
 	}
@@ -1914,6 +1917,7 @@ func pullModelWithProgress(ctx context.Context, client *api.Client, name, runner
 type generateContextKey string
 
 type runOptions struct {
+	picker           api.RunPickerResponse
 	Model            string
 	Runner           string
 	ParentModel      string
@@ -1970,6 +1974,7 @@ func (r runOptions) Copy() runOptions {
 	}
 
 	return runOptions{
+		picker:           r.picker,
 		Model:            r.Model,
 		Runner:           r.Runner,
 		ParentModel:      r.ParentModel,

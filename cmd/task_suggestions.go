@@ -30,7 +30,7 @@ func (t *taskSession) suggestion() chatui.Suggest {
 	if t.sessionCtx == nil || t.cloud && (!t.cloudEnabled || envconfig.NoCloud()) {
 		return nil
 	}
-	client := t.client
+	client := t.chatClient()
 	id := agent.InteractiveModelID(t.opts.Model, t.cloud)
 	think, budget := suggestionThinking(t.info)
 	instruction := suggestionInstruction + suggestionTextPrompt

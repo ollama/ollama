@@ -236,7 +236,7 @@ func TestSchedVisionContextFloor(t *testing.T) {
 		opts := api.DefaultOptions()
 		opts.NumCtx = 128
 
-		s.getRunner(ctx, visionModel, opts, nil, true, false, nil)
+		s.getRunner(&LlmRequest{ctx: ctx, model: visionModel, opts: opts, numCtxAuto: true})
 
 		req := <-s.pendingReqCh
 		require.Equal(t, 2048, req.opts.NumCtx)
@@ -248,7 +248,7 @@ func TestSchedVisionContextFloor(t *testing.T) {
 		opts := api.DefaultOptions()
 		opts.NumCtx = 128
 
-		s.getRunner(ctx, visionModel, opts, nil, false, false, nil)
+		s.getRunner(&LlmRequest{ctx: ctx, model: visionModel, opts: opts})
 
 		req := <-s.pendingReqCh
 		require.Equal(t, 2048, req.opts.NumCtx)
@@ -583,10 +583,10 @@ func TestSchedGetRunner(t *testing.T) {
 	s.getSystemInfoFn = getSystemInfoFn
 	s.newServerFn = a.newServer
 	slog.Info("a")
-	successCh1a, errCh1a := s.getRunner(a.ctx, a.req.model, a.req.opts, a.req.sessionDuration, false, false, nil)
+	successCh1a, errCh1a := s.getRunner(&LlmRequest{ctx: a.ctx, model: a.req.model, opts: a.req.opts, sessionDuration: a.req.sessionDuration})
 	require.Len(t, s.pendingReqCh, 1)
 	slog.Info("b")
-	successCh1b, errCh1b := s.getRunner(b.ctx, b.req.model, b.req.opts, b.req.sessionDuration, false, false, nil)
+	successCh1b, errCh1b := s.getRunner(&LlmRequest{ctx: b.ctx, model: b.req.model, opts: b.req.opts, sessionDuration: b.req.sessionDuration})
 	require.Len(t, s.pendingReqCh, 1)
 	require.Empty(t, successCh1b)
 	require.Len(t, errCh1b, 1)
@@ -610,7 +610,7 @@ func TestSchedGetRunner(t *testing.T) {
 
 	c.req.model.ModelPath = "bad path"
 	slog.Info("c")
-	successCh1c, errCh1c := s.getRunner(c.ctx, c.req.model, c.req.opts, c.req.sessionDuration, false, false, nil)
+	successCh1c, errCh1c := s.getRunner(&LlmRequest{ctx: c.ctx, model: c.req.model, opts: c.req.opts, sessionDuration: c.req.sessionDuration})
 	// Starts in pending channel, then should be quickly processed to return an error
 	time.Sleep(50 * time.Millisecond) // Long enough for the "a" model to expire and unload
 	require.Empty(t, successCh1c)
@@ -645,7 +645,7 @@ func TestSchedGetRunnerUsesDigestKeyWhenModelPathEmpty(t *testing.T) {
 	s.loadedMu.Unlock()
 
 	reqModel := &Model{Name: "safetensors-b", Digest: "sha-b"}
-	successCh, errCh := s.getRunner(ctx, reqModel, opts, nil, false, false, nil)
+	successCh, errCh := s.getRunner(&LlmRequest{ctx: ctx, model: reqModel, opts: opts})
 
 	require.Empty(t, successCh)
 	require.Empty(t, errCh)
@@ -682,7 +682,7 @@ func TestSchedGetRunnerUsesManifestDigestKeyWhenModelPathEmpty(t *testing.T) {
 	s.loadedMu.Unlock()
 
 	reqModel := &Model{Name: "list", Digest: "parent", ManifestDigest: "child-b"}
-	successCh, errCh := s.getRunner(ctx, reqModel, opts, nil, false, false, nil)
+	successCh, errCh := s.getRunner(&LlmRequest{ctx: ctx, model: reqModel, opts: opts})
 
 	require.Empty(t, successCh)
 	require.Empty(t, errCh)
@@ -711,7 +711,7 @@ func TestSchedGetRunnerReusesSameDigestWhenModelPathEmpty(t *testing.T) {
 	s.loadedMu.Unlock()
 
 	reqCtx, cancelReq := context.WithCancel(ctx)
-	successCh, errCh := s.getRunner(reqCtx, &Model{Name: "safetensors-a-copy", Digest: "sha-a"}, opts, nil, false, false, nil)
+	successCh, errCh := s.getRunner(&LlmRequest{ctx: reqCtx, model: &Model{Name: "safetensors-a-copy", Digest: "sha-a"}, opts: opts})
 	cancelReq()
 
 	select {
@@ -821,7 +821,7 @@ func TestSchedPrematureExpired(t *testing.T) {
 	s.getGpuFn = getGpuFn
 	s.getSystemInfoFn = getSystemInfoFn
 	s.newServerFn = scenario1a.newServer
-	successCh1a, errCh1a := s.getRunner(scenario1a.ctx, scenario1a.req.model, scenario1a.req.opts, scenario1a.req.sessionDuration, false, false, nil)
+	successCh1a, errCh1a := s.getRunner(&LlmRequest{ctx: scenario1a.ctx, model: scenario1a.req.model, opts: scenario1a.req.opts, sessionDuration: scenario1a.req.sessionDuration})
 	require.Len(t, s.pendingReqCh, 1)
 	s.Run(ctx)
 	select {
@@ -2176,6 +2176,11 @@ func TestSchedLoadOOMKeepsExplicitContextBeforeRetry(t *testing.T) {
 }
 
 func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testFirstLoadOOM(t, false) })
+	t.Run("recommended", func(t *testing.T) { testFirstLoadOOM(t, true) })
+}
+
+func testFirstLoadOOM(t *testing.T, recommended bool) {
 	ctx, done := context.WithTimeout(t.Context(), time.Second)
 	defer done()
 	s := InitScheduler(ctx)
@@ -2201,6 +2206,14 @@ func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
 	scenario := newScenarioRequestWithContext(t, ctx, "first-load-crashing-model", 1*format.GigaByte, nil, nil, 131072)
 	scenario.req.opts.NumCtx = 262144
 	scenario.req.numCtxAuto = true
+	if recommended {
+		sizingDefaults(t)
+		s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+			return []ml.DeviceInfo{sizingDevice("CUDA", 32)}
+		}
+		scenario.req.sizing = sizeRunModel(s.getGpuFn(ctx, nil), s.getSystemInfoFn(), false)
+		require.NotNil(t, scenario.req.sizing)
+	}
 
 	s.pendingReqCh <- scenario.req
 	s.Run(ctx)

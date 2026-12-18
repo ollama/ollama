@@ -257,6 +257,7 @@ type SupportedIntegration interface {
 // ModelItem represents model metadata before selector-only UI state is derived.
 type ModelItem struct {
 	Name            string
+	Label           string
 	Description     string
 	Recommended     bool
 	VRAMBytes       int64
@@ -272,6 +273,7 @@ type ModelItem struct {
 // SelectionItem represents a model row after launch has derived selector-only UI state.
 type SelectionItem struct {
 	Name              string
+	Label             string
 	Description       string
 	Recommended       bool
 	AvailabilityBadge string
@@ -461,6 +463,34 @@ func BuildLauncherState(ctx context.Context) (*LauncherState, error) {
 		return nil, err
 	}
 	return launchClient.buildLauncherState(ctx)
+}
+
+// PickRunModel enables server sizing only for the no-argument ollama run picker.
+func PickRunModel(ctx context.Context) (string, api.RunPickerResponse, error) {
+	c, err := newLauncherClient(defaultLaunchPolicy(isInteractiveSession(), currentLaunchConfirmPolicy.yes))
+	if err != nil {
+		return "", api.RunPickerResponse{}, err
+	}
+	picker, err := c.apiClient.RunPickerExperimental(ctx)
+	var status api.StatusError
+	if errors.As(err, &status) && status.StatusCode == http.StatusNotFound {
+		// Older servers only have the shared catalog.
+		name, err := c.resolveRunModel(ctx, RunModelRequest{ForcePicker: true})
+		return name, api.RunPickerResponse{}, err
+	}
+	if err != nil {
+		picker = &api.RunPickerResponse{Recommendations: []api.ModelRecommendation{}}
+	}
+	if pick := picker.Local; pick != nil && (pick.ContextLength < 1024 ||
+		!modelpkg.ParseName(pick.Model).IsValid() || isCloudModelName(pick.Model)) {
+		picker.Local = nil
+	}
+	c.setRecommendations(picker.Recommendations, picker.Local)
+	name, err := c.resolveRunModel(ctx, RunModelRequest{ForcePicker: true})
+	if picker.Local != nil && !strings.EqualFold(name, picker.Local.Model) {
+		picker.Local = nil
+	}
+	return name, *picker, err
 }
 
 // ResolveRunModel returns the model that should be used for interactive chat.
@@ -1248,35 +1278,51 @@ func (c *launcherClient) loadSelectableModels(ctx context.Context, preChecked []
 }
 
 func (c *launcherClient) recommendations(ctx context.Context) []ModelItem {
-	if c.recommendationsLoaded {
-		return append([]ModelItem(nil), c.recommendationItems...)
+	if !c.recommendationsLoaded {
+		var recs []api.ModelRecommendation
+		if resp, err := c.apiClient.ModelRecommendationsExperimental(ctx); err == nil {
+			recs = resp.Recommendations
+		}
+		c.setRecommendations(recs, nil)
 	}
-
-	recommendations, err := c.requestRecommendations(ctx)
-	if err != nil || len(recommendations) == 0 {
-		// Fail open: recommendation issues should not block launch flows.
-		// Fall back to built-in recommendations until server data is available.
-		fallback := append([]ModelItem(nil), recommendedModels...)
-		setDynamicCloudModelLimits(cloudModelLimitsFromRecommendations(fallback))
-		c.recommendationItems = fallback
-		c.recommendationsLoaded = true
-		return append([]ModelItem(nil), fallback...)
-	}
-	setDynamicCloudModelLimits(cloudModelLimitsFromRecommendations(recommendations))
-	c.recommendationItems = recommendations
-	c.recommendationsLoaded = true
-	return append([]ModelItem(nil), recommendations...)
+	return slices.Clone(c.recommendationItems)
 }
 
-func (c *launcherClient) requestRecommendations(ctx context.Context) ([]ModelItem, error) {
-	resp, err := c.apiClient.ModelRecommendationsExperimental(ctx)
-	if err != nil {
-		return nil, err
+// RunModelLabel only shortens the hardware recommendation. Other installed
+// variants must remain distinguishable, even at the same parameter count.
+func RunModelLabel(name string, pick *api.LocalModelRecommendation) string {
+	if pick == nil || !strings.EqualFold(name, pick.Model) {
+		return ""
 	}
-	items := make([]ModelItem, 0, len(resp.Recommendations))
-	seen := make(map[string]struct{}, len(resp.Recommendations))
+	switch strings.ToLower(name) {
+	case "gemma4:26b-a4b-it-mtp-q4_k_m":
+		return "gemma4:26b"
+	case "gemma4:e4b-it-q4_k_m":
+		return "gemma4:e4b"
+	case "gemma4:e2b-it-q4_k_m":
+		return "gemma4:e2b"
+	case "qwen3.5:9b-q4_k_m":
+		return "qwen3.5:9b"
+	case "qwen3.5:35b-a3b-q4_k_m", "qwen3.5:35b-a3b-nvfp4":
+		return "qwen3.5:35b"
+	case "qwen4:35b-a3b-q4_k_m", "qwen4:35b-a3b-nvfp4":
+		return "qwen4:35b"
+	}
+	return ""
+}
 
-	for _, rec := range resp.Recommendations {
+func (c *launcherClient) setRecommendations(recs []api.ModelRecommendation, pick *api.LocalModelRecommendation) {
+	items := make([]ModelItem, 0, len(recs)+1)
+	seen := make(map[string]struct{}, len(recs)+1)
+	if pick != nil {
+		items = append(items, ModelItem{
+			Name: pick.Model, Label: RunModelLabel(pick.Model, pick), Recommended: true,
+			Description: "Recommended for this computer",
+		})
+		seen[pick.Model] = struct{}{}
+	}
+
+	for _, rec := range recs {
 		name := strings.TrimSpace(rec.Model)
 		if name == "" {
 			continue
@@ -1310,7 +1356,12 @@ func (c *launcherClient) requestRecommendations(ctx context.Context) ([]ModelIte
 		})
 	}
 
-	return items, nil
+	if len(items) == 0 {
+		items = slices.Clone(recommendedModels)
+	}
+	setDynamicCloudModelLimits(cloudModelLimitsFromRecommendations(items))
+	c.recommendationItems = items
+	c.recommendationsLoaded = true
 }
 
 func (c *launcherClient) ensureModelsReady(ctx context.Context, models []string) error {
@@ -1329,11 +1380,17 @@ func (c *launcherClient) ensureModelsReadyFor(ctx context.Context, models []stri
 		if err := confirmDeprecatedLaunchModel(model, label, commandName, cloudRec, localRec); err != nil {
 			return err
 		}
-		isCloudModel := isCloudModelName(model)
-		if isCloudModel {
+		if isCloudModelName(model) {
 			cloudModels[model] = true
 		}
-		if err := showOrPullWithPolicy(ctx, c.apiClient, model, c.policy.missingModelPolicy(), isCloudModel); err != nil {
+		var modelLabel string
+		for _, rec := range c.recommendationItems {
+			if rec.Name == model {
+				modelLabel = rec.Label
+				break
+			}
+		}
+		if err := showOrPullWithPolicy(ctx, c.apiClient, model, c.policy.missingModelPolicy(), modelLabel); err != nil {
 			return err
 		}
 	}

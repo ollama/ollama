@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
 	"sort"
 	"strings"
@@ -59,6 +60,7 @@ var ErrCancelled = launch.ErrCancelled
 
 type SelectItem struct {
 	Name              string
+	Label             string
 	Value             string // Optional command argument when the label differs.
 	Description       string
 	Recommended       bool
@@ -90,6 +92,7 @@ func ConvertItems(items []launch.SelectionItem) []SelectItem {
 	for i, item := range items {
 		out[i] = SelectItem{
 			Name:              item.Name,
+			Label:             item.Label,
 			Description:       item.Description,
 			Recommended:       item.Recommended,
 			AvailabilityBadge: item.AvailabilityBadge,
@@ -200,7 +203,7 @@ func (m selectorModel) filteredItems() []SelectItem {
 			}
 			continue
 		}
-		if strings.Contains(strings.ToLower(item.Name), filterLower) {
+		if strings.Contains(strings.ToLower(item.Name), filterLower) || strings.Contains(strings.ToLower(item.Label), filterLower) {
 			result = append(result, item)
 		}
 	}
@@ -417,13 +420,7 @@ func cursorItemSuffix(item SelectItem) string {
 }
 
 func (m selectorModel) renderItem(s *strings.Builder, item SelectItem, idx int) {
-	if idx == m.cursor {
-		s.WriteString(selectorSelectedItemStyle.Render("▸ " + item.Name))
-		s.WriteString(cursorItemSuffix(item))
-	} else {
-		s.WriteString(selectorItemStyle.Render(item.Name))
-	}
-	s.WriteString("\n")
+	m.renderCompactItem(s, item, idx)
 	if item.Description != "" {
 		s.WriteString(selectorDescLineStyle.Render(item.Description))
 		s.WriteString("\n")
@@ -431,11 +428,12 @@ func (m selectorModel) renderItem(s *strings.Builder, item SelectItem, idx int) 
 }
 
 func (m selectorModel) renderCompactItem(s *strings.Builder, item SelectItem, idx int) {
+	label := cmp.Or(item.Label, item.Name)
 	if idx == m.cursor {
-		s.WriteString(selectorSelectedItemStyle.Render("▸ " + item.Name))
+		s.WriteString(selectorSelectedItemStyle.Render("▸ " + label))
 		s.WriteString(cursorItemSuffix(item))
 	} else {
-		s.WriteString(selectorItemStyle.Render(item.Name))
+		s.WriteString(selectorItemStyle.Render(label))
 	}
 	s.WriteString("\n")
 }
@@ -634,6 +632,9 @@ func compareSelectItemsForFilter(a, b SelectItem, filter string) int {
 func selectItemMatchScore(item SelectItem, filter string) selectItemScore {
 	filter = strings.ToLower(strings.TrimSpace(filter))
 	name := strings.ToLower(strings.TrimSpace(item.Name))
+	if item.Label != "" && strings.Contains(strings.ToLower(item.Label), filter) {
+		name = strings.ToLower(item.Label)
+	}
 	description := strings.ToLower(strings.TrimSpace(item.Description))
 	score := selectItemScore{
 		rank:        4,

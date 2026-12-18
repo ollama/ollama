@@ -115,7 +115,7 @@ func (c *launcherClient) launchPiIntegration(ctx context.Context, pi *Pi, saved 
 			if model.Remote {
 				return err
 			}
-			if err := pullMissingModelWithPolicy(ctx, c.apiClient, target, c.policy.missingModelPolicy()); err != nil {
+			if err := pullMissingModelWithPolicy(ctx, c.apiClient, target, c.policy.missingModelPolicy(), ""); err != nil {
 				return err
 			}
 			model, retryAfterAuth, err = c.piTargetModel(ctx, target, &remaining, nil)

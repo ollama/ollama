@@ -7,6 +7,29 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
+func TestSelectorModelLabel(t *testing.T) {
+	const tag = "gemma4:26b-a4b-it-mtp-q4_K_M"
+	const label = "gemma4:26b"
+	rows := []SelectItem{{Name: "another"}, {Name: tag, Label: label, Recommended: true}}
+	for _, filter := range []string{label, "a4b-it", tag} {
+		m := NewModelSelectorModel("Select", rows, "", filter)
+		if row, ok := m.SelectedItem(); !ok || row.Name != tag {
+			t.Fatalf("filter %q selected %+v", filter, row)
+		}
+		if view := m.View(); !strings.Contains(view, label) {
+			t.Errorf("filter %q did not show label in %q", filter, view)
+		}
+	}
+	m := NewSelectorModel("Select", rows, tag)
+	if view := m.View(); !strings.Contains(view, label) || strings.Contains(view, tag) {
+		t.Errorf("expected just the label in %q", view)
+	}
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if got := next.(selectorModel).selected; got != tag {
+		t.Errorf("selected %q, want %q", got, tag)
+	}
+}
+
 func items(names ...string) []SelectItem {
 	var out []SelectItem
 	for _, n := range names {

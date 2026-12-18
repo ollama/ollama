@@ -1,6 +1,7 @@
 package launch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -254,11 +255,11 @@ func ensureCloudAuth(ctx context.Context, client *api.Client, modelList string) 
 }
 
 // showOrPullWithPolicy checks if a model exists and applies the provided missing-model policy.
-func showOrPullWithPolicy(ctx context.Context, client *api.Client, model string, policy missingModelPolicy, isCloudModel bool) error {
+func showOrPullWithPolicy(ctx context.Context, client *api.Client, model string, policy missingModelPolicy, label string) error {
 	if _, err := client.Show(ctx, &api.ShowRequest{Model: model}); err == nil {
 		return nil
 	} else {
-		if isCloudModel {
+		if isCloudModelName(model) {
 			if disabled, known := cloudStatusDisabled(ctx, client); known && disabled {
 				return errors.New(internalcloud.DisabledError("remote inference is unavailable"))
 			}
@@ -280,22 +281,22 @@ func showOrPullWithPolicy(ctx context.Context, client *api.Client, model string,
 		}
 	}
 
-	return pullMissingModelWithPolicy(ctx, client, model, policy)
+	return pullMissingModelWithPolicy(ctx, client, model, policy, label)
 }
 
-func pullMissingModelWithPolicy(ctx context.Context, client *api.Client, model string, policy missingModelPolicy) error {
+func pullMissingModelWithPolicy(ctx context.Context, client *api.Client, model string, policy missingModelPolicy, label string) error {
 	switch policy {
 	case missingModelAutoPull:
 		return pullMissingModel(ctx, client, model)
 	case missingModelFail:
 		return fmt.Errorf("model %q not found; run 'ollama pull %s' first, or use --yes to auto-pull", model, model)
 	default:
-		return confirmAndPull(ctx, client, model)
+		return confirmAndPull(ctx, client, model, label)
 	}
 }
 
-func confirmAndPull(ctx context.Context, client *api.Client, model string) error {
-	if ok, err := ConfirmPrompt(fmt.Sprintf("Download %s?", model)); err != nil {
+func confirmAndPull(ctx context.Context, client *api.Client, model, label string) error {
+	if ok, err := ConfirmPrompt(fmt.Sprintf("Download %s?", cmp.Or(label, model))); err != nil {
 		return err
 	} else if !ok {
 		return errCancelled

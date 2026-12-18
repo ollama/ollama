@@ -112,6 +112,7 @@ type Server struct {
 	addr          net.Addr
 	sched         *Scheduler
 	defaultNumCtx int
+	runSizing     *runSizing
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
 }
@@ -250,12 +251,12 @@ func (s *Server) scheduleRunner(ctx context.Context, name, selectedRunner string
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return s.scheduleRunnerForModel(ctx, model, caps, requestOpts, keepAlive, shift)
+	return s.scheduleRunnerForModel(ctx, model, caps, requestOpts, keepAlive, shift, nil)
 }
 
 // scheduleRunnerForModel retains the request's resolved model, including its selected
 // manifest-list child, without repeating model lookup and metadata loading.
-func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []model.Capability, requestOpts map[string]any, keepAlive *api.Duration, shift *bool) (llm.LlamaServer, *Model, *api.Options, error) {
+func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []model.Capability, requestOpts map[string]any, keepAlive *api.Duration, shift *bool, sizing *runSizing) (llm.LlamaServer, *Model, *api.Options, error) {
 	// TODO: enable compatibility migration
 	// selectedName := model.ParseName(m.Name)
 	// if !manifest.IsDigestReferenceName(selectedName) {
@@ -284,7 +285,16 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
-	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+	if !numCtxAuto || !sizing.matches(m) || opts.NumGPU != -1 || opts.MainGPU != nil || !numBatchAuto {
+		sizing = nil
+	} else {
+		opts.NumCtx = sizing.ContextLength
+	}
+
+	runnerCh, errCh := s.sched.getRunner(&LlmRequest{
+		ctx: ctx, model: m, opts: opts, sessionDuration: keepAlive,
+		numCtxAuto: numCtxAuto, numBatchAuto: numBatchAuto, shift: shift, sizing: sizing,
+	})
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
@@ -552,7 +562,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift)
+	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift, nil)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support generate", req.Model)})
 		return
@@ -929,7 +939,7 @@ func (s *Server) systemOneLlamaServer(c *gin.Context, m *Model, req decision.Req
 	if len(req.Images) > 0 {
 		caps = append(caps, model.CapabilityVision)
 	}
-	r, _, _, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, nil, req.KeepAlive, nil)
+	r, _, _, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, nil, req.KeepAlive, nil, nil)
 	if err != nil {
 		handleScheduleError(c, req.Model, err)
 		return
@@ -1060,7 +1070,7 @@ func (s *Server) SystemOneHandler(c *gin.Context) {
 			caps = append(caps, media)
 		}
 	}
-	r, _, _, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, nil, req.KeepAlive, nil)
+	r, _, _, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, nil, req.KeepAlive, nil, nil)
 	if err != nil {
 		handleScheduleError(c, req.Model, err)
 		return
@@ -1221,7 +1231,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, []model.Capability{}, req.Options, req.KeepAlive, nil)
+	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, []model.Capability{}, req.Options, req.KeepAlive, nil, nil)
 	if err != nil {
 		handleScheduleError(c, req.Model, err)
 		return
@@ -2464,6 +2474,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.POST("/api/experimental/web_search", s.WebSearchExperimentalHandler)
 	r.POST("/api/experimental/web_fetch", s.WebFetchExperimentalHandler)
 	r.GET("/api/experimental/model-recommendations", s.ModelRecommendationsExperimentalHandler)
+	r.GET("/api/experimental/run-picker", s.RunPickerExperimentalHandler)
 
 	// Inference
 	r.GET("/api/ps", s.PsHandler)
@@ -2508,6 +2519,17 @@ func (s *Server) ModelRecommendationsExperimentalHandler(c *gin.Context) {
 
 	slog.Debug("serving model recommendations", "recommendation_source", source, "count", len(recs))
 	c.JSON(http.StatusOK, api.ModelRecommendationsResponse{
+		Recommendations: recs,
+	})
+}
+
+func (s *Server) RunPickerExperimentalHandler(c *gin.Context) {
+	recs := defaultModelRecommendations
+	if s.modelCaches != nil && s.modelCaches.recommendations != nil {
+		recs = s.modelCaches.recommendations.Get()
+	}
+	c.JSON(http.StatusOK, api.RunPickerResponse{
+		Local:           s.runSizing.recommendation(),
 		Recommendations: recs,
 	})
 }
@@ -2614,6 +2636,10 @@ func Serve(ln net.Listener) error {
 	// This will log warnings to the log in case we have problems with detected GPUs
 	gpus := discover.GPUDevices(ctx, nil)
 	discover.LogDetails(gpus)
+	if len(gpus) > 0 {
+		mlx := gpus[0].Library == "Metal" && mlxrunner.CheckRuntime() == nil
+		s.runSizing = sizeRunModel(gpus, discover.GetSystemInfo(), mlx)
+	}
 
 	var totalVRAM uint64
 	for _, gpu := range gpus {
@@ -3299,7 +3325,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift)
+	var sizing *runSizing
+	if req.UseRecommendedContext && req.Runner == "" {
+		sizing = s.runSizing
+	}
+	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, caps, req.Options, req.KeepAlive, req.Shift, sizing)
 	if errors.Is(err, errCapabilityCompletion) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q does not support chat", req.Model)})
 		return
