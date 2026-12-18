@@ -18,6 +18,7 @@ import (
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/types/model"
 )
 
 // AnthropicWriter wraps the response writer to transform Ollama responses to Anthropic format
@@ -780,6 +781,14 @@ func (w *WebSearchAnthropicWriter) sendError(errorCode, query string, usage anth
 
 // AnthropicMessagesMiddleware handles Anthropic Messages API requests
 func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
+	return AnthropicMessagesMiddlewareWithThinking(func(_ context.Context, req anthropic.MessagesRequest) *model.Thinking {
+		return modelThinking(thinkingLookup, req.Model)
+	})
+}
+
+// AnthropicMessagesMiddlewareWithThinking lets the server resolve thinking
+// controls using the full request and its destination.
+func AnthropicMessagesMiddlewareWithThinking(lookup func(context.Context, anthropic.MessagesRequest) *model.Thinking) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		requestCtx := c.Request.Context()
 
@@ -805,7 +814,7 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 			return
 		}
 
-		thinking := modelThinking(thinkingLookup, req.Model)
+		thinking := lookup(requestCtx, req)
 		chatReq, err := anthropic.FromMessagesRequest(req, thinking)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, anthropic.NewError(http.StatusBadRequest, err.Error()))
