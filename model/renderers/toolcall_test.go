@@ -7,6 +7,7 @@ func TestToolCallFramesRequireMatchingParser(t *testing.T) {
 		renderer, parser, open string
 	}{
 		{"gemma4-small", "gemma4-no-thinking", "<|tool_call>call:"},
+		{"gemma4-nemotron", "gemma4", "<|tool_call>call:"},
 		{"qwen3.8", "qwen3.5", "<tool_call>\n<function="},
 		{"mimo-v2.6", "qwen3.5", "<tool_call><function="},
 		{"lfm3-omni", "lfm3-omni", "<tool_call>\n<function="},

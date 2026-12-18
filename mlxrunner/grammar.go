@@ -17,7 +17,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/internal/gbnf"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
@@ -269,9 +268,6 @@ func (e *grammarEngine) compile(source, toolGrammar string) *grammarCompilation 
 			return
 		}
 		c.grammar = &grammar{m: matcher}
-		if thinking, ok := gbnf.GemmaToolGrammar(toolGrammar); ok {
-			c.grammar.gemma = newGemmaGrammarCursor(thinking)
-		}
 	}()
 	return c
 }
@@ -323,8 +319,7 @@ func (c *grammarCompilation) close() {
 // grammar is a request's compiled grammar, the runner's seam to the engine.
 // Methods are safe on a nil grammar, which never constrains.
 type grammar struct {
-	m     *xgrammar.Matcher
-	gemma *gemmaGrammarCursor
+	m *xgrammar.Matcher
 }
 
 // constraining reports whether sampling is currently constrained, read from
@@ -369,8 +364,6 @@ func (e *grammarEngine) accept(grammars []*grammar, committed []int32) []error {
 				errs = make([]error, len(grammars))
 			}
 			errs[i] = fmt.Errorf("grammar: accept sampled token %d: %w", committed[i], err)
-		} else if g.gemma != nil {
-			g.gemma.accept(e.tokenizer.Decode(committed[i : i+1]))
 		}
 	}
 	return errs
@@ -420,22 +413,7 @@ func (e *grammarEngine) mask(grammars []*grammar, logits *mlx.Array, drafts [][]
 		return logits, errs
 	}
 	rows := len(grammars) * positions
-	maskRows := rows
-	if len(grammars) == 1 && grammars[0] != nil && grammars[0].gemma != nil && positions > 1 {
-		// One expanded mask can cover every position of a plain-text draft.
-		first := packed[:e.words]
-		same := true
-		for i := 1; i < rows; i++ {
-			if !slices.Equal(first, packed[i*e.words:(i+1)*e.words]) {
-				same = false
-				break
-			}
-		}
-		if same {
-			packed, maskRows = first, 1
-		}
-	}
-	masked := e.apply(logits.Reshape(rows, logits.Dim(2)), mlx.FromValues(packed, maskRows, e.words))
+	masked := e.apply(logits.Reshape(rows, logits.Dim(2)), mlx.FromValues(packed, rows, e.words))
 	return masked.Reshape(len(grammars), positions, logits.Dim(2)), errs
 }
 
@@ -445,25 +423,12 @@ func (e *grammarEngine) fill(g *grammar, packed []int32, ids []int32) (bool, err
 	constrains := false
 	advanced := 0
 	var walkErr error
-	var cursor gemmaGrammarCursor
-	var textMask []int32
-	var textConstrained, outside bool
 	for i := range len(ids) + 1 {
 		row := packed[i*e.words : (i+1)*e.words]
-		var constrained bool
-		if outside && textMask != nil {
-			copy(row, textMask)
-			constrained = textConstrained
-		} else {
-			var err error
-			constrained, err = g.m.Fill(row)
-			if err != nil {
-				walkErr = fmt.Errorf("grammar: fill token mask: %w", err)
-				break
-			}
-			if outside {
-				textMask, textConstrained = row, constrained
-			}
+		constrained, err := g.m.Fill(row)
+		if err != nil {
+			walkErr = fmt.Errorf("grammar: fill token mask: %w", err)
+			break
 		}
 		if constrained && !slices.ContainsFunc(row, func(w int32) bool { return w != 0 }) {
 			// No token continues this state: fatal at position 0, whose state
@@ -490,14 +455,6 @@ func (e *grammarEngine) fill(g *grammar, packed []int32, ids []int32) (bool, err
 		advanced++
 		if e.tokenizer != nil && e.tokenizer.IsEOS(ids[i]) {
 			break
-		}
-		if g.gemma != nil {
-			if i == 0 {
-				cursor = *g.gemma
-			}
-			piece := e.tokenizer.Decode(ids[i : i+1])
-			cursor.accept(piece)
-			outside = cursor.outside() && piece != "" && utf8.ValidString(piece)
 		}
 	}
 	if err := g.m.Rollback(advanced); err != nil && walkErr == nil {

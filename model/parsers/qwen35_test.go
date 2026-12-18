@@ -611,3 +611,32 @@ func TestQwen35ParserToolCallWithTools(t *testing.T) {
 		t.Fatalf("calls=%#v err=%v; want an error", calls, err)
 	}
 }
+
+func TestQwen35ParserLiteralToolOpener(t *testing.T) {
+	tools := []api.Tool{tool("record", nil)}
+	const prose = "The literal opener is <tool_call>."
+	const call = "<tool_call> \n<function=record>\n</function>\n</tool_call>"
+	for _, tc := range []struct {
+		name, input, content, thinking string
+		calls                          int
+	}{
+		{"plain", prose, prose, "", 0},
+		{"plain then call", prose + "\n" + call, prose, "", 1},
+		{"thinking then call", "<think>\n" + prose + "\n</think>\n" + call, "", prose, 1},
+		{"literal open tag at end", "The opener is " + toolOpenTag, "The opener is " + toolOpenTag, "", 0},
+		{"literal open tag at end of thinking", "<think>\nThe opener is " + toolOpenTag, "", "The opener is " + toolOpenTag, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, chunks := range rippleChunkings(tc.input) {
+				think := &api.ThinkValue{Value: tc.thinking != ""}
+				content, thinking, calls, err := qwen35ParseChunks(tools, think, chunks)
+				if err != nil || content != tc.content || thinking != tc.thinking || len(calls) != tc.calls {
+					t.Fatalf("chunks %q: content=%q thinking=%q calls=%v err=%v", chunks, content, thinking, calls, err)
+				}
+				if len(calls) == 1 && calls[0].Function.Name != "record" {
+					t.Fatalf("unexpected call: %+v", calls[0])
+				}
+			}
+		})
+	}
+}

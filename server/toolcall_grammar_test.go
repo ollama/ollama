@@ -25,6 +25,7 @@ func TestPrepareChatToolGrammar(t *testing.T) {
 		{"LFM3 Omni", "lfm3-omni", "lfm3-omni", "safetensors", "", true},
 		{"Gemma small", gemma4RendererSmall, "gemma4", "safetensors", "", true},
 		{"Gemma large", gemma4RendererLarge, "gemma4", "safetensors", "", true},
+		{"Nemotron Bolt", "gemma4-nemotron", "gemma4", "gguf", "", true},
 		{"other layout", "inkling2", "inkling2", "safetensors", "", false},
 		{"incompatible parser", "qwen3.5", "qwen3-vl-instruct", "safetensors", "", false},
 		{"GGUF rendered XML", "qwen3.8", "qwen3.5", "gguf", "", true},
@@ -36,6 +37,9 @@ func TestPrepareChatToolGrammar(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			m := &Model{Config: model.ConfigV2{ModelFormat: tt.modelFormat, Renderer: tt.renderer, Parser: tt.parser}}
 			parser := parsers.ParserForName(tt.parser)
+			if parser != nil {
+				parser.Init(tools, nil, nil)
+			}
 			got := prepareChatToolGrammar(m, parser, tools, api.ChatRequest{Format: json.RawMessage(tt.format)}, "")
 			if (got != "") != tt.want {
 				t.Fatalf("grammar = %+v, want a grammar: %t", got, tt.want)
@@ -61,7 +65,9 @@ func TestToolCallGrammarIndependentOfCatalog(t *testing.T) {
 			if err := json.Unmarshal([]byte(`[{"type":"function","function":{"name":"second","parameters":{"type":"object","properties":{"display name":{"type":"string"}},"required":["display name"]}}}]`), &second); err != nil {
 				t.Fatal(err)
 			}
+			parser.Init(first, nil, nil)
 			want := prepareChatToolGrammar(m, parser, first, api.ChatRequest{}, "")
+			parser.Init(second, nil, nil)
 			if got := prepareChatToolGrammar(m, parser, second, api.ChatRequest{}, ""); want == "" || got != want {
 				t.Fatal("tool catalog changed the format grammar")
 			}
@@ -91,13 +97,14 @@ func TestChatToolGrammarTransport(t *testing.T) {
 	}{
 		{name: "Gemma small", renderer: gemma4RendererSmall, parser: "gemma4", grammarPrefix: `"<|tool_call>call:"`},
 		{name: "Gemma large", renderer: gemma4RendererLarge, parser: "gemma4", grammarPrefix: `"<|tool_call>call:"`},
+		{name: "Nemotron Bolt", renderer: "gemma4-nemotron", parser: "gemma4", grammarPrefix: `"<|tool_call>call:"`},
 		{name: "Gemma no thinking", renderer: gemma4RendererSmall, parser: "gemma4-no-thinking", grammarPrefix: `"<|tool_call>call:"`},
-		{name: "Qwen 3.5", renderer: "qwen3.5", parser: "qwen3.5", grammarPrefix: `"<tool_call>\n<function="`},
-		{name: "Qwen 3.8", renderer: "qwen3.8", parser: "qwen3.5", grammarPrefix: `"<tool_call>\n<function="`},
-		{name: "LFM3 Omni", renderer: "lfm3-omni", parser: "lfm3-omni", grammarPrefix: `"<tool_call>\n<function="`},
-		{name: "MiMo compact XML", renderer: "mimo-v2.6", parser: "qwen3.5", grammarPrefix: `"<tool_call><function="`},
+		{name: "Qwen 3.5", renderer: "qwen3.5", parser: "qwen3.5", grammarPrefix: `"<tool_call>" space "<function="`},
+		{name: "Qwen 3.8", renderer: "qwen3.8", parser: "qwen3.5", grammarPrefix: `"<tool_call>" space "<function="`},
+		{name: "LFM3 Omni", renderer: "lfm3-omni", parser: "lfm3-omni", grammarPrefix: `"<tool_call>" space "<function="`},
+		{name: "MiMo compact XML", renderer: "mimo-v2.6", parser: "qwen3.5", grammarPrefix: `"<tool_call>" space "<function="`},
 		{name: "MLX Gemma", renderer: gemma4RendererSmall, parser: "gemma4", mlx: true, grammarPrefix: `"<|tool_call>call:"`},
-		{name: "MLX XML", renderer: "qwen3.5", parser: "qwen3.5", mlx: true, grammarPrefix: `"<tool_call>\n<function="`},
+		{name: "MLX XML", renderer: "qwen3.5", parser: "qwen3.5", mlx: true, grammarPrefix: `"<tool_call>" space "<function="`},
 		{name: "MLX explicit format", renderer: "qwen3.5", parser: "qwen3.5", mlx: true, format: `{"type":"object"}`},
 		{name: "explicit format", renderer: "qwen3.5", parser: "qwen3.5", format: `{"type":"object"}`},
 		{name: "unregistered rendered chat", renderer: "qwen4", parser: "qwen4"},

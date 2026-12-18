@@ -2,30 +2,134 @@ package gbnf
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
 
-const toolTextRun = "tool-text-run ::= [^<]*\n"
-
-// textBeforeSingleMarker keeps the ordinary-text loop shallow for layouts
-// with one call opener. A failed prefix returns directly to the text rule.
-func textBeforeSingleMarker(name, marker string) (string, error) {
-	if err := validateTextMarker(marker); err != nil {
+// textBeforeXMLCall leaves the tool tag available as prose until the model
+// begins a function header. Whitespace between the two tags is optional.
+func textBeforeXMLCall(name, trigger string) (string, error) {
+	if err := validateTextMarker(trigger); err != nil {
 		return "", err
 	}
+	marker := trigger + "<function="
 	var grammar strings.Builder
 	fmt.Fprintf(&grammar, "%s ::= [^<]* (\"\" | \"<\" %s-1)\n", name, name)
 	for i := 1; i < len(marker); i++ {
-		b := marker[i]
-		fmt.Fprintf(&grammar, "%s-%d ::= \"\" | [^<\\x%02x] %s | \"<\" %s-1",
-			name, i, b, name, name)
-		if i+1 < len(marker) {
-			fmt.Fprintf(&grammar, " | %q %s-%d", string(b), name, i+1)
+		// At the inner '<', a second tool opener can start. Keep any
+		// shorter matching prefix as a transition in the same text scan.
+		prefix := marker[:i]
+		nextBytes := []byte{'<'}
+		for j := 1; j <= i; j++ {
+			if strings.HasSuffix(prefix, marker[:j]) && !slices.Contains(nextBytes, marker[j]) {
+				nextBytes = append(nextBytes, marker[j])
+			}
+		}
+		excluded := markerClass(nextBytes)
+		if i == len(trigger) {
+			excluded += ` \t\r\n`
+		}
+		fmt.Fprintf(&grammar, "%s-%d ::= \"\" | [^%s] %s", name, i, excluded, name)
+		if i == len(trigger) {
+			fmt.Fprintf(&grammar, " | space-char %s-%d", name, i)
+		}
+		for _, b := range nextBytes {
+			next := min(i+1, len(marker))
+			for !strings.HasSuffix(prefix+string(b), marker[:next]) {
+				next--
+			}
+			if next == len(marker) {
+				continue
+			}
+			fmt.Fprintf(&grammar, " | %q %s-%d", string(b), name, next)
 		}
 		grammar.WriteByte('\n')
 	}
 	return grammar.String(), nil
+}
+
+// recursiveText uses right-recursive prefix rules so an ordinary
+// character always returns to the same matcher state. Complete blocked
+// markers must be matched by the enclosing rule. A nonempty end is consumed
+// here and is required.
+func recursiveText(name, end string, markers ...string) (string, error) {
+	all := markers
+	if end != "" {
+		all = slices.Concat(markers, []string{end})
+	}
+	chars := make(map[byte]struct{})
+	for _, marker := range all {
+		if err := validateTextMarker(marker); err != nil {
+			return "", err
+		}
+		for i := 1; i < len(marker); i++ {
+			chars[marker[i]] = struct{}{}
+		}
+	}
+	alphabet := slices.Sorted(maps.Keys(chars))
+	var grammar strings.Builder
+	prefix := name + "-lt"
+	fmt.Fprintf(&grammar, "%s ::= [^<] %s | \"<\" %s", name, name, prefix)
+	if end == "" {
+		grammar.WriteString(" | \"\"")
+	}
+	grammar.WriteByte('\n')
+	tails := make([]string, len(markers))
+	for i, marker := range markers {
+		tails[i] = marker[1:]
+	}
+	writeRecursiveText(&grammar, name, prefix, prefix, strings.TrimPrefix(end, "<"), end == "", alphabet, tails)
+	fmt.Fprintf(&grammar, "%s-safe-char ::= [^<%s] %s\n", name, markerClass(alphabet), name)
+	return grammar.String(), nil
+}
+
+func writeRecursiveText(grammar *strings.Builder, root, less, state, end string, optional bool, alphabet []byte, tails []string) {
+	children := make(map[byte][]string)
+	for _, tail := range tails {
+		children[tail[0]] = append(children[tail[0]], tail[1:])
+	}
+	if end != "" {
+		if _, ok := children[end[0]]; !ok {
+			children[end[0]] = nil
+		}
+	}
+	nextBytes := slices.Sorted(maps.Keys(children))
+	// Keep the common mismatch immediately after '<' on a direct transition.
+	// Deeper prefixes share a fallback so the compiler builds fewer masks.
+	if state == less {
+		fmt.Fprintf(grammar, "%s ::= [^<%s] %s", state, markerClass(nextBytes), root)
+	} else {
+		fmt.Fprintf(grammar, "%s ::= %s-safe-char", state, root)
+	}
+	fmt.Fprintf(grammar, " | \"<\" %s", less)
+	if optional {
+		grammar.WriteString(" | \"\"")
+	}
+	for _, b := range nextBytes {
+		if end == string(b) {
+			fmt.Fprintf(grammar, " | %q", string(b))
+		} else if !slices.Contains(children[b], "") {
+			fmt.Fprintf(grammar, " | %q %s-%02x", string(b), state, b)
+		}
+	}
+	if state != less {
+		other := slices.DeleteFunc(slices.Clone(alphabet), func(b byte) bool { return slices.Contains(nextBytes, b) })
+		if len(other) > 0 {
+			fmt.Fprintf(grammar, " | [%s] %s", markerClass(other), root)
+		}
+	}
+	grammar.WriteByte('\n')
+	for _, b := range nextBytes {
+		if end == string(b) || slices.Contains(children[b], "") {
+			continue
+		}
+		nextEnd := ""
+		if end != "" && end[0] == b {
+			nextEnd = end[1:]
+		}
+		writeRecursiveText(grammar, root, less, fmt.Sprintf("%s-%02x", state, b), nextEnd, optional, alphabet, children[b])
+	}
 }
 
 // toolText matches text split at '<'. Each chunk can end at the next '<' or
@@ -53,11 +157,8 @@ func toolText(name, end, invalidCharacters string, markers ...string) (string, e
 	slices.Sort(alphabet)
 
 	var grammar strings.Builder
-	run := "tool-text-run"
-	if invalidCharacters != "" {
-		run = name + "-run"
-		fmt.Fprintf(&grammar, "%s ::= [^<%s]*\n", run, invalidCharacters)
-	}
+	run := name + "-run"
+	fmt.Fprintf(&grammar, "%s ::= [^<%s]*\n", run, invalidCharacters)
 	fmt.Fprintf(&grammar, "%s ::= %s (%q %s-chunk)*", name, run, "<", name)
 	if end != "" {
 		fmt.Fprintf(&grammar, " %q", end)

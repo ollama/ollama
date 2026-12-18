@@ -146,29 +146,37 @@ func TestToolCallGrammarMasksMistakes(t *testing.T) {
 			f := pair.frames
 			valid := f.Open + "unlisted" + f.Arguments + f.Close
 			brokenValue := f.Open + "unlisted" + f.Arguments + "<parameter=x>hidden</tool_call></parameter>" + f.Close
+			literalThenCall := "The opener is " + f.Trigger + ". "
+			var keys string
 			if f.Style == "gemma" {
 				valid = f.Open + "unlisted{extra:{rows:[1,{flag:true}]},file.name:<|\"|>é<|\"|>}" + f.Close
 				brokenValue = f.Open + "unlisted{extra:{rows:[1,]}}" + f.Close
+				keys = f.Open + `unlisted{display name:"Ada",$filter:<|"|>active<|"|>,"a\u003cb":{nested key:true}}` + f.Close
 			}
-			vocab := newToolVocabulary(pair, valid+brokenValue)
+			vocab := newToolVocabulary(pair, valid+brokenValue+keys+literalThenCall)
 			compiler := toolTestCompiler(t, vocab)
 			source := pair.grammar(t, false)
 			partialTrigger := f.Trigger[:len(f.Trigger)-1]
 			for _, sample := range []string{
 				"plain answer", "<tool_cal", "<é<some markdown", valid,
 				"before" + valid + valid + "after", partialTrigger + valid + partialTrigger,
+				literalThenCall, literalThenCall + valid,
 			} {
 				if err := vocab.accept(compileToolTestMatcher(t, compiler, source), sample, true); err != nil {
 					t.Fatalf("valid format %q: %v", sample, err)
 				}
 			}
 			for _, sample := range []string{
-				f.Trigger + "wrong opener", partialTrigger + f.Trigger + "wrong opener",
+				f.Open + " wrong opener", partialTrigger + f.Open + " wrong opener",
 				valid[:len(valid)-len(f.Close)], brokenValue,
 			} {
 				requireToolMaskRejection(t, compiler, vocab, source, sample)
 			}
 			if f.Style == "qwen_xml" {
+				literalJSON := f.Trigger + ` {"example": "wire syntax"}`
+				if err := vocab.accept(compileToolTestMatcher(t, compiler, source), literalJSON, true); err != nil {
+					t.Fatalf("literal markup followed by a JSON example: %v", err)
+				}
 				prefix := f.Open + "unlisted" + f.Arguments + "<parameter="
 				for _, malformed := range []string{
 					"</tool_call>", "x>before<parameter=y>", "x>before<function=y>", "x>before\x01",
@@ -181,6 +189,9 @@ func TestToolCallGrammarMasksMistakes(t *testing.T) {
 				}
 			}
 			if f.Style == "gemma" {
+				if err := vocab.accept(compileToolTestMatcher(t, compiler, source), keys, true); err != nil {
+					t.Fatalf("required property keys: %v", err)
+				}
 				requireToolMaskRejection(t, compiler, vocab, source, f.Open+"unlisted({}"+f.Close)
 				thought := "reasoning " + f.Trigger + " must stay text" + f.ThinkingClose + valid
 				if err := vocab.accept(compileToolTestMatcher(t, compiler, pair.grammar(t, true)), thought, true); err != nil {

@@ -48,27 +48,41 @@ func TestGemmaToolDraftMasks(t *testing.T) {
 		{"initial thinking", "", "reasoning<channel|>then " + call + " after", true},
 		{"partial closing marker", "<chan", "nel|>after", true},
 		{"split tool opener", "<|tool_", "call>call:arbitrary{}<tool_call|>then", false},
+		{"near markers in text", "", "<|tool_caller> <channel_name> " + call, false},
+		{"near markers in string", "", gbnf.GemmaToolOpen + `arbitrary{x:<|"|><tool_caller> <|"|anything<|"|>}` + gbnf.GemmaToolClose, false},
 		{"successive calls", "before ", call + call + " after", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := pair.grammar(t, tc.thinking)
 			want := &grammar{m: compileToolTestMatcher(t, compiler, source)}
-			got := &grammar{m: compileToolTestMatcher(t, compiler, source), gemma: newGemmaGrammarCursor(tc.thinking)}
+			got := &grammar{m: compileToolTestMatcher(t, compiler, source)}
 			for _, id := range vocab.tokenize(tc.prefix) {
 				if errs := engine.accept([]*grammar{want, got}, []int32{id, id}); len(errs) != 0 {
 					t.Fatal(errs)
 				}
 			}
 			ids := append(vocab.tokenize(tc.proposal), vocab.eos)
-			plain := make([]int32, (len(ids)+1)*engine.words)
-			fast := slices.Clone(plain)
-			a, err := engine.fill(want, plain, ids)
-			if err != nil {
+			actual := make([]int32, (len(ids)+1)*engine.words)
+			if _, err := engine.fill(got, actual, ids); err != nil {
 				t.Fatal(err)
 			}
-			b, err := engine.fill(got, fast, ids)
-			if err != nil || a != b || !slices.Equal(plain, fast) {
-				t.Fatalf("optimized draft mask disagrees with the native walk: %v", err)
+			expected := make([]int32, engine.words)
+			for i, id := range ids {
+				if _, err := want.m.Fill(expected); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(expected, actual[i*engine.words:(i+1)*engine.words]) {
+					t.Fatalf("draft mask differs before token %d", i)
+				}
+				if err := want.m.Accept(id); err != nil {
+					t.Fatalf("grammar rejected draft token %d: %v", i, err)
+				}
+			}
+			if _, err := got.m.Fill(expected); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(expected, actual[:engine.words]) {
+				t.Fatal("draft masking did not roll back the matcher")
 			}
 		})
 	}

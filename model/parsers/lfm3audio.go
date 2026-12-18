@@ -36,7 +36,7 @@ func (p *LFM3AudioParser) PreservedTokens() []string {
 
 func (p *LFM3AudioParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.buf.Reset()
-	p.content = Qwen3CoderParser{}
+	p.content = Qwen3CoderParser{confirmToolStart: len(tools) > 0}
 	p.content.Init(tools, nil, nil)
 	p.filter = nil
 	switch {

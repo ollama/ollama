@@ -278,7 +278,7 @@ def preflight_model(ollama: Path, host: str, model: str, env: dict[str, str]) ->
 def run_case(
     client: str, scenario: str, ollama: Path, model: str, host: str,
     timeout: int, test_number: int, run_root: Path, request_logs: Path | None,
-    server_log_path: Path | None, catalog_seed: int,
+    server_log_path: Path | None, catalog_seed: int, pi_plugin: Path | None,
 ) -> bool:
     name = f"{client} / {scenario}"
     case_root = run_root / client / scenario
@@ -314,10 +314,14 @@ def run_case(
     (case_root / "expected-result.txt").write_text(expected + "\n", encoding="utf-8")
 
     extra = [value.format(prompt=prompt, workspace=workspace) for value in CLIENT_ARGS[client]]
+    env = client_env(home, host)
+    if pi_plugin is not None:
+        env.pop("PI_CODING_AGENT_DIR", None)
+        extra[:0] = ["-e", str(pi_plugin)]
     command = [str(ollama), "launch", client, "--model", model, "--yes", "--", *extra]
     print(f"# {name}: running", flush=True)
     returncode, timed_out, server_error = run_bounded(
-        command, workspace, client_env(home, host), case_root / "stdout.log",
+        command, workspace, env, case_root / "stdout.log",
         case_root / "stderr.log", timeout, server_log_path,
     )
 
@@ -425,6 +429,19 @@ def main() -> int:
     if not args.host and (args.server_log or args.request_logs):
         parser.error("--server-log and --request-logs require --host")
 
+    pi_plugin = None
+    if "pi" in clients:
+        agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent").expanduser()
+        for candidate in (
+            agent_dir / "npm/node_modules/@ollama/pi/index.ts",
+            agent_dir / "git/github.com/ollama/pi-ollama/index.ts",
+        ):
+            if candidate.is_file():
+                pi_plugin = candidate.resolve()
+                break
+        else:
+            parser.error("Pi workspace tests require the Ollama plugin. Run 'ollama launch pi' once to install it.")
+
     if args.server_log:
         args.server_log = args.server_log.expanduser().resolve()
         if not args.server_log.is_file():
@@ -505,6 +522,7 @@ def main() -> int:
                         client, scenario, ollama, args.model, host, args.timeout,
                         test_number, run_root, request_logs,
                         None if args.host else log_path, args.catalog_seed,
+                        pi_plugin if client == "pi" else None,
                     )
                     passed += int(ok)
                     failed += int(not ok)

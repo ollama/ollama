@@ -2,7 +2,6 @@ package server
 
 import (
 	"log/slog"
-	"strings"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/gbnf"
@@ -25,13 +24,13 @@ func prepareChatToolGrammar(m *Model, parser parsers.Parser, tools api.Tools, re
 	if frames == nil {
 		return ""
 	}
-	thinking, ok := parser.(interface{ ToolCallThinking() bool })
-	startsInThought := ok && thinking.ToolCallThinking()
-	if frames.ThinkingOpen != "" && startsInThought != strings.HasSuffix(prompt, frames.ThinkingOpen+"thought\n") {
-		// Truncation can leave a tool result without its opening assistant turn.
+	if frames.ThinkingOpen != "" {
+		if p, ok := parser.(interface{ ToolCallGrammar(string) string }); ok {
+			return p.ToolCallGrammar(prompt)
+		}
 		return ""
 	}
-	grammar, err := gbnf.ToolCallFormatGBNF(frames, startsInThought)
+	grammar, err := gbnf.ToolCallFormatGBNF(frames, false)
 	if err != nil {
 		slog.Debug("tool call format unavailable", "layout", layout, "error", err)
 		return ""
