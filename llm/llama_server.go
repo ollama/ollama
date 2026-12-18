@@ -470,11 +470,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
 
-	// Thread count — only pass if user explicitly set it.
-	// Default behavior: let llama-server auto-detect.
-	if launch.opts.NumThread > 0 {
-		params = append(params, "-t", strconv.Itoa(launch.opts.NumThread))
-	}
+	params = appendThreadArgs(params, launch.opts, runtime.NumCPU())
 
 	params = appendMainGPUArgs(params, launch.opts)
 
@@ -725,6 +721,24 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 	}
 
 	return params
+}
+
+// appendThreadArgs passes num_thread to llama-server only if the user set it.
+// By default llama-server picks the thread count itself. num_thread can come
+// from a single request, and llama-server starts that many threads, so a value
+// far above the CPU count stalls the load and can exhaust the host's thread
+// limit. Cap it at the number of CPUs.
+func appendThreadArgs(params []string, opts api.Options, numCPU int) []string {
+	if opts.NumThread <= 0 {
+		return params
+	}
+
+	threads := opts.NumThread
+	if numCPU > 0 && threads > numCPU {
+		slog.Warn("num_thread exceeds available CPUs, capping", "num_thread", threads, "cpus", numCPU)
+		threads = numCPU
+	}
+	return append(params, "-t", strconv.Itoa(threads))
 }
 
 func appendMainGPUArgs(params []string, opts api.Options) []string {
