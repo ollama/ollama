@@ -229,3 +229,61 @@ func TestInkling2StructuredGrammarFrames(t *testing.T) {
 		matcher.Close()
 	}
 }
+
+func TestNemoChonkStructuredGrammarFrames(t *testing.T) {
+	const (
+		thoughtOpen int32 = iota
+		thoughtClose
+		plain
+		jsonBody
+		eos
+	)
+	pieces := []string{"[THINK]", "[/THINK]", "plain text", `{"x":"[THINK]"}`, "</s>"}
+	path, err := mlx.LoadedLibraryPath()
+	if err != nil {
+		t.Skipf("native MLX payload is unavailable: %v", err)
+	}
+	compiler, err := xgrammar.New(filepath.Dir(path), pieces, len(pieces), []int32{eos}, 1, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("native xgrammar payload is unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiler.Close()
+	for _, tc := range []struct {
+		name     string
+		accepted []int32
+		rejected int32
+	}{
+		{name: "answer after thinking", accepted: []int32{thoughtOpen, plain, thoughtClose, jsonBody, eos}, rejected: -1},
+		{name: "answer without thinking", accepted: []int32{jsonBody, eos}, rejected: -1},
+		{name: "plain text outside thinking", rejected: plain},
+		{name: "plain text after thinking", accepted: []int32{thoughtOpen, plain, thoughtClose}, rejected: plain},
+	} {
+		p := parsers.ParserForName("nemochonk")
+		p.Init(nil, nil, nil)
+		frames := p.(interface {
+			StructuredOutputFrames(string) *model.StructuredOutputFrames
+		}).StructuredOutputFrames("")
+		format := requestGrammar(llm.CompletionRequest{Format: json.RawMessage(`"json"`), FormatFrames: frames, ThinkingClose: p.ThinkingClose()})
+		matcher, err := compiler.Compile(string(format))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, token := range tc.accepted {
+			if err := matcher.Accept(token); err != nil {
+				t.Errorf("%s rejected token %q: %v", tc.name, pieces[token], err)
+				break
+			}
+		}
+		if tc.rejected >= 0 {
+			if err := matcher.Accept(tc.rejected); err == nil {
+				t.Errorf("%s accepted token %q", tc.name, pieces[tc.rejected])
+			}
+		} else if !matcher.Terminated() {
+			t.Errorf("%s did not reach the stop token", tc.name)
+		}
+		matcher.Close()
+	}
+}

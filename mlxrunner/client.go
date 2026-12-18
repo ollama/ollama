@@ -206,7 +206,10 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 				elements = append(elements, `{"type":"optional","content":`+thought+`}`)
 			}
 		}
-		format = grammarSequence(append(elements, grammarLiteral(frames.ContentOpen), format)...)
+		if frames.ContentOpen != "" {
+			elements = append(elements, grammarLiteral(frames.ContentOpen))
+		}
+		format = grammarSequence(append(elements, format)...)
 	} else if len(req.ThinkingClose) > 0 {
 		excludes := make([]string, len(req.ThinkingClose))
 		closings := make([]string, len(req.ThinkingClose))
