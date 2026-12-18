@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
@@ -285,7 +286,8 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	for scanner.Scan() {
 		var raw CompletionResponse
 		if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
-			slog.Debug("mlx response parse error", "error", err, "line", string(scanner.Bytes()))
+			slog.Debug("mlx response parse error", "error", err)
+			logutil.Trace("mlx response parse error", "line", string(scanner.Bytes()))
 			continue
 		}
 

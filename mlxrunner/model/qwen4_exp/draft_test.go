@@ -90,7 +90,7 @@ func TestDraftTargetBorrowedTableAndHead(t *testing.T) {
 }
 
 // An 8-bit head drafts through a 4-bit affine copy close to it; any other head
-// is the draft's head as it is.
+// stays the target's, read through RawLogits.
 func TestDraftHead(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		const vocab, hidden = 64, 128
@@ -100,8 +100,8 @@ func TestDraftHead(t *testing.T) {
 		}
 		w := mlx.FromValues(values, vocab, hidden).AsType(mlx.DTypeBFloat16)
 		for _, head := range []nn.LinearLayer{nn.NewLinear(w, nil), nn.NewQuantizedLinear(w, nil, 64, 4, "affine")} {
-			if got := (&Model{LMHead: head}).DraftHead(); got != head {
-				t.Fatalf("DraftHead replaced a %T head", head)
+			if got := (&Model{LMHead: head}).DraftHead(); got != nil {
+				t.Fatalf("DraftHead of a %T head = %T, want nil", head, got)
 			}
 		}
 

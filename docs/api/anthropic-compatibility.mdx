@@ -1,5 +1,6 @@
 ---
 title: Anthropic compatibility
+sidebarTitle: Overview
 ---
 
 Connect Anthropic clients and tools such as Claude Code to Ollama. Ollama supports a subset of the [Anthropic Messages API](https://platform.claude.com/docs/en/api/http/messages/create).
@@ -330,7 +331,9 @@ See the [Claude Code guide](/integrations/claude-code) for Ollama Launch and [di
 - [x] `ping`
 - [x] `error`
 
-Use `/api/show` to discover a model's supported thinking values and default. `thinking.type: "enabled"` and `"disabled"` act as explicit on/off controls. Models that cannot disable thinking use their lowest supported level for `"disabled"`. When a model uses its metadata to resolve named levels, supported `output_config.effort` names are applied exactly and unsupported names resolve to the model default. Models without metadata keep the existing compatibility behavior, which trims and lowercases effort names and maps `"xhigh"` to `"high"`.
+Errors before streaming begins return an HTTP error. The local server can send an `error` event after streaming begins.
+
+Use `/api/show` to discover a model's supported thinking values and default. `thinking.type: "enabled"` and `"disabled"` act as explicit on/off controls. Models that cannot disable thinking use their lowest supported level for `"disabled"`. With `enabled`, the local server honors `output_config.effort` if the model supports that effort and it keeps thinking on. With `disabled`, the local server applies the model's disabled thinking behavior regardless of `output_config.effort`. When a model uses its metadata to resolve named levels, supported `output_config.effort` names are applied exactly and unsupported names resolve to the model default. Models without metadata keep the existing compatibility behavior, which trims and lowercases effort names and maps `"xhigh"` to `"high"`.
 
 ## Models
 
@@ -394,7 +397,6 @@ The following Anthropic API features are not currently supported:
 | Batches API | `/v1/messages/batches` for async batch processing |
 | Citations | `citations` content blocks |
 | PDF support | `document` content blocks with PDF files |
-| Server-sent errors | `error` events during streaming (errors return HTTP status) |
 
 ### Partial support
 

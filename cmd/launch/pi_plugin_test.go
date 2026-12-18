@@ -232,6 +232,9 @@ func TestPiNativePluginSetup(t *testing.T) {
 		{"local file package", map[string]any{"packages": []string{entry}}, nil},
 		{"disabled package", map[string]any{"packages": []any{map[string]any{"source": plugin, "extensions": []string{}}}}, nil},
 		{"disabled missing checkout", map[string]any{"packages": []any{map[string]any{"source": "git:github:ollama/pi-ollama@release", "autoload": false}}}, nil},
+		{"existing unpinned Git", map[string]any{"packages": []string{piPluginGit}}, nil},
+		{"existing pinned npm", map[string]any{"packages": []string{piPluginNPM + "@0.2.0"}}, nil},
+		{"existing unpinned npm", map[string]any{"packages": []string{piPluginNPM}}, nil},
 		{"explicit extension", map[string]any{}, []string{"-e", entry}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -243,7 +246,11 @@ func TestPiNativePluginSetup(t *testing.T) {
 			if err := os.WriteFile(path, data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := configurePi(bin, IntegrationLaunchRequest{ConfigureOnly: true, ExtraArgs: tc.args}, true); err != nil {
+			// A redundant install must fail, even when a configured copy is not on disk.
+			t.Setenv("npm_config_offline", "true")
+			t.Setenv("npm_config_cache", t.TempDir())
+			t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+			if err := configurePi(bin, IntegrationLaunchRequest{ConfigureOnly: true, ExtraArgs: tc.args}, false); err != nil {
 				t.Fatal(err)
 			}
 			if after, err := os.ReadFile(path); err != nil || string(after) != string(data) {
@@ -252,7 +259,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 		})
 	}
 	path := filepath.Join(agent, "settings.json")
-	t.Run("install without Git", func(t *testing.T) {
+	t.Run("Pi installed without npm or Git", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("uses a POSIX PATH with only Node")
 		}
@@ -269,9 +276,9 @@ func TestPiNativePluginSetup(t *testing.T) {
 		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		const want = "Pi setup failed: Ollama needs Git to install the Pi plugin.\nInstall Git. Then run:\n  ollama launch pi"
+		const want = "Pi setup failed: npm was not found on PATH. Install Node.js LTS (includes npm) from https://nodejs.org/, then rerun `ollama launch pi`."
 		if err := configurePi(bin, IntegrationLaunchRequest{}, false); err == nil || err.Error() != want {
-			t.Fatalf("expected missing-Git guidance, got %v", err)
+			t.Fatalf("expected Node.js installation guidance, got %v", err)
 		}
 		if after, err := os.ReadFile(path); err != nil || string(after) != original {
 			t.Fatalf("Pi settings changed: %s (%v)", after, err)
@@ -338,9 +345,26 @@ func TestPiNativePluginSetup(t *testing.T) {
 			t.Fatalf("read settings: %s (%v)", data, err)
 		}
 		if settings.DefaultProvider != "ollama" || settings.DefaultModel != "cloud/fixture" || settings.Theme != "light" ||
-			!slices.Equal(settings.Packages, []string{piOllamaSource + "@release"}) ||
+			!slices.Equal(settings.Packages, []string{piPluginGit + "@release"}) ||
 			!slices.Equal(settings.EnabledModels, []string{"other/old", "ollama/cloud/fixture"}) {
 			t.Fatalf("unexpected saved settings: %s", data)
+		}
+	})
+	t.Run("offline configuration defers installing a missing plugin", func(t *testing.T) {
+		if err := os.WriteFile(path, []byte(`{"theme":"light"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := configurePi(bin, IntegrationLaunchRequest{ConfigureOnly: true, ModelOverride: "local:latest"}, true); err != nil {
+			t.Fatal(err)
+		}
+		var settings struct {
+			DefaultModel string
+			Packages     []string
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(data, &settings) != nil ||
+			settings.DefaultModel != "local:latest" || len(settings.Packages) != 0 {
+			t.Fatalf("offline setup should save the model and leave package setup to the next online launch: %s (%v)", data, err)
 		}
 	})
 	t.Run("malformed settings are preserved", func(t *testing.T) {
@@ -412,8 +436,12 @@ func TestPiNativePluginSetup(t *testing.T) {
 			}
 		}
 	})
-	t.Run("install in an existing custom profile", func(t *testing.T) {
-		if _, err := exec.LookPath("git"); err != nil {
+	t.Run("npm exits successfully without installing the plugin", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("uses a POSIX Git wrapper")
+		}
+		git, err := exec.LookPath("git")
+		if err != nil {
 			t.Skip("requires Git")
 		}
 		for _, args := range [][]string{
@@ -427,11 +455,42 @@ func TestPiNativePluginSetup(t *testing.T) {
 				t.Fatalf("git %s: %s (%v)", args[0], out, err)
 			}
 		}
+		// Check that setup requests the production pin, then use the fixture commit.
+		binDir := t.TempDir()
+		_, pin, _ := strings.Cut(piPluginGitFallback, "@")
+		npm, err := exec.LookPath("npm")
+		if err != nil {
+			t.Skip("requires npm")
+		}
+		npmLog := filepath.Join(binDir, "npm-install.log")
+		npmWrapper := fmt.Sprintf(`#!/bin/sh
+case "$1:$2" in
+  install:@ollama/pi|install:@ollama/pi@*)
+    echo "npm plugin install" >> %q
+    exit 0
+    ;;
+esac
+exec %q "$@"
+`, npmLog, npm)
+		if err := os.WriteFile(filepath.Join(binDir, "npm"), []byte(npmWrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wrapper := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "checkout" ] && [ "$2" = %q ]; then
+    exec %q checkout release
+fi
+exec %q "$@"
+`, pin, git, git)
+		if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		t.Setenv("GIT_CONFIG_COUNT", "1")
 		t.Setenv("GIT_CONFIG_KEY_0", "url."+filepath.ToSlash(plugin)+".insteadOf")
 		t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/ollama/pi-ollama")
 		t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 		t.Setenv("npm_config_offline", "true")
+		t.Setenv("npm_config_cache", t.TempDir())
 		const custom = `{"theme":"light","extensions":["./my-extension.ts"]}`
 		if err := os.WriteFile(path, []byte(custom), 0o600); err != nil {
 			t.Fatal(err)
@@ -446,9 +505,84 @@ func TestPiNativePluginSetup(t *testing.T) {
 		if _, err := os.Stat(cached); err != nil {
 			t.Fatalf("Pi did not install the plugin: %v", err)
 		}
+		if _, err := preparePi(IntegrationLaunchRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		var settings struct {
+			Theme                string
+			Extensions, Packages []string
+		}
 		data, err := os.ReadFile(path)
-		if err != nil || !strings.Contains(string(data), "my-extension.ts") || !strings.Contains(string(data), "light") {
-			t.Fatalf("existing configuration lost: %s (%v)", data, err)
+		if err != nil || json.Unmarshal(data, &settings) != nil || settings.Theme != "light" ||
+			!slices.Equal(settings.Extensions, []string{"./my-extension.ts"}) ||
+			!slices.Equal(settings.Packages, []string{piPluginGitFallback}) {
+			t.Fatalf("unexpected settings after fallback and relaunch: %s (%v)", data, err)
+		}
+		if calls, err := os.ReadFile(npmLog); err != nil || string(calls) != "npm plugin install\n" {
+			t.Fatalf("expected one npm install attempt, got %q (%v)", calls, err)
+		}
+	})
+	t.Run("Git fallback does not prompt on HTTP 401", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("uses POSIX npm and askpass wrappers")
+		}
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("requires Git")
+		}
+		requests := make(chan struct{}, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case requests <- struct{}{}:
+			default:
+			}
+			w.Header().Set("WWW-Authenticate", `Basic realm="fixture"`)
+			http.Error(w, "authorization required", http.StatusUnauthorized)
+		}))
+		defer server.Close()
+		binDir := t.TempDir()
+		askpassLog := filepath.Join(binDir, "askpass.log")
+		askpass := fmt.Sprintf("#!/bin/sh\necho asked > %q\nexit 1\n", askpassLog)
+		askpassPath := filepath.Join(binDir, "askpass")
+		for name, script := range map[string]string{
+			askpassPath:                  askpass,
+			filepath.Join(binDir, "npm"): "#!/bin/sh\necho fixture npm install failed >&2\nexit 1\n",
+		} {
+			if err := os.WriteFile(name, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+		t.Setenv("GIT_CONFIG_COUNT", "1")
+		t.Setenv("GIT_CONFIG_KEY_0", "url."+server.URL+"/pi-ollama.insteadOf")
+		t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/ollama/pi-ollama")
+		t.Setenv("GIT_ALLOW_PROTOCOL", "http")
+		t.Setenv("GIT_TERMINAL_PROMPT", "1")
+		t.Setenv("GIT_ASKPASS", askpassPath)
+		freshAgent := t.TempDir()
+		t.Setenv("PI_CODING_AGENT_DIR", freshAgent)
+		path := filepath.Join(freshAgent, "settings.json")
+		const original = `{"theme":"light"}`
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := configurePi(bin, IntegrationLaunchRequest{}, false)
+		select {
+		case <-requests:
+		default:
+			t.Fatal("Git did not reach the HTTP 401 fixture")
+		}
+		if _, statErr := os.Stat(askpassLog); !os.IsNotExist(statErr) {
+			t.Fatalf("Git unexpectedly ran the askpass program: %v", statErr)
+		}
+		if err == nil || !strings.Contains(err.Error(), "fixture npm install failed") ||
+			!strings.Contains(err.Error(), "Git fallback failed") ||
+			!strings.Contains(err.Error(), "terminal prompts disabled") {
+			t.Fatalf("expected both install errors and no prompt, got %v", err)
+		}
+		if after, err := os.ReadFile(path); err != nil || string(after) != original {
+			t.Fatalf("Pi settings changed: %s (%v)", after, err)
 		}
 	})
 }

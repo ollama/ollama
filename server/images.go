@@ -509,6 +509,12 @@ func (m *Model) modelFamilyCapabilities(capabilities []model.Capability) []model
 }
 
 func (m *Model) filterUnsupportedCapabilities(capabilities []model.Capability, modelArch string) []model.Capability {
+	// MolmoWeb2 emits fixed browser actions as text, not caller-defined tools.
+	if m.Config.Renderer == "molmoweb2" {
+		capabilities = slices.DeleteFunc(capabilities, func(c model.Capability) bool {
+			return c == model.CapabilityTools || c == model.CapabilityThinking
+		})
+	}
 	if m.metadata.String("decision.type") != "" {
 		capabilities = slices.DeleteFunc(capabilities, func(c model.Capability) bool {
 			return c == model.CapabilityCompletion || c == model.CapabilityInsert ||
@@ -994,7 +1000,7 @@ func PruneLayers() error {
 
 	blobs, err := os.ReadDir(p)
 	if err != nil {
-		slog.Info(fmt.Sprintf("couldn't read dir '%s': %v", p, err))
+		slog.Info("couldn't read dir", "path", p, "error", err)
 		return err
 	}
 
@@ -1034,7 +1040,7 @@ func PruneLayers() error {
 
 	removed, err := manifest.RemoveUnreferencedBlobs(candidates...)
 	if err != nil {
-		slog.Error(fmt.Sprintf("couldn't remove unused layers: %v", err))
+		slog.Error("couldn't remove unused layers", "error", err)
 		return nil
 	}
 	pruneGGUFMetadata()
@@ -1104,7 +1110,7 @@ func PushModel(ctx context.Context, name string, regOpts *registryOptions, fn fu
 
 	for _, layer := range layers {
 		if err := uploadBlob(ctx, n, layer, regOpts, fn); err != nil {
-			slog.Info(fmt.Sprintf("error uploading blob: %v", err))
+			slog.Info("error uploading blob", "error", err)
 			return err
 		}
 	}
@@ -1304,7 +1310,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 					return err
 				}
 				if err := os.Remove(fp); err != nil {
-					slog.Info(fmt.Sprintf("couldn't remove file with digest mismatch '%s': %v", fp, err))
+					slog.Info("couldn't remove file with digest mismatch", "path", fp, "error", err)
 				}
 				removeGGUFMetadata(layer.Digest)
 			}
@@ -1694,7 +1700,7 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 		resp, err := makeRequest(ctx, method, requestURL, headers, body, regOpts)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
-				slog.Info(fmt.Sprintf("request failed: %v", err))
+				slog.Info("request failed", "error", err)
 			}
 
 			return nil, err

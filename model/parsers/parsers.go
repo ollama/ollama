@@ -66,6 +66,8 @@ func ParserForName(name string) Parser {
 		p = &Qwen35Parser{closedThinkPrefill: true}
 	case "ornith":
 		p = &Qwen35Parser{}
+	case "molmoweb2":
+		return &molmoWeb2Parser{}
 	case "qwen3-coder":
 		p = &Qwen3CoderParser{}
 	case "qwen3-vl-instruct":
@@ -126,6 +128,13 @@ func ParserForName(name string) Parser {
 		return nil
 	}
 	return p
+}
+
+// MolmoWeb2's agent reads browser actions directly from message content.
+type molmoWeb2Parser struct{ PassthroughParser }
+
+func (*molmoWeb2Parser) PreservedTokens() []string {
+	return []string{toolOpenTag, toolCloseTag}
 }
 
 type PassthroughParser struct{}

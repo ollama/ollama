@@ -22,9 +22,12 @@ import (
 type Pi struct{}
 
 const (
-	piNpmPackage   = "@earendil-works/pi-coding-agent"
-	piMinVersion   = "1.5.2"
-	piOllamaSource = "git:github.com/ollama/pi-ollama"
+	piNpmPackage = "@earendil-works/pi-coding-agent"
+	piMinVersion = "1.5.2"
+	piPluginNPM  = "npm:@ollama/pi"
+	piPluginGit  = "git:github.com/ollama/pi-ollama"
+	// Match the source of the first public npm release.
+	piPluginGitFallback = piPluginGit + "@2964c03d8aadc5a8702b2b403e90953d6d499248"
 )
 
 func (p *Pi) String() string { return "Pi" }
@@ -64,7 +67,7 @@ func preparePi(req IntegrationLaunchRequest) (string, error) {
 	return bin, nil
 }
 
-// Recognize the source Launch installs even when its checkout is missing.
+// Recognize either source Launch installs even when it is missing locally.
 // Pi handles other source formats, manual extensions and project trust.
 func piPluginDeclared() bool {
 	dir := os.Getenv("PI_CODING_AGENT_DIR")
@@ -84,8 +87,12 @@ func piPluginDeclared() bool {
 		if filtered, ok := pkg.(map[string]any); ok {
 			pkg = filtered["source"]
 		}
-		if source, ok := pkg.(string); ok && (source == piOllamaSource || strings.HasPrefix(source, piOllamaSource+"@")) {
-			return true
+		if source, ok := pkg.(string); ok {
+			for _, managed := range []string{piPluginNPM, piPluginGit} {
+				if source == managed || strings.HasPrefix(source, managed+"@") {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -146,7 +153,8 @@ func configurePi(bin string, req IntegrationLaunchRequest, offline bool) error {
 	}
 	input, err := json.Marshal(map[string]any{
 		"cwd": cwd, "agentDir": os.Getenv("PI_CODING_AGENT_DIR"), "args": req.ExtraArgs,
-		"offline": offline, "configureOnly": req.ConfigureOnly, "model": strings.TrimPrefix(model, "ollama/"), "plugin": piOllamaSource,
+		"offline": offline, "configureOnly": req.ConfigureOnly, "model": strings.TrimPrefix(model, "ollama/"),
+		"npmSource": piPluginNPM, "gitFallback": piPluginGitFallback,
 	})
 	if err != nil {
 		return err
@@ -155,7 +163,9 @@ func configurePi(bin string, req IntegrationLaunchRequest, offline bool) error {
 	// the real profile without running user extensions or starting a session.
 	cmd := exec.Command(bin, "--no-extensions", "--no-approve", "--no-mcp", "-e", probe, "--help")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+dir, "PI_OFFLINE=1")
+	// Plugin setup uses a public Git repository and cannot answer credential prompts.
+	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+dir, "PI_OFFLINE=1",
+		"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "GCM_INTERACTIVE=never")
 	cmd.Stdin = bytes.NewReader(input)
 	if err := runPiSetupCommand(cmd, "ollama-pi-ready"); err != nil {
 		return fmt.Errorf("Pi setup failed: %w", err)
@@ -169,7 +179,7 @@ func ensurePiInstalled() (string, error) {
 	}
 
 	if _, err := exec.LookPath("npm"); err != nil {
-		return "", fmt.Errorf("pi is not installed and required dependencies are missing\n\nInstall the following first:\n  npm (Node.js): https://nodejs.org/\n\nThen re-run:\n  ollama launch pi")
+		return "", fmt.Errorf("Pi is not installed and npm was not found on PATH.\nInstall Node.js LTS (includes npm) from https://nodejs.org/, then rerun `ollama launch pi`.")
 	}
 
 	ok, err := ConfirmPrompt("Install Pi with npm?")
