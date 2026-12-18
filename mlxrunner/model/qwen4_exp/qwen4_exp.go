@@ -418,11 +418,12 @@ func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array { return m.LMHead.Forwar
 
 // DraftHead is a 4-bit copy of the 8-bit head for a block draft: drafting
 // reads half the head bytes, and the target's own head still decides every
-// committed token. Other heads are shared as they are.
+// committed token. Other heads return nil, and the draft reads the target's
+// own head through RawLogits so the head is held once.
 func (m *Model) DraftHead() nn.LinearLayer {
 	q, ok := m.LMHead.(*nn.QuantizedLinear)
 	if !ok || q.Bits != 8 {
-		return m.LMHead
+		return nil
 	}
 	w := mlx.Dequantize(q.Weight, q.Scales, q.QBiases, q.GroupSize, q.Bits, q.Mode, q.GlobalScale).AsType(mlx.DTypeBFloat16)
 	return nn.NewQuantizedLinear(w, nil, 64, 4, "affine")
@@ -502,9 +503,9 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope 
 	} else {
 		branch = l.Attention.Forward(branch, b, c, side, rope, cfg)
 	}
-	x = l.AttentionConnection.Inject(state, branch, cfg)
+	x, normed := l.AttentionConnection.InjectNorm(state, branch, l.MLPConnection.Norm, cfg)
 
-	branch, state = l.MLPConnection.Prepare(x, cfg)
+	branch, state = l.MLPConnection.PrepareNormed(x, normed, cfg)
 	branch = l.MoE.Forward(branch, cfg)
 	return l.MLPConnection.Inject(state, branch, cfg), input
 }

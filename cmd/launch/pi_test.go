@@ -86,6 +86,16 @@ if [ "$1" = "--no-extensions" ]; then echo ollama-pi-ready; fi
 		t.Cleanup(func() { DefaultConfirmPrompt = oldConfirm })
 	}
 
+	t.Run("Pi missing without npm or Git", func(t *testing.T) {
+		root := t.TempDir()
+		setTestHome(t, root)
+		t.Setenv("PATH", root)
+		const want = "Pi is not installed and npm was not found on PATH.\nInstall Node.js LTS (includes npm) from https://nodejs.org/, then rerun `ollama launch pi`."
+		if err := (&Pi{}).Run("", nil, nil); err == nil || err.Error() != want {
+			t.Fatalf("expected Node.js installation guidance, got %v", err)
+		}
+	})
+
 	t.Run("Pi missing and user accepts install", func(t *testing.T) {
 		root := t.TempDir()
 		setTestHome(t, root)
