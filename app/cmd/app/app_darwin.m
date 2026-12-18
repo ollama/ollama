@@ -137,6 +137,7 @@ static NSImage *ollamaApplicationIcon(void) {
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification {
+    watchNotices();
     // Register for system shutdown/restart notification so we can allow termination
     [[[NSWorkspace sharedWorkspace] notificationCenter]
         addObserver:self
@@ -286,6 +287,17 @@ static NSImage *ollamaApplicationIcon(void) {
     // View: what the chat shows. The page ticks Show Thinking.
     NSMenuItem *viewMenuItem = [[NSMenuItem alloc] init];
     NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *sidebarItem = [[NSMenuItem alloc] initWithTitle:@"Sidebar"
+                                                        action:@selector(toggleSidebar)
+                                                 keyEquivalent:@"b"];
+    [sidebarItem setTarget:self];
+    [viewMenu addItem:sidebarItem];
+    NSMenuItem *changesItem = [[NSMenuItem alloc] initWithTitle:@"Changes"
+                                                        action:@selector(toggleChanges)
+                                                 keyEquivalent:@"D"];
+    [changesItem setTarget:self];
+    [viewMenu addItem:changesItem];
+    [viewMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *thinkingItem = [[NSMenuItem alloc] initWithTitle:@"Show Thinking"
                                                          action:@selector(toggleThinking)
                                                   keyEquivalent:@""];
@@ -316,6 +328,11 @@ static NSImage *ollamaApplicationIcon(void) {
     [helpMenu addItemWithTitle:[NSString stringWithFormat:@"%@ Help", appName]
                         action:@selector(openHelp:)
                  keyEquivalent:@"?"];
+    NSMenuItem *keysItem = [[NSMenuItem alloc] initWithTitle:@"Hotkeys"
+                                                     action:@selector(toggleKeys)
+                                              keyEquivalent:@"/"];
+    [keysItem setTarget:self];
+    [helpMenu addItem:keysItem];
     [helpMenuItem setSubmenu:helpMenu];
     [mainMenu addItem:helpMenuItem];
     [NSApp setHelpMenu:helpMenu];
@@ -373,6 +390,18 @@ static NSImage *ollamaApplicationIcon(void) {
 
 - (void)toggleThinking {
     toggleView("thinking");
+}
+
+- (void)toggleSidebar {
+    toggleView("sidebar");
+}
+
+- (void)toggleChanges {
+    toggleView("changes");
+}
+
+- (void)toggleKeys {
+    toggleView("keys");
 }
 
 - (void)openUI {

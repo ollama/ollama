@@ -92,7 +92,8 @@ func TestProblemOf(t *testing.T) {
 		{"402 this model is not included in your free usage, add usage credits or subscribe and save up to 66%: https://ollama.com/plans", &Problem{Kind: "plan", Upgrade: true}},
 		{"your subscription payment is past due. update your payment method: https://ollama.com/settings/billing", &Problem{Kind: "billing"}},
 		{"401 unauthorized", &Problem{Kind: "signin"}},
-		{`model "fake" not found`, nil},
+		{`404 Not Found: model "fake" not found`, &Problem{Kind: "missing"}},
+		{"dial tcp 127.0.0.1:11434: connect: connection refused", &Problem{Kind: "server"}},
 		{"took 401ms", nil},
 	} {
 		got := ProblemOf(tt.message)

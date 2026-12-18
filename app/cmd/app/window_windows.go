@@ -110,6 +110,20 @@ func sendToPage(event json.RawMessage) {
 // desktopApps is nil: Claude Desktop and ChatGPT aren't connected on Windows.
 func desktopApps() ui.Apps { return nil }
 
+// notify shows a notification about a chat, from the tray, unless the person
+// is looking at the window.
+func notify(n ui.Notice) {
+	thread.mu.Lock()
+	hwnd := thread.hwnd
+	thread.mu.Unlock()
+	if front, _, _ := procGetForegroundWindow.Call(); hwnd != 0 && front == uintptr(hwnd) {
+		return
+	}
+	if t := app.tray.Load(); t != nil {
+		t.Notify(n.Title, n.Body, func() { openUI("/c/" + n.Chat) })
+	}
+}
+
 // installUpdate installs the downloaded update, as the tray's menu does.
 func installUpdate() {
 	app.DoUpdate()
@@ -1196,6 +1210,7 @@ var (
 	procGetClientRect                = user32.NewProc("GetClientRect")
 	procSetWindowPos                 = user32.NewProc("SetWindowPos")
 	procSetForegroundWindow          = user32.NewProc("SetForegroundWindow")
+	procGetForegroundWindow          = user32.NewProc("GetForegroundWindow")
 	procIsIconic                     = user32.NewProc("IsIconic")
 	procIsZoomed                     = user32.NewProc("IsZoomed")
 	procLoadCursorW                  = user32.NewProc("LoadCursorW")

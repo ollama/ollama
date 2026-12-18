@@ -1,0 +1,464 @@
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type RefObject,
+} from "react";
+import { windows } from "./bridge";
+import { ChatMenu, RenameBox } from "./ChatTitle";
+import { named } from "./Keys";
+import { Layer, Panel, Row as Item } from "./Menu";
+import { useStretch } from "./motion";
+import {
+  listed,
+  openChat,
+  search as setSearch,
+  show,
+  sidebarSize,
+  sizeSidebar,
+  toggleSidebar,
+  unread,
+  useStore,
+} from "./store";
+import type { Summary } from "./types";
+import { Avatar, Icon, drag, usePlace } from "./ui";
+
+// toolsWidth is what the sidebar's top needs from its first button on: three
+// there, and two at its end.
+export const toolsWidth = 158;
+
+// few is how many chats show until the person asks for all of them.
+const few = 40;
+
+// Sidebar is the list of chats, the latest first, with the person at the
+// foot, in a column at the window's left, around its buttons. Where
+// there's no room beside the chat it opens over it, and goes as they pick.
+// It fades where it is, and the chat makes the room: sliding, its edge and
+// its search button would cross the window's buttons, which stay put. In a
+// narrow window, over the chat, it's quicker, so their words don't mix.
+export function Sidebar() {
+  const open = useStore((s) => s.sidebar);
+  const width = useStore((s) => s.sidebarWidth);
+  const chats = useStore((s) => s.chats);
+  const search = useStore((s) => s.search);
+  const page = useStore((s) => s.page);
+  const selected = useStore((s) =>
+    s.page === "chat" ? s.open?.chat.id : undefined,
+  );
+  const keys = useHeld();
+  const list = useRef<HTMLDivElement>(null);
+  const selection = useRef<HTMLDivElement>(null);
+  const searched = useRef(search);
+  const found = listed({ chats, search });
+  const [all, setAll] = useState(false);
+  const some = all || search ? found : found.slice(0, few);
+  useListMotion(list, searched.current !== search);
+  useStretch(selection, () =>
+    list.current?.querySelector<HTMLElement>(`[data-row="${selected}"]`),
+  );
+  searched.current = search;
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => {
+      const t = e.target as HTMLElement;
+      if (over() && !t.closest("[data-sidebar], [data-toolbar], [data-layer]"))
+        toggleSidebar();
+    };
+    window.addEventListener("pointerdown", away);
+    return () => window.removeEventListener("pointerdown", away);
+  }, [open]);
+
+  return (
+    <aside
+      data-sidebar
+      aria-label="Sidebar"
+      inert={!open}
+      style={{ width, minWidth: `calc(var(--tools) + ${toolsWidth}px)` }}
+      className={`absolute inset-y-0 left-0 z-[32] flex flex-col border-r border-line bg-page ease-out ${open ? "transition-[opacity,translate] delay-50 duration-200 max-[700px]:delay-0 max-[700px]:duration-100" : "invisible -translate-x-3 opacity-0 transition-[opacity,translate,visibility] duration-120"}`}
+    >
+      <div className="relative h-[calc(var(--row)+22px)] shrink-0" {...drag}>
+        <button
+          type="button"
+          title={`Search (${named("⌘K")})`}
+          aria-label="Search"
+          aria-expanded={search !== null}
+          // The box keeps the cursor, so this puts it away.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setSearch(search === null ? "" : null)}
+          className={`absolute right-[38px] bottom-2 grid size-7 place-items-center rounded-[8px] hover:bg-glass-hover hover:text-ink ${search === null ? "text-text2" : "bg-glass-hover text-ink"}`}
+        >
+          <Icon name="magnifyingglass" size={14} weight="medium" />
+        </button>
+      </div>
+      <Search query={search} />
+      <div
+        ref={list}
+        className="relative flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2.5 pt-2 pb-2"
+      >
+        <div
+          ref={selection}
+          className="pointer-events-none absolute inset-x-2.5 top-0 rounded-[10px] bg-glass-active"
+        />
+        {some.map((chat, i) => (
+          <Row
+            key={chat.id}
+            chat={chat}
+            shortcut={keys && i < 9 ? i + 1 : undefined}
+            selected={chat.id === selected}
+          />
+        ))}
+        {some.length < found.length && (
+          <button
+            type="button"
+            data-row="all"
+            onClick={() => setAll(true)}
+            className="relative flex h-8 shrink-0 items-center rounded-[10px] px-2.5 text-left text-[13.5px] text-muted hover:bg-glass-hover"
+          >
+            Show all
+          </button>
+        )}
+        {found.length === 0 && (
+          <div className="px-2.5 py-1.5 text-[13px] leading-[18px] text-muted">
+            {search ? "Nothing found" : "Your chats show here."}
+          </div>
+        )}
+      </div>
+      <div className="p-2.5 pt-1">
+        <Account active={page !== "chat"} />
+      </div>
+      <Edge />
+    </aside>
+  );
+}
+
+// Account is the person at the sidebar's foot: their picture, or their
+// initial, their name and their plan while they're signed in to ollama.com,
+// and a gear while they aren't. It opens a menu of Settings, where their
+// account is, and Apps. Until the app has heard who's signed in, it shows as
+// if someone is, so it doesn't flicker.
+function Account({ active }: { active: boolean }) {
+  const account = useStore((s) => s.account);
+  const user = useStore((s) => s.app?.user);
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  usePlace(menu, () => button.current, "above start", open);
+  const signedIn = account?.signedIn ?? true;
+  const name = user?.firstName || user?.name || account?.name;
+  const plan = account?.signedIn ? account.plan : "";
+  const go = (page: "settings" | "apps") => () => {
+    setOpen(false);
+    show(page);
+  };
+  return (
+    <>
+      <button
+        ref={button}
+        type="button"
+        aria-label="Account"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className={`flex h-9 w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13.5px] ${active || open ? "bg-glass-active" : "hover:bg-glass-hover"}`}
+      >
+        {signedIn ? (
+          <Avatar src={account?.avatar} name={name} size={24} />
+        ) : (
+          <span className="grid size-6 place-items-center text-muted">
+            <Icon name="gearshape" size={16} />
+          </span>
+        )}
+        <span className="truncate">
+          {signedIn && name ? name : "Settings"}
+          {plan && <span className="text-muted capitalize"> · {plan}</span>}
+        </span>
+      </button>
+      {open && (
+        <Layer onClose={() => setOpen(false)}>
+          <Panel ref={menu} className="w-[220px]">
+            <Item
+              icon="gearshape"
+              label="Settings"
+              hotkey={named("⌘,")}
+              onClick={go("settings")}
+            />
+            <Item icon="square.grid.2x2" label="Apps" onClick={go("apps")} />
+          </Panel>
+        </Layer>
+      )}
+    </>
+  );
+}
+
+// over says the sidebar is open over the chat, for want of room beside it.
+const over = () => !!document.querySelector("[data-over]");
+
+// pick opens a chat from the list.
+function pick(id: string) {
+  openChat(id);
+  if (over()) toggleSidebar();
+}
+
+// Edge is the sidebar's right edge, which the person drags to make it wider
+// or narrower. Dragged far enough in, it closes; a double-click makes it its
+// usual width.
+function Edge() {
+  const resizing = (on: boolean) =>
+    document.documentElement.toggleAttribute("data-resizing", on);
+  const to = (e: { clientX: number; currentTarget: Element }) =>
+    e.clientX - e.currentTarget.parentElement!.getBoundingClientRect().left;
+  return (
+    <div
+      className="absolute inset-y-0 -right-1 w-2 cursor-col-resize touch-none"
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        resizing(true);
+      }}
+      onPointerMove={(e) => e.buttons && sizeSidebar(to(e))}
+      onPointerUp={(e) => {
+        resizing(false);
+        if (to(e) > sidebarSize.min / 2) return;
+        sizeSidebar(sidebarSize.usual);
+        toggleSidebar();
+      }}
+      onDoubleClick={() => sizeSidebar(sidebarSize.usual)}
+    />
+  );
+}
+
+// press does something as the button goes down, as a Mac's lists select,
+// rather than as it comes up, or by the keyboard.
+const press = (act: () => void) => ({
+  onMouseDown: (e: MouseEvent) => {
+    if (e.button === 0 && !e.ctrlKey) act();
+  },
+  onClick: (e: MouseEvent) => {
+    if (e.detail === 0) act();
+  },
+});
+
+// Search is the box that searches the list, which its button or ⌘K opens over
+// it. Return opens the first chat found, and Escape, or leaving it empty, puts
+// it away.
+function Search({ query }: { query: string | null }) {
+  const box = useRef<HTMLInputElement>(null);
+  const on = query !== null;
+  useLayoutEffect(() => {
+    if (on) box.current!.focus();
+    else box.current!.blur();
+  }, [on]);
+  return (
+    <div
+      inert={!on}
+      className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-200 ease-pane ${on ? "grid-rows-[1fr]" : "grid-rows-[0fr] opacity-0"}`}
+    >
+      <div className="min-h-0 overflow-hidden">
+        <label className="mx-2.5 mb-2 flex h-8 shrink-0 items-center gap-2 rounded-full bg-glass-hover px-3 text-muted focus-within:bg-glass-active">
+          <Icon name="magnifyingglass" size={12.5} />
+          <input
+            ref={box}
+            type="search"
+            value={query ?? ""}
+            onChange={(e) => setSearch(e.target.value)}
+            onFocus={() => !on && setSearch("")}
+            onBlur={() => !query?.trim() && on && setSearch(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setSearch(null);
+              const [first] = listed();
+              if (e.key === "Enter" && first) {
+                setSearch(null);
+                pick(first.id);
+              }
+            }}
+            placeholder="Search"
+            aria-label="Search chats"
+            autoComplete="off"
+            spellCheck={false}
+            className="min-w-0 flex-1 bg-transparent text-[13.5px] text-ink outline-none placeholder:text-muted [&::-webkit-search-cancel-button]:appearance-none"
+          />
+        </label>
+      </div>
+    </div>
+  );
+}
+
+// Row is one chat, on one line: its name, which shimmers while it works,
+// a blue dot while it waits for the person or finished while they were
+// elsewhere, and a menu to rename or delete it, by its … button, or where
+// it's right-clicked. What it's doing shows with its name on hover.
+function Row({
+  chat,
+  shortcut,
+  selected,
+}: {
+  chat: Summary;
+  shortcut?: number;
+  selected: boolean;
+}) {
+  const fresh = useStore((s) => unread(chat, s));
+  const [menu, setMenu] = useState<null | "button" | { x: number; y: number }>(
+    null,
+  );
+  const [naming, setNaming] = useState(false);
+  const more = useRef<HTMLButtonElement>(null);
+  if (naming) {
+    return (
+      <RenameBox
+        chat={chat}
+        onDone={() => setNaming(false)}
+        className="relative h-8 shrink-0 px-[9px] text-[13.5px]"
+      />
+    );
+  }
+  const working = chat.status === "working";
+  const waiting = chat.status === "waiting";
+  const note = chat.note ?? "";
+  const line = working
+    ? note || "Working"
+    : waiting && note
+      ? `Wants to ${note[0].toLowerCase()}${note.slice(1)}`
+      : fresh && note;
+  return (
+    <div
+      data-row={chat.id}
+      className="group relative shrink-0"
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setMenu({ x: e.clientX, y: e.clientY });
+      }}
+    >
+      <button
+        type="button"
+        title={line ? `${chat.title}\n${line}` : chat.title}
+        aria-current={selected}
+        {...press(() => pick(chat.id))}
+        className={`flex h-8 w-full items-center gap-2 rounded-[10px] px-2.5 text-left group-hover:pr-8 ${selected ? "" : "group-hover:bg-glass-hover"} ${menu && !selected ? "bg-glass-hover" : ""}`}
+      >
+        <span
+          className={`min-w-0 flex-1 truncate text-[13.5px] leading-[18px] ${fresh ? "font-semibold" : ""} ${working ? "shimmer" : ""}`}
+        >
+          {chat.title}
+        </span>
+        {(shortcut || fresh || waiting) && (
+          <span
+            className={`grid h-[18px] shrink-0 place-items-center text-[11.5px] text-muted tabular-nums group-hover:opacity-0 ${menu ? "opacity-0" : ""}`}
+          >
+            {shortcut ? (
+              `${windows ? "Ctrl+" : "⌘"}${shortcut}`
+            ) : (
+              <span className="block size-[7px] rounded-full bg-blue" />
+            )}
+          </span>
+        )}
+      </button>
+      <button
+        ref={more}
+        type="button"
+        title="More"
+        aria-label={`More for ${chat.title}`}
+        onClick={() => setMenu(menu ? null : "button")}
+        className={`absolute top-1/2 right-1 grid size-6 -translate-y-1/2 place-items-center rounded-full text-muted group-hover:opacity-100 hover:bg-glass-active hover:text-ink ${menu === "button" ? "bg-glass-active text-ink opacity-100" : "opacity-0"}`}
+      >
+        <Icon name="ellipsis" size={13} />
+      </button>
+      {menu && (
+        <ChatMenu
+          chat={chat}
+          button={more}
+          at={typeof menu === "object" ? menu : undefined}
+          onRename={() => setNaming(true)}
+          onClose={() => setMenu(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+// useHeld says whether ⌘ (Ctrl on Windows) is held by itself for a moment,
+// which is when the rows say their keys.
+function useHeld() {
+  const [held, setHeld] = useState(false);
+  useEffect(() => {
+    const key = windows ? "Control" : "Meta";
+    let timer = 0;
+    const drop = () => {
+      clearTimeout(timer);
+      setHeld(false);
+    };
+    const down = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      drop();
+      if (e.key === key) timer = window.setTimeout(() => setHeld(true), 400);
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", drop);
+    window.addEventListener("blur", drop);
+    return () => {
+      drop();
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", drop);
+      window.removeEventListener("blur", drop);
+    };
+  }, []);
+  return held;
+}
+
+// useListMotion moves the rows as the list changes, as a Mac's lists do: the
+// first to show rise in one after another, a new chat springs in where it
+// lands, and a row that moves, as a chat that changes goes to the top or the
+// rows under a deleted one close up, slides to its new place. Rows don't move
+// while the list is searched, or with Reduce Motion on.
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+function useListMotion(list: RefObject<HTMLElement | null>, quiet: boolean) {
+  const tops = useRef<Map<string, number> | null>(null);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const rows = [...el.querySelectorAll<HTMLElement>("[data-row]")];
+    if (rows.length === 0) return;
+    const now = new Map(rows.map((r) => [r.dataset.row!, r.offsetTop]));
+    const was = tops.current;
+    tops.current = now;
+    if (quiet || reduceMotion.matches) return;
+    const style = getComputedStyle(el);
+    const pane = style.getPropertyValue("--ease-pane") || "ease-out";
+    const arrive = style.getPropertyValue("--ease-arrive") || "ease-out";
+    rows.forEach((row, i) => {
+      const id = row.dataset.row!;
+      const before = was?.get(id);
+      if (!was) {
+        row.animate(
+          [
+            { opacity: 0, transform: "translateY(6px)" },
+            { opacity: 1, transform: "none" },
+          ],
+          {
+            duration: 220,
+            delay: Math.min(i, 14) * 12,
+            easing: "ease-out",
+            fill: "backwards",
+          },
+        );
+      } else if (before === undefined) {
+        row.animate(
+          [
+            { opacity: 0, transform: "scale(0.96)" },
+            { opacity: 1, transform: "none" },
+          ],
+          { duration: 320, easing: arrive },
+        );
+      } else if (before !== now.get(id)) {
+        row.animate(
+          [
+            { transform: `translateY(${before - now.get(id)!}px)` },
+            { transform: "none" },
+          ],
+          { duration: 320, easing: pane },
+        );
+      }
+    });
+  });
+}

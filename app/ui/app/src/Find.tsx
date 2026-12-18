@@ -2,9 +2,9 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { focusComposer } from "./Composer";
 import { IconButton } from "./ui";
 
-// Find is find in the page: a glass box at the top right that
-// highlights each match of what's typed in what's showing, and steps
-// through them. ⌘F opens it (Ctrl+F on Windows), ⌘G and ⇧⌘G step through
+// Find is find in the page: a glass box at the top right of the chat that
+// highlights each match of what's typed in what's showing, the chat and
+// the panel beside it alike, and steps through them. ⌘F opens it (Ctrl+F on Windows), ⌘G and ⇧⌘G step through
 // the matches, as do Return and Shift-Return in the box, and Escape closes
 // it. Every match is lightly highlighted and the current one strongly.
 // Nothing dims.
@@ -79,7 +79,7 @@ export function Find() {
   return (
     <div
       role="search"
-      className="glass fixed top-[54px] right-4 z-[65] flex origin-top-right animate-grow items-center gap-0.5 rounded-[18px] p-1.5"
+      className="glass fixed top-[calc(var(--bar)+8px)] right-[max(16px,calc(var(--panel)+var(--right)))] z-[65] flex origin-top-right animate-grow items-center gap-0.5 rounded-[18px] p-1.5 in-[[data-covered]]:top-[calc(var(--bar)+96px)] in-[[data-covered]]:right-6"
     >
       <span className="relative mr-1">
         <input
@@ -153,18 +153,18 @@ const found = {
   timer: 0,
 };
 
-// root is the page that's showing.
-function root(): Element {
-  const roots = [...document.querySelectorAll("[data-find]")].filter((r) =>
+// roots are what's showing: the chat and the panel beside it, or a page.
+function roots(): Element[] {
+  const all = [...document.querySelectorAll("[data-find]")].filter((r) =>
     r.checkVisibility(),
   );
-  return roots[roots.length - 1] ?? document.body;
+  return all.length ? all : [document.body];
 }
 
 function find(query: string, step: number) {
   if (query !== found.query || step === 0) {
     found.query = query;
-    found.ranges = query ? matches(root(), query) : [];
+    found.ranges = query ? matches(roots(), query) : [];
     found.index = firstOnScreen();
   } else if (found.ranges.length) {
     found.index =
@@ -184,7 +184,13 @@ function clear() {
   paint();
 }
 
-function matches(root: Element, query: string) {
+function matches(roots: Element[], query: string) {
+  const out: Range[] = [];
+  for (const root of roots) out.push(...matchesIn(root, query, out.length));
+  return out;
+}
+
+function matchesIn(root: Element, query: string, had: number) {
   const needle = query.toLocaleLowerCase();
   const out: Range[] = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -199,13 +205,13 @@ function matches(root: Element, query: string) {
   });
   for (
     let n = walker.nextNode();
-    n && out.length < 1000;
+    n && had + out.length < 1000;
     n = walker.nextNode()
   ) {
     const text = (n as Text).data.toLocaleLowerCase();
     for (
       let i = text.indexOf(needle);
-      i >= 0 && out.length < 1000;
+      i >= 0 && had + out.length < 1000;
       i = text.indexOf(needle, i + needle.length)
     ) {
       const r = document.createRange();
@@ -227,9 +233,10 @@ function firstOnScreen() {
 
 // paint marks every match, and the current one more strongly, with boxes in
 // the match's scroller, so they scroll with the text and fade under the
-// window's top and the message box as it does. They multiply with the
-// text, so it stays black on yellow. (CSS highlights would be simpler, but
-// WebKit doesn't reliably repaint them when they change.)
+// window's top and the message box as it does. They multiply with dark
+// text, which stays black on yellow, and lighten what's under light text, as
+// in a black bubble, to white on amber. (CSS highlights would be simpler,
+// but WebKit doesn't reliably repaint them when they change.)
 function paint() {
   for (const layer of document.querySelectorAll("[data-find-marks]"))
     layer.remove();
@@ -247,10 +254,16 @@ function paint() {
     const { box, layer } = layers.get(host)!;
     const x = host.scrollLeft - box.left - host.clientLeft;
     const y = host.scrollTop - box.top - host.clientTop;
+    const now = i === found.index;
+    // The person's messages are over the rest, and so are their marks.
+    const over = r.startContainer.parentElement!.closest(".dissolves");
+    const look = light(r.startContainer.parentElement!)
+      ? `mix-blend-lighten ${now ? "bg-[rgb(180,83,9)]" : "bg-[rgb(92,45,8)]"}`
+      : `mix-blend-multiply ${now ? "bg-[rgb(250,204,21)]" : "bg-[rgba(250,204,21,0.4)]"}`;
     for (const rect of r.getClientRects()) {
       if (!rect.width || !rect.height) continue;
       const mark = document.createElement("div");
-      mark.className = `absolute rounded-[3px] mix-blend-multiply ${i === found.index ? "bg-[rgb(250,204,21)]" : "bg-[rgba(250,204,21,0.4)]"}`;
+      mark.className = `absolute rounded-[3px] ${look} ${over ? "z-[2]" : ""}`;
       Object.assign(mark.style, {
         left: `${rect.left + x}px`,
         top: `${rect.top + y}px`,
@@ -263,14 +276,22 @@ function paint() {
   for (const [host, { layer }] of layers) host.append(layer);
 }
 
-// scroller is the element that scrolls e, or what's showing if nothing
-// does.
+// light says an element's text is light, on something dark.
+function light(e: Element) {
+  const [r, g, b] = getComputedStyle(e)
+    .color.match(/[\d.]+/g)!
+    .map(Number);
+  return r + g + b > 382;
+}
+
+// scroller is the element that scrolls e, or what it's showing in if
+// nothing does.
 function scroller(e: Element | null): Element {
   for (let s = e; s && s !== document.body; s = s.parentElement) {
     const style = getComputedStyle(s);
     if (/(auto|scroll)/.test(style.overflowY + style.overflowX)) return s;
   }
-  return root();
+  return e?.closest("[data-find]") ?? document.body;
 }
 
 // The marks move when the text does: as the window or the chat column
@@ -325,14 +346,14 @@ function watch(
   found.resizer?.disconnect();
   if (!query) return;
   found.resizer = new ResizeObserver(paintSoon);
-  found.resizer.observe(root());
+  for (const root of roots()) found.resizer.observe(root);
   found.observer = new MutationObserver((records) => {
     if (records.every(ownMarks)) return;
     clearTimeout(found.timer);
     found.timer = window.setTimeout(() => {
       if (!found.query) return;
       const at = found.index;
-      found.ranges = matches(root(), found.query);
+      found.ranges = matches(roots(), found.query);
       found.index = found.ranges.length
         ? Math.min(Math.max(at, 0), found.ranges.length - 1)
         : -1;

@@ -598,3 +598,47 @@ func TestCodexDesktopUsedMigration(t *testing.T) {
 		t.Fatal("expected existing installs to start with no inferred ChatGPT intro acknowledgment")
 	}
 }
+
+// TestFolderAndChanges checks a chat keeps its folder and the files its
+// replies changed, telling an empty file from a missing one, and that they
+// go with the chat.
+func TestFolderAndChanges(t *testing.T) {
+	db, err := newDatabase(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.saveChat(Chat{ID: "a", Title: "A", CreatedAt: time.Now(), Folder: "/work"}); err != nil {
+		t.Fatal(err)
+	}
+	// Saving a chat that doesn't say leaves its folder.
+	if err := db.saveChat(Chat{ID: "a", Title: "A", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	want := []Change{
+		{Message: 0, Folder: "/work", Path: "new.txt", After: []byte{}, Mode: 0o600},
+		{Message: 1, Folder: "/work", Path: "old.txt", Before: []byte("was"), After: nil, Mode: 0o644, Undone: true},
+	}
+	if err := db.setChanges("a", want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.getChanges("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("changes (-want +got):\n%s", diff)
+	}
+	if chat, err := db.getChatWithOptions("a", true); err != nil || chat.Folder != "/work" {
+		t.Errorf("chat = %+v, %v", chat, err)
+	}
+	if list, err := db.getAllChats(); err != nil || len(list) != 1 || list[0].Folder != "/work" {
+		t.Errorf("list = %+v, %v", list, err)
+	}
+	if err := db.deleteChat("a"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := db.getChanges("a"); len(got) != 0 {
+		t.Errorf("a deleted chat left its changes: %+v", got)
+	}
+}

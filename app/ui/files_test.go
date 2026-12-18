@@ -179,3 +179,26 @@ func TestFiles(t *testing.T) {
 		}
 	}
 }
+
+// TestOnWhite checks a drawing that's clear behind is on white for the
+// model, and other images stay as they were.
+func TestOnWhite(t *testing.T) {
+	clear, solid := image.NewNRGBA(image.Rect(0, 0, 8, 8)), image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	for i := range solid.Pix {
+		solid.Pix[i] = 255
+	}
+	var a, b bytes.Buffer
+	png.Encode(&a, clear)
+	png.Encode(&b, solid)
+	got := onWhite([]api.ImageData{a.Bytes(), b.Bytes(), []byte("not an image")})
+	img, _, err := image.Decode(bytes.NewReader(got[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, g, b, _ := img.At(4, 4).RGBA(); min(r, g, b) < 0xf000 {
+		t.Errorf("what was clear is %x %x %x, want white", r, g, b)
+	}
+	if !bytes.Equal(got[1], b.Bytes()) || string(got[2]) != "not an image" {
+		t.Error("an image with nothing clear changed")
+	}
+}

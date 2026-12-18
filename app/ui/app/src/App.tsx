@@ -1,51 +1,62 @@
-import { Activity, useEffect, useRef, type AnimationEvent } from "react";
-import { Account } from "./Account";
+import {
+  Activity,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type AnimationEvent,
+  type ReactNode,
+} from "react";
 import { Apps } from "./Apps";
 import { call, windows } from "./bridge";
 import { Chat } from "./Chat";
-import { Drawer } from "./Drawer";
+import { ChatTitle } from "./ChatTitle";
 import { Find, closeFind, findOpen, findStep, openFind } from "./Find";
 import { Onboarding } from "./Onboarding";
+import { Keys, named } from "./Keys";
+import { aside } from "./motion";
 import { Settings } from "./Settings";
+import { Environment, Side, begun, hasPlaces, toggleSide } from "./Side";
+import { Sidebar, toolsWidth } from "./Sidebar";
 import {
+  answer,
+  blank,
   get,
   go,
   leaveIncognito,
+  listed,
   newChat,
   newIncognito,
+  openChat,
+  pickFolder,
+  search,
   show,
-  toggleDrawer,
+  showKeys,
+  stop,
+  switchMode,
+  togglePanel,
+  toggleSidebar,
+  undo,
+  unread,
   useStore,
+  waiting,
 } from "./store";
 import { Icon, Pill, drag } from "./ui";
 import { zoomBy, zoomed } from "./zoom";
 
-// App lays out the window: the drawer and back and forward
-// at the top left, the glass rail floating at the left, the page beside it
-// (the chat, with the drawer; Apps; or Settings), and onboarding over
-// them. On a Mac the page runs under the title
-// bar, beside the window's buttons; on Windows it sits under a native one.
+// App lays out the window: the page fills it, as the chat, Apps or Settings,
+// and what's beside it floats over it in bubbles: the sidebar at the left, and
+// where a chat works and what it changed at the right. On a Mac the page runs under the title bar, beside the window's
+// buttons; on Windows it sits under a native one.
 export default function App() {
   const page = useStore((s) => s.page);
-  const drawer = useStore((s) => s.drawer);
   const toastText = useStore((s) => s.toast);
-  const update = useStore((s) => s.app?.update);
+  const canUndo = useStore((s) => !!s.undo);
   const onboarding = useStore((s) => s.app?.onboarding);
   const incognito = useStore(
     (s) => s.page === "chat" && !!s.open?.chat.incognito,
   );
-  // The ghost that starts an incognito chat shows on a new chat, before
-  // anything's said in it, not over a conversation. File > New Incognito
-  // Chat and ⇧⌘N start one anywhere.
-  const fresh = useStore(
-    (s) =>
-      s.page === "chat" &&
-      !!s.open &&
-      !s.open.blocks.length &&
-      !s.open.chat.incognito &&
-      s.open.chat.id !== s.app?.main &&
-      s.ask?.chat !== s.open.chat.id,
-  );
+  const panel = useStore((s) => !!s.panel && !!begun(s));
+  const wide = useStore((s) => s.wide) && panel;
   useWindowKeys();
 
   return (
@@ -54,55 +65,57 @@ export default function App() {
     >
       {/* This strip is the Mac's title bar: it moves the window. */}
       {!windows && (
-        <div
-          className="absolute inset-x-0 top-0 z-[9] h-[calc(44px/var(--zoom,1))]"
-          {...drag}
-        />
+        <div className="absolute inset-x-0 top-0 z-[9] h-(--bar)" {...drag} />
       )}
-      {page === "chat" && !incognito && <Toolbar />}
-      {!incognito && <Rail />}
-      {incognito && <IncognitoBar />}
+      {incognito ? (
+        <IncognitoBar />
+      ) : (
+        <>
+          <Sidebar />
+          <Toolbar />
+          <ChatTitle />
+          <Corner />
+        </>
+      )}
       {/* The chat stays as it was while Apps or Settings shows. An
           incognito chat sits in a black frame, with nothing else. */}
-      <Activity mode={page === "chat" ? "visible" : "hidden"}>
-        <section
-          onAnimationEnd={settle}
-          className={`relative flex min-w-0 flex-1 ${incognito ? "mx-1.5 mt-[calc(38px/var(--zoom,1))] mb-1.5 overflow-hidden rounded-[12px] bg-page" : ""}`}
-        >
-          <Drawer open={drawer && !incognito} />
-          <Chat />
-        </section>
-      </Activity>
-      {page === "apps" && <Apps />}
-      {page === "settings" && <Settings />}
-      {!incognito && (update || fresh) && (
-        <div className="title-row absolute right-3 z-10 flex items-center gap-2">
-          {update && (
-            <Pill primary onClick={() => call("app.update")}>
-              Restart to update
-            </Pill>
-          )}
-          {fresh && (
-            <button
-              type="button"
-              title={`Incognito chat (${windows ? "Ctrl+Shift+N" : "⇧⌘N"})`}
-              aria-label="Incognito chat"
-              onClick={newIncognito}
-              className="grid size-7 place-items-center rounded-[7px] text-text2 hover:bg-hover"
+      <main
+        data-incognito={incognito || undefined}
+        className={`@container relative flex min-w-0 flex-1 bg-page ${incognito ? "mx-1.5 mt-[calc(var(--row)+22px)] mb-1.5 overflow-hidden rounded-[12px]" : ""}`}
+      >
+        <Activity mode={page === "chat" ? "visible" : "hidden"}>
+          <section
+            onAnimationEnd={settle}
+            className="relative flex min-w-0 flex-1"
+          >
+            {/* With no room for both, the panel is in the chat's place. */}
+            <div
+              data-chat
+              className={`flex min-w-0 flex-1 ${wide ? "hidden" : ""} ${panel ? "@max-[780px]:hidden" : ""}`}
             >
-              <Icon name="ghost" size={15} />
-            </button>
-          )}
-        </div>
-      )}
+              <Chat />
+            </div>
+            <Side />
+          </section>
+        </Activity>
+        {page === "apps" && <Apps />}
+        {page === "settings" && <Settings />}
+      </main>
+      <Room />
       {onboarding && <Onboarding />}
       <Find />
+      <Keys />
       {toastText && (
         <p
           role="status"
-          className="fixed bottom-6 left-1/2 z-[70] m-0 max-w-[calc(100vw-48px)] -translate-x-1/2 animate-rise rounded-full bg-ink px-4 py-2 text-[13px] text-page"
+          className="fixed top-3 left-1/2 z-[70] m-0 flex max-w-[calc(100vw-48px)] -translate-x-1/2 animate-rise items-center gap-3 rounded-full bg-ink px-4 py-2 text-[13px] text-page"
         >
           {toastText}
+          {canUndo && (
+            <button type="button" onClick={undo} className="font-semibold">
+              Undo
+            </button>
+          )}
         </p>
       )}
     </div>
@@ -114,7 +127,7 @@ export default function App() {
 // that goes back to the chat before. The bar still moves the window.
 function IncognitoBar() {
   return (
-    <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-[calc(38px/var(--zoom,1))] animate-fade items-center justify-center gap-1.5 text-[13px] font-medium text-white/90">
+    <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-[calc(2*var(--row))] animate-fade items-center justify-center gap-1.5 text-[13px] font-medium text-white/90">
       <Icon name="ghost" size={13} />
       Incognito
       <button
@@ -142,28 +155,41 @@ function settle(e: AnimationEvent<HTMLElement>) {
 }
 
 // useWindowKeys gives the window a Mac app's keys and mouse (Ctrl in place
-// of ⌘ on Windows):
+// of ⌘ on Windows). Keys.tsx lists the keys for the person; ⌃⌘S, ⌘G, ⇧⌘G,
+// ⌘E, ⌘+, ⌘- and ⌘0 also do what they do in other Mac apps.
 //
-//   ⌘N starts a chat, ⇧⌘N an incognito one, ⌘, opens Settings, ⌘[ and
-//   ⌘] go back and forward, ⌃⌘S shows or hides the drawer, ⌘F finds in
-//   the page, ⌘G and ⇧⌘G step through what it found, ⌘E finds what's
-//   selected, and ⌘+, ⌘- and ⌘0 make the page bigger, smaller, or its
-//   usual size.
-//
-// Escape clears the drawer's search, then closes find. As in a Mac app,
-// only text that can be read or edited has a context menu. Over
-// onboarding, the top of the window still moves it, as a title bar does.
+// Escape closes what's open, or else declines the call that waits, or stops
+// the reply. As in a Mac app, only text that can be read or edited has a
+// context menu. Over onboarding, the top of the window still moves it, as a
+// title bar does.
 function useWindowKeys() {
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
       const mod = windows ? e.ctrlKey : e.metaKey;
+      const t = e.target as HTMLInputElement;
       if (e.key === "Escape") {
-        const t = e.target as HTMLInputElement;
+        if (e.defaultPrevented || document.querySelector("[data-layer]"))
+          return;
         if (t.type === "search" && t.value) return;
-        if (findOpen()) closeFind();
+        if (findOpen()) return closeFind();
+        if (t.tagName === "INPUT") return;
+        const { open, page } = get();
+        if (!open || page !== "chat") return;
+        if (waiting()) answer(false);
+        else if (open.chat.status === "working") stop(open.chat.id);
         return;
       }
-      if (!mod || e.altKey || get().app?.onboarding) return;
+      if (e.key === "Tab" && e.shiftKey && t.id === "composer") {
+        e.preventDefault();
+        return switchMode();
+      }
+      if (!mod || get().app?.onboarding) return;
+      // ⌥ changes the letter a key types, so it's told by the key.
+      if (e.altKey) {
+        if (e.code !== "KeyB") return;
+        e.preventDefault();
+        return toggleSide();
+      }
       const combo =
         (e.shiftKey ? "shift+" : "") +
         (!windows && e.ctrlKey ? "ctrl+" : "") +
@@ -183,9 +209,24 @@ function useWindowKeys() {
         "shift++": () => zoomBy(1),
         "-": () => zoomBy(-1),
         "0": () => zoomBy(0),
-        [windows ? "shift+s" : "ctrl+s"]: toggleDrawer,
+        [windows ? "shift+s" : "ctrl+s"]: toggleSidebar,
+        b: toggleSidebar,
+        k: () => search(""),
+        o: () => {
+          const { open, page } = get();
+          if (open && page === "chat" && blank()) pickFolder(open.chat.id);
+        },
+        "shift+d": () => togglePanel(),
+        "shift+m": () =>
+          document
+            .querySelector<HTMLElement>("form [aria-label=Model]")
+            ?.click(),
+        enter: () => answer(true),
+        "shift+enter": () => answer(true, true),
+        "/": () => showKeys(!get().keys),
       };
-      const f = run[combo];
+      const nth = /^[1-9]$/.test(combo) && listed()[Number(combo) - 1];
+      const f = nth ? () => openChat(nth.id) : run[combo];
       if (!f) return;
       e.preventDefault();
       f();
@@ -197,7 +238,7 @@ function useWindowKeys() {
       e.preventDefault();
     };
     const top = (e: MouseEvent) => {
-      if (windows || e.button !== 0 || e.clientY >= 44 / zoomed()) return;
+      if (windows || e.button !== 0 || e.clientY >= 24 / zoomed() + 26) return;
       if (!(e.target as HTMLElement).matches?.("[data-backdrop]")) return;
       if (e.detail === 1) call("window.drag").catch(() => {});
       else if (e.detail === 2) call("window.zoom").catch(() => {});
@@ -213,180 +254,190 @@ function useWindowKeys() {
   }, []);
 }
 
-// Toolbar is the chat's: the drawer, with a dot while it's shut and another
-// chat waits, and back and forward through the chats opened, as in Safari.
-// On a Mac it sits beside the window's buttons.
-function Toolbar() {
-  const drawer = useStore((s) => s.drawer);
-  const back = useStore((s) => s.at > 0);
-  const forward = useStore((s) => s.at < s.trail.length - 1);
-  const dot = useStore(
-    (s) =>
-      !s.drawer &&
-      s.chats.some((c) => c.status === "waiting" && c.id !== s.open?.chat.id),
-  );
-  const look =
-    "relative grid size-7 place-items-center rounded-[7px] text-text2 hover:enabled:bg-hover disabled:text-subtle disabled:opacity-100";
+// Corner is the window's top right: an update to install, in a new chat the
+// ghost that makes it incognito, and once it's begun, where it works.
+function Corner() {
+  const update = useStore((s) => s.app?.update);
+  const fresh = useStore((s) => s.page === "chat" && blank(s));
   return (
-    <div className="title-row absolute left-[calc(94px/var(--zoom,1))] z-[31] flex win:left-3">
-      <button
-        type="button"
-        title={drawer ? "Hide chats" : "Show chats"}
-        aria-label={drawer ? "Hide chats" : "Show chats"}
-        aria-expanded={drawer}
-        onClick={toggleDrawer}
-        className={look}
-      >
-        <Icon name="drawer" size={15} />
-        {dot && (
-          <span className="absolute top-[3px] right-[3px] size-[7px] rounded-full bg-blue" />
-        )}
-      </button>
-      <button
-        type="button"
-        title="Back"
-        aria-label="Back"
-        disabled={!back}
-        onClick={() => go(-1)}
-        className={look}
-      >
-        <Icon name="chevron.left" size={15} weight="medium" />
-      </button>
-      <button
-        type="button"
-        title="Forward"
-        aria-label="Forward"
-        disabled={!forward}
-        onClick={() => go(1)}
-        className={look}
-      >
-        <Icon name="chevron.right" size={15} weight="medium" />
-      </button>
+    <div className="absolute top-1.5 right-[calc(var(--panel)+8px)] z-10 flex items-start gap-2">
+      {update && (
+        <Pill primary className="mt-0.5" onClick={() => call("app.update")}>
+          Restart to update
+        </Pill>
+      )}
+      {fresh && (
+        <button
+          type="button"
+          title={`Incognito chat (${named("⇧⌘N")})`}
+          aria-label="Incognito chat"
+          onClick={newIncognito}
+          className="mt-1 mr-2 grid size-7 animate-fade place-items-center rounded-[8px] text-text2 hover:bg-glass-hover hover:text-ink"
+        >
+          <Icon name="ghost" size={15} />
+        </button>
+      )}
+      <Environment />
     </div>
   );
 }
 
-const pages = [
-  ["chat", "bubble.left", "Chat"],
-  ["apps", "square.grid.2x2", "Apps"],
-  ["settings", "", "Settings"],
-] as const;
-
-// Rail is the pages, floating in glass at the left: Chat, Apps, and the
-// avatar, which opens the account menu, and is selected while Settings
-// shows. Chat has a dot while a chat waits and another page shows. The
-// selection is a blob that moves under the buttons (moveBlob).
-function Rail() {
-  const page = useStore((s) => s.page);
-  const waiting = useStore(
-    (s) => s.chats.some((c) => c.status === "waiting") && s.page !== "chat",
+// Toolbar is beside the window's buttons: the sidebar's, with a dot while it's
+// closed and another chat wants the person, then back and forward. A new chat
+// is at the sidebar's end, and beside these while it's closed.
+function Toolbar() {
+  const sidebar = useStore((s) => s.sidebar);
+  const dot = useStore(
+    (s) =>
+      !s.sidebar &&
+      s.chats.some(
+        (c) =>
+          (c.status === "waiting" || unread(c, s)) &&
+          !(s.page === "chat" && c.id === s.open?.chat.id),
+      ),
   );
-  const node = useRef<HTMLDivElement>(null);
-  const slot = pages.findIndex(([id]) => id === page);
-  useEffect(() => {
-    blob.node = node.current;
-    if (slot >= 0) moveBlob(slot);
-  }, [slot]);
-
+  const back = useStore((s) => s.at > 0);
+  const forward = useStore((s) => s.at < s.trail.length - 1);
   return (
-    <nav
-      aria-label="Pages"
-      className="glass absolute top-0 bottom-0 left-2.5 z-30 my-auto h-fit rounded-full p-1.5"
-    >
-      <div className="relative flex flex-col gap-2">
-        <div
-          ref={node}
-          className="pointer-events-none absolute top-0 left-1/2 size-11 -translate-x-1/2 rounded-full bg-glass-active"
+    <div data-toolbar>
+      <div className="title-row absolute left-(--tools) z-[33] flex">
+        <Tool
+          icon="sidebar"
+          label={sidebar ? "Hide sidebar" : "Show sidebar"}
+          hotkey="⌘B"
+          onClick={toggleSidebar}
+        >
+          {dot && (
+            <span className="absolute top-[3px] right-[3px] size-[7px] animate-pop rounded-full bg-blue" />
+          )}
+        </Tool>
+        <Tool
+          icon="chevron.left"
+          label="Back"
+          hotkey="⌘["
+          disabled={!back}
+          onClick={() => go(-1)}
         />
-        {pages.map(([id, icon, label]) =>
-          id === "settings" ? (
-            <Account key={id} active={page === id} />
-          ) : (
-            <button
-              key={id}
-              type="button"
-              title={label}
-              aria-label={label}
-              aria-current={page === id}
-              onClick={() => show(id)}
-              className={`relative grid size-11 place-items-center rounded-full transition-[background-color,color,transform] ${page === id ? "text-ink" : "text-text2 hover:bg-glass-hover"}`}
-            >
-              <Icon name={icon} size={21} />
-              {id === "chat" && waiting && (
-                <span className="absolute top-1.5 right-1.5 size-2.5 rounded-full bg-blue" />
-              )}
-            </button>
-          ),
-        )}
+        <Tool
+          icon="chevron.right"
+          label="Forward"
+          hotkey="⌘]"
+          disabled={!forward}
+          onClick={() => go(1)}
+        />
       </div>
-    </nav>
+      <div className="title-row absolute left-(--new) z-[33] transition-[left] duration-[var(--pane)] ease-pane">
+        <Tool icon="plus" label="New chat" hotkey="⌘N" onClick={newChat} />
+      </div>
+    </div>
   );
 }
 
-// The rail's selection blob. Its two ends each run on a spring of their
-// own, as in the Mac app: the front end springs to the new button and the
-// back end follows more slowly. The blob thins as it stretches, as if the
-// same drop spread over a longer shape. With Reduce Motion on, it moves at
-// once.
-const railItem = 44;
-const railGap = 8;
-const spring = (response: number, damping: number) => ({
-  k: ((2 * Math.PI) / response) ** 2,
-  c: (4 * Math.PI * damping) / response,
-  x: -1,
-  v: 0,
-  to: -1,
-});
-const blob = {
-  head: spring(0.32, 0.6),
-  tail: spring(0.55, 0.7),
-  frame: 0,
-  last: 0,
-  node: null as HTMLDivElement | null,
-};
-const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
-
-function moveBlob(slot: number) {
-  for (const s of [blob.head, blob.tail]) {
-    if (s.to < 0 || reduceMotion.matches) {
-      s.x = slot;
-      s.v = 0;
-    }
-    s.to = slot;
-  }
-  drawBlob();
-  if (!blob.frame) {
-    blob.last = performance.now();
-    blob.frame = requestAnimationFrame(stepBlob);
-  }
+function Tool({
+  icon,
+  label,
+  hotkey,
+  disabled,
+  onClick,
+  children,
+}: {
+  icon: string;
+  label: string;
+  hotkey: string;
+  disabled?: boolean;
+  onClick(): void;
+  children?: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      title={`${label} (${named(hotkey)})`}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className="relative grid size-7 place-items-center rounded-[8px] text-text2 hover:enabled:bg-glass-hover hover:enabled:text-ink disabled:opacity-30"
+    >
+      <Icon name={icon} size={icon === "sidebar" ? 15 : 14} weight="medium" />
+      {children}
+    </button>
+  );
 }
 
-function stepBlob(now: number) {
-  const dt = Math.min(0.05, (now - blob.last) / 1000);
-  blob.last = now;
-  let moving = false;
-  for (const s of [blob.head, blob.tail]) {
-    for (let i = 0; i < 4; i++) {
-      s.v += (-s.k * (s.x - s.to) - s.c * s.v) * (dt / 4);
-      s.x += s.v * (dt / 4);
-    }
-    if (Math.abs(s.x - s.to) < 0.001 && Math.abs(s.v) < 0.01) {
-      s.x = s.to;
-      s.v = 0;
-    } else {
-      moving = true;
-    }
-  }
-  drawBlob();
-  blob.frame = moving ? requestAnimationFrame(stepBlob) : 0;
-}
-
-function drawBlob() {
-  const node = blob.node;
-  if (!node) return;
-  const { head, tail } = blob;
-  const length = Math.abs(head.x - tail.x) * (railItem + railGap) + railItem;
-  node.style.top = Math.min(head.x, tail.x) * (railItem + railGap) + "px";
-  node.style.height = length + "px";
-  node.style.width = railItem * Math.sqrt(railItem / length) + "px";
+// Room keeps what's in the middle of the window clear of what floats beside
+// it: in the middle of what the sidebar leaves, and out from under the chat's
+// environment. --edge is where the sidebar ends, --left and --right are how
+// much is taken beside the chat, and --panel is how wide the panel is.
+// --tools, --new and --title are where the sidebar's button, the one for a new
+// chat, and the chat's name go.
+// Where the sidebar doesn't fit, it goes over the chat (data-over). data-fits
+// says the environment does, and data-roomy that it's open too.
+const column = 760;
+const environment = 246;
+function Room() {
+  const shown = useStore((s) => (s.sidebar ? s.sidebarWidth : 0));
+  const beside = useStore((s) => {
+    const chat = begun(s);
+    return !!chat && hasPlaces(chat) && !s.panel && s.environment;
+  });
+  const panel = useStore((s) => (begun(s) ? s.panel : null));
+  const wide = useStore((s) => s.wide);
+  const page = useStore((s) => s.page);
+  const incognito = useStore((s) => !!s.open?.chat.incognito);
+  const self = useRef<HTMLElement>(null);
+  const middle = useRef(0);
+  // The chat's refs go while another page shows, so it's looked up.
+  const root = () => self.current!.parentElement!;
+  const chat = () => root().querySelector("[data-chat]")!;
+  const fit = () => {
+    const el = root();
+    const tools = windows ? 16 : 88 / zoomed();
+    const sidebar = shown && Math.max(shown, tools + toolsWidth);
+    const all = el.clientWidth;
+    const width = chat().clientWidth;
+    const room = width || all;
+    const fits = room - sidebar >= 444;
+    const edge = (fits ? sidebar : 0) + 24;
+    const fit = room - edge - environment >= 480;
+    const roomy = beside && fit;
+    const end = roomy ? environment : 24;
+    const half = Math.min(column, room - edge - end) / 2;
+    const at = Math.min((edge + room - 24) / 2, room - end - half);
+    const bare = incognito && page === "chat";
+    const set = (name: string, n: number) =>
+      el.style.setProperty(name, n + "px");
+    set("--tools", tools);
+    set("--edge", edge - 24);
+    set("--left", bare ? 0 : at - half);
+    set("--right", bare ? 0 : room - at - half);
+    set("--panel", width ? all - width : 0);
+    set("--new", sidebar ? sidebar - 38 : tools + 84);
+    set("--title", sidebar ? sidebar + 12 : tools + 120);
+    el.toggleAttribute("data-over", !fits && sidebar > 0);
+    el.toggleAttribute("data-fits", fit);
+    el.toggleAttribute("data-roomy", roomy);
+    el.toggleAttribute("data-covered", page === "chat" && !width);
+    const was = middle.current;
+    middle.current = width && at;
+    return was && middle.current && was - middle.current;
+  };
+  // What opens or closes beside the chat slides it over. Resizing the window
+  // or dragging an edge doesn't.
+  useLayoutEffect(() => {
+    const by = fit();
+    const dragging = document.documentElement.hasAttribute("data-resizing");
+    if (!dragging) aside(root(), by);
+  }, [shown, beside, panel, wide, page, incognito]);
+  // A panel that opens where the sidebar was takes its place.
+  useLayoutEffect(() => {
+    if (panel && root().hasAttribute("data-over")) toggleSidebar();
+  }, [!panel]);
+  const latest = useRef(fit);
+  latest.current = fit;
+  useLayoutEffect(() => {
+    const seen = new ResizeObserver(() => latest.current());
+    seen.observe(root());
+    seen.observe(chat());
+    return () => seen.disconnect();
+  }, []);
+  return <i ref={self} hidden />;
 }

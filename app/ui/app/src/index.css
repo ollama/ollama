@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 /* Ollama's look: white surfaces, near-black text, thin
-   neutral borders, round pills, 16-point reading text, gray reply bubbles
-   and black message bubbles, and floating glass for what's over the page.
+   neutral borders, round pills, 15-point reading text, plain replies and
+   black message bubbles, and floating glass for what's over the page.
    Components use these names (bg-bubble, text-muted, border-line, ...)
    rather than raw colors, so the look changes here. */
 
@@ -10,7 +10,18 @@
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
     "Helvetica Neue", Helvetica, Arial, sans-serif;
+  /* Monospace looks bigger than the text around it, so it's set smaller: 13px
+     in replies, 12.5px for commands, and 12px for output and diffs. */
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* How long what's beside something takes to make room for it. */
+  --pane: 0.32s;
+  /* The middle of the window's top row: its own buttons on a Mac
+     (window_darwin.m), which stay put as the page zooms, the sidebar's, the
+     chat's name, and the header of what's at the right. --bar is how tall the
+     top is. */
+  --row: calc(24px / var(--zoom, 1));
+  --bar: calc(var(--row) + 26px);
 
   --color-page: #fff;
   --color-ink: rgb(10, 10, 10);
@@ -21,6 +32,8 @@
   --color-line: rgb(230, 230, 230);
   --color-line2: rgb(212, 212, 212);
   --color-side: rgb(250, 250, 250);
+  /* The bubbles that float over the page (float). */
+  --color-float: #fff;
   --color-card: #fff;
   --color-hover: rgb(245, 245, 245);
   --color-active: rgb(236, 236, 236);
@@ -29,14 +42,12 @@
   --color-bubble: rgb(244, 244, 245);
   --color-blue: rgb(37, 99, 235);
   --color-blue-bg: rgb(239, 246, 255);
-  /* The person's messages: Apple's system blue, as Messages' bubbles are
-     (#0a84ff in dark mode). */
-  --color-mine: #007aff;
   --color-cyan: rgb(14, 116, 144);
   --color-cyan-bg: rgb(236, 254, 255);
   --color-green: rgb(20, 120, 69);
   --color-green-bg: rgb(235, 250, 240);
   --color-red: rgb(185, 28, 28);
+  --color-red-bg: rgb(254, 241, 241);
 
   /* Springs as SwiftUI's spring(response:dampingFraction:)
      moves: press (0.22, 0.5), arrive (0.35, 0.75), card (0.35, 0.86),
@@ -215,14 +226,18 @@
     1
   );
 
-  --animate-arrive: arrive 0.48s var(--ease-arrive);
-  --animate-rise: rise 0.3s ease-out;
-  --animate-grow: grow 0.46s var(--ease-card);
+  --animate-arrive: arrive 0.36s var(--ease-arrive);
+  --animate-rise: rise 0.22s ease-out;
+  --animate-grow: grow 0.3s var(--ease-card);
+  --animate-pop: pop 0.5s var(--ease-press) backwards;
   --animate-fade: fade 0.2s;
+  --animate-menu: menu 0.14s ease-out;
+  --animate-draw: draw 0.36s 0.08s ease-out backwards;
   --animate-spin: spin 0.8s linear infinite;
-  --animate-typing: typing 1.2s infinite;
+  --animate-typing: typing 1.3s cubic-bezier(0.4, 0, 0.5, 1) infinite both;
   --animate-wiggle: wiggle 0.64s ease-out;
   --animate-blink: blink 0.4s ease-in-out;
+  --animate-blinks: blinks 6s ease-in-out infinite;
 
   @keyframes wiggle {
     20% {
@@ -236,6 +251,16 @@
     }
     to {
       transform: rotate(0);
+    }
+  }
+  @keyframes blinks {
+    0%,
+    95%,
+    100% {
+      transform: none;
+    }
+    97.5% {
+      transform: scaleY(0.05);
     }
   }
   @keyframes blink {
@@ -252,14 +277,14 @@
 
   @keyframes typing {
     0%,
-    40%,
+    65%,
     100% {
-      opacity: 0.4;
-      transform: none;
+      opacity: 0.3;
+      transform: scale(0.8);
     }
-    20% {
-      opacity: 1;
-      transform: translateY(-2px);
+    28% {
+      opacity: 0.95;
+      transform: none;
     }
   }
 
@@ -267,6 +292,11 @@
     from {
       opacity: 0;
       transform: scale(0.9);
+    }
+  }
+  @keyframes draw {
+    from {
+      stroke-dashoffset: 1;
     }
   }
   @keyframes rise {
@@ -281,9 +311,21 @@
       transform: scale(0.96);
     }
   }
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: scale(0.4);
+    }
+  }
   @keyframes fade {
     from {
       opacity: 0;
+    }
+  }
+  @keyframes menu {
+    from {
+      opacity: 0;
+      transform: scale(0.97);
     }
   }
 }
@@ -299,6 +341,7 @@
     --color-line: rgb(48, 48, 48);
     --color-line2: rgb(64, 64, 64);
     --color-side: rgb(28, 28, 28);
+    --color-float: rgb(34, 34, 35);
     --color-card: rgb(38, 38, 38);
     --color-hover: rgb(38, 38, 38);
     --color-active: rgb(48, 48, 48);
@@ -306,13 +349,13 @@
     --color-glass-active: rgba(255, 255, 255, 0.11);
     --color-bubble: rgb(38, 38, 40);
     --color-blue: rgb(96, 165, 250);
-    --color-mine: #0a84ff;
     --color-blue-bg: rgba(96, 165, 250, 0.14);
     --color-cyan: rgb(103, 232, 249);
     --color-cyan-bg: rgba(103, 232, 249, 0.12);
     --color-green: rgb(74, 222, 128);
     --color-green-bg: rgba(74, 222, 128, 0.12);
     --color-red: rgb(248, 113, 113);
+    --color-red-bg: rgba(248, 113, 113, 0.14);
   }
 }
 
@@ -320,6 +363,27 @@
    title bar instead of running under the window's buttons (bridge.ts sets
    data-platform). */
 @custom-variant win (&:where([data-platform="windows"], [data-platform="windows"] *));
+
+/* A bubble that floats over the page, as the rail and what opens by it do. */
+@utility float {
+  background: var(--color-float);
+  box-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.09),
+    0 8px 24px rgba(0, 0, 0, 0.07),
+    0 1px 4px rgba(0, 0, 0, 0.06);
+  @media (prefers-color-scheme: dark) {
+    box-shadow:
+      0 0 0 0.5px rgba(255, 255, 255, 0.13),
+      0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* What's in the middle of the window, clear of the bubbles at its sides,
+   which App.tsx's Room measures, and --inset more. */
+@utility beside {
+  padding-left: calc(var(--left, 0px) + var(--inset, 0px));
+  padding-right: calc(var(--right, 0px) + var(--inset, 0px));
+}
 
 /* Floating glass, for what's over the page, after macOS's Liquid Glass. */
 @utility glass {
@@ -363,29 +427,52 @@
   color: AccentColor;
 }
 
-/* A row of buttons in the title bar, beside the window's own buttons: on a
-   Mac its middle stays level with theirs as the page zooms (--zoom), as
-   far as it fits. Windows has a title bar of its own above the page. */
+/* 28px buttons in the window's top row. */
 @utility title-row {
-  top: max(2px, calc(22px / var(--zoom, 1) - 14px));
-  @variant win {
-    top: 8px;
+  top: calc(var(--row) - 14px);
+}
+
+/* What scrolls under the window's top fades into the page, softly, as in Muse
+   (Veils): it's gone by --from, and all there --soft below. Black over white
+   would turn to a gradient in it, so the person's messages sit over it, and
+   each dissolves as one as it nears the top. Where that can't be done, they
+   just slide under. */
+@utility veil {
+  background: linear-gradient(
+    to bottom,
+    var(--color-page) var(--from),
+    color-mix(in srgb, var(--color-page) 84%, transparent)
+      calc(var(--from) + var(--soft) * 0.25),
+    color-mix(in srgb, var(--color-page) 50%, transparent)
+      calc(var(--from) + var(--soft) * 0.5),
+    color-mix(in srgb, var(--color-page) 16%, transparent)
+      calc(var(--from) + var(--soft) * 0.75),
+    transparent calc(var(--from) + var(--soft))
+  );
+}
+@utility dissolves {
+  position: relative;
+  z-index: 2;
+  @supports (animation-timeline: view()) {
+    animation: dissolve linear both;
+    animation-timeline: view(block calc(var(--bar) + 12px) 0px);
+    animation-range: exit-crossing calc(100% - 48px) exit-crossing 100%;
+  }
+}
+@keyframes dissolve {
+  to {
+    opacity: 0;
   }
 }
 
-/* The chat fades in under the window's top, from --fade-from to --fade-to,
-   and ends behind the middle of the message box: --cut, which the chat
-   sets, is how far that is from the bottom. Nothing shows between the box
-   and the model button. */
-@utility fade-edges {
-  /* The fade leaves out the scroll bar's strip at the right (10px), so the
-     scroll bar runs the window's full height. */
+/* The chat ends behind the middle of the message box, a clean edge: --cut,
+   which the chat sets, is how far that is from the bottom. A mask cuts it,
+   rather than its size, so the scroll bar's strip at the right (10px) runs
+   the window's full height. */
+@utility edges {
   mask-image:
     linear-gradient(
       to bottom,
-      transparent 0,
-      transparent var(--fade-from, 16px),
-      #000 var(--fade-to, 110px),
       #000 calc(100% - var(--cut, 38px)),
       transparent calc(100% - var(--cut, 38px))
     ),
@@ -397,6 +484,12 @@
     0 0,
     100% 0;
   mask-repeat: no-repeat;
+}
+
+/* Windows has a title bar of its own above the page. */
+:root[data-platform="windows"] {
+  --row: 24px;
+  --bar: 50px;
 }
 
 @layer base {
@@ -438,9 +531,11 @@
   /* Every button squeezes while it's pressed and springs back. */
   button {
     cursor: default;
-    transition: transform 0.48s var(--ease-press);
+    transition: transform 0.3s var(--ease-press);
   }
-  button:active:not(:disabled) {
+  /* A switch only slides, and rows of a list only change color (data-row),
+     as a Mac's do. */
+  button:active:not(:disabled, [role="switch"], [data-row], [data-row] *) {
     transform: scale(0.95);
   }
   button:disabled {
@@ -448,6 +543,10 @@
   }
   button:focus:not(:focus-visible) {
     outline: none;
+  }
+  :is(button, a, [role="slider"]):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--color-blue) 55%, transparent);
+    outline-offset: 1px;
   }
   /* Scroll bars are thin and show while the pointer is over what scrolls. */
   ::-webkit-scrollbar {
@@ -470,27 +569,6 @@
   [data-short]::-webkit-scrollbar-thumb,
   [data-short]:hover::-webkit-scrollbar-thumb {
     background-color: transparent;
-  }
-}
-
-/* Once the drawer's list has scrolled (data-scrolled, which the drawer
-   sets), its rows fade out under the search rather than ending at its
-   edge. At rest, nothing's under it. */
-@layer components {
-  .drawer-shade::after {
-    content: "";
-    position: absolute;
-    top: 100%;
-    left: 0;
-    right: 0;
-    height: 24px;
-    background: linear-gradient(var(--color-page), transparent);
-    pointer-events: none;
-    opacity: 0;
-    transition: opacity 0.15s;
-  }
-  .drawer-shade[data-scrolled]::after {
-    opacity: 1;
   }
 }
 
@@ -538,21 +616,24 @@
     border-radius: 5px;
     background: rgba(127, 127, 127, 0.12);
     padding: 1px 4px;
-    font: 14px var(--font-mono);
+    font: 13px var(--font-mono);
+  }
+  .md .code {
+    position: relative;
+    margin: 0 0 12px;
   }
   .md pre {
-    margin: 0 0 12px;
+    margin: 0;
     overflow-x: auto;
     border: 1px solid var(--color-line);
     border-radius: 8px;
     background: var(--color-page);
     padding: 12px;
+    line-height: 20px;
   }
   .md pre code {
     background: none;
     padding: 0;
-    font-size: 14px;
-    line-height: 21px;
   }
   .md blockquote {
     margin: 0 0 12px;
@@ -571,6 +652,12 @@
     border: 1px solid var(--color-line);
     padding: 4px 8px;
   }
+}
+
+/* What's beside a bubble keeps up with its edge while it's dragged. */
+[data-resizing] * {
+  transition: none !important;
+  cursor: col-resize;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -39,6 +39,7 @@ const (
 	trayMessage   = WM_USER + 1 // the icon's events
 	focusMessage  = WM_USER + 3 // another instance asks to show the app
 	updateMessage = WM_USER + 4 // an update is ready to install
+	noticeMessage = WM_USER + 5 // there's something to tell the person
 
 	urlSchemeData = 1 // WM_COPYDATA's dwData for an ollama:// URL
 
@@ -75,10 +76,20 @@ type Tray struct {
 	// update is the version ready to install, once there is one. It's set
 	// from any goroutine; the rest is only touched on the tray's thread.
 	update atomic.Pointer[string]
+	// notice is the next notification to show, set from any goroutine too,
+	// and clicked is what clicking the one showing does, or nil for the
+	// update's.
+	notice  atomic.Pointer[notice]
+	clicked func()
 
 	icon, balloonIcon windows.Handle
 	notified          bool // the update has been announced
 	taskbarCreated    uint32
+}
+
+type notice struct {
+	title, body string
+	click       func()
 }
 
 func init() {
@@ -158,6 +169,13 @@ func (t *Tray) UpdateAvailable(ver string) {
 	pPostMessage.Call(uintptr(t.hwnd), updateMessage, 0, 0)
 }
 
+// Notify shows a notification. Clicking it runs click, on the tray's thread.
+// Any goroutine may call it.
+func (t *Tray) Notify(title, body string, click func()) {
+	t.notice.Store(&notice{title: title, body: body, click: click})
+	pPostMessage.Call(uintptr(t.hwnd), noticeMessage, 0, 0)
+}
+
 func (t *Tray) wndProc(hwnd windows.HWND, message uint32, wparam, lparam uintptr) uintptr {
 	switch message {
 	case trayMessage:
@@ -169,8 +187,9 @@ func (t *Tray) wndProc(hwnd windows.HWND, message uint32, wparam, lparam uintptr
 		case WM_CONTEXTMENU:
 			t.showMenu(int32(int16(wparam)), int32(int16(wparam>>16)))
 		case NIN_BALLOONUSERCLICK:
-			// The update's notification.
-			if t.update.Load() != nil {
+			if t.clicked != nil {
+				t.clicked()
+			} else if t.update.Load() != nil {
 				t.app.DoUpdate()
 			}
 		}
@@ -186,6 +205,19 @@ func (t *Tray) wndProc(hwnd windows.HWND, message uint32, wparam, lparam uintptr
 		return 0
 	case updateMessage:
 		t.announceUpdate()
+		return 0
+	case noticeMessage:
+		if n := t.notice.Swap(nil); n != nil {
+			t.clicked = n.click
+			nid := t.data()
+			nid.flags = NIF_INFO
+			nid.infoFlags = NIIF_RESPECT_QUIET_TIME
+			setText(nid.infoTitle[:], n.title)
+			setText(nid.info[:], n.body)
+			if err := shellNotifyIcon(NIM_MODIFY, nid); err != nil {
+				slog.Debug("failed to show a notification", "error", err)
+			}
+		}
 		return 0
 	case WM_SETTINGCHANGE:
 		if lparam != 0 && windows.UTF16PtrToString(pointerAt[uint16](lparam)) == "ImmersiveColorSet" {
@@ -306,7 +338,7 @@ func (t *Tray) announceUpdate() {
 	if ver == nil || t.notified {
 		return
 	}
-	t.notified = true
+	t.notified, t.clicked = true, nil
 	t.setIcon()
 
 	nid := t.data()
@@ -323,11 +355,20 @@ func (t *Tray) announceUpdate() {
 	if *ver != "" {
 		message = fmt.Sprintf("Ollama version %s is ready to install", *ver)
 	}
-	copy(nid.infoTitle[:len(nid.infoTitle)-1], windows.StringToUTF16("Update available"))
-	copy(nid.info[:len(nid.info)-1], windows.StringToUTF16(message))
+	setText(nid.infoTitle[:], "Update available")
+	setText(nid.info[:], message)
 	if err := shellNotifyIcon(NIM_MODIFY, nid); err != nil {
 		slog.Warn("failed to show the update notification", "error", err)
 	}
+}
+
+// setText puts s in a fixed space for UTF-16 text, cut to fit.
+func setText(space []uint16, s string) {
+	text, err := windows.UTF16FromString(s)
+	if err != nil {
+		return
+	}
+	copy(space[:len(space)-1], text)
 }
 
 func shellNotifyIcon(message uintptr, nid *notifyIconData) error {

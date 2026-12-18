@@ -15,9 +15,11 @@ import {
   useStore,
 } from "./store";
 import type { Ollama } from "./types";
-import { Avatar, Button, Icon, Spinner, Switch } from "./ui";
+import { Avatar, Icon, Page, Pill, Switch } from "./ui";
 
-const lengths = [4096, 8192, 16384, 32768, 65536, 131072, 262144];
+// lengths are the context lengths to choose from. 0 is the server's own, by
+// how much memory the computer has.
+const lengths = [0, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 
 // Settings is a page of its own, laid out as the Ollama app's Settings
 // always were: the account, then how Ollama runs, then where chats work,
@@ -87,11 +89,12 @@ export function Settings() {
   if (!ready) return <section className="flex-1" />;
 
   return (
-    <section data-find className="flex-1 overflow-y-auto pl-[76px] select-none">
+    <Page>
       <fieldset
+        data-beside
         disabled={resetting}
         aria-busy={resetting}
-        className="mx-auto flex max-w-4xl flex-col gap-4 border-0 px-10 pt-14 pb-12"
+        className="mx-auto flex max-w-4xl flex-col gap-4 border-0 px-10 pt-[calc(var(--bar)+26px)] pb-12"
       >
         <h1 className="m-0 mb-2 text-[28px] font-semibold tracking-[-0.6px]">
           Settings
@@ -170,7 +173,8 @@ export function Settings() {
               detail="Context length determines how much of your conversation local LLMs can remember and use to generate responses."
             >
               <Stops
-                value={o.contextLength || o.defaultContextLength || 0}
+                value={o.contextLength}
+                usual={o.defaultContextLength}
                 onChange={(contextLength) => change({ contextLength })}
               />
             </Row>
@@ -178,20 +182,6 @@ export function Settings() {
         )}
         {app && (
           <Card>
-            <Row
-              icon="folder"
-              label="Working folder"
-              detail="Chats read and change files in this folder."
-            >
-              <Path
-                value={app.prefs.folder}
-                browse={
-                  app.host.folders &&
-                  (() =>
-                    browse("Working folder", (folder) => prefs({ folder })))
-                }
-              />
-            </Row>
             <Row
               icon="lock.shield"
               label="Auto review"
@@ -213,14 +203,14 @@ export function Settings() {
           >
             <h2
               id="apps-heading"
-              className="m-0 px-1 text-xs font-medium tracking-wider text-subtle uppercase"
+              className="m-0 text-xs font-medium tracking-wider text-subtle uppercase"
             >
               Apps
             </h2>
             <DesktopApps />
           </section>
         )}
-        <div className="flex items-center justify-between gap-4 px-4">
+        <div className="flex items-center justify-between gap-4">
           {/* Help, which the account menu had. */}
           <nav className="flex gap-4 text-[13px] text-muted">
             {(
@@ -241,10 +231,9 @@ export function Settings() {
               </a>
             ))}
           </nav>
-          <Button onClick={reset} disabled={resetting || !o}>
-            {resetting && <Spinner small />}
+          <Pill onClick={reset} disabled={resetting || !o}>
             {resetting ? "Resetting…" : "Reset to defaults"}
-          </Button>
+          </Pill>
         </div>
       </fieldset>
       {saved && (
@@ -255,7 +244,7 @@ export function Settings() {
           Saved
         </p>
       )}
-    </section>
+    </Page>
   );
 }
 
@@ -294,12 +283,12 @@ function AccountCard() {
             <div className="text-[14px]/6 text-muted">{account.email}</div>
             <div className="mt-2 flex gap-2">
               {(account.plan || "free") === "free" && (
-                <Button primary href="https://ollama.com/upgrade">
+                <Pill primary href="https://ollama.com/upgrade">
                   Upgrade
-                </Button>
+                </Pill>
               )}
-              <Button href="https://ollama.com/settings">Manage</Button>
-              <Button onClick={signOut}>Sign out</Button>
+              <Pill href="https://ollama.com/settings">Manage</Pill>
+              <Pill onClick={signOut}>Sign out</Pill>
             </div>
           </div>
           <Avatar src={account.avatar} name={account.name} size={40} />
@@ -310,9 +299,7 @@ function AccountCard() {
             <div className="text-[14px]/6 font-medium">Ollama account</div>
             <div className="text-[14px]/6 text-muted">Not connected</div>
           </div>
-          {account.signinUrl && (
-            <Button href={account.signinUrl}>Sign In</Button>
-          )}
+          {account.signinUrl && <Pill href={account.signinUrl}>Sign In</Pill>}
         </div>
       )}
     </Card>
@@ -344,7 +331,10 @@ function Row({
 }) {
   return (
     <div className="flex items-start gap-3">
-      <Icon name={icon} size={16} className="mt-1 text-ink" />
+      {/* Icons are as wide as they're drawn, so a column keeps the text even. */}
+      <span className="mt-1 grid h-4 w-5 shrink-0 place-items-center text-ink">
+        <Icon name={icon} size={16} />
+      </span>
       <div className="min-w-0 flex-1">
         <div className="text-[14px]/6 font-medium">{label}</div>
         <div className="text-[14px]/6 text-muted">{detail}</div>
@@ -369,13 +359,12 @@ function Path({
         readOnly
         value={value}
         aria-label="Folder"
-        className="h-9 min-w-0 flex-1 rounded-lg border border-line2 bg-card px-3 text-[14px] text-ink shadow-xs outline-none"
+        className="h-9 min-w-0 flex-1 rounded-lg border border-line2 bg-card px-3 text-[14px] text-ink outline-none"
       />
       {browse && (
-        <Button onClick={browse} className="px-2.5">
-          <Icon name="folder" size={13} />
+        <Pill onClick={browse} className="shrink-0">
           Browse
-        </Button>
+        </Pill>
       )}
     </div>
   );
@@ -383,19 +372,28 @@ function Path({
 
 // Stops is the context length's slider: a track with a stop for each
 // length, and a knob on the one chosen. Dragging moves the knob, and
-// letting go chooses. Until a length is chosen it shows the server's
-// default, which the app reads from the server's log; when that isn't
-// known, no stop shows as chosen, and the slider still works.
+// letting go chooses. The first leaves it to the server, whose own length
+// (usual) shows on hover when the app knows it. A length between stops, set
+// some other way, shows at the one below.
 function Stops({
   value,
+  usual,
   onChange,
 }: {
   value: number;
+  usual?: number;
   onChange(v: number): void;
 }) {
   const [at, setAt] = useState(value);
   const track = useRef<HTMLDivElement>(null);
   useEffect(() => setAt(value), [value]);
+  const stop = at
+    ? Math.max(
+        1,
+        lengths.findLastIndex((l) => l <= at),
+      )
+    : 0;
+  const name = (l: number) => (l ? `${Math.round(l / 1024)}k` : "Auto");
 
   const nearest = (x: number) => {
     const r = track.current!.getBoundingClientRect();
@@ -411,8 +409,8 @@ function Stops({
         aria-label="Context length"
         aria-valuemin={lengths[0]}
         aria-valuemax={lengths[lengths.length - 1]}
-        aria-valuenow={at || undefined}
-        aria-valuetext={at ? `${at / 1024}k` : "Automatic"}
+        aria-valuenow={at}
+        aria-valuetext={name(at)}
         tabIndex={0}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -431,13 +429,13 @@ function Stops({
         }}
         onKeyDown={(e) => {
           const i =
-            lengths.indexOf(at) +
+            stop +
             (e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0);
           if (i < 0 || i >= lengths.length || lengths[i] === at) return;
           e.preventDefault();
           onChange(lengths[i]);
         }}
-        className="relative mx-2 h-5 cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-blue"
+        className="relative mx-3.5 h-5 cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-blue"
       >
         <div className="absolute inset-x-0 top-2 h-1 rounded-full bg-active" />
         {lengths.map((l, i) => (
@@ -446,20 +444,21 @@ function Stops({
             className="absolute top-0 grid size-5 -translate-x-1/2 place-items-center"
             style={{ left: `${(i / (lengths.length - 1)) * 100}%` }}
           >
-            {l === at && (
+            {i === stop && (
               <div className="size-4 rounded-full border border-subtle bg-white shadow-xs" />
             )}
           </div>
         ))}
       </div>
-      <div className="relative mx-2 mt-1 h-4">
+      <div className="relative mx-3.5 mt-1 h-4">
         {lengths.map((l, i) => (
           <span
             key={l}
+            title={!l && usual ? `${name(usual)} on this computer` : undefined}
             className="absolute -translate-x-1/2 text-xs text-muted"
             style={{ left: `${(i / (lengths.length - 1)) * 100}%` }}
           >
-            {l / 1024}k
+            {name(l)}
           </span>
         ))}
       </div>

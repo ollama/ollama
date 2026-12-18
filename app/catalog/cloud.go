@@ -13,11 +13,11 @@ const (
 	BillingURL = "https://ollama.com/settings/billing"
 )
 
-// Problem is why Ollama's cloud turned a request down, when the person can
-// do something about it: sign in, wait for a limit or upgrade, or sort out
-// billing.
+// Problem is why a request was turned down, when the person can do
+// something about it: sign in, wait for a limit or upgrade, or sort out
+// billing for Ollama's cloud, or here, download the model or start Ollama.
 type Problem struct {
-	// Kind is signin, limit, plan or billing.
+	// Kind is signin, limit, plan, billing, missing or server.
 	Kind string `json:"kind"`
 	// Reason is the limit reached: session, weekly, monthly or team.
 	Reason string `json:"reason,omitempty"`
@@ -30,8 +30,8 @@ var (
 	unauthorized = regexp.MustCompile(`\b401\b|(?i)\bunauthorized\b`)
 )
 
-// ProblemOf reads a cloud error as a harness passes it on, with ollama.com's
-// own words in it.
+// ProblemOf reads an error as the agent passes it on, with the server's or
+// ollama.com's own words in it.
 func ProblemOf(message string) *Problem {
 	m := strings.ToLower(message)
 	switch {
@@ -47,6 +47,10 @@ func ProblemOf(message string) *Problem {
 		return &Problem{Kind: "billing"}
 	case unauthorized.MatchString(message):
 		return &Problem{Kind: "signin"}
+	case strings.Contains(m, "model") && strings.Contains(m, "not found"):
+		return &Problem{Kind: "missing"}
+	case strings.Contains(m, "connection refused"), strings.Contains(m, "actively refused"):
+		return &Problem{Kind: "server"}
 	}
 	return nil
 }
@@ -67,6 +71,10 @@ func (p Problem) Notice(model string) Notice {
 		return Notice{Title: "Sign in to use " + model, Detail: model + " runs in Ollama's cloud. An account is free.", Link: "Sign in"}
 	case "plan":
 		return Notice{Title: model + " isn't included in free use", Detail: "Subscribe to use it, or add usage credits.", Link: "See plans", URL: PlansURL}
+	case "missing":
+		return Notice{Title: "Couldn't find " + model, Detail: "Choose another model below, or download it from More models."}
+	case "server":
+		return Notice{Title: "Ollama isn't running", Detail: "It may still be starting. Try again in a moment."}
 	case "billing":
 		return Notice{Title: "Your Ollama payment needs attention", Detail: "Update your payment method to keep using cloud models.", Link: "Update billing", URL: BillingURL}
 	}

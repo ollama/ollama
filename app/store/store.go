@@ -104,6 +104,22 @@ type Chat struct {
 	Title        string          `json:"title"`
 	CreatedAt    time.Time       `json:"created_at"`
 	BrowserState json.RawMessage `json:"browser_state,omitempty"`
+	// Folder is the folder the chat works in, if it has one.
+	Folder string `json:"folder,omitempty"`
+}
+
+// Change is a file one of a chat's replies changed, as it was before and
+// after. Before or After is nil if the file wasn't there.
+type Change struct {
+	// Message is which of the person's messages the reply is to, from 0.
+	Message int
+	// Path is the file's, in Folder.
+	Folder, Path  string
+	Before, After []byte
+	// Mode is the file's permissions.
+	Mode uint32
+	// Undone says the file was put back as it was before.
+	Undone bool
 }
 
 // NewChat creates a new Chat with the ID, with CreatedAt timestamp initialized
@@ -517,6 +533,23 @@ func (s *Store) SetChat(chat Chat) error {
 	}
 
 	return s.db.saveChat(chat)
+}
+
+// Changes returns the files a chat's replies changed, in order.
+func (s *Store) Changes(id string) ([]Change, error) {
+	if err := s.ensureDB(); err != nil {
+		return nil, err
+	}
+	return s.db.getChanges(id)
+}
+
+// SetChanges keeps the files a chat's replies changed, in place of what was
+// kept before. The chat must be kept first.
+func (s *Store) SetChanges(id string, changes []Change) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+	return s.db.setChanges(id, changes)
 }
 
 func (s *Store) DeleteChat(id string) error {

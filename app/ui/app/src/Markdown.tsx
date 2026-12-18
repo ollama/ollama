@@ -1,6 +1,35 @@
-import { memo, useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { CopyButton } from "./ui";
+
+// These stay the same from one drawing to the next, so a reply streaming in
+// keeps the links and code it has rather than making them again.
+const plugins = [remarkGfm];
+const components: Components = {
+  a: ({ href, children }) => (
+    <a href={href} target="_blank" rel="noreferrer">
+      {children}
+    </a>
+  ),
+  img: ({ alt }) => (alt ? <span>{alt}</span> : null),
+  pre: ({ children }) => <Code>{children}</Code>,
+};
+
+// Code is a block of code, with a button that copies it.
+function Code({ children }: { children?: ReactNode }) {
+  const pre = useRef<HTMLPreElement>(null);
+  return (
+    <div className="code group/code">
+      <pre ref={pre}>{children}</pre>
+      <CopyButton
+        label="Copy code"
+        text={() => pre.current?.textContent?.trimEnd() ?? ""}
+        className="absolute top-1.5 right-1.5 bg-page opacity-0 group-hover/code:opacity-100 focus-visible:opacity-100"
+      />
+    </div>
+  );
+}
 
 // Markdown draws a reply, styled by .md in index.css. react-markdown builds
 // React elements rather than HTML, so a reply can't put markup in the page.
@@ -21,17 +50,7 @@ export const Markdown = memo(function Markdown({
   const [shown, moving] = useSteady(text, live);
   return (
     <div className="md">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noreferrer">
-              {children}
-            </a>
-          ),
-          img: ({ alt }) => (alt ? <span>{alt}</span> : null),
-        }}
-      >
+      <ReactMarkdown remarkPlugins={plugins} components={components}>
         {moving ? tidy(shown) : tidy(text, true)}
       </ReactMarkdown>
     </div>
@@ -40,7 +59,7 @@ export const Markdown = memo(function Markdown({
 
 // useSteady is how much of a reply to show, and whether it's still
 // moving. While the reply streams in, what's shown catches up with what's
-// come a few characters each frame, taking about a quarter of a second
+// come a few characters each frame, taking about a sixth of a second
 // however much is waiting: bursts of words flow in rather than jump. A
 // reply that's already there shows at once.
 function useSteady(text: string, live: boolean): [string, boolean] {
@@ -58,7 +77,7 @@ function useSteady(text: string, live: boolean): [string, boolean] {
         if (n >= all.length) return n;
         return Math.min(
           all.length,
-          n + Math.max(2, Math.ceil((all.length - n) / 15)),
+          n + Math.max(2, Math.ceil((all.length - n) / 10)),
         );
       });
       frame = requestAnimationFrame(step);

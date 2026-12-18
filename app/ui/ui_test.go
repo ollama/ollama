@@ -24,10 +24,11 @@ import (
 )
 
 // model plays Ollama's server: every reply is "Hello from the model.", and
-// it keeps what it was asked. Asked to name a conversation, as the main
-// chat's topic is named, it says "Title: Saying hello.". With command set,
-// asked to "run it", it first asks to run the command, then says hello.
-// Asked to "read" files, it first asks to read them all at once.
+// it keeps what it was asked. Asked to name a conversation, it says "Title:
+// Saying hello.". With command set, asked to "run it", it first asks to run
+// the command, then says hello. Asked to "read" files, it first asks to read
+// them all at once, and asked to "write" a file, to write what follows its
+// name in it.
 type model struct {
 	mu       sync.Mutex
 	requests []string
@@ -60,7 +61,7 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Loading the model.
 		fmt.Fprintln(w, `{"model":"fake","done":true}`)
 		return
-	case req.Messages[0].Content == topicPrompt:
+	case req.Messages[0].Content == namePrompt:
 		fmt.Fprintln(w, `{"model":"fake","message":{"role":"assistant","content":"\"Title: Saying hello.\""},"done":true}`)
 		return
 	}
@@ -72,6 +73,12 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if last := req.Messages[len(req.Messages)-1]; command != "" && last.Role == "user" && strings.Contains(last.Content, "run it") {
 		call, _ := json.Marshal(map[string]any{"id": "call_1", "function": map[string]any{"name": "bash", "arguments": map[string]any{"command": command}}})
 		fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":[%s]},"done":true,"done_reason":"stop"}`+"\n", call)
+		return
+	}
+	if last := req.Messages[len(req.Messages)-1]; last.Role == "user" && strings.HasPrefix(last.Content, "write ") {
+		f := strings.SplitN(last.Content, " ", 3)
+		call, _ := json.Marshal(map[string]any{"id": "call_1", "function": map[string]any{"name": "write", "arguments": map[string]any{"path": f[1], "content": f[2]}}})
+		fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":[%s]},"done":true,"done_reason":"stop","prompt_eval_count":100,"eval_count":20}`+"\n", call)
 		return
 	}
 	if last := req.Messages[len(req.Messages)-1]; last.Role == "user" && strings.HasPrefix(last.Content, "read ") {
@@ -110,7 +117,7 @@ func newServer(t *testing.T, path string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	settings.SelectedModel, settings.WorkingDir = "fake", t.TempDir()
+	settings.SelectedModel = "fake"
 	if err := st.SetSettings(settings); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +130,15 @@ func newServer(t *testing.T, path string) *Server {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// inFolder is the folder new chats work in, made before one needs it.
+func inFolder(t *testing.T) string {
+	t.Helper()
+	if err := os.MkdirAll(ownFolder(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return ownFolder()
 }
 
 func handle[T any](t *testing.T, s *Server, op string, args any) T {
@@ -286,76 +302,74 @@ func TestIncognito(t *testing.T) {
 	}
 }
 
-// TestMainChat checks there's one main chat: the same each time the page
-// asks, never the side chat a new chat starts, not deleted, and the same
-// after the app starts again once something's been said in it.
-func TestMainChat(t *testing.T) {
-	fake := &model{}
-	ts := httptest.NewServer(fake)
-	defer ts.Close()
-	t.Setenv("OLLAMA_HOST", ts.URL)
-	db := filepath.Join(t.TempDir(), "db.sqlite")
-
-	s := newServer(t, db)
-	main := handle[State](t, s, "app.state", nil).Main
-	if main == "" {
-		t.Fatal("no main chat")
-	}
-	if again := handle[State](t, s, "app.state", nil).Main; again != main {
-		t.Errorf("main chat = %s, then %s", main, again)
-	}
-	if side := handle[Summary](t, s, "chat.new", nil); side.ID == main {
-		t.Errorf("a new chat is the main chat")
-	}
-	data, _ := json.Marshal(map[string]string{"id": main})
-	if _, err := s.Handle(context.Background(), "chat.delete", data); err == nil {
-		t.Error("the main chat was deleted")
-	}
-	handle[any](t, s, "chat.send", map[string]string{"id": main, "text": "say hello"})
-	waitDone(t, s, main)
-	s.Close()
-
-	s = newServer(t, db)
-	defer s.Close()
-	if again := handle[State](t, s, "app.state", nil).Main; again != main {
-		t.Errorf("after starting again, main chat = %s, want %s", again, main)
-	}
-	snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": main})
-	if got := blockKinds(snap.Blocks); got != "user text end" {
-		t.Errorf("main chat blocks = %s", got)
-	}
-}
-
-// TestMainTopic checks that after a reply in the main chat, its title is
-// what it's about now, as its model names it, and a side chat's title is
-// still its first message.
-func TestMainTopic(t *testing.T) {
-	fake := &model{}
-	ts := httptest.NewServer(fake)
+// TestNames checks a session's model names it after the first reply, not
+// after the second, and never once the person has.
+func TestNames(t *testing.T) {
+	ts := httptest.NewServer(&model{})
 	defer ts.Close()
 	t.Setenv("OLLAMA_HOST", ts.URL)
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
+	title := func(id string) string {
+		return handle[Snapshot](t, s, "chat.open", map[string]string{"id": id}).Chat.Title
+	}
 
-	main := handle[State](t, s, "app.state", nil).Main
-	handle[any](t, s, "chat.send", map[string]string{"id": main, "text": "say hello"})
-	waitDone(t, s, main)
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		title := handle[Snapshot](t, s, "chat.open", map[string]string{"id": main}).Chat.Title
-		if title == "Saying hello" {
-			break
-		}
+	chat := handle[Summary](t, s, "chat.new", nil)
+	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "hi"})
+	waitDone(t, s, chat.ID)
+	for deadline := time.Now().Add(10 * time.Second); title(chat.ID) != "Saying hello"; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("main chat's title = %q, want Saying hello", title)
+			t.Fatalf("title = %q, want Saying hello", title(chat.ID))
 		}
 	}
 
-	side := handle[Summary](t, s, "chat.new", nil)
-	handle[any](t, s, "chat.send", map[string]string{"id": side.ID, "text": "say goodbye"})
-	waitDone(t, s, side.ID)
-	time.Sleep(200 * time.Millisecond)
-	if title := handle[Snapshot](t, s, "chat.open", map[string]string{"id": side.ID}).Chat.Title; title != "say goodbye" {
-		t.Errorf("side chat's title = %q, want say goodbye", title)
+	if _, ok := s.chats.nameless(chat.ID); !ok {
+		t.Error("with one message said, its model can't name it")
+	}
+	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "and again"})
+	waitDone(t, s, chat.ID)
+	if _, ok := s.chats.nameless(chat.ID); ok {
+		t.Error("its model names it after the second message")
+	}
+	handle[any](t, s, "chat.rename", map[string]string{"id": chat.ID, "title": "Mine"})
+	s.chats.rename(chat.ID, "The model's", false)
+	if got := title(chat.ID); got != "Mine" {
+		t.Errorf("the person's title became %q", got)
+	}
+}
+
+// TestDelete checks a session deleted is gone, and comes back whole when
+// the person wants it back.
+func TestDelete(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s := newServer(t, db)
+	chat := handle[Summary](t, s, "chat.new", nil)
+	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "say hello"})
+	waitDone(t, s, chat.ID)
+	s.Close()
+
+	// From history, as after starting again.
+	s = newServer(t, db)
+	defer s.Close()
+	id := map[string]string{"id": chat.ID}
+	handle[any](t, s, "chat.delete", id)
+	if list := handle[[]Summary](t, s, "chat.list", nil); len(list) != 0 {
+		t.Errorf("after deleting, the list is %+v", list)
+	}
+	handle[any](t, s, "chat.restore", id)
+	if got := blockKinds(handle[Snapshot](t, s, "chat.open", id).Blocks); got != "user text end" {
+		t.Errorf("brought back, its blocks are %s", got)
+	}
+	s.history.flush()
+	if _, blocks, _, _, err := s.history.read(chat.ID); err != nil || blockKinds(blocks) != "user text end" {
+		t.Errorf("brought back, history has %s, %v", blockKinds(blocks), err)
+	}
+	data, _ := json.Marshal(id)
+	if _, err := s.Handle(t.Context(), "chat.restore", data); err == nil {
+		t.Error("brought back twice")
 	}
 }
 
@@ -433,7 +447,7 @@ func TestAlways(t *testing.T) {
 	t.Setenv("OLLAMA_HOST", ts.URL)
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
-	if err := os.WriteFile(filepath.Join(s.saved().Folder, ".env"), []byte("KEY=1"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(inFolder(t), ".env"), []byte("KEY=1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -452,8 +466,8 @@ func TestAlways(t *testing.T) {
 }
 
 // TestRedirect checks a message sent while a call waits for the person
-// takes over: the call doesn't run, and the model answers the new message
-// knowing what was said before.
+// says what to do instead: the call doesn't run, and the model hears the
+// message at once, in the same turn.
 func TestRedirect(t *testing.T) {
 	fake := &model{command: "echo ran-it"}
 	ts := httptest.NewServer(fake)
@@ -470,10 +484,10 @@ func TestRedirect(t *testing.T) {
 	if got := blockKinds(snap.Blocks); got != "user tool end user text end" {
 		t.Errorf("blocks = %s", got)
 	}
-	if b := snap.Blocks[1]; b.State != "skipped" {
-		t.Errorf("the call that waited is %s, want skipped", b.State)
+	if b := snap.Blocks[1]; b.State != "denied" {
+		t.Errorf("the call that waited is %s, want denied", b.State)
 	}
-	if req := fake.last(); !strings.Contains(req, "run it") || !strings.Contains(req, "say hello instead") {
+	if req := fake.last(); !strings.Contains(req, "run it") || !strings.Contains(req, "declined") || !strings.Contains(req, "say hello instead") {
 		t.Errorf("the model didn't hear both messages: %s", req)
 	}
 }
@@ -549,5 +563,24 @@ func TestOldAppChats(t *testing.T) {
 				t.Errorf("%s was kept as %s, %d bytes, not %d", f.Filename, got[i].Filename, len(got[i].Data), len(f.Data))
 			}
 		}
+	}
+}
+
+// TestReset checks resetting puts every setting of how Ollama runs back,
+// the context length too.
+func TestReset(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+
+	o := handle[Ollama](t, s, "ollama.get", nil)
+	o.Expose, o.ContextLength, o.AutoUpdate, o.Models = true, 65536, false, t.TempDir()
+	if o = handle[Ollama](t, s, "ollama.set", map[string]any{"ollama": o}); !o.Expose || o.ContextLength != 65536 || o.AutoUpdate || o.ModelsDefault {
+		t.Fatalf("set = %+v", o)
+	}
+	if o = handle[Ollama](t, s, "ollama.reset", nil); o.Expose || o.ContextLength != 0 || !o.AutoUpdate || !o.ModelsDefault {
+		t.Errorf("reset = %+v", o)
 	}
 }

@@ -248,7 +248,9 @@ func main() {
 			go installUpdate()
 			return nil
 		},
-		Apps: desktopApps(),
+		Apps:   desktopApps(),
+		Notify: notify,
+		Reveal: reveal,
 	})
 	if err != nil {
 		slog.Error("failed to start the chats", "error", err)
@@ -402,6 +404,25 @@ func handleConnectURLScheme() {
 	}
 
 	openInBrowser(connectURL)
+}
+
+// reveal shows a folder in Finder or File Explorer, or the folder a file is
+// in. It never opens the file, or a folder that's an app.
+func reveal(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		if !info.IsDir() {
+			path = "/select," + path
+		}
+		return exec.Command("explorer.exe", path).Start()
+	}
+	if info.IsDir() {
+		return exec.Command("open", "-a", "Finder", path).Start()
+	}
+	return exec.Command("open", "-R", path).Start()
 }
 
 // openInBrowser opens the specified URL in the default browser

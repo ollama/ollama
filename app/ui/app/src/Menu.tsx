@@ -1,20 +1,20 @@
-import { useEffect, type CSSProperties, type ReactNode, type Ref } from "react";
+import { useEffect, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "./ui";
 
 // Menus look like Claude's: a white panel with soft rounded corners and a
 // shadow, compact rows with an icon and the label, and at the end a value,
 // a key, a check, or a chevron to a submenu. They float over the window by
-// what opened them (useFit places them), over a backdrop that closes them,
-// as do Escape and choosing a row.
+// what opened them (usePlace puts them there), over a backdrop that closes them,
+// as do Escape and choosing a row. They open from what opened them, quickly,
+// and don't move once open.
 
 export const panel =
-  "fixed max-h-[70vh] overflow-y-auto rounded-[14px] bg-page p-1 shadow-[0_10px_30px_rgba(0,0,0,0.13),0_2px_6px_rgba(0,0,0,0.06)] ring-1 ring-black/[0.04]";
+  "fixed max-h-[70vh] overflow-y-auto rounded-[14px] bg-page p-1 shadow-[0_10px_30px_rgba(0,0,0,0.13),0_2px_6px_rgba(0,0,0,0.06)] ring-1 ring-black/[0.04] dark:bg-card dark:ring-white/10";
 
 // Layer is a menu's backdrop and what's on it. It goes at the end of the
-// page, so the menu floats over the window wherever what opened it is: in
-// the rail, its glass would otherwise hold the menu inside it, as anything
-// with a backdrop filter holds what's fixed in it.
+// page, so the menu floats over the window wherever what opened it is: the
+// list would otherwise cut it off at its edge.
 export function Layer({
   onClose,
   children,
@@ -60,26 +60,18 @@ export function Layer({
   );
 }
 
-// Panel is a menu's panel, placed by the element whose anchor name it
-// gives.
+// Panel is a menu's panel, which usePlace places.
 export function Panel({
   ref,
-  anchor,
   className = "",
   children,
 }: {
   ref: Ref<HTMLDivElement>;
-  anchor: string;
   className?: string;
   children: ReactNode;
 }) {
   return (
-    <div
-      ref={ref}
-      role="menu"
-      className={`${panel} ${className}`}
-      style={{ positionAnchor: anchor } as CSSProperties}
-    >
+    <div ref={ref} role="menu" className={`${panel} animate-menu ${className}`}>
       {children}
     </div>
   );
@@ -98,8 +90,8 @@ export function Label({ children }: { children: ReactNode }) {
   );
 }
 
-// Row is one row of a menu. A row with a submenu is open while its
-// submenu shows, and anchors it.
+// Row is one row of a menu. A row with a submenu is open while its submenu
+// shows, by it.
 export function Row({
   icon,
   label,
@@ -110,7 +102,6 @@ export function Row({
   checked,
   more,
   open,
-  anchor,
   danger,
   href,
   onHover,
@@ -126,8 +117,6 @@ export function Row({
   checked?: boolean;
   more?: boolean;
   open?: boolean;
-  // anchor names the row while it's open, for its submenu.
-  anchor?: string;
   danger?: boolean;
   href?: string;
   onHover?: () => void;
@@ -135,7 +124,7 @@ export function Row({
   // children go at the end, such as a switch.
   children?: ReactNode;
 }) {
-  const look = `flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-[5px] text-left text-[14px] leading-5 whitespace-nowrap ${danger ? "text-red" : "text-ink"} ${onClick || href ? "hover:bg-hover" : ""} ${open ? "bg-hover" : ""}`;
+  const look = `flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-[5px] text-left text-[14px] leading-5 whitespace-nowrap ${danger ? "text-red" : "text-ink"} ${onClick || href ? "hover:bg-hover dark:hover:bg-active" : ""} ${open ? "bg-hover dark:bg-active" : ""}`;
   const inner = (
     <>
       {icon && (
@@ -192,7 +181,6 @@ export function Row({
       data-open={open || undefined}
       disabled={!onClick}
       className={`${look} disabled:opacity-100`}
-      style={open && anchor ? ({ anchorName: anchor } as CSSProperties) : {}}
     >
       {inner}
     </button>

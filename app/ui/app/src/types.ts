@@ -4,14 +4,17 @@
 // Block is one part of a transcript (app/ui/chats.go).
 export type Block = {
   id: string;
-  kind: "user" | "text" | "thinking" | "tool" | "error" | "end";
+  kind: "user" | "text" | "thinking" | "tool" | "error" | "notice" | "end";
   // Unix milliseconds.
   time?: number;
   text?: string;
   name?: string;
   args?: Record<string, unknown>;
-  // A tool: waiting, running, done, failed, denied or skipped.
+  // A tool: waiting, running, done, failed, denied or skipped. A notice:
+  // running, done, failed or skipped.
   state?: string;
+  // away says a command went on in the background.
+  away?: boolean;
   output?: string;
   review?: Review;
   patch?: string;
@@ -21,7 +24,7 @@ export type Block = {
   model?: string;
   local?: boolean;
   // problem is set on an error the person can do something about, such
-  // as signing in: kind is signin, plan, billing or limit.
+  // as signing in: kind is signin, plan, billing, limit, missing or server.
   problem?: {
     kind: string;
     title: string;
@@ -31,7 +34,30 @@ export type Block = {
   };
   // files are what a user block's message came with.
   files?: Attached[];
+  // changes are the files the reply an end block closes changed.
+  changes?: Changes;
 };
+
+// Changes are files a reply, or a whole chat, changed
+// (app/ui/changes.go). undone says they were put back.
+// Changes are what a reply changed, or what the chat's folder has, which
+// in a Git repository (repo) is what changed since the last commit.
+export type Changes = { files: Changed[]; undone?: boolean; repo?: boolean };
+
+export type Changed = {
+  path: string;
+  added: number;
+  removed: number;
+  state?: "new" | "deleted";
+  patch?: string;
+};
+
+// PutBack says how putting files back went: how many were, and the ones
+// left alone, as they've changed since.
+export type PutBack = { files: number; skipped?: string[] };
+
+// Queued is a message the model hasn't got to yet.
+export type Queued = { id: string; text: string; files?: Outgoing[] };
 
 // Attached is a file a message came with (app/ui/files.go): its name, its
 // path when it has one, and for an image a small copy, as a data URL.
@@ -63,9 +89,43 @@ export type Summary = {
   updated: string;
   // incognito chats aren't kept or listed (ui.Summary).
   incognito?: boolean;
+  // changed counts the files its replies changed, or in a Git repository,
+  // the files changed since the last commit, and branch is the branch it's on.
+  changed?: number;
+  branch?: string;
+  // worktree says a new chat is to work in a worktree of its folder, and from
+  // is the folder a chat's worktree was made from. gone says its folder isn't
+  // there anymore.
+  worktree?: boolean;
+  from?: string;
+  gone?: boolean;
+  // edited is the block of the message last edited, while that can be
+  // undone.
+  edited?: string;
+  // context is how full the model's window is, in tokens. Earlier messages
+  // are summarized once it reaches limit.
+  context?: { used: number; window: number; limit: number };
 };
 
-export type Transcript = { chat: Summary; blocks: Block[] };
+// Usage is how full a model's window is with a chat, in tokens, and how the
+// model runs. What isn't known is left out (ui.Usage).
+export type Usage = NonNullable<Summary["context"]> & {
+  system?: number;
+  tools?: number;
+  speed?: number;
+  cloud?: boolean;
+  quantization?: string;
+  size?: number;
+  gpu?: number;
+  machine?: string;
+  memory?: number;
+};
+
+export type Transcript = {
+  chat: Summary;
+  blocks: Block[];
+  queued?: Queued[];
+};
 
 // Snapshot is a chat as of event seq.
 export type Snapshot = Transcript & { seq: number };
@@ -75,20 +135,26 @@ export type Prefs = {
   model: string;
   effort: string;
   mode: "ask" | "auto";
-  folder: string;
 };
 
-export type Page = "chat" | "new" | "incognito" | "settings" | "apps";
+export type Page =
+  "chat" | `chat/${string}` | "new" | "incognito" | "settings" | "apps";
 
 // AppState is app.state's result.
 export type AppState = {
-  user: { name: string; firstName: string };
+  user: { name: string; firstName: string; home: string };
   prefs: Prefs;
-  // main is the main chat; every other chat is a side chat.
-  main: string;
+  // folder is where new chats work.
+  folder: string;
   onboarding: boolean;
   page: Page | "";
-  host: { folders: boolean; files: boolean; apps: boolean; updates: boolean };
+  host: {
+    folders: boolean;
+    files: boolean;
+    apps: boolean;
+    updates: boolean;
+    reveal: boolean;
+  };
   update: boolean;
 };
 
@@ -148,6 +214,15 @@ export type Event =
   | { seq: number; type: "chat.deleted"; id: string }
   | { seq: number; type: "chat.block"; id: string; block: Block }
   | { seq: number; type: "chat.text"; id: string; block: string; delta: string }
+  | {
+      seq: number;
+      type: "chat.output";
+      id: string;
+      block: string;
+      output: string;
+    }
+  | { seq: number; type: "chat.replaced"; id: string; blocks: Block[] }
+  | { seq: number; type: "chat.queued"; id: string; queued: Queued[] }
   | ({ seq: number; type: "model.pull" } & Pull)
   | { seq: number; type: "app.update"; ready: boolean }
   | { seq: number; type: "app.show"; page: Page }

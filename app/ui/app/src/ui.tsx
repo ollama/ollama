@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useLayoutEffect,
   useState,
   type ButtonHTMLAttributes,
@@ -16,9 +17,9 @@ import type { Attached, Model } from "./types";
 export { Icon } from "./icons";
 export type { Weight } from "./icons";
 
-// Mark is Ollama's llama on a white disc. Its head
-// wiggles and its eyes blink when the pointer comes to it.
-export function Mark({ size = 28 }: { size?: number }) {
+// Mark is Ollama's llama on a white disc. Its head wiggles and its eyes
+// blink when the pointer comes to it, and alive, it blinks now and then.
+export function Mark({ size = 28, alive }: { size?: number; alive?: boolean }) {
   return (
     <span
       className="group/mark grid shrink-0 place-items-center rounded-full bg-white"
@@ -32,7 +33,7 @@ export function Mark({ size = 28 }: { size?: number }) {
         <img
           src="/ollama-eyes.svg"
           alt=""
-          className="absolute inset-0 h-full origin-[50%_44%] group-hover/mark:animate-blink"
+          className={`absolute inset-0 h-full origin-[50%_44%] group-hover/mark:animate-blink ${alive ? "animate-blinks motion-reduce:animate-none" : ""}`}
         />
       </span>
     </span>
@@ -74,14 +75,74 @@ export function Avatar({
   );
 }
 
+// copy puts text on the clipboard.
+export function copy(text: string) {
+  navigator.clipboard?.writeText(text).catch(() => {
+    const t = document.createElement("textarea");
+    t.value = text;
+    document.body.append(t);
+    t.select();
+    document.execCommand("copy");
+    t.remove();
+  });
+}
+
+// CopyButton copies text, and says it did with a check mark for a moment.
+export function CopyButton({
+  text,
+  label = "Copy",
+  className = "",
+}: {
+  text: string | (() => string);
+  label?: string;
+  className?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(t);
+  }, [copied]);
+  return (
+    <button
+      type="button"
+      title={copied ? "Copied" : label}
+      aria-label={copied ? "Copied" : label}
+      onClick={() => {
+        copy(typeof text === "string" ? text : text());
+        setCopied(true);
+      }}
+      className={`grid size-6 place-items-center rounded-[6px] text-muted hover:bg-hover hover:text-ink ${className}`}
+    >
+      <Icon
+        name={copied ? "checkmark" : "square.on.square"}
+        size={11.5}
+        weight={copied ? "semibold" : "regular"}
+      />
+    </button>
+  );
+}
+
+// askCard is how what waits for the person looks, in the chat.
+export const askCard =
+  "w-full rounded-[18px] border border-line2 bg-page shadow-[0_2px_10px_rgba(0,0,0,0.05)]";
+
 type PillProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   primary?: boolean;
   // href makes it a link that opens in the browser.
   href?: string;
 };
 
-// press renders a button, or a link when there's an href.
-function press(look: string, { href, children, ...props }: PillProps) {
+// Pill is a round button, outlined or, when primary, filled black, or a link
+// that looks like one when there's an href.
+export function Pill({
+  primary,
+  className = "",
+  href,
+  children,
+  ...props
+}: PillProps) {
+  const look = `inline-block rounded-full border px-3.5 py-1.5 text-[13px] font-medium whitespace-nowrap ${primary ? "border-transparent bg-ink text-page hover:opacity-90" : "border-line2 bg-page text-ink hover:bg-hover"} ${className}`;
   return href ? (
     <a href={href} target="_blank" rel="noreferrer" className={look}>
       {children}
@@ -90,23 +151,6 @@ function press(look: string, { href, children, ...props }: PillProps) {
     <button type="button" className={look} {...props}>
       {children}
     </button>
-  );
-}
-
-// Pill is a round button, outlined or, when primary, filled black.
-export function Pill({ primary, className = "", ...props }: PillProps) {
-  return press(
-    `inline-block rounded-full border px-3.5 py-1.5 text-[13px] font-medium whitespace-nowrap ${primary ? "border-transparent bg-ink text-page hover:enabled:opacity-90" : "border-line2 bg-page text-ink hover:bg-hover"} ${className}`,
-    props,
-  );
-}
-
-// Button is a settings button, as the old Settings drew it: white and
-// outlined, or black when primary.
-export function Button({ primary, className = "", ...props }: PillProps) {
-  return press(
-    `inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[14px] font-semibold whitespace-nowrap shadow-xs transition-colors disabled:opacity-50 ${primary ? "border-transparent bg-ink text-page hover:enabled:opacity-85" : "border-line2 bg-card text-ink hover:enabled:bg-hover"} ${className}`,
-    props,
   );
 }
 
@@ -158,7 +202,7 @@ export function Switch({
       className={`relative h-5 w-9 shrink-0 rounded-full transition-colors disabled:opacity-40 ${checked ? "bg-blue" : "bg-black/15 dark:bg-white/20"}`}
     >
       <span
-        className={`absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow-sm transition-transform duration-500 ease-press ${checked ? "translate-x-4" : ""}`}
+        className={`absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow-sm transition-transform duration-200 ease-out ${checked ? "translate-x-4" : ""}`}
       />
     </button>
   );
@@ -195,44 +239,99 @@ export function Tag({
   );
 }
 
-// useFit places a menu anchored to a button or row (CSS anchor
-// positioning) in the first of areas where it fits: inside the window, and
-// clear of what it's anchored to, which the browser would otherwise slide
-// it over. It does what position-try-fallbacks would, but WebKit draws an
-// element placed by a fallback without its rounded corners and shadow. A
-// menu stays where it is while it still fits there, so it doesn't jump as
-// what's in it changes.
-export function useFit(
+// Where is where a menu opens: above or below what opened it, from its left
+// edge (start) or its right (end), or beside it, as a submenu does.
+type Where = "above start" | "above end" | "below start" | "beside";
+
+// usePlace puts a menu by what opened it, as it opens, and there it stays:
+// the button springs back from the click, but the menu doesn't move with it,
+// and one that grows does so away from the button. It goes on the other side
+// where it wouldn't fit, and opens again in place as what it's of changes.
+export function usePlace(
   ref: RefObject<HTMLElement | null>,
-  anchor: () => Element | null | undefined,
-  areas: string[],
+  opener: () => Element | null | undefined,
+  where: Where,
+  of: unknown = true,
 ) {
   useLayoutEffect(() => {
-    const el = ref.current;
-    const a = anchor()?.getBoundingClientRect();
-    if (!el || !a) return;
-    const fits = () => {
-      const r = el.getBoundingClientRect();
-      const inside =
-        r.top >= 0 &&
-        r.left >= 0 &&
-        r.bottom <= window.innerHeight &&
-        r.right <= window.innerWidth;
-      const covers =
-        r.left < a.right - 1 &&
-        r.right > a.left + 1 &&
-        r.top < a.bottom - 1 &&
-        r.bottom > a.top + 1;
-      return inside && !covers;
+    const place = () => {
+      const el = ref.current;
+      const from = opener() as HTMLElement | null;
+      if (!el || !from) return;
+      // Where the button is when it isn't pressed, which shrinks it about its
+      // middle.
+      const r = from.getBoundingClientRect();
+      const wide = from.offsetWidth / 2;
+      const tall = from.offsetHeight / 2;
+      const x = (r.left + r.right) / 2;
+      const y = (r.top + r.bottom) / 2;
+      const [left, right, top, bottom] = [
+        x - wide,
+        x + wide,
+        y - tall,
+        y + tall,
+      ];
+      const [w, h] = [el.offsetWidth, el.offsetHeight];
+      const [W, H] = [window.innerWidth, window.innerHeight];
+      const edge = 8;
+      const at = { left: "auto", right: "auto", top: "auto", bottom: "auto" };
+      // It grows from the side by what opened it.
+      let origin = "top left";
+      const px = (n: number) => Math.round(Math.max(edge, n)) + "px";
+      if (where === "beside") {
+        if (right + 9 + w + edge <= W) at.left = px(right + 9);
+        else if (left - 9 - w >= edge) at.right = px(W - left + 9);
+        else at.right = px(edge);
+        if (at.right !== "auto") origin = "top right";
+        if (top - 4 + h + edge <= H) at.top = px(top - 4);
+        else at.bottom = px(H - bottom - 4);
+      } else {
+        const gap = 6;
+        const fitsAbove = top - gap - h >= edge;
+        const fitsBelow = bottom + gap + h + edge <= H;
+        const above = where.startsWith("above")
+          ? fitsAbove || !fitsBelow
+          : !fitsBelow && fitsAbove;
+        if (above) at.bottom = px(H - top + gap);
+        else at.top = px(bottom + gap);
+        if (where.endsWith("end"))
+          at.right = px(Math.min(W - right, W - w - edge));
+        else at.left = px(Math.min(left, W - w - edge));
+        origin = `${above ? "bottom" : "top"} ${where.endsWith("end") ? "right" : "left"}`;
+      }
+      Object.assign(el.style, at, { transformOrigin: origin });
     };
-    const now = el.style.getPropertyValue("position-area");
-    if (areas.includes(now) && fits()) return;
-    for (const area of areas) {
-      el.style.setProperty("position-area", area);
-      if (fits()) return;
-    }
-    el.style.setProperty("position-area", areas[0]);
-  });
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [of]);
+}
+
+// Veils are what's scrolled under the window's top fading away, at the start
+// of what scrolls: one softly over what's there, and one over the person's
+// messages too, which are over the first and dissolve by themselves.
+export function Veils() {
+  return (
+    <>
+      <div className="pointer-events-none sticky top-0 z-[1] h-0">
+        <div className="veil absolute inset-x-0 top-0 h-[calc(var(--bar)+28px)] [--from:calc(var(--bar)-16px)] [--soft:44px]" />
+      </div>
+      <div className="pointer-events-none sticky top-0 z-[3] h-0">
+        <div className="veil absolute inset-x-0 top-0 h-(--bar) [--from:calc(var(--bar)-16px)] [--soft:14px]" />
+      </div>
+    </>
+  );
+}
+
+// Page is Apps or Settings, which scroll under the window's top as a chat
+// does.
+export function Page({ children }: { children: ReactNode }) {
+  return (
+    <section data-find className="beside min-w-0 flex-1 overflow-y-auto">
+      <Veils />
+      {children}
+    </section>
+  );
 }
 
 // drag lets an empty part of the page move the window, as a title bar
@@ -290,6 +389,43 @@ export function base(path = ""): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? "";
 }
 
+// tilde is a folder with the home folder as ~.
+export function tilde(path: string, home = ""): string {
+  if (!home || !path.startsWith(home)) return path;
+  const rest = path.slice(home.length);
+  return !rest || /^[\\/]/.test(rest) ? "~" + rest : path;
+}
+
+// tokens is a number of tokens, as 820, 12.4K or 1M.
+export function tokens(n: number, k = 1000): string {
+  if (n < k) return String(n);
+  const [by, unit] = n < k * (k - 0.5) ? [k, "K"] : [k * k, "M"];
+  const x = n / by;
+  return (x < 100 ? x.toFixed(1).replace(/\.0$/, "") : x.toFixed(0)) + unit;
+}
+
+// when is a day and time, as between the messages of a chat: Today 8:44
+// PM, then Yesterday, then the date.
+export function when(at: number): string {
+  const then = new Date(at);
+  const day = (back: number) => {
+    const d = new Date();
+    d.setDate(d.getDate() - back);
+    return d.toDateString();
+  };
+  const name =
+    then.toDateString() === day(0)
+      ? "Today"
+      : then.toDateString() === day(1)
+        ? "Yesterday"
+        : then.toLocaleDateString([], {
+            weekday: "short",
+            month: "short",
+            day: "numeric",
+          });
+  return `${name} ${shortTime(at)}`;
+}
+
 export function shortTime(at?: number | string): string {
   if (!at) return "";
   return new Date(at).toLocaleTimeString([], {
@@ -313,23 +449,6 @@ export function ago(at?: number | string): string {
   yesterday.setDate(yesterday.getDate() - 1);
   if (then.toDateString() === yesterday.toDateString()) return "Yesterday";
   return then.toLocaleDateString([], { month: "short", day: "numeric" });
-}
-
-// period is when a chat was last used, as the drawer heads it: Today,
-// Yesterday, Previous 7 days, Previous 30 days, then the month this year,
-// then the year.
-export function period(at: number | string): string {
-  const d = new Date(at);
-  const midnight = (t: Date) =>
-    new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
-  const days = Math.round((midnight(new Date()) - midnight(d)) / 864e5);
-  if (days <= 0) return "Today";
-  if (days === 1) return "Yesterday";
-  if (days < 7) return "Previous 7 days";
-  if (days < 30) return "Previous 30 days";
-  if (d.getFullYear() === new Date().getFullYear())
-    return d.toLocaleDateString([], { month: "long" });
-  return String(d.getFullYear());
 }
 
 // byPower ranks models by how capable they are, most first, as near as

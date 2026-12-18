@@ -112,27 +112,69 @@ func (s *Server) attach(ctx context.Context, model string, uploads []upload) (me
 			}
 			f.Name = filepath.Base(u.Path)
 			data, _ = readFile(u.Path)
-			m.paths = append(m.paths, u.Path)
 		default:
 			continue
 		}
 		if f.Name == "" {
 			f.Name = "Image"
 		}
-		if isImage(data) {
-			m.images = append(m.images, data)
-			f.Thumb = thumbnail(data)
-		} else if text, ok := textOf(f.Name, data); ok {
-			m.files += inline(f.Name, text)
-		} else if u.Path == "" {
+		if !m.add(f, data) && u.Path == "" {
 			return message{}, fmt.Errorf("%s isn't a file Ollama can read. Add it with + instead", f.Name)
 		}
-		m.shown = append(m.shown, f)
 	}
+	return m, s.canSee(ctx, model, m)
+}
+
+// add adds a file to a message, with what's in it. It reports false if the
+// model can't be shown it, only told where it is.
+func (m *message) add(f Attached, data []byte) bool {
+	ok := true
+	if isImage(data) {
+		m.images = append(m.images, data)
+		if f.Thumb == "" {
+			f.Thumb = thumbnail(data)
+		}
+	} else if text, is := textOf(f.Name, data); is {
+		m.files += inline(f.Name, text)
+	} else {
+		ok = false
+	}
+	if f.Path != "" {
+		m.paths = append(m.paths, f.Path)
+	}
+	m.shown = append(m.shown, f)
+	return ok
+}
+
+// again is a message with the files one came with before.
+func (s *Server) again(ctx context.Context, model string, files []Attached) (message, error) {
+	m := withFiles(files)
+	return m, s.canSee(ctx, model, m)
+}
+
+// withFiles is a message with files another came with. An image that's gone
+// since is as its small copy has it.
+func withFiles(files []Attached) message {
+	var m message
+	for _, f := range files {
+		data := f.data
+		if f.Path != "" {
+			data, _ = readFile(f.Path)
+		}
+		if len(data) == 0 {
+			data = thumbData(f.Thumb)
+		}
+		m.add(f, data)
+	}
+	return m
+}
+
+// canSee says if a message has images its model can't see.
+func (s *Server) canSee(ctx context.Context, model string, m message) error {
 	if len(m.images) > 0 && !s.sees(ctx, model) {
-		return message{}, fmt.Errorf("%s can't see images. Choose a model that can, such as Gemma 4", model)
+		return fmt.Errorf("%s can't see images. Choose a model that can, such as Gemma 4", model)
 	}
-	return m, nil
+	return nil
 }
 
 // readFile reads a file a message came with, unless it's too big to send.
@@ -246,14 +288,48 @@ func thumbnail(data []byte) string {
 	if scale := float64(thumbSize) / float64(max(w, h)); scale < 1 {
 		w, h = max(1, int(float64(w)*scale+0.5)), max(1, int(float64(h)*scale+0.5))
 	}
+	// A big image is made small roughly first, which is much quicker.
+	if b.Dx() > 4*w {
+		rough := image.NewRGBA(image.Rect(0, 0, 4*w, 4*h))
+		draw.NearestNeighbor.Scale(rough, rough.Bounds(), src, b, draw.Src, nil)
+		src, b = rough, rough.Bounds()
+	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
 	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 82}); err != nil {
 		return ""
 	}
 	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(out.Bytes())
+}
+
+// onWhite puts images that are clear in places on white, as the page shows
+// them. Models see what's clear as black, and a black drawing on it not at
+// all.
+func onWhite(images []api.ImageData) []api.ImageData {
+	out := slices.Clone(images)
+	for i, data := range images {
+		// Most images are photos, which are never clear.
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err != nil || cfg.ColorModel == color.YCbCrModel {
+			continue
+		}
+		src, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			continue
+		}
+		if o, ok := src.(interface{ Opaque() bool }); ok && o.Opaque() {
+			continue
+		}
+		dst := image.NewRGBA(src.Bounds())
+		draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
+		draw.Draw(dst, dst.Bounds(), src, src.Bounds().Min, draw.Over)
+		var b bytes.Buffer
+		if jpeg.Encode(&b, dst, &jpeg.Options{Quality: 95}) == nil {
+			out[i] = b.Bytes()
+		}
+	}
+	return out
 }
 
 // thumbData is the image in a thumbnail's data URL, to keep: none, but

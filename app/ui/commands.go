@@ -1,0 +1,369 @@
+//go:build windows || darwin
+
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/agent/tools"
+)
+
+// A command runs for as long as it needs to. After a couple of minutes it
+// carries on in the background, so the reply can too, and the model hears
+// when it ends. The person can stop it, or send it to the background
+// sooner, where it shows in the chat. Quitting stops them all.
+
+// foreground is how long a command holds a reply up.
+var foreground = 2 * time.Minute
+
+// commandTool is the agent's shell tool, run as above.
+type commandTool struct {
+	tools.Bash
+	cs *chats
+	v  *view
+}
+
+// job is a command that's running. Closing stop stops it, and away sends
+// it to the background.
+type job struct {
+	command             string
+	stop, away, ended   chan struct{}
+	stopped, background bool
+	leaving             bool
+	// output is the latest of what it printed, and showing says that's
+	// about to show.
+	output  string
+	showing bool
+}
+
+type ran struct {
+	r   agent.ToolResult
+	err error
+}
+
+func (c *commandTool) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
+	cs, v := c.cs, c.v
+	command, _ := args["command"].(string)
+	j := &job{command: strings.TrimSpace(command), stop: make(chan struct{}), away: make(chan struct{}), ended: make(chan struct{})}
+	cs.mu.Lock()
+	block := v.calls[tc.ToolCallID]
+	if v.jobs == nil {
+		v.jobs = make(map[string]*job)
+	}
+	v.jobs[block] = j
+	// How long it's run is from now, not from when it asked.
+	if b := v.block(block); b != nil {
+		b.Time = time.Now().UnixMilli()
+		cs.emit(v, b)
+	}
+	cs.mu.Unlock()
+
+	run, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan ran, 1)
+	tc.Output = func(text string) {
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		cs.output(v, block, text)
+	}
+	go func() {
+		defer close(j.ended)
+		r, err := c.Bash.Execute(run, tc, args)
+		done <- ran{r, err}
+	}()
+	wait := time.NewTimer(foreground)
+	defer wait.Stop()
+	select {
+	case r := <-done:
+		cancel()
+		return r.r, r.err
+	case <-ctx.Done():
+		cancel()
+		<-done
+		cs.mu.Lock()
+		delete(v.jobs, block)
+		cs.mu.Unlock()
+		return agent.ToolResult{}, ctx.Err()
+	case <-j.stop:
+		cancel()
+		r := <-done
+		return agent.ToolResult{Content: strings.TrimSpace(r.r.Content + "\n\n[The user stopped this command.]")}, nil
+	case <-wait.C:
+	case <-j.away:
+	}
+
+	cs.mu.Lock()
+	j.background = true
+	so := j.output
+	if b := v.block(block); b != nil {
+		b.Away = true
+		cs.emit(v, b)
+	}
+	cs.mu.Unlock()
+	go func() {
+		var r ran
+		select {
+		case r = <-done:
+		case <-j.stop:
+			cancel()
+			r = <-done
+		}
+		cancel()
+		cs.finished(v, block, j, r)
+	}()
+	note := "[This command is still running, in the background. You'll be told when it ends.]"
+	if so = strings.TrimSpace(plain(so)); so != "" {
+		note = tail(so, 4000) + "\n\n" + note
+	}
+	return agent.ToolResult{Content: note}, nil
+}
+
+// RequiresApproval asks before a command, unless it only looks around the
+// chat's folder.
+func (c *commandTool) RequiresApproval(args map[string]any, folder string) bool {
+	command, _ := args["command"].(string)
+	return !looksOnly(command, folder)
+}
+
+// finished tells of a command that ended in the background: where it shows in
+// the chat, and the model, at its next step if it's working, or else with
+// the next message.
+func (cs *chats) finished(v *view, block string, j *job, r ran) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	delete(v.jobs, block)
+	if cs.views[v.info.ID] != v {
+		return
+	}
+	state, how := "done", "ended"
+	switch {
+	case j.stopped:
+		state, how = "stopped", "was stopped by the user"
+	case r.err != nil:
+		state, how = "failed", "failed: "+r.err.Error()
+	}
+	if b := v.block(block); b != nil {
+		b.State, b.Output = state, clip(plain(r.r.Content))
+		cs.emit(v, b)
+	}
+	note := fmt.Sprintf("The command `%s`, which ran in the background, %s.", j.command, how)
+	if out := strings.TrimSpace(plain(r.r.Content)); out != "" {
+		note += " The end of what it printed:\n" + tail(out, 4000)
+	}
+	if v.turn != nil {
+		v.heard = append(v.heard, note)
+	} else {
+		v.news = append(v.news, note)
+	}
+	cs.look(v)
+}
+
+// command stops a chat's command, or sends it to the background.
+func (cs *chats) command(id, block string, stop bool) error {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	var j *job
+	if v := cs.views[id]; v != nil {
+		j = v.jobs[block]
+	}
+	if j == nil {
+		return errors.New("that command isn't running")
+	}
+	switch {
+	case stop && !j.stopped:
+		j.stopped = true
+		close(j.stop)
+	case !stop && !j.leaving:
+		j.leaving = true
+		close(j.away)
+	}
+	return nil
+}
+
+// stopAll stops a chat's commands. The lock is held.
+func (v *view) stopAll() []chan struct{} {
+	var ended []chan struct{}
+	for _, j := range v.jobs {
+		if !j.stopped {
+			j.stopped = true
+			close(j.stop)
+		}
+		ended = append(ended, j.ended)
+	}
+	return ended
+}
+
+// away says a block's command went on in the background. The lock is held.
+func (v *view) away(block string) bool {
+	j := v.jobs[block]
+	return j != nil && j.background
+}
+
+// maxOutput is how much of a running command's latest output shows.
+const maxOutput = 16 << 10
+
+// output shows what a running command writes, as it does, ten times a
+// second at most. The lock is held.
+func (cs *chats) output(v *view, block, text string) {
+	j := v.jobs[block]
+	if j == nil {
+		return
+	}
+	j.output += text
+	if n := len(j.output) - maxOutput; n > 0 {
+		j.output = j.output[n:]
+		if _, rest, ok := strings.Cut(j.output, "\n"); ok {
+			j.output = rest
+		}
+	}
+	if j.showing {
+		return
+	}
+	j.showing = true
+	time.AfterFunc(100*time.Millisecond, func() {
+		cs.mu.Lock()
+		defer cs.mu.Unlock()
+		j.showing = false
+		b := v.block(block)
+		if cs.views[v.info.ID] != v || b == nil || b.State != "running" {
+			return
+		}
+		b.Output = plain(strings.ToValidUTF8(j.output, ""))
+		cs.events.Emit("chat.output", map[string]any{"id": v.info.ID, "block": b.ID, "output": b.Output})
+	})
+}
+
+// tail is the end of s, n bytes at most, from the start of a line.
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	s = s[len(s)-n:]
+	if _, rest, ok := strings.Cut(s, "\n"); ok {
+		s = rest
+	}
+	return "…\n" + strings.ToValidUTF8(s, "")
+}
+
+// Some commands only look around a folder, as reading a file in it does,
+// so they don't ask first: they can't change anything, run anything else,
+// or reach past the folder or into its secrets. Each has the arguments
+// that would let it, which make it ask.
+var lookers = map[string][]string{
+	"ls": nil, "pwd": nil, "cat": nil, "head": nil, "tail": nil, "wc": nil,
+	"find": {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls", "-L", "-follow"},
+	// rg skips hidden and ignored files, unless it's told not to.
+	"rg": {"--pre", "--hidden", "--no-ignore", "--follow", "--search-zip", "--unrestricted", "-u", "-L", "-z", "-."},
+}
+
+// gitLookers are the git commands that only look.
+var gitLookers = []string{"status", "diff", "log", "show"}
+
+// looksOnly says a command only looks around a folder. A command for a
+// shell to work out, with variables, pipes, globs and the like, doesn't.
+func looksOnly(command, folder string) bool {
+	if runtime.GOOS == "windows" || folder == "" {
+		return false
+	}
+	// In the home folder, or one it's in, looking around is reading
+	// everything.
+	if home, _ := os.UserHomeDir(); home != "" {
+		if rel, err := filepath.Rel(folder, home); err == nil && filepath.IsLocal(rel) || rel == "." {
+			return false
+		}
+	}
+	words, ok := shellWords(command)
+	if !ok || len(words) == 0 {
+		return false
+	}
+	name, args := words[0], words[1:]
+	banned, known := lookers[name]
+	if name == "git" {
+		if len(args) == 0 || !slices.Contains(gitLookers, args[0]) {
+			return false
+		}
+		banned, known, args = []string{"--output", "--ext-diff", "--textconv"}, true, args[1:]
+	}
+	if !known {
+		return false
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "/") || strings.Contains(a, "..") || strings.Contains(a, "=/") {
+			return false
+		}
+		if strings.HasPrefix(a, "-") {
+			if strings.Contains(a, "/") || slices.ContainsFunc(banned, func(b string) bool { return flagIs(a, b) }) {
+				return false
+			}
+			continue
+		}
+		// What it names in the folder is read as the read tool reads it.
+		if _, err := os.Lstat(filepath.Join(folder, a)); err == nil && (&tools.Read{}).RequiresApproval(map[string]any{"path": a}, folder) {
+			return false
+		}
+	}
+	return true
+}
+
+// flagIs says an argument is a flag: the same, a long one with its value,
+// or one of a cluster of short ones.
+func flagIs(arg, flag string) bool {
+	if arg == flag || strings.HasPrefix(arg, flag+"=") {
+		return true
+	}
+	if len(flag) == 2 && len(arg) > 2 && arg[1] != '-' {
+		return strings.ContainsRune(arg[1:], rune(flag[1]))
+	}
+	return false
+}
+
+// shellWords splits a command into its words as a shell would, if it's
+// plain enough to: quotes, but no variables, globs, pipes, redirects,
+// escapes or anything else for the shell to work out.
+func shellWords(command string) ([]string, bool) {
+	var words []string
+	var word strings.Builder
+	var quote rune
+	in := false
+	for _, r := range strings.TrimSpace(command) {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+				continue
+			}
+			if strings.ContainsRune("$`\\!\n\r", r) {
+				return nil, false
+			}
+			word.WriteRune(r)
+		case r == '\'' || r == '"':
+			quote, in = r, true
+		case r == ' ' || r == '\t':
+			if in {
+				words = append(words, word.String())
+				word.Reset()
+				in = false
+			}
+		case strings.ContainsRune(";&|<>$`\\!(){}[]*?~#\n\r", r):
+			return nil, false
+		default:
+			word.WriteRune(r)
+			in = true
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if in {
+		words = append(words, word.String())
+	}
+	return words, true
+}

@@ -11,6 +11,7 @@ package ui
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"embed"
 	"encoding/json"
@@ -20,11 +21,14 @@ import (
 	"log/slog"
 	"os"
 	"os/user"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
 )
 
@@ -66,6 +70,11 @@ type Host struct {
 	Update func() error
 	// Apps connects apps on this computer, such as Claude, to Ollama.
 	Apps Apps
+	// Notify tells the person something, unless they're looking at the
+	// window.
+	Notify func(Notice)
+	// Reveal shows a file or folder where the computer keeps it.
+	Reveal func(path string) error
 }
 
 // Server runs every operation the page can do.
@@ -80,9 +89,7 @@ type Server struct {
 	// name is the person's, from this computer.
 	name, first string
 
-	// mainMu keeps two callers from starting a main chat each, and naming
-	// keeps the main chat's topic named once at a time.
-	mainMu sync.Mutex
+	// naming has chats named one at a time.
 	naming sync.Mutex
 
 	mu sync.Mutex
@@ -90,6 +97,8 @@ type Server struct {
 	page string
 	// update is set once an update is ready to install.
 	update bool
+	// deleted is the last chat deleted, until it can't be brought back.
+	deleted *view
 }
 
 // New starts the chats with the saved prefs.
@@ -102,18 +111,25 @@ func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*
 		}
 		s.first, _, _ = strings.Cut(s.name, " ")
 	}
-	about := ""
-	if s.name != "" {
-		about = "The user's name is " + s.name + "."
-	}
 	// Chats search the web while cloud is on: it goes through ollama.com.
 	web := func() bool {
 		disabled, _, err := st.CloudStatus()
 		return err == nil && !disabled
 	}
-	s.chats = newChats(s.Events, s.history.changed, client, about, web)
-	s.chats.ended = s.retopic
+	s.chats = newChats(s.Events, s.history.changed, client, s.name, web)
+	s.chats.ended = s.nameChat
+	if host.Notify != nil {
+		s.chats.tell = host.Notify
+	}
 	s.history.chats = s.chats
+	go sweep(ctx, func() ([]string, error) {
+		kept, err := st.Chats()
+		var folders []string
+		for _, c := range kept {
+			folders = append(folders, c.Folder)
+		}
+		return folders, err
+	})
 	return s, nil
 }
 
@@ -129,12 +145,22 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		Title string `json:"title"`
 		Block string `json:"block"`
 		Allow bool   `json:"allow"`
+		// Item is a message the model hasn't got to yet.
+		Item string `json:"item"`
+		// Restore puts back the files changed since an edited message, and
+		// Redo changes files again that were put back.
+		Restore bool   `json:"restore"`
+		Redo    bool   `json:"redo"`
+		Folder  string `json:"folder"`
+		Path    string `json:"path"`
 		// Incognito starts a chat that isn't kept.
-		Incognito bool    `json:"incognito"`
-		Always    bool    `json:"always"`
-		Model     string  `json:"model"`
-		Prefs     *Prefs  `json:"prefs"`
-		Ollama    *Ollama `json:"ollama"`
+		Incognito bool `json:"incognito"`
+		// Worktree has a new chat work in a worktree of its own.
+		Worktree bool    `json:"worktree"`
+		Always   bool    `json:"always"`
+		Model    string  `json:"model"`
+		Prefs    *Prefs  `json:"prefs"`
+		Ollama   *Ollama `json:"ollama"`
 		// Files come with a message.
 		Files []upload `json:"files"`
 	}
@@ -158,7 +184,32 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 	case "chat.approve":
 		return nil, s.chats.approve(a.ID, a.Block, a.Allow, a.Always)
 	case "chat.stop":
-		return nil, s.chats.stop(a.ID)
+		// What the model hadn't got to goes back to the message box.
+		back := s.chats.takeBack(a.ID, "")
+		return back, s.chats.stop(a.ID)
+	case "chat.unqueue":
+		return s.chats.takeBack(a.ID, a.Item), nil
+	case "chat.edit":
+		return s.edit(ctx, a.ID, a.Block, a.Text, a.Restore)
+	case "chat.unedit":
+		return nil, s.chats.unedit(ctx, a.ID)
+	case "chat.since":
+		return s.chats.since(a.ID, a.Block), nil
+	case "chat.changes":
+		return s.chats.changesIn(ctx, a.ID, a.Block)
+	case "command.stop", "command.background":
+		return nil, s.chats.command(a.ID, a.Block, op == "command.stop")
+	case "chat.look":
+		s.chats.lookAt(a.ID)
+		return nil, nil
+	case "chat.undo":
+		return s.chats.undo(a.ID, a.Block, a.Redo)
+	case "chat.folder":
+		return nil, s.setFolder(a.ID, a.Folder)
+	case "chat.worktree":
+		return nil, s.chats.setWorktree(a.ID, a.Worktree)
+	case "folder.reveal":
+		return nil, s.reveal(a.ID, a.Path)
 	case "chat.rename":
 		t := strings.TrimSpace(a.Title)
 		if t == "" {
@@ -167,19 +218,12 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		if _, err := s.open(a.ID); err != nil {
 			return nil, err
 		}
-		s.chats.rename(a.ID, t)
+		s.chats.rename(a.ID, t, true)
 		return nil, nil
 	case "chat.delete":
-		if a.ID == s.keptMain() {
-			return nil, errMainChat
-		}
-		// An incognito chat was never kept.
-		sum, open := s.chats.summary(a.ID)
-		s.chats.remove(a.ID)
-		if open && sum.Incognito {
-			return nil, nil
-		}
-		return nil, s.history.remove(a.ID)
+		return nil, s.remove(a.ID)
+	case "chat.restore":
+		return nil, s.restore(a.ID)
 	case "prefs.set":
 		if a.Prefs == nil {
 			return nil, errors.New("no prefs")
@@ -220,6 +264,15 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return models(ctx, s.Client)
 	case "model.efforts":
 		return efforts(ctx, s.Client, a.Model), nil
+	case "chat.usage":
+		o, err := s.ollama(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return s.chats.usage(ctx, a.ID, a.Model, cmp.Or(o.ContextLength, o.DefaultContextLength)), nil
+	case "model.warm":
+		go s.warm()
+		return nil, nil
 	case "model.pull":
 		go s.pull(a.Model)
 		return nil, nil
@@ -254,12 +307,80 @@ func (s *Server) list() []Summary {
 }
 
 // newChat returns a chat with no messages yet, starting one if there
-// isn't one. An incognito chat is never kept and isn't listed.
+// isn't one, in Ollama's own folder. An incognito chat is never kept and isn't listed.
 func (s *Server) newChat(ctx context.Context, incognito bool) (Summary, error) {
-	if c, ok := s.chats.empty(incognito, s.keptMain()); ok {
-		return c, nil
+	if c, ok := s.chats.empty(incognito); ok {
+		c.Folder = ownFolder()
+		return c, s.chats.setFolder(c.ID, c.Folder)
 	}
 	return s.chats.create(s.prefs(ctx), incognito)
+}
+
+// setFolder changes the folder a chat works in.
+func (s *Server) setFolder(id, folder string) error {
+	if folder != ownFolder() && (!isFolder(folder) || !filepath.IsAbs(folder)) {
+		return fmt.Errorf("%s isn't a folder", cmp.Or(folder, "That"))
+	}
+	if _, err := s.open(id); err != nil {
+		return err
+	}
+	return s.chats.setFolder(id, folder)
+}
+
+// reveal shows a chat's folder, or a file in it, where the computer keeps
+// it.
+func (s *Server) reveal(id, path string) error {
+	if s.Host.Reveal == nil {
+		return errors.New("this app can't show folders")
+	}
+	c, ok := s.chats.summary(id)
+	if !ok || c.Folder == "" {
+		return errors.New("this chat has no folder")
+	}
+	if path != "" && !filepath.IsLocal(filepath.FromSlash(path)) {
+		return fmt.Errorf("%s isn't in the folder", path)
+	}
+	if c.Folder == ownFolder() {
+		os.MkdirAll(c.Folder, 0o755)
+	}
+	path = filepath.Join(c.Folder, filepath.FromSlash(path))
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("%s isn't there anymore", filepath.Base(path))
+	}
+	return s.Host.Reveal(path)
+}
+
+// branch is the Git branch a folder is on, or "" if it isn't in a
+// repository. It reads Git's own files: running git asks a Mac without it
+// to install it.
+func branch(dir string) string {
+	if !filepath.IsAbs(dir) {
+		return ""
+	}
+	for {
+		git := filepath.Join(dir, ".git")
+		if info, err := os.Stat(git); err == nil {
+			if !info.IsDir() {
+				// A worktree's .git says where its files are.
+				data, _ := os.ReadFile(git)
+				to := strings.TrimSpace(strings.TrimPrefix(string(data), "gitdir:"))
+				if git = to; !filepath.IsAbs(to) {
+					git = filepath.Join(dir, to)
+				}
+			}
+			head, _ := os.ReadFile(filepath.Join(git, "HEAD"))
+			at := strings.TrimSpace(string(head))
+			if name, ok := strings.CutPrefix(at, "ref: refs/heads/"); ok {
+				return name
+			}
+			return at[:min(len(at), 7)]
+		}
+		up := filepath.Dir(dir)
+		if up == dir {
+			return ""
+		}
+		dir = up
+	}
 }
 
 // open returns a chat's snapshot, reading it from history if it isn't
@@ -268,16 +389,59 @@ func (s *Server) open(id string) (Snapshot, error) {
 	if snap, ok := s.chats.snapshot(id); ok {
 		return snap, nil
 	}
-	c, blocks, messages, err := s.history.read(id)
+	c, blocks, messages, changes, err := s.history.read(id)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	s.chats.load(c, blocks, messages)
+	s.chats.load(c, blocks, messages, changes)
 	snap, ok := s.chats.snapshot(id)
 	if !ok {
 		return Snapshot{}, fmt.Errorf("no chat %q", id)
 	}
 	return snap, nil
+}
+
+// remove deletes a chat, and holds on to it in case the person wants it
+// back. An incognito chat was never kept, and is gone.
+func (s *Server) remove(id string) error {
+	if _, err := s.open(id); err != nil {
+		return err
+	}
+	v := s.chats.remove(id)
+	if v == nil || v.incognito {
+		return nil
+	}
+	s.mu.Lock()
+	s.deleted = v
+	s.mu.Unlock()
+	return s.history.remove(id)
+}
+
+// restore brings back the last chat deleted.
+func (s *Server) restore(id string) error {
+	s.mu.Lock()
+	v := s.deleted
+	s.deleted = nil
+	s.mu.Unlock()
+	if v == nil || v.info.ID != id {
+		return fmt.Errorf("no deleted chat %q", id)
+	}
+	s.chats.restore(v)
+	return nil
+}
+
+// warm loads the model new messages go to, if it runs here, so the first
+// reply starts sooner. The page asks once the person starts typing.
+func (s *Server) warm() {
+	p := s.saved()
+	if p.Model == "" || catalog.IsCloud(p.Model) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := s.Client.Chat(ctx, &api.ChatRequest{Model: p.Model}, func(api.ChatResponse) error { return nil }); err != nil {
+		slog.Debug("couldn't load the model early", "model", p.Model, "error", err)
+	}
 }
 
 // send sends a message in a chat, with its files, and the prefs as they
@@ -292,7 +456,26 @@ func (s *Server) send(ctx context.Context, id, text string, files []upload) erro
 		return err
 	}
 	m.text = text
-	return s.chats.send(ctx, id, m, p)
+	return s.chats.send(id, m, p)
+}
+
+// edit changes a message, with the files it came with, and has the chat
+// carry on from there.
+func (s *Server) edit(ctx context.Context, id, block, text string, restore bool) (PutBack, error) {
+	p := s.prefs(ctx)
+	if _, err := s.open(id); err != nil {
+		return PutBack{}, err
+	}
+	files, err := s.chats.sentFiles(id, block)
+	if err != nil {
+		return PutBack{}, err
+	}
+	m, err := s.again(ctx, p.Model, files)
+	if err != nil {
+		return PutBack{}, err
+	}
+	m.text = text
+	return s.chats.edit(ctx, id, block, m, p, restore)
 }
 
 // State is what the page needs besides the chats: who the person is, the
@@ -301,8 +484,8 @@ func (s *Server) send(ctx context.Context, id, text string, files []upload) erro
 type State struct {
 	User  User  `json:"user"`
 	Prefs Prefs `json:"prefs"`
-	// Main is the main chat; every other chat is a side chat.
-	Main       string `json:"main"`
+	// Folder is where new chats work.
+	Folder     string `json:"folder"`
 	Onboarding bool   `json:"onboarding"`
 	Page       string `json:"page"`
 	Host       Can    `json:"host"`
@@ -313,6 +496,8 @@ type State struct {
 type User struct {
 	Name      string `json:"name"`
 	FirstName string `json:"firstName"`
+	// Home is their home folder, which the page shows as ~.
+	Home string `json:"home"`
 }
 
 // Can says what the app around the page can do.
@@ -321,31 +506,29 @@ type Can struct {
 	Files   bool `json:"files"`
 	Apps    bool `json:"apps"`
 	Updates bool `json:"updates"`
+	Reveal  bool `json:"reveal"`
 }
 
 func (s *Server) state(ctx context.Context) State {
 	p := s.prefs(ctx)
-	main, err := s.mainChat(ctx)
-	if err != nil {
-		slog.Warn("couldn't start the main chat", "error", err)
-	}
+	home, _ := os.UserHomeDir()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	page := s.page
 	s.page = ""
 	return State{
-		User:       User{Name: s.name, FirstName: s.first},
+		User:       User{Name: s.name, FirstName: s.first, Home: home},
 		Prefs:      p,
-		Main:       main,
+		Folder:     ownFolder(),
 		Onboarding: s.onboarding(),
 		Page:       page,
-		Host:       Can{Folders: s.Host.PickFolder != nil, Files: s.Host.PickFiles != nil, Apps: s.Host.Apps != nil, Updates: s.Host.AutoUpdate != nil},
+		Host:       Can{Folders: s.Host.PickFolder != nil, Files: s.Host.PickFiles != nil, Apps: s.Host.Apps != nil, Updates: s.Host.AutoUpdate != nil, Reveal: s.Host.Reveal != nil},
 		Update:     s.update,
 	}
 }
 
-// Show asks the page to show a page: chat, new, incognito, settings or
-// apps.
+// Show asks the page to show a page: chat, a chat by its ID as in chat/ID,
+// new, incognito, settings or apps.
 func (s *Server) Show(page string) {
 	s.mu.Lock()
 	s.page = page

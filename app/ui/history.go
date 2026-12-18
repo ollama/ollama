@@ -5,8 +5,10 @@ package ui
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +26,7 @@ import (
 //   - text and thinking: an assistant message's content or thinking
 //   - tool: an assistant message with one tool call, whose result holds the
 //     call's state, output and patch
-//   - error and end: messages with those roles
+//   - error, notice and end: messages with those roles
 //
 // Chats from before have assistant messages with tool calls, followed by
 // tool messages with what each call returned.
@@ -61,11 +63,15 @@ func (h *history) flush() {
 	h.pending, h.timer = make(map[string]bool), nil
 	h.mu.Unlock()
 	for id := range ids {
-		c, blocks, ok := h.chats.kept(id)
+		c, blocks, changes, ok := h.chats.kept(id)
 		if !ok {
 			continue
 		}
-		if err := h.store.SetChat(toChat(c, blocks)); err != nil {
+		err := h.store.SetChat(toChat(c, blocks))
+		if err == nil && changes != nil {
+			err = h.store.SetChanges(id, changes)
+		}
+		if err != nil {
 			slog.Warn("couldn't save a chat", "chat", id, "error", err)
 		}
 	}
@@ -80,7 +86,8 @@ func (h *history) list() []Summary {
 	}
 	list := make([]Summary, 0, len(kept))
 	for _, c := range kept {
-		s := Summary{ID: c.ID, Title: c.Title, Started: c.CreatedAt, Updated: c.CreatedAt}
+		s := Summary{ID: c.ID, Title: c.Title, Folder: c.Folder, Started: c.CreatedAt, Updated: c.CreatedAt}
+		_, s.From = madeFrom(c.Folder)
 		if len(c.Messages) > 0 {
 			if s.Title == "" {
 				s.Title = firstLine(c.Messages[0].Content)
@@ -97,13 +104,18 @@ func (h *history) list() []Summary {
 	return list
 }
 
-// read returns a kept chat, its blocks, and what the model sees of it.
-func (h *history) read(id string) (chat, []Block, []api.Message, error) {
+// read returns a kept chat, its blocks, what the model sees of it, and the
+// files it changed.
+func (h *history) read(id string) (chat, []Block, []api.Message, []store.Change, error) {
 	c, err := h.store.ChatWithOptions(id, true)
 	if err != nil {
-		return chat{}, nil, nil, err
+		return chat{}, nil, nil, nil, err
 	}
-	info := chat{ID: c.ID, Title: c.Title, Created: c.CreatedAt, Updated: c.CreatedAt}
+	changes, err := h.store.Changes(id)
+	if err != nil {
+		slog.Warn("couldn't read the files a chat changed", "chat", id, "error", err)
+	}
+	info := chat{ID: c.ID, Title: c.Title, Folder: c.Folder, Created: c.CreatedAt, Updated: c.CreatedAt}
 	for _, m := range c.Messages {
 		if m.Model != "" {
 			info.Model = m.Model
@@ -112,7 +124,7 @@ func (h *history) read(id string) (chat, []Block, []api.Message, error) {
 			info.Updated = m.UpdatedAt
 		}
 	}
-	return info, toBlocks(c.Messages), earlier(c.Messages), nil
+	return info, toBlocks(c.Messages), earlier(c.Messages), changes, nil
 }
 
 // remove deletes a kept chat.
@@ -138,7 +150,7 @@ func raw(v any) *json.RawMessage {
 
 // toChat is what the database keeps of a chat.
 func toChat(c chat, blocks []Block) store.Chat {
-	chat := store.Chat{ID: c.ID, Title: c.Title, CreatedAt: c.Created}
+	chat := store.Chat{ID: c.ID, Title: c.Title, CreatedAt: c.Created, Folder: c.Folder}
 	if chat.Title == "" {
 		chat.Title = title(c)
 	}
@@ -170,6 +182,8 @@ func toChat(c chat, blocks []Block) store.Chat {
 			if b.Problem != nil {
 				m.ToolResult = raw(b.Problem)
 			}
+		case "notice":
+			m.ToolResult = raw(toolResult{State: b.State, Output: b.Output})
 		}
 		chat.Messages = append(chat.Messages, m)
 	}
@@ -190,7 +204,7 @@ func toBlocks(messages []store.Message) []Block {
 	var model string
 	var replied time.Time
 	end := func() {
-		if n := len(blocks); n > 0 && blocks[n-1].Kind != "user" && blocks[n-1].Kind != "end" {
+		if n := len(blocks); n > 0 && !slices.Contains([]string{"user", "end", "notice"}, blocks[n-1].Kind) {
 			add(Block{Kind: "end", Model: model, Local: model != "" && !catalog.IsCloud(model)}, replied)
 		}
 	}
@@ -229,7 +243,7 @@ func toBlocks(messages []store.Message) []Block {
 				if raw, ok := call.Function.Result.(*json.RawMessage); ok && raw != nil {
 					var r toolResult
 					if json.Unmarshal(*raw, &r) == nil && r.State != "" {
-						b.State, b.Output, b.Patch = r.State, r.Output, r.Patch
+						b.State, b.Output, b.Patch = leftOff(r.State), r.Output, r.Patch
 					} else {
 						b.Output = clip(string(*raw))
 					}
@@ -257,6 +271,15 @@ func toBlocks(messages []store.Message) []Block {
 				}
 			}
 			add(b, at)
+		case "notice":
+			b := Block{Kind: "notice", Text: m.Content, State: "done"}
+			if m.ToolResult != nil {
+				var r toolResult
+				if json.Unmarshal(*m.ToolResult, &r) == nil {
+					b.State, b.Output = leftOff(r.State), r.Output
+				}
+			}
+			add(b, at)
 		case "end":
 			add(Block{Kind: "end", Model: m.Model, Local: m.Model != "" && !catalog.IsCloud(m.Model)}, at)
 		}
@@ -265,10 +288,20 @@ func toBlocks(messages []store.Message) []Block {
 	return blocks
 }
 
+// leftOff is how a step that was kept ended. One that still ran, or waited for
+// the person, as the app went was never finished.
+func leftOff(state string) string {
+	if state == "running" || state == "waiting" {
+		return "skipped"
+	}
+	return state
+}
+
 // earlier is what the model sees of a kept chat that carries on: what the
-// person said, with their files as a message sends them, and the replies. A
-// file kept by its path is read again, or if it's gone, its image's small
-// copy is what's left.
+// person said, with their files as a message sends them, the replies, the
+// calls this app kept and what came of them. Without the calls, a model takes
+// it that saying it did something is how it's done. A file kept by its path is read again, or if it's gone,
+// its image's small copy is what's left.
 func earlier(kept []store.Message) []api.Message {
 	var messages []api.Message
 	for _, m := range kept {
@@ -294,6 +327,10 @@ func earlier(kept []store.Message) []api.Message {
 			}
 			msg.Content = strings.TrimSpace(msg.Content + attachedNote(paths))
 			messages = append(messages, msg)
+		case m.Role == "assistant" && len(m.ToolCalls) > 0:
+			for _, call := range m.ToolCalls {
+				messages = append(messages, called(call, fmt.Sprintf("kept_%d", len(messages)))...)
+			}
 		case m.Role == "assistant" && m.Content != "":
 			if n := len(messages); n > 0 && messages[n-1].Role == "assistant" {
 				messages[n-1].Content += "\n\n" + m.Content
@@ -303,4 +340,30 @@ func earlier(kept []store.Message) []api.Message {
 		}
 	}
 	return messages
+}
+
+// maxKeptOutput is how much of what a call gave the model sees again once the
+// chat is read back.
+const maxKeptOutput = 2000
+
+// called is a call this app kept, and what came of it, as the model saw
+// them, or nothing for one the Ollama app kept before.
+func called(call store.ToolCall, id string) []api.Message {
+	kept, ok := call.Function.Result.(*json.RawMessage)
+	var r toolResult
+	if !ok || kept == nil || json.Unmarshal(*kept, &r) != nil || r.State == "" {
+		return nil
+	}
+	c := api.ToolCall{ID: id, Function: api.ToolCallFunction{Name: call.Function.Name}}
+	if err := json.Unmarshal([]byte(call.Function.Arguments), &c.Function.Arguments); err != nil {
+		return nil
+	}
+	output := r.Output
+	if len(output) > maxKeptOutput {
+		output = strings.ToValidUTF8(output[:maxKeptOutput], "") + "\n[The rest is left out.]"
+	}
+	return []api.Message{
+		{Role: "assistant", ToolCalls: []api.ToolCall{c}},
+		{Role: "tool", ToolName: c.Function.Name, ToolCallID: id, Content: cmp.Or(output, leftOff(r.State))},
+	}
 }

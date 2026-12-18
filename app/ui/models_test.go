@@ -56,8 +56,8 @@ func TestPolicy(t *testing.T) {
 	}
 }
 
-// A model's title for the main chat loses its quotes, label and period.
-func TestCleanTopic(t *testing.T) {
+// A model's title for a session loses its quotes, label and period.
+func TestCleanName(t *testing.T) {
 	for in, want := range map[string]string{
 		"Planning a Lisbon trip":             "Planning a Lisbon trip",
 		"\"Don Toliver's NITROUS.\"\nmore":   "Don Toliver's NITROUS",
@@ -65,8 +65,8 @@ func TestCleanTopic(t *testing.T) {
 		"  ":                                 "",
 		strings.Repeat("word ", 20):          strings.TrimSpace(strings.Repeat("word ", 20))[:48],
 	} {
-		if got := cleanTopic(in); got != want {
-			t.Errorf("cleanTopic(%q) = %q, want %q", in, got, want)
+		if got := cleanName(in); got != want {
+			t.Errorf("cleanName(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

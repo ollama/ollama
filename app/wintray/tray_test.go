@@ -103,4 +103,13 @@ func TestEvents(t *testing.T) {
 	if app.updates != 1 {
 		t.Errorf("updates = %d, want 1", app.updates)
 	}
+
+	// Clicking another notification does what it's for instead.
+	clicked := 0
+	tray.notice.Store(&notice{title: "A chat", body: "Finished", click: func() { clicked++ }})
+	tray.wndProc(0, noticeMessage, 0, 0)
+	tray.wndProc(0, trayMessage, 0, NIN_BALLOONUSERCLICK)
+	if clicked != 1 || app.updates != 1 {
+		t.Errorf("clicked = %d, updates = %d, want 1 and 1", clicked, app.updates)
+	}
 }

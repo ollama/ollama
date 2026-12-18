@@ -4,7 +4,7 @@ package ui
 
 import "testing"
 
-// The sidebar says what an agent is doing, or asks to do.
+// The list says what an agent is doing, or asks to do.
 func TestNotes(t *testing.T) {
 	for _, tt := range []struct {
 		name          string

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/ollama/ollama/app/catalog"
@@ -15,15 +16,13 @@ import (
 	"github.com/ollama/ollama/envconfig"
 )
 
-// Prefs are what new messages run with: the model and how hard it thinks,
-// when tools ask (ask or auto), and the folder chats work in. They're kept
-// where the Ollama app kept the model, thinking level and working folder;
-// the mode is kept with the app's chat settings.
+// Prefs are what new messages run with: the model and how hard it thinks, and
+// when tools ask (ask or auto). They're kept where the Ollama app kept the
+// model and thinking level; the mode is kept with the app's chat settings.
 type Prefs struct {
 	Model  string `json:"model"`
 	Effort string `json:"effort"`
 	Mode   string `json:"mode"`
-	Folder string `json:"folder"`
 }
 
 // policy is the mode tools run in: Auto only with a cloud model, as its
@@ -36,9 +35,8 @@ func (p Prefs) policy() string {
 	return p.Mode
 }
 
-// prefs reads the saved prefs, with defaults for anything missing or no
-// longer valid, such as a folder that's gone. With no model saved, it
-// suggests one this computer runs well.
+// prefs reads the saved prefs, with defaults for anything missing. With no
+// model saved, it suggests one this computer runs well.
 func (s *Server) prefs(ctx context.Context) Prefs {
 	p := s.saved()
 	if p.Model == "" {
@@ -57,7 +55,7 @@ func (s *Server) prefs(ctx context.Context) Prefs {
 // saved reads the saved prefs, leaving the model empty if none is saved.
 func (s *Server) saved() Prefs {
 	settings, _ := s.Store.Settings()
-	p := Prefs{Model: settings.SelectedModel, Effort: settings.ThinkLevel, Folder: settings.WorkingDir, Mode: "ask"}
+	p := Prefs{Model: settings.SelectedModel, Effort: settings.ThinkLevel, Mode: "ask"}
 	if data, err := s.Store.ChatSettings(); err == nil && len(data) > 0 {
 		var saved struct {
 			Mode string `json:"mode"`
@@ -66,10 +64,20 @@ func (s *Server) saved() Prefs {
 			p.Mode = saved.Mode
 		}
 	}
-	if info, err := os.Stat(p.Folder); p.Folder == "" || err != nil || !info.IsDir() {
-		p.Folder, _ = os.UserHomeDir()
-	}
 	return p
+}
+
+// ownFolder is where a chat works unless the person chooses another folder for
+// it: one of Ollama's own, rather than everything in their home folder. A chat
+// makes it when it first needs it.
+func ownFolder() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Ollama")
+}
+
+func isFolder(path string) bool {
+	info, err := os.Stat(path)
+	return path != "" && err == nil && info.IsDir()
 }
 
 // setPrefs saves the prefs and has the chats use them.
@@ -80,14 +88,11 @@ func (s *Server) setPrefs(p Prefs) error {
 	if p.Mode != "ask" && p.Mode != "auto" {
 		return errors.New("choose Ask or Auto")
 	}
-	if info, err := os.Stat(p.Folder); err != nil || !info.IsDir() {
-		return errors.New(p.Folder + " isn't a folder")
-	}
 	settings, err := s.Store.Settings()
 	if err != nil {
 		return err
 	}
-	settings.SelectedModel, settings.ThinkLevel, settings.WorkingDir = p.Model, p.Effort, p.Folder
+	settings.SelectedModel, settings.ThinkLevel = p.Model, p.Effort
 	if err := s.Store.SetSettings(settings); err != nil {
 		return err
 	}
@@ -204,15 +209,14 @@ func (s *Server) setOllama(o Ollama) error {
 	return nil
 }
 
-// reset puts how Ollama runs back as it was at first. The context length
-// stays, as it always has. The page resets the models connected apps use,
-// since an app may need to restart for it.
+// reset puts how Ollama runs back as it was at first. The page resets the
+// models connected apps use, since an app may need to restart for it.
 func (s *Server) reset(ctx context.Context) error {
 	o, err := s.ollama(ctx)
 	if err != nil {
 		return err
 	}
-	o.Cloud, o.Expose, o.Models, o.AutoUpdate = true, false, "", true
+	o.Cloud, o.Expose, o.Models, o.ContextLength, o.AutoUpdate = true, false, "", 0, true
 	return s.setOllama(o)
 }
 

@@ -1,47 +1,77 @@
 import {
+  Fragment,
+  memo,
   useEffect,
   useRef,
   useState,
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { windows } from "./bridge";
+import { call, windows } from "./bridge";
+import { named } from "./Keys";
 import { Markdown } from "./Markdown";
+import { changed } from "./motion";
 import { Ask, type Answer } from "./Ask";
+import { Counts, Diff, UndoButton, filesChanged } from "./Side";
 import {
+  commandTo,
+  again,
   approve,
+  editMessage,
   landed,
   openURL,
-  send,
   setPrefs,
+  showPanel,
   signIn,
+  startEditing,
+  unedit,
+  unqueue,
   useKept,
   useStore,
+  waiting,
 } from "./store";
-import type { Attached, Block, Review, Summary } from "./types";
-import { FileTile, Icon, Pill, ago, base, isCloud, modelName } from "./ui";
+import type { Attached, Block, Queued, Review, Summary } from "./types";
+import {
+  CopyButton,
+  FileTile,
+  Icon,
+  Pill,
+  Switch,
+  ago,
+  askCard,
+  base,
+  isCloud,
+  modelName,
+  when,
+} from "./ui";
 
-// How a transcript looks: the person's messages in blue
-// bubbles on the right, Ollama's replies in gray bubbles on the left, each
-// call as one line, and a card for a call that waits for the person.
+// How a transcript looks: the person's messages in black bubbles on the
+// right, Ollama's replies as plain text, each call as one line, a card for
+// a call that waits for the person, and after a reply, what it changed.
 
 export function Thread({
   chat,
   blocks,
-  working,
+  queued = [],
 }: {
   chat: Summary;
   blocks: Block[];
-  working: boolean;
+  // queued are messages the model hasn't got to yet.
+  queued?: Queued[];
 }) {
+  const id = chat.id;
+  const working = chat.status === "working";
+  const editing = useStore((s) => s.editing);
   // A block new to the page arrives, springing up from its corner; a chat
   // opened shows as it is.
   // A message held in the chat until it was sent is there already.
   const shown = useRef({ chat: "", ids: new Set<string>() });
-  if (shown.current.chat !== chat.id) {
-    shown.current = { chat: chat.id, ids: new Set(blocks.map((b) => b.id)) };
+  if (shown.current.chat !== id) {
+    shown.current = { chat: id, ids: new Set(blocks.map((b) => b.id)) };
   }
-  for (const b of blocks) if (landed.has(b.id)) shown.current.ids.add(b.id);
+  for (const b of blocks) {
+    if (landed.has(`${id}:${b.id}`)) shown.current.ids.add(b.id);
+  }
   const last = blocks[blocks.length - 1];
   // What already says Ollama is at work: words coming in, its thinking
   // once it's long enough to say so, or a call running or waiting.
@@ -56,29 +86,38 @@ export function Thread({
     !!last &&
     ((last.kind === "text" && !!last.text?.trim()) ||
       (last.kind === "thinking" && thinkingLong) ||
-      (last.kind === "tool" &&
+      ((last.kind === "notice" || last.kind === "tool") &&
         (last.state === "running" || last.state === "waiting")));
   // The latest message, if what went wrong after it is the last thing in
-  // the chat, so its card can offer to send it again.
+  // the chat, so its card can offer to try it again.
   const failed = blocks.findLastIndex((b) => b.kind === "error");
   const retry =
     !working &&
     failed >= 0 &&
     blocks.slice(failed + 1).every((b) => b.kind === "end")
-      ? blocks.findLast((b, i) => i < failed && b.kind === "user")?.text
+      ? blocks.findLast((b, i) => i < failed && b.kind === "user")?.id
       : undefined;
+  // What comes after a message being changed goes once it's sent.
+  const going = editing ? blocks.findIndex((b) => b.id === editing) : -1;
   // A reply's model and time show while the pointer is on the reply: on
   // any of what Ollama did in that turn, or on them. ends maps each of
   // those to the end that closes its turn. Crossing the gap between them
   // doesn't hide them.
   const [hot, setHot] = useState("");
   const leave = useRef(0);
+  // said is what Ollama wrote in each of those turns, to copy.
   const ends = new Map<string, string>();
-  let end = "";
+  const said = new Map<string, string>();
+  let closes = "";
   for (let i = blocks.length - 1; i >= 0; i--) {
-    if (blocks[i].kind === "end") end = blocks[i].id;
-    if (blocks[i].kind === "user") end = "";
-    else if (end) ends.set(blocks[i].id, end);
+    const { id, kind, text } = blocks[i];
+    if (kind === "end") closes = id;
+    if (kind === "user") closes = "";
+    else if (closes) ends.set(id, closes);
+    if (kind === "text" && closes && text?.trim()) {
+      const after = said.get(closes);
+      said.set(closes, text.trim() + (after ? "\n\n" + after : ""));
+    }
   }
   // The calls a reply made one after another gather into one line that
   // opens into them, as Claude Code's do, and the line says what the
@@ -106,53 +145,81 @@ export function Thread({
   };
   return (
     <div
-      className="flex flex-col gap-4"
+      className="@container flex flex-col gap-4"
       onMouseOver={point}
       onMouseLeave={() => {
         clearTimeout(leave.current);
         leave.current = window.setTimeout(() => setHot(""), 200);
       }}
     >
-      {/* A message and its reply sit 16px apart, and each turn starts
-          32px below the last. */}
+      {/* A message and its reply sit 28px apart, with room between for the
+          message's buttons, and each turn starts 40px below the last. */}
       {items.map(({ at, blocks: these, steps }) => {
         const b = these[0];
         const calls = these.filter((x) => x.kind === "tool");
+        const time = b.kind === "user" && apart(blocks[at - 1]?.time, b.time);
         return (
-          <div
-            key={b.id}
-            data-block={b.id}
-            className={`contents ${b.kind === "user" && at > 0 ? "[&>*]:mt-4" : ""} ${shown.current.ids.has(b.id) ? "" : "[&>*]:origin-bottom-left [&>*]:animate-arrive"}`}
-          >
-            {!steps ? (
-              <BlockView
-                chat={chat}
-                block={b}
-                live={working && b === last}
-                until={blocks[at + 1]?.time}
-                hot={hot === b.id}
-                retry={b === blocks[failed] ? retry : undefined}
-              />
-            ) : calls.length ? (
-              <Steps blocks={calls} />
-            ) : null}
-          </div>
+          <Fragment key={b.id}>
+            {time && <Separator>{when(b.time!)}</Separator>}
+            <div
+              data-block={b.id}
+              className={`contents ${b.kind === "user" ? `[&>*]:mb-3 ${at > 0 && !time ? "[&>*]:mt-6" : ""}` : ""} ${going >= 0 && at > going ? "[&>*]:opacity-40" : ""} ${shown.current.ids.has(b.id) ? "" : b.kind === "user" ? "" : "[&>*]:animate-rise"}`}
+            >
+              {steps ? (
+                calls.length ? (
+                  <Steps blocks={calls} />
+                ) : null
+              ) : b.kind === "user" ? (
+                editing === b.id ? (
+                  <EditBox chat={id} block={b} />
+                ) : (
+                  <Said block={b} chat={id} edited={chat.edited === b.id} />
+                )
+              ) : (
+                <BlockView
+                  chat={b.kind === "end" && b.changes ? chat : id}
+                  block={b}
+                  said={said.get(b.id)}
+                  live={working && b === last}
+                  until={blocks[at + 1]?.time}
+                  hot={hot === b.id}
+                  retry={b === blocks[failed] ? retry : undefined}
+                />
+              )}
+            </div>
+          </Fragment>
         );
       })}
-      {working && !busy && <Typing later />}
+      {working && !busy && (
+        <Typing later={last?.kind !== "user"} note={chat.note} />
+      )}
+      {queued.map((q) => (
+        <Waiting key={q.id} chat={id} message={q} />
+      ))}
     </div>
   );
 }
 
+// apart says whether a message came long enough after what's before it for
+// the time to show: an hour, or for a chat's first, before today.
+function apart(before?: number, at?: number): boolean {
+  if (!at) return false;
+  if (before) return at - before > 3600_000;
+  return new Date(at).toDateString() !== new Date().toDateString();
+}
+
 // Sent is a message the person sent: the images and files it came with,
 // then what they wrote, on the right. One image shows as large as a
-// bubble; several, as squares.
+// bubble; several, as squares. While it's being changed, field is in the
+// bubble's place.
 export function Sent({
   text,
   files = [],
+  field,
 }: {
   text?: string;
   files?: Attached[];
+  field?: ReactNode;
 }) {
   const images = files.filter((f) => f.thumb);
   const others = files.filter((f) => !f.thumb);
@@ -178,123 +245,465 @@ export function Sent({
           ))}
         </div>
       )}
-      {text?.trim() && <UserBubble>{text}</UserBubble>}
+      {field ?? (text?.trim() && <UserBubble>{text}</UserBubble>)}
     </div>
   );
 }
 
-// UserBubble is the person's message, in a blue bubble on the right. A
-// bubble's corners are half a line's height, so one of a line is a pill.
-export function UserBubble({ children }: { children: ReactNode }) {
+// Said is a message in the transcript. Under it, while the pointer's there,
+// are when it was, and buttons to change it, as clicking it does, and to copy
+// it. The one last changed says so there, and can be as it was. They take
+// no room, so nothing moves as they come and go.
+const Said = memo(function Said({
+  block: b,
+  chat,
+  edited,
+}: {
+  block: Block;
+  chat: string;
+  edited: boolean;
+}) {
+  const edit = (e?: MouseEvent) => {
+    caret = e && caretAt(e);
+    startEditing(b.id);
+  };
   return (
-    <div className="flex flex-col items-end gap-1">
-      <div className="max-w-[560px] rounded-[22px] bg-mine px-4 py-2.5 text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-white select-text">
-        {children}
+    <div className="dissolves group flex flex-col items-end in-[[data-incognito]]:animate-none">
+      <div
+        onClick={(e) => String(window.getSelection()) || edit(e)}
+        className="max-w-[calc(100%-56px)]"
+      >
+        <Sent text={b.text} files={b.files} />
+      </div>
+      <div className="relative h-0 self-stretch">
+        <div className="absolute top-0 right-0 flex items-center pt-0.5 text-[12px] whitespace-nowrap text-muted">
+          <span className="flex items-center opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100">
+            <span
+              className="px-1.5"
+              title={b.time ? new Date(b.time).toLocaleString() : undefined}
+            >
+              {ago(b.time)}
+            </span>
+            <button
+              type="button"
+              title="Change this message"
+              aria-label="Change this message"
+              onClick={() => edit()}
+              className="grid size-6 place-items-center rounded-[6px] hover:bg-hover hover:text-ink"
+            >
+              <Icon name="pencil" size={11.5} />
+            </button>
+            {b.text?.trim() && <CopyButton text={b.text} />}
+          </span>
+          {edited && (
+            <span className="flex h-6 items-center pr-0.5 pl-2">
+              Edited ·
+              <button
+                type="button"
+                title="Go back to how the chat was before"
+                onClick={() => unedit(chat)}
+                className="ml-0.5 rounded-[6px] px-1 py-0.5 font-medium text-text2 hover:bg-hover hover:text-ink"
+              >
+                Undo
+              </button>
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+// caret is where in a message's text it was clicked, for the field that
+// takes the bubble's place to start from.
+let caret: number | undefined;
+function caretAt(e: MouseEvent) {
+  const r = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+  return r?.startContainer.nodeType === Node.TEXT_NODE
+    ? r.startOffset
+    : undefined;
+}
+
+// EditBox is a message being changed: its bubble is the field, where it was,
+// and grows with what's typed. Sending it carries the chat on from there,
+// without what came after; if files changed since, it offers to put them
+// back. Return sends it. Escape leaves it as it was, and so does clicking
+// away before anything's typed.
+function EditBox({ chat, block: b }: { chat: string; block: Block }) {
+  const was = b.text ?? "";
+  const [text, setText] = useState(was);
+  const [since, setSince] = useState(0);
+  const [restore, setRestore] = useState(true);
+  const [sending, setSending] = useState(false);
+  const box = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const el = box.current!;
+    const at = caret ?? el.value.length;
+    caret = undefined;
+    el.focus({ preventScroll: true });
+    el.setSelectionRange(at, at);
+    el.form!.scrollIntoView({ block: "nearest" });
+    call<number>("chat.since", { id: chat, block: b.id })
+      .then(setSince)
+      .catch(() => {});
+  }, [chat, b.id]);
+  const ready = !!text.trim() || !!b.files?.length;
+  const save = async () => {
+    if (!ready || sending) return;
+    setSending(true);
+    changed.top = box.current!.form!.getBoundingClientRect().top;
+    changed.at = Date.now();
+    if (!(await editMessage(b.id, text.trim(), since > 0 && restore))) {
+      changed.at = Infinity;
+      setSending(false);
+    }
+  };
+  const quiet =
+    "rounded-[6px] px-1.5 py-0.5 font-medium hover:enabled:bg-hover hover:enabled:text-ink";
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        save();
+      }}
+      // The field keeps the cursor when what's around it is clicked.
+      onMouseDown={(e) => e.target !== box.current && e.preventDefault()}
+      className="flex scroll-mt-[calc(var(--bar)+16px)] scroll-mb-[140px] flex-col items-end"
+    >
+      <div className="max-w-[calc(100%-56px)]">
+        <Sent
+          files={b.files}
+          field={
+            <div
+              className={`${bubble} grid min-w-24 ring-3 ring-ink/12 transition-shadow duration-150 starting:ring-0`}
+            >
+              {/* The text, unseen, gives the bubble its size. */}
+              <span aria-hidden className="invisible [grid-area:1/1]">
+                {text + "\u200b"}
+              </span>
+              <textarea
+                ref={box}
+                rows={1}
+                value={text}
+                readOnly={sending}
+                aria-label="Message"
+                onChange={(e) => setText(e.target.value)}
+                onBlur={() =>
+                  document.hasFocus() && text === was && startEditing(null)
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    startEditing(null);
+                  }
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.nativeEvent.isComposing
+                  ) {
+                    e.preventDefault();
+                    save();
+                  }
+                }}
+                className="h-full w-[calc(100%+2px)] resize-none overflow-hidden bg-transparent [overflow-wrap:anywhere] whitespace-pre-wrap caret-page outline-0 [grid-area:1/1]"
+              />
+            </div>
+          }
+        />
+      </div>
+      <div className="relative h-0 self-stretch">
+        <div className="absolute top-0 right-0 flex h-7 items-center pt-1 text-[12px] whitespace-nowrap text-muted">
+          {since > 0 && (
+            <label
+              title="Changes made by commands stay as they are"
+              className="mr-2 flex items-center gap-2"
+            >
+              Put back {since} changed {since === 1 ? "file" : "files"}
+              <Switch
+                checked={restore}
+                onChange={setRestore}
+                label="Put files back"
+              />
+            </label>
+          )}
+          <button
+            type="button"
+            title="Cancel (Esc)"
+            onClick={() => startEditing(null)}
+            className={quiet}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            title={`Send (${named("↩")})`}
+            disabled={!ready || sending}
+            className={`${quiet} text-text2`}
+          >
+            Send
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+// Waiting is a message sent while Ollama works, which it gets to at its next
+// step. Until then it can go back to the message box.
+function Waiting({ chat, message: q }: { chat: string; message: Queued }) {
+  return (
+    <div className="mt-2 flex animate-fade flex-col items-end gap-1">
+      <div className="opacity-50">
+        <Sent text={q.text} files={q.files} />
+      </div>
+      <div className="pr-1 text-[12px] text-muted">
+        Up next ·{" "}
+        <button
+          type="button"
+          onClick={() => unqueue(chat, q.id)}
+          className="font-medium text-text2 hover:text-ink"
+        >
+          Take back
+        </button>
       </div>
     </div>
   );
 }
 
-// Bubble is what Ollama says, in a grey bubble on the left. Lines stay
-// short enough to read easily.
-export function Bubble({
-  children,
-  className = "",
+// UserBubble is the person's message, in a black bubble on the right. A
+// bubble's corners are half a line's height, so one of a line is a pill.
+export function UserBubble({ children }: { children: ReactNode }) {
+  return <div className={`${bubble} select-text`}>{children}</div>;
+}
+
+const bubble =
+  "max-w-[560px] rounded-[20px] bg-ink px-4 py-2 text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-page selection:bg-page/30";
+
+// Separator is when a message was sent, in the middle above it.
+function Separator({ children }: { children: ReactNode }) {
+  return (
+    <div className="pt-5 pb-1 text-center text-[12px] text-muted">
+      {children}
+    </div>
+  );
+}
+
+// Typing is three dots that say Ollama is at work, as in Messages: each
+// swells and fades after the one before. They come at once after a message,
+// or later, after half a second, so a short wait between steps doesn't flash
+// them. What takes a while, such as loading the model, is said beside them.
+export function Typing({
+  later,
+  note = "",
 }: {
-  children: ReactNode;
-  className?: string;
+  later?: boolean;
+  note?: string;
 }) {
   return (
     <div
-      className={`w-fit max-w-[640px] rounded-[22px] bg-bubble px-4 py-2.5 text-[15px] leading-6 [overflow-wrap:anywhere] text-ink select-text ${className}`}
+      aria-label="Ollama is working"
+      className="-my-1 flex h-8 w-fit origin-left items-center gap-[5px] rounded-full bg-bubble px-3.5"
+      style={{
+        animation: `arrive 0.36s var(--ease-card) ${later ? 0.5 : 0.12}s backwards`,
+      }}
     >
-      {children}
-    </div>
-  );
-}
-
-export function Separator({ children }: { children: ReactNode }) {
-  return (
-    <div className="pt-3.5 pb-1 text-center text-[12px] text-muted">
-      {children}
-    </div>
-  );
-}
-
-// Typing is three dots that say Ollama is at work. later shows them only
-// after half a second, so a short wait between steps doesn't flash them.
-export function Typing({ later }: { later?: boolean }) {
-  return (
-    <div
-      className={`flex h-8 w-fit items-center gap-1 rounded-full bg-bubble px-3 ${later ? "[animation:fade_0.25s_ease-out_0.5s_both]" : ""}`}
-      aria-label="Ollama is typing"
-    >
-      {[0, 0.18, 0.36].map((delay) => (
+      {[0, 1, 2].map((i) => (
         <span
-          key={delay}
-          className="size-1.5 animate-typing rounded-full bg-muted"
-          style={{ animationDelay: `${delay}s` }}
+          key={i}
+          className="size-[7px] animate-typing rounded-full bg-muted will-change-[opacity,transform]"
+          style={{ animationDelay: `${i * 0.17}s` }}
         />
       ))}
+      {/^(Loading|Trying)/.test(note) && (
+        <span className="ml-1 text-[13px] text-muted">{note}</span>
+      )}
     </div>
   );
 }
 
-function BlockView({
+// BlockView is drawn again only when what it's given changes, so a reply
+// streaming in costs the same in a long chat as in a short one.
+const BlockView = memo(function BlockView({
   chat,
   block: b,
+  said,
   live,
   until,
   hot,
   retry,
 }: {
-  chat: Summary;
+  // chat is the chat's ID, or all of it for what can be undone in it.
+  chat: string | Summary;
   block: Block;
+  said?: string;
   // live says the block is what the model is writing now, until when the
   // next block began, and hot that the pointer is on the reply an end
   // block closes.
   live?: boolean;
   until?: number;
   hot?: boolean;
+  // retry is the message to answer again, if it can be.
   retry?: string;
 }) {
   switch (b.kind) {
-    case "user":
-      return <Sent text={b.text} files={b.files} />;
     case "text":
       return b.text?.trim() ? (
-        <Bubble>
+        <div className="text-[15px] leading-6 [overflow-wrap:anywhere] text-ink">
           <Markdown text={b.text} live={live} />
-        </Bubble>
+        </div>
       ) : null;
     case "error":
       return b.problem ? (
         <ProblemCard problem={b.problem} retry={retry} />
       ) : (
-        <div className="text-[14px] text-red select-text">
-          Something went wrong: {b.text}
-        </div>
+        <Failed text={b.text ?? ""} retry={retry} />
       );
+    case "notice":
+      return <Notice block={b} />;
     case "end":
-      // When the reply was takes no room: it shows in the gap under it,
-      // as long ago as a person would say, with the time on the pointer.
+      // What it changed is a line of its own. Copying the reply, and when it
+      // was, take no room: they show in the gap under it, the time as long
+      // ago as a person would say.
       return (
-        <div className="relative -mt-4 h-0">
-          <div
-            title={b.time ? new Date(b.time).toLocaleString() : undefined}
-            className={`absolute top-1.5 left-1 text-[11.5px] whitespace-nowrap text-muted ${hot ? "" : "opacity-0"}`}
-          >
-            {ago(b.time)}
+        <div className={b.changes ? "" : "-mt-4"}>
+          {b.changes && typeof chat !== "string" && (
+            <ChangedLine chat={chat} block={b} />
+          )}
+          <div className="relative h-0">
+            <div
+              className={`absolute top-0.5 -left-1.5 flex items-center text-[12px] whitespace-nowrap text-muted transition-opacity duration-150 focus-within:opacity-100 ${hot ? "" : "opacity-0"}`}
+            >
+              {said && <CopyButton text={said} />}
+              <span
+                className="px-1.5"
+                title={[
+                  b.time && new Date(b.time).toLocaleString(),
+                  b.model && modelName(b.model),
+                ]
+                  .filter(Boolean)
+                  .join(", ")}
+              >
+                {ago(b.time)}
+              </span>
+            </div>
           </div>
         </div>
       );
     case "tool":
-      return <Approval chat={chat} block={b} />;
+      return <Approval chat={chat as string} block={b} />;
     case "thinking":
       return (
         <Thinking text={b.text ?? ""} from={b.time} until={until} live={live} />
       );
   }
+});
+
+// ChangedLine is the files a reply changed, as a quiet line like the calls
+// over it. It opens what changed in them beside the chat, and puts them back.
+function ChangedLine({ chat, block: b }: { chat: Summary; block: Block }) {
+  const { files, undone } = b.changes!;
+  const sum = (k: "added" | "removed") => files.reduce((n, f) => n + f[k], 0);
+  const what =
+    files.length === 1
+      ? `${base(files[0].path)} ${{ new: "added", deleted: "deleted", "": "changed" }[files[0].state ?? ""]}`
+      : filesChanged(files.length);
+  return (
+    <div className="-ml-1.5 flex min-w-0 items-center gap-0.5 text-[14px] leading-6 text-muted">
+      <button
+        type="button"
+        title={files.map((f) => f.path).join("\n")}
+        onClick={() => showPanel("changes", b.id)}
+        className="flex min-w-0 items-center gap-2 rounded-[8px] px-1.5 py-0.5 text-left hover:bg-hover hover:text-ink"
+      >
+        <Icon name="changes" size={13} />
+        <span className="truncate">
+          {undone ? `${what}, then put back` : what}
+        </span>
+        {!undone && <Counts added={sum("added")} removed={sum("removed")} />}
+      </button>
+      <UndoButton chat={chat} block={b.id} undone={undone} />
+    </div>
+  );
+}
+
+// readable is a summary as headings and lists: the agent has the model write
+// one as JSON.
+function readable(text: string): string {
+  try {
+    const parts = JSON.parse(text.replace(/^```\w*\n|\n?```$/g, "")) as object;
+    return Object.entries(parts)
+      .filter(([, v]) => v?.length)
+      .map(([k, v]) => {
+        const name = k.charAt(0).toUpperCase() + k.slice(1).replace(/_/g, " ");
+        const items = [v].flat().map((x: unknown) => {
+          return "- " + (typeof x === "string" ? x : JSON.stringify(x));
+        });
+        return `**${name}**\n\n${items.join("\n")}`;
+      })
+      .join("\n\n");
+  } catch {
+    return text;
+  }
+}
+
+// Notice is something Ollama did for the chat, such as make room in it.
+// It opens to more on it.
+function Notice({ block: b }: { block: Block }) {
+  const [open, setOpen] = useState(false);
+  const more = !!b.output?.trim();
+  return (
+    <div className="flex flex-col items-center gap-2 py-1">
+      <button
+        type="button"
+        disabled={!more}
+        aria-expanded={more ? open : undefined}
+        onClick={() => setOpen(!open)}
+        className="inline-flex items-center gap-1.5 text-[12.5px] text-muted hover:enabled:text-ink disabled:opacity-100"
+      >
+        <span className={b.state === "running" ? "shimmer" : ""}>{b.text}</span>
+        {more && (
+          <Icon
+            name={open ? "chevron.down" : "chevron.right"}
+            size={8}
+            weight="semibold"
+          />
+        )}
+      </button>
+      {open && (
+        <div className="max-h-[320px] w-full overflow-y-auto rounded-[12px] bg-hover px-4 py-3 text-[13.5px] leading-[1.5]">
+          <Markdown text={readable(b.output!)} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Failed is a reply that went wrong, with what went wrong under it.
+function Failed({ text, retry }: { text: string; retry?: string }) {
+  return (
+    <div className="flex gap-2.5">
+      <span className="mt-[3px] text-muted">
+        <Icon name="exclamationmark.triangle" size={14} />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="text-[14.5px] leading-[22px] text-text2">
+          Something went wrong
+        </div>
+        <div className="mt-0.5 font-mono text-[12.5px] leading-[1.5] [overflow-wrap:anywhere] text-muted select-text">
+          {text}
+        </div>
+        {retry && (
+          <button
+            type="button"
+            onClick={() => again(retry)}
+            className="mt-2 rounded-[8px] bg-hover px-2.5 py-1 text-[13px] font-medium hover:bg-active"
+          >
+            Try again
+          </button>
+        )}
+      </div>
+    </div>
+  );
 }
 
 // action says what a call does as it works, did once it's done, or
@@ -348,6 +757,8 @@ export function action(b: Block): ReactNode {
           {what}
         </>
       );
+    case "stopped":
+      return <>Stopped{what}</>;
   }
   return (
     <>
@@ -429,37 +840,43 @@ const site = (b: Block) => host(arg(b, "url")) || "a web page";
 const excerpt = (s: string) => (s.length > 2000 ? s.slice(0, 2000) + "\n…" : s);
 
 // Approval asks the person about a call that waits: a command or a file
-// change, with the chat it's for and what auto review said.
-export function Approval({ chat, block: b }: { chat: Summary; block: Block }) {
+// change, and why auto review left it to them.
+function Approval({ chat, block: b }: { chat: string; block: Block }) {
+  // The keys answer the first call that waits. They're left out where there's
+  // no room, and the buttons go one under another where there's less.
+  const first = useStore((s) => waiting(s)?.id === b.id);
+  const key = (k: string) =>
+    first && (
+      <span className="ml-1.5 font-normal opacity-50 @max-[540px]:hidden">
+        {named(k)}
+      </span>
+    );
   return (
-    <div
-      data-approval={b.id}
-      className="w-full max-w-[620px] rounded-[14px] border border-line bg-page p-3.5"
-    >
-      <div className="flex items-center gap-2 text-[13.5px] font-semibold">
-        <Icon name="hand.raised" size={13.5} weight="semibold" />
-        <span>{askTitle(b)}</span>
-      </div>
-      <div className="mt-1 text-[12.5px] text-muted">
-        For the chat “{chat.title}”
-      </div>
-      <div className="mt-2.5 max-h-[220px] overflow-y-auto rounded-lg bg-hover p-2.5 font-mono text-[12px] leading-normal [overflow-wrap:anywhere] whitespace-pre-wrap select-text">
-        {askDetail(b)}
-      </div>
-      {b.review && (
-        <div className="mt-1 text-[12.5px] text-muted">
-          {reviewText(b.review)}
+    <div data-approval={b.id} className={`${askCard} p-4`}>
+      <div className="text-[14.5px] font-semibold">{askTitle(b)}</div>
+      {b.review?.rationale && (
+        <div className="mt-0.5 text-[13.5px] text-muted">
+          {b.review.rationale}
         </div>
       )}
-      <div className="mt-3 flex justify-end gap-2">
-        <Pill onClick={() => approve(chat.id, b.id, false)}>Don't allow</Pill>
+      <div className="mt-2.5 max-h-[240px] overflow-y-auto font-mono text-[12.5px] leading-[1.6] [overflow-wrap:anywhere] whitespace-pre-wrap select-text">
+        {askDetail(b)}
+      </div>
+      <div className="mt-4 flex justify-end gap-2 @max-[400px]:flex-col-reverse">
+        <Pill
+          className="mr-auto @max-[400px]:mr-0"
+          onClick={() => approve(chat, b.id, false)}
+        >
+          Don't allow{key("Esc")}
+        </Pill>
         {b.always && (
-          <Pill onClick={() => approve(chat.id, b.id, true, true)}>
+          <Pill onClick={() => approve(chat, b.id, true, true)}>
             {b.always}
+            {key("⇧⌘↩")}
           </Pill>
         )}
-        <Pill primary onClick={() => approve(chat.id, b.id, true)}>
-          Allow once
+        <Pill primary onClick={() => approve(chat, b.id, true)}>
+          Allow{key("⌘↩")}
         </Pill>
       </div>
     </div>
@@ -475,6 +892,7 @@ function ProblemCard({
   retry,
 }: {
   problem: NonNullable<Block["problem"]>;
+  // retry is the message to answer again.
   retry?: string;
 }) {
   const signedIn = useStore((s) => s.account?.signedIn);
@@ -488,7 +906,7 @@ function ProblemCard({
     answers.push({
       label: "Try again",
       note: `With ${modelName(model)}`,
-      onPick: () => send(retry),
+      onPick: () => again(retry),
     });
   } else if (retry) {
     if (signin) {
@@ -508,11 +926,17 @@ function ProblemCard({
       });
     }
     if (!signin)
-      answers.push({ label: "Try again", onPick: () => send(retry) });
+      answers.push({ label: "Try again", onPick: () => again(retry) });
   }
   return (
     <Ask
-      icon={signin ? "person.crop.circle" : "cloud"}
+      icon={
+        {
+          signin: "person.crop.circle",
+          missing: "arrow.down.circle",
+          server: "exclamationmark",
+        }[problem.kind] ?? "cloud"
+      }
       title={problem.title}
       detail={problem.detail}
       answers={answers}
@@ -524,7 +948,7 @@ function ProblemCard({
 // thinks, a line says so, shimmering, with the seconds so far, once it has
 // thought for a second: a short thought doesn't flash a line that goes
 // at once. After, it says how long it thought. Either opens to show the
-// thinking itself.
+// thinking itself. With Show thinking off, there's none of it.
 function Thinking({
   text,
   from = 0,
@@ -539,34 +963,33 @@ function Thinking({
   const [open, setOpen] = useState(false);
   const now = useNow(!!live);
   const long = useAfter(from, thinkingWait, !!live);
-  // Hidden, a model thinking still says so, but not what it thinks.
+  // Hidden, thinking takes no room: the dots say the model is at work.
   const shown = useStore((s) => s.thinking);
-  if (live ? !long : !shown || !text.trim()) return null;
+  if (!shown || (live ? !long : !text.trim())) return null;
   const secs = from
     ? Math.max(0, Math.round(((live ? now : (until ?? from)) - from) / 1000))
     : 0;
   const label = live ? "Thinking" : secs ? `Thought for ${secs}s` : "Thought";
   return (
-    <div className="my-2 flex flex-col items-start gap-2.5">
-      <button
-        type="button"
-        aria-expanded={open}
-        disabled={!shown}
-        onClick={() => setOpen(!open)}
-        className="inline-flex items-center gap-1.5 text-[15px] leading-6 text-muted hover:enabled:text-ink"
-      >
-        <span className={live ? "shimmer" : ""}>{label}</span>
-        {live && secs > 0 && <span className="tabular-nums">{secs}s</span>}
-        {shown && (
+    <div className="flex flex-col items-start gap-2.5">
+      <div className="flex items-center gap-2.5 text-[13px] text-muted">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+          className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line px-3 hover:text-ink"
+        >
+          <span className={live ? "shimmer" : ""}>{label}</span>
           <Icon
             name={open ? "chevron.down" : "chevron.right"}
-            size={9}
+            size={8}
             weight="semibold"
           />
-        )}
-      </button>
-      {open && shown && (
-        <div className="max-h-[260px] max-w-[640px] overflow-y-auto border-l-2 border-line pl-3 text-[13.5px] leading-[1.55] whitespace-pre-wrap text-muted select-text">
+        </button>
+        {live && secs > 0 && <span className="tabular-nums">{secs}s</span>}
+      </div>
+      {open && (
+        <div className="max-h-[260px] w-full overflow-y-auto border-l-2 border-line pl-3 text-[13.5px] leading-[1.55] whitespace-pre-wrap text-muted select-text">
           {text.trim() || "…"}
         </div>
       )}
@@ -607,20 +1030,20 @@ function useNow(on: boolean) {
 // Steps are calls a reply made one after another, as one grey line, as
 // Claude Code's are. While one runs the line says what it's doing; after,
 // what they did. It opens to what each printed and what review said.
-function Steps({ blocks }: { blocks: Block[] }) {
+const Steps = memo(function Steps({ blocks }: { blocks: Block[] }) {
   const [open, setOpen] = useState(false);
   const running = blocks.filter((b) => b.state === "running");
   const now = running[running.length - 1];
   const one = blocks.length === 1 ? blocks[0] : undefined;
   const more = one ? hasMore(one) : true;
   return (
-    <div className="my-2 flex min-w-0 flex-col items-start gap-2.5">
+    <div className="flex min-w-0 flex-col items-start gap-2">
       <button
         type="button"
         disabled={!more}
         aria-expanded={more ? open : undefined}
         onClick={() => setOpen(!open)}
-        className="inline-flex max-w-full items-center gap-1.5 text-[15px] leading-6 text-muted hover:enabled:text-ink"
+        className="inline-flex max-w-full items-center gap-1.5 text-[14px] leading-6 text-muted hover:enabled:text-ink disabled:opacity-100"
       >
         <span className={`truncate ${chips}`}>
           {now ? (
@@ -642,11 +1065,12 @@ function Steps({ blocks }: { blocks: Block[] }) {
           />
         )}
       </button>
+      {now && !open && <Live key={now.id} block={now} />}
       {open &&
         (one ? (
           <StepDetail block={one} />
         ) : (
-          <div className="ml-1 flex w-full max-w-[640px] flex-col border-l-2 border-line pl-3.5">
+          <div className="ml-1 flex w-full flex-col border-l-2 border-line pl-3.5">
             {blocks.map((b) => (
               <Step key={b.id} block={b} />
             ))}
@@ -654,10 +1078,77 @@ function Steps({ blocks }: { blocks: Block[] }) {
         ))}
     </div>
   );
+}, sameBlocks);
+
+// Live is the end of what a running command prints, as it prints it, once it
+// has run for a moment: most are done before. Under it, how long it's run,
+// and it can be stopped, or sent to the background so the reply goes on.
+function Live({ block: b }: { block: Block }) {
+  const chat = useStore((s) => s.open?.chat.id);
+  const [shown] = useState(Date.now);
+  const start = b.time ?? shown;
+  const long = useAfter(start, 700, true);
+  const now = useNow(true);
+  const secs = Math.round((now - start) / 1000);
+  const out = b.output?.trimEnd();
+  const command = (b.name ?? "").toLowerCase() === "bash";
+  if (!long || (!out && secs < 3 && !b.away)) return null;
+  const ran =
+    secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+  const quiet =
+    "rounded-[6px] px-1.5 py-0.5 text-text2 hover:bg-active hover:text-ink";
+  return (
+    <div className="w-full animate-fade rounded-[12px] bg-hover px-3 pt-2.5 pb-2">
+      {out && (
+        <pre className="m-0 mb-1.5 overflow-hidden font-mono text-[12px] leading-[18px] text-text2">
+          {out
+            .split("\n")
+            .slice(-6)
+            .map((line, i) => (
+              <div key={i} className="truncate">
+                {line || " "}
+              </div>
+            ))}
+        </pre>
+      )}
+      <div className="-mr-1.5 flex items-center gap-1 text-[12px] text-muted tabular-nums">
+        <span className="flex-1">
+          {b.away ? `In the background · ${ran}` : ran}
+        </span>
+        {command && chat && !b.away && (
+          <button
+            type="button"
+            title="Let the reply go on while it runs"
+            onClick={() => commandTo(chat, b.id, "background")}
+            className={quiet}
+          >
+            Run in background
+          </button>
+        )}
+        {command && chat && (
+          <button
+            type="button"
+            onClick={() => commandTo(chat, b.id, "stop")}
+            className={quiet}
+          >
+            Stop
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// sameBlocks says two lots of calls are the same ones, as they were.
+function sameBlocks(a: { blocks: Block[] }, b: { blocks: Block[] }) {
+  return (
+    a.blocks.length === b.blocks.length &&
+    a.blocks.every((x, i) => x === b.blocks[i])
+  );
 }
 
 const chips =
-  "[&_code]:rounded-[5px] [&_code]:bg-hover [&_code]:px-[5px] [&_code]:py-px [&_code]:font-mono [&_code]:text-[13px]";
+  "[&_code]:rounded-[5px] [&_code]:bg-hover [&_code]:px-[5px] [&_code]:py-px [&_code]:font-mono [&_code]:text-[12.5px]";
 
 // printed is what a call printed, if it printed something.
 const printed = (b: Block) => {
@@ -677,7 +1168,7 @@ function Step({ block: b }: { block: Block }) {
   const tone =
     b.state === "failed"
       ? "text-red"
-      : b.state === "denied" || b.state === "skipped"
+      : b.state === "denied" || b.state === "skipped" || b.state === "stopped"
         ? "text-subtle"
         : "text-muted";
   return (
@@ -689,7 +1180,7 @@ function Step({ block: b }: { block: Block }) {
         onClick={() => setOpen(!open)}
         className={`inline-flex max-w-full items-center gap-1.5 py-[3px] text-left text-[14px] leading-6 ${tone} hover:enabled:text-ink`}
       >
-        <span className={`truncate ${chips} [&_code]:text-[12.5px]`}>
+        <span className={`truncate ${chips}`}>
           {action(b)}
           {query(b) && <span className="text-subtle"> “{query(b)}”</span>}
         </span>
@@ -723,29 +1214,16 @@ function StepDetail({
   const box =
     "m-0 max-h-[260px] w-full overflow-auto rounded-[10px] bg-hover px-3 py-2.5 font-mono text-[12px] leading-[1.55] whitespace-pre-wrap select-text";
   return (
-    <div className={`flex w-full max-w-[640px] flex-col gap-2 ${className}`}>
+    <div className={`flex w-full flex-col gap-2 ${className}`}>
       {b.review && (
         <div className="text-[12.5px] text-muted">{reviewText(b.review)}</div>
       )}
       {pages ? (
         <Sources pages={pages} query={inList ? "" : query(b)} />
       ) : b.patch ? (
-        <pre className={box}>
-          {b.patch.split("\n").map((line, i) => (
-            <span
-              key={i}
-              className={
-                line.startsWith("+") && !line.startsWith("+++")
-                  ? "text-green"
-                  : line.startsWith("-") && !line.startsWith("---")
-                    ? "text-red"
-                    : ""
-              }
-            >
-              {line + "\n"}
-            </span>
-          ))}
-        </pre>
+        <div className="overflow-hidden rounded-[10px] border border-line">
+          <Diff patch={b.patch} />
+        </div>
       ) : (
         output && <pre className={box}>{output}</pre>
       )}
@@ -851,8 +1329,10 @@ function summary(blocks: Block[]): string {
     (b) => b.state === "denied" || b.state === "skipped",
   ).length;
   const failed = blocks.filter((b) => b.state === "failed").length;
+  const stopped = blocks.filter((b) => b.state === "stopped").length;
   const notes = [
     skipped && `${skipped} didn't run`,
+    stopped && `${stopped} stopped`,
     failed && `${failed} failed`,
   ].filter(Boolean);
   if (notes.length) text += ` (${notes.join(", ")})`;

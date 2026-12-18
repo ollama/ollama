@@ -60,6 +60,9 @@ func show(path string) string {
 	case "/c/incognito":
 		return "incognito"
 	}
+	if id, ok := strings.CutPrefix(path, "/c/"); ok {
+		return "chat/" + id
+	}
 	return "chat"
 }
 

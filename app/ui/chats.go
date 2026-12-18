@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"cmp"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -10,10 +11,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
+	"github.com/ollama/ollama/app/store"
 )
 
 // Block is one part of a transcript. Kind is one of:
@@ -21,10 +25,14 @@ import (
 //   - user: what the person sent
 //   - text, thinking: what the model wrote
 //   - tool: a tool call. State is waiting while it waits for the person,
-//     then running, done, failed, denied or skipped.
+//     then running, done, failed, denied or skipped, or stopped for a
+//     command the person stopped.
 //   - error: what went wrong. Problem is set when the person can do
 //     something about it, such as sign in.
-//   - end: closes a turn and says which model ran it
+//   - notice: something the app did, such as summarize the conversation.
+//     State is running, done or failed, and Output says more.
+//   - end: closes a reply, and says which model wrote it and what files it
+//     changed
 type Block struct {
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
@@ -46,6 +54,10 @@ type Block struct {
 	// Always says what always allowing a waiting call covers, or is empty
 	// if it can only be allowed once.
 	Always string `json:"always,omitempty"`
+	// Changes are the files the reply an end block closes changed.
+	Changes *Changes `json:"changes,omitempty"`
+	// Away says a command went on in the background.
+	Away bool `json:"away,omitempty"`
 }
 
 // Review is what Auto review said about a tool call.
@@ -56,9 +68,9 @@ type Review struct {
 	Rationale string `json:"rationale"`
 }
 
-// Problem is something wrong with Ollama's cloud that the person can do
-// something about: Kind is signin, plan, billing or limit, and the rest says
-// it in words, with a link to fix it.
+// Problem is something that went wrong that the person can do something
+// about: Kind is catalog.Problem's, and the rest says it in words, with a
+// link to fix it if there is one.
 type Problem struct {
 	Kind string `json:"kind"`
 	catalog.Notice
@@ -83,12 +95,48 @@ type Summary struct {
 	Updated time.Time `json:"updated"`
 	// Incognito chats aren't kept or listed.
 	Incognito bool `json:"incognito,omitempty"`
+	// Changed counts the files its replies changed, or in a Git repository,
+	// the files changed since the last commit, and Branch is the branch it's
+	// on there.
+	Changed int    `json:"changed,omitempty"`
+	Branch  string `json:"branch,omitempty"`
+	// Worktree says a chat that hasn't begun is to work in a worktree of its
+	// folder, and From is the folder a chat's worktree was made from. Gone says
+	// its folder isn't there anymore.
+	Worktree bool   `json:"worktree,omitempty"`
+	From     string `json:"from,omitempty"`
+	Gone     bool   `json:"gone,omitempty"`
+	// Edited is the block of the message last edited, while that can be
+	// undone.
+	Edited string `json:"edited,omitempty"`
+	// Context is how full the model's window is, once it has replied.
+	Context *Context `json:"context,omitempty"`
+}
+
+// Context is how much of what a model can see a conversation takes, in
+// tokens. Earlier messages are summarized once it reaches Limit.
+type Context struct {
+	Used   int `json:"used"`
+	Window int `json:"window"`
+	Limit  int `json:"limit"`
+}
+
+func newContext(used, window int) Context {
+	return Context{Used: used, Window: window, Limit: int(float64(window) * agent.ResolveCompactionThreshold(0))}
+}
+
+// Notice is something to tell the person while they're elsewhere: a chat
+// finished, or needs them.
+type Notice struct {
+	Chat, Title, Body string
 }
 
 // Transcript is a chat and its blocks.
 type Transcript struct {
 	Chat   Summary `json:"chat"`
 	Blocks []Block `json:"blocks"`
+	// Queued are messages the model hasn't got to yet.
+	Queued []Queued `json:"queued"`
 }
 
 // Snapshot is a chat's transcript as of event Seq. Events after Seq change
@@ -129,10 +177,12 @@ type chats struct {
 	// ended when a turn in it ends well.
 	saved func(id string)
 	ended func(id string)
+	// tell tells the person something while they're elsewhere.
+	tell func(Notice)
 
 	client *api.Client
-	// about tells the model about the person, such as their name.
-	about string
+	// person is the person's name, for the model.
+	person string
 	// web says whether chats may search the web and read pages, which goes
 	// through ollama.com.
 	web func() bool
@@ -153,24 +203,58 @@ type view struct {
 	note    string
 	// incognito says the chat is never kept, and the lists leave it out.
 	incognito bool
+	// auto says its title isn't the person's, so its model may name it.
+	auto bool
+	// unsaved says the files it changed aren't kept as they are yet.
+	unsaved bool
+	// repo says its folder is in a Git repository, where uncommitted files
+	// have changed since the last commit, and looking that it's about to
+	// look again.
+	repo        bool
+	uncommitted int
+	looking     bool
+	// branch is the Git branch its folder is on, if it's in a repository,
+	// and gone says the folder isn't there anymore.
+	branch string
+	gone   bool
+	// worktree says a chat that hasn't begun is to work in a worktree of its
+	// folder, and from is the folder its worktree was made from.
+	worktree bool
+	from     string
+	// jobs are its commands that are running, by their blocks.
+	jobs map[string]*job
 	conversation
 }
 
-func newChats(events *Events, saved func(string), client *api.Client, about string, web func() bool) *chats {
-	return &chats{events: events, saved: saved, client: client, about: about, web: web, views: make(map[string]*view)}
+func newChats(events *Events, saved func(string), client *api.Client, person string, web func() bool) *chats {
+	return &chats{events: events, saved: saved, client: client, person: person, web: web, views: make(map[string]*view)}
 }
 
-// end closes a turn, and notes how it went for the sidebar: the start of
-// the answer, that it stopped, or what went wrong.
-func (cs *chats) end(v *view) {
+// finish closes a reply, with the files it changed.
+func (cs *chats) finish(v *view) {
 	v.writing = ""
 	for i := range v.blocks {
-		if b := &v.blocks[i]; b.Kind == "tool" && (b.State == "running" || b.State == "waiting") {
+		if b := &v.blocks[i]; (b.Kind == "tool" || b.Kind == "notice") && (b.State == "running" || b.State == "waiting") && !v.away(b.ID) {
 			b.State = "skipped"
 			cs.emit(v, b)
 		}
 	}
-	cs.add(v, Block{Kind: "end", Model: v.info.Model, Local: !catalog.IsCloud(v.info.Model)})
+	if n := len(v.blocks); n > 0 && v.blocks[n-1].Kind == "end" {
+		return
+	}
+	end := Block{Kind: "end", Model: v.info.Model, Local: !catalog.IsCloud(v.info.Model)}
+	if n := len(v.said); n > 0 {
+		v.said[n-1].settle()
+		end.Changes = v.said[n-1].shown()
+	}
+	cs.add(v, end)
+}
+
+// end closes a turn, and notes how it went for the list: the start of
+// the answer, that it stopped, or what went wrong. The person hears.
+func (cs *chats) end(v *view, t *turn) {
+	cs.finish(v)
+	cs.look(v)
 	switch v.info.Status {
 	case "done":
 		v.note = firstLine(v.info.Answer)
@@ -188,11 +272,32 @@ func (cs *chats) end(v *view) {
 			}
 		}
 	}
+	switch {
+	case v.info.Status == "stopped" || len(v.queue) > 0:
+	default:
+		cs.notify(v, cmp.Or(gist(v.note), "Finished"))
+	}
 }
 
-// load shows a chat from history, with its blocks and what the model sees
-// of it, unless it's here already.
-func (cs *chats) load(c chat, blocks []Block, messages []api.Message) {
+// notify tells the person about a chat, if the app can. What's said in an
+// incognito chat stays in it.
+func (cs *chats) notify(v *view, body string) {
+	if cs.tell == nil {
+		return
+	}
+	n := Notice{Chat: v.info.ID, Title: title(v.info), Body: body}
+	if v.incognito {
+		n.Title, n.Body = "Incognito chat", "Finished"
+		if v.info.Status == "waiting" {
+			n.Body = "Needs you"
+		}
+	}
+	go cs.tell(n)
+}
+
+// load shows a chat from history, with its blocks, what the model sees of
+// it, and the files it changed, unless it's here already.
+func (cs *chats) load(c chat, blocks []Block, messages []api.Message, changes []store.Change) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	if cs.views[c.ID] != nil {
@@ -203,7 +308,10 @@ func (cs *chats) load(c chat, blocks []Block, messages []api.Message) {
 		v.blocks[i].ID = "b" + strconv.Itoa(i+1)
 	}
 	v.messages = messages
+	_, v.from = madeFrom(c.Folder)
+	v.listen(changes)
 	cs.views[c.ID] = v
+	cs.look(v)
 }
 
 // snapshot returns a chat's transcript, with the seq it's current to.
@@ -214,19 +322,25 @@ func (cs *chats) snapshot(id string) (Snapshot, bool) {
 	if v == nil {
 		return Snapshot{}, false
 	}
+	cs.look(v)
 	return Snapshot{Transcript: v.transcript(), Seq: cs.events.Seq()}, true
 }
 
-// kept returns what history keeps of a chat: its title, when it began, and
-// its blocks. Chats with nothing said yet aren't kept.
-func (cs *chats) kept(id string) (chat, []Block, bool) {
+// kept returns what history keeps of a chat: its title, when it began, its
+// blocks, and the files it changed, or nil if those are kept already. Chats
+// with nothing said yet aren't kept.
+func (cs *chats) kept(id string) (chat, []Block, []store.Change, bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	v := cs.views[id]
 	if v == nil || v.incognito || !slices.ContainsFunc(v.blocks, func(b Block) bool { return b.Kind == "user" }) {
-		return chat{}, nil, false
+		return chat{}, nil, nil, false
 	}
-	return v.info, slices.Clone(v.blocks), true
+	var changes []store.Change
+	if v.unsaved {
+		changes, v.unsaved = v.keptChanges(), false
+	}
+	return v.info, slices.Clone(v.blocks), changes, true
 }
 
 // open lists the chats open here, without incognito chats.
@@ -242,13 +356,13 @@ func (cs *chats) open() []Summary {
 	return list
 }
 
-// empty returns a chat with no messages yet, incognito or not, other than
-// the main chat, if there is one.
-func (cs *chats) empty(incognito bool, main string) (Summary, bool) {
+// empty returns a chat with no messages yet, incognito or not, if there is
+// one.
+func (cs *chats) empty(incognito bool) (Summary, bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	for id, v := range cs.views {
-		if id != main && v.incognito == incognito && len(v.blocks) == 0 && v.info.Status == "" {
+	for _, v := range cs.views {
+		if v.incognito == incognito && len(v.blocks) == 0 && v.info.Status == "" {
 			return v.summary(), true
 		}
 	}
@@ -264,24 +378,48 @@ func (cs *chats) summary(id string) (Summary, bool) {
 	return Summary{}, false
 }
 
-// rename names a chat.
-func (cs *chats) rename(id, title string) bool {
+// rename names a chat, as the person says or else as its model does, which
+// doesn't change a name of theirs.
+func (cs *chats) rename(id, title string, person bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	v := cs.views[id]
-	if v == nil {
-		return false
+	if v == nil || !person && !v.auto {
+		return
 	}
+	v.auto = v.auto && !person
 	v.info.Title = cut(firstLine(title), 60)
 	cs.changed(v)
 	cs.dirty(v)
-	return true
+}
+
+// nameless returns a chat for its model to name, if it's time: after the
+// first message in it, unless the person has named it.
+func (cs *chats) nameless(id string) (Snapshot, bool) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	v := cs.views[id]
+	if v == nil || !v.auto || v.incognito {
+		return Snapshot{}, false
+	}
+	said := 0
+	for _, b := range v.blocks {
+		if b.Kind == "user" {
+			said++
+		}
+	}
+	return Snapshot{Transcript: v.transcript()}, said == 1
 }
 
 // The methods below expect the lock held.
 
 func (cs *chats) changed(v *view) {
 	cs.events.Emit("chat.changed", map[string]any{"chat": v.summary()})
+}
+
+// replaced tells the page a chat's blocks aren't the ones it had.
+func (cs *chats) replaced(v *view) {
+	cs.events.Emit("chat.replaced", map[string]any{"id": v.info.ID, "blocks": append([]Block{}, v.blocks...)})
 }
 
 // add appends a block and tells the page.
@@ -360,15 +498,27 @@ func (v *view) summary() Summary {
 		}
 	}
 	c := v.info
-	return Summary{
+	s := Summary{
 		ID: c.ID, Title: title(c), Folder: c.Folder, Model: c.Model,
 		Local: c.Model != "" && !catalog.IsCloud(c.Model), Status: c.Status, Note: v.note, Actions: actions,
-		Started: c.Created, Updated: c.Updated, Incognito: v.incognito,
+		Started: c.Created, Updated: c.Updated, Incognito: v.incognito, Changed: v.since(0),
 	}
+	if v.repo {
+		s.Changed = v.uncommitted
+	}
+	s.Branch, s.Gone, s.Worktree, s.From = v.branch, v.gone, v.worktree, v.from
+	if v.past != nil {
+		s.Edited = v.past.block
+	}
+	if v.used > 0 && v.window > 0 {
+		c := newContext(v.used, v.window)
+		s.Context = &c
+	}
+	return s
 }
 
 func (v *view) transcript() Transcript {
-	return Transcript{Chat: v.summary(), Blocks: append([]Block{}, v.blocks...)}
+	return Transcript{Chat: v.summary(), Blocks: append([]Block{}, v.blocks...), Queued: v.queuedUp()}
 }
 
 // title is how a chat is named: its title, or its first message.
@@ -406,7 +556,7 @@ func doing(name string, args map[string]any) string {
 }
 
 // asking says what a tool call waiting for the person would do, for the
-// sidebar: "Run rm -rf build".
+// list: "Run rm -rf build".
 func asking(name string, args map[string]any) string {
 	switch strings.ToLower(name) {
 	case "web_search":
@@ -436,6 +586,9 @@ func asking(name string, args map[string]any) string {
 func alwaysLabel(call agent.ApprovalToolCall) string {
 	if call.ApprovalScope == "" {
 		return ""
+	}
+	if strings.HasPrefix(call.ApprovalScope, editsScope) {
+		return "Always allow edits in this chat"
 	}
 	switch strings.ToLower(call.ToolName) {
 	case "bash", "powershell":
@@ -474,6 +627,15 @@ func command(args map[string]any) string {
 		c = string(r[:80]) + "…"
 	}
 	return c
+}
+
+// lower starts s with a small letter.
+func lower(s string) string {
+	r, n := utf8.DecodeRuneInString(s)
+	if n == 0 {
+		return s
+	}
+	return string(unicode.ToLower(r)) + s[n:]
 }
 
 func firstLine(s string) string {

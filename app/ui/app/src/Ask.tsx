@@ -6,9 +6,9 @@ import {
   type ReactNode,
 } from "react";
 import { windows } from "./bridge";
-import { dropAsk, sendAsked, sendHere, useKept, useStore } from "./store";
+import { dropAsk, pull, sendAsked, sendHere, useKept, useStore } from "./store";
 import { Sent } from "./Blocks";
-import { Icon, Spinner, byPower, modelName } from "./ui";
+import { Icon, Spinner, askCard, byPower, modelName } from "./ui";
 
 // Answer is one of a question's answers: what it does, and a word on it.
 export type Answer = { label: string; note?: string; onPick(): void };
@@ -70,7 +70,7 @@ export function Ask({
       ref={card}
       tabIndex={-1}
       onKeyDown={keys}
-      className="w-full max-w-[640px] origin-bottom-left animate-arrive rounded-[20px] border border-line bg-page p-3 outline-none"
+      className={`${askCard} origin-bottom-left animate-arrive p-2.5 outline-none`}
     >
       <div className="flex items-start gap-3 px-2.5 pt-2">
         <span className="mt-[3px] text-text2">
@@ -110,7 +110,7 @@ export function Ask({
               type="button"
               onClick={a.onPick}
               onMouseEnter={() => setAt(i)}
-              className={`flex w-full items-start gap-3.5 rounded-[12px] px-2.5 py-2.5 text-left transition-colors ${i === at ? "bg-hover" : ""}`}
+              className={`flex w-full items-start gap-3.5 rounded-[12px] px-2.5 py-2.5 text-left transition-colors ${i === at ? "bg-active" : ""}`}
             >
               <span
                 className={`grid size-6 shrink-0 place-items-center rounded-[7px] border text-[12.5px] font-medium ${i === at ? "border-transparent bg-ink text-page" : "border-line bg-page text-muted"}`}
@@ -171,7 +171,7 @@ export function CloudAsk() {
   const chat = useStore((s) => s.open?.chat.id);
   const signedIn = useStore((s) => s.account?.signedIn);
   const [models] = useKept("models");
-  if (!ask || ask.chat !== chat) return null;
+  if (!ask || ask.chat !== chat || ask.download) return null;
 
   const name = modelName(ask.model);
   const here = byPower(models?.models ?? []).find(
@@ -222,6 +222,79 @@ export function CloudAsk() {
           }
           onClose={dropAsk}
         />
+      )}
+    </>
+  );
+}
+
+// DownloadAsk holds a message in its chat while its model downloads,
+// and it goes by itself once it has. A download that isn't going, such as
+// one that failed, starts from here, or the message goes to a model that's
+// here already. Closing it puts the message back in the box, and leaves the
+// download going.
+export function DownloadAsk() {
+  const ask = useStore((s) => s.ask);
+  const chat = useStore((s) => s.open?.chat.id);
+  const pulls = useStore((s) => s.pulls);
+  const [models] = useKept("models");
+  if (!ask?.download || ask.chat !== chat) return null;
+
+  const name = modelName(ask.model);
+  const now = pulls[ask.model];
+  const going = !!now && !now.done;
+  const size = models?.models.find((m) => m.name === ask.model)?.size;
+  const gb = (n: number) => (n / 1e9).toFixed(1);
+  const here = byPower(models?.models ?? []).find(
+    (m) => !m.cloud && m.installed,
+  );
+  const answers: Answer[] = [];
+  if (!going) {
+    answers.push({
+      label: now?.error ? "Try again" : "Download",
+      note: size ? `${gb(size)} GB` : undefined,
+      onPick: () => pull(ask.model),
+    });
+  }
+  if (here) {
+    answers.push({
+      label: `Send to ${modelName(here.name)} instead`,
+      note: "It's here already",
+      onPick: () => sendHere(here.name),
+    });
+  }
+  return (
+    <>
+      <Sent text={ask.text} files={ask.files} />
+      {!ask.sending && (
+        <Ask
+          key={ask.text}
+          focus
+          icon="arrow.down.circle"
+          title={going ? `Downloading ${name}` : `${name} isn't downloaded yet`}
+          detail={
+            now?.error
+              ? `The download stopped: ${now.error}`
+              : `Your message goes once it's here. Then it runs on your ${computer}, offline too.`
+          }
+          answers={answers}
+          onClose={dropAsk}
+        >
+          {going && (
+            <div className="flex items-center gap-3 text-[13px] text-muted tabular-nums">
+              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-active">
+                <div
+                  className="h-full rounded-full bg-ink transition-[width] duration-300"
+                  style={{
+                    width: `${now.total ? (100 * (now.completed ?? 0)) / now.total : 0}%`,
+                  }}
+                />
+              </div>
+              {now.total
+                ? `${gb(now.completed ?? 0)} of ${gb(now.total)} GB`
+                : "Starting\u2026"}
+            </div>
+          )}
+        </Ask>
       )}
     </>
   );

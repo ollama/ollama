@@ -7,7 +7,7 @@ import type {
   Claude,
   ClaudeResult,
 } from "./types";
-import { Icon, Pill, Spinner, modelName } from "./ui";
+import { Icon, Page, Pill, Spinner, modelName, copy } from "./ui";
 
 // Apps is the page of apps that use Ollama's models: Claude
 // and ChatGPT, which the Mac app connects, and the apps started from a
@@ -18,8 +18,11 @@ export function Apps() {
   const [copied, setCopied] = useState("");
 
   return (
-    <section data-find className="flex-1 overflow-y-auto pl-[76px]">
-      <div className="mx-auto flex max-w-[760px] flex-col gap-7 px-10 pt-14 pb-10">
+    <Page>
+      <div
+        data-beside
+        className="mx-auto flex max-w-[760px] flex-col gap-7 px-10 pt-[calc(var(--bar)+26px)] pb-10"
+      >
         <div>
           <h1 className="m-0 text-[28px] font-semibold tracking-[-0.6px]">
             Apps
@@ -73,7 +76,7 @@ export function Apps() {
                   className="grid size-[34px] place-items-center rounded-[10px] text-text2 hover:bg-hover"
                 >
                   <Icon
-                    name={copied === a.id ? "checkmark" : "doc.on.doc"}
+                    name={copied === a.id ? "checkmark" : "square.on.square"}
                     size={12}
                   />
                 </button>
@@ -82,19 +85,8 @@ export function Apps() {
           </section>
         )}
       </div>
-    </section>
+    </Page>
   );
-}
-
-function copy(text: string) {
-  navigator.clipboard?.writeText(text).catch(() => {
-    const t = document.createElement("textarea");
-    t.value = text;
-    document.body.append(t);
-    t.select();
-    document.execCommand("copy");
-    t.remove();
-  });
 }
 
 const icons: Record<string, string> = {

@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +100,33 @@ static NSData *symbolImage(NSURL *url) {
     [NSGraphicsContext restoreGraphicsState];
     return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
+
+// noticeCenter is the system's notifications, or nil when the app runs
+// outside a bundle, as it does in development, where asking for it crashes.
+static UNUserNotificationCenter *noticeCenter(void) {
+    if (NSBundle.mainBundle.bundleIdentifier == nil || ![NSBundle.mainBundle.bundlePath hasSuffix:@".app"]) {
+        return nil;
+    }
+    return UNUserNotificationCenter.currentNotificationCenter;
+}
+
+@interface Notices : NSObject <UNUserNotificationCenterDelegate>
+@end
+
+@implementation Notices
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+    noticeClicked((char *)response.notification.request.identifier.UTF8String);
+    completionHandler();
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+}
+@end
 
 @interface PageView : WKWebView
 @end
@@ -223,9 +251,9 @@ static PageWindow *pageWindow;
 }
 
 // The window's buttons sit lower than a plain title bar's, level with the
-// page's drawer, back and forward buttons beside them, as Safari's do. AppKit lays them out again as the window changes, so this runs
-// again each time.
-static const CGFloat TrafficLightsX = 20, TrafficLightsY = 15;
+// page's buttons at the window's top. AppKit lays them out again as
+// the window changes, so this runs again each time.
+static const CGFloat TrafficLightsX = 20, TrafficLightsY = 17;
 
 - (void)placeTrafficLights {
     NSWindow *window = self.window;
@@ -253,6 +281,9 @@ static const CGFloat TrafficLightsX = 20, TrafficLightsY = 15;
 
 - (void)windowChanged:(NSNotification *)notification {
     [self placeTrafficLights];
+    if ([notification.name isEqualToString:NSWindowDidBecomeKeyNotification]) {
+        [noticeCenter() removeAllDeliveredNotifications];
+    }
 }
 
 // show brings the window forward once the page has loaded, so it never
@@ -479,7 +510,13 @@ static const CGFloat TrafficLightsX = 20, TrafficLightsY = 15;
     NSString *path = url.path.length > 0 ? url.path : @"/";
     if ([url.host isEqualToString:PageHost] && [path hasPrefix:@"/symbol/"]) {
         NSData *png = symbolImage(url);
-        NSDictionary *headers = @{@"Content-Type" : @"image/png", @"Cache-Control" : @"max-age=31536000, immutable"};
+        // In development the page is from Vite, and a mask from elsewhere
+        // shows only if it's allowed.
+        NSDictionary *headers = @{
+            @"Content-Type" : @"image/png",
+            @"Cache-Control" : @"max-age=31536000, immutable",
+            @"Access-Control-Allow-Origin" : @"*",
+        };
         NSHTTPURLResponse *response = [[[NSHTTPURLResponse alloc] initWithURL:url
                                                                     statusCode:png ? 200 : 404
                                                                    HTTPVersion:@"HTTP/1.1"
@@ -565,6 +602,34 @@ void replyToPage(long call, const char *result, const char *error) {
         NSString *e = error != NULL ? [NSString stringWithUTF8String:error] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
           [pageWindow reply:call result:r error:e];
+        });
+    }
+}
+
+void watchNotices(void) {
+    noticeCenter().delegate = [[Notices alloc] init];
+}
+
+void notifyPerson(const char *chat, const char *title, const char *body) {
+    @autoreleasepool {
+        UNMutableNotificationContent *content = [[[UNMutableNotificationContent alloc] init] autorelease];
+        content.title = [NSString stringWithUTF8String:title];
+        content.body = [NSString stringWithUTF8String:body];
+        // One chat has one notification, its latest.
+        UNNotificationRequest *request =
+            [UNNotificationRequest requestWithIdentifier:[NSString stringWithUTF8String:chat] content:content trigger:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          UNUserNotificationCenter *center = noticeCenter();
+          if (center == nil || (NSApp.active && pageWindow.window.keyWindow)) {
+              return;
+          }
+          // macOS asks the person the first time, and remembers.
+          [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert
+                                completionHandler:^(BOOL granted, NSError *error) {
+                                  if (granted) {
+                                      [center addNotificationRequest:request withCompletionHandler:nil];
+                                  }
+                                }];
         });
     }
 }

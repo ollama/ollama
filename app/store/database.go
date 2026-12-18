@@ -174,8 +174,38 @@ func (db *database) init() error {
 	return nil
 }
 
+// laterTables are tables added without a new schema version, which older
+// versions of the app leave alone.
+const laterTables = `
+	-- The folder a chat works in.
+	CREATE TABLE IF NOT EXISTS chat_folders (
+		chat_id TEXT PRIMARY KEY,
+		folder TEXT NOT NULL,
+		FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+	);
+
+	-- The files a reply changed, as they were before and after it. NULL is a
+	-- file that wasn't there.
+	CREATE TABLE IF NOT EXISTS chat_changes (
+		chat_id TEXT NOT NULL,
+		message INTEGER NOT NULL,
+		folder TEXT NOT NULL,
+		path TEXT NOT NULL,
+		before BLOB,
+		after BLOB,
+		mode INTEGER NOT NULL DEFAULT 0,
+		undone BOOLEAN NOT NULL DEFAULT 0,
+		PRIMARY KEY (chat_id, message, folder, path),
+		FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+	);
+`
+
 // migrate handles database schema migrations
 func (db *database) migrate() error {
+	if _, err := db.conn.Exec(laterTables); err != nil {
+		return fmt.Errorf("create tables: %w", err)
+	}
+
 	// Get current schema version
 	version, err := db.getSchemaVersion()
 	if err != nil {
@@ -664,8 +694,10 @@ func (db *database) getAllChats() ([]Chat, error) {
 			c.title, 
 			c.created_at,
 			COALESCE(first_msg.content, '') as first_user_content,
-			COALESCE(datetime(MAX(m.updated_at)), datetime(c.created_at)) as last_updated
+			COALESCE(datetime(MAX(m.updated_at)), datetime(c.created_at)) as last_updated,
+			COALESCE(f.folder, '')
 		FROM chats c
+		LEFT JOIN chat_folders f ON f.chat_id = c.id
 		LEFT JOIN (
 			SELECT chat_id, content, MIN(id) as min_id
 			FROM messages
@@ -696,6 +728,7 @@ func (db *database) getAllChats() ([]Chat, error) {
 			&createdAt,
 			&firstUserContent,
 			&lastUpdatedStr,
+			&chat.Folder,
 		)
 
 		// Parse the last updated time
@@ -729,7 +762,8 @@ func (db *database) getAllChats() ([]Chat, error) {
 
 func (db *database) getChatWithOptions(id string, loadAttachmentData bool) (*Chat, error) {
 	query := `
-		SELECT id, title, created_at, browser_state
+		SELECT id, title, created_at, browser_state,
+			COALESCE((SELECT folder FROM chat_folders WHERE chat_id = chats.id), '')
 		FROM chats
 		WHERE id = ?
 	`
@@ -743,6 +777,7 @@ func (db *database) getChatWithOptions(id string, loadAttachmentData bool) (*Cha
 		&chat.Title,
 		&createdAt,
 		&browserState,
+		&chat.Folder,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -803,6 +838,15 @@ func (db *database) saveChat(chat Chat) error {
 		return fmt.Errorf("save chat: %w", err)
 	}
 
+	if chat.Folder != "" {
+		if _, err := tx.Exec(`
+			INSERT INTO chat_folders (chat_id, folder) VALUES (?, ?)
+			ON CONFLICT(chat_id) DO UPDATE SET folder = excluded.folder
+		`, chat.ID, chat.Folder); err != nil {
+			return fmt.Errorf("save chat folder: %w", err)
+		}
+	}
+
 	// Delete existing messages (we'll re-insert all)
 	_, err = tx.Exec("DELETE FROM messages WHERE chat_id = ?", chat.ID)
 	if err != nil {
@@ -837,6 +881,56 @@ func (db *database) deleteChat(id string) error {
 	_, _ = db.conn.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 
 	return nil
+}
+
+// setChanges keeps the files a chat's replies changed, in place of what was
+// kept before.
+func (db *database) setChanges(chatID string, changes []Change) error {
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM chat_changes WHERE chat_id = ?", chatID); err != nil {
+		return fmt.Errorf("delete changes: %w", err)
+	}
+	for _, c := range changes {
+		if _, err := tx.Exec(`
+			INSERT INTO chat_changes (chat_id, message, folder, path, before, after, mode, undone)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, chatID, c.Message, c.Folder, c.Path, c.Before, c.After, c.Mode, c.Undone); err != nil {
+			return fmt.Errorf("save change: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+func (db *database) getChanges(chatID string) ([]Change, error) {
+	rows, err := db.conn.Query(`
+		SELECT message, folder, path, before, before IS NOT NULL, after, after IS NOT NULL, mode, undone
+		FROM chat_changes WHERE chat_id = ? ORDER BY message, rowid
+	`, chatID)
+	if err != nil {
+		return nil, fmt.Errorf("query changes: %w", err)
+	}
+	defer rows.Close()
+	var changes []Change
+	for rows.Next() {
+		var c Change
+		var before, after bool
+		if err := rows.Scan(&c.Message, &c.Folder, &c.Path, &c.Before, &before, &c.After, &after, &c.Mode, &c.Undone); err != nil {
+			return nil, fmt.Errorf("scan change: %w", err)
+		}
+		// An empty file isn't a missing one.
+		if before && c.Before == nil {
+			c.Before = []byte{}
+		}
+		if after && c.After == nil {
+			c.After = []byte{}
+		}
+		changes = append(changes, c)
+	}
+	return changes, rows.Err()
 }
 
 func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Message, error) {

@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -30,20 +31,21 @@ func TestHistoryKeepsBlocks(t *testing.T) {
 		{Kind: "text", Text: "On it.", Time: at},
 		{Kind: "tool", Name: "bash", Args: map[string]any{"command": "ls"}, State: "denied", Output: "declined", Time: at},
 		{Kind: "tool", Name: "edit", Args: map[string]any{"path": "cart.js"}, State: "done", Output: "Updated cart.js (1 edit, 1 replacement).", Patch: "--- a/cart.js\n+++ b/cart.js\n", Time: at},
+		{Kind: "notice", Text: "Summarized earlier messages", State: "done", Output: "So far…", Time: at},
 		{Kind: "text", Text: "Found **2** bugs.", Time: at},
 		{Kind: "error", Text: "The model stopped.", Time: at},
 		{Kind: "error", Text: "Sign in to use GLM 5.3.", Time: at, Problem: &Problem{Kind: "signin", Notice: catalog.Notice{Title: "Sign in to use GLM 5.3", Link: "Sign in"}}},
 		{Kind: "end", Model: "glm-5.3:cloud", Time: at},
 	}
-	c := chat{ID: "c1", Title: "The cart", Created: time.UnixMilli(at)}
+	c := chat{ID: "c1", Title: "The cart", Folder: "/work", Created: time.UnixMilli(at)}
 	if err := st.SetChat(toChat(c, blocks)); err != nil {
 		t.Fatal(err)
 	}
-	got, back, said, err := h.read("c1")
+	got, back, said, _, err := h.read("c1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Title != "The cart" || got.Model != "glm-5.3:cloud" {
+	if got.Title != "The cart" || got.Folder != "/work" || got.Model != "glm-5.3:cloud" {
 		t.Errorf("chat = %+v", got)
 	}
 	if !reflect.DeepEqual(back, blocks) {
@@ -51,11 +53,53 @@ func TestHistoryKeepsBlocks(t *testing.T) {
 		b, _ := json.MarshalIndent(blocks, "", " ")
 		t.Errorf("blocks came back as\n%s\nnot\n%s", a, b)
 	}
-	if list := h.list(); len(list) != 1 || list[0].Title != "The cart" {
+	if list := h.list(); len(list) != 1 || list[0].Title != "The cart" || list[0].Folder != "/work" {
 		t.Errorf("list = %+v", list)
 	}
-	if len(said) != 2 || said[0].Content != "clean up the cart" || said[1].Content != "On it.\n\nFound **2** bugs." {
-		t.Errorf("the model sees %+v", said)
+	var sees []string
+	for _, m := range said {
+		what := m.Role + ": " + m.Content
+		if len(m.ToolCalls) > 0 {
+			what = m.Role + " calls " + m.ToolCalls[0].Function.Name
+		}
+		sees = append(sees, what)
+	}
+	if want := []string{
+		"user: clean up the cart", "assistant: On it.",
+		"assistant calls bash", "tool: declined",
+		"assistant calls edit", "tool: Updated cart.js (1 edit, 1 replacement).",
+		"assistant: Found **2** bugs.",
+	}; !slices.Equal(sees, want) {
+		t.Errorf("the model sees %q, want %q", sees, want)
+	}
+}
+
+// TestHistorySettlesSteps checks that a step that was waiting or running as
+// the app went doesn't come back as if it still were.
+func TestHistorySettlesSteps(t *testing.T) {
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	blocks := []Block{
+		{Kind: "user", Text: "save it"},
+		{Kind: "tool", Name: "write", State: "waiting"},
+		{Kind: "tool", Name: "bash", State: "running"},
+	}
+	if err := st.SetChat(toChat(chat{ID: "c1", Created: time.Now()}, blocks)); err != nil {
+		t.Fatal(err)
+	}
+	_, back, said, _, err := newHistory(st).read("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range back {
+		if b.Kind == "tool" && b.State != "skipped" {
+			t.Errorf("%s came back %s", b.Name, b.State)
+		}
+	}
+	for _, m := range said {
+		if m.Role == "tool" && m.Content != "skipped" {
+			t.Errorf("the model sees that %s is %q", m.ToolName, m.Content)
+		}
 	}
 }
 
@@ -81,7 +125,7 @@ func TestHistoryReadsOldChats(t *testing.T) {
 	if err := st.SetChat(old); err != nil {
 		t.Fatal(err)
 	}
-	_, blocks, said, err := newHistory(st).read("old")
+	_, blocks, said, _, err := newHistory(st).read("old")
 	if err != nil {
 		t.Fatal(err)
 	}

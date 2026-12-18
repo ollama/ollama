@@ -1,15 +1,25 @@
-import type { AppState, Block, Event, Snapshot, Summary } from "../types";
+import type {
+  AppState,
+  Block,
+  Changed,
+  Event,
+  Outgoing,
+  Snapshot,
+  Summary,
+} from "../types";
 
 // fake plays Go for `npm run dev` in a browser, so the page can be seen and
 // changed without the app. The URL picks what shows:
 //
 //   /                    a new chat
-//   /?chat               a chat with commands, a reply and an approval
+//   /?chat               a chat with commands, changes and an approval
+//   /?open=<id>          one of the sample chats, such as cart or d1
 //   /?onboarding         the first run (add &signedout to sign in)
 //   /?page=settings      Settings, or ?page=apps for Apps
 //   &model=glm-5.3:cloud starts with that model
 //
-// Sending a message streams a reply.
+// A message streams a reply. One with "build" in it runs a command that takes
+// a while, and one with "news" searches the web.
 
 const now = Date.now();
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -18,34 +28,201 @@ const chat = (id: string, title: string, ago: number, more = {}): Summary => ({
   title,
   model: "gemma4:12b",
   local: true,
+  folder: "/Users/alex/Projects/shop",
+  branch: "fix/cart-total",
   started: iso(now - ago),
   updated: iso(now - ago),
   ...more,
 });
 
-// main is the main chat, with a little said in it.
-const main: Snapshot = {
-  chat: chat("main", "Keeping the Desktop tidy", 3e6, { status: "done" }),
+// talk is a chat with one question and its answer.
+const talk = (chat: Summary, ask: string, answer: string): Snapshot => ({
+  chat,
+  seq: 0,
+  queued: [],
+  blocks: [
+    { id: "b1", kind: "user", time: Date.parse(chat.started), text: ask },
+    { id: "b2", kind: "text", time: Date.parse(chat.started), text: answer },
+    {
+      id: "b3",
+      kind: "end",
+      time: Date.parse(chat.started),
+      model: "gemma4:12b",
+      local: true,
+    },
+  ],
+});
+
+const talks: Snapshot[] = [
+  talk(
+    chat("d1", "Summarize the Q3 report", 9e5, {
+      status: "done",
+      note: "Revenue grew 12%, led by the cloud plans.",
+    }),
+    "Summarize the Q3 report.",
+    "Revenue grew **12%**, led by the cloud plans. Costs were flat, so most of it reached the bottom line.",
+  ),
+  talk(
+    chat("h1", "Plan a trip to Lisbon", 864e5, { status: "done" }),
+    "Plan three days in Lisbon for two of us.",
+    "Three days, with a day trip to Sintra:\n\n1. Alfama and the castle, then dinner by the river\n2. Sintra, early, to be ahead of the crowds\n3. Belém in the morning, and the afternoon free",
+  ),
+  talk(
+    chat("h2", "Rename photos by date", 3 * 864e5),
+    "Rename the photos in this folder by the date they were taken.",
+    "Done: 214 photos now start with their date. This is what I ran:\n\n```bash\nexiftool '-FileName<DateTimeOriginal' -d '%Y-%m-%d %H.%M.%S%%-c.%%e' .\n```",
+  ),
+  talk(
+    chat("h3", "Clean up old downloads", 12 * 864e5),
+    "Clean up old downloads.",
+    "I moved 61 files to the Trash, which frees 8 GB.",
+  ),
+];
+
+// What the cart chat's replies changed.
+const edits: Changed[] = [
+  {
+    path: "src/cart/total.js",
+    added: 4,
+    removed: 2,
+    patch: `--- a/src/cart/total.js
++++ b/src/cart/total.js
+@@ -12,9 +12,11 @@
+ export function total(items, coupon) {
+   let sum = 0;
+   for (const item of items) {
+-    sum += item.price;
++    sum += item.price * item.quantity;
+   }
+-  return sum - coupon.amount;
++  // A coupon can't make the total less than nothing.
++  const off = coupon?.amount ?? 0;
++  return Math.max(0, sum - off);
+ }
+ 
+ export function count(items) {
+`,
+  },
+  // As long as a page a model writes, so the panel has to scroll.
+  {
+    path: "src/cart/cart.html",
+    added: 120,
+    removed: 0,
+    state: "new",
+    patch:
+      "--- a/src/cart/cart.html\n+++ b/src/cart/cart.html\n@@ -0,0 +1,120 @@\n" +
+      Array.from(
+        { length: 120 },
+        (_, i) =>
+          `+${" ".repeat((i % 4) * 4)}${i % 9 ? `<li class="item">Item ${i}</li>` : `<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />`}`,
+      ).join("\n"),
+  },
+  {
+    path: "src/cart/total.test.js",
+    added: 7,
+    removed: 0,
+    state: "new",
+    patch: `--- a/src/cart/total.test.js
++++ b/src/cart/total.test.js
+@@ -0,0 +1,7 @@
++import { test, expect } from "vitest";
++import { total } from "./total";
++
++test("counts quantity", () => {
++  const items = [{ price: 5, quantity: 3 }];
++  expect(total(items)).toBe(15);
++});
+`,
+  },
+];
+
+// cart is a chat that changed files, and whose window is filling up.
+const cart: Snapshot = {
+  chat: chat("cart", "Fix the cart total", 72e5, {
+    status: "done",
+    note: "The total counts quantity now, and a missing coupon is fine.",
+    changed: 2,
+    context: { used: 18400, window: 32768, limit: 26214 },
+  }),
   seq: 0,
   blocks: [
     {
       id: "b1",
       kind: "user",
-      time: now - 3e6,
-      text: "What's a good way to keep my Desktop tidy?",
+      time: now - 26 * 36e5,
+      text: "The cart total is wrong when there's more than one of something. Can you find out why?",
     },
     {
       id: "b2",
-      kind: "text",
-      time: now - 3e6,
-      text: "Keep three folders on it: **Inbox**, **Working** and **Archive**. Once a week, move what's done to Archive.",
+      kind: "tool",
+      time: now - 26 * 36e5,
+      name: "read",
+      args: { path: "src/cart/total.js" },
+      state: "done",
+      output: "export function total(items, coupon) {…",
     },
     {
       id: "b3",
+      kind: "text",
+      time: now - 26 * 36e5,
+      text: "`total` adds each item's price once and never looks at `quantity`, so three of something counts as one.\n\nThere's a second problem beside it: with no coupon, `coupon.amount` fails.\n\n1. Multiply the price by the quantity\n2. Treat a missing coupon as nothing off\n\nWant me to fix both?",
+    },
+    { id: "b4", kind: "end", time: now - 26 * 36e5, model: "gemma4:12b" },
+    {
+      id: "b5",
+      kind: "notice",
+      time: now - 72e5,
+      state: "done",
+      text: "Summarized earlier messages to make room",
+      output:
+        "The person found the cart total wrong for more than one of an item. `total` ignores `quantity` and fails with no coupon.",
+    },
+    {
+      id: "b6",
+      kind: "user",
+      time: now - 72e5,
+      text: "Yes, and add a test.",
+    },
+    {
+      id: "b7",
+      kind: "tool",
+      time: now - 72e5,
+      name: "edit",
+      args: { path: "src/cart/total.js" },
+      state: "done",
+      output: "Updated src/cart/total.js (2 edits, 2 replacements).",
+      patch: edits[0].patch,
+    },
+    {
+      id: "b8",
+      kind: "tool",
+      time: now - 72e5,
+      name: "write",
+      args: { path: "src/cart/total.test.js" },
+      state: "done",
+      output: "Wrote 182 bytes to src/cart/total.test.js",
+    },
+    {
+      id: "b9",
+      kind: "tool",
+      time: now - 72e5,
+      name: "bash",
+      args: { command: "npm test" },
+      state: "done",
+      output: "Test Files  1 passed (1)\n     Tests  1 passed (1)",
+    },
+    {
+      id: "b10",
+      kind: "text",
+      time: now - 71e5,
+      text: "Both are fixed, and the new test passes. The total counts **quantity** now, and a missing coupon is fine.",
+    },
+    {
+      id: "b11",
       kind: "end",
-      time: now - 3e6,
+      time: now - 71e5,
       model: "gemma4:12b",
-      local: true,
+      changes: { files: edits.map(({ patch: _, ...f }) => f) },
     },
   ],
 };
@@ -194,25 +371,35 @@ export function fake(emit: (e: Event) => void) {
   // Events and results are copies, as Go's JSON is.
   const event = (e: object) =>
     emit(structuredClone({ seq: ++seq, ...e }) as Event);
+  // turns are the chats working, and before is each as it was before a
+  // message in it was last changed.
+  const turns = new Map<string, object>();
+  const before = new Map<string, Pick<Snapshot, "blocks" | "chat">>();
   const chats = new Map<string, Snapshot>([
-    ["main", main],
     ["sample", sample],
+    ["cart", cart],
+    ...talks.map((t): [string, Snapshot] => [t.chat.id, t]),
   ]);
   const state: AppState = {
-    user: { name: "Alex Rivera", firstName: "Alex" },
+    user: { name: "Alex Rivera", firstName: "Alex", home: "/Users/alex" },
     prefs: {
       model: q.get("model") ?? "gemma4:12b",
       effort: "medium",
       mode: "ask",
-      folder: "/Users/alex/Projects",
     },
-    main: "main",
+    folder: "/Users/alex/Ollama",
     onboarding: q.has("onboarding"),
     page: (q.get("page") as AppState["page"]) ?? "",
-    host: { folders: true, files: true, apps: true, updates: true },
+    host: {
+      folders: true,
+      files: true,
+      apps: true,
+      updates: true,
+      reveal: true,
+    },
     update: false,
   };
-  const ollama = {
+  const settings = {
     cloud: true,
     expose: false,
     models: "/Users/alex/.ollama/models",
@@ -224,50 +411,84 @@ export function fake(emit: (e: Event) => void) {
   const ops: Record<string, (a: Record<string, any>) => unknown> = {
     "app.state": () => state,
     "chat.list": () => [
-      main.chat,
       sample.chat,
       chat("w1", "Review the checkout code", 4e4, {
         status: "working",
         note: "Reading cart.js",
       }),
-      chat("d1", "Summarize the Q3 report", 9e5, {
-        status: "done",
-        note: "Revenue grew 12%, led by the cloud plans.",
-      }),
-      chat("h1", "Plan a trip to Lisbon", 864e5, {
-        status: "done",
-        note: "Three days, with a day trip to Sintra.",
-      }),
-      chat("h2", "Rename photos by date", 3 * 864e5),
-      chat("h3", "Clean up old downloads", 12 * 864e5),
+      cart.chat,
+      ...talks.map((t) => t.chat),
     ],
-    "chat.new": (a) => {
-      const id = a?.incognito
-        ? `ghost-${chats.size}`
-        : q.has("chat")
-          ? "sample"
-          : `new-${chats.size}`;
-      q.delete("chat");
-      if (!chats.has(id))
-        chats.set(id, {
-          chat: chat(
-            id,
-            "New chat",
-            0,
-            a?.incognito ? { incognito: true } : {},
-          ),
-          blocks: [],
-          seq: 0,
-        });
+    "chat.new": ({ incognito }) => {
+      const empty = [...chats.values()].find(
+        (c) => !c.blocks.length && c.chat.incognito === incognito,
+      );
+      if (empty) return empty.chat;
+      const id = `new-${chats.size}`;
+      chats.set(id, {
+        chat: chat(id, "New chat", 0, {
+          incognito,
+          folder: state.folder,
+          branch: undefined,
+        }),
+        blocks: [],
+        seq: 0,
+      });
       return chats.get(id)!.chat;
     },
     "chat.delete": (a) => {
       chats.delete(a.id);
       event({ type: "chat.deleted", id: a.id });
     },
-    "chat.open": (a) => ({ ...(chats.get(a.id) ?? sample), seq }),
-    // A message sent while a call waits takes over, as Go's Redirect does:
-    // the call is declined, and the message goes.
+    "chat.restore": (a) => {
+      const c = talks.find((t) => t.chat.id === a.id) ?? sample;
+      chats.set(a.id, c);
+      event({ type: "chat.changed", chat: c.chat });
+    },
+    "model.warm": () => null,
+    "chat.usage": (a) => {
+      const c = chats.get(a.id)?.chat.context;
+      const cloud = /cloud$/.test(a.model);
+      const window = cloud ? 262144 : 32768;
+      return {
+        used: c?.used ?? 0,
+        window,
+        limit: window * 0.8,
+        ...(c && { system: 1650, tools: 2400, speed: cloud ? 92 : 41.3 }),
+        ...(cloud
+          ? { cloud }
+          : {
+              quantization: "Q4_K_M",
+              size: 8.6 * 2 ** 30,
+              gpu: 8.6 * 2 ** 30,
+              machine: "Apple M3",
+              memory: 16 * 2 ** 30,
+            }),
+      };
+    },
+    // A download takes a few seconds, and the model is here after.
+    "model.pull": (a) => {
+      const m = models.find((m) => m.name === a.model);
+      const total = m?.size ?? 8e9;
+      let completed = 0;
+      const t = setInterval(() => {
+        completed = Math.min(total, completed + total / 20);
+        event({ type: "model.pull", model: a.model, completed, total });
+        if (completed < total) return;
+        clearInterval(t);
+        if (m) m.installed = true;
+        event({ type: "model.pull", model: a.model, done: true });
+      }, 250);
+    },
+    "chat.open": (a) => {
+      // The address can open one of the chats first.
+      const first = q.has("chat") ? "sample" : q.get("open");
+      q.delete("chat");
+      q.delete("open");
+      return { ...(chats.get(first ?? a.id) ?? sample), seq };
+    },
+    // A message sent while the chat works waits for the model's next
+    // step, and one sent while a call waits declines it.
     "chat.send": (a) => {
       const c = chats.get(a.id)!;
       for (const b of c.blocks) {
@@ -275,8 +496,104 @@ export function fake(emit: (e: Event) => void) {
         b.state = "denied";
         event({ type: "chat.block", id: a.id, block: b });
       }
-      return stream(c, a.text, a.files);
+      if (turns.has(a.id)) {
+        const item = { id: `q${++seq}`, text: a.text, files: a.files };
+        c.queued = [...(c.queued ?? []), item];
+        return event({ type: "chat.queued", id: a.id, queued: c.queued });
+      }
+      c.chat.edited = undefined;
+      return void stream(c, a.text, a.files);
     },
+    "chat.unqueue": (a) => {
+      const c = chats.get(a.id)!;
+      const all = c.queued ?? [];
+      const back = all.filter((i) => !a.item || i.id === a.item);
+      c.queued = all.filter((i) => !back.includes(i));
+      event({ type: "chat.queued", id: a.id, queued: c.queued });
+      return back;
+    },
+    "chat.stop": (a) => {
+      const c = chats.get(a.id)!;
+      const back = c.queued ?? [];
+      c.queued = [];
+      event({ type: "chat.queued", id: a.id, queued: [] });
+      turns.delete(a.id);
+      return back;
+    },
+    "chat.since": (a) => {
+      const c = chats.get(a.id)!;
+      const at = c.blocks.findIndex((b) => b.id === a.block);
+      return c.blocks
+        .slice(at)
+        .flatMap((b) => (b.changes?.undone ? [] : (b.changes?.files ?? [])))
+        .length;
+    },
+    "chat.edit": (a) => {
+      const c = chats.get(a.id)!;
+      turns.delete(a.id);
+      const at = c.blocks.findIndex((b) => b.id === a.block);
+      const files = c.blocks[at].files;
+      before.set(a.id, { blocks: c.blocks, chat: c.chat });
+      c.blocks = c.blocks.slice(0, at);
+      event({ type: "chat.replaced", id: a.id, blocks: c.blocks });
+      void stream(c, a.text, files);
+      const edited = c.blocks[at].id;
+      c.chat = { ...c.chat, edited, changed: a.restore ? 0 : c.chat.changed };
+      event({ type: "chat.changed", chat: c.chat });
+      return { files: a.restore ? 2 : 0 };
+    },
+    "chat.unedit": (a) => {
+      const c = chats.get(a.id)!;
+      turns.delete(a.id);
+      Object.assign(c, before.get(a.id));
+      event({ type: "chat.replaced", id: a.id, blocks: c.blocks });
+      event({ type: "chat.changed", chat: c.chat });
+    },
+    "chat.changes": (a) => {
+      const c = chats.get(a.id)!;
+      const reply = c.blocks.find((b) => b.id === a.block);
+      const undone = reply?.changes?.undone;
+      const repo = !a.block && /shop/.test(c.chat.folder ?? "");
+      return { files: undone || c.chat.changed ? edits : [], undone, repo };
+    },
+    "chat.look": () => null,
+    "command.stop": (a) => {
+      for (const c of chats.values())
+        for (const b of c.blocks)
+          if (b.id === a.block && c.chat.id === a.id) {
+            b.state = "stopped";
+            event({ type: "chat.block", id: a.id, block: b });
+          }
+    },
+    "command.background": (a) => {
+      for (const c of chats.values())
+        for (const b of c.blocks)
+          if (b.id === a.block && c.chat.id === a.id) {
+            b.away = true;
+            event({ type: "chat.block", id: a.id, block: b });
+          }
+    },
+    "chat.undo": (a) => {
+      const c = chats.get(a.id)!;
+      const b = c.blocks.find((b) => b.id === a.block)!;
+      b.changes = { ...b.changes!, undone: !a.redo };
+      event({ type: "chat.block", id: a.id, block: b });
+      c.chat = { ...c.chat, changed: a.redo ? 2 : 0 };
+      event({ type: "chat.changed", chat: c.chat });
+      return { files: 2 };
+    },
+    "chat.folder": (a) => {
+      const c = chats.get(a.id)!;
+      const branch = /shop/.test(a.folder) ? "fix/cart-total" : undefined;
+      c.chat = { ...c.chat, folder: a.folder, branch, worktree: false };
+      event({ type: "chat.changed", chat: c.chat });
+    },
+    "chat.worktree": (a) => {
+      const c = chats.get(a.id)!;
+      c.chat = { ...c.chat, worktree: a.worktree };
+      event({ type: "chat.changed", chat: c.chat });
+    },
+    "folder.reveal": () => null,
     // Choosing files gives a photo and a document, as Go says what they
     // are: the photo with a small copy of it.
     "files.pick": () => [
@@ -296,9 +613,9 @@ export function fake(emit: (e: Event) => void) {
       }
     },
     "prefs.set": (a) => Object.assign(state, { prefs: a.prefs }),
-    "ollama.get": () => ollama,
-    "ollama.set": (a) => Object.assign(ollama, a.ollama),
-    "ollama.reset": () => ollama,
+    "ollama.get": () => settings,
+    "ollama.set": (a) => Object.assign(settings, a.ollama),
+    "ollama.reset": () => Object.assign(settings, { contextLength: 0 }),
     "folder.pick": () => ({ path: "/Users/alex/Documents" }),
     "onboarding.finish": () => (state.onboarding = false),
     "model.list": () => ({ models, machine: "Apple M3", memory: 16 * 2 ** 30 }),
@@ -378,31 +695,48 @@ export function fake(emit: (e: Event) => void) {
           },
   };
 
-  // stream plays a turn: the message, a moment's thought, then a reply
-  // written a few words at a time.
-  function stream(
-    s: Snapshot,
-    text: string,
-    files: { name: string; path?: string; data?: string }[] = [],
-  ) {
+  // stream plays a turn: the message, a moment's thought, a command, then a
+  // reply written a few characters at a time, until it's stopped. What was
+  // sent meanwhile is next.
+  async function stream(s: Snapshot, text: string, files: Outgoing[] = []) {
     const id = s.chat.id;
+    const turn = {};
+    turns.set(id, turn);
+    const on = () => turns.get(id) === turn;
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => setTimeout(() => on() && resolve(), ms));
+    let next = s.blocks.length;
+    const emitBlock = (block: Block) =>
+      event({ type: "chat.block", id, block });
     const add = (b: Partial<Block>) => {
       const block = {
         ...b,
-        id: `b${s.blocks.length + 1}`,
+        id: `b${++next}-${++seq}`,
         time: Date.now(),
       } as Block;
       s.blocks.push(block);
-      event({ type: "chat.block", id, block });
+      emitBlock(block);
       return block;
     };
-    const status = (st: Summary["status"]) => {
+    const status = (st: Summary["status"], note = "") => {
       s.chat = {
         ...s.chat,
         status: st,
+        note,
+        updated: iso(Date.now()),
         title: s.chat.title === "New chat" ? text.slice(0, 40) : s.chat.title,
       };
       event({ type: "chat.changed", chat: s.chat });
+    };
+    const end = (st: Summary["status"]) => {
+      add({ kind: "end", model: state.prefs.model, local: true });
+      status(st);
+      turns.delete(id);
+      const [q, ...rest] = s.queued ?? [];
+      if (!q) return;
+      s.queued = rest;
+      void stream(s, q.text, q.files);
+      event({ type: "chat.queued", id, queued: rest });
     };
     add({
       kind: "user",
@@ -417,141 +751,148 @@ export function fake(emit: (e: Event) => void) {
             : undefined,
       })),
     });
-    status("working");
+    status("working", "Loading Gemma 4 12B");
+    // Stopping closes the reply as it is.
+    const watch = setInterval(() => {
+      if (on()) return;
+      clearInterval(watch);
+      if (turns.has(id) || !s.blocks.length) return;
+      if (s.blocks.at(-1)!.kind !== "end" && s.chat.status === "working") {
+        end("stopped");
+      }
+    }, 50);
+
+    await wait(400);
     // A cloud model with no one signed in says so, as the server does.
     if (
       q.has("signedout") &&
       !sessionStorage.getItem("signed-in") &&
       /(:cloud|-cloud)$/.test(state.prefs.model)
     ) {
-      setTimeout(() => {
-        add({
-          kind: "error",
-          text: "Sign in to use GLM 5.3.",
-          problem: {
-            kind: "signin",
-            title: "Sign in to use GLM 5.3",
-            detail: "GLM 5.3 runs in Ollama's cloud. An account is free.",
-            link: "Sign in",
-          },
-        });
-        add({ kind: "end", model: state.prefs.model });
-        status("failed");
-      }, 400);
-      return;
+      add({
+        kind: "error",
+        text: "Sign in to use GLM 5.3.",
+        problem: {
+          kind: "signin",
+          title: "Sign in to use GLM 5.3",
+          detail: "GLM 5.3 runs in Ollama's cloud. An account is free.",
+          link: "Sign in",
+        },
+      });
+      return end("failed");
     }
-    // Asked for news, it searches the web, then reads three pages at once,
-    // as a model with web search does.
+    if (/fail/i.test(text)) {
+      add({ kind: "error", text: "model runner has unexpectedly stopped" });
+      return end("failed");
+    }
     if (/news|web/i.test(text)) {
-      setTimeout(() => {
-        const w = add({
+      // It searches the web, then reads three pages at once.
+      const w = add({
+        kind: "tool",
+        name: "web_search",
+        args: { query: "news today" },
+        state: "running",
+      });
+      await wait(700);
+      w.state = "done";
+      w.output = JSON.stringify([
+        {
+          title: "Top stories today",
+          url: "https://apnews.com/hub/top-news",
+          content: "…",
+        },
+        {
+          title: "Breaking news, headlines and video",
+          url: "https://www.cbsnews.com/",
+          content: "…",
+        },
+      ]);
+      emitBlock(w);
+      for (const site of ["cbsnews.com", "apnews.com", "investing.com"]) {
+        const f = add({
           kind: "tool",
-          name: "web_search",
-          args: { query: "news today" },
+          name: "web_fetch",
+          args: { url: `https://${site}/` },
           state: "running",
         });
-        setTimeout(() => {
-          w.state = "done";
-          // As the web search tool gives them.
-          w.output = JSON.stringify([
-            {
-              title: "Top stories today",
-              url: "https://apnews.com/hub/top-news",
-              content: "…",
-            },
-            {
-              title: "Stock market news and analysis",
-              url: "https://www.investing.com/news/stock-market-news",
-              content: "…",
-            },
-            {
-              title: "Breaking news, headlines and video",
-              url: "https://www.cbsnews.com/",
-              content: "…",
-            },
-          ]);
-          event({ type: "chat.block", id, block: w });
-          ["cbsnews.com", "apnews.com", "investing.com"].forEach((site, i) => {
-            const f = add({
-              kind: "tool",
-              name: "web_fetch",
-              args: { url: `https://${site}/` },
-              state: "running",
-            });
-            setTimeout(
-              () => {
-                f.state = i === 2 ? "failed" : "done";
-                f.output =
-                  i === 2
-                    ? "403 Forbidden"
-                    : JSON.stringify({ title: `${site} — Home`, content: "…" });
-                event({ type: "chat.block", id, block: f });
-              },
-              500 + i * 300,
-            );
+        await wait(400);
+        f.state = site === "investing.com" ? "failed" : "done";
+        f.output =
+          f.state === "failed"
+            ? "403 Forbidden"
+            : JSON.stringify({ title: `${site} — Home`, content: "…" });
+        emitBlock(f);
+      }
+    } else {
+      const long = /build/i.test(text);
+      const c = add({
+        kind: "tool",
+        name: "bash",
+        args: {
+          command: long
+            ? "npm run build"
+            : "du -sh ~/Downloads/* | sort -rh | head",
+        },
+        state: "running",
+      });
+      status("working", long ? "Running npm run build" : "Running du");
+      if (long) {
+        // A build prints as it goes.
+        const printed = ["> shop@1.0.0 build", "> vite build", ""];
+        for (let i = 1; i <= 24; i++) {
+          printed.push(`✓ ${i * 37} modules transformed (src/part-${i}.js)`);
+          event({
+            type: "chat.output",
+            id,
+            block: c.id,
+            output: printed.join("\n"),
           });
-        }, 700);
-      }, 300);
-    } else
-      // It runs a command first, for a second and a half.
-      setTimeout(() => {
-        const c = add({
-          kind: "tool",
-          name: "bash",
-          args: { command: "du -sh ~/Downloads/* | sort -rh | head" },
-          state: "running",
-        });
-        setTimeout(() => {
-          c.state = "done";
-          c.output = "12G\tinstaller.dmg\n8.0G\tvideos\n4.1G\tXcode_beta.xip";
-          event({ type: "chat.block", id, block: c });
-        }, 1500);
-      }, 300);
-    // A model that thinks thinks next, for a couple of seconds.
-    const thinks = state.prefs.effort !== "off";
-    if (thinks) {
-      setTimeout(() => {
-        const t = add({ kind: "thinking", text: "" });
-        let left = thought;
-        const tick = () => {
-          if (!left) return;
-          const delta = left.slice(0, 12);
-          left = left.slice(12);
-          t.text += delta;
-          event({ type: "chat.text", id, block: t.id, delta });
-          setTimeout(tick, 90);
-        };
-        tick();
-      }, 2000);
+          await wait(250);
+        }
+        c.output = printed.join("\n") + "\n✓ built in 6.02s";
+      } else {
+        await wait(1500);
+        c.output = "12G\tinstaller.dmg\n8.0G\tvideos\n4.1G\tXcode_beta.xip";
+      }
+      c.state = "done";
+      emitBlock(c);
     }
-    setTimeout(
-      () => {
-        const b = add({ kind: "text", text: "" });
-        // A few characters at a time at uneven times, as a model's tokens
-        // come.
-        let left = reply;
-        const tick = () => {
-          if (!left) {
-            add({ kind: "end", model: state.prefs.model, local: true });
-            return status("done");
-          }
-          const n = 2 + Math.floor(Math.random() * 14);
-          const delta = left.slice(0, n);
-          left = left.slice(n);
-          b.text += delta;
-          event({ type: "chat.text", id, block: b.id, delta });
-          setTimeout(tick, 20 + Math.random() * 160);
-        };
-        tick();
-      },
-      thinks ? 4600 : 2100,
-    );
+    // What was sent while it worked is heard now, in the same turn.
+    const heard = s.queued ?? [];
+    if (heard.length) {
+      add({ kind: "end", model: state.prefs.model, local: true });
+      for (const m of heard)
+        add({ kind: "user", text: m.text, files: m.files });
+      s.queued = [];
+      event({ type: "chat.queued", id, queued: [] });
+    }
+    // A model that thinks thinks next, for a couple of seconds.
+    if (state.prefs.effort !== "off") {
+      const t = add({ kind: "thinking", text: "" });
+      for (let i = 0; i < thought.length; i += 12) {
+        const delta = thought.slice(i, i + 12);
+        t.text += delta;
+        event({ type: "chat.text", id, block: t.id, delta });
+        await wait(90);
+      }
+    }
+    // A few characters at a time at uneven times, as a model's tokens come.
+    const b = add({ kind: "text", text: "" });
+    for (let left = reply; left;) {
+      const n = 2 + Math.floor(Math.random() * 14);
+      const delta = left.slice(0, n);
+      left = left.slice(n);
+      b.text += delta;
+      event({ type: "chat.text", id, block: b.id, delta });
+      await wait(20 + Math.random() * 160);
+    }
+    s.chat.context = { used: 9200, window: 32768, limit: 26214 };
+    end("done");
   }
 
   return async (op: string, args: object) => {
     await new Promise((r) => setTimeout(r, 50));
-    if (op.startsWith("window.") || op === "page.log" || op === "chat.stop")
-      return null;
+    if (op.startsWith("window.") || op === "page.log") return null;
     const f = ops[op];
     if (!f)
       throw new Error(`The fake can't ${op} yet: add it to src/dev/fake.ts`);

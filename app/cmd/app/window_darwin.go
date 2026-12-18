@@ -57,6 +57,24 @@ func sendToPage(event json.RawMessage) {
 	C.sendEvent(e)
 }
 
+// notify shows a notification about a chat, unless the person is looking at
+// the window.
+func notify(n ui.Notice) {
+	chat, title, body := C.CString(n.Chat), C.CString(n.Title), C.CString(n.Body)
+	defer C.free(unsafe.Pointer(chat))
+	defer C.free(unsafe.Pointer(title))
+	defer C.free(unsafe.Pointer(body))
+	C.notifyPerson(chat, title, body)
+}
+
+// noticeClicked opens the window at the chat a clicked notification is
+// about.
+//
+//export noticeClicked
+func noticeClicked(chat *C.char) {
+	openUI("/c/" + C.GoString(chat))
+}
+
 // pageCall runs a message from the page and answers it.
 //
 //export pageCall

@@ -1,15 +1,15 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { CloudAsk } from "./Ask";
+import { CloudAsk, DownloadAsk } from "./Ask";
 import { Thread } from "./Blocks";
 import { Composer } from "./Composer";
 import { windows } from "./bridge";
-import { useStore } from "./store";
-import { Icon } from "./ui";
-import { Welcome } from "./Welcome";
+import { changed, glide, lift } from "./motion";
+import { Hello } from "./Start";
+import { blank, landed, useStore } from "./store";
+import { Icon, Veils } from "./ui";
 
-// Chat is the chat column: the chat scrolls under the
-// window's top and the message box, which floats over its foot, and fades
-// in under both.
+// Chat is the chat column: the chat scrolls under the llama and the
+// message box, which floats over its foot.
 //
 // The chat follows its newest message while the person is at its bottom.
 // Scrolling up stops it, so what they're reading stays put while a reply
@@ -20,27 +20,26 @@ import { Welcome } from "./Welcome";
 export function Chat() {
   const open = useStore((s) => s.open);
   const ask = useStore((s) => s.ask);
+  // Until something's said, the message box is in the middle, under hello,
+  // or in an incognito chat, what that means.
+  const quiet = useStore(blank);
   const scroller = useRef<HTMLDivElement>(null);
   const pad = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLFormElement>(null);
   const follow = useRef({ on: true, top: 0 });
-  const working = open?.chat.status === "working";
-  // Ollama greets the person in the main chat. A side chat or an
-  // incognito one has no greeting: until something's said, it says what it
-  // is, with the message box in the middle.
-  const main = useStore((s) => s.app?.main);
   const incognito = !!open?.chat.incognito;
-  const side = !!open && open.chat.id !== main && !incognito;
-  const quiet = (incognito || side) && !open?.blocks.length && !ask;
 
   // stick keeps the chat at its bottom while it follows, and moves it only
   // when there's more below. Setting where it's scrolled, even to where it
   // is, stops the Mac's bounce at the bottom, and a reply changes the chat
   // many times a second, its hidden thinking too.
+  // Nor does it move while a message is being changed.
+  const editing = useRef(false);
+  editing.current = useStore((s) => !!s.editing);
   const stick = () => {
     const el = scroller.current;
-    if (!el) return;
+    if (!el || editing.current) return;
     const bottom = el.scrollHeight - el.clientHeight;
     if (follow.current.on && el.scrollTop < bottom - 1) el.scrollTop = bottom;
     follow.current.top = el.scrollTop;
@@ -59,6 +58,33 @@ export function Chat() {
     was.current = { chat: open?.chat.id, ask };
   });
   useLayoutEffect(stick);
+
+  // A message the person sends lifts out of the message box, and what's
+  // above it moves up to make room. One that's changed goes from where it was.
+  const said = open?.blocks.findLast((b) => b.kind === "user");
+  const before = useRef({ chat: "", said: "", top: 0 });
+  useLayoutEffect(() => {
+    const thread = content.current?.querySelector<HTMLElement>("[data-thread]");
+    const b = before.current;
+    const top = thread?.getBoundingClientRect().top ?? 0;
+    const message =
+      said &&
+      thread?.querySelector<HTMLElement>(`[data-block="${said.id}"] > *`);
+    if (thread && message && b.chat === open?.chat.id) {
+      if (said.time! >= changed.at) {
+        editing.current = false;
+        stick();
+        glide(thread, message);
+      } else if (
+        b.said !== said.id &&
+        follow.current.on &&
+        !landed.has(`${open.chat.id}:${said.id}`)
+      ) {
+        lift(thread, message, b.top - top);
+      }
+    }
+    before.current = { chat: open?.chat.id ?? "", said: said?.id ?? "", top };
+  });
 
   // The room under the last message is the message box's height, which
   // grows with what's typed. The chat follows a reply as it shows, which
@@ -104,30 +130,27 @@ export function Chat() {
         onWheel={(e) => {
           if (e.deltaY < 0) follow.current.on = false;
         }}
-        className={`fade-edges absolute inset-0 overflow-y-auto [scrollbar-gutter:stable_both-edges] ${incognito ? "[--fade-from:0px] [--fade-to:24px]" : ""}`}
+        className="edges beside absolute inset-0 overflow-y-auto [scrollbar-gutter:stable_both-edges]"
       >
+        {!incognito && <Veils />}
         {/* A pixel taller than the view, so a short chat bounces too. */}
         <div
           ref={content}
           data-find
-          className={`mx-auto flex min-h-[calc(100%+1px)] max-w-[760px] flex-col gap-4 px-6 ${incognito ? "pt-10" : "pt-[102px] win:pt-16"}`}
+          data-beside
+          className={`mx-auto flex min-h-[calc(100%+1px)] max-w-[760px] flex-col gap-4 px-6 ${incognito ? "pt-10" : "pt-[calc(var(--bar)+28px)]"}`}
         >
-          {open && open.chat.id === main && (
-            <Welcome
-              key={`welcome:${open.chat.id}`}
-              chat={open.chat}
-              first={open.blocks.find((b) => b.kind === "user")?.text}
-            />
-          )}
           {open && open.blocks.length > 0 && (
-            <Thread
-              key={`thread:${open.chat.id}`}
-              chat={open.chat}
-              blocks={open.blocks}
-              working={working}
-            />
+            <div key={`thread:${open.chat.id}`} data-thread>
+              <Thread
+                chat={open.chat}
+                blocks={open.blocks}
+                queued={open.queued}
+              />
+            </div>
           )}
           <CloudAsk />
+          <DownloadAsk />
           <div ref={pad} className="shrink-0" />
         </div>
       </div>
@@ -135,8 +158,8 @@ export function Chat() {
         ref={composer}
         scroller={scroller}
         centered={quiet}
-        intro={quiet && (incognito ? <IncognitoIntro /> : <SideIntro />)}
-        outro={quiet && (incognito ? <IncognitoNote /> : <SideNote />)}
+        intro={quiet && (incognito ? <IncognitoIntro /> : <Hello />)}
+        outro={quiet && incognito && <IncognitoNote />}
         onSend={() => {
           follow.current.on = true;
           stick();
@@ -162,24 +185,8 @@ function IncognitoIntro() {
 function IncognitoNote() {
   return (
     <p className="m-0 mt-5 max-w-[360px] animate-fade text-center text-[13px] leading-[1.5] text-muted">
-      Incognito chats aren't saved on this {computer} or listed with your chats.
+      Incognito chats aren't saved on this {computer} or listed with the others.
       They're gone when you leave or quit.
-    </p>
-  );
-}
-
-function SideIntro() {
-  return (
-    <h1 className="m-0 mb-6 animate-fade text-[26px] font-semibold tracking-[-0.4px] text-ink">
-      New side chat
-    </h1>
-  );
-}
-
-function SideNote() {
-  return (
-    <p className="m-0 mt-5 max-w-[360px] animate-fade text-center text-[13px] leading-[1.5] text-muted">
-      A side chat keeps a topic apart from your main chat.
     </p>
   );
 }

@@ -3,7 +3,7 @@
 package main
 
 // #cgo CFLAGS: -x objective-c
-// #cgo LDFLAGS: -framework Webkit -framework Cocoa -framework LocalAuthentication -framework ServiceManagement
+// #cgo LDFLAGS: -framework Webkit -framework Cocoa -framework LocalAuthentication -framework ServiceManagement -framework UserNotifications
 // #include "app_darwin.h"
 // #include "../../updater/updater_darwin.h"
 // typedef const char cchar_t;

@@ -4,17 +4,19 @@ import type {
   Account,
   AppList,
   AppState,
+  Block,
   ChatGPT,
   Claude,
+  Event,
   Model,
   Models,
   Ollama,
   Outgoing,
-  Block,
-  Event,
   Page,
   Prefs,
   Pull,
+  PutBack,
+  Queued,
   Snapshot,
   Summary,
 } from "./types";
@@ -23,25 +25,33 @@ import type {
 // Go's events change it, and it can always be rebuilt from Go, so a reload
 // needs no special case. Components read it with useStore and change it
 // only through the actions below.
-type State = {
+export type State = {
   app: AppState | null;
   // account is who's signed in to ollama.com, once the app has asked, and
   // asked says it has, whether or not the answer came.
   account: Account | null;
   asked: boolean;
-  // chats are the drawer's list, the latest first.
   chats: Summary[];
   // open is the chat on screen, current to open.seq.
   open: Snapshot | null;
-  // page is what's beside the rail.
   page: "chat" | "apps" | "settings";
-  drawer: boolean;
+  // sidebar says the sidebar is open, and sidebarWidth how wide the person
+  // dragged it.
+  sidebar: boolean;
+  sidebarWidth: number;
+  // environment says the card of where a chat works is open, at the right.
+  // It starts closed, and stays as the person leaves it.
+  environment: boolean;
+  // search is what its list is searched for, or null while it isn't.
+  search: string | null;
   // trail is the chats opened, for back and forward, and at the one open.
   trail: string[];
   at: number;
   pulls: Record<string, Pull>;
   // toast is a short message at the bottom of the window.
   toast: string;
+  // undo is the chat just deleted, while the toast offers it back.
+  undo: string | null;
   // seen is when each chat last changed while the person was looking at
   // it, so one that finished while they were elsewhere stands out.
   seen: Record<string, string>;
@@ -56,14 +66,30 @@ type State = {
     files?: Outgoing[];
     waiting?: boolean;
     sending?: boolean;
+    // download says it waits for its model to download.
+    download?: boolean;
   } | null;
   // draft is a message to put back in the message box.
-  draft: string;
+  draft: { text: string; files?: Outgoing[] } | null;
+  // editing is the block of the message being changed, if one is.
+  editing: string | null;
+  // panel is what the panel beside a chat shows, or null while it's away,
+  // and reply is the end of the reply whose changes it shows, or null for
+  // the whole chat's. wide says it covers the chat.
+  panel: "changes" | null;
+  reply: string | null;
+  wide: boolean;
+  // keys says the list of hotkeys shows.
+  keys: boolean;
   // thinking says the chat shows what a model thought, which the View menu
   // and Settings turn on and off.
   thinking: boolean;
 };
 
+const sidebarKey = "sidebar";
+const sidebarWidthKey = "sidebar-width";
+const environmentKey = "environment-open";
+export const sidebarSize = { usual: 256, min: 240, max: 400 };
 const seenKey = "seen";
 const thinkingKey = "thinking";
 const seenBefore = localStorage.getItem(seenKey);
@@ -75,14 +101,24 @@ let state: State = {
   chats: [],
   open: null,
   page: "chat",
-  drawer: localStorage.getItem("drawer") !== "closed",
+  sidebar: localStorage.getItem(sidebarKey) !== "closed",
+  sidebarWidth:
+    Number(localStorage.getItem(sidebarWidthKey)) || sidebarSize.usual,
+  environment: localStorage.getItem(environmentKey) === "yes",
+  search: null,
   trail: [],
   at: -1,
   pulls: {},
   toast: "",
+  undo: null,
   seen: JSON.parse(seenBefore || "{}"),
   ask: null,
-  draft: "",
+  draft: null,
+  editing: null,
+  panel: null,
+  reply: null,
+  wide: false,
+  keys: false,
   thinking: localStorage.getItem(thinkingKey) === "shown",
 };
 
@@ -120,8 +156,8 @@ function apply(e: Event) {
     case "chat.changed":
       return changed(e.chat);
     case "chat.deleted":
-      set({ chats: state.chats.filter((c) => c.id !== e.id) });
-      if (state.open?.chat.id === e.id) openMain();
+      forget(e.id);
+      if (state.open?.chat.id === e.id) newChat();
       return;
     case "chat.block": {
       // A held message, sent, takes its own place as it lands.
@@ -132,10 +168,25 @@ function apply(e: Event) {
         e.block.kind === "user" &&
         e.block.text === ask.text
       ) {
-        landed.add(e.block.id);
+        landed.add(`${e.id}:${e.block.id}`);
         set({ ask: null });
       }
-      return edit(e.seq, e.id, (blocks) => upsert(blocks, e.block));
+      // So does one that was changed, or that the model has got to.
+      const open = state.open?.chat.id === e.id ? state.open : null;
+      if (
+        e.block.kind === "user" &&
+        (state.editing || open?.queued?.some((q) => q.text === e.block.text))
+      ) {
+        landed.add(`${e.id}:${e.block.id}`);
+      }
+      return edit(e.seq, e.id, (blocks) =>
+        upsert(
+          e.block.kind === "user"
+            ? blocks.filter((b) => b.id !== state.editing)
+            : blocks,
+          e.block,
+        ),
+      );
     }
     case "chat.text":
       return edit(e.seq, e.id, (blocks) =>
@@ -143,10 +194,34 @@ function apply(e: Event) {
           b.id === e.block ? { ...b, text: (b.text ?? "") + e.delta } : b,
         ),
       );
+    case "chat.output":
+      return edit(e.seq, e.id, (blocks) =>
+        blocks.map((b) => (b.id === e.block ? { ...b, output: e.output } : b)),
+      );
+    case "chat.replaced":
+      // What's left of the chat is on screen already.
+      for (const b of e.blocks) landed.add(`${e.id}:${b.id}`);
+      // A message being changed stays until it's there anew, right after.
+      return edit(e.seq, e.id, (blocks) => [
+        ...e.blocks,
+        ...blocks.filter((b) => b.id === state.editing),
+      ]);
+    case "chat.queued": {
+      const open = state.open;
+      if (!open || e.seq <= open.seq || open.chat.id !== e.id) return;
+      set({ open: { ...open, queued: e.queued } });
+      return;
+    }
     case "model.pull": {
       const { seq: _, type: __, ...pull } = e;
-      if (pull.done) refresh("models").catch(() => {});
-      return set({ pulls: { ...state.pulls, [e.model]: pull } });
+      set({ pulls: { ...state.pulls, [e.model]: pull } });
+      if (pull.done) {
+        refresh("models").catch(() => {});
+        // The message that waited for the model goes.
+        const ask = state.ask;
+        if (ask?.download && ask.model === e.model && !pull.error) release(ask);
+      }
+      return;
     }
     case "app.update":
       return state.app && set({ app: { ...state.app, update: e.ready } });
@@ -154,6 +229,9 @@ function apply(e: Event) {
       return show(e.page);
     case "view.toggle":
       if (e.name === "thinking") showThinking(!state.thinking);
+      if (e.name === "sidebar") toggleSidebar();
+      if (e.name === "changes") togglePanel();
+      if (e.name === "keys") showKeys(!state.keys);
       return;
   }
 }
@@ -174,7 +252,17 @@ export function unread(c: Summary, s: State = state): boolean {
   return !!c.status && (!at || Date.parse(c.updated) > Date.parse(at));
 }
 
-// changed takes a chat's new summary. The drawer keeps the latest first,
+// forget takes a deleted chat out of the list, and out of the way back.
+function forget(id: string) {
+  const { chats, trail, at } = state;
+  set({
+    chats: chats.filter((c) => c.id !== id),
+    trail: trail.filter((t) => t !== id),
+    at: at - trail.slice(0, at + 1).filter((t) => t === id).length,
+  });
+}
+
+// changed takes a chat's new summary. The list keeps the latest first,
 // and leaves out a new chat until something's said in it.
 function changed(chat: Summary) {
   const open = state.open;
@@ -190,8 +278,8 @@ function changed(chat: Summary) {
   }
 }
 
-// landed are messages that were held in the chat and then sent: they're
-// already on screen, so they don't arrive again.
+// landed are messages that were held in a chat and then sent, by their chat
+// and block: they're already on screen, so they don't arrive again.
 export const landed = new Set<string>();
 
 // edit changes the blocks of the open chat.
@@ -217,11 +305,14 @@ export function showThinking(on: boolean) {
 
 // toast shows a short message, such as what went wrong, for a moment.
 let toastTimer = 0;
-export function toast(message: unknown) {
+export function toast(message: unknown, undo: string | null = null) {
   const text = message instanceof Error ? message.message : String(message);
-  set({ toast: text });
+  set({ toast: text, undo });
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => set({ toast: "" }), 4000);
+  toastTimer = window.setTimeout(
+    () => set({ toast: "", undo: null }),
+    undo ? 7000 : 4000,
+  );
 }
 
 // Actions.
@@ -235,7 +326,7 @@ export async function boot() {
     set({ app, chats });
     // The first time, every chat there is has been seen.
     if (seenBefore === null) see(chats);
-    show(app.page || "chat");
+    show(app.page || "new");
     prefetch(app);
     call("window.view", { thinking: state.thinking }).catch(() => {});
   } catch (err) {
@@ -275,8 +366,18 @@ export function keep<K extends keyof Kept>(key: K, value: Kept[K]) {
   keptChanged();
 }
 
-// refresh looks again at one of them.
-export async function refresh<K extends keyof Kept>(key: K): Promise<Kept[K]> {
+// refresh looks again at one of them. Those who ask while it's looking
+// share what it finds.
+const looking: { [K in keyof Kept]?: Promise<Kept[K]> } = {};
+export function refresh<K extends keyof Kept>(key: K): Promise<Kept[K]> {
+  const now = looking[key] as Promise<Kept[K]> | undefined;
+  if (now) return now;
+  const look = load(key).finally(() => delete looking[key]);
+  (looking as Record<K, Promise<Kept[K]>>)[key] = look;
+  return look;
+}
+
+async function load<K extends keyof Kept>(key: K): Promise<Kept[K]> {
   try {
     const value = (await loaders[key]()) as Kept[K];
     keep(key, value);
@@ -329,7 +430,13 @@ export async function refreshAccount() {
   if (state.ask?.waiting && state.account?.signedIn) sendAsked();
 }
 
-window.addEventListener("focus", () => refreshAccount());
+// Coming back to the window, what changed in the open chat's folder is
+// counted again, as something else may have changed it.
+window.addEventListener("focus", () => {
+  refreshAccount();
+  if (state.page === "chat" && state.open?.blocks.length)
+    call("chat.look", { id: state.open.chat.id }).catch(() => {});
+});
 
 // signIn opens ollama.com to sign in, in the browser; the app looks again
 // when the window comes back. Without the address, Settings says how.
@@ -375,7 +482,8 @@ export async function openChat(id: string, fromTrail = false) {
       trail = [...trail.slice(0, at + 1), id];
       at = trail.length - 1;
     }
-    set({ open: snap, page: "chat", trail, at });
+    set({ open: snap, page: "chat", search: null, trail, at, editing: null });
+    if (was?.id !== id) set({ reply: null });
     see([snap.chat]);
     for (const e of held) apply(e);
     // An incognito chat goes once another's open.
@@ -394,7 +502,7 @@ export function go(by: number) {
   openChat(state.trail[at], true);
 }
 
-// newChat opens a new side chat.
+// newChat opens a chat with nothing said in it yet.
 export async function newChat() {
   try {
     const chat = await call<Summary>("chat.new");
@@ -415,17 +523,21 @@ export async function newIncognito() {
   }
 }
 
-// leaveIncognito goes back to the chat open before, or a new one, and the
+// leaveIncognito goes back to the chat open before, or to a new one, and the
 // incognito chat goes.
 export function leaveIncognito() {
   const back = state.trail[state.at];
   if (back) openChat(back, true);
-  else openMain();
+  else newChat();
 }
+
+// missing says a model runs here, and isn't downloaded yet.
+const missing = (m: Model) => !m.cloud && !m.installed;
 
 // send sends a message in the chat open, and says whether it went. A
 // message for a model in Ollama Cloud waits in the chat until the person
-// says to send it there, unless they've said always.
+// says to send it there, unless they've said always, and one for a model
+// that isn't here waits for it to download.
 export async function send(
   text: string,
   title?: string,
@@ -434,6 +546,10 @@ export async function send(
   const id = state.open?.chat.id;
   if (!id || (!text.trim() && !files.length)) return false;
   const model = state.app?.prefs.model ?? "";
+  if (kept.models?.models.some((m) => m.name === model && missing(m))) {
+    set({ ask: { chat: id, model, text, title, files, download: true } });
+    return true;
+  }
   if (/(:cloud|-cloud)$/.test(model)) {
     if (askFirst() || !state.account?.signedIn) {
       set({ ask: { chat: id, model, text, title, files } });
@@ -474,8 +590,158 @@ export function setAskFirst(on: boolean) {
   else localStorage.setItem(cloudKey, "allow");
 }
 
-export function stop(id: string) {
-  call("chat.stop", { id }).catch(toast);
+// stop stops the reply. Messages the model hadn't got to come back to the
+// message box.
+export async function stop(id: string) {
+  try {
+    putBack(await call<Queued[]>("chat.stop", { id }));
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// unqueue takes back a message the model hasn't got to, to change it.
+export async function unqueue(id: string, item: string) {
+  try {
+    putBack(await call<Queued[]>("chat.unqueue", { id, item }));
+  } catch (err) {
+    toast(err);
+  }
+}
+
+function putBack(queued: Queued[]) {
+  if (!queued?.length) return;
+  draft(
+    queued
+      .map((q) => q.text)
+      .filter(Boolean)
+      .join("\n\n"),
+    queued.flatMap((q) => q.files ?? []),
+  );
+}
+
+// startEditing opens a message to change it, or with null, closes it as it
+// was.
+export function startEditing(block: string | null) {
+  set({ editing: block });
+}
+
+// editMessage changes a message, and the chat carries on from there.
+// With restore, the files changed since are put back. It says whether it
+// did.
+export async function editMessage(
+  block: string,
+  text: string,
+  restore = false,
+): Promise<boolean> {
+  const open = state.open;
+  if (!open) return false;
+  const id = open.chat.id;
+  try {
+    if (open.queued?.length) putBack(await call("chat.unqueue", { id }));
+    const r = await call<PutBack>("chat.edit", { id, block, text, restore });
+    set({ editing: null, reply: null });
+    leftAlone(r);
+    return true;
+  } catch (err) {
+    toast(err);
+    return false;
+  }
+}
+
+// again has the reply to a message written again. If it changed files, the
+// message opens, to say what happens to them.
+export async function again(block: string) {
+  const b = state.open?.blocks.find((b) => b.id === block);
+  if (!b) return;
+  try {
+    const id = state.open!.chat.id;
+    if (await call<number>("chat.since", { id, block })) startEditing(block);
+    else await editMessage(block, b.text ?? "");
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// unedit undoes the last edit.
+export function unedit(id: string) {
+  call("chat.unedit", { id }).catch(toast);
+}
+
+// undoChanges puts back the files a reply changed, or with redo, changes
+// them again.
+export async function undoChanges(id: string, block: string, redo: boolean) {
+  try {
+    leftAlone(await call<PutBack>("chat.undo", { id, block, redo }));
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// commandTo stops a running command, or sends it to the background.
+export async function commandTo(
+  id: string,
+  block: string,
+  to: "stop" | "background",
+) {
+  try {
+    await call(`command.${to}`, { id, block });
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// leftAlone says which files weren't put back.
+function leftAlone({ skipped = [] }: PutBack) {
+  if (!skipped.length) return;
+  const name = skipped[0].split("/").pop();
+  toast(
+    skipped.length === 1
+      ? `${name} changed since, so it was left as it is`
+      : `${skipped.length} files changed since, so they were left as they are`,
+  );
+}
+
+// setFolder changes the folder a chat works in.
+export async function setFolder(id: string, folder: string) {
+  try {
+    await call("chat.folder", { id, folder });
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// setWorktree has a new chat work in a worktree of its folder, or not.
+export function setWorktree(id: string, worktree: boolean) {
+  call("chat.worktree", { id, worktree }).catch(toast);
+}
+
+// pickFolder has the person choose the folder a chat works in.
+export async function pickFolder(id: string) {
+  try {
+    const { path } = await call<{ path: string }>("folder.pick", {
+      title: "Choose a folder to work in",
+    });
+    if (path) await setFolder(id, path);
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// reveal shows a chat's folder, or a file in it, in Finder or File
+// Explorer.
+export function reveal(id: string, path = "") {
+  call("folder.reveal", { id, path }).catch(toast);
+}
+
+// showPanel shows something in the panel beside a chat, or with null, puts
+// it away. reply is the end of the reply whose changes to show.
+export function showPanel(panel: State["panel"], reply: string | null = null) {
+  set({ panel, reply, wide: !!panel && state.wide });
+}
+
+export function widen(wide: boolean) {
+  set({ wide });
 }
 
 export function approve(
@@ -487,13 +753,31 @@ export function approve(
   call("chat.approve", { id, block, allow, always }).catch(toast);
 }
 
-// rename and remove change the drawer when Go says the chat changed.
+// rename and remove change the list when Go says the chat changed.
 export function rename(id: string, title: string) {
   call("chat.rename", { id, title }).catch(toast);
 }
 
-export function remove(id: string) {
-  call("chat.delete", { id }).catch(toast);
+// remove deletes a chat, and offers it back for a moment.
+export async function remove(id: string) {
+  try {
+    await call("chat.delete", { id });
+    toast("Chat deleted", id);
+  } catch (err) {
+    toast(err);
+  }
+}
+
+export async function undo() {
+  const id = state.undo;
+  if (!id) return;
+  set({ toast: "", undo: null });
+  try {
+    await call("chat.restore", { id });
+    await openChat(id);
+  } catch (err) {
+    toast(err);
+  }
 }
 
 // setPrefs changes what new messages run with, and says whether it did.
@@ -519,7 +803,7 @@ export function pull(model: string) {
 // pickModel uses a model picked in the model menu, one to download as it
 // downloads.
 export function pickModel(m: Model) {
-  if (!m.cloud && !m.installed) pull(m.name);
+  if (missing(m)) pull(m.name);
   setPrefs({ model: m.name, effort: "" });
 }
 
@@ -534,10 +818,15 @@ export function sendAsked(always = false) {
     return;
   }
   if (always) setAskFirst(false);
+  release(ask);
+}
+
+// release sends the message held back, which stays in its place as it goes.
+function release(ask: NonNullable<State["ask"]>) {
   const sending = { ...ask, waiting: false, sending: true };
   set({ ask: sending });
   post(ask.chat, ask.text, ask.title, ask.files).then((ok) => {
-    if (!ok) set({ ask: null, draft: ask.text });
+    if (!ok) set({ ask: null, draft: ask });
     else if (state.ask === sending) set({ ask: null });
   });
 }
@@ -552,7 +841,7 @@ export async function sendHere(model: string) {
   const ok =
     (await setPrefs({ model, effort: "" })) &&
     (await post(ask.chat, ask.text, ask.title, ask.files));
-  if (!ok) set({ ask: null, draft: ask.text });
+  if (!ok) set({ ask: null, draft: ask });
   else if (state.ask === sending) set({ ask: null });
 }
 
@@ -560,31 +849,105 @@ export async function sendHere(model: string) {
 // message box.
 export function dropAsk() {
   const ask = state.ask;
-  if (ask) set({ ask: null, draft: ask.text });
+  if (ask) set({ ask: null, draft: ask });
 }
 
 export function takeDraft() {
-  set({ draft: "" });
+  set({ draft: null });
 }
 
-// show shows a page: the chat, a new chat, an incognito one, Apps or
-// Settings.
+// show shows a page: the chat, one chat, a new one, an incognito one, Apps
+// or Settings.
 export function show(page: Page) {
   if (page === "apps" || page === "settings") return set({ page });
   set({ page: "chat" });
-  if (page === "new") newChat();
-  else if (page === "incognito") newIncognito();
-  else if (!state.open) openMain();
+  if (page.startsWith("chat/")) return void openChat(page.slice(5));
+  if (page === "incognito") newIncognito();
+  else if (page === "new" || !state.open) newChat();
 }
 
-// openMain opens the main chat.
-export function openMain() {
-  const main = state.app?.main;
-  if (main) openChat(main);
-  else newChat();
+// blank says the chat open has nothing said in it yet.
+export function blank({ open, ask }: State = state): boolean {
+  return !!open && !open.blocks.length && ask?.chat !== open.chat.id;
 }
 
-export function toggleDrawer() {
-  localStorage.setItem("drawer", state.drawer ? "closed" : "open");
-  set({ drawer: !state.drawer });
+// draft puts text in the message box.
+export function draft(text: string, files?: Outgoing[]) {
+  set({ draft: { text, files } });
+}
+
+export function toggleSidebar() {
+  localStorage.setItem(sidebarKey, state.sidebar ? "closed" : "open");
+  set({ sidebar: !state.sidebar, search: null });
+}
+
+export function toggleEnvironment() {
+  localStorage.setItem(environmentKey, state.environment ? "no" : "yes");
+  set({ environment: !state.environment });
+}
+
+// sizeSidebar makes the sidebar as wide as the person drags it.
+export function sizeSidebar(to: number) {
+  const { min, max } = sidebarSize;
+  const sidebarWidth = Math.round(Math.min(max, Math.max(min, to)));
+  localStorage.setItem(sidebarWidthKey, String(sidebarWidth));
+  set({ sidebarWidth });
+}
+
+// togglePanel shows or hides what changed, once the chat's begun.
+export function togglePanel() {
+  if (!state.open?.blocks.length) return;
+  showPanel(state.panel ? null : "changes");
+}
+
+// showKeys shows or hides the list of hotkeys.
+export function showKeys(keys: boolean) {
+  set({ keys });
+}
+
+// waiting is the first call in the chat open that waits for the person.
+export function waiting(s: State = state): Block | undefined {
+  return s.open?.blocks.find((b) => b.kind === "tool" && b.state === "waiting");
+}
+
+// answer answers that call.
+export function answer(allow: boolean, always = false) {
+  const b = waiting();
+  if (b) approve(state.open!.chat.id, b.id, allow, always && !!b.always);
+}
+
+// switchMode switches between Ask and Auto, which runs only with a model in
+// Ollama Cloud.
+export function switchMode() {
+  const prefs = state.app?.prefs;
+  if (!prefs) return;
+  if (!/(:cloud|-cloud)$/.test(prefs.model))
+    return toast("Auto works only with cloud models");
+  setPrefs({ mode: prefs.mode === "auto" ? "ask" : "auto" });
+}
+
+// changeLast takes back the last message the model hasn't got to, or else
+// opens the last one sent, to change it.
+export function changeLast() {
+  const open = state.open;
+  const next = open?.queued?.at(-1);
+  if (next) return void unqueue(open!.chat.id, next.id);
+  const last = open?.blocks.findLast((b) => b.kind === "user");
+  if (last) startEditing(last.id);
+}
+
+// search searches the sidebar's list, opening it, or with null, stops.
+export function search(query: string | null) {
+  if (query !== null && !state.sidebar) toggleSidebar();
+  set({ search: query });
+}
+
+// listed are the chats in the list's order, the latest first, or those
+// found while it's searched. ⌘1 to ⌘9 open them.
+export function listed({
+  chats,
+  search,
+}: Pick<State, "chats" | "search"> = state): Summary[] {
+  const q = search?.trim().toLowerCase();
+  return q ? chats.filter((c) => c.title.toLowerCase().includes(q)) : chats;
 }
