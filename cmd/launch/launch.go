@@ -428,6 +428,7 @@ func launchCommandIsClaudeDesktop(name string) bool {
 type launcherClient struct {
 	apiClient             *api.Client
 	inventory             *modelInventory
+	runPicker             *api.RunPickerResponse
 	recommendationsLoaded bool
 	recommendationItems   []ModelItem
 	accountState          *AccountState
@@ -485,7 +486,7 @@ func PickRunModel(ctx context.Context) (string, api.RunPickerResponse, error) {
 		!modelpkg.ParseName(pick.Model).IsValid() || isCloudModelName(pick.Model)) {
 		picker.Local = nil
 	}
-	c.setRecommendations(picker.Recommendations, picker.Local)
+	c.runPicker = picker
 	name, err := c.resolveRunModel(ctx, RunModelRequest{ForcePicker: true})
 	if picker.Local != nil && !strings.EqualFold(name, picker.Local.Model) {
 		picker.Local = nil
@@ -1261,9 +1262,15 @@ func (c *launcherClient) loadSelectableModels(ctx context.Context, preChecked []
 	if err != nil {
 		return nil, nil, err
 	}
+	if c.runPicker != nil {
+		c.setRunRecommendations(inventory)
+	}
 	recommendations := c.recommendations(ctx)
 
 	cloudDisabled, _ := cloudStatusDisabled(ctx, c.apiClient)
+	if cloudDisabled && c.runPicker != nil {
+		inventory = slices.DeleteFunc(inventory, func(m LaunchModel) bool { return m.Remote })
+	}
 	items, orderedChecked, _, _ := buildModelListWithRecommendations(inventory, recommendations, preChecked, current)
 	items = filterDeprecatedLaunchModelItems(items)
 	orderedChecked = filterDeprecatedLaunchModelNames(orderedChecked)
@@ -1275,6 +1282,37 @@ func (c *launcherClient) loadSelectableModels(ctx context.Context, preChecked []
 		return nil, nil, errors.New(emptyMessage)
 	}
 	return items, orderedChecked, nil
+}
+
+func (c *launcherClient) setRunRecommendations(inventory []LaunchModel) {
+	picker := c.runPicker
+	recs := picker.Recommendations
+	var local *ModelItem
+	if pick := picker.Local; pick != nil {
+		label := RunModelLabel(pick.Model, pick)
+		// Tags are case-insensitive. An installed alias can point at a remote
+		// model even when its name has no cloud suffix.
+		for _, m := range inventory {
+			if strings.EqualFold(m.Name, label) {
+				label = ""
+			}
+			if !strings.EqualFold(m.Name, pick.Model) {
+				continue
+			}
+			if m.Remote {
+				picker.Local = nil
+				break
+			}
+			pick.Model = m.Name
+		}
+		recs = slices.DeleteFunc(slices.Clone(recs), func(rec api.ModelRecommendation) bool {
+			return strings.EqualFold(strings.TrimSpace(rec.Model), pick.Model)
+		})
+		if picker.Local != nil {
+			local = &ModelItem{Name: pick.Model, Label: label, Recommended: true, Description: "Recommended for this computer"}
+		}
+	}
+	c.setRecommendations(recs, local)
 }
 
 func (c *launcherClient) recommendations(ctx context.Context) []ModelItem {
@@ -1311,15 +1349,12 @@ func RunModelLabel(name string, pick *api.LocalModelRecommendation) string {
 	return ""
 }
 
-func (c *launcherClient) setRecommendations(recs []api.ModelRecommendation, pick *api.LocalModelRecommendation) {
+func (c *launcherClient) setRecommendations(recs []api.ModelRecommendation, local *ModelItem) {
 	items := make([]ModelItem, 0, len(recs)+1)
 	seen := make(map[string]struct{}, len(recs)+1)
-	if pick != nil {
-		items = append(items, ModelItem{
-			Name: pick.Model, Label: RunModelLabel(pick.Model, pick), Recommended: true,
-			Description: "Recommended for this computer",
-		})
-		seen[pick.Model] = struct{}{}
+	if local != nil {
+		items = append(items, *local)
+		seen[local.Name] = struct{}{}
 	}
 
 	for _, rec := range recs {

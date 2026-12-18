@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -131,10 +132,23 @@ type selectorModel struct {
 	rankFiltered bool
 }
 
+func distinctSelectorLabels(items []SelectItem) []SelectItem {
+	// A real tag takes precedence over a display label, including in search.
+	for i, item := range items {
+		if item.Label != "" && slices.ContainsFunc(items, func(other SelectItem) bool {
+			return strings.EqualFold(other.Name, item.Label)
+		}) {
+			items = slices.Clone(items)
+			items[i].Label = ""
+		}
+	}
+	return items
+}
+
 func selectorModelWithCurrent(title string, items []SelectItem, current string) selectorModel {
 	m := selectorModel{
 		title:  title,
-		items:  items,
+		items:  distinctSelectorLabels(items),
 		cursor: cursorForCurrent(items, current),
 	}
 	m.updateScroll(m.otherStart())
@@ -368,7 +382,7 @@ func (m *selectorModel) SetItems(items []SelectItem, current string) {
 	if len(m.items) > 0 {
 		current = currentItemName(m.filteredItems(), m.cursor)
 	}
-	m.items = items
+	m.items = distinctSelectorLabels(items)
 	m.cursor = cursorForItemName(m.filteredItems(), current, m.cursor)
 	m.updateScroll(m.otherStart())
 }

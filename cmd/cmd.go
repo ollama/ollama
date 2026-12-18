@@ -962,6 +962,9 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		}
 		return err
 	}
+	if picker.Local != nil && (info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(name)) {
+		return fmt.Errorf("%q now points to a remote model. Run 'ollama run' again to select a model", name)
+	}
 	// The model may have been resolved to a different name (e.g. its ":cloud"
 	// variant), so make sure downstream requests use it.
 	opts.Model = name

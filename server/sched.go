@@ -681,25 +681,29 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
 	if err != nil {
-		if errors.Is(err, llm.ErrLoadRequiredFull) {
-			if !requireFull {
-				// No other models loaded, yet we still don't fit, so report an error
-				slog.Info("model is too large for system memory", "requireFull", requireFull)
-				s.activeLoading.Close()
-				s.activeLoading = nil
-				req.errCh <- err
-				return false
-			}
+		needsSpace := errors.Is(err, llm.ErrLoadRequiredFull)
+		if needsSpace && requireFull && req.sizing == nil {
 			return true
 		}
 
-		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
-		s.activeLoading.Close()
-		s.activeLoading = nil
-
+		// The MLX client captures its context at construction. A sized retry
+		// recomputes that window after eviction and needs a fresh client.
 		s.loadedMu.Lock()
+		active := s.activeLoading
+		s.activeLoading = nil
 		loadedCount := len(s.loaded)
 		s.loadedMu.Unlock()
+		if active != nil {
+			active.Close()
+		}
+		if needsSpace {
+			if !requireFull {
+				req.errCh <- err
+			}
+			return requireFull
+		}
+
+		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
 		otherLoaded := loadedCount > 0
 		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
 			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, numParallel, completion, systemInfo, loadGpus, launchOpts); ok {

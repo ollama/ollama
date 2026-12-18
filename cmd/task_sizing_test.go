@@ -25,7 +25,9 @@ func TestTaskRunPickerCatalog(t *testing.T) {
 			json.NewEncoder(w).Encode(api.UserResponse{Name: "tester"})
 		case "/api/tags":
 			tags.Add(1)
-			json.NewEncoder(w).Encode(api.ListResponse{Models: []api.ListModelResponse{{Name: "installed:latest"}}})
+			json.NewEncoder(w).Encode(api.ListResponse{Models: []api.ListModelResponse{
+				{Name: "installed:latest"}, {Name: "cached:latest", RemoteModel: "remote"},
+			}})
 		default:
 			t.Errorf("unexpected startup request %s", r.URL.Path)
 			http.NotFound(w, r)

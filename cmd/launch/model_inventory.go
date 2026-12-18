@@ -262,7 +262,7 @@ func resolveLaunchModels(names []string, models []LaunchModel) ([]LaunchModel, b
 func launchModelFromListResponse(model api.ListModelResponse) LaunchModel {
 	return LaunchModel{
 		Name:            model.Name,
-		Remote:          model.RemoteModel != "",
+		Remote:          model.RemoteModel != "" || model.RemoteHost != "",
 		RemoteModel:     model.RemoteModel,
 		ToolCapable:     slices.Contains(model.Capabilities, modelpkg.CapabilityTools),
 		Capabilities:    append([]modelpkg.Capability(nil), model.Capabilities...),

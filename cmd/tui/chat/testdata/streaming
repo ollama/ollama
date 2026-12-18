@@ -72,14 +72,18 @@ class Model(BaseHTTPRequestHandler):
                       "recommendations": [{"model": "other-local"},
                                           {"model": "other:cloud", "context_length": 32768, "max_output_tokens": 4096}]})
             elif self.path == "/api/tags":
-                send({"models": [{"name": self.server.pulled}] if self.server.pulled else []})
+                installed = "gemma4:e4b" if self.server.sizing == "collision" else self.server.pulled
+                send({"models": [{"name": installed}] if installed else []})
             elif self.path == "/api/pull":
                 self.server.pulled = body.get("model") or body["name"]
                 send({"status": "success"})
             elif self.path == "/api/status":
                 send({"cloud": {"disabled": True}})
             elif self.path == "/api/show":
-                send({"capabilities": ["completion", "tools"], "details": {"context_length": 262144}})
+                info = {"capabilities": ["completion", "tools"], "details": {"context_length": 262144}}
+                if self.server.sizing == "remote":
+                    info.update(remote_model="other", remote_host="https://example.invalid")
+                send(info)
             elif self.path == "/api/ps":
                 send({"models": [{"name": "gemma4:e4b-it-q4_K_M", "context_length": 65536}]})
             elif self.path == "/api/chat":
@@ -1068,6 +1072,20 @@ def run(server, root, binary, screens, compaction_only):
         for req in server.sized_requests:
             assert req["model"] == server.pulled, req
             assert req.get("use_recommended_context") and "num_ctx" not in (req.get("options") or {}), req
+
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run"]) + "; sleep 10")
+        screen("57-local-tag", "▸ gemma4:e4b", "Recommended for this computer", editor=False)
+        server.sizing = "remote"
+        tm("send-keys", "Enter")
+        screen("57-changed-tag", "now points to a remote model", editor=False, absent=("Message Ollama",))
+        assert len(server.sized_requests) == 2, server.sized_requests
+
+        server.sizing, server.pulled = "collision", None
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run"]))
+        screen("58-collision", "▸ gemma4:e4b-it-q4_K_M", "Recommended for this computer", "More", editor=False)
+        tm("send-keys", "Enter")
+        screen("58-confirm-tag", "Download gemma4:e4b-it-q4_K_M?", editor=False)
+        assert not server.pulled
     finally:
         request_tool.set()
         finish_preview.set()

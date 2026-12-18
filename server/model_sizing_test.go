@@ -15,6 +15,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
@@ -294,6 +295,32 @@ func TestRunSizingLoopback(t *testing.T) {
 		ModelFormat: manifest.FormatGGUF, Capabilities: []string{"completion"},
 	}, map[string]any{"general.architecture": "llama", "llama.context_length": uint32(131072)}, params)
 	checkOverride(32768)
+}
+
+func TestRunSizingMLXEviction(t *testing.T) {
+	sizingDefaults(t)
+	host := sizingHost(128)
+	gpus := []ml.DeviceInfo{sizingDevice("Metal", 128)}
+	pick := sizeRunModel(gpus, host, true)
+	m := &Model{ShortName: pick.Model}
+	m.Config.ModelFormat = manifest.FormatSafetensors
+	m.Config.Capabilities = []string{"completion"}
+	req := &LlmRequest{ctx: t.Context(), model: m, opts: api.DefaultOptions(), numCtxAuto: true, sizing: pick, errCh: make(chan error, 1)}
+	gpus[0].FreeMemory = 8 * format.GibiByte
+	req.opts.NumCtx = pick.loadContext(gpus, host)
+	s := InitScheduler(t.Context())
+	client := &mockLlm{modelPath: pick.Model, contextLength: req.opts.NumCtx, loadErr: llm.ErrLoadRequiredFull}
+	s.activeLoading = client
+	if !s.load(req, host, gpus, true) {
+		t.Fatal("expected eviction")
+	}
+	gpus[0].FreeMemory = gpus[0].TotalMemory
+	if got := pick.loadContext(gpus, host); got != 256<<10 || got == client.ContextLength() {
+		t.Fatalf("expected a larger window after eviction, got %d", got)
+	}
+	if s.activeLoading != nil || !client.closeCalled.Load() {
+		t.Fatal("retry would reuse the MLX client with its pre-eviction context")
+	}
 }
 
 func TestRunSizingRunnerReuse(t *testing.T) {

@@ -151,7 +151,7 @@ func (inv modelInventory) items(cmd string, cloudEnabled bool, pick *api.LocalMo
 	}
 	if inv.list != nil {
 		for _, m := range inv.list.Models {
-			add(m.Name, m.Details.ParameterSize, m.RemoteHost != "" || modelref.HasExplicitCloudSource(m.Name))
+			add(m.Name, m.Details.ParameterSize, m.RemoteHost != "" || m.RemoteModel != "" || modelref.HasExplicitCloudSource(m.Name))
 		}
 	}
 	if cloudEnabled && cmd != "/load" {

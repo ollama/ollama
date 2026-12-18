@@ -28,6 +28,25 @@ func TestSelectorModelLabel(t *testing.T) {
 	if got := next.(selectorModel).selected; got != tag {
 		t.Errorf("selected %q, want %q", got, tag)
 	}
+
+	m.SetItems(append(rows, SelectItem{Name: label}), tag)
+	for _, view := range []string{m.View(), m.RenderCompactContent(4)} {
+		if !strings.Contains(view, tag) || strings.Count(view, label) != 2 {
+			t.Errorf("colliding models need distinct tags in %q", view)
+		}
+	}
+	if row, ok := m.SelectedItem(); !ok || row.Name != tag {
+		t.Errorf("refresh changed the selection to %+v", row)
+	}
+	for _, pair := range [][]SelectItem{
+		{{Name: tag, Label: label}, {Name: label}},
+		{{Name: label}, {Name: tag, Label: label}},
+	} {
+		filtered := NewModelSelectorModel("Select", pair, "", label)
+		if row, ok := filtered.SelectedItem(); !ok || row.Name != label {
+			t.Errorf("exact tag search selected %+v from %+v", row, pair)
+		}
+	}
 }
 
 func items(names ...string) []SelectItem {

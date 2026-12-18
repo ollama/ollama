@@ -5,11 +5,78 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/ollama/ollama/api"
 )
+
+func TestPickRunModelInstalledTag(t *testing.T) {
+	const tag = "gemma4:e4b-it-q4_K_M"
+	for _, tc := range []struct {
+		name, installed, remote string
+		disabled                bool
+	}{
+		{"different case", strings.ToLower(tag), "", false},
+		{"remote alias", tag, "remote-model", false},
+		{"remote alias offline", strings.ToLower(tag), "remote-model", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setLaunchTestHome(t, t.TempDir())
+			withLauncherHooks(t)
+			var tags atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/tags":
+					tags.Add(1)
+					json.NewEncoder(w).Encode(api.ListResponse{Models: []api.ListModelResponse{
+						{Name: tc.installed, RemoteModel: tc.remote}, {Name: "other:latest"},
+					}})
+				case "/api/status":
+					json.NewEncoder(w).Encode(map[string]any{"cloud": map[string]bool{"disabled": tc.disabled}})
+				case "/api/experimental/run-picker":
+					json.NewEncoder(w).Encode(api.RunPickerResponse{
+						Local:           &api.LocalModelRecommendation{Model: tag, ContextLength: 128 << 10},
+						Recommendations: []api.ModelRecommendation{{Model: tag}, {Model: "other"}},
+					})
+				case "/api/show":
+					json.NewEncoder(w).Encode(api.ShowResponse{})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			DefaultSingleSelectorWithUpdates = nil
+			DefaultSingleSelector = func(_ string, items []SelectionItem, _ string) (string, error) {
+				var matches []SelectionItem
+				for _, item := range items {
+					if strings.EqualFold(item.Name, tag) {
+						matches = append(matches, item)
+					}
+				}
+				if tc.remote != "" {
+					if tc.disabled && len(matches) > 0 {
+						t.Fatalf("cloud disabled but remote alias visible: %+v", items)
+					}
+					if !tc.disabled && (len(matches) != 1 || matches[0].Recommended || matches[0].Label != "") {
+						t.Fatalf("remote alias presented as local: %+v", items)
+					}
+					return "other", nil
+				}
+				if len(matches) != 1 || matches[0].Name != tc.installed || matches[0].Description != "Recommended for this computer" {
+					t.Fatalf("expected one installed recommendation: %+v", items)
+				}
+				return matches[0].Name, nil
+			}
+			selected, picker, err := PickRunModel(t.Context())
+			if err != nil || tags.Load() != 1 || (picker.Local != nil) != (tc.remote == "") {
+				t.Fatalf("selected %q, pick %+v, %d inventory calls, error %v", selected, picker.Local, tags.Load(), err)
+			}
+		})
+	}
+}
 
 func TestPickRunModel(t *testing.T) {
 	const tag = "gemma4:e4b-it-q4_K_M"
