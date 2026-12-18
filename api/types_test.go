@@ -1206,6 +1206,27 @@ func TestToolSchemaKeepsUnmodeledKeywords(t *testing.T) {
 	assert.Contains(t, string(out), `"default":9007199254740993`)
 }
 
+func TestToolSchemaNumberPrecision(t *testing.T) {
+	const input = `{
+		"type":"object",
+		"$defs":{"id":{"const":9007199254740993}},
+		"properties":{
+			"id":{"type":"integer","enum":[9007199254740993],"default":9007199254740993},
+			"prices":{"type":"array","items":{"multipleOf":0.1234567890123456789}}
+		}
+	}`
+	var params ToolFunctionParameters
+	require.NoError(t, json.Unmarshal([]byte(input), &params))
+
+	data, err := json.Marshal(params)
+	require.NoError(t, err)
+	// JSONEq decodes numbers as float64 and would miss the rounding we're testing.
+	assert.Contains(t, string(data), `"const":9007199254740993`)
+	assert.Contains(t, string(data), `"enum":[9007199254740993]`)
+	assert.Contains(t, string(data), `"default":9007199254740993`)
+	assert.Contains(t, string(data), `"multipleOf":0.1234567890123456789`)
+}
+
 func TestToolPropertyExtraMarshalling(t *testing.T) {
 	t.Run("no extra keys marshals as before", func(t *testing.T) {
 		data, err := json.Marshal(ToolProperty{Type: PropertyType{"string"}, Description: "d"})

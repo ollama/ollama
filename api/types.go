@@ -442,6 +442,8 @@ func (t *ToolPropertiesMap) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, t.om)
 }
 
+// ToolProperty describes a tool parameter. JSON numbers in Items, Enum and
+// Extra decode as json.Number to preserve their precision.
 type ToolProperty struct {
 	AnyOf       []ToolProperty     `json:"anyOf,omitempty"`
 	Type        PropertyType       `json:"type,omitempty"`
@@ -459,7 +461,7 @@ var toolPropertyKeys = []string{"anyOf", "type", "items", "description", "enum",
 func (tp *ToolProperty) UnmarshalJSON(data []byte) error {
 	type plain ToolProperty
 	var p plain
-	if err := json.Unmarshal(data, &p); err != nil {
+	if err := decodeSchemaValue(data, &p); err != nil {
 		return err
 	}
 	extra, err := unmodeledSchemaKeys(data, toolPropertyKeys)
@@ -521,6 +523,8 @@ func mapToTypeScriptType(jsonType string) string {
 	}
 }
 
+// ToolFunctionParameters describes the input schema for a tool. JSON numbers
+// in Defs, Items and Extra decode as json.Number.
 type ToolFunctionParameters struct {
 	Type       string             `json:"type"`
 	Defs       any                `json:"$defs,omitempty"`
@@ -536,7 +540,7 @@ var toolFunctionParametersKeys = []string{"type", "$defs", "items", "required", 
 func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 	type plain ToolFunctionParameters
 	var p plain
-	if err := json.Unmarshal(data, &p); err != nil {
+	if err := decodeSchemaValue(data, &p); err != nil {
 		return err
 	}
 	extra, err := unmodeledSchemaKeys(data, toolFunctionParametersKeys)
@@ -551,6 +555,12 @@ func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
 	type plain ToolFunctionParameters
 	return marshalWithExtra(plain(t), t.Extra, toolFunctionParametersKeys)
+}
+
+func decodeSchemaValue(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(dst)
 }
 
 // TODO(jberg5): once go.mod is on Go 1.27, replace isModeledKey,
@@ -570,10 +580,8 @@ func unmodeledSchemaKeys(data []byte, known []string) (map[string]any, error) {
 		if isModeledKey(k, known) {
 			continue
 		}
-		dec := json.NewDecoder(bytes.NewReader(v))
-		dec.UseNumber()
 		var val any
-		if err := dec.Decode(&val); err != nil {
+		if err := decodeSchemaValue(v, &val); err != nil {
 			return nil, err
 		}
 		if extra == nil {
