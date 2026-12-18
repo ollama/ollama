@@ -133,7 +133,7 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 	workingDir := s.currentWorkingDir()
 	plans := make([]toolCallPlan, 0, len(calls))
 	prompted := make([]bool, len(calls))
-	approvalReq := ApprovalRequest{RunID: runID, WorkingDir: workingDir, Task: latestUserMessageContent(opts.NewMessages)}
+	approvalReq := ApprovalRequest{RunID: runID, WorkingDir: workingDir, Task: taskContent(opts.NewMessages)}
 	if approvalReq.Task == "" {
 		approvalReq.Task = latestUserMessageContent(messages)
 	}

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,7 +21,11 @@ const (
 	maxBashOutputBytes = 60_000
 )
 
-type Bash struct{}
+type Bash struct {
+	// Timeout is how long a command may run: 3 minutes if it's 0, and as
+	// long as it takes if it's less than 0.
+	Timeout time.Duration
+}
 
 func (b *Bash) Name() string {
 	return shellToolName()
@@ -74,8 +79,11 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if err := rejectUnsafeShellCommand(command); err != nil {
 		return agent.ToolResult{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, bashTimeout)
-	defer cancel()
+	if timeout := cmp.Or(b.Timeout, bashTimeout); timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	cmd := newBashCommand(ctx, command)
 	cmd.WaitDelay = bashWaitDelay

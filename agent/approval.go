@@ -270,6 +270,17 @@ func cloneApprovalScopes(src map[string]bool) map[string]bool {
 	return dst
 }
 
+// taskContent is what the user asked for in a run's messages, including ones sent while it worked.
+func taskContent(messages []api.Message) string {
+	var asked []string
+	for _, msg := range messages {
+		if msg.Role == "user" && msg.Content != "" {
+			asked = append(asked, msg.Content)
+		}
+	}
+	return strings.Join(asked, "\n\n")
+}
+
 func latestUserMessageContent(messages []api.Message) string {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role == "user" {

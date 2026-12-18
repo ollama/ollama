@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +33,10 @@ type Session struct {
 	WorkingDir       string
 	Compactor        Compactor
 	SupportsImages   bool
+	// Interject returns messages the user sent since the run started, given the
+	// conversation so far. It is called between model rounds, and before the run
+	// finishes, which carries on if there are any.
+	Interject func(messages []api.Message) []api.Message
 }
 
 type RunOptions struct {
@@ -278,7 +283,33 @@ func (s *Session) PromptBudget(opts RunOptions) PromptBudget {
 	return NewPromptBudget(s.Compactor.ContextWindowTokens(opts.Options), ResolveCompactionThreshold(s.Compactor.Threshold()), opts.SystemPrompt, s.availableTools(), opts.Format)
 }
 
+// interject adds messages the user sent during the run, and reports whether there were any.
+func (r *run) interject(answered bool) bool {
+	if r.session.Interject == nil {
+		return false
+	}
+	added := r.session.Interject(r.messages)
+	if len(added) == 0 {
+		return false
+	}
+	r.turnStart = len(r.messages)
+	for _, msg := range added {
+		r.messages = append(r.messages, sanitizeMessageForRun(msg))
+	}
+	// Work still under way is for the earlier messages too.
+	if answered {
+		r.opts.NewMessages = added
+	} else {
+		r.opts.NewMessages = append(slices.Clip(r.opts.NewMessages), added...)
+	}
+	r.toolRounds = 0
+	return true
+}
+
 func (r *run) runModelStep(ctx context.Context) error {
+	if r.toolRounds > 0 {
+		r.interject(false)
+	}
 	opts := r.opts
 	meta := newEventMetadata(r.runID, opts)
 
@@ -415,6 +446,11 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 	if r.toolBatch == nil {
 		if r.canceled {
 			r.finishCanceled()
+			return nil
+		}
+		if r.interject(true) {
+			r.assistant = api.Message{}
+			r.phase = runPhaseModel
 			return nil
 		}
 		r.finishDone()

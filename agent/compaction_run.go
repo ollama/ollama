@@ -195,7 +195,7 @@ func (r *run) recoverContext(ctx context.Context, partial bool) bool {
 	if !partial && r.toolRounds == 0 {
 		history, turn = r.messages[:r.turnStart], r.messages[r.turnStart:]
 	} else {
-		task := latestUserMessageContent(r.opts.NewMessages)
+		task := taskContent(r.opts.NewMessages)
 		instruction := "Continue the current task from the summary. Do not repeat completed actions."
 		if partial {
 			instruction += " Continue from the last response without repeating text."
