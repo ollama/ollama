@@ -1294,10 +1294,14 @@ func countContentBlock(block ContentBlock) int {
 	if block.Thinking != nil {
 		total += len(*block.Thinking)
 	}
-	if block.Type == "tool_use" || block.Type == "tool_result" {
+	switch block.Type {
+	case "tool_use", "tool_result", "server_tool_use":
 		if data, err := json.Marshal(block); err == nil {
 			total += len(data)
 		}
+	case "web_search_tool_result":
+		// Count the text sent to the model, excluding encrypted search content.
+		total += len(formatWebSearchToolResultContent(block.Content))
 	}
 	return total
 }
