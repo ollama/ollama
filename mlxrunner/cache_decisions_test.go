@@ -62,13 +62,15 @@ func TestCacheEvictionKeepsSparseSlotIndex(t *testing.T) {
 }
 
 func TestIdleReleaseDecisionDoesNotRecheckDisk(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	c := evictionTestCache(time.Time{})
 	c.root.children = c.root.children[1:]
 	file := filepath.Join(t.TempDir(), "saved.kv")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p := testRunnerCheckpoints(t.TempDir())
+	p := testRunnerCheckpoints(cacheManifest, t.TempDir())
 	p.idleAge = 0
 	tip := c.activePath[len(c.activePath)-1]
 	p.pending = append(p.pending, &pendingCheckpoint{cache: c, epoch: c.epoch, tip: tip, end: tip.endOffset, saved: file, store: &checkpointCache{}})
@@ -89,6 +91,8 @@ func TestIdleReleaseDecisionDoesNotRecheckDisk(t *testing.T) {
 }
 
 func TestSavedVictimsPreferLessReusableHistory(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, shorter := range []int{0, 4, 12} {
 		t.Run(fmt.Sprintf("other_match=%d", shorter), func(t *testing.T) {
 			incoming := evictionTestCache(time.Unix(1, 0))
@@ -98,7 +102,7 @@ func TestSavedVictimsPreferLessReusableHistory(t *testing.T) {
 			if err := os.WriteFile(file, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			p := testRunnerCheckpoints(t.TempDir())
+			p := testRunnerCheckpoints(cacheManifest, t.TempDir())
 			p.pending = append(p.pending, &pendingCheckpoint{cache: incoming, tip: incoming.activePath[1], epoch: incoming.epoch, saved: file, store: &checkpointCache{}})
 			preferred := make(map[*trieNode]int)
 			for _, item := range []struct {
@@ -123,6 +127,8 @@ func TestSavedVictimsPreferLessReusableHistory(t *testing.T) {
 }
 
 func TestSavedSlotRequiresOnePath(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, history := range []string{"saved", "sibling", "longer"} {
 		t.Run(history, func(t *testing.T) {
 			c := newPrefixCache(nil)
@@ -139,7 +145,7 @@ func TestSavedSlotRequiresOnePath(t *testing.T) {
 			if err := os.WriteFile(file, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			p := testRunnerCheckpoints(t.TempDir())
+			p := testRunnerCheckpoints(cacheManifest, t.TempDir())
 			p.pending = []*pendingCheckpoint{{cache: c, tip: tip, saved: file, store: &checkpointCache{}}}
 			if got := p.canRelease(c); got != (history == "saved") {
 				t.Fatalf("whole-slot release = %v for %s history", got, history)
@@ -286,9 +292,11 @@ func TestCheckpointCompletionRequiresLocalReadiness(t *testing.T) {
 }
 
 func TestCheckpointLayoutSeparatesStores(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		p := testRunnerCheckpoints(root)
+		p := testRunnerCheckpoints(cacheManifest, root)
 		defer p.close()
 		c := newPrefixCache([]cache.Cache{cache.NewKVCache()})
 		defer c.close()
