@@ -142,7 +142,8 @@ Ollama supports GPU acceleration on Apple devices via the Metal API.
 
 Additional GPU support on Windows and Linux is provided via
 [Vulkan](https://www.vulkan.org/). Vulkan is enabled by default when the
-backend is installed. On Windows most GPU vendors drivers come
+backend is installed, and it is the default and supported backend for Intel
+GPUs (both integrated and discrete). On Windows most GPU vendors drivers come
 bundled with Vulkan support and require no additional setup steps. Most Linux
 distributions require installing additional components, and you may have
 multiple options for Vulkan drivers between Mesa and GPU Vendor specific packages
@@ -174,3 +175,18 @@ On mixed iGPU/dGPU systems where the Vulkan iGPU is unstable, keep Vulkan
 enabled and set `GGML_VK_VISIBLE_DEVICES` to the discrete GPU index. For
 example, use `GGML_VK_VISIBLE_DEVICES=1` when `Vulkan1` is the discrete
 GPU.
+
+### Intel Integrated GPUs
+
+Intel integrated GPUs are supported through Vulkan, and eligible systems
+work out of the box with no additional configuration.
+
+Integrated GPUs are disabled by default on Vulkan. Intel integrated GPUs are
+enabled automatically when all of the following are true:
+
+- The Intel graphics driver supports the `VK_INTEL_device_info` Vulkan extension
+  and reports a Meteor Lake (Intel Core Ultra Series 1) or newer GPU
+- No discrete GPU is present
+
+Set `OLLAMA_IGPU_ENABLE=1` to always enable integrated GPUs, or
+`OLLAMA_IGPU_ENABLE=0` to always disable them.
