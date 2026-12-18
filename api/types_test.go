@@ -305,6 +305,19 @@ func TestMainGPUFormatParams(t *testing.T) {
 	assert.Equal(t, int64(0), resp["main_gpu"])
 }
 
+func TestFloatFormatParams(t *testing.T) {
+	for _, value := range []string{"NaN", "+Inf", "-Inf", "Infinity"} {
+		t.Run(value, func(t *testing.T) {
+			_, err := FormatParams(map[string][]string{"temperature": {value}})
+			require.ErrorContains(t, err, "invalid float value")
+		})
+	}
+
+	params, err := FormatParams(map[string][]string{"temperature": {"0.75"}})
+	require.NoError(t, err)
+	assert.Equal(t, float32(0.75), params["temperature"])
+}
+
 func TestMessage_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
 		input    string
