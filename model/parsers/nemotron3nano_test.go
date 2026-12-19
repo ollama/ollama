@@ -596,11 +596,11 @@ func TestNemotron3NanoParserToolMarkupStreaming(t *testing.T) {
 		},
 		{
 			name:             "close tags in parameter value",
-			input:            "Plan.</think><tool_call>\n<function=echo>\n<parameter=text>a </tool_call> </parameter> </function> b</parameter>\n</function>\n</tool_call>",
+			input:            "Plan.</think><tool_call>\n<function=echo>\n<parameter=text>a </parameter> </function> b</parameter>\n</function>\n</tool_call>",
 			expectedThinking: "Plan.",
 			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
 				Name:      "echo",
-				Arguments: testArgs(map[string]any{"text": "a </tool_call> </parameter> </function> b"}),
+				Arguments: testArgs(map[string]any{"text": "a </parameter> </function> b"}),
 			}}},
 		},
 	}

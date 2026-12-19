@@ -73,20 +73,7 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 				events = append(events, qwenEventContent{content: p.acc.String()})
 			}
 		case qwenParserState_CollectingToolContent:
-			acc := p.acc.String()
-			if i := strings.Index(acc, toolCloseTag); i >= 0 && strings.Contains(acc[:i], "<function=") {
-				rest := strings.TrimLeftFunc(acc[i+len(toolCloseTag):], unicode.IsSpace)
-				events = append(events,
-					qwenEventRawToolCall{
-						raw:         acc[:i],
-						spaceBefore: p.callSpace,
-						spaceAfter:  acc[i+len(toolCloseTag) : len(acc)-len(rest)],
-					},
-					qwenEventContent{content: rest},
-				)
-			} else {
-				events = append(events, qwenEventContent{content: toolOpenTag + acc})
-			}
+			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
 		}
 		p.acc.Reset()
 		p.state = qwenParserState_LookingForToolStart
@@ -224,20 +211,20 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 			return events, false
 		}
 	case qwenParserState_CollectingToolContent:
-		if closeIdx := findQwenToolClose(p.acc.String()); closeIdx >= 0 {
-			before := p.acc.String()[:closeIdx]
-			rest := p.acc.String()[closeIdx+len(toolCloseTag):]
+		if strings.Contains(p.acc.String(), toolCloseTag) {
+			split := strings.SplitN(p.acc.String(), toolCloseTag, 2)
+			before := split[0]
 			if len(before) == 0 {
 				slog.Warn("qwen tool call closing tag found but no content before it")
 			}
 			// remove any whitespace between the tool call and any content after it
-			after := strings.TrimLeftFunc(rest, unicode.IsSpace)
+			after := strings.TrimLeftFunc(split[1], unicode.IsSpace)
 			p.acc.Reset()
 			p.acc.WriteString(after)
 			events = append(events, qwenEventRawToolCall{
 				raw:         before,
 				spaceBefore: p.callSpace,
-				spaceAfter:  rest[:len(rest)-len(after)],
+				spaceAfter:  split[1][:len(split[1])-len(after)],
 			})
 			p.state = qwenParserState_LookingForToolStart
 			return events, true
@@ -262,30 +249,6 @@ type XMLFunctionCall struct {
 type XMLParameter struct {
 	Name  string `xml:"name,attr"`
 	Value string `xml:",chardata"`
-}
-
-// findQwenToolClose returns the first </tool_call> that closes a function. A
-// literal </tool_call> inside a parameter value is skipped.
-func findQwenToolClose(s string) int {
-	first := -1
-	from := 0
-	for {
-		i := strings.Index(s[from:], toolCloseTag)
-		if i < 0 {
-			if !strings.Contains(s, "<function=") {
-				return first
-			}
-			return -1
-		}
-		i += from
-		if first < 0 {
-			first = i
-		}
-		if strings.HasSuffix(strings.TrimRightFunc(s[:i], unicode.IsSpace), "</function>") {
-			return i
-		}
-		from = i + len(toolCloseTag)
-	}
 }
 
 // parseToolCall parses a raw tool call string into an api.ToolCall.

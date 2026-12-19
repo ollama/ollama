@@ -399,14 +399,14 @@ func TestQwenToolParser(t *testing.T) {
 			}},
 		},
 		{
-			name: "literal parameter and tool close tags in string parameter",
+			name: "literal parameter close tag in string parameter",
 			tools: []api.Tool{tool("write", map[string]api.ToolProperty{
 				"content": {Type: api.PropertyType{"string"}},
 			})},
-			rawToolCall: `<function=write><parameter=content>a </parameter> b </tool_call> c</parameter></function>`,
+			rawToolCall: `<function=write><parameter=content>a </parameter> b c</parameter></function>`,
 			wantToolCall: api.ToolCall{Function: api.ToolCallFunction{
 				Name:      "write",
-				Arguments: testArgs(map[string]any{"content": `a </parameter> b </tool_call> c`}),
+				Arguments: testArgs(map[string]any{"content": `a </parameter> b c`}),
 			}},
 		},
 		{
@@ -633,14 +633,6 @@ func TestQwen3CoderParserToolMarkupInText(t *testing.T) {
 			wantContent: "Plan. The <tool_call> tag opens a call and </tool_call> closes it.",
 		},
 		{
-			name:  "tool close tag in parameter value",
-			input: `<tool_call><function=echo><parameter=text>a </tool_call> b</parameter></function></tool_call>`,
-			wantCalls: []api.ToolCall{{Function: api.ToolCallFunction{
-				Name:      "echo",
-				Arguments: testArgs(map[string]any{"text": "a </tool_call> b"}),
-			}}},
-		},
-		{
 			name:  "parameter close tag in parameter value",
 			input: `<tool_call><function=echo><parameter=text>a </parameter> b</parameter></function></tool_call>`,
 			wantCalls: []api.ToolCall{{Function: api.ToolCallFunction{
@@ -654,6 +646,15 @@ func TestQwen3CoderParserToolMarkupInText(t *testing.T) {
 			wantCalls: []api.ToolCall{{Function: api.ToolCallFunction{
 				Name:      "echo",
 				Arguments: testArgs(map[string]any{"text": "a </function> b"}),
+			}}},
+		},
+		{
+			name:        "tool tags mentioned in content before a call",
+			input:       "The <tool_call> tag ends with </tool_call>. <tool_call><function=echo><parameter=text>hi</parameter></function></tool_call>",
+			wantContent: "The <tool_call> tag ends with </tool_call>.",
+			wantCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "echo",
+				Arguments: testArgs(map[string]any{"text": "hi"}),
 			}}},
 		},
 	}
