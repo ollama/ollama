@@ -1186,8 +1186,10 @@ func TestSchedNeedsReloadUsesEffectiveExplicitContext(t *testing.T) {
 
 	require.False(t, runner.needsReload(ctx, req))
 
+	// A smaller explicit num_ctx (1024 <= 2048) is subsumed by the already-loaded
+	// runner's KV cache and no longer triggers a destructive reload.
 	req.opts.NumCtx = 1024
-	require.True(t, runner.needsReload(ctx, req))
+	require.False(t, runner.needsReload(ctx, req))
 }
 
 func TestSchedNeedsReloadIgnoresAutomaticNumBatchDerivation(t *testing.T) {
@@ -2520,4 +2522,56 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
+}
+
+func TestNeedsReloadSubsumedNumCtx(t *testing.T) {
+	ctx := t.Context()
+	m := &Model{Name: "qwen2.5-coder:7b", ModelPath: "/fake/qwen"}
+	opts := api.DefaultOptions()
+	opts.NumCtx = 8192
+
+	runner := &runnerRef{
+		modelPath:    "/fake/qwen",
+		llama:        &mockLlm{},
+		Options:      &opts,
+		trainContext: 32768,
+		contextShift: true,
+	}
+	runner.model.Store(m)
+
+	shiftTrue := true
+
+	// Smaller num_ctx should reuse the loaded runner without destructive reload.
+	reqSmallOpts := api.DefaultOptions()
+	reqSmallOpts.NumCtx = 2048
+	reqSmall := &LlmRequest{
+		model:        m,
+		opts:         reqSmallOpts,
+		contextShift: true,
+		shift:        &shiftTrue,
+	}
+	require.False(t, runner.needsReload(ctx, reqSmall), "smaller num_ctx should reuse existing runner")
+
+	// Larger num_ctx must still trigger a reload.
+	reqLargeOpts := api.DefaultOptions()
+	reqLargeOpts.NumCtx = 16384
+	reqLarge := &LlmRequest{
+		model:        m,
+		opts:         reqLargeOpts,
+		contextShift: true,
+		shift:        &shiftTrue,
+	}
+	require.True(t, runner.needsReload(ctx, reqLarge), "larger num_ctx must trigger reload")
+
+	// Different non-NumCtx option must still trigger a reload.
+	reqBatchOpts := api.DefaultOptions()
+	reqBatchOpts.NumCtx = 2048
+	reqBatchOpts.NumBatch = opts.NumBatch * 2
+	reqBatch := &LlmRequest{
+		model:        m,
+		opts:         reqBatchOpts,
+		contextShift: true,
+		shift:        &shiftTrue,
+	}
+	require.True(t, runner.needsReload(ctx, reqBatch), "changed NumBatch must trigger reload")
 }
