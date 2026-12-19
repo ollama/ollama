@@ -7,6 +7,10 @@ import (
 	"strings"
 )
 
+// maxTekkenSpecialTokens bounds default_num_special_tokens; Mistral's
+// tokenizers reserve 1,000.
+const maxTekkenSpecialTokens = 1 << 16
+
 // LoadTekken loads a Mistral tekken.json tokenizer: byte-pair ranks whose
 // order is also the merge order, preceded in ID space by the special tokens.
 // Token ID i < numSpecial is special token i; ID numSpecial + r is rank r.
@@ -37,7 +41,9 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 	}
 	numSpecial := cfg.NumSpecialTokens
 	numRanks := size - numSpecial
-	if numSpecial < len(src.SpecialTokens) || numRanks <= 0 || numRanks > len(src.Vocab) {
+	// The vocabulary list bounds the ranks; this bounds the special IDs, so a
+	// config field cannot size the tables on its own.
+	if numSpecial < len(src.SpecialTokens) || numSpecial > maxTekkenSpecialTokens || numRanks <= 0 || numRanks > len(src.Vocab) {
 		return nil, fmt.Errorf("tekken.json: invalid vocabulary size %d with %d special tokens and %d ranks", size, numSpecial, len(src.Vocab))
 	}
 
@@ -122,8 +128,13 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 		}
 	}
 	initByteTokens(t)
-	t.vocab.BOS = t.specialTokens["<s>"]
-	t.vocab.EOS = []int32{t.specialTokens["</s>"]}
+	bos, okBOS := t.specialTokens["<s>"]
+	eos, okEOS := t.specialTokens["</s>"]
+	if !okBOS || !okEOS {
+		return nil, fmt.Errorf("tekken.json: special tokens lack <s> or </s>")
+	}
+	t.vocab.BOS = bos
+	t.vocab.EOS = []int32{eos}
 	if pad, ok := t.specialTokens["<pad>"]; ok {
 		t.vocab.PAD = pad
 	}
