@@ -19,6 +19,7 @@ import (
 
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/orderedmap"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -239,8 +240,14 @@ type ToolCallFunction struct {
 
 // ToolCallFunctionArguments holds tool call arguments in insertion order.
 type ToolCallFunctionArguments struct {
-	om *orderedmap.Map[string, any]
+	om    *orderedmap.Map[string, any]
+	order *argumentOrder
+	rawState
 }
+
+// Embedding this private alias lets internal renderers recover JSON number
+// spelling without changing Get, All, or the public Go method set.
+type rawState = toolargs.State
 
 // NewToolCallFunctionArguments creates a new empty ToolCallFunctionArguments.
 func NewToolCallFunctionArguments() ToolCallFunctionArguments {
@@ -261,9 +268,10 @@ func (t *ToolCallFunctionArguments) Set(key string, value any) {
 		return
 	}
 	if t.om == nil {
-		t.om = orderedmap.New[string, any]()
+		*t = NewToolCallFunctionArguments()
 	}
 	t.om.Set(key, value)
+	toolargs.Invalidate(&t.rawState, key)
 }
 
 // Len returns the number of arguments.
@@ -294,20 +302,31 @@ func (t *ToolCallFunctionArguments) String() string {
 	if t == nil || t.om == nil {
 		return "{}"
 	}
-	bts, _ := json.Marshal(t.om)
+	bts, _ := t.MarshalJSON()
 	return string(bts)
 }
 
 func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
-	t.om = orderedmap.New[string, any]()
-	return json.Unmarshal(data, t.om)
+	*t = NewToolCallFunctionArguments()
+	if err := t.decode(data); err != nil {
+		return err
+	}
+	state, err := toolargs.Decode(data)
+	if err != nil {
+		return err
+	}
+	t.rawState = state
+	return nil
 }
 
 func (t ToolCallFunctionArguments) MarshalJSON() ([]byte, error) {
 	if t.om == nil {
 		return []byte("{}"), nil
 	}
-	return json.Marshal(t.om)
+	if t.order == nil {
+		return json.Marshal(t.om)
+	}
+	return t.encode()
 }
 
 type Tool struct {

@@ -127,10 +127,19 @@ func (r *Runner) Prepare(request *request) (err error) {
 		}
 	}()
 
+	for _, seg := range request.Segments {
+		for _, id := range seg.Tokens {
+			if id < 0 || id >= r.Tokenizer.VocabSize() {
+				return fmt.Errorf("invalid prompt token %d", id)
+			}
+		}
+	}
+
 	var tokens []int32
 	var items []mediaItem
+	prompt := newPromptText(request.Prompt, request.Segments)
 	if len(request.Media) == 0 {
-		tokens = r.Tokenizer.Encode(request.Prompt, r.Tokenizer.AddBOS())
+		tokens = prompt.encode(r.Tokenizer, 0, len(request.Prompt), r.Tokenizer.AddBOS())
 	} else {
 		mm, ok := r.Model.(model.MediaModel)
 		if !ok {
@@ -140,7 +149,7 @@ func (r *Runner) Prepare(request *request) (err error) {
 			}
 			return fmt.Errorf("this model does not support %s input", kind)
 		}
-		prepared, bound, err := r.expandMedia(mm, request.Prompt, request.Media)
+		prepared, bound, err := r.expandMedia(mm, prompt, request.Media)
 		if err != nil {
 			return err
 		}
@@ -215,6 +224,39 @@ func (r *Runner) newPrefill(session *cacheSession, spec *speculationSession, med
 	return p
 }
 
+// chunkRows returns the row count of the chunk at absolute position, the
+// extent the step loop processes it in; zero once the plan has ended.
+func (p *prefillCursor) chunkRows(position int) int {
+	if plan := p.session.prefill; len(plan) > 0 {
+		i, atEnd := slices.BinarySearch(plan, position)
+		if atEnd {
+			i++
+		}
+		if i == len(plan) {
+			return 0
+		}
+		return plan[i] - position
+	}
+	end := len(p.session.inputs) - 1
+	return p.media.extendChunk(position, min(prefillChunkSize(), end-position), end)
+}
+
+// prefetchPLE pre-stages the n-gram embedding rows the chunk after this step's
+// will read: the stage starts once this step's forward has consumed its own
+// stage, and the next chunk's PLE layer adopts it instead of staging inline.
+func (p *prefillCursor) prefetchPLE(tokens []int32, n int) {
+	prefetcher, ok := p.r.Model.(model.PLEPrefetcher)
+	if !ok {
+		return
+	}
+	position := p.processed + n
+	next := p.chunkRows(p.position + n)
+	if next <= 0 || position+next > len(tokens) {
+		return
+	}
+	prefetcher.PrefetchPLE(tokens[:position], tokens[position:position+next])
+}
+
 func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 	tokens := p.session.remaining
 	if err := ctx.Err(); err != nil {
@@ -227,17 +269,7 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 	if len(tokens)-p.processed <= 1 {
 		return true, nil
 	}
-	var n int
-	if plan := p.session.prefill; len(plan) > 0 {
-		i, atEnd := slices.BinarySearch(plan, p.position)
-		if atEnd {
-			i++
-		}
-		n = plan[i] - p.position
-	} else {
-		chunk := min(prefillChunkSize(), len(tokens)-p.processed-1)
-		n = p.media.extendChunk(p.position, chunk, len(p.session.inputs)-1)
-	}
+	n := p.chunkRows(p.position)
 	var captureErr error
 	mlx.Scoped(func() {
 		chunkIDs := mlx.FromValues(tokens[p.processed:p.processed+n], 1, n)
@@ -256,6 +288,9 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 			}
 			return []*mlx.Array{auxHidden}
 		})
+		// Start the next chunk's PLE row reads here, not after the eval, so they
+		// overlap this chunk's GPU work instead of stalling the next forward.
+		p.prefetchPLE(tokens, n)
 		var state []*mlx.Array
 		for _, c := range p.session.caches {
 			if c != nil {
@@ -472,7 +507,18 @@ func (t *pipelinedDecoder) forward(token *mlx.Array) *mlx.Array {
 // is in flight before the previous tokens are synchronized.
 func (t *pipelinedDecoder) sample(logits *mlx.Array) sampler.Result {
 	next := t.r.Sampler.Sample([]int{t.slotID}, logits.Squeeze(1))
-	mlx.AsyncEval(next.Arrays()...)
+	mlx.Scoped(func() {
+		arrays := next.Arrays()
+		for _, layer := range t.caches {
+			if layer != nil {
+				arrays = append(arrays, layer.State()...)
+			}
+		}
+		// Evaluate persistent cache roots alongside the sample, as in
+		// batched decoding. Some models do not consume every cache root
+		// through their logits graph.
+		mlx.AsyncEval(arrays...)
+	})
 	t.scope.Attach(next.Arrays()...)
 	return next
 }

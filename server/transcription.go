@@ -391,6 +391,9 @@ func (s *Server) chat(ctx context.Context, req api.ChatRequest, fn func(api.Chat
 	}
 	c.Request.Header.Set("Content-Type", "application/json")
 	s.ChatHandler(c)
+	if err := c.GetError(cloudProxyCopyErrorKey); err != nil {
+		return err
+	}
 	return w.result()
 }
 

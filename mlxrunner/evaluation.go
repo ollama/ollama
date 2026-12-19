@@ -126,6 +126,7 @@ func (r *Runner) openEvaluation(slot *batchSlot, input *model.PreparedRequest, i
 		if len(cs) > 0 {
 			slot.scoreHidden = cache.NewHiddenCache()
 			slot.scoreCache = newPrefixCache(append(cs, slot.scoreHidden))
+			_, slot.scoreCache.alignPrefill = r.Model.(snapshotAlignedPrefill)
 			slot.scoreCache.limitBytes = r.snapshotLimit()
 		}
 	}
@@ -150,7 +151,12 @@ type evaluationState struct {
 }
 
 func (p *evaluationState) preparePrefill() {
-	p.session.schedulePrefillSnapshots(scoreSnapshots(len(p.input.Tokens), p.input.ScorePrefix))
+	if p.session.cache.alignPrefill {
+		// Use the existing prefill snapshot boundaries for scoring too.
+		p.session.scheduleGenerationSnapshots()
+	} else {
+		p.session.schedulePrefillSnapshots(scoreSnapshots(len(p.input.Tokens), p.input.ScorePrefix))
+	}
 	p.position = len(p.input.Tokens) - len(p.session.remaining)
 	p.cached = p.position
 	p.media.free(p.position)
@@ -169,7 +175,13 @@ func (p *evaluationState) step(ctx context.Context) (bool, error) {
 		return true, p.consume(out)
 	}
 	if p.position < len(p.input.Tokens) {
-		n := p.media.extendChunk(p.position, min(prefillChunkSize(), len(p.input.Tokens)-p.position), len(p.input.Tokens))
+		var n int
+		if p.session.cache.alignPrefill {
+			cursor := prefillCursor{session: p.session, media: p.media}
+			n = max(1, cursor.chunkRows(p.position))
+		} else {
+			n = p.media.extendChunk(p.position, min(prefillChunkSize(), len(p.input.Tokens)-p.position), len(p.input.Tokens))
+		}
 		mlx.Scoped(func() {
 			h, _ := p.r.Model.Forward(p.inputBatch(p.position, n), cache.Layers(p.session.caches[:len(p.session.caches)-1]))
 			p.hidden.Append(h)
@@ -282,9 +294,13 @@ func forwardBatch(slots []*batchSlot, length int) *batch.Batch {
 	return b
 }
 
+func (p *evaluationState) canBatchPrefill() bool {
+	return p.session != nil && len(p.session.prefill) == 0 && p.restore == nil && p.position < len(p.input.Tokens)
+}
+
 func (s *batchScheduler) cachedForwardSlots(first *batchSlot) ([]*batchSlot, int) {
 	p := first.evaluation.state
-	if p.session == nil || p.restore != nil || p.position == len(p.input.Tokens) {
+	if !p.canBatchPrefill() {
 		return nil, 0
 	}
 	slots := []*batchSlot{first}
@@ -294,7 +310,7 @@ func (s *batchScheduler) cachedForwardSlots(first *batchSlot) ([]*batchSlot, int
 			continue
 		}
 		other := slot.evaluation.state
-		if other.session == nil || other.restore != nil || other.position == len(other.input.Tokens) {
+		if !other.canBatchPrefill() {
 			continue
 		}
 		candidate := min(n, len(other.input.Tokens)-other.position, prefillChunkSize()/(len(slots)+1))

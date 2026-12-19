@@ -1,6 +1,8 @@
 package create
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +16,14 @@ import (
 // the HF-compatible tokenizer.json only under tokenizer-compat/.
 const qwen4CompatTokenizer = "tokenizer-compat/tokenizer.json"
 
-// qwen4CompatTokenizerFiles lists that tokenizer, at its publisher path, for a
-// Qwen4 MoE checkpoint without a root tokenizer.json. Other checkpoints get
-// nothing.
-func qwen4CompatTokenizerFiles(dir string, names []string) ([]string, error) {
+const (
+	qwen4NativeTokenizer      = "tiktoken.model"
+	qwen4NativeTokenizerLayer = "tiktoken.json"
+)
+
+// qwen4TokenizerFiles retains the compatibility tokenizer when supplied by
+// the checkpoint. Clef 2 only ships the native ranks file.
+func qwen4TokenizerFiles(dir string, names []string) ([]string, error) {
 	if slices.Contains(names, "tokenizer.json") {
 		return nil, nil
 	}
@@ -33,14 +39,36 @@ func qwen4CompatTokenizerFiles(dir string, names []string) ([]string, error) {
 	if cfg.Architecture() != "Qwen4MoeForConditionalGeneration" {
 		return nil, nil
 	}
-	info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(qwen4CompatTokenizer)))
+	for _, name := range []string{qwen4CompatTokenizer, qwen4NativeTokenizer} {
+		info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(name)))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("Qwen4 tokenizer %s must be a regular file", name)
+		}
+		return []string{name}, nil
+	}
+	return nil, fmt.Errorf("Qwen4 checkpoint without tokenizer.json requires %s or %s", qwen4CompatTokenizer, qwen4NativeTokenizer)
+}
+
+// Store native ranks in a JSON layer for the runtime while retaining the
+// publisher bytes verbatim inside the layer.
+func importQwen4NativeTokenizer(ctx context.Context, dir, prefix string, store BlobStore) (LayerInfo, error) {
+	ranks, err := os.ReadFile(filepath.Join(dir, qwen4NativeTokenizer))
 	if err != nil {
-		return nil, fmt.Errorf("Qwen4 checkpoint without tokenizer.json requires %s: %w", qwen4CompatTokenizer, err)
+		return LayerInfo{}, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("Qwen4 tokenizer %s must be a regular file", qwen4CompatTokenizer)
+	data, err := json.Marshal(struct {
+		Ranks []byte `json:"ranks"`
+	}{Ranks: ranks})
+	if err != nil {
+		return LayerInfo{}, err
 	}
-	return []string{qwen4CompatTokenizer}, nil
+	return store.WriteBlob(ReaderWithContext(ctx, bytes.NewReader(data)), mediaTypeImageJSON, prefix+qwen4NativeTokenizerLayer)
 }
 
 type qwen4ExpImportTransform struct{}
