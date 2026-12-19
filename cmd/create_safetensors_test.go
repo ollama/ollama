@@ -14,6 +14,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/ollama/ollama/create"
+	st "github.com/ollama/ollama/fs/safetensors"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/parser"
 	"github.com/ollama/ollama/types/model"
@@ -631,5 +632,269 @@ func TestCreateModelFromBaseReplacesDraftLayers(t *testing.T) {
 	}
 	if seen[baseLayers[0].Digest] != 1 || seen[baseLayers[5].Digest] != 1 {
 		t.Errorf("non-draft layers were not preserved")
+	}
+}
+
+func writeTestSafetensorsDir(t *testing.T, configJSON string, tensors []*st.TensorData) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(configJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(st.BuildPackedSafetensorsReader(tensors))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "model.safetensors"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func listBlobNames(t *testing.T) []string {
+	t.Helper()
+	blobsDir, err := manifest.BlobsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(blobsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	slices.Sort(names)
+	return names
+}
+
+func TestCreateModelPrunesReplacedBlobs(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	const cfgJSON = `{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3"}`
+	sharedWeights := make([]byte, 8*8*2)
+	oldWeights := make([]byte, 8*8*2)
+	oldWeights[0] = 1
+	newWeights := make([]byte, 8*8*2)
+	newWeights[0] = 2
+
+	dir1 := writeTestSafetensorsDir(t, cfgJSON, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, oldWeights),
+		st.NewTensorDataFromBytes("lm_head.weight", "BF16", []int32{8, 8}, sharedWeights),
+	})
+	dir2 := writeTestSafetensorsDir(t, cfgJSON, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, newWeights),
+		st.NewTensorDataFromBytes("lm_head.weight", "BF16", []int32{8, 8}, sharedWeights),
+	})
+
+	if err := createModel(t.Context(), createOptions{
+		ModelName: "recreate-target",
+		ModelDir:  dir1,
+		Force:     true,
+	}, nil); err != nil {
+		t.Fatalf("first createModel() error = %v", err)
+	}
+	oldDigests, err := manifest.ReferencedBlobDigestsForName(model.ParseName("recreate-target"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create another model sharing lm_head and config.json so only recreate-target's
+	// unique blobs should be pruned when recreate-target is replaced.
+	sharedOnlyDir := writeTestSafetensorsDir(t, cfgJSON, []*st.TensorData{
+		st.NewTensorDataFromBytes("lm_head.weight", "BF16", []int32{8, 8}, sharedWeights),
+	})
+	if err := createModel(t.Context(), createOptions{
+		ModelName: "other-model",
+		ModelDir:  sharedOnlyDir,
+		Force:     true,
+	}, nil); err != nil {
+		t.Fatalf("createModel(other-model) error = %v", err)
+	}
+	otherDigests, err := manifest.ReferencedBlobDigestsForName(model.ParseName("other-model"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-create recreate-target with dir2; old unique blobs must be pruned.
+	if err := createModel(t.Context(), createOptions{
+		ModelName: "recreate-target",
+		ModelDir:  dir2,
+		Force:     true,
+	}, nil); err != nil {
+		t.Fatalf("second createModel() error = %v", err)
+	}
+	newDigests, err := manifest.ReferencedBlobDigestsForName(model.ParseName("recreate-target"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	retained := make(map[string]bool)
+	for _, d := range append(slices.Clone(newDigests), otherDigests...) {
+		retained[d] = true
+	}
+
+	prunedCount := 0
+	for _, d := range oldDigests {
+		blobPath, err := manifest.BlobsPath(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, statErr := os.Stat(blobPath)
+		if retained[d] {
+			if statErr != nil {
+				t.Errorf("retained blob %s missing after recreate: %v", d, statErr)
+			}
+		} else {
+			if !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("replaced unreferenced blob %s still exists after recreate", d)
+			} else {
+				prunedCount++
+			}
+		}
+	}
+	if prunedCount == 0 {
+		t.Fatal("expected at least one replaced blob to be pruned")
+	}
+}
+
+func TestCreateModelFailurePrunesNewBlobsOnly(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	const cfgJSON = `{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3"}`
+	// Pre-create config.json blob as an existing unreferenced blob on disk;
+	// a failed create must NOT delete blobs that already existed before it ran.
+	preexisting, err := manifest.NewLayer(strings.NewReader(cfgJSON), manifest.MediaTypeImageJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeBlobs := listBlobNames(t)
+
+	w1 := make([]byte, 8*8*2)
+	w1[0] = 3
+	w2 := make([]byte, 8*8*2)
+	w2[0] = 4
+	dir := writeTestSafetensorsDir(t, cfgJSON, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, w1),
+		st.NewTensorDataFromBytes("lm_head.weight", "BF16", []int32{8, 8}, w2),
+	})
+
+	err = createModel(t.Context(), createOptions{
+		ModelName: "failed-create",
+		ModelDir:  dir,
+		Force:     true,
+		Modelfile: &modelfileConfig{Template: "{{ .Broken"},
+	}, nil)
+	if !errors.Is(err, create.ErrBadTemplate) {
+		t.Fatalf("createModel() error = %v, want %v", err, create.ErrBadTemplate)
+	}
+
+	afterBlobs := listBlobNames(t)
+	if !slices.Equal(afterBlobs, beforeBlobs) {
+		t.Fatalf("blobs after failed create = %v, want %v (preexisting %s)", afterBlobs, beforeBlobs, preexisting.Digest)
+	}
+}
+
+func TestCreateModelBaseWithDraftFailurePrunesNewBlobs(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	const baseCfg = `{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3"}`
+	baseDir := writeTestSafetensorsDir(t, baseCfg, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, make([]byte, 8*8*2)),
+	})
+	if err := createModel(t.Context(), createOptions{
+		ModelName: "base-for-draft",
+		ModelDir:  baseDir,
+		Force:     true,
+	}, nil); err != nil {
+		t.Fatalf("create base model error = %v", err)
+	}
+	beforeBlobs := listBlobNames(t)
+
+	draftWeights := make([]byte, 8*8*2)
+	draftWeights[0] = 9
+	draftDir := writeTestSafetensorsDir(t, `{"architectures":["DFlashDraftModel"],"model_type":"qwen3"}`, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, draftWeights),
+	})
+
+	err := createModel(t.Context(), createOptions{
+		ModelName: "base-with-failed-draft",
+		ModelDir:  "base-for-draft",
+		Force:     true,
+		Modelfile: &modelfileConfig{
+			Draft:    draftDir,
+			Template: "{{ .Broken",
+		},
+	}, nil)
+	if !errors.Is(err, create.ErrBadTemplate) {
+		t.Fatalf("createModel() error = %v, want %v", err, create.ErrBadTemplate)
+	}
+
+	if afterBlobs := listBlobNames(t); !slices.Equal(afterBlobs, beforeBlobs) {
+		t.Fatalf("blobs after failed draft create = %v, want %v", afterBlobs, beforeBlobs)
+	}
+}
+
+func TestCreateModelRespectsNoPrune(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_NOPRUNE", "1")
+
+	const cfgJSON = `{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3"}`
+	w1 := make([]byte, 8*8*2)
+	w1[0] = 5
+	w2 := make([]byte, 8*8*2)
+	w2[0] = 6
+	dir1 := writeTestSafetensorsDir(t, cfgJSON, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, w1),
+	})
+	dir2 := writeTestSafetensorsDir(t, cfgJSON, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, w2),
+	})
+
+	// 1. Failed create with OLLAMA_NOPRUNE=1 leaves newly created blobs on disk.
+	err := createModel(t.Context(), createOptions{
+		ModelName: "noprune-failed",
+		ModelDir:  dir1,
+		Force:     true,
+		Modelfile: &modelfileConfig{Template: "{{ .Broken"},
+	}, nil)
+	if !errors.Is(err, create.ErrBadTemplate) {
+		t.Fatalf("failed createModel() error = %v, want %v", err, create.ErrBadTemplate)
+	}
+	if len(listBlobNames(t)) == 0 {
+		t.Fatal("expected blobs to remain on failure when OLLAMA_NOPRUNE=1")
+	}
+
+	// 2. Replacement create with OLLAMA_NOPRUNE=1 leaves replaced model blobs on disk.
+	if err := createModel(t.Context(), createOptions{
+		ModelName: "noprune-replace",
+		ModelDir:  dir1,
+		Force:     true,
+	}, nil); err != nil {
+		t.Fatalf("first createModel() error = %v", err)
+	}
+	oldDigests, err := manifest.ReferencedBlobDigestsForName(model.ParseName("noprune-replace"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createModel(t.Context(), createOptions{
+		ModelName: "noprune-replace",
+		ModelDir:  dir2,
+		Force:     true,
+	}, nil); err != nil {
+		t.Fatalf("second createModel() error = %v", err)
+	}
+	for _, d := range oldDigests {
+		blobPath, err := manifest.BlobsPath(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(blobPath); err != nil {
+			t.Errorf("replaced blob %s was pruned despite OLLAMA_NOPRUNE=1: %v", d, err)
+		}
 	}
 }
