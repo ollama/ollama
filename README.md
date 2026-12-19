@@ -259,6 +259,7 @@ console.log(response.message.content);
 - [Portkey](https://portkey.ai/docs/welcome/integration-guides/ollama) - AI gateway
 - [Testcontainers](https://testcontainers.com/modules/ollama/) - Container-based testing
 - [LLPhant](https://github.com/theodo-group/LLPhant?tab=readme-ov-file#ollama) - PHP AI framework
+- [PromptLedger](https://github.com/Ertugrulmutlu/promptledger) - Local-first prompt versioning, evaluation and regression gates ([Ollama integration](https://github.com/Ertugrulmutlu/promptledger/tree/main/plugins/ollama))
 
 ### Frameworks & Agents
 
