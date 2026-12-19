@@ -171,7 +171,7 @@ func TestCodexAppCLIRestorePreservesSettingsAndHistory(t *testing.T) {
 			)
 			codexAppCanOpenID = func(context.Context) bool { return true }
 			oldSleep := codexAppSleep
-			codexAppSleep = func(time.Duration) {
+			codexAppSleep = func(context.Context, time.Duration) {
 				if !quitRequested {
 					t.Fatal("wait before quit request")
 				}
@@ -287,7 +287,7 @@ func TestCodexAppCLIRestoreInterruptedQuitPreservesFiles(t *testing.T) {
 			}
 			if mode == "ctrl-c" {
 				oldSleep := codexAppSleep
-				codexAppSleep = func(time.Duration) {
+				codexAppSleep = func(context.Context, time.Duration) {
 					select {
 					case <-cancel:
 					default:
@@ -609,24 +609,45 @@ exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelp
 			t.Errorf("check command completion: %v", err)
 		}
 	})
-	if mode == "timeout" {
-		// Leave room for earlier probes and the shell to start on a busy runner.
-		return script, nil, 2 * time.Second
-	}
-	cancel := make(chan struct{})
+	cue := make(chan struct{})
 	go func() {
-		defer close(cancel)
+		defer close(cue)
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 			if _, err := os.Stat(started); err == nil {
 				return
 			}
 			time.Sleep(time.Millisecond)
 		}
-		t.Error("command did not start before the cancellation watchdog expired")
+		t.Error("blocked command did not start within 10s")
 	}()
-	t.Cleanup(func() { <-cancel })
-	return script, cancel, -1
+	t.Cleanup(func() { <-cue })
+	if mode == "timeout" {
+		// Expire the deadline once the command starts instead of waiting it out.
+		old := codexAppExitParent
+		codexAppExitParent = func() context.Context { return codexAppCueDeadline(cue) }
+		t.Cleanup(func() { codexAppExitParent = old })
+		return script, nil, time.Hour
+	}
+	return script, cue, -1
 }
+
+// codexAppCueDeadline is a context whose deadline passes once it closes.
+type codexAppCueDeadline <-chan struct{}
+
+func (c codexAppCueDeadline) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c codexAppCueDeadline) Done() <-chan struct{} { return c }
+
+func (c codexAppCueDeadline) Err() error {
+	select {
+	case <-c:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c codexAppCueDeadline) Value(any) any { return nil }
 
 func TestCodexAppBlockedCommandHelper(t *testing.T) {
 	finished := os.Getenv("OLLAMA_TEST_CODEX_COMMAND_FINISHED")

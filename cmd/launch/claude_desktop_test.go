@@ -615,6 +615,9 @@ func TestClaudeDesktopWindowsAppPathFindsAnthropicClaudeInstall(t *testing.T) {
 
 func TestWaitForClaudeDesktopExitUsesRunningHook(t *testing.T) {
 	withClaudeDesktopPlatform(t, "windows")
+	oldInterval := claudeDesktopExitPollInterval
+	claudeDesktopExitPollInterval = time.Millisecond
+	t.Cleanup(func() { claudeDesktopExitPollInterval = oldInterval })
 	runningChecks := 0
 	withClaudeDesktopProcessHooks(t,
 		func() bool {
@@ -1060,6 +1063,7 @@ func TestClaudeDesktopRestoreSwitchesBackToFirstPartyMode(t *testing.T) {
 }
 
 func TestClaudeDesktopRestoreRemainsAvailableOnWindows(t *testing.T) {
+	setLaunchTestHome(t, t.TempDir())
 	localAppData := t.TempDir()
 	t.Setenv("LOCALAPPDATA", localAppData)
 	withClaudeDesktopPlatform(t, "windows")

@@ -1015,6 +1015,9 @@ func TestCloudPassthroughStreamsPromptly(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())
 
+	// The upstream holds its second chunk until the client has the first, so
+	// the first can only arrive if the proxy streams.
+	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		flusher, ok := w.(http.Flusher)
@@ -1025,7 +1028,11 @@ func TestCloudPassthroughStreamsPromptly(t *testing.T) {
 		_, _ = w.Write([]byte(`{"response":"first"}` + "\n"))
 		flusher.Flush()
 
-		time.Sleep(700 * time.Millisecond)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 
 		_, _ = w.Write([]byte(`{"response":"second"}` + "\n"))
 		flusher.Flush()
@@ -1064,14 +1071,26 @@ func TestCloudPassthroughStreamsPromptly(t *testing.T) {
 
 	reader := bufio.NewReader(resp.Body)
 
-	start := time.Now()
-	firstLine, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("failed reading first streamed line: %v", err)
+	type line struct {
+		text string
+		err  error
 	}
-	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
-		t.Fatalf("first streamed line arrived too late (%s), likely not flushing", elapsed)
+	first := make(chan line, 1)
+	go func() {
+		text, err := reader.ReadString('\n')
+		first <- line{text, err}
+	}()
+	var firstLine string
+	select {
+	case l := <-first:
+		if l.err != nil {
+			t.Fatalf("failed reading first streamed line: %v", l.err)
+		}
+		firstLine = l.text
+	case <-time.After(5 * time.Second):
+		t.Fatal("first streamed line never arrived, likely not flushing")
 	}
+	close(release)
 	if !strings.Contains(firstLine, `"first"`) {
 		t.Fatalf("expected first line to contain first chunk, got %q", firstLine)
 	}

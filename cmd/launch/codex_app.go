@@ -59,7 +59,7 @@ var (
 	codexAppRunPath         = defaultCodexAppRunningAppPath
 	codexAppStartID         = defaultCodexAppStartAppID
 	codexAppCanOpenID       = defaultCodexAppCanOpenBundleID
-	codexAppSleep           = time.Sleep
+	codexAppSleep           = sleepContext
 	codexAppNativeCatalog   = defaultCodexAppNativeModelCatalog
 	codexAppCodexExecutable = defaultCodexAppCodexExecutable
 	codexAppRunDebugModels  = defaultCodexAppRunDebugModels
@@ -1955,14 +1955,17 @@ func codexAppStopForRestart(ctx context.Context) error {
 	})
 }
 
+// codexAppExitParent lets tests expire exit deadlines on cue.
+var codexAppExitParent = context.Background
+
 // One context covers both the quit request and waiting for the app to exit.
 func codexAppExitContext(timeout time.Duration, cancelled <-chan struct{}) (context.Context, context.CancelFunc) {
 	var ctx context.Context
 	var stop context.CancelFunc
 	if timeout < 0 {
-		ctx, stop = context.WithCancel(context.Background())
+		ctx, stop = context.WithCancel(codexAppExitParent())
 	} else {
-		ctx, stop = context.WithTimeout(context.Background(), timeout)
+		ctx, stop = context.WithTimeout(codexAppExitParent(), timeout)
 	}
 	if cancelled != nil {
 		ctx = codexAppInterruptContext{Context: ctx, interrupted: cancelled, stop: stop}
@@ -2044,6 +2047,16 @@ func codexAppOpenAfterRestart(appID, appPath string, launchArgs []string) error 
 // the ChatGPT desktop app is quitting before being reopened.
 const codexAppRestartMessage = "Waiting for ChatGPT to quit. Confirm its prompt; Ctrl+C cancels."
 
+// sleepContext sleeps for d or until ctx ends.
+func sleepContext(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
 // Wait until graceful exit, cancellation or the quit deadline. Never force quit.
 func waitForCodexAppCondition(ctx context.Context, done func() (bool, error)) error {
 	for {
@@ -2058,7 +2071,7 @@ func waitForCodexAppCondition(ctx context.Context, done func() (bool, error)) er
 		if finished {
 			return nil
 		}
-		codexAppSleep(200 * time.Millisecond)
+		codexAppSleep(ctx, 200*time.Millisecond)
 	}
 }
 

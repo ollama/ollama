@@ -1071,6 +1071,8 @@ func openClaudeDesktopAfterRestart(restartAppPath string) error {
 	return claudeDesktopOpenApp()
 }
 
+var claudeDesktopExitPollInterval = 200 * time.Millisecond
+
 func waitForClaudeDesktopExit(ctx context.Context) error {
 	for {
 		running, err := claudeDesktopIsRunning(ctx)
@@ -1083,7 +1085,7 @@ func waitForClaudeDesktopExit(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return errors.New("Claude Desktop did not quit; quit it manually and re-run the command")
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(claudeDesktopExitPollInterval):
 		}
 	}
 }

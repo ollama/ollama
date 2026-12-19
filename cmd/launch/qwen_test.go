@@ -692,9 +692,7 @@ func TestQwenFindPathFallbacks(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			t.Fatalf("failed to create qwen dir: %v", err)
 		}
-		if err := os.WriteFile(target, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatalf("failed to write qwen binary: %v", err)
-		}
+		linkScript(t, target, "#!/bin/sh\nexit 0\n")
 
 		got, err := (&Qwen{}).findPath()
 		if err != nil {
@@ -741,9 +739,7 @@ func TestQwenFindPathFallbacks(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			t.Fatalf("failed to create qwen dir: %v", err)
 		}
-		if err := os.WriteFile(target, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatalf("failed to write qwen binary: %v", err)
-		}
+		linkScript(t, target, "#!/bin/sh\nexit 0\n")
 
 		got, err := (&Qwen{}).findPath()
 		if err != nil {

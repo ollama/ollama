@@ -87,7 +87,6 @@ func TestEditorRunsDoNotRewriteConfig(t *testing.T) {
 			}
 
 			binDir := t.TempDir()
-			writeFakeBinary(t, binDir, tt.binary)
 			if tt.name == "pi" {
 				script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.5.2; fi\nif [ \"$1\" = \"--no-extensions\" ]; then echo ollama-pi-ready; fi\n"
 				path := filepath.Join(binDir, "pi")
@@ -98,6 +97,8 @@ func TestEditorRunsDoNotRewriteConfig(t *testing.T) {
 				if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 					t.Fatal(err)
 				}
+			} else {
+				writeFakeBinary(t, binDir, tt.binary)
 			}
 			if tt.name == "kimi" {
 				writeFakeBinary(t, binDir, "curl")

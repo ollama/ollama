@@ -365,12 +365,11 @@ func setLaunchTestHome(t *testing.T, dir string) {
 func writeFakeBinary(t *testing.T, dir, name string) {
 	t.Helper()
 	path := filepath.Join(dir, name)
-	data := []byte("#!/bin/sh\nexit 0\n")
-	if runtime.GOOS == "windows" {
-		path += ".cmd"
-		data = []byte("@echo off\r\nexit /b 0\r\n")
+	if runtime.GOOS != "windows" {
+		linkScript(t, path, "#!/bin/sh\nexit 0\n")
+		return
 	}
-	if err := os.WriteFile(path, data, 0o755); err != nil {
+	if err := os.WriteFile(path+".cmd", []byte("@echo off\r\nexit /b 0\r\n"), 0o755); err != nil {
 		t.Fatalf("failed to write fake binary: %v", err)
 	}
 }
@@ -392,6 +391,8 @@ func withInteractiveSession(t *testing.T, interactive bool) {
 
 func withLauncherHooks(t *testing.T) {
 	t.Helper()
+	// Never reach a developer's running server; CI has none.
+	t.Setenv("OLLAMA_HOST", "127.0.0.1:1")
 	oldSingle := DefaultSingleSelector
 	oldSingleWithUpdates := DefaultSingleSelectorWithUpdates
 	oldMulti := DefaultMultiSelector

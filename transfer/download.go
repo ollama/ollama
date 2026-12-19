@@ -364,7 +364,8 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 	defer close(done)
 
 	go func() {
-		tick := time.NewTicker(time.Second)
+		// Check often enough to honor stall timeouts under a second.
+		tick := time.NewTicker(min(time.Second, max(d.stallTimeout/2, time.Millisecond)))
 		defer tick.Stop()
 		for {
 			select {
