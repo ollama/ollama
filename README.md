@@ -201,6 +201,7 @@ console.log(response.message.content);
 - [Kerlig AI](https://www.kerlig.com/) - AI writing assistant for macOS
 - [Hillnote](https://hillnote.com) - Markdown-first AI workspace
 - [Perfect Memory AI](https://www.perfectmemory.ai/) - Productivity AI personalized by screen and meeting history
+- [Atlara](https://atlara.ai) - Local-first AI assistant for Windows and macOS that runs Ollama models on your own computer
 
 #### Mobile
 
@@ -227,6 +228,7 @@ console.log(response.message.content);
 - [AI Toolkit for VS Code](https://aka.ms/ai-tooklit/ollama-docs) - Microsoft-official VS Code extension
 - [Open Interpreter](https://docs.openinterpreter.com/language-model-setup/local-models/ollama) - Natural language interface for computers
 - [oxi](https://github.com/maziluiosif/oxi) - Native Rust desktop coding agent with editor, Git panel and terminal
+- [Atlara Code](https://github.com/Atlara/atlara-code) - Open-source coding agent based on OpenCode that plans each change and runs local models through Ollama
 
 ### Libraries & SDKs
 
