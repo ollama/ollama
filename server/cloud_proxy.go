@@ -287,6 +287,8 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			}
 			// The JSON error body replaces the upstream representation.
 			c.Writer.Header().Del("Content-Encoding")
+			c.Writer.Header().Del("Content-Length")
+			c.Writer.Header().Del("Content-Range")
 			c.Header("Content-Type", "application/json")
 		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})

@@ -368,16 +368,17 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 	setTestHome(t, t.TempDir())
 
 	cases := []struct {
-		name        string
-		path        string
-		body        string
-		contentType string
-		encoding    string
-		length      string
-		http2       bool
-		upstream    string
-		cut         bool
-		wantStatus  int
+		name         string
+		path         string
+		body         string
+		contentType  string
+		encoding     string
+		length       string
+		contentRange string
+		http2        bool
+		upstream     string
+		cut          bool
+		wantStatus   int
 	}{
 		{
 			name:        "native stream",
@@ -397,14 +398,15 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 			cut:         true,
 		},
 		{
-			name:        "before the body",
-			path:        "/v1/messages",
-			body:        `{"model":"test-model:cloud","stream":true,"max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`,
-			contentType: "text/event-stream",
-			encoding:    "gzip",
-			length:      "4096",
-			cut:         true,
-			wantStatus:  http.StatusBadGateway,
+			name:         "before the body",
+			path:         "/v1/messages",
+			body:         `{"model":"test-model:cloud","stream":true,"max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType:  "text/event-stream",
+			encoding:     "gzip",
+			length:       "4096",
+			contentRange: "bytes 0-4095/4096",
+			cut:          true,
+			wantStatus:   http.StatusBadGateway,
 		},
 		{
 			name:        "complete stream",
@@ -423,6 +425,9 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 				}
 				if tt.length != "" {
 					w.Header().Set("Content-Length", tt.length)
+				}
+				if tt.contentRange != "" {
+					w.Header().Set("Content-Range", tt.contentRange)
 				}
 				_, _ = io.WriteString(w, tt.upstream)
 				w.(http.Flusher).Flush()
@@ -459,6 +464,17 @@ func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
 				if err != nil || resp.StatusCode != tt.wantStatus || resp.Header.Get("Content-Type") != "application/json" ||
 					json.Unmarshal(got, &payload) != nil || !strings.HasPrefix(payload.Error, "failed to read cloud response: ") {
 					t.Fatalf("expected a %d JSON error, got %d %q %q (read error %v)", tt.wantStatus, resp.StatusCode, resp.Header.Get("Content-Type"), got, err)
+				}
+				// The replacement body must not inherit the upstream representation.
+				// A stale Content-Length makes clients wait for bytes that never arrive.
+				if contentLength := resp.Header.Get("Content-Length"); contentLength == tt.length || resp.ContentLength == 4096 {
+					t.Fatalf("leaked upstream Content-Length %q onto %d-byte JSON body", contentLength, len(got))
+				}
+				if resp.ContentLength >= 0 && resp.ContentLength != int64(len(got)) {
+					t.Fatalf("Content-Length %d does not match JSON body length %d", resp.ContentLength, len(got))
+				}
+				if contentRange := resp.Header.Get("Content-Range"); contentRange != "" {
+					t.Fatalf("leaked upstream Content-Range %q", contentRange)
 				}
 				return
 			}
