@@ -153,6 +153,8 @@ func rendererForName(name string) Renderer {
 		return &CohereRenderer{}
 	case "glimmer":
 		return &GlimmerRenderer{useImgTags: RenderImgTags}
+	case "glimmer-1.5":
+		return &GlimmerRenderer{useImgTags: RenderImgTags, v15: true}
 	default:
 		return nil
 	}
