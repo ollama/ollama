@@ -179,6 +179,14 @@ func TestYesNoQuestions(t *testing.T) {
 }
 
 func TestRunDecisionModelErrors(t *testing.T) {
+	t.Run("Pi permission flag requires a task session", func(t *testing.T) {
+		_, err := runDecide(t, "input", func(http.ResponseWriter, *http.Request) {
+			t.Error("decision request sent with an unused permission mode")
+		}, "nimble", "--ask", "Is this a refund?", "--permission-mode", "full")
+		if err == nil || !strings.Contains(err.Error(), "--permission-mode requires a tool-capable task session") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 	const tooLong = "text and schema must not exceed 64 KiB"
 	_, err := runDecide(t, "", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
