@@ -263,7 +263,7 @@ Refer to the section [above](#how-do-i-configure-ollama-server) for how to set e
 
 ### How do I set them to a different location?
 
-If a different directory needs to be used, set the environment variable `OLLAMA_MODELS` to the chosen directory.
+Set `OLLAMA_HOME` to relocate the standard `.ollama` directory (including configuration, keys, and history). The default models path then becomes `OLLAMA_HOME/models`. To move just the models, or to override the models path regardless of `OLLAMA_HOME`, set `OLLAMA_MODELS`. Ollama does not move existing data automatically. The desktop app's platform-specific storage outside `.ollama` is unchanged.
 
 <Note>
   On Linux using the standard installer, the `ollama` user needs read and write access to the specified directory. To assign the directory to the `ollama` user run `sudo chown -R ollama:ollama <directory>`.

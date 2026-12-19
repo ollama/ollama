@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ollama/ollama/app/types/not"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/onboarding"
 )
 
@@ -208,7 +209,12 @@ var legacyConfigPath = func() string {
 	case "darwin":
 		return filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Ollama", "config.json")
 	default:
-		return filepath.Join(os.Getenv("HOME"), ".ollama", "config.json")
+		dir, err := envconfig.HomeDir()
+		if err != nil {
+			// Preserve the legacy relative path when no user home is available.
+			dir = ".ollama"
+		}
+		return filepath.Join(dir, "config.json")
 	}
 }()
 
@@ -400,14 +406,8 @@ func (s *Store) Settings() (Settings, error) {
 
 	// Set default models directory if not set
 	if settings.Models == "" {
-		dir := os.Getenv("OLLAMA_MODELS")
-		if dir != "" {
+		if dir, err := envconfig.ModelsDir(); err == nil {
 			settings.Models = dir
-		} else {
-			home, err := os.UserHomeDir()
-			if err == nil {
-				settings.Models = filepath.Join(home, ".ollama", "models")
-			}
 		}
 	}
 

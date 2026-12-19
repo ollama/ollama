@@ -1025,11 +1025,11 @@ func codexAppModelCatalogPath() (string, error) {
 }
 
 func codexAppOllamaProfileRoot() (string, error) {
-	home, err := os.UserHomeDir()
+	home, err := envconfig.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".ollama", codexAppOllamaProfileDirName), nil
+	return filepath.Join(home, codexAppOllamaProfileDirName), nil
 }
 
 func codexAppOllamaProfileUserDataDir() (string, error) {
@@ -2814,9 +2814,9 @@ func removeCodexAppRestoreState() error {
 }
 
 func codexAppRestoreStatePath() string {
-	home, err := os.UserHomeDir()
+	home, err := envconfig.HomeDir()
 	if err != nil {
 		return filepath.Join(os.TempDir(), "ollama-codex-app-restore.json")
 	}
-	return filepath.Join(home, ".ollama", "launch", "codex-app-restore.json")
+	return filepath.Join(home, "launch", "codex-app-restore.json")
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/emirpasic/gods/v2/lists/arraylist"
+	"github.com/ollama/ollama/envconfig"
 )
 
 type History struct {
@@ -38,12 +39,11 @@ func NewHistory() (*History, error) {
 }
 
 func (h *History) Init() error {
-	home, err := os.UserHomeDir()
+	dir, err := envconfig.HomeDir()
 	if err != nil {
 		return err
 	}
-
-	path := filepath.Join(home, ".ollama", "history")
+	path := filepath.Join(dir, "history")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
