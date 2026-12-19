@@ -221,6 +221,137 @@ func TestLinearAttentionRaggedMatchesRowsAlone(t *testing.T) {
 	}
 }
 
+// TestLinearAttentionEqualLengthRectangularMatchesRowsAlone is the #20402
+// rectangular shape: several requests share one equal-length [B, L] verify.
+// Each request's gated-delta output and rolled-back state must match its solo
+// forward — the shared window must not mix recurrent history across rows.
+func TestLinearAttentionEqualLengthRectangularMatchesRowsAlone(t *testing.T) {
+	for _, replay := range []bool{true, false} {
+		for _, accepted := range []int{1, 3} {
+			t.Run(fmt.Sprintf("replay=%v/accepted=%d", replay, accepted), func(t *testing.T) {
+				mlxtest.Run(t, func(t *mlxtest.T) {
+					const packedDim = 32
+					cfg := &Config{LinearNumKeyHeads: 2, LinearNumValueHeads: 4, LinearKeyHeadDim: 4, LinearValueHeadDim: 4}
+					cfg.HiddenSize, cfg.LinearConvKernelDim, cfg.RMSNormEps = 8, 3, 1e-6
+					newLayer := func() *linearAttention {
+						return &linearAttention{
+							QKV:        nn.NewLinear(testPattern(packedDim, 8, 0.1), nil),
+							Z:          nn.NewLinear(testPattern(16, 8, -0.2), nil),
+							B:          nn.NewLinear(testPattern(4, 8, 0.3), nil),
+							A:          nn.NewLinear(testPattern(4, 8, -0.4), nil),
+							Out:        nn.NewLinear(testPattern(8, 16, 0.5), nil),
+							Conv:       nn.NewConv1d(testPattern(packedDim, 3, 0.2).ExpandDims(2), nil, 1, 0, 1, packedDim),
+							NormWeight: mlx.AddScalar(mlx.Zeros(mlx.DTypeBFloat16, 4), 1),
+							DtBias:     mlx.Zeros(mlx.DTypeFloat32, 4),
+							AExp:       mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 4), .2),
+						}
+					}
+					g, refs := newLayer(), newLayer()
+
+					const rows, length, prime = 4, 4, 2
+					input := func(row, pos int) *mlx.Array {
+						values := make([]float32, 8)
+						for j := range values {
+							values[j] = float32((row*7+pos*3+j*11)%23-11) * .03
+						}
+						return mlx.FromValues(values, 1, 1, 8).AsType(mlx.DTypeBFloat16)
+					}
+
+					owners, solo := make([]cache.Cache, rows), make([]cache.Cache, rows)
+					for i := range rows {
+						owners[i] = cache.NewRecurrentCache(2, packedDim, 4, 4, 4)
+						solo[i] = cache.NewRecurrentCache(2, packedDim, 4, 4, 4)
+						t.Cleanup(owners[i].Free)
+						t.Cleanup(solo[i].Free)
+						for pos := range prime {
+							step := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 1), SeqOffsets: []int32{int32(pos)}, SeqQueryLens: []int32{1}}
+							caches := cache.Layers([]cache.Cache{owners[i]})
+							g.Forward(input(i, pos), step, caches[0], cfg)
+							caches = cache.Layers([]cache.Cache{solo[i]})
+							refs.Forward(input(i, pos), step, caches[0], cfg)
+						}
+					}
+
+					ids := make([]*mlx.Array, rows)
+					offsets, lens := make([]int32, rows), make([]int32, rows)
+					bundles := make([][]cache.Cache, rows)
+					for i := range rows {
+						x := make([]*mlx.Array, length)
+						for j := range length {
+							x[j] = input(i, prime+j)
+						}
+						ids[i] = mlx.Concatenate(x, 1)
+						offsets[i], lens[i] = prime, length
+						bundles[i] = []cache.Cache{owners[i]}
+						scheduleVerify(owners[i], prime+1, length-1)
+					}
+					rectForward := &batch.Batch{
+						InputIDs:     mlx.Zeros(mlx.DTypeInt32, rows, length),
+						SeqOffsets:   offsets,
+						SeqQueryLens: lens,
+					}
+					layers, err := cache.Batch(bundles)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var spec *cache.SpeculativeBatch
+					if replay {
+						spec = cache.NewSpeculativeBatch(layers)
+						layers = spec.Layers
+					}
+					rectOut := g.Forward(mlx.Concatenate(ids, 0), rectForward, layers[0], cfg)
+					if replay {
+						selected := make([]int, rows)
+						for i := range rows {
+							selected[i] = prime + 1 + min(accepted, length-1)
+						}
+						spec.Resolve(selected)
+					}
+					for i := range rows {
+						commitVerify(owners[i], min(accepted, length-1), length-1, prime+1)
+					}
+
+					var soloOuts []*mlx.Array
+					for i := range rows {
+						scheduleVerify(solo[i], prime+1, length-1)
+						soloForward := &batch.Batch{
+							InputIDs:     mlx.Zeros(mlx.DTypeInt32, 1, length),
+							SeqOffsets:   []int32{prime},
+							SeqQueryLens: []int32{length},
+						}
+						caches := cache.Layers([]cache.Cache{solo[i]})
+						var soloSpec *cache.SpeculativeBatch
+						if replay {
+							soloSpec = cache.NewSpeculativeBatch(caches)
+							caches = soloSpec.Layers
+						}
+						soloOuts = append(soloOuts, refs.Forward(ids[i], soloForward, caches[0], cfg))
+						if replay {
+							soloSpec.Resolve([]int{prime + 1 + min(accepted, length-1)})
+						}
+						commitVerify(solo[i], min(accepted, length-1), length-1, prime+1)
+					}
+
+					got := rectOut.AsType(mlx.DTypeFloat32)
+					want := mlx.Concatenate(soloOuts, 0).AsType(mlx.DTypeFloat32)
+					mlx.Eval(got, want)
+					compareFloats(t, "rectangular output", got.Floats(), want.Floats(), .01)
+					for i := range rows {
+						if owners[i].Offset() != solo[i].Offset() {
+							t.Fatalf("row %d offset %d, want solo %d", i, owners[i].Offset(), solo[i].Offset())
+						}
+						for j, state := range []string{"conv", "delta"} {
+							a, b := owners[i].State()[j].AsType(mlx.DTypeFloat32), solo[i].State()[j].AsType(mlx.DTypeFloat32)
+							mlx.Eval(a, b)
+							compareFloats(t, fmt.Sprintf("row %d %s state", i, state), a.Floats(), b.Floats(), .01)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
 // TestFullAttentionRaggedMatchesRowsAlone runs one packed attention forward
 // over three requests with different row counts and history lengths — one
 // still under the indexer budget, two past it — through their own KV and
