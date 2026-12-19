@@ -596,7 +596,7 @@ func TestChatPromptGlimmer15ImageOffsets(t *testing.T) {
 		{Role: "tool", ToolCallID: call.ID, Content: "result [img-0]"},
 		{Role: "user", Content: "[img-1] compare", Images: []api.ImageData{{2}}},
 	}
-	prompt, media, err := chatPrompt(t.Context(), &m, nil, &api.Options{}, messages, nil, nil, false)
+	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &api.Options{}, messages, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -617,7 +617,7 @@ func TestChatPromptGlimmer15ImageLookalikes(t *testing.T) {
 		{Role: "user", Content: "explain [img-file] and [img-01]", Images: []api.ImageData{{2}}},
 		{Role: "tool", ToolName: "inspect", Content: "previous [img-0], now [img]", Images: []api.ImageData{{3}}},
 	}
-	prompt, media, err := chatPrompt(t.Context(), &m, nil, &api.Options{}, messages, nil, nil, false)
+	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &api.Options{}, messages, nil, nil, false)
 	if err != nil || len(media) != 3 {
 		t.Fatalf("media = %v, err = %v", media, err)
 	}
