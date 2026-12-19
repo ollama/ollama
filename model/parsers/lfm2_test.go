@@ -461,6 +461,39 @@ func TestLFM2Parser_Streaming(t *testing.T) {
 			expectedContent:  "Response content",
 			hasThinking:      true,
 		},
+		{
+			// Whitespace between <|tool_call_end|> and content in streaming
+			name:            "streaming_whitespace_after_tool_call_end",
+			chunks:          []string{"<|tool_call_start|>[get_weather(location=\"Paris\")]<|tool_call_end|>", "\n", "It is sunny."},
+			expectedContent: "It is sunny.",
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "get_weather",
+						Arguments: testArgs(map[string]any{
+							"location": "Paris",
+						}),
+					},
+				},
+			},
+			hasThinking: false,
+		},
+		{
+			// Whitespace at the end of the stream after a tool call is not content
+			name:   "streaming_trailing_whitespace_after_tool_call_end",
+			chunks: []string{"<|tool_call_start|>[get_weather(location=\"Paris\")]<|tool_call_end|>", "\n"},
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "get_weather",
+						Arguments: testArgs(map[string]any{
+							"location": "Paris",
+						}),
+					},
+				},
+			},
+			hasThinking: false,
+		},
 	}
 
 	for _, tt := range tests {

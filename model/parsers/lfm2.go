@@ -350,6 +350,8 @@ func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 					// No more tool calls, go back to content
 					remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
 					p.state = LFM2CollectingContent
+					// Whitespace after the tool call may arrive in later chunks
+					p.needsContentLeadingTrim = len(remaining) == 0
 				}
 
 				p.buffer.Reset()
