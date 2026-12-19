@@ -3400,6 +3400,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	if strings.TrimSpace(prompt) == "" && len(media) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "chat template rendered an empty prompt; check the message roles and content"})
+		return
+	}
+
 	var thinkTagParser *thinkingparser.Parser
 	openingTag, closingTag := thinkingparser.InferTags(m.Template.Template)
 	if req.Think != nil && req.Think.Bool() && openingTag != "" && closingTag != "" {

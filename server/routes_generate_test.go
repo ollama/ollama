@@ -630,6 +630,88 @@ func TestChatHandlerTemplateEnvUsesRenderedRoute(t *testing.T) {
 	}
 }
 
+func TestChatHandlerEmptyRenderedPrompt(t *testing.T) {
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	gin.SetMode(gin.TestMode)
+
+	const mixtralTemplate = `{{- if .Messages }}
+{{- range $index, $_ := .Messages }}
+{{- if eq .Role "user" }}
+{{- if and (or (eq (len (slice $.Messages $index)) 1) (eq (len (slice $.Messages $index)) 2)) $.Tools }}[AVAILABLE_TOOLS] {{ $.Tools }}[/AVAILABLE_TOOLS]
+{{- end }}[INST] {{ if and $.System (eq (len (slice $.Messages $index)) 1) }}{{ $.System }}
+
+{{ end }}{{ .Content }}[/INST]
+{{- else if eq .Role "assistant" }}
+{{- if .Content }} {{ .Content }}{{ if not (eq (len (slice $.Messages $index)) 1) }}</s>{{ end }}
+{{- else if .ToolCalls }}[TOOL_CALLS] [
+{{- range .ToolCalls }}{"name": "{{ .Function.Name }}", "arguments": {{ .Function.Arguments }}}
+{{- end }}]</s>
+{{- end }}
+{{- else if eq .Role "tool" }}[TOOL_RESULTS] {"content": {{ .Content }}} [/TOOL_RESULTS]
+{{- end }}
+{{- end }}
+{{- else }}[INST] {{ if .System }}{{ .System }}
+
+{{ end }}{{ .Prompt }}[/INST]
+{{- end }}{{ if .Response }} {{ end }}{{ .Response }}
+{{- if .Response }}</s>
+{{- end }}`
+
+	mock := &mockRunner{
+		CompletionResponse: llm.CompletionResponse{Content: "answer", Done: true, DoneReason: llm.DoneReasonStop},
+	}
+	s := newServerWithMockRunner(t, mock)
+	createMinimalGGUFModel(t, s, "mixtral-fixture", nil, mixtralTemplate, nil)
+	createMinimalGGUFModel(t, s, "system-fixture", nil, "{{ range .Messages }}{{ .Content }}{{ end }}", nil)
+
+	system := api.Message{Role: "system", Content: "instructions"}
+	user := api.Message{Role: "user", Content: "question"}
+	stream := false
+	for _, tt := range []struct {
+		name       string
+		model      string
+		messages   []api.Message
+		debug      bool
+		wantStatus int
+		wantPrompt string
+		wantReason string
+	}{
+		{name: "Mixtral system only", model: "mixtral-fixture", messages: []api.Message{system}, wantStatus: http.StatusBadRequest},
+		{name: "Mixtral with user", model: "mixtral-fixture", messages: []api.Message{system, user}, wantStatus: http.StatusOK, wantPrompt: "[INST] instructions\n\nquestion[/INST]", wantReason: "stop"},
+		{name: "system only supported", model: "system-fixture", messages: []api.Message{system}, wantStatus: http.StatusOK, wantPrompt: "instructions", wantReason: "stop"},
+		{name: "whitespace output", model: "system-fixture", messages: []api.Message{{Role: "user", Content: " \n\t"}}, wantStatus: http.StatusBadRequest},
+		{name: "empty debug render", model: "mixtral-fixture", messages: []api.Message{system}, debug: true, wantStatus: http.StatusOK},
+		{name: "no messages loads the model", model: "mixtral-fixture", wantStatus: http.StatusOK, wantReason: "load"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mock.CompletionRequest = llm.CompletionRequest{}
+			w := createRequest(t, s.ChatHandler, api.ChatRequest{
+				Model: tt.model, Messages: tt.messages, Stream: &stream, DebugRenderOnly: tt.debug,
+			})
+			if w.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; runner prompt = %q; response = %s", w.Code, tt.wantStatus, mock.CompletionRequest.Prompt, w.Body.String())
+			}
+			if tt.wantStatus == http.StatusBadRequest {
+				if !strings.Contains(w.Body.String(), "empty prompt") || mock.CompletionRequest.Options != nil {
+					t.Fatalf("expected empty prompt error before inference, got %s; runner called = %t", w.Body, mock.CompletionRequest.Options != nil)
+				}
+				return
+			}
+			var resp api.ChatResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if tt.debug && (resp.DebugInfo == nil || resp.DebugInfo.RenderedTemplate != "") {
+				t.Fatalf("expected an empty debug render, got %+v", resp.DebugInfo)
+			}
+			if mock.CompletionRequest.Prompt != tt.wantPrompt || resp.DoneReason != tt.wantReason {
+				t.Fatalf("prompt = %q, done reason = %q; want %q, %q", mock.CompletionRequest.Prompt, resp.DoneReason, tt.wantPrompt, tt.wantReason)
+			}
+		})
+	}
+}
+
 func TestChatHandlerFallbackParserKeepsTextAndToolCalls(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
