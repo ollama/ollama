@@ -1362,3 +1362,94 @@ func TestFindArguments(t *testing.T) {
 		})
 	}
 }
+
+func TestParserUsesDeclaredToolName(t *testing.T) {
+	tools := []api.Tool{
+		{Function: api.ToolFunction{Name: "read"}},
+		{Function: api.ToolFunction{Name: "write"}},
+	}
+	jsonTmpl := `{{if .ToolCalls}}{{range .ToolCalls}}{"name": "{{.Function.Name}}", "arguments": {{.Function.Arguments}}}{{end}}{{end}}`
+	tagTmpl := `{{if .ToolCalls}}<tool_call>{{range .ToolCalls}}{"name": "{{.Function.Name}}", "arguments": {{.Function.Arguments}}}{{end}}</tool_call>{{end}}`
+
+	tests := []struct {
+		name     string
+		tmpl     string
+		input    string
+		wantName string
+		wantNone bool
+	}{
+		{
+			name:     "other tool name inside arguments before name",
+			tmpl:     jsonTmpl,
+			input:    `{"arguments":{"mode":"read","path":"/tmp/a"},"name":"write"}`,
+			wantName: "write",
+		},
+		{
+			name:     "other tool name in text after tag",
+			tmpl:     tagTmpl,
+			input:    `<tool_call> read later {"name":"write","arguments":{"path":"/tmp/a"}}</tool_call>`,
+			wantName: "write",
+		},
+		{
+			name:     "declared name is not a provided tool",
+			tmpl:     jsonTmpl,
+			input:    `{"arguments":{"mode":"read","path":"/tmp/a"},"name":"delete"}`,
+			wantNone: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := NewParser(template.Must(template.New("t").Parse(tt.tmpl)), tools)
+			calls, _ := p.Add(tt.input)
+			if tt.wantNone {
+				if len(calls) != 0 {
+					t.Fatalf("expected no tool calls, got %+v", calls)
+				}
+				return
+			}
+			if len(calls) != 1 {
+				t.Fatalf("expected 1 tool call, got %d", len(calls))
+			}
+			if calls[0].Function.Name != tt.wantName {
+				t.Errorf("tool name = %q, want %q", calls[0].Function.Name, tt.wantName)
+			}
+			if v, _ := calls[0].Function.Arguments.Get("path"); v != "/tmp/a" {
+				t.Errorf("path = %v, want /tmp/a", v)
+			}
+		})
+	}
+}
+
+func TestParserSkipsUnknownToolBeforeValidCall(t *testing.T) {
+	tools := []api.Tool{{Function: api.ToolFunction{Name: "lookup"}}}
+	const unknown = `<tool_call>{"name":"unknown","arguments":{"key":"a"}}`
+	const valid = `{"name":"lookup","arguments":{"key":"b"}}</tool_call>`
+
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "same chunk", chunks: []string{unknown + valid}},
+		{name: "split call", chunks: []string{unknown + valid[:12], valid[12:]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewParserWithTag(tools, "<tool_call>")
+			var calls []api.ToolCall
+			for _, chunk := range tc.chunks {
+				parsed, _ := p.Add(chunk)
+				calls = append(calls, parsed...)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("expected one tool call, got %+v", calls)
+			}
+			call := calls[0].Function
+			if call.Name != "lookup" || call.Index != 0 {
+				t.Errorf("expected lookup at index 0, got %s at index %d", call.Name, call.Index)
+			}
+			if key, _ := call.Arguments.Get("key"); key != "b" {
+				t.Errorf("expected key b, got %v", key)
+			}
+		})
+	}
+}
