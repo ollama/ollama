@@ -1,0 +1,132 @@
+---
+title: Agav
+---
+
+[Agav](https://www.agav.dev) is an open-source, single-binary terminal coding agent that runs across Anthropic, OpenAI, Gemini, Vertex AI, OpenRouter, NVIDIA NIM, and local models via Ollama—built to stop wasting tokens without sacrificing frontier performance.
+
+## Get started
+
+Launch Agav with Ollama:
+
+```shell
+agav --provider ollama --model llama3.2
+```
+
+Or run `agav` and select Ollama from the provider menu.
+
+## Capabilities
+
+<div className="capability-list capability-list-full">
+  <div className="capability-list-grid">
+    <div className="capability-list-item">
+      <div className="capability-list-icon"><Icon icon="comment" /></div>
+      <div>
+        <div className="capability-list-heading">Chat</div>
+        <div className="capability-list-copy">Ask questions about a repository or task</div>
+      </div>
+    </div>
+
+    <div className="capability-list-item">
+      <div className="capability-list-icon"><Icon icon="terminal" /></div>
+      <div>
+        <div className="capability-list-heading">Command line</div>
+        <div className="capability-list-copy">Run commands from your working directory</div>
+      </div>
+    </div>
+
+    <div className="capability-list-item">
+      <div className="capability-list-icon"><Icon icon="code" /></div>
+      <div>
+        <div className="capability-list-heading">File edits</div>
+        <div className="capability-list-copy">Read and edit files in your project</div>
+      </div>
+    </div>
+
+    <div className="capability-list-item">
+      <div className="capability-list-icon"><Icon icon="users" /></div>
+      <div>
+        <div className="capability-list-heading">Multi-provider</div>
+        <div className="capability-list-copy">Switch models mid-session with /model, /fast, /deep</div>
+      </div>
+    </div>
+
+    <div className="capability-list-item">
+      <div className="capability-list-icon"><Icon icon="shield" /></div>
+      <div>
+        <div className="capability-list-heading">Sandboxing</div>
+        <div className="capability-list-copy">OS-level per-tool sandboxing (Seatbelt, Bubblewrap, Windows Restricted Token)</div>
+      </div>
+    </div>
+
+    <div className="capability-list-item">
+      <div className="capability-list-icon"><Icon icon="file-text" /></div>
+      <div>
+        <div className="capability-list-heading">MCP integration</div>
+        <div className="capability-list-copy">Full Model Context Protocol support</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+## Models
+
+Choose a model with enough context for your repository.
+
+<CardGroup cols={2}>
+  <Card title="Cloud models" icon="cloud" href="https://ollama.com/search?c=cloud">
+    Use larger models without downloading them.
+  </Card>
+
+  <Card title="Local models" icon="hard-drive" href="https://ollama.com/search?c=tools">
+    Choose a model and set a 64k+ context window.
+  </Card>
+</CardGroup>
+
+<Note>Agav works well with models that have 64k+ context. See [Context length](/context-length) for more information.</Note>
+
+## Manual setup
+
+<p className="manual-step-title">1. Install Agav</p>
+
+<CodeGroup>
+
+```shell macOS / Linux
+curl -fsSL https://agav.dev/install | bash
+```
+
+```powershell Windows
+irm https://agav.dev/install | iex
+```
+
+</CodeGroup>
+
+<p className="manual-step-title">2. Run Agav with Ollama</p>
+
+```shell
+agav --provider ollama --model llama3.2
+```
+
+Or configure Ollama as default in `~/.config/agav/config.json`:
+
+```json
+{
+  "provider": "ollama",
+  "model": "llama3.2"
+}
+```
+
+<p className="manual-step-title">3. Start coding</p>
+
+```shell
+agav
+```
+
+### Configuration
+
+Agav automatically detects Ollama at `http://localhost:11434`. To use a different endpoint:
+
+```shell
+agav --provider ollama --model llama3.2 --ollama-host http://your-host:11434
+```
+
+See Agav's [configuration docs](https://www.agav.dev/docs/config) for more options.
