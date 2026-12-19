@@ -224,6 +224,55 @@ func findTool(tools []api.Tool, buf []byte) (*api.Tool, int) {
 	return nil, 0
 }
 
+// unmarshalToolObject unmarshals a JSON object from a tool call, retrying
+// with raw control characters in strings escaped if the first attempt fails.
+func unmarshalToolObject(data []byte, v any) error {
+	if err := json.Unmarshal(data, v); err == nil {
+		return nil
+	}
+	return json.Unmarshal(escapeRawControlsInStrings(data), v)
+}
+
+// escapeRawControlsInStrings escapes raw control characters inside JSON
+// strings, which some models emit in tool arguments even though JSON
+// requires them to be escaped. Control characters outside strings and
+// existing escape sequences are left unchanged.
+func escapeRawControlsInStrings(data []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(data))
+	inString, escaped := false, false
+	for _, c := range data {
+		if inString && !escaped && c < 0x20 {
+			switch c {
+			case 10: // newline
+				out.Write([]byte{92, 'n'})
+			case 13: // carriage return
+				out.Write([]byte{92, 'r'})
+			case 9: // tab
+				out.Write([]byte{92, 't'})
+			default:
+				out.Write([]byte{92, 'u', '0', '0'})
+				out.WriteByte("0123456789abcdef"[c>>4])
+				out.WriteByte("0123456789abcdef"[c&0x0f])
+			}
+			continue
+		}
+		out.WriteByte(c)
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inString && c == 92 { // backslash
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inString = !inString
+		}
+	}
+	return out.Bytes()
+}
+
 // findArguments returns the first object that appears to be
 // arguments for the provided tool in the provided buffer,
 // returning nil if no arguments are found and the end position
@@ -273,7 +322,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 				object := buffer[start : i+1]
 
 				var data map[string]any
-				if err := json.Unmarshal(object, &data); err != nil {
+				if err := unmarshalToolObject(object, &data); err != nil {
 					// not a valid object, keep looking
 					start = -1
 					continue
@@ -287,7 +336,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 						}
 						if argsStr, ok := obj[name].(string); ok {
 							var argsData map[string]interface{}
-							if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
+							if err := unmarshalToolObject([]byte(argsStr), &argsData); err == nil {
 								return argsData, ok
 							}
 						}
