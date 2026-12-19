@@ -731,6 +731,7 @@ export const useSendMessage = (chatId: string) => {
 };
 
 export const useCancelMessage = () => {
+  const queryClient = useQueryClient();
   const {
     abortControllers,
     setStreamingChatIds,
@@ -755,6 +756,35 @@ export const useCancelMessage = () => {
         newMap.delete(chatId);
         return newMap;
       });
+      queryClient.setQueryData(
+        ["chat", chatId],
+        (old: { chat: Chat } | undefined) => {
+          if (!old?.chat?.messages) return old;
+          const messages = old.chat.messages;
+          let end = messages.length;
+          while (end > 0) {
+            const last = messages[end - 1];
+            const hasContent =
+              !!last.content?.trim() || !!last.thinking?.trim();
+            const hasTools =
+              (last.tool_calls && last.tool_calls.length > 0) ||
+              !!last.tool_call;
+            if (last.role === "assistant" && !hasContent && !hasTools) {
+              end--;
+            } else {
+              break;
+            }
+          }
+          if (end === messages.length) return old;
+          return {
+            ...old,
+            chat: new Chat({
+              ...old.chat,
+              messages: messages.slice(0, end),
+            }),
+          };
+        },
+      );
     }
   };
 };

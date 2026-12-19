@@ -1315,3 +1315,95 @@ func TestSettingsPreservesConcurrentCodexDesktopAcknowledgment(t *testing.T) {
 		t.Error("settings response returned a stale acknowledgment")
 	}
 }
+
+func TestChatDoesNotPersistEmptyAssistantMessage(t *testing.T) {
+	tests := []struct {
+		name       string
+		seedUser   bool
+		request    responses.ChatRequest
+		pullStatus int
+		wantErr    bool
+	}{
+		{
+			name:     "force update keeps existing user message without adding a reply",
+			seedUser: true,
+			request: responses.ChatRequest{
+				Model:       "qwen2.5:7b",
+				ForceUpdate: true,
+			},
+			pullStatus: http.StatusOK,
+		},
+		{
+			name: "cancelled model download keeps the user message without an empty reply",
+			request: responses.ChatRequest{
+				Model:  "qwen2.5:1.5b",
+				Prompt: "hi",
+			},
+			pullStatus: http.StatusInternalServerError,
+			wantErr:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/show":
+					http.Error(w, `{"error":"model not found"}`, http.StatusNotFound)
+				case "/api/pull":
+					if tt.pullStatus != http.StatusOK {
+						http.Error(w, `{"error":"pull cancelled"}`, tt.pullStatus)
+						return
+					}
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer fakeOllama.Close()
+			t.Setenv("OLLAMA_HOST", fakeOllama.URL)
+
+			testStore := &store.Store{
+				DBPath: filepath.Join(t.TempDir(), "db.sqlite"),
+			}
+			defer testStore.Close()
+
+			chat := store.NewChat("chat-1")
+			if tt.seedUser {
+				chat.Messages = []store.Message{store.NewMessage("user", "hi", nil)}
+			}
+			if err := testStore.SetChat(*chat); err != nil {
+				t.Fatalf("failed to seed chat: %v", err)
+			}
+
+			server := &Server{Store: testStore}
+			body, err := json.Marshal(tt.request)
+			if err != nil {
+				t.Fatalf("failed to marshal request: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/chat/chat-1", bytes.NewReader(body))
+			req.SetPathValue("id", "chat-1")
+			rr := httptest.NewRecorder()
+
+			err = server.chat(rr, req)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("chat() error = %v, wantErr %v", err, tt.wantErr)
+			}
+
+			got, err := testStore.Chat("chat-1")
+			if err != nil {
+				t.Fatalf("failed to load chat: %v", err)
+			}
+			if len(got.Messages) != 1 {
+				t.Fatalf("messages = %+v, want only the user message", got.Messages)
+			}
+			if got.Messages[0].Role != "user" || got.Messages[0].Content != "hi" {
+				t.Fatalf("messages = %+v, want user message hi", got.Messages)
+			}
+			if got.Messages[0].Model != "" {
+				t.Fatalf("user message model = %q, want empty", got.Messages[0].Model)
+			}
+		})
+	}
+}
