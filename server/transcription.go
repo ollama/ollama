@@ -308,6 +308,9 @@ func (w *audioTextWriter) done() {
 	case w.format == "text":
 		w.c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(w.text))
 	case w.format == "verbose_json":
+		if w.segments == nil {
+			w.segments = []openai.TranscriptionSegment{}
+		}
 		resp := openai.TranscriptionVerboseResponse{
 			Task:     "transcribe",
 			Duration: w.elapsed.Seconds(),
