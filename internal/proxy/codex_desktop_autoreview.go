@@ -342,7 +342,7 @@ func transformAutoReviewJSON(body []byte) ([]byte, bool, error) {
 		if _, discard := inspection.discardedMessageIDs[item.ID]; discard && item.Type == "message" {
 			continue
 		}
-		if item.Type == "function_call" && item.Name == guardianDecisionToolName {
+		if inspection.isDecisionItem(item.ID, item.Type, item.Name) {
 			output[i], err = json.Marshal(autoReviewDecisionMessage(inspection.itemID, inspection.decisionJSON))
 			if err != nil {
 				return nil, false, fmt.Errorf("encode Guardian decision message: %w", err)
@@ -363,16 +363,27 @@ func transformAutoReviewJSON(body []byte) ([]byte, bool, error) {
 
 type autoReviewInspection struct {
 	decisionJSON        string
+	fencedText          bool
 	itemID              string
 	discardedMessageIDs map[string]struct{}
 	passthrough         bool
+}
+
+func (i autoReviewInspection) isDecisionItem(id, kind, name string) bool {
+	if id != i.itemID {
+		return false
+	}
+	if i.fencedText {
+		return kind == "message"
+	}
+	return kind == "function_call" && name == guardianDecisionToolName
 }
 
 func inspectAutoReviewOutput(output []json.RawMessage) (autoReviewInspection, error) {
 	result := autoReviewInspection{discardedMessageIDs: make(map[string]struct{})}
 	decisionCalls := 0
 	otherTerminalOutput := false
-	var decisionText string
+	var decisionText, messageID string
 	messageCount := 0
 	for _, raw := range output {
 		var item autoReviewOutputItem
@@ -390,6 +401,7 @@ func inspectAutoReviewOutput(output []json.RawMessage) (autoReviewInspection, er
 			result.discardedMessageIDs[item.ID] = struct{}{}
 			messageCount++
 			if messageCount == 1 {
+				messageID = item.ID
 				decisionText, _ = autoReviewMessageText(raw)
 			}
 		case "function_call":
@@ -422,6 +434,17 @@ func inspectAutoReviewOutput(output []json.RawMessage) (autoReviewInspection, er
 		if otherTerminalOutput || messageCount != 1 || decisionText == "" {
 			return result, errors.New("Guardian did not call submit_guardian_decision")
 		}
+		if inner, fenced := guardianJSONFence(decisionText); fenced {
+			decisionJSON, err := validateGuardianDecision(inner)
+			if err != nil {
+				return result, fmt.Errorf("invalid fenced Guardian decision: %w", err)
+			}
+			result.decisionJSON = decisionJSON
+			result.itemID = messageID
+			result.fencedText = true
+			delete(result.discardedMessageIDs, messageID)
+			return result, nil
+		}
 		if err := validateGuardianTextDecision(decisionText); err != nil {
 			return result, fmt.Errorf("Guardian did not call submit_guardian_decision and its text fallback is invalid: %w", err)
 		}
@@ -435,6 +458,16 @@ func inspectAutoReviewOutput(output []json.RawMessage) (autoReviewInspection, er
 		return result, errors.New("Guardian mixed its decision with other terminal output")
 	}
 	return result, nil
+}
+
+// guardianJSONFence recognizes one complete JSON fence surrounding the entire
+// message. The enclosed text must still satisfy the full decision schema.
+func guardianJSONFence(text string) (string, bool) {
+	opening, rest, ok := strings.Cut(text, "\n")
+	if !ok || strings.TrimSuffix(opening, "\r") != "```json" {
+		return "", false
+	}
+	return strings.CutSuffix(rest, "\n```")
 }
 
 func autoReviewMessageText(raw json.RawMessage) (string, error) {
@@ -607,7 +640,7 @@ func transformAutoReviewEventStream(body []byte) ([]byte, bool, error) {
 		switch event.event {
 		case "response.output_item.added":
 			item, _ := payload["item"].(map[string]any)
-			if itemString(item, "id") == inspection.itemID && itemString(item, "name") == guardianDecisionToolName {
+			if inspection.isDecisionItem(itemString(item, "id"), itemString(item, "type"), itemString(item, "name")) {
 				outputIndex := payload["output_index"]
 				transformed = append(transformed,
 					newServerSentEvent("response.output_item.added", map[string]any{
@@ -624,13 +657,17 @@ func transformAutoReviewEventStream(body []byte) ([]byte, bool, error) {
 				addedDecisionMessage = true
 				continue
 			}
+		case "response.content_part.added", "response.content_part.done", "response.output_text.delta", "response.output_text.done":
+			if inspection.fencedText && itemString(payload, "item_id") == inspection.itemID {
+				continue
+			}
 		case "response.function_call_arguments.delta", "response.function_call_arguments.done":
 			if itemString(payload, "item_id") == inspection.itemID {
 				continue
 			}
 		case "response.output_item.done":
 			item, _ := payload["item"].(map[string]any)
-			if itemString(item, "id") == inspection.itemID && itemString(item, "name") == guardianDecisionToolName {
+			if inspection.isDecisionItem(itemString(item, "id"), itemString(item, "type"), itemString(item, "name")) {
 				if !addedDecisionMessage {
 					return nil, false, errors.New("Guardian decision stream has no output_item.added event")
 				}
@@ -672,7 +709,7 @@ func transformAutoReviewEventStream(body []byte) ([]byte, bool, error) {
 				if _, discard := inspection.discardedMessageIDs[itemString(item, "id")]; discard && itemString(item, "type") == "message" {
 					continue
 				}
-				if itemString(item, "id") == inspection.itemID && itemString(item, "name") == guardianDecisionToolName {
+				if inspection.isDecisionItem(itemString(item, "id"), itemString(item, "type"), itemString(item, "name")) {
 					value = autoReviewDecisionMessage(inspection.itemID, inspection.decisionJSON)
 				}
 				transformedOutput = append(transformedOutput, value)
