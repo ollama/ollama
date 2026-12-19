@@ -456,6 +456,49 @@ Do not enable "mxfp8" by default.
 			thinkingEnabled: false,
 		},
 		{
+			// Seen in a server log: the model closed its thought, then opened
+			// a commentary channel it never closed, and the whole reply came
+			// back as thinking with empty content.
+			name:             "commentary_channel_after_thought_is_content",
+			input:            "<|channel>thought\nI will look up the forecast.<channel|><|channel>commentary\nChecking the forecast first.",
+			expectedContent:  "Checking the forecast first.",
+			expectedThinking: "I will look up the forecast.",
+			thinkingEnabled:  true,
+		},
+		{
+			name:             "closed_commentary_channel_then_content",
+			input:            "<|channel>thought\nPlan.<channel|><|channel>commentary\nFirst part.<channel|> Second part.",
+			expectedContent:  "First part. Second part.",
+			expectedThinking: "Plan.",
+			thinkingEnabled:  true,
+		},
+		{
+			name:            "tool_call_after_commentary",
+			input:           "<|channel>commentary\nChecking.<channel|><|tool_call>call:get_weather{}<tool_call|>",
+			expectedContent: "Checking.",
+			expectedToolCalls: []api.ToolCall{{
+				Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{})},
+			}},
+		},
+		{
+			name:            "commentary_channel_with_thinking_disabled_is_content",
+			input:           "<|channel>commentary\nThe answer is 42.",
+			expectedContent: "The answer is 42.",
+			thinkingEnabled: false,
+		},
+		{
+			name:             "single_word_unnamed_channel_stays_thinking",
+			input:            "<|channel>okay\nmore<channel|>Answer.",
+			expectedContent:  "Answer.",
+			expectedThinking: "okay\nmore",
+			thinkingEnabled:  true,
+		},
+		{
+			name:            "unnamed_channel_hidden_with_thinking_disabled",
+			input:           "<|channel>okay\nmore<channel|>Answer.",
+			expectedContent: "Answer.",
+		},
+		{
 			name:            "prefill_content_only",
 			input:           "Continuing content.",
 			expectedContent: "Continuing content.",
@@ -737,6 +780,7 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 		chunks           []string
 		expectedContent  string
 		expectedThinking string
+		disableThinking  bool
 	}{
 		{
 			name: "split_channel_open_tag",
@@ -756,12 +800,36 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 			expectedContent:  "content",
 			expectedThinking: "thinking here",
 		},
+		{
+			name:             "split_commentary_after_thought",
+			chunks:           strings.Split("<|channel>thought\nPlan.<channel|><|channel>commentary\nChecking.", ""),
+			expectedContent:  "Checking.",
+			expectedThinking: "Plan.",
+		},
+		{
+			name:            "split_commentary_with_thinking_disabled",
+			chunks:          strings.Split("<|channel>commentary\nFirst. <channel|>Second.", ""),
+			expectedContent: "First. Second.",
+			disableThinking: true,
+		},
+		{
+			name:             "split_unnamed_reasoning",
+			chunks:           strings.Split("<|channel>okay\nmore<channel|>Done.", ""),
+			expectedContent:  "Done.",
+			expectedThinking: "okay\nmore",
+		},
+		{
+			name:            "split_unnamed_reasoning_with_thinking_disabled",
+			chunks:          strings.Split("<|channel>okay\nmore<channel|>Done.", ""),
+			expectedContent: "Done.",
+			disableThinking: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parser := &Gemma4Parser{hasThinkingSupport: true}
-			parser.Init(nil, nil, &api.ThinkValue{Value: true})
+			parser.Init(nil, nil, &api.ThinkValue{Value: !tt.disableThinking})
 
 			var finalContent, finalThinking strings.Builder
 			for i, chunk := range tt.chunks {

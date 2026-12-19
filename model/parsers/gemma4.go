@@ -21,6 +21,7 @@ const (
 	Gemma4CollectingThinking
 	Gemma4CollectingToolCall
 	Gemma4IgnoringPostToolCallNoise
+	Gemma4CollectingCommentary
 )
 
 const (
@@ -42,7 +43,7 @@ type Gemma4Parser struct {
 	hasThinkingSupport    bool
 	thinkingEnabled       bool // true when both model supports and user requested thinking
 	contentPrefill        bool // true when the prompt continues assistant content
-	needsChannelNameStrip bool // true when we just entered thinking and need to strip "thought\n"
+	needsChannelNameStrip bool // true immediately after a channel opening tag
 }
 
 func (p *Gemma4Parser) HasToolSupport() bool {
@@ -251,77 +252,46 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		}
 		return events, false
 
-	case Gemma4CollectingThinking:
-		// Strip channel name (e.g., "thought\n") after <|channel>.
-		// Gemma 4 format: <|channel>thought\n...content...<channel|>
-		// In streaming mode, "thought" and "\n" may arrive in separate chunks.
+	case Gemma4CollectingThinking, Gemma4CollectingCommentary:
 		if p.needsChannelNameStrip {
-			if strings.HasPrefix(bufStr, "thought\n") {
-				bufStr = bufStr[len("thought\n"):]
-				p.buffer.Reset()
-				p.buffer.WriteString(bufStr)
-				p.needsChannelNameStrip = false
-			} else if !done && (bufStr == "thought" || strings.HasPrefix("thought\n", bufStr)) {
-				// Partial match — wait for more data.
+			const thought, commentary = "thought\n", "commentary\n"
+			switch {
+			case strings.HasPrefix(bufStr, thought):
+				bufStr = bufStr[len(thought):]
+			case strings.HasPrefix(bufStr, commentary):
+				bufStr = bufStr[len(commentary):]
+				p.state = Gemma4CollectingCommentary
+			case !done && (strings.HasPrefix(thought, bufStr) || strings.HasPrefix(commentary, bufStr)):
 				return events, false
-			} else {
-				// No match (different channel name or no newline) — don't strip.
-				p.needsChannelNameStrip = false
 			}
+			p.needsChannelNameStrip = false
 		}
 
-		if strings.Contains(bufStr, gemma4ThinkingCloseTag) {
-			split := strings.SplitN(bufStr, gemma4ThinkingCloseTag, 2)
-			thinking := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			remaining := strings.TrimLeftFunc(split[1], unicode.IsSpace)
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
+		// An unlabelled block is reasoning. Only explicit commentary is visible.
+		commentary := p.state == Gemma4CollectingCommentary
+		body, remaining, closed := strings.Cut(bufStr, gemma4ThinkingCloseTag)
+		if closed {
+			if !commentary {
+				body = strings.TrimRightFunc(body, unicode.IsSpace)
+				remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+			}
 			p.state = Gemma4CollectingContent
-
-			if len(thinking) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: thinking})
-			}
-			return events, true
+		} else if !done {
+			// Wait for a split close tag and whitespace that it may trim.
+			n := len(body) - overlap(body, gemma4ThinkingCloseTag)
+			n -= trailingWhitespaceLen(body[:n])
+			body, remaining = body[:n], body[n:]
 		}
-
-		// Check for partial close tag
-		if !done {
-			if overlapLen := overlap(bufStr, gemma4ThinkingCloseTag); overlapLen > 0 {
-				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
-				trailingLen := trailingWhitespaceLen(beforePartialTag)
-				ambiguousStart := len(beforePartialTag) - trailingLen
-
-				unambiguous := bufStr[:ambiguousStart]
-				ambiguous := bufStr[ambiguousStart:]
-				p.buffer.Reset()
-				p.buffer.WriteString(ambiguous)
-				if len(unambiguous) > 0 {
-					events = append(events, gemma4EventThinkingContent{content: unambiguous})
-				}
-				return events, false
+		p.buffer.Reset()
+		p.buffer.WriteString(remaining)
+		if body != "" {
+			if commentary {
+				events = append(events, gemma4EventContent{content: body})
+			} else {
+				events = append(events, gemma4EventThinkingContent{content: body})
 			}
 		}
-
-		// No close tag, emit thinking content (hold back trailing whitespace)
-		if !done {
-			whitespaceLen := trailingWhitespaceLen(bufStr)
-			ambiguousStart := len(bufStr) - whitespaceLen
-
-			unambiguous := bufStr[:ambiguousStart]
-			ambiguous := bufStr[ambiguousStart:]
-			p.buffer.Reset()
-			p.buffer.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: unambiguous})
-			}
-		} else {
-			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, gemma4EventThinkingContent{content: bufStr})
-			}
-		}
-		return events, false
+		return events, closed
 
 	case Gemma4CollectingToolCall:
 		if idx := strings.Index(bufStr, gemma4ToolCallCloseTag); idx != -1 {
