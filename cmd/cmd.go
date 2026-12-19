@@ -1888,6 +1888,8 @@ type runOptions struct {
 	Runner           string
 	ParentModel      string
 	LoadedMessages   []api.Message
+	LoadedSystem     string
+	LoadedTemplate   string
 	Prompt           string
 	Messages         []api.Message
 	WordWrap         bool
@@ -1944,6 +1946,8 @@ func (r runOptions) Copy() runOptions {
 		Runner:           r.Runner,
 		ParentModel:      r.ParentModel,
 		LoadedMessages:   loadedMessages,
+		LoadedSystem:     r.LoadedSystem,
+		LoadedTemplate:   r.LoadedTemplate,
 		Prompt:           r.Prompt,
 		Messages:         messages,
 		WordWrap:         r.WordWrap,
@@ -1966,6 +1970,12 @@ func (r runOptions) Copy() runOptions {
 func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 	opts.ParentModel = info.Details.ParentModel
 	opts.LoadedMessages = slices.Clone(info.Messages)
+	opts.LoadedSystem = info.System
+	opts.LoadedTemplate = ""
+	// Native chat templates cannot be passed to create as Go templates.
+	if info.TemplateSource == "go_template" {
+		opts.LoadedTemplate = info.Template
+	}
 	opts.ThinkingControls = nil
 	if info.Thinking.Valid() {
 		opts.ThinkingControls = info.Thinking.Clone()
