@@ -183,6 +183,10 @@ type Settings struct {
 	// CodexDesktopUsed records whether ChatGPT has successfully connected through Ollama.
 	// Only MarkCodexDesktopUsed updates it; SetSettings preserves the stored value.
 	CodexDesktopUsed bool
+
+	// CustomInstructions is sent as a system message at the start of every
+	// chat, so users can set standing instructions for the model.
+	CustomInstructions string
 }
 
 // Keep in sync with CURRENT_ONBOARDING_VERSION in app/ui/app/src/lib/onboarding.ts.
