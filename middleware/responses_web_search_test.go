@@ -78,11 +78,11 @@ func TestWebSearchResponsesWriterNonStreaming(t *testing.T) {
 	if response.Output[0].Action == nil || response.Output[0].Action.Query != "ollama news" {
 		t.Fatalf("search action = %#v", response.Output[0].Action)
 	}
-	if response.Usage == nil || response.Usage.InputTokens != 12 || response.Usage.OutputTokens != 5 {
+	if response.Usage == nil || response.Usage.InputTokens != 7 || response.Usage.OutputTokens != 5 {
 		t.Fatalf("usage = %#v", response.Usage)
 	}
-	if response.Usage.InputTokensDetails.CachedTokens != 5 {
-		t.Fatalf("cached input tokens = %d, want 5", response.Usage.InputTokensDetails.CachedTokens)
+	if response.Usage.InputTokensDetails.CachedTokens != 3 {
+		t.Fatalf("cached input tokens = %d, want 3", response.Usage.InputTokensDetails.CachedTokens)
 	}
 	if len(response.Output[1].Content[0].Annotations) != 0 {
 		t.Fatalf("annotations = %#v, want none", response.Output[1].Content[0].Annotations)
@@ -668,6 +668,81 @@ func TestResponsesMiddlewareWebSearchReasoningBeforeClientTools(t *testing.T) {
 	}
 }
 
+func TestResponsesMiddlewareWebSearchUsageReportsFinalPrompt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			// Every follow-up re-sends the full conversation, so each prompt
+			// already includes the previous one. Summing them would report
+			// roughly three times the real context size.
+			legs := []api.Metrics{
+				{PromptEvalCount: 370_000, PromptEvalCachedCount: testIntPtr(0), EvalCount: 30},
+				{PromptEvalCount: 370_500, PromptEvalCachedCount: testIntPtr(370_000), EvalCount: 40},
+				{PromptEvalCount: 371_000, PromptEvalCachedCount: testIntPtr(370_500), EvalCount: 200},
+			}
+			searchCall := func(id, query string) []api.ToolCall {
+				return []api.ToolCall{{ID: id, Function: api.ToolCallFunction{Name: "web_search", Arguments: testArgs(map[string]any{"query": query})}}}
+			}
+			searches, followUps := 0, 0
+			router := gin.New()
+			router.POST("/v1/responses", ResponsesMiddleware(), func(c *gin.Context) {
+				writer := c.Writer.(*WebSearchResponsesWriter)
+				writer.search = func(context.Context, string) (*api.WebSearchResponse, error) {
+					searches++
+					return &api.WebSearchResponse{Results: []api.WebSearchResult{{Title: "Result", URL: "https://example.com"}}}, nil
+				}
+				writer.followUpChat = func(context.Context, []api.Message, api.Tools) (api.ChatResponse, error) {
+					followUps++
+					if followUps == 1 {
+						return api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: searchCall("call_2", "second")}, Metrics: legs[1]}, nil
+					}
+					return api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "answer"}, Metrics: legs[2]}, nil
+				}
+				initial := api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: searchCall("call_1", "first")}, Metrics: legs[0]}
+				if err := json.NewEncoder(c.Writer).Encode(initial); err != nil {
+					t.Fatal(err)
+				}
+			})
+			body := fmt.Sprintf(`{"model":"test-model","stream":%t,"input":"search twice","tools":[{"type":"web_search"}]}`, stream)
+			request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+			}
+			if searches != 2 || followUps != 2 {
+				t.Fatalf("searches=%d follow-ups=%d, want 2 each", searches, followUps)
+			}
+
+			var response openai.ResponsesResponse
+			if stream {
+				for _, block := range strings.Split(recorder.Body.String(), "\n\n") {
+					if data, ok := strings.CutPrefix(block, "event: response.completed\ndata: "); ok {
+						var event struct {
+							Response openai.ResponsesResponse `json:"response"`
+						}
+						if err := json.Unmarshal([]byte(data), &event); err != nil {
+							t.Fatal(err)
+						}
+						response = event.Response
+					}
+				}
+			} else if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Usage == nil {
+				t.Fatalf("missing usage: %s", recorder.Body.String())
+			}
+			want := openai.ResponsesUsage{InputTokens: 371_000, OutputTokens: 270, TotalTokens: 371_270}
+			want.InputTokensDetails.CachedTokens = 370_500
+			if *response.Usage != want {
+				t.Fatalf("usage = %+v, want %+v", *response.Usage, want)
+			}
+		})
+	}
+}
+
 func TestWebSearchResponsesWriterStreamingMixedFollowUpDoesNotLatchText(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -885,8 +960,8 @@ func TestWebSearchResponsesWriterFinalizesAtSearchLimit(t *testing.T) {
 			} else if final.Type != "message" || len(final.Content) != 1 || final.Content[0].Text != "Rain expected, based on the available results." {
 				t.Fatalf("final answer lost: %#v", final)
 			}
-			if response.Usage == nil || response.Usage.InputTokens != 55 || response.Usage.OutputTokens != 33 || response.Usage.InputTokensDetails.CachedTokens != 22 {
-				t.Fatalf("usage = %#v, want all eleven model responses", response.Usage)
+			if response.Usage == nil || response.Usage.InputTokens != 5 || response.Usage.OutputTokens != 33 || response.Usage.InputTokensDetails.CachedTokens != 2 {
+				t.Fatalf("usage = %#v, want last prompt and output from all eleven model responses", response.Usage)
 			}
 		})
 	}

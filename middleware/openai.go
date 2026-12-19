@@ -959,8 +959,14 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		if err != nil {
 			return api.ChatResponse{}, calls, usage, err
 		}
-		usage.PromptEvalCount += followUp.Metrics.PromptEvalCount
-		usage.PromptEvalCachedCount = addOptionalInts(usage.PromptEvalCachedCount, followUp.Metrics.PromptEvalCachedCount)
+		// Each follow-up re-sends the whole conversation, so its prompt already
+		// contains every earlier prompt. Report the latest prompt rather than a
+		// sum so input_tokens reflects the context size, which clients use to
+		// decide when to compact. Each call generates new output tokens.
+		if followUp.Metrics.PromptEvalCount > 0 {
+			usage.PromptEvalCount = followUp.Metrics.PromptEvalCount
+			usage.PromptEvalCachedCount = followUp.Metrics.PromptEvalCachedCount
+		}
 		usage.EvalCount += followUp.Metrics.EvalCount
 
 		next, hasWebSearch, mixed := findWebSearchToolCall(followUp.Message.ToolCalls)
