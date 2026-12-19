@@ -71,6 +71,15 @@ describe("fileValidation", () => {
       expect(result.error).toBe("File too large");
     });
 
+    it("should accept Objective-C and C++ source files", () => {
+      // .m, .mm and .cxx were selectable in the upload panel but rejected by validation (#20535)
+      for (const name of ["main.m", "main.mm", "main.cxx"]) {
+        const file = createMockFile(name, 1024, "text/plain");
+        const result = validateFile(file, { hasVisionCapability: true });
+        expect(result.valid).toBe(true);
+      }
+    });
+
     it("should reject unsupported file types", () => {
       const file = createMockFile("test.xyz", 1024, "application/xyz");
       const result = validateFile(file, {
