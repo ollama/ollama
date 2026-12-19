@@ -467,6 +467,20 @@ export class SettingsResponse {
 	    return a;
 	}
 }
+export class UpdateCheckResponse {
+    currentVersion: string;
+    updateAvailable: boolean;
+    updateVersion?: string;
+    updateDownloaded: boolean;
+
+    constructor(source: any = {}) {
+        if ('string' === typeof source) source = JSON.parse(source);
+        this.currentVersion = source["currentVersion"];
+        this.updateAvailable = source["updateAvailable"];
+        this.updateVersion = source["updateVersion"];
+        this.updateDownloaded = source["updateDownloaded"];
+    }
+}
 export class HealthResponse {
     healthy: boolean;
 
