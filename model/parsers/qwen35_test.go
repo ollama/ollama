@@ -611,3 +611,61 @@ func TestQwen35ParserToolCallWithTools(t *testing.T) {
 		t.Fatalf("calls=%#v err=%v; want an error", calls, err)
 	}
 }
+
+// A tool call quoted as an example inside thinking must stay thinking text
+// even when a chunk boundary falls before the real </think>: the result must
+// not depend on how the stream was chunked. Regression test for #20169.
+func TestQwen35ParserToolCallExampleInThinkingIsNotEmitted(t *testing.T) {
+	tools := []api.Tool{tool("record_label", nil)}
+	think := &api.ThinkValue{Value: true}
+
+	example := "Example: <tool_call><function=record_label></function></tool_call>"
+	final := "</think><tool_call><function=record_label></function></tool_call>"
+
+	for _, chunks := range rippleChunkings(example + final) {
+		content, thinking, calls, err := qwen35ParseChunks(tools, think, chunks)
+		if err != nil {
+			t.Fatalf("chunks %q: parse failed: %v", chunks, err)
+		}
+		if content != "" {
+			t.Fatalf("chunks %q: expected empty content, got %q", chunks, content)
+		}
+		if thinking != example {
+			t.Fatalf("chunks %q: expected thinking %q, got %q", chunks, example, thinking)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("chunks %q: expected 1 tool call, got %d", chunks, len(calls))
+		}
+		if calls[0].Function.Name != "record_label" {
+			t.Fatalf("chunks %q: expected tool name %q, got %q", chunks, "record_label", calls[0].Function.Name)
+		}
+	}
+}
+
+// Control for the missing-</think> recovery: when the stream ends without a
+// </think>, a tool call emitted from thinking is still recovered, however
+// the stream was chunked.
+func TestQwen35ParserToolCallWithoutThinkCloseRecoveredAtDone(t *testing.T) {
+	tools := []api.Tool{tool("record_label", nil)}
+	think := &api.ThinkValue{Value: true}
+
+	input := "Need the label<tool_call><function=record_label></function></tool_call>"
+	for _, chunks := range rippleChunkings(input) {
+		content, thinking, calls, err := qwen35ParseChunks(tools, think, chunks)
+		if err != nil {
+			t.Fatalf("chunks %q: parse failed: %v", chunks, err)
+		}
+		if content != "" {
+			t.Fatalf("chunks %q: expected empty content, got %q", chunks, content)
+		}
+		if thinking != "Need the label" {
+			t.Fatalf("chunks %q: expected thinking %q, got %q", chunks, "Need the label", thinking)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("chunks %q: expected 1 tool call, got %d", chunks, len(calls))
+		}
+		if calls[0].Function.Name != "record_label" {
+			t.Fatalf("chunks %q: expected tool name %q, got %q", chunks, "record_label", calls[0].Function.Name)
+		}
+	}
+}
