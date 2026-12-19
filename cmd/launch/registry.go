@@ -33,7 +33,7 @@ type IntegrationInfo struct {
 	Description string
 }
 
-var launcherIntegrationOrder = []string{"claude", "chatgpt", "hermes", "openclaw", "opencode", "hermes-desktop", "codex", "copilot", "omp", "cline", "droid", "dsh", "pi", "pool", "qwen"}
+var launcherIntegrationOrder = []string{"claude", "chatgpt", "hermes", "openclaw", "opencode", "hermes-desktop", "codex", "copilot", "omp", "cline", "droid", "dsh", "pi", "pool", "qwen", "nodecode"}
 
 var integrationSpecs = []*IntegrationSpec{
 	{
@@ -317,6 +317,18 @@ var integrationSpecs = []*IntegrationSpec{
 				return err
 			},
 			URL: "https://qwen.ai/qwencode",
+		},
+	},
+	{
+		Name:        nodecodeIntegrationName,
+		Runner:      &Nodecode{},
+		Description: "Open-source Common Lisp coding agent for the terminal",
+		Install: IntegrationInstallSpec{
+			CheckInstalled: func() bool {
+				_, err := (&Nodecode{}).findPath()
+				return err == nil
+			},
+			URL: nodecodeInstallURL,
 		},
 	},
 }
