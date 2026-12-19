@@ -1,7 +1,6 @@
 package nemotron_h
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	"math"
@@ -106,9 +105,9 @@ func (m *Model) preprocessImage(data []byte, maxPatches int) (pixels []float32, 
 		return nil, 0, 0, fmt.Errorf("model has no vision config")
 	}
 
-	src, _, err := image.Decode(bytes.NewReader(data))
+	src, err := model.DecodeImage(data)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("decode image: %w", err)
+		return nil, 0, 0, err
 	}
 	bounds := src.Bounds()
 	srcW, srcH := bounds.Dx(), bounds.Dy()

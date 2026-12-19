@@ -62,9 +62,9 @@ func NewDecisionBackbone(root *model.Root) (*VLModel, error) {
 // processor, as decision checkpoints are trained: bicubic to the truncated
 // scaled size, keeping the aspect ratio. Smaller pictures are returned as is.
 func CapImagePixels(data []byte, maxPixels int) ([]byte, error) {
-	source, _, err := image.Decode(bytes.NewReader(data))
+	source, err := model.DecodeImage(data)
 	if err != nil {
-		return nil, fmt.Errorf("decode image: %w", err)
+		return nil, err
 	}
 	bounds := source.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
