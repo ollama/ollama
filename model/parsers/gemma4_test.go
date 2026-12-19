@@ -1536,6 +1536,58 @@ func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
 	}
 }
 
+func TestGemma4Parser_RepairsDuplicateStringDelimiterBeforeClosingBrackets(t *testing.T) {
+	parser := &Gemma4Parser{hasThinkingSupport: true}
+	parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+	input := `<|tool_call>call:todo_write{todos:[{content:<|"|>Implement gen_data.py<|"|>,status:<|"|>in_progress<|"|>},{content:<|"|>Generate final files and commit to git<|"|>,status:<|"|>pending<|"|><|"|>}]}<tool_call|>`
+	content, _, toolCalls, err := parser.Add(input, true)
+	if err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	if content != "" {
+		t.Errorf("content = %q, want empty", content)
+	}
+
+	want := []api.ToolCall{{
+		Function: api.ToolCallFunction{
+			Name: "todo_write",
+			Arguments: testArgs(map[string]any{
+				"todos": []any{
+					map[string]any{
+						"content": "Implement gen_data.py",
+						"status":  "in_progress",
+					},
+					map[string]any{
+						"content": "Generate final files and commit to git",
+						"status":  "pending",
+					},
+				},
+			}),
+		},
+	}}
+	if diff := cmp.Diff(want, toolCalls, argsComparer); diff != "" {
+		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+	}
+
+	emptyParser := &Gemma4Parser{hasThinkingSupport: true}
+	emptyParser.Init(nil, nil, &api.ThinkValue{Value: false})
+	emptyInput := `<|tool_call>call:set_values{value:<|"|><|"|>}<tool_call|>`
+	_, _, emptyCalls, err := emptyParser.Add(emptyInput, true)
+	if err != nil {
+		t.Fatalf("Add() empty string error = %v", err)
+	}
+	wantEmpty := []api.ToolCall{{
+		Function: api.ToolCallFunction{
+			Name:      "set_values",
+			Arguments: testArgs(map[string]any{"value": ""}),
+		},
+	}}
+	if diff := cmp.Diff(wantEmpty, emptyCalls, argsComparer); diff != "" {
+		t.Errorf("empty string tool calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
 
