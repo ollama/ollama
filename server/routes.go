@@ -2457,26 +2457,27 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.Any(proxy.CodexDesktopPathPrefix+"/*path", gin.WrapH(codexDesktopProxy))
 
 	// Local model cache management (new implementation is at end of function)
-	r.POST("/api/pull", s.PullHandler)
-	r.POST("/api/push", s.PushHandler)
+	readOnly := readOnlyMiddleware()
+	r.POST("/api/pull", readOnly, s.PullHandler)
+	r.POST("/api/push", readOnly, s.PushHandler)
 	r.HEAD("/api/tags", s.ListHandler)
 	r.GET("/api/tags", s.ListHandler)
 	r.POST("/api/show", s.ShowHandler)
-	r.DELETE("/api/delete", s.DeleteHandler)
+	r.DELETE("/api/delete", readOnly, s.DeleteHandler)
 
 	r.POST("/api/me", s.WhoamiHandler)
 	r.GET("/api/balance", s.BalanceHandler)
 	r.GET("/api/usage", s.UsageHandler)
 
-	r.POST("/api/signout", s.SignoutHandler)
+	r.POST("/api/signout", readOnly, s.SignoutHandler)
 	// deprecated
-	r.DELETE("/api/user/keys/:encodedKey", s.SignoutHandler)
+	r.DELETE("/api/user/keys/:encodedKey", readOnly, s.SignoutHandler)
 
 	// Create
-	r.POST("/api/create", s.CreateHandler)
-	r.POST("/api/blobs/:digest", s.CreateBlobHandler)
+	r.POST("/api/create", readOnly, s.CreateHandler)
+	r.POST("/api/blobs/:digest", readOnly, s.CreateBlobHandler)
 	r.HEAD("/api/blobs/:digest", s.HeadBlobHandler)
-	r.POST("/api/copy", s.CopyHandler)
+	r.POST("/api/copy", readOnly, s.CopyHandler)
 	r.POST("/api/experimental/web_search", s.WebSearchExperimentalHandler)
 	r.POST("/api/experimental/web_fetch", s.WebFetchExperimentalHandler)
 	r.GET("/api/experimental/model-recommendations", s.ModelRecommendationsExperimentalHandler)
