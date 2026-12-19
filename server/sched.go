@@ -79,6 +79,7 @@ type Scheduler struct {
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
 	waitForRecovery time.Duration
+	prefillCacheDir string
 }
 
 // loadedModelsForName returns models still owned by loaded runners. The models
@@ -518,6 +519,9 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				}
 				s.loadedMu.Unlock()
 				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
+				if r, ok := runner.llama.(interface{ ShutdownForReload(context.Context) }); ok && !runner.loading {
+					r.ShutdownForReload(ctx)
+				}
 				// Keep the runner accounted for until Close finishes, without
 				// blocking requests for other loaded models during shutdown.
 				runner.unload()
@@ -637,6 +641,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
+			if completion {
+				config.PrefillCacheDir = s.prefillCacheDir
+			}
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp

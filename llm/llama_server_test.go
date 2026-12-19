@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -1406,6 +1407,59 @@ func TestLlamaServerPreservedTokens(t *testing.T) {
 			got := llamaServerPreservedTokens(tt.parserTokens, tt.toolCallTag)
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("llamaServerPreservedTokens = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLlamaServerShutdownForReload(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("disk prompt caching is enabled only on Linux")
+	}
+	if mode := os.Getenv("OLLAMA_TEST_RELOAD"); mode != "" {
+		interrupt := make(chan os.Signal, 1)
+		signal.Notify(interrupt, os.Interrupt)
+		fmt.Print("ready")
+		<-interrupt
+		if mode == "stuck" {
+			time.Sleep(time.Minute)
+		}
+		return
+	}
+
+	for _, mode := range []string{"enabled", "disabled", "stuck"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestLlamaServerShutdownForReload$")
+			cmd.Env = append(os.Environ(), "OLLAMA_TEST_RELOAD="+mode)
+			out, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &llamaServerRunner{cmd: cmd, done: make(chan struct{})}
+			if mode != "disabled" {
+				r.launch.config.PrefillCacheDir = t.TempDir()
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(out, make([]byte, len("ready"))); err != nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatal(err)
+			}
+			go func() { r.doneErr = cmd.Wait(); close(r.done) }()
+			defer func() { _ = cmd.Process.Kill(); <-r.done }()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			r.ShutdownForReload(ctx)
+			if ctx.Err() != nil {
+				t.Fatal("shutdown waited for scheduler cancellation")
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if (r.doneErr == nil) != (mode == "enabled") {
+				t.Fatalf("unexpected process exit: %v", r.doneErr)
 			}
 		})
 	}
