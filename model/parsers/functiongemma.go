@@ -26,6 +26,9 @@ type FunctionGemmaParser struct {
 	buffer    strings.Builder
 	tools     []api.Tool
 	callIndex int
+	// openConsumed reports that the buffer starts just after a
+	// <start_function_call> tag that eat removed.
+	openConsumed bool
 }
 
 func (p *FunctionGemmaParser) HasToolSupport() bool     { return true }
@@ -43,6 +46,7 @@ func (p *FunctionGemmaParser) Init(tools []api.Tool, lastMessage *api.Message, t
 	p.tools = tools
 	p.state = FunctionGemmaCollectingContent
 	p.callIndex = 0
+	p.openConsumed = false
 	return tools
 }
 
@@ -64,6 +68,9 @@ func (functionGemmaEventToolCall) isFunctionGemmaEvent() {}
 func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
 	events := p.parseEvents()
+	if done {
+		events = append(events, p.flush()...)
+	}
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -82,6 +89,34 @@ func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking
 	}
 
 	return contentSb.String(), "", toolCalls, nil
+}
+
+// flush returns what eat is still holding when the stream ends. In content
+// that is a partial <start_function_call> tag, which can no longer complete.
+// In a tool call it is a call that never reached <end_function_call>; like
+// the qwen3-coder parser, it is returned as text rather than dropped or
+// guessed at.
+func (p *FunctionGemmaParser) flush() []functionGemmaEvent {
+	rest := p.buffer.String()
+	p.buffer.Reset()
+	state := p.state
+	p.state = FunctionGemmaCollectingContent
+
+	switch state {
+	case FunctionGemmaCollectingContent:
+		if rest != "" {
+			return []functionGemmaEvent{FunctionGemmaEventContent{content: rest}}
+		}
+	case FunctionGemmaCollectingToolCalls:
+		if p.openConsumed {
+			rest = functionGemmaFunctionCallOpen + rest
+		}
+		p.openConsumed = false
+		if rest != "" {
+			return []functionGemmaEvent{FunctionGemmaEventContent{content: rest}}
+		}
+	}
+	return nil
 }
 
 func (p *FunctionGemmaParser) parseEvents() []functionGemmaEvent {
@@ -122,6 +157,7 @@ func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(split[1])
 			p.state = FunctionGemmaCollectingToolCalls
+			p.openConsumed = true
 			if content != "" {
 				return []functionGemmaEvent{FunctionGemmaEventContent{content: content}}, true
 			}
@@ -141,6 +177,7 @@ func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
 			remaining := split[1]
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
+			p.openConsumed = false
 
 			var events []functionGemmaEvent
 			if tc, err := p.parseToolCall(split[0]); err == nil {
