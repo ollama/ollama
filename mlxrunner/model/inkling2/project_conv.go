@@ -59,7 +59,8 @@ func projectConv(x, weight, scales, biases, state, conv, residual *mlx.Array, sc
 		Inputs: inputs,
 		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: dtype}},
 		Ints: []mlx.KernelIntArg{
-			{Name: "Rows", Value: tokens},
+			{Name: "Rows", Value: shortRowsCompiled(tokens)},
+			{Name: "Total", Value: tokens},
 			{Name: "Width", Value: width},
 			{Name: "Taps", Value: taps},
 			{Name: "HasResidual", Value: hasResidual},
@@ -94,31 +95,32 @@ const uint columns = weight_shape[0];
 const uint lane = thread_index_in_simdgroup, threads = threads_per_threadgroup.x;
 const uint c = threadgroup_position_in_grid.x * (threads / 32) + simdgroup_index_in_threadgroup;
 if (c >= columns) return;
-// ShortMatmul with one column per SIMD group, unstaged.
+// ShortMatmul with one column per SIMD group.
+const uint base = Rows == Total ? 0 : threadgroup_position_in_grid.y * Rows;
 float acc[Rows] = {};
 for (uint k0 = 0; k0 < Width; k0 += 256) {
     const uint k = k0 + lane * 8;
     if (k < Width) {
         float wv[8];
         load8(weight + size_t(c) * Width + k, wv);
-        for (uint m = 0; m < Rows; ++m) {
+        for (uint m = 0; m < Rows && (Rows == Total || base + m < Total); ++m) {
             float xv[8];
             load8(x + m * Width + k, xv);
             for (uint j = 0; j < 8; ++j) acc[m] = fma(xv[j], wv[j], acc[m]);
         }
     }
 }
-float rounded[Rows];
-for (uint m = 0; m < Rows; ++m) {
+float rounded[Total];
+for (uint m = 0; m < Total; ++m) {
     const bfloat value = bfloat(simd_sum(acc[m]));
     rounded[m] = float(value);
     if (lane == m) product[size_t(m) * columns + c] = value;
 }
 // ShortConvolution(Add) with fixed taps over [state; product].
-if (lane < Rows + Tail) {
+if (lane < Total + Tail) {
 #pragma clang fp contract(off)
 #define WINDOW(j) ((j) < Tail ? float(state[size_t(j) * columns + c]) : rounded[(j) - Tail])
-    if (lane < Rows) {
+    if (lane < Total) {
         const uint t = lane;
         float sum = 0.0f;
         for (uint i = 0; i < Taps; ++i) {
@@ -130,8 +132,8 @@ if (lane < Rows + Tail) {
         const size_t at = size_t(t) * columns + c;
         out[at] = HasResidual ? OutT(float(residual[at]) + float(r)) : OutT(r);
     } else {
-        const uint j = lane - Rows;
-        next[size_t(j) * columns + c] = bfloat(WINDOW(Rows + j));
+        const uint j = lane - Total;
+        next[size_t(j) * columns + c] = bfloat(WINDOW(Total + j));
     }
 #undef WINDOW
 }

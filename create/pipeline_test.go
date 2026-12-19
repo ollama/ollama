@@ -117,6 +117,80 @@ func TestCreatePipelineRejectsUnsupportedArchitectureBeforeWriting(t *testing.T)
 	}
 }
 
+func TestCreatePipelineValidatesGLMFullConfig(t *testing.T) {
+	const config = `{
+		"architectures": ["GlmMoeDsaForCausalLM"],
+		"model_type": "glm_moe_dsa",
+		"hidden_size": 8,
+		"vocab_size": 32,
+		"num_hidden_layers": 2,
+		"num_attention_heads": 2,
+		"num_key_value_heads": 2,
+		"max_position_embeddings": 32,
+		"rms_norm_eps": 0.00001,
+		"q_lora_rank": 4,
+		"kv_lora_rank": 4,
+		"qk_nope_head_dim": 4,
+		"qk_rope_head_dim": 4,
+		"v_head_dim": 4,
+		"index_n_heads": 2,
+		"index_head_dim": 4,
+		"index_topk": 4,
+		"indexer_types": ["full", "shared"],
+		"n_routed_experts": 2,
+		"n_group": 1,
+		"num_experts_per_tok": 1,
+		"routed_scaling_factor": 2.5,
+		"rope_parameters": {"rope_type": "default", "rope_theta": 8000000}
+	}`
+
+	for _, tt := range []struct {
+		name    string
+		config  string
+		wantErr string
+	}{
+		{name: "GLM 5.3 indexer layout", config: config},
+		{
+			name:    "older GLM config without indexer layout",
+			config:  strings.Replace(config, `"indexer_types": ["full", "shared"],`, "", 1),
+			wantErr: "unsupported GLM 5.3 source config: GLM indexer layout",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfigJSON(t, dir, tt.config)
+			createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
+				st.NewTensorDataFromBytes("model.norm.weight", "BF16", []int32{8}, make([]byte, 16)),
+			})
+
+			store := newCaptureStore()
+			var got model.ConfigV2
+			err := Create(context.Background(), "mymodel", dir, testPipelineOptions(), store, func(_ context.Context, _ string, info ManifestInfo) error {
+				if tt.wantErr != "" {
+					t.Fatal("Create() published a manifest for an unsupported GLM config")
+				}
+				got = info.ModelConfig
+				return nil
+			}, func(string) {})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Create() error = %v, want %q", err, tt.wantErr)
+				}
+				if len(store.blobs) != 0 {
+					t.Fatalf("Create() wrote blobs before validation: %v", store.names())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Create() error = %v", err)
+			}
+			if got.Parser != "glm-5.3" || got.Renderer != "glm-5.3" {
+				t.Errorf("parser/renderer = %q/%q, want glm-5.3/glm-5.3", got.Parser, got.Renderer)
+			}
+		})
+	}
+}
+
 func TestCreatePipelineRejectsInvalidRequiresBeforeWriting(t *testing.T) {
 	dir := t.TempDir()
 	writeConfigJSON(t, dir, `{"architectures":["Qwen3ForCausalLM"]}`)

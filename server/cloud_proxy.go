@@ -29,6 +29,7 @@ const (
 	defaultCloudProxyBaseURL       = "https://ollama.com:443"
 	defaultCloudProxySigningHost   = "ollama.com"
 	cloudProxyBaseURLEnv           = "OLLAMA_CLOUD_BASE_URL"
+	cloudProxyCopyErrorKey         = "cloud_proxy_copy_error"
 	cloudWebSearchOrchestrationKey = "cloud_web_search_orchestration"
 	cloudProxyClientVersionHeader  = "X-Ollama-Client-Version"
 
@@ -275,10 +276,27 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			"request_context_err", ctxErr,
 			"error", err,
 		)
-		if transformChat && ctxErr == nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read cloud response: " + err.Error()})
+		if ctxErr != nil {
+			return
 		}
-		return
+		err = fmt.Errorf("failed to read cloud response: %w", err)
+		if !transformChat {
+			if c.Writer.Written() {
+				c.Set(cloudProxyCopyErrorKey, err)
+				return
+			}
+			// The JSON error body replaces the upstream representation.
+			c.Writer.Header().Del("Content-Encoding")
+			c.Header("Content-Type", "application/json")
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+	}
+}
+
+func abortInterruptedCloudResponse(c *gin.Context) {
+	c.Next()
+	if c.GetError(cloudProxyCopyErrorKey) != nil {
+		panic(http.ErrAbortHandler)
 	}
 }
 

@@ -17,24 +17,23 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/model"
-	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
-func TestModelCloseReleasesPLEMappings(t *testing.T) {
+func TestModelCloseReleasesPLEShards(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ple")
 	if err := os.WriteFile(path, []byte{1}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mapping, err := model.OpenHostMapping(path)
+	file, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Model{hostPLE: map[string]*hostPLETable{"ple": {shards: []*hostPLEShard{{mapping: mapping}}}}}
+	m := &Model{hostPLE: map[string]*hostPLETable{"ple": {shards: []*hostPLEShard{{file: file}}}}}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mapping.Bytes(0, 1); err == nil {
-		t.Fatal("PLE mapping remains readable after model close")
+	if _, err := file.ReadAt(make([]byte, 1), 0); err == nil {
+		t.Fatal("PLE shard remains readable after model close")
 	}
 	if err := m.Close(); err != nil {
 		t.Fatalf("second model close: %v", err)
@@ -86,16 +85,7 @@ func TestHostPLELookupMatchesResidentEmbedding(t *testing.T) {
 				if tc.groupSize != "" {
 					metadata["group_size"] = tc.groupSize
 				}
-				blob, err := io.ReadAll(safetensors.BuildPackedSafetensorsReaderWithMetadata(data, metadata))
-				if err != nil {
-					t.Fatal(err)
-				}
-				layer, err := manifest.NewLayer(bytes.NewReader(blob), manifest.MediaTypeImageTensor)
-				if err != nil {
-					t.Fatal(err)
-				}
-				layer.Name = name
-				layers = append(layers, layer)
+				layers = append(layers, testPLEShardLayer(t, name, data, metadata))
 			}
 			layerByName := make(map[string]manifest.Layer, len(layers))
 			quant := make(map[string]*model.TensorQuantInfo, len(layers))
@@ -104,7 +94,7 @@ func TestHostPLELookupMatchesResidentEmbedding(t *testing.T) {
 				group, _ := strconv.Atoi(tc.groupSize)
 				quant[layer.Name] = &model.TensorQuantInfo{QuantType: "nvfp4", GroupSize: group}
 			}
-			table, err := openHostPLETable(layerByName, quant, prefix, shardCount, rowWidth)
+			table, err := openHostPLETable(layerByName, quant, prefix, shardCount, rowWidth, testPLECacheRows)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -122,26 +112,32 @@ func TestHostPLELookupMatchesResidentEmbedding(t *testing.T) {
 			}
 
 			mlxtest.Run(t, func(t *mlxtest.T) {
-				ids := mlx.FromValues([]int64{5, 0, 3, 3, 2, 4}, 2, 3)
-				got := table.lookup(ids).AsType(mlx.DTypeFloat32)
-				want := (&nn.QuantizedEmbedding{
-					Weight:    mlx.FromValues(weights, shardCount*rowsPerShard, rowWidth/8),
-					Scales:    mlx.FromValues(scales, shardCount*rowsPerShard, rowWidth/16),
-					GroupSize: 16,
-					Bits:      4,
-					Mode:      "nvfp4",
-				}).Forward(ids).AsType(mlx.DTypeFloat32)
-				mlx.Eval(got, want)
-				wantValues := want.Floats()
-				for row, id := range []int{5, 0, 3, 3, 2, 4} {
-					if factor := tc.globals[id/rowsPerShard]; factor != 0 {
-						for col := range rowWidth {
-							wantValues[row*rowWidth+col] *= factor
+				// Repeated ids (3 appears twice) prove the staged gather
+				// reuses one staged row where the old gather copied both.
+				rows := []int32{5, 0, 3, 3, 2, 4}
+				ids := mlx.FromValues(int64s(rows), 2, 3)
+				got := table.lookupStaged(table.startStage(rows, []int{2, 3})).AsType(mlx.DTypeFloat32)
+
+				// The reference is the old gather's exact op sequence: take
+				// the whole table's packed rows, dequantize with the per-row
+				// shard scale.
+				gatheredWeight := mlx.Take(mlx.FromValues(weights, shardCount*rowsPerShard, rowWidth/8), ids, 0)
+				gatheredScale := mlx.Take(mlx.FromValues(scales, shardCount*rowsPerShard, rowWidth/16), ids, 0)
+				var global *mlx.Array
+				if tc.globals != [2]float32{} {
+					values := make([]float32, len(rows))
+					for i, id := range rows {
+						values[i] = table.shards[int(id)/table.rows].globalScale
+						if values[i] == 0 {
+							values[i] = mlx.Nvfp4MaxProduct
 						}
 					}
+					global = mlx.FromValues(values, 2, 3)
 				}
-				if !slices.Equal(got.Floats(), wantValues) {
-					t.Fatalf("host lookup = %v, want %v", got.Floats(), wantValues)
+				want := mlx.Dequantize(gatheredWeight, gatheredScale, nil, 16, 4, "nvfp4", global).AsType(mlx.DTypeFloat32)
+				mlx.Eval(got, want)
+				if !slices.Equal(got.Floats(), want.Floats()) {
+					t.Fatalf("staged lookup = %v, want %v", got.Floats(), want.Floats())
 				}
 			})
 		})
@@ -154,10 +150,33 @@ func TestResidentPLEDoesNotSkipTensors(t *testing.T) {
 	}
 }
 
+// testPLEShardLayer writes one shard's tensors as a blob under OLLAMA_MODELS.
+func testPLEShardLayer(t *testing.T, name string, data []*safetensors.TensorData, metadata map[string]string) manifest.Layer {
+	t.Helper()
+	blob, err := io.ReadAll(safetensors.BuildPackedSafetensorsReaderWithMetadata(data, metadata))
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer, err := manifest.NewLayer(bytes.NewReader(blob), manifest.MediaTypeImageTensor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer.Name = name
+	return layer
+}
+
 func uint32Bytes(values []uint32) []byte {
 	data := make([]byte, len(values)*4)
 	for i, value := range values {
 		binary.LittleEndian.PutUint32(data[i*4:], value)
 	}
 	return data
+}
+
+func int64s(values []int32) []int64 {
+	out := make([]int64, len(values))
+	for i, v := range values {
+		out[i] = int64(v)
+	}
+	return out
 }

@@ -119,7 +119,8 @@ func eat(s *HarmonyParser) ([]HarmonyEvent, bool) {
 			split := strings.SplitN(s.acc.String(), s.MessageStartTag, 2)
 			before := split[0]
 			if before != "" {
-				slog.Warn("harmony parser: found message start tag in the middle of the content", "content", s.acc.String())
+				slog.Warn("harmony parser: found message start tag in the middle of the content")
+				logutil.Trace("harmony parser: found message start tag in the middle of the content", "content", s.acc.String())
 			}
 			after := split[1]
 			s.acc.Reset()
@@ -218,7 +219,8 @@ func (s *HarmonyParser) parseHeader(raw string) HarmonyHeader {
 
 	// the first token is treated as the role
 	if len(tokens) == 0 {
-		slog.Error("harmony parser: missing role in header", "header", raw)
+		slog.Error("harmony parser: missing role in header")
+		logutil.Trace("harmony parser: missing role in header", "header", raw)
 		return harmonyHeader
 	}
 	role := tokens[0]
@@ -450,7 +452,8 @@ func (h *HarmonyMessageHandler) Add(s string, done bool) (content string, thinki
 			name = h.FunctionNameMap.OriginalFromConverted(name)
 			var args api.ToolCallFunctionArguments
 			if err := json.Unmarshal([]byte(raw), &args); err != nil {
-				return "", "", nil, fmt.Errorf("error parsing tool call: raw='%s', err=%w", raw, err)
+				logutil.Trace("harmony parser: error parsing tool call", "raw", raw)
+				return "", "", nil, fmt.Errorf("error parsing tool call: %w", err)
 			}
 			calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: args}})
 		}

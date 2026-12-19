@@ -14,7 +14,6 @@ func TestGLM46Renderer(t *testing.T) {
 		tools      []api.Tool
 		thinkValue *api.ThinkValue
 		expected   string
-		skip       string
 	}{
 		{
 			name: "basic",
@@ -43,11 +42,11 @@ Hello, how are you?<|assistant|>`,
 			},
 			expected: `[gMASK]<sop><|user|>
 What is the capital of France?<|assistant|>
+<think></think>
 The capital of France is Paris.<|user|>
 Fantastic!<|assistant|>`,
 		},
 		{
-			skip: "tool call ordering not guaranteed yet",
 			name: "tools",
 			messages: []api.Message{
 				{Role: "system", Content: "You are a helpful assistant with access to tools."},
@@ -74,7 +73,7 @@ You may call one or more functions to assist with the user query.
 
 You are provided with function signatures within <tools></tools> XML tags:
 <tools>
-{"type":"function","function":{"name":"get_weather","description":"Get the current weather in a given location","parameters":{"type":"object","required":["location"],"properties":{"location":{"type":"string","description":"The city and state, e.g. San Francisco, CA"},"unit":{"type":"string","description":"","enum":["celsius","fahrenheit"]}}}}}
+{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather in a given location", "parameters": {"type": "object", "required": ["location"], "properties": {"location": {"type": "string", "description": "The city and state, e.g. San Francisco, CA"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}}}}
 </tools>
 
 For each function call, output the function name and arguments within the following XML format:
@@ -89,7 +88,6 @@ You are a helpful assistant with access to tools.<|user|>
 What is the weather like in Tokyo?<|assistant|>`,
 		},
 		{
-			skip: "tool call ordering not guaranteed yet",
 			name: "tool calls",
 			messages: []api.Message{
 				{Role: "system", Content: "You are a helpful assistant with access to tools."},
@@ -147,7 +145,7 @@ You may call one or more functions to assist with the user query.
 
 You are provided with function signatures within <tools></tools> XML tags:
 <tools>
-{"type":"function","function":{"name":"get_weather","description":"Get the current weather in a given location","parameters":{"type":"object","required":["location"],"properties":{"location":{"type":"string","description":"The city and state, e.g. San Francisco, CA"},"unit":{"type":"string","description":"","enum":["celsius","fahrenheit"]}}}}}
+{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather in a given location", "parameters": {"type": "object", "required": ["location"], "properties": {"location": {"type": "string", "description": "The city and state, e.g. San Francisco, CA"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}}}}
 </tools>
 
 For each function call, output the function name and arguments within the following XML format:
@@ -199,15 +197,11 @@ Hello, how are you?<|assistant|>`,
 			thinkValue: &api.ThinkValue{Value: false},
 			expected: `[gMASK]<sop><|user|>
 Hello, how are you?/nothink<|assistant|>
-<think></think>
-`,
+<think></think>`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.skip != "" {
-				t.Skip(tt.skip)
-			}
 			renderer := &GLM46Renderer{}
 			rendered, err := renderer.Render(tt.messages, tt.tools, tt.thinkValue)
 			if err != nil {

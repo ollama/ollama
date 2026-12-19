@@ -39,16 +39,11 @@ const (
 	forwardDispatchRows = 40
 )
 
-// loadTokenizer uses the root tokenizer.json when the manifest has one, as
-// every Flash-Next manifest does, and otherwise the compat tokenizer. The root
-// tokenizer_config.json names the same special tokens as the compat one.
-func loadTokenizer(root *model.Root, configData []byte) (*tokenizer.Tokenizer, error) {
+// loadTokenizer prefers the root tokenizer.json, then the compatibility
+// tokenizer, then native ranks, matching the importer's selection order.
+func loadTokenizer(root *model.Root, configData []byte, vocabSize int) (*tokenizer.Tokenizer, error) {
 	if _, ok := root.Manifest.ConfigLayer("tokenizer.json"); ok {
 		return root.LoadTokenizer(configData)
-	}
-	data, err := root.Manifest.ReadConfig(compatTokenizerPath)
-	if err != nil {
-		return nil, fmt.Errorf("load tokenizer: %w", err)
 	}
 	config := &tokenizer.TokenizerConfig{ConfigJSON: configData}
 	if data, err := root.Manifest.ReadConfig("generation_config.json"); err == nil {
@@ -56,6 +51,33 @@ func loadTokenizer(root *model.Root, configData []byte) (*tokenizer.Tokenizer, e
 	}
 	if data, err := root.Manifest.ReadConfig("tokenizer_config.json"); err == nil {
 		config.TokenizerConfigJSON = data
+	}
+	_, hasCompat := root.Manifest.ConfigLayer(compatTokenizerPath)
+	if _, ok := root.Manifest.ConfigLayer("tiktoken.json"); !hasCompat && ok {
+		var source struct {
+			Ranks []byte `json:"ranks"`
+		}
+		if err := root.Manifest.ReadConfigJSON("tiktoken.json", &source); err != nil {
+			return nil, fmt.Errorf("read Qwen4 tokenizer ranks: %w", err)
+		}
+		const pattern = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+		tok, err := tokenizer.LoadTiktoken(source.Ranks, pattern, 276, config)
+		if err != nil {
+			return nil, fmt.Errorf("load Qwen4 native tokenizer: %w", err)
+		}
+		if tok.VocabSize() != vocabSize {
+			return nil, fmt.Errorf("Qwen4 tokenizer vocabulary size %d does not match checkpoint size %d", tok.VocabSize(), vocabSize)
+		}
+		for _, marker := range []string{"<|im_start|>", "<|im_end|>", "<think>", "</think>"} {
+			if _, ok := tok.GetSpecialToken(marker); !ok {
+				return nil, fmt.Errorf("Qwen4 tokenizer is missing special token %q", marker)
+			}
+		}
+		return tok, nil
+	}
+	data, err := root.Manifest.ReadConfig(compatTokenizerPath)
+	if err != nil {
+		return nil, fmt.Errorf("load tokenizer: %w", err)
 	}
 	tok, err := tokenizer.LoadFromBytesWithConfig(data, config)
 	if err != nil {
@@ -67,6 +89,7 @@ func loadTokenizer(root *model.Root, configData []byte) (*tokenizer.Tokenizer, e
 var (
 	_ model.Model               = (*Model)(nil)
 	_ model.SkippedTensorsModel = (*Model)(nil)
+	_ model.PLEPrefetcher       = (*Model)(nil)
 	_ model.SelfDraft           = (*Model)(nil)
 	_ model.DraftModel          = (*mtpDraft)(nil)
 	_ model.MediaModel          = (*Model)(nil)
@@ -92,6 +115,7 @@ type Model struct {
 	numCaches       int
 	auxHiddenLayers []int
 	tapLayerInputs  bool
+	hostPLELayers   []int
 }
 
 // NewModel validates the publisher config before constructing runtime state.
@@ -105,12 +129,12 @@ func NewModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 
-	tok, err := loadTokenizer(root, configData)
+	tok, err := loadTokenizer(root, configData, int(cfg.VocabSize))
 	if err != nil {
 		return nil, err
 	}
 	group, bits, mode, tensorQuant := root.Quantization()
-	hostPLE, err := openHostPLETables(root, &cfg)
+	hostPLE, err := openHostPLETables(root, &cfg, pleCacheRows)
 	if err != nil {
 		return nil, fmt.Errorf("open host-backed PLE: %w", err)
 	}
@@ -160,6 +184,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if layer.PLE != nil {
 			layer.pleCache = m.numCaches
 			m.numCaches++
+			if layer.PLE.hostEmbedding != nil {
+				m.hostPLELayers = append(m.hostPLELayers, i)
+			}
 		}
 	}
 	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
@@ -226,6 +253,11 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	rope := newRopeTables(m.Config, canonicalRopePositionRows(b, L, mrope), embedding.DType())
 	hidden := expandStreams(embedding, m.Config)
 
+	// The streamed PLE tables' stages read only the batch's tokens and the
+	// caches' histories, so kick them before the first layer builds: the
+	// reads run off this thread and overlap the layers built before the PLE
+	// layer, which waits on the finished result instead of staging inline.
+	pleStaged := m.kickPLEStages(b, caches)
 	taps := m.newTaps()
 	for i, layer := range m.Layers {
 		if layer.PLE != nil {
@@ -237,7 +269,16 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 				defer temporary.Free()
 				tokens = temporary
 			}
-			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config))
+			// The layers built so far go out first, and the GPU runs them
+			// while the host builds the PLE's projections.
+			if dispatchAhead {
+				mlx.AsyncEval(hidden)
+			}
+			var staged *pleStageTicket
+			if pleStaged != nil {
+				staged = pleStaged[i]
+			}
+			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config, staged))
 		}
 		var c, side cache.Layer
 		if len(caches) > 0 {
@@ -249,7 +290,9 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 		var input *mlx.Array
 		hidden, input = layer.Forward(hidden, b, c, side, rope, m.Config)
 		taps.layer(i, input, hidden)
-		if dispatchAhead && (i+1)%forwardDispatchChunk == 0 && i+1 < len(m.Layers) {
+		// A layer carrying the host-backed embedding is its own boundary: the
+		// layers after it reach the GPU sooner than a full chunk would.
+		if dispatchAhead && (layer.PLE != nil || (i+1)%forwardDispatchChunk == 0) && i+1 < len(m.Layers) {
 			// Dispatch this group now: the next group's host build overlaps the
 			// GPU running it, so a decode round's graph build does not leave the
 			// GPU idle behind a single monolithic eval.
@@ -313,6 +356,32 @@ func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 	return m.LMHead.Forward(hidden)
 }
 
+// kickPLEStages starts the streamed PLE tables' row stages for this batch,
+// one ticket per layer index. A load-time shape pass (no caches) stages
+// inline instead.
+func (m *Model) kickPLEStages(b *batch.Batch, caches []cache.Layer) []*pleStageTicket {
+	if len(m.hostPLELayers) == 0 || len(caches) == 0 {
+		return nil
+	}
+	tickets := make([]*pleStageTicket, len(m.Layers))
+	for _, i := range m.hostPLELayers {
+		layer := m.Layers[i]
+		tickets[i] = layer.PLE.kickStage(b, caches[layer.pleCache].(engramState), m.Config)
+	}
+	return tickets
+}
+
+// PrefetchPLE pre-stages the n-gram rows the next forward will read for
+// tokens, given the token stream immediately preceding them: the stage runs
+// now, overlapping the work before that forward, whose PLE layer adopts it
+// when its row IDs match. A pre-stage that never matches is abandoned; its
+// reads complete harmlessly and fill the cache.
+func (m *Model) PrefetchPLE(history, tokens []int32) {
+	for _, i := range m.hostPLELayers {
+		m.Layers[i].PLE.prefetchRows(history, tokens)
+	}
+}
+
 // NumLayers is the depth a block drafter's tap ids are validated against.
 func (m *Model) NumLayers() int { return len(m.Layers) }
 
@@ -349,11 +418,12 @@ func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array { return m.LMHead.Forwar
 
 // DraftHead is a 4-bit copy of the 8-bit head for a block draft: drafting
 // reads half the head bytes, and the target's own head still decides every
-// committed token. Other heads are shared as they are.
+// committed token. Other heads return nil, and the draft reads the target's
+// own head through RawLogits so the head is held once.
 func (m *Model) DraftHead() nn.LinearLayer {
 	q, ok := m.LMHead.(*nn.QuantizedLinear)
 	if !ok || q.Bits != 8 {
-		return m.LMHead
+		return nil
 	}
 	w := mlx.Dequantize(q.Weight, q.Scales, q.QBiases, q.GroupSize, q.Bits, q.Mode, q.GlobalScale).AsType(mlx.DTypeBFloat16)
 	return nn.NewQuantizedLinear(w, nil, 64, 4, "affine")
@@ -433,9 +503,9 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope 
 	} else {
 		branch = l.Attention.Forward(branch, b, c, side, rope, cfg)
 	}
-	x = l.AttentionConnection.Inject(state, branch, cfg)
+	x, normed := l.AttentionConnection.InjectNorm(state, branch, l.MLPConnection.Norm, cfg)
 
-	branch, state = l.MLPConnection.Prepare(x, cfg)
+	branch, state = l.MLPConnection.PrepareNormed(x, normed, cfg)
 	branch = l.MoE.Forward(branch, cfg)
 	return l.MLPConnection.Inject(state, branch, cfg), input
 }

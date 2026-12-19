@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -49,19 +48,10 @@ func (r *GLM47Renderer) Render(messages []api.Message, tools []api.Tool, thinkVa
 	sb.WriteString("[gMASK]<sop>")
 
 	if len(tools) > 0 {
-		sb.WriteString("<|system|>\n")
-		sb.WriteString("# Tools\n\n")
-		sb.WriteString("You may call one or more functions to assist with the user query.\n\n")
-		sb.WriteString("You are provided with function signatures within <tools></tools> XML tags:\n")
-		sb.WriteString("<tools>\n")
-		for _, tool := range tools {
-			d, _ := json.Marshal(tool)
-			sb.WriteString(formatGLM47ToolJSON(d))
-			sb.WriteString("\n")
+		if err := renderGLM4ToolList(&sb, tools); err != nil {
+			return "", err
 		}
-		sb.WriteString("</tools>\n\n")
-		sb.WriteString("For each function call, output the function name and arguments within the following XML format:\n")
-		sb.WriteString("<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>")
+		sb.WriteString(glmToolFooter)
 	}
 
 	think := true
@@ -75,20 +65,17 @@ func (r *GLM47Renderer) Render(messages []api.Message, tools []api.Tool, thinkVa
 			sb.WriteString("<|user|>")
 			sb.WriteString(message.Content)
 		case "assistant":
+			thinking, content := glm4AssistantText(message)
 			sb.WriteString("<|assistant|>")
-			if message.Thinking != "" {
-				sb.WriteString("<think>" + message.Thinking + "</think>")
+			if thinking != "" {
+				sb.WriteString("<think>" + glmStrip(thinking) + "</think>")
 			} else {
 				sb.WriteString("</think>")
 			}
-			if message.Content != "" {
-				sb.WriteString(message.Content)
-			}
-			if len(message.ToolCalls) > 0 {
-				for _, toolCall := range message.ToolCalls {
-					sb.WriteString("<tool_call>" + toolCall.Function.Name)
-					sb.WriteString(renderGLM47ToolArguments(toolCall.Function.Arguments))
-					sb.WriteString("</tool_call>")
+			sb.WriteString(content)
+			for _, call := range message.ToolCalls {
+				if err := renderGLMToolCall(&sb, call.Function, ""); err != nil {
+					return "", err
 				}
 			}
 		case "tool":
@@ -114,26 +101,39 @@ func (r *GLM47Renderer) Render(messages []api.Message, tools []api.Tool, thinkVa
 	return sb.String(), nil
 }
 
-func renderGLM47ToolArguments(args api.ToolCallFunctionArguments) string {
-	var sb strings.Builder
-	for key, value := range args.All() {
-		sb.WriteString("<arg_key>" + key + "</arg_key>")
-		var valueStr string
-		if str, ok := value.(string); ok {
-			valueStr = str
-		} else {
-			jsonBytes, err := json.Marshal(value)
-			if err != nil {
-				valueStr = fmt.Sprintf("%v", value)
-			} else {
-				valueStr = string(jsonBytes)
-			}
+const glmToolHeader = "<|system|>\n# Tools\n\n" +
+	"You may call one or more functions to assist with the user query.\n\n" +
+	"You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+
+const glmToolInstructions = "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n"
+
+const glmToolFooter = glmToolInstructions +
+	"<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>"
+
+func renderGLM4ToolList(out *strings.Builder, tools []api.Tool) error {
+	out.WriteString(glmToolHeader)
+	for _, tool := range tools {
+		text, err := PythonJSON(tool, 0)
+		if err != nil {
+			return fmt.Errorf("render GLM tool %q: %w", tool.Function.Name, err)
 		}
-
-		sb.WriteString("<arg_value>" + valueStr + "</arg_value>")
+		out.WriteString(text)
+		out.WriteByte('\n')
 	}
+	return nil
+}
 
-	return sb.String()
+func glm4AssistantText(message api.Message) (thinking, content string) {
+	thinking, content = message.Thinking, message.Content
+	if before, _, ok := strings.Cut(content, "</think>"); thinking == "" && ok {
+		thinking = strings.TrimRight(before, "\n")
+		if start := strings.LastIndex(thinking, "<think>"); start >= 0 {
+			thinking = thinking[start+len("<think>"):]
+		}
+		thinking = strings.TrimLeft(thinking, "\n")
+		content = content[strings.LastIndex(content, "</think>")+len("</think>"):]
+	}
+	return thinking, glmStrip(content)
 }
 
 func formatGLM47ToolJSON(raw []byte) string {
