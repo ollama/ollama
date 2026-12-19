@@ -56,9 +56,10 @@ that can span
 </atem:function_calls>`
 
 type GlimmerRenderer struct {
-	v15         bool
-	useImgTags  bool
-	currentDate string
+	v15          bool
+	useImgTags   bool
+	currentDate  string
+	imageOffsets map[int][]int
 }
 
 func (r *GlimmerRenderer) LeadingBOS() string {
@@ -165,14 +166,9 @@ func (r *GlimmerRenderer) writeToolDefinitions(sb *strings.Builder, tools []api.
 		if err != nil {
 			return err
 		}
-		parameters, err := glimmerJSON(tool.Function.Parameters)
+		parameters, err := r.toolParameters(tool.Function.Parameters)
 		if err != nil {
 			return err
-		}
-		if r.v15 {
-			if _, ok := tool.Function.Parameters.Extra["additionalProperties"]; !ok {
-				parameters = strings.TrimSuffix(parameters, "}") + `, "additionalProperties": false}`
-			}
 		}
 		sb.WriteString("\n{\"name\": ")
 		sb.WriteString(r.escape(name))
@@ -238,9 +234,9 @@ func writeGlimmerMessageStart(sb *strings.Builder, header string) {
 	sb.WriteString(glimmerMessage)
 }
 
-func writeGlimmerMessage(sb *strings.Builder, header, content, end string) {
+func (r *GlimmerRenderer) writeMessage(sb *strings.Builder, header, content, end string, first, count int) {
 	writeGlimmerMessageStart(sb, header)
-	sb.WriteString(content)
+	r.writeContent(sb, content, first, count)
 	sb.WriteString(end)
 }
 
@@ -304,6 +300,9 @@ func (r *GlimmerRenderer) writeATEM(sb *strings.Builder, call api.ToolCall) erro
 func (r *GlimmerRenderer) renderContent(message api.Message, imageOffset int) (string, int) {
 	message.Content = r.escape(message.Content)
 	if r.useImgTags {
+		if r.v15 {
+			return insertImageTags(message.Content, len(message.Images), imageOffset)
+		}
 		return renderContentWithImageTags(message.Content, len(message.Images), imageOffset)
 	}
 
@@ -315,7 +314,12 @@ func (r *GlimmerRenderer) renderContent(message api.Message, imageOffset int) (s
 	return sb.String(), imageOffset + len(message.Images)
 }
 
-func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
+func (r GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
+	// Keep the offset map local to this render when the caller only takes a string.
+	stringOnly := r.v15 && r.useImgTags && r.imageOffsets == nil
+	if stringOnly {
+		r.imageOffsets = make(map[int][]int)
+	}
 	var sb strings.Builder
 	sb.WriteString(glimmerBOS)
 
@@ -330,7 +334,7 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 			instructions, imageOffset = r.renderContent(messages[0], imageOffset)
 			messages = messages[1:]
 		}
-		if err := r.writeSystem15(&sb, instructions, tools, think, currentDate); err != nil {
+		if err := r.writeSystem15(&sb, instructions, imageOffset, tools, think, currentDate); err != nil {
 			return "", err
 		}
 	} else {
@@ -349,8 +353,12 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 	}
 
 	for i, message := range messages {
-		content, nextImageOffset := r.renderContent(message, imageOffset)
+		first := imageOffset
+		content, nextImageOffset := r.renderContent(message, first)
 		imageOffset = nextImageOffset
+		writeMessage := func(header, end string) {
+			r.writeMessage(&sb, header, content, end, first, len(message.Images))
+		}
 
 		endToken := glimmerEndTurn
 		if i+1 < len(messages) && messages[i+1].Role == message.Role {
@@ -360,14 +368,14 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 		switch message.Role {
 		case "system", "developer":
 			if r.v15 {
-				writeGlimmerMessage(&sb, message.Role, content, glimmerEndTurn)
+				writeMessage(message.Role, glimmerEndTurn)
 			} else if message.Role == "system" {
 				if err := r.writeSystem(&sb, content, tools, glimmerReasoningStrength(think), "", false); err != nil {
 					return "", err
 				}
 			}
 		case "user":
-			writeGlimmerMessage(&sb, "user", content, glimmerEndTurn)
+			writeMessage("user", glimmerEndTurn)
 		case "tool":
 			name := glimmerToolResultName(message, messages)
 			if r.v15 && name == "" {
@@ -377,16 +385,16 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 			sb.WriteString(`<tool_output name="`)
 			sb.WriteString(r.attribute(name))
 			sb.WriteString("\">\n")
-			sb.WriteString(content)
+			r.writeContent(&sb, content, first, len(message.Images))
 			sb.WriteString("\n</tool_output>")
 			sb.WriteString(glimmerEndTurn)
 		case "assistant":
 			if message.Thinking != "" {
-				writeGlimmerMessage(&sb, "assistant to=self", r.escape(message.Thinking), glimmerEndMessage)
+				r.writeMessage(&sb, "assistant to=self", r.escape(message.Thinking), glimmerEndMessage, 0, 0)
 			}
 			if len(message.ToolCalls) > 0 {
 				if r.v15 && content != "" {
-					writeGlimmerMessage(&sb, "assistant to=commentary", content, glimmerEndMessage)
+					writeMessage("assistant to=commentary", glimmerEndMessage)
 				}
 				for j, call := range message.ToolCalls {
 					writeGlimmerMessageStart(&sb, "assistant to="+r.header(call.Function.Name))
@@ -400,13 +408,16 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 					}
 				}
 			} else if content != "" || message.Thinking == "" {
-				writeGlimmerMessage(&sb, "assistant to=user", content, glimmerEndTurn)
+				writeMessage("assistant to=user", glimmerEndTurn)
 			}
 		}
 	}
 
 	sb.WriteString(glimmerStart)
 	sb.WriteString("assistant")
+	if stringOnly && len(r.imageOffsets) != 0 {
+		return r.escapeLiteralImageTags(sb.String()), nil
+	}
 	return sb.String(), nil
 }
 

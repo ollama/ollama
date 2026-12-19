@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 )
@@ -34,6 +36,7 @@ const (
 )
 
 type GlimmerParser struct {
+	renderer     string
 	state        glimmerParserState
 	buffer       strings.Builder
 	recipient    string
@@ -167,9 +170,20 @@ func (p *GlimmerParser) setStateForRecipient() {
 	}
 }
 
+// Glimmer 1.5 uses commentary for progress updates. With no renderer hint,
+// allow those updates too, but keep explicit 1.0 tool recipients strict.
+func (p *GlimmerParser) isCommentaryRecipient(recipient string) bool {
+	return recipient == "commentary" && (p.renderer == "glimmer-1.5" || p.renderer == "")
+}
+
 func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, complete bool) {
 	acc := p.buffer.String()
-	hold := p.state == glimmerParserTool || p.holdContent(acc)
+	// Keep strict invoke matching for a tool named commentary, but stream
+	// progress updates as soon as a call is ruled out.
+	if p.state == glimmerParserTool && p.isCommentaryRecipient(p.recipient) && !glimmerMayBeATEM(acc, done) {
+		p.state = glimmerParserContent
+	}
+	hold := p.state == glimmerParserTool || p.holdContent(acc, done)
 	controlStart := 0
 	if hold {
 		if close := strings.Index(acc, glimmerATEMCallsClose); close >= 0 {
@@ -321,7 +335,8 @@ func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeader
 }
 
 func (p *GlimmerParser) validAssistantRecipient(recipient string) bool {
-	return recipient == "self" || recipient == "user" || p.tools[recipient].Function.Name != ""
+	return recipient == "self" || recipient == "user" || p.isCommentaryRecipient(recipient) ||
+		p.tools[recipient].Function.Name != ""
 }
 
 func glimmerBodyTerminator(s string) (int, int) {
@@ -342,12 +357,23 @@ func glimmerBodyTerminator(s string) (int, int) {
 // from streaming until the message completes, so contentToolCallFallback can
 // decide whether it is a tool call or ordinary content. Anything else streams
 // immediately.
-func (p *GlimmerParser) holdContent(acc string) bool {
-	if p.state != glimmerParserContent || p.contentStreamed || len(p.tools) == 0 {
-		return false
+func (p *GlimmerParser) holdContent(acc string, done bool) bool {
+	return p.state == glimmerParserContent && !p.contentStreamed && len(p.tools) > 0 && glimmerMayBeATEM(acc, done)
+}
+
+func glimmerMayBeATEM(acc string, done bool) bool {
+	// Prose may quote the wrapper. Check for an invoke before looking for
+	// a closing tag that might belong to a later message.
+	for _, prefix := range []string{glimmerATEMCallsOpen, glimmerATEMInvokeOpen} {
+		// Match parseATEM's whitespace rules, even across a split UTF-8 rune.
+		acc = strings.TrimLeftFunc(acc, unicode.IsSpace)
+		rest, ok := strings.CutPrefix(acc, prefix)
+		if !ok {
+			return !done && (!utf8.FullRuneInString(acc) || strings.HasPrefix(prefix, acc))
+		}
+		acc = rest
 	}
-	trimmed := strings.TrimLeft(acc, " \t\r\n")
-	return strings.HasPrefix(glimmerATEMCallsOpen, trimmed) || strings.HasPrefix(trimmed, glimmerATEMCallsOpen)
+	return true
 }
 
 // contentToolCallFallback recovers a tool call from a content-position message
@@ -364,12 +390,12 @@ func (p *GlimmerParser) contentToolCallFallback(body string, complete bool) (api
 	if !strings.HasPrefix(trimmed, glimmerATEMCallsOpen) || !strings.HasSuffix(trimmed, glimmerATEMCallsClose) {
 		return api.ToolCall{}, false
 	}
-	resolved, ok := glimmerResolveToolName(p.tools, glimmerATEMInvokeName(trimmed))
+	resolved, ok := p.resolveInvokeName(glimmerATEMInvokeName(trimmed))
 	if !ok {
 		return api.ToolCall{}, false
 	}
 	tool := p.tools[resolved]
-	if _, args, err := parseGlimmerATEM(trimmed, tool); err == nil {
+	if _, args, err := p.parseATEM(trimmed, tool); err == nil {
 		return p.newToolCall(resolved, args), true
 	}
 	return api.ToolCall{}, false
@@ -441,14 +467,31 @@ func (p *GlimmerParser) parseToolCall(body string) (api.ToolCall, error) {
 	}
 	tool := p.tools[recipient]
 
-	name, args, err := parseGlimmerATEM(body, tool)
+	name, args, err := p.parseATEM(body, tool)
 	if err != nil {
 		return api.ToolCall{}, fmt.Errorf("parse Glimmer call to %s: %w", p.recipient, err)
 	}
-	if resolved, ok := glimmerResolveToolName(p.tools, name); !ok || resolved != recipient {
+	if resolved, ok := p.resolveInvokeName(name); !ok || resolved != recipient {
 		return api.ToolCall{}, fmt.Errorf("Glimmer recipient %q does not match ATEM invoke %q", p.recipient, name)
 	}
 	return p.newToolCall(recipient, args), nil
+}
+
+// Glimmer 1.5 escapes only ATEM attributes, not recipients or values. Reverse
+// just the renderer's five escapes in one pass.
+var glimmerUnescapeAttribute = strings.NewReplacer("&amp;", "&", "&quot;", `"`, "&#39;", "'", "&lt;", "<", "&gt;", ">")
+
+// With no renderer hint, prefer an exact declaration over an escaped spelling.
+func (p *GlimmerParser) shouldUnescapeAttribute(name string, declared bool) bool {
+	return strings.Contains(name, "&") && (p.renderer == "glimmer-1.5" || p.renderer == "" && !declared)
+}
+
+func (p *GlimmerParser) resolveInvokeName(name string) (string, bool) {
+	resolved, ok := glimmerResolveToolName(p.tools, name)
+	if p.shouldUnescapeAttribute(name, ok) {
+		return glimmerResolveToolName(p.tools, glimmerUnescapeAttribute.Replace(name))
+	}
+	return resolved, ok
 }
 
 // glimmerResolveToolName resolves a recipient or ATEM invoke name to a declared
@@ -488,7 +531,7 @@ func glimmerToolsByName(tools []api.Tool) map[string]api.Tool {
 	return byName
 }
 
-func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionArguments, error) {
+func (p *GlimmerParser) parseATEM(body string, tool api.Tool) (string, api.ToolCallFunctionArguments, error) {
 	body = strings.TrimSpace(body)
 	if !strings.HasPrefix(body, glimmerATEMCallsOpen) || !strings.HasSuffix(body, glimmerATEMCallsClose) {
 		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("missing ATEM function_calls wrapper")
@@ -527,17 +570,19 @@ func parseGlimmerATEM(body string, tool api.Tool) (string, api.ToolCallFunctionA
 		params = params[valueEnd+len(glimmerATEMParamClose):]
 		params = strings.TrimPrefix(params, "\n")
 
+		properties := tool.Function.Parameters.Properties
+		property, declared := properties.Get(paramName)
+		if p.shouldUnescapeAttribute(paramName, declared) {
+			paramName = glimmerUnescapeAttribute.Replace(paramName)
+			property, _ = properties.Get(paramName)
+		}
 		var paramType api.PropertyType
-		if tool.Function.Parameters.Properties != nil {
-			if property, ok := tool.Function.Parameters.Properties.Get(paramName); ok {
-				if len(property.AnyOf) > 0 {
-					for _, option := range property.AnyOf {
-						paramType = append(paramType, option.Type...)
-					}
-				} else {
-					paramType = property.Type
-				}
+		if len(property.AnyOf) > 0 {
+			for _, option := range property.AnyOf {
+				paramType = append(paramType, option.Type...)
 			}
+		} else {
+			paramType = property.Type
 		}
 		args.Set(paramName, parseTypedToolValue(value, paramType))
 	}

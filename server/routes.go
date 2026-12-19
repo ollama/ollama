@@ -3363,7 +3363,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	processedTools := req.Tools
 
 	if parserName != "" {
-		builtinParser = parsers.ParserForName(parserName)
+		builtinParser = parsers.ParserForRenderer(parserName, m.Config.Renderer)
 		if builtinParser != nil {
 			// Determine last message for chat prefill
 			var lastMessage *api.Message

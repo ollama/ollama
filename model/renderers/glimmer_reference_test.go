@@ -663,7 +663,7 @@ func renderGlimmerJinjaMessages(t *testing.T, messages []glimmerJinjaMessage, to
 	return renderGlimmerTemplate(t, glimmerChatTemplate, "reasoning_strength", messages, tools, strength)
 }
 
-func renderGlimmerTemplate(t *testing.T, path, reasoningKey string, messages []glimmerJinjaMessage, tools []api.Tool, strength any) string {
+func renderGlimmerTemplate(t *testing.T, path, reasoningKey string, messages []glimmerJinjaMessage, tools, strength any) string {
 	t.Helper()
 	templatePath, err := filepath.Abs(path)
 	if err != nil {

@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -35,6 +36,64 @@ func TestGlimmer15Reasoning(t *testing.T) {
 		if !strings.Contains(prompt, "Reasoning strength: "+tc.strength+".") {
 			t.Errorf("think=%v: %q", tc.value, prompt)
 		}
+	}
+}
+
+func TestGlimmer15UnpositionedImageTags(t *testing.T) {
+	// String-only consumers don't have TagOffsets. Only the attached image
+	// may produce a transport marker, even if other messages mention it.
+	r := GlimmerRenderer{useImgTags: true, v15: true}
+	messages := []api.Message{
+		{Role: "user", Content: "explain [img-file]", Images: []api.ImageData{{1}}},
+		{Role: "assistant", Content: "checking [img-0] [img-1]", ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "inspect"}}}},
+		{Role: "tool", ToolName: "inspect", Content: "result [img-0]"},
+	}
+	prompt, err := r.Render(messages, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "[img-0] explain [img-file]") || strings.Count(prompt, "[img-0]") != 1 || strings.Contains(prompt, "[img-1]") {
+		t.Fatalf("unexpected markers: %q", prompt)
+	}
+	messages[0].Images = nil
+	text, err := r.Render(messages, nil, nil)
+	if err != nil || !strings.Contains(text, messages[1].Content) || !strings.Contains(text, messages[2].Content) {
+		t.Fatalf("text-only replay changed: %q, %v", text, err)
+	}
+}
+
+func TestGlimmer15ToolParameters(t *testing.T) {
+	const empty = `{"type": "object", "properties": {}, "additionalProperties": false}`
+	for _, tc := range []struct{ name, fields, want string }{
+		{"omitted", ``, empty},
+		{"empty", `, "parameters": {}`, empty},
+		{"explicit object", `, "parameters": {"type":"object","properties":{}}`, empty},
+		{"type only", `, "parameters": {"type":"object"}`, `{"type": "object", "additionalProperties": false}`},
+		{"explicit additional", `, "parameters": {"additionalProperties":true}`, `{"additionalProperties": true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := json.RawMessage(`[{"type":"function","function":{"name":"ping"` + tc.fields + `}}]`)
+			var tools []api.Tool
+			if err := json.Unmarshal(raw, &tools); err != nil {
+				t.Fatal(err)
+			}
+			msgs := []api.Message{{Role: "user", Content: "ping"}}
+			r := GlimmerRenderer{v15: true, currentDate: glimmerRefCurrentDate}
+			got, err := r.Render(msgs, tools, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(got, `"parameters": `+tc.want+`}`) {
+				t.Errorf("expected parameters %s in %q", tc.want, got)
+			}
+			if os.Getenv("VERIFY_JINJA2") != "" {
+				// The typed API marshals absent fields as zero values. Give Jinja the original request.
+				want := renderGlimmerTemplate(t, glimmer15Template, "reasoning_effort", glimmerMessagesForJinja(msgs), raw, nil)
+				if got != want {
+					t.Errorf("got %q\nwant %q", got, want)
+				}
+			}
+		})
 	}
 }
 

@@ -1,9 +1,13 @@
 package renderers
 
 import (
+	"maps"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/orderedmap"
 )
 
 const glimmer15ToolSuffix = `
@@ -62,6 +66,42 @@ func (r *GlimmerRenderer) attribute(s string) string {
 	return glimmer15Attribute.Replace(r.header(s))
 }
 
+// The 1.5 template supplies an object schema only when parameters are empty.
+// The API's normal JSON encoding inserts type:"" and properties:null even
+// when neither was supplied, so build the schema before applying defaults.
+func (r *GlimmerRenderer) toolParameters(p api.ToolFunctionParameters) (string, error) {
+	if !r.v15 {
+		return glimmerJSON(p)
+	}
+	fields := orderedmap.New[string, any]()
+	if p.Type != "" {
+		fields.Set("type", p.Type)
+	}
+	if p.Defs != nil {
+		fields.Set("$defs", p.Defs)
+	}
+	if p.Items != nil {
+		fields.Set("items", p.Items)
+	}
+	if p.Required != nil {
+		fields.Set("required", p.Required)
+	}
+	if p.Properties != nil {
+		fields.Set("properties", p.Properties)
+	}
+	for _, k := range slices.Sorted(maps.Keys(p.Extra)) {
+		fields.Set(k, p.Extra[k])
+	}
+	if fields.Len() == 0 {
+		fields.Set("type", "object")
+		fields.Set("properties", api.NewToolPropertiesMap())
+	}
+	if _, ok := fields.Get("additionalProperties"); !ok {
+		fields.Set("additionalProperties", false)
+	}
+	return PythonJSON(fields, 0)
+}
+
 func glimmer15Strength(think *api.ThinkValue) string {
 	if think != nil {
 		switch think.Value {
@@ -76,7 +116,57 @@ func glimmer15Strength(think *api.ThinkValue) string {
 	return "512"
 }
 
-func (r *GlimmerRenderer) writeSystem15(sb *strings.Builder, instructions string, tools []api.Tool, think *api.ThinkValue, date string) error {
+// RenderGlimmer15WithImages distinguishes attachment positions from identical
+// text in tool calls, commentary and other messages.
+func RenderGlimmer15WithImages(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, map[int][]int, error) {
+	r := GlimmerRenderer{v15: true, useImgTags: true, imageOffsets: make(map[int][]int)}
+	prompt, err := r.Render(messages, tools, think)
+	return prompt, r.imageOffsets, err
+}
+
+func glimmerImageID(tag string) int {
+	digits := tag[len("[img-") : len(tag)-1]
+	id, err := strconv.Atoi(digits)
+	if err != nil || len(digits) > 1 && digits[0] == '0' {
+		return -1 // not a canonical [img-N] placeholder
+	}
+	return id
+}
+
+func (r *GlimmerRenderer) writeContent(sb *strings.Builder, content string, first, count int) {
+	if r.imageOffsets != nil && count > 0 {
+		for _, span := range indexedImageTag.FindAllStringIndex(content, -1) {
+			id := glimmerImageID(content[span[0]:span[1]])
+			if first <= id && id < first+count {
+				r.imageOffsets[id] = append(r.imageOffsets[id], sb.Len()+span[0])
+			}
+		}
+	}
+	sb.WriteString(content)
+}
+
+// String-only transports treat any [img-N] as a placeholder. Escape literal
+// markers like control tokens. MLX uses offsets and keeps the original text.
+func (r *GlimmerRenderer) escapeLiteralImageTags(prompt string) string {
+	var out strings.Builder
+	start := 0
+	for _, span := range indexedImageTag.FindAllStringIndex(prompt, -1) {
+		id := glimmerImageID(prompt[span[0]:span[1]])
+		if _, ok := slices.BinarySearch(r.imageOffsets[id], span[0]); ok {
+			continue
+		}
+		out.WriteString(prompt[start : span[0]+1])
+		out.WriteByte(' ')
+		start = span[0] + 1
+	}
+	if start == 0 {
+		return prompt
+	}
+	out.WriteString(prompt[start:])
+	return out.String()
+}
+
+func (r *GlimmerRenderer) writeSystem15(sb *strings.Builder, instructions string, imageCount int, tools []api.Tool, think *api.ThinkValue, date string) error {
 	writeGlimmerMessageStart(sb, "system")
 	sb.WriteString("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: ")
 	sb.WriteString(date)
@@ -84,7 +174,7 @@ func (r *GlimmerRenderer) writeSystem15(sb *strings.Builder, instructions string
 	instructions = glimmerNormalizeSystemReasoning(instructions)
 	if instructions != "" {
 		sb.WriteString("\n\n")
-		sb.WriteString(instructions)
+		r.writeContent(sb, instructions, 0, imageCount)
 	}
 	if len(tools) > 0 {
 		sb.WriteString("\n\n")
