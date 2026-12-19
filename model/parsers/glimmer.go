@@ -321,7 +321,11 @@ func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeader
 }
 
 func (p *GlimmerParser) validAssistantRecipient(recipient string) bool {
-	return recipient == "self" || recipient == "user" || p.tools[recipient].Function.Name != ""
+	if recipient == "self" || recipient == "user" {
+		return true
+	}
+	_, ok := glimmerResolveToolName(p.tools, recipient)
+	return ok
 }
 
 func glimmerBodyTerminator(s string) (int, int) {

@@ -574,6 +574,32 @@ func TestGlimmerParserImplicitMessageBoundary(t *testing.T) {
 	}
 }
 
+// TestGlimmerParserImplicitBoundaryNamespacedTool covers a namespaced tool
+// recipient at an implicit assistant message boundary: the self message ends
+// without an explicit <|eom|> and the tool call header names the derived
+// namespace (read.read for the declared read). Resolution must use the same
+// namespace rules as explicit dispatch, otherwise the boundary is treated as
+// thinking and the tool call is dropped.
+func TestGlimmerParserImplicitBoundaryNamespacedTool(t *testing.T) {
+	tool := glimmerTestTool("read", nil)
+	input := " to=self<|message|>Plan" +
+		"<|start|>assistant to=read.read<|message|>" +
+		glimmerTestATEM("read", "")
+
+	p := &GlimmerParser{}
+	p.Init([]api.Tool{tool}, nil, nil)
+	content, thinking, calls, err := p.Add(input, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content != "" || thinking != "Plan" || len(calls) != 1 {
+		t.Fatalf("got content=%q thinking=%q calls=%v", content, thinking, calls)
+	}
+	if calls[0].Function.Name != "read" {
+		t.Fatalf("call name = %q, want read", calls[0].Function.Name)
+	}
+}
+
 func TestGlimmerParserWithholdsSplitControlToken(t *testing.T) {
 	p := &GlimmerParser{}
 	p.Init(nil, nil, nil)
