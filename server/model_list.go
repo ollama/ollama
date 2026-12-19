@@ -8,13 +8,50 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 )
+
+// listRowKey identifies everything a described row is derived from, as read
+// while enumerating manifests. Manifest, config, layer and GGUF metadata
+// blobs are content addressed, so the manifest digest (plus the selected child
+// digest for a manifest list) pins all of them. The remaining fields are the
+// inputs that do not live in a manifest: the store the blobs come from and
+// OLLAMA_GO_TEMPLATE, which model loading consults when deriving
+// capabilities. A changed manifest produces a different key, so nothing has
+// to invalidate the cache.
+type listRowKey struct {
+	name     model.Name
+	digest   string
+	selected string
+	models   string
+	goTmplOn bool
+	goTmplOf bool
+}
+
+type listRowEntry struct {
+	key  listRowKey
+	rows []api.ListModelResponse
+}
+
+// listRowCache holds the rows from the most recent listing only, so it is
+// bounded by the number of installed models.
+var listRowCache struct {
+	sync.Mutex
+	entries map[model.Name]listRowEntry
+}
+
+func cloneListRow(r api.ListModelResponse) api.ListModelResponse {
+	r.Details.Families = slices.Clone(r.Details.Families)
+	r.Capabilities = slices.Clone(r.Capabilities)
+	return r
+}
 
 // listModels builds /api/tags from the manifests and the per-blob metadata
 // files, extracting for any blob that has none yet. Manifest lists contribute
@@ -24,6 +61,13 @@ func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	listRowCache.Lock()
+	prev := listRowCache.entries
+	listRowCache.Unlock()
+	next := make(map[model.Name]listRowEntry, len(manifests))
+	storeDir := envconfig.Models()
+	goTmplOn, goTmplOff := envconfig.GoTemplate(true), envconfig.GoTemplate(false)
 
 	models := make([]api.ListModelResponse, 0, len(manifests))
 	for name, mf := range manifests {
@@ -37,34 +81,85 @@ func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
 			continue
 		}
 
-		rows, err := describeModelRows(name, mf)
+		// Live field: the mtime of the name entry, read fresh on every call.
+		fi := mf.FileInfo()
+		key := listRowKey{
+			name:     name,
+			digest:   mf.Digest(),
+			selected: mf.SelectedDigest(),
+			models:   storeDir,
+			goTmplOn: goTmplOn,
+			goTmplOf: goTmplOff,
+		}
+		if e, ok := prev[name]; ok && fi != nil && e.key == key {
+			for _, r := range e.rows {
+				r = cloneListRow(r)
+				r.ModifiedAt = fi.ModTime()
+				models = append(models, r)
+			}
+			next[name] = e
+			continue
+		}
+
+		rows, complete, err := describeModelRows(name, mf)
 		if err != nil {
 			slog.Warn("failed to describe model", "model", name.String(), "error", err)
 			continue
 		}
+		// Only fully built rows are cached; a model that failed to load is
+		// retried on the next call.
+		if complete && fi != nil && len(rows) > 0 {
+			cached := make([]api.ListModelResponse, len(rows))
+			for i, r := range rows {
+				cached[i] = cloneListRow(r)
+			}
+			next[name] = listRowEntry{key: key, rows: cached}
+		}
 		models = append(models, rows...)
 	}
 
+	listRowCache.Lock()
+	listRowCache.entries = next
+	listRowCache.Unlock()
+
 	sortListModelResponses(models)
 	return models, nil
+}
+
+// loadedCompletely reports whether m loaded without losing anything a listing
+// reads: the model itself and its GGUF and projector metadata. A nil model or
+// a metadata read error is treated as transient, so such rows are not cached.
+func (m *Model) loadedCompletely() bool {
+	return m != nil && !m.metadataErr
 }
 
 // describeModelRows describes one named manifest for /api/tags. A manifest
 // list describes its selected child, keyed by the child digest and
 // carrying the parent's modification time; every other manifest describes
 // itself.
-func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelResponse, error) {
-	parent, modified, ok, err := readManifestList(name)
-	if err != nil {
-		return nil, err
+func describeModelRows(name model.Name, mf *manifest.Manifest) (rows []api.ListModelResponse, complete bool, err error) {
+	// A manifest list resolves to its selected child, whose digest differs
+	// from the list's own. Plain manifests are already fully parsed in mf, so
+	// skip re-reading them from disk.
+	var (
+		parent   *manifest.Manifest
+		modified time.Time
+		isList   bool
+	)
+	if mf.SelectedDigest() != mf.Digest() {
+		var err error
+		parent, modified, isList, err = readManifestList(name)
+		if err != nil {
+			return nil, false, err
+		}
 	}
-	if !ok {
+	if !isList {
 		runner, err := displayRunnerForManifest(mf)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
-		m, err := GetModel(name.String())
+		m, err := modelFromManifest(model.ParseName(name.String()), mf)
 		if err != nil {
 			slog.Warn("could not load model to describe it", "model", name.String(), "error", err)
 			m = nil
@@ -72,23 +167,24 @@ func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelR
 
 		row, err := describeModelFromManifest(name, mf, runner, m)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return []api.ListModelResponse{row}, nil
+		return []api.ListModelResponse{row}, m.loadedCompletely(), nil
 	}
 
-	rows := make([]api.ListModelResponse, 0, len(parent.Manifests))
+	complete = true
+	rows = make([]api.ListModelResponse, 0, len(parent.Manifests))
 	for _, child := range parent.Manifests {
 		digest, err := manifest.ChildManifestDigest(child)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !manifest.SameDigest(digest, mf.SelectedDigest()) {
 			continue
 		}
 		resolved, ok, err := resolveLocalShowManifestChild(child)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !ok {
 			continue
@@ -96,7 +192,7 @@ func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelR
 
 		runner, err := normalizeRunner(child.Runner)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		m, err := GetModelForRunner(name.String(), child.Runner)
@@ -104,10 +200,13 @@ func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelR
 			slog.Warn("could not load model to describe it", "model", name.String(), "runner", child.Runner, "error", err)
 			m = nil
 		}
+		if !m.loadedCompletely() {
+			complete = false
+		}
 
 		row, err := describeModelFromManifest(name, resolved, runner, m)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		row.Digest = strings.TrimPrefix(digest, "sha256:")
 		row.Size = resolved.Size()
@@ -117,7 +216,7 @@ func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelR
 		rows = append(rows, row)
 	}
 
-	return rows, nil
+	return rows, complete, nil
 }
 
 // readManifestList returns the named manifest parsed as a manifest list along
