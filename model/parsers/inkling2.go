@@ -206,12 +206,19 @@ func (p *inkling2Parser) Add(s string, done bool) (string, string, []api.ToolCal
 			if invocation.Name == nil {
 				return content.String(), thinking.String(), calls, fmt.Errorf("missing Inkling2 tool name for header %q", p.name)
 			}
-			if p.name != "" && p.name != *invocation.Name {
-				return content.String(), thinking.String(), calls, fmt.Errorf("invalid Inkling2 tool name %q for header %q", *invocation.Name, p.name)
+			name := *invocation.Name
+			if p.name != "" {
+				// The message header is the authoritative tool name. Models
+				// sometimes emit only a "__"-prefix of that name in the JSON
+				// body (Home Assistant tools like media_player__HassMediaPause).
+				if p.name != name && !strings.HasPrefix(p.name, name+"__") {
+					return content.String(), thinking.String(), calls, fmt.Errorf("invalid Inkling2 tool name %q for header %q", name, p.name)
+				}
+				name = p.name
 			}
 			calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{
 				Index:     p.callIndex,
-				Name:      *invocation.Name,
+				Name:      name,
 				Arguments: invocation.Args.ToolCallFunctionArguments,
 			}})
 			p.callIndex++
