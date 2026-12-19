@@ -18,7 +18,7 @@ func anthropicRequest(stream bool) []byte {
 		"model":      Model,
 		"max_tokens": 1024,
 		"stream":     stream,
-		"messages":   []any{map[string]any{"role": "user", "content": "Hi"}},
+		"messages":   []any{map[string]any{"role": "user", "content": firstPrompt}},
 		"tools": []any{
 			map[string]any{"name": "get_weather", "description": "Get the weather", "input_schema": schema("location")},
 			map[string]any{"name": "get_time", "description": "Get the time", "input_schema": schema("timezone")},
@@ -75,22 +75,22 @@ func checkAnthropic(scenario Scenario, stream bool, resp Response) error {
 }
 
 type anthropicBlock struct {
+	start        map[string]any
 	kind         Kind
 	text         strings.Builder
-	name         string
 	startInput   string
 	partialInput strings.Builder
 	sawDelta     bool
 }
 
-func checkAnthropicStream(problems *problemList, scenario Scenario, body []byte) {
+func checkAnthropicStream(problems *problemList, scenario Scenario, body []byte) []*anthropicBlock {
 	events, complete := parseSSE(body)
 	if !complete {
 		problems.add("stream ends partway through an event")
 	}
 	if len(events) == 0 {
 		problems.add("stream has no events")
-		return
+		return nil
 	}
 	if events[0].Name != "message_start" {
 		problems.add("first event %q, want message_start", events[0].Name)
@@ -137,7 +137,7 @@ func checkAnthropicStream(problems *problemList, scenario Scenario, body []byte)
 			} else if index != len(blocks) {
 				problems.add("%s: block index %d, want %d", where, index, len(blocks))
 			}
-			block := &anthropicBlock{kind: kind, name: asString(contentBlock["name"])}
+			block := &anthropicBlock{start: contentBlock, kind: kind}
 			if input, ok := contentBlock["input"]; ok && len(asObject(input)) > 0 {
 				block.startInput = toJSON(input)
 			}
@@ -220,11 +220,12 @@ func checkAnthropicStream(problems *problemList, scenario Scenario, body []byte)
 			if block.sawDelta {
 				input = block.partialInput.String()
 			}
-			got.ToolCalls = append(got.ToolCalls, newCall(problems, block.name, input))
+			got.ToolCalls = append(got.ToolCalls, newCall(problems, asString(block.start["name"]), input))
 		}
 	}
 	compareOutput(problems, "streamed blocks", scenario.Want(), got)
 	compareItemOrder(problems, scenario, kinds)
+	return blocks
 }
 
 func checkAnthropicMessage(problems *problemList, scenario Scenario, body []byte) {
