@@ -1595,6 +1595,11 @@ components:
           items:
             type: string
           description: List of supported features
+        voices:
+          type: array
+          items:
+            type: string
+          description: Voice names available for a local speech model. Omitted when no voices are listed.
         model_info:
           type: object
           description: Additional model metadata
