@@ -2437,6 +2437,10 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
+	// Disable automatic redirects to ensure CORS middleware processes all requests.
+	// Without this, paths like //api/tags get redirected to /api/tags without CORS headers.
+	r.RedirectTrailingSlash = false
+	r.RedirectFixedPath = false
 	r.Use(
 		// Abort after Logger finishes and outside Recovery so net/http sees ErrAbortHandler.
 		abortInterruptedCloudResponse,
