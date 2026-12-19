@@ -87,6 +87,13 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 	p.buffer.WriteString(s)
 	events := p.parseEvents()
 
+	if done && p.state == CollectingToolContent {
+		// Return the opening tag and any buffered payload as content, matching qwen3coder.
+		events = append(events, qwenEventContent{content: toolOpenTag + p.buffer.String()})
+		p.buffer.Reset()
+		p.state = CollectingContent
+	}
+
 	var contentSb strings.Builder
 	var thinkingSb strings.Builder
 	for _, event := range events {
