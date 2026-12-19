@@ -151,6 +151,33 @@ func TestGlimmerParserATEMValueTypesAndWhitespace(t *testing.T) {
 	}
 }
 
+func TestGlimmerParserATEMParameterSeparators(t *testing.T) {
+	tool := glimmerTestTool("notes.save", map[string]api.ToolProperty{
+		"text":  {Type: api.PropertyType{"string"}},
+		"count": {Type: api.PropertyType{"integer"}},
+	})
+	const text = "  one\r\n\ttwo  "
+	for _, sep := range []string{"\r\n", "\n  ", "\n\n", "\t", ""} {
+		input := ` to=notes.save<|message|><atem:function_calls>` +
+			`<atem:invoke name="notes.save">` + sep +
+			`<atem:parameter name="text">` + text + `</atem:parameter>` + sep +
+			`<atem:parameter name="count">2</atem:parameter>` + sep +
+			`</atem:invoke></atem:function_calls><|eot|>`
+
+		p := &GlimmerParser{}
+		p.Init([]api.Tool{tool}, nil, nil)
+		content, thinking, calls, err := p.Add(input, true)
+		if err != nil || content != "" || thinking != "" || len(calls) != 1 {
+			t.Errorf("separator %q: content=%q thinking=%q calls=%v err=%v", sep, content, thinking, calls, err)
+			continue
+		}
+		got := calls[0].Function.Arguments.ToMap()
+		if !reflect.DeepEqual(got, map[string]any{"text": text, "count": 2}) {
+			t.Errorf("separator %q: arguments = %#v", sep, got)
+		}
+	}
+}
+
 func TestGlimmerParserATEMValueMayContainControlTokenText(t *testing.T) {
 	tool := glimmerTestTool("echo", map[string]api.ToolProperty{
 		"text": {Type: api.PropertyType{"string"}},
