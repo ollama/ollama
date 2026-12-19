@@ -178,16 +178,21 @@ func (p *GlimmerParser) isCommentaryRecipient(recipient string) bool {
 
 func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, complete bool) {
 	acc := p.buffer.String()
-	// Keep strict invoke matching for a tool named commentary, but stream
-	// progress updates as soon as a call is ruled out.
-	if p.state == glimmerParserTool && p.isCommentaryRecipient(p.recipient) && !glimmerMayBeATEM(acc, done) {
-		p.state = glimmerParserContent
-	}
-	hold := p.state == glimmerParserTool || p.holdContent(acc, done)
 	controlStart := 0
+	hold := p.state == glimmerParserTool
+	if p.isCommentaryRecipient(p.recipient) && !p.contentStreamed && len(p.tools) > 0 {
+		// Shield example parameters just like tool arguments, but only a
+		// declared commentary tool can turn the message into a call.
+		controlStart, hold = p.commentaryATEM(acc, done)
+		if !hold {
+			p.state = glimmerParserContent
+		}
+	} else if p.canRecoverToolCall() {
+		hold = glimmerMayBeATEM(acc, done)
+	}
 	if hold {
-		if close := strings.Index(acc, glimmerATEMCallsClose); close >= 0 {
-			controlStart = close + len(glimmerATEMCallsClose)
+		if close := strings.Index(acc[controlStart:], glimmerATEMCallsClose); close >= 0 {
+			controlStart += close + len(glimmerATEMCallsClose)
 		} else {
 			controlStart = len(acc)
 		}
@@ -350,15 +355,41 @@ func glimmerBodyTerminator(s string) (int, int) {
 	return idx, markerLen
 }
 
-// holdContent reports whether the content accumulated so far may be a fumbled
-// tool call: a message that opens with the ATEM wrapper despite a non-tool
-// recipient (the model sometimes omits the recipient, addresses the namespace
-// or the user, or names the wrapper element itself). Such content is withheld
-// from streaming until the message completes, so contentToolCallFallback can
-// decide whether it is a tool call or ordinary content. Anything else streams
-// immediately.
-func (p *GlimmerParser) holdContent(acc string, done bool) bool {
-	return p.state == glimmerParserContent && !p.contentStreamed && len(p.tools) > 0 && glimmerMayBeATEM(acc, done)
+// Commentary is an explicit progress update, not a missing tool recipient.
+// Never buffer it for recovery or turn a quoted ATEM example into a call.
+func (p *GlimmerParser) canRecoverToolCall() bool {
+	return p.state == glimmerParserContent && !p.contentStreamed && len(p.tools) > 0 && !p.isCommentaryRecipient(p.recipient)
+}
+
+// commentaryATEM returns where to resume looking for a wrapper close (hold)
+// or a message boundary (prose). A quoted opener must not borrow the next
+// message's closing tag, nor can a header inside a parameter end the example.
+func (p *GlimmerParser) commentaryATEM(s string, done bool) (start int, hold bool) {
+	if !glimmerMayBeATEM(s, done) {
+		return 0, false
+	}
+	for {
+		text, param, hasParam := strings.Cut(s[start:], glimmerATEMParamOpen)
+		text, _, closed := strings.Cut(text, glimmerATEMCallsClose)
+		if i, _ := glimmerBodyTerminator(text); i >= 0 {
+			return start, false
+		}
+		if i, pending := p.implicitHeaderStart(text, 0, done); i >= 0 && !pending {
+			return start, false
+		}
+		if closed || !hasParam {
+			return start + len(text), true
+		}
+		_, rest, ok := strings.Cut(param, glimmerATEMParamClose)
+		if !ok {
+			// At EOF let the strict tool parser diagnose a truncated argument.
+			if done && p.state == glimmerParserTool {
+				return start, true
+			}
+			return len(s), true
+		}
+		start = len(s) - len(rest)
+	}
 }
 
 func glimmerMayBeATEM(acc string, done bool) bool {
@@ -379,11 +410,10 @@ func glimmerMayBeATEM(acc string, done bool) bool {
 // contentToolCallFallback recovers a tool call from a content-position message
 // whose complete body is solely a well-formed ATEM block invoking a declared
 // tool. The recipient header is authoritative when it names a tool; this
-// fallback exists for the fumbled headers holdContent describes, where
-// streaming the raw XML at the client is never the right answer. The function
-// name is read from the invoke element, not the header.
+// fallback handles missing recipients and headers naming the user, the
+// namespace or the wrapper instead of the tool.
 func (p *GlimmerParser) contentToolCallFallback(body string, complete bool) (api.ToolCall, bool) {
-	if !complete || p.contentStreamed || len(p.tools) == 0 {
+	if !complete || !p.canRecoverToolCall() {
 		return api.ToolCall{}, false
 	}
 	trimmed := strings.TrimSpace(body)

@@ -506,8 +506,13 @@ func TestGlimmerParserCommentaryBoundaries(t *testing.T) {
 	padded := header + "\u00a0"
 	mismatch := padded + glimmerTestATEM("lookup", "") + glimmerEndTurnTag
 	quoted := glimmerATEMCallsOpen + " is the wrapper."
-	lookup := glimmerAssistantHeaderPrefix + " to=lookup" + glimmerMessageTag +
-		glimmerTestATEM("lookup", "") + glimmerEndTurnTag
+	invocation := glimmerATEMCallsOpen + "\n" + `<atem:invoke name="lookup"> is the opening sequence.`
+	lookupHeader := glimmerAssistantHeaderPrefix + " to=lookup" + glimmerMessageTag
+	lookup := lookupHeader + glimmerTestATEM("lookup", "") + glimmerEndTurnTag
+	quotedHeader := glimmerTestATEM("example", `<atem:parameter name="text">`+lookupHeader+`</atem:parameter>`)
+	quotedCall := glimmerTestATEM("example", `<atem:parameter name="text">`+lookupHeader+
+		glimmerATEMCallsOpen+`<atem:invoke name="lookup"><atem:parameter name="text">quoted</atem:parameter>`)
+	openExample := strings.TrimSuffix(quotedHeader, glimmerATEMCallsClose)
 	implicit := " to=self" + glimmerMessageTag + "plan" + glimmerAssistantHeaderPrefix + header + "Checking."
 	for _, tc := range []struct {
 		name, renderer    string
@@ -548,6 +553,58 @@ func TestGlimmerParserCommentaryBoundaries(t *testing.T) {
 			name: "wrapper before prose with commentary tool", renderer: "glimmer-1.5", tools: tools,
 			input:   header + quoted + glimmerEndMessageTag + lookup,
 			content: quoted, calls: []string{"lookup"},
+		},
+		{
+			name: "quoted invocation before call", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   padded + invocation + glimmerEndMessageTag + lookup,
+			content: "\u00a0" + invocation, calls: []string{"lookup"},
+		},
+		{
+			name: "control tokens in commentary tool argument", renderer: "glimmer-1.5", tools: tools,
+			input: header + glimmerTestATEM("commentary", `<atem:parameter name="text">`+
+				glimmerEndMessageTag+glimmerAssistantHeaderPrefix+" to=lookup"+glimmerMessageTag+`</atem:parameter>`) + glimmerEndTurnTag,
+			calls: []string{"commentary"},
+		},
+		{
+			name: "truncated argument cannot start another call", renderer: "glimmer-1.5", tools: tools,
+			input: header + glimmerATEMCallsOpen + `<atem:invoke name="commentary"><atem:parameter name="text">` +
+				glimmerEndMessageTag + lookup,
+			wantErr: "unterminated ATEM parameter",
+		},
+		{
+			name: "quoted invocation with commentary tool", renderer: "glimmer-1.5", tools: tools,
+			input:   padded + invocation + glimmerEndMessageTag + lookup,
+			content: "\u00a0" + invocation, calls: []string{"lookup"},
+		},
+		{
+			name: "quoted invocation before implicit call", tools: tools,
+			input:   header + invocation + lookup,
+			content: invocation, calls: []string{"lookup"},
+		},
+		{
+			name: "quoted invocation alone", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + invocation + glimmerEndMessageTag,
+			content: invocation,
+		},
+		{
+			name: "complete example is not a call", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + glimmerTestATEM("lookup", "") + glimmerEndMessageTag + lookup,
+			content: glimmerTestATEM("lookup", ""), calls: []string{"lookup"},
+		},
+		{
+			name: "literal header in example parameter", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   padded + quotedHeader + glimmerEndMessageTag + lookup,
+			content: "\u00a0" + quotedHeader, calls: []string{"lookup"},
+		},
+		{
+			name: "literal call opener in example parameter without hint", tools: tools[:1],
+			input:   header + quotedCall + glimmerEndMessageTag + lookup,
+			content: quotedCall, calls: []string{"lookup"},
+		},
+		{
+			name: "implicit call after example parameter before wrapper close", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + openExample + lookup,
+			content: openExample, calls: []string{"lookup"},
 		},
 		{
 			name: "wrapper before padded invoke", renderer: "glimmer-1.5", tools: tools,
