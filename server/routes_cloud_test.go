@@ -268,6 +268,57 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 		}
 	})
 
+	t.Run("api chat beam tools passthrough", func(t *testing.T) {
+		// Regression guard for #19804: when the cloud upstream returns thinking-only
+		// responses with empty content and no tool_calls, the local passthrough must
+		// not rewrite that payload (the bug is on the hosted beam stack).
+		upstreamResponse := `{"model":"beam","message":{"role":"assistant","content":"","thinking":"The user wants to know the current time. I have a get_current_time tool available. Let me call it."},"done":true,"done_reason":"stop","total_duration":226239285,"prompt_eval_count":107,"prompt_eval_cached_count":16,"eval_count":40}`
+		upstream, capture := newUpstream(t, upstreamResponse)
+		defer upstream.Close()
+
+		original := cloudProxyBaseURL
+		cloudProxyBaseURL = upstream.URL
+		t.Cleanup(func() { cloudProxyBaseURL = original })
+
+		s := &Server{}
+		router, err := s.GenerateRoutes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		local := httptest.NewServer(router)
+		defer local.Close()
+
+		reqBody := `{"model":"beam:cloud","stream":false,"messages":[{"role":"user","content":"What time is it? Use the tool."}],"tools":[{"type":"function","function":{"name":"get_current_time","description":"Returns the current date and time","parameters":{"type":"object","properties":{},"required":[]}}}]}`
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, local.URL+"/api/chat", bytes.NewBufferString(reqBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := local.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected status 200, got %d (%s)", resp.StatusCode, string(body))
+		}
+		if got := string(body); got != upstreamResponse {
+			t.Fatalf("cloud response changed: got %q, want %q", got, upstreamResponse)
+		}
+		if capture.path != "/api/chat" {
+			t.Fatalf("expected upstream path /api/chat, got %q", capture.path)
+		}
+		if !strings.Contains(capture.body, `"model":"beam"`) {
+			t.Fatalf("expected normalized model in upstream body, got %q", capture.body)
+		}
+		if !strings.Contains(capture.body, `"get_current_time"`) {
+			t.Fatalf("expected tools forwarded to upstream body, got %q", capture.body)
+		}
+	})
+
 	t.Run("api embed", func(t *testing.T) {
 		upstream, capture := newUpstream(t, `{"model":"kimi-k2.5:cloud","embeddings":[[0.1,0.2]]}`)
 		defer upstream.Close()
