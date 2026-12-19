@@ -1,9 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import { ChatIcon } from "@/components/ChatIcon";
 import { isWindowsPlatform } from "@/lib/platform";
-import { useState } from "react";
-
-let sessionSidebarOpen = false;
+import { useState, useEffect } from "react";
+import { useSettings } from "@/hooks/useSettings";
 
 export function SidebarLayout({
   sidebar,
@@ -13,12 +12,20 @@ export function SidebarLayout({
   sidebar: React.ReactNode;
   title?: string;
 }>) {
-  const [sidebarOpen, setSidebarOpen] = useState(sessionSidebarOpen);
+  const { settings, setSettings } = useSettings({ refetchInterval: 30000 });
+  const [sidebarOpen, setSidebarOpen] = useState(settings.sidebarOpen);
   const isWindows = isWindowsPlatform();
 
+  // Sync sidebarOpen with settings on initial load and when settings change
+  useEffect(() => {
+    setSidebarOpen(settings.sidebarOpen);
+  }, [settings.sidebarOpen]);
+
   const toggleSidebar = () => {
-    sessionSidebarOpen = !sidebarOpen;
-    setSidebarOpen(sessionSidebarOpen);
+    const newValue = !sidebarOpen;
+    setSidebarOpen(newValue);
+    // Persist to settings
+    setSettings({ SidebarOpen: newValue }).catch(() => {});
   };
 
   return (
