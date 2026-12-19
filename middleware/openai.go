@@ -684,8 +684,8 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 	}
 	if w.inner.stream {
 		w.buffered = append(w.buffered, response)
-		_, hasWebSearch, _ := findWebSearchToolCall(response.Message.ToolCalls)
-		if hasWebSearch {
+		webSearchCalls, _ := findWebSearchToolCalls(response.Message.ToolCalls)
+		if len(webSearchCalls) > 0 {
 			w.webSearchPending = true
 		}
 		if !w.webSearchPending && len(response.Message.ToolCalls) == 0 {
@@ -760,19 +760,19 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), nil
 	}
 
-	call, found, mixed := findWebSearchToolCall(response.Message.ToolCalls)
-	if !found {
+	calls, mixed := findWebSearchToolCalls(response.Message.ToolCalls)
+	if len(calls) == 0 {
 		return w.inner.writeResponse(data)
 	}
 	if mixed {
 		slog.Debug("preferring web_search tool call over client tool calls in mixed Responses response")
 	}
-	return len(data), w.runAndWrite(response, call)
+	return len(data), w.runAndWrite(response, calls)
 }
 
 func (w *WebSearchResponsesWriter) finishStream() error {
 	var initial api.ChatResponse
-	var call api.ToolCall
+	var calls []api.ToolCall
 	var found bool
 	var observed api.Metrics
 	var contentBuilder strings.Builder
@@ -789,11 +789,14 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 			thinkingBuilder.WriteString(response.Message.Thinking)
 		}
 		toolCalls = append(toolCalls, response.Message.ToolCalls...)
-		if candidate, ok, mixed := findWebSearchToolCall(response.Message.ToolCalls); ok && !found {
+		if candidates, mixed := findWebSearchToolCalls(response.Message.ToolCalls); len(candidates) > 0 {
 			if mixed {
 				slog.Debug("preferring web_search tool call over client tool calls in mixed Responses response")
 			}
-			initial, call, found = response, candidate, true
+			if !found {
+				initial, found = response, true
+			}
+			calls = append(calls, candidates...)
 		}
 	}
 	if !found {
@@ -805,17 +808,17 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 	initial.Message.Thinking = thinkingBuilder.String()
 	initial.Message.ToolCalls = toolCalls
 	initial.Metrics = observed
-	return w.runAndWrite(initial, call)
+	return w.runAndWrite(initial, calls)
 }
 
-func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call api.ToolCall) error {
+func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, webSearchCalls []api.ToolCall) error {
 	ctx, cancel := w.loopContext()
 	defer cancel()
 
 	if w.inner.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 	}
-	final, calls, usage, err := w.runLoop(ctx, initial, call)
+	final, calls, usage, err := w.runLoop(ctx, initial, webSearchCalls)
 	if err != nil {
 		return w.writeWebSearchError(err, usage)
 	}
@@ -825,11 +828,14 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 	return w.writeWebSearchResponse(final, calls, usage)
 }
 
-func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, call api.ToolCall) (api.ChatResponse, []openai.ResponsesWebSearchCall, api.Metrics, error) {
+func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, webSearchCalls []api.ToolCall) (api.ChatResponse, []openai.ResponsesWebSearchCall, api.Metrics, error) {
 	messages := append([]api.Message(nil), w.chat.Messages...)
 	tools := append(api.Tools(nil), w.chat.Tools...)
 	usage := initial.Metrics
-	current, currentCall := initial, call
+	// turn/turnCalls describe the assistant turn being answered; pending are
+	// its web_search calls not yet searched. Each search spends one loop.
+	current, turn, turnCalls, pending := initial, initial, webSearchCalls, webSearchCalls
+	var toolMessages []api.Message
 	calls := make([]openai.ResponsesWebSearchCall, 0, maxWebSearchLoops)
 	var preSearchThinking strings.Builder
 	var preSearchContent strings.Builder
@@ -846,6 +852,8 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 	}
 
 	for loop := 1; loop <= maxWebSearchLoops; loop++ {
+		currentCall := pending[0]
+		pending = pending[1:]
 		// Collect non-web_search tool calls from mixed responses so they can
 		// be surfaced to the client instead of silently dropped.
 		var currentOtherToolCalls []api.ToolCall
@@ -945,10 +953,15 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			})
 			resultContent += "\nThe web search limit for this response has been reached. Continue using the available results and state any limitations."
 		}
-		messages = append(messages,
-			buildWebSearchAssistantMessage(current, currentCall),
-			api.Message{Role: "tool", ToolCallID: currentCall.ID, Content: resultContent},
-		)
+		toolMessages = append(toolMessages, api.Message{Role: "tool", ToolCallID: currentCall.ID, Content: resultContent})
+		if len(pending) > 0 {
+			// The rest of this turn's output was already emitted above.
+			current, currentOutputStreamed = api.ChatResponse{}, false
+			continue
+		}
+		messages = append(messages, buildWebSearchAssistantMessage(turn, turnCalls))
+		messages = append(messages, toolMessages...)
+		toolMessages = nil
 		var followUp api.ChatResponse
 		var followUpOutputStreamed bool
 		if w.inner.stream {
@@ -963,7 +976,8 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		usage.PromptEvalCachedCount = addOptionalInts(usage.PromptEvalCachedCount, followUp.Metrics.PromptEvalCachedCount)
 		usage.EvalCount += followUp.Metrics.EvalCount
 
-		next, hasWebSearch, mixed := findWebSearchToolCall(followUp.Message.ToolCalls)
+		next, mixed := findWebSearchToolCalls(followUp.Message.ToolCalls)
+		hasWebSearch := len(next) > 0
 		if mixed {
 			slog.Debug("preferring web_search tool call over client tool calls in mixed Responses followup")
 		}
@@ -975,7 +989,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			followUp.Metrics = usage
 			return followUp, calls, usage, nil
 		}
-		current, currentCall = followUp, next
+		current, turn, turnCalls, pending = followUp, followUp, next, next
 		currentOutputStreamed = followUpOutputStreamed
 	}
 
