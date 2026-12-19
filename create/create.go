@@ -56,7 +56,7 @@ func IsSafetensorsModelDir(dir string) bool {
 		if !os.IsNotExist(err) {
 			return false
 		}
-		if _, err := os.Stat(filepath.Join(dir, "rl_agent_config.json")); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, "rl_agent_config.json")); err != nil && !isMistralNativeDir(dir) {
 			return false
 		}
 	}
@@ -329,6 +329,9 @@ func readSourceModelConfig(modelDir string) (sourceModelConfig, json.RawMessage,
 	configPath := filepath.Join(modelDir, "config.json")
 	data, err := os.ReadFile(configPath)
 	if os.IsNotExist(err) {
+		if isMistralNativeDir(modelDir) {
+			return readMistralNativeConfig(modelDir)
+		}
 		return readLayaConfig(modelDir)
 	}
 	if err != nil {
@@ -432,6 +435,7 @@ var tensorImportTransformRegistry = map[string]tensorImportTransformFactory{
 	"AutoTrustDecision":                     newQwen35DecisionImportTransform,
 	"StrandsDeciderForDecision":             newQwen35DecisionImportTransform,
 	"ClefForDecision":                       newQwen35DecisionImportTransform,
+	"Clef2ForDecision":                      newClef2ImportTransform,
 	"Qwen3_5ForCausalLM":                    newQwen35ImportTransform,
 	"Qwen3_5ForConditionalGeneration":       newQwen35ImportTransform,
 	"Qwen3NextForCausalLM":                  newQwen35ImportTransform,
@@ -546,6 +550,10 @@ func invertFloat32TensorData(td *safetensors.TensorData, name string) (*safetens
 func readSourceTensorFiles(modelDir string) (map[string]string, error) {
 	indexPath := filepath.Join(modelDir, "model.safetensors.index.json")
 	data, err := os.ReadFile(indexPath)
+	if os.IsNotExist(err) && isMistralNativeDir(modelDir) {
+		indexPath = filepath.Join(modelDir, "consolidated.safetensors.index.json")
+		data, err = os.ReadFile(indexPath)
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil

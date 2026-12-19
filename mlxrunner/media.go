@@ -1,6 +1,7 @@
 package mlxrunner
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,6 +27,22 @@ type mediaItem struct {
 	length int
 	fold   uint32
 	item   *model.PreparedItem
+	digest [32]byte // persistent reuse must not rely on the short trie fold
+}
+
+func persistentMediaDigest(data []byte, dims []int) [32]byte {
+	h := sha256.New()
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], uint64(len(data)))
+	h.Write(b[:])
+	h.Write(data)
+	for _, d := range dims {
+		binary.LittleEndian.PutUint64(b[:], uint64(d))
+		h.Write(b[:])
+	}
+	var digest [32]byte
+	copy(digest[:], h.Sum(nil))
+	return digest
 }
 
 // foldValue derives the trie-key substitute for a media item: a hash of the
@@ -187,7 +204,8 @@ func (m *requestMedia) close() {
 // expandMedia tokenizes the [img-N]-tagged prompt into segments, expands
 // them in a single PrepareMedia call, and validates the authored items
 // before keying cache identity on them.
-func (r *Runner) expandMedia(mm model.MediaModel, prompt string, media []llm.MediaData) (*model.PreparedRequest, []mediaItem, error) {
+func (r *Runner) expandMedia(mm model.MediaModel, text promptText, media []llm.MediaData) (*model.PreparedRequest, []mediaItem, error) {
+	prompt := text.text
 	// A renderer can identify the genuine attachments even when text contains
 	// identical tags. Raw prompts use every indexed tag as before.
 	positioned := slices.ContainsFunc(media, func(m llm.MediaData) bool { return len(m.TagOffsets) > 0 })
@@ -208,12 +226,12 @@ func (r *Runner) expandMedia(mm model.MediaModel, prompt string, media []llm.Med
 			return nil, nil, fmt.Errorf("invalid image index: %d", id)
 		}
 
-		tokens := r.Tokenizer.Encode(prompt[start:match[0]], len(segments) == 0 && r.Tokenizer.AddBOS())
+		tokens := text.encode(r.Tokenizer, start, match[0], len(segments) == 0 && r.Tokenizer.AddBOS())
 		segments = append(segments, model.Segment{Tokens: tokens}, model.Segment{Kind: string(media[idx].Kind), Data: media[idx].Data})
 		references[idx]++
 		start = match[1]
 	}
-	tokens := r.Tokenizer.Encode(prompt[start:], len(segments) == 0 && r.Tokenizer.AddBOS())
+	tokens := text.encode(r.Tokenizer, start, len(prompt), len(segments) == 0 && r.Tokenizer.AddBOS())
 	segments = append(segments, model.Segment{Tokens: tokens})
 
 	for j, m := range media {
@@ -259,6 +277,7 @@ func bindItems(prepared *model.PreparedRequest, segments []model.Segment) ([]med
 			length: rg[1] - rg[0],
 			fold:   foldValue(segments[item.Source].Data, item.Dims),
 			item:   item,
+			digest: persistentMediaDigest(segments[item.Source].Data, item.Dims),
 		})
 	}
 	for s, seg := range segments {

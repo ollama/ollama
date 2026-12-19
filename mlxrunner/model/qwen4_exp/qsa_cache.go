@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -93,6 +94,16 @@ func (c *qsaIndexCache) State() []*mlx.Array { return append(c.raw.State(), c.ou
 
 func (c *qsaIndexCache) Offset() int { return c.raw.Offset() }
 
+// EstimateMemory bounds the compressed set by the raw history: it holds one
+// row per IndexerCompressRatio raw rows, each no wider than a raw row.
+func (c *qsaIndexCache) EstimateMemory(tokens, checkpoints int) (int64, bool) {
+	raw, ok := cache.EstimateMemory(c.raw, tokens, checkpoints)
+	if !ok {
+		return 0, false
+	}
+	return raw + raw/int64(c.cfg.IndexerCompressRatio), true
+}
+
 func (c *qsaIndexCache) Free() {
 	c.raw.Free()
 	c.out.Free()
@@ -104,6 +115,32 @@ func (c *qsaIndexCache) Snapshot(fromOffset int) cache.Snapshot { return c.raw.S
 func (c *qsaIndexCache) PrepareSnapshots(offsets []int) { c.raw.PrepareSnapshots(offsets) }
 
 func (c *qsaIndexCache) TakeSnapshots() []cache.Snapshot { return c.raw.TakeSnapshots() }
+
+// Persist only raw keys and exact positions; the compressed index is derived.
+func (c *qsaIndexCache) SnapshotData(snapshot cache.Snapshot) cache.SnapshotData {
+	return c.raw.SnapshotData(snapshot)
+}
+
+func (c *qsaIndexCache) RestoreData(data cache.SnapshotData, target int) bool {
+	if len(data.Arrays) != 2 || slices.Contains(data.Arrays, nil) {
+		return false
+	}
+	k, v := data.Arrays[0], data.Arrays[1]
+	if !slices.Equal(k.Dims(), []int{1, int(c.cfg.IndexerKVHeads), data.End - data.Start, int(c.cfg.IndexerHeadDim)}) ||
+		!slices.Equal(v.Dims(), []int{1, int(c.cfg.IndexerKVHeads), data.End - data.Start, 3}) || v.DType() != mlx.DTypeInt32 ||
+		(k.DType() != mlx.DTypeFloat32 && k.DType() != mlx.DTypeBFloat16 && k.DType() != mlx.DTypeFloat16) {
+		return false
+	}
+	if !c.raw.RestoreData(data, target) {
+		return false
+	}
+	// Keep only complete blocks preceding the replaced segment. Appended
+	// segments retain their prefix; a different conversation rebuilds from zero.
+	c.blocks = min(c.blocks, data.Start/int(c.cfg.IndexerCompressRatio))
+	c.out.Restore(nil, c.blocks)
+	c.sync()
+	return true
+}
 
 // Restore rewinds the raw history and re-derives the compressed set from it.
 func (c *qsaIndexCache) Restore(snapshot cache.Snapshot, target int) bool {
@@ -137,10 +174,14 @@ func (c *qsaIndexCache) Batch(owners []cache.Cache) (cache.Layer, error) {
 
 // qsaBatch is the shared-forward view of several requests' index caches. Rows
 // keep their own histories, so each row's compressed set and its dense/sparse
-// decision stay independent of its neighbours' lengths.
+// decision stay independent of its neighbours' lengths. A packed batch slices
+// each request's segment out of the shared projections.
 type qsaBatch struct {
 	rows []*qsaIndexCache
 }
+
+// RowCaches exposes the per-request index caches for packed forwards.
+func (c *qsaBatch) RowCaches() []cache.Cache { return rowCaches(c.rows) }
 
 func (c *qsaBatch) State() []*mlx.Array {
 	var state []*mlx.Array
@@ -151,7 +192,13 @@ func (c *qsaBatch) State() []*mlx.Array {
 }
 
 func (c *qsaBatch) check(b *batch.Batch) {
-	if b.InputIDs.Dim(0) != len(c.rows) || len(b.SeqOffsets) != len(c.rows) || len(b.SeqQueryLens) != len(c.rows) {
+	if len(b.SeqOffsets) != len(c.rows) || len(b.SeqQueryLens) != len(c.rows) {
+		panic("QSA index batch: expected one query row per cache")
+	}
+	if b.Packed() {
+		return
+	}
+	if b.InputIDs.Dim(0) != len(c.rows) {
 		panic("QSA index batch: expected one query row per cache")
 	}
 	for _, n := range b.SeqQueryLens {
@@ -165,15 +212,21 @@ func (c *qsaBatch) Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVHistory
 	c.check(b)
 	histories := make([]*nn.KVHistory, len(c.rows))
 	for i, row := range c.rows {
+		_, count := b.RowExtent(i)
 		var k, v *mlx.Array
-		if row.Offset() == 0 && keys.Dim(2) > 1 {
+		if row.Offset() == 0 && count > 1 {
 			// An empty cache may retain its first prompt directly, so a snapshot
-			// cannot pin the whole batch.
-			index := mlx.FromValues([]int32{int32(i)}, 1)
-			k, v = keys.TakeAxis(index, 0), values.TakeAxis(index, 0)
+			// cannot pin the whole batch. A packed segment is a view of the
+			// shared buffer, so copy it out.
+			if b.Packed() {
+				k, v = b.RowSlice(keys, i, 2), b.RowSlice(values, i, 2)
+				k, v = mlx.Contiguous(k, false), mlx.Contiguous(v, false)
+			} else {
+				index := mlx.FromValues([]int32{int32(i)}, 1)
+				k, v = keys.TakeAxis(index, 0), values.TakeAxis(index, 0)
+			}
 		} else {
-			k = keys.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
-			v = values.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
+			k, v = b.RowSlice(keys, i, 2), b.RowSlice(values, i, 2)
 		}
 		histories[i] = row.Update(b.Row(i), k, v)
 	}

@@ -75,6 +75,29 @@ func TestInferSafetensorsConfigAppliesOverrides(t *testing.T) {
 	}
 }
 
+func TestGemma4RendererFromTemplate(t *testing.T) {
+	for _, tc := range []struct{ template, override, want string }{
+		{"nemotron", "", "gemma4-nemotron"},
+		{"nemotron", "gemma4-small", "gemma4-small"},
+		{"e2b", "", "gemma4"},
+		{"31b", "", "gemma4"},
+	} {
+		dir := t.TempDir()
+		writeConfigJSON(t, dir, `{"architectures":["Gemma4ForConditionalGeneration"],"model_type":"gemma4"}`)
+		data, err := os.ReadFile("../model/renderers/testdata/gemma4_" + tc.template + "_chat_template.jinja2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "chat_template.jinja"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := inferConfigForTest(t, dir, "", tc.override)
+		if got.Renderer != tc.want || got.Parser != "gemma4" {
+			t.Errorf("%s (override %q): got %s/%s, want %s/gemma4", tc.template, tc.override, got.Renderer, got.Parser, tc.want)
+		}
+	}
+}
+
 func TestInferSafetensorsConfigIncludesGenerationDefaults(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"architectures":["Qwen3ForCausalLM"]}`), 0o644); err != nil {
@@ -326,7 +349,8 @@ func TestInferSafetensorsConfigFamilies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(tt.config), 0o600); err != nil {
+			configData := []byte(tt.config)
+			if err := os.WriteFile(filepath.Join(dir, "config.json"), configData, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if tt.decisionSidecar {
@@ -369,6 +393,7 @@ func TestInferSafetensorsCapabilitiesFromParser(t *testing.T) {
 		{parser: "poolside-v1", want: []string{"completion", "tools", "thinking"}},
 		{parser: "functiongemma", want: []string{"completion", "tools"}},
 		{parser: "glimmer", want: []string{"completion", "tools", "thinking"}},
+		{parser: "deepseek-v41", want: []string{"completion", "tools", "thinking"}},
 	} {
 		t.Run(tt.parser, func(t *testing.T) {
 			dir := t.TempDir()

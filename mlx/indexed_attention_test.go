@@ -112,6 +112,7 @@ func indexedBlockAttentionTolerance(dtype DType, peak float64, cuda bool) float6
 }
 
 func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
+	skipHeavy(t)
 	// The case table asks the backend for its query-length gate, so the MLX
 	// library has to be loaded, or the test skipped, before it is built.
 	mlxTestThread(t)
