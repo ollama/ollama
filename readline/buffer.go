@@ -492,6 +492,7 @@ func (b *Buffer) Replace(r []rune) {
 	lineNums := b.DisplaySize() / b.LineWidth
 
 	b.Buf.Clear()
+	b.LineHasSpace.Clear()
 
 	fmt.Print(CursorBOL + ClearToEOL)
 
