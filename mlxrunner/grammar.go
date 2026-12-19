@@ -428,6 +428,10 @@ func (e *grammarEngine) fill(g *grammar, packed []int32, ids []int32) (bool, err
 			break
 		}
 		advanced++
+		if g.m.Terminated() {
+			// A drafted stop token ends the response; nothing after it is kept.
+			break
+		}
 	}
 	if err := g.m.Rollback(advanced); err != nil && walkErr == nil {
 		walkErr = fmt.Errorf("grammar: rollback draft tokens: %w", err)
