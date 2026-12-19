@@ -266,6 +266,82 @@ get_weather(location="New York")</function_calls>`,
 	}
 }
 
+func TestOlmo3Parser_UTF8Arguments(t *testing.T) {
+	tests := []struct {
+		name          string
+		input         string
+		expectedCalls []api.ToolCall
+	}{
+		{
+			name:  "multibyte string argument",
+			input: `<function_calls>search(query="café")</function_calls>`,
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "search",
+						Arguments: testArgs(map[string]any{"query": "café"}),
+					},
+				},
+			},
+		},
+		{
+			name:  "multibyte arguments adjacent to separators",
+			input: `<function_calls>translate(text="grüße", target="日本語")</function_calls>`,
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "translate",
+						Arguments: testArgs(map[string]any{
+							"text":   "grüße",
+							"target": "日本語",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:  "multibyte array and dict arguments",
+			input: `<function_calls>update(items=["café", "naïve"], config={"city": "Zürich"})</function_calls>`,
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "update",
+						Arguments: testArgs(map[string]any{
+							"items":  []any{"café", "naïve"},
+							"config": map[string]any{"city": "Zürich"},
+						}),
+					},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &Olmo3Parser{}
+			p.Init(nil, nil, nil)
+
+			_, _, calls, err := p.Add(tt.input, false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			finalContent, _, finalCalls, err := p.Add("", true)
+			if err != nil {
+				t.Fatalf("unexpected error on done: %v", err)
+			}
+			if finalContent != "" {
+				t.Errorf("unexpected trailing content: %q", finalContent)
+			}
+			calls = append(calls, finalCalls...)
+
+			if diff := cmp.Diff(calls, tt.expectedCalls, argsComparer); diff != "" {
+				t.Errorf("calls mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestOlmo3Parser_Streaming(t *testing.T) {
 	tests := []struct {
 		name            string
