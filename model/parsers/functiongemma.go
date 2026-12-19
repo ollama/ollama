@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -328,9 +329,10 @@ func parseNumber(s string) (any, bool) {
 		}
 	}
 
-	// Try float
+	// Keep the float scanner's syntax and require a complete, JSON-safe number.
+	r := strings.NewReader(strings.TrimSpace(s))
 	var floatVal float64
-	if _, err := fmt.Sscanf(s, "%f", &floatVal); err == nil {
+	if _, err := fmt.Fscanf(r, "%f", &floatVal); err == nil && r.Len() == 0 && !math.IsNaN(floatVal) && !math.IsInf(floatVal, 0) {
 		return floatVal, true
 	}
 

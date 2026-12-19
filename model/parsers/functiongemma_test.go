@@ -234,6 +234,63 @@ func TestFunctionGemmaParser(t *testing.T) {
 			expectedText: "",
 		},
 		{
+			name: "numeric_prefix_string_arguments",
+			chunks: []string{
+				"<start_function_call>call:notify{version:1.2.3,delay:10ms,date:2026-12-01,label:NaN}<end_function_call>",
+			},
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "notify",
+						Arguments: testArgs(map[string]any{
+							"version": "1.2.3",
+							"delay":   "10ms",
+							"date":    "2026-12-01",
+							"label":   "NaN",
+						}),
+					},
+				},
+			},
+			expectedText: "",
+		},
+		{
+			name: "numeric_prefix_string_argument_chunked",
+			chunks: []string{
+				"<", "start", "_", "function", "_", "call", ">",
+				"call", ":", "notify", "{",
+				"ratio", ":", "1", ".", "2", ".", "3",
+				"}", "<", "end", "_", "function", "_", "call", ">",
+			},
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "notify",
+						Arguments: testArgs(map[string]any{"ratio": "1.2.3"}),
+					},
+				},
+			},
+			expectedText: "",
+		},
+		{
+			name: "integer_and_float_arguments_stay_numeric",
+			chunks: []string{
+				"<start_function_call>call:add{a:-3,b:1.2,c:10}<end_function_call>",
+			},
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "add",
+						Arguments: testArgs(map[string]any{
+							"a": int64(-3),
+							"b": 1.2,
+							"c": int64(10),
+						}),
+					},
+				},
+			},
+			expectedText: "",
+		},
+		{
 			name: "content_after_tool_call",
 			chunks: []string{
 				"<", "start", "_", "function", "_", "call", ">",
@@ -420,6 +477,42 @@ func TestFunctionGemmaParser(t *testing.T) {
 			assert.Equal(t, tt.expectedText, allContent)
 			if diff := cmp.Diff(tt.expectedCalls, allCalls, argsComparer); diff != "" {
 				t.Errorf("calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestFunctionGemmaParseNumber(t *testing.T) {
+	cases := []struct {
+		input string
+		want  any
+	}{
+		{input: "NaN"},
+		{input: "nan"},
+		{input: "nAn"},
+		{input: "Inf"},
+		{input: "+Inf"},
+		{input: "-iNf"},
+		{input: "Infinity"},
+		{input: "-INFINITY"},
+		{input: "1e999"},
+		{input: "0x1p4", want: float64(16)},
+		{input: "-0X1.fp+2", want: float64(-7.75)},
+		{input: "0x1p4ms"},
+		{input: "0x12"},
+		{input: "1.25p4", want: float64(20)},
+		{input: " 1.25 ", want: float64(1.25)},
+		{input: "1.25 ms"},
+		{input: "10", want: int64(10)},
+		{input: "-3", want: int64(-3)},
+		{input: "1e2", want: float64(100)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			got, ok := parseNumber(tc.input)
+			if got != tc.want || ok != (tc.want != nil) {
+				t.Errorf("parseNumber(%q) = (%v (%T), %t), want (%v (%T), %t)", tc.input, got, got, ok, tc.want, tc.want, tc.want != nil)
 			}
 		})
 	}
