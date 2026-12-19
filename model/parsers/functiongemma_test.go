@@ -363,6 +363,27 @@ func TestFunctionGemmaParser(t *testing.T) {
 			expectedText: "",
 		},
 		{
+			name: "multiline_string_argument_with_closing_brace",
+			chunks: []string{
+				"<", "start", "_", "function", "_", "call", ">",
+				"call", ":", "write_file", "{",
+				"content", ":", "<", "escape", ">", "}",
+				"\n", "second line", "<", "escape", ">",
+				"}", "<", "end", "_", "function", "_", "call", ">",
+			},
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "write_file",
+						Arguments: testArgs(map[string]any{
+							"content": "}\nsecond line",
+						}),
+					},
+				},
+			},
+			expectedText: "",
+		},
+		{
 			name: "content_between_tool_calls",
 			chunks: []string{
 				"<", "start", "_", "function", "_", "call", ">",
