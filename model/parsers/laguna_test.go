@@ -593,6 +593,41 @@ func TestLagunaParserPrimedThinkingThenContent(t *testing.T) {
 	}
 }
 
+func TestLagunaParserDropsNewlineAfterThinkTagInLaterChunk(t *testing.T) {
+	cases := []struct {
+		name     string
+		chunks   []string
+		content  string
+		thinking string
+	}{
+		{
+			name:     "echoed think tag",
+			chunks:   []string{"<think>", "\n", "Reasoning here.", "\n", "</think>", "\n", "The answer.", ""},
+			content:  "The answer.",
+			thinking: "Reasoning here.",
+		},
+		{
+			name:     "think tag after content",
+			chunks:   []string{"\n", "First.", "\n", "</think>", "\n", "Answer.", "<think>", "\n", "More.", "\n", "</think>", ""},
+			content:  "Answer.",
+			thinking: "First.More.",
+		},
+	}
+	for _, parserName := range []string{"laguna", "poolside-v1"} {
+		for _, tc := range cases {
+			t.Run(parserName+"/"+tc.name, func(t *testing.T) {
+				parser := ParserForName(parserName)
+				parser.Init(nil, nil, &api.ThinkValue{Value: true})
+
+				content, thinking, calls := lagunaParseChunks(t, parser, tc.chunks...)
+				if content != tc.content || thinking != tc.thinking || len(calls) != 0 {
+					t.Fatalf("content=%q thinking=%q calls=%d, want content=%q thinking=%q", content, thinking, len(calls), tc.content, tc.thinking)
+				}
+			})
+		}
+	}
+}
+
 func TestLagunaParserSplitToolTag(t *testing.T) {
 	parser := ParserForName("laguna")
 	parser.Init(lagunaTestTools(), nil, &api.ThinkValue{Value: true})

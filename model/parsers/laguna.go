@@ -39,6 +39,7 @@ type LagunaParser struct {
 	thinkingEnabled       bool
 	thinkingSuppressed    bool
 	allowLeadingThinkOpen bool
+	atThinkingStart       bool
 	atContentStart        bool
 }
 
@@ -159,6 +160,7 @@ func (p *LagunaParser) consumeThinking(done bool) (bool, string) {
 			p.buffer.Reset()
 			p.buffer.WriteString(strings.TrimLeftFunc(strings.TrimPrefix(trimmed, lagunaThinkingOpenTag), unicode.IsSpace))
 			p.allowLeadingThinkOpen = false
+			p.atThinkingStart = true
 			return true, ""
 		}
 		if strings.HasPrefix(lagunaThinkingOpenTag, trimmed) && !done {
@@ -173,6 +175,16 @@ func (p *LagunaParser) consumeThinking(done bool) (bool, string) {
 		p.buffer.WriteString(trimmed)
 		p.allowLeadingThinkOpen = false
 		acc = trimmed
+	}
+	if p.atThinkingStart {
+		// The newline after <think> can arrive in a later chunk than the tag.
+		acc = strings.TrimLeftFunc(acc, unicode.IsSpace)
+		p.buffer.Reset()
+		p.buffer.WriteString(acc)
+		if acc == "" && !done {
+			return false, ""
+		}
+		p.atThinkingStart = false
 	}
 
 	if idx := strings.Index(acc, lagunaThinkingCloseTag); idx != -1 {
@@ -231,6 +243,7 @@ func (p *LagunaParser) consumeContent(done bool) (bool, string, []api.ToolCall, 
 			p.buffer.WriteString(after)
 			p.state = lagunaParserStateThinking
 			p.allowLeadingThinkOpen = false
+			p.atThinkingStart = true
 			return true, content, nil, nil
 		}
 		if !done {
