@@ -364,7 +364,12 @@ func collate(msgs []api.Message) (string, []*api.Message) {
 
 		// merges consecutive messages of the same role into a single message (except for tool messages)
 		if len(collated) > 0 && collated[len(collated)-1].Role == msgs[i].Role && msgs[i].Role != "tool" {
-			collated[len(collated)-1].Content += "\n\n" + msgs[i].Content
+			// copy before merging so the caller's messages are not mutated,
+			// and preserve tool calls from every merged message
+			merged := *collated[len(collated)-1]
+			merged.Content += "\n\n" + msgs[i].Content
+			merged.ToolCalls = slices.Concat(merged.ToolCalls, msgs[i].ToolCalls)
+			collated[len(collated)-1] = &merged
 		} else {
 			collated = append(collated, &msgs[i])
 		}

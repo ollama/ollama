@@ -611,6 +611,36 @@ func TestCollate(t *testing.T) {
 	}
 }
 
+func TestCollatePreservesToolCalls(t *testing.T) {
+	msgs := []api.Message{
+		{Role: "assistant", Content: "Let me check.", ToolCalls: []api.ToolCall{
+			{ID: "call-1", Function: api.ToolCallFunction{Name: "get_weather"}},
+		}},
+		{Role: "assistant", Content: "And the time.", ToolCalls: []api.ToolCall{
+			{ID: "call-2", Function: api.ToolCallFunction{Name: "get_time"}},
+		}},
+	}
+
+	_, collated := collate(msgs)
+	if len(collated) != 1 {
+		t.Fatalf("expected 1 collated message, got %d", len(collated))
+	}
+	if got := collated[0].Content; got != "Let me check.\n\nAnd the time." {
+		t.Errorf("content mismatch: got %q", got)
+	}
+	if len(collated[0].ToolCalls) != 2 {
+		t.Fatalf("expected 2 tool calls preserved, got %d", len(collated[0].ToolCalls))
+	}
+	if collated[0].ToolCalls[0].ID != "call-1" || collated[0].ToolCalls[1].ID != "call-2" {
+		t.Errorf("tool call order mismatch: got %q, %q",
+			collated[0].ToolCalls[0].ID, collated[0].ToolCalls[1].ID)
+	}
+	// collate must not mutate the caller's messages
+	if msgs[0].Content != "Let me check." {
+		t.Errorf("caller message mutated: got %q", msgs[0].Content)
+	}
+}
+
 func TestTemplateArgumentsJSON(t *testing.T) {
 	// Test that {{ .Function.Arguments }} outputs valid JSON, not map[key:value]
 	tmpl := `{{- range .Messages }}{{- range .ToolCalls }}{{ .Function.Arguments }}{{- end }}{{- end }}`
