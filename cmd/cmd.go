@@ -1005,6 +1005,9 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
+		if dimensions < 0 {
+			return errors.New("--dimensions must not be negative")
+		}
 
 		return generateEmbedding(cmd, name, opts.Prompt, opts.KeepAlive, truncate, dimensions)
 	}
