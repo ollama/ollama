@@ -19,6 +19,17 @@ var (
 	serverLogPath = filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "server.log")
 )
 
+// legacyPIDFile is the same as pidFile on Windows, which never scoped the
+// record to an endpoint.
+var legacyPIDFile = pidFile
+
+// legacyProcessMatch keeps the command-line check for older pid files.
+func legacyProcessMatch(pid int) bool { return ollamaServeProcess(pid) }
+
+// processIdentity is not available on Windows: the pid file keeps only the PID
+// and cleanup falls back to inspecting the command line.
+func processIdentity(int) string { return "" }
+
 func commandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, arg...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -117,14 +128,15 @@ func ollamaServeProcess(pid int) bool {
 			continue
 		}
 
-		return ollamaServeArgs(strings.Fields(strings.ToLower(commandLine)))
+		return ollamaServeArgs(splitCommandLine(strings.ToLower(commandLine)))
 	}
 
 	return false
 }
 
-// reapServers kills external ollama serve processes except our own.
-func reapServers() error {
+// reapServers kills external ollama serve processes except our own. It reports
+// whether at least one process was stopped.
+func reapServers() bool {
 	// Get current process ID to avoid killing ourselves
 	currentPID := os.Getpid()
 
@@ -135,11 +147,12 @@ func reapServers() error {
 	if err != nil {
 		// No ollama processes found
 		slog.Debug("no ollama processes found")
-		return nil //nolint:nilerr
+		return false
 	}
 
 	lines := strings.Split(string(output), "\n")
 	var pids []string
+	reaped := false
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" || line == "ProcessId" {
@@ -167,8 +180,10 @@ func reapServers() error {
 		cmd := exec.Command("taskkill", "/F", "/T", "/PID", pidStr)
 		if err := cmd.Run(); err != nil {
 			slog.Warn("failed to kill ollama process", "pid", pid, "err", err)
+			continue
 		}
+		reaped = true
 	}
 
-	return nil
+	return reaped
 }

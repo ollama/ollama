@@ -493,6 +493,40 @@ jobs:
             dist/*.ps1
             dist/OllamaSetup.exe
 
+  linux-app:
+    runs-on: ubuntu-24.04
+    environment: release
+    needs: [setup-environment]
+    env:
+      VERSION: ${{ needs.setup-environment.outputs.VERSION }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            LLAMA_CPP_VERSION
+            MLX_VERSION
+            MLX_C_VERSION
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install GTK and WebKitGTK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Build Linux app
+        run: ./scripts/build_linux_app.sh
+      - name: Log build results
+        run: ls -lh dist/ollama-app*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundles-linux-app
+          path: |
+            dist/ollama-app_*.deb
+            dist/ollama-app-linux-*.tar.gz
+
   linux-depends:
     strategy:
       fail-fast: false
@@ -783,7 +817,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     environment: release
-    needs: [darwin-build, windows-app, docker-build-push]
+    needs: [darwin-build, windows-app, linux-app, docker-build-push]
     concurrency:
       group: release-publish
       queue: max
@@ -815,6 +849,12 @@ jobs:
             dist/ollama-windows-arm64.zip
           )
           for payload in "${required[@]}"; do
+            if [ ! -f "$payload" ]; then
+              echo "::error::Missing expected release artifact: $payload"
+              exit 1
+            fi
+          done
+          for payload in dist/ollama-app_*.deb dist/ollama-app-linux-*.tar.gz; do
             if [ ! -f "$payload" ]; then
               echo "::error::Missing expected release artifact: $payload"
               exit 1
@@ -871,7 +911,7 @@ jobs:
 
           shopt -s nullglob
           pids=()
-          for payload in dist/*.txt dist/*.zip dist/*.tgz dist/*.tar.zst dist/*.exe dist/*.dmg dist/*.ps1 dist/*.sh ; do
+          for payload in dist/*.txt dist/*.zip dist/*.tgz dist/*.tar.zst dist/*.tar.gz dist/*.deb dist/*.exe dist/*.dmg dist/*.ps1 dist/*.sh ; do
             # Publish the checksum manifest only after every payload has succeeded.
             [ "$payload" = dist/sha256sum.txt ] && continue
             echo "Uploading $payload"

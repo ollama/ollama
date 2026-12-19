@@ -25,7 +25,7 @@ import {
   ArrowPathIcon,
 } from "@heroicons/react/20/solid";
 import { Settings as SettingsType } from "@/gotypes";
-import { isWindowsPlatform } from "@/lib/platform";
+import { isLinuxPlatform, isWindowsPlatform } from "@/lib/platform";
 import { settingsMutationScope } from "@/lib/settingsMutationScope";
 import { useUser } from "@/hooks/useUser";
 import { invalidateDesktopModels } from "@/lib/desktopModels";
@@ -40,6 +40,19 @@ import {
   updateSettings,
   getInferenceCompute,
 } from "@/api";
+
+function settingsReadOnlyMessage(mode?: string): string {
+  switch (mode) {
+    case "system":
+      return "Ollama is managed by the system service. Edit the unit configuration, then run sudo systemctl daemon-reload && sudo systemctl restart ollama.";
+    case "external":
+      return "Ollama is running outside the Ollama service, so these settings cannot be applied from the app.";
+    case "remote":
+      return "The configured Ollama endpoint is remote, so these settings cannot be applied from the app.";
+    default:
+      return "No manageable Ollama user service is available, so these settings cannot be applied from the app.";
+  }
+}
 
 function AnimatedDots() {
   return (
@@ -197,13 +210,17 @@ export default function Settings() {
   });
 
   const settings = settingsData?.settings || null;
+  const service = settingsData?.service;
+  const settingsReadOnly = service?.readOnly ?? false;
 
   const { data: inferenceComputeResponse } = useQuery({
     queryKey: ["inferenceCompute"],
     queryFn: getInferenceCompute,
   });
 
-  const defaultContextLength = inferenceComputeResponse?.defaultContextLength;
+  // Fall back to 4k when the server cannot report its VRAM-based default.
+  const defaultContextLength =
+    inferenceComputeResponse?.defaultContextLength || 4096;
 
   const updateSettingsMutation = useMutation({
     scope: settingsMutationScope,
@@ -345,7 +362,7 @@ export default function Settings() {
 
   const cloudOverriddenByEnv =
     cloudStatus?.source === "env" || cloudStatus?.source === "both";
-  const cloudToggleDisabled = cloudOverriddenByEnv;
+  const cloudToggleDisabled = cloudOverriddenByEnv || settingsReadOnly;
 
   const handleResetToDefaults = async () => {
     const cloudSource = cloudStatus?.source;
@@ -440,6 +457,11 @@ export default function Settings() {
   }
 
   const isWindows = isWindowsPlatform();
+  const isLinux = isLinuxPlatform();
+  // The native bridge is absent in browser mode, where the path is typed.
+  const canPickModelsDirectory =
+    typeof window !== "undefined" &&
+    typeof window.webview?.selectModelsDirectory === "function";
 
   return (
     <main className="flex min-h-0 w-full flex-1 flex-col select-none dark:bg-neutral-900">
@@ -449,6 +471,16 @@ export default function Settings() {
           aria-busy={resettingToDefaults}
           className="mx-auto max-w-4xl space-y-4 border-0 p-0"
         >
+          {settingsReadOnly && (
+            <div
+              role="status"
+              className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+            >
+              <p className="font-medium">Settings are read-only</p>
+              <p className="mt-1">{settingsReadOnlyMessage(service?.mode)}</p>
+            </div>
+          )}
+
           {/* Connect Ollama Account */}
           <div className="overflow-hidden rounded-xl bg-white dark:bg-neutral-800">
             <div className="p-4">
@@ -587,29 +619,31 @@ export default function Settings() {
               </Field>
 
               {/* Auto Update */}
-              <Field>
-                <div className="flex items-start justify-between gap-4">
-                  <div className="flex items-start space-x-3 flex-1">
-                    <ArrowDownTrayIcon className="mt-1 h-5 w-5 flex-shrink-0 text-black dark:text-neutral-100" />
-                    <div>
-                      <Label>Auto-download updates</Label>
-                      <Description>
-                        {settings.AutoUpdateEnabled
-                          ? "Automatically download updates when available."
-                          : "Updates will not be downloaded automatically."}
-                      </Description>
+              {!isLinux && (
+                <Field>
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-start space-x-3 flex-1">
+                      <ArrowDownTrayIcon className="mt-1 h-5 w-5 flex-shrink-0 text-black dark:text-neutral-100" />
+                      <div>
+                        <Label>Auto-download updates</Label>
+                        <Description>
+                          {settings.AutoUpdateEnabled
+                            ? "Automatically download updates when available."
+                            : "Updates will not be downloaded automatically."}
+                        </Description>
+                      </div>
+                    </div>
+                    <div className="flex-shrink-0">
+                      <Switch
+                        checked={settings.AutoUpdateEnabled}
+                        onChange={(checked) =>
+                          handleChange("AutoUpdateEnabled", checked)
+                        }
+                      />
                     </div>
                   </div>
-                  <div className="flex-shrink-0">
-                    <Switch
-                      checked={settings.AutoUpdateEnabled}
-                      onChange={(checked) =>
-                        handleChange("AutoUpdateEnabled", checked)
-                      }
-                    />
-                  </div>
-                </div>
-              </Field>
+                </Field>
+              )}
 
               {/* Expose Ollama */}
               <Field>
@@ -626,6 +660,7 @@ export default function Settings() {
                   <div className="flex-shrink-0">
                     <Switch
                       checked={settings.Expose}
+                      disabled={settingsReadOnly}
                       onChange={(checked) => handleChange("Expose", checked)}
                     />
                   </div>
@@ -643,12 +678,14 @@ export default function Settings() {
                       <Input
                         value={settings.Models || ""}
                         onChange={(e) => handleChange("Models", e.target.value)}
-                        readOnly
+                        readOnly={canPickModelsDirectory}
                       />
+                      {canPickModelsDirectory && (
                       <Button
                         type="button"
                         color="white"
                         className="px-2"
+                        disabled={settingsReadOnly}
                         onClick={async () => {
                           if (window.webview?.selectModelsDirectory) {
                             try {
@@ -669,6 +706,7 @@ export default function Settings() {
                         <FolderIcon className="w-4 h-4 mr-1" />
                         Browse
                       </Button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -692,7 +730,7 @@ export default function Settings() {
                         onChange={(value) => {
                           handleChange("ContextLength", value);
                         }}
-                        disabled={!defaultContextLength}
+                        disabled={!defaultContextLength || settingsReadOnly}
                         options={[
                           { value: 4096, label: "4k" },
                           { value: 8192, label: "8k" },
@@ -710,7 +748,7 @@ export default function Settings() {
             </div>
           </div>
 
-          {!isWindows && (
+          {!isWindows && !isLinux && (
             <section
               aria-labelledby="apps-settings-heading"
               className="space-y-2"
@@ -798,7 +836,9 @@ export default function Settings() {
               type="button"
               color="white"
               className="px-3"
-              disabled={resettingToDefaults || !cloudStatusKnown}
+              disabled={
+                resettingToDefaults || !cloudStatusKnown || settingsReadOnly
+              }
               onClick={() => void handleResetToDefaults()}
             >
               {resettingToDefaults && (

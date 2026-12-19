@@ -21,7 +21,7 @@ import {
   scheduleClaudeInstallTimeout,
   withClaudeConnectionTimeout,
 } from "@/lib/claudeDesktop";
-import { isWindowsPlatform } from "@/lib/platform";
+import { isLinuxPlatform, isWindowsPlatform } from "@/lib/platform";
 import type {
   ClaudeDesktopActionResult,
   ClaudeDesktopStatus,
@@ -446,6 +446,7 @@ export function ConnectAppsScreen({
   initialCodexStatus,
 }: ConnectAppsScreenProps) {
   const isWindows = isWindowsPlatform();
+  const isLinux = isLinuxPlatform();
   const [copyNotice, setCopyNotice] = useState<{
     sequence: number;
     id: string;
@@ -512,7 +513,7 @@ export function ConnectAppsScreen({
   }, [copyNotice?.copied, copyNotice?.visible]);
 
   const refreshClaudeStatus = useCallback(async () => {
-    if (isWindows) return null;
+    if (isWindows || isLinux) return null;
     if (!window.getClaudeDesktopConnectionSummary) {
       return null;
     }
@@ -528,7 +529,7 @@ export function ConnectAppsScreen({
       }
       return null;
     }
-  }, [isWindows]);
+  }, [isWindows, isLinux]);
 
   useEffect(() => {
     let active = true;
@@ -959,10 +960,10 @@ export function ConnectAppsScreen({
     }
   };
 
-  const claudeIntegration = isWindows
+  const claudeIntegration = isWindows || isLinux
     ? undefined
     : integrationStatuses?.find((item) => item.id === "claude-desktop");
-  const codexIntegration = isWindows
+  const codexIntegration = isWindows || isLinux
     ? undefined
     : (integrationStatuses?.find((item) => item.id === "chatgpt") ?? {
         id: "chatgpt",

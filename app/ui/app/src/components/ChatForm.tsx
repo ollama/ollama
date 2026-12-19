@@ -610,21 +610,6 @@ function ChatForm({
     }, 0);
   };
 
-  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
-
-    Array.from(files).forEach((file) => {
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-    });
-
-    // Reset file input
-    if (e.target) {
-      e.target.value = "";
-    }
-  };
-
   // Auto-resize textarea function
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setMessage((prev) => ({ ...prev, content: e.target.value }));
@@ -634,45 +619,63 @@ function ChatForm({
     e.target.style.height = Math.min(e.target.scrollHeight, 24 * 8) + "px";
   };
 
+  const nativeResultsToFiles = (results: ImageData[]): File[] =>
+    results
+      .map((result: ImageData) => {
+        if (!result.dataURL) return null;
+        // Convert dataURL back to File object
+        const base64Data = result.dataURL.split(",")[1];
+        const mimeType = result.dataURL.split(";")[0].split(":")[1];
+        const binaryString = atob(base64Data);
+        const bytes = new Uint8Array(binaryString.length);
+        for (let i = 0; i < binaryString.length; i++) {
+          bytes[i] = binaryString.charCodeAt(i);
+        }
+
+        const blob = new Blob([bytes], { type: mimeType });
+        return new File([blob], result.filename, { type: mimeType });
+      })
+      .filter(Boolean) as File[];
+
+  // pickFilesWithBrowser opens the regular browser file picker when the native
+  // bridge is not available (browser mode or a failed webview backend).
+  const pickFilesWithBrowser = () =>
+    new Promise<File[]>((resolve) => {
+      const input = fileInputRef.current;
+      if (!input) {
+        resolve([]);
+        return;
+      }
+      const onChange = () => {
+        const files = input.files ? Array.from(input.files) : [];
+        input.removeEventListener("change", onChange);
+        input.value = "";
+        resolve(files);
+      };
+      input.addEventListener("change", onChange);
+      input.value = "";
+      input.click();
+    });
+
   const handleFilesUpload = async () => {
     try {
       setFileUploadError(null);
 
-      const results = await window.webview?.selectMultipleFiles();
-      if (results && results.length > 0) {
-        // Convert native dialog results to File objects
-        const files = results
-          .map((result: ImageData) => {
-            if (result.dataURL) {
-              // Convert dataURL back to File object
-              const base64Data = result.dataURL.split(",")[1];
-              const mimeType = result.dataURL.split(";")[0].split(":")[1];
-              const binaryString = atob(base64Data);
-              const bytes = new Uint8Array(binaryString.length);
-              for (let i = 0; i < binaryString.length; i++) {
-                bytes[i] = binaryString.charCodeAt(i);
-              }
+      const files = window.webview?.selectMultipleFiles
+        ? nativeResultsToFiles(
+            (await window.webview.selectMultipleFiles()) ?? [],
+          )
+        : await pickFilesWithBrowser();
 
-              const blob = new Blob([bytes], { type: mimeType });
-              const file = new File([blob], result.filename, {
-                type: mimeType,
-              });
-              return file;
-            }
-            return null;
-          })
-          .filter(Boolean) as File[];
+      if (files.length > 0) {
+        const { validFiles, errors } = await processFiles(files, {
+          selectedModel,
+          hasVisionCapability,
+        });
 
-        if (files.length > 0) {
-          const { validFiles, errors } = await processFiles(files, {
-            selectedModel,
-            hasVisionCapability,
-          });
-
-          // Send processed files and errors to the same handler as FileUpload
-          if (validFiles.length > 0 || errors.length > 0) {
-            handleFilesReceived(validFiles, errors);
-          }
+        // Send processed files and errors to the same handler as FileUpload
+        if (validFiles.length > 0 || errors.length > 0) {
+          handleFilesReceived(validFiles, errors);
         }
       }
     } catch (error) {
@@ -1003,7 +1006,6 @@ function ChatForm({
         type="file"
         accept="*/*"
         multiple
-        onChange={handleFileInputChange}
         className="hidden"
       />
     </div>

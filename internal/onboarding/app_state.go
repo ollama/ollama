@@ -31,6 +31,8 @@ func AppDatabasePath() string {
 		return filepath.Join(home, "Library", "Application Support", "Ollama", "db.sqlite")
 	case runtime.GOOS == "windows" && localAppData != "":
 		return filepath.Join(localAppData, "Ollama", "db.sqlite")
+	case runtime.GOOS == "linux" && home != "":
+		return filepath.Join(home, ".ollama", "db.sqlite")
 	default:
 		return ""
 	}
