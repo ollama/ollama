@@ -790,7 +790,7 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 }
 
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
+	pad, ok := launch.fitTargetMiB()
 	if !ok {
 		return launch.extraEnvs
 	}
@@ -818,16 +818,49 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	return envs
 }
 
-func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
-	if len(launch.projectors) == 0 || launch.mmprojMemory == 0 {
-		return 0, false
-	}
-	if disable, _ := launch.mmprojOffloadDisabled(); disable {
-		return 0, false
+func (launch llamaServerLaunchConfig) fitTargetMiB() (uint64, bool) {
+	var requiredMemory uint64
+	required := false
+
+	if len(launch.projectors) > 0 && launch.mmprojMemory > 0 {
+		if disable, _ := launch.mmprojOffloadDisabled(); !disable {
+			requiredMemory += launch.mmprojMemory + mmprojOffloadHeadroom
+			required = true
+		}
 	}
 
-	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
+	if launch.config.DraftModelPath != "" && launch.opts.DraftNumPredict > 0 {
+		memory, err := draftModelMemoryRequirement(launch.config.DraftModelPath, launch.config.DraftModelShardPaths...)
+		if err != nil {
+			slog.Warn("failed to size draft model for fit target", "draft", launch.config.DraftModelPath, "error", err)
+		} else if memory > 0 {
+			requiredMemory += memory
+			required = true
+		}
+	}
+
+	if !required {
+		return 0, false
+	}
 	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
+}
+
+// draftModelMemoryRequirement returns the weight memory the separate draft
+// model needs on the GPU so fit can reserve room for it.
+func draftModelMemoryRequirement(path string, shards ...string) (uint64, error) {
+	if path == "" {
+		return 0, nil
+	}
+
+	draft, err := LoadModel(path, 1, shards...)
+	if err != nil {
+		return 0, fmt.Errorf("read draft model metadata: %w", err)
+	}
+	size := draft.Tensors().Size()
+	if size == 0 {
+		return 0, fmt.Errorf("read draft model metadata %q: no tensors found", path)
+	}
+	return size, nil
 }
 
 // mmprojMemoryRequirement is a stopgap until fit accounts for mmproj memory directly.
