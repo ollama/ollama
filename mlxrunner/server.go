@@ -97,28 +97,15 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 	}
 
 	if err := worker.Do(runnerCtx, func() error {
-		return runner.Load(modelName)
+		if err := runner.Load(modelName); err != nil {
+			return err
+		}
+		runner.publishMemory()
+		return nil
 	}); err != nil {
 		return err
 	}
 	defer worker.Do(context.Background(), func() error { runner.Close(); return nil })
-
-	readMemory := func() (uint64, error) {
-		return uint64(mlx.ActiveMemory() + mlx.CacheMemory()), nil
-	}
-	initialMemory, err := mlxthread.Call(context.Background(), worker, readMemory)
-	if err != nil {
-		return err
-	}
-	memoryCache := newStatusMemoryCache(
-		runnerCtx,
-		initialMemory,
-		time.Now(),
-		statusMemoryRefreshWait,
-		func() (uint64, error) {
-			return mlxthread.Call(runnerCtx, worker, readMemory)
-		},
-	)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/score", runner.scoreHandler)
@@ -127,7 +114,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			Status:        0,
 			Progress:      100,
 			ContextLength: runner.contextLength,
-			Memory:        memoryCache.Memory(),
+			Memory:        runner.memory.Load(),
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
 			resp.EmbeddingDimensions = em.EmbeddingDimensions()

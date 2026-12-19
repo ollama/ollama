@@ -1193,3 +1193,54 @@ func TestGenerationReusesBusyPeer(t *testing.T) {
 		}
 	})
 }
+
+func TestBatchSchedulerPublishesMemory(t *testing.T) {
+	worker := mlxtest.Worker(t)
+	r := &Runner{parallel: 1, Requests: make(chan queuedRequest), mlxThread: worker}
+	r.memory.Store(1 << 60) // far from any real reading
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tok := newTestTokenizer(t, []int32{7})
+		r.Model = &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}
+		r.Tokenizer = tok
+		r.Sampler = sample.New(4096)
+	})
+	defer func() {
+		_ = worker.Do(context.Background(), func() error { r.Sampler.Free(); return nil })
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- r.runBatchRequests(ctx, ctx.Done()) }()
+
+	req := request{Ctx: context.Background(), Tokens: []int32{1}, Responses: make(chan CompletionResponse, 8), CompletionRequest: CompletionRequest{Options: api.Options{NumPredict: 2}}}
+	select {
+	case r.Requests <- req:
+	case <-ctx.Done():
+		t.Fatal("scheduler did not accept request")
+	}
+	for response := range req.Responses {
+		if response.Error != nil {
+			t.Fatal(response.Error)
+		}
+	}
+
+	// The worker is serial, so this runs after the round that closed the
+	// stream. A read at another moment can differ by a few transient bytes,
+	// so compare with slack.
+	var now uint64
+	if err := worker.Do(ctx, func() error {
+		now = uint64(mlx.ActiveMemory() + mlx.CacheMemory())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const slack = 4 << 10
+	if got := r.memory.Load(); got+slack < now || now+slack < got {
+		t.Fatalf("published memory = %d, want about %d", got, now)
+	}
+
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("scheduler exit = %v", err)
+	}
+}
