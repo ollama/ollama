@@ -92,6 +92,34 @@ type kvConfig struct {
 		HeadDim             int `json:"head_dim"`
 		ShortConvKernelSize int `json:"short_conv_kernel_size"`
 	} `json:"linear_attn_config"`
+
+	// Mistral's native params.json (nemochonk), which names the shared
+	// fields its own way and counts sublayers: each character of
+	// hybrid_layer_pattern is a mixer or a feed-forward.
+	Dim        int `json:"dim"`
+	NumLayers  int `json:"n_layers"`
+	NumHeads   int `json:"n_heads"`
+	NumKVHeads int `json:"n_kv_heads"`
+	// HybridLayerPattern is a string here and a list in other families,
+	// so it is decoded only once the config is known to be Mistral's.
+	HybridLayerPattern json.RawMessage `json:"hybrid_layer_pattern"`
+
+	// Gated DeltaProduct state (nemochonk).
+	GDP struct {
+		NumQKHeads     int `json:"n_qk_heads"`
+		NumVHeads      int `json:"n_v_heads"`
+		QKHeadDim      int `json:"qk_head_dim"`
+		VHeadDim       int `json:"v_head_dim"`
+		ConvKernelSize int `json:"conv_kernel_size"`
+		NumHouseholder int `json:"num_householder"`
+	} `json:"gdp"`
+
+	// Sparse attention indexer (nemochonk): with a top-k, every
+	// attention sublayer stores an index key after each token's value.
+	DSA struct {
+		TopK    int `json:"topk"`
+		HeadDim int `json:"head_dim"`
+	} `json:"dsa"`
 }
 
 type layerKind int
@@ -185,7 +213,29 @@ func parseKVConfig(configData []byte) (kvConfig, error) {
 		}
 	}
 
+	cfg.adoptMistralNames()
+
 	return cfg, nil
+}
+
+// adoptMistralNames maps Mistral's native field names onto the shared
+// ones. Its pattern uses the characters of hybrid_override_pattern: M is a
+// recurrent mixer, * is attention, - and E are feed-forwards.
+func (cfg *kvConfig) adoptMistralNames() {
+	if cfg.NumHiddenLayers > 0 || cfg.NumLayers <= 0 {
+		return
+	}
+
+	var pattern string
+	if err := json.Unmarshal(cfg.HybridLayerPattern, &pattern); err != nil || pattern == "" {
+		return
+	}
+
+	cfg.NumHiddenLayers = cfg.NumLayers
+	cfg.HybridOverridePattern = pattern
+	cfg.HiddenSize = cfg.Dim
+	cfg.NumAttentionHeads = cfg.NumHeads
+	cfg.NumKeyValueHeads = cfg.NumKVHeads
 }
 
 // layerKinds returns what each layer caches, following the rules the
@@ -330,8 +380,19 @@ func (cfg *kvConfig) attentionBytes(tokens, headDim int) uint64 {
 // its latent for tokens of context. GLM 5 puts it in the cache's values
 // slot: the index keys on a full layer, with a pooling gate of the same
 // width when keys are pooled, and one placeholder element on a shared layer.
+//
+// NemoChonk stores one index key after each token's value on every
+// attention sublayer, when the indexer has a top-k.
 func (cfg *kvConfig) indexerBytes(i, tokens int) uint64 {
-	if tokens <= 0 || len(cfg.IndexerTypes) != cfg.NumHiddenLayers {
+	if tokens <= 0 {
+		return 0
+	}
+
+	if cfg.GDP.ConvKernelSize > 0 && cfg.DSA.TopK > 0 {
+		return uint64(tokens) * uint64(cfg.DSA.HeadDim) * cfg.elementSize()
+	}
+
+	if len(cfg.IndexerTypes) != cfg.NumHiddenLayers {
 		return 0
 	}
 
@@ -360,6 +421,13 @@ func (cfg *kvConfig) recurrentBytes() uint64 {
 		stateElems = heads * width * width
 		// Kimi delta attention keeps its convolution tail in float32.
 		convElementSize = 4
+	case cfg.GDP.ConvKernelSize > 0:
+		// The convolution runs over q and, for every Householder
+		// step, a key and a value per head.
+		gdp := cfg.GDP
+		convTail = gdp.ConvKernelSize - 1
+		convDim = (1+gdp.NumHouseholder)*gdp.NumQKHeads*gdp.QKHeadDim + gdp.NumHouseholder*gdp.NumVHeads*gdp.VHeadDim
+		stateElems = gdp.NumVHeads * gdp.VHeadDim * gdp.QKHeadDim
 	case cfg.LinearConvKernelDim > 0:
 		convTail = cfg.LinearConvKernelDim - 1
 		convDim = 2*cfg.LinearNumKeyHeads*cfg.LinearKeyHeadDim + cfg.LinearNumValueHeads*cfg.LinearValueHeadDim

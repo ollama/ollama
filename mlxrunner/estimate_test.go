@@ -274,6 +274,93 @@ func TestPredictMemoryPooledIndexerAndDeltaAttention(t *testing.T) {
 	}
 }
 
+func TestPredictMemoryMistralNative(t *testing.T) {
+	// NemoChonk keeps Mistral's params.json as its config: n_layers
+	// counts sublayers, and hybrid_layer_pattern gives each one as M (a
+	// Gated DeltaProduct mixer), * (sparse attention over one KV head)
+	// or a feed-forward (- or E) that caches nothing.
+	config := `{
+		"architectures": ["NemoChonkForCausalLM"],
+		"model_type": "nemochonk",
+		"dim": 64,
+		"n_layers": 8,
+		"head_dim": 16,
+		"n_heads": 4,
+		"n_kv_heads": 1,
+		"max_position_embeddings": 4096,
+		"hybrid_layer_pattern": "M-M*EM*-",
+		"dsa": {"topk": 8, "n_heads": 2, "head_dim": 32},
+		"gdp": {
+			"n_qk_heads": 2,
+			"n_v_heads": 2,
+			"qk_head_dim": 32,
+			"v_head_dim": 16,
+			"conv_kernel_size": 4,
+			"num_householder": 2
+		}
+	}`
+	got, err := predictMemory(testManifest(1), []byte(config), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two attention sublayers, each a key and a value of one head of 16
+	// with the 32-wide index key stored after the value.
+	if want := uint64(2 * (2*16 + 32) * 2 * 1024); got.KVCache != want {
+		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
+	}
+
+	// Three GDP sublayers, each a conv tail of 3 over q plus two keys and
+	// two values per head, and a float32 state of 2 x 16 x 32.
+	convDim := 2*32 + 2*2*32 + 2*2*16
+	if want := uint64(3 * (3*convDim*2 + 2*16*32*4)); got.Recurrent != want {
+		t.Errorf("Recurrent = %d, want %d", got.Recurrent, want)
+	}
+	if got.PrefixCache != 8<<30 {
+		t.Errorf("PrefixCache = %d, want %d", got.PrefixCache, 8<<30)
+	}
+}
+
+func TestPredictMemoryMistralNativeWithoutIndexer(t *testing.T) {
+	// Without a top-k the runner loads no indexer and stores no index key.
+	config := `{
+		"dim": 64,
+		"n_layers": 2,
+		"head_dim": 16,
+		"n_heads": 4,
+		"n_kv_heads": 1,
+		"hybrid_layer_pattern": "*-",
+		"dsa": {"topk": 0, "n_heads": 2, "head_dim": 32},
+		"gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 32, "v_head_dim": 16, "conv_kernel_size": 4, "num_householder": 2}
+	}`
+	got, err := predictMemory(testManifest(1), []byte(config), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := uint64(2 * 16 * 2 * 1024); got.KVCache != want {
+		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
+	}
+}
+
+func TestPredictMemoryPatternOfAnotherShape(t *testing.T) {
+	// hybrid_layer_pattern is a list in other families' configs. It must
+	// not fail the estimate, since a failed estimate fails the load.
+	config := `{
+		"num_hidden_layers": 2,
+		"num_attention_heads": 4,
+		"num_key_value_heads": 4,
+		"hidden_size": 256,
+		"hybrid_layer_pattern": [0, 0]
+	}`
+	got, err := predictMemory(testManifest(1), []byte(config), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := uint64(2 * 2 * 4 * 64 * 2 * 1024); got.KVCache != want {
+		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
+	}
+}
+
 func TestPredictMemoryFloat32(t *testing.T) {
 	config := `{
 		"num_hidden_layers": 1,
