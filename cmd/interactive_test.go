@@ -162,6 +162,7 @@ func TestSetUsageThinkingOptions(t *testing.T) {
 		{"named levels", &model.Thinking{Values: []any{false, "low", "medium", "high", "xhigh", "max"}, Default: "high"}, "Set thinking mode (false, low, medium, high, xhigh, max)", "Enable thinking (default: high)"},
 		{"boolean controls", &model.Thinking{Values: []any{false, true}, Default: true}, "Set thinking mode (false, true)", "Enable thinking (default: true)"},
 		{"fixed thinking", &model.Thinking{Values: []any{true}, Default: true}, "Set thinking mode (true)", "Enable thinking (default: true)"},
+		{"off by default", &model.Thinking{Values: []any{false, true}, Default: false}, "Set thinking mode (false, true)", "Enable thinking (default: true)"},
 		{"no metadata", nil, "", "Enable thinking"},
 		{"invalid metadata", &model.Thinking{Values: []any{false, false}, Default: false}, "", "Enable thinking"},
 	} {
@@ -208,7 +209,10 @@ func TestSetInteractiveThinking(t *testing.T) {
 	}{
 		{"bare think", "think", "", qwen, "high", ""},
 		{"bare think named default", "think", "", &model.Thinking{Values: []any{false, "low", "medium", "high"}, Default: "medium"}, "medium", ""},
-		{"bare think boolean default", "think", "", &model.Thinking{Values: []any{false, true}, Default: false}, false, ""},
+		{"bare think boolean default", "think", "", &model.Thinking{Values: []any{false, true}, Default: true}, true, ""},
+		{"bare think when off by default", "think", "", &model.Thinking{Values: []any{false, true}, Default: false}, true, ""},
+		{"bare think when off by default without true", "think", "", &model.Thinking{Values: []any{false, "low", "high"}, Default: false}, "low", ""},
+		{"bare think skips disabled level", "think", "", &model.Thinking{Values: []any{false, "off", "high"}, Default: "off", Disabled: []string{"off"}}, "high", ""},
 		{"bare think without metadata", "think", "", nil, true, ""},
 		{"explicit true", "think", "true", qwen, true, ""},
 		{"explicit false", "think", "false", qwen, false, ""},
