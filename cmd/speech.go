@@ -147,8 +147,8 @@ func speak(ctx context.Context, model, voice string, r io.Reader) error {
 // sentence on, so speech starts quickly without many tiny requests.
 const minSpeechPiece = 100
 
-// speechPieces sends text from r on as soon as it ends at a sentence or
-// paragraph break, sized for /v1/audio/speech, and the rest when r ends.
+// speechPieces sends text from r at a sentence or paragraph break, when the
+// input limit is reached, or when r ends.
 func speechPieces(ctx context.Context, r io.Reader) <-chan string {
 	pieces := make(chan string)
 	go func() {
@@ -168,7 +168,14 @@ func speechPieces(ctx context.Context, r io.Reader) <-chan string {
 		for {
 			n, err := r.Read(buf)
 			pending += string(buf[:n])
-			if cut := speechCut(pending); cut > 0 {
+			for {
+				cut := speechCut(pending)
+				if cut == 0 {
+					cut = speechLimitCut(pending)
+				}
+				if cut == 0 {
+					break
+				}
 				if !send(pending[:cut]) {
 					return
 				}
@@ -197,6 +204,26 @@ func speechCut(text string) int {
 
 // maxSpeechInput is the most characters /v1/audio/speech accepts at once.
 const maxSpeechInput = 4096
+
+// speechLimitCut finds a request-sized prefix even without punctuation.
+// Leave an incomplete UTF-8 character in the buffer for the next read.
+func speechLimitCut(text string) int {
+	if len(text) < maxSpeechInput {
+		return 0
+	}
+	end := 0
+	for range maxSpeechInput {
+		if !utf8.FullRuneInString(text[end:]) {
+			return 0
+		}
+		_, size := utf8.DecodeRuneInString(text[end:])
+		end += size
+	}
+	if space := strings.LastIndexAny(text[:end], " \t\n"); space > 0 {
+		return space
+	}
+	return end
+}
 
 // speechChunks splits text into one piece per paragraph, cutting paragraphs
 // longer than limit characters at the last sentence end or space that fits.
