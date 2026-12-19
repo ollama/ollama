@@ -169,7 +169,7 @@ var integrationSpecs = []*IntegrationSpec{
 	{
 		Name:        deepSeekHarnessIntegrationName,
 		Runner:      &DeepSeekHarness{},
-		Aliases:     []string{"deepseek-harness"},
+		Aliases:     []string{"deepseek-harness", "deepseek"},
 		Description: "DeepSeek's open-source agent harness",
 		Install: IntegrationInstallSpec{
 			CheckInstalled: func() bool {
