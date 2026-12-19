@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // kernelArchitecture is the backend architecture MLX tunes its native kernels
@@ -29,9 +30,18 @@ var kernelArchitecture = sync.OnceValue(func() string {
 
 // MLX JITs custom shaders as Metal 4 on macOS 26 and later, with either
 // bundled dylib. Earlier drivers cannot compile the TensorOps header.
-var hasMetalTensorOps = sync.OnceValue(func() bool {
+var metalTensorOpsRuntime = sync.OnceValue(func() bool {
 	return macOSMajorVersion() >= 26 && isAppleGPU()
 })
+
+// tensorOpsFailed latches once a tensor-op kernel fails to build on this
+// device (see gpuKernel.verifyTensorOps). Every tensor-op kernel then
+// declines, so each one does not wait out the compiler's retries in turn.
+var tensorOpsFailed atomic.Bool
+
+func hasMetalTensorOps() bool {
+	return metalTensorOpsRuntime() && !tensorOpsFailed.Load()
+}
 
 func isAppleGPU() bool {
 	generation, _ := appleGPU(kernelArchitecture())

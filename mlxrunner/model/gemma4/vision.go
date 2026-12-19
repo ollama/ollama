@@ -30,6 +30,8 @@ type VisionConfig struct {
 
 	// Retained at load time so CPU preprocessing need not access MLX arrays.
 	positionEmbeddingSize int
+
+	minSoftTokens int32 // floor for dynamic budget selection
 }
 
 func (v *VisionConfig) unified() bool {
@@ -40,6 +42,8 @@ func (v *VisionConfig) unified() bool {
 // supports; the budget fixes the patch budget as budget*pooling².
 var visionSoftTokenBudgets = []int32{70, 140, 280, 560, 1120}
 
+const defaultVisionSoftTokens = 280
+
 // VisionSoftTokenBudget returns the per-image soft-token budget: the caller's
 // explicit override when set, else the default 280 (the budget the EAP
 // embeddinggemma-2 config ships in vision_soft_tokens_per_image).
@@ -48,7 +52,7 @@ func VisionSoftTokenBudget(softTokensPerImage int32, cfg *VisionConfig) int32 {
 		return softTokensPerImage
 	}
 	_ = cfg // held for future "read from config" without breaking callers
-	return 280
+	return defaultVisionSoftTokens
 }
 
 // VisionTower is the Gemma 4 image encoder: a bidirectional transformer over
