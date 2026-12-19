@@ -42,6 +42,20 @@ Install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-
     sudo yum install -y nvidia-container-toolkit
     ```
 
+### Install with Zypper
+
+1.  Configure the repository
+
+    ```shell
+    sudo zypper addrepo https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo
+    ```
+
+2.  Install the NVIDIA Container Toolkit packages
+
+    ```shell
+    sudo zypper --gpg-auto-import-keys install -y nvidia-container-toolkit
+    ```
+
 ### Configure Docker to use Nvidia driver
 
 ```shell
