@@ -569,6 +569,54 @@ Hello! 你好! 🌟 مرحبا
 	}
 }
 
+func TestQwenToolParserControlCharacters(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "NUL in parameter value",
+			raw:  "<function=write><parameter=content>hello\x00world</parameter></function>",
+			want: "hello\uFFFDworld",
+		},
+		{
+			name: "control characters in parameter value",
+			raw:  "<function=write><parameter=content>a\x01b\x02c\x1fd</parameter></function>",
+			want: "a\uFFFDb\uFFFDc\uFFFDd",
+		},
+		{
+			name: "valid whitespace preserved",
+			raw:  "<function=write><parameter=content>a\tb\nc</parameter></function>",
+			want: "a\tb\nc",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parser := Qwen3CoderParser{}
+			parser.Init([]api.Tool{tool("write", map[string]api.ToolProperty{
+				"content": {Type: api.PropertyType{"string"}},
+			})}, nil, nil)
+
+			_, _, calls, err := parser.Add(toolOpenTag+tc.raw+toolCloseTag, true)
+			if err != nil {
+				t.Fatalf("parse failed: %v", err)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("expected 1 tool call, got %d", len(calls))
+			}
+			got, ok := calls[0].Function.Arguments.Get("content")
+			if !ok {
+				t.Fatal("expected content argument")
+			}
+			if got != tc.want {
+				t.Fatalf("content = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTrailingWhitespaceLenUnicode(t *testing.T) {
 	cases := []struct {
 		name  string
