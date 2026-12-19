@@ -50,18 +50,25 @@ func TestKernelDeviceTuning(t *testing.T) {
 	})
 	t.Run("loop_controller", func(t *testing.T) {
 		type controller struct {
-			down    int
+			down    [2]int  // values per threadgroup at 16 and 17 rows
+			spread  [2]bool // 16 and 17 rows
 			grouped [2]bool // 8 and 16 rows
 		}
 		for arch, want := range map[string]controller{
-			"applegpu_g14d": {0, [2]bool{true, true}},
-			"applegpu_g14s": {0, [2]bool{true, true}},
-			"applegpu_g15d": {4, [2]bool{true, true}},
-			"applegpu_g16s": {0, [2]bool{true, false}},
-			"applegpu_g17s": {4, [2]bool{true, true}},
-			"applegpu_g17d": {4, [2]bool{true, true}},
+			"applegpu_g14d": {[2]int{0, 0}, [2]bool{true, false}, [2]bool{true, true}},
+			"applegpu_g14s": {[2]int{0, 0}, [2]bool{false, false}, [2]bool{true, true}},
+			"applegpu_g15d": {[2]int{1, 4}, [2]bool{true, false}, [2]bool{true, true}},
+			"applegpu_g16s": {[2]int{0, 0}, [2]bool{false, false}, [2]bool{true, false}},
+			"applegpu_g17s": {[2]int{4, 4}, [2]bool{false, false}, [2]bool{true, true}},
+			"applegpu_g17d": {[2]int{1, 4}, [2]bool{true, false}, [2]bool{true, true}},
 		} {
-			got := controller{loopControllerDownConfig(arch), [2]bool{groupedShortMatmulRuns(8, arch), groupedShortMatmulRuns(16, arch)}}
+			down16, _ := loopControllerDownConfig(arch, 16)
+			down17, _ := loopControllerDownConfig(arch, 17)
+			got := controller{
+				[2]int{down16, down17},
+				[2]bool{spreadControllers(arch, 16), spreadControllers(arch, 17)},
+				[2]bool{groupedShortMatmulRuns(8, arch), groupedShortMatmulRuns(16, arch)},
+			}
 			if got != want {
 				t.Errorf("%s: %+v, want %+v", arch, got, want)
 			}

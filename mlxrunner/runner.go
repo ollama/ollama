@@ -399,19 +399,31 @@ func loadTensorsFromManifest(root *model.Root, skippedTensors []string) (map[str
 		skip[name] = true
 	}
 	skipped, skippedBytes := 0, 0
-	// Phase 1: Load all tensors raw from all blobs
-	rawTensors := make(map[string]*mlx.Array)
+	layers := root.Manifest.TensorLayers()
+	unique := layers[:0]
+	var weightBytes int64
 	seen := make(map[string]bool)
-	for _, layer := range root.Manifest.TensorLayers() {
+	for _, layer := range layers {
 		if seen[layer.Digest] {
 			continue
 		}
 		seen[layer.Digest] = true
+		weightBytes += layer.Size
+		unique = append(unique, layer)
+	}
+	load := mlx.Load
+	if useUncachedMetalWeightReads(weightBytes) {
+		load = mlx.LoadUncached
+	}
+
+	// Phase 1: Load all tensors raw from all blobs.
+	rawTensors := make(map[string]*mlx.Array)
+	for _, layer := range unique {
 		blobPath, err := manifest.BlobsPath(layer.Digest)
 		if err != nil {
 			return nil, err
 		}
-		for name, arr := range mlx.Load(blobPath) {
+		for name, arr := range load(blobPath) {
 			// Native safetensors loads are lazy. Filter excluded arrays before
 			// the Metal pre-pass materializes their payloads, including when a
 			// blob also contains tensors needed by the target or draft model.

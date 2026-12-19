@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1318,6 +1319,65 @@ func TestRunEmbeddingModelNoInput(t *testing.T) {
 	err := RunHandler(cmd, []string{"test-embedding-model"})
 	if err == nil || !strings.Contains(err.Error(), "embedding models require input text") {
 		t.Fatalf("expected error about missing input, got %v", err)
+	}
+}
+
+func TestSigninHandlerBrowser(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux browser selection depends on the display environment")
+	}
+
+	const signinURL = "https://ollama.com/connect?name=test&key=example"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized", "signin_url": signinURL})
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	// Skip request signing so the test does not depend on a local keypair.
+	t.Setenv("OLLAMA_AUTH", "0")
+
+	for _, tt := range []struct {
+		name, display, wayland string
+		wantOpen               bool
+	}{
+		{name: "headless"},
+		{name: "X11", display: ":0", wantOpen: true},
+		{name: "Wayland", wayland: "wayland-0", wantOpen: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DISPLAY", tt.display)
+			t.Setenv("WAYLAND_DISPLAY", tt.wayland)
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			// Exercise the fallback that can launch a text browser.
+			opener := filepath.Join(dir, "www-browser")
+			if err := os.WriteFile(opener, []byte("#!/bin/sh\necho \"$1\" > \"$0.log\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			var err error
+			out := captureStdout(t, func() {
+				err = SigninHandler(cmd, nil)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out, fmt.Sprintf(ConnectInstructions, signinURL)) {
+				t.Errorf("missing sign-in instructions in %q", out)
+			}
+
+			got, err := os.ReadFile(opener + ".log")
+			if !tt.wantOpen {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected no browser invocation, got %q, err %v", got, err)
+				}
+			} else if err != nil || string(got) != signinURL+"\n" {
+				t.Fatalf("browser received %q, err %v, want %q", got, err, signinURL)
+			}
+		})
 	}
 }
 

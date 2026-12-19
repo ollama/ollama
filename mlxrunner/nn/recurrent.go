@@ -303,6 +303,67 @@ func GatedDelta(b *batch.Batch, convOut, ba, dtBias, aExp *mlx.Array, opts ...Re
 	return mlx.Concatenate(outs, 1), states
 }
 
+// GatedDeltaProduct runs the Gated DeltaProduct recurrence: per token the state
+// decays once, takes P delta-rule (Householder) updates, then is read with q.
+// It is the gated delta rule over L*P steps in which only a token's first step
+// decays and only its last step reads the state, the layout the reference
+// implementation runs.
+//
+// q is [B, L, H, Dk] and k is [B, L, H, P, Dk], both already normalized and
+// scaled; v is [B, L, H, P, Dv]; logDecay is [B, L, H] and beta [B, L, H, P].
+// Padded positions leave the state unchanged. Prior state comes from exactly
+// one of WithRecurrentHistory or WithRecurrentState. Splits behave as in
+// GatedDelta, in tokens. Returns the output [B, L, H, Dv] and the delta state
+// at each boundary, ending with the forward-end state.
+func GatedDeltaProduct(b *batch.Batch, q, k, v, logDecay, beta *mlx.Array, opts ...RecurrentOption) (*mlx.Array, []*mlx.Array) {
+	cfg := resolveRecurrentConfig(opts)
+	state := cfg.deltaState
+	if cfg.history != nil {
+		state = cfg.history.DeltaState()
+	}
+
+	B, L := int32(k.Dim(0)), int32(k.Dim(1))
+	H, P, Dk, Dv := int32(k.Dim(2)), int32(k.Dim(3)), int32(k.Dim(4)), int32(v.Dim(4))
+	decay := mlx.Exp(logDecay)
+	if mask := paddingMask(b, L); mask != nil {
+		// A padded step neither decays nor updates the state.
+		zero := mlx.FromValue(float32(0)).AsType(beta.DType())
+		one := mlx.FromValue(float32(1)).AsType(decay.DType())
+		decay = mlx.Where(mlx.ExpandDims(mask, 2), decay, one)
+		beta = mlx.Where(mlx.ExpandDims(mlx.ExpandDims(mask, 2), 3), beta, zero)
+	}
+
+	// Steps are laid out [B, L, P, H, ...] and flattened to L*P.
+	stepQ := mlx.Concatenate([]*mlx.Array{mlx.Zeros(q.DType(), int(B), int(L), int(P-1), int(H), int(Dk)), mlx.ExpandDims(q, 2)}, 2)
+	stepK := mlx.Transpose(k, 0, 1, 3, 2, 4)
+	stepV := mlx.Transpose(v, 0, 1, 3, 2, 4)
+	ones := mlx.AddScalar(mlx.Zeros(decay.DType(), int(B), int(L), int(P-1), int(H)), 1)
+	stepDecay := mlx.Concatenate([]*mlx.Array{mlx.ExpandDims(decay, 2), ones}, 2)
+	stepBeta := mlx.Transpose(beta, 0, 1, 3, 2)
+
+	flat := func(x *mlx.Array, s seg) *mlx.Array {
+		x = sliceSeg(x, s)
+		dims := x.Dims()
+		shape := []int32{B, int32(dims[1] * dims[2])}
+		for _, d := range dims[3:] {
+			shape = append(shape, int32(d))
+		}
+		return mlx.Reshape(x, shape...)
+	}
+	segs := segmentRanges(cfg.splits, L)
+	outs := make([]*mlx.Array, 0, len(segs))
+	states := make([]*mlx.Array, 0, len(segs))
+	for _, s := range segs {
+		var y *mlx.Array
+		y, state = mlx.GatedDeltaRecurrence(flat(stepQ, s), flat(stepK, s), flat(stepV, s), flat(stepDecay, s), flat(stepBeta, s), state)
+		n := s.end - s.start
+		y = mlx.Reshape(y, B, n, P, H, Dv)
+		outs = append(outs, mlx.Squeeze(mlx.SliceStartStop(y, []int32{0, 0, P - 1, 0, 0}, []int32{B, n, P, H, Dv}), 2))
+		states = append(states, state)
+	}
+	return mlx.Concatenate(outs, 1), states
+}
+
 // Mamba2Scan runs the Mamba2 selective-scan step with recurrent state
 // management. hidden is [B, L, H, D], bState/cState are [B, L, G, S] with
 // H%G == 0, dt is [B, L, H], and a/d/dtBias are [H]. Prior state comes from

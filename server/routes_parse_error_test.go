@@ -14,9 +14,9 @@ import (
 	"github.com/ollama/ollama/llm"
 )
 
-// malformedToolCall closes <parameter> with </function>, which the qwen3.5
-// parser rejects.
-const malformedToolCall = "<think>\nthinking\n</think>\n\n<tool_call>\n<function=write_file>\n<parameter=path>\nprobe.txt\n</function>\n</tool_call>"
+// malformedToolCall is invalid JSON, which the qwen3 parser rejects even when
+// the request has no tools.
+const malformedToolCall = "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": }}\n</tool_call>"
 
 func TestChatParseErrorMidStreamDoesNotWedge(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -35,7 +35,7 @@ func TestChatParseErrorMidStreamDoesNotWedge(t *testing.T) {
 	}
 
 	s := newServerWithMockRunner(t, &mock)
-	createParserModel(t, s, "parse-wedge", "qwen3.5")
+	createParserModel(t, s, "parse-wedge", "qwen3")
 
 	stream := false
 	done := make(chan struct{})
@@ -80,7 +80,7 @@ func TestGenerateParseErrorMidStreamDoesNotWedge(t *testing.T) {
 	}
 
 	s := newServerWithMockRunner(t, &mock)
-	createParserModel(t, s, "parse-wedge-gen", "qwen3.5")
+	createParserModel(t, s, "parse-wedge-gen", "qwen3")
 
 	stream := false
 	done := make(chan struct{})

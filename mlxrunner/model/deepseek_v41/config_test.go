@@ -72,6 +72,14 @@ func TestParseConfig(t *testing.T) {
 	}
 }
 
+func TestMaxContextLength(t *testing.T) {
+	cfg := testConfig()
+	m := &Model{Config: &cfg}
+	if got := m.MaxContextLength(); got != cfg.MaxPositionEmbeddings {
+		t.Fatalf("MaxContextLength() = %d, want %d", got, cfg.MaxPositionEmbeddings)
+	}
+}
+
 func TestParseConfigRejectsUnsupportedMetadata(t *testing.T) {
 	tests := []struct {
 		name string

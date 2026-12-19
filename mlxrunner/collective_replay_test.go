@@ -118,7 +118,7 @@ func TestCollectiveReplayAbortBeforeResolve(t *testing.T) {
 					t.Fatalf("abort = %v, want original fixture panic", got)
 				}
 			}()
-			r.acceptDrafts(rounds)
+			r.acceptDrafts(rounds, 0)
 		}()
 		for _, round := range rounds {
 			owner := round.s.spec.targets[0]
@@ -128,7 +128,7 @@ func TestCollectiveReplayAbortBeforeResolve(t *testing.T) {
 			mlx.Eval(owner.State()...)
 		}
 		m.panicAfterWrite = false
-		for i, out := range r.acceptDrafts(rounds) {
+		for i, out := range r.acceptDrafts(rounds, 0) {
 			if out.err != nil || out.accepted != 3 || positions[i] != 4 {
 				t.Fatalf("retry row %d: accepted %d position %d error %v", i, out.accepted, positions[i], out.err)
 			}
@@ -179,7 +179,7 @@ func TestCollectiveReplayAcceptanceContinuation(t *testing.T) {
 						candidates: &draftCandidates{tokens: mlx.FromValues(tc.drafts, 1, len(tc.drafts)), dist: r.Sampler.Distribution(i, oneHotLogits(tc.drafts), nil)},
 					}
 				}
-				outcomes := r.acceptDrafts(rounds)
+				outcomes := r.acceptDrafts(rounds, 0)
 				for i, tc := range cases {
 					if out := outcomes[i]; out.err != nil || !slices.Equal(resultIDs(out.results), tc.want) {
 						t.Fatalf("step %d row %d: results %v error %v, want %v", step, i, resultIDs(out.results), out.err, tc.want)

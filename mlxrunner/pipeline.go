@@ -127,10 +127,19 @@ func (r *Runner) Prepare(request *request) (err error) {
 		}
 	}()
 
+	for _, seg := range request.Segments {
+		for _, id := range seg.Tokens {
+			if id < 0 || id >= r.Tokenizer.VocabSize() {
+				return fmt.Errorf("invalid prompt token %d", id)
+			}
+		}
+	}
+
 	var tokens []int32
 	var items []mediaItem
+	prompt := newPromptText(request.Prompt, request.Segments)
 	if len(request.Media) == 0 {
-		tokens = r.Tokenizer.Encode(request.Prompt, r.Tokenizer.AddBOS())
+		tokens = prompt.encode(r.Tokenizer, 0, len(request.Prompt), r.Tokenizer.AddBOS())
 	} else {
 		mm, ok := r.Model.(model.MediaModel)
 		if !ok {
@@ -140,7 +149,7 @@ func (r *Runner) Prepare(request *request) (err error) {
 			}
 			return fmt.Errorf("this model does not support %s input", kind)
 		}
-		prepared, bound, err := r.expandMedia(mm, request.Prompt, request.Media)
+		prepared, bound, err := r.expandMedia(mm, prompt, request.Media)
 		if err != nil {
 			return err
 		}
@@ -498,7 +507,18 @@ func (t *pipelinedDecoder) forward(token *mlx.Array) *mlx.Array {
 // is in flight before the previous tokens are synchronized.
 func (t *pipelinedDecoder) sample(logits *mlx.Array) sampler.Result {
 	next := t.r.Sampler.Sample([]int{t.slotID}, logits.Squeeze(1))
-	mlx.AsyncEval(next.Arrays()...)
+	mlx.Scoped(func() {
+		arrays := next.Arrays()
+		for _, layer := range t.caches {
+			if layer != nil {
+				arrays = append(arrays, layer.State()...)
+			}
+		}
+		// Evaluate persistent cache roots alongside the sample, as in
+		// batched decoding. Some models do not consume every cache root
+		// through their logits graph.
+		mlx.AsyncEval(arrays...)
+	})
 	t.scope.Attach(next.Arrays()...)
 	return next
 }

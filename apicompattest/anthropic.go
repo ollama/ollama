@@ -40,10 +40,10 @@ func schema(property string) map[string]any {
 
 func anthropicStopReason(scenario Scenario) string {
 	switch {
-	case scenario.Has(ToolCall):
-		return "tool_use"
 	case scenario.Ending == Length:
 		return "max_tokens"
+	case scenario.Has(ToolCall):
+		return "tool_use"
 	default:
 		return "end_turn"
 	}

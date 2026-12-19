@@ -12,19 +12,28 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-// The verbatim template is from deepseek-ai/DeepSeek-V4.1-Flash-1017 at
-// revision 08c8657f02291e11b6f6b63e0e16014f8e748518.
-const deepseek41Template = "testdata/deepseek_v41_chat_template.jinja"
+// Verbatim publisher templates from deepseek-ai/DeepSeek-V4.1-Flash-1017
+// at 08c8657f02291e11b6f6b63e0e16014f8e748518 and
+// deepseek-ai/DeepSeek-V4.1-Flash-1214 at 1589ebaad349c28fa53ee02584ff0b48c1728522.
+var deepseek41Templates = []struct {
+	name, path, digest string
+}{
+	{"1017", "testdata/deepseek_v41_chat_template.jinja", "95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d"},
+	{"1214", "testdata/deepseek_v41_1214_chat_template.jinja", "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910"},
+}
 
 func TestDeepSeekV41PublisherTemplateDigest(t *testing.T) {
-	data, err := os.ReadFile(deepseek41Template)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const want = "d959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3"
-	digest := sha256.Sum256(data)
-	if got := hex.EncodeToString(digest[:]); got != want {
-		t.Fatalf("publisher template SHA256 = %s, want %s", got, want)
+	for _, template := range deepseek41Templates {
+		t.Run(template.name, func(t *testing.T) {
+			data, err := os.ReadFile(template.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256(data)
+			if got := hex.EncodeToString(digest[:]); got != template.digest {
+				t.Fatalf("publisher template SHA256 = %s, want %s", got, template.digest)
+			}
+		})
 	}
 }
 
@@ -33,9 +42,16 @@ func TestDeepSeekV41PublisherTemplateDigest(t *testing.T) {
 // tool schemas, calls, and results. Message fields for task, response_format,
 // wo_eos, and namespace metadata have no Ollama API counterparts. The special
 // latest_reminder role and arbitrary typed content blocks are outside Ollama's
-// chat message contract. Image marker conversion is checked separately in
-// deepseek41_test.go.
+// chat message contract. Image marker conversion is checked separately below.
 func TestDeepSeekV41PublisherJinjaParity(t *testing.T) {
+	for _, template := range deepseek41Templates {
+		t.Run(template.name, func(t *testing.T) {
+			testDeepSeekV41PublisherJinjaParity(t, template.path)
+		})
+	}
+}
+
+func testDeepSeekV41PublisherJinjaParity(t *testing.T, template string) {
 	if os.Getenv("VERIFY_JINJA2") == "" {
 		t.Skip("set VERIFY_JINJA2=1 for pinned publisher template parity")
 	}
@@ -74,9 +90,12 @@ func TestDeepSeekV41PublisherJinjaParity(t *testing.T) {
 		{name: "default thinking", messages: []api.Message{user}},
 		{name: "thinking true", messages: []api.Message{user}, think: &api.ThinkValue{Value: true}},
 		{name: "chat false", messages: []api.Message{user}, think: &api.ThinkValue{Value: false}},
+		{name: "none effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "none"}},
+		{name: "minimal effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "minimal"}},
 		{name: "low effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "low"}},
 		{name: "medium effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "medium"}},
 		{name: "high effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "high"}},
+		{name: "xhigh effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "xhigh"}},
 		{name: "max effort", messages: []api.Message{user}, think: &api.ThinkValue{Value: "max"}},
 		{name: "empty transcript"},
 		{name: "empty user content", messages: []api.Message{{Role: "user"}}},
@@ -117,7 +136,7 @@ func TestDeepSeekV41PublisherJinjaParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := renderDeepSeekV41Jinja(t, tc.messages, tc.tools, tc.think)
+			want := renderDeepSeekV41Jinja(t, template, tc.messages, tc.tools, tc.think)
 			if got != want {
 				t.Fatalf("prompt differs from pinned publisher template:\ngot:  %q\nwant: %q", got, want)
 			}
@@ -128,10 +147,6 @@ func TestDeepSeekV41PublisherJinjaParity(t *testing.T) {
 // The publisher template sees ordered image content blocks. Ollama supplies
 // image bytes separately and uses numbered markers for the runner to replace.
 func TestDeepSeekV41ImageMarkerDifference(t *testing.T) {
-	if os.Getenv("VERIFY_JINJA2") == "" {
-		t.Skip("set VERIFY_JINJA2=1 for pinned publisher template parity")
-	}
-	requireQwen38Jinja(t)
 	got, err := RenderWithRenderer("deepseek-v41", []api.Message{{Role: "user", Content: "Look", Images: []api.ImageData{{1}}}}, nil, &api.ThinkValue{Value: false})
 	if err != nil {
 		t.Fatal(err)
@@ -140,38 +155,49 @@ func TestDeepSeekV41ImageMarkerDifference(t *testing.T) {
 	if got != want {
 		t.Fatalf("Ollama image prompt = %q, want %q", got, want)
 	}
-	const publisherWant = "<｜begin▁of▁sentence｜><｜User｜>Look\n\n<｜deepseek_image｜><｜Assistant｜></think>"
-	payload := map[string]any{
-		"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "Look"}, map[string]any{"type": "image"}}}},
-		"tools":    []any{}, "add_generation_prompt": true, "enable_thinking": false,
-	}
-	if publisher := renderDeepSeekV41JinjaPayload(t, payload); publisher != publisherWant {
-		t.Fatalf("publisher image prompt = %q, want %q", publisher, publisherWant)
-	}
+	t.Run("publisher templates", func(t *testing.T) {
+		if os.Getenv("VERIFY_JINJA2") == "" {
+			t.Skip("set VERIFY_JINJA2=1 for pinned publisher template parity")
+		}
+		requireQwen38Jinja(t)
+		const publisherWant = "<｜begin▁of▁sentence｜><｜User｜>Look\n\n<｜deepseek_image｜><｜Assistant｜></think>"
+		payload := map[string]any{
+			"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "Look"}, map[string]any{"type": "image"}}}},
+			"tools":    []any{}, "add_generation_prompt": true, "enable_thinking": false,
+		}
+		for _, template := range deepseek41Templates {
+			t.Run(template.name, func(t *testing.T) {
+				if publisher := renderDeepSeekV41JinjaPayload(t, template.path, payload); publisher != publisherWant {
+					t.Fatalf("publisher image prompt = %q, want %q", publisher, publisherWant)
+				}
+			})
+		}
+	})
 }
 
-func renderDeepSeekV41Jinja(t *testing.T, messages []api.Message, tools []api.Tool, think *api.ThinkValue) string {
+func renderDeepSeekV41Jinja(t *testing.T, template string, messages []api.Message, tools []api.Tool, think *api.ThinkValue) string {
 	t.Helper()
 	if messages == nil {
 		messages = []api.Message{}
 	}
 	payload := map[string]any{"messages": messages, "tools": tools, "add_generation_prompt": true}
 	if think != nil && think.Value != nil {
-		payload["enable_thinking"] = think.Bool()
 		if think.IsString() {
 			payload["reasoning_effort"] = think.Value
+		} else {
+			payload["enable_thinking"] = think.Bool()
 		}
 	}
-	return renderDeepSeekV41JinjaPayload(t, payload)
+	return renderDeepSeekV41JinjaPayload(t, template, payload)
 }
 
-func renderDeepSeekV41JinjaPayload(t *testing.T, payload map[string]any) string {
+func renderDeepSeekV41JinjaPayload(t *testing.T, template string, payload map[string]any) string {
 	t.Helper()
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	path, err := filepath.Abs(deepseek41Template)
+	path, err := filepath.Abs(template)
 	if err != nil {
 		t.Fatal(err)
 	}
