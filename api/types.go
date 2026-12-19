@@ -1476,7 +1476,7 @@ func FormatParams(params map[string][]string) (map[string]any, error) {
 				switch field.Kind() {
 				case reflect.Float32:
 					floatVal, err := strconv.ParseFloat(vals[0], 32)
-					if err != nil {
+					if err != nil || math.IsNaN(floatVal) || math.IsInf(floatVal, 0) {
 						return nil, fmt.Errorf("invalid float value %s", vals)
 					}
 
