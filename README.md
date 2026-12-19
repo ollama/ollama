@@ -304,6 +304,7 @@ console.log(response.message.content);
 - [LLM-X](https://github.com/mrdjohnson/llm-x) - Progressive web app for LLMs
 - [cmdh](https://github.com/pgibler/cmdh) - Natural language to shell commands
 - [VT](https://github.com/vinhnx/vt.ai) - Minimal multimodal AI chat app
+- [FullThrottle](https://github.com/Suriyakumarvijayanayagam/Fullthrottle) - Doctor, smart-budget proxy and MCP server that find and fix the settings holding small local models back
 
 ### Productivity & Apps
 
