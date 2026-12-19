@@ -773,12 +773,12 @@ SYSTEM You are a utf16 file.
 }
 
 func TestParseMultiByte(t *testing.T) {
-	input := `FROM test
-	SYSTEM 你好👋`
+	const prompt = "你好👋 می\u200cروم 👩\u200d💻"
+	input := "FROM test\n\tSYSTEM " + prompt
 
 	expect := []Command{
 		{Name: "model", Args: "test"},
-		{Name: "system", Args: "你好👋"},
+		{Name: "system", Args: prompt},
 	}
 
 	encodings := []encoding.Encoding{
