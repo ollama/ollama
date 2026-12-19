@@ -2377,6 +2377,86 @@ components:
         error:
           type: string
           description: Error message describing what went wrong
+    UserResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+        name:
+          type: string
+        bio:
+          type: string
+        avatarurl:
+          type: string
+        firstname:
+          type: string
+        lastname:
+          type: string
+        plan:
+          type: string
+          description: Account plan, for example `free` or `pro`.
+    LegacyEmbeddingRequest:
+      type: object
+      required:
+        - model
+        - prompt
+      properties:
+        model:
+          type: string
+        prompt:
+          type: string
+          description: Text to embed. Use `/api/embed` to embed several inputs at once.
+        options:
+          $ref: "#/components/schemas/ModelOptions"
+        keep_alive:
+          type: string
+          description: How long to keep the model loaded after the request, for example `5m`.
+    LegacyEmbeddingResponse:
+      type: object
+      properties:
+        embedding:
+          type: array
+          items:
+            type: number
+            format: float
+    ModelRecommendation:
+      type: object
+      additionalProperties: true
+      description: A recommended model together with the metadata used to rank it.
+    ModelRecommendationMappings:
+      type: object
+      additionalProperties: true
+      description: App-specific model preferences keyed by app name.
+    ModelRecommendationsResponse:
+      type: object
+      properties:
+        recommendations:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelRecommendation"
+        mappings:
+          $ref: "#/components/schemas/ModelRecommendationMappings"
+    OpenAIResponse:
+      type: object
+      additionalProperties: true
+      description: A Responses API object, or a `response.*` server-sent event when streaming.
+    CloudStatus:
+      type: object
+      properties:
+        disabled:
+          type: boolean
+          description: True when cloud features are disabled on this server.
+        source:
+          type: string
+          description: Where the cloud setting comes from.
+    CloudStatusResponse:
+      type: object
+      properties:
+        cloud:
+          $ref: "#/components/schemas/CloudStatus"
   responses:
     OpenAIGenerationNotFound:
       description: The requested model was not found.
@@ -2449,6 +2529,121 @@ components:
               param: null
               code: null
 paths:
+  /:
+    get:
+      summary: Check that the server is running
+      description: Returns a plain-text health check response.
+      operationId: root
+      x-mint:
+        href: /
+        metadata:
+          sidebarTitle: /
+      responses:
+        "200":
+          description: The server is running.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: Ollama is running
+  /api/status:
+    get:
+      summary: Report cloud status
+      description: Reports whether cloud models are disabled on this server and where that setting comes from.
+      operationId: status
+      x-mint:
+        href: /api/status
+        metadata:
+          sidebarTitle: /api/status
+      responses:
+        "200":
+          description: Cloud status for this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CloudStatusResponse"
+  /api/me:
+    post:
+      summary: Show the signed-in account
+      description: Returns the account signed into this server. Requires a signed-in server; cloud credentials supplied by the caller are ignored.
+      operationId: me
+      x-mint:
+        href: /api/me
+        metadata:
+          sidebarTitle: /api/me
+      responses:
+        "200":
+          description: The signed-in account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserResponse"
+        "401":
+          description: No account is signed in.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  signin_url:
+                    type: string
+        "503":
+          description: Account or plan verification is temporarily unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/signout:
+    post:
+      summary: Sign out
+      description: Disconnects the account signed into this server.
+      operationId: signout
+      x-mint:
+        href: /api/signout
+        metadata:
+          sidebarTitle: /api/signout
+      responses:
+        "200":
+          description: The account was signed out.
+        "401":
+          description: No account is currently signed in.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Signing out failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/user/keys/{encodedKey}:
+    delete:
+      summary: Revoke a user key
+      description: Revokes the public key used to sign in to this server.
+      operationId: deleteUserKey
+      x-mint:
+        href: /api/user/keys/{encodedKey}
+        metadata:
+          sidebarTitle: /api/user/keys/{encodedKey}
+      parameters:
+        - name: encodedKey
+          in: path
+          required: true
+          description: Base64url-encoded public key.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The key was revoked.
+        "401":
+          description: No account is currently signed in.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/systemone:
     post:
       summary: Answer typed questions
@@ -3125,6 +3320,37 @@ paths:
                   code: null
         "404":
           $ref: "#/components/responses/OpenAIGenerationNotFound"
+  /v1/responses/compact:
+    post:
+      summary: Compact a response history
+      description: "Compacts a Responses API conversation so it fits a smaller context window. Accepts an optional `Content-Encoding: zstd` body."
+      operationId: responsesCompact
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /v1/responses/compact
+        metadata:
+          sidebarTitle: /v1/responses/compact
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenAIResponse"
+      responses:
+        "200":
+          description: The compacted response history.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIResponse"
+        "400":
+          description: The request body is invalid or cannot be compacted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/audio/speech:
     post:
       summary: Generate speech
@@ -3806,6 +4032,50 @@ paths:
                   type: not_found_error
                   param: null
                   code: null
+  /api/embeddings:
+    post:
+      summary: Generate an embedding
+      description: |
+        Legacy single-input embedding endpoint. Prefer `/api/embed`, which accepts several inputs at once and reports usage metrics.
+      operationId: embeddings
+      security:
+        - {}
+        - bearerAuth: []
+      x-mint:
+        href: /api/embeddings
+        metadata:
+          sidebarTitle: /api/embeddings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LegacyEmbeddingRequest"
+      responses:
+        "200":
+          description: The embedding for the supplied prompt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyEmbeddingResponse"
+        "400":
+          description: The request body is invalid or the model does not support embeddings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Model not found. Download a local model before making a request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Model loading or embedding failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/tags:
     get:
       summary: List models
@@ -4321,6 +4591,94 @@ paths:
                 $ref: "#/components/schemas/VersionResponse"
               example:
                 version: "0.12.6"
+  /api/experimental/model-recommendations:
+    get:
+      summary: List recommended models
+      description: Returns the models this server recommends, plus app-specific model preferences. Experimental; the response shape may change.
+      operationId: modelRecommendationsExperimental
+      x-mint:
+        href: /api/experimental/model-recommendations
+        metadata:
+          sidebarTitle: /api/experimental/model-recommendations
+      responses:
+        "200":
+          description: Recommended models and app mappings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelRecommendationsResponse"
+  /api/experimental/web_search:
+    post:
+      summary: Search the web
+      description: Runs a web search through Ollama's cloud. Experimental; the request and response shapes may change.
+      operationId: webSearchExperimental
+      security:
+        - bearerAuth: []
+      x-mint:
+        href: /api/experimental/web_search
+        metadata:
+          sidebarTitle: /api/experimental/web_search
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebSearchRequest"
+      responses:
+        "200":
+          description: Search results.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebSearchResponse"
+        "400":
+          description: The request body is missing or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: The server is not signed in.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/experimental/web_fetch:
+    post:
+      summary: Fetch a web page
+      description: Fetches and extracts the text of a web page through Ollama's cloud. Experimental; the request and response shapes may change.
+      operationId: webFetchExperimental
+      security:
+        - bearerAuth: []
+      x-mint:
+        href: /api/experimental/web_fetch
+        metadata:
+          sidebarTitle: /api/experimental/web_fetch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebFetchRequest"
+      responses:
+        "200":
+          description: The extracted page content.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebFetchResponse"
+        "400":
+          description: The request body is missing or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: The server is not signed in.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/web_search:
     post:
       summary: Search the web
