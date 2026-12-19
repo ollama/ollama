@@ -506,7 +506,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		thinking = m.Thinking()
 	}
 	if thinking == nil {
-		if err := api.ValidateLegacyThinking(req.Think); err != nil {
+		if err := api.ValidateLegacyThinking(req.Think); err != nil && !m.allowsNativeTemplateThink(req.Think) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -3276,7 +3276,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		thinking = m.Thinking()
 	}
 	if thinking == nil {
-		if err := api.ValidateLegacyThinking(req.Think); err != nil {
+		if err := api.ValidateLegacyThinking(req.Think); err != nil && !m.allowsNativeTemplateThink(req.Think) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
