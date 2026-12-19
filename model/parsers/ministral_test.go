@@ -592,3 +592,64 @@ func TestMinistralParser_HasThinkingSupport(t *testing.T) {
 		t.Error("expected HasThinkingSupport to return true")
 	}
 }
+
+func TestMinistralParserFlushesWithheldTextAtEnd(t *testing.T) {
+	// The parser withholds text that could start a tag. When the stream ends
+	// (for example at num_predict) no tag can complete, so that text must be
+	// returned instead of dropped.
+	tests := []struct {
+		name         string
+		think        bool
+		chunks       []string
+		wantContent  string
+		wantThinking string
+	}{
+		{
+			name:        "bracket ends content, empty final chunk",
+			chunks:      []string{"See the list ", "[", ""},
+			wantContent: "See the list [",
+		},
+		{
+			name:        "partial tool calls tag ends content",
+			chunks:      []string{"Calling [TOOL"},
+			wantContent: "Calling [TOOL",
+		},
+		{
+			name:        "trailing whitespace is still dropped",
+			chunks:      []string{"Answer\n", ""},
+			wantContent: "Answer",
+		},
+		{
+			name:         "partial think end tag ends thinking",
+			think:        true,
+			chunks:       []string{"Reasoning [/THI", ""},
+			wantThinking: "Reasoning [/THI",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := MinistralParser{hasThinkingSupport: tt.think}
+			parser.Init(nil, nil, nil)
+
+			var content, thinking string
+			for i, chunk := range tt.chunks {
+				c, th, calls, err := parser.Add(chunk, i == len(tt.chunks)-1)
+				if err != nil {
+					t.Fatalf("Add() error: %v", err)
+				}
+				if len(calls) != 0 {
+					t.Fatalf("expected no tool calls, got %d", len(calls))
+				}
+				content += c
+				thinking += th
+			}
+			if content != tt.wantContent {
+				t.Errorf("content = %q, want %q", content, tt.wantContent)
+			}
+			if thinking != tt.wantThinking {
+				t.Errorf("thinking = %q, want %q", thinking, tt.wantThinking)
+			}
+		})
+	}
+}
