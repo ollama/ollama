@@ -626,7 +626,9 @@ func (h *Hermes) restartGateway() error {
 	if err != nil {
 		return err
 	}
-	return hermesAttachedCommand(bin, "gateway", "restart").Run()
+	// --detach keeps restart from falling back to a foreground gateway when no
+	// service is installed; otherwise launch would block on it indefinitely.
+	return hermesAttachedCommand(bin, "gateway", "restart", "--detach").Run()
 }
 
 func hermesGatewayStatusRunning(output string) bool {
