@@ -994,7 +994,9 @@ didCompleteWithError:(NSError *)error {
 
     for (id item in (__bridge NSArray *)currentItems) {
         CFURLRef itemURL = NULL;
-        if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item, 0,
+        if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item,
+                                        kLSSharedFileListNoUserInteraction |
+                                            kLSSharedFileListDoNotMountVolumes,
                                         &itemURL, NULL) == noErr) {
             CFStringRef loginPath = CFURLCopyFileSystemPath(itemURL, kCFURLPOSIXPathStyle);
             // Compare the prefix to match against "keep existing" flow, e.g. // "/Applications/Ollama.app" vs "/Applications/Ollama 2.app"
