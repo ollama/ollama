@@ -7,10 +7,28 @@ concurrency:
   # For non-PR pushes, concurrency.group needs to be unique for every distinct
   # CI run we want to have happen. Use run_id, which in practice means all
   # non-PR CI runs will be allowed to run without preempting each other.
-  group: ${{ github.workflow }}-$${{ github.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'go.mod'
+      - 'go.sum'
+      - 'LLAMA_CPP_VERSION'
+      - 'MLX_VERSION'
+      - 'MLX_C_VERSION'
+      - 'cmake/local.cmake'
+      - 'cmake/apply-git-patches.cmake'
+      - 'cmake/mlx/CMakeLists.txt'
+      - 'cmake/mlx/CMakePresets.json'
+      - 'mlx/CMakeLists.txt'
+      - 'mlx/compat/**'
+      - 'mlxrunner/xgrammar/native/**'
+      - '.github/scripts/prepare_mlx_darwin.sh'
+      - '.github/workflows/test.yaml'
   pull_request:
     paths:
       - '**/*'
@@ -18,7 +36,38 @@ on:
       - '!README.md'
 
 jobs:
+  cache:
+    if: github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache-dependency-path: |
+            go.sum
+            LLAMA_CPP_VERSION
+            MLX_VERSION
+            MLX_C_VERSION
+      - name: Download Go modules
+        run: go mod download
+      - name: Cache MLX Darwin release payload
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        uses: actions/cache@v4
+        with:
+          path: .cache/mlx-darwin-release
+          # Key on every payload input so a source-built payload survives pushes.
+          key: mlx-darwin-${{ hashFiles('MLX_VERSION', 'MLX_C_VERSION', 'cmake/local.cmake', 'cmake/apply-git-patches.cmake', 'cmake/mlx/CMakeLists.txt', 'cmake/mlx/CMakePresets.json', 'mlx/CMakeLists.txt', 'mlx/compat/**', 'mlxrunner/xgrammar/native/**') }}
+      - name: Prepare MLX Darwin release payload
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        run: .github/scripts/prepare_mlx_darwin.sh
+
   changes:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.changes.outputs.changed }}
@@ -60,6 +109,7 @@ jobs:
           echo enginehash=$(cat LLAMA_CPP_VERSION)-$(cat MLX_VERSION)-$(cat MLX_C_VERSION) | tee -a $GITHUB_OUTPUT
 
   patches:
+    if: github.event_name == 'pull_request'
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -381,6 +431,7 @@ jobs:
             throw "missing installed llama-quantize.exe"
           }
   go_mod_tidy:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -474,6 +525,7 @@ jobs:
       - uses: golangci/golangci-lint-action@v9
 
   race:
+    if: github.event_name == 'pull_request'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
