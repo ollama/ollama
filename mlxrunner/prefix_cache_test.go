@@ -939,8 +939,8 @@ func TestEvictionPreservesActiveConversations(t *testing.T) {
 		pc.enforceEvictionPolicy()
 
 		// Memory should be within limits.
-		if pc.pagedOutBytes > maxPagedOutBytes {
-			t.Fatalf("pagedOutBytes = %d, want <= %d", pc.pagedOutBytes, maxPagedOutBytes)
+		if pc.pagedOutBytes > prefixCacheBudget() {
+			t.Fatalf("pagedOutBytes = %d, want <= %d", pc.pagedOutBytes, prefixCacheBudget())
 		}
 
 		// The branch point and the frontier survive.
@@ -1035,7 +1035,7 @@ func TestUserSnapshotResistsAutoMerge(t *testing.T) {
 		if evicted == 0 {
 			t.Fatal("no snapshots on the non-active branch")
 		}
-		size := int(maxPagedOutBytes) / kept
+		size := int(prefixCacheBudget()) / kept
 		walkNodes(pc.root, func(n *trieNode) bool {
 			if !n.hasSnapshots() {
 				return true
