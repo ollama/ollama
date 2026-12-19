@@ -84,6 +84,8 @@ func (d *groundingDecoder) close() {
 	d.scope.Close()
 }
 
+func (d *groundingDecoder) discard() { d.scope.Close() }
+
 // documentResponses leaves room for sixfold JSON escaping and the envelope
 // in the runner client's default scanner buffer.
 func documentResponses(content string, final CompletionResponse) ([]CompletionResponse, error) {
