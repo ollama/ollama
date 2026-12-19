@@ -349,6 +349,94 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 	}
 }
 
+func TestClientProgressStreamRequiresSuccess(t *testing.T) {
+	stopStreaming := false
+	callbackErr := errors.New("callback stopped")
+	for _, endpoint := range []string{"pull", "push", "create"} {
+		t.Run(endpoint, func(t *testing.T) {
+			partial := `{"status":"pulling manifest"}` + "\n"
+			for _, tc := range []struct {
+				name         string
+				statusCode   int
+				body         string
+				stream       *bool
+				cancel       bool
+				callbackErr  error
+				wantStatuses []string
+				wantErr      error
+				wantMessage  string
+			}{
+				{name: "empty stream", wantErr: io.ErrUnexpectedEOF},
+				{
+					name:       "empty 401 response",
+					statusCode: http.StatusUnauthorized,
+					wantErr:    AuthorizationError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"},
+				},
+				{
+					name:       "empty 503 response",
+					statusCode: http.StatusServiceUnavailable,
+					wantErr:    StatusError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"},
+				},
+				{name: "partial stream", body: partial, wantStatuses: []string{"pulling manifest"}, wantErr: io.ErrUnexpectedEOF},
+				{name: "truncated JSON", body: partial + `{"status":"suc`, wantStatuses: []string{"pulling manifest"}, wantErr: io.ErrUnexpectedEOF},
+				{name: "malformed final JSON", body: partial + `{"status":}`, wantStatuses: []string{"pulling manifest"}, wantMessage: `{"status":}`},
+				{name: "complete stream", body: "{\"status\":\"pulling manifest\"}\n{\"status\":\"success\"}\n", wantStatuses: []string{"pulling manifest", "success"}},
+				{name: "complete final JSON without newline", body: partial + `{"status":"success"}`, wantStatuses: []string{"pulling manifest", "success"}},
+				{name: "server error", body: "{\"status\":\"pulling manifest\"}\n{\"error\":\"registry failed\"}\n", wantStatuses: []string{"pulling manifest"}, wantMessage: "registry failed"},
+				{name: "callback error", body: partial, callbackErr: callbackErr, wantStatuses: []string{"pulling manifest"}, wantErr: callbackErr},
+				{name: "canceled", body: partial, cancel: true, wantStatuses: []string{"pulling manifest"}, wantErr: context.Canceled},
+				{name: "non-streaming", body: `{"status":"pulling manifest"}`, stream: &stopStreaming, wantStatuses: []string{"pulling manifest"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					statusCode := tc.statusCode
+					if statusCode == 0 {
+						statusCode = http.StatusOK
+					}
+					client := NewClient(
+						&url.URL{Scheme: "http", Host: "example.com"},
+						&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+							return &http.Response{
+								StatusCode: statusCode,
+								Status:     fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
+								Body:       io.NopCloser(strings.NewReader(tc.body)),
+							}, nil
+						})},
+					)
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					var gotStatuses []string
+					callback := func(resp ProgressResponse) error {
+						gotStatuses = append(gotStatuses, resp.Status)
+						if tc.cancel {
+							cancel()
+						}
+						return tc.callbackErr
+					}
+					var err error
+					switch endpoint {
+					case "pull":
+						err = client.Pull(ctx, &PullRequest{Stream: tc.stream}, callback)
+					case "push":
+						err = client.Push(ctx, &PushRequest{Stream: tc.stream}, callback)
+					case "create":
+						err = client.Create(ctx, &CreateRequest{Stream: tc.stream}, callback)
+					}
+					if !slices.Equal(gotStatuses, tc.wantStatuses) {
+						t.Errorf("received statuses %v, want %v", gotStatuses, tc.wantStatuses)
+					}
+					if tc.wantMessage != "" {
+						if err == nil || err.Error() != tc.wantMessage {
+							t.Fatalf("error = %v, want %q", err, tc.wantMessage)
+						}
+					} else if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("error = %v, want %v", err, tc.wantErr)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestClientDo(t *testing.T) {
 	testCases := []struct {
 		name           string
