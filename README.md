@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [Whisper by Remskill](https://whisper.remskill.com) - Push-to-talk dictation for Windows and Mac; a local Ollama model can clean up and rewrite what you say
 
 ### Observability & Monitoring
 
