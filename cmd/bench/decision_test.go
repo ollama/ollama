@@ -98,8 +98,8 @@ func TestDecisionBenchmarkPolicies(t *testing.T) {
 			if unloads.Load() != wantUnloads || len(rows) != int(requests.Load())-*opts.warmup+1 {
 				t.Fatalf("unloads=%d requests=%d csv rows=%d", unloads.Load(), requests.Load(), len(rows))
 			}
-			if test.cold && psReads.Load() != 0 || !test.cold && psReads.Load() != 2 {
-				t.Fatalf("cold=%t running-model reads=%d, want 0 for cold or 2 for warm size/context", test.cold, psReads.Load())
+			if test.cold && psReads.Load() != 0 || !test.cold && psReads.Load() != 1 {
+				t.Fatalf("cold=%t running-model reads=%d, want 0 for cold or 1 for warm size/context", test.cold, psReads.Load())
 			}
 			if rows[1][3] != "test,case" || rows[1][6] != "42" {
 				t.Fatalf("missing per-request metadata or CSV escaping: %v", rows[1])
