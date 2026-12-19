@@ -720,6 +720,60 @@ func parseManifestFile(name model.Name, path, root string, preferences []string)
 	return parseManifestData(name, path, fi, digest, data, preferences)
 }
 
+// stripLegacyAnchorLayers removes the manifest-document layers appended by
+// WriteLegacyAnchor and returns the digest of the manifest the anchor stands
+// for (the parent list digest when present) and the selected child digest.
+func stripLegacyAnchorLayers(m *Manifest) (digest, selectedDigest string) {
+	kept := make([]Layer, 0, len(m.Layers))
+	var manifestLayers []Layer
+	for _, layer := range m.Layers {
+		if layer.MediaType == MediaTypeManifest || layer.MediaType == MediaTypeManifestList {
+			manifestLayers = append(manifestLayers, layer)
+			continue
+		}
+		kept = append(kept, layer)
+	}
+	if len(manifestLayers) == 0 {
+		return "", ""
+	}
+
+	var parentDigest, childDigest string
+	for _, layer := range manifestLayers {
+		layerDigest := strings.TrimPrefix(NormalizeDigest(layer.Digest), "sha256:")
+		if layer.MediaType == MediaTypeManifestList {
+			if parentDigest == "" {
+				parentDigest = layerDigest
+			}
+		} else if childDigest == "" {
+			childDigest = layerDigest
+		}
+	}
+
+	// Prefer the child digest that matches the anchor's own manifest body when
+	// the anchor references multiple children.
+	stripped := *m
+	stripped.Layers = kept
+	if data, err := json.Marshal(stripped); err == nil {
+		sum := sha256.Sum256(data)
+		canonical := fmt.Sprintf("%x", sum)
+		for _, layer := range manifestLayers {
+			if layer.MediaType != MediaTypeManifest {
+				continue
+			}
+			if strings.EqualFold(strings.TrimPrefix(NormalizeDigest(layer.Digest), "sha256:"), canonical) {
+				childDigest = canonical
+				break
+			}
+		}
+	}
+
+	m.Layers = kept
+	if parentDigest != "" {
+		return parentDigest, childDigest
+	}
+	return childDigest, ""
+}
+
 func parseManifestData(name model.Name, path string, fi os.FileInfo, digest string, data []byte, preferences []string) (*Manifest, error) {
 	m, err := parseManifest(data)
 	if err != nil {
@@ -737,6 +791,12 @@ func parseManifestData(name model.Name, path string, fi os.FileInfo, digest stri
 		child.selectedDigest = selectedDigest
 		child.name = name
 		return child, nil
+	}
+
+	var anchorSelectedDigest string
+	if anchorDigest, anchorSelected := stripLegacyAnchorLayers(m); anchorDigest != "" {
+		digest = anchorDigest
+		anchorSelectedDigest = anchorSelected
 	}
 
 	// A single-entry preference list means the caller asked for a specific
@@ -760,6 +820,7 @@ func parseManifestData(name model.Name, path string, fi os.FileInfo, digest stri
 	m.filepath = path
 	m.fi = fi
 	m.digest = digest
+	m.selectedDigest = anchorSelectedDigest
 	m.name = name
 
 	return m, nil
