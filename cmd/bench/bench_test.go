@@ -1835,6 +1835,10 @@ func TestOpenAIGenerateStreamValidation(t *testing.T) {
 		name, stream, wantError string
 		wantTokens              int
 	}{
+		{"compact delta and done", "data:{\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata:[DONE]\n\n", "", 1},
+		{"compact usage", "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata:{\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n", "", 5},
+		{"compact error", "data:{\"error\":{\"message\":\"runner failed\"}}\n\ndata: [DONE]\n\n", "runner failed", 0},
+		{"compact malformed event", "data:not-json\n\ndata: [DONE]\n\n", "decode response", 0},
 		{"stream error", "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: {\"error\":{\"message\":\"runner failed\"}}\n\ndata: [DONE]\n", "runner failed", 0},
 		{"malformed event", "data: not-json\n\ndata: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: [DONE]\n", "decode response", 0},
 		{"missing usage", "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n", "", 1},
