@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -176,6 +177,9 @@ func TestReadFileMetadataLegacyEncoding(t *testing.T) {
 			if got := metadata.ParameterCount(); got != 1 {
 				t.Fatalf("parameter count = %d, want 1", got)
 			}
+			if got := metadata.KeyValue("general.test_values").Uints(); !slices.Equal(got, []uint64{1, 2, 3}) {
+				t.Fatalf("test values = %v, want [1 2 3]", got)
+			}
 		})
 	}
 }
@@ -204,17 +208,32 @@ func writeEncodedGGUF(t *testing.T, version uint32, byteOrder binary.ByteOrder) 
 	writeEncodedValue(t, &b, byteOrder, version)
 	if version == 1 {
 		writeEncodedValue(t, &b, byteOrder, uint32(1))
-		writeEncodedValue(t, &b, byteOrder, uint32(1))
+		writeEncodedValue(t, &b, byteOrder, uint32(2))
 	} else {
 		writeEncodedValue(t, &b, byteOrder, uint64(1))
-		writeEncodedValue(t, &b, byteOrder, uint64(1))
+		writeEncodedValue(t, &b, byteOrder, uint64(2))
 	}
 	writeEncodedString(t, &b, byteOrder, version, "general.architecture")
 	writeEncodedValue(t, &b, byteOrder, typeString)
 	writeEncodedString(t, &b, byteOrder, version, "llama")
+	writeEncodedString(t, &b, byteOrder, version, "general.test_values")
+	writeEncodedValue(t, &b, byteOrder, uint32(typeArray))
+	writeEncodedValue(t, &b, byteOrder, uint32(typeUint32))
+	if version == 1 {
+		writeEncodedValue(t, &b, byteOrder, uint32(3))
+	} else {
+		writeEncodedValue(t, &b, byteOrder, uint64(3))
+	}
+	for _, value := range []uint32{1, 2, 3} {
+		writeEncodedValue(t, &b, byteOrder, value)
+	}
 	writeEncodedString(t, &b, byteOrder, version, "weight")
 	writeEncodedValue(t, &b, byteOrder, uint32(1))
-	writeEncodedValue(t, &b, byteOrder, uint64(1))
+	if version == 1 {
+		writeEncodedValue(t, &b, byteOrder, uint32(1))
+	} else {
+		writeEncodedValue(t, &b, byteOrder, uint64(1))
+	}
 	writeEncodedValue(t, &b, byteOrder, uint32(TensorTypeF32))
 	writeEncodedValue(t, &b, byteOrder, uint64(0))
 	for b.Len()%32 != 0 {
@@ -229,8 +248,10 @@ func writeEncodedString(t *testing.T, b *bytes.Buffer, byteOrder binary.ByteOrde
 	length := len(value)
 	if version == 1 {
 		length++
+		writeEncodedValue(t, b, byteOrder, uint32(length))
+	} else {
+		writeEncodedValue(t, b, byteOrder, uint64(length))
 	}
-	writeEncodedValue(t, b, byteOrder, uint64(length))
 	b.WriteString(value)
 	if version == 1 {
 		b.WriteByte(0)
