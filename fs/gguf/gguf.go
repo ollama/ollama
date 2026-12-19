@@ -552,6 +552,9 @@ func (f *File) validateTensorData() error {
 }
 
 func (f *File) tensorRange(tensor TensorInfo, fileSize int64) (int64, int64, error) {
+	if tensor.Type.typeSize() == 0 {
+		return 0, 0, fmt.Errorf("%w tensor %q type %d (%s)", ErrUnsupported, tensor.Name, uint32(tensor.Type), tensor.Type)
+	}
 	numBytes, ok := tensor.numBytes()
 	if !ok || numBytes == 0 {
 		return 0, 0, fmt.Errorf("%w tensor %q size overflows", ErrUnsupported, tensor.Name)

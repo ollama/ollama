@@ -2,9 +2,11 @@ package gguf_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/fs/gguf"
@@ -173,5 +175,41 @@ func TestReadFileMetadataUsesUnsignedAlignment(t *testing.T) {
 
 	if _, err := gguf.ReadFileMetadata(path, 0); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReadFileMetadataReportsUnsupportedTensorType(t *testing.T) {
+	const name = "output.weight"
+	path := writeMetadataFixture(t, gguftest.KV{
+		"general.architecture": "llama",
+	}, []*gguftest.Tensor{{
+		Name:  name,
+		Type:  gguf.TensorTypeF32,
+		Shape: []uint64{8},
+	}})
+
+	// Rewrite the tensor's type id to one this reader does not know. The
+	// tensor info is laid out as name, n_dims (uint32), dims (uint64 each),
+	// type (uint32), offset (uint64).
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := bytes.Index(b, []byte(name))
+	if i < 0 {
+		t.Fatalf("tensor name %q not found in fixture", name)
+	}
+	typeOffset := i + len(name) + 4 + 8
+	binary.LittleEndian.PutUint32(b[typeOffset:], 142)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = gguf.ReadFileMetadata(path, 0)
+	if !errors.Is(err, gguf.ErrUnsupported) {
+		t.Fatalf("ReadFileMetadata() error = %v, want ErrUnsupported", err)
+	}
+	if want := `tensor "output.weight" type 142`; !strings.Contains(err.Error(), want) {
+		t.Fatalf("ReadFileMetadata() error = %q, want it to contain %q", err, want)
 	}
 }
