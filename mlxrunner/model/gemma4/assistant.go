@@ -147,14 +147,8 @@ func newAssistantModel(root *model.Root, target model.Model) (model.DraftModel, 
 		tensorPrefix:    tensorPrefix,
 		target:          targetGemma,
 		Layers:          make([]*AssistantLayer, cfg.TextConfig.NumHiddenLayers),
-		TensorQuant:     root.AllTensorQuant(),
 	}
-	if qt := root.QuantType(); qt != "" {
-		m.QuantGroupSize, m.QuantBits, m.QuantMode = model.QuantizationParams(qt)
-		if gs := root.GroupSize(); gs > 0 {
-			m.QuantGroupSize = gs
-		}
-	}
+	m.QuantGroupSize, m.QuantBits, m.QuantMode, m.TensorQuant = root.Quantization()
 	for i := range m.Layers {
 		m.Layers[i] = &AssistantLayer{
 			IsSliding: isLayerSliding(int32(i), &m.TextConfig),
@@ -272,31 +266,23 @@ func (m *AssistantModel) precomputeScaledWeights() {
 // target's caches read-only each step.
 func (m *AssistantModel) NewCaches() []cache.Cache { return nil }
 
-// Forward is single-position: the head drafts every token as if it sat at the
-// last target-seen position, so it anchors RoPE and the mask there — from the
-// non-moving target full-attention cache — regardless of the advancing offset
-// in b. The input fuses the target's scaled token embedding with b.Hidden.
-func (m *AssistantModel) Forward(b *batch.Batch, targetCaches, _ []cache.Cache) (hidden, auxHidden *mlx.Array) {
+// AttendsTargetHistory reports the re-attendance above: a proposal reads the
+// target's caches, so a verified round's rollback must complete before the
+// next proposal builds, not defer under it.
+func (m *AssistantModel) AttendsTargetHistory() bool { return true }
+
+// Forward keeps each proposal at its row's last committed target position.
+// Cacheless MTP supplies that fixed anchor for every step in the chain.
+func (m *AssistantModel) Forward(b *batch.Batch, targetCaches, _ []cache.Layer) (hidden, auxHidden *mlx.Array) {
 	inputsEmbeds := m.target.TokenEmbeddings(b.InputIDs).Concatenate(-1, b.Hidden)
 	dims := inputsEmbeds.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
-
-	anchor := int32(0)
-	if len(targetCaches) > 0 {
-		if full := targetCaches[len(targetCaches)-1]; full != nil {
-			anchor = int32(full.Offset() - 1)
-		}
-	}
-	ab := &batch.Batch{
-		InputIDs:     mlx.Zeros(mlx.DTypeInt32, int(B), int(L)),
-		SeqOffsets:   []int32{anchor},
-		SeqQueryLens: []int32{L},
-	}
+	ab := &batch.Batch{InputIDs: b.InputIDs, SeqOffsets: b.SeqOffsets, SeqQueryLens: b.SeqQueryLens}
 
 	sliding, full := m.sharedHistories(ab, targetCaches)
 	h := m.PreProjection.Forward(inputsEmbeds)
 
-	positions := mlx.FromValues([]int32{anchor}, 1)
+	positions := mlx.FromValues(ab.SeqOffsets, len(ab.SeqOffsets))
 	for _, layer := range m.Layers {
 		h = layer.Forward(h, ab, positions, B, L, &m.TextConfig, sliding, full)
 	}
@@ -306,7 +292,7 @@ func (m *AssistantModel) Forward(b *batch.Batch, targetCaches, _ []cache.Cache) 
 	return hidden, auxHidden
 }
 
-func (m *AssistantModel) sharedHistories(b *batch.Batch, caches []cache.Cache) (sliding, full *nn.KVHistory) {
+func (m *AssistantModel) sharedHistories(b *batch.Batch, caches []cache.Layer) (sliding, full *nn.KVHistory) {
 	if len(caches) < 2 {
 		return nil, nil
 	}

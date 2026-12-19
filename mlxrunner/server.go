@@ -11,7 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -26,16 +28,38 @@ func Execute(args []string) error {
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
 
 	var (
-		modelName string
-		port      int
+		modelName   string
+		port        int
+		contextHint int
+		parentPipe  bool
 	)
 
 	flagSet := flag.NewFlagSet("mlxrunner", flag.ExitOnError)
 	flagSet.StringVar(&modelName, "model", "", "Model name")
 	flagSet.IntVar(&port, "port", 0, "Port to listen on")
+	flagSet.IntVar(&contextHint, "ctx-size", 0, "Context size for automatic parallelism estimation")
+	flagSet.BoolVar(&parentPipe, "parent-pipe", false, "Stop when the parent closes stdin")
 	_ = flagSet.Bool("verbose", false, "Enable debug logging")
 	flagSet.Parse(args)
+	runnerCtx, cancelRunner := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancelRunner()
+	if parentPipe {
+		slog.Debug("watching MLX runner parent pipe")
+		go func() {
+			_, err := io.Copy(io.Discard, os.Stdin)
+			slog.Debug("MLX runner parent pipe closed", "error", err)
+			cancelRunner()
+		}()
+	}
 
+	if err := run(runnerCtx, modelName, port, contextHint); err != nil {
+		return err
+	}
+	slog.Info("MLX runner stopped")
+	return finishProcess()
+}
+
+func run(runnerCtx context.Context, modelName string, port, contextHint int) error {
 	worker, err := mlxthread.Start("mlxrunner", func() error {
 		if err := mlx.CheckInit(); err != nil {
 			return fmt.Errorf("MLX not available: %w", err)
@@ -58,22 +82,26 @@ func Execute(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer worker.Stop(context.Background(), mlx.ClearCache)
-	runnerCtx, cancelRunner := context.WithCancel(context.Background())
-	defer cancelRunner()
+	defer worker.Stop(context.Background(), func() {
+		// MLX requires stream cleanup on the owning thread before it exits.
+		slog.Debug("clearing MLX streams")
+		mlx.ClearStreams()
+		mlx.ClearCache()
+	})
 
 	runner := Runner{
-		Requests:      make(chan Request),
-		EmbedRequests: make(chan EmbeddingRequest),
-		mlxThread:     worker,
+		parallelContext: contextHint,
+		parallel:        int(envconfig.NumParallel()),
+		Requests:        make(chan queuedRequest),
+		mlxThread:       worker,
 	}
 
-	if err := worker.Do(context.Background(), func() error {
+	if err := worker.Do(runnerCtx, func() error {
 		return runner.Load(modelName)
 	}); err != nil {
 		return err
 	}
-	defer runner.Close()
+	defer worker.Do(context.Background(), func() error { runner.Close(); return nil })
 
 	readMemory := func() (uint64, error) {
 		return uint64(mlx.ActiveMemory() + mlx.CacheMemory()), nil
@@ -128,12 +156,20 @@ func Execute(args []string) error {
 		}
 	})
 
+	admission := make(chan struct{}, runner.parallel+int(envconfig.MaxQueue()))
 	mux.HandleFunc("POST /v1/completions", func(w http.ResponseWriter, r *http.Request) {
-		if runner.Tokenizer == nil {
+		if runner.Sampler == nil {
 			http.Error(w, "this model does not support text generation", http.StatusBadRequest)
 			return
 		}
-		request := Request{Responses: make(chan CompletionResponse)}
+		select {
+		case admission <- struct{}{}:
+			defer func() { <-admission }()
+		default:
+			http.Error(w, "runner queue is full", http.StatusServiceUnavailable)
+			return
+		}
+		request := request{Responses: make(chan CompletionResponse, 8)}
 
 		if err := json.NewDecoder(r.Body).Decode(&request.CompletionRequest); err != nil {
 			slog.Error("Failed to decode request", "error", err)
@@ -141,7 +177,6 @@ func Execute(args []string) error {
 			return
 		}
 
-		request.Pipeline = runner.TextGenerationPipeline
 		request.SamplerOpts = sample.Options{
 			Temperature:      request.Options.Temperature,
 			TopP:             request.Options.TopP,
@@ -203,26 +238,7 @@ func Execute(args []string) error {
 		}
 	})
 
-	mux.HandleFunc("POST /v1/tokenize", func(w http.ResponseWriter, r *http.Request) {
-		if runner.Tokenizer == nil {
-			http.Error(w, "this model does not support text tokenization", http.StatusBadRequest)
-			return
-		}
-		var b bytes.Buffer
-		if _, err := io.Copy(&b, r.Body); err != nil {
-			slog.Error("Failed to read request body", "error", err)
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
-		}
-
-		tokens := runner.Tokenizer.Encode(b.String(), runner.Tokenizer.AddBOS())
-
-		if err := json.NewEncoder(w).Encode(tokens); err != nil {
-			slog.Error("Failed to encode response", "error", err)
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
-		}
-	})
+	mux.HandleFunc("POST /v1/tokenize", runner.handleTokenize)
 
 	mux.HandleFunc("POST /v1/detokenize", func(w http.ResponseWriter, r *http.Request) {
 		if runner.Tokenizer == nil {
@@ -251,7 +267,10 @@ func Execute(args []string) error {
 		mux.Handle(source, http.RedirectHandler(target, http.StatusPermanentRedirect))
 	}
 
-	return runner.Run("127.0.0.1", strconv.Itoa(port), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// This runner owns scheduling, so its local process stop ends the round
+	// stream. A split follower instead runs until its leader ends that stream
+	// and passes nil for the local stop channel.
+	return runner.Run(context.WithoutCancel(runnerCtx), runnerCtx.Done(), "127.0.0.1", strconv.Itoa(port), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		recorder := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		t := time.Now()
@@ -293,3 +312,34 @@ func (w *statusRecorder) FlushError() error {
 }
 
 func (w *statusRecorder) Flush() { _ = w.FlushError() }
+
+// handleTokenize tokenizes a plain text body, or a JSON tokenizeRequest.
+func (r *Runner) handleTokenize(w http.ResponseWriter, req *http.Request) {
+	if r.Tokenizer == nil {
+		http.Error(w, "this model does not support text tokenization", http.StatusBadRequest)
+		return
+	}
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, req.Body); err != nil {
+		slog.Error("Failed to read request body", "error", err)
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	var tokens []int32
+	if req.Header.Get("Content-Type") == "application/json" {
+		var body tokenizeRequest
+		if err := json.Unmarshal(b.Bytes(), &body); err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		tokens = newPromptText(body.Prompt, body.Segments).encode(r.Tokenizer, 0, len(body.Prompt), r.Tokenizer.AddBOS())
+	} else {
+		tokens = r.Tokenizer.Encode(b.String(), r.Tokenizer.AddBOS())
+	}
+
+	if err := json.NewEncoder(w).Encode(tokens); err != nil {
+		slog.Error("Failed to encode response", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}
+}

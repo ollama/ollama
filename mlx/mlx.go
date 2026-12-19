@@ -154,6 +154,22 @@ func Eval(outputs ...*Array) {
 	doEval(outputs, false)
 }
 
+// tryEval is Eval that returns a failed evaluation's error instead of
+// panicking, such as a custom kernel that does not compile.
+func tryEval(outputs ...*Array) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if e, ok := r.(error); ok {
+				err = e
+			} else {
+				err = fmt.Errorf("mlx: %v", r)
+			}
+		}
+	}()
+	doEval(outputs, false)
+	return nil
+}
+
 // MetalIsAvailable returns true if a Metal GPU is available.
 func MetalIsAvailable() bool {
 	var available C._Bool

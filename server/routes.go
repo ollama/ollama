@@ -44,6 +44,7 @@ import (
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/middleware"
+	"github.com/ollama/ollama/mlxrunner"
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/template"
@@ -501,6 +502,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	thinking := m.genericThinking()
+	if shouldUseHarmony(m) && req.Think != nil && req.Think.Value == false {
+		thinking = m.Thinking()
+	}
 	if thinking == nil {
 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -581,6 +585,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	prompt := req.Prompt
+	var segments []llm.PromptSegment
 	var leadingBOS string
 	if !req.Raw {
 		tmpl := m.Template
@@ -681,13 +686,21 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					prompt = b.String()
 				}
 			} else {
-				prompt, media, err = chatPrompt(c.Request.Context(), m, r.Tokenize, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				prompt, media, segments, err = chatPrompt(c.Request.Context(), m, promptTokenizer(r), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
 				}
 				// TEMP(drifkin): req.Context will be removed very soon, but we're temporarily supporting it in this flow here
 				if req.Context != nil {
+					for i := range media {
+						for j := range media[i].TagOffsets {
+							media[i].TagOffsets[j] += b.Len()
+						}
+					}
+					if segments != nil {
+						segments = append([]llm.PromptSegment{{Text: b.String(), Tokens: req.Context}}, segments...)
+					}
 					b.WriteString(prompt)
 					prompt = b.String()
 				}
@@ -744,12 +757,14 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		// A raw prompt gives no way to tell where the response starts, so the
 		// format applies from its first token.
 		var thinkingClose []string
+		var formatFrames *model.StructuredOutputFrames
 		if !req.Raw {
-			thinkingClose = thinkingCloseForCompletion(builtinParser, thinkTagParser)
+			thinkingClose, formatFrames = prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
 		}
 
 		if err := r.Completion(ctx, llm.CompletionRequest{
 			Prompt:          prompt,
+			Segments:        segments,
 			Media:           media,
 			Format:          req.Format,
 			Options:         opts,
@@ -760,7 +775,11 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			PreservedTokens: preservedTokensForCompletion(builtinParser),
 			LeadingBOS:      leadingBOS,
 			ThinkingClose:   thinkingClose,
+			FormatFrames:    formatFrames,
 		}, func(cr llm.CompletionResponse) {
+			if parserErr != nil {
+				return
+			}
 			res := api.GenerateResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
@@ -804,7 +823,14 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 
 				if !req.Raw {
-					tokens, err := r.Tokenize(c.Request.Context(), prompt+sb.String())
+					var tokens []int
+					var err error
+					if segments != nil {
+						segs := append(slices.Clip(segments), llm.PromptSegment{Text: sb.String()})
+						tokens, err = promptTokenizer(r)(c.Request.Context(), prompt+sb.String(), segs)
+					} else {
+						tokens, err = r.Tokenize(c.Request.Context(), prompt+sb.String())
+					}
 					if err != nil {
 						ch <- gin.H{"error": err.Error()}
 						return
@@ -1021,7 +1047,7 @@ func (s *Server) SystemOneHandler(c *gin.Context) {
 	}
 	var encoding string
 	switch m.Config.Renderer {
-	case "tev1", "clef", "strands", "kev", "pplx", "d3", "autotrust-decision", "d1":
+	case "tev1", "clef", "strands", "kev", "pplx", "d3", "autotrust-decision", "d1", "nemotron-decision":
 		encoding = m.Config.Renderer
 	}
 	compiled, err := decision.Compile(req, encoding)
@@ -1523,6 +1549,7 @@ func (s *Server) PullHandler(c *gin.Context) {
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
+		defer recoverStreamPanic(c.Request.Context(), ch)
 		fn := func(r api.ProgressResponse) {
 			ch <- r
 		}
@@ -1577,6 +1604,7 @@ func (s *Server) PushHandler(c *gin.Context) {
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
+		defer recoverStreamPanic(c.Request.Context(), ch)
 		fn := func(r api.ProgressResponse) {
 			ch <- r
 		}
@@ -1831,7 +1859,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	if modelShowCacheable(req) && s.modelCaches != nil && s.modelCaches.show != nil {
 		resp, err = s.modelCaches.show.GetLocal(req)
 	} else {
-		resp, err = GetModelInfo(req)
+		resp, err = s.getLocalShowModelInfo(req)
 	}
 	if err != nil {
 		writeShowError(c, req.Model, err)
@@ -1856,7 +1884,30 @@ func (s *Server) ShowHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+// An automatic context may be reduced when the model is loaded. Its target,
+// or an allocation made for a different request, is not a usable fixed limit.
+func (s *Server) localServingContextLength(m *Model, requestOpts map[string]any) int {
+	if m == nil || m.Config.RemoteHost != "" || m.Config.ModelFormat != "gguf" || usesAutomaticNumCtx(m, requestOpts) {
+		return 0
+	}
+	opts, err := s.modelOptions(m, requestOpts)
+	maximum := m.metadata.Int("context_length")
+	if err != nil || opts.NumCtx < 4 || maximum <= 0 {
+		return 0
+	}
+	numCtx := max(opts.NumCtx, minimumRunnerContextLength(m))
+	return int(min(int64(numCtx), maximum))
+}
+
+func (s *Server) getLocalShowModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
+	return getModelInfo(req, s.localServingContextLength)
+}
+
 func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
+	return getModelInfo(req, nil)
+}
+
+func getModelInfo(req api.ShowRequest, servingContextLength func(*Model, map[string]any) int) (*api.ShowResponse, error) {
 	runner, err := normalizeRunner(req.Runner)
 	if err != nil {
 		return nil, api.StatusError{
@@ -1934,6 +1985,7 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 
 	resp := &api.ShowResponse{
 		License:      strings.Join(m.License, "\n"),
+		Licenses:     m.License,
 		System:       m.System,
 		Template:     m.Template.String(),
 		Details:      modelDetails,
@@ -1944,6 +1996,9 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 		// Several integrations crash on a nil/omitempty+empty ModelInfo, so by
 		// default we return an empty map.
 		ModelInfo: make(map[string]any),
+	}
+	if servingContextLength != nil {
+		resp.ServingContextLength = servingContextLength(m, req.Options)
 	}
 	resp.Renderer = resolveRendererName(m)
 	resp.Parser = m.Config.Parser
@@ -2046,7 +2101,7 @@ func GetModelInfo(req api.ShowRequest) (*api.ShowResponse, error) {
 		}
 		// Populate tensor info if verbose
 		if req.Verbose {
-			if tensors, err := getSafetensorsTensorInfoForRunner(name, req.Runner); err == nil {
+			if tensors, err := getTensorInfoFromManifest(mf, modelDetails.Family); err == nil {
 				resp.Tensors = tensors
 			}
 		}
@@ -2380,9 +2435,13 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	}
 	corsConfig.AllowOrigins = envconfig.AllowedOrigins()
 
-	r := gin.Default()
+	r := gin.New()
 	r.HandleMethodNotAllowed = true
 	r.Use(
+		// Abort after Logger finishes and outside Recovery so net/http sees ErrAbortHandler.
+		abortInterruptedCloudResponse,
+		gin.Logger(),
+		gin.Recovery(),
 		cors.New(corsConfig),
 		allowedHostsMiddleware(s.addr),
 	)
@@ -2508,10 +2567,8 @@ func Serve(ln net.Listener) error {
 		}
 	}
 
-	s := &Server{
-		addr:        ln.Addr(),
-		modelCaches: newModelCaches(),
-	}
+	s := &Server{addr: ln.Addr()}
+	s.modelCaches = newModelCaches(s.getLocalShowModelInfo)
 	if err := s.initRequestLogging(); err != nil {
 		return err
 	}
@@ -2556,6 +2613,12 @@ func Serve(ln net.Listener) error {
 		sched.unloadAllRunners()
 		done()
 	}()
+
+	if !envconfig.NoPrune() {
+		if err := mlxrunner.PruneCache(schedCtx); err != nil {
+			slog.Warn("KV cache cleanup deferred", "error", err)
+		}
+	}
 
 	s.sched.Run(schedCtx)
 
@@ -2656,14 +2719,14 @@ func streamResponse(c *gin.Context, ch chan any) {
 
 		bts, err := json.Marshal(val)
 		if err != nil {
-			slog.Info(fmt.Sprintf("streamResponse: json.Marshal failed with %s", err))
+			slog.Info("streamResponse: json.Marshal failed", "error", err)
 			return false
 		}
 
 		// Delineate chunks with new-line delimiter
 		bts = append(bts, '\n')
 		if _, err := w.Write(bts); err != nil {
-			slog.Info(fmt.Sprintf("streamResponse: w.Write failed with %s", err))
+			slog.Info("streamResponse: w.Write failed", "error", err)
 			return false
 		}
 
@@ -2900,6 +2963,22 @@ func thinkingCloseForCompletion(builtinParser parsers.Parser, thinkTagParser *th
 		return []string{thinkTagParser.ClosingTag}
 	}
 	return nil
+}
+
+// The sampler needs the response framing before it generates tokens. Let the
+// parser recognize any opener already in the prompt before asking where thinking ends.
+func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Parser, format json.RawMessage, prompt string) ([]string, *model.StructuredOutputFrames) {
+	var frames *model.StructuredOutputFrames
+	switch string(format) {
+	case "", `null`, `""`:
+	default:
+		if p, ok := parser.(interface {
+			StructuredOutputFrames(string) *model.StructuredOutputFrames
+		}); ok {
+			frames = p.StructuredOutputFrames(prompt)
+		}
+	}
+	return thinkingCloseForCompletion(parser, tagParser), frames
 }
 
 func leadingBOSForModel(m *Model) string {
@@ -3193,11 +3272,20 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	thinking := m.genericThinking()
+	if shouldUseHarmony(m) && req.Think != nil && req.Think.Value == false {
+		thinking = m.Thinking()
+	}
 	if thinking == nil {
 		if err := api.ValidateLegacyThinking(req.Think); err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+	}
+
+	jsonDocument := m.IsMLX() && m.Config.Renderer == "molmo3" && string(req.Format) == `"json"`
+	if jsonDocument && req.Logprobs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "logprobs are not supported with grounding JSON output"})
+		return
 	}
 
 	caps := []model.Capability{model.CapabilityCompletion}
@@ -3275,7 +3363,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	processedTools := req.Tools
 
 	if parserName != "" {
-		builtinParser = parsers.ParserForName(parserName)
+		builtinParser = parsers.ParserForRenderer(parserName, m.Config.Renderer)
 		if builtinParser != nil {
 			// Determine last message for chat prefill
 			var lastMessage *api.Message
@@ -3292,7 +3380,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, err := chatPrompt(c.Request.Context(), m, r.Tokenize, promptOpts, msgs, processedTools, req.Think, truncate)
+	prompt, media, segments, err := chatPrompt(c.Request.Context(), m, promptTokenizer(r), promptOpts, msgs, processedTools, req.Think, truncate)
 	if err != nil {
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -3339,10 +3427,13 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 		var parserErr error
 
+		thinkingClose, formatFrames := prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
 		err := r.Completion(ctx, llm.CompletionRequest{
 			Prompt:          prompt,
+			Segments:        segments,
 			Media:           media,
 			Format:          req.Format,
+			JSONDocument:    jsonDocument,
 			Options:         opts,
 			Shift:           req.Shift == nil || *req.Shift,
 			Truncate:        truncate,
@@ -3351,8 +3442,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			PreservedTokens: preservedTokensForCompletion(builtinParser),
 			ToolCallTag:     toolCallTagForCompletion(toolParser),
 			LeadingBOS:      leadingBOSForModel(m),
-			ThinkingClose:   thinkingCloseForCompletion(builtinParser, thinkTagParser),
+			ThinkingClose:   thinkingClose,
+			FormatFrames:    formatFrames,
 		}, func(r llm.CompletionResponse) {
+			if parserErr != nil {
+				return
+			}
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
@@ -3412,14 +3507,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 			if len(req.Tools) > 0 {
 				toolCalls, content := toolParser.Add(res.Message.Content)
-				if len(content) > 0 {
+				if len(content) > 0 || len(toolCalls) > 0 {
 					res.Message.Content = content
-				} else if len(toolCalls) > 0 {
 					for i := range toolCalls {
 						toolCalls[i].ID = toolCallId()
 					}
 					res.Message.ToolCalls = toolCalls
-					res.Message.Content = ""
 				} else if res.Message.Thinking != "" {
 					// don't return, fall through to send
 				} else {
@@ -3653,7 +3746,15 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 
 	// Loaded runners retain m, so request messages must not share its backing slice.
 	msgs := append(slices.Clone(m.Messages), requestMessages...)
-	if requestMessages[0].Role != "system" && m.System != "" {
+	if m.Config.Renderer == "inkling2" {
+		// Inkling2's serving protocol maps developer instructions to system messages.
+		for i := range msgs {
+			if msgs[i].Role == "developer" {
+				msgs[i].Role = "system"
+			}
+		}
+	}
+	if msgs[len(m.Messages)].Role != "system" && m.System != "" {
 		msgs = append([]api.Message{{Role: "system", Content: m.System}}, msgs...)
 	}
 	return filterThinkTags(msgs, m)

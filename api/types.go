@@ -1,13 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/orderedmap"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -236,8 +240,14 @@ type ToolCallFunction struct {
 
 // ToolCallFunctionArguments holds tool call arguments in insertion order.
 type ToolCallFunctionArguments struct {
-	om *orderedmap.Map[string, any]
+	om    *orderedmap.Map[string, any]
+	order *argumentOrder
+	rawState
 }
+
+// Embedding this private alias lets internal renderers recover JSON number
+// spelling without changing Get, All, or the public Go method set.
+type rawState = toolargs.State
 
 // NewToolCallFunctionArguments creates a new empty ToolCallFunctionArguments.
 func NewToolCallFunctionArguments() ToolCallFunctionArguments {
@@ -258,9 +268,10 @@ func (t *ToolCallFunctionArguments) Set(key string, value any) {
 		return
 	}
 	if t.om == nil {
-		t.om = orderedmap.New[string, any]()
+		*t = NewToolCallFunctionArguments()
 	}
 	t.om.Set(key, value)
+	toolargs.Invalidate(&t.rawState, key)
 }
 
 // Len returns the number of arguments.
@@ -291,20 +302,31 @@ func (t *ToolCallFunctionArguments) String() string {
 	if t == nil || t.om == nil {
 		return "{}"
 	}
-	bts, _ := json.Marshal(t.om)
+	bts, _ := t.MarshalJSON()
 	return string(bts)
 }
 
 func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
-	t.om = orderedmap.New[string, any]()
-	return json.Unmarshal(data, t.om)
+	*t = NewToolCallFunctionArguments()
+	if err := t.decode(data); err != nil {
+		return err
+	}
+	state, err := toolargs.Decode(data)
+	if err != nil {
+		return err
+	}
+	t.rawState = state
+	return nil
 }
 
 func (t ToolCallFunctionArguments) MarshalJSON() ([]byte, error) {
 	if t.om == nil {
 		return []byte("{}"), nil
 	}
-	return json.Marshal(t.om)
+	if t.order == nil {
+		return json.Marshal(t.om)
+	}
+	return t.encode()
 }
 
 type Tool struct {
@@ -428,6 +450,30 @@ type ToolProperty struct {
 	Enum        []any              `json:"enum,omitempty"`
 	Properties  *ToolPropertiesMap `json:"properties,omitempty"`
 	Required    []string           `json:"required,omitempty"`
+
+	Extra map[string]any `json:"-"`
+}
+
+var toolPropertyKeys = []string{"anyOf", "type", "items", "description", "enum", "properties", "required"}
+
+func (tp *ToolProperty) UnmarshalJSON(data []byte) error {
+	type plain ToolProperty
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := unmodeledSchemaKeys(data, toolPropertyKeys)
+	if err != nil {
+		return err
+	}
+	p.Extra = extra
+	*tp = ToolProperty(p)
+	return nil
+}
+
+func (tp ToolProperty) MarshalJSON() ([]byte, error) {
+	type plain ToolProperty
+	return marshalWithExtra(plain(tp), tp.Extra, toolPropertyKeys)
 }
 
 // ToTypeScriptType converts a ToolProperty to a TypeScript type string
@@ -481,6 +527,100 @@ type ToolFunctionParameters struct {
 	Items      any                `json:"items,omitempty"`
 	Required   []string           `json:"required,omitempty"`
 	Properties *ToolPropertiesMap `json:"properties"`
+
+	Extra map[string]any `json:"-"`
+}
+
+var toolFunctionParametersKeys = []string{"type", "$defs", "items", "required", "properties"}
+
+func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
+	type plain ToolFunctionParameters
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := unmodeledSchemaKeys(data, toolFunctionParametersKeys)
+	if err != nil {
+		return err
+	}
+	p.Extra = extra
+	*t = ToolFunctionParameters(p)
+	return nil
+}
+
+func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
+	type plain ToolFunctionParameters
+	return marshalWithExtra(plain(t), t.Extra, toolFunctionParametersKeys)
+}
+
+// TODO(jberg5): once go.mod is on Go 1.27, replace isModeledKey,
+// unmodeledSchemaKeys and marshalWithExtra with an encoding/json/v2
+// `json:",embed"` jsontext.Value field, which also keeps the client's key order.
+func isModeledKey(key string, known []string) bool {
+	return slices.ContainsFunc(known, func(k string) bool { return strings.EqualFold(k, key) })
+}
+
+func unmodeledSchemaKeys(data []byte, known []string) (map[string]any, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	var extra map[string]any
+	for k, v := range raw {
+		if isModeledKey(k, known) {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber()
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		if extra == nil {
+			extra = make(map[string]any)
+		}
+		extra[k] = val
+	}
+	return extra, nil
+}
+
+func marshalWithExtra(v any, extra map[string]any, known []string) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	out := bytes.TrimRight(buf.Bytes(), "\n")
+	if len(extra) == 0 {
+		return out, nil
+	}
+	if len(out) < 2 || out[len(out)-1] != '}' {
+		return nil, fmt.Errorf("marshalWithExtra: %T did not marshal to a JSON object", v)
+	}
+	res := bytes.NewBuffer(append([]byte(nil), out[:len(out)-1]...))
+	empty := len(out) == 2
+	for _, k := range slices.Sorted(maps.Keys(extra)) {
+		if isModeledKey(k, known) {
+			continue
+		}
+		var vb bytes.Buffer
+		ve := json.NewEncoder(&vb)
+		ve.SetEscapeHTML(false)
+		if err := ve.Encode(extra[k]); err != nil {
+			return nil, fmt.Errorf("marshal schema keyword %q: %w", k, err)
+		}
+		kb, _ := json.Marshal(k)
+		if !empty {
+			res.WriteByte(',')
+		}
+		empty = false
+		res.Write(kb)
+		res.WriteByte(':')
+		res.Write(bytes.TrimRight(vb.Bytes(), "\n"))
+	}
+	res.WriteByte('}')
+	return res.Bytes(), nil
 }
 
 func (t *ToolFunctionParameters) String() string {
@@ -805,7 +945,8 @@ type ShowRequest struct {
 // ShowResponse is the response returned from [Client.Show].
 type ShowResponse struct {
 	Thinking       *model.Thinking    `json:"thinking,omitempty"`
-	License        string             `json:"license,omitempty"`
+	License        string             `json:"license,omitempty"`  // Deprecated: use Licenses
+	Licenses       []string           `json:"licenses,omitempty"` // one entry per license layer; License joins them
 	Modelfile      string             `json:"modelfile,omitempty"`
 	Parameters     string             `json:"parameters,omitempty"`
 	Template       string             `json:"template,omitempty"`
@@ -825,6 +966,11 @@ type ShowResponse struct {
 	Manifests      []ManifestSummary  `json:"manifests,omitempty"`
 	ModifiedAt     time.Time          `json:"modified_at,omitempty"`
 	Requires       string             `json:"requires,omitempty"`
+
+	// ServingContextLength is the per-request local context limit when an
+	// explicit configuration makes it known without loading the model. Zero
+	// means unknown; the architecture maximum remains in ModelInfo.
+	ServingContextLength int `json:"serving_context_length,omitempty"`
 }
 
 // ManifestSummary describes one child manifest available through a model tag.

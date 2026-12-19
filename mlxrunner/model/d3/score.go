@@ -4,17 +4,17 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/mlx"
-	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/model/renderers"
 )
 
-var _ llm.Scorer = (*Model)(nil)
+var _ model.Scorer = (*Model)(nil)
 
 const (
 	imageMarker = "<|vision_start|><|image_pad|><|vision_end|>"
@@ -32,7 +32,11 @@ func (m *Model) scorePrompt(input llm.ScoreRequest, question *llm.ScoreQuestion)
 		body.WriteString(imageMarker)
 	}
 	body.WriteString("State:\n")
-	body.WriteString(input.State)
+	state := input.State
+	if m.config.AttentionMode == prefixBidir && state == "" {
+		state = "(empty)"
+	}
+	body.WriteString(state)
 	body.WriteString("\n\nQuestion:\n")
 	body.WriteString(question.Instructions)
 	body.WriteString("\n\nOptions:\n")
@@ -58,76 +62,150 @@ func (m *Model) scorePrompt(input llm.ScoreRequest, question *llm.ScoreQuestion)
 	return prompt, start, nil
 }
 
-func (m *Model) prepareRow(input llm.ScoreRequest, question *llm.ScoreQuestion) (*model.PreparedRequest, error) {
-	prompt, imageStart, err := m.scorePrompt(input, question)
+func (m *Model) prepareRow(input llm.ScoreRequest, question *llm.ScoreQuestion, stateEnd int) (*model.PreparedRequest, []model.Segment, int, error) {
+	prompt, bodyStart, err := m.scorePrompt(input, question)
 	if err != nil {
-		return nil, err
-	}
-	if len(input.Images) == 0 {
-		return m.PrepareMedia([]model.Segment{{Tokens: m.Tokenizer().Encode(prompt, false)}})
+		return nil, nil, 0, err
 	}
 	segments := make([]model.Segment, 0, 2*len(input.Images)+1)
 	start := 0
 	for i, image := range input.Images {
-		end := imageStart + i*len(imageMarker)
+		end := bodyStart + i*len(imageMarker)
 		if !strings.HasPrefix(prompt[end:], imageMarker) {
-			return nil, fmt.Errorf("image %d is missing from the rendered d3 prompt", i)
+			return nil, nil, 0, fmt.Errorf("image %d is missing from the rendered d3 prompt", i)
 		}
 		segments = append(segments, model.Segment{Tokens: m.Tokenizer().Encode(prompt[start:end], false)})
 		segments = append(segments, model.Segment{Kind: "image", Data: image})
 		start = end + len(imageMarker)
 	}
 	segments = append(segments, model.Segment{Tokens: m.Tokenizer().Encode(prompt[start:], false)})
-	return m.PrepareMedia(segments)
+	prepared, err := m.PrepareMedia(segments)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	if m.config.AttentionMode == prefixBidir && stateEnd == 0 {
+		stateEnd = m.stateBoundary(prompt, bodyStart, input, len(prepared.Tokens))
+	}
+	return prepared, segments, stateEnd, nil
 }
 
-func (m *Model) Score(ctx context.Context, input llm.ScoreRequest) (llm.ScoreResponse, error) {
-	var result llm.ScoreResponse
+// stateBoundary locates the final token wholly inside the state block.
+// A tokenizer merge spanning the state/question character boundary belongs
+// to the question. Media expansions all precede that boundary.
+func (m *Model) stateBoundary(prompt string, bodyStart int, input llm.ScoreRequest, expandedTokens int) int {
+	state := input.State
+	if state == "" {
+		state = "(empty)"
+	}
+	end := bodyStart + len(input.Images)*len(imageMarker) + len("State:\n") + len(state)
+	all := m.Tokenizer().Encode(prompt, false)
+	leading := m.Tokenizer().Encode(prompt[:end], false)
+	n := 0
+	for n < len(leading) && n < len(all) && leading[n] == all[n] {
+		n++
+	}
+	return n + expandedTokens - len(all)
+}
+
+func (m *Model) Score(ctx context.Context, input llm.ScoreRequest, forward model.ScoreForward) (llm.ScoreResponse, error) {
 	cached := 0
-	result.CachedTokens = &cached
+	result := llm.ScoreResponse{CachedTokens: &cached}
 	badRequest := func(err error) (llm.ScoreResponse, error) {
 		return result, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: err.Error()}
 	}
 	if len(input.Rows) < 1 || len(input.Rows) > 64 || input.MaxTokens < 1 || input.MaxTokens > m.MaxContextLength() {
 		return badRequest(fmt.Errorf("invalid d3 question count or context limit"))
 	}
+
+	stateEnd := 0
+	var group *model.PreparedRequest
+	var media []model.Segment
+	var layout *prefixLayout
+	flush := func() error {
+		_, err := forward(ctx, group, media, func(hidden *mlx.Array) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for _, question := range layout.questions {
+				result.Logits = append(result.Logits, m.scoreLogits(hidden, question.end-1, question.options))
+			}
+			return nil
+		})
+		if err == nil {
+			reused := (len(layout.questions) - 1) * layout.stateEnd
+			cached += reused
+			result.InputTokens += len(group.Tokens) + reused
+		}
+		return err
+	}
+
 	for i, row := range input.Rows {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		prepared, err := m.prepareRow(input, row.Question)
+		prepared, segments, boundary, err := m.prepareRow(input, row.Question, stateEnd)
 		if err != nil {
 			return badRequest(fmt.Errorf("question %d: %w", i, err))
 		}
+		stateEnd = boundary
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 		if len(prepared.Tokens) > input.MaxTokens {
 			return badRequest(fmt.Errorf("question %d needs %d tokens; limit is %d", i, len(prepared.Tokens), input.MaxTokens))
 		}
-		var logits []float32
-		mlx.Scoped(func() {
-			media := make([]batch.MediaItem, len(prepared.Items))
-			for j := range prepared.Items {
-				item := &prepared.Items[j]
-				data := mlx.FromValues(item.MediaData, item.Dims...)
-				media[j] = batch.MediaItem{Pos: item.Range[0], Opaque: item.Opaque, Features: m.EncodeMedia(item, data)}
-				item.MediaData = nil
+
+		if m.config.AttentionMode != prefixBidir {
+			_, err := forward(ctx, prepared, segments, func(hidden *mlx.Array) error {
+				result.Logits = append(result.Logits, m.scoreLogits(hidden, len(prepared.Tokens)-1, len(row.Question.Options)))
+				return nil
+			})
+			if err != nil {
+				return result, err
 			}
-			b := &batch.Batch{
-				InputIDs:     mlx.FromValues(prepared.Tokens, 1, len(prepared.Tokens)),
-				SeqOffsets:   []int32{0},
-				SeqQueryLens: []int32{int32(len(prepared.Tokens))},
-				Media:        media,
+			result.InputTokens += len(prepared.Tokens)
+			continue
+		}
+
+		if stateEnd < 1 || stateEnd >= len(prepared.Tokens) {
+			return badRequest(fmt.Errorf("question %d has an invalid state boundary", i))
+		}
+		for _, item := range prepared.Items {
+			if item.Range[1] > stateEnd {
+				return badRequest(fmt.Errorf("question %d has media outside its state block", i))
 			}
-			if prepared.Layout != nil {
-				b.Layout = []any{prepared.Layout}
+		}
+
+		// Pack the state once and keep each question's original position layout.
+		// Flush before the combined row exceeds the context limit.
+		if group != nil {
+			if !slices.Equal(group.Tokens[:layout.stateEnd], prepared.Tokens[:stateEnd]) {
+				return badRequest(fmt.Errorf("question %d has a different state block", i))
 			}
-			hidden, _ := m.Forward(b, nil)
-			logits = m.scoreLogits(hidden, len(prepared.Tokens)-1, len(row.Question.Options))
+			if len(group.Tokens)+len(prepared.Tokens)-stateEnd > input.MaxTokens {
+				if err := flush(); err != nil {
+					return result, err
+				}
+				group = nil
+			}
+		}
+		questionLayout := prepared.Layout
+		if group == nil {
+			group, media = prepared, segments
+			layout = &prefixLayout{done: ctx.Done(), stateEnd: stateEnd, stateLayout: questionLayout}
+			group.Layout = layout
+		} else {
+			group.Tokens = append(group.Tokens, prepared.Tokens[stateEnd:]...)
+		}
+		layout.questions = append(layout.questions, prefixQuestion{
+			end: len(group.Tokens), layout: questionLayout, options: len(row.Question.Options),
 		})
-		result.Logits = append(result.Logits, logits)
-		result.InputTokens += len(prepared.Tokens)
+	}
+	if group != nil {
+		if err := flush(); err != nil {
+			return result, err
+		}
 	}
 	return result, ctx.Err()
 }

@@ -76,7 +76,9 @@ func runAPIGenerate(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			stallTimer := time.NewTimer(initialTimeout)
 			var buf bytes.Buffer
+			thinking := logThinkingOnFailure(t)
 			fn := func(response api.GenerateResponse) error {
+				thinking(response.Thinking)
 				// Fields that must always be present
 				if response.Model == "" {
 					t.Errorf("response missing model: %#v", response)
@@ -239,7 +241,9 @@ func runAPIChat(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			stallTimer := time.NewTimer(initialTimeout)
 			var buf bytes.Buffer
+			thinking := logThinkingOnFailure(t)
 			fn := func(response api.ChatResponse) error {
+				thinking(response.Message.Thinking)
 				// Fields that must always be present
 				if response.Model == "" {
 					t.Errorf("response missing model: %#v", response)

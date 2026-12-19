@@ -536,6 +536,23 @@ func (s *Sampler) Bernoulli(seqID int, p *mlx.Array) *mlx.Array {
 	return mlx.BernoulliWithKey(p, slot.nextRandomKey())
 }
 
+// RandomPosition is how many draws seqID's seeded RNG stream has made.
+func (s *Sampler) RandomPosition(seqID int) uint64 {
+	return s.mustSlot("RandomPosition", seqID).randomCounter
+}
+
+// SetRandomPosition moves seqID's seeded RNG stream to position, so draws made
+// provisionally can be given back or kept.
+func (s *Sampler) SetRandomPosition(seqID int, position uint64) {
+	s.mustSlot("SetRandomPosition", seqID).randomCounter = position
+}
+
+// Greedy reports whether seqID decodes greedily, where SampleCandidates
+// proposes point masses.
+func (s *Sampler) Greedy(seqID int) bool {
+	return s.mustSlot("Greedy", seqID).opts.Temperature <= 0
+}
+
 func (s *Sampler) mustSlot(caller string, seqID int) *slotState {
 	slot, ok := s.byID[seqID]
 	if !ok {
@@ -696,9 +713,12 @@ func (s *Sampler) canBatch(slots []*slotState) (Options, bool) {
 	// slots is non-empty (Sample guards) and every slot is registered,
 	// so s.slots[0].opts is the canonical shared value.
 	shared := s.slots[0].opts
-	// TODO(pdevine): Before using multi-slot batching with seeded stochastic sampling,
-	// make sure each row gets its own per-slot random key instead of sharing
-	// slots[0]'s key through one batched categorical op.
+	// A categorical draw with one key does not preserve each slot's random
+	// stream when rows join, leave, or change order. Sample these rows with
+	// their own keys until the uniform path supports a key per row.
+	if len(slots) > 1 && shared.UseSeed && shared.Temperature != 0 {
+		return Options{}, false
+	}
 	if !shared.usesHistory() {
 		return shared, true
 	}
@@ -728,15 +748,9 @@ func (s *Sampler) sampleTokensUniform(slots []*slotState, opts Options, logits *
 	}
 
 	ctx := &slotCtx{opts: opts, history: hist}
+	// Use the first slot to sample all rows with their shared options.
+	// canBatch routes seeded stochastic batches through per-slot sampling.
 	token := slots[0].sample(ctx, logits)
-	if opts.UseSeed && opts.Temperature != 0 {
-		// TODO: This only keeps counters aligned; it does not give each slot
-		// an independent key for the batched draw.
-		for _, slot := range slots[1:] {
-			slot.randomCounter++
-		}
-	}
-
 	if !opts.usesHistory() {
 		return token
 	}

@@ -42,6 +42,8 @@ type Tokenizer struct {
 	normalizeNFC           bool
 	normalizeSpaces        bool
 	ignoreMerges           bool
+	nativeRankCount        int
+	nativeRankOffset       int // ID of rank 0 when special tokens precede the ranks
 	metaspace              *metaspace
 }
 

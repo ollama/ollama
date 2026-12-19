@@ -194,6 +194,9 @@ type llamaServerRunner struct {
 	launch                  llamaServerLaunchConfig
 	output                  *memoryParsingWriter
 	mmprojOffloadOOMRetried bool
+
+	specialOnce sync.Once
+	special     *specialTokens
 }
 
 type llamaServerLaunchConfig struct {
@@ -307,8 +310,19 @@ func (s *llamaServerRunner) tokenizerAddsBOS() bool {
 }
 
 func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, error) {
-	prompt := s.completionPrompt(req.Prompt, req.LeadingBOS)
-	if !req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(prompt) < s.options.NumCtx {
+	text := s.completionPrompt(req.Prompt, req.LeadingBOS)
+	var prompt any = text
+	if len(req.Media) == 0 {
+		segmented, err := s.segmentedPrompt(ctx, req.Prompt, req.Segments, len(req.Prompt)-len(text))
+		if err != nil {
+			return nil, err
+		}
+		if segmented != nil {
+			prompt = segmented
+		}
+	}
+	noShift := s.requestDisablesShift(req.Shift)
+	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(text) < s.options.NumCtx) {
 		return prompt, nil
 	}
 
@@ -317,12 +331,17 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 		return nil, err
 	}
 
+	if noShift {
+		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
+		return tokens, err
+	}
+
 	fullPromptLimit := s.options.NumCtx - 1
 	if len(tokens) <= fullPromptLimit {
 		return prompt, nil
 	}
 
-	if !s.launch.config.ContextShift {
+	if !s.launch.config.ContextShift || !req.Shift {
 		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
 	}
 
@@ -343,6 +362,100 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 
 	slog.Warn("truncating input prompt", "limit", limit, "prompt", len(tokens), "keep", nKeep, "new", len(truncated))
 	return truncated, nil
+}
+
+// segmentedPrompt returns the prompt as llama-server's mixed list: markup as
+// text, content as the token IDs of its plain text. skip is the number of
+// leading bytes completionPrompt dropped. It returns nil if no segment is
+// content or the segments don't join to full.
+func (s *llamaServerRunner) segmentedPrompt(ctx context.Context, full string, segments []PromptSegment, skip int) ([]any, error) {
+	if !slices.ContainsFunc(segments, func(seg PromptSegment) bool { return seg.Content || seg.Tokens != nil }) {
+		return nil, nil
+	}
+	var joined strings.Builder
+	for _, seg := range segments {
+		joined.WriteString(seg.Text)
+	}
+	if joined.String() != full {
+		slog.Warn("prompt segments do not match the prompt; tokenizing it whole")
+		return nil, nil
+	}
+	// Message text that spells no special token tokenizes the same either way.
+	hasTokens := slices.ContainsFunc(segments, func(seg PromptSegment) bool { return seg.Tokens != nil })
+	if special := s.specials(); !hasTokens && special != nil && !special.overlapsContent(segments) {
+		return nil, nil
+	}
+	cut := make([]PromptSegment, 0, len(segments))
+	var texts []string
+	// Given IDs that cover the leading BOS text already hold the BOS.
+	givenBOS := false
+	for _, seg := range segments {
+		n := min(skip, len(seg.Text))
+		if n > 0 && seg.Tokens != nil {
+			if n != skip {
+				slog.Warn("leading BOS falls in prompt token IDs; tokenizing the prompt whole")
+				return nil, nil
+			}
+			givenBOS = true
+		}
+		skip -= n
+		if seg.Text = seg.Text[n:]; seg.Text == "" && seg.Tokens == nil {
+			continue
+		}
+		cut = append(cut, seg)
+		if seg.Content && seg.Tokens == nil {
+			texts = append(texts, seg.Text)
+		}
+	}
+	ids, err := s.tokenizeTexts(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	var prompt []any
+	for _, seg := range cut {
+		if seg.Tokens != nil {
+			for _, id := range seg.Tokens {
+				prompt = append(prompt, id)
+			}
+			continue
+		}
+		if !seg.Content {
+			prompt = append(prompt, seg.Text)
+			continue
+		}
+		for _, id := range ids[0] {
+			prompt = append(prompt, id)
+		}
+		ids = ids[1:]
+	}
+	// llama-server adds BOS only to a prompt that starts with text.
+	if len(prompt) > 0 && !givenBOS {
+		if _, ok := prompt[0].(string); !ok {
+			prompt = append([]any{""}, prompt...)
+		}
+	}
+	return prompt, nil
+}
+
+// requestDisablesShift reports whether a shift:false request must be enforced
+// here because the runner was launched with context shift. llama-server
+// disables context shift whenever a projector is loaded, so those runners
+// (and the media prompts only they accept) never need it.
+func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
+	return s.launch.config.ContextShift && len(s.launch.projectors) == 0 && !shift && s.options.NumCtx > 1
+}
+
+// noShiftNumPredict caps numPredict so generation stops when the context is
+// full, before llama-server would shift.
+func noShiftNumPredict(numPredict, numCtx, promptTokens int) (int, error) {
+	remaining := numCtx - promptTokens
+	if remaining <= 0 {
+		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+	}
+	if numPredict < 0 || numPredict > remaining {
+		return remaining, nil
+	}
+	return numPredict, nil
 }
 
 func contextShiftPromptLimit(numCtx, numKeep int) int {
@@ -415,7 +528,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	params = appendMMProjArgs(params, launch)
 	params = appendDraftArgs(params, launch.draftType, launch.config.DraftModelPath, launch.opts)
 
-	params = append(params, qwenVLServerArgs(launch.modelArch)...)
+	params = append(params, imageTokenServerArgs(launch.modelArch)...)
 
 	for _, adapter := range launch.adapters {
 		slog.Warn("LoRA adapters are deprecated and will be removed in a future release", "adapter", adapter)
@@ -661,13 +774,35 @@ func appendFlashAttentionArgs(params []string, gpus []ml.DeviceInfo) []string {
 	}
 }
 
-// appendLoadModeArgs selects llama-server's single model loading mode. Direct I/O
-// skips the page cache on load for integrated CUDA/ROCm GPUs, which share system
-// memory with the CPU and would otherwise double-buffer weights.
+// appendLoadModeArgs selects llama-server's single model loading mode. Integrated
+// GPUs share memory with the CPU: Linux CUDA/ROCm use direct I/O to skip the page
+// cache, Windows CUDA/ROCm skip the pinned host buffer, and Vulkan uses mmap
+// because non-mmap loads place CPU-resident tensors in a host buffer drawn from
+// the same device budget as the weights.
 func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo) []string {
 	for _, g := range gpus {
-		if runtime.GOOS == "linux" && g.Integrated && (strings.EqualFold(g.Library, "CUDA") || strings.EqualFold(g.Library, "ROCm")) {
-			return append(params, "--load-mode", "dio")
+		if !g.Integrated {
+			continue
+		}
+		if strings.EqualFold(g.Library, "Vulkan") {
+			return append(params, "--load-mode", "mmap")
+		}
+		if strings.EqualFold(g.Library, "CUDA") || strings.EqualFold(g.Library, "ROCm") {
+			if runtime.GOOS == "linux" {
+				return append(params, "--load-mode", "dio")
+			}
+			// On Windows an iGPU's device buffers and pinned host buffers
+			// (cudaMallocHost/hipHostMalloc) both come out of the same WDDM
+			// shared-memory budget (about half of system RAM). llama-server
+			// disables mmap for iGPUs and places CPU-side weights in pinned
+			// host memory, which --fit does not count, so a partially
+			// offloaded model overflows the budget and the KV cache or
+			// compute buffer allocation fails ("unable to allocate ROCm0
+			// buffer"). Keep CPU-side weights in ordinary pageable memory.
+			if runtime.GOOS == "windows" {
+				params = append(params, "--no-host")
+			}
+			break
 		}
 	}
 
@@ -1079,12 +1214,16 @@ func (s *llamaServerRunner) startProcess() error {
 	return nil
 }
 
-func qwenVLServerArgs(modelArch string) []string {
+func imageTokenServerArgs(modelArch string) []string {
 	switch modelArch {
 	case "qwen2vl", "qwen25vl", "qwen3vl", "qwen3vlmoe":
 		// Upstream mtmd warns that Qwen-VL needs at least 1024 image tokens for
 		// correct grounding/counting behavior; the GGUF metadata default is too low.
 		return []string{"--image-min-tokens", "1024"}
+	case "gemma-embedding2":
+		// The reference processor resizes every image to its 280-token budget;
+		// mtmd's Gemma 4 default keeps small images as small as 70 tokens.
+		return []string{"--image-min-tokens", "280", "--image-max-tokens", "280"}
 	default:
 		return nil
 	}
@@ -1608,6 +1747,7 @@ type llamaServerCompletionResponse struct {
 	StopType                string                 `json:"stop_type"`
 	Timings                 llamaServerTimings     `json:"timings"`
 	CompletionProbabilities []llamaServerTokenProb `json:"completion_probabilities"`
+	Error                   any                    `json:"error"`
 }
 
 type llamaServerChatChoice struct {
@@ -1838,6 +1978,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			if err := json.Unmarshal(evt, &lsResp); err != nil {
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
 			}
+			if lsResp.Error != nil {
+				return llamaServerStreamEventError("completion", evt)
+			}
 
 			// Token repeat detection
 			switch {
@@ -1903,8 +2046,15 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return nil
 	}
 
+	return s.streamIncompleteError(ctx, "response", scanner)
+}
+
+func (s *llamaServerRunner) streamIncompleteError(ctx context.Context, label string, scanner *bufio.Scanner) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := scanner.Err(); err != nil {
-		if err := llamaServerStreamLimitError("response", err); err != nil {
+		if err := llamaServerStreamLimitError(label, err); err != nil {
 			return err
 		}
 		if strings.Contains(err.Error(), "unexpected EOF") || strings.Contains(err.Error(), "forcibly closed") {
@@ -1915,10 +2065,20 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			}
 			return fmt.Errorf("an error was encountered while running the model: %s", msg)
 		}
-		return fmt.Errorf("error reading llama-server response: %v", err)
+		return fmt.Errorf("error reading llama-server %s: %v", label, err)
 	}
 
-	return nil
+	// Report the incomplete stream without attaching logs that may belong
+	// to another request.
+	return errors.New("llama-server stream ended without a final response")
+}
+
+func llamaServerStreamEventError(operation string, event []byte) error {
+	msg := extractLlamaServerErrorMessage(event)
+	if msg == "" {
+		msg = string(event)
+	}
+	return fmt.Errorf("llama-server %s error: %s", operation, msg)
 }
 
 func llamaServerStreamLimitError(label string, err error) error {
@@ -2060,6 +2220,21 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		return fmt.Errorf("unexpected server status: %s", status)
 	}
 
+	if s.requestDisablesShift(req.Shift) {
+		prompt, err := s.ApplyChatTemplate(ctx, req)
+		if err != nil {
+			return err
+		}
+		tokens, err := s.tokenize(ctx, prompt, true)
+		if err != nil {
+			return err
+		}
+		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
+		if err != nil {
+			return err
+		}
+	}
+
 	lsReq, err := s.llamaServerChatRequest(req, true)
 	if err != nil {
 		return err
@@ -2135,7 +2310,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return fmt.Errorf("llama-server chat error: %v", lsResp.Error)
+				return llamaServerStreamEventError("chat", evt)
 			}
 			if len(lsResp.Choices) == 0 {
 				continue
@@ -2216,22 +2391,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		return nil
 	}
 
-	if err := scanner.Err(); err != nil {
-		if err := llamaServerStreamLimitError("chat response", err); err != nil {
-			return err
-		}
-		if strings.Contains(err.Error(), "unexpected EOF") || strings.Contains(err.Error(), "forcibly closed") {
-			s.Close()
-			msg := s.lastErrMsg()
-			if msg == "" {
-				msg = err.Error()
-			}
-			return fmt.Errorf("an error was encountered while running the model: %s", msg)
-		}
-		return fmt.Errorf("error reading llama-server chat response: %v", err)
-	}
-
-	return nil
+	return s.streamIncompleteError(ctx, "chat response", scanner)
 }
 
 type llamaServerToolCallAccumulator struct {
@@ -2654,12 +2814,54 @@ func isEmbeddingInputLimitError(errMsg string) bool {
 }
 
 func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecial bool) ([]int, error) {
+	return s.tokenizeRequest(ctx, content, addSpecial, nil)
+}
+
+// textSeparator splits the texts of one /tokenize request: llama-server
+// passes token IDs through, and text never tokenizes to a negative ID.
+const textSeparator = -1
+
+// tokenizeTexts tokenizes each text with special tokens off.
+func (s *llamaServerRunner) tokenizeTexts(ctx context.Context, texts []string) ([][]int, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	content := make([]any, 0, 2*len(texts))
+	for i, text := range texts {
+		if i > 0 {
+			content = append(content, textSeparator)
+		}
+		content = append(content, text)
+	}
+	parseSpecial := false
+	tokens, err := s.tokenizeRequest(ctx, content, false, &parseSpecial)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]int, 0, len(texts))
+	start := 0
+	for i, token := range tokens {
+		if token == textSeparator {
+			out = append(out, tokens[start:i])
+			start = i + 1
+		}
+	}
+	out = append(out, tokens[start:])
+	if len(out) != len(texts) {
+		return nil, fmt.Errorf("tokenize returned %d texts, want %d", len(out), len(texts))
+	}
+	return out, nil
+}
+
+func (s *llamaServerRunner) tokenizeRequest(ctx context.Context, content any, addSpecial bool, parseSpecial *bool) ([]int, error) {
 	req := struct {
-		Content    any  `json:"content"`
-		AddSpecial bool `json:"add_special,omitempty"`
+		Content      any   `json:"content"`
+		AddSpecial   bool  `json:"add_special,omitempty"`
+		ParseSpecial *bool `json:"parse_special,omitempty"`
 	}{
-		Content:    content,
-		AddSpecial: addSpecial,
+		Content:      content,
+		AddSpecial:   addSpecial,
+		ParseSpecial: parseSpecial,
 	}
 
 	data, err := json.Marshal(req)
@@ -2697,6 +2899,20 @@ func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecia
 
 	return result.Tokens, nil
 }
+
+// TokenizeSegments returns the tokens a completion of prompt would use.
+func (s *llamaServerRunner) TokenizeSegments(ctx context.Context, prompt string, segments []PromptSegment) ([]int, error) {
+	segmented, err := s.segmentedPrompt(ctx, prompt, segments, 0)
+	if err != nil {
+		return nil, err
+	}
+	if segmented == nil {
+		return s.Tokenize(ctx, prompt)
+	}
+	return s.tokenize(ctx, segmented, false)
+}
+
+var _ SegmentTokenizer = (*llamaServerRunner)(nil)
 
 // Tokenize calls llama-server's /tokenize endpoint.
 func (s *llamaServerRunner) Tokenize(ctx context.Context, content string) ([]int, error) {
@@ -2883,6 +3099,7 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 //	ROCm0 model buffer size =  1918.35 MiB
 //	llama_context:         CUDA0 layer input buffer size =     4.00 MiB (16 layers)
 //	init_rotation:         CUDA0 rotation buffer size =    23.04 MiB
+//	main: CUDA0 h_nextn buffer size =    32.00 MiB  (b12257: emitted as h_nextn_dev_alloc: MTL0 ... = 16.01 MiB)
 type memoryParsingWriter struct {
 	inner   io.Writer
 	runner  *llamaServerRunner
@@ -2908,7 +3125,7 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 
 // bufferSizeRegex matches llama-server buffer size lines and captures the
 // component so repeated fit/probe values can be replaced by the final load.
-var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)

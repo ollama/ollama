@@ -222,6 +222,7 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 	for _, tt := range []struct {
 		name, diagnostic string
 		want             []string
+		alternateV2      bool
 	}{
 		{
 			name:       "invalid field",
@@ -243,6 +244,11 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 			diagnostic: "Unexpected error: SYNTHETIC_SECRET\n",
 		},
 		{
+			name:        "selected V2 config failure",
+			diagnostic:  "Unexpected error: SYNTHETIC_SECRET\n",
+			alternateV2: true,
+		},
+		{
 			name:       "oversized diagnostic",
 			diagnostic: "Error: Configuration is invalid at %s\n↳ Expected string, got " + strings.Repeat("SYNTHETIC_SECRET ", 6000) + "model\n",
 		},
@@ -254,7 +260,11 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 			diagnostic := strings.ReplaceAll(tt.diagnostic, "%s", path)
 			t.Setenv("OPENCODE_TEST_DIAGNOSTIC", diagnostic)
 			script := "#!/bin/sh\n[ \"$1 $2\" = 'debug config' ] || exit 99\nprintf '%s' 'SYNTHETIC_SECRET'\nprintf '%s' \"$OPENCODE_TEST_DIAGNOSTIC\" >&2\nexit 1\n"
-			if err := os.WriteFile(filepath.Join(dir, "opencode"), []byte(script), 0o755); err != nil {
+			executable := filepath.Join(dir, "opencode")
+			if tt.alternateV2 {
+				executable = filepath.Join(dir, "opencode-v2")
+			}
+			if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", dir)
@@ -262,15 +272,26 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 			openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
 			t.Cleanup(func() { openCodeLoadedContextLength = previous })
 			openCodeReadConfig = readOpenCodeConfig
+			runner := &OpenCode{}
+			if tt.alternateV2 {
+				runner.profileBinary = &openCodeProfileBinary{path: executable, version: "2.5.1"}
+			}
 			var err error
 			stderr := captureStderr(t, func() {
-				err = (&OpenCode{}).Run("local", []LaunchModel{{Name: "local"}}, nil)
+				err = runner.Run("local", []LaunchModel{{Name: "local"}}, nil)
 			})
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 				t.Fatalf("config failure allowed launch or lost its cause: %v", err)
 			}
-			want := append([]string{"opencode debug config"}, tt.want...)
+			commands := []string{"`opencode debug config`"}
+			if tt.alternateV2 {
+				commands = []string{"`debug config --standalone`", executable}
+				if strings.Contains(err.Error(), "`opencode debug config`") {
+					t.Errorf("V2 config failure suggests the primary executable: %v", err)
+				}
+			}
+			want := append(commands, tt.want...)
 			for _, text := range want {
 				text = strings.ReplaceAll(text, "%s", path)
 				if !strings.Contains(err.Error(), text) {
@@ -513,6 +534,8 @@ printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 		args                                     []string
 	}{
 		{"v1", "1.18.35", "0", "", []string{"--model", "ollama/selected:latest"}},
+		{"v1 before native controls", "1.19.2", "0", "", []string{"--model", "ollama/selected:latest"}},
+		{"v1 native controls", "1.19.3", "0", "", []string{"--model", "ollama/selected:latest"}},
 		{"v1 branded", "opencode v1.19.4", "0", "", []string{"--model", "ollama/selected:latest"}},
 		{"v2", "2.1.4", "0", "", []string{"--standalone"}},
 		{"v2 branded", "opencode v2.1.4", "0", "", []string{"--standalone"}},
@@ -536,7 +559,15 @@ printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := strings.Join(append([]string{content}, tt.args...), "\n") + "\n"
+			version := "v" + strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tt.version), "opencode "), "v")
+			if tt.versionExit != "0" {
+				version = ""
+			}
+			versionContent, err := openCodeConfigForVersion(content, version, models)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := strings.Join(append([]string{versionContent}, tt.args...), "\n") + "\n"
 			if string(got) != want {
 				t.Fatalf("child environment and arguments = %q, want %q", got, want)
 			}

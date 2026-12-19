@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -234,7 +235,7 @@ func (r *Nemotron3NanoRenderer) formatToolCallContent(content string, truncate b
 func (r *Nemotron3NanoRenderer) writeToolCalls(sb *strings.Builder, toolCalls []api.ToolCall) {
 	for _, tc := range toolCalls {
 		sb.WriteString("<tool_call>\n<function=" + tc.Function.Name + ">\n")
-		for name, value := range tc.Function.Arguments.All() {
+		for name, value := range toolargs.RenderValues(&tc.Function.Arguments) {
 			sb.WriteString("<parameter=" + name + ">\n" + r.formatArgValue(value) + "\n</parameter>\n")
 		}
 		sb.WriteString("</function>\n</tool_call>\n")
@@ -411,6 +412,7 @@ func (r *Nemotron3NanoRenderer) renderToolPropertyExtraKeys(sb *strings.Builder,
 	if len(prop.Required) > 0 {
 		sb.WriteString("\n<required>" + r.pythonJSON(prop.Required) + "</required>")
 	}
+	r.renderExtraKeys(sb, prop.Extra)
 }
 
 func (r *Nemotron3NanoRenderer) renderToolParameterExtraKeys(sb *strings.Builder, params api.ToolFunctionParameters) {
@@ -420,6 +422,18 @@ func (r *Nemotron3NanoRenderer) renderToolParameterExtraKeys(sb *strings.Builder
 	if params.Items != nil {
 		sb.WriteString("\n<items>" + r.templateValue(params.Items) + "</items>")
 	}
+	r.renderExtraKeys(sb, params.Extra)
+}
+
+func (r *Nemotron3NanoRenderer) renderExtraKeys(sb *strings.Builder, extra map[string]any) {
+	keys := make([]string, 0, len(extra))
+	for key := range extra {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		sb.WriteString("\n<" + key + ">" + r.templateValue(extra[key]) + "</" + key + ">")
+	}
 }
 
 func (r *Nemotron3NanoRenderer) pythonJSON(v any) string {
@@ -428,6 +442,8 @@ func (r *Nemotron3NanoRenderer) pythonJSON(v any) string {
 		return "null"
 	case string:
 		return strconv.Quote(value)
+	case json.Number:
+		return value.String()
 	case bool:
 		if value {
 			return "true"
@@ -506,6 +522,14 @@ func (r *Nemotron3NanoRenderer) pythonJSON(v any) string {
 		}
 		if len(value.Required) > 0 {
 			parts = append(parts, `"required": `+r.pythonJSON(value.Required))
+		}
+		keys := make([]string, 0, len(value.Extra))
+		for key := range value.Extra {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			parts = append(parts, strconv.Quote(key)+": "+r.pythonJSON(value.Extra[key]))
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
 	default:
