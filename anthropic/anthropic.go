@@ -340,7 +340,10 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 			for _, block := range sys {
 				if blockMap, ok := block.(map[string]any); ok {
 					if blockMap["type"] == "text" {
-						if text, ok := blockMap["text"].(string); ok {
+						if text, ok := blockMap["text"].(string); ok && text != "" {
+							if content.Len() > 0 {
+								content.WriteByte('\n')
+							}
 							content.WriteString(text)
 						}
 					}
