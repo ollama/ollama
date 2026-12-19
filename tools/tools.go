@@ -273,7 +273,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 				object := buffer[start : i+1]
 
 				var data map[string]any
-				if err := json.Unmarshal(object, &data); err != nil {
+				if err := unmarshalToolJSON(object, &data); err != nil {
 					// not a valid object, keep looking
 					start = -1
 					continue
@@ -287,7 +287,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 						}
 						if argsStr, ok := obj[name].(string); ok {
 							var argsData map[string]interface{}
-							if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
+							if err := unmarshalToolJSON([]byte(argsStr), &argsData); err == nil {
 								return argsData, ok
 							}
 						}
@@ -340,6 +340,62 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 	}
 
 	return nil, 0
+}
+
+// unmarshalToolJSON decodes JSON, retrying with raw control characters inside
+// string literals escaped. Models sometimes copy tabs or newlines from source
+// code into tool arguments without escaping them, which strict JSON rejects.
+func unmarshalToolJSON(data []byte, v any) error {
+	if err := json.Unmarshal(data, v); err != nil {
+		return json.Unmarshal(escapeJSONControlChars(data), v)
+	}
+	return nil
+}
+
+// escapeJSONControlChars escapes unescaped control characters that appear
+// inside JSON string literals. Bytes outside strings are left untouched.
+func escapeJSONControlChars(data []byte) []byte {
+	const hex = "0123456789abcdef"
+
+	var out []byte
+	inString, escaped := false, false
+	for i, c := range data {
+		if inString && !escaped && c < 0x20 {
+			if out == nil {
+				out = make([]byte, 0, len(data)+8)
+				out = append(out, data[:i]...)
+			}
+			switch c {
+			case '\b':
+				out = append(out, '\\', 'b')
+			case '\t':
+				out = append(out, '\\', 't')
+			case '\n':
+				out = append(out, '\\', 'n')
+			case '\f':
+				out = append(out, '\\', 'f')
+			case '\r':
+				out = append(out, '\\', 'r')
+			default:
+				out = append(out, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
+			}
+		} else if out != nil {
+			out = append(out, c)
+		}
+
+		switch {
+		case escaped:
+			escaped = false
+		case inString && c == '\\':
+			escaped = true
+		case c == '"':
+			inString = !inString
+		}
+	}
+	if out == nil {
+		return data
+	}
+	return out
 }
 
 // done checks if the parser is done parsing by looking
