@@ -111,6 +111,10 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 	p.buffer.WriteString(s)
 	events := p.parseEvents()
 
+	if done {
+		events = append(events, p.flushText()...)
+	}
+
 	if done && (p.state == glm46ParserState_ToolStartedEatingWhitespace || p.state == glm46ParserState_CollectingToolContent) {
 		event, err := p.finalizeToolCall()
 		if err != nil {
@@ -144,6 +148,27 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 	}
 
 	return contentSb.String(), thinkingSb.String(), toolCalls, nil
+}
+
+// flushText returns the text eat withholds while it waits to see whether a
+// tag follows: a partial tag and the whitespace before it. When the stream
+// ends no tag can complete, so that text belongs to the content or thinking it
+// was taken from.
+func (p *GLM46Parser) flushText() []glm46Event {
+	rest := p.buffer.String()
+	switch p.state {
+	case glm46ParserState_LookingForThinkingOpen, glm46ParserState_CollectingContent:
+		p.buffer.Reset()
+		if strings.TrimSpace(rest) != "" {
+			return []glm46Event{glm46EventContent{content: rest}}
+		}
+	case glm46ParserState_CollectingThinking:
+		p.buffer.Reset()
+		if rest = strings.TrimRightFunc(rest, unicode.IsSpace); rest != "" {
+			return []glm46Event{glm46EventThinkingContent{content: rest}}
+		}
+	}
+	return nil
 }
 
 func (p *GLM46Parser) finalizeToolCall() (glm46EventRawToolCall, error) {
