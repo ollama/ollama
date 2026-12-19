@@ -368,6 +368,56 @@ func TestCreateModelInfersGGUFFileTypesWithoutRewrite(t *testing.T) {
 	}
 }
 
+func TestCreateModelRecordsRewrittenLlama3Metadata(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	// A legacy Llama 3 tokenizer: <|eot_id|> is present, but the EOS token is
+	// still <|end_of_text|> and the pre-tokenizer is the default.
+	tokens := make([]string, 128010)
+	tokens[128006] = "<|start_header_id|>"
+	tokens[128009] = "<|eot_id|>"
+
+	_, digest := createBinFile(t, map[string]any{
+		"general.architecture":        "llama",
+		"general.file_type":           uint32(gguf.FileTypeF16),
+		"tokenizer.ggml.tokens":       tokens,
+		"tokenizer.ggml.pre":          "default",
+		"tokenizer.ggml.eos_token_id": uint32(128001),
+	}, []*gguftest.Tensor{
+		{
+			Name:     "blk.0.attn_q.weight",
+			Type:     gguf.TensorTypeF16,
+			Shape:    []uint64{1, 1},
+			WriterTo: bytes.NewReader(make([]byte, 2)),
+		},
+	})
+
+	baseLayers, err := ggufLayersWithMediaType(digest, "model.gguf", "", func(api.ProgressResponse) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	name := model.ParseName("test-create-rewrites-llama3-metadata:latest")
+	if err := createModel(t.Context(), api.CreateRequest{Model: name.String()}, name, baseLayers, new(model.ConfigV2), func(api.ProgressResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := GetModel(name.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, _, err := getModelData(created.modelPaths(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := kv.KeyValue("tokenizer.ggml.eos_token_id").Uint(); got != 128009 {
+		t.Fatalf("eos token id = %d, want 128009", got)
+	}
+	if got := kv.KeyValue("tokenizer.ggml.pre").String(); got != "llama-bpe" {
+		t.Fatalf("pre-tokenizer = %q, want llama-bpe", got)
+	}
+}
+
 func createSplitGGUFShard(t *testing.T, splitNo, splitCount uint32, tensorCount int32, tensorName string) string {
 	t.Helper()
 
