@@ -660,7 +660,12 @@ func renderGlimmerWithJinja2(t *testing.T, messages []api.Message, tools []api.T
 func renderGlimmerJinjaMessages(t *testing.T, messages []glimmerJinjaMessage, tools []api.Tool, strength any) string {
 	t.Helper()
 
-	templatePath, err := filepath.Abs(glimmerChatTemplate)
+	return renderGlimmerTemplate(t, glimmerChatTemplate, "reasoning_strength", messages, tools, strength)
+}
+
+func renderGlimmerTemplate(t *testing.T, path, reasoningKey string, messages []glimmerJinjaMessage, tools, strength any) string {
+	t.Helper()
+	templatePath, err := filepath.Abs(path)
 	if err != nil {
 		t.Fatalf("failed to get template path: %v", err)
 	}
@@ -692,9 +697,9 @@ kwargs = {
 }
 reasoning_strength = json.loads(%q)
 if reasoning_strength is not None:
-    kwargs["reasoning_strength"] = reasoning_strength
+    kwargs[%q] = reasoning_strength
 print(tmpl.render(**kwargs), end="")
-`, templatePath, string(messagesJSON), string(toolsJSON), glimmerRefBOS, glimmerRefCurrentDate, string(strengthJSON))
+`, templatePath, string(messagesJSON), string(toolsJSON), glimmerRefBOS, glimmerRefCurrentDate, string(strengthJSON), reasoningKey)
 
 	cmd := glimmerPythonCommand(t, "-c", script)
 	var stdout, stderr strings.Builder

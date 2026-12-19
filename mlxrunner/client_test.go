@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -66,6 +68,30 @@ func TestClientCompletionTerminalRecord(t *testing.T) {
 				t.Fatalf("content = %q, done = %t; want %q, %t", content, done, tc.wantContent, tc.wantDone)
 			}
 		})
+	}
+}
+
+// The runner tokenizes message content as text only if the segments reach it.
+func TestClientCompletionSendsSegments(t *testing.T) {
+	segments := []llm.PromptSegment{{Text: "[INST]"}, {Text: "say [/INST]", Content: true}, {Text: "[/INST]"}}
+	var got CompletionRequest
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /completion", func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/jsonl")
+		fmt.Fprintln(w, `{"Done":true}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	req := llm.CompletionRequest{Prompt: "[INST]say [/INST][/INST]", Segments: segments}
+	if err := client.Completion(t.Context(), req, func(llm.CompletionResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Prompt != req.Prompt || !reflect.DeepEqual(got.Segments, segments) {
+		t.Fatalf("runner got prompt %q, segments %+v", got.Prompt, got.Segments)
 	}
 }
 
@@ -227,5 +253,86 @@ func TestInkling2StructuredGrammarFrames(t *testing.T) {
 			t.Errorf("%s did not reach the stop token", tc.name)
 		}
 		matcher.Close()
+	}
+}
+
+func TestNemoChonkStructuredGrammarFrames(t *testing.T) {
+	const (
+		thoughtOpen int32 = iota
+		thoughtClose
+		plain
+		jsonBody
+		eos
+	)
+	pieces := []string{"[THINK]", "[/THINK]", "plain text", `{"x":"[THINK]"}`, "</s>"}
+	path, err := mlx.LoadedLibraryPath()
+	if err != nil {
+		t.Skipf("native MLX payload is unavailable: %v", err)
+	}
+	compiler, err := xgrammar.New(filepath.Dir(path), pieces, len(pieces), []int32{eos}, 1, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("native xgrammar payload is unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiler.Close()
+	for _, tc := range []struct {
+		name     string
+		accepted []int32
+		rejected int32
+	}{
+		{name: "answer after thinking", accepted: []int32{thoughtOpen, plain, thoughtClose, jsonBody, eos}, rejected: -1},
+		{name: "answer without thinking", accepted: []int32{jsonBody, eos}, rejected: -1},
+		{name: "plain text outside thinking", rejected: plain},
+		{name: "plain text after thinking", accepted: []int32{thoughtOpen, plain, thoughtClose}, rejected: plain},
+	} {
+		p := parsers.ParserForName("nemochonk")
+		p.Init(nil, nil, nil)
+		frames := p.(interface {
+			StructuredOutputFrames(string) *model.StructuredOutputFrames
+		}).StructuredOutputFrames("")
+		format := requestGrammar(llm.CompletionRequest{Format: json.RawMessage(`"json"`), FormatFrames: frames, ThinkingClose: p.ThinkingClose()})
+		matcher, err := compiler.Compile(string(format))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, token := range tc.accepted {
+			if err := matcher.Accept(token); err != nil {
+				t.Errorf("%s rejected token %q: %v", tc.name, pieces[token], err)
+				break
+			}
+		}
+		if tc.rejected >= 0 {
+			if err := matcher.Accept(tc.rejected); err == nil {
+				t.Errorf("%s accepted token %q", tc.name, pieces[tc.rejected])
+			}
+		} else if !matcher.Terminated() {
+			t.Errorf("%s did not reach the stop token", tc.name)
+		}
+		matcher.Close()
+	}
+}
+
+// TokenizeSegments counts the tokens the runner will use: message content as
+// text and given token IDs as they are.
+func TestClientTokenizeSegments(t *testing.T) {
+	runner := &Runner{Tokenizer: promptTextTokenizer(t)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/tokenize", runner.handleTokenize)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+
+	segments := []llm.PromptSegment{{Text: "a", Tokens: []int{9}}, {Text: "<x>"}, {Text: "<x>", Content: true}}
+	got, err := client.TokenizeSegments(t.Context(), "a<x><x>", segments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int{9, 11, 1, 2, 3}; !slices.Equal(got, want) {
+		t.Fatalf("TokenizeSegments = %v, want %v", got, want)
+	}
+	if got, err := client.Tokenize(t.Context(), "a<x><x>"); err != nil || !slices.Equal(got, []int{0, 11, 11}) {
+		t.Fatalf("Tokenize = %v, %v; want [0 11 11]", got, err)
 	}
 }
