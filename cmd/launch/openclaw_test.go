@@ -721,19 +721,18 @@ func TestOpenclawEdit(t *testing.T) {
 		}
 	})
 
-	t.Run("corrupted JSON treated as empty", func(t *testing.T) {
+	t.Run("corrupted JSON is left untouched", func(t *testing.T) {
 		cleanup()
 		os.MkdirAll(configDir, 0o755)
 		os.WriteFile(configPath, []byte(`{corrupted`), 0o644)
 
-		if err := c.Edit(testLaunchModels("llama3.2")); err != nil {
-			t.Fatal(err)
+		if err := c.Edit(testLaunchModels("llama3.2")); err == nil {
+			t.Fatal("expected an error for an unparseable config")
 		}
 
 		data, _ := os.ReadFile(configPath)
-		var cfg map[string]any
-		if err := json.Unmarshal(data, &cfg); err != nil {
-			t.Error("result should be valid JSON")
+		if string(data) != `{corrupted` {
+			t.Errorf("unparseable config was rewritten: %s", data)
 		}
 	})
 
@@ -2775,4 +2774,87 @@ func TestClearSessionModelOverride(t *testing.T) {
 		os.RemoveAll(sessionsDir)
 		clearSessionModelOverride("new-model") // should not panic or error
 	})
+}
+
+// OpenClaw reads openclaw.json as JSON5 (comments, trailing commas, unquoted
+// keys), and its docs tell users to edit the file by hand. Edit must not
+// replace such a config with only the Ollama keys: it either keeps the user's
+// settings or returns an error and leaves the file alone.
+func TestOpenclawEdit_JSON5ConfigNotWiped(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+		keep   []string
+	}{
+		{
+			// "Minimal config" from OpenClaw's docs/gateway/configuration.md, verbatim.
+			name: "docs minimal config",
+			config: `// ~/.openclaw/openclaw.json
+{
+  agents: { defaults: { workspace: "~/.openclaw/workspace" } },
+  channels: { whatsapp: { allowFrom: ["+15555550123"] } },
+}
+`,
+			keep: []string{"agents.defaults.workspace", "channels.whatsapp"},
+		},
+		{
+			name: "comment and trailing comma",
+			config: `{
+  // set up by "openclaw onboard", edited by hand
+  "gateway": {"mode": "local", "port": 18789},
+  "channels": {"telegram": {"enabled": true}},
+  "wizard": {"lastRunAt": "2026-01-01T00:00:00.000Z"},
+}
+`,
+			keep: []string{"gateway.mode", "channels.telegram", "wizard.lastRunAt"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Openclaw{}
+			tmpDir := t.TempDir()
+			setTestHome(t, tmpDir)
+			configDir := filepath.Join(tmpDir, ".openclaw")
+			configPath := filepath.Join(configDir, "openclaw.json")
+			if err := os.MkdirAll(configDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(configPath, []byte(tc.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			editErr := c.Edit(testLaunchModels("llama3.2"))
+
+			data, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if editErr != nil {
+				if string(data) != tc.config {
+					t.Fatalf("Edit returned %v but still rewrote the file:\n%s", editErr, data)
+				}
+				t.Logf("Edit left the file alone and returned: %v", editErr)
+				return
+			}
+
+			var cfg map[string]any
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatalf("written config is not JSON: %v", err)
+			}
+			var dropped []string
+			for _, path := range tc.keep {
+				var node any = cfg
+				for _, key := range strings.Split(path, ".") {
+					m, _ := node.(map[string]any)
+					node = m[key]
+				}
+				if node == nil {
+					dropped = append(dropped, path)
+				}
+			}
+			if len(dropped) > 0 {
+				t.Fatalf("Edit dropped user settings %v; file now:\n%s", dropped, data)
+			}
+		})
+	}
 }
