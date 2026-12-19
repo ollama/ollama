@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/md5"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -27,6 +28,8 @@ import (
 
 var blobUploadManager sync.Map
 
+var errBlobUploadSessionInvalid = errors.New("registry upload session is no longer valid")
+
 type blobUpload struct {
 	manifest.Layer
 
@@ -35,7 +38,8 @@ type blobUpload struct {
 
 	Parts []blobUploadPart
 
-	nextURL chan *url.URL
+	startURL url.URL
+	nextURL  chan *url.URL
 
 	context.CancelFunc
 
@@ -58,22 +62,10 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 		return err
 	}
 
-	if b.From != "" {
-		values := requestURL.Query()
-		values.Add("mount", b.Digest)
-		values.Add("from", model.ParseName(b.From).DisplayNamespaceModel())
-		requestURL.RawQuery = values.Encode()
-	}
-
-	resp, err := makeRequestWithRetry(ctx, http.MethodPost, requestURL, nil, nil, opts)
+	b.startURL = *requestURL
+	mounted, err := b.startUpload(ctx, opts)
 	if err != nil {
 		return err
-	}
-	defer resp.Body.Close()
-
-	location := resp.Header.Get("Docker-Upload-Location")
-	if location == "" {
-		location = resp.Header.Get("Location")
 	}
 
 	fi, err := os.Stat(p)
@@ -83,9 +75,7 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 
 	b.Total = fi.Size()
 
-	// http.StatusCreated indicates a blob has been mounted
-	// ref: https://distribution.github.io/distribution/spec/api/#cross-repository-blob-mount
-	if resp.StatusCode == http.StatusCreated {
+	if mounted {
 		b.Completed.Store(b.Total)
 		b.done = true
 		return nil
@@ -114,14 +104,40 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 		slog.Info(fmt.Sprintf("uploading %s in %d %s part(s)", b.Digest[7:19], len(b.Parts), format.HumanBytes(b.Parts[0].Size)))
 	}
 
-	requestURL, err = url.Parse(location)
-	if err != nil {
-		return err
+	return nil
+}
+
+// startUpload creates a fresh upload session or mounts an existing blob.
+func (b *blobUpload) startUpload(ctx context.Context, opts *registryOptions) (bool, error) {
+	requestURL := b.startURL
+	if b.From != "" {
+		values := requestURL.Query()
+		values.Add("mount", b.Digest)
+		values.Add("from", model.ParseName(b.From).DisplayNamespaceModel())
+		requestURL.RawQuery = values.Encode()
 	}
 
+	resp, err := makeRequestWithRetry(ctx, http.MethodPost, &requestURL, nil, nil, opts)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusCreated {
+		return true, nil
+	}
+
+	location := resp.Header.Get("Docker-Upload-Location")
+	if location == "" {
+		location = resp.Header.Get("Location")
+	}
+	nextURL, err := url.Parse(location)
+	if err != nil {
+		return false, err
+	}
 	b.nextURL = make(chan *url.URL, 1)
-	b.nextURL <- requestURL
-	return nil
+	b.nextURL <- nextURL
+	return false, nil
 }
 
 // Run uploads blob parts to the upstream. If the upstream supports redirection, parts will be uploaded
@@ -143,6 +159,27 @@ func (b *blobUpload) Run(ctx context.Context, opts *registryOptions) {
 	}
 	defer b.file.Close()
 
+	err = b.runUpload(ctx, opts)
+	if errors.Is(err, errBlobUploadSessionInvalid) && ctx.Err() == nil {
+		// A lost PATCH response can leave the registry ahead of our session
+		// URL. Some registries reject even status lookups with that URL.
+		b.Completed.Store(0)
+		mounted, restartErr := b.startUpload(ctx, opts)
+		switch {
+		case restartErr != nil:
+			err = fmt.Errorf("restart blob upload: %w", restartErr)
+		case mounted:
+			b.Completed.Store(b.Total)
+			err = nil
+		default:
+			err = b.runUpload(ctx, opts)
+		}
+	}
+	b.err = err
+	b.done = true
+}
+
+func (b *blobUpload) runUpload(ctx context.Context, opts *registryOptions) error {
 	g, inner := errgroup.WithContext(ctx)
 	g.SetLimit(numUploadParts)
 	for i := range b.Parts {
@@ -157,7 +194,7 @@ func (b *blobUpload) Run(ctx context.Context, opts *registryOptions) {
 					switch {
 					case errors.Is(err, context.Canceled):
 						return err
-					case errors.Is(err, errMaxRetriesExceeded):
+					case errors.Is(err, errMaxRetriesExceeded), errors.Is(err, errBlobUploadSessionInvalid):
 						return err
 					case err != nil:
 						sleep := time.Second * time.Duration(math.Pow(2, float64(try)))
@@ -175,8 +212,7 @@ func (b *blobUpload) Run(ctx context.Context, opts *registryOptions) {
 	}
 
 	if err := g.Wait(); err != nil {
-		b.err = err
-		return
+		return err
 	}
 
 	requestURL := <-b.nextURL
@@ -196,6 +232,7 @@ func (b *blobUpload) Run(ctx context.Context, opts *registryOptions) {
 	headers.Set("Content-Type", "application/octet-stream")
 	headers.Set("Content-Length", "0")
 
+	var err error
 	for try := range maxRetries {
 		var resp *http.Response
 		resp, err = makeRequestWithRetry(ctx, http.MethodPut, requestURL, headers, nil, opts)
@@ -211,8 +248,7 @@ func (b *blobUpload) Run(ctx context.Context, opts *registryOptions) {
 		break
 	}
 
-	b.err = err
-	b.done = true
+	return err
 }
 
 func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *url.URL, part *blobUploadPart, opts *registryOptions) error {
@@ -295,6 +331,20 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 			return err
 		}
 
+		if method == http.MethodPatch && resp.StatusCode == http.StatusNotFound {
+			var registryError struct {
+				Errors []struct {
+					Code string `json:"code"`
+				} `json:"errors"`
+			}
+			if json.Unmarshal(body, &registryError) == nil {
+				for _, item := range registryError.Errors {
+					if item.Code == "BLOB_UPLOAD_INVALID" || item.Code == "BLOB_UPLOAD_UNKNOWN" {
+						return fmt.Errorf("%w: http status %s: %s", errBlobUploadSessionInvalid, resp.Status, body)
+					}
+				}
+			}
+		}
 		return fmt.Errorf("http status %s: %s", resp.Status, body)
 	}
 
