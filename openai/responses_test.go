@@ -3310,12 +3310,7 @@ func TestResponsesStreamConverter_FinishMessageItem(t *testing.T) {
 		}
 	}
 
-	// buildFinalOutput should include the completed message item
-	output := converter.buildFinalOutput()
-	if len(output) != 1 {
-		t.Fatalf("output count = %d, want 1", len(output))
-	}
-	item := output[0].(map[string]any)
+	item := finishEvents[len(finishEvents)-1].Data.(map[string]any)["item"].(map[string]any)
 	if item["type"] != "message" {
 		t.Fatalf("output type = %v, want message", item["type"])
 	}

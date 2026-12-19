@@ -573,8 +573,6 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	// Non-streaming response
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
 	response := openai.ToResponse(w.model, w.responseID, w.itemID, chatResponse, w.request)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	return len(data), json.NewEncoder(w.ResponseWriter).Encode(response)
 }
 
@@ -805,6 +803,7 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 	initial.Message.Thinking = thinkingBuilder.String()
 	initial.Message.ToolCalls = toolCalls
 	initial.Metrics = observed
+	initial.DoneReason = w.buffered[len(w.buffered)-1].DoneReason
 	return w.runAndWrite(initial, call)
 }
 
@@ -845,7 +844,22 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		}
 	}
 
-	for loop := 1; loop <= maxWebSearchLoops; loop++ {
+	for loop := 1; ; loop++ {
+		if current.DoneReason == "length" || currentCall.Function.Name == "" {
+			w.preSearchThinking = preSearchThinking.String()
+			w.preSearchContent = preSearchContent.String()
+			w.otherToolCalls = otherToolCalls
+			w.finalOutputStreamed = currentOutputStreamed
+			current.Metrics = usage
+			// A search requested on a length stop was never executed.
+			current.Message.ToolCalls = slices.DeleteFunc(slices.Clone(current.Message.ToolCalls), func(tc api.ToolCall) bool {
+				return tc.Function.Name == "web_search"
+			})
+			return current, calls, usage, nil
+		}
+		if loop > maxWebSearchLoops {
+			break
+		}
 		// Collect non-web_search tool calls from mixed responses so they can
 		// be surfaced to the client instead of silently dropped.
 		var currentOtherToolCalls []api.ToolCall
@@ -963,17 +977,9 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		usage.PromptEvalCachedCount = addOptionalInts(usage.PromptEvalCachedCount, followUp.Metrics.PromptEvalCachedCount)
 		usage.EvalCount += followUp.Metrics.EvalCount
 
-		next, hasWebSearch, mixed := findWebSearchToolCall(followUp.Message.ToolCalls)
+		next, _, mixed := findWebSearchToolCall(followUp.Message.ToolCalls)
 		if mixed {
 			slog.Debug("preferring web_search tool call over client tool calls in mixed Responses followup")
-		}
-		if !hasWebSearch {
-			w.preSearchThinking = preSearchThinking.String()
-			w.preSearchContent = preSearchContent.String()
-			w.otherToolCalls = otherToolCalls
-			w.finalOutputStreamed = followUpOutputStreamed
-			followUp.Metrics = usage
-			return followUp, calls, usage, nil
 		}
 		current, currentCall = followUp, next
 		currentOutputStreamed = followUpOutputStreamed
@@ -1100,8 +1106,6 @@ func formatResponsesWebSearchResults(results []api.WebSearchResult) string {
 
 func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse, calls []openai.ResponsesWebSearchCall, usage api.Metrics) error {
 	response := openai.ToResponse(w.inner.model, w.inner.responseID, w.inner.itemID, final, w.req)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	response.Output = buildResponsesWebSearchOutput(response.Output, w.preSearchThinking, w.preSearchContent, calls, w.otherToolCalls)
 	if response.Usage != nil {
 		response.Usage.InputTokens = usage.PromptEvalCount
