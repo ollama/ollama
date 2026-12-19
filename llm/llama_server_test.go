@@ -4011,17 +4011,17 @@ func TestLlamaServerChatMessageConvertsMediaParts(t *testing.T) {
 	if !ok || len(parts) != 5 {
 		t.Fatalf("expected five content parts, got %#v", msg["content"])
 	}
-	if parts[1]["type"] != "image_url" {
-		t.Fatalf("expected image_url for PNG, got %#v", parts[1])
+	if parts[0]["type"] != "image_url" {
+		t.Fatalf("expected image_url for PNG, got %#v", parts[0])
 	}
-	if imageURL := parts[1]["image_url"].(map[string]any)["url"]; imageURL != "data:image/png;base64,"+base64.StdEncoding.EncodeToString(png) {
+	if imageURL := parts[0]["image_url"].(map[string]any)["url"]; imageURL != "data:image/png;base64,"+base64.StdEncoding.EncodeToString(png) {
 		t.Fatalf("expected PNG to pass through unchanged, got %#v", imageURL)
 	}
-	if imageURL := parts[2]["image_url"].(map[string]any)["url"].(string); !strings.HasPrefix(imageURL, "data:image/png;base64,") {
+	if imageURL := parts[1]["image_url"].(map[string]any)["url"].(string); !strings.HasPrefix(imageURL, "data:image/png;base64,") {
 		t.Fatalf("expected WebP to be converted to PNG, got %q", imageURL)
 	}
 	for i, want := range []string{"wav", "mp3"} {
-		part := parts[i+3]
+		part := parts[i+2]
 		if part["type"] != "input_audio" {
 			t.Fatalf("expected input_audio for %s, got %#v", want, part)
 		}
@@ -4034,6 +4034,48 @@ func TestLlamaServerChatMessageConvertsMediaParts(t *testing.T) {
 		}
 		if audio["data"] == "" {
 			t.Fatalf("expected base64 audio data for %s", want)
+		}
+	}
+	if parts[4]["type"] != "text" || parts[4]["text"] != "describe these" {
+		t.Fatalf("expected text content last, got %#v", parts[4])
+	}
+}
+
+func TestLlamaServerChatMessageOrdersImagesBeforeText(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n")
+	media := []MediaData{NewMediaData(0, png), NewMediaData(1, png)}
+
+	msg, err := llamaServerChatMessage(Message{
+		Role:    "user",
+		Content: "describe these",
+		Media:   media,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parts, ok := msg["content"].([]map[string]any)
+	if !ok || len(parts) != 3 {
+		t.Fatalf("expected three content parts, got %#v", msg["content"])
+	}
+	for i, want := range []string{"image_url", "image_url", "text"} {
+		if parts[i]["type"] != want {
+			t.Fatalf("expected content part %d to be %s, got %#v", i, want, parts[i])
+		}
+	}
+
+	msg, err = llamaServerChatMessage(Message{Role: "user", Media: media})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parts, ok = msg["content"].([]map[string]any)
+	if !ok || len(parts) != 2 {
+		t.Fatalf("expected two image parts and no text part, got %#v", msg["content"])
+	}
+	for i, part := range parts {
+		if part["type"] != "image_url" {
+			t.Fatalf("expected content part %d to be image_url, got %#v", i, part)
 		}
 	}
 }
