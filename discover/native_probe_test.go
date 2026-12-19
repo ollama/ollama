@@ -142,6 +142,7 @@ func TestMergeNativeProbeDevicesAvoidsUnreliableIndexMatch(t *testing.T) {
 		wantPCI    string
 		wantKnown  bool
 		wantIGPU   bool
+		wantVRAM   uint64
 	}{
 		{
 			name: "filtered sysfs cannot overwrite a different backend device by index",
@@ -157,6 +158,7 @@ func TestMergeNativeProbeDevicesAvoidsUnreliableIndexMatch(t *testing.T) {
 				DeviceID:        "0000:04:00.0",
 				Integrated:      true,
 				IntegratedKnown: true,
+				DedicatedMemory: 96 << 30,
 			}},
 			wantLen: 1,
 			wantPCI: "0000:03:00.0",
@@ -175,11 +177,13 @@ func TestMergeNativeProbeDevicesAvoidsUnreliableIndexMatch(t *testing.T) {
 				DeviceID:        "0000:04:00.0",
 				Integrated:      true,
 				IntegratedKnown: true,
+				DedicatedMemory: 96 << 30,
 			}},
 			wantLen:   1,
 			wantPCI:   "0000:04:00.0",
 			wantKnown: true,
 			wantIGPU:  true,
+			wantVRAM:  96 << 30,
 		},
 	}
 
@@ -197,6 +201,9 @@ func TestMergeNativeProbeDevicesAvoidsUnreliableIndexMatch(t *testing.T) {
 			}
 			if got[0].Integrated != tt.wantIGPU {
 				t.Fatalf("Integrated = %v, want %v", got[0].Integrated, tt.wantIGPU)
+			}
+			if got[0].DedicatedMemory != tt.wantVRAM {
+				t.Fatalf("DedicatedMemory = %d, want %d", got[0].DedicatedMemory, tt.wantVRAM)
 			}
 		})
 	}

@@ -134,6 +134,7 @@ type rocmLinuxSysfsDevice struct {
 	gfxTarget  string
 	integrated bool
 	known      bool
+	vramTotal  uint64
 }
 
 func refineLinuxROCmDevices(devices []ml.DeviceInfo) []ml.DeviceInfo {
@@ -248,6 +249,9 @@ func applyROCmLinuxSysfsDevice(device *ml.DeviceInfo, sysfsDevice rocmLinuxSysfs
 	if sysfsDevice.known {
 		device.Integrated = sysfsDevice.integrated
 	}
+	if sysfsDevice.vramTotal > 0 {
+		device.DedicatedMemory = sysfsDevice.vramTotal
+	}
 }
 
 func readROCmLinuxSysfsDevices(sysfsRoot string) ([]rocmLinuxSysfsDevice, error) {
@@ -351,15 +355,15 @@ func readROCmDRMDevice(sysfsRoot string, renderMinor int) (rocmLinuxSysfsDevice,
 		return rocmLinuxSysfsDevice{}, nil
 	}
 
-	device := rocmLinuxSysfsDevice{pciID: pciIDFromPath(resolvedDevicePath)}
+	vramTotal, hasVRAMTotal := readROCmLinuxMemoryInfo(resolvedDevicePath, "mem_info_vram_total")
+	device := rocmLinuxSysfsDevice{pciID: pciIDFromPath(resolvedDevicePath), vramTotal: vramTotal}
 	if sysfsFileExists(filepath.Join(resolvedDevicePath, "mem_info_vram_vendor")) ||
 		sysfsFileExists(filepath.Join(resolvedDevicePath, "board_info")) {
 		device.known = true
 		return device, nil
 	}
 
-	vramTotal, ok := readROCmLinuxMemoryInfo(resolvedDevicePath, "mem_info_vram_total")
-	if !ok {
+	if !hasVRAMTotal {
 		return device, nil
 	}
 	gttTotal, ok := readROCmLinuxMemoryInfo(resolvedDevicePath, "mem_info_gtt_total")
