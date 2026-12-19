@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -191,6 +192,31 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 		schema = json.RawMessage(`{"type":"object"}`)
 	}
 	format := `{"type":"json_schema","json_schema":` + string(schema) + `}`
+	if len(req.ToolCallOpen) > 0 {
+		var openers []string
+		for _, open := range req.ToolCallOpen {
+			if open == "" {
+				continue
+			}
+			lit := grammarLiteral(open)
+			if !slices.Contains(openers, lit) {
+				openers = append(openers, lit)
+			}
+		}
+		if len(openers) > 0 {
+			opener := openers[0]
+			if len(openers) > 1 {
+				opener = `{"type":"or","elements":[` + strings.Join(openers, ",") + `]}`
+			}
+			toolCall := grammarSequence(opener, `{"type":"any_text"}`)
+			// Allow leading blank lines / indentation before either branch, bounded
+			// to prevent runaway whitespace loops.
+			format = grammarSequence(
+				`{"type":"regex","pattern":`+jsonString(`[ \t\r\n]{0,16}`)+`}`,
+				`{"type":"or","elements":[`+format+`,`+toolCall+`]}`,
+			)
+		}
+	}
 	if frames := req.FormatFrames; frames != nil {
 		var elements []string
 		if frames.ThinkingClose != "" {

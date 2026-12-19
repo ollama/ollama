@@ -49,6 +49,10 @@ func (p *Qwen3CoderParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *Qwen3CoderParser) ToolCallOpen() []string {
+	return []string{toolOpenTag}
+}
+
 func (p *Qwen3CoderParser) PreservedTokens() []string {
 	return []string{
 		toolOpenTag,

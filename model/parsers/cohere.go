@@ -62,6 +62,10 @@ func (p *CohereParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *CohereParser) ToolCallOpen() []string {
+	return []string{cohereStartAction}
+}
+
 func (p *CohereParser) PreservedTokens() []string {
 	return []string{
 		"<|START_THINKING|>", cohereEndThinking,

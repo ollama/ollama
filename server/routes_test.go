@@ -32,8 +32,10 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/openai"
+	"github.com/ollama/ollama/tools"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
 )
@@ -2601,4 +2603,101 @@ func TestGenerateInklingStructuredFormat(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestToolCallOpenForCompletion(t *testing.T) {
+	qwen4 := parsers.ParserForName("qwen4")
+	olmoThink := parsers.ParserForName("olmo3-think")
+	taggedTools := tools.NewParserWithTag(nil, "<tool_call>")
+	bareObjTools := tools.NewParserWithTag(nil, "{")
+	bareArrTools := tools.NewParserWithTag(nil, "[")
+
+	tests := []struct {
+		name          string
+		builtinParser parsers.Parser
+		toolParser    *tools.Parser
+		hasTools      bool
+		want          []string
+	}{
+		{name: "no tools omits builtin opener", builtinParser: qwen4, hasTools: false},
+		{name: "builtin tool parser supplies opener", builtinParser: qwen4, hasTools: true, want: []string{"<tool_call>"}},
+		{name: "generic tagged tool parser supplies opener", builtinParser: olmoThink, toolParser: taggedTools, hasTools: true, want: []string{"<tool_call>"}},
+		{name: "generic bare object opener is omitted", toolParser: bareObjTools, hasTools: true},
+		{name: "generic bare array opener is omitted", toolParser: bareArrTools, hasTools: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := toolCallOpenForCompletion(tt.builtinParser, tt.toolParser, tt.hasTools); !slices.Equal(got, tt.want) {
+				t.Errorf("toolCallOpenForCompletion() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestChatToolsWithFormatPassesToolCallOpen(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const name = "qwen4-tools-format"
+	mock := mockRunner{CompletionResponse: llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonStop}}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, name, model.ConfigV2{
+		ModelFormat: "safetensors", Renderer: "qwen3.5", Parser: "qwen4", Capabilities: []string{"completion", "thinking", "tools"},
+	}, nil)
+
+	weatherSchema := json.RawMessage(`{"type":"object","properties":{"weather":{"type":"string"}},"required":["weather"],"additionalProperties":false}`)
+	weatherTools := []api.Tool{
+		{
+			Type: "function",
+			Function: api.ToolFunction{
+				Name: "get_weather",
+				Parameters: api.ToolFunctionParameters{
+					Type:     "object",
+					Required: []string{"city_id"},
+				},
+			},
+		},
+	}
+
+	t.Run("with tools and format allows tool calls", func(t *testing.T) {
+		mock.CompletionResponse.Content = "Call get_weather for city 42.</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city_id>\n42\n</parameter>\n</function>\n</tool_call>"
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model:    name,
+			Messages: []api.Message{{Role: "user", Content: "What is the weather in Paris?"}},
+			Tools:    weatherTools,
+			Format:   weatherSchema,
+			Stream:   new(false),
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("chat status %d: %s", w.Code, w.Body)
+		}
+		if !slices.Equal(mock.CompletionRequest.ThinkingClose, []string{"</think>"}) {
+			t.Errorf("ThinkingClose = %q, want [</think>]", mock.CompletionRequest.ThinkingClose)
+		}
+		if !slices.Equal(mock.CompletionRequest.ToolCallOpen, []string{"<tool_call>"}) {
+			t.Errorf("ToolCallOpen = %q, want [<tool_call>]", mock.CompletionRequest.ToolCallOpen)
+		}
+		var resp api.ChatResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].Function.Name != "get_weather" {
+			t.Fatalf("expected get_weather tool call, got %+v (content=%q)", resp.Message.ToolCalls, resp.Message.Content)
+		}
+	})
+
+	t.Run("without tools leaves ToolCallOpen empty", func(t *testing.T) {
+		mock.CompletionResponse.Content = "Done.</think>\n\n{\"weather\":\"Sunny\"}"
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model:    name,
+			Messages: []api.Message{{Role: "user", Content: "Summarize weather"}},
+			Format:   weatherSchema,
+			Stream:   new(false),
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("chat status %d: %s", w.Code, w.Body)
+		}
+		if len(mock.CompletionRequest.ToolCallOpen) != 0 {
+			t.Errorf("ToolCallOpen = %q, want empty", mock.CompletionRequest.ToolCallOpen)
+		}
+	})
 }

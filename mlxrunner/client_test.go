@@ -175,7 +175,66 @@ func TestRequestGrammar(t *testing.T) {
 				`{"type":"optional","content":{"type":"sequence","elements":[{"type":"or","elements":[{"type":"const_string","value":"<|final|>"},{"type":"const_string","value":"<|final|>json"}]},` +
 				`{"type":"json_schema","json_schema":` + schema + `}]}}]}}`,
 		},
+		{
+			name: "schema with tool call opener",
+			req:  llm.CompletionRequest{Format: json.RawMessage(schema), ToolCallOpen: []string{"<tool_call>"}},
+			want: `{"type":"structural_tag","format":{"type":"sequence","elements":[{"type":"regex","pattern":"[ \\t\\r\\n]{0,16}"},` +
+				`{"type":"or","elements":[{"type":"json_schema","json_schema":` + schema + `},` +
+				`{"type":"sequence","elements":[{"type":"const_string","value":"<tool_call>"},{"type":"any_text"}]}]}]}}`,
+		},
+		{
+			name: "schema after thinking with tool call opener",
+			req:  llm.CompletionRequest{Format: json.RawMessage(schema), ThinkingClose: []string{"</think>"}, ToolCallOpen: []string{"<tool_call>"}},
+			want: `{"type":"structural_tag","format":{"type":"sequence","elements":[{"type":"any_text","excludes":["</think>"]},` +
+				`{"type":"optional","content":{"type":"sequence","elements":[{"type":"const_string","value":"</think>"},` +
+				`{"type":"sequence","elements":[{"type":"regex","pattern":"[ \\t\\r\\n]{0,16}"},` +
+				`{"type":"or","elements":[{"type":"json_schema","json_schema":` + schema + `},` +
+				`{"type":"sequence","elements":[{"type":"const_string","value":"<tool_call>"},{"type":"any_text"}]}]}]}]}}]}}`,
+		},
+		{
+			name: "schema with multiple tool call openers",
+			req:  llm.CompletionRequest{Format: json.RawMessage(schema), ToolCallOpen: []string{"<tool_call>", "<tool_call>", "<|tool_call>"}},
+			want: `{"type":"structural_tag","format":{"type":"sequence","elements":[{"type":"regex","pattern":"[ \\t\\r\\n]{0,16}"},` +
+				`{"type":"or","elements":[{"type":"json_schema","json_schema":` + schema + `},` +
+				`{"type":"sequence","elements":[{"type":"or","elements":[{"type":"const_string","value":"<tool_call>"},{"type":"const_string","value":"<|tool_call>"}]},{"type":"any_text"}]}]}]}}`,
+		},
+		{
+			name: "schema with format frames",
+			req: llm.CompletionRequest{
+				Format: json.RawMessage(schema),
+				FormatFrames: &model.StructuredOutputFrames{
+					ThinkingOpen:     "<|think|>",
+					ThinkingClose:    "</|think|>",
+					ThinkingExcludes: []string{"</|think|>"},
+					ContentOpen:      "<|content|>",
+				},
+			},
+			want: `{"type":"structural_tag","format":{"type":"sequence","elements":[` +
+				`{"type":"optional","content":{"type":"sequence","elements":[{"type":"const_string","value":"<|think|>"},{"type":"any_text","excludes":["</|think|>"]},{"type":"const_string","value":"</|think|>"}]}},` +
+				`{"type":"const_string","value":"<|content|>"},` +
+				`{"type":"json_schema","json_schema":` + schema + `}]}}`,
+		},
+		{
+			name: "schema with format frames and tool call opener",
+			req: llm.CompletionRequest{
+				Format: json.RawMessage(schema),
+				FormatFrames: &model.StructuredOutputFrames{
+					ThinkingOpen:     "<|think|>",
+					ThinkingClose:    "</|think|>",
+					ThinkingExcludes: []string{"</|think|>"},
+					ContentOpen:      "<|content|>",
+				},
+				ToolCallOpen: []string{"<tool_call>"},
+			},
+			want: `{"type":"structural_tag","format":{"type":"sequence","elements":[` +
+				`{"type":"optional","content":{"type":"sequence","elements":[{"type":"const_string","value":"<|think|>"},{"type":"any_text","excludes":["</|think|>"]},{"type":"const_string","value":"</|think|>"}]}},` +
+				`{"type":"const_string","value":"<|content|>"},` +
+				`{"type":"sequence","elements":[{"type":"regex","pattern":"[ \\t\\r\\n]{0,16}"},` +
+				`{"type":"or","elements":[{"type":"json_schema","json_schema":` + schema + `},` +
+				`{"type":"sequence","elements":[{"type":"const_string","value":"<tool_call>"},{"type":"any_text"}]}]}]}]}}`,
+		},
 		{name: "thinking without a format", req: llm.CompletionRequest{ThinkingClose: []string{"</think>"}}},
+		{name: "tool call opener without a format", req: llm.CompletionRequest{ToolCallOpen: []string{"<tool_call>"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := string(requestGrammar(tt.req)); got != tt.want {

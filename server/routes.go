@@ -2955,6 +2955,23 @@ func toolCallTagForCompletion(toolParser *tools.Parser) string {
 	return toolParser.Tag()
 }
 
+func toolCallOpenForCompletion(builtinParser parsers.Parser, toolParser *tools.Parser, hasTools bool) []string {
+	if !hasTools {
+		return nil
+	}
+	if builtinParser != nil && builtinParser.HasToolSupport() {
+		return builtinParser.ToolCallOpen()
+	}
+	if toolParser != nil {
+		// Bare JSON openers "{" and "[" overlap with the JSON format itself,
+		// so allowing unconstrained text after them would defeat the schema.
+		if tag := toolParser.Tag(); tag != "" && tag != "{" && tag != "[" {
+			return []string{tag}
+		}
+	}
+	return nil
+}
+
 func thinkingCloseForCompletion(builtinParser parsers.Parser, thinkTagParser *thinkingparser.Parser) []string {
 	if builtinParser != nil {
 		return builtinParser.ThinkingClose()
@@ -3443,6 +3460,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ToolCallTag:     toolCallTagForCompletion(toolParser),
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
+			ToolCallOpen:    toolCallOpenForCompletion(builtinParser, toolParser, len(req.Tools) > 0),
 			FormatFrames:    formatFrames,
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {

@@ -24,6 +24,10 @@ type Parser interface {
 	// Init, which decides that from the think value, a prefill, and the
 	// parser's default.
 	ThinkingClose() []string
+	// ToolCallOpen returns the strings any of which opens a tool call, so a
+	// structured output grammar can allow tool calls alongside formatted
+	// content when tools are provided.
+	ToolCallOpen() []string
 	HasToolSupport() bool
 	HasThinkingSupport() bool
 }
@@ -159,6 +163,10 @@ func (p *PassthroughParser) PreservedTokens() []string {
 }
 
 func (p *PassthroughParser) ThinkingClose() []string {
+	return nil
+}
+
+func (p *PassthroughParser) ToolCallOpen() []string {
 	return nil
 }
 

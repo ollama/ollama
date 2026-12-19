@@ -59,6 +59,10 @@ func (p *LFM2Parser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *LFM2Parser) ToolCallOpen() []string {
+	return []string{lfm2ToolCallStartTag}
+}
+
 func (p *LFM2Parser) PreservedTokens() []string {
 	return []string{
 		lfm2ThinkingOpenTag,

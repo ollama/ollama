@@ -77,3 +77,57 @@ func TestThinkingGrammarRules(t *testing.T) {
 		t.Errorf("grammar does not avoid the format's rule prefix:\n%s", grammar)
 	}
 }
+
+// TestFormatGrammarWithToolCallOpen checks that tool-enabled structured output
+// grammars allow either the format grammar or a tool call starting with any
+// opener (both after a thinking close and without thinking), escape non-ASCII
+// openers, and avoid colliding with existing rule prefixes.
+func TestFormatGrammarWithToolCallOpen(t *testing.T) {
+	format := "root ::= \"{\" space \"}\"\nspace ::= | \" \"\n"
+
+	withThinking := formatGrammar([]string{"</think>"}, []string{"<tool_call>"}, format)
+	for _, want := range []string{
+		"root ::= ollama-thinking-0\n",
+		"ollama-thinking-7 ::= | [^<>] ollama-thinking-0 | [<] ollama-thinking-1 | [>] ollama-output\n",
+		"ollama-output ::= ollama-ws (ollama-format | ollama-tool)\n",
+		"ollama-ws ::= [ \\t\\r\\n]{0,16}\n",
+		"ollama-tool ::= (\"<tool_call>\") ollama-any\n",
+		"ollama-any ::= | . ollama-any\n",
+		"ollama-format ::= \"{\" space \"}\"\nspace ::= | \" \"\n",
+	} {
+		if !strings.Contains(withThinking, want) {
+			t.Errorf("thinking+tool grammar lacks %q:\n%s", want, withThinking)
+		}
+	}
+
+	withoutThinking := formatGrammar(nil, []string{"<tool_call>", "", "<tool_call>", "<｜tool▁calls▁begin｜>"}, format)
+	for _, want := range []string{
+		"root ::= ollama-output\n",
+		"ollama-output ::= ollama-ws (ollama-format | ollama-tool)\n",
+		"ollama-tool ::= (\"<tool_call>\" | \"<\\U0000FF5Ctool\\U00002581calls\\U00002581begin\\U0000FF5C>\") ollama-any\n",
+		"ollama-any ::= | . ollama-any\n",
+		"ollama-format ::= \"{\" space \"}\"\n",
+	} {
+		if !strings.Contains(withoutThinking, want) {
+			t.Errorf("tool-only grammar lacks %q:\n%s", want, withoutThinking)
+		}
+	}
+	if strings.Contains(withoutThinking, "ollama-thinking-") {
+		t.Errorf("tool-only grammar should not emit thinking rules:\n%s", withoutThinking)
+	}
+
+	if got := formatGrammar(nil, []string{""}, format); got != format {
+		t.Errorf("empty tool opener should return format unchanged, got:\n%s", got)
+	}
+
+	prefixed := formatGrammar(nil, []string{"<tool_call>"}, "root ::= ollama-x\nollama-x ::= \"{}\"\n")
+	for _, want := range []string{
+		"root ::= ollama-ollama-output\n",
+		"ollama-ollama-output ::= ollama-ollama-ws (ollama-ollama-format | ollama-ollama-tool)\n",
+		"ollama-ollama-format ::= ollama-x\n",
+	} {
+		if !strings.Contains(prefixed, want) {
+			t.Errorf("prefixed grammar lacks %q:\n%s", want, prefixed)
+		}
+	}
+}

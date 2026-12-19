@@ -4210,6 +4210,112 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
 	}
 }
 
+func TestLlamaServerCompletionToolsWithFormat(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"weather":{"type":"string"}},"required":["weather"],"additionalProperties":false}`)
+	converted := "root ::= \"{\" space \"\\\"weather\\\"\" space \":\" space string \"}\"\nspace ::= | \" \"\nstring ::= \"\\\"\" [^\"\\\\]* \"\\\"\"\n"
+
+	var conversions atomic.Int32
+	grammars := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		if r.URL.Path != "/completion" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		var reqBody struct {
+			Prompt         any             `json:"prompt"`
+			NPredict       *int            `json:"n_predict"`
+			JsonSchema     json.RawMessage `json:"json_schema"`
+			Grammar        string          `json:"grammar"`
+			ResponseFields []string        `json:"response_fields"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			t.Errorf("decode request: %v", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(reqBody.ResponseFields) > 0 {
+			conversions.Add(1)
+			if !bytes.Equal(reqBody.JsonSchema, schema) {
+				t.Errorf("conversion schema = %s, want %s", reqBody.JsonSchema, schema)
+			}
+			json.NewEncoder(w).Encode(map[string]string{"generation_settings/grammar": converted})
+			return
+		}
+		if len(reqBody.JsonSchema) > 0 {
+			t.Errorf("generation sent raw json_schema %s alongside tool call openers", reqBody.JsonSchema)
+		}
+		grammars <- reqBody.Grammar
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"content":"<tool_call>\n<function=get_weather></function>\n</tool_call>","stop":true,"stop_type":"eos","timings":{"prompt_n":5,"prompt_ms":1,"predicted_n":4,"predicted_ms":1}}`)
+		fmt.Fprintln(w)
+	}))
+	defer srv.Close()
+
+	parts := strings.Split(srv.URL, ":")
+	var portInt int
+	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
+
+	runner := &llamaServerRunner{
+		port:    portInt,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(1),
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+
+	complete := func(format json.RawMessage, thinkingClose, toolCallOpen []string) string {
+		opts := api.DefaultOptions()
+		err := runner.Completion(t.Context(), CompletionRequest{
+			Prompt:        "test prompt",
+			Format:        format,
+			ThinkingClose: thinkingClose,
+			ToolCallOpen:  toolCallOpen,
+			Options:       &opts,
+		}, func(CompletionResponse) {})
+		if err != nil {
+			t.Fatalf("Completion error: %v", err)
+		}
+		return <-grammars
+	}
+
+	// Thinking + tools + json_schema (e.g. qwen4 / qwen3.5).
+	g := complete(schema, []string{"</think>"}, []string{"<tool_call>"})
+	for _, want := range []string{
+		"root ::= ollama-thinking-0\n",
+		"ollama-output ::= ollama-ws (ollama-format | ollama-tool)\n",
+		"ollama-tool ::= (\"<tool_call>\") ollama-any\n",
+		"ollama-format ::= ",
+	} {
+		if !strings.Contains(g, want) {
+			t.Errorf("thinking+tools schema grammar lacks %q:\n%s", want, g)
+		}
+	}
+
+	// Non-thinking + tools + json_schema (reuses cached converted schema).
+	g = complete(schema, nil, []string{"<tool_call>"})
+	if !strings.HasPrefix(g, "root ::= ollama-output\n") || !strings.Contains(g, "ollama-tool ::= (\"<tool_call>\") ollama-any\n") {
+		t.Errorf("non-thinking+tools schema grammar unexpected:\n%s", g)
+	}
+	if got := conversions.Load(); got != 1 {
+		t.Errorf("schema converted %d times, want 1", got)
+	}
+
+	// Tools + "json" format wraps grammarJSON without schema conversion.
+	g = complete(json.RawMessage(`"json"`), nil, []string{"<tool_call>"})
+	if !strings.HasPrefix(g, "root ::= ollama-output\n") || !strings.Contains(g, "ollama-format   ::= object\n") {
+		t.Errorf("tools+json grammar unexpected:\n%s", g)
+	}
+	if got := conversions.Load(); got != 1 {
+		t.Errorf("json format converted a schema, %d conversions", got)
+	}
+}
+
 func TestNoShiftNumPredict(t *testing.T) {
 	tests := []struct {
 		name         string

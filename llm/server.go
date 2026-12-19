@@ -239,7 +239,11 @@ type CompletionRequest struct {
 	// response begins with, which Format leaves free; none when the response
 	// starts in content.
 	ThinkingClose []string
-	FormatFrames  *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
+	// ToolCallOpen holds the strings any of which opens a tool call when tools
+	// are present, so a format grammar permits tool calls alongside formatted
+	// content.
+	ToolCallOpen []string
+	FormatFrames *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
 
 	// Logprobs specifies whether to include log probabilities in the response
 	Logprobs bool

@@ -67,6 +67,10 @@ func (p *GlimmerParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *GlimmerParser) ToolCallOpen() []string {
+	return []string{glimmerATEMCallsOpen}
+}
+
 func (p *GlimmerParser) PreservedTokens() []string {
 	return []string{glimmerStartTag, glimmerMessageTag, glimmerEndMessageTag, glimmerEndTurnTag}
 }

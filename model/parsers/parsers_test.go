@@ -28,6 +28,10 @@ func (m *mockParser) ThinkingClose() []string {
 	return nil
 }
 
+func (m *mockParser) ToolCallOpen() []string {
+	return nil
+}
+
 func (m *mockParser) HasToolSupport() bool {
 	return false
 }
@@ -129,6 +133,61 @@ func TestThinkingClose(t *testing.T) {
 			parser.Init(tt.tools, tt.lastMessage, tt.think)
 			if got := parser.ThinkingClose(); !slices.Equal(got, tt.want) {
 				t.Errorf("ThinkingClose() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestToolCallOpen(t *testing.T) {
+	tool := api.Tool{Type: "function", Function: api.ToolFunction{Name: "get_weather"}}
+	qwenTag := []string{"<tool_call>"}
+
+	tests := []struct {
+		parser string
+		want   []string
+	}{
+		{parser: "passthrough"},
+		{parser: "olmo3-think"},
+		{parser: "harmony"},
+		{parser: "inkling2"},
+		{parser: "qwen3", want: qwenTag},
+		{parser: "qwen3-thinking", want: qwenTag},
+		{parser: "qwen3.5", want: qwenTag},
+		{parser: "qwen4", want: qwenTag},
+		{parser: "ornith", want: qwenTag},
+		{parser: "qwen3-coder", want: qwenTag},
+		{parser: "qwen3-vl-instruct", want: qwenTag},
+		{parser: "qwen3-vl-thinking", want: qwenTag},
+		{parser: "lfm3", want: qwenTag},
+		{parser: "lfm3-omni", want: qwenTag},
+		{parser: "lfm3-audio", want: qwenTag},
+		{parser: "glm-4.7", want: qwenTag},
+		{parser: "flint", want: qwenTag},
+		{parser: "glm-ocr", want: qwenTag},
+		{parser: "laguna", want: qwenTag},
+		{parser: "poolside-v1", want: qwenTag},
+		{parser: "nemotron-3-nano", want: qwenTag},
+		{parser: "ripple", want: qwenTag},
+		{parser: "cogito", want: []string{"<｜tool▁calls▁begin｜>"}},
+		{parser: "deepseek3", want: []string{"<｜tool▁calls▁begin｜>"}},
+		{parser: "deepseek-v41", want: []string{"<｜DSML｜ calls>"}},
+		{parser: "cohere", want: []string{"<|START_ACTION|>"}},
+		{parser: "functiongemma", want: []string{"<start_function_call>"}},
+		{parser: "gemma4", want: []string{"<|tool_call>"}},
+		{parser: "gemma4-no-thinking", want: []string{"<|tool_call>"}},
+		{parser: "glimmer", want: []string{"<atem:function_calls>"}},
+		{parser: "lfm2", want: []string{"<|tool_call_start|>"}},
+		{parser: "lfm2-thinking", want: []string{"<|tool_call_start|>"}},
+		{parser: "ministral", want: []string{"[TOOL_CALLS]"}},
+		{parser: "olmo3", want: []string{"<function_calls>"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.parser, func(t *testing.T) {
+			parser := ParserForName(tt.parser)
+			parser.Init([]api.Tool{tool}, nil, nil)
+			if got := parser.ToolCallOpen(); !slices.Equal(got, tt.want) {
+				t.Errorf("ToolCallOpen() = %q, want %q", got, tt.want)
 			}
 		})
 	}

@@ -489,6 +489,13 @@ func (h *HarmonyMessageHandler) ThinkingClose() []string {
 	}
 }
 
+// ToolCallOpen implements the Parser interface. Harmony tool calls target a
+// recipient header and stay before ThinkingClose(), never inside the final
+// content channel.
+func (h *HarmonyMessageHandler) ToolCallOpen() []string {
+	return nil
+}
+
 func (h *HarmonyMessageHandler) PreservedTokens() []string {
 	// <|call|> is an EOG marker for tool calls. Preserve structural tokens
 	// used by the parser, but let llama-server stop on the call terminator.
