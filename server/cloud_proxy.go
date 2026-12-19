@@ -35,6 +35,7 @@ const (
 
 	// maxDecompressedBodySize limits the size of a decompressed request body
 	maxDecompressedBodySize = 20 << 20
+	maxCloudErrorBodySize   = 64 << 10
 )
 
 var (
@@ -246,14 +247,32 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 	c.Status(resp.StatusCode)
 
-	if transformChat && resp.StatusCode == http.StatusOK {
+	switch {
+	case transformChat && resp.StatusCode == http.StatusOK:
 		var request struct {
 			Stream *bool `json:"stream"`
 		}
 		if err = json.Unmarshal(body, &request); err == nil {
 			err = copyCloudChatResponse(c.Writer, resp.Body, request.Stream == nil || *request.Stream)
 		}
-	} else {
+	case transformChat && c.Request.URL.Path == "/v1/responses":
+		// The Responses writer expects one complete JSON error per write.
+		var errorBody []byte
+		errorBody, err = io.ReadAll(io.LimitReader(resp.Body, maxCloudErrorBodySize+1))
+		overLimit := err == nil && len(errorBody) > maxCloudErrorBodySize
+		if overLimit || errors.Is(err, io.ErrUnexpectedEOF) {
+			// Keep a complete error even if the read stopped in trailing whitespace.
+			errorBody = errorBody[:min(len(errorBody), maxCloudErrorBodySize)]
+			if json.Valid(errorBody) {
+				err = nil
+			} else if overLimit {
+				err = fmt.Errorf("error body exceeds %d bytes", maxCloudErrorBodySize)
+			}
+		}
+		if err == nil && len(errorBody) > 0 {
+			_, err = c.Writer.Write(errorBody)
+		}
+	default:
 		err = copyProxyResponseBody(c.Writer, resp.Body)
 	}
 	if err != nil {

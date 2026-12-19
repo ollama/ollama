@@ -46,6 +46,99 @@ func TestStatusHandler(t *testing.T) {
 	}
 }
 
+func TestCloudResponsesWebSearchContextLengthError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+	const start = "The prompt is too long: "
+	const detail = "301, model maximum context length: 300 (ref: fixture)"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			t.Errorf("upstream path = %q, want /api/chat", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		// Pad past the proxy's 32 KiB read buffer so the JSON is split even if
+		// both chunks arrive before the proxy reads the body.
+		const first = `{"error":"` + start
+		_, _ = io.WriteString(w, strings.Repeat(" ", (32<<10)-len(first))+first)
+		w.(http.Flusher).Flush()
+		_, _ = io.WriteString(w, detail+`"}`)
+	}))
+	defer upstream.Close()
+	previousURL, previousSign := cloudProxyBaseURL, cloudProxySignRequest
+	cloudProxyBaseURL = upstream.URL
+	cloudProxySignRequest = func(context.Context, *http.Request) error { return nil }
+	t.Cleanup(func() {
+		cloudProxyBaseURL, cloudProxySignRequest = previousURL, previousSign
+	})
+
+	s := Server{}
+	router, err := s.GenerateRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"kimi-k2.5:cloud","input":"hello","truncation":"disabled","stream":%t,"tools":[{"type":"web_search"}]}`, stream)
+			w := NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+			}
+			assertResponsesContextError(t, w.Body.Bytes(), start+detail, "context_length_exceeded")
+		})
+	}
+}
+
+func TestCloudResponsesWebSearchErrorBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+
+	s := Server{}
+	router, err := s.GenerateRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const signin = `{"error":"unauthorized","signin_url":"https://ollama.com/signin/test"}`
+	const signinOnly = `{"signin_url":"https://ollama.com/signin/test"}`
+	const rateLimit = `{"error":"slow down"}`
+	padding := strings.Repeat(" ", maxCloudErrorBodySize-len(rateLimit)+1)
+	for _, test := range []struct {
+		name       string
+		status     int
+		body       string
+		earlyEOF   bool
+		wantStatus int
+		wantBody   string
+	}{
+		{"padding over limit", 401, signin + padding, false, 401, `"signin_url":"https://ollama.com/signin/test"`},
+		{"complete before EOF", 429, rateLimit, true, 429, `"message":"slow down"`},
+		{"object over limit", 429, padding + rateLimit, false, 502, "failed to read cloud response"},
+		{"incomplete at EOF", 429, rateLimit[:len(rateLimit)-1], true, 502, "failed to read cloud response"},
+		{"sign-in URL only at EOF", 401, signinOnly, true, 401, `"signin_url":"https://ollama.com/signin/test"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.earlyEOF {
+					w.Header().Set("Content-Length", fmt.Sprint(len(test.body)+1))
+				}
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer upstream.Close()
+			withCloudProxyBaseURL(t, upstream.URL)
+
+			const body = `{"model":"test:cloud","input":"hello","tools":[{"type":"web_search"}]}`
+			w := NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+			if w.Code != test.wantStatus || !strings.Contains(w.Body.String(), test.wantBody) {
+				t.Fatalf("status = %d, body = %s, want %d containing %q", w.Code, w.Body.String(), test.wantStatus, test.wantBody)
+			}
+		})
+	}
+}
+
 func TestCloudDisabledBlocksRemoteOperations(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())

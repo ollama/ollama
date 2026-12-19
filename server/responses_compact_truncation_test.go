@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,21 @@ import (
 	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/openai"
 )
+
+func assertResponsesContextError(t *testing.T, body []byte, wantMessage, wantCode string) {
+	t.Helper()
+	var response openai.ErrorResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatalf("decode response: %v: %s", err, body)
+	}
+	var code string
+	if response.Error.Code != nil {
+		code = *response.Error.Code
+	}
+	if response.Error.Message != wantMessage || code != wantCode {
+		t.Fatalf("error = %+v, code = %q, want %q and %q", response.Error, code, wantMessage, wantCode)
+	}
+}
 
 func TestResponsesLocalCompactionOverflowRecovery(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -87,6 +103,22 @@ func TestResponsesLocalCompactionOverflowRecovery(t *testing.T) {
 			}
 			if !strings.Contains(response.Body.String(), "1 older transcript items were omitted") {
 				t.Fatalf("compaction output lost the omission warning: %s", response.Body.String())
+			}
+
+			if path == "/v1/responses" {
+				const tokens = contextLength + 1
+				message := fmt.Sprintf("request (%d tokens) exceeds the available context size (%d tokens), try increasing it", tokens, contextLength)
+				for _, stream := range []bool{false, true} {
+					body := fmt.Sprintf(`{"model":"local-summary","truncation":"disabled","input":%q,"stream":%t}`, strings.Repeat("word ", tokens), stream)
+					request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+					request.Header.Set("Content-Type", "application/json")
+					response := NewRecorder()
+					router.ServeHTTP(response, request)
+					if response.Code != http.StatusBadRequest {
+						t.Fatalf("stream=%t status=%d body=%s", stream, response.Code, response.Body.String())
+					}
+					assertResponsesContextError(t, response.Body.Bytes(), message, "context_length_exceeded")
+				}
 			}
 		})
 	}
