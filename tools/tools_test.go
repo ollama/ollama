@@ -1350,6 +1350,27 @@ func TestFindArguments(t *testing.T) {
 				"location": "San Francisco, CA",
 			},
 		},
+		{
+			name:   "raw control characters in string",
+			buffer: []byte("{\"name\": \"edit\", \"arguments\": {\"code\": \"\tif (true) {\n\t\treturn;\n\t}\"}}"),
+			want: map[string]any{
+				"code": "\tif (true) {\n\t\treturn;\n\t}",
+			},
+		},
+		{
+			name:   "raw control characters in stringified arguments",
+			buffer: []byte("{\"name\": \"edit\", \"arguments\": \"{\\\"code\\\": \\\"\tif (true) {\\n\t\treturn;\\n\t}\\\"}\"}"),
+			want: map[string]any{
+				"code": "\tif (true) {\n\t\treturn;\n\t}",
+			},
+		},
+		{
+			name:   "escaped quote before raw tab",
+			buffer: []byte("{\"name\": \"edit\", \"arguments\": {\"code\": \"say \\\"hi\\\"\tnow\"}}"),
+			want: map[string]any{
+				"code": "say \"hi\"\tnow",
+			},
+		},
 	}
 
 	for _, tt := range tests {
