@@ -455,8 +455,8 @@ func TestPLERaggedMatchesRowsAlone(t *testing.T) {
 			// conv histories start non-trivial.
 			prompt := tokensOf(r, 0, 3)
 			pb := &batch.Batch{InputIDs: mlx.FromValues(prompt, 1, len(prompt)), SeqOffsets: []int32{0}, SeqQueryLens: []int32{int32(len(prompt))}}
-			p.Forward(hiddenOf(r, 0, 3), pb, owners[r], cfg)
-			refs.Forward(hiddenOf(r, 0, 3), pb, solo[r], cfg)
+			p.Forward(hiddenOf(r, 0, 3), pb, owners[r], cfg, nil)
+			refs.Forward(hiddenOf(r, 0, 3), pb, solo[r], cfg, nil)
 		}
 
 		var ids []*mlx.Array
@@ -475,12 +475,12 @@ func TestPLERaggedMatchesRowsAlone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := p.Forward(mlx.Concatenate(hiddens, 1), packedForward, layers[0].(engramState), cfg).AsType(mlx.DTypeFloat32)
+		got := p.Forward(mlx.Concatenate(hiddens, 1), packedForward, layers[0].(engramState), cfg, nil).AsType(mlx.DTypeFloat32)
 
 		var soloOuts []*mlx.Array
 		for r, n := range lengths {
 			br := &batch.Batch{InputIDs: ids[r], SeqOffsets: []int32{3}, SeqQueryLens: []int32{int32(n)}}
-			soloOuts = append(soloOuts, refs.Forward(hiddens[r], br, solo[r], cfg))
+			soloOuts = append(soloOuts, refs.Forward(hiddens[r], br, solo[r], cfg, nil))
 		}
 		want := mlx.Concatenate(soloOuts, 1).AsType(mlx.DTypeFloat32)
 		mlx.Eval(got, want)

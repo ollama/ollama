@@ -243,6 +243,20 @@ func postCompactionRequest(t *testing.T, server *httptest.Server, path, body str
 	return response.StatusCode, response.Header.Clone(), responseBody
 }
 
+func TestResponsesCompactRejectsInterruptedSummary(t *testing.T) {
+	local, _ := newCompactionTestServer(t, func(_ int, w http.ResponseWriter, _ *http.Request, _ []byte) {
+		// Even a parseable summary is incomplete if the response body was cut off.
+		body := summaryResponse(t, "Partial summary", nil)
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)+1))
+		_, _ = w.Write(body)
+	})
+	status, _, body := postCompactionRequest(t, local, "/v1/responses/compact", `{"model":"fixture:cloud","input":"hello"}`)
+	var got openai.ErrorResponse
+	if status != http.StatusBadGateway || json.Unmarshal(body, &got) != nil || got.Error.Code == nil || *got.Error.Code != "compaction_failed" {
+		t.Fatalf("expected a 502 compaction_failed response, got %d %s", status, body)
+	}
+}
+
 func TestResponsesCompactUsesOrdinarySelectedCloudModel(t *testing.T) {
 	local, capture := newCompactionTestServer(t, func(_ int, w http.ResponseWriter, _ *http.Request, _ []byte) {
 		w.Header().Set("Content-Type", "application/json")
@@ -348,7 +362,7 @@ func TestResponsesCompactionPreservesSelectedImageIntoNextTurn(t *testing.T) {
 	if err := json.Unmarshal(bodies[0], &summaryRequest); err != nil {
 		t.Fatal(err)
 	}
-	if len(summaryRequest.Input) != 2 {
+	if len(summaryRequest.Input) != 3 {
 		t.Fatalf("unexpected summary input: %s", bodies[0])
 	}
 	var blocks []struct {

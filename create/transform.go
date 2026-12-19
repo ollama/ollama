@@ -1,8 +1,11 @@
 package create
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/ollama/ollama/fs/safetensors"
 )
@@ -33,6 +36,16 @@ func applyByteTransform(ts TensorSpec, sources []*safetensors.TensorData) (*safe
 		}
 		return td, nil
 
+	case TransformUnitE8M0:
+		if len(ts.OutShape) != 2 || ts.OutShape[0] <= 0 || ts.OutShape[1] <= 0 || ts.OutDtype != "U8" {
+			return nil, fmt.Errorf("invalid MXFP8 scale shape %v", ts.OutShape)
+		}
+		n := int64(ts.OutShape[0]) * int64(ts.OutShape[1])
+		if n > 64<<20 {
+			return nil, fmt.Errorf("MXFP8 scale %s exceeds 64 MiB", ts.Name)
+		}
+		// E8M0 encodes 2^0 with the exponent bias 127.
+		return safetensors.NewTensorDataFromBytes(ts.Name, "U8", ts.OutShape, bytes.Repeat([]byte{127}, int(n))), nil
 	case TransformExpandE8M0:
 		if len(sources) != 1 || sources[0].Dtype != "F8_E8M0" || len(sources[0].Shape) != 2 ||
 			len(ts.OutShape) != 2 || ts.OutDtype != "U8" ||
@@ -56,11 +69,23 @@ func applyByteTransform(ts TensorSpec, sources []*safetensors.TensorData) (*safe
 		}
 		return safetensors.NewTensorDataFromBytes(ts.Name, "U8", ts.OutShape, out), nil
 
-	case TransformScalarF32:
+	case TransformScalarF32, transformFP8Multiplier:
 		if len(sources) != 1 {
-			return nil, fmt.Errorf("transform scalar_f32 expects 1 source, got %d", len(sources))
+			return nil, fmt.Errorf("transform %s expects 1 source, got %d", ts.Transform, len(sources))
 		}
-		return validateScalarFloat32TensorData(sources[0], ts.Name)
+		td, err := validateScalarFloat32TensorData(sources[0], ts.Name)
+		if err != nil || ts.Transform == TransformScalarF32 {
+			return td, err
+		}
+		var raw [4]byte
+		if _, err := io.ReadFull(td.Reader(), raw[:]); err != nil {
+			return nil, err
+		}
+		v := float64(math.Float32frombits(binary.LittleEndian.Uint32(raw[:])))
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("expected a finite FP8 weight multiplier, got %v", v)
+		}
+		return safetensors.NewTensorDataFromBytes(ts.Name, td.Dtype, td.Shape, raw[:]), nil
 
 	case TransformF32:
 		if len(sources) != 1 {
@@ -76,6 +101,12 @@ func applyByteTransform(ts TensorSpec, sources []*safetensors.TensorData) (*safe
 
 	case TransformStackExperts:
 		return stackExpertTensors(ts.Name, ts.OutDtype, ts.OutShape, sources)
+
+	case TransformGridE4M3:
+		return gridE4M3(ts, sources)
+
+	case TransformE8M0FromF32:
+		return e8m0FromF32(ts, sources)
 
 	default:
 		return nil, fmt.Errorf("transform %q requires the MLX writer path", ts.Transform)

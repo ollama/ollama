@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -568,7 +569,7 @@ type ResponsesReasoning struct {
 }
 
 type ResponsesTextFormat struct {
-	Type   string          `json:"type"`             // "text", "json_schema"
+	Type   string          `json:"type"`             // "text", "json_object", "json_schema"
 	Name   string          `json:"name,omitempty"`   // for json_schema
 	Schema json.RawMessage `json:"schema,omitempty"` // for json_schema
 	Strict *bool           `json:"strict,omitempty"` // for json_schema
@@ -593,6 +594,15 @@ type ResponsesTool struct {
 	// Responses API groups related tools by domain under a namespace tool
 	// whose nested tools array holds the real function definitions.
 	Tools []ResponsesTool `json:"tools,omitempty"`
+}
+
+// UnmarshalJSON preserves numbers in the parameter schema until convertTool
+// decodes it into api.ToolFunctionParameters.
+func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
+	type plain ResponsesTool
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode((*plain)(t))
 }
 
 type ResponsesRequest struct {
@@ -918,6 +928,8 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 	var format json.RawMessage
 	if r.Text != nil && r.Text.Format != nil {
 		switch r.Text.Format.Type {
+		case "json_object":
+			format = json.RawMessage(`"json"`)
 		case "json_schema":
 			if r.Text.Format.Schema != nil {
 				format = r.Text.Format.Schema
