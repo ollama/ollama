@@ -693,3 +693,50 @@ func TestTriggerImmediateCheck(t *testing.T) {
 		t.Fatalf("TriggerImmediateCheck did not cause additional check: initial=%d, final=%d", initialCount, finalCount)
 	}
 }
+
+func TestCheckForUpdateReportsFailures(t *testing.T) {
+	oldUpdateCheckURLBase := UpdateCheckURLBase
+	t.Cleanup(func() { UpdateCheckURLBase = oldUpdateCheckURLBase })
+
+	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
+	defer updater.Store.Close()
+
+	t.Run("up to date", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer server.Close()
+		UpdateCheckURLBase = server.URL + "/update.json"
+
+		available, _, err := updater.CheckForUpdate(t.Context())
+		if err != nil || available {
+			t.Fatalf("got available=%v err=%v, want no update and no error", available, err)
+		}
+	})
+
+	t.Run("server error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+		UpdateCheckURLBase = server.URL + "/update.json"
+
+		available, _, err := updater.CheckForUpdate(t.Context())
+		if err == nil || available {
+			t.Fatalf("got available=%v err=%v, want an error", available, err)
+		}
+		if available, _ := updater.checkForUpdate(t.Context()); available {
+			t.Fatal("background check should report no update when the check fails")
+		}
+	})
+
+	t.Run("unreachable", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		UpdateCheckURLBase = server.URL + "/update.json"
+		server.Close()
+
+		if _, _, err := updater.CheckForUpdate(t.Context()); err == nil {
+			t.Fatal("expected an error when the update server can't be reached")
+		}
+	})
+}
