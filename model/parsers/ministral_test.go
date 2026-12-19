@@ -303,6 +303,34 @@ func TestMinistralParserStreaming(t *testing.T) {
 			},
 		},
 		{
+			desc:  "whitespace after think end tag in its own chunk is trimmed",
+			think: true,
+			steps: []step{
+				{input: "my thoughts[/THINK]", wantEvents: []ministralEvent{
+					ministralEventThinking{thinking: "my thoughts"},
+				}},
+				{input: "\n\n", wantEvents: []ministralEvent{}},
+				{input: "response", wantEvents: []ministralEvent{
+					ministralEventContent{content: "response"},
+				}},
+			},
+		},
+		{
+			desc:  "only leading whitespace after think end tag is trimmed",
+			think: true,
+			steps: []step{
+				{input: "my thoughts[/THINK]\n", wantEvents: []ministralEvent{
+					ministralEventThinking{thinking: "my thoughts"},
+				}},
+				{input: "first\n", wantEvents: []ministralEvent{
+					ministralEventContent{content: "first"},
+				}},
+				{input: "second", wantEvents: []ministralEvent{
+					ministralEventContent{content: "\nsecond"},
+				}},
+			},
+		},
+		{
 			desc:  "non-breaking space after think end tag is trimmed",
 			think: true,
 			steps: []step{
