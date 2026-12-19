@@ -1606,8 +1606,20 @@ type llamaServerCompletionRequest struct {
 	Grammar         string          `json:"grammar,omitempty"`
 	JsonSchema      json.RawMessage `json:"json_schema,omitempty"`
 	NProbs          int             `json:"n_probs,omitempty"`
+	BackendSampling bool            `json:"backend_sampling,omitempty"`
 	PreservedTokens []string        `json:"preserved_tokens,omitempty"`
 	TimingsPerToken bool            `json:"timings_per_token,omitempty"`
+}
+
+// useBackendSampling reports whether a request should offload token sampling
+// to llama-server's GPU backend. Backend sampling avoids copying full-vocab
+// logits back to the host on every decode step, but is incompatible with
+// grammar/schema constraints, tool-call grammars, and pre-sampling logprobs.
+func (s *llamaServerRunner) useBackendSampling(hasGrammar, hasLogprobs bool) bool {
+	if hasGrammar || hasLogprobs {
+		return false
+	}
+	return len(s.gpus) > 0 && s.options.NumGPU != 0
 }
 
 // schemaGrammars caches the grammars llama-server derives from JSON schemas,
@@ -1887,6 +1899,8 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		}
 		lsReq.Grammar = thinkingGrammar(req.ThinkingClose, lsReq.Grammar)
 	}
+
+	lsReq.BackendSampling = s.useBackendSampling(lsReq.Grammar != "" || lsReq.JsonSchema != nil, req.Logprobs)
 
 	// Convert media: replace Ollama's stable [img-N] markers with the per-process
 	// llama-server media marker and package the matching payloads as base64.
@@ -2491,10 +2505,15 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 	if kwargs := llamaServerChatTemplateKwargs(req.Think); kwargs != nil {
 		body["chat_template_kwargs"] = kwargs
 	}
-	if format, err := llamaServerChatResponseFormat(req.Format); err != nil {
+	format, err := llamaServerChatResponseFormat(req.Format)
+	if err != nil {
 		return nil, err
-	} else if format != nil {
+	}
+	if format != nil {
 		body["response_format"] = format
+	}
+	if s.useBackendSampling(len(req.Tools) > 0 || format != nil, req.Logprobs) {
+		body["backend_sampling"] = true
 	}
 
 	return body, nil

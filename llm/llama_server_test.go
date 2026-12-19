@@ -4380,3 +4380,185 @@ func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestLlamaServerBackendSampling(t *testing.T) {
+	var completionBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/completion":
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("reading completion request body: %v", err)
+				return
+			}
+			if err := json.Unmarshal(body, &completionBody); err != nil {
+				t.Errorf("invalid completion request body %q: %v", body, err)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"content":"","stop":true}`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	parts := strings.Split(srv.URL, ":")
+	var portInt int
+	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
+
+	gpuDevices := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}
+
+	t.Run("completion", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			gpus   []ml.DeviceInfo
+			numGPU int
+			req    CompletionRequest
+			want   bool
+		}{
+			{
+				name:   "gpu default enabled",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    CompletionRequest{Prompt: "hello"},
+				want:   true,
+			},
+			{
+				name:   "cpu only no gpus",
+				gpus:   nil,
+				numGPU: -1,
+				req:    CompletionRequest{Prompt: "hello"},
+				want:   false,
+			},
+			{
+				name:   "cpu only num_gpu zero",
+				gpus:   gpuDevices,
+				numGPU: 0,
+				req:    CompletionRequest{Prompt: "hello"},
+				want:   false,
+			},
+			{
+				name:   "json format disables",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    CompletionRequest{Prompt: "hello", Format: json.RawMessage(`"json"`)},
+				want:   false,
+			},
+			{
+				name:   "json schema disables",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    CompletionRequest{Prompt: "hello", Format: json.RawMessage(`{"type":"object"}`)},
+				want:   false,
+			},
+			{
+				name:   "logprobs disables",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    CompletionRequest{Prompt: "hello", Logprobs: true, TopLogprobs: 3},
+				want:   false,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				runner := &llamaServerRunner{
+					port:    portInt,
+					cmd:     fakeRunningCmd(),
+					sem:     semaphore.NewWeighted(1),
+					gpus:    tt.gpus,
+					options: api.Options{Runner: api.Runner{NumCtx: 2048, NumGPU: tt.numGPU}},
+				}
+				completionBody = nil
+				if err := runner.Completion(t.Context(), tt.req, func(CompletionResponse) {}); err != nil {
+					t.Fatalf("Completion error: %v", err)
+				}
+				got, _ := completionBody["backend_sampling"].(bool)
+				if got != tt.want {
+					t.Errorf("completion backend_sampling = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("chat", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			gpus   []ml.DeviceInfo
+			numGPU int
+			req    ChatRequest
+			want   bool
+		}{
+			{
+				name:   "gpu default enabled",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    ChatRequest{},
+				want:   true,
+			},
+			{
+				name:   "cpu only no gpus",
+				gpus:   nil,
+				numGPU: -1,
+				req:    ChatRequest{},
+				want:   false,
+			},
+			{
+				name:   "cpu only num_gpu zero",
+				gpus:   gpuDevices,
+				numGPU: 0,
+				req:    ChatRequest{},
+				want:   false,
+			},
+			{
+				name:   "tools disables",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    ChatRequest{Tools: api.Tools{{Type: "function"}}},
+				want:   false,
+			},
+			{
+				name:   "json format disables",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    ChatRequest{Format: json.RawMessage(`"json"`)},
+				want:   false,
+			},
+			{
+				name:   "json schema disables",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    ChatRequest{Format: json.RawMessage(`{"type":"object"}`)},
+				want:   false,
+			},
+			{
+				name:   "logprobs disables",
+				gpus:   gpuDevices,
+				numGPU: -1,
+				req:    ChatRequest{Logprobs: true, TopLogprobs: 3},
+				want:   false,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				runner := &llamaServerRunner{
+					gpus:    tt.gpus,
+					options: api.Options{Runner: api.Runner{NumCtx: 2048, NumGPU: tt.numGPU}},
+				}
+				body, err := runner.llamaServerChatRequest(tt.req, true)
+				if err != nil {
+					t.Fatalf("llamaServerChatRequest error: %v", err)
+				}
+				got, _ := body["backend_sampling"].(bool)
+				if got != tt.want {
+					t.Errorf("chat backend_sampling = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	})
+}
