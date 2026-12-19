@@ -258,10 +258,12 @@ func (p *FunctionGemmaParser) splitArguments(argsStr string) []string {
 
 // parseValue parses a single value from the FunctionGemma format
 func (p *FunctionGemmaParser) parseValue(value string) any {
-	// Check for escaped string
-	if strings.HasPrefix(value, "<escape>") && strings.HasSuffix(value, "<escape>") {
+	// Check for escaped string. A lone <escape> is both prefix and suffix, so
+	// require room for two tags before slicing.
+	const escapeTag = "<escape>"
+	if len(value) >= 2*len(escapeTag) && strings.HasPrefix(value, escapeTag) && strings.HasSuffix(value, escapeTag) {
 		// Remove the escape tags
-		return value[8 : len(value)-8]
+		return value[len(escapeTag) : len(value)-len(escapeTag)]
 	}
 
 	// Check for boolean
