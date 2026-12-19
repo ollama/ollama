@@ -144,7 +144,10 @@ func TestResponsesStreamCreatedAtChanges(t *testing.T) {
 
 func TestResponsesStreamToolCall(t *testing.T) {
 	scenario := New("tool", Stop, ToolCall)
-	const arguments = `{"location":"City 1"}`
+	scenario.Segments[0].Call.Function.Arguments.Set("id", json.Number("9007199254740993"))
+	const beginning = `{"location":"City 1",`
+	const end = `"id":9007199254740993}`
+	const arguments = beginning + end
 	toolCall := func(args string) m {
 		return m{"id": "fc_1", "type": "function_call", "name": "get_weather", "arguments": args}
 	}
@@ -154,8 +157,10 @@ func TestResponsesStreamToolCall(t *testing.T) {
 		omitAddedIndex bool
 		wantError      string
 	}{
-		{name: "split arguments", deltas: []string{`{"location":`, `"City 1"}`}},
-		{name: "incorrect arguments", deltas: []string{`{"location":"City 2"}`}, wantError: "streamed deltas: tool call"},
+		{name: "split arguments", deltas: []string{beginning, end}},
+		{name: "incorrect arguments", deltas: []string{`{"location":"City 2",` + end}, wantError: "streamed deltas: tool call"},
+		{name: "rounded argument", deltas: []string{beginning + `"id":9007199254740992}`}, wantError: "streamed deltas: tool call"},
+		{name: "trailing JSON", deltas: []string{arguments + ` {}`}, wantError: "are not JSON"},
 		{name: "missing index", deltas: []string{arguments}, omitAddedIndex: true, wantError: "missing or invalid output_index"},
 	}
 	for _, tt := range tests {
