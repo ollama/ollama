@@ -130,19 +130,9 @@ type Tensors struct {
 	size  uint64
 }
 
-// Items returns all tensors, or tensors whose names start with prefix.
-func (t Tensors) Items(prefix ...string) []TensorInfo {
-	if len(prefix) == 0 {
-		return cloneTensorInfos(t.items)
-	}
-
-	var items []TensorInfo
-	for _, tensor := range t.items {
-		if strings.HasPrefix(tensor.Name, prefix[0]) {
-			items = append(items, cloneTensorInfo(tensor))
-		}
-	}
-	return items
+// Items returns all tensors, or tensors whose names start with any supplied prefix.
+func (t Tensors) Items(prefixes ...string) []TensorInfo {
+	return selectTensorInfos(t.items, prefixes)
 }
 
 // Size returns the total tensor data size. When prefixes are supplied, each
@@ -164,7 +154,20 @@ func (t Tensors) Size(prefixes ...string) uint64 {
 	return size
 }
 
-func cloneTensorInfos(tensors []TensorInfo) []TensorInfo {
+func selectTensorInfos(tensors []TensorInfo, prefixes []string) []TensorInfo {
+	if len(prefixes) > 0 {
+		var selected []TensorInfo
+		for _, tensor := range tensors {
+			for _, prefix := range prefixes {
+				if strings.HasPrefix(tensor.Name, prefix) {
+					selected = append(selected, cloneTensorInfo(tensor))
+					break
+				}
+			}
+		}
+		return selected
+	}
+
 	cloned := make([]TensorInfo, len(tensors))
 	for i, tensor := range tensors {
 		cloned[i] = cloneTensorInfo(tensor)
