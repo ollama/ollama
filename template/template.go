@@ -119,7 +119,7 @@ var response = parse.ActionNode{
 
 var funcs = template.FuncMap{
 	"json": func(v any) string {
-		b, _ := json.Marshal(v)
+		b, _ := marshalJSON(v)
 		return string(b)
 	},
 	"currentDate": func(args ...string) string {
@@ -377,7 +377,7 @@ func collate(msgs []api.Message) (string, []*api.Message) {
 type templateTools []templateTool
 
 func (t templateTools) String() string {
-	bts, _ := json.Marshal(t)
+	bts, _ := marshalJSON(t)
 	return string(bts)
 }
 
@@ -388,7 +388,7 @@ func (t templateArgs) String() string {
 	if t == nil {
 		return "{}"
 	}
-	bts, _ := json.Marshal(t)
+	bts, _ := marshalJSON(t)
 	return string(bts)
 }
 
@@ -399,12 +399,12 @@ func (t templateProperties) String() string {
 	if t == nil {
 		return "{}"
 	}
-	bts, _ := json.Marshal(t)
+	bts, _ := marshalJSON(t)
 	return string(bts)
 }
 
 func (t templateTool) String() string {
-	bts, _ := json.Marshal(t)
+	bts, _ := marshalJSON(t)
 	return string(bts)
 }
 
