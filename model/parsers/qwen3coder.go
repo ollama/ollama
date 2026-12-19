@@ -88,9 +88,11 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 			if err != nil {
 				// A request without tools asked for text, so a call we can't
 				// parse (such as a fine-tune's JSON call) goes back exactly as
-				// the model wrote it. With tools, a client could mistake that
-				// text for the final answer, so it stays an error.
-				if len(p.tools) == 0 {
+				// the model wrote it. Text that only mentions the tags, with no
+				// function name, is content even when tools are offered. With
+				// tools, a malformed function call stays an error so a client
+				// can't mistake it for the final answer.
+				if len(p.tools) == 0 || (!strings.Contains(event.raw, "<function=") && !strings.HasPrefix(strings.TrimSpace(event.raw), "{")) {
 					slog.Debug("qwen tool call not parsed, returning it as content", "error", err)
 					sb.WriteString(event.spaceBefore + toolOpenTag + event.raw + toolCloseTag + event.spaceAfter)
 					continue
@@ -467,7 +469,18 @@ func transformToXML(raw string) string {
 		case strings.HasPrefix(tag, "<parameter"):
 			parameterDepth++
 		case tag == "</parameter>" && parameterDepth > 0:
-			parameterDepth--
+			after := strings.TrimLeftFunc(transformed[loc[1]:], unicode.IsSpace)
+			real := after == "" || strings.HasPrefix(after, "<parameter")
+			if strings.HasPrefix(after, "</function>") {
+				real = strings.TrimSpace(after[len("</function>"):]) == ""
+			}
+			if real {
+				parameterDepth--
+			} else {
+				escapeTextNode(&out, tag)
+				lastIdx = loc[1]
+				continue
+			}
 		}
 		// Only a function-level close ends the call. A parameter can contain
 		// this literal text, but still needs its own closing tag.

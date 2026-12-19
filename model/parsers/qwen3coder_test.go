@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -398,6 +399,17 @@ func TestQwenToolParser(t *testing.T) {
 			}},
 		},
 		{
+			name: "literal parameter close tag in string parameter",
+			tools: []api.Tool{tool("write", map[string]api.ToolProperty{
+				"content": {Type: api.PropertyType{"string"}},
+			})},
+			rawToolCall: `<function=write><parameter=content>a </parameter> b c</parameter></function>`,
+			wantToolCall: api.ToolCall{Function: api.ToolCallFunction{
+				Name:      "write",
+				Arguments: testArgs(map[string]any{"content": `a </parameter> b c`}),
+			}},
+		},
+		{
 			name:  "simple tool call",
 			tools: []api.Tool{},
 			rawToolCall: `<function=get_current_temperature>
@@ -601,6 +613,80 @@ func TestTrailingWhitespaceLenUnicode(t *testing.T) {
 		got := trailingWhitespaceLen(tc.input)
 		if got != tc.want {
 			t.Errorf("%s: trailingWhitespaceLen(%q) = %d, want %d", tc.name, tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestQwen3CoderParserToolMarkupInText(t *testing.T) {
+	tools := []api.Tool{tool("echo", map[string]api.ToolProperty{
+		"text": {Type: api.PropertyType{"string"}},
+	})}
+	cases := []struct {
+		name        string
+		input       string
+		wantContent string
+		wantCalls   []api.ToolCall
+	}{
+		{
+			name:        "tool tag mentioned in content",
+			input:       "Plan. The <tool_call> tag opens a call and </tool_call> closes it.",
+			wantContent: "Plan. The <tool_call> tag opens a call and </tool_call> closes it.",
+		},
+		{
+			name:  "parameter close tag in parameter value",
+			input: `<tool_call><function=echo><parameter=text>a </parameter> b</parameter></function></tool_call>`,
+			wantCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "echo",
+				Arguments: testArgs(map[string]any{"text": "a </parameter> b"}),
+			}}},
+		},
+		{
+			name:  "function close tag in parameter value",
+			input: `<tool_call><function=echo><parameter=text>a </function> b</parameter></function></tool_call>`,
+			wantCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "echo",
+				Arguments: testArgs(map[string]any{"text": "a </function> b"}),
+			}}},
+		},
+		{
+			name:        "tool tags mentioned in content before a call",
+			input:       "The <tool_call> tag ends with </tool_call>. <tool_call><function=echo><parameter=text>hi</parameter></function></tool_call>",
+			wantContent: "The <tool_call> tag ends with </tool_call>.",
+			wantCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "echo",
+				Arguments: testArgs(map[string]any{"text": "hi"}),
+			}}},
+		},
+	}
+	for _, tc := range cases {
+		for _, chunkSize := range []int{1, 4, len(tc.input)} {
+			t.Run(fmt.Sprintf("%s/chunk_%d", tc.name, chunkSize), func(t *testing.T) {
+				parser := Qwen3CoderParser{}
+				parser.Init(tools, nil, &api.ThinkValue{Value: false})
+
+				var content string
+				var calls []api.ToolCall
+				for i := 0; i < len(tc.input); i += chunkSize {
+					end := min(i+chunkSize, len(tc.input))
+					c, _, next, err := parser.Add(tc.input[i:end], end == len(tc.input))
+					if err != nil {
+						t.Fatalf("Add(%q) error: %v", tc.input[i:end], err)
+					}
+					content += c
+					calls = append(calls, next...)
+				}
+				if content != tc.wantContent {
+					t.Errorf("content = %q, want %q", content, tc.wantContent)
+				}
+				if len(calls) != len(tc.wantCalls) {
+					t.Fatalf("calls = %#v, want %#v", calls, tc.wantCalls)
+				}
+				for i := range calls {
+					if !toolCallEqual(calls[i], tc.wantCalls[i]) {
+						t.Errorf("call %d = %#v, want %#v", i, calls[i], tc.wantCalls[i])
+					}
+				}
+			})
 		}
 	}
 }
