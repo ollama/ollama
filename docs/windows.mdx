@@ -71,6 +71,18 @@ the explorer window by hitting `<Ctrl>+R` and type in:
 - `explorer %HOMEPATH%\.ollama` contains models and configuration
 - `explorer %TEMP%` contains temporary executable files in one or more `ollama*` directories
 
+### Garbled characters when redirecting output in Windows PowerShell
+
+Ollama writes its output as UTF-8. Windows PowerShell 5.1 decodes the output of
+programs it redirects (for example `ollama run llama3.2 "..." > out.txt`) using
+the console code page, so characters like `–`, `’` or `é` show up as `ΓÇô`,
+`ΓÇÖ` or `├⌐` in the file. Use PowerShell 7, which keeps the output as it is, or
+tell Windows PowerShell to read UTF-8 before redirecting:
+
+```powershell
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+```
+
 ## Uninstall
 
 The Ollama Windows installer registers an Uninstaller application. Under `Add or remove programs` in Windows Settings, you can uninstall Ollama.
