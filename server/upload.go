@@ -290,7 +290,7 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 		fallthrough
 	case resp.StatusCode >= http.StatusBadRequest:
 		w.Rollback()
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxRegistryErrorSize))
 		if err != nil {
 			return err
 		}
