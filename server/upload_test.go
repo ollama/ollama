@@ -17,7 +17,7 @@ import (
 	"github.com/ollama/ollama/manifest"
 )
 
-func TestUploadRetriesAcceptedPart(t *testing.T) {
+func TestUploadDoesNotRetryAcceptedPart(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
 	data := []byte("the quick brown fox jumps over the lazy dog")
@@ -57,9 +57,12 @@ func TestUploadRetriesAcceptedPart(t *testing.T) {
 			http.Error(w, "blob upload invalid", http.StatusNotFound)
 		case http.MethodGet:
 			w.Header().Set("Range", fmt.Sprintf("0-%d", len(data)-1))
-			w.Header().Set("Location", "http://"+r.Host+"/v2/test/model/blobs/uploads/session")
+			w.Header().Set("Location", "/v2/test/model/blobs/uploads/resumed")
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodPut:
+			if r.URL.Path != "/v2/test/model/blobs/uploads/resumed" {
+				t.Errorf("commit path = %q", r.URL.Path)
+			}
 			mu.Lock()
 			etag = r.URL.Query().Get("etag")
 			mu.Unlock()
@@ -102,12 +105,47 @@ func TestUploadRetriesAcceptedPart(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if patches != 2 {
-		t.Fatalf("patches = %d, want 2", patches)
+	if patches != 1 {
+		t.Fatalf("patches = %d, want 1", patches)
+	}
+	if got := upload.Completed.Load(); got != int64(len(data)) {
+		t.Fatalf("completed = %d, want %d", got, len(data))
 	}
 	partHash := md5.Sum(data)
 	commitHash := md5.Sum(partHash[:])
 	if want := fmt.Sprintf("%x-1", commitHash); etag != want {
 		t.Fatalf("etag = %q, want %q", etag, want)
+	}
+}
+
+func TestPartAcceptedRequiresCompleteRange(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "blob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteString("abcd"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Range", r.URL.Query().Get("range"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	upload := &blobUpload{file: file}
+	part := &blobUploadPart{Offset: 2, Size: 2}
+	for _, value := range []string{"", "0-2", "3-3", "bad-3"} {
+		u, err := url.Parse(srv.URL + "?range=" + url.QueryEscape(value))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := upload.partAccepted(context.Background(), u, part, &registryOptions{}); ok {
+			t.Errorf("unexpected acceptance for Range %q", value)
+		}
+	}
+	if part.Hash != nil || upload.Completed.Load() != 0 {
+		t.Fatal("unconfirmed part changed upload progress")
 	}
 }

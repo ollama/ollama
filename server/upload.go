@@ -320,17 +320,17 @@ func (b *blobUpload) partAccepted(ctx context.Context, requestURL *url.URL, part
 	io.Copy(io.Discard, resp.Body)
 
 	value := strings.TrimPrefix(strings.TrimSpace(resp.Header.Get("Range")), "bytes=")
-	_, end, ok := strings.Cut(value, "-")
-	if !ok {
+	start, end, ok := strings.Cut(value, "-")
+	if !ok || strings.TrimSpace(start) != "0" {
 		return nil, false
 	}
 	last, err := strconv.ParseInt(strings.TrimSpace(end), 10, 64)
-	if err != nil || last+1 < part.Offset+part.Size {
+	if err != nil || last < part.Offset+part.Size-1 {
 		return nil, false
 	}
 
 	h := md5.New()
-	if _, err := io.Copy(h, io.NewSectionReader(b.file, part.Offset, part.Size)); err != nil {
+	if _, err := io.CopyN(h, io.NewSectionReader(b.file, part.Offset, part.Size), part.Size); err != nil {
 		return nil, false
 	}
 	part.Hash = h
@@ -338,7 +338,7 @@ func (b *blobUpload) partAccepted(ctx context.Context, requestURL *url.URL, part
 
 	for _, key := range []string{"Docker-Upload-Location", "Location"} {
 		if location := resp.Header.Get(key); location != "" {
-			if next, err := url.Parse(location); err == nil {
+			if next, err := requestURL.Parse(location); err == nil {
 				return next, true
 			}
 		}
