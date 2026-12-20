@@ -847,27 +847,21 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 	var layers []manifest.Layer
 	hasSplitGGUF := false
 	for _, layer := range baseLayers {
-		// Rewrite the legacy Llama 3 tokenizer metadata before the layer is
-		// recorded so the manifest references the rewritten blob. A split GGUF
-		// spans several layers, so leave it to the runtime compatibility path.
-		if layer.GGUF != nil && len(layer.splitLayers) == 0 {
-			switch layer.MediaType {
-			case "application/vnd.ollama.image.model", manifest.MediaTypeImageDraft:
-				rewritten, changed, err := compatmigrate.RewriteLlama3MetadataLayer(layer.Layer)
-				if err != nil {
-					return err
-				}
-				if changed {
-					layer.Layer = rewritten
-				}
-			}
-		}
-
 		if len(layer.splitLayers) > 0 {
 			hasSplitGGUF = true
 			layers = append(layers, layer.splitLayers...)
 		} else {
-			layers = append(layers, layer.Layer)
+			record := layer.Layer
+			if layer.GGUF != nil && (layer.MediaType == "application/vnd.ollama.image.model" || layer.MediaType == manifest.MediaTypeImageDraft) {
+				rewritten, changed, err := compatmigrate.RewriteLlama3MetadataLayer(record)
+				if err != nil {
+					return err
+				}
+				if changed {
+					record = rewritten
+				}
+			}
+			layers = append(layers, record)
 		}
 
 		if layer.GGUF != nil {

@@ -371,8 +371,6 @@ func TestCreateModelInfersGGUFFileTypesWithoutRewrite(t *testing.T) {
 func TestCreateModelRecordsRewrittenLlama3Metadata(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
-	// A legacy Llama 3 tokenizer: <|eot_id|> is present, but the EOS token is
-	// still <|end_of_text|> and the pre-tokenizer is the default.
 	tokens := make([]string, 128010)
 	tokens[128006] = "<|start_header_id|>"
 	tokens[128009] = "<|eot_id|>"
@@ -402,6 +400,10 @@ func TestCreateModelRecordsRewrittenLlama3Metadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if got := baseLayers[0].Digest; got != digest {
+		t.Fatalf("base layer digest = %q, want original digest %q", got, digest)
+	}
+
 	created, err := GetModel(name.String())
 	if err != nil {
 		t.Fatal(err)
@@ -410,8 +412,10 @@ func TestCreateModelRecordsRewrittenLlama3Metadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := kv.KeyValue("tokenizer.ggml.eos_token_id").Uint(); got != 128009 {
-		t.Fatalf("eos token id = %d, want 128009", got)
+	for _, key := range []string{"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"} {
+		if got := kv.KeyValue(key).Uint(); got != 128009 {
+			t.Fatalf("%s = %d, want 128009", key, got)
+		}
 	}
 	if got := kv.KeyValue("tokenizer.ggml.pre").String(); got != "llama-bpe" {
 		t.Fatalf("pre-tokenizer = %q, want llama-bpe", got)
