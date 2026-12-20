@@ -23,6 +23,11 @@ func TestHumanNumber(t *testing.T) {
 		{2800000000, "2.8B"},
 		{2850000000, "2.9B"},
 		{1000000000000, "1000B"},
+		// values that round up to the next unit
+		{999499, "999K"},
+		{999500, "1M"},
+		{999999, "1M"},
+		{999999999, "1B"},
 	}
 
 	for _, tc := range testCases {
