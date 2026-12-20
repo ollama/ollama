@@ -1108,6 +1108,9 @@ func NewLlamaServerRunner(
 		serverEnvs[k] = v
 	}
 	serverEnvs["LLAMA_MEDIA_MARKER"] = mediaMarker
+	if runtime.GOOS == "linux" {
+		configureROCmGraphs(serverEnvs, gpus, f.KV(), opts.NumGPU)
+	}
 
 	launch := llamaServerLaunchConfig{
 		modelPath:    splitModel.modelPath,
@@ -1155,6 +1158,27 @@ func NewLlamaServerRunner(
 	}
 
 	return s, nil
+}
+
+// Gemma 4 31B can crash during generation with HIP graphs on gfx1150 (#20691).
+// The switch affects every GPU in the process, so limit it to single-GPU runs.
+func configureROCmGraphs(env map[string]string, gpus []ml.DeviceInfo, kv *gguf.Metadata, numGPU int) {
+	if numGPU == 0 || len(gpus) != 1 || gpus[0].Library != "ROCm" || gpus[0].GFXTarget != "gfx1150" {
+		return
+	}
+	if kv.Architecture() != "gemma4" || kv.BlockCount() != 60 || kv.EmbeddingLength() != 5376 {
+		return
+	}
+
+	// llama.cpp also uses this CUDA variable for HIP and checks presence only.
+	const key = "GGML_CUDA_DISABLE_GRAPHS"
+	if _, ok := env[key]; ok {
+		return
+	}
+	if _, ok := os.LookupEnv(key); !ok {
+		env[key] = "1"
+		slog.Debug("disabling HIP graphs for Gemma 4 31B on gfx1150")
+	}
 }
 
 func cloneStringMap(src map[string]string) map[string]string {

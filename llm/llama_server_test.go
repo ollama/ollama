@@ -1411,6 +1411,71 @@ func TestLlamaServerPreservedTokens(t *testing.T) {
 	}
 }
 
+func TestROCmGraphEnv(t *testing.T) {
+	const key = "GGML_CUDA_DISABLE_GRAPHS"
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+
+	model := func(arch string, blocks, width uint32) *gguf.Metadata {
+		return loadTestGGUF(t, gguftest.KV{
+			"general.architecture":     arch,
+			arch + ".block_count":      blocks,
+			arch + ".embedding_length": width,
+		}).KV()
+	}
+	gemma := model("gemma4", 60, 5376)
+	amd := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm"}, GFXTarget: "gfx1150"}
+	other := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm"}, GFXTarget: "gfx1151"}
+	vulkan := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Vulkan"}, GFXTarget: "gfx1150"}
+	for _, tt := range []struct {
+		name    string
+		gpus    []ml.DeviceInfo
+		kv      *gguf.Metadata
+		numGPU  int
+		disable bool
+	}{
+		{"auto", []ml.DeviceInfo{amd}, gemma, -1, true},
+		{"partial offload", []ml.DeviceInfo{amd}, gemma, 12, true},
+		{"CPU only", []ml.DeviceInfo{amd}, gemma, 0, false},
+		{"no devices", nil, gemma, -1, false},
+		{"multiple devices", []ml.DeviceInfo{amd, other}, gemma, -1, false},
+		{"other target", []ml.DeviceInfo{other}, gemma, -1, false},
+		{"other backend", []ml.DeviceInfo{vulkan}, gemma, -1, false},
+		{"other architecture", []ml.DeviceInfo{amd}, model("llama", 60, 5376), -1, false},
+		{"other depth", []ml.DeviceInfo{amd}, model("gemma4", 48, 5376), -1, false},
+		{"other width", []ml.DeviceInfo{amd}, model("gemma4", 60, 2560), -1, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{}
+			configureROCmGraphs(env, tt.gpus, tt.kv, tt.numGPU)
+			if value, ok := env[key]; ok != tt.disable || (ok && value != "1") {
+				t.Fatalf("%s = %q (present %v), want disabled %v", key, value, ok, tt.disable)
+			}
+			if _, ok := os.LookupEnv(key); ok {
+				t.Fatal("changed parent environment")
+			}
+		})
+	}
+
+	t.Run("device override", func(t *testing.T) {
+		env := map[string]string{key: "0"}
+		configureROCmGraphs(env, []ml.DeviceInfo{amd}, gemma, -1)
+		if env[key] != "0" {
+			t.Fatal("overwrote device setting")
+		}
+	})
+	t.Run("inherited setting", func(t *testing.T) {
+		t.Setenv(key, "")
+		env := map[string]string{}
+		configureROCmGraphs(env, []ml.DeviceInfo{amd}, gemma, -1)
+		if _, ok := env[key]; ok {
+			t.Fatal("overwrote inherited setting")
+		}
+	})
+}
+
 func TestSetupLlamaServerCommandEnv(t *testing.T) {
 	exeDir := t.TempDir()
 	exe := filepath.Join(exeDir, "llama-server")
