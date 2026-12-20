@@ -1432,15 +1432,15 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 }
 
 func normalize(vec []float32) ([]float32, error) {
-	var sum float32
+	var sum float64
 	for _, v := range vec {
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 			return nil, errors.New("embedding contains NaN or Inf values")
 		}
-		sum += v * v
+		sum += float64(v) * float64(v)
 	}
 
-	norm := float32(1.0 / max(math.Sqrt(float64(sum)), 1e-12))
+	norm := float32(1.0 / max(math.Sqrt(sum), 1e-12))
 	for i := range vec {
 		vec[i] *= norm
 	}
