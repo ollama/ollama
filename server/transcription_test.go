@@ -174,6 +174,9 @@ func TestNeedsSpace(t *testing.T) {
 		want       bool
 	}{
 		{"hello", "world", true},
+		{"hello", ", world", false},
+		{"hello ", "world", false},
+		{"hello", " world", false},
 		{"我每天早上喝咖啡。", "然後去上班", false},
 		{"今日は", "いい天気", false},
 		{"hello.", "然後", true},
@@ -485,6 +488,24 @@ func TestTranscriptionStreams(t *testing.T) {
 		`data: {"text":"part1 part2","type":"transcript.text.done"}` + "\n\n"
 	if w.Body.String() != want {
 		t.Fatalf("got %q, want %q", w.Body, want)
+	}
+}
+
+func TestTranscriptionJoinsPunctuationAcrossClips(t *testing.T) {
+	for _, stream := range []string{"false", "true"} {
+		t.Run(stream, func(t *testing.T) {
+			s, _ := audioTestServer(t, "lfm3-audio", true, func(n int, _ string) string {
+				if n == 1 {
+					return "hello"
+				}
+				return ", world"
+			})
+			w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions",
+				map[string]string{"model": "speech-test", "stream": stream}, testSpeech(40, 16000)))
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `hello, world`) {
+				t.Fatalf("status %d, body %q", w.Code, w.Body.String())
+			}
+		})
 	}
 }
 

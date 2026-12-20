@@ -359,6 +359,9 @@ func (w *audioTextWriter) event(v any) error {
 func needsSpace(prev, next string) bool {
 	last, _ := utf8.DecodeLastRuneInString(prev)
 	first, _ := utf8.DecodeRuneInString(next)
+	if unicode.IsSpace(last) || unicode.IsSpace(first) || strings.ContainsRune(",.!?;:%", first) || unicode.In(first, unicode.Pe, unicode.Pf) {
+		return false
+	}
 	return !unspacedScript(last) || !unspacedScript(first)
 }
 
