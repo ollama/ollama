@@ -265,7 +265,15 @@ func RemoveNamed(n model.Name) ([]string, error) {
 
 	candidates, err := ReferencedBlobDigestsForName(n)
 	if err != nil {
-		return nil, err
+		if os.IsNotExist(err) {
+			return nil, err
+		}
+		// A corrupt manifest cannot list its blobs. Remove the named paths so
+		// delete can clear them, but skip pruning because ownership is unknown.
+		if err := removeNamedManifestPaths(n); err != nil {
+			return nil, err
+		}
+		return nil, nil
 	}
 
 	if err := removeNamedManifestPaths(n); err != nil {
@@ -443,14 +451,12 @@ func retainedBlobDigestsLocked() (map[string]struct{}, error) {
 	for n, ref := range refs {
 		data, _, digest, err := readVerifiedManifestLocked(ref.path, ref.root)
 		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
+			return nil, fmt.Errorf("%s %w", n, err)
 		}
 
 		digests, err := referencedBlobDigestsForData(digest, data)
 		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
+			return nil, fmt.Errorf("%s %w", n, err)
 		}
 
 		for _, digest := range digests {
@@ -1235,6 +1241,10 @@ func WriteLegacyManifestData(name model.Name, data []byte) error {
 		temp.Close()
 		return err
 	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
 	if err := temp.Close(); err != nil {
 		return err
 	}
@@ -1311,6 +1321,10 @@ func writeManifestBlob(data []byte) (string, error) {
 		temp.Close()
 		return "", err
 	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return "", err
+	}
 	if err := temp.Close(); err != nil {
 		return "", err
 	}
@@ -1325,7 +1339,7 @@ func writeManifestBlob(data []byte) (string, error) {
 		return "", err
 	}
 
-	return digest, nil
+	return digest, SyncDir(filepath.Dir(blobPath))
 }
 
 func copyManifestFile(src, dst string) error {
@@ -1343,6 +1357,10 @@ func copyManifestFile(src, dst string) error {
 	defer os.Remove(tempName)
 
 	if _, err := io.Copy(temp, in); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
 		temp.Close()
 		return err
 	}
@@ -1375,7 +1393,7 @@ func tempManifestPath(dir string) (string, error) {
 
 func replaceManifestPath(tempName, dst string) error {
 	if err := os.Rename(tempName, dst); err == nil {
-		return nil
+		return SyncDir(filepath.Dir(dst))
 	} else if runtime.GOOS != "windows" {
 		return err
 	}
@@ -1387,7 +1405,10 @@ func replaceManifestPath(tempName, dst string) error {
 		return err
 	}
 
-	return os.Rename(tempName, dst)
+	if err := os.Rename(tempName, dst); err != nil {
+		return err
+	}
+	return SyncDir(filepath.Dir(dst))
 }
 
 // OpenVerifiedManifest opens a named manifest path rooted under root. Symlinks must resolve to a
