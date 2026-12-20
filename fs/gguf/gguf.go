@@ -236,8 +236,6 @@ func read[T any](f *File) (t T, err error) {
 	return t, err
 }
 
-// readLength reads a length or dimension field. GGUF v1 stored these as
-// 32-bit values; v2 and later use 64-bit values.
 func readLength(f *File) (uint64, error) {
 	if f.Version == 1 {
 		n, err := read[uint32](f)

@@ -36,7 +36,7 @@ func TestReadFileMetadataRejectsMalformedValues(t *testing.T) {
 				writeInternalRaw(t, &b, uint32(1))
 				writeInternalRaw(t, &b, uint32(0))
 				writeInternalRaw(t, &b, uint32(1))
-				writeInternalRaw(t, &b, uint64(0))
+				writeInternalRaw(t, &b, uint32(0))
 				return b.Bytes()
 			},
 			want: "version 1 string has zero length",
@@ -84,7 +84,7 @@ func TestReadArrayRejectsOversizedCollectedArray(t *testing.T) {
 
 func TestReadArrayRejectsSkippedVersion1StringWithoutTerminator(t *testing.T) {
 	var b bytes.Buffer
-	writeInternalRaw(t, &b, uint64(4))
+	writeInternalRaw(t, &b, uint32(4))
 	b.WriteString("nope")
 
 	f := testFile(b.Bytes())
@@ -163,6 +163,7 @@ func TestReadFileMetadataLegacyEncoding(t *testing.T) {
 		byteOrder binary.ByteOrder
 	}{
 		{name: "version_1", version: 1, byteOrder: binary.LittleEndian},
+		{name: "version_2", version: 2, byteOrder: binary.LittleEndian},
 		{name: "big_endian", version: 3, byteOrder: binary.BigEndian},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -206,34 +207,21 @@ func writeEncodedGGUF(t *testing.T, version uint32, byteOrder binary.ByteOrder) 
 		b.WriteString("GGUF")
 	}
 	writeEncodedValue(t, &b, byteOrder, version)
-	if version == 1 {
-		writeEncodedValue(t, &b, byteOrder, uint32(1))
-		writeEncodedValue(t, &b, byteOrder, uint32(2))
-	} else {
-		writeEncodedValue(t, &b, byteOrder, uint64(1))
-		writeEncodedValue(t, &b, byteOrder, uint64(2))
-	}
+	writeEncodedLength(t, &b, byteOrder, version, 1)
+	writeEncodedLength(t, &b, byteOrder, version, 2)
 	writeEncodedString(t, &b, byteOrder, version, "general.architecture")
 	writeEncodedValue(t, &b, byteOrder, typeString)
 	writeEncodedString(t, &b, byteOrder, version, "llama")
 	writeEncodedString(t, &b, byteOrder, version, "general.test_values")
 	writeEncodedValue(t, &b, byteOrder, uint32(typeArray))
 	writeEncodedValue(t, &b, byteOrder, uint32(typeUint32))
-	if version == 1 {
-		writeEncodedValue(t, &b, byteOrder, uint32(3))
-	} else {
-		writeEncodedValue(t, &b, byteOrder, uint64(3))
-	}
+	writeEncodedLength(t, &b, byteOrder, version, 3)
 	for _, value := range []uint32{1, 2, 3} {
 		writeEncodedValue(t, &b, byteOrder, value)
 	}
 	writeEncodedString(t, &b, byteOrder, version, "weight")
 	writeEncodedValue(t, &b, byteOrder, uint32(1))
-	if version == 1 {
-		writeEncodedValue(t, &b, byteOrder, uint32(1))
-	} else {
-		writeEncodedValue(t, &b, byteOrder, uint64(1))
-	}
+	writeEncodedLength(t, &b, byteOrder, version, 1)
 	writeEncodedValue(t, &b, byteOrder, uint32(TensorTypeF32))
 	writeEncodedValue(t, &b, byteOrder, uint64(0))
 	for b.Len()%32 != 0 {
@@ -243,15 +231,22 @@ func writeEncodedGGUF(t *testing.T, version uint32, byteOrder binary.ByteOrder) 
 	return writeTempFile(t, b.Bytes())
 }
 
+func writeEncodedLength(t *testing.T, b *bytes.Buffer, byteOrder binary.ByteOrder, version uint32, length int) {
+	t.Helper()
+	if version == 1 {
+		writeEncodedValue(t, b, byteOrder, uint32(length))
+	} else {
+		writeEncodedValue(t, b, byteOrder, uint64(length))
+	}
+}
+
 func writeEncodedString(t *testing.T, b *bytes.Buffer, byteOrder binary.ByteOrder, version uint32, value string) {
 	t.Helper()
 	length := len(value)
 	if version == 1 {
 		length++
-		writeEncodedValue(t, b, byteOrder, uint32(length))
-	} else {
-		writeEncodedValue(t, b, byteOrder, uint64(length))
 	}
+	writeEncodedLength(t, b, byteOrder, version, length)
 	b.WriteString(value)
 	if version == 1 {
 		b.WriteByte(0)
