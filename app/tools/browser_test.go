@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/app/ui/responses"
 )
@@ -142,6 +143,26 @@ func TestWrapLines_PreserveAndWidth(t *testing.T) {
 		if len(l) > 40 {
 			t.Fatalf("line %d exceeds width: %d > 40", i, len(l))
 		}
+	}
+}
+
+func TestTruncateStringKeepsValidUTF8(t *testing.T) {
+	// The escape is a two-byte rune, so a four-byte limit lands inside it.
+	input := "aaa\u00e9bb"
+	for _, limit := range []int{1, 3, 4, 5, 6} {
+		got := truncateString(input, limit)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncateString(%q, %d) = %q, invalid UTF-8", input, limit, got)
+		}
+		if len(got) > limit {
+			t.Fatalf("truncateString(%q, %d) = %q, longer than limit", input, limit, got)
+		}
+	}
+	if got := truncateString(input, 4); got != "aaa" {
+		t.Fatalf("truncateString(%q, 4) = %q, want %q", input, got, "aaa")
+	}
+	if got := truncateString(input, 100); got != input {
+		t.Fatalf("truncateString(%q, 100) = %q, want input unchanged", input, got)
 	}
 }
 
