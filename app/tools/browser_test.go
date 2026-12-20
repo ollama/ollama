@@ -146,17 +146,17 @@ func TestWrapLines_PreserveAndWidth(t *testing.T) {
 }
 
 func TestTruncateStringKeepsValidUTF8(t *testing.T) {
-	const input = "aé日🌏"
+	const input = "a\u00e9\u20ac\U0001f30f"
 	for _, tt := range []struct {
 		limit int
 		want  string
 	}{
 		{1, "a"},
 		{2, "a"},
-		{3, "aé"},
-		{5, "aé"},
-		{6, "aé日"},
-		{9, "aé日"},
+		{3, "a\u00e9"},
+		{5, "a\u00e9"},
+		{6, "a\u00e9\u20ac"},
+		{9, "a\u00e9\u20ac"},
 		{10, input},
 		{11, input},
 	} {
@@ -164,7 +164,7 @@ func TestTruncateStringKeepsValidUTF8(t *testing.T) {
 			t.Errorf("truncateString(%q, %d) = %q, want %q", input, tt.limit, got, tt.want)
 		}
 	}
-	if got := truncateString("🌏", 1); got != "" {
+	if got := truncateString("\U0001f30f", 1); got != "" {
 		t.Errorf("partial first rune: got %q, want empty string", got)
 	}
 }
