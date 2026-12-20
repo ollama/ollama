@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -160,6 +161,10 @@ func (b *blobUpload) Run(ctx context.Context, opts *registryOptions) {
 					case errors.Is(err, errMaxRetriesExceeded):
 						return err
 					case err != nil:
+						if next, ok := b.partAccepted(inner, requestURL, part, opts); ok {
+							b.nextURL <- next
+							return nil
+						}
 						sleep := time.Second * time.Duration(math.Pow(2, float64(try)))
 						slog.Info(fmt.Sprintf("%s part %d attempt %d failed: %v, retrying in %s", b.Digest[7:19], part.N, try, err, sleep))
 						time.Sleep(sleep)
@@ -304,6 +309,41 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 
 	part.Hash = md5sum
 	return nil
+}
+
+func (b *blobUpload) partAccepted(ctx context.Context, requestURL *url.URL, part *blobUploadPart, opts *registryOptions) (*url.URL, bool) {
+	resp, err := makeRequestWithRetry(ctx, http.MethodGet, requestURL, nil, nil, opts)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+
+	value := strings.TrimPrefix(strings.TrimSpace(resp.Header.Get("Range")), "bytes=")
+	_, end, ok := strings.Cut(value, "-")
+	if !ok {
+		return nil, false
+	}
+	last, err := strconv.ParseInt(strings.TrimSpace(end), 10, 64)
+	if err != nil || last+1 < part.Offset+part.Size {
+		return nil, false
+	}
+
+	h := md5.New()
+	if _, err := io.Copy(h, io.NewSectionReader(b.file, part.Offset, part.Size)); err != nil {
+		return nil, false
+	}
+	part.Hash = h
+	b.Completed.Add(part.Size)
+
+	for _, key := range []string{"Docker-Upload-Location", "Location"} {
+		if location := resp.Header.Get(key); location != "" {
+			if next, err := url.Parse(location); err == nil {
+				return next, true
+			}
+		}
+	}
+	return requestURL, true
 }
 
 func (b *blobUpload) acquire() {
