@@ -297,7 +297,6 @@ func (t *winTray) addOrUpdateMenuItem(menuItemId uint32, parentId uint32, title 
 		mi.State |= MFS_DISABLED
 	}
 
-	var res uintptr
 	t.muMenus.RLock()
 	menu := t.menus[parentId]
 	t.muMenus.RUnlock()
@@ -312,33 +311,32 @@ func (t *winTray) addOrUpdateMenuItem(menuItemId uint32, parentId uint32, title 
 		if boolRet == 0 {
 			return fmt.Errorf("failed to set menu item: %w", err)
 		}
+		return nil
 	}
 
-	if res == 0 {
-		// Menu item does not already exist, create it
-		t.muMenus.RLock()
-		submenu, exists := t.menus[menuItemId]
-		t.muMenus.RUnlock()
-		if exists {
-			mi.Mask |= MIIM_SUBMENU
-			mi.SubMenu = submenu
-		}
-		t.addToVisibleItems(parentId, menuItemId)
-		position := t.getVisibleItemIndex(parentId, menuItemId)
-		res, _, err = pInsertMenuItem.Call(
-			uintptr(menu),
-			uintptr(position),
-			1,
-			uintptr(unsafe.Pointer(&mi)),
-		)
-		if res == 0 {
-			t.delFromVisibleItems(parentId, menuItemId)
-			return err
-		}
-		t.muMenuOf.Lock()
-		t.menuOf[menuItemId] = menu
-		t.muMenuOf.Unlock()
+	// Menu item does not already exist, create it
+	t.muMenus.RLock()
+	submenu, exists := t.menus[menuItemId]
+	t.muMenus.RUnlock()
+	if exists {
+		mi.Mask |= MIIM_SUBMENU
+		mi.SubMenu = submenu
 	}
+	t.addToVisibleItems(parentId, menuItemId)
+	position := t.getVisibleItemIndex(parentId, menuItemId)
+	res, _, err := pInsertMenuItem.Call(
+		uintptr(menu),
+		uintptr(position),
+		1,
+		uintptr(unsafe.Pointer(&mi)),
+	)
+	if res == 0 {
+		t.delFromVisibleItems(parentId, menuItemId)
+		return err
+	}
+	t.muMenuOf.Lock()
+	t.menuOf[menuItemId] = menu
+	t.muMenuOf.Unlock()
 
 	return nil
 }
@@ -351,6 +349,10 @@ func (t *winTray) addSeparatorMenuItem(menuItemId, parentId uint32) error {
 	}
 
 	mi.Size = uint32(unsafe.Sizeof(mi))
+
+	if t.getVisibleItemIndex(parentId, menuItemId) != -1 {
+		return nil
+	}
 
 	t.addToVisibleItems(parentId, menuItemId)
 	position := t.getVisibleItemIndex(parentId, menuItemId)
