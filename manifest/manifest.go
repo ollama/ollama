@@ -23,6 +23,8 @@ var (
 	blobFilenamePattern = regexp.MustCompile(`^sha256-[0-9a-fA-F]{64}$`)
 	manifestStoreMu     sync.Mutex
 
+	errIncompleteManifestScan = errors.New("incomplete manifest scan")
+
 	// ErrNoCompatibleManifest is returned when a manifest list does not contain
 	// a child manifest for the requested runner.
 	ErrNoCompatibleManifest = errors.New("no compatible manifest found")
@@ -291,6 +293,15 @@ func removeDigestReference(digest string) ([]string, error) {
 		return nil, err
 	}
 
+	// A digest remains addressable until its blob is removed. Check that
+	// cleanup is possible before unlinking names or rewriting lists.
+	manifestStoreMu.Lock()
+	_, err = retainedBlobDigestsLocked()
+	manifestStoreMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
 	extraCandidates, err := removeDigestFromManifestLists(digest)
 	if err != nil {
 		return nil, err
@@ -301,7 +312,7 @@ func removeDigestReference(digest string) ([]string, error) {
 	}
 
 	candidates = append(candidates, extraCandidates...)
-	return RemoveUnreferencedBlobs(candidates...)
+	return removeUnreferencedBlobs(candidates...)
 }
 
 // ChildManifestDigest returns the digest identifying a manifest-list child:
@@ -443,14 +454,12 @@ func retainedBlobDigestsLocked() (map[string]struct{}, error) {
 	for n, ref := range refs {
 		data, _, digest, err := readVerifiedManifestLocked(ref.path, ref.root)
 		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
+			return nil, fmt.Errorf("%w: %s: %v", errIncompleteManifestScan, n, err)
 		}
 
 		digests, err := referencedBlobDigestsForData(digest, data)
 		if err != nil {
-			slog.Warn("bad manifest", "name", n, "error", err)
-			continue
+			return nil, fmt.Errorf("%w: %s: %v", errIncompleteManifestScan, n, err)
 		}
 
 		for _, digest := range digests {
@@ -597,16 +606,22 @@ func totalSizeForManifestData(data []byte) (int64, error) {
 }
 
 // RemoveUnreferencedBlobs removes the candidate blobs that no other manifest
-// references. The digests it removed are returned even alongside an error, so
+// references. Cleanup is skipped if a corrupt manifest could reference them.
+// The digests it removed are returned even alongside an error, so
 // callers can clean up anything derived from them.
 func RemoveUnreferencedBlobs(candidates ...string) ([]string, error) {
-	manifestStoreMu.Lock()
-	defer manifestStoreMu.Unlock()
-
-	return removeUnreferencedBlobs(candidates...)
+	removed, err := removeUnreferencedBlobs(candidates...)
+	if errors.Is(err, errIncompleteManifestScan) {
+		slog.Warn("skipping blob cleanup", "error", err)
+		return nil, nil
+	}
+	return removed, err
 }
 
 func removeUnreferencedBlobs(candidates ...string) ([]string, error) {
+	manifestStoreMu.Lock()
+	defer manifestStoreMu.Unlock()
+
 	inUse, err := retainedBlobDigestsLocked()
 	if err != nil {
 		return nil, err
