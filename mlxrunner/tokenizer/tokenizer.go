@@ -43,6 +43,7 @@ type Tokenizer struct {
 	normalizeSpaces        bool
 	ignoreMerges           bool
 	nativeRankCount        int
+	nativeRankOffset       int // ID of rank 0 when special tokens precede the ranks
 	metaspace              *metaspace
 }
 

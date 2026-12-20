@@ -72,6 +72,8 @@ func rendererForName(name string) Renderer {
 	case "qwen3-vl-thinking":
 		renderer := &Qwen3VLRenderer{isThinking: true, useImgTags: RenderImgTags}
 		return renderer
+	case "molmoweb2":
+		return &Qwen35Renderer{variant: qwen35RendererMolmoWeb2, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
 	case "qwen3.5", "tev1":
 		renderer := &Qwen35Renderer{isThinking: true, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
 		return renderer
@@ -91,6 +93,8 @@ func rendererForName(name string) Renderer {
 		return renderer
 	case "deepseek-v41":
 		return &DeepSeekV41Renderer{}
+	case "nemochonk":
+		return &NemoChonkRenderer{}
 	case "molmo3":
 		return &Molmo3Renderer{useImgTags: RenderImgTags}
 	case "olmo3":
@@ -149,6 +153,8 @@ func rendererForName(name string) Renderer {
 		return &CohereRenderer{}
 	case "glimmer":
 		return &GlimmerRenderer{useImgTags: RenderImgTags}
+	case "glimmer-1.5":
+		return &GlimmerRenderer{useImgTags: RenderImgTags, v15: true}
 	default:
 		return nil
 	}

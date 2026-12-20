@@ -24,7 +24,7 @@ type denseMLP struct {
 }
 
 func (m *denseMLP) Forward(x *mlx.Array) *mlx.Array {
-	return m.DownProj.Forward(mlx.SwiGLU(m.GateProj.Forward(x), m.UpProj.Forward(x)))
+	return mxfp8Project(m.DownProj, mlx.SwiGLU(mxfp8Project(m.GateProj, x), mxfp8Project(m.UpProj, x)))
 }
 
 // expertProjection keeps a packed expert bank and its quantization companions
@@ -152,6 +152,20 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 	return model.PrepareGatherQMMGlobalScale(scale, experts), nil
 }
 
+// sharedExpert computes the shared expert's down projection and its gate
+// logit on the caller's shape (here [B, L, hidden] and [B, L, 1]) for a short
+// forward: the fused gate/up/SwiGLU launch with the gate folded in when the
+// weights allow it, the stock dense MLP otherwise.
+func (m *sparseMoE) sharedExpert(x *mlx.Array) (shared, sharedGate *mlx.Array) {
+	if mid, logit := mxfp8SharedExpert(x, m.Shared.GateProj, m.Shared.UpProj, m.SharedGate); mid != nil {
+		if logit == nil {
+			logit = mxfp8Project(m.SharedGate, x)
+		}
+		return mxfp8Project(m.Shared.DownProj, mid), logit
+	}
+	return m.Shared.Forward(x), mxfp8Project(m.SharedGate, x)
+}
+
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
@@ -171,9 +185,8 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 		scores = mlx.Div(scores, mlx.Sum(scores, -1, true))
 	}
 
+	shared, sharedGate := m.sharedExpert(x)
 	if B*L < 64 {
-		shared := m.Shared.Forward(x)
-		sharedGate := m.SharedGate.Forward(x)
 		if out := m.fusedExperts(x, indices, scores, shared, sharedGate, int(topK)); out != nil {
 			return out
 		}
@@ -205,8 +218,6 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	up := gateUp.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
 	hidden := mlx.SwiGLU(gate, up)
 	down := m.Down.Forward(hidden, indexFlat, doSort)
-	shared := m.Shared.Forward(x)
-	sharedGate := m.SharedGate.Forward(x)
 	if doSort {
 		// The routed GEMM's outputs sit in the expert-sorted order; the
 		// combine gathers each row's routes through the inverse itself,

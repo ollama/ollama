@@ -230,7 +230,7 @@ func importConfigBlobs(ctx context.Context, modelDir, namePrefix string, configO
 			layers = append(layers, layer)
 			continue
 		}
-		if !strings.HasSuffix(name, ".json") || name == "model.safetensors.index.json" {
+		if !strings.HasSuffix(name, ".json") || name == "model.safetensors.index.json" || name == "consolidated.safetensors.index.json" {
 			continue
 		}
 		fn(fmt.Sprintf("importing config %s", name))

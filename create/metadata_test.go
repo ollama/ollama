@@ -268,6 +268,15 @@ func TestInferSafetensorsConfigFamilies(t *testing.T) {
 			wantCaps:     []string{"completion", "vision", "tools", "thinking"},
 		},
 		{
+			name:         "glimmer 1.5 standalone template",
+			config:       `{"architectures":["MuseGlimmerForConditionalGeneration"],"vision_config":{}}`,
+			chatTemplate: `{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}`,
+			standalone:   true,
+			wantParser:   "glimmer",
+			wantRenderer: "glimmer-1.5",
+			wantCaps:     []string{"completion", "vision", "tools", "thinking"},
+		},
+		{
 			name:         "laguna",
 			config:       `{"architectures":["LagunaForCausalLM"],"model_type":"laguna"}`,
 			wantParser:   "laguna",

@@ -322,6 +322,9 @@ func inventoryShardFiles(dir string, index map[string]string) ([]string, error) 
 		return sortedKeys(files), nil
 	}
 
+	if isMistralNativeDir(dir) {
+		return mistralNativeShards(dir)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err

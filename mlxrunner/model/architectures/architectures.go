@@ -21,6 +21,7 @@ import (
 	_ "github.com/ollama/ollama/mlxrunner/model/lfm3"
 	_ "github.com/ollama/ollama/mlxrunner/model/llama"
 	_ "github.com/ollama/ollama/mlxrunner/model/molmo3"
+	_ "github.com/ollama/ollama/mlxrunner/model/nemochonk"
 	_ "github.com/ollama/ollama/mlxrunner/model/nemotron_h"
 	_ "github.com/ollama/ollama/mlxrunner/model/nemotrondecision"
 	_ "github.com/ollama/ollama/mlxrunner/model/phonon"

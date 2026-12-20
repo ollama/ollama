@@ -47,6 +47,11 @@ func Register(name string, constructor ParserConstructor) {
 }
 
 func ParserForName(name string) Parser {
+	return ParserForRenderer(name, "")
+}
+
+// ParserForRenderer selects the wire dialect when renderers share a parser name.
+func ParserForRenderer(name, renderer string) Parser {
 	if parser, ok := registry.constructors[name]; ok {
 		return parser()
 	}
@@ -66,6 +71,8 @@ func ParserForName(name string) Parser {
 		p = &Qwen35Parser{closedThinkPrefill: true}
 	case "ornith":
 		p = &Qwen35Parser{}
+	case "molmoweb2":
+		return &molmoWeb2Parser{}
 	case "qwen3-coder":
 		p = &Qwen3CoderParser{}
 	case "qwen3-vl-instruct":
@@ -74,6 +81,8 @@ func ParserForName(name string) Parser {
 		p = &Qwen3VLParser{hasThinkingSupport: true}
 	case "ministral":
 		p = &MinistralParser{hasThinkingSupport: false}
+	case "nemochonk":
+		p = &NemoChonkParser{}
 	case "passthrough":
 		return &PassthroughParser{}
 	case "harmony":
@@ -121,11 +130,18 @@ func ParserForName(name string) Parser {
 	case "cohere":
 		return &CohereParser{}
 	case "glimmer":
-		return &GlimmerParser{}
+		return &GlimmerParser{renderer: renderer}
 	default:
 		return nil
 	}
 	return p
+}
+
+// MolmoWeb2's agent reads browser actions directly from message content.
+type molmoWeb2Parser struct{ PassthroughParser }
+
+func (*molmoWeb2Parser) PreservedTokens() []string {
+	return []string{toolOpenTag, toolCloseTag}
 }
 
 type PassthroughParser struct{}
