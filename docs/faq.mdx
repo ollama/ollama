@@ -1,6 +1,10 @@
 ---
-title: FAQ
+title: Local FAQ
+sidebarTitle: Local FAQ
+description: Frequently asked questions about installing, configuring, and running Ollama locally.
 ---
+
+For questions about accounts, API keys, privacy, and cloud models, see the [Cloud FAQ](/cloud/faq).
 
 ## How can I upgrade Ollama?
 
@@ -11,6 +15,27 @@ On Linux, re-run the install script:
 ```shell
 curl -fsSL https://ollama.com/install.sh | sh
 ```
+
+## How do I install a pre-release?
+
+Use the preview channel to install the latest pre-release. If no pre-release is available, the latest stable version is installed.
+
+On macOS or Linux:
+
+```shell
+curl -fsSL 'https://ollama.com/install.sh?channel=preview' | OLLAMA_CHANNEL=preview sh
+```
+
+On Windows, run in PowerShell:
+
+```powershell
+$env:OLLAMA_CHANNEL = "preview"; irm "https://ollama.com/install.ps1?channel=preview" | iex
+```
+
+You can also download the installers directly:
+
+- [macOS](https://ollama.com/download/Ollama.dmg?channel=preview)
+- [Windows](https://ollama.com/download/OllamaSetup.exe?channel=preview)
 
 ## How can I view the logs?
 
@@ -160,7 +185,7 @@ docker run -d -e HTTPS_PROXY=https://my.proxy.example.com -p 11434:11434 ollama-
 
 Ollama runs locally. We don't see your prompts or data when you run locally. When using cloud-hosted models, we process your prompts and responses to provide the service but do not store or log that content and never train on it. We collect basic account info and limited usage metadata to provide the service that does not include prompt or response content. We don't sell your data. You can delete your account anytime.
 
-## How do I disable Ollama's cloud features?
+## How do I disable Ollama's cloud features? {#how-do-i-disable-ollama-cloud-features}
 
 Ollama can run in local only mode by disabling Ollama's cloud features. By turning off Ollama's cloud features, you will lose the ability to use Ollama's cloud models and web search. 
 
@@ -248,7 +273,7 @@ Refer to the section [above](#how-do-i-configure-ollama-server) for how to set e
 
 ## How can I use Ollama in Visual Studio Code?
 
-There is already a large collection of plugins available for VS Code as well as other editors that leverage Ollama. See the list of [extensions & plugins](https://github.com/ollama/ollama#extensions--plugins) at the bottom of the main repository readme.
+Install the [Ollama extension](https://marketplace.visualstudio.com/items?itemName=Ollama.ollama) to use Ollama models in VS Code Chat. See the [VS Code integration guide](./integrations/vscode.mdx) for setup and troubleshooting.
 
 ## How do I use Ollama with GPU acceleration in Docker?
 
@@ -317,9 +342,31 @@ Alternatively, you can change the amount of time all models are loaded into memo
 
 The `keep_alive` API parameter with the `/api/generate` and `/api/chat` API endpoints will override the `OLLAMA_KEEP_ALIVE` setting.
 
+## How do I control the MLX conversation cache?
+
+MLX caches conversation state to make returning to long conversations faster, including after switching models or restarting Ollama. Ollama manages cache memory and disk usage automatically.
+
+Use `OLLAMA_KV_CACHE_POLICY` to choose the balance that suits your system:
+
+- `balanced` (default) balances memory use and responsiveness.
+- `lean` frees memory sooner for other applications and models.
+- `warm` keeps more conversation state in memory for faster follow-up requests.
+
+On disk, unused conversations expire after 24 hours and the cache can use up to 10% of the filesystem’s total size, shared across models and builds. Set `OLLAMA_KV_CACHE_DISK_SIZE` to a byte count, a size such as `20GiB`, or a whole-number percentage such as `10%`; `0` disables disk caching. Ollama removes older checkpoints or skips new writes to keep at least 5% of the filesystem free. If the configured limit is below 1 GiB at runner startup, disk paging is disabled with a warning.
+
+Use `OLLAMA_KV_CACHE_DISK_TTL` to change the expiration period (for example, `12h`) and `OLLAMA_KV_CACHE_DIR` to choose the location. Cleanup runs periodically while Ollama is running. Set these variables before starting Ollama.
+
+Set `OLLAMA_NOPRUNE=1` to skip startup and background cleanup. Opening a model cache or saving new conversation state still enforces cache limits and expiration and may remove older entries.
+
 ## How do I manage the maximum number of requests the Ollama server can queue?
 
-If too many requests are sent to the server, it will respond with a 503 error indicating the server is overloaded. You can adjust how many requests may be queued by setting `OLLAMA_MAX_QUEUE`.
+If too many requests are sent to the local Ollama server, it responds with a `503` overloaded error. Set `OLLAMA_MAX_QUEUE` before starting the server to change the maximum number of queued requests:
+
+```shell
+OLLAMA_MAX_QUEUE=1024 ollama serve
+```
+
+See [How do I configure Ollama server?](#how-do-i-configure-ollama-server) for operating-system-specific instructions for setting environment variables.
 
 ## How does Ollama handle concurrent requests?
 
@@ -332,7 +379,7 @@ Parallel request processing for a given model results in increasing the context 
 The following server settings may be used to adjust how Ollama handles concurrent requests on most platforms:
 
 - `OLLAMA_MAX_LOADED_MODELS` - The maximum number of models that can be loaded concurrently provided they fit in available memory. The default is 3 \* the number of GPUs or 3 for CPU inference.
-- `OLLAMA_NUM_PARALLEL` - The maximum number of parallel requests each model will process at the same time, default 1.  Required RAM will scale by `OLLAMA_NUM_PARALLEL` * `OLLAMA_CONTEXT_LENGTH`.
+- `OLLAMA_NUM_PARALLEL` - The maximum number of parallel requests each model will process at the same time. When unset or zero, MLX on Metal chooses a conservative default based on available memory and the model's cache requirements; other backends default to 1. Set an explicit value to override this choice. More parallel requests require more memory.
 - `OLLAMA_MAX_QUEUE` - The maximum number of requests Ollama will queue when busy before rejecting additional requests. The default is 512
 
 Note: Windows with Radeon GPUs currently default to 1 model maximum due to limitations in ROCm v5.7 for available VRAM reporting. Once ROCm v6.2 is available, Windows Radeon will follow the defaults above. You may enable concurrent model loads on Radeon on Windows, but ensure you don't load more models than will fit into your GPU's VRAM.
@@ -343,7 +390,7 @@ When loading a new model, Ollama evaluates the required VRAM for the model again
 
 ## How can I enable Flash Attention?
 
-Flash Attention is a feature of most modern models that can significantly reduce memory usage as the context size grows. To enable Flash Attention, set the `OLLAMA_FLASH_ATTENTION` environment variable to `1` when starting the Ollama server.
+Flash Attention is a feature of most modern models that can significantly reduce memory usage as the context size grows. Ollama uses Flash Attention automatically when the selected backend and devices support it. To force Flash Attention on, set `OLLAMA_FLASH_ATTENTION=1` when starting the Ollama server. To disable it, set `OLLAMA_FLASH_ATTENTION=0`.
 
 ## How can I set the quantization type for the K/V cache?
 
@@ -375,7 +422,7 @@ Your **Ollama Public Key** is the public part of the key pair that lets your loc
 You'll need it to:
 * Push models to Ollama
 * Pull private models from Ollama to your machine
-* Run models hosted in [Ollama Cloud](https://ollama.com/cloud)
+* Run models hosted in [Ollama's cloud](https://ollama.com/cloud)
 
 ### How to Add the Key
 
