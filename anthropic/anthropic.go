@@ -562,6 +562,15 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 					result.Content = resultContent + "\n\n" + defs
 				}
 			}
+			// api.Message has no error flag. Keep the failure visible to the
+			// model even when the tool returned no text.
+			if block.IsError {
+				if result.Content == "" {
+					result.Content = "tool_result_error"
+				} else {
+					result.Content = "tool_result_error: " + result.Content
+				}
+			}
 			toolResults = append(toolResults, result)
 
 		case "thinking":
