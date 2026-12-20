@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ollama/ollama/app/ui/responses"
 )
@@ -147,22 +146,26 @@ func TestWrapLines_PreserveAndWidth(t *testing.T) {
 }
 
 func TestTruncateStringKeepsValidUTF8(t *testing.T) {
-	// The escape is a two-byte rune, so a four-byte limit lands inside it.
-	input := "aaa\u00e9bb"
-	for _, limit := range []int{1, 3, 4, 5, 6} {
-		got := truncateString(input, limit)
-		if !utf8.ValidString(got) {
-			t.Fatalf("truncateString(%q, %d) = %q, invalid UTF-8", input, limit, got)
-		}
-		if len(got) > limit {
-			t.Fatalf("truncateString(%q, %d) = %q, longer than limit", input, limit, got)
+	const input = "aé日🌏"
+	for _, tt := range []struct {
+		limit int
+		want  string
+	}{
+		{1, "a"},
+		{2, "a"},
+		{3, "aé"},
+		{5, "aé"},
+		{6, "aé日"},
+		{9, "aé日"},
+		{10, input},
+		{11, input},
+	} {
+		if got := truncateString(input, tt.limit); got != tt.want {
+			t.Errorf("truncateString(%q, %d) = %q, want %q", input, tt.limit, got, tt.want)
 		}
 	}
-	if got := truncateString(input, 4); got != "aaa" {
-		t.Fatalf("truncateString(%q, 4) = %q, want %q", input, got, "aaa")
-	}
-	if got := truncateString(input, 100); got != input {
-		t.Fatalf("truncateString(%q, 100) = %q, want input unchanged", input, got)
+	if got := truncateString("🌏", 1); got != "" {
+		t.Errorf("partial first rune: got %q, want empty string", got)
 	}
 }
 
