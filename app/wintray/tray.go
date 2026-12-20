@@ -301,7 +301,6 @@ func (t *winTray) addOrUpdateMenuItem(menuItemId uint32, parentId uint32, title 
 	menu := t.menus[parentId]
 	t.muMenus.RUnlock()
 	if t.getVisibleItemIndex(parentId, menuItemId) != -1 {
-		// We set the menu item info based on the menuID
 		boolRet, _, err := pSetMenuItemInfo.Call(
 			uintptr(menu),
 			uintptr(menuItemId),
@@ -314,7 +313,6 @@ func (t *winTray) addOrUpdateMenuItem(menuItemId uint32, parentId uint32, title 
 		return nil
 	}
 
-	// Menu item does not already exist, create it
 	t.muMenus.RLock()
 	submenu, exists := t.menus[menuItemId]
 	t.muMenus.RUnlock()
@@ -366,6 +364,7 @@ func (t *winTray) addSeparatorMenuItem(menuItemId, parentId uint32) error {
 		uintptr(unsafe.Pointer(&mi)),
 	)
 	if res == 0 {
+		t.delFromVisibleItems(parentId, menuItemId)
 		return err
 	}
 
