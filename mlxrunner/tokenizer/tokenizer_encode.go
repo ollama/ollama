@@ -88,6 +88,56 @@ func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
 	return t.encodeParts(t.splitAddedTokens(s), len(s), addBOS)
 }
 
+// Segment is a piece of a prompt to encode. Literal text never matches added
+// tokens. Tokens, if set, are Text's IDs and are used as they are.
+type Segment struct {
+	Text    string
+	Literal bool
+	Tokens  []int32
+}
+
+// EncodeSegments encodes segments as Encode would their concatenation,
+// except that literal text never matches added tokens and given tokens are
+// kept.
+func (t *Tokenizer) EncodeSegments(segments []Segment, addBOS bool) []int32 {
+	var ids []int32
+	if addBOS && t.vocab.BOS >= 0 {
+		ids = append(ids, t.vocab.BOS)
+	}
+	start := 0
+	for i, seg := range segments {
+		if seg.Tokens != nil {
+			ids = append(ids, t.encodeTextSegments(segments[start:i])...)
+			ids = append(ids, seg.Tokens...)
+			start = i + 1
+		}
+	}
+	return append(ids, t.encodeTextSegments(segments[start:])...)
+}
+
+func (t *Tokenizer) encodeTextSegments(segments []Segment) []int32 {
+	var parts []encodeChunk
+	inputBytes := 0
+	for _, seg := range segments {
+		if seg.Text == "" {
+			continue
+		}
+		inputBytes += len(seg.Text)
+		next := []encodeChunk{{text: t.normalize(seg.Text)}}
+		if !seg.Literal {
+			next = t.splitAddedTokens(seg.Text)
+		}
+		for _, part := range next {
+			if n := len(parts); n > 0 && !part.isSpecial && !parts[n-1].isSpecial {
+				parts[n-1].text += part.text
+				continue
+			}
+			parts = append(parts, part)
+		}
+	}
+	return t.encodeParts(parts, inputBytes, false)
+}
+
 func (t *Tokenizer) splitAddedTokens(s string) []encodeChunk {
 	// Match normalized=false tokens first so normalization cannot change their
 	// identity. Normalized tokens match anywhere in the remaining text, before

@@ -123,7 +123,7 @@ func (t *Tokenizer) decodeTiktoken(ids []int32) string {
 			continue
 		}
 		token := t.vocab.Values[id]
-		if int(id) >= t.nativeRankCount {
+		if int(id) < t.nativeRankOffset || int(id) >= t.nativeRankOffset+t.nativeRankCount {
 			text.WriteString(token)
 			continue
 		}

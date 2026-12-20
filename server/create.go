@@ -496,7 +496,7 @@ func stageSafetensorsSourceFiles(ctx context.Context, files map[string]string) (
 
 func isSafetensorsMetadataFile(filePath string) bool {
 	switch path.Base(filePath) {
-	case "config.json", "rl_agent_config.json", "joint_head_config.json", "decision_config.json", "decision.json", "joint_config.json", "generation_config.json", "model.safetensors.index.json", "tokenizer_config.json", "chat_template.jinja", "tiktoken.model":
+	case "config.json", "rl_agent_config.json", "joint_head_config.json", "decision_config.json", "decision.json", "joint_config.json", "generation_config.json", "model.safetensors.index.json", "consolidated.safetensors.index.json", "params.json", "tokenizer_config.json", "chat_template.jinja", "tiktoken.model":
 		return true
 	default:
 		return false

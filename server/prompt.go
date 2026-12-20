@@ -15,12 +15,24 @@ import (
 	"github.com/ollama/ollama/template"
 )
 
-type tokenizeFunc func(context.Context, string) ([]int, error)
+// tokenizeFunc tokenizes a prompt and its segments, if any.
+type tokenizeFunc func(ctx context.Context, prompt string, segments []llm.PromptSegment) ([]int, error)
+
+// promptTokenizer counts a prompt's tokens as r will tokenize it.
+func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
+	return func(ctx context.Context, prompt string, segments []llm.PromptSegment) ([]int, error) {
+		if st, ok := r.(llm.SegmentTokenizer); ok && segments != nil {
+			return st.TokenizeSegments(ctx, prompt, segments)
+		}
+		return r.Tokenize(ctx, prompt)
+	}
+}
 
 // chatPrompt accepts a list of messages and returns the prompt and media that should be used for the next chat turn.
 // chatPrompt truncates any messages that exceed the context window of the model, making sure to always include 1) the
 // latest message and 2) system messages
-func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, _ error) {
+// It also returns segments if the model's renderer provides them.
+func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, _ error) {
 	var system []api.Message
 
 	// TODO: This is only a truncation heuristic; llama-server handles the
@@ -43,14 +55,21 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				}
 			}
 
-			p, err := renderPrompt(m, append(system, msgs[i:]...), tools, think)
+			candidate := append(system, msgs[i:]...)
+			segs, err := renderPromptSegments(m, candidate, tools, think)
 			if err != nil {
-				return "", nil, err
+				return "", nil, nil, err
+			}
+			var p string
+			if segs != nil {
+				p = joinPromptSegments(segs)
+			} else if p, err = renderPrompt(m, candidate, tools, think); err != nil {
+				return "", nil, nil, err
 			}
 
-			s, err := tokenize(ctx, p)
+			s, err := tokenize(ctx, p, segs)
 			if err != nil {
-				return "", nil, err
+				return "", nil, nil, err
 			}
 
 			ctxLen := len(s)
@@ -79,27 +98,56 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 
 	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
-	if len(media) > 0 && m.IsMLX() && m.Config.Renderer == "inkling2" {
-		prompt, offsets, err := renderers.RenderInkling2WithImages(renderMsgs, tools, think)
+	if len(media) > 0 && m.IsMLX() && (m.Config.Renderer == "inkling2" || m.Config.Renderer == "glimmer-1.5") {
+		render := renderers.RenderInkling2WithImages
+		if m.Config.Renderer == "glimmer-1.5" {
+			render = renderers.RenderGlimmer15WithImages
+		}
+		prompt, offsets, err := render(renderMsgs, tools, think)
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		for i := range media {
 			media[i].TagOffsets = offsets[media[i].ID]
 		}
-		return prompt, media, nil
+		return prompt, media, nil, nil
+	}
+
+	segments, err = renderPromptSegments(m, renderMsgs, tools, think)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if segments != nil {
+		return joinPromptSegments(segments), media, segments, nil
 	}
 
 	p, err := renderPrompt(m, renderMsgs, tools, think)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
-	return p, media, nil
+	return p, media, nil, nil
+}
+
+// renderPromptSegments returns nil unless the model's renderer provides
+// segments.
+func renderPromptSegments(m *Model, msgs []api.Message, tools []api.Tool, think *api.ThinkValue) ([]llm.PromptSegment, error) {
+	if m.Config.Renderer == "" {
+		return nil, nil
+	}
+	rendered, err := renderers.RenderSegmentsWithRenderer(resolveRendererName(m), msgs, tools, think)
+	if err != nil || rendered == nil {
+		return nil, err
+	}
+	segments := make([]llm.PromptSegment, len(rendered))
+	for i, s := range rendered {
+		segments[i] = llm.PromptSegment{Text: s.Text, Content: s.Content}
+	}
+	return segments, nil
 }
 
 func imageTaggedMessages(m *Model, msgs []api.Message, start int, clearImages bool) ([]api.Message, []llm.MediaData, error) {
@@ -167,4 +215,12 @@ func renderPrompt(m *Model, msgs []api.Message, tools []api.Tool, think *api.Thi
 		return "", err
 	}
 	return b.String(), nil
+}
+
+func joinPromptSegments(segments []llm.PromptSegment) string {
+	var sb strings.Builder
+	for _, s := range segments {
+		sb.WriteString(s.Text)
+	}
+	return sb.String()
 }

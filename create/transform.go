@@ -102,6 +102,12 @@ func applyByteTransform(ts TensorSpec, sources []*safetensors.TensorData) (*safe
 	case TransformStackExperts:
 		return stackExpertTensors(ts.Name, ts.OutDtype, ts.OutShape, sources)
 
+	case TransformGridE4M3:
+		return gridE4M3(ts, sources)
+
+	case TransformE8M0FromF32:
+		return e8m0FromF32(ts, sources)
+
 	default:
 		return nil, fmt.Errorf("transform %q requires the MLX writer path", ts.Transform)
 	}

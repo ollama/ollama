@@ -31,6 +31,12 @@ const (
 	// TransformUnitE8M0 supplies unit group scales for a scalar-scaled FP8 matrix.
 	TransformUnitE8M0 Transform = "unit_e8m0"
 
+	// TransformGridE4M3 rounds a BF16 weight divided by its F32 1x32 block
+	// scale to E4M3, the FP8 grid a publisher computes in, as U32 words.
+	TransformGridE4M3 Transform = "grid_e4m3"
+	// TransformE8M0FromF32 stores power-of-two F32 scales as E8M0 exponents.
+	TransformE8M0FromF32 Transform = "e8m0_from_f32"
+
 	// TransformExpandE8M0 repeats each 32-row block scale for every output
 	// row, preserving its E8M0 byte value for MLX's row-wise MXFP8 layout.
 	TransformExpandE8M0 Transform = "expand_e8m0"
@@ -111,9 +117,12 @@ func Plan(inv Inventory, class Classification, policy quantizePolicy) ([]BlobSpe
 	case SourceFloat:
 		specs, err = planFloat(inv, class.Quantize, policy)
 	case SourcePrequantized:
-		if inv.Config.Architecture() == "DeepseekV41ForCausalLM" {
+		switch inv.Config.Architecture() {
+		case "DeepseekV41ForCausalLM":
 			specs, err = planDeepSeekV41(inv)
-		} else {
+		case nemoChonkArchitecture:
+			specs, err = planNemoChonk(inv, class.Quantize)
+		default:
 			specs, err = planPrequantized(inv)
 		}
 	case SourceBlockFP8:
