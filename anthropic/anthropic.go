@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,12 +37,39 @@ type ErrorResponse struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
+// Runners that enforce the window themselves report overflow in their own
+// error messages. Keep the actual counts for clients that compact and retry.
+var promptTooLongPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^request \(([0-9]+) tokens\) exceeds the available context size \(([0-9]+) tokens\), try increasing it$`),
+	regexp.MustCompile(`^(?:molmo3: )?input length \(([0-9]+) tokens\) exceeds the model's maximum context length \(([0-9]+) tokens\)$`),
+	regexp.MustCompile(`^The prompt is too long: ([0-9]+), model maximum context length: ([0-9]+)(?: \(ref: [^()]+\))?$`),
+}
+
+// PromptTooLongMessage includes the counts used by clients to compact history.
+func PromptTooLongMessage(tokens, limit int) string {
+	// A prompt that fills the window must leave at least one generation slot.
+	if tokens == limit {
+		limit--
+	}
+	return fmt.Sprintf("prompt is too long: %d tokens > %d maximum", tokens, limit)
+}
+
 // NewError creates a new ErrorResponse with the appropriate error type based on HTTP status code
 func NewError(code int, message string) ErrorResponse {
 	var etype string
 	switch code {
 	case http.StatusBadRequest:
 		etype = "invalid_request_error"
+		for _, pattern := range promptTooLongPatterns {
+			if m := pattern.FindStringSubmatch(message); m != nil {
+				tokens, err := strconv.Atoi(m[1])
+				limit, limitErr := strconv.Atoi(m[2])
+				if err == nil && limitErr == nil && limit > 0 && tokens >= limit {
+					message = PromptTooLongMessage(tokens, limit)
+				}
+				break
+			}
+		}
 	case http.StatusUnauthorized:
 		etype = "authentication_error"
 	case http.StatusForbidden:
@@ -446,6 +474,9 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 		Stream:   &stream,
 		Tools:    tools,
 		Think:    think,
+		// Keep the entire prompt and stop generation when the context fills.
+		Truncate: new(false),
+		Shift:    new(false),
 	}
 	logutil.Trace("anthropic: converted request", "req", TraceChatRequest(convertedRequest))
 
@@ -774,6 +805,9 @@ func ToMessagesResponse(id string, r api.ChatResponse) MessagesResponse {
 func mapStopReason(reason string, hasToolCalls bool) string {
 	if reason == "length" {
 		return "max_tokens"
+	}
+	if reason == "model_context_window_exceeded" {
+		return reason
 	}
 	if hasToolCalls {
 		return "tool_use"

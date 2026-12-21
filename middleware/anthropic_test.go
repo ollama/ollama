@@ -349,6 +349,12 @@ func TestAnthropicMessagesMiddleware(t *testing.T) {
 			if capturedRequest == nil {
 				t.Fatal("request was not captured")
 			}
+			if capturedRequest.Truncate == nil || *capturedRequest.Truncate {
+				t.Error("expected truncate=false")
+			}
+			if capturedRequest.Shift == nil || *capturedRequest.Shift {
+				t.Error("expected shift=false")
+			}
 
 			// Compare relevant fields
 			if capturedRequest.Model != tc.req.Model {
@@ -602,6 +608,36 @@ func TestAnthropicWriter_ErrorFromRoutes(t *testing.T) {
 			errorPayload:  gin.H{"error": "model is required"},
 			wantErrorType: "invalid_request_error",
 			wantMessage:   "model is required",
+		},
+		{
+			name:          "llama-server prompt overflow before streaming",
+			statusCode:    http.StatusBadRequest,
+			errorPayload:  gin.H{"error": "request (5010 tokens) exceeds the available context size (4096 tokens), try increasing it"},
+			wantErrorType: "invalid_request_error",
+			wantMessage:   "prompt is too long: 5010 tokens > 4096 maximum",
+			stream:        true,
+		},
+		{
+			name:          "MLX prompt overflow",
+			statusCode:    http.StatusBadRequest,
+			errorPayload:  gin.H{"error": "input length (5010 tokens) exceeds the model's maximum context length (4096 tokens)"},
+			wantErrorType: "invalid_request_error",
+			wantMessage:   "prompt is too long: 5010 tokens > 4096 maximum",
+		},
+		{
+			name:          "no room for the first output token",
+			statusCode:    http.StatusBadRequest,
+			errorPayload:  gin.H{"error": "input length (16 tokens) exceeds the model's maximum context length (16 tokens)"},
+			wantErrorType: "invalid_request_error",
+			wantMessage:   "prompt is too long: 16 tokens > 15 maximum",
+		},
+		{
+			name:          "remote prompt overflow with web search",
+			statusCode:    http.StatusBadRequest,
+			errorPayload:  gin.H{"error": "The prompt is too long: 5010, model maximum context length: 4096 (ref: fixture)"},
+			wantErrorType: "invalid_request_error",
+			wantMessage:   "prompt is too long: 5010 tokens > 4096 maximum",
+			webSearch:     true,
 		},
 		{
 			name:          "500 with gin.H error (internal error)",

@@ -445,12 +445,24 @@ func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
 	return s.launch.config.ContextShift && len(s.launch.projectors) == 0 && !shift && s.options.NumCtx > 1
 }
 
+// PromptTooLongError preserves the counts from the runner's prompt check.
+type PromptTooLongError struct {
+	PromptTokens  int
+	ContextLength int
+}
+
+func (e PromptTooLongError) Error() string { return promptTooLongMessage }
+
+func (e PromptTooLongError) Unwrap() error {
+	return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: e.Error()}
+}
+
 // noShiftNumPredict caps numPredict so generation stops when the context is
 // full, before llama-server would shift.
 func noShiftNumPredict(numPredict, numCtx, promptTokens int) (int, error) {
 	remaining := numCtx - promptTokens
 	if remaining <= 0 {
-		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return 0, PromptTooLongError{PromptTokens: promptTokens, ContextLength: numCtx}
 	}
 	if numPredict < 0 || numPredict > remaining {
 		return remaining, nil

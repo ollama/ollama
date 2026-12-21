@@ -4232,9 +4232,13 @@ func TestNoShiftNumPredict(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := noShiftNumPredict(tt.numPredict, 8, tt.promptTokens)
 			if tt.wantErr {
+				var tooLong PromptTooLongError
+				if !errors.As(err, &tooLong) || tooLong.PromptTokens != tt.promptTokens || tooLong.ContextLength != 8 {
+					t.Fatalf("expected overflow counts for %d tokens in an 8 token window, got %#v", tt.promptTokens, err)
+				}
 				var serr api.StatusError
-				if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest {
-					t.Fatalf("err = %v, want 400 status error", err)
+				if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest || serr.ErrorMessage != promptTooLongMessage {
+					t.Fatalf("err = %v, want 400 %q", err, promptTooLongMessage)
 				}
 				return
 			}

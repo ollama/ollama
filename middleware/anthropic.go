@@ -23,9 +23,27 @@ import (
 // AnthropicWriter wraps the response writer to transform Ollama responses to Anthropic format
 type AnthropicWriter struct {
 	BaseWriter
-	stream    bool
-	id        string
-	converter *anthropic.StreamConverter
+	stream        bool
+	id            string
+	converter     *anthropic.StreamConverter
+	maxTokens     int
+	contextLength int
+}
+
+func (w *AnthropicWriter) SetContextLength(n int) { w.contextLength = n }
+
+func (*AnthropicWriter) PromptTooLongMessage(tokens, limit int) string {
+	return anthropic.PromptTooLongMessage(tokens, limit)
+}
+
+// Ollama reports both output and context limits as "length". Use the
+// original request budget, since the runner caps num_predict to fit.
+func (w *AnthropicWriter) withContextStopReason(r api.ChatResponse) api.ChatResponse {
+	if r.DoneReason == "length" && r.EvalCount < w.maxTokens &&
+		w.contextLength > 0 && r.PromptEvalCount+r.EvalCount >= w.contextLength {
+		r.DoneReason = "model_context_window_exceeded"
+	}
+	return r
 }
 
 func (w *AnthropicWriter) writeError(data []byte) (int, error) {
@@ -66,6 +84,7 @@ func (w *AnthropicWriter) writeResponse(data []byte) (int, error) {
 	if w.stream && errMsg != "" {
 		return w.writeError(data)
 	}
+	chatResponse = w.withContextStopReason(chatResponse)
 
 	if w.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
@@ -129,6 +148,12 @@ type WebSearchAnthropicWriter struct {
 // SetThinking keeps web-search follow-ups aligned with the resolved chat request.
 func (w *WebSearchAnthropicWriter) SetThinking(think *api.ThinkValue) {
 	w.chatReq.Think = think
+}
+
+func (w *WebSearchAnthropicWriter) SetContextLength(n int) { w.inner.SetContextLength(n) }
+
+func (w *WebSearchAnthropicWriter) PromptTooLongMessage(tokens, limit int) string {
+	return w.inner.PromptTooLongMessage(tokens, limit)
 }
 
 type webSearchLoopResult struct {
@@ -504,7 +529,7 @@ func (w *WebSearchAnthropicWriter) startLoopContext() (context.Context, context.
 }
 
 func (w *WebSearchAnthropicWriter) combineServerAndFinalContent(serverContent []anthropic.ContentBlock, finalResponse api.ChatResponse, usage anthropic.Usage) anthropic.MessagesResponse {
-	converted := anthropic.ToMessagesResponse(w.inner.id, finalResponse)
+	converted := anthropic.ToMessagesResponse(w.inner.id, w.inner.withContextStopReason(finalResponse))
 
 	content := make([]anthropic.ContentBlock, 0, len(serverContent)+len(converted.Content))
 	content = append(content, serverContent...)
@@ -548,7 +573,7 @@ func (w *WebSearchAnthropicWriter) callFollowUpChat(ctx context.Context, message
 
 func (w *WebSearchAnthropicWriter) writePassthroughStreamChunk(chatResponse api.ChatResponse) error {
 	w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
-	events := w.inner.converter.Process(chatResponse)
+	events := w.inner.converter.Process(w.inner.withContextStopReason(chatResponse))
 	for _, event := range events {
 		switch e := event.Data.(type) {
 		case anthropic.MessageStartEvent:
@@ -826,6 +851,7 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 			stream:     req.Stream,
 			id:         messageID,
 			converter:  anthropic.NewStreamConverter(messageID, req.Model, estimatedTokens),
+			maxTokens:  req.MaxTokens,
 		}
 
 		if req.Stream {
