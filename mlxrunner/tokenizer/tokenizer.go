@@ -7,6 +7,8 @@
 
 package tokenizer
 
+import "sync"
+
 // TokenizerType identifies the tokenization algorithm
 type TokenizerType int
 
@@ -29,6 +31,11 @@ type Vocabulary struct {
 
 	// Precomputed byte token IDs for <0xNN> fallback (256 entries, -1 if not found)
 	byteTokens [256]int32
+
+	// Indexes of Reverse and Merges for the merge loop; see buildMergeIndex.
+	mergeIndexOnce sync.Once
+	runeIDs        []int32
+	pairMergesByID map[uint64]bpeMerge
 }
 
 // Tokenizer handles BPE and SentencePiece tokenization

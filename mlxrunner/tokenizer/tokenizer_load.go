@@ -193,6 +193,8 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		}
 	}
 
+	// Build now so the first request does not pay for it.
+	t.vocab.buildMergeIndex()
 	return t, nil
 }
 
