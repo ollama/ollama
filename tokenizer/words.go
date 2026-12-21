@@ -6,8 +6,8 @@ import (
 	"unicode/utf8"
 )
 
-// These patterns cover the entire input. Scanning the alternatives in
-// priority order avoids a regexp search and capture allocation per piece.
+// Scanning the alternatives in priority order avoids a regexp search and
+// capture allocation per piece. Isolated splits also emit unmatched spans.
 type wordPattern int
 
 const (
@@ -17,6 +17,9 @@ const (
 	qwenMarkWords
 	tekkenWords
 	tekkenSingleNumberWords
+	numberTriples
+	cjkRuns
+	deepSeekWords
 )
 
 const (
@@ -27,11 +30,17 @@ const (
 	tekkenSuffix  = `| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 	tekkenNumbers = `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`
 	tekkenPattern = tekkenPrefix + tekkenNumbers + tekkenSuffix
+
+	// DeepSeek's published pattern contains literal CR and LF characters.
+	deepSeekPattern = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"
 )
 
 var contractionPrefixes = strings.Split(contractions, "|")
 
 var wordPatterns = map[string]wordPattern{
+	`\p{N}{1,3}`:                          numberTriples,
+	"[一-龥\u3040-\u309f\u30a0-\u30ff]+":    cjkRuns,
+	deepSeekPattern:                       deepSeekWords,
 	tekkenPattern:                         tekkenWords,
 	tekkenPrefix + `\p{N}` + tekkenSuffix: tekkenSingleNumberWords,
 	defaultBPEPattern:                     gpt2Words,
@@ -47,10 +56,11 @@ const (
 	number
 	space
 	symbol
+	unmatched
 )
 
-// The patterns agree on ASCII. Classify each byte once so the scanner
-// can use a single lookup even when it peeks at the next word.
+// Classify ASCII once for the common word patterns. DeepSeek also
+// distinguishes punctuation from unmatched control bytes.
 var asciiWordClasses = func() (table [utf8.RuneSelf]wordClass) {
 	for i := range table {
 		table[i] = gpt2Words.unicodeClass(rune(i))
@@ -105,6 +115,14 @@ func tekkenWordLen(s string) int {
 }
 
 func (p wordPattern) split(text string, yield func(string)) {
+	switch p {
+	case numberTriples, cjkRuns:
+		p.splitRuns(text, yield)
+		return
+	case deepSeekWords:
+		splitDeepSeek(text, yield)
+		return
+	}
 	for len(text) > 0 {
 		n := p.next(text)
 		piece := text[:n]
@@ -167,28 +185,7 @@ func (p wordPattern) next(s string) int {
 	}
 
 	if kind == space {
-		// Prefer all whitespace through the last newline. Otherwise the
-		// trailing lookahead gives back one rune before non-whitespace.
-		lastNewline, last := 0, 0
-		for i, r := range s {
-			if !unicode.IsSpace(r) {
-				if lastNewline != 0 {
-					return lastNewline
-				}
-				if last != 0 {
-					return last
-				}
-				return i
-			}
-			last = i
-			if p != gpt2Words && (r == '\r' || r == '\n') {
-				lastNewline = i + 1
-			}
-		}
-		if lastNewline != 0 {
-			return lastNewline
-		}
-		return len(s)
+		return whitespaceLen(s, p != gpt2Words)
 	}
 
 	limit := len(s)
@@ -209,6 +206,142 @@ func (p wordPattern) next(s string) int {
 	}
 	if kind == symbol && p != gpt2Words {
 		for end < len(s) && (s[end] == '\r' || s[end] == '\n' || tekken && s[end] == '/') {
+			end++
+		}
+	}
+	return end
+}
+
+// Prefer all whitespace through the last newline. Otherwise the trailing
+// lookahead gives back one rune before non-whitespace.
+func whitespaceLen(s string, groupNewlines bool) int {
+	lastNewline, last := 0, 0
+	for i, r := range s {
+		if !unicode.IsSpace(r) {
+			if lastNewline != 0 {
+				return lastNewline
+			}
+			if last != 0 {
+				return last
+			}
+			return i
+		}
+		last = i
+		if groupNewlines && (r == '\r' || r == '\n') {
+			lastNewline = i + 1
+		}
+	}
+	if lastNewline != 0 {
+		return lastNewline
+	}
+	return len(s)
+}
+
+// Isolate left-aligned triples of numbers or whole runs of Han and kana.
+// The ranges are the publisher's exact character class, not all CJK scripts.
+func (p wordPattern) splitRuns(s string, yield func(string)) {
+	start, count := 0, 0
+	for i, r := range s {
+		var match bool
+		if p == numberTriples {
+			match = '0' <= r && r <= '9' || r >= utf8.RuneSelf && unicode.IsNumber(r)
+		} else {
+			match = '一' <= r && r <= '龥' || '\u3040' <= r && r <= '\u30ff'
+		}
+		if match != (count > 0) || p == numberTriples && count == 3 {
+			if i > start {
+				yield(s[start:i])
+			}
+			start, count = i, 0
+		}
+		if match {
+			count++
+		}
+	}
+	if start < len(s) {
+		yield(s[start:])
+	}
+}
+
+func deepSeekClass(r rune) wordClass {
+	if r < utf8.RuneSelf {
+		k := asciiWordClasses[r]
+		if k == number || k == symbol && (r < '!' || r == 0x7f) {
+			return unmatched
+		}
+		return k
+	}
+	switch {
+	case unicode.IsLetter(r) || unicode.IsMark(r):
+		return letter
+	case unicode.IsPunct(r) || unicode.IsSymbol(r):
+		return symbol
+	case unicode.IsSpace(r):
+		return space
+	default:
+		return unmatched
+	}
+}
+
+func splitDeepSeek(s string, yield func(string)) {
+	// Consecutive unmatched runes, such as an isolated triple of digits,
+	// form one piece up to the start of the next match.
+	start := 0
+	for i := 0; i < len(s); {
+		n := deepSeekMatch(s[i:])
+		if n == 0 {
+			_, size := utf8.DecodeRuneInString(s[i:])
+			i += size
+			continue
+		}
+		if start < i {
+			yield(s[start:i])
+		}
+		yield(s[i : i+n])
+		i += n
+		start = i
+	}
+	if start < len(s) {
+		yield(s[start:])
+	}
+}
+
+func deepSeekMatch(s string) int {
+	r, size := utf8.DecodeRuneInString(s)
+	kind := deepSeekClass(r)
+	// ASCII punctuation followed by ASCII letters takes priority over a
+	// general punctuation run. Stop before any non-ASCII letter.
+	if kind == symbol && r < utf8.RuneSelf {
+		end := 1
+		for end < len(s) && s[end] < utf8.RuneSelf && asciiWordClasses[s[end]] == letter {
+			end++
+		}
+		if end > 1 {
+			return end
+		}
+	}
+	if (kind == space || kind == unmatched) && r != '\r' && r != '\n' && size < len(s) {
+		next, _ := utf8.DecodeRuneInString(s[size:])
+		if k := deepSeekClass(next); k == letter || r == ' ' && k == symbol {
+			kind = k
+		}
+	}
+	switch kind {
+	case unmatched:
+		return 0
+	case space:
+		return whitespaceLen(s, true)
+	}
+
+	end := len(s)
+	for i, next := range s[size:] {
+		if deepSeekClass(next) != kind {
+			end = size + i
+			break
+		}
+	}
+	if kind == symbol {
+		for end < len(s) && (s[end] == '\r' || s[end] == '\n') {
 			end++
 		}
 	}

@@ -24,6 +24,16 @@ import (
 
 func loadTokenizerReference(t testing.TB, modelName string) []byte {
 	t.Helper()
+	// These models have no tokenizer.json layer in the Ollama registry.
+	switch modelName {
+	case "deepseek-v4.1-flash":
+		return loadPinnedTokenizerFile(t, "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/resolve/314113f8a7dadb388215396ba5fbee2c610a04d6/tokenizer.json",
+			"c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b")
+	case "mistral-5-nano":
+		// Use the tokenizer.json conversion of Mistral's Tekken vocabulary.
+		return loadPinnedTokenizerFile(t, "https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-Lossless/resolve/faa3a23d60f163830ad79b92947ae7b60d36304b/tokenizer.json",
+			"d995d0952ec4b6fb743eba4c9f8971541b15b94d989013bf4a5c06744a83bf27")
+	}
 	name := model.ParseName(modelName)
 	fetch := os.Getenv("FETCH_TOKENIZERS") != "" || os.Getenv("VERIFY_TOKENIZERS") != ""
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
@@ -98,6 +108,9 @@ func loadTokenizerReference(t testing.TB, modelName string) []byte {
 // bytes on every read, including cache hits, before passing them to Python.
 func loadPinnedTokenizerFile(t testing.TB, url, digest string) []byte {
 	t.Helper()
+	if os.Getenv("FETCH_TOKENIZERS") == "" && os.Getenv("VERIFY_TOKENIZERS") == "" {
+		t.Skip("set FETCH_TOKENIZERS=1 to download tokenizer data only")
+	}
 	path := filepath.Join("..", ".cache", "tokenizers", "sha256-"+digest)
 	data, err := os.ReadFile(path)
 	missing := errors.Is(err, os.ErrNotExist)

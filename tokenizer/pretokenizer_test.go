@@ -173,6 +173,7 @@ func FuzzWordPatterns(f *testing.F) {
 		" Á \u0301x नमस्ते ١٢٣٤³", "a\u0085\u00a0\t \r  \n \t b\n  ",
 		"x\xff\xc0a\x00é", "x :)\n\n.foo/\r\n123\tXYZ",
 		"⚠️FOOBar1234567890 a\u0301A\u0301B ÜǲŽa US中ZZ", "HTTPServer\r\n//中文abcⅢ١٢٣٤５",
+		"!ABCé +12½Ⅳ中\u3040\u30ff龥龦\x00\x00A\r\n", "\xb6A",
 	} {
 		f.Add(text)
 	}
@@ -198,7 +199,7 @@ func FuzzWordPatterns(f *testing.F) {
 			c.fast.split(text, func(s string) { got = append(got, s) })
 			c.reference.split(text, func(s string) { want = append(want, s) })
 			if !slices.Equal(got, want) {
-				t.Errorf("%s split %q into %q, want %q", c.pattern, text, got, want)
+				t.Errorf("%q split %q into %q, want %q", c.pattern, text, got, want)
 			}
 		}
 	})

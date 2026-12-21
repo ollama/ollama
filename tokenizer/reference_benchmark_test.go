@@ -27,18 +27,7 @@ func BenchmarkTokenizerReference(b *testing.B) {
 		{"muse-glimmer:30b-nvfp4", "<|begin_of_text|>"},
 	} {
 		b.Run(model.name, func(b *testing.B) {
-			var data []byte
-			switch model.name {
-			case "mistral-5-nano":
-				// Use the tokenizer.json conversion of Mistral's Tekken vocabulary.
-				data = loadHuggingFaceTokenizer(b, "botdevhq/Mistral-5-Nano-95B-MLX-Lossless", "faa3a23d60f163830ad79b92947ae7b60d36304b",
-					"d995d0952ec4b6fb743eba4c9f8971541b15b94d989013bf4a5c06744a83bf27")
-			case "deepseek-v4.1-flash":
-				data = loadHuggingFaceTokenizer(b, "deepseek-ai/DeepSeek-V4.1-Flash", "314113f8a7dadb388215396ba5fbee2c610a04d6",
-					"c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b")
-			default:
-				data = loadTokenizerReference(b, model.name)
-			}
+			data := loadTokenizerReference(b, model.name)
 			tok, err := tokenizer.LoadFromBytes(data)
 			if err != nil {
 				b.Fatal(err)
@@ -116,16 +105,6 @@ func benchmarkConcurrent(b *testing.B, tok *tokenizer.Tokenizer, text string, ca
 	for _, ids := range results {
 		compareReference(b, "token", ids, want)
 	}
-}
-
-// Some models have no tokenizer.json layer in the Ollama registry.
-func loadHuggingFaceTokenizer(b *testing.B, repo, revision, digest string) []byte {
-	b.Helper()
-	if os.Getenv("FETCH_TOKENIZERS") == "" && os.Getenv("VERIFY_TOKENIZERS") == "" {
-		b.Skip("set FETCH_TOKENIZERS=1 to download tokenizer data only")
-	}
-	url := "https://huggingface.co/" + repo + "/resolve/" + revision + "/tokenizer.json"
-	return loadPinnedTokenizerFile(b, url, digest)
 }
 
 // Run after b.Loop stops the Go timer. Python times only encoding and ID

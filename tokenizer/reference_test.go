@@ -19,7 +19,7 @@ type tokenizerReferenceCase struct {
 	want  []int32
 }
 
-// Native tokenizers share the same inputs but get their expected IDs from Python.
+// An empty family uses only the live Python reference for expected IDs.
 func referenceCases(family string) []tokenizerReferenceCase {
 	cases := []struct {
 		name, input string
@@ -503,8 +503,15 @@ func TestTokenizerReference(t *testing.T) {
 			{"special token boundary", "a  <|begin_of_text|>b", []int32{77, 256, 200000, 78}},
 			{"repeated special token", "<|begin_of_text|>x<|begin_of_text|>", []int32{200000, 100, 200000}},
 		}},
+		{model: "deepseek-v4.1-flash", cases: []tokenizerReferenceCase{
+			{name: "isolated numbers and CJK", input: "abc1234567一龥龦\u3040かなカナ\u30ffabc١٢٣Ⅳ½"},
+			{name: "punctuation and gaps", input: "!ABCé ++word ?foo中\r\n\x00\x00𝛂\u200d👩‍💻"},
+		}},
 	}
 	for _, tt := range models {
+		if tt.family == "" && !verify {
+			continue
+		}
 		t.Run(tt.model, func(t *testing.T) {
 			data := loadTokenizerReference(t, tt.model)
 			tok, err := tokenizer.LoadFromBytes(data)
@@ -522,7 +529,7 @@ func TestTokenizerReference(t *testing.T) {
 			for i, tc := range modelCases {
 				t.Run(tc.name, func(t *testing.T) {
 					got := tok.Encode(tc.input, false)
-					if i < fixed && (tc.want == nil || !slices.Equal(got, tc.want)) {
+					if tt.family != "" && i < fixed && (tc.want == nil || !slices.Equal(got, tc.want)) {
 						t.Errorf("token IDs for %q:\n got: %v\nwant: %v", tc.input, got, tc.want)
 					}
 					if verify {
