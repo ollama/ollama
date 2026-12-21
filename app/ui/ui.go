@@ -1411,9 +1411,10 @@ func (s *Server) renameChat(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("chat not found: %w", err)
 	}
 
-	// Update the title
+	// Update only the title. Saving the whole chat would rewrite its
+	// messages from this copy, which has no attachment data.
 	chat.Title = req.Title
-	if err := s.Store.SetChat(*chat); err != nil {
+	if err := s.Store.UpdateChatTitle(cid, req.Title); err != nil {
 		return fmt.Errorf("failed to update chat: %w", err)
 	}
 

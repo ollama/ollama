@@ -564,6 +564,14 @@ func (s *Store) UpdateChatBrowserState(chatID string, state json.RawMessage) err
 	return s.db.updateChatBrowserState(chatID, state)
 }
 
+func (s *Store) UpdateChatTitle(chatID, title string) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+
+	return s.db.updateChatTitle(chatID, title)
+}
+
 func (s *Store) User() (*User, error) {
 	if err := s.ensureDB(); err != nil {
 		return nil, err
