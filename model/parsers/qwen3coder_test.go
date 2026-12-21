@@ -1082,6 +1082,7 @@ func TestQwen3CoderParserDoneFlushesBufferedContent(t *testing.T) {
 		{name: "trailing whitespace", chunks: []string{"answer", " \n"}, want: "answer \n"},
 		{name: "partial opener", chunks: []string{"answer ", "<tool_"}, want: "answer <tool_"},
 		{name: "empty open tool call", chunks: []string{"<tool_call>"}, want: "<tool_call>"},
+		{name: "indented opener", chunks: []string{"Example:\n\n    ", "<tool_", "call>"}, want: "Example:\n\n    <tool_call>"},
 		{name: "truncated tool call", chunks: []string{"<tool_call>", "<function=test>"}, want: "<tool_call><function=test>"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
