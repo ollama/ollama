@@ -164,8 +164,8 @@ func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string
 		p.state = glimmerParserTool
 	default:
 		p.state = glimmerParserContent
-		// Only keep an unlisted tool name when it was explicitly addressed.
-		if !p.isCommentaryRecipient(p.recipient) && (!addressed || !glimmerToolRecipient(recipient)) {
+		keepRecipient := p.isCommentaryRecipient(p.recipient) || (addressed && glimmerToolRecipient(recipient))
+		if !keepRecipient {
 			p.recipient = ""
 		}
 	}
