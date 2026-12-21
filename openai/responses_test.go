@@ -3619,3 +3619,71 @@ func TestToResponse_TextWithToolCalls(t *testing.T) {
 		t.Errorf("output mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestResponsesStreamConverter_MultichunkItems(t *testing.T) {
+	c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
+	var events []ResponsesStreamEvent
+	for _, message := range []api.Message{
+		{Thinking: "look "},
+		{Thinking: "up", Content: "first "},
+		{Content: "answer"},
+		{ToolCalls: []api.ToolCall{{ID: "call_1", Function: api.ToolCallFunction{Name: "search"}}}},
+		{Thinking: "check "},
+		{Thinking: "again", Content: "café "},
+		{Content: "🦙"},
+	} {
+		events = append(events, c.Process(api.ChatResponse{Message: message})...)
+	}
+	events = append(events, c.Process(api.ChatResponse{Done: true})...)
+
+	// Inspect the earlier events after both buffers have been reused.
+	var done []string
+	for _, event := range events {
+		switch event.Event {
+		case "response.output_text.done", "response.reasoning_summary_text.done":
+			done = append(done, event.Data.(map[string]any)["text"].(string))
+		}
+	}
+	want := []string{"look up", "first answer", "check again", "café 🦙"}
+	if diff := cmp.Diff(want, done); diff != "" {
+		t.Fatalf("completed text (-want +got):\n%s", diff)
+	}
+	output := events[len(events)-1].Data.(map[string]any)["response"].(map[string]any)["output"].([]any)
+	if len(output) != 5 {
+		t.Fatalf("output count = %d, want 5", len(output))
+	}
+	var final []string
+	for _, raw := range output {
+		item := raw.(map[string]any)
+		switch item["type"] {
+		case "reasoning":
+			final = append(final, item["encrypted_content"].(string))
+		case "message":
+			final = append(final, item["content"].([]map[string]any)[0]["text"].(string))
+		}
+	}
+	if diff := cmp.Diff(want, final); diff != "" {
+		t.Fatalf("terminal text (-want +got):\n%s", diff)
+	}
+}
+
+func BenchmarkResponsesStreamConverter(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		message api.Message
+	}{
+		{"text", api.Message{Content: "abcd"}},
+		{"reasoning", api.Message{Thinking: "abcd"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
+				for range 16384 {
+					c.Process(api.ChatResponse{Message: tc.message})
+				}
+				c.Process(api.ChatResponse{Done: true})
+			}
+		})
+	}
+}
