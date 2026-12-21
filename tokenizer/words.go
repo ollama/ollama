@@ -20,7 +20,34 @@ const (
 	numberTriples
 	cjkRuns
 	deepSeekWords
+	o200kWords
+	o200kIsolatedWords
 )
+
+// Words end where an uppercase letter follows a lowercase one.
+func (p wordPattern) splitsCase() bool {
+	return p == tekkenWords || p == tekkenSingleNumberWords || p.joinsContractions()
+}
+
+// A contraction extends the word before it instead of standing alone.
+func (p wordPattern) joinsContractions() bool {
+	return p == o200kWords || p == o200kIsolatedWords
+}
+
+// Punctuation can end with slashes as well as newlines.
+func (p wordPattern) slashSuffix() bool {
+	return p == tekkenWords || p == tekkenSingleNumberWords || p == o200kWords
+}
+
+// Earlier stages isolate numbers and CJK before the word pattern runs.
+func (p wordPattern) isolated() bool {
+	return p == deepSeekWords || p == o200kIsolatedWords
+}
+
+// Digits group in threes from the left.
+func (p wordPattern) leftTriples() bool {
+	return p == llamaWords || p == o200kWords || p.isolated()
+}
 
 const (
 	contractions       = "'s|'t|'re|'ve|'m|'ll|'d"
@@ -31,6 +58,8 @@ const (
 	tekkenNumbers = `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`
 	tekkenPattern = tekkenPrefix + tekkenNumbers + tekkenSuffix
 
+	o200kPrefix = `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+` + foldedContractions + `?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*` + foldedContractions + `?`
+
 	// DeepSeek's published pattern contains literal CR and LF characters.
 	deepSeekPattern = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"
 )
@@ -38,12 +67,14 @@ const (
 var contractionPrefixes = strings.Split(contractions, "|")
 
 var wordPatterns = map[string]wordPattern{
-	`\p{N}{1,3}`:                          numberTriples,
-	"[一-龥\u3040-\u309f\u30a0-\u30ff]+":    cjkRuns,
-	deepSeekPattern:                       deepSeekWords,
-	tekkenPattern:                         tekkenWords,
-	tekkenPrefix + `\p{N}` + tekkenSuffix: tekkenSingleNumberWords,
-	defaultBPEPattern:                     gpt2Words,
+	`\p{N}{1,3}`:                               numberTriples,
+	"[一-龥\u3040-\u309f\u30a0-\u30ff]+":         cjkRuns,
+	deepSeekPattern:                            deepSeekWords,
+	tekkenPattern:                              tekkenWords,
+	tekkenPrefix + `\p{N}` + tekkenSuffix:      tekkenSingleNumberWords,
+	defaultBPEPattern:                          gpt2Words,
+	o200kPrefix + `|\p{N}{1,3}` + tekkenSuffix: o200kWords,
+	o200kPrefix + `| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`:                                                      o200kIsolatedWords,
 	foldedContractions + `|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`:        llamaWords,
 	foldedContractions + `|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`:             qwenWords,
 	foldedContractions + `|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`: qwenMarkWords,
@@ -116,13 +147,30 @@ func tekkenWordLen(s string) int {
 	return end
 }
 
+// One rune other than a letter, number or newline can precede a word.
+func (p wordPattern) casedWord(s string, r rune, size int) int {
+	start := 0
+	if properties(r)&(isLetter|isMark) == 0 {
+		start = size
+	}
+	n := tekkenWordLen(s[start:])
+	if n == 0 {
+		return 0
+	}
+	n += start
+	if p.joinsContractions() {
+		n += p.contractionLen(s[n:])
+	}
+	return n
+}
+
 func (p wordPattern) split(text string, yield func(string)) {
 	switch p {
 	case numberTriples, cjkRuns:
 		p.splitRuns(text, yield)
 		return
-	case deepSeekWords:
-		splitDeepSeek(text, yield)
+	case deepSeekWords, o200kIsolatedWords:
+		p.splitIsolated(text, yield)
 		return
 	}
 	for len(text) > 0 {
@@ -143,21 +191,31 @@ func (p wordPattern) split(text string, yield func(string)) {
 	}
 }
 
+func (p wordPattern) contractionLen(s string) int {
+	if s == "" || s[0] != '\'' {
+		return 0
+	}
+	// Contractions have one or two letters. Compare whole runes since
+	// case folding can match letters with different UTF-8 widths.
+	_, first := utf8.DecodeRuneInString(s[1:])
+	_, second := utf8.DecodeRuneInString(s[1+first:])
+	for _, prefix := range contractionPrefixes {
+		end := 1 + first
+		if len(prefix) == 3 {
+			end += second
+		}
+		if s[:end] == prefix || p != gpt2Words && strings.EqualFold(s[:end], prefix) {
+			return end
+		}
+	}
+	return 0
+}
+
 func (p wordPattern) next(s string) int {
-	tekken := p == tekkenWords || p == tekkenSingleNumberWords
-	if !tekken && s[0] == '\'' {
-		// Contractions have one or two letters. Compare whole runes since
-		// case folding can match letters with different UTF-8 widths.
-		_, first := utf8.DecodeRuneInString(s[1:])
-		_, second := utf8.DecodeRuneInString(s[1+first:])
-		for _, prefix := range contractionPrefixes {
-			end := 1 + first
-			if len(prefix) == 3 {
-				end += second
-			}
-			if s[:end] == prefix || p != gpt2Words && strings.EqualFold(s[:end], prefix) {
-				return end
-			}
+	splitsCase := p.splitsCase()
+	if !splitsCase {
+		if n := p.contractionLen(s); n > 0 {
+			return n
 		}
 	}
 
@@ -166,13 +224,9 @@ func (p wordPattern) next(s string) int {
 		r, end = utf8.DecodeRuneInString(s)
 	}
 	kind := p.class(r)
-	if tekken && kind != number && r != '\r' && r != '\n' {
-		start := 0
-		if kind != letter && properties(r)&isMark == 0 {
-			start = end
-		}
-		if n := tekkenWordLen(s[start:]); n > 0 {
-			return start + n
+	if splitsCase && kind != number && r != '\r' && r != '\n' {
+		if n := p.casedWord(s, r, end); n > 0 {
+			return n
 		}
 	}
 	// A space can prefix punctuation or a word. Llama and Qwen also
@@ -192,7 +246,7 @@ func (p wordPattern) next(s string) int {
 
 	limit := len(s)
 	if kind == number && p != gpt2Words && p != tekkenWords {
-		if p != llamaWords {
+		if !p.leftTriples() {
 			return end
 		}
 		limit = 3
@@ -207,7 +261,7 @@ func (p wordPattern) next(s string) int {
 		count++
 	}
 	if kind == symbol && p != gpt2Words {
-		for end < len(s) && (s[end] == '\r' || s[end] == '\n' || tekken && s[end] == '/') {
+		for end < len(s) && (s[end] == '\r' || s[end] == '\n' || p.slashSuffix() && s[end] == '/') {
 			end++
 		}
 	}
@@ -286,12 +340,12 @@ func deepSeekClass(r rune) wordClass {
 	}
 }
 
-func splitDeepSeek(s string, yield func(string)) {
+func (p wordPattern) splitIsolated(s string, yield func(string)) {
 	// Consecutive unmatched runes, such as an isolated triple of digits,
 	// form one piece up to the start of the next match.
 	start := 0
 	for i := 0; i < len(s); {
-		n := deepSeekMatch(s[i:])
+		n := p.isolatedMatch(s[i:])
 		if n == 0 {
 			_, size := utf8.DecodeRuneInString(s[i:])
 			i += size
@@ -309,9 +363,22 @@ func splitDeepSeek(s string, yield func(string)) {
 	}
 }
 
-func deepSeekMatch(s string) int {
+func (p wordPattern) isolatedMatch(s string) int {
 	r, size := utf8.DecodeRuneInString(s)
 	kind := deepSeekClass(r)
+	if p == o200kIsolatedWords {
+		if r != '\r' && r != '\n' && properties(r)&isNumber == 0 {
+			if n := p.casedWord(s, r, size); n > 0 {
+				return n
+			}
+		}
+		if r == ' ' && size < len(s) {
+			if next, _ := utf8.DecodeRuneInString(s[size:]); deepSeekClass(next) == symbol {
+				kind = symbol
+			}
+		}
+		return isolatedRun(s, kind, size)
+	}
 	// ASCII punctuation followed by ASCII letters takes priority over a
 	// general punctuation run. Stop before any non-ASCII letter.
 	if kind == symbol && r < utf8.RuneSelf {
@@ -329,6 +396,10 @@ func deepSeekMatch(s string) int {
 			kind = k
 		}
 	}
+	return isolatedRun(s, kind, size)
+}
+
+func isolatedRun(s string, kind wordClass, size int) int {
 	switch kind {
 	case unmatched:
 		return 0

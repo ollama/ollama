@@ -11,8 +11,8 @@ import (
 // observable without loading a model. Share only the immutable vocabulary.
 func pieceTokenizer(v *Vocabulary, pattern wordPattern) *Tokenizer {
 	t := &Tokenizer{vocab: v, pretokenizer: []pretokenizer{{words: pattern}}}
-	if pattern == deepSeekWords {
-		t.pretokenizer = []pretokenizer{{words: numberTriples}, {words: cjkRuns}, {words: deepSeekWords}}
+	if pattern.isolated() {
+		t.pretokenizer = []pretokenizer{{words: numberTriples}, {words: cjkRuns}, {words: pattern}}
 	}
 	t.preparePieces()
 	return t
@@ -28,7 +28,16 @@ func pieceTokenizers() []*Tokenizer {
 		}
 	}
 	var models []*Tokenizer
-	for _, p := range []wordPattern{llamaWords, qwenWords, qwenMarkWords, tekkenWords, tekkenSingleNumberWords, deepSeekWords} {
+	for _, data := range []string{rightAlignedDigitsPretokenizer, mergedNewlinesPretokenizer} {
+		stages, err := loadPretokenizers([]byte(data))
+		if err != nil {
+			panic(err)
+		}
+		tok := &Tokenizer{vocab: v, pretokenizer: stages}
+		tok.preparePieces()
+		models = append(models, tok)
+	}
+	for _, p := range []wordPattern{llamaWords, qwenWords, qwenMarkWords, tekkenWords, tekkenSingleNumberWords, deepSeekWords, o200kWords, o200kIsolatedWords} {
 		tok := pieceTokenizer(v, p)
 		models = append(models, tok)
 	}
@@ -100,6 +109,7 @@ func FuzzCachedWords(f *testing.F) {
 	models := pieceTokenizers()
 	for _, s := range []string{
 		"a\x00b a\x00 \x00a\x00 12345678",
+		"don't DON'T ''s x'S 'tis it'll've\n 'ſ .\r\n\n b!\n\n  1234 1234a",
 		"'s..Hello\r\n/\t\t/HTTPServer1234567",
 		"Á  \t\n\t\n  ٣٤５ü 中かな\xff",
 		"x\r\n/ 123\n\n\tⅣ\x00",

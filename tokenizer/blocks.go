@@ -57,8 +57,7 @@ func (m wordMasks) starts(pattern wordPattern) uint64 {
 	// Tekken's punctuation suffix accepts both newlines and slashes.
 	// Treat a slash run after punctuation and newlines as part of that
 	// suffix. Let the scalar scanner handle multiple runs or missing context.
-	tekken := pattern == tekkenWords || pattern == tekkenSingleNumberWords
-	if tekken {
+	if pattern.slashSuffix() {
 		start := m.slash & (m.newline << 1)
 		if start&(start-1) != 0 {
 			return 0
@@ -84,7 +83,7 @@ func (m wordMasks) starts(pattern wordPattern) uint64 {
 	// of a punctuation run (".foo" vs "..foo" or " .foo").
 	prefix := punct &^ ((punct | m.space) << 1)
 	joined := letters & ((letters | horiz | prefix) << 1)
-	if tekken {
+	if pattern.splitsCase() {
 		joined &^= m.upper & (m.lower << 1)
 	}
 	joined |= punct & ((punct | m.space) << 1)
@@ -93,11 +92,11 @@ func (m wordMasks) starts(pattern wordPattern) uint64 {
 	// Leave the last horizontal space for the next word. DeepSeek has
 	// already isolated digit runs at an earlier stage.
 	next := horiz >> 1
-	if pattern == deepSeekWords {
+	if pattern.isolated() {
 		next |= m.digit >> 1
 	}
 	joined |= horiz & (horiz << 1) & next
-	if pattern == llamaWords || pattern == deepSeekWords || pattern == tekkenWords {
+	if pattern.leftTriples() || pattern == tekkenWords {
 		// Four or more digits require grouping from the correct end.
 		pairs := m.digit & (m.digit << 1)
 		if pairs&(pairs<<2) != 0 {
@@ -114,6 +113,9 @@ const wordStride = 56
 
 func (e *encoder) words(s string, ids []int32) []int32 {
 	pc := e.pieces
+	if pc.spans {
+		return e.spans(s, ids)
+	}
 	if pc.pattern == 0 {
 		return e.sentencePieces(s, ids)
 	}
@@ -121,7 +123,7 @@ func (e *encoder) words(s string, ids []int32) []int32 {
 		return e.scalarWords(s, ids)
 	}
 	table := &asciiClasses
-	if pc.pattern == llamaWords || pc.pattern == qwenWords || pc.pattern == qwenMarkWords {
+	if pc.pattern == llamaWords || pc.pattern == qwenWords || pc.pattern == qwenMarkWords || pc.pattern.joinsContractions() {
 		table = &contractionClasses
 	}
 

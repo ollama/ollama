@@ -18,6 +18,7 @@ type pretokenizer struct {
 	whitespaceGroup     int
 	numberGroup         int
 	requireWordBoundary bool
+	whitespaceCuts      bool // splits the same on both sides of a cut
 	behavior            string
 	invert              bool
 	prefixSpace         bool
@@ -116,10 +117,12 @@ func compileRegexSplit(pattern, behavior string, invert bool) (pretokenizer, err
 	case `\d{1,3}(?=(?:\d{3})*\b)`:
 		pt.numberGroup = 1
 		pt.requireWordBoundary = true
+		pt.whitespaceCuts = behavior == "" || behavior == "Isolated"
 		pattern = `(\p{Nd}+)`
 	case `(?:\r?\n)+(?!\r?\n)`:
 		// A maximal newline run already satisfies the negative lookahead.
 		pattern = `(?:\r?\n)+`
+		pt.whitespaceCuts = behavior == "MergedWithNext"
 	}
 	// Only the matched trailing-whitespace alternative may backtrack. Other
 	// alternatives that consume whitespace keep their original boundaries.

@@ -35,6 +35,7 @@ type longEntry struct {
 // Longer words and collisions use the second table, with exact byte checks.
 type pieceCache struct {
 	pattern wordPattern
+	spans   bool // cache whole spans between cuts instead of words
 	filter  [1 << 14]uint64
 	edges   [256][256]byte
 	pairs   [128][128]bpeMerge
@@ -54,6 +55,7 @@ func (t *Tokenizer) preparePieces() {
 		}
 	}
 	var pattern wordPattern
+	var spans bool
 	switch {
 	case t.inlineSpaces && t.spaceJoins != nil:
 	case t.typ != TokenizerBPE || t.normalizeSpaces:
@@ -61,12 +63,14 @@ func (t *Tokenizer) preparePieces() {
 	case len(pts) == 1:
 		pattern = pts[0].words
 		switch pattern {
-		case qwenWords, qwenMarkWords, llamaWords, tekkenWords, tekkenSingleNumberWords:
+		case qwenWords, qwenMarkWords, llamaWords, tekkenWords, tekkenSingleNumberWords, o200kWords:
 		default:
 			return
 		}
-	case len(pts) == 3 && pts[0].words == numberTriples && pts[1].words == cjkRuns && pts[2].words == deepSeekWords:
-		pattern = deepSeekWords
+	case len(pts) == 3 && pts[0].words == numberTriples && pts[1].words == cjkRuns && pts[2].words.isolated():
+		pattern = pts[2].words
+	case len(pts) == 2 && pts[0].whitespaceCuts && (pts[1].words == qwenWords || pts[1].words == o200kWords):
+		pattern, spans = pts[1].words, true
 	default:
 		return
 	}
@@ -77,6 +81,7 @@ func (t *Tokenizer) preparePieces() {
 	}
 	pc := &pieceCache{
 		pattern: pattern,
+		spans:   spans,
 		entries: new([1 << 16]pieceEntry),
 		long:    new([1 << 15]longEntry),
 		seed:    maphash.MakeSeed(),
@@ -281,7 +286,7 @@ func (e *encoder) cacheMiss(s string, key, hash uint64, ids []int32) []int32 {
 		}
 		if state == 0 {
 			old := len(ids)
-			ids = e.encodeChunkInto(s, ids)
+			ids = e.encodeUncached(s, ids)
 			if k := len(ids) - old; k > len(c.ids) {
 				// A short word can still need four or more tokens. Avoid
 				// repeating its merges on every occurrence.
@@ -317,7 +322,7 @@ func (e *encoder) word(s string, n int, ids []int32) []int32 {
 
 func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 	if len(s) == 0 || len(s) > len(longEntry{}.text) {
-		return e.encodeChunkInto(s, ids)
+		return e.encodeUncached(s, ids)
 	}
 	hash := maphash.String(e.pieces.seed, s)
 	// An odd step avoids clustering and visits distinct slots even when
@@ -328,7 +333,7 @@ func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 		n := c.ready.Load()
 		if n == 0 {
 			old := len(ids)
-			ids = e.encodeChunkInto(s, ids)
+			ids = e.encodeUncached(s, ids)
 			if k := len(ids) - old; k <= len(c.ids) && c.ready.CompareAndSwap(0, pieceWriting) {
 				copy(c.text[:], s)
 				copy(c.ids[:], ids[old:])
@@ -341,7 +346,29 @@ func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 		}
 		hash += step
 	}
-	return e.encodeChunkInto(s, ids)
+	return e.encodeUncached(s, ids)
+}
+
+func (e *encoder) encodeUncached(s string, ids []int32) []int32 {
+	if !e.pieces.spans {
+		return e.encodeChunkInto(s, ids)
+	}
+	e.forEachPartChunk(s, func(c encodeChunk) { ids = e.encodeChunkInto(c.text, ids) })
+	return ids
+}
+
+// Stages without a scanner still split independently at every cut. Text
+// between cuts repeats often enough to cache the whole span.
+func (e *encoder) spans(s string, ids []int32) []int32 {
+	for len(s) > 0 {
+		end := e.cut(s, 1, len(s))
+		if end < 0 {
+			end = len(s)
+		}
+		ids = e.word(s, end, ids)
+		s = s[end:]
+	}
+	return ids
 }
 
 func (e *encoder) sentencePieces(s string, ids []int32) []int32 {
@@ -396,20 +423,19 @@ func (p wordPattern) transition(a, b byte) byte {
 		return checkWord
 	}
 	x, y := asciiWordClasses[a], asciiWordClasses[b]
-	tek := p == tekkenWords || p == tekkenSingleNumberWords
-	if p == deepSeekWords && (x == symbol && (a < '!' || a == 127) || y == symbol && (b < '!' || b == 127)) {
+	if p.isolated() && (x == symbol && (a < '!' || a == 127) || y == symbol && (b < '!' || b == 127)) {
 		return checkWord
 	}
-	if a == '\'' && !tek && p != deepSeekWords {
+	if a == '\'' && !p.splitsCase() && p != deepSeekWords || b == '\'' && x == letter && p.joinsContractions() {
 		return checkWord
 	}
 	switch x {
 	case number:
-		if y == number && (p == deepSeekWords || p == llamaWords || p == tekkenWords) {
+		if y == number && (p.leftTriples() || p == tekkenWords) {
 			return checkWord
 		}
 	case letter:
-		if y == letter && (!tek || a-'a' >= 26 || b-'A' >= 26) {
+		if y == letter && (!p.splitsCase() || a-'a' >= 26 || b-'A' >= 26) {
 			return joinBytes
 		}
 	case symbol:
@@ -420,7 +446,7 @@ func (p wordPattern) transition(a, b byte) byte {
 			return prefixOnly
 		}
 	case space:
-		if y == space || tek && (a == '\r' || a == '\n') && b == '/' {
+		if y == space || p.slashSuffix() && (a == '\r' || a == '\n') && b == '/' {
 			return checkWord
 		}
 		if a != '\r' && a != '\n' && (y == letter || a == ' ' && y == symbol) {
@@ -482,7 +508,7 @@ func (p wordPattern) ambiguousLen(s string) int {
 	if s[0] >= 128 || p == tekkenWords && s[0]-'0' < 10 {
 		return 0
 	}
-	if (p == deepSeekWords || p == llamaWords) && s[0]-'0' < 10 {
+	if p.leftTriples() && s[0]-'0' < 10 {
 		n := 1
 		for n < min(3, len(s)) && s[n]-'0' < 10 {
 			n++
@@ -503,12 +529,12 @@ func (p wordPattern) ambiguousLen(s string) int {
 		if last > 0 {
 			return last
 		}
-		if i == len(s) || p == deepSeekWords && s[i]-'0' < 10 {
+		if i == len(s) || p.isolated() && s[i]-'0' < 10 {
 			return i
 		}
 		return i - 1
 	}
-	if p != deepSeekWords {
+	if !p.isolated() {
 		return p.next(s)
 	}
 	return 0
