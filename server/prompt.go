@@ -33,6 +33,11 @@ func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
 // latest message and 2) system messages
 // It also returns segments if the model's renderer provides them.
 func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, _ error) {
+	prompt, media, segments, _, err := chatPromptWithTruncation(ctx, m, tokenize, opts, msgs, tools, think, truncate)
+	return prompt, media, segments, err
+}
+
+func chatPromptWithTruncation(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, truncated bool, _ error) {
 	var system []api.Message
 
 	// TODO: This is only a truncation heuristic; llama-server handles the
@@ -58,18 +63,18 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 			candidate := append(system, msgs[i:]...)
 			segs, err := renderPromptSegments(m, candidate, tools, think)
 			if err != nil {
-				return "", nil, nil, err
+				return "", nil, nil, false, err
 			}
 			var p string
 			if segs != nil {
 				p = joinPromptSegments(segs)
 			} else if p, err = renderPrompt(m, candidate, tools, think); err != nil {
-				return "", nil, nil, err
+				return "", nil, nil, false, err
 			}
 
 			s, err := tokenize(ctx, p, segs)
 			if err != nil {
-				return "", nil, nil, err
+				return "", nil, nil, false, err
 			}
 
 			ctxLen := len(s)
@@ -92,13 +97,14 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		}
 	}
 
+	truncated = currMsgIdx > len(system)
 	if currMsgIdx > 0 {
 		slog.Debug("truncating input messages which exceed context length", "truncated", len(msgs[currMsgIdx:]))
 	}
 
 	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, false, err
 	}
 
 	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
@@ -109,28 +115,28 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		}
 		prompt, offsets, err := render(renderMsgs, tools, think)
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, false, err
 		}
 		for i := range media {
 			media[i].TagOffsets = offsets[media[i].ID]
 		}
-		return prompt, media, nil, nil
+		return prompt, media, nil, truncated, nil
 	}
 
 	segments, err = renderPromptSegments(m, renderMsgs, tools, think)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, false, err
 	}
 	if segments != nil {
-		return joinPromptSegments(segments), media, segments, nil
+		return joinPromptSegments(segments), media, segments, truncated, nil
 	}
 
 	p, err := renderPrompt(m, renderMsgs, tools, think)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, false, err
 	}
 
-	return p, media, nil, nil
+	return p, media, nil, truncated, nil
 }
 
 // renderPromptSegments returns nil unless the model's renderer provides

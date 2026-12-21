@@ -751,14 +751,22 @@ func TestLlamaServerCompletionContextShiftAllowsPromptWithHeadroom(t *testing.T)
 	opts := api.DefaultOptions()
 	opts.NumKeep = 3
 	prompt := strings.Repeat("long prompt ", 2)
+	var finalResp CompletionResponse
 	err := runner.Completion(t.Context(), CompletionRequest{
 		Prompt:   prompt,
 		Options:  &opts,
 		Truncate: true,
 		Shift:    true,
-	}, func(cr CompletionResponse) {})
+	}, func(cr CompletionResponse) {
+		if cr.Done {
+			finalResp = cr
+		}
+	})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
+	}
+	if finalResp.PromptTruncated {
+		t.Fatal("expected PromptTruncated=false when prompt fits within context")
 	}
 
 	if tokenizeReq.Content != prompt {
@@ -823,14 +831,22 @@ func TestLlamaServerCompletionContextShiftTruncatesPromptOverContext(t *testing.
 	opts := api.DefaultOptions()
 	opts.NumKeep = 3
 	prompt := strings.Repeat("long prompt ", 2)
+	var finalResp CompletionResponse
 	err := runner.Completion(t.Context(), CompletionRequest{
 		Prompt:   prompt,
 		Options:  &opts,
 		Truncate: true,
 		Shift:    true,
-	}, func(cr CompletionResponse) {})
+	}, func(cr CompletionResponse) {
+		if cr.Done {
+			finalResp = cr
+		}
+	})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
+	}
+	if !finalResp.PromptTruncated {
+		t.Fatal("expected PromptTruncated=true when prompt exceeded context")
 	}
 
 	if tokenizeReq.Content != prompt {
