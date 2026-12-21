@@ -205,7 +205,7 @@ var (
 	serverCmd   *exec.Cmd
 )
 
-func startServer(t *testing.T, ctx context.Context, ollamaHost string) error {
+func startServer(t *testing.T, ollamaHost string) error {
 	// Make sure the server has been built
 	CLIName, err := filepath.Abs("../ollama")
 	if err != nil {
@@ -324,17 +324,13 @@ func pullStallDuration(total int64) time.Duration {
 	return min(timeout, 15*time.Minute)
 }
 
-var serverProcMutex sync.Mutex
-
 // Returns an Client, the testEndpoint, and a cleanup function, fails the test on errors
 // Starts the server if needed
 func InitServerConnection(ctx context.Context, t *testing.T) (*api.Client, string, func()) {
 	client, testEndpoint := GetTestEndpoint()
 	cleanup := func() {}
 	if os.Getenv("OLLAMA_TEST_EXISTING") == "" && runtime.GOOS != "windows" {
-		var err error
-		err = startServer(t, ctx, testEndpoint)
-		if err != nil {
+		if err := startServer(t, testEndpoint); err != nil {
 			t.Fatal(err)
 		}
 		cleanup = func() {
