@@ -14,6 +14,14 @@ For long command output, Ollama shows a preview with line and byte counts and a 
 
 Logs share 128 MiB per session. Identical content reuses the same file. Ollama retains up to 64 logs and removes the oldest first. If a command exceeds the budget, the preview reports how much was saved. Ollama removes the logs on `/clear`, `/load`, and normal exit.
 
+#### Save a chat
+
+After a response finishes, type `/save chat.json` to write the current chat request to a new file in the folder where you started Ollama. Use a filename without spaces or a directory path. Ollama leaves existing files untouched.
+
+The JSON uses the `/api/chat` request format. In the agent interface it matches the current `/prompt` preview, including any compaction summaries. Review the file before sharing it. It can contain system instructions, attachments, tool calls, tool results, and model thinking. Starting Ollama with `--hidethinking` excludes thinking from the export.
+
+Use `/save my-chat` without the `.json` suffix to save the original conversation as an Ollama model. Resume that model with `/load my-chat`.
+
 #### Experimental auto-verification
 
 ```sh

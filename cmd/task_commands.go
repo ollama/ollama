@@ -52,12 +52,20 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 	return reply, err
 }
 
-func (t *taskSession) commandPrompt(context.Context, string, string) (reply chatui.Result, err error) {
+func (t *taskSession) promptRequest() (api.ChatRequest, error) {
 	if t.homePending && t.enabled() {
-		return reply, errors.New("confirm home folder access first")
+		return api.ChatRequest{}, errors.New("confirm home folder access first")
 	}
 	session, opts := t.core()
-	reply.Action = requestPreview(session.ChatRequest(opts, opts.Messages))
+	return session.ChatRequest(opts, opts.Messages), nil
+}
+
+func (t *taskSession) commandPrompt(context.Context, string, string) (reply chatui.Result, err error) {
+	req, err := t.promptRequest()
+	if err != nil {
+		return reply, err
+	}
+	reply.Action = requestPreview(req)
 	return reply, nil
 }
 
@@ -227,8 +235,19 @@ func (t *taskSession) commandList(ctx context.Context, _, arg string) (reply cha
 }
 
 func (t *taskSession) commandSave(ctx context.Context, _, arg string) (reply chatui.Result, err error) {
+	if isChatJSON(arg) {
+		req, err := t.promptRequest()
+		if err != nil {
+			return reply, err
+		}
+		if err := saveChatJSON(t.dir, arg, req, t.opts.HideThinking); err != nil {
+			return reply, err
+		}
+		reply.Text = "Saved " + arg
+		return reply, nil
+	}
 	if !model.ParseName(arg).IsValid() || arg == "" || strings.ContainsAny(arg, " \n\t") {
-		return reply, errors.New("use /save <model>")
+		return reply, errors.New("use /save <model> or /save <filename>.json")
 	}
 	req, err := t.conversation.createRequest(arg, t.opts)
 	if err != nil {

@@ -111,7 +111,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 		fmt.Fprintln(os.Stderr, "  /set            Set session variables")
 		fmt.Fprintln(os.Stderr, "  /show           Show model information")
 		fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
-		fmt.Fprintln(os.Stderr, "  /save <model>   Save your current session")
+		fmt.Fprintln(os.Stderr, "  /save <name>    Save as a model or export to <name>.json")
 		fmt.Fprintln(os.Stderr, "  /clear          Clear session context")
 		fmt.Fprintln(os.Stderr, "  /bye            Exit")
 		fmt.Fprintln(os.Stderr, "  /?, /help       Help for a command")
@@ -339,8 +339,18 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			continue
 		case strings.HasPrefix(line, "/save"):
 			args := strings.Fields(line)
-			if len(args) != 2 {
-				fmt.Println("Usage:\n  /save <modelname>")
+			if len(args) != 2 || args[0] != "/save" {
+				fmt.Println("Usage:\n  /save <modelname>\n  /save <file>.json")
+				continue
+			}
+			if isChatJSON(args[1]) {
+				req := opts.chatRequest()
+				req.Messages = slices.Concat(opts.LoadedMessages, opts.Messages)
+				if err := saveChatJSON(".", args[1], req, opts.HideThinking); err != nil {
+					fmt.Printf("error: %v\n", err)
+				} else {
+					fmt.Printf("Saved %s\n", args[1])
+				}
 				continue
 			}
 
@@ -364,6 +374,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			continue
 		case strings.HasPrefix(line, "/clear"):
 			decisionState = nil
+			opts.LoadedMessages = nil
 			opts.Messages = []api.Message{}
 			if opts.System != "" {
 				newMessage := api.Message{Role: "system", Content: opts.System}

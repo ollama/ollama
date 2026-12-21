@@ -1001,6 +1001,10 @@ def run(server, root, binary, screens, compaction_only):
         send("/system off")
         screen("54-toggle-blocked", "│ /system off", "after this response", "esc stop")
         tm("send-keys", "C-u")
+        send("/save trace.json")
+        screen("54-save-blocked", "│ /save trace.json", "after this response", "esc stop")
+        assert not (project / "trace.json").exists()
+        tm("send-keys", "C-u")
         send("/system")
         screen("54-system", "System prompt", "Use the instructions from launch.", "enter/esc close", editor=False,
                absent=("Updated after", "PRIVATE-REASONING"))
@@ -1029,6 +1033,17 @@ def run(server, root, binary, screens, compaction_only):
         assert tm("display-message", "-p", "#{alternate_on}").strip() == "0"
         send("/system")
         screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
+        tm("send-keys", "Escape")
+        send("/save trace.json")
+        screen("54-saved", "Saved trace.json", "shift+tab permissions")
+        raw = (project / "trace.json").read_text()
+        saved = json.loads(raw)
+        assert saved["model"] == MODEL and saved["tools"] and "PRIVATE-REASONING" not in raw
+        system, user, call, result, answer = saved["messages"]
+        assert "Updated after the request started." in system["content"]
+        assert user["content"] == "Inspect the active request"
+        assert result["tool_call_id"] == call["tool_calls"][0]["id"] and "preview-ok" in result["content"]
+        assert answer["content"] == "Received the tool result. Done inspecting."
 
         check_compaction()
         for i in range(5):
@@ -1057,6 +1072,23 @@ def run(server, root, binary, screens, compaction_only):
         screen("56-canceled", "Interrupted", "shift+tab permissions", absent=(*hidden, "Verifying…"))
         history = tm("capture-pane", "-p", "-S", "-")
         assert history.count("✓ Verification complete") == 1, history
+
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "suggest-local-saved", "--keepalive", "5m"]))
+        screen("57-plain-ready", "Restored user message", "Send a message", editor=False)
+        send("Check a plain chat")
+        screen("57-plain-answer", "Finished Check a plain chat", "Send a message", editor=False)
+        send("/save plain.json")
+        screen("57-plain-saved", "Saved plain.json", editor=False)
+        plain = json.loads((project / "plain.json").read_text())
+        assert plain["model"] == "suggest-local-saved" and plain["keep_alive"]
+        assert [m["content"] for m in plain["messages"]] == [
+            "Restored user message", "Check a plain chat", "Finished Check a plain chat"
+        ]
+        send("/clear")
+        screen("57-plain-clear", "Cleared session context", editor=False)
+        send("/save empty.json")
+        screen("57-plain-empty", "no conversation to save", editor=False)
+        assert not (project / "empty.json").exists()
     finally:
         finish_verify.set()
         cancel_verify.set()

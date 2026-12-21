@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -197,6 +198,76 @@ func TestTaskWebRequiresDaemonSignIn(t *testing.T) {
 	}
 }
 
+func TestTaskSaveJSON(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("JSON export contacted %s", r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	s := taskSession{
+		client: api.NewClient(base, server.Client()), dir: dir,
+		info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}},
+		opts: runOptions{Model: "writer", System: "Use Go.", Options: map[string]any{"temperature": 0.3}},
+	}
+	s.conversation.load([]api.Message{
+		{Role: "user", Content: "Describe this", Images: []api.ImageData{{1, 2, 3}}},
+		{Role: "assistant", Thinking: "PRIVATE-THINKING", Content: "An image."},
+	})
+	preview, err := executeTask(t.Context(), &s, "/prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.MarshalIndent(preview.Action.(chatui.Preview).Request, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := executeTask(t.Context(), &s, "/save chat.json")
+	if err != nil || !strings.Contains(reply.Text, "chat.json") {
+		t.Fatalf("export: %q, %v", reply.Text, err)
+	}
+	path := filepath.Join(dir, "chat.json")
+	data, err := os.ReadFile(path)
+	if err != nil || strings.TrimSpace(string(data)) != string(want) {
+		t.Fatalf("export differs from /prompt: %v\n%s", err, data)
+	}
+	if info, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected a private file: %v, %v", info, err)
+	}
+	s.opts.HideThinking = true
+	if _, err := executeTask(t.Context(), &s, "/save chat.json"); err == nil {
+		t.Fatal("overwrote existing file")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {
+		t.Fatal("failed save changed existing file")
+	}
+	if _, err := executeTask(t.Context(), &s, "/save private.JSON"); err != nil {
+		t.Fatal(err)
+	}
+	private, err := os.ReadFile(filepath.Join(dir, "private.JSON"))
+	if err != nil || strings.Contains(string(private), "PRIVATE-THINKING") || s.conversation.prompt[1].Thinking != "PRIVATE-THINKING" {
+		t.Fatalf("suppressed thinking leaked or history changed: %v", err)
+	}
+	for _, name := range []string{"../outside.json", "nested/file.json", `..\outside.json`, ".json", "extra arg.json", filepath.Join(dir, "absolute.json")} {
+		if _, err := executeTask(t.Context(), &s, "/save "+name); err == nil {
+			t.Errorf("accepted %q", name)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		target := filepath.Join(t.TempDir(), "outside.json")
+		if err := os.Symlink(target, filepath.Join(dir, "link.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := executeTask(t.Context(), &s, "/save link.json"); err == nil {
+			t.Fatal("saved through a symlink")
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatal("created a file outside the project")
+		}
+	}
+}
+
 func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
@@ -296,11 +367,24 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	}) {
 		t.Fatal("compaction did not replace the working context")
 	}
+	execute("/save compact.json")
+	data, err := os.ReadFile(filepath.Join(dir, "compact.json"))
+	var exported api.ChatRequest
+	if err != nil || json.Unmarshal(data, &exported) != nil || exported.Model != "writer" ||
+		!slices.ContainsFunc(exported.Messages, func(m api.Message) bool {
+			_, ok := agent.CompactionSummaryContent(m)
+			return ok
+		}) || strings.Contains(string(data), longRequest) {
+		t.Fatalf("expected current compacted request: %v\n%s", err, data)
+	}
 	execute("/save saved")
 	if saved := <-saves; len(saved.Messages) != 5 || saved.Messages[0].Content != "original" || saved.Messages[1].Content != longRequest || saved.Messages[3].Content != "continue" {
 		t.Fatalf("save includes prompt or missing messages: %+v", saved.Messages)
 	}
 	execute("/clear")
+	if _, err := executeTask(ctx, &session, "/save empty.json"); err == nil {
+		t.Fatal("exported an empty conversation")
+	}
 	if _, err := executeTask(ctx, &session, "/save blank"); err == nil || err.Error() != "no conversation to save" {
 		t.Fatalf("/save after /clear: %v", err)
 	}

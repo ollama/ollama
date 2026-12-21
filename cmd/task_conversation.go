@@ -10,7 +10,7 @@ import (
 )
 
 // The model sees the working context, including tool messages and summaries.
-// /save keeps the original exchange even after compaction or model switches.
+// Model saves keep the original exchange even after compaction or model switches.
 type taskConversation struct {
 	prompt []api.Message
 	saved  []api.Message

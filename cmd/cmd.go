@@ -2121,6 +2121,21 @@ func thinkingOutputClosingText(plainText bool) string {
 	return readline.ColorGrey + readline.ColorBold + text + readline.ColorDefault
 }
 
+func (opts runOptions) chatRequest() api.ChatRequest {
+	if opts.Format == "json" {
+		opts.Format = `"json"`
+	}
+	return api.ChatRequest{
+		Model:     opts.Model,
+		Runner:    opts.Runner,
+		Messages:  opts.Messages,
+		Format:    json.RawMessage(opts.Format),
+		Options:   opts.Options,
+		Think:     opts.Think,
+		KeepAlive: opts.KeepAlive,
+	}
+}
+
 func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
@@ -2186,24 +2201,8 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		return nil
 	}
 
-	if opts.Format == "json" {
-		opts.Format = `"` + opts.Format + `"`
-	}
-
-	req := &api.ChatRequest{
-		Model:    opts.Model,
-		Runner:   opts.Runner,
-		Messages: opts.Messages,
-		Format:   json.RawMessage(opts.Format),
-		Options:  opts.Options,
-		Think:    opts.Think,
-	}
-
-	if opts.KeepAlive != nil {
-		req.KeepAlive = opts.KeepAlive
-	}
-
-	if err := client.Chat(cancelCtx, req, fn); err != nil {
+	req := opts.chatRequest()
+	if err := client.Chat(cancelCtx, &req, fn); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, nil
 		}
