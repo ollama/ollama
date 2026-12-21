@@ -22,7 +22,7 @@ func TestCopyProxyRequestHeaders_StripsConnectionTokenHeaders(t *testing.T) {
 	src.Add("X-End-To-End", "keep-me")
 
 	dst := http.Header{}
-	copyProxyRequestHeaders(dst, src)
+	copyProxyHeaders(dst, src)
 
 	if got := dst.Get("Connection"); got != "" {
 		t.Fatalf("expected Connection to be stripped, got %q", got)
@@ -49,7 +49,7 @@ func TestCopyProxyResponseHeaders_StripsConnectionTokenHeaders(t *testing.T) {
 	src.Add("X-Server-Trace", "keep-me")
 
 	dst := http.Header{}
-	copyProxyResponseHeaders(dst, src)
+	copyProxyHeaders(dst, src)
 
 	if got := dst.Get("Connection"); got != "" {
 		t.Fatalf("expected Connection to be stripped, got %q", got)

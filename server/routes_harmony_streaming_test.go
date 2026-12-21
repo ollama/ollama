@@ -100,7 +100,6 @@ func TestChatHarmonyParserStreamingRealtime(t *testing.T) {
 	testCases := []struct {
 		name  string
 		steps []step
-		only  bool
 	}{
 		{
 			name: "content streams as it arrives",
@@ -222,18 +221,7 @@ func TestChatHarmonyParserStreamingRealtime(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range testCases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range testCases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.name, func(t *testing.T) {
 			var chunks []api.ChatResponse
 			chunkIdx := 0
