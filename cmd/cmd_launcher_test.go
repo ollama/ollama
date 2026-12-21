@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -90,6 +91,39 @@ func TestRootCommandHelpAndLauncher(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLaunchConnectionDropShowsHelpfulError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	t.Setenv("OLLAMA_HOST", "http://"+ln.Addr().String())
+
+	root := NewCLI()
+	root.SetArgs([]string{"launch", "claude"})
+	err = root.Execute()
+	if err == nil {
+		t.Fatal("expected launch to report connection failure")
+	}
+	for _, want := range []string{"Ollama is running", "OLLAMA_HOST"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("launch error %q does not mention %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "EOF") {
+		t.Errorf("launch error leaks raw transport failure: %v", err)
 	}
 }
 
