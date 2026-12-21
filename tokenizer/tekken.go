@@ -18,16 +18,16 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 			DefaultVocabSize int    `json:"default_vocab_size"`
 			NumSpecialTokens int    `json:"default_num_special_tokens"`
 		} `json:"config"`
-		Vocab []struct {
-			Rank       int    `json:"rank"`
-			TokenBytes string `json:"token_bytes"`
-		} `json:"vocab"`
 		SpecialTokens []struct {
 			Rank     int    `json:"rank"`
 			TokenStr string `json:"token_str"`
 		} `json:"special_tokens"`
 	}
-	if err := json.Unmarshal(data, &src); err != nil {
+	rest, vocab, err := scanTekken(data)
+	if err == nil {
+		err = json.Unmarshal(rest, &src)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("parse tekken.json: %w", err)
 	}
 	cfg := src.Config
@@ -37,8 +37,8 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 	}
 	numSpecial := cfg.NumSpecialTokens
 	numRanks := size - numSpecial
-	if numSpecial < len(src.SpecialTokens) || numRanks <= 0 || numRanks > len(src.Vocab) {
-		return nil, fmt.Errorf("tekken.json: invalid vocabulary size %d with %d special tokens and %d ranks", size, numSpecial, len(src.Vocab))
+	if numSpecial < len(src.SpecialTokens) || numRanks <= 0 || numRanks > len(vocab) {
+		return nil, fmt.Errorf("tekken.json: invalid vocabulary size %d with %d special tokens and %d ranks", size, numSpecial, len(vocab))
 	}
 
 	split, err := compileSplit(cfg.Pattern, "Isolated", false)
@@ -57,25 +57,25 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 		specialTokens: make(map[string]int32, numSpecial),
 	}
 
-	for _, entry := range src.Vocab {
-		if entry.Rank >= numRanks {
+	for _, entry := range vocab {
+		if entry.rank >= numRanks {
 			continue // Ranks past the model's vocabulary are never produced.
 		}
-		raw, err := base64.StdEncoding.DecodeString(entry.TokenBytes)
-		if err != nil || entry.Rank < 0 {
-			return nil, fmt.Errorf("tekken.json: invalid vocabulary entry %d", entry.Rank)
+		raw, err := base64.StdEncoding.DecodeString(entry.token)
+		if err != nil || entry.rank < 0 {
+			return nil, fmt.Errorf("tekken.json: invalid vocabulary entry %d", entry.rank)
 		}
 		var encoded strings.Builder
 		for _, b := range raw {
 			encoded.WriteRune(byteToRune[b])
 		}
 		value := encoded.String()
-		id := int32(numSpecial + entry.Rank)
+		id := int32(numSpecial + entry.rank)
 		if t.vocab.Values[id] != "" {
-			return nil, fmt.Errorf("tekken.json: duplicate rank %d", entry.Rank)
+			return nil, fmt.Errorf("tekken.json: duplicate rank %d", entry.rank)
 		}
 		if _, exists := t.vocab.Reverse[value]; exists {
-			return nil, fmt.Errorf("tekken.json: duplicate token at rank %d", entry.Rank)
+			return nil, fmt.Errorf("tekken.json: duplicate token at rank %d", entry.rank)
 		}
 		t.vocab.Values[id] = string(raw)
 		t.vocab.Reverse[value] = id

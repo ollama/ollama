@@ -1,7 +1,6 @@
 package tokenizer
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"runtime"
@@ -47,7 +46,7 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 			Type         string           `json:"type"` // "BPE"
 			IgnoreMerges bool             `json:"ignore_merges"`
 			Vocab        map[string]int32 `json:"vocab"`
-			Merges       json.RawMessage  `json:"merges"` // Can be []string or [][]string (BPE only)
+			Merges       [][2]string      `json:"merges"`
 		} `json:"model"`
 		PreTokenizer json.RawMessage `json:"pre_tokenizer"`
 		Normalizer   struct {
@@ -67,11 +66,15 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		} `json:"added_tokens"`
 	}
 
-	// Most object keys belong to the vocabulary. Use a capacity hint so
-	// decoding hundreds of thousands of entries doesn't repeatedly rehash.
-	raw.Model.Vocab = make(map[string]int32, min(len(data)/6, bytes.Count(data, []byte{':'})))
-	if err := json.Unmarshal(data, &raw); err != nil {
+	rest, vocab, merges, err := scanModel(data)
+	if err == nil {
+		err = json.Unmarshal(rest, &raw)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to parse tokenizer: %w", err)
+	}
+	if vocab != nil {
+		raw.Model.Vocab = vocab
 	}
 
 	// Covers SentencePiece and BPE models
@@ -172,11 +175,8 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 			t.vocab.Values[id] = t.decodeToken(token, &decoded, byteLevel)
 		}
 	})
-	err := t.vocab.loadMerges(raw.Model.Merges)
+	t.vocab.compileMerges(merges)
 	wg.Wait()
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse merges: %w", err)
-	}
 
 	initByteTokens(t)
 	if t.typ == TokenizerBPE && !t.ignoreMerges {
@@ -225,37 +225,8 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 
 // Compile merge rules into token ID pairs once. Only rules whose result
 // is in the vocabulary can produce a token.
-func (v *Vocabulary) loadMerges(data json.RawMessage) error {
-	if len(data) == 0 {
-		return nil
-	}
-	// Choose the JSON shape up front to avoid parsing a large array of
-	// pairs twice. Delimiter counts are hints for the initial capacities.
-	if data[0] == '[' && bytes.HasPrefix(bytes.TrimSpace(data[1:]), []byte("[")) {
-		pairs := make([][]string, 0, min(len(data)/8, bytes.Count(data, []byte{'['})))
-		if err := json.Unmarshal(data, &pairs); err != nil {
-			return err
-		}
-		for _, pair := range pairs {
-			if len(pair) != 2 {
-				return fmt.Errorf("expected merge pair of length 2, got %d", len(pair))
-			}
-		}
-		v.compileMerges(len(pairs), func(i int) (string, string) { return pairs[i][0], pairs[i][1] })
-	} else {
-		merges := make([]string, 0, min(len(data)/3, bytes.Count(data, []byte{','})+1))
-		if err := json.Unmarshal(data, &merges); err != nil {
-			return err
-		}
-		v.compileMerges(len(merges), func(i int) (string, string) {
-			left, right, _ := strings.Cut(merges[i], " ")
-			return left, right
-		})
-	}
-	return nil
-}
-
-func (v *Vocabulary) compileMerges(n int, pair func(int) (string, string)) {
+func (v *Vocabulary) compileMerges(merges [][2]string) {
+	n := len(merges)
 	// Resolve model spellings independently, then insert in rank order so
 	// duplicate rules retain the last rank.
 	type rule struct {
@@ -267,7 +238,7 @@ func (v *Vocabulary) compileMerges(n int, pair func(int) (string, string)) {
 		// Reuse the lookup buffer even for long UTF-8 spellings.
 		joined := make([]byte, 0, 64)
 		for i := start; i < end; i++ {
-			left, right := pair(i)
+			left, right := merges[i][0], merges[i][1]
 			rules[i].id = -1
 			if left == "" || right == "" {
 				continue
