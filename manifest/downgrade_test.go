@@ -261,3 +261,71 @@ func TestDowngradePruneKeepsPlainPullBlobs(t *testing.T) {
 		}
 	}
 }
+
+func TestParseNamedManifestLegacyAnchorUsesAnchoredDigest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	name := model.ParseName("qwen2.5:1.5b")
+	config := Layer{MediaType: MediaTypeImageConfig, Digest: "sha256:" + strings.Repeat("a", 64), Size: 10}
+	weights := Layer{MediaType: MediaTypeImageModel, Digest: "sha256:" + strings.Repeat("b", 64), Size: 100}
+	mf := Manifest{SchemaVersion: 2, MediaType: MediaTypeManifest, Config: config, Layers: []Layer{weights}}
+
+	manifestDigest, err := WriteManifestBlob(mustMarshal(t, mf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteLegacyAnchor(name, &mf, manifestDigest); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BlobDigest() != manifestDigest {
+		t.Fatalf("anchor Digest() = %s, want anchored manifest digest %s", got.BlobDigest(), manifestDigest)
+	}
+	if len(got.Layers) != 1 || got.Layers[0] != weights {
+		t.Fatalf("anchor Layers = %+v, want %+v", got.Layers, []Layer{weights})
+	}
+}
+
+func TestParseNamedManifestLegacyListAnchorUsesParentDigest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	name := model.ParseName("example-list")
+	config := Layer{MediaType: MediaTypeImageConfig, Digest: "sha256:" + strings.Repeat("c", 64), Size: 10}
+	weights := Layer{MediaType: MediaTypeImageModel, Digest: "sha256:" + strings.Repeat("d", 64), Size: 100}
+	child := Manifest{SchemaVersion: 2, MediaType: MediaTypeManifest, Config: config, Layers: []Layer{weights}}
+
+	childDigest, err := WriteManifestBlob(mustMarshal(t, child))
+	if err != nil {
+		t.Fatal(err)
+	}
+	childRef, err := NewManifestReference(childDigest, RunnerLlamaCPP, FormatGGUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := Manifest{SchemaVersion: 2, MediaType: MediaTypeManifestList, Manifests: []Manifest{childRef}}
+	parentDigest, err := WriteManifestBlob(mustMarshal(t, parent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteLegacyAnchor(name, &child, parentDigest, childDigest); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ParseNamedManifestForRunner(name, RunnerLlamaCPP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BlobDigest() != parentDigest {
+		t.Fatalf("anchor Digest() = %s, want parent list digest %s", got.BlobDigest(), parentDigest)
+	}
+	if got.SelectedDigest() != strings.TrimPrefix(childDigest, "sha256:") {
+		t.Fatalf("anchor SelectedDigest() = %s, want child digest %s", got.SelectedDigest(), childDigest)
+	}
+	if len(got.Layers) != 1 || got.Layers[0] != weights {
+		t.Fatalf("anchor Layers = %+v, want %+v", got.Layers, []Layer{weights})
+	}
+}
