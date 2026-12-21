@@ -10,6 +10,7 @@ import (
 type addedTokenMatcher struct {
 	first  *[256]*addedTokenNode
 	starts string
+	second [256]bool // possible second bytes across all added tokens
 }
 
 type addedTokenNode struct {
@@ -27,6 +28,9 @@ func (m *addedTokenMatcher) add(pattern, token string) {
 	if m.first[pattern[0]] == nil {
 		m.first[pattern[0]] = &addedTokenNode{}
 		m.starts += pattern[:1]
+	}
+	if len(pattern) > 1 {
+		m.second[pattern[1]] = true
 	}
 	node := m.first[pattern[0]]
 	for i := 1; i < len(pattern); i++ {
@@ -57,7 +61,12 @@ func (m *addedTokenMatcher) split(s string) iter.Seq[encodeChunk] {
 		// of the entire suffix for an absent one.
 		next := [2]int{-1, -1}
 		for i := 0; i < len(s); {
-			if len(m.starts) <= 2 {
+			node := m.first[s[i]]
+			if node == nil {
+				if len(m.starts) > len(next) {
+					i++
+					continue
+				}
 				at := len(s)
 				for k := range len(m.starts) {
 					if next[k] < i {
@@ -74,9 +83,15 @@ func (m *addedTokenMatcher) split(s string) iter.Seq[encodeChunk] {
 					break
 				}
 				i = at
+				node = m.first[s[i]]
+			}
+			// A run of prefix bytes like "<<<" shouldn't need a trie
+			// lookup at every position. Single-byte tokens still match.
+			if node.token == "" && (i+1 == len(s) || !m.second[s[i+1]]) {
+				i++
+				continue
 			}
 			end, token := i, ""
-			node := m.first[s[i]]
 			for j := i + 1; node != nil; j++ {
 				if node.token != "" {
 					end, token = j, node.token

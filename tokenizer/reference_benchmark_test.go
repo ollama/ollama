@@ -54,6 +54,7 @@ func BenchmarkTokenizerReference(b *testing.B) {
 				{"270KB", strings.Repeat("The quick brown fox jumps over the lazy dog. ", 6000)},
 				{"whitespace", strings.Repeat(" ", 64<<10)},
 				{"digits", strings.Repeat("1", 16<<10)},
+				{"special-prefix", strings.Repeat("<", 64<<10)},
 				{"special100", strings.Repeat("x"+model.special, 100)},
 				{"special800", strings.Repeat("x"+model.special, 800)},
 			} {
