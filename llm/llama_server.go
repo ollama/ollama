@@ -1582,7 +1582,12 @@ func (s *llamaServerRunner) lastErrMsg() string {
 	if s.status == nil {
 		return ""
 	}
-	return s.status.LastError()
+	msg := s.status.LastError()
+	if strings.Contains(msg, "of type nvfp4 requires a weight scale") ||
+		strings.Contains(msg, "of type f8_e4m3 requires a weight scale") {
+		return msg + "\nThis GGUF is incompatible with the current llama.cpp loader. Use an updated conversion with supported weight scales or a different quantization."
+	}
+	return msg
 }
 
 // llamaServerCompletionRequest is the request format for llama-server's POST /completion endpoint.

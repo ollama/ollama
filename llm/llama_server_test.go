@@ -1093,6 +1093,34 @@ func TestLlamaServerWaitUntilRunningUsesStatusWhenDoneErrIsNil(t *testing.T) {
 	}
 }
 
+func TestLlamaServerWeightScaleErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		detail   string
+		wantHint bool
+	}{
+		{"nvfp4", "tensor 'blk.0.attn_q.weight' of type nvfp4 requires a weight scale, but 'blk.0.attn_q.scale' is missing; re-convert the model", true},
+		{"fp8 embedding", "tensor 'token_embd.weight' of type f8_e4m3 requires a weight scale, but 'token_embd.scale' is missing or not used by this architecture; re-convert the model", true},
+		{"invalid shape", "weight scale tensor 'blk.0.attn_q.scale' must be scalar or have one value per output channel", false},
+		{"unrelated", "tensor 'output.weight' has wrong shape", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			done := make(chan struct{})
+			close(done)
+			status := NewStatusWriter(io.Discard)
+			fmt.Fprintf(status, "llama_model_load: error loading model: %s\n", tt.detail)
+			runner := &llamaServerRunner{done: done, status: status}
+			err := runner.WaitUntilRunning(t.Context())
+			if err == nil || !strings.Contains(err.Error(), tt.detail) {
+				t.Fatalf("expected original loader detail, got %v", err)
+			}
+			if got := strings.Contains(err.Error(), "different quantization"); got != tt.wantHint {
+				t.Fatalf("expected compatibility hint = %v, got %v", tt.wantHint, err)
+			}
+		})
+	}
+}
+
 func TestLlamaServerWaitUntilRunningIgnoresStaleStartupOOMWhenReady(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/health" {
