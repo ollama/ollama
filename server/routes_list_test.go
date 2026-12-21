@@ -208,7 +208,8 @@ func writeManifestListFixture(t *testing.T, name string, children ...manifestLis
 	refs := make([]manifest.Manifest, 0, len(children))
 	manifests := make([]*manifest.Manifest, 0, len(children))
 	for _, child := range children {
-		m, err := manifest.ParseNamedManifestForRunner(model.ParseName(child.name), child.runner)
+		// The runner on the list entry can differ from the child's own runner.
+		m, err := manifest.ParseNamedManifest(model.ParseName(child.name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,15 +221,7 @@ func writeManifestListFixture(t *testing.T, name string, children ...manifestLis
 		refs = append(refs, ref)
 	}
 
-	parentData, err := json.Marshal(manifest.Manifest{
-		SchemaVersion: 2,
-		MediaType:     manifest.MediaTypeManifestList,
-		Manifests:     refs,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := manifest.WriteManifestData(model.ParseName(name), parentData); err != nil {
+	if _, err := manifest.WriteManifestList(model.ParseName(name), refs); err != nil {
 		t.Fatal(err)
 	}
 
@@ -346,49 +339,18 @@ func TestListShowsPreferredManifestListChild(t *testing.T) {
 }
 
 func TestListRunnerRoundTrip(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	ref := manifestListFixtureChild{name: "child", runner: manifest.RunnerGGML, format: manifest.FormatGGUF}
+	writeShowManifestVariant(t, ref.name, manifest.RunnerLlamaCPP, ref.format, model.ConfigV2{ModelFormat: ref.format}, nil)
+	child := writeManifestListFixture(t, "runner-test", ref)[0]
 
-	// The list selects this child by "ggml", even though the child declares "llamacpp".
-	name := model.ParseName("runner-test")
-	writeShowManifestVariant(t, name.String(), manifest.RunnerLlamaCPP, manifest.FormatGGUF, model.ConfigV2{
-		ModelFormat: manifest.FormatGGUF,
-	}, nil)
-	child, err := manifest.ParseNamedManifest(name)
+	row := listedModel(t, "runner-test:latest")
+	if row.Details.Runner != ref.runner || row.Digest != child.Digest() {
+		t.Errorf("listed runner/digest = %s/%s, want %s/%s", row.Details.Runner, row.Digest, ref.runner, child.Digest())
+	}
+
+	shown, err := GetModelInfo(api.ShowRequest{Model: row.Model, Runner: row.Details.Runner})
 	if err != nil {
-		t.Fatal(err)
-	}
-	ref, err := manifest.NewManifestReference(child.BlobDigest(), manifest.RunnerGGML, manifest.FormatGGUF)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := manifest.WriteManifestList(name, []manifest.Manifest{ref}); err != nil {
-		t.Fatal(err)
-	}
-
-	var s Server
-	w := createRequest(t, s.ListHandler, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("list status = %d: %s", w.Code, w.Body)
-	}
-	var tags api.ListResponse
-	if err := json.NewDecoder(w.Body).Decode(&tags); err != nil {
-		t.Fatal(err)
-	}
-	if len(tags.Models) != 1 {
-		t.Fatalf("got %d listed models, want 1", len(tags.Models))
-	}
-	row := tags.Models[0]
-	if row.Details.Runner != ref.Runner || row.Digest != child.Digest() {
-		t.Errorf("listed runner/digest = %s/%s, want %s/%s", row.Details.Runner, row.Digest, ref.Runner, child.Digest())
-	}
-
-	w = createRequest(t, s.ShowHandler, api.ShowRequest{Model: row.Model, Runner: row.Details.Runner})
-	if w.Code != http.StatusOK {
-		t.Fatalf("show with listed runner %q returned %d: %s", row.Details.Runner, w.Code, w.Body)
-	}
-	var shown api.ShowResponse
-	if err := json.NewDecoder(w.Body).Decode(&shown); err != nil {
 		t.Fatal(err)
 	}
 	if shown.Details.Runner != child.Runner {

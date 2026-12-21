@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -69,27 +68,14 @@ func TestListModelsDescribesModel(t *testing.T) {
 func TestDescribeModelUsesSelectedManifest(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	name := model.ParseName("moving-tag")
-	child := model.ParseName("child")
-	cfg, err := manifest.NewLayer(strings.NewReader(`{"model_format":"gguf","capabilities":["embedding"]}`), manifest.MediaTypeImageConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// A known list entry keeps the model visible even if this version of
 	// Ollama doesn't recognize the runner declared by the child.
-	if err := manifest.WriteManifestWithMetadata(child, cfg, nil, "future-runner", manifest.FormatGGUF); err != nil {
-		t.Fatal(err)
-	}
-	selected, err := manifest.ParseNamedManifest(child)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref, err := manifest.NewManifestReference(selected.BlobDigest(), manifest.RunnerLlamaCPP, manifest.FormatGGUF)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := manifest.WriteManifestList(name, []manifest.Manifest{ref}); err != nil {
-		t.Fatal(err)
-	}
+	ref := manifestListFixtureChild{name: "child", runner: manifest.RunnerLlamaCPP, format: manifest.FormatGGUF}
+	writeShowManifestVariant(t, ref.name, "future-runner", ref.format, model.ConfigV2{
+		ModelFormat:  ref.format,
+		Capabilities: []string{"embedding"},
+	}, nil)
+	selected := writeManifestListFixture(t, name.String(), ref)[0]
 	mf, err := manifest.ParseNamedManifest(name)
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +91,7 @@ func TestDescribeModelUsesSelectedManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Digest != selected.Digest() || got.Details.Format != manifest.FormatGGUF ||
-		got.Details.Runner != ref.Runner || !slices.Contains(got.Capabilities, model.CapabilityEmbedding) {
+		got.Details.Runner != ref.runner || !slices.Contains(got.Capabilities, model.CapabilityEmbedding) {
 		t.Fatalf("expected original GGUF child %s, got %+v", selected.Digest(), got)
 	}
 	if current := listedModel(t, "moving-tag:latest"); current.Details.Runner != manifest.RunnerMLX {
