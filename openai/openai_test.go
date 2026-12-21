@@ -1428,12 +1428,11 @@ func TestFromChatRequest_TopLogprobsRange(t *testing.T) {
 	tests := []struct {
 		name        string
 		topLogprobs int
-		expectValid bool
 	}{
-		{name: "valid: 0", topLogprobs: 0, expectValid: true},
-		{name: "valid: 1", topLogprobs: 1, expectValid: true},
-		{name: "valid: 10", topLogprobs: 10, expectValid: true},
-		{name: "valid: 20", topLogprobs: 20, expectValid: true},
+		{name: "valid: 0", topLogprobs: 0},
+		{name: "valid: 1", topLogprobs: 1},
+		{name: "valid: 10", topLogprobs: 10},
+		{name: "valid: 20", topLogprobs: 20},
 	}
 
 	for _, tt := range tests {

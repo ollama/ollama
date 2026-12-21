@@ -345,7 +345,6 @@ func TestCopyCloudChatResponse(t *testing.T) {
 
 type chunkRecorder struct {
 	header http.Header
-	status int
 	chunks [][]byte
 }
 
@@ -353,9 +352,7 @@ func (r *chunkRecorder) Header() http.Header {
 	return r.header
 }
 
-func (r *chunkRecorder) WriteHeader(statusCode int) {
-	r.status = statusCode
-}
+func (*chunkRecorder) WriteHeader(int) {}
 
 func (r *chunkRecorder) Write(p []byte) (int, error) {
 	cp := append([]byte(nil), p...)

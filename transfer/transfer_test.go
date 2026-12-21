@@ -2226,7 +2226,6 @@ func TestResumePartialFileExactSize(t *testing.T) {
 // chunkedUploadServer creates a test server that implements the OCI chunked
 // upload protocol: POST → PATCH* (with Content-Range) → PUT (finalize).
 type chunkedUploadServer struct {
-	t             *testing.T
 	mu            sync.Mutex
 	parts         map[int][]byte // part offset -> received data
 	patchCount    int
@@ -2238,9 +2237,8 @@ type chunkedUploadServer struct {
 	serverURL     *string
 }
 
-func newChunkedUploadServer(t *testing.T) *chunkedUploadServer {
+func newChunkedUploadServer() *chunkedUploadServer {
 	return &chunkedUploadServer{
-		t:     t,
 		parts: make(map[int][]byte),
 	}
 }
@@ -2395,7 +2393,7 @@ func TestChunkedUploadBasic(t *testing.T) {
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	os.WriteFile(path, data, 0o644)
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	var serverURL string
 	srv.serverURL = &serverURL
 	server := httptest.NewServer(srv.handler())
@@ -2543,7 +2541,7 @@ func TestChunkedUploadPartRetry(t *testing.T) {
 
 	var patchAttempts atomic.Int32
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	srv.patchHandler = func(w http.ResponseWriter, r *http.Request) {
 		attempt := patchAttempts.Add(1)
 		if attempt == 1 {
@@ -2616,7 +2614,7 @@ func TestChunkedUploadMultiPartSessionURLChain(t *testing.T) {
 	var patchURLs []string
 	var mu sync.Mutex
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	srv.patchHandler = func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		patchURLs = append(patchURLs, r.URL.Path)
@@ -2681,7 +2679,7 @@ func TestChunkedUploadMultiPartDataIntegrity(t *testing.T) {
 	blobSize := 10001
 	partSize := int64(3000)
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	var serverURL string
 	srv.serverURL = &serverURL
 	server := httptest.NewServer(srv.handler())
@@ -2720,7 +2718,7 @@ func TestChunkedUploadMultiPartProgressRollback(t *testing.T) {
 
 	var patchAttempts atomic.Int32
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	srv.patchHandler = func(w http.ResponseWriter, r *http.Request) {
 		attempt := patchAttempts.Add(1)
 		// Fail the second PATCH attempt (part 1, first try). Drain the body

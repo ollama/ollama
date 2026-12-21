@@ -762,57 +762,17 @@ func TestWriteShowErrorNoCompatibleManifest(t *testing.T) {
 	}
 }
 
-func createTestFile(t *testing.T, name string) (string, string) {
+func createEmptyGGUFBlob(t *testing.T) string {
 	t.Helper()
-
-	modelDir := os.Getenv("OLLAMA_MODELS")
-	if modelDir == "" {
-		t.Fatalf("OLLAMA_MODELS not specified")
+	if os.Getenv("OLLAMA_MODELS") == "" {
+		t.Fatal("OLLAMA_MODELS not specified")
 	}
 
-	f, err := os.CreateTemp(t.TempDir(), name)
-	if err != nil {
-		t.Fatalf("failed to create temp file: %v", err)
-	}
-	defer f.Close()
-
-	err = binary.Write(f, binary.LittleEndian, []byte("GGUF"))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint32(3))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint64(0))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint64(0))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	// Calculate sha256 sum of file
-	if _, err := f.Seek(0, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	digest, _ := GetSHA256Digest(f)
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	blobPath, err := manifest.BlobsPath(digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	linkOrCopyTestBlob(t, f.Name(), blobPath)
-
-	return f.Name(), digest
+	// GGUF v3 with zero tensors and zero metadata entries.
+	header := make([]byte, 4+4+8+8)
+	copy(header, "GGUF")
+	binary.LittleEndian.PutUint32(header[4:], 3)
+	return createTestBlob(t, header)
 }
 
 func TestRoutes(t *testing.T) {
@@ -832,7 +792,7 @@ func TestRoutes(t *testing.T) {
 	createTestModel := func(t *testing.T, name string) {
 		t.Helper()
 
-		_, digest := createTestFile(t, "ollama-model")
+		digest := createEmptyGGUFBlob(t)
 
 		fn := func(resp api.ProgressResponse) {
 			t.Logf("Status: %s", resp.Status)
@@ -1062,7 +1022,7 @@ func TestRoutes(t *testing.T) {
 			Method: http.MethodPost,
 			Path:   "/api/create",
 			Setup: func(t *testing.T, req *http.Request) {
-				_, digest := createTestFile(t, "ollama-model")
+				digest := createEmptyGGUFBlob(t)
 				stream := false
 				createReq := api.CreateRequest{
 					Name:   "t-bone",

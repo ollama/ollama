@@ -20,15 +20,11 @@ import (
 )
 
 type stubEditorRunner struct {
-	edited   [][]string
-	ranModel string
-	editErr  error
+	edited  [][]string
+	editErr error
 }
 
-func (s *stubEditorRunner) Run(model string, _ []LaunchModel, args []string) error {
-	s.ranModel = model
-	return nil
-}
+func (*stubEditorRunner) Run(string, []LaunchModel, []string) error { return nil }
 
 func (s *stubEditorRunner) String() string { return "StubEditor" }
 
