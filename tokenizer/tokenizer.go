@@ -43,6 +43,7 @@ type Tokenizer struct {
 	maxTokenBytes          int
 	metaspace              *metaspace
 	spaceJoins             map[[2]rune]bool
+	stripAfter             [128]bool // ASCII final bytes of tokens that can consume following whitespace
 }
 
 type metaspace struct {

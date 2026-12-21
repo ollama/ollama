@@ -1,6 +1,11 @@
 package tokenizer
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
+)
 
 // EncodeLiteral preserves added-token boundaries but uses ordinary BPE
 // for every span, including the spelling of each added token.
@@ -42,10 +47,15 @@ func (t *Tokenizer) EncodeSegments(segments []Segment, addBOS bool) []int32 {
 func (t *Tokenizer) forEachSegmentPart(segments []Segment, emit func(encodeChunk)) {
 	var pending string
 	var joined strings.Builder
+	var recompose bool
 	flush := func() {
 		if joined.Len() != 0 {
 			pending = joined.String()
 			joined.Reset()
+			if recompose {
+				pending = normalizeNFC(pending)
+				recompose = false
+			}
 		}
 		if pending != "" {
 			emit(encodeChunk{text: pending})
@@ -59,6 +69,11 @@ func (t *Tokenizer) forEachSegmentPart(segments []Segment, emit func(encodeChunk
 		} else if pending == "" {
 			pending = part.text
 		} else {
+			// Two NFC strings can compose across their join. Recheck only
+			// joins that can interact, after matching markup separately.
+			if t.normalizeNFC && len(part.text) > 0 && part.text[0] >= utf8.RuneSelf && !norm.NFC.PropertiesString(part.text).BoundaryBefore() {
+				recompose = true
+			}
 			if joined.Len() == 0 {
 				joined.WriteString(pending)
 			}
@@ -69,7 +84,7 @@ func (t *Tokenizer) forEachSegmentPart(segments []Segment, emit func(encodeChunk
 		if seg.Literal {
 			add(encodeChunk{text: t.normalize(seg.Text)})
 		} else {
-			t.forEachAddedToken(seg.Text, add)
+			t.forEachAddedToken(seg.Text, false, add)
 		}
 	}
 	flush()

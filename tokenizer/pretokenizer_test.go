@@ -52,6 +52,12 @@ func TestPretokenizerSplits(t *testing.T) {
 		{"right aligned digits", rightAlignedDigitsPretokenizer, "1234567", []string{"1", "234", "567"}},
 		{"Tekken numbers before words", tekkenPretokenizer, "1234567ABC1234😀", []string{"1", "234", "567", "ABC", "1", "234", "😀"}},
 		{"Tekken Unicode numbers", tekkenPretokenizer, "x12Ⅲ٤５a_123456", []string{"x", "12", "Ⅲ٤５", "a", "_", "123", "456"}},
+		{"Tekken Garay digit", tekkenPretokenizer, "1234\U00010d40", []string{"12", "34\U00010d40"}},
+		{"Tekken case and mark", tekkenPretokenizer, "a\u1c89\u1c8a\u0897b", []string{"a", "\u1c89\u1c8a\u0897b"}},
+		{"Unicode decimal group", rightAlignedDigitsPretokenizer, "1234\U00010d40", []string{"12", "34\U00010d40"}},
+		{"Unicode word boundary", rightAlignedDigitsPretokenizer, "1234\u1c89", []string{"123", "4", "\u1c89"}},
+		{"negated Unicode property", `{"type":"Split","pattern":{"Regex":"[\\P{L}_]+"},"behavior":"Isolated"}`, "a\u1c89_!\u1c8a", []string{"a\u1c89", "_!", "\u1c8a"}},
+		{"Unicode mark category", `{"type":"Split","pattern":{"Regex":"\\p{Mn}+"},"behavior":"Isolated"}`, "\u0301\U0001171e\u0897", []string{"\u0301", "\U0001171e", "\u0897"}},
 		{"Tekken whitespace", tekkenPretokenizer, "    hello1234x\n\n99", []string{"   ", " hello", "1", "234", "x", "\n\n", "99"}},
 		{"Tekken case transitions", tekkenPretokenizer, "HTTPServerFooBarAPI 漢ABC", []string{"HTTPServer", "Foo", "Bar", "API", " 漢", "ABC"}},
 		{"Tekken marks and title case", tekkenPretokenizer, "a\u0301A\u0301B ÜǲŽa US中ZZ", []string{"a\u0301", "A\u0301", "B", " ÜǲŽa", " US中", "ZZ"}},
@@ -174,6 +180,7 @@ func FuzzWordPatterns(f *testing.F) {
 		"x\xff\xc0a\x00é", "x :)\n\n.foo/\r\n123\tXYZ",
 		"⚠️FOOBar1234567890 a\u0301A\u0301B ÜǲŽa US中ZZ", "HTTPServer\r\n//中文abcⅢ١٢٣٤５",
 		"!ABCé +12½Ⅳ中\u3040\u30ff龥龦\x00\x00A\r\n", "\xb6A",
+		"1234\U00010d40 a \u1b4e 1234\u1c89 a\u1c89\u1c8a a\u0897b",
 	} {
 		f.Add(text)
 	}

@@ -85,7 +85,7 @@ func TestSplitBySpecialTokensGreedyLongest(t *testing.T) {
 		{strings.Repeat("a<tag>x", 800), slices.Repeat([]encodeChunk{{text: "a"}, {text: "<tag>x", isSpecial: true}}, 800)},
 		{"", nil},
 	} {
-		if got := slices.Collect(tok.specialTokenMatcher.split(input.text)); !slices.Equal(got, input.want) {
+		if got := slices.Collect(tok.specialTokenMatcher.split(input.text, false)); !slices.Equal(got, input.want) {
 			t.Errorf("split(%q) = %v, want %v", input.text, got, input.want)
 		}
 	}
@@ -120,14 +120,14 @@ func TestEncodeDeterministicAcrossGOMAXPROCS(t *testing.T) {
 func FuzzAddedTokenMatcher(f *testing.F) {
 	var matcher addedTokenMatcher
 	for _, token := range []string{"<tag>", "<tag>x", "éé", "\x00"} {
-		matcher.add(token, token)
+		matcher.add(token, token, addedTokenOptions{})
 	}
 	for _, input := range []string{"", "plain", "a<tag>xb", "<tag>x<tag>", "<<tag", "aééa", "\xff<tag>\x00"} {
 		f.Add(input)
 	}
 	f.Fuzz(func(t *testing.T, input string) {
 		remaining := input
-		for part := range matcher.split(input) {
+		for part := range matcher.split(input, false) {
 			if part.text == "" || !strings.HasPrefix(remaining, part.text) {
 				t.Fatalf("split(%q) changed or inserted text: %q", input, part.text)
 			}

@@ -560,6 +560,7 @@ func addedTokenCase(t *testing.T, data []byte) tokenizerReferenceCase {
 func liveReferenceCases() []tokenizerReferenceCase {
 	return []tokenizerReferenceCase{
 		{name: "embedded NUL", input: "a\x00中\x00b"},
+		{name: "Unicode 16 boundaries", input: "1234\U00010d40 a \U00010d40 a \u1b4e 1234\u1c89 a\u1c89\u1c8a a\u0897b"},
 		{name: "number boundaries", input: "1234567🅱️ 1234567½ 1234567① ١٢٣٤٥٦٧_"},
 		{name: "long number", input: strings.Repeat("1", 16<<10)},
 		{name: "long whitespace", input: strings.Repeat(" ", 8193) + strings.Repeat("\n", 4095) + "end"},

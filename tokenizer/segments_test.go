@@ -85,3 +85,28 @@ func TestEncodeSegmentsMatchesEncode(t *testing.T) {
 		})
 	}
 }
+
+func TestEncodeSegmentsNFC(t *testing.T) {
+	tok := loadTestTokenizer(t, miniLlamaBytes(t))
+	tok.normalizeNFC = true
+	for _, tc := range []struct{ left, right, composed string }{
+		{"e", "\u0301", "é"},
+		{"ᄀ", "ᅡᆨ", "각"},
+		{"a\u0315", "\u0300", "à\u0315"},
+		{strings.Repeat("prefix ", 640) + "e", "\u0301", strings.Repeat("prefix ", 640) + "é"},
+	} {
+		want := tok.Encode(tc.composed, false)
+		for _, literal := range []bool{true, false} {
+			segs := []Segment{{Text: tc.left, Literal: literal}, {Text: tc.right, Literal: !literal}}
+			if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
+				t.Errorf("NFC across segment boundary before %q changed IDs (literal first %v)", tc.right, literal)
+			}
+		}
+	}
+	// An explicit marker must still break composition.
+	segs := []Segment{{Text: "e"}, {Text: "<|end_of_text|>"}, {Text: "\u0301", Literal: true}}
+	want := tok.Encode("e<|end_of_text|>\u0301", false)
+	if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
+		t.Errorf("composed across a marker: got %v, want %v", got, want)
+	}
+}

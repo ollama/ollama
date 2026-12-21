@@ -99,7 +99,7 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 			t.vocab.Values[id] = value
 		}
 		t.specialTokens[value] = int32(id)
-		t.specialTokenMatcher.add(value, value)
+		t.specialTokenMatcher.add(value, value, addedTokenOptions{})
 	}
 
 	t.compileRankMerges()

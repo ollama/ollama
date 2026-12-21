@@ -96,15 +96,18 @@ func splitStages(stages []pretokenizer, text string, emit func(encodeChunk)) {
 
 // Match literal added tokens before normalization and normalized ones
 // before inserting any pretokenizer prefixes.
-func (t *Tokenizer) forEachAddedToken(s string, emit func(encodeChunk)) {
-	for raw := range t.specialTokenMatcher.split(s) {
-		if raw.isSpecial || t.inlineSpaces {
-			emit(raw)
-			continue
+func (t *Tokenizer) forEachAddedToken(s string, literal bool, emit func(encodeChunk)) {
+	for raw := range t.specialTokenMatcher.split(s, literal) {
+		if !raw.isSpecial && !t.inlineSpaces {
+			raw.text = t.normalize(raw.text)
+			if t.normalizedTokenMatcher.first != nil {
+				for part := range t.normalizedTokenMatcher.split(raw.text, literal) {
+					emit(part)
+				}
+				continue
+			}
 		}
-		for part := range t.normalizedTokenMatcher.split(t.normalize(raw.text)) {
-			emit(part)
-		}
+		emit(raw)
 	}
 }
 
@@ -139,7 +142,7 @@ func (t *Tokenizer) forEachChunk(input encodeInput, emit func(encodeChunk)) {
 	}
 
 	if input.segments == nil {
-		t.forEachAddedToken(input.text, emitPart)
+		t.forEachAddedToken(input.text, input.literal, emitPart)
 	} else {
 		t.forEachSegmentPart(input.segments, emitPart)
 	}

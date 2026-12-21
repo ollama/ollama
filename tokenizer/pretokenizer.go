@@ -171,17 +171,32 @@ func compileRegexSplit(pattern, behavior string, invert bool) (pretokenizer, err
 		case '\\':
 			if i+1 < len(pattern) {
 				next := pattern[i+1]
-				if next == 's' || next == 'd' || next == 'w' || next == 'S' || next == 'D' || next == 'W' {
-					class := spaces
-					switch next {
-					case 'd', 'D':
-						class = `\p{Nd}`
-					case 'w', 'W':
-						class = `\p{L}\p{M}\p{N}\p{Pc}`
+				var class string
+				switch next {
+				case 's', 'S':
+					class = spaces
+				case 'd', 'D':
+					class = `\p{Nd}` + extraRanges["Nd"]
+				case 'w', 'W':
+					class = `\p{L}\p{M}\p{N}\p{Pc}` + extraRanges["L"] + extraRanges["M"] + extraRanges["N"]
+				case 'p', 'P':
+					var n int
+					var err error
+					class, n, err = propertyClass(pattern[i+2:])
+					if err != nil {
+						return pt, err
 					}
+					i += n
+				}
+				if class != "" {
 					negated := next >= 'A' && next <= 'Z'
 					if negated && inClass {
-						return pt, fmt.Errorf("unsupported negated Unicode class in %q", pattern)
+						// An inner ^ would negate the entire surrounding class.
+						inverse, err := complement(class)
+						if err != nil {
+							return pt, err
+						}
+						class = inverse
 					}
 					if !inClass {
 						rewritten.WriteByte('[')
@@ -249,8 +264,7 @@ func wordRune(r rune) bool {
 	if r <= unicode.MaxLatin1 {
 		return unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_'
 	}
-	return unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsDigit(r) ||
-		unicode.In(r, unicode.Nl, unicode.Pc, unicode.Other_Alphabetic)
+	return properties(r)&isWord != 0
 }
 
 func (p pretokenizer) matches(text string) iter.Seq2[int, int] {

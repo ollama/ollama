@@ -91,7 +91,7 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 		}
 		t.vocab.Values[id] = value
 		t.specialTokens[value] = int32(id)
-		t.specialTokenMatcher.add(value, value)
+		t.specialTokenMatcher.add(value, value, addedTokenOptions{})
 	}
 	t.compileRankMerges()
 	initByteTokens(t)

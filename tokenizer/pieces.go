@@ -129,7 +129,7 @@ func (t *Tokenizer) cut(s string, i, limit int) int {
 			continue
 		}
 		prev := s[i-1]
-		if prev < 33 || prev >= 127 {
+		if prev < 33 || prev >= 127 || t.stripAfter[prev] {
 			continue
 		}
 		if t.pieces.pattern == 0 {
@@ -275,7 +275,7 @@ func (e *encoder) sentencePieces(s string, ids []int32) []int32 {
 
 func (t *Tokenizer) encodeText(s string, ids []int32) []int32 {
 	e := encoder{Tokenizer: t}
-	t.forEachAddedToken(s, func(c encodeChunk) {
+	t.forEachAddedToken(s, false, func(c encodeChunk) {
 		if c.isSpecial {
 			ids = e.appendEncodedChunk(ids, c)
 		} else {

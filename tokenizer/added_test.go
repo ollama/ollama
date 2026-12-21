@@ -1,0 +1,74 @@
+package tokenizer_test
+
+import (
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/tokenizer"
+)
+
+func TestAddedTokenOptions(t *testing.T) {
+	data := []byte(`{
+		"model":{"type":"BPE","vocab":{"a":0,"b":1,"x":2,"Ġ":3,"_":4,"!":5,"<":6,">":7,"r":8},"merges":[]},
+		"normalizer":{"type":"NFC"},
+		"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+			{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
+			{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}
+		]},
+		"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+		"added_tokens":[
+			{"id":9,"content":"ab","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+			{"id":10,"content":"abb","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+			{"id":11,"content":"<l>","single_word":false,"lstrip":true,"rstrip":false,"normalized":false,"special":true},
+			{"id":12,"content":"<r>","single_word":false,"lstrip":false,"rstrip":true,"normalized":false,"special":true},
+			{"id":13,"content":"[ế]","single_word":false,"lstrip":true,"rstrip":true,"normalized":true,"special":false},
+			{"id":14,"content":"ab!","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+			{"id":15,"content":"bx","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}
+		]
+	}`)
+	tok, err := tokenizer.LoadFromBytes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []tokenizerReferenceCase{
+		{"whole word", "ab abb!ab", []int32{9, 3, 10, 5, 9}},
+		{"inside word", "xab ab_ abbx", []int32{2, 0, 1, 3, 0, 1, 4, 3, 0, 1, 15}},
+		{"later normalized match", "abx", []int32{0, 15}},
+		{"rejected longest match", "ab!x", []int32{0, 1, 5, 2}},
+		{"Unicode word neighbors", "中ab ab\u0301 ab\u200d ab\U00010d40", []int32{0, 1, 3, 0, 1, 3, 0, 1, 3, 0, 1}},
+		{"left strip", "x \t\u00a0<l> x", []int32{2, 11, 3, 2}},
+		{"right strip", "x <r> \n\u2003 x", []int32{2, 3, 12, 2}},
+		{"adjacent strips", "<r>  <l>", []int32{12, 11}},
+		{"normalized strips", "x   [ê\u0301]\t x", []int32{2, 13, 2}},
+	}
+	var ref []referenceEncoding
+	if os.Getenv("VERIFY_TOKENIZERS") != "" {
+		ref = referenceEncodings(t, data, cases)
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tok.Encode(tc.input, false)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+			if ref != nil {
+				ref[i].check(t, tok, got)
+			}
+		})
+	}
+	const literal = "x <r>  x"
+	if got := tok.Decode(tok.EncodeLiteral(literal)); got != literal {
+		t.Errorf("literal whitespace lost: %q", got)
+	}
+	// Each target worker boundary lands on <r>. The first whitespace
+	// after it must stay with the token, even on a warm cache.
+	large := strings.Repeat("<r>  x x", 1024)
+	want := slices.Repeat([]int32{12, 2, 3, 2}, 1024)
+	for range 2 {
+		if got := tok.Encode(large, false); !slices.Equal(got, want) {
+			t.Error("large input changed right stripping")
+		}
+	}
+}

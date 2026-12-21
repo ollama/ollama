@@ -76,12 +76,13 @@ func (p wordPattern) class(r rune) wordClass {
 }
 
 func (p wordPattern) unicodeClass(r rune) wordClass {
+	flags := properties(r)
 	switch {
-	case unicode.IsLetter(r) || p == qwenMarkWords && unicode.IsMark(r):
+	case flags&isLetter != 0 || p == qwenMarkWords && flags&isMark != 0:
 		return letter
-	case unicode.IsNumber(r):
+	case flags&isNumber != 0:
 		return number
-	case unicode.IsSpace(r):
+	case flags&isSpace != 0:
 		return space
 	default:
 		return symbol
@@ -95,17 +96,18 @@ func tekkenWordLen(s string) int {
 	end, lastLower := 0, 0
 	lowercase := false
 	for i, r := range s {
-		if !unicode.IsLetter(r) && !unicode.IsMark(r) {
+		flags := properties(r)
+		if flags&(isLetter|isMark) == 0 {
 			break
 		}
-		upper := unicode.IsUpper(r) || unicode.IsTitle(r)
+		upper := flags&isUpper != 0
 		if upper && lowercase {
 			break
 		}
 		end = i + utf8.RuneLen(r)
 		if !upper {
 			lastLower = end
-			lowercase = lowercase || unicode.IsLower(r)
+			lowercase = lowercase || flags&isLower != 0
 		}
 	}
 	if lastLower > 0 {
@@ -130,7 +132,7 @@ func (p wordPattern) split(text string, yield func(string)) {
 		// Scan a number once, then group it from the right. Looking ahead
 		// for the end of the run at every triple would be quadratic.
 		if p == tekkenWords && n > 3 {
-			if r, _ := utf8.DecodeRuneInString(piece); unicode.IsNumber(r) {
+			if r, _ := utf8.DecodeRuneInString(piece); properties(r)&isNumber != 0 {
 				for start, end := range numberGroups(piece) {
 					yield(piece[start:end])
 				}
@@ -166,7 +168,7 @@ func (p wordPattern) next(s string) int {
 	kind := p.class(r)
 	if tekken && kind != number && r != '\r' && r != '\n' {
 		start := 0
-		if kind != letter && !unicode.IsMark(r) {
+		if kind != letter && properties(r)&isMark == 0 {
 			start = end
 		}
 		if n := tekkenWordLen(s[start:]); n > 0 {
@@ -244,7 +246,7 @@ func (p wordPattern) splitRuns(s string, yield func(string)) {
 	for i, r := range s {
 		var match bool
 		if p == numberTriples {
-			match = '0' <= r && r <= '9' || r >= utf8.RuneSelf && unicode.IsNumber(r)
+			match = properties(r)&isNumber != 0
 		} else {
 			match = '一' <= r && r <= '龥' || '\u3040' <= r && r <= '\u30ff'
 		}
@@ -271,12 +273,13 @@ func deepSeekClass(r rune) wordClass {
 		}
 		return k
 	}
+	flags := properties(r)
 	switch {
-	case unicode.IsLetter(r) || unicode.IsMark(r):
+	case flags&(isLetter|isMark) != 0:
 		return letter
-	case unicode.IsPunct(r) || unicode.IsSymbol(r):
+	case flags&isPunctuationOrSymbol != 0:
 		return symbol
-	case unicode.IsSpace(r):
+	case flags&isSpace != 0:
 		return space
 	default:
 		return unmatched

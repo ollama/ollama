@@ -59,6 +59,7 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		} `json:"normalizer"`
 		Decoder     decoderConfig `json:"decoder"`
 		AddedTokens []struct {
+			addedTokenOptions
 			ID         int32  `json:"id"`
 			Content    string `json:"content"`
 			Special    bool   `json:"special"`
@@ -196,13 +197,17 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 	// different added-token spellings to the same pattern.
 	for _, special := range []bool{true, false} {
 		for _, tok := range raw.AddedTokens {
-			if tok.Special != special {
+			if tok.Special != special || tok.Content == "" {
 				continue
 			}
+			matcher, pattern := &t.specialTokenMatcher, tok.Content
 			if tok.Normalized {
-				t.normalizedTokenMatcher.add(t.normalize(tok.Content), tok.Content)
-			} else {
-				t.specialTokenMatcher.add(tok.Content, tok.Content)
+				matcher, pattern = &t.normalizedTokenMatcher, t.normalize(pattern)
+			}
+			matcher.add(pattern, tok.Content, tok.addedTokenOptions)
+			// A worker must see the whitespace following an rstrip token.
+			if last := pattern[len(pattern)-1]; tok.RStrip && last < utf8.RuneSelf {
+				t.stripAfter[last] = true
 			}
 		}
 	}

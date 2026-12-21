@@ -3,6 +3,8 @@ package tokenizer
 import (
 	"iter"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // The first byte is checked at every input position. Use a direct table for
@@ -16,9 +18,16 @@ type addedTokenMatcher struct {
 type addedTokenNode struct {
 	children map[byte]*addedTokenNode
 	token    string // Original content, even when the matching spelling is normalized.
+	addedTokenOptions
 }
 
-func (m *addedTokenMatcher) add(pattern, token string) {
+type addedTokenOptions struct {
+	SingleWord bool `json:"single_word"`
+	LStrip     bool `json:"lstrip"`
+	RStrip     bool `json:"rstrip"`
+}
+
+func (m *addedTokenMatcher) add(pattern, token string, options addedTokenOptions) {
 	if pattern == "" {
 		return
 	}
@@ -44,23 +53,38 @@ func (m *addedTokenMatcher) add(pattern, token string) {
 	}
 	if node.token == "" {
 		node.token = token
+		node.addedTokenOptions = options
 	}
 }
 
-func (m *addedTokenMatcher) split(s string) iter.Seq[encodeChunk] {
+// AddedToken uses Unicode word characters, including join controls, on
+// either side of the match, even for a token that starts with punctuation.
+func wholeWord(s string, start, end int) bool {
+	left, _ := utf8.DecodeLastRuneInString(s[:start])
+	right, _ := utf8.DecodeRuneInString(s[end:])
+	return (properties(left)|properties(right))&isWord == 0 &&
+		!unicode.Is(unicode.Join_Control, left) && !unicode.Is(unicode.Join_Control, right)
+}
+
+func (m *addedTokenMatcher) split(s string, literal bool) iter.Seq[encodeChunk] {
 	return func(yield func(encodeChunk) bool) {
-		if m.first == nil {
+		i := 0
+		if len(m.starts) == 1 {
+			i = strings.IndexByte(s, m.starts[0])
+		}
+		if m.first == nil || i < 0 {
 			if s != "" {
 				yield(encodeChunk{text: s})
 			}
 			return
 		}
 		start := 0
+		stripLeft := false
 		// IndexByte can skip long stretches of ordinary text. Remember the
 		// next match for each prefix so a common one never forces a rescan
 		// of the entire suffix for an absent one.
 		next := [2]int{-1, -1}
-		for i := 0; i < len(s); {
+		for i < len(s) {
 			node := m.first[s[i]]
 			if node == nil {
 				if len(m.starts) > len(next) {
@@ -91,31 +115,53 @@ func (m *addedTokenMatcher) split(s string) iter.Seq[encodeChunk] {
 				i++
 				continue
 			}
-			end, token := i, ""
+			end := i
+			var match *addedTokenNode
 			for j := i + 1; node != nil; j++ {
 				if node.token != "" {
-					end, token = j, node.token
+					end, match = j, node
 				}
 				if j == len(s) {
 					break
 				}
 				node = node.children[s[j]]
 			}
-			if token == "" {
+			if match == nil {
 				i++
 				continue
 			}
-			// Keep the longest match at the earliest position.
-			if start < i && !yield(encodeChunk{text: s[start:i]}) {
+			// Hugging Face applies single_word after choosing the longest
+			// match. A rejected match stays in the ordinary text.
+			if match.SingleWord && !wholeWord(s, i, end) {
+				i = end
+				continue
+			}
+			// Only trim the gap between matches. EncodeLiteral keeps the
+			// original whitespace as well as the spelling of the marker.
+			if start < i {
+				gap := s[start:i]
+				if stripLeft {
+					gap = strings.TrimLeftFunc(gap, unicode.IsSpace)
+				}
+				if match.LStrip && !literal {
+					gap = strings.TrimRightFunc(gap, unicode.IsSpace)
+				}
+				if gap != "" && !yield(encodeChunk{text: gap}) {
+					return
+				}
+			}
+			if !yield(encodeChunk{text: match.token, isSpecial: true}) {
 				return
 			}
-			if !yield(encodeChunk{text: token, isSpecial: true}) {
-				return
-			}
+			stripLeft = match.RStrip && !literal
 			i, start = end, end
 		}
-		if start < len(s) {
-			yield(encodeChunk{text: s[start:]})
+		tail := s[start:]
+		if stripLeft {
+			tail = strings.TrimLeftFunc(tail, unicode.IsSpace)
+		}
+		if tail != "" {
+			yield(encodeChunk{text: tail})
 		}
 	}
 }

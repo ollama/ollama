@@ -9,6 +9,9 @@ import (
 )
 
 func normalizeNFC(s string) string {
+	if asciiString(s) {
+		return s
+	}
 	nfc := norm.NFC.String(s)
 	// x/text inserts a grapheme joiner after 30 non-starters for stream
 	// safety. Hugging Face uses unbounded NFC. Keep explicit joiners intact.
