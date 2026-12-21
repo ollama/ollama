@@ -345,6 +345,57 @@ func TestListShowsPreferredManifestListChild(t *testing.T) {
 	}
 }
 
+func TestListRunnerRoundTrip(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	// The list selects this child by "ggml", even though the child declares "llamacpp".
+	name := model.ParseName("runner-test")
+	writeShowManifestVariant(t, name.String(), manifest.RunnerLlamaCPP, manifest.FormatGGUF, model.ConfigV2{
+		ModelFormat: manifest.FormatGGUF,
+	}, nil)
+	child, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := manifest.NewManifestReference(child.BlobDigest(), manifest.RunnerGGML, manifest.FormatGGUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manifest.WriteManifestList(name, []manifest.Manifest{ref}); err != nil {
+		t.Fatal(err)
+	}
+
+	var s Server
+	w := createRequest(t, s.ListHandler, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status = %d: %s", w.Code, w.Body)
+	}
+	var tags api.ListResponse
+	if err := json.NewDecoder(w.Body).Decode(&tags); err != nil {
+		t.Fatal(err)
+	}
+	if len(tags.Models) != 1 {
+		t.Fatalf("got %d listed models, want 1", len(tags.Models))
+	}
+	row := tags.Models[0]
+	if row.Details.Runner != ref.Runner || row.Digest != child.Digest() {
+		t.Errorf("listed runner/digest = %s/%s, want %s/%s", row.Details.Runner, row.Digest, ref.Runner, child.Digest())
+	}
+
+	w = createRequest(t, s.ShowHandler, api.ShowRequest{Model: row.Model, Runner: row.Details.Runner})
+	if w.Code != http.StatusOK {
+		t.Fatalf("show with listed runner %q returned %d: %s", row.Details.Runner, w.Code, w.Body)
+	}
+	var shown api.ShowResponse
+	if err := json.NewDecoder(w.Body).Decode(&shown); err != nil {
+		t.Fatal(err)
+	}
+	if shown.Details.Runner != child.Runner {
+		t.Fatalf("resolved runner = %q, want %q", shown.Details.Runner, child.Runner)
+	}
+}
+
 func TestBuildModelListSummaryRejectsInvalidRunner(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

@@ -67,8 +67,6 @@ func TestListModelsDescribesModel(t *testing.T) {
 	}
 }
 
-// Listing reads the manifests every time, so a model created or deleted after
-// the last call shows up without anything needing to be told about it.
 func TestDescribeModelUsesSelectedManifest(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	name := model.ParseName("moving-tag")
@@ -77,15 +75,16 @@ func TestDescribeModelUsesSelectedManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := manifest.WriteManifestWithMetadata(child, cfg, nil, manifest.RunnerLlamaCPP, manifest.FormatGGUF); err != nil {
+	// A known list entry keeps the model visible even if this version of
+	// Ollama doesn't recognize the runner declared by the child.
+	if err := manifest.WriteManifestWithMetadata(child, cfg, nil, "future-runner", manifest.FormatGGUF); err != nil {
 		t.Fatal(err)
 	}
 	selected, err := manifest.ParseNamedManifest(child)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The child's explicit runner takes precedence over a stale reference.
-	ref, err := manifest.NewManifestReference(selected.BlobDigest(), manifest.RunnerGGML, manifest.FormatGGUF)
+	ref, err := manifest.NewManifestReference(selected.BlobDigest(), manifest.RunnerLlamaCPP, manifest.FormatGGUF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +105,8 @@ func TestDescribeModelUsesSelectedManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Digest != selected.Digest() || got.Details.Format != manifest.FormatGGUF || got.Details.Runner != manifest.RunnerLlamaCPP || !slices.Contains(got.Capabilities, model.CapabilityEmbedding) {
+	if got.Digest != selected.Digest() || got.Details.Format != manifest.FormatGGUF ||
+		got.Details.Runner != ref.Runner || !slices.Contains(got.Capabilities, model.CapabilityEmbedding) {
 		t.Fatalf("expected original GGUF child %s, got %+v", selected.Digest(), got)
 	}
 	if current := listedModel(t, "moving-tag:latest"); current.Details.Runner != manifest.RunnerMLX {
@@ -114,6 +114,8 @@ func TestDescribeModelUsesSelectedManifest(t *testing.T) {
 	}
 }
 
+// Listing reads the manifests every time, so a model created or deleted after
+// the last call shows up without anything needing to be told about it.
 func TestListModelsFollowsManifestChanges(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())

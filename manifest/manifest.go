@@ -53,6 +53,7 @@ type Manifest struct {
 	fi             os.FileInfo
 	digest         string
 	selectedDigest string
+	runnerSelector string
 	name           model.Name
 	parsedConfig   *model.ConfigV2
 }
@@ -195,6 +196,16 @@ func (m *Manifest) SelectedDigest() string {
 	}
 
 	return m.digest
+}
+
+// RunnerSelector returns the runner to request when looking up this manifest
+// by name. Manifest lists match the parent entry's runner, which can differ
+// from the resolved child's Runner.
+func (m *Manifest) RunnerSelector() string {
+	if m.runnerSelector != "" {
+		return m.runnerSelector
+	}
+	return m.Runner
 }
 
 func (m *Manifest) BlobDigest() string {
@@ -790,6 +801,7 @@ func selectManifestWithPreferences(manifests []Manifest, preferences []string) (
 			return nil, err
 		}
 		if ok {
+			resolved.runnerSelector = child.Runner
 			return resolved, nil
 		}
 	}

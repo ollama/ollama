@@ -51,6 +51,11 @@ func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
 // manifest's file info. Use that snapshot for the entire row, even if the
 // tag is updated while we're listing models.
 func describeModelFromManifest(name model.Name, mf *manifest.Manifest) (api.ListModelResponse, error) {
+	runner, err := normalizeRunner(mf.RunnerSelector())
+	if err != nil {
+		return api.ListModelResponse{}, err
+	}
+
 	var cfg model.ConfigV2
 	m, err := modelFromManifest(name, mf)
 	if err != nil {
@@ -65,13 +70,8 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest) (api.List
 	}
 
 	// Legacy manifests predate runner metadata. Use the scheduler's default.
-	runner := mf.Runner
 	if runner == "" {
 		runner, _ = manifest.MetadataForConfig(cfg)
-	}
-	runner, err = normalizeRunner(runner)
-	if err != nil {
-		return api.ListModelResponse{}, err
 	}
 
 	var modified time.Time
