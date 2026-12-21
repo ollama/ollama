@@ -515,6 +515,13 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 	openExample := strings.TrimSuffix(quotedHeader, glimmerATEMCallsClose)
 	implicit := " to=self" + glimmerMessageTag + "plan" + glimmerAssistantHeaderPrefix + header + "Checking."
 	unknown := glimmerAssistantHeaderPrefix + " to=Bash" + glimmerMessageTag
+	partialName := unknown + glimmerATEMCallsOpen + glimmerATEMInvokeOpen + "Bash"
+	partial := partialName + `"><atem:parameter name="command">echo hi`
+	// A second call with a parameter supplies every closing tag missing from partial.
+	lookupBody := glimmerTestATEM("lookup", `<atem:parameter name="text">abc</atem:parameter>`)
+	withArg := lookupHeader + lookupBody + glimmerEndTurnTag
+	mismatchHeader := glimmerAssistantHeaderPrefix + " to=other" + glimmerMessageTag
+	answer := glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag + "answer" + glimmerEndTurnTag
 	for _, tc := range []struct {
 		name, renderer    string
 		tools             []api.Tool
@@ -636,6 +643,46 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			name: "mismatched invocation in thinking", renderer: "glimmer-1.5", tools: tools,
 			input:    " to=self<|message|>plan" + unknown + glimmerTestATEM("lookup", "") + glimmerEndTurnTag,
 			thinking: "plan" + unknown + glimmerTestATEM("lookup", ""),
+		},
+		{
+			name: "truncated unlisted call at EOF", renderer: "glimmer-1.5", tools: tools,
+			input:    " to=self<|message|>plan" + partial,
+			thinking: "plan" + partial,
+		},
+		{
+			name: "truncated unlisted call before answer", renderer: "glimmer-1.5", tools: tools,
+			input:    " to=self<|message|>plan" + partial + glimmerEndMessageTag + answer,
+			thinking: "plan" + partial, content: "answer",
+		},
+		{
+			name: "truncated name before implicit answer", renderer: "glimmer-1.5", tools: tools,
+			input:    " to=self<|message|>plan" + partialName + answer,
+			thinking: "plan" + partialName, content: "answer",
+		},
+		{
+			name: "truncated unlisted call before next call", renderer: "glimmer-1.5", tools: tools,
+			input:    " to=self<|message|>plan" + partial + glimmerEndMessageTag + withArg,
+			thinking: "plan" + partial, calls: []string{"lookup"},
+		},
+		{
+			name: "truncated unlisted call before implicit call", renderer: "glimmer-1.5", tools: tools,
+			input:    " to=self<|message|>plan" + partial + withArg,
+			thinking: "plan" + partial, calls: []string{"lookup"},
+		},
+		{
+			name: "truncated explicit unlisted call", renderer: "glimmer-1.5", tools: tools,
+			input:   partial + glimmerEndMessageTag + withArg,
+			content: strings.TrimPrefix(partial, unknown), calls: []string{"lookup"},
+		},
+		{
+			name: "truncated call cannot borrow a mismatched invocation", renderer: "glimmer-1.5", tools: tools,
+			input:   partial + mismatchHeader + lookupBody + glimmerEndTurnTag,
+			content: strings.TrimPrefix(partial, unknown) + mismatchHeader + lookupBody,
+		},
+		{
+			name: "quoted unlisted call during thinking", renderer: "glimmer-1.5", tools: tools,
+			input:    " to=self<|message|>plan" + unknown + glimmerTestATEM("Bash", "") + " is an example." + glimmerEndMessageTag + answer,
+			thinking: "plan" + unknown + glimmerTestATEM("Bash", "") + " is an example.", content: "answer",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -813,6 +860,16 @@ func TestGlimmerParserUndeclaredToolCall(t *testing.T) {
 		t.Run(renderer, func(t *testing.T) {
 			glimmerCheckATEMCall(t, ParserForRenderer("glimmer", renderer), tools, input, "Bash", map[string]any{"command": command})
 		})
+	}
+}
+
+func TestGlimmerParserUndeclaredLiteralControlTokens(t *testing.T) {
+	tools := []api.Tool{glimmerTestTool("Read", nil)}
+	const command = "show <|eot|> and <|start|>assistant to=user<|message|> tokens"
+	body := glimmerTestATEM("Bash", `<atem:parameter name="command">`+command+`</atem:parameter>`)
+	for _, prefix := range []string{"", " to=self<|message|>" + glimmerAssistantHeaderPrefix} {
+		input := prefix + " to=Bash<|message|>" + body + glimmerEndTurnTag
+		glimmerCheckATEMCall(t, ParserForRenderer("glimmer", "glimmer-1.5"), tools, input, "Bash", map[string]any{"command": command})
 	}
 }
 
