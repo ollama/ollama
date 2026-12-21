@@ -3003,7 +3003,7 @@ func TestLlamaServerCompletionWithLogprobs(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintln(w, `data: {"content":"Hi","stop":false,"completion_probabilities":[{"token":"Hi","logprob":-0.5,"top_logprobs":[{"token":"Hi","logprob":-0.5},{"token":"Hello","logprob":-1.2}]}]}`)
+		fmt.Fprintln(w, `data: {"content":"Hi","stop":false,"completion_probabilities":[{"token":"Hi","bytes":[72,105],"logprob":-0.5,"top_logprobs":[{"token":"Hi","bytes":[72,105],"logprob":-0.5},{"token":"","bytes":[228,189],"logprob":-1.2}]}]}`)
 		fmt.Fprintln(w, ``)
 		fmt.Fprintln(w, `data: {"content":"","stop":true,"stop_type":"eos","timings":{"prompt_n":1,"prompt_ms":1,"predicted_n":1,"predicted_ms":1}}`)
 	}))
@@ -3047,8 +3047,14 @@ func TestLlamaServerCompletionWithLogprobs(t *testing.T) {
 	if responses[0].Logprobs[0].Logprob != -0.5 {
 		t.Errorf("logprob = %v, want -0.5", responses[0].Logprobs[0].Logprob)
 	}
+	if !slices.Equal(responses[0].Logprobs[0].Bytes, []int{72, 105}) {
+		t.Errorf("bytes = %v, want [72 105]", responses[0].Logprobs[0].Bytes)
+	}
 	if len(responses[0].Logprobs[0].TopLogprobs) != 2 {
-		t.Errorf("top_logprobs len = %d, want 2", len(responses[0].Logprobs[0].TopLogprobs))
+		t.Fatalf("top_logprobs len = %d, want 2", len(responses[0].Logprobs[0].TopLogprobs))
+	}
+	if !slices.Equal(responses[0].Logprobs[0].TopLogprobs[1].Bytes, []int{228, 189}) {
+		t.Errorf("top bytes = %v, want [228 189]", responses[0].Logprobs[0].TopLogprobs[1].Bytes)
 	}
 }
 

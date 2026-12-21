@@ -12,7 +12,7 @@ func toAPILogprobs(logprobs []llm.Logprob) []api.Logprob {
 		result[i] = api.Logprob{
 			TokenLogprob: api.TokenLogprob{
 				Token:   lp.Token,
-				Bytes:   stringToByteInts(lp.Token),
+				Bytes:   tokenBytes(lp.TokenLogprob),
 				Logprob: lp.Logprob,
 			},
 		}
@@ -21,13 +21,22 @@ func toAPILogprobs(logprobs []llm.Logprob) []api.Logprob {
 			for j, tlp := range lp.TopLogprobs {
 				result[i].TopLogprobs[j] = api.TokenLogprob{
 					Token:   tlp.Token,
-					Bytes:   stringToByteInts(tlp.Token),
+					Bytes:   tokenBytes(tlp),
 					Logprob: tlp.Logprob,
 				}
 			}
 		}
 	}
 	return result
+}
+
+// tokenBytes returns the bytes the runner reported for a token. The token text
+// can't hold part of a character, so its bytes are only a fallback.
+func tokenBytes(tl llm.TokenLogprob) []int {
+	if len(tl.Bytes) > 0 {
+		return tl.Bytes
+	}
+	return stringToByteInts(tl.Token)
 }
 
 func stringToByteInts(s string) []int {

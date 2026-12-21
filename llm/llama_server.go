@@ -1798,6 +1798,7 @@ type llamaServerApplyTemplateResponse struct {
 
 type llamaServerTokenProb struct {
 	Token       string                 `json:"token"`
+	Bytes       []int                  `json:"bytes"`
 	Logprob     float64                `json:"logprob"`
 	Prob        float64                `json:"prob"`
 	TopLogprobs []llamaServerTokenProb `json:"top_logprobs"`
@@ -2122,6 +2123,7 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 		result[i] = Logprob{
 			TokenLogprob: TokenLogprob{
 				Token:   p.Token,
+				Bytes:   p.Bytes,
 				Logprob: logprob,
 			},
 		}
@@ -2142,6 +2144,7 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 			}
 			result[i].TopLogprobs = append(result[i].TopLogprobs, TokenLogprob{
 				Token:   tp.Token,
+				Bytes:   tp.Bytes,
 				Logprob: tl,
 			})
 		}
