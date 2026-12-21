@@ -521,6 +521,13 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		params = append(params, "-np", "16", "--kv-unified", "--cache-ram", "0")
 	} else {
 		params = append(params, "-np", strconv.Itoa(launch.numParallel))
+		// A unified KV cache keeps decode throughput stable when active
+		// sequences occupy non-adjacent slots, which happens whenever
+		// requests of different lengths overlap.
+		if launch.numParallel > 1 {
+			// Keep the request's context limit even though slots share a pool.
+			params = append(params, "--kv-unified", "--kv-unified-per-slot", strconv.Itoa(launch.opts.NumCtx))
+		}
 	}
 	params = appendLlamaServerLogArgs(params)
 	params = appendJinjaArgs(params, launch.config)
