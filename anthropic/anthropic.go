@@ -41,7 +41,7 @@ type ErrorResponse struct {
 // error messages. Keep the actual counts for clients that compact and retry.
 var promptTooLongPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^request \(([0-9]+) tokens\) exceeds the available context size \(([0-9]+) tokens\), try increasing it$`),
-	regexp.MustCompile(`^(?:molmo3: )?input length \(([0-9]+) tokens\) exceeds the model's maximum context length \(([0-9]+) tokens\)$`),
+	regexp.MustCompile(`^(?:[\w.-]+: )?input length \(([0-9]+) tokens\) exceeds the model's maximum context length \(([0-9]+) tokens\)$`),
 	regexp.MustCompile(`^The prompt is too long: ([0-9]+), model maximum context length: ([0-9]+)(?: \(ref: [^()]+\))?$`),
 }
 

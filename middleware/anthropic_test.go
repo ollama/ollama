@@ -625,6 +625,13 @@ func TestAnthropicWriter_ErrorFromRoutes(t *testing.T) {
 			wantMessage:   "prompt is too long: 5010 tokens > 4096 maximum",
 		},
 		{
+			name:          "prompt overflow with a component prefix",
+			statusCode:    http.StatusBadRequest,
+			errorPayload:  gin.H{"error": "encoder: input length (5010 tokens) exceeds the model's maximum context length (4096 tokens)"},
+			wantErrorType: "invalid_request_error",
+			wantMessage:   "prompt is too long: 5010 tokens > 4096 maximum",
+		},
+		{
 			name:          "no room for the first output token",
 			statusCode:    http.StatusBadRequest,
 			errorPayload:  gin.H{"error": "input length (16 tokens) exceeds the model's maximum context length (16 tokens)"},
