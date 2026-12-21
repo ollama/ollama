@@ -9,7 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 const (

@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/ollama/ollama/mlxrunner/model"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 func loadTokenizer(root *model.Root, cfg *Config) (*tokenizer.Tokenizer, error) {

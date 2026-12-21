@@ -67,7 +67,7 @@ func loadTokenizerReference(t testing.TB, modelName string) []byte {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) && fetch {
 		// These blobs have no model manifest: keep them out of model-store pruning.
-		cacheDir := filepath.Join("..", "..", ".cache", "tokenizers")
+		cacheDir := filepath.Join("..", ".cache", "tokenizers")
 		if err := transfer.Download(ctx, transfer.DownloadOptions{
 			BaseURL:    name.BaseURL().String(),
 			Repository: name.DisplayNamespaceModel(),
@@ -134,7 +134,7 @@ func TestTokenizerReferenceFetch(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", filepath.Join(root, "models"))
 	t.Setenv("FETCH_TOKENIZERS", "1")
 	t.Setenv("VERIFY_TOKENIZERS", "")
-	work := filepath.Join(root, "work", "tokenizer")
+	work := filepath.Join(root, "tokenizer")
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}

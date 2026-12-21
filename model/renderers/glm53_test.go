@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/openai"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 func TestGLM53ToolDefinitionKeepsPropertyOrder(t *testing.T) {

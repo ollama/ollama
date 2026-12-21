@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/llm"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 func promptTextTokenizer(t *testing.T) *tokenizer.Tokenizer {

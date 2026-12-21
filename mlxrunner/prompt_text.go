@@ -4,7 +4,7 @@ import (
 	"log/slog"
 
 	"github.com/ollama/ollama/llm"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 // promptText is a completion prompt and its segments, if any.

@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/manifest"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 	modeltypes "github.com/ollama/ollama/types/model"
 )
 
