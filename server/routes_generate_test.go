@@ -3378,3 +3378,45 @@ func TestCompletionRequestCarriesSegments(t *testing.T) {
 		checkContext(t, w, want)
 	})
 }
+
+func TestGenerateWithInheritedAdapter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	s := newServerWithMockRunner(t, &mockRunner{})
+	createMinimalGGUFModel(t, s, "lora-model", nil, "{{ .Prompt }}", nil)
+
+	// Existing manifests can still carry adapters even though new imports cannot.
+	name := model.ParseName("lora-model")
+	mf, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, digest := createBinFile(t, gguftest.KV{"general.type": "adapter", "adapter.type": "lora"}, nil)
+	adapter, err := manifest.NewLayerFromLayer(digest, manifest.MediaTypeImageAdapter, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.WriteManifest(name, mf.Config, append(mf.Layers, adapter)); err != nil {
+		t.Fatal(err)
+	}
+
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{Model: "derived", From: "lora-model", Stream: new(false)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	m, err := GetModel("derived")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.AdapterPaths, []string{path}) || !strings.Contains(m.String(), "ADAPTER ") {
+		t.Fatalf("missing inherited adapter %q in %v or Modelfile %s", path, m.AdapterPaths, m)
+	}
+	w = createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "derived", Prompt: "hi", Stream: new(false)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("generate: %d %s", w.Code, w.Body)
+	}
+}
