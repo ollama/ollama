@@ -241,8 +241,8 @@ func TestTinyLagunaLoadAndForward(t *testing.T) {
 		m := &Model{
 			Config: &cfg,
 			Layers: []*Layer{
-				{LayerIdx: 0, IsSliding: false},
-				{LayerIdx: 1, IsSliding: true},
+				{IsSliding: false},
+				{IsSliding: true},
 			},
 		}
 		tensors := tinyLagunaTensors()
@@ -315,8 +315,8 @@ func TestTinyLagunaLoadWeightsFusesDenseGateUp(t *testing.T) {
 		m := &Model{
 			Config: &cfg,
 			Layers: []*Layer{
-				{LayerIdx: 0, IsSliding: false},
-				{LayerIdx: 1, IsSliding: true},
+				{IsSliding: false},
+				{IsSliding: true},
 			},
 		}
 		if err := m.LoadWeights(tinyLagunaTensors()); err != nil {
@@ -375,8 +375,8 @@ func TestTinyLagunaLoadWeightsKeepsBF16SourceLayout(t *testing.T) {
 		m := &Model{
 			Config: &cfg,
 			Layers: []*Layer{
-				{LayerIdx: 0, IsSliding: false},
-				{LayerIdx: 1, IsSliding: true},
+				{IsSliding: false},
+				{IsSliding: true},
 			},
 		}
 		if err := m.LoadWeights(tensors); err != nil {
@@ -441,8 +441,8 @@ func TestTinyLagunaLoadWeightsKeepsMixedExpertPrecision(t *testing.T) {
 		m := &Model{
 			Config: cfg,
 			Layers: []*Layer{
-				{LayerIdx: 0, IsSliding: false},
-				{LayerIdx: 1, IsSliding: true},
+				{IsSliding: false},
+				{IsSliding: true},
 			},
 		}
 		if err := m.LoadWeights(tensors); err != nil {
