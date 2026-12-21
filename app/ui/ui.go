@@ -781,14 +781,20 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 		if len(req.Attachments) > 0 {
 			storeAttachments := make([]store.File, 0, len(req.Attachments))
 
+			var usedOriginal []bool
+			if idx >= 0 && idx < len(chat.Messages) {
+				usedOriginal = make([]bool, len(chat.Messages[idx].Attachments))
+			}
+
 			for _, att := range req.Attachments {
 				if att.Data == "" {
 					// This is an existing file reference - keep it from the original message
 					if idx >= 0 && idx < len(chat.Messages) {
 						originalMessage := chat.Messages[idx]
-						// Find the file by filename in the original message
-						for _, originalFile := range originalMessage.Attachments {
-							if originalFile.Filename == att.Filename {
+						// Match the next unused file with this filename so duplicate names stay distinct
+						for i, originalFile := range originalMessage.Attachments {
+							if !usedOriginal[i] && originalFile.Filename == att.Filename {
+								usedOriginal[i] = true
 								storeAttachments = append(storeAttachments, originalFile)
 								break
 							}
