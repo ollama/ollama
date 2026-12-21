@@ -3624,9 +3624,13 @@ func TestResponsesStreamConverter_MultichunkItems(t *testing.T) {
 	c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
 	var events []ResponsesStreamEvent
 	for _, message := range []api.Message{
-		{Thinking: "look "}, {Thinking: "up", Content: "first "}, {Content: "answer"},
+		{Thinking: "look "},
+		{Thinking: "up", Content: "first "},
+		{Content: "answer"},
 		{ToolCalls: []api.ToolCall{{ID: "call_1", Function: api.ToolCallFunction{Name: "search"}}}},
-		{Thinking: "check "}, {Thinking: "again", Content: "café "}, {Content: "🦙"},
+		{Thinking: "check "},
+		{Thinking: "again", Content: "café "},
+		{Content: "🦙"},
 	} {
 		events = append(events, c.Process(api.ChatResponse{Message: message})...)
 	}
