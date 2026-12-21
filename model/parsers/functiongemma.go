@@ -24,7 +24,6 @@ const (
 type FunctionGemmaParser struct {
 	state     FunctionGemmaParserState
 	buffer    strings.Builder
-	tools     []api.Tool
 	callIndex int
 }
 
@@ -40,7 +39,6 @@ func (p *FunctionGemmaParser) PreservedTokens() []string {
 }
 
 func (p *FunctionGemmaParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
-	p.tools = tools
 	p.state = FunctionGemmaCollectingContent
 	p.callIndex = 0
 	return tools
