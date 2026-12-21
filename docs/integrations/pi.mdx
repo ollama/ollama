@@ -2,90 +2,45 @@
 title: Pi
 ---
 
-[Pi](https://pi.dev/) is a terminal coding agent. The Ollama plugin connects Pi to local models and Ollama Cloud.
+[Pi](https://pi.dev/) is a terminal coding agent. Use it with local models or Ollama Cloud.
 
 ## Quick setup
 
-```bash
+With [Node.js](https://nodejs.org/) 22.19 or newer and npm installed, run:
+
+```shell
 ollama launch pi
 ```
 
-Ollama installs Pi and the [Ollama plugin](https://github.com/ollama/pi-ollama) if needed, then opens Pi. Use Pi 1.5.2 or newer.
+Ollama installs Pi and the [Ollama plugin](https://github.com/ollama/pi-ollama) if needed, then opens Pi. If you already have Pi, use version 1.5.2 or newer.
 
-Ollama installs Pi and the plugin with npm, so install [Node.js](https://nodejs.org/) 22.19 or newer with npm first. If you installed an older version of Pi with npm, update it:
+## Choose a model
 
-```shell
-npm install -g @earendil-works/pi-coding-agent@latest
-```
-
-If npm reports `EEXIST` because `@mariozechner/pi-coding-agent` owns the `pi` command, run `npm uninstall -g @mariozechner/pi-coding-agent` and retry the update.
-
-If you have the old standalone `@ollama/pi-web-search` extension, remove it with `pi remove npm:@ollama/pi-web-search` and restart Pi.
-
-To configure without launching:
-
-```shell
-ollama launch pi --config
-```
-
-### Choose a model
-
-- **Local:** Start Ollama and pull a model, for example `ollama pull gemma4:12b`. In Pi, open `/model` and choose the local model. No Ollama API key is needed for the default local server.
-- **Ollama Cloud:** In Pi, run `/login ollama` and enter an [Ollama API key](https://ollama.com/settings/keys). Open `/model` and choose a model that starts with `cloud/`. You don't need a local Ollama server.
-- **Cloud via server:** Run `ollama signin` on the Ollama server. In Pi, open `/model` and choose a model labeled **Cloud via server**.
-
-If the server runs at a different address, set `OLLAMA_HOST` to its URL before starting Pi.
-
-### Run directly with a model
-
-After signing in to Ollama Cloud in Pi:
-
-```shell
-ollama launch pi --model cloud/deepseek-v4.1-flash
-```
-
-The model you pass with `--model` applies to that session only. Your saved default model in Pi stays the same.
-
-Cloud models are also available at [ollama.com](https://ollama.com/search?c=cloud).
-
-## Extensions 
-
-Pi ships with four core tools: `read`, `write`, `edit`, and `bash`. All other capabilities are added through its extension system.
-
-On-demand capability packages invoked via `/skill:name` commands.  
-
-Install from npm or git:
-
-```bash
-pi install npm:@foo/some-tools
-pi install git:github.com/user/repo@v1
-```
-
-See all packages at [pi.dev](https://pi.dev/packages) 
-
-### Autoresearch with `pi-autoresearch`
-
-[pi-autoresearch](https://github.com/davebcn87/pi-autoresearch) brings autonomous experiment loops to Pi. Inspired by Karpathy's autoresearch, it turns any measurable metric into an optimization target: test speed, bundle size, build time, model training loss, Lighthouse scores.
-
-```bash
-pi install https://github.com/davebcn87/pi-autoresearch
-```
-
-Tell Pi what to optimize. It runs experiments, benchmarks each one, keeps improvements, reverts regressions, and repeats — all autonomously. A built-in dashboard tracks every run with confidence scoring to distinguish real gains from benchmark noise.
-
-```bash
-/autoresearch optimize unit test runtime
-```
-
-Each kept experiment is automatically committed. Each failed one is reverted. When you're done, Pi can group improvements into independent branches for clean review and merge.
+- **Local:** Start Ollama and pull a model, for example `ollama pull gemma4:12b`. In Pi, use `/model` to select it. No API key is needed for the default local server.
+- **Cloud:** Run `/login ollama` in Pi and enter an [Ollama API key](https://ollama.com/settings/keys). In `/model`, choose a `cloud/` model. No local server is needed.
 
 ## Manual setup
 
-[Install Pi](https://docs.pi.dev/latest/quickstart) 1.5.2 or newer. To use Ollama without `ollama launch`, install the plugin from npm and start Pi:
+To use Pi without the launcher, [install Pi](https://docs.pi.dev/latest/quickstart) 1.5.2 or newer, then run:
 
 ```shell
 pi install npm:@ollama/pi
 pi
 ```
 
-Then [choose a local or cloud model](#choose-a-model).
+Then [choose a model](#choose-a-model).
+
+## Advanced setup
+
+- Run `ollama launch pi --config` to configure Pi without opening it.
+- After Cloud sign-in, `ollama launch pi --model cloud/deepseek-v4.1-flash` selects a model for one session without changing your default.
+- Set `OLLAMA_HOST` to connect to a different server. To use cloud models through your Ollama server, run `ollama signin` on that server and choose **Cloud via server** in Pi.
+
+## Upgrade an older setup
+
+- If you installed Pi with npm, update it with `npm install -g @earendil-works/pi-coding-agent@latest`. If `EEXIST` reports a conflict with the old package, run `npm uninstall -g @mariozechner/pi-coding-agent` and retry.
+- If you installed the old standalone web search extension, run `pi remove npm:@ollama/pi-web-search` and restart Pi.
+
+## Extensions
+
+See [Pi packages](https://pi.dev/packages) and [pi-autoresearch](https://github.com/davebcn87/pi-autoresearch).
