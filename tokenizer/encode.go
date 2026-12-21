@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode/utf8"
 )
 
 const (
@@ -359,30 +358,8 @@ func (t *encoder) encodeChunkInto(s string, ids []int32) []int32 {
 	}
 	// A whole-vocabulary match can bypass ranked merges only when the model
 	// requests it. Otherwise a higher-priority pair may split that same word.
-	// The byte alphabet can only expand the input. Skip conversion for runs
-	// longer than the longest vocabulary spelling.
 	if t.ignoreMerges && len(s) <= t.maxTokenBytes {
-		var id int32
-		var ok bool
-		if t.typ == TokenizerBPE {
-			// Map lookups can use string(buf) without copying the bytes.
-			buf := make([]byte, 0, 64)
-			if len(s) > cap(buf)/2 {
-				buf = make([]byte, 0, 2*len(s))
-			}
-			for i := range len(s) {
-				r := byteToRune[s[i]]
-				if r < utf8.RuneSelf {
-					buf = append(buf, byte(r))
-				} else {
-					buf = utf8.AppendRune(buf, r)
-				}
-			}
-			id, ok = t.vocab.Reverse[string(buf)]
-		} else {
-			id, ok = t.vocab.Reverse[s]
-		}
-		if ok {
+		if id, ok := t.vocab.Reverse[s]; ok {
 			return append(ids, id)
 		}
 	}

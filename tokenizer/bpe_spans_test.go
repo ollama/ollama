@@ -75,7 +75,17 @@ func FuzzBPEMerges(f *testing.F) {
 		"merges":["aa b","b aa","aa a","a a","ab c","b c","a b","a bc"]}
 	}`))
 	tok.pretokenizer = []pretokenizer{{words: qwenWords}}
+	// The early merge table needs unambiguous ASCII byte spellings.
+	for b, id := range tok.vocab.byteIDs[:128] {
+		if id < 0 {
+			tok.vocab.byteIDs[b] = int32(len(tok.vocab.Values))
+			tok.vocab.Values = append(tok.vocab.Values, string(rune(b)))
+		}
+	}
 	tok.preparePieces()
+	if tok.pieces.early == nil {
+		f.Fatal("early merge table was not built")
+	}
 	for _, s := range []string{"", "baab", "aaa", "abca", strings.Repeat("a", 32), strings.Repeat("a", 131), strings.Repeat("baabc", 64), strings.Repeat("c", 70) + "ab"} {
 		f.Add(s)
 	}

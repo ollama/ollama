@@ -158,13 +158,79 @@ func TestPieceCacheFull(t *testing.T) {
 	pc := tok.pieces
 	pc.once.Do(pc.init)
 	for i := range pc.entries {
-		pc.entries[i].ready.Store(pieceWriting)
+		pc.entries[i].key.Store(pieceWriting)
 	}
 	for i := range pc.long {
 		pc.long[i].ready.Store(pieceWriting)
 	}
 	if got := tok.Encode(text, false); !slices.Equal(got, want) {
 		t.Fatal("unavailable cache slots changed token IDs")
+	}
+}
+
+func TestShortPieceLeadingZero(t *testing.T) {
+	// Shifting a zero-prefixed word into a register would give it the
+	// same key as its suffix. Exercise both insertion orders.
+	for _, input := range []string{"abc\n\x00abc\n", "\x00abc\nabc\n"} {
+		checkCachedWords(t, pieceTokenizers(), strings.Repeat(input, 40))
+	}
+}
+
+func TestEarlyPairs(t *testing.T) {
+	// Each pair of strings names a ranked rule. The first two cases
+	// create a competing neighbor only after another merge has fired.
+	for _, tc := range []struct {
+		name, input string
+		rules       [][2]string
+		want        []string
+	}{
+		{"left neighbor", "abcd", [][2]string{{"a", "b"}, {"ab", "c"}, {"c", "d"}}, []string{"ab", "c", "d"}},
+		{"right neighbor", "abcd", [][2]string{{"c", "d"}, {"b", "cd"}, {"a", "b"}}, []string{"a", "b", "cd"}},
+		{"leftmost tie", "aaaaa", [][2]string{{"a", "a"}}, []string{"aa", "a", "a", "a"}},
+		{"independent", "abcd", [][2]string{{"c", "d"}, {"a", "b"}, {"ab", "cd"}}, []string{"ab", "cd"}},
+		{"product has earlier rule", "abcd", [][2]string{{"ab", "c"}, {"c", "d"}, {"a", "b"}}, []string{"a", "b", "c", "d"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &Vocabulary{mergeRules: make(map[[2]int32]bpeMerge)}
+			id := make(map[string]int32)
+			for i := range 128 {
+				s := string(rune(i))
+				id[s], v.byteIDs[i] = int32(i), int32(i)
+				v.Values = append(v.Values, s)
+			}
+			for _, rule := range tc.rules {
+				s := rule[0] + rule[1]
+				id[s] = int32(len(v.Values))
+				v.Values = append(v.Values, s)
+			}
+			for i, rule := range tc.rules {
+				v.mergeRules[[2]int32{id[rule[0]], id[rule[1]]}] = bpeMerge{rank: int32(i), id: id[rule[0]+rule[1]]}
+			}
+			e := encoder{Tokenizer: pieceTokenizer(v, qwenWords)}
+			if e.pieces.early == nil {
+				t.Fatal("expected early pair table")
+			}
+			var symbols [smallMergeLimit]int32
+			n := e.initialSymbols(tc.input, &symbols)
+			var got []string
+			for _, i := range symbols[:n] {
+				got = append(got, v.Values[i])
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("initial symbols %q, want %q", got, tc.want)
+			}
+			for count := 1; count*len(tc.input) <= smallMergeLimit; count++ {
+				s := strings.Repeat(tc.input, count)
+				got, want := e.smallMerge(s, nil), e.encodeBPEMerge(s, nil)
+				if !slices.Equal(got, want) {
+					t.Fatalf("merge %q = %v, want %v", s, got, want)
+				}
+			}
+			v.Values[128] = "alias"
+			if pieceTokenizer(v, qwenWords).pieces.early != nil {
+				t.Fatal("inconsistent spelling enabled early merges")
+			}
+		})
 	}
 }
 

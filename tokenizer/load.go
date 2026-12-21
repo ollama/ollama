@@ -158,7 +158,7 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 			t.spaceJoins = make(map[[2]rune]bool)
 		}
 		for token, id := range raw.Model.Vocab {
-			if t.ignoreMerges {
+			if t.typ == TokenizerSentencePiece && t.ignoreMerges {
 				t.maxTokenBytes = max(t.maxTokenBytes, len(token))
 			}
 			if t.spaceJoins != nil {
@@ -486,4 +486,37 @@ func initByteTokens(t *Tokenizer) {
 		}
 		t.vocab.byteTokens[b] = id
 	}
+	if t.typ == TokenizerBPE && t.ignoreMerges {
+		t.prepareWholeTokens()
+	}
+}
+
+// Once merge rules and byte IDs have been resolved, the reverse map is
+// only used for whole-token matches. Convert the byte alphabet once here
+// instead of converting the input on every cache miss.
+func (t *Tokenizer) prepareWholeTokens() {
+	v := t.vocab
+	raw := make(map[string]int32, len(v.Reverse))
+	var buf []byte
+token:
+	for spelling, id := range v.Reverse {
+		buf = buf[:0]
+		for _, r := range spelling {
+			b, ok := decodeByteLevelRune(r)
+			if !ok {
+				// A literal marker outside the byte alphabet can't match.
+				continue token
+			}
+			buf = append(buf, b)
+		}
+		// Reuse the decoded spelling unless an aliased ID or a decoder
+		// without ByteLevel (which drops NUL) changed the bytes.
+		text := v.Values[id]
+		if text != string(buf) {
+			text = string(buf)
+		}
+		raw[text] = id
+		t.maxTokenBytes = max(t.maxTokenBytes, len(text))
+	}
+	v.Reverse = raw
 }

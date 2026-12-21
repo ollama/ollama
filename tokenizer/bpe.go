@@ -2,6 +2,7 @@ package tokenizer
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -337,6 +338,32 @@ func asciiString(s string) bool {
 	return true
 }
 
+// Collapse disjoint pairs that must win on both sides, even if a
+// neighbor first merges with something farther away. On a tie the
+// leftmost pair wins, so only the left comparison is strict.
+func (e *encoder) initialSymbols(s string, symbols *[smallMergeLimit]int32) int {
+	table := e.pieces.early
+	left := int32(math.MaxInt32)
+	n := 0
+	for i := 0; i < len(s); n++ {
+		if i+1 < len(s) {
+			p := table[s[i]][s[i+1]]
+			if p.rank < left && (i+2 == len(s) || p.rank <= table[s[i+1]][s[i+2]].right) {
+				symbols[n] = p.id
+				i += 2
+				if i < len(s) {
+					left = table[s[i-1]][s[i]].left
+				}
+				continue
+			}
+			left = p.left
+		}
+		symbols[n] = e.vocab.byteIDs[s[i]]
+		i++
+	}
+	return n
+}
+
 // For short ASCII pieces a linear scan over the remaining pairs costs
 // less than maintaining a heap. Only the two neighbors of the winning
 // pair change. Strict comparison keeps the leftmost pair on equal ranks.
@@ -346,18 +373,28 @@ func (e *encoder) smallMerge(s string, ids []int32) []int32 {
 	var symbols [smallMergeLimit]int32
 	var merges [smallMergeLimit]bpeMerge
 	n := len(s)
-	alive := uint32(1)<<n - 1
 	var pairs uint32
-	for i := range n {
-		symbols[i] = e.vocab.byteIDs[s[i]]
-		if i+1 < n {
-			m := e.pieces.pairs[s[i]][s[i+1]]
-			merges[i] = m
-			if m.rank >= 0 {
+	if e.pieces.early != nil {
+		n = e.initialSymbols(s, &symbols)
+		for i := 0; i+1 < n; i++ {
+			if m, ok := e.lookupMerge(symbols[i], symbols[i+1]); ok {
+				merges[i] = m
 				pairs |= 1 << i
 			}
 		}
+	} else {
+		for i := range n {
+			symbols[i] = e.vocab.byteIDs[s[i]]
+			if i+1 < n {
+				m := e.pieces.pairs[s[i]][s[i+1]]
+				merges[i] = m
+				if m.rank >= 0 {
+					pairs |= 1 << i
+				}
+			}
+		}
 	}
+	alive := uint32(1)<<n - 1
 	for pairs != 0 {
 		best := bits.TrailingZeros32(pairs)
 		for next := pairs & (pairs - 1); next != 0; next &= next - 1 {

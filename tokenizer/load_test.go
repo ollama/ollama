@@ -188,3 +188,20 @@ func TestEncodeLiteralNormalizedSpelling(t *testing.T) {
 		t.Errorf("literal %v, want normalized spans [0 1 1]", got)
 	}
 }
+
+func TestWholeTokenBytes(t *testing.T) {
+	// Without a ByteLevel decoder the decoded spellings of a and aĀ
+	// coincide. Whole-token lookup still sees the original byte alphabet.
+	tok := loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","ignore_merges":true,"merges":[],
+		"vocab":{"a":0,"aĀ":1,"Ġa":2,"Ċa":3,"aÃ©":4,"a雪":5,"b":6,"ab":6}}
+	}`))
+	e := encoder{Tokenizer: tok}
+	for input, want := range map[string][]int32{
+		"a": {0}, "a\x00": {1}, " a": {2}, "\na": {3}, "aé": {4}, "a雪": {0}, "b": {6}, "ab": {6},
+	} {
+		if got := e.encodeChunkInto(input, nil); !slices.Equal(got, want) {
+			t.Errorf("whole piece %q = %v, want %v", input, got, want)
+		}
+	}
+}

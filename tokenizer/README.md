@@ -16,18 +16,18 @@ Hugging Face Tokenizers, Mistral's Tekkenizer and Python tiktoken.
 
 ## Encoding benchmarks
 
-| Model | Tokens | Ollama (ms) | Fastokens (ms) | 1 worker | 4 workers | 6 workers | Python (ms) | vs Python |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Mistral 5 Nano](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-Lossless/blob/faa3a23d60f163830ad79b92947ae7b60d36304b/tokenizer.json) | 33,400 | 0.052 | 0.126 | 2.58× | 2.43× | 2.66× | 17.03 | 329× |
-| Qwen3.8 27B | 33,104 | 0.053 | 0.076 | 1.08× | 1.44× | 1.44× | 19.11 | 363× |
-| [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/tokenizer.json) | 33,009 | 0.052 | 0.055 | 1.13× | 1.06× | 1.18× | 18.86 | 366× |
-| Gemma 4 E2B | 36,466 | 0.119 | 0.337 | 1.54× | 2.83× | 3.05× | 16.76 | 141× |
-| Nemotron 3.5 Lightning | 32,335 | 0.051 | 0.047 | 0.96× | 0.92× | 0.91× | 17.62 | 347× |
-| Mistral 5 Nano (native Tekken) | 33,400 | 0.051 | — | — | — | — | 5.86 | 115× |
+| Model | Tokens | Ollama (ms) | Fastokens (ms) | 1 worker | 4 workers | 6 workers | 4 callers | Python (ms) | vs Python |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Mistral 5 Nano](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-Lossless/blob/faa3a23d60f163830ad79b92947ae7b60d36304b/tokenizer.json) | 33,400 | 0.047 | 0.130 | 3.05× | 2.76× | 3.11× | 2.94× | 18.76 | 398× |
+| Qwen3.8 27B | 33,104 | 0.050 | 0.079 | 1.06× | 1.57× | 1.61× | 1.17× | 20.22 | 403× |
+| [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/tokenizer.json) | 33,009 | 0.048 | 0.057 | 1.28× | 1.18× | 1.13× | 1.26× | 20.13 | 416× |
+| Gemma 4 E2B | 36,466 | 0.128 | 0.349 | 1.43× | 2.74× | 3.30× | 1.48× | 17.58 | 138× |
+| Nemotron 3.5 Lightning | 32,335 | 0.047 | 0.049 | 1.12× | 1.05× | 1.02× | 1.15× | 19.05 | 408× |
+| Mistral 5 Nano (native Tekken) | 33,400 | 0.046 | — | — | — | — | — | 6.09 | 133× |
 
-Median time per encode over 15 warm runs on [server/routes.go](../server/routes.go)
-(113 KB, one caller, Apple M5 Max). [Ollama](reference_benchmark_test.go) and
-Rust Fastokens 0.3.7 used four workers for the timings in milliseconds.
-Worker columns show Fastokens time ÷ Ollama time at equal worker counts.
-Python used Hugging Face Tokenizers 0.22.2 or `mistral-common` 1.13.1 for native
-Tekken. All token IDs matched.
+Median of 15 warm runs on the same [113 KB Go file](../server/routes.go)
+on an Apple M5 Max. The [Ollama](reference_benchmark_test.go) and Rust
+Fastokens 0.3.7 timings use one caller and four workers. Worker columns show
+Fastokens time ÷ Ollama time. Four callers share four workers and compare
+aggregate throughput. Python used Hugging Face Tokenizers 0.22.2 or
+`mistral-common` 1.13.1 for native Tekken. All token IDs matched.

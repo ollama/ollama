@@ -125,6 +125,8 @@ func (e *encoder) words(s string, ids []int32) []int32 {
 		table = &contractionClasses
 	}
 
+	raw := []byte(s)
+	entries := pc.entries
 	var blocks [8]wordMasks
 	start, base := 0, 0
 	for len(s)-base >= 64 {
@@ -159,16 +161,16 @@ func (e *encoder) words(s string, ids []int32) []int32 {
 			for ; mask != 0; mask &= mask - 1 {
 				end := pos + bits.TrailingZeros64(mask)
 				n := end - start
-				tail := s[start:]
-				if n <= 8 && len(tail) >= 8 {
-					entry, key, hash := pc.short(tail, n)
-					if state := entry.ready.Load(); int(byte(state)) == n && entry.key == key {
-						ids = entry.appendIDs(ids, int(state>>8))
+				if n <= 8 && start+8 <= len(raw) {
+					key, hash := shortKey(raw[start:start+8], n)
+					entry := &entries[hash>>48]
+					if entry.key.Load() == key {
+						ids = entry.appendIDs(ids)
 					} else {
-						ids = e.cacheMiss(tail[:n], key, hash, ids)
+						ids = e.cacheMiss(s[start:end], key, hash, ids)
 					}
 				} else {
-					ids = e.cachedPiece(tail[:n], ids)
+					ids = e.cachedPiece(s[start:end], ids)
 				}
 				start = end
 			}

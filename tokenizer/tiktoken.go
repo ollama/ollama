@@ -107,7 +107,6 @@ func (t *Tokenizer) compileRankMerges() {
 	v := t.vocab
 	v.mergeRules = make(map[[2]int32]bpeMerge, len(v.Reverse))
 	for value, id := range v.Reverse {
-		t.maxTokenBytes = max(t.maxTokenBytes, len(value))
 		for split := range value {
 			if split == 0 {
 				continue
