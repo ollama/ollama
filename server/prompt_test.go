@@ -202,6 +202,24 @@ func TestChatPrompt(t *testing.T) {
 			},
 		},
 		{
+			name:     "truncation keeps each system message once",
+			model:    visionModel,
+			limit:    4,
+			truncate: true,
+			msgs: []api.Message{
+				{Role: "system", Content: "first"},
+				{Role: "user", Content: "older"},
+				{Role: "system", Content: "second"},
+				{Role: "user", Content: "old"},
+				{Role: "system", Content: "third"},
+				{Role: "assistant", Content: "answer"},
+				{Role: "user", Content: "latest"},
+			},
+			expect: expect{
+				prompt: "first\n\nsecond\n\nthird latest ",
+			},
+		},
+		{
 			name:     "out of order system",
 			model:    visionModel,
 			limit:    2048,

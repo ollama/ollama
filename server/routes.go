@@ -3681,10 +3681,11 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 	if err != nil {
 		return nil, err
 	}
-	if start > 0 {
-		slog.Debug("truncating native chat messages which exceed context length", "truncated", start)
+	kept := chatMessagesFrom(req.Messages, start)
+	if dropped := len(req.Messages) - len(kept); dropped > 0 {
+		slog.Debug("truncating native chat messages which exceed context length", "truncated", dropped)
 	}
-	return chatMessagesFrom(req.Messages, start), nil
+	return kept, nil
 }
 
 func countChatImages(msgs []api.Message) int {

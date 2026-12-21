@@ -130,6 +130,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				return false
 			}
 		}
+		var dropped int
 		measure := func(i int) (int, error) {
 			candidate := chatMessagesFrom(msgs, i)
 			p, segs, err := renderPromptWithSegments(m, candidate, tools, think)
@@ -147,6 +148,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 			}
 			if ctxLen <= opts.NumCtx || i == len(msgs)-1 {
 				prompt, segments = p, segs
+				dropped = len(msgs) - len(candidate)
 			}
 			return ctxLen, nil
 		}
@@ -155,8 +157,8 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		if err != nil {
 			return "", nil, nil, err
 		}
-		if currMsgIdx > 0 {
-			slog.Debug("truncating input messages which exceed context length", "truncated", currMsgIdx)
+		if dropped > 0 {
+			slog.Debug("truncating input messages which exceed context length", "truncated", dropped)
 		}
 		// Only media needs another render with final image tags.
 		if countChatImages(msgs[currMsgIdx:]) == 0 {
