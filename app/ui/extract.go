@@ -3,8 +3,11 @@
 package ui
 
 import (
+	"archive/zip"
 	"bytes"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,6 +27,17 @@ func convertBytesToText(data []byte, filename string) string {
 		}
 		if strings.TrimSpace(text) == "" {
 			return fmt.Sprintf("[PDF file - %d bytes - no text content found]", len(data))
+		}
+		return text
+	}
+
+	if ext == ".docx" {
+		text, err := extractDOCXText(data)
+		if err != nil {
+			return fmt.Sprintf("[DOCX file - %d bytes - failed to extract text: %v]", len(data), err)
+		}
+		if strings.TrimSpace(text) == "" {
+			return fmt.Sprintf("[DOCX file - %d bytes - no text content found]", len(data))
 		}
 		return text
 	}
@@ -81,4 +95,63 @@ func extractPDFText(data []byte) (string, error) {
 	}
 
 	return textBuilder.String(), nil
+}
+
+// extractDOCXText extracts text content from a DOCX (zip) file
+func extractDOCXText(data []byte) (string, error) {
+	zipReader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return "", fmt.Errorf("failed to open DOCX archive: %w", err)
+	}
+
+	var document *zip.File
+	for _, f := range zipReader.File {
+		if strings.EqualFold(f.Name, "word/document.xml") {
+			document = f
+			break
+		}
+	}
+	if document == nil {
+		return "", fmt.Errorf("word/document.xml not found")
+	}
+
+	rc, err := document.Open()
+	if err != nil {
+		return "", fmt.Errorf("failed to open word/document.xml: %w", err)
+	}
+	defer rc.Close()
+
+	var textBuilder strings.Builder
+	decoder := xml.NewDecoder(rc)
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("failed to parse word/document.xml: %w", err)
+		}
+
+		switch t := token.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "t":
+				var text string
+				if err := decoder.DecodeElement(&text, &t); err != nil {
+					return "", fmt.Errorf("failed to read text element: %w", err)
+				}
+				textBuilder.WriteString(text)
+			case "tab":
+				textBuilder.WriteString("\t")
+			case "br", "cr":
+				textBuilder.WriteString("\n")
+			}
+		case xml.EndElement:
+			if t.Name.Local == "p" && textBuilder.Len() > 0 {
+				textBuilder.WriteString("\n")
+			}
+		}
+	}
+
+	return strings.TrimRight(textBuilder.String(), "\n"), nil
 }
