@@ -243,7 +243,6 @@ type launcherManagedRunner struct {
 	configured           []string
 	ranModel             string
 	ranModels            []LaunchModel
-	onboarded            bool
 	onboardCalls         int
 	onboardingComplete   bool
 	refreshCalls         int
@@ -273,7 +272,6 @@ func (r *launcherManagedRunner) CurrentModel() string { return r.currentModel }
 
 func (r *launcherManagedRunner) Onboard() error {
 	r.onboardCalls++
-	r.onboarded = true
 	r.onboardingComplete = true
 	return nil
 }
