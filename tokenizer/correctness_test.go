@@ -144,26 +144,30 @@ func TestDecodePieces(t *testing.T) {
 		{
 			"GGML byte level",
 			`{"model":{"type":"BPE","vocab":{"Ġ":0,"Ã":1,"©":2,"Ā":3,"Ċ":4}},"added_tokens":[{"id":9,"content":"<end>"}]}`,
-			[]int32{-1, 0, 1, 2, 3, 4, 8, 9, 10}, " é\n<end>",
+			[]int32{-1, 0, 1, 2, 3, 4, 8, 9, 10},
+			" é\n<end>",
 		},
 		{
 			"ByteLevel sequence",
 			`{"model":{"type":"BPE","vocab":{"Ā":0,"Ġa":1}},
 			  "decoder":{"type":"Sequence","decoders":[{"type":"ByteLevel"}]}}`,
-			[]int32{0, 1}, "\x00 a",
+			[]int32{0, 1},
+			"\x00 a",
 		},
 		{
 			"literal markers outside byte alphabet",
 			`{"decoder":{"type":"ByteLevel"},
 			  "model":{"type":"BPE","vocab":{"Ā":0,"Ġa":1}},
 			  "added_tokens":[{"id":2,"content":"〈|UNK|〉","special":true},{"id":3,"content":"Ġ〈你好〉"},{"id":4,"content":" Ġ"}]}`,
-			[]int32{0, 1, 2, 3, 4}, "\x00 a〈|UNK|〉Ġ〈你好〉 Ġ",
+			[]int32{0, 1, 2, 3, 4},
+			"\x00 a〈|UNK|〉Ġ〈你好〉 Ġ",
 		},
 		{
 			"SentencePiece",
 			`{"model":{"type":"BPE","vocab":{"▁a▁":0,"<0xC3>":1,"<0xA9>":2,"<0x00>":3,"<0xGG>":4}},
 			  "pre_tokenizer":{"type":"Metaspace","replacement":"▁","prepend_scheme":"never","split":false}}`,
-			[]int32{0, 1, 2, 3, 4}, " a é\x00<0xGG>",
+			[]int32{0, 1, 2, 3, 4},
+			" a é\x00<0xGG>",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

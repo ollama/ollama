@@ -52,8 +52,10 @@ type metaspace struct {
 
 // GPT-2 preserves printable bytes and maps the rest to consecutive runes
 // starting at U+0100. Build both directions from the same alphabet.
-var byteToRune [256]rune
-var runeToByte [2 * len(byteToRune)]byte
+var (
+	byteToRune [256]rune
+	runeToByte [2 * len(byteToRune)]byte
+)
 
 func init() {
 	next := rune(256)
