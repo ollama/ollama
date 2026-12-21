@@ -300,12 +300,7 @@ func (c *Client) completion(ctx context.Context, creq CompletionRequest, fn func
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode == http.StatusBadRequest {
-			if overflow := llm.ParseContextOverflow(respBody); overflow != nil {
-				return overflow
-			}
-		}
-		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
+		return llm.GenerationError(resp.StatusCode, respBody, strings.TrimSpace(string(respBody)))
 	}
 
 	scanner := bufio.NewScanner(resp.Body)

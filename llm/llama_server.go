@@ -309,27 +309,13 @@ func (s *llamaServerRunner) tokenizerAddsBOS() bool {
 	return kv.String("tokenizer.ggml.pre") == "lfm2"
 }
 
-func (s *llamaServerRunner) completionInput(ctx context.Context, req CompletionRequest, text string) (any, error) {
-	var prompt any = text
-	if len(req.Media) == 0 {
-		segmented, err := s.segmentedPrompt(ctx, req.Prompt, req.Segments, len(req.Prompt)-len(text))
-		if err != nil {
-			return nil, err
-		}
-		if segmented != nil {
-			prompt = segmented
-		}
-	}
-	return prompt, nil
-}
-
 func (s *llamaServerRunner) CountCompletionTokens(ctx context.Context, req CompletionRequest) (int, error) {
-	// /tokenize cannot expand media in an already rendered prompt.
-	if len(req.Media) > 0 {
-		return 0, errors.ErrUnsupported
+	if len(req.Media) != 0 {
+		return 0, errors.ErrUnsupported // /tokenize cannot expand rendered media
 	}
-	text := s.completionPrompt(req.Prompt, req.LeadingBOS)
-	prompt, err := s.completionInput(ctx, req, text)
+	// Prepare the full input without clipping or adjusting the output budget.
+	req.Truncate, req.Shift = false, true
+	prompt, err := s.completionPromptForRequest(ctx, req)
 	if err != nil {
 		return 0, err
 	}
@@ -339,9 +325,15 @@ func (s *llamaServerRunner) CountCompletionTokens(ctx context.Context, req Compl
 
 func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, error) {
 	text := s.completionPrompt(req.Prompt, req.LeadingBOS)
-	prompt, err := s.completionInput(ctx, req, text)
-	if err != nil {
-		return nil, err
+	var prompt any = text
+	if len(req.Media) == 0 {
+		segmented, err := s.segmentedPrompt(ctx, req.Prompt, req.Segments, len(req.Prompt)-len(text))
+		if err != nil {
+			return nil, err
+		}
+		if segmented != nil {
+			prompt = segmented
+		}
 	}
 	noShift := s.requestDisablesShift(req.Shift)
 	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(text) < s.options.NumCtx) {
@@ -1964,7 +1956,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return s.generationError(res.StatusCode, bodyBytes)
+		return GenerationError(res.StatusCode, bodyBytes, s.statusErrorMessage(bodyBytes))
 	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
@@ -2110,15 +2102,6 @@ func llamaServerStreamLimitError(label string, err error) error {
 	}
 
 	return fmt.Errorf("llama-server %s stream event exceeded %d MB limit", label, llamaServerStreamMaxBufferSize/(1000*1000))
-}
-
-func (s *llamaServerRunner) generationError(status int, body []byte) error {
-	if status == http.StatusBadRequest {
-		if overflow := ParseContextOverflow(body); overflow != nil {
-			return overflow
-		}
-	}
-	return api.StatusError{StatusCode: status, ErrorMessage: s.statusErrorMessage(body)}
 }
 
 func (s *llamaServerRunner) statusErrorMessage(body []byte) string {
@@ -2267,22 +2250,15 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 	}
 
 	if s.requestDisablesShift(req.Shift) {
-		n, err := s.CountChatTokens(ctx, req)
-		if errors.Is(err, errors.ErrUnsupported) {
-			// Older runners only expose the rendered text. A shift-enabled
-			// runner never has a projector.
-			prompt, renderErr := s.ApplyChatTemplate(ctx, req)
-			if renderErr != nil {
-				return renderErr
-			}
-			var tokens []int
-			tokens, err = s.tokenize(ctx, prompt, true)
-			n = len(tokens)
-		}
+		prompt, err := s.ApplyChatTemplate(ctx, req)
 		if err != nil {
 			return err
 		}
-		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, n)
+		tokens, err := s.tokenize(ctx, prompt, true)
+		if err != nil {
+			return err
+		}
+		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
 		if err != nil {
 			return err
 		}
@@ -2326,7 +2302,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return s.generationError(res.StatusCode, bodyBytes)
+		return GenerationError(res.StatusCode, bodyBytes, s.statusErrorMessage(bodyBytes))
 	}
 
 	scanner := bufio.NewScanner(res.Body)

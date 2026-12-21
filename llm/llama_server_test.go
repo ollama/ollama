@@ -407,6 +407,8 @@ func TestLlamaServerChatPromptEvalCountIncludesCache(t *testing.T) {
 		switch r.URL.Path {
 		case "/health":
 			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/chat/completions/input_tokens":
+			fmt.Fprint(w, `{"input_tokens":17}`)
 		case "/v1/chat/completions":
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"Hello"}}]}`)
@@ -432,10 +434,14 @@ func TestLlamaServerChatPromptEvalCountIncludesCache(t *testing.T) {
 
 	var responses []ChatResponse
 	opts := api.DefaultOptions()
-	err := runner.Chat(t.Context(), ChatRequest{
+	req := ChatRequest{
 		Messages: []api.Message{{Role: "user", Content: "test prompt"}},
 		Options:  &opts,
-	}, func(cr ChatResponse) {
+	}
+	if n, err := runner.CountChatTokens(t.Context(), req); err != nil || n != 17 {
+		t.Fatalf("CountChatTokens = %d, %v, want 17", n, err)
+	}
+	err := runner.Chat(t.Context(), req, func(cr ChatResponse) {
 		responses = append(responses, cr)
 	})
 	if err != nil {
@@ -4255,8 +4261,8 @@ func noShiftTestServer(t *testing.T, promptTokens int) (*llamaServerRunner, *int
 		switch r.URL.Path {
 		case "/health":
 			fmt.Fprint(w, `{"status":"ok"}`)
-		case "/v1/chat/completions/input_tokens":
-			json.NewEncoder(w).Encode(map[string]int{"input_tokens": promptTokens})
+		case "/apply-template":
+			fmt.Fprint(w, `{"prompt":"rendered chat"}`)
 		case "/tokenize":
 			json.NewEncoder(w).Encode(map[string][]int{"tokens": make([]int, promptTokens)})
 		case "/completion":
@@ -4382,49 +4388,20 @@ func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
 }
 
 func TestLlamaServerContextOverflow(t *testing.T) {
-	const body = `{"error":{"type":"exceed_context_size_error","n_prompt_tokens":2048,"n_ctx":2048,"message":"too long"}}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/health":
-			fmt.Fprint(w, `{"status":"ok"}`)
-		case "/v1/chat/completions", "/completion":
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprint(w, body)
-		case "/v1/chat/completions/input_tokens":
-			var in struct{ Messages []struct{ Content string } }
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Messages) != 1 || in.Messages[0].Content != "question" {
-				t.Error("missing user request")
-			}
-			fmt.Fprint(w, `{"input_tokens":2047}`)
-		default:
-			t.Errorf("unexpected request to %s", r.URL.Path)
-		}
-	}))
-	defer srv.Close()
-	runner := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client(), cmd: fakeRunningCmd(), sem: semaphore.NewWeighted(1), options: api.Options{Runner: api.Runner{NumCtx: 2048}}}
-	req := ChatRequest{Messages: []api.Message{{Role: "user", Content: "question"}}}
-	for _, err := range []error{
-		runner.Chat(t.Context(), req, func(ChatResponse) { t.Error("unexpected output") }),
-		runner.Completion(t.Context(), CompletionRequest{Prompt: "question"}, func(CompletionResponse) { t.Error("unexpected output") }),
+	for _, tc := range []struct {
+		body     string
+		overflow bool
+	}{
+		{`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":8,"n_ctx":8}}`, true},
+		{`{"error":{"type":"other","n_prompt_tokens":9,"n_ctx":8}}`, false},
+		{`{"error":{"type":"exceed_context_size_error"}}`, false},
+		{`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":7,"n_ctx":8}}`, false},
+		{`{"error":"prompt too long"}`, false},
 	} {
+		err := GenerationError(http.StatusBadRequest, []byte(tc.body), "bad request")
 		var overflow *ContextOverflowError
-		var status api.StatusError
-		if !errors.As(err, &overflow) || overflow.PromptTokens != 2048 || overflow.ContextLength != 2048 || !errors.As(err, &status) || status.StatusCode != 400 {
-			t.Fatalf("unexpected error %v", err)
-		}
-	}
-	if n, err := runner.CountChatTokens(t.Context(), req); err != nil || n != 2047 {
-		t.Fatalf("count = %d, %v", n, err)
-	}
-
-	for _, invalid := range []string{
-		`{"error":{"type":"exceed_context_size_error"}}`,
-		`{"error":{"type":"other","n_prompt_tokens":2048,"n_ctx":2048}}`,
-		`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":1,"n_ctx":2048}}`,
-		`{"error":"request (4096 tokens) exceeds the available context size (2048 tokens), try increasing it"}`,
-	} {
-		if ParseContextOverflow([]byte(invalid)) != nil {
-			t.Errorf("mistook %s for an overflow", invalid)
+		if errors.As(err, &overflow) != tc.overflow {
+			t.Errorf("body %s: got %T", tc.body, err)
 		}
 	}
 }

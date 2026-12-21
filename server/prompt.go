@@ -27,58 +27,47 @@ func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
 	}
 }
 
-// chatMessagesFrom retains all instructions and the suffix at start.
-// Give each render its own slice because templates can merge adjacent turns.
-func chatMessagesFrom(msgs []api.Message, start int) []api.Message {
-	var system []api.Message
-	for _, msg := range msgs[:start] {
-		if msg.Role == "system" || msg.Role == "developer" {
-			system = append(system, msg)
-		}
-	}
-	return append(system, msgs[start:]...)
-}
-
-// /api/generate still preflights model examples before assembling a raw
-// completion. Keep its legacy image estimate out of the chat request path.
-func truncateGenerateMessages(m *Model, msgs []api.Message, limit int, count func([]api.Message) (int, error)) ([]api.Message, error) {
-	for i := range msgs {
-		candidate := chatMessagesFrom(msgs, i)
-		n, err := count(candidate)
-		if err != nil {
-			return nil, err
-		}
-		if m.ProjectorPaths != nil {
-			n += 768 * countChatImages(candidate)
-		}
-		if n <= limit || i == len(msgs)-1 {
-			// Rendering can merge adjacent messages in the candidate.
-			return chatMessagesFrom(msgs, i), nil
-		}
-	}
-	return msgs, nil
-}
-
-func generateChatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (string, []llm.MediaData, []llm.PromptSegment, error) {
+// Only /api/generate still preflights model examples before assembling
+// a raw completion. Chat renders the full history and lets the runner check it.
+func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (string, []llm.MediaData, []llm.PromptSegment, error) {
 	if truncate {
-		var err error
-		msgs, err = truncateGenerateMessages(m, msgs, opts.NumCtx, func(candidate []api.Message) (int, error) {
-			p, segs, err := renderPromptWithSegments(m, candidate, tools, think)
+		for i := range msgs {
+			candidate := chatMessagesFrom(msgs, i)
+			segs, err := renderPromptSegments(m, candidate, tools, think)
 			if err != nil {
-				return 0, err
+				return "", nil, nil, err
 			}
-			tokens, err := tokenize(ctx, p, segs)
-			return len(tokens), err
-		})
-		if err != nil {
-			return "", nil, nil, err
+			var p string
+			if segs != nil {
+				p = joinPromptSegments(segs)
+			} else if p, err = renderPrompt(m, candidate, tools, think); err != nil {
+				return "", nil, nil, err
+			}
+
+			s, err := tokenize(ctx, p, segs)
+			if err != nil {
+				return "", nil, nil, err
+			}
+
+			ctxLen := len(s)
+			if m.ProjectorPaths != nil {
+				for _, msg := range msgs[i:] {
+					ctxLen += 768 * len(msg.Images)
+				}
+			}
+
+			if ctxLen <= opts.NumCtx || i == len(msgs)-1 {
+				// A template can merge adjacent messages in candidate.
+				msgs = chatMessagesFrom(msgs, i)
+				break
+			}
 		}
 	}
 	return renderChatPrompt(m, msgs, tools, think)
 }
 
 func renderChatPrompt(m *Model, msgs []api.Message, tools []api.Tool, think *api.ThinkValue) (string, []llm.MediaData, []llm.PromptSegment, error) {
-	renderMsgs, media, err := imageTaggedMessages(m, msgs, false)
+	renderMsgs, media, err := imageTaggedMessages(m, msgs, 0, false)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -98,38 +87,44 @@ func renderChatPrompt(m *Model, msgs []api.Message, tools []api.Tool, think *api
 		return prompt, media, nil, nil
 	}
 
-	prompt, segments, err := renderPromptWithSegments(m, renderMsgs, tools, think)
+	segments, err := renderPromptSegments(m, renderMsgs, tools, think)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	return prompt, media, segments, nil
-}
-
-// renderPromptWithSegments keeps the text and tokenization boundaries from
-// the same render, both when measuring the prompt and after tagging images.
-func renderPromptWithSegments(m *Model, msgs []api.Message, tools []api.Tool, think *api.ThinkValue) (string, []llm.PromptSegment, error) {
-	if m.Config.Renderer != "" {
-		rendered, err := renderers.RenderSegmentsWithRenderer(resolveRendererName(m), msgs, tools, think)
-		if err != nil {
-			return "", nil, err
-		}
-		if rendered != nil {
-			segments := make([]llm.PromptSegment, len(rendered))
-			for i, s := range rendered {
-				segments[i] = llm.PromptSegment{Text: s.Text, Content: s.Content}
-			}
-			return joinPromptSegments(segments), segments, nil
-		}
+	if segments != nil {
+		return joinPromptSegments(segments), media, segments, nil
 	}
-	prompt, err := renderPrompt(m, msgs, tools, think)
-	return prompt, nil, err
+
+	p, err := renderPrompt(m, renderMsgs, tools, think)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	return p, media, nil, nil
 }
 
-func imageTaggedMessages(m *Model, msgs []api.Message, clearImages bool) ([]api.Message, []llm.MediaData, error) {
+// renderPromptSegments returns nil unless the model's renderer provides
+// segments.
+func renderPromptSegments(m *Model, msgs []api.Message, tools []api.Tool, think *api.ThinkValue) ([]llm.PromptSegment, error) {
+	if m.Config.Renderer == "" {
+		return nil, nil
+	}
+	rendered, err := renderers.RenderSegmentsWithRenderer(resolveRendererName(m), msgs, tools, think)
+	if err != nil || rendered == nil {
+		return nil, err
+	}
+	segments := make([]llm.PromptSegment, len(rendered))
+	for i, s := range rendered {
+		segments[i] = llm.PromptSegment{Text: s.Text, Content: s.Content}
+	}
+	return segments, nil
+}
+
+func imageTaggedMessages(m *Model, msgs []api.Message, start int, clearImages bool) ([]api.Message, []llm.MediaData, error) {
 	renderMsgs := slices.Clone(msgs)
 	var media []llm.MediaData
 
-	for cnt, msg := range renderMsgs {
+	for cnt, msg := range renderMsgs[start:] {
 		if m.Config.Renderer == "molmo3" && msg.Role == "system" {
 			continue
 		}
@@ -159,10 +154,10 @@ func imageTaggedMessages(m *Model, msgs []api.Message, clearImages bool) ([]api.
 		}
 
 		if m.Config.Renderer == "" {
-			renderMsgs[cnt].Content = prefix + prompt
+			renderMsgs[start+cnt].Content = prefix + prompt
 		}
 		if clearImages {
-			renderMsgs[cnt].Images = nil
+			renderMsgs[start+cnt].Images = nil
 		}
 	}
 

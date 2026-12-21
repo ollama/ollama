@@ -73,21 +73,22 @@ func (e *ContextOverflowError) Unwrap() error {
 	return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: e.Error()}
 }
 
-// ParseContextOverflow recognizes the structured error returned by both
-// runners. Other bad requests must never trigger a retry.
-func ParseContextOverflow(body []byte) *ContextOverflowError {
+// GenerationError preserves the runner's status for ordinary failures.
+// Only a structured context rejection with valid counts is retryable.
+func GenerationError(status int, body []byte, message string) error {
 	var resp struct {
 		Error struct {
 			Type string `json:"type"`
 			ContextOverflowError
 		} `json:"error"`
 	}
-	err := json.Unmarshal(body, &resp)
-	e := resp.Error
-	if err == nil && e.Type == "exceed_context_size_error" && e.ContextLength > 0 && e.PromptTokens >= e.ContextLength {
-		return &e.ContextOverflowError
+	if status == http.StatusBadRequest && json.Unmarshal(body, &resp) == nil {
+		e := resp.Error
+		if e.Type == "exceed_context_size_error" && e.ContextLength > 0 && e.PromptTokens >= e.ContextLength {
+			return &e.ContextOverflowError
+		}
 	}
-	return nil
+	return api.StatusError{StatusCode: status, ErrorMessage: message}
 }
 
 type LlamaServer interface {

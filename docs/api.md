@@ -514,8 +514,6 @@ Advanced parameters (optional):
 - `stream`: if `false` the response will be returned as a single response object, rather than a stream of objects
 - `keep_alive`: controls how long the model will stay loaded into memory following the request (default: `5m`)
 
-Local chat tries the full conversation first. If it exceeds the context window, Ollama drops the oldest complete exchanges, keeping system instructions and tool calls with their results. Set `"truncate": false` to reject an oversized conversation immediately. If the instructions and current request cannot fit together with room for one output token, Ollama returns HTTP 400.
-
 ### Tool calling
 
 Tool calling is supported by providing a list of tools in the `tools` parameter. The model will generate a response that includes a list of tool calls. See the [Chat request (Streaming with tools)](#chat-request-streaming-with-tools) example below.

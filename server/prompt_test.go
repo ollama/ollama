@@ -202,24 +202,6 @@ func TestChatPrompt(t *testing.T) {
 			},
 		},
 		{
-			name:     "truncation keeps each system message once",
-			model:    visionModel,
-			limit:    4,
-			truncate: true,
-			msgs: []api.Message{
-				{Role: "system", Content: "first"},
-				{Role: "user", Content: "older"},
-				{Role: "system", Content: "second"},
-				{Role: "user", Content: "old"},
-				{Role: "system", Content: "third"},
-				{Role: "assistant", Content: "answer"},
-				{Role: "user", Content: "latest"},
-			},
-			expect: expect{
-				prompt: "first\n\nsecond\n\nthird latest ",
-			},
-		},
-		{
 			name:     "out of order system",
 			model:    visionModel,
 			limit:    2048,
@@ -268,7 +250,7 @@ func TestChatPrompt(t *testing.T) {
 			model := tt.model
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
 			think := false
-			prompt, images, _, err := generateChatPrompt(t.Context(), &model, promptTokenizer(&mockRunner{}), &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, tt.truncate)
+			prompt, images, _, err := chatPrompt(t.Context(), &model, promptTokenizer(&mockRunner{}), &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, tt.truncate)
 			if tt.error == nil && err != nil {
 				t.Fatal(err)
 			} else if tt.error != nil && err != tt.error {
@@ -351,7 +333,7 @@ func TestChatPromptTokenizeCalls(t *testing.T) {
 
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
 			think := false
-			_, _, _, err := generateChatPrompt(t.Context(), &model, countingTokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, true)
+			_, _, _, err := chatPrompt(t.Context(), &model, countingTokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: think}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -377,8 +359,10 @@ func TestChatPromptRendererDoesNotRewriteMessageContent(t *testing.T) {
 		Config:         model.ConfigV2{Renderer: "qwen3-vl-instruct"},
 		ProjectorPaths: []string{"vision"},
 	}
+	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
+	think := false
 
-	prompt, images, _, err := renderChatPrompt(&m, msgs, nil, &api.ThinkValue{Value: false})
+	prompt, images, _, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,8 +393,10 @@ func TestChatPromptGLMOcrRendererAddsImageTags(t *testing.T) {
 		Config:         model.ConfigV2{Renderer: "glm-ocr"},
 		ProjectorPaths: []string{"vision"},
 	}
+	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
+	think := false
 
-	prompt, images, _, err := renderChatPrompt(&m, msgs, nil, &api.ThinkValue{Value: false})
+	prompt, images, _, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,8 +492,10 @@ func TestChatPromptRendererAddsToolImageTags(t *testing.T) {
 				Config:         model.ConfigV2{Renderer: tt.renderer},
 				ProjectorPaths: []string{"vision"},
 			}
+			opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
+			think := false
 
-			prompt, images, _, err := renderChatPrompt(&m, msgs, nil, &api.ThinkValue{Value: false})
+			prompt, images, _, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -579,8 +567,10 @@ func TestChatPromptRendererPreservesExplicitImagePlaceholders(t *testing.T) {
 				Config:         model.ConfigV2{Renderer: tt.renderer},
 				ProjectorPaths: []string{"vision"},
 			}
+			opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
+			think := false
 
-			prompt, images, _, err := renderChatPrompt(&m, msgs, nil, &api.ThinkValue{Value: false})
+			prompt, images, _, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: think}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -606,7 +596,7 @@ func TestChatPromptGlimmer15ImageOffsets(t *testing.T) {
 		{Role: "tool", ToolCallID: call.ID, Content: "result [img-0]"},
 		{Role: "user", Content: "[img-1] compare", Images: []api.ImageData{{2}}},
 	}
-	prompt, media, _, err := renderChatPrompt(&m, messages, nil, nil)
+	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &api.Options{}, messages, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +617,7 @@ func TestChatPromptGlimmer15ImageLookalikes(t *testing.T) {
 		{Role: "user", Content: "explain [img-file] and [img-01]", Images: []api.ImageData{{2}}},
 		{Role: "tool", ToolName: "inspect", Content: "previous [img-0], now [img]", Images: []api.ImageData{{3}}},
 	}
-	prompt, media, _, err := renderChatPrompt(&m, messages, nil, nil)
+	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &api.Options{}, messages, nil, nil, false)
 	if err != nil || len(media) != 3 {
 		t.Fatalf("media = %v, err = %v", media, err)
 	}
@@ -647,7 +637,7 @@ func TestChatPromptInklingImageOffsetsAfterTruncation(t *testing.T) {
 	}
 	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "inkling2"}}
 	opts := api.Options{Runner: api.Runner{NumCtx: 30}}
-	prompt, media, _, err := generateChatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, messages, nil, nil, true)
+	prompt, media, _, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, messages, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -672,7 +662,8 @@ func TestChatPromptLFM3PreservesIndexedImagePlaceholders(t *testing.T) {
 		Config:         model.ConfigV2{Renderer: "lfm3"},
 		ProjectorPaths: []string{"vision"},
 	}
-	prompt, images, _, err := renderChatPrompt(&m, msgs, nil, &api.ThinkValue{Value: false})
+	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
+	prompt, images, _, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, &api.ThinkValue{Value: false}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -696,7 +687,8 @@ func TestChatPromptMolmo3IgnoresSystemMessages(t *testing.T) {
 		{Role: "system", Images: []api.ImageData{api.ImageData("ignored-b")}},
 	}
 	original := slices.Clone(messages)
-	prompt, media, _, err := renderChatPrompt(&m, chatMessagesForRequest(&m, messages), nil, nil)
+	opts := api.DefaultOptions()
+	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, messages), nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,7 +715,7 @@ func TestImageTaggedMessagesPreservesOtherSystemImages(t *testing.T) {
 		{Role: "system", Images: []api.ImageData{api.ImageData("system-image")}},
 		{Role: "user", Images: []api.ImageData{api.ImageData("user-image")}},
 	}
-	_, media, err := imageTaggedMessages(&m, messages, false)
+	_, media, err := imageTaggedMessages(&m, messages, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -797,9 +789,10 @@ func registerSegmentTestRenderer() {
 func TestChatPromptSegments(t *testing.T) {
 	registerSegmentTestRenderer()
 	msgs := []api.Message{{Role: "system", Content: "be brief"}, {Role: "user", Content: "say <|assistant|>"}}
+	opts := api.Options{Runner: api.Runner{NumCtx: 8192}}
 
 	m := Model{Config: model.ConfigV2{Renderer: "test-segments"}}
-	prompt, _, segments, err := renderChatPrompt(&m, msgs, nil, nil)
+	prompt, _, segments, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -813,7 +806,7 @@ func TestChatPromptSegments(t *testing.T) {
 
 	// Renderers without segments, and templates, keep a flat prompt.
 	m = Model{Config: model.ConfigV2{Renderer: "lfm3"}}
-	if _, _, segments, err := renderChatPrompt(&m, msgs, nil, nil); err != nil || segments != nil {
+	if _, _, segments, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, nil, true); err != nil || segments != nil {
 		t.Fatalf("renderer without segments: segments %+v, error %v", segments, err)
 	}
 }
@@ -849,7 +842,7 @@ func TestChatPromptTruncatesBySegmentTokens(t *testing.T) {
 	opts := api.Options{Runner: api.Runner{NumCtx: 50}}
 
 	// As flat text the whole history is about 25 tokens and fits.
-	flat, _, _, err := generateChatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, nil, true)
+	flat, _, _, err := chatPrompt(t.Context(), &m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -858,7 +851,7 @@ func TestChatPromptTruncatesBySegmentTokens(t *testing.T) {
 	}
 
 	// As message text the first message alone is 140 tokens, so it goes.
-	prompt, _, segments, err := generateChatPrompt(t.Context(), &m, promptTokenizer(&segmentCountingRunner{}), &opts, msgs, nil, nil, true)
+	prompt, _, segments, err := chatPrompt(t.Context(), &m, promptTokenizer(&segmentCountingRunner{}), &opts, msgs, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -867,8 +860,8 @@ func TestChatPromptTruncatesBySegmentTokens(t *testing.T) {
 	}
 }
 
-// The legacy generate preflight allows NumCtx tokens before the raw completion.
-func TestGenerateChatPromptSegmentsFitAtNumCtx(t *testing.T) {
+// Segmented history fits up to NumCtx tokens, as flat history does.
+func TestChatPromptSegmentsFitAtNumCtx(t *testing.T) {
 	registerSegmentTestRenderer()
 	m := Model{Config: model.ConfigV2{Renderer: "test-segments"}}
 	msgs := []api.Message{
@@ -891,7 +884,7 @@ func TestGenerateChatPromptSegmentsFitAtNumCtx(t *testing.T) {
 	}
 	for numCtx, keep := range map[int]bool{len(full) - 1: false, len(full): true} {
 		opts := api.Options{Runner: api.Runner{NumCtx: numCtx}}
-		prompt, _, _, err := generateChatPrompt(t.Context(), &m, tokenize, &opts, msgs, nil, nil, true)
+		prompt, _, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, msgs, nil, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}
