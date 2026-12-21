@@ -62,7 +62,9 @@ func TestSplitBySpecialTokensGreedyLongest(t *testing.T) {
 			{"id": 2, "content": "<tag>", "special": true},
 			{"id": 3, "content": "<tag>x", "special": true},
 			{"id": 4, "content": "[<tag>]", "special": true},
-			{"id": 5, "content": "[", "special": true}
+			{"id": 5, "content": "[", "special": true},
+			{"id": 6, "content": "<tag>y!", "special": true},
+			{"id": 7, "content": "<tag>\u0000", "special": true}
 		]
 	}`)
 
@@ -76,6 +78,8 @@ func TestSplitBySpecialTokensGreedyLongest(t *testing.T) {
 	}{
 		{"a<tag>xb", []encodeChunk{{text: "a"}, {text: "<tag>x", isSpecial: true}, {text: "b"}}},
 		{"<tag>x<tag>", []encodeChunk{{text: "<tag>x", isSpecial: true}, {text: "<tag>", isSpecial: true}}},
+		{"<tag>y!<tag>\x00", []encodeChunk{{text: "<tag>y!", isSpecial: true}, {text: "<tag>\x00", isSpecial: true}}},
+		{"<tag>y?", []encodeChunk{{text: "<tag>", isSpecial: true}, {text: "y?"}}},
 		{"a<tag><tag>xb", []encodeChunk{{text: "a"}, {text: "<tag>", isSpecial: true}, {text: "<tag>x", isSpecial: true}, {text: "b"}}},
 		{"a<tag", []encodeChunk{{text: "a<tag"}}},
 		{"<<tag>x", []encodeChunk{{text: "<"}, {text: "<tag>x", isSpecial: true}}},

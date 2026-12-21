@@ -8,7 +8,7 @@ import (
 )
 
 // The first byte is checked at every input position. Use a direct table for
-// the root and sparse maps for the remaining prefixes of added tokens.
+// the root and sparse nodes for the remaining prefixes of added tokens.
 type addedTokenMatcher struct {
 	first  *[256]*addedTokenNode
 	starts string
@@ -16,8 +16,12 @@ type addedTokenMatcher struct {
 }
 
 type addedTokenNode struct {
-	children map[byte]*addedTokenNode
-	token    string // Original content, even when the matching spelling is normalized.
+	// Most prefixes have only one continuation. Store it directly and
+	// allocate a map only for additional branches.
+	child  *addedTokenNode
+	others map[byte]*addedTokenNode
+	token  string // Original content, even when the matching spelling is normalized.
+	key    byte   // Byte leading to child.
 	addedTokenOptions
 }
 
@@ -43,13 +47,21 @@ func (m *addedTokenMatcher) add(pattern, token string, options addedTokenOptions
 	}
 	node := m.first[pattern[0]]
 	for i := 1; i < len(pattern); i++ {
-		if node.children == nil {
-			node.children = make(map[byte]*addedTokenNode)
+		b := pattern[i]
+		if node.child == nil {
+			node.key, node.child = b, &addedTokenNode{}
 		}
-		if node.children[pattern[i]] == nil {
-			node.children[pattern[i]] = &addedTokenNode{}
+		if node.key == b {
+			node = node.child
+			continue
 		}
-		node = node.children[pattern[i]]
+		if node.others == nil {
+			node.others = make(map[byte]*addedTokenNode)
+		}
+		if node.others[b] == nil {
+			node.others[b] = &addedTokenNode{}
+		}
+		node = node.others[b]
 	}
 	if node.token == "" {
 		node.token = token
@@ -121,10 +133,14 @@ func (m *addedTokenMatcher) split(s string, literal bool) iter.Seq[encodeChunk] 
 				if node.token != "" {
 					end, match = j, node
 				}
-				if j == len(s) {
+				if j == len(s) || node.child == nil {
 					break
 				}
-				node = node.children[s[j]]
+				if node.key == s[j] {
+					node = node.child
+				} else {
+					node = node.others[s[j]]
+				}
 			}
 			if match == nil {
 				i++
