@@ -82,14 +82,12 @@ func ParseContextOverflow(body []byte) *ContextOverflowError {
 			ContextOverflowError
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &resp) != nil || resp.Error.Type != "exceed_context_size_error" {
-		return nil
+	err := json.Unmarshal(body, &resp)
+	e := resp.Error
+	if err == nil && e.Type == "exceed_context_size_error" && e.ContextLength > 0 && e.PromptTokens >= e.ContextLength {
+		return &e.ContextOverflowError
 	}
-	e := &resp.Error.ContextOverflowError
-	if e.ContextLength <= 0 || e.PromptTokens < e.ContextLength {
-		return nil
-	}
-	return e
+	return nil
 }
 
 type LlamaServer interface {

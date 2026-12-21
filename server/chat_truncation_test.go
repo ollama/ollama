@@ -215,7 +215,8 @@ func TestChatHandlerOversizedCurrentRequest(t *testing.T) {
 			const question = "keep my entire request"
 			overflow := &llm.ContextOverflowError{PromptTokens: 8, ContextLength: 8}
 			calls := 0
-			r := &mockRunner{contextLength: 8,
+			r := &mockRunner{
+				contextLength: 8,
 				ChatFn: func(_ context.Context, in llm.ChatRequest, _ func(llm.ChatResponse)) error {
 					calls++
 					if in.Messages[len(in.Messages)-1].Content != question {
