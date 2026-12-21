@@ -144,7 +144,7 @@ describe("fetchConnectUrl", () => {
     vi.unstubAllGlobals();
   });
 
-  it("requests a desktop handoff after account creation", async () => {
+  it("returns the device connect URL without a relaunch handoff", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
@@ -159,7 +159,7 @@ describe("fetchConnectUrl", () => {
     );
 
     await expect(fetchConnectUrl()).resolves.toBe(
-      "https://ollama.com/connect?name=MacBook&key=public-key&launch=true",
+      "https://ollama.com/connect?name=MacBook&key=public-key",
     );
   });
 });
