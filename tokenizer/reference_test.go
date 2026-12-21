@@ -567,6 +567,7 @@ func liveReferenceCases() []tokenizerReferenceCase {
 		{name: "long combining run", input: "a" + strings.Repeat("\u0301", 31)},
 		{name: "canonical order", input: "a" + strings.Repeat("\u0315\u0300", 20)},
 		{name: "literal joiner", input: "e\u0301\u034f" + strings.Repeat("\u0344", 60)},
+		{name: "ASCII blocks", input: strings.Repeat("f(x) {\r\n\treturn x.HTTPServer42 + fooBar_123..abc\n}\n\n// Handler\n  12\tFoo!\n", 120)},
 		{name: "cached boundaries", input: strings.Repeat("  HTTPServer1234567 can't ..Foo!?\r\n//a\t\t １２٣Ⅳ  中文かな e\u0301 x\x00XYZ\n", 152)},
 		{name: "long mixed", input: strings.Repeat("func sum(a, b int) int {\n\treturn a + b // 1234567 世界 café 👋🏽\r\n}\n", 1000)},
 		{name: "270KB", input: strings.Repeat("The quick brown fox jumps over the lazy dog. ", 6000)},

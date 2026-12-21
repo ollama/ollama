@@ -12,24 +12,26 @@ import (
 // then publish it with an atomic store. Readers never wait or observe a
 // partial value. A full set of probes falls back to ordinary ranked merges.
 // Copy short spellings and IDs into fixed storage so no prompt is pinned.
-// ready holds zero when empty, pieceWriting while claimed, then the byte length.
-const pieceWriting = 255
+// The low byte of ready is zero when empty, pieceWriting while claimed,
+// then the word length. The remaining bits hold the number of token IDs.
+const (
+	pieceWriting  = 255
+	pieceOverflow = 254 // use the long table when the IDs don't fit here
+)
 
 type pieceEntry struct {
 	ready atomic.Uint32
-	count uint16
+	ids   [3]int32
 	key   uint64
-	ids   [4]int32
 }
 
 type longEntry struct {
 	ready atomic.Uint32
-	count uint16
-	text  [28]byte
-	ids   [7]int32
+	text  [40]byte
+	ids   [9]int32
 }
 
-// Both tables use 2 MiB each. Words up to eight bytes use a packed key.
+// The two tables total 4 MiB. Words up to eight bytes use a packed key.
 // Longer words and collisions use the second table, with exact byte checks.
 type pieceCache struct {
 	once    sync.Once
@@ -170,24 +172,47 @@ func (e *encoder) piece(s string, ids []int32) []int32 {
 	return e.cachedPiece(s, ids)
 }
 
+// Shift away any following bytes. The word and its length form an exact
+// key even when the word contains zero bytes.
+func (pc *pieceCache) short(s string, n int) (*pieceEntry, uint64, uint64) {
+	key := binary.LittleEndian.Uint64([]byte(s[:8])) << (uint(8-n) * 8)
+	hash := (key ^ key>>35 ^ uint64(n)*0x9e3779b9) * 0x9e3779b97f4a7c15
+	return &pc.entries[uint16(hash>>48)], key, hash
+}
+
+func (c *pieceEntry) appendIDs(ids []int32, n int) []int32 {
+	// A fixed-size copy avoids a branch on the token count for every hit.
+	if j := len(ids); cap(ids)-j >= len(c.ids) {
+		copy(ids[j:j+len(c.ids)], c.ids[:])
+		return ids[:j+n]
+	}
+	return append(ids, c.ids[:n]...)
+}
+
 func (e *encoder) cacheMiss(s string, key, hash uint64, ids []int32) []int32 {
 	idx := uint16(hash >> 48)
 	for range 4 {
 		c := &e.pieces.entries[idx]
 		n := c.ready.Load()
+		if n == pieceOverflow {
+			return e.cachedPiece(s, ids)
+		}
 		if n == 0 {
 			old := len(ids)
 			ids = e.encodeChunkInto(s, ids)
-			if k := len(ids) - old; k <= len(c.ids) && c.ready.CompareAndSwap(0, pieceWriting) {
-				c.count = uint16(k)
+			if k := len(ids) - old; k > len(c.ids) {
+				// A short word can still need four or more tokens. Avoid
+				// repeating its merges on every occurrence.
+				c.ready.CompareAndSwap(0, pieceOverflow)
+			} else if c.ready.CompareAndSwap(0, pieceWriting) {
 				c.key = key
 				copy(c.ids[:], ids[old:])
-				c.ready.Store(uint32(len(s)))
+				c.ready.Store(uint32(len(s) | k<<8))
 			}
 			return ids
 		}
-		if int(n) == len(s) && key == c.key {
-			return append(ids, c.ids[:c.count]...)
+		if int(byte(n)) == len(s) && key == c.key {
+			return c.appendIDs(ids, int(n>>8))
 		}
 		idx += uint16(hash>>24) | 1
 	}
@@ -199,24 +224,26 @@ func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 		return e.encodeChunkInto(s, ids)
 	}
 	hash := maphash.String(e.pieces.seed, s)
-	for range 8 {
+	// An odd step avoids clustering and visits distinct slots even when
+	// many identifiers share the same initial bucket.
+	step := hash>>32 | 1
+	for range 16 {
 		c := &e.pieces.long[hash%uint64(len(e.pieces.long))]
 		n := c.ready.Load()
 		if n == 0 {
 			old := len(ids)
 			ids = e.encodeChunkInto(s, ids)
 			if k := len(ids) - old; k <= len(c.ids) && c.ready.CompareAndSwap(0, pieceWriting) {
-				c.count = uint16(k)
 				copy(c.text[:], s)
 				copy(c.ids[:], ids[old:])
-				c.ready.Store(uint32(len(s)))
+				c.ready.Store(uint32(len(s) | k<<8))
 			}
 			return ids
 		}
-		if int(n) == len(s) && s == string(c.text[:n]) {
-			return append(ids, c.ids[:c.count]...)
+		if int(byte(n)) == len(s) && s == string(c.text[:len(s)]) {
+			return append(ids, c.ids[:n>>8]...)
 		}
-		hash += 1
+		hash += step
 	}
 	return e.encodeChunkInto(s, ids)
 }
@@ -307,11 +334,8 @@ func (p wordPattern) transition(a, b byte) byte {
 	return splitBytes
 }
 
-func (e *encoder) words(s string, ids []int32) []int32 {
+func (e *encoder) scalarWords(s string, ids []int32) []int32 {
 	pc := e.pieces
-	if pc.pattern == 0 {
-		return e.sentencePieces(s, ids)
-	}
 	for len(s) > 1 {
 		code := pc.edges[s[0]][s[1]]
 		if code == splitBytes {
@@ -347,19 +371,9 @@ func (e *encoder) words(s string, ids []int32) []int32 {
 			}
 		}
 		if n <= 8 && len(s) >= 8 {
-			// Shift away any following bytes. The word and its length are
-			// an exact key, including embedded or trailing zero bytes.
-			key := binary.LittleEndian.Uint64([]byte(s[:8])) << (uint(8-n) * 8)
-			hash := (key ^ key>>35 ^ uint64(n)*0x9e3779b9) * 0x9e3779b97f4a7c15
-			c := &pc.entries[uint16(hash>>48)]
-			if int(c.ready.Load()) == n && c.key == key {
-				if c.count == 1 {
-					ids = append(ids, c.ids[0])
-				} else if c.count == 2 {
-					ids = append(ids, c.ids[0], c.ids[1])
-				} else {
-					ids = append(ids, c.ids[:c.count]...)
-				}
+			entry, key, hash := pc.short(s, n)
+			if state := entry.ready.Load(); int(byte(state)) == n && entry.key == key {
+				ids = entry.appendIDs(ids, int(state>>8))
 			} else {
 				ids = e.cacheMiss(s[:n], key, hash, ids)
 			}

@@ -13,6 +13,7 @@ import (
 )
 
 func BenchmarkTokenizerReference(b *testing.B) {
+	const mixed = "Hi! 中文 e\u0301 1234 Another test with some code...\n    sum(a,b); 🚀\n"
 	source, err := os.ReadFile("../server/routes.go")
 	if err != nil {
 		b.Fatal(err)
@@ -49,11 +50,13 @@ func BenchmarkTokenizerReference(b *testing.B) {
 				text string
 			}{
 				{"short", "The quick brown fox jumps over the lazy dog. "},
-				{"mixed", strings.Repeat("Hi! 中文 e\u0301 1234 Another test with some code...\n    sum(a,b); 🚀\n", 32)},
+				{"mixed", strings.Repeat(mixed, 32)},
+				{"mixed-large", strings.Repeat(mixed, 1600)},
 				{"source", string(source)},
 				{"270KB", strings.Repeat("The quick brown fox jumps over the lazy dog. ", 6000)},
 				{"whitespace", strings.Repeat(" ", 64<<10)},
 				{"digits", strings.Repeat("1", 16<<10)},
+				{"digit-runs", strings.Repeat("1234567890 ", 10<<10)},
 				{"special-prefix", strings.Repeat("<", 64<<10)},
 				{"special100", strings.Repeat("x"+model.special, 100)},
 				{"special800", strings.Repeat("x"+model.special, 800)},

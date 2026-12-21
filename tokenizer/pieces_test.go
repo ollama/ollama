@@ -18,7 +18,7 @@ func pieceTokenizer(v *Vocabulary, pattern wordPattern) *Tokenizer {
 	return t
 }
 
-func FuzzCachedWords(f *testing.F) {
+func pieceTokenizers() []*Tokenizer {
 	v := &Vocabulary{mergeRules: make(map[[2]int32]bpeMerge, 1<<16)}
 	for i := range v.byteIDs {
 		v.byteIDs[i] = int32(i)
@@ -33,6 +33,72 @@ func FuzzCachedWords(f *testing.F) {
 		tok.pieces.once.Do(tok.pieces.init)
 		models = append(models, tok)
 	}
+	return models
+}
+
+func checkCachedWords(t *testing.T, models []*Tokenizer, s string) {
+	t.Helper()
+	for _, tok := range models {
+		ref := *tok
+		ref.pieces = nil
+		encoder := encoder{Tokenizer: &ref}
+		var want []int32
+		ref.forEachChunk(encodeInput{text: s}, func(c encodeChunk) { want = encoder.appendEncodedChunk(want, c) })
+		if got := tok.encodeText(s, nil); !slices.Equal(got, want) {
+			t.Fatalf("word pattern %d disagrees with uncached BPE on %q", tok.pieces.pattern, s)
+		}
+	}
+}
+
+func TestClassify(t *testing.T) {
+	// Check every byte in every lane, including the overlapping windows
+	// and bytes outside the ASCII lookup table.
+	classes := wordClasses(false)
+	var blocks [8]wordMasks
+	var input [64 + (len(blocks)-1)*wordStride]byte
+	for shift := range 256 {
+		for i := range input {
+			input[i] = byte(i + shift)
+		}
+		classify(string(input[:]), &asciiClasses, &blocks)
+		for i, m := range blocks {
+			var want [8]uint64
+			for j, b := range input[i*wordStride:][:64] {
+				if b < 128 && classes[b] != 0 {
+					want[classes[b]-1] |= 1 << j
+				}
+			}
+			got := [8]uint64{m.lower, m.digit, m.punct, m.space, m.tab, m.newline, m.upper, m.slash}
+			if got != want {
+				t.Fatalf("shift %d block %d: got %x, want %x", shift, i, got, want)
+			}
+		}
+	}
+}
+
+func TestWordBoundaries(t *testing.T) {
+	models := pieceTokenizers()
+	// Move each ambiguous split across an entire block, including its overlap
+	// with the next one. Long runs have no boundary in at least one block.
+	padding := strings.Repeat(" FooBar_42! abc", 10)
+	for _, edge := range []string{
+		"\n\t \n  1234.5\r\n",
+		"\n" + strings.Repeat(" ", 129) + "\n",
+		".\r\n//HTTPServer\n/Foo..bar 'll",
+		"}\n////\r\n/Foo.\n//#x\r\n" + strings.Repeat("/", 70),
+		"   1234567890\t\t\t42ſⅣ",
+		" !foo\u0301 好１２ab\xff\x00",
+		strings.Repeat("A", 161) + "aAb",
+		strings.Repeat("12345", 32),
+	} {
+		for i := range 64 {
+			checkCachedWords(t, models, padding[:64+i]+edge+padding)
+		}
+	}
+}
+
+func FuzzCachedWords(f *testing.F) {
+	models := pieceTokenizers()
 	for _, s := range []string{
 		"a\x00b a\x00 \x00a\x00 12345678",
 		"'s..Hello\r\n/\t\t/HTTPServer1234567",
@@ -41,6 +107,7 @@ func FuzzCachedWords(f *testing.F) {
 		"a aa aaa aaaa aaaaaaaa aaaaaaaaa",
 		" ..Hello ...Foo ?bar 'd 've1\t\r\nЗдравствуй",
 		strings.Repeat("abcXYZ\r\n\t//x  12世界", 20),
+		strings.Repeat("aA1.abc \t\tWord!\nhello  42", 24),
 	} {
 		f.Add(s)
 	}
@@ -48,16 +115,7 @@ func FuzzCachedWords(f *testing.F) {
 		if len(s) > 4096 {
 			return
 		}
-		for _, tok := range models {
-			ref := *tok
-			ref.pieces = nil
-			encoder := encoder{Tokenizer: &ref}
-			var want []int32
-			ref.forEachChunk(encodeInput{text: s}, func(c encodeChunk) { want = encoder.appendEncodedChunk(want, c) })
-			if got := tok.encodeText(s, nil); !slices.Equal(got, want) {
-				t.Fatalf("word pattern %d disagrees with uncached BPE on %q", tok.pieces.pattern, s)
-			}
-		}
+		checkCachedWords(t, models, s)
 	})
 }
 
@@ -108,6 +166,30 @@ func TestPieceCacheFull(t *testing.T) {
 	if got := tok.Encode(text, false); !slices.Equal(got, want) {
 		t.Fatal("unavailable cache slots changed token IDs")
 	}
+}
+
+func TestShortPieceOverflow(t *testing.T) {
+	// With no merges an eight-byte word needs eight IDs, more than the
+	// short cache can hold. Repeated occurrences should use the long table.
+	v := &Vocabulary{}
+	for i := range v.byteIDs {
+		v.byteIDs[i] = int32(i)
+	}
+	tok := pieceTokenizer(v, qwenWords)
+	pc := tok.pieces
+	pc.once.Do(pc.init)
+	const word = "abcdefgh"
+	for range 3 {
+		if got := tok.encodeText(word, nil); !slices.Equal(got, []int32(word)) {
+			t.Fatalf("got IDs %v for %q", got, word)
+		}
+	}
+	for i := range pc.long {
+		if pc.long[i].ready.Load() != 0 {
+			return
+		}
+	}
+	t.Fatal("word never reached the long cache")
 }
 
 func TestPieceEligibility(t *testing.T) {
