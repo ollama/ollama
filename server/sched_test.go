@@ -1483,6 +1483,55 @@ func TestSchedAlreadyCanceled(t *testing.T) {
 	require.Empty(t, scenario1a.req.successCh)
 }
 
+func TestSchedCanceledPendingRequestUnblocksScheduleRunner(t *testing.T) {
+	ctx, done := context.WithTimeout(t.Context(), 5*time.Second)
+	defer done()
+
+	loading := make(chan struct{})
+	release := make(chan struct{})
+	s := InitScheduler(ctx)
+	s.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+		close(loading)
+		<-release
+		req.successCh <- &runnerRef{
+			llama:       &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}},
+			numParallel: 1,
+		}
+		return false
+	}
+	s.Run(ctx)
+
+	opts := api.DefaultOptions()
+	opts.NumCtx = 4
+	s.getRunner(ctx, &Model{Name: "loading-model", ModelPath: "/loading"}, opts, nil, false, false, nil)
+	select {
+	case <-loading:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the first model load")
+	}
+
+	srv := &Server{sched: s}
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	resultCh := make(chan error, 1)
+	go func() {
+		_, _, _, err := srv.scheduleRunnerForModel(reqCtx, &Model{Name: "queued-model", ModelPath: "/queued"}, nil, nil, nil, nil)
+		resultCh <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		return len(s.pendingReqCh) == 1
+	}, time.Second, time.Millisecond)
+	cancelReq()
+	close(release)
+
+	select {
+	case err := <-resultCh:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("scheduleRunnerForModel did not return after the queued request context was canceled")
+	}
+}
+
 // hasLoadedRunner is a test helper that checks if any runner is loaded.
 func hasLoadedRunner(s *Scheduler) bool {
 	s.loadedMu.Lock()

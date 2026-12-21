@@ -290,6 +290,8 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	case runner = <-runnerCh:
 	case err = <-errCh:
 		return nil, nil, nil, err
+	case <-ctx.Done():
+		return nil, nil, nil, ctx.Err()
 	}
 
 	return runner.llama, m, &opts, nil
