@@ -2521,3 +2521,63 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
 }
+
+func TestWaitForVRAMRecoveryDoesNotUnderflow(t *testing.T) {
+	t.Run("free memory drop waits for timeout", func(t *testing.T) {
+		var calls atomic.Int32
+		s := &Scheduler{
+			waitForRecovery: 600 * time.Millisecond,
+			getGpuFn: func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+				free := uint64(8 * format.GigaByte)
+				if calls.Add(1) > 1 {
+					free = 7 * format.GigaByte
+				}
+				return []ml.DeviceInfo{
+					{
+						DeviceID:    ml.DeviceID{Library: "CUDA", ID: "0"},
+						TotalMemory: 16 * format.GigaByte,
+						FreeMemory:  free,
+					},
+				}
+			},
+		}
+		runner := &runnerRef{
+			gpus:         []ml.DeviceID{{Library: "CUDA", ID: "0"}},
+			discreteGPUs: true,
+			vramSize:     4 * format.GigaByte,
+		}
+
+		start := time.Now()
+		<-s.waitForVRAMRecovery(runner, nil)
+		require.GreaterOrEqual(t, time.Since(start), s.waitForRecovery)
+	})
+
+	t.Run("free memory recovery returns before timeout", func(t *testing.T) {
+		var calls atomic.Int32
+		s := &Scheduler{
+			waitForRecovery: 2 * time.Second,
+			getGpuFn: func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+				free := uint64(8 * format.GigaByte)
+				if calls.Add(1) > 1 {
+					free = 12 * format.GigaByte
+				}
+				return []ml.DeviceInfo{
+					{
+						DeviceID:    ml.DeviceID{Library: "CUDA", ID: "0"},
+						TotalMemory: 16 * format.GigaByte,
+						FreeMemory:  free,
+					},
+				}
+			},
+		}
+		runner := &runnerRef{
+			gpus:         []ml.DeviceID{{Library: "CUDA", ID: "0"}},
+			discreteGPUs: true,
+			vramSize:     4 * format.GigaByte,
+		}
+
+		start := time.Now()
+		<-s.waitForVRAMRecovery(runner, nil)
+		require.Less(t, time.Since(start), s.waitForRecovery)
+	})
+}
