@@ -34,7 +34,6 @@ const (
 	glimmerParserContent
 	glimmerParserThinking
 	glimmerParserTool
-	glimmerParserUnlistedTool
 )
 
 type GlimmerParser struct {
@@ -100,7 +99,7 @@ func (p *GlimmerParser) Add(s string, done bool) (content string, thinking strin
 
 		progress, body, complete := p.consumeBody(done)
 		switch p.state {
-		case glimmerParserContent, glimmerParserUnlistedTool:
+		case glimmerParserContent:
 			if call, ok := p.contentToolCallFallback(body, complete); ok {
 				calls = append(calls, call)
 			} else if body != "" {
@@ -163,10 +162,12 @@ func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string
 		p.state = glimmerParserThinking
 	case isTool:
 		p.state = glimmerParserTool
-	case addressed && len(p.tools) > 0 && glimmerPossibleToolName(recipient):
-		p.state = glimmerParserUnlistedTool
 	default:
 		p.state = glimmerParserContent
+		// Only keep an unlisted tool name when it was explicitly addressed.
+		if !p.isCommentaryRecipient(p.recipient) && (!addressed || !glimmerToolRecipient(recipient)) {
+			p.recipient = ""
+		}
 	}
 	return true, ""
 }
@@ -191,7 +192,7 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 	} else if p.canRecoverToolCall() {
 		hold = glimmerMayBeATEM(acc, done)
 	}
-	if hold && p.state == glimmerParserUnlistedTool {
+	if hold && p.canRecoverToolCall() && p.recipient != "" {
 		controlStart, _ = glimmerUnlistedBlock(acc, done)
 	} else if hold {
 		if close := strings.Index(acc[controlStart:], glimmerATEMCallsClose); close >= 0 {
@@ -282,87 +283,54 @@ const (
 )
 
 func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeaderStatus {
-	if len(s) < len(glimmerAssistantHeaderPrefix) {
-		if !done && strings.HasPrefix(glimmerAssistantHeaderPrefix, s) {
-			return glimmerHeaderPending
+	const bare = glimmerAssistantHeaderPrefix + glimmerMessageTag
+	const addressed = glimmerAssistantHeaderPrefix + " to="
+	for {
+		if strings.HasPrefix(s, bare) {
+			return glimmerHeaderValid
 		}
-		return glimmerHeaderInvalid
-	}
-	if !strings.HasPrefix(s, glimmerAssistantHeaderPrefix) {
-		return glimmerHeaderInvalid
-	}
-
-	rest := s[len(glimmerAssistantHeaderPrefix):]
-	if strings.HasPrefix(rest, glimmerMessageTag) {
-		return glimmerHeaderValid
-	}
-	if !done && strings.HasPrefix(glimmerMessageTag, rest) {
-		return glimmerHeaderPending
-	}
-	if rest == "" {
-		if done {
+		rest, ok := strings.CutPrefix(s, addressed)
+		if !ok {
+			if !done && (strings.HasPrefix(bare, s) || strings.HasPrefix(addressed, s)) {
+				return glimmerHeaderPending
+			}
 			return glimmerHeaderInvalid
 		}
-		return glimmerHeaderPending
-	}
-
-	const recipientPrefix = " to="
-	if len(rest) < len(recipientPrefix) {
-		if !done && strings.HasPrefix(recipientPrefix, rest) {
+		recipient, body, ok := strings.Cut(rest, glimmerMessageTag)
+		if !ok {
+			if done || strings.ContainsAny(rest, " \t\r\n") {
+				return glimmerHeaderInvalid
+			}
+			if i := strings.IndexByte(rest, '<'); i >= 0 && !strings.HasPrefix(glimmerMessageTag, rest[i:]) {
+				return glimmerHeaderInvalid
+			}
 			return glimmerHeaderPending
 		}
-		return glimmerHeaderInvalid
-	}
-	if !strings.HasPrefix(rest, recipientPrefix) {
-		return glimmerHeaderInvalid
-	}
-
-	recipientAndAfter := rest[len(recipientPrefix):]
-	messageIdx := strings.Index(recipientAndAfter, glimmerMessageTag)
-	if messageIdx >= 0 {
-		recipient := recipientAndAfter[:messageIdx]
 		if p.validAssistantRecipient(recipient) {
 			return glimmerHeaderValid
 		}
-		body := recipientAndAfter[messageIdx+len(glimmerMessageTag):]
-		if len(p.tools) == 0 || !glimmerPossibleToolName(recipient) || !glimmerMayBeATEM(body, done) {
+
+		// Don't split a quoted example out of thinking. Require a complete
+		// matching call followed by a terminator or another valid header.
+		if len(p.tools) == 0 || !glimmerToolRecipient(recipient) || !glimmerMayBeATEM(body, done) {
 			return glimmerHeaderInvalid
 		}
 		end, status := glimmerUnlistedBlock(body, done)
 		if status != glimmerHeaderValid {
 			return status
 		}
-		name, _, err := p.parseATEM(body[:end], api.Tool{})
-		if resolved, _ := p.resolveInvokeName(name); err != nil || resolved != recipient {
+		name, _, err := p.parseATEM(body[:end])
+		if err != nil || name != recipient {
 			return glimmerHeaderInvalid
 		}
-		// A quoted call stays in the current message unless followed by a
-		// terminator, the end of the stream, or another valid header.
-		tail := strings.TrimLeftFunc(body[end:], unicode.IsSpace)
-		if i, _ := glimmerBodyTerminator(tail); i == 0 || done && tail == "" {
+		s = strings.TrimLeftFunc(body[end:], unicode.IsSpace)
+		if i, _ := glimmerBodyTerminator(s); i == 0 || done && s == "" {
 			return glimmerHeaderValid
 		}
-		if !done && (!utf8.FullRuneInString(tail) || strings.HasPrefix(glimmerEndMessageTag, tail) || strings.HasPrefix(glimmerEndTurnTag, tail)) {
+		if !done && (!utf8.FullRuneInString(s) || strings.HasPrefix(glimmerEndMessageTag, s) || strings.HasPrefix(glimmerEndTurnTag, s)) {
 			return glimmerHeaderPending
 		}
-		return p.assistantHeaderStatus(tail, done)
 	}
-	if done {
-		return glimmerHeaderInvalid
-	}
-	if recipientAndAfter == "" {
-		return glimmerHeaderPending
-	}
-	if strings.ContainsAny(recipientAndAfter, " \t\r\n") {
-		return glimmerHeaderInvalid
-	}
-	if lt := strings.IndexByte(recipientAndAfter, '<'); lt >= 0 {
-		if strings.HasPrefix(glimmerMessageTag, recipientAndAfter[lt:]) {
-			return glimmerHeaderPending
-		}
-		return glimmerHeaderInvalid
-	}
-	return glimmerHeaderPending
 }
 
 // Shield literal control tokens in arguments, but don't let a truncated call
@@ -389,12 +357,9 @@ func (p *GlimmerParser) validAssistantRecipient(recipient string) bool {
 		p.tools[recipient].Function.Name != ""
 }
 
-func glimmerPossibleToolName(name string) bool {
-	switch name {
-	case "", "self", "user", "commentary":
-		return false
-	}
-	return !strings.ContainsAny(name, "<>") && strings.IndexFunc(name, unicode.IsSpace) < 0
+func glimmerToolRecipient(name string) bool {
+	return name != "" && name != "user" && name != "self" && name != "commentary" &&
+		!strings.ContainsAny(name, "<>") && strings.IndexFunc(name, unicode.IsSpace) < 0
 }
 
 func glimmerBodyTerminator(s string) (int, int) {
@@ -411,8 +376,7 @@ func glimmerBodyTerminator(s string) (int, int) {
 // Commentary is an explicit progress update, not a missing tool recipient.
 // Never buffer it for recovery or turn a quoted ATEM example into a call.
 func (p *GlimmerParser) canRecoverToolCall() bool {
-	return !p.contentStreamed && len(p.tools) > 0 && (p.state == glimmerParserUnlistedTool ||
-		p.state == glimmerParserContent && !p.isCommentaryRecipient(p.recipient))
+	return p.state == glimmerParserContent && !p.contentStreamed && len(p.tools) > 0 && !p.isCommentaryRecipient(p.recipient)
 }
 
 // commentaryATEM returns where to resume looking for a wrapper close (hold)
@@ -461,46 +425,26 @@ func glimmerMayBeATEM(acc string, done bool) bool {
 	return true
 }
 
-// contentToolCallFallback recovers a standalone ATEM block. A missing or
-// fumbled recipient requires a declared tool. An explicit, matching recipient
-// lets the client handle an unavailable tool and report it back to the model.
+// With a missing or fumbled recipient only a declared tool can be recovered.
 func (p *GlimmerParser) contentToolCallFallback(body string, complete bool) (api.ToolCall, bool) {
 	if !complete || !p.canRecoverToolCall() {
 		return api.ToolCall{}, false
 	}
-	trimmed := strings.TrimSpace(body)
-	if !strings.HasPrefix(trimmed, glimmerATEMCallsOpen) || !strings.HasSuffix(trimmed, glimmerATEMCallsClose) {
+	body = strings.TrimSpace(body)
+	if !strings.HasPrefix(body, glimmerATEMCallsOpen) {
 		return api.ToolCall{}, false
 	}
-	resolved, declared := p.resolveInvokeName(glimmerATEMInvokeName(trimmed))
-	if !declared {
-		if p.state != glimmerParserUnlistedTool || resolved != p.recipient {
+	name, args, err := p.parseATEM(body)
+	if err != nil || name == "" {
+		return api.ToolCall{}, false
+	}
+	if _, declared := p.tools[name]; !declared {
+		end, _ := glimmerUnlistedBlock(body, true)
+		if name != p.recipient || end != len(body) {
 			return api.ToolCall{}, false
 		}
-		// A second, malformed header may not have split the message.
-		if end, _ := glimmerUnlistedBlock(trimmed, true); end != len(trimmed) {
-			return api.ToolCall{}, false
-		}
 	}
-	tool := p.tools[resolved]
-	if _, args, err := p.parseATEM(trimmed, tool); err == nil {
-		return p.newToolCall(resolved, args), true
-	}
-	return api.ToolCall{}, false
-}
-
-// glimmerATEMInvokeName extracts the invoke element's function name from a body
-// already known to carry the ATEM wrapper, or "" when the invoke is malformed.
-func glimmerATEMInvokeName(body string) string {
-	inner := strings.TrimSpace(body[len(glimmerATEMCallsOpen) : len(body)-len(glimmerATEMCallsClose)])
-	if !strings.HasPrefix(inner, glimmerATEMInvokeOpen) {
-		return ""
-	}
-	name, _, ok := glimmerCutInvokeName(inner[len(glimmerATEMInvokeOpen):])
-	if !ok {
-		return ""
-	}
-	return name
+	return p.newToolCall(name, args), true
 }
 
 // glimmerCutInvokeName splits an ATEM invoke element's name attribute from
@@ -545,24 +489,14 @@ func glimmerCutInvokeName(s string) (name, rest string, ok bool) {
 }
 
 func (p *GlimmerParser) parseToolCall(body string) (api.ToolCall, error) {
-	if p.recipient == "" {
-		return api.ToolCall{}, fmt.Errorf("empty Glimmer function name")
-	}
-
-	recipient, ok := glimmerResolveToolName(p.tools, p.recipient)
-	if !ok {
-		return api.ToolCall{}, fmt.Errorf("undeclared Glimmer function %q", p.recipient)
-	}
-	tool := p.tools[recipient]
-
-	name, args, err := p.parseATEM(body, tool)
+	name, args, err := p.parseATEM(body)
 	if err != nil {
 		return api.ToolCall{}, fmt.Errorf("parse Glimmer call to %s: %w", p.recipient, err)
 	}
-	if resolved, ok := p.resolveInvokeName(name); !ok || resolved != recipient {
+	if recipient, _ := glimmerResolveToolName(p.tools, p.recipient); name != recipient {
 		return api.ToolCall{}, fmt.Errorf("Glimmer recipient %q does not match ATEM invoke %q", p.recipient, name)
 	}
-	return p.newToolCall(recipient, args), nil
+	return p.newToolCall(name, args), nil
 }
 
 // Glimmer 1.5 escapes only ATEM attributes, not recipients or values. Reverse
@@ -619,7 +553,7 @@ func glimmerToolsByName(tools []api.Tool) map[string]api.Tool {
 	return byName
 }
 
-func (p *GlimmerParser) parseATEM(body string, tool api.Tool) (string, api.ToolCallFunctionArguments, error) {
+func (p *GlimmerParser) parseATEM(body string) (string, api.ToolCallFunctionArguments, error) {
 	body = strings.TrimSpace(body)
 	if !strings.HasPrefix(body, glimmerATEMCallsOpen) || !strings.HasSuffix(body, glimmerATEMCallsClose) {
 		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("missing ATEM function_calls wrapper")
@@ -634,6 +568,8 @@ func (p *GlimmerParser) parseATEM(body string, tool api.Tool) (string, api.ToolC
 	if !ok || len(rest) < len(glimmerATEMInvokeClose) {
 		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM invoke name")
 	}
+	name, declaredTool := p.resolveInvokeName(name)
+	properties := p.tools[name].Function.Parameters.Properties
 	params := rest[:len(rest)-len(glimmerATEMInvokeClose)]
 	params = strings.TrimPrefix(params, "\n")
 	params = strings.TrimSuffix(params, "\n")
@@ -658,14 +594,13 @@ func (p *GlimmerParser) parseATEM(body string, tool api.Tool) (string, api.ToolC
 		params = params[valueEnd+len(glimmerATEMParamClose):]
 		params = strings.TrimPrefix(params, "\n")
 
-		properties := tool.Function.Parameters.Properties
 		property, declared := properties.Get(paramName)
 		if p.shouldUnescapeAttribute(paramName, declared) {
 			paramName = glimmerUnescapeAttribute.Replace(paramName)
 			property, _ = properties.Get(paramName)
 		}
 		// With no tool schema, Glimmer keeps non-JSON values as literal text.
-		if tool.Function.Name == "" {
+		if !declaredTool {
 			var arg any
 			if json.Unmarshal([]byte(value), &arg) != nil {
 				arg = value

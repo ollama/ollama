@@ -807,7 +807,7 @@ func TestGlimmerParserFumbledRecipientStreaming(t *testing.T) {
 func TestGlimmerParserUndeclaredToolCall(t *testing.T) {
 	// Claude Code needs a structured call to report that Bash is unavailable.
 	tools := []api.Tool{glimmerTestTool("Read", nil)}
-	const command = "wc -l server/routes.go"
+	const command = `grep -n "</atem:function_calls>" glimmer.go`
 	body := glimmerTestATEM("Bash", `<atem:parameter name="command">`+command+`</atem:parameter>
 <atem:parameter name="run_in_background">false</atem:parameter>`)
 	input := " to=Bash<|message|>" + body + glimmerEndTurnTag
