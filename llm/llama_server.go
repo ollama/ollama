@@ -309,13 +309,13 @@ func (s *llamaServerRunner) tokenizerAddsBOS() bool {
 	return kv.String("tokenizer.ggml.pre") == "lfm2"
 }
 
-func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, error) {
+func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, bool, error) {
 	text := s.completionPrompt(req.Prompt, req.LeadingBOS)
 	var prompt any = text
 	if len(req.Media) == 0 {
 		segmented, err := s.segmentedPrompt(ctx, req.Prompt, req.Segments, len(req.Prompt)-len(text))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if segmented != nil {
 			prompt = segmented
@@ -323,26 +323,26 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 	noShift := s.requestDisablesShift(req.Shift)
 	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(text) < s.options.NumCtx) {
-		return prompt, nil
+		return prompt, false, nil
 	}
 
 	tokens, err := s.tokenize(ctx, prompt, true)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	if noShift {
 		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
-		return tokens, err
+		return tokens, false, err
 	}
 
 	fullPromptLimit := s.options.NumCtx - 1
 	if len(tokens) <= fullPromptLimit {
-		return prompt, nil
+		return prompt, false, nil
 	}
 
 	if !s.launch.config.ContextShift || !req.Shift {
-		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return nil, false, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
 	}
 
 	nKeep := req.Options.NumKeep
@@ -361,7 +361,7 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	truncated = append(truncated, tokens[nKeep+discard:]...)
 
 	slog.Warn("truncating input prompt", "limit", limit, "prompt", len(tokens), "keep", nKeep, "new", len(truncated))
-	return truncated, nil
+	return truncated, true, nil
 }
 
 // segmentedPrompt returns the prompt as llama-server's mixed list: markup as
@@ -1829,7 +1829,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return fmt.Errorf("unexpected server status: %s", status)
 	}
 
-	prompt, err := s.completionPromptForRequest(ctx, req)
+	prompt, promptTruncated, err := s.completionPromptForRequest(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -2015,6 +2015,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 					PromptEvalCount:       lsResp.Timings.promptEvalCount(),
 					PromptEvalCachedCount: lsResp.Timings.CacheN,
 					PromptEvalDuration:    time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond)),
+					PromptTruncated:       promptTruncated,
 					EvalCount:             lsResp.Timings.PredictN,
 					EvalDuration:          time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond)),
 				}

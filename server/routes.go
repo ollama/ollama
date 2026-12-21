@@ -587,6 +587,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	prompt := req.Prompt
 	var segments []llm.PromptSegment
 	var leadingBOS string
+	var promptTruncated bool
 	if !req.Raw {
 		tmpl := m.Template
 		if req.Template != "" {
@@ -646,7 +647,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		if values.Messages != nil && values.Suffix == "" && req.Template == "" {
 			genTruncate := (req.Truncate == nil || *req.Truncate) && !m.IsMLX()
 			if m.HasChatTemplate && chatModeForModel(m) == chatExecutionModeNative {
-				nativeReq, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
+				var nativeReq llm.ChatRequest
+				nativeReq, promptTruncated, err = prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
 					Messages:    values.Messages,
 					Format:      req.Format,
 					Options:     opts,
@@ -686,7 +688,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					prompt = b.String()
 				}
 			} else {
-				prompt, media, segments, err = chatPrompt(c.Request.Context(), m, promptTokenizer(r), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				prompt, media, segments, promptTruncated, err = chatPromptWithTruncation(c.Request.Context(), m, promptTokenizer(r), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -789,6 +791,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					PromptEvalCount:       cr.PromptEvalCount,
 					PromptEvalCachedCount: cr.PromptEvalCachedCount,
 					PromptEvalDuration:    cr.PromptEvalDuration,
+					PromptTruncated:       cr.Done && (cr.PromptTruncated || promptTruncated),
 					EvalCount:             cr.EvalCount,
 					EvalDuration:          cr.EvalDuration,
 				},
@@ -3380,7 +3383,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, segments, err := chatPrompt(c.Request.Context(), m, promptTokenizer(r), promptOpts, msgs, processedTools, req.Think, truncate)
+	prompt, media, segments, promptTruncated, err := chatPromptWithTruncation(c.Request.Context(), m, promptTokenizer(r), promptOpts, msgs, processedTools, req.Think, truncate)
 	if err != nil {
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -3457,6 +3460,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 					PromptEvalCount:       r.PromptEvalCount,
 					PromptEvalCachedCount: r.PromptEvalCachedCount,
 					PromptEvalDuration:    r.PromptEvalDuration,
+					PromptTruncated:       r.Done && (r.PromptTruncated || promptTruncated),
 					EvalCount:             r.EvalCount,
 					EvalDuration:          r.EvalDuration,
 				},
@@ -3552,15 +3556,16 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	writeChatResponse(c, req, ch)
 }
 
-func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, nativeReq llm.ChatRequest, truncate bool) (llm.ChatRequest, error) {
+func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, nativeReq llm.ChatRequest, truncate bool) (llm.ChatRequest, bool, error) {
 	var err error
-	nativeReq.Messages, err = truncateNativeChatMessages(ctx, m, r, optionsForPrompt(opts, r), nativeReq, truncate)
-	return nativeReq, err
+	var truncated bool
+	nativeReq.Messages, truncated, err = truncateNativeChatMessages(ctx, m, r, optionsForPrompt(opts, r), nativeReq, truncate)
+	return nativeReq, truncated, err
 }
 
 func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time) {
 	truncate := req.Truncate == nil || *req.Truncate
-	nativeReq, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
+	nativeReq, promptTruncated, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
 		Messages:    msgs,
 		Tools:       req.Tools,
 		Format:      req.Format,
@@ -3618,6 +3623,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 					PromptEvalCount:       r.PromptEvalCount,
 					PromptEvalCachedCount: r.PromptEvalCachedCount,
 					PromptEvalDuration:    r.PromptEvalDuration,
+					PromptTruncated:       r.Done && (r.PromptTruncated || promptTruncated),
 					EvalCount:             r.EvalCount,
 					EvalDuration:          r.EvalDuration,
 				},
@@ -3650,9 +3656,9 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	writeChatResponse(c, req, ch)
 }
 
-func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req llm.ChatRequest, truncate bool) ([]api.Message, error) {
+func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req llm.ChatRequest, truncate bool) ([]api.Message, bool, error) {
 	if !truncate || opts == nil || opts.NumCtx <= 0 || len(req.Messages) <= 1 {
-		return req.Messages, nil
+		return req.Messages, false, nil
 	}
 
 	lastMsgIdx := len(req.Messages) - 1
@@ -3671,12 +3677,12 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		renderReq.Messages = append(slices.Clone(system), req.Messages[i:]...)
 		prompt, err := r.ApplyChatTemplate(ctx, renderReq)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		tokens, err := r.Tokenize(ctx, prompt)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		ctxLen := len(tokens)
@@ -3706,7 +3712,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			system = append(system, req.Messages[j])
 		}
 	}
-	return append(slices.Clone(system), req.Messages[currMsgIdx:]...), nil
+	return append(slices.Clone(system), req.Messages[currMsgIdx:]...), currMsgIdx > len(system), nil
 }
 
 func countChatImages(msgs []api.Message) int {

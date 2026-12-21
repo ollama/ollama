@@ -828,6 +828,119 @@ func TestRunPipedOutputIsPlain(t *testing.T) {
 	}
 }
 
+func TestRunWarnsOnPromptTruncated(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		truncated bool
+	}{
+		{name: "not truncated", truncated: false},
+		{name: "truncated", truncated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/show":
+					json.NewEncoder(w).Encode(api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}})
+				case "/api/generate":
+					json.NewEncoder(w).Encode(api.GenerateResponse{
+						Response: "ok",
+						Done:     true,
+						Metrics:  api.Metrics{PromptTruncated: tc.truncated},
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Setenv("OLLAMA_HOST", mockServer.URL)
+			t.Cleanup(mockServer.Close)
+
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			for _, f := range []string{"keepalive", "format", "think", "voice"} {
+				cmd.Flags().String(f, "", "")
+			}
+			for _, f := range []string{"verbose", "insecure", "nowordwrap", "hidethinking"} {
+				cmd.Flags().Bool(f, false, "")
+			}
+
+			oldStderr := os.Stderr
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stderr = pw
+			defer func() { os.Stderr = oldStderr }()
+
+			var runErr error
+			_ = captureStdout(t, func() {
+				runErr = RunHandler(cmd, []string{"test-model", "hello"})
+			})
+			pw.Close()
+			os.Stderr = oldStderr
+			stderrBytes, _ := io.ReadAll(pr)
+			stderr := string(stderrBytes)
+
+			if runErr != nil {
+				t.Fatalf("RunHandler error: %v", runErr)
+			}
+			warned := strings.Contains(stderr, "warning: input exceeded context length and was truncated")
+			if tc.truncated && !warned {
+				t.Fatalf("expected truncation warning on stderr, got %q", stderr)
+			}
+			if !tc.truncated && warned {
+				t.Fatalf("did not expect truncation warning on stderr, got %q", stderr)
+			}
+		})
+	}
+
+	t.Run("chat truncated", func(t *testing.T) {
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/chat" {
+				json.NewEncoder(w).Encode(api.ChatResponse{
+					Message: api.Message{Role: "assistant", Content: "ok"},
+					Done:    true,
+					Metrics: api.Metrics{PromptTruncated: true},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Setenv("OLLAMA_HOST", mockServer.URL)
+		t.Cleanup(mockServer.Close)
+
+		cmd := &cobra.Command{}
+		cmd.SetContext(t.Context())
+		cmd.Flags().Bool("verbose", false, "")
+
+		oldStderr := os.Stderr
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = pw
+		defer func() { os.Stderr = oldStderr }()
+
+		var chatErr error
+		_ = captureStdout(t, func() {
+			_, chatErr = chat(cmd, runOptions{
+				Model:    "test-model",
+				Messages: []api.Message{{Role: "user", Content: "hello"}},
+			})
+		})
+		pw.Close()
+		os.Stderr = oldStderr
+		stderrBytes, _ := io.ReadAll(pr)
+		stderr := string(stderrBytes)
+
+		if chatErr != nil {
+			t.Fatalf("chat error: %v", chatErr)
+		}
+		if !strings.Contains(stderr, "warning: input exceeded context length and was truncated") {
+			t.Fatalf("expected truncation warning on stderr, got %q", stderr)
+		}
+	})
+}
+
 // A model that both chats and speaks chats in ollama run, and speaks the text
 // when --voice is given.
 func TestRunChatSpeechModelVoice(t *testing.T) {

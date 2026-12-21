@@ -72,3 +72,21 @@ func TestMetricsSummaryCachedPromptTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricsPromptTruncatedJSON(t *testing.T) {
+	omitted, err := json.Marshal(Metrics{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(omitted) != `{}` {
+		t.Errorf("omitted json = %s, want {}", string(omitted))
+	}
+
+	truncated, err := json.Marshal(Metrics{PromptTruncated: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(truncated) != `{"prompt_truncated":true}` {
+		t.Errorf("truncated json = %s, want {\"prompt_truncated\":true}", string(truncated))
+	}
+}

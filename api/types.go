@@ -705,6 +705,7 @@ type Metrics struct {
 	PromptEvalCount       int           `json:"prompt_eval_count,omitempty"`
 	PromptEvalCachedCount *int          `json:"prompt_eval_cached_count,omitempty"`
 	PromptEvalDuration    time.Duration `json:"prompt_eval_duration,omitempty"`
+	PromptTruncated       bool          `json:"prompt_truncated,omitempty"`
 	EvalCount             int           `json:"eval_count,omitempty"`
 	EvalDuration          time.Duration `json:"eval_duration,omitempty"`
 }
