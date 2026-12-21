@@ -682,9 +682,10 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 	if err := json.Unmarshal(data, &response); err != nil {
 		return 0, err
 	}
-	// Use the returned cloud model before emitting response.created.
+	// Use the returned cloud model for follow-ups and set it before emitting response.created.
 	if len(w.buffered) == 0 && response.Model != w.inner.model && isCloudModelName(w.inner.model) && isCloudModelName(response.Model) {
 		w.inner.model = response.Model
+		w.chat.Model = response.Model
 		if w.inner.stream {
 			w.inner.converter = openai.NewResponsesStreamConverter(w.inner.responseID, w.inner.itemID, response.Model, w.req)
 		}

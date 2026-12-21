@@ -188,9 +188,10 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 		return len(data), nil
 	}
 
-	// Report the first cloud response's model, keeping chatReq unchanged for follow-ups.
+	// Use the first cloud response's model for the reply and search follow-ups.
 	if !w.streamMessageStarted && isCloudModelName(w.req.Model) && isCloudModelName(chatResponse.Model) {
 		w.req.Model = chatResponse.Model
+		w.chatReq.Model = chatResponse.Model
 		if w.stream {
 			w.inner.converter.Model = chatResponse.Model
 		}

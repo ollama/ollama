@@ -853,6 +853,17 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/chat":
 			chatCalls++
+			var req api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			wantModel := "test-model:cloud"
+			if chatCalls > 1 {
+				wantModel = "test-model:123:cloud"
+			}
+			if req.Model != wantModel {
+				t.Errorf("chat call %d model = %q, want %q", chatCalls, req.Model, wantModel)
+			}
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			if chatCalls == 1 {
 				_, _ = io.WriteString(w, `{"model":"test-model:123:cloud","message":{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"web_search","arguments":{"query":"latest Ollama release"}}}]},"done":false}`+"\n")
