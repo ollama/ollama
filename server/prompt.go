@@ -28,72 +28,140 @@ func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
 	}
 }
 
+// chatMessagesFrom retains all system messages and the suffix at start.
+// Give each render its own slice because templates can merge adjacent turns.
+func chatMessagesFrom(msgs []api.Message, start int) []api.Message {
+	var system []api.Message
+	for _, msg := range msgs[:start] {
+		if msg.Role == "system" {
+			system = append(system, msg)
+		}
+	}
+	return append(system, msgs[start:]...)
+}
+
+// plainChat restricts the fast path to alternating text turns with an
+// optional leading system message and a final user query.
+func plainChat(msgs []api.Message) bool {
+	for i, msg := range msgs {
+		if len(msg.Images) > 0 || len(msg.ToolCalls) > 0 || msg.Thinking != "" || msg.ToolName != "" || msg.ToolCallID != "" {
+			return false
+		}
+		if i == 0 && msg.Role == "system" {
+			continue
+		}
+		if msg.Role != "user" && msg.Role != "assistant" {
+			return false
+		}
+		if i > 0 && msg.Role == msgs[i-1].Role {
+			return false
+		}
+	}
+	return len(msgs) > 0 && msgs[len(msgs)-1].Role == "user"
+}
+
+// chatHistoryStart finds the earliest fitting suffix, always keeping the
+// last message. Only binary search when removing a turn cannot make the
+// rendered prompt longer. Arbitrary templates can add conditional headers,
+// so they need to try every cut in order.
+func chatHistoryStart(msgs []api.Message, tools []api.Tool, limit int, independent func() bool, measure func(int) (int, error)) (int, error) {
+	total, err := measure(0)
+	if err != nil || total <= limit || len(msgs) == 1 {
+		return 0, err
+	}
+
+	lo, hi := 1, len(msgs)-1
+	probe := lo
+	bisect := limit > 0 && len(msgs) > 2 && len(tools) == 0 && plainChat(msgs) && independent()
+	if bisect {
+		turns := len(msgs)
+		if msgs[0].Role == "system" {
+			// The system message stays, so start by dropping the first real turn.
+			lo++
+			turns--
+		}
+		// Estimate the cut from the mean turn size. This only selects a
+		// probe. Always verify the fit with the full renderer and tokenizer.
+		keep := int(int64(turns) * int64(limit) / int64(total))
+		probe = min(hi, len(msgs)-keep)
+	}
+
+	for attempt := 0; lo <= hi; attempt++ {
+		n, err := measure(probe)
+		if err != nil {
+			return 0, err
+		}
+		if n <= limit {
+			hi = probe - 1
+			probe = hi
+		} else {
+			lo = probe + 1
+			probe = lo
+		}
+		// Check the estimate's neighbor first. If both fall on the same
+		// side of the limit, bisect the remaining interval.
+		if bisect && attempt > 0 {
+			probe = lo + (hi-lo)/2
+		}
+	}
+	return min(lo, len(msgs)-1), nil
+}
+
+// TODO: Replace the CLIP estimate with projector-aware media token counts.
+const imageNumTokens = 768
+
 // chatPrompt accepts a list of messages and returns the prompt and media that should be used for the next chat turn.
 // chatPrompt truncates any messages that exceed the context window of the model, making sure to always include 1) the
 // latest message and 2) system messages
 // It also returns segments if the model's renderer provides them.
 func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, _ error) {
-	var system []api.Message
-
-	// TODO: This is only a truncation heuristic; llama-server handles the
-	// actual image/media inputs. Replace this with projector/model-aware media
-	// token accounting so image history is neither over-packed nor over-trimmed.
-	// Clip images are represented as 768 tokens, each an embedding.
-	imageNumTokens := 768
-
-	lastMsgIdx := len(msgs) - 1
 	currMsgIdx := 0
-
-	if truncate {
-		// Start with all messages and remove from the front until it fits in context
-		for i := 0; i <= lastMsgIdx; i++ {
-			// Collect system messages from the portion we're about to skip
-			system = make([]api.Message, 0)
-			for j := range i {
-				if msgs[j].Role == "system" {
-					system = append(system, msgs[j])
-				}
-			}
-
-			candidate := append(system, msgs[i:]...)
-			segs, err := renderPromptSegments(m, candidate, tools, think)
-			if err != nil {
-				return "", nil, nil, err
-			}
-			var p string
-			if segs != nil {
-				p = joinPromptSegments(segs)
-			} else if p, err = renderPrompt(m, candidate, tools, think); err != nil {
-				return "", nil, nil, err
-			}
-
-			s, err := tokenize(ctx, p, segs)
-			if err != nil {
-				return "", nil, nil, err
-			}
-
-			ctxLen := len(s)
-			if m.ProjectorPaths != nil {
-				for _, msg := range msgs[i:] {
-					ctxLen += imageNumTokens * len(msg.Images)
-				}
-			}
-
-			if ctxLen <= opts.NumCtx {
-				currMsgIdx = i
-				break
-			}
-
-			// Must always include at least the last message
-			if i == lastMsgIdx {
-				currMsgIdx = lastMsgIdx
-				break
+	if truncate && len(msgs) > 0 {
+		independent := func() bool {
+			switch m.Config.Renderer {
+			case "":
+				return m.Template.HasIndependentMessages()
+			case "qwen3.5", "tev1":
+				// An embedded tool response can shift the last query and
+				// change which assistant turns include reasoning blocks.
+				last := strings.TrimSpace(msgs[len(msgs)-1].Content)
+				return !strings.HasPrefix(last, "<tool_response>")
+			default:
+				return false
 			}
 		}
-	}
+		measure := func(i int) (int, error) {
+			candidate := chatMessagesFrom(msgs, i)
+			p, segs, err := renderPromptWithSegments(m, candidate, tools, think)
+			if err != nil {
+				return 0, err
+			}
+			tokens, err := tokenize(ctx, p, segs)
+			if err != nil {
+				return 0, err
+			}
 
-	if currMsgIdx > 0 {
-		slog.Debug("truncating input messages which exceed context length", "truncated", len(msgs[currMsgIdx:]))
+			ctxLen := len(tokens)
+			if m.ProjectorPaths != nil {
+				ctxLen += imageNumTokens * countChatImages(msgs[i:])
+			}
+			if ctxLen <= opts.NumCtx || i == len(msgs)-1 {
+				prompt, segments = p, segs
+			}
+			return ctxLen, nil
+		}
+		var err error
+		currMsgIdx, err = chatHistoryStart(msgs, tools, opts.NumCtx, independent, measure)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if currMsgIdx > 0 {
+			slog.Debug("truncating input messages which exceed context length", "truncated", currMsgIdx)
+		}
+		// Only media needs another render with final image tags.
+		if countChatImages(msgs[currMsgIdx:]) == 0 {
+			return prompt, nil, segments, nil
+		}
 	}
 
 	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
@@ -101,7 +169,9 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		return "", nil, nil, err
 	}
 
-	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
+	if currMsgIdx > 0 {
+		renderMsgs = chatMessagesFrom(renderMsgs, currMsgIdx)
+	}
 	if len(media) > 0 && m.IsMLX() && (m.Config.Renderer == "inkling2" || m.Config.Renderer == "glimmer-1.5") {
 		render := renderers.RenderInkling2WithImages
 		if m.Config.Renderer == "glimmer-1.5" {
@@ -117,37 +187,31 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		return prompt, media, nil, nil
 	}
 
-	segments, err = renderPromptSegments(m, renderMsgs, tools, think)
+	prompt, segments, err = renderPromptWithSegments(m, renderMsgs, tools, think)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	if segments != nil {
-		return joinPromptSegments(segments), media, segments, nil
-	}
-
-	p, err := renderPrompt(m, renderMsgs, tools, think)
-	if err != nil {
-		return "", nil, nil, err
-	}
-
-	return p, media, nil, nil
+	return prompt, media, segments, nil
 }
 
-// renderPromptSegments returns nil unless the model's renderer provides
-// segments.
-func renderPromptSegments(m *Model, msgs []api.Message, tools []api.Tool, think *api.ThinkValue) ([]llm.PromptSegment, error) {
-	if m.Config.Renderer == "" {
-		return nil, nil
+// renderPromptWithSegments keeps the text and tokenization boundaries from
+// the same render, both when measuring the prompt and after tagging images.
+func renderPromptWithSegments(m *Model, msgs []api.Message, tools []api.Tool, think *api.ThinkValue) (string, []llm.PromptSegment, error) {
+	if m.Config.Renderer != "" {
+		rendered, err := renderers.RenderSegmentsWithRenderer(resolveRendererName(m), msgs, tools, think)
+		if err != nil {
+			return "", nil, err
+		}
+		if rendered != nil {
+			segments := make([]llm.PromptSegment, len(rendered))
+			for i, s := range rendered {
+				segments[i] = llm.PromptSegment{Text: s.Text, Content: s.Content}
+			}
+			return joinPromptSegments(segments), segments, nil
+		}
 	}
-	rendered, err := renderers.RenderSegmentsWithRenderer(resolveRendererName(m), msgs, tools, think)
-	if err != nil || rendered == nil {
-		return nil, err
-	}
-	segments := make([]llm.PromptSegment, len(rendered))
-	for i, s := range rendered {
-		segments[i] = llm.PromptSegment{Text: s.Text, Content: s.Content}
-	}
-	return segments, nil
+	prompt, err := renderPrompt(m, msgs, tools, think)
+	return prompt, nil, err
 }
 
 func imageTaggedMessages(m *Model, msgs []api.Message, start int, clearImages bool) ([]api.Message, []llm.MediaData, error) {

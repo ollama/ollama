@@ -60,6 +60,10 @@ type named struct {
 	Template string `json:"template"`
 	Bytes    []byte
 
+	// In both the Jinja template and its Go equivalent, removing a plain
+	// text turn and its delimiters leaves the rest of the prompt unchanged.
+	IndependentMessages bool `json:"independent_messages,omitempty"`
+
 	Parameters *struct {
 		Stop []string `json:"stop"`
 	}
@@ -67,6 +71,33 @@ type named struct {
 
 func (t named) Reader() io.Reader {
 	return bytes.NewReader(t.Bytes)
+}
+
+// JinjaHasIndependentMessages requires an exact match. Named's approximate
+// match could overlook a conditional prefix that changes during truncation.
+func JinjaHasIndependentMessages(jinja string) bool {
+	templates, _ := templatesOnce()
+	for _, t := range templates {
+		if t.IndependentMessages && t.Template == jinja {
+			return true
+		}
+	}
+	return false
+}
+
+// HasIndependentMessages reports whether this is a built-in Go template
+// with independent frames for alternating, plain text messages.
+func (t *Template) HasIndependentMessages() bool {
+	if t == nil {
+		return false
+	}
+	templates, _ := templatesOnce()
+	for _, known := range templates {
+		if known.IndependentMessages && t.raw == string(known.Bytes) {
+			return true
+		}
+	}
+	return false
 }
 
 func Named(s string) (*named, error) {

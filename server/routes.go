@@ -3655,58 +3655,36 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		return req.Messages, nil
 	}
 
-	lastMsgIdx := len(req.Messages) - 1
-	currMsgIdx := 0
-	var system []api.Message
-
-	for i := 0; i <= lastMsgIdx; i++ {
-		system = system[:0]
-		for j := range i {
-			if req.Messages[j].Role == "system" {
-				system = append(system, req.Messages[j])
-			}
-		}
-
+	independent := func() bool {
+		return m != nil && template.JinjaHasIndependentMessages(m.metadata.String("tokenizer.chat_template"))
+	}
+	measure := func(i int) (int, error) {
 		renderReq := req
-		renderReq.Messages = append(slices.Clone(system), req.Messages[i:]...)
+		renderReq.Messages = chatMessagesFrom(req.Messages, i)
 		prompt, err := r.ApplyChatTemplate(ctx, renderReq)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
-
 		tokens, err := r.Tokenize(ctx, prompt)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 
 		ctxLen := len(tokens)
 		if m != nil && m.ProjectorPaths != nil {
-			for _, msg := range renderReq.Messages {
-				ctxLen += 768 * len(msg.Images)
-			}
+			ctxLen += imageNumTokens * countChatImages(renderReq.Messages)
 		}
-
-		if ctxLen <= opts.NumCtx {
-			currMsgIdx = i
-			break
-		}
-		if i == lastMsgIdx {
-			currMsgIdx = lastMsgIdx
-			break
-		}
+		return ctxLen, nil
 	}
 
-	if currMsgIdx > 0 {
-		slog.Debug("truncating native chat messages which exceed context length", "truncated", currMsgIdx)
+	start, err := chatHistoryStart(req.Messages, req.Tools, opts.NumCtx, independent, measure)
+	if err != nil {
+		return nil, err
 	}
-
-	system = system[:0]
-	for j := range currMsgIdx {
-		if req.Messages[j].Role == "system" {
-			system = append(system, req.Messages[j])
-		}
+	if start > 0 {
+		slog.Debug("truncating native chat messages which exceed context length", "truncated", start)
 	}
-	return append(slices.Clone(system), req.Messages[currMsgIdx:]...), nil
+	return chatMessagesFrom(req.Messages, start), nil
 }
 
 func countChatImages(msgs []api.Message) int {
