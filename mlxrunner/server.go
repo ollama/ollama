@@ -73,6 +73,9 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			}
 			mlx.SetDefaultDeviceGPU()
 			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "gpu")
+		} else if mlx.CUDAIsAvailable() {
+			// Even the CPU path in a CUDA build uses CUDA managed memory.
+			return errors.New("MLX CUDA initialization failed: no CUDA device available, check the NVIDIA GPU and driver")
 		} else {
 			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "cpu")
 		}
