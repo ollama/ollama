@@ -1,10 +1,15 @@
 package tokenizer
 
-// addedTokenMatcher is a byte trie, built at load time and read-only during
-// encoding. Matching walks token prefixes rather than rescanning the remaining
-// input for every added token after each match.
+import "iter"
+
+// The first byte is checked at every input position. Use a direct table for
+// the root and sparse maps for the remaining prefixes of added tokens.
 type addedTokenMatcher struct {
-	children map[byte]*addedTokenMatcher
+	first *[256]*addedTokenNode
+}
+
+type addedTokenNode struct {
+	children map[byte]*addedTokenNode
 	token    string // Original content, even when the matching spelling is normalized.
 }
 
@@ -12,55 +17,63 @@ func (m *addedTokenMatcher) add(pattern, token string) {
 	if pattern == "" {
 		return
 	}
-	for i := range len(pattern) {
-		if m.children == nil {
-			m.children = make(map[byte]*addedTokenMatcher)
-		}
-		if m.children[pattern[i]] == nil {
-			m.children[pattern[i]] = &addedTokenMatcher{}
-		}
-		m = m.children[pattern[i]]
+	if m.first == nil {
+		m.first = new([256]*addedTokenNode)
 	}
-	if m.token == "" {
-		m.token = token
+	if m.first[pattern[0]] == nil {
+		m.first[pattern[0]] = &addedTokenNode{}
+	}
+	node := m.first[pattern[0]]
+	for i := 1; i < len(pattern); i++ {
+		if node.children == nil {
+			node.children = make(map[byte]*addedTokenNode)
+		}
+		if node.children[pattern[i]] == nil {
+			node.children[pattern[i]] = &addedTokenNode{}
+		}
+		node = node.children[pattern[i]]
+	}
+	if node.token == "" {
+		node.token = token
 	}
 }
 
-func (m *addedTokenMatcher) split(s string) []encodeChunk {
-	if s == "" {
-		return nil
-	}
-	if len(m.children) == 0 {
-		return []encodeChunk{{text: s}}
-	}
-
-	var result []encodeChunk
-	start := 0
-	for i := 0; i < len(s); {
-		end, token := i, ""
-		node := m
-		for j := i; j < len(s); j++ {
-			node = node.children[s[j]]
-			if node == nil {
-				break
+func (m *addedTokenMatcher) split(s string) iter.Seq[encodeChunk] {
+	return func(yield func(encodeChunk) bool) {
+		if m.first == nil {
+			if s != "" {
+				yield(encodeChunk{text: s})
 			}
-			if node.token != "" {
-				end, token = j+1, node.token
+			return
+		}
+		start := 0
+		for i := 0; i < len(s); {
+			end, token := i, ""
+			node := m.first[s[i]]
+			for j := i + 1; node != nil; j++ {
+				if node.token != "" {
+					end, token = j, node.token
+				}
+				if j == len(s) {
+					break
+				}
+				node = node.children[s[j]]
 			}
+			if token == "" {
+				i++
+				continue
+			}
+			// Keep the longest match at the earliest position.
+			if start < i && !yield(encodeChunk{text: s[start:i]}) {
+				return
+			}
+			if !yield(encodeChunk{text: token, isSpecial: true}) {
+				return
+			}
+			i, start = end, end
 		}
-		if token == "" {
-			i++
-			continue
+		if start < len(s) {
+			yield(encodeChunk{text: s[start:]})
 		}
-		// Keep the longest match at the earliest position.
-		if start < i {
-			result = append(result, encodeChunk{text: s[start:i]})
-		}
-		result = append(result, encodeChunk{text: token, isSpecial: true})
-		i, start = end, end
 	}
-	if start < len(s) {
-		result = append(result, encodeChunk{text: s[start:]})
-	}
-	return result
 }

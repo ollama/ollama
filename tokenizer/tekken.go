@@ -49,15 +49,12 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 		vocab: &Vocabulary{
 			Values:  make([]string, size),
 			Reverse: make(map[string]int32, numRanks),
-			Merges:  make(map[string]int, numRanks),
 			BOS:     -1,
 			PAD:     -1,
 		},
-		pretokenizer:     []pretokenizer{split},
-		ignoreMerges:     true,
-		nativeRankCount:  numRanks,
-		nativeRankOffset: numSpecial,
-		specialTokens:    make(map[string]int32, numSpecial),
+		pretokenizer:  []pretokenizer{split},
+		ignoreMerges:  true,
+		specialTokens: make(map[string]int32, numSpecial),
 	}
 
 	for _, entry := range src.Vocab {
@@ -80,7 +77,7 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 		if _, exists := t.vocab.Reverse[value]; exists {
 			return nil, fmt.Errorf("tekken.json: duplicate token at rank %d", entry.Rank)
 		}
-		t.vocab.Values[id] = value
+		t.vocab.Values[id] = string(raw)
 		t.vocab.Reverse[value] = id
 	}
 	for b, r := range byteToRune {
@@ -105,22 +102,7 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 		t.specialTokenMatcher.add(value, value)
 	}
 
-	// Every valid split of a rank merges at that rank, as in LoadTiktoken.
-	for id := numSpecial; id < size; id++ {
-		value := t.vocab.Values[id]
-		for split := range value {
-			if split == 0 {
-				continue
-			}
-			left, right := value[:split], value[split:]
-			if _, ok := t.vocab.Reverse[left]; !ok {
-				continue
-			}
-			if _, ok := t.vocab.Reverse[right]; ok {
-				t.vocab.Merges[left+" "+right] = id
-			}
-		}
-	}
+	t.compileRankMerges()
 	initByteTokens(t)
 	t.vocab.BOS = t.specialTokens["<s>"]
 	t.vocab.EOS = []int32{t.specialTokens["</s>"]}

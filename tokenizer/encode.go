@@ -2,16 +2,17 @@ package tokenizer
 
 import (
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
-
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
 	encodeParallelMinInputBytes      = 4 * 1024
-	encodeParallelMinChunksPerWorker = 8
+	encodeParallelMinChunksPerWorker = 128
+	encodeBatchChunks                = 64 * 1024
 )
 
 type encodeChunk struct {
@@ -21,7 +22,7 @@ type encodeChunk struct {
 
 func (t *Tokenizer) normalize(s string) string {
 	if t.normalizeNFC {
-		s = norm.NFC.String(s)
+		s = normalizeNFC(s)
 	}
 	if t.normalizeSpaces {
 		s = strings.ReplaceAll(s, " ", "▁")
@@ -29,8 +30,25 @@ func (t *Tokenizer) normalize(s string) string {
 	return s
 }
 
+func sentencePieceSpace(r rune) bool {
+	return r == '▁' || r == '\n' || r == '\t'
+}
+
+// Every merge result is in the vocabulary. A pair of adjacent runes that
+// never occurs inside a token can therefore never be joined, at any rank.
+// Track only whitespace boundaries to keep this table small.
+func (t *Tokenizer) recordSpaceJoins(token string) {
+	var prev rune
+	for i, r := range token {
+		if i > 0 && sentencePieceSpace(r) {
+			t.spaceJoins[[2]rune{prev, r}] = true
+		}
+		prev = r
+	}
+}
+
 func (t *Tokenizer) forEachPartChunk(part string, fn func(encodeChunk)) {
-	if t.pretokenizer == nil {
+	if len(t.pretokenizer) == 0 {
 		if t.metaspace != nil && t.metaspace.Split {
 			start := 0
 			for i, r := range part {
@@ -42,24 +60,92 @@ func (t *Tokenizer) forEachPartChunk(part string, fn func(encodeChunk)) {
 			fn(encodeChunk{text: part[start:]})
 			return
 		}
-		fn(encodeChunk{text: part, isSpecial: false})
+		if t.spaceJoins != nil && len(part) > 32 {
+			// Keep whitespace runs and multi-word tokens intact. Independent
+			// pieces use small merge heaps and can run on separate workers.
+			start := 0
+			var prev rune
+			for i, r := range part {
+				if r == ' ' {
+					r = '▁'
+				}
+				if i > 0 && sentencePieceSpace(r) && !t.spaceJoins[[2]rune{prev, r}] {
+					fn(encodeChunk{text: part[start:i]})
+					start = i
+				}
+				prev = r
+			}
+			part = part[start:]
+		}
+		fn(encodeChunk{text: part})
 		return
 	}
 
-	parts := []string{part}
-	for _, stage := range t.pretokenizer {
-		var next []string
-		for _, text := range parts {
-			next = append(next, stage.split(text)...)
-		}
-		parts = next
+	splitStages(t.pretokenizer, part, fn)
+}
+
+// Stream each split into the next stage instead of building a slice of
+// every intermediate word, which can be as large as the input in digits.
+func splitStages(stages []pretokenizer, text string, emit func(encodeChunk)) {
+	if len(stages) == 1 {
+		stages[0].split(text, func(s string) { emit(encodeChunk{text: s}) })
+		return
 	}
-	for _, text := range parts {
-		fn(encodeChunk{text: text})
+	stages[0].split(text, func(s string) { splitStages(stages[1:], s, emit) })
+}
+
+// Match literal added tokens before normalization and normalized ones
+// before inserting any pretokenizer prefixes.
+func (t *Tokenizer) forEachAddedToken(s string, emit func(encodeChunk)) {
+	for raw := range t.specialTokenMatcher.split(s) {
+		if raw.isSpecial || t.inlineSpaces {
+			emit(raw)
+			continue
+		}
+		for part := range t.normalizedTokenMatcher.split(t.normalize(raw.text)) {
+			emit(part)
+		}
 	}
 }
 
-func (t *Tokenizer) appendEncodedChunk(ids []int32, c encodeChunk) []int32 {
+type encodeInput struct {
+	text     string
+	literal  bool
+	segments []Segment
+}
+
+func (t *Tokenizer) forEachChunk(input encodeInput, emit func(encodeChunk)) {
+	first := true
+	emitPart := func(part encodeChunk) {
+		if part.isSpecial && !input.literal {
+			emit(part)
+		} else {
+			text := part.text
+			if part.isSpecial {
+				// The added token matcher returns the dictionary spelling.
+				text = t.normalize(text)
+			}
+			if t.typ == TokenizerSentencePiece && !t.normalizeSpaces {
+				text = strings.ReplaceAll(text, " ", "▁")
+			}
+			if m := t.metaspace; m != nil && !strings.HasPrefix(text, "▁") {
+				if m.PrependScheme == "always" || m.PrependScheme == "first" && first {
+					text = "▁" + text
+				}
+			}
+			t.forEachPartChunk(text, emit)
+		}
+		first = false
+	}
+
+	if input.segments == nil {
+		t.forEachAddedToken(input.text, emitPart)
+	} else {
+		t.forEachSegmentPart(input.segments, emitPart)
+	}
+}
+
+func (t *encoder) appendEncodedChunk(ids []int32, c encodeChunk) []int32 {
 	if c.isSpecial {
 		if id, ok := t.specialTokens[c.text]; ok {
 			return append(ids, id)
@@ -70,226 +156,193 @@ func (t *Tokenizer) appendEncodedChunk(ids []int32, c encodeChunk) []int32 {
 	return t.encodeChunkInto(c.text, ids)
 }
 
-// EncodeLiteral preserves added-token boundaries but encodes the text in
-// each span with ordinary BPE instead of substituting an added-token ID.
-func (t *Tokenizer) EncodeLiteral(s string) []int32 {
-	parts := t.splitAddedTokens(s)
-	for i, part := range parts {
-		if part.isSpecial {
-			// The matcher returns the dictionary spelling, not its normalized key.
-			parts[i] = encodeChunk{text: t.normalize(part.text)}
-		}
-	}
-	return t.encodeParts(parts, len(s), false)
-}
-
-// Encode tokenizes text to token IDs.
+// Encode returns the token IDs for s, prepending BOS if requested and available.
+// Concurrent calls are safe and each caller owns its result.
 func (t *Tokenizer) Encode(s string, addBOS bool) []int32 {
-	return t.encodeParts(t.splitAddedTokens(s), len(s), addBOS)
+	return t.encode(encodeInput{text: s}, addBOS)
 }
 
-// Segment is a piece of a prompt to encode. Literal text never matches added
-// tokens. Tokens, if set, are Text's IDs and are used as they are.
-type Segment struct {
-	Text    string
-	Literal bool
-	Tokens  []int32
-}
-
-// EncodeSegments encodes segments as Encode would their concatenation,
-// except that literal text never matches added tokens and given tokens are
-// kept.
-func (t *Tokenizer) EncodeSegments(segments []Segment, addBOS bool) []int32 {
-	var ids []int32
-	if addBOS && t.vocab.BOS >= 0 {
-		ids = append(ids, t.vocab.BOS)
-	}
-	start := 0
-	for i, seg := range segments {
-		if seg.Tokens != nil {
-			ids = append(ids, t.encodeTextSegments(segments[start:i])...)
-			ids = append(ids, seg.Tokens...)
-			start = i + 1
-		}
-	}
-	return append(ids, t.encodeTextSegments(segments[start:])...)
-}
-
-func (t *Tokenizer) encodeTextSegments(segments []Segment) []int32 {
-	var parts []encodeChunk
-	inputBytes := 0
-	for _, seg := range segments {
-		if seg.Text == "" {
-			continue
-		}
+func (t *Tokenizer) encode(input encodeInput, addBOS bool) []int32 {
+	inputBytes := len(input.text)
+	for _, seg := range input.segments {
 		inputBytes += len(seg.Text)
-		next := []encodeChunk{{text: t.normalize(seg.Text)}}
-		if !seg.Literal {
-			next = t.splitAddedTokens(seg.Text)
-		}
-		for _, part := range next {
-			if n := len(parts); n > 0 && !part.isSpecial && !parts[n-1].isSpecial {
-				parts[n-1].text += part.text
-				continue
-			}
-			parts = append(parts, part)
-		}
 	}
-	return t.encodeParts(parts, inputBytes, false)
-}
-
-func (t *Tokenizer) splitAddedTokens(s string) []encodeChunk {
-	// Match normalized=false tokens first so normalization cannot change their
-	// identity. Normalized tokens match anywhere in the remaining text, before
-	// pretokenizer prefixes are inserted.
-	parts := t.specialTokenMatcher.split(s)
-	for i := range parts {
-		if !parts[i].isSpecial {
-			parts[i].text = t.normalize(parts[i].text)
-		}
-	}
-	if len(t.normalizedTokenMatcher.children) > 0 {
-		var normalized []encodeChunk
-		for _, part := range parts {
-			if part.isSpecial {
-				normalized = append(normalized, part)
-			} else {
-				normalized = append(normalized, t.normalizedTokenMatcher.split(part.text)...)
-			}
-		}
-		parts = normalized
-	}
-	return parts
-}
-
-func (t *Tokenizer) encodeParts(parts []encodeChunk, inputBytes int, addBOS bool) []int32 {
-	if t.metaspace != nil {
-		for i, part := range parts {
-			if part.isSpecial {
-				continue
-			}
-			part.text = strings.ReplaceAll(part.text, " ", "▁")
-			if (t.metaspace.PrependScheme == "always" || (t.metaspace.PrependScheme == "first" && i == 0)) && !strings.HasPrefix(part.text, "▁") {
-				part.text = "▁" + part.text
-			}
-			parts[i] = part
+	if inputBytes >= encodeParallelMinInputBytes {
+		// Splitting is serial. Let merges use all CPUs unless concurrent
+		// prompts already have fewer than two CPUs each.
+		active := activeEncodes.Add(1)
+		defer activeEncodes.Add(-1)
+		if n := runtime.GOMAXPROCS(0); int(active) <= n/2 {
+			return t.encodeParallel(input, inputBytes, addBOS, n)
 		}
 	}
 
-	// Fast path: encode sequentially without materializing chunk slices.
-	if inputBytes < encodeParallelMinInputBytes || runtime.GOMAXPROCS(0) == 1 {
-		var ids []int32
-		for _, part := range parts {
-			if part.isSpecial {
-				ids = t.appendEncodedChunk(ids, part)
-				continue
-			}
-			t.forEachPartChunk(part.text, func(c encodeChunk) {
-				ids = t.appendEncodedChunk(ids, c)
-			})
-		}
-
-		if addBOS && t.vocab.BOS >= 0 {
-			ids = append([]int32{t.vocab.BOS}, ids...)
-		}
-		return ids
-	}
-
-	// For large inputs collect chunks to enable parallel processing.
-	var allChunks []encodeChunk
-	for _, part := range parts {
-		if part.isSpecial {
-			allChunks = append(allChunks, part)
-			continue
-		}
-		t.forEachPartChunk(part.text, func(c encodeChunk) {
-			allChunks = append(allChunks, c)
-		})
-	}
-
-	// Encode chunks. Use the parallel path only when the chunk count is
-	// large enough to amortize goroutine/synchronization overhead.
-	useParallel := true
-	numWorkers := runtime.GOMAXPROCS(0)
-	if numWorkers > len(allChunks) {
-		numWorkers = len(allChunks)
-	}
-	if numWorkers < 2 || len(allChunks) < numWorkers*encodeParallelMinChunksPerWorker {
-		useParallel = false
-	}
-
-	var ids []int32
-	if !useParallel {
-		for _, c := range allChunks {
-			ids = t.appendEncodedChunk(ids, c)
-		}
-	} else {
-		chunksPer := (len(allChunks) + numWorkers - 1) / numWorkers
-		results := make([][]int32, numWorkers)
-		var wg sync.WaitGroup
-
-		for i := range numWorkers {
-			start := i * chunksPer
-			end := start + chunksPer
-			if end > len(allChunks) {
-				end = len(allChunks)
-			}
-			if start >= end {
-				continue
-			}
-
-			wg.Add(1)
-			go func(i int, chunks []encodeChunk) {
-				defer wg.Done()
-				var r []int32
-				for _, c := range chunks {
-					r = t.appendEncodedChunk(r, c)
-				}
-				results[i] = r
-			}(i, allChunks[start:end])
-		}
-		wg.Wait()
-
-		for _, r := range results {
-			ids = append(ids, r...)
-		}
-	}
-
-	if addBOS && t.vocab.BOS >= 0 {
-		ids = append([]int32{t.vocab.BOS}, ids...)
+	// Estimate three bytes per token when streaming directly into the result.
+	ids := t.newIDs((inputBytes+2)/3, addBOS)
+	e := encoder{Tokenizer: t}
+	t.forEachChunk(input, func(c encodeChunk) { ids = e.appendEncodedChunk(ids, c) })
+	if len(ids) == 0 {
+		return nil
 	}
 	return ids
 }
 
-// encodeChunkInto appends encoded tokens to ids and returns the extended slice.
-// Uses BPE merge algorithm for both BPE and SentencePiece tokenization.
-func (t *Tokenizer) encodeChunkInto(s string, ids []int32) []int32 {
+func (t *Tokenizer) newIDs(n int, addBOS bool) []int32 {
+	if addBOS && t.vocab.BOS >= 0 {
+		ids := make([]int32, 1, n+1)
+		ids[0] = t.vocab.BOS
+		return ids
+	}
+	if n == 0 {
+		return nil
+	}
+	return make([]int32, 0, n)
+}
+
+var activeEncodes atomic.Int32
+
+// One request owns the workspace until every worker has finished. Cache the
+// worker functions so launching a batch doesn't allocate a closure per worker.
+type parallelEncode struct {
+	tok     *Tokenizer
+	chunks  []encodeChunk
+	results [][]int32
+	tasks   []func()
+	wg      sync.WaitGroup
+}
+
+var parallelEncodes = sync.Pool{New: func() any { return new(parallelEncode) }}
+
+func (t *Tokenizer) encodeParallel(input encodeInput, inputBytes int, addBOS bool, workers int) []int32 {
+	p := parallelEncodes.Get().(*parallelEncode)
+	p.tok = t
+	var ids []int32
+	flush := func(more bool) {
+		total := p.run(workers)
+		if ids == nil {
+			if more {
+				// Use the first full batch to estimate output density. For
+				// example, a run of digits can produce one ID per byte.
+				var bytes int
+				for _, c := range p.chunks {
+					bytes += len(c.text)
+				}
+				if remaining := inputBytes - bytes; bytes > 0 && remaining > 0 {
+					// Leave room for a denser tail without estimating
+					// more than one token per remaining input byte.
+					estimate := int(float64(remaining) * float64(total) / float64(bytes))
+					total += min(remaining, estimate+estimate/8)
+				}
+			}
+			ids = t.newIDs(total, addBOS)
+		} else {
+			ids = slices.Grow(ids, total)
+		}
+		for _, r := range p.results {
+			ids = append(ids, r...)
+		}
+		clear(p.chunks)
+		p.chunks = p.chunks[:0]
+	}
+
+	t.forEachChunk(input, func(c encodeChunk) {
+		// Bound temporary storage even if every byte is a separate token.
+		if len(p.chunks) == encodeBatchChunks {
+			flush(true)
+		}
+		if len(p.chunks) == encodeParallelMinChunksPerWorker {
+			p.chunks = slices.Grow(p.chunks, min(inputBytes/4, encodeBatchChunks-len(p.chunks)))
+		}
+		p.chunks = append(p.chunks, c)
+	})
+	flush(false)
+	p.release()
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
+}
+
+func (p *parallelEncode) run(workers int) int {
+	workers = max(1, min(workers, len(p.chunks)/encodeParallelMinChunksPerWorker))
+	p.results = slices.Grow(p.results[:0], workers)[:workers]
+	for len(p.tasks) < workers-1 {
+		i := len(p.tasks)
+		p.tasks = append(p.tasks, func() {
+			p.encode(i)
+			p.wg.Done()
+		})
+	}
+	p.wg.Add(workers - 1)
+	for _, task := range p.tasks[:workers-1] {
+		go task()
+	}
+	p.encode(workers - 1)
+	p.wg.Wait()
+
+	total := 0
+	for _, r := range p.results {
+		total += len(r)
+	}
+	return total
+}
+
+func (p *parallelEncode) encode(i int) {
+	n := len(p.results)
+	batch := p.chunks[i*len(p.chunks)/n : (i+1)*len(p.chunks)/n]
+	ids := slices.Grow(p.results[i][:0], len(batch))
+	p.results[i] = p.tok.encodeBatch(ids, batch)
+}
+
+func (p *parallelEncode) release() {
+	// Avoid retaining an unusually large request or keeping prompt strings
+	// and tokenizer vocabularies alive between calls.
+	var size int
+	for _, ids := range p.results[:cap(p.results)] {
+		size += cap(ids)
+	}
+	if size > 256*1024 {
+		return
+	}
+	p.tok = nil
+	parallelEncodes.Put(p)
+}
+
+func (t *Tokenizer) encodeBatch(ids []int32, chunks []encodeChunk) []int32 {
+	e := encoder{Tokenizer: t}
+	for _, c := range chunks {
+		ids = e.appendEncodedChunk(ids, c)
+	}
+	return ids
+}
+
+func (t *encoder) encodeChunkInto(s string, ids []int32) []int32 {
 	if s == "" {
 		return ids
 	}
-
-	// Apply encoding transformation
-	// SentencePiece: replace space with ▁
-	// BPE: convert bytes using precomputed table (GPT-2 byte-level encoding)
-	var encoded string
-	if t.typ == TokenizerSentencePiece {
-		encoded = strings.ReplaceAll(s, " ", "▁")
-	} else {
-		var sb strings.Builder
-		sb.Grow(len(s) * 2)
-		for i := range len(s) {
-			sb.WriteRune(byteToRune[s[i]])
-		}
-		encoded = sb.String()
-	}
-
 	// A whole-vocabulary match can bypass ranked merges only when the model
 	// requests it. Otherwise a higher-priority pair may split that same word.
-	if t.ignoreMerges || utf8.RuneCountInString(encoded) == 1 {
-		if id, ok := t.vocab.Reverse[encoded]; ok {
+	// The byte alphabet can only expand the input. Skip conversion for runs
+	// longer than the longest vocabulary spelling.
+	if t.ignoreMerges && len(s) <= t.maxTokenBytes {
+		var id int32
+		var ok bool
+		if t.typ == TokenizerBPE {
+			// Map lookups can use string(buf) without copying the bytes.
+			buf := make([]byte, 0, 64)
+			if len(s) > cap(buf)/2 {
+				buf = make([]byte, 0, 2*len(s))
+			}
+			for i := range len(s) {
+				buf = utf8.AppendRune(buf, byteToRune[s[i]])
+			}
+			id, ok = t.vocab.Reverse[string(buf)]
+		} else {
+			id, ok = t.vocab.Reverse[s]
+		}
+		if ok {
 			return append(ids, id)
 		}
 	}
-
-	return t.encodeBPEMerge(encoded, ids)
+	return t.encodeBPEMerge(s, ids)
 }

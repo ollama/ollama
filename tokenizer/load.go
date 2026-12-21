@@ -1,8 +1,13 @@
 package tokenizer
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 // TokenizerConfig holds optional configuration data that can be passed to LoadFromBytesWithConfig.
@@ -29,13 +34,9 @@ func LoadFromBytesWithConfig(data []byte, config *TokenizerConfig) (*Tokenizer, 
 		return nil, err
 	}
 
-	if config == nil {
-		return t, nil
+	if config != nil {
+		applySpecialTokenConfig(t, config)
 	}
-
-	// Apply special token configs from provided data
-	loadSpecialTokenConfigFromBytes(t, config)
-
 	return t, nil
 }
 
@@ -56,7 +57,7 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 			} `json:"pattern"`
 			Content string `json:"content"`
 		} `json:"normalizer"`
-		Decoder     json.RawMessage `json:"decoder"`
+		Decoder     decoderConfig `json:"decoder"`
 		AddedTokens []struct {
 			ID         int32  `json:"id"`
 			Content    string `json:"content"`
@@ -65,6 +66,9 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		} `json:"added_tokens"`
 	}
 
+	// Most object keys belong to the vocabulary. Use a capacity hint so
+	// decoding hundreds of thousands of entries doesn't repeatedly rehash.
+	raw.Model.Vocab = make(map[string]int32, min(len(data)/6, bytes.Count(data, []byte{':'})))
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("failed to parse tokenizer: %w", err)
 	}
@@ -74,81 +78,47 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		return nil, fmt.Errorf("unsupported tokenizer type: %s", raw.Model.Type)
 	}
 
-	// Parse merges - can be []string (Llama) or [][]string (GPT-OSS).
-	var mergesStrings []string
-	if raw.Model.Merges != nil {
-		var mergesArrays [][]string
-		if err := json.Unmarshal(raw.Model.Merges, &mergesStrings); err != nil {
-			// Try array of arrays format
-			if err := json.Unmarshal(raw.Model.Merges, &mergesArrays); err != nil {
-				return nil, fmt.Errorf("failed to parse merges: %w", err)
-			}
-			// Convert [][]string to []string
-			mergesStrings = make([]string, len(mergesArrays))
-			for i, pair := range mergesArrays {
-				if len(pair) != 2 {
-					return nil, fmt.Errorf("failed to parse merges: expected merge pair of length 2, got %d", len(pair))
-				}
-				mergesStrings[i] = pair[0] + " " + pair[1]
-			}
+	// Token IDs can be sparse. Size the table once, including added tokens,
+	// so consecutive added IDs don't each copy the entire vocabulary.
+	size := len(raw.Model.Vocab)
+	for _, id := range raw.Model.Vocab {
+		if id < 0 {
+			return nil, fmt.Errorf("negative vocabulary token ID %d", id)
 		}
+		size = max(size, int(id)+1)
 	}
-
-	// Build tokenizer
-	t := &Tokenizer{
-		vocab: &Vocabulary{
-			Values:  make([]string, len(raw.Model.Vocab)),
-			Reverse: raw.Model.Vocab,
-			Merges:  make(map[string]int, len(mergesStrings)),
-			BOS:     -1,
-			PAD:     -1,
-		},
-		specialTokens: make(map[string]int32),
-	}
-
-	// Build values array
-	for token, id := range raw.Model.Vocab {
-		if int(id) >= len(t.vocab.Values) {
-			newValues := make([]string, id+1)
-			copy(newValues, t.vocab.Values)
-			t.vocab.Values = newValues
-		}
-		t.vocab.Values[id] = token
-	}
-
-	// Build merges map
-	for i, merge := range mergesStrings {
-		t.vocab.Merges[merge] = i
-	}
-
-	// Add all added_tokens to vocabulary and special tokens map.
-	// HuggingFace treats ALL added_tokens as special for tokenization purposes -
-	// they bypass BPE and get their own token ID. The "special" flag just indicates
-	// if it's a "truly special" token like BOS/EOS/PAD, but for tokenization we need
-	// to treat all added_tokens as special to match HuggingFace behavior.
 	for _, tok := range raw.AddedTokens {
-		// Hugging Face ignores empty added tokens; they cannot consume input.
 		if tok.Content == "" {
 			continue
 		}
-		if int(tok.ID) >= len(t.vocab.Values) {
-			newValues := make([]string, tok.ID+1)
-			copy(newValues, t.vocab.Values)
-			t.vocab.Values = newValues
+		if tok.ID < 0 {
+			return nil, fmt.Errorf("negative added token ID %d", tok.ID)
 		}
-		t.vocab.Values[tok.ID] = tok.Content
-		t.specialTokens[tok.Content] = tok.ID // Add ALL added_tokens to special tokens
+		size = max(size, int(tok.ID)+1)
 	}
 
-	// Precompute byte token IDs for <0xNN> fallback
-	initByteTokens(t)
+	t := &Tokenizer{
+		vocab: &Vocabulary{
+			Values:  make([]string, size),
+			Reverse: raw.Model.Vocab,
+			BOS:     -1,
+			PAD:     -1,
+		},
+		specialTokens: make(map[string]int32, len(raw.AddedTokens)),
+	}
 
-	// Determine tokenizer type
-	switch {
-	case detectSentencePiece(raw.Decoder):
-		t.typ = TokenizerSentencePiece
-	default:
-		t.typ = TokenizerBPE
+	byteLevel := raw.Decoder.Type == "ByteLevel"
+	if raw.Decoder.Type == "Sequence" {
+		for _, dec := range raw.Decoder.Decoders {
+			switch dec.Type {
+			case "ByteLevel":
+				byteLevel = true
+			case "Replace":
+				if dec.Pattern.String == "▁" {
+					t.typ = TokenizerSentencePiece
+				}
+			}
+		}
 	}
 
 	t.normalizeNFC = raw.Normalizer.Type == "NFC"
@@ -178,6 +148,50 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		}
 	}
 
+	// Decoding the vocabulary and compiling merge rules both read the
+	// original spellings. Their output tables are independent.
+	var decoded strings.Builder
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if t.typ == TokenizerSentencePiece && !t.ignoreMerges && (t.metaspace == nil || !t.metaspace.Split) {
+			t.spaceJoins = make(map[[2]rune]bool)
+		}
+		for token, id := range raw.Model.Vocab {
+			if t.ignoreMerges {
+				t.maxTokenBytes = max(t.maxTokenBytes, len(token))
+			}
+			if t.spaceJoins != nil {
+				if t.vocab.Values[id] != "" {
+					// Aliased IDs can merge under another spelling.
+					t.spaceJoins = nil
+				} else {
+					t.recordSpaceJoins(token)
+				}
+			}
+			t.vocab.Values[id] = t.decodeToken(token, &decoded, byteLevel)
+		}
+	})
+	err := t.vocab.loadMerges(raw.Model.Merges)
+	wg.Wait()
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse merges: %w", err)
+	}
+
+	initByteTokens(t)
+	if t.typ == TokenizerBPE && !t.ignoreMerges {
+		// All further lookups use byte IDs and compiled merge rules.
+		t.vocab.Reverse = nil
+	}
+
+	// All added tokens bypass BPE, including those without the special flag.
+	for _, tok := range raw.AddedTokens {
+		if tok.Content == "" {
+			continue
+		}
+		t.vocab.Values[tok.ID] = t.decodeToken(tok.Content, &decoded, byteLevel)
+		t.specialTokens[tok.Content] = tok.ID
+	}
+
 	// Hugging Face gives special tokens precedence when normalization maps
 	// different added-token spellings to the same pattern.
 	for _, special := range []bool{true, false} {
@@ -193,17 +207,109 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		}
 	}
 
+	// When nothing needs to inspect normalized text, map ASCII space to
+	// the SentencePiece marker during symbol lookup instead of copying s.
+	if t.typ == TokenizerSentencePiece && t.normalizeSpaces && t.metaspace == nil &&
+		!t.ignoreMerges && t.normalizedTokenMatcher.first == nil {
+		t.inlineSpaces = true
+		t.vocab.byteIDs[' '] = t.vocab.runeID('▁')
+	}
 	return t, nil
 }
 
-type specialTokenConfigData struct {
-	tokenizerConfigJSON  []byte
-	generationConfigJSON []byte
-	specialTokensMapJSON []byte
-	configJSON           []byte
+// Compile merge rules into token ID pairs once. Only rules whose result
+// is in the vocabulary can produce a token.
+func (v *Vocabulary) loadMerges(data json.RawMessage) error {
+	if len(data) == 0 {
+		return nil
+	}
+	// Choose the JSON shape up front to avoid parsing a large array of
+	// pairs twice. Delimiter counts are hints for the initial capacities.
+	if data[0] == '[' && bytes.HasPrefix(bytes.TrimSpace(data[1:]), []byte("[")) {
+		pairs := make([][]string, 0, min(len(data)/8, bytes.Count(data, []byte{'['})))
+		if err := json.Unmarshal(data, &pairs); err != nil {
+			return err
+		}
+		for _, pair := range pairs {
+			if len(pair) != 2 {
+				return fmt.Errorf("expected merge pair of length 2, got %d", len(pair))
+			}
+		}
+		v.compileMerges(len(pairs), func(i int) (string, string) { return pairs[i][0], pairs[i][1] })
+	} else {
+		merges := make([]string, 0, min(len(data)/3, bytes.Count(data, []byte{','})+1))
+		if err := json.Unmarshal(data, &merges); err != nil {
+			return err
+		}
+		v.compileMerges(len(merges), func(i int) (string, string) {
+			left, right, _ := strings.Cut(merges[i], " ")
+			return left, right
+		})
+	}
+	return nil
 }
 
-func applySpecialTokenConfig(t *Tokenizer, config specialTokenConfigData) {
+func (v *Vocabulary) compileMerges(n int, pair func(int) (string, string)) {
+	// Resolve model spellings independently, then insert in rank order so
+	// duplicate rules retain the last rank.
+	type rule struct {
+		key [2]int32
+		id  int32
+	}
+	rules := make([]rule, n)
+	resolve := func(start, end int) {
+		// Reuse the lookup buffer even for long UTF-8 spellings.
+		joined := make([]byte, 0, 64)
+		for i := start; i < end; i++ {
+			left, right := pair(i)
+			rules[i].id = -1
+			if left == "" || right == "" {
+				continue
+			}
+			joined = append(joined[:0], left...)
+			joined = append(joined, right...)
+			id, ok := v.Reverse[string(joined)]
+			if !ok {
+				continue
+			}
+			l, lok := v.mergeID(left)
+			r, rok := v.mergeID(right)
+			if lok && rok {
+				rules[i] = rule{[2]int32{l, r}, id}
+			}
+		}
+	}
+	// Each rule requires three string lookups in the vocabulary. Only
+	// distribute that work for large merge lists.
+	const minRulesPerWorker = 32 * 1024
+	workers := min(runtime.GOMAXPROCS(0), n/minRulesPerWorker)
+	if workers < 2 {
+		resolve(0, n)
+	} else {
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Go(func() { resolve(i*n/workers, (i+1)*n/workers) })
+		}
+		wg.Wait()
+	}
+	v.mergeRules = make(map[[2]int32]bpeMerge, n)
+	for rank, rule := range rules {
+		if rule.id >= 0 {
+			v.mergeRules[rule.key] = bpeMerge{rank: int32(rank), id: rule.id}
+		}
+	}
+}
+
+func (v *Vocabulary) mergeID(s string) (int32, bool) {
+	if id, ok := v.Reverse[s]; ok {
+		return id, true
+	}
+	// An unknown single rune can still participate in a merge.
+	r, size := utf8.DecodeRuneInString(s)
+	return ^r, size == len(s)
+}
+
+func applySpecialTokenConfig(t *Tokenizer, config *TokenizerConfig) {
 	parseTokenIDs := func(v interface{}) []int32 {
 		switch val := v.(type) {
 		case float64:
@@ -221,12 +327,12 @@ func applySpecialTokenConfig(t *Tokenizer, config specialTokenConfigData) {
 	}
 
 	// Priority 1: generation_config.json
-	if len(config.generationConfigJSON) > 0 {
+	if len(config.GenerationConfigJSON) > 0 {
 		var genConfig struct {
 			EOSTokenID interface{} `json:"eos_token_id"`
 			BOSTokenID interface{} `json:"bos_token_id"`
 		}
-		if err := json.Unmarshal(config.generationConfigJSON, &genConfig); err == nil {
+		if err := json.Unmarshal(config.GenerationConfigJSON, &genConfig); err == nil {
 			if ids := parseTokenIDs(genConfig.EOSTokenID); len(ids) > 0 {
 				t.vocab.EOS = ids
 			}
@@ -237,12 +343,12 @@ func applySpecialTokenConfig(t *Tokenizer, config specialTokenConfigData) {
 	}
 
 	// Priority 2: config.json
-	if len(config.configJSON) > 0 && (len(t.vocab.EOS) == 0 || t.vocab.BOS < 0) {
+	if len(config.ConfigJSON) > 0 && (len(t.vocab.EOS) == 0 || t.vocab.BOS < 0) {
 		var modelConfig struct {
 			EOSTokenID interface{} `json:"eos_token_id"`
 			BOSTokenID interface{} `json:"bos_token_id"`
 		}
-		if err := json.Unmarshal(config.configJSON, &modelConfig); err == nil {
+		if err := json.Unmarshal(config.ConfigJSON, &modelConfig); err == nil {
 			if len(t.vocab.EOS) == 0 {
 				if ids := parseTokenIDs(modelConfig.EOSTokenID); len(ids) > 0 {
 					t.vocab.EOS = ids
@@ -257,7 +363,7 @@ func applySpecialTokenConfig(t *Tokenizer, config specialTokenConfigData) {
 	}
 
 	// Priority 3: tokenizer_config.json
-	if len(config.tokenizerConfigJSON) > 0 {
+	if len(config.TokenizerConfigJSON) > 0 {
 		var tokConfig struct {
 			BOSToken    interface{} `json:"bos_token"`
 			EOSToken    interface{} `json:"eos_token"`
@@ -265,7 +371,7 @@ func applySpecialTokenConfig(t *Tokenizer, config specialTokenConfigData) {
 			AddBOSToken *bool       `json:"add_bos_token"`
 			AddEOSToken *bool       `json:"add_eos_token"`
 		}
-		if err := json.Unmarshal(config.tokenizerConfigJSON, &tokConfig); err == nil {
+		if err := json.Unmarshal(config.TokenizerConfigJSON, &tokConfig); err == nil {
 			if t.vocab.BOS < 0 {
 				if bosStr := extractTokenString(tokConfig.BOSToken); bosStr != "" {
 					if id, ok := t.specialTokens[bosStr]; ok {
@@ -297,9 +403,9 @@ func applySpecialTokenConfig(t *Tokenizer, config specialTokenConfigData) {
 	}
 
 	// Priority 4: special_tokens_map.json
-	if len(config.specialTokensMapJSON) > 0 {
+	if len(config.SpecialTokensMapJSON) > 0 {
 		var tokensMap map[string]interface{}
-		if err := json.Unmarshal(config.specialTokensMapJSON, &tokensMap); err == nil {
+		if err := json.Unmarshal(config.SpecialTokensMapJSON, &tokensMap); err == nil {
 			if t.vocab.BOS < 0 {
 				if bosStr := extractTokenString(tokensMap["bos_token"]); bosStr != "" {
 					if id, ok := t.specialTokens[bosStr]; ok {
@@ -346,66 +452,32 @@ func extractTokenString(v interface{}) string {
 	return ""
 }
 
-// loadSpecialTokenConfigFromBytes loads special token configuration from byte slices.
-func loadSpecialTokenConfigFromBytes(t *Tokenizer, config *TokenizerConfig) {
-	applySpecialTokenConfig(t, specialTokenConfigData{
-		tokenizerConfigJSON:  config.TokenizerConfigJSON,
-		generationConfigJSON: config.GenerationConfigJSON,
-		specialTokensMapJSON: config.SpecialTokensMapJSON,
-		configJSON:           config.ConfigJSON,
-	})
+type decoderConfig struct {
+	Type     string `json:"type"`
+	Decoders []struct {
+		Type    string `json:"type"`
+		Pattern struct {
+			String string `json:"String"`
+		} `json:"pattern"`
+	} `json:"decoders"`
 }
 
-// detectSentencePiece checks if the decoder uses SentencePiece-style (▁ for spaces)
-// vs GPT-2 byte-level encoding
-func detectSentencePiece(data json.RawMessage) bool {
-	if data == nil {
-		return false
-	}
-
-	// Check for Sequence decoder with Replace step (SentencePiece style)
-	var seq struct {
-		Type     string `json:"type"`
-		Decoders []struct {
-			Type    string `json:"type"`
-			Pattern struct {
-				String string `json:"String"`
-			} `json:"pattern"`
-		} `json:"decoders"`
-	}
-	if err := json.Unmarshal(data, &seq); err == nil {
-		if seq.Type == "Sequence" {
-			for _, dec := range seq.Decoders {
-				// Look for Replace decoder that converts ▁ to space
-				if dec.Type == "Replace" && dec.Pattern.String == "▁" {
-					return true
-				}
-			}
-		}
-	}
-
-	// Check for direct ByteLevel decoder (GPT-2 style)
-	var simple struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(data, &simple); err == nil {
-		if simple.Type == "ByteLevel" {
-			return false
-		}
-	}
-
-	return false
-}
-
-// initByteTokens precomputes byte token IDs for <0xNN> fallback encoding
+// Cache input symbols and the optional <0xNN> fallback separately. A missing
+// symbol may still merge, so fallback is deferred until all merges finish.
 func initByteTokens(t *Tokenizer) {
-	for i := range t.vocab.byteTokens {
-		t.vocab.byteTokens[i] = -1
-	}
-	for b := range 256 {
-		token := fmt.Sprintf("<0x%02X>", b)
-		if id, ok := t.vocab.Reverse[token]; ok {
-			t.vocab.byteTokens[b] = id
+	const hex = "0123456789ABCDEF"
+	fallback := []byte("<0x00>")
+	for b, r := range byteToRune {
+		if t.typ == TokenizerSentencePiece {
+			r = rune(b)
 		}
+		t.vocab.byteIDs[b], _ = t.vocab.mergeID(string(r))
+
+		fallback[3], fallback[4] = hex[b>>4], hex[b&15]
+		id, ok := t.vocab.Reverse[string(fallback)]
+		if !ok {
+			id = -1
+		}
+		t.vocab.byteTokens[b] = id
 	}
 }

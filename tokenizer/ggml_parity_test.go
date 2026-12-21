@@ -4,27 +4,15 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
-	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func llama32GGMLFixturePath(tb testing.TB, file string) string {
-	tb.Helper()
-
-	_, filename, _, ok := runtime.Caller(0)
-	if !ok {
-		tb.Fatal("failed to resolve test file path")
-	}
-
-	return filepath.Join(filepath.Dir(filename), "testdata", "llama3.2", file)
-}
-
 func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 	tb.Helper()
 
-	f, err := os.Open(llama32GGMLFixturePath(tb, "encoder.json"))
+	f, err := os.Open("testdata/llama3.2/encoder.json")
 	if err != nil {
 		tb.Fatalf("failed to open encoder.json: %v", err)
 	}
@@ -49,7 +37,7 @@ func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 		}
 	}
 
-	mf, err := os.Open(llama32GGMLFixturePath(tb, "vocab.bpe"))
+	mf, err := os.Open("testdata/llama3.2/vocab.bpe")
 	if err != nil {
 		tb.Fatalf("failed to open vocab.bpe: %v", err)
 	}
@@ -115,11 +103,7 @@ func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 		tb.Fatalf("failed to marshal synthetic tokenizer.json: %v", err)
 	}
 
-	tok, err := LoadFromBytes(data)
-	if err != nil {
-		tb.Fatalf("failed to load tokenizer from fixture data: %v", err)
-	}
-	return tok
+	return loadTestTokenizer(tb, data)
 }
 
 func TestGGMLLlamaKnownEncodings(t *testing.T) {
@@ -136,7 +120,7 @@ func TestGGMLLlamaKnownEncodings(t *testing.T) {
 
 	for input, want := range cases {
 		got := tok.Encode(input, false)
-		if !equalIDs(got, want) {
+		if !slices.Equal(got, want) {
 			t.Fatalf("encode mismatch for %q:\n got:  %v\n want: %v", input, got, want)
 		}
 	}
@@ -168,7 +152,7 @@ func TestGGMLLlamaRepeatedZeros(t *testing.T) {
 	for n, want := range cases {
 		input := strings.Repeat("0", n)
 		got := tok.Encode(input, false)
-		if !equalIDs(got, want) {
+		if !slices.Equal(got, want) {
 			t.Fatalf("encode mismatch for %q:\n got:  %v\n want: %v", input, got, want)
 		}
 	}

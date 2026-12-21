@@ -2,16 +2,8 @@ package tokenizer
 
 import (
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
-)
-
-var (
-	benchmarkSinkIDs []int32
-	benchmarkSinkStr string
-	benchmarkSinkTok *Tokenizer
 )
 
 const benchmarkSentencePieceJSON = `{
@@ -44,50 +36,26 @@ const benchmarkSentencePieceJSON = `{
   "added_tokens": []
 }`
 
-func benchmarkMiniLlamaPath(tb testing.TB) string {
+func miniLlamaBytes(tb testing.TB) []byte {
 	tb.Helper()
-
-	_, filename, _, ok := runtime.Caller(0)
-	if !ok {
-		tb.Fatal("failed to resolve benchmark file path")
-	}
-
-	return filepath.Join(filepath.Dir(filename), "testdata", "mini_llama.json")
-}
-
-func benchmarkLoadMiniLlama(tb testing.TB) *Tokenizer {
-	tb.Helper()
-
-	data := benchmarkLoadMiniLlamaBytes(tb)
-	tok, err := LoadFromBytes(data)
+	data, err := os.ReadFile("testdata/mini_llama.json")
 	if err != nil {
-		tb.Fatalf("failed to load mini llama tokenizer: %v", err)
-	}
-	return tok
-}
-
-func benchmarkLoadMiniLlamaBytes(tb testing.TB) []byte {
-	tb.Helper()
-
-	data, err := os.ReadFile(benchmarkMiniLlamaPath(tb))
-	if err != nil {
-		tb.Fatalf("failed to read mini llama tokenizer: %v", err)
+		tb.Fatal(err)
 	}
 	return data
 }
 
-func benchmarkLoadFromBytes(tb testing.TB, data []byte) *Tokenizer {
+func loadTestTokenizer(tb testing.TB, data []byte) *Tokenizer {
 	tb.Helper()
-
 	tok, err := LoadFromBytes(data)
 	if err != nil {
-		tb.Fatalf("failed to load tokenizer from bytes: %v", err)
+		tb.Fatal(err)
 	}
 	return tok
 }
 
 func BenchmarkTokenizerEncodeBPE(b *testing.B) {
-	tok := benchmarkLoadMiniLlama(b)
+	tok := loadTestTokenizer(b, miniLlamaBytes(b))
 
 	inputs := []struct {
 		name string
@@ -105,22 +73,43 @@ func BenchmarkTokenizerEncodeBPE(b *testing.B) {
 		b.Run(input.name, func(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(input.text)))
-			b.ResetTimer()
+			for b.Loop() {
+				tok.Encode(input.text, false)
+			}
+		})
+	}
+}
 
-			for range b.N {
-				benchmarkSinkIDs = tok.Encode(input.text, false)
+// Exercise ranked merges with the full vocabulary, including pieces that
+// are uncommon in the small round-trip fixture.
+func BenchmarkTokenizerLlama32(b *testing.B) {
+	tok := loadLlama32FromGGMLFixture(b)
+	for _, input := range []struct{ name, text string }{
+		{"chat", "<|begin_of_text|>What's the weather in São Paulo today?<|end_of_text|>"},
+		{"code", strings.Repeat("func sum(a, b int) int {\n\treturn a + b // 1234567\n}\n", 160)},
+		{"unicode", strings.Repeat("Hello 世界!  नमस्ते, café 👋🏽\r\n", 40)},
+		{"single_piece", strings.Repeat("abc", 2048)},
+		{"whitespace", strings.Repeat(" ", 256<<10)},
+		{"digits", strings.Repeat("1", 256<<10)},
+	} {
+		b.Run(input.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(input.text)))
+			for b.Loop() {
+				tok.Encode(input.text, false)
 			}
 		})
 	}
 }
 
 func BenchmarkTokenizerDecodeBPE(b *testing.B) {
-	tok := benchmarkLoadMiniLlama(b)
+	tok := loadTestTokenizer(b, miniLlamaBytes(b))
 
 	inputs := []struct {
 		name string
 		text string
 	}{
+		{name: "single", text: " "},
 		{name: "medium", text: strings.Repeat("The quick brown fox jumps over the lazy dog. ", 16)},
 		{name: "long", text: strings.Repeat("The quick brown fox jumps over the lazy dog. ", 160)},
 	}
@@ -130,17 +119,15 @@ func BenchmarkTokenizerDecodeBPE(b *testing.B) {
 		b.Run(input.name, func(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(input.text)))
-			b.ResetTimer()
-
-			for range b.N {
-				benchmarkSinkStr = tok.Decode(ids)
+			for b.Loop() {
+				tok.Decode(ids)
 			}
 		})
 	}
 }
 
 func BenchmarkTokenizerLoadFromBytes(b *testing.B) {
-	data := benchmarkLoadMiniLlamaBytes(b)
+	data := miniLlamaBytes(b)
 
 	config := &TokenizerConfig{
 		TokenizerConfigJSON: []byte(`{
@@ -154,55 +141,45 @@ func BenchmarkTokenizerLoadFromBytes(b *testing.B) {
 	b.Run("without_config", func(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(int64(len(data)))
-		b.ResetTimer()
-
-		for range b.N {
-			tok, err := LoadFromBytes(data)
+		for b.Loop() {
+			_, err := LoadFromBytes(data)
 			if err != nil {
 				b.Fatalf("LoadFromBytes failed: %v", err)
 			}
-			benchmarkSinkTok = tok
 		}
 	})
 
 	b.Run("with_config", func(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(int64(len(data)))
-		b.ResetTimer()
-
-		for range b.N {
-			tok, err := LoadFromBytesWithConfig(data, config)
+		for b.Loop() {
+			_, err := LoadFromBytesWithConfig(data, config)
 			if err != nil {
 				b.Fatalf("LoadFromBytesWithConfig failed: %v", err)
 			}
-			benchmarkSinkTok = tok
 		}
 	})
 }
 
 func BenchmarkTokenizerEncodeSentencePiece(b *testing.B) {
-	tok := benchmarkLoadFromBytes(b, []byte(benchmarkSentencePieceJSON))
+	tok := loadTestTokenizer(b, []byte(benchmarkSentencePieceJSON))
 	text := strings.Repeat("hello world\n", 64)
 
 	b.ReportAllocs()
 	b.SetBytes(int64(len(text)))
-	b.ResetTimer()
-
-	for range b.N {
-		benchmarkSinkIDs = tok.Encode(text, false)
+	for b.Loop() {
+		tok.Encode(text, false)
 	}
 }
 
 func BenchmarkTokenizerDecodeSentencePiece(b *testing.B) {
-	tok := benchmarkLoadFromBytes(b, []byte(benchmarkSentencePieceJSON))
+	tok := loadTestTokenizer(b, []byte(benchmarkSentencePieceJSON))
 	text := strings.Repeat("hello world\n", 64)
 	ids := tok.Encode(text, false)
 
 	b.ReportAllocs()
 	b.SetBytes(int64(len(text)))
-	b.ResetTimer()
-
-	for range b.N {
-		benchmarkSinkStr = tok.Decode(ids)
+	for b.Loop() {
+		tok.Decode(ids)
 	}
 }

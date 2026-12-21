@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -54,6 +55,8 @@ func TestTekken(t *testing.T) {
 		ids  []int32
 	}{
 		{"hello", []int32{3 + 259}},
+		{strings.Repeat("hello", 32), slices.Repeat([]int32{3 + 259}, 32)},
+		{"<s>\x00é</s>", []int32{1, 3, 3 + 0xc3, 3 + 0xa9, 2}},
 		{"hell", []int32{3 + 258}},
 		{"hel", []int32{3 + 256, 3 + 'l'}},
 		{"hello hi", []int32{3 + 259, 3 + ' ', 3 + 'h', 3 + 'i'}},

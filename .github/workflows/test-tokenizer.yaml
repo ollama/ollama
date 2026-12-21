@@ -19,12 +19,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      FETCH_TOKENIZERS: '1'
+      VERIFY_TOKENIZERS: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Hugging Face tokenizer reference
+        run: python3 -m pip install tokenizers==0.22.2
       - name: Cache tokenizer data
         uses: actions/cache@v4
         with:

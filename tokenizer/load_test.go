@@ -128,6 +128,19 @@ func TestIgnoreMerges(t *testing.T) {
 	}
 }
 
+func TestInvalidTokenIDsAndMergePairs(t *testing.T) {
+	for _, data := range []string{
+		`{"model":{"type":"BPE","vocab":{"a":-1}}}`,
+		`{"model":{"type":"BPE","vocab":{}},"added_tokens":[{"id":-1,"content":"<bad>"}]}`,
+		`{"model":{"type":"BPE","vocab":{"a":0},"merges":[["a"]]}}`,
+		`{"model":{"type":"BPE","vocab":{"a":0},"merges":[["a","a","a"]]}}`,
+	} {
+		if _, err := LoadFromBytes([]byte(data)); err == nil {
+			t.Errorf("LoadFromBytes(%s) succeeded, want error", data)
+		}
+	}
+}
+
 func TestEncodeLiteral(t *testing.T) {
 	tok, err := LoadFromBytes([]byte(`{"model":{"type":"BPE","ignore_merges":true,"vocab":{"a":0,"<":1,"x":2,">":3,"y":4,"a<":5},"merges":[]},"added_tokens":[{"id":6,"content":"<x>","special":true},{"id":7,"content":"<y>","special":false}]}`))
 	if err != nil {

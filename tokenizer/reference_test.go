@@ -21,8 +21,8 @@ type tokenizerReferenceCase struct {
 
 // Default runs use installed MLX models and skip models whose tokenizer data is missing.
 // FETCH_TOKENIZERS=1 downloads missing tokenizer blobs, without model weights.
-// VERIFY_TOKENIZERS=1 also fetches missing data and selects Hugging Face tokenizers
-// in python3 instead of Go, checking the same inputs and expectations.
+// VERIFY_TOKENIZERS=1 also compares Go's IDs and decoded text directly with
+// Hugging Face tokenizers in python3, including prompts too large for fixtures.
 func TestTokenizerReference(t *testing.T) {
 	verify := os.Getenv("VERIFY_TOKENIZERS") != ""
 	if verify {
@@ -498,35 +498,31 @@ func TestTokenizerReference(t *testing.T) {
 	for _, tt := range models {
 		t.Run(tt.model, func(t *testing.T) {
 			data := loadTokenizerReference(t, tt.model)
+			tok, err := tokenizer.LoadFromBytes(data)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var modelCases []tokenizerReferenceCase
 			for _, tc := range cases {
 				modelCases = append(modelCases, tokenizerReferenceCase{tc.name, tc.input, tc.want[tt.family]})
 			}
 			modelCases = append(modelCases, tt.cases...)
-			var tok *tokenizer.Tokenizer
-			var reference [][]int32
+			fixed := len(modelCases)
+			var reference []referenceEncoding
 			if verify {
-				reference = referenceTokenIDs(t, data, modelCases)
-			} else {
-				var err error
-				tok, err = tokenizer.LoadFromBytes(data)
-				if err != nil {
-					t.Fatal(err)
-				}
+				modelCases = append(modelCases, liveReferenceCases(t, data)...)
+				reference = referenceEncodings(t, data, modelCases)
 			}
 			for i, tc := range modelCases {
 				t.Run(tc.name, func(t *testing.T) {
-					var got []int32
-					if verify {
-						got = reference[i]
-					} else {
-						got = tok.Encode(tc.input, false)
-					}
-					if tc.want == nil || !slices.Equal(got, tc.want) {
+					got := tok.Encode(tc.input, false)
+					if i < fixed && (tc.want == nil || !slices.Equal(got, tc.want)) {
 						t.Errorf("token IDs for %q:\n got: %v\nwant: %v", tc.input, got, tc.want)
-						if verify {
-							t.Logf("PYTHON OUTPUT (copy-paste as want):\n%#v", got)
-						}
+					}
+					if verify {
+						want := reference[i]
+						compareReference(t, "token", got, want.IDs)
+						compareReference(t, "decoded byte", []byte(tok.Decode(want.IDs)), []byte(want.Text))
 					}
 				})
 			}
@@ -534,31 +530,96 @@ func TestTokenizerReference(t *testing.T) {
 	}
 }
 
-func referenceTokenIDs(t *testing.T, data []byte, cases []tokenizerReferenceCase) [][]int32 {
+func liveReferenceCases(t *testing.T, data []byte) []tokenizerReferenceCase {
+	t.Helper()
+	var config struct {
+		Added []struct{ Content string } `json:"added_tokens"`
+	}
+	if err := json.Unmarshal(data, &config); err != nil {
+		t.Fatal(err)
+	}
+	var markers strings.Builder
+	for _, token := range config.Added {
+		markers.WriteString("a  " + token.Content + token.Content + "b\n")
+	}
+	return []tokenizerReferenceCase{
+		{name: "all added tokens", input: markers.String()},
+		{name: "embedded NUL", input: "a\x00中\x00b"},
+		{name: "number boundaries", input: "1234567🅱️ 1234567½ 1234567① ١٢٣٤٥٦٧_"},
+		{name: "long number", input: strings.Repeat("1", 16<<10)},
+		{name: "long whitespace", input: strings.Repeat(" ", 8193) + strings.Repeat("\n", 4095) + "end"},
+		{name: "long identifier", input: strings.Repeat("abc", 8192)},
+		{name: "long combining run", input: "a" + strings.Repeat("\u0301", 31)},
+		{name: "canonical order", input: "a" + strings.Repeat("\u0315\u0300", 20)},
+		{name: "literal joiner", input: "e\u0301\u034f" + strings.Repeat("\u0344", 60)},
+		{name: "long mixed", input: strings.Repeat("func sum(a, b int) int {\n\treturn a + b // 1234567 世界 café 👋🏽\r\n}\n", 1000)},
+		{name: "270KB", input: strings.Repeat("The quick brown fox jumps over the lazy dog. ", 6000)},
+	}
+}
+
+// Report the first difference without printing an entire long prompt.
+func compareReference[T comparable](t testing.TB, unit string, got, want []T) {
+	t.Helper()
+	i := 0
+	for i < min(len(got), len(want)) && got[i] == want[i] {
+		i++
+	}
+	if i != len(got) || i != len(want) {
+		t.Errorf("first difference at %s %d: got %v (length %d), reference %v (length %d)",
+			unit, i, got[i:min(i+8, len(got))], len(got), want[i:min(i+8, len(want))], len(want))
+	}
+}
+
+type referenceEncoding struct {
+	IDs  []int32 `json:"ids"`
+	Text string  `json:"text"`
+}
+
+func referenceEncodings(t *testing.T, data []byte, cases []tokenizerReferenceCase) []referenceEncoding {
+	t.Helper()
+	inputs := make([]string, len(cases))
+	for i, tc := range cases {
+		inputs[i] = tc.input
+	}
+	const script = `
+encodings = []
+for text in json.load(sys.stdin):
+    ids = encode(text)
+    encodings.append({"ids": ids, "text": tokenizer.decode(ids, skip_special_tokens=False)})
+print(json.dumps({"version": tokenizers.__version__, "encodings": encodings}))
+`
+	var result struct {
+		Version   string              `json:"version"`
+		Encodings []referenceEncoding `json:"encodings"`
+	}
+	runReference(t, data, huggingFaceSetup+script, inputs, &result)
+	if len(result.Encodings) != len(cases) {
+		t.Fatalf("Python returned %d results, want %d", len(result.Encodings), len(cases))
+	}
+	t.Logf("Python reference: tokenizers %s", result.Version)
+	return result.Encodings
+}
+
+// Match Encode(text, false) in both parity tests and benchmarks.
+const huggingFaceSetup = `
+import json, sys, tokenizers
+tokenizer = tokenizers.Tokenizer.from_file(sys.argv[1])
+tokenizer.no_padding()
+tokenizer.no_truncation()
+def encode(text):
+    return tokenizer.encode(text, add_special_tokens=False).ids
+`
+
+func runReference(t testing.TB, data []byte, script string, input, result any) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "tokenizer.json")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	inputs := make([]string, len(cases))
-	for i, tc := range cases {
-		inputs[i] = tc.input
-	}
-	payload, err := json.Marshal(inputs)
+	payload, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Match Encode(text, false): no padding, truncation, or automatic special tokens.
-	const script = `
-import json, sys, tokenizers
-tokenizer = tokenizers.Tokenizer.from_file(sys.argv[1])
-tokenizer.no_padding()
-tokenizer.no_truncation()
-inputs = json.load(sys.stdin)
-print(json.dumps({"version": tokenizers.__version__, "ids": [
-    tokenizer.encode(text, add_special_tokens=False).ids for text in inputs
-]}))
-`
 	cmd := exec.CommandContext(t.Context(), "python3", "-c", script, path)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr strings.Builder
@@ -567,16 +628,7 @@ print(json.dumps({"version": tokenizers.__version__, "ids": [
 	if err != nil {
 		t.Fatalf("Python tokenizer reference failed: %v\n%s", err, stderr.String())
 	}
-	var result struct {
-		Version string    `json:"version"`
-		IDs     [][]int32 `json:"ids"`
-	}
-	if err := json.Unmarshal(output, &result); err != nil {
+	if err := json.Unmarshal(output, result); err != nil {
 		t.Fatalf("decode Python reference: %v", err)
 	}
-	if len(result.IDs) != len(cases) {
-		t.Fatalf("Python returned %d results, want %d", len(result.IDs), len(cases))
-	}
-	t.Logf("Python reference: tokenizers %s", result.Version)
-	return result.IDs
 }

@@ -33,10 +33,9 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 			BOS:     -1,
 			PAD:     -1,
 		},
-		pretokenizer:    []pretokenizer{split},
-		ignoreMerges:    true,
-		nativeRankCount: len(lines),
-		specialTokens:   make(map[string]int32, reserved),
+		pretokenizer:  []pretokenizer{split},
+		ignoreMerges:  true,
+		specialTokens: make(map[string]int32, reserved),
 	}
 
 	for i, line := range lines {
@@ -60,7 +59,7 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 		if _, exists := t.vocab.Reverse[value]; exists {
 			return nil, fmt.Errorf("duplicate tiktoken token at line %d", i+1)
 		}
-		t.vocab.Values[rank] = value
+		t.vocab.Values[rank] = string(raw)
 		t.vocab.Reverse[value] = int32(rank)
 	}
 	for b, r := range byteToRune {
@@ -94,44 +93,31 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 		t.specialTokens[value] = int32(id)
 		t.specialTokenMatcher.add(value, value)
 	}
-	// Every valid split has the rank of its joined token. Build the pairs
-	// once so native ranks use the same merge loop as other BPE tokenizers.
-	t.vocab.Merges = make(map[string]int, len(lines))
-	for rank, value := range t.vocab.Values[:len(lines)] {
+	t.compileRankMerges()
+	initByteTokens(t)
+	applySpecialTokenConfig(t, config)
+	return t, nil
+}
+
+// Native rank files assign every valid split the rank of the joined
+// token. Reverse contains only mergeable tokens in the byte alphabet.
+// Values holds the raw bytes for Decode, leaving special tokens literal.
+func (t *Tokenizer) compileRankMerges() {
+	v := t.vocab
+	v.mergeRules = make(map[[2]int32]bpeMerge, len(v.Reverse))
+	for value, id := range v.Reverse {
+		t.maxTokenBytes = max(t.maxTokenBytes, len(value))
 		for split := range value {
 			if split == 0 {
 				continue
 			}
-			left, right := value[:split], value[split:]
-			if _, ok := t.vocab.Reverse[left]; !ok {
+			left, ok := v.Reverse[value[:split]]
+			if !ok {
 				continue
 			}
-			if _, ok := t.vocab.Reverse[right]; ok {
-				t.vocab.Merges[left+" "+right] = rank
+			if right, ok := v.Reverse[value[split:]]; ok {
+				v.mergeRules[[2]int32{left, right}] = bpeMerge{rank: id, id: id}
 			}
 		}
 	}
-	initByteTokens(t)
-	loadSpecialTokenConfigFromBytes(t, config)
-	return t, nil
-}
-
-func (t *Tokenizer) decodeTiktoken(ids []int32) string {
-	var text strings.Builder
-	for _, id := range ids {
-		if id < 0 || int(id) >= len(t.vocab.Values) {
-			continue
-		}
-		token := t.vocab.Values[id]
-		if int(id) < t.nativeRankOffset || int(id) >= t.nativeRankOffset+t.nativeRankCount {
-			text.WriteString(token)
-			continue
-		}
-		for _, value := range token {
-			if b, ok := decodeByteLevelRune(value); ok {
-				text.WriteByte(b)
-			}
-		}
-	}
-	return text.String()
 }
