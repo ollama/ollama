@@ -3655,37 +3655,32 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		return req.Messages, nil
 	}
 
-	independent := func() bool {
-		return m != nil && template.JinjaHasIndependentMessages(m.metadata.String("tokenizer.chat_template"))
-	}
-	measure := func(i int) (int, error) {
-		renderReq := req
+	// The runner owns the template. A shorter history can trigger a longer
+	// header, so check each cut in order and keep the first fit.
+	renderReq := req
+	for i := range req.Messages {
 		renderReq.Messages = chatMessagesFrom(req.Messages, i)
 		prompt, err := r.ApplyChatTemplate(ctx, renderReq)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		tokens, err := r.Tokenize(ctx, prompt)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 
 		ctxLen := len(tokens)
 		if m != nil && m.ProjectorPaths != nil {
 			ctxLen += imageNumTokens * countChatImages(renderReq.Messages)
 		}
-		return ctxLen, nil
+		if ctxLen <= opts.NumCtx {
+			break
+		}
 	}
-
-	start, err := chatHistoryStart(req.Messages, req.Tools, opts.NumCtx, independent, measure)
-	if err != nil {
-		return nil, err
-	}
-	kept := chatMessagesFrom(req.Messages, start)
-	if dropped := len(req.Messages) - len(kept); dropped > 0 {
+	if dropped := len(req.Messages) - len(renderReq.Messages); dropped > 0 {
 		slog.Debug("truncating native chat messages which exceed context length", "truncated", dropped)
 	}
-	return kept, nil
+	return renderReq.Messages, nil
 }
 
 func countChatImages(msgs []api.Message) int {

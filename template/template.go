@@ -27,6 +27,18 @@ var indexBytes []byte
 //go:embed *.json
 var templatesFS embed.FS
 
+//go:embed chatml.gotmpl
+var chatML string
+
+//go:embed llama3-instruct.gotmpl
+var llama3Instruct string
+
+// Match the normalized line endings used by templatesOnce.
+var independentGoTemplates = []string{
+	strings.ReplaceAll(chatML, "\r\n", "\n"),
+	strings.ReplaceAll(llama3Instruct, "\r\n", "\n"),
+}
+
 var templatesOnce = sync.OnceValues(func() ([]*named, error) {
 	var templates []*named
 	if err := json.Unmarshal(indexBytes, &templates); err != nil {
@@ -60,10 +72,6 @@ type named struct {
 	Template string `json:"template"`
 	Bytes    []byte
 
-	// In both the Jinja template and its Go equivalent, removing a plain
-	// text turn and its delimiters leaves the rest of the prompt unchanged.
-	IndependentMessages bool `json:"independent_messages,omitempty"`
-
 	Parameters *struct {
 		Stop []string `json:"stop"`
 	}
@@ -73,31 +81,10 @@ func (t named) Reader() io.Reader {
 	return bytes.NewReader(t.Bytes)
 }
 
-// JinjaHasIndependentMessages requires an exact match. Named's approximate
-// match could overlook a conditional prefix that changes during truncation.
-func JinjaHasIndependentMessages(jinja string) bool {
-	templates, _ := templatesOnce()
-	for _, t := range templates {
-		if t.IndependentMessages && t.Template == jinja {
-			return true
-		}
-	}
-	return false
-}
-
-// HasIndependentMessages reports whether this is a built-in Go template
-// with independent frames for alternating, plain text messages.
+// HasIndependentMessages requires an exact match with a Go template that
+// frames each plain text message independently. Edits can add conditional headers.
 func (t *Template) HasIndependentMessages() bool {
-	if t == nil {
-		return false
-	}
-	templates, _ := templatesOnce()
-	for _, known := range templates {
-		if known.IndependentMessages && t.raw == string(known.Bytes) {
-			return true
-		}
-	}
-	return false
+	return t != nil && slices.Contains(independentGoTemplates, t.raw)
 }
 
 func Named(s string) (*named, error) {

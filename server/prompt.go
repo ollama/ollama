@@ -40,9 +40,12 @@ func chatMessagesFrom(msgs []api.Message, start int) []api.Message {
 	return append(system, msgs[start:]...)
 }
 
-// plainChat restricts the fast path to alternating text turns with an
-// optional leading system message and a final user query.
-func plainChat(msgs []api.Message) bool {
+// canBisectChat requires a known Go renderer and alternating text turns
+// with an optional leading system message and a final user query.
+func canBisectChat(m *Model, msgs []api.Message, tools []api.Tool) bool {
+	if len(tools) > 0 || len(msgs) < 3 || msgs[len(msgs)-1].Role != "user" {
+		return false
+	}
 	for i, msg := range msgs {
 		if len(msg.Images) > 0 || len(msg.ToolCalls) > 0 || msg.Thinking != "" || msg.ToolName != "" || msg.ToolCallID != "" {
 			return false
@@ -57,14 +60,24 @@ func plainChat(msgs []api.Message) bool {
 			return false
 		}
 	}
-	return len(msgs) > 0 && msgs[len(msgs)-1].Role == "user"
+	switch m.Config.Renderer {
+	case "":
+		return m.Template.HasIndependentMessages()
+	case "qwen3.5", "tev1":
+		// An embedded tool response can shift the last query and
+		// change which assistant turns include reasoning blocks.
+		last := strings.TrimSpace(msgs[len(msgs)-1].Content)
+		return !strings.HasPrefix(last, "<tool_response>")
+	default:
+		return false
+	}
 }
 
 // chatHistoryStart finds the earliest fitting suffix, always keeping the
 // last message. Only binary search when removing a turn cannot make the
 // rendered prompt longer. Arbitrary templates can add conditional headers,
 // so they need to try every cut in order.
-func chatHistoryStart(msgs []api.Message, tools []api.Tool, limit int, independent func() bool, measure func(int) (int, error)) (int, error) {
+func chatHistoryStart(m *Model, msgs []api.Message, tools []api.Tool, limit int, measure func(int) (int, error)) (int, error) {
 	total, err := measure(0)
 	if err != nil || total <= limit || len(msgs) == 1 {
 		return 0, err
@@ -72,7 +85,7 @@ func chatHistoryStart(msgs []api.Message, tools []api.Tool, limit int, independe
 
 	lo, hi := 1, len(msgs)-1
 	probe := lo
-	bisect := limit > 0 && len(msgs) > 2 && len(tools) == 0 && plainChat(msgs) && independent()
+	bisect := limit > 0 && canBisectChat(m, msgs, tools)
 	if bisect {
 		turns := len(msgs)
 		if msgs[0].Role == "system" {
@@ -117,19 +130,6 @@ const imageNumTokens = 768
 func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, _ error) {
 	currMsgIdx := 0
 	if truncate && len(msgs) > 0 {
-		independent := func() bool {
-			switch m.Config.Renderer {
-			case "":
-				return m.Template.HasIndependentMessages()
-			case "qwen3.5", "tev1":
-				// An embedded tool response can shift the last query and
-				// change which assistant turns include reasoning blocks.
-				last := strings.TrimSpace(msgs[len(msgs)-1].Content)
-				return !strings.HasPrefix(last, "<tool_response>")
-			default:
-				return false
-			}
-		}
 		var dropped int
 		measure := func(i int) (int, error) {
 			candidate := chatMessagesFrom(msgs, i)
@@ -153,7 +153,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 			return ctxLen, nil
 		}
 		var err error
-		currMsgIdx, err = chatHistoryStart(msgs, tools, opts.NumCtx, independent, measure)
+		currMsgIdx, err = chatHistoryStart(m, msgs, tools, opts.NumCtx, measure)
 		if err != nil {
 			return "", nil, nil, err
 		}
