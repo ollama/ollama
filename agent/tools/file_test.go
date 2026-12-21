@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -914,6 +915,27 @@ func TestReadEndOnly(t *testing.T) {
 	}
 	if result.Content != "one\ntwo\n" {
 		t.Fatalf("content = %q", result.Content)
+	}
+}
+
+type cancelOnRead struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelOnRead) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.cancel()
+	return n, err
+}
+
+func TestReadSelectionCanceledWhileSkippingLongLine(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	src := strings.NewReader(strings.Repeat("x", maxReadBytes+1) + "\ntarget\n")
+	got, err := readLineSelection(ctx, cancelOnRead{src, cancel}, readSelection{start: 2, end: 2})
+	if !errors.Is(err, context.Canceled) || got != "" || src.Len() == 0 {
+		t.Fatalf("read returned %q, %v with %d bytes left, want cancellation before EOF", got, err, src.Len())
 	}
 }
 

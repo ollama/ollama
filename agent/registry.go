@@ -10,8 +10,10 @@ import (
 )
 
 type ToolContext struct {
-	Output     func(string)
-	WorkingDir string
+	Output func(string)
+	// OutputLimit estimates how many characters can fit in the next request.
+	OutputLimit int
+	WorkingDir  string
 	// Only attach image data when the active model accepts it.
 	SupportsImages bool
 	ToolCallID     string

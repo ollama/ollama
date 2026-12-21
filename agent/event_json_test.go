@@ -24,6 +24,8 @@ func TestEventWireFormat(t *testing.T) {
 		{"compacted", `"content":"summary"`, &Compacted{Content: "summary"}},
 		{"compacted", `"content":"summary","beforeTokens":5000,"afterTokens":800,"keptTurns":2`, &Compacted{Content: "summary", CompactionStats: CompactionStats{BeforeTokens: 5000, AfterTokens: 800, KeptTurns: 2}}},
 		{"compaction_skipped", `"content":"short chat"`, &CompactionSkipped{Content: "short chat"}},
+		{"verification_started", "", &VerificationStarted{}},
+		{"verification_complete", "", &VerificationComplete{}},
 		{"run_finished", `"status":"canceled"`, &RunFinished{Status: RunStatusCanceled}},
 		{"error", `"error":"disconnected"`, &RunError{Error: "disconnected"}},
 		{"metrics", "", &MetricsEvent{}},

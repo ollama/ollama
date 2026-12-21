@@ -43,6 +43,7 @@ const (
 
 type liveResponse struct {
 	activity         *modelActivity
+	verifying        bool
 	status, output   string
 	tool             *agent.ToolStarted
 	thinking, answer string
@@ -214,8 +215,17 @@ func (m *transcript) flush(s State, l layout) tea.Cmd {
 
 func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 	switch data := e.Payload.(type) {
+	case *agent.VerificationStarted:
+		m.live.verifying = true
+		m.live.status = "Verifying…"
+		return m.flush(s, l)
+	case *agent.VerificationComplete:
+		m.live.status = ""
+		return tea.Sequence(m.flush(s, l), m.printBlock(l, chatMetaStyle.Render("✓ Verification complete")))
 	case *agent.ThinkingDelta:
-		m.live.status = "Thinking…"
+		if !m.live.verifying {
+			m.live.status = "Thinking…"
+		}
 		if a := m.live.activity; a != nil {
 			a.runes += utf8.RuneCountInString(data.Thinking)
 		}

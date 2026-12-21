@@ -26,10 +26,12 @@ func (a *modelActivity) tick(delay time.Duration) tea.Cmd {
 	return tea.Tick(delay, func(at time.Time) tea.Msg { return activityTick{a, at} })
 }
 
-func (a *modelActivity) line(width int) string {
+func (a *modelActivity) line(width int, verifying bool) string {
 	frame := launch.SpinnerFrames[int(a.elapsed/activityInterval)%len(launch.SpinnerFrames)]
 	label := "Waiting for model…"
-	if a.runes > 0 {
+	if verifying {
+		label = "Verifying…"
+	} else if a.runes > 0 {
 		label = "Thinking…"
 	}
 	title := frame + " " + label

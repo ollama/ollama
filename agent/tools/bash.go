@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"sync"
@@ -15,12 +16,15 @@ import (
 )
 
 const (
-	bashTimeout        = 3 * time.Minute
+	defaultBashTimeout = 3 * time.Minute
+	maxBashTimeout     = 15 * time.Minute
 	bashWaitDelay      = 1 * time.Second
 	maxBashOutputBytes = 60_000
 )
 
-type Bash struct{}
+type Bash struct {
+	Outputs *ShellOutputs
+}
 
 func (b *Bash) Name() string {
 	return shellToolName()
@@ -35,6 +39,10 @@ func (b *Bash) Schema() api.ToolFunction {
 	props.Set("command", api.ToolProperty{
 		Type:        api.PropertyType{"string"},
 		Description: shellCommandDescription(),
+	})
+	props.Set("timeout", api.ToolProperty{
+		Type:        api.PropertyType{"integer"},
+		Description: fmt.Sprintf("Time limit in seconds (1–%d, default %d). Increase for long builds and tests.", maxBashTimeout/time.Second, defaultBashTimeout/time.Second),
 	})
 	return api.ToolFunction{
 		Name:        b.Name(),
@@ -51,19 +59,37 @@ func (b *Bash) RequiresApproval(map[string]any, string) bool {
 	return true
 }
 
-// ApprovalScopeIn keys grants to the trimmed command and canonical working directory.
+func bashTimeout(args map[string]any) (time.Duration, error) {
+	if _, ok := args["timeout"]; !ok {
+		return defaultBashTimeout, nil
+	}
+	seconds, _, err := agent.OptionalIntArg(args, "timeout")
+	if err != nil || seconds < 1 || seconds > int(maxBashTimeout/time.Second) {
+		return 0, fmt.Errorf("timeout must be a whole number of seconds from 1 to %d", maxBashTimeout/time.Second)
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
 func (b *Bash) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	name := b.Name()
 	command, _ := args["command"].(string)
 	command = strings.TrimSpace(command)
-	if command == "" {
+	if command == "" || strings.ContainsRune(command, '\x00') {
 		return ""
 	}
 	wd, err := workingDirAbs(workingDir)
 	if err != nil {
 		return ""
 	}
-	return name + "\x00" + wd + "\x00" + command
+	timeout, err := bashTimeout(args)
+	if err != nil {
+		return ""
+	}
+	scope := name + "\x00" + wd + "\x00" + command
+	if timeout != defaultBashTimeout {
+		scope += "\x00" + timeout.String()
+	}
+	return scope
 }
 
 func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
@@ -74,10 +100,14 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if err := rejectUnsafeShellCommand(command); err != nil {
 		return agent.ToolResult{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, bashTimeout)
+	timeout, err := bashTimeout(args)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := newBashCommand(ctx, command)
+	cmd := newBashCommand(commandCtx, command)
 	cmd.WaitDelay = bashWaitDelay
 	cmd.Cancel = func() error {
 		return killBashCommand(cmd)
@@ -96,9 +126,18 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	log := shellLog{outputs: b.Outputs, threshold: maxBashOutputBytes}
+	if b.Outputs != nil {
+		if toolCtx.OutputLimit > 0 {
+			log.threshold = min(log.threshold, toolCtx.OutputLimit)
+		}
+		cmd.Stdout = io.MultiWriter(&log, &stdout)
+		cmd.Stderr = io.MultiWriter(&log, &stderr)
+	}
 
 	err = runBashCommand(cmd)
 	var sb strings.Builder
+	sb.WriteString(log.finish().notice())
 	if stdout.Len() > 0 {
 		sb.WriteString(stdout.String("stdout"))
 	}
@@ -115,10 +154,10 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		case errors.Is(err, exec.ErrWaitDelay):
 			_ = killBashCommand(cmd)
 			err = fmt.Errorf("command output pipes did not close after %s: %w", bashWaitDelay, err)
-		case ctx.Err() == context.DeadlineExceeded:
-			err = fmt.Errorf("command timed out: %w", ctx.Err())
 		case ctx.Err() != nil:
 			err = ctx.Err()
+		case commandCtx.Err() == context.DeadlineExceeded:
+			err = fmt.Errorf("command timed out after %s: %w", timeout, commandCtx.Err())
 		}
 		return agent.ToolResult{Content: sb.String()}, err
 	}
@@ -329,26 +368,23 @@ type boundedOutput struct {
 }
 
 func (b *boundedOutput) Write(p []byte) (int, error) {
-	if b.Limit <= 0 {
-		b.omitted += len(p)
-		return len(p), nil
+	n := len(p)
+	if keep := min(n, b.Limit-len(b.buf)); keep > 0 {
+		if b.emit != nil {
+			b.emit(string(p[:keep]))
+		}
+		b.buf = append(b.buf, p[:keep]...)
+		p = p[keep:]
 	}
-	remaining := b.Limit - len(b.buf)
-	if remaining <= 0 {
-		b.omitted += len(p)
-		return len(p), nil
+	// Once full, the last quarter is a ring of the most recent bytes.
+	tail := b.buf[len(b.buf)-len(b.buf)/4:]
+	for len(p) > 0 && len(tail) > 0 {
+		written := copy(tail[b.omitted%len(tail):], p)
+		b.omitted += written
+		p = p[written:]
 	}
-	if b.emit != nil {
-		b.emit(string(p[:min(len(p), remaining)]))
-	}
-	if len(p) <= remaining {
-		b.buf = append(b.buf, p...)
-		return len(p), nil
-	}
-	writeLen := utf8SafePrefixLen(p[:remaining])
-	b.buf = append(b.buf, p[:writeLen]...)
-	b.omitted += len(p) - writeLen
-	return len(p), nil
+	b.omitted += len(p)
+	return n, nil
 }
 
 func (b *boundedOutput) Len() int {
@@ -356,13 +392,25 @@ func (b *boundedOutput) Len() int {
 }
 
 func (b *boundedOutput) String(label string) string {
-	safeLen := utf8SafePrefixLen(b.buf)
-	content := string(b.buf[:safeLen])
-	omitted := b.omitted + len(b.buf) - safeLen
-	if omitted == 0 {
-		return content
+	head := b.buf
+	var tail []byte
+	if b.omitted > 0 && len(head) >= 4 {
+		head = head[:len(head)-len(head)/4]
+		ring := b.buf[len(head):]
+		start := b.omitted % len(ring)
+		tail = append(tail, ring[start:]...)
+		tail = append(tail, ring[:start]...)
+		for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+			tail = tail[1:]
+		}
+		tail = tail[:utf8SafePrefixLen(tail)]
 	}
-	return content + agent.TruncMarker(label, safeLen, 0, omitted, false, "")
+	head = head[:utf8SafePrefixLen(head)]
+	omitted := b.Len() - len(head) - len(tail)
+	if omitted == 0 {
+		return string(head)
+	}
+	return string(head) + agent.TruncMarker(label, len(head), len(tail), omitted, len(tail) > 0, "") + string(tail)
 }
 
 func utf8SafePrefixLen(p []byte) int {

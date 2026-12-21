@@ -61,6 +61,10 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 		payload = &Compacted{}
 	case EventCompactionSkipped:
 		payload = &CompactionSkipped{}
+	case EventVerificationStarted:
+		payload = &VerificationStarted{}
+	case EventVerificationComplete:
+		payload = &VerificationComplete{}
 	case EventRunFinished:
 		payload = &RunFinished{}
 	case EventError:

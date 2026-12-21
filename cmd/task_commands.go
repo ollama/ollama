@@ -244,6 +244,7 @@ func (t *taskSession) commandSave(ctx context.Context, _, arg string) (reply cha
 
 func (t *taskSession) commandClear(context.Context, string, string) (reply chatui.Result, err error) {
 	t.approvals.ClearScopes()
+	t.outputs.Clear()
 	t.conversation = taskConversation{}
 	reply.Action = chatui.Clear{}
 	return reply, err

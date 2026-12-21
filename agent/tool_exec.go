@@ -228,9 +228,16 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 	})); err != nil {
 		return err
 	}
-	result, err := s.Tools.Execute(ctx, ToolContext{Output: func(chunk string) {
-		_ = s.emit(b.meta.event(&ToolOutput{ToolCallID: plan.call.ID, ToolName: plan.toolName, Content: chunk}))
-	}, WorkingDir: plan.workingDir, SupportsImages: s.SupportsImages, ToolCallID: plan.call.ID}, plan.call)
+	b.result.executed++
+	result, err := s.Tools.Execute(ctx, ToolContext{
+		WorkingDir:     plan.workingDir,
+		SupportsImages: s.SupportsImages,
+		ToolCallID:     plan.call.ID,
+		OutputLimit:    b.budget.previewLimit(plan.toolName, plan.call.ID, b.baseTokens),
+		Output: func(chunk string) {
+			_ = s.emit(b.meta.event(&ToolOutput{ToolCallID: plan.call.ID, ToolName: plan.toolName, Content: chunk}))
+		},
+	}, plan.call)
 	if err != nil {
 		return b.settle(ctx, plan, toolFailed(err, result.Content))
 	}

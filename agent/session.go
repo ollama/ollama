@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ type ChatClient interface {
 
 type Session struct {
 	Client           ChatClient
+	ReportRequest    func(context.Context, api.ChatRequest) error
 	EventSinks       []EventSink
 	Tools            *Registry
 	Skills           *SkillCatalog
@@ -44,6 +46,7 @@ type RunOptions struct {
 	Options      map[string]any
 	Think        *api.ThinkValue
 	KeepAlive    *api.Duration
+	AutoVerify   bool
 	// SkillName injects a skill call and result before the first model request.
 	SkillName string
 	// MaxToolRounds defaults to a local limit or unlimited cloud rounds. Negative values disable the limit.
@@ -58,6 +61,8 @@ type RunResult struct {
 }
 
 const (
+	autoVerifyMinCalls                = 5
+	promptReserveTokens               = 128
 	defaultMaxToolRounds              = 300
 	maxToolResultRunes                = 60000
 	smallContextToolResultRunes       = 6000
@@ -75,6 +80,7 @@ type toolOutputOverflow struct {
 }
 
 type toolBatchResult struct {
+	executed  int
 	messages  []api.Message
 	stop      toolExecutionStop
 	overflows []toolOutputOverflow
@@ -122,6 +128,8 @@ type run struct {
 	modelRetries           int
 	recoveredContext       bool
 	toolRounds             int
+	executedTools          int
+	verifyAt               int // Insert one reminder here on the wire while verifying. Zero before the first answer.
 	maxToolRounds          int
 	compactionSkipNotified bool
 
@@ -278,11 +286,39 @@ func (s *Session) PromptBudget(opts RunOptions) PromptBudget {
 	return NewPromptBudget(s.Compactor.ContextWindowTokens(opts.Options), ResolveCompactionThreshold(s.Compactor.Threshold()), opts.SystemPrompt, s.availableTools(), opts.Format)
 }
 
+func (r *run) withVerificationReminder(at int) []api.Message {
+	return slices.Insert(slices.Clip(r.messages), at, api.Message{Role: "user", Content: verificationReminder})
+}
+
+func (r *run) modelRequest(ctx context.Context) (*api.ChatRequest, error) {
+	messages := r.messages
+	if r.verifyAt > 0 {
+		messages = r.withVerificationReminder(r.verifyAt)
+	}
+	req := r.session.ChatRequest(r.opts, messages)
+	if report := r.session.ReportRequest; report != nil {
+		preview := req
+		if r.verifyAt > 0 {
+			// ChatRequest can prepend the model's system prompt.
+			i := r.verifyAt + len(req.Messages) - len(messages)
+			preview.Messages = slices.Delete(slices.Clone(req.Messages), i, i+1)
+		}
+		if err := report(ctx, preview); err != nil {
+			return nil, err
+		}
+	}
+	return &req, nil
+}
+
 func (r *run) runModelStep(ctx context.Context) error {
 	opts := r.opts
 	meta := newEventMetadata(r.runID, opts)
-
-	assistant, pendingToolCalls, canceled, err := r.session.chatRound(ctx, r.runID, opts, r.messages, &r.latest)
+	req, err := r.modelRequest(ctx)
+	if err != nil {
+		return err
+	}
+	var latest api.ChatResponse
+	assistant, pendingToolCalls, canceled, err := r.chatRound(ctx, meta, req, &latest)
 	if err != nil {
 		var statusErr api.StatusError
 		switch {
@@ -312,6 +348,7 @@ func (r *run) runModelStep(ctx context.Context) error {
 	}
 	r.consecutiveModelErrors = 0
 	r.modelRetries = 0
+	r.latest = latest
 	r.assistant = assistant
 	r.pendingToolCalls = pendingToolCalls
 	r.canceled = canceled
@@ -389,6 +426,7 @@ func (r *run) runToolStep(ctx context.Context) error {
 	}
 
 	r.messages = append(r.messages, batch.messages...)
+	r.executedTools += batch.executed
 	r.toolBatch = &batch
 	r.phase = runPhaseCompact
 	return nil
@@ -400,12 +438,16 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 	var err error
 
 	var compactedMessages []api.Message
+	var compacted bool
 	if r.toolBatch != nil && len(r.toolBatch.overflows) > 0 {
-		compactedMessages, _, r.compactionSkipNotified, err = r.session.compactForToolOutputOverflow(ctx, r.runID, opts, r.budget, r.messages, r.latest, r.assistant, r.toolBatch.messages, r.toolBatch.overflows, r.compactionSkipNotified)
+		compactedMessages, compacted, r.compactionSkipNotified, err = r.session.compactForToolOutputOverflow(ctx, r.runID, opts, r.budget, r.messages, r.latest, r.assistant, r.toolBatch.messages, r.toolBatch.overflows, r.compactionSkipNotified)
 	} else {
-		compactedMessages, _, r.compactionSkipNotified, err = r.session.maybeCompact(ctx, r.runID, opts, r.budget, r.messages, r.latest, r.compactionSkipNotified)
+		compactedMessages, compacted, r.compactionSkipNotified, err = r.session.maybeCompact(ctx, r.runID, opts, r.budget, r.messages, r.latest, r.compactionSkipNotified)
 	}
 	r.messages = compactedMessages
+	if compacted && r.verifyAt > 0 {
+		r.verifyAt = len(r.messages)
+	}
 	if err != nil {
 		r.session.emit(meta.event(&RunError{Error: err.Error()}))
 		r.finishError(err)
@@ -416,6 +458,14 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 		if r.canceled {
 			r.finishCanceled()
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if r.shouldVerify() {
+			r.verifyAt = len(r.messages)
+			r.phase = runPhaseModel
+			return r.session.emit(meta.event(&VerificationStarted{}))
 		}
 		r.finishDone()
 		return nil
@@ -436,6 +486,20 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 	return nil
 }
 
+func (r *run) shouldVerify() bool {
+	if !r.opts.AutoVerify || r.verifyAt > 0 || r.executedTools < autoVerifyMinCalls || len(r.deniedTools) != 0 {
+		return false
+	}
+	if len(r.messages) == 0 || !completedResponse(r.latest) || strings.TrimSpace(r.assistant.Content) == "" {
+		return false
+	}
+	if r.maxToolRounds >= 0 && r.toolRounds >= r.maxToolRounds {
+		return false
+	}
+	window := r.budget.ContextWindow()
+	return window == 0 || r.budget.Estimate(r.withVerificationReminder(len(r.messages)))+promptReserveTokens < window
+}
+
 func (r *run) finishRun(ctx context.Context) (*RunResult, error) {
 	result := &RunResult{Status: r.finish.status, Messages: r.messages, Latest: r.latest, WorkingDir: r.session.WorkingDir}
 	if r.finish.status != "" {
@@ -453,7 +517,7 @@ func (r *run) finishRun(ctx context.Context) (*RunResult, error) {
 	return result, r.finish.err
 }
 
-// ChatRequest also builds the TUI preview so it shows the same prompt the model receives.
+// ChatRequest builds conversational requests and the TUI's idle preview.
 func (s *Session) ChatRequest(opts RunOptions, messages []api.Message) api.ChatRequest {
 	var tools api.Tools
 	if !s.DisableTools && opts.Format == "" {
@@ -466,7 +530,7 @@ func (s *Session) ChatRequest(opts RunOptions, messages []api.Message) api.ChatR
 		req.Shift = &reject
 		budget := s.PromptBudget(opts)
 		if size := budget.ContextWindow(); size > 0 && size <= 32768 && !hasExplicitOutputLimit(opts.Options) {
-			remaining := size - budget.Estimate(messages) - 128
+			remaining := size - budget.Estimate(messages) - promptReserveTokens
 			if remaining > 0 {
 				req.Options = maps.Clone(opts.Options)
 				if req.Options == nil {
@@ -480,14 +544,18 @@ func (s *Session) ChatRequest(opts RunOptions, messages []api.Message) api.ChatR
 	return req
 }
 
-func (s *Session) chatRound(ctx context.Context, runID string, opts RunOptions, messages []api.Message, latest *api.ChatResponse) (api.Message, []api.ToolCall, bool, error) {
-	meta := newEventMetadata(runID, opts)
-	req := s.ChatRequest(opts, messages)
+func completedResponse(resp api.ChatResponse) bool {
+	return resp.Done && (resp.DoneReason == "" || resp.DoneReason == "stop")
+}
+
+func (r *run) chatRound(ctx context.Context, meta EventMetadata, req *api.ChatRequest, latest *api.ChatResponse) (api.Message, []api.ToolCall, bool, error) {
+	s := r.session
+	possibleAck := r.verifyAt > 0
 	assistant := api.Message{Role: "assistant"}
 	var thinking, content strings.Builder
 	var pendingToolCalls []api.ToolCall
 
-	err := s.Client.Chat(ctx, &req, func(response api.ChatResponse) error {
+	err := s.Client.Chat(ctx, req, func(response api.ChatResponse) error {
 		if response.Message.Role != "" {
 			assistant.Role = response.Message.Role
 		}
@@ -504,10 +572,19 @@ func (s *Session) chatRound(ctx context.Context, runID string, opts RunOptions, 
 			}
 		}
 
-		if response.Message.Content != "" {
-			content.WriteString(response.Message.Content)
-			if err := s.emit(meta.event(&MessageDelta{Content: response.Message.Content})); err != nil {
-				return err
+		if response.Message.Content != "" || len(response.Message.ToolCalls) > 0 {
+			text := response.Message.Content
+			content.WriteString(text)
+			// Hold only a possible acknowledgement. Stream corrections immediately.
+			if possibleAck {
+				text = content.String()
+				possibleAck = len(response.Message.ToolCalls) == 0 && len(text) <= len(verificationAck)+8 &&
+					strings.HasPrefix(verificationAck, strings.TrimSpace(text))
+			}
+			if !possibleAck && text != "" {
+				if err := s.emit(meta.event(&MessageDelta{Content: text})); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -531,9 +608,23 @@ func (s *Session) chatRound(ctx context.Context, runID string, opts RunOptions, 
 	assistant.Content = content.String()
 	if err != nil {
 		if isContextCanceledError(ctx, err) {
+			if possibleAck {
+				assistant = api.Message{}
+			}
 			return assistant, pendingToolCalls, true, nil
 		}
 		return assistant, pendingToolCalls, false, err
+	}
+
+	if possibleAck && content.Len() > 0 {
+		if completedResponse(*latest) && ctx.Err() == nil && strings.TrimSpace(assistant.Content) == verificationAck {
+			assistant = api.Message{}
+			if err := s.emit(meta.event(&VerificationComplete{})); err != nil {
+				return assistant, nil, false, err
+			}
+		} else if err := s.emit(meta.event(&MessageDelta{Content: assistant.Content})); err != nil {
+			return assistant, nil, false, err
+		}
 	}
 
 	if metrics := latest.Metrics; hasUsageMetrics(metrics) {

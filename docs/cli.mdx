@@ -8,6 +8,21 @@ title: CLI Reference
 ollama run gemma4
 ```
 
+When tools are enabled, shell commands have a three-minute timeout by default. The model can set `timeout` to 1–900 seconds for an individual command.
+
+For long command output, Ollama shows a preview with line and byte counts and a private temporary log path. The model can use `read` with `start` and `end` to inspect that session's logs without another approval. Shell commands such as `sed`, `grep`, and `cat` still follow the current permission mode.
+
+Logs share 128 MiB per session. Identical content reuses the same file. Ollama retains up to 64 logs and removes the oldest first. If a command exceeds the budget, the preview reports how much was saved. Ollama removes the logs on `/clear`, `/load`, and normal exit.
+
+#### Experimental auto-verification
+
+```sh
+ollama run gemma4 --x-auto-verify
+ollama run gemma4 --auto --x-auto-verify "Find and correct the failing test"
+```
+
+After five or more tool calls in a turn, `--x-auto-verify` asks the same model to check its answer once. The model can run further checks and correct its work under the existing permissions. The reminder stays out of chat history and saved conversations. Verification can use additional tokens and time. Press Esc to interrupt it in interactive chat.
+
 ### Launch integrations
 
 ```

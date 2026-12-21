@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
@@ -11,6 +12,10 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func shellLogHint(start, end int64) string {
+	return fmt.Sprintf("Get-Content FILE | Select-Object -Skip %d -First %d or Select-String -Path FILE -Pattern 'pattern'", start-1, end-start+1)
+}
 
 var bashJobHandles sync.Map
 

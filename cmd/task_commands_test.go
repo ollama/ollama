@@ -44,6 +44,135 @@ func TestTaskApprovalsLastOnlyForCurrentChat(t *testing.T) {
 	}
 }
 
+func TestTaskShellOutputAcrossTurns(t *testing.T) {
+	dir := t.TempDir()
+	padding := strings.Repeat("padding\n", 800)
+	if err := os.WriteFile(filepath.Join(dir, "build.log"), []byte(padding+"missing assertion\n"+padding+"FAIL\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shell := (&tools.Bash{}).Name()
+	logPath := func(preview string) string {
+		_, rest, _ := strings.Cut(preview, "saved to ")
+		path, _, _ := strings.Cut(rest, "\n")
+		return strings.TrimSuffix(path, "]")
+	}
+	reviews := make(chan api.ChatRequest, 4)
+	previews := make(chan string, 2)
+	info := &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/show" {
+			json.NewEncoder(w).Encode(info)
+			return
+		}
+		var req api.ChatRequest
+		if r.URL.Path != "/api/chat" || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Messages) == 0 {
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		last := req.Messages[len(req.Messages)-1]
+		reply := api.Message{Role: "assistant"}
+		switch {
+		case req.Model == "reviewer":
+			reviews <- req
+			reply.Content = `{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"inspect the build"}`
+		case last.Role == "tool":
+			if last.ToolName == shell && strings.Contains(last.Content, "saved to ") {
+				previews <- last.Content
+			}
+			reply.Content = "done"
+		default:
+			args := api.NewToolCallFunctionArguments()
+			name := shell
+			var path string
+			for _, m := range req.Messages {
+				if m.Role == "tool" && m.ToolName == shell {
+					path = logPath(m.Content)
+				}
+			}
+			switch last.Content {
+			case "inspect build":
+				args.Set("command", "cat build.log")
+			case "search log":
+				if shell == "powershell" {
+					args.Set("command", `Select-String 'missing' -LiteralPath "`+path+`"`)
+				} else {
+					args.Set("command", `grep -n missing "`+path+`"`)
+				}
+			default:
+				name = "read"
+				args.Set("path", path)
+				args.Set("start", 801)
+				args.Set("end", 801)
+			}
+			reply.ToolCalls = []api.ToolCall{{Function: api.ToolCallFunction{Name: name, Arguments: args}}}
+		}
+		json.NewEncoder(w).Encode(api.ChatResponse{Message: reply, Done: true})
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	s := taskSession{
+		dir: dir, client: api.NewClient(base, server.Client()), info: info, window: 8192,
+		opts: runOptions{Model: "writer"}, override: "reviewer", cloudEnabled: true,
+	}
+	defer s.outputs.Close()
+	s.setMode("auto")
+	for _, reset := range []string{"/clear", "/load other:cloud"} {
+		if _, err := executeTask(t.Context(), &s, "inspect build"); err != nil {
+			t.Fatal(err)
+		}
+		if len(previews) != 1 {
+			t.Fatal("expected the log path in the request following the shell command")
+		}
+		preview := <-previews
+		path := logPath(preview)
+		if path == "" || !strings.Contains(preview, "FAIL") || strings.Contains(preview, "missing assertion") {
+			t.Fatalf("expected a path and final failure in a truncated preview: %.300s", preview)
+		}
+		hints := []string{"1602 lines", "bytes", "start=", "end="}
+		if shell == "powershell" {
+			hints = append(hints, "Get-Content", "Select-String")
+		} else {
+			hints = append(hints, "sed -n", "grep -n")
+		}
+		for _, hint := range hints {
+			if !strings.Contains(preview, hint) {
+				t.Fatalf("missing %q in 8K model request: %.320s", hint, preview)
+			}
+		}
+		s.override = "" // No human prompter or eligible reviewer for this read.
+		if _, err := executeTask(t.Context(), &s, "show line 801"); err != nil {
+			t.Fatal(err)
+		}
+		messages := s.conversation.prompt
+		if got := messages[len(messages)-2].Content; strings.TrimSpace(got) != "missing assertion" {
+			t.Fatalf("unexpected log selection: %.300s", got)
+		}
+		if len(reviews) != 1 {
+			t.Fatalf("expected only the initial command to be reviewed, got %d", len(reviews))
+		}
+		s.override = "reviewer"
+		if _, err := executeTask(t.Context(), &s, "search log"); err != nil {
+			t.Fatal(err)
+		}
+		if len(reviews) != 2 {
+			t.Fatalf("expected both shell commands to be reviewed, got %d", len(reviews))
+		}
+		<-reviews
+		review := <-reviews
+		encoded, _ := json.Marshal(path)
+		if !strings.Contains(review.Messages[0].Content, string(encoded)) || strings.Contains(review.Messages[0].Content, "missing assertion") {
+			t.Fatalf("reviewer should get the log path without log contents: %s", review.Messages[0].Content)
+		}
+		if _, err := executeTask(t.Context(), &s, reset); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s kept the log: %v", reset, err)
+		}
+	}
+}
+
 func TestTaskWebRequiresDaemonSignIn(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("OLLAMA_NO_CLOUD", "false")

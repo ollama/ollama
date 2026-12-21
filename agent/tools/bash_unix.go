@@ -4,9 +4,14 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"syscall"
 )
+
+func shellLogHint(start, end int64) string {
+	return fmt.Sprintf("sed -n '%d,%dp' FILE or grep -n 'pattern' FILE", start, end)
+}
 
 func shellToolName() string {
 	return "bash"

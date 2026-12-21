@@ -16,14 +16,14 @@ func toolMessageWithLimit(toolName, toolCallID, content string, maxRunes int) ap
 	}
 }
 
-func smallContextToolResultLimitRunes(contextWindow int) int {
+func toolResultLimitRunes(contextWindow int) int {
 	switch {
 	case contextWindow > 0 && contextWindow <= tinyContextToolResultTokenWindow:
 		return tinyContextToolResultRunes
 	case contextWindow > 0 && contextWindow <= smallContextToolResultTokenWindow:
 		return smallContextToolResultRunes
 	default:
-		return 0
+		return maxToolResultRunes
 	}
 }
 

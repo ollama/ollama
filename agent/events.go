@@ -11,18 +11,20 @@ import (
 type EventType string
 
 const (
-	EventMessageDelta       EventType = "message_delta"
-	EventThinkingDelta      EventType = "thinking_delta"
-	EventToolCallDetected   EventType = "tool_call_detected"
-	EventToolOutput         EventType = "tool_output"
-	EventToolStarted        EventType = "tool_started"
-	EventToolFinished       EventType = "tool_finished"
-	EventCompactionStarted  EventType = "compaction_started"
-	EventCompactionProgress EventType = "compaction_progress"
-	EventCompacted          EventType = "compacted"
-	EventCompactionSkipped  EventType = "compaction_skipped"
-	EventRunFinished        EventType = "run_finished"
-	EventError              EventType = "error"
+	EventMessageDelta         EventType = "message_delta"
+	EventThinkingDelta        EventType = "thinking_delta"
+	EventToolCallDetected     EventType = "tool_call_detected"
+	EventToolOutput           EventType = "tool_output"
+	EventToolStarted          EventType = "tool_started"
+	EventToolFinished         EventType = "tool_finished"
+	EventCompactionStarted    EventType = "compaction_started"
+	EventCompactionProgress   EventType = "compaction_progress"
+	EventCompacted            EventType = "compacted"
+	EventCompactionSkipped    EventType = "compaction_skipped"
+	EventVerificationStarted  EventType = "verification_started"
+	EventVerificationComplete EventType = "verification_complete"
+	EventRunFinished          EventType = "run_finished"
+	EventError                EventType = "error"
 	// EventMetrics reports token usage for a completed model round when available.
 	EventMetrics          EventType = "metrics"
 	EventApprovalReviewed EventType = "approval_reviewed"
@@ -146,6 +148,11 @@ type CompactionSkipped struct {
 	Content           string            `json:"content,omitempty"`
 }
 
+type (
+	VerificationStarted  struct{}
+	VerificationComplete struct{}
+)
+
 type RunFinished struct {
 	Status RunStatus `json:"status,omitempty"`
 }
@@ -168,21 +175,23 @@ type ModelRetry struct {
 	Error        string `json:"error,omitempty"`
 }
 
-func (*MessageDelta) eventType() EventType       { return EventMessageDelta }
-func (*ThinkingDelta) eventType() EventType      { return EventThinkingDelta }
-func (*ToolCallDetected) eventType() EventType   { return EventToolCallDetected }
-func (*ToolOutput) eventType() EventType         { return EventToolOutput }
-func (*ToolStarted) eventType() EventType        { return EventToolStarted }
-func (*ToolFinished) eventType() EventType       { return EventToolFinished }
-func (*CompactionStarted) eventType() EventType  { return EventCompactionStarted }
-func (*CompactionProgress) eventType() EventType { return EventCompactionProgress }
-func (*Compacted) eventType() EventType          { return EventCompacted }
-func (*CompactionSkipped) eventType() EventType  { return EventCompactionSkipped }
-func (*RunFinished) eventType() EventType        { return EventRunFinished }
-func (*RunError) eventType() EventType           { return EventError }
-func (*MetricsEvent) eventType() EventType       { return EventMetrics }
-func (*ApprovalReviewed) eventType() EventType   { return EventApprovalReviewed }
-func (*ModelRetry) eventType() EventType         { return EventModelRetry }
+func (*MessageDelta) eventType() EventType         { return EventMessageDelta }
+func (*ThinkingDelta) eventType() EventType        { return EventThinkingDelta }
+func (*ToolCallDetected) eventType() EventType     { return EventToolCallDetected }
+func (*ToolOutput) eventType() EventType           { return EventToolOutput }
+func (*ToolStarted) eventType() EventType          { return EventToolStarted }
+func (*ToolFinished) eventType() EventType         { return EventToolFinished }
+func (*CompactionStarted) eventType() EventType    { return EventCompactionStarted }
+func (*CompactionProgress) eventType() EventType   { return EventCompactionProgress }
+func (*Compacted) eventType() EventType            { return EventCompacted }
+func (*CompactionSkipped) eventType() EventType    { return EventCompactionSkipped }
+func (*VerificationStarted) eventType() EventType  { return EventVerificationStarted }
+func (*VerificationComplete) eventType() EventType { return EventVerificationComplete }
+func (*RunFinished) eventType() EventType          { return EventRunFinished }
+func (*RunError) eventType() EventType             { return EventError }
+func (*MetricsEvent) eventType() EventType         { return EventMetrics }
+func (*ApprovalReviewed) eventType() EventType     { return EventApprovalReviewed }
+func (*ModelRetry) eventType() EventType           { return EventModelRetry }
 
 type EventSink interface {
 	Emit(Event) error

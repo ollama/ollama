@@ -75,13 +75,30 @@ func TestBoundedOutputTruncatesAtUTF8Boundary(t *testing.T) {
 
 func TestBoundedOutputKeepsCompleteUTF8AtBoundary(t *testing.T) {
 	var out boundedOutput
-	out.Limit = len([]byte("abcé"))
+	out.Limit = 6 // five bytes in the head, one in the tail
 
 	if _, err := out.Write([]byte("abcédef")); err != nil {
 		t.Fatal(err)
 	}
-	if content := out.String("stdout"); !strings.HasPrefix(content, "abcé\n\n[stdout truncated:") {
+	if content := out.String("stdout"); !strings.HasPrefix(content, "abcé\n\n[stdout truncated:") || !strings.HasSuffix(content, "f") {
 		t.Fatalf("content = %q, want complete UTF-8 prefix", content)
+	}
+}
+
+func TestBoundedOutputKeepsLastBytesAcrossWrites(t *testing.T) {
+	for _, data := range []string{"FAIL", "éOK", "界OK"} {
+		var live strings.Builder
+		out := boundedOutput{Limit: 16, emit: func(chunk string) { live.WriteString(chunk) }}
+		for _, chunk := range []string{"first line!\n", strings.Repeat("x", 51), data[:1], data[1:]} {
+			out.Write([]byte(chunk))
+		}
+		got := out.String("stderr")
+		if !utf8.ValidString(got) || !strings.HasPrefix(got, "first line!\n") || !strings.HasSuffix(got, "\n\n"+strings.TrimPrefix(data, "界")) {
+			t.Errorf("unexpected head or tail for %q: %q", data, got)
+		}
+		if live.Len() != out.Limit || out.Len() != 63+len(data) {
+			t.Fatalf("live = %d, total = %d", live.Len(), out.Len())
+		}
 	}
 }
 
@@ -185,9 +202,59 @@ func TestBashToolOutcomes(t *testing.T) {
 func TestBashReportsTimeout(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
-	_, err := (&Bash{}).Execute(ctx, agent.ToolContext{WorkingDir: t.TempDir()}, map[string]any{"command": "echo unreachable"})
+	_, err := (&Bash{}).Execute(ctx, agent.ToolContext{WorkingDir: t.TempDir()}, map[string]any{"command": "echo unreachable", "timeout": 900})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timeout = %v", err)
+	}
+}
+
+func TestBashTimeoutOption(t *testing.T) {
+	bash := &Bash{}
+	schema := bash.Schema()
+	prop, ok := schema.Parameters.Properties.Get("timeout")
+	if !ok || !strings.Contains(prop.Description, "seconds") || len(schema.Parameters.Required) != 1 {
+		t.Fatalf("timeout must be optional with explicit units: %+v", schema.Parameters)
+	}
+	dir := t.TempDir()
+	result, err := bash.Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, map[string]any{
+		"command": shellTestCommand("echo started; sleep 5", "Write-Output started; Start-Sleep -Seconds 5"),
+		"timeout": float64(1),
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "1s") {
+		t.Fatalf("expected a 1s timeout, got %v", err)
+	}
+	if runtime.GOOS != "windows" && !strings.Contains(result.Content, "started") {
+		t.Fatalf("lost output before timeout: %q", result.Content)
+	}
+	for _, invalid := range []any{0, -1, 901, 1.5, true, nil, "", "5m"} {
+		args := map[string]any{"command": "echo ran > marker", "timeout": invalid}
+		_, err := bash.Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, args)
+		if err == nil || !strings.Contains(err.Error(), "timeout") || bash.ApprovalScopeIn(args, dir) != "" {
+			t.Fatalf("invalid timeout %#v was accepted or grantable: %v", invalid, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected command side effect: %v", err)
+	}
+}
+
+func TestBashGrantIncludesEffectiveTimeout(t *testing.T) {
+	bash := &Bash{}
+	dir := t.TempDir()
+	args := map[string]any{"command": "go test ./..."}
+	base := bash.ApprovalScopeIn(args, dir)
+	args["timeout"] = 180
+	if bash.ApprovalScopeIn(args, dir) != base {
+		t.Fatal("explicit default should use the same grant")
+	}
+	args["timeout"] = 900
+	long := bash.ApprovalScopeIn(args, dir)
+	if long == "" || long == base {
+		t.Fatal("longer timeout must require a new grant")
+	}
+	args["timeout"] = "900"
+	if bash.ApprovalScopeIn(args, dir) != long {
+		t.Fatal("equivalent timeouts should use the same grant")
 	}
 }
 
@@ -269,7 +336,7 @@ func TestBashApprovalScopeInIncludesWorkingDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	bash := &Bash{}
-	if got, want := bash.ApprovalScopeIn(map[string]any{"command": " pwd "}, dir), "bash\x00"+root+"\x00pwd"; got != want {
+	if got, want := bash.ApprovalScopeIn(map[string]any{"command": " pwd "}, dir), bash.Name()+"\x00"+root+"\x00pwd"; got != want {
 		t.Fatalf("scope = %q, want %q", got, want)
 	}
 	if got, want := bash.ApprovalScopeIn(map[string]any{}, dir), ""; got != want {

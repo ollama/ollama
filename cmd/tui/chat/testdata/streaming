@@ -37,6 +37,7 @@ allocation_started, finish_allocation = threading.Event(), threading.Event()
 idle_allocation_started, finish_idle_allocation = threading.Event(), threading.Event()
 reload_started, finish_reload = threading.Event(), threading.Event()
 finish_hello, finish_copy = threading.Event(), threading.Event()
+finish_verify, cancel_verify = threading.Event(), threading.Event()
 COPY_PROSE = "Select this paragraph in the terminal and paste it without adding a newline in the middle of a sentence."
 COPY_CODE = 'func example() {\n    println("a long line of code that extends well past the right edge of the terminal")\n}'
 COPY_COMMAND = "go test -count=1 -run TestTaskToolsAndWorkspacePromptAreOptIn -v ./cmd"
@@ -175,7 +176,24 @@ class Model(BaseHTTPRequestHandler):
             def delta(**fields):
                 return json.dumps({"model": MODEL, "message": {"role": "assistant", **fields}}).encode() + b"\n"
 
-            if prompt in ("Check the parser", "Test empty input", "What remains?"):
+            if prompt in ("Inspect five files", "Inspect them again"):
+                assert not any("<harness-reminder>" in m.get("content", "") for m in messages)
+                if messages[-1]["role"] == "tool":
+                    self.wfile.write(delta(content="All five files inspected."))
+                else:
+                    self.wfile.write(delta(tool_calls=[
+                        {"function": {"name": "read", "arguments": {"path": f"item{i}.txt"}}} for i in range(5)
+                    ]))
+            elif prompt.startswith("<harness-reminder>"):
+                assert messages[-2]["content"] == "All five files inspected."
+                self.wfile.write(delta(thinking="PRIVATE-VERIFY"))
+                if any(m.get("content") == "Inspect them again" for m in messages):
+                    cancel_verify.wait(15)
+                    return
+                if not finish_verify.wait(15):
+                    return
+                self.wfile.write(delta(content="Verification ") + delta(content="complete."))
+            elif prompt in ("Check the parser", "Test empty input", "What remains?"):
                 summaries = [m["content"] for m in messages if m.get("tool_name") == "summary"]
                 if prompt == "Check the parser":
                     self.wfile.write(delta(content="\n".join(ROWS[:10] + ["Parser checks complete."])))
@@ -1013,7 +1031,35 @@ def run(server, root, binary, screens, compaction_only):
         screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
 
         check_compaction()
+        for i in range(5):
+            (project / f"item{i}.txt").write_text(f"sample {i}")
+        tm("new-window", "-c", str(project), shlex.join([
+            str(binary), "run", "writer", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"
+        ]))
+        tm("resize-window", "-x", "115", "-y", "40")
+        screen("56-ready", "writer:cloud", "·  ask", "shift+tab permissions")
+        send("Inspect five files")
+        hidden = ("<harness-reminder>", "PRIVATE-VERIFY")
+        screen("56-verifying", "All five files inspected.", "Verifying…", "~4 tokens", "esc stop", absent=hidden)
+        send("/prompt")
+        screen("56-prompt", "Request preview", "Inspect five files", editor=False, absent=hidden)
+        tm("send-keys", "Escape")
+        tm("send-keys", "-l", "keep my draft")
+        screen("56-draft", "Verifying…", "│ keep my draft", absent=hidden)
+        finish_verify.set()
+        done = screen("56-complete", "✓ Verification complete", "│ keep my draft", "shift+tab permissions",
+                      absent=(*hidden, "Verifying…"))
+        assert done.count("All five files inspected.") == 1, done
+        tm("send-keys", "C-u")
+        send("Inspect them again")
+        screen("56-again", "Verifying…", "esc stop", absent=hidden)
+        tm("send-keys", "Escape")
+        screen("56-canceled", "Interrupted", "shift+tab permissions", absent=(*hidden, "Verifying…"))
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("✓ Verification complete") == 1, history
     finally:
+        finish_verify.set()
+        cancel_verify.set()
         request_tool.set()
         finish_preview.set()
         finish_hello.set()

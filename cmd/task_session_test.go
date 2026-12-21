@@ -52,8 +52,13 @@ func TestLauncherRunsEmbeddingModel(t *testing.T) {
 }
 
 func TestHeadlessRunOutput(t *testing.T) {
-	t.Chdir(t.TempDir())
+	dir := t.TempDir()
+	t.Chdir(dir)
 	t.Setenv("OLLAMA_NO_CLOUD", "true")
+	if err := os.WriteFile("input.txt", []byte("sample"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var verifications atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/show":
@@ -76,6 +81,26 @@ func TestHeadlessRunOutput(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Tools) == 0 {
 				t.Errorf("expected agent tools, got %d, %v", len(req.Tools), err)
 			}
+			last := req.Messages[len(req.Messages)-1]
+			if last.Content == "verify" || last.Content == "correct" {
+				args := api.NewToolCallFunctionArguments()
+				args.Set("path", "input.txt")
+				var calls []api.ToolCall
+				for range 5 {
+					calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{Name: "read", Arguments: args}})
+				}
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: calls}})
+				return
+			}
+			if strings.HasPrefix(last.Content, "<harness-reminder>") {
+				verifications.Add(1)
+				text := "Verification complete."
+				if slices.ContainsFunc(req.Messages, func(m api.Message) bool { return m.Role == "user" && m.Content == "correct" }) {
+					text = "I missed a file."
+				}
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: text}})
+				return
+			}
 			json.NewEncoder(w).Encode(api.ChatResponse{Message: api.Message{Role: "assistant", Thinking: "first"}})
 			json.NewEncoder(w).Encode(api.ChatResponse{Message: api.Message{Role: "assistant", Thinking: " thought\n", Content: "agent"}, Done: true, Metrics: api.Metrics{EvalCount: 1}})
 		default:
@@ -97,8 +122,11 @@ func TestHeadlessRunOutput(t *testing.T) {
 		{"agent", "", []string{"--auto", "hello"}, thinking + "agent"},
 		{"agent pipe", "hello", []string{"--permission-mode", "ask", "--verbose"}, thinking + "agent"},
 		{"agent hidden", "hello", []string{"--yolo", "--think", "--hidethinking", "--verbose"}, "agent"},
+		{"verify", "verify", []string{"--auto", "--x-auto-verify", "--hidethinking"}, "agent"},
+		{"correction", "correct", []string{"--permission-mode", "ask", "--x-auto-verify", "--hidethinking"}, "agent\n\nI missed a file."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			verifications.Store(0)
 			cmd, _, err := NewCLI().Find([]string{"run"})
 			if err != nil {
 				t.Fatal(err)
@@ -127,8 +155,48 @@ func TestHeadlessRunOutput(t *testing.T) {
 			if cmd.Flags().Changed("verbose") && !strings.Contains(diagnostics, "eval count:") {
 				t.Fatalf("missing metrics on stderr: %q", diagnostics)
 			}
+			if cmd.Flags().Changed("x-auto-verify") && verifications.Load() != 1 {
+				t.Fatalf("expected one verification, got %d", verifications.Load())
+			}
 		})
 	}
+	t.Run("requires an explicit tool mode", func(t *testing.T) {
+		cmd, _, err := NewCLI().Find([]string{"run"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.SetContext(t.Context())
+		if err := cmd.ParseFlags([]string{"writer", "--x-auto-verify", "verify"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), "enable tools") {
+			t.Fatalf("one-shot verification changed permissions: %v", err)
+		}
+	})
+	t.Run("save", func(t *testing.T) {
+		client, err := api.ClientFromEnvironment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := taskSession{
+			client: client, dir: dir, opts: runOptions{Model: "writer"}, autoVerify: true, window: 8192,
+			info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}},
+		}
+		s.setMode("ask")
+		for _, prompt := range []string{"verify", "correct"} {
+			if _, err := executeTask(t.Context(), &s, prompt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req, err := s.conversation.createRequest("saved", s.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Messages) != 4 || req.Messages[0].Content != "verify" || req.Messages[1].Content != "agent" ||
+			req.Messages[2].Content != "correct" || req.Messages[3].Content != "agent\n\nI missed a file." {
+			t.Fatalf("unexpected saved chat: %+v", req.Messages)
+		}
+	})
 }
 
 func TestAgentSessionCompatibility(t *testing.T) {

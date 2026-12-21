@@ -185,6 +185,9 @@ func (r *run) compactHistory(ctx context.Context, history, turn []api.Message) b
 	}
 	r.turnStart = turnStart
 	r.messages = result.Messages
+	if r.verifyAt > 0 {
+		r.verifyAt = len(r.messages)
+	}
 	return true
 }
 

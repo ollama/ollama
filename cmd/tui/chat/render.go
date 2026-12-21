@@ -86,7 +86,7 @@ func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	var controls []string
 	if live := &m.transcript.live; len(suggestions) < available {
 		if live.activity != nil && live.activity.elapsed > 0 {
-			controls = append(controls, live.activity.line(l.width))
+			controls = append(controls, live.activity.line(l.width, live.verifying))
 		} else if live.status != "" {
 			controls = append(controls, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(live.status), l.width, "…")))
 		}

@@ -239,6 +239,9 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a := &modelActivity{started: time.Now()}
 		m.transcript.live.activity = a
 		m.transcript.live.status = "Working…"
+		if m.transcript.live.verifying {
+			m.transcript.live.status = "Verifying…"
+		}
 		return m, tea.Batch(m.turn.wait(), a.tick(300*time.Millisecond))
 	case activityTick:
 		if a := m.transcript.live.activity; a != nil && a == v.request {

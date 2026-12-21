@@ -37,13 +37,20 @@ func (b PromptBudget) Estimate(messages []api.Message) int {
 	return estimatePromptTokens(b.systemPrompt, messages, b.tools, b.format)
 }
 
+// Estimate before execution so a tool can retain output that won't fit.
+func (b PromptBudget) previewLimit(toolName, toolCallID string, baseTokens int) int {
+	limit := toolResultLimitRunes(b.contextWindow)
+	if b.threshold > 0 {
+		if room := availableToolRunes(toolName, toolCallID, b.threshold-baseTokens); room > 0 {
+			limit = min(limit, room)
+		}
+	}
+	return limit
+}
+
 // FitToolResult counts baseTokens as history already used before this result.
 func (b PromptBudget) FitToolResult(toolName, toolCallID, content string, baseTokens int, ceiling BudgetCeiling) api.Message {
-	maxRunes := maxToolResultRunes
-	if limit := smallContextToolResultLimitRunes(b.contextWindow); limit > 0 {
-		maxRunes = min(maxRunes, limit)
-	}
-
+	maxRunes := toolResultLimitRunes(b.contextWindow)
 	budgetTokens := 0
 	switch ceiling {
 	case CeilingThreshold:
@@ -62,14 +69,17 @@ func (b PromptBudget) FitToolResult(toolName, toolCallID, content string, baseTo
 		return msg
 	}
 
+	maxRunes = min(maxRunes, availableToolRunes(toolName, toolCallID, budgetTokens-baseTokens))
+	msg.Content = truncateToolResultContentTo(content, maxRunes)
+	return msg
+}
+
+func availableToolRunes(toolName, toolCallID string, tokens int) int {
 	overheadTokens := estimateMessagesTokens([]api.Message{{
 		Role:       "tool",
 		ToolName:   toolName,
 		ToolCallID: toolCallID,
 	}})
 	// Leave room for the truncation marker in the next prompt.
-	availableRunes := (budgetTokens - baseTokens - overheadTokens - toolTruncationMarkerReserveTokens) * 4
-	maxRunes = min(maxRunes, max(0, availableRunes))
-	msg.Content = truncateToolResultContentTo(content, maxRunes)
-	return msg
+	return max(0, tokens-overheadTokens-toolTruncationMarkerReserveTokens) * 4
 }

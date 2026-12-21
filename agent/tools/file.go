@@ -28,21 +28,23 @@ const (
 	editDiffMaxBytes = 1 << 20
 )
 
-type Read struct{}
+type Read struct {
+	Outputs *ShellOutputs
+}
 
 func (r *Read) Name() string {
 	return "read"
 }
 
 func (r *Read) Description() string {
-	return "Read a text file. Relative paths resolve from the working directory; absolute paths are accepted only when they point inside it. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
+	return "Read a text file in the working directory or a command output log from this session. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
 }
 
 func (r *Read) Schema() api.ToolFunction {
 	props := api.NewToolPropertiesMap()
 	props.Set("path", api.ToolProperty{
 		Type:        api.PropertyType{"string"},
-		Description: "Path to the file to read, relative to the working directory. Absolute paths inside the working directory are also accepted.",
+		Description: "Relative or absolute path inside the working directory, or the exact log path returned by a shell command.",
 	})
 	props.Set("start", api.ToolProperty{
 		Type:        api.PropertyType{"integer"},
@@ -65,6 +67,9 @@ func (r *Read) Schema() api.ToolFunction {
 
 func (r *Read) RequiresApproval(args map[string]any, workingDir string) bool {
 	path, _ := args["path"].(string)
+	if log, err := r.Outputs.reader(path); log != nil || err != nil {
+		return err != nil
+	}
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return true
@@ -125,6 +130,13 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 
+	log, err := r.Outputs.reader(path)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	if log != nil {
+		return readText(ctx, log, path, log.Size(), args)
+	}
 	file, info, err := openRegularFile(toolCtx.WorkingDir, path, true)
 	if err != nil {
 		return agent.ToolResult{}, err
@@ -138,13 +150,16 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if imageKind != "" {
 		return readImageResult(toolCtx, file, path, imageKind, info.Size(), args)
 	}
+	return readText(ctx, file, path, info.Size(), args)
+}
 
+func readText(ctx context.Context, file io.Reader, path string, size int64, args map[string]any) (agent.ToolResult, error) {
 	selection, err := readSelectionFromArgs(args)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
-	if !selection.enabled && info.Size() > maxReadBytes {
-		return agent.ToolResult{}, fmt.Errorf("%s is too large to read (%d bytes)", path, info.Size())
+	if !selection.enabled && size > maxReadBytes {
+		return agent.ToolResult{}, fmt.Errorf("%s is too large to read (%d bytes)", path, size)
 	}
 
 	select {
@@ -155,7 +170,7 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 
 	var content string
 	if selection.enabled {
-		content, err = readLineSelection(file, selection)
+		content, err = readLineSelection(ctx, file, selection)
 	} else {
 		var contentBytes []byte
 		contentBytes, err = readAllWithinLimit(file, maxReadBytes)
@@ -969,10 +984,13 @@ func readSelectionFromArgs(args map[string]any) (readSelection, error) {
 	return selection, nil
 }
 
-func readLineSelection(file *os.File, selection readSelection) (string, error) {
-	reader := bufio.NewReader(file)
+func readLineSelection(ctx context.Context, r io.Reader, selection readSelection) (string, error) {
+	reader := bufio.NewReader(r)
 	var b strings.Builder
 	for lineNo := 1; ; {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		line, err := reader.ReadSlice('\n')
 		if lineNo >= selection.start && (selection.end == 0 || lineNo <= selection.end) {
 			if b.Len()+len(line) > maxReadBytes {

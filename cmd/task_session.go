@@ -25,7 +25,7 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-var taskFlags = []string{"auto", "yolo", "review-model", "permission-mode"}
+var taskFlags = []string{"auto", "yolo", "review-model", "permission-mode", "x-auto-verify"}
 
 func runPermissionMode(cmd *cobra.Command, interactive bool) string {
 	if mode, _ := cmd.Flags().GetString("permission-mode"); mode != "" {
@@ -117,10 +117,11 @@ type taskSession struct {
 	cloud, cloudEnabled, web                           bool
 	webSetting                                         string
 	toolsOff, systemOff, verbose, history, homePending bool
-	systemSet                                          bool
+	systemSet, autoVerify                              bool
 	allocated, window                                  int
 	skills                                             *agent.SkillCatalog
 	conversation                                       taskConversation
+	outputs                                            tools.ShellOutputs
 	approvals                                          agent.ApprovalState
 }
 
@@ -132,8 +133,10 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	terminal := isInteractiveTerminal() && term.IsTerminal(int(os.Stderr.Fd()))
 	t := &taskSession{client: client, dir: dir, opts: opts, history: !envconfig.NoHistory(), homePending: inHome(dir) && mode != "full"}
+	defer t.outputs.Close()
 	t.setMode(mode)
 	t.verbose, _ = cmd.Flags().GetBool("verbose")
+	t.autoVerify, _ = cmd.Flags().GetBool("x-auto-verify")
 	if t.homePending && agent.SupportsTasks(info.Capabilities) && opts.Format == "" {
 		if !terminal {
 			return errors.New("run from a project folder to use tools without a terminal")
@@ -194,12 +197,36 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		fmt.Fprintln(os.Stderr, cloudReviewNotice)
 	}
 	var display displayResponseState
+	separate := false
+	startOutput := func() {
+		if separate {
+			fmt.Print("\n\n")
+			display = displayResponseState{}
+			separate = false
+		}
+	}
 	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
 	var metrics api.Metrics
 	sink := agent.EventSinkFunc(func(e agent.Event) error {
 		switch data := e.Payload.(type) {
+		case *agent.VerificationStarted:
+			display.endThinking(plainText)
+			separate = !terminal
+			if terminal {
+				fmt.Println()
+				display = displayResponseState{}
+			}
+			if terminal || t.verbose {
+				fmt.Fprintln(os.Stderr, "Verifying…")
+			}
+		case *agent.VerificationComplete:
+			display.endThinking(plainText)
+			if terminal || t.verbose {
+				fmt.Fprintln(os.Stderr, "✓ Verification complete")
+			}
 		case *agent.MessageDelta:
 			display.endThinking(plainText)
+			startOutput()
 			if opts.WordWrap && opts.Format == "" {
 				displayResponse(tui.TerminalText(data.Content), true, &display)
 			} else {
@@ -212,6 +239,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			}
 		case *agent.ThinkingDelta:
 			if !opts.HideThinking {
+				startOutput()
 				display.showThinking(tui.TerminalText(data.Thinking), opts.WordWrap, plainText)
 			}
 		case *agent.ToolCallDetected:
@@ -278,6 +306,7 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	t.opts.Model = name
 	applyShowResponseToRunOptions(&t.opts, info)
 	if load {
+		t.outputs.Clear()
 		// The server also prepends Modelfile MESSAGE entries, including /save history.
 		// They can appear twice after /load and reappear after /clear or /compact.
 		t.conversation.load(info.Messages)
@@ -488,8 +517,9 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 		s.Compactor = t.compactor()
 	}
 	if t.enabled() {
+		opts.AutoVerify = t.autoVerify
 		s.Tools = &agent.Registry{}
-		for _, tool := range []agent.Tool{&tools.Read{}, &tools.Edit{}, &tools.Write{}, &tools.Bash{}} {
+		for _, tool := range []agent.Tool{&tools.Read{Outputs: &t.outputs}, &tools.Edit{}, &tools.Write{}, &tools.Bash{Outputs: &t.outputs}} {
 			s.Tools.Register(tool)
 		}
 		if t.web && t.cloudEnabled {
@@ -530,7 +560,7 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 	}
 	p := agent.AutoReviewPrompter{
 		State:    &t.approvals,
-		Reviewer: &agent.AutoReviewer{Client: t.client, Model: t.reviewer()},
+		Reviewer: &agent.AutoReviewer{Client: t.client, Model: t.reviewer(), OutputFiles: t.outputs.Referenced(req.Calls)},
 		Next:     a.next,
 	}
 	return p.PromptApproval(ctx, req)
@@ -538,18 +568,6 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 
 type requestReporter interface {
 	ReportRequest(context.Context, api.ChatRequest) error
-}
-
-type previewClient struct {
-	agent.ChatClient
-	reporter requestReporter
-}
-
-func (c previewClient) Chat(ctx context.Context, req *api.ChatRequest, fn api.ChatResponseFunc) error {
-	if err := c.reporter.ReportRequest(ctx, *req); err != nil {
-		return err
-	}
-	return c.ChatClient.Chat(ctx, req, fn)
 }
 
 func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.EventSink, human agent.ApprovalPrompter, skill string) error {
@@ -580,14 +598,22 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 	s, options := t.core()
 	// Only the conversation client participates. Review and compaction have private prompts.
 	if reporter, ok := sink.(requestReporter); ok {
-		s.Client = previewClient{ChatClient: s.Client, reporter: reporter}
+		s.ReportRequest = reporter.ReportRequest
 	}
 	options.SkillName = skill
 	user := api.Message{Role: "user", Content: in.Text, Images: in.Images}
 	options.NewMessages = []api.Message{user}
 	var answer strings.Builder
+	separate := false
 	s.EventSinks = []agent.EventSink{sink, agent.EventSinkFunc(func(e agent.Event) error {
-		if data, ok := e.Payload.(*agent.MessageDelta); ok {
+		switch data := e.Payload.(type) {
+		case *agent.VerificationStarted:
+			separate = answer.Len() > 0
+		case *agent.MessageDelta:
+			if separate {
+				answer.WriteString("\n\n")
+				separate = false
+			}
 			answer.WriteString(data.Content)
 		}
 		return nil

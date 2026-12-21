@@ -62,6 +62,9 @@ func TestFitToolResultCeilingSelection(t *testing.T) {
 
 	thresholdMsg := b.FitToolResult("bash", "c1", large, baseTokens, CeilingThreshold)
 	windowMsg := b.FitToolResult("bash", "c1", large, baseTokens, CeilingContextWindow)
+	if kept := strings.Count(thresholdMsg.Content, "x"); kept != b.previewLimit("bash", "c1", baseTokens) {
+		t.Fatalf("tool preview budget disagrees with the %d characters kept", kept)
+	}
 
 	if !strings.Contains(thresholdMsg.Content, "tool output truncated") {
 		t.Fatalf("CeilingThreshold should truncate oversized output, got len=%d", len([]rune(thresholdMsg.Content)))

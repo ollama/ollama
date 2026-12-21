@@ -1000,6 +1000,9 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	}
 	tools := opts.Format == "" && agent.SupportsTasks(info.Capabilities)
 	if taskFlag != "" && !(agentChat && tools) {
+		if taskFlag == "x-auto-verify" && mode == "off" && tools {
+			return errors.New("enable tools with --permission-mode, --auto or --yolo to use --x-auto-verify for a one-shot run")
+		}
 		if taskFlag == "review-model" && mode == "off" && tools {
 			return errors.New("use --auto with --review-model for a one-shot run")
 		}
@@ -2700,6 +2703,7 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().String("review-model", "", reviewHelp)
 	runCmd.Flags().String("permission-mode", "", "Select the agent's approval mode: ask, auto, or full (allow every action)")
 	runCmd.Flags().Bool("auto", false, autoHelp)
+	runCmd.Flags().Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
 	runCmd.Flags().Bool("yolo", false, "Enable tools and run them without approval")
 	runCmd.MarkFlagsMutuallyExclusive("auto", "yolo", "permission-mode")
 	runCmd.Flags().Bool("truncate", false, "For embedding models: truncate inputs exceeding context length (default: true). Set --truncate=false to error instead")
