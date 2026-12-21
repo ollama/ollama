@@ -318,12 +318,22 @@ type EnvVar struct {
 	Description string
 }
 
+// flashAttentionSetting reports the effective FlashAttention setting for the
+// server config log. Unset means llama-server chooses automatically, so
+// reporting false would mislead users into thinking it is disabled.
+func flashAttentionSetting() any {
+	if Var("OLLAMA_FLASH_ATTENTION") == "" {
+		return "auto"
+	}
+	return FlashAttention(false)
+}
+
 func AsMap() map[string]EnvVar {
 	ret := map[string]EnvVar{
 		"OLLAMA_DEBUG":                {"OLLAMA_DEBUG", LogLevel(), "Show additional debug information (e.g. OLLAMA_DEBUG=1)"},
 		"OLLAMA_DEBUG_LOG_REQUESTS":   {"OLLAMA_DEBUG_LOG_REQUESTS", DebugLogRequests(), "Log inference request bodies and replay curl commands to a temp directory"},
 		"OLLAMA_GO_TEMPLATE":          {"OLLAMA_GO_TEMPLATE", GoTemplate(true), "Enable Modelfile TEMPLATE based rendering when available"},
-		"OLLAMA_FLASH_ATTENTION":      {"OLLAMA_FLASH_ATTENTION", FlashAttention(false), "Enabled flash attention"},
+		"OLLAMA_FLASH_ATTENTION":      {"OLLAMA_FLASH_ATTENTION", flashAttentionSetting(), "Enabled flash attention"},
 		"OLLAMA_KV_CACHE_TYPE":        {"OLLAMA_KV_CACHE_TYPE", KvCacheType(), "Quantization type for the K/V cache (default: f16)"},
 		"OLLAMA_KV_CACHE_DISK_TTL":    {"OLLAMA_KV_CACHE_DISK_TTL", KvCacheDiskTTL(), "MLX conversation disk-cache expiration (default: 24h)"},
 		"OLLAMA_KV_CACHE_DIR":         {"OLLAMA_KV_CACHE_DIR", KvCacheDir(), "MLX conversation cache directory (default: OS user cache directory)"},

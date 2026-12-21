@@ -329,6 +329,26 @@ func TestContextLength(t *testing.T) {
 	}
 }
 
+func TestFlashAttentionServerConfigValue(t *testing.T) {
+	if old, ok := os.LookupEnv("OLLAMA_FLASH_ATTENTION"); ok {
+		t.Setenv("OLLAMA_FLASH_ATTENTION", old)
+	}
+	os.Unsetenv("OLLAMA_FLASH_ATTENTION")
+	if got := Values()["OLLAMA_FLASH_ATTENTION"]; got != "auto" {
+		t.Fatalf("unset OLLAMA_FLASH_ATTENTION value = %q, want %q", got, "auto")
+	}
+
+	t.Setenv("OLLAMA_FLASH_ATTENTION", "false")
+	if got := Values()["OLLAMA_FLASH_ATTENTION"]; got != "false" {
+		t.Fatalf("OLLAMA_FLASH_ATTENTION=false value = %q, want %q", got, "false")
+	}
+
+	t.Setenv("OLLAMA_FLASH_ATTENTION", "true")
+	if got := Values()["OLLAMA_FLASH_ATTENTION"]; got != "true" {
+		t.Fatalf("OLLAMA_FLASH_ATTENTION=true value = %q, want %q", got, "true")
+	}
+}
+
 func TestLogLevel(t *testing.T) {
 	cases := map[string]slog.Level{
 		// Default to INFO
