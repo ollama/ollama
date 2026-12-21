@@ -40,6 +40,7 @@ type GlimmerParser struct {
 	state        glimmerParserState
 	buffer       strings.Builder
 	recipient    string
+	explicitTool bool
 	tools        map[string]api.Tool
 	callIndex    int
 	emitThinking bool
@@ -75,6 +76,7 @@ func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVa
 	p.state = glimmerParserHeader
 	p.buffer.Reset()
 	p.recipient = ""
+	p.explicitTool = false
 	p.tools = glimmerToolsByName(tools)
 	p.callIndex = 0
 	p.emitThinking = thinkValue == nil || thinkValue.Bool()
@@ -121,6 +123,7 @@ func (p *GlimmerParser) Add(s string, done bool) (content string, thinking strin
 		if complete {
 			p.state = glimmerParserHeader
 			p.recipient = ""
+			p.explicitTool = false
 			p.contentStreamed = false
 		}
 		if !progress {
@@ -153,7 +156,9 @@ func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string
 	header := strings.TrimSpace(acc[:idx])
 	p.buffer.Reset()
 	p.buffer.WriteString(acc[idx+len(glimmerMessageTag):])
-	p.recipient = strings.TrimSpace(strings.TrimPrefix(header, "to="))
+	recipient, addressed := strings.CutPrefix(header, "to=")
+	p.recipient = strings.TrimSpace(recipient)
+	p.explicitTool = addressed && glimmerPossibleToolName(recipient)
 	p.setStateForRecipient()
 	return true, ""
 }
@@ -316,7 +321,21 @@ func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeader
 	recipientAndAfter := rest[len(recipientPrefix):]
 	messageIdx := strings.Index(recipientAndAfter, glimmerMessageTag)
 	if messageIdx >= 0 {
-		if p.validAssistantRecipient(recipientAndAfter[:messageIdx]) {
+		recipient := recipientAndAfter[:messageIdx]
+		if p.validAssistantRecipient(recipient) {
+			return glimmerHeaderValid
+		}
+		// An unlisted recipient only ends the previous message when the
+		// following ATEM invocation confirms the tool name.
+		if len(p.tools) == 0 || !glimmerPossibleToolName(recipient) {
+			return glimmerHeaderInvalid
+		}
+		body := recipientAndAfter[messageIdx+len(glimmerMessageTag):]
+		name, status := glimmerATEMInvokeName(body, done)
+		if status != glimmerHeaderValid {
+			return status
+		}
+		if resolved, _ := p.resolveInvokeName(name); resolved == recipient {
 			return glimmerHeaderValid
 		}
 		return glimmerHeaderInvalid
@@ -342,6 +361,14 @@ func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeader
 func (p *GlimmerParser) validAssistantRecipient(recipient string) bool {
 	return recipient == "self" || recipient == "user" || p.isCommentaryRecipient(recipient) ||
 		p.tools[recipient].Function.Name != ""
+}
+
+func glimmerPossibleToolName(name string) bool {
+	switch name {
+	case "", "self", "user", "commentary":
+		return false
+	}
+	return !strings.ContainsAny(name, "<>") && strings.IndexFunc(name, unicode.IsSpace) < 0
 }
 
 func glimmerBodyTerminator(s string) (int, int) {
@@ -393,6 +420,11 @@ func (p *GlimmerParser) commentaryATEM(s string, done bool) (start int, hold boo
 }
 
 func glimmerMayBeATEM(acc string, done bool) bool {
+	_, status := glimmerATEMPrefix(acc, done)
+	return status != glimmerHeaderInvalid
+}
+
+func glimmerATEMPrefix(acc string, done bool) (string, glimmerHeaderStatus) {
 	// Prose may quote the wrapper. Check for an invoke before looking for
 	// a closing tag that might belong to a later message.
 	for _, prefix := range []string{glimmerATEMCallsOpen, glimmerATEMInvokeOpen} {
@@ -400,18 +432,34 @@ func glimmerMayBeATEM(acc string, done bool) bool {
 		acc = strings.TrimLeftFunc(acc, unicode.IsSpace)
 		rest, ok := strings.CutPrefix(acc, prefix)
 		if !ok {
-			return !done && (!utf8.FullRuneInString(acc) || strings.HasPrefix(prefix, acc))
+			if !done && (!utf8.FullRuneInString(acc) || strings.HasPrefix(prefix, acc)) {
+				return "", glimmerHeaderPending
+			}
+			return "", glimmerHeaderInvalid
 		}
 		acc = rest
 	}
-	return true
+	return acc, glimmerHeaderValid
 }
 
-// contentToolCallFallback recovers a tool call from a content-position message
-// whose complete body is solely a well-formed ATEM block invoking a declared
-// tool. The recipient header is authoritative when it names a tool; this
-// fallback handles missing recipients and headers naming the user, the
-// namespace or the wrapper instead of the tool.
+func glimmerATEMInvokeName(body string, done bool) (string, glimmerHeaderStatus) {
+	inner, status := glimmerATEMPrefix(body, done)
+	if status != glimmerHeaderValid {
+		return "", status
+	}
+	name, _, ok := glimmerCutInvokeName(inner)
+	if !ok {
+		if !done {
+			return "", glimmerHeaderPending
+		}
+		return "", glimmerHeaderInvalid
+	}
+	return name, glimmerHeaderValid
+}
+
+// contentToolCallFallback recovers a standalone ATEM block. A missing or
+// fumbled recipient requires a declared tool. An explicit, matching recipient
+// lets the client handle an unavailable tool and report it back to the model.
 func (p *GlimmerParser) contentToolCallFallback(body string, complete bool) (api.ToolCall, bool) {
 	if !complete || !p.canRecoverToolCall() {
 		return api.ToolCall{}, false
@@ -420,8 +468,9 @@ func (p *GlimmerParser) contentToolCallFallback(body string, complete bool) (api
 	if !strings.HasPrefix(trimmed, glimmerATEMCallsOpen) || !strings.HasSuffix(trimmed, glimmerATEMCallsClose) {
 		return api.ToolCall{}, false
 	}
-	resolved, ok := p.resolveInvokeName(glimmerATEMInvokeName(trimmed))
-	if !ok {
+	name, _ := glimmerATEMInvokeName(trimmed, true)
+	resolved, declared := p.resolveInvokeName(name)
+	if !declared && (!p.explicitTool || resolved != p.recipient) {
 		return api.ToolCall{}, false
 	}
 	tool := p.tools[resolved]
@@ -429,20 +478,6 @@ func (p *GlimmerParser) contentToolCallFallback(body string, complete bool) (api
 		return p.newToolCall(resolved, args), true
 	}
 	return api.ToolCall{}, false
-}
-
-// glimmerATEMInvokeName extracts the invoke element's function name from a body
-// already known to carry the ATEM wrapper, or "" when the invoke is malformed.
-func glimmerATEMInvokeName(body string) string {
-	inner := strings.TrimSpace(body[len(glimmerATEMCallsOpen) : len(body)-len(glimmerATEMCallsClose)])
-	if !strings.HasPrefix(inner, glimmerATEMInvokeOpen) {
-		return ""
-	}
-	name, _, ok := glimmerCutInvokeName(inner[len(glimmerATEMInvokeOpen):])
-	if !ok {
-		return ""
-	}
-	return name
 }
 
 // glimmerCutInvokeName splits an ATEM invoke element's name attribute from
