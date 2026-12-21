@@ -1,0 +1,104 @@
+package catalog
+
+import (
+	"regexp"
+	"strings"
+)
+
+// Where ollama.com sends people to change plans or billing.
+const (
+	UpgradeURL = "https://ollama.com/upgrade"
+	PlansURL   = "https://ollama.com/plans"
+	CreditsURL = "https://ollama.com/settings"
+	BillingURL = "https://ollama.com/settings/billing"
+)
+
+// Problem is why a request was turned down, when the person can do
+// something about it: sign in, wait for a limit or upgrade, or sort out
+// billing for Ollama's cloud, or here, download the model or start Ollama.
+type Problem struct {
+	// Kind is signin, limit, plan, billing, missing or server.
+	Kind string `json:"kind"`
+	// Reason is the limit reached: session, weekly, monthly or team.
+	Reason string `json:"reason,omitempty"`
+	// Upgrade is set when a plan would help.
+	Upgrade bool `json:"upgrade,omitempty"`
+}
+
+var (
+	limitReason  = regexp.MustCompile(`(session|weekly|monthly|team) usage limit`)
+	unauthorized = regexp.MustCompile(`\b401\b|(?i)\bunauthorized\b`)
+)
+
+// ProblemOf reads an error as the agent passes it on, with the server's or
+// ollama.com's own words in it.
+func ProblemOf(message string) *Problem {
+	m := strings.ToLower(message)
+	switch {
+	case strings.Contains(m, "usage limit"):
+		p := &Problem{Kind: "limit", Upgrade: strings.Contains(m, "upgrade") || strings.Contains(m, "subscribe")}
+		if r := limitReason.FindStringSubmatch(m); r != nil {
+			p.Reason = r[1]
+		}
+		return p
+	case strings.Contains(m, "not included in your free usage"), strings.Contains(m, "subscribe and save"):
+		return &Problem{Kind: "plan", Upgrade: true}
+	case strings.Contains(m, "past due"), strings.Contains(m, "payment failed"), strings.Contains(m, "credit balance is empty"):
+		return &Problem{Kind: "billing"}
+	case unauthorized.MatchString(message):
+		return &Problem{Kind: "signin"}
+	case strings.Contains(m, "model") && strings.Contains(m, "not found"):
+		return &Problem{Kind: "missing"}
+	case strings.Contains(m, "connection refused"), strings.Contains(m, "actively refused"):
+		return &Problem{Kind: "server"}
+	}
+	return nil
+}
+
+// Notice is what the app and the terminal say about a problem: what
+// happened, what happens next, and the one link that fixes it.
+type Notice struct {
+	Title  string `json:"title"`
+	Detail string `json:"detail,omitempty"`
+	Link   string `json:"link,omitempty"`
+	URL    string `json:"url,omitempty"`
+}
+
+// Notice words p for model.
+func (p Problem) Notice(model string) Notice {
+	switch p.Kind {
+	case "signin":
+		return Notice{Title: "Sign in to use " + model, Detail: model + " runs in Ollama's cloud. An account is free.", Link: "Sign in"}
+	case "plan":
+		return Notice{Title: model + " isn't included in free use", Detail: "Subscribe to use it, or add usage credits.", Link: "See plans", URL: PlansURL}
+	case "missing":
+		return Notice{Title: "Couldn't find " + model, Detail: "Choose another model below, or download it from More models."}
+	case "server":
+		return Notice{Title: "Ollama isn't running", Detail: "It may still be starting. Try again in a moment."}
+	case "billing":
+		return Notice{Title: "Your Ollama payment needs attention", Detail: "Update your payment method to keep using cloud models.", Link: "Update billing", URL: BillingURL}
+	}
+
+	if p.Reason == "team" {
+		return Notice{Title: "Your team has reached its cloud limit", Detail: "Ask an admin to add usage credits."}
+	}
+	n := Notice{Title: "You've reached your cloud limit"}
+	if period := map[string]string{"session": "session", "weekly": "weekly", "monthly": "monthly"}[p.Reason]; period != "" {
+		n.Title = "You've reached your " + period + " cloud limit"
+	}
+	if p.Upgrade {
+		n.Link, n.URL = "Upgrade for higher limits", UpgradeURL
+	} else {
+		n.Link, n.URL = "Add usage credits", CreditsURL
+	}
+	return n
+}
+
+// PlanName names a plan for people, such as "Pro".
+func PlanName(plan string) string {
+	plan = strings.TrimSpace(plan)
+	if plan == "" {
+		return "Free"
+	}
+	return strings.ToUpper(plan[:1]) + strings.ToLower(plan[1:])
+}

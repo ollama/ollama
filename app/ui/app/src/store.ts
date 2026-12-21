@@ -1,0 +1,1080 @@
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { call, on } from "./bridge";
+import type {
+  Found,
+  Account,
+  AppList,
+  AppState,
+  Block,
+  ChatGPT,
+  Claude,
+  Event,
+  Model,
+  Models,
+  Ollama,
+  Outgoing,
+  Page,
+  Prefs,
+  Pull,
+  PutBack,
+  Queued,
+  Snapshot,
+  Summary,
+} from "./types";
+
+// The page's state: what's on screen, and nothing Go doesn't already know.
+// Go's events change it, and it can always be rebuilt from Go, so a reload
+// needs no special case. Components read it with useStore and change it
+// only through the actions below.
+export type State = {
+  app: AppState | null;
+  // account is who's signed in to ollama.com, once the app has asked, and
+  // asked says it has, whether or not the answer came.
+  account: Account | null;
+  asked: boolean;
+  chats: Summary[];
+  // open is the chat on screen, current to open.seq.
+  open: Snapshot | null;
+  page: "chat" | "apps" | "settings";
+  // sidebar says the sidebar is open, and sidebarWidth how wide the person
+  // dragged it.
+  sidebar: boolean;
+  sidebarWidth: number;
+  // environment says the card of where a chat works is open, at the right.
+  // It starts closed, and stays as the person leaves it.
+  environment: boolean;
+  // search is what its list is searched for, or null while it isn't.
+  search: string | null;
+  // said is where it was said, in the chats found by more than their names.
+  said: Record<string, string>;
+  // autoHere is the model on this computer that Auto was last found to work
+  // with.
+  autoHere: string;
+  // trail is the chats opened, for back and forward, and at the one open.
+  trail: string[];
+  at: number;
+  pulls: Record<string, Pull>;
+  // toast is a short message at the bottom of the window.
+  toast: string;
+  // undo undoes what the toast says was done, while it offers to.
+  undo: (() => Promise<unknown>) | null;
+  // seen is when each chat last changed while the person was looking at
+  // it, so one that finished while they were elsewhere stands out.
+  seen: Record<string, string>;
+  // ask is a message held back from a model in Ollama Cloud, while its
+  // chat asks whether to send it there. waiting says the person went to
+  // sign in first, and sending that it's on its way.
+  ask: {
+    chat: string;
+    model: string;
+    text: string;
+    title?: string;
+    files?: Outgoing[];
+    waiting?: boolean;
+    sending?: boolean;
+    // download says it waits for its model to download.
+    download?: boolean;
+  } | null;
+  // draft is a message to put back in the message box.
+  draft: { text: string; files?: Outgoing[] } | null;
+  // editing is the block of the message being changed, if one is.
+  editing: string | null;
+  // panel is what the panel beside a chat shows, or null while it's away,
+  // and reply is the end of the reply whose changes it shows, or null for
+  // the whole chat's. wide says it covers the chat.
+  panel: "changes" | null;
+  reply: string | null;
+  wide: boolean;
+  // keys says the list of hotkeys shows.
+  keys: boolean;
+  // thinking says the chat shows what a model thought, which the View menu
+  // and Settings turn on and off.
+  thinking: boolean;
+};
+
+const sidebarKey = "sidebar";
+const sidebarWidthKey = "sidebar-width";
+const environmentKey = "environment-open";
+export const sidebarSize = { usual: 256, min: 240, max: 400 };
+const seenKey = "seen";
+const thinkingKey = "thinking";
+const seenBefore = localStorage.getItem(seenKey);
+
+let state: State = {
+  app: null,
+  account: null,
+  asked: false,
+  chats: [],
+  open: null,
+  page: "chat",
+  sidebar: localStorage.getItem(sidebarKey) !== "closed",
+  sidebarWidth:
+    Number(localStorage.getItem(sidebarWidthKey)) || sidebarSize.usual,
+  environment: localStorage.getItem(environmentKey) === "yes",
+  search: null,
+  said: {},
+  autoHere: "",
+  trail: [],
+  at: -1,
+  pulls: {},
+  toast: "",
+  undo: null,
+  seen: JSON.parse(seenBefore || "{}"),
+  ask: null,
+  draft: null,
+  editing: null,
+  panel: null,
+  reply: null,
+  wide: false,
+  keys: false,
+  thinking: localStorage.getItem(thinkingKey) === "shown",
+};
+
+const subscribers = new Set<() => void>();
+
+function set(next: Partial<State>) {
+  state = { ...state, ...next };
+  for (const s of subscribers) s();
+}
+
+// get is the state as it is now, for what runs outside React.
+export const get = () => state;
+
+// signedOut says ollama.com said the person isn't signed in. Without Ollama
+// running it can't say, which isn't the same.
+export const signedOut = (s: State) =>
+  !!s.account && !s.account.signedIn && !!s.account.signinUrl;
+
+// agentMode says chats work with files and commands in a folder, with what
+// goes with that: folders, Ask and Auto, and what changed.
+export const agentMode = (s: State) => !!s.app?.prefs.agent;
+
+export function useStore<T>(select: (s: State) => T): T {
+  return useSyncExternalStore(
+    (s) => {
+      subscribers.add(s);
+      return () => subscribers.delete(s);
+    },
+    () => select(state),
+  );
+}
+
+// held keeps the events that come while a chat's snapshot is on its way,
+// to apply the ones after it once it arrives.
+let held: Event[] = [];
+
+on((e) => {
+  held.push(e);
+  apply(e);
+});
+
+function apply(e: Event) {
+  switch (e.type) {
+    case "chat.changed":
+      return changed(e.chat);
+    case "chat.deleted":
+      forget(e.id);
+      if (state.open?.chat.id === e.id) newChat();
+      return;
+    case "chat.block": {
+      // A held message, sent, takes its own place as it lands.
+      const ask = state.ask;
+      if (
+        ask?.sending &&
+        ask.chat === e.id &&
+        e.block.kind === "user" &&
+        e.block.text === ask.text
+      ) {
+        landed.add(`${e.id}:${e.block.id}`);
+        set({ ask: null });
+      }
+      // So does one that was changed.
+      if (e.block.kind === "user" && state.editing) {
+        landed.add(`${e.id}:${e.block.id}`);
+      }
+      return edit(e.seq, e.id, (blocks) =>
+        upsert(
+          e.block.kind === "user"
+            ? blocks.filter((b) => b.id !== state.editing)
+            : blocks,
+          e.block,
+        ),
+      );
+    }
+    case "chat.text":
+      return edit(e.seq, e.id, (blocks) =>
+        blocks.map((b) =>
+          b.id === e.block ? { ...b, text: (b.text ?? "") + e.delta } : b,
+        ),
+      );
+    case "chat.output":
+      return edit(e.seq, e.id, (blocks) =>
+        blocks.map((b) => (b.id === e.block ? { ...b, output: e.output } : b)),
+      );
+    case "chat.replaced":
+      // What's left of the chat is on screen already.
+      for (const b of e.blocks) landed.add(`${e.id}:${b.id}`);
+      // A message being changed stays until it's there anew, right after.
+      return edit(e.seq, e.id, (blocks) => [
+        ...e.blocks,
+        ...blocks.filter((b) => b.id === state.editing),
+      ]);
+    case "chat.queued": {
+      const open = state.open;
+      if (!open || e.seq <= open.seq || open.chat.id !== e.id) return;
+      set({ open: { ...open, queued: e.queued } });
+      return;
+    }
+    case "model.pull": {
+      const { seq: _, type: __, ...pull } = e;
+      set({ pulls: { ...state.pulls, [e.model]: pull } });
+      if (pull.done) {
+        refresh("models").catch(() => {});
+        // The message that waited for the model goes.
+        const ask = state.ask;
+        if (ask?.download && ask.model === e.model && !pull.error) release(ask);
+      }
+      return;
+    }
+    case "app.update":
+      return state.app && set({ app: { ...state.app, update: e.ready } });
+    case "app.show":
+      return show(e.page);
+    case "view.toggle":
+      if (e.name === "thinking") showThinking(!state.thinking);
+      if (e.name === "sidebar") toggleSidebar();
+      if (e.name === "changes") togglePanel();
+      if (e.name === "keys") showKeys(!state.keys);
+      return;
+  }
+}
+
+// see marks chats as seen as they are now.
+function see(chats: Summary[]) {
+  const seen = { ...state.seen };
+  for (const c of chats) if (!c.incognito) seen[c.id] = c.updated;
+  localStorage.setItem(seenKey, JSON.stringify(seen));
+  set({ seen });
+}
+
+// unread says whether a chat changed since the person last looked at it,
+// and has stopped, so it has something new for them.
+export function unread(c: Summary, s: State = state): boolean {
+  if (c.status === "working" || c.status === "waiting") return false;
+  const at = s.seen[c.id];
+  return !!c.status && (!at || Date.parse(c.updated) > Date.parse(at));
+}
+
+// forget takes a deleted chat out of the list, and out of the way back.
+function forget(id: string) {
+  const { chats, trail, at } = state;
+  set({
+    chats: chats.filter((c) => c.id !== id),
+    trail: trail.filter((t) => t !== id),
+    at: at - trail.slice(0, at + 1).filter((t) => t === id).length,
+  });
+}
+
+// changed takes a chat's new summary. The list keeps the latest first,
+// and leaves out a new chat until something's said in it.
+function changed(chat: Summary) {
+  const open = state.open;
+  const chats = state.chats.filter((c) => c.id !== chat.id);
+  if (!chat.incognito && (chat.status || chat.title !== "New chat")) {
+    chats.push(chat);
+  }
+  chats.sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated));
+  set({ chats });
+  if (open?.chat.id === chat.id) {
+    set({ open: { ...open, chat } });
+    if (state.page === "chat") see([chat]);
+  }
+}
+
+// landed are messages that were held in a chat and then sent, by their chat
+// and block: they're already on screen, so they don't arrive again.
+export const landed = new Set<string>();
+
+// edit changes the blocks of the open chat.
+function edit(seq: number, id: string, f: (blocks: Block[]) => Block[]) {
+  const open = state.open;
+  if (!open || seq <= open.seq || open.chat.id !== id) return;
+  set({ open: { ...open, blocks: f(open.blocks) } });
+}
+
+function upsert(blocks: Block[], block: Block): Block[] {
+  return blocks.some((b) => b.id === block.id)
+    ? blocks.map((b) => (b.id === block.id ? block : b))
+    : [...blocks, block];
+}
+
+// showThinking shows or hides what models thought, and has the View menu
+// tick it.
+export function showThinking(on: boolean) {
+  localStorage.setItem(thinkingKey, on ? "shown" : "hidden");
+  set({ thinking: on });
+  call("window.view", { thinking: on }).catch(() => {});
+}
+
+// toast shows a short message, such as what went wrong, for a moment.
+let toastTimer = 0;
+export function toast(message: unknown, undo: State["undo"] = null) {
+  const text = message instanceof Error ? message.message : String(message);
+  set({ toast: text, undo });
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(
+    () => set({ toast: "", undo: null }),
+    undo ? 7000 : 4000,
+  );
+}
+
+// Actions.
+
+export async function boot() {
+  try {
+    const [app, chats] = await Promise.all([
+      call<AppState>("app.state"),
+      call<Summary[]>("chat.list"),
+    ]);
+    set({ app, chats });
+    // The first time, every chat there is has been seen.
+    if (seenBefore === null) see(chats);
+    show(app.page || "new");
+    prefetch(app);
+    call("window.view", { thinking: state.thinking }).catch(() => {});
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// What Settings and Apps show is kept here, so they open with all of it at
+// once rather than filling in, and look again quietly each time. The app
+// loads it as it starts.
+const loaders = {
+  ollama: () => call<Ollama>("ollama.get"),
+  models: () => call<Models>("model.list"),
+  apps: () => call<AppList>("apps.list"),
+  claude: () => call<Claude>("apps.state", { app: "claude", catalog: true }),
+  chatgpt: () => call<ChatGPT>("apps.state", { app: "chatgpt", catalog: true }),
+};
+type Kept = {
+  ollama: Ollama;
+  models: Models;
+  apps: AppList;
+  claude: Claude;
+  chatgpt: ChatGPT;
+};
+const kept: Partial<Kept> = {};
+// failed is what went wrong the last time one of them was looked at.
+const failed: Partial<Record<keyof Kept, string>> = {};
+const keptSubscribers = new Set<() => void>();
+
+function keptChanged() {
+  for (const s of keptSubscribers) s();
+}
+
+export function keep<K extends keyof Kept>(key: K, value: Kept[K]) {
+  kept[key] = value;
+  delete failed[key];
+  keptChanged();
+}
+
+// refresh looks again at one of them. Those who ask while it's looking
+// share what it finds.
+const looking: { [K in keyof Kept]?: Promise<Kept[K]> } = {};
+export function refresh<K extends keyof Kept>(key: K): Promise<Kept[K]> {
+  const now = looking[key] as Promise<Kept[K]> | undefined;
+  if (now) return now;
+  const look = load(key).finally(() => delete looking[key]);
+  (looking as Record<K, Promise<Kept[K]>>)[key] = look;
+  return look;
+}
+
+async function load<K extends keyof Kept>(key: K): Promise<Kept[K]> {
+  try {
+    const value = (await loaders[key]()) as Kept[K];
+    keep(key, value);
+    return value;
+  } catch (err) {
+    failed[key] = err instanceof Error ? err.message : String(err);
+    keptChanged();
+    throw err;
+  }
+}
+
+// useKept is one of them as last seen, and what went wrong looking at it
+// if anything did. It looks again when a page that shows it opens.
+export function useKept<K extends keyof Kept>(
+  key: K,
+): [Kept[K] | undefined, string | undefined] {
+  const subscribe = (s: () => void) => {
+    keptSubscribers.add(s);
+    return () => keptSubscribers.delete(s);
+  };
+  const value = useSyncExternalStore(subscribe, () => kept[key]);
+  const error = useSyncExternalStore(subscribe, () => failed[key]);
+  useEffect(() => {
+    refresh(key).catch(() => {});
+  }, [key]);
+  return [value, error];
+}
+
+async function prefetch(app: AppState) {
+  const keys: (keyof Kept)[] = ["ollama", "apps"];
+  if (app.host.apps) keys.push("claude", "chatgpt");
+  for (const key of keys) refresh(key).catch(() => {});
+  refreshAccount();
+  // Ollama may still be starting, with the app. Until it's up there's no
+  // telling who's signed in, or which model suits this computer.
+  let late = false;
+  while (!(await refresh("models").catch(() => null))) {
+    late = true;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (!late) return;
+  refreshState().catch(() => {});
+  refreshAccount();
+}
+
+export async function refreshState() {
+  set({ app: await call<AppState>("app.state") });
+}
+
+// refreshAccount looks again at who's signed in. Signing in happens in the
+// browser, so the app looks again when its window comes back.
+export async function refreshAccount() {
+  try {
+    set({ account: await call<Account>("account"), asked: true });
+  } catch {
+    // The account stays as it was last seen.
+    set({ asked: true });
+  }
+  // Back from signing in, the message held for it goes.
+  if (state.ask?.waiting && state.account?.signedIn) sendAsked();
+}
+
+// Coming back to the window, what changed in the open chat's folder is
+// counted again, as something else may have changed it.
+window.addEventListener("focus", () => {
+  refreshAccount();
+  if (state.page === "chat" && state.open?.blocks.length)
+    call("chat.look", { id: state.open.chat.id }).catch(() => {});
+});
+
+// signIn opens ollama.com to sign in, in the browser; the app looks again
+// when the window comes back. Without the address, Settings says how.
+export function signIn(signup = false) {
+  const url = state.account?.signinUrl;
+  if (!url) return show("settings");
+  openURL(url + (signup ? "&signup=true" : ""));
+}
+
+// openURL opens a page in the browser, as a link does.
+export function openURL(url: string) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noreferrer";
+  a.click();
+}
+
+export async function signOut() {
+  try {
+    await call("account.signout");
+    await Promise.all([refreshAccount(), refreshState()]);
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// opens counts the chats opened, so a slow snapshot doesn't replace one
+// asked for after it.
+let opens = 0;
+
+// openChat shows a chat. Back and forward move through the trail without
+// adding to it.
+export async function openChat(id: string, fromTrail = false) {
+  const n = ++opens;
+  held = [];
+  try {
+    const snap = await call<Snapshot>("chat.open", { id });
+    if (n !== opens) return;
+    const was = state.open?.chat;
+    let { trail, at } = state;
+    if (!fromTrail && trail[at] !== id && !snap.chat.incognito) {
+      trail = [...trail.slice(0, at + 1), id];
+      at = trail.length - 1;
+    }
+    set({ open: snap, page: "chat", search: null, trail, at, editing: null });
+    if (was?.id !== id) set({ reply: null });
+    see([snap.chat]);
+    for (const e of held) apply(e);
+    // An incognito chat goes once another's open.
+    if (was?.incognito && was.id !== id) {
+      call("chat.delete", { id: was.id }).catch(() => {});
+    }
+  } catch (err) {
+    toast(err);
+  }
+}
+
+export function go(by: number) {
+  const at = state.at + by;
+  if (at < 0 || at >= state.trail.length) return;
+  set({ at });
+  openChat(state.trail[at], true);
+}
+
+// newChat opens a chat with nothing said in it yet.
+export async function newChat() {
+  try {
+    const chat = await call<Summary>("chat.new");
+    // A chat whose message is held is still empty, so it's the new one:
+    // the message goes back in the box.
+    if (state.ask?.chat === chat.id) dropAsk();
+    await openChat(chat.id);
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// newIncognito opens an incognito chat: it isn't kept on this computer or
+// listed, and it goes when another chat opens or the app quits.
+export async function newIncognito() {
+  try {
+    const chat = await call<Summary>("chat.new", { incognito: true });
+    await openChat(chat.id);
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// leaveIncognito goes back to the chat open before, or to a new one, and the
+// incognito chat goes.
+export function leaveIncognito() {
+  const back = state.trail[state.at];
+  if (back) openChat(back, true);
+  else newChat();
+}
+
+// missing says a model runs here, and isn't downloaded yet.
+const missing = (m: Model) => !m.cloud && !m.installed;
+
+// send sends a message in the chat open, and says whether it went. Signed
+// out, a message for a model in Ollama Cloud waits in the chat for the
+// person to sign in, and one for a model that isn't here waits for it to
+// download.
+export async function send(
+  text: string,
+  title?: string,
+  files: Outgoing[] = [],
+): Promise<boolean> {
+  const id = state.open?.chat.id;
+  if (!id || (!text.trim() && !files.length)) return false;
+  const model = state.app?.prefs.model ?? "";
+  if (kept.models?.models.some((m) => m.name === model && missing(m))) {
+    set({ ask: { chat: id, model, text, title, files, download: true } });
+    return true;
+  }
+  if (/(:cloud|-cloud)$/.test(model) && signedOut(state)) {
+    set({ ask: { chat: id, model, text, title, files } });
+    return true;
+  }
+  return post(id, text, title, files);
+}
+
+// post sends a message. Files go by their path, or their data: their small
+// copies are the page's.
+async function post(
+  id: string,
+  text: string,
+  title?: string,
+  files: Outgoing[] = [],
+) {
+  try {
+    await call("chat.send", {
+      id,
+      text,
+      title,
+      files: files.map(({ name, path, data }) => ({ name, path, data })),
+    });
+    return true;
+  } catch (err) {
+    toast(err);
+    return false;
+  }
+}
+
+// stop stops the reply. Messages the model hadn't got to come back to the
+// message box.
+export async function stop(id: string) {
+  try {
+    putBack(await call<Queued[]>("chat.stop", { id }));
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// unqueue takes back a message the model hasn't got to, to change it.
+export async function unqueue(id: string, item: string) {
+  try {
+    putBack(await call<Queued[]>("chat.unqueue", { id, item }));
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// discard removes a message the model hasn't got to.
+export function discard(id: string, item: string) {
+  call("chat.unqueue", { id, item }).catch(toast);
+}
+
+function putBack(queued: Queued[]) {
+  if (!queued?.length) return;
+  draft(
+    queued
+      .map((q) => q.text)
+      .filter(Boolean)
+      .join("\n\n"),
+    queued.flatMap((q) => q.files ?? []),
+  );
+}
+
+// startEditing opens a message to change it, or with null, closes it as it
+// was.
+export function startEditing(block: string | null) {
+  set({ editing: block });
+}
+
+// editMessage changes a message, and the chat carries on from there.
+// With restore, the files changed since are put back. It says whether it
+// did.
+export async function editMessage(
+  block: string,
+  text: string,
+  restore = false,
+): Promise<boolean> {
+  const open = state.open;
+  if (!open) return false;
+  const id = open.chat.id;
+  try {
+    if (open.queued?.length) putBack(await call("chat.unqueue", { id }));
+    const r = await call<PutBack>("chat.edit", { id, block, text, restore });
+    set({ editing: null, reply: null });
+    leftAlone(r);
+    return true;
+  } catch (err) {
+    toast(err);
+    return false;
+  }
+}
+
+// again has the reply to a message written again. If it changed files, the
+// message opens, to say what happens to them.
+export async function again(block: string) {
+  const b = state.open?.blocks.find((b) => b.id === block);
+  if (!b) return;
+  try {
+    const id = state.open!.chat.id;
+    if (await call<number>("chat.since", { id, block })) startEditing(block);
+    else await editMessage(block, b.text ?? "");
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// unedit undoes the last edit.
+export function unedit(id: string) {
+  call("chat.unedit", { id }).catch(toast);
+}
+
+// undoChanges puts back the files a reply changed, or with redo, changes
+// them again.
+export async function undoChanges(id: string, block: string, redo: boolean) {
+  try {
+    leftAlone(await call<PutBack>("chat.undo", { id, block, redo }));
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// commandTo stops a running command, or sends it to the background.
+export async function commandTo(
+  id: string,
+  block: string,
+  to: "stop" | "background",
+) {
+  try {
+    await call(`command.${to}`, { id, block });
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// leftAlone says which files weren't put back.
+function leftAlone({ skipped = [] }: PutBack) {
+  if (!skipped.length) return;
+  const name = skipped[0].split("/").pop();
+  toast(
+    skipped.length === 1
+      ? `${name} changed since, so it was left as it is`
+      : `${skipped.length} files changed since, so they were left as they are`,
+  );
+}
+
+// setFolder changes the folder a chat works in.
+export async function setFolder(id: string, folder: string) {
+  try {
+    await call("chat.folder", { id, folder });
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// setWorktree has a new chat work in a worktree of its folder, or not.
+export function setWorktree(id: string, worktree: boolean) {
+  call("chat.worktree", { id, worktree }).catch(toast);
+}
+
+// pickFolder has the person choose the folder a chat works in.
+export async function pickFolder(id: string) {
+  try {
+    const { path } = await call<{ path: string }>("folder.pick", {
+      title: "Choose a folder to work in",
+    });
+    if (path) await setFolder(id, path);
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// reveal shows a chat's folder, or a file in it, in Finder or File
+// Explorer.
+export function reveal(id: string, path = "") {
+  call("folder.reveal", { id, path }).catch(toast);
+}
+
+// showPanel shows something in the panel beside a chat, or with null, puts
+// it away. reply is the end of the reply whose changes to show.
+export function showPanel(panel: State["panel"], reply: string | null = null) {
+  set({ panel, reply, wide: !!panel && state.wide });
+}
+
+export function widen(wide: boolean) {
+  set({ wide });
+}
+
+export function approve(
+  id: string,
+  block: string,
+  allow: boolean,
+  always = false,
+) {
+  call("chat.approve", { id, block, allow, always }).catch(toast);
+}
+
+// rename and remove change the list when Go says the chat changed.
+export function rename(id: string, title: string) {
+  call("chat.rename", { id, title }).catch(toast);
+}
+
+// pin keeps a chat at the top of the list, or lets it go.
+export function pin({ id, pinned }: Summary) {
+  call("chat.mark", { id, pinned: !pinned }).catch(toast);
+}
+
+// archive takes a chat out of the list, and offers it back for a moment, or
+// puts one back.
+export async function archive({ id, pinned, archived }: Summary) {
+  const open = state.page === "chat" && state.open?.chat.id === id;
+  try {
+    await call("chat.mark", { id, archived: !archived });
+    if (archived) return;
+    if (open) newChat();
+    toast("Chat archived", async () => {
+      await call("chat.mark", { id, pinned });
+      if (open) await openChat(id);
+    });
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// remove deletes a chat, and offers it back for a moment.
+export async function remove(id: string) {
+  try {
+    await call("chat.delete", { id });
+    toast("Chat deleted", async () => {
+      await call("chat.restore", { id });
+      await openChat(id);
+    });
+  } catch (err) {
+    toast(err);
+  }
+}
+
+export async function undo() {
+  const back = state.undo;
+  if (!back) return;
+  set({ toast: "", undo: null });
+  try {
+    await back();
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// setPrefs changes what new messages run with, and says whether it did.
+export async function setPrefs(prefs: Partial<Prefs>): Promise<boolean> {
+  if (!state.app) return false;
+  try {
+    const app = await call<AppState>("prefs.set", {
+      prefs: { ...state.app.prefs, ...prefs },
+    });
+    set({ app });
+    return true;
+  } catch (err) {
+    toast(err);
+    return false;
+  }
+}
+
+export function pull(model: string) {
+  set({ pulls: { ...state.pulls, [model]: { model, completed: 0 } } });
+  call("model.pull", { model }).catch(toast);
+}
+
+// pickModel uses a model picked in the model menu, one to download as it
+// downloads. One found on ollama.com is listed from then on, which for one in
+// the cloud takes a download too, of next to nothing.
+export function pickModel(m: Model) {
+  const list = kept.models;
+  const known = list?.models.find((k) => k.name === m.name);
+  if (list && !known) keep("models", { ...list, models: [...list.models, m] });
+  if (!known || missing(known)) pull(m.name);
+  setPrefs({ model: m.name, effort: "" });
+}
+
+// lookUp finds a model on ollama.com by its whole name: to download, and in
+// Ollama Cloud.
+export const lookUp = (text: string) => call<Model[]>("model.find", { text });
+
+// useDownload is how big a model's download is, in GB, if it isn't here, once
+// ollama.com says. Its size in the list is the memory it needs.
+const downloads = new Map<string, number>();
+export function useDownload(m?: Model): string {
+  const name = m && missing(m) ? m.name : "";
+  const [, found] = useState(0);
+  useEffect(() => {
+    if (!name || downloads.has(name)) return;
+    lookUp(name)
+      .then((all) => {
+        const size = all.find((f) => f.name === name)?.size;
+        if (size) found(downloads.set(name, size).size);
+      })
+      .catch(() => {});
+  }, [name]);
+  return gigabytes(downloads.get(name));
+}
+
+// gigabytes is a size as people say it: "0.5 GB" or "18 GB".
+export const gigabytes = (n = 0) =>
+  n ? `${(n / 1e9).toFixed(n < 1e10 ? 1 : 0)} GB` : "";
+
+// sendAsked sends the message held back to Ollama Cloud, once the person's
+// signed in.
+export function sendAsked() {
+  const ask = state.ask;
+  if (!ask) return;
+  if (signedOut(state)) {
+    set({ ask: { ...ask, waiting: true } });
+    signIn();
+    return;
+  }
+  release(ask);
+}
+
+// release sends the message held back, which stays in its place as it goes.
+function release(ask: NonNullable<State["ask"]>) {
+  const sending = { ...ask, waiting: false, sending: true };
+  set({ ask: sending });
+  post(ask.chat, ask.text, ask.title, ask.files).then((ok) => {
+    if (!ok) set({ ask: null, draft: ask });
+    else if (state.ask === sending) set({ ask: null });
+  });
+}
+
+// sendHere sends the message held back to a model on this computer
+// instead, which the chat then uses.
+export async function sendHere(model: string) {
+  const ask = state.ask;
+  if (!ask) return;
+  const sending = { ...ask, waiting: false, sending: true };
+  set({ ask: sending });
+  const ok =
+    (await setPrefs({ model, effort: "" })) &&
+    (await post(ask.chat, ask.text, ask.title, ask.files));
+  if (!ok) set({ ask: null, draft: ask });
+  else if (state.ask === sending) set({ ask: null });
+}
+
+// dropAsk keeps the message held back from going, and puts it back in the
+// message box.
+export function dropAsk() {
+  const ask = state.ask;
+  if (ask) set({ ask: null, draft: ask });
+}
+
+export function takeDraft() {
+  set({ draft: null });
+}
+
+// show shows a page: the chat, one chat, a new one, an incognito one, Apps
+// or Settings.
+export function show(page: Page) {
+  if (page === "apps" || page === "settings") return set({ page });
+  set({ page: "chat" });
+  if (page.startsWith("chat/")) return void openChat(page.slice(5));
+  if (page === "incognito") newIncognito();
+  else if (page === "new" || !state.open) newChat();
+}
+
+// blank says the chat open has nothing said in it yet.
+export function blank({ open, ask }: State = state): boolean {
+  return !!open && !open.blocks.length && ask?.chat !== open.chat.id;
+}
+
+// draft puts text in the message box.
+export function draft(text: string, files?: Outgoing[]) {
+  set({ draft: { text, files } });
+}
+
+export function toggleSidebar() {
+  if (!squeezed)
+    localStorage.setItem(sidebarKey, state.sidebar ? "closed" : "open");
+  set({ sidebar: !state.sidebar, search: null });
+}
+
+// squeeze puts the sidebar away once there's no room for it beside the chat,
+// and has it back as it was once there is.
+let squeezed = false;
+export function squeeze(small: boolean) {
+  if (small === squeezed) return;
+  squeezed = small;
+  const sidebar = !small && localStorage.getItem(sidebarKey) !== "closed";
+  if (sidebar !== state.sidebar) set({ sidebar, search: null });
+}
+
+export function toggleEnvironment() {
+  localStorage.setItem(environmentKey, state.environment ? "no" : "yes");
+  set({ environment: !state.environment });
+}
+
+// sizeSidebar makes the sidebar as wide as the person drags it.
+export function sizeSidebar(to: number) {
+  const { min, max } = sidebarSize;
+  const sidebarWidth = Math.round(Math.min(max, Math.max(min, to)));
+  localStorage.setItem(sidebarWidthKey, String(sidebarWidth));
+  set({ sidebarWidth });
+}
+
+// togglePanel shows or hides what changed, once the chat's begun.
+export function togglePanel() {
+  if (!state.open?.blocks.length) return;
+  showPanel(state.panel ? null : "changes");
+}
+
+// showKeys shows or hides the list of hotkeys.
+export function showKeys(keys: boolean) {
+  set({ keys });
+}
+
+// waiting is the first call in the chat open that waits for the person.
+export function waiting(s: State = state): Block | undefined {
+  return s.open?.blocks.find((b) => b.kind === "tool" && b.state === "waiting");
+}
+
+// answer answers that call.
+export function answer(allow: boolean, always = false) {
+  const b = waiting();
+  if (b) approve(state.open!.chat.id, b.id, allow, always && !!b.always);
+}
+
+// autoWorks says whether Auto runs with the model in use: one in Ollama Cloud,
+// or one here with enough context to review its own calls.
+export const autoWorks = (s: State) => {
+  const model = s.app?.prefs.model ?? "";
+  return /(:cloud|-cloud)$/.test(model) || (!!model && s.autoHere === model);
+};
+
+// foundAuto notes whether Auto works with a model on this computer.
+export function foundAuto(model: string, works: boolean) {
+  const autoHere = works ? model : "";
+  if (state.autoHere !== autoHere) set({ autoHere });
+}
+
+// switchMode switches between Ask and Auto, if Auto works with the model.
+export function switchMode() {
+  const prefs = state.app?.prefs;
+  if (!prefs?.agent) return;
+  if (!autoWorks(state))
+    return toast("With a model here, Auto needs a context length of 128k");
+  setPrefs({ mode: prefs.mode === "auto" ? "ask" : "auto" });
+}
+
+// changeLast takes back the last message the model hasn't got to, or else
+// opens the last one sent, to change it.
+export function changeLast() {
+  const open = state.open;
+  const next = open?.queued?.at(-1);
+  if (next) return void unqueue(open!.chat.id, next.id);
+  const last = open?.blocks.findLast((b) => b.kind === "user");
+  if (last) startEditing(last.id);
+}
+
+// search searches the sidebar's list, opening it, or with null, stops. Chats
+// are found by name at once, and by what was said in them a moment later.
+let searches = 0;
+export function search(query: string | null) {
+  if (query !== null && !state.sidebar) toggleSidebar();
+  const n = ++searches;
+  const text = query?.trim() ?? "";
+  set({ search: query, ...(text.length < 2 && { said: {} }) });
+  if (text.length < 2) return;
+  setTimeout(() => {
+    if (n !== searches) return;
+    call<Found[]>("chat.search", { text })
+      .then((found) => {
+        if (n !== searches) return;
+        set({ said: Object.fromEntries(found.map((f) => [f.id, f.text])) });
+      })
+      .catch(() => {});
+  }, 120);
+}
+
+const named = (c: Summary, q: string) => c.title.toLowerCase().includes(q);
+
+// saidIn is the line that has what's searched for, in a chat whose name
+// doesn't.
+export function saidIn(c: Summary, s: State = state): string {
+  const q = s.search?.trim().toLowerCase();
+  return q && !named(c, q) ? (s.said[c.id] ?? "") : "";
+}
+
+// listed are the chats in the list's order: the pinned ones, then the rest,
+// the latest first. While it's searched they're those found by name, then by
+// what was said, with the archived ones after. ⌘1 to ⌘9 open them.
+export function listed({
+  chats,
+  search,
+  said,
+}: Pick<State, "chats" | "search" | "said"> = state): Summary[] {
+  const q = search?.trim().toLowerCase();
+  const place = (c: Summary) =>
+    (c.archived ? 4 : 0) +
+    (q && !named(c, q) ? 2 : 0) +
+    (c.pinned && !q ? 0 : 1);
+  return chats
+    .filter((c) => (q ? named(c, q) || c.id in said : !c.archived))
+    .sort((a, b) => place(a) - place(b));
+}

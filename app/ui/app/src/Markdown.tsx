@@ -1,0 +1,164 @@
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { Highlight } from "./Highlight";
+import { CopyButton } from "./ui";
+
+// These stay the same from one drawing to the next, so a reply streaming in
+// keeps the links and code it has rather than making them again.
+const plugins = [remarkGfm];
+const components: Components = {
+  // A link whose address was taken out, such as a javascript: one, is
+  // only its words.
+  a: ({ href, children }) =>
+    href ? (
+      <a href={href} target="_blank" rel="noreferrer">
+        {children}
+      </a>
+    ) : (
+      <span>{children}</span>
+    ),
+  img: ({ alt }) => (alt ? <span>{alt}</span> : null),
+  pre: ({ children }) => <Code>{children}</Code>,
+  // A table too wide for the chat scrolls by itself.
+  table: ({ children }) => (
+    <div className="table">
+      <table>{children}</table>
+    </div>
+  ),
+  code: ({ className, children }) => {
+    const language = className?.match(/language-(\S+)/)?.[1];
+    return (
+      <code>
+        {language ? (
+          <Highlight code={String(children ?? "")} language={language} />
+        ) : (
+          children
+        )}
+      </code>
+    );
+  },
+};
+
+// Code is a block of code, with a button that copies it.
+function Code({ children }: { children?: ReactNode }) {
+  const pre = useRef<HTMLPreElement>(null);
+  return (
+    <div className="code group/code">
+      <pre ref={pre}>{children}</pre>
+      <CopyButton
+        label="Copy code"
+        text={() => pre.current?.textContent?.trimEnd() ?? ""}
+        className="absolute top-1.5 right-1.5 bg-page opacity-0 group-hover/code:opacity-100 focus-visible:opacity-100"
+      />
+    </div>
+  );
+}
+
+// Markdown draws a reply, styled by .md in index.css. react-markdown builds
+// React elements rather than HTML, so a reply can't put markup in the page.
+// Links open in the browser. An image shows as its description: loading it
+// would tell its site whatever the model put in the address.
+//
+// A reply streaming in (live) shows at a steady pace however its words
+// arrive, drawn up to a hard edge with nothing fading, and its markdown
+// never shows half written: see useSteady and tidy. A reply cut off as
+// it wrote, when the person sent another message, ends as cleanly.
+export const Markdown = memo(function Markdown({
+  text,
+  live = false,
+}: {
+  text: string;
+  live?: boolean;
+}) {
+  const [shown, moving] = useSteady(text, live);
+  return (
+    <div className="md">
+      <ReactMarkdown remarkPlugins={plugins} components={components}>
+        {moving ? tidy(shown) : tidy(text, true)}
+      </ReactMarkdown>
+    </div>
+  );
+});
+
+// useSteady is how much of a reply to show, and whether it's still
+// moving. While the reply streams in, what's shown catches up with what's
+// come a few characters each frame, taking about a sixth of a second
+// however much is waiting: bursts of words flow in rather than jump. A
+// reply that's already there shows at once.
+function useSteady(text: string, live: boolean): [string, boolean] {
+  const [shown, setShown] = useState(text.length);
+  const latest = useRef(text);
+  latest.current = text;
+  const behind = shown < text.length;
+
+  useEffect(() => {
+    if (!live && !behind) return;
+    let frame = 0;
+    const step = () => {
+      setShown((n) => {
+        const all = latest.current;
+        if (n >= all.length) return n;
+        return Math.min(
+          all.length,
+          n + Math.max(2, Math.ceil((all.length - n) / 10)),
+        );
+      });
+      frame = requestAnimationFrame(step);
+    };
+    frame = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frame);
+  }, [live, behind]);
+
+  return [text.slice(0, shown), live || behind];
+}
+
+// begun says a reply streaming in has something to show yet.
+export const begun = (text = "") => !!tidy(text.trimStart()).trim();
+
+// tidy leaves out what a reply streaming in hasn't finished writing, so
+// its markdown never flashes as plain marks: an open bold, struck or code
+// span is closed; a link shows its text until its address is done; and a
+// line that's only a list or heading mark, or a table's top before the
+// line under it, waits. Inside an open code block, everything is code.
+// For a reply that's done, nothing waits: what's there shows.
+export function tidy(text: string, done = false): string {
+  if ((text.match(/^ {0,3}(```|~~~)/gm)?.length ?? 0) % 2) return text;
+  const gap = text.lastIndexOf("\n\n");
+  const cut = gap < 0 ? 0 : gap + 2;
+  const head = text.slice(0, cut);
+  let tail = text.slice(cut);
+
+  // A table's top waits until the line under it says it's a table.
+  if (
+    !done &&
+    /^ {0,3}\|/.test(tail) &&
+    !/^ {0,3}\|? *:?-+:? *\|/m.test(tail)
+  ) {
+    return head.trimEnd();
+  }
+  // A link or image as far as its text.
+  tail = tail
+    .replace(/!?\[([^\]\n]*)\]\([^)\n]*$/, "$1")
+    .replace(/!?\[([^\]\n]*)$/, "$1");
+  // A last line that's only a mark, or one and the start of its box or of
+  // bold text.
+  if (!done) {
+    tail = tail.replace(
+      /(^|\n)[ \t]*([-*+]|\d+[.)]|#{1,6}|>)([ \t]+(\[[ xX]\][ \t]*)?[*_~`]*)?$/,
+      "$1",
+    );
+  }
+  // An open code span closes; outside code, so do bold and struck text.
+  if ((tail.match(/`/g)?.length ?? 0) % 2) {
+    return head + (tail.endsWith("`") ? tail.slice(0, -1) : tail + "`");
+  }
+  const plain = tail.replace(/`[^`]*`/g, "");
+  for (const mark of ["**", "~~"]) {
+    if (plain.split(mark).length % 2 === 0) {
+      tail = tail.trimEnd();
+      tail = tail.endsWith(mark) ? tail.slice(0, -mark.length) : tail + mark;
+    }
+  }
+  return head + tail;
+}

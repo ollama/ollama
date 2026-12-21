@@ -1,0 +1,191 @@
+//go:build windows || darwin
+
+package ui
+
+import (
+	"bytes"
+	"encoding/json"
+	"image"
+	"image/png"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ollama/ollama/app/catalog"
+	"github.com/ollama/ollama/app/store"
+)
+
+// TestHistoryKeepsBlocks checks that every kind of block comes back from
+// the database as it went in.
+func TestHistoryKeepsBlocks(t *testing.T) {
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	h := newHistory(st)
+
+	at := time.Now().Truncate(time.Millisecond).UnixMilli()
+	blocks := []Block{
+		{Kind: "user", Text: "clean up the cart", Time: at},
+		{Kind: "thinking", Text: "Look first.", Time: at},
+		{Kind: "text", Text: "On it.", Time: at},
+		{Kind: "tool", Name: "bash", Args: map[string]any{"command": "ls"}, State: "denied", Output: "declined", Time: at},
+		{Kind: "tool", Name: "edit", Args: map[string]any{"path": "cart.js"}, State: "done", Output: "Updated cart.js (1 edit, 1 replacement).", Patch: "--- a/cart.js\n+++ b/cart.js\n", Time: at},
+		{Kind: "notice", Text: "Summarized earlier messages", State: "done", Output: "So far…", Time: at},
+		{Kind: "text", Text: "Found **2** bugs.", Time: at},
+		{Kind: "error", Text: "The model stopped.", Time: at},
+		{Kind: "error", Text: "Sign in to use GLM 5.3.", Time: at, Problem: &Problem{Kind: "signin", Notice: catalog.Notice{Title: "Sign in to use GLM 5.3", Link: "Sign in"}}},
+		{Kind: "end", Model: "glm-5.3:cloud", Time: at},
+	}
+	c := chat{ID: "c1", Title: "The cart", Folder: "/work", Created: time.UnixMilli(at)}
+	if err := st.SetChat(toChat(c, blocks)); err != nil {
+		t.Fatal(err)
+	}
+	got, back, said, _, err := h.read("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "The cart" || got.Folder != "/work" || got.Model != "glm-5.3:cloud" {
+		t.Errorf("chat = %+v", got)
+	}
+	if !reflect.DeepEqual(back, blocks) {
+		a, _ := json.MarshalIndent(back, "", " ")
+		b, _ := json.MarshalIndent(blocks, "", " ")
+		t.Errorf("blocks came back as\n%s\nnot\n%s", a, b)
+	}
+	if list := h.list(); len(list) != 1 || list[0].Title != "The cart" || list[0].Folder != "/work" {
+		t.Errorf("list = %+v", list)
+	}
+	var sees []string
+	for _, m := range said {
+		what := m.Role + ": " + m.Content
+		if len(m.ToolCalls) > 0 {
+			what = m.Role + " calls " + m.ToolCalls[0].Function.Name
+		}
+		sees = append(sees, what)
+	}
+	if want := []string{
+		"assistant calls summary", "tool: Conversation summary:\nSo far…",
+		"user: clean up the cart", "assistant: On it.",
+		"assistant calls bash", "tool: declined",
+		"assistant calls edit", "tool: Updated cart.js (1 edit, 1 replacement).",
+		"assistant: Found **2** bugs.",
+	}; !slices.Equal(sees, want) {
+		t.Errorf("the model sees %q, want %q", sees, want)
+	}
+}
+
+// TestHistorySettlesSteps checks that a step that was waiting or running as
+// the app went doesn't come back as if it still were.
+func TestHistorySettlesSteps(t *testing.T) {
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	blocks := []Block{
+		{Kind: "user", Text: "save it"},
+		{Kind: "tool", Name: "write", State: "waiting"},
+		{Kind: "tool", Name: "bash", State: "running"},
+	}
+	if err := st.SetChat(toChat(chat{ID: "c1", Created: time.Now()}, blocks)); err != nil {
+		t.Fatal(err)
+	}
+	_, back, said, _, err := newHistory(st).read("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range back {
+		if b.Kind == "tool" && b.State != "skipped" {
+			t.Errorf("%s came back %s", b.Name, b.State)
+		}
+	}
+	for _, m := range said {
+		if m.Role == "tool" && m.Content != "skipped" {
+			t.Errorf("the model sees that %s is %q", m.ToolName, m.Content)
+		}
+	}
+}
+
+// TestHistoryReadsOldChats checks that a chat the Ollama app kept before
+// opens with its messages, their files, and tool calls, each turn closed
+// with the model that answered, and that the model carrying it on sees what
+// the Ollama app sent: the files' text and the images.
+func TestHistoryReadsOldChats(t *testing.T) {
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	var pic bytes.Buffer
+	png.Encode(&pic, image.NewRGBA(image.Rect(0, 0, 4, 4)))
+	result := json.RawMessage(`{"results":["a"]}`)
+	at := time.Now().Truncate(time.Millisecond)
+	old := store.Chat{ID: "old", Title: "Search", CreatedAt: at, Messages: []store.Message{
+		{Role: "user", Content: "search the web", Attachments: []store.File{{Filename: "notes.txt", Data: []byte("x")}}},
+		{Role: "assistant", Thinking: "I should search.", Model: "gpt-oss:20b", ToolCalls: []store.ToolCall{{Type: "function", Function: store.ToolFunction{Name: "web_search", Arguments: `{"query":"ollama"}`}}}},
+		{Role: "tool", ToolName: "web_search", ToolResult: &result},
+		{Role: "assistant", Content: "Here's what I found.", Model: "gpt-oss:20b", UpdatedAt: at.Add(time.Minute)},
+		{Role: "user", Content: "what's this?", Attachments: []store.File{{Filename: "photo.png", Data: pic.Bytes()}}},
+		{Role: "assistant", Content: "A black square.", Model: "gemma4"},
+	}}
+	if err := st.SetChat(old); err != nil {
+		t.Fatal(err)
+	}
+	_, blocks, said, _, err := newHistory(st).read("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, b := range blocks {
+		kinds = append(kinds, b.Kind)
+	}
+	if want := []string{"user", "thinking", "tool", "text", "end", "user", "text", "end"}; !reflect.DeepEqual(kinds, want) {
+		t.Fatalf("kinds = %v, want %v", kinds, want)
+	}
+	if e := blocks[4]; e.Model != "gpt-oss:20b" || !e.Local || e.Time != at.Add(time.Minute).UnixMilli() {
+		t.Errorf("first turn's end = %+v", e)
+	}
+	if e := blocks[7]; e.Model != "gemma4" {
+		t.Errorf("second turn's end = %+v", e)
+	}
+	if len(said) != 4 || said[0].Content != "search the web\n--- File: notes.txt ---\nx\n--- End of notes.txt ---" ||
+		said[1].Content != "Here's what I found." || said[2].Content != "what's this?" || len(said[2].Images) != 1 {
+		t.Errorf("the model sees %+v", said)
+	}
+	if u := blocks[0]; u.Text != "search the web" || len(u.Files) != 1 || u.Files[0].Name != "notes.txt" || u.Files[0].Thumb != "" {
+		t.Errorf("user = %q, files %+v", u.Text, u.Files)
+	}
+	if b := blocks[2]; b.Name != "web_search" || b.Args["query"] != "ollama" || b.Output != `{"results":["a"]}` || b.State != "done" {
+		t.Errorf("tool = %+v", b)
+	}
+}
+
+// TestEarlierSummarized checks a chat that was summarized carries on from the
+// summary and the messages kept beside it, rather than from all of it.
+func TestEarlierSummarized(t *testing.T) {
+	said := func(role, text string) store.Message { return store.Message{Role: role, Content: text} }
+	note := func(state string, kept *int) store.Message {
+		return store.Message{Role: "notice", ToolResult: raw(toolResult{State: state, Output: "THE SUMMARY", Kept: kept})}
+	}
+	none, two := 0, 2
+	chat := []store.Message{said("user", "one"), said("assistant", "1"), said("user", "two"), said("assistant", "2"), said("user", "three")}
+	for _, tt := range []struct {
+		name string
+		note store.Message
+		want string
+	}{
+		{"kept two", note("done", &two), "SUMMARY two 2 three 3"},
+		{"kept none", note("done", &none), "three SUMMARY 3"},
+		{"from before kept was kept", note("done", nil), "SUMMARY three 3"},
+		{"failed", note("failed", nil), "one 1 two 2 three 3"},
+	} {
+		var got []string
+		for _, m := range earlier(append(slices.Clone(chat), tt.note, said("assistant", "3"))) {
+			switch {
+			case strings.Contains(m.Content, "THE SUMMARY"):
+				got = append(got, "SUMMARY")
+			case m.Content != "":
+				got = append(got, m.Content)
+			}
+		}
+		if s := strings.Join(got, " "); s != tt.want {
+			t.Errorf("%s: the model sees %q, want %q", tt.name, s, tt.want)
+		}
+	}
+}

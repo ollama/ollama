@@ -3,7 +3,7 @@
 package main
 
 // #cgo CFLAGS: -x objective-c
-// #cgo LDFLAGS: -framework Webkit -framework Cocoa -framework LocalAuthentication -framework ServiceManagement
+// #cgo LDFLAGS: -framework Webkit -framework Cocoa -framework LocalAuthentication -framework ServiceManagement -framework UserNotifications
 // #include "app_darwin.h"
 // #include "../../updater/updater_darwin.h"
 // typedef const char cchar_t;
@@ -32,7 +32,7 @@ import (
 	"unsafe"
 
 	"github.com/ollama/ollama/api"
-	appui "github.com/ollama/ollama/app/ui"
+	"github.com/ollama/ollama/app/ui"
 	"github.com/ollama/ollama/app/updater"
 	"github.com/ollama/ollama/app/version"
 	ollamaAuth "github.com/ollama/ollama/auth"
@@ -102,11 +102,11 @@ var (
 	claudeShutdownTimeout         = 30 * time.Second
 	claudeRecommendationsClient   = &http.Client{Timeout: 3 * time.Second}
 	claudeRecommendationsEndpoint = func() string {
-		return strings.TrimRight(appui.OllamaDotCom, "/") + "/api/experimental/model-recommendations?app=claude-desktop"
+		return strings.TrimRight(ui.OllamaDotCom, "/") + "/api/experimental/model-recommendations?app=claude-desktop"
 	}
 	claudeCloudModelsClient   = &http.Client{Timeout: 3 * time.Second}
 	claudeCloudModelsEndpoint = func() string {
-		return strings.TrimRight(appui.OllamaDotCom, "/") + "/api/tags"
+		return strings.TrimRight(ui.OllamaDotCom, "/") + "/api/tags"
 	}
 	signOllamaData            = ollamaAuth.Sign
 	claudeModelsLoader        = loadClaudeDesktopModels
@@ -121,15 +121,11 @@ var (
 
 var errClaudeDesktopAccessUnavailable = errors.New("Ollama couldn't verify the selected models. Try again")
 
-// TODO(jmorganca): pre-create the window and pass
-// it to the webview instead of using the internal one
+// StartUI shows the window at one of the app's paths, such as /settings.
 //
 //export StartUI
 func StartUI(path *C.cchar_t) {
-	p := C.GoString(path)
-	wv.Run(p)
-	styleWindow(wv.webview.Window())
-	C.setWindowDelegate(wv.webview.Window())
+	openUI(C.GoString(path))
 }
 
 //export ShowUI
@@ -137,30 +133,9 @@ func ShowUI() {
 	openUI("/")
 }
 
-//export IsOnboardingActive
-func IsOnboardingActive() C.bool {
-	return C._Bool(wv.OnboardingActive())
-}
-
-func openUI(path string) {
-	if wv.IsRunning() && wv.webview != nil {
-		showWindow(wv.webview.Window())
-		return
-	}
-	p := C.CString(path)
-	defer C.free(unsafe.Pointer(p))
-	StartUI(p)
-}
-
-func openAppsUI() {
-	p := C.CString("/connect")
-	defer C.free(unsafe.Pointer(p))
-	C.uiRequest(p)
-}
-
 //export StopUI
 func StopUI() {
-	wv.Terminate()
+	closeUI()
 }
 
 //export StartUpdate
@@ -512,6 +487,9 @@ func UpdateAvailable(ver string) error {
 	// TODO (jmorganca): find a better check for development mode than checking the bundle path
 	if updater.BundlePath != "" {
 		C.updateAvailable()
+		if page != nil {
+			page.UpdateReady()
+		}
 	}
 	return nil
 }
@@ -1721,7 +1699,7 @@ func ClaudeDesktopDownloadRequest(authorization **C.char) *C.char {
 	}
 	*authorization = nil
 
-	req, err := newSignedOllamaRequest(context.Background(), http.MethodGet, claudeDesktopDownloadEndpoint(appui.OllamaDotCom))
+	req, err := newSignedOllamaRequest(context.Background(), http.MethodGet, claudeDesktopDownloadEndpoint(ui.OllamaDotCom))
 	if err != nil {
 		slog.Warn("failed to prepare Claude Desktop download request", "error", err)
 		return nil
@@ -1875,23 +1853,6 @@ func logStartup() {
 	slog.Info("starting Ollama", "app", appPath, "version", version.Version, "OS", updater.UserAgentOS)
 }
 
-func hideWindow(ptr unsafe.Pointer) {
-	C.hideWindow(C.uintptr_t(uintptr(ptr)))
-}
-
-func showWindow(ptr unsafe.Pointer) {
-	C.showWindow(C.uintptr_t(uintptr(ptr)))
-}
-
-func styleWindow(ptr unsafe.Pointer) {
-	C.styleWindow(C.uintptr_t(uintptr(ptr)))
-}
-
-func setOnboardingWindowStyle(ptr unsafe.Pointer, enabled bool) {
-	styleWindow(ptr)
-	C.setWindowResizable(C.uintptr_t(uintptr(ptr)), C.bool(!enabled))
-}
-
 func runInBackground() {
 	cmd := exec.Command(filepath.Join(updater.BundlePath, "Contents", "MacOS", "Ollama"), "hidden")
 	if cmd != nil {
@@ -1906,14 +1867,6 @@ func runInBackground() {
 	}
 }
 
-func drag(ptr unsafe.Pointer) {
-	C.drag(C.uintptr_t(uintptr(ptr)))
-}
-
-func doubleClick(ptr unsafe.Pointer) {
-	C.doubleClick(C.uintptr_t(uintptr(ptr)))
-}
-
 //export handleConnectURL
 func handleConnectURL() {
 	handleConnectURLScheme()
@@ -1921,3 +1874,12 @@ func handleConnectURL() {
 
 // checkAndHandleExistingInstance is not needed on non-Windows platforms
 func checkAndHandleExistingInstance(_ string) {}
+
+// desktopApps connects Claude Desktop and ChatGPT for the page.
+func desktopApps() ui.Apps { return desktop{} }
+
+// installUpdate installs the downloaded update and starts the new version,
+// as Restart to update in the menu does.
+func installUpdate() {
+	C.requestUpdate()
+}

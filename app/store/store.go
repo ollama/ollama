@@ -6,6 +6,7 @@
 package store
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -25,13 +26,6 @@ type File struct {
 	Data     []byte `json:"data"`
 }
 
-type User struct {
-	Name     string    `json:"name"`
-	Email    string    `json:"email"`
-	Plan     string    `json:"plan"`
-	CachedAt time.Time `json:"cachedAt"`
-}
-
 type Message struct {
 	Role              string           `json:"role"`
 	Content           string           `json:"content"`
@@ -45,8 +39,8 @@ type Message struct {
 	ToolResult        *json.RawMessage `json:"tool_result,omitempty"`
 	CreatedAt         time.Time        `json:"created_at"`
 	UpdatedAt         time.Time        `json:"updated_at"`
-	ThinkingTimeStart *time.Time       `json:"thinkingTimeStart,omitempty" ts_type:"Date | undefined" ts_transform:"__VALUE__ && new Date(__VALUE__)"`
-	ThinkingTimeEnd   *time.Time       `json:"thinkingTimeEnd,omitempty" ts_type:"Date | undefined" ts_transform:"__VALUE__ && new Date(__VALUE__)"`
+	ThinkingTimeStart *time.Time       `json:"thinkingTimeStart,omitempty"`
+	ThinkingTimeEnd   *time.Time       `json:"thinkingTimeEnd,omitempty"`
 }
 
 // MessageOptions contains optional parameters for creating a Message
@@ -109,7 +103,40 @@ type Chat struct {
 	Messages     []Message       `json:"messages"`
 	Title        string          `json:"title"`
 	CreatedAt    time.Time       `json:"created_at"`
-	BrowserState json.RawMessage `json:"browser_state,omitempty" ts_type:"BrowserStateData"`
+	BrowserState json.RawMessage `json:"browser_state,omitempty"`
+	// Folder is the folder the chat works in, if it has one.
+	Folder string `json:"folder,omitempty"`
+	// Model is the model of its last reply, in the list of chats.
+	Model string `json:"model,omitempty"`
+	// Pinned chats stay at the top of the list, and Archived ones are out of it.
+	Pinned   bool `json:"pinned,omitempty"`
+	Archived bool `json:"archived,omitempty"`
+	// Cut says the chat was kept in the middle of a reply, in the list of chats.
+	Cut bool `json:"cut,omitempty"`
+}
+
+// CutRole is the role of the last message of a chat kept in the middle of a
+// reply.
+const CutRole = "cut"
+
+// Found is a chat where some text was said, and the text around it.
+type Found struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// Change is a file one of a chat's replies changed, as it was before and
+// after. Before or After is nil if the file wasn't there.
+type Change struct {
+	// Message is which of the person's messages the reply is to, from 0.
+	Message int
+	// Path is the file's, in Folder.
+	Folder, Path  string
+	Before, After []byte
+	// Mode is the file's permissions.
+	Mode uint32
+	// Undone says the file was put back as it was before.
+	Undone bool
 }
 
 // NewChat creates a new Chat with the ID, with CreatedAt timestamp initialized
@@ -464,6 +491,27 @@ func (s *Store) syncOnboarding(settings *Settings) error {
 	return nil
 }
 
+// ChatSettings returns the chat app's own settings as JSON, or nothing if
+// it hasn't saved any.
+func (s *Store) ChatSettings() (json.RawMessage, error) {
+	if err := s.ensureDB(); err != nil {
+		return nil, err
+	}
+	data, err := s.db.getChatSettings()
+	if err != nil || data == "" {
+		return nil, err
+	}
+	return json.RawMessage(data), nil
+}
+
+// SetChatSettings saves the chat app's own settings, as JSON.
+func (s *Store) SetChatSettings(data json.RawMessage) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+	return s.db.setChatSettings(string(data))
+}
+
 func (s *Store) MarkCodexDesktopUsed() error {
 	if err := s.ensureDB(); err != nil {
 		return err
@@ -504,6 +552,32 @@ func (s *Store) SetChat(chat Chat) error {
 	return s.db.saveChat(chat)
 }
 
+// SearchChats finds the chats where the person or a model said something, as it
+// was last said in each, in no order.
+func (s *Store) SearchChats(text string) ([]Found, error) {
+	if err := s.ensureDB(); err != nil {
+		return nil, err
+	}
+	return s.db.searchChats(text)
+}
+
+// Changes returns the files a chat's replies changed, in order.
+func (s *Store) Changes(id string) ([]Change, error) {
+	if err := s.ensureDB(); err != nil {
+		return nil, err
+	}
+	return s.db.getChanges(id)
+}
+
+// SetChanges keeps the files a chat's replies changed, in place of what was
+// kept before. The chat must be kept first.
+func (s *Store) SetChanges(id string, changes []Change) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+	return s.db.setChanges(id, changes)
+}
+
 func (s *Store) DeleteChat(id string) error {
 	if err := s.ensureDB(); err != nil {
 		return err
@@ -514,8 +588,9 @@ func (s *Store) DeleteChat(id string) error {
 		return fmt.Errorf("%w: chat %s", not.Found, id)
 	}
 
-	// Also delete associated images
-	chatImgDir := filepath.Join(s.ImgDir(), id)
+	// Also delete the images the Ollama app kept for the chat.
+	dbPath := cmp.Or(s.DBPath, defaultDBPath)
+	chatImgDir := filepath.Join(filepath.Dir(dbPath), "cache", "images", id)
 	if err := os.RemoveAll(chatImgDir); err != nil {
 		// Log error but don't fail the deletion
 		slog.Warn("failed to delete chat images", "chat_id", id, "error", err)
@@ -538,55 +613,6 @@ func (s *Store) SetWindowSize(width, height int) error {
 	}
 
 	return s.db.setWindowSize(width, height)
-}
-
-func (s *Store) UpdateLastMessage(chatID string, message Message) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.updateLastMessage(chatID, message)
-}
-
-func (s *Store) AppendMessage(chatID string, message Message) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.appendMessage(chatID, message)
-}
-
-func (s *Store) UpdateChatBrowserState(chatID string, state json.RawMessage) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.updateChatBrowserState(chatID, state)
-}
-
-func (s *Store) User() (*User, error) {
-	if err := s.ensureDB(); err != nil {
-		return nil, err
-	}
-
-	return s.db.getUser()
-}
-
-func (s *Store) SetUser(user User) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	user.CachedAt = time.Now()
-	return s.db.setUser(user)
-}
-
-func (s *Store) ClearUser() error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.clearUser()
 }
 
 func (s *Store) Close() error {

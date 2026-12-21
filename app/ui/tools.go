@@ -1,0 +1,153 @@
+//go:build windows || darwin
+
+package ui
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/agent/tools"
+	"github.com/ollama/ollama/api"
+)
+
+// eachFetch asks about every web page: opening one can send data in its
+// address, so allowing one page doesn't allow the next.
+type eachFetch struct{ tools.WebFetch }
+
+func (*eachFetch) ApprovalScopeIn(map[string]any, string) string { return "" }
+
+// seenFetch is for chats that aren't in agent mode. It doesn't ask, and opens
+// only addresses that are in the chat already, from the person or the web, so
+// none can carry what else is in it.
+type seenFetch struct {
+	tools.WebFetch
+	seen func(address string) bool
+}
+
+func (*seenFetch) RequiresApproval(map[string]any, string) bool { return false }
+
+func (f *seenFetch) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
+	if address, _ := args["url"].(string); !f.seen(address) {
+		return agent.ToolResult{}, errors.New("only addresses the user gave or a web search found can be opened. Search for it first")
+	}
+	return f.WebFetch.Execute(ctx, tc, args)
+}
+
+// seen says a web address is in what the person said or what came from the web.
+func (cs *chats) seen(v *view, address string) bool {
+	address, _, _ = strings.Cut(address, "#")
+	_, address, _ = strings.Cut(address, "://")
+	address = strings.TrimSuffix(strings.TrimPrefix(address, "www."), "/")
+	if address == "" {
+		return false
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return slices.ContainsFunc(v.blocks, func(b Block) bool {
+		return b.Kind == "user" && strings.Contains(b.Text, address) ||
+			strings.HasPrefix(b.Name, "web_") && b.State == "done" && strings.Contains(b.Output, address)
+	})
+}
+
+// search searches without asking: the person turned web search on, and a
+// search goes only to ollama.com. What it finds is read like any page.
+type search struct{ tools.WebSearch }
+
+func (*search) RequiresApproval(map[string]any, string) bool { return false }
+
+// openFolder moves a chat to the folder the person wants the work in, which it
+// makes if it isn't there. Files can be read and changed only in the chat's
+// folder, and a new chat's is Ollama's own. Each move asks.
+type openFolder struct {
+	cs *chats
+	v  *view
+	t  *turn
+}
+
+const openFolderName = "open_folder"
+
+func (*openFolder) Name() string { return openFolderName }
+
+func (*openFolder) Description() string {
+	return "Move this chat to another folder on the user's computer, making it if it isn't there. File tools work only inside the current folder, so when the user wants work done somewhere else, use this by itself first. Don't link or copy the folder instead."
+}
+
+func (o *openFolder) Schema() api.ToolFunction {
+	props := api.NewToolPropertiesMap()
+	props.Set("path", api.ToolProperty{Type: api.PropertyType{"string"}, Description: "The folder, as an absolute path or one starting with ~/."})
+	return api.ToolFunction{
+		Name: o.Name(), Description: o.Description(),
+		Parameters: api.ToolFunctionParameters{Type: "object", Properties: props, Required: []string{"path"}},
+	}
+}
+
+func (*openFolder) RequiresApproval(map[string]any, string) bool { return true }
+
+func (*openFolder) ApprovalScopeIn(map[string]any, string) string { return "" }
+
+func (o *openFolder) Execute(_ context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
+	path, err := agent.RequiredStringArg(args, "path")
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	folder, err := folderAt(path, tc.WorkingDir)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		return agent.ToolResult{}, err
+	}
+	// The harness works in the folder a link leads to.
+	if folder, err = filepath.EvalSymlinks(folder); err != nil {
+		return agent.ToolResult{}, err
+	}
+	if private(folder) {
+		return agent.ToolResult{}, errPrivate
+	}
+	o.cs.mu.Lock()
+	if o.v.turn == o.t {
+		o.cs.move(o.v, folder)
+	}
+	o.cs.mu.Unlock()
+	said := "Now working in " + folder + ". Relative paths and commands start there."
+	if data, err := os.ReadFile(filepath.Join(folder, "AGENTS.md")); err == nil {
+		said += "\n\nProject instructions from AGENTS.md\n" + strings.ToValidUTF8(string(data[:min(len(data), 8192)]), "")
+	}
+	return agent.ToolResult{Content: said, WorkingDir: folder}, nil
+}
+
+var errPrivate = errors.New("chats can't work in a folder for keys or Git's own files")
+
+// folderAt is the folder a path the model gave means. A whole disk or home
+// folder is the person's to choose.
+func folderAt(path, from string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	path = strings.TrimSpace(path)
+	if rest, ok := strings.CutPrefix(path, "~"); ok && (rest == "" || rest[0] == '/' || rest[0] == filepath.Separator) {
+		path = filepath.Join(home, rest)
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cmp.Or(from, ownFolder()), path)
+	}
+	path = filepath.Clean(path)
+	if up, err := filepath.Rel(path, home); err == nil && filepath.IsLocal(up) {
+		return "", fmt.Errorf("%s is too much to work in at once: choose a folder in it, or ask the user to pick it as the chat's folder", path)
+	}
+	if private(path) {
+		return "", errPrivate
+	}
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		return "", fmt.Errorf("%s is a file, not a folder", path)
+	}
+	return path, nil
+}

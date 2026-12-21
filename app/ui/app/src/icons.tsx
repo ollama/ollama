@@ -1,0 +1,350 @@
+import { useSyncExternalStore } from "react";
+
+// Icons are SF Symbols, sized and weighted as Swift's
+// Image(systemName:).font(.system(size:weight:)). On
+// a Mac the window draws each symbol (window_darwin.m serves
+// /symbol/<name>?size=&weight= as an image at three times its size), and
+// the page paints it in the text's color through a mask, at the symbol's
+// own size. Elsewhere (Windows, and a browser during `npm run dev`) a line
+// drawing of the same name stands in.
+
+export type Weight = "regular" | "medium" | "semibold" | "bold";
+
+const symbols = !!window.webkit?.messageHandlers?.ollama;
+
+// The stand-ins, on a 24-point grid, after the system icons.
+const drawings: Record<string, string> = {
+  "bubble.left":
+    '<path d="M20 11.5a7.5 7.5 0 0 1-11.1 6.6L4 19.5l1.3-4.4A7.5 7.5 0 1 1 20 11.5z"/>',
+  "square.grid.2x2":
+    '<rect x="4" y="4" width="6.6" height="6.6" rx="1.9"/><rect x="13.4" y="4" width="6.6" height="6.6" rx="1.9"/><rect x="4" y="13.4" width="6.6" height="6.6" rx="1.9"/><rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.9"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  doc: '<path d="M7 3.5h6.5L18 8v12.5H7z"/><path d="M13.5 3.5V8H18"/>',
+  lightbulb:
+    '<path d="M9 17.5h6M10 20.5h4M12 3.5a6 6 0 0 0-3.6 10.8c.7.6 1.1 1.4 1.1 2.2h5c0-.8.4-1.6 1.1-2.2A6 6 0 0 0 12 3.5z"/>',
+  "arrow.up": '<path d="M12 19V5.5M6.5 11 12 5.5l5.5 5.5"/>',
+  "arrow.down": '<path d="M12 5v13.5M6.5 13l5.5 5.5 5.5-5.5"/>',
+  "stop.fill":
+    '<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>',
+  xmark: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+  "chevron.down": '<path d="M7 10l5 5 5-5"/>',
+  "chevron.right": '<path d="M10 7l5 5-5 5"/>',
+  "chevron.left": '<path d="M14 7l-5 5 5 5"/>',
+  checkmark: '<path d="M5.5 12.5l4 4 9-9.5"/>',
+  "hand.raised":
+    '<path d="M8.5 12.5V6.8a1.4 1.4 0 0 1 2.8 0v4.7M11.3 11V5.4a1.4 1.4 0 0 1 2.8 0V11M14.1 11V6.6a1.4 1.4 0 0 1 2.8 0v5.9M16.9 10a1.4 1.4 0 0 1 2.8 0v4.2a6.8 6.8 0 0 1-6.8 6.8h-1a6.3 6.3 0 0 1-5.3-2.9l-2.4-3.8a1.5 1.5 0 0 1 2.5-1.7l1.8 2.3"/>',
+  "hand.raised.slash":
+    '<path d="M8.5 12.5V6.8a1.4 1.4 0 0 1 2.8 0v4.7M11.3 11V5.4a1.4 1.4 0 0 1 2.8 0V11M14.1 11V6.6a1.4 1.4 0 0 1 2.8 0v5.9M16.9 10a1.4 1.4 0 0 1 2.8 0v4.2a6.8 6.8 0 0 1-6.8 6.8h-1a6.3 6.3 0 0 1-5.3-2.9l-2.4-3.8a1.5 1.5 0 0 1 2.5-1.7l1.8 2.3M4 4l16 16"/>',
+  cpu: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M10 10h4v4h-4zM9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21"/>',
+  cloud:
+    '<path d="M7.5 18.5a4.5 4.5 0 0 1-.4-9A5.8 5.8 0 0 1 18.2 9a4.75 4.75 0 0 1-.7 9.5z"/>',
+  gearshape:
+    '<circle cx="12" cy="12" r="3"/><path d="M19.4 13.5a7.6 7.6 0 0 0 0-3l2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.4 2.5A7.6 7.6 0 0 0 7 6.5l-2.4-1-2 3.4 2 1.6a7.6 7.6 0 0 0 0 3l-2 1.6 2 3.4 2.4-1a7.6 7.6 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a7.6 7.6 0 0 0 2.6-1.5l2.4 1 2-3.4z"/>',
+  folder:
+    '<path d="M3.5 7.5a2 2 0 0 1 2-2h3.7l2 2.2h7.3a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+  magnifyingglass: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.6-4.6"/>',
+  globe:
+    '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c-2.8 2.6-2.8 14.4 0 17M12 3.5c2.8 2.6 2.8 14.4 0 17"/>',
+  exclamationmark: '<path d="M12 6.5v8M12 18h.01"/>',
+  "square.on.square":
+    '<rect x="8.5" y="8.5" width="12" height="12" rx="2.6"/><path d="M15.5 8.5V6.1a2.6 2.6 0 0 0-2.6-2.6H6.1a2.6 2.6 0 0 0-2.6 2.6v6.8a2.6 2.6 0 0 0 2.6 2.6h2.4"/>',
+  terminal:
+    '<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M7.5 10l2.5 2-2.5 2M12.5 14.5h4"/>',
+  pin: '<path d="M9 3.5h6l-.6 6.2 3.1 3.4v1.6h-11v-1.6l3.1-3.4zM12 14.7v6"/>',
+  "pin.slash":
+    '<path d="M9 3.5h6l-.6 6.2 3.1 3.4v1.6h-11v-1.6l3.1-3.4zM12 14.7v6M4 4l16 16"/>',
+  archivebox:
+    '<rect x="3.5" y="4.5" width="17" height="4.6" rx="1.4"/><path d="M5 9.1v8.4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9.1M10 13h4"/>',
+  trash: '<path d="M5 7h14M10 4h4M7 7l1 13h8l1-13M10 11v5M14 11v5"/>',
+  ellipsis: '<path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="2.6"/>',
+  "lock.shield":
+    '<path d="M12 3.2l7 2.8v5.2c0 4.4-2.9 8.3-7 9.6-4.1-1.3-7-5.2-7-9.6V6z"/><path d="M9 12l2.2 2.2L15.5 10"/>',
+  "lock.shield.fill":
+    '<path d="M12 3.2l7 2.8v5.2c0 4.4-2.9 8.3-7 9.6-4.1-1.3-7-5.2-7-9.6V6z" fill="currentColor"/><rect x="9.5" y="11" width="5" height="4" rx=".8" fill="var(--color-page)" stroke="none"/><path d="M10.6 11V9.8a1.4 1.4 0 0 1 2.8 0V11" stroke="var(--color-page)"/>',
+  wifi: '<path d="M2.5 9.5a13.5 13.5 0 0 1 19 0M5.5 13a9 9 0 0 1 13 0M8.6 16.4a4.8 4.8 0 0 1 6.8 0M12 19.8h.01"/>',
+  "arrow.down.circle":
+    '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v9M8.5 13l3.5 3.5 3.5-3.5"/>',
+  "slider.horizontal.3":
+    '<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/>',
+  sparkle:
+    '<path d="M12 4l1.8 5.2L19 11l-5.2 1.8L12 18l-1.8-5.2L5 11l5.2-1.8z"/>',
+  "arrow.clockwise":
+    '<path d="M19 12a7 7 0 1 1-2-4.9"/><path d="M19.5 3.5v4.5H15"/>',
+  "exclamationmark.triangle":
+    '<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10v4.5M12 17h.01"/>',
+  "arrow.up.left.and.arrow.down.right":
+    '<path d="M10.5 10.5L5 5M5 9.5V5h4.5M13.5 13.5L19 19M19 14.5V19h-4.5"/>',
+  "arrow.down.right.and.arrow.up.left":
+    '<path d="M5 5l5.5 5.5M10.5 6v4.5H6M19 19l-5.5-5.5M13.5 18v-4.5H18"/>',
+  laptopcomputer:
+    '<rect x="5" y="5.5" width="14" height="10" rx="1.8"/><path d="M3 18.5h18"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  gauge: '<path d="M5.6 17.5a8.5 8.5 0 1 1 12.8 0"/><path d="M12 13l3.5-4"/>',
+  "person.crop.circle":
+    '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="10" r="3"/><path d="M6.5 18.2a6.5 6.5 0 0 1 11 0"/>',
+};
+
+drawings["hand.raised.fill"] = drawings["hand.raised"];
+
+const strokes: Record<Weight, number> = {
+  regular: 1.7,
+  medium: 1.9,
+  semibold: 2.1,
+  bold: 2.4,
+};
+
+// The size each symbol draws at, which the page learns from its image and
+// keeps, so the next launch lays icons out at once.
+const sizesKey = "symbol-sizes";
+const sizes: Record<string, [number, number]> = JSON.parse(
+  localStorage.getItem(sizesKey) || "{}",
+);
+const loading = new Set<string>();
+const missing = new Set<string>();
+const subscribers = new Set<() => void>();
+let measured = 0;
+
+// scale is the symbols' pixels per point: the screen's, which zooming the
+// page raises, so they're drawn again sharp when it changes, as when the
+// window moves to another screen.
+let scale = pixels();
+function pixels() {
+  return Math.min(8, Math.max(2, Math.ceil(devicePixelRatio)));
+}
+function watchScale() {
+  matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener(
+    "change",
+    () => {
+      scale = pixels();
+      changed();
+      watchScale();
+    },
+    { once: true },
+  );
+}
+if (symbols) watchScale();
+
+function changed() {
+  measured++;
+  for (const s of subscribers) s();
+}
+
+// measure learns a symbol's size from its image: key is the symbol at
+// any scale, and src the image at this one.
+function measure(key: string, src: string, at: number) {
+  if (loading.has(key)) return;
+  loading.add(key);
+  const img = new Image();
+  img.onload = () => {
+    sizes[key] = [img.naturalWidth / at, img.naturalHeight / at];
+    localStorage.setItem(sizesKey, JSON.stringify(sizes));
+    changed();
+  };
+  // A symbol this Mac doesn't know is a sparkle.
+  img.onerror = () => {
+    missing.add(key);
+    changed();
+  };
+  img.src = src;
+}
+
+function useMeasured() {
+  return useSyncExternalStore(
+    (s) => {
+      subscribers.add(s);
+      return () => subscribers.delete(s);
+    },
+    () => measured,
+  );
+}
+
+export function Icon({
+  name,
+  size = 13,
+  weight = "regular",
+  className = "",
+}: {
+  name: string;
+  size?: number;
+  weight?: Weight;
+  className?: string;
+}) {
+  useMeasured();
+  if (name === "sidebar") return <Side size={size} className={className} />;
+  if (name === "panel") {
+    return <Side size={size} className={`-scale-x-100 ${className}`} />;
+  }
+  if (name === "changes") return <Changes size={size} className={className} />;
+  if (name === "branch") return <Branch size={size} className={className} />;
+  if (name === "pencil") return <Pencil size={size} className={className} />;
+  if (name === "ghost") return <Ghost size={size} className={className} />;
+  if (symbols) {
+    const symbol = (n: string) =>
+      `ollama-app://app/symbol/${encodeURIComponent(n)}?size=${size}&weight=${weight}`;
+    let key = symbol(name);
+    if (missing.has(key)) key = symbol("sparkle");
+    const url = `${key}&scale=${scale}`;
+    const known = sizes[key];
+    if (!known) measure(key, url, scale);
+    const [w, h] = known ?? [size, size];
+    return (
+      <span
+        aria-hidden
+        className={`inline-block shrink-0 bg-current align-middle ${className}`}
+        style={{
+          width: w,
+          height: h,
+          maskImage: `url("${url}")`,
+          WebkitMaskImage: `url("${url}")`,
+          maskSize: known ? "100% 100%" : "contain",
+          WebkitMaskSize: known ? "100% 100%" : "contain",
+          maskRepeat: "no-repeat",
+          WebkitMaskRepeat: "no-repeat",
+          maskPosition: "center",
+          WebkitMaskPosition: "center",
+        }}
+      />
+    );
+  }
+  const px = Math.round(size * 1.2);
+  return (
+    <svg
+      width={px}
+      height={px}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokes[weight]}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className={`shrink-0 ${className}`}
+      dangerouslySetInnerHTML={{ __html: drawings[name] ?? drawings.sparkle }}
+    />
+  );
+}
+
+// Side is the sidebar's icon, the system's, a little rounder, and turned
+// around, the panel's.
+function Side({ size, className }: { size: number; className: string }) {
+  const px = Math.round(size * 1.3);
+  return (
+    <svg
+      width={px}
+      height={px}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      aria-hidden
+      className={`shrink-0 ${className}`}
+    >
+      <rect x="3" y="5" width="18" height="14" rx="4.5" />
+      <path d="M8.25 9.5v5" />
+    </svg>
+  );
+}
+
+// Changes is a plus and a minus in a square, for what changed in files.
+function Changes({ size, className }: { size: number; className: string }) {
+  const px = Math.round(size * 1.3);
+  return (
+    <svg
+      width={px}
+      height={px}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      aria-hidden
+      className={`shrink-0 ${className}`}
+    >
+      <rect x="4" y="4" width="16" height="16" rx="4.5" />
+      <path d="M12 7.6v4.8M9.6 10h4.8M9.6 15.6h4.8" />
+    </svg>
+  );
+}
+
+// Branch is a Git branch leaving its trunk.
+function Branch({ size, className }: { size: number; className: string }) {
+  const px = Math.round(size * 1.3);
+  return (
+    <svg
+      width={px}
+      height={px}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      aria-hidden
+      className={`shrink-0 ${className}`}
+    >
+      <circle cx="7.5" cy="5.5" r="2.2" />
+      <circle cx="7.5" cy="18.5" r="2.2" />
+      <circle cx="16.5" cy="7.5" r="2.2" />
+      <path d="M7.5 7.7v8.6M16.5 9.7c0 3.3-3 4.3-6 4.8-1.8.3-3 .9-3 1.8" />
+    </svg>
+  );
+}
+
+// Pencil is an outlined one, the app's own: the system's is a thin sliver at
+// the size of a message's buttons.
+function Pencil({ size, className }: { size: number; className: string }) {
+  const px = Math.round(size * 1.3);
+  return (
+    <svg
+      width={px}
+      height={px}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinejoin="round"
+      aria-hidden
+      className={`shrink-0 ${className}`}
+    >
+      <path d="M16.2 4.2a2 2 0 0 1 2.8 0l.8.8a2 2 0 0 1 0 2.8L8.6 19 4 20l1-4.6z" />
+    </svg>
+  );
+}
+
+// Ghost is incognito's icon, the app's own, as SF Symbols has no ghost: a
+// round head, a wavy hem, and two eyes.
+function Ghost({ size, className }: { size: number; className: string }) {
+  const px = Math.round(size * 1.3);
+  return (
+    <svg
+      width={px}
+      height={px}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className={`shrink-0 ${className}`}
+    >
+      <path d="M5 19.5V11a7 7 0 0 1 14 0v8.5c-.8.9-1.6.9-2.33 0s-1.56-.9-2.34 0-1.55.9-2.33 0-1.55-.9-2.33 0-1.56.9-2.34 0S5.8 18.6 5 19.5z" />
+      <ellipse
+        cx="9.6"
+        cy="11.2"
+        rx="1.05"
+        ry="1.45"
+        fill="currentColor"
+        stroke="none"
+      />
+      <ellipse
+        cx="14.4"
+        cy="11.2"
+        rx="1.05"
+        ry="1.45"
+        fill="currentColor"
+        stroke="none"
+      />
+    </svg>
+  );
+}

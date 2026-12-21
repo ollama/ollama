@@ -1,12 +1,11 @@
 #import "app_darwin.h"
-#import "menu.h"
+#import "window_darwin.h"
 #import "../../updater/updater_darwin.h"
 #import <AppKit/AppKit.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreServices/CoreServices.h>
 #import <Security/Security.h>
 #import <ServiceManagement/ServiceManagement.h>
-#import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 #include <errno.h>
 #include <libproc.h>
@@ -54,7 +53,7 @@ static void configureChatGPTRestartAlert(NSAlert *alert,
     [alert addButtonWithTitle:@"Restart ChatGPT"];
 }
 
-@interface AppDelegate () <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, NSURLSessionDownloadDelegate>
+@interface AppDelegate () <NSURLSessionDownloadDelegate>
 @property(strong, nonatomic) NSStatusItem *statusItem;
 @property(assign, nonatomic) BOOL updateAvailable;
 @property(assign, nonatomic) BOOL systemShutdownInProgress;
@@ -138,6 +137,7 @@ static NSImage *ollamaApplicationIcon(void) {
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification {
+    watchNotices();
     // Register for system shutdown/restart notification so we can allow termination
     [[[NSWorkspace sharedWorkspace] notificationCenter]
         addObserver:self
@@ -160,7 +160,7 @@ static NSImage *ollamaApplicationIcon(void) {
 
     NSMenuItem *appsMenuItem =
         [[NSMenuItem alloc] initWithTitle:@"Open Ollama"
-                                   action:@selector(appsUI)
+                                   action:@selector(openUI)
                             keyEquivalent:@""];
     [appsMenuItem setTarget:self];
     [menu addItem:appsMenuItem];
@@ -245,6 +245,12 @@ static NSImage *ollamaApplicationIcon(void) {
                                                 keyEquivalent:@"n"];
     [newChatItem setTarget:self];
     [fileMenu addItem:newChatItem];
+    // An incognito chat isn't kept or listed (app/ui's incognito chats).
+    NSMenuItem *incognitoItem = [[NSMenuItem alloc] initWithTitle:@"New Incognito Chat"
+                                                         action:@selector(newIncognitoChat)
+                                                  keyEquivalent:@"N"];
+    [incognitoItem setTarget:self];
+    [fileMenu addItem:incognitoItem];
     [fileMenu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *closeItem = [[NSMenuItem alloc] initWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
@@ -278,6 +284,29 @@ static NSImage *ollamaApplicationIcon(void) {
     [editMenuItem setSubmenu:editMenu];
     [mainMenu addItem:editMenuItem];
 
+    // View: what the chat shows. The page ticks Show Thinking.
+    NSMenuItem *viewMenuItem = [[NSMenuItem alloc] init];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *sidebarItem = [[NSMenuItem alloc] initWithTitle:@"Sidebar"
+                                                        action:@selector(toggleSidebar)
+                                                 keyEquivalent:@"b"];
+    [sidebarItem setTarget:self];
+    [viewMenu addItem:sidebarItem];
+    NSMenuItem *changesItem = [[NSMenuItem alloc] initWithTitle:@"Changes"
+                                                        action:@selector(toggleChanges)
+                                                 keyEquivalent:@"D"];
+    [changesItem setTarget:self];
+    [viewMenu addItem:changesItem];
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *thinkingItem = [[NSMenuItem alloc] initWithTitle:@"Show Thinking"
+                                                         action:@selector(toggleThinking)
+                                                  keyEquivalent:@""];
+    [thinkingItem setTarget:self];
+    thinkingItem.tag = ShowThinkingMenuTag;
+    [viewMenu addItem:thinkingItem];
+    [viewMenuItem setSubmenu:viewMenu];
+    [mainMenu addItem:viewMenuItem];
+
     NSMenuItem *windowMenuItem = [[NSMenuItem alloc] init];
     NSMenu *windowMenu         = [[NSMenu alloc] initWithTitle:@"Window"];
     [windowMenu addItemWithTitle:@"Minimize"
@@ -299,6 +328,11 @@ static NSImage *ollamaApplicationIcon(void) {
     [helpMenu addItemWithTitle:[NSString stringWithFormat:@"%@ Help", appName]
                         action:@selector(openHelp:)
                  keyEquivalent:@"?"];
+    NSMenuItem *keysItem = [[NSMenuItem alloc] initWithTitle:@"Hotkeys"
+                                                     action:@selector(toggleKeys)
+                                              keyEquivalent:@"/"];
+    [keysItem setTarget:self];
+    [helpMenu addItem:keysItem];
     [helpMenuItem setSubmenu:helpMenu];
     [mainMenu addItem:helpMenuItem];
     [NSApp setHelpMenu:helpMenu];
@@ -308,10 +342,9 @@ static NSImage *ollamaApplicationIcon(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (hidden || startHidden) {
             darwinStartHiddenTasks();
-        } else if (showOnboarding) {
-            StartUI("/");
         } else {
-            StartUI("/connect");
+            // The chat, where onboarding happens too the first time.
+            StartUI("/");
         }
     });
 }
@@ -353,6 +386,22 @@ static NSImage *ollamaApplicationIcon(void) {
 
 - (void)settingsUI {
     [self uiRequest:@"/settings"];
+}
+
+- (void)toggleThinking {
+    toggleView("thinking");
+}
+
+- (void)toggleSidebar {
+    toggleView("sidebar");
+}
+
+- (void)toggleChanges {
+    toggleView("changes");
+}
+
+- (void)toggleKeys {
+    toggleView("keys");
 }
 
 - (void)openUI {
@@ -766,6 +815,10 @@ didCompleteWithError:(NSError *)error {
     [self uiRequest:@"/c/new"];
 }
 
+- (void)newIncognitoChat {
+    [self uiRequest:@"/c/incognito"];
+}
+
 - (void)uiRequest:(NSString *)path {
     if (path == nil) {
         appLogInfo(@"app UI request for URL is missing");
@@ -831,11 +884,6 @@ didCompleteWithError:(NSError *)error {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 
-- (BOOL)windowShouldClose:(id)sender {
-    // Keep the webview alive without restoring the window on app activation.
-    [sender orderOut:nil];
-    return NO;
-}
 
 - (void)refreshStatusItem {
     [self.updateAvailableMenuItem setHidden:!self.updateAvailable];
@@ -1026,191 +1074,6 @@ didCompleteWithError:(NSError *)error {
     CFRelease(loginItems);
 }
 #pragma clang diagnostic pop
-
-- (void)windowWillEnterFullScreen:(NSNotification *)notification {
-    NSWindow *w = notification.object;
-    if (w.toolbar != nil) {
-        [w.toolbar setVisible:NO];            // hide the (empty) toolbar
-    }
-}
-
-- (void)windowDidExitFullScreen:(NSNotification *)notification {
-    NSWindow *w = notification.object;
-    if (w.toolbar != nil) {
-        [w.toolbar setVisible:YES];           // show it again
-    }
-}
-
-- (void)      webView:(WKWebView *)webView
-decidePolicyForNavigationAction:(WKNavigationAction *)action
-        decisionHandler:(void (^)(WKNavigationActionPolicy))handler
-{
-    NSURL *url = action.request.URL;
-    if (action.navigationType == WKNavigationTypeLinkActivated) {
-        NSString *host = [url.host lowercaseString];
-        if ([host isEqualToString:@"localhost"] ||
-            [host isEqualToString:@"127.0.0.1"]) {
-            handler(WKNavigationActionPolicyCancel);
-            NSString *path = url.path;
-            if (path.length == 0) {
-                path = @"/";
-            }
-            [self uiRequest:path];
-            return;
-        }
-
-        [[NSWorkspace sharedWorkspace] openURL:url];
-        handler(WKNavigationActionPolicyCancel);
-        return;
-    }
-    handler(WKNavigationActionPolicyAllow);
-}
-
-- (nullable WKWebView *)webView:(WKWebView *)webView
-   createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
-             forNavigationAction:(WKNavigationAction *)action
-                  windowFeatures:(WKWindowFeatures *)features
-{
-    // "Open Link in New Window" (or target="_blank") ends up here.
-    NSURL *url = action.request.URL;
-    if (url) {
-        NSString *host = [url.host lowercaseString];
-        if ([host isEqualToString:@"localhost"] ||
-            [host isEqualToString:@"127.0.0.1"]) {
-            return nil;
-        }
-        [[NSWorkspace sharedWorkspace] openURL:url];
-    }
-    return nil;
-}
-
-- (void)webView:(WKWebView *)webView
-    runJavaScriptConfirmPanelWithMessage:(NSString *)message
-    initiatedByFrame:(WKFrameInfo *)frame
-    completionHandler:(void (^)(BOOL))completionHandler {
-
-    NSAlert *alert = [[NSAlert alloc] init];
-    [alert setAlertStyle:NSAlertStyleWarning];
-    [alert setIcon:ollamaApplicationIcon()];
-
-    if ([message isEqualToString:@"Restart Claude Desktop to use Ollama? Any running task will stop."]) {
-        [alert setMessageText:@"Restart Claude Desktop to use Ollama?"];
-        [alert setInformativeText:
-            @"Claude Desktop must restart to use Ollama. Any running task will stop."];
-        [alert addButtonWithTitle:@"Restart Claude Desktop"];
-    } else if ([message isEqualToString:@"Restart Claude Desktop to remove Ollama? Any running task will stop."]) {
-        [alert setMessageText:@"Restart Claude Desktop to remove Ollama?"];
-        [alert setInformativeText:
-            @"Claude Desktop must restart to remove Ollama. Any running task will stop."];
-        [alert addButtonWithTitle:@"Restart Claude Desktop"];
-    } else if ([message hasPrefix:@"Restart ChatGPT to add Ollama models?"]) {
-        configureChatGPTRestartAlert(alert, ChatGPTRestartActionAddModels);
-    } else if ([message hasPrefix:@"Restart ChatGPT to update Ollama models?"]) {
-        configureChatGPTRestartAlert(alert, ChatGPTRestartActionUpdateModels);
-    } else if ([message hasPrefix:@"Restart ChatGPT to remove Ollama models?"]) {
-        configureChatGPTRestartAlert(alert, ChatGPTRestartActionRemoveModels);
-    } else {
-        [alert setMessageText:message];
-        [alert addButtonWithTitle:@"Confirm"];
-    }
-    [alert addButtonWithTitle:@"Cancel"];
-
-    completionHandler([alert runModal] == NSAlertFirstButtonReturn);
-}
-
-// HACK (jmorganca): remove the "Copy Link with Highlight" item from the context menu by
-// swizzling the WKWebView's willOpenMenu:withEvent: method. In the future we should probably
-// subclass the WKWebView and override the context menu items, but this is a quick fix for now.
-+ (void)load {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        [self swizzleWKWebViewContextMenu];
-    });
-}
-
-+ (void)swizzleWKWebViewContextMenu {
-    Class class = [WKWebView class];
-
-    SEL originalSelector = @selector(willOpenMenu:withEvent:);
-    SEL swizzledSelector = @selector(ollama_willOpenMenu:withEvent:);
-
-    Method originalMethod = class_getInstanceMethod(class, originalSelector);
-    Method swizzledMethod = class_getInstanceMethod(class, swizzledSelector);
-    BOOL didAddMethod = class_addMethod(class, originalSelector,
-                                       method_getImplementation(swizzledMethod),
-                                       method_getTypeEncoding(swizzledMethod));
-
-    if (didAddMethod) {
-        class_replaceMethod(class,
-                           swizzledSelector,
-                           method_getImplementation(originalMethod),
-                           method_getTypeEncoding(originalMethod));
-    } else {
-        method_exchangeImplementations(originalMethod, swizzledMethod);
-    }
-}
-
-@end
-
-@implementation WKWebView (OllamaContextMenu)
-- (void)ollama_willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
-    [self ollama_willOpenMenu:menu withEvent:event];
-    NSMutableArray *itemsToRemove = [NSMutableArray array];
-    for (NSMenuItem *item in menu.itemArray) {
-        if ([item.title containsString:@"Copy Link with Highlight"] ||
-            [item.title containsString:@"Open Link in New Window"] ||
-            [item.title containsString:@"Services"] ||
-            [item.title containsString:@"Download Linked File"] ||
-            [item.title containsString:@"Back"] ||
-            [item.title containsString:@"Reload"] ||
-            [item.title containsString:@"Refresh"] ||
-            [item.title containsString:@"Open Link"] ||
-            [item.title containsString:@"Copy Link"] ||
-            [item.title containsString:@"Share"]) {
-            [itemsToRemove addObject:item];
-            continue;
-        }
-    }
-
-    for (NSMenuItem *item in itemsToRemove) {
-        [menu removeItem:item];
-    }
-
-    int customItemCount = menu_get_item_count();
-    if (customItemCount > 0) {
-        menuItem* customItems = (menuItem*)menu_get_items();
-        if (customItems) {
-            NSInteger insertIndex = 0;
-            
-            for (int i = 0; i < customItemCount; i++) {
-                if (customItems[i].separator) {
-                    [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex++];
-                } else if (customItems[i].label) {
-                    NSString *label = [NSString stringWithUTF8String:customItems[i].label];
-                    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:label
-                                                                  action:@selector(handleCustomMenuItem:)
-                                                           keyEquivalent:@""];
-                    [item setTarget:self];
-                    [item setRepresentedObject:label];
-                    [item setEnabled:customItems[i].enabled];
-                    [menu insertItem:item atIndex:insertIndex++];
-                }
-            }
-            
-            // Add separator after custom items if there are remaining items
-            if (insertIndex > 0 && menu.itemArray.count > insertIndex) {
-                [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex];
-            }
-        }
-    }
-}
-
-- (void)handleCustomMenuItem:(NSMenuItem *)sender {
-    NSString *label = [sender representedObject];
-    if (label) {
-        menu_handle_selection((char*)[label UTF8String]);
-    }
-}
 
 @end
 
@@ -1637,6 +1500,13 @@ void updateAvailable() {
     });
 }
 
+// requestUpdate installs the update as its menu item does, on the main thread.
+void requestUpdate() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [appDelegate startUpdate];
+    });
+}
+
 enum ClaudeInstallResult installClaudeDesktop(void) {
     __block enum ClaudeInstallResult result = ClaudeInstallFailed;
     void (^install)(void) = ^{
@@ -1693,125 +1563,35 @@ void unregisterSelfFromLoginItem() {
     });
 }
 
-static WKWebView *FindWKWebView(NSView *root) {
-    if ([root isKindOfClass:[WKWebView class]]) {
-        return (WKWebView *)root;
-    }
-    for (NSView *child in root.subviews) {
-        WKWebView *found = FindWKWebView(child);
-        if (found) {
-            return found;
-        }
-    }
-    return nil;
-}
+// confirmAlert asks the person to confirm what the page asks, with the
+// app's wording for restarting Claude Desktop and ChatGPT.
+bool confirmAlert(const char *text) {
+    NSString *message = [NSString stringWithUTF8String:text];
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setAlertStyle:NSAlertStyleWarning];
+    [alert setIcon:ollamaApplicationIcon()];
 
-void setWindowDelegate(void* window) {
-    NSWindow *w = (__bridge NSWindow *)window;
-    [w setDelegate:appDelegate];
-    WKWebView *webView = FindWKWebView(w.contentView);
-    if (webView) {
-        webView.navigationDelegate = appDelegate;
-        webView.UIDelegate = appDelegate;
-    }
-}
-
-void hideWindow(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    [w orderOut:nil];
-}
-
-void showWindow(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-        
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSApp unhide:nil];
-        [NSApp activateIgnoringOtherApps:YES];
-        [w makeKeyAndOrderFront:nil];
-    });
-}
-
-void styleWindow(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    if (!w) return;
-
-    // Define the desired style mask
-    NSWindowStyleMask desiredStyleMask = NSWindowStyleMaskTitled |
-                    NSWindowStyleMaskClosable |
-                    NSWindowStyleMaskMiniaturizable |
-                    NSWindowStyleMaskResizable |
-                    NSWindowStyleMaskFullSizeContentView |
-                    NSWindowStyleMaskUnifiedTitleAndToolbar;
-
-    if (!(w.styleMask & NSWindowStyleMaskFullScreen)) {
-        w.styleMask = desiredStyleMask;
-    }
-
-    if (w.toolbar == nil) {
-        NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"OllamaToolbar"];
-        tb.displayMode            = NSToolbarDisplayModeIconOnly;
-        tb.showsBaselineSeparator = NO;
-        w.toolbar                 = tb;
-    }
-
-    w.titleVisibility = NSWindowTitleHidden;
-    w.titlebarAppearsTransparent = YES;
-    w.toolbarStyle = NSWindowToolbarStyleUnified;
-    w.movableByWindowBackground = NO;
-    w.hasShadow = YES;
-
-    NSView *cv = w.contentView;
-    cv.wantsLayer = YES;
-    CALayer *L = cv.layer;
-    L.cornerRadius = 0.0;
-    L.masksToBounds = NO;
-    L.borderColor = nil;
-    L.borderWidth = 0.0;
-}
-
-void setWindowResizable(uintptr_t wndPtr, bool resizable) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    if (!w) return;
-
-    if (resizable) {
-        w.styleMask |= NSWindowStyleMaskResizable;
+    if ([message isEqualToString:@"Restart Claude Desktop to use Ollama? Any running task will stop."]) {
+        [alert setMessageText:@"Restart Claude Desktop to use Ollama?"];
+        [alert setInformativeText:
+            @"Claude Desktop must restart to use Ollama. Any running task will stop."];
+        [alert addButtonWithTitle:@"Restart Claude Desktop"];
+    } else if ([message isEqualToString:@"Restart Claude Desktop to remove Ollama? Any running task will stop."]) {
+        [alert setMessageText:@"Restart Claude Desktop to remove Ollama?"];
+        [alert setInformativeText:
+            @"Claude Desktop must restart to remove Ollama. Any running task will stop."];
+        [alert addButtonWithTitle:@"Restart Claude Desktop"];
+    } else if ([message hasPrefix:@"Restart ChatGPT to add Ollama models?"]) {
+        configureChatGPTRestartAlert(alert, ChatGPTRestartActionAddModels);
+    } else if ([message hasPrefix:@"Restart ChatGPT to update Ollama models?"]) {
+        configureChatGPTRestartAlert(alert, ChatGPTRestartActionUpdateModels);
+    } else if ([message hasPrefix:@"Restart ChatGPT to remove Ollama models?"]) {
+        configureChatGPTRestartAlert(alert, ChatGPTRestartActionRemoveModels);
     } else {
-        w.styleMask &= ~NSWindowStyleMaskResizable;
+        [alert setMessageText:message];
+        [alert addButtonWithTitle:@"Confirm"];
     }
-}
+    [alert addButtonWithTitle:@"Cancel"];
 
-void drag(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    if (!w) return;
-    NSPoint mouseLoc = [NSEvent mouseLocation];
-    NSPoint locInWindow = [w convertPointFromScreen:mouseLoc];
-
-    NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
-                                    location:locInWindow
-                                modifierFlags:0
-                                    timestamp:NSTimeIntervalSince1970
-                                windowNumber:[w windowNumber]
-                                        context:nil
-                                    eventNumber:0
-                                    clickCount:1
-                                    pressure:1.0];
-    [w performWindowDragWithEvent:e];
-}
-
-void doubleClick(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    if (!w) return;
-
-    // Respect the user's Dock preference
-    NSString *action =
-        [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
-
-    if ([action isEqualToString:@"Minimize"]) {
-        [w performMiniaturize:nil];
-    } else {
-        [w performZoom:nil];
-    }
+    return [alert runModal] == NSAlertFirstButtonReturn;
 }
