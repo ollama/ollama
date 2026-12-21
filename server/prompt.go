@@ -40,10 +40,18 @@ func chatMessagesFrom(msgs []api.Message, start int) []api.Message {
 	return append(system, msgs[start:]...)
 }
 
-// canBisectChat requires a known Go renderer and alternating text turns
-// with an optional leading system message and a final user query.
+// The Qwen 3.5 renderer frames alternating text turns independently.
 func canBisectChat(m *Model, msgs []api.Message, tools []api.Tool) bool {
-	if len(tools) > 0 || len(msgs) < 3 || msgs[len(msgs)-1].Role != "user" {
+	if m.Config.Renderer != "qwen3.5" && m.Config.Renderer != "tev1" {
+		return false
+	}
+	if len(tools) > 0 || len(msgs) < 3 {
+		return false
+	}
+	// An embedded tool response can shift the last query and change
+	// which assistant turns include reasoning blocks.
+	last := msgs[len(msgs)-1]
+	if last.Role != "user" || strings.HasPrefix(strings.TrimSpace(last.Content), "<tool_response>") {
 		return false
 	}
 	for i, msg := range msgs {
@@ -60,17 +68,7 @@ func canBisectChat(m *Model, msgs []api.Message, tools []api.Tool) bool {
 			return false
 		}
 	}
-	switch m.Config.Renderer {
-	case "":
-		return m.Template.HasIndependentMessages()
-	case "qwen3.5", "tev1":
-		// An embedded tool response can shift the last query and
-		// change which assistant turns include reasoning blocks.
-		last := strings.TrimSpace(msgs[len(msgs)-1].Content)
-		return !strings.HasPrefix(last, "<tool_response>")
-	default:
-		return false
-	}
+	return true
 }
 
 // chatHistoryStart finds the earliest fitting suffix, always keeping the

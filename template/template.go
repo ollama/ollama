@@ -27,18 +27,6 @@ var indexBytes []byte
 //go:embed *.json
 var templatesFS embed.FS
 
-//go:embed chatml.gotmpl
-var chatML string
-
-//go:embed llama3-instruct.gotmpl
-var llama3Instruct string
-
-// Match the normalized line endings used by templatesOnce.
-var independentGoTemplates = []string{
-	strings.ReplaceAll(chatML, "\r\n", "\n"),
-	strings.ReplaceAll(llama3Instruct, "\r\n", "\n"),
-}
-
 var templatesOnce = sync.OnceValues(func() ([]*named, error) {
 	var templates []*named
 	if err := json.Unmarshal(indexBytes, &templates); err != nil {
@@ -79,12 +67,6 @@ type named struct {
 
 func (t named) Reader() io.Reader {
 	return bytes.NewReader(t.Bytes)
-}
-
-// HasIndependentMessages requires an exact match with a Go template that
-// frames each plain text message independently. Edits can add conditional headers.
-func (t *Template) HasIndependentMessages() bool {
-	return t != nil && slices.Contains(independentGoTemplates, t.raw)
 }
 
 func Named(s string) (*named, error) {

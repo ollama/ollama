@@ -15,11 +15,6 @@ import (
 	"github.com/ollama/ollama/template"
 )
 
-const chatMLTemplate = `{{- range .Messages }}<|im_start|>{{ .Role }}
-{{ .Content }}<|im_end|>
-{{ end }}<|im_start|>assistant
-`
-
 func truncationHistory(n int) []api.Message {
 	msgs := make([]api.Message, n)
 	for i := range msgs {
@@ -190,10 +185,7 @@ func TestChatPromptConditionalHeader(t *testing.T) {
 }
 
 func TestChatPromptRetainsMeasuredSuffix(t *testing.T) {
-	tmpl, err := template.Parse(chatMLTemplate)
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := &Model{Config: testConfigWithRenderer("tev1")}
 	opts := api.DefaultOptions()
 	system := []api.Message{{Role: "system", Content: "instructions"}}
 	msgs := truncationHistory(33)
@@ -204,22 +196,20 @@ func TestChatPromptRetainsMeasuredSuffix(t *testing.T) {
 		calls++
 		return make([]int, len(p)), nil
 	}
-	for _, m := range []*Model{{Config: testConfigWithRenderer("qwen3.5")}, {Template: tmpl}} {
-		for _, n := range []int{1, 3, len(msgs)} {
-			for i := range n {
-				want, err := renderPrompt(m, slices.Concat(system, msgs[i:n]), nil, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				opts.NumCtx = len(want)
-				if i == n-1 {
-					opts.NumCtx = 1 // Even the shortest prompt is too large.
-				}
-				calls = 0
-				got, _, _, err := chatPrompt(t.Context(), m, tokenize, &opts, slices.Concat(system, msgs[:n]), nil, nil, true)
-				if err != nil || got != want || calls > 8 {
-					t.Fatalf("length %d, cut %d, calls %d, err %v: got %q, want %q", n, i, calls, err, got, want)
-				}
+	for _, n := range []int{1, 3, len(msgs)} {
+		for i := range n {
+			want, err := renderPrompt(m, slices.Concat(system, msgs[i:n]), nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.NumCtx = len(want)
+			if i == n-1 {
+				opts.NumCtx = 1 // Even the shortest prompt is too large.
+			}
+			calls = 0
+			got, _, _, err := chatPrompt(t.Context(), m, tokenize, &opts, slices.Concat(system, msgs[:n]), nil, nil, true)
+			if err != nil || got != want || calls > 8 {
+				t.Fatalf("length %d, cut %d, calls %d, err %v: got %q, want %q", n, i, calls, err, got, want)
 			}
 		}
 	}
