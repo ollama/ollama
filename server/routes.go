@@ -646,7 +646,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		if values.Messages != nil && values.Suffix == "" && req.Template == "" {
 			genTruncate := (req.Truncate == nil || *req.Truncate) && !m.IsMLX()
 			if m.HasChatTemplate && chatModeForModel(m) == chatExecutionModeNative {
-				nativeReq, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
+				nativeReq, err := prepareNativeGenerateRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
 					Messages:    values.Messages,
 					Format:      req.Format,
 					Options:     opts,
@@ -665,7 +665,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					}
 					return
 				}
-				nativeReq.Messages, media, err = imageTaggedMessages(m, nativeReq.Messages, 0, true)
+				nativeReq.Messages, media, err = imageTaggedMessages(m, nativeReq.Messages, true)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -686,7 +686,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					prompt = b.String()
 				}
 			} else {
-				prompt, media, segments, err = chatPrompt(c.Request.Context(), m, promptTokenizer(r), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				prompt, media, segments, err = generateChatPrompt(c.Request.Context(), m, promptTokenizer(r), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -3375,20 +3375,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 	}
 
-	truncate := req.Truncate == nil || *req.Truncate
-	if m.IsMLX() {
-		truncate = false
-	}
-	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, segments, err := chatPrompt(c.Request.Context(), m, promptTokenizer(r), promptOpts, msgs, processedTools, req.Think, truncate)
-	if err != nil {
-		slog.Error("chat prompt error", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	// If debug mode is enabled, return the rendered template instead of calling the model
 	if req.DebugRenderOnly {
+		prompt, media, _, err := renderChatPrompt(m, msgs, processedTools, req.Think)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusOK, api.ChatResponse{
 			Model:     req.Model,
 			CreatedAt: time.Now().UTC(),
@@ -3401,18 +3393,6 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	var thinkTagParser *thinkingparser.Parser
-	openingTag, closingTag := thinkingparser.InferTags(m.Template.Template)
-	if req.Think != nil && req.Think.Bool() && openingTag != "" && closingTag != "" {
-		thinkTagParser = &thinkingparser.Parser{
-			OpeningTag: openingTag,
-			ClosingTag: closingTag,
-		}
-
-		if strings.HasSuffix(strings.TrimSpace(prompt), openingTag) {
-			thinkTagParser.AddContent(openingTag)
-		}
-	}
-
 	var toolParser *tools.Parser
 	if len(req.Tools) > 0 && (builtinParser == nil || !builtinParser.HasToolSupport()) {
 		toolParser = tools.NewParser(m.Template.Template, req.Tools)
@@ -3427,24 +3407,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 		var parserErr error
 
-		thinkingClose, formatFrames := prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
-		err := r.Completion(ctx, llm.CompletionRequest{
-			Prompt:          prompt,
-			Segments:        segments,
-			Media:           media,
-			Format:          req.Format,
-			JSONDocument:    jsonDocument,
-			Options:         opts,
-			Shift:           req.Shift == nil || *req.Shift,
-			Truncate:        truncate,
-			Logprobs:        req.Logprobs,
-			TopLogprobs:     req.TopLogprobs,
-			PreservedTokens: preservedTokensForCompletion(builtinParser),
-			ToolCallTag:     toolCallTagForCompletion(toolParser),
-			LeadingBOS:      leadingBOSForModel(m),
-			ThinkingClose:   thinkingClose,
-			FormatFrames:    formatFrames,
-		}, func(r llm.CompletionResponse) {
+		respond := func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return
 			}
@@ -3533,7 +3496,64 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			}
 
 			ch <- res
-		})
+		}
+
+		// Leave CompletionRequest.Truncate off. Only whole chat exchanges
+		// may be removed, even when context shifting is enabled.
+		base := llm.CompletionRequest{
+			Format:          req.Format,
+			JSONDocument:    jsonDocument,
+			Shift:           req.Shift == nil || *req.Shift,
+			Logprobs:        req.Logprobs,
+			TopLogprobs:     req.TopLogprobs,
+			PreservedTokens: preservedTokensForCompletion(builtinParser),
+			ToolCallTag:     toolCallTagForCompletion(toolParser),
+			LeadingBOS:      leadingBOSForModel(m),
+		}
+		render := func(candidate []api.Message) (llm.CompletionRequest, error) {
+			in := base
+			var err error
+			in.Prompt, in.Media, in.Segments, err = renderChatPrompt(m, candidate, processedTools, req.Think)
+			return in, err
+		}
+
+		var count func([]api.Message) (int, error)
+		// A custom Go template may add a conditional header when an
+		// exchange is removed. Check those prompts in order.
+		if counter, ok := r.(interface {
+			CountCompletionTokens(context.Context, llm.CompletionRequest) (int, error)
+		}); ok && m.Config.Renderer != "" {
+			count = func(candidate []api.Message) (int, error) {
+				in, err := render(candidate)
+				if err != nil {
+					return 0, err
+				}
+				return counter.CountCompletionTokens(ctx, in)
+			}
+		}
+		run := func(candidate []api.Message, fn func(llm.CompletionResponse)) error {
+			in, err := render(candidate)
+			if err != nil {
+				return err
+			}
+			attemptOpts := *opts
+			in.Options = &attemptOpts
+			openingTag, closingTag := thinkingparser.InferTags(m.Template.Template)
+			if req.Think != nil && req.Think.Bool() && openingTag != "" && closingTag != "" {
+				thinkTagParser = &thinkingparser.Parser{
+					OpeningTag: openingTag,
+					ClosingTag: closingTag,
+				}
+
+				if strings.HasSuffix(strings.TrimSpace(in.Prompt), openingTag) {
+					thinkTagParser.AddContent(openingTag)
+				}
+			}
+
+			in.ThinkingClose, in.FormatFrames = prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, in.Prompt)
+			return r.Completion(ctx, in, fn)
+		}
+		err := chatWithTruncation(ctx, msgs, req.Truncate == nil || *req.Truncate, count, run, respond)
 		if parserErr != nil {
 			ch <- gin.H{"error": parserErr.Error()}
 			return
@@ -3552,15 +3572,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	writeChatResponse(c, req, ch)
 }
 
-func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, nativeReq llm.ChatRequest, truncate bool) (llm.ChatRequest, error) {
-	var err error
-	nativeReq.Messages, err = truncateNativeChatMessages(ctx, m, r, optionsForPrompt(opts, r), nativeReq, truncate)
-	return nativeReq, err
-}
-
 func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time) {
-	truncate := req.Truncate == nil || *req.Truncate
-	nativeReq, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
+	nativeReq := llm.ChatRequest{
 		Messages:    msgs,
 		Tools:       req.Tools,
 		Format:      req.Format,
@@ -3569,16 +3582,6 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		Shift:       req.Shift == nil || *req.Shift,
 		Logprobs:    req.Logprobs,
 		TopLogprobs: req.TopLogprobs,
-	}, truncate)
-	if err != nil {
-		slog.Error("chat template prompt error", "error", err)
-		var serr api.StatusError
-		if errors.As(err, &serr) {
-			c.JSON(serr.StatusCode, gin.H{"error": serr.ErrorMessage})
-		} else {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		}
-		return
 	}
 
 	if req.DebugRenderOnly {
@@ -3608,7 +3611,23 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	go func() {
 		defer close(ch)
 
-		err := r.Chat(c.Request.Context(), nativeReq, func(r llm.ChatResponse) {
+		ctx := c.Request.Context()
+		var count func([]api.Message) (int, error)
+		if counter, ok := r.(interface {
+			CountChatTokens(context.Context, llm.ChatRequest) (int, error)
+		}); ok {
+			count = func(candidate []api.Message) (int, error) {
+				in := nativeReq
+				in.Messages = candidate
+				return counter.CountChatTokens(ctx, in)
+			}
+		}
+		run := func(candidate []api.Message, fn func(llm.ChatResponse)) error {
+			in, attemptOpts := nativeReq, *opts
+			in.Messages, in.Options = candidate, &attemptOpts
+			return r.Chat(ctx, in, fn)
+		}
+		err := chatWithTruncation(ctx, msgs, req.Truncate == nil || *req.Truncate, count, run, func(r llm.ChatResponse) {
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
@@ -3650,37 +3669,22 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	writeChatResponse(c, req, ch)
 }
 
-func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req llm.ChatRequest, truncate bool) ([]api.Message, error) {
-	if !truncate || opts == nil || opts.NumCtx <= 0 || len(req.Messages) <= 1 {
-		return req.Messages, nil
+func prepareNativeGenerateRequest(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req llm.ChatRequest, truncate bool) (llm.ChatRequest, error) {
+	if !truncate || len(req.Messages) <= 1 {
+		return req, nil
 	}
-
-	// The runner owns the template. A shorter history can trigger a longer
-	// header, so check each cut in order and keep the first fit.
-	renderReq := req
-	for i := range req.Messages {
-		renderReq.Messages = chatMessagesFrom(req.Messages, i)
-		prompt, err := r.ApplyChatTemplate(ctx, renderReq)
+	msgs, err := truncateGenerateMessages(m, req.Messages, optionsForPrompt(opts, r).NumCtx, func(candidate []api.Message) (int, error) {
+		in := req
+		in.Messages = candidate
+		prompt, err := r.ApplyChatTemplate(ctx, in)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 		tokens, err := r.Tokenize(ctx, prompt)
-		if err != nil {
-			return nil, err
-		}
-
-		ctxLen := len(tokens)
-		if m != nil && m.ProjectorPaths != nil {
-			ctxLen += imageNumTokens * countChatImages(renderReq.Messages)
-		}
-		if ctxLen <= opts.NumCtx {
-			break
-		}
-	}
-	if dropped := len(req.Messages) - len(renderReq.Messages); dropped > 0 {
-		slog.Debug("truncating native chat messages which exceed context length", "truncated", dropped)
-	}
-	return renderReq.Messages, nil
+		return len(tokens), err
+	})
+	req.Messages = msgs
+	return req, err
 }
 
 func countChatImages(msgs []api.Message) int {

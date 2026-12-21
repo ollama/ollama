@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -11,8 +13,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/ollama/ollama/api"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
-	"github.com/ollama/ollama/template"
 )
 
 func truncationHistory(n int) []api.Message {
@@ -27,219 +29,248 @@ func truncationHistory(n int) []api.Message {
 	return msgs
 }
 
-func TestChatPromptTruncation(t *testing.T) {
-	m := &Model{Config: testConfigWithRenderer("qwen3.5")}
-	calls := 0
-	tokenize := func(_ context.Context, prompt string, _ []llm.PromptSegment) ([]int, error) {
-		calls++
-		// One token per completed message.
-		return make([]int, strings.Count(prompt, "<|im_end|>")), nil
-	}
-	opts := api.DefaultOptions()
-	history := truncationHistory(129)
-	for _, system := range [][]api.Message{nil, {{Role: "system", Content: "instructions"}}} {
-		msgs := slices.Concat(system, history)
-		// Exercise every possible cut, including a final user message
-		// that cannot fit alongside the system message.
-		for limit := 1; limit <= len(msgs)+1; limit++ {
-			opts.NumCtx = limit
-			calls = 0
-			got, _, _, err := chatPrompt(t.Context(), m, tokenize, &opts, msgs, nil, nil, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			keep := min(len(history), max(1, limit-len(system)))
-			want, err := renderPrompt(m, slices.Concat(system, history[len(history)-keep:]), nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if diff := cmp.Diff(want, got); diff != "" {
-				t.Fatalf("limit %d (-want +got):\n%s", limit, diff)
-			}
-			maxCalls := 3 // Full prompt, exact estimate, and its neighbor.
-			if limit >= len(msgs) {
-				maxCalls = 1
-			} else if limit == len(msgs)-1 {
-				maxCalls = 2
-			}
-			if calls > maxCalls {
-				t.Fatalf("limit %d took %d calls, want at most %d", limit, calls, maxCalls)
-			}
-		}
-	}
-}
-
-func TestTruncateNativeChatMessagesWithoutTemplateMetadata(t *testing.T) {
-	// A runner can add a conditional header. The first fit is at cut 3,
-	// even though cut 8 is too long.
-	req := llm.ChatRequest{Messages: truncationHistory(11)}
-	checks := 0
-	r := &mockRunner{TemplateFn: func(_ context.Context, candidate llm.ChatRequest) (string, error) {
-		n := len(candidate.Messages)
-		if want := len(req.Messages) - checks; n != want {
-			t.Fatalf("checked %d messages, want %d", n, want)
-		}
-		checks++
-		if candidate.Messages[0].Role == "user" {
-			n += 12
-		}
-		return strings.Repeat("word ", n), nil
-	}}
-	opts := api.DefaultOptions()
-	for _, tc := range []struct{ limit, cut int }{
-		{23, 0}, // The full prompt fits exactly.
-		{8, 3},  // The first fit precedes a shorter history that is too long.
-		{1, 10}, // Keep the final user message even if it cannot fit.
-	} {
-		checks = 0
-		opts.NumCtx = tc.limit
-		got, err := truncateNativeChatMessages(t.Context(), &Model{}, r, &opts, req, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if diff := cmp.Diff(req.Messages[tc.cut:], got); diff != "" {
-			t.Fatalf("limit %d (-want +got):\n%s", tc.limit, diff)
-		}
-		if checks != tc.cut+1 {
-			t.Fatalf("limit %d took %d checks, want %d", tc.limit, checks, tc.cut+1)
-		}
-	}
-}
-
-func TestChatPromptOrderedScan(t *testing.T) {
-	m := &Model{Config: testConfigWithRenderer("qwen3.5")}
-	opts := api.DefaultOptions()
-	opts.NumCtx = 1
+func TestChatHistoryCuts(t *testing.T) {
+	sys := api.Message{Role: "system", Content: "rule", Images: []api.ImageData{{2}}}
+	dev := api.Message{Role: "developer", Content: "more rules"}
+	user := api.Message{Role: "user", Content: "question", Images: []api.ImageData{{3}}}
+	answer := api.Message{Role: "assistant", Content: "answer"}
+	call := api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "a"}, {ID: "b"}}}
+	result1 := api.Message{Role: "tool", ToolCallID: "a", Content: "one"}
+	result2 := api.Message{Role: "tool", ToolCallID: "b", Content: "two"}
+	current := api.Message{Role: "user", Content: "current"}
 	for _, tc := range []struct {
-		name    string
-		tools   api.Tools
-		index   int
-		message api.Message
+		name       string
+		msgs, want []api.Message
 	}{
-		{name: "tools", tools: api.Tools{{Type: "function"}}},
-		{name: "images", index: 8, message: api.Message{Role: "user", Images: []api.ImageData{{1}}}},
-		{name: "reasoning", index: 7, message: api.Message{Role: "assistant", Thinking: "thinking"}},
-		{name: "interleaved system", index: 8, message: api.Message{Role: "system", Content: "later system"}},
-		{name: "tool response", index: 10, message: api.Message{Role: "user", Content: "<tool_response>ok</tool_response>"}},
+		{"remove completed tools", []api.Message{sys, user, call, result2, result1, answer, current}, []api.Message{sys, current}},
+		{"keep active tools", []api.Message{sys, user, answer, current, call, result1, result2}, []api.Message{sys, current, call, result1, result2}},
+		{"keep prefill", []api.Message{sys, user, answer, current, answer}, []api.Message{sys, current, answer}},
+		{"interleaved instructions", []api.Message{sys, user, dev, answer, current}, []api.Message{sys, dev, current}},
+		{"interleaved system", []api.Message{sys, user, sys, answer, dev, current}, []api.Message{sys, sys, dev, current}},
+		{"multiple user parts", []api.Message{user, answer, current, user}, []api.Message{current, user}},
+		{"orphan tool", []api.Message{user, answer, current, result1}, nil},
+		{"parallel legacy tools", []api.Message{user, call, {Role: "tool"}, {Role: "tool"}, answer, current}, []api.Message{current}},
+		{"no output yet", []api.Message{sys, user, current}, nil},
+		{"unresolved tools", []api.Message{sys, user, call, result2, current, result1}, nil},
+		{"last user only", []api.Message{sys, current}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msgs := truncationHistory(11)
-			if tc.message.Role != "" {
-				msgs[tc.index] = tc.message
+			var got []api.Message
+			if cuts := chatHistoryCuts(tc.msgs); len(cuts) > 0 {
+				got = chatMessagesFrom(tc.msgs, cuts[0])
 			}
-			calls := 0
-			tokenize := func(_ context.Context, _ string, _ []llm.PromptSegment) ([]int, error) {
-				calls++
-				return []int{1, 2}, nil // No candidate fits.
-			}
-			if _, _, _, err := chatPrompt(t.Context(), m, tokenize, &opts, msgs, tc.tools, nil, true); err != nil {
-				t.Fatal(err)
-			}
-			if calls != len(msgs) {
-				t.Fatalf("checked %d cuts, want %d", calls, len(msgs))
+			if !cmp.Equal(got, tc.want, argsComparer) {
+				t.Fatalf("cut returned %+v", got)
 			}
 		})
 	}
 }
 
-func TestTruncateNativeChatMessagesKeepsSystemImages(t *testing.T) {
-	m := &Model{ProjectorPaths: []string{"vision"}}
-	r := &mockRunner{TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
-		return strings.Repeat("word ", len(req.Messages)), nil
-	}}
-	msgs := []api.Message{
-		{Role: "system", Content: "first"},
-		{Role: "user", Content: "old"},
-		{Role: "system", Content: "second", Images: []api.ImageData{{1}}},
-		{Role: "assistant", Content: "old answer"},
-		{Role: "user", Content: "latest"},
-	}
-	opts := api.DefaultOptions()
-	opts.NumCtx = 768 + 3
-	got, err := truncateNativeChatMessages(t.Context(), m, r, &opts, llm.ChatRequest{Messages: msgs}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if diff := cmp.Diff([]api.Message{msgs[0], msgs[2], msgs[4]}, got); diff != "" {
-		t.Fatalf("system messages and final turn (-want +got):\n%s", diff)
+func TestChatRetryGuards(t *testing.T) {
+	msgs := truncationHistory(3)
+	overflow := &llm.ContextOverflowError{PromptTokens: 4096, ContextLength: 2048}
+	other := api.StatusError{StatusCode: 400, ErrorMessage: "request (4096 tokens) exceeds the available context size (2048 tokens), try increasing it"}
+	for _, tc := range []struct {
+		name                        string
+		truncate, started, canceled bool
+		failure, want               error
+		calls                       int
+	}{
+		{"default", true, false, false, overflow, nil, 2},
+		{"disabled", false, false, false, overflow, overflow, 1},
+		{"partial output", true, true, false, overflow, overflow, 1},
+		{"canceled", true, false, true, overflow, context.Canceled, 1},
+		{"other 400", true, false, false, other, other, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			err := chatWithTruncation(ctx, msgs, tc.truncate, nil, func(m []api.Message, send func(string)) error {
+				calls++
+				if calls > 1 {
+					if !cmp.Equal(m, msgs[2:]) {
+						t.Fatal(m)
+					}
+					return nil
+				}
+				if tc.started {
+					send("partial")
+				}
+				if tc.canceled {
+					cancel()
+				}
+				return tc.failure
+			}, func(string) {})
+			if !errors.Is(err, tc.want) || calls != tc.calls {
+				t.Fatalf("calls %d err %v", calls, err)
+			}
+		})
 	}
 }
 
-func TestChatPromptConditionalHeader(t *testing.T) {
-	tmpl, err := template.Parse(`{{if eq (index .Messages 0).Role "user"}}` + strings.Repeat("header ", 12) + `{{end}}{{range .Messages}}{{.Content}} {{end}}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &Model{Template: tmpl}
-	msgs := truncationHistory(11)
-	opts := api.DefaultOptions()
-	opts.NumCtx = 8
-	got, _, _, err := chatPrompt(t.Context(), m, promptTokenizer(&mockRunner{}), &opts, msgs, nil, nil, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := renderPrompt(m, msgs[3:], nil, nil)
-	if err != nil || got != want {
-		t.Fatalf("got %q, want %q (error %v)", got, want, err)
-	}
-}
-
-func TestChatPromptRetainsMeasuredSuffix(t *testing.T) {
-	m := &Model{Config: testConfigWithRenderer("tev1")}
-	opts := api.DefaultOptions()
-	system := []api.Message{{Role: "system", Content: "instructions"}}
-	msgs := truncationHistory(33)
-	// Skew the estimate in both directions as the cut moves past this turn.
-	msgs[12].Content = strings.Repeat("long answer ", 100)
-	calls := 0
-	tokenize := func(_ context.Context, p string, _ []llm.PromptSegment) ([]int, error) {
-		calls++
-		return make([]int, len(p)), nil
-	}
-	for _, n := range []int{1, 3, len(msgs)} {
-		for i := range n {
-			want, err := renderPrompt(m, slices.Concat(system, msgs[i:n]), nil, nil)
-			if err != nil {
-				t.Fatal(err)
+// Compare every token boundary with an ordered scan. Some exchanges cost
+// much more than the average, and the pinned prefix can dominate the input.
+func TestChatTruncation(t *testing.T) {
+	for _, skew := range []bool{false, true} {
+		msgs := append([]api.Message{{Role: "system", Content: "rules"}}, truncationHistory(129)...)
+		if skew {
+			msgs[0].Content = strings.Repeat("rule ", 200)
+			msgs[17].Content = strings.Repeat("large ", 350)
+			msgs[94].Content = strings.Repeat("answer ", 83)
+		}
+		size := func(candidate []api.Message) int {
+			n := 0
+			for _, msg := range candidate {
+				n += len(strings.Fields(msg.Content))
 			}
-			opts.NumCtx = len(want)
-			if i == n-1 {
-				opts.NumCtx = 1 // Even the shortest prompt is too large.
+			return n
+		}
+		for limit := 1; limit <= size(msgs)+1; limit++ {
+			want := msgs
+			for len(want) > 2 && size(want) >= limit {
+				want = slices.Concat(msgs[:1], want[3:])
 			}
-			calls = 0
-			got, _, _, err := chatPrompt(t.Context(), m, tokenize, &opts, slices.Concat(system, msgs[:n]), nil, nil, true)
-			if err != nil || got != want || calls > 8 {
-				t.Fatalf("length %d, cut %d, calls %d, err %v: got %q, want %q", n, i, calls, err, got, want)
+			attempts, checks := 0, 0
+			count := func(m []api.Message) (int, error) {
+				checks++
+				return size(m), nil
+			}
+			run := func(m []api.Message, send func(string)) error {
+				attempts++
+				if attempts == 1 && (len(m) != len(msgs) || checks != 0) {
+					t.Fatal("expected the full request before any counts")
+				}
+				if n := size(m); n >= limit {
+					return &llm.ContextOverflowError{PromptTokens: n, ContextLength: limit}
+				}
+				if diff := cmp.Diff(want, m); diff != "" {
+					t.Fatalf("limit %d (-want +got)\n%s", limit, diff)
+				}
+				send("ok")
+				return nil
+			}
+			err := chatWithTruncation(t.Context(), msgs, true, count, run, func(string) {})
+			var overflow *llm.ContextOverflowError
+			if n := size(want); n >= limit {
+				if !errors.As(err, &overflow) || overflow.PromptTokens != n {
+					t.Fatalf("limit %d error %v, want overflow with %d tokens", limit, err, n)
+				}
+			} else if err != nil {
+				t.Fatalf("limit %d: %v", limit, err)
+			}
+			if attempts > 2 || checks > 9 || !skew && checks > 3 || size(msgs) < limit && checks != 0 {
+				t.Fatalf("limit %d, skew %t: %d attempts, %d checks", limit, skew, attempts, checks)
 			}
 		}
 	}
 }
 
-func BenchmarkChatPromptTruncation(b *testing.B) {
-	// TestMain enables debug output for every truncated prompt.
-	logger := slog.Default()
-	slog.SetDefault(slog.New(slog.DiscardHandler))
-	b.Cleanup(func() { slog.SetDefault(logger) })
+func TestChatTruncationFallback(t *testing.T) {
+	// A custom template can add a header when the first exchange changes.
+	// Without exact counts, retry whole exchanges in order.
+	var sizes []int
+	count := func([]api.Message) (int, error) { return 0, errors.ErrUnsupported }
+	err := chatWithTruncation(t.Context(), truncationHistory(13), true, count, func(m []api.Message, send func(string)) error {
+		sizes = append(sizes, len(m))
+		if len(m) != 9 {
+			return &llm.ContextOverflowError{PromptTokens: 100, ContextLength: 10}
+		}
+		return nil
+	}, func(string) {})
+	if err != nil || !slices.Equal(sizes, []int{13, 11, 9}) {
+		t.Fatalf("tried %v, error %v", sizes, err)
+	}
+}
 
-	m := &Model{Config: testConfigWithRenderer("qwen3.5")}
-	msgs := truncationHistory(129)
-	tokenize := promptTokenizer(&mockRunner{})
-	opts := api.DefaultOptions()
-	for _, limit := range []int{4096, 64} {
-		b.Run(fmt.Sprintf("ctx%d", limit), func(b *testing.B) {
-			opts.NumCtx = limit
+func TestChatRetryVerifiesCount(t *testing.T) {
+	// The measured cut appears to fit but the runner rejects it. Keep
+	// removing complete exchanges until generation actually succeeds.
+	var sizes []int
+	count := func(m []api.Message) (int, error) { return len(m), nil }
+	run := func(m []api.Message, send func(string)) error {
+		sizes = append(sizes, len(m))
+		if len(m) >= 5 {
+			return &llm.ContextOverflowError{PromptTokens: len(m) + 1, ContextLength: 6}
+		}
+		send("ok")
+		return nil
+	}
+	err := chatWithTruncation(t.Context(), truncationHistory(9), true, count, run, func(string) {})
+	if err != nil || !slices.Equal(sizes, []int{9, 5, 3}) {
+		t.Fatalf("tried %v, error %v", sizes, err)
+	}
+}
+
+func TestChatHandlerOversizedCurrentRequest(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			t.Setenv("OLLAMA_GO_TEMPLATE", "0")
+			tmpl := ""
+			if !native {
+				t.Setenv("OLLAMA_GO_TEMPLATE", "1")
+				tmpl = "{{range .Messages}}{{.Content}} {{end}}"
+			}
+			const question = "keep my entire request"
+			overflow := &llm.ContextOverflowError{PromptTokens: 8, ContextLength: 8}
+			calls := 0
+			r := &mockRunner{contextLength: 8,
+				ChatFn: func(_ context.Context, in llm.ChatRequest, _ func(llm.ChatResponse)) error {
+					calls++
+					if in.Messages[len(in.Messages)-1].Content != question {
+						return fmt.Errorf("question changed")
+					}
+					return overflow
+				},
+				CompletionFn: func(_ context.Context, in llm.CompletionRequest, _ func(llm.CompletionResponse)) error {
+					calls++
+					if in.Truncate || !strings.Contains(in.Prompt, question) {
+						return fmt.Errorf("question could be truncated")
+					}
+					return overflow
+				},
+			}
+			s := newServerWithMockRunner(t, r)
+			createMinimalGGUFModel(t, s, "chat-overflow", gguftest.KV{"tokenizer.chat_template": "{{ messages[0]['content'] }}"}, tmpl, nil)
+			for _, stream := range []bool{false, true} {
+				calls = 0
+				w := createRequest(t, s.ChatHandler, api.ChatRequest{Model: "chat-overflow", Messages: []api.Message{
+					{Role: "system", Content: "rule"}, {Role: "user", Content: "old"}, {Role: "assistant", Content: "done"}, {Role: "user", Content: question},
+				}, Stream: &stream})
+				if w.Code != http.StatusBadRequest || calls != 2 || !strings.Contains(w.Body.String(), overflow.Error()) {
+					t.Fatalf("stream %t, %d calls, HTTP %d: %s", stream, calls, w.Code, w.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkChatTruncation(b *testing.B) {
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	b.Cleanup(func() { slog.SetDefault(old) })
+	msgs := append([]api.Message{{Role: "system", Content: "rule"}}, truncationHistory(129)...)
+	for _, limit := range []int{131, 47} {
+		b.Run(fmt.Sprintf("context=%d", limit), func(b *testing.B) {
 			checks := 0
-			countingTokenize := func(ctx context.Context, prompt string, segments []llm.PromptSegment) ([]int, error) {
+			count := func(m []api.Message) (int, error) {
 				checks++
-				return tokenize(ctx, prompt, segments)
+				return len(m), nil
+			}
+			run := func(m []api.Message, _ func(string)) error {
+				if len(m) >= limit {
+					return &llm.ContextOverflowError{PromptTokens: len(m), ContextLength: limit}
+				}
+				return nil
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, _, _, err := chatPrompt(b.Context(), m, countingTokenize, &opts, msgs, nil, nil, true); err != nil {
+				if err := chatWithTruncation(b.Context(), msgs, true, count, run, func(string) {}); err != nil {
 					b.Fatal(err)
 				}
 			}
-			b.ReportMetric(float64(checks)/float64(b.N), "checks/op")
+			b.ReportMetric(float64(checks)/float64(b.N), "counts/op")
 		})
 	}
 }

@@ -309,8 +309,7 @@ func (s *llamaServerRunner) tokenizerAddsBOS() bool {
 	return kv.String("tokenizer.ggml.pre") == "lfm2"
 }
 
-func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, error) {
-	text := s.completionPrompt(req.Prompt, req.LeadingBOS)
+func (s *llamaServerRunner) completionInput(ctx context.Context, req CompletionRequest, text string) (any, error) {
 	var prompt any = text
 	if len(req.Media) == 0 {
 		segmented, err := s.segmentedPrompt(ctx, req.Prompt, req.Segments, len(req.Prompt)-len(text))
@@ -320,6 +319,29 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 		if segmented != nil {
 			prompt = segmented
 		}
+	}
+	return prompt, nil
+}
+
+func (s *llamaServerRunner) CountCompletionTokens(ctx context.Context, req CompletionRequest) (int, error) {
+	// /tokenize cannot expand media in an already rendered prompt.
+	if len(req.Media) > 0 {
+		return 0, errors.ErrUnsupported
+	}
+	text := s.completionPrompt(req.Prompt, req.LeadingBOS)
+	prompt, err := s.completionInput(ctx, req, text)
+	if err != nil {
+		return 0, err
+	}
+	tokens, err := s.tokenize(ctx, prompt, true)
+	return len(tokens), err
+}
+
+func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req CompletionRequest) (any, error) {
+	text := s.completionPrompt(req.Prompt, req.LeadingBOS)
+	prompt, err := s.completionInput(ctx, req, text)
+	if err != nil {
+		return nil, err
 	}
 	noShift := s.requestDisablesShift(req.Shift)
 	if !noShift && (!req.Truncate || len(req.Media) > 0 || s.options.NumCtx <= 1 || len(text) < s.options.NumCtx) {
@@ -450,7 +472,7 @@ func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
 func noShiftNumPredict(numPredict, numCtx, promptTokens int) (int, error) {
 	remaining := numCtx - promptTokens
 	if remaining <= 0 {
-		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return 0, &ContextOverflowError{PromptTokens: promptTokens, ContextLength: numCtx}
 	}
 	if numPredict < 0 || numPredict > remaining {
 		return remaining, nil
@@ -1791,9 +1813,10 @@ func (t llamaServerTimings) promptEvalCount() int {
 	return *t.CacheN + t.PromptN
 }
 
-type llamaServerApplyTemplateResponse struct {
-	Prompt string `json:"prompt"`
-	Error  any    `json:"error"`
+type llamaServerTemplateResponse struct {
+	InputTokens int    `json:"input_tokens"`
+	Prompt      string `json:"prompt"`
+	Error       any    `json:"error"`
 }
 
 type llamaServerTokenProb struct {
@@ -1941,7 +1964,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationError(res.StatusCode, bodyBytes)
 	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
@@ -2089,6 +2112,15 @@ func llamaServerStreamLimitError(label string, err error) error {
 	return fmt.Errorf("llama-server %s stream event exceeded %d MB limit", label, llamaServerStreamMaxBufferSize/(1000*1000))
 }
 
+func (s *llamaServerRunner) generationError(status int, body []byte) error {
+	if status == http.StatusBadRequest {
+		if overflow := ParseContextOverflow(body); overflow != nil {
+			return overflow
+		}
+	}
+	return api.StatusError{StatusCode: status, ErrorMessage: s.statusErrorMessage(body)}
+}
+
 func (s *llamaServerRunner) statusErrorMessage(body []byte) string {
 	errMsg := extractLlamaServerErrorMessage(body)
 	if errMsg == "" {
@@ -2150,49 +2182,63 @@ func convertLogprobs(probs []llamaServerTokenProb, includeTop bool) []Logprob {
 }
 
 func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatRequest) (string, error) {
+	resp, err := s.chatTemplate(ctx, req, "/apply-template")
+	return resp.Prompt, err
+}
+
+func (s *llamaServerRunner) CountChatTokens(ctx context.Context, req ChatRequest) (int, error) {
+	resp, err := s.chatTemplate(ctx, req, "/v1/chat/completions/input_tokens")
+	var status api.StatusError
+	if (errors.As(err, &status) && status.StatusCode == http.StatusNotFound) || (err == nil && resp.InputTokens <= 0) {
+		return 0, errors.ErrUnsupported
+	}
+	return resp.InputTokens, err
+}
+
+func (s *llamaServerRunner) chatTemplate(ctx context.Context, req ChatRequest, path string) (llamaServerTemplateResponse, error) {
+	var lsResp llamaServerTemplateResponse
 	data, err := s.llamaServerChatRequest(req, false)
 	if err != nil {
-		return "", err
+		return lsResp, err
 	}
 
 	body, err := json.Marshal(data)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal chat template request: %v", err)
+		return lsResp, fmt.Errorf("failed to marshal chat template request: %v", err)
 	}
 
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/apply-template", s.port)
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d%s", s.port, path)
 	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("error creating chat template request: %v", err)
+		return lsResp, fmt.Errorf("error creating chat template request: %v", err)
 	}
 	serverReq.Header.Set("Content-Type", "application/json")
 
 	res, err := s.httpClient().Do(serverReq)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			return "", err
+			return lsResp, err
 		}
-		return "", fmt.Errorf("llama-server apply-template error: %w", err)
+		return lsResp, fmt.Errorf("llama-server %s error: %w", path, err)
 	}
 	defer res.Body.Close()
 
 	bodyBytes, err := io.ReadAll(res.Body)
 	if err != nil {
-		return "", fmt.Errorf("failed reading llama-server template response: %w", err)
+		return lsResp, fmt.Errorf("failed reading llama-server template response: %w", err)
 	}
 	if res.StatusCode >= 400 {
-		return "", api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return lsResp, api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
 	}
 
-	var lsResp llamaServerApplyTemplateResponse
 	if err := json.Unmarshal(bodyBytes, &lsResp); err != nil {
-		return "", fmt.Errorf("error unmarshalling llama-server template response: %v", err)
+		return lsResp, fmt.Errorf("error unmarshalling llama-server template response: %v", err)
 	}
 	if lsResp.Error != nil {
-		return "", fmt.Errorf("llama-server template error: %v", lsResp.Error)
+		return lsResp, fmt.Errorf("llama-server template error: %v", lsResp.Error)
 	}
 
-	return lsResp.Prompt, nil
+	return lsResp, nil
 }
 
 func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(ChatResponse)) error {
@@ -2221,15 +2267,22 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 	}
 
 	if s.requestDisablesShift(req.Shift) {
-		prompt, err := s.ApplyChatTemplate(ctx, req)
+		n, err := s.CountChatTokens(ctx, req)
+		if errors.Is(err, errors.ErrUnsupported) {
+			// Older runners only expose the rendered text. A shift-enabled
+			// runner never has a projector.
+			prompt, renderErr := s.ApplyChatTemplate(ctx, req)
+			if renderErr != nil {
+				return renderErr
+			}
+			var tokens []int
+			tokens, err = s.tokenize(ctx, prompt, true)
+			n = len(tokens)
+		}
 		if err != nil {
 			return err
 		}
-		tokens, err := s.tokenize(ctx, prompt, true)
-		if err != nil {
-			return err
-		}
-		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, len(tokens))
+		req.Options.NumPredict, err = noShiftNumPredict(req.Options.NumPredict, s.options.NumCtx, n)
 		if err != nil {
 			return err
 		}
@@ -2273,7 +2326,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationError(res.StatusCode, bodyBytes)
 	}
 
 	scanner := bufio.NewScanner(res.Body)

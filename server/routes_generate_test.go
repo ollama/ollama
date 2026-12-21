@@ -541,17 +541,14 @@ func TestChatHandlerChatTemplateRouteTruncatesMessages(t *testing.T) {
 
 	mock := mockRunner{
 		contextLength: 6,
-		TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
-			var b strings.Builder
-			for _, msg := range req.Messages {
-				b.WriteString(msg.Role)
-				b.WriteByte(' ')
-				b.WriteString(msg.Content)
-				b.WriteByte(' ')
-			}
-			return b.String(), nil
-		},
 		ChatFn: func(_ context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
+			n := 0
+			for _, msg := range req.Messages {
+				n += 1 + len(strings.Fields(msg.Content))
+			}
+			if n >= 6 {
+				return &llm.ContextOverflowError{PromptTokens: n, ContextLength: 6}
+			}
 			fn(llm.ChatResponse{
 				Message:    api.Message{Role: "assistant", Content: "ok"},
 				Done:       true,

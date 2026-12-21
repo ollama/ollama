@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -54,6 +56,40 @@ func filteredEnvLogValue(key, value string) string {
 		}
 	}
 	return value
+}
+
+// ContextOverflowError is a rejection before generation, after the runner
+// has tokenized the prompt and expanded any media.
+type ContextOverflowError struct {
+	PromptTokens  int `json:"n_prompt_tokens"`
+	ContextLength int `json:"n_ctx"`
+}
+
+func (e *ContextOverflowError) Error() string {
+	return fmt.Sprintf("request (%d tokens) exceeds the available context size (%d tokens), try increasing it", e.PromptTokens, e.ContextLength)
+}
+
+func (e *ContextOverflowError) Unwrap() error {
+	return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: e.Error()}
+}
+
+// ParseContextOverflow recognizes the structured error returned by both
+// runners. Other bad requests must never trigger a retry.
+func ParseContextOverflow(body []byte) *ContextOverflowError {
+	var resp struct {
+		Error struct {
+			Type string `json:"type"`
+			ContextOverflowError
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &resp) != nil || resp.Error.Type != "exceed_context_size_error" {
+		return nil
+	}
+	e := &resp.Error.ContextOverflowError
+	if e.ContextLength <= 0 || e.PromptTokens < e.ContextLength {
+		return nil
+	}
+	return e
 }
 
 type LlamaServer interface {

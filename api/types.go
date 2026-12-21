@@ -167,12 +167,12 @@ type ChatRequest struct {
 	// responding. Can be a boolean (true/false) or a model-defined thinking level.
 	Think *ThinkValue `json:"think,omitempty"`
 
-	// Truncate is a boolean that, when set to true, truncates the chat history messages
-	// if the rendered prompt exceeds the context length limit.
+	// Truncate allows local chat to drop the oldest complete exchanges
+	// on context overflow. It defaults to true. If the instructions and
+	// current request cannot fit together, the server returns HTTP 400.
 	Truncate *bool `json:"truncate,omitempty"`
 
-	// Shift is a boolean that, when set to true, shifts the chat history
-	// when hitting the context length limit instead of erroring.
+	// Shift controls context shifting during generation.
 	Shift *bool `json:"shift,omitempty"`
 
 	// DebugRenderOnly is a debug option that, when set to true, returns the rendered

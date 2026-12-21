@@ -3,6 +3,7 @@ package llm
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -216,6 +217,20 @@ func TestLlamaServerCompletionSegmentsTruncate(t *testing.T) {
 	// The fake tokenizes the mixed prompt to 6 + 8 + 7 = 21 tokens.
 	full := fakeTokenize(mixed, 2000)
 
+	t.Run("count", func(t *testing.T) {
+		f := &segmentTestServer{}
+		runner := f.start(t)
+		in := CompletionRequest{Prompt: prompt, Segments: segments}
+		n, err := runner.CountCompletionTokens(t.Context(), in)
+		if err != nil || n != len(full) || len(f.tokenized) != 1 || !reflect.DeepEqual(f.tokenized[0], mixed) || !f.addBOS[0] {
+			t.Fatalf("count = %d, %v, tokenized %#v", n, err, f.tokenized)
+		}
+		in.Media = []MediaData{{ID: 0}}
+		if _, err := runner.CountCompletionTokens(t.Context(), in); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("rendered media count error = %v", err)
+		}
+	})
+
 	t.Run("shift", func(t *testing.T) {
 		f := &segmentTestServer{}
 		runner := f.start(t)
@@ -246,8 +261,9 @@ func TestLlamaServerCompletionSegmentsTruncate(t *testing.T) {
 		runner.launch.config.ContextShift = true
 		opts := api.DefaultOptions()
 		err := runner.Completion(t.Context(), CompletionRequest{Prompt: prompt, Segments: segments, Options: &opts, Truncate: true, Shift: false}, func(CompletionResponse) {})
-		if err == nil || !strings.Contains(err.Error(), promptTooLongMessage) {
-			t.Fatalf("Completion error = %v, want the prompt-too-long error", err)
+		var overflow *ContextOverflowError
+		if !errors.As(err, &overflow) || overflow.PromptTokens != 21 || overflow.ContextLength != 16 {
+			t.Fatalf("Completion error = %v, want an overflow of 21 tokens in a context of 16", err)
 		}
 		if len(f.tokenized) != 1 || !reflect.DeepEqual(f.tokenized[0], mixed) {
 			t.Fatalf("tokenized %#v\nwant %#v", f.tokenized, mixed)

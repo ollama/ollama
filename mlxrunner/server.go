@@ -18,6 +18,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxthread"
@@ -192,13 +193,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			TopLogprobs:      request.TopLogprobs,
 		}
 
-		if err := runner.Prepare(&request); err != nil {
-			var statusErr api.StatusError
-			if errors.As(err, &statusErr) {
-				http.Error(w, statusErr.ErrorMessage, statusErr.StatusCode)
-			} else {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-			}
+		if !runner.prepareCompletion(w, &request) {
 			return
 		}
 
@@ -312,6 +307,35 @@ func (w *statusRecorder) FlushError() error {
 }
 
 func (w *statusRecorder) Flush() { _ = w.FlushError() }
+
+// prepareCompletion returns true only when the request needs generation.
+func (r *Runner) prepareCompletion(w http.ResponseWriter, req *request) bool {
+	if err := r.Prepare(req); err != nil {
+		var overflow *llm.ContextOverflowError
+		var statusErr api.StatusError
+		if errors.As(err, &overflow) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+				"type": "exceed_context_size_error", "message": err.Error(),
+				"n_prompt_tokens": overflow.PromptTokens, "n_ctx": overflow.ContextLength,
+			}})
+		} else if errors.As(err, &statusErr) {
+			http.Error(w, statusErr.ErrorMessage, statusErr.StatusCode)
+		} else {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+		return false
+	}
+
+	if req.CountOnly {
+		req.Grammar.close()
+		json.NewEncoder(w).Encode(CompletionResponse{PromptEvalCount: len(req.Tokens), Done: true})
+		return false
+	}
+
+	return true
+}
 
 // handleTokenize tokenizes a plain text body, or a JSON tokenizeRequest.
 func (r *Runner) handleTokenize(w http.ResponseWriter, req *http.Request) {

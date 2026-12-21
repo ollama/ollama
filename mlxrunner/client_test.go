@@ -336,3 +336,32 @@ func TestClientTokenizeSegments(t *testing.T) {
 		t.Fatalf("Tokenize = %v, %v; want [0 11 11]", got, err)
 	}
 }
+
+func TestCompletionOverflowAfterMediaExpansion(t *testing.T) {
+	runner := &Runner{Model: stubMediaModel{expansion: []int32{70, 500, 500, 71}}, Tokenizer: promptTextTokenizer(t), contextLength: 8}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req.CompletionRequest); err != nil {
+			t.Error(err)
+			return
+		}
+		if runner.prepareCompletion(w, &req) {
+			t.Error("unexpected generation")
+		}
+	}))
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	// Four image tokens, then four content tokens. <x> is special only in markup.
+	in := llm.CompletionRequest{
+		Prompt: "[img-0]a<x>", Segments: []llm.PromptSegment{{Text: "[img-0]"}, {Text: "a<x>", Content: true}},
+		Media: []llm.MediaData{{ID: 0, Kind: llm.MediaKindImage, Data: []byte("img")}},
+	}
+	err := client.Completion(t.Context(), in, func(llm.CompletionResponse) { t.Error("unexpected output") })
+	var overflow *llm.ContextOverflowError
+	if !errors.As(err, &overflow) || overflow.PromptTokens != 8 || overflow.ContextLength != 8 {
+		t.Fatalf("got %v, want 8 tokens in a context of 8", err)
+	}
+	if n, err := client.CountCompletionTokens(t.Context(), in); err != nil || n != 8 {
+		t.Fatalf("count = %d, %v", n, err)
+	}
+}
