@@ -2315,6 +2315,18 @@ func TestAppendLoadModeArgs(t *testing.T) {
 			want: dio,
 		},
 		{
+			name: "explicit mmap overrides integrated cuda dio",
+			opts: mmapOn,
+			gpus: integratedCUDA,
+			want: []string{"base", "--load-mode", "mmap"},
+		},
+		{
+			name: "explicit mmap overrides integrated rocm dio",
+			opts: mmapOn,
+			gpus: integratedROCm,
+			want: []string{"base", "--load-mode", "mmap"},
+		},
+		{
 			name: "integrated metal does not select dio",
 			opts: api.DefaultOptions(),
 			gpus: integratedMetal,
@@ -3605,6 +3617,66 @@ func TestMemoryParsingWriterMemorySizeFullOffload(t *testing.T) {
 			total, vram := runner.MemorySize()
 			if total != tt.wantProcessTotal || vram != tt.wantProcessVRAM {
 				t.Fatalf("MemorySize() = %d/%d, want %d/%d", total, vram, tt.wantProcessTotal, tt.wantProcessVRAM)
+			}
+		})
+	}
+}
+
+func TestMemoryParsingWriterMemorySizeFullOffloadHostResident(t *testing.T) {
+	const (
+		gpuModelMiB  = 20600.0
+		hostModelMiB = 13428.0
+		kvMiB        = 128.0
+		computeMiB   = 300.0
+		wantVRAMMiB  = gpuModelMiB + kvMiB + computeMiB
+		wantTotalMiB = wantVRAMMiB + hostModelMiB
+	)
+	tests := []struct {
+		name         string
+		lines        []string
+		wantTotalMiB float64
+		wantVRAMMiB  float64
+	}{
+		{
+			name: "full offload counts ROCm_Host model buffer",
+			lines: []string{
+				"llm_load_tensors: offloaded 42/42 layers to GPU\n",
+				"load_tensors:        ROCm0 model buffer size = 20600.00 MiB\n",
+				"load_tensors:    ROCm_Host model buffer size = 13428.00 MiB\n",
+				"llama_kv_cache:      ROCm0 KV buffer size =   128.00 MiB\n",
+				"sched_reserve:      ROCm0 compute buffer size =   300.00 MiB\n",
+			},
+			wantTotalMiB: wantTotalMiB,
+			wantVRAMMiB:  wantVRAMMiB,
+		},
+		{
+			name: "full offload still drops mmap-backed CPU_Mapped buffer",
+			lines: []string{
+				"llm_load_tensors: offloaded 33/33 layers to GPU\n",
+				"load_tensors:        CUDA0 model buffer size =  1100.00 MiB\n",
+				"load_tensors:   CPU_Mapped model buffer size =  1500.00 MiB\n",
+				"llama_kv_cache:      CUDA0 KV buffer size =   100.00 MiB\n",
+			},
+			wantTotalMiB: 1200.0,
+			wantVRAMMiB:  1200.0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+			w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+			for _, line := range tt.lines {
+				if _, err := w.Write([]byte(line)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			total, vram := runner.MemorySize()
+			if total != uint64(tt.wantTotalMiB*1024*1024) || vram != uint64(tt.wantVRAMMiB*1024*1024) {
+				t.Fatalf("MemorySize() = %.0f/%.0f MiB, want %.0f/%.0f MiB",
+					float64(total)/1024/1024, float64(vram)/1024/1024,
+					tt.wantTotalMiB, tt.wantVRAMMiB)
 			}
 		})
 	}

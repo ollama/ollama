@@ -157,6 +157,7 @@ type llamaServerRunner struct {
 	memGPU             uint64 // actual GPU buffer size parsed from llama-server logs (bytes)
 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
+	memHostResident    uint64 // non-GPU, non-mmap buffer bytes (e.g. CPU, CPU_REPACK, ROCm_Host) that remain resident in host memory
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
 	status             *StatusWriter
@@ -784,6 +785,9 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 		if !g.Integrated {
 			continue
 		}
+		if opts.UseMMap != nil && *opts.UseMMap {
+			return append(params, "--load-mode", "mmap")
+		}
 		if strings.EqualFold(g.Library, "Vulkan") {
 			return append(params, "--load-mode", "mmap")
 		}
@@ -1317,6 +1321,7 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memGPU = 0
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
+	s.memHostResident = 0
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
 	for k := range s.vramByDevice {
@@ -3030,6 +3035,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	memGPU := s.memGPU
 	memModelFileBacked := s.memModelFileBacked
 	memCPUMappedModel := s.memCPUMappedModel
+	memHostResident := s.memHostResident
 	totalLayers := s.totalLayers
 	gpuLayers := s.gpuLayers
 	gpuLayerOverflow := s.gpuLayerOverflow
@@ -3051,7 +3057,10 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 			}
 		}
 		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 {
-			total = vram
+			// Mmap-backed CPU_Mapped weights are file-backed and can be dropped
+			// from the total, but host-resident buffers (ROCm_Host, CPU,
+			// CPU_REPACK, etc.) still consume system memory.
+			total = vram + memHostResident
 		}
 		return total, vram
 	}
@@ -3208,14 +3217,17 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
-	var total, gpu, modelFileBacked, cpuMappedModel uint64
+	var total, gpu, modelFileBacked, cpuMappedModel, hostResident uint64
 	byDevice := make(map[string]uint64)
 
 	for key, buffer := range w.buffers {
 		total += buffer.bytes
+		onGPU := isGPUBuffer(key.backend)
+		mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
+		if !onGPU && !mmapBacked {
+			hostResident += buffer.bytes
+		}
 		if key.kind == "model" {
-			onGPU := isGPUBuffer(key.backend)
-			mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
 			// Device copies and mmap views mirror the on-disk weights, so their
 			// spans can overlap and double-count on partial offload. Repacked or
 			// host-pinned CPU copies (e.g. CPU_REPACK) are separate real
@@ -3227,7 +3239,7 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 				cpuMappedModel += buffer.bytes
 			}
 		}
-		if isGPUBuffer(key.backend) {
+		if onGPU {
 			gpu += buffer.bytes
 			byDevice[deviceName(key.backend)] += buffer.bytes
 		}
@@ -3237,6 +3249,7 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	w.runner.memGPU = gpu
 	w.runner.memModelFileBacked = modelFileBacked
 	w.runner.memCPUMappedModel = cpuMappedModel
+	w.runner.memHostResident = hostResident
 	w.runner.vramByDevice = byDevice
 }
 
