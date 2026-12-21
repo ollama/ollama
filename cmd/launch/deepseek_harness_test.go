@@ -447,6 +447,98 @@ func TestEnsureDeepSeekHarnessInstalledPreservesGlobalFailureWhenNpxIsUnavailabl
 	}
 }
 
+func TestDeepSeekHarnessGlobalInstallOutsidePath(t *testing.T) {
+	testBinary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	dsh := filepath.Join(binDir, "dsh")
+	npm := filepath.Join(binDir, "npm")
+	npx := filepath.Join(binDir, "npx")
+	restore := withLaunchConfirmPolicy(launchConfirmPolicy{yes: true})
+	defer restore()
+
+	tests := []struct {
+		name        string
+		findsDSH    bool
+		findsNpx    bool
+		installFail bool
+		wantPath    string
+		wantError   string
+	}{
+		{name: "prefers installed dsh", findsDSH: true, findsNpx: true, wantPath: dsh},
+		{name: "npx when installed dsh is off PATH", findsNpx: true},
+		{name: "missing dsh and npx", wantError: "dsh was not found on PATH"},
+		{name: "npx on install failure", findsNpx: true, installFail: true},
+		{name: "install failure without npx", installFail: true, wantError: "failed to install deepseek harness"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			originalLookPath := deepSeekHarnessLookPath
+			originalCommand := deepSeekHarnessCommand
+			t.Cleanup(func() {
+				deepSeekHarnessLookPath = originalLookPath
+				deepSeekHarnessCommand = originalCommand
+			})
+			var installAttempted bool
+			deepSeekHarnessLookPath = func(name string) (string, error) {
+				switch name {
+				case "npm":
+					return npm, nil
+				case "dsh":
+					if installAttempted && test.findsDSH {
+						return dsh, nil
+					}
+				case "npx":
+					if test.findsNpx {
+						return npx, nil
+					}
+				}
+				return "", exec.ErrNotFound
+			}
+			deepSeekHarnessCommand = func(name string, args ...string) *exec.Cmd {
+				if name != npm {
+					return exec.Command(name, args...)
+				}
+				if want := []string{"install", "-g", deepSeekHarnessNpmPackage}; !slices.Equal(args, want) {
+					t.Fatalf("npm invocation = %v, want %v", args, want)
+				}
+				installAttempted = true
+				if test.installFail {
+					return exec.Command(filepath.Join(binDir, "missing-npm-binary"))
+				}
+				return exec.Command(testBinary, "-test.list=^$")
+			}
+
+			path, err := ensureDeepSeekHarnessInstalled()
+			if !installAttempted {
+				t.Fatal("expected a global npm install attempt")
+			}
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("installation error = %v, want %q", err, test.wantError)
+				}
+				return
+			}
+			if path != test.wantPath || err != nil {
+				t.Fatalf("installation path = %q, want %q, error = %v", path, test.wantPath, err)
+			}
+			cmd, err := deepSeekHarnessLaunchCommand([]string{"web"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantArgs := []string{npx, "--yes", deepSeekHarnessNpmPackage, "web"}
+			if test.findsDSH {
+				wantArgs = []string{dsh, "web"}
+			}
+			if !slices.Equal(cmd.Args, wantArgs) {
+				t.Fatalf("launch invocation = %v, want %v", cmd.Args, wantArgs)
+			}
+		})
+	}
+}
+
 func TestDeepSeekHarnessLaunchArgs(t *testing.T) {
 	got := deepSeekHarnessLaunchArgs("/tmp/ollama.cordis.yml", []string{"--port", "0"})
 	want := []string{"web", "--patch", "/tmp/ollama.cordis.yml", "--port", "0"}
