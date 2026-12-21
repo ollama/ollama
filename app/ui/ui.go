@@ -842,13 +842,6 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 	// on a 404 error on chat
 	_, err = c.Show(ctx, &api.ShowRequest{Model: req.Model})
 	if err != nil || req.ForceUpdate {
-		// Create an empty assistant message to store the model information
-		// This will be overwritten when the model responds
-		chat.Messages = append(chat.Messages, store.NewMessage("assistant", "", &store.MessageOptions{Model: req.Model}))
-		if err := s.Store.SetChat(*chat); err != nil {
-			cancelLoading()
-			return err
-		}
 		// Send download progress events while the model is being pulled
 		// TODO (jmorganca): this only shows the largest digest, but we
 		// should show the progress for the total size of the download

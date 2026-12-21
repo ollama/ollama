@@ -9,6 +9,7 @@ import {
 import { Model } from "@/gotypes";
 import { useSelectedModel } from "@/hooks/useSelectedModel";
 import { useCloudStatus } from "@/hooks/useCloudStatus";
+import { useCancelMessage, useIsStreaming } from "@/hooks/useChats";
 import { useQueryClient } from "@tanstack/react-query";
 import { getModelUpstreamInfo } from "@/api";
 import { ArrowDownTrayIcon } from "@heroicons/react/24/outline";
@@ -35,6 +36,8 @@ export const ModelPicker = forwardRef<
     searchQuery,
   );
   const { cloudDisabled } = useCloudStatus();
+  const cancelMessage = useCancelMessage();
+  const isStreaming = useIsStreaming(chatId || "");
   const dropdownRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
@@ -134,6 +137,9 @@ export const ModelPicker = forwardRef<
   }, [isOpen, onEscape]);
 
   const handleModelSelect = (model: Model) => {
+    if (chatId && isStreaming && selectedModel?.model !== model.model) {
+      cancelMessage(chatId);
+    }
     setSettings({ SelectedModel: model.model });
     setIsOpen(false);
     onModelSelect?.();

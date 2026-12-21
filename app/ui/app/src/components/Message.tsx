@@ -895,6 +895,14 @@ function OtherRoleMessage({
     <div
       className={`flex mb-8 flex-col transition-opacity duration-300 space-y-4 ${isFaded ? "opacity-50" : "opacity-100"}`}
     >
+      {message.role === "assistant" && message.model && (
+        <div
+          className="text-xs font-medium text-neutral-500 dark:text-neutral-400"
+          data-role="assistant-model"
+        >
+          {message.model}
+        </div>
+      )}
       <div className="flex-1 flex flex-col justify-start relative group max-w-none text-wrap break-words">
         {/* Thinking area */}
         {message.thinking && (
