@@ -214,6 +214,7 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		t.inlineSpaces = true
 		t.vocab.byteIDs[' '] = t.vocab.runeID('▁')
 	}
+	t.preparePieces()
 	return t, nil
 }
 

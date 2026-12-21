@@ -66,7 +66,7 @@ func TestBPEMergeSpans(t *testing.T) {
 	}
 }
 
-// Compare both merge paths to one leftmost minimum-rank merge at a time.
+// Compare the optimized merge paths to one leftmost minimum-rank merge at a time.
 // Some rules take priority over the rule that creates their input, as in
 // the whitespace runs in Gemma's vocabulary.
 func FuzzBPEMerges(f *testing.F) {
@@ -74,7 +74,9 @@ func FuzzBPEMerges(f *testing.F) {
 		"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"aa":3,"aaa":4,"ab":5,"aab":6,"baa":7,"bc":8,"abc":9},
 		"merges":["aa b","b aa","aa a","a a","ab c","b c","a b","a bc"]}
 	}`))
-	for _, s := range []string{"", "baab", "aaa", "abca", strings.Repeat("a", 131), strings.Repeat("baabc", 64), strings.Repeat("c", 70) + "ab"} {
+	tok.pretokenizer = []pretokenizer{{words: qwenWords}}
+	tok.preparePieces()
+	for _, s := range []string{"", "baab", "aaa", "abca", strings.Repeat("a", 32), strings.Repeat("a", 131), strings.Repeat("baabc", 64), strings.Repeat("c", 70) + "ab"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -106,6 +108,9 @@ func FuzzBPEMerges(f *testing.F) {
 		if got := e.encodeBPEMerge(s, nil); !slices.Equal(got, want) {
 			t.Fatalf("merge(%q) = %v, want %v", s, got, want)
 		}
+		if got := e.encodeChunkInto(s, nil); !slices.Equal(got, want) {
+			t.Fatalf("encodeChunkInto(%q) = %v, want %v", s, got, want)
+		}
 	})
 }
 
@@ -122,6 +127,7 @@ func TestSentencePieceMergeBoundaries(t *testing.T) {
 		},"merges":[["▁","a"],["▁","▁"],["\n","\n"],["\t","\t"],["<","/"],["▁","</"],[">","▁</"]]}
 	}`))
 	whole := *tok
+	whole.pieces = nil
 	whole.spaceJoins = nil
 	whole.inlineSpaces = false
 	for _, repeats := range []int{4, 512} {

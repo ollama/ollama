@@ -1,6 +1,8 @@
 package tokenizer
 
 import (
+	"encoding/binary"
+	"math/bits"
 	"slices"
 	"sync"
 	"unicode/utf8"
@@ -314,6 +316,87 @@ func (t *Tokenizer) appendByteFallback(ids []int32, token string) []int32 {
 		if id := t.vocab.byteTokens[b]; id >= 0 {
 			ids = append(ids, id)
 		}
+	}
+	return ids
+}
+
+const smallMergeLimit = 32
+
+func asciiString(s string) bool {
+	for len(s) >= 8 {
+		if binary.LittleEndian.Uint64([]byte(s[:8]))&0x8080808080808080 != 0 {
+			return false
+		}
+		s = s[8:]
+	}
+	for i := range len(s) {
+		if s[i] >= 128 {
+			return false
+		}
+	}
+	return true
+}
+
+// For short ASCII pieces a linear scan over the remaining pairs costs
+// less than maintaining a heap. Only the two neighbors of the winning
+// pair change. Strict comparison keeps the leftmost pair on equal ranks.
+func (e *encoder) smallMerge(s string, ids []int32) []int32 {
+	// One bit per original position. A set bit in pairs marks the left
+	// symbol of a candidate merge with the next live symbol.
+	var symbols [smallMergeLimit]int32
+	var merges [smallMergeLimit]bpeMerge
+	n := len(s)
+	alive := uint32(1)<<n - 1
+	var pairs uint32
+	for i := range n {
+		symbols[i] = e.vocab.byteIDs[s[i]]
+		if i+1 < n {
+			m := e.pieces.pairs[s[i]][s[i+1]]
+			merges[i] = m
+			if m.rank >= 0 {
+				pairs |= 1 << i
+			}
+		}
+	}
+	for pairs != 0 {
+		best := bits.TrailingZeros32(pairs)
+		for next := pairs & (pairs - 1); next != 0; next &= next - 1 {
+			i := bits.TrailingZeros32(next)
+			if merges[i].rank < merges[best].rank {
+				best = i
+			}
+		}
+
+		// Replace the left symbol and remove the first live bit to its right.
+		// Only the two pairs touching the replacement need new ranks.
+		id := merges[best].id
+		symbols[best] = id
+		left := alive & (uint32(1)<<best - 1)
+		right := alive &^ (uint32(2)<<best - 1)
+		dead := right & -right
+		right &^= dead
+		alive &^= dead
+		pairs &^= dead | 1<<best
+		if left != 0 {
+			i := bits.Len32(left) - 1
+			pairs &^= 1 << i
+			if m, ok := e.lookupMerge(symbols[i], id); ok {
+				pairs |= 1 << i
+				merges[i] = m
+			}
+		}
+		if right != 0 {
+			i := bits.TrailingZeros32(right)
+			if m, ok := e.lookupMerge(id, symbols[i]); ok {
+				pairs |= 1 << best
+				merges[best] = m
+			}
+		}
+	}
+	for alive != 0 {
+		i := bits.TrailingZeros32(alive)
+		ids = e.appendID(ids, symbols[i])
+		alive &= alive - 1
 	}
 	return ids
 }

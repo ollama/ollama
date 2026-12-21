@@ -1,11 +1,15 @@
 package tokenizer
 
-import "iter"
+import (
+	"iter"
+	"strings"
+)
 
 // The first byte is checked at every input position. Use a direct table for
 // the root and sparse maps for the remaining prefixes of added tokens.
 type addedTokenMatcher struct {
-	first *[256]*addedTokenNode
+	first  *[256]*addedTokenNode
+	starts string
 }
 
 type addedTokenNode struct {
@@ -22,6 +26,7 @@ func (m *addedTokenMatcher) add(pattern, token string) {
 	}
 	if m.first[pattern[0]] == nil {
 		m.first[pattern[0]] = &addedTokenNode{}
+		m.starts += pattern[:1]
 	}
 	node := m.first[pattern[0]]
 	for i := 1; i < len(pattern); i++ {
@@ -47,7 +52,29 @@ func (m *addedTokenMatcher) split(s string) iter.Seq[encodeChunk] {
 			return
 		}
 		start := 0
+		// IndexByte can skip long stretches of ordinary text. Remember the
+		// next match for each prefix so a common one never forces a rescan
+		// of the entire suffix for an absent one.
+		next := [2]int{-1, -1}
 		for i := 0; i < len(s); {
+			if len(m.starts) <= 2 {
+				at := len(s)
+				for k := range len(m.starts) {
+					if next[k] < i {
+						j := strings.IndexByte(s[i:], m.starts[k])
+						if j < 0 {
+							next[k] = len(s)
+						} else {
+							next[k] = i + j
+						}
+					}
+					at = min(at, next[k])
+				}
+				if at == len(s) {
+					break
+				}
+				i = at
+			}
 			end, token := i, ""
 			node := m.first[s[i]]
 			for j := i + 1; node != nil; j++ {

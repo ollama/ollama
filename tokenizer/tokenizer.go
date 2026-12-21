@@ -29,6 +29,7 @@ type Vocabulary struct {
 
 // Tokenizer handles BPE and SentencePiece tokenization
 type Tokenizer struct {
+	pieces                 *pieceCache
 	vocab                  *Vocabulary
 	pretokenizer           []pretokenizer
 	specialTokens          map[string]int32 // Special tokens for direct lookup

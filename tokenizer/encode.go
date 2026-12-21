@@ -167,20 +167,28 @@ func (t *Tokenizer) encode(input encodeInput, addBOS bool) []int32 {
 	for _, seg := range input.segments {
 		inputBytes += len(seg.Text)
 	}
+	usePieces := t.pieces != nil && !input.literal && input.segments == nil && inputBytes >= encodeParallelMinInputBytes
 	if inputBytes >= encodeParallelMinInputBytes {
-		// Splitting is serial. Let merges use all CPUs unless concurrent
-		// prompts already have fewer than two CPUs each.
+		if usePieces {
+			t.pieces.once.Do(t.pieces.init)
+		}
+		// Avoid launching workers when concurrent requests already have
+		// fewer than two CPUs each.
 		active := activeEncodes.Add(1)
 		defer activeEncodes.Add(-1)
 		if n := runtime.GOMAXPROCS(0); int(active) <= n/2 {
-			return t.encodeParallel(input, inputBytes, addBOS, n)
+			return t.encodeParallel(input, inputBytes, addBOS, n, usePieces)
 		}
 	}
 
 	// Estimate three bytes per token when streaming directly into the result.
 	ids := t.newIDs((inputBytes+2)/3, addBOS)
-	e := encoder{Tokenizer: t}
-	t.forEachChunk(input, func(c encodeChunk) { ids = e.appendEncodedChunk(ids, c) })
+	if usePieces {
+		ids = t.encodeText(input.text, ids)
+	} else {
+		e := encoder{Tokenizer: t}
+		t.forEachChunk(input, func(c encodeChunk) { ids = e.appendEncodedChunk(ids, c) })
+	}
 	if len(ids) == 0 {
 		return nil
 	}
@@ -204,6 +212,8 @@ var activeEncodes atomic.Int32
 // One request owns the workspace until every worker has finished. Cache the
 // worker functions so launching a batch doesn't allocate a closure per worker.
 type parallelEncode struct {
+	next    atomic.Int32
+	whole   bool // chunks are independent text spans, including added tokens
 	tok     *Tokenizer
 	chunks  []encodeChunk
 	results [][]int32
@@ -213,7 +223,7 @@ type parallelEncode struct {
 
 var parallelEncodes = sync.Pool{New: func() any { return new(parallelEncode) }}
 
-func (t *Tokenizer) encodeParallel(input encodeInput, inputBytes int, addBOS bool, workers int) []int32 {
+func (t *Tokenizer) encodeParallel(input encodeInput, inputBytes int, addBOS bool, workers int, usePieces bool) []int32 {
 	p := parallelEncodes.Get().(*parallelEncode)
 	p.tok = t
 	var ids []int32
@@ -245,16 +255,19 @@ func (t *Tokenizer) encodeParallel(input encodeInput, inputBytes int, addBOS boo
 		p.chunks = p.chunks[:0]
 	}
 
-	t.forEachChunk(input, func(c encodeChunk) {
-		// Bound temporary storage even if every byte is a separate token.
-		if len(p.chunks) == encodeBatchChunks {
-			flush(true)
-		}
-		if len(p.chunks) == encodeParallelMinChunksPerWorker {
-			p.chunks = slices.Grow(p.chunks, min(inputBytes/4, encodeBatchChunks-len(p.chunks)))
-		}
-		p.chunks = append(p.chunks, c)
-	})
+	p.whole = usePieces && p.splitText(input.text, workers)
+	if !p.whole {
+		t.forEachChunk(input, func(c encodeChunk) {
+			// Bound temporary storage even if every byte is a separate token.
+			if len(p.chunks) == encodeBatchChunks {
+				flush(true)
+			}
+			if len(p.chunks) == encodeParallelMinChunksPerWorker {
+				p.chunks = slices.Grow(p.chunks, min(inputBytes/4, encodeBatchChunks-len(p.chunks)))
+			}
+			p.chunks = append(p.chunks, c)
+		})
+	}
 	flush(false)
 	p.release()
 	if len(ids) == 0 {
@@ -264,8 +277,18 @@ func (t *Tokenizer) encodeParallel(input encodeInput, inputBytes int, addBOS boo
 }
 
 func (p *parallelEncode) run(workers int) int {
-	workers = max(1, min(workers, len(p.chunks)/encodeParallelMinChunksPerWorker))
-	p.results = slices.Grow(p.results[:0], workers)[:workers]
+	var n int
+	if p.whole {
+		// A worker that finishes early can take the next span. The output
+		// stays in input order regardless of the order workers finish.
+		p.next.Store(0)
+		n = len(p.chunks)
+		workers = min(workers, max(2, n/4))
+	} else {
+		workers = max(1, min(workers, len(p.chunks)/encodeParallelMinChunksPerWorker))
+		n = workers
+	}
+	p.results = slices.Grow(p.results[:0], n)[:n]
 	for len(p.tasks) < workers-1 {
 		i := len(p.tasks)
 		p.tasks = append(p.tasks, func() {
@@ -288,6 +311,17 @@ func (p *parallelEncode) run(workers int) int {
 }
 
 func (p *parallelEncode) encode(i int) {
+	if p.whole {
+		for {
+			j := int(p.next.Add(1)) - 1
+			if j >= len(p.chunks) {
+				return
+			}
+			s := p.chunks[j].text
+			ids := slices.Grow(p.results[j][:0], len(s)/3)
+			p.results[j] = p.tok.encodeText(s, ids)
+		}
+	}
 	n := len(p.results)
 	batch := p.chunks[i*len(p.chunks)/n : (i+1)*len(p.chunks)/n]
 	ids := slices.Grow(p.results[i][:0], len(batch))
@@ -334,7 +368,12 @@ func (t *encoder) encodeChunkInto(s string, ids []int32) []int32 {
 				buf = make([]byte, 0, 2*len(s))
 			}
 			for i := range len(s) {
-				buf = utf8.AppendRune(buf, byteToRune[s[i]])
+				r := byteToRune[s[i]]
+				if r < utf8.RuneSelf {
+					buf = append(buf, byte(r))
+				} else {
+					buf = utf8.AppendRune(buf, r)
+				}
 			}
 			id, ok = t.vocab.Reverse[string(buf)]
 		} else {
@@ -343,6 +382,9 @@ func (t *encoder) encodeChunkInto(s string, ids []int32) []int32 {
 		if ok {
 			return append(ids, id)
 		}
+	}
+	if t.pieces != nil && len(s) > 1 && len(s) <= smallMergeLimit && asciiString(s) {
+		return t.smallMerge(s, ids)
 	}
 	return t.encodeBPEMerge(s, ids)
 }

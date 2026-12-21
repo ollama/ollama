@@ -503,6 +503,7 @@ func TestTokenizerReference(t *testing.T) {
 			{"special token boundary", "a  <|begin_of_text|>b", []int32{77, 256, 200000, 78}},
 			{"repeated special token", "<|begin_of_text|>x<|begin_of_text|>", []int32{200000, 100, 200000}},
 		}},
+		{model: "mistral-5-nano"},
 		{model: "deepseek-v4.1-flash", cases: []tokenizerReferenceCase{
 			{name: "isolated numbers and CJK", input: "abc1234567一龥龦\u3040かなカナ\u30ffabc١٢٣Ⅳ½"},
 			{name: "punctuation and gaps", input: "!ABCé ++word ?foo中\r\n\x00\x00𝛂\u200d👩‍💻"},
@@ -566,6 +567,7 @@ func liveReferenceCases() []tokenizerReferenceCase {
 		{name: "long combining run", input: "a" + strings.Repeat("\u0301", 31)},
 		{name: "canonical order", input: "a" + strings.Repeat("\u0315\u0300", 20)},
 		{name: "literal joiner", input: "e\u0301\u034f" + strings.Repeat("\u0344", 60)},
+		{name: "cached boundaries", input: strings.Repeat("  HTTPServer1234567 can't ..Foo!?\r\n//a\t\t １２٣Ⅳ  中文かな e\u0301 x\x00XYZ\n", 152)},
 		{name: "long mixed", input: strings.Repeat("func sum(a, b int) int {\n\treturn a + b // 1234567 世界 café 👋🏽\r\n}\n", 1000)},
 		{name: "270KB", input: strings.Repeat("The quick brown fox jumps over the lazy dog. ", 6000)},
 	}

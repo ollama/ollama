@@ -109,5 +109,6 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 	if pad, ok := t.specialTokens["<pad>"]; ok {
 		t.vocab.PAD = pad
 	}
+	t.preparePieces()
 	return t, nil
 }
