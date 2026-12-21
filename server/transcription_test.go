@@ -177,6 +177,7 @@ func TestNeedsSpace(t *testing.T) {
 		{"我每天早上喝咖啡。", "然後去上班", false},
 		{"今日は", "いい天気", false},
 		{"hello.", "然後", true},
+		{"hello", ", world", false},
 		{"안녕하세요.", "반갑습니다", true},
 	} {
 		if got := needsSpace(tt.prev, tt.next); got != tt.want {
@@ -520,5 +521,43 @@ func TestChatReturnsCloudCopyError(t *testing.T) {
 	err := (&Server{}).chat(t.Context(), api.ChatRequest{Model: "test:cloud"}, func(api.ChatResponse) error { return nil })
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("got %v, want an interrupted response", err)
+	}
+}
+
+func TestTranscriptionClipBoundaryPunctuation(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "non-streaming"
+		if stream {
+			name = "streaming"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, _ := audioTestServer(t, "lfm3-audio", true, func(n int, _ string) string {
+				if n == 1 {
+					return "hello"
+				}
+				return ", world"
+			})
+			fields := map[string]string{"model": "speech-test"}
+			if stream {
+				fields["stream"] = "true"
+			}
+			w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions", fields, testSpeech(40, 16000)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body)
+			}
+			if stream {
+				want := "data: {\"delta\":\"hello\",\"type\":\"transcript.text.delta\"}\n\n" +
+					"data: {\"delta\":\", world\",\"type\":\"transcript.text.delta\"}\n\n" +
+					"data: {\"text\":\"hello, world\",\"type\":\"transcript.text.done\"}\n\n"
+				if w.Body.String() != want {
+					t.Fatalf("got %q, want %q", w.Body, want)
+				}
+				return
+			}
+			var got struct{ Text string }
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Text != "hello, world" {
+				t.Fatalf("got %q (%v), want %q", got.Text, err, "hello, world")
+			}
+		})
 	}
 }
