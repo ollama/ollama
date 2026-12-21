@@ -50,15 +50,15 @@ func TestCloudAnthropicWebSearchCompression(t *testing.T) {
 						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 							t.Error(err)
 						}
-						if req.Model != "test-model" {
+						if req.Model != "test-model:cloud" {
 							t.Errorf("upstream model = %q", req.Model)
 						}
-						payload := `{"model":"test-model","message":{"role":"assistant","content":"A local answer."},"done":true,"done_reason":"stop"}`
+						payload := `{"model":"test-model:123:cloud","message":{"role":"assistant","content":"A local answer."},"done":true,"done_reason":"stop"}`
 						if len(req.Messages) == 1 {
-							payload = `{"model":"test-model","message":{"role":"assistant","tool_calls":[{"function":{"name":"web_search","arguments":{"query":"Ollama"}}}]},"done":true,"done_reason":"stop"}`
+							payload = `{"model":"test-model:123:cloud","message":{"role":"assistant","tool_calls":[{"function":{"name":"web_search","arguments":{"query":"Ollama"}}}]},"done":true,"done_reason":"stop"}`
 							if streaming {
 								// Coalesced records followed by a final record without a newline.
-								payload = "{\"message\":{\"role\":\"assistant\"},\"done\":false}\n" + payload
+								payload = "{\"model\":\"test-model:123:cloud\",\"message\":{\"role\":\"assistant\"},\"done\":false}\n" + payload
 							}
 						} else {
 							last := req.Messages[len(req.Messages)-1]
@@ -137,7 +137,7 @@ func TestCloudAnthropicWebSearchCompression(t *testing.T) {
 						t.Errorf("unexpected message: %+v", message)
 					}
 				}
-				for _, want := range []string{"server_tool_use", "web_search_tool_result", "A local answer."} {
+				for _, want := range []string{`"model":"test-model:123:cloud"`, "server_tool_use", "web_search_tool_result", "A local answer."} {
 					if !bytes.Contains(data, []byte(want)) {
 						t.Errorf("missing %q in response", want)
 					}

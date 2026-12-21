@@ -275,8 +275,8 @@ func TestCloudProxyPreservesHTMLCharacters(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("expected status 200, got %d (%s)", rec.Code, rec.Body.String())
 			}
-			if model, _ := extractModelField(forwarded); model != "test-model" {
-				t.Fatalf("expected normalized model %q, got %q", "test-model", model)
+			if model, _ := extractModelField(forwarded); model != "test-model:cloud" {
+				t.Fatalf("expected model %q, got %q", "test-model:cloud", model)
 			}
 			if !bytes.Contains(forwarded, []byte(content)) {
 				t.Fatalf("expected content to be forwarded unescaped, got %s", forwarded)
