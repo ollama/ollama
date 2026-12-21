@@ -27,6 +27,10 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   It currently touches `src/llama-model-loader.cpp` and `tools/mtmd/mtmd-model.cpp`
   (the file upstream refactored and renamed from `tools/mtmd/clip.cpp`, first
   seen at b12257, upstream #31865).
+- `002-cuda-norm-launch-bounds.patch` - constrains register allocation for the
+  kernels in `ggml/src/ggml-cuda/norm.cu` with `__launch_bounds__(block_size, 1)`
+  so 1024-thread launches stay within older compute capabilities' per-thread
+  register limits (for example sm_61's 64 registers per thread).
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
