@@ -21,6 +21,7 @@ import (
 	"github.com/ollama/ollama/app/ui/responses"
 	"github.com/ollama/ollama/app/updater"
 	"github.com/ollama/ollama/cmd/launch"
+	"github.com/ollama/ollama/types/model"
 )
 
 func TestHandlePostApiSettings(t *testing.T) {
@@ -1313,5 +1314,98 @@ func TestSettingsPreservesConcurrentCodexDesktopAcknowledgment(t *testing.T) {
 	}
 	if !response.Settings.CodexDesktopUsed {
 		t.Error("settings response returned a stale acknowledgment")
+	}
+}
+
+func TestChatEditPreservesDuplicateAttachmentFilenames(t *testing.T) {
+	chatRequests := make(chan api.ChatRequest, 1)
+	fakeOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/show":
+			json.NewEncoder(w).Encode(api.ShowResponse{
+				Capabilities: []model.Capability{model.CapabilityVision},
+			})
+		case "/api/chat":
+			var chatReq api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&chatReq); err != nil {
+				t.Errorf("decode chat request: %v", err)
+				return
+			}
+			chatRequests <- chatReq
+			json.NewEncoder(w).Encode(api.ChatResponse{
+				Model:   chatReq.Model,
+				Message: api.Message{Role: "assistant", Content: "ok"},
+				Done:    true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fakeOllama.Close()
+	t.Setenv("OLLAMA_HOST", fakeOllama.URL)
+
+	testStore := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer testStore.Close()
+
+	chat := store.NewChat("duplicate-attachments")
+	chat.Messages = []store.Message{
+		store.NewMessage("user", "Compare these two screenshots.", &store.MessageOptions{
+			Attachments: []store.File{
+				{Filename: "image.png", Data: []byte("FIRST screenshot")},
+				{Filename: "image.png", Data: []byte("SECOND screenshot")},
+			},
+		}),
+		store.NewMessage("assistant", "old answer", nil),
+	}
+	if err := testStore.SetChat(*chat); err != nil {
+		t.Fatal(err)
+	}
+
+	index := 0
+	body, err := json.Marshal(responses.ChatRequest{
+		Model:  "test-model",
+		Prompt: "Compare these two screenshots in one line.",
+		Index:  &index,
+		Attachments: []responses.Attachment{
+			{Filename: "image.png"},
+			{Filename: "image.png"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := &Server{Store: testStore}
+	req := httptest.NewRequest("POST", "/api/v1/chat/duplicate-attachments", bytes.NewReader(body))
+	req.SetPathValue("id", "duplicate-attachments")
+	rr := httptest.NewRecorder()
+	if err := server.chat(rr, req); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := testStore.ChatWithOptions("duplicate-attachments", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Messages) == 0 || len(updated.Messages[0].Attachments) != 2 {
+		t.Fatalf("expected 2 attachments after edit, got %#v", updated.Messages)
+	}
+	if got, want := string(updated.Messages[0].Attachments[0].Data), "FIRST screenshot"; got != want {
+		t.Errorf("first attachment data = %q, want %q", got, want)
+	}
+	if got, want := string(updated.Messages[0].Attachments[1].Data), "SECOND screenshot"; got != want {
+		t.Errorf("second attachment data = %q, want %q", got, want)
+	}
+
+	chatReq := <-chatRequests
+	if len(chatReq.Messages) != 1 || len(chatReq.Messages[0].Images) != 2 {
+		t.Fatalf("expected chat request with 2 images, got %#v", chatReq.Messages)
+	}
+	if got, want := string(chatReq.Messages[0].Images[0]), "FIRST screenshot"; got != want {
+		t.Errorf("first image sent to model = %q, want %q", got, want)
+	}
+	if got, want := string(chatReq.Messages[0].Images[1]), "SECOND screenshot"; got != want {
+		t.Errorf("second image sent to model = %q, want %q", got, want)
 	}
 }
