@@ -351,7 +351,8 @@ export const ClaudeDesktopModelsSettings = forwardRef<
       try {
         const summary = await getClaudeDesktopModelsSettings(false);
         if (!isCurrent()) return;
-        const discover = catalog && summary.used && summary.installed;
+        const discover =
+          catalog && summary.installed && (summary.used || summary.startFailed);
         setCatalogLoading(discover);
         const results = await Promise.allSettled([
           (discover
@@ -608,7 +609,7 @@ export const ClaudeDesktopModelsSettings = forwardRef<
 
   useImperativeHandle(ref, () => ({ resetToDefaults }), [resetToDefaults]);
 
-  if (!status?.supported || !status.used) return null;
+  if (!status?.supported || (!status.used && !status.startFailed)) return null;
 
   const autoModeModelNames = Array.from(
     new Set([
