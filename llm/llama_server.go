@@ -253,7 +253,14 @@ func (s *llamaServerRunner) GetPort() int {
 }
 
 func (s *llamaServerRunner) HasExited() bool {
-	return s.cmd != nil && s.cmd.ProcessState != nil && s.cmd.ProcessState.ExitCode() >= 0
+	// Cmd.Wait writes ProcessState. Only read it after the reaper has
+	// closed done, including when the process was killed by a signal.
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *llamaServerRunner) llamaServerMediaMarker() string {
@@ -1280,7 +1287,7 @@ func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, erro
 		return false, nil
 	}
 
-	slog.Warn("llama-server startup failed with projector GPU offload; retrying with projector CPU offload", "model", s.modelPath, "error", loadErr)
+	slog.Warn("retrying llama-server startup with projector CPU offload", "reason", "load_oom")
 	s.mmprojOffloadOOMRetried = true
 	s.launch.forceNoMMProjOffload = true
 
@@ -1385,7 +1392,7 @@ func (s *llamaServerRunner) lastLoadActivity() time.Time {
 // getServerStatus checks llama-server's /health endpoint.
 // llama-server returns {"status":"ok"}, {"status":"loading model"}, or {"status":"error"}.
 func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, error) {
-	if s.cmd.ProcessState != nil {
+	if s.HasExited() && s.cmd != nil && s.cmd.ProcessState != nil {
 		msg := s.lastErrMsg()
 		if s.cmd.ProcessState.ExitCode() == -1 {
 			slog.Warn("llama-server process no longer running", "sys", s.cmd.ProcessState.Sys(), "string", s.cmd.ProcessState)
@@ -1467,9 +1474,6 @@ func (s *llamaServerRunner) getServerStatusRetry(ctx context.Context) (ServerSta
 
 func (s *llamaServerRunner) Ping(ctx context.Context) error {
 	_, err := s.getServerStatus(ctx)
-	if err != nil {
-		slog.Debug("llama-server unhealthy", "error", err)
-	}
 	return err
 }
 
@@ -1529,11 +1533,6 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 		if time.Now().After(loadDeadline) {
 			msg := s.lastErrMsg()
 			return fmt.Errorf("timed out waiting for llama-server to start - %s", msg)
-		}
-
-		if s.cmd.ProcessState != nil {
-			msg := s.lastErrMsg()
-			return fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(s.cmd.ProcessState.ExitCode()), msg)
 		}
 
 		pollCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -2963,7 +2962,7 @@ func (s *llamaServerRunner) Close() error {
 
 func (s *llamaServerRunner) stopProcess() error {
 	if s.cmd != nil && s.cmd.Process != nil {
-		if s.cmd.ProcessState != nil {
+		if s.HasExited() {
 			return nil
 		}
 		slog.Debug("stopping llama-server", "pid", s.Pid())

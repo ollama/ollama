@@ -20,7 +20,6 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
-	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -134,13 +133,11 @@ func TestSystemOneHandlerRunnerSelection(t *testing.T) {
 	} {
 		t.Run(tt.runner, func(t *testing.T) {
 			runner := &systemOneTestRunner{}
-			s := newServerWithMockRunner(t, &runner.mockRunner)
 			selectedRunner := make(chan string, 1)
-			s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+			s := newServerWithTestLoad(t, func(req *LlmRequest) llm.LlamaServer {
 				selectedRunner <- req.model.Runner
-				req.successCh <- &runnerRef{llama: runner}
-				return false
-			}
+				return runner
+			})
 			w := createRequest(t, s.SystemOneHandler, map[string]any{
 				"model": "decision-list", "runner": tt.runner, "state": "refund please",
 				"questions": map[string]any{"refund": map[string]any{"type": "noul", "instructions": "Refund requested?"}},
@@ -333,18 +330,13 @@ func TestSystemOneHandler(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			runner := &systemOneTestRunner{err: tt.err}
-			ref := &runnerRef{llama: runner, refCount: 1, sessionDuration: time.Hour}
-			s := newServerWithMockRunner(t, &runner.mockRunner)
-			s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+			t.Setenv("OLLAMA_KEEP_ALIVE", "1h")
+			var loaded *Model
+			s := newServerWithTestLoad(t, func(req *LlmRequest) llm.LlamaServer {
 				runner.contextLength = req.opts.NumCtx
-				ref.model.Store(req.model)
-				ref.modelKey = schedulerModelKey(req.model)
-				s.sched.loadedMu.Lock()
-				s.sched.loaded[ref.modelKey] = ref
-				s.sched.loadedMu.Unlock()
-				req.successCh <- ref
-				return false
-			}
+				loaded = req.model
+				return runner
+			})
 			router := gin.New()
 			router.POST("/v1/systemone", s.SystemOneHandler)
 			w := httptest.NewRecorder()
@@ -355,7 +347,7 @@ func TestSystemOneHandler(t *testing.T) {
 			if w.Code != tt.status || runner.calls != tt.calls {
 				t.Fatalf("status=%d calls=%d body=%s", w.Code, runner.calls, w.Body)
 			}
-			if tt.calls == 0 && tt.err == nil && ref.model.Load() != nil {
+			if tt.calls == 0 && tt.err == nil && loaded != nil {
 				t.Fatal("loaded a runner for a rejected request")
 			}
 			if strings.HasPrefix(tt.name, "score limits/") && tt.status == http.StatusBadRequest &&
@@ -382,9 +374,12 @@ func TestSystemOneHandler(t *testing.T) {
 				if tt.expire {
 					want = 0
 				}
-				ref.refMu.Lock()
-				duration := ref.sessionDuration
-				ref.refMu.Unlock()
+				var duration time.Duration
+				s.sched.do(func() {
+					for _, ref := range s.sched.loaded {
+						duration = ref.sessionDuration
+					}
+				})
 				if duration != want {
 					t.Fatalf("runner keep-alive=%v, want %v", duration, want)
 				}
@@ -417,7 +412,7 @@ func TestSystemOneHandler(t *testing.T) {
 				}
 				choiceCase := tt.name == "D3 safetensors" || tt.name == "AutoTrust decision safetensors"
 				outputTokens := 2
-				if len(runner.request.Fields) > 0 || runner.native || ref.model.Load().Config.Renderer == "kev" || ref.model.Load().Config.Renderer == "pplx" || choiceCase {
+				if len(runner.request.Fields) > 0 || runner.native || loaded.Config.Renderer == "kev" || loaded.Config.Renderer == "pplx" || choiceCase {
 					outputTokens = 0
 				}
 				if response.Usage.InputTokens != 123 || response.Usage.OutputTokens != outputTokens ||
@@ -436,13 +431,13 @@ func TestSystemOneHandler(t *testing.T) {
 					}
 					return
 				}
-				if ref.model.Load().Config.Renderer == "strands" && (len(runner.request.PointerRows) != 1 || len(runner.request.Rows) != 0 || !strings.HasSuffix(runner.request.PointerRows[0].Prompt, "<answer>")) {
+				if loaded.Config.Renderer == "strands" && (len(runner.request.PointerRows) != 1 || len(runner.request.Rows) != 0 || !strings.HasSuffix(runner.request.PointerRows[0].Prompt, "<answer>")) {
 					t.Fatalf("Strands did not receive pointer inputs: %+v", runner.request)
 				}
-				if ref.model.Load().Config.Renderer == "pplx" && (runner.request.System != "Model-specific scoring instructions." || len(runner.request.Rows) != 1 || runner.request.Rows[0].Question == nil) {
+				if loaded.Config.Renderer == "pplx" && (runner.request.System != "Model-specific scoring instructions." || len(runner.request.Rows) != 1 || runner.request.Rows[0].Question == nil) {
 					t.Fatalf("Perplexity scorer lost its system prompt or native question: %+v", runner.request)
 				}
-				if (ref.model.Load().Config.Renderer == "d3" || ref.model.Load().Config.Renderer == "autotrust-decision") &&
+				if (loaded.Config.Renderer == "d3" || loaded.Config.Renderer == "autotrust-decision") &&
 					(len(runner.request.Rows) != 1 || runner.request.Rows[0].Question == nil) {
 					t.Fatalf("native scorer lost its question: %+v", runner.request)
 				}
@@ -450,7 +445,7 @@ func TestSystemOneHandler(t *testing.T) {
 				if len(runner.request.Rows) > 0 {
 					prompt = runner.request.Rows[0].Prompt
 				}
-				if ref.model.Load().Config.Renderer == "tev1" && (!strings.Contains(prompt, `"state": "x", "question": "q", "options":`) || strings.Contains(prompt, "Requested field:")) {
+				if loaded.Config.Renderer == "tev1" && (!strings.Contains(prompt, `"state": "x", "question": "q", "options":`) || strings.Contains(prompt, "Requested field:")) {
 					t.Fatalf("Tev1 did not receive its per-question prompt: %q", prompt)
 				}
 				if len(runner.request.Fields) > 0 {
@@ -461,25 +456,25 @@ func TestSystemOneHandler(t *testing.T) {
 					if len(runner.request.Rows) != 0 {
 						t.Fatal("pointer head must bypass chat templates")
 					}
-				} else if ref.model.Load().Config.Renderer == "nemotron-decision" {
+				} else if loaded.Config.Renderer == "nemotron-decision" {
 					if n := runner.request.Native; n == nil || len(n.Questions) != 1 || n.Questions[0].Name != "refund" || prompt != "" {
 						t.Fatalf("expected native question, got %+v", runner.request)
 					}
-				} else if ref.model.Load().HasGoTemplate {
+				} else if loaded.HasGoTemplate {
 					if !strings.HasPrefix(prompt, "custom:system:Model-specific scoring instructions.\nuser:") || !strings.HasSuffix(prompt, "answer:") {
 						t.Fatalf("scorer did not receive the Modelfile template output: %q", prompt)
 					}
-				} else if ref.model.Load().Config.Renderer == "pplx" || ref.model.Load().Config.Renderer == "d3" || ref.model.Load().Config.Renderer == "autotrust-decision" {
+				} else if loaded.Config.Renderer == "pplx" || loaded.Config.Renderer == "d3" || loaded.Config.Renderer == "autotrust-decision" {
 					if prompt != "" {
 						t.Fatalf("native scorer received a generic rendered prompt: %q", prompt)
 					}
-				} else if ref.model.Load().Config.Renderer == "kev" {
+				} else if loaded.Config.Renderer == "kev" {
 					if prompt != "" || len(runner.request.State) != 70<<10 || runner.request.Rows[0].Question == nil {
 						t.Fatalf("Kev scorer received a rendered prompt or lost the state/question")
 					}
 				} else {
 					wantPrefix := "<|im_start|>user\n"
-					if ref.model.Load().System != "" {
+					if loaded.System != "" {
 						wantPrefix = "<|im_start|>system\nModel-specific scoring instructions.<|im_end|>\n<|im_start|>user\n"
 					}
 					if !strings.HasPrefix(prompt, wantPrefix) || !strings.HasSuffix(prompt, "<think>\n\n</think>\n\n") {

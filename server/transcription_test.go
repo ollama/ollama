@@ -22,7 +22,6 @@ import (
 	"github.com/ollama/ollama/api"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
-	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlxrunner/model/audio"
 )
 
@@ -221,24 +220,7 @@ func audioTestServerFunc(t *testing.T, name, renderer string, audioInput bool, r
 			return nil
 		},
 	}
-	s := &Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				req.successCh <- &runnerRef{llama: &mock}
-				return false
-			},
-		},
-	}
-	go s.sched.Run(t.Context())
+	s := newServerWithMockRunner(t, &mock)
 
 	kv := gguftest.KV{
 		"general.architecture":          "qwen3",
