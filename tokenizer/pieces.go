@@ -5,7 +5,6 @@ import (
 	"hash/maphash"
 	"math"
 	"strings"
-	"sync"
 	"sync/atomic"
 )
 
@@ -35,7 +34,6 @@ type longEntry struct {
 // The two tables total 4 MiB. Words up to eight bytes use a packed key.
 // Longer words and collisions use the second table, with exact byte checks.
 type pieceCache struct {
-	once    sync.Once
 	pattern wordPattern
 	filter  [1 << 14]uint64
 	edges   [256][256]byte
@@ -44,12 +42,6 @@ type pieceCache struct {
 	entries *[1 << 16]pieceEntry
 	long    *[1 << 15]longEntry
 	seed    maphash.Seed
-}
-
-// Allocate the bounded word cache only on the first substantial prompt.
-func (c *pieceCache) init() {
-	c.entries = new([1 << 16]pieceEntry)
-	c.long = new([1 << 15]longEntry)
 }
 
 // Only use raw text boundaries for isolated splits whose entire pipeline is
@@ -83,7 +75,12 @@ func (t *Tokenizer) preparePieces() {
 			return
 		}
 	}
-	pc := &pieceCache{pattern: pattern, seed: maphash.MakeSeed()}
+	pc := &pieceCache{
+		pattern: pattern,
+		entries: new([1 << 16]pieceEntry),
+		long:    new([1 << 15]longEntry),
+		seed:    maphash.MakeSeed(),
+	}
 	t.pieces = pc
 	for key := range t.vocab.mergeRules {
 		i, bits := pairHash(key[0], key[1])
@@ -211,6 +208,24 @@ func (t *Tokenizer) cut(s string, i, limit int) int {
 	return -1
 }
 
+// Plain text can be cut before its added tokens are found. Markup and
+// literal text have to be told apart first.
+func (p *parallelEncode) splitInput(input encodeInput, n int) bool {
+	p.raw = !input.literal && input.segments == nil
+	if p.raw {
+		return p.splitText(input.text, n)
+	}
+	ok := true
+	p.tok.forEachPart(input, func(c encodeChunk) {
+		if ok && c.isSpecial {
+			p.chunks = append(p.chunks, c)
+		} else if ok {
+			ok = p.splitText(c.text, n)
+		}
+	})
+	return ok
+}
+
 // Search only near the target cuts. Long unsplittable inputs use the
 // existing stream of pretokenized pieces instead.
 func (p *parallelEncode) splitText(s string, n int) bool {
@@ -286,6 +301,20 @@ func (e *encoder) cacheMiss(s string, key, hash uint64, ids []int32) []int32 {
 	return e.cachedPiece(s, ids)
 }
 
+// word encodes s[:n]. A packed key reads eight bytes, so it needs the
+// text after the word as well.
+func (e *encoder) word(s string, n int, ids []int32) []int32 {
+	if n > 8 || n == 1 || len(s) < 8 || s[0]-1 >= 127 {
+		return e.piece(s[:n], ids)
+	}
+	key, hash := shortKey([]byte(s[:8]), n)
+	entry := &e.pieces.entries[hash>>48]
+	if entry.key.Load() == key {
+		return entry.appendIDs(ids)
+	}
+	return e.cacheMiss(s[:n], key, hash, ids)
+}
+
 func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 	if len(s) == 0 || len(s) > len(longEntry{}.text) {
 		return e.encodeChunkInto(s, ids)
@@ -330,19 +359,19 @@ func (e *encoder) sentencePieces(s string, ids []int32) []int32 {
 			continue
 		}
 		if e.pieces.edges[s[i-1]][v] != joinBytes {
-			ids = e.piece(s[start:i], ids)
+			ids = e.word(s[start:], i-start, ids)
 			start = i
 		}
 	}
 	if start < len(s) {
-		ids = e.piece(s[start:], ids)
+		ids = e.word(s[start:], len(s)-start, ids)
 	}
 	return ids
 }
 
-func (t *Tokenizer) encodeText(s string, ids []int32) []int32 {
+func (t *Tokenizer) encodePieces(input encodeInput, ids []int32) []int32 {
 	e := encoder{Tokenizer: t}
-	t.forEachAddedToken(s, false, func(c encodeChunk) {
+	t.forEachPart(input, func(c encodeChunk) {
 		if c.isSpecial {
 			ids = e.appendEncodedChunk(ids, c)
 		} else {
@@ -437,17 +466,7 @@ func (e *encoder) scalarWords(s string, ids []int32) []int32 {
 				continue
 			}
 		}
-		if n <= 8 && len(s) >= 8 && s[0] > 0 && s[0] < 128 {
-			key, hash := shortKey([]byte(s), n)
-			entry := &pc.entries[hash>>48]
-			if entry.key.Load() == key {
-				ids = entry.appendIDs(ids)
-			} else {
-				ids = e.cacheMiss(s[:n], key, hash, ids)
-			}
-		} else {
-			ids = e.piece(s[:n], ids)
-		}
+		ids = e.word(s, n, ids)
 		s = s[n:]
 	}
 	if len(s) > 0 {

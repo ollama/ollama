@@ -30,7 +30,6 @@ func pieceTokenizers() []*Tokenizer {
 	var models []*Tokenizer
 	for _, p := range []wordPattern{llamaWords, qwenWords, qwenMarkWords, tekkenWords, tekkenSingleNumberWords, deepSeekWords} {
 		tok := pieceTokenizer(v, p)
-		tok.pieces.once.Do(tok.pieces.init)
 		models = append(models, tok)
 	}
 	return models
@@ -44,7 +43,7 @@ func checkCachedWords(t *testing.T, models []*Tokenizer, s string) {
 		encoder := encoder{Tokenizer: &ref}
 		var want []int32
 		ref.forEachChunk(encodeInput{text: s}, func(c encodeChunk) { want = encoder.appendEncodedChunk(want, c) })
-		if got := tok.encodeText(s, nil); !slices.Equal(got, want) {
+		if got := tok.encodePieces(encodeInput{text: s}, nil); !slices.Equal(got, want) {
 			t.Fatalf("word pattern %d disagrees with uncached BPE on %q", tok.pieces.pattern, s)
 		}
 	}
@@ -142,9 +141,6 @@ func TestParallelPieces(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if tok.pieces.entries == nil {
-		t.Fatal("word cache was not exercised")
-	}
 }
 
 func TestPieceCacheFull(t *testing.T) {
@@ -156,7 +152,6 @@ func TestPieceCacheFull(t *testing.T) {
 	// A concurrent write or a hash collision can occupy every probe.
 	// A cache hit always needs the exact key, even for zero bytes.
 	pc := tok.pieces
-	pc.once.Do(pc.init)
 	for i := range pc.entries {
 		pc.entries[i].key.Store(pieceWriting)
 	}
@@ -243,10 +238,9 @@ func TestShortPieceOverflow(t *testing.T) {
 	}
 	tok := pieceTokenizer(v, qwenWords)
 	pc := tok.pieces
-	pc.once.Do(pc.init)
 	const word = "abcdefgh"
 	for range 3 {
-		if got := tok.encodeText(word, nil); !slices.Equal(got, []int32(word)) {
+		if got := tok.encodePieces(encodeInput{text: word}, nil); !slices.Equal(got, []int32(word)) {
 			t.Fatalf("got IDs %v for %q", got, word)
 		}
 	}

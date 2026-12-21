@@ -23,7 +23,7 @@ func (t *Tokenizer) normalize(s string) string {
 	if t.normalizeNFC {
 		s = normalizeNFC(s)
 	}
-	if t.normalizeSpaces {
+	if t.normalizeSpaces && !t.inlineSpaces {
 		s = strings.ReplaceAll(s, " ", "▁")
 	}
 	return s
@@ -97,7 +97,7 @@ func splitStages(stages []pretokenizer, text string, emit func(encodeChunk)) {
 // before inserting any pretokenizer prefixes.
 func (t *Tokenizer) forEachAddedToken(s string, literal bool, emit func(encodeChunk)) {
 	for raw := range t.specialTokenMatcher.split(s, literal) {
-		if !raw.isSpecial && !t.inlineSpaces {
+		if !raw.isSpecial {
 			raw.text = t.normalize(raw.text)
 			if t.normalizedTokenMatcher.first != nil {
 				for part := range t.normalizedTokenMatcher.split(raw.text, literal) {
@@ -116,17 +116,32 @@ type encodeInput struct {
 	segments []Segment
 }
 
+// Ordinary parts are normalized and never touch each other.
+func (t *Tokenizer) forEachPart(input encodeInput, emit func(encodeChunk)) {
+	emitPart := emit
+	if input.literal {
+		emitPart = func(part encodeChunk) {
+			if part.isSpecial {
+				// The added token matcher returns the dictionary spelling.
+				part = encodeChunk{text: t.normalize(part.text)}
+			}
+			emit(part)
+		}
+	}
+	if input.segments == nil {
+		t.forEachAddedToken(input.text, input.literal, emitPart)
+	} else {
+		t.forEachSegmentPart(input.segments, emitPart)
+	}
+}
+
 func (t *Tokenizer) forEachChunk(input encodeInput, emit func(encodeChunk)) {
 	first := true
-	emitPart := func(part encodeChunk) {
-		if part.isSpecial && !input.literal {
+	t.forEachPart(input, func(part encodeChunk) {
+		if part.isSpecial {
 			emit(part)
 		} else {
 			text := part.text
-			if part.isSpecial {
-				// The added token matcher returns the dictionary spelling.
-				text = t.normalize(text)
-			}
 			if t.typ == TokenizerSentencePiece && !t.normalizeSpaces {
 				text = strings.ReplaceAll(text, " ", "▁")
 			}
@@ -138,13 +153,7 @@ func (t *Tokenizer) forEachChunk(input encodeInput, emit func(encodeChunk)) {
 			t.forEachPartChunk(text, emit)
 		}
 		first = false
-	}
-
-	if input.segments == nil {
-		t.forEachAddedToken(input.text, input.literal, emitPart)
-	} else {
-		t.forEachSegmentPart(input.segments, emitPart)
-	}
+	})
 }
 
 func (t *encoder) appendEncodedChunk(ids []int32, c encodeChunk) []int32 {
@@ -169,11 +178,8 @@ func (t *Tokenizer) encode(input encodeInput, addBOS bool) []int32 {
 	for _, seg := range input.segments {
 		inputBytes += len(seg.Text)
 	}
-	usePieces := t.pieces != nil && !input.literal && input.segments == nil && inputBytes >= encodeParallelMinInputBytes
+	usePieces := t.pieces != nil
 	if inputBytes >= encodeParallelMinInputBytes {
-		if usePieces {
-			t.pieces.once.Do(t.pieces.init)
-		}
 		// Avoid launching workers when concurrent requests already have
 		// fewer than two CPUs each.
 		active := activeEncodes.Add(1)
@@ -186,7 +192,7 @@ func (t *Tokenizer) encode(input encodeInput, addBOS bool) []int32 {
 	// Estimate three bytes per token when streaming directly into the result.
 	ids := t.newIDs((inputBytes+2)/3, addBOS)
 	if usePieces {
-		ids = t.encodeText(input.text, ids)
+		ids = t.encodePieces(input, ids)
 	} else {
 		e := encoder{Tokenizer: t}
 		t.forEachChunk(input, func(c encodeChunk) { ids = e.appendEncodedChunk(ids, c) })
@@ -215,7 +221,8 @@ var activeEncodes atomic.Int32
 // worker functions so launching a batch doesn't allocate a closure per worker.
 type parallelEncode struct {
 	next    atomic.Int32
-	whole   bool // chunks are independent text spans, including added tokens
+	whole   bool // chunks are independent text spans
+	raw     bool // spans can still contain added tokens
 	tok     *Tokenizer
 	chunks  []encodeChunk
 	results [][]int32
@@ -257,7 +264,7 @@ func (t *Tokenizer) encodeParallel(input encodeInput, inputBytes int, addBOS boo
 		p.chunks = p.chunks[:0]
 	}
 
-	p.whole = usePieces && p.splitText(input.text, workers)
+	p.whole = usePieces && p.splitInput(input, workers)
 	if !p.whole {
 		t.forEachChunk(input, func(c encodeChunk) {
 			// Bound temporary storage even if every byte is a separate token.
@@ -319,9 +326,18 @@ func (p *parallelEncode) encode(i int) {
 			if j >= len(p.chunks) {
 				return
 			}
-			s := p.chunks[j].text
-			ids := slices.Grow(p.results[j][:0], len(s)/3)
-			p.results[j] = p.tok.encodeText(s, ids)
+			c := p.chunks[j]
+			ids := slices.Grow(p.results[j][:0], len(c.text)/3)
+			switch {
+			case p.raw:
+				ids = p.tok.encodePieces(encodeInput{text: c.text}, ids)
+			case c.isSpecial:
+				ids = append(ids, p.tok.specialTokens[c.text])
+			default:
+				e := encoder{Tokenizer: p.tok}
+				ids = e.words(c.text, ids)
+			}
+			p.results[j] = ids
 		}
 	}
 	n := len(p.results)
