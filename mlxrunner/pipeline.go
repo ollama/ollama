@@ -169,8 +169,8 @@ func (r *Runner) Prepare(request *request) (err error) {
 		return errors.New("empty prompt")
 	}
 
+	request.Tokens = tokens
 	if request.CountOnly {
-		request.Tokens = tokens
 		return nil
 	}
 	if len(tokens) >= r.contextLength {
@@ -185,7 +185,6 @@ func (r *Runner) Prepare(request *request) (err error) {
 		request.Options.NumPredict = min(request.Options.NumPredict, maxGenerate)
 	}
 
-	request.Tokens = tokens
 	request.MediaItems = items
 	return nil
 }

@@ -2,6 +2,7 @@ package mlxrunner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -223,6 +224,18 @@ func TestPrepareExpandsMediaTags(t *testing.T) {
 	}
 	if req.Layout != "L" {
 		t.Fatalf("layout = %v, want the model's", req.Layout)
+	}
+
+	// The expanded image fills the context. Only a count may succeed.
+	r.contextLength = len(want)
+	overflow, ok := errors.AsType[*llm.ContextOverflowError](r.Prepare(req))
+	if !ok || overflow.PromptTokens != len(want) || overflow.ContextLength != r.contextLength {
+		t.Fatalf("expected overflow after media expansion, got %v", overflow)
+	}
+	req.CountOnly = true
+	req.Tokens = nil
+	if err := r.Prepare(req); err != nil || !slices.Equal(req.Tokens, want) {
+		t.Fatalf("counted tokens = %v, %v", req.Tokens, err)
 	}
 }
 

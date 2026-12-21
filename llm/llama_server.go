@@ -2171,8 +2171,8 @@ func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatReque
 
 func (s *llamaServerRunner) CountChatTokens(ctx context.Context, req ChatRequest) (int, error) {
 	resp, err := s.chatTemplate(ctx, req, "/v1/chat/completions/input_tokens")
-	var status api.StatusError
-	if (errors.As(err, &status) && status.StatusCode == http.StatusNotFound) || (err == nil && resp.InputTokens <= 0) {
+	status, _ := errors.AsType[api.StatusError](err)
+	if status.StatusCode == http.StatusNotFound || (err == nil && resp.InputTokens <= 0) {
 		return 0, errors.ErrUnsupported
 	}
 	return resp.InputTokens, err

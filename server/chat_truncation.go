@@ -17,45 +17,44 @@ func chatWithTruncation[T any](
 	run func([]api.Message, func(T)) error,
 	respond func(T),
 ) error {
-	started := false
 	send := func(r T) {
-		started = true
+		truncate = false
 		respond(r)
 	}
-
 	var cuts []int
 	current := msgs
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	for ctx.Err() == nil {
 		err := run(current, send)
 		if err == nil && len(current) < len(msgs) {
 			slog.Debug("truncated chat history", "truncated", len(msgs)-len(current))
 		}
-		var overflow *llm.ContextOverflowError
-		if !truncate || started || !errors.As(err, &overflow) {
+		overflow, ok := errors.AsType[*llm.ContextOverflowError](err)
+		if !truncate || !ok || overflow.ContextLength <= 0 || overflow.PromptTokens < overflow.ContextLength {
+			return err
+		}
+		if cuts == nil {
+			cuts = chatHistoryCuts(msgs)
+		}
+		if len(cuts) == 0 {
 			return err
 		}
 
-		if cuts == nil {
-			cuts = chatHistoryCuts(msgs)
-			if count != nil && len(cuts) > 1 {
-				first, err := chatHistoryStart(msgs, cuts, overflow, count)
-				if err != nil && !errors.Is(err, errors.ErrUnsupported) {
-					return err
-				}
-				cuts = cuts[first:]
+		// The first cut is the smallest safe retry. Skip counting if
+		// that should suffice, but search if the retry also overflows.
+		deficit := overflow.PromptTokens - overflow.ContextLength + 1
+		tryOne := len(current) == len(msgs) && deficit <= overflow.PromptTokens/len(cuts)
+		if count != nil && len(cuts) > 1 && !tryOne {
+			i, err := chatHistoryStart(msgs, cuts, overflow, count)
+			if err != nil && !errors.Is(err, errors.ErrUnsupported) {
+				return err
 			}
-		}
-		// Without a counter, or if the measured cut still overflows,
-		// let the runner try the remaining exchanges in order.
-		if len(cuts) == 0 {
-			return err
+			cuts = cuts[i:]
+			count = nil // Try subsequent cuts in order if the runner disagrees.
 		}
 		current = chatMessagesFrom(msgs, cuts[0])
 		cuts = cuts[1:]
 	}
+	return ctx.Err()
 }
 
 // A cut starts a new user request after a complete exchange. Keep adjacent
@@ -82,13 +81,11 @@ func chatHistoryCuts(msgs []api.Message) []int {
 		case "tool":
 			// Older clients omit result IDs. Wait for the whole batch
 			// and validate any IDs that were supplied.
-			if pending == 0 {
+			id := msg.ToolCallID
+			if pending == 0 || (id != "" && calls[id] == 0) {
 				return nil
 			}
-			if id := msg.ToolCallID; id != "" {
-				if calls[id] == 0 {
-					return nil
-				}
+			if id != "" {
 				calls[id]--
 			}
 			pending--
@@ -102,41 +99,38 @@ func chatHistoryCuts(msgs []api.Message) []int {
 	return cuts
 }
 
-// The runner requires room for at least one output token. Estimate how
-// many exchanges to remove, then verify the fit and the adjacent longer
-// history. Bisect if the estimate was off by more than one exchange.
+// Find the first cut that fits. If the estimate falls short, refine it
+// once using the observed savings. Check the adjacent longer history
+// before falling back to binary search.
 func chatHistoryStart(msgs []api.Message, cuts []int, overflow *llm.ContextOverflowError, count func([]api.Message) (int, error)) (int, error) {
-	total, budget := overflow.PromptTokens, overflow.ContextLength-1
-	if total <= budget || budget < 0 {
-		return 0, overflow
+	total, limit := overflow.PromptTokens, overflow.ContextLength
+	lo, hi := 0, len(cuts)-1
+	// cuts[0] drops one exchange. Leave one token for output.
+	estimate := func(exchanges, tokens int) int {
+		return min(hi-1, (exchanges*(total-limit+1)-1)/tokens)
 	}
-	// lo overflows. hi either fits or is the current request alone,
-	// which the runner must accept in full or reject with its own error.
-	lo, hi := 0, len(cuts)
-	probe := min(hi-1, hi-hi*budget/total)
-	for attempt := 0; lo+1 < hi; attempt++ {
-		n, err := count(chatMessagesFrom(msgs, cuts[probe-1]))
+	i := estimate(len(cuts), total)
+	for attempt := 0; lo < hi; attempt++ {
+		n, err := count(chatMessagesFrom(msgs, cuts[i]))
 		if err != nil {
 			return 0, err
 		}
-		if n <= budget {
-			hi = probe
+		if n < limit {
+			hi = i
 			if attempt < 2 {
-				probe--
+				i--
 				continue
 			}
 		} else {
-			lo = probe
+			lo = i + 1
 			if attempt == 0 && n < total {
-				// Re-estimate using the measured savings per exchange.
-				saved := total - n
-				probe = min(hi-1, (lo*(total-budget)+saved-1)/saved)
+				i = estimate(lo, total-n)
 				continue
 			}
 		}
-		probe = (lo + hi) / 2
+		i = (lo + hi) / 2
 	}
-	return hi - 1, nil
+	return lo, nil
 }
 
 // chatMessagesFrom retains all instructions and the suffix at start.

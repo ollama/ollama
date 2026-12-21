@@ -4388,20 +4388,16 @@ func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
 }
 
 func TestLlamaServerContextOverflow(t *testing.T) {
-	for _, tc := range []struct {
-		body     string
-		overflow bool
-	}{
-		{`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":8,"n_ctx":8}}`, true},
-		{`{"error":{"type":"other","n_prompt_tokens":9,"n_ctx":8}}`, false},
-		{`{"error":{"type":"exceed_context_size_error"}}`, false},
-		{`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":7,"n_ctx":8}}`, false},
-		{`{"error":"prompt too long"}`, false},
+	for body, want := range map[string]bool{
+		`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":8,"n_ctx":8}}`: true,
+		`{"error":{"type":"other","n_prompt_tokens":9,"n_ctx":8}}`:                     false,
+		`{"error":{"type":"exceed_context_size_error"}}`:                               false,
+		`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":7,"n_ctx":8}}`: false,
+		`{"error":"prompt too long"}`:                                                  false,
 	} {
-		err := GenerationError(http.StatusBadRequest, []byte(tc.body), "bad request")
-		var overflow *ContextOverflowError
-		if errors.As(err, &overflow) != tc.overflow {
-			t.Errorf("body %s: got %T", tc.body, err)
+		err := GenerationError(http.StatusBadRequest, []byte(body), "bad request")
+		if _, ok := errors.AsType[*ContextOverflowError](err); ok != want {
+			t.Errorf("body %s: got %T", body, err)
 		}
 	}
 }

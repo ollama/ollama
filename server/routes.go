@@ -3560,12 +3560,6 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	writeChatResponse(c, req, ch)
 }
 
-func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, nativeReq llm.ChatRequest, truncate bool) (llm.ChatRequest, error) {
-	var err error
-	nativeReq.Messages, err = truncateNativeChatMessages(ctx, m, r, optionsForPrompt(opts, r), nativeReq, truncate)
-	return nativeReq, err
-}
-
 func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time) {
 	nativeReq := llm.ChatRequest{
 		Messages:    msgs,
@@ -3663,36 +3657,28 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 	writeChatResponse(c, req, ch)
 }
 
-func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req llm.ChatRequest, truncate bool) ([]api.Message, error) {
+func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, opts *api.Options, req llm.ChatRequest, truncate bool) (llm.ChatRequest, error) {
+	opts = optionsForPrompt(opts, r)
 	if !truncate || opts == nil || opts.NumCtx <= 0 || len(req.Messages) <= 1 {
-		return req.Messages, nil
+		return req, nil
 	}
 
-	renderReq := req
-	for i := range req.Messages {
-		renderReq.Messages = chatMessagesFrom(req.Messages, i)
-		prompt, err := r.ApplyChatTemplate(ctx, renderReq)
+	msgs := req.Messages
+	for i := range msgs {
+		req.Messages = chatMessagesFrom(msgs, i)
+		prompt, err := r.ApplyChatTemplate(ctx, req)
 		if err != nil {
-			return nil, err
+			return req, err
 		}
-
 		tokens, err := r.Tokenize(ctx, prompt)
 		if err != nil {
-			return nil, err
+			return req, err
 		}
-
-		ctxLen := len(tokens)
-		if m != nil && m.ProjectorPaths != nil {
-			for _, msg := range renderReq.Messages {
-				ctxLen += 768 * len(msg.Images)
-			}
-		}
-
-		if ctxLen <= opts.NumCtx {
+		if generatePromptFits(m, opts, len(tokens), req.Messages) {
 			break
 		}
 	}
-	return renderReq.Messages, nil
+	return req, nil
 }
 
 func countChatImages(msgs []api.Message) int {

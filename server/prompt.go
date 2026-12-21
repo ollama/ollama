@@ -27,6 +27,13 @@ func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
 	}
 }
 
+func generatePromptFits(m *Model, opts *api.Options, tokens int, msgs []api.Message) bool {
+	if m.ProjectorPaths != nil {
+		tokens += 768 * countChatImages(msgs)
+	}
+	return tokens <= opts.NumCtx
+}
+
 // Only /api/generate still preflights model examples before assembling
 // a raw completion. Chat renders the full history and lets the runner check it.
 func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (string, []llm.MediaData, []llm.PromptSegment, error) {
@@ -49,14 +56,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				return "", nil, nil, err
 			}
 
-			ctxLen := len(s)
-			if m.ProjectorPaths != nil {
-				for _, msg := range msgs[i:] {
-					ctxLen += 768 * len(msg.Images)
-				}
-			}
-
-			if ctxLen <= opts.NumCtx || i == len(msgs)-1 {
+			if generatePromptFits(m, opts, len(s), msgs[i:]) || i == len(msgs)-1 {
 				// A template can merge adjacent messages in candidate.
 				msgs = chatMessagesFrom(msgs, i)
 				break
