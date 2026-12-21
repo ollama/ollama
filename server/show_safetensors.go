@@ -393,7 +393,6 @@ type safetensorsTensorInfo struct {
 	Dtype     string  `json:"dtype"`
 	Shape     []int64 `json:"shape"`
 	QuantType string  // from __metadata__.quant_type (e.g., "int4", "int8", "nvfp4", "mxfp8")
-	GroupSize string  // from __metadata__.group_size (e.g., "32", "64")
 }
 
 // parseSafetensorsAllHeaders parses all tensor entries from a safetensors header.
@@ -423,12 +422,11 @@ func parseSafetensorsAllHeaders(r io.Reader, modelType string) ([]safetensorsTen
 	}
 
 	// Parse global metadata if present
-	var globalQuantType, globalGroupSize string
+	var globalQuantType string
 	if metaRaw, ok := header["__metadata__"]; ok {
 		var meta map[string]string
 		if json.Unmarshal(metaRaw, &meta) == nil {
 			globalQuantType = meta["quant_type"]
-			globalGroupSize = meta["group_size"]
 		}
 	}
 
@@ -463,7 +461,6 @@ func parseSafetensorsAllHeaders(r io.Reader, modelType string) ([]safetensorsTen
 		if globalQuantType != "" {
 			// Use global metadata
 			info.QuantType = globalQuantType
-			info.GroupSize = globalGroupSize
 		} else if headerKeys[name+".scale"] {
 			// No global metadata, but has .scale - infer quant type from shape
 			info.QuantType = inferQuantType(header, name)
