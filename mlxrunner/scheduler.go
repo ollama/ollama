@@ -228,7 +228,13 @@ func (r *Runner) onMLX(ctx context.Context, f func() error) error {
 // for the leader round stream's lifetime instead. Only the top of a round
 // accepts local shutdown; an in-flight forward completes as one unit.
 func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) error {
-	s := &batchScheduler{r: r, slots: make([]*batchSlot, max(1, r.parallel))}
+	s := &batchScheduler{r: r}
+	return s.run(ctx, stop)
+}
+
+func (s *batchScheduler) run(ctx context.Context, stop <-chan struct{}) error {
+	r := s.r
+	s.slots = make([]*batchSlot, max(1, r.parallel))
 	defer func() {
 		if s.snapshotTimer != nil {
 			s.snapshotTimer.Stop()
