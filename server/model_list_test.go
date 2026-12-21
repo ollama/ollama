@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -67,6 +69,51 @@ func TestListModelsDescribesModel(t *testing.T) {
 
 // Listing reads the manifests every time, so a model created or deleted after
 // the last call shows up without anything needing to be told about it.
+func TestDescribeModelUsesSelectedManifest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	name := model.ParseName("moving-tag")
+	child := model.ParseName("child")
+	cfg, err := manifest.NewLayer(strings.NewReader(`{"model_format":"gguf","capabilities":["embedding"]}`), manifest.MediaTypeImageConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.WriteManifestWithMetadata(child, cfg, nil, manifest.RunnerLlamaCPP, manifest.FormatGGUF); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := manifest.ParseNamedManifest(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The child's explicit runner takes precedence over a stale reference.
+	ref, err := manifest.NewManifestReference(selected.BlobDigest(), manifest.RunnerGGML, manifest.FormatGGUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manifest.WriteManifestList(name, []manifest.Manifest{ref}); err != nil {
+		t.Fatal(err)
+	}
+	mf, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Retagging after enumeration must not mix the new model with the old digest.
+	next := makeManifestListConfig(t, manifest.FormatSafetensors)
+	if err := manifest.WriteManifestWithMetadata(name, next, nil, manifest.RunnerMLX, manifest.FormatSafetensors); err != nil {
+		t.Fatal(err)
+	}
+	got, err := describeModelFromManifest(name, mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Digest != selected.Digest() || got.Details.Format != manifest.FormatGGUF || got.Details.Runner != manifest.RunnerLlamaCPP || !slices.Contains(got.Capabilities, model.CapabilityEmbedding) {
+		t.Fatalf("expected original GGUF child %s, got %+v", selected.Digest(), got)
+	}
+	if current := listedModel(t, "moving-tag:latest"); current.Details.Runner != manifest.RunnerMLX {
+		t.Fatalf("next listing did not pick up replacement: %+v", current)
+	}
+}
+
 func TestListModelsFollowsManifestChanges(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())
@@ -164,4 +211,38 @@ func createListedModelFromKV(t *testing.T, name string, kv map[string]any, tmpl 
 	t.Helper()
 	_, digest := createBinFile(t, kv, nil)
 	createModelFromBlob(t, name, digest, tmpl)
+}
+
+func BenchmarkListModels(b *testing.B) {
+	b.Setenv("OLLAMA_MODELS", b.TempDir())
+	config, err := manifest.NewLayer(strings.NewReader(`{"model_format":"safetensors","model_family":"qwen35","capabilities":["completion"]}`), manifest.MediaTypeImageConfig)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	// Tensor models can have hundreds of layers in a single manifest.
+	const tags = 32
+	for i := range tags {
+		layers := make([]manifest.Layer, 733)
+		for j := range layers {
+			layers[j] = manifest.Layer{
+				MediaType: manifest.MediaTypeImageTensor,
+				Digest:    fmt.Sprintf("sha256:%064x", i*len(layers)+j),
+				Name:      fmt.Sprintf("language_model.model.layers.%d.mlp.up_proj.weight", j),
+				Size:      13271348,
+			}
+		}
+		name := model.ParseName(fmt.Sprintf("model%d:latest", i))
+		if err := manifest.WriteManifestWithMetadata(name, config, layers, manifest.RunnerMLX, manifest.FormatSafetensors); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		rows, err := listModels(b.Context())
+		if err != nil || len(rows) != tags {
+			b.Fatalf("got %d models and error %v, want %d models", len(rows), err, tags)
+		}
+	}
 }
