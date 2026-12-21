@@ -102,7 +102,7 @@ func TestCheckpointIdleSchedulerWrites(t *testing.T) {
 	r := &Runner{Model: &cachedRowTestModel{}, parallel: 1, Requests: make(chan queuedRequest), mlxThread: worker, checkpoints: testRunnerCheckpoints(root)}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- r.runBatchRequests(ctx, ctx.Done()) }()
+	go func() { done <- (&batchScheduler{r: r}).run(ctx, ctx.Done()) }()
 	defer func() {
 		cancel()
 		<-done
@@ -320,7 +320,7 @@ func TestCheckpointSchedulerShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- r.runBatchRequests(ctx, ctx.Done()) }()
+	go func() { done <- (&batchScheduler{r: r}).run(ctx, ctx.Done()) }()
 	input := &model.PreparedRequest{Tokens: []int32{1, 2, 3, 4, 5}}
 	req := &evaluationRequest{ctx: ctx, done: make(chan error, 1), open: func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 		return r.openEvaluation(slot, input, nil, func(h *mlx.Array) error { mlx.Eval(h); return nil }), nil
