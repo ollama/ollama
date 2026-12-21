@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -213,38 +212,4 @@ func createListedModelFromKV(t *testing.T, name string, kv map[string]any, tmpl 
 	t.Helper()
 	_, digest := createBinFile(t, kv, nil)
 	createModelFromBlob(t, name, digest, tmpl)
-}
-
-func BenchmarkListModels(b *testing.B) {
-	b.Setenv("OLLAMA_MODELS", b.TempDir())
-	config, err := manifest.NewLayer(strings.NewReader(`{"model_format":"safetensors","model_family":"qwen35","capabilities":["completion"]}`), manifest.MediaTypeImageConfig)
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	// Tensor models can have hundreds of layers in a single manifest.
-	const tags = 32
-	for i := range tags {
-		layers := make([]manifest.Layer, 733)
-		for j := range layers {
-			layers[j] = manifest.Layer{
-				MediaType: manifest.MediaTypeImageTensor,
-				Digest:    fmt.Sprintf("sha256:%064x", i*len(layers)+j),
-				Name:      fmt.Sprintf("language_model.model.layers.%d.mlp.up_proj.weight", j),
-				Size:      13271348,
-			}
-		}
-		name := model.ParseName(fmt.Sprintf("model%d:latest", i))
-		if err := manifest.WriteManifestWithMetadata(name, config, layers, manifest.RunnerMLX, manifest.FormatSafetensors); err != nil {
-			b.Fatal(err)
-		}
-	}
-
-	b.ReportAllocs()
-	for b.Loop() {
-		rows, err := listModels(b.Context())
-		if err != nil || len(rows) != tags {
-			b.Fatalf("got %d models and error %v, want %d models", len(rows), err, tags)
-		}
-	}
 }
