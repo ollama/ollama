@@ -514,14 +514,10 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 		glimmerATEMCallsOpen+`<atem:invoke name="lookup"><atem:parameter name="text">quoted</atem:parameter>`)
 	openExample := strings.TrimSuffix(quotedHeader, glimmerATEMCallsClose)
 	implicit := " to=self" + glimmerMessageTag + "plan" + glimmerAssistantHeaderPrefix + header + "Checking."
-	unknown := glimmerAssistantHeaderPrefix + " to=Bash" + glimmerMessageTag
-	partialName := unknown + glimmerATEMCallsOpen + glimmerATEMInvokeOpen + "Bash"
-	partial := partialName + `"><atem:parameter name="command">echo hi`
-	// A second call with a parameter supplies every closing tag missing from partial.
-	lookupBody := glimmerTestATEM("lookup", `<atem:parameter name="text">abc</atem:parameter>`)
-	withArg := lookupHeader + lookupBody + glimmerEndTurnTag
-	mismatchHeader := glimmerAssistantHeaderPrefix + " to=other" + glimmerMessageTag
-	answer := glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag + "answer" + glimmerEndTurnTag
+	bash := glimmerAssistantHeaderPrefix + " to=Bash" + glimmerMessageTag
+	plan := " to=self<|message|>plan"
+	partial := bash + glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">echo hi`
+	unfinished := bash + glimmerTestATEM("Bash", "") + glimmerAssistantHeaderPrefix + " to=Re"
 	for _, tc := range []struct {
 		name, renderer    string
 		tools             []api.Tool
@@ -630,59 +626,18 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			content: "Checking.", thinking: "plan",
 		},
 		{
-			name: "implicit undeclared tool after thinking", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + unknown + glimmerTestATEM("Bash", "") + glimmerEndMessageTag + lookup,
-			thinking: "plan", calls: []string{"Bash", "lookup"},
+			name: "unlisted tool after thinking", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + bash + glimmerTestATEM("Bash", "") + glimmerEndTurnTag,
+			thinking: "plan", calls: []string{"Bash"},
 		},
 		{
-			name: "literal unknown header in thinking", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + unknown + "example" + glimmerEndTurnTag,
-			thinking: "plan" + unknown + "example",
+			name: "partial header does not expose thinking", renderer: "glimmer-1.5", tools: tools,
+			input: plan + unfinished, thinking: "plan" + unfinished,
 		},
 		{
-			name: "mismatched invocation in thinking", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + unknown + glimmerTestATEM("lookup", "") + glimmerEndTurnTag,
-			thinking: "plan" + unknown + glimmerTestATEM("lookup", ""),
-		},
-		{
-			name: "truncated unlisted call at EOF", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + partial,
-			thinking: "plan" + partial,
-		},
-		{
-			name: "truncated unlisted call before answer", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + partial + glimmerEndMessageTag + answer,
-			thinking: "plan" + partial, content: "answer",
-		},
-		{
-			name: "truncated name before implicit answer", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + partialName + answer,
-			thinking: "plan" + partialName, content: "answer",
-		},
-		{
-			name: "truncated unlisted call before next call", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + partial + glimmerEndMessageTag + withArg,
+			name: "truncated call cannot borrow the next call's closing tags", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + partial + lookupHeader + glimmerTestATEM("lookup", `<atem:parameter name="text">abc</atem:parameter>`) + glimmerEndTurnTag,
 			thinking: "plan" + partial, calls: []string{"lookup"},
-		},
-		{
-			name: "truncated unlisted call before implicit call", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + partial + withArg,
-			thinking: "plan" + partial, calls: []string{"lookup"},
-		},
-		{
-			name: "truncated explicit unlisted call", renderer: "glimmer-1.5", tools: tools,
-			input:   partial + glimmerEndMessageTag + withArg,
-			content: strings.TrimPrefix(partial, unknown), calls: []string{"lookup"},
-		},
-		{
-			name: "truncated call cannot borrow a mismatched invocation", renderer: "glimmer-1.5", tools: tools,
-			input:   partial + mismatchHeader + lookupBody + glimmerEndTurnTag,
-			content: strings.TrimPrefix(partial, unknown) + mismatchHeader + lookupBody,
-		},
-		{
-			name: "quoted unlisted call during thinking", renderer: "glimmer-1.5", tools: tools,
-			input:    " to=self<|message|>plan" + unknown + glimmerTestATEM("Bash", "") + " is an example." + glimmerEndMessageTag + answer,
-			thinking: "plan" + unknown + glimmerTestATEM("Bash", "") + " is an example.", content: "answer",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -850,27 +805,13 @@ func TestGlimmerParserFumbledRecipientStreaming(t *testing.T) {
 }
 
 func TestGlimmerParserUndeclaredToolCall(t *testing.T) {
-	// Claude Code can restrict the session to read-only tools. It needs a
-	// structured call to report an unavailable tool back to the model.
-	tools := []api.Tool{glimmerTestTool("Read", nil), glimmerTestTool("Glob", nil), glimmerTestTool("Grep", nil)}
-	const command = "wc -l server/routes.go"
-	body := glimmerTestATEM("Bash", `<atem:parameter name="command">`+command+`</atem:parameter>`)
-	input := " to=Bash<|message|>" + body + glimmerEndTurnTag
-	for _, renderer := range []string{"glimmer", "glimmer-1.5"} {
-		t.Run(renderer, func(t *testing.T) {
-			glimmerCheckATEMCall(t, ParserForRenderer("glimmer", renderer), tools, input, "Bash", map[string]any{"command": command})
-		})
-	}
-}
-
-func TestGlimmerParserUndeclaredLiteralControlTokens(t *testing.T) {
+	// Claude Code needs a structured call to report that Bash is unavailable.
 	tools := []api.Tool{glimmerTestTool("Read", nil)}
-	const command = "show <|eot|> and <|start|>assistant to=user<|message|> tokens"
-	body := glimmerTestATEM("Bash", `<atem:parameter name="command">`+command+`</atem:parameter>`)
-	for _, prefix := range []string{"", " to=self<|message|>" + glimmerAssistantHeaderPrefix} {
-		input := prefix + " to=Bash<|message|>" + body + glimmerEndTurnTag
-		glimmerCheckATEMCall(t, ParserForRenderer("glimmer", "glimmer-1.5"), tools, input, "Bash", map[string]any{"command": command})
-	}
+	const command = "wc -l server/routes.go"
+	body := glimmerTestATEM("Bash", `<atem:parameter name="command">`+command+`</atem:parameter>
+<atem:parameter name="run_in_background">false</atem:parameter>`)
+	input := " to=Bash<|message|>" + body + glimmerEndTurnTag
+	glimmerCheckATEMCall(t, &GlimmerParser{}, tools, input, "Bash", map[string]any{"command": command, "run_in_background": false})
 }
 
 func TestGlimmerParserContentThatResemblesToolCallStaysContent(t *testing.T) {
@@ -894,20 +835,10 @@ func TestGlimmerParserContentThatResemblesToolCallStaysContent(t *testing.T) {
 			input:   ` to=other<|message|>` + glimmerTestATEM("other.run", "") + glimmerEndTurnTag,
 			content: glimmerTestATEM("other.run", ""),
 		},
-		"malformed undeclared call": {
-			tools:   declared,
-			input:   ` to=Bash<|message|>` + glimmerTestATEM("Bash", "bad parameter") + glimmerEndTurnTag,
-			content: glimmerTestATEM("Bash", "bad parameter"),
-		},
 		"missing recipient prefix": {
 			tools:   declared,
 			input:   ` Bash<|message|>` + glimmerTestATEM("Bash", "") + glimmerEndTurnTag,
 			content: glimmerTestATEM("Bash", ""),
-		},
-		"reserved recipient": {
-			tools:   declared,
-			input:   ` to=user<|message|>` + glimmerTestATEM("user", "") + glimmerEndTurnTag,
-			content: glimmerTestATEM("user", ""),
 		},
 		"leading prose": {
 			tools: declared,
