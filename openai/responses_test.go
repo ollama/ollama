@@ -2154,53 +2154,48 @@ func TestResponsesStreamConverter_ToolSearchCall(t *testing.T) {
 func TestResponsesStreamConverter_Reasoning(t *testing.T) {
 	converter := NewResponsesStreamConverter("resp_123", "msg_456", "gpt-oss:20b", ResponsesRequest{})
 
-	// First chunk with thinking
-	events := converter.Process(api.ChatResponse{
-		Message: api.Message{
-			Thinking: "Let me think...",
-		},
-	})
-
-	// Should have: created, in_progress, output_item.added (reasoning), reasoning_summary_text.delta
-	if len(events) != 4 {
-		t.Fatalf("expected 4 events, got %d", len(events))
+	var events []ResponsesStreamEvent
+	for _, msg := range []api.Message{{Thinking: "Let me "}, {Thinking: "think..."}, {Content: "The answer is 42"}} {
+		events = append(events, converter.Process(api.ChatResponse{Message: msg})...)
 	}
 
-	if events[2].Event != "response.output_item.added" {
-		t.Errorf("events[2].Event = %q, want %q", events[2].Event, "response.output_item.added")
+	var names []string
+	for _, event := range events {
+		names = append(names, event.Event)
 	}
-	// Check it's a reasoning item
-	data := events[2].Data.(map[string]any)
-	item := data["item"].(map[string]any)
-	if item["type"] != "reasoning" {
-		t.Errorf("item type = %q, want %q", item["type"], "reasoning")
+	want := []string{
+		"response.created",
+		"response.in_progress",
+		"response.output_item.added",
+		"response.reasoning_summary_part.added",
+		"response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.done",
+		"response.output_item.done",
+		"response.output_item.added",
+		"response.content_part.added",
+		"response.output_text.delta",
 	}
-
-	if events[3].Event != "response.reasoning_summary_text.delta" {
-		t.Errorf("events[3].Event = %q, want %q", events[3].Event, "response.reasoning_summary_text.delta")
-	}
-
-	// Second chunk with text content (reasoning should close first)
-	events = converter.Process(api.ChatResponse{
-		Message: api.Message{
-			Content: "The answer is 42",
-		},
-	})
-
-	// Should have: reasoning_summary_text.done, output_item.done (reasoning), output_item.added (message), content_part.added, output_text.delta
-	if len(events) != 5 {
-		t.Fatalf("expected 5 events, got %d", len(events))
+	if diff := cmp.Diff(want, names); diff != "" {
+		t.Fatalf("event order (-want +got):\n%s", diff)
 	}
 
-	if events[0].Event != "response.reasoning_summary_text.done" {
-		t.Errorf("events[0].Event = %q, want %q", events[0].Event, "response.reasoning_summary_text.done")
+	item := events[2].Data.(map[string]any)["item"].(map[string]any)
+	if item["type"] != "reasoning" || item["id"] == "" {
+		t.Fatalf("unexpected reasoning item: %#v", item)
 	}
-	if events[1].Event != "response.output_item.done" {
-		t.Errorf("events[1].Event = %q, want %q", events[1].Event, "response.output_item.done")
+	for i, text := range map[int]string{3: "", 7: "Let me think..."} {
+		data := events[i].Data.(map[string]any)
+		if data["item_id"] != item["id"] || data["output_index"] != 0 || data["summary_index"] != 0 {
+			t.Errorf("%s identifies the wrong summary: %#v", events[i].Event, data)
+		}
+		part := map[string]any{"type": "summary_text", "text": text}
+		if diff := cmp.Diff(part, data["part"]); diff != "" {
+			t.Errorf("%s part (-want +got):\n%s", events[i].Event, diff)
+		}
 	}
-	// Check the reasoning done item has encrypted_content
-	doneData := events[1].Data.(map[string]any)
-	doneItem := doneData["item"].(map[string]any)
+	doneItem := events[8].Data.(map[string]any)["item"].(map[string]any)
 	if doneItem["encrypted_content"] != "Let me think..." {
 		t.Errorf("encrypted_content = %q, want %q", doneItem["encrypted_content"], "Let me think...")
 	}

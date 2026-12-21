@@ -1755,6 +1755,12 @@ func (c *ResponsesStreamConverter) processThinking(thinking string) []ResponsesS
 				"summary": []any{},
 			},
 		}))
+		events = append(events, c.newEvent("response.reasoning_summary_part.added", map[string]any{
+			"item_id":       c.reasoningItemID,
+			"output_index":  c.outputIndex,
+			"summary_index": 0,
+			"part":          map[string]any{"type": "summary_text", "text": ""},
+		}))
 	}
 
 	// Accumulate thinking
@@ -1802,6 +1808,12 @@ func (c *ResponsesStreamConverter) finishReasoning() []ResponsesStreamEvent {
 			"output_index":  outputIndex,
 			"summary_index": 0,
 			"text":          thinking,
+		}),
+		c.newEvent("response.reasoning_summary_part.done", map[string]any{
+			"item_id":       itemID,
+			"output_index":  outputIndex,
+			"summary_index": 0,
+			"part":          map[string]any{"type": "summary_text", "text": thinking},
 		}),
 		c.newEvent("response.output_item.done", map[string]any{
 			"output_index": outputIndex,
