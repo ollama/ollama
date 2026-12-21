@@ -51,7 +51,10 @@ func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
 // manifest's file info. Use that snapshot for the entire row, even if the
 // tag is updated while we're listing models.
 func describeModelFromManifest(name model.Name, mf *manifest.Manifest) (api.ListModelResponse, error) {
-	runner, err := normalizeRunner(mf.RunnerSelector())
+	// Clients pass the list entry's runner back to /api/show. The resolved
+	// child may declare a different runner.
+	entry := mf.SelectedEntry()
+	runner, err := normalizeRunner(entry.Runner)
 	if err != nil {
 		return api.ListModelResponse{}, err
 	}
@@ -85,7 +88,7 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest) (api.List
 		RemoteModel: cfg.RemoteModel,
 		RemoteHost:  cfg.RemoteHost,
 		Size:        mf.Size(),
-		Digest:      mf.SelectedDigest(),
+		Digest:      entry.Digest(),
 		ModifiedAt:  modified,
 		Details: api.ModelDetails{
 			Format:            cfg.ModelFormat,

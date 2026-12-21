@@ -49,13 +49,12 @@ type Manifest struct {
 	Format        string     `json:"format,omitempty"`
 	Manifests     []Manifest `json:"manifests,omitempty"`
 
-	filepath       string
-	fi             os.FileInfo
-	digest         string
-	selectedDigest string
-	runnerSelector string
-	name           model.Name
-	parsedConfig   *model.ConfigV2
+	filepath     string
+	fi           os.FileInfo
+	digest       string
+	entry        *Manifest
+	name         model.Name
+	parsedConfig *model.ConfigV2
 }
 
 func (m Manifest) isReference() bool {
@@ -188,24 +187,19 @@ func (m *Manifest) ParsedConfig() (model.ConfigV2, bool) {
 	return *m.parsedConfig, true
 }
 
+// SelectedEntry returns the original manifest list entry that resolved to m,
+// or m itself for a standalone manifest.
+func (m *Manifest) SelectedEntry() *Manifest {
+	if m.entry != nil {
+		return m.entry
+	}
+	return m
+}
+
 // SelectedDigest returns the digest of the runnable manifest selected from a
 // manifest list. For non-list manifests, it is the same as Digest.
 func (m *Manifest) SelectedDigest() string {
-	if m.selectedDigest != "" {
-		return m.selectedDigest
-	}
-
-	return m.digest
-}
-
-// RunnerSelector returns the runner to request when looking up this manifest
-// by name. Manifest lists match the parent entry's runner, which can differ
-// from the resolved child's Runner.
-func (m *Manifest) RunnerSelector() string {
-	if m.runnerSelector != "" {
-		return m.runnerSelector
-	}
-	return m.Runner
+	return m.SelectedEntry().Digest()
 }
 
 func (m *Manifest) BlobDigest() string {
@@ -741,11 +735,9 @@ func parseManifestData(name model.Name, path string, fi os.FileInfo, digest stri
 		if err != nil {
 			return nil, err
 		}
-		selectedDigest := child.digest
 		child.filepath = path
 		child.fi = fi
 		child.digest = digest
-		child.selectedDigest = selectedDigest
 		child.name = name
 		return child, nil
 	}
@@ -788,7 +780,7 @@ func SelectManifestReferenceForRunner(manifests []Manifest, runner string) (*Man
 
 func selectManifestWithPreferences(manifests []Manifest, preferences []string) (*Manifest, error) {
 	for _, runner := range preferences {
-		child, err := selectManifestReferenceWithPreferences(manifests, []string{runner})
+		entry, err := selectManifestReferenceWithPreferences(manifests, []string{runner})
 		if err != nil {
 			if errors.Is(err, ErrNoCompatibleManifest) {
 				continue
@@ -796,12 +788,12 @@ func selectManifestWithPreferences(manifests []Manifest, preferences []string) (
 			return nil, err
 		}
 
-		resolved, ok, err := resolveLocalManifestReference(child)
+		resolved, ok, err := ResolveManifestReference(*entry)
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			resolved.runnerSelector = child.Runner
+			resolved.entry = entry
 			return resolved, nil
 		}
 	}
