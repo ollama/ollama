@@ -28,13 +28,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Hugging Face tokenizer reference
-        run: python3 -m pip install tokenizers==0.22.2
+      - name: Install Hugging Face, Tekken and tiktoken references
+        run: python3 -m pip install tokenizers==0.22.2 mistral-common==1.13.1 tiktoken==0.14.0
       - name: Cache tokenizer data
         uses: actions/cache@v4
         with:
           path: .cache/tokenizers
-          key: tokenizers-${{ hashFiles('tokenizer/reference_test.go') }}
+          key: tokenizers-${{ hashFiles('tokenizer/*reference*_test.go') }}
           restore-keys: tokenizers-
       - name: Test published tokenizers
         run: |

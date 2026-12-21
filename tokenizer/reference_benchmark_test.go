@@ -1,10 +1,7 @@
 package tokenizer_test
 
 import (
-	"crypto/sha256"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"runtime"
 	"slices"
@@ -121,34 +118,14 @@ func benchmarkConcurrent(b *testing.B, tok *tokenizer.Tokenizer, text string, ca
 	}
 }
 
-// Some models have no tokenizer.json layer in the Ollama registry. Fetch only
-// the pinned tokenizer for opt-in benchmarks and keep it in memory.
+// Some models have no tokenizer.json layer in the Ollama registry.
 func loadHuggingFaceTokenizer(b *testing.B, repo, revision, digest string) []byte {
 	b.Helper()
 	if os.Getenv("FETCH_TOKENIZERS") == "" && os.Getenv("VERIFY_TOKENIZERS") == "" {
 		b.Skip("set FETCH_TOKENIZERS=1 to download tokenizer data only")
 	}
 	url := "https://huggingface.co/" + repo + "/resolve/" + revision + "/tokenizer.json"
-	req, err := http.NewRequestWithContext(b.Context(), http.MethodGet, url, nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b.Fatalf("fetch %s tokenizer: %s", repo, resp.Status)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		b.Fatal(err)
-	}
-	if fmt.Sprintf("%x", sha256.Sum256(data)) != digest {
-		b.Fatalf("unexpected tokenizer digest for %s", repo)
-	}
-	return data
+	return loadPinnedTokenizerFile(b, url, digest)
 }
 
 // Run after b.Loop stops the Go timer. Python times only encoding and ID

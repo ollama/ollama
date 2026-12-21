@@ -94,6 +94,49 @@ func loadTokenizerReference(t testing.TB, modelName string) []byte {
 	return data
 }
 
+// Files outside a model manifest share the digest-keyed CI cache. Verify the
+// bytes on every read, including cache hits, before passing them to Python.
+func loadPinnedTokenizerFile(t testing.TB, url, digest string) []byte {
+	t.Helper()
+	path := filepath.Join("..", ".cache", "tokenizers", "sha256-"+digest)
+	data, err := os.ReadFile(path)
+	missing := errors.Is(err, os.ErrNotExist)
+	if missing {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fetch %s: %s", url, resp.Status)
+		}
+		data, err = io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != digest {
+		t.Fatalf("%s digest = %s, want %s", url, got, digest)
+	}
+	if missing {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return data
+}
+
 func fetchTokenizerManifest(t testing.TB, ctx context.Context, url, digest string) *manifest.Manifest {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

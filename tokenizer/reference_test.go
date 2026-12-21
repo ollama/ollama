@@ -19,17 +19,8 @@ type tokenizerReferenceCase struct {
 	want  []int32
 }
 
-// Default runs use installed MLX models and skip models whose tokenizer data is missing.
-// FETCH_TOKENIZERS=1 downloads missing tokenizer blobs, without model weights.
-// VERIFY_TOKENIZERS=1 also compares Go's IDs and decoded text directly with
-// Hugging Face tokenizers in python3, including prompts too large for fixtures.
-func TestTokenizerReference(t *testing.T) {
-	verify := os.Getenv("VERIFY_TOKENIZERS") != ""
-	if verify {
-		if output, err := exec.CommandContext(t.Context(), "python3", "-c", "import tokenizers").CombinedOutput(); err != nil {
-			t.Fatalf("VERIFY_TOKENIZERS requires Hugging Face tokenizers in python3: %v\n%s", err, output)
-		}
-	}
+// Native tokenizers share the same inputs but get their expected IDs from Python.
+func referenceCases(family string) []tokenizerReferenceCase {
 	cases := []struct {
 		name, input string
 		want        map[string][]int32
@@ -458,6 +449,24 @@ func TestTokenizerReference(t *testing.T) {
 			"muse":     {187, 237, 136, 136, 148, 129},
 		}},
 	}
+	var inputs []tokenizerReferenceCase
+	for _, tc := range cases {
+		inputs = append(inputs, tokenizerReferenceCase{tc.name, tc.input, tc.want[family]})
+	}
+	return inputs
+}
+
+// Default runs use installed MLX models and skip models whose tokenizer data is missing.
+// FETCH_TOKENIZERS=1 downloads missing tokenizer blobs, without model weights.
+// VERIFY_TOKENIZERS=1 also compares Go's IDs and decoded text directly with
+// Hugging Face tokenizers in python3, including prompts too large for fixtures.
+func TestTokenizerReference(t *testing.T) {
+	verify := os.Getenv("VERIFY_TOKENIZERS") != ""
+	if verify {
+		if output, err := exec.CommandContext(t.Context(), "python3", "-c", "import tokenizers").CombinedOutput(); err != nil {
+			t.Fatalf("VERIFY_TOKENIZERS requires Hugging Face tokenizers in python3: %v\n%s", err, output)
+		}
+	}
 	models := []struct {
 		family, model string
 		cases         []tokenizerReferenceCase
@@ -502,15 +511,12 @@ func TestTokenizerReference(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var modelCases []tokenizerReferenceCase
-			for _, tc := range cases {
-				modelCases = append(modelCases, tokenizerReferenceCase{tc.name, tc.input, tc.want[tt.family]})
-			}
-			modelCases = append(modelCases, tt.cases...)
+			modelCases := append(referenceCases(tt.family), tt.cases...)
 			fixed := len(modelCases)
 			var reference []referenceEncoding
 			if verify {
-				modelCases = append(modelCases, liveReferenceCases(t, data)...)
+				modelCases = append(modelCases, addedTokenCase(t, data))
+				modelCases = append(modelCases, liveReferenceCases()...)
 				reference = referenceEncodings(t, data, modelCases)
 			}
 			for i, tc := range modelCases {
@@ -520,9 +526,7 @@ func TestTokenizerReference(t *testing.T) {
 						t.Errorf("token IDs for %q:\n got: %v\nwant: %v", tc.input, got, tc.want)
 					}
 					if verify {
-						want := reference[i]
-						compareReference(t, "token", got, want.IDs)
-						compareReference(t, "decoded byte", []byte(tok.Decode(want.IDs)), []byte(want.Text))
+						reference[i].check(t, tok, got)
 					}
 				})
 			}
@@ -530,7 +534,7 @@ func TestTokenizerReference(t *testing.T) {
 	}
 }
 
-func liveReferenceCases(t *testing.T, data []byte) []tokenizerReferenceCase {
+func addedTokenCase(t *testing.T, data []byte) tokenizerReferenceCase {
 	t.Helper()
 	var config struct {
 		Added []struct{ Content string } `json:"added_tokens"`
@@ -542,8 +546,11 @@ func liveReferenceCases(t *testing.T, data []byte) []tokenizerReferenceCase {
 	for _, token := range config.Added {
 		markers.WriteString("a  " + token.Content + token.Content + "b\n")
 	}
+	return tokenizerReferenceCase{name: "all added tokens", input: markers.String()}
+}
+
+func liveReferenceCases() []tokenizerReferenceCase {
 	return []tokenizerReferenceCase{
-		{name: "all added tokens", input: markers.String()},
 		{name: "embedded NUL", input: "a\x00中\x00b"},
 		{name: "number boundaries", input: "1234567🅱️ 1234567½ 1234567① ١٢٣٤٥٦٧_"},
 		{name: "long number", input: strings.Repeat("1", 16<<10)},
@@ -575,12 +582,22 @@ type referenceEncoding struct {
 	Text string  `json:"text"`
 }
 
-func referenceEncodings(t *testing.T, data []byte, cases []tokenizerReferenceCase) []referenceEncoding {
+func (want referenceEncoding) check(t *testing.T, tok *tokenizer.Tokenizer, got []int32) {
 	t.Helper()
+	compareReference(t, "token", got, want.IDs)
+	compareReference(t, "decoded byte", []byte(tok.Decode(want.IDs)), []byte(want.Text))
+}
+
+func referenceInputs(cases []tokenizerReferenceCase) []string {
 	inputs := make([]string, len(cases))
 	for i, tc := range cases {
 		inputs[i] = tc.input
 	}
+	return inputs
+}
+
+func referenceEncodings(t *testing.T, data []byte, cases []tokenizerReferenceCase) []referenceEncoding {
+	t.Helper()
 	const script = `
 encodings = []
 for text in json.load(sys.stdin):
@@ -592,7 +609,7 @@ print(json.dumps({"version": tokenizers.__version__, "encodings": encodings}))
 		Version   string              `json:"version"`
 		Encodings []referenceEncoding `json:"encodings"`
 	}
-	runReference(t, data, huggingFaceSetup+script, inputs, &result)
+	runReference(t, data, huggingFaceSetup+script, referenceInputs(cases), &result)
 	if len(result.Encodings) != len(cases) {
 		t.Fatalf("Python returned %d results, want %d", len(result.Encodings), len(cases))
 	}
