@@ -136,7 +136,10 @@ func (s *batchScheduler) matchingHistory(incoming queuedRequest, destination int
 	case *evaluationRequest:
 		tokens, items, score = req.tokens, req.items, true
 	default:
-		return nil
+		if s.r == nil {
+			return nil
+		}
+		return s.r.checkpoints.pendingPreference(nil, s.cacheSlots())
 	}
 	keys := effectiveKeyTokens(tokens, items)
 	maxReuse := len(tokens)
@@ -175,10 +178,68 @@ func (s *batchScheduler) matchingHistory(incoming queuedRequest, destination int
 			preferred[n] = matched
 		}
 	}
-	return preferred
+	if s.r == nil {
+		return preferred
+	}
+	return s.r.checkpoints.pendingPreference(preferred, s.cacheSlots())
+}
+
+// pendingPreference keeps unsaved idle history out of soft eviction until its
+// checkpoint is written. Unsupported requests keep the default frontier guard
+// when pending work turns the preference map non-nil.
+func (p *runnerCheckpoints) pendingPreference(preferred map[*trieNode]int, caches []*prefixCache) map[*trieNode]int {
+	if p == nil {
+		return preferred
+	}
+	var pending []*trieNode
+	for _, q := range p.pending {
+		if q == nil || q.cache == nil || q.err != nil {
+			continue
+		}
+		writing := q.store != nil && q.store.job != nil && q.store.job.pending == q
+		if len(q.nodes) == 0 && !writing {
+			continue
+		}
+		pending = append(pending, q.nodes...)
+		pending = append(pending, q.tip)
+		if writing {
+			pending = append(pending, q.store.job.node)
+		}
+	}
+	if len(pending) == 0 {
+		return preferred
+	}
+	out := make(map[*trieNode]int, len(preferred)+len(pending))
+	for n, score := range preferred {
+		out[n] = score
+	}
+	protect := func(n *trieNode) {
+		if n != nil && n.parent != nil && out[n] <= 0 {
+			out[n] = 1
+		}
+	}
+	if preferred == nil {
+		for _, c := range caches {
+			if c == nil || len(c.activePath) == 0 {
+				continue
+			}
+			last := len(c.activePath) - 1
+			protect(c.activePath[last])
+			if last > 0 {
+				protect(c.activePath[last-1])
+			}
+		}
+	}
+	for _, node := range pending {
+		for n := node; n != nil && n.parent != nil; n = n.parent {
+			protect(n)
+		}
+	}
+	return out
 }
 
 func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, preferred map[*trieNode]int, memory discover.MemoryHeadroom, reserve int64) {
+	preferred = checkpoints.pendingPreference(preferred, caches)
 	active, pool := int64(mlx.ActiveMemory()), int64(mlx.CacheMemory())
 	storageBefore := active + pool
 	copyBytes := idleCopyBytes(idle)
