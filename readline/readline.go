@@ -31,9 +31,7 @@ func (p *Prompt) placeholder() string {
 }
 
 type Terminal struct {
-	reader  *bufio.Reader
-	rawmode bool
-	termios any
+	reader *bufio.Reader
 }
 
 type Instance struct {
@@ -64,15 +62,12 @@ func New(prompt Prompt) (*Instance, error) {
 }
 
 func (i *Instance) Readline() (string, error) {
-	if !i.Terminal.rawmode {
-		fd := os.Stdin.Fd()
-		termios, err := SetRawMode(fd)
-		if err != nil {
-			return "", err
-		}
-		i.Terminal.rawmode = true
-		i.Terminal.termios = termios
+	fd := os.Stdin.Fd()
+	termios, err := SetRawMode(fd)
+	if err != nil {
+		return "", err
 	}
+	defer UnsetRawMode(fd, termios)
 
 	prompt := i.Prompt.prompt()
 	if i.Pasting {
@@ -80,13 +75,6 @@ func (i *Instance) Readline() (string, error) {
 		prompt = i.Prompt.AltPrompt
 	}
 	fmt.Print(prompt)
-
-	defer func() {
-		fd := os.Stdin.Fd()
-		//nolint:errcheck
-		UnsetRawMode(fd, i.Terminal.termios)
-		i.Terminal.rawmode = false
-	}()
 
 	buf, _ := NewBuffer(i.Prompt)
 
@@ -297,8 +285,7 @@ func (i *Instance) Readline() (string, error) {
 			i.Prompt.UseAlt = false
 			return output, ErrEditPrompt
 		case CharCtrlZ:
-			fd := os.Stdin.Fd()
-			return handleCharCtrlZ(fd, i.Terminal.termios)
+			return handleCharCtrlZ(fd, termios)
 		case CharCtrlJ:
 			// If not draining cooked-mode input, treat as multiline
 			if !draining {
