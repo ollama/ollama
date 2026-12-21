@@ -286,7 +286,7 @@ func (b *Buffer) drawRemaining() {
 		b.LineHasSpace.Set(b.DisplayPos/b.LineWidth, false)
 	}
 
-	if (b.DisplayPos+currLineSpace)%b.LineWidth == 0 && currLine == remainingText {
+	if remainingText != "" && (b.DisplayPos+currLineSpace)%b.LineWidth == 0 && currLine == remainingText {
 		fmt.Print(CursorRightN(currLineSpace))
 		fmt.Printf("\n%s", b.Prompt.AltPrompt)
 		fmt.Print(CursorUp + CursorBOL + CursorRightN(b.Width-currLineSpace))
