@@ -23,8 +23,6 @@ import (
 // weight suffix. The fused blob is always named "<base>.weight", with
 // companions "<base>.weight.scale", ".bias", and ".global_scale".
 type prequantPattern struct {
-	name string
-
 	weightSuffix string   // source suffix identifying the weight (".weight" or ".weight_packed")
 	weightDtypes []string // accepted source dtypes; empty accepts any dtype
 	scaleDtypes  []string // accepted scale dtypes; empty accepts any dtype
@@ -49,14 +47,14 @@ type prequantPattern struct {
 // a ".weight" weight, but their scale companions (".scales" vs ".weight_scale")
 // are mutually exclusive, so the order between them does not matter.
 var prequantPatterns = []prequantPattern{
+	// MLX
 	{
-		name:         "mlx",
 		weightSuffix: ".weight",
 		scaleSuffix:  ".scales",
 		biasSuffix:   ".biases",
 	},
+	// Compressed Tensors NVFP4
 	{
-		name:             "compressed-tensors-nvfp4",
 		weightSuffix:     ".weight_packed",
 		repackWeight:     true,
 		scaleSuffix:      ".weight_scale",
@@ -67,8 +65,8 @@ var prequantPatterns = []prequantPattern{
 		forceQuantType:   "nvfp4",
 		defaultGroupSize: "16",
 	},
+	// ModelOpt MXFP8
 	{
-		name:             "modelopt-mxfp8",
 		weightSuffix:     ".weight",
 		weightDtypes:     []string{"F8_E4M3", "F8_E4M3FN"},
 		repackWeight:     true,
@@ -77,8 +75,8 @@ var prequantPatterns = []prequantPattern{
 		forceQuantType:   "mxfp8",
 		defaultGroupSize: "32",
 	},
+	// ModelOpt NVFP4
 	{
-		name:           "modelopt-nvfp4",
 		weightSuffix:   ".weight",
 		weightDtypes:   []string{"U8", "U32"},
 		repackWeight:   true,
