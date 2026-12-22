@@ -16,6 +16,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -2396,13 +2397,39 @@ func checkServerHeartbeat(cmd *cobra.Command, _ []string) error {
 	}
 	if err := client.Heartbeat(cmd.Context()); err != nil {
 		if !(strings.Contains(err.Error(), " refused") || strings.Contains(err.Error(), "could not connect")) {
-			return err
+			return formatHeartbeatError(err)
 		}
 		if err := startApp(cmd.Context(), client); err != nil { //nolint:staticcheck,nolintlint // startApp always returns non-nil on Linux (start_default.go) but can return nil on macOS/Windows
 			return err
 		}
 	}
 	return nil
+}
+
+func isHeartbeatConnectionError(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op != "remote error" && opErr.Op != "local error"
+}
+
+func formatHeartbeatError(err error) error {
+	if !isHeartbeatConnectionError(err) {
+		return err
+	}
+	cause := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		cause = urlErr.Err
+	}
+	return fmt.Errorf("could not connect to ollama server at %s (%w); check that Ollama is running or that OLLAMA_HOST points to the intended server", envconfig.Host().Redacted(), cause)
 }
 
 func versionHandler(cmd *cobra.Command, _ []string) {
