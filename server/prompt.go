@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 
@@ -28,34 +27,19 @@ func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
 	}
 }
 
-// chatPrompt accepts a list of messages and returns the prompt and media that should be used for the next chat turn.
-// chatPrompt truncates any messages that exceed the context window of the model, making sure to always include 1) the
-// latest message and 2) system messages
-// It also returns segments if the model's renderer provides them.
-func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, _ error) {
-	var system []api.Message
+func generatePromptFits(m *Model, opts *api.Options, tokens int, msgs []api.Message) bool {
+	if m.ProjectorPaths != nil {
+		tokens += 768 * countChatImages(msgs)
+	}
+	return tokens <= opts.NumCtx
+}
 
-	// TODO: This is only a truncation heuristic; llama-server handles the
-	// actual image/media inputs. Replace this with projector/model-aware media
-	// token accounting so image history is neither over-packed nor over-trimmed.
-	// Clip images are represented as 768 tokens, each an embedding.
-	imageNumTokens := 768
-
-	lastMsgIdx := len(msgs) - 1
-	currMsgIdx := 0
-
+// Only /api/generate still preflights model examples before assembling
+// a raw completion. Chat renders the full history and lets the runner check it.
+func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (string, []llm.MediaData, []llm.PromptSegment, error) {
 	if truncate {
-		// Start with all messages and remove from the front until it fits in context
-		for i := 0; i <= lastMsgIdx; i++ {
-			// Collect system messages from the portion we're about to skip
-			system = make([]api.Message, 0)
-			for j := range i {
-				if msgs[j].Role == "system" {
-					system = append(system, msgs[j])
-				}
-			}
-
-			candidate := append(system, msgs[i:]...)
+		for i := range msgs {
+			candidate := chatMessagesFrom(msgs, i)
 			segs, err := renderPromptSegments(m, candidate, tools, think)
 			if err != nil {
 				return "", nil, nil, err
@@ -72,36 +56,22 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				return "", nil, nil, err
 			}
 
-			ctxLen := len(s)
-			if m.ProjectorPaths != nil {
-				for _, msg := range msgs[i:] {
-					ctxLen += imageNumTokens * len(msg.Images)
-				}
-			}
-
-			if ctxLen <= opts.NumCtx {
-				currMsgIdx = i
-				break
-			}
-
-			// Must always include at least the last message
-			if i == lastMsgIdx {
-				currMsgIdx = lastMsgIdx
+			if generatePromptFits(m, opts, len(s), msgs[i:]) || i == len(msgs)-1 {
+				// A template can merge adjacent messages in candidate.
+				msgs = chatMessagesFrom(msgs, i)
 				break
 			}
 		}
 	}
+	return renderChatPrompt(m, msgs, tools, think)
+}
 
-	if currMsgIdx > 0 {
-		slog.Debug("truncating input messages which exceed context length", "truncated", len(msgs[currMsgIdx:]))
-	}
-
-	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
+func renderChatPrompt(m *Model, msgs []api.Message, tools []api.Tool, think *api.ThinkValue) (string, []llm.MediaData, []llm.PromptSegment, error) {
+	renderMsgs, media, err := imageTaggedMessages(m, msgs, 0, false)
 	if err != nil {
 		return "", nil, nil, err
 	}
 
-	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
 	if len(media) > 0 && m.IsMLX() && (m.Config.Renderer == "inkling2" || m.Config.Renderer == "glimmer-1.5") {
 		render := renderers.RenderInkling2WithImages
 		if m.Config.Renderer == "glimmer-1.5" {
@@ -117,7 +87,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		return prompt, media, nil, nil
 	}
 
-	segments, err = renderPromptSegments(m, renderMsgs, tools, think)
+	segments, err := renderPromptSegments(m, renderMsgs, tools, think)
 	if err != nil {
 		return "", nil, nil, err
 	}

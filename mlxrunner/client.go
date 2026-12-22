@@ -123,6 +123,7 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 }
 
 type CompletionRequest struct {
+	CountOnly    bool `json:",omitempty"`
 	Prompt       string
 	Segments     []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
 	Media        []llm.MediaData
@@ -260,7 +261,22 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	if req.Options != nil {
 		creq.Options = *req.Options
 	}
+	return c.completion(ctx, creq, fn)
+}
 
+// CountCompletionTokens uses the same segment encoding and media expansion
+// as generation, without submitting the request for prefill.
+func (c *Client) CountCompletionTokens(ctx context.Context, req llm.CompletionRequest) (int, error) {
+	var count int
+	err := c.completion(ctx, CompletionRequest{
+		CountOnly: true, Prompt: req.Prompt, Segments: req.Segments, Media: req.Media,
+	}, func(resp llm.CompletionResponse) {
+		count = resp.PromptEvalCount
+	})
+	return count, err
+}
+
+func (c *Client) completion(ctx context.Context, creq CompletionRequest, fn func(llm.CompletionResponse)) error {
 	body, err := json.Marshal(creq)
 	if err != nil {
 		return err
@@ -284,7 +300,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
-		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
+		return llm.GenerationError(resp.StatusCode, respBody, strings.TrimSpace(string(respBody)))
 	}
 
 	scanner := bufio.NewScanner(resp.Body)

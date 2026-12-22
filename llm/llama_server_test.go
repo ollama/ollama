@@ -407,6 +407,8 @@ func TestLlamaServerChatPromptEvalCountIncludesCache(t *testing.T) {
 		switch r.URL.Path {
 		case "/health":
 			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/v1/chat/completions/input_tokens":
+			fmt.Fprint(w, `{"input_tokens":17}`)
 		case "/v1/chat/completions":
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"Hello"}}]}`)
@@ -432,10 +434,14 @@ func TestLlamaServerChatPromptEvalCountIncludesCache(t *testing.T) {
 
 	var responses []ChatResponse
 	opts := api.DefaultOptions()
-	err := runner.Chat(t.Context(), ChatRequest{
+	req := ChatRequest{
 		Messages: []api.Message{{Role: "user", Content: "test prompt"}},
 		Options:  &opts,
-	}, func(cr ChatResponse) {
+	}
+	if n, err := runner.CountChatTokens(t.Context(), req); err != nil || n != 17 {
+		t.Fatalf("CountChatTokens = %d, %v, want 17", n, err)
+	}
+	err := runner.Chat(t.Context(), req, func(cr ChatResponse) {
 		responses = append(responses, cr)
 	})
 	if err != nil {
@@ -4378,5 +4384,20 @@ func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
 				t.Fatalf("prepared tool history = %#v, want %s", got, arguments)
 			}
 		})
+	}
+}
+
+func TestLlamaServerContextOverflow(t *testing.T) {
+	for body, want := range map[string]bool{
+		`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":8,"n_ctx":8}}`: true,
+		`{"error":{"type":"other","n_prompt_tokens":9,"n_ctx":8}}`:                     false,
+		`{"error":{"type":"exceed_context_size_error"}}`:                               false,
+		`{"error":{"type":"exceed_context_size_error","n_prompt_tokens":7,"n_ctx":8}}`: false,
+		`{"error":"prompt too long"}`:                                                  false,
+	} {
+		err := GenerationError(http.StatusBadRequest, []byte(body), "bad request")
+		if _, ok := errors.AsType[*ContextOverflowError](err); ok != want {
+			t.Errorf("body %s: got %T", body, err)
+		}
 	}
 }

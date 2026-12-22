@@ -81,7 +81,7 @@ func TestClientCompletionSendsSegments(t *testing.T) {
 			t.Error(err)
 		}
 		w.Header().Set("Content-Type", "application/jsonl")
-		fmt.Fprintln(w, `{"Done":true}`)
+		fmt.Fprintln(w, `{"Done":true,"PromptEvalCount":17}`)
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -92,6 +92,11 @@ func TestClientCompletionSendsSegments(t *testing.T) {
 	}
 	if got.Prompt != req.Prompt || !reflect.DeepEqual(got.Segments, segments) {
 		t.Fatalf("runner got prompt %q, segments %+v", got.Prompt, got.Segments)
+	}
+	req.Media = []llm.MediaData{{ID: 0, Data: []byte("img")}}
+	n, err := client.CountCompletionTokens(t.Context(), req)
+	if err != nil || n != 17 || !got.CountOnly || !reflect.DeepEqual(got.Segments, segments) || !reflect.DeepEqual(got.Media, req.Media) {
+		t.Fatalf("count = %d, %v, request %+v", n, err, got)
 	}
 }
 

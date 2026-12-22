@@ -541,17 +541,14 @@ func TestChatHandlerChatTemplateRouteTruncatesMessages(t *testing.T) {
 
 	mock := mockRunner{
 		contextLength: 6,
-		TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
-			var b strings.Builder
-			for _, msg := range req.Messages {
-				b.WriteString(msg.Role)
-				b.WriteByte(' ')
-				b.WriteString(msg.Content)
-				b.WriteByte(' ')
-			}
-			return b.String(), nil
-		},
 		ChatFn: func(_ context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
+			n := 0
+			for _, msg := range req.Messages {
+				n += 1 + len(strings.Fields(msg.Content))
+			}
+			if n >= 6 {
+				return &llm.ContextOverflowError{PromptTokens: n, ContextLength: 6}
+			}
 			fn(llm.ChatResponse{
 				Message:    api.Message{Role: "assistant", Content: "ok"},
 				Done:       true,
@@ -592,6 +589,7 @@ func TestChatHandlerChatTemplateRouteTruncatesMessages(t *testing.T) {
 	if !cmp.Equal(mock.ChatRequest.Messages[1], api.Message{Role: "user", Content: "new ask"}) {
 		t.Fatalf("second message = %#v", mock.ChatRequest.Messages[1])
 	}
+	checkOversizedChat(t, s, "chat-template-truncate")
 }
 
 func TestChatHandlerTemplateEnvUsesRenderedRoute(t *testing.T) {
@@ -627,6 +625,26 @@ func TestChatHandlerTemplateEnvUsesRenderedRoute(t *testing.T) {
 	}
 	if !strings.Contains(mock.CompletionRequest.Prompt, "user: hello") {
 		t.Fatalf("expected rendered prompt, got %q", mock.CompletionRequest.Prompt)
+	}
+	mock.CompletionFn = func(_ context.Context, in llm.CompletionRequest, _ func(llm.CompletionResponse)) error {
+		if in.Truncate || !strings.Contains(in.Prompt, "keep my entire request") {
+			return errors.New("question could be truncated")
+		}
+		return &llm.ContextOverflowError{PromptTokens: 6, ContextLength: 6}
+	}
+	checkOversizedChat(t, s, "go-template")
+}
+
+func checkOversizedChat(t *testing.T, s *Server, model string) {
+	t.Helper()
+	for _, stream := range []bool{false, true} {
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model: model, Stream: &stream,
+			Messages: []api.Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "keep my entire request"}},
+		})
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "exceeds the available context") {
+			t.Fatalf("stream %t, HTTP %d: %s", stream, w.Code, w.Body.String())
+		}
 	}
 }
 

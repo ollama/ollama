@@ -18,6 +18,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxthread"
@@ -199,12 +200,23 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 		}
 
 		if err := runner.Prepare(&request); err != nil {
-			var statusErr api.StatusError
-			if errors.As(err, &statusErr) {
+			if overflow, ok := errors.AsType[*llm.ContextOverflowError](err); ok {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+					"type": "exceed_context_size_error", "message": err.Error(),
+					"n_prompt_tokens": overflow.PromptTokens, "n_ctx": overflow.ContextLength,
+				}})
+			} else if statusErr, ok := errors.AsType[api.StatusError](err); ok {
 				http.Error(w, statusErr.ErrorMessage, statusErr.StatusCode)
 			} else {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 			}
+			return
+		}
+
+		if request.CountOnly {
+			request.Grammar.close()
+			json.NewEncoder(w).Encode(CompletionResponse{PromptEvalCount: len(request.Tokens), Done: true})
 			return
 		}
 
