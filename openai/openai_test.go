@@ -1516,6 +1516,24 @@ func TestToTimings(t *testing.T) {
 	}
 }
 
+func TestToTimingsKeepsSubMillisecondRates(t *testing.T) {
+	got := ToTimings(api.Metrics{
+		PromptEvalCount:    2,
+		PromptEvalDuration: 500 * time.Microsecond,
+		EvalCount:          2,
+		EvalDuration:       12500 * time.Microsecond,
+	})
+	if got == nil {
+		t.Fatal("ToTimings(populated) = nil")
+	}
+	if math.Abs(got.PromptPerSecond-4000) > 1e-9 {
+		t.Errorf("PromptPerSecond = %v, want 4000", got.PromptPerSecond)
+	}
+	if math.Abs(got.PredictedPerSecond-160) > 1e-9 {
+		t.Errorf("PredictedPerSecond = %v, want 160", got.PredictedPerSecond)
+	}
+}
+
 func TestNonStreamingResponsesOmitTimings(t *testing.T) {
 	chat, err := json.Marshal(ToChatCompletion("id", api.ChatResponse{
 		Metrics: api.Metrics{PromptEvalCount: 1, PromptEvalDuration: time.Second},

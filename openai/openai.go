@@ -311,17 +311,21 @@ func ToTimings(m api.Metrics) *Timings {
 		return nil
 	}
 
+	// The rates use the measured durations: Milliseconds() drops the fraction, which reported 0
+	// tokens per second for a sub-millisecond prompt and inflated the rate for 12.5 ms.
+	promptSeconds := m.PromptEvalDuration.Seconds()
+	predictedSeconds := m.EvalDuration.Seconds()
 	promptMS := float64(m.PromptEvalDuration.Milliseconds())
 	predictedMS := float64(m.EvalDuration.Milliseconds())
 	return &Timings{
 		PromptN:             m.PromptEvalCount,
 		PromptMS:            promptMS,
 		PromptPerTokenMS:    safeDiv(promptMS, float64(m.PromptEvalCount)),
-		PromptPerSecond:     safeDiv(float64(m.PromptEvalCount)*1000, promptMS),
+		PromptPerSecond:     safeDiv(float64(m.PromptEvalCount), promptSeconds),
 		PredictedN:          m.EvalCount,
 		PredictedMS:         predictedMS,
 		PredictedPerTokenMS: safeDiv(predictedMS, float64(m.EvalCount)),
-		PredictedPerSecond:  safeDiv(float64(m.EvalCount)*1000, predictedMS),
+		PredictedPerSecond:  safeDiv(float64(m.EvalCount), predictedSeconds),
 	}
 }
 
