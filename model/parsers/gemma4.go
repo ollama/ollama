@@ -552,6 +552,9 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	addCandidate(argsStr, false)
+	if trimmed, ok := repairGemma4TrailingExtraStringDelimiter(argsStr); ok {
+		addCandidate(trimmed, false)
+	}
 	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
 		addCandidate(closed, false)
 	}
@@ -560,6 +563,40 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	return candidates
+}
+
+// repairGemma4TrailingExtraStringDelimiter drops a stray <|"|> written right
+// after a closing <|"|> when only closing brackets follow it:
+//
+//	{todos:[{status:<|"|>pending<|"|><|"|>}]}  ->  {todos:[{status:<|"|>pending<|"|>}]}
+func repairGemma4TrailingExtraStringDelimiter(s string) (string, bool) {
+	if strings.Count(s, gemma4StringDelimiter)%2 == 0 {
+		return s, false
+	}
+
+	i := gemma4TrimRightSpaceIndex(s)
+	hasClosingBracket := false
+	for i > 0 {
+		if s[i-1] == '}' || s[i-1] == ']' {
+			hasClosingBracket = true
+			i--
+			continue
+		}
+		if r, size := utf8.DecodeLastRuneInString(s[:i]); unicode.IsSpace(r) {
+			i -= size
+			continue
+		}
+		break
+	}
+	if !hasClosingBracket {
+		return s, false
+	}
+
+	if !strings.HasSuffix(s[:i], gemma4StringDelimiter+gemma4StringDelimiter) {
+		return s, false
+	}
+
+	return s[:i-len(gemma4StringDelimiter)] + s[i:], true
 }
 
 // repairGemma4UnclosedObjectInArray adds the "}" the model left out when it
