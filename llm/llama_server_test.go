@@ -2554,6 +2554,126 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 	}
 }
 
+func TestLlamaServerLoadRetriesWithEagerCUDAModuleLoading(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake llama-server wrapper uses a POSIX shell script")
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	oldLib := ml.LibOllamaPath
+	ml.LibOllamaPath = dir
+	t.Cleanup(func() { ml.LibOllamaPath = oldLib })
+
+	logPath := filepath.Join(dir, "invocations.log")
+	t.Setenv("GO_FAKE_LLAMA_SERVER_LOG", logPath)
+	if old, ok := os.LookupEnv("CUDA_MODULE_LOADING"); ok {
+		t.Setenv("CUDA_MODULE_LOADING", old)
+	}
+	os.Unsetenv("CUDA_MODULE_LOADING")
+	t.Setenv("OLLAMA_LOAD_TIMEOUT", "5s")
+
+	script := fmt.Sprintf("#!/bin/sh\nGO_FAKE_LLAMA_SERVER=1 exec %q -test.run=^TestFakeLlamaServerProcess$ -- \"$@\"\n", exe)
+	if err := os.WriteFile(filepath.Join(dir, "llama-server"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}
+	status := NewStatusWriter(io.Discard)
+	runner := &llamaServerRunner{
+		status: status,
+		gpus:   gpus,
+		launch: llamaServerLaunchConfig{
+			modelPath:   "model.gguf",
+			opts:        api.DefaultOptions(),
+			numParallel: 1,
+			gpus:        gpus,
+			extraEnvs:   map[string]string{},
+		},
+	}
+	runner.output = &memoryParsingWriter{inner: status, runner: runner}
+	t.Cleanup(func() { _ = runner.Close() })
+	if err := runner.startProcess(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runner.Load(t.Context(), ml.SystemInfo{}, gpus, false); err != nil {
+		t.Fatalf("Load() error = %v, want retry with CUDA_MODULE_LOADING=EAGER to recover", err)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("llama-server invocations = %v, want crash then retry", lines)
+	}
+	if lines[1] != "CUDA_MODULE_LOADING=EAGER" {
+		t.Fatalf("retry env = %q, want CUDA_MODULE_LOADING=EAGER", lines[1])
+	}
+}
+
+func TestFakeLlamaServerProcess(t *testing.T) {
+	if os.Getenv("GO_FAKE_LLAMA_SERVER") != "1" {
+		return
+	}
+
+	var args []string
+	for i, arg := range os.Args {
+		if arg == "--" {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+
+	logPath := os.Getenv("GO_FAKE_LLAMA_SERVER_LOG")
+	invocations := 0
+	if data, err := os.ReadFile(logPath); err == nil {
+		if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
+			invocations = len(strings.Split(trimmed, "\n"))
+		}
+	}
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+		fmt.Fprintln(f, "CUDA_MODULE_LOADING="+os.Getenv("CUDA_MODULE_LOADING"))
+		_ = f.Close()
+	}
+
+	if invocations == 0 || os.Getenv("CUDA_MODULE_LOADING") != "EAGER" {
+		fmt.Fprintln(os.Stderr, "CUDA error: shared object initialization failed")
+		fmt.Fprintln(os.Stderr, "  current device: 0, in function ggml_cuda_flash_attn_ext_mma_f16_case at fattn-mma-f16.cuh:2199")
+		os.Exit(2)
+	}
+
+	port := 0
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--port" {
+			fmt.Sscanf(args[i+1], "%d", &port)
+		}
+	}
+	if port == 0 {
+		fmt.Fprintln(os.Stderr, "fake llama-server: missing --port")
+		os.Exit(2)
+	}
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake llama-server:", err)
+		os.Exit(2)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"status":"ok"}`)
+	})
+	_ = http.Serve(ln, mux)
+	os.Exit(0)
+}
+
 func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 	t.Setenv(llamaArgFitTargetEnv, "")
 	_ = os.Unsetenv(llamaArgFitTargetEnv)
