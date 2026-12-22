@@ -1558,6 +1558,7 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{
 			{{
+				Metrics: api.Metrics{PromptEvalCount: 600},
 				Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
 					ID: "call-1",
 					Function: api.ToolCallFunction{
@@ -1579,8 +1580,8 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 		Tools:         registry,
 		ApprovalState: approvalStateForTest(true, nil),
 		Compactor: &SimpleCompactor{Client: client, Options: CompactionOptions{
-			ContextWindowTokens: 300,
-			Threshold:           0.3,
+			ContextWindowTokens: 1024,
+			Threshold:           0.5,
 		}},
 	}
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -247,7 +248,11 @@ func ResolveCompactionThreshold(configured float64) float64 {
 }
 
 func (c *SimpleCompactor) summarize(ctx context.Context, req CompactionRequest, previousSummary string, archive []api.Message, chopped bool) (string, error) {
-	body, err := compactionPrompt(previousSummary, archive, c.compactionPromptBodyBudgetTokens(req.Options))
+	budget := c.compactionPromptBodyBudgetTokens(req.Options)
+	if chopped {
+		budget -= ApproximateTokens(utf8.RuneCountInString(compactionChopNotice + "\n\n"))
+	}
+	body, err := compactionPrompt(previousSummary, archive, budget)
 	if err != nil {
 		return "", err
 	}
@@ -273,7 +278,10 @@ func (c *SimpleCompactor) summarize(ctx context.Context, req CompactionRequest, 
 	maps.Copy(chatReq.Options, req.Options)
 	delete(chatReq.Options, "stop")
 	remaining := c.ContextWindowTokens(req.Options) - estimateMessagesTokens(chatReq.Messages)
-	chatReq.Options["num_predict"] = max(1, min(maxCompactionSummaryRunes/4, remaining))
+	if remaining <= 1 {
+		return "", errors.New("no room for the compaction summary in the current context")
+	}
+	chatReq.Options["num_predict"] = min(maxCompactionSummaryRunes/4, remaining)
 	if req.KeepAlive != nil {
 		chatReq.KeepAlive = req.KeepAlive
 	}
@@ -483,7 +491,54 @@ func compactionPrompt(previousSummary string, archive []api.Message, maxTokens i
 		msg.Images = nil
 		messages = append(messages, msg)
 	}
-	return renderCompactionPrompt(previousSummary, fitCompactionMessagesToBudget(previousSummary, messages, maxTokens))
+	// The serialized body includes the previous summary and tool arguments.
+	// Fit a private copy and check the actual result before every return.
+	for attempt := 0; attempt < 16 && maxTokens > 0; attempt++ {
+		body, err := renderCompactionPrompt(previousSummary, messages)
+		if err != nil {
+			return "", err
+		}
+		over := estimateCompactionTokens(body) - maxTokens
+		if over <= 0 {
+			return body, nil
+		}
+		if attempt == 0 {
+			changed := false
+			for i, msg := range messages {
+				if calls, trimmed := chopToolArguments(msg.ToolCalls); trimmed {
+					messages[i].ToolCalls = calls
+					changed = true
+				}
+			}
+			if changed {
+				continue
+			}
+		}
+		// Reserve space for the truncation marker. Keep the beginning and
+		// end of the largest remaining text rather than cutting the JSON.
+		largest := &previousSummary
+		size := utf8.RuneCountInString(previousSummary)
+		for i := range messages {
+			if n := utf8.RuneCountInString(messages[i].Content); n > size {
+				largest, size = &messages[i].Content, n
+			}
+		}
+		if size == 0 {
+			break
+		}
+		limit := max(size/2, size-over*4-256)
+		var trimmed string
+		if largest == &previousSummary {
+			trimmed = Truncate(previousSummary, TruncateConfig{MaxRunes: limit, HeadTail: true, HeadPct: 75, Label: "previous summary"})
+		} else {
+			trimmed = truncateToolResultContentTo(*largest, limit)
+		}
+		if utf8.RuneCountInString(trimmed) >= size {
+			break
+		}
+		*largest = trimmed
+	}
+	return "", fmt.Errorf("compaction prompt cannot fit in the available budget of %d tokens", max(0, maxTokens))
 }
 
 func renderCompactionPrompt(previousSummary string, messages []api.Message) (string, error) {
@@ -503,43 +558,35 @@ func renderCompactionPrompt(previousSummary string, messages []api.Message) (str
 	return b.String(), nil
 }
 
-func fitCompactionMessagesToBudget(previousSummary string, messages []api.Message, maxTokens int) []api.Message {
-	if maxTokens <= 0 {
-		return messages
-	}
-	fitted := append([]api.Message(nil), messages...)
-	for range 16 {
-		body, err := renderCompactionPrompt(previousSummary, fitted)
-		if err != nil || estimateCompactionTokens(body) <= maxTokens {
-			return fitted
+// Copy the argument maps so fitting the summary never alters a saved tool call.
+func chopToolArguments(calls []api.ToolCall) ([]api.ToolCall, bool) {
+	var trimmed []api.ToolCall
+	for i, call := range calls {
+		args := api.NewToolCallFunctionArguments()
+		changed := false
+		for key, value := range call.Function.Arguments.All() {
+			text, ok := value.(string)
+			if !ok {
+				// Edits can be arrays of objects containing long replacements.
+				data, err := json.Marshal(value)
+				if err == nil {
+					text = string(data)
+				}
+			}
+			if utf8.RuneCountInString(text) > compactionChoppedToolCallArgumentRunes {
+				value = Truncate(text, TruncateConfig{MaxRunes: compactionChoppedToolCallArgumentRunes, Label: "tool argument"})
+				changed = true
+			}
+			args.Set(key, value)
 		}
-
-		idx := largestCompactionContentMessage(fitted)
-		if idx < 0 {
-			return fitted
-		}
-		overageTokens := estimateCompactionTokens(body) - maxTokens
-		currentRunes := len([]rune(fitted[idx].Content))
-		nextRunes := currentRunes - overageTokens*4 - 256
-		if nextRunes >= currentRunes {
-			nextRunes = currentRunes / 2
-		}
-		fitted[idx].Content = truncateToolResultContentTo(fitted[idx].Content, nextRunes)
-	}
-	return fitted
-}
-
-func largestCompactionContentMessage(messages []api.Message) int {
-	idx := -1
-	size := 0
-	for i, msg := range messages {
-		n := len([]rune(msg.Content))
-		if n > size {
-			idx = i
-			size = n
+		if changed {
+			if trimmed == nil {
+				trimmed = slices.Clone(calls)
+			}
+			trimmed[i].Function.Arguments = args
 		}
 	}
-	return idx
+	return trimmed, trimmed != nil
 }
 
 // Chop a copy for the summarizer so the caller retains the original tool exchanges.
@@ -555,27 +602,9 @@ func chopArchiveToolExchanges(archive []api.Message) ([]api.Message, bool) {
 			msg.Content = truncateToolResultContentTo(msg.Content, 0)
 			didChop = true
 		}
-		if len(msg.ToolCalls) > 0 {
-			calls := make([]api.ToolCall, len(msg.ToolCalls))
-			for j, call := range msg.ToolCalls {
-				calls[j] = call
-				if call.Function.Arguments.Len() == 0 {
-					continue
-				}
-				args := api.NewToolCallFunctionArguments()
-				for key, value := range call.Function.Arguments.All() {
-					if s, ok := value.(string); ok && len([]rune(s)) > compactionChoppedToolCallArgumentRunes {
-						value = Truncate(s, TruncateConfig{
-							MaxRunes: compactionChoppedToolCallArgumentRunes,
-							Label:    "tool argument",
-						})
-						didChop = true
-					}
-					args.Set(key, value)
-				}
-				calls[j].Function.Arguments = args
-			}
+		if calls, trimmed := chopToolArguments(msg.ToolCalls); trimmed {
 			msg.ToolCalls = calls
+			didChop = true
 		}
 		chopped[i] = msg
 	}
