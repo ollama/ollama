@@ -824,7 +824,14 @@ func hasListedModelName(models []api.ListModelResponse, name string) bool {
 // name the caller should continue with. verb is the user-facing command
 // ("run" or "pull") used in hint text.
 func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string, insecure bool, verb string) (*api.ShowResponse, string, error) {
-	info, name, err := showRunModel(cmd.Context(), client, name, runner, true)
+	var info *api.ShowResponse
+	var err error
+	if experimentalChat(cmd) {
+		info, name, err = showRunModel(cmd.Context(), client, name, runner, true)
+	} else {
+		// Without -x, cloud/ is a registry namespace like any other.
+		info, err = client.Show(cmd.Context(), &api.ShowRequest{Model: name, Runner: runner})
+	}
 	if err == nil {
 		return info, name, nil
 	}

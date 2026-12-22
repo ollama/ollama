@@ -163,7 +163,7 @@ type taskSession struct {
 	opts                                               runOptions
 	info                                               *api.ShowResponse
 	dir, override                                      string
-	cloud, cloudEnabled, web                           bool
+	cloud, cloudEnabled, web, overrideRemote           bool
 	webSetting                                         string
 	toolsOff, systemOff, verbose, history, homePending bool
 	systemSet, autoVerify                              bool
@@ -209,8 +209,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		}
 	}
 	if raw != "" {
-		t.override, err = t.resolveReviewer(ctx, raw)
-		if err != nil {
+		if err := t.setReviewer(ctx, raw); err != nil {
 			return err
 		}
 	}
@@ -242,7 +241,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	if t.verbose && t.enabled() {
 		fmt.Fprintln(os.Stderr, t.privacy())
-	} else if t.enabled() && !t.cloud && t.approvals.Mode() == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(t.reviewer()) {
+	} else if t.enabled() && !t.cloud && t.approvals.Mode() == agent.ApprovalModeAuto && t.cloudReviewer() {
 		fmt.Fprintln(os.Stderr, cloudReviewNotice)
 	}
 	var display displayResponseState
@@ -349,15 +348,10 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	t.approvals.ClearScopes()
 	t.info = info
 	t.cloud = info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(name)
-	if t.cloud {
-		name = agent.ModelID(name)
-	}
 	t.opts.Model = name
 	applyShowResponseToRunOptions(&t.opts, info)
 	if load {
 		t.outputs.Clear()
-		// The server also prepends Modelfile MESSAGE entries, including /save history.
-		// They can appear twice after /load and reappear after /clear or /compact.
 		t.conversation.load(info.Messages)
 		t.systemSet = false
 	}
@@ -444,7 +438,7 @@ func activeAllocation(ctx context.Context, client *api.Client, model string) int
 }
 
 func (t *taskSession) reviewer() string {
-	if t.override != "" && modelref.HasExplicitCloudSource(t.override) && !t.cloudEnabled {
+	if t.override != "" && (t.overrideRemote || modelref.HasExplicitCloudSource(t.override)) && !t.cloudEnabled {
 		return ""
 	}
 	if t.override != "" {
@@ -456,9 +450,14 @@ func (t *taskSession) reviewer() string {
 	return agent.DefaultReviewer(t.opts.Model, t.cloud, t.allocated)
 }
 
-func (t *taskSession) resolveReviewer(ctx context.Context, name string) (string, error) {
+func (t *taskSession) cloudReviewer() bool {
+	id := t.reviewer()
+	return id != "" && (t.overrideRemote || modelref.HasExplicitCloudSource(id))
+}
+
+func (t *taskSession) setReviewer(ctx context.Context, name string) error {
 	if id, err := agent.ReviewerOverride(name); err != nil || id == "" {
-		return "", err
+		return err
 	}
 	info, id, err := showRunModel(ctx, t.client, strings.TrimSpace(name), "", t.cloudEnabled)
 	var status api.StatusError
@@ -467,16 +466,17 @@ func (t *taskSession) resolveReviewer(ctx context.Context, name string) (string,
 		info, err = t.client.Show(ctx, &api.ShowRequest{Model: id})
 	}
 	if err != nil {
-		return "", err
+		return err
 	}
 	if !slices.Contains(info.Capabilities, model.CapabilityCompletion) {
-		return "", fmt.Errorf("%s is not a chat model", id)
+		return fmt.Errorf("%s is not a chat model", id)
 	}
-	id = agent.InteractiveModelID(id, info.RemoteHost != "" || info.RemoteModel != "")
-	if modelref.HasExplicitCloudSource(id) && !t.cloudEnabled {
-		return "", errors.New("cloud is disabled")
+	remote := info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(id)
+	if remote && !t.cloudEnabled {
+		return errors.New("cloud is disabled")
 	}
-	return id, nil
+	t.override, t.overrideRemote = id, remote
+	return nil
 }
 
 func approvalMode(mode string) (agent.ApprovalMode, bool) {
@@ -499,7 +499,7 @@ func (t *taskSession) setMode(mode string) {
 
 func (t *taskSession) state() chatui.SessionState {
 	s := chatui.SessionState{
-		Model: agent.InteractiveModelID(t.opts.Model, t.cloud), Dir: t.dir, Context: t.window,
+		Model: t.modelLabel(), Dir: t.dir, Context: t.window,
 		MultiModal:       t.opts.MultiModal,
 		SuppressThinking: t.opts.HideThinking,
 		Commands:         t.commands(),
@@ -526,7 +526,7 @@ func (t *taskSession) state() chatui.SessionState {
 const cloudReviewNotice = "Cloud review sends your request and proposed actions, including tool arguments, to Ollama Cloud."
 
 func (t *taskSession) privacy() string {
-	return taskPrivacy(t.cloud, t.enabled(), t.approvals.Mode() == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(t.reviewer()), t.web && t.cloudEnabled)
+	return taskPrivacy(t.cloud, t.enabled(), t.approvals.Mode() == agent.ApprovalModeAuto && t.cloudReviewer(), t.web && t.cloudEnabled)
 }
 
 func taskPrivacy(cloud, tools, review, web bool) string {
@@ -609,7 +609,7 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 	}
 	p := agent.AutoReviewPrompter{
 		State:    &t.approvals,
-		Reviewer: &agent.AutoReviewer{Client: t.client, Model: t.reviewer(), OutputFiles: t.outputs.Referenced(req.Calls)},
+		Reviewer: &agent.AutoReviewer{Client: t.client, Model: t.reviewer(), Remote: t.overrideRemote, OutputFiles: t.outputs.Referenced(req.Calls)},
 		Next:     a.next,
 	}
 	return p.PromptApproval(ctx, req)

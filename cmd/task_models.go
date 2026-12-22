@@ -91,9 +91,20 @@ func (t *taskSession) refreshModels(installed *api.ListResponse) {
 	}()
 }
 
+func (t *taskSession) modelLabel() string {
+	if t.cloud && t.info != nil && !modelref.HasExplicitCloudSource(t.opts.Model) {
+		// A saved alias may have a different name from its remote model.
+		id := agent.InteractiveModelID(t.opts.Model, false)
+		if id != agent.InteractiveModelID(t.info.RemoteModel, false) {
+			return id + " (cloud)"
+		}
+	}
+	return agent.InteractiveModelID(t.opts.Model, t.cloud)
+}
+
 func (t *taskSession) reviewerPicker(cmd string) (chatui.Picker, error) {
 	picker, err := t.modelPicker(cmd)
-	picker.Title, picker.Current = "Select a reviewer", t.reviewer()
+	picker.Title, picker.Current = "Select a reviewer", agent.InteractiveModelID(t.reviewer(), false)
 	return picker, err
 }
 
@@ -110,7 +121,7 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
 	}
 	cloud := t.cloudEnabled
 	items, err := t.inventory.items(cmd, cloud)
-	picker := chatui.Picker{Command: cmd, Title: "Select a model", Current: agent.InteractiveModelID(t.opts.Model, t.cloud), Items: items}
+	picker := chatui.Picker{Command: cmd, Title: "Select a model", Current: agent.InteractiveModelID(t.opts.Model, false), Items: items}
 	if p := t.modelRefresh; p != nil {
 		picker.RefreshItems = func() ([]tui.SelectItem, error) {
 			<-p.ready
@@ -135,15 +146,21 @@ func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem
 		if cloud && !cloudEnabled {
 			return
 		}
-		id := agent.InteractiveModelID(name, cloud)
+		id := agent.InteractiveModelID(name, false)
+		value := ""
+		if cloud && !modelref.HasExplicitCloudSource(name) {
+			// A local manifest backed by a remote model has its own lookup name.
+			value = name
+			desc = strings.TrimSpace("cloud " + desc)
+		}
 		if !seen[id] {
-			items = append(items, tui.SelectItem{Name: id, Description: tui.TerminalText(desc)})
+			items = append(items, tui.SelectItem{Name: id, Value: value, Description: tui.TerminalText(desc)})
 			seen[id] = true
 		}
 	}
 	if inv.list != nil {
 		for _, m := range inv.list.Models {
-			add(m.Name, m.Details.ParameterSize, m.RemoteHost != "" || modelref.HasExplicitCloudSource(m.Name))
+			add(m.Name, m.Details.ParameterSize, m.RemoteHost != "" || m.RemoteModel != "" || modelref.HasExplicitCloudSource(m.Name))
 		}
 	}
 	if cloudEnabled && cmd != "/load" {

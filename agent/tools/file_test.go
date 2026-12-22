@@ -979,16 +979,20 @@ func TestReadRejectsInvalidRange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := (&Read{}).Execute(context.Background(), agent.ToolContext{WorkingDir: dir}, map[string]any{
-		"path":  "note.txt",
-		"start": 4,
-		"end":   2,
-	})
-	if err == nil {
-		t.Fatal("expected invalid range to fail")
+	for _, args := range []map[string]any{
+		{"path": "note.txt", "start": 4, "end": 2},
+		{"path": "note.txt", "end": 0},
+		{"path": "note.txt", "end": -1},
+		{"path": "note.txt", "end": "0"},
+	} {
+		_, err := (&Read{}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, args)
+		if err == nil || !strings.Contains(err.Error(), "end must") {
+			t.Errorf("read %v: expected invalid end, got %v", args, err)
+		}
 	}
-	if !strings.Contains(err.Error(), "end must") {
-		t.Fatalf("err = %v", err)
+	r, err := (&Read{}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, map[string]any{"path": "note.txt", "start": 2})
+	if err != nil || r.Content != "two\n" {
+		t.Fatalf("omitted end: %q, %v", r.Content, err)
 	}
 }
 
@@ -1066,5 +1070,30 @@ func TestReadTextFileCarriesNoImages(t *testing.T) {
 	}
 	if result.Content != "plain text\n" || len(result.Images) != 0 {
 		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestEditRejectsOverlappingOccurrences(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "note.txt")
+	for text, old := range map[string]string{"ababa": "aba", "aaaaa": "aaa", "界界界": "界界"} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := map[string]any{"path": "note.txt", "old_text": old, "new_text": "X"}
+		tc := agent.ToolContext{WorkingDir: dir}
+		if _, err := (&Edit{}).Execute(t.Context(), tc, args); err == nil {
+			t.Fatalf("accepted ambiguous %q in %q", old, text)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != text {
+			t.Fatalf("file after rejection: %q, %v", got, err)
+		}
+		args["replace_all"] = true
+		if _, err := (&Edit{}).Execute(t.Context(), tc, args); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != strings.ReplaceAll(text, old, "X") {
+			t.Fatalf("replace all: %q, %v", got, err)
+		}
 	}
 }

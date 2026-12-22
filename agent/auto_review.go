@@ -32,6 +32,7 @@ func autoReviewThinkLow(model string) bool {
 type AutoReviewer struct {
 	Client ChatClient
 	Model  string
+	Remote bool // A local model name may refer to a remote manifest.
 	// Only include session-owned logs referenced by the pending actions.
 	OutputFiles []string
 }
@@ -96,7 +97,7 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	started := time.Now()
 
 	stream := false
-	if modelref.HasExplicitCloudSource(ModelID(r.Model)) {
+	if r.Remote || modelref.HasExplicitCloudSource(ModelID(r.Model)) {
 		req.WorkingDir = "."
 	}
 	messages := []api.Message{
@@ -106,12 +107,13 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	tools := api.Tools{autoReviewDecisionTool()}
 	grade := func(thinkLow bool) (*autoReviewDecision, error) {
 		chatReq := &api.ChatRequest{
-			Model:    r.Model,
-			Messages: messages,
-			Tools:    tools,
-			Stream:   &stream,
-			Truncate: &stream,
-			Shift:    &stream,
+			SkipModelMessages: true,
+			Model:             r.Model,
+			Messages:          messages,
+			Tools:             tools,
+			Stream:            &stream,
+			Truncate:          &stream,
+			Shift:             &stream,
 		}
 		if len(tools) == 0 {
 			chatReq.Format = json.RawMessage("\"json\"")

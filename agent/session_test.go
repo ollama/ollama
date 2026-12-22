@@ -1558,6 +1558,7 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{
 			{{
+				Metrics: api.Metrics{PromptEvalCount: 600},
 				Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
 					ID: "call-1",
 					Function: api.ToolCallFunction{
@@ -1579,8 +1580,8 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 		Tools:         registry,
 		ApprovalState: approvalStateForTest(true, nil),
 		Compactor: &SimpleCompactor{Client: client, Options: CompactionOptions{
-			ContextWindowTokens: 300,
-			Threshold:           0.3,
+			ContextWindowTokens: 1024,
+			Threshold:           0.5,
 		}},
 	}
 
@@ -1684,7 +1685,8 @@ func TestSessionPreflightIgnoresRawImageBytes(t *testing.T) {
 		}},
 	}
 	session := &Session{
-		Client: client,
+		SupportsImages: true,
+		Client:         client,
 		Compactor: &SimpleCompactor{Client: nil, Options: CompactionOptions{
 			ContextWindowTokens: 128,
 		}},
@@ -2576,4 +2578,22 @@ func TestSessionAttachesToolResultImagesWhenModelSupportsImages(t *testing.T) {
 			t.Fatalf("tool message = %#v", toolMsg)
 		}
 	})
+}
+
+func TestChatRequestPreservesSummaryForTextModels(t *testing.T) {
+	for _, continueTask := range []bool{false, true} {
+		history := append(CompactionSummaryMessages("Remember the project name", continueTask), api.Message{Role: "user", Content: "What was it?"})
+		s := Session{Tools: &Registry{}, DisableTools: true}
+		s.Tools.Register(staticTool{})
+		opts := RunOptions{Model: "text", SystemPrompt: "Be concise"}
+		req := s.ChatRequest(opts, history)
+		if len(req.Messages) != 3 || req.Messages[1].Role != "user" || req.Messages[1].Content != history[1].Content || req.Messages[2].Content != "What was it?" {
+			t.Fatalf("text request: %+v", req.Messages)
+		}
+		s.DisableTools = false
+		req = s.ChatRequest(opts, history)
+		if len(req.Messages) != 4 || !IsCompactionToolCall(req.Messages[1]) || !IsCompactionToolResult(req.Messages[2]) {
+			t.Fatalf("tool request: %+v", req.Messages)
+		}
+	}
 }

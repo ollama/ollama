@@ -146,6 +146,10 @@ type ChatRequest struct {
 	// Messages is the messages of the chat - can be used to keep a chat memory.
 	Messages []Message `json:"messages"`
 
+	// SkipModelMessages omits Modelfile MESSAGE entries when the caller manages
+	// the full conversation history. The model's SYSTEM still applies.
+	SkipModelMessages bool `json:"skip_model_messages,omitempty"`
+
 	// Stream enables streaming of returned responses; true by default.
 	Stream *bool `json:"stream,omitempty"`
 

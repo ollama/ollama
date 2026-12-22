@@ -118,3 +118,37 @@ func TestReadRejectsSymlinkInsideWorkingDirToOutside(t *testing.T) {
 		t.Fatalf("err = %v, want symlink rejection", err)
 	}
 }
+
+func TestFileToolsPreservePathWhitespace(t *testing.T) {
+	for _, name := range []string{" report", "report "} {
+		dir := t.TempDir()
+		tc := agent.ToolContext{WorkingDir: dir}
+		target := filepath.Join(dir, name)
+		neighbor := filepath.Join(dir, "report")
+		for _, path := range []string{target, neighbor} {
+			if err := os.WriteFile(path, []byte("before"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		args := map[string]any{"path": name, "content": "written", "old_text": "written", "new_text": "edited"}
+		for _, tool := range []agent.Tool{&Write{}, &Edit{}, &Read{}} {
+			scope := tool.ApprovalScopeIn(args, dir)
+			if scope == "" || scope == tool.ApprovalScopeIn(map[string]any{"path": "report"}, dir) {
+				t.Fatalf("%s: indistinguishable scopes for %q and report", tool.Name(), name)
+			}
+			r, err := tool.Execute(t.Context(), tc, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tool.Name() == "read" && r.Content != "edited" {
+				t.Fatalf("read %q: %q", name, r.Content)
+			}
+		}
+		for path, want := range map[string]string{target: "edited", neighbor: "before"} {
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != want {
+				t.Fatalf("%q = %q, %v, want %q", path, data, err, want)
+			}
+		}
+	}
+}

@@ -70,8 +70,7 @@ func (r *Read) RequiresApproval(args map[string]any, workingDir string) bool {
 	if log, err := r.Outputs.reader(path); log != nil || err != nil {
 		return err != nil
 	}
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return true
 	}
 	if !filepath.IsAbs(path) {
@@ -336,16 +335,17 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		// Match edits against the original content so their target ranges are unambiguous.
 		matched := make([]editMatch, 0, len(edits))
 		for i, edit := range edits {
-			count := strings.Count(content, edit.OldText)
-			if count == 0 {
+			offset := strings.Index(content, edit.OldText)
+			if offset < 0 {
 				return agent.ToolResult{}, editNotFoundError(path, i, len(edits))
 			}
-			if count > 1 {
-				return agent.ToolResult{}, editAmbiguousError(path, i, len(edits), count)
+			// Count skips overlapping matches, e.g. "aba" in "ababa".
+			if strings.Contains(content[offset+1:], edit.OldText) {
+				return agent.ToolResult{}, editAmbiguousError(path, i, len(edits), strings.Count(content, edit.OldText))
 			}
 			matched = append(matched, editMatch{
 				editIndex: i,
-				offset:    strings.Index(content, edit.OldText),
+				offset:    offset,
 				length:    len(edit.OldText),
 				newText:   edit.NewText,
 			})
@@ -481,6 +481,9 @@ func editNotFoundError(path string, editIndex, totalEdits int) error {
 }
 
 func editAmbiguousError(path string, editIndex, totalEdits, occurrences int) error {
+	if occurrences == 1 {
+		return fmt.Errorf("edits[%d].old_text has overlapping matches in %s, provide more surrounding context", editIndex, path)
+	}
 	if totalEdits == 1 {
 		return fmt.Errorf("old_text matched %d times in %s; set replace_all to true to replace every match", occurrences, path)
 	}
@@ -680,8 +683,7 @@ func scanInt(s string) (int, string, bool) {
 }
 
 func cleanRelativePath(path string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path parameter is required")
 	}
 	if filepath.IsAbs(path) {
@@ -696,8 +698,7 @@ func cleanRelativePath(path string) (string, error) {
 
 // Accept absolute paths within the working directory and reject escapes.
 func resolveWithinWorkingDir(workingDir, path string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path parameter is required")
 	}
 	if !filepath.IsAbs(path) {
@@ -734,10 +735,6 @@ func resolveToolPath(workingDir, path string, allowAbsolute bool) (string, error
 // fileApprovalScope keys approval to the resolved target path, so "always
 // allow" on one file does not grant access to the rest of the tree.
 func fileApprovalScope(toolName, workingDir, path string, allowAbsolute bool) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return ""
-	}
 	root, err := workingDirAbs(workingDir)
 	if err != nil {
 		return ""
@@ -750,10 +747,6 @@ func fileApprovalScope(toolName, workingDir, path string, allowAbsolute bool) st
 }
 
 func openRegularFile(workingDir, path string, allowAbsolute bool) (*os.File, os.FileInfo, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return nil, nil, fmt.Errorf("path parameter is required")
-	}
 	rel, err := resolveToolPath(workingDir, path, allowAbsolute)
 	if err != nil {
 		return nil, nil, err
@@ -968,6 +961,9 @@ func readSelectionFromArgs(args map[string]any) (readSelection, error) {
 	if end, ok, err := agent.OptionalIntArg(args, "end"); err != nil {
 		return readSelection{}, err
 	} else if ok {
+		if end < 1 {
+			return readSelection{}, fmt.Errorf("end must be greater than 0")
+		}
 		selection.enabled = true
 		selection.end = end
 	}
