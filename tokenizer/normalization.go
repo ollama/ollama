@@ -8,8 +8,69 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// nfcBytes are ASCII, the first bytes of most Latin, Cyrillic, Han and Hangul
+// letters, and the rest of any character. NFC never changes such a letter, or
+// joins it to the text before it.
+var nfcBytes = func() (t [256]bool) {
+	for b := range t {
+		t[b] = b < 0xcc || b == 0xd0 || b == 0xd1 || 0xe4 <= b && b <= 0xe9 || b == 0xeb || b == 0xec
+	}
+	return t
+}()
+
+// nfcStable adds other common characters that NFC leaves alone.
+func nfcStable(r rune) bool {
+	switch {
+	case r < 0x300, 0x3b1 <= r && r < 0x483, 0x1e00 <= r && r < 0x1f00, 0xff00 <= r && r < 0xfff0, 0x1f000 <= r && r < 0x20000:
+		return true
+	case 0x483 <= r && r < 0x958, 0xe00 <= r && r < 0xf00, 0x2010 <= r && r < 0x2100, 0x2190 <= r && r < 0x2329, 0x232b <= r && r < 0x2adc, 0x3000 <= r && r < 0xd800:
+		return properties(r)&isMark == 0
+	}
+	return false
+}
+
+// nextUnstable skips to the next character that needs a closer look.
+func nextUnstable(s string, i int) int {
+	for i < len(s) {
+		if i+64 <= len(s) && asciiString(s[i:i+64]) {
+			i += 64
+			continue
+		}
+		for end := min(i+64, len(s)); i < end; {
+			if nfcBytes[s[i]] {
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if !nfcStable(r) {
+				return i
+			}
+			i += size
+		}
+	}
+	return len(s)
+}
+
+func isNFC(s string) bool {
+	for i := nextUnstable(s, 0); i < len(s); i = nextUnstable(s, i) {
+		_, size := utf8.DecodeLastRuneInString(s[:i])
+		start := i - size
+		for i < len(s) && !nfcBytes[s[i]] {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if nfcStable(r) {
+				break
+			}
+			i += size
+		}
+		if !norm.NFC.IsNormalString(s[start:i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeNFC(s string) string {
-	if asciiString(s) {
+	if isNFC(s) {
 		return s
 	}
 	nfc := norm.NFC.String(s)

@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 func TestLongNFCSequences(t *testing.T) {
@@ -25,8 +27,33 @@ func TestLongNFCSequences(t *testing.T) {
 	}
 }
 
-// These synthetic vocabularies isolate added-token normalization from prefix
-// insertion.
+func TestNFCStable(t *testing.T) {
+	for r := range rune(0x20000) {
+		if r >= 0xd800 && r < 0xe000 || !nfcStable(r) && !nfcBytes[string(r)[0]] {
+			continue
+		}
+		if s := string(r); !norm.NFC.PropertiesString(s).BoundaryBefore() || norm.NFC.String(s) != s {
+			t.Fatalf("NFC can change %U", r)
+		}
+	}
+}
+
+func TestNFCBlocks(t *testing.T) {
+	// Move text that composes, or that looks like it, across a whole block.
+	for _, s := range []string{"é", "e\u0301", "ê\u0301", "\u0301", "\u212b", "\u1112\u1161\u11ab", "\uac00\u11a8", "か\u3099", "ห\u0e49", "\u05d1\u05bc\u05b0", "\u05d1\u05b0\u05bc", "❤\ufe0f", "\xff\u0301"} {
+		for i := range 130 {
+			text := strings.Repeat("a", i) + s + strings.Repeat("中 b", 40) + s
+			want := norm.NFC.String(text)
+			if got := normalizeNFC(text); got != want {
+				t.Fatalf("normalizeNFC(%q) = %q, want %q", text, got, want)
+			}
+			if isNFC(text) != (want == text) {
+				t.Fatalf("isNFC(%q) = %t", text, !(want == text))
+			}
+		}
+	}
+}
+
 func TestAddedTokenNormalization(t *testing.T) {
 	const mixed = "  ▁▁  "
 	const repeats = encodeParallelMinInputBytes/len(mixed) + 1
