@@ -286,9 +286,7 @@ func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 
 func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 
-// Large-context candidate selection is implemented, but the full model has
-// only been validated within this provisional limit.
-func (m *Model) MaxContextLength() int { return min(m.Config.MaxPositionEmbeddings, 32768) }
+func (m *Model) MaxContextLength() int { return m.Config.MaxPositionEmbeddings }
 
 // makeProjection reads the runner's normalized _scale companion and rejects
 // any quantization other than the published exact MXFP8 layout.

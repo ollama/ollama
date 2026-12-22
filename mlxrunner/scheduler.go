@@ -224,11 +224,9 @@ func (r *Runner) onMLX(ctx context.Context, f func() error) error {
 	return f()
 }
 
-// stop is a local shutdown request. A follower can leave it nil and use ctx
-// for the leader round stream's lifetime instead. Only the top of a round
-// accepts local shutdown; an in-flight forward completes as one unit.
-func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) error {
-	s := &batchScheduler{r: r, slots: make([]*batchSlot, max(1, r.parallel))}
+func (s *batchScheduler) run(ctx context.Context, stop <-chan struct{}) error {
+	r := s.r
+	s.slots = make([]*batchSlot, max(1, r.parallel))
 	defer func() {
 		if s.snapshotTimer != nil {
 			s.snapshotTimer.Stop()
@@ -1151,6 +1149,14 @@ type heldEmit struct {
 // consumed but undelivered.
 func (s *batchScheduler) verifyPending() []heldEmit {
 	var held []heldEmit
+	// With other requests in the batch, the next tick drafts them together
+	// and would discard a block drafted behind one verification.
+	requests := 0
+	for _, slot := range s.slots {
+		if slot != nil && slot.request != nil && !slot.request.finished {
+			requests++
+		}
+	}
 	verify := func(g specGroup) (complete bool) {
 		defer g.scope.Close()
 		var live specGroup
@@ -1172,7 +1178,12 @@ func (s *batchScheduler) verifyPending() []heldEmit {
 			return
 		}
 		cutRounds(live.rounds)
-		outcomes := s.r.acceptDrafts(live.rounds)
+		remaining := 0
+		if requests == 1 {
+			out := live.slots[0].request.output
+			remaining = out.limit - out.generated
+		}
+		outcomes := s.r.acceptDrafts(live.rounds, remaining)
 		for i, out := range outcomes {
 			slot := live.slots[i]
 			d := slot.request.decoder.(*speculativeDecoder)

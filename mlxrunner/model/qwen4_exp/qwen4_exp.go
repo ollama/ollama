@@ -39,16 +39,11 @@ const (
 	forwardDispatchRows = 40
 )
 
-// loadTokenizer uses the root tokenizer.json when the manifest has one, as
-// every Flash-Next manifest does, and otherwise the compat tokenizer. The root
-// tokenizer_config.json names the same special tokens as the compat one.
-func loadTokenizer(root *model.Root, configData []byte) (*tokenizer.Tokenizer, error) {
+// loadTokenizer prefers the root tokenizer.json, then the compatibility
+// tokenizer, then native ranks, matching the importer's selection order.
+func loadTokenizer(root *model.Root, configData []byte, vocabSize int) (*tokenizer.Tokenizer, error) {
 	if _, ok := root.Manifest.ConfigLayer("tokenizer.json"); ok {
 		return root.LoadTokenizer(configData)
-	}
-	data, err := root.Manifest.ReadConfig(compatTokenizerPath)
-	if err != nil {
-		return nil, fmt.Errorf("load tokenizer: %w", err)
 	}
 	config := &tokenizer.TokenizerConfig{ConfigJSON: configData}
 	if data, err := root.Manifest.ReadConfig("generation_config.json"); err == nil {
@@ -56,6 +51,33 @@ func loadTokenizer(root *model.Root, configData []byte) (*tokenizer.Tokenizer, e
 	}
 	if data, err := root.Manifest.ReadConfig("tokenizer_config.json"); err == nil {
 		config.TokenizerConfigJSON = data
+	}
+	_, hasCompat := root.Manifest.ConfigLayer(compatTokenizerPath)
+	if _, ok := root.Manifest.ConfigLayer("tiktoken.json"); !hasCompat && ok {
+		var source struct {
+			Ranks []byte `json:"ranks"`
+		}
+		if err := root.Manifest.ReadConfigJSON("tiktoken.json", &source); err != nil {
+			return nil, fmt.Errorf("read Qwen4 tokenizer ranks: %w", err)
+		}
+		const pattern = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+		tok, err := tokenizer.LoadTiktoken(source.Ranks, pattern, 276, config)
+		if err != nil {
+			return nil, fmt.Errorf("load Qwen4 native tokenizer: %w", err)
+		}
+		if tok.VocabSize() != vocabSize {
+			return nil, fmt.Errorf("Qwen4 tokenizer vocabulary size %d does not match checkpoint size %d", tok.VocabSize(), vocabSize)
+		}
+		for _, marker := range []string{"<|im_start|>", "<|im_end|>", "<think>", "</think>"} {
+			if _, ok := tok.GetSpecialToken(marker); !ok {
+				return nil, fmt.Errorf("Qwen4 tokenizer is missing special token %q", marker)
+			}
+		}
+		return tok, nil
+	}
+	data, err := root.Manifest.ReadConfig(compatTokenizerPath)
+	if err != nil {
+		return nil, fmt.Errorf("load tokenizer: %w", err)
 	}
 	tok, err := tokenizer.LoadFromBytesWithConfig(data, config)
 	if err != nil {
@@ -107,7 +129,7 @@ func NewModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 
-	tok, err := loadTokenizer(root, configData)
+	tok, err := loadTokenizer(root, configData, int(cfg.VocabSize))
 	if err != nil {
 		return nil, err
 	}
@@ -396,11 +418,12 @@ func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array { return m.LMHead.Forwar
 
 // DraftHead is a 4-bit copy of the 8-bit head for a block draft: drafting
 // reads half the head bytes, and the target's own head still decides every
-// committed token. Other heads are shared as they are.
+// committed token. Other heads return nil, and the draft reads the target's
+// own head through RawLogits so the head is held once.
 func (m *Model) DraftHead() nn.LinearLayer {
 	q, ok := m.LMHead.(*nn.QuantizedLinear)
 	if !ok || q.Bits != 8 {
-		return m.LMHead
+		return nil
 	}
 	w := mlx.Dequantize(q.Weight, q.Scales, q.QBiases, q.GroupSize, q.Bits, q.Mode, q.GlobalScale).AsType(mlx.DTypeBFloat16)
 	return nn.NewQuantizedLinear(w, nil, 64, 4, "affine")
@@ -480,9 +503,9 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope 
 	} else {
 		branch = l.Attention.Forward(branch, b, c, side, rope, cfg)
 	}
-	x = l.AttentionConnection.Inject(state, branch, cfg)
+	x, normed := l.AttentionConnection.InjectNorm(state, branch, l.MLPConnection.Norm, cfg)
 
-	branch, state = l.MLPConnection.Prepare(x, cfg)
+	branch, state = l.MLPConnection.PrepareNormed(x, normed, cfg)
 	branch = l.MoE.Forward(branch, cfg)
 	return l.MLPConnection.Inject(state, branch, cfg), input
 }

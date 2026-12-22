@@ -49,7 +49,12 @@ Add a local configuration block to `~/.factory/config.json`:
 
 ## Cloud Models
 
-The following example configures `qwen3-coder` for use with Droid.
+To use `deepseek-v4.1-flash` through your local Ollama server, sign in and pull the cloud model:
+
+```bash
+ollama signin
+ollama pull deepseek-v4.1-flash:cloud
+```
 
 Add the cloud configuration block to `~/.factory/config.json`:
 
@@ -57,8 +62,8 @@ Add the cloud configuration block to `~/.factory/config.json`:
 {
   "custom_models": [
     {
-      "model_display_name": "qwen3-coder [Ollama's cloud]",
-      "model": "qwen3-coder:480b-cloud",
+      "model_display_name": "deepseek-v4.1-flash [Ollama's cloud]",
+      "model": "deepseek-v4.1-flash:cloud",
       "base_url": "http://localhost:11434/v1/",
       "api_key": "not-needed",
       "provider": "generic-chat-completion-api",
@@ -77,8 +82,8 @@ Add the cloud configuration block to `~/.factory/config.json`:
    {
      "custom_models": [
        {
-         "model_display_name": "qwen3-coder [Ollama's cloud]",
-         "model": "qwen3-coder:480b",
+         "model_display_name": "deepseek-v4.1-flash [Ollama's cloud]",
+         "model": "deepseek-v4.1-flash",
          "base_url": "https://ollama.com/v1/",
          "api_key": "OLLAMA_API_KEY",
          "provider": "generic-chat-completion-api",

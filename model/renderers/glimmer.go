@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -55,8 +56,10 @@ that can span
 </atem:function_calls>`
 
 type GlimmerRenderer struct {
-	useImgTags  bool
-	currentDate string
+	v15          bool
+	useImgTags   bool
+	currentDate  string
+	imageOffsets map[int][]int
 }
 
 func (r *GlimmerRenderer) LeadingBOS() string {
@@ -130,9 +133,14 @@ func glimmerJSON(v any) (string, error) {
 	return string(AddJSONSpaces(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))), nil
 }
 
-func writeGlimmerToolDefinitions(sb *strings.Builder, tools []api.Tool) error {
+func (r *GlimmerRenderer) writeToolDefinitions(sb *strings.Builder, tools []api.Tool) error {
 	sb.WriteString(glimmerToolDefinitionsPrefix)
-	for _, namespace := range glimmerNamespaces(tools) {
+	namespaces := glimmerNamespaces(tools)
+	if r.v15 {
+		// The native tool API exposes flat functions, even for dotted names.
+		namespaces = []string{""}
+	}
+	for _, namespace := range namespaces {
 		name, err := glimmerJSON(namespace)
 		if err != nil {
 			return err
@@ -158,19 +166,23 @@ func writeGlimmerToolDefinitions(sb *strings.Builder, tools []api.Tool) error {
 		if err != nil {
 			return err
 		}
-		parameters, err := glimmerJSON(tool.Function.Parameters)
+		parameters, err := r.toolParameters(tool.Function.Parameters)
 		if err != nil {
 			return err
 		}
 		sb.WriteString("\n{\"name\": ")
-		sb.WriteString(name)
+		sb.WriteString(r.escape(name))
 		sb.WriteString(`, "description": `)
-		sb.WriteString(description)
+		sb.WriteString(r.escape(description))
 		sb.WriteString(`, "parameters": `)
-		sb.WriteString(parameters)
+		sb.WriteString(r.escape(parameters))
 		sb.WriteByte('}')
 	}
-	sb.WriteString(glimmerToolDefinitionsSuffix)
+	if r.v15 {
+		sb.WriteString(glimmer15ToolSuffix)
+	} else {
+		sb.WriteString(glimmerToolDefinitionsSuffix)
+	}
 	return nil
 }
 
@@ -184,7 +196,7 @@ func writeGlimmerSystemMeta(sb *strings.Builder, tools []api.Tool) {
 	sb.WriteString(`, "user".`)
 }
 
-func writeGlimmerSystem(sb *strings.Builder, content string, tools []api.Tool, strength, currentDate string, defaultSystem bool) error {
+func (r *GlimmerRenderer) writeSystem(sb *strings.Builder, content string, tools []api.Tool, strength, currentDate string, defaultSystem bool) error {
 	if !defaultSystem {
 		content = glimmerNormalizeSystemReasoning(content)
 	}
@@ -206,7 +218,7 @@ func writeGlimmerSystem(sb *strings.Builder, content string, tools []api.Tool, s
 	}
 	if len(tools) > 0 {
 		sb.WriteString("\n\n")
-		if err := writeGlimmerToolDefinitions(sb, tools); err != nil {
+		if err := r.writeToolDefinitions(sb, tools); err != nil {
 			return err
 		}
 	}
@@ -222,9 +234,9 @@ func writeGlimmerMessageStart(sb *strings.Builder, header string) {
 	sb.WriteString(glimmerMessage)
 }
 
-func writeGlimmerMessage(sb *strings.Builder, header, content, end string) {
+func (r *GlimmerRenderer) writeMessage(sb *strings.Builder, header, content, end string, first, count int) {
 	writeGlimmerMessageStart(sb, header)
-	sb.WriteString(content)
+	r.writeContent(sb, content, first, count)
 	sb.WriteString(end)
 }
 
@@ -259,13 +271,13 @@ func glimmerCompositeValue(v any) bool {
 	}
 }
 
-func writeGlimmerATEM(sb *strings.Builder, call api.ToolCall) error {
+func (r *GlimmerRenderer) writeATEM(sb *strings.Builder, call api.ToolCall) error {
 	sb.WriteString("<atem:function_calls>\n<atem:invoke name=\"")
-	sb.WriteString(call.Function.Name)
+	sb.WriteString(r.attribute(call.Function.Name))
 	sb.WriteString("\">\n")
-	for name, value := range call.Function.Arguments.All() {
+	for name, value := range toolargs.RenderValues(&call.Function.Arguments) {
 		sb.WriteString("<atem:parameter name=\"")
-		sb.WriteString(name)
+		sb.WriteString(r.attribute(name))
 		sb.WriteString("\">")
 		switch {
 		case value == nil:
@@ -275,9 +287,9 @@ func writeGlimmerATEM(sb *strings.Builder, call api.ToolCall) error {
 			if err != nil {
 				return err
 			}
-			sb.WriteString(encoded)
+			sb.WriteString(r.escape(encoded))
 		default:
-			fmt.Fprint(sb, value)
+			sb.WriteString(r.escape(fmt.Sprint(value)))
 		}
 		sb.WriteString("</atem:parameter>\n")
 	}
@@ -286,7 +298,11 @@ func writeGlimmerATEM(sb *strings.Builder, call api.ToolCall) error {
 }
 
 func (r *GlimmerRenderer) renderContent(message api.Message, imageOffset int) (string, int) {
+	message.Content = r.escape(message.Content)
 	if r.useImgTags {
+		if r.v15 {
+			return insertImageTags(message.Content, len(message.Images), imageOffset)
+		}
 		return renderContentWithImageTags(message.Content, len(message.Images), imageOffset)
 	}
 
@@ -298,33 +314,51 @@ func (r *GlimmerRenderer) renderContent(message api.Message, imageOffset int) (s
 	return sb.String(), imageOffset + len(message.Images)
 }
 
-func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
+func (r GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error) {
+	// Keep the offset map local to this render when the caller only takes a string.
+	stringOnly := r.v15 && r.useImgTags && r.imageOffsets == nil
+	if stringOnly {
+		r.imageOffsets = make(map[int][]int)
+	}
 	var sb strings.Builder
 	sb.WriteString(glimmerBOS)
 
-	hasSystem := false
-	for _, message := range messages {
-		if message.Role == "system" {
-			hasSystem = true
-			break
-		}
+	currentDate := r.currentDate
+	if currentDate == "" {
+		currentDate = time.Now().Format(time.DateOnly)
 	}
-
-	strength := glimmerReasoningStrength(think)
-	if !hasSystem {
-		currentDate := r.currentDate
-		if currentDate == "" {
-			currentDate = time.Now().Format(time.DateOnly)
+	imageOffset := 0
+	if r.v15 {
+		var instructions string
+		if len(messages) > 0 && (messages[0].Role == "system" || messages[0].Role == "developer") {
+			instructions, imageOffset = r.renderContent(messages[0], imageOffset)
+			messages = messages[1:]
 		}
-		if err := writeGlimmerSystem(&sb, glimmerDefaultSystem, tools, strength, currentDate, true); err != nil {
+		if err := r.writeSystem15(&sb, instructions, imageOffset, tools, think, currentDate); err != nil {
 			return "", err
 		}
+	} else {
+		hasSystem := false
+		for _, message := range messages {
+			if message.Role == "system" {
+				hasSystem = true
+				break
+			}
+		}
+		if !hasSystem {
+			if err := r.writeSystem(&sb, glimmerDefaultSystem, tools, glimmerReasoningStrength(think), currentDate, true); err != nil {
+				return "", err
+			}
+		}
 	}
 
-	imageOffset := 0
 	for i, message := range messages {
-		content, nextImageOffset := r.renderContent(message, imageOffset)
+		first := imageOffset
+		content, nextImageOffset := r.renderContent(message, first)
 		imageOffset = nextImageOffset
+		writeMessage := func(header, end string) {
+			r.writeMessage(&sb, header, content, end, first, len(message.Images))
+		}
 
 		endToken := glimmerEndTurn
 		if i+1 < len(messages) && messages[i+1].Role == message.Role {
@@ -332,31 +366,39 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 		}
 
 		switch message.Role {
-		case "system":
-			if err := writeGlimmerSystem(&sb, content, tools, strength, "", false); err != nil {
-				return "", err
+		case "system", "developer":
+			if r.v15 {
+				writeMessage(message.Role, glimmerEndTurn)
+			} else if message.Role == "system" {
+				if err := r.writeSystem(&sb, content, tools, glimmerReasoningStrength(think), "", false); err != nil {
+					return "", err
+				}
 			}
 		case "user":
-			writeGlimmerMessage(&sb, "user", content, glimmerEndTurn)
+			writeMessage("user", glimmerEndTurn)
 		case "tool":
 			name := glimmerToolResultName(message, messages)
-			writeGlimmerMessageStart(&sb, "tool "+name)
+			if r.v15 && name == "" {
+				return "", fmt.Errorf("glimmer: tool message has no name or call ID")
+			}
+			writeGlimmerMessageStart(&sb, "tool "+r.header(name))
 			sb.WriteString(`<tool_output name="`)
-			sb.WriteString(name)
+			sb.WriteString(r.attribute(name))
 			sb.WriteString("\">\n")
-			sb.WriteString(content)
+			r.writeContent(&sb, content, first, len(message.Images))
 			sb.WriteString("\n</tool_output>")
 			sb.WriteString(glimmerEndTurn)
 		case "assistant":
 			if message.Thinking != "" {
-				writeGlimmerMessage(&sb, "assistant to=self", message.Thinking, glimmerEndMessage)
+				r.writeMessage(&sb, "assistant to=self", r.escape(message.Thinking), glimmerEndMessage, 0, 0)
 			}
-			// A final thinking-only message is the server's unfinished self
-			// segment, represented by recipient=self and end_turn=false in Jinja.
 			if len(message.ToolCalls) > 0 {
+				if r.v15 && content != "" {
+					writeMessage("assistant to=commentary", glimmerEndMessage)
+				}
 				for j, call := range message.ToolCalls {
-					writeGlimmerMessageStart(&sb, "assistant to="+call.Function.Name)
-					if err := writeGlimmerATEM(&sb, call); err != nil {
+					writeGlimmerMessageStart(&sb, "assistant to="+r.header(call.Function.Name))
+					if err := r.writeATEM(&sb, call); err != nil {
 						return "", err
 					}
 					if j+1 == len(message.ToolCalls) {
@@ -366,17 +408,23 @@ func (r *GlimmerRenderer) Render(messages []api.Message, tools []api.Tool, think
 					}
 				}
 			} else if content != "" || message.Thinking == "" {
-				writeGlimmerMessage(&sb, "assistant to=user", content, glimmerEndTurn)
+				writeMessage("assistant to=user", glimmerEndTurn)
 			}
 		}
 	}
 
 	sb.WriteString(glimmerStart)
 	sb.WriteString("assistant")
+	if stringOnly && len(r.imageOffsets) != 0 {
+		return r.escapeLiteralImageTags(sb.String()), nil
+	}
 	return sb.String(), nil
 }
 
 func (r *GlimmerRenderer) Thinking() *model.Thinking {
+	if r.v15 {
+		return &model.Thinking{Values: []any{"low", "medium", "high", "xhigh"}, Default: "xhigh"}
+	}
 	return &model.Thinking{
 		Values:   []any{false, "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"},
 		Default:  "high",

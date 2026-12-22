@@ -2,11 +2,14 @@ package gemma4
 
 import (
 	"encoding/json"
+	"math"
 	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
+	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/model"
 )
 
 func TestParseSuppressTokens(t *testing.T) {
@@ -566,6 +569,95 @@ func TestLayerTypeDetection(t *testing.T) {
 	}
 }
 
+func TestSharedKVWeights(t *testing.T) {
+	cfg, err := parseTextConfig([]byte(`{
+		"hidden_size":16, "vocab_size":32, "head_dim":8, "num_attention_heads":2,
+		"num_hidden_layers":2, "num_kv_shared_layers":1, "sliding_window":4,
+		"layer_types":["sliding_attention","sliding_attention"]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newModel := func() *Model { return &Model{TextConfig: &cfg, Layers: make([]*DecoderLayer, 2)} }
+	full := newModel()
+	skipper, ok := any(full).(model.SkippedTensorsModel)
+	if !ok {
+		t.Fatal("shared K/V weights should be skipped before loading")
+	}
+	skipped := skipper.SkippedTensorNames()
+	const donor = "model.layers.0.self_attn.k_proj.weight"
+	const shared = "model.layers.1.self_attn.k_proj.weight"
+	for _, name := range []string{
+		shared, shared + ".scale", "model.language_model." + shared + ".scale",
+		"model.layers.1.self_attn.v_proj.weight", "model.layers.1.self_attn.k_norm.weight",
+	} {
+		if !slices.Contains(skipped, name) {
+			t.Errorf("unused weight %s was not skipped", name)
+		}
+	}
+
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		weight := func(rows, cols int) *mlx.Array {
+			data := make([]float32, rows*cols)
+			for i := range data {
+				data[i] = float32(i%31-15) / 64
+			}
+			return mlx.FromValues(data, rows, cols).AsType(mlx.DTypeBFloat16)
+		}
+		norm := func(n int) *mlx.Array { return weight(1, n).Reshape(n) }
+		weights := map[string]*mlx.Array{"model.embed_tokens.weight": weight(32, 16), "model.norm.weight": norm(16)}
+		for _, prefix := range []string{"model.layers.0.", "model.layers.1."} {
+			for _, name := range []string{"input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"} {
+				weights[prefix+name+".weight"] = norm(16)
+			}
+			for _, name := range []string{"self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"} {
+				weights[prefix+name+".weight"] = weight(16, 16)
+			}
+			weights[prefix+"self_attn.k_proj.weight"] = weight(8, 16)
+			weights[prefix+"self_attn.v_proj.weight"] = weight(8, 16)
+			weights[prefix+"self_attn.q_norm.weight"] = norm(8)
+			weights[prefix+"self_attn.k_norm.weight"] = norm(8)
+		}
+		b := &batch.Batch{
+			InputIDs:   mlx.FromValues([]int32{1, 31, 4}, 1, 3),
+			SeqOffsets: []int32{0}, SeqQueryLens: []int32{3},
+		}
+		logits := func(m *Model) []float32 {
+			if err := m.LoadWeights(weights); err != nil {
+				t.Fatal(err)
+			}
+			hidden, _ := m.Forward(b, nil)
+			y := m.Unembed(hidden).AsType(mlx.DTypeFloat32)
+			if !slices.Equal(y.Dims(), []int{1, 3, 32}) {
+				t.Fatalf("unexpected logits shape %v", y.Dims())
+			}
+			mlx.Eval(y)
+			return y.Floats()
+		}
+		want := logits(full)
+		attn := full.Layers[1].Attention
+		if attn.KProj != nil || attn.VProj != nil || attn.KNorm != nil {
+			t.Fatal("shared layer kept unused K/V weights")
+		}
+		for _, name := range skipped {
+			delete(weights, name)
+		}
+		got := logits(newModel())
+		if len(got) == 0 || !slices.Equal(got, want) {
+			t.Fatal("removing shared K/V weights changed logits")
+		}
+		for _, x := range got {
+			if math.IsInf(float64(x), 0) || math.IsNaN(float64(x)) {
+				t.Fatal("nonfinite logits")
+			}
+		}
+		delete(weights, donor)
+		if err := newModel().LoadWeights(weights); err == nil {
+			t.Fatal("missing donor key projection was accepted")
+		}
+	})
+}
+
 func TestNewCachesOmitsSharedKVLayers(t *testing.T) {
 	m := &Model{
 		Layers: []*DecoderLayer{
@@ -659,6 +751,7 @@ func TestResolveWeightPrefix(t *testing.T) {
 		{"bare", "embed_tokens.weight", ""},
 		{"language_model", "model.language_model.embed_tokens.weight", "model.language_model."},
 		{"with_model", "model.embed_tokens.weight", "model."},
+		{"nested", "model.language_model.model.embed_tokens.weight", "model.language_model.model."},
 	}
 
 	for _, tt := range tests {

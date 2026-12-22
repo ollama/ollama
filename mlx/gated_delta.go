@@ -172,7 +172,8 @@ type gatedDeltaRecurrenceDims struct {
 // resolveGatedDeltaRecurrenceDims validates the inputs against the GPU
 // kernels' contract and recovers the launch geometry. ok=false routes to
 // the graph implementation: shapes that disagree, Dk not a multiple of the
-// 32-lane simd width, or unsupported input dtypes.
+// 32-lane simd width, Dv not a multiple of the launch's rows per threadgroup
+// (CUDA rounds the grid up and has no tail guard), or unsupported dtypes.
 func resolveGatedDeltaRecurrenceDims(q, k, v, g, beta, state *Array) (gatedDeltaRecurrenceDims, bool) {
 	var dims gatedDeltaRecurrenceDims
 	if q == nil || k == nil || v == nil || g == nil || beta == nil || state == nil {
@@ -190,7 +191,8 @@ func resolveGatedDeltaRecurrenceDims(q, k, v, g, beta, state *Array) (gatedDelta
 		return dims, false
 	}
 	dims.Hv, dims.Dv = vd[2], vd[3]
-	if vd[0] != dims.B || vd[1] != dims.T || dims.Hv <= 0 || dims.Dv <= 0 || dims.Hv%dims.Hk != 0 {
+	if vd[0] != dims.B || vd[1] != dims.T || dims.Hv <= 0 || dims.Dv <= 0 || dims.Hv%dims.Hk != 0 ||
+		dims.Dv%gatedDeltaRecurrenceRows(dims.Dv) != 0 {
 		return dims, false
 	}
 	if gd[0] != dims.B || gd[1] != dims.T || gd[2] != dims.Hv {
@@ -208,6 +210,9 @@ func resolveGatedDeltaRecurrenceDims(q, k, v, g, beta, state *Array) (gatedDelta
 	}
 	return dims, true
 }
+
+// gatedDeltaRecurrenceRows is the number of value rows per threadgroup.
+func gatedDeltaRecurrenceRows(dv int) int { return min(dv, 4) }
 
 func repeatHeadsForGatedDelta(x *Array, repeatFactor int) *Array {
 	if repeatFactor <= 1 {
@@ -311,7 +316,7 @@ func gatedDeltaRecurrence(q, k, v, g, beta, state *Array) (y, nextState *Array) 
 				{"GATED_DELTA_RECURRENCE_STATE", []int32{int32(dims.B), int32(dims.Hv), int32(dims.Dv), int32(dims.Dk)}, state.DType()},
 			},
 			grid:        [3]int{32, dims.Dv, dims.B * dims.Hv},
-			threadGroup: [3]int{32, min(dims.Dv, 4), 1},
+			threadGroup: [3]int{32, gatedDeltaRecurrenceRows(dims.Dv), 1},
 			inputs:      []*Array{q, k, v, g, beta, state, FromValue(dims.T)},
 		})
 		return outs[0], outs[1]
@@ -322,6 +327,15 @@ func gatedDeltaRecurrence(q, k, v, g, beta, state *Array) (y, nextState *Array) 
 		panic("mlx: gated-delta recurrence: invalid inputs or unsupported shapes")
 	}
 	return y, nextState
+}
+
+// GatedDeltaRecurrence runs the gated delta rule over prepared inputs: q and k
+// [B, T, Hk, Dk] already normalized and scaled, v [B, T, Hv, Dv], the decay
+// multiplier g and the update strength beta [B, T, Hv], from state
+// [B, Hv, Dv, Dk]. Each step decays the state, applies one delta update and
+// reads it with q. It returns the per-step outputs and the final state.
+func GatedDeltaRecurrence(q, k, v, g, beta, state *Array) (y, nextState *Array) {
+	return gatedDeltaRecurrence(q, k, v, g, beta, state)
 }
 
 // supportsFastGatedDeltaUpdate reports whether MLX's Metal kernel is available
