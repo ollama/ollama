@@ -2577,3 +2577,21 @@ func TestSessionAttachesToolResultImagesWhenModelSupportsImages(t *testing.T) {
 		}
 	})
 }
+
+func TestChatRequestPreservesSummaryForTextModels(t *testing.T) {
+	for _, continueTask := range []bool{false, true} {
+		history := append(CompactionSummaryMessages("Remember the project name", continueTask), api.Message{Role: "user", Content: "What was it?"})
+		s := Session{Tools: &Registry{}, DisableTools: true}
+		s.Tools.Register(staticTool{})
+		opts := RunOptions{Model: "text", SystemPrompt: "Be concise"}
+		req := s.ChatRequest(opts, history)
+		if len(req.Messages) != 3 || req.Messages[1].Role != "user" || req.Messages[1].Content != history[1].Content || req.Messages[2].Content != "What was it?" {
+			t.Fatalf("text request: %+v", req.Messages)
+		}
+		s.DisableTools = false
+		req = s.ChatRequest(opts, history)
+		if len(req.Messages) != 4 || !IsCompactionToolCall(req.Messages[1]) || !IsCompactionToolResult(req.Messages[2]) {
+			t.Fatalf("tool request: %+v", req.Messages)
+		}
+	}
+}

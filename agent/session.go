@@ -524,6 +524,11 @@ func (s *Session) ChatRequest(opts RunOptions, messages []api.Message) api.ChatR
 		tools = s.availableTools()
 	}
 	req := buildChatRequest(opts, messages, tools)
+	if s.DisableTools {
+		// Text-only templates may discard tool messages. Rewrite only the
+		// request copy so switching back preserves the original exchange.
+		req.Messages = textCompactionSummaries(req.Messages)
+	}
 	if len(tools) > 0 && s.Compactor != nil && !modelref.HasExplicitCloudSource(opts.Model) {
 		reject := false
 		req.Truncate = &reject
