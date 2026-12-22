@@ -44,6 +44,7 @@ func TestServerCmd(t *testing.T) {
 	tests := []struct {
 		name     string
 		settings store.Settings
+		timeout  time.Duration
 		want     []string
 		dont     []string
 	}{
@@ -74,6 +75,7 @@ func TestServerCmd(t *testing.T) {
 		{
 			name:     "inaccessible_models",
 			settings: store.Settings{Models: "/nonexistent/external/drive/models"},
+			timeout:  50 * time.Millisecond,
 			want:     []string{},
 			dont:     []string{"OLLAMA_MODELS="},
 		},
@@ -103,7 +105,14 @@ func TestServerCmd(t *testing.T) {
 				store: st,
 			}
 
-			cmd, err := s.cmd(t.Context())
+			ctx := t.Context()
+			if tt.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tt.timeout)
+				defer cancel()
+			}
+
+			cmd, err := s.cmd(ctx)
 			if err != nil {
 				t.Fatalf("s.cmd() error = %v", err)
 			}
@@ -134,6 +143,45 @@ func TestServerCmd(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServerCmdWaitsForModelsPath(t *testing.T) {
+	models := filepath.Join(t.TempDir(), "volume", "models")
+	tmpDir := t.TempDir()
+	st := &store.Store{DBPath: filepath.Join(tmpDir, "db.sqlite")}
+	defer st.Close()
+	if err := st.SetSettings(store.Settings{Models: models}); err != nil {
+		t.Fatalf("SetSettings() error = %v", err)
+	}
+	s := &Server{store: st}
+
+	created := make(chan error, 1)
+	go func() {
+		time.Sleep(time.Second)
+		created <- os.MkdirAll(models, 0o755)
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd, err := s.cmd(ctx)
+	if err != nil {
+		t.Fatalf("s.cmd() error = %v", err)
+	}
+	if err := <-created; err != nil {
+		t.Fatalf("create models directory: %v", err)
+	}
+
+	want := "OLLAMA_MODELS=" + models
+	var gotModels []string
+	for _, env := range cmd.Env {
+		if env == want {
+			return
+		}
+		if strings.HasPrefix(env, "OLLAMA_MODELS=") {
+			gotModels = append(gotModels, env)
+		}
+	}
+	t.Fatalf("expected %q in command environment, got %v", want, gotModels)
 }
 
 func TestServerCmdCloudSettingEnv(t *testing.T) {
