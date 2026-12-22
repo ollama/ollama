@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/ledongthuc/pdf"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/unicode"
 )
 
 // convertBytesToText converts raw file bytes to text based on file extension
@@ -43,7 +45,20 @@ func convertBytesToText(data []byte, filename string) string {
 		return string(data)
 	}
 
-	// If not valid UTF-8, return a placeholder
+	if bytes.HasPrefix(data, []byte{0xff, 0xfe}) || bytes.HasPrefix(data, []byte{0xfe, 0xff}) {
+		decoder := unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder()
+		if text, err := decoder.Bytes(data); err == nil {
+			return string(text)
+		}
+	}
+
+	// Windows-1252 accepts arbitrary bytes, so limit it to likely text files.
+	if (ext == ".txt" || ext == ".csv") && !bytes.ContainsRune(data, 0) {
+		if text, err := charmap.Windows1252.NewDecoder().Bytes(data); err == nil {
+			return string(text)
+		}
+	}
+
 	return fmt.Sprintf("[Binary file - %d bytes - not valid UTF-8]", len(data))
 }
 
