@@ -196,6 +196,39 @@ func TestClientStream(t *testing.T) {
 	}
 }
 
+func TestClientStreamHTTPErrorBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body, want string
+	}{
+		{"indented", "application/json; charset=utf-8", "{\n  \"error\": \"model not found\"\n}\n", "model not found"},
+		{"leading whitespace", "application/json", "\r\n  {\"error\": \"bad request\"}\r\n", "bad request"},
+		{"compact", "application/json", `{"error":"bad request"}`, "bad request"},
+		{"plain text", "text/plain", "bad request\nmore details", "bad request"},
+		{"empty", "application/json", "", ""},
+		{"malformed", "application/json", "not JSON\nmore details", "not JSON"},
+		{"ndjson", "application/x-ndjson", "{\"error\":\"first\"}\n{\"error\":\"second\"}\n", "first"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, tc.body)
+			}))
+			defer ts.Close()
+
+			client := NewClient(&url.URL{Scheme: "http", Host: ts.Listener.Addr().String()}, ts.Client())
+			err := client.Chat(t.Context(), &ChatRequest{}, func(ChatResponse) error {
+				t.Fatal("unexpected chat response")
+				return nil
+			})
+			want := StatusError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request", ErrorMessage: tc.want}
+			if !errors.Is(err, want) {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+		})
+	}
+}
+
 func TestClientStreamReportsReadErrors(t *testing.T) {
 	const chunk = `{"message":{"content":"partial"}}` + "\n"
 	const fragment = `{"message":{"content":"cut off`
