@@ -383,10 +383,18 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 		defer resp.Body.Close()
 
 		n, err := io.CopyN(w, io.TeeReader(resp.Body, part), part.Size-part.Completed.Load())
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			// rollback progress
-			b.Completed.Add(-n)
-			return err
+		if err != nil {
+			// What reached the part is a prefix of it, so it is kept when the context ended the
+			// transfer: the stall watchdog and a part that failed beside this one both cancel it,
+			// and the retry resumes after those bytes instead of asking for them again. Any other
+			// error rewinds the progress, because the bytes written before it are not trusted.
+			resumable := errors.Is(err, context.Canceled) || errors.Is(err, io.ErrUnexpectedEOF) ||
+				(ctx.Err() != nil && n > 0)
+			if !resumable {
+				// rollback progress
+				b.Completed.Add(-n)
+				return err
+			}
 		}
 
 		part.Completed.Add(n)

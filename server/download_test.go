@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -290,6 +291,59 @@ func TestDownloadChunkDetectsStallBeforeFirstByte(t *testing.T) {
 	}
 	if elapsed >= 5*downloadStallTimeout {
 		t.Fatalf("downloadChunk() detected the stall after %v, want less than %v", elapsed, 5*downloadStallTimeout)
+	}
+}
+
+func TestDownloadChunkKeepsWhatAStalledPartReceived(t *testing.T) {
+	const (
+		partSize = 2000
+		sent     = 1000
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(partSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, sent))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+
+	requestURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	download := &blobDownload{
+		Name:   filepath.Join(t.TempDir(), "blob"),
+		Digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+	}
+	part := &blobDownloadPart{Size: partSize, blobDownload: download}
+
+	originalStallTimeout := downloadStallTimeout
+	downloadStallTimeout = 50 * time.Millisecond
+	t.Cleanup(func() {
+		downloadStallTimeout = originalStallTimeout
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := download.downloadChunk(ctx, server.Client(), requestURL, io.Discard, part); !errors.Is(err, errPartStalled) {
+		t.Fatalf("downloadChunk() error = %v, want %v", err, errPartStalled)
+	}
+	if got := part.Completed.Load(); got != sent {
+		t.Fatalf("part.Completed = %d, want %d", got, sent)
+	}
+	if got := download.Completed.Load(); got != sent {
+		t.Fatalf("download.Completed = %d, want %d", got, sent)
+	}
+
+	saved, err := download.readPart(part.Name())
+	if err != nil {
+		t.Fatalf("readPart() error = %v", err)
+	}
+	if saved.Completed.Load() != sent {
+		t.Fatalf("saved part progress = %d, want %d", saved.Completed.Load(), sent)
 	}
 }
 
