@@ -2218,6 +2218,33 @@ func TestAppendFlashAttentionArgs(t *testing.T) {
 	}
 }
 
+func TestAppendThreadArgs(t *testing.T) {
+	tests := []struct {
+		name      string
+		env       string
+		numThread int
+		want      []string
+	}{
+		{name: "unset leaves llama-server default", want: []string{"base"}},
+		{name: "num_thread without limit", numThread: 8, want: []string{"base", "-t", "8"}},
+		{name: "env sets default", env: "4", want: []string{"base", "-t", "4"}},
+		{name: "env caps num_thread", env: "4", numThread: 8, want: []string{"base", "-t", "4"}},
+		{name: "num_thread below limit", env: "4", numThread: 2, want: []string{"base", "-t", "2"}},
+		{name: "zero disables limit", env: "0", numThread: 8, want: []string{"base", "-t", "8"}},
+		{name: "invalid env is ignored", env: "many", want: []string{"base"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_NUM_THREADS", tt.env)
+			got := appendThreadArgs([]string{"base"}, api.Options{Runner: api.Runner{NumThread: tt.numThread}})
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendThreadArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendMainGPUArgs(t *testing.T) {
 	tests := []struct {
 		name string

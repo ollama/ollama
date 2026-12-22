@@ -556,11 +556,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
 
-	// Thread count — only pass if user explicitly set it.
-	// Default behavior: let llama-server auto-detect.
-	if launch.opts.NumThread > 0 {
-		params = append(params, "-t", strconv.Itoa(launch.opts.NumThread))
-	}
+	params = appendThreadArgs(params, launch.opts)
 
 	params = appendMainGPUArgs(params, launch.opts)
 
@@ -811,6 +807,21 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 	}
 
 	return params
+}
+
+// appendThreadArgs sets the CPU thread count from num_thread, using
+// OLLAMA_NUM_THREADS as both the default and the upper limit. If neither is
+// set, llama-server auto-detects the count.
+func appendThreadArgs(params []string, opts api.Options) []string {
+	numThread := opts.NumThread
+	if limit := int(envconfig.NumThreads()); limit > 0 && (numThread <= 0 || numThread > limit) {
+		numThread = limit
+	}
+	if numThread <= 0 {
+		return params
+	}
+
+	return append(params, "-t", strconv.Itoa(numThread))
 }
 
 func appendMainGPUArgs(params []string, opts api.Options) []string {
