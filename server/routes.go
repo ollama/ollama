@@ -288,8 +288,14 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 	case err = <-errCh:
 		return nil, nil, nil, err
+	case <-ctx.Done():
+		// The scheduler releases any runner it still delivers when ctx is done.
+		return nil, nil, nil, ctx.Err()
 	}
 
 	return runner.llama, m, &opts, nil

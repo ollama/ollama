@@ -2521,3 +2521,240 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
 }
+
+// Regression tests for https://github.com/ollama/ollama/issues/20632: a client
+// that disconnects while its request is queued must not strand its handler.
+
+// cancelTestTimeout only bounds failures; passing tests do not wait for it.
+const cancelTestTimeout = 5 * time.Second
+
+func newCancelTestServer(t *testing.T) *Server {
+	t.Helper()
+	sched := InitScheduler(t.Context())
+	sched.getGpuFn = getGpuFn
+	sched.getSystemInfoFn = getSystemInfoFn
+	return &Server{sched: sched}
+}
+
+func newCancelTestModel(t *testing.T) *Model {
+	t.Helper()
+	path, _ := createBinFile(t, gguftest.KV{
+		"general.architecture":          "llama",
+		"llama.context_length":          uint32(32),
+		"llama.embedding_length":        uint32(4096),
+		"llama.block_count":             uint32(1),
+		"llama.attention.head_count":    uint32(32),
+		"llama.attention.head_count_kv": uint32(32),
+		"tokenizer.ggml.tokens":         []string{" "},
+		"tokenizer.ggml.scores":         []float32{0},
+		"tokenizer.ggml.token_type":     []int32{0},
+	}, []*gguftest.Tensor{
+		{Name: "blk.0.attn.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "output.weight", Type: gguf.TensorTypeF32, Offset: uint64(0), Shape: []uint64{1, 1, 1, 1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+	})
+	return &Model{ModelPath: path}
+}
+
+type scheduleResult struct {
+	runner llm.LlamaServer
+	err    error
+}
+
+// startSchedule calls scheduleRunnerForModel the way an HTTP handler does.
+func startSchedule(ctx context.Context, s *Server, m *Model) <-chan scheduleResult {
+	result := make(chan scheduleResult, 1)
+	go func() {
+		runner, _, _, err := s.scheduleRunnerForModel(ctx, m, nil, nil, nil, nil)
+		result <- scheduleResult{runner: runner, err: err}
+	}()
+	return result
+}
+
+func waitRecv[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(cancelTestTimeout):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
+func waitQueued(t *testing.T, s *Scheduler, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return len(s.pendingReqCh) == n
+	}, cancelTestTimeout, time.Millisecond, "request was not queued")
+}
+
+func waitUnreferenced(t *testing.T, runner *runnerRef) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		runner.refMu.Lock()
+		defer runner.refMu.Unlock()
+		return runner.refCount == 0
+	}, cancelTestTimeout, time.Millisecond, "runner reference was not released")
+}
+
+func TestScheduleRunnerCanceledWhileQueued(t *testing.T) {
+	s := newCancelTestServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// The scheduler is not running, so only ctx can unblock the handler.
+	result := startSchedule(ctx, s, newCancelTestModel(t))
+	waitQueued(t, s.sched, 1)
+	cancel()
+
+	require.ErrorIs(t, waitRecv(t, result, "canceled handler").err, context.Canceled)
+}
+
+func TestScheduleRunnerCanceledBehindLoad(t *testing.T) {
+	s := newCancelTestServer(t)
+	ctx := t.Context()
+	mock := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
+	modelA, modelB, modelC := newCancelTestModel(t), newCancelTestModel(t), newCancelTestModel(t)
+
+	loadingA := make(chan struct{})
+	releaseA := make(chan struct{})
+	releaseAOnce := sync.OnceFunc(func() { close(releaseA) })
+	defer releaseAOnce()
+	s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+		switch req.model {
+		case modelA:
+			// Like a real cold load, this blocks processPending.
+			close(loadingA)
+			select {
+			case <-releaseA:
+			case <-ctx.Done():
+			}
+		case modelB:
+			t.Error("canceled request was loaded")
+		}
+		req.successCh <- &runnerRef{llama: mock}
+		return false
+	}
+	s.sched.Run(ctx)
+
+	resultA := startSchedule(ctx, s, modelA)
+	waitRecv(t, loadingA, "request A to start loading")
+
+	ctxB, cancelB := context.WithCancel(ctx)
+	defer cancelB()
+	resultB := startSchedule(ctxB, s, modelB)
+	waitQueued(t, s.sched, 1)
+	cancelB()
+	releaseAOnce()
+
+	a := waitRecv(t, resultA, "request A")
+	require.NoError(t, a.err)
+	require.NotNil(t, a.runner)
+
+	require.ErrorIs(t, waitRecv(t, resultB, "canceled request B").err, context.Canceled)
+
+	c := waitRecv(t, startSchedule(ctx, s, modelC), "request C")
+	require.NoError(t, c.err)
+	require.NotNil(t, c.runner)
+}
+
+// The handler leaves on ctx.Done() before useLoadedRunner delivers the runner.
+func TestScheduleRunnerCanceledReleasesLoadedRunner(t *testing.T) {
+	s := newCancelTestServer(t)
+	testCtx := t.Context()
+	m := newCancelTestModel(t)
+	runner := &runnerRef{
+		llama:           &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}},
+		sessionDuration: time.Hour,
+		numParallel:     1,
+	}
+	runner.model.Store(m)
+
+	loading := make(chan *LlmRequest, 1)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	delivered := make(chan struct{})
+	s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+		loading <- req
+		select {
+		case <-release:
+		case <-testCtx.Done():
+		}
+		s.sched.loadedMu.Lock()
+		s.sched.loaded[schedulerModelKey(req.model)] = runner
+		s.sched.loadedMu.Unlock()
+		req.useLoadedRunner(runner, s.sched.finishedReqCh)
+		close(delivered)
+		return false
+	}
+	s.sched.Run(testCtx)
+
+	ctx, cancel := context.WithCancel(testCtx)
+	defer cancel()
+	result := startSchedule(ctx, s, m)
+	req := waitRecv(t, loading, "request to reach the scheduler")
+	cancel()
+	require.ErrorIs(t, waitRecv(t, result, "canceled handler").err, context.Canceled)
+
+	releaseOnce()
+	waitRecv(t, delivered, "runner delivery")
+	require.Len(t, req.successCh, 1, "the handler must not have consumed the runner")
+	waitUnreferenced(t, runner)
+}
+
+// gatedLlm finishes loading only when released, even if the client has gone.
+type gatedLlm struct {
+	*mockLlm
+	waiting chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedLlm) WaitUntilRunning(context.Context) error {
+	close(g.waiting)
+	<-g.release
+	return nil
+}
+
+// As above, but the runner is delivered by the real load().
+func TestScheduleRunnerCanceledReleasesNewRunner(t *testing.T) {
+	s := newCancelTestServer(t)
+	m := newCancelTestModel(t)
+	server := &gatedLlm{
+		mockLlm: &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}},
+		waiting: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	releaseServerOnce := sync.OnceFunc(func() { close(server.release) })
+	defer releaseServerOnce()
+	s.sched.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		return server, nil
+	}
+
+	requests := make(chan *LlmRequest, 1)
+	load := s.sched.loadFn
+	s.sched.loadFn = func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
+		requests <- req
+		return load(req, systemInfo, gpus, requireFull)
+	}
+	s.sched.Run(t.Context())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := startSchedule(ctx, s, m)
+	req := waitRecv(t, requests, "request to reach the scheduler")
+	waitRecv(t, server.waiting, "load to start waiting")
+	cancel()
+	require.ErrorIs(t, waitRecv(t, result, "canceled handler").err, context.Canceled)
+
+	s.sched.loadedMu.Lock()
+	runner := s.sched.loaded[schedulerModelKey(m)]
+	s.sched.loadedMu.Unlock()
+	require.NotNil(t, runner)
+
+	releaseServerOnce()
+	require.Eventually(t, func() bool {
+		return len(req.successCh) == 1
+	}, cancelTestTimeout, time.Millisecond, "runner was not delivered")
+	waitUnreferenced(t, runner)
+}
