@@ -252,6 +252,13 @@ func (s *Session) validateRun(opts RunOptions) error {
 	if opts.Model == "" {
 		return errors.New("agent session requires a model")
 	}
+	if !s.SupportsImages {
+		for _, msg := range opts.NewMessages {
+			if len(msg.Images) > 0 {
+				return fmt.Errorf("%s does not support attachments", opts.Model)
+			}
+		}
+	}
 	return nil
 }
 
@@ -524,6 +531,15 @@ func (s *Session) ChatRequest(opts RunOptions, messages []api.Message) api.ChatR
 		tools = s.availableTools()
 	}
 	req := buildChatRequest(opts, messages, tools)
+	if !s.SupportsImages {
+		// Leave history intact for saves and for switching back to a vision model.
+		for i, msg := range req.Messages {
+			if len(msg.Images) > 0 {
+				req.Messages[i].Images = nil
+				req.Messages[i].Content = strings.TrimSpace(msg.Content + "\n[Attachments omitted for this text-only model.]")
+			}
+		}
+	}
 	if s.DisableTools {
 		// Text-only templates may discard tool messages. Rewrite only the
 		// request copy so switching back preserves the original exchange.
