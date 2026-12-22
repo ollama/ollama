@@ -11,8 +11,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/ledongthuc/pdf"
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/encoding/unicode/utf32"
 )
 
 // convertBytesToText converts raw file bytes to text based on file extension
@@ -45,21 +47,44 @@ func convertBytesToText(data []byte, filename string) string {
 		return string(data)
 	}
 
-	if bytes.HasPrefix(data, []byte{0xff, 0xfe}) || bytes.HasPrefix(data, []byte{0xfe, 0xff}) {
-		decoder := unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder()
-		if text, err := decoder.Bytes(data); err == nil {
-			return string(text)
-		}
-	}
-
-	// Windows-1252 accepts arbitrary bytes, so limit it to likely text files.
-	if (ext == ".txt" || ext == ".csv") && !bytes.ContainsRune(data, 0) {
-		if text, err := charmap.Windows1252.NewDecoder().Bytes(data); err == nil {
-			return string(text)
+	if ext == ".txt" || ext == ".csv" {
+		if text, ok := decodeTextAttachment(data); ok {
+			return text
 		}
 	}
 
 	return fmt.Sprintf("[Binary file - %d bytes - not valid UTF-8]", len(data))
+}
+
+func decodeTextAttachment(data []byte) (string, bool) {
+	var enc encoding.Encoding
+	// Check UTF-32 first because its little-endian BOM starts with the UTF-16LE BOM.
+	switch {
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe, 0, 0}), bytes.HasPrefix(data, []byte{0, 0, 0xfe, 0xff}):
+		if len(data)%4 != 0 {
+			return "", false
+		}
+		enc = utf32.UTF32(utf32.LittleEndian, utf32.UseBOM)
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe}), bytes.HasPrefix(data, []byte{0xfe, 0xff}):
+		if len(data)%2 != 0 {
+			return "", false
+		}
+		enc = unicode.UTF16(unicode.LittleEndian, unicode.UseBOM)
+	default:
+		enc = charmap.Windows1252
+	}
+
+	text, err := enc.NewDecoder().Bytes(data)
+	if err != nil {
+		return "", false
+	}
+	// Check for binary controls after decoding, since UTF-16 and UTF-32 often contain zero bytes.
+	for _, b := range text {
+		if b == 0x7f || (b < 0x20 && b != '\t' && b != '\n' && b != '\r') {
+			return "", false
+		}
+	}
+	return string(text), true
 }
 
 // extractPDFText extracts text content from PDF bytes
