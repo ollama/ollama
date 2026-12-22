@@ -961,6 +961,9 @@ func readSelectionFromArgs(args map[string]any) (readSelection, error) {
 	if end, ok, err := agent.OptionalIntArg(args, "end"); err != nil {
 		return readSelection{}, err
 	} else if ok {
+		if end < 1 {
+			return readSelection{}, fmt.Errorf("end must be greater than 0")
+		}
 		selection.enabled = true
 		selection.end = end
 	}
