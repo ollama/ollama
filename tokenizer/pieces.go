@@ -31,8 +31,16 @@ type longEntry struct {
 	ids   [9]int32
 }
 
-// The two tables total 4 MiB. Words up to eight bytes use a packed key.
+const shortBits = 18 // hash bits that select a short entry
+
+// The two tables total 16 MiB. Words up to eight bytes use a packed key.
 // Longer words and collisions use the second table, with exact byte checks.
+type pieceTables struct {
+	entries [1 << shortBits]pieceEntry
+	long    [1 << 17]longEntry
+	misfits atomic.Int32 // lookups that found every slot taken
+}
+
 type pieceCache struct {
 	pattern wordPattern
 	spans   bool // cache whole spans between cuts instead of words
@@ -40,8 +48,7 @@ type pieceCache struct {
 	edges   [256][256]byte
 	pairs   [128][128]bpeMerge
 	early   *[128][128]earlyPair
-	entries *[1 << 16]pieceEntry
-	long    *[1 << 15]longEntry
+	tables  atomic.Pointer[pieceTables]
 	seed    maphash.Seed
 }
 
@@ -82,10 +89,9 @@ func (t *Tokenizer) preparePieces() {
 	pc := &pieceCache{
 		pattern: pattern,
 		spans:   spans,
-		entries: new([1 << 16]pieceEntry),
-		long:    new([1 << 15]longEntry),
 		seed:    maphash.MakeSeed(),
 	}
+	pc.tables.Store(new(pieceTables))
 	t.pieces = pc
 	for key := range t.vocab.mergeRules {
 		i, bits := pairHash(key[0], key[1])
@@ -277,9 +283,9 @@ func (c *pieceEntry) appendIDs(ids []int32) []int32 {
 }
 
 func (e *encoder) cacheMiss(s string, key, hash uint64, ids []int32) []int32 {
-	idx := uint16(hash >> 48)
+	idx := hash >> (64 - shortBits)
 	for range 4 {
-		c := &e.pieces.entries[idx]
+		c := &e.tables.entries[idx%(1<<shortBits)]
 		state := c.key.Load()
 		if state == pieceOverflow {
 			return e.cachedPiece(s, ids)
@@ -301,7 +307,7 @@ func (e *encoder) cacheMiss(s string, key, hash uint64, ids []int32) []int32 {
 		if state == key {
 			return c.appendIDs(ids)
 		}
-		idx += uint16(hash>>24) | 1
+		idx += hash>>24 | 1
 	}
 	return e.cachedPiece(s, ids)
 }
@@ -313,7 +319,7 @@ func (e *encoder) word(s string, n int, ids []int32) []int32 {
 		return e.piece(s[:n], ids)
 	}
 	key, hash := shortKey([]byte(s[:8]), n)
-	entry := &e.pieces.entries[hash>>48]
+	entry := &e.tables.entries[hash>>(64-shortBits)]
 	if entry.key.Load() == key {
 		return entry.appendIDs(ids)
 	}
@@ -329,7 +335,7 @@ func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 	// many identifiers share the same initial bucket.
 	step := hash>>32 | 1
 	for range 16 {
-		c := &e.pieces.long[hash%uint64(len(e.pieces.long))]
+		c := &e.tables.long[hash%uint64(len(e.tables.long))]
 		n := c.ready.Load()
 		if n == 0 {
 			old := len(ids)
@@ -345,6 +351,11 @@ func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 			return append(ids, c.ids[:n>>8]...)
 		}
 		hash += step
+	}
+	// Start over once this keeps happening, so new words can be cached again.
+	// Encoders already using the old tables finish with them.
+	if e.tables.misfits.Add(1) == 1<<13 {
+		e.pieces.tables.Store(new(pieceTables))
 	}
 	return e.encodeUncached(s, ids)
 }

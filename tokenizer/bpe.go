@@ -31,8 +31,9 @@ type bpePairHeap []bpePair
 // pieces without sharing mutable state between concurrent Encode calls.
 type encoder struct {
 	*Tokenizer
-	nodes [64]bpeMergeNode
-	pairs [64]bpePair
+	tables *pieceTables
+	nodes  [64]bpeMergeNode
+	pairs  [64]bpePair
 }
 
 // Most pieces fit in encoder. Longer identifiers and unsplit runs can

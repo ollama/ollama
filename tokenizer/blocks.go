@@ -113,6 +113,7 @@ const wordStride = 56
 
 func (e *encoder) words(s string, ids []int32) []int32 {
 	pc := e.pieces
+	e.tables = pc.tables.Load()
 	if pc.spans {
 		return e.spans(s, ids)
 	}
@@ -128,7 +129,7 @@ func (e *encoder) words(s string, ids []int32) []int32 {
 	}
 
 	raw := []byte(s)
-	entries := pc.entries
+	entries := &e.tables.entries
 	var blocks [8]wordMasks
 	start, base := 0, 0
 	for len(s)-base >= 64 {
@@ -165,7 +166,7 @@ func (e *encoder) words(s string, ids []int32) []int32 {
 				n := end - start
 				if n <= 8 && start+8 <= len(raw) {
 					key, hash := shortKey(raw[start:start+8], n)
-					entry := &entries[hash>>48]
+					entry := &entries[hash>>(64-shortBits)]
 					if entry.key.Load() == key {
 						ids = entry.appendIDs(ids)
 					} else {

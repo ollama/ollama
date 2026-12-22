@@ -157,19 +157,28 @@ func TestPieceCacheFull(t *testing.T) {
 	tok := loadLlama32FromGGMLFixture(t)
 	ref := *tok
 	ref.pieces = nil
-	text := strings.Repeat(" Go foo\x00bar highCardinalityIdentifiers\r\n", 160)
+	text := strings.Repeat(" Go foo\x00bar highCardinalityIdentifiers\r\n", 400)
 	want := ref.Encode(text, false)
 	// A concurrent write or a hash collision can occupy every probe.
 	// A cache hit always needs the exact key, even for zero bytes.
-	pc := tok.pieces
-	for i := range pc.entries {
-		pc.entries[i].key.Store(pieceWriting)
+	full := tok.pieces.tables.Load()
+	for i := range full.entries {
+		full.entries[i].key.Store(pieceWriting)
 	}
-	for i := range pc.long {
-		pc.long[i].ready.Store(pieceWriting)
+	for i := range full.long {
+		full.long[i].ready.Store(pieceWriting)
 	}
-	if got := tok.Encode(text, false); !slices.Equal(got, want) {
-		t.Fatal("unavailable cache slots changed token IDs")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if got := tok.Encode(text, false); !slices.Equal(got, want) {
+				t.Error("unavailable cache slots changed token IDs")
+			}
+		})
+	}
+	wg.Wait()
+	if tok.pieces.tables.Load() == full {
+		t.Fatal("full cache did not start over")
 	}
 }
 
@@ -247,15 +256,15 @@ func TestShortPieceOverflow(t *testing.T) {
 		v.byteIDs[i] = int32(i)
 	}
 	tok := pieceTokenizer(v, qwenWords)
-	pc := tok.pieces
 	const word = "abcdefgh"
 	for range 3 {
 		if got := tok.encodePieces(encodeInput{text: word}, nil); !slices.Equal(got, []int32(word)) {
 			t.Fatalf("got IDs %v for %q", got, word)
 		}
 	}
-	for i := range pc.long {
-		if pc.long[i].ready.Load() != 0 {
+	long := &tok.pieces.tables.Load().long
+	for i := range long {
+		if long[i].ready.Load() != 0 {
 			return
 		}
 	}
