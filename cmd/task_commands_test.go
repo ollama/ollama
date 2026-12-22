@@ -945,3 +945,61 @@ func TestTaskRemoteManifestLookup(t *testing.T) {
 		t.Fatal("remote alias available with cloud disabled")
 	}
 }
+
+func TestTaskSwitchToTextModelPreservesAttachments(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/show":
+			var req api.ShowRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			caps := []model.Capability{model.CapabilityCompletion, model.CapabilityTools}
+			if req.Model == "vision" {
+				caps = append(caps, model.CapabilityVision)
+			}
+			json.NewEncoder(w).Encode(api.ShowResponse{Capabilities: caps})
+		case "/api/ps":
+			json.NewEncoder(w).Encode(api.ProcessResponse{})
+		case "/api/chat":
+			var req api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			if req.Model != "text" || !strings.Contains(req.Messages[1].Content, "Earlier question") || !strings.Contains(req.Messages[1].Content, "omitted") {
+				t.Errorf("missing history in %q request", req.Model)
+			}
+			for _, m := range req.Messages {
+				if len(m.Images) > 0 {
+					t.Errorf("sent %s attachment to text model", m.Role)
+				}
+			}
+			json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "answer"}})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	s := taskSession{client: api.NewClient(u, server.Client()), info: &api.ShowResponse{}, dir: t.TempDir()}
+	images := []api.ImageData{[]byte("image")}
+	s.conversation.load([]api.Message{{Role: "user", Content: "Earlier question", Images: images}, {Role: "assistant", Content: "answer"}})
+	reply, err := executeTask(t.Context(), &s, "/model text")
+	if err != nil || !strings.Contains(reply.Text, "without attachments") {
+		t.Fatalf("switch: %q, %v", reply.Text, err)
+	}
+	if _, err := executeTask(t.Context(), &s, "next"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.execute(t.Context(), chatui.Input{Text: "draft", Images: images}, agent.EventSinkFunc(nil), nil); err == nil {
+		t.Fatal("accepted a new attachment on a text model")
+	}
+	if _, err := executeTask(t.Context(), &s, "/model vision"); err != nil {
+		t.Fatal(err)
+	}
+	req, err := s.promptRequest()
+	if err != nil || len(req.Messages[1].Images) != 1 || req.Messages[1].Content != "Earlier question" || len(s.conversation.saved[0].Images) != 1 {
+		t.Fatalf("lost original attachment on return to vision: %v", err)
+	}
+}

@@ -163,6 +163,9 @@ func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply 
 	} else {
 		reply.Text = "Switched to " + t.modelLabel()
 	}
+	if !t.opts.MultiModal && slices.ContainsFunc(t.conversation.prompt, func(m api.Message) bool { return len(m.Images) > 0 }) {
+		reply.Text += "\nThis model will receive the conversation without attachments."
+	}
 	if movingToCloud && len(t.conversation.prompt) > 0 {
 		reply.Text += "\nYour next message sends this conversation to Ollama Cloud."
 	}

@@ -1685,7 +1685,8 @@ func TestSessionPreflightIgnoresRawImageBytes(t *testing.T) {
 		}},
 	}
 	session := &Session{
-		Client: client,
+		SupportsImages: true,
+		Client:         client,
 		Compactor: &SimpleCompactor{Client: nil, Options: CompactionOptions{
 			ContextWindowTokens: 128,
 		}},
