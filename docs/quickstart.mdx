@@ -2,7 +2,7 @@
 title: Quickstart
 ---
 
-Use Ollama in [desktop apps](#connect-a-desktop-app) and [coding agents](#use-a-coding-agent), or [build an application](#build-an-application) with an API key.
+Use Ollama in [desktop apps](#connect-a-desktop-app) and [coding agents](#use-a-coding-agent), or [build an application](#build-an-application).
 
 ## Get started
 
@@ -69,13 +69,13 @@ For more tools, see [Integrations](/integrations). To connect an agent directly 
 
 ## Build an application
 
-Use cloud models with an API key, or run models locally without one. Cloud requests do not require an Ollama installation.
+Connect to your local Ollama server to run local models or to use [cloud models after signing in](/api/authentication#signing-in). To call cloud models directly at `https://ollama.com`, use an API key. You can call the hosted API without installing Ollama.
 
 ### 1. Create an API key
 
-For local models, skip this step and select **Local** under [Send a request](#2-send-a-request).
+If your application connects to your local Ollama server, skip this step and select **Local Ollama server** under [Send a request](#2-send-a-request).
 
-For cloud models, sign in or create an account, then create an [API key](https://ollama.com/settings/keys).
+For direct requests to `https://ollama.com`, sign in or create an account, then create an [API key](https://ollama.com/settings/keys).
 
 Set your key in the terminal:
 
@@ -98,7 +98,7 @@ Keep your key on your application's server, outside browser code and source cont
 Make your first request to Ollama
 
 <Tabs>
-  <Tab title="Cloud">
+  <Tab title="Direct API">
 
 These examples use the `gemma4:31b` [cloud model](https://ollama.com/search?c=cloud).
 
@@ -188,9 +188,11 @@ Read text blocks from `content`. Direct cloud requests use bearer authentication
 OpenAI and Anthropic compatibility each cover a subset of the original API. See [Cloud](/cloud) for models and usage limits.
 
   </Tab>
-  <Tab title="Local">
+  <Tab title="Local Ollama server">
 
-Run [Gemma 4 E2B](https://ollama.com/library/gemma4:e2b) on your computer. No API key required.
+Send requests to your local server without an API key. For inference in Ollama's cloud, [sign in](/api/authentication#signing-in) and use a `:cloud` model name such as `gemma4:cloud` in the requests below.
+
+The examples use [Gemma 4 E2B](https://ollama.com/library/gemma4:e2b) for inference on your computer.
 
 <Note>
 The model download is about 7.2 GB. We recommend 8 GB of available VRAM, or unified memory on a Mac. Larger context windows need more memory. With less VRAM, Ollama can use system RAM, but responses may be slower.

@@ -56,6 +56,7 @@ func qsaBlockList(tc qsaBlockCase, topK int) (blocks, ends *Array) {
 }
 
 func TestIndexedBlockAttentionMmaMatchesReference(t *testing.T) {
+	skipHeavy(t)
 	for _, tc := range []qsaBlockCase{
 		{name: "prefill full", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1},
 		{name: "prefill ordered", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, ordered: true},

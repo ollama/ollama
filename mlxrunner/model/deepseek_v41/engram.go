@@ -57,7 +57,7 @@ func (e *engramLayer) forward(streams *mlx.Array, rowIDs []int64, tokenMask *mlx
 // the previous three IDs cross to the host on each decode step.
 func (m *Model) hashCurrentTokens(b *batch.Batch, state cache.Layer) map[int][]int64 {
 	batchSize, length := b.InputIDs.Dim(0), b.InputIDs.Dim(1)
-	ids := mlx.Contiguous(b.InputIDs.AsType(mlx.DTypeInt32), false).Ints()
+	ids := b.InputIDs.AsType(mlx.DTypeInt32).Ints()
 	var valid []bool
 	if len(b.Media) != 0 {
 		positions := imagePositions(b)
@@ -94,7 +94,7 @@ func (m *Model) hashCurrentTokens(b *batch.Batch, state cache.Layer) map[int][]i
 			}
 			start := max(previous.Dim(2)-len(hasher.history), 0)
 			tail := previous.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, previous.Dim(2)), mlx.Slice())
-			history := mlx.Contiguous(tail.AsType(mlx.DTypeInt32), false).Ints()
+			history := tail.AsType(mlx.DTypeInt32).Ints()
 			for i := range history {
 				id := history[len(history)-1-i]
 				if id < 0 {

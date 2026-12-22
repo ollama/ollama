@@ -160,6 +160,7 @@ func TestQuantizedBatchDeltaRejectsInvalidComparisons(t *testing.T) {
 }
 
 func TestDraftQuantizedBatchContexts(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	// The FP32 reference requires full-precision matmuls across batch shapes.
 	t.Setenv("MLX_ENABLE_TF32", "0")
 	for _, plain := range []bool{true, false} {

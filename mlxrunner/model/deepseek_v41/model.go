@@ -119,24 +119,24 @@ func NewModel(root *model.Root) (*Model, error) {
 func (m *Model) SkippedTensorNames() []string { return m.Skipped }
 
 // HostBackedTensorNames reports the engram tensors the loader keeps off GPU.
-func HostBackedTensorNames(root *model.Root) ([]string, error) {
+func HostBackedTensorNames(root *model.Root) ([]string, uint64, error) {
 	configJSON, err := root.Manifest.ReadConfig("config.json")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	cfg, err := parseConfig(configJSON)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if _, err := root.Manifest.ReadConfig("engram_metadata.json"); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	tables, names, err := openHostEngramTables(root, &cfg)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer closeHostEngramTables(tables)
-	return names, nil
+	return names, 0, nil
 }
 
 func openHostEngramTables(root *model.Root, cfg *Config) (_ map[int]*hostEngramTable, _ []string, err error) {
@@ -286,9 +286,7 @@ func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 
 func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 
-// Large-context candidate selection is implemented, but the full model has
-// only been validated within this provisional limit.
-func (m *Model) MaxContextLength() int { return min(m.Config.MaxPositionEmbeddings, 32768) }
+func (m *Model) MaxContextLength() int { return m.Config.MaxPositionEmbeddings }
 
 // makeProjection reads the runner's normalized _scale companion and rejects
 // any quantization other than the published exact MXFP8 layout.

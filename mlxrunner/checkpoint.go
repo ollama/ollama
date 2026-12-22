@@ -48,19 +48,24 @@ type savedCheckpoint struct {
 	file     *mlx.TensorFile
 	record   checkpointRecord
 	used     time.Time
-	touched  time.Time
 	pins     int
 	size     int64
 	metadata int
 }
 
-func (s *savedCheckpoint) touch() {
-	s.used = time.Now()
-	if s.used.Sub(s.touched) >= checkpointTouchInterval {
-		if err := os.Chtimes(s.file.Path(), s.used, s.used); err == nil {
-			s.touched = s.used
-		}
+// touch also protects a resident cache hit from racing disk expiration.
+func (s *savedCheckpoint) touch() bool {
+	lease, err := lockCheckpoint(s.file.Path(), false)
+	if err != nil || lease == nil {
+		return false
 	}
+	defer lease.Close()
+	now := time.Now()
+	if err := os.Chtimes(lease.Name(), now, now); err != nil {
+		return false
+	}
+	s.used = now
+	return true
 }
 
 // checkpointCache owns only disk metadata. Request slots keep their existing
@@ -72,7 +77,6 @@ type checkpointCache struct {
 	saved    []*savedCheckpoint
 	bytes    int64
 	metadata int
-	limit    int64
 	ready    chan struct{}
 	job      *checkpointWrite
 }
@@ -83,11 +87,7 @@ func openCheckpointCache(ctx context.Context, store *cacheDiskStore, identity st
 		return nil, err
 	}
 	defer guard.Close()
-	limit := checkpointInitialLimit
-	if store.limit > 0 {
-		limit = min(limit, store.limit)
-	}
-	d := &checkpointCache{store: store, identity: identity, limit: limit, ready: ready}
+	d := &checkpointCache{store: store, identity: identity, ready: ready}
 	entries, err := os.ReadDir(store.dir)
 	if err != nil {
 		return nil, err
@@ -114,7 +114,7 @@ func openCheckpointCache(ctx context.Context, store *cacheDiskStore, identity st
 		path := filepath.Join(store.dir, entry.name)
 		file, metadata, err := mlx.OpenTensorFile(path)
 		if err != nil {
-			_ = os.Remove(path)
+			_ = removeCacheCheckpoint(path, entry.info.ModTime())
 			continue
 		}
 		var record checkpointRecord
@@ -124,19 +124,17 @@ func openCheckpointCache(ctx context.Context, store *cacheDiskStore, identity st
 		}
 		if err != nil {
 			file.Close()
-			_ = os.Remove(path)
+			_ = removeCacheCheckpoint(path, entry.info.ModTime())
 			continue
 		}
 		metadataBytes += len(metadata)
 		if len(d.saved) >= maxCheckpointFiles || metadataBytes > maxCheckpointMetadata {
 			file.Close()
-			_ = os.Remove(path)
 			continue
 		}
 		d.saved = append(d.saved, &savedCheckpoint{file: file, record: record, used: entry.info.ModTime(), size: entry.info.Size(), metadata: len(metadata)})
 		d.bytes += entry.info.Size()
 		d.metadata += len(metadata)
-		d.grow(file.Size())
 	}
 	return d, nil
 }
@@ -212,37 +210,32 @@ func (r checkpointRecord) validate(identity string, caches []cache.Cache, size i
 	return nil
 }
 
-// grow expands the initial 1 GiB allowance to hold roughly four conversations
-// with separate prompt and reply checkpoints. The shared disk quota still caps it.
-func (d *checkpointCache) grow(size int64) {
-	if size > 0 && size <= math.MaxInt64/checkpointSizeMultiple {
-		d.limit = max(d.limit, checkpointSizeMultiple*size)
-		if d.store.limit > 0 {
-			d.limit = min(d.limit, d.store.limit)
-		}
+// trim bounds this runner's metadata index. Disk eviction belongs to the shared
+// store; a peer may still be using a checkpoint absent from this local index.
+func (d *checkpointCache) trim() bool {
+	fits := func() bool {
+		return len(d.saved) < maxCheckpointFiles && d.metadata <= maxCheckpointMetadata-mlx.TensorFileMetadataLimit
 	}
-}
-
-// trim removes whole old checkpoints. A restore in this runner pins its file
-// across scheduler rounds. A peer deleting a file is treated as an ordinary
-// cache miss; partial state is never used for generation.
-func (d *checkpointCache) trim(extra int64) bool {
 	slices.SortStableFunc(d.saved, func(a, b *savedCheckpoint) int { return a.used.Compare(b.used) })
 	for _, s := range slices.Clone(d.saved) {
-		if d.bytes <= d.limit-extra && len(d.saved) < maxCheckpointFiles && d.metadata <= maxCheckpointMetadata-mlx.TensorFileMetadataLimit {
+		if fits() {
 			return true
 		}
 		if s.pins == 0 {
-			d.remove(s)
+			d.forget(s)
 		}
 	}
-	return d.bytes <= d.limit-extra && len(d.saved) < maxCheckpointFiles && d.metadata <= maxCheckpointMetadata-mlx.TensorFileMetadataLimit
+	return fits()
 }
 
 func (d *checkpointCache) remove(s *savedCheckpoint) {
-	if err := os.Remove(s.file.Path()); err != nil && !os.IsNotExist(err) {
-		return // Windows readers can defer deletion; keep it charged.
+	if !removeCacheCheckpoint(s.file.Path(), time.Time{}) {
+		return // An active restore can defer deletion.
 	}
+	d.forget(s)
+}
+
+func (d *checkpointCache) forget(s *savedCheckpoint) {
 	s.file.Close()
 	if i := slices.Index(d.saved, s); i >= 0 {
 		d.bytes -= s.size
@@ -346,6 +339,7 @@ type checkpointWrite struct {
 // File operations return resources and publication results to the scheduler.
 // Only the scheduler updates the job's progress and checkpoint record.
 type checkpointIOResult struct {
+	missing     []string
 	file        *mlx.TensorFile
 	reservation *cacheReservation
 	metadata    int // metadata bytes, only after successful publication
@@ -382,9 +376,8 @@ func (d *checkpointCache) start(c *prefixCache, node *trieNode, media []checkpoi
 			record.Layers[i].Kind = fmt.Sprintf("%T", c.caches[i])
 		}
 	}
-	d.grow(bytes)
-	if bytes > d.limit || !d.trim(bytes) {
-		return fmt.Errorf("checkpoint exceeds model disk allowance")
+	if !d.trim() {
+		return fmt.Errorf("checkpoint index is full")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &checkpointWrite{cache: c, node: node, epoch: c.epoch, record: record, ctx: ctx, cancel: cancel, started: time.Now()}
@@ -395,11 +388,21 @@ func (d *checkpointCache) start(c *prefixCache, node *trieNode, media []checkpoi
 		}
 	}
 	d.job = j
+	paths := make([]string, len(d.saved))
+	for i, saved := range d.saved {
+		paths[i] = saved.file.Path()
+	}
 	d.io(func() checkpointIOResult {
 		var result checkpointIOResult
 		result.file, result.err = mlx.NewTensorFile(d.store.dir)
 		if result.err == nil {
 			result.reservation, result.err = d.store.reserveWrite(ctx, result.file.Path(), bytes)
+		}
+		// Shared-budget eviction can remove entries from this runner's index.
+		for _, path := range paths {
+			if _, err := os.Stat(path); os.IsNotExist(err) {
+				result.missing = append(result.missing, path)
+			}
 		}
 		return result
 	})
@@ -450,6 +453,13 @@ func (d *checkpointCache) step() (bool, error) {
 	if j.done != nil {
 		select {
 		case result := <-j.done:
+			if len(result.missing) > 0 {
+				for _, saved := range slices.Clone(d.saved) {
+					if saved.pins == 0 && slices.Contains(result.missing, saved.file.Path()) {
+						d.forget(saved)
+					}
+				}
+			}
 			if err := j.completeIO(result); err != nil {
 				d.abort()
 				return true, err
@@ -589,6 +599,7 @@ func (d *checkpointCache) close() {
 }
 
 type checkpointRestore struct {
+	lease   *os.File
 	store   *checkpointCache
 	saved   *savedCheckpoint
 	cache   *prefixCache
@@ -641,10 +652,17 @@ func (d *checkpointCache) restore(c *prefixCache, inputs []int32, items []mediaI
 	if best == nil {
 		return nil
 	}
+	lease, err := lockCheckpoint(best.file.Path(), false)
+	if err != nil || lease == nil {
+		if os.IsNotExist(err) {
+			d.remove(best)
+		}
+		return nil
+	}
 	c.ensureRoot()
 	best.pins++
 	logutil.Trace("KV disk lookup", "hit", true, "tokens", len(best.record.Keys), "bytes", best.size, "resident", resident)
-	return &checkpointRestore{store: d, saved: best, cache: c, started: time.Now()}
+	return &checkpointRestore{lease: lease, store: d, saved: best, cache: c, started: time.Now()}
 }
 
 func (r checkpointRecord) matchesNode(node *trieNode) bool {
@@ -776,6 +794,10 @@ func (p *checkpointRestore) fail(err error) {
 func (p *checkpointRestore) close(success bool) {
 	if p == nil || p.saved == nil {
 		return
+	}
+	if p.lease != nil {
+		p.lease.Close()
+		p.lease = nil
 	}
 	p.saved.pins--
 	if !success {

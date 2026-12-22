@@ -26,8 +26,9 @@ func TestClampUtilizationMin(t *testing.T) {
 		done <- r
 	}()
 	r := <-done
+	// Seccomp profiles and sandboxes may block sched_getattr.
 	if r.get != nil {
-		t.Fatalf("sched_getattr: %v", r.get)
+		t.Skipf("sched_getattr unavailable: %v", r.get)
 	}
 	if r.set != nil {
 		t.Skipf("utilization clamping unavailable: %v", r.set)

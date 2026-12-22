@@ -1,18 +1,17 @@
 package mlxthread
 
 import (
+	"errors"
 	"runtime"
 	"testing"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 func TestRaiseQoSWindows(t *testing.T) {
 	type result struct {
-		priority             uintptr
-		state                threadPowerThrottlingState
-		throttling, readable bool
+		priority   uintptr
+		throttling error
 	}
 	done := make(chan result)
 	go func() {
@@ -22,26 +21,23 @@ func TestRaiseQoSWindows(t *testing.T) {
 		thread := windows.CurrentThread()
 		var r result
 		r.priority, _, _ = kernel32.NewProc("GetThreadPriority").Call(uintptr(thread))
-		get := kernel32.NewProc("GetThreadInformation")
-		if r.throttling = get.Find() == nil && procSetThreadInformation.Find() == nil; r.throttling {
-			// The query fails unless the caller names the struct version.
-			r.state.Version = threadPowerThrottlingCurrentVersion
-			ok, _, _ := get.Call(uintptr(thread), threadPowerThrottling, uintptr(unsafe.Pointer(&r.state)), unsafe.Sizeof(r.state))
-			r.readable = ok != 0
-		}
+		// The setting can't be read back, so check that the call succeeded.
+		r.throttling = disablePowerThrottling(thread)
 		done <- r
 	}()
 	r := <-done
 	if int32(r.priority) != threadPriorityAboveNormal {
 		t.Errorf("thread priority %d, want %d", int32(r.priority), threadPriorityAboveNormal)
 	}
-	if !r.throttling {
-		t.Skip("thread power throttling unavailable")
-	}
-	if !r.readable {
-		t.Fatal("GetThreadInformation(ThreadPowerThrottling) failed")
-	}
-	if r.state.ControlMask&threadPowerThrottlingExecutionSpeed == 0 || r.state.StateMask&threadPowerThrottlingExecutionSpeed != 0 {
-		t.Errorf("power throttling state %+v, want execution speed controlled and off", r.state)
+	var missing *windows.DLLError
+	switch {
+	case r.throttling == nil:
+	case errors.As(r.throttling, &missing):
+		t.Skipf("SetThreadInformation unavailable: %v", r.throttling)
+	case errors.Is(r.throttling, windows.ERROR_INVALID_PARAMETER):
+		// How Windows rejects an unknown information class.
+		t.Skipf("thread power throttling unavailable: %v", r.throttling)
+	default:
+		t.Errorf("SetThreadInformation(ThreadPowerThrottling): %v", r.throttling)
 	}
 }

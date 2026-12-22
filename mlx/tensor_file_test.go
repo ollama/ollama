@@ -54,6 +54,25 @@ func TestTensorFileMapping(t *testing.T) {
 }
 
 func TestTensorFilePublication(t *testing.T) {
+	t.Run("write error", func(t *testing.T) {
+		f, err := NewTensorFile(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := f.file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Seal([]byte("checkpoint")); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("seal after write failure: %v", err)
+		}
+		if err := f.Publish(); err == nil {
+			t.Fatal("published a checkpoint after write failure")
+		}
+		if _, err := os.Stat(f.Path() + ".kv"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed checkpoint is visible: %v", err)
+		}
+	})
 	for _, publish := range []bool{false, true} {
 		name := "abandon"
 		if publish {

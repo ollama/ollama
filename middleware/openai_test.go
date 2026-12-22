@@ -957,6 +957,21 @@ func TestChatMiddleware(t *testing.T) {
 			},
 		},
 		{
+			name: "max completion tokens takes precedence",
+			body: `{
+				"model": "test-model",
+				"messages": [{"role": "user", "content": "Hello"}],
+				"max_tokens": 999,
+				"max_completion_tokens": 1
+			}`,
+			req: api.ChatRequest{
+				Model:    "test-model",
+				Messages: []api.Message{{Role: "user", Content: "Hello"}},
+				Options:  map[string]any{"num_predict": 1.0},
+				Stream:   &False,
+			},
+		},
+		{
 			name: "chat handler with streaming usage",
 			body: `{
 				"model": "test-model",
@@ -1382,6 +1397,68 @@ func TestChatMiddleware(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.err, errResp); diff != "" {
 				t.Fatalf("errors did not match for %s:\n%s", tc.name, diff)
+			}
+		})
+	}
+}
+
+func TestChatMiddlewareToolCallArguments(t *testing.T) {
+	var captured api.ChatRequest
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/v1/chat/completions", ChatMiddleware(), captureRequestMiddleware(&captured), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	for _, tc := range []struct {
+		name          string
+		function      string
+		wantArguments string
+	}{
+		{name: "empty string", function: `{"name":"list_items","arguments":""}`, wantArguments: "{}"},
+		{name: "whitespace", function: `{"name":"list_items","arguments":" \t\n"}`, wantArguments: "{}"},
+		{name: "object", function: `{"name":"list_items","arguments":"{\"limit\":2}"}`, wantArguments: `{"limit":2}`},
+		{name: "missing arguments", function: `{"name":"list_items"}`},
+		{name: "null arguments", function: `{"name":"list_items","arguments":null}`},
+		{name: "null function", function: `null`},
+		{name: "missing function"},
+		{name: "malformed arguments", function: `{"name":"list_items","arguments":"{"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captured = api.ChatRequest{}
+			toolCall := `"id":"call_1","type":"function"`
+			if tc.function != "" {
+				toolCall += `,"function":` + tc.function
+			}
+			body := `{"model":"test-model","messages":[
+				{"role":"user","content":"List my items"},
+				{"role":"assistant","content":null,"tool_calls":[{` + toolCall + `}]},
+				{"role":"tool","tool_call_id":"call_1","content":"[]"}
+			]}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			resp := httptest.NewRecorder()
+			router.ServeHTTP(resp, req)
+
+			if tc.wantArguments == "" {
+				if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), `"message":"invalid tool call arguments"`) {
+					t.Fatalf("expected invalid tool call arguments (400), got %d: %s", resp.Code, resp.Body.String())
+				}
+				return
+			}
+			if resp.Code != http.StatusOK {
+				t.Fatalf("expected status 200, got %d: %s", resp.Code, resp.Body.String())
+			}
+			if len(captured.Messages) != 3 || len(captured.Messages[1].ToolCalls) != 1 {
+				t.Fatalf("expected a replayed tool call, got %+v", captured.Messages)
+			}
+			call := captured.Messages[1].ToolCalls[0]
+			if call.ID != "call_1" || call.Function.Name != "list_items" || call.Function.Arguments.String() != tc.wantArguments {
+				t.Fatalf("unexpected tool call: %+v", call)
+			}
+			result := captured.Messages[2]
+			if result.ToolCallID != call.ID || result.ToolName != call.Function.Name {
+				t.Fatalf("tool result did not match its call: %+v", result)
 			}
 		})
 	}

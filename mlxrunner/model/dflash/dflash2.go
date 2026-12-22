@@ -234,6 +234,12 @@ func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scor
 	return mlx.Concatenate(path, 1), ids, mlx.Concatenate(rows, 1)
 }
 
+// SelectBatch selects for several requests' blocks at once. Select already
+// keeps rows independent; choose receives each request's rows contiguously.
+func (m *model2) SelectBatch(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+	return m.Select(hidden, logits, anchor, choose)
+}
+
 // softcap is cap*tanh(x/cap).
 func softcap(x *mlx.Array, cap float32) *mlx.Array {
 	return mlx.MulScalar(mlx.DivScalar(x, cap).Tanh(), cap)

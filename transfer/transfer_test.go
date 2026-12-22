@@ -994,7 +994,7 @@ func TestUploadParallelism(t *testing.T) {
 		blobs[i], _ = createTestBlob(t, clientDir, 1024+i*100)
 	}
 
-	var activeRequests atomic.Int32
+	var activeUploads atomic.Int32
 	var maxConcurrent atomic.Int32
 	var uploadedBlobs sync.Map
 	var uploadID atomic.Int32
@@ -1002,17 +1002,6 @@ func TestUploadParallelism(t *testing.T) {
 
 	var serverURL string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		current := activeRequests.Add(1)
-		defer activeRequests.Add(-1)
-
-		// Track max concurrent
-		for {
-			old := maxConcurrent.Load()
-			if current <= old || maxConcurrent.CompareAndSwap(old, current) {
-				break
-			}
-		}
-
 		switch r.Method {
 		case http.MethodHead:
 			http.NotFound(w, r)
@@ -1023,6 +1012,15 @@ func TestUploadParallelism(t *testing.T) {
 			w.WriteHeader(http.StatusAccepted)
 
 		case http.MethodPatch:
+			// Count requests carrying blob data, not the upload setup or commit.
+			current := activeUploads.Add(1)
+			defer activeUploads.Add(-1)
+			for {
+				old := maxConcurrent.Load()
+				if current <= old || maxConcurrent.CompareAndSwap(old, current) {
+					break
+				}
+			}
 			time.Sleep(50 * time.Millisecond) // simulate upload time on body chunk
 			session.recordPatch(w, r)
 
@@ -1040,10 +1038,11 @@ func TestUploadParallelism(t *testing.T) {
 
 	start := time.Now()
 	err := Upload(context.Background(), UploadOptions{
-		Blobs:       blobs,
-		BaseURL:     server.URL,
-		SrcDir:      clientDir,
-		Concurrency: 4,
+		Blobs:           blobs,
+		BaseURL:         server.URL,
+		SrcDir:          clientDir,
+		Concurrency:     4,
+		BodyConcurrency: 4,
 	})
 	elapsed := time.Since(start)
 
@@ -1059,10 +1058,10 @@ func TestUploadParallelism(t *testing.T) {
 	}
 
 	if maxConcurrent.Load() < 2 {
-		t.Errorf("Max concurrent requests was %d, expected at least 2", maxConcurrent.Load())
+		t.Errorf("Max concurrent upload body requests was %d, expected at least 2", maxConcurrent.Load())
 	}
 
-	t.Logf("Uploaded %d blobs in %v with max %d concurrent requests", numBlobs, elapsed, maxConcurrent.Load())
+	t.Logf("Uploaded %d blobs in %v with max %d concurrent upload body requests", numBlobs, elapsed, maxConcurrent.Load())
 }
 
 // ==================== Stall Detection Test ====================

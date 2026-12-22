@@ -95,6 +95,7 @@ func requireTwoStageHeadMatches(t *mlxtest.T, name string, m *targetModel, hidde
 // where MLX takes its serving routes (on M5, BF16 activations for 16 padded
 // rows and 8-bit activations for 32).
 func TestTwoStageHeadMatchesBF16Head(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
 		rng := rand.New(rand.NewPCG(101, 103))

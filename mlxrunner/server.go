@@ -65,12 +65,18 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			return fmt.Errorf("MLX not available: %w", err)
 		}
 
-		if mlx.GPUIsAvailable() {
-			if mlx.CUDAIsAvailable() {
-				if err := mlx.CheckCUDADeviceSupport(); err != nil {
-					return fmt.Errorf("MLX CUDA initialization failed: %w", err)
-				}
+		gpu := mlx.GPUIsAvailable()
+		if mlx.CUDAIsAvailable() {
+			// Even the CPU path in a CUDA build uses CUDA managed memory.
+			if !gpu {
+				return errors.New("MLX CUDA initialization failed: no CUDA device available. Check the NVIDIA GPU and driver")
 			}
+			if err := mlx.CheckCUDADeviceSupport(); err != nil {
+				return fmt.Errorf("MLX CUDA initialization failed: %w", err)
+			}
+		}
+
+		if gpu {
 			mlx.SetDefaultDeviceGPU()
 			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "gpu")
 		} else {
@@ -238,26 +244,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 		}
 	})
 
-	mux.HandleFunc("POST /v1/tokenize", func(w http.ResponseWriter, r *http.Request) {
-		if runner.Tokenizer == nil {
-			http.Error(w, "this model does not support text tokenization", http.StatusBadRequest)
-			return
-		}
-		var b bytes.Buffer
-		if _, err := io.Copy(&b, r.Body); err != nil {
-			slog.Error("Failed to read request body", "error", err)
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
-		}
-
-		tokens := runner.Tokenizer.Encode(b.String(), runner.Tokenizer.AddBOS())
-
-		if err := json.NewEncoder(w).Encode(tokens); err != nil {
-			slog.Error("Failed to encode response", "error", err)
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
-		}
-	})
+	mux.HandleFunc("POST /v1/tokenize", runner.handleTokenize)
 
 	mux.HandleFunc("POST /v1/detokenize", func(w http.ResponseWriter, r *http.Request) {
 		if runner.Tokenizer == nil {
@@ -331,3 +318,34 @@ func (w *statusRecorder) FlushError() error {
 }
 
 func (w *statusRecorder) Flush() { _ = w.FlushError() }
+
+// handleTokenize tokenizes a plain text body, or a JSON tokenizeRequest.
+func (r *Runner) handleTokenize(w http.ResponseWriter, req *http.Request) {
+	if r.Tokenizer == nil {
+		http.Error(w, "this model does not support text tokenization", http.StatusBadRequest)
+		return
+	}
+	var b bytes.Buffer
+	if _, err := io.Copy(&b, req.Body); err != nil {
+		slog.Error("Failed to read request body", "error", err)
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+
+	var tokens []int32
+	if req.Header.Get("Content-Type") == "application/json" {
+		var body tokenizeRequest
+		if err := json.Unmarshal(b.Bytes(), &body); err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		tokens = newPromptText(body.Prompt, body.Segments).encode(r.Tokenizer, 0, len(body.Prompt), r.Tokenizer.AddBOS())
+	} else {
+		tokens = r.Tokenizer.Encode(b.String(), r.Tokenizer.AddBOS())
+	}
+
+	if err := json.NewEncoder(w).Encode(tokens); err != nil {
+		slog.Error("Failed to encode response", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}
+}

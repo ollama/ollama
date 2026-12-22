@@ -42,6 +42,23 @@ func (r GatedDeltaReplay) Replay(prefixes []int32) *mlx.Array {
 		}
 		lengths[i] = min(n, r.ValidLengths[i])
 	}
+	if B == 1 && int(lengths[0]) < L {
+		// A single row replays its own leading rows without a padding mask:
+		// the scan over the first rows is the same scan the masked run
+		// performs, its padded rows being identity steps, and slicing the
+		// rows costs no kernels.
+		n := int(lengths[0])
+		packed := mlx.SliceStartStop(r.Packed,
+			[]int32{0, 0, 0}, []int32{int32(B), int32(n), int32(r.Packed.Dim(2))})
+		ba := mlx.SliceStartStop(r.BA,
+			[]int32{0, 0, 0}, []int32{int32(B), int32(n), int32(r.BA.Dim(2))})
+		run := mlx.GatedDelta
+		if r.PreciseDecay {
+			run = mlx.GatedDeltaPrecise
+		}
+		_, state, _ := run(packed, ba, r.DtBias, r.AExp, r.Prior, nil, false)
+		return state
+	}
 	mask := paddingMask(&batch.Batch{SeqQueryLens: lengths}, int32(L))
 	_, state := r.run(mask)
 	return state

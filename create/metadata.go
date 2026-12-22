@@ -14,6 +14,15 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+// ValidateDecisionOverrides protects the Nemotron scoring route when deriving
+// a tag with FROM, where the original architecture metadata is unavailable.
+func ValidateDecisionOverrides(sourceRenderer, renderer, parser string) error {
+	if sourceRenderer == "nemotron-decision" && (renderer != sourceRenderer || parser != "") {
+		return fmt.Errorf("Nemotron decision models require renderer %q and no parser", sourceRenderer)
+	}
+	return nil
+}
+
 // inferSafetensorsConfig derives the manifest config shared by local and
 // server-side safetensors imports. Explicit parser and renderer values take
 // precedence when compatible with the source model's scoring format.
@@ -33,7 +42,8 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 		return model.ConfigV2{}, err
 	}
 
-	var parserName, rendererName, sourceDecisionRenderer string
+	config := model.ConfigV2{ModelFormat: "safetensors"}
+	var parserName, rendererName, sourceDecisionRenderer, sourceDecisionName string
 	var decisionModel, decisionVision bool
 	switch cfg.Architecture() {
 	case "Qwen3_5Model":
@@ -53,11 +63,21 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 			rendererName = "d3"
 		}
 		sourceDecisionRenderer = rendererName
+		sourceDecisionName = "Qwen3.5 decision models"
 		decisionModel = true
 		decisionVision = cfg.VisionConfig != nil
-	case "ClefForDecision":
+	case "NemotronForDecision":
+		rendererName, decisionModel = "nemotron-decision", true
+		sourceDecisionRenderer = rendererName
+		sourceDecisionName = "Nemotron decision models"
+	case "ClefForDecision", "Clef2ForDecision":
 		rendererName, decisionModel = "clef", true
 		decisionVision = cfg.VisionConfig != nil
+		if cfg.Architecture() == "Clef2ForDecision" {
+			sourceDecisionRenderer = rendererName
+			sourceDecisionName = "Clef 2 imports"
+			config.ModelFamily = "clef2"
+		}
 	case "StrandsDeciderForDecision":
 		rendererName, decisionModel = "strands", true
 	case "KevForDecision":
@@ -87,8 +107,8 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 	if rendererOverride != "" {
 		rendererName = rendererOverride
 	}
-	if cfg.Architecture() == "Qwen3_5Model" && (rendererName != sourceDecisionRenderer || parserName != "") {
-		return model.ConfigV2{}, fmt.Errorf("Qwen3.5 decision models require renderer %q and no parser (got renderer %q, parser %q)", sourceDecisionRenderer, rendererName, parserName)
+	if sourceDecisionRenderer != "" && (rendererName != sourceDecisionRenderer || parserName != "") {
+		return model.ConfigV2{}, fmt.Errorf("%s require renderer %q and no parser (got renderer %q, parser %q)", sourceDecisionName, sourceDecisionRenderer, rendererName, parserName)
 	}
 
 	var capabilities []string
@@ -119,13 +139,10 @@ func inferSafetensorsConfig(modelDir string, cfg sourceModelConfig, parserOverri
 		return model.ConfigV2{}, err
 	}
 
-	config := model.ConfigV2{
-		ModelFormat:        "safetensors",
-		Parser:             parserName,
-		Renderer:           rendererName,
-		Capabilities:       capabilities,
-		GenerationDefaults: generationDefaults,
-	}
+	config.Parser = parserName
+	config.Renderer = rendererName
+	config.Capabilities = capabilities
+	config.GenerationDefaults = generationDefaults
 	return config, nil
 }
 
@@ -249,6 +266,18 @@ func qwen35RendererNameFromTemplate(chatTemplate string) string {
 	return "qwen3.5"
 }
 
+// Gemma 4 fine-tunes share architecture IDs. Recognize the publisher's
+// content-before-tool-calls template from its output expressions, not the
+// local model name or the presence of thinking controls shared by other variants.
+func gemma4RendererNameFromTemplate(chatTemplate string) string {
+	content := strings.Index(chatTemplate, "{{- captured_content -}}")
+	toolCall := strings.Index(chatTemplate, "'<|tool_call>call:'")
+	if content >= 0 && toolCall > content {
+		return "gemma4-nemotron"
+	}
+	return "gemma4"
+}
+
 func lagunaRendererParserNameFromTemplate(modelDir, chatTemplate string) (string, error) {
 	const poolsideV1Marker = "laguna_glm_thinking_v8"
 
@@ -306,8 +335,12 @@ func parserNameForConfig(modelDir string, cfg sourceModelConfig, chatTemplate st
 func parserNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 	s = strings.ToLower(s)
 	switch {
+	case s == "glmmoedsaforcausallm", s == "glm_moe_dsa", s == "glm5nextforconditionalgeneration", s == "glm5_next":
+		return "glm-5.3", nil
 	case s == "deepseekv41forcausallm" || s == "deepseek_v41":
 		return "deepseek-v41", nil
+	case s == "nemochonkforcausallm" || s == "nemochonk":
+		return "nemochonk", nil
 	case s == "ricursiveforcausallm" || s == "ricursive":
 		return "ripple", nil
 	case strings.Contains(s, "flint"):
@@ -352,8 +385,14 @@ func rendererNameForConfig(modelDir string, cfg sourceModelConfig, chatTemplate 
 func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 	s = strings.ToLower(s)
 	switch {
+	case s == "glmmoedsaforcausallm", s == "glm_moe_dsa":
+		return "glm-5.3", nil
+	case s == "glm5nextforconditionalgeneration", s == "glm5_next":
+		return "glm-5.3-flash", nil
 	case s == "deepseekv41forcausallm" || s == "deepseek_v41":
 		return "deepseek-v41", nil
+	case s == "nemochonkforcausallm" || s == "nemochonk":
+		return "nemochonk", nil
 	case s == "ricursiveforcausallm" || s == "ricursive":
 		return "ripple", nil
 	case strings.Contains(s, "flint"):
@@ -361,6 +400,10 @@ func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error)
 	case strings.HasPrefix(s, "lfm3"):
 		return lfm3RendererParserName(s), nil
 	case strings.HasPrefix(s, "museglimmer") || s == "muse_glimmer":
+		// Glimmer 1.5 keeps the ATEM parser but uses numeric reasoning budgets.
+		if strings.Contains(chatTemplate, "reasoning_effort_map") {
+			return "glimmer-1.5", nil
+		}
 		return "glimmer", nil
 	case strings.Contains(s, "laguna"):
 		return lagunaRendererParserNameFromTemplate(modelDir, chatTemplate)
@@ -369,7 +412,7 @@ func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error)
 	case strings.Contains(s, "molmo3"):
 		return "molmo3", nil
 	case strings.Contains(s, "gemma4"):
-		return "gemma4", nil
+		return gemma4RendererNameFromTemplate(chatTemplate), nil
 	case strings.Contains(s, "glm4") || strings.Contains(s, "glm-4"):
 		return "glm-4.7", nil
 	case strings.Contains(s, "deepseek"):

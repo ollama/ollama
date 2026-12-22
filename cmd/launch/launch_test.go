@@ -3581,7 +3581,7 @@ func TestLaunchIntegration_PiInstallsBeforeConfigSideEffects(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected launch to fail before configuration when Pi is missing")
 	}
-	if !strings.Contains(err.Error(), "required dependencies are missing") {
+	if !strings.Contains(err.Error(), "npm was not found on PATH") {
 		t.Fatalf("expected install prerequisite error, got %v", err)
 	}
 	if selectorCalled {
