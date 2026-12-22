@@ -113,3 +113,47 @@ func TestDeepSeekV41ParserByteByByte(t *testing.T) {
 		t.Fatalf("parsed = content %q, thinking %q, calls %+v", content, thinking, calls)
 	}
 }
+
+func TestDeepSeekV41ToolIntegerPrecision(t *testing.T) {
+	p := ParserForName("deepseek-v41")
+	p.Init(nil, nil, &api.ThinkValue{Value: false})
+	const start = `<｜DSML｜ calls><｜DSML｜ invoke name="lookup">` +
+		`<｜DSML｜ parameter name="id" string="false">900719925474099`
+	const end = `3</｜DSML｜ parameter>` +
+		`<｜DSML｜ parameter name="filter" string="false">{"ids":[9007199254740992,9007199254740993,-9223372036854775807]}</｜DSML｜ parameter>` +
+		`<｜DSML｜ parameter name="label" string="true">9007199254740993</｜DSML｜ parameter>` +
+		`</｜DSML｜ invoke></｜DSML｜ calls>`
+
+	if _, _, calls, err := p.Add(start, false); err != nil || len(calls) != 0 {
+		t.Fatalf("partial call = %v, %v", calls, err)
+	}
+	_, _, calls, err := p.Add(end, true)
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("calls = %v, %v", calls, err)
+	}
+	args := calls[0].Function.Arguments
+	if id, _ := args.Get("id"); id != json.Number("9007199254740993") {
+		t.Errorf("id = %v (%T)", id, id)
+	}
+	if label, _ := args.Get("label"); label != "9007199254740993" {
+		t.Errorf("label = %v (%T)", label, label)
+	}
+	filter, _ := args.Get("filter")
+	want := map[string]any{"ids": []int64{9007199254740992, 9007199254740993, -9223372036854775807}}
+	if !equalDeepSeek41JSON(filter, want) {
+		t.Errorf("filter = %v, want %v", filter, want)
+	}
+}
+
+func TestDeepSeekV41RejectsInvalidNumbers(t *testing.T) {
+	for _, raw := range []string{"1 2", "1e400", "[1e400]"} {
+		p := ParserForName("deepseek-v41")
+		p.Init(nil, nil, &api.ThinkValue{Value: false})
+		input := `<｜DSML｜ calls><｜DSML｜ invoke name="lookup">` +
+			`<｜DSML｜ parameter name="id" string="false">` + raw + `</｜DSML｜ parameter>` +
+			`</｜DSML｜ invoke></｜DSML｜ calls>`
+		if _, _, _, err := p.Add(input, true); err == nil {
+			t.Errorf("accepted invalid parameter %s", raw)
+		}
+	}
+}

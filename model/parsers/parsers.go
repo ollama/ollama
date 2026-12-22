@@ -1,6 +1,8 @@
 package parsers
 
 import (
+	"encoding/json"
+	"math"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -168,6 +170,28 @@ func (p *PassthroughParser) HasToolSupport() bool {
 
 func (p *PassthroughParser) HasThinkingSupport() bool {
 	return false
+}
+
+// Keep integer IDs outside the safe float64 range exact, even in nested
+// arguments. Callers validate the original JSON before decoding with UseNumber.
+func normalizeToolNumbers(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		f, _ := v.Float64() // the native decoder already validated the number
+		if math.Abs(f) >= 1<<53 && !strings.ContainsAny(v.String(), ".eE") {
+			return v
+		}
+		return f
+	case []any:
+		for i, item := range v {
+			v[i] = normalizeToolNumbers(item)
+		}
+	case map[string]any:
+		for key, item := range v {
+			v[key] = normalizeToolNumbers(item)
+		}
+	}
+	return value
 }
 
 func splitAtTag(sb *strings.Builder, tag string, trimAfter bool) (string, string) {
