@@ -44,6 +44,15 @@ type SkippedTensorsModel interface {
 	SkippedTensorNames() []string
 }
 
+// PLEPrefetcher is a model whose n-gram embedding reads its rows from the
+// model's files: PrefetchPLE pre-stages the rows the next forward will read
+// for tokens, given the token stream immediately preceding them. The
+// pre-stage only saves the forward time: a stage that does not match the
+// forward that arrives is abandoned, and the forward stages its own rows.
+type PLEPrefetcher interface {
+	PrefetchPLE(history, tokens []int32)
+}
+
 // DraftModel is an auxiliary model alongside a target that proposes speculative
 // tokens.
 type DraftModel interface {
@@ -57,7 +66,9 @@ type DraftModel interface {
 
 	// Forward consumes b.Hidden (the draft-conditioning state) and returns
 	// its hidden plus the aux hidden that seeds the next step. targetCaches
-	// is read-only, for drafts that attend over the target's history.
+	// is read-only, for drafts that attend over the target's history; such a
+	// draft must report AttendsTargetHistory() true so the runner rolls the
+	// target back before the next proposal reads it.
 	Forward(b *batch.Batch, targetCaches, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array)
 
 	// Unembed projects a hidden state to vocabulary logits.
@@ -98,9 +109,10 @@ type BlockSelector interface {
 }
 
 var (
-	mu            sync.Mutex
-	registry      = make(map[string]func(root *Root) (Model, error))
-	draftRegistry = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	mu                       sync.Mutex
+	registry                 = make(map[string]func(root *Root) (Model, error))
+	draftRegistry            = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	hostBackedTensorRegistry = make(map[string]HostBackedTensors)
 )
 
 // Register registers a model constructor by architecture name.
@@ -113,6 +125,31 @@ func Register(arch string, fn func(root *Root) (Model, error)) {
 		panic(fmt.Sprintf("model architecture %q already registered", arch))
 	}
 	registry[arch] = fn
+}
+
+// HostBackedTensors is a model's admission-time selection of the tensor
+// layers its loader keeps on the host, and the bytes of host memory the loader
+// holds to serve them, such as row caches; on unified memory those bytes share
+// the GPU's memory.
+type HostBackedTensors func(root *Root) (names []string, cacheBytes uint64, err error)
+
+// RegisterHostBackedTensors registers the model's host-backed tensor
+// selection. Unknown models count all tensor layers as GPU-resident.
+func RegisterHostBackedTensors(arch string, fn HostBackedTensors) {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, exists := hostBackedTensorRegistry[arch]; exists {
+		panic(fmt.Sprintf("host-backed tensors for architecture %q already registered", arch))
+	}
+	hostBackedTensorRegistry[arch] = fn
+}
+
+// HostBackedTensorSelector returns the model's host-tensor selection, if any.
+func HostBackedTensorSelector(arch string) (HostBackedTensors, bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	fn, ok := hostBackedTensorRegistry[arch]
+	return fn, ok
 }
 
 // RegisterDraft registers a draft model constructor by architecture name.

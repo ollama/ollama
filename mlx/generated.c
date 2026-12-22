@@ -902,6 +902,7 @@ int (*mlx_set_memory_limit_)(size_t* res, size_t limit) = NULL;
 int (*mlx_set_wired_limit_)(size_t* res, size_t limit) = NULL;
 int (*mlx_metal_get_metallib_path_)(mlx_string* res) = NULL;
 int (*mlx_metal_is_available_)(bool* res) = NULL;
+int (*mlx_metal_is_nax_available_)(bool* res) = NULL;
 int (*mlx_metal_set_metallib_path_)(const char* path) = NULL;
 int (*mlx_metal_start_capture_)(const char* path) = NULL;
 int (*mlx_metal_stop_capture_)(void) = NULL;
@@ -1809,6 +1810,7 @@ int (*mlx_quantized_matmul_)(
     mlx_optional_int group_size,
     mlx_optional_int bits,
     const char* mode,
+    const mlx_array global_scale /* may be null */,
     const mlx_stream s) = NULL;
 int (*mlx_radians_)(mlx_array* res, const mlx_array a, const mlx_stream s) = NULL;
 int (*mlx_real_)(mlx_array* res, const mlx_array a, const mlx_stream s) = NULL;
@@ -2910,6 +2912,7 @@ int mlx_dynamic_load_symbols(mlx_dynamic_handle handle) {
     CHECK_LOAD(handle, mlx_set_wired_limit);
     CHECK_LOAD(handle, mlx_metal_get_metallib_path);
     CHECK_LOAD(handle, mlx_metal_is_available);
+    CHECK_LOAD(handle, mlx_metal_is_nax_available);
     CHECK_LOAD(handle, mlx_metal_set_metallib_path);
     CHECK_LOAD(handle, mlx_metal_start_capture);
     CHECK_LOAD(handle, mlx_metal_stop_capture);

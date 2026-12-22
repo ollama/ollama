@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -409,6 +410,12 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 	var think *api.ThinkValue
 	if r.Thinking != nil && r.Thinking.Type == "enabled" {
 		think = &api.ThinkValue{Value: true}
+		if r.OutputConfig != nil && len(thinking) > 0 && thinking[0].Valid() {
+			effort := r.OutputConfig.Effort
+			if thinking[0].Supports(effort) && !slices.Contains(thinking[0].Disabled, effort) {
+				think.Value = effort
+			}
+		}
 	}
 	if r.Thinking != nil && r.Thinking.Type == "disabled" {
 		think = &api.ThinkValue{Value: false}
@@ -559,8 +566,9 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 
 		case "thinking":
 			thinkingBlocks++
+			// A streamed reply can carry several thinking blocks, keep them all.
 			if block.Thinking != nil {
-				thinking = *block.Thinking
+				thinking += *block.Thinking
 			}
 
 		case "server_tool_use":
@@ -764,6 +772,9 @@ func ToMessagesResponse(id string, r api.ChatResponse) MessagesResponse {
 
 // mapStopReason converts Ollama done_reason to Anthropic stop_reason
 func mapStopReason(reason string, hasToolCalls bool) string {
+	if reason == "length" {
+		return "max_tokens"
+	}
 	if hasToolCalls {
 		return "tool_use"
 	}
@@ -771,8 +782,6 @@ func mapStopReason(reason string, hasToolCalls bool) string {
 	switch reason {
 	case "stop":
 		return "end_turn"
-	case "length":
-		return "max_tokens"
 	default:
 		if reason != "" {
 			return "stop_sequence"
@@ -847,7 +856,7 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 		})
 	}
 
-	if r.Message.Thinking != "" && !c.thinkingDone {
+	if r.Message.Thinking != "" {
 		if c.textStarted {
 			events = append(events, StreamEvent{
 				Event: "content_block_stop",
@@ -858,6 +867,13 @@ func (c *StreamConverter) Process(r api.ChatResponse) []StreamEvent {
 			})
 			c.contentIndex++
 			c.textStarted = false
+		}
+
+		// Thinking that follows text or a tool call starts a new thinking
+		// block; the previous one was already closed and its index consumed.
+		if c.thinkingDone {
+			c.thinkingStarted = false
+			c.thinkingDone = false
 		}
 
 		if !c.thinkingStarted {
