@@ -99,8 +99,11 @@ func TestExpandPath(t *testing.T) {
 		}{
 			{"~", "", "D:\\home\\testuser", false},
 			{"~/myfolder/myfile.txt", "", "D:\\home\\testuser\\myfolder\\myfile.txt", false},
+			{"~\\myfolder\\myfile.txt", "", "D:\\home\\testuser\\myfolder\\myfile.txt", false},
 			{"~anotheruser/docs/file.txt", "", "D:\\home\\anotheruser\\docs\\file.txt", false},
+			{"~anotheruser\\docs\\file.txt", "", "D:\\home\\anotheruser\\docs\\file.txt", false},
 			{"~nonexistentuser/file.txt", "", "", true},
+			{"~nonexistentuser\\file.txt", "", "", true},
 			{"relative\\path\\to\\file", "", filepath.Join(pwd, "relative\\path\\to\\file"), false},
 			{"D:\\absolute\\path\\to\\file", "", "D:\\absolute\\path\\to\\file", false},
 			{"D:\\absolute\\path\\to\\file", "someotherdir/", "D:\\absolute\\path\\to\\file", false},

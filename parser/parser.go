@@ -742,7 +742,7 @@ func expandPathImpl(path, relativeDir string, currentUserFunc func() (*user.User
 	} else if strings.HasPrefix(path, "~") {
 		var homeDir string
 
-		if path == "~" || strings.HasPrefix(path, "~/") {
+		if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "~\\") {
 			// Current user's home directory
 			currentUser, err := currentUserFunc()
 			if err != nil {
@@ -752,17 +752,18 @@ func expandPathImpl(path, relativeDir string, currentUserFunc func() (*user.User
 			path = strings.TrimPrefix(path, "~")
 		} else {
 			// Specific user's home directory
-			parts := strings.SplitN(path[1:], "/", 2)
-			userInfo, err := lookupUserFunc(parts[0])
+			rest := path[1:]
+			username := rest
+			path = ""
+			if idx := strings.IndexAny(rest, "/\\"); idx >= 0 {
+				username = rest[:idx]
+				path = rest[idx:]
+			}
+			userInfo, err := lookupUserFunc(username)
 			if err != nil {
-				return "", fmt.Errorf("failed to find user '%s': %w", parts[0], err)
+				return "", fmt.Errorf("failed to find user '%s': %w", username, err)
 			}
 			homeDir = userInfo.HomeDir
-			if len(parts) > 1 {
-				path = "/" + parts[1]
-			} else {
-				path = ""
-			}
 		}
 
 		path = filepath.Join(homeDir, path)
