@@ -335,16 +335,17 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		// Match edits against the original content so their target ranges are unambiguous.
 		matched := make([]editMatch, 0, len(edits))
 		for i, edit := range edits {
-			count := strings.Count(content, edit.OldText)
-			if count == 0 {
+			offset := strings.Index(content, edit.OldText)
+			if offset < 0 {
 				return agent.ToolResult{}, editNotFoundError(path, i, len(edits))
 			}
-			if count > 1 {
-				return agent.ToolResult{}, editAmbiguousError(path, i, len(edits), count)
+			// Count skips overlapping matches, e.g. "aba" in "ababa".
+			if strings.Contains(content[offset+1:], edit.OldText) {
+				return agent.ToolResult{}, editAmbiguousError(path, i, len(edits), strings.Count(content, edit.OldText))
 			}
 			matched = append(matched, editMatch{
 				editIndex: i,
-				offset:    strings.Index(content, edit.OldText),
+				offset:    offset,
 				length:    len(edit.OldText),
 				newText:   edit.NewText,
 			})
@@ -480,6 +481,9 @@ func editNotFoundError(path string, editIndex, totalEdits int) error {
 }
 
 func editAmbiguousError(path string, editIndex, totalEdits, occurrences int) error {
+	if occurrences == 1 {
+		return fmt.Errorf("edits[%d].old_text has overlapping matches in %s, provide more surrounding context", editIndex, path)
+	}
 	if totalEdits == 1 {
 		return fmt.Errorf("old_text matched %d times in %s; set replace_all to true to replace every match", occurrences, path)
 	}
