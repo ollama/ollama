@@ -491,7 +491,7 @@ func (r *Runner) Run(ctx context.Context, stop <-chan struct{}, host, port strin
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 
-	g.Go(func() error { return r.runBatchRequests(ctx, stop) })
+	g.Go(func() error { return (&batchScheduler{r: r}).run(ctx, stop) })
 
 	g.Go(func() error {
 		slog.Info("Starting HTTP server", "host", host, "port", port)
