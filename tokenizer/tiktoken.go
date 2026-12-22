@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"slices"
 	"strconv"
-	"strings"
+	"sync"
 )
 
 // LoadTiktoken loads a byte-pair vocabulary whose token ranks also order the
@@ -44,28 +47,15 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 			return nil, fmt.Errorf("invalid tiktoken entry at line %d", i+1)
 		}
 		rank, err := strconv.Atoi(string(fields[1]))
-		if err != nil || rank < 0 || rank >= len(lines) || t.vocab.Values[rank] != "" {
-			return nil, fmt.Errorf("invalid or duplicate tiktoken rank at line %d", i+1)
+		if err != nil || rank < 0 || rank >= len(lines) {
+			return nil, fmt.Errorf("invalid tiktoken rank at line %d", i+1)
 		}
-		raw, err := base64.StdEncoding.DecodeString(string(fields[0]))
-		if err != nil {
-			return nil, fmt.Errorf("invalid tiktoken token at line %d", i+1)
+		if err := t.addRank(rank, string(fields[0])); err != nil {
+			return nil, fmt.Errorf("invalid tiktoken entry at line %d: %w", i+1, err)
 		}
-		var encoded strings.Builder
-		for _, b := range raw {
-			encoded.WriteRune(byteToRune[b])
-		}
-		value := encoded.String()
-		if _, exists := t.vocab.Reverse[value]; exists {
-			return nil, fmt.Errorf("duplicate tiktoken token at line %d", i+1)
-		}
-		t.vocab.Values[rank] = string(raw)
-		t.vocab.Reverse[value] = int32(rank)
 	}
-	for b, r := range byteToRune {
-		if _, ok := t.vocab.Reverse[string(r)]; !ok {
-			return nil, fmt.Errorf("tiktoken vocabulary is missing byte 0x%02x", b)
-		}
+	if err := t.compileRanks(); err != nil {
+		return nil, fmt.Errorf("tiktoken: %w", err)
 	}
 
 	var metadata struct {
@@ -93,31 +83,57 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 		t.specialTokens[value] = int32(id)
 		t.specialTokenMatcher.add(value, value, addedTokenOptions{})
 	}
-	t.compileRankMerges()
-	initByteTokens(t)
 	applySpecialTokenConfig(t, config)
 	t.prepare()
 	return t, nil
 }
 
-// Native rank files assign every valid split the rank of the joined
-// token. Reverse contains only mergeable tokens in the byte alphabet.
-// Values holds the raw bytes for Decode, leaving special tokens literal.
-func (t *Tokenizer) compileRankMerges() {
-	v := t.vocab
-	v.mergeRules = make(map[[2]int32]bpeMerge, len(v.Reverse))
-	for value, id := range v.Reverse {
-		for split := range value {
-			if split == 0 {
-				continue
-			}
-			left, ok := v.Reverse[value[:split]]
-			if !ok {
-				continue
-			}
-			if right, ok := v.Reverse[value[split:]]; ok {
-				v.mergeRules[[2]int32{left, right}] = bpeMerge{rank: id, id: id}
-			}
-		}
+// addRank adds an entry of a native vocabulary, whose text is in base64.
+func (t *Tokenizer) addRank(id int, text string) error {
+	raw, err := base64.StdEncoding.DecodeString(text)
+	if err != nil {
+		return err
 	}
+	token := string(raw)
+	if _, ok := t.vocab.Reverse[token]; ok || token == "" || t.vocab.Values[id] != "" {
+		return errors.New("duplicate token or rank")
+	}
+	t.vocab.Values[id], t.vocab.Reverse[token] = token, int32(id)
+	t.maxTokenBytes = max(t.maxTokenBytes, len(token))
+	return nil
+}
+
+// compileRanks finds the merge rules before special tokens are added. Native
+// vocabularies assign every valid split of a token the rank of that token.
+func (t *Tokenizer) compileRanks() error {
+	v := t.vocab
+	for b := range v.byteIDs {
+		id, ok := v.Reverse[string([]byte{byte(b)})]
+		if !ok {
+			return fmt.Errorf("vocabulary is missing byte 0x%02x", b)
+		}
+		v.byteIDs[b] = id
+	}
+	rules := make([][][3]int32, runtime.GOMAXPROCS(0))
+	var wg sync.WaitGroup
+	for w := range rules {
+		wg.Go(func() {
+			for id := w; id < len(v.Values); id += len(rules) {
+				token := v.Values[id]
+				for i := 1; i < len(token); i++ {
+					if left, ok := v.Reverse[token[:i]]; ok {
+						if right, ok := v.Reverse[token[i:]]; ok {
+							rules[w] = append(rules[w], [3]int32{left, right, int32(id)})
+						}
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	v.mergeRules = make(map[[2]int32]bpeMerge, 2*len(v.Reverse))
+	for _, r := range slices.Concat(rules...) {
+		v.mergeRules[[2]int32{r[0], r[1]}] = bpeMerge{rank: r[2], id: r[2]}
+	}
+	return nil
 }

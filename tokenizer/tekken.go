@@ -1,10 +1,8 @@
 package tokenizer
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"strings"
 )
 
 // maxTekkenSpecialTokens bounds default_num_special_tokens; Mistral's
@@ -67,29 +65,15 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 		if entry.rank >= numRanks {
 			continue // Ranks past the model's vocabulary are never produced.
 		}
-		raw, err := base64.StdEncoding.DecodeString(entry.token)
-		if err != nil || entry.rank < 0 {
-			return nil, fmt.Errorf("tekken.json: invalid vocabulary entry %d", entry.rank)
+		if entry.rank < 0 {
+			return nil, fmt.Errorf("tekken.json: invalid rank %d", entry.rank)
 		}
-		var encoded strings.Builder
-		for _, b := range raw {
-			encoded.WriteRune(byteToRune[b])
+		if err := t.addRank(numSpecial+entry.rank, entry.token); err != nil {
+			return nil, fmt.Errorf("tekken.json: invalid vocabulary entry %d: %w", entry.rank, err)
 		}
-		value := encoded.String()
-		id := int32(numSpecial + entry.rank)
-		if t.vocab.Values[id] != "" {
-			return nil, fmt.Errorf("tekken.json: duplicate rank %d", entry.rank)
-		}
-		if _, exists := t.vocab.Reverse[value]; exists {
-			return nil, fmt.Errorf("tekken.json: duplicate token at rank %d", entry.rank)
-		}
-		t.vocab.Values[id] = string(raw)
-		t.vocab.Reverse[value] = id
 	}
-	for b, r := range byteToRune {
-		if _, ok := t.vocab.Reverse[string(r)]; !ok {
-			return nil, fmt.Errorf("tekken.json: vocabulary is missing byte 0x%02x", b)
-		}
+	if err := t.compileRanks(); err != nil {
+		return nil, fmt.Errorf("tekken.json: %w", err)
 	}
 
 	for _, special := range src.SpecialTokens {
@@ -108,8 +92,6 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 		t.specialTokenMatcher.add(value, value, addedTokenOptions{})
 	}
 
-	t.compileRankMerges()
-	initByteTokens(t)
 	bos, okBOS := t.specialTokens["<s>"]
 	eos, okEOS := t.specialTokens["</s>"]
 	if !okBOS || !okEOS {
