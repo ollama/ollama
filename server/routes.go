@@ -1122,6 +1122,9 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 	case err != nil:
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	case req.Dimensions < 0:
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "dimensions must not be negative"})
+		return
 	}
 
 	modelRef, err := parseAndValidateModelRef(req.Model)
