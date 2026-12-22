@@ -8,43 +8,6 @@ title: CLI Reference
 ollama run gemma4
 ```
 
-#### Experimental chat
-
-Use `-x` to try the new chat interface. Run `ollama run -x` to pick a model, or specify one directly. In the main menu, start with `ollama -x` and choose a model.
-
-```sh
-ollama run -x gemma4
-ollama run -x gemma4 --permission-mode ask
-ollama run -x gemma4 --auto "Find and correct the failing test"
-```
-
-Interactive chat with `-x` enables tools on supported models. A single prompt or piped input still requires an explicit tool mode. The flags `--auto`, `--yolo`, `--permission-mode`, `--review-model`, and `--x-auto-verify` require `-x`. See `ollama run -x --help` for details.
-
-Press `Ctrl+O` to inspect tool output and approval decisions. For actions reviewed by Auto, you can see the reviewer model, risk level, and reason. Press `Ctrl+O` or `Esc` to return to chat.
-
-When tools are enabled, shell commands have a three-minute timeout by default. The model can set `timeout` to 1–900 seconds for an individual command.
-
-For long command output, Ollama shows a preview with line and byte counts and a private temporary log path. The model can use `read` with `start` and `end` to inspect that session's logs without another approval. Shell commands such as `sed`, `grep`, and `cat` still follow the current permission mode.
-
-Logs share 128 MiB per session. Identical content reuses the same file. Ollama retains up to 64 logs and removes the oldest first. If a command exceeds the budget, the preview reports how much was saved. Ollama removes the logs on `/clear`, `/load`, and normal exit.
-
-#### Save a chat
-
-After a response finishes, type `/save chat.json` to write the current chat request to a new file in the folder where you started Ollama. Use a filename without spaces or a directory path. Ollama leaves existing files untouched.
-
-The JSON uses the `/api/chat` request format. In the agent interface it matches the current `/prompt` preview, including any compaction summaries. Review the file before sharing it. It can contain system instructions, attachments, tool calls, tool results, and model thinking. Starting Ollama with `--hidethinking` excludes thinking from the export.
-
-Use `/save my-chat` without the `.json` suffix to save the original conversation as an Ollama model. Resume that model with `/load my-chat`.
-
-#### Experimental auto-verification
-
-```sh
-ollama run -x gemma4 --x-auto-verify
-ollama run -x gemma4 --auto --x-auto-verify "Find and correct the failing test"
-```
-
-After five or more tool calls in a turn, `--x-auto-verify` asks the same model to check its answer once. The model can run further checks and correct its work under the existing permissions. The reminder stays out of chat history and saved conversations. Verification can use additional tokens and time. Press Esc to interrupt it in interactive chat.
-
 ### Launch integrations
 
 ```
