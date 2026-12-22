@@ -189,13 +189,22 @@ func TestHeadlessRunOutput(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		req, err := s.conversation.createRequest("saved", s.opts)
-		if err != nil {
+		if _, err := executeTask(t.Context(), &s, "/save"); err != nil {
 			t.Fatal(err)
 		}
-		if len(req.Messages) != 4 || req.Messages[0].Content != "verify" || req.Messages[1].Content != "agent" ||
-			req.Messages[2].Content != "correct" || req.Messages[3].Content != "agent\n\nI missed a file." {
-			t.Fatalf("unexpected saved chat: %+v", req.Messages)
+		data, err := os.ReadFile("chat.json")
+		var req api.ChatRequest
+		if err != nil || json.Unmarshal(data, &req) != nil {
+			t.Fatalf("reading saved chat: %v\n%s", err, data)
+		}
+		var exchange []string
+		for _, msg := range req.Messages {
+			if msg.Role == "user" || msg.Role == "assistant" && len(msg.ToolCalls) == 0 {
+				exchange = append(exchange, msg.Content)
+			}
+		}
+		if !slices.Equal(exchange, []string{"verify", "agent", "correct", "agent", "I missed a file."}) {
+			t.Fatalf("unexpected saved chat: %q", exchange)
 		}
 	})
 }

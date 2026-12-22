@@ -235,31 +235,20 @@ func (t *taskSession) commandList(ctx context.Context, _, arg string) (reply cha
 	return reply, err
 }
 
-func (t *taskSession) commandSave(ctx context.Context, _, arg string) (reply chatui.Result, err error) {
-	if isChatJSON(arg) {
-		req, err := t.promptRequest()
-		if err != nil {
-			return reply, err
-		}
-		if err := saveChatJSON(t.dir, arg, req, t.opts.HideThinking); err != nil {
-			return reply, err
-		}
-		reply.Text = "Saved " + arg
-		return reply, nil
-	}
-	if !model.ParseName(arg).IsValid() || arg == "" || strings.ContainsAny(arg, " \n\t") {
-		return reply, errors.New("use /save <model> or /save <filename>.json")
-	}
-	req, err := t.conversation.createRequest(arg, t.opts)
+func (t *taskSession) commandSave(_ context.Context, _, arg string) (reply chatui.Result, err error) {
+	req, err := t.promptRequest()
 	if err != nil {
 		return reply, err
 	}
-	err = t.client.Create(ctx, req, func(api.ProgressResponse) error { return nil })
-	if err == nil {
-		t.replaceInventory(modelInventory{})
-		reply.Text = "Saved " + arg
+	name, err := taskChatFilename(arg)
+	if err != nil {
+		return reply, err
 	}
-	return reply, err
+	if err := saveChatJSON(t.dir, name, req, t.opts.HideThinking); err != nil {
+		return reply, err
+	}
+	reply.Text = "Saved " + name
+	return reply, nil
 }
 
 func (t *taskSession) commandClear(context.Context, string, string) (reply chatui.Result, err error) {

@@ -26,8 +26,6 @@ func TestTaskPickerInventory(t *testing.T) {
 		case "/api/experimental/model-recommendations":
 			recommendations.Add(1)
 			fmt.Fprint(w, `{"recommendations":[{"model":"remote:cloud"},{"model":"extra:cloud"},{"model":"other:latest"}]}`)
-		case "/api/create":
-			fmt.Fprintln(w, `{"status":"success"}`)
 		default:
 			t.Errorf("unexpected request: %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -75,11 +73,9 @@ func TestTaskPickerInventory(t *testing.T) {
 		t.Fatalf("/list returned %q", got)
 	}
 	check("/model", "local2", "remote:cloud", "extra:cloud")
-	s.conversation.load([]api.Message{{Role: "user", Content: "Remember this"}})
-	run("/save snapshot")
-	check("/load", "local3", "remote:cloud")
+	check("/load", "local2", "remote:cloud")
 	s.cloudEnabled = false
-	check("/model", "local3")
+	check("/model", "local2")
 }
 
 func TestTaskPickerRefresh(t *testing.T) {
