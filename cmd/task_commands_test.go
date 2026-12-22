@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/agent/tools"
@@ -745,8 +746,8 @@ func TestTaskLocalModelNames(t *testing.T) {
 		if s.cloud || s.opts.Model != name || s.state().Model != name {
 			t.Fatalf("/model %s resolved to %q (cloud %v)", name, s.opts.Model, s.cloud)
 		}
-		if reviewer, err := s.resolveReviewer(ctx, name); err != nil || reviewer != name {
-			t.Errorf("reviewer for %q = %q, %v", name, reviewer, err)
+		if err := s.setReviewer(ctx, name); err != nil || s.reviewer() != name {
+			t.Errorf("reviewer for %q = %q, %v", name, s.reviewer(), err)
 		}
 	}
 	s.cloudEnabled = false
@@ -882,5 +883,62 @@ func TestIncompleteCompactPreservesNextTurn(t *testing.T) {
 				t.Fatalf("incomplete summary replaced working context: %+v", got)
 			}
 		})
+	}
+}
+
+func TestTaskRemoteManifestLookup(t *testing.T) {
+	const alias = "my-chat:latest"
+	inv := modelInventory{list: &api.ListResponse{Models: []api.ListModelResponse{{Name: alias, RemoteHost: "https://ollama.com"}, {Name: "my-chat:cloud"}}}}
+	items, err := inv.items("/load", true)
+	if err != nil || len(items) != 2 || items[0].Value != alias || items[0].Name == items[1].Name {
+		t.Fatalf("items: %+v, %v", items, err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/show":
+			var req api.ShowRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != alias {
+				t.Errorf("lookup %q, %v", req.Model, err)
+			}
+			json.NewEncoder(w).Encode(api.ShowResponse{RemoteHost: "https://ollama.com", RemoteModel: "base", Capabilities: []model.Capability{model.CapabilityCompletion}, Messages: []api.Message{{Role: "user", Content: "saved"}}})
+		case "/api/chat":
+			var req api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != alias || strings.Contains(req.Messages[0].Content, "private-dir") {
+				t.Errorf("wrong reviewer or directory disclosure: %q, %v", req.Model, err)
+			}
+			json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: `{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"ok"}`}})
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	s := taskSession{client: api.NewClient(u, server.Client()), cloudEnabled: true}
+	if _, err := s.commandModel(t.Context(), "/load", items[0].Value); err != nil || s.opts.Model != alias || len(s.conversation.prompt) != 1 {
+		t.Fatalf("loaded %q, %v", s.opts.Model, err)
+	}
+	if err := s.setReviewer(t.Context(), alias); err != nil || !s.cloudReviewer() {
+		t.Fatalf("reviewer %q, %v", s.reviewer(), err)
+	}
+	inv.expires = time.Now().Add(modelInventoryTTL)
+	s.replaceInventory(inv)
+	if p, err := s.modelPicker("/load"); err != nil || p.Current != items[0].Name {
+		t.Errorf("current model %q, %v", p.Current, err)
+	}
+	if p, err := s.reviewerPicker("/reviewer model"); err != nil || p.Current != items[0].Name {
+		t.Errorf("current reviewer %q, %v", p.Current, err)
+	}
+	if got := s.state().Model; got != "my-chat (cloud)" {
+		t.Errorf("loaded model displayed as %q", got)
+	}
+	s.setMode("auto")
+	req := agent.ApprovalRequest{WorkingDir: "private-dir"}
+	req.AddToolCall("1", "write", "", map[string]any{"path": "file"})
+	if got, err := (taskApproval{session: &s}).PromptApproval(t.Context(), req); err != nil || !got.Allowed() {
+		t.Fatalf("approval %+v, %v", got, err)
+	}
+	s.cloudEnabled = false
+	if s.reviewer() != "" {
+		t.Fatal("remote alias available with cloud disabled")
 	}
 }
