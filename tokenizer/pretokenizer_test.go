@@ -106,7 +106,7 @@ func TestTekkenNumberAlternative(t *testing.T) {
 }
 
 func TestUnsupportedPretokenizerStage(t *testing.T) {
-	for _, pattern := range []string{`x(?=y)`, `(?i:ss)`, `(?mi:ss)`, `(?m:.)`, `[[:space:]]+`, `[a-z&&[^aeiou]]+`, `[a&&b]+`, `^x`, `\b`, `a\|\s+(?!\S)|\s+`, `a\\\|\s+(?!\S)|\s+`} {
+	for _, pattern := range []string{`x(?=y)`, `(?i:ss)`, `(?mi:ss)`, `(?m:.)`, `[[:space:]]+`, `[a-z&&[^aeiou]]+`, `[a&&b]+`, `^x`, `\b`, `a\|\s+(?!\S)|\s+`, `a\\\|\s+(?!\S)|\s+`, tekkenNumbers + "x"} {
 		t.Run(pattern, func(t *testing.T) {
 			quoted, err := json.Marshal(pattern)
 			if err != nil {

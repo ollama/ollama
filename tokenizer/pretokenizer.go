@@ -127,29 +127,29 @@ func compileRegexSplit(pattern, behavior string, invert bool) (pretokenizer, err
 	// Only the matched trailing-whitespace alternative may backtrack. Other
 	// alternatives that consume whitespace keep their original boundaries.
 	const whitespaceSuffix = `\s+(?!\S)|\s+`
-	prefix := strings.TrimSuffix(pattern, whitespaceSuffix)
-	alternative := strings.HasSuffix(prefix, "|")
-	if alternative {
-		// An odd number of backslashes makes the pipe a literal.
-		for i := len(prefix) - 2; i >= 0 && prefix[i] == '\\'; i-- {
-			alternative = !alternative
-		}
-	}
-	trailingWhitespace := strings.HasSuffix(pattern, whitespaceSuffix) && (prefix == "" || alternative)
+	prefix, trailingWhitespace := strings.CutSuffix(pattern, whitespaceSuffix)
+	trailingWhitespace = trailingWhitespace && startsAlternative(prefix)
 	if trailingWhitespace {
 		pattern = prefix + `(\s+)|\s+`
+	}
+	// Native Tekken patterns can include other alternatives and captures.
+	// Only the number alternative is grouped from the right.
+	before, after, numbers := strings.Cut(pattern, tekkenNumbers)
+	numbers = numbers && startsAlternative(before) && (after == "" || after[0] == '|')
+	groups := pattern
+	if numbers {
+		groups = before + after
 	}
 	// Only noncapturing groups and the publisher contraction groups are
 	// supported here. Oniguruma's other flag groups can differ from RE2:
 	// full case folding matches ss to ß, and m changes dot/newline behavior.
-	groups := strings.Replace(pattern, tekkenNumbers, "", 1)
 	groups = strings.ReplaceAll(strings.ReplaceAll(groups, foldedContractions, ""), "(?:", "")
 	if strings.Contains(groups, "(?") {
 		return pt, fmt.Errorf("unsupported pretokenizer group in %q", pattern)
 	}
-	// Native Tekken patterns can include other alternatives and captures.
-	// Only the number alternative is grouped from the right.
-	pattern = strings.Replace(pattern, tekkenNumbers, `(?P<numbers>\p{N}+)`, 1)
+	if numbers {
+		pattern = before + `(?P<numbers>\p{N}+)` + after
+	}
 	// Oniguruma's whitespace class is Unicode; Go's \s is ASCII only.
 	const spaces = `\p{Z}\x{85}\x{9}-\x{D}`
 	var rewritten strings.Builder
@@ -242,6 +242,13 @@ func compileRegexSplit(pattern, behavior string, invert bool) (pretokenizer, err
 	return pt, nil
 }
 
+// startsAlternative reports whether an alternative starts after prefix. An odd
+// number of backslashes makes the pipe a literal.
+func startsAlternative(prefix string) bool {
+	s, ok := strings.CutSuffix(prefix, "|")
+	return prefix == "" || ok && (len(s)-len(strings.TrimRight(s, `\`)))%2 == 0
+}
+
 // numberGroups splits a run of Unicode numbers into right-aligned triples.
 func numberGroups(run string) iter.Seq2[int, int] {
 	return func(yield func(int, int) bool) {
@@ -278,7 +285,7 @@ func (p pretokenizer) matches(text string) iter.Seq2[int, int] {
 				break
 			}
 			start, end := offset+loc[0], offset+loc[1]
-			if p.numberGroup > 0 && loc[2*p.numberGroup] >= 0 {
+			if g := 2 * p.numberGroup; g > 0 && loc[g] == loc[0] && loc[g+1] == loc[1] {
 				r, _ := utf8.DecodeRuneInString(text[end:])
 				if !p.requireWordBoundary || end == len(text) || !wordRune(r) {
 					for left, right := range numberGroups(text[start:end]) {
