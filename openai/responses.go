@@ -582,7 +582,7 @@ type ResponsesText struct {
 // ResponsesTool represents a tool in the Responses API format.
 // Note: This differs from api.Tool which nests fields under "function".
 type ResponsesTool struct {
-	Type         string         `json:"type"` // "function", "namespace", "tool_search", or "web_search"
+	Type         string         `json:"type"` // "function", "custom", "namespace", "tool_search", or "web_search"
 	Name         string         `json:"name,omitempty"`
 	Description  *string        `json:"description,omitempty"`
 	Strict       *bool          `json:"strict,omitempty"`
@@ -590,10 +590,21 @@ type ResponsesTool struct {
 	Execution    string         `json:"execution,omitempty"`
 	DeferLoading *bool          `json:"defer_loading,omitempty"`
 
+	// Format describes the input of a "custom" tool.
+	Format *ResponsesCustomToolFormat `json:"format,omitempty"`
+
 	// Tools carries a "namespace" declaration's member functions. The
 	// Responses API groups related tools by domain under a namespace tool
 	// whose nested tools array holds the real function definitions.
 	Tools []ResponsesTool `json:"tools,omitempty"`
+}
+
+// ResponsesCustomToolFormat is the input format of a custom tool. Any text is
+// allowed unless a grammar is given.
+type ResponsesCustomToolFormat struct {
+	Type       string `json:"type"`                 // "text" or "grammar"
+	Syntax     string `json:"syntax,omitempty"`     // "lark" or "regex", for grammar
+	Definition string `json:"definition,omitempty"` // for grammar
 }
 
 // UnmarshalJSON preserves numbers in the parameter schema until convertTool
@@ -1156,6 +1167,10 @@ func responsesRequestTools(r ResponsesRequest) []ResponsesTool {
 }
 
 func convertTool(t ResponsesTool) (api.Tool, error) {
+	if t.Type == "custom" {
+		return customFunctionTool(t), nil
+	}
+
 	// Convert parameters from map[string]any to api.ToolFunctionParameters
 	var params api.ToolFunctionParameters
 	if t.Parameters != nil {
@@ -1182,6 +1197,62 @@ func convertTool(t ResponsesTool) (api.Tool, error) {
 			Parameters:  params,
 		},
 	}, nil
+}
+
+// customFunctionTool declares a custom tool, which takes plain text, as a
+// function with that text as its only parameter. This is also the form that
+// custom tool calls in the input are converted to.
+func customFunctionTool(t ResponsesTool) api.Tool {
+	var description string
+	if t.Description != nil {
+		description = *t.Description
+	}
+	// The grammar is not enforced, so the model has to know about it.
+	if t.Format != nil && t.Format.Definition != "" {
+		description = strings.TrimSpace(fmt.Sprintf("%s\n\nThe input must match this %s grammar:\n%s", description, t.Format.Syntax, t.Format.Definition))
+	}
+
+	properties := api.NewToolPropertiesMap()
+	properties.Set("input", api.ToolProperty{Type: api.PropertyType{"string"}, Description: "The input for the tool, as plain text."})
+	return api.Tool{
+		Type: "function",
+		Function: api.ToolFunction{
+			Name:        t.Name,
+			Description: description,
+			Parameters: api.ToolFunctionParameters{
+				Type:       "object",
+				Required:   []string{"input"},
+				Properties: properties,
+			},
+		},
+	}
+}
+
+// customToolInput returns the text that the model passed to a custom tool. If
+// it did not use the declared parameter, the arguments are returned unchanged.
+func customToolInput(arguments string) string {
+	var args struct {
+		Input *string `json:"input"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil || args.Input == nil {
+		return arguments
+	}
+	return *args.Input
+}
+
+// isCustomTool reports whether the tool with this name, as returned by
+// responsesToolCallName, was declared as a custom tool.
+func isCustomTool(tools []ResponsesTool, namespace, name string) bool {
+	for _, tool := range tools {
+		if namespace != "" && tool.Type == "namespace" && tool.Name == namespace {
+			if isCustomTool(tool.Tools, "", name) {
+				return true
+			}
+		} else if namespace == "" && tool.Name == name {
+			return tool.Type == "custom"
+		}
+	}
+	return false
 }
 
 func convertInputMessage(m ResponsesInputMessage) (api.Message, error) {
@@ -1296,13 +1367,14 @@ type ResponsesResponse struct {
 
 type ResponsesOutputItem struct {
 	ID        string                    `json:"id"`
-	Type      string                    `json:"type"` // "message", "function_call", "tool_search_call", or "reasoning"
+	Type      string                    `json:"type"` // "message", "function_call", "custom_tool_call", "tool_search_call", or "reasoning"
 	Status    string                    `json:"status,omitempty"`
 	Role      string                    `json:"role,omitempty"`      // for message
 	Content   []ResponsesOutputContent  `json:"content,omitempty"`   // for message
-	CallID    string                    `json:"call_id,omitempty"`   // for function_call or tool_search_call
-	Name      string                    `json:"name,omitempty"`      // for function_call
-	Namespace string                    `json:"namespace,omitempty"` // for namespaced function_call
+	CallID    string                    `json:"call_id,omitempty"`   // for function_call, custom_tool_call or tool_search_call
+	Name      string                    `json:"name,omitempty"`      // for function_call or custom_tool_call
+	Namespace string                    `json:"namespace,omitempty"` // for namespaced function_call or custom_tool_call
+	Input     *string                   `json:"input,omitempty"`     // for custom_tool_call
 	Execution string                    `json:"execution,omitempty"` // for tool_search_call
 	Arguments any                       `json:"arguments,omitempty"` // string for function_call, object for tool_search_call
 	Action    *ResponsesWebSearchAction `json:"action,omitempty"`    // for web_search_call
@@ -1430,16 +1502,7 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 				})
 				continue
 			}
-			namespace, name := responsesToolCallName(availableTools, tc.Function.Name)
-			output = append(output, ResponsesOutputItem{
-				ID:        fmt.Sprintf("fc_%s_%d", responseID, i),
-				Type:      "function_call",
-				Status:    "completed",
-				CallID:    tc.ID,
-				Namespace: namespace,
-				Name:      name,
-				Arguments: tc.Function.Arguments,
-			})
+			output = append(output, toolCallOutputItem(availableTools, tc, fmt.Sprintf("%s_%d", responseID, i)))
 		}
 	}
 
@@ -1518,6 +1581,38 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 		SafetyIdentifier: nil, // Not supported
 		PromptCacheKey:   nil, // Not supported
 	}
+}
+
+// ToolCallOutputItems returns the output items for calls of the tools that the
+// client provided.
+func ToolCallOutputItems(request ResponsesRequest, toolCalls []api.ToolCall, idPrefix string) []ResponsesOutputItem {
+	availableTools := responsesRequestTools(request)
+	items := make([]ResponsesOutputItem, 0, len(toolCalls))
+	for i, tc := range ToToolCalls(toolCalls) {
+		items = append(items, toolCallOutputItem(availableTools, tc, fmt.Sprintf("%s_%d", idPrefix, i)))
+	}
+	return items
+}
+
+func toolCallOutputItem(tools []ResponsesTool, tc ToolCall, id string) ResponsesOutputItem {
+	namespace, name := responsesToolCallName(tools, tc.Function.Name)
+	item := ResponsesOutputItem{
+		ID:        "fc_" + id,
+		Type:      "function_call",
+		Status:    "completed",
+		CallID:    tc.ID,
+		Namespace: namespace,
+		Name:      name,
+	}
+	if isCustomTool(tools, namespace, name) {
+		input := customToolInput(tc.Function.Arguments)
+		item.ID = "ctc_" + id
+		item.Type = "custom_tool_call"
+		item.Input = &input
+	} else {
+		item.Arguments = tc.Function.Arguments
+	}
+	return item
 }
 
 func toolSearchArguments(arguments string) json.RawMessage {
@@ -1818,8 +1913,8 @@ func (c *ResponsesStreamConverter) processToolCalls(toolCalls []api.ToolCall) []
 	return append(events, c.emitFunctionCallEvents(toolCalls)...)
 }
 
-// emitFunctionCallEvents emits function_call stream events for the given tool
-// calls, stores them for the final output, and advances the output index.
+// emitFunctionCallEvents emits the stream events for the given function or
+// custom tool calls, stores them for the final output, and advances the output index.
 func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCall) []ResponsesStreamEvent {
 	var events []ResponsesStreamEvent
 	converted := ToToolCalls(toolCalls)
@@ -1858,16 +1953,25 @@ func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCa
 			)
 			continue
 		}
-		fcItemID := fmt.Sprintf("fc_%s_%d", rand.Text(), i)
 		namespace, name := responsesToolCallName(availableTools, tc.Function.Name)
 
+		itemType, idPrefix := "function_call", "fc"
+		field, value := "arguments", tc.Function.Arguments
+		eventType := "response.function_call_arguments"
+		if isCustomTool(availableTools, namespace, name) {
+			itemType, idPrefix = "custom_tool_call", "ctc"
+			field, value = "input", customToolInput(tc.Function.Arguments)
+			eventType = "response.custom_tool_call_input"
+		}
+		itemID := fmt.Sprintf("%s_%s_%d", idPrefix, rand.Text(), i)
+
 		toolCallItem := map[string]any{
-			"id":        fcItemID,
-			"type":      "function_call",
-			"status":    "completed",
-			"call_id":   tc.ID,
-			"name":      name,
-			"arguments": tc.Function.Arguments,
+			"id":      itemID,
+			"type":    itemType,
+			"status":  "completed",
+			"call_id": tc.ID,
+			"name":    name,
+			field:     value,
 		}
 		if namespace != "" {
 			toolCallItem["namespace"] = namespace
@@ -1875,12 +1979,12 @@ func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCa
 		c.completedItems = append(c.completedItems, toolCallItem)
 
 		inProgressItem := map[string]any{
-			"id":        fcItemID,
-			"type":      "function_call",
-			"status":    "in_progress",
-			"call_id":   tc.ID,
-			"name":      name,
-			"arguments": "",
+			"id":      itemID,
+			"type":    itemType,
+			"status":  "in_progress",
+			"call_id": tc.ID,
+			"name":    name,
+			field:     "",
 		}
 		if namespace != "" {
 			inProgressItem["namespace"] = namespace
@@ -1890,15 +1994,15 @@ func (c *ResponsesStreamConverter) emitFunctionCallEvents(toolCalls []api.ToolCa
 				"output_index": outputIndex,
 				"item":         inProgressItem,
 			}),
-			c.newEvent("response.function_call_arguments.delta", map[string]any{
-				"item_id":      fcItemID,
+			c.newEvent(eventType+".delta", map[string]any{
+				"item_id":      itemID,
 				"output_index": outputIndex,
-				"delta":        tc.Function.Arguments,
+				"delta":        value,
 			}),
-			c.newEvent("response.function_call_arguments.done", map[string]any{
-				"item_id":      fcItemID,
+			c.newEvent(eventType+".done", map[string]any{
+				"item_id":      itemID,
 				"output_index": outputIndex,
-				"arguments":    tc.Function.Arguments,
+				field:          value,
 			}),
 			c.newEvent("response.output_item.done", map[string]any{
 				"output_index": outputIndex,

@@ -1050,6 +1050,54 @@ func TestWebSearchResponsesWriterNonStreamingSurfacesMixedToolCalls(t *testing.T
 	}
 }
 
+func TestWebSearchResponsesWriterNonStreamingKeepsMixedToolCallIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	request := openai.ResponsesRequest{Model: "test-model", Tools: []openai.ResponsesTool{
+		{Type: "web_search"},
+		{Type: "custom", Name: "apply_patch"},
+		{Type: "namespace", Name: "weather", Tools: []openai.ResponsesTool{{Type: "function", Name: "get"}}},
+	}}
+	inner := &ResponsesWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, model: request.Model, responseID: "resp_test", itemID: "msg_test", request: request}
+	writer := &WebSearchResponsesWriter{
+		BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, inner: inner, req: request,
+		chat: &api.ChatRequest{Model: request.Model, Tools: api.Tools{openai.WebSearchFunctionTool()}},
+		search: func(context.Context, string) (*api.WebSearchResponse, error) {
+			return &api.WebSearchResponse{}, nil
+		},
+		followUpChat: func(context.Context, []api.Message, api.Tools) (api.ChatResponse, error) {
+			return api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "done"}}, nil
+		},
+	}
+
+	data, _ := json.Marshal(api.ChatResponse{Done: true, Message: api.Message{ToolCalls: []api.ToolCall{
+		{ID: "call_1", Function: api.ToolCallFunction{Name: "web_search", Arguments: testArgs(map[string]any{"query": "weather"})}},
+		{ID: "call_2", Function: api.ToolCallFunction{Name: "apply_patch", Arguments: testArgs(map[string]any{"input": "*** Begin Patch"})}},
+		{ID: "call_3", Function: api.ToolCallFunction{Name: "weather.get", Arguments: testArgs(map[string]any{"city": "SF"})}},
+	}}})
+	if _, err := writer.Write(data); err != nil {
+		t.Fatal(err)
+	}
+
+	var response openai.ResponsesResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v: %s", err, recorder.Body.String())
+	}
+	calls := make(map[string]openai.ResponsesOutputItem)
+	for _, item := range response.Output {
+		if item.CallID != "" {
+			calls[item.CallID] = item
+		}
+	}
+	if got := calls["call_2"]; got.Type != "custom_tool_call" || got.Name != "apply_patch" || got.Input == nil || *got.Input != "*** Begin Patch" {
+		t.Errorf("custom tool call = %#v", got)
+	}
+	if got := calls["call_3"]; got.Type != "function_call" || got.Namespace != "weather" || got.Name != "get" {
+		t.Errorf("namespaced function call = %#v", got)
+	}
+}
+
 func TestWebSearchResponsesWriterStreamingSurfacesMixedToolCalls(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
