@@ -244,7 +244,7 @@ func TestSimpleCompactorRetriesEmptySummaryWithThinkFalse(t *testing.T) {
 		},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
-		ContextWindowTokens: 100,
+		ContextWindowTokens: 512,
 		KeepUserTurns:       1,
 		Threshold:           0.5,
 	}}
@@ -287,7 +287,7 @@ func TestSimpleCompactorIgnoresUnsupportedThinkFalseFallback(t *testing.T) {
 		},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
-		ContextWindowTokens: 100,
+		ContextWindowTokens: 512,
 		KeepUserTurns:       1,
 		Threshold:           0.5,
 	}}
@@ -329,7 +329,7 @@ func TestSimpleCompactorFallsBackToUnsetThinkWhenThinkFalseUnsupported(t *testin
 		},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
-		ContextWindowTokens: 100,
+		ContextWindowTokens: 512,
 		KeepUserTurns:       1,
 		Threshold:           0.5,
 	}}
@@ -409,7 +409,7 @@ func TestSimpleCompactorCanArchiveWholeShortChat(t *testing.T) {
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
-		ContextWindowTokens: 100,
+		ContextWindowTokens: 512,
 		KeepUserTurns:       3,
 		Threshold:           0.5,
 	}}
@@ -421,7 +421,7 @@ func TestSimpleCompactorCanArchiveWholeShortChat(t *testing.T) {
 			{Role: "user", Content: "only request"},
 			{Role: "assistant", Content: strings.Repeat("only answer ", 40)},
 		},
-		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 75}},
+		Latest: api.ChatResponse{Metrics: api.Metrics{PromptEvalCount: 300}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -478,7 +478,7 @@ func TestSimpleCompactorUsesEstimatedMessagesWhenPromptEvalMissing(t *testing.T)
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
-		ContextWindowTokens: 100,
+		ContextWindowTokens: 512,
 		KeepUserTurns:       1,
 		Threshold:           0.8,
 	}}
@@ -495,7 +495,7 @@ func TestSimpleCompactorUsesEstimatedMessagesWhenPromptEvalMissing(t *testing.T)
 					Name: "read",
 				},
 			}}},
-			{Role: "tool", ToolName: "read", ToolCallID: "call-1", Content: strings.Repeat("x", 360)},
+			{Role: "tool", ToolName: "read", ToolCallID: "call-1", Content: strings.Repeat("x", 1600)},
 		},
 	})
 	if err != nil {
@@ -647,7 +647,7 @@ func TestSimpleCompactorForceCompactsWithoutPromptEvalCount(t *testing.T) {
 		}},
 	}
 	compactor := &SimpleCompactor{Client: client, Options: CompactionOptions{
-		ContextWindowTokens: 100,
+		ContextWindowTokens: 512,
 		KeepUserTurns:       1,
 		Threshold:           0.8,
 	}}
@@ -991,5 +991,56 @@ func TestChopHistoryTokensResolver(t *testing.T) {
 	c.Options.ChopToolExchangeHistoryTokens = -1
 	if got := c.chopHistoryTokens(); got != -1 {
 		t.Fatalf("disabled chop history tokens = %d, want -1", got)
+	}
+}
+
+func TestCompactionBudgetsToolArgumentsAndPriorSummary(t *testing.T) {
+	large := strings.Repeat("line\n", 4000)
+	for _, tc := range []struct {
+		name, key string
+		value     any
+	}{
+		{"write", "content", large},
+		{"edit", "edits", []any{map[string]any{"new_text": large}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeClient{responses: [][]api.ChatResponse{{{Done: true, Message: api.Message{Content: "short summary"}}}}}
+			c := SimpleCompactor{Client: client, Options: CompactionOptions{ContextWindowTokens: 4096}}
+			args := api.NewToolCallFunctionArguments()
+			args.Set("path", "example.txt")
+			args.Set(tc.key, tc.value)
+			original := args.String()
+			msgs := append(CompactionSummaryMessages(strings.Repeat("older ", 3000), false),
+				api.Message{Role: "user", Content: "update example.txt"},
+				api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "call", Function: api.ToolCallFunction{Name: tc.name, Arguments: args}}}},
+				api.Message{Role: "tool", ToolName: tc.name, ToolCallID: "call", Content: "ok"})
+			res, err := c.MaybeCompact(t.Context(), CompactionRequest{Messages: msgs, Force: true})
+			if err != nil || !res.Compacted || len(client.requests) != 1 {
+				t.Fatalf("compacted %t, err %v", res.Compacted, err)
+			}
+			req := client.requests[0]
+			body := req.Messages[1].Content
+			if n := estimateCompactionTokens(body); n > c.compactionPromptBodyBudgetTokens(nil) || req.Options["num_predict"].(int) <= 1 {
+				t.Fatalf("body %d tokens, options %v", n, req.Options)
+			}
+			for _, want := range []string{"Previous summary:", "example.txt", "tool argument truncated", "update example.txt"} {
+				if !strings.Contains(body, want) {
+					t.Errorf("missing %q", want)
+				}
+			}
+			if msgs[3].ToolCalls[0].Function.Arguments.String() != original {
+				t.Fatal("mutated original tool arguments")
+			}
+		})
+	}
+}
+
+func TestCompactionStopsBeforeSendingOversizedPrompt(t *testing.T) {
+	client := &fakeClient{}
+	c := SimpleCompactor{Client: client, Options: CompactionOptions{ContextWindowTokens: 100}}
+	msgs := []api.Message{{Role: "user", Content: strings.Repeat("keep me", 100)}}
+	res, err := c.MaybeCompact(t.Context(), CompactionRequest{Messages: msgs, Force: true})
+	if err == nil || len(client.requests) != 0 || res.Compacted || len(res.Messages) != 1 || res.Messages[0].Content != msgs[0].Content {
+		t.Fatalf("result %+v, requests %d, err %v", res, len(client.requests), err)
 	}
 }
