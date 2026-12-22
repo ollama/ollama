@@ -979,16 +979,20 @@ func TestReadRejectsInvalidRange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := (&Read{}).Execute(context.Background(), agent.ToolContext{WorkingDir: dir}, map[string]any{
-		"path":  "note.txt",
-		"start": 4,
-		"end":   2,
-	})
-	if err == nil {
-		t.Fatal("expected invalid range to fail")
+	for _, args := range []map[string]any{
+		{"path": "note.txt", "start": 4, "end": 2},
+		{"path": "note.txt", "end": 0},
+		{"path": "note.txt", "end": -1},
+		{"path": "note.txt", "end": "0"},
+	} {
+		_, err := (&Read{}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, args)
+		if err == nil || !strings.Contains(err.Error(), "end must") {
+			t.Errorf("read %v: expected invalid end, got %v", args, err)
+		}
 	}
-	if !strings.Contains(err.Error(), "end must") {
-		t.Fatalf("err = %v", err)
+	r, err := (&Read{}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, map[string]any{"path": "note.txt", "start": 2})
+	if err != nil || r.Content != "two\n" {
+		t.Fatalf("omitted end: %q, %v", r.Content, err)
 	}
 }
 
