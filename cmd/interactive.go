@@ -670,8 +670,11 @@ func NewCreateRequest(name string, opts runOptions) *api.CreateRequest {
 		From:  cmp.Or(parentModel, opts.Model),
 	}
 
-	if opts.System != "" {
-		req.System = opts.System
+	req.System = opts.System
+	// Creating from the parent skips the loaded model's custom layers.
+	if req.From != opts.Model {
+		req.System = cmp.Or(opts.System, opts.LoadedSystem)
+		req.Template = opts.LoadedTemplate
 	}
 
 	if len(opts.Options) > 0 {
