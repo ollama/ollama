@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -631,6 +632,11 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			thinking: "plan", calls: []string{"Bash"},
 		},
 		{
+			name: "literal invoke close after thinking", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + bash + glimmerTestATEM("Bash", `<atem:parameter name="command">echo '</atem:invoke>'</atem:parameter>`) + glimmerEndTurnTag,
+			thinking: "plan", calls: []string{"Bash"},
+		},
+		{
 			name: "partial header does not expose thinking", renderer: "glimmer-1.5", tools: tools,
 			input: plan + unfinished, thinking: "plan" + unfinished,
 		},
@@ -801,6 +807,188 @@ func TestGlimmerParserFumbledRecipientStreaming(t *testing.T) {
 		if calls[0].Function.Name != "muse.bash" {
 			t.Fatalf("split %d: call name = %q", split, calls[0].Function.Name)
 		}
+	}
+}
+
+func TestGlimmerParserPendingCallChain(t *testing.T) {
+	p := &GlimmerParser{}
+	p.Init([]api.Tool{glimmerTestTool("Read", nil)}, nil, nil)
+	header := glimmerAssistantHeaderPrefix + " to=Bash" + glimmerMessageTag
+	prefix := " to=self" + glimmerMessageTag + "plan" + header +
+		glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">`
+	if c, h, calls, err := p.Add(prefix, false); err != nil || c != "" || h != "plan" || len(calls) != 0 {
+		t.Fatalf("prefix: content=%q thinking=%q calls=%v err=%v", c, h, calls, err)
+	}
+
+	// With room to append, neither extending the parameter nor waiting for
+	// the next header should copy the buffer or decode the first call again.
+	p.buffer.Grow(1024)
+	pending := func(chunk string) {
+		if c, h, calls, err := p.Add(chunk, false); err != nil || c != "" || h != "" || len(calls) != 0 {
+			t.Fatalf("chunk %q: content=%q thinking=%q calls=%v err=%v", chunk, c, h, calls, err)
+		}
+	}
+	if n := testing.AllocsPerRun(100, func() { pending("x") }); n != 0 {
+		t.Errorf("parameter: %v allocations per chunk, want none", n)
+	}
+	pending(glimmerATEMParamClose + glimmerATEMInvokeClose + glimmerATEMCallsClose)
+	if n := testing.AllocsPerRun(100, func() { pending(" ") }); n != 0 {
+		t.Errorf("next header: %v allocations per chunk, want none", n)
+	}
+
+	second := header + glimmerTestATEM("Bash", "") + glimmerEndTurnTag
+	for i := range len(second) - 1 {
+		pending(second[i : i+1])
+	}
+	c, h, calls, err := p.Add(second[len(second)-1:], false)
+	if err != nil || c != "" || h != "" || len(calls) != 2 || calls[0].Function.Index != 0 || calls[1].Function.Index != 1 {
+		t.Fatalf("terminator: content=%q thinking=%q calls=%v err=%v", c, h, calls, err)
+	}
+	if c, h, calls, err := p.Add("", true); err != nil || c != "" || h != "" || len(calls) != 0 {
+		t.Fatalf("EOF: content=%q thinking=%q calls=%v err=%v", c, h, calls, err)
+	}
+}
+
+func TestGlimmerBlockScanResumesAtSplitTag(t *testing.T) {
+	var scan glimmerBlockScan
+	prefix := glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">` + strings.Repeat("x", 4096)
+	for i := range len(glimmerATEMParamClose) {
+		input := prefix + glimmerATEMParamClose[:i]
+		if _, status := scan.scan(input, false); status != glimmerHeaderPending || scan.pos != len(prefix) {
+			t.Fatalf("split %d: status=%d resume=%d, want pending at %d", i, status, scan.pos, len(prefix))
+		}
+	}
+	body := prefix + glimmerATEMParamClose + glimmerATEMInvokeClose + "\u2002" + glimmerATEMCallsClose
+	for i := len(prefix) + len(glimmerATEMParamClose); i < len(body); i++ {
+		if _, status := scan.scan(body[:i], false); status != glimmerHeaderPending {
+			t.Fatalf("byte %d: status=%d, want pending", i, status)
+		}
+	}
+	if end, status := scan.scan(body+glimmerEndTurnTag, false); status != glimmerHeaderValid || end != len(body) {
+		t.Fatalf("status=%d end=%d, want valid at %d", status, end, len(body))
+	}
+}
+
+func TestGlimmerParserRecoveredCallLiteralTags(t *testing.T) {
+	tools := []api.Tool{glimmerTestTool("ns.Read", nil)}
+	for _, tc := range []struct{ recipient, name, command string }{
+		{"Bash", "Bash", `grep -n "</atem:invoke>" glimmer.go`},
+		{"ns", "ns.Read", glimmerATEMInvokeClose + glimmerEndMessageTag},
+		{"ns", "ns.Read", glimmerEndMessageTag + glimmerATEMCallsOpen},
+	} {
+		body := glimmerTestATEM(tc.name, `<atem:parameter name="command">`+tc.command+`</atem:parameter>`)
+		input := " to=" + tc.recipient + glimmerMessageTag + body + glimmerEndMessageTag
+		p := &GlimmerParser{}
+		p.Init(tools, nil, nil)
+		content, thinking, calls, err := p.Add(input, false)
+		if err != nil || content != "" || thinking != "" || len(calls) != 1 || calls[0].Function.Name != tc.name {
+			t.Errorf("%q: content=%q thinking=%q calls=%v err=%v", tc.command, content, thinking, calls, err)
+			continue
+		}
+		if got, _ := calls[0].Function.Arguments.Get("command"); got != tc.command {
+			t.Errorf("command = %q, want %q", got, tc.command)
+		}
+	}
+}
+
+func TestGlimmerParserTruncatedCallCannotBorrowLaterMessageClose(t *testing.T) {
+	laterBody := "literal " + glimmerATEMInvokeClose + glimmerATEMCallsClose
+	laterMessage := glimmerEndMessageTag + glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag + laterBody + glimmerEndTurnTag
+	for _, tc := range []struct{ name, truncated string }{
+		{
+			name:      "open parameter control",
+			truncated: glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">abc`,
+		},
+		{
+			name:      "no parameter",
+			truncated: glimmerATEMCallsOpen + `<atem:invoke name="Bash">`,
+		},
+		{
+			name:      "closed parameter",
+			truncated: glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">abc</atem:parameter>`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := " to=Bash" + glimmerMessageTag + tc.truncated + laterMessage
+			end, status := glimmerUnlistedBlock(tc.truncated+laterMessage, true)
+			if end != 0 || status != glimmerHeaderInvalid {
+				t.Errorf("scanner end=%d status=%d, want invalid block at the message boundary", end, status)
+			}
+
+			check := func(chunks ...string) {
+				t.Helper()
+				p := &GlimmerParser{renderer: "glimmer-1.5"}
+				p.Init([]api.Tool{glimmerTestTool("Read", nil)}, nil, nil)
+				var content, thinking string
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					gotContent, gotThinking, gotCalls, err := p.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						t.Fatalf("chunk %d: %v", i, err)
+					}
+					content += gotContent
+					thinking += gotThinking
+					calls = append(calls, gotCalls...)
+				}
+				want := tc.truncated + laterBody
+				if content != want || thinking != "" || len(calls) != 0 {
+					t.Fatalf("content=%q thinking=%q calls=%v, want content=%q and no thinking or calls", content, thinking, calls, want)
+				}
+			}
+
+			check(input)
+			for split := 0; split <= len(input); split++ {
+				check(input[:split], input[split:])
+			}
+			chunks := make([]string, len(input))
+			for i := range chunks {
+				chunks[i] = input[i : i+1]
+			}
+			check(chunks...)
+		})
+	}
+}
+
+func TestGlimmerParserUndeclaredArgumentValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, want string
+	}{
+		{name: "integer", value: "42", want: `{"value":42}`},
+		{name: "large integer", value: "9007199254740993", want: `{"value":9007199254740993}`},
+		{name: "nested large integer", value: `{"ids":[9007199254740993]}`, want: `{"value":{"ids":[9007199254740993]}}`},
+		{name: "large exponent", value: "1e400", want: `{"value":1e400}`},
+		{name: "decimal", value: "3.14", want: `{"value":3.14}`},
+		{name: "quoted string", value: `"hello"`, want: `{"value":"hello"}`},
+		{name: "boolean", value: "true", want: `{"value":true}`},
+		{name: "null", value: "null", want: `{"value":null}`},
+		{name: "array", value: "[1,2,3]", want: `{"value":[1,2,3]}`},
+		{name: "literal text", value: "3 emails", want: `{"value":"3 emails"}`},
+		{name: "trailing text", value: "42 trailing", want: `{"value":"42 trailing"}`},
+		{name: "malformed array suffix", value: "42]", want: `{"value":"42]"}`},
+		{name: "malformed object suffix", value: "42}", want: `{"value":"42}"}`},
+		{name: "malformed suffix and trailing text", value: "42] trailing", want: `{"value":"42] trailing"}`},
+		{name: "malformed boolean suffix", value: "true]", want: `{"value":"true]"}`},
+		{name: "malformed string suffix", value: `"x"}`, want: `{"value":"\"x\"}"}`},
+		{name: "malformed composite suffix", value: `{"x":1}]`, want: `{"value":"{\"x\":1}]"}`},
+		{name: "empty", value: "", want: `{"value":""}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := glimmerTestATEM("Lookup", `<atem:parameter name="value">`+tc.value+`</atem:parameter>`)
+			input := " to=Lookup" + glimmerMessageTag + body + glimmerEndTurnTag
+			p := &GlimmerParser{}
+			p.Init([]api.Tool{glimmerTestTool("Read", nil)}, nil, nil)
+			content, thinking, calls, err := p.Add(input, true)
+			if err != nil || content != "" || thinking != "" || len(calls) != 1 || calls[0].Function.Name != "Lookup" {
+				t.Fatalf("content=%q thinking=%q calls=%v err=%v", content, thinking, calls, err)
+			}
+			got, err := json.Marshal(calls[0].Function.Arguments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("arguments = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 

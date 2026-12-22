@@ -59,17 +59,13 @@ func (w *AnthropicWriter) writeEvent(eventType string, data any) error {
 }
 
 func (w *AnthropicWriter) writeResponse(data []byte) (int, error) {
-	var chunk struct {
-		api.ChatResponse
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &chunk); err != nil {
+	chatResponse, errMsg, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
-	if w.stream && chunk.Error != "" {
+	if w.stream && errMsg != "" {
 		return w.writeError(data)
 	}
-	chatResponse := chunk.ChatResponse
 
 	if w.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
@@ -164,18 +160,14 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 		return w.inner.writeError(data)
 	}
 
-	var chunk struct {
-		api.ChatResponse
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &chunk); err != nil {
+	chatResponse, errMsg, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
-	if w.stream && chunk.Error != "" {
+	if w.stream && errMsg != "" {
 		w.terminalSent = true
 		return w.inner.writeError(data)
 	}
-	chatResponse := chunk.ChatResponse
 	w.recordObservedUsage(chatResponse.Metrics)
 
 	if w.stream && w.loopInFlight {

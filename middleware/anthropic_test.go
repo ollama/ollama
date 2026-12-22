@@ -434,6 +434,28 @@ func TestAnthropicMessagesMiddleware_InvalidJSON(t *testing.T) {
 	}
 }
 
+func TestAnthropicWriterPreservesToolInput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, input := range []string{`{}`, `null`, `{"z":1e400,"a":[{"id":9007199254740993,"b":true}]}`} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		writer := AnthropicWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}}
+		chunk := `{"message":{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"lookup","arguments":` + input + `}}]},"done":true}`
+		if _, err := writer.Write([]byte(chunk)); err != nil {
+			t.Fatalf("input %s: %v", input, err)
+		}
+		var response struct {
+			Content []struct{ Input json.RawMessage }
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if len(response.Content) != 1 || string(response.Content[0].Input) != input {
+			t.Errorf("want tool input %s, got %s", input, recorder.Body)
+		}
+	}
+}
+
 func TestAnthropicWriter_NonStreaming(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

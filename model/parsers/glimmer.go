@@ -1,8 +1,11 @@
 package parsers
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"unicode"
@@ -50,6 +53,10 @@ type GlimmerParser struct {
 	// fallback only applies while nothing has streamed, so a message either
 	// becomes a tool call or streams as content — never half of each.
 	contentStreamed bool
+
+	// A held body and a possible next message can both be in the buffer.
+	block    glimmerBlockScan
+	implicit glimmerHeaderScan
 }
 
 func (p *GlimmerParser) HasToolSupport() bool     { return true }
@@ -72,9 +79,19 @@ func (p *GlimmerParser) PreservedTokens() []string {
 	return []string{glimmerStartTag, glimmerMessageTag, glimmerEndMessageTag, glimmerEndTurnTag}
 }
 
+// Scan offsets are relative to the current buffer, not the whole response.
+func (p *GlimmerParser) resetBuffer(rest string) {
+	p.buffer.Reset()
+	if rest != "" {
+		p.buffer.WriteString(rest)
+	}
+	p.block = glimmerBlockScan{}
+	p.implicit = glimmerHeaderScan{}
+}
+
 func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.state = glimmerParserHeader
-	p.buffer.Reset()
+	p.resetBuffer("")
 	p.recipient = ""
 	p.tools = glimmerToolsByName(tools)
 	p.callIndex = 0
@@ -136,8 +153,7 @@ func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string
 	acc := p.buffer.String()
 	if strings.HasPrefix(acc, glimmerAssistantHeaderPrefix) {
 		acc = acc[len(glimmerAssistantHeaderPrefix):]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc)
+		p.resetBuffer(acc)
 	} else if strings.HasPrefix(glimmerAssistantHeaderPrefix, acc) && strings.HasPrefix(acc, "<") && !done {
 		return false, ""
 	}
@@ -147,13 +163,12 @@ func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string
 		if !done {
 			return false, ""
 		}
-		p.buffer.Reset()
+		p.resetBuffer("")
 		return acc != "", acc
 	}
 
 	header := strings.TrimSpace(acc[:idx])
-	p.buffer.Reset()
-	p.buffer.WriteString(acc[idx+len(glimmerMessageTag):])
+	p.resetBuffer(acc[idx+len(glimmerMessageTag):])
 	recipient, addressed := strings.CutPrefix(header, "to=")
 	p.recipient = strings.TrimSpace(recipient)
 	_, isTool := glimmerResolveToolName(p.tools, p.recipient)
@@ -193,7 +208,7 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 		hold = glimmerMayBeATEM(acc, done)
 	}
 	if hold && p.canRecoverToolCall() && p.recipient != "" {
-		controlStart, _ = glimmerUnlistedBlock(acc, done)
+		controlStart, _ = p.block.scan(acc, done)
 	} else if hold {
 		if close := strings.Index(acc[controlStart:], glimmerATEMCallsClose); close >= 0 {
 			controlStart += close + len(glimmerATEMCallsClose)
@@ -202,36 +217,31 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 		}
 	}
 
-	idx, markerLen := glimmerBodyTerminator(acc[controlStart:])
-	if idx >= 0 {
+	// A pending call may contain a literal terminator. Only search the text
+	// before it, not the growing argument on every chunk.
+	implicitIdx, waitForImplicit := p.implicitHeaderStart(acc, controlStart, done, &p.implicit)
+	limit := len(acc)
+	if implicitIdx >= 0 {
+		limit = implicitIdx
+	}
+	if idx, markerLen := glimmerBodyTerminator(acc[controlStart:limit]); idx >= 0 {
 		idx += controlStart
+		p.resetBuffer(acc[idx+markerLen:])
+		return true, acc[:idx], true
 	}
-	implicitIdx, waitForImplicit := p.implicitHeaderStart(acc, controlStart, done)
-	if implicitIdx >= 0 && !waitForImplicit && (idx < 0 || implicitIdx < idx) {
-		body = acc[:implicitIdx]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc[implicitIdx:])
-		return true, body, true
-	}
-	// A pending call may contain a literal terminator in an argument.
-	if idx >= 0 && (!waitForImplicit || idx < implicitIdx) {
-		body = acc[:idx]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc[idx+markerLen:])
-		return true, body, true
+	if implicitIdx >= 0 {
+		if waitForImplicit && (hold || implicitIdx == 0) {
+			return false, "", false
+		}
+		p.resetBuffer(acc[implicitIdx:])
+		return true, acc[:implicitIdx], !waitForImplicit
 	}
 	if done {
-		p.buffer.Reset()
+		p.resetBuffer("")
 		return acc != "" || p.state == glimmerParserTool, acc, true
 	}
 	if hold {
 		return false, "", false
-	}
-	if waitForImplicit {
-		body = acc[:implicitIdx]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc[implicitIdx:])
-		return body != "", body, false
 	}
 
 	keep := 0
@@ -242,12 +252,19 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 		return false, "", false
 	}
 	body = acc[:len(acc)-keep]
-	p.buffer.Reset()
-	p.buffer.WriteString(acc[len(acc)-keep:])
+	p.resetBuffer(acc[len(acc)-keep:])
 	return body != "", body, false
 }
 
-func (p *GlimmerParser) implicitHeaderStart(s string, search int, done bool) (idx int, wait bool) {
+// A chain of unlisted calls is speculative until it ends with a message
+// terminator or a known header. Remember the prefix already validated.
+type glimmerHeaderScan struct {
+	start   int // offset of the candidate header in the buffer
+	checked int // bytes validated relative to start
+	block   glimmerBlockScan
+}
+
+func (p *GlimmerParser) implicitHeaderStart(s string, search int, done bool, scan *glimmerHeaderScan) (idx int, wait bool) {
 	for {
 		i := strings.Index(s[search:], glimmerStartTag)
 		if i < 0 {
@@ -255,7 +272,10 @@ func (p *GlimmerParser) implicitHeaderStart(s string, search int, done bool) (id
 		}
 		i += search
 
-		switch p.assistantHeaderStatus(s[i:], done) {
+		if i != scan.start {
+			*scan = glimmerHeaderScan{start: i}
+		}
+		switch p.assistantHeaderStatus(s[i:], done, scan) {
 		case glimmerHeaderValid:
 			return i, false
 		case glimmerHeaderPending:
@@ -282,10 +302,21 @@ const (
 	glimmerHeaderValid
 )
 
-func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeaderStatus {
+func (p *GlimmerParser) assistantHeaderStatus(input string, done bool, scan *glimmerHeaderScan) glimmerHeaderStatus {
 	const bare = glimmerAssistantHeaderPrefix + glimmerMessageTag
 	const addressed = glimmerAssistantHeaderPrefix + " to="
 	for {
+		s := input[scan.checked:]
+		if scan.checked > 0 {
+			s = strings.TrimLeftFunc(s, unicode.IsSpace)
+			scan.checked = len(input) - len(s)
+			if strings.HasPrefix(s, glimmerEndMessageTag) || strings.HasPrefix(s, glimmerEndTurnTag) || done && s == "" {
+				return glimmerHeaderValid
+			}
+			if !done && (!utf8.FullRuneInString(s) || strings.HasPrefix(glimmerEndMessageTag, s) || strings.HasPrefix(glimmerEndTurnTag, s)) {
+				return glimmerHeaderPending
+			}
+		}
 		if strings.HasPrefix(s, bare) {
 			return glimmerHeaderValid
 		}
@@ -315,7 +346,7 @@ func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeader
 		if len(p.tools) == 0 || !glimmerToolRecipient(recipient) || !glimmerMayBeATEM(body, done) {
 			return glimmerHeaderInvalid
 		}
-		end, status := glimmerUnlistedBlock(body, done)
+		end, status := scan.block.scan(body, done)
 		if status != glimmerHeaderValid {
 			return status
 		}
@@ -323,28 +354,91 @@ func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeader
 		if err != nil || name != recipient {
 			return glimmerHeaderInvalid
 		}
-		s = strings.TrimLeftFunc(body[end:], unicode.IsSpace)
-		if i, _ := glimmerBodyTerminator(s); i == 0 || done && s == "" {
-			return glimmerHeaderValid
-		}
-		if !done && (!utf8.FullRuneInString(s) || strings.HasPrefix(glimmerEndMessageTag, s) || strings.HasPrefix(glimmerEndTurnTag, s)) {
-			return glimmerHeaderPending
-		}
+		scan.checked = len(input) - len(body) + end
+		scan.block = glimmerBlockScan{}
 	}
 }
 
-// Shield literal control tokens in arguments, but don't let a truncated call
-// borrow the closing tags of a later message.
 func glimmerUnlistedBlock(s string, done bool) (int, glimmerHeaderStatus) {
-	block, tail, _ := strings.Cut(s, glimmerATEMInvokeClose)
-	if open := strings.LastIndex(block, glimmerATEMCallsOpen); open > 0 {
-		before := block[:open]
-		if i, _ := glimmerBodyTerminator(before); i >= 0 || strings.Contains(before, glimmerAssistantHeaderPrefix) {
-			return 0, glimmerHeaderInvalid
+	var block glimmerBlockScan
+	return block.scan(s, done)
+}
+
+type glimmerBlockScan struct {
+	pos              int // first unclassified byte, possibly the start of a split tag
+	inParam          bool
+	sawBoundary      bool
+	afterCallsOpen   bool
+	afterInvokeClose bool
+}
+
+// glimmerBlockTag returns the tag at the leading '<', "" for a split tag,
+// or just "<" for a literal that cannot become a control tag.
+func glimmerBlockTag(s string) string {
+	for _, tag := range []string{
+		glimmerATEMParamOpen, glimmerATEMParamClose, glimmerAssistantHeaderPrefix,
+		glimmerEndMessageTag, glimmerEndTurnTag, glimmerATEMCallsOpen, glimmerATEMInvokeClose,
+	} {
+		if strings.HasPrefix(s, tag) {
+			return tag
+		}
+		if strings.HasPrefix(tag, s) {
+			return ""
 		}
 	}
-	if rest, ok := strings.CutPrefix(strings.TrimLeftFunc(tail, unicode.IsSpace), glimmerATEMCallsClose); ok {
-		return len(s) - len(rest), glimmerHeaderValid
+	return "<"
+}
+
+// Shield literal control tokens in arguments, but don't let a truncated call
+// borrow the closing tags of a later message. Each chunk extends the same s.
+func (b *glimmerBlockScan) scan(s string, done bool) (int, glimmerHeaderStatus) {
+	for b.pos < len(s) {
+		rest := s[b.pos:]
+		if b.afterInvokeClose || b.afterCallsOpen {
+			rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
+			b.pos = len(s) - len(rest)
+			if b.afterInvokeClose {
+				if strings.HasPrefix(rest, glimmerATEMCallsClose) {
+					return b.pos + len(glimmerATEMCallsClose), glimmerHeaderValid
+				}
+				break
+			}
+			// A wrapper after a boundary can be literal; require an invoke.
+			if strings.HasPrefix(rest, glimmerATEMInvokeOpen) {
+				return 0, glimmerHeaderInvalid
+			}
+			if !utf8.FullRuneInString(rest) || strings.HasPrefix(glimmerATEMInvokeOpen, rest) {
+				break
+			}
+			b.afterCallsOpen = false
+		}
+
+		i := strings.IndexByte(rest, '<')
+		if i < 0 {
+			b.pos = len(s)
+			break
+		}
+		b.pos += i
+		tag := glimmerBlockTag(rest[i:])
+		if tag == "" {
+			break
+		}
+		switch tag {
+		case glimmerATEMParamOpen:
+			b.inParam = true
+		case glimmerATEMParamClose:
+			b.inParam, b.sawBoundary = false, false
+		case glimmerAssistantHeaderPrefix, glimmerEndMessageTag, glimmerEndTurnTag:
+			if !b.inParam {
+				return 0, glimmerHeaderInvalid
+			}
+			b.sawBoundary = true
+		case glimmerATEMCallsOpen:
+			b.afterCallsOpen = b.sawBoundary
+		case glimmerATEMInvokeClose:
+			b.afterInvokeClose = !b.inParam
+		}
+		b.pos += len(tag)
 	}
 	if done {
 		return 0, glimmerHeaderInvalid
@@ -392,7 +486,7 @@ func (p *GlimmerParser) commentaryATEM(s string, done bool) (start int, hold boo
 		if i, _ := glimmerBodyTerminator(text); i >= 0 {
 			return start, false
 		}
-		if i, pending := p.implicitHeaderStart(text, 0, done); i >= 0 && !pending {
+		if i, pending := p.implicitHeaderStart(text, 0, done, &glimmerHeaderScan{}); i >= 0 && !pending {
 			return start, false
 		}
 		if closed || !hasParam {
@@ -601,8 +695,10 @@ func (p *GlimmerParser) parseATEM(body string) (string, api.ToolCallFunctionArgu
 		}
 		// With no tool schema, Glimmer keeps non-JSON values as literal text.
 		if !declaredTool {
+			dec := json.NewDecoder(bytes.NewReader([]byte(value)))
+			dec.UseNumber()
 			var arg any
-			if json.Unmarshal([]byte(value), &arg) != nil {
+			if err := dec.Decode(&arg); err != nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
 				arg = value
 			}
 			args.Set(paramName, arg)
