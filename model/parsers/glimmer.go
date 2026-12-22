@@ -353,8 +353,8 @@ func glimmerUnlistedBlock(s string, done bool) (int, glimmerHeaderStatus) {
 }
 
 func (p *GlimmerParser) validAssistantRecipient(recipient string) bool {
-	return recipient == "self" || recipient == "user" || p.isCommentaryRecipient(recipient) ||
-		p.tools[recipient].Function.Name != ""
+	_, isTool := glimmerResolveToolName(p.tools, recipient)
+	return recipient == "self" || recipient == "user" || p.isCommentaryRecipient(recipient) || isTool
 }
 
 func glimmerToolRecipient(name string) bool {

@@ -631,6 +631,12 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			thinking: "plan", calls: []string{"Bash"},
 		},
 		{
+			name: "namespaced recipient after thinking", renderer: "glimmer-1.5", tools: tools[:1],
+			input: plan + glimmerAssistantHeaderPrefix + " to=lookup.lookup" + glimmerMessageTag +
+				glimmerTestATEM("lookup", "") + glimmerEndTurnTag,
+			thinking: "plan", calls: []string{"lookup"},
+		},
+		{
 			name: "partial header does not expose thinking", renderer: "glimmer-1.5", tools: tools,
 			input: plan + unfinished, thinking: "plan" + unfinished,
 		},
