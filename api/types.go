@@ -1222,16 +1222,24 @@ type Tensor struct {
 }
 
 func (m *Metrics) Summary() {
+	for _, line := range m.SummaryLines() {
+		fmt.Fprintln(os.Stderr, line)
+	}
+}
+
+// SummaryLines formats the available timing and token metrics for display.
+func (m *Metrics) SummaryLines() []string {
+	var lines []string
 	if m.TotalDuration > 0 {
-		fmt.Fprintf(os.Stderr, "total duration:       %v\n", m.TotalDuration)
+		lines = append(lines, fmt.Sprintf("total duration:       %v", m.TotalDuration))
 	}
 
 	if m.LoadDuration > 0 {
-		fmt.Fprintf(os.Stderr, "load duration:        %v\n", m.LoadDuration)
+		lines = append(lines, fmt.Sprintf("load duration:        %v", m.LoadDuration))
 	}
 
 	if m.PromptEvalCount > 0 {
-		fmt.Fprintf(os.Stderr, "prompt eval count:    %d token(s)\n", m.PromptEvalCount)
+		lines = append(lines, fmt.Sprintf("prompt eval count:    %d token(s)", m.PromptEvalCount))
 	}
 
 	cached := 0
@@ -1239,23 +1247,24 @@ func (m *Metrics) Summary() {
 		cached = *m.PromptEvalCachedCount
 	}
 	if cached > 0 {
-		fmt.Fprintf(os.Stderr, "prompt eval cached:   %d token(s)\n", cached)
+		lines = append(lines, fmt.Sprintf("prompt eval cached:   %d token(s)", cached))
 	}
 
 	if m.PromptEvalDuration > 0 {
-		fmt.Fprintf(os.Stderr, "prompt eval duration: %s\n", m.PromptEvalDuration)
+		lines = append(lines, fmt.Sprintf("prompt eval duration: %s", m.PromptEvalDuration))
 		uncached := max(0, m.PromptEvalCount-cached)
-		fmt.Fprintf(os.Stderr, "prompt eval rate:     %.2f tokens/s\n", float64(uncached)/m.PromptEvalDuration.Seconds())
+		lines = append(lines, fmt.Sprintf("prompt eval rate:     %.2f tokens/s", float64(uncached)/m.PromptEvalDuration.Seconds()))
 	}
 
 	if m.EvalCount > 0 {
-		fmt.Fprintf(os.Stderr, "eval count:           %d token(s)\n", m.EvalCount)
+		lines = append(lines, fmt.Sprintf("eval count:           %d token(s)", m.EvalCount))
 	}
 
 	if m.EvalDuration > 0 {
-		fmt.Fprintf(os.Stderr, "eval duration:        %s\n", m.EvalDuration)
-		fmt.Fprintf(os.Stderr, "eval rate:            %.2f tokens/s\n", float64(m.EvalCount)/m.EvalDuration.Seconds())
+		lines = append(lines, fmt.Sprintf("eval duration:        %s", m.EvalDuration))
+		lines = append(lines, fmt.Sprintf("eval rate:            %.2f tokens/s", float64(m.EvalCount)/m.EvalDuration.Seconds()))
 	}
+	return lines
 }
 
 func (opts *Options) FromMap(m map[string]any) error {

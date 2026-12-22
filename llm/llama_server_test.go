@@ -4380,3 +4380,16 @@ func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestLlamaServerRejectsMediaWithTokenizedPrompt(t *testing.T) {
+	runner, _, generated := noShiftTestServer(t, 3)
+	opts := api.DefaultOptions()
+	err := runner.Completion(t.Context(), CompletionRequest{
+		Prompt: "[img-0] describe", Options: &opts, Shift: false,
+		Media: []MediaData{NewMediaData(0, []byte("image"))},
+	}, func(CompletionResponse) {})
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest || *generated {
+		t.Fatalf("generated %v, error %v", *generated, err)
+	}
+}
