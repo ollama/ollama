@@ -1068,3 +1068,28 @@ func TestReadTextFileCarriesNoImages(t *testing.T) {
 		t.Fatalf("result = %#v", result)
 	}
 }
+
+func TestEditRejectsOverlappingOccurrences(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "note.txt")
+	for text, old := range map[string]string{"ababa": "aba", "aaaaa": "aaa", "界界界": "界界"} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := map[string]any{"path": "note.txt", "old_text": old, "new_text": "X"}
+		tc := agent.ToolContext{WorkingDir: dir}
+		if _, err := (&Edit{}).Execute(t.Context(), tc, args); err == nil {
+			t.Fatalf("accepted ambiguous %q in %q", old, text)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != text {
+			t.Fatalf("file after rejection: %q, %v", got, err)
+		}
+		args["replace_all"] = true
+		if _, err := (&Edit{}).Execute(t.Context(), tc, args); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != strings.ReplaceAll(text, old, "X") {
+			t.Fatalf("replace all: %q, %v", got, err)
+		}
+	}
+}
