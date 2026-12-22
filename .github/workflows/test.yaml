@@ -49,6 +49,7 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache-dependency-path: |
+            go.mod
             go.sum
             LLAMA_CPP_VERSION
             MLX_VERSION
@@ -469,6 +470,7 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache-dependency-path: |
+            go.mod
             go.sum
             LLAMA_CPP_VERSION
             MLX_VERSION
@@ -538,6 +540,7 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache-dependency-path: |
+            go.mod
             go.sum
             LLAMA_CPP_VERSION
             MLX_VERSION
