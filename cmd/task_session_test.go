@@ -118,12 +118,13 @@ func TestHeadlessRunOutput(t *testing.T) {
 	}{
 		{"single prompt", "", []string{"hello"}, thinking + "generated"},
 		{"pipe", "hello", nil, thinking + "generated"},
+		{"experimental without tools", "hello", []string{"-x"}, thinking + "generated"},
 		{"plain JSON", "hello", []string{"--format", "json", "--hidethinking"}, `{"answer":1}`},
-		{"agent", "", []string{"--auto", "hello"}, thinking + "agent"},
-		{"agent pipe", "hello", []string{"--permission-mode", "ask", "--verbose"}, thinking + "agent"},
-		{"agent hidden", "hello", []string{"--yolo", "--think", "--hidethinking", "--verbose"}, "agent"},
-		{"verify", "verify", []string{"--auto", "--x-auto-verify", "--hidethinking"}, "agent"},
-		{"correction", "correct", []string{"--permission-mode", "ask", "--x-auto-verify", "--hidethinking"}, "agent\n\nI missed a file."},
+		{"agent", "", []string{"--auto", "-x", "hello"}, thinking + "agent"},
+		{"agent pipe", "hello", []string{"-x", "--permission-mode", "ask", "--verbose"}, thinking + "agent"},
+		{"agent hidden", "hello", []string{"-x", "--yolo", "--think", "--hidethinking", "--verbose"}, "agent"},
+		{"verify", "verify", []string{"-x", "--auto", "--x-auto-verify", "--hidethinking"}, "agent"},
+		{"correction", "correct", []string{"-x", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"}, "agent\n\nI missed a file."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			verifications.Store(0)
@@ -166,7 +167,7 @@ func TestHeadlessRunOutput(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd.SetContext(t.Context())
-		if err := cmd.ParseFlags([]string{"writer", "--x-auto-verify", "verify"}); err != nil {
+		if err := cmd.ParseFlags([]string{"writer", "-x", "--x-auto-verify", "verify"}); err != nil {
 			t.Fatal(err)
 		}
 		if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), "enable tools") {

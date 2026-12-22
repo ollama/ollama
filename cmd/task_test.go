@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,18 +43,74 @@ func TestRunCommandSurface(t *testing.T) {
 	}
 }
 
-func TestRunChecksTaskFlags(t *testing.T) {
-	run := func(set ...string) error {
-		cmd := newRunTestCmd(t)
-		cmd.Flags().String("review-model", "", "")
-		cmd.Flags().String("permission-mode", "", "")
-		for i := 0; i+1 < len(set); i += 2 {
-			cmd.Flags().Set(set[i], set[i+1])
+func TestRunRequiresExperimentalChat(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to %s", r.URL.Path)
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	for _, flag := range []string{"--auto", "--auto=false", "--yolo", "--permission-mode=full", "--review-model=reader", "--x-auto-verify"} {
+		root := NewCLI()
+		root.SetArgs([]string{"run", "writer", flag, "hello"})
+		name, _, _ := strings.Cut(flag, "=")
+		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), name+" requires -x") {
+			t.Errorf("run %s: %v", flag, err)
 		}
-		return RunHandler(cmd, []string{"m", "hi"})
 	}
-	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:1")
-	if err := run("permission-mode", "yolo"); err == nil || !strings.Contains(err.Error(), "--permission-mode takes ask, auto or full") {
+	root := NewCLI()
+	root.SetArgs([]string{"run", "-x=false", "--yolo"})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "--yolo requires -x") {
+		t.Errorf("disabled experimental chat: %v", err)
+	}
+}
+
+func TestRunExperimentalPicker(t *testing.T) {
+	run, _, err := NewCLI().Find([]string{"run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.ValidateArgs(nil); err == nil {
+		t.Fatal("run without -x should require a model")
+	}
+	if err := run.ParseFlags([]string{"-x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.ValidateArgs(nil); err != nil {
+		t.Fatalf("run -x should allow the picker: %v", err)
+	}
+}
+
+func TestRunExperimentalHelp(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		root := NewCLI()
+		var help bytes.Buffer
+		root.SetOut(&help)
+		args := []string{"run", "--help"}
+		if enabled {
+			args = append(args, "-x")
+		}
+		root.SetArgs(args)
+		if err := root.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"auto", "yolo", "review-model", "permission-mode", "x-auto-verify"} {
+			if strings.Contains(help.String(), "--"+name) != enabled {
+				t.Errorf("unexpected --%s visibility in %v", name, args)
+			}
+		}
+	}
+}
+
+func TestRunChecksTaskFlags(t *testing.T) {
+	cmd, _, err := NewCLI().Find([]string{"run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.ParseFlags([]string{"writer", "--permission-mode", "yolo", "-x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), "--permission-mode takes ask, auto or full") {
 		t.Errorf("unexpected permission mode result: %v", err)
 	}
 }

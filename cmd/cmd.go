@@ -845,7 +845,7 @@ func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string
 
 func RunHandler(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
-		if !isInteractiveTerminal() {
+		if !experimentalChat(cmd) || !isInteractiveTerminal() {
 			return errors.New("ollama run needs a model, like: ollama run gemma4")
 		}
 		name, err := launch.ResolveRunModel(cmd.Context(), launch.RunModelRequest{ForcePicker: true})
@@ -2471,7 +2471,7 @@ func launchInteractiveModel(cmd *cobra.Command, modelName string) error {
 		return err
 	}
 	run.SetContext(cmd.Context())
-	for _, name := range []string{"verbose", "nowordwrap"} {
+	for _, name := range []string{"verbose", "nowordwrap", experimentalChatFlag} {
 		if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed {
 			if err := run.Flags().Set(name, flag.Value.String()); err != nil {
 				return err
@@ -2638,6 +2638,7 @@ func NewCLI() *cobra.Command {
 	rootCmd.Flags().BoolP("version", "v", false, "Show version information")
 	rootCmd.Flags().Bool("verbose", false, "Show timings for response")
 	rootCmd.Flags().Bool("nowordwrap", false, "Don't wrap words to the next line automatically")
+	rootCmd.Flags().BoolP(experimentalChatFlag, "x", false, "Use experimental chat when running a model")
 
 	createCmd := &cobra.Command{
 		Use:   "create MODEL",
@@ -2670,7 +2671,7 @@ func NewCLI() *cobra.Command {
 	showCmd.Flags().BoolP("verbose", "v", false, "Show detailed model information")
 
 	runCmd := &cobra.Command{
-		Use:   "run [MODEL] [PROMPT]",
+		Use:   "run MODEL [PROMPT]",
 		Short: "Run a model",
 		Example: `  ollama run gemma4
   ollama run gemma4 "Why is the sky blue?"
@@ -2682,7 +2683,7 @@ func NewCLI() *cobra.Command {
     --level "Routine" \
     --level "Soon" \
     --level "Immediate" < ticket.txt`,
-		Args:    cobra.ArbitraryArgs,
+		Args:    validateRunArgs,
 		PreRunE: checkServerHeartbeat,
 		RunE:    RunHandler,
 	}
@@ -2697,14 +2698,6 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().String("think", "", "Set thinking to true, false, or a level supported by the model")
 	runCmd.Flags().Lookup("think").NoOptDefVal = "true"
 	runCmd.Flags().Bool("hidethinking", false, "Hide thinking output (if provided)")
-	const autoHelp = "Enable tools with auto review (default in interactive chat)"
-	const reviewHelp = "Choose an Ollama model for Auto review (MODEL or MODEL:cloud)"
-	runCmd.Flags().String("review-model", "", reviewHelp)
-	runCmd.Flags().String("permission-mode", "", "Select the agent's approval mode: ask, auto, or full (allow every action)")
-	runCmd.Flags().Bool("auto", false, autoHelp)
-	runCmd.Flags().Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
-	runCmd.Flags().Bool("yolo", false, "Enable tools and run them without approval")
-	runCmd.MarkFlagsMutuallyExclusive("auto", "yolo", "permission-mode")
 	runCmd.Flags().Bool("truncate", false, "For embedding models: truncate inputs exceeding context length (default: true). Set --truncate=false to error instead")
 	runCmd.Flags().Int("dimensions", 0, "Truncate output embeddings to specified dimension (embedding models only)")
 	runCmd.Flags().String("voice", "", "Voice to speak with (speech models only)")
@@ -2712,6 +2705,7 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().Var(questionFlag{"ask", &asked}, "ask", "Ask a decision model a question, answered yes or no unless --choice or --level follow")
 	runCmd.Flags().Var(questionFlag{"choice", &asked}, "choice", `Add a label for the preceding --ask to choose from, e.g. billing="Payments and refunds"`)
 	runCmd.Flags().Var(questionFlag{"level", &asked}, "level", "Add a level to score the preceding --ask on, from lowest to highest")
+	addTaskFlags(runCmd)
 
 	stopCmd := &cobra.Command{
 		Use:     "stop MODEL",

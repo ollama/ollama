@@ -25,9 +25,58 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+const experimentalChatFlag = "experimental-chat"
+
 var taskFlags = []string{"auto", "yolo", "review-model", "permission-mode", "x-auto-verify"}
 
+func addTaskFlags(cmd *cobra.Command) {
+	flags := cmd.Flags()
+	flags.BoolP(experimentalChatFlag, "x", false, "Use experimental chat (see ollama run -x --help)")
+	flags.String("review-model", "", "Choose an Ollama model for Auto review (MODEL or MODEL:cloud)")
+	flags.String("permission-mode", "", "Select the agent's approval mode: ask, auto, or full (allow every action)")
+	flags.Bool("auto", false, "Enable tools with auto review (default in interactive chat)")
+	flags.Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
+	flags.Bool("yolo", false, "Enable tools and run them without approval")
+	cmd.MarkFlagsMutuallyExclusive("auto", "yolo", "permission-mode")
+	for _, name := range taskFlags {
+		flags.MarkHidden(name)
+	}
+
+	use, help := cmd.Use, cmd.HelpFunc()
+	cmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
+		enabled := experimentalChat(cmd)
+		cmd.Use = use
+		if enabled {
+			cmd.Use = "run -x [MODEL] [PROMPT]"
+		}
+		for _, name := range taskFlags {
+			flags.Lookup(name).Hidden = !enabled
+		}
+		help(cmd, args)
+	})
+}
+
+func experimentalChat(cmd *cobra.Command) bool {
+	enabled, _ := cmd.Flags().GetBool(experimentalChatFlag)
+	return enabled
+}
+
+func validateRunArgs(cmd *cobra.Command, args []string) error {
+	if experimentalChat(cmd) {
+		return nil
+	}
+	for _, name := range taskFlags {
+		if cmd.Flags().Changed(name) {
+			return fmt.Errorf("--%s requires -x", name)
+		}
+	}
+	return cobra.MinimumNArgs(1)(cmd, args)
+}
+
 func runPermissionMode(cmd *cobra.Command, interactive bool) string {
+	if !experimentalChat(cmd) {
+		return "off"
+	}
 	if mode, _ := cmd.Flags().GetString("permission-mode"); mode != "" {
 		return mode
 	}

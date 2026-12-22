@@ -304,6 +304,7 @@ def run(server, root, binary, screens, compaction_only):
     env = {"PATH": "/usr/bin:/bin", "SHELL": "/bin/sh", "LANG": "en_US.UTF-8", "HOME": str(home),
            "TERM": "xterm-256color", "COLORTERM": "truecolor", "OLLAMA_HOST": host, "OLLAMA_API_KEY": "fixture-key",
            "HTTP_PROXY": host, "HTTPS_PROXY": host, "NO_PROXY": "127.0.0.1"}
+    agent_run = [str(binary), "run", "-x"]
     tmux = [shutil.which("tmux"), "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
 
     def tm(*args, check=True):
@@ -346,7 +347,7 @@ def run(server, root, binary, screens, compaction_only):
         return screen(name, *expected, "╭" + line + "╮", "╰" + line + "╯")
 
     def check_compaction():
-        command = shlex.join([str(binary), "run", "suggest-local-saved"])
+        command = shlex.join([*agent_run, "suggest-local-saved"])
         if compaction_only:
             release_tags.set()
             tm("new-session", "-d", "-x", "110", "-y", "42", "-c", str(project), command)
@@ -394,7 +395,7 @@ def run(server, root, binary, screens, compaction_only):
         if compaction_only:
             return check_compaction()
         tm("new-session", "-d", "-x", "202", "-y", "30", "-c", str(project),
-           shlex.join([str(binary), "run", "writer"]))
+           shlex.join([*agent_run, "writer"]))
         resized("01-start", 202, "Message Ollama", "1M", "shift+tab permissions")
         assert tags_requested.wait(2), "picker inventory was not prefetched"
         tm("send-keys", "-l", "/")
@@ -650,18 +651,18 @@ def run(server, root, binary, screens, compaction_only):
         screen("40-declined", "Finished Run the check after full", "denied", "shift+tab permissions")
         # A single prompt in a TTY uses the same chooser on stderr.
         tm("new-window", "-c", str(project), shlex.join(
-            [str(binary), "run", "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
+            [*agent_run, "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
         screen("41-single", "› 1. Approve once", "3. Deny", editor=False)
         tm("send-keys", "1")
         screen("42-single-result", "Finished Run the check once", editor=False)
         assert server.tags_requests == 1, "single-prompt run fetched the picker inventory"
         # An explicit cloud name already fetched the installed list at startup.
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL]))
         screen("43-cloud", "Message Ollama", "shift+tab permissions")
         tm("send-keys", "C-r")
         screen("44-cloud-picker", "reader:cloud", "editor", editor=False)
         assert server.tags_requests == 2, "cloud launch fetched the same model list twice"
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--think=high"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--think=high"]))
         tm("resize-window", "-x", "96", "-y", "19")
         resized("45-viewport", 96, "Message Ollama")
         send("Check the viewport")
@@ -735,7 +736,7 @@ def run(server, root, binary, screens, compaction_only):
         (project / ".env.local").touch()
         (project / "credentials.json").touch()
         before_local = len(server.suggestions)
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "suggest-local"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local"]))
         screen("48-initial", "Message Ollama", "shift+tab permissions", absent=("/ for commands",))
         assert local_suggestion.wait(3), "launch suggestion never reached the local server"
         tm("send-keys", "Left", "Right")
@@ -774,12 +775,12 @@ def run(server, root, binary, screens, compaction_only):
         screen("48-switch", "Switched to suggest-local", "Message Ollama")
         send("Second local message")
         screen("48-second", "Finished Second local message", "Message Ollama")
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "suggest-local-saved"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-saved"]))
         screen("48-restored", "Message Ollama", "shift+tab permissions")
         send("Continue the saved chat")
         screen("48-restored-turn", "Finished Continue the saved chat", "Message Ollama")
         assert len(server.suggestions) == before_local + 1, server.suggestions[before_local:]
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "suggest-local-busy"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-busy"]))
         screen("48-busy-start", "Message Ollama", "shift+tab permissions")
         assert busy_suggestion.wait(3), "speculative local request did not start"
         tm("send-keys", "-l", "Use the foreground request")
@@ -788,7 +789,7 @@ def run(server, root, binary, screens, compaction_only):
         screen("48-foreground", "Finished Use the foreground request", "Message Ollama")
         assert server.suggestions[-1]["think"] is False and server.efforts["Use the foreground request"] is THINK_OMITTED
         cloud_suggestions.set()
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--review-model", "reader:cloud"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--review-model", "reader:cloud"]))
         screen("49-first", "Explain this project.", absent=("tab to use", "/ for commands"))
         cloud_startup = server.suggestions[-1]
         assert cloud_startup["model"] == "deepseek-v4.1-flash:cloud" and cloud_startup["think"] is False, cloud_startup
@@ -827,7 +828,7 @@ def run(server, root, binary, screens, compaction_only):
         assert server.efforts["Check the viewport"] == "high"
         assert len(server.suggestions) == before_local + 3, server.suggestions[before_local:]
         server.hold_startup = True
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "fixture-local-review", "--verbose", "--think=none"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "fixture-local-review", "--verbose", "--think=none"]))
         tm("resize-window", "-x", "110", "-y", "38")
         assert account_started.wait(5), "account discovery did not start"
         screen("50-cold-auto", "·  auto  ·", "Message Ollama", absent=("auto unavailable", "auto ("))
@@ -912,7 +913,7 @@ def run(server, root, binary, screens, compaction_only):
         send("Grow the window")
         screen("50-reload-large", "Finished Grow the window", "auto (fixture-local-review)", "of 128K")
 
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--permission-mode", "ask"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
         tm("resize-window", "-x", "64", "-y", "26")
         resized("51-copy-ready", 64, "1M")
         send("Check copying")
@@ -951,7 +952,7 @@ def run(server, root, binary, screens, compaction_only):
         (skill / "SKILL.md").write_text(
             "---\nname: release-notes\ndescription: |\n  Draft release notes from commits and\n"
             "  pull requests for this release. Include migration steps.\n---\nRead the changes.")
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--permission-mode", "ask"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
         tm("resize-window", "-x", "120", "-y", "18")
         resized("53-ready", 120, "writer:cloud")
         send("Check this release")
@@ -992,7 +993,7 @@ def run(server, root, binary, screens, compaction_only):
         assert history.count("Finished Check this release") == 1, history
 
         (project / "AGENTS.md").write_text("Use the instructions from launch.")
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", MODEL, "--hidethinking", "--permission-mode", "ask"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--hidethinking", "--permission-mode", "ask"]))
         tm("resize-window", "-x", "124", "-y", "54")
         resized("54-ready", 124, "writer:cloud")
         send("Inspect the active request")
@@ -1049,7 +1050,7 @@ def run(server, root, binary, screens, compaction_only):
         for i in range(5):
             (project / f"item{i}.txt").write_text(f"sample {i}")
         tm("new-window", "-c", str(project), shlex.join([
-            str(binary), "run", "writer", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"
+            *agent_run, "writer", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"
         ]))
         tm("resize-window", "-x", "115", "-y", "40")
         screen("56-ready", "writer:cloud", "·  ask", "shift+tab permissions")
@@ -1073,7 +1074,15 @@ def run(server, root, binary, screens, compaction_only):
         history = tm("capture-pane", "-p", "-S", "-")
         assert history.count("✓ Verification complete") == 1, history
 
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "suggest-local-saved", "--keepalive", "5m"]))
+        before = len(server.suggestions)
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "suggest-local"]))
+        screen("57-default-ready", "Send a message", editor=False, absent=("shift+tab permissions",))
+        send("Check default chat")
+        screen("57-default-answer", "Finished Check default chat", "Send a message", editor=False)
+        assert len(server.suggestions) == before
+        assert server.efforts["Check default chat"] is True
+
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-saved", "--keepalive", "5m"]))
         screen("57-plain-ready", "Restored user message", "Send a message", editor=False)
         send("Check a plain chat")
         screen("57-plain-answer", "Finished Check a plain chat", "Send a message", editor=False)
@@ -1089,6 +1098,11 @@ def run(server, root, binary, screens, compaction_only):
         send("/save empty.json")
         screen("57-plain-empty", "no conversation to save", editor=False)
         assert not (project / "empty.json").exists()
+
+        tm("new-window", "-c", str(project), shlex.join(agent_run))
+        screen("58-picker", "Select model to run", "editor", editor=False)
+        send("editor")
+        screen("58-selected", "editor", "shift+tab permissions")
     finally:
         finish_verify.set()
         cancel_verify.set()
