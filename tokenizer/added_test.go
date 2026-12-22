@@ -11,7 +11,7 @@ import (
 
 func TestAddedTokenOptions(t *testing.T) {
 	data := []byte(`{
-		"model":{"type":"BPE","vocab":{"a":0,"b":1,"x":2,"Ġ":3,"_":4,"!":5,"<":6,">":7,"r":8,"Ċ":16},"merges":[]},
+		"model":{"type":"BPE","vocab":{"a":0,"b":1,"x":2,"Ġ":3,"_":4,"!":5,"<":6,">":7,"r":8,"Ċ":9},"merges":[]},
 		"normalizer":{"type":"NFC"},
 		"pre_tokenizer":{"type":"Sequence","pretokenizers":[
 			{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
@@ -19,13 +19,13 @@ func TestAddedTokenOptions(t *testing.T) {
 		]},
 		"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
 		"added_tokens":[
-			{"id":9,"content":"ab","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
-			{"id":10,"content":"abb","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
-			{"id":11,"content":"<l>","single_word":false,"lstrip":true,"rstrip":false,"normalized":false,"special":true},
-			{"id":12,"content":"<r>","single_word":false,"lstrip":false,"rstrip":true,"normalized":false,"special":true},
-			{"id":13,"content":"[ế]","single_word":false,"lstrip":true,"rstrip":true,"normalized":true,"special":false},
-			{"id":14,"content":"ab!","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
-			{"id":15,"content":"bx","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}
+			{"id":10,"content":"ab","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+			{"id":11,"content":"abb","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+			{"id":12,"content":"<l>","single_word":false,"lstrip":true,"rstrip":false,"normalized":false,"special":true},
+			{"id":13,"content":"<r>","single_word":false,"lstrip":false,"rstrip":true,"normalized":false,"special":true},
+			{"id":14,"content":"[ế]","single_word":false,"lstrip":true,"rstrip":true,"normalized":true,"special":false},
+			{"id":15,"content":"ab!","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
+			{"id":16,"content":"bx","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}
 		]
 	}`)
 	tok, err := tokenizer.LoadFromBytes(data)
@@ -33,15 +33,15 @@ func TestAddedTokenOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []tokenizerReferenceCase{
-		{"whole word", "ab abb!ab", []int32{9, 3, 10, 5, 9}},
-		{"inside word", "xab ab_ abbx", []int32{2, 0, 1, 3, 0, 1, 4, 3, 0, 1, 15}},
-		{"later normalized match", "abx", []int32{0, 15}},
+		{"whole word", "ab abb!ab", []int32{10, 3, 11, 5, 10}},
+		{"inside word", "xab ab_ abbx", []int32{2, 0, 1, 3, 0, 1, 4, 3, 0, 1, 16}},
+		{"later normalized match", "abx", []int32{0, 16}},
 		{"rejected longest match", "ab!x", []int32{0, 1, 5, 2}},
 		{"Unicode word neighbors", "中ab ab\u0301 ab\u200d ab\U00010d40", []int32{0, 1, 3, 0, 1, 3, 0, 1, 3, 0, 1}},
-		{"left strip", "x \t\u00a0<l> x", []int32{2, 11, 3, 2}},
-		{"right strip", "x <r> \n\u2003 x", []int32{2, 3, 12, 2}},
-		{"adjacent strips", "<r>  <l>", []int32{12, 11}},
-		{"normalized strips", "x   [ê\u0301]\t x", []int32{2, 13, 2}},
+		{"left strip", "x \t\u00a0<l> x", []int32{2, 12, 3, 2}},
+		{"right strip", "x <r> \n\u2003 x", []int32{2, 3, 13, 2}},
+		{"adjacent strips", "<r>  <l>", []int32{13, 12}},
+		{"normalized strips", "x   [ê\u0301]\t x", []int32{2, 14, 2}},
 	}
 	var ref []referenceEncoding
 	if os.Getenv("VERIFY_TOKENIZERS") != "" {
@@ -67,7 +67,7 @@ func TestAddedTokenOptions(t *testing.T) {
 	for _, tc := range []struct {
 		text string
 		want []int32
-	}{{"<r>  x x", []int32{12, 2, 3, 2}}, {"<l>xxxxx\n", []int32{11, 2, 2, 2, 2, 2}}} {
+	}{{"<r>  x x", []int32{13, 2, 3, 2}}, {"<l>xxxxx\n", []int32{12, 2, 2, 2, 2, 2}}} {
 		for range 2 {
 			if got := tok.Encode(strings.Repeat(tc.text, 1024)+"<l>", false); !slices.Equal(got[:len(got)-1], slices.Repeat(tc.want, 1024)) {
 				t.Errorf("large input changed stripping in %q", tc.text)
