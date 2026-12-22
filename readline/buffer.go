@@ -286,7 +286,9 @@ func (b *Buffer) drawRemaining() {
 		b.LineHasSpace.Set(b.DisplayPos/b.LineWidth, false)
 	}
 
-	if (b.DisplayPos+currLineSpace)%b.LineWidth == 0 && currLine == remainingText {
+	// the text ends exactly at the edge of the line, so open the next one; with
+	// nothing left to draw, the cursor is already at the start of a line
+	if len(currLine) > 0 && (b.DisplayPos+currLineSpace)%b.LineWidth == 0 && currLine == remainingText {
 		fmt.Print(CursorRightN(currLineSpace))
 		fmt.Printf("\n%s", b.Prompt.AltPrompt)
 		fmt.Print(CursorUp + CursorBOL + CursorRightN(b.Width-currLineSpace))
