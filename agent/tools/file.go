@@ -70,8 +70,7 @@ func (r *Read) RequiresApproval(args map[string]any, workingDir string) bool {
 	if log, err := r.Outputs.reader(path); log != nil || err != nil {
 		return err != nil
 	}
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return true
 	}
 	if !filepath.IsAbs(path) {
@@ -680,8 +679,7 @@ func scanInt(s string) (int, string, bool) {
 }
 
 func cleanRelativePath(path string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path parameter is required")
 	}
 	if filepath.IsAbs(path) {
@@ -696,8 +694,7 @@ func cleanRelativePath(path string) (string, error) {
 
 // Accept absolute paths within the working directory and reject escapes.
 func resolveWithinWorkingDir(workingDir, path string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path parameter is required")
 	}
 	if !filepath.IsAbs(path) {
@@ -734,10 +731,6 @@ func resolveToolPath(workingDir, path string, allowAbsolute bool) (string, error
 // fileApprovalScope keys approval to the resolved target path, so "always
 // allow" on one file does not grant access to the rest of the tree.
 func fileApprovalScope(toolName, workingDir, path string, allowAbsolute bool) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return ""
-	}
 	root, err := workingDirAbs(workingDir)
 	if err != nil {
 		return ""
@@ -750,10 +743,6 @@ func fileApprovalScope(toolName, workingDir, path string, allowAbsolute bool) st
 }
 
 func openRegularFile(workingDir, path string, allowAbsolute bool) (*os.File, os.FileInfo, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return nil, nil, fmt.Errorf("path parameter is required")
-	}
 	rel, err := resolveToolPath(workingDir, path, allowAbsolute)
 	if err != nil {
 		return nil, nil, err
