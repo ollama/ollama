@@ -893,3 +893,22 @@ func TestChatPromptSegmentsFitAtNumCtx(t *testing.T) {
 		}
 	}
 }
+
+// A developer message replaces the model's default system prompt, as a system
+// message does.
+func TestChatPromptNemoChonkDeveloperIsSystem(t *testing.T) {
+	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "nemochonk"}, System: "Model default."}
+	opts := api.DefaultOptions()
+	render := func(role string) string {
+		messages := []api.Message{{Role: role, Content: "Be brief."}, {Role: "user", Content: "Hi"}}
+		prompt, _, _, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, messages), nil, nil, false)
+		if err != nil {
+			t.Fatalf("%s: %v", role, err)
+		}
+		return prompt
+	}
+	dev, sys := render("developer"), render("system")
+	if dev != sys || strings.Contains(dev, "Model default.") {
+		t.Errorf("developer prompt %q, system prompt %q", dev, sys)
+	}
+}
