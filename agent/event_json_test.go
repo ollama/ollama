@@ -30,6 +30,7 @@ func TestEventWireFormat(t *testing.T) {
 		{"error", `"error":"disconnected"`, &RunError{Error: "disconnected"}},
 		{"metrics", "", &MetricsEvent{}},
 		{"approval_reviewed", `"review":{"outcome":"deny","risk":"critical"}`, &ApprovalReviewed{Review: &ReviewDecision{Outcome: "deny", Risk: "critical"}}},
+		{"approval_reviewed", `"review":{"outcome":"allow","risk":"low","rationale":"requested"},"toolCallIds":["a","c"]`, &ApprovalReviewed{Review: &ReviewDecision{Outcome: "allow", Risk: "low", Rationale: "requested"}, ToolCallIDs: []string{"a", "c"}}},
 		{"model_retry", `"attempt":1,"retryDelayMs":50,"error":"busy"`, &ModelRetry{Attempt: 1, RetryDelayMs: 50, Error: "busy"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

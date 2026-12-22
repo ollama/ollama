@@ -143,6 +143,17 @@ func (m *chatModel) permissionKey(k tea.KeyMsg) bool {
 	if decision == nil {
 		return false
 	}
+	label := "Approved by you · once"
+	if !decision.Allowed() {
+		label = "Denied by you"
+	} else if _, scoped := decision.Decision.(agent.ApproveScopes); scoped {
+		label = "Approved by you · session"
+	} else if k.Type == tea.KeyShiftTab {
+		label = "Approved by you · full"
+	}
+	for _, call := range o.approval.req.Calls {
+		m.transcript.live.recordApproval(call.ToolCallID, toolApproval{review: o.approval.req.DeniedReview, manual: label})
+	}
 	o.approval.answer <- *decision
 	o.approval = nil
 	return true

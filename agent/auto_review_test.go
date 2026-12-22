@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -581,15 +582,17 @@ func TestSessionEmitsApprovalReviewedEvent(t *testing.T) {
 	toolArgs := api.NewToolCallFunctionArguments()
 	toolArgs.Set("text", "hi")
 	client := &fakeClient{responses: [][]api.ChatResponse{
-		{{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
-			ID:       "call-1",
-			Function: api.ToolCallFunction{Name: "needs-approval", Arguments: toolArgs},
-		}}}, Done: true}},
+		{{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+			{ID: "call-1", Function: api.ToolCallFunction{Name: "needs-approval", Arguments: toolArgs}},
+			{ID: "trusted", Function: api.ToolCallFunction{Name: "echo_tool", Arguments: toolArgs}},
+			{ID: "call-2", Function: api.ToolCallFunction{Name: "needs-approval", Arguments: toolArgs}},
+		}}, Done: true}},
 		{{Message: api.Message{Role: "assistant", Content: "done"}, Done: true}},
 	}}
 	registry := &Registry{}
 	registry.Register(namedApprovalTestTool{name: "needs-approval"})
-	review := &ReviewDecision{Model: "grader", Outcome: "allow", Risk: "low", Rationale: "requested edit", Calls: 1}
+	registry.Register(staticTool{})
+	review := &ReviewDecision{Model: "grader", Outcome: "allow", Risk: "low", Rationale: "requested edit", Calls: 2}
 	prompter := &recordingApprovalPrompter{results: []Approval{{Decision: ApproveOnce, Review: review}}}
 	events := &recordingEventSink{}
 	session := &Session{
@@ -620,6 +623,9 @@ func TestSessionEmitsApprovalReviewedEvent(t *testing.T) {
 	}
 	if len(reviewEvents) != 1 {
 		t.Fatalf("approval_reviewed events = %d, want 1", len(reviewEvents))
+	}
+	if ids := reviewEvents[0].ToolCallIDs; !slices.Equal(ids, []string{"call-1", "call-2"}) {
+		t.Fatalf("reviewed calls = %v", ids)
 	}
 	got := reviewEvents[0].Review
 	if got == nil || got.Outcome != "allow" || got.Risk != "low" || got.Rationale != "requested edit" {

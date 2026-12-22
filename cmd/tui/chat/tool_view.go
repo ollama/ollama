@@ -5,6 +5,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/cmd/tui"
 )
 
@@ -26,13 +27,18 @@ func (m *chatModel) openToolView() tea.Cmd {
 		}
 	}
 	if active := t.live.tool; active != nil {
-		v.calls = append(v.calls, chatEntry{detail: active.ToolName, args: active.Args, content: t.live.output, status: active.ToolStatus})
+		v.calls = append(v.calls, chatEntry{
+			detail: active.ToolName, args: active.Args, content: t.live.output,
+			status: active.ToolStatus, approval: t.live.approvals[active.ToolCallID],
+		})
 	}
 	for _, call := range t.live.pending {
 		if active := t.live.tool; active != nil && active.ToolCallID == call.ID {
 			continue
 		}
-		v.calls = append(v.calls, chatEntry{detail: call.Function.Name, args: call.Function.Arguments.ToMap()})
+		v.calls = append(v.calls, chatEntry{
+			detail: call.Function.Name, args: call.Function.Arguments.ToMap(), approval: t.live.approvals[call.ID],
+		})
 	}
 	fromHistory := t.history != nil
 	t.history = nil
@@ -77,6 +83,14 @@ func (v *toolViewer) reflow(l layout) {
 			status = "pending"
 		}
 		v.lines = append(v.lines, toolCallLines(call.detail, call.args, status, l.width)...)
+		if lines := call.approval.lines(l.width); len(lines) > 0 {
+			v.lines = append(v.lines, "")
+			v.lines = append(v.lines, lines...)
+			if call.status == agent.ToolStatusDenied {
+				// The tool didn't run. Its result is the refusal sent back to the model.
+				continue
+			}
+		}
 		if content := tui.TerminalText(strings.TrimRight(call.content, "\n")); content != "" {
 			v.lines = append(v.lines, "")
 			if looksLikeUnifiedDiff(content) {

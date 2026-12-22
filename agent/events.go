@@ -166,7 +166,8 @@ type MetricsEvent struct {
 }
 
 type ApprovalReviewed struct {
-	Review *ReviewDecision `json:"review,omitempty"`
+	Review      *ReviewDecision `json:"review,omitempty"`
+	ToolCallIDs []string        `json:"toolCallIds,omitempty"`
 }
 
 type ModelRetry struct {

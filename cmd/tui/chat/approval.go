@@ -18,6 +18,22 @@ type approvalChoice struct {
 	decision agent.Approval
 }
 
+type toolApproval struct {
+	review *agent.ReviewDecision
+	manual string
+}
+
+func (a toolApproval) lines(width int) []string {
+	var lines []string
+	if a.review != nil {
+		lines = reviewLines(a.review, width)
+	}
+	if a.manual != "" {
+		lines = append(lines, styledRows(a.manual, width, chatMetaStyle)...)
+	}
+	return lines
+}
+
 type approvalPrompt struct {
 	approvalMsg
 	choices                         []approvalChoice

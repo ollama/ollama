@@ -29,6 +29,63 @@ func TestToolViewerOpensAtFullCallBeforeLongOutput(t *testing.T) {
 	}
 }
 
+func TestToolViewerReviewFollowsOnlyReviewedCalls(t *testing.T) {
+	m := chatModel{layout: newLayout(85, 30), turn: testTurn(t)}
+	emit := func(payload agent.EventPayload) { m.Update(agent.Event{Payload: payload}) }
+	emit(&agent.ToolCallDetected{ToolCalls: []api.ToolCall{
+		{ID: "read", Function: api.ToolCallFunction{Name: "read"}},
+		{ID: "test", Function: api.ToolCallFunction{Name: "bash"}},
+	}})
+	review := &agent.ReviewDecision{Model: "grader:cloud", Risk: "low", Outcome: "allow", Rationale: "Requested test.\x1b[2J"}
+	emit(&agent.ApprovalReviewed{Review: review, ToolCallIDs: []string{"test"}})
+	emit(&agent.ToolFinished{ToolCallID: "read", ToolName: "read", ToolStatus: agent.ToolStatusDone, Content: "file contents"})
+	emit(&agent.ToolStarted{ToolCallID: "test", ToolName: "bash", ToolStatus: agent.ToolStatusRunning})
+	if strings.Contains(m.View(), "Requested test.") {
+		t.Fatal("quiet chat showed the review")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	check := func(status string) {
+		t.Helper()
+		view := stripChatANSI(m.View())
+		_, bash, ok := strings.Cut(view, "Bash · "+status)
+		if !ok || strings.Count(view, "Requested test.") != 1 || !strings.Contains(bash, "Auto review allowed (low risk) · grader:cloud") ||
+			!strings.Contains(bash, "Requested test.") || strings.Contains(m.View(), "\x1b[2J") {
+			t.Fatalf("review missing, unsafe, or attributed to the wrong call: %q", view)
+		}
+	}
+	check("running")
+	emit(&agent.ToolFinished{ToolCallID: "test", ToolName: "bash", ToolStatus: agent.ToolStatusDone, Content: "test passed"})
+	check("running")
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m.Update(doneMsg{})
+	m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	check("done")
+}
+
+func TestToolViewerShowsManualDecisionAfterReview(t *testing.T) {
+	m := chatModel{layout: newLayout(88, 20), turn: testTurn(t)}
+	review := &agent.ReviewDecision{Model: "grader", Risk: "medium", Outcome: "deny", Rationale: "Would overwrite the config."}
+	msg := approvalMsg{answer: make(chan agent.Approval, 1)}
+	msg.req.DeniedReview = review
+	msg.req.AddToolCall("a", "write", "config", map[string]any{"path": "config"})
+	m.Update(agent.Event{Payload: &agent.ToolCallDetected{ToolCalls: []api.ToolCall{{ID: "a", Function: api.ToolCallFunction{Name: "write"}}}}})
+	m.Update(msg)
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	m.Update(agent.Event{Payload: &agent.ApprovalReviewed{Review: review, ToolCallIDs: []string{"a"}}})
+	m.Update(agent.Event{Payload: &agent.ToolFinished{
+		ToolCallID: "a", ToolName: "write", ToolStatus: agent.ToolStatusDone, Content: "Saved config",
+	}})
+	m.Update(doneMsg{})
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	view := stripChatANSI(m.View())
+	for _, want := range []string{"Auto review denied (medium risk) · grader", review.Rationale, "Approved by you · session", "Saved config"} {
+		if strings.Count(view, want) != 1 {
+			t.Fatalf("expected %q once in %s", want, view)
+		}
+	}
+}
+
 func TestApprovalPagesPreserveCommandAndExtraArguments(t *testing.T) {
 	m := chatModel{layout: newLayout(29, 12), turn: testTurn(t)}
 	msg := approvalMsg{answer: make(chan agent.Approval, 1)}

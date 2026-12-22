@@ -14,14 +14,15 @@ import (
 )
 
 type chatEntry struct {
-	role    string
-	content string
-	label   string
-	detail  string
-	status  coreagent.ToolStatus
-	args    map[string]any
-	tools   []chatEntry
-	metrics *api.Metrics
+	role     string
+	content  string
+	label    string
+	detail   string
+	status   coreagent.ToolStatus
+	approval toolApproval
+	args     map[string]any
+	tools    []chatEntry
+	metrics  *api.Metrics
 
 	renderKey   chatEntryRenderKey
 	renderLines []string

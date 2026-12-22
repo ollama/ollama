@@ -271,7 +271,7 @@ class Model(BaseHTTPRequestHandler):
                     command = "echo changed > refused.txt"
                 self.wfile.write(delta(content="Running the check.\n"))
                 self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": command}}}]))
-            elif prompt in ("Run the local fixture", "Check without allocation", "Check failed review") and messages[-1]["role"] != "tool":
+            elif prompt in ("Run the local fixture", "Check quiet review", "Check without allocation", "Check failed review") and messages[-1]["role"] != "tool":
                 self.server.local_context = 8192 if prompt == "Check without allocation" else 262144
                 self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": "printf fixture-ok"}}}]))
             else:
@@ -491,7 +491,7 @@ def run(server, root, binary, screens, compaction_only):
         screen("02-format-blocked", "│ /set format json", "after this response", "esc stop")
         tm("send-keys", "C-u")
         send("/? shortcuts")
-        screen("02-shortcuts-now", "Open or close tool output", "Thinking", "esc stop")
+        screen("02-shortcuts-now", "Tool output and approvals", "Thinking", "esc stop")
         send("/reviewer auto")
         screen("02-auto", "·  auto", "Thinking", "Message Ollama", "esc stop")
         tm("send-keys", "C-o")
@@ -576,7 +576,7 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "Enter")
         screen("13-tool", "Running…", "  • Bash(", "\n    checking\n", "esc stop")
         tm("send-keys", "C-o")
-        frozen = screen("13-tool-snapshot", "Tool output", "\nchecking\n", "esc close", editor=False)
+        frozen = screen("13-tool-snapshot", "Tool output", "Approved by you · once", "\nchecking\n", "esc close", editor=False)
         (project / "ready").touch()
         assert check_finished.wait(5), "tool viewer blocked the next model step"
         assert screen("13-tool-finished-behind-view", "Tool output", "esc close", editor=False) == frozen
@@ -608,7 +608,8 @@ def run(server, root, binary, screens, compaction_only):
         screen("23-denied", "Finished Run the check changed", "denied", "shift+tab permissions")
         assert not (project / "refused.txt").exists()
         tm("send-keys", "C-o")
-        screen("24-expanded", "Tool output", "refused.txt", "esc close", editor=False)
+        screen("24-expanded", "Tool output", "Approved by you · session", "refused.txt", "Denied by you", "esc close",
+               editor=False, absent=("Do not retry this call",))
         tm("send-keys", "C-o")
         screen("25-collapsed", "shift+tab permissions")
         send("/prompt")
@@ -861,6 +862,10 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "PageUp")
         screen("50-verbose-history", "prompt eval rate:     100.00 tokens/s",
                "eval rate:            100.00 tokens/s", "auto review allow (low risk", absent=("graded by",))
+        tm("send-keys", "C-o")
+        screen("50-tool-review", "Tool output", "Bash · done", "$ printf fixture-ok",
+               "Auto review allowed (low risk) · fixture-local-review", "Explicitly requested test.",
+               "\nfixture-ok\n", editor=False)
         tm("send-keys", "Escape")
         send("/set quiet")
         server.local_context = 8192
@@ -869,6 +874,14 @@ def run(server, root, binary, screens, compaction_only):
         server.local_context = 262144
         send("/reviewer auto")
         screen("50-reviewer-resumed", "auto (fixture-local-review)", "of 256K", "shift+tab permissions")
+        send("Check quiet review")
+        screen("50-quiet-review", "Finished Check quiet review", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert "Explicitly requested test." not in history.split("› Check quiet review", 1)[1], history
+        tm("send-keys", "C-o")
+        reviews = screen("50-quiet-details", "Tool output", "Bash · done", "Explicitly requested test.", editor=False)
+        assert reviews.count("Explicitly requested test.") == 2, reviews
+        tm("send-keys", "Escape")
         send("/think max")
         screen("50-official-max", "Model effort max for the next request")
         send("Check failed review")
@@ -876,6 +889,10 @@ def run(server, root, binary, screens, compaction_only):
         assert server.efforts["Check failed review"] == "max"
         tm("send-keys", "3")
         screen("50-review-error-denied", "denied", "shift+tab permissions")
+        tm("send-keys", "C-o")
+        screen("50-tool-review-error", "Bash · denied", "Review failed: fixture reviewer unavailable",
+               "Denied by you", editor=False)
+        tm("send-keys", "Escape")
         send("Check without allocation")
         screen("50-local-fallback", "Allow this action?", "·  ask  ·", "of 8K", absent=("auto unavailable",))
         tm("send-keys", "3")

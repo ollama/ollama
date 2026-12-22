@@ -160,7 +160,12 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 			return toolBatchResult{}, err
 		}
 		if approval.Review != nil {
-			if err := s.emit(b.meta.event(&ApprovalReviewed{Review: approval.Review})); err != nil {
+			// Trusted and previously granted calls in the same batch weren't reviewed.
+			ids := make([]string, len(approvalReq.Calls))
+			for i, call := range approvalReq.Calls {
+				ids[i] = call.ToolCallID
+			}
+			if err := s.emit(b.meta.event(&ApprovalReviewed{Review: approval.Review, ToolCallIDs: ids})); err != nil {
 				return toolBatchResult{}, err
 			}
 		}

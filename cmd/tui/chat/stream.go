@@ -48,10 +48,21 @@ type liveResponse struct {
 	tool             *agent.ToolStarted
 	thinking, answer string
 	pending          []api.ToolCall
+	approvals        map[string]toolApproval
 	lines            []string
 	scroll           int
 	screen           liveScreen
 	codeBlocks       map[markdownCodeBlockCacheKey]string
+}
+
+func (r *liveResponse) recordApproval(id string, a toolApproval) {
+	if id == "" {
+		return
+	}
+	if r.approvals == nil {
+		r.approvals = make(map[string]toolApproval)
+	}
+	r.approvals[id] = a
 }
 
 func (m *transcript) commit(l layout, text string) tea.Cmd {
@@ -268,14 +279,25 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		m.live.status = "Working…"
 		m.live.tool, m.live.output = nil, ""
 		m.live.pending = slices.DeleteFunc(m.live.pending, func(c api.ToolCall) bool { return c.ID == data.ToolCallID })
-		entry := newChatEntry(chatEntry{role: "tool", content: strings.TrimSpace(data.Content), detail: data.ToolName, status: data.ToolStatus, args: data.Args})
+		entry := newChatEntry(chatEntry{
+			role: "tool", content: strings.TrimSpace(data.Content), detail: data.ToolName,
+			status: data.ToolStatus, args: data.Args, approval: m.live.approvals[data.ToolCallID],
+		})
+		delete(m.live.approvals, data.ToolCallID)
 		m.entries = append(m.entries, entry)
 		return m.printBlock(l, strings.Join(toolPreview(entry, l.width), "\n")+"\n")
 	case *agent.ApprovalReviewed:
-		if data.Review != nil {
-			m.entries = append(m.entries, newChatEntry(chatEntry{role: "review", label: tui.TerminalText(reviewStatusLabel(data.Review, e.Model))}))
+		if data.Review == nil {
+			return nil
 		}
-		if data.Review != nil && (s.Verbose || data.Review.Outcome != "allow") {
+		for _, id := range data.ToolCallIDs {
+			// On escalation, the user has already answered the approval prompt.
+			a := m.live.approvals[id]
+			a.review = data.Review
+			m.live.recordApproval(id, a)
+		}
+		m.entries = append(m.entries, newChatEntry(chatEntry{role: "review", label: reviewStatusLabel(data.Review, e.Model)}))
+		if s.Verbose || data.Review.Outcome != "allow" {
 			return m.printBlock(l, strings.Join(reviewLines(data.Review, l.width), "\n")+"\n")
 		}
 	case *agent.CompactionStarted:

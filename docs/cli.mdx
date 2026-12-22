@@ -20,6 +20,8 @@ ollama run -x gemma4 --auto "Find and correct the failing test"
 
 Interactive chat with `-x` enables tools on supported models. A single prompt or piped input still requires an explicit tool mode. The flags `--auto`, `--yolo`, `--permission-mode`, `--review-model`, and `--x-auto-verify` require `-x`. See `ollama run -x --help` for details.
 
+Press `Ctrl+O` to inspect tool output and approval decisions. For actions reviewed by Auto, you can see the reviewer model, risk level, and reason. Press `Ctrl+O` or `Esc` to return to chat.
+
 When tools are enabled, shell commands have a three-minute timeout by default. The model can set `timeout` to 1–900 seconds for an individual command.
 
 For long command output, Ollama shows a preview with line and byte counts and a private temporary log path. The model can use `read` with `start` and `end` to inspect that session's logs without another approval. Shell commands such as `sed`, `grep`, and `cat` still follow the current permission mode.
