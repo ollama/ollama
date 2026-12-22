@@ -1,6 +1,7 @@
 package create
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -407,6 +408,29 @@ func TestNemoChonkNVFP4Guards(t *testing.T) {
 		}
 	}
 
+	// The block scales are E4M3 and the global scale one F32.
+	for name, tensors := range map[string][]*st.TensorData{
+		"F32 block scales": {
+			st.NewTensorDataFromBytes("layers.5.attention.wq.weight", "U8", []int32{4, 32}, make([]byte, 4*32)),
+			st.NewTensorDataFromBytes("layers.5.attention.wq.weight_scale", "F32", []int32{4, 4}, make([]byte, 4*4*4)),
+			st.NewTensorDataFromBytes("layers.5.attention.wq.weight_scale_2", "F32", []int32{}, encodeFloat32s(0.5)),
+		},
+		"per-row global scale": {
+			st.NewTensorDataFromBytes("layers.5.attention.wq.weight", "U8", []int32{4, 32}, make([]byte, 4*32)),
+			st.NewTensorDataFromBytes("layers.5.attention.wq.weight_scale", "F8_E4M3", []int32{4, 4}, make([]byte, 4*4)),
+			st.NewTensorDataFromBytes("layers.5.attention.wq.weight_scale_2", "F32", []int32{4}, encodeFloat32s(0.5, 0.5, 0.5, 0.5)),
+		},
+	} {
+		dir = writeNemoChonkSource(t, 1)
+		createTestSafetensors(t, filepath.Join(dir, "consolidated-bad.safetensors"), tensors)
+		if inv, err = ReadInventory(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := planNemoChonk(inv, ""); err == nil {
+			t.Errorf("%s planned", name)
+		}
+	}
+
 	// U32 packs eight values: [4, 8] holds the same 64 per row.
 	dir = writeNemoChonkSource(t, 1)
 	createTestSafetensors(t, filepath.Join(dir, "consolidated-u32.safetensors"), []*st.TensorData{
@@ -438,5 +462,54 @@ func TestNemoChonkNVFP4Guards(t *testing.T) {
 		if strings.HasPrefix(spec.Name, "layers.5.attention.wq") && (spec.Name != "layers.5.attention.wq.weight" || spec.Metadata["quant_type"] != "nvfp4") {
 			t.Fatalf("weight with both scales planned as %s %v", spec.Name, spec.Metadata)
 		}
+	}
+}
+
+// An unrelated params.json does not turn another layout into a Mistral-native
+// import: the Laya layout keeps its weights and imports as before.
+func TestNemoChonkParamsJSONDoesNotOverrideOtherLayouts(t *testing.T) {
+	dir := t.TempDir()
+	for name, data := range map[string]string{
+		"rl_agent_config.json":            `{"encoder":"answerdotai/ModernBERT-large","max_len":512,"head_layers":2}`,
+		"encoder/config.json":             `{"model_type":"modernbert","hidden_size":1024,"num_hidden_layers":28,"num_attention_heads":16,"vocab_size":50368}`,
+		"tokenizer/tokenizer.json":        `{"model":{"type":"BPE"}}`,
+		"tokenizer/tokenizer_config.json": `{"cls_token":"[CLS]","sep_token":"[SEP]","mask_token":"[MASK]"}`,
+		"params.json":                     `{"dim": 8}`,
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("encoder.final_norm.weight", "F16", []int32{8}, make([]byte, 16)),
+	})
+	files, err := SafetensorsWeightFiles(dir)
+	if err != nil || !slices.Equal(files, []string{"model.safetensors"}) {
+		t.Fatalf("weight files %v, err %v", files, err)
+	}
+	write := func(context.Context, string, ManifestInfo) error { return nil }
+	if err := Create(t.Context(), "laya", dir, testPipelineOptions(), newCaptureStore(), write, func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// "01" also names expert 1: it must not replace it in a bank whose count
+// still looks right.
+func TestNemoChonkDuplicateExpert(t *testing.T) {
+	dir := writeNemoChonkSource(t, 2)
+	createTestSafetensors(t, filepath.Join(dir, "consolidated-dup.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("layers.2.experts.01.w1.weight", "U8", []int32{32, 16}, make([]byte, 32*16)),
+		st.NewTensorDataFromBytes("layers.2.experts.01.w1.weight_scale", "U8", []int32{32, 1}, make([]byte, 32)),
+	})
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planNemoChonk(inv, ""); err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Fatalf("expert 01 beside expert 1: %v", err)
 	}
 }

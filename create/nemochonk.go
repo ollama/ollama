@@ -13,11 +13,17 @@ import (
 const nemoChonkArchitecture = "NemoChonkForCausalLM"
 
 // Mistral publishes NemoChonk (Mistral 5) only in its native format:
-// params.json, tekken.json and consolidated-*.safetensors.
+// params.json, tekken.json and consolidated-*.safetensors. A directory is read
+// that way only when params.json is its sole model descriptor, so config.json
+// and rl_agent_config.json layouts keep importing as before.
 func isMistralNativeDir(dir string) bool {
-	_, configErr := os.Stat(filepath.Join(dir, "config.json"))
-	_, paramsErr := os.Stat(filepath.Join(dir, "params.json"))
-	return os.IsNotExist(configErr) && paramsErr == nil
+	for _, name := range []string{"config.json", "rl_agent_config.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	_, err := os.Stat(filepath.Join(dir, "params.json"))
+	return err == nil
 }
 
 // readMistralNativeConfig keeps params.json verbatim as the model config and
@@ -104,6 +110,9 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 			if banks[key] == nil {
 				banks[key] = make(map[int]SourceTensor)
 			}
+			if _, dup := banks[key][idx]; dup {
+				return nil, fmt.Errorf("NemoChonk expert bank %s has expert %d twice", key, idx)
+			}
 			banks[key][idx] = t
 			continue
 		}
@@ -125,11 +134,15 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 			// FP4 values are packed two per U8 or eight per U32, with one block
 			// scale per group.
 			perElement := map[string]int32{"U8": 2, "U32": 8}[t.Dtype]
-			scale := inv.Tensors[base+".weight_scale"]
+			scale, global := inv.Tensors[base+".weight_scale"], inv.Tensors[base+".weight_scale_2"]
 			group, err := strconv.Atoi(spec.Metadata["group_size"])
 			if err != nil || group <= 0 || perElement == 0 || len(t.Shape) != 2 || (perElement*t.Shape[1])%int32(group) != 0 ||
+				!(isE4M3Dtype(scale.Dtype) || scale.Dtype == "U8") ||
 				!slices.Equal(scale.Shape, []int32{t.Shape[0], perElement * t.Shape[1] / int32(group)}) {
-				return nil, fmt.Errorf("NemoChonk weight %s (%s %v) has NVFP4 scales %v that do not match group size %s", name, t.Dtype, t.Shape, scale.Shape, spec.Metadata["group_size"])
+				return nil, fmt.Errorf("NemoChonk weight %s (%s %v) has NVFP4 scales %s %v that do not match group size %s", name, t.Dtype, t.Shape, scale.Dtype, scale.Shape, spec.Metadata["group_size"])
+			}
+			if global.Dtype != "F32" || (len(global.Shape) != 0 && !slices.Equal(global.Shape, []int32{1})) {
+				return nil, fmt.Errorf("NemoChonk weight %s has a global scale %s %v, want one F32", name, global.Dtype, global.Shape)
 			}
 			specs = append(specs, spec)
 			continue
@@ -186,6 +199,9 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 		if params.Pattern[i] == 'E' && i > 0 {
 			want[fmt.Sprintf("layers.%d.experts", i-1)] = true
 		}
+	}
+	if params.MTP != nil && (params.MTP.NumLayers < 0 || params.MTP.NumLayers > len(inv.Tensors)) {
+		return nil, fmt.Errorf("NemoChonk params has %d MTP layers", params.MTP.NumLayers)
 	}
 	if params.MTP != nil && params.MTP.IsMoE {
 		for i := range params.MTP.NumLayers {

@@ -151,6 +151,97 @@ func TestGlimmerParserATEMValueTypesAndWhitespace(t *testing.T) {
 	}
 }
 
+func glimmerCheckATEMCall(t *testing.T, p Parser, tools []api.Tool, input, name string, want map[string]any) {
+	t.Helper()
+	for _, size := range []int{len(input), 1} {
+		p.Init(tools, nil, nil)
+		var calls []api.ToolCall
+		for i := 0; i < len(input); i += size {
+			content, thinking, got, err := p.Add(input[i:i+size], i+size == len(input))
+			if err != nil || content != "" || thinking != "" {
+				t.Fatalf("chunk size %d: content=%q thinking=%q err=%v", size, content, thinking, err)
+			}
+			calls = append(calls, got...)
+		}
+		if len(calls) != 1 || calls[0].Function.Name != name {
+			t.Fatalf("chunk size %d: calls=%v, want one call to %q", size, calls, name)
+		}
+		if got := calls[0].Function.Arguments.ToMap(); !reflect.DeepEqual(got, want) {
+			t.Errorf("chunk size %d: got %#v, want %#v", size, got, want)
+		}
+	}
+}
+
+func TestGlimmerParserATEMAttributeNames(t *testing.T) {
+	tool := glimmerTestTool("read&write", map[string]api.ToolProperty{
+		`a&"'<>`:  {Type: api.PropertyType{"integer"}},
+		"a&amp;b": {Type: api.PropertyType{"boolean"}},
+	})
+	legacy := glimmerTestTool("read&amp;write", map[string]api.ToolProperty{
+		"a&b":     {Type: api.PropertyType{"integer"}},
+		"a&amp;b": {Type: api.PropertyType{"string"}},
+	})
+	for _, tc := range []struct {
+		name, recipient, invoke string
+		tool                    api.Tool
+		params                  string
+		want                    map[string]any
+	}{
+		{
+			name: "escaped", recipient: "read&write", invoke: "read&amp;write", tool: tool,
+			params: `<atem:parameter name="a&amp;&quot;&#39;&lt;&gt;">42</atem:parameter>
+<atem:parameter name="a&amp;amp;b">true</atem:parameter>`,
+			want: map[string]any{`a&"'<>`: 42, "a&amp;b": true},
+		},
+		{
+			name: "fallback", recipient: "user", invoke: "read&amp;write", tool: tool,
+			params: `<atem:parameter name="a&amp;amp;b">false</atem:parameter>`,
+			want:   map[string]any{"a&amp;b": false},
+		},
+		{
+			name: "legacy", recipient: "read&amp;write", invoke: "read&amp;write", tool: legacy,
+			params: `<atem:parameter name="a&amp;b">42</atem:parameter>
+<atem:parameter name="a&b">7</atem:parameter>`,
+			want: map[string]any{"a&amp;b": "42", "a&b": 7},
+		},
+		{
+			name: "untyped", recipient: "lookup", invoke: "lookup",
+			tool:   api.Tool{Function: api.ToolFunction{Name: "lookup"}},
+			params: `<atem:parameter name="a&amp;b&apos;&#65;">&amp;&lt;&#39;</atem:parameter>`,
+			want:   map[string]any{"a&b&apos;&#65;": "&amp;&lt;&#39;"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := " to=" + tc.recipient + glimmerMessageTag + glimmerTestATEM(tc.invoke, tc.params) + glimmerEndTurnTag
+			glimmerCheckATEMCall(t, ParserForName("glimmer"), []api.Tool{tc.tool}, input, tc.tool.Function.Name, tc.want)
+		})
+	}
+}
+
+func TestGlimmerParserAmbiguousAttributes(t *testing.T) {
+	// Identical ATEM attributes mean different names in the two renderers.
+	// Both spellings can be declared, or neither, so lookup alone cannot tell.
+	props := map[string]api.ToolProperty{
+		"a&b":     {Type: api.PropertyType{"integer"}},
+		"a&amp;b": {Type: api.PropertyType{"string"}},
+	}
+	tools := []api.Tool{glimmerTestTool("read&write", props), glimmerTestTool("read&amp;write", props)}
+	body := glimmerTestATEM("read&amp;write", `<atem:parameter name="a&amp;b">42</atem:parameter>
+<atem:parameter name="x&amp;y">literal</atem:parameter>`)
+	for _, tc := range []struct {
+		renderer, recipient string
+		want                map[string]any
+	}{
+		{"glimmer", "read&amp;write", map[string]any{"a&amp;b": "42", "x&amp;y": "literal"}},
+		{"glimmer-1.5", "read&write", map[string]any{"a&b": 42, "x&y": "literal"}},
+	} {
+		t.Run(tc.renderer, func(t *testing.T) {
+			input := " to=" + tc.recipient + glimmerMessageTag + body
+			glimmerCheckATEMCall(t, ParserForRenderer("glimmer", tc.renderer), tools, input, tc.recipient, tc.want)
+		})
+	}
+}
+
 func TestGlimmerParserATEMValueMayContainControlTokenText(t *testing.T) {
 	tool := glimmerTestTool("echo", map[string]api.ToolProperty{
 		"text": {Type: api.PropertyType{"string"}},
@@ -376,16 +467,242 @@ func TestGlimmerParserNamespaceResolutionStaysStrict(t *testing.T) {
 	}
 }
 
+func TestGlimmerParserCommentaryTool(t *testing.T) {
+	tool := glimmerTestTool("commentary", map[string]api.ToolProperty{
+		"count": {Type: api.PropertyType{"integer"}},
+	})
+	header := " to=commentary" + glimmerMessageTag
+	update := header + "Checking."
+	input := update + glimmerEndMessageTag + glimmerAssistantHeaderPrefix + header + "\n" +
+		glimmerTestATEM("commentary", `<atem:parameter name="count">3</atem:parameter>`) + glimmerEndTurnTag
+	for _, size := range []int{len(input), 1} {
+		p := ParserForName("glimmer")
+		p.Init([]api.Tool{tool}, nil, nil)
+		var content string
+		var calls []api.ToolCall
+		for i := 0; i < len(input); i += size {
+			text, thinking, got, err := p.Add(input[i:i+size], i+size == len(input))
+			if err != nil || thinking != "" {
+				t.Errorf("chunk size %d: thinking=%q err=%v", size, thinking, err)
+				break
+			}
+			content += text
+			calls = append(calls, got...)
+			if i+size == len(update) && content != "Checking." {
+				t.Errorf("before message end: got %q, want streamed update", content)
+			}
+		}
+		if content != "Checking." || len(calls) != 1 || calls[0].Function.Name != "commentary" || calls[0].Function.Index != 0 {
+			t.Errorf("chunk size %d: content=%q calls=%v", size, content, calls)
+		} else if count, _ := calls[0].Function.Arguments.Get("count"); count != 3 {
+			t.Errorf("chunk size %d: count=%#v, want 3", size, count)
+		}
+	}
+}
+
+func TestGlimmerParserMessageBoundaries(t *testing.T) {
+	tools := []api.Tool{glimmerTestTool("lookup", nil), glimmerTestTool("commentary", nil)}
+	header := " to=commentary" + glimmerMessageTag
+	padded := header + "\u00a0"
+	mismatch := padded + glimmerTestATEM("lookup", "") + glimmerEndTurnTag
+	quoted := glimmerATEMCallsOpen + " is the wrapper."
+	invocation := glimmerATEMCallsOpen + "\n" + `<atem:invoke name="lookup"> is the opening sequence.`
+	lookupHeader := glimmerAssistantHeaderPrefix + " to=lookup" + glimmerMessageTag
+	lookup := lookupHeader + glimmerTestATEM("lookup", "") + glimmerEndTurnTag
+	quotedHeader := glimmerTestATEM("example", `<atem:parameter name="text">`+lookupHeader+`</atem:parameter>`)
+	quotedCall := glimmerTestATEM("example", `<atem:parameter name="text">`+lookupHeader+
+		glimmerATEMCallsOpen+`<atem:invoke name="lookup"><atem:parameter name="text">quoted</atem:parameter>`)
+	openExample := strings.TrimSuffix(quotedHeader, glimmerATEMCallsClose)
+	implicit := " to=self" + glimmerMessageTag + "plan" + glimmerAssistantHeaderPrefix + header + "Checking."
+	bash := glimmerAssistantHeaderPrefix + " to=Bash" + glimmerMessageTag
+	plan := " to=self<|message|>plan"
+	partial := bash + glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">echo hi`
+	unfinished := bash + glimmerTestATEM("Bash", "") + glimmerAssistantHeaderPrefix + " to=Re"
+	for _, tc := range []struct {
+		name, renderer    string
+		tools             []api.Tool
+		input             string
+		content, thinking string
+		calls             []string
+		wantErr           string
+	}{
+		{
+			name: "legacy malformed", renderer: "glimmer", tools: tools,
+			input:   header + `{"oops":true}` + glimmerEndTurnTag,
+			wantErr: "missing ATEM function_calls wrapper",
+		},
+		{
+			name: "padded mismatch", renderer: "glimmer-1.5", tools: tools,
+			input: mismatch, wantErr: "does not match",
+		},
+		{
+			name: "padded mismatch without hint", tools: tools,
+			input: mismatch, wantErr: "does not match",
+		},
+		{
+			name: "padded legacy mismatch", renderer: "glimmer", tools: tools,
+			input: mismatch, wantErr: "does not match",
+		},
+		{
+			name: "padded match", renderer: "glimmer-1.5", tools: tools,
+			input: padded + glimmerTestATEM("commentary", "") + glimmerEndTurnTag,
+			calls: []string{"commentary"},
+		},
+		{
+			name: "wrapper before prose", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + quoted + glimmerEndMessageTag + lookup,
+			content: quoted, calls: []string{"lookup"},
+		},
+		{
+			name: "wrapper before prose with commentary tool", renderer: "glimmer-1.5", tools: tools,
+			input:   header + quoted + glimmerEndMessageTag + lookup,
+			content: quoted, calls: []string{"lookup"},
+		},
+		{
+			name: "quoted invocation before call", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   padded + invocation + glimmerEndMessageTag + lookup,
+			content: "\u00a0" + invocation, calls: []string{"lookup"},
+		},
+		{
+			name: "control tokens in commentary tool argument", renderer: "glimmer-1.5", tools: tools,
+			input: header + glimmerTestATEM("commentary", `<atem:parameter name="text">`+
+				glimmerEndMessageTag+glimmerAssistantHeaderPrefix+" to=lookup"+glimmerMessageTag+`</atem:parameter>`) + glimmerEndTurnTag,
+			calls: []string{"commentary"},
+		},
+		{
+			name: "truncated argument cannot start another call", renderer: "glimmer-1.5", tools: tools,
+			input: header + glimmerATEMCallsOpen + `<atem:invoke name="commentary"><atem:parameter name="text">` +
+				glimmerEndMessageTag + lookup,
+			wantErr: "unterminated ATEM parameter",
+		},
+		{
+			name: "quoted invocation with commentary tool", renderer: "glimmer-1.5", tools: tools,
+			input:   padded + invocation + glimmerEndMessageTag + lookup,
+			content: "\u00a0" + invocation, calls: []string{"lookup"},
+		},
+		{
+			name: "quoted invocation before implicit call", tools: tools,
+			input:   header + invocation + lookup,
+			content: invocation, calls: []string{"lookup"},
+		},
+		{
+			name: "quoted invocation alone", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + invocation + glimmerEndMessageTag,
+			content: invocation,
+		},
+		{
+			name: "complete example is not a call", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + glimmerTestATEM("lookup", "") + glimmerEndMessageTag + lookup,
+			content: glimmerTestATEM("lookup", ""), calls: []string{"lookup"},
+		},
+		{
+			name: "literal header in example parameter", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   padded + quotedHeader + glimmerEndMessageTag + lookup,
+			content: "\u00a0" + quotedHeader, calls: []string{"lookup"},
+		},
+		{
+			name: "literal call opener in example parameter without hint", tools: tools[:1],
+			input:   header + quotedCall + glimmerEndMessageTag + lookup,
+			content: quotedCall, calls: []string{"lookup"},
+		},
+		{
+			name: "implicit call after example parameter before wrapper close", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + openExample + lookup,
+			content: openExample, calls: []string{"lookup"},
+		},
+		{
+			name: "wrapper before padded invoke", renderer: "glimmer-1.5", tools: tools,
+			input:   header + strings.Replace(glimmerTestATEM("lookup", ""), "\n", "\u00a0", 1) + glimmerEndTurnTag,
+			wantErr: "does not match",
+		},
+		{
+			name: "implicit commentary", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   implicit + glimmerEndMessageTag + lookup,
+			content: "Checking.", thinking: "plan", calls: []string{"lookup"},
+		},
+		{
+			name:    "implicit commentary without hint",
+			input:   implicit + glimmerEndTurnTag,
+			content: "Checking.", thinking: "plan",
+		},
+		{
+			name: "unlisted tool after thinking", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + bash + glimmerTestATEM("Bash", "") + glimmerEndTurnTag,
+			thinking: "plan", calls: []string{"Bash"},
+		},
+		{
+			name: "partial header does not expose thinking", renderer: "glimmer-1.5", tools: tools,
+			input: plan + unfinished, thinking: "plan" + unfinished,
+		},
+		{
+			name: "truncated call cannot borrow the next call's closing tags", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + partial + lookupHeader + glimmerTestATEM("lookup", `<atem:parameter name="text">abc</atem:parameter>`) + glimmerEndTurnTag,
+			thinking: "plan" + partial, calls: []string{"lookup"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(chunks ...string) {
+				t.Helper()
+				p := ParserForRenderer("glimmer", tc.renderer)
+				p.Init(tc.tools, nil, nil)
+				var content, thinking string
+				var calls []string
+				var err error
+				for i, chunk := range chunks {
+					text, think, got, e := p.Add(chunk, i == len(chunks)-1)
+					content += text
+					thinking += think
+					for _, call := range got {
+						calls = append(calls, call.Function.Name)
+					}
+					if e != nil {
+						err = e
+						break
+					}
+				}
+				if content != tc.content || thinking != tc.thinking || !reflect.DeepEqual(calls, tc.calls) {
+					t.Fatalf("chunks %q: content=%q thinking=%q calls=%v err=%v", chunks, content, thinking, calls, err)
+				}
+				if tc.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("chunks %q: err=%v, want %q", chunks, err, tc.wantErr)
+					}
+				} else if err != nil {
+					t.Fatalf("chunks %q: %v", chunks, err)
+				}
+			}
+			check(tc.input)
+			for i := 0; i <= len(tc.input); i++ {
+				check(tc.input[:i], tc.input[i:])
+			}
+			chunks := make([]string, len(tc.input))
+			for i := range chunks {
+				chunks[i] = tc.input[i : i+1]
+			}
+			check(chunks...)
+		})
+	}
+}
+
 func TestGlimmerParserRejectsMismatchedATEMInvoke(t *testing.T) {
-	tool := glimmerTestTool("get_weather", nil)
-	p := &GlimmerParser{}
-	p.Init([]api.Tool{tool}, nil, nil)
-	_, _, _, err := p.Add(
-		` to=get_weather<|message|>`+glimmerTestATEM("read_file", ""),
-		true,
-	)
-	if err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("error = %v, want recipient mismatch", err)
+	tools := []api.Tool{
+		glimmerTestTool("get_weather", nil),
+		glimmerTestTool("commentary", nil),
+		glimmerTestTool("read&write", nil),
+		glimmerTestTool("read&amp;write", nil),
+	}
+	for _, tc := range []struct{ recipient, invoke string }{
+		{"get_weather", "read_file"},
+		{"commentary", "get_weather"},
+		{"read&write", "read&amp;write"},
+		{"read&amp;write", "read&write"},
+	} {
+		p := &GlimmerParser{}
+		p.Init(tools, nil, nil)
+		_, _, calls, err := p.Add(" to="+tc.recipient+glimmerMessageTag+glimmerTestATEM(tc.invoke, ""), true)
+		if err == nil || !strings.Contains(err.Error(), "does not match") || len(calls) != 0 {
+			t.Errorf("recipient=%q invoke=%q: calls=%v error=%v, want recipient mismatch", tc.recipient, tc.invoke, calls, err)
+		}
 	}
 }
 
@@ -487,9 +804,16 @@ func TestGlimmerParserFumbledRecipientStreaming(t *testing.T) {
 	}
 }
 
-// The fallback must not fire for content that merely resembles a tool call:
-// blocks for undeclared tools, blocks embedded in surrounding prose, and
-// sessions with no tools at all stay ordinary content.
+func TestGlimmerParserUndeclaredToolCall(t *testing.T) {
+	// Claude Code needs a structured call to report that Bash is unavailable.
+	tools := []api.Tool{glimmerTestTool("Read", nil)}
+	const command = `grep -n "</atem:function_calls>" glimmer.go`
+	body := glimmerTestATEM("Bash", `<atem:parameter name="command">`+command+`</atem:parameter>
+<atem:parameter name="run_in_background">false</atem:parameter>`)
+	input := " to=Bash<|message|>" + body + glimmerEndTurnTag
+	glimmerCheckATEMCall(t, &GlimmerParser{}, tools, input, "Bash", map[string]any{"command": command, "run_in_background": false})
+}
+
 func TestGlimmerParserContentThatResemblesToolCallStaysContent(t *testing.T) {
 	atem := glimmerTestATEM("muse.bash", `<atem:parameter name="command">pwd</atem:parameter>
 `)
@@ -505,6 +829,16 @@ func TestGlimmerParserContentThatResemblesToolCallStaysContent(t *testing.T) {
 			tools:   declared,
 			input:   ` to=user<|message|>` + glimmerTestATEM("other.run", "") + `<|eot|>`,
 			content: glimmerTestATEM("other.run", ""),
+		},
+		"unknown recipient mismatch": {
+			tools:   declared,
+			input:   ` to=other<|message|>` + glimmerTestATEM("other.run", "") + glimmerEndTurnTag,
+			content: glimmerTestATEM("other.run", ""),
+		},
+		"missing recipient prefix": {
+			tools:   declared,
+			input:   ` Bash<|message|>` + glimmerTestATEM("Bash", "") + glimmerEndTurnTag,
+			content: glimmerTestATEM("Bash", ""),
 		},
 		"leading prose": {
 			tools: declared,
@@ -540,7 +874,7 @@ Done.<|eot|>`,
 	}
 }
 
-func TestGlimmerParserUndeclaredRecipientRemainsContent(t *testing.T) {
+func TestGlimmerParserNoToolsRecipientRemainsContent(t *testing.T) {
 	p := &GlimmerParser{}
 	p.Init(nil, nil, nil)
 	body := glimmerTestATEM("not_a_tool", "")
@@ -636,6 +970,7 @@ func FuzzGlimmerParser(f *testing.F) {
 		` to=user<|message|>Hello<|eot|>`,
 		` to=self<|message|>Think<|eom|><|start|>assistant to=user<|message|>Done<|eot|>`,
 		` to=echo<|message|>` + glimmerTestATEM("echo", `<atem:parameter name="text">value</atem:parameter>`),
+		` to=Bash<|message|>` + glimmerTestATEM("Bash", ""),
 		` to=echo<|message|><atem:function_calls><atem:invoke name="other">`,
 		`literal <|start|> and <|message|> text`,
 	} {
@@ -663,8 +998,8 @@ func FuzzGlimmerParser(f *testing.F) {
 
 		lastIndex := -1
 		for _, call := range calls {
-			if call.Function.Name != "echo" {
-				t.Fatalf("undeclared tool call emitted: %#v", call)
+			if name := call.Function.Name; name != "echo" && (name == "" || !strings.Contains(input, "to="+name)) {
+				t.Fatalf("undeclared call without a matching recipient: %#v", call)
 			}
 			if call.Function.Index <= lastIndex {
 				t.Fatalf("tool call indices are not increasing: %#v", calls)

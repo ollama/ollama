@@ -177,7 +177,7 @@ func MetalIsAvailable() bool {
 	return bool(available)
 }
 
-// CUDAIsAvailable returns true if a CUDA GPU is available.
+// CUDAIsAvailable reports whether MLX was built with CUDA. Use GPUIsAvailable to check for a visible device.
 func CUDAIsAvailable() bool {
 	var available C._Bool
 	mlxCheck(C.mlx_cuda_is_available(&available))
