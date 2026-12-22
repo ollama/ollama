@@ -96,7 +96,7 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 	t.compileRankMerges()
 	initByteTokens(t)
 	applySpecialTokenConfig(t, config)
-	t.preparePieces()
+	t.prepare()
 	return t, nil
 }
 

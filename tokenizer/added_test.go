@@ -11,7 +11,7 @@ import (
 
 func TestAddedTokenOptions(t *testing.T) {
 	data := []byte(`{
-		"model":{"type":"BPE","vocab":{"a":0,"b":1,"x":2,"Ġ":3,"_":4,"!":5,"<":6,">":7,"r":8},"merges":[]},
+		"model":{"type":"BPE","vocab":{"a":0,"b":1,"x":2,"Ġ":3,"_":4,"!":5,"<":6,">":7,"r":8,"Ċ":16},"merges":[]},
 		"normalizer":{"type":"NFC"},
 		"pre_tokenizer":{"type":"Sequence","pretokenizers":[
 			{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
@@ -62,13 +62,16 @@ func TestAddedTokenOptions(t *testing.T) {
 	if got := tok.Decode(tok.EncodeLiteral(literal)); got != literal {
 		t.Errorf("literal whitespace lost: %q", got)
 	}
-	// Each target worker boundary lands on <r>. The first whitespace
-	// after it must stay with the token, even on a warm cache.
-	large := strings.Repeat("<r>  x x", 1024)
-	want := slices.Repeat([]int32{12, 2, 3, 2}, 1024)
-	for range 2 {
-		if got := tok.Encode(large, false); !slices.Equal(got, want) {
-			t.Error("large input changed right stripping")
+	// Each target worker boundary lands next to a token. The whitespace
+	// there must stay with the token, even on a warm cache.
+	for _, tc := range []struct {
+		text string
+		want []int32
+	}{{"<r>  x x", []int32{12, 2, 3, 2}}, {"<l>xxxxx\n", []int32{11, 2, 2, 2, 2, 2}}} {
+		for range 2 {
+			if got := tok.Encode(strings.Repeat(tc.text, 1024)+"<l>", false); !slices.Equal(got[:len(got)-1], slices.Repeat(tc.want, 1024)) {
+				t.Errorf("large input changed stripping in %q", tc.text)
+			}
 		}
 	}
 }

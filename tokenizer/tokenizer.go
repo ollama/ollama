@@ -25,6 +25,9 @@ type Vocabulary struct {
 	byteTokens [256]int32
 	byteIDs    [256]int32 // GPT-2 byte alphabet or SentencePiece Latin-1 symbols
 	mergeRules map[[2]int32]bpeMerge
+	filter     [1 << 14]uint64 // see pairHash
+	early      *[256][256]earlyPair
+	aliased    bool // some ID has two spellings
 }
 
 // Tokenizer handles BPE and SentencePiece tokenization
@@ -43,7 +46,8 @@ type Tokenizer struct {
 	maxTokenBytes          int
 	metaspace              *metaspace
 	spaceJoins             map[[2]rune]bool
-	stripAfter             [128]bool // ASCII final bytes of tokens that can consume following whitespace
+	stripAfter             [256]bool // last bytes of tokens that can consume the whitespace after them
+	stripBefore            [256]bool // first bytes of tokens that can consume the whitespace before them
 }
 
 type metaspace struct {

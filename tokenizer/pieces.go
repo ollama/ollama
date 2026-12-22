@@ -3,26 +3,39 @@ package tokenizer
 import (
 	"encoding/binary"
 	"hash/maphash"
-	"math"
+	"math/bits"
+	"math/rand/v2"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 // Entries belong to one tokenizer. Writers claim an empty slot, fill it,
 // then publish it with an atomic store. Readers never wait or observe a
 // partial value. A full set of probes falls back to ordinary ranked merges.
 // Copy short spellings and IDs into fixed storage so no prompt is pinned.
-// Short entries publish the key itself. Long entries publish the length
-// in the low byte and the number of IDs in the remaining bits.
+// Long entries publish the length and wordPart in the low byte, and the number
+// of IDs in the remaining bits.
 const (
 	pieceWriting  = 255
 	pieceOverflow = 254 // use the long table when the IDs don't fit here
 )
 
+// A pieceKey holds up to 15 bytes, then the length in four bits and whether
+// this is part of a word. Entries keep their number of IDs in the other three
+// bits, which are zero in a key.
+type pieceKey struct{ lo, hi uint64 }
+
+const (
+	maxPieceKey = 15
+	pieceIDs    = 7 << 60
+	wordPart    = 1 << 63
+)
+
 type pieceEntry struct {
-	key   atomic.Uint64
-	ids   [3]int32
-	count int32
+	hi  atomic.Uint64 // published last
+	lo  uint64
+	ids [4]int32
 }
 
 type longEntry struct {
@@ -31,29 +44,34 @@ type longEntry struct {
 	ids   [9]int32
 }
 
-const shortBits = 18 // hash bits that select a short entry
+const pairBits = 17 // hash bits that select a pair of short entries
 
-// The two tables total 16 MiB. Words up to eight bytes use a packed key.
+// The two tables total 16 MiB. Words up to 15 bytes use a packed key.
 // Longer words and collisions use the second table, with exact byte checks.
 type pieceTables struct {
-	entries [1 << shortBits]pieceEntry
-	long    [1 << 17]longEntry
-	misfits atomic.Int32 // lookups that found every slot taken
+	pairs   [1 << pairBits][2]pieceEntry // a pair fits in one cache line
+	long    [8 << 20 / 80]longEntry      // 80 bytes each
+	mul     pieceKey                     // random hash multipliers
+	misfits atomic.Int32                 // lookups that found every slot taken
+}
+
+func newPieceTables() *pieceTables {
+	t := new(pieceTables)
+	t.mul = pieceKey{rand.Uint64() | 1, rand.Uint64() | 1}
+	return t
 }
 
 type pieceCache struct {
-	pattern wordPattern
-	spans   bool // cache whole spans between cuts instead of words
-	filter  [1 << 14]uint64
-	edges   [256][256]byte
-	pairs   [128][128]bpeMerge
-	early   *[128][128]earlyPair
-	tables  atomic.Pointer[pieceTables]
-	seed    maphash.Seed
+	pattern     wordPattern
+	whiteTokens bool   // some added tokens contain whitespace, where text is cut
+	pairs       *pairs // characters that tokens have together, without a pattern
+	joins       *joins // nil if words are never cut
+	tables      atomic.Pointer[pieceTables]
+	seed        maphash.Seed
 }
 
-// Only use raw text boundaries for isolated splits whose entire pipeline is
-// known. An added token containing a separator could cross such a boundary.
+// preparePieces sets up the cache if the masks cover every stage of the
+// pretokenizer.
 func (t *Tokenizer) preparePieces() {
 	pts := t.pretokenizer
 	for _, pt := range pts {
@@ -62,156 +80,242 @@ func (t *Tokenizer) preparePieces() {
 		}
 	}
 	var pattern wordPattern
-	var spans bool
 	switch {
 	case t.inlineSpaces && t.spaceJoins != nil:
 	case t.typ != TokenizerBPE || t.normalizeSpaces:
 		return
-	case len(pts) == 1:
+	case len(pts) == 1 && pts[0].words != 0 && pts[0].words != numberTriples && pts[0].words != cjkRuns && !pts[0].words.isolated():
 		pattern = pts[0].words
-		switch pattern {
-		case qwenWords, qwenMarkWords, llamaWords, tekkenWords, tekkenSingleNumberWords, o200kWords:
-		default:
-			return
-		}
 	case len(pts) == 3 && pts[0].words == numberTriples && pts[1].words == cjkRuns && pts[2].words.isolated():
 		pattern = pts[2].words
-	case len(pts) == 2 && pts[0].whitespaceCuts && (pts[1].words == qwenWords || pts[1].words == o200kWords):
-		pattern, spans = pts[1].words, true
+	case len(pts) == 2 && pts[0].first == northWords && pts[1].words == o200kWords,
+		len(pts) == 2 && pts[0].first == lagunaWords && pts[1].words == qwenWords:
+		pattern = pts[0].first
 	default:
 		return
 	}
+	pc := &pieceCache{pattern: pattern, seed: maphash.MakeSeed()}
 	for s := range t.specialTokens {
-		if strings.ContainsAny(s, " \t\n") {
-			return
-		}
+		pc.whiteTokens = pc.whiteTokens || strings.ContainsAny(s, " \t\n")
 	}
-	pc := &pieceCache{
-		pattern: pattern,
-		spans:   spans,
-		seed:    maphash.MakeSeed(),
-	}
-	pc.tables.Store(new(pieceTables))
+	pc.tables.Store(newPieceTables())
 	t.pieces = pc
-	for key := range t.vocab.mergeRules {
-		i, bits := pairHash(key[0], key[1])
-		pc.filter[i] |= bits
-	}
 	if pattern == 0 {
-		// As with spaceJoins, a merge can never bridge a pair absent from every
-		// vocabulary spelling. The inline normalizer maps ASCII spaces to ▁.
-		for spelling := range t.vocab.Reverse {
-			prev := rune(-1)
-			for _, r := range spelling {
-				if r == '▁' {
-					r = ' '
-				}
-				if prev >= 0 && prev < 128 && r < 128 {
-					pc.edges[prev][r] = joinBytes
-				}
-				prev = r
-			}
-		}
+		pc.pairs = newPairs(t.vocab)
 	} else {
-		for a := range pc.edges {
-			for b := range pc.edges[a] {
-				pc.edges[a][b] = pattern.transition(byte(a), byte(b))
-			}
-		}
-	}
-	for a := range pc.pairs {
-		for b := range pc.pairs[a] {
-			m, ok := t.vocab.mergeRules[[2]int32{t.vocab.byteIDs[a], t.vocab.byteIDs[b]}]
-			if !ok {
-				m.rank = -1
-			}
-			pc.pairs[a][b] = m
-		}
-	}
-	if pattern != 0 {
-		pc.prepareEarlyPairs(t.vocab)
+		pc.joins = t.newJoins()
 	}
 }
 
-// left and right are the best possible competing ranks at a byte
-// boundary. In "abc", left at ab includes every rule (X, b) with X
-// ending in a. Right at bc includes every (b, Y) with Y starting in c.
-type earlyPair struct {
-	bpeMerge
-	left, right int32
+// pairs holds the characters that are next to each other in some token. As with
+// spaceJoins, a merge can never join any others. The inline normalizer maps
+// spaces to ▁.
+type pairs struct {
+	ascii [utf8.RuneSelf][utf8.RuneSelf]uint8 // 1 for pairs that are not in a token
+	other joins                               // hashes of the rest
 }
 
-func (pc *pieceCache) prepareEarlyPairs(v *Vocabulary) {
-	// Decoded first and last bytes must track the input even through
-	// multi-step merges. Aliased IDs and missing bytes can violate this.
-	for b, id := range v.byteIDs[:128] {
-		if uint(id) >= uint(len(v.Values)) || v.Values[id] != string(rune(b)) {
-			return
+func newPairs(v *Vocabulary) *pairs {
+	p := new(pairs)
+	for a := range p.ascii {
+		for b := range p.ascii[a] {
+			p.ascii[a][b] = 1
 		}
 	}
-	table := new([128][128]earlyPair)
-	for i := range table {
-		for j := range table[i] {
-			table[i][j] = earlyPair{left: math.MaxInt32, right: math.MaxInt32}
+	for spelling := range v.Reverse {
+		prev := rune(-1)
+		for _, r := range spelling {
+			if r == '▁' {
+				r = ' '
+			}
+			if prev >= 0 && prev|r < utf8.RuneSelf {
+				p.ascii[prev][r] = 0
+			} else if prev >= 0 {
+				word, bit := joinBit(uint64(prev)<<32 | uint64(r))
+				p.other[word] |= 1 << bit
+			}
+			prev = r
 		}
 	}
-	firstUse := make([]int32, len(v.Values))
-	for i := range firstUse {
-		firstUse[i] = math.MaxInt32
+	return p
+}
+
+func (p *pairs) apart(a, b rune) bool {
+	if a == '▁' {
+		a = ' '
 	}
-	for key, m := range v.mergeRules {
-		x, y := key[0], key[1]
-		if uint(x) >= uint(len(v.Values)) || uint(y) >= uint(len(v.Values)) || uint(m.id) >= uint(len(v.Values)) {
-			return
+	if b == '▁' {
+		b = ' '
+	}
+	if a|b < utf8.RuneSelf {
+		return p.ascii[a][b] != 0
+	}
+	word, bit := joinBit(uint64(a)<<32 | uint64(b))
+	return p.other[word]>>bit&1 == 0
+}
+
+// joins tells where a merge might join the text on both sides of a position.
+// Where none can, the sides encode separately. That cuts identifiers into known
+// words, and text without spaces into short pieces. This is a set of hashes of
+// the bytes around every place where a merge joins two such sides.
+type joins [1 << 14]uint64
+
+const (
+	nearBytes = 0x00001f1f1f1f0000 // two on each side, if either side of the merge is shorter than three
+	farBytes  = 0x00ffffffffffff00 // three on each side, for the rest
+)
+
+func joinBit(x uint64) (i, bit uint64) {
+	h := x * 0x9e3779b97f4a7c15 >> 44
+	return h >> 6, h & 63
+}
+
+// canCut reports whether words may be cut between two bytes: where the case
+// changes, and next to characters of three or more bytes.
+func canCut(a, b byte) bool {
+	switch {
+	case a-'a' < 26:
+		return b-'A' < 26 || b >= 0xe0
+	case a-'A' < 26:
+		return b >= 0xe0
+	default:
+		return a >= 0x80 && (b >= 0xe0 || b-'a' < 26 || b-'A' < 26)
+	}
+}
+
+// newJoins looks inside every token, since each merge makes one.
+func (t *Tokenizer) newJoins() *joins {
+	if t.vocab.aliased || !t.plainSymbols() {
+		return nil
+	}
+	j := new(joins)
+	for _, s := range t.vocab.Values {
+		for i := 1; i < len(s); i++ {
+			if canCut(s[i-1], s[i]) {
+				j.add(s[:i], s[i:])
+			}
 		}
-		l, r, z := v.Values[x], v.Values[y], v.Values[m.id]
-		if l == "" || r == "" || z == "" || l[0] != z[0] || r[len(r)-1] != z[len(z)-1] {
-			return
+	}
+	return j
+}
+
+func (j *joins) add(left, right string) {
+	var text [8]byte
+	copy(text[max(0, 4-len(left)):4], left[max(0, len(left)-4):])
+	copy(text[4:], right)
+	mask := uint64(farBytes)
+	before, after := 1, 1
+	if len(left) < 3 || len(right) < 3 {
+		mask = nearBytes
+		// Any byte can be next to a side that has only one.
+		if len(left) == 1 {
+			before = 32
 		}
-		firstUse[x] = min(firstUse[x], m.rank)
-		firstUse[y] = min(firstUse[y], m.rank)
-		a, b := l[len(l)-1], r[0]
-		if a >= 128 || b >= 128 {
+		if len(right) == 1 {
+			after = 32
+		}
+	}
+	x := binary.LittleEndian.Uint64(text[:]) & mask
+	for i := range before {
+		for k := range after {
+			word, bit := joinBit(x | uint64(i)<<16 | uint64(k)<<40)
+			j[word] |= 1 << bit
+		}
+	}
+}
+
+// has takes the four bytes on each side of a position.
+func (j *joins) has(x uint64) uint64 {
+	i1, b1 := joinBit(x & nearBytes)
+	i2, b2 := joinBit(x & farBytes)
+	return (j[i1]>>b1 | j[i2]>>b2) & 1
+}
+
+// wide reports whether text may have characters of three or more bytes.
+func wide(s string) bool {
+	for ; len(s) >= 8; s = s[8:] {
+		if x := binary.LittleEndian.Uint64([]byte(s[:8])); x&(x<<1)&(x<<2)&0x8080808080808080 != 0 {
+			return true
+		}
+	}
+	for i := range len(s) {
+		if s[i] >= 0xe0 {
+			return true
+		}
+	}
+	return false
+}
+
+// longWord cuts a word of 16 bytes or more next to wide characters.
+func (e *encoder) longWord(s string, n int, part uint64, ids []int32) []int32 {
+	j := e.pieces.joins
+	if j == nil || !wide(s[:n]) {
+		return e.cachedPiece(s[:n], part, ids)
+	}
+	inner := part
+	if e.ignoreMerges {
+		// A token that no merges produce only replaces a whole word.
+		inner = wordPart
+	}
+	start := 0
+	for i := 1; i < n; i++ {
+		if !canCut(s[i-1], s[i]) {
 			continue
 		}
-		p := &table[a][b]
-		if y == v.byteIDs[b] {
-			p.left = min(p.left, m.rank)
-		}
-		if x == v.byteIDs[a] {
-			p.right = min(p.right, m.rank)
-		}
-	}
-	for a := range table {
-		for b, m := range pc.pairs[a] {
-			// Forming a product early must not make a higher priority
-			// rule available before it would normally run.
-			if m.rank < 0 || firstUse[m.id] <= m.rank {
-				m.rank = math.MaxInt32
-			}
-			table[a][b].bpeMerge = m
+		at := min(max(i-4, 0), len(s)-8)
+		x := binary.LittleEndian.Uint64([]byte(s[at : at+8]))
+		x = x << (8 * max(at-i+4, 0)) >> (8 * max(i-4-at, 0))
+		if j.has(x) == 0 {
+			ids = e.lookup(s[start:], i-start, inner, ids)
+			start = i
 		}
 	}
-	pc.early = table
+	if start == 0 {
+		return e.cachedPiece(s[:n], part, ids)
+	}
+	return e.lookup(s[start:], n-start, inner, ids)
 }
 
-// Start at the first byte of a whitespace run, outside any UTF-8 sequence,
-// added token or NFC composition. Punctuation can absorb newlines.
+// cuts returns the case changes that no merge can cross. The text starts
+// four bytes before the window and ends four bytes after it.
+func (j *joins) cuts(text string, changes uint64) (cuts uint64) {
+	text = text[:72]
+	// Few windows have more than two. Checking two every time avoids a
+	// branch that depends on the text.
+	for i := 0; i < 2 || changes != 0; i++ {
+		at := bits.TrailingZeros64(changes)
+		x := binary.LittleEndian.Uint64([]byte(text[at : at+8]))
+		cuts |= changes & -changes &^ -j.has(x)
+		changes &= changes - 1
+	}
+	return cuts
+}
+
+// cut finds a position where the text on both sides encodes separately. This is
+// at the start of whitespace, or after a newline, outside any added token or NFC
+// composition. Punctuation can absorb newlines.
 func (t *Tokenizer) cut(s string, i, limit int) int {
+	pattern := t.pieces.pattern
 	for ; i < limit; i++ {
-		b := s[i]
-		if b != ' ' && b != '\t' && b != '\n' {
+		a, b := s[i-1], s[i]
+		if b != ' ' && b != '\t' && b != '\n' && a != '\n' {
 			continue
 		}
-		prev := s[i-1]
-		if prev < 33 || prev >= 127 || t.stripAfter[prev] {
-			continue
-		}
-		if t.pieces.pattern == 0 {
-			if t.pieces.edges[prev][b] == joinBytes {
+		prev, _ := utf8.DecodeLastRuneInString(s[:i])
+		next, _ := utf8.DecodeRuneInString(s[i:])
+		if a == '\n' && pattern != gpt2Words {
+			// A slash can extend punctuation, and an added token can strip.
+			if b == '/' || properties(next)&isSpace != 0 || t.stripBefore[b] {
 				continue
 			}
-		} else if b == '\n' && asciiWordClasses[prev] == symbol {
+		} else if properties(prev)&isSpace != 0 || a < ' ' || a == 127 || t.stripAfter[a] {
+			continue
+		}
+		if pattern == 0 {
+			if !t.pieces.pairs.apart(prev, next) {
+				continue
+			}
+		} else if b == '\n' && properties(prev)&(isLetter|isNumber) == 0 {
 			continue
 		}
 		return i
@@ -222,7 +326,7 @@ func (t *Tokenizer) cut(s string, i, limit int) int {
 // Plain text can be cut before its added tokens are found. Markup and
 // literal text have to be told apart first.
 func (p *parallelEncode) splitInput(input encodeInput, n int) bool {
-	p.raw = !input.literal && input.segments == nil
+	p.raw = !input.literal && input.segments == nil && !p.tok.pieces.whiteTokens
 	if p.raw {
 		return p.splitText(input.text, n)
 	}
@@ -237,8 +341,8 @@ func (p *parallelEncode) splitInput(input encodeInput, n int) bool {
 	return ok
 }
 
-// Search only near the target cuts. Long unsplittable inputs use the
-// existing stream of pretokenized pieces instead.
+// splitText returns false if there is no safe cut near a target. Then one worker
+// encodes the whole input.
 func (p *parallelEncode) splitText(s string, n int) bool {
 	// Aim for four spans per worker and at least 2 KiB per span.
 	n = min(4*n, len(s)/2048)
@@ -258,79 +362,140 @@ func (p *parallelEncode) splitText(s string, n int) bool {
 	return true
 }
 
-func (e *encoder) piece(s string, ids []int32) []int32 {
-	if len(s) == 1 && (e.typ == TokenizerBPE || s[0] < 128) {
-		return e.appendID(ids, e.vocab.byteIDs[s[0]])
+// keyMasks clears the text after a word of each length.
+var keyMasks = func() (masks [maxPieceKey + 1]pieceKey) {
+	for n := range masks {
+		masks[n] = pieceKey{1<<(8*min(n, 8)) - 1, 1<<(8*max(n-8, 0)) - 1}
 	}
-	return e.cachedPiece(s, ids)
+	return masks
+}()
+
+// key packs s[:n]. It reads 16 bytes, so it is faster with the text after the
+// word as well.
+func (t *pieceTables) key(s string, n int, part uint64) (key pieceKey, hash uint64) {
+	var buf [16]byte
+	var raw []byte
+	if len(s) >= len(buf) {
+		raw = []byte(s[:len(buf)])
+	} else {
+		copy(buf[:], s)
+		raw = buf[:]
+	}
+	m := &keyMasks[n&maxPieceKey]
+	key.lo = binary.LittleEndian.Uint64(raw) & m.lo
+	key.hi = binary.LittleEndian.Uint64(raw[8:])&m.hi | uint64(n)<<56 | part
+	return key, key.lo*t.mul.lo + key.hi*t.mul.hi
 }
 
-// The first byte must be nonzero ASCII. After shifting, its position
-// determines the length, and no valid key can equal a reserved state.
-func shortKey(raw []byte, n int) (key, hash uint64) {
-	key = binary.LittleEndian.Uint64(raw) << ((uint(-n) * 8) & 63)
-	hash = (key ^ key>>29) * 0x9e37000085eb
-	return key, hash
+func (c *pieceEntry) matches(key pieceKey) bool {
+	return (c.hi.Load()^key.hi)&^pieceIDs == 0 && c.lo == key.lo
 }
 
 func (c *pieceEntry) appendIDs(ids []int32) []int32 {
-	// A fixed-size copy avoids a branch on the token count for every hit.
+	n := int(c.hi.Load() >> 60 & 7)
+	// A fixed-size copy avoids a branch on the number of IDs.
 	if j := len(ids); j+len(c.ids) <= cap(ids) {
-		*(*[3]int32)(ids[j : j+len(c.ids)]) = c.ids
-		return ids[:j+int(c.count)]
+		*(*[4]int32)(ids[j : j+len(c.ids)]) = c.ids
+		return ids[:j+n]
 	}
-	return append(ids, c.ids[:c.count]...)
+	return append(ids, c.ids[:n]...)
 }
 
-func (e *encoder) cacheMiss(s string, key, hash uint64, ids []int32) []int32 {
-	idx := hash >> (64 - shortBits)
-	for range 4 {
-		c := &e.tables.entries[idx%(1<<shortBits)]
-		state := c.key.Load()
-		if state == pieceOverflow {
-			return e.cachedPiece(s, ids)
+// hits appends the IDs of consecutive words until one is not in the first
+// pair it hashes to, and returns how many it found. Without calls, the loop
+// keeps its state in registers.
+func (t *pieceTables) hits(s string, from int, ends []uint32, ids []int32) ([]int32, int) {
+	j, out := len(ids), ids[:cap(ids)]
+	mul := t.mul
+	start := uint32(from)
+	for i, end := range ends {
+		n, at := end-start, int(start)
+		if n > maxPieceKey || at+16 > len(s) || j+4 > len(out) {
+			return out[:j], i
 		}
-		if state == 0 {
-			old := len(ids)
-			ids = e.encodeUncached(s, ids)
-			if k := len(ids) - old; k > len(c.ids) {
-				// A short word can still need four or more tokens. Avoid
-				// repeating its merges on every occurrence.
-				c.key.CompareAndSwap(0, pieceOverflow)
-			} else if c.key.CompareAndSwap(0, pieceWriting) {
-				c.count = int32(k)
-				copy(c.ids[:], ids[old:])
-				c.key.Store(key)
+		raw := []byte(s[at : at+16])
+		m := &keyMasks[n]
+		lo := binary.LittleEndian.Uint64(raw) & m.lo
+		hi := binary.LittleEndian.Uint64(raw[8:])&m.hi | uint64(n)<<56
+		pair := &t.pairs[(lo*mul.lo+hi*mul.hi)>>(64-pairBits)]
+		c := &pair[0]
+		state := c.hi.Load()
+		if (state^hi)&^pieceIDs != 0 || c.lo != lo {
+			c = &pair[1]
+			state = c.hi.Load()
+			if (state^hi)&^pieceIDs != 0 || c.lo != lo {
+				return out[:j], i
 			}
-			return ids
 		}
-		if state == key {
-			return c.appendIDs(ids)
-		}
-		idx += hash>>24 | 1
+		// A fixed-size copy avoids a branch on the number of IDs.
+		*(*[4]int32)(out[j : j+4]) = c.ids
+		j += int(state >> 60 & 7)
+		start = end
 	}
-	return e.cachedPiece(s, ids)
+	return out[:j], len(ends)
 }
 
-// word encodes s[:n]. A packed key reads eight bytes, so it needs the
-// text after the word as well.
+// word encodes s[:n].
 func (e *encoder) word(s string, n int, ids []int32) []int32 {
-	if n > 8 || n == 1 || len(s) < 8 || s[0]-1 >= 127 {
-		return e.piece(s[:n], ids)
+	if n == 1 && s[0] < 128 {
+		return e.appendID(ids, e.vocab.byteIDs[s[0]])
 	}
-	key, hash := shortKey([]byte(s[:8]), n)
-	entry := &e.tables.entries[hash>>(64-shortBits)]
-	if entry.key.Load() == key {
-		return entry.appendIDs(ids)
+	return e.lookup(s, n, 0, ids)
+}
+
+func (e *encoder) lookup(s string, n int, part uint64, ids []int32) []int32 {
+	if n > maxPieceKey {
+		return e.longWord(s, n, part, ids)
+	}
+	key, hash := e.tables.key(s, n, part)
+	if c := &e.tables.pairs[hash>>(64-pairBits)][0]; c.matches(key) {
+		return c.appendIDs(ids)
 	}
 	return e.cacheMiss(s[:n], key, hash, ids)
 }
 
-func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
+// cacheMiss tries two pairs of entries, and adds the word if there is room.
+func (e *encoder) cacheMiss(s string, key pieceKey, hash uint64, ids []int32) []int32 {
+	for range 2 {
+		pair := &e.tables.pairs[hash>>(64-pairBits)]
+		for i := range pair {
+			c := &pair[i]
+			if c.matches(key) {
+				return c.appendIDs(ids)
+			}
+			switch c.hi.Load() {
+			case 0:
+				return e.addPiece(c, key, s, ids)
+			case pieceOverflow:
+				return e.cachedPiece(s, key.hi&wordPart, ids)
+			}
+		}
+		hash = (hash ^ hash>>32) * 0x9e3779b97f4a7c15
+	}
+	return e.cachedPiece(s, key.hi&wordPart, ids)
+}
+
+func (e *encoder) addPiece(c *pieceEntry, key pieceKey, s string, ids []int32) []int32 {
+	old := len(ids)
+	ids = e.encodeUncached(s, key.hi&wordPart, ids)
+	if n := len(ids) - old; n > len(c.ids) {
+		// A short word can still need five or more tokens. Avoid
+		// repeating its merges on every occurrence.
+		c.hi.CompareAndSwap(0, pieceOverflow)
+	} else if c.hi.CompareAndSwap(0, pieceWriting) {
+		c.lo = key.lo
+		copy(c.ids[:], ids[old:])
+		c.hi.Store(key.hi | uint64(n)<<60)
+	}
+	return ids
+}
+
+func (e *encoder) cachedPiece(s string, part uint64, ids []int32) []int32 {
 	if len(s) == 0 || len(s) > len(longEntry{}.text) {
-		return e.encodeUncached(s, ids)
+		return e.encodeUncached(s, part, ids)
 	}
 	hash := maphash.String(e.pieces.seed, s)
+	size := uint32(len(s)) | uint32(part>>56)
 	// An odd step avoids clustering and visits distinct slots even when
 	// many identifiers share the same initial bucket.
 	step := hash>>32 | 1
@@ -339,15 +504,15 @@ func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 		n := c.ready.Load()
 		if n == 0 {
 			old := len(ids)
-			ids = e.encodeUncached(s, ids)
+			ids = e.encodeUncached(s, part, ids)
 			if k := len(ids) - old; k <= len(c.ids) && c.ready.CompareAndSwap(0, pieceWriting) {
 				copy(c.text[:], s)
 				copy(c.ids[:], ids[old:])
-				c.ready.Store(uint32(len(s) | k<<8))
+				c.ready.Store(size | uint32(k)<<8)
 			}
 			return ids
 		}
-		if int(byte(n)) == len(s) && s == string(c.text[:len(s)]) {
+		if n&0xff == size && s == string(c.text[:len(s)]) {
 			return append(ids, c.ids[:n>>8]...)
 		}
 		hash += step
@@ -355,60 +520,59 @@ func (e *encoder) cachedPiece(s string, ids []int32) []int32 {
 	// Start over once this keeps happening, so new words can be cached again.
 	// Encoders already using the old tables finish with them.
 	if e.tables.misfits.Add(1) == 1<<13 {
-		e.pieces.tables.Store(new(pieceTables))
+		e.pieces.tables.Store(newPieceTables())
 	}
-	return e.encodeUncached(s, ids)
+	return e.encodeUncached(s, part, ids)
 }
 
-func (e *encoder) encodeUncached(s string, ids []int32) []int32 {
-	if !e.pieces.spans {
-		return e.encodeChunkInto(s, ids)
+func (e *encoder) encodeUncached(s string, part uint64, ids []int32) []int32 {
+	if part != 0 {
+		return e.encodeBPEMerge(s, ids)
 	}
-	e.forEachPartChunk(s, func(c encodeChunk) { ids = e.encodeChunkInto(c.text, ids) })
-	return ids
+	return e.encodeChunkInto(s, ids)
 }
 
-// Stages without a scanner still split independently at every cut. Text
-// between cuts repeats often enough to cache the whole span.
-func (e *encoder) spans(s string, ids []int32) []int32 {
-	for len(s) > 0 {
-		end := e.cut(s, 1, len(s))
-		if end < 0 {
-			end = len(s)
-		}
-		ids = e.word(s, end, ids)
-		s = s[end:]
-	}
-	return ids
-}
-
+// sentencePieces cuts text between characters that no token has together.
 func (e *encoder) sentencePieces(s string, ids []int32) []int32 {
-	start := 0
-	for i := 1; i < len(s); i++ {
-		v := s[i]
-		if v >= 128 || s[i-1] >= 128 {
-			end := e.cut(s, i+1, len(s))
-			if end < 0 {
-				end = len(s)
-			}
-			e.forEachPartChunk(s[start:end], func(c encodeChunk) { ids = e.piece(c.text, ids) })
-			start = end
-			i = end
+	if s == "" {
+		return ids
+	}
+	p, ends := e.pieces.pairs, &e.ends
+	prev, size := utf8.DecodeRuneInString(s)
+	start, n := 0, 0
+	for i := size; i < len(s); {
+		if n == len(ends) {
+			ids = e.encodeWords(s, start, ends[:], ids)
+			start, n = int(ends[n-1]), 0
+		}
+		for limit := min(len(s), i+len(ends)-n); i < limit && s[i-1]|s[i] < utf8.RuneSelf; i++ {
+			ends[n] = uint32(i)
+			n += int(p.ascii[s[i-1]][s[i]])
+		}
+		if i == len(s) || n == len(ends) {
 			continue
 		}
-		if e.pieces.edges[s[i-1]][v] != joinBytes {
-			ids = e.word(s[start:], i-start, ids)
-			start = i
+		if s[i-1] < utf8.RuneSelf {
+			prev = rune(s[i-1])
 		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if p.apart(prev, r) {
+			ends[n] = uint32(i)
+			n++
+		}
+		prev = r
+		i += size
 	}
-	if start < len(s) {
-		ids = e.word(s[start:], len(s)-start, ids)
+	ids = e.encodeWords(s, start, ends[:n], ids)
+	if n > 0 {
+		start = int(ends[n-1])
 	}
-	return ids
+	return e.word(s[start:], len(s)-start, ids)
 }
 
 func (t *Tokenizer) encodePieces(input encodeInput, ids []int32) []int32 {
-	e := encoder{Tokenizer: t}
+	e := t.newEncoder()
+	defer e.release()
 	t.forEachPart(input, func(c encodeChunk) {
 		if c.isSpecial {
 			ids = e.appendEncodedChunk(ids, c)
@@ -417,152 +581,4 @@ func (t *Tokenizer) encodePieces(input encodeInput, ids []int32) []int32 {
 		}
 	})
 	return ids
-}
-
-const (
-	splitBytes byte = iota
-	joinBytes
-	prefixOnly
-	checkWord
-)
-
-// An ASCII pair usually determines the next boundary. A punctuation
-// prefix joins a letter only at the start of a word, as in ".foo" vs "..foo".
-// Defer decisions requiring more context to the original word scanner.
-func (p wordPattern) transition(a, b byte) byte {
-	if a >= 128 || b >= 128 {
-		return checkWord
-	}
-	x, y := asciiWordClasses[a], asciiWordClasses[b]
-	if p.isolated() && (x == symbol && (a < '!' || a == 127) || y == symbol && (b < '!' || b == 127)) {
-		return checkWord
-	}
-	if a == '\'' && !p.splitsCase() && p != deepSeekWords || b == '\'' && x == letter && p.joinsContractions() {
-		return checkWord
-	}
-	switch x {
-	case number:
-		if y == number && (p.leftTriples() || p == tekkenWords) {
-			return checkWord
-		}
-	case letter:
-		if y == letter && (!p.splitsCase() || a-'a' >= 26 || b-'A' >= 26) {
-			return joinBytes
-		}
-	case symbol:
-		if y == symbol || b == '\n' || b == '\r' {
-			return joinBytes
-		}
-		if y == letter {
-			return prefixOnly
-		}
-	case space:
-		if y == space || p.slashSuffix() && (a == '\r' || a == '\n') && b == '/' {
-			return checkWord
-		}
-		if a != '\r' && a != '\n' && (y == letter || a == ' ' && y == symbol) {
-			return joinBytes
-		}
-	}
-	return splitBytes
-}
-
-func (e *encoder) scalarWords(s string, ids []int32) []int32 {
-	pc := e.pieces
-	for len(s) > 1 {
-		code := pc.edges[s[0]][s[1]]
-		if code == splitBytes {
-			ids = e.appendID(ids, e.vocab.byteIDs[s[0]])
-			s = s[1:]
-			continue
-		}
-		n := 2
-		if code != checkWord {
-			for n < len(s) && pc.edges[s[n-1]][s[n]] == joinBytes {
-				n++
-			}
-			code = splitBytes
-			if n < len(s) {
-				code = pc.edges[s[n-1]][s[n]]
-			}
-			// Punctuation already consumed the newline suffix. Further
-			// horizontal whitespace starts a new piece.
-			if n < len(s) && code == checkWord && (s[n-1] == '\r' || s[n-1] == '\n') && (s[n] == ' ' || s[n] == '\t') {
-				code = splitBytes
-			}
-		}
-		if code == checkWord {
-			n = pc.pattern.ambiguousLen(s)
-			if n == 0 || n < len(s) && s[n] >= 128 {
-				end := e.cut(s, 1, len(s))
-				if end < 0 {
-					end = len(s)
-				}
-				e.forEachPartChunk(s[:end], func(c encodeChunk) { ids = e.piece(c.text, ids) })
-				s = s[end:]
-				continue
-			}
-		}
-		ids = e.word(s, n, ids)
-		s = s[n:]
-	}
-	if len(s) > 0 {
-		ids = e.piece(s, ids)
-	}
-	return ids
-}
-
-// Zero requests the complete splitter through the next independent span.
-// Tekken groups digits from the right. DeepSeek isolates numbers and CJK
-// before the word pattern, which also changes where whitespace ends.
-func (p wordPattern) ambiguousLen(s string) int {
-	if s[0] >= 128 || p == tekkenWords && s[0]-'0' < 10 {
-		return 0
-	}
-	if p.leftTriples() && s[0]-'0' < 10 {
-		n := 1
-		for n < min(3, len(s)) && s[n]-'0' < 10 {
-			n++
-		}
-		return n
-	}
-	if asciiWordClasses[s[0]] == space && s[1] < 128 && asciiWordClasses[s[1]] == space {
-		i, last := 0, 0
-		for i < len(s) && s[i] < 128 && asciiWordClasses[s[i]] == space {
-			if s[i] == '\n' || s[i] == '\r' {
-				last = i + 1
-			}
-			i++
-		}
-		if i < len(s) && s[i] >= 128 {
-			return 0
-		}
-		if last > 0 {
-			return last
-		}
-		if i == len(s) || p.isolated() && s[i]-'0' < 10 {
-			return i
-		}
-		return i - 1
-	}
-	if !p.isolated() {
-		return p.next(s)
-	}
-	return 0
-}
-
-// A blocked Bloom filter rules out missing merges with one table read.
-// A positive result always goes through the exact pair map.
-func pairHash(a, b int32) (uint32, uint64) {
-	h := uint32(a)*0x9e3779b1 + uint32(b)*0x85ebca6b
-	return h >> 18, 1<<(h&63) | 1<<((h>>6)&63)
-}
-
-func (e *encoder) lookupMerge(a, b int32) (bpeMerge, bool) {
-	i, f := pairHash(a, b)
-	if e.pieces.filter[i]&f != f {
-		return bpeMerge{}, false
-	}
-	m, ok := e.vocab.mergeRules[[2]int32{a, b}]
-	return m, ok
 }

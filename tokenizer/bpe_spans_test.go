@@ -75,15 +75,15 @@ func FuzzBPEMerges(f *testing.F) {
 		"merges":["aa b","b aa","aa a","a a","ab c","b c","a b","a bc"]}
 	}`))
 	tok.pretokenizer = []pretokenizer{{words: qwenWords}}
-	// The early merge table needs unambiguous ASCII byte spellings.
+	// The early merge table needs unambiguous byte spellings.
 	for b, id := range tok.vocab.byteIDs[:128] {
 		if id < 0 {
 			tok.vocab.byteIDs[b] = int32(len(tok.vocab.Values))
 			tok.vocab.Values = append(tok.vocab.Values, string(rune(b)))
 		}
 	}
-	tok.preparePieces()
-	if tok.pieces.early == nil {
+	tok.prepare()
+	if tok.vocab.early == nil {
 		f.Fatal("early merge table was not built")
 	}
 	for _, s := range []string{"", "baab", "aaa", "abca", strings.Repeat("a", 32), strings.Repeat("a", 131), strings.Repeat("baabc", 64), strings.Repeat("c", 70) + "ab"} {
@@ -141,7 +141,7 @@ func TestSentencePieceMergeBoundaries(t *testing.T) {
 	whole.spaceJoins = nil
 	whole.inlineSpaces = false
 	for _, repeats := range []int{4, 512} {
-		input := strings.Repeat("a a  > </\n\n\t\t", repeats)
+		input := strings.Repeat("a a▁a  > </\n\n\t\t", repeats)
 		pieces := 0
 		tok.forEachChunk(encodeInput{text: input}, func(encodeChunk) { pieces++ })
 		if pieces < 2 {
@@ -149,7 +149,7 @@ func TestSentencePieceMergeBoundaries(t *testing.T) {
 		}
 		want := whole.Encode(input, false)
 		got := tok.Encode(input, false)
-		if !slices.Equal(got, want) || !slices.Contains(got, 13) || tok.Decode(got) != input {
+		if !slices.Equal(got, want) || !slices.Contains(got, 13) || tok.Decode(got) != strings.ReplaceAll(input, "▁", " ") {
 			t.Errorf("splitting changed the result for %d repetitions", repeats)
 		}
 	}

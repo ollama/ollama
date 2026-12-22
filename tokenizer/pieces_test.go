@@ -1,6 +1,8 @@
 package tokenizer
 
 import (
+	"encoding/binary"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -10,11 +12,23 @@ import (
 // A merge for every adjacent byte makes differences in word boundaries
 // observable without loading a model. Share only the immutable vocabulary.
 func pieceTokenizer(v *Vocabulary, pattern wordPattern) *Tokenizer {
-	t := &Tokenizer{vocab: v, pretokenizer: []pretokenizer{{words: pattern}}}
+	t := &Tokenizer{vocab: v}
+	stages := []wordPattern{pattern}
 	if pattern.isolated() {
-		t.pretokenizer = []pretokenizer{{words: numberTriples}, {words: cjkRuns}, {words: pattern}}
+		stages = []wordPattern{numberTriples, cjkRuns, pattern}
 	}
-	t.preparePieces()
+	for _, stage := range stages {
+		for regex, p := range wordPatterns {
+			if p == stage {
+				pt, err := compileSplit(regex, "Isolated", false)
+				if err != nil {
+					panic(err)
+				}
+				t.pretokenizer = append(t.pretokenizer, pt)
+			}
+		}
+	}
+	t.prepare()
 	return t
 }
 
@@ -34,10 +48,10 @@ func pieceTokenizers() []*Tokenizer {
 			panic(err)
 		}
 		tok := &Tokenizer{vocab: v, pretokenizer: stages}
-		tok.preparePieces()
+		tok.prepare()
 		models = append(models, tok)
 	}
-	for _, p := range []wordPattern{llamaWords, qwenWords, qwenMarkWords, tekkenWords, tekkenSingleNumberWords, deepSeekWords, o200kWords, o200kIsolatedWords} {
+	for _, p := range []wordPattern{gpt2Words, llamaWords, qwenWords, qwenMarkWords, tekkenWords, tekkenSingleNumberWords, deepSeekWords, o200kWords, o200kIsolatedWords} {
 		tok := pieceTokenizer(v, p)
 		models = append(models, tok)
 	}
@@ -58,49 +72,35 @@ func checkCachedWords(t *testing.T, models []*Tokenizer, s string) {
 	}
 }
 
-func TestClassify(t *testing.T) {
-	// Check every byte in every lane, including the overlapping windows
-	// and bytes outside the ASCII lookup table.
-	classes := wordClasses(false)
-	var blocks [8]wordMasks
-	var input [64 + (len(blocks)-1)*wordStride]byte
-	for shift := range 256 {
-		for i := range input {
-			input[i] = byte(i + shift)
-		}
-		classify(string(input[:]), &asciiClasses, &blocks)
-		for i, m := range blocks {
-			var want [8]uint64
-			for j, b := range input[i*wordStride:][:64] {
-				if b < 128 && classes[b] != 0 {
-					want[classes[b]-1] |= 1 << j
-				}
-			}
-			got := [8]uint64{m.lower, m.digit, m.punct, m.space, m.tab, m.newline, m.upper, m.slash}
-			if got != want {
-				t.Fatalf("shift %d block %d: got %x, want %x", shift, i, got, want)
-			}
-		}
-	}
-}
-
+// The masks must split text like the regexps they stand in for, wherever a
+// window starts and whatever is in it. A few parts per text make rare
+// combinations meet the edges of windows.
 func TestWordBoundaries(t *testing.T) {
+	parts := strings.Split("a|Foo|HTTPServer|camelCase| the| a|  | |\t|\n|\r\n|\r|\n\n|\n    |\n            |.|..|/|//|\n/|\r\n//|"+
+		"'|''|'s|'S|'re|'Ll|don't|(|_|\"|-|1|12|123|1234|7|中A|中文API|.\n\n\n\n\n\n\n\n\n|//////////|é|É|ß|İ|ſ|ǅ|e\u0301|\u0301|п|П|при|Мир|α|中|文|你好|。|，|（|“|…|・|ー|カ|\u3099|゠|\u3040|"+
+		"국어|ก|้|न्|ا|٣|½|Ⅳ|²|①|１|Ａ|😀|👩\u200d💻|❤\ufe0f|𝒜|\u200b|\u00a0|\u3000|\u2028|\u0085|\u0378|\U0010ffff|\x00|\x7f|\v|\xff|\xe4\xbd|\x80|ʰ|ª|\U00010d40", "|")
 	models := pieceTokenizers()
-	// Move each ambiguous split across an entire block, including its overlap
-	// with the next one. Long runs have no boundary in at least one block.
-	padding := strings.Repeat(" FooBar_42! abc", 10)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 600 {
+		pick := func() string { return parts[rng.IntN(len(parts))] }
+		some := []string{pick(), pick(), pick(), pick(), pick()}[rng.IntN(5):]
+		text := strings.Repeat("abc ", rng.IntN(32))
+		for range 1 + rng.IntN(150) {
+			if rng.IntN(20) == 0 {
+				text += pick()
+			}
+			text += some[rng.IntN(len(some))]
+		}
+		checkCachedWords(t, models, text)
+	}
+	// Long runs need text from outside a window.
 	for _, edge := range []string{
-		"\n\t \n  1234.5\r\n",
+		strings.Repeat("1", 20) + "１1",
 		"\n" + strings.Repeat(" ", 129) + "\n",
-		".\r\n//HTTPServer\n/Foo..bar 'll",
 		"}\n////\r\n/Foo.\n//#x\r\n" + strings.Repeat("/", 70),
-		"   1234567890\t\t\t42ſⅣ",
-		" !foo\u0301 好１２ab\xff\x00",
-		strings.Repeat("A", 161) + "aAb",
-		strings.Repeat("12345", 32),
 	} {
 		for i := range 64 {
-			checkCachedWords(t, models, padding[:64+i]+edge+padding)
+			checkCachedWords(t, models, strings.Repeat("a", i+1)+" "+edge+" b")
 		}
 	}
 }
@@ -162,8 +162,9 @@ func TestPieceCacheFull(t *testing.T) {
 	// A concurrent write or a hash collision can occupy every probe.
 	// A cache hit always needs the exact key, even for zero bytes.
 	full := tok.pieces.tables.Load()
-	for i := range full.entries {
-		full.entries[i].key.Store(pieceWriting)
+	for i := range full.pairs {
+		full.pairs[i][0].hi.Store(pieceWriting)
+		full.pairs[i][1].hi.Store(pieceWriting)
 	}
 	for i := range full.long {
 		full.long[i].ready.Store(pieceWriting)
@@ -182,10 +183,10 @@ func TestPieceCacheFull(t *testing.T) {
 	}
 }
 
-func TestShortPieceLeadingZero(t *testing.T) {
-	// Shifting a zero-prefixed word into a register would give it the
-	// same key as its suffix. Exercise both insertion orders.
-	for _, input := range []string{"abc\n\x00abc\n", "\x00abc\nabc\n"} {
+func TestShortPieceZeros(t *testing.T) {
+	// Zero bytes in a word look like the padding of a shorter one.
+	// Exercise both insertion orders.
+	for _, input := range []string{"abc\n\x00abc\n", "\x00abc\nabc\n", "abc\x00 abc ", "abc abc\x00 "} {
 		checkCachedWords(t, pieceTokenizers(), strings.Repeat(input, 40))
 	}
 }
@@ -207,8 +208,8 @@ func TestEarlyPairs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			v := &Vocabulary{mergeRules: make(map[[2]int32]bpeMerge)}
 			id := make(map[string]int32)
-			for i := range 128 {
-				s := string(rune(i))
+			for i := range 256 {
+				s := string([]byte{byte(i)})
 				id[s], v.byteIDs[i] = int32(i), int32(i)
 				v.Values = append(v.Values, s)
 			}
@@ -221,30 +222,115 @@ func TestEarlyPairs(t *testing.T) {
 				v.mergeRules[[2]int32{id[rule[0]], id[rule[1]]}] = bpeMerge{rank: int32(i), id: id[rule[0]+rule[1]]}
 			}
 			e := encoder{Tokenizer: pieceTokenizer(v, qwenWords)}
-			if e.pieces.early == nil {
+			if v.early == nil {
 				t.Fatal("expected early pair table")
 			}
-			var symbols [smallMergeLimit]int32
-			n := e.initialSymbols(tc.input, &symbols)
 			var got []string
-			for _, i := range symbols[:n] {
+			for _, i := range e.initialSymbols(tc.input) {
 				got = append(got, v.Values[i])
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("initial symbols %q, want %q", got, tc.want)
 			}
-			for count := 1; count*len(tc.input) <= smallMergeLimit; count++ {
+			for count := 1; count*len(tc.input) <= maxSmallMerge; count++ {
 				s := strings.Repeat(tc.input, count)
-				got, want := e.smallMerge(s, nil), e.encodeBPEMerge(s, nil)
+				got, want := e.encodeBPEMerge(s, nil), e.mergeLong(s, nil)
 				if !slices.Equal(got, want) {
 					t.Fatalf("merge %q = %v, want %v", s, got, want)
 				}
 			}
-			v.Values[128] = "alias"
-			if pieceTokenizer(v, qwenWords).pieces.early != nil {
+			v.Values[256], v.early = "alias", nil
+			if pieceTokenizer(v, qwenWords).vocab.early != nil {
 				t.Fatal("inconsistent spelling enabled early merges")
 			}
 		})
+	}
+}
+
+func TestCuts(t *testing.T) {
+	// Random merges decide where a word can be cut. With few characters, many
+	// of them compete and cross such a place, or leave part of a character.
+	rng := rand.New(rand.NewPCG(1, 2))
+	for _, characters := range []string{"abcABC", "中文国a"} {
+		cached, uncut := 0, 0
+		for i := range 80 {
+			v := &Vocabulary{mergeRules: make(map[[2]int32]bpeMerge), Reverse: make(map[string]int32)}
+			for i := range v.byteIDs {
+				v.byteIDs[i] = int32(i)
+				v.Values = append(v.Values, string([]byte{byte(i)}))
+			}
+			var symbols []int32
+			for _, b := range []byte(characters) {
+				symbols = append(symbols, int32(b))
+			}
+			for _, rank := range rng.Perm(rng.IntN(80)) {
+				l, r := symbols[rng.IntN(len(symbols))], symbols[rng.IntN(len(symbols))]
+				s := v.Values[l] + v.Values[r]
+				if len(s) > 12 || slices.Contains(v.Values, s) {
+					continue
+				}
+				id := int32(len(v.Values))
+				symbols, v.Values = append(symbols, id), append(v.Values, s)
+				v.mergeRules[[2]int32{l, r}] = bpeMerge{rank: int32(rank), id: id}
+			}
+			// Some models also have tokens for whole words that no merges make.
+			whole := i%2 == 1
+			for range rng.IntN(10) {
+				var s string
+				for range 2 + rng.IntN(3) {
+					s += string([]rune(characters)[rng.IntN(len([]rune(characters)))])
+				}
+				if whole && !slices.Contains(v.Values, s) {
+					v.Values = append(v.Values, s)
+				}
+			}
+			for id, s := range v.Values {
+				v.Reverse[s] = int32(id)
+			}
+			var models []*Tokenizer
+			for _, p := range []wordPattern{qwenWords, llamaWords, deepSeekWords, tekkenWords} {
+				tok := pieceTokenizer(v, p)
+				tok.ignoreMerges, tok.maxTokenBytes = whole, 12
+				models = append(models, tok)
+			}
+			var text strings.Builder
+			for text.Len() < 2000 {
+				for range 1 + rng.IntN(16) {
+					text.WriteString(string([]rune(characters)[rng.IntN(len([]rune(characters)))]))
+				}
+				// DeepSeek ends a word at é only if it starts with punctuation.
+				text.WriteString([]string{" ", ".", " .", "\n", "1", "é"}[min(rng.IntN(30)/5, 5-rng.IntN(2))])
+			}
+			checkCachedWords(t, models, text.String())
+			// One word can have more cuts than a batch can hold.
+			checkCachedWords(t, models, strings.Repeat(characters, 300))
+
+			// Make sure that both outcomes are tested.
+			left, right := []byte(characters[:3]), []byte(characters[3:])
+			if canCut(left[2], right[0]) {
+				x := binary.LittleEndian.Uint64(slices.Concat([]byte{0}, left, right[:3], []byte{0}))
+				if models[0].pieces.joins.has(x) == 0 {
+					cached++
+				} else {
+					uncut++
+				}
+			}
+		}
+		if cached == 0 || uncut == 0 {
+			t.Errorf("%s: cut %d times and kept %d together", characters, cached, uncut)
+		}
+	}
+}
+
+func TestAliasedIDs(t *testing.T) {
+	// A second spelling can hide where merges join text. Spellings load in
+	// random order.
+	for range 8 {
+		tok := loadTestTokenizer(t, []byte(`{"model":{"type":"BPE","vocab":{"a":0,"B":1,"aB":2,"zz":2,"Ġ":3},"merges":["a B"]},
+			"pre_tokenizer":{"type":"Split","behavior":"Isolated","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}}`))
+		if got, want := tok.Encode(strings.Repeat("aB  ", 100), false), slices.Repeat([]int32{2, 3, 3}, 100); !slices.Equal(got, want) {
+			t.Fatalf("got %v", got)
+		}
 	}
 }
 
@@ -271,12 +357,16 @@ func TestShortPieceOverflow(t *testing.T) {
 	t.Fatal("word never reached the long cache")
 }
 
-func TestPieceEligibility(t *testing.T) {
+func TestAddedTokenWhitespace(t *testing.T) {
+	// Workers must not split the text inside an added token.
 	for _, token := range []string{"a b", "a\tb", "a\nb"} {
-		tok := &Tokenizer{vocab: &Vocabulary{}, pretokenizer: []pretokenizer{{words: qwenWords}}, specialTokens: map[string]int32{token: 1}}
-		tok.preparePieces()
-		if tok.pieces != nil {
-			t.Fatalf("would split through added token %q", token)
+		tok := pieceTokenizers()[3]
+		tok.specialTokens = map[string]int32{token: 1 << 20}
+		tok.specialTokenMatcher.add(token, token, addedTokenOptions{})
+		tok.prepare()
+		got := tok.Encode(strings.Repeat(token, 10000), false)
+		if want := slices.Repeat([]int32{1 << 20}, 10000); !slices.Equal(got, want) {
+			t.Fatalf("split through added token %q", token)
 		}
 	}
 }

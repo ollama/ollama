@@ -165,14 +165,14 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 				t.maxTokenBytes = max(t.maxTokenBytes, len(token))
 			}
 			if t.spaceJoins != nil {
-				if t.vocab.Values[id] != "" {
-					// Aliased IDs can merge under another spelling.
-					t.spaceJoins = nil
-				} else {
-					t.recordSpaceJoins(token)
-				}
+				t.recordSpaceJoins(token)
 			}
+			t.vocab.aliased = t.vocab.aliased || t.vocab.Values[id] != ""
 			t.vocab.Values[id] = t.decodeToken(token, &decoded, byteLevel)
+		}
+		if t.vocab.aliased {
+			// Merges can join text under another spelling.
+			t.spaceJoins = nil
 		}
 	})
 	t.vocab.compileMerges(merges)
@@ -205,9 +205,12 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 				matcher, pattern = &t.normalizedTokenMatcher, t.normalize(pattern)
 			}
 			matcher.add(pattern, tok.Content, tok.addedTokenOptions)
-			// A worker must see the whitespace following an rstrip token.
-			if last := pattern[len(pattern)-1]; tok.RStrip && last < utf8.RuneSelf {
-				t.stripAfter[last] = true
+			// A worker must see the whitespace that a token strips.
+			if tok.RStrip {
+				t.stripAfter[pattern[len(pattern)-1]] = true
+			}
+			if tok.LStrip {
+				t.stripBefore[pattern[0]] = true
 			}
 		}
 	}
@@ -219,8 +222,17 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		t.inlineSpaces = true
 		t.vocab.byteIDs[' '] = t.vocab.runeID('▁')
 	}
-	t.preparePieces()
+	t.prepare()
 	return t, nil
+}
+
+// prepare builds the encoding tables once the vocabulary is complete.
+func (t *Tokenizer) prepare() {
+	var wg sync.WaitGroup
+	wg.Go(t.vocab.prepareFilter)
+	wg.Go(t.prepareEarlyPairs)
+	t.preparePieces()
+	wg.Wait()
 }
 
 // Compile merge rules into token ID pairs once. Only rules whose result

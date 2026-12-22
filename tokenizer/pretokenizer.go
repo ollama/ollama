@@ -18,7 +18,7 @@ type pretokenizer struct {
 	whitespaceGroup     int
 	numberGroup         int
 	requireWordBoundary bool
-	whitespaceCuts      bool // splits the same on both sides of a cut
+	first               wordPattern // the known pattern that starts with this stage
 	behavior            string
 	invert              bool
 	prefixSpace         bool
@@ -85,7 +85,7 @@ func loadPretokenizers(data json.RawMessage) ([]pretokenizer, error) {
 			if i != len(all)-1 {
 				return nil, fmt.Errorf("ByteLevel must be the final pretokenizer")
 			}
-			if pt.re == nil && pt.words == 0 && !pt.prefixSpace {
+			if pt.re == nil && !pt.prefixSpace {
 				all = all[:i]
 			}
 		}
@@ -94,18 +94,10 @@ func loadPretokenizers(data json.RawMessage) ([]pretokenizer, error) {
 }
 
 func compileSplit(pattern, behavior string, invert bool) (pretokenizer, error) {
-	// Only substitute the scanner for exact, isolated publisher patterns.
-	// All other patterns and delimiter behaviors use the general splitter.
-	if behavior == "" || behavior == "Isolated" {
-		if words := wordPatterns[pattern]; words != 0 {
-			return pretokenizer{words: words, behavior: behavior, invert: invert}, nil
-		}
-	}
-	return compileRegexSplit(pattern, behavior, invert)
-}
-
-func compileRegexSplit(pattern, behavior string, invert bool) (pretokenizer, error) {
 	pt := pretokenizer{behavior: behavior, invert: invert, whitespaceGroup: -1}
+	if behavior == "" || behavior == "Isolated" {
+		pt.words = wordPatterns[pattern]
+	}
 	switch behavior {
 	case "", "Isolated", "Removed", "MergedWithPrevious", "MergedWithNext", "Contiguous":
 	default:
@@ -117,12 +109,16 @@ func compileRegexSplit(pattern, behavior string, invert bool) (pretokenizer, err
 	case `\d{1,3}(?=(?:\d{3})*\b)`:
 		pt.numberGroup = 1
 		pt.requireWordBoundary = true
-		pt.whitespaceCuts = behavior == "" || behavior == "Isolated"
+		if behavior == "" || behavior == "Isolated" {
+			pt.first = northWords
+		}
 		pattern = `(\p{Nd}+)`
 	case `(?:\r?\n)+(?!\r?\n)`:
 		// A maximal newline run already satisfies the negative lookahead.
 		pattern = `(?:\r?\n)+`
-		pt.whitespaceCuts = behavior == "MergedWithNext"
+		if behavior == "MergedWithNext" {
+			pt.first = lagunaWords
+		}
 	}
 	// Only the matched trailing-whitespace alternative may backtrack. Other
 	// alternatives that consume whitespace keep their original boundaries.
@@ -311,18 +307,15 @@ func (p pretokenizer) matches(text string) iter.Seq2[int, int] {
 	}
 }
 
-// split emits slices of the original text. Keeping just the pending start
-// lets adjacent delimiters merge without copying or concatenating strings.
+// split emits slices of the original text, for patterns and text that the masks
+// don't handle. Keeping just the pending start lets adjacent delimiters merge
+// without copying or concatenating strings.
 func (p pretokenizer) split(text string, yield func(string)) {
 	if text == "" {
 		return
 	}
 	if p.prefixSpace && !strings.HasPrefix(text, " ") {
 		text = " " + text
-	}
-	if p.words != 0 {
-		p.words.split(text, yield)
-		return
 	}
 	if p.re == nil {
 		yield(text)

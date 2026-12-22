@@ -11,7 +11,8 @@ import (
 var errMalformedJSON = errors.New("malformed JSON")
 
 // The vocabulary and merges hold nearly all of a tokenizer.json. Reading
-// just those two shapes directly is several times faster than reflection.
+// just those two shapes directly is 2-5 times faster than encoding/json.
+// With Go 1.27, encoding/json/jsontext can replace this.
 type jsonScanner struct {
 	data []byte
 	pos  int
