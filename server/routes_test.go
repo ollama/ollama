@@ -2602,3 +2602,111 @@ func TestGenerateInklingStructuredFormat(t *testing.T) {
 		})
 	}
 }
+
+func TestEmbedDimensionsValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	const name = "embed-dims-model"
+	mock := mockRunner{
+		LlamaServer: &mockLlm{
+			embeddingResp: []float32{3, 4, 0, 0},
+			tokenizeResp:  []int{1},
+		},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, name, model.ConfigV2{
+		ModelFormat:  "safetensors",
+		ContextLen:   512,
+		Capabilities: []string{"embedding"},
+	}, nil)
+
+	handler, err := s.GenerateRoutes()
+	if err != nil {
+		t.Fatalf("GenerateRoutes: %v", err)
+	}
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	t.Run("ollama api rejects negative dimensions", func(t *testing.T) {
+		w := post("/api/embed", fmt.Sprintf(`{"model":%q,"input":"hello","dimensions":-1}`, name))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusBadRequest, w.Body.String())
+		}
+		want := `{"error":"dimensions must be positive"}`
+		if got := strings.TrimSpace(w.Body.String()); got != want {
+			t.Fatalf("response = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("openai api rejects negative dimensions", func(t *testing.T) {
+		w := post("/v1/embeddings", fmt.Sprintf(`{"model":%q,"input":"hello","dimensions":-1}`, name))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusBadRequest, w.Body.String())
+		}
+		var errResp openai.ErrorResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("unmarshal error response: %v (body: %s)", err, w.Body.String())
+		}
+		if errResp.Error.Message != "dimensions must be positive" {
+			t.Fatalf("error message = %q, want %q", errResp.Error.Message, "dimensions must be positive")
+		}
+	})
+
+	t.Run("ollama api zero and omitted dimensions return full vector", func(t *testing.T) {
+		for _, body := range []string{
+			fmt.Sprintf(`{"model":%q,"input":"hello"}`, name),
+			fmt.Sprintf(`{"model":%q,"input":"hello","dimensions":0}`, name),
+		} {
+			w := post("/api/embed", body)
+			if w.Code != http.StatusOK {
+				t.Fatalf("body=%s: status = %d, want %d: %s", body, w.Code, http.StatusOK, w.Body.String())
+			}
+			var resp api.EmbedResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			if len(resp.Embeddings) != 1 || len(resp.Embeddings[0]) != 4 {
+				t.Fatalf("embeddings = %v, want 1 vector of length 4", resp.Embeddings)
+			}
+		}
+	})
+
+	t.Run("openai api zero dimensions returns full vector", func(t *testing.T) {
+		w := post("/v1/embeddings", fmt.Sprintf(`{"model":%q,"input":"hello","dimensions":0}`, name))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+		}
+		var resp openai.EmbeddingList
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if len(resp.Data) != 1 {
+			t.Fatalf("data len = %d, want 1", len(resp.Data))
+		}
+		emb, ok := resp.Data[0].Embedding.([]any)
+		if !ok || len(emb) != 4 {
+			t.Fatalf("embedding = %T %v, want slice of length 4", resp.Data[0].Embedding, resp.Data[0].Embedding)
+		}
+	})
+
+	t.Run("ollama api positive dimensions truncates vector", func(t *testing.T) {
+		w := post("/api/embed", fmt.Sprintf(`{"model":%q,"input":"hello","dimensions":2}`, name))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+		}
+		var resp api.EmbedResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if len(resp.Embeddings) != 1 || len(resp.Embeddings[0]) != 2 {
+			t.Fatalf("embeddings = %v, want 1 vector of length 2", resp.Embeddings)
+		}
+	})
+}
