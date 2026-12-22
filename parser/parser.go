@@ -742,7 +742,7 @@ func expandPathImpl(path, relativeDir string, currentUserFunc func() (*user.User
 	} else if strings.HasPrefix(path, "~") {
 		var homeDir string
 
-		if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "~\\") {
+		if isCurrentUserTildePath(path) {
 			// Current user's home directory
 			currentUser, err := currentUserFunc()
 			if err != nil {
@@ -755,7 +755,7 @@ func expandPathImpl(path, relativeDir string, currentUserFunc func() (*user.User
 			rest := path[1:]
 			username := rest
 			path = ""
-			if idx := strings.IndexAny(rest, "/\\"); idx >= 0 {
+			if idx := strings.IndexAny(rest, tildePathSeparators()); idx >= 0 {
 				username = rest[:idx]
 				path = rest[idx:]
 			}
@@ -772,6 +772,25 @@ func expandPathImpl(path, relativeDir string, currentUserFunc func() (*user.User
 	}
 
 	return filepath.Abs(path)
+}
+
+// isCurrentUserTildePath reports whether path is "~" or "~" followed by a
+// host path separator. Backslash is recognized only when it is the OS
+// separator, so Unix filenames such as `~\models` stay unexpanded.
+func isCurrentUserTildePath(path string) bool {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		return true
+	}
+	return os.PathSeparator == '\\' && strings.HasPrefix(path, `~\`)
+}
+
+// tildePathSeparators returns the characters that separate a ~user prefix
+// from the remainder of a path. Backslash is a separator only on Windows.
+func tildePathSeparators() string {
+	if os.PathSeparator == '\\' {
+		return `/\`
+	}
+	return "/"
 }
 
 func expandPath(path, relativeDir string) (string, error) {

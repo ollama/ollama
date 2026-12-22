@@ -66,6 +66,13 @@ func TestExpandPath(t *testing.T) {
 			{"~/myfolder/myfile.txt", "", "/home/testuser/myfolder/myfile.txt", false},
 			{"~anotheruser/docs/file.txt", "", "/home/anotheruser/docs/file.txt", false},
 			{"~nonexistentuser/file.txt", "", "", true},
+			// Backslash is a valid filename character on Unix, so these must
+			// not be split as Windows-style home paths.
+			{`~\models\m.gguf`, "", "", true},
+			{`~testuser\models\m.gguf`, "", "", true},
+			{`~anotheruser\docs\file.txt`, "", "", true},
+			{`~testuser\docs/file.txt`, "", "", true},
+			{`~nonexistentuser\file.txt`, "", "", true},
 			{"relative/path/to/file", "", filepath.Join(pwd, "relative/path/to/file"), false},
 			{"/absolute/path/to/file", "", "/absolute/path/to/file", false},
 			{"/absolute/path/to/file", "someotherdir/", "/absolute/path/to/file", false},
