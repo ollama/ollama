@@ -826,7 +826,7 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 		messageID := anthropic.GenerateMessageID()
 
 		// Estimate input tokens for streaming (actual count not available until generation completes)
-		estimatedTokens := anthropic.EstimateInputTokens(req)
+		estimatedTokens := estimateAnthropicInputTokens(req, chatReq.Tools)
 
 		innerWriter := &AnthropicWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},
@@ -869,6 +869,26 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 
 		c.Next()
 	}
+}
+
+// Use the converted tool list to tell which deferred definitions the model
+// sees. Keep the original schemas for the estimate and the request intact
+// for web search follow-ups.
+func estimateAnthropicInputTokens(req anthropic.MessagesRequest, tools api.Tools) int {
+	if len(tools) < len(req.Tools) {
+		declared := make(map[string]bool, len(tools))
+		for _, tool := range tools {
+			declared[tool.Function.Name] = true
+		}
+		visible := make([]anthropic.Tool, 0, len(tools))
+		for _, tool := range req.Tools {
+			if !tool.DeferLoading || declared[tool.Name] {
+				visible = append(visible, tool)
+			}
+		}
+		req.Tools = visible
+	}
+	return anthropic.EstimateInputTokens(req)
 }
 
 // hasWebSearchTool checks if the request tools include a web_search tool
