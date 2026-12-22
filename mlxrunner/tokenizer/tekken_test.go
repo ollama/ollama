@@ -71,3 +71,35 @@ func TestTekken(t *testing.T) {
 		t.Errorf("Encode with BOS = %v, want [1 %d]", got, 3+259)
 	}
 }
+
+func TestTekkenRejectsBadConfigs(t *testing.T) {
+	edit := func(f func(map[string]any)) []byte {
+		var src map[string]any
+		if err := json.Unmarshal(tekkenFixture(t), &src); err != nil {
+			t.Fatal(err)
+		}
+		f(src)
+		data, err := json.Marshal(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	for name, data := range map[string][]byte{
+		"no BOS": edit(func(src map[string]any) {
+			src["special_tokens"] = []map[string]any{{"rank": 0, "token_str": "<unk>"}, {"rank": 2, "token_str": "</s>"}}
+		}),
+		"no EOS": edit(func(src map[string]any) {
+			src["special_tokens"] = []map[string]any{{"rank": 0, "token_str": "<unk>"}, {"rank": 1, "token_str": "<s>"}}
+		}),
+		"huge special count": edit(func(src map[string]any) {
+			cfg := src["config"].(map[string]any)
+			cfg["default_num_special_tokens"] = 1 << 40
+			cfg["default_vocab_size"] = 1<<40 + 260
+		}),
+	} {
+		if _, err := LoadTekken(data); err == nil {
+			t.Errorf("%s: loaded", name)
+		}
+	}
+}
