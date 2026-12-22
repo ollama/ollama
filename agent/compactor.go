@@ -368,6 +368,19 @@ func CompactionSummaryMessages(summary string, continueTask bool) []api.Message 
 	}
 }
 
+func textCompactionSummaries(messages []api.Message) []api.Message {
+	out := messages[:0]
+	for i := 0; i < len(messages); i++ {
+		msg := messages[i]
+		if IsCompactionToolCall(msg) && i+1 < len(messages) && IsCompactionToolResult(messages[i+1]) {
+			i++
+			msg = api.Message{Role: "user", Content: messages[i].Content}
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
 func (c *SimpleCompactor) compactionPromptBodyBudgetTokens(options map[string]any) int {
 	contextWindow := c.ContextWindowTokens(options)
 	threshold := int(float64(contextWindow) * c.Threshold())
