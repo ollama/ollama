@@ -102,8 +102,12 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	}
 
 	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
-	if len(media) > 0 && m.IsMLX() && m.Config.Renderer == "inkling2" {
-		prompt, offsets, err := renderers.RenderInkling2WithImages(renderMsgs, tools, think)
+	if len(media) > 0 && m.IsMLX() && (m.Config.Renderer == "inkling2" || m.Config.Renderer == "glimmer-1.5") {
+		render := renderers.RenderInkling2WithImages
+		if m.Config.Renderer == "glimmer-1.5" {
+			render = renderers.RenderGlimmer15WithImages
+		}
+		prompt, offsets, err := render(renderMsgs, tools, think)
 		if err != nil {
 			return "", nil, nil, err
 		}

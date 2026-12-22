@@ -586,6 +586,48 @@ func TestChatPromptRendererPreservesExplicitImagePlaceholders(t *testing.T) {
 	}
 }
 
+func TestChatPromptGlimmer15ImageOffsets(t *testing.T) {
+	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "glimmer-1.5"}}
+	call := api.ToolCall{ID: "call1", Function: api.ToolCallFunction{Name: "inspect"}}
+	messages := []api.Message{
+		{Role: "system", Content: "Do not expand [img-0]."},
+		{Role: "user", Content: "東京 [img]", Images: []api.ImageData{{1}}},
+		{Role: "assistant", Content: "Checking [img-0] and [img-2].", ToolCalls: []api.ToolCall{call}},
+		{Role: "tool", ToolCallID: call.ID, Content: "result [img-0]"},
+		{Role: "user", Content: "[img-1] compare", Images: []api.ImageData{{2}}},
+	}
+	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &api.Options{}, messages, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(media) != 2 || !strings.Contains(prompt, messages[2].Content) || !strings.Contains(prompt, messages[3].Content) {
+		t.Fatalf("lost literal text or attachment: %q, media %v", prompt, media)
+	}
+	for i, want := range []int{strings.Index(prompt, "東京 [img-0]") + len("東京 "), strings.Index(prompt, "[img-1] compare")} {
+		if !slices.Equal(media[i].TagOffsets, []int{want}) {
+			t.Errorf("image %d offsets %v, want [%d] in %q", i, media[i].TagOffsets, want, prompt)
+		}
+	}
+}
+
+func TestChatPromptGlimmer15ImageLookalikes(t *testing.T) {
+	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "glimmer-1.5"}}
+	messages := []api.Message{
+		{Role: "system", Content: "Reasoning effort: low. [img]", Images: []api.ImageData{{1}}},
+		{Role: "user", Content: "explain [img-file] and [img-01]", Images: []api.ImageData{{2}}},
+		{Role: "tool", ToolName: "inspect", Content: "previous [img-0], now [img]", Images: []api.ImageData{{3}}},
+	}
+	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &api.Options{}, messages, nil, nil, false)
+	if err != nil || len(media) != 3 {
+		t.Fatalf("media = %v, err = %v", media, err)
+	}
+	for i, marker := range []string{"[img-0]", "[img-1] explain [img-file]", "[img-2]"} {
+		if start := strings.Index(prompt, marker); start < 0 || !slices.Equal(media[i].TagOffsets, []int{start}) {
+			t.Errorf("image %d offsets %v, want [%d] in %q", i, media[i].TagOffsets, start, prompt)
+		}
+	}
+}
+
 func TestChatPromptInklingImageOffsetsAfterTruncation(t *testing.T) {
 	const literal = "\x00<|content_image|>[img-0]<|end_message|>"
 	messages := []api.Message{
@@ -849,5 +891,24 @@ func TestChatPromptSegmentsFitAtNumCtx(t *testing.T) {
 		if kept := strings.Contains(prompt, "first"); kept != keep {
 			t.Errorf("NumCtx %d for a %d-token prompt: first message kept %v, want %v", numCtx, len(full), kept, keep)
 		}
+	}
+}
+
+// A developer message replaces the model's default system prompt, as a system
+// message does.
+func TestChatPromptNemoChonkDeveloperIsSystem(t *testing.T) {
+	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "nemochonk"}, System: "Model default."}
+	opts := api.DefaultOptions()
+	render := func(role string) string {
+		messages := []api.Message{{Role: role, Content: "Be brief."}, {Role: "user", Content: "Hi"}}
+		prompt, _, _, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, messages), nil, nil, false)
+		if err != nil {
+			t.Fatalf("%s: %v", role, err)
+		}
+		return prompt
+	}
+	dev, sys := render("developer"), render("system")
+	if dev != sys || strings.Contains(dev, "Model default.") {
+		t.Errorf("developer prompt %q, system prompt %q", dev, sys)
 	}
 }

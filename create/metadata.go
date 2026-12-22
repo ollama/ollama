@@ -400,6 +400,10 @@ func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error)
 	case strings.HasPrefix(s, "lfm3"):
 		return lfm3RendererParserName(s), nil
 	case strings.HasPrefix(s, "museglimmer") || s == "muse_glimmer":
+		// Glimmer 1.5 keeps the ATEM parser but uses numeric reasoning budgets.
+		if strings.Contains(chatTemplate, "reasoning_effort_map") {
+			return "glimmer-1.5", nil
+		}
 		return "glimmer", nil
 	case strings.Contains(s, "laguna"):
 		return lagunaRendererParserNameFromTemplate(modelDir, chatTemplate)
