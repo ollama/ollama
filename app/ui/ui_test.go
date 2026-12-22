@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -1313,5 +1314,88 @@ func TestSettingsPreservesConcurrentCodexDesktopAcknowledgment(t *testing.T) {
 	}
 	if !response.Settings.CodexDesktopUsed {
 		t.Error("settings response returned a stale acknowledgment")
+	}
+}
+
+func TestChatEditKeepsAttachmentsWithSameName(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/chat" {
+			w.Write([]byte(`{"message":{"role":"assistant","content":"ok"},"done":true}`))
+			return
+		}
+		w.Write([]byte(`{}`))
+	}))
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+
+	first := store.File{Filename: "notes.txt", Data: []byte("first")}
+	second := store.File{Filename: "notes.txt", Data: []byte("second")}
+	other := store.File{Filename: "other.txt", Data: []byte("other")}
+
+	tests := []struct {
+		name        string
+		attachments string
+		want        []store.File
+	}{
+		{
+			name:        "all files kept",
+			attachments: `[{"filename":"notes.txt","index":0},{"filename":"notes.txt","index":1},{"filename":"other.txt","index":2}]`,
+			want:        []store.File{first, second, other},
+		},
+		{
+			name:        "first file removed",
+			attachments: `[{"filename":"notes.txt","index":1},{"filename":"other.txt","index":2}]`,
+			want:        []store.File{second, other},
+		},
+		{
+			name:        "no index",
+			attachments: `[{"filename":"other.txt"}]`,
+			want:        []store.File{other},
+		},
+		{
+			name:        "index of another file",
+			attachments: `[{"filename":"other.txt","index":0}]`,
+			want:        []store.File{other},
+		},
+		{
+			name:        "index out of range",
+			attachments: `[{"filename":"other.txt","index":3}]`,
+			want:        []store.File{other},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testStore := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+			defer testStore.Close()
+
+			chat := store.NewChat("chat-id")
+			chat.Messages = []store.Message{
+				store.NewMessage("user", "compare", &store.MessageOptions{Attachments: []store.File{first, second, other}}),
+			}
+			if err := testStore.SetChat(*chat); err != nil {
+				t.Fatal(err)
+			}
+
+			body := fmt.Sprintf(`{"model":"test","prompt":"compare again","index":0,"attachments":%s}`, tt.attachments)
+			req := httptest.NewRequest("POST", "/api/v1/chat/chat-id", strings.NewReader(body))
+			req.SetPathValue("id", "chat-id")
+			server := &Server{Store: testStore}
+			if err := server.chat(httptest.NewRecorder(), req); err != nil {
+				t.Fatalf("chat() error = %v", err)
+			}
+
+			got, err := testStore.ChatWithOptions("chat-id", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Messages[0].Content != "compare again" {
+				t.Fatalf("content = %q, want the edited message", got.Messages[0].Content)
+			}
+			if !reflect.DeepEqual(got.Messages[0].Attachments, tt.want) {
+				t.Errorf("attachments = %q, want %q", got.Messages[0].Attachments, tt.want)
+			}
+		})
 	}
 }

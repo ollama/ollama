@@ -500,11 +500,13 @@ export class User {
 export class Attachment {
     filename: string;
     data?: string;
+    index?: number;
 
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
         this.filename = source["filename"];
         this.data = source["data"];
+        this.index = source["index"];
     }
 }
 export class ChatRequest {

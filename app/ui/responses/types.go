@@ -114,7 +114,8 @@ type User struct {
 
 type Attachment struct {
 	Filename string `json:"filename"`
-	Data     string `json:"data,omitempty"` // omitempty = optional, no data = existing file reference
+	Data     string `json:"data,omitempty"`  // omitempty = optional, no data = existing file reference
+	Index    *int   `json:"index,omitempty"` // position of an existing file in the message being edited
 }
 
 type ChatRequest struct {

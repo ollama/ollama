@@ -707,6 +707,23 @@ func reconstructBrowserState(messages []store.Message, defaultViewTokens int) *r
 	return nil
 }
 
+// findAttachment returns the stored file that ref points to. File names are not
+// unique within a message, so the position in ref is preferred, and the name is
+// used only when there is no file with that name at that position.
+func findAttachment(files []store.File, ref responses.Attachment) (store.File, bool) {
+	if ref.Index != nil {
+		if i := *ref.Index; i >= 0 && i < len(files) && files[i].Filename == ref.Filename {
+			return files[i], true
+		}
+	}
+	for _, file := range files {
+		if file.Filename == ref.Filename {
+			return file, true
+		}
+	}
+	return store.File{}, false
+}
+
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", "text/jsonl")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -785,13 +802,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 				if att.Data == "" {
 					// This is an existing file reference - keep it from the original message
 					if idx >= 0 && idx < len(chat.Messages) {
-						originalMessage := chat.Messages[idx]
-						// Find the file by filename in the original message
-						for _, originalFile := range originalMessage.Attachments {
-							if originalFile.Filename == att.Filename {
-								storeAttachments = append(storeAttachments, originalFile)
-								break
-							}
+						if originalFile, ok := findAttachment(chat.Messages[idx].Attachments, att); ok {
+							storeAttachments = append(storeAttachments, originalFile)
 						}
 					}
 				} else {

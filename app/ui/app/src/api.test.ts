@@ -101,6 +101,28 @@ describe("sendMessage", () => {
     const events = await collectEvents(body, new AbortController());
     expect(events).toMatchObject([partial]);
   });
+
+  it("sends the position of files kept from the edited message", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(done)));
+    vi.stubGlobal("fetch", fetch);
+    const events = sendMessage(
+      "chat-id",
+      "hello",
+      new Model({ model: "test" }),
+      [
+        { filename: "image.png", data: new Uint8Array(0), index: 1 },
+        { filename: "new.png", data: new Uint8Array([1]) },
+      ],
+      undefined,
+      0,
+    );
+    for await (const event of events) void event;
+
+    expect(JSON.parse(fetch.mock.calls[0][1].body).attachments).toEqual([
+      { filename: "image.png", data: "", index: 1 },
+      { filename: "new.png", data: "AQ==" },
+    ]);
+  });
 });
 
 describe("desktop model settings", () => {

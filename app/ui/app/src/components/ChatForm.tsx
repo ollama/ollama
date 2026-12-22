@@ -38,6 +38,7 @@ interface FileAttachment {
   filename: string;
   data: Uint8Array;
   type?: string; // MIME type
+  index?: number; // position in the message being edited, for existing files
 }
 
 interface MessageInput {
@@ -46,6 +47,7 @@ interface MessageInput {
     id: string;
     filename: string;
     data?: Uint8Array; // undefined for existing files from editing
+    index?: number; // position in the message being edited, for existing files
   }>;
   fileErrors: Array<{ filename: string; error: string }>;
 }
@@ -293,9 +295,10 @@ function ChatForm({
       editingMessage.originalMessage?.attachments || [];
     setMessage({
       content: editingMessage.content,
-      attachments: existingAttachments.map((att) => ({
+      attachments: existingAttachments.map((att, index) => ({
         id: crypto.randomUUID(),
         filename: att.filename,
+        index,
         // No data for existing files - backend will handle them
       })),
       fileErrors: [],
@@ -488,6 +491,7 @@ function ChatForm({
       .map((att) => ({
         filename: att.filename,
         data: att.data || new Uint8Array(0), // Empty data for existing files
+        index: att.index,
       }));
 
     const useWebSearch =
