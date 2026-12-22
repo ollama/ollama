@@ -1537,3 +1537,25 @@ func TestNonStreamingResponsesOmitTimings(t *testing.T) {
 		t.Errorf("completion unexpectedly contains timings: %s", completion)
 	}
 }
+
+func TestFromCompleteRequest_StopTypes(t *testing.T) {
+	for _, stop := range []any{false, float64(42), map[string]any{}} {
+		if _, err := FromCompleteRequest(CompletionRequest{Stop: stop}); err == nil {
+			t.Errorf("expected error for stop of type %T", stop)
+		}
+	}
+
+	for _, stop := range []any{nil, "END", []any{"END"}, []string{"END"}} {
+		req, err := FromCompleteRequest(CompletionRequest{Stop: stop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stop == nil {
+			if _, ok := req.Options["stop"]; ok {
+				t.Error("null stop should be omitted")
+			}
+		} else if diff := cmp.Diff([]string{"END"}, req.Options["stop"]); diff != "" {
+			t.Errorf("stop mismatch (-want +got):\n%s", diff)
+		}
+	}
+}
