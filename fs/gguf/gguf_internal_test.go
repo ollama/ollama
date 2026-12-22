@@ -137,6 +137,7 @@ func TestCurrentTensorTypes(t *testing.T) {
 		{value: TensorTypeNVFP4, number: 40, name: "nvfp4", blockSize: 64, typeSize: 36},
 		{value: TensorTypeQ1_0, number: 41, name: "q1_0", blockSize: 128, typeSize: 18},
 		{value: TensorTypeQ2_0, number: 42, name: "q2_0", blockSize: 64, typeSize: 18},
+		{value: TensorTypeF8_E4M3, number: 43, name: "f8_e4m3", blockSize: 1, typeSize: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := uint32(tt.value); got != tt.number {
