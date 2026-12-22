@@ -199,7 +199,7 @@ func (t *taskSession) reviewerRoute() taskResolver {
 		key, value := chatui.SplitCommand(arg)
 		if arg == "default" || key == "model" && value == "default" {
 			return chatui.Work{Run: func(context.Context) (chatui.Result, error) {
-				t.override = ""
+				t.override, t.overrideRemote = "", false
 				return chatui.Result{Text: t.reviewerStatus()}, nil
 			}}
 		}
@@ -213,6 +213,7 @@ func (t *taskSession) reviewerRoute() taskResolver {
 func (t *taskSession) showRoute() taskResolver {
 	fields := t.modelFields()
 	cloud, enabled, web := t.cloud, t.enabled(), t.web && t.cloudEnabled
+	remoteReviewer := t.overrideRemote
 
 	return func(name, arg string) chatui.Invocation {
 		switch arg {
@@ -220,7 +221,7 @@ func (t *taskSession) showRoute() taskResolver {
 			return work(t.commandSystem)(name, "")
 		case "privacy":
 			return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
-				review := s.Mode == agent.ApprovalModeAuto && modelref.HasExplicitCloudSource(s.Reviewer)
+				review := s.Mode == agent.ApprovalModeAuto && s.Reviewer != "" && (remoteReviewer || modelref.HasExplicitCloudSource(s.Reviewer))
 				return chatui.Result{Text: taskPrivacy(cloud, enabled, review, web)}
 			}}
 		}

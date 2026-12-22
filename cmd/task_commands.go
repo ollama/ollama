@@ -161,7 +161,7 @@ func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply 
 		reply.Action = chatui.Load(slices.Clone(t.conversation.prompt))
 		reply.Text = fmt.Sprintf("Loaded %s · %d messages", name, len(t.conversation.prompt))
 	} else {
-		reply.Text = "Switched to " + agent.InteractiveModelID(name, remote)
+		reply.Text = "Switched to " + t.modelLabel()
 	}
 	if movingToCloud && len(t.conversation.prompt) > 0 {
 		reply.Text += "\nYour next message sends this conversation to Ollama Cloud."
@@ -170,11 +170,9 @@ func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply 
 }
 
 func (t *taskSession) chooseReviewer(ctx context.Context, value string) (chatui.Result, error) {
-	id, err := t.resolveReviewer(ctx, value)
-	if err != nil {
+	if err := t.setReviewer(ctx, value); err != nil {
 		return chatui.Result{}, err
 	}
-	t.override = id
 	if t.enabled() {
 		return chatui.Result{Action: chatui.ReviewerSelected{}}, nil
 	}
@@ -335,7 +333,7 @@ func (t *taskSession) skillList() chatui.Local {
 }
 
 func (t *taskSession) modelFields() map[string]chatui.Local {
-	info := fmt.Sprintf("%s · %s %s · %d tokens\n%v", agent.InteractiveModelID(t.opts.Model, t.cloud), t.info.Details.Family, t.info.Details.ParameterSize, t.window, t.info.Capabilities)
+	info := fmt.Sprintf("%s · %s %s · %d tokens\n%v", t.modelLabel(), t.info.Details.Family, t.info.Details.ParameterSize, t.window, t.info.Capabilities)
 	fields := map[string]chatui.Local{
 		"info": textResult(info), "license": textResult(t.info.License), "modelfile": textResult(t.info.Modelfile),
 		"parameters": textResult(t.info.Parameters), "system": textResult(t.opts.System), "template": textResult(t.info.Template),
