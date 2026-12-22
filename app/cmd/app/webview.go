@@ -298,7 +298,7 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 				// Define allowed extensions for native dialog filtering
 				textExts := []string{
 					"pdf", "docx", "txt", "md", "csv", "json", "xml", "html", "htm",
-					"js", "jsx", "ts", "tsx", "py", "java", "cpp", "c", "cc", "h", "cs", "php", "rb",
+					"js", "jsx", "ts", "tsx", "py", "java", "cpp", "c", "cc", "cxx", "h", "m", "mm", "cs", "php", "rb",
 					"go", "rs", "swift", "kt", "scala", "sh", "bat", "yaml", "yml", "toml", "ini",
 					"cfg", "conf", "log", "rtf",
 				}
