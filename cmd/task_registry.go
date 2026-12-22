@@ -70,7 +70,7 @@ func (t *taskSession) commands() chatui.Catalog {
 		{Name: "/prompt", Description: "Inspect the request and tools", Resolve: withoutArgs(inspectRequest(t.commandPrompt))},
 		{Name: "/copy", Description: "Copy the last answer", Resolve: withoutArgs(func(_, _ string) chatui.Invocation { return localAction(chatui.CopyAnswer{}) })},
 		{Name: "/save", Description: saveChatHelp, Resolve: work(t.commandSave)},
-		{Name: "/load", Description: "Load a model and its conversation", Resolve: model},
+		{Name: "/load", Description: loadChatHelp, Resolve: work(t.commandLoad)},
 		{Name: "/list", Description: "List models", Resolve: work(t.commandList)},
 		{Name: "/show", Description: "Show model details", Arguments: showFields, Resolve: t.showRoute()},
 		{Name: "/set", Description: "Change settings", Arguments: []string{

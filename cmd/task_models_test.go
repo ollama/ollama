@@ -64,7 +64,6 @@ func TestTaskPickerInventory(t *testing.T) {
 		}
 	}
 	check("/model", "local1", "remote:cloud", "extra:cloud")
-	check("/load", "local1", "remote:cloud")
 	check("/reviewer model", "local1", "remote:cloud", "extra:cloud")
 	if tags.Load() != 1 || recommendations.Load() != 1 {
 		t.Fatalf("requests: tags %d, recommendations %d", tags.Load(), recommendations.Load())
@@ -73,7 +72,6 @@ func TestTaskPickerInventory(t *testing.T) {
 		t.Fatalf("/list returned %q", got)
 	}
 	check("/model", "local2", "remote:cloud", "extra:cloud")
-	check("/load", "local2", "remote:cloud")
 	s.cloudEnabled = false
 	check("/model", "local2")
 }

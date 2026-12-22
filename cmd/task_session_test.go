@@ -271,7 +271,6 @@ func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
 	}{
 		{"smaller runner", "", "", 128 << 10, 64 << 10, ""},
 		{"return via model", "/model", "", 4096, 128 << 10, "writer"},
-		{"return via load", "/load", "", 4096, 128 << 10, "writer"},
 		{"independent reviewer", "", "checker", 128 << 10, 64 << 10, "checker"},
 		{"evicted", "", "", 128 << 10, 0, ""},
 	} {

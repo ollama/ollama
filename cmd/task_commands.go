@@ -142,7 +142,7 @@ func (t *taskSession) commandSystem(_ context.Context, name, arg string) (reply 
 	return reply, err
 }
 
-func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply chatui.Result, err error) {
+func (t *taskSession) commandModel(ctx context.Context, _, arg string) (reply chatui.Result, err error) {
 	info, name, e := showRunModel(ctx, t.client, arg, "", t.cloudEnabled)
 	if e != nil {
 		return reply, e
@@ -156,13 +156,8 @@ func (t *taskSession) commandModel(ctx context.Context, cmd, arg string) (reply 
 	}
 	t.opts.Think = nil
 	movingToCloud := !t.cloud && remote
-	t.selectModel(ctx, name, info, cmd == "/load")
-	if cmd == "/load" {
-		reply.Action = chatui.Load(slices.Clone(t.conversation.prompt))
-		reply.Text = fmt.Sprintf("Loaded %s · %d messages", name, len(t.conversation.prompt))
-	} else {
-		reply.Text = "Switched to " + t.modelLabel()
-	}
+	t.selectModel(ctx, name, info, false)
+	reply.Text = "Switched to " + t.modelLabel()
 	if !t.opts.MultiModal && slices.ContainsFunc(t.conversation.prompt, func(m api.Message) bool { return len(m.Images) > 0 }) {
 		reply.Text += "\nThis model will receive the conversation without attachments."
 	}
@@ -251,12 +246,24 @@ func (t *taskSession) commandSave(_ context.Context, _, arg string) (reply chatu
 	return reply, nil
 }
 
-func (t *taskSession) commandClear(context.Context, string, string) (reply chatui.Result, err error) {
+func (t *taskSession) commandLoad(_ context.Context, _, arg string) (chatui.Result, error) {
+	messages, text, err := loadChatJSON(t.dir, arg)
+	if err != nil {
+		return chatui.Result{}, err
+	}
+	t.replaceConversation(messages)
+	return chatui.Result{Text: text, Action: chatui.Load(messages)}, nil
+}
+
+func (t *taskSession) replaceConversation(messages []api.Message) {
 	t.approvals.ClearScopes()
 	t.outputs.Clear()
-	t.conversation = taskConversation{}
-	reply.Action = chatui.Clear{}
-	return reply, err
+	t.conversation.load(messages)
+}
+
+func (t *taskSession) commandClear(context.Context, string, string) (chatui.Result, error) {
+	t.replaceConversation(nil)
+	return chatui.Result{Action: chatui.Clear{}}, nil
 }
 
 func (t *taskSession) commandCompact(ctx context.Context, _, _ string) (reply chatui.Result, err error) {

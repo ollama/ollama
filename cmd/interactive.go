@@ -111,10 +111,11 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 		fmt.Fprintln(os.Stderr, "Available Commands:")
 		fmt.Fprintln(os.Stderr, "  /set            Set session variables")
 		fmt.Fprintln(os.Stderr, "  /show           Show model information")
-		fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
 		if experimental {
+			fmt.Fprintln(os.Stderr, "  /load [name]    "+loadChatHelp)
 			fmt.Fprintln(os.Stderr, "  /save [name]    "+saveChatHelp)
 		} else {
+			fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
 			fmt.Fprintln(os.Stderr, "  /save <name>    Save as a model or export to <name>.json")
 		}
 		fmt.Fprintln(os.Stderr, "  /clear          Clear session context")
@@ -288,6 +289,25 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			}
 		case strings.HasPrefix(line, "/load"):
 			args := strings.Fields(line)
+			if experimental {
+				if len(args) > 2 || args[0] != "/load" {
+					fmt.Println("Usage:\n  /load [name]")
+					continue
+				}
+				messages, text, err := loadChatJSON(".", strings.TrimSpace(strings.TrimPrefix(line, "/load")))
+				if err != nil {
+					fmt.Printf("error: %v\n", err)
+					continue
+				}
+				decisionState = nil
+				opts.LoadedMessages = nil
+				opts.Messages = messages
+				if opts.System != "" {
+					opts.Messages = slices.Insert(opts.Messages, 0, api.Message{Role: "system", Content: opts.System})
+				}
+				fmt.Println(text)
+				continue
+			}
 			if len(args) != 2 {
 				fmt.Println("Usage:\n  /load <modelname>")
 				continue
