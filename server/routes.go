@@ -3441,7 +3441,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	processedTools := req.Tools
 
 	if parserName != "" {
-		builtinParser = parsers.ParserForName(parserName)
+		builtinParser = parsers.ParserForRenderer(parserName, m.Config.Renderer)
 		if builtinParser != nil {
 			// Determine last message for chat prefill
 			var lastMessage *api.Message
@@ -3824,8 +3824,9 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 
 	// Loaded runners retain m, so request messages must not share its backing slice.
 	msgs := append(slices.Clone(m.Messages), requestMessages...)
-	if m.Config.Renderer == "inkling2" {
-		// Inkling2's serving protocol maps developer instructions to system messages.
+	if m.Config.Renderer == "inkling2" || m.Config.Renderer == "nemochonk" {
+		// Inkling2's serving protocol and Mistral's v15 format map developer
+		// instructions to system messages.
 		for i := range msgs {
 			if msgs[i].Role == "developer" {
 				msgs[i].Role = "system"

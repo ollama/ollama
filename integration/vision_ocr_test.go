@@ -37,8 +37,7 @@ func runVisionOCRDocument(t *testing.T, model string) {
 	client, _, cleanup := InitServerConnection(ctx, t)
 	defer cleanup()
 
-	requireCapability(ctx, t, client, model, "vision")
-	pullOrSkip(ctx, t, client, model)
+	setupVisionModel(ctx, t, client, model)
 
 	document, err := visionOCRDocument()
 	if err != nil {
@@ -61,9 +60,6 @@ func runVisionOCRDocument(t *testing.T, model string) {
 		},
 		KeepAlive: &api.Duration{Duration: 10 * time.Second},
 	}
-
-	preloadGenerateModel(ctx, t, client, api.GenerateRequest{Model: req.Model})
-	skipIfNotGPULoaded(ctx, t, client, req.Model, 80)
 
 	// The shared response normalization collapses whitespace runs but keeps
 	// single spaces, and quantized models occasionally split the code with a
