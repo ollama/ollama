@@ -33,6 +33,10 @@ type SearchResponse struct {
 	Results []SearchResult `json:"results"`
 }
 
+// maxSearchResultContentBytes bounds the page content copied into the tool
+// result so oversized search responses cannot exceed the model's context.
+const maxSearchResultContentBytes = 8000
+
 func (w *WebSearch) Name() string {
 	return "web_search"
 }
@@ -88,8 +92,9 @@ func (w *WebSearch) Execute(ctx context.Context, args map[string]any) (any, stri
 	if err != nil {
 		return nil, "", err
 	}
-	for _, result := range result.Results {
-		addAllowedDirectURL(ctx, result.URL)
+	for i := range result.Results {
+		result.Results[i].Content = truncateString(result.Results[i].Content, maxSearchResultContentBytes)
+		addAllowedDirectURL(ctx, result.Results[i].URL)
 	}
 
 	return result, "", nil
