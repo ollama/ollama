@@ -270,14 +270,14 @@ func TestInkling2ChatMapsDeveloperInstructions(t *testing.T) {
 	want := slices.Clone(request)
 	want[0].Role = "system"
 	want[2].Role = "system"
-	if got := chatMessagesForRequest(m, request); !reflect.DeepEqual(got, want) {
+	if got := chatMessagesForRequest(m, &api.ChatRequest{Messages: request}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("messages = %+v, want %+v", got, want)
 	}
 	if request[0].Role != "developer" || request[2].Role != "developer" {
 		t.Fatal("request messages were modified")
 	}
 	m.Config.Renderer = "flint"
-	if got := chatMessagesForRequest(m, request); len(got) != 4 || got[1].Role != "developer" || got[3].Role != "developer" {
+	if got := chatMessagesForRequest(m, &api.ChatRequest{Messages: request}); len(got) != 4 || got[1].Role != "developer" || got[3].Role != "developer" {
 		t.Fatalf("explicit developer roles were changed for another renderer: %+v", got)
 	}
 }
@@ -296,8 +296,8 @@ func TestChatMessagesForRequestIsolation(t *testing.T) {
 		{Role: "assistant", Content: "<think>Alice reasoning</think>Alice reply"},
 		{Role: "user", Content: "Alice private message"},
 	}
-	alice := chatMessagesForRequest(m, aliceRequest)
-	bob := chatMessagesForRequest(m, []api.Message{{Role: "user", Content: "Bob private message"}})
+	alice := chatMessagesForRequest(m, &api.ChatRequest{Messages: aliceRequest})
+	bob := chatMessagesForRequest(m, &api.ChatRequest{Messages: []api.Message{{Role: "user", Content: "Bob private message"}}})
 
 	if len(alice) != 4 || len(bob) != 3 {
 		t.Fatalf("message counts: Alice = %d, Bob = %d; want 4 and 3", len(alice), len(bob))
@@ -331,7 +331,7 @@ func TestChatMessagesForRequestIsolation(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 100 {
-				msgs := chatMessagesForRequest(m, []api.Message{{Role: "user", Content: pair[0] + " private message"}})
+				msgs := chatMessagesForRequest(m, &api.ChatRequest{Messages: []api.Message{{Role: "user", Content: pair[0] + " private message"}}})
 				for _, msg := range msgs {
 					if strings.Contains(msg.Content, pair[1]) {
 						t.Errorf("%s received a %s message: %#v", pair[0], pair[1], msgs)
@@ -2598,6 +2598,30 @@ func TestGenerateInklingStructuredFormat(t *testing.T) {
 			}
 			if frames := mock.CompletionRequest.FormatFrames; (frames != nil) != tc.wantFrames {
 				t.Errorf("grammar frames = %+v, want frames %v", frames, tc.wantFrames)
+			}
+		})
+	}
+}
+
+func TestChatMessagesClientHistory(t *testing.T) {
+	saved := api.Message{Role: "user", Content: "saved"}
+	question := api.Message{Role: "user", Content: "new"}
+	system := api.Message{Role: "system", Content: "instructions"}
+	m := &Model{System: system.Content, Messages: []api.Message{saved}}
+	for _, tt := range []struct {
+		name        string
+		skip        bool
+		input, want []api.Message
+	}{
+		{"default", false, []api.Message{question}, []api.Message{system, saved, question}},
+		{"loaded", true, []api.Message{saved, question}, []api.Message{system, saved, question}},
+		{"cleared", true, []api.Message{question}, []api.Message{system, question}},
+		{"explicit system", true, []api.Message{system, question}, []api.Message{system, question}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := chatMessagesForRequest(m, &api.ChatRequest{Messages: tt.input, SkipModelMessages: tt.skip})
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
 		})
 	}

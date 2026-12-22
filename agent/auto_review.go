@@ -107,12 +107,13 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	tools := api.Tools{autoReviewDecisionTool()}
 	grade := func(thinkLow bool) (*autoReviewDecision, error) {
 		chatReq := &api.ChatRequest{
-			Model:    r.Model,
-			Messages: messages,
-			Tools:    tools,
-			Stream:   &stream,
-			Truncate: &stream,
-			Shift:    &stream,
+			SkipModelMessages: true,
+			Model:             r.Model,
+			Messages:          messages,
+			Tools:             tools,
+			Stream:            &stream,
+			Truncate:          &stream,
+			Shift:             &stream,
 		}
 		if len(tools) == 0 {
 			chatReq.Format = json.RawMessage("\"json\"")

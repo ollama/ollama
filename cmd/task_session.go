@@ -352,8 +352,6 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	applyShowResponseToRunOptions(&t.opts, info)
 	if load {
 		t.outputs.Clear()
-		// The server also prepends Modelfile MESSAGE entries, including /save history.
-		// They can appear twice after /load and reappear after /clear or /compact.
 		t.conversation.load(info.Messages)
 		t.systemSet = false
 	}

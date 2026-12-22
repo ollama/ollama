@@ -287,6 +287,9 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Error(err)
 			}
+			if !req.SkipModelMessages {
+				t.Error("server would prepend model history to the agent request")
+			}
 			prompts <- req
 			json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "ok"}})
 		case "/api/create":

@@ -653,11 +653,12 @@ func buildChatRequest(opts RunOptions, messages []api.Message, tools api.Tools) 
 	}
 
 	req := api.ChatRequest{
-		Model:    opts.Model,
-		Messages: requestMessages,
-		Format:   json.RawMessage(format),
-		Options:  opts.Options,
-		Think:    opts.Think,
+		SkipModelMessages: true,
+		Model:             opts.Model,
+		Messages:          requestMessages,
+		Format:            json.RawMessage(format),
+		Options:           opts.Options,
+		Think:             opts.Think,
 	}
 	if opts.KeepAlive != nil {
 		req.KeepAlive = opts.KeepAlive
