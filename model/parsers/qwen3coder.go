@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -263,12 +264,20 @@ type XMLParameter struct {
 func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
 	toolCall := api.ToolCall{}
 
-	xmlString := transformToXML(raw.raw)
-
 	var functionCall XMLFunctionCall
-	err := xml.Unmarshal([]byte(xmlString), &functionCall)
+	err := xml.Unmarshal([]byte(transformToXML(raw.raw)), &functionCall)
 	if err != nil {
-		return api.ToolCall{}, err
+		// Qwen models sometimes write an argument as `name = "value"` right
+		// after `<function=...>` and close it with a `</parameter>` that opens
+		// nothing, mostly with thinking enabled (#16383). Retry once without
+		// such closes, and keep the result only if it is a complete call for a
+		// known tool: a call missing a required argument still fails, as before.
+		var repaired XMLFunctionCall
+		if xml.Unmarshal([]byte(transformQwenToXML(raw.raw, true)), &repaired) != nil ||
+			!hasRequiredParameters(repaired, tools) {
+			return api.ToolCall{}, err
+		}
+		functionCall = repaired
 	}
 
 	toolCall.Function = api.ToolCallFunction{
@@ -305,6 +314,23 @@ func parseToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, er
 	}
 
 	return toolCall, nil
+}
+
+// hasRequiredParameters reports whether call names a known tool and sets every
+// parameter that tool marks as required.
+func hasRequiredParameters(call XMLFunctionCall, tools []api.Tool) bool {
+	for _, tool := range tools {
+		if tool.Function.Name != call.Name {
+			continue
+		}
+		for _, name := range tool.Function.Parameters.Required {
+			if !slices.ContainsFunc(call.Parameters, func(p XMLParameter) bool { return p.Name == name }) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // parseValue converts a raw string value to the appropriate type based on the parameter type specification.
@@ -443,6 +469,13 @@ var (
 // transformToXML transforms a raw qwen tool call with xml-like tags into valid
 // xml so that it can be parsed by any xml parser
 func transformToXML(raw string) string {
+	return transformQwenToXML(raw, false)
+}
+
+// transformQwenToXML is transformToXML, optionally dropping every
+// `</parameter>` that closes no open parameter. Text between parameters is
+// never part of a value, so dropping such a tag changes no argument.
+func transformQwenToXML(raw string, dropStrayParameterClose bool) string {
 	// take the form `<tag=abc>` and transform it to `<tag name="abc">`, taking
 	// care to properly escape the string that becomes the attribute value
 	transformed := qwenTagRegex.ReplaceAllStringFunc(raw, func(match string) string {
@@ -468,6 +501,11 @@ func transformToXML(raw string) string {
 			parameterDepth++
 		case tag == "</parameter>" && parameterDepth > 0:
 			parameterDepth--
+		case tag == "</parameter>" && dropStrayParameterClose:
+			// A close with no open parameter: only dropped on the repair pass,
+			// see parseToolCall.
+			lastIdx = loc[1]
+			continue
 		}
 		// Only a function-level close ends the call. A parameter can contain
 		// this literal text, but still needs its own closing tag.
