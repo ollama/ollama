@@ -3484,6 +3484,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				}
 				if cutOff {
 					// A tool call that the token limit cuts off isn't an error.
+					if p, ok := builtinParser.(parsers.CutOffParser); ok {
+						p.CutOff()
+					}
 					moreContent, moreThinking, moreCalls, _ := builtinParser.Add("", true)
 					content, thinking, toolCalls = content+moreContent, thinking+moreThinking, append(toolCalls, moreCalls...)
 				}

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -112,15 +113,25 @@ func TestGenerateParseErrorMidStreamDoesNotWedge(t *testing.T) {
 func TestChatCutOffToolCall(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
+	const (
+		call       = "<atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">/a\n/b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+		unfinished = "<atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"text\">For example:\n"
+	)
 	for _, tt := range []struct {
 		parser, reply string
 		reason        llm.DoneReason
-		code          int
+		code, calls   int
 	}{
-		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonLength, http.StatusOK},
-		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonStop, http.StatusInternalServerError},
+		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonLength, http.StatusOK, 0},
+		{"glimmer", " to=write<|message|>" + call + "<atem:function_calls>\n<atem:inv", llm.DoneReasonLength, http.StatusOK, 1},
+		{"glimmer", " to=write<|message|>" + call + "<atem:func", llm.DoneReasonLength, http.StatusOK, 1},
+		// Either a file that shows a whole call and is cut off, or a finished one
+		// that shows the start of a call. Only the token limit tells.
+		{"glimmer", " to=write<|message|>" + unfinished + call, llm.DoneReasonLength, http.StatusOK, 0},
+		{"glimmer", " to=write<|message|>" + unfinished + call, llm.DoneReasonStop, http.StatusOK, 1},
+		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonStop, http.StatusInternalServerError, 0},
 		// The token limit doesn't excuse a call that isn't cut off.
-		{"qwen3", malformedToolCall, llm.DoneReasonLength, http.StatusInternalServerError},
+		{"qwen3", malformedToolCall, llm.DoneReasonLength, http.StatusInternalServerError, 0},
 	} {
 		mock := mockRunner{
 			CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
@@ -140,6 +151,13 @@ func TestChatCutOffToolCall(t *testing.T) {
 		})
 		if w.Code != tt.code {
 			t.Errorf("%s, done reason %s: got %d, want %d: %s", tt.parser, tt.reason, w.Code, tt.code, w.Body.String())
+		}
+		var resp api.ChatResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Message.ToolCalls) != tt.calls || resp.Message.Content != "" {
+			t.Errorf("%q, done reason %s: got %d calls and %q, want %d calls", tt.reply, tt.reason, len(resp.Message.ToolCalls), resp.Message.Content, tt.calls)
 		}
 	}
 }
