@@ -437,3 +437,20 @@ func TestNoCloud(t *testing.T) {
 		})
 	}
 }
+
+func TestDraftNumPredict(t *testing.T) {
+	cases := map[string]uint{
+		"":  4,
+		"2": 2,
+		"0": 0,
+	}
+
+	for k, v := range cases {
+		t.Run(k, func(t *testing.T) {
+			t.Setenv("OLLAMA_DRAFT_NUM_PREDICT", k)
+			if i := DraftNumPredict(); i != v {
+				t.Errorf("%s: expected %d, got %d", k, v, i)
+			}
+		})
+	}
+}
