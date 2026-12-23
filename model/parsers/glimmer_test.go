@@ -210,7 +210,7 @@ func TestGlimmerParserValues(t *testing.T) {
 		"properties":{
 			"text":{"type":"string"},"count":{"type":"integer"},"ratio":{"type":"number"},"on":{"type":"boolean"},
 			"list":{"type":"array"},"map":{"type":"object"},"maybe":{"type":["string","null"]},"level":{"$ref":"#/$defs/level"},
-			"size":{"anyOf":[{"type":"integer"},{"const":"auto"}]},"mode":{"type":["integer","string"],"enum":["1",2]},
+			"size":{"anyOf":[{"type":"integer"},{"const":"auto"}]},"mode":{"type":["integer","string"],"enum":["1",2]},"pick":{"enum":[1,true,"a"]},
 			"either":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"array"}]}
 		}}}}`)
 	for _, tt := range []struct{ key, value, want string }{
@@ -223,6 +223,8 @@ func TestGlimmerParserValues(t *testing.T) {
 		{"count", "9007199254740993", `9007199254740993`},
 		{"count", "+9007199254740993", `9007199254740993`},
 		{"count", "many", `"many"`},
+		{"count", "true", `"true"`},
+		{"count", "[1]", `"[1]"`},
 		{"ratio", "2.50", `2.50`},
 		{"ratio", "+.50", `0.50`},
 		{"ratio", "NaN", `"NaN"`},
@@ -231,15 +233,19 @@ func TestGlimmerParserValues(t *testing.T) {
 		{"on", "yes", `"yes"`},
 		{"list", `[{"b": 1.0, "a": 12345678901234567890}]`, `[{"b":1.0,"a":12345678901234567890}]`},
 		{"list", "[1,", `"[1,"`},
+		{"list", `{"a": 1}`, `"{\"a\": 1}"`},
 		{"map", ` {"b": [], "a": null} `, `{"b":[],"a":null}`},
 		{"map", `{"a": 1e400}`, `"{\"a\": 1e400}"`},
 		{"maybe", "null", `null`},
 		{"maybe", "5", `"5"`},
 		{"level", "1", `"1"`},
+		{"level", "5", `"5"`},
 		{"size", "1", `1`},
 		{"size", "auto", `"auto"`},
 		{"mode", "1", `"1"`},
 		{"mode", "2", `2`},
+		{"pick", "true", `true`},
+		{"pick", "a", `"a"`},
 		{"either", "9007199254740993", `9007199254740993`},
 		{"either", "007", `"007"`},
 		{"either", `["a", "b"]`, `["a","b"]`},

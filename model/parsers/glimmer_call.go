@@ -380,10 +380,10 @@ func (g glimmerSchema) has(key string) (ok bool) {
 	return ok
 }
 
-// types returns the JSON types that a parameter can have. If it's limited to
-// some strings, "string" is one only if raw is, and then it's the only one.
+// types returns the JSON types that a parameter can have, if the schema says. If
+// raw is one of the strings that the schema lists, it's only a string.
 func (g glimmerSchema) types(key, raw string) (types []string) {
-	literal := false
+	var listed, exact bool
 	g.each(map[string]any(g), func(object map[string]any) {
 		properties, _ := object["properties"].(map[string]any)
 		property, ok := properties[key]
@@ -395,10 +395,16 @@ func (g glimmerSchema) types(key, raw string) (types []string) {
 			if value, ok := s["const"]; ok {
 				values, limited = []any{value}, true
 			}
-			literal = literal || slices.Contains(values, any(raw))
 			named, _ := s["type"].([]any)
 			if name, ok := s["type"].(string); ok {
 				named = []any{name}
+			}
+			for _, value := range values {
+				if text, ok := value.(string); ok {
+					listed, exact = true, exact || text == raw
+				} else if len(named) == 0 {
+					types = append(types, glimmerType(value))
+				}
 			}
 			for _, name := range named {
 				if name, ok := name.(string); ok && (name != "string" || !limited) {
@@ -407,10 +413,27 @@ func (g glimmerSchema) types(key, raw string) (types []string) {
 			}
 		})
 	})
-	if literal {
+	if exact || listed && len(types) == 0 {
 		return []string{"string"}
 	}
 	return types
+}
+
+// glimmerType returns the type of a JSON value.
+func glimmerType(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "boolean"
+	case float64:
+		return "number"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
+	}
+	return "string"
 }
 
 var glimmerNumber = regexp.MustCompile(`^([+-]?)0*(\d*)(?:\.(\d*))?([eE][+-]?\d+)?$`)
@@ -420,7 +443,7 @@ var glimmerNumber = regexp.MustCompile(`^([+-]?)0*(\d*)(?:\.(\d*))?([eE][+-]?\d+
 func (g glimmerSchema) value(key, raw string) any {
 	types := g.types(key, raw)
 	is := func(name string) bool { return slices.Contains(types, name) }
-	integer, number := is("integer"), is("number")
+	integer, number, str := is("integer"), is("number"), is("string")
 	text := strings.Trim(raw, glimmerSpace)
 	var v any
 	err := json.Unmarshal([]byte(text), &v)
@@ -428,25 +451,16 @@ func (g glimmerSchema) value(key, raw string) any {
 		v = nil // it can still have a value, if a number in it is too large
 	}
 
-	if is("string") {
-		// Meta's server always returns text here. But if a parameter can also
-		// be a list, the model means one when it writes one.
-		var ok bool
-		switch v.(type) {
-		case nil:
-			ok = err == nil && is("null")
-		case bool:
-			ok = is("boolean")
-		case float64:
-			ok = number || integer && !strings.ContainsAny(text, ".eE")
-		case []any:
-			ok = is("array")
-		case map[string]any:
-			ok = is("object")
-		}
-		if !ok {
-			return raw
-		}
+	// Meta's server always returns text if a parameter can be a string. But if it
+	// can also be a list, the model means one when it writes one.
+	t := glimmerType(v)
+	fits := len(types) == 0 || is(t) || t == "null" && !str ||
+		t == "number" && integer && (!str || !strings.ContainsAny(text, ".eE"))
+	if err != nil {
+		fits = !str
+	}
+	if !fits {
+		return raw
 	}
 
 	if err != nil {
