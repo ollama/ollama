@@ -699,6 +699,24 @@ func TestQwenToolCallValueParsing(t *testing.T) {
 			want:      123000, // Will be int since it has no decimal part
 		},
 		{
+			desc:      "large whole number stays exact",
+			paramType: api.PropertyType{"number"},
+			raw:       "9007199254740993",
+			want:      int64(9007199254740993),
+		},
+		{
+			desc:      "whole number beyond int64",
+			paramType: api.PropertyType{"number"},
+			raw:       "1e20",
+			want:      1e20,
+		},
+		{
+			desc:      "negative whole number beyond int64",
+			paramType: api.PropertyType{"string", "number"},
+			raw:       "-18446744073709551616",
+			want:      -18446744073709551616.0,
+		},
+		{
 			desc:      "scientific notation negative",
 			paramType: api.PropertyType{"number"},
 			raw:       "1.5e-3",
@@ -1334,5 +1352,27 @@ func TestOverlapFunction(t *testing.T) {
 				t.Errorf("overlap(%q, %q) = %d, want %d", tc.s, tc.delim, got, tc.want)
 			}
 		})
+	}
+}
+
+// JSON has no NaN or infinity, so returning one empties the whole response.
+func TestNonFiniteArgumentsStayText(t *testing.T) {
+	for name, parse := range map[string]func(string) any{
+		"typed":         func(s string) any { return parseTypedToolValue(s, api.PropertyType{"number"}) },
+		"functiongemma": func(s string) any { return (&FunctionGemmaParser{}).parseValue(s) },
+		"lfm2": func(s string) any {
+			v, _ := parsePythonLiteral(s)
+			return v
+		},
+		"olmo3": func(s string) any {
+			v, _ := parseOlmo3Value(s)
+			return v
+		},
+	} {
+		for _, value := range []string{"NaN", "nan", "Infinity", "-inf", "1e400"} {
+			if got := parse(value); got != value {
+				t.Errorf("%s: %s became %v (%T)", name, value, got, got)
+			}
+		}
 	}
 }

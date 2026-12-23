@@ -216,6 +216,8 @@ func TestGlimmerParserDeclaredNumbers(t *testing.T) {
 		{".5", api.PropertyType{"number"}, "0.5"},
 		{"+7", api.PropertyType{"number"}, "7"},
 		{"1e400", api.PropertyType{"number"}, `"1e400"`},
+		{"NaN", api.PropertyType{"number"}, `"NaN"`},
+		{"-Infinity", api.PropertyType{"number"}, `"-Infinity"`},
 		{"true", api.PropertyType{"boolean", "number"}, "true"},
 		{"null", api.PropertyType{"number"}, "null"},
 		{"many", api.PropertyType{"number"}, `"many"`},
