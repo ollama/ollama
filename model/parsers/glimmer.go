@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -828,14 +829,16 @@ func (p *GlimmerParser) parseATEM(body string, scan *glimmerScan) (string, api.T
 	return name, args, nil
 }
 
-// Keep JSON numbers exact in schema-free arguments and inside declared
-// containers. Scalar coercion (including JSON-looking strings) is unchanged.
+// Keep JSON numbers exact, where parseTypedToolValue would round large ones.
+// Other scalar coercion (including JSON-looking strings) is unchanged.
 func glimmerToolValue(value string, types api.PropertyType, declared bool) any {
 	if declared {
 		s := strings.TrimLeft(value, " \t\r\n")
 		array := strings.HasPrefix(s, "[") && slices.Contains(types, "array")
 		object := strings.HasPrefix(s, "{") && slices.Contains(types, "object")
-		if !array && !object {
+		_, err := strconv.ParseFloat(value, 64)
+		number := err == nil && json.Valid([]byte(value)) && slices.Contains(types, "number")
+		if !array && !object && !number {
 			return parseTypedToolValue(value, types)
 		}
 	}

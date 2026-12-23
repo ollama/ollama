@@ -197,6 +197,46 @@ func TestGlimmerParserDeclaredNestedNumbers(t *testing.T) {
 	})
 }
 
+func TestGlimmerParserDeclaredNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		types api.PropertyType
+		want  string
+	}{
+		{"9007199254740993", api.PropertyType{"number"}, "9007199254740993"},
+		{"18446744073709551615", api.PropertyType{"number"}, "18446744073709551615"},
+		{"-1e20", api.PropertyType{"number"}, "-1e20"},
+		{"0.12345678901234567891", api.PropertyType{"number"}, "0.12345678901234567891"},
+		{"5.0", api.PropertyType{"number"}, "5.0"},
+		{"9007199254740993", api.PropertyType{"string", "number"}, "9007199254740993"},
+		{"9007199254740993.5", api.PropertyType{"integer", "number"}, "9007199254740993.5"},
+		{"42", api.PropertyType{"integer"}, "42"},
+		{"9007199254740993", api.PropertyType{"string"}, `"9007199254740993"`},
+		// These aren't numbers in JSON, or don't fit in a float64.
+		{".5", api.PropertyType{"number"}, "0.5"},
+		{"+7", api.PropertyType{"number"}, "7"},
+		{"1e400", api.PropertyType{"number"}, `"1e400"`},
+		{"true", api.PropertyType{"boolean", "number"}, "true"},
+		{"null", api.PropertyType{"number"}, "null"},
+		{"many", api.PropertyType{"number"}, `"many"`},
+	} {
+		tool := glimmerTestTool("lookup", map[string]api.ToolProperty{"n": {Type: tc.types}})
+		p := &GlimmerParser{}
+		p.Init([]api.Tool{tool}, nil, nil)
+		_, _, calls, err := p.Add(" to=lookup"+glimmerMessageTag+glimmerTestATEM("lookup", `<atem:parameter name="n">`+tc.value+glimmerATEMParamClose), true)
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("%s: calls=%v err=%v", tc.value, calls, err)
+		}
+		got, err := json.Marshal(calls[0].Function.Arguments)
+		if want := `{"n":` + tc.want + `}`; err != nil || string(got) != want {
+			t.Errorf("%s as %v = %s, want %s (err=%v)", tc.value, tc.types, got, want, err)
+		}
+		if err := json.Unmarshal(got, new(api.ToolCallFunctionArguments)); err != nil {
+			t.Errorf("arguments %s: %v", got, err)
+		}
+	}
+}
+
 func TestGlimmerParserATEMAttributeNames(t *testing.T) {
 	tool := glimmerTestTool("read&write", map[string]api.ToolProperty{
 		`a&"'<>`:  {Type: api.PropertyType{"integer"}},
