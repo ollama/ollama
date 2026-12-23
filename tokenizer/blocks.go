@@ -609,7 +609,7 @@ func (e *encoder) encodeWords(s string, start int, ends []uint32, ids []int32) [
 		}
 		end := int(ends[n])
 		if end-start > maxPieceKey {
-			ids = e.longWord(s[start:], end-start, 0, ids)
+			ids = e.longWord(s[start:], end-start, ids)
 		} else {
 			key, hash := e.tables.key(s[start:], end-start, 0)
 			ids = e.cacheMiss(s[start:end], key, hash, ids)

@@ -322,6 +322,21 @@ func TestCuts(t *testing.T) {
 	}
 }
 
+func TestRepeatedCuts(t *testing.T) {
+	// Every cut in this run makes the next one possible. Starting over after each
+	// cut would take minutes.
+	v := &Vocabulary{}
+	for i := range v.byteIDs {
+		v.byteIDs[i] = int32(i)
+		v.Values = append(v.Values, string([]byte{byte(i)}))
+	}
+	v.Values = append(v.Values, "\xfe\xff\xff\xff\xff\xff")
+	text := strings.Repeat("\xff", 1<<20)
+	if got := pieceTokenizer(v, qwenWords).encodePieces(encodeInput{text: text}, nil); len(got) != len(text) {
+		t.Fatalf("got %d IDs for %d bytes", len(got), len(text))
+	}
+}
+
 func TestAliasedIDs(t *testing.T) {
 	// A second spelling can hide where merges join text. Spellings load in
 	// random order.

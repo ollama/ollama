@@ -242,12 +242,12 @@ func wide(s string) bool {
 }
 
 // longWord cuts a word of 16 bytes or more next to wide characters.
-func (e *encoder) longWord(s string, n int, part uint64, ids []int32) []int32 {
+func (e *encoder) longWord(s string, n int, ids []int32) []int32 {
 	j := e.pieces.joins
 	if j == nil || !wide(s[:n]) {
-		return e.cachedPiece(s[:n], part, ids)
+		return e.cachedPiece(s[:n], 0, ids)
 	}
-	inner := part
+	var inner uint64
 	if e.ignoreMerges {
 		// A token that no merges produce only replaces a whole word.
 		inner = wordPart
@@ -257,7 +257,8 @@ func (e *encoder) longWord(s string, n int, part uint64, ids []int32) []int32 {
 		if !canCut(s[i-1], s[i]) {
 			continue
 		}
-		at := min(max(i-4, 0), len(s)-8)
+		// The text before the last cut no longer matters.
+		at := min(max(i-4, start), len(s)-8)
 		x := binary.LittleEndian.Uint64([]byte(s[at : at+8]))
 		x = x << (8 * max(at-i+4, 0)) >> (8 * max(i-4-at, 0))
 		if j.has(x) == 0 {
@@ -266,7 +267,7 @@ func (e *encoder) longWord(s string, n int, part uint64, ids []int32) []int32 {
 		}
 	}
 	if start == 0 {
-		return e.cachedPiece(s[:n], part, ids)
+		return e.cachedPiece(s[:n], 0, ids)
 	}
 	return e.lookup(s[start:], n-start, inner, ids)
 }
@@ -436,12 +437,15 @@ func (e *encoder) word(s string, n int, ids []int32) []int32 {
 	if n == 1 && s[0] < 128 {
 		return e.appendID(ids, e.vocab.byteIDs[s[0]])
 	}
+	if n > maxPieceKey {
+		return e.longWord(s, n, ids)
+	}
 	return e.lookup(s, n, 0, ids)
 }
 
 func (e *encoder) lookup(s string, n int, part uint64, ids []int32) []int32 {
 	if n > maxPieceKey {
-		return e.longWord(s, n, part, ids)
+		return e.cachedPiece(s[:n], part, ids)
 	}
 	key, hash := e.tables.key(s, n, part)
 	if c := &e.tables.pairs[hash>>(64-pairBits)][0]; c.matches(key) {
