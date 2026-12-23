@@ -2938,7 +2938,8 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx, numParallel int,
 // no KV heads (recurrent layers in hybrid models) store nothing, as do the
 // layers kvCacheLayers rules out. Layers marked in sliding_window_pattern
 // store only the window, and non-causal models (embedding encoders) keep no
-// cache at all.
+// cache at all. Context padding follows partitioned caches, conservatively
+// covering the unified caches used for decision requests.
 func predictKVCache(kv *gguf.Metadata, numCtx, numParallel, numBatch int, mtpDraft bool, cacheType string) uint64 {
 	if !kv.Bool("attention.causal", true) {
 		return 0
@@ -2967,6 +2968,10 @@ func predictKVCache(kv *gguf.Metadata, numCtx, numParallel, numBatch int, mtpDra
 	}
 
 	cells := uint64(max(numCtx, 0))
+	// llama_context pads the total context, then each parallel sequence.
+	sequences := uint64(max(numParallel, 1))
+	cells = (cells + 255) / 256 * 256
+	cells = (cells/sequences + 255) / 256 * 256 * sequences
 	ubatch := uint64(max(llamaServerMaxUbatch, numBatch))
 	swaCells := min(cells, uint64(max(numParallel, 1))*(window+ubatch))
 	swaCells = (swaCells + 255) / 256 * 256

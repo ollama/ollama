@@ -4155,19 +4155,19 @@ func TestPredictKVCache(t *testing.T) {
 		want        uint64
 	}{
 		{
-			// 2 layers * (2 heads * 16 K + 2 heads * 16 V) * 100 cells * 2 bytes
+			// 2 layers * (2 heads * 16 K + 2 heads * 16 V) * 256 padded cells * 2 bytes
 			name: "dense f16", kv: dense, numCtx: 100, numParallel: 1,
-			want: 25600,
+			want: 65536,
 		},
 		{
 			name: "dense q8_0", kv: dense, numCtx: 100, numParallel: 1, cacheType: "q8_0",
-			want: 25600 * 34 / 64,
+			want: 65536 * 34 / 64,
 		},
 		{
 			name:   "head_count_kv defaults to head_count",
 			kv:     with(dense, gguftest.KV{"llama.attention.head_count_kv": nil}),
 			numCtx: 100, numParallel: 1,
-			want: 2 * (4*16 + 4*16) * 100 * 2,
+			want: 2 * (4*16 + 4*16) * 256 * 2,
 		},
 		{
 			name: "key and value length override embedding over heads",
@@ -4176,26 +4176,26 @@ func TestPredictKVCache(t *testing.T) {
 				"llama.attention.value_length": uint32(8),
 			}),
 			numCtx: 100, numParallel: 1, cacheType: "q8_0",
-			want: 2 * (2*32 + 2*8) * 100 * 34 / 32,
+			want: 2 * (2*32 + 2*8) * 256 * 34 / 32,
 		},
 		{
 			name:   "layers without kv heads hold nothing",
 			kv:     with(dense, gguftest.KV{"llama.attention.head_count_kv": []uint32{0, 2}}),
 			numCtx: 100, numParallel: 1, cacheType: "q8_0",
-			want: (2*16 + 2*16) * 100 * 34 / 32,
+			want: (2*16 + 2*16) * 256 * 34 / 32,
 		},
 		{
 			// f16 may run without flash attention, which pads V to the widest layer.
 			name:   "unquantized v pads to the widest layer",
 			kv:     with(dense, gguftest.KV{"llama.attention.head_count_kv": []uint32{1, 4}}),
 			numCtx: 100, numParallel: 1,
-			want: ((1*16 + 4*16) + (4*16 + 4*16)) * 100 * 2,
+			want: ((1*16 + 4*16) + (4*16 + 4*16)) * 256 * 2,
 		},
 		{
 			name:   "quantized v keeps each layer's width",
 			kv:     with(dense, gguftest.KV{"llama.attention.head_count_kv": []uint32{1, 4}}),
 			numCtx: 100, numParallel: 1, cacheType: "q8_0",
-			want: ((1*16 + 1*16) + (4*16 + 4*16)) * 100 * 34 / 32,
+			want: ((1*16 + 1*16) + (4*16 + 4*16)) * 256 * 34 / 32,
 		},
 		{
 			// Sliding layer: window 256 + batch 2048 = 2304 cells.
@@ -4259,6 +4259,40 @@ func TestPredictKVCache(t *testing.T) {
 	}
 }
 
+func TestPredictKVCacheContextPadding(t *testing.T) {
+	kv := loadTestGGUF(t, gguftest.KV{
+		"general.architecture":          "qwen2",
+		"qwen2.block_count":             uint32(28),
+		"qwen2.embedding_length":        uint32(1536),
+		"qwen2.attention.head_count":    uint32(12),
+		"qwen2.attention.head_count_kv": uint32(2),
+	}).KV()
+
+	// CPU llama-server b12808 allocates these buffers for Qwen2.5-Coder 1.5B.
+	cases := []struct {
+		name      string
+		context   int
+		parallel  int
+		cacheType string
+		want      uint64
+	}{
+		{"aligned f16", 2048, 1, "f16", 56 << 20},
+		{"unaligned f16", 2049, 1, "f16", 63 << 20},
+		{"unaligned q8_0", 2049, 1, "q8_0", 35094528},
+		{"unaligned q4_0", 2049, 1, "q4_0", 18579456},
+		{"aligned parallel", 4096, 2, "f16", 112 << 20},
+		{"unaligned parallel", 4098, 2, "f16", 126 << 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := predictKVCache(kv, tc.context, tc.parallel, 0, false, tc.cacheType)
+			if got != tc.want {
+				t.Errorf("predictKVCache() = %d, want allocated buffer %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestPredictKVCacheGemma4 checks the estimate against what llama-server
 // allocated for gemma4:31b at 262144 context with a q8_0 cache and -ub 2048,
 // the largest automatic batch: 10880 MiB for the 10 full layers plus 1275 MiB
@@ -4308,9 +4342,9 @@ func TestPredictKVCacheGemma4(t *testing.T) {
 
 // TestPredictKVCacheLayers covers the layers llama.cpp gives no KV cache of
 // their own. Every fixture layer has 2 KV heads of 16 keys and 16 values, so
-// at 100 cells and f16 a layer with a cache holds 12800 bytes.
+// at 256 padded cells and f16 a layer with a cache holds 32768 bytes.
 func TestPredictKVCacheLayers(t *testing.T) {
-	const perLayer = (2*16 + 2*16) * 100 * 2
+	const perLayer = (2*16 + 2*16) * 256 * 2
 
 	model := func(arch string, layers uint32, extra gguftest.KV) gguftest.KV {
 		kv := gguftest.KV{
@@ -4412,7 +4446,7 @@ func TestPredictKVCacheLayers(t *testing.T) {
 				"attention.key_length_mla":   uint32(8),
 				"attention.value_length_mla": uint32(8),
 			}),
-			want: 2 * (2 * 16) * 100 * 2,
+			want: 2 * (2 * 16) * 256 * 2,
 		},
 		{
 			name: "mla keys keep V on architectures with an indexer cache",
