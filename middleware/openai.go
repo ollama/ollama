@@ -18,6 +18,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/orderedmap"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/openai"
 )
 
@@ -152,6 +153,16 @@ func decodeChatResponse(data []byte) (api.ChatResponse, string, error) {
 	}
 	chunk.ChatResponse.Message = msg
 	return chunk.ChatResponse, chunk.Error, nil
+}
+
+// KeepArgumentNumbers keeps the numbers in decoded tool calls as they were
+// written, since encoding the messages again would round them.
+func KeepArgumentNumbers(messages ...api.Message) {
+	for _, message := range messages {
+		for i := range message.ToolCalls {
+			toolargs.KeepNumbers(&message.ToolCalls[i].Function.Arguments)
+		}
+	}
 }
 
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
@@ -556,6 +567,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
@@ -1345,6 +1357,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		// Pass streaming preference to the underlying chat request
 		chatReq.Stream = &streamRequested
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
