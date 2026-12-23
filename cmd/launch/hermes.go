@@ -337,16 +337,33 @@ func (h *Hermes) RequiresInteractiveOnboarding() bool {
 }
 
 func (h *Hermes) RefreshRuntimeAfterConfigure() error {
-	running, err := h.gatewayRunning()
+	bin, err := h.binary()
 	if err != nil {
 		return fmt.Errorf("check Hermes gateway status: %w", err)
 	}
-	if !running {
+	out, err := hermesCommand(bin, "gateway", "status").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("check Hermes gateway status: %w", err)
+	}
+	status := string(out)
+	if !hermesGatewayStatusRunning(status) {
 		return nil
 	}
 
+	args := []string{"gateway", "restart"}
+	if strings.Contains(strings.ToLower(status), "gateway is running (pid:") {
+		// Without a service manager, a plain restart turns this command into
+		// the foreground gateway and launch never reaches the chat.
+		help, err := hermesCommand(bin, "gateway", "restart", "--help").CombinedOutput()
+		if err != nil || !slices.Contains(strings.Fields(string(help)), "--detach") {
+			fmt.Fprintln(os.Stderr, "Could not confirm Hermes supports a detached restart. Restart the gateway manually to apply the new settings.")
+			return nil
+		}
+		args = append(args, "--detach")
+	}
+
 	fmt.Fprintf(os.Stderr, "%sRefreshing Hermes messaging gateway...%s\n", ansiGray, ansiReset)
-	if err := h.restartGateway(); err != nil {
+	if err := hermesAttachedCommand(bin, args...).Run(); err != nil {
 		return fmt.Errorf("restart Hermes gateway: %w", err)
 	}
 	fmt.Fprintln(os.Stderr)
@@ -602,31 +619,6 @@ func (h *Hermes) gatewayEnvVars() (map[string]string, error) {
 	}
 
 	return envVars, nil
-}
-
-func (h *Hermes) gatewayRunning() (bool, error) {
-	status, err := h.gatewayStatusOutput()
-	if err != nil {
-		return false, err
-	}
-	return hermesGatewayStatusRunning(status), nil
-}
-
-func (h *Hermes) gatewayStatusOutput() (string, error) {
-	bin, err := h.binary()
-	if err != nil {
-		return "", err
-	}
-	out, err := hermesCommand(bin, "gateway", "status").CombinedOutput()
-	return string(out), err
-}
-
-func (h *Hermes) restartGateway() error {
-	bin, err := h.binary()
-	if err != nil {
-		return err
-	}
-	return hermesAttachedCommand(bin, "gateway", "restart").Run()
 }
 
 func hermesGatewayStatusRunning(output string) bool {
