@@ -119,7 +119,7 @@ func TestTaskShellOutputAcrossTurns(t *testing.T) {
 	}
 	defer s.outputs.Close()
 	s.setMode("auto")
-	for _, reset := range []string{"/clear", "/load other:cloud"} {
+	for _, reset := range []string{"/clear", "/load log"} {
 		if _, err := executeTask(t.Context(), &s, "inspect build"); err != nil {
 			t.Fatal(err)
 		}
@@ -165,6 +165,11 @@ func TestTaskShellOutputAcrossTurns(t *testing.T) {
 		encoded, _ := json.Marshal(path)
 		if !strings.Contains(review.Messages[0].Content, string(encoded)) || strings.Contains(review.Messages[0].Content, "missing assertion") {
 			t.Fatalf("reviewer should get the log path without log contents: %s", review.Messages[0].Content)
+		}
+		if reset == "/load log" {
+			if _, err := executeTask(t.Context(), &s, "/save log"); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err := executeTask(t.Context(), &s, reset); err != nil {
 			t.Fatal(err)
@@ -224,15 +229,23 @@ func TestTaskSaveJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, err := executeTask(t.Context(), &s, "/save chat.json")
-	if err != nil || !strings.Contains(reply.Text, "chat.json") {
-		t.Fatalf("export: %q, %v", reply.Text, err)
+	for _, tc := range []struct{ command, filename string }{
+		{"/save", "chat.json"},
+		{"/save notes", "notes.json"},
+		{"/save project.v1", "project.v1.json"},
+		{"/save log.json", "log.json"},
+		{"/save trace.json.json", "trace.json"},
+	} {
+		reply, err := executeTask(t.Context(), &s, tc.command)
+		if err != nil || reply.Text != "Saved "+tc.filename {
+			t.Fatalf("%s: %q, %v", tc.command, reply.Text, err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, tc.filename))
+		if err != nil || strings.TrimSpace(string(data)) != string(want) {
+			t.Fatalf("%s differs from /prompt: %v\n%s", tc.filename, err, data)
+		}
 	}
 	path := filepath.Join(dir, "chat.json")
-	data, err := os.ReadFile(path)
-	if err != nil || strings.TrimSpace(string(data)) != string(want) {
-		t.Fatalf("export differs from /prompt: %v\n%s", err, data)
-	}
 	if info, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("expected a private file: %v, %v", info, err)
 	}
@@ -240,7 +253,7 @@ func TestTaskSaveJSON(t *testing.T) {
 	if _, err := executeTask(t.Context(), &s, "/save chat.json"); err == nil {
 		t.Fatal("overwrote existing file")
 	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {
+	if got, err := os.ReadFile(path); err != nil || strings.TrimSpace(string(got)) != string(want) {
 		t.Fatal("failed save changed existing file")
 	}
 	if _, err := executeTask(t.Context(), &s, "/save private.JSON"); err != nil {
@@ -250,7 +263,7 @@ func TestTaskSaveJSON(t *testing.T) {
 	if err != nil || strings.Contains(string(private), "PRIVATE-THINKING") || s.conversation.prompt[1].Thinking != "PRIVATE-THINKING" {
 		t.Fatalf("suppressed thinking leaked or history changed: %v", err)
 	}
-	for _, name := range []string{"../outside.json", "nested/file.json", `..\outside.json`, ".json", "extra arg.json", filepath.Join(dir, "absolute.json")} {
+	for _, name := range []string{"../outside", "nested/file.json", `..\outside.json`, ".", "..", ".json", ".json.json", "extra arg", filepath.Join(dir, "absolute.json")} {
 		if _, err := executeTask(t.Context(), &s, "/save "+name); err == nil {
 			t.Errorf("accepted %q", name)
 		}
@@ -269,13 +282,113 @@ func TestTaskSaveJSON(t *testing.T) {
 	}
 }
 
+func TestTaskLoadJSON(t *testing.T) {
+	dir := t.TempDir()
+	requests := make(chan api.ChatRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var req api.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		requests <- req
+		json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "ok"}})
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	s := taskSession{
+		dir: dir, client: api.NewClient(base, server.Client()), systemOff: true, override: "checker",
+		info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}},
+		opts: runOptions{Model: "current", MultiModal: true, System: "Current instructions", Options: map[string]any{"temperature": 0.2}},
+	}
+	s.setMode("auto")
+	s.conversation.load([]api.Message{{Role: "user", Content: "replace me"}})
+	const saved = `{"model":"other:cloud","options":{"temperature":0.9},"think":true,"messages":[
+		{"role":"system","content":"old instructions"},
+		{"role":"user","content":"look","images":["AQID"]},
+		{"role":"assistant","tool_calls":[{"id":"1","function":{"name":"read","arguments":{"path":"file"}}}]},
+		{"role":"tool","tool_name":"read","tool_call_id":"1","content":"result"},
+		{"role":"assistant","content":"answer","thinking":"thought"}]}`
+	for _, name := range []string{"chat.json", "notes.json"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(saved), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, cmd := range []string{"/load notes", "/load notes.json", "/load notes.json.json", "/load"} {
+		s.approvals.GrantScopes([]string{"previous chat"})
+		reply, err := executeTask(t.Context(), &s, cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loaded, ok := reply.Action.(chatui.Load)
+		if !ok || len(loaded) != 4 || loaded[0].Content != "look" || loaded[3].Content != "answer" {
+			t.Fatalf("%s: %+v", cmd, reply.Result)
+		}
+		if s.approvals.Mode() != agent.ApprovalModeAuto || s.reviewer() != "checker" || s.approvals.Allows("previous chat") {
+			t.Fatalf("%s changed mode or reviewer, or kept a previous chat grant", cmd)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatal("loading a chat sent a model request")
+	}
+	if _, err := executeTask(t.Context(), &s, "continue"); err != nil {
+		t.Fatal(err)
+	}
+	req := <-requests
+	msg := req.Messages
+	if req.Model != "current" || req.Think != nil || req.Options["temperature"] != 0.2 ||
+		len(msg) != 6 || msg[0].Content != "Current instructions" || msg[1].Content != "look" || len(msg[1].Images) != 1 ||
+		len(msg[2].ToolCalls) != 1 || msg[2].ToolCalls[0].ID != "1" || msg[3].ToolCallID != "1" || msg[3].Content != "result" ||
+		msg[4].Thinking != "thought" || msg[5].Content != "continue" {
+		t.Fatalf("unexpected request after /load: %+v", req)
+	}
+}
+
+func TestTaskLoadFailureKeepsConversation(t *testing.T) {
+	dir := t.TempDir()
+	s := taskSession{dir: dir, info: &api.ShowResponse{}, opts: runOptions{Model: "active"}}
+	s.conversation.load([]api.Message{{Role: "user", Content: "keep me"}})
+	s.approvals.GrantScopes([]string{"grant"})
+	for name, data := range map[string]string{
+		"broken": "{", "empty": `{"messages":[]}`, "system": `{"messages":[{"role":"system","content":"replace"}]}`,
+		"invalid": `{"messages":[{"role":"user","content":"hi"},{"role":"unknown"}]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "folder.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"broken", "empty", "system", "invalid", "missing", "folder", ".json", "extra arg", "../outside", "nested/file", `..\outside`}
+	if runtime.GOOS != "windows" {
+		target := filepath.Join(t.TempDir(), "outside.json")
+		if err := os.WriteFile(target, []byte(`{"messages":[{"role":"user","content":"outside"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, "link.json")); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, "link", target)
+	}
+	for _, name := range names {
+		reply, err := executeTask(t.Context(), &s, "/load "+name)
+		if err == nil || reply.Action != nil || len(s.conversation.prompt) != 1 || s.conversation.prompt[0].Content != "keep me" || !s.approvals.Allows("grant") {
+			t.Fatalf("failed /load %s: %+v, %v", name, reply.Result, err)
+		}
+	}
+}
+
 func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
 	t.Setenv("OLLAMA_SKILLS", filepath.Join(dir, "skills"))
 	info := api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}, Messages: []api.Message{{Role: "user", Content: "original"}}}
 	prompts := make(chan api.ChatRequest, 5)
-	saves := make(chan api.CreateRequest, 5)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/ps":
@@ -289,13 +402,6 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 			}
 			prompts <- req
 			json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "ok"}})
-		case "/api/create":
-			var req api.CreateRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Error(err)
-			}
-			saves <- req
-			json.NewEncoder(w).Encode(api.ProgressResponse{Status: "success"})
 		default:
 			t.Errorf("unexpected request to %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -378,19 +484,9 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 		}) || strings.Contains(string(data), longRequest) {
 		t.Fatalf("expected current compacted request: %v\n%s", err, data)
 	}
-	execute("/save saved")
-	if saved := <-saves; len(saved.Messages) != 5 || saved.Messages[0].Content != "original" || saved.Messages[1].Content != longRequest || saved.Messages[3].Content != "continue" {
-		t.Fatalf("save includes prompt or missing messages: %+v", saved.Messages)
-	}
 	execute("/clear")
-	if _, err := executeTask(ctx, &session, "/save empty.json"); err == nil {
-		t.Fatal("exported an empty conversation")
-	}
-	if _, err := executeTask(ctx, &session, "/save blank"); err == nil || err.Error() != "no conversation to save" {
+	if _, err := executeTask(ctx, &session, "/save"); err == nil || err.Error() != "no conversation to save" {
 		t.Fatalf("/save after /clear: %v", err)
-	}
-	if len(saves) != 0 {
-		t.Fatal("/save on an empty conversation issued a create request")
 	}
 	execute("fresh start")
 	req = <-prompts
@@ -398,12 +494,21 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 		t.Fatalf("the CLI sent unexpected history after /clear: %+v", req.Messages)
 	}
 	execute("/save fresh")
-	if saved := <-saves; len(saved.Messages) != 2 || saved.Messages[0].Content != "fresh start" || saved.Messages[1].Content != "ok" {
-		t.Fatalf("saved conversation after /clear: %+v", saved.Messages)
+	data, err = os.ReadFile(filepath.Join(dir, "fresh.json"))
+	if err != nil || json.Unmarshal(data, &exported) != nil || len(exported.Messages) != 3 ||
+		exported.Messages[1].Content != "fresh start" || exported.Messages[2].Content != "ok" {
+		t.Fatalf("saved conversation after /clear: %v\n%s", err, data)
 	}
-	execute("/load saved")
-	if len(session.conversation.prompt) != 1 || session.conversation.prompt[0].Content != "original" {
-		t.Fatal("load did not reset messages")
+	execute("/load compact")
+	if !slices.ContainsFunc(session.conversation.prompt, func(m api.Message) bool {
+		_, ok := agent.CompactionSummaryContent(m)
+		return ok
+	}) {
+		t.Fatal("load lost the compaction summary")
+	}
+	execute("/load fresh")
+	if len(session.conversation.prompt) != 2 || session.conversation.prompt[0].Content != "fresh start" {
+		t.Fatal("load did not replace the previous messages")
 	}
 	execute("/set parameter temperature 0.3")
 	execute("/set format json")
@@ -827,6 +932,7 @@ func TestTaskModelSystemAndThinking(t *testing.T) {
 	}
 	execute("before")
 	<-requests
+	execute("/save")
 	execute("/model writer:cloud")
 	send("default writer:cloud", "before", 4, "none")
 	execute("/model second")
@@ -838,8 +944,8 @@ func TestTaskModelSystemAndThinking(t *testing.T) {
 	execute("/model writer:cloud")
 	send("", "before", 10, "")
 	send("", "before", 12, "")
-	execute("/load saved")
-	send("default saved", "saved saved", 3, "")
+	execute("/load")
+	send("", "before", 4, "")
 }
 
 func TestIncompleteCompactPreservesNextTurn(t *testing.T) {
@@ -889,7 +995,7 @@ func TestIncompleteCompactPreservesNextTurn(t *testing.T) {
 func TestTaskRemoteManifestLookup(t *testing.T) {
 	const alias = "my-chat:latest"
 	inv := modelInventory{list: &api.ListResponse{Models: []api.ListModelResponse{{Name: alias, RemoteHost: "https://ollama.com"}, {Name: "my-chat:cloud"}}}}
-	items, err := inv.items("/load", true)
+	items, err := inv.items(true)
 	if err != nil || len(items) != 2 || items[0].Value != alias || items[0].Name == items[1].Name {
 		t.Fatalf("items: %+v, %v", items, err)
 	}
@@ -914,15 +1020,15 @@ func TestTaskRemoteManifestLookup(t *testing.T) {
 	defer server.Close()
 	u, _ := url.Parse(server.URL)
 	s := taskSession{client: api.NewClient(u, server.Client()), cloudEnabled: true}
-	if _, err := s.commandModel(t.Context(), "/load", items[0].Value); err != nil || s.opts.Model != alias || len(s.conversation.prompt) != 1 {
-		t.Fatalf("loaded %q, %v", s.opts.Model, err)
+	if _, err := s.commandModel(t.Context(), "/model", items[0].Value); err != nil || s.opts.Model != alias || len(s.conversation.prompt) != 0 {
+		t.Fatalf("switched to %q, %v", s.opts.Model, err)
 	}
 	if err := s.setReviewer(t.Context(), alias); err != nil || !s.cloudReviewer() {
 		t.Fatalf("reviewer %q, %v", s.reviewer(), err)
 	}
 	inv.expires = time.Now().Add(modelInventoryTTL)
 	s.replaceInventory(inv)
-	if p, err := s.modelPicker("/load"); err != nil || p.Current != items[0].Name {
+	if p, err := s.modelPicker("/model"); err != nil || p.Current != items[0].Name {
 		t.Errorf("current model %q, %v", p.Current, err)
 	}
 	if p, err := s.reviewerPicker("/reviewer model"); err != nil || p.Current != items[0].Name {
@@ -996,7 +1102,7 @@ func TestTaskSwitchToTextModelPreservesAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 	req, err := s.promptRequest()
-	if err != nil || len(req.Messages[1].Images) != 1 || req.Messages[1].Content != "Earlier question" || len(s.conversation.saved[0].Images) != 1 {
+	if err != nil || len(req.Messages[1].Images) != 1 || req.Messages[1].Content != "Earlier question" {
 		t.Fatalf("lost original attachment on return to vision: %v", err)
 	}
 }

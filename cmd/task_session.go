@@ -352,8 +352,7 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	applyShowResponseToRunOptions(&t.opts, info)
 	if load {
 		t.outputs.Clear()
-		// The server also prepends Modelfile MESSAGE entries, including /save history.
-		// They can appear twice after /load and reappear after /clear or /compact.
+		// The server also prepends Modelfile MESSAGE entries on each request.
 		t.conversation.load(info.Messages)
 		t.systemSet = false
 	}
@@ -652,30 +651,15 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 		s.ReportRequest = reporter.ReportRequest
 	}
 	options.SkillName = skill
-	user := api.Message{Role: "user", Content: in.Text, Images: in.Images}
-	options.NewMessages = []api.Message{user}
-	var answer strings.Builder
-	separate := false
-	s.EventSinks = []agent.EventSink{sink, agent.EventSinkFunc(func(e agent.Event) error {
-		switch data := e.Payload.(type) {
-		case *agent.VerificationStarted:
-			separate = answer.Len() > 0
-		case *agent.MessageDelta:
-			if separate {
-				answer.WriteString("\n\n")
-				separate = false
-			}
-			answer.WriteString(data.Content)
-		}
-		return nil
-	})}
+	options.NewMessages = []api.Message{{Role: "user", Content: in.Text, Images: in.Images}}
+	s.EventSinks = []agent.EventSink{sink}
 	s.ApprovalPrompter = taskApproval{session: t, next: human}
 	result, err := s.Run(ctx, options)
 	if result != nil {
 		if t.systemSet && options.SystemPrompt == "" && len(result.Messages) > 0 && result.Messages[0].Role == "system" && result.Messages[0].Content == "" {
 			result.Messages = result.Messages[1:]
 		}
-		t.conversation.applyTurn(result, user, answer.String())
+		t.conversation.prompt = result.Messages
 		if result.Status == agent.RunStatusDenied {
 			return errors.New("tool execution denied")
 		}

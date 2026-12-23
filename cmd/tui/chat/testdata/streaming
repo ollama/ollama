@@ -90,6 +90,9 @@ class Model(BaseHTTPRequestHandler):
                   "model_info": {"writer.context_length": 1048576}})
         elif self.path == "/api/embed":
             send({"model": "fixture-embedding", "embeddings": [[0.25, 0.5]]})
+        elif self.path == "/api/create":
+            self.server.creates.append(body)
+            send({"status": "success"})
         elif self.path == "/api/me":
             if self.server.hold_startup:
                 account_started.set()
@@ -172,6 +175,8 @@ class Model(BaseHTTPRequestHandler):
                     ]}})
                 return
             self.server.efforts[prompt] = body.get("think", THINK_OMITTED)
+            if prompt in ("Continue restored chat", "Continue plain export"):
+                self.server.restored[prompt] = body
 
             def delta(**fields):
                 return json.dumps({"model": MODEL, "message": {"role": "assistant", **fields}}).encode() + b"\n"
@@ -292,7 +297,9 @@ class Model(BaseHTTPRequestHandler):
 
 def run(server, root, binary, screens, compaction_only):
     server.tags_requests = 0
+    server.creates = []
     server.efforts = {}
+    server.restored = {}
     server.suggestions = []
     server.local_context = 0
     server.hold_startup = False
@@ -768,10 +775,16 @@ def run(server, root, binary, screens, compaction_only):
         send("Use the model default")
         screen("48-auto-effort", "Finished Use the model default", "Message Ollama")
         assert server.efforts["Use the model default"] is THINK_OMITTED
+        send("/save draft")
+        screen("48-save", "Saved draft.json", "Message Ollama")
         send("/clear")
         screen("48-clear", "Message Ollama", "shift+tab permissions", absent=("Finished Explain how",))
-        send("/load suggest-local-saved")
-        screen("48-load", "Loaded suggest-local-saved", "Message Ollama")
+        send("/load draft.json")
+        screen("48-load", "Loaded draft.json", "Message Ollama")
+        (project / "draft.json").unlink()
+        tm("send-keys", "PageUp")
+        screen("48-history", "Finished Use the model default", "ctrl+o tools")
+        tm("send-keys", "Escape")
         send("/model suggest-local")
         screen("48-switch", "Switched to suggest-local", "Message Ollama")
         send("Second local message")
@@ -925,8 +938,8 @@ def run(server, root, binary, screens, compaction_only):
         screen("50-reload-small", "│ keep my draft", "·  ask  ·", "of 64K", absent=("auto (fixture-local-review)",))
         tm("send-keys", "C-u")
         server.local_context = 4096
-        send("/load fixture-local-review")
-        screen("50-loaded-small", "Loaded fixture-local-review", "·  ask  ·", "of 4K")
+        send("/model fixture-local-review")
+        screen("50-loaded-small", "Switched to fixture-local-review", "·  ask  ·", "of 4K")
         send("Grow the window")
         screen("50-reload-large", "Finished Grow the window", "auto (fixture-local-review)", "of 128K")
 
@@ -1019,9 +1032,12 @@ def run(server, root, binary, screens, compaction_only):
         send("/system off")
         screen("54-toggle-blocked", "│ /system off", "after this response", "esc stop")
         tm("send-keys", "C-u")
-        send("/save trace.json")
-        screen("54-save-blocked", "│ /save trace.json", "after this response", "esc stop")
+        send("/save trace")
+        screen("54-save-blocked", "│ /save trace", "after this response", "esc stop")
         assert not (project / "trace.json").exists()
+        tm("send-keys", "C-u")
+        send("/load trace")
+        screen("54-load-blocked", "│ /load trace", "after this response", "esc stop")
         tm("send-keys", "C-u")
         send("/system")
         screen("54-system", "System prompt", "Use the instructions from launch.", "enter/esc close", editor=False,
@@ -1052,7 +1068,7 @@ def run(server, root, binary, screens, compaction_only):
         send("/system")
         screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
         tm("send-keys", "Escape")
-        send("/save trace.json")
+        send("/save trace")
         screen("54-saved", "Saved trace.json", "shift+tab permissions")
         raw = (project / "trace.json").read_text()
         saved = json.loads(raw)
@@ -1062,6 +1078,17 @@ def run(server, root, binary, screens, compaction_only):
         assert user["content"] == "Inspect the active request"
         assert result["tool_call_id"] == call["tool_calls"][0]["id"] and "preview-ok" in result["content"]
         assert answer["content"] == "Received the tool result. Done inspecting."
+        send("/clear")
+        screen("54-clear", "Message Ollama", absent=("Done inspecting.",))
+        send("/load trace")
+        screen("54-loaded", "Loaded trace.json", "·  ask", "shift+tab permissions")
+        tm("send-keys", "C-o")
+        screen("54-loaded-tools", "Tool output", "$ printf preview-ok", editor=False, absent=("PRIVATE-REASONING",))
+        tm("send-keys", "Escape")
+        send("Continue restored chat")
+        screen("54-continued", "Finished Continue restored chat", "shift+tab permissions")
+        restored = server.restored["Continue restored chat"]
+        assert restored["model"] == MODEL and restored["messages"][1:-1] == saved["messages"][1:]
 
         check_compaction()
         for i in range(5):
@@ -1096,6 +1123,20 @@ def run(server, root, binary, screens, compaction_only):
         screen("57-default-ready", "Send a message", editor=False, absent=("shift+tab permissions",))
         send("Check default chat")
         screen("57-default-answer", "Finished Check default chat", "Send a message", editor=False)
+        send("/save")
+        screen("57-default-usage", "/save <modelname>", "/save <file>.json", editor=False)
+        assert not (project / "chat.json").exists()
+        send("/save example")
+        screen("57-default-model", "Created new model 'example'", editor=False)
+        created, = server.creates
+        assert created["model"] == "example" and created["from"] == "suggest-local"
+        assert [m["content"] for m in created["messages"]] == ["Check default chat", "Finished Check default chat"]
+        assert not (project / "example.json").exists()
+        send("/save example.json")
+        screen("57-default-export", "Saved example.json", editor=False)
+        assert json.loads((project / "example.json").read_text())["messages"] == created["messages"]
+        send("/load suggest-local-saved")
+        screen("57-default-load", "Loading model 'suggest-local-saved'", editor=False)
         assert len(server.suggestions) == before
         assert server.efforts["Check default chat"] is True
 
@@ -1103,9 +1144,13 @@ def run(server, root, binary, screens, compaction_only):
         screen("57-plain-ready", "Restored user message", "Send a message", editor=False)
         send("Check a plain chat")
         screen("57-plain-answer", "Finished Check a plain chat", "Send a message", editor=False)
-        send("/save plain.json")
+        send("/save")
+        screen("57-plain-default", "Saved chat.json", editor=False)
+        send("/save plain.json.json")
         screen("57-plain-saved", "Saved plain.json", editor=False)
         plain = json.loads((project / "plain.json").read_text())
+        assert json.loads((project / "chat.json").read_text()) == plain
+        assert len(server.creates) == 1
         assert plain["model"] == "suggest-local-saved" and plain["keep_alive"]
         assert [m["content"] for m in plain["messages"]] == [
             "Restored user message", "Check a plain chat", "Finished Check a plain chat"
@@ -1115,6 +1160,14 @@ def run(server, root, binary, screens, compaction_only):
         send("/save empty.json")
         screen("57-plain-empty", "no conversation to save", editor=False)
         assert not (project / "empty.json").exists()
+        send("/load")
+        screen("57-plain-load", "Loaded chat.json", editor=False)
+        send("/load example")
+        screen("57-plain-named", "Loaded example.json", editor=False)
+        send("Continue plain export")
+        screen("57-plain-continued", "Finished Continue plain export", editor=False)
+        restored = server.restored["Continue plain export"]
+        assert restored["model"] == "suggest-local-saved" and restored["messages"][:-1] == created["messages"]
 
         tm("new-window", "-c", str(project), shlex.join(agent_run))
         screen("58-picker", "Select model to run", "editor", editor=False)

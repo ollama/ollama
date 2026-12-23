@@ -120,7 +120,7 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
 		t.refreshModels(nil)
 	}
 	cloud := t.cloudEnabled
-	items, err := t.inventory.items(cmd, cloud)
+	items, err := t.inventory.items(cloud)
 	picker := chatui.Picker{Command: cmd, Title: "Select a model", Current: agent.InteractiveModelID(t.opts.Model, false), Items: items}
 	if p := t.modelRefresh; p != nil {
 		picker.RefreshItems = func() ([]tui.SelectItem, error) {
@@ -131,7 +131,7 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
 				}
 				return nil, p.err
 			}
-			return p.inventory.items(cmd, cloud)
+			return p.inventory.items(cloud)
 		}
 	} else if err != nil {
 		return chatui.Picker{}, err
@@ -139,7 +139,7 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
 	return picker, nil
 }
 
-func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem, error) {
+func (inv modelInventory) items(cloudEnabled bool) ([]tui.SelectItem, error) {
 	var items []tui.SelectItem
 	seen := map[string]bool{}
 	add := func(name, desc string, cloud bool) {
@@ -163,7 +163,7 @@ func (inv modelInventory) items(cmd string, cloudEnabled bool) ([]tui.SelectItem
 			add(m.Name, m.Details.ParameterSize, m.RemoteHost != "" || m.RemoteModel != "" || modelref.HasExplicitCloudSource(m.Name))
 		}
 	}
-	if cloudEnabled && cmd != "/load" {
+	if cloudEnabled {
 		for _, m := range inv.recommendations {
 			if modelref.HasExplicitCloudSource(m.Model) {
 				add(m.Model, m.Description, true)
