@@ -173,6 +173,26 @@ func glimmerCheckATEMCall(t *testing.T, p Parser, tools []api.Tool, input, name 
 	}
 }
 
+func TestGlimmerParserDeclaredNestedNumbers(t *testing.T) {
+	tool := glimmerTestTool("lookup", map[string]api.ToolProperty{
+		"config": {Type: api.PropertyType{"object"}},
+		"items":  {AnyOf: []api.ToolProperty{{Type: api.PropertyType{"array"}}, {Type: api.PropertyType{"string"}}}},
+		"text":   {Type: api.PropertyType{"string"}},
+		"bad":    {Type: api.PropertyType{"object"}},
+	})
+	input := " to=lookup" + glimmerMessageTag + glimmerTestATEM("lookup", `<atem:parameter name="config"> {"ids":[9007199254740993]} </atem:parameter>
+<atem:parameter name="items">[{"id":9007199254740993},1e400]</atem:parameter>
+<atem:parameter name="text">[9007199254740993]</atem:parameter>
+<atem:parameter name="bad">{"id":1}]</atem:parameter>`)
+	id := json.Number("9007199254740993")
+	glimmerCheckATEMCall(t, &GlimmerParser{}, []api.Tool{tool}, input, "lookup", map[string]any{
+		"config": map[string]any{"ids": []any{id}},
+		"items":  []any{map[string]any{"id": id}, json.Number("1e400")},
+		"text":   "[9007199254740993]",
+		"bad":    `{"id":1}]`,
+	})
+}
+
 func TestGlimmerParserATEMAttributeNames(t *testing.T) {
 	tool := glimmerTestTool("read&write", map[string]api.ToolProperty{
 		`a&"'<>`:  {Type: api.PropertyType{"integer"}},
@@ -501,6 +521,55 @@ func TestGlimmerParserCommentaryTool(t *testing.T) {
 	}
 }
 
+func TestGlimmerParserCommentarySpacing(t *testing.T) {
+	const update = " to=commentary" + glimmerMessageTag
+	const answer = glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag
+	const working = update + "Working." + glimmerEndMessageTag
+	tool := glimmerAssistantHeaderPrefix + " to=lookup" + glimmerMessageTag + glimmerTestATEM("lookup", "")
+	for _, tc := range []struct {
+		name, input, want string
+		calls             int
+	}{
+		{"answer", working + answer + "Done", "Working.\n\nDone", 0},
+		{"empty update", update + " \t" + glimmerEndMessageTag + answer + "Done", "Done", 0},
+		{"empty answer", working + answer, "Working.", 0},
+		{"answer padding", working + answer + "Done \n", "Working.\n\nDone", 0},
+		{"standalone answer", answer + "  Done \n", "  Done \n", 0},
+		{"multiple updates", working + glimmerAssistantHeaderPrefix + update + "Still working." + glimmerEndMessageTag + answer + "Done", "Working.\n\nStill working.\n\nDone", 0},
+		{"padding", update + "  In progress. \n\n" + glimmerEndMessageTag + answer + "  Done", "In progress.\n\nDone", 0},
+		{"tool only", working + tool, "Working.", 1},
+		{"tool then answer", working + tool + glimmerEndMessageTag + answer + "Done", "Working.\n\nDone", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, renderer := range []string{"glimmer", "glimmer-1.5"} {
+				p := ParserForRenderer("glimmer", renderer)
+				input := tc.input + glimmerEndTurnTag
+				for _, step := range []int{1, 4, len(input)} {
+					p.Init([]api.Tool{glimmerTestTool("lookup", nil)}, nil, nil)
+					var content strings.Builder
+					var calls int
+					for i := 0; i < len(input); i += step {
+						end := min(i+step, len(input))
+						text, thinking, got, err := p.Add(input[i:end], end == len(input))
+						if err != nil || thinking != "" {
+							t.Fatalf("%s step %d: thinking=%q err=%v", renderer, step, thinking, err)
+						}
+						content.WriteString(text)
+						calls += len(got)
+					}
+					if content.String() != tc.want || calls != tc.calls {
+						t.Errorf("%s step %d: content=%q calls=%d; want %q and %d", renderer, step, content.String(), calls, tc.want, tc.calls)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestGlimmerParserMessageBoundaries replays constructed messages, not model
+// generations. Some inputs deliberately omit the end-of-message marker or
+// cut a call short. The same content, thinking, calls and errors must result
+// from a single chunk, every two-chunk split and byte-at-a-time delivery.
 func TestGlimmerParserMessageBoundaries(t *testing.T) {
 	tools := []api.Tool{glimmerTestTool("lookup", nil), glimmerTestTool("commentary", nil)}
 	header := " to=commentary" + glimmerMessageTag
@@ -514,17 +583,31 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 	quotedCall := glimmerTestATEM("example", `<atem:parameter name="text">`+lookupHeader+
 		glimmerATEMCallsOpen+`<atem:invoke name="lookup"><atem:parameter name="text">quoted</atem:parameter>`)
 	openExample := strings.TrimSuffix(quotedHeader, glimmerATEMCallsClose)
+	truncated := glimmerATEMCallsOpen + `<atem:invoke name="example"><atem:parameter name="text">quoted</atem:parameter>`
+	update := glimmerATEMCallsOpen + `<atem:invoke name="commentary"><atem:parameter name="text">quoted</atem:parameter>`
+	example := update + " is an example."
+	answer := glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag + "Done" + glimmerEndTurnTag
+	real := lookupHeader + glimmerTestATEM("lookup", `<atem:parameter name="text">real</atem:parameter>`) + glimmerEndTurnTag
+	open := glimmerATEMCallsOpen + `<atem:invoke name="lookup"><atem:parameter name="text">before`
+	user := glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag
+	quote := "Example: " + glimmerTestATEM("lookup", `<atem:parameter name="text">after</atem:parameter>`)
+	literalHeader := "first " + glimmerATEMParamClose + " then " + user + " here"
+	invalidHeader := "first " + glimmerATEMParamClose + " then " + glimmerEndMessageTag + glimmerAssistantHeaderPrefix + " is literal"
 	implicit := " to=self" + glimmerMessageTag + "plan" + glimmerAssistantHeaderPrefix + header + "Checking."
 	bash := glimmerAssistantHeaderPrefix + " to=Bash" + glimmerMessageTag
 	plan := " to=self<|message|>plan"
 	partial := bash + glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">echo hi`
-	unfinished := bash + glimmerTestATEM("Bash", "") + glimmerAssistantHeaderPrefix + " to=Re"
+	alias := glimmerAssistantHeaderPrefix + " to=lookup.lookup" + glimmerMessageTag
+	unlisted := bash + glimmerTestATEM("Bash", "")
+	aliasCall := alias + glimmerTestATEM("lookup.lookup", "")
+	unfinished := unlisted + glimmerAssistantHeaderPrefix + " to=Re"
 	for _, tc := range []struct {
 		name, renderer    string
 		tools             []api.Tool
 		input             string
 		content, thinking string
 		calls             []string
+		callText          string
 		wantErr           string
 	}{
 		{
@@ -558,6 +641,83 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			name: "wrapper before prose with commentary tool", renderer: "glimmer-1.5", tools: tools,
 			input:   header + quoted + glimmerEndMessageTag + lookup,
 			content: quoted, calls: []string{"lookup"},
+		},
+		{
+			name: "comparison in update", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + "<1 minute left.\n\n" + glimmerEndMessageTag + answer,
+			content: "<1 minute left.\n\nDone",
+		},
+		{
+			name: "comparison without tools", renderer: "glimmer-1.5",
+			input:   header + "  <1 minute left.\n\n" + glimmerEndMessageTag + answer,
+			content: "<1 minute left.\n\nDone",
+		},
+		{
+			name: "quoted opener without tools", renderer: "glimmer-1.5",
+			input:   header + "  " + glimmerATEMCallsOpen + "\n" + glimmerEndMessageTag + answer,
+			content: glimmerATEMCallsOpen + "\n\n\nDone",
+		},
+		{
+			name: "truncated example at end of turn", renderer: "glimmer-1.5", tools: tools[:1],
+			input: header + update + glimmerEndTurnTag, content: update,
+		},
+		{
+			name: "example with prose before call", renderer: "glimmer-1.5", tools: tools[:1],
+			input:   header + example + glimmerEndMessageTag + real,
+			content: example, calls: []string{"lookup"}, callText: "real",
+		},
+		{
+			name: "example with prose before call with commentary tool", renderer: "glimmer-1.5", tools: tools,
+			input:   header + example + glimmerEndMessageTag + real,
+			content: example, calls: []string{"lookup"}, callText: "real",
+		},
+		{
+			name: "example with prose before implicit call", renderer: "glimmer-1.5", tools: tools,
+			input: header + example + real, content: example, calls: []string{"lookup"}, callText: "real",
+		},
+		{
+			name: "example with prose before answer", renderer: "glimmer-1.5", tools: tools,
+			input: header + example + glimmerEndMessageTag + answer, content: example + "\n\nDone",
+		},
+		{
+			name: "truncated tool before quoted call", renderer: "glimmer-1.5", tools: tools,
+			input:   lookupHeader + open + glimmerEndMessageTag + user + quote + glimmerEndTurnTag,
+			wantErr: "missing ATEM function_calls wrapper",
+		},
+		{
+			name: "truncated missing recipient before quoted call", renderer: "glimmer-1.5", tools: tools,
+			input:   glimmerMessageTag + open + glimmerEndMessageTag + user + quote + glimmerEndTurnTag,
+			content: open + "\n\n" + quote,
+		},
+		{
+			name: "truncated missing recipient before padded quoted call", renderer: "glimmer-1.5", tools: tools,
+			input:   glimmerMessageTag + open + glimmerEndTurnTag + "\n\u2002" + user + quote + glimmerEndTurnTag,
+			content: open + "\n\n" + quote,
+		},
+		{
+			name: "literal parameter close then user header", renderer: "glimmer-1.5", tools: tools,
+			input: header + glimmerTestATEM("commentary", `<atem:parameter name="text">`+literalHeader+glimmerATEMParamClose) + glimmerEndTurnTag,
+			calls: []string{"commentary"}, callText: literalHeader,
+		},
+		{
+			name: "literal parameter close then invalid header", renderer: "glimmer-1.5", tools: tools,
+			input: header + glimmerTestATEM("commentary", `<atem:parameter name="text">`+invalidHeader+glimmerATEMParamClose) + glimmerEndTurnTag,
+			calls: []string{"commentary"}, callText: invalidHeader,
+		},
+		{
+			name: "example with prose before implicit answer", renderer: "glimmer-1.5", tools: tools,
+			input: header + example + answer, content: example + "\n\nDone",
+		},
+		{
+			name: "example before padded real call", renderer: "glimmer-1.5", tools: tools,
+			input:   header + example + glimmerEndMessageTag + "\n\u2002" + real,
+			content: example, calls: []string{"lookup"}, callText: "real",
+		},
+		{
+			name: "truncated commentary example before parameterized call", renderer: "glimmer-1.5", tools: tools[:1],
+			input: header + truncated + glimmerEndMessageTag + lookupHeader +
+				glimmerTestATEM("lookup", `<atem:parameter name="text">real</atem:parameter>`) + glimmerEndTurnTag,
+			content: truncated, calls: []string{"lookup"},
 		},
 		{
 			name: "quoted invocation before call", renderer: "glimmer-1.5", tools: tools[:1],
@@ -626,6 +786,43 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			input:   implicit + glimmerEndTurnTag,
 			content: "Checking.", thinking: "plan",
 		},
+		// Ollama recovers complete calls and answers even when the model
+		// skips EOM. Muse can leave these in reasoning or return ATEM text.
+		{
+			name:     "implicit user answer",
+			input:    plan + glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag + "Done" + glimmerEndTurnTag,
+			thinking: "plan", content: "Done",
+		},
+		{
+			name: "implicit qualified tool", tools: tools,
+			input:    plan + aliasCall + glimmerEndTurnTag,
+			thinking: "plan", calls: []string{"lookup"},
+		},
+		{
+			name: "implicit qualified tool after unlisted call", tools: tools,
+			input:    plan + unlisted + alias + glimmerTestATEM("lookup", "") + glimmerEndTurnTag,
+			thinking: "plan", calls: []string{"Bash", "lookup"},
+		},
+		{
+			name: "quoted qualified tool stays in thinking", tools: tools,
+			input:    plan + aliasCall + " is an example" + glimmerEndTurnTag,
+			thinking: "plan" + aliasCall + " is an example",
+		},
+		{
+			name: "qualified recipient with mismatched invocation", tools: tools,
+			input:    plan + alias + glimmerTestATEM("Bash", "") + glimmerEndTurnTag,
+			thinking: "plan" + alias + glimmerTestATEM("Bash", ""),
+		},
+		{
+			name: "implicit tool at EOF", tools: tools,
+			input:    plan + unlisted,
+			thinking: "plan", calls: []string{"Bash"},
+		},
+		{
+			name: "no EOM between declared tools", tools: tools,
+			input: lookupHeader + glimmerTestATEM("lookup", "") + lookup,
+			calls: []string{"lookup", "lookup"},
+		},
 		{
 			name: "unlisted tool after thinking", renderer: "glimmer-1.5", tools: tools,
 			input:    plan + bash + glimmerTestATEM("Bash", "") + glimmerEndTurnTag,
@@ -640,6 +837,10 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			name: "partial header does not expose thinking", renderer: "glimmer-1.5", tools: tools,
 			input: plan + unfinished, thinking: "plan" + unfinished,
 		},
+		// Bash is not declared here. Its incomplete invocation cannot end
+		// thinking, but the complete lookup that follows can. A declared
+		// tool is parsed strictly: a truncated wrapper is an error instead.
+		// In neither case may lookup's arguments become part of Bash's.
 		{
 			name: "truncated call cannot borrow the next call's closing tags", renderer: "glimmer-1.5", tools: tools,
 			input:    plan + partial + lookupHeader + glimmerTestATEM("lookup", `<atem:parameter name="text">abc</atem:parameter>`) + glimmerEndTurnTag,
@@ -659,6 +860,11 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 					content += text
 					thinking += think
 					for _, call := range got {
+						if tc.callText != "" {
+							if text, _ := call.Function.Arguments.Get("text"); text != tc.callText || call.Function.Index != 0 {
+								t.Fatalf("chunks %q: got call %#v, want text=%q at index 0", chunks, call, tc.callText)
+							}
+						}
 						calls = append(calls, call.Function.Name)
 					}
 					if e != nil {
@@ -887,6 +1093,101 @@ func TestGlimmerParserRecoveredCallLiteralTags(t *testing.T) {
 		}
 		if got, _ := calls[0].Function.Arguments.Get("command"); got != tc.command {
 			t.Errorf("command = %q, want %q", got, tc.command)
+		}
+	}
+}
+
+func TestGlimmerParserLiteralWrapperOpener(t *testing.T) {
+	tool := glimmerTestTool("lookup", nil)
+	value := "example " + glimmerEndMessageTag + glimmerATEMCallsOpen + `<atem:invoke name="other">`
+	body := glimmerTestATEM("lookup", `<atem:parameter name="text">`+value+glimmerATEMParamClose)
+	for _, header := range []string{" to=lookup", " to=user"} {
+		glimmerCheckATEMCall(t, &GlimmerParser{}, []api.Tool{tool}, header+glimmerMessageTag+body+glimmerEndMessageTag,
+			"lookup", map[string]any{"text": value})
+	}
+}
+
+func TestGlimmerParserLiteralParameterDelimiters(t *testing.T) {
+	tools := []api.Tool{glimmerTestTool("ns.Read", nil), glimmerTestTool("commentary", nil)}
+	header := glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag
+	for _, tc := range []struct{ recipient, name, value string }{
+		{"ns.Read", "ns.Read", header + " mentions " + glimmerATEMCallsOpen},
+		{"user", "ns.Read", header + " mentions " + glimmerATEMCallsOpen},
+		{"ns.Read", "ns.Read", header + glimmerATEMCallsOpen + "\u2002"},
+		{"user", "ns.Read", header + " mentions " + glimmerATEMCallsOpen + `<atem:invoke name="other">`},
+		{"ns.Read", "ns.Read", "echo </atem:parameter> in message"},
+		{"ns.Read", "ns.Read", glimmerATEMInvokeClose + glimmerATEMCallsClose + glimmerEndMessageTag},
+		{"ns", "ns.Read", "a </atem:parameter> b </atem:parameter>"},
+		{"", "ns.Read", glimmerATEMCallsClose + glimmerEndTurnTag},
+		{"Bash", "Bash", "echo </atem:parameter>" + glimmerEndMessageTag + " here"},
+		{"commentary", "commentary", "example </atem:parameter>" + glimmerEndMessageTag + " text"},
+		{"commentary", "commentary", "example </atem:parameter> is literal " + glimmerEndTurnTag + " text"},
+		{"commentary", "commentary", "first " + glimmerATEMParamClose + " then " + header + " here"},
+		{"commentary", "commentary", "first " + glimmerATEMParamClose + " then " + glimmerEndMessageTag + header + " here"},
+		{"commentary", "commentary", "first " + glimmerATEMParamClose + "\u2002" + glimmerEndTurnTag + "\n" + header + " here"},
+		{"commentary", "commentary", "first " + glimmerATEMParamClose + glimmerEndMessageTag + glimmerAssistantHeaderPrefix + " is literal"},
+		{"commentary", "commentary", "first " + glimmerATEMParamClose + " then " + header + " here " + glimmerATEMCallsOpen},
+	} {
+		t.Run(tc.recipient+"/"+tc.value, func(t *testing.T) {
+			body := glimmerTestATEM(tc.name, `<atem:parameter name="command">`+tc.value+glimmerATEMParamClose+
+				"\n"+`<atem:parameter name="other">next</atem:parameter>`)
+			input := glimmerMessageTag + body + glimmerEndMessageTag
+			if tc.recipient != "" {
+				input = " to=" + tc.recipient + input
+			}
+			for split := range len(input) {
+				p := &GlimmerParser{renderer: "glimmer-1.5"}
+				p.Init(tools, nil, nil)
+				if c, h, calls, err := p.Add(input[:split], false); err != nil || c != "" || h != "" || len(calls) != 0 {
+					t.Fatalf("premature output at byte %d: %q %q %v %v", split, c, h, calls, err)
+				}
+				c, h, calls, err := p.Add(input[split:], false)
+				if err != nil || c != "" || h != "" || len(calls) != 1 || calls[0].Function.Name != tc.name {
+					t.Fatalf("split %d: %q %q %v %v", split, c, h, calls, err)
+				}
+				want := map[string]any{"command": tc.value, "other": "next"}
+				if got := calls[0].Function.Arguments.ToMap(); !reflect.DeepEqual(got, want) {
+					t.Fatalf("split %d: got %#v, want %#v", split, got, want)
+				}
+				if c, h, calls, err := p.Add("", true); err != nil || c != "" || h != "" || len(calls) != 0 {
+					t.Fatalf("extra output at EOF: %q %q %v %v", c, h, calls, err)
+				}
+			}
+		})
+	}
+}
+
+func TestGlimmerParserTruncatedWrapperBeforeCall(t *testing.T) {
+	tools := []api.Tool{glimmerTestTool("Read", nil)}
+	first := glimmerMessageTag + glimmerATEMCallsOpen + `<atem:invoke name="Read"><atem:parameter name="command">before</atem:parameter>`
+	second := glimmerAssistantHeaderPrefix + " to=Read" + glimmerMessageTag +
+		glimmerTestATEM("Read", `<atem:parameter name="command">after</atem:parameter>`) + glimmerEndTurnTag
+	for _, header := range []string{" to=Read", ""} {
+		input := header + first + glimmerEndMessageTag + second
+		for split := range len(input) {
+			p := &GlimmerParser{}
+			p.Init(tools, nil, nil)
+			var content string
+			var recovered int
+			for i, part := range []string{input[:split], input[split:]} {
+				text, thinking, calls, err := p.Add(part, i == 1)
+				content += text
+				if thinking != "" || header == "" && err != nil {
+					t.Fatalf("header %q split %d: thinking=%q err=%v", header, split, thinking, err)
+				}
+				for _, call := range calls {
+					if command, _ := call.Function.Arguments.Get("command"); command != "after" || call.Function.Name != "Read" || call.Function.Index != 0 {
+						t.Fatalf("header %q split %d: unexpected call: %#v", header, split, call)
+					}
+					recovered++
+				}
+				if err != nil {
+					break
+				}
+			}
+			if header == "" && (recovered != 1 || content != strings.TrimPrefix(first, glimmerMessageTag)) {
+				t.Fatalf("split %d: content=%q recovered=%d, want truncated text and one Read", split, content, recovered)
+			}
 		}
 	}
 }
