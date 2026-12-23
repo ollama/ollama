@@ -255,22 +255,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			err = copyCloudChatResponse(c.Writer, resp.Body, request.Stream == nil || *request.Stream)
 		}
 	case transformChat && c.Request.URL.Path == "/v1/responses":
-		// The Responses writer expects one complete JSON error per write.
-		var errorBody []byte
-		errorBody, err = io.ReadAll(io.LimitReader(resp.Body, maxCloudErrorBodySize+1))
-		overLimit := err == nil && len(errorBody) > maxCloudErrorBodySize
-		if overLimit || errors.Is(err, io.ErrUnexpectedEOF) {
-			// Keep a complete error even if the read stopped in trailing whitespace.
-			errorBody = errorBody[:min(len(errorBody), maxCloudErrorBodySize)]
-			if json.Valid(errorBody) {
-				err = nil
-			} else if overLimit {
-				err = fmt.Errorf("error body exceeds %d bytes", maxCloudErrorBodySize)
-			}
-		}
-		if err == nil && len(errorBody) > 0 {
-			_, err = c.Writer.Write(errorBody)
-		}
+		err = copyCloudResponsesError(c.Writer, resp.Body)
 	default:
 		err = copyProxyResponseBody(c.Writer, resp.Body)
 	}
@@ -562,6 +547,29 @@ func copyProxyResponseBody(dst http.ResponseWriter, src io.Reader) error {
 			return err
 		}
 	}
+}
+
+// The Responses writer needs a complete error in a single write.
+func copyCloudResponsesError(w http.ResponseWriter, r io.Reader) error {
+	body, err := io.ReadAll(io.LimitReader(r, maxCloudErrorBodySize+1))
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	if err == nil && len(body) > maxCloudErrorBodySize {
+		err = fmt.Errorf("error body exceeds %d bytes", maxCloudErrorBodySize)
+	}
+	if err != nil {
+		// The read may have stopped in trailing whitespace after a complete error.
+		body = body[:min(len(body), maxCloudErrorBodySize)]
+		if !json.Valid(body) {
+			return err
+		}
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	_, err = w.Write(body)
+	return err
 }
 
 // copyCloudChatResponse frames JSON records for compatibility writers and holds
