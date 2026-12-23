@@ -1124,7 +1124,7 @@ func defaultClaudeDesktopRunning(ctx context.Context) (bool, error) {
 			return false, nil
 		}
 	case "windows":
-		out, err = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", `(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).Id`).Output()
+		out, err = hideConsoleWindow(exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", `(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).Id`)).Output()
 	default:
 		return false, nil
 	}
@@ -1161,7 +1161,7 @@ func defaultClaudeDesktopOpenApp() error {
 func defaultClaudeDesktopOpenAppPath(path string) error {
 	switch claudeDesktopGOOS {
 	case "windows":
-		return exec.Command("powershell.exe", "-NoProfile", "-Command", "Start-Process -FilePath "+quotePowerShellString(path)).Run()
+		return hideConsoleWindow(exec.Command("powershell.exe", "-NoProfile", "-Command", "Start-Process -FilePath "+quotePowerShellString(path))).Run()
 	case "darwin":
 		return openClaudeDesktopDarwin(path)
 	default:
@@ -1185,7 +1185,7 @@ func defaultClaudeDesktopRunningAppPath() string {
 		return ""
 	}
 	script := `(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path } | Select-Object -First 1 -ExpandProperty Path)`
-	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command", script).Output()
+	out, err := hideConsoleWindow(exec.Command("powershell.exe", "-NoProfile", "-Command", script)).Output()
 	if err != nil {
 		return ""
 	}
@@ -1195,7 +1195,7 @@ func defaultClaudeDesktopRunningAppPath() string {
 func defaultClaudeDesktopQuitApp(ctx context.Context) error {
 	if claudeDesktopGOOS == "windows" {
 		script := `Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { [void]$_.CloseMainWindow() }`
-		return exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script).Run()
+		return hideConsoleWindow(exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script)).Run()
 	}
 	return exec.CommandContext(ctx, "osascript", "-e", `tell application "Claude" to quit`).Run()
 }
