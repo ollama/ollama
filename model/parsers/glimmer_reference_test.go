@@ -28,6 +28,31 @@ type glimmerEvent struct {
 }
 
 func TestGlimmerService(t *testing.T) {
+	// Use -short for the edit loop. Keep the complete corpus and every byte
+	// split for the normal run. Only repeat a case for a distinct behavior.
+	type replay struct{ bothProfiles, buffered, bytewise bool }
+	short := map[string]replay{
+		"self-then-user":      {bothProfiles: true, buffered: true},
+		"self-hidden":         {bothProfiles: true, buffered: true},
+		"qualified":           {bothProfiles: true},
+		"qualified-exact":     {bothProfiles: true},
+		"typed":               {bothProfiles: true},
+		"two-calls":           {buffered: true, bytewise: true},
+		"utf":                 {bytewise: true},
+		"fenced-call":         {bytewise: true},
+		"literal-param-close": {bytewise: true},
+		"partial-control":     {buffered: true},
+		"early-incomplete":    {buffered: true},
+		"later-error":         {buffered: true},
+		"fenced":              {buffered: true},
+		"missing-eom-tool":    {buffered: true},
+		"unfinished-stop":     {buffered: true},
+		"unfinished-length":   {buffered: true},
+		"constrain":           {}, "missing-eom-hidden": {}, "after-turn": {},
+		"bare-invoke": {}, "quoted-argument": {}, "null-union": {},
+		"bad-type": {}, "progress-call": {}, "tools-leak-stop": {},
+		"duplicate": {}, "legacy-18": {}, "legacy-43": {},
+	}
 	file, err := os.Open("testdata/glimmer.jsonl")
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +79,20 @@ func TestGlimmerService(t *testing.T) {
 			t.Fatalf("missing or duplicate case %q", tc.Name)
 		}
 		seen[tc.Name] = true
+		modes := []bool{true, false}
+		plan, selected := short[tc.Name]
+		delete(short, tc.Name)
+		if testing.Short() {
+			if !selected {
+				continue
+			}
+			if !plan.bothProfiles && tc.Renderer == "" {
+				tc.Renderer = "glimmer-1.5"
+			}
+			if !plan.buffered {
+				modes = modes[:1]
+			}
+		}
 		renderers := []string{"glimmer", "glimmer-1.5"}
 		if tc.Renderer != "" {
 			renderers = []string{tc.Renderer}
@@ -67,7 +106,7 @@ func TestGlimmerService(t *testing.T) {
 					combined.Thinking += e.Thinking
 					combined.Calls = append(combined.Calls, e.Calls...)
 				}
-				for _, stream := range []bool{true, false} {
+				for _, stream := range modes {
 					p := ParserForRenderer("glimmer", renderer).(*GlimmerParser)
 					check := func(chunks []string, verifyEvents bool) {
 						t.Helper()
@@ -113,7 +152,18 @@ func TestGlimmerService(t *testing.T) {
 						}
 					}
 					check(append(tc.Chunks, ""), true)
+					if testing.Short() && !plan.bytewise {
+						continue
+					}
 					raw := strings.Join(tc.Chunks, "")
+					if testing.Short() {
+						chunks := make([]string, len(raw))
+						for i := range chunks {
+							chunks[i] = raw[i : i+1]
+						}
+						check(chunks, false)
+						continue
+					}
 					check([]string{raw}, false)
 					for i := 0; i <= len(raw); i++ {
 						check([]string{raw[:i], raw[i:]}, false)
@@ -125,8 +175,8 @@ func TestGlimmerService(t *testing.T) {
 	if err := scanner.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if len(seen) == 0 {
-		t.Fatal("no fixtures")
+	for name := range short {
+		t.Errorf("missing focused fixture %q", name)
 	}
 }
 

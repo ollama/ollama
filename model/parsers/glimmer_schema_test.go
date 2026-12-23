@@ -74,6 +74,8 @@ func TestGlimmerSchemaPatterns(t *testing.T) {
 				{`(?<=x)y`, "xyz", true}, {`^\p{L}+$`, "é東京", true}, {`^(?<year>\d{4})$`, "2026", true},
 				{`^\d+$`, "１２３", true}, {`^\d+$`, "123", true}, {`^\d+$`, "z", false},
 				{`\A(?P<x>\w+)(?P=x)\Z`, "éé", true}, {`(?i)^a$`, "A", true}, {`^ab$`, "ab\n", true}, {`ab\Z`, "ab\n", false},
+				{`(?ai)^[[:lower:]]+$`, "A", true}, {`(?ai)^[[:lower:]]+$`, "a", true}, {`(?ai)^[[:lower:]]+$`, "K", true},
+				{`(?ai)^[[:upper:]]+$`, "A", true}, {`(?ai)^[[:upper:]]+$`, "a", true}, {`(?ai)^[[:upper:]]+$`, "K", true},
 			} {
 				p, _ := json.Marshal(tc.pattern)
 				value, _ := json.Marshal(tc.value)
@@ -96,6 +98,67 @@ func TestGlimmerSchemaPatterns(t *testing.T) {
 	}
 }
 
+// VERSION0 is common to all drafts. Pair each acceptance with a nearby
+// rejection so a skipped pattern check cannot pass the test.
+func TestGlimmerSchemaPatternDialect(t *testing.T) {
+	for _, tc := range []struct{ pattern, match, miss string }{
+		{`^[0-9]+$`, "123", "["},
+		{`^[[:digit:]]+$`, "123", "["},
+		{`^[[:ascii:]]+$`, "word", "café"},
+		{`^[x[:^digit:]]+$`, "x３", "x3"},
+		{`^[[:alpha:][:digit:]]+$`, "Σ2", "Σ!"},
+		{`^[^[:punct:]]+$`, "Ⓐ", "$"},
+		{`^[][:alpha:]^]+$`, "]é^", "!"},
+		{`^[\h]+$`, "\t", "\n"},
+		{`^\h+$`, " \u00a0\u3000", "\n"},
+		{`^\b\w+\b$`, "Ⅳ", "!"},
+		{`^(?#use \b)foo$`, "foo", "bar"},
+		{`^(?#ignore \) or \b)foo$`, "foo", "bar"},
+		{"(?x)^ # (?a)\n\\w+$", "é", "!"},
+		{"(?x:^ # (?a)\n\\w+$)", "é", "!"},
+		{`^(?x:\#)#[#]\w$`, "###é", "###!"},
+		{`(?x)^(?-x:#)\w$`, "#é", "#!"},
+		{`(?a)^\w+$`, "John", "café"},
+		{`(?a)(?a)^\w+$`, "A", "é"},
+		{`(?a)(?u:^\w+$)`, "é", "!"},
+		{`(?u)(?a:^\w+$)`, "A", "é"},
+		{`(?a)^\b\w+\b`, "abcé", "éabc"},
+		{`^(?a:(?P<w>\w)\w)\w$`, "abé", "aéx"},
+		{`(?ai)^\d\s[\w]\h$`, "5\vA ", "5\vK "},
+		{`(?ai)^k$`, "K", "K"},
+		{`(?ai)^\x6b$`, "K", "K"},
+		{`(?i)^\x6b$`, "K", "!"},
+		{`(?ai)^[a-z-]+$`, "K-", "K-"},
+		{`(?ai)^[a-z\-]+$`, "K-", "K-"},
+		{`(?ai)^[^a-z\-]+$`, "K", "K"},
+		{`(?ai)^[a-z\.\\]+\d\s$`, "K.\\3 ", "K.\\3 "},
+		{`(?ai)^[a-z]+$`, "K", "K"},
+		{`(?ai)^[a-z!]+$`, "K!", "K!"},
+		{`(?ai)^[^a-z]+$`, "K", "K"},
+		{`(?ai)^(?P<key>k)\g<key>$`, "Kk", "Kk"},
+		{`^(?ai:k)k$`, "Kk", "KK"},
+		{`(?i)^k$`, "K", "!"},
+		{`(?ai)^[[:lower:]]+$`, "Aa", "AA"},
+		{`(?ai)^[[:upper:]]+$`, "aA", "aa"},
+		{"(?aix)^ # (?u)\n[[:lower:]]+$", "K", "!"},
+		{`(?ai)^[[:lower:]]?$`, "k", "K"},
+		{`^(?ai:[[:lower:]]+)$`, "AA", "!"},
+		{`(?ai)[[:lower:]]+$`, "a", "A"},
+		{`(?ai)[[:upper:]]+$`, "A", "a"},
+		{`(?a)^\W\D\S$`, "é５！", "é5！"},
+		{`(?a)^\p{L}\P{L}$`, "A猫", "猫A"},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			pattern, _ := json.Marshal(tc.pattern)
+			tool := glimmerSchemaTool(t, `{"properties":{"q":{"type":"string","pattern":`+string(pattern)+`}}}`)
+			value, _ := json.Marshal(tc.match)
+			cache := newGlimmerSchemas()
+			checkGlimmerArgs(t, cache, tool, []glimmerArgument{{"q", tc.match}}, `{"q":`+string(value)+`}`)
+			checkGlimmerArgs(t, cache, tool, []glimmerArgument{{"q", tc.miss}}, `Tool 'lookup' arguments violate 'pattern' at /q`)
+		})
+	}
+}
+
 const glimmerBadSchema = "Invalid or unsupported tool schema: "
 
 func TestGlimmerSchemaAdmission(t *testing.T) {
@@ -105,6 +168,8 @@ func TestGlimmerSchemaAdmission(t *testing.T) {
 		{`{"properties":{"q":{"type":"nope"}}}`, `'nope' is not valid under any of the given schemas`},
 		{`{"required":["a","a"]}`, `['a', 'a'] has non-unique elements`},
 		{`{"pattern":"["}`, `unterminated character set at position 1`},
+		{`{"pattern":"(?a)(?u)^\\w+$"}`, `ASCII, LOCALE and UNICODE flags are mutually incompatible`},
+		{`{"pattern":"(?u)(?a)^\\w+$"}`, `ASCII, LOCALE and UNICODE flags are mutually incompatible`},
 		{`{"patternProperties":{"(":{}}}`, `missing ) at position 1`},
 		{`{"$schema":"http://json-schema.org/draft-06/schema#"}`, `supported JSON Schema drafts are 7, 2019-09 and 2020-12`},
 		{`{"$schema":"https://json-schema.org/draft-07/schema#"}`, `supported JSON Schema drafts are 7, 2019-09 and 2020-12`},
