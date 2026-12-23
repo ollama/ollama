@@ -211,6 +211,8 @@ func TestWebSearchResponsesWriterPreservesFollowUpErrors(t *testing.T) {
 		{name: "authorization", status: http.StatusUnauthorized, body: `{"error":"sign in required","signin_url":"https://ollama.com/signin/followup"}`, wantInBody: "https://ollama.com/signin/followup"},
 		{name: "rate limit", status: http.StatusTooManyRequests, body: `{"error":"slow down"}`, wantInBody: "slow down"},
 		{name: "context limit", status: http.StatusBadRequest, body: `{"error":"The prompt is too long: 301, model maximum context length: 300"}`, wantInBody: `"code":"context_length_exceeded"`},
+		{name: "over limit by 42 tokens", status: http.StatusBadRequest, body: `{"error":"prompt too long; exceeded max context length by 42 tokens"}`, wantInBody: `"code":"context_length_exceeded"`},
+		{name: "over limit by at least 42 tokens", status: http.StatusRequestEntityTooLarge, body: `{"error":"prompt too long; exceeded max context length by at least 42 tokens (ref: client(request-1))"}`, wantInBody: `"code":"context_length_exceeded"`},
 	}
 
 	for _, test := range tests {
