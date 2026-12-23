@@ -120,7 +120,7 @@ func TestGlimmerToolResults(t *testing.T) {
 </atem:invoke>
 </atem:function_calls><|eot|><|start|>tool read<|message|><tool_output name="read">
 <|patch|>first part
-</tool_output><|eot|><|start|>tool user<|message|><tool_output name="user">
+</tool_output><|eot|><|start|>tool user.user<|message|><tool_output name="user.user">
 second
 </tool_output><|eot|><|start|>tool read<|message|><tool_output name="read">
 third
@@ -129,6 +129,32 @@ unknown
 </tool_output><|eot|><|start|>assistant`
 	if !strings.HasSuffix(got, want) {
 		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
+// A tool can have the name of one of the model's other recipients.
+func TestGlimmerReservedNames(t *testing.T) {
+	for _, renderer := range []string{"glimmer", "glimmer-1.5"} {
+		for _, name := range []string{"self", "user", "commentary"} {
+			alias := name + "." + name
+			tools := []api.Tool{{Function: api.ToolFunction{Name: name}}, {Function: api.ToolFunction{Name: alias}}}
+			messages := []api.Message{
+				{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "1", Function: api.ToolCallFunction{Name: name}}}},
+				{Role: "tool", ToolCallID: "1", Content: "ok"},
+			}
+			got, err := RenderWithRenderer(renderer, messages, tools[:1], nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{`{"name": "` + alias + `", "description"`, "assistant to=" + alias + "<|message|>", "tool " + alias + `<|message|><tool_output name="` + alias + `">`} {
+				if !strings.Contains(got, want) {
+					t.Errorf("%s: no %q in %q", renderer, want, got)
+				}
+			}
+			if _, err := RenderWithRenderer(renderer, messages, tools, nil); err == nil {
+				t.Errorf("%s: no error for tools %q and %q", renderer, name, alias)
+			}
+		}
 	}
 }
 

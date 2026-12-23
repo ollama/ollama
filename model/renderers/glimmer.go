@@ -93,6 +93,12 @@ func RenderGlimmer15WithImages(messages []api.Message, tools []api.Tool, think *
 
 func (r GlimmerRenderer) render(all []api.Message, tools []api.Tool, think *api.ThinkValue, offsets bool) (*glimmerPrompt, error) {
 	p := &glimmerPrompt{r: r, offsets: make(map[int][]int)}
+	for _, tool := range tools {
+		name := glimmerCallName(tool.Function.Name)
+		if name != tool.Function.Name && slices.ContainsFunc(tools, func(t api.Tool) bool { return t.Function.Name == name }) {
+			return p, fmt.Errorf("glimmer: tools %q and %q would have the same name", tool.Function.Name, name)
+		}
+	}
 	var messages []glimmerMessage
 	images := 0
 	for i, m := range all {
@@ -144,8 +150,9 @@ func (r GlimmerRenderer) render(all []api.Message, tools []api.Tool, think *api.
 			if m.ToolName == "" && r.v15 {
 				return p, errors.New("glimmer: tool message has no name or call ID")
 			}
-			p.start("tool " + p.header(m.ToolName))
-			p.WriteString(`<tool_output name="` + p.attribute(m.ToolName) + "\">\n")
+			name := glimmerCallName(m.ToolName)
+			p.start("tool " + p.header(name))
+			p.WriteString(`<tool_output name="` + p.attribute(name) + "\">\n")
 			p.content(m)
 			for _, part := range m.parts {
 				p.content(part)
