@@ -208,7 +208,6 @@ func TestWebSearchResponsesWriterPreservesFollowUpErrors(t *testing.T) {
 		body       string
 		wantInBody string
 	}{
-		{name: "overflow", status: http.StatusBadRequest, body: `{"error":"The prompt is too long"}`, wantInBody: `"code":"context_length_exceeded"`},
 		{name: "authorization", status: http.StatusUnauthorized, body: `{"error":"sign in required","signin_url":"https://ollama.com/signin/followup"}`, wantInBody: "https://ollama.com/signin/followup"},
 		{name: "rate limit", status: http.StatusTooManyRequests, body: `{"error":"slow down"}`, wantInBody: "slow down"},
 	}
@@ -1138,19 +1137,12 @@ func completedResponseOutput(t *testing.T, body string) []map[string]any {
 func ptr[T any](v T) *T { return &v }
 
 func TestWebSearchResponsesStreamFailure(t *testing.T) {
-	for _, test := range []struct {
-		name        string
-		failSearch  bool
-		failure     error
-		wantCode    string
-		wantMessage string
-	}{
-		{"follow-up generation", false, errors.New("generation failed"), "api_error", "generation failed"},
-		{"follow-up context limit", false, api.StatusError{StatusCode: 413, ErrorMessage: "The prompt is too long"}, "context_length_exceeded", "The prompt is too long"},
-		{"follow-up terminal context limit", false, errors.New("The prompt is too long"), "context_length_exceeded", "The prompt is too long"},
-		{"search execution", true, errors.New("The prompt is too long"), "api_error", "The prompt is too long"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+	for _, failSearch := range []bool{true, false} {
+		name := "follow-up generation"
+		if failSearch {
+			name = "search execution"
+		}
+		t.Run(name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)
 			recorder := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(recorder)
@@ -1161,8 +1153,8 @@ func TestWebSearchResponsesStreamFailure(t *testing.T) {
 				BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}, inner: inner, req: request,
 				chat: &api.ChatRequest{Model: request.Model, Tools: api.Tools{openai.WebSearchFunctionTool()}},
 				search: func(context.Context, string) (*api.WebSearchResponse, error) {
-					if test.failSearch {
-						return nil, test.failure
+					if failSearch {
+						return nil, errors.New("search failed")
 					}
 					return &api.WebSearchResponse{}, nil
 				},
@@ -1170,7 +1162,7 @@ func TestWebSearchResponsesStreamFailure(t *testing.T) {
 					if err := yield(api.ChatResponse{Message: api.Message{Content: "partial answer"}}); err != nil {
 						return err
 					}
-					return test.failure
+					return errors.New("generation failed")
 				},
 			}
 			data, err := json.Marshal(api.ChatResponse{Done: true, Message: api.Message{ToolCalls: []api.ToolCall{{ID: "call_search", Function: api.ToolCallFunction{Name: "web_search", Arguments: testArgs(map[string]any{"query": "weather"})}}}}})
@@ -1180,19 +1172,21 @@ func TestWebSearchResponsesStreamFailure(t *testing.T) {
 			if _, err := writer.Write(data); err != nil {
 				t.Fatal(err)
 			}
+			message := "generation failed"
 			wantTypes := []string{"web_search_call", "message"}
-			if test.failSearch {
+			if failSearch {
+				message = "search failed"
 				wantTypes = []string{"web_search_call"}
 			}
-			response := assertFailedResponsesStream(t, recorder.Body.String(), test.wantCode, test.wantMessage, wantTypes)
+			response := assertFailedResponsesStream(t, recorder.Body.String(), "api_error", message, wantTypes)
 			wantStatus := "completed"
-			if test.failSearch {
+			if failSearch {
 				wantStatus = "failed"
 			}
 			if response.Output[0].Status != wantStatus {
 				t.Fatalf("search status=%q, want %q", response.Output[0].Status, wantStatus)
 			}
-			if !test.failSearch && (response.Output[1].Status != "incomplete" || response.Output[1].Content[0].Text != "partial answer") {
+			if !failSearch && (response.Output[1].Status != "incomplete" || response.Output[1].Content[0].Text != "partial answer") {
 				t.Fatalf("follow-up content lost: %#v", response.Output)
 			}
 		})

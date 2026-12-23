@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -901,97 +902,87 @@ func TestCloudResponsesContextOverflow(t *testing.T) {
 	setTestHome(t, t.TempDir())
 
 	const message = "The prompt is too long: 301, model maximum context length: 300 (ref: fixture)"
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/responses" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"error":{"message":%q,"type":"invalid_request_error","code":`, message)
-		w.(http.Flusher).Flush()
-		fmt.Fprint(w, `null},"request_id":"req_1"}`)
-	}))
-	defer upstream.Close()
-	origURL, origSign := cloudProxyBaseURL, cloudProxySignRequest
-	cloudProxyBaseURL = upstream.URL
+	payload := []byte(fmt.Sprintf(`{"error":{"message":%q,"type":"invalid_request_error","code":null},"request_id":"req_1"}`, message))
+	compressed := gzipCloudFixture(t, payload)
+	existingCode := bytes.Replace(payload, []byte("null"), []byte(`"upstream_code"`), 1)
+	oversized := append(bytes.Repeat([]byte(" "), 64<<10), payload...)
+	origSign := cloudProxySignRequest
 	cloudProxySignRequest = func(context.Context, *http.Request) error { return nil }
-	t.Cleanup(func() { cloudProxyBaseURL, cloudProxySignRequest = origURL, origSign })
+	t.Cleanup(func() { cloudProxySignRequest = origSign })
 
 	router, err := (&Server{}).GenerateRoutes()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			body := fmt.Sprintf(`{"model":"test:cloud","input":"test","stream":%t}`, stream)
-			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-			w := httptest.NewRecorder()
-			router.ServeHTTP(w, req)
-
-			var response openai.ErrorResponse
-			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
-				t.Fatal(err)
-			}
-			if w.Code != http.StatusBadRequest || response.Error.Message != message || response.Error.Code == nil || *response.Error.Code != "context_length_exceeded" {
-				t.Fatalf("status=%d body=%s", w.Code, w.Body)
-			}
-			var envelope map[string]json.RawMessage
-			if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
-				t.Fatal(err)
-			}
-			if string(envelope["request_id"]) != `"req_1"` {
-				t.Fatalf("upstream fields were not preserved: %s", w.Body)
-			}
-		})
-	}
-}
-
-func TestCloudResponsesWebSearchContextOverflow(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	setTestHome(t, t.TempDir())
-
-	for _, started := range []bool{false, true} {
-		t.Run(fmt.Sprintf("started=%t", started), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, encoding      string
+		status              int
+		body                []byte
+		stream, passthrough bool
+	}{
+		{name: "JSON", status: 400, body: payload},
+		{name: "stream", status: 400, body: payload, stream: true},
+		{name: "gzip", encoding: "gzip", status: 413, body: compressed},
+		{name: "gzip existing code", encoding: "gzip", status: 400, body: gzipCloudFixture(t, existingCode), passthrough: true},
+		{name: "gzip exceeds decoded limit", encoding: "gzip", status: 413, body: gzipCloudFixture(t, oversized), passthrough: true},
+		{name: "truncated gzip", encoding: "gzip", status: 413, body: compressed[:len(compressed)-4], passthrough: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/chat" {
+				if r.URL.Path != "/v1/responses" {
 					t.Errorf("unexpected path %s", r.URL.Path)
 				}
-				if started {
-					fmt.Fprintln(w, `{"message":{"role":"assistant","content":"partial"}}`)
-				} else {
-					w.WriteHeader(http.StatusRequestEntityTooLarge)
-					// Split the JSON error across HTTP chunks.
-					fmt.Fprint(w, `{"error":`)
-					w.(http.Flusher).Flush()
-					fmt.Fprintln(w, `"The prompt is too long"}`)
-					return
+				w.Header().Set("Content-Type", "application/json")
+				if tc.encoding != "" {
+					w.Header().Set("Content-Encoding", tc.encoding)
 				}
-				fmt.Fprintln(w, `{"error":"The prompt is too long"}`)
+				w.WriteHeader(tc.status)
+				middle := len(tc.body) / 2
+				w.Write(tc.body[:middle])
+				w.(http.Flusher).Flush()
+				w.Write(tc.body[middle:])
 			}))
 			defer upstream.Close()
-			origURL, origSign := cloudProxyBaseURL, cloudProxySignRequest
-			cloudProxyBaseURL = upstream.URL
-			cloudProxySignRequest = func(context.Context, *http.Request) error { return nil }
-			t.Cleanup(func() { cloudProxyBaseURL, cloudProxySignRequest = origURL, origSign })
+			withCloudProxyBaseURL(t, upstream.URL)
 
-			router, err := (&Server{}).GenerateRoutes()
-			if err != nil {
-				t.Fatal(err)
-			}
-			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"test:cloud","input":"test","tools":[{"type":"web_search"}],"stream":true}`))
+			body := fmt.Sprintf(`{"model":"test:cloud","input":"test","stream":%t}`, tc.stream)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept-Encoding", tc.encoding)
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, req)
-			wantStatus := http.StatusBadRequest
-			if started {
-				wantStatus = http.StatusOK
-				if !strings.Contains(w.Body.String(), "event: response.failed") || !strings.Contains(w.Body.String(), "partial") {
-					t.Fatalf("missing terminal failure or output: %s", w.Body)
+
+			if w.Code != tc.status || w.Header().Get("Content-Encoding") != tc.encoding {
+				t.Fatalf("status=%d encoding=%q", w.Code, w.Header().Get("Content-Encoding"))
+			}
+			if tc.passthrough {
+				if !bytes.Equal(w.Body.Bytes(), tc.body) {
+					t.Fatal("upstream error body changed")
+				}
+				return
+			}
+			data := w.Body.Bytes()
+			if tc.encoding == "gzip" {
+				r, err := gzip.NewReader(w.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Close()
+				data, err = io.ReadAll(r)
+				if err != nil {
+					t.Fatal(err)
 				}
 			}
-			if w.Code != wantStatus || !strings.Contains(w.Body.String(), `"code":"context_length_exceeded"`) {
-				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			var response struct {
+				openai.ErrorResponse
+				RequestID string `json:"request_id"`
+			}
+			if err := json.Unmarshal(data, &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Error.Code == nil || *response.Error.Code != "context_length_exceeded" ||
+				response.Error.Message != message || response.Error.Type != "invalid_request_error" || response.RequestID != "req_1" {
+				t.Fatalf("unexpected error body: %s", data)
 			}
 		})
 	}

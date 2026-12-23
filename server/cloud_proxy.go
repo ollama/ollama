@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -247,18 +248,13 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 	c.Status(resp.StatusCode)
 
-	responsesChat := transformChat && c.Request.URL.Path == "/v1/responses"
-	responsesError := c.Request.URL.Path == "/v1/responses" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge)
+	responsesError := path == "/v1/responses" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge)
 	if transformChat && resp.StatusCode == http.StatusOK {
 		var request struct {
 			Stream *bool `json:"stream"`
 		}
 		if err = json.Unmarshal(body, &request); err == nil {
 			err = copyCloudChatResponse(c.Writer, resp.Body, request.Stream == nil || *request.Stream)
-		}
-		if responsesChat && err != nil && openai.IsContextLengthMessage(err.Error()) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
 		}
 	} else if responsesError {
 		// Keep small errors together across short reads. Larger bodies still stream.
@@ -267,8 +263,11 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			if len(errorBody) > maxCloudErrorBodySize {
 				err = copyProxyResponseBody(c.Writer, io.MultiReader(bytes.NewReader(errorBody), resp.Body))
 			} else {
-				if !transformChat {
+				switch strings.ToLower(resp.Header.Get("Content-Encoding")) {
+				case "", "identity":
 					errorBody = withResponsesContextLengthCode(errorBody)
+				case "gzip":
+					errorBody = withGzipResponsesContextLengthCode(errorBody)
 				}
 				err = copyProxyResponseBody(c.Writer, bytes.NewReader(errorBody))
 			}
@@ -585,6 +584,32 @@ func withResponsesContextLengthCode(body []byte) []byte {
 		return body
 	}
 	return updated
+}
+
+func withGzipResponsesContextLengthCode(body []byte) []byte {
+	r, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return body
+	}
+	defer r.Close()
+	decoded, err := io.ReadAll(io.LimitReader(r, maxCloudErrorBodySize+1))
+	if err != nil || len(decoded) > maxCloudErrorBodySize {
+		return body
+	}
+	updated := withResponsesContextLengthCode(decoded)
+	if bytes.Equal(updated, decoded) {
+		return body
+	}
+
+	var compressed bytes.Buffer
+	w := gzip.NewWriter(&compressed)
+	if _, err := w.Write(updated); err != nil {
+		return body
+	}
+	if err := w.Close(); err != nil {
+		return body
+	}
+	return compressed.Bytes()
 }
 
 func copyProxyResponseBody(dst http.ResponseWriter, src io.Reader) error {
