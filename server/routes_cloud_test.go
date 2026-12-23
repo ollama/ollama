@@ -46,99 +46,6 @@ func TestStatusHandler(t *testing.T) {
 	}
 }
 
-func TestCloudResponsesWebSearchContextLengthError(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	setTestHome(t, t.TempDir())
-	const start = "The prompt is too long: "
-	const detail = "301, model maximum context length: 300 (ref: client(request-1))"
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/chat" {
-			t.Errorf("upstream path = %q, want /api/chat", r.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		// Pad past the proxy's 32 KiB read buffer so the JSON is split even if
-		// both chunks arrive before the proxy reads the body.
-		const first = `{"error":"` + start
-		_, _ = io.WriteString(w, strings.Repeat(" ", (32<<10)-len(first))+first)
-		w.(http.Flusher).Flush()
-		_, _ = io.WriteString(w, detail+`"}`)
-	}))
-	defer upstream.Close()
-	previousURL, previousSign := cloudProxyBaseURL, cloudProxySignRequest
-	cloudProxyBaseURL = upstream.URL
-	cloudProxySignRequest = func(context.Context, *http.Request) error { return nil }
-	t.Cleanup(func() {
-		cloudProxyBaseURL, cloudProxySignRequest = previousURL, previousSign
-	})
-
-	s := Server{}
-	router, err := s.GenerateRoutes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			body := fmt.Sprintf(`{"model":"kimi-k2.5:cloud","input":"hello","truncation":"disabled","stream":%t,"tools":[{"type":"web_search"}]}`, stream)
-			w := NewRecorder()
-			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
-			if w.Code != http.StatusBadRequest {
-				t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
-			}
-			assertResponsesContextError(t, w.Body.Bytes(), start+detail, "context_length_exceeded")
-		})
-	}
-}
-
-func TestCloudResponsesWebSearchErrorBody(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	setTestHome(t, t.TempDir())
-
-	s := Server{}
-	router, err := s.GenerateRoutes()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	const signin = `{"error":"unauthorized","signin_url":"https://ollama.com/signin/test"}`
-	const signinOnly = `{"signin_url":"https://ollama.com/signin/test"}`
-	const rateLimit = `{"error":"slow down"}`
-	padding := strings.Repeat(" ", maxCloudErrorBodySize-len(rateLimit)+1)
-	for _, test := range []struct {
-		name       string
-		status     int
-		body       string
-		earlyEOF   bool
-		wantStatus int
-		wantBody   string
-	}{
-		{"padding over limit", 401, signin + padding, false, 401, `"signin_url":"https://ollama.com/signin/test"`},
-		{"complete before EOF", 429, rateLimit, true, 429, `"message":"slow down"`},
-		{"object over limit", 429, padding + rateLimit, false, 502, "failed to read cloud response"},
-		{"incomplete at EOF", 429, rateLimit[:len(rateLimit)-1], true, 502, "failed to read cloud response"},
-		{"sign-in URL only at EOF", 401, signinOnly, true, 401, `"signin_url":"https://ollama.com/signin/test"`},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if test.earlyEOF {
-					w.Header().Set("Content-Length", fmt.Sprint(len(test.body)+1))
-				}
-				w.WriteHeader(test.status)
-				_, _ = io.WriteString(w, test.body)
-			}))
-			defer upstream.Close()
-			withCloudProxyBaseURL(t, upstream.URL)
-
-			const body = `{"model":"test:cloud","input":"hello","tools":[{"type":"web_search"}]}`
-			w := NewRecorder()
-			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
-			if w.Code != test.wantStatus || !strings.Contains(w.Body.String(), test.wantBody) {
-				t.Fatalf("status = %d, body = %s, want %d containing %q", w.Code, w.Body.String(), test.wantStatus, test.wantBody)
-			}
-		})
-	}
-}
-
 func TestCloudDisabledBlocksRemoteOperations(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())
@@ -909,87 +816,7 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 	})
 }
 
-func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	setTestHome(t, t.TempDir())
-
-	chatCalls := 0
-	searchCalls := 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/chat":
-			chatCalls++
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			if chatCalls == 1 {
-				_, _ = io.WriteString(w, `{"message":{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"web_search","arguments":{"query":"latest Ollama release"}}}]},"done":false}`+"\n")
-				_, _ = io.WriteString(w, `{"message":{"role":"assistant"},"done":true,"prompt_eval_count":12,"prompt_eval_cached_count":5,"eval_count":4}`+"\n")
-				return
-			}
-			_, _ = io.WriteString(w, `{"message":{"role":"assistant","content":"Ollama [release](https://ollama.com/release)."},"done":true,"prompt_eval_count":20,"prompt_eval_cached_count":17,"eval_count":6}`)
-		case "/api/web_search":
-			searchCalls++
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"results":[{"title":"Ollama release","url":"https://ollama.com/release","content":"current release"}]}`)
-		default:
-			t.Fatalf("unexpected upstream path %q", r.URL.Path)
-		}
-	}))
-	defer upstream.Close()
-
-	originalBaseURL := cloudProxyBaseURL
-	originalSignRequest := cloudProxySignRequest
-	cloudProxyBaseURL = upstream.URL
-	cloudProxySignRequest = func(context.Context, *http.Request) error { return nil }
-	t.Cleanup(func() {
-		cloudProxyBaseURL = originalBaseURL
-		cloudProxySignRequest = originalSignRequest
-	})
-
-	s := &Server{}
-	router, err := s.GenerateRoutes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	local := httptest.NewServer(router)
-	defer local.Close()
-	t.Setenv("OLLAMA_HOST", local.URL)
-
-	reqBody := `{
-		"model":"kimi-k2.5:cloud",
-		"input":"Find the latest Ollama release",
-		"stream":true,
-		"tools":[{"type":"web_search","external_web_access":false}]
-	}`
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, local.URL+"/v1/responses", bytes.NewBufferString(reqBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := local.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, body)
-	}
-	if chatCalls != 2 || searchCalls != 1 {
-		t.Fatalf("chat calls = %d, search calls = %d; want 2 and 1", chatCalls, searchCalls)
-	}
-	if !bytes.Contains(body, []byte("response.web_search_call.completed")) || !bytes.Contains(body, []byte("https://ollama.com/release")) {
-		t.Fatalf("missing native web search result and citation: %s", body)
-	}
-	if bytes.Contains(body, []byte("response.function_call_arguments")) || bytes.Contains(body, []byte(`"type":"function_call"`)) {
-		t.Fatalf("private web_search function leaked: %s", body)
-	}
-	if !bytes.Contains(body, []byte(`"input_tokens_details":{"cached_tokens":22}`)) {
-		t.Fatalf("missing aggregated cached token usage: %s", body)
-	}
-}
-
-func TestCloudResponsesUnsupportedWebSearchPassthrough(t *testing.T) {
+func TestCloudResponsesWebSearchPassthrough(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())
 
@@ -1029,7 +856,7 @@ func TestCloudResponsesUnsupportedWebSearchPassthrough(t *testing.T) {
 	local := httptest.NewServer(router)
 	defer local.Close()
 
-	for _, toolType := range []string{"web_search_preview", "web_search_invalid"} {
+	for _, toolType := range []string{"web_search", "web_search_preview", "web_search_invalid"} {
 		t.Run(toolType, func(t *testing.T) {
 			capture.path = ""
 			capture.body = ""
@@ -1057,7 +884,7 @@ func TestCloudResponsesUnsupportedWebSearchPassthrough(t *testing.T) {
 				t.Fatalf("upstream path = %q, want /v1/responses", capture.path)
 			}
 			if !strings.Contains(capture.body, fmt.Sprintf(`"type":%q`, toolType)) {
-				t.Fatalf("unsupported web-search tool was not passed through: %s", capture.body)
+				t.Fatalf("web search tool was not passed through: %s", capture.body)
 			}
 		})
 	}

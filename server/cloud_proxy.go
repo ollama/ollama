@@ -34,7 +34,6 @@ const (
 
 	// maxDecompressedBodySize limits the size of a decompressed request body
 	maxDecompressedBodySize = 20 << 20
-	maxCloudErrorBodySize   = 64 << 10
 )
 
 var (
@@ -122,11 +121,8 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 			return
 		}
 
-		// Keep server-side web search on the local compatibility middleware path.
-		// The converted model requests use Ollama's /api/chat contract, including
-		// for cloud models; all other cloud compatibility traffic remains raw
-		// passthrough.
-		if hasWebSearchTool(c.Request.URL.Path, body) {
+		// Keep Anthropic web search on the local /api/chat path.
+		if c.Request.URL.Path == "/v1/messages" && hasWebSearchTool(body) {
 			c.Set(cloudWebSearchOrchestrationKey, true)
 			c.Next()
 			return
@@ -246,17 +242,14 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 	c.Status(resp.StatusCode)
 
-	switch {
-	case transformChat && resp.StatusCode == http.StatusOK:
+	if transformChat && resp.StatusCode == http.StatusOK {
 		var request struct {
 			Stream *bool `json:"stream"`
 		}
 		if err = json.Unmarshal(body, &request); err == nil {
 			err = copyCloudChatResponse(c.Writer, resp.Body, request.Stream == nil || *request.Stream)
 		}
-	case transformChat && c.Request.URL.Path == "/v1/responses":
-		err = copyCloudResponsesError(c.Writer, resp.Body)
-	default:
+	} else {
 		err = copyProxyResponseBody(c.Writer, resp.Body)
 	}
 	if err != nil {
@@ -356,22 +349,7 @@ func extractModelField(body []byte) (string, bool) {
 	return model, model != ""
 }
 
-func hasWebSearchTool(path string, body []byte) bool {
-	if len(body) == 0 {
-		return false
-	}
-
-	if path == "/v1/responses" {
-		var payload struct {
-			Tools []openai.ResponsesTool `json:"tools"`
-		}
-		return json.Unmarshal(body, &payload) == nil && openai.HasWebSearchTool(payload.Tools)
-	}
-
-	if path != "/v1/messages" {
-		return false
-	}
-
+func hasWebSearchTool(body []byte) bool {
 	var payload struct {
 		Tools []struct {
 			Type string `json:"type"`
@@ -547,29 +525,6 @@ func copyProxyResponseBody(dst http.ResponseWriter, src io.Reader) error {
 			return err
 		}
 	}
-}
-
-// The Responses writer needs a complete error in a single write.
-func copyCloudResponsesError(w http.ResponseWriter, r io.Reader) error {
-	body, err := io.ReadAll(io.LimitReader(r, maxCloudErrorBodySize+1))
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return err
-	}
-	if err == nil && len(body) > maxCloudErrorBodySize {
-		err = fmt.Errorf("error body exceeds %d bytes", maxCloudErrorBodySize)
-	}
-	if err != nil {
-		// The read may have stopped in trailing whitespace after a complete error.
-		body = body[:min(len(body), maxCloudErrorBodySize)]
-		if !json.Valid(body) {
-			return err
-		}
-	}
-	if len(body) == 0 {
-		return nil
-	}
-	_, err = w.Write(body)
-	return err
 }
 
 // copyCloudChatResponse frames JSON records for compatibility writers and holds
