@@ -27,7 +27,15 @@ func (in *keyInput) Read(buf []byte) (int, error) {
 	if err != nil {
 		return start + n, err
 	}
-	return in.translate(buf[:start+n]), nil
+	n = in.translate(buf[:start+n])
+	// Outside Kitty and bracketed paste, a trailing ESC can also be a
+	// standalone key. Don't wait for another keystroke to deliver it.
+	if len(in.pending) == 1 && !in.kitty && !in.paste && !in.escapeContinues() {
+		buf[n] = '\x1b'
+		n++
+		in.pending = nil
+	}
+	return n, nil
 }
 
 // Bubble Tea v1 doesn't decode CSI u. Translate just the extended keys it
@@ -42,8 +50,7 @@ func (in *keyInput) translate(buf []byte) int {
 		}
 		out = append(out, buf[:i]...)
 		buf = buf[i:]
-		// Only Kitty encodes a standalone Escape as CSI 27 u.
-		if (len(buf) == 1 && !in.kitty) || (len(buf) > 1 && buf[1] != '[') {
+		if len(buf) > 1 && buf[1] != '[' {
 			out = append(out, buf[0])
 			buf = buf[1:]
 			continue

@@ -685,6 +685,10 @@ def run(server, root, binary, screens, compaction_only):
         resized("45-viewport", 96, "Message Ollama")
         send("Check the viewport")
         screen("45-tail", "answer row 069", "esc stop", absent=("REASONING-0",))
+        # Put ESC at the end of Bubble Tea's 256-byte read during a paused turn.
+        tm("send-keys", "-l", "x" * 255 + "\x1b[27;2;13~second line")
+        screen("45-split-enter", "answer row 069", "│ second line", "esc stop", absent=("[27;2;13~", "Interrupted"))
+        tm("send-keys", "C-u")
         send("/?")
         screen("45-live-help", "Command output", "/help /?", "Show commands", editor=False, mouse=False)
         tm("send-keys", "C-End")
@@ -797,6 +801,7 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "PageUp")
         screen("48-history", "Finished Use the model default", "ctrl+o tools")
         tm("send-keys", "Escape")
+        screen("48-history-closed", "Message Ollama", "shift+tab permissions")
         send("/model suggest-local")
         screen("48-switch", "Switched to suggest-local", "Message Ollama")
         send("Second local message")
@@ -892,6 +897,7 @@ def run(server, root, binary, screens, compaction_only):
                "Auto review allowed (low risk) · fixture-local-review", "Explicitly requested test.",
                "\nfixture-ok\n", editor=False, mouse=False)
         tm("send-keys", "Escape")
+        screen("50-review-closed", "Finished Run the local fixture", "shift+tab permissions")
         send("/set quiet")
         server.local_context = 8192
         send("/reviewer")
@@ -907,6 +913,7 @@ def run(server, root, binary, screens, compaction_only):
         reviews = screen("50-quiet-details", "Tool output", "Bash · done", "Explicitly requested test.", editor=False)
         assert reviews.count("Explicitly requested test.") == 2, reviews
         tm("send-keys", "Escape")
+        screen("50-quiet-closed", "Finished Check quiet review", "shift+tab permissions")
         send("/think max")
         screen("50-official-max", "Model effort max for the next request")
         send("Check failed review")
@@ -918,6 +925,7 @@ def run(server, root, binary, screens, compaction_only):
         screen("50-tool-review-error", "Bash · denied", "Review failed: fixture reviewer unavailable",
                "Denied by you", editor=False)
         tm("send-keys", "Escape")
+        screen("50-error-closed", "Finished Check failed review", "shift+tab permissions")
         send("Check without allocation")
         screen("50-local-fallback", "Allow this action?", "·  ask  ·", "of 8K", absent=("auto unavailable",))
         tm("send-keys", "3")
@@ -1083,6 +1091,7 @@ def run(server, root, binary, screens, compaction_only):
         send("/system")
         screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
         tm("send-keys", "Escape")
+        screen("54-idle-closed", "Done inspecting.", "shift+tab permissions")
         send("/save trace")
         screen("54-saved", "Saved trace.json", "shift+tab permissions")
         raw = (project / "trace.json").read_text()
@@ -1100,6 +1109,7 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "C-o")
         screen("54-loaded-tools", "Tool output", "$ printf preview-ok", editor=False, absent=("PRIVATE-REASONING",))
         tm("send-keys", "Escape")
+        screen("54-loaded-closed", "Loaded trace.json", "shift+tab permissions")
         send("Continue restored chat")
         screen("54-continued", "Finished Continue restored chat", "shift+tab permissions")
         restored = server.restored["Continue restored chat"]
@@ -1119,6 +1129,7 @@ def run(server, root, binary, screens, compaction_only):
         send("/prompt")
         screen("56-prompt", "Request preview", "Inspect five files", editor=False, absent=hidden)
         tm("send-keys", "Escape")
+        screen("56-prompt-closed", "Verifying…", "Message Ollama", "esc stop", absent=hidden)
         tm("send-keys", "-l", "keep my draft")
         screen("56-draft", "Verifying…", "│ keep my draft", absent=hidden)
         finish_verify.set()
@@ -1195,12 +1206,9 @@ def run(server, root, binary, screens, compaction_only):
             tm("set-option", "-s", "extended-keys", "on")
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--yolo"]))
         screen("59-full", "·  full", "shift+tab permissions")
-        for name in ("01-full", "02-live-full", "59-full"):
-            footer = next(line for line in (screens / (name + ".ansi")).read_text().splitlines() if "·  full" in line)
-            color = re.search(r"\x1b\[38;2;(\d+);(\d+);(\d+)m", footer)
-            assert color, footer
-            red, green, blue = map(int, color.groups())
-            assert red > green > blue, f"expected an amber Full indicator: {footer!r}"
+        for name in ("01-ask", "01-auto", "01-full", "02-live-full", "59-full"):
+            footer = next(line for line in (screens / (name + ".ansi")).read_text().splitlines() if "writer:cloud  ·  " in line)
+            assert footer.startswith("\x1b[2mwriter:cloud"), f"{name}: expected a dim footer, got {footer!r}"
         tm("send-keys", "-l", "First line")
         if extended_keys:
             tm("send-keys", "S-Enter")
