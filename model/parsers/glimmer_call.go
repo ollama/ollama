@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -380,8 +381,9 @@ func (g glimmerSchema) has(key string) (ok bool) {
 }
 
 // types returns the JSON types that a parameter can have. If it's limited to
-// some strings, "string" is one only if raw is.
+// some strings, "string" is one only if raw is, and then it's the only one.
 func (g glimmerSchema) types(key, raw string) (types []string) {
+	literal := false
 	g.each(map[string]any(g), func(object map[string]any) {
 		properties, _ := object["properties"].(map[string]any)
 		property, ok := properties[key]
@@ -393,9 +395,7 @@ func (g glimmerSchema) types(key, raw string) (types []string) {
 			if value, ok := s["const"]; ok {
 				values, limited = []any{value}, true
 			}
-			if slices.Contains(values, any(raw)) {
-				types = append(types, "string")
-			}
+			literal = literal || slices.Contains(values, any(raw))
 			named, _ := s["type"].([]any)
 			if name, ok := s["type"].(string); ok {
 				named = []any{name}
@@ -407,10 +407,13 @@ func (g glimmerSchema) types(key, raw string) (types []string) {
 			}
 		})
 	})
+	if literal {
+		return []string{"string"}
+	}
 	return types
 }
 
-var glimmerNumber = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
+var glimmerNumber = regexp.MustCompile(`^([+-]?)0*(\d*)(?:\.(\d*))?([eE][+-]?\d+)?$`)
 
 // value reads a parameter the way Meta's server does. A value that doesn't fit
 // the schema is returned as is, so that the client can tell the model.
@@ -450,8 +453,15 @@ func (g glimmerSchema) value(key, raw string) any {
 		if is("boolean") && (strings.EqualFold(text, "true") || strings.EqualFold(text, "false")) {
 			return strings.EqualFold(text, "true")
 		}
-		if f, err := strconv.ParseFloat(text, 64); (integer || number) && err == nil && glimmerNumber.MatchString(text) {
-			v, text = f, strconv.FormatFloat(f, 'g', -1, 64)
+		// The model also writes numbers that aren't JSON, like +5, 007, .5 and 5.
+		if m := glimmerNumber.FindStringSubmatch(text); m != nil && (integer || number) {
+			if f, err := strconv.ParseFloat(text, 64); err == nil {
+				v, text = f, strings.TrimPrefix(m[1], "+")+cmp.Or(m[2], "0")
+				if m[3] != "" {
+					text += "." + m[3]
+				}
+				text += m[4]
+			}
 		}
 	}
 	switch v := v.(type) {
