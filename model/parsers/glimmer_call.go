@@ -72,7 +72,7 @@ func (p *GlimmerParser) readCall(text string, done bool) (bool, error) {
 				break // it's part of a value
 			}
 			if p.params == 0 && !p.unsure {
-				if p.parseCalls(text[:p.pos], false) == nil {
+				if _, err := p.parseCalls(text[:p.pos], false); err == nil {
 					return true, nil
 				}
 				p.unsure = true
@@ -91,11 +91,15 @@ func (p *GlimmerParser) readCall(text string, done bool) (bool, error) {
 }
 
 // finishCall reads a call that's over, even if it isn't clear where a parameter
-// ends. It doesn't take what the model wrote after giving up on the call.
+// ends. It doesn't take what the model wrote after giving up on the call. But if
+// the response was cut off, the call isn't over.
 func (p *GlimmerParser) finishCall(text string) (bool, error) {
-	err := p.parseCalls(text, false)
+	whole, err := p.parseCalls(text, false)
+	if err != nil && !p.cutOff {
+		whole, err = p.parseCalls(text[:glimmerMessageEnd(text)], true)
+	}
 	if err != nil {
-		err = p.parseCalls(text[:glimmerMessageEnd(text)], true)
+		p.calls = append(p.calls, whole...)
 	}
 	return err == nil, err
 }
@@ -116,10 +120,11 @@ func glimmerMessageEnd(s string) int {
 	}
 }
 
-// parseCalls returns the calls at the start of s. There's normally one to a
+// parseCalls reads the calls at the start of s. There's normally one to a
 // message, but like Meta's server this takes several, or one without a
 // <atem:function_calls>. If guess is set, s has a parameter without a clear end.
-func (p *GlimmerParser) parseCalls(s string, guess bool) error {
+// If it fails, it returns the calls that are followed by another tag.
+func (p *GlimmerParser) parseCalls(s string, guess bool) (whole []api.ToolCall, err error) {
 	var calls []api.ToolCall
 	rest, open := s, 0
 	for {
@@ -128,6 +133,7 @@ func (p *GlimmerParser) parseCalls(s string, guess bool) error {
 		if tag == "" {
 			break
 		}
+		whole = calls
 		rest = rest[len(tag):]
 		switch tag {
 		case glimmerCallsOpen:
@@ -137,10 +143,7 @@ func (p *GlimmerParser) parseCalls(s string, guess bool) error {
 		default:
 			call, after, err := p.parseCall(rest, guess)
 			if err != nil {
-				if guess {
-					p.calls = append(p.calls, calls...) // the ones before it are whole
-				}
-				return fmt.Errorf("parse Glimmer call to %q: %w", call.Function.Name, err)
+				return whole, fmt.Errorf("parse Glimmer call to %q: %w", call.Function.Name, err)
 			}
 			call.Function.Index = p.callIndex + len(calls)
 			calls = append(calls, call)
@@ -148,7 +151,7 @@ func (p *GlimmerParser) parseCalls(s string, guess bool) error {
 		}
 	}
 	if len(calls) == 0 || open > 0 {
-		return errors.New("parse Glimmer call: unfinished " + glimmerCallsOpen)
+		return whole, errors.New("parse Glimmer call: unfinished " + glimmerCallsOpen)
 	}
 
 	p.calls = append(p.calls, calls...)
@@ -157,7 +160,7 @@ func (p *GlimmerParser) parseCalls(s string, guess bool) error {
 	p.started = false // another header can follow, even without an end tag
 	p.used += len(s) - len(rest)
 	p.pos = 0
-	return nil
+	return nil, nil
 }
 
 func (p *GlimmerParser) parseCall(s string, guess bool) (call api.ToolCall, rest string, err error) {
@@ -257,10 +260,10 @@ func glimmerValueLen(s string, guess bool, expected func(string) bool) int {
 // call, or the end of the message.
 func glimmerCallEnds(s string) bool {
 	s = strings.TrimLeft(s, glimmerSpace)
-	tag, _ := glimmerTag(s, true, glimmerEndMessageTag, glimmerEndTurnTag, glimmerAssistant, glimmerCallsOpen, glimmerInvokeOpen)
+	tag, partial := glimmerTag(s, false, glimmerEndMessageTag, glimmerEndTurnTag, glimmerAssistant, glimmerCallsOpen, glimmerInvokeOpen)
 	switch tag {
 	case "":
-		return s == ""
+		return partial // s is empty, or ends inside the tag
 	case glimmerEndMessageTag, glimmerEndTurnTag:
 		s = strings.TrimLeft(s[len(tag):], glimmerSpace)
 	case glimmerCallsOpen, glimmerInvokeOpen:

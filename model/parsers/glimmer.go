@@ -31,6 +31,7 @@ type GlimmerParser struct {
 	tools        map[string]api.Tool
 	emitThinking bool
 	callIndex    int
+	cutOff       bool // the token limit ended the response
 
 	buf     strings.Builder
 	used    int  // how much of buf has been returned
@@ -55,6 +56,7 @@ type GlimmerParser struct {
 
 func (p *GlimmerParser) HasToolSupport() bool     { return true }
 func (p *GlimmerParser) HasThinkingSupport() bool { return true }
+func (p *GlimmerParser) CutOff()                  { p.cutOff = true }
 
 func (p *GlimmerParser) PreservedTokens() []string {
 	return []string{glimmerStartTag, glimmerMessageTag, glimmerEndMessageTag, glimmerEndTurnTag}
@@ -117,6 +119,9 @@ func (p *GlimmerParser) readHeader(text string, done bool) bool {
 	}
 	if partial {
 		n = len(text) // the response ends inside the header
+	}
+	if n == 0 {
+		to = p.to // this is the rest of a message that had a call
 	}
 	p.started = true
 	p.startMessage(to, n)
@@ -218,8 +223,8 @@ func (p *GlimmerParser) nextMessage(s, tag string, done bool) (to string, n int,
 		return "", len(s), false // the response ends here, or inside the header
 	case n == 0:
 		return "", 0, false
-	case ended && (p.to == "self" || p.to == "commentary"):
-		// These often leave code open.
+	case ended && (p.to == "self" || p.to == "commentary" && p.shown == 0):
+		// These often leave code open, and thinking has half-written calls.
 	case !ended && (p.to == "user" || !p.knows(to) || p.shown > 0 || p.lines.inCode()):
 		// An answer comes last, so it has to end before another message.
 		return "", 0, false

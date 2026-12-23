@@ -28,6 +28,14 @@ type Parser interface {
 	HasThinkingSupport() bool
 }
 
+// CutOffParser is a Parser that needs to know if the token limit ended the
+// response. What it has by then can look like a whole tool call.
+type CutOffParser interface {
+	Parser
+	// CutOff is called before the last Add.
+	CutOff()
+}
+
 type ParserConstructor func() Parser
 
 type ParserRegistry struct {

@@ -125,6 +125,8 @@ func TestGlimmerParser(t *testing.T) {
 		{"header in inline code", " to=self<|message|>It's `<|start|>assistant to=user<|message|>`." + glimmerNext + " to=user<|message|>Hi", glimmerResult{thinking: "It's `<|start|>assistant to=user<|message|>`.", content: "Hi"}},
 		{"messages in inline code", " to=user<|message|>See `<|eom|> to=user<|message|>`.", glimmerResult{content: "See `<|eom|> to=user<|message|>`."}},
 		{"a ` before a call", " to=user<|message|>The ` isn't escaped." + glimmerNext + readA, glimmerResult{content: "The ` isn't escaped.", calls: []string{`read {"path":"a"}`}}},
+		{"messages in a call that an update shows", " to=commentary<|message|>" + glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>"), glimmerResult{content: glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>")}},
+		{"half-written call in thinking", " to=self<|message|>" + glimmerBlock("read", "path", "a")[:75] + glimmerNext + " to=user<|message|>Hi", glimmerResult{thinking: glimmerBlock("read", "path", "a")[:75], content: "Hi"}},
 		{"messages in a call that's shown", " to=user<|message|>" + glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>"), glimmerResult{content: glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>")}},
 		{"tags mentioned before a call", " to=user<|message|><atem:invoke name=\"x\"> is missing." + glimmerNext + readA, glimmerResult{content: "<atem:invoke name=\"x\"> is missing.", calls: []string{`read {"path":"a"}`}}},
 		{"code block that thinking leaves open", " to=self<|message|>```" + glimmerNext + " to=user<|message|>Hi<|eot|>", glimmerResult{thinking: "```", content: "Hi"}},
