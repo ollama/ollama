@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'tokenizer/**'
+      - 'go.mod' # a Go upgrade can change Unicode tables
       - '.github/workflows/test-tokenizer.yaml'
   workflow_dispatch:
 
@@ -44,3 +45,8 @@ jobs:
             echo "Tokenizer CI must run every case without skips" >&2
             exit 1
           fi
+      - name: Fuzz briefly
+        run: |
+          for f in $(grep -oh 'func Fuzz[A-Za-z]*' tokenizer/*_test.go | cut -c6-); do
+            go test ./tokenizer -run '^$' -fuzz "^$f\$" -fuzztime 20s
+          done
