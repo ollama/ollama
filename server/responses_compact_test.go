@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -601,6 +602,39 @@ func TestResponsesCompactionRepairsMalformedSummaryOnce(t *testing.T) {
 	}
 	if !bytes.Contains(bodies[1], []byte("previous create_summary call was invalid")) {
 		t.Fatalf("repair request does not explain the validation error: %s", bodies[1])
+	}
+}
+
+func TestResponsesCompactionLogsRejectedSummaries(t *testing.T) {
+	local, capture := newCompactionTestServer(t, func(attempt int, w http.ResponseWriter, _ *http.Request, _ []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		if attempt == 1 {
+			_, _ = w.Write([]byte(`{"output":[]}`))
+			return
+		}
+		_, _ = w.Write(summaryResponse(t, "private-summary", []string{"private-ref"}))
+	})
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	status, _, body := postCompactionRequest(t, local, "/v1/responses", `{
+		"model":"fixture:cloud","stream":true,
+		"input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]
+	}`)
+	paths, _ := capture.snapshot()
+	if status != http.StatusInternalServerError || len(paths) != 2 {
+		t.Fatalf("status=%d requests=%d body=%s", status, len(paths), body)
+	}
+	if strings.Contains(logs.String(), "private-") || bytes.Contains(body, []byte("private-")) {
+		t.Fatal("compaction diagnostics exposed model output")
+	}
+	for _, reason := range []string{"summary_call_count", "unknown_item"} {
+		if !strings.Contains(logs.String(), "reason="+reason) {
+			t.Errorf("missing rejection reason %q in debug logs", reason)
+		}
 	}
 }
 
