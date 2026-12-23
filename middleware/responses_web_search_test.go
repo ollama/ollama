@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -286,6 +287,122 @@ func TestWebSearchResponsesWriterStreamingHidesInternalFunction(t *testing.T) {
 	}
 	if strings.Contains(body, "response.function_call_arguments") || strings.Contains(body, `"type":"function_call"`) {
 		t.Fatalf("internal function call leaked: %s", body)
+	}
+}
+
+func TestWebSearchResponsesWriterOutputLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	call := api.ToolCall{ID: "call_1", Function: api.ToolCallFunction{Name: "web_search", Arguments: testArgs(map[string]any{"query": "weather"})}}
+	message := api.Message{ToolCalls: []api.ToolCall{call}}
+	partial := api.Message{Content: "Checking", ToolCalls: []api.ToolCall{call}}
+	for _, tt := range []struct {
+		name         string
+		stream       bool
+		chunks       []api.ChatResponse
+		wantSearches int
+	}{
+		{name: "initial", stream: true, chunks: []api.ChatResponse{{Message: partial}, {Done: true, DoneReason: "length"}}},
+		{name: "follow-up", chunks: []api.ChatResponse{{Message: message, Done: true}}, wantSearches: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			base := BaseWriter{ResponseWriter: ctx.Writer}
+			converter := openai.NewResponsesStreamConverter("resp_test", "msg_test", "m", openai.ResponsesRequest{})
+			searches := 0
+			writer := &WebSearchResponsesWriter{
+				BaseWriter: base,
+				inner:      &ResponsesWriter{BaseWriter: base, stream: tt.stream, converter: converter},
+				chat:       &api.ChatRequest{},
+				search: func(context.Context, string) (*api.WebSearchResponse, error) {
+					searches++
+					return &api.WebSearchResponse{}, nil
+				},
+				followUpChat: func(context.Context, []api.Message, api.Tools) (api.ChatResponse, error) {
+					return api.ChatResponse{Message: partial, Done: true, DoneReason: "length"}, nil
+				},
+			}
+			for _, chunk := range tt.chunks {
+				if err := json.NewEncoder(writer).Encode(chunk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := recorder.Body.String()
+			if searches != tt.wantSearches {
+				t.Fatalf("searches = %d, want %d", searches, tt.wantSearches)
+			}
+			if strings.Contains(body, `"type":"function_call"`) || !strings.Contains(body, partial.Content) || !strings.Contains(body, `"reason":"max_output_tokens"`) {
+				t.Fatalf("unexpected response: %s", body)
+			}
+		})
+	}
+}
+
+func TestResponsesMiddlewareWebSearchOutputBudget(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	search := func(tokens int) api.ChatResponse {
+		call := api.ToolCall{Function: api.ToolCallFunction{Name: "web_search", Arguments: testArgs(map[string]any{"query": "weather"})}}
+		return api.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{call}}, Done: true, DoneReason: "stop", Metrics: api.Metrics{EvalCount: tokens}}
+	}
+	type followUp struct{ limit, used int }
+	// The initial request uses 30 tokens, leaving 70 for the first follow-up.
+	twoSearches := []followUp{{70, 40}, {30, 30}}
+	for _, tt := range []struct {
+		name   string
+		stream bool
+		limit  int
+		want   []followUp
+	}{
+		{name: "exhausted before first search", limit: 30},
+		{name: "two searches", limit: 100, want: twoSearches},
+		{name: "two searches streaming", stream: true, limit: 100, want: twoSearches},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var followUps atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Options api.Options }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				i := int(followUps.Add(1)) - 1
+				if i >= len(tt.want) {
+					t.Error("unexpected follow-up after exhausting max_output_tokens")
+					return
+				}
+				if want := tt.want[i].limit; req.Options.NumPredict != want {
+					t.Errorf("follow-up %d: num_predict = %d, want %d", i+1, req.Options.NumPredict, want)
+				}
+				if err := json.NewEncoder(w).Encode(search(tt.want[i].used)); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+
+			searches := 0
+			router := gin.New()
+			router.POST("/v1/responses", ResponsesMiddleware(), func(c *gin.Context) {
+				writer := c.Writer.(*WebSearchResponsesWriter)
+				writer.search = func(context.Context, string) (*api.WebSearchResponse, error) {
+					searches++
+					return &api.WebSearchResponse{}, nil
+				}
+				if err := json.NewEncoder(c.Writer).Encode(search(30)); err != nil {
+					t.Fatal(err)
+				}
+			})
+			body := fmt.Sprintf(`{"model":"m","input":"weather","tools":[{"type":"web_search"}],"stream":%t,"max_output_tokens":%d}`, tt.stream, tt.limit)
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+			if searches != len(tt.want) || int(followUps.Load()) != len(tt.want) {
+				t.Fatalf("searches = %d, follow-ups = %d, want %d each", searches, followUps.Load(), len(tt.want))
+			}
+			output := recorder.Body.String()
+			if !strings.Contains(output, `"reason":"max_output_tokens"`) || !strings.Contains(output, fmt.Sprintf(`"output_tokens":%d`, tt.limit)) {
+				t.Fatalf("unexpected response: %s", output)
+			}
+		})
 	}
 }
 
