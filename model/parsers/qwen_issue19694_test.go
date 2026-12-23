@@ -246,26 +246,31 @@ func TestQwen35ParserEmptyFinalChunkFlushesToolParser(t *testing.T) {
 // call, the stream must end or another call must start. The whole blob stays
 // literal thinking text.
 func TestQwen35ParserCallFollowedByProseIsLiteralThinking(t *testing.T) {
-	parser := ParserForName("qwen3.5")
-	if parser == nil {
-		t.Fatal("expected qwen3.5 parser")
-	}
-	parser.Init(issue19694Tools(), nil, nil)
+	// qwen4 reuses this parser, so the same boundary must hold there too.
+	for _, name := range []string{"qwen3.5", "qwen4"} {
+		t.Run(name, func(t *testing.T) {
+			parser := ParserForName(name)
+			if parser == nil {
+				t.Fatalf("expected %s parser", name)
+			}
+			parser.Init(issue19694Tools(), nil, nil)
 
-	input := "Thinking <tool_call><function=get_weather><parameter=location>\nSF\n</parameter></function></tool_call> some prose</think>Answer."
-	content, thinking, calls, err := parser.Add(input, true)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(calls) != 0 {
-		t.Fatalf("expected 0 tool calls, got %d", len(calls))
-	}
-	wantThinking := "Thinking <tool_call><function=get_weather><parameter=location>\nSF\n</parameter></function></tool_call> some prose"
-	if thinking != wantThinking {
-		t.Fatalf("expected thinking %q, got %q", wantThinking, thinking)
-	}
-	if content != "Answer." {
-		t.Fatalf("expected content %q, got %q", "Answer.", content)
+			input := "Thinking <tool_call><function=get_weather><parameter=location>\nSF\n</parameter></function></tool_call> some prose</think>Answer."
+			content, thinking, calls, err := parser.Add(input, true)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(calls) != 0 {
+				t.Fatalf("expected 0 tool calls, got %d", len(calls))
+			}
+			wantThinking := "Thinking <tool_call><function=get_weather><parameter=location>\nSF\n</parameter></function></tool_call> some prose"
+			if thinking != wantThinking {
+				t.Fatalf("expected thinking %q, got %q", wantThinking, thinking)
+			}
+			if content != "Answer." {
+				t.Fatalf("expected content %q, got %q", "Answer.", content)
+			}
+		})
 	}
 }
 
