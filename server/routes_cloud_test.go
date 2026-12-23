@@ -896,6 +896,107 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	}
 }
 
+func TestCloudResponsesContextOverflow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+
+	const message = "The prompt is too long: 301, model maximum context length: 300 (ref: fixture)"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `{"error":{"message":%q,"type":"invalid_request_error","code":`, message)
+		w.(http.Flusher).Flush()
+		fmt.Fprint(w, `null},"request_id":"req_1"}`)
+	}))
+	defer upstream.Close()
+	origURL, origSign := cloudProxyBaseURL, cloudProxySignRequest
+	cloudProxyBaseURL = upstream.URL
+	cloudProxySignRequest = func(context.Context, *http.Request) error { return nil }
+	t.Cleanup(func() { cloudProxyBaseURL, cloudProxySignRequest = origURL, origSign })
+
+	router, err := (&Server{}).GenerateRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"test:cloud","input":"test","stream":%t}`, stream)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			var response openai.ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusBadRequest || response.Error.Message != message || response.Error.Code == nil || *response.Error.Code != "context_length_exceeded" {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			}
+			var envelope map[string]json.RawMessage
+			if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if string(envelope["request_id"]) != `"req_1"` {
+				t.Fatalf("upstream fields were not preserved: %s", w.Body)
+			}
+		})
+	}
+}
+
+func TestCloudResponsesWebSearchContextOverflow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+
+	for _, started := range []bool{false, true} {
+		t.Run(fmt.Sprintf("started=%t", started), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/chat" {
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+				if started {
+					fmt.Fprintln(w, `{"message":{"role":"assistant","content":"partial"}}`)
+				} else {
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					// Split the JSON error across HTTP chunks.
+					fmt.Fprint(w, `{"error":`)
+					w.(http.Flusher).Flush()
+					fmt.Fprintln(w, `"The prompt is too long"}`)
+					return
+				}
+				fmt.Fprintln(w, `{"error":"The prompt is too long"}`)
+			}))
+			defer upstream.Close()
+			origURL, origSign := cloudProxyBaseURL, cloudProxySignRequest
+			cloudProxyBaseURL = upstream.URL
+			cloudProxySignRequest = func(context.Context, *http.Request) error { return nil }
+			t.Cleanup(func() { cloudProxyBaseURL, cloudProxySignRequest = origURL, origSign })
+
+			router, err := (&Server{}).GenerateRoutes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"test:cloud","input":"test","tools":[{"type":"web_search"}],"stream":true}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			wantStatus := http.StatusBadRequest
+			if started {
+				wantStatus = http.StatusOK
+				if !strings.Contains(w.Body.String(), "event: response.failed") || !strings.Contains(w.Body.String(), "partial") {
+					t.Fatalf("missing terminal failure or output: %s", w.Body)
+				}
+			}
+			if w.Code != wantStatus || !strings.Contains(w.Body.String(), `"code":"context_length_exceeded"`) {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 func TestCloudResponsesUnsupportedWebSearchPassthrough(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())

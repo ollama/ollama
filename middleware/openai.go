@@ -17,6 +17,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/contextlength"
 	"github.com/ollama/ollama/openai"
 )
 
@@ -542,9 +543,16 @@ func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
 func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	if w.stream {
 		if message, ok := streamErrorMessage(data); ok {
+			code := "server_error"
+			if contextlength.IsMessage(message) {
+				if !w.ResponseWriter.Written() {
+					return len(data), writeResponsesContextLengthError(w.ResponseWriter, message)
+				}
+				code = contextlength.Code
+			}
 			w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 			for _, event := range w.converter.ResponseFailed(map[string]any{
-				"error": openai.ResponsesError{Code: "server_error", Message: message},
+				"error": openai.ResponsesError{Code: code, Message: message},
 			}) {
 				if err := w.writeEvent(event.Event, event.Data); err != nil {
 					return 0, err
@@ -602,9 +610,22 @@ func (w *ResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), json.NewEncoder(w.ResponseWriter).Encode(openai.NewResponsesAuthenticationError(authorizationError.SigninURL))
 	}
 	if code != http.StatusOK {
+		if code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge {
+			if message, ok := streamErrorMessage(data); ok && contextlength.IsMessage(message) {
+				return len(data), writeResponsesContextLengthError(w.ResponseWriter, message)
+			}
+		}
 		return w.writeError(data)
 	}
 	return w.writeResponse(data)
+}
+
+func writeResponsesContextLengthError(w gin.ResponseWriter, message string) error {
+	response := openai.NewError(http.StatusBadRequest, message)
+	response.Error.Code = new(contextlength.Code)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	return json.NewEncoder(w).Encode(response)
 }
 
 // WebSearchResponsesWriter runs the built-in Responses web_search tool on the
@@ -668,7 +689,7 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), nil
 	}
 	if w.Status() != http.StatusOK {
-		return len(data), w.writeWebSearchError(decodeWebSearchResponseError(w.Status(), data), api.Metrics{})
+		return len(data), w.writeWebSearchError(responsesChatError(decodeWebSearchResponseError(w.Status(), data)), api.Metrics{})
 	}
 	if w.inner.stream {
 		if _, ok := streamErrorMessage(data); ok {
@@ -957,7 +978,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			followUp, err = w.callFollowUp(ctx, messages, tools)
 		}
 		if err != nil {
-			return api.ChatResponse{}, calls, usage, err
+			return api.ChatResponse{}, calls, usage, responsesChatError(err)
 		}
 		usage.PromptEvalCount += followUp.Metrics.PromptEvalCount
 		usage.PromptEvalCachedCount = addOptionalInts(usage.PromptEvalCachedCount, followUp.Metrics.PromptEvalCachedCount)
@@ -1177,6 +1198,26 @@ func (w *WebSearchResponsesWriter) writeWebSearchStream(final api.ChatResponse, 
 	return nil
 }
 
+type responsesContextLengthError string
+
+func (e responsesContextLengthError) Error() string { return string(e) }
+
+// A native chat call returns a StatusError before streaming, or just the
+// message when it reads an error from an already-started NDJSON stream.
+func responsesChatError(err error) error {
+	message := err.Error()
+	if status, ok := errors.AsType[api.StatusError](err); ok {
+		if status.StatusCode != http.StatusBadRequest && status.StatusCode != http.StatusRequestEntityTooLarge {
+			return err
+		}
+		message = status.ErrorMessage
+	}
+	if contextlength.IsMessage(message) {
+		return responsesContextLengthError(message)
+	}
+	return err
+}
+
 func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metrics) error {
 	message := err.Error()
 	status := http.StatusBadGateway
@@ -1184,7 +1225,14 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 	signinURL := ""
 	var authorizationError api.AuthorizationError
 	var statusError api.StatusError
+	var overflow responsesContextLengthError
 	switch {
+	case errors.As(err, &overflow):
+		if !w.ResponseWriter.Written() {
+			w.done = true
+			return writeResponsesContextLengthError(w.ResponseWriter, message)
+		}
+		errorCode = contextlength.Code
 	case errors.As(err, &authorizationError):
 		status = authorizationError.StatusCode
 		errorCode = "authentication_error"

@@ -33,11 +33,16 @@ func TestIsCompactionContextLimit(t *testing.T) {
 		{"reported cloud error", 400, `{"error":{"message":"The prompt is too long: 1068408, model maximum context length: 1048576 (ref: 00000000-0000-4000-8000-000000000001)","code":null}}`, true},
 		{"without reference", 400, `{"error":{"message":"The prompt is too long: 100, model maximum context length: 90"}}`, true},
 		{"local runner error", 400, `{"error":{"message":"request (887 tokens) exceeds the available context size (300 tokens), try increasing it","code":null}}`, true},
+		{"MLX runner error", 400, `{"error":{"message":"input length (887 tokens) exceeds the model's maximum context length (300 tokens)","code":null}}`, true},
+		{"llama preflight error", 400, `{"error":{"message":"the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length","code":null}}`, true},
+		{"cloud excess with request id", 400, `{"error":{"message":"The prompt is too long: exceeded max context length by at least 42 tokens (ref: client(request-1))","code":null}}`, true},
 		{"structured code", 400, `{"error":{"message":"input too large","code":"context_length_exceeded"}}`, true},
 		{"structured 413", 413, `{"error":{"code":"context_length_exceeded"}}`, true},
 		{"wrong status", 500, `{"error":{"code":"context_length_exceeded"}}`, false},
 		{"rate limit", 429, `{"error":{"code":"context_length_exceeded"}}`, false},
 		{"other 413", 413, `{"error":{"message":"request body too large"}}`, false},
+		{"without counts", 400, `{"error":{"message":"The prompt is too long"}}`, true},
+		{"different explicit code", 400, `{"error":{"message":"The prompt is too long","code":"invalid_prompt"}}`, false},
 		{"other invalid request", 400, `{"error":{"message":"invalid tool schema","code":"invalid_request_error"}}`, false},
 		{"untrusted embedded phrase", 400, `{"error":{"message":"Invalid input contains: The prompt is too long: 100, model maximum context length: 90"}}`, false},
 		{"untrusted local phrase", 400, `{"error":{"message":"Invalid input contains: request (887 tokens) exceeds the available context size (300 tokens), try increasing it"}}`, false},
@@ -55,6 +60,7 @@ func TestIsCompactionContextLimit(t *testing.T) {
 
 func TestResponsesCompactionOverflowRecovery(t *testing.T) {
 	const overflow = `{"error":{"message":"The prompt is too long: 1068408, model maximum context length: 1048576 (ref: fixture)","type":"invalid_request_error","code":null}}`
+	const overflowWithCode = `{"error":{"code":"context_length_exceeded","message":"The prompt is too long: 1068408, model maximum context length: 1048576 (ref: fixture)","type":"invalid_request_error"}}`
 	const invalid = `{"id":"bad","object":"response","output":[]}`
 	for _, tt := range []struct {
 		name        string
@@ -124,8 +130,14 @@ func TestResponsesCompactionOverflowRecovery(t *testing.T) {
 				if !bytes.Contains(body, []byte("2 older transcript items were omitted")) || !bytes.Contains(body, []byte("latest result")) {
 					t.Fatalf("compaction output lost omission notice or active result: %s", body)
 				}
-			} else if status == http.StatusBadRequest && string(body) != tt.responses[len(tt.responses)-1] {
-				t.Fatalf("did not preserve upstream error: %s", body)
+			} else if status == http.StatusBadRequest {
+				expected := tt.responses[len(tt.responses)-1]
+				if expected == overflow {
+					expected = overflowWithCode
+				}
+				if string(body) != expected {
+					t.Fatalf("did not preserve upstream error: %s", body)
+				}
 			}
 		})
 	}
