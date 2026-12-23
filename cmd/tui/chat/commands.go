@@ -235,7 +235,7 @@ func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cm
 		print = m.transcript.commandText(result.Text, m.layout)
 		if m.transcript.live.screen == liveReader && result.Action == nil {
 			name, _ := SplitCommand(text)
-			m.transcript.page = commandPage(name, result.Text)
+			action = m.openCommandPage(name, result.Text)
 		}
 	}
 	if result.Action != nil {

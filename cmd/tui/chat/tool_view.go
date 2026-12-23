@@ -53,7 +53,7 @@ func (m *chatModel) openToolView() tea.Cmd {
 	t.toolView = v
 	v.reflow(m.layout)
 	if fromHistory {
-		return nil
+		return tea.DisableMouse
 	}
 	return t.enterReader()
 }

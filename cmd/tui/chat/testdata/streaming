@@ -325,7 +325,7 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "-l", text)
         tm("send-keys", "Enter")
 
-    def screen(name, *expected, editor=True, absent=()):
+    def screen(name, *expected, editor=True, absent=(), mouse=None):
         start = time.monotonic()
         while True:
             capture = tm("capture-pane", "-ep")
@@ -348,6 +348,9 @@ def run(server, root, binary, screens, compaction_only):
         assert ":local" not in plain, (name, plain)
         if name != "49-privacy":
             assert "Cloud review sends" not in plain
+        if mouse is not None:
+            tracking = tm("display-message", "-p", "#{mouse_any_flag}").strip()
+            assert tracking == str(int(mouse)), f"{name}: mouse capture = {tracking}, expected {mouse}"
         print(f"PASS {name} ({elapsed:.3f}s)", flush=True)
         return plain
 
@@ -424,8 +427,7 @@ def run(server, root, binary, screens, compaction_only):
         send("/reviewer auto")
         screen("01-idle-auto", "·  auto", "Message Ollama")
         send("hello")
-        screen("01-answer", "› hello", "Finished hello", "Message Ollama", "esc stop")
-        assert tm("display-message", "-p", "#{mouse_any_flag}").strip() == "0"
+        screen("01-answer", "› hello", "Finished hello", "Message Ollama", "esc stop", mouse=False)
         # Reflow the wide composer while the first answer is being committed.
         finish_hello.set()
         side = tm("split-window", "-dhP", "-F", "#{pane_id}", "-l", "101").strip()
@@ -684,11 +686,11 @@ def run(server, root, binary, screens, compaction_only):
         send("Check the viewport")
         screen("45-tail", "answer row 069", "esc stop", absent=("REASONING-0",))
         send("/?")
-        screen("45-live-help", "Command output", "/help /?", "Show commands", editor=False)
+        screen("45-live-help", "Command output", "/help /?", "Show commands", editor=False, mouse=False)
         tm("send-keys", "C-End")
         screen("45-live-help-end", "Exit Ollama", "enter/esc close", editor=False)
         tm("send-keys", "Escape")
-        screen("45-live-help-close", "answer row 069", "Message Ollama", "esc stop")
+        screen("45-live-help-close", "answer row 069", "Message Ollama", "esc stop", mouse=True)
         tm("send-keys", "-l", "keep my draft")
         tm("send-keys", "C-o")
         screen("45-no-tools", "No tool output yet", "│ keep my draft", absent=("REASONING-0",))
@@ -723,14 +725,14 @@ def run(server, root, binary, screens, compaction_only):
         screen("46-running", "Running…", "\n    begin\n", "esc stop")
         tm("send-keys", "-l", "keep draft again")
         tm("send-keys", "C-o")
-        frozen = screen("46-view", "Tool output", "\nbegin\n", "esc close", editor=False)
+        frozen = screen("46-view", "Tool output", "\nbegin\n", "esc close", editor=False, mouse=False)
         (project / "viewer-ready").touch()
         assert viewer_burst.wait(5), "model stalled behind tool viewer"
-        assert screen("46-stable", "Tool output", "esc close", editor=False) == frozen
+        assert screen("46-stable", "Tool output", "esc close", editor=False, mouse=False) == frozen
         tm("send-keys", "Escape")
-        screen("46-overflow", "Viewer answer 069", "│ keep draft again", "esc stop")
+        screen("46-overflow", "Viewer answer 069", "│ keep draft again", "esc stop", mouse=True)
         tm("send-keys", "C-o")
-        screen("46-result-view", "Tool output", "\nend\n", "esc close", editor=False)
+        screen("46-result-view", "Tool output", "\nend\n", "esc close", editor=False, mouse=False)
         viewer_approval.set()
         screen("46-interrupted", "Allow this action?", "echo second action", absent=("esc close",))
         tm("send-keys", "Escape")
@@ -884,11 +886,11 @@ def run(server, root, binary, screens, compaction_only):
         assert history.index("prompt eval cached:") < history.index("fixture-ok") < history.rindex("prompt eval cached:"), history
         tm("send-keys", "PageUp")
         screen("50-verbose-history", "prompt eval rate:     100.00 tokens/s",
-               "eval rate:            100.00 tokens/s", "auto review allow (low risk", absent=("graded by",))
+               "eval rate:            100.00 tokens/s", "auto review allow (low risk", absent=("graded by",), mouse=True)
         tm("send-keys", "C-o")
         screen("50-tool-review", "Tool output", "Bash · done", "$ printf fixture-ok",
                "Auto review allowed (low risk) · fixture-local-review", "Explicitly requested test.",
-               "\nfixture-ok\n", editor=False)
+               "\nfixture-ok\n", editor=False, mouse=False)
         tm("send-keys", "Escape")
         send("/set quiet")
         server.local_context = 8192
@@ -981,7 +983,7 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "Enter")
         screen("52-preview", "  • Bash(", "ctrl+o to expand\n    LAST-ARG\n\nFinished Inspect long call", absent=("row-39",))
         tm("send-keys", "C-o")
-        call = screen("52-expanded", "Bash · done", "$ printf", "LAST-ARG", editor=False)
+        call = screen("52-expanded", "Bash · done", "$ printf", "LAST-ARG", editor=False, mouse=False)
         assert "$ " + LONG_COMMAND in call.replace("\n", "") and call.count("printf") == 1, call
         tm("send-keys", "C-End")
         screen("52-output-end", "row-39\nLAST-ARG", editor=False)
@@ -1011,7 +1013,7 @@ def run(server, root, binary, screens, compaction_only):
         send("/skills")
         screen("53-skills", "/release-notes  Draft release notes from commits and pull requests", "…", absent=("migration steps",))
         send("/system")
-        screen("53-system", "System prompt", "Current system instructions", "You are Ollama", "enter/esc close", editor=False)
+        screen("53-system", "System prompt", "Current system instructions", "You are Ollama", "enter/esc close", editor=False, mouse=False)
         assert tm("display-message", "-p", "#{alternate_on}").strip() == "1"
         tm("resize-window", "-x", "58", "-y", "12")
         screen("53-system-narrow", "You are Ollama", "enter/esc close", editor=False, absent=("migration steps",))
@@ -1023,7 +1025,7 @@ def run(server, root, binary, screens, compaction_only):
         resized("53-system-back", 58, "Message Ollama")
         tm("resize-window", "-x", "100", "-y", "20")
         send("/prompt")
-        screen("53-request", "Request preview", "model: writer:cloud", "Messages", "You are Ollama", editor=False)
+        screen("53-request", "Request preview", "model: writer:cloud", "Messages", "You are Ollama", editor=False, mouse=False)
         assert tm("display-message", "-p", "#{alternate_on}").strip() == "1"
         tm("send-keys", "End")
         screen("53-request-end", ". write", "Full text to write.", "enter/esc close", editor=False, absent=("You are Ollama",))
@@ -1059,7 +1061,7 @@ def run(server, root, binary, screens, compaction_only):
         screen("54-system-back", "Checking the project.", "esc stop", "Message Ollama")
         send("/prompt")
         screen("54-prompt", "Request preview", "Inspect the active request", "Use the instructions from launch.", "Tools",
-               editor=False, absent=("Updated after", "Checking the project.", "PRIVATE-REASONING"))
+               editor=False, absent=("Updated after", "Checking the project.", "PRIVATE-REASONING"), mouse=False)
         request_tool.set()
         screen("54-approval", "Allow this action?", "printf preview-ok", absent=("Request preview", "PRIVATE-REASONING"))
         tm("send-keys", "Enter")
