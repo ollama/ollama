@@ -622,6 +622,9 @@ func (d *checkpointCache) findRestore(c *prefixCache, inputs []int32, items []me
 		if n <= resident || n > maxReuse || n > len(inputs)-c.draftLookahead || plan.restoreOffset(n) != n {
 			continue
 		}
+		if mediaPrefixLimit(items, n) != n {
+			continue
+		}
 		if keys == nil {
 			keys = plan.tag(c.key(effectiveKeyTokens(inputs, items)))
 		}

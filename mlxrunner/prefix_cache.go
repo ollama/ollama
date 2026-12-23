@@ -122,6 +122,11 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 
 	// Generation leaves a decode seed; scoring can reuse the full row.
 	reuse := min(matched, maxReuse)
+	// Vision features are injected while the media expansion is evaluated.
+	// Never restore target or draft state that points past a media expansion:
+	// the cached state depends on the encoded image bytes and may otherwise
+	// be reused with the wrong request's media features.
+	reuse = mediaPrefixLimit(items, reuse)
 	// A match ending inside a non-causal media item resumes before it.
 	if item := insideAtomicItem(items, reuse); item != nil {
 		reuse = item.pos
@@ -205,6 +210,20 @@ func insideAtomicItem(items []mediaItem, offset int) *mediaItem {
 		}
 	}
 	return nil
+}
+
+// mediaPrefixLimit prevents a cache restore that crosses a causal media
+// expansion. Its features are request-local and injected into the hidden stream
+// at those positions, so target and draft history beyond the expansion must be
+// rebuilt when a prompt reaches or contains that media.
+func mediaPrefixLimit(items []mediaItem, reuse int) int {
+	for i := range items {
+		item := &items[i]
+		if item.item != nil && item.item.Causal && reuse > item.pos {
+			reuse = item.pos
+		}
+	}
+	return reuse
 }
 
 // effectiveKeyTokens returns the per-position key alphabet: the token ID
@@ -338,7 +357,8 @@ func (c *prefixCache) switchToPath(newPath []*trieNode, matched int) {
 // Live state and partial edges are not borrowed: recurrent and wrapped sliding
 // caches can only resume at a saved boundary. Missing edges break KV continuity.
 func (c *prefixCache) sharedPrefix(keys []trieKey, maxReuse int, items []mediaItem, plan prefillPlan) ([]*trieNode, int) {
-	path, matched := findBestMatch(c.root, keys[:maxReuse])
+	limit := mediaPrefixLimit(items, maxReuse)
+	path, matched := findBestMatch(c.root, keys[:limit])
 	end, count := 0, 1
 	for i := 1; i < len(path); i++ {
 		node := path[i]

@@ -477,6 +477,25 @@ func TestCheckpointAtomicMediaBoundary(t *testing.T) {
 	}
 }
 
+func TestCheckpointCausalMediaBoundary(t *testing.T) {
+	c := newPrefixCache(nil)
+	tokens := []int32{1, 2, 3, 4, 5}
+	items := []mediaItem{{pos: 2, length: 3, fold: 1 << 31, digest: persistentMediaDigest([]byte("image"), nil), item: &model.PreparedItem{Causal: true}}}
+	keys := c.key(effectiveKeyTokens(tokens, items))
+	for _, end := range []int{2, 3, 5} {
+		record := checkpointRecord{Keys: keys[:end]}
+		if end > 2 {
+			record.Media = []checkpointMedia{{Position: 2, Length: 3, Digest: items[0].digest}}
+		}
+		saved := &savedCheckpoint{record: record}
+		d := &checkpointCache{saved: []*savedCheckpoint{saved}}
+		p := d.findRestore(c, tokens, items, len(tokens), 0)
+		if (p != nil) != (end == 2) {
+			t.Fatalf("causal media checkpoint at %d: got %v", end, p != nil)
+		}
+	}
+}
+
 func TestCheckpointAlignedPrefill(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
