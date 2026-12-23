@@ -20,7 +20,7 @@ export function recommendDefaultModel(totalVRAM: number): string {
 }
 
 export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
-  const { settings, setSettings } = useSettings();
+  const { settings, settingsData, setSettings } = useSettings();
   const { data: models = [], isLoading } = useModels(searchQuery || "");
   const { cloudDisabled } = useCloudStatus();
   const { data: chatData, isLoading: isChatLoading } = useChat(
@@ -167,12 +167,9 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
 
   // On initial load, if no model is selected, set default model
   useEffect(() => {
-    if (
-      isLoading ||
-      inferenceComputes.length === 0 ||
-      models.length === 0 ||
-      settings.selectedModel
-    ) {
+    // Wait for the stored settings so a saved selection is not overwritten
+    // while the settings request is still in flight.
+    if (!settingsData || isLoading || models.length === 0 || settings.selectedModel) {
       return;
     }
 
@@ -188,11 +185,12 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
       setSettings({ SelectedModel: defaultModel.model });
     }
   }, [
+    settingsData,
     isLoading,
-    inferenceComputes.length,
     models.length,
     settings.selectedModel,
     cloudDisabled,
+    setSettings,
   ]);
 
   // Add the selected model to the models list if it's not already there

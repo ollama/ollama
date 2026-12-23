@@ -399,6 +399,16 @@ export class ErrorEvent {
         this.details = source["details"];
     }
 }
+export class ServiceStatus {
+    mode: string;
+    readOnly: boolean;
+
+    constructor(source: any = {}) {
+        if ('string' === typeof source) source = JSON.parse(source);
+        this.mode = source["mode"];
+        this.readOnly = source["readOnly"];
+    }
+}
 export class Settings {
     Expose: boolean;
     Browser: boolean;
@@ -418,6 +428,7 @@ export class Settings {
     OnboardingVersion: number;
     AutoUpdateEnabled: boolean;
     ClaudeDesktopUsed: boolean;
+    CodexDesktopUsed: boolean;
 
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
@@ -439,14 +450,17 @@ export class Settings {
         this.OnboardingVersion = source["OnboardingVersion"];
         this.AutoUpdateEnabled = source["AutoUpdateEnabled"];
         this.ClaudeDesktopUsed = source["ClaudeDesktopUsed"];
+        this.CodexDesktopUsed = source["CodexDesktopUsed"];
     }
 }
 export class SettingsResponse {
     settings: Settings;
+    service: ServiceStatus;
 
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
         this.settings = this.convertValues(source["settings"], Settings);
+        this.service = this.convertValues(source["service"], ServiceStatus);
     }
 
 	convertValues(a: any, classs: any, asMap: boolean = false): any {

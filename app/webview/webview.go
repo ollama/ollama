@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 /*
  * MIT License
@@ -35,6 +35,10 @@ package webview
 
 #cgo windows CXXFLAGS: -DWEBVIEW_EDGE -std=c++14 -I${SRCDIR}/libs/mswebview2/include
 #cgo windows LDFLAGS: -static -ladvapi32 -lole32 -lshell32 -lshlwapi -luser32 -lversion
+
+#cgo linux pkg-config: gtk+-3.0 webkit2gtk-4.1
+#cgo linux CXXFLAGS: -DWEBVIEW_GTK -std=c++11
+#cgo linux LDFLAGS: -ldl
 
 #include "webview.h"
 
@@ -240,9 +244,10 @@ func (w *webview) Dispatch(f func()) {
 	m.Lock()
 	for ; dispatch[index] != nil; index++ {
 	}
-	dispatch[index] = f
+	key := index
+	dispatch[key] = f
 	m.Unlock()
-	C.CgoWebViewDispatch(w.w, C.uintptr_t(index))
+	C.CgoWebViewDispatch(w.w, C.uintptr_t(key))
 }
 
 //export _webviewDispatchGoCallback

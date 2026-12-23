@@ -1,14 +1,17 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +23,7 @@ import (
 
 	"github.com/ollama/ollama/app/logrotate"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/envconfig"
 )
 
 const restartDelay = time.Second
@@ -30,6 +34,9 @@ type Server struct {
 	bin   string // resolved path to `ollama`
 	log   io.WriteCloser
 	dev   bool // true if running with the dev flag
+
+	// OnChild reports when a supervised child starts and when it exits.
+	OnChild func(running bool)
 }
 
 type InferenceCompute struct {
@@ -83,6 +90,72 @@ func resolvePath(name string) string {
 	return name
 }
 
+// splitCommandLine splits a process command line into arguments, honoring
+// double quotes so executable paths containing spaces stay intact.
+func splitCommandLine(line string) []string {
+	var (
+		args    []string
+		current strings.Builder
+		started bool
+		quoted  bool
+		escaped bool
+	)
+	for i := range len(line) {
+		c := line[i]
+		switch {
+		case escaped:
+			current.WriteByte(c)
+			escaped = false
+			started = true
+		case c == '\\' && quoted && i+1 < len(line) && (line[i+1] == '"' || line[i+1] == '\\'):
+			escaped = true
+		case c == '"':
+			quoted = !quoted
+			started = true
+		case (c == ' ' || c == '\t' || c == '\n') && !quoted:
+			if started {
+				args = append(args, current.String())
+				current.Reset()
+				started = false
+			}
+		default:
+			current.WriteByte(c)
+			started = true
+		}
+	}
+	if started {
+		args = append(args, current.String())
+	}
+	return args
+}
+
+// restrictedHost returns the loopback address matching the endpoint's address
+// family when the endpoint binds a wildcard address.
+func restrictedHost(endpoint *url.URL) (string, bool) {
+	if endpoint == nil || endpoint.Scheme == "unix" {
+		return "", false
+	}
+	host := endpoint.Hostname()
+	ip := net.ParseIP(host)
+	wildcard := host == "" || (ip != nil && ip.IsUnspecified())
+	if !wildcard {
+		return "", false
+	}
+	if ip != nil && ip.To4() == nil {
+		return "::1", true
+	}
+	return "127.0.0.1", true
+}
+
+func originsAllowAny(origins string) bool {
+	for _, origin := range strings.Split(origins, ",") {
+		if strings.TrimSpace(origin) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
 func ollamaServeArgs(args []string) bool {
 	if len(args) < 2 {
 		return false
@@ -109,18 +182,43 @@ func ollamaServeArgs(args []string) bool {
 // cleanup checks the pid file for a running ollama process
 // and shuts it down gracefully if it is running
 func cleanup() error {
-	data, err := os.ReadFile(pidFile)
+	path := pidFile
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) && legacyPIDFile != path {
+		// Upgrade from a pid file written before records were scoped to the
+		// endpoint.
+		path = legacyPIDFile
+		data, err = os.ReadFile(path)
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	defer os.Remove(pidFile)
+	defer os.Remove(path)
 
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	line := strings.TrimSpace(string(data))
+	if line == "" {
+		return nil
+	}
+	pidField, identity, _ := strings.Cut(line, " ")
+	pid, err := strconv.Atoi(pidField)
 	if err != nil {
 		return err
+	}
+	if identity != "" {
+		// An identity (Linux start time, Darwin launch time) tells us whether
+		// this PID still belongs to the child we left behind. Without a
+		// readable identity we cannot prove ownership, so leave it alone.
+		identity = strings.TrimSpace(identity)
+		if id := processIdentity(pid); id == "" || id != identity {
+			slog.Debug("pid file identity does not match, not stopping it", "pid", pid)
+			return nil
+		}
+	} else if !legacyProcessMatch(pid) {
+		slog.Debug("pid file has no identity we can verify, not stopping it", "pid", pid)
+		return nil
 	}
 
 	proc, err := os.FindProcess(pid)
@@ -138,6 +236,31 @@ func cleanup() error {
 
 	slog.Info("detected previous ollama process, cleaning up", "pid", pid)
 	return stop(proc)
+}
+
+// writePIDFile records the child PID. On Linux it also stores the process
+// start time so a later cleanup can tell a reused PID from our own.
+func writePIDFile(pid int) error {
+	value := strconv.Itoa(pid)
+	if id := processIdentity(pid); id != "" {
+		value += " " + id
+	}
+	return os.WriteFile(pidFile, []byte(value), 0o644)
+}
+
+// clearPIDFile removes the pid file when it still describes the given child.
+func clearPIDFile(pid int) {
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 || fields[0] != strconv.Itoa(pid) {
+		return
+	}
+	if err := os.Remove(pidFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Debug("failed to remove pid file", "file", pidFile, "err", err)
+	}
 }
 
 // stop waits for a process with the provided pid to exit by polling
@@ -203,20 +326,28 @@ func (s *Server) Run(ctx context.Context) error {
 		if err := cmd.Start(); err != nil {
 			return err
 		}
+		if s.OnChild != nil {
+			s.OnChild(true)
+		}
 
-		err = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+		err = writePIDFile(cmd.Process.Pid)
 		if err != nil {
 			slog.Warn("failed to write pid file", "file", pidFile, "err", err)
 		}
 
-		if err = cmd.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+		err = cmd.Wait()
+		if s.OnChild != nil {
+			s.OnChild(false)
+		}
+		clearPIDFile(cmd.Process.Pid)
+		if err != nil && !errors.Is(err, context.Canceled) {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && !s.dev && !reaped {
 				reaped = true
-				// This could be a port conflict, try to kill any existing ollama processes
-				if err := reapServers(); err != nil {
-					slog.Warn("failed to stop existing ollama server", "err", err)
-				} else {
+				// The port may be held by a stale server from a previous run.
+				// Only platforms that can identify their own leftover process
+				// are allowed to stop it.
+				if reapServers() {
 					slog.Debug("conflicting server stopped, waiting for port to be released")
 					continue
 				}
@@ -247,11 +378,30 @@ func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {
 		s := strings.SplitN(kv, "=", 2)
 		env[s[0]] = s[1]
 	}
+	endpoint := envconfig.Host()
 	if settings.Expose {
-		env["OLLAMA_HOST"] = "0.0.0.0"
+		host := "0.0.0.0"
+		if ip := net.ParseIP(endpoint.Hostname()); ip != nil && ip.To4() == nil {
+			host = "::"
+		}
+		if port := endpoint.Port(); port != "" {
+			host = net.JoinHostPort(host, port)
+		}
+		env["OLLAMA_HOST"] = host
+	} else if loopback, ok := restrictedHost(endpoint); ok {
+		// Do not inherit a wildcard bind from the launch environment. Keep the
+		// address family so the desktop still reaches the child.
+		port := endpoint.Port()
+		if port == "" {
+			port = "11434"
+		}
+		env["OLLAMA_HOST"] = net.JoinHostPort(loopback, port)
 	}
 	if settings.Browser {
 		env["OLLAMA_ORIGINS"] = "*"
+	} else if origins, ok := env["OLLAMA_ORIGINS"]; ok && originsAllowAny(origins) {
+		// Do not inherit a wildcard origin policy from the launch environment.
+		delete(env, "OLLAMA_ORIGINS")
 	}
 	if settings.Models != "" {
 		if _, err := os.Stat(settings.Models); err == nil {
@@ -300,8 +450,14 @@ func openRotatingLog() (io.WriteCloser, error) {
 
 // Attempt to retrieve inference compute information from the server
 // log.  Set ctx to timeout to control how long to wait for the logs to appear
-func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
-	info := &InferenceInfo{}
+type inferenceParser struct {
+	computeMarker    *regexp.Regexp
+	defaultCtxMarker *regexp.Regexp
+	defaultCtxRegex  *regexp.Regexp
+	get              func(field, line string) string
+}
+
+func newInferenceParser() inferenceParser {
 	computeMarker := regexp.MustCompile(`inference compute.*library=`)
 	defaultCtxMarker := regexp.MustCompile(`vram-based default context`)
 	defaultCtxRegex := regexp.MustCompile(`default_num_ctx=(\d+)`)
@@ -345,7 +501,6 @@ func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
 			return ""
 		}
 		match := regex.q.FindStringSubmatch(line)
-
 		if len(match) > 1 {
 			return match[1]
 		}
@@ -355,52 +510,105 @@ func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
 		}
 		return ""
 	}
+	return inferenceParser{
+		computeMarker:    computeMarker,
+		defaultCtxMarker: defaultCtxMarker,
+		defaultCtxRegex:  defaultCtxRegex,
+		get:              get,
+	}
+}
+
+func (p inferenceParser) scan(r io.Reader, info *InferenceInfo) bool {
+	scanner := bufio.NewScanner(r)
+	var computes []InferenceCompute
+	var defaultCtx int
+	found := false
+
+	// A log that spans several server startups must report the latest block,
+	// not the first one. The default-context line closes a block, so the next
+	// compute line starts a new one.
+	flush := func() {
+		if len(computes) == 0 && defaultCtx == 0 {
+			return
+		}
+		info.Computes = computes
+		info.DefaultContextLength = defaultCtx
+		found = true
+		computes = nil
+		defaultCtx = 0
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if p.computeMarker.MatchString(line) {
+			if defaultCtx > 0 {
+				computes = nil
+				defaultCtx = 0
+			}
+			computes = append(computes, InferenceCompute{
+				Library: p.get("library", line),
+				Variant: p.get("variant", line),
+				Compute: p.get("compute", line),
+				Driver:  p.get("driver", line),
+				Name:    p.get("name", line),
+				VRAM:    p.get("total", line),
+			})
+			continue
+		}
+		if p.defaultCtxMarker.MatchString(line) {
+			if match := p.defaultCtxRegex.FindStringSubmatch(line); len(match) > 1 {
+				if numCtx, err := strconv.Atoi(match[1]); err == nil {
+					defaultCtx = numCtx
+				}
+			}
+			flush()
+		}
+	}
+	flush()
+	return found
+}
+
+func (p inferenceParser) scanJournal(ctx context.Context, info *InferenceInfo) bool {
+	if userServiceActive(ctx) {
+		out, err := exec.CommandContext(ctx, "journalctl", "--user", "-u", "ollama.service", "--no-pager", "-n", "2000").Output()
+		if err == nil && len(out) > 0 && p.scan(bytes.NewReader(out), info) {
+			return true
+		}
+	}
+	out, err := exec.CommandContext(ctx, "journalctl", "-u", "ollama.service", "--no-pager", "-n", "2000").Output()
+	return err == nil && len(out) > 0 && p.scan(bytes.NewReader(out), info)
+}
+
+func userServiceActive(ctx context.Context) bool {
+	return exec.CommandContext(ctx, "systemctl", "--user", "is-active", "--quiet", "ollama.service").Run() == nil
+}
+
+// GetInferenceInfo retrieves inference compute details from the managed server
+// log, falling back to the systemd user journal on Linux. It returns an empty
+// result instead of an error when the details are not available yet.
+func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
+	info := &InferenceInfo{}
+	parser := newInferenceParser()
+	triedJournal := false
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("timeout scanning server log for inference compute details")
+			return info, nil
 		default:
 		}
 		file, err := os.Open(serverLogPath)
-		if err != nil {
-			slog.Debug("failed to open server log", "log", serverLogPath, "error", err)
-			time.Sleep(time.Second)
-			continue
-		}
-		defer file.Close()
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			line := scanner.Text()
-			// Check for inference compute lines
-			if computeMarker.MatchString(line) {
-				ic := InferenceCompute{
-					Library: get("library", line),
-					Variant: get("variant", line),
-					Compute: get("compute", line),
-					Driver:  get("driver", line),
-					Name:    get("name", line),
-					VRAM:    get("total", line),
-				}
-
-				slog.Info("Matched", "inference compute", ic)
-				info.Computes = append(info.Computes, ic)
-				continue
-			}
-			// Check for default context length line
-			if defaultCtxMarker.MatchString(line) {
-				match := defaultCtxRegex.FindStringSubmatch(line)
-				if len(match) > 1 {
-					numCtx, err := strconv.Atoi(match[1])
-					if err == nil {
-						info.DefaultContextLength = numCtx
-						slog.Info("Matched default context length", "default_num_ctx", numCtx)
-					}
-				}
+		if err == nil {
+			found := parser.scan(file, info)
+			file.Close()
+			if found {
 				return info, nil
 			}
-			// If we've found compute info but hit a non-matching line, return what we have
-			// This handles older server versions that don't log the default context line
-			if len(info.Computes) > 0 {
+		} else {
+			slog.Debug("failed to open server log", "log", serverLogPath, "error", err)
+		}
+		if runtime.GOOS == "linux" && !triedJournal {
+			triedJournal = true
+			if parser.scanJournal(ctx, info) {
 				return info, nil
 			}
 		}

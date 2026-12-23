@@ -1460,8 +1460,13 @@ private:
       return loaded_lib;
     }
 
-    constexpr std::array<const char *, 2> lib_names{"libwebkit2gtk-4.1.so",
-                                                    "libwebkit2gtk-4.0.so"};
+    // Check the sonames loaded by the runtime packages as well as the
+    // unversioned linker names shipped by the -dev packages. The app links
+    // libwebkit2gtk at build time, so the versioned soname is what is loaded
+    // on a runtime-only install.
+    constexpr std::array<const char *, 4> lib_names{
+        "libwebkit2gtk-4.1.so", "libwebkit2gtk-4.1.so.0",
+        "libwebkit2gtk-4.0.so", "libwebkit2gtk-4.0.so.37"};
     auto found =
         std::find_if(lib_names.begin(), lib_names.end(), [](const char *name) {
           return native_library::is_loaded(name);
