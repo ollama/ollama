@@ -803,6 +803,7 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 	initial.Message.Thinking = thinkingBuilder.String()
 	initial.Message.ToolCalls = toolCalls
 	initial.Metrics = observed
+	initial.DoneReason = w.buffered[len(w.buffered)-1].DoneReason
 	return w.runAndWrite(initial, call)
 }
 
@@ -817,6 +818,12 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 	if err != nil {
 		return w.writeWebSearchError(err, usage)
 	}
+	if final.DoneReason == "length" {
+		// A search requested on a length stop was never executed.
+		final.Message.ToolCalls = slices.DeleteFunc(slices.Clone(final.Message.ToolCalls), func(tc api.ToolCall) bool {
+			return tc.Function.Name == "web_search"
+		})
+	}
 	if w.inner.stream {
 		return w.writeWebSearchStream(final, usage)
 	}
@@ -824,6 +831,15 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 }
 
 func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, call api.ToolCall) (api.ChatResponse, []openai.ResponsesWebSearchCall, api.Metrics, error) {
+	// A search needs another model call even if the tool request stopped normally.
+	limit := optionalIntValue(w.req.MaxOutputTokens)
+	if limit > 0 && initial.EvalCount >= limit {
+		initial.DoneReason = "length"
+	}
+	if initial.DoneReason == "length" {
+		w.finalOutputStreamed = w.streamedInitialOutput
+		return initial, nil, initial.Metrics, nil
+	}
 	messages := append([]api.Message(nil), w.chat.Messages...)
 	tools := append(api.Tools(nil), w.chat.Tools...)
 	usage := initial.Metrics
@@ -947,6 +963,9 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			buildWebSearchAssistantMessage(current, currentCall),
 			api.Message{Role: "tool", ToolCallID: currentCall.ID, Content: resultContent},
 		)
+		if limit > 0 {
+			w.chat.Options["num_predict"] = limit - usage.EvalCount
+		}
 		var followUp api.ChatResponse
 		var followUpOutputStreamed bool
 		if w.inner.stream {
@@ -965,7 +984,10 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		if mixed {
 			slog.Debug("preferring web_search tool call over client tool calls in mixed Responses followup")
 		}
-		if !hasWebSearch {
+		if hasWebSearch && limit > 0 && usage.EvalCount >= limit {
+			followUp.DoneReason = "length"
+		}
+		if !hasWebSearch || followUp.DoneReason == "length" {
 			w.preSearchThinking = preSearchThinking.String()
 			w.preSearchContent = preSearchContent.String()
 			w.otherToolCalls = otherToolCalls
