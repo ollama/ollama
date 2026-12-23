@@ -405,6 +405,7 @@ func (o *generationOutput) consume(results []sampler.Result) ([]CompletionRespon
 }
 
 func (o *generationOutput) finish() CompletionResponse {
+	o.final.MatchedStop = &o.detok.matchedStop
 	o.final.EvalCount = o.generated
 	o.final.EvalDuration = time.Since(o.started)
 	return o.final
@@ -555,9 +556,10 @@ type detokenizer struct {
 	wantLogprobs    bool
 	wantTopLogprobs int
 
-	held     bytes.Buffer  // decoded text not yet sent
-	logprobs []llm.Logprob // logprobs of the tokens in held
-	starts   []int         // where each of those tokens begins in held
+	matchedStop string
+	held        bytes.Buffer  // decoded text not yet sent
+	logprobs    []llm.Logprob // logprobs of the tokens in held
+	starts      []int         // where each of those tokens begins in held
 }
 
 // clampLogprobs floors logprobs at -9999, the OpenAI-compatible bound;
@@ -586,7 +588,8 @@ func (d *detokenizer) detokenize(res sampler.Result) (CompletionResponse, bool) 
 
 	held := d.held.Bytes()
 	text := string(held[:validUTF8PrefixLen(held)])
-	if i := indexStop(text, d.stops); i >= 0 {
+	if i, stop := indexStop(text, d.stops); i >= 0 {
+		d.matchedStop = stop
 		resp := d.take(i)
 		d.held.Reset()
 		d.logprobs, d.starts = nil, nil
@@ -616,18 +619,19 @@ func (d *detokenizer) take(n int) CompletionResponse {
 	return resp
 }
 
-// indexStop returns the byte offset of the earliest stop string in text, or -1.
-func indexStop(text string, stops []string) int {
+// indexStop returns the earliest byte offset and match, breaking ties by list order.
+func indexStop(text string, stops []string) (int, string) {
+	var match string
 	first := -1
 	for _, s := range stops {
 		if s == "" {
 			continue
 		}
 		if i := strings.Index(text, s); i >= 0 && (first < 0 || i < first) {
-			first = i
+			first, match = i, s
 		}
 	}
-	return first
+	return first, match
 }
 
 // partialStopLen returns the length of the longest suffix of text that is a

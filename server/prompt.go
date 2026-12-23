@@ -33,6 +33,26 @@ func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
 // latest message and 2) system messages
 // It also returns segments if the model's renderer provides them.
 func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, _ error) {
+	return chatPromptWithGlimmer(ctx, m, tokenize, opts, msgs, tools, think, truncate, nil)
+}
+
+// Keep request-local template controls identical during context fitting and
+// generation. Resolve the preamble only against the admitted, tagged history.
+func chatPromptWithGlimmer(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool, glimmer *glimmerRequest) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, _ error) {
+	render := renderPrompt
+	if glimmer != nil && glimmer.renderer != nil {
+		render = func(_ *Model, ms []api.Message, ts []api.Tool, effort *api.ThinkValue) (string, error) {
+			return glimmer.renderer.Render(ms, ts, effort)
+		}
+		defer func() {
+			if prompt == "" {
+				return
+			}
+			if suffix, ok := glimmer.renderer.GenerationPreamble(prompt, msgs, tools, think); ok {
+				glimmer.SetPreamble(suffix)
+			}
+		}()
+	}
 	var system []api.Message
 
 	// TODO: This is only a truncation heuristic; llama-server handles the
@@ -63,7 +83,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 			var p string
 			if segs != nil {
 				p = joinPromptSegments(segs)
-			} else if p, err = renderPrompt(m, candidate, tools, think); err != nil {
+			} else if p, err = render(m, candidate, tools, think); err != nil {
 				return "", nil, nil, err
 			}
 
@@ -102,12 +122,23 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	}
 
 	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
-	if len(media) > 0 && m.IsMLX() && (m.Config.Renderer == "inkling2" || m.Config.Renderer == "glimmer-1.5") {
-		render := renderers.RenderInkling2WithImages
-		if m.Config.Renderer == "glimmer-1.5" {
-			render = renderers.RenderGlimmer15WithImages
+	msgs = renderMsgs
+	var renderImages func([]api.Message, []api.Tool, *api.ThinkValue) (string, map[int][]int, error)
+	switch {
+	case glimmer != nil && glimmer.renderer != nil && glimmer.renderer.ImageMarker != "":
+		// A multipart message may contain literal [img-N] strings. Both
+		// transports must receive the actual positions, not search the text.
+		renderImages = glimmer.renderer.RenderWithImages
+	case m.IsMLX() && m.Config.Renderer == "glimmer-1.5":
+		renderImages = renderers.RenderGlimmer15WithImages
+		if glimmer != nil && glimmer.renderer != nil {
+			renderImages = glimmer.renderer.RenderWithImages
 		}
-		prompt, offsets, err := render(renderMsgs, tools, think)
+	case m.IsMLX() && m.Config.Renderer == "inkling2":
+		renderImages = renderers.RenderInkling2WithImages
+	}
+	if len(media) > 0 && renderImages != nil {
+		prompt, offsets, err := renderImages(renderMsgs, tools, think)
 		if err != nil {
 			return "", nil, nil, err
 		}
@@ -125,7 +156,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		return joinPromptSegments(segments), media, segments, nil
 	}
 
-	p, err := renderPrompt(m, renderMsgs, tools, think)
+	p, err := render(m, renderMsgs, tools, think)
 	if err != nil {
 		return "", nil, nil, err
 	}

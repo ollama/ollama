@@ -121,6 +121,7 @@ func TestGenerationOutputStops(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
 			stop      string
+			matched   string
 			limit     int
 			ids       []int32
 			want      string
@@ -128,9 +129,9 @@ func TestGenerationOutputStops(t *testing.T) {
 			generated int
 			document  bool
 		}{
-			{name: "stop", stop: "34", limit: 10, ids: []int32{1, 2, 3, 4, 5, 6}, want: "12", reason: 0, generated: 4},
-			{name: "stop before EOS", stop: "23", limit: 10, ids: []int32{1, 2, 3, 4, 7, 5}, want: "1", reason: 0, generated: 3},
-			{name: "stop on the limit token", stop: "34", limit: 4, ids: []int32{1, 2, 3, 4, 5}, want: "12", reason: 0, generated: 4},
+			{name: "stop", stop: "34", matched: "34", limit: 10, ids: []int32{1, 2, 3, 4, 5, 6}, want: "12", reason: 0, generated: 4},
+			{name: "stop before EOS", stop: "23", matched: "23", limit: 10, ids: []int32{1, 2, 3, 4, 7, 5}, want: "1", reason: 0, generated: 3},
+			{name: "stop on the limit token", stop: "34", matched: "34", limit: 4, ids: []int32{1, 2, 3, 4, 5}, want: "12", reason: 0, generated: 4},
 			{name: "partial flushed at EOS", stop: "45", limit: 10, ids: []int32{1, 2, 3, 4, 7}, want: "1234", reason: 0, generated: 4},
 			// Document output is built from token ids after generation, so stops don't apply.
 			{name: "document ignores stops", stop: "34", limit: 6, ids: []int32{1, 2, 3, 4, 5, 6}, want: "", reason: 1, generated: 6, document: true},
@@ -146,6 +147,9 @@ func TestGenerationOutputStops(t *testing.T) {
 				logprobs += len(resp.Logprobs)
 			}
 			final := o.finish()
+			if final.MatchedStop == nil || *final.MatchedStop != tc.matched {
+				t.Errorf("%s: wrong matched stop (want %q)", tc.name, tc.matched)
+			}
 			// Each digit token is one byte, so each sent byte carries one logprob.
 			if !done || got.String() != tc.want || logprobs != len(tc.want) || final.DoneReason != tc.reason || final.EvalCount != tc.generated {
 				t.Errorf("%s: got %q done=%t logprobs=%d reason=%d eval=%d, want %q reason=%d eval=%d",

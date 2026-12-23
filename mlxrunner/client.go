@@ -134,9 +134,10 @@ type CompletionRequest struct {
 }
 
 type CompletionResponse struct {
-	Content    string
-	Done       bool
-	DoneReason int
+	MatchedStop *string `json:",omitempty"`
+	Content     string
+	Done        bool
+	DoneReason  int
 
 	PromptEvalCount       int
 	PromptEvalCachedCount *int
@@ -304,6 +305,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 			Content:               raw.Content,
 			Done:                  raw.Done,
 			DoneReason:            llm.DoneReason(raw.DoneReason),
+			MatchedStop:           raw.MatchedStop,
 			PromptEvalCount:       raw.PromptEvalCount,
 			PromptEvalCachedCount: raw.PromptEvalCachedCount,
 			PromptEvalDuration:    raw.PromptEvalDuration,

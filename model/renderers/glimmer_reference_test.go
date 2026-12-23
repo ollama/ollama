@@ -13,9 +13,9 @@ import (
 	"github.com/ollama/ollama/model/parsers"
 )
 
-// glimmerChatTemplate is copied byte-for-byte from hf/chat_template.jinja at
-// publisher revision a4e59da52a7bc87ae7251dd5545c0dd437c44b68.
-// SHA-256: cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678.
+// The 1.0 service overrides the tokenizer template with ExecuTorch's bundled
+// examples/models/muse-glimmer/serving/chat_template.jinja at 3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574.
+// SHA-256: 10ce49398f3ff0d9945205b01eb6f605cbe796473bb1f3dea1efb25f37fa8ff1.
 const glimmerChatTemplate = "testdata/glimmer_chat_template.jinja"
 
 const (
@@ -50,7 +50,7 @@ Here are the functions available in JSONSchema format:
 // Tool metadata
 {"name": "get_weather", "description": ""}
 // Function schemas
-{"name": "get_weather", "description": "Get the weather", "parameters": {"type": "object", "required": ["city"], "properties": {"city": {"type": "string"}, "units": {"type": "string"}}}}
+{"name": "get_weather.get_weather", "description": "Get the weather", "parameters": {"type": "object", "required": ["city"], "properties": {"city": {"type": "string"}, "units": {"type": "string"}}}}
 
 Here's an example of how to call a function in the tool set:
 (If the tool namespace is not specified, invoke the function directly as ` + "`example_function_name`" + ` rather than ` + "`example_tool_name.example_function_name`" + `)
@@ -169,7 +169,7 @@ Reasoning strength: medium.
 			),
 		},
 		{
-			name: "explicit system reasoning strength is not duplicated",
+			name: "explicit effort replaces system reasoning strength",
 			messages: []api.Message{
 				{Role: "system", Content: "You are direct.\nReasoning strength: low."},
 				{Role: "user", Content: "Hello"},
@@ -177,10 +177,33 @@ Reasoning strength: medium.
 			think: &api.ThinkValue{Value: "high"},
 			expected: glimmerRefPrompt(
 				glimmerRefMsg("system", `You are direct.
-Reasoning strength: low.
+
+Reasoning strength: high.
 
 # Valid recipients: "self", "user".`, glimmerRefEOT),
 				glimmerRefMsg("user", "Hello", glimmerRefEOT),
+			),
+		},
+		{
+			name: "first developer declares effort only on a directive line",
+			messages: []api.Message{
+				{Role: "developer", Content: "A reasoning effort: note.\r\n\x1cReAsOnIng EfFoRt:  low.  \u2028next\n"},
+				{Role: "system", Content: "Reasoning effort: second.\r\n"},
+				{Role: "developer", Content: "late."},
+			},
+			expected: glimmerRefPrompt(
+				glimmerRefMsg("system", "A reasoning effort: note.\n\nReasoning strength:  low.  \nnext\n\n# Valid recipients: \"self\", \"user\".", glimmerRefEOT),
+				glimmerRefMsg("system", "Reasoning effort: second.\r\n", glimmerRefEOT),
+				glimmerRefMsg("system", "late.", glimmerRefEOT),
+			),
+		},
+		{
+			name:     "late system does not displace default or repeat metadata",
+			messages: []api.Message{{Role: "user", Content: "one"}, {Role: "system", Content: "late."}},
+			expected: glimmerRefPrompt(
+				glimmerRefMsg("system", glimmerRefDefaultSystem, glimmerRefEOT),
+				glimmerRefMsg("user", "one", glimmerRefEOT),
+				glimmerRefMsg("system", "late.", glimmerRefEOT),
 			),
 		},
 		{
@@ -207,13 +230,13 @@ Reasoning strength: high.
 # Valid recipients: "self", "get_weather.*", "user".`, glimmerRefEOT),
 				glimmerRefMsg("user", "Weather?", glimmerRefEOT),
 				glimmerRefMsg("assistant to=self", "Need current data.", glimmerRefEOM),
-				glimmerRefMsg("assistant to=get_weather", `<atem:function_calls>
-<atem:invoke name="get_weather">
+				glimmerRefMsg("assistant to=get_weather.get_weather", `<atem:function_calls>
+<atem:invoke name="get_weather.get_weather">
 <atem:parameter name="city">SF</atem:parameter>
 <atem:parameter name="units">fahrenheit</atem:parameter>
 </atem:invoke>
 </atem:function_calls>`, glimmerRefEOT),
-				glimmerRefMsg("tool get_weather", `<tool_output name="get_weather">
+				glimmerRefMsg("tool get_weather.get_weather", `<tool_output name="get_weather.get_weather">
 {"temp":65}
 </tool_output>`, glimmerRefEOT),
 				glimmerRefMsg("assistant to=user", "It is 65F.", glimmerRefEOT),
@@ -234,14 +257,14 @@ Reasoning strength: high.
 			expected: glimmerRefPrompt(
 				glimmerRefMsg("system", glimmerRefDefaultSystem, glimmerRefEOT),
 				glimmerRefMsg("user", "Run twice.", glimmerRefEOT),
-				glimmerRefMsg("assistant to=get_weather", `<atem:function_calls>
-<atem:invoke name="get_weather">
+				glimmerRefMsg("assistant to=get_weather.get_weather", `<atem:function_calls>
+<atem:invoke name="get_weather.get_weather">
 <atem:parameter name="city">SF</atem:parameter>
 <atem:parameter name="units">fahrenheit</atem:parameter>
 </atem:invoke>
 </atem:function_calls>`, glimmerRefEOM),
-				glimmerRefMsg("assistant to=get_weather", `<atem:function_calls>
-<atem:invoke name="get_weather">
+				glimmerRefMsg("assistant to=get_weather.get_weather", `<atem:function_calls>
+<atem:invoke name="get_weather.get_weather">
 <atem:parameter name="city">SF</atem:parameter>
 <atem:parameter name="units">fahrenheit</atem:parameter>
 </atem:invoke>
@@ -263,7 +286,7 @@ Reasoning strength: high.
 			messages: []api.Message{{Role: "user", Content: "Answer directly."}},
 			think:    &api.ThinkValue{Value: false},
 			expected: glimmerRefPrompt(
-				glimmerRefMsg("system", strings.Replace(glimmerRefDefaultSystem, "high", "none", 1), glimmerRefEOT),
+				glimmerRefMsg("system", glimmerRefDefaultSystem, glimmerRefEOT),
 				glimmerRefMsg("user", "Answer directly.", glimmerRefEOT),
 			),
 		},
@@ -365,7 +388,7 @@ func TestGlimmerRendererMatchesJinja2ExpandedParity(t *testing.T) {
 			}},
 		},
 		{
-			name: "unsupported role omitted",
+			name: "developer becomes system",
 			messages: []api.Message{
 				{Role: "developer", ToolName: "policy", Content: "Follow policy."},
 				{Role: "user", Content: "Hi"},
@@ -438,9 +461,9 @@ func TestGlimmerRendererMatchesJinja2ExpandedParity(t *testing.T) {
 			think:    &api.ThinkValue{Value: false},
 		},
 		{
-			name:     "reasoning max",
+			name:     "reasoning high",
 			messages: []api.Message{{Role: "user", Content: "Solve."}},
-			think:    &api.ThinkValue{Value: "max"},
+			think:    &api.ThinkValue{Value: "high"},
 		},
 	}
 
@@ -458,59 +481,32 @@ func TestGlimmerRendererMatchesJinja2ExpandedParity(t *testing.T) {
 	}
 }
 
-func TestGlimmerRendererKnownJinja2DifferenceThinkingContinuation(t *testing.T) {
+func TestGlimmerAssistantHistory(t *testing.T) {
+	// The bundled template emits an empty answer after reasoning alone.
+	// Before a call it addresses commentary to user, not commentary (1.5).
 	messages := []api.Message{
 		{Role: "user", Content: "Solve"},
 		{Role: "assistant", Thinking: "Private reasoning."},
+		{Role: "assistant", Content: "Looking.", ToolCalls: []api.ToolCall{{ID: "id", Function: api.ToolCallFunction{Name: "a.b"}}}},
 	}
 	expected := glimmerRefPrompt(
 		glimmerRefMsg("system", glimmerRefDefaultSystem, glimmerRefEOT),
 		glimmerRefMsg("user", "Solve", glimmerRefEOT),
 		glimmerRefMsg("assistant to=self", "Private reasoning.", glimmerRefEOM),
+		glimmerRefMsg("assistant to=user", "", glimmerRefEOT),
+		glimmerRefMsg("assistant to=user", "Looking.", glimmerRefEOM),
+		glimmerRefMsg("assistant to=a.b", `<atem:function_calls>
+<atem:invoke name="a.b">
+</atem:invoke>
+</atem:function_calls>`, glimmerRefEOT),
 	)
-
 	got, err := (&GlimmerRenderer{currentDate: glimmerRefCurrentDate}).Render(messages, nil, nil)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || got != expected {
+		t.Fatalf("renderer history mismatch:\ngot: %q, %v\nwant: %q", got, err, expected)
 	}
-	if got != expected {
-		t.Fatalf("renderer continuation mismatch:\ngot:  %q\nwant: %q", got, expected)
-	}
-
 	if os.Getenv("VERIFY_JINJA2") != "" {
-		requireGlimmerJinja2(t)
-
-		// api.Message cannot directly represent the reference template's
-		// unfinished assistant message. Mechanical conversion therefore renders
-		// this history as completed reasoning followed by an empty user answer.
-		completeExpected := glimmerRefPrompt(
-			glimmerRefMsg("system", glimmerRefDefaultSystem, glimmerRefEOT),
-			glimmerRefMsg("user", "Solve", glimmerRefEOT),
-			glimmerRefMsg("assistant to=self", "Private reasoning.", glimmerRefEOM),
-			glimmerRefMsg("assistant to=user", "", glimmerRefEOT),
-		)
-		completeOutput := renderGlimmerWithJinja2(t, messages, nil, nil)
-		if completeOutput != completeExpected {
-			t.Fatalf("mechanical Jinja2 conversion mismatch:\ngot:  %q\nwant: %q", completeOutput, completeExpected)
-		}
-		if completeOutput == got {
-			t.Fatal("known unfinished-message representation difference disappeared")
-		}
-
-		// The renderer's partial output must still match the publisher template
-		// when given the reference representation of an unfinished self message.
-		endTurn := false
-		partialOutput := renderGlimmerJinjaMessages(t, []glimmerJinjaMessage{
-			{Role: "user", Content: "Solve"},
-			{
-				Role:      "assistant",
-				Content:   "Private reasoning.",
-				Recipient: "self",
-				EndTurn:   &endTurn,
-			},
-		}, nil, nil)
-		if partialOutput != expected {
-			t.Fatalf("hardcoded continuation doesn't match Jinja2 template:\ngot:  %q\nwant: %q", expected, partialOutput)
+		if ref := renderGlimmerWithJinja2(t, messages, nil, nil); got != ref {
+			t.Fatalf("Jinja2 returned %q", ref)
 		}
 	}
 }
@@ -644,15 +640,8 @@ func renderGlimmerWithJinja2(t *testing.T, messages []api.Message, tools []api.T
 	t.Helper()
 
 	var strength any
-	if think != nil {
-		switch {
-		case !think.Bool():
-			strength = "none"
-		case think.IsString():
-			strength = think.String()
-		default:
-			strength = "high"
-		}
+	if think.IsString() {
+		strength = think.String()
 	}
 	return renderGlimmerJinjaMessages(t, glimmerMessagesForJinja(messages), tools, strength)
 }
@@ -695,6 +684,17 @@ kwargs = {
     "add_generation_prompt": True,
     "current_date": %q,
 }
+# Muse formats declarations and history before the template runs. Keep the
+# template check independent of the Go name projection.
+def wire(name):
+    return name if "." in name else name + "." + name
+for tool in kwargs["tools"] or []:
+    tool["function"]["name"] = wire(tool["function"]["name"])
+for message in kwargs["messages"]:
+    if message["role"] == "tool" and message.get("name"):
+        message["name"] = wire(message["name"])
+    for call in message.get("tool_calls", []):
+        call["function"]["name"] = wire(call["function"]["name"])
 reasoning_strength = json.loads(%q)
 if reasoning_strength is not None:
     kwargs[%q] = reasoning_strength
@@ -720,6 +720,9 @@ func requireGlimmerJinja2(t *testing.T) {
 
 func glimmerPythonCommand(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
+	if python := os.Getenv("GLIMMER_PYTHON"); python != "" {
+		return exec.CommandContext(t.Context(), python, args...)
+	}
 	if python, ok := findGlimmerVenvPython(); ok {
 		return exec.CommandContext(t.Context(), python, args...)
 	}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/openai"
+	"github.com/ollama/ollama/types/model"
 )
 
 // maxDecompressedBodySize limits the size of a decompressed request body
@@ -28,6 +29,9 @@ type BaseWriter struct {
 }
 
 type ChatWriter struct {
+	// Keep Muse declarations and history out of the lossy generic round trip.
+	muse           *glimmerInput
+	glimmer        bool
 	stream         bool
 	streamOptions  *openai.StreamOptions
 	id             string
@@ -472,44 +476,58 @@ func EmbeddingsMiddleware() gin.HandlerFunc {
 }
 
 func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
+	return ChatMiddlewareWithModel(func(name string) (*model.Thinking, string) { return modelThinking(thinkingLookup, name), "" })
+}
+
+// ChatMiddlewareWithModel selects a local model's compatibility contract.
+// Remote and other models continue through FromChatRequest unchanged.
+func ChatMiddlewareWithModel(lookup func(string) (*model.Thinking, string)) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		var raw json.RawMessage
+		var header struct {
+			Model string `json:"model"`
+		}
+		if err := c.ShouldBindJSON(&raw); err != nil {
+			c.AbortWithStatusJSON(400, openai.NewError(400, err.Error()))
+			return
+		}
+		if err := json.Unmarshal(raw, &header); err != nil {
+			c.AbortWithStatusJSON(400, openai.NewError(400, err.Error()))
+			return
+		}
+		thinking, renderer := lookup(header.Model)
+		w := &ChatWriter{BaseWriter: BaseWriter{ResponseWriter: c.Writer}, id: openai.GenerateChatCompletionID()}
 		var req openai.ChatCompletionRequest
-		err := c.ShouldBindJSON(&req)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
+		if renderer == "glimmer" || renderer == "glimmer-1.5" {
+			if !w.decodeGlimmer(raw, &req, renderer) {
+				c.Abort()
+				return
+			}
+		} else if err := json.Unmarshal(raw, &req); err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(400, err.Error()))
 			return
 		}
-
 		if len(req.Messages) == 0 {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "[] is too short - 'messages'"))
+			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(400, "[] is too short - 'messages'"))
 			return
 		}
-
-		var b bytes.Buffer
-
-		thinking := modelThinking(thinkingLookup, req.Model)
 		chatReq, err := openai.FromChatRequest(req, thinking)
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
+			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(400, err.Error()))
 			return
 		}
-
+		if w.muse != nil {
+			w.muse.messages = chatReq.Messages
+			chatReq.Think = w.muse.effort
+		}
+		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
-
 		c.Request.Body = io.NopCloser(&b)
-
-		w := &ChatWriter{
-			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
-			stream:        req.Stream,
-			id:            openai.GenerateChatCompletionID(),
-			streamOptions: req.StreamOptions,
-		}
-
+		w.stream, w.streamOptions = req.Stream, req.StreamOptions
 		c.Writer = w
-
 		c.Next()
 	}
 }

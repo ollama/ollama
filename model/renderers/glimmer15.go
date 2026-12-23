@@ -1,13 +1,12 @@
 package renderers
 
 import (
-	"maps"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/internal/orderedmap"
 )
 
 const glimmer15ToolSuffix = `
@@ -66,56 +65,6 @@ func (r *GlimmerRenderer) attribute(s string) string {
 	return glimmer15Attribute.Replace(r.header(s))
 }
 
-// The 1.5 template supplies an object schema only when parameters are empty.
-// The API's normal JSON encoding inserts type:"" and properties:null even
-// when neither was supplied, so build the schema before applying defaults.
-func (r *GlimmerRenderer) toolParameters(p api.ToolFunctionParameters) (string, error) {
-	if !r.v15 {
-		return glimmerJSON(p)
-	}
-	fields := orderedmap.New[string, any]()
-	if p.Type != "" {
-		fields.Set("type", p.Type)
-	}
-	if p.Defs != nil {
-		fields.Set("$defs", p.Defs)
-	}
-	if p.Items != nil {
-		fields.Set("items", p.Items)
-	}
-	if p.Required != nil {
-		fields.Set("required", p.Required)
-	}
-	if p.Properties != nil {
-		fields.Set("properties", p.Properties)
-	}
-	for _, k := range slices.Sorted(maps.Keys(p.Extra)) {
-		fields.Set(k, p.Extra[k])
-	}
-	if fields.Len() == 0 {
-		fields.Set("type", "object")
-		fields.Set("properties", api.NewToolPropertiesMap())
-	}
-	if _, ok := fields.Get("additionalProperties"); !ok {
-		fields.Set("additionalProperties", false)
-	}
-	return PythonJSON(fields, 0)
-}
-
-func glimmer15Strength(think *api.ThinkValue) string {
-	if think != nil {
-		switch think.Value {
-		case false, "low":
-			return "8"
-		case "medium":
-			return "32"
-		case "high":
-			return "256"
-		}
-	}
-	return "512"
-}
-
 // RenderGlimmer15WithImages distinguishes attachment positions from identical
 // text in tool calls, commentary and other messages.
 func RenderGlimmer15WithImages(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, map[int][]int, error) {
@@ -134,7 +83,24 @@ func glimmerImageID(tag string) int {
 }
 
 func (r *GlimmerRenderer) writeContent(sb *strings.Builder, content string, first, count int) {
-	if r.imageOffsets != nil && count > 0 {
+	if count > 0 && r.ImageMarker != "" {
+		for i := range count {
+			prefix, rest, found := strings.Cut(content, r.ImageMarker)
+			if !found {
+				r.missingImage = true
+				return
+			}
+			sb.WriteString(prefix)
+			if r.useImgTags {
+				id := first + i
+				r.imageOffsets[id] = []int{sb.Len()}
+				sb.WriteString("[img-" + strconv.Itoa(id) + "]")
+			} else {
+				sb.WriteString("<|patch|>")
+			}
+			content = rest
+		}
+	} else if r.imageOffsets != nil && count > 0 {
 		for _, span := range indexedImageTag.FindAllStringIndex(content, -1) {
 			id := glimmerImageID(content[span[0]:span[1]])
 			if first <= id && id < first+count {
@@ -166,11 +132,12 @@ func (r *GlimmerRenderer) escapeLiteralImageTags(prompt string) string {
 	return out.String()
 }
 
-func (r *GlimmerRenderer) writeSystem15(sb *strings.Builder, instructions string, imageCount int, tools []api.Tool, think *api.ThinkValue, date string) error {
+func (r *GlimmerRenderer) writeSystem15(sb *strings.Builder, instructions string, imageCount int, tools []api.Tool, strength string) error {
 	writeGlimmerMessageStart(sb, "system")
-	sb.WriteString("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: ")
-	sb.WriteString(date)
-	sb.WriteByte('.')
+	sb.WriteString("You are an open source large language model trained by Meta Superintelligence Labs")
+	if err := r.writeDates(sb); err != nil {
+		return err
+	}
 	instructions = glimmerNormalizeSystemReasoning(instructions)
 	if instructions != "" {
 		sb.WriteString("\n\n")
@@ -182,9 +149,26 @@ func (r *GlimmerRenderer) writeSystem15(sb *strings.Builder, instructions string
 			return err
 		}
 	}
+	// This is the template kwarg, not the top-level response_format API option.
+	if raw := r.TemplateKwargs["response_format"]; raw != nil {
+		var format struct {
+			Type       string `json:"type"`
+			JSONSchema struct {
+				Schema json.RawMessage `json:"schema"`
+			} `json:"json_schema"`
+		}
+		if json.Unmarshal(raw, &format) == nil && format.Type == "json_schema" && len(format.JSONSchema.Schema) > 0 && format.JSONSchema.Schema[0] == '{' {
+			schema, err := glimmerJSON(format.JSONSchema.Schema, false)
+			if err != nil {
+				return err
+			}
+			sb.WriteString("\n\nIn your final response to the user's latest message the output must adhere to the following json schema: ")
+			sb.WriteString(r.escape(schema))
+		}
+	}
 	if !strings.Contains(strings.ToLower(instructions), "reasoning strength:") {
 		sb.WriteString("\n\nReasoning strength: ")
-		sb.WriteString(glimmer15Strength(think))
+		sb.WriteString(strength)
 		sb.WriteByte('.')
 	}
 	sb.WriteString(`

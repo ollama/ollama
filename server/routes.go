@@ -518,8 +518,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	requestedThink := req.Think
-	think := renderers.ResolveThinking(requestedThink, thinking)
-	req.Think = think
+	if req.Raw || parserNameForModel(m) != "glimmer" || requestedThink != nil {
+		req.Think = renderers.ResolveThinking(requestedThink, thinking)
+	}
 	modelCaps := m.Capabilities()
 	if slices.Contains(modelCaps, model.CapabilityThinking) {
 		caps = append(caps, model.CapabilityThinking)
@@ -545,10 +546,15 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	if !req.Raw && parserName != "" {
-		builtinParser = parsers.ParserForName(parserName)
+		builtinParser = parsers.ParserForRenderer(parserName, m.Config.Renderer)
 		if builtinParser != nil {
-			// no tools or last message for generate endpoint
-			builtinParser.Init(nil, nil, req.Think)
+			// No tools or last message for generate. For Muse the resolved
+			// effort is separate from an explicit visibility opt-out.
+			visible := req.Think
+			if parserName == "glimmer" && requestedThink != nil && !requestedThink.Bool() {
+				visible = requestedThink
+			}
+			builtinParser.Init(nil, nil, visible)
 		}
 	}
 
@@ -730,6 +736,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
+	glimmer := beginGlimmer(builtinParser, req.Stream, req.Options, opts)
 	var thinkTagParser *thinkingparser.Parser
 	if builtinParser == nil {
 		openingTag, closingTag := thinkingparser.InferTags(m.Template.Template)
@@ -795,7 +802,27 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				Logprobs: toAPILogprobs(cr.Logprobs),
 			}
 
-			if builtinParser != nil {
+			if glimmer != nil {
+				if glimmer.finished {
+					return
+				}
+				events, err := glimmer.feed(&cr, cancel)
+				res.Response, res.Done = "", cr.Done
+				for _, msg := range events {
+					event := api.GenerateResponse{Model: res.Model, CreatedAt: res.CreatedAt, Response: msg.Content, Thinking: msg.Thinking, Logprobs: res.Logprobs}
+					res.Logprobs = nil
+					select {
+					case ch <- event:
+					case <-c.Request.Context().Done():
+						cancel()
+						return
+					}
+				}
+				if err != nil {
+					parserErr = err
+					return
+				}
+			} else if builtinParser != nil {
 				content, thinking, toolCalls, err := builtinParser.Add(cr.Content, cr.Done)
 				if err != nil {
 					parserErr = err
@@ -852,7 +879,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 
 			ch <- res
 		}); err != nil {
-			if parserErr == nil {
+			if parserErr == nil && !(glimmer != nil && glimmer.cut && errors.Is(err, context.Canceled)) {
 				s.sched.expireRunnersForRuntimeOOM(m, err)
 				var serr api.StatusError
 				if errors.As(err, &serr) {
@@ -2492,7 +2519,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	// Inference (OpenAI compatibility)
 	// TODO(cloud-stage-a): apply Modelfile overlay deltas for local models with cloud
 	// parents on v1 request families while preserving this explicit :cloud passthrough.
-	r.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ChatMiddleware(lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/chat/completions", s.withInferenceRequestLogging("/v1/chat/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.ChatMiddlewareWithModel(lookupChatModel), s.ChatHandler)...)
 	r.POST("/v1/completions", s.withInferenceRequestLogging("/v1/completions", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.CompletionsMiddleware(), s.GenerateHandler)...)
 	r.POST("/v1/embeddings", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.EmbeddingsMiddleware(), s.EmbedHandler)
 	r.GET("/v1/models", middleware.ListMiddleware(), s.ListHandler)
@@ -3043,6 +3070,10 @@ func shouldUseGoTemplate(m *Model) bool {
 }
 
 func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
+	muse, _ := c.Writer.(*middleware.ChatWriter)
+	if muse != nil && !muse.GlimmerActive() {
+		muse = nil
+	}
 	if req.Stream != nil && !*req.Stream {
 		var resp api.ChatResponse
 		var toolCalls []api.ToolCall
@@ -3062,6 +3093,10 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 					allLogprobs = append(allLogprobs, t.Logprobs...)
 				}
 			case gin.H:
+				if muse != nil {
+					writeGlimmerFailure(muse, t)
+					return
+				}
 				msg, ok := t["error"].(string)
 				if !ok {
 					msg = "unexpected error format in response"
@@ -3088,10 +3123,36 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 			resp.Message.ToolCalls = toolCalls
 		}
 
+		if muse != nil {
+			if err := muse.WriteGlimmerResponse(resp); err != nil {
+				_ = c.Error(err)
+			}
+			return
+		}
 		c.JSON(http.StatusOK, resp)
 		return
 	}
 
+	if muse != nil {
+		c.Stream(func(_ io.Writer) bool {
+			v, ok := <-ch
+			if !ok {
+				return false
+			}
+			switch event := v.(type) {
+			case api.ChatResponse:
+				if err := muse.WriteGlimmerResponse(event); err != nil {
+					_ = c.Error(err)
+					return false
+				}
+				return true // Drain through channel close, including the worker return.
+			case gin.H:
+				writeGlimmerFailure(muse, event)
+			}
+			return false
+		})
+		return
+	}
 	streamResponse(c, ch)
 }
 
@@ -3271,6 +3332,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	glimmerParser, accepted := prepareGlimmerChat(c, m, &req)
+	if !accepted {
+		return
+	}
+
 	thinking := m.genericThinking()
 	if shouldUseHarmony(m) && req.Think != nil && req.Think.Value == false {
 		thinking = m.Thinking()
@@ -3294,8 +3360,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	requestedThink := req.Think
-	think := renderers.ResolveThinking(requestedThink, thinking)
-	req.Think = think
+	// An omitted Muse effort permits an existing system directive. Converting
+	// it to explicit high here would silently override the original prompt.
+	if glimmerParser == nil || requestedThink != nil {
+		req.Think = renderers.ResolveThinking(requestedThink, thinking)
+	}
 	modelCaps := m.Capabilities()
 	if slices.Contains(modelCaps, model.CapabilityThinking) {
 		caps = append(caps, model.CapabilityThinking)
@@ -3361,8 +3430,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 	var builtinParser parsers.Parser
 	processedTools := req.Tools
-
-	if parserName != "" {
+	if glimmerParser != nil {
+		builtinParser = glimmerParser.GlimmerParser
+	} else if parserName != "" {
 		builtinParser = parsers.ParserForRenderer(parserName, m.Config.Renderer)
 		if builtinParser != nil {
 			// Determine last message for chat prefill
@@ -3380,7 +3450,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, segments, err := chatPrompt(c.Request.Context(), m, promptTokenizer(r), promptOpts, msgs, processedTools, req.Think, truncate)
+	prompt, media, segments, err := chatPromptWithGlimmer(c.Request.Context(), m, promptTokenizer(r), promptOpts, msgs, processedTools, req.Think, truncate, glimmerParser)
+	if errors.Is(err, renderers.ErrGlimmerMissingImage) {
+		glimmerAdmissionError(c, http.StatusBadRequest, "invalid_image", err.Error())
+		return
+	}
 	if err != nil {
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -3400,6 +3474,14 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	glimmer := beginGlimmer(builtinParser, req.Stream, req.Options, opts)
+	if glimmer != nil {
+		if w, ok := c.Writer.(*middleware.ChatWriter); ok {
+			if err := w.StartGlimmer(req.Model); err != nil {
+				return
+			}
+		}
+	}
 	var thinkTagParser *thinkingparser.Parser
 	openingTag, closingTag := thinkingparser.InferTags(m.Template.Template)
 	if req.Think != nil && req.Think.Bool() && openingTag != "" && closingTag != "" {
@@ -3469,9 +3551,18 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 			}
 
+			if glimmer != nil {
+				parserErr = glimmer.chat(r, res, cancel, func(event api.ChatResponse) {
+					select {
+					case ch <- event:
+					case <-c.Request.Context().Done():
+						cancel()
+					}
+				})
+				return
+			}
 			if builtinParser != nil {
 				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
-
 				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done)
 				if err != nil {
 					parserErr = err
@@ -3535,7 +3626,18 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ch <- res
 		})
 		if parserErr != nil {
-			ch <- gin.H{"error": parserErr.Error()}
+			failure := gin.H{"error": parserErr.Error()}
+			if glimmer != nil {
+				failure["status"] = http.StatusBadGateway
+				failure["code"] = "invalid_tool_output"
+			}
+			select {
+			case ch <- failure:
+			case <-c.Request.Context().Done():
+			}
+			return
+		}
+		if glimmer != nil && glimmer.finished {
 			return
 		}
 		if err != nil {

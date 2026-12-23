@@ -53,6 +53,11 @@ func flintJSONValue(value reflect.Value, depth int) (any, error) {
 				properties.Set(name, converted)
 			}
 			return properties, nil
+		case api.ToolFunction:
+			// Keep the typed parameter tree for Python float formatting;
+			// using the SDK JSON marshaler here would turn 1.0 into 1.
+			type plain api.ToolFunction
+			value = reflect.ValueOf(plain(v))
 		case api.ToolFunctionParameters:
 			type plain api.ToolFunctionParameters
 			return flintStructWithExtra(reflect.ValueOf(plain(v)), v.Extra, depth)

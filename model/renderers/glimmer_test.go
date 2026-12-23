@@ -92,12 +92,9 @@ func TestGlimmerRenderReasoningStrength(t *testing.T) {
 	}{
 		{name: "default", want: "Reasoning strength: high."},
 		{name: "enabled", think: &api.ThinkValue{Value: true}, want: "Reasoning strength: high."},
-		{name: "disabled", think: &api.ThinkValue{Value: false}, want: "Reasoning strength: none."},
+		{name: "disabled", think: &api.ThinkValue{Value: false}, want: "Reasoning strength: high."},
 		{name: "level", think: &api.ThinkValue{Value: "medium"}, want: "Reasoning strength: medium."},
-		{name: "none", think: &api.ThinkValue{Value: "none"}, want: "Reasoning strength: none."},
-		{name: "minimal", think: &api.ThinkValue{Value: "minimal"}, want: "Reasoning strength: low."},
-		{name: "xhigh", think: &api.ThinkValue{Value: "xhigh"}, want: "Reasoning strength: max."},
-		{name: "ultra", think: &api.ThinkValue{Value: "ultra"}, want: "Reasoning strength: max."},
+		{name: "none", think: &api.ThinkValue{Value: "none"}, want: "Reasoning strength: high."},
 	}
 
 	for _, tt := range tests {
@@ -112,6 +109,20 @@ func TestGlimmerRenderReasoningStrength(t *testing.T) {
 				t.Fatalf("rendered prompt missing %q:\n%s", tt.want, got)
 			}
 		})
+	}
+}
+
+func TestGlimmerRenderInvalidEffort(t *testing.T) {
+	for _, tc := range []struct{ profile, effort, want string }{
+		{"glimmer", "xhigh", "Muse reasoning effort must be one of low, medium, high"},
+		{"glimmer", "minimal", "Muse reasoning effort must be one of low, medium, high"},
+		{"glimmer", "max", "Muse reasoning effort must be one of low, medium, high"},
+		{"glimmer-1.5", "ultra", "Expected reasoning effort low, medium, high or xhigh"},
+	} {
+		got, err := RenderWithRenderer(tc.profile, []api.Message{{Role: "user", Content: "hello"}}, nil, &api.ThinkValue{Value: tc.effort})
+		if err == nil || err.Error() != tc.want || got != "" {
+			t.Errorf("%s/%s: got %q, %v; want %v", tc.profile, tc.effort, got, err, tc.want)
+		}
 	}
 }
 
@@ -130,7 +141,7 @@ func TestGlimmerRenderToolResultName(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		`<|start|>tool get_weather<|message|><tool_output name="get_weather">` + "\n" + `{"temp":65}` + "\n</tool_output><|eot|>",
+		`<|start|>tool get_weather.get_weather<|message|><tool_output name="get_weather.get_weather">` + "\n" + `{"temp":65}` + "\n</tool_output><|eot|>",
 		`<|start|>tool missing<|message|><tool_output name="missing">` + "\nnot found\n</tool_output><|eot|>",
 	} {
 		if !strings.Contains(got, want) {
@@ -143,7 +154,7 @@ func TestGlimmerRendererRegistered(t *testing.T) {
 	if rendererForName("glimmer") == nil {
 		t.Fatal("glimmer renderer is not registered")
 	}
-	if got := LeadingBOSForRenderer("glimmer"); got != glimmerBOS {
-		t.Fatalf("LeadingBOSForRenderer(glimmer) = %q, want %q", got, glimmerBOS)
+	if got := LeadingBOSForRenderer("glimmer"); got != glimmerRefBOS {
+		t.Fatalf("LeadingBOSForRenderer(glimmer) = %q, want %q", got, glimmerRefBOS)
 	}
 }

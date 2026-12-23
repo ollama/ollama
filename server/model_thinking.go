@@ -105,17 +105,30 @@ func (m *Model) genericThinking() *model.Thinking {
 // lookupThinking lets compatibility middleware preserve named efforts only for
 // local generic renderers. Other models keep the existing protocol conversions.
 func lookupThinking(name string) *model.Thinking {
+	thinking, _ := lookupChatModel(name)
+	return thinking
+}
+
+// Resolve the model once, before generic compatibility decoding can lose
+// information such as nulls, original schema order and reasoning controls.
+func lookupChatModel(name string) (*model.Thinking, string) {
 	ref, err := parseAndValidateModelRef(name)
 	if err != nil || ref.Source == modelSourceCloud {
-		return nil
+		return nil, ""
 	}
 	canonical, err := getExistingName(ref.Name)
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 	m, err := GetModel(canonical.String())
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	return m.genericThinking()
+	if m.Config.RemoteHost == "" && m.Config.Parser == "glimmer" {
+		if m.Config.Renderer == "glimmer-1.5" {
+			return m.genericThinking(), "glimmer-1.5"
+		}
+		return m.genericThinking(), "glimmer"
+	}
+	return m.genericThinking(), ""
 }

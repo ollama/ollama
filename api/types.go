@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -529,28 +530,81 @@ type ToolFunctionParameters struct {
 	Properties *ToolPropertiesMap `json:"properties"`
 
 	Extra map[string]any `json:"-"`
+
+	// The client may rely on exact schema order, explicit defaults and integer
+	// precision. Keep an immutable copy without changing ordinary SDK encoding.
+	source *toolSchemaSource
 }
 
 var toolFunctionParametersKeys = []string{"type", "$defs", "items", "required", "properties"}
 
+type toolSchemaSource struct {
+	original, snapshot []byte
+	extended           bool
+}
+
+// Equal compares the SDK representation, not the cached spelling of a request.
+func (t ToolFunctionParameters) Equal(other ToolFunctionParameters) bool {
+	left, lerr := t.MarshalJSON()
+	right, rerr := other.MarshalJSON()
+	return lerr == nil && rerr == nil && bytes.Equal(left, right)
+}
+
+// OriginalJSON returns the original declaration only while it still describes
+// the current schema. The caller may modify the returned bytes.
+func (t ToolFunctionParameters) OriginalJSON() json.RawMessage {
+	if t.source == nil {
+		return nil
+	}
+	current, err := t.typedJSON()
+	if err != nil || !bytes.Equal(current, t.source.snapshot) {
+		return nil
+	}
+	return bytes.Clone(t.source.original)
+}
+
 func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 	type plain ToolFunctionParameters
 	var p plain
+	extended := false
 	if err := json.Unmarshal(data, &p); err != nil {
-		return err
+		// Some legal JSON Schemas (e.g. a union at the root, or boolean
+		// properties) are not expressible by the historical typed API.
+		// Keep those declarations intact for schema-aware consumers.
+		var mismatch *json.UnmarshalTypeError
+		if !errors.As(err, &mismatch) || !json.Valid(data) || !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) ||
+			!(mismatch.Value == "bool" && mismatch.Type.Kind() == reflect.Struct || mismatch.Value == "array" && mismatch.Field == "type") {
+			return err
+		}
+		extended = true
 	}
 	extra, err := unmodeledSchemaKeys(data, toolFunctionParametersKeys)
 	if err != nil {
 		return err
 	}
 	p.Extra = extra
-	*t = ToolFunctionParameters(p)
+	params := ToolFunctionParameters(p)
+	snapshot, err := params.typedJSON()
+	if err != nil {
+		return err
+	}
+	params.source = &toolSchemaSource{original: bytes.Clone(data), snapshot: snapshot, extended: extended}
+	*t = params
 	return nil
 }
 
-func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
+func (t ToolFunctionParameters) typedJSON() ([]byte, error) {
 	type plain ToolFunctionParameters
 	return marshalWithExtra(plain(t), t.Extra, toolFunctionParametersKeys)
+}
+
+func (t ToolFunctionParameters) MarshalJSON() ([]byte, error) {
+	if t.source != nil && t.source.extended {
+		if raw := t.OriginalJSON(); raw != nil {
+			return raw, nil
+		}
+	}
+	return t.typedJSON()
 }
 
 // TODO(jberg5): once go.mod is on Go 1.27, replace isModeledKey,
@@ -632,6 +686,46 @@ type ToolFunction struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description,omitempty"`
 	Parameters  ToolFunctionParameters `json:"parameters"`
+	// The selected template tests the truth value, not whether the key exists.
+	DeferLoading bool `json:"defer_loading,omitempty"`
+
+	// DescriptionValue preserves an explicit null or non-string tool
+	// description. An edited, nonempty Description takes precedence.
+	DescriptionValue json.RawMessage `json:"-"`
+}
+
+func (t *ToolFunction) UnmarshalJSON(data []byte) error {
+	type plain ToolFunction
+	var v struct {
+		plain
+		DeferLoading any             `json:"defer_loading"`
+		Description  json.RawMessage `json:"description"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if len(v.Description) > 0 && v.Description[0] == '"' {
+		if err := json.Unmarshal(v.Description, &v.plain.Description); err != nil {
+			return err
+		}
+	} else {
+		v.DescriptionValue = v.Description
+	}
+	v.plain.DeferLoading = toolargs.PythonTruthy(v.DeferLoading)
+	*t = ToolFunction(v.plain)
+	return nil
+}
+
+func (t ToolFunction) MarshalJSON() ([]byte, error) {
+	type plain ToolFunction
+	// Leave HTML escaping to the outer encoder, just as for parameters.
+	if len(t.DescriptionValue) == 0 || t.Description != "" {
+		return marshalWithExtra(plain(t), nil, nil)
+	}
+	return marshalWithExtra(struct {
+		plain
+		Description json.RawMessage `json:"description"`
+	}{plain(t), t.DescriptionValue}, nil, nil)
 }
 
 func (t *ToolFunction) String() string {

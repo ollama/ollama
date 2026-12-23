@@ -305,6 +305,9 @@ type Logprob struct {
 }
 
 type CompletionResponse struct {
+	// MatchedStop distinguishes an actual string stop from EOS/limit (empty)
+	// and a legacy backend that did not report which string matched (nil).
+	MatchedStop           *string       `json:"matched_stop,omitempty"`
 	Content               string        `json:"content"`
 	DoneReason            DoneReason    `json:"done_reason"`
 	Done                  bool          `json:"done"`

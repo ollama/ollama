@@ -22,7 +22,7 @@ func TestGlimmer15Reasoning(t *testing.T) {
 		value    any
 		strength string
 	}{
-		{nil, "512"}, {true, "512"}, {false, "8"}, {"low", "8"}, {"medium", "32"}, {"high", "256"}, {"xhigh", "512"},
+		{nil, "512"}, {true, "512"}, {false, "512"}, {"low", "8"}, {"medium", "32"}, {"high", "256"}, {"xhigh", "512"},
 	} {
 		var think *api.ThinkValue
 		if tc.value != nil {

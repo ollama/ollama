@@ -1740,11 +1740,48 @@ type llamaServerMultimodalPrompt struct {
 	MultimodalData []string `json:"multimodal_data"`
 }
 
+// llama-server associates payloads with markers in prompt order. In a tool
+// history that can differ from input order. Only replace renderer-authorized
+// positions, not an earlier literal tag in the surrounding text.
+func (s *llamaServerRunner) positionedMedia(prompt string, removed int, media []MediaData) (string, []MediaData, error) {
+	type reference struct{ at, idx int }
+	var refs []reference
+	for i, m := range media {
+		if len(m.TagOffsets) == 0 {
+			return "", nil, fmt.Errorf("missing prompt offsets for image %d", m.ID)
+		}
+		for _, at := range m.TagOffsets {
+			if at < removed || at-removed >= len(prompt) {
+				return "", nil, fmt.Errorf("invalid prompt offset for image %d", m.ID)
+			}
+			refs = append(refs, reference{at - removed, i})
+		}
+	}
+	slices.SortFunc(refs, func(a, b reference) int { return a.at - b.at })
+	var b strings.Builder
+	ordered := make([]MediaData, 0, len(refs))
+	start := 0
+	for _, ref := range refs {
+		entry := media[ref.idx]
+		tag := "[img-" + strconv.Itoa(entry.ID) + "]"
+		if ref.at < start || !strings.HasPrefix(prompt[ref.at:], tag) {
+			return "", nil, fmt.Errorf("invalid prompt offset for image %d", entry.ID)
+		}
+		b.WriteString(prompt[start:ref.at])
+		b.WriteString(s.llamaServerMediaMarker())
+		ordered = append(ordered, entry)
+		start = ref.at + len(tag)
+	}
+	b.WriteString(prompt[start:])
+	return b.String(), ordered, nil
+}
+
 // llamaServerCompletionResponse is the response format from llama-server's /completion endpoint.
 type llamaServerCompletionResponse struct {
 	Content                 string                 `json:"content"`
 	Stop                    bool                   `json:"stop"`
 	StopType                string                 `json:"stop_type"`
+	StoppingWord            string                 `json:"stopping_word"`
 	Timings                 llamaServerTimings     `json:"timings"`
 	CompletionProbabilities []llamaServerTokenProb `json:"completion_probabilities"`
 	Error                   any                    `json:"error"`
@@ -1891,11 +1928,24 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	// Convert media: replace Ollama's stable [img-N] markers with the per-process
 	// llama-server media marker and package the matching payloads as base64.
 	if len(req.Media) > 0 {
-		promptStr := lsReq.Prompt.(string)
+		promptStr, ok := lsReq.Prompt.(string)
+		if !ok {
+			return errors.New("media requires an untruncated text prompt")
+		}
+		attachments := req.Media
+		positioned := slices.ContainsFunc(attachments, func(m MediaData) bool { return len(m.TagOffsets) > 0 })
+		if positioned {
+			promptStr, attachments, err = s.positionedMedia(promptStr, len(req.Prompt)-len(promptStr), attachments)
+			if err != nil {
+				return err
+			}
+		}
 		var mediaData []string
-		for _, media := range req.Media {
-			marker := fmt.Sprintf("[img-%d]", media.ID)
-			promptStr = strings.Replace(promptStr, marker, s.llamaServerMediaMarker(), 1)
+		for _, media := range attachments {
+			if !positioned {
+				marker := fmt.Sprintf("[img-%d]", media.ID)
+				promptStr = strings.Replace(promptStr, marker, s.llamaServerMediaMarker(), 1)
+			}
 			data, err := llamaServerMediaBytes(media.Data)
 			if err != nil {
 				return err
@@ -2008,7 +2058,17 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 					doneReason = DoneReasonLength
 				}
 
+				var matched *string
+				switch lsResp.StopType {
+				case "eos", "limit":
+					matched = new("")
+				case "word":
+					if lsResp.StoppingWord != "" {
+						matched = &lsResp.StoppingWord
+					}
+				}
 				finalResp = CompletionResponse{
+					MatchedStop:           matched,
 					Content:               lsResp.Content,
 					Done:                  true,
 					DoneReason:            doneReason,
