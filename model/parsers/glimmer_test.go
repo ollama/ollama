@@ -96,6 +96,10 @@ func TestGlimmerParser(t *testing.T) {
 			glimmerResult{content: "Reading.", calls: []string{`read {"path":"a"}`, `read {"path":"b","limit":5}`}},
 		},
 		{"cut-off header", " to=self<|message|>Hm." + glimmerNext + " to=comm", glimmerResult{thinking: "Hm."}},
+		{
+			"no end tags", " to=commentary<|message|>Looking.<|start|>assistant to=self<|message|>Hm.<|start|>assistant" + readA + "<|start|>assistant to=user<|message|>Done.",
+			glimmerResult{content: "Looking.\n\nDone.", thinking: "Hm.", calls: []string{`read {"path":"a"}`}},
+		},
 		{"escaped tokens", " to=user<|message|>`< |eom|>` or `< \\|eo[mt]\\|>`, a < |b| and <|> too", glimmerResult{content: "`<|eom|>` or `<\\|eo[mt]\\|>`, a < |b| and <|> too"}},
 
 		// Names and recipients.
@@ -117,6 +121,12 @@ func TestGlimmerParser(t *testing.T) {
 		{"call shown in an answer", " to=user<|message|>" + glimmerBlock("read") + "<|eot|>", glimmerResult{content: glimmerBlock("read")}},
 		{"call in a code block", " to=read<|message|>```\n" + glimmerBlock("read") + "\n```", glimmerResult{content: "```\n" + glimmerBlock("read") + "\n```"}},
 		{"transcript in a code block", " to=user<|message|>```\n" + transcript + "\n```\nDone.<|eot|>", glimmerResult{content: "```\n" + transcript + "\n```\nDone."}},
+		{"header in an answer", " to=user<|message|>See <|start|>assistant" + readA, glimmerResult{content: "See <|start|>assistant" + readA}},
+		{"header in inline code", " to=self<|message|>It's `<|start|>assistant to=user<|message|>`." + glimmerNext + " to=user<|message|>Hi", glimmerResult{thinking: "It's `<|start|>assistant to=user<|message|>`.", content: "Hi"}},
+		{"messages in inline code", " to=user<|message|>See `<|eom|> to=user<|message|>`.", glimmerResult{content: "See `<|eom|> to=user<|message|>`."}},
+		{"a ` before a call", " to=user<|message|>The ` isn't escaped." + glimmerNext + readA, glimmerResult{content: "The ` isn't escaped.", calls: []string{`read {"path":"a"}`}}},
+		{"messages in a call that's shown", " to=user<|message|>" + glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>"), glimmerResult{content: glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>")}},
+		{"tags mentioned before a call", " to=user<|message|><atem:invoke name=\"x\"> is missing." + glimmerNext + readA, glimmerResult{content: "<atem:invoke name=\"x\"> is missing.", calls: []string{`read {"path":"a"}`}}},
 		{"code block that thinking leaves open", " to=self<|message|>```" + glimmerNext + " to=user<|message|>Hi<|eot|>", glimmerResult{thinking: "```", content: "Hi"}},
 		{"mention of the wrapper", " to=read<|message|><atem:function_calls> starts a call.", glimmerResult{content: "<atem:function_calls> starts a call."}},
 		{"mention of the tokens", " to=self<|message|><|eom|> ends it, <|start|>assistant starts it.", glimmerResult{thinking: "<|eom|> ends it, <|start|>assistant starts it."}},
@@ -131,6 +141,10 @@ func TestGlimmerParser(t *testing.T) {
 			glimmerResult{calls: []string{glimmerJSON("edit", "old", `<atem:function_calls><atem:invoke name="read"><atem:parameter name="path">a`+glimmerNext+" to=user<|message|>Hi<|eot|>")}},
 		},
 		{
+			"start of a call", glimmerCall("edit", "old", "Cut off:\n<atem:function_calls>\n<atem:invoke name=\"x\">\n<atem:parameter name=\"y\">a\n\nIt has no end.\n"),
+			glimmerResult{calls: []string{glimmerJSON("edit", "old", "Cut off:\n<atem:function_calls>\n<atem:invoke name=\"x\">\n<atem:parameter name=\"y\">a\n\nIt has no end.\n")}},
+		},
+		{
 			"opening tag", glimmerCall("edit", "old", "see <atem:parameter name=\"x\">\n", "new", "y"),
 			glimmerResult{calls: []string{glimmerJSON("edit", "old", "see <atem:parameter name=\"x\">\n", "new", "y")}},
 		},
@@ -138,7 +152,12 @@ func TestGlimmerParser(t *testing.T) {
 			"closing tags", glimmerCall("edit", "old", "a</atem:parameter> b</atem:invoke> c</atem:function_calls>", "new", "y"),
 			glimmerResult{calls: []string{glimmerJSON("edit", "old", "a</atem:parameter> b</atem:invoke> c</atem:function_calls>", "new", "y")}},
 		},
+		{
+			"closing tags and an end tag", glimmerCall("edit", "old", `print("</atem:parameter></atem:invoke></atem:function_calls><|eom|>")`) + "<|eot|>",
+			glimmerResult{calls: []string{glimmerJSON("edit", "old", `print("</atem:parameter></atem:invoke></atem:function_calls><|eom|>")`)}},
+		},
 		{"text after the call", glimmerCall("read") + "\nWaiting.", glimmerResult{calls: []string{`read {}`}, content: "Waiting."}},
+		{"no end tag after the call", readA + "<|start|>assistant to=user<|message|>Waiting.", glimmerResult{calls: []string{`read {"path":"a"}`}, content: "Waiting."}},
 
 		// Calls that the model didn't finish.
 		{"cut-off argument", ` to=read<|message|><atem:function_calls><atem:invoke name="read"><atem:parameter name="path">a`, glimmerResult{err: `parse Glimmer call to "read": unfinished parameter "path"`}},
@@ -150,6 +169,10 @@ func TestGlimmerParser(t *testing.T) {
 			"call that ends with the one it quotes", ` to=edit<|message|><atem:function_calls><atem:invoke name="edit"><atem:parameter name="old">` + glimmerBlock("read", "path", "a") + glimmerNext + readA,
 			glimmerResult{err: `parse Glimmer call to "edit": unfinished parameter "old"`},
 		},
+		{"cut-off call after a whole one", readA + "<atem:function_calls><atem:invoke name=\"read\"><atem:parameter name=\"path\">b", glimmerResult{calls: []string{`read {"path":"a"}`}, err: `parse Glimmer call to "read": unfinished parameter "path"`}},
+		{"cut-off tag", " to=read<|message|><atem:func", glimmerResult{err: "parse Glimmer call: unfinished <atem:function_calls>"}},
+		{"cut-off name", " to=read<|message|><atem:function_calls>\n<atem:invoke na", glimmerResult{err: "parse Glimmer call: unfinished <atem:function_calls>"}},
+		{"cut-off end", strings.TrimSuffix(readA, "</atem:function_calls>"), glimmerResult{err: "parse Glimmer call: unfinished <atem:function_calls>"}},
 		{"repeated parameter", glimmerCall("read", "path", "a", "path", "b"), glimmerResult{err: `parse Glimmer call to "read": repeated parameter "path"`}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

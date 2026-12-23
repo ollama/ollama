@@ -26,7 +26,7 @@ const (
 //
 // The model also writes these tags as plain text, in files, code and answers
 // about its own format. So a message only ends where another one starts, or
-// the response does.
+// the response does. It normally has an end tag, but the model can leave it out.
 type GlimmerParser struct {
 	tools        map[string]api.Tool
 	emitThinking bool
@@ -35,11 +35,12 @@ type GlimmerParser struct {
 	buf     strings.Builder
 	used    int  // how much of buf has been returned
 	pos     int  // how much of the text after used has been read
-	started bool // the first header has been read
+	started bool // the current message's header has been read
 
 	to       string       // the current message's recipient
-	lines    glimmerLines // the current line of a visible message
+	lines    glimmerLines // the current line of the message
 	wrappers int          // how many <atem:function_calls> are open
+	shown    int          // how many calls that are only shown are open
 	inCall   bool         // the text after used starts with a tool call
 	params   int          // how many of the call's parameters are open
 	unsure   bool         // it's not clear where the call ends
@@ -123,6 +124,7 @@ func (p *GlimmerParser) readHeader(text string, done bool) bool {
 }
 
 func (p *GlimmerParser) readText(text string, done bool) bool {
+loop:
 	for {
 		i := strings.IndexByte(text[p.pos:], '<')
 		if i < 0 {
@@ -132,25 +134,25 @@ func (p *GlimmerParser) readText(text string, done bool) bool {
 		p.advance(text, p.pos+i)
 
 		rest := text[p.pos:]
-		tag, wait := glimmerTag(rest, done, glimmerEndMessageTag, glimmerEndTurnTag, glimmerCallsOpen, glimmerCallsClose, glimmerInvokeOpen)
+		tag, wait := glimmerTag(rest, done, glimmerEndMessageTag, glimmerEndTurnTag, glimmerAssistant, glimmerCallsOpen, glimmerCallsClose,
+			glimmerInvokeOpen, glimmerInvokeClose)
 		if wait || !done && glimmerPartEscaped.MatchString(rest) {
 			break
 		}
-		after := strings.TrimLeft(rest[len(tag):], glimmerSpace)
+		if _, partial := glimmerTag(rest, false, glimmerCallsOpen, glimmerInvokeOpen); partial && p.to != "" && p.canCall() {
+			tag = glimmerInvokeOpen // the response ends inside a call's first tag
+		}
+		after := strings.TrimLeft(strings.TrimPrefix(rest, tag), glimmerSpace)
 		switch tag {
-		case glimmerEndMessageTag, glimmerEndTurnTag:
-			to, n, partial := glimmerHeader(after, false)
-			if partial && !done {
-				p.write(text)
-				return false
+		case glimmerEndMessageTag, glimmerEndTurnTag, glimmerAssistant:
+			to, n, wait := p.nextMessage(rest, tag, done)
+			if wait {
+				break loop
 			}
-			if partial {
-				n = len(after) // the response ends here, or inside the header
-			}
-			if partial || n > 0 && !p.quoting() {
+			if n > 0 {
 				p.write(text)
 				p.endMessage()
-				p.startMessage(to, len(rest)-len(after)+n)
+				p.startMessage(to, n)
 				return true
 			}
 		case glimmerCallsOpen, glimmerInvokeOpen:
@@ -158,12 +160,11 @@ func (p *GlimmerParser) readText(text string, done bool) bool {
 				call := tag == glimmerInvokeOpen
 				if !call {
 					// By itself, the tag is only a mention of it.
-					next, wait := glimmerTag(after, done, glimmerCallsOpen, glimmerInvokeOpen)
-					if wait {
-						p.write(text)
-						return false
+					next, partial := glimmerTag(after, false, glimmerCallsOpen, glimmerInvokeOpen)
+					if partial && !done {
+						break loop
 					}
-					call = next != ""
+					call = next != "" || partial && p.to != ""
 				}
 				if call {
 					p.write(text)
@@ -175,9 +176,26 @@ func (p *GlimmerParser) readText(text string, done bool) bool {
 				}
 			} else if tag == glimmerCallsOpen {
 				p.wrappers++
+			} else if !p.lines.inCode() {
+				// Without a parameter, it's only a mention of the tag.
+				name, rest, wait := glimmerAttribute(after, done)
+				param := ""
+				if name != "" {
+					param, wait = glimmerTag(strings.TrimLeft(rest, glimmerSpace), done, glimmerParamOpen)
+				}
+				if wait {
+					break loop
+				}
+				if param != "" {
+					p.shown++
+				}
 			}
 		case glimmerCallsClose:
 			p.wrappers = max(0, p.wrappers-1)
+		case glimmerInvokeClose:
+			if !p.lines.inCode() {
+				p.shown = max(0, p.shown-1)
+			}
 		}
 		p.advance(text, p.pos+max(1, len(tag)))
 	}
@@ -185,9 +203,37 @@ func (p *GlimmerParser) readText(text string, done bool) bool {
 	return false
 }
 
+// nextMessage reads the start of another message, which s has after an end tag or
+// from its header. It returns how long that is, or 0 if it's only text.
+func (p *GlimmerParser) nextMessage(s, tag string, done bool) (to string, n int, wait bool) {
+	ended, header := tag != glimmerAssistant, s
+	if ended {
+		header = strings.TrimLeft(s[len(tag):], glimmerSpace)
+	}
+	to, n, partial := glimmerHeader(header, false)
+	switch {
+	case partial && !done:
+		return "", 0, true
+	case partial && ended:
+		return "", len(s), false // the response ends here, or inside the header
+	case n == 0:
+		return "", 0, false
+	case ended && (p.to == "self" || p.to == "commentary"):
+		// These often leave code open.
+	case !ended && (p.to == "user" || !p.knows(to) || p.shown > 0 || p.lines.inCode()):
+		// An answer comes last, so it has to end before another message.
+		return "", 0, false
+	default:
+		if quoted, wait := p.quoting(s, done); quoted || wait {
+			return "", 0, wait
+		}
+	}
+	return to, len(s) - len(header) + n, false
+}
+
 func (p *GlimmerParser) startMessage(to string, headerLen int) {
 	p.to = to
-	p.lines, p.wrappers = glimmerLines{}, 0
+	p.lines, p.wrappers, p.shown = glimmerLines{}, 0, 0
 	p.used += headerLen
 }
 
@@ -200,9 +246,7 @@ func (p *GlimmerParser) endMessage() {
 }
 
 func (p *GlimmerParser) advance(text string, n int) {
-	if p.to != "self" {
-		p.lines.write(text[p.pos:n])
-	}
+	p.lines.write(text[p.pos:n])
 	p.pos = n
 }
 
@@ -241,10 +285,25 @@ func (p *GlimmerParser) canCall() bool {
 		p.wrappers == 0 && p.lines.blank() && p.lines.fence == ""
 }
 
-// quoting reports whether this is in a code block of an answer, which can show
-// whole messages. Thinking and updates can leave a code block open.
-func (p *GlimmerParser) quoting() bool {
-	return p.to != "self" && p.to != "commentary" && p.lines.nextFence() != ""
+// knows reports whether the model can write to to.
+func (p *GlimmerParser) knows(to string) bool {
+	_, tool := p.tools[p.toolName(to)]
+	return tool || to == "self" || to == "user" || to == "commentary" || to == "tool"
+}
+
+// quoting reports whether the tag at the start of s is in code, or in a call
+// that's only shown. Both can have whole messages.
+func (p *GlimmerParser) quoting(s string, done bool) (quoted, wait bool) {
+	if p.shown > 0 || p.lines.nextFence() != "" {
+		return true, false
+	}
+	if !p.lines.inCode() {
+		return false, false
+	}
+	// Inline code ends on the same line, or the ` was only a character.
+	const longest = 4096
+	i := strings.IndexAny(s[:min(len(s), longest)], "`\n")
+	return i >= 0 && s[i] == '`', i < 0 && len(s) < longest && !done
 }
 
 // The renderer puts a space in text such as <|eom|> or <\|eom\|>, so that it isn't
@@ -293,10 +352,12 @@ func glimmerTag(s string, done bool, tags ...string) (tag string, wait bool) {
 	return "", false
 }
 
-// glimmerLines follows the lines of a message and its Markdown code blocks.
+// glimmerLines follows the lines of a message and its Markdown code.
 type glimmerLines struct {
 	fence string // the open code block's first characters
 	line  string // the start of the current line
+	code  bool   // it has inline code that's open
+	tick  bool   // its last character is a `
 }
 
 var glimmerFence = regexp.MustCompile("^ {0,3}(```+|~~~+)(.*)$")
@@ -305,12 +366,24 @@ func (l *glimmerLines) write(s string) {
 	for {
 		line, rest, ended := strings.Cut(s, "\n")
 		l.line += line[:min(len(line), 256-len(l.line))]
+		for i := range len(line) {
+			tick := line[i] == '`'
+			l.code = l.code != (tick && !l.tick)
+			l.tick = tick
+		}
 		if !ended {
 			return
 		}
-		l.fence, l.line = l.nextFence(), ""
+		*l = glimmerLines{fence: l.nextFence()}
 		s = rest
 	}
+}
+
+func (l *glimmerLines) inCode() bool {
+	if fence := l.nextFence(); fence != "" || l.fence != "" {
+		return fence != ""
+	}
+	return l.code
 }
 
 func (l *glimmerLines) blank() bool {

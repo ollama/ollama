@@ -63,6 +63,13 @@ func (p *GlimmerParser) readCall(text string, done bool) (bool, error) {
 		case glimmerParamClose:
 			p.params = max(0, p.params-1)
 		case glimmerEndMessageTag, glimmerEndTurnTag:
+			_, n, partial := glimmerHeader(strings.TrimLeft(rest[len(tag):], glimmerSpace), false)
+			if partial && !done {
+				return false, nil
+			}
+			if n == 0 && !partial {
+				break // it's part of a value
+			}
 			if p.params == 0 && !p.unsure {
 				if p.parseCalls(text[:p.pos], false) == nil {
 					return true, nil
@@ -71,13 +78,7 @@ func (p *GlimmerParser) readCall(text string, done bool) (bool, error) {
 			}
 			// Or the model ended the call without closing a parameter.
 			if p.wrappers <= 0 && strings.HasSuffix(strings.TrimRight(text[:p.pos], glimmerSpace), glimmerCallsClose) {
-				_, n, partial := glimmerHeader(strings.TrimLeft(rest[len(tag):], glimmerSpace), false)
-				if partial && !done {
-					return false, nil
-				}
-				if partial || n > 0 {
-					return p.finishCall(text[:p.pos])
-				}
+				return p.finishCall(text[:p.pos])
 			}
 		}
 		p.pos += max(1, len(tag))
@@ -135,6 +136,9 @@ func (p *GlimmerParser) parseCalls(s string, guess bool) error {
 		default:
 			call, after, err := p.parseCall(rest, guess)
 			if err != nil {
+				if guess {
+					p.calls = append(p.calls, calls...) // the ones before it are whole
+				}
 				return fmt.Errorf("parse Glimmer call to %q: %w", call.Function.Name, err)
 			}
 			call.Function.Index = p.callIndex + len(calls)
@@ -142,14 +146,14 @@ func (p *GlimmerParser) parseCalls(s string, guess bool) error {
 			rest = after
 		}
 	}
-	if len(calls) == 0 || open > 0 && !glimmerCallEnds(rest) {
-		return errors.New("parse Glimmer call: unexpected text in <atem:function_calls>")
+	if len(calls) == 0 || open > 0 {
+		return errors.New("parse Glimmer call: unfinished " + glimmerCallsOpen)
 	}
 
 	p.calls = append(p.calls, calls...)
 	p.callIndex += len(calls)
 	p.inCall = false
-	p.lines, p.wrappers = glimmerLines{}, 0
+	p.started = false // another header can follow, even without an end tag
 	p.used += len(s) - len(rest)
 	p.pos = 0
 	return nil
@@ -199,10 +203,11 @@ func (p *GlimmerParser) parseCall(s string, guess bool) (call api.ToolCall, rest
 func glimmerValueLen(s string, guess bool, expected func(string) bool) int {
 	var open, start int // quoted parameters that are open, and the last one
 	var inInvoke bool   // it's part of a quoted call
+	early := -1         // where a call ends that has more text after it
 	for i := 0; ; {
 		next := strings.IndexByte(s[i:], '<')
 		if next < 0 {
-			return -1
+			return early
 		}
 		i += next
 		tag, _ := glimmerTag(s[i:], true, glimmerEndMessageTag, glimmerEndTurnTag, glimmerInvokeOpen, glimmerInvokeClose,
@@ -233,13 +238,13 @@ func glimmerValueLen(s string, guess bool, expected func(string) bool) int {
 			} else if after, ok := strings.CutPrefix(after, glimmerInvokeClose); ok {
 				after = strings.TrimPrefix(strings.TrimLeft(after, glimmerSpace), glimmerCallsClose)
 				ends := glimmerCallEnds(after)
-				if !quoted && (ends || guess) {
+				// If a whole call was quoted last, the model stopped before the
+				// end of its own. But a file can also quote just the start of one.
+				if ends && (!quoted || guess && !(inInvoke && !strings.Contains(s[start:i], "\n"))) {
 					return i
 				}
-				// If a whole call was quoted last, the model stopped before the
-				// end of its own.
-				if guess && ends && !(inInvoke && !strings.Contains(s[start:i], "\n")) {
-					return i
+				if guess && !quoted && early < 0 {
+					early = i
 				}
 			}
 		}
@@ -247,11 +252,21 @@ func glimmerValueLen(s string, guess bool, expected func(string) bool) int {
 	}
 }
 
-// glimmerCallEnds reports whether s has what can follow a call.
+// glimmerCallEnds reports whether s has what can follow a call: nothing, another
+// call, or the end of the message.
 func glimmerCallEnds(s string) bool {
 	s = strings.TrimLeft(s, glimmerSpace)
-	tag, _ := glimmerTag(s, true, glimmerEndMessageTag, glimmerEndTurnTag, glimmerCallsOpen, glimmerInvokeOpen)
-	return s == "" || tag != ""
+	tag, _ := glimmerTag(s, true, glimmerEndMessageTag, glimmerEndTurnTag, glimmerAssistant, glimmerCallsOpen, glimmerInvokeOpen)
+	switch tag {
+	case "":
+		return s == ""
+	case glimmerEndMessageTag, glimmerEndTurnTag:
+		s = strings.TrimLeft(s[len(tag):], glimmerSpace)
+	case glimmerCallsOpen, glimmerInvokeOpen:
+		return true
+	}
+	_, n, partial := glimmerHeader(s, false)
+	return n > 0 || partial
 }
 
 // glimmerAttribute reads the rest of name="...">.
