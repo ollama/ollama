@@ -246,7 +246,7 @@ func TestLlamaServerCompletionSegmentsTruncate(t *testing.T) {
 		runner.launch.config.ContextShift = true
 		opts := api.DefaultOptions()
 		err := runner.Completion(t.Context(), CompletionRequest{Prompt: prompt, Segments: segments, Options: &opts, Truncate: true, Shift: false}, func(CompletionResponse) {})
-		if err == nil || !strings.Contains(err.Error(), promptTooLongMessage) {
+		if err == nil || err.Error() != fmt.Sprintf("The prompt is too long: %d, model maximum context length: 16", len(full)) {
 			t.Fatalf("Completion error = %v, want the prompt-too-long error", err)
 		}
 		if len(f.tokenized) != 1 || !reflect.DeepEqual(f.tokenized[0], mixed) {

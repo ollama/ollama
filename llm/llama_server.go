@@ -48,6 +48,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/contextlength"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -342,7 +343,7 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 
 	if !s.launch.config.ContextShift || !req.Shift {
-		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: contextlength.WithCounts(len(tokens), s.options.NumCtx)}
 	}
 
 	nKeep := req.Options.NumKeep
@@ -450,7 +451,7 @@ func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
 func noShiftNumPredict(numPredict, numCtx, promptTokens int) (int, error) {
 	remaining := numCtx - promptTokens
 	if remaining <= 0 {
-		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: contextlength.WithCounts(promptTokens, numCtx)}
 	}
 	if numPredict < 0 || numPredict > remaining {
 		return remaining, nil
@@ -1944,7 +1945,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationStatusError(res.StatusCode, bodyBytes)
 	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
@@ -2077,6 +2078,9 @@ func (s *llamaServerRunner) streamIncompleteError(ctx context.Context, label str
 }
 
 func llamaServerStreamEventError(operation string, event []byte) error {
+	if message := llamaServerContextLengthMessage(event); message != "" {
+		return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: message}
+	}
 	msg := extractLlamaServerErrorMessage(event)
 	if msg == "" {
 		msg = string(event)
@@ -2090,6 +2094,32 @@ func llamaServerStreamLimitError(label string, err error) error {
 	}
 
 	return fmt.Errorf("llama-server %s stream event exceeded %d MB limit", label, llamaServerStreamMaxBufferSize/(1000*1000))
+}
+
+func llamaServerContextLengthMessage(body []byte) string {
+	var response struct {
+		Error struct {
+			Type   string `json:"type"`
+			Tokens int    `json:"n_prompt_tokens"`
+			Limit  int    `json:"n_ctx"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &response) != nil || response.Error.Type != "exceed_context_size_error" {
+		return ""
+	}
+	if response.Error.Tokens > 0 && response.Error.Limit > 0 {
+		return contextlength.WithCounts(response.Error.Tokens, response.Error.Limit)
+	}
+	return contextlength.Message
+}
+
+func (s *llamaServerRunner) generationStatusError(status int, body []byte) api.StatusError {
+	if status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge {
+		if message := llamaServerContextLengthMessage(body); message != "" {
+			return api.StatusError{StatusCode: status, ErrorMessage: message}
+		}
+	}
+	return api.StatusError{StatusCode: status, ErrorMessage: s.statusErrorMessage(body)}
 }
 
 func (s *llamaServerRunner) statusErrorMessage(body []byte) string {
@@ -2276,7 +2306,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationStatusError(res.StatusCode, bodyBytes)
 	}
 
 	scanner := bufio.NewScanner(res.Body)

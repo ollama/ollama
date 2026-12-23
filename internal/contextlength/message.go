@@ -1,7 +1,10 @@
 // Package contextlength defines the native chat error message for an oversized prompt.
 package contextlength
 
-import "regexp"
+import (
+	"fmt"
+	"regexp"
+)
 
 const (
 	Message = "The prompt is too long"
@@ -9,6 +12,10 @@ const (
 
 	legacyPromptMessage = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
 )
+
+func WithCounts(tokens, limit int) string {
+	return fmt.Sprintf("%s: %d, model maximum context length: %d", Message, tokens, limit)
+}
 
 var messagePatterns = []*regexp.Regexp{
 	regexp.MustCompile("^" + Message + `: [0-9]+, model maximum context length: [0-9]+(?: \(ref: .+\))?$`),

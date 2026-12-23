@@ -5,7 +5,6 @@ import (
 	"image"
 	"image/png"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/mlxrunner/model"
@@ -37,7 +36,7 @@ func TestPrepareMediaChecksContextBeforeDecodingPixels(t *testing.T) {
 	// for its two tiles. The missing pixel data would otherwise fail decoding.
 	m.config.Context--
 	segments[1].Data = img.Bytes()[:33]
-	if _, err := m.PrepareMedia(segments); err == nil || !strings.Contains(err.Error(), "exceeds the remaining context") {
+	if _, err := m.PrepareMedia(segments); err == nil || err.Error() != "The prompt is too long" {
 		t.Fatalf("expected context error before pixel decoding, got %v", err)
 	}
 }

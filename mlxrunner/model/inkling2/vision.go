@@ -2,12 +2,14 @@ package inkling2
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"math"
 	"slices"
 
+	"github.com/ollama/ollama/internal/contextlength"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/model"
@@ -99,7 +101,7 @@ func (m *targetModel) PrepareMedia(segments []model.Segment) (*model.PreparedReq
 		}
 		grid := imageGrid{rows: (info.Height-1)/side + 1, cols: (info.Width-1)/side + 1}
 		if grid.rows > remaining/grid.cols {
-			return nil, fmt.Errorf("Inkling2 image %d × %d exceeds the remaining context", info.Width, info.Height)
+			return nil, errors.New(contextlength.Message)
 		}
 		if grid.rows > math.MaxInt32/side || grid.cols > math.MaxInt32/side ||
 			grid.rows > math.MaxInt/3/side/side/grid.cols {

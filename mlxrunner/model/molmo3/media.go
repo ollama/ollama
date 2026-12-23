@@ -2,9 +2,11 @@ package molmo3
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 
+	"github.com/ollama/ollama/internal/contextlength"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/model"
@@ -45,7 +47,7 @@ func validateImageDimensions(width, height int) error {
 func (m *Model) PrepareMedia(segments []model.Segment) (*model.PreparedRequest, error) {
 	totalTokens := 0
 	limit := m.MaxContextLength()
-	for _, segment := range segments {
+	for i, segment := range segments {
 		switch segment.Kind {
 		case "":
 			totalTokens += len(segment.Tokens)
@@ -69,7 +71,10 @@ func (m *Model) PrepareMedia(segments []model.Segment) (*model.PreparedRequest, 
 			return nil, fmt.Errorf("molmo3: unsupported %s input", segment.Kind)
 		}
 		if totalTokens >= limit {
-			return nil, fmt.Errorf("molmo3: input length (%d tokens) exceeds the model's maximum context length (%d tokens)", totalTokens, limit)
+			if i == len(segments)-1 {
+				return nil, errors.New(contextlength.WithCounts(totalTokens, limit))
+			}
+			return nil, errors.New(contextlength.Message)
 		}
 	}
 

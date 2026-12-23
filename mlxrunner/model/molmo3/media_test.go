@@ -50,7 +50,7 @@ func TestPrepareMediaRejectsOverContextBeforeDecode(t *testing.T) {
 	if _, _, err := image.DecodeConfig(bytes.NewReader(data[:33])); err != nil {
 		t.Fatalf("truncated image header is invalid: %v", err)
 	}
-	if _, err := m.PrepareMedia(segments); err == nil || !strings.Contains(err.Error(), "context") {
+	if _, err := m.PrepareMedia(segments); err == nil || err.Error() != "The prompt is too long" {
 		t.Fatalf("PrepareMedia error = %v, want a context error before pixel decode", err)
 	}
 }

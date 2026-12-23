@@ -630,8 +630,28 @@ func TestLlamaServerForwardsRepeatLastN(t *testing.T) {
 	}
 }
 
+func TestLlamaServerContextLengthErrors(t *testing.T) {
+	runner := &llamaServerRunner{status: &StatusWriter{}}
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`{"error":{"type":"exceed_context_size_error","message":"input too long","n_prompt_tokens":301,"n_ctx":300}}`, "The prompt is too long: 301, model maximum context length: 300"},
+		{`{"error":{"type":"exceed_context_size_error","message":"input too long"}}`, "The prompt is too long"},
+	} {
+		err := runner.generationStatusError(http.StatusBadRequest, []byte(tc.body))
+		if err.StatusCode != http.StatusBadRequest || err.ErrorMessage != tc.want {
+			t.Fatalf("generation error = %+v, want 400 %q", err, tc.want)
+		}
+		streamed := llamaServerStreamEventError("chat", []byte(tc.body))
+		if streamed.Error() != tc.want {
+			t.Fatalf("stream error = %v, want %q", streamed, tc.want)
+		}
+	}
+}
+
 func TestLlamaServerCompletionRejectsPromptOverContext(t *testing.T) {
-	const wantError = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
+	const wantError = "The prompt is too long: 10, model maximum context length: 8"
 
 	var tokenizeReq struct {
 		Content      string `json:"content"`
