@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 )
@@ -604,6 +605,8 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 	unlisted := bash + glimmerTestATEM("Bash", "")
 	aliasCall := alias + glimmerTestATEM("lookup.lookup", "")
 	unfinished := unlisted + glimmerAssistantHeaderPrefix + " to=Re"
+	cutOff := glimmerATEMCallsOpen + `<atem:invoke name="lookup"><atem:parameter name="text">abc`
+	quotedReal := "like " + glimmerEndMessageTag + strings.TrimSuffix(real, glimmerEndTurnTag) + " here"
 	for _, tc := range []struct {
 		name, renderer    string
 		tools             []api.Tool
@@ -862,6 +865,55 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			thinking: "plan", calls: []string{"Bash"},
 		},
 		{
+			name: "recipient differs from the tool after thinking", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + strings.Replace(bash, "Bash", "tool", 1) + glimmerTestATEM("Bash", "") + glimmerEndTurnTag,
+			thinking: "plan", calls: []string{"Bash"},
+		},
+		{
+			name: "quoted call stays in thinking", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + bash + glimmerTestATEM("Bash", "") + glimmerEndMessageTag + lookup,
+			thinking: "plan" + bash + glimmerTestATEM("Bash", ""), calls: []string{"lookup"},
+		},
+		{
+			name: "calls in a row after thinking", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + bash + glimmerTestATEM("Bash", "") + bash + glimmerTestATEM("Bash", "") + lookup,
+			thinking: "plan", calls: []string{"Bash", "Bash", "lookup"},
+		},
+		{
+			name: "quoted call before an implicit answer", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + bash + glimmerTestATEM("Bash", "") + "<|start|>assistant to=user<|message|>Done",
+			thinking: "plan" + bash + glimmerTestATEM("Bash", ""), content: "Done",
+		},
+		{
+			name: "namespaced recipient calling another tool", renderer: "glimmer-1.5", tools: tools,
+			input:    plan + strings.Replace(bash, "Bash", "lookup.lookup", 1) + glimmerTestATEM("Bash", "") + glimmerEndTurnTag,
+			thinking: "plan" + strings.Replace(bash, "Bash", "lookup.lookup", 1) + glimmerTestATEM("Bash", ""),
+		},
+		{
+			name: "cut-off call to a declared tool before another call", renderer: "glimmer-1.5", tools: tools,
+			input:   " to=tool<|message|>" + cutOff + glimmerEndMessageTag + lookup,
+			content: cutOff, calls: []string{"lookup"},
+		},
+		{
+			name: "call quoted in an argument", renderer: "glimmer-1.5", tools: tools,
+			input: " to=tool<|message|>" + glimmerTestATEM("Write", `<atem:parameter name="text">`+lookupHeader+glimmerTestATEM("lookup", "")+`</atem:parameter>`) + glimmerEndTurnTag,
+			calls: []string{"Write"},
+		},
+		{
+			name: "call with a parameter quoted in a declared tool's argument", renderer: "glimmer-1.5", tools: tools,
+			input: lookupHeader + glimmerTestATEM("lookup", `<atem:parameter name="text">`+quotedReal+`</atem:parameter>`) + glimmerEndTurnTag,
+			calls: []string{"lookup"}, callText: quotedReal,
+		},
+		{
+			name: "blank lines between tags", renderer: "glimmer-1.5", tools: tools,
+			input: strings.ReplaceAll(real, ">\n", ">\n\n  "), calls: []string{"lookup"}, callText: "real",
+		},
+		{
+			name: "answer quoted in a declared tool's argument", renderer: "glimmer-1.5", tools: tools,
+			input: " to=tool<|message|>" + glimmerTestATEM("lookup", `<atem:parameter name="text">x<|eom|><|start|>assistant to=user<|message|>y</atem:parameter>`) + glimmerEndTurnTag,
+			calls: []string{"lookup"},
+		},
+		{
 			name: "partial header does not expose thinking", renderer: "glimmer-1.5", tools: tools,
 			input: plan + unfinished, thinking: "plan" + unfinished,
 		},
@@ -1083,23 +1135,22 @@ func TestGlimmerParserPendingCallChain(t *testing.T) {
 	}
 }
 
-func TestGlimmerBlockScanResumesAtSplitTag(t *testing.T) {
-	var scan glimmerBlockScan
+func TestGlimmerScanResumesAtSplitTag(t *testing.T) {
+	scan := glimmerScan{call: true, pos: len(glimmerATEMCallsOpen)}
 	prefix := glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">` + strings.Repeat("x", 4096)
 	for i := range len(glimmerATEMParamClose) {
-		input := prefix + glimmerATEMParamClose[:i]
-		if _, status := scan.scan(input, false); status != glimmerHeaderPending || scan.pos != len(prefix) {
-			t.Fatalf("split %d: status=%d resume=%d, want pending at %d", i, status, scan.pos, len(prefix))
+		if tag := scan.nextTag(prefix+glimmerATEMParamClose[:i], false); tag != "" || scan.pos != len(prefix) {
+			t.Fatalf("split %d: tag=%q resume=%d, want none at %d", i, tag, scan.pos, len(prefix))
 		}
 	}
 	body := prefix + glimmerATEMParamClose + glimmerATEMInvokeClose + "\u2002" + glimmerATEMCallsClose
 	for i := len(prefix) + len(glimmerATEMParamClose); i < len(body); i++ {
-		if _, status := scan.scan(body[:i], false); status != glimmerHeaderPending {
-			t.Fatalf("byte %d: status=%d, want pending", i, status)
+		if tag := scan.nextTag(body[:i], false); tag != "" {
+			t.Fatalf("byte %d: tag=%q, want none", i, tag)
 		}
 	}
-	if end, status := scan.scan(body+glimmerEndTurnTag, false); status != glimmerHeaderValid || end != len(body) {
-		t.Fatalf("status=%d end=%d, want valid at %d", status, end, len(body))
+	if tag := scan.nextTag(body+glimmerEndTurnTag, false); tag != glimmerATEMCallsClose || scan.pos+len(tag) != len(body) {
+		t.Fatalf("tag=%q at %d, want the call to end at %d", tag, scan.pos, len(body))
 	}
 }
 
@@ -1242,11 +1293,6 @@ func TestGlimmerParserTruncatedCallCannotBorrowLaterMessageClose(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := " to=Bash" + glimmerMessageTag + tc.truncated + laterMessage
-			end, status := glimmerUnlistedBlock(tc.truncated+laterMessage, true)
-			if end != 0 || status != glimmerHeaderInvalid {
-				t.Errorf("scanner end=%d status=%d, want invalid block at the message boundary", end, status)
-			}
-
 			check := func(chunks ...string) {
 				t.Helper()
 				p := &GlimmerParser{renderer: "glimmer-1.5"}
@@ -1327,11 +1373,87 @@ func TestGlimmerParserUndeclaredArgumentValues(t *testing.T) {
 func TestGlimmerParserUndeclaredToolCall(t *testing.T) {
 	// Claude Code needs a structured call to report that Bash is unavailable.
 	tools := []api.Tool{glimmerTestTool("Read", nil)}
-	const command = `grep -n "</atem:function_calls>" glimmer.go`
+	const command = `grep "</atem:invoke>|</atem:function_calls>|<|eom|>|<|start|>assistant<|message|>" glimmer.go`
 	body := glimmerTestATEM("Bash", `<atem:parameter name="command">`+command+`</atem:parameter>
-<atem:parameter name="run_in_background">false</atem:parameter>`)
-	input := " to=Bash<|message|>" + body + glimmerEndTurnTag
-	glimmerCheckATEMCall(t, &GlimmerParser{}, tools, input, "Bash", map[string]any{"command": command, "run_in_background": false})
+<atem:parameter name="run_in_background">false</atem:parameter>
+<atem:parameter name="ids">[1234567890123456789]</atem:parameter>
+<atem:parameter name="since">2026-12-22</atem:parameter>`)
+	want := map[string]any{
+		"command":           command,
+		"run_in_background": false,
+		"ids":               []any{json.Number("1234567890123456789")},
+		"since":             "2026-12-22",
+	}
+	// Glimmer 1.5 also lists "tool" as a recipient.
+	for _, recipient := range []string{"Bash", "tool", "Bash.Bash"} {
+		t.Run(recipient, func(t *testing.T) {
+			input := " to=" + recipient + "<|message|>" + body + glimmerEndTurnTag
+			glimmerCheckATEMCall(t, &GlimmerParser{}, tools, input, "Bash", want)
+		})
+	}
+}
+
+func TestGlimmerParserBrokenCallDoesNotHoldAnswer(t *testing.T) {
+	const invoke = `<atem:invoke name="Bash"><atem:parameter name="command">ls`
+	const param = invoke + glimmerATEMParamClose
+	for name, call := range map[string]string{
+		"cut off in the name":     `<atem:invoke name="Ba`,
+		"cut off in an argument":  invoke,
+		"cut off after arguments": param,
+		"missing invoke close":    param + glimmerATEMCallsClose,
+		"missing argument close":  invoke + glimmerATEMInvokeClose + glimmerATEMCallsClose,
+		"two calls in one block":  strings.Repeat(param+glimmerATEMInvokeClose, 2) + glimmerATEMCallsClose,
+	} {
+		for _, before := range []string{"", " to=self<|message|>plan<|start|>assistant"} {
+			p := &GlimmerParser{}
+			p.Init([]api.Tool{glimmerTestTool("Read", nil)}, nil, nil)
+			input := before + " to=Bash<|message|>" + glimmerATEMCallsOpen + call + "<|eom|><|start|>assistant to=user<|message|>Done"
+			content, _, calls, err := p.Add(input, false)
+			if err != nil || len(calls) != 0 || !strings.HasSuffix(content, "Done") || strings.Contains(content, "<|") {
+				t.Errorf("%s after %q: content=%q calls=%v err=%v", name, before, content, calls, err)
+			}
+		}
+	}
+}
+
+// Reading a call again for each token takes minutes here instead of milliseconds.
+func TestGlimmerParserReadsLongCallsOnce(t *testing.T) {
+	const thinking = " to=self<|message|>plan"
+	const bash = "<|start|>assistant to=Bash<|message|>"
+	long := bash + glimmerTestATEM("Bash", `<atem:parameter name="command">`+strings.Repeat("if a < b { c() }\n", 1<<15)+`</atem:parameter>`)
+	many := thinking + strings.Repeat(bash+glimmerTestATEM("Bash", ""), 1<<12)
+	for _, tc := range []struct {
+		name, input string
+		calls       int
+	}{
+		{"long argument", long, 1},
+		{"after open thinking", thinking + long, 1},
+		{"many calls in a row", many, 1 << 12},
+		{"many openers in an argument", " to=Read<|message|>" + glimmerTestATEM("Read", `<atem:parameter name="path">`+bash+strings.Repeat(glimmerATEMCallsOpen+glimmerATEMInvokeOpen, 1<<13)+`</atem:parameter>`), 1},
+		{"many quoted calls", many + "<|eom|><|start|>assistant to=user<|message|>Done", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := tc.input
+			p := &GlimmerParser{}
+			p.Init([]api.Tool{glimmerTestTool("Read", nil)}, nil, nil)
+			var calls []api.ToolCall
+			for start := time.Now(); input != ""; {
+				n := min(4, len(input))
+				_, _, got, err := p.Add(input[:n], n == len(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				calls = append(calls, got...)
+				input = input[n:]
+				if time.Since(start) > 10*time.Second {
+					t.Fatalf("too slow, %d bytes left", len(input))
+				}
+			}
+			if len(calls) != tc.calls {
+				t.Fatalf("got %d calls, want %d", len(calls), tc.calls)
+			}
+		})
+	}
 }
 
 func TestGlimmerParserContentThatResemblesToolCallStaysContent(t *testing.T) {
@@ -1348,11 +1470,6 @@ func TestGlimmerParserContentThatResemblesToolCallStaysContent(t *testing.T) {
 		"undeclared tool": {
 			tools:   declared,
 			input:   ` to=user<|message|>` + glimmerTestATEM("other.run", "") + `<|eot|>`,
-			content: glimmerTestATEM("other.run", ""),
-		},
-		"unknown recipient mismatch": {
-			tools:   declared,
-			input:   ` to=other<|message|>` + glimmerTestATEM("other.run", "") + glimmerEndTurnTag,
 			content: glimmerTestATEM("other.run", ""),
 		},
 		"missing recipient prefix": {
@@ -1491,6 +1608,7 @@ func FuzzGlimmerParser(f *testing.F) {
 		` to=self<|message|>Think<|eom|><|start|>assistant to=user<|message|>Done<|eot|>`,
 		` to=echo<|message|>` + glimmerTestATEM("echo", `<atem:parameter name="text">value</atem:parameter>`),
 		` to=Bash<|message|>` + glimmerTestATEM("Bash", ""),
+		` to=self<|message|>Think<|start|>assistant to=tool<|message|>` + glimmerTestATEM("Bash", `<atem:parameter name="n">1</atem:parameter>`) + `<|eot|>`,
 		` to=echo<|message|><atem:function_calls><atem:invoke name="other">`,
 		`literal <|start|> and <|message|> text`,
 	} {
@@ -1518,8 +1636,8 @@ func FuzzGlimmerParser(f *testing.F) {
 
 		lastIndex := -1
 		for _, call := range calls {
-			if name := call.Function.Name; name != "echo" && (name == "" || !strings.Contains(input, "to="+name)) {
-				t.Fatalf("undeclared call without a matching recipient: %#v", call)
+			if name := call.Function.Name; name != "echo" && (name == "" || !strings.Contains(input, "to=")) {
+				t.Fatalf("undeclared call without a recipient: %#v", call)
 			}
 			if call.Function.Index <= lastIndex {
 				t.Fatalf("tool call indices are not increasing: %#v", calls)
