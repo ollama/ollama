@@ -276,7 +276,7 @@ func (p *glimmerPrompt) assistant(m glimmerMessage, continued bool) error {
 					return err
 				}
 			}
-			p.WriteString(`<atem:parameter name="` + p.attribute(key) + `">` + p.escape(text) + "</atem:parameter>\n")
+			p.WriteString(`<atem:parameter name="` + p.attribute(key) + `">` + p.escape(text+"</atem:parameter>\n"))
 		}
 		p.WriteString("</atem:invoke>\n</atem:function_calls>")
 	}
@@ -356,7 +356,8 @@ var (
 //
 // The template puts one in every <|, even in code that has it as an operator,
 // such as <|> in Haskell. But it leaves the <\|eom\|> of a regular expression,
-// which the model then takes for a mistake.
+// which the model then takes for a mistake. A token can also start at the end of
+// s, and end in the next part of a message.
 func (p *glimmerPrompt) escape(s string) string {
 	s = glimmerToken.ReplaceAllString(s, "< $1")
 	if p.escapeTags {

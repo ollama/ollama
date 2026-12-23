@@ -170,7 +170,7 @@ func TestGlimmerRoundTrip(t *testing.T) {
 		}
 		source := string(data)
 		args := api.NewToolCallFunctionArguments()
-		args.Set("path", name)
+		args.Set("path", name+"<|eom")
 		args.Set("options", map[string]any{"head": source[:2000], "mode": 420})
 		args.Set("content", source)
 		want := api.Message{Role: "assistant", Thinking: "Writing <|eom|>.\n", Content: "Writing `<|eot|>`.", ToolCalls: []api.ToolCall{
