@@ -187,7 +187,8 @@ func TestGlimmerParserValues(t *testing.T) {
 		"properties":{
 			"text":{"type":"string"},"count":{"type":"integer"},"ratio":{"type":"number"},"on":{"type":"boolean"},
 			"list":{"type":"array"},"map":{"type":"object"},"maybe":{"type":["string","null"]},"level":{"$ref":"#/$defs/level"},
-			"size":{"anyOf":[{"type":"integer"},{"const":"auto"}]}
+			"size":{"anyOf":[{"type":"integer"},{"const":"auto"}]},
+			"either":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"array"}]}
 		}}}}`)
 	for _, tt := range []struct{ key, value, want string }{
 		{"text", " two  spaces\n", `" two  spaces\n"`},
@@ -200,16 +201,23 @@ func TestGlimmerParserValues(t *testing.T) {
 		{"count", "many", `"many"`},
 		{"ratio", "2.50", `2.50`},
 		{"ratio", "NaN", `"NaN"`},
+		{"ratio", "1e400", `"1e400"`},
 		{"on", "True", `true`},
 		{"on", "yes", `"yes"`},
 		{"list", `[{"b": 1.0, "a": 12345678901234567890}]`, `[{"b":1.0,"a":12345678901234567890}]`},
 		{"list", "[1,", `"[1,"`},
 		{"map", ` {"b": [], "a": null} `, `{"b":[],"a":null}`},
+		{"map", `{"a": 1e400}`, `"{\"a\": 1e400}"`},
 		{"maybe", "null", `null`},
 		{"maybe", "5", `"5"`},
 		{"level", "1", `"1"`},
 		{"size", "1", `1`},
 		{"size", "auto", `"auto"`},
+		{"either", "9007199254740993", `9007199254740993`},
+		{"either", "007", `"007"`},
+		{"either", `["a", "b"]`, `["a","b"]`},
+		{"either", "[a, b]", `"[a, b]"`},
+		{"either", `{"a": 1}`, `"{\"a\": 1}"`},
 		{"other", `{"a": 1}`, `{"a":1}`},
 		{"other", "plain", `"plain"`},
 	} {

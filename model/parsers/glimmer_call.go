@@ -401,21 +401,40 @@ var glimmerNumber = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`
 // the schema is returned as is, so that the client can tell the model.
 func (g glimmerSchema) value(key, raw string) any {
 	types := g.types(key, raw)
+	is := func(name string) bool { return slices.Contains(types, name) }
+	integer, number := is("integer"), is("number")
 	text := strings.Trim(raw, glimmerSpace)
-	switch {
-	case text == "null" && slices.Contains(types, "null"):
-		return nil
-	case slices.Contains(types, "string"):
-		return raw
-	case slices.Contains(types, "boolean") && strings.EqualFold(text, "true"):
-		return true
-	case slices.Contains(types, "boolean") && strings.EqualFold(text, "false"):
-		return false
+	var v any
+	err := json.Unmarshal([]byte(text), &v)
+	if err != nil {
+		v = nil // it can still have a value, if a number in it is too large
 	}
 
-	integer, number := slices.Contains(types, "integer"), slices.Contains(types, "number")
-	var v any
-	if json.Unmarshal([]byte(text), &v) != nil {
+	if is("string") {
+		// Meta's server always returns text here. But if a parameter can also
+		// be a list, the model means one when it writes one.
+		var ok bool
+		switch v.(type) {
+		case nil:
+			ok = err == nil && is("null")
+		case bool:
+			ok = is("boolean")
+		case float64:
+			ok = number || integer && !strings.ContainsAny(text, ".eE")
+		case []any:
+			ok = is("array")
+		case map[string]any:
+			ok = is("object")
+		}
+		if !ok {
+			return raw
+		}
+	}
+
+	if err != nil {
+		if is("boolean") && (strings.EqualFold(text, "true") || strings.EqualFold(text, "false")) {
+			return strings.EqualFold(text, "true")
+		}
 		if f, err := strconv.ParseFloat(text, 64); (integer || number) && err == nil && glimmerNumber.MatchString(text) {
 			v, text = f, strconv.FormatFloat(f, 'g', -1, 64)
 		}
