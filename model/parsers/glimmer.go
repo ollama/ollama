@@ -3,6 +3,7 @@ package parsers
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -45,6 +46,7 @@ type GlimmerParser struct {
 	state        glimmerParserState
 	buffer       strings.Builder
 	read         int // how much of buffer has been used
+	total        int // how much text has arrived
 	recipient    string
 	tools        map[string]api.Tool
 	callIndex    int
@@ -52,7 +54,8 @@ type GlimmerParser struct {
 
 	// held keeps back a message that may be a tool call until it ends, so it
 	// either becomes a call or streams as content, never half of each.
-	held bool
+	held    bool
+	opening bool // it isn't known yet if the message starts with a call
 
 	// Separate visible message bodies, not chunks or tool calls. Commentary
 	// can have framing whitespace on either side of the progress update.
@@ -61,8 +64,11 @@ type GlimmerParser struct {
 	trimContent     bool
 	contentSpace    strings.Builder
 
-	scan  glimmerScan // reads the current message
-	ahead glimmerScan // reads past a header that may only be quoted
+	pos   int          // how much of the current message has been read
+	row   int          // where the calls after a possible header end so far
+	scan  glimmerScan  // reads the call that starts the message
+	ahead glimmerScan  // reads the call after a possible header
+	open  map[int]bool // where calls start that leave an argument open
 }
 
 func (p *GlimmerParser) HasToolSupport() bool     { return true }
@@ -89,6 +95,9 @@ func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVa
 	p.state = glimmerParserHeader
 	p.buffer.Reset()
 	p.read = 0
+	p.total = 0
+	p.ahead = glimmerScan{}
+	p.open = make(map[int]bool)
 	p.recipient = ""
 	p.tools = glimmerToolsByName(tools)
 	p.callIndex = 0
@@ -102,6 +111,7 @@ func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVa
 
 func (p *GlimmerParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
+	p.total += len(s)
 	var contentSB, thinkingSB strings.Builder
 
 	for {
@@ -197,37 +207,37 @@ func (p *GlimmerParser) writeContent(out *strings.Builder, body string) {
 }
 
 func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string) {
-	acc := p.buffer.String()[p.read:]
-	if strings.HasPrefix(acc, glimmerAssistantHeaderPrefix) {
-		acc = acc[len(glimmerAssistantHeaderPrefix):]
-		p.read += len(glimmerAssistantHeaderPrefix)
-	} else if strings.HasPrefix(glimmerAssistantHeaderPrefix, acc) && strings.HasPrefix(acc, "<") && !done {
-		return false, ""
-	}
-
-	idx := strings.Index(acc, glimmerMessageTag)
-	if idx < 0 {
+	acc := strings.TrimPrefix(p.buffer.String()[p.read:], glimmerAssistantHeaderPrefix)
+	header, body, ok := strings.Cut(acc, glimmerMessageTag)
+	if !ok {
 		if !done {
 			return false, ""
 		}
-		p.read += len(acc)
-		return acc != "", acc
+		p.read = p.buffer.Len()
+		if _, next, _ := glimmerNextMessage(acc, done); next == "" {
+			return false, ""
+		}
+		return true, acc
 	}
 
-	header := strings.TrimSpace(acc[:idx])
 	// A message that quotes a terminator leaves its last part before the header.
-	if i := strings.LastIndex(header, glimmerAssistantHeaderPrefix); i >= 0 {
-		header = strings.TrimSpace(header[i+len(glimmerAssistantHeaderPrefix):])
+	for _, tag := range glimmerSeparatorTags {
+		if i := strings.LastIndex(header, tag); i >= 0 {
+			header = header[i+len(tag):]
+		}
 	}
-	p.read += idx + len(glimmerMessageTag)
+	header = strings.TrimSpace(header)
+	p.read = p.buffer.Len() - len(body)
 	recipient, addressed := strings.CutPrefix(header, "to=")
 	p.recipient = strings.TrimSpace(recipient)
 	p.trimContent = p.recipient == "commentary"
 	_, isTool := glimmerResolveToolName(p.tools, p.recipient)
 	commentary := p.isCommentaryRecipient(p.recipient)
 	p.held = p.recipient != "self" && len(p.tools) > 0
-	p.scan = glimmerScan{call: p.held, strict: commentary}
-	p.ahead = glimmerScan{call: true}
+	p.opening = p.held
+	p.pos, p.row = 0, 0
+	p.scan = p.newScan(len(body))
+	p.scan.update = commentary
 	switch {
 	case p.recipient == "self":
 		p.state = glimmerParserThinking
@@ -251,29 +261,31 @@ func (p *GlimmerParser) isCommentaryRecipient(recipient string) bool {
 
 func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, complete bool) {
 	acc := p.buffer.String()[p.read:]
-	if p.scan.call && !glimmerMayBeATEM(acc, done) {
-		// This is prose, unless a declared tool is waiting for its arguments.
-		p.scan.call = false
-		if p.state == glimmerParserContent || p.scan.strict {
+	if p.opening {
+		// A whole call is never split, whatever its arguments quote. Anything
+		// else is text up to the next message.
+		end, status := p.scan.read(acc, done)
+		if status == glimmerHeaderPending {
+			return false, "", false
+		}
+		p.opening = false
+		p.pos = end
+		if status == glimmerHeaderInvalid && (p.state == glimmerParserContent || p.scan.update && !p.scan.cutOff()) {
 			p.state = glimmerParserContent
 			p.held = false
 		}
 	}
 
 	end, next, complete := p.messageEnd(acc, done)
-	if p.scan.strict && p.scan.call && (complete || done && p.scan.closed) {
-		// Commentary that stops short of a whole call is just an example.
-		p.state = glimmerParserContent
-	}
 	switch {
 	case complete:
 	case done:
-		end, next, complete = glimmerBoundaryStart(acc, len(acc)), len(acc), true
+		end, next, complete = len(acc), len(acc), true
 	case p.held || end == 0 || p.awaitsOpener(acc):
 		return false, "", false
 	}
 	p.read += next
-	p.scan.pos = 0
+	p.pos = 0
 	return complete || end > 0, acc[:end], complete
 }
 
@@ -292,108 +304,84 @@ func (p *GlimmerParser) awaitsOpener(acc string) bool {
 // text before end is safe to stream.
 func (p *GlimmerParser) messageEnd(s string, done bool) (end, next int, found bool) {
 	for {
-		tag := p.scan.nextTag(s, done)
-		at := p.scan.pos
-		if p.scan.arg && p.scan.cut > 0 && (tag == glimmerATEMCallsClose || tag == "" && done) {
-			// The argument never closed, so the header in it was real.
-			end = p.scan.cut
-			return end, end + strings.Index(s[end:], glimmerStartTag), true
+		i := strings.IndexByte(s[p.pos:], '<')
+		if i < 0 {
+			p.pos = len(s)
+			return p.pos, p.pos, false
 		}
-		switch tag {
-		case "":
-			return at, at, false
-		case glimmerEndMessageTag, glimmerEndTurnTag:
-			return at, at + len(tag), true
-		case glimmerATEMCallsClose:
-			p.scan.call = false
-			p.scan.pos += len(tag)
-			continue
-		case glimmerATEMCallsOpen:
-			size, wait := len(tag), false
-			if p.scan.arg {
-				size, wait = p.quotedCall(s[at:], done)
+		p.pos += i
+		tag, wait := glimmerTagAt(s[p.pos:], glimmerBoundaryTags, done)
+		switch {
+		case wait:
+			return p.pos, p.pos, false
+		case tag == glimmerStartTag:
+			switch p.assistantHeaderStatus(s[p.pos:], done) {
+			case glimmerHeaderValid:
+				return p.pos, p.pos, true
+			case glimmerHeaderPending:
+				return p.pos, p.pos, false
 			}
-			if wait {
-				return at, at, false
-			}
-			p.scan.pos += size
-			continue
-		}
-
-		// Don't cut a real tool's call short over a header its argument may
-		// quote, unless that starts a whole new call.
-		start := glimmerBoundaryStart(s, at)
-		if p.scan.arg && start < at && !p.callsDeclaredTool(s) {
-			return start, at, true
-		}
-		switch p.assistantHeaderStatus(s[at:], done) {
-		case glimmerHeaderValid:
-			return start, at, true
-		case glimmerHeaderPending:
-			return at, at, false
+		case tag != "":
+			return p.pos, p.pos + len(tag), true
 		}
 		// If a row of calls ends in one that isn't real, none of them are.
-		p.scan.pos += cmp.Or(p.ahead.row, len(tag))
-		p.ahead = glimmerScan{call: true}
+		p.pos += cmp.Or(p.row, len(tag), 1)
+		p.row = 0
 	}
 }
 
-// quotedCall returns how much of s to skip for a call in an argument. The
-// closing tags of a whole call are its own, so they can't end the argument.
-func (p *GlimmerParser) quotedCall(s string, done bool) (size int, wait bool) {
-	end, status := p.callEnd(s, done)
-	if status == glimmerHeaderPending {
-		return 0, true
-	}
-	size = len(glimmerATEMCallsOpen)
-	if status == glimmerHeaderValid {
-		if _, _, err := p.parseATEM(s[:end], &p.ahead); err == nil {
-			size = end
-		}
-	}
-	p.ahead = glimmerScan{call: true}
-	return size, false
-}
-
-func (p *GlimmerParser) callsDeclaredTool(s string) bool {
-	_, invoke, _ := strings.Cut(s, glimmerATEMInvokeOpen)
-	name, _, _ := glimmerCutInvokeName(invoke)
-	_, declared := p.resolveInvokeName(name)
-	return declared
-}
-
-// Include an explicit terminator before a header (or EOF), but not a
-// literal marker separated from it by argument text.
-func glimmerBoundaryStart(s string, end int) int {
-	before := strings.TrimRightFunc(s[:end], unicode.IsSpace)
-	for _, marker := range []string{glimmerEndMessageTag, glimmerEndTurnTag} {
-		if strings.HasSuffix(before, marker) {
-			return len(before) - len(marker)
-		}
-	}
-	return end
-}
-
-// glimmerScan steps through a message's tags. It resumes where it stopped, so a
-// long call isn't read again each time text arrives.
+// glimmerScan reads a call tag by tag. It resumes where it stopped, so a long
+// call isn't read again each time text arrives. If the model leaves an argument
+// open, it takes the rest of the output to know that the call isn't whole.
 type glimmerScan struct {
-	pos int
-	row int // when reading ahead, where the row of calls so far ends
+	start  int // in all the text so far
+	pos    int // from start
+	part   glimmerPart
+	status glimmerHeaderStatus
+	args   [][2]int // where each argument starts, and its last closing tag
 
-	call   bool     // inside a call
-	args   [][2]int // where each argument starts and ends
-	arg    bool     // inside the last argument
-	closed bool     // it has a closing tag that didn't end it
-	cut    int      // where a header in it may start a new message
-	strict bool     // ignore such headers until it has a closing tag
+	// An argument can quote other calls. Their closing tags don't end it.
+	inner int          // start of the call being read
+	outer []int        // starts of the calls that quote it
+	loose bool         // it has text after </atem:parameter>
+	open  map[int]bool // starts of the calls that leave an argument open
+
+	plain  bool // read quoted calls as text, up to a new message
+	update bool // the call is in a progress update, so likely an example
 }
+
+// newScan reads a call that starts size bytes before the end of the text so far.
+func (p *GlimmerParser) newScan(size int) glimmerScan {
+	start := p.total - size
+	return glimmerScan{start: start, inner: start, status: glimmerHeaderPending, plain: p.open[start], open: p.open}
+}
+
+// glimmerPart is the part of a call that comes next.
+type glimmerPart int
+
+const (
+	glimmerPartCalls  glimmerPart = iota // <atem:function_calls>
+	glimmerPartInvoke                    // <atem:invoke name="
+	glimmerPartName                      // the rest of the name
+	glimmerPartParam                     // a parameter, or the end of the invoke
+	glimmerPartValue                     // the rest of the parameter
+	glimmerPartClosed                    // either one, after a closing tag that may be in the value
+	glimmerPartEnd                       // </atem:function_calls>
+)
 
 var (
-	glimmerBoundaryTags = []string{glimmerEndMessageTag, glimmerEndTurnTag, glimmerStartTag}
-	glimmerCallTags     = append([]string{glimmerATEMParamOpen, glimmerATEMCallsOpen, glimmerATEMCallsClose}, glimmerBoundaryTags...)
-	glimmerArgumentTags = []string{glimmerATEMParamClose, glimmerATEMCallsOpen, glimmerStartTag}
-	glimmerAfterArgTags = []string{glimmerATEMParamOpen, glimmerATEMInvokeClose, glimmerATEMCallsClose}
-	glimmerAfterEndTags = []string{glimmerEndTurnTag, glimmerEndMessageTag, glimmerAssistantHeaderPrefix}
+	glimmerPartTags = [...][]string{
+		glimmerPartCalls:  {glimmerATEMCallsOpen},
+		glimmerPartInvoke: {glimmerATEMInvokeOpen},
+		glimmerPartName:   {`">`, glimmerMessageTag, glimmerATEMParamOpen},
+		glimmerPartParam:  {glimmerATEMParamOpen, glimmerATEMInvokeClose},
+		glimmerPartValue:  {glimmerATEMParamClose, glimmerATEMCallsOpen, glimmerATEMCallsClose},
+		glimmerPartClosed: {glimmerATEMParamOpen, glimmerATEMInvokeClose, glimmerATEMCallsClose, glimmerATEMParamClose},
+		glimmerPartEnd:    {glimmerATEMCallsClose},
+	}
+	glimmerBoundaryTags  = []string{glimmerEndMessageTag, glimmerEndTurnTag, glimmerStartTag}
+	glimmerPlainTags     = append([]string{glimmerATEMParamClose}, glimmerBoundaryTags...)
+	glimmerSeparatorTags = []string{glimmerEndTurnTag, glimmerEndMessageTag, glimmerAssistantHeaderPrefix}
 )
 
 // glimmerTagAt returns the tag that s starts with, if any, or says to wait for
@@ -410,85 +398,158 @@ func glimmerTagAt(s string, tags []string, done bool) (tag string, wait bool) {
 	return "", false
 }
 
-// nextTag moves to the next tag that matters and returns it, or "" if that takes
-// more text. In an argument, that's only a header that may start a new message,
-// a call after one, or the end of a call with no invoke close.
-func (c *glimmerScan) nextTag(s string, done bool) string {
-	for {
-		i := strings.IndexByte(s[c.pos:], '<')
-		if i < 0 {
-			c.pos = len(s)
-			return ""
+// read returns where the call ends, with any space after it. If the call isn't
+// whole, that's where it breaks off.
+func (c *glimmerScan) read(s string, done bool) (int, glimmerHeaderStatus) {
+	for c.status == glimmerHeaderPending {
+		if !c.next(s, done) {
+			return 0, c.status
 		}
-		c.pos += i
+	}
+	if c.status == glimmerHeaderValid {
+		c.skipSpace(s)
+	}
+	return c.pos, c.status
+}
 
-		tags := glimmerBoundaryTags
-		if c.arg {
-			tags = glimmerArgumentTags
-		} else if c.call {
-			tags = glimmerCallTags
+func (c *glimmerScan) skipSpace(s string) {
+	c.pos = len(s) - len(strings.TrimLeftFunc(s[c.pos:], unicode.IsSpace))
+}
+
+// next reads the next tag, or returns false if that takes more text.
+func (c *glimmerScan) next(s string, done bool) bool {
+	tags, skip := glimmerPartTags[c.part], 0
+	switch c.part {
+	case glimmerPartName:
+		skip = strings.IndexAny(s[c.pos:], `"<`)
+	case glimmerPartValue:
+		skip = strings.IndexByte(s[c.pos:], '<')
+		if c.plain {
+			tags = glimmerPlainTags
 		}
-		tag, wait := glimmerTagAt(s[c.pos:], tags, done)
+	default:
+		c.skipSpace(s)
+	}
+	if skip < 0 {
+		skip = len(s) - c.pos
+	}
+	c.pos += skip
+	tag, wait := glimmerTagAt(s[c.pos:], tags, done)
+	if wait {
+		return false
+	}
+
+	quoted := len(c.outer) > 0
+	switch tag {
+	case glimmerATEMCallsOpen:
+		if c.part == glimmerPartValue {
+			c.outer = append(c.outer, c.inner)
+			c.inner = c.start + c.pos
+		}
+		c.part = glimmerPartInvoke
+	case glimmerATEMInvokeOpen:
+		c.part = glimmerPartName
+	case `">`:
+		c.part = glimmerPartParam
+	case glimmerMessageTag:
+		// The model can write this in a name, or instead of the end of one.
+	case glimmerATEMParamOpen:
+		if c.part == glimmerPartName && !strings.HasSuffix(s[:c.pos], glimmerMessageTag) {
+			return c.fail()
+		}
+		c.part, c.loose = glimmerPartValue, false
+		if !quoted {
+			c.args = append(c.args, [2]int{c.pos + len(tag)})
+		}
+	case glimmerATEMParamClose:
+		if quoted && c.part == glimmerPartClosed {
+			// The second closing tag belongs to the call around this one.
+			return c.fail()
+		}
+		c.part = glimmerPartClosed
+		if !quoted {
+			c.args[len(c.args)-1][1] = c.pos
+		}
+	case glimmerATEMInvokeClose:
+		c.part = glimmerPartEnd
+	case glimmerATEMCallsClose:
 		switch {
-		case wait:
-			return ""
-		case tag == "":
-			c.pos++
-			continue
-		case tag == glimmerATEMParamOpen:
-			start := c.pos + len(tag)
-			c.args = append(c.args, [2]int{start, len(s)})
-			c.arg, c.closed, c.cut = true, false, 0
-		case !c.arg:
-			return tag
-		case tag == glimmerATEMParamClose:
-			// The value can contain this tag. It ends the argument only before
-			// another one or the end of the call.
-			after := strings.TrimLeftFunc(s[c.pos+len(tag):], unicode.IsSpace)
-			ends, wait := glimmerTagAt(after, glimmerAfterArgTags, done)
-			if ends == glimmerATEMCallsClose {
-				// With no invoke close, that takes a new message right after it.
-				next, status := glimmerNextMessage(after[len(ends):], done)
-				if status == glimmerHeaderValid && next != "" {
-					c.cut = cmp.Or(c.cut, glimmerBoundaryStart(s, len(s)-len(next)))
-					return ends
-				}
-				ends, wait = "", status == glimmerHeaderPending
-			}
-			if wait {
-				return ""
-			}
-			c.closed = ends == ""
-			if ends != "" {
-				c.args[len(c.args)-1][1] = c.pos
-				c.arg = false
-			}
-		case c.strict && !c.closed:
-			// quoted
-		case tag == glimmerATEMCallsOpen:
-			if c.cut > 0 {
-				return tag
-			}
-		default:
-			_, body, status := glimmerCutHeader(s[c.pos:], done)
+		case quoted && (c.part != glimmerPartValue || c.loose):
+			// The sample call in the system prompt has text between its tags.
+			c.leave()
+		case c.part == glimmerPartEnd:
+			c.status = glimmerHeaderValid
+		case c.part == glimmerPartClosed:
+			// With no invoke close, that takes a new message right after it.
+			_, _, status := glimmerNextMessage(s[c.pos+len(tag):], done)
 			if status == glimmerHeaderPending {
-				return ""
+				return false
 			}
 			if status == glimmerHeaderValid {
-				start := glimmerBoundaryStart(s, c.pos)
-				if c.cut == 0 {
-					c.cut = start
-				}
-				if start < c.pos || glimmerMayBeATEM(body, true) {
-					return tag
-				}
-				if glimmerMayBeATEM(body, done) {
-					return ""
-				}
+				return c.fail()
 			}
+			c.part = glimmerPartValue
 		}
-		c.pos += len(tag)
+	case glimmerEndMessageTag, glimmerEndTurnTag, glimmerStartTag:
+		// Only a plain scan looks for these.
+		to, next, status := glimmerNextMessage(s[c.pos:], done)
+		if status == glimmerHeaderPending {
+			return false
+		}
+		literal := tag == glimmerStartTag && c.update && !c.closed() && glimmerToolRecipient(to)
+		if status == glimmerHeaderValid && !literal {
+			return c.fail()
+		}
+		c.pos = max(c.pos, len(s)-len(next)-len(tag))
+	default:
+		switch {
+		case c.part == glimmerPartClosed:
+			c.part, c.loose = glimmerPartValue, quoted
+		case c.pos < len(s) && (c.part == glimmerPartValue || c.part == glimmerPartName && s[c.pos] == '"'):
+			c.pos++
+		default:
+			return c.fail()
+		}
 	}
+	c.pos += len(tag)
+	return true
+}
+
+// fail ends a call that isn't whole.
+func (c *glimmerScan) fail() bool {
+	open := c.part == glimmerPartValue
+	if open {
+		c.open[c.inner] = true
+	}
+	switch {
+	case len(c.outer) > 0:
+		// It was only quoted, so the argument around it goes on.
+		c.leave()
+	case open && !c.plain:
+		// A quoted call that's cut off may have taken this one's closing tags.
+		// If not, find the message that follows.
+		*c = glimmerScan{start: c.start, inner: c.start, status: glimmerHeaderPending, open: c.open, plain: true, update: c.update}
+	default:
+		c.status = glimmerHeaderInvalid
+	}
+	return true
+}
+
+// leave goes back to the argument that quotes the call.
+func (c *glimmerScan) leave() {
+	last := len(c.outer) - 1
+	c.inner, c.outer = c.outer[last], c.outer[:last]
+	c.part, c.loose = glimmerPartValue, false
+}
+
+// closed reports whether the last argument has a closing tag.
+func (c *glimmerScan) closed() bool {
+	return c.args[len(c.args)-1][1] > 0
+}
+
+// cutOff reports whether the call stops in an argument with no closing tag.
+func (c *glimmerScan) cutOff() bool {
+	return c.part == glimmerPartValue && !c.closed()
 }
 
 type glimmerHeaderStatus int
@@ -523,102 +584,91 @@ func glimmerCutHeader(s string, done bool) (recipient, body string, status glimm
 	return "", "", glimmerHeaderInvalid
 }
 
-// glimmerNextMessage skips any terminators that s starts with and returns the
-// rest. It's valid if that's a new message, or nothing at all.
-func glimmerNextMessage(s string, done bool) (string, glimmerHeaderStatus) {
+// glimmerNextMessage skips any terminators that s starts with. It's valid if a
+// new message follows, or nothing at all.
+func glimmerNextMessage(s string, done bool) (recipient, next string, status glimmerHeaderStatus) {
+	ended := false
 	for {
 		s = strings.TrimLeftFunc(s, unicode.IsSpace)
-		tag, wait := glimmerTagAt(s, glimmerAfterEndTags, done)
-		switch {
-		case wait:
-			return s, glimmerHeaderPending
-		case tag == glimmerEndMessageTag || tag == glimmerEndTurnTag:
-			s = s[len(tag):]
-			continue
-		case s == "":
-			return s, glimmerHeaderValid
+		tag, wait := glimmerTagAt(s, glimmerSeparatorTags, done)
+		if wait {
+			return "", s, glimmerHeaderPending
 		}
-		_, _, status := glimmerCutHeader(s, done)
-		return s, status
+		if tag != glimmerEndMessageTag && tag != glimmerEndTurnTag {
+			break
+		}
+		s, ended = s[len(tag):], true
 	}
+	if s == "" {
+		return "", "", glimmerHeaderValid
+	}
+	recipient, _, status = glimmerCutHeader(s, done)
+	if ended && status == glimmerHeaderInvalid {
+		// The model can leave out <|start|>assistant after a terminator.
+		header, _, _ := strings.Cut(s, "<")
+		tag, wait := glimmerTagAt(s[len(header):], []string{glimmerMessageTag}, done)
+		if wait {
+			return "", s, glimmerHeaderPending
+		}
+		if tag != "" {
+			return strings.TrimPrefix(strings.TrimSpace(header), "to="), s, glimmerHeaderValid
+		}
+	}
+	return recipient, s, status
 }
 
 func (p *GlimmerParser) assistantHeaderStatus(s string, done bool) glimmerHeaderStatus {
 	for {
-		recipient, body, status := glimmerCutHeader(s[p.ahead.row:], done)
-		if status != glimmerHeaderValid {
+		recipient, body, status := glimmerCutHeader(s[p.row:], done)
+		if status != glimmerHeaderValid || recipient == "" || p.validAssistantRecipient(recipient) {
 			return status
 		}
-		// A known recipient is enough, except in an argument, which may quote it.
-		known := recipient == "" || p.validAssistantRecipient(recipient)
-		if known && !p.scan.arg {
-			return glimmerHeaderValid
-		}
 
-		// Otherwise it takes a complete call that ends its message.
+		// Any other recipient takes a whole call that ends its message.
 		if len(p.tools) == 0 || !glimmerToolRecipient(recipient) {
 			return glimmerHeaderInvalid
 		}
-		end, status := p.callEnd(body, done)
-		if status != glimmerHeaderValid {
+		if p.ahead.start != p.total-len(body) {
+			p.ahead = p.newScan(len(body))
+		}
+		end, status := p.ahead.read(body, done)
+		if status == glimmerHeaderPending {
 			return status
 		}
-		after := strings.TrimLeftFunc(body[end:], unicode.IsSpace)
-		tag, wait := glimmerTagAt(after, glimmerAfterEndTags, done)
+		after := body[end:]
+		row := len(s) - len(after)
+		if status == glimmerHeaderInvalid {
+			p.row = row
+			return status
+		}
+		tag, wait := glimmerTagAt(after, glimmerSeparatorTags, done)
 		switch {
 		case wait:
 			return glimmerHeaderPending
 		case tag == "" && after != "":
 			status = glimmerHeaderInvalid
-		case p.scan.arg:
-			// The argument may quote the terminator too, unless a header or
-			// nothing at all follows.
-			_, status = glimmerNextMessage(after, done)
 		case tag == glimmerEndMessageTag && p.state == glimmerParserThinking:
 			// Thinking closes with <|eom|>, so a call right before it is a
 			// quoted example, unless another call or nothing at all follows.
-			var next string
-			next, status = glimmerNextMessage(after, done)
-			to, _, _ := glimmerCutHeader(next, done)
-			if status == glimmerHeaderValid && next != "" && !glimmerToolRecipient(to) {
+			var to, next string
+			to, next, status = glimmerNextMessage(after, done)
+			if status == glimmerHeaderPending {
+				return status
+			}
+			if next != "" && !glimmerToolRecipient(to) {
 				status = glimmerHeaderInvalid
 			}
 		}
-		if status == glimmerHeaderPending {
-			return status
-		}
 
+		p.row = row
 		name, _, err := p.parseATEM(body[:end], &p.ahead)
 		if tool, declared := glimmerResolveToolName(p.tools, recipient); err != nil || declared && name != tool {
 			return glimmerHeaderInvalid
 		}
-		p.ahead = glimmerScan{call: true, row: len(s) - len(after)}
-		if p.scan.arg || p.state != glimmerParserThinking || tag != glimmerAssistantHeaderPrefix {
+		if status != glimmerHeaderValid || p.state != glimmerParserThinking || tag != glimmerAssistantHeaderPrefix {
 			return status
 		}
 	}
-}
-
-// callEnd reads ahead to the end of the call that opens s.
-func (p *GlimmerParser) callEnd(s string, done bool) (int, glimmerHeaderStatus) {
-	if !glimmerMayBeATEM(s, done) {
-		return 0, glimmerHeaderInvalid
-	}
-	tag := p.ahead.nextTag(s, done)
-	for tag == glimmerATEMCallsOpen {
-		if !p.ahead.arg && strings.TrimSpace(s[:p.ahead.pos]) != "" {
-			return 0, glimmerHeaderInvalid // only an argument can quote another call
-		}
-		p.ahead.pos += len(tag)
-		tag = p.ahead.nextTag(s, done)
-	}
-	switch {
-	case tag == glimmerATEMCallsClose && !p.ahead.arg:
-		return p.ahead.pos + len(tag), glimmerHeaderValid
-	case tag == "" && !done:
-		return 0, glimmerHeaderPending
-	}
-	return 0, glimmerHeaderInvalid
 }
 
 func (p *GlimmerParser) validAssistantRecipient(recipient string) bool {
@@ -631,25 +681,10 @@ func glimmerToolRecipient(name string) bool {
 		!strings.ContainsAny(name, "<>") && strings.IndexFunc(name, unicode.IsSpace) < 0
 }
 
-func glimmerMayBeATEM(acc string, done bool) bool {
-	// Prose may quote the wrapper. Check for an invoke before looking for
-	// a closing tag that might belong to a later message.
-	for _, prefix := range []string{glimmerATEMCallsOpen, glimmerATEMInvokeOpen} {
-		// Match parseATEM's whitespace rules, even across a split UTF-8 rune.
-		acc = strings.TrimLeftFunc(acc, unicode.IsSpace)
-		rest, ok := strings.CutPrefix(acc, prefix)
-		if !ok {
-			return !done && (!utf8.FullRuneInString(acc) || strings.HasPrefix(prefix, acc))
-		}
-		acc = rest
-	}
-	return true
-}
-
 // The invoke names the tool, even if the recipient differs. Without a tool
 // recipient, an undeclared call may be a quoted example.
 func (p *GlimmerParser) contentToolCallFallback(body string, complete bool) (api.ToolCall, bool) {
-	if !complete || !p.held || p.scan.strict {
+	if !complete || !p.held || p.isCommentaryRecipient(p.recipient) {
 		return api.ToolCall{}, false
 	}
 	name, args, err := p.parseATEM(body, &p.scan)
@@ -768,43 +803,25 @@ func glimmerToolsByName(tools []api.Tool) map[string]api.Tool {
 	return byName
 }
 
-// parseATEM reads the call in body, given a scan that found its arguments.
-func (p *GlimmerParser) parseATEM(body string, scan *glimmerScan) (string, api.ToolCallFunctionArguments, error) {
-	text := strings.TrimSpace(body)
-	if !strings.HasPrefix(text, glimmerATEMCallsOpen) || !strings.HasSuffix(text, glimmerATEMCallsClose) {
-		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("missing ATEM function_calls wrapper")
-	}
-	text = strings.TrimSpace(text[len(glimmerATEMCallsOpen) : len(text)-len(glimmerATEMCallsClose)])
-	if !strings.HasPrefix(text, glimmerATEMInvokeOpen) || !strings.HasSuffix(text, glimmerATEMInvokeClose) {
-		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("missing ATEM invoke wrapper")
+// parseATEM reads the call in body, given the scan that found it.
+func (p *GlimmerParser) parseATEM(body string, call *glimmerScan) (string, api.ToolCallFunctionArguments, error) {
+	args := api.NewToolCallFunctionArguments()
+	if call.status != glimmerHeaderValid || strings.TrimSpace(body[call.pos:]) != "" {
+		return "", args, glimmerATEMError(body, call)
 	}
 	_, invoke, _ := strings.Cut(body, glimmerATEMInvokeOpen)
-	name, rest, ok := glimmerCutInvokeName(invoke)
-	if !ok || name == "" {
-		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM invoke name")
+	name, _, _ := glimmerCutInvokeName(invoke)
+	if name == "" {
+		return "", args, fmt.Errorf("malformed ATEM invoke name")
 	}
 	name, declaredTool := p.resolveInvokeName(name)
 	properties := p.tools[name].Function.Parameters.Properties
 
-	args := api.NewToolCallFunctionArguments()
-	pos := len(body) - len(rest)
-	for i, arg := range scan.args {
-		start, end := arg[0], arg[1]
-		if start < pos || strings.TrimSpace(body[pos:start]) != glimmerATEMParamOpen {
-			return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM parameter")
-		}
-		open := scan.arg && i == len(scan.args)-1
-		if open {
-			end = len(body)
-		}
-		paramName, value, ok := strings.Cut(body[start:end], `">`)
+	for _, arg := range call.args {
+		paramName, value, ok := strings.Cut(body[arg[0]:arg[1]], `">`)
 		if !ok {
-			return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM parameter name")
+			return "", args, fmt.Errorf("malformed ATEM parameter name")
 		}
-		if open {
-			return "", api.ToolCallFunctionArguments{}, fmt.Errorf("unterminated ATEM parameter %q", paramName)
-		}
-		pos = end + len(glimmerATEMParamClose)
 
 		property, declared := properties.Get(paramName)
 		if p.shouldUnescapeAttribute(paramName, declared) {
@@ -821,12 +838,22 @@ func (p *GlimmerParser) parseATEM(body string, scan *glimmerScan) (string, api.T
 		}
 		args.Set(paramName, glimmerToolValue(value, paramType, declaredTool))
 	}
-	tail, ok := strings.CutPrefix(strings.TrimSpace(body[pos:]), glimmerATEMInvokeClose)
-	if !ok || strings.TrimSpace(tail) != glimmerATEMCallsClose {
-		return "", api.ToolCallFunctionArguments{}, fmt.Errorf("malformed ATEM parameter")
-	}
 
 	return name, args, nil
+}
+
+func glimmerATEMError(body string, call *glimmerScan) error {
+	err := errors.New("malformed ATEM invoke")
+	text := strings.TrimSpace(body)
+	if !strings.HasPrefix(text, glimmerATEMCallsOpen) || !strings.HasSuffix(text, glimmerATEMCallsClose) {
+		err = errors.New("missing ATEM function_calls wrapper")
+	}
+	if call.part == glimmerPartValue {
+		if name, _, ok := strings.Cut(body[call.args[len(call.args)-1][0]:], `">`); ok {
+			err = fmt.Errorf("%w: unterminated ATEM parameter %q", err, name)
+		}
+	}
+	return err
 }
 
 // Keep JSON numbers exact, where parseTypedToolValue would round large ones.

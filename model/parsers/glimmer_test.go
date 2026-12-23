@@ -940,6 +940,16 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 			thinking: "plan and more", content: "Done",
 		},
 		{
+			name: "leftover text before a short header", renderer: "glimmer-1.5", tools: tools,
+			input:   user[len(glimmerAssistantHeaderPrefix):] + "Use " + glimmerEndMessageTag + " here" + glimmerEndMessageTag + " to=self" + glimmerMessageTag + "plan",
+			content: "Use ", thinking: "plan",
+		},
+		{
+			name:    "two terminators at the end",
+			input:   answer[len(glimmerAssistantHeaderPrefix):] + "\n" + glimmerEndMessageTag,
+			content: "Done",
+		},
+		{
 			name: "separate calls after thinking", renderer: "glimmer-1.5", tools: tools,
 			input:    plan + unlisted + glimmerEndMessageTag + "\n\u2002" + glob + glimmerEndTurnTag,
 			thinking: "plan", calls: []string{"Bash", "Glob"},
@@ -1235,21 +1245,21 @@ func TestGlimmerParserPendingCallChain(t *testing.T) {
 }
 
 func TestGlimmerScanResumesAtSplitTag(t *testing.T) {
-	scan := glimmerScan{call: true, pos: len(glimmerATEMCallsOpen)}
+	scan := glimmerScan{status: glimmerHeaderPending}
 	prefix := glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">` + strings.Repeat("x", 4096)
 	for i := range len(glimmerATEMParamClose) {
-		if tag := scan.nextTag(prefix+glimmerATEMParamClose[:i], false); tag != "" || scan.pos != len(prefix) {
-			t.Fatalf("split %d: tag=%q resume=%d, want none at %d", i, tag, scan.pos, len(prefix))
+		if _, status := scan.read(prefix+glimmerATEMParamClose[:i], false); status != glimmerHeaderPending || scan.pos != len(prefix) {
+			t.Fatalf("split %d: status=%v resume=%d, want to wait at %d", i, status, scan.pos, len(prefix))
 		}
 	}
 	body := prefix + glimmerATEMParamClose + glimmerATEMInvokeClose + "\u2002" + glimmerATEMCallsClose
 	for i := len(prefix) + len(glimmerATEMParamClose); i < len(body); i++ {
-		if tag := scan.nextTag(body[:i], false); tag != "" {
-			t.Fatalf("byte %d: tag=%q, want none", i, tag)
+		if _, status := scan.read(body[:i], false); status != glimmerHeaderPending {
+			t.Fatalf("byte %d: status=%v, want to wait", i, status)
 		}
 	}
-	if tag := scan.nextTag(body+glimmerEndTurnTag, false); tag != glimmerATEMCallsClose || scan.pos+len(tag) != len(body) {
-		t.Fatalf("tag=%q at %d, want the call to end at %d", tag, scan.pos, len(body))
+	if end, status := scan.read(body+glimmerEndTurnTag, false); status != glimmerHeaderValid || end != len(body) {
+		t.Fatalf("status=%v end=%d, want the call to end at %d", status, end, len(body))
 	}
 }
 
@@ -1502,12 +1512,11 @@ func TestGlimmerParserBrokenCallDoesNotHoldAnswer(t *testing.T) {
 	const invoke = `<atem:invoke name="Bash"><atem:parameter name="command">ls`
 	const param = invoke + glimmerATEMParamClose
 	for name, call := range map[string]string{
-		"cut off in the name":     `<atem:invoke name="Ba`,
-		"cut off in an argument":  invoke,
-		"cut off after arguments": param,
-		"missing invoke close":    param + glimmerATEMCallsClose,
-		"missing argument close":  invoke + glimmerATEMInvokeClose + glimmerATEMCallsClose,
-		"two calls in one block":  strings.Repeat(param+glimmerATEMInvokeClose, 2) + glimmerATEMCallsClose,
+		"cut off in the name":    `<atem:invoke name="Ba`,
+		"cut off after the name": `<atem:invoke name="Bash">`,
+		"missing invoke close":   param + glimmerATEMCallsClose,
+		"missing wrapper close":  param + glimmerATEMInvokeClose,
+		"two calls in one block": strings.Repeat(param+glimmerATEMInvokeClose, 2) + glimmerATEMCallsClose,
 	} {
 		for _, before := range []string{"", " to=self<|message|>plan<|start|>assistant"} {
 			p := &GlimmerParser{}
@@ -1516,6 +1525,108 @@ func TestGlimmerParserBrokenCallDoesNotHoldAnswer(t *testing.T) {
 			content, _, calls, err := p.Add(input, false)
 			if err != nil || len(calls) != 0 || !strings.HasSuffix(content, "Done") || strings.Contains(content, "<|") {
 				t.Errorf("%s after %q: content=%q calls=%v err=%v", name, before, content, calls, err)
+			}
+		}
+	}
+}
+
+// A whole call comes back as written, whatever its argument quotes.
+func TestGlimmerParserArgumentQuotesMessages(t *testing.T) {
+	const answer = "<|start|>assistant to=user<|message|>Done"
+	const header = "<|start|>assistant to=lookup<|message|>"
+	call := glimmerTestATEM("lookup", `<atem:parameter name="text">quoted</atem:parameter>`)
+	cutOff, _, _ := strings.Cut(call, glimmerATEMParamClose)
+	for name, value := range map[string]string{
+		"answer":                 "a<|eom|>" + answer,
+		"answer, no recipient":   "a<|eom|><|start|>assistant<|message|>Done",
+		"thinking":               "a<|eom|><|start|>assistant to=self<|message|>b",
+		"short header":           "a<|eom|> to=lookup<|message|>b",
+		"end of a call":          "a</atem:invoke></atem:function_calls><|eom|>" + answer,
+		"call":                   call,
+		"call in text":           "a " + call + " b",
+		"call in a call":         "a " + glimmerTestATEM("lookup", `<atem:parameter name="text">b `+call+`</atem:parameter>`),
+		"call with a header":     "a<|eom|>" + header + call + "<|eot|>",
+		"call then an answer":    "a<|eom|>" + header + call + "<|eom|>" + answer + "<|eot|>",
+		"sample call":            "a " + strings.Replace(call, glimmerATEMInvokeClose, "\n...\n"+glimmerATEMInvokeClose, 1) + "<|eom|>" + answer,
+		"cut-off call":           "a " + cutOff,
+		"call cut after a value": "a" + header + cutOff + glimmerATEMParamClose,
+	} {
+		for _, to := range [][2]string{{" to=lookup", "lookup"}, {" to=tool", "lookup"}, {"", "lookup"}, {" to=Bash", "Bash"}, {" to=tool", "Bash"}} {
+			for _, before := range []string{"", " to=self<|message|>plan<|start|>assistant"} {
+				input := before + to[0] + glimmerMessageTag + glimmerTestATEM(to[1], `<atem:parameter name="text">`+value+glimmerATEMParamClose) +
+					"\n\u2002" + glimmerEndMessageTag + header + call + "\n"
+				for _, size := range []int{len(input), 1} {
+					p := &GlimmerParser{}
+					p.Init([]api.Tool{glimmerTestTool("lookup", nil)}, nil, nil)
+					var content string
+					var got []string
+					for i := 0; i < len(input); i += size {
+						text, _, calls, err := p.Add(input[i:i+size], i+size == len(input))
+						if err != nil {
+							t.Fatalf("%s, %q after %q: %v", name, to, before, err)
+						}
+						content += text
+						for _, call := range calls {
+							text, _ := call.Function.Arguments.Get("text")
+							got = append(got, call.Function.Name, text.(string))
+						}
+					}
+					if want := []string{to[1], value, "lookup", "quoted"}; content != "" || !reflect.DeepEqual(got, want) {
+						t.Errorf("%s, %q after %q: content=%q calls=%q, want %q", name, to, before, content, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Nothing the model writes after a call that it cuts off becomes part of it.
+func TestGlimmerParserMessagesAfterCutOffCall(t *testing.T) {
+	const cutOff = glimmerATEMCallsOpen + `<atem:invoke name="lookup"><atem:parameter name="text">abc`
+	const self = "<|start|>assistant to=self<|message|>secret"
+	const answer = "<|start|>assistant to=user<|message|>Done<|eot|>"
+	call := "<|message|>" + glimmerTestATEM("lookup", `<atem:parameter name="text">real</atem:parameter>`)
+	for _, tc := range []struct {
+		name, next, content, thinking string
+		calls                         int
+	}{
+		{"answer", "<|eom|>" + answer, "Done", "", 0},
+		{"answer, no terminator", answer, "Done", "", 0},
+		{"thinking, answer", "<|eom|>" + self + "<|eom|>" + answer, "Done", "secret", 0},
+		{"thinking, answer, no terminator", self + "<|eom|>" + answer, "Done", "secret", 0},
+		{"thinking, call", "<|eom|>" + self + "<|eom|><|start|>assistant to=lookup" + call, "", "secret", 1},
+		{"call, answer", "<|eom|><|start|>assistant to=lookup" + call + "<|eom|>" + answer, "Done", "", 1},
+		{"short header", "<|eom|> to=lookup" + call + "<|eot|>", "", "", 1},
+		{"short header, answer", "<|eom|>to=lookup" + call + "<|eom|>" + answer, "Done", "", 1},
+		{"two calls in one block, answer", "<|eom|><|start|>assistant to=tool" + strings.Replace(call, "</atem:invoke>", "</atem:invoke><atem:invoke>", 1) + "<|eom|>" + answer, "Done", "", 0},
+	} {
+		for _, to := range []string{"", " to=user", " to=tool", " to=commentary"} {
+			for _, cut := range []string{cutOff, cutOff + glimmerATEMParamClose, cutOff + glimmerATEMInvokeClose + glimmerATEMCallsClose} {
+				input := to + glimmerMessageTag + cut + tc.next
+				for _, size := range []int{len(input), 1} {
+					p := &GlimmerParser{renderer: "glimmer-1.5"}
+					p.Init([]api.Tool{glimmerTestTool("lookup", nil)}, nil, nil)
+					var content, thinking string
+					var calls []api.ToolCall
+					for i := 0; i < len(input); i += size {
+						text, think, got, err := p.Add(input[i:i+size], i+size == len(input))
+						if err != nil {
+							t.Fatalf("%s after %q: %v", tc.name, input, err)
+						}
+						content += text
+						thinking += think
+						calls = append(calls, got...)
+					}
+					rest, ok := strings.CutPrefix(content, cut)
+					if !ok || !strings.HasSuffix(rest, tc.content) || strings.Contains(rest, "<|") || thinking != tc.thinking || len(calls) != tc.calls {
+						t.Errorf("%s after %q%q: content=%q thinking=%q calls=%v", tc.name, to, cut, content, thinking, calls)
+					}
+					for _, call := range calls {
+						if text, _ := call.Function.Arguments.Get("text"); text != "real" {
+							t.Errorf("%s after %q%q: call=%v", tc.name, to, cut, call)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1548,6 +1659,7 @@ func TestGlimmerParserReadsLongCallsOnce(t *testing.T) {
 	const bash = "<|start|>assistant to=Bash<|message|>"
 	long := bash + glimmerTestATEM("Bash", `<atem:parameter name="command">`+strings.Repeat("if a < b { c() }\n", 1<<15)+`</atem:parameter>`)
 	many := thinking + strings.Repeat(bash+glimmerTestATEM("Bash", ""), 1<<12)
+	const cutOff = glimmerATEMCallsOpen + `<atem:invoke name="Bash"><atem:parameter name="command">ls`
 	for _, tc := range []struct {
 		name, input string
 		calls       int
@@ -1557,6 +1669,8 @@ func TestGlimmerParserReadsLongCallsOnce(t *testing.T) {
 		{"many calls in a row", many, 1 << 12},
 		{"many openers in an argument", " to=Read<|message|>" + glimmerTestATEM("Read", `<atem:parameter name="path">`+bash+strings.Repeat(glimmerATEMCallsOpen+glimmerATEMInvokeOpen, 1<<13)+`</atem:parameter>`), 1},
 		{"many quoted calls", many + "<|eom|><|start|>assistant to=user<|message|>Done", 0},
+		{"many cut-off calls", thinking + strings.Repeat(bash+cutOff, 1<<12), 0},
+		{"many calls after a cut-off one", " to=tool<|message|>" + cutOff + strings.TrimPrefix(many, thinking), 1 << 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := tc.input
