@@ -3237,6 +3237,128 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 200 + 200 + 600 + 2 + 60 + 2 + 45,
 		},
 		{
+			// This case and the five after it are built from llama.cpp
+			// b13494's format strings, not captured from a run. A draft
+			// context (here MTP on the target's own weights) that allocates
+			// in its parent's compute buffers says so in sched_new, then
+			// prints the size of the shared pool under the parent's key.
+			// Its output and KV buffers are its own.
+			name: "draft context sharing the parent's compute buffers",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
+				"sched_reserve: reserving ...\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+				"common_speculative_init_result: creating MTP draft context against the target model 'model.gguf'\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n",
+				"sched_reserve: reserving ...\n",
+				"sched_new: sharing the compute buffers of the parent context\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+			},
+			wantGPU:   1102.52 + 10880 + 340 + 3575,
+			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 3575,
+		},
+		{
+			// The draft's first reservation can grow the shared pool, and a
+			// later reservation by either context prints the pool again
+			// without the sched_new line.
+			name: "shared compute buffers grow and are reserved again",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
+				"sched_reserve: reserving ...\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n",
+				"sched_reserve: reserving ...\n",
+				"sched_new: sharing the compute buffers of the parent context\n",
+				"sched_reserve:       MTL0 compute buffer size =  3600.25 MiB\n",
+				"sched_reserve: reserving ...\n",
+				"sched_reserve:       MTL0 compute buffer size =  3600.25 MiB\n",
+			},
+			wantGPU:   1102.52 + 10880 + 340 + 3600.25,
+			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 3600.25,
+		},
+		{
+			name: "draft context sharing compute buffers in one write",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n" +
+					"llama_context:        CPU  output buffer size =     1.00 MiB\n" +
+					"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n" +
+					"sched_reserve: reserving ...\n" +
+					"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n" +
+					"llama_context:        CPU  output buffer size =     1.00 MiB\n" +
+					"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n" +
+					"sched_reserve: reserving ...\n" +
+					"sched_new: sharing the compute buffers of the parent context\n" +
+					"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+			},
+			wantGPU:   1102.52 + 10880 + 340 + 3575,
+			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 3575,
+		},
+		{
+			// A draft context that cannot share allocates its own compute
+			// buffers and prints no sched_new line.
+			name: "draft context with its own compute buffers adds up",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
+				"sched_reserve: reserving ...\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n",
+				"sched_reserve: reserving ...\n",
+				"sched_shared_parent: the MoE cache uses the parent compute buffers, not sharing them\n",
+				"sched_reserve:       MTL0 compute buffer size =   512.00 MiB\n",
+			},
+			wantGPU:   1102.52 + 10880 + 340 + 3575 + 512,
+			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 3575 + 512,
+		},
+		{
+			// The output buffer of a later context ends the shared state, so
+			// a context that does not share is still added.
+			name: "context after a sharing draft context adds up",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n",
+				"sched_new: sharing the compute buffers of the parent context\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   100.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =   512.00 MiB\n",
+			},
+			wantGPU:   1102.52 + 10880 + 340 + 100 + 3575 + 512,
+			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 1 + 100 + 3575 + 512,
+		},
+		{
+			// A model load ends the shared state too. The second pass has no
+			// output lines, like the final load in the rc21 capture below.
+			name: "load after a sharing draft context adds up",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =   100.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   500.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    50.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =    20.00 MiB\n",
+				"sched_new: sharing the compute buffers of the parent context\n",
+				"sched_reserve:       MTL0 compute buffer size =    50.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   200.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   600.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    60.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =    30.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =    25.00 MiB\n",
+			},
+			wantGPU:   200 + 600 + 30 + 60 + 25,
+			wantTotal: 200 + 600 + 30 + 60 + 25,
+		},
+		{
 			name: "rc21 fit probe accounting",
 			lines: []string{
 				"load_tensors:          CPU model buffer size =     0.00 MiB\n",

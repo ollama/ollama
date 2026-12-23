@@ -2897,6 +2897,13 @@ type memoryParsingWriter struct {
 	// fit probe's buffers give way to the final load's.
 	pass     int
 	lastKind string
+
+	// A draft context that allocates in its parent's compute buffers says
+	// so, then prints the size of that shared pool under the parent's key.
+	// While sharedCompute is set, a repeated sched_reserve compute line
+	// restates memory already counted, so the larger value is kept in
+	// place of the sum. The next model load or context clears it.
+	sharedCompute bool
 }
 
 type memoryBufferKey struct {
@@ -2920,6 +2927,15 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 // bufferSizeRegex matches llama-server buffer size lines and captures the
 // component so repeated fit/probe values can be replaced by the final load.
 var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+
+// memoryLineRegex matches a buffer size line or, with no captures, the line
+// a draft context prints before its compute buffer lines when it allocates
+// in its parent's compute buffers (llama.cpp b13338 and later):
+//
+//	sched_new: sharing the compute buffers of the parent context
+//
+// One regex finds both, so a write that holds many lines keeps their order.
+var memoryLineRegex = regexp.MustCompile(bufferSizeRegex.String() + `|sched_new:\s+sharing the compute buffers of the parent context`)
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
@@ -2982,7 +2998,11 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					w.runner.gpuLayerOverflow += int(overflowing)
 				}
 			}
-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
+			for _, match := range memoryLineRegex.FindAllSubmatch(b, -1) {
+				if match[1] == nil {
+					w.sharedCompute = true
+					continue
+				}
 				backendName := string(match[2])
 				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
 					if w.buffers == nil {
@@ -2998,9 +3018,19 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					}
 					w.lastKind = key.kind
 
+					// Weights, or the output buffer a context logs before its
+					// other buffers, mean what follows is a later context's.
+					if key.kind == "model" || key.kind == "output" {
+						w.sharedCompute = false
+					}
+
 					bytes := uint64(mib * 1024 * 1024)
 					if prev, ok := w.buffers[key]; ok && prev.pass == w.pass {
-						bytes += prev.bytes
+						if w.sharedCompute && key.kind == "compute" && key.component == "sched_reserve" {
+							bytes = max(bytes, prev.bytes)
+						} else {
+							bytes += prev.bytes
+						}
 					}
 					w.buffers[key] = memoryBuffer{bytes: bytes, pass: w.pass}
 					w.updateRunnerMemoryLocked()
