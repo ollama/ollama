@@ -34,6 +34,18 @@ func TestOlmo3Parser(t *testing.T) {
 			},
 		},
 		{
+			name:  "tool call keeps multibyte characters in arguments",
+			input: `<function_calls>search(query="café")</function_calls>`,
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "search",
+						Arguments: testArgs(map[string]any{"query": "café"}),
+					},
+				},
+			},
+		},
+		{
 			name:            "content then tool call",
 			input:           `Let me check the weather.<function_calls>get_weather(location="NYC")</function_calls>`,
 			expectedContent: "Let me check the weather.",
