@@ -112,28 +112,34 @@ func TestGenerateParseErrorMidStreamDoesNotWedge(t *testing.T) {
 func TestChatCutOffToolCall(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	var reason llm.DoneReason
-	mock := mockRunner{
-		CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
-			fn(llm.CompletionResponse{Content: ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`})
-			fn(llm.CompletionResponse{Done: true, DoneReason: reason})
-			return nil
-		},
-	}
-	s := newServerWithMockRunner(t, &mock)
-	createParserModel(t, s, "cut-off", "glimmer")
+	for _, tt := range []struct {
+		parser, reply string
+		reason        llm.DoneReason
+		code          int
+	}{
+		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonLength, http.StatusOK},
+		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonStop, http.StatusInternalServerError},
+		// The token limit doesn't excuse a call that isn't cut off.
+		{"qwen3", malformedToolCall, llm.DoneReasonLength, http.StatusInternalServerError},
+	} {
+		mock := mockRunner{
+			CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+				fn(llm.CompletionResponse{Content: tt.reply, Done: true, DoneReason: tt.reason})
+				return nil
+			},
+		}
+		s := newServerWithMockRunner(t, &mock)
+		createParserModel(t, s, "cut-off", tt.parser)
 
-	stream := false
-	for r, code := range map[llm.DoneReason]int{llm.DoneReasonLength: http.StatusOK, llm.DoneReasonStop: http.StatusInternalServerError} {
-		reason = r
+		stream := false
 		w := createRequest(t, s.ChatHandler, api.ChatRequest{
 			Model:    "cut-off",
 			Messages: []api.Message{{Role: "user", Content: "hello"}},
 			Tools:    api.Tools{{Function: api.ToolFunction{Name: "write"}}},
 			Stream:   &stream,
 		})
-		if w.Code != code {
-			t.Errorf("done reason %s: got %d, want %d: %s", reason, w.Code, code, w.Body.String())
+		if w.Code != tt.code {
+			t.Errorf("%s, done reason %s: got %d, want %d: %s", tt.parser, tt.reason, w.Code, tt.code, w.Body.String())
 		}
 	}
 }

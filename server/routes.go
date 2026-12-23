@@ -3475,12 +3475,17 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			if builtinParser != nil {
 				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
 
-				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done)
-				// A tool call cut off by the token limit isn't an error.
-				if err != nil && r.DoneReason != llm.DoneReasonLength {
+				cutOff := r.Done && r.DoneReason == llm.DoneReasonLength
+				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done && !cutOff)
+				if err != nil {
 					parserErr = err
 					cancel()
 					return
+				}
+				if cutOff {
+					// A tool call that the token limit cuts off isn't an error.
+					moreContent, moreThinking, moreCalls, _ := builtinParser.Add("", true)
+					content, thinking, toolCalls = content+moreContent, thinking+moreThinking, append(toolCalls, moreCalls...)
 				}
 
 				res.Message.Content = content
