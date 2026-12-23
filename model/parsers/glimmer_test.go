@@ -78,6 +78,7 @@ func parseGlimmer(tools []api.Tool, think *api.ThinkValue, chunks ...string) (r 
 
 func TestGlimmerParser(t *testing.T) {
 	readA := glimmerCall("read", "path", "a")
+	nested := glimmerBlock("edit", "old", glimmerBlock("status")+"\n"+glimmerBlock("read", "path", "a"), "new", "x"+glimmerNext+readA+glimmerNext+" to=user<|message|>y")
 	transcript := "<|start|>assistant to=self<|message|>Hm.<|eom|><|start|>assistant" + readA + "<|eot|>"
 
 	for _, tt := range []struct {
@@ -125,9 +126,9 @@ func TestGlimmerParser(t *testing.T) {
 		{"header in inline code", " to=self<|message|>It's `<|start|>assistant to=user<|message|>`." + glimmerNext + " to=user<|message|>Hi", glimmerResult{thinking: "It's `<|start|>assistant to=user<|message|>`.", content: "Hi"}},
 		{"messages in inline code", " to=user<|message|>See `<|eom|> to=user<|message|>`.", glimmerResult{content: "See `<|eom|> to=user<|message|>`."}},
 		{"a ` before a call", " to=user<|message|>The ` isn't escaped." + glimmerNext + readA, glimmerResult{content: "The ` isn't escaped.", calls: []string{`read {"path":"a"}`}}},
-		{"messages in a call that an update shows", " to=commentary<|message|>" + glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>"), glimmerResult{content: glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>")}},
+		{"messages in a call that an update shows", " to=commentary<|message|>" + nested + glimmerNext + readA, glimmerResult{content: nested, calls: []string{`read {"path":"a"}`}}},
 		{"half-written call in thinking", " to=self<|message|>" + glimmerBlock("read", "path", "a")[:75] + glimmerNext + " to=user<|message|>Hi", glimmerResult{thinking: glimmerBlock("read", "path", "a")[:75], content: "Hi"}},
-		{"messages in a call that's shown", " to=user<|message|>" + glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>"), glimmerResult{content: glimmerBlock("edit", "old", glimmerNext+readA+"<|eot|>")}},
+		{"messages in a call that's shown", " to=user<|message|>" + nested, glimmerResult{content: nested}},
 		{"tags mentioned before a call", " to=user<|message|><atem:invoke name=\"x\"> is missing." + glimmerNext + readA, glimmerResult{content: "<atem:invoke name=\"x\"> is missing.", calls: []string{`read {"path":"a"}`}}},
 		{"code block that thinking leaves open", " to=self<|message|>```" + glimmerNext + " to=user<|message|>Hi<|eot|>", glimmerResult{thinking: "```", content: "Hi"}},
 		{"mention of the wrapper", " to=read<|message|><atem:function_calls> starts a call.", glimmerResult{content: "<atem:function_calls> starts a call."}},
@@ -137,6 +138,10 @@ func TestGlimmerParser(t *testing.T) {
 		{
 			"transcript", glimmerCall("edit", "old", transcript, "new", "x</atem:parameter>") + glimmerNext + readA,
 			glimmerResult{calls: []string{glimmerJSON("edit", "old", transcript, "new", "x</atem:parameter>"), `read {"path":"a"}`}},
+		},
+		{
+			"calls in calls", glimmerCall("edit", "old", nested, "new", glimmerBlock("read", "path", nested)+nested) + glimmerNext + readA,
+			glimmerResult{calls: []string{glimmerJSON("edit", "old", nested, "new", glimmerBlock("read", "path", nested)+nested), `read {"path":"a"}`}},
 		},
 		{
 			"transcript of a cut-off call", glimmerCall("edit", "old", `<atem:function_calls><atem:invoke name="read"><atem:parameter name="path">a`+glimmerNext+" to=user<|message|>Hi<|eot|>") + "<|eot|>",
@@ -153,6 +158,10 @@ func TestGlimmerParser(t *testing.T) {
 		{
 			"closing tags", glimmerCall("edit", "old", "a</atem:parameter> b</atem:invoke> c</atem:function_calls>", "new", "y"),
 			glimmerResult{calls: []string{glimmerJSON("edit", "old", "a</atem:parameter> b</atem:invoke> c</atem:function_calls>", "new", "y")}},
+		},
+		{
+			"closing tag and a message", glimmerCall("edit", "old", "a</atem:function_calls>"+glimmerNext+" to=user<|message|>b") + glimmerNext + readA,
+			glimmerResult{calls: []string{glimmerJSON("edit", "old", "a</atem:function_calls>"+glimmerNext+" to=user<|message|>b"), `read {"path":"a"}`}},
 		},
 		{
 			"closing tags and an end tag", glimmerCall("edit", "old", `print("</atem:parameter></atem:invoke></atem:function_calls><|eom|>")`) + "<|eot|>",

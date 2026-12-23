@@ -32,7 +32,8 @@ type Parser interface {
 // response. What it has by then can look like a whole tool call.
 type CutOffParser interface {
 	Parser
-	// CutOff is called before the last Add.
+	// CutOff is called before the last Add, which then leaves out an unfinished
+	// call instead of returning an error for it.
 	CutOff()
 }
 

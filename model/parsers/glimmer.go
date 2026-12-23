@@ -38,13 +38,11 @@ type GlimmerParser struct {
 	pos     int  // how much of the text after used has been read
 	started bool // the current message's header has been read
 
-	to       string       // the current message's recipient
-	lines    glimmerLines // the current line of the message
-	wrappers int          // how many <atem:function_calls> are open
-	shown    int          // how many calls that are only shown are open
-	inCall   bool         // the text after used starts with a tool call
-	params   int          // how many of the call's parameters are open
-	unsure   bool         // it's not clear where the call ends
+	to     string       // the current message's recipient
+	lines  glimmerLines // the current line of the message
+	nest   glimmerNest  // the tags that are open, in a call or in text that shows one
+	inCall bool         // the text after used starts with a tool call
+	tries  int          // how often the call looked over, but wasn't
 
 	content, thinking strings.Builder
 	calls             []api.ToolCall
@@ -140,7 +138,7 @@ loop:
 
 		rest := text[p.pos:]
 		tag, wait := glimmerTag(rest, done, glimmerEndMessageTag, glimmerEndTurnTag, glimmerAssistant, glimmerCallsOpen, glimmerCallsClose,
-			glimmerInvokeOpen, glimmerInvokeClose)
+			glimmerInvokeOpen, glimmerInvokeClose, glimmerParamOpen, glimmerParamClose)
 		if wait || !done && glimmerPartEscaped.MatchString(rest) {
 			break
 		}
@@ -173,39 +171,49 @@ loop:
 				}
 				if call {
 					p.write(text)
-					p.inCall, p.unsure, p.params = true, false, 0
-					if tag == glimmerInvokeOpen {
-						p.wrappers = 1
-					}
+					p.inCall, p.tries, p.nest = true, 0, nil
 					return true
 				}
-			} else if tag == glimmerCallsOpen {
-				p.wrappers++
-			} else if !p.lines.inCode() {
-				// Without a parameter, it's only a mention of the tag.
+				break
+			}
+			if tag == glimmerInvokeOpen {
+				// By itself, this is only a mention too.
 				name, rest, wait := glimmerAttribute(after, done)
-				param := ""
+				next := ""
 				if name != "" {
-					param, wait = glimmerTag(strings.TrimLeft(rest, glimmerSpace), done, glimmerParamOpen)
+					next, wait = glimmerTag(strings.TrimLeft(rest, glimmerSpace), done, glimmerParamOpen, glimmerInvokeClose)
 				}
 				if wait {
 					break loop
 				}
-				if param != "" {
-					p.shown++
+				if next == "" {
+					break
 				}
 			}
-		case glimmerCallsClose:
-			p.wrappers = max(0, p.wrappers-1)
-		case glimmerInvokeClose:
-			if !p.lines.inCode() {
-				p.shown = max(0, p.shown-1)
+			p.follow(tag, after, done)
+		case glimmerCallsClose, glimmerInvokeClose, glimmerParamOpen, glimmerParamClose:
+			if p.follow(tag, after, done) {
+				break loop
 			}
 		}
 		p.advance(text, p.pos+max(1, len(tag)))
 	}
 	p.write(text)
 	return false
+}
+
+// follow keeps track of the calls that text shows. Tags in code can be anything.
+func (p *GlimmerParser) follow(tag, after string, done bool) (wait bool) {
+	wraps := tag == glimmerCallsOpen || tag == glimmerCallsClose
+	if !wraps && p.lines.inCode() || tag == glimmerParamOpen && !p.shows() {
+		return false
+	}
+	return p.nest.follow(tag, after, 0, done)
+}
+
+// shows reports whether this is in a call that's only shown.
+func (p *GlimmerParser) shows() bool {
+	return p.nest.has(glimmerInvokeOpen)
 }
 
 // nextMessage reads the start of another message, which s has after an end tag or
@@ -223,9 +231,9 @@ func (p *GlimmerParser) nextMessage(s, tag string, done bool) (to string, n int,
 		return "", len(s), false // the response ends here, or inside the header
 	case n == 0:
 		return "", 0, false
-	case ended && (p.to == "self" || p.to == "commentary" && p.shown == 0):
+	case ended && (p.to == "self" || p.to == "commentary" && !p.shows()):
 		// These often leave code open, and thinking has half-written calls.
-	case !ended && (p.to == "user" || !p.knows(to) || p.shown > 0 || p.lines.inCode()):
+	case !ended && (p.to == "user" || !p.knows(to) || p.shows() || p.lines.inCode()):
 		// An answer comes last, so it has to end before another message.
 		return "", 0, false
 	default:
@@ -238,7 +246,7 @@ func (p *GlimmerParser) nextMessage(s, tag string, done bool) (to string, n int,
 
 func (p *GlimmerParser) startMessage(to string, headerLen int) {
 	p.to = to
-	p.lines, p.wrappers, p.shown = glimmerLines{}, 0, 0
+	p.lines, p.nest = glimmerLines{}, nil
 	p.used += headerLen
 }
 
@@ -287,7 +295,7 @@ func (p *GlimmerParser) write(text string) {
 // that isn't thinking or for the user, outside a code block.
 func (p *GlimmerParser) canCall() bool {
 	return len(p.tools) > 0 && p.to != "self" && p.to != "user" && p.to != "commentary" &&
-		p.wrappers == 0 && p.lines.blank() && p.lines.fence == ""
+		!p.nest.has(glimmerCallsOpen) && p.lines.blank() && p.lines.fence == ""
 }
 
 // knows reports whether the model can write to to.
@@ -299,7 +307,7 @@ func (p *GlimmerParser) knows(to string) bool {
 // quoting reports whether the tag at the start of s is in code, or in a call
 // that's only shown. Both can have whole messages.
 func (p *GlimmerParser) quoting(s string, done bool) (quoted, wait bool) {
-	if p.shown > 0 || p.lines.nextFence() != "" {
+	if p.shows() || p.lines.nextFence() != "" {
 		return true, false
 	}
 	if !p.lines.inCode() {
