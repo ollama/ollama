@@ -109,6 +109,35 @@ func TestGenerateParseErrorMidStreamDoesNotWedge(t *testing.T) {
 	}
 }
 
+func TestChatCutOffToolCall(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var reason llm.DoneReason
+	mock := mockRunner{
+		CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+			fn(llm.CompletionResponse{Content: ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`})
+			fn(llm.CompletionResponse{Done: true, DoneReason: reason})
+			return nil
+		},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createParserModel(t, s, "cut-off", "glimmer")
+
+	stream := false
+	for r, code := range map[llm.DoneReason]int{llm.DoneReasonLength: http.StatusOK, llm.DoneReasonStop: http.StatusInternalServerError} {
+		reason = r
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model:    "cut-off",
+			Messages: []api.Message{{Role: "user", Content: "hello"}},
+			Tools:    api.Tools{{Function: api.ToolFunction{Name: "write"}}},
+			Stream:   &stream,
+		})
+		if w.Code != code {
+			t.Errorf("done reason %s: got %d, want %d: %s", reason, w.Code, code, w.Body.String())
+		}
+	}
+}
+
 func createParserModel(t *testing.T, s *Server, name, parser string) {
 	t.Helper()
 
