@@ -408,6 +408,14 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 				}
 				sb.WriteString("]")
 			}
+			if pattern, ok := prop["pattern"].(string); ok && pattern != "" {
+				if addComma {
+					sb.WriteString(",")
+				} else {
+					addComma = true
+				}
+				sb.WriteString("pattern:" + g4Q + pattern + g4Q)
+			}
 		case "ARRAY":
 			if items, ok := r.asSchemaMap(prop["items"]); ok && len(items) > 0 {
 				if addComma {
@@ -544,6 +552,9 @@ func schemaValueFromToolProperty(prop api.ToolProperty) map[string]any {
 	if nullable, ok := prop.Extra["nullable"]; ok {
 		out["nullable"] = nullable
 	}
+	if pattern, ok := prop.Extra["pattern"]; ok {
+		out["pattern"] = pattern
+	}
 	return out
 }
 
@@ -577,6 +588,9 @@ func topLevelTypedSchemaValueFromToolProperty(prop api.ToolProperty) map[string]
 	}
 	if nullable, ok := prop.Extra["nullable"]; ok {
 		out["nullable"] = nullable
+	}
+	if pattern, ok := prop.Extra["pattern"]; ok {
+		out["pattern"] = pattern
 	}
 	return out
 }
