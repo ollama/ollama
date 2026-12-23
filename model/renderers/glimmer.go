@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,11 +93,11 @@ func RenderGlimmer15WithImages(messages []api.Message, tools []api.Tool, think *
 }
 
 func (r GlimmerRenderer) render(all []api.Message, tools []api.Tool, think *api.ThinkValue, offsets bool) (*glimmerPrompt, error) {
-	p := &glimmerPrompt{r: r, offsets: make(map[int][]int)}
-	for _, tool := range tools {
-		name := glimmerCallName(tool.Function.Name)
-		if name != tool.Function.Name && slices.ContainsFunc(tools, func(t api.Tool) bool { return t.Function.Name == name }) {
-			return p, fmt.Errorf("glimmer: tools %q and %q would have the same name", tool.Function.Name, name)
+	p := &glimmerPrompt{r: r, names: make(map[string]string), offsets: make(map[int][]int)}
+	for _, name := range []string{"self", "user", "commentary"} {
+		p.names[name] = name + "." + name
+		for slices.ContainsFunc(tools, func(t api.Tool) bool { return t.Function.Name == p.names[name] }) {
+			p.names[name] += "." + name
 		}
 	}
 	var messages []glimmerMessage
@@ -150,7 +151,7 @@ func (r GlimmerRenderer) render(all []api.Message, tools []api.Tool, think *api.
 			if m.ToolName == "" && r.v15 {
 				return p, errors.New("glimmer: tool message has no name or call ID")
 			}
-			name := glimmerCallName(m.ToolName)
+			name := p.toolName(m.ToolName)
 			p.start("tool " + p.header(name))
 			p.WriteString(`<tool_output name="` + p.attribute(name) + "\">\n")
 			p.content(m)
@@ -232,8 +233,9 @@ func glimmerSortResults(messages []glimmerMessage) {
 type glimmerPrompt struct {
 	strings.Builder
 	r          GlimmerRenderer
-	offsets    map[int][]int // where each image's tag is
-	escapeTags bool          // the runner reads any [img-N] as an image
+	names      map[string]string // tools that have the name of another recipient, such as user.user for user
+	offsets    map[int][]int     // where each image's tag is
+	escapeTags bool              // the runner reads any [img-N] as an image
 }
 
 func (p *glimmerPrompt) start(header string) {
@@ -269,7 +271,7 @@ func (p *glimmerPrompt) assistant(m glimmerMessage, continued bool) error {
 		if i > 0 {
 			p.WriteString(glimmerEndMessage)
 		}
-		name := glimmerCallName(call.Function.Name)
+		name := p.toolName(call.Function.Name)
 		p.start("assistant to=" + p.header(name))
 		p.WriteString("<atem:function_calls>\n<atem:invoke name=\"" + p.attribute(name) + "\">\n")
 		args, err := toolargs.RenderOrderedValues(&call.Function.Arguments)
@@ -295,13 +297,9 @@ func (p *glimmerPrompt) assistant(m glimmerMessage, continued bool) error {
 	return nil
 }
 
-// glimmerCallName tells a tool apart from the model's other recipients.
-func glimmerCallName(name string) string {
-	switch name {
-	case "self", "user", "commentary":
-		return name + "." + name
-	}
-	return name
+// toolName tells a tool apart from the model's other recipients.
+func (p *glimmerPrompt) toolName(name string) string {
+	return cmp.Or(p.names[name], name)
 }
 
 // content writes a message's text and images. An image goes where the text has
@@ -454,7 +452,7 @@ func (p *glimmerPrompt) system15(m glimmerMessage, tools []api.Tool, think *api.
 	p.WriteString("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n")
 	p.WriteString("\n# Valid recipients: \"self\", \"commentary\", ")
 	if len(tools) > 0 {
-		p.WriteString(`"[func_name] (e.g., ` + p.header(glimmerCallName(tools[0].Function.Name)) + `)", `)
+		p.WriteString(`"[func_name] (e.g., ` + p.header(p.toolName(tools[0].Function.Name)) + `)", `)
 	}
 	p.WriteString(`"user".` + glimmerEndTurn)
 	return nil
@@ -484,7 +482,7 @@ func (p *glimmerPrompt) tools(tools []api.Tool, namespaces []string) error {
 	for _, tool := range tools {
 		p.WriteString("\n")
 		f := tool.Function
-		if err := object("name", glimmerCallName(f.Name), "description", f.Description, "parameters", p.parameters(f.Parameters)); err != nil {
+		if err := object("name", p.toolName(f.Name), "description", f.Description, "parameters", p.parameters(f.Parameters)); err != nil {
 			return err
 		}
 	}

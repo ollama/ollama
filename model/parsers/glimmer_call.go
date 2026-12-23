@@ -309,7 +309,8 @@ func glimmerCallName(s string) (name, rest string) {
 }
 
 // toolName returns the tool that the model means. It often repeats a tool's
-// namespace, as in read.read for read.
+// namespace, as in read.read for read. The renderer does too, for a tool named
+// user, as often as it takes to tell it from the others.
 func (p *GlimmerParser) toolName(name string) string {
 	declared := func(name string) bool {
 		_, ok := p.tools[name]
@@ -317,7 +318,12 @@ func (p *GlimmerParser) toolName(name string) string {
 	}
 	name = glimmerUnescapeAttribute(name, declared)
 	namespace, base, _ := strings.Cut(name, ".")
-	if !declared(name) && (base == namespace || strings.HasPrefix(base, namespace+".")) {
+	switch {
+	case declared(name):
+		return name
+	case strings.ReplaceAll(name+".", namespace+".", "") == "":
+		return namespace
+	case strings.HasPrefix(base, namespace+"."):
 		return base
 	}
 	return name

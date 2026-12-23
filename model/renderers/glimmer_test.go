@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -132,27 +134,42 @@ unknown
 	}
 }
 
-// A tool can have the name of one of the model's other recipients.
+// A tool can have the name of one of the model's other recipients, and another
+// tool the name that it's given instead.
 func TestGlimmerReservedNames(t *testing.T) {
 	for _, renderer := range []string{"glimmer", "glimmer-1.5"} {
 		for _, name := range []string{"self", "user", "commentary"} {
-			alias := name + "." + name
-			tools := []api.Tool{{Function: api.ToolFunction{Name: name}}, {Function: api.ToolFunction{Name: alias}}}
-			messages := []api.Message{
-				{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "1", Function: api.ToolCallFunction{Name: name}}}},
-				{Role: "tool", ToolCallID: "1", Content: "ok"},
-			}
-			got, err := RenderWithRenderer(renderer, messages, tools[:1], nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, want := range []string{`{"name": "` + alias + `", "description"`, "assistant to=" + alias + "<|message|>", "tool " + alias + `<|message|><tool_output name="` + alias + `">`} {
-				if !strings.Contains(got, want) {
-					t.Errorf("%s: no %q in %q", renderer, want, got)
+			for _, names := range [][]string{{name}, {name, name + "." + name}, {name + "." + name + "." + name, name + "." + name, name}} {
+				var tools []api.Tool
+				var calls []api.ToolCall
+				messages := []api.Message{{Role: "user", Content: "Go"}, {Role: "assistant"}}
+				for i, name := range names {
+					tools = append(tools, api.Tool{Function: api.ToolFunction{Name: name}})
+					calls = append(calls, api.ToolCall{ID: strconv.Itoa(i), Function: api.ToolCallFunction{Name: name}})
+					messages = append(messages, api.Message{Role: "tool", ToolCallID: strconv.Itoa(i), Content: "ok"})
 				}
-			}
-			if _, err := RenderWithRenderer(renderer, messages, tools, nil); err == nil {
-				t.Errorf("%s: no error for tools %q and %q", renderer, name, alias)
+				messages[1].ToolCalls = calls
+				prompt, err := RenderWithRenderer(renderer, messages, tools, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				system, turn, _ := strings.Cut(prompt, "Go<|eot|><|start|>assistant")
+				turn, results, _ := strings.Cut(turn, "<|start|>tool ")
+
+				p := parsers.ParserForName("glimmer")
+				p.Init(tools, nil, nil)
+				_, _, got, err := p.Add(turn, true)
+				if err != nil || len(got) != len(names) {
+					t.Fatalf("%s: got calls %v, error %v", renderer, got, err)
+				}
+				for i, m := range regexp.MustCompile(`to=(\S+)<\|message\|>`).FindAllStringSubmatch(turn, -1) {
+					if got[i].Function.Name != names[i] {
+						t.Errorf("%s: call to %s is to %s", renderer, names[i], got[i].Function.Name)
+					}
+					if strings.Count(system, `"name": "`+m[1]+`", "description": "", "parameters"`) != 1 || !strings.Contains("<|start|>tool "+results, "<|start|>tool "+m[1]+`<|message|><tool_output name="`+m[1]+`">`) {
+						t.Errorf("%s: %s is %s only in its call: %q", renderer, names[i], m[1], prompt)
+					}
+				}
 			}
 		}
 	}
