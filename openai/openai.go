@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -290,6 +291,30 @@ func NewError(code int, message string) ErrorResponse {
 	}
 
 	return ErrorResponse{Error{Type: etype, Message: message}}
+}
+
+const (
+	ContextLengthExceededCode  = "context_length_exceeded"
+	contextLengthMessage       = "The prompt is too long"
+	legacyContextLengthMessage = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
+)
+
+var contextLengthMessages = []*regexp.Regexp{
+	regexp.MustCompile("^" + contextLengthMessage + `: [0-9]+, model maximum context length: [0-9]+(?: \(ref: .+\))?$`),
+	regexp.MustCompile("^" + contextLengthMessage + `: exceeded max context length by (?:at least )?[0-9]+ tokens(?: \(ref: .+\))?$`),
+	regexp.MustCompile(`^request \([0-9]+ tokens\) exceeds the available context size \([0-9]+ tokens\), try increasing it$`),
+	regexp.MustCompile(`^(?:molmo3: )?input length \([0-9]+ tokens\) exceeds the model's maximum context length \([0-9]+ tokens\)$`),
+	regexp.MustCompile(`^Inkling2 image [0-9]+ × [0-9]+ exceeds the remaining context$`),
+}
+
+// IsContextLengthMessage reports whether message is a known native inference context-limit error.
+func IsContextLengthMessage(message string) bool {
+	if message == contextLengthMessage || message == legacyContextLengthMessage {
+		return true
+	}
+	return slices.ContainsFunc(contextLengthMessages, func(pattern *regexp.Regexp) bool {
+		return pattern.MatchString(message)
+	})
 }
 
 // ToUsage converts an api.ChatResponse to Usage

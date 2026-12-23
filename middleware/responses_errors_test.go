@@ -124,6 +124,53 @@ func TestResponsesMiddlewareDoesNotInferAuthenticationFromMessage(t *testing.T) 
 	}
 }
 
+func TestResponsesMiddlewareContextLengthError(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		nativeStatus               int
+		message                    string
+		stream, webSearch, started bool
+	}{
+		{"JSON", 400, "The prompt is too long: 301, model maximum context length: 300", false, false, false},
+		{"legacy runner JSON", 400, "request (301 tokens) exceeds the available context size (300 tokens), try increasing it", false, false, false},
+		{"before stream", 413, "The prompt is too long", true, false, false},
+		{"before search stream", 413, "The prompt is too long", true, true, false},
+		{"during stream", 200, "The prompt is too long", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			router.POST("/v1/responses", ResponsesMiddleware(), func(c *gin.Context) {
+				if tc.started {
+					c.JSON(http.StatusOK, api.ChatResponse{Message: api.Message{Content: "partial"}})
+				}
+				c.JSON(tc.nativeStatus, gin.H{"error": tc.message})
+			})
+			tools := "[]"
+			if tc.webSearch {
+				tools = `[{"type":"web_search"}]`
+			}
+			body := fmt.Sprintf(`{"model":"test","input":"hello","stream":%t,"tools":%s}`, tc.stream, tools)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+			if tc.started {
+				if recorder.Code != http.StatusOK {
+					t.Fatalf("status = %d", recorder.Code)
+				}
+				assertFailedResponsesStream(t, recorder.Body.String(), "context_length_exceeded", tc.message, []string{"message"})
+				return
+			}
+			var response openai.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if recorder.Code != http.StatusBadRequest || response.Error.Message != tc.message || response.Error.Type != "invalid_request_error" || response.Error.Code == nil || *response.Error.Code != "context_length_exceeded" {
+				t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body)
+			}
+		})
+	}
+}
+
 func TestResponsesMiddlewareStreamFailure(t *testing.T) {
 	toolCall := api.ToolCall{ID: "call_weather", Function: api.ToolCallFunction{Name: "weather", Arguments: testArgs(map[string]any{"city": "SF"})}}
 	searchCall := api.ToolCall{ID: "call_search", Function: api.ToolCallFunction{Name: "web_search", Arguments: testArgs(map[string]any{"query": "weather"})}}

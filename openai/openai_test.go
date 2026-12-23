@@ -1537,3 +1537,30 @@ func TestNonStreamingResponsesOmitTimings(t *testing.T) {
 		t.Errorf("completion unexpectedly contains timings: %s", completion)
 	}
 }
+
+func TestIsContextLengthMessage(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		message string
+		want    bool
+	}{
+		{"bare", "The prompt is too long", true},
+		{"counted", "The prompt is too long: 301, model maximum context length: 300", true},
+		{"counted with request id", "The prompt is too long: 301, model maximum context length: 300 (ref: client(request-1))", true},
+		{"excess tokens", "The prompt is too long: exceeded max context length by at least 42 tokens (ref: client(request-1))", true},
+		{"llama preflight", legacyContextLengthMessage, true},
+		{"runner request", "request (301 tokens) exceeds the available context size (300 tokens), try increasing it", true},
+		{"MLX", "input length (301 tokens) exceeds the model's maximum context length (300 tokens)", true},
+		{"Molmo", "molmo3: input length (301 tokens) exceeds the model's maximum context length (300 tokens)", true},
+		{"Inkling", "Inkling2 image 1024 × 768 exceeds the remaining context", true},
+		{"unknown counts", "The prompt is too long: unknown, model maximum context length: unknown", false},
+		{"embedded phrase", "Invalid input contains: The prompt is too long: 301, model maximum context length: 300", false},
+		{"different suffix", "The prompt is too long for this field", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsContextLengthMessage(tt.message); got != tt.want {
+				t.Fatalf("IsContextLengthMessage(%q) = %t, want %t", tt.message, got, tt.want)
+			}
+		})
+	}
+}
