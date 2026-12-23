@@ -38,9 +38,10 @@ idle_allocation_started, finish_idle_allocation = threading.Event(), threading.E
 reload_started, finish_reload = threading.Event(), threading.Event()
 finish_hello, finish_copy = threading.Event(), threading.Event()
 finish_verify, cancel_verify = threading.Event(), threading.Event()
-COPY_PROSE = "Select this paragraph in the terminal and paste it without adding a newline in the middle of a sentence."
+COPY_PROSE = "The agent uses its current working directory for files and project-level skill discovery."
 COPY_CODE = 'func example() {\n    println("a long line of code that extends well past the right edge of the terminal")\n}'
 COPY_COMMAND = "go test -count=1 -run TestTaskToolsAndWorkspacePromptAreOptIn -v ./cmd"
+SHELL_COMMAND = 'go test -run "TestChat" ./cmd/tui/chat && echo "passed"'
 LONG_COMMAND = "printf '%s\\n' " + " ".join(f"row-{i:02d}" for i in range(40)) + " LAST-ARG"
 finish_viewport, viewer_burst, viewer_approval, check_finished = (threading.Event() for _ in range(4))
 request_tool, finish_preview, preview_done = (threading.Event() for _ in range(3))
@@ -236,6 +237,8 @@ class Model(BaseHTTPRequestHandler):
                 self.wfile.write(delta(content=answer))
                 if not finish_copy.wait(20):
                     return
+            elif prompt == "Show the test command":
+                self.wfile.write(delta(content=f"Run `go test` from the repo root.\n\n```sh\n{SHELL_COMMAND}\n```\n\nDone."))
             elif prompt == "Inspect the active request":
                 if messages[-1]["role"] == "tool":
                     self.wfile.write(delta(content="Received the tool result."))
@@ -468,6 +471,11 @@ def run(server, root, binary, screens, compaction_only):
         after = tm("capture-pane", "-p", "-S", "-").split("╭─")[0]
         assert before == after, f"Shift+Tab changed the transcript:\n{after}"
         tm("send-keys", "Enter")
+        screen("02-thinking-default", "Checking the changes", "carefully\ncarefully", "before replying", "Thinking…", "esc stop")
+        assert server.efforts[PROMPT] is THINK_OMITTED, "showing reasoning overrode model effort"
+        send("/think")
+        screen("02-thinking-default-menu", "Show thinking · on", "Model effort · high", editor=False)
+        tm("send-keys", "Enter")
         paused = screen("02-thinking", "Thinking…", "~37 tokens", "esc stop", absent=("Checking the changes",))
         spinner = re.search(r"[\u2800-\u28ff] Thinking…", paused)
         assert spinner, paused
@@ -498,7 +506,7 @@ def run(server, root, binary, screens, compaction_only):
         screen("02-format-blocked", "│ /set format json", "after this response", "esc stop")
         tm("send-keys", "C-u")
         send("/? shortcuts")
-        screen("02-shortcuts-now", "Tool output and approvals", "Thinking", "esc stop")
+        screen("02-shortcuts-now", "Shift+Enter", "Ctrl+J", "Tool output and approvals", "Thinking", "esc stop")
         send("/reviewer auto")
         screen("02-auto", "·  auto", "Thinking", "Message Ollama", "esc stop")
         tm("send-keys", "C-o")
@@ -518,10 +526,10 @@ def run(server, root, binary, screens, compaction_only):
         send("/think show")
         screen("02-think-expand", "Checking the changes", "before replying")
         start_burst.set()
-        screen("03-open-fence", "package main", "Message Ollama", "esc stop", absent=("Ready for review", "Thinking…"))
+        screen("03-open-fence", "```go\npackage main", "Message Ollama", "esc stop", absent=("Ready for review", "Thinking…", "package main\n```"))
         assert "package main" in (screens / "03-open-fence.ansi").read_text(), "syntax colors inside open fence"
         close_fence.set()
-        screen("03-burst", "package main", "Ready for review", "esc stop")
+        screen("03-burst", "```go\npackage main\n```", "Ready for review", "esc stop")
         assert "package main" not in (screens / "03-burst.ansi").read_text(), "missing syntax colors after closing fence"
         send("/set nowordwrap")
         screen("03-plain", "**Ready for review**", "Message Ollama", "esc stop")
@@ -534,9 +542,9 @@ def run(server, root, binary, screens, compaction_only):
         screen("03-paged", "Change 215", "esc stop")
         tm("send-keys", "PageDown")
         tm("send-keys", "C-Home")
-        screen("03-top", "before replying", "Change 000", "esc stop")
+        screen("03-top", "before replying\n\nChange 000", "esc stop")
         styled = (screens / "03-top.ansi").read_text()
-        assert re.search(r"before replying(?:\x1b\[0m\n|\n\x1b\[0m)Change 000", styled), styled
+        assert re.search(r"before replying(?:\x1b\[0m\n|\n\x1b\[0m)\nChange 000", styled), styled
         tm("send-keys", "C-End")
         screen("03-tail", "Ready for review", "esc stop")
         tm("send-keys", "C-o")
@@ -685,7 +693,8 @@ def run(server, root, binary, screens, compaction_only):
         tm("send-keys", "C-o")
         screen("45-no-tools", "No tool output yet", "│ keep my draft", absent=("REASONING-0",))
         tm("send-keys", "C-Home")
-        screen("45-head", "REASONING-0 paused on server\nanswer row 000", "No tool output yet", "│ keep my draft")
+        transition = "REASONING-0 paused on server\n\nanswer row 000"
+        screen("45-head", transition, "No tool output yet", "│ keep my draft")
         tm("send-keys", "C-End")
         screen("45-return", "answer row 069", "│ keep my draft", absent=("REASONING-0",))
         finish_viewport.set()
@@ -703,6 +712,7 @@ def run(server, root, binary, screens, compaction_only):
         resized("45-multiline-exit", 96, "shift+tab permissions", "│ last line")
         history = tm("capture-pane", "-p", "-S", "-")
         assert history.count("Set permissions or choose a reviewer") == 1, history[-4000:]
+        assert history.count(transition) == 1, history[-4000:]
         assert re.findall(r"answer row (\d{3})", history) == [f"{n:03d}" for n in range(70)]
         tm("send-keys", "C-u")
         send("/reviewer ask")
@@ -947,14 +957,15 @@ def run(server, root, binary, screens, compaction_only):
         tm("resize-window", "-x", "64", "-y", "26")
         resized("51-copy-ready", 64, "1M")
         send("Check copying")
-        screen("51-copy-streaming", "Copy complete", "esc stop")
-        tm("send-keys", "-l", "keep this draft")
-        screen("51-copy-draft", "│ keep this draft", "esc stop")
+        wrapped = COPY_PROSE.replace(" and project-level", " and\nproject-level")
+        screen("51-copy-streaming", wrapped, "Copy complete", "esc stop")
+        tm("send-keys", "-l", "keep this draft\x1b[27;2;13~second line")
+        screen("51-copy-draft", "│ keep this draft", "│ second line", "esc stop")
         finish_copy.set()
-        screen("51-copy-done", "Copy complete", "│ keep this draft", "shift+tab permissions")
+        screen("51-copy-done", wrapped, "Copy complete", "│ keep this draft", "│ second line", "shift+tab permissions")
         # -J joins terminal soft wraps but preserves application-inserted newlines.
         joined = tm("capture-pane", "-pJ", "-S", "-")
-        expected = f"{COPY_PROSE}\n\n{COPY_CODE}\n\n{COPY_COMMAND}\n\nCopy complete"
+        expected = f"{wrapped}\n\n```go\n{COPY_CODE}\n```\n\n```\n{COPY_COMMAND}\n```\n\nCopy complete"
         assert joined.count(expected) == 1, joined
         tm("resize-window", "-x", "96", "-y", "26")
         resized("51-copy-resized", 96, "Copy complete", "│ keep this draft")
@@ -1028,6 +1039,8 @@ def run(server, root, binary, screens, compaction_only):
         resized("54-ready", 124, "writer:cloud")
         send("Inspect the active request")
         screen("54-live", "Checking the project.", "esc stop")
+        send("/think show")
+        screen("54-thinking-locked", "Thinking hidden by --hidethinking", "esc stop", absent=("PRIVATE-REASONING",))
         (project / "AGENTS.md").write_text("Updated after the request started.")
         send("/system off")
         screen("54-toggle-blocked", "│ /system off", "after this response", "esc stop")
@@ -1173,6 +1186,46 @@ def run(server, root, binary, screens, compaction_only):
         screen("58-picker", "Select model to run", "editor", editor=False)
         send("editor")
         screen("58-selected", "editor", "shift+tab permissions")
+
+        # Recent tmux can exercise the terminal mode negotiation as well as the key decoder.
+        extended_keys = tm("show-options", "-sqv", "extended-keys-format").strip()
+        if extended_keys:
+            tm("set-option", "-s", "extended-keys", "on")
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--yolo"]))
+        screen("59-full", "·  full", "shift+tab permissions")
+        for name in ("01-full", "02-live-full", "59-full"):
+            footer = next(line for line in (screens / (name + ".ansi")).read_text().splitlines() if "·  full" in line)
+            color = re.search(r"\x1b\[38;2;(\d+);(\d+);(\d+)m", footer)
+            assert color, footer
+            red, green, blue = map(int, color.groups())
+            assert red > green > blue, f"expected an amber Full indicator: {footer!r}"
+        tm("send-keys", "-l", "First line")
+        if extended_keys:
+            tm("send-keys", "S-Enter")
+        else:
+            tm("send-keys", "-l", "\x1b[13;2u")
+        tm("send-keys", "-l", "Second line")
+        screen("59-newline", "│ First line", "│ Second line", "shift+tab permissions", absent=("Finished First",))
+        tm("send-keys", "Enter")
+        screen("59-submit", "Finished First line\nSecond line", "Message Ollama", "shift+tab permissions")
+        assert "First line" not in server.efforts and server.efforts["First line\nSecond line"] is THINK_OMITTED
+
+        for theme, colors in (("light", "0;15"), ("dark", "15;0")):
+            name = "60-" + theme
+            tm("new-window", "-c", str(project), shlex.join(["env", "COLORFGBG=" + colors, *agent_run, MODEL]))
+            tm("resize-window", "-x", "116", "-y", "22")
+            resized(name + "-ready", 116, "shift+tab permissions")
+            send("Show the test command")
+            screen(name, "Run go test from the repo root.", f"```sh\n{SHELL_COMMAND}\n```", "Done.", "shift+tab permissions")
+            tm("send-keys", "PageUp")
+            screen(name + "-history", "Run go test", "```sh", SHELL_COMMAND, "ctrl+o tools", editor=False)
+            for view in (name, name + "-history"):
+                capture = (screens / (view + ".ansi")).read_text()
+                foregrounds = {word: tuple(map(int, (r, g, b))) for r, g, b, word in
+                               re.findall(r"\x1b\[38;2;(\d+);(\d+);(\d+)m([^\x1b\n]+)", capture)}
+                accents = {foregrounds[key] for key in ("go test", "go", '"TestChat"')}
+                assert len(accents) == 3, (view, foregrounds)
+                assert all((sum(rgb) > 3 * 128) == (theme == "dark") for rgb in accents), (view, accents)
     finally:
         finish_verify.set()
         cancel_verify.set()

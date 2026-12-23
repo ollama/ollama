@@ -20,7 +20,7 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-const hotkeys = "Shift+Tab  Cycle permissions     Ctrl+R  Switch model\nCtrl+J     New line              Ctrl+O  Tool output and approvals\nPgUp       View history          @       Complete a file path\nCtrl+T     Open editor           Ctrl+G  Open diff viewer\n↑ ↓        Prompt history        Tab     Complete a command\nEsc        Stop generation       Ctrl+D twice  Exit"
+const hotkeys = "Shift+Tab  Cycle permissions     Ctrl+R  Switch model\nShift+Enter / Ctrl+J  New line   Ctrl+O  Tool output and approvals\nPgUp       View history          @       Complete a file path\nCtrl+T     Open editor           Ctrl+G  Open diff viewer\n↑ ↓        Prompt history        Tab     Complete a command\nEsc        Stop generation       Ctrl+D twice  Exit"
 
 func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.EventSink, human agent.ApprovalPrompter) (reply chatui.Reply, err error) {
 	defer func() { reply.State = t.state() }()

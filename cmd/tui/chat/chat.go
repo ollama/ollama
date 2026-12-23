@@ -113,7 +113,13 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 		m.state.InitialSuggestion = nil
 	}
 	m.loadTranscript(initial)
-	_, err := tea.NewProgram(m, tea.WithOutput(&inlineOutput{File: os.Stdout}), tea.WithContext(ctx), tea.WithoutSignalHandler()).Run()
+	output := &inlineOutput{File: os.Stdout}
+	opts := []tea.ProgramOption{tea.WithContext(ctx), tea.WithoutSignalHandler(), tea.WithOutput(output)}
+	if interactiveTerminal() {
+		output.kitty = kittyTerminal()
+		opts = append(opts, tea.WithInput(&keyInput{File: os.Stdin, kitty: output.kitty}))
+	}
+	_, err := tea.NewProgram(m, opts...).Run()
 	return err
 }
 
