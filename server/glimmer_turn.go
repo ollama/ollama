@@ -62,13 +62,15 @@ func prepareGlimmerChat(c *gin.Context, m *Model, req *api.ChatRequest) (*glimme
 		}
 		p.renderer = renderer
 	}
-	show := req.Think == nil || req.Think.Bool()
+	// Resolve visibility without rewriting the generation effort. Only 1.0
+	// declares "none" as disabled; 1.5 falls back to its default effort.
+	visibility := req.Think
 	if w, isChat := c.Writer.(*middleware.ChatWriter); isChat {
-		show = w.PrepareGlimmer(req, p.renderer)
+		visibility = &api.ThinkValue{Value: w.PrepareGlimmer(req, p.renderer)}
+	} else if p.renderer != nil && req.Think.IsString() {
+		visibility = renderers.ResolveThinking(req.Think, p.renderer.Thinking())
 	}
-	// Do not rewrite generation effort when hiding reasoning. Render the
-	// requested effort, but pass only the visibility decision to the parser.
-	p.Init(req.Tools, &req.Messages[len(req.Messages)-1], &api.ThinkValue{Value: show})
+	p.Init(req.Tools, &req.Messages[len(req.Messages)-1], visibility)
 	if err := p.PrepareTools(); err != nil {
 		glimmerAdmissionError(c, http.StatusBadRequest, "invalid_tool_schema", err.Error())
 		return nil, false

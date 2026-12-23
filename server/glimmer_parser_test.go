@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -63,6 +64,64 @@ func TestChatGlimmerResponseMode(t *testing.T) {
 				t.Fatalf("content=%q thinking=%q error=%q done=%t", content.String(), thought.String(), failure, done)
 			}
 		})
+	}
+}
+
+func TestChatGlimmerThinkingVisibility(t *testing.T) {
+	const modelName = "sample-visibility"
+	const raw = " to=self<\x7cmessage\x7c>draft<\x7ceom\x7c><\x7cstart\x7c>assistant to=user<\x7cmessage\x7c>answer"
+	for _, tt := range []struct {
+		renderer string
+		think    any
+		thought  string
+		strength string
+	}{
+		{"glimmer", nil, "draft", "high"},
+		{"glimmer", false, "", "high"},
+		{"glimmer", "none", "", "high"},
+		{"glimmer", "low", "draft", "low"},
+		{"glimmer-1.5", nil, "draft", "512"},
+		{"glimmer-1.5", false, "", "512"},
+		// 1.5 doesn't advertise "none" as off. Unknown names use its default.
+		{"glimmer-1.5", "none", "draft", "512"},
+		{"glimmer-1.5", "low", "draft", "8"},
+		{"glimmer-1.5", "xhigh", "draft", "512"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/think=%v/stream=%t", tt.renderer, tt.think, stream), func(t *testing.T) {
+				s, mock := newGlimmerChatServer(t, modelName, tt.renderer)
+				mock.CompletionResponse = llm.CompletionResponse{Content: raw, Done: true, DoneReason: llm.DoneReasonStop}
+				req := api.ChatRequest{Model: modelName, Messages: []api.Message{{Role: "user", Content: "Hello"}}, Stream: &stream}
+				if tt.think != nil {
+					req.Think = &api.ThinkValue{Value: tt.think}
+				}
+				w := createRequest(t, s.ChatHandler, req)
+				if w.Code != http.StatusOK {
+					t.Fatal(w.Code, w.Body.String())
+				}
+				if prompt := mock.CompletionRequest.Prompt; !strings.Contains(prompt, "Reasoning strength: "+tt.strength+".") {
+					t.Fatalf("want strength %s in prompt %q", tt.strength, prompt)
+				}
+				var content, thought string
+				var done bool
+				dec := json.NewDecoder(w.Body)
+				for dec.More() {
+					var event api.ChatResponse
+					if err := dec.Decode(&event); err != nil {
+						t.Fatal(err)
+					}
+					if done {
+						t.Fatal("unexpected event after done")
+					}
+					content += event.Message.Content
+					thought += event.Message.Thinking
+					done = event.Done
+				}
+				if !done || content != "answer" || thought != tt.thought {
+					t.Fatalf("done=%t content=%q thinking=%q, want thinking=%q", done, content, thought, tt.thought)
+				}
+			})
+		}
 	}
 }
 
