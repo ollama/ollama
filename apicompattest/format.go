@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"strings"
 )
@@ -113,8 +114,13 @@ func canonicalJSON(raw string) (string, error) {
 		raw = "{}"
 	}
 	var value any
-	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
 		return "", err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return "", errors.New("expected a single JSON value")
 	}
 	encoded, err := json.Marshal(value)
 	return string(encoded), err
