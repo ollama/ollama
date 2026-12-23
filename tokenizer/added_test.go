@@ -25,7 +25,8 @@ func TestAddedTokenOptions(t *testing.T) {
 			{"id":13,"content":"<r>","single_word":false,"lstrip":false,"rstrip":true,"normalized":false,"special":true},
 			{"id":14,"content":"[ế]","single_word":false,"lstrip":true,"rstrip":true,"normalized":true,"special":false},
 			{"id":15,"content":"ab!","single_word":true,"lstrip":false,"rstrip":false,"normalized":false,"special":false},
-			{"id":16,"content":"bx","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false}
+			{"id":16,"content":"bx","single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":false},
+			{"id":17,"content":"ế","single_word":false,"lstrip":false,"rstrip":true,"normalized":true,"special":false}
 		]
 	}`)
 	tok, err := tokenizer.LoadFromBytes(data)
@@ -42,6 +43,7 @@ func TestAddedTokenOptions(t *testing.T) {
 		{"right strip", "x <r> \n\u2003 x", []int32{2, 3, 13, 2}},
 		{"adjacent strips", "<r>  <l>", []int32{13, 12}},
 		{"normalized strips", "x   [ê\u0301]\t x", []int32{2, 14, 2}},
+		{"composed strip", "x ê\u0301  x", []int32{2, 3, 17, 2}},
 	}
 	var ref []referenceEncoding
 	if os.Getenv("VERIFY_TOKENIZERS") != "" {
@@ -67,7 +69,11 @@ func TestAddedTokenOptions(t *testing.T) {
 	for _, tc := range []struct {
 		text string
 		want []int32
-	}{{"<r>  x x", []int32{13, 2, 3, 2}}, {"<l>xxxxx\n", []int32{12, 2, 2, 2, 2, 2}}} {
+	}{
+		{"<r>  x x", []int32{13, 2, 3, 2}},
+		{"<l>xxxxx\n", []int32{12, 2, 2, 2, 2, 2}},
+		{"ê\u0301  x x", []int32{17, 2, 3, 2}},
+	} {
 		for range 2 {
 			if got := tok.Encode(strings.Repeat(tc.text, 1024)+"<l>", false); !slices.Equal(got[:len(got)-1], slices.Repeat(tc.want, 1024)) {
 				t.Errorf("large input changed stripping in %q", tc.text)

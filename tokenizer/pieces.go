@@ -5,7 +5,6 @@ import (
 	"hash/maphash"
 	"math/bits"
 	"math/rand/v2"
-	"strings"
 	"sync/atomic"
 	"unicode/utf8"
 )
@@ -62,12 +61,11 @@ func newPieceTables() *pieceTables {
 }
 
 type pieceCache struct {
-	pattern     wordPattern
-	whiteTokens bool   // some added tokens contain whitespace, where text is cut
-	pairs       *pairs // characters that tokens have together, without a pattern
-	joins       *joins // nil if words are never cut
-	tables      atomic.Pointer[pieceTables]
-	seed        maphash.Seed
+	pattern wordPattern
+	pairs   *pairs // characters that tokens have together, without a pattern
+	joins   *joins // nil if words are never cut
+	tables  atomic.Pointer[pieceTables]
+	seed    maphash.Seed
 }
 
 // preparePieces sets up the cache if the masks cover every stage of the
@@ -95,9 +93,6 @@ func (t *Tokenizer) preparePieces() {
 		return
 	}
 	pc := &pieceCache{pattern: pattern, seed: maphash.MakeSeed()}
-	for s := range t.specialTokens {
-		pc.whiteTokens = pc.whiteTokens || strings.ContainsAny(s, " \t\n")
-	}
 	pc.tables.Store(newPieceTables())
 	t.pieces = pc
 	if pattern == 0 {
@@ -304,11 +299,11 @@ func (t *Tokenizer) cut(s string, i, limit int) int {
 		prev, _ := utf8.DecodeLastRuneInString(s[:i])
 		next, _ := utf8.DecodeRuneInString(s[i:])
 		if a == '\n' && pattern != gpt2Words {
-			// A slash can extend punctuation, and an added token can strip.
-			if b == '/' || properties(next)&isSpace != 0 || t.stripBefore[b] {
+			// A slash can extend punctuation.
+			if b == '/' || properties(next)&isSpace != 0 {
 				continue
 			}
-		} else if properties(prev)&isSpace != 0 || a < ' ' || a == 127 || t.stripAfter[a] {
+		} else if properties(prev)&isSpace != 0 || a < ' ' || a == 127 {
 			continue
 		}
 		if pattern == 0 {
@@ -323,10 +318,11 @@ func (t *Tokenizer) cut(s string, i, limit int) int {
 	return -1
 }
 
-// Plain text can be cut before its added tokens are found. Markup and
-// literal text have to be told apart first.
+// Plain text can be cut before its added tokens are found, unless they
+// contain or strip whitespace. Markup and literal text have to be told apart
+// first.
 func (p *parallelEncode) splitInput(input encodeInput, n int) bool {
-	p.raw = !input.literal && input.segments == nil && !p.tok.pieces.whiteTokens
+	p.raw = !input.literal && input.segments == nil && !p.tok.specialTokenMatcher.spaces && !p.tok.normalizedTokenMatcher.spaces
 	if p.raw {
 		return p.splitText(input.text, n)
 	}

@@ -13,6 +13,7 @@ type addedTokenMatcher struct {
 	first  *[256]*addedTokenNode
 	starts string
 	second [256]bool // possible second bytes across all added tokens
+	spaces bool      // some token contains or strips whitespace
 }
 
 type addedTokenNode struct {
@@ -45,6 +46,7 @@ func (m *addedTokenMatcher) add(pattern, token string, options addedTokenOptions
 	if len(pattern) > 1 {
 		m.second[pattern[1]] = true
 	}
+	m.spaces = m.spaces || options.LStrip || options.RStrip || strings.ContainsAny(pattern, " \t\n")
 	node := m.first[pattern[0]]
 	for i := 1; i < len(pattern); i++ {
 		b := pattern[i]

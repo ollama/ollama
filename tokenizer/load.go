@@ -205,13 +205,6 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 				matcher, pattern = &t.normalizedTokenMatcher, t.normalize(pattern)
 			}
 			matcher.add(pattern, tok.Content, tok.addedTokenOptions)
-			// A worker must see the whitespace that a token strips.
-			if tok.RStrip {
-				t.stripAfter[pattern[len(pattern)-1]] = true
-			}
-			if tok.LStrip {
-				t.stripBefore[pattern[0]] = true
-			}
 		}
 	}
 
