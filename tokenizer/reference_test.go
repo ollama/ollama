@@ -504,6 +504,8 @@ func TestTokenizerReference(t *testing.T) {
 			{"repeated special token", "<|begin_of_text|>x<|begin_of_text|>", []int32{200000, 100, 200000}},
 		}},
 		{model: "mistral-5-nano"},
+		{model: "flint"},
+		{model: "lfm3"},
 		{model: "deepseek-v4.1-flash", cases: []tokenizerReferenceCase{
 			{name: "isolated numbers and CJK", input: "abc1234567一龥龦\u3040かなカナ\u30ffabc١٢٣Ⅳ½"},
 			{name: "punctuation and gaps", input: "!ABCé ++word ?foo中\r\n\x00\x00𝛂\u200d👩‍💻"},
@@ -526,6 +528,7 @@ func TestTokenizerReference(t *testing.T) {
 				modelCases = append(modelCases, addedTokenCase(t, data))
 				modelCases = append(modelCases, liveReferenceCases()...)
 				reference = referenceEncodings(t, data, modelCases)
+				t.Run("random vocabularies", func(t *testing.T) { checkRandomVocabularies(t, data) })
 			}
 			for i, tc := range modelCases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -541,6 +544,69 @@ func TestTokenizerReference(t *testing.T) {
 		})
 	}
 }
+
+// Keep a model's rules, but train small vocabularies on random text and add
+// random tokens. That reaches settings that none of these models use.
+func checkRandomVocabularies(t *testing.T, data []byte) {
+	t.Helper()
+	var refs []struct {
+		Tokenizer string    `json:"tokenizer"`
+		Texts     []string  `json:"texts"`
+		IDs       [][]int32 `json:"ids"`
+	}
+	runReference(t, data, randomVocabulariesScript, 200, &refs)
+	if len(refs) != 200 {
+		t.Fatalf("Python returned %d vocabularies, want 200", len(refs))
+	}
+	for i, ref := range refs {
+		tok, err := tokenizer.LoadFromBytes([]byte(ref.Tokenizer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j, text := range ref.Texts {
+			if got := tok.Encode(text, false); !slices.Equal(got, ref.IDs[j]) {
+				compareReference(t, "token", got, ref.IDs[j])
+				t.Fatalf("vocabulary %d, text %.200q\n%s", i, text, ref.Tokenizer)
+			}
+		}
+	}
+}
+
+const randomVocabulariesScript = `
+import json, random, re, sys
+from tokenizers import AddedToken, Tokenizer, pre_tokenizers, trainers
+
+published = json.load(open(sys.argv[1]))
+fallback = [t for t in published["model"]["vocab"] if re.fullmatch("<0x..>", t)]
+published["model"].update(vocab={}, merges=[], unk_token=None)
+published.update(added_tokens=[], post_processor=None, padding=None, truncation=None)
+rng = random.Random(1)
+letters = ["a", "b", "aB", "HTTP", "e\u0301", "\u00ea\u0301", "\u1ebf", "\u0301", "При", "中", "文", "か\u3099", "한",
+           "1", "1234", "½", "'s", "'", "!", ".", "/", "<", ">", "|", "。", "😀", "\0"]
+spaces = [" "] * 6 + ["  ", "\n", "\n\n", "\r\n", "\t", "\u00a0", "\u3000", "\n    "]
+
+def text(n, words):
+    return "".join(rng.choice(spaces if rng.random() < 0.3 else words) for _ in range(n))
+
+cases = []
+for i in range(json.load(sys.stdin)):
+    words = rng.sample(letters, 12)
+    tok = Tokenizer.from_str(json.dumps(published))
+    alphabet = [] if fallback else pre_tokenizers.ByteLevel.alphabet()
+    tok.train_from_iterator([text(300, words)], trainers.BpeTrainer(
+        vocab_size=rng.choice([300, 340, 400]), initial_alphabet=alphabet, special_tokens=fallback, show_progress=False))
+    # Tokens can have spaces, but not at their ends. Hugging Face crashes when
+    # stripping reaches another token.
+    added = [rng.choice(words) + rng.choice(["", " ", *words]) + rng.choice(words) for _ in range(i % 4)]
+    options = ("single_word", "lstrip", "rstrip", "normalized")
+    tok.add_tokens([AddedToken(t, special=rng.random() < 0.5, **{o: rng.random() < 0.4 for o in options}) for t in added])
+    # A token that was added twice can match differently until it is saved.
+    tok = Tokenizer.from_str(tok.to_str())
+    texts = [text(n, words + added * 3) for n in (1, 5, 40, 200, 3000)]
+    ids = [e.ids for e in tok.encode_batch(texts, add_special_tokens=False)]
+    cases.append({"tokenizer": tok.to_str(), "texts": texts, "ids": ids})
+print(json.dumps(cases))
+`
 
 func addedTokenCase(t *testing.T, data []byte) tokenizerReferenceCase {
 	t.Helper()
