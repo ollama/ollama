@@ -273,7 +273,7 @@ func NewError(code int, message string) ErrorResponse {
 const ContextLengthExceededCode = "context_length_exceeded"
 
 var contextLengthMessages = []*regexp.Regexp{
-	regexp.MustCompile(`^The prompt is too long: [0-9]+, model maximum context length: [0-9]+(?: \(ref: [^()]+\))?$`),
+	regexp.MustCompile(`^The prompt is too long: [0-9]+, model maximum context length: [0-9]+(?: \(ref: .+\))?$`),
 	regexp.MustCompile(`^request \([0-9]+ tokens\) exceeds the available context size \([0-9]+ tokens\), try increasing it$`),
 	regexp.MustCompile(`^(?:molmo3: )?input length \([0-9]+ tokens\) exceeds the model's maximum context length \([0-9]+ tokens\)$`),
 }

@@ -50,7 +50,7 @@ func TestCloudResponsesWebSearchContextLengthError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())
 	const start = "The prompt is too long: "
-	const detail = "301, model maximum context length: 300 (ref: fixture)"
+	const detail = "301, model maximum context length: 300 (ref: client(request-1))"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/chat" {
 			t.Errorf("upstream path = %q, want /api/chat", r.URL.Path)
