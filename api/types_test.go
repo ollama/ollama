@@ -1358,3 +1358,10 @@ func FuzzToolCallFunctionArgumentsReplay(f *testing.F) {
 		assert.Equal(t, string(wire), replay.String())
 	})
 }
+
+func TestDefaultOptionsDraftNumPredict(t *testing.T) {
+	t.Setenv("OLLAMA_DRAFT_NUM_PREDICT", "2")
+
+	opts := DefaultOptions()
+	assert.Equal(t, 2, opts.DraftNumPredict)
+}
