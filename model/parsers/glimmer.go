@@ -45,6 +45,7 @@ type GlimmerParser struct {
 	renderer     string
 	state        glimmerParserState
 	buffer       strings.Builder
+	read         int // how much of buffer has been used
 	recipient    string
 	tools        map[string]api.Tool
 	callIndex    int
@@ -88,6 +89,7 @@ func (p *GlimmerParser) PreservedTokens() []string {
 func (p *GlimmerParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.state = glimmerParserHeader
 	p.buffer.Reset()
+	p.read = 0
 	p.recipient = ""
 	p.tools = glimmerToolsByName(tools)
 	p.callIndex = 0
@@ -145,6 +147,13 @@ func (p *GlimmerParser) Add(s string, done bool) (content string, thinking strin
 		}
 	}
 
+	// Drop used text once per chunk. A chunk can release many held messages.
+	if p.read > 0 {
+		rest := p.buffer.String()[p.read:]
+		p.buffer.Reset()
+		p.buffer.WriteString(rest)
+		p.read = 0
+	}
 	return contentSB.String(), thinkingSB.String(), calls, nil
 }
 
@@ -179,11 +188,10 @@ func (p *GlimmerParser) writeContent(out *strings.Builder, body string) {
 }
 
 func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string) {
-	acc := p.buffer.String()
+	acc := p.buffer.String()[p.read:]
 	if strings.HasPrefix(acc, glimmerAssistantHeaderPrefix) {
 		acc = acc[len(glimmerAssistantHeaderPrefix):]
-		p.buffer.Reset()
-		p.buffer.WriteString(acc)
+		p.read += len(glimmerAssistantHeaderPrefix)
 	} else if strings.HasPrefix(glimmerAssistantHeaderPrefix, acc) && strings.HasPrefix(acc, "<") && !done {
 		return false, ""
 	}
@@ -193,13 +201,12 @@ func (p *GlimmerParser) consumeHeader(done bool) (progress bool, fallback string
 		if !done {
 			return false, ""
 		}
-		p.buffer.Reset()
+		p.read += len(acc)
 		return acc != "", acc
 	}
 
 	header := strings.TrimSpace(acc[:idx])
-	p.buffer.Reset()
-	p.buffer.WriteString(acc[idx+len(glimmerMessageTag):])
+	p.read += idx + len(glimmerMessageTag)
 	recipient, addressed := strings.CutPrefix(header, "to=")
 	p.recipient = strings.TrimSpace(recipient)
 	p.trimContent = p.recipient == "commentary"
@@ -230,7 +237,7 @@ func (p *GlimmerParser) isCommentaryRecipient(recipient string) bool {
 }
 
 func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, complete bool) {
-	acc := p.buffer.String()
+	acc := p.buffer.String()[p.read:]
 	if p.scan.call && !glimmerMayBeATEM(acc, done) {
 		// This is prose, unless a declared tool is waiting for its arguments.
 		p.scan.call = false
@@ -256,8 +263,7 @@ func (p *GlimmerParser) consumeBody(done bool) (progress bool, body string, comp
 	case p.held || end == 0 || p.awaitsOpener(acc):
 		return false, "", false
 	}
-	p.buffer.Reset()
-	p.buffer.WriteString(acc[next:])
+	p.read += next
 	p.scan.pos = 0
 	return complete || end > 0, acc[:end], complete
 }
