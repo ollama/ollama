@@ -1,9 +1,11 @@
 package mlxrunner
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/mlxrunner/model"
 )
 
 func testManifest(tensorSizes ...int64) *manifest.Manifest {
@@ -386,6 +388,40 @@ func TestPredictMemoryWithoutCaches(t *testing.T) {
 	}
 	if want := (MemoryEstimate{Weights: 300, NumCtx: 4096}); got != want {
 		t.Errorf("predictMemory = %+v, want %+v", got, want)
+	}
+}
+
+func TestPredictMemoryWithoutPrefixCache(t *testing.T) {
+	// A Qwen 3.5 decision checkpoint has the generative model's layers but
+	// loads as a scorer, which the runner gives no prefix cache. The cache
+	// terms match the generative model's; only the paging budget goes.
+	config := strings.Replace(qwen3_5Config, "Qwen3_5ForConditionalGeneration", "Qwen3_5Model", 1)
+
+	generative, err := predictMemory(testManifest(1), []byte(qwen3_5Config), 32768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generative.PrefixCache != uint64(maxPagedOutBytes) {
+		t.Fatalf("generative PrefixCache = %d, want %d", generative.PrefixCache, maxPagedOutBytes)
+	}
+
+	got, err := predictMemory(testManifest(1), []byte(config), 32768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := generative
+	want.PrefixCache = 0
+	if got != want {
+		t.Errorf("predictMemory = %+v, want %+v", got, want)
+	}
+}
+
+func TestPrefixCachelessArchitecturesAreRegistered(t *testing.T) {
+	// A renamed architecture would silently get the budget back.
+	for _, arch := range prefixCachelessArchitectures {
+		if !model.SupportsArchitecture(arch) {
+			t.Errorf("%s is not a registered architecture", arch)
+		}
 	}
 }
 

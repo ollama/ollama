@@ -3,6 +3,7 @@ package mlxrunner
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/manifest"
@@ -122,6 +123,24 @@ type kvConfig struct {
 	} `json:"dsa"`
 }
 
+// prefixCachelessArchitectures names the architectures Load gives no prefix
+// cache: decision models (model.Scorer) and embedding models return before
+// newPrefixCache, so nothing of theirs is ever paged out. An architecture
+// missing from this list is booked a budget it does not use, which costs
+// room and nothing else.
+var prefixCachelessArchitectures = []string{
+	"AutoTrustDecision",
+	"Clef2ForDecision",
+	"ClefForDecision",
+	"D1Model",
+	"EmbeddingGemma2Model",
+	"KevForDecision",
+	"LayaForDecision",
+	"NemotronForDecision",
+	"Qwen3_5Model",
+	"StrandsDeciderForDecision",
+}
+
 type layerKind int
 
 const (
@@ -179,12 +198,28 @@ func predictMemory(m *manifest.Manifest, configData []byte, numCtx int) (MemoryE
 	}
 
 	// Paged-out prefix snapshots are copies of cache state, so a model
-	// without caches has nothing to page out.
-	if estimate.KVCache+estimate.Recurrent > 0 {
+	// without caches has nothing to page out, and neither has one the
+	// runner loads without a prefix cache. The cache terms stay for those:
+	// a decision model may still build caches while it scores a row.
+	if estimate.KVCache+estimate.Recurrent > 0 && !loadsWithoutPrefixCache(configData) {
 		estimate.PrefixCache = uint64(maxPagedOutBytes)
 	}
 
 	return estimate, nil
+}
+
+// loadsWithoutPrefixCache reports whether config.json names an architecture
+// the runner serves without a prefix cache. The architecture is read the way
+// model.New reads it: the first entry of the top-level list.
+func loadsWithoutPrefixCache(configData []byte) bool {
+	var cfg struct {
+		Architectures []string `json:"architectures"`
+	}
+	if err := json.Unmarshal(configData, &cfg); err != nil || len(cfg.Architectures) == 0 {
+		return false
+	}
+
+	return slices.Contains(prefixCachelessArchitectures, cfg.Architectures[0])
 }
 
 // parseKVConfig reads the text model's fields. Multimodal checkpoints nest
