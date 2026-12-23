@@ -521,6 +521,9 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		params = append(params, "-np", "16", "--kv-unified", "--cache-ram", "0")
 	} else {
 		params = append(params, "-np", strconv.Itoa(launch.numParallel))
+		params = appendCacheRamArgs(params, launch.opts.CacheRAM)
+		params = appendCacheIdleSlotsArgs(params, launch.opts.CacheIdleSlots)
+		params = appendCorsOriginsArgs(params, launch.opts.CorsOrigins)
 	}
 	params = appendLlamaServerLogArgs(params)
 	params = appendJinjaArgs(params, launch.config)
@@ -742,6 +745,36 @@ func appendBatchArgs(params []string, opts api.Options, embedding bool, numParal
 
 	if opts.NumBatch > 0 {
 		params = append(params, "-b", strconv.Itoa(opts.NumBatch), "-ub", strconv.Itoa(opts.NumBatch))
+	}
+	return params
+}
+
+// appendCacheRamArgs adds --cache-ram to llama-server when a positive cache
+// RAM value is configured. A zero value omits the flag and lets llama-server
+// use its own default.
+func appendCacheRamArgs(params []string, cacheRAM int) []string {
+	if cacheRAM > 0 {
+		params = append(params, "--cache-ram", strconv.Itoa(cacheRAM))
+	}
+	return params
+}
+
+// appendCacheIdleSlotsArgs adds --cache-idle-slots to llama-server when a
+// positive idle-slot count is configured. A zero or negative value omits the
+// flag and lets llama-server use its own default.
+func appendCacheIdleSlotsArgs(params []string, cacheIdleSlots int) []string {
+	if cacheIdleSlots > 0 {
+		params = append(params, "--cache-idle-slots", strconv.Itoa(cacheIdleSlots))
+	}
+	return params
+}
+
+// appendCorsOriginsArgs adds --cors-origin to llama-server for each configured
+// origin. When no origins are configured the flag is omitted and llama-server
+// uses its own default (all origins allowed).
+func appendCorsOriginsArgs(params []string, corsOrigins []string) []string {
+	for _, origin := range corsOrigins {
+		params = append(params, "--cors-origin", origin)
 	}
 	return params
 }

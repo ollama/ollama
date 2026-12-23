@@ -738,7 +738,10 @@ type Runner struct {
 	MainGPU         *int  `json:"main_gpu,omitempty"`
 	UseMMap         *bool `json:"use_mmap,omitempty"`
 	NumThread       int   `json:"num_thread,omitempty"`
-	DraftNumPredict int   `json:"draft_num_predict,omitempty"`
+	DraftNumPredict int      `json:"draft_num_predict,omitempty"`
+	CacheRAM        int      `json:"cache_ram,omitempty"`
+	CacheIdleSlots  int      `json:"cache_idle_slots,omitempty"`
+	CorsOrigins     []string `json:"cors_origins,omitempty"`
 }
 
 // SystemOneRequest is the request passed to [Client.SystemOne]. It asks a

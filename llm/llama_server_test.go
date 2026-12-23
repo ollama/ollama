@@ -2133,6 +2133,110 @@ func TestAppendBatchArgs(t *testing.T) {
 	}
 }
 
+func TestAppendCacheRamArgs(t *testing.T) {
+	tests := []struct {
+		name       string
+		cacheRAM   int
+		want       []string
+	}{
+		{
+			name:    "positive cache RAM passes flag",
+			cacheRAM: 4096,
+			want:    []string{"--cache-ram", "4096"},
+		},
+		{
+			name:    "zero omits flag",
+			cacheRAM: 0,
+			want:    nil,
+		},
+		{
+			name:    "negative omits flag",
+			cacheRAM: -1,
+			want:    nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := appendCacheRamArgs(nil, tt.cacheRAM)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendCacheRamArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAppendCacheIdleSlotsArgs(t *testing.T) {
+	tests := []struct {
+		name           string
+		cacheIdleSlots int
+		want           []string
+	}{
+		{
+			name:           "zero omits flag",
+			cacheIdleSlots: 0,
+			want:           nil,
+		},
+		{
+			name:           "positive idle slots passes flag",
+			cacheIdleSlots: 4,
+			want:           []string{"--cache-idle-slots", "4"},
+		},
+		{
+			name:           "negative omits flag",
+			cacheIdleSlots: -1,
+			want:           nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := appendCacheIdleSlotsArgs(nil, tt.cacheIdleSlots)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendCacheIdleSlotsArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAppendCorsOriginsArgs(t *testing.T) {
+	tests := []struct {
+		name         string
+		corsOrigins  []string
+		want         []string
+	}{
+		{
+			name:        "no origins omits flag",
+			corsOrigins: nil,
+			want:        nil,
+		},
+		{
+			name:        "empty origins omits flag",
+			corsOrigins: []string{},
+			want:        nil,
+		},
+		{
+			name:         "single origin passes flag",
+			corsOrigins:  []string{"localhost"},
+			want:         []string{"--cors-origin", "localhost"},
+		},
+		{
+			name:         "multiple origins pass multiple flags",
+			corsOrigins:  []string{"localhost", "example.com"},
+			want:         []string{"--cors-origin", "localhost", "--cors-origin", "example.com"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := appendCorsOriginsArgs(nil, tt.corsOrigins)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendCorsOriginsArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendFlashAttentionArgs(t *testing.T) {
 	supportedGPU := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, DriverMajor: 13, ComputeMajor: 8, ComputeMinor: 9}}
 	oldGPU := []ml.DeviceInfo{
