@@ -42,7 +42,8 @@ func TestIsCompactionContextLimit(t *testing.T) {
 		{"other invalid request", 400, `{"error":{"message":"invalid tool schema","code":"invalid_request_error"}}`, false},
 		{"untrusted embedded phrase", 400, `{"error":{"message":"Invalid input contains: The prompt is too long: 100, model maximum context length: 90"}}`, false},
 		{"untrusted local phrase", 400, `{"error":{"message":"Invalid input contains: request (887 tokens) exceeds the available context size (300 tokens), try increasing it"}}`, false},
-		{"missing counts", 400, `{"error":{"message":"The prompt is too long: unknown, model maximum context length: unknown"}}`, false},
+		{"unknown counts", 400, `{"error":{"message":"The prompt is too long: unknown, model maximum context length: unknown"}}`, true},
+		{"different prefix", 400, `{"error":{"message":"The prompt is too long for this field"}}`, false},
 		{"invalid JSON", 400, `upstream failed`, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

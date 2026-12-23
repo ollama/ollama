@@ -273,8 +273,6 @@ func NewError(code int, message string) ErrorResponse {
 const ContextLengthExceededCode = "context_length_exceeded"
 
 var contextLengthMessages = []*regexp.Regexp{
-	regexp.MustCompile(`^The prompt is too long: [0-9]+, model maximum context length: [0-9]+(?: \(ref: .+\))?$`),
-	regexp.MustCompile(`^prompt too long; exceeded max context length by (?:at least )?[0-9]+ tokens(?: \(ref: .+\))?$`),
 	regexp.MustCompile(`^request \([0-9]+ tokens\) exceeds the available context size \([0-9]+ tokens\), try increasing it$`),
 	regexp.MustCompile(`^(?:molmo3: )?input length \([0-9]+ tokens\) exceeds the model's maximum context length \([0-9]+ tokens\)$`),
 }
@@ -283,6 +281,9 @@ var contextLengthMessages = []*regexp.Regexp{
 func IsContextLengthError(status int, message string) bool {
 	if status != http.StatusBadRequest && status != http.StatusRequestEntityTooLarge {
 		return false
+	}
+	if strings.HasPrefix(message, "The prompt is too long: ") {
+		return true
 	}
 	if message == "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length" {
 		return true
