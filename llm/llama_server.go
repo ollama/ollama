@@ -2904,6 +2904,12 @@ type memoryParsingWriter struct {
 	// restates memory already counted, so the larger value is kept in
 	// place of the sum. The next model load or context clears it.
 	sharedCompute bool
+
+	// llama-server says when it loads a draft model from a file of its
+	// own. Those weights and that context's buffers are held beside the
+	// target's, so the model line that follows continues the pass where
+	// it would otherwise start a new one and replace the target's values.
+	draftLoad bool
 }
 
 type memoryBufferKey struct {
@@ -2928,14 +2934,20 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 // component so repeated fit/probe values can be replaced by the final load.
 var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
 
-// memoryLineRegex matches a buffer size line or, with no captures, the line
-// a draft context prints before its compute buffer lines when it allocates
-// in its parent's compute buffers (llama.cpp b13338 and later):
+// memoryLineRegex matches a buffer size line or one of two lines that say
+// how to count the buffer lines after it. A draft context prints the first
+// before its compute buffer lines when it allocates in its parent's compute
+// buffers (llama.cpp b13338 and later), and llama-server prints the second
+// before it loads a draft model from a file of its own:
 //
 //	sched_new: sharing the compute buffers of the parent context
+//	common_speculative_init_result: loading draft model '/path/to/draft.gguf'
 //
-// One regex finds both, so a write that holds many lines keeps their order.
-var memoryLineRegex = regexp.MustCompile(bufferSizeRegex.String() + `|sched_new:\s+sharing the compute buffers of the parent context`)
+// One regex finds all three, so a write that holds many lines keeps their
+// order. The two markers are its last two capture groups.
+var memoryLineRegex = regexp.MustCompile(bufferSizeRegex.String() +
+	`|(sched_new:\s+sharing the compute buffers of the parent context)` +
+	`|(common_speculative_init_result:\s+loading draft model)`)
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
@@ -3000,7 +3012,13 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 			}
 			for _, match := range memoryLineRegex.FindAllSubmatch(b, -1) {
 				if match[1] == nil {
-					w.sharedCompute = true
+					markers := match[len(match)-2:]
+					if markers[0] != nil {
+						w.sharedCompute = true
+					}
+					if markers[1] != nil {
+						w.draftLoad = true
+					}
 					continue
 				}
 				backendName := string(match[2])
@@ -3013,10 +3031,11 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 						backend:   backendName,
 						kind:      string(match[3]),
 					}
-					if key.kind == "model" && w.lastKind != "" && w.lastKind != "model" {
+					if key.kind == "model" && w.lastKind != "" && w.lastKind != "model" && !w.draftLoad {
 						w.pass++
 					}
 					w.lastKind = key.kind
+					w.draftLoad = false
 
 					// Weights, or the output buffer a context logs before its
 					// other buffers, mean what follows is a later context's.

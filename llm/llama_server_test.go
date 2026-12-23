@@ -3359,6 +3359,68 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 200 + 600 + 30 + 60 + 25,
 		},
 		{
+			// Captured from llama-server b13494 on Metal: Voxtral Mini 3B
+			// (q8_0 cache, 8192 context) with a copy of itself as a
+			// draft-simple draft model. The draft's weights and KV cache
+			// are held beside the target's, and it shares the target's
+			// compute buffers. Free GPU memory fell by 6046 MiB, and
+			// llama-server's own breakdown gave the target 2950 MiB and
+			// left 3095 MiB unaccounted: the draft's weights and cache.
+			name: "draft model loaded from its own file adds up",
+			lines: []string{
+				"load_tensors:   CPU_Mapped model buffer size =   216.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   315.01 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =  1819.41 MiB\n",
+				"llama_context:        CPU  output buffer size =     0.50 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   510.00 MiB\n",
+				"init_rotation:       MTL0 rotation buffer size =     2.34 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =   304.04 MiB\n",
+				"sched_reserve:        CPU compute buffer size =   152.07 MiB\n",
+				"common_speculative_init_result: loading draft model '/models/blobs/sha256-4705be8ec22c'\n",
+				"load_tensors:   CPU_Mapped model buffer size =   216.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   315.01 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =  1819.41 MiB\n",
+				"llama_context:        CPU  output buffer size =     0.50 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   960.00 MiB\n",
+				"sched_new: sharing the compute buffers of the parent context\n",
+				"sched_reserve:       MTL0 compute buffer size =   304.04 MiB\n",
+				"sched_reserve:        CPU compute buffer size =   152.07 MiB\n",
+			},
+			wantGPU:   2*(315.01+1819.41) + 510 + 960 + 2.34 + 304.04,
+			wantTotal: 2*(315.01+1819.41) + 510 + 960 + 2.34 + 304.04 + 2*216 + 2*0.5 + 152.07,
+		},
+		{
+			// Without the draft line, a model line after other buffers is
+			// still a new load whose values replace the old ones.
+			name: "second load without a draft line still replaces",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =  1819.41 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   510.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =   304.04 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =  1819.41 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   960.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =   304.04 MiB\n",
+			},
+			wantGPU:   1819.41 + 960 + 304.04,
+			wantTotal: 1819.41 + 960 + 304.04,
+		},
+		{
+			// The draft line covers one load. A fit probe that follows is
+			// a new pass again.
+			name: "load after a draft model replaces both",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =  1000.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   500.00 MiB\n",
+				"common_speculative_init_result: loading draft model '/models/draft.gguf'\n",
+				"load_tensors:  MTL0_Mapped model buffer size =   100.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =    50.00 MiB\n",
+				"load_tensors:  MTL0_Mapped model buffer size =  2000.00 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size =   600.00 MiB\n",
+			},
+			wantGPU:   2000 + 600,
+			wantTotal: 2000 + 600,
+		},
+		{
 			// llama.cpp b13448 and later log a compute buffer again, at
 			// its full new size, each time the memory module grows it at
 			// run time. The latest line stands; summing them would raise
