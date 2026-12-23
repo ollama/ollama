@@ -431,6 +431,7 @@ type glimmerBlockScan struct {
 	boundary         int // tentative message boundary inside an unfinished wrapper
 	paramClose       int // end of a possible parameter close, including whitespace
 	afterCallsOpen   bool
+	afterInvokeOpen  bool
 	afterInvokeClose bool
 }
 
@@ -553,7 +554,8 @@ func glimmerBoundaryStart(s string, end int) int {
 func (p *GlimmerParser) wrapperEnd(s string, done bool) int {
 	b := &p.block
 	for {
-		switch b.nextTag(s) {
+		tag := b.nextTag(s)
+		switch tag {
 		case "":
 			return len(s)
 		case glimmerAssistantHeaderPrefix:
@@ -574,7 +576,23 @@ func (p *GlimmerParser) wrapperEnd(s string, done bool) int {
 			before := s[:b.pos-len(glimmerATEMCallsOpen)]
 			b.afterCallsOpen = b.boundary != 0 || b.sawBoundary && strings.HasSuffix(strings.TrimRightFunc(before, unicode.IsSpace), glimmerMessageTag)
 		case glimmerATEMInvokeOpen:
-			return b.boundary
+			if !b.inParam || b.boundary != 0 {
+				return b.boundary
+			}
+			// Inside a value, even a header and invoke opener can be quoted.
+			// A new invocation must start a parameter or close itself before
+			// the enclosing parameter ends.
+			b.afterCallsOpen = false
+			b.pos += len(glimmerATEMInvokeOpen)
+			b.afterInvokeOpen = true
+		case glimmerATEMParamOpen, glimmerATEMInvokeClose:
+			if b.afterInvokeOpen {
+				// Keep the evidence while the implicit header is pending.
+				b.pos -= len(tag)
+				return 0
+			}
+		case glimmerATEMParamClose:
+			b.afterInvokeOpen = false
 		case glimmerATEMCallsClose:
 			if !b.inParam {
 				// Keep the boundary while waiting for a message terminator.
@@ -605,6 +623,9 @@ func (b *glimmerBlockScan) scan(s string, done bool) (int, glimmerHeaderStatus) 
 		switch tag {
 		case glimmerAssistantHeaderPrefix, glimmerEndMessageTag, glimmerEndTurnTag:
 			if !b.inParam {
+				// The next header may still be split across chunks. Leave the
+				// boundary for consumeBody until it can commit the split.
+				b.pos -= len(tag)
 				return 0, glimmerHeaderInvalid
 			}
 			b.sawBoundary = true

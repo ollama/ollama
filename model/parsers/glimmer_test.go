@@ -591,6 +591,9 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 	open := glimmerATEMCallsOpen + `<atem:invoke name="lookup"><atem:parameter name="text">before`
 	user := glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag
 	quote := "Example: " + glimmerTestATEM("lookup", `<atem:parameter name="text">after</atem:parameter>`)
+	unlistedOpen := glimmerATEMCallsOpen + `<atem:invoke name="other">`
+	quotedOpen := user + glimmerATEMCallsOpen + glimmerATEMInvokeOpen
+	quotedExample := quotedOpen + `lookup"> is the opening sequence.`
 	literalHeader := "first " + glimmerATEMParamClose + " then " + user + " here"
 	invalidHeader := "first " + glimmerATEMParamClose + " then " + glimmerEndMessageTag + glimmerAssistantHeaderPrefix + " is literal"
 	implicit := " to=self" + glimmerMessageTag + "plan" + glimmerAssistantHeaderPrefix + header + "Checking."
@@ -678,6 +681,31 @@ func TestGlimmerParserMessageBoundaries(t *testing.T) {
 		{
 			name: "example with prose before answer", renderer: "glimmer-1.5", tools: tools,
 			input: header + example + glimmerEndMessageTag + answer, content: example + "\n\nDone",
+		},
+		{
+			name: "unlisted invoke before implicit call", renderer: "glimmer", tools: tools,
+			input:   " to=other" + glimmerMessageTag + unlistedOpen + real,
+			content: unlistedOpen, calls: []string{"lookup"}, callText: "real",
+		},
+		{
+			name: "unlisted invoke before explicit call", renderer: "glimmer-1.5", tools: tools,
+			input:   " to=other" + glimmerMessageTag + unlistedOpen + glimmerEndMessageTag + real,
+			content: unlistedOpen, calls: []string{"lookup"}, callText: "real",
+		},
+		{
+			name: "literal header and invoke prefix", renderer: "glimmer", tools: tools,
+			input: lookupHeader + glimmerTestATEM("lookup", `<atem:parameter name="text">`+quotedOpen+glimmerATEMParamClose) + glimmerEndTurnTag,
+			calls: []string{"lookup"}, callText: quotedOpen,
+		},
+		{
+			name: "literal header and invoke example", renderer: "glimmer", tools: tools,
+			input: lookupHeader + glimmerTestATEM("lookup", `<atem:parameter name="text">`+quotedExample+glimmerATEMParamClose) + glimmerEndTurnTag,
+			calls: []string{"lookup"}, callText: quotedExample,
+		},
+		{
+			name: "truncated tool before implicit call", renderer: "glimmer", tools: tools,
+			input:   lookupHeader + open + real,
+			wantErr: "missing ATEM function_calls wrapper",
 		},
 		{
 			name: "truncated tool before quoted call", renderer: "glimmer-1.5", tools: tools,
@@ -1110,7 +1138,10 @@ func TestGlimmerParserLiteralWrapperOpener(t *testing.T) {
 func TestGlimmerParserLiteralParameterDelimiters(t *testing.T) {
 	tools := []api.Tool{glimmerTestTool("ns.Read", nil), glimmerTestTool("commentary", nil)}
 	header := glimmerAssistantHeaderPrefix + " to=user" + glimmerMessageTag
+	lookalike := glimmerEndTurnTag + " and " + glimmerAssistantHeaderPrefix + "X" + glimmerMessageTag + glimmerATEMCallsOpen + `<atem:invoke name="other">`
 	for _, tc := range []struct{ recipient, name, value string }{
+		{"ns.Read", "ns.Read", lookalike},
+		{"", "ns.Read", lookalike},
 		{"ns.Read", "ns.Read", header + " mentions " + glimmerATEMCallsOpen},
 		{"user", "ns.Read", header + " mentions " + glimmerATEMCallsOpen},
 		{"ns.Read", "ns.Read", header + glimmerATEMCallsOpen + "\u2002"},
