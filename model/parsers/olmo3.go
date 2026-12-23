@@ -444,11 +444,19 @@ func parseOlmo3Object(s string) (map[string]any, error) {
 			continue
 		}
 
-		// Find colon separator
-		colonIdx := strings.Index(part, ":")
+		keyEnd := 0
+		if part[0] == '"' || part[0] == '\'' {
+			_, end, err := parsePythonArgValue(part, 0)
+			if err != nil {
+				return nil, err
+			}
+			keyEnd = end
+		}
+		colonIdx := strings.IndexByte(part[keyEnd:], ':')
 		if colonIdx == -1 {
 			return nil, fmt.Errorf("invalid object entry: %s", part)
 		}
+		colonIdx += keyEnd
 
 		keyStr := strings.TrimSpace(part[:colonIdx])
 		valueStr := strings.TrimSpace(part[colonIdx+1:])

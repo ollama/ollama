@@ -352,6 +352,43 @@ func TestOlmo3Parser_Streaming(t *testing.T) {
 	}
 }
 
+func TestOlmo3Parser_QuotedKeyWithColon(t *testing.T) {
+	p := &Olmo3Parser{}
+	p.Init(nil, nil, nil)
+
+	content, thinking, calls, err := p.Add(`<function_calls>inspect(headers={":path":"/"})</function_calls>`, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	finalContent, finalThinking, finalCalls, err := p.Add("", true)
+	if err != nil {
+		t.Fatalf("unexpected error on done: %v", err)
+	}
+	content += finalContent
+	thinking += finalThinking
+	calls = append(calls, finalCalls...)
+	if content != "" {
+		t.Errorf("content = %q, want empty", content)
+	}
+	if thinking != "" {
+		t.Errorf("thinking = %q, want empty", thinking)
+	}
+
+	want := []api.ToolCall{
+		{
+			Function: api.ToolCallFunction{
+				Name: "inspect",
+				Arguments: testArgs(map[string]any{
+					"headers": map[string]any{":path": "/"},
+				}),
+			},
+		},
+	}
+	if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+		t.Errorf("calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestOlmo3Parser_HasToolSupport(t *testing.T) {
 	p := &Olmo3Parser{}
 	if !p.HasToolSupport() {
