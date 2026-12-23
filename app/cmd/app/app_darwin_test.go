@@ -1996,6 +1996,67 @@ func TestPrepareClaudeDesktopConnectionPreservesFirstUseIntro(t *testing.T) {
 	}
 }
 
+func TestPrepareClaudeDesktopConnectionMarksUsedOnCloudOffFailure(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OLLAMA_HOST", "127.0.0.1:11434")
+
+	previousStore := appStore
+	previousInstalled := claudeDesktopInstalled
+	previousDesktop := claudeDesktop
+	previousAddr := claudeProxyListenAddr
+	previousLoader := claudeModelsLoader
+	previousAccess := claudeAccessStateResolver
+	previousLocal := claudeLocalModelsResolver
+	claudeProxyMu.Lock()
+	previousGateway := claudeAppProxy
+	previousAvailable := claudeAvailableModels
+	previousSource := claudeModelSource
+	previousUpdated := claudeCatalogUpdated
+	claudeAppProxy = nil
+	claudeProxyMu.Unlock()
+
+	appStore = &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	claudeDesktopInstalled = func() bool { return true }
+	claudeDesktop = &fakeClaudeDesktopController{}
+	claudeProxyListenAddr = "127.0.0.1:0"
+	claudeModelsLoader = func(context.Context) ([]proxy.ClaudeDesktopModel, string) {
+		return proxy.DefaultClaudeDesktopModels(), "recommended"
+	}
+	claudeAccessStateResolver = func(context.Context) (proxy.ClaudeDesktopAccessState, error) {
+		return proxy.ClaudeDesktopAccessState{Cloud: proxy.ClaudeDesktopCloudOff}, nil
+	}
+	claudeLocalModelsResolver = func(context.Context) ([]string, error) {
+		return []string{"qwen3:8b"}, nil
+	}
+	t.Cleanup(func() {
+		stopClaudeAppProxy()
+		_ = appStore.Close()
+		appStore = previousStore
+		claudeDesktopInstalled = previousInstalled
+		claudeDesktop = previousDesktop
+		claudeProxyListenAddr = previousAddr
+		claudeModelsLoader = previousLoader
+		claudeAccessStateResolver = previousAccess
+		claudeLocalModelsResolver = previousLocal
+		claudeProxyMu.Lock()
+		claudeAppProxy = previousGateway
+		claudeAvailableModels = previousAvailable
+		claudeModelSource = previousSource
+		claudeCatalogUpdated = previousUpdated
+		clearClaudeProxyFailure()
+		claudeProxyMu.Unlock()
+	})
+
+	err := prepareClaudeDesktopConnection()
+	if err == nil || !strings.Contains(err.Error(), "Cloud models are off") {
+		t.Fatalf("prepareClaudeDesktopConnection error = %v, want cloud-off error", err)
+	}
+	status := getClaudeDesktopConnectionSummary()
+	if !status.Used {
+		t.Fatalf("status = %+v, want Used=true so Settings exposes the Claude model picker", status)
+	}
+}
+
 func TestLoadClaudeDesktopModelsFallsBackWithoutMLX(t *testing.T) {
 	useTestOllamaRequestSigner(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
