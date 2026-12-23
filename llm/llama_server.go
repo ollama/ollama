@@ -3026,9 +3026,14 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 
 					bytes := uint64(mib * 1024 * 1024)
 					if prev, ok := w.buffers[key]; ok && prev.pass == w.pass {
-						if w.sharedCompute && key.kind == "compute" && key.component == "sched_reserve" {
+						switch {
+						case key.component == "memory_update":
+							// A buffer that grows at run time is logged at
+							// its full new size each time, not as a chunk.
 							bytes = max(bytes, prev.bytes)
-						} else {
+						case w.sharedCompute && key.kind == "compute" && key.component == "sched_reserve":
+							bytes = max(bytes, prev.bytes)
+						default:
 							bytes += prev.bytes
 						}
 					}

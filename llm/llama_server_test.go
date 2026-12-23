@@ -3359,6 +3359,24 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 200 + 600 + 30 + 60 + 25,
 		},
 		{
+			// llama.cpp b13448 and later log a compute buffer again, at
+			// its full new size, each time the memory module grows it at
+			// run time. The latest line stands; summing them would raise
+			// the count with every growth. As on main, it is counted
+			// beside the sched_reserve line it supersedes, which runs
+			// high by the old size. Built from b13494's format string.
+			name: "compute buffer grown at run time is not summed",
+			lines: []string{
+				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
+				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
+				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
+				"memory_update:       MTL0 compute buffer size =  3600.00 MiB\n",
+				"memory_update:       MTL0 compute buffer size =  3700.00 MiB\n",
+			},
+			wantGPU:   1102.52 + 10880 + 3575 + 3700,
+			wantTotal: 1102.52 + 10880 + 3575 + 3700,
+		},
+		{
 			name: "rc21 fit probe accounting",
 			lines: []string{
 				"load_tensors:          CPU model buffer size =     0.00 MiB\n",
