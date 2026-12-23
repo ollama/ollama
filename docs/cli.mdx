@@ -114,6 +114,21 @@ The audio plays through your speakers, or is written as a WAV file when the outp
 ollama pull gemma4
 ```
 
+`ollama pull` and `ollama run` both accept registry model names. Use a short
+name like `gemma4` for the Ollama library or `registry/namespace/model`
+to specify a registry. Append a tag to select a variant, as in `gemma4:e2b`.
+`ollama run` downloads the model if it isn't available locally.
+
+For a [GGUF model on Hugging Face](https://huggingface.co/docs/hub/ollama),
+use the repository name `hf.co/owner/repository`. Direct file URLs aren't
+supported.
+
+```shell
+ollama run hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF
+```
+
+For usage and options, run `ollama pull --help` or `ollama run --help`.
+
 ### Remove a model
 
 ```
