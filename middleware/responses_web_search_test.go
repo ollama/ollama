@@ -1148,7 +1148,7 @@ func TestWebSearchResponsesStreamFailure(t *testing.T) {
 		{"follow-up generation", false, errors.New("generation failed"), "api_error", "generation failed"},
 		{"follow-up context limit", false, api.StatusError{StatusCode: 413, ErrorMessage: "The prompt is too long"}, "context_length_exceeded", "The prompt is too long"},
 		{"follow-up terminal context limit", false, errors.New("The prompt is too long"), "context_length_exceeded", "The prompt is too long"},
-		{"search execution", true, errors.New("The prompt is too long"), "api_error", "The prompt is too long"},
+		{"search execution", true, errors.New("search failed"), "api_error", "search failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)
