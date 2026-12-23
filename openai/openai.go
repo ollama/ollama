@@ -294,9 +294,9 @@ func NewError(code int, message string) ErrorResponse {
 }
 
 const (
-	ContextLengthExceededCode  = "context_length_exceeded"
-	contextLengthMessage       = "The prompt is too long"
-	legacyContextLengthMessage = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
+	ContextLengthExceededCode = "context_length_exceeded"
+	contextLengthMessage      = "The prompt is too long"
+	llamaPromptTooLongMessage = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
 )
 
 var contextLengthMessages = []*regexp.Regexp{
@@ -309,7 +309,7 @@ var contextLengthMessages = []*regexp.Regexp{
 
 // IsContextLengthMessage reports whether message is a known native inference context-limit error.
 func IsContextLengthMessage(message string) bool {
-	if message == contextLengthMessage || message == legacyContextLengthMessage {
+	if message == contextLengthMessage || message == llamaPromptTooLongMessage {
 		return true
 	}
 	return slices.ContainsFunc(contextLengthMessages, func(pattern *regexp.Regexp) bool {

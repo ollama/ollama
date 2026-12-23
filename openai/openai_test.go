@@ -1548,7 +1548,7 @@ func TestIsContextLengthMessage(t *testing.T) {
 		{"counted", "The prompt is too long: 301, model maximum context length: 300", true},
 		{"counted with request id", "The prompt is too long: 301, model maximum context length: 300 (ref: client(request-1))", true},
 		{"excess tokens", "The prompt is too long: exceeded max context length by at least 42 tokens (ref: client(request-1))", true},
-		{"llama preflight", legacyContextLengthMessage, true},
+		{"llama preflight", llamaPromptTooLongMessage, true},
 		{"runner request", "request (301 tokens) exceeds the available context size (300 tokens), try increasing it", true},
 		{"MLX", "input length (301 tokens) exceeds the model's maximum context length (300 tokens)", true},
 		{"Molmo", "molmo3: input length (301 tokens) exceeds the model's maximum context length (300 tokens)", true},
