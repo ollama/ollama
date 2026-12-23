@@ -306,7 +306,7 @@ func (c *prefixCache) switchToPath(newPath []*trieNode, matched int) {
 	c.rewind(rewindTarget)
 	pageInCount := c.restoreSnapshots(newPath, matched, ancestorOffset)
 	c.activePath = newPath
-	minOff := c.alignCaches()
+	minOff := c.alignCaches(newPath...)
 
 	// If the live offset falls inside the last node, split it so the reused
 	// head stays on the active path and only the unused tail can be evicted.
@@ -394,14 +394,24 @@ func (c *prefixCache) restoreSnapshots(path []*trieNode, matched, ancestorOffset
 	return count
 }
 
-func (c *prefixCache) alignCaches() int {
+func (c *prefixCache) alignCaches(path ...*trieNode) int {
 	offset := c.minCacheOffset()
-	for _, kv := range c.caches {
-		if kv != nil && kv.Offset() != offset && !kv.Restore(nil, offset) {
-			slog.Warn("failed to restore cache, freeing all caches", "offset", offset)
-			c.freeAll()
-			return 0
+	for layer, kv := range c.caches {
+		if kv == nil || kv.Offset() == offset || kv.Restore(nil, offset) {
+			continue
 		}
+		// An ahead layer may have skipped this snapshot during page-in, but
+		// its live sliding window can be too short for the final rewind.
+		if i, ok := slices.BinarySearchFunc(path, offset, func(node *trieNode, target int) int {
+			return cmp.Compare(node.endOffset, target)
+		}); ok && layer < len(path[i].snapshots) {
+			if snap := path[i].snapshots[layer]; snap != nil && kv.Restore(snap, offset) {
+				continue
+			}
+		}
+		slog.Warn("failed to restore cache, freeing all caches", "offset", offset)
+		c.freeAll()
+		return 0
 	}
 	return offset
 }
