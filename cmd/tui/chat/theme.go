@@ -40,8 +40,20 @@ var (
 
 	chatToolStyle = lipgloss.NewStyle()
 
-	chatInlineCodeStyle = lipgloss.NewStyle().
-				Bold(true)
+	chatInlineCodeStyle = lipgloss.NewStyle().Foreground(lipgloss.CompleteAdaptiveColor{
+		Light: lipgloss.CompleteColor{TrueColor: "#006879", ANSI256: "23", ANSI: chatAnsiCyan},
+		Dark:  lipgloss.CompleteColor{TrueColor: "#78dce8", ANSI256: "116", ANSI: chatAnsiCyan},
+	})
+
+	chatShellWordStyle = lipgloss.NewStyle().Foreground(lipgloss.CompleteAdaptiveColor{
+		Light: lipgloss.CompleteColor{TrueColor: "#196b42", ANSI256: "22", ANSI: chatAnsiGreen},
+		Dark:  lipgloss.CompleteColor{TrueColor: "#95d5a4", ANSI256: "115", ANSI: chatAnsiGreen},
+	})
+
+	chatShellStringStyle = lipgloss.NewStyle().Foreground(lipgloss.CompleteAdaptiveColor{
+		Light: lipgloss.CompleteColor{TrueColor: "#895500", ANSI256: "94", ANSI: chatAnsiYellow},
+		Dark:  lipgloss.CompleteColor{TrueColor: "#edc779", ANSI256: "222", ANSI: chatAnsiYellow},
+	})
 
 	chatStrongStyle = lipgloss.NewStyle().
 			Bold(true)
@@ -55,8 +67,6 @@ var (
 
 	chatBlockquoteStyle = lipgloss.NewStyle().
 				Faint(true)
-
-	chatCodeBlockStyle = lipgloss.NewStyle()
 
 	chatTableBorderStyle = lipgloss.NewStyle().
 				Faint(true)
@@ -95,7 +105,7 @@ var (
 			Foreground(lipgloss.Color(chatAnsiRed))
 
 	chatFullAccessStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.AdaptiveColor{Light: "#9f5f5f", Dark: "#b87373"})
+				Foreground(lipgloss.AdaptiveColor{Light: "#906619", Dark: "#d6ae63"})
 
 	chatCommandNameStyle = lipgloss.NewStyle()
 

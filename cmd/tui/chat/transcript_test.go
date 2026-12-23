@@ -323,8 +323,8 @@ func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
 	state := State{Preferences: Preferences{WordWrap: true}}
 	m.live.answer = "```go\npackage main\n"
 	m.reflow(state, l)
-	if got := strings.Join(m.live.lines, "\n"); strings.TrimSpace(got) != "package main" || len(m.live.codeBlocks) != 0 {
-		t.Fatalf("open fence should stream plain code without caching, got %q", got)
+	if got := strings.Join(m.live.lines, "\n"); got != chatMetaStyle.Render("```go")+"\npackage main" || len(m.live.codeBlocks) != 0 {
+		t.Fatalf("expected just the opening fence and plain code while streaming, got %q", got)
 	}
 	m.live.answer += "```\n"
 	m.reflow(state, l)
@@ -341,16 +341,17 @@ func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
 	}
 }
 
-func TestChatScrollbackPreservesLogicalLines(t *testing.T) {
+func TestChatWrapsProseWithoutChangingCodeOrCopy(t *testing.T) {
 	profile := lipgloss.ColorProfile()
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	defer lipgloss.SetColorProfile(profile)
 
 	const prose = "This paragraph extends past the terminal edge."
+	const wrapped = "This paragraph extends past\nthe terminal edge."
 	const code = "func example() {\n    println(\"a long line of code that must stay intact\")\n}"
 	const command = "go test -count=1 -run TestChatScrollbackPreservesLogicalLines ./cmd/tui/chat"
 	const answer = "**" + prose + "**\n\n```go\n" + code + "\n```\n\n```\n" + command + "\n```"
-	const rendered = prose + "\n\n" + code + "\n\n" + command
+	const rendered = wrapped + "\n\n```go\n" + code + "\n```\n\n```\n" + command + "\n```"
 
 	for _, tc := range []struct {
 		name  string
@@ -359,7 +360,7 @@ func TestChatScrollbackPreservesLogicalLines(t *testing.T) {
 	}{
 		{"markdown", State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, rendered},
 		{"plain", State{SessionState: SessionState{SuppressThinking: true}}, answer},
-		{"thinking", State{Preferences: Preferences{WordWrap: true}}, prose + "\n" + rendered},
+		{"thinking", State{Preferences: Preferences{WordWrap: true}}, wrapped + "\n\n" + rendered},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The tool viewer holds the exact output queued for terminal scrollback.
@@ -367,6 +368,9 @@ func TestChatScrollbackPreservesLogicalLines(t *testing.T) {
 			m.live.answer, m.live.thinking = answer, prose
 			l := newLayout(32, 12)
 			m.reflow(tc.state, l)
+			if tc.state.WordWrap && !strings.HasPrefix(stripChatANSI(strings.Join(m.live.lines, "\n")), wrapped+"\n") {
+				t.Fatalf("unexpected live wrapping: %q", m.live.lines)
+			}
 			if strings.Contains(stripChatANSI(strings.Join(m.live.lines, "\n")), command) {
 				t.Fatal("live preview did not wrap the command")
 			}
@@ -378,6 +382,57 @@ func TestChatScrollbackPreservesLogicalLines(t *testing.T) {
 				t.Fatalf("/copy source changed to %q", m.lastAnswer)
 			}
 		})
+	}
+}
+
+func TestThinkingAnswerSpacing(t *testing.T) {
+	for _, tc := range []struct {
+		thinking, answer, want string
+	}{
+		{"Checking", "Done", "Checking\n\nDone"},
+		{"Checking\n", "Done", "Checking\n\nDone"},
+		{"Checking", "\nDone", "Checking\n\nDone"},
+		{"Checking\n", "\nDone", "Checking\n\nDone"},
+		{"Checking", "", "Checking"},
+		{"", "Done", "Done"},
+	} {
+		m := transcript{toolView: &toolViewer{}}
+		l := newLayout(80, 20)
+		m.event(agent.Event{Payload: &agent.ThinkingDelta{Thinking: tc.thinking}}, State{}, l)
+		m.event(agent.Event{Payload: &agent.MessageDelta{Content: tc.answer}}, State{}, l)
+		if got := stripChatANSI(strings.Join(m.live.lines, "\n")); got != tc.want {
+			t.Errorf("live %q + %q = %q, want %q", tc.thinking, tc.answer, got, tc.want)
+		}
+		m.flush(State{}, l)
+		if got := stripChatANSI(strings.Join(m.committed, "")); got != tc.want+"\n" || m.lastAnswer != tc.answer {
+			t.Errorf("scrollback = %q, copied answer = %q", got, m.lastAnswer)
+		}
+	}
+}
+
+func TestChatWordBoundariesAcrossStreamAndResize(t *testing.T) {
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(profile)
+
+	state := State{Preferences: Preferences{WordWrap: true}}
+	l := newLayout(22, 18)
+	m := transcript{toolView: &toolViewer{}}
+	for _, text := range []string{"Use  this **project-le", "vel** plan"} {
+		m.event(agent.Event{Payload: &agent.MessageDelta{Content: text}}, state, l)
+	}
+	// A space before the midpoint is still a better break than cutting a word.
+	const wrapped = "Use  this\nproject-level plan"
+	if got := stripChatANSI(strings.Join(m.live.lines, "\n")); got != wrapped {
+		t.Fatalf("stream = %q, want %q", got, wrapped)
+	}
+	m.reflow(state, newLayout(40, 18))
+	if got := stripChatANSI(strings.Join(m.live.lines, "\n")); got != "Use  this project-level plan" {
+		t.Fatalf("resized stream = %q", got)
+	}
+	m.flush(state, l)
+	if got := stripChatANSI(m.committed[0]); got != wrapped+"\n" {
+		t.Fatalf("scrollback = %q", got)
 	}
 }
 

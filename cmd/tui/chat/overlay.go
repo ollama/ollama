@@ -60,14 +60,16 @@ func (t *transcript) reading() bool {
 	return t.toolView != nil || t.page != nil
 }
 
+// Mouse reporting also captures drags. Leave selection to the terminal
+// while a static page or tool snapshot covers the chat.
 func (t *transcript) enterReader() tea.Cmd {
 	switch t.live.screen {
 	case liveReader:
-		return nil
+		return tea.DisableMouse
 	case livePreview:
-		return tea.EnableMouseCellMotion
+		return nil
 	}
-	return enterReader()
+	return tea.EnterAltScreen
 }
 
 func (t *transcript) closeReader() tea.Cmd {
@@ -77,11 +79,11 @@ func (t *transcript) closeReader() tea.Cmd {
 	t.toolView, t.page = nil, nil
 	switch t.live.screen {
 	case liveReader:
-		return nil
+		return tea.EnableMouseCellMotion
 	case livePreview:
-		return tea.DisableMouse
+		return nil
 	}
-	return tea.Sequence(leaveReader(), t.printCommitted())
+	return tea.Sequence(tea.ExitAltScreen, t.printCommitted())
 }
 
 type Picker struct {
@@ -165,11 +167,11 @@ type textPage struct {
 	scroll          int
 }
 
-func commandPage(name, text string) *textPage {
+func (m *chatModel) openCommandPage(name, text string) tea.Cmd {
 	text = tui.TerminalText(text)
-	return &textPage{title: name, subtitle: "Command output", lines: func(width int) []string {
+	return m.openPage(name, "Command output", func(width int) []string {
 		return strings.Split(ansi.Hardwrap(text, width, true), "\n")
-	}}
+	})
 }
 
 func (m *textPage) move(delta int, l layout) {

@@ -220,7 +220,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		t.selectModel(ctx, opts.Model, info, true)
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap,
-			HideThinking: opts.HideThinking || !cmd.Flags().Changed("think") && !cmd.Flags().Changed("verbose"),
+			HideThinking: opts.HideThinking,
 		}}
 		if discover {
 			state.DiscoverAccount = t.discoverAccount()

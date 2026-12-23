@@ -140,14 +140,11 @@ func (m *transcript) reflow(s State, l layout) tea.Cmd {
 	if m.live.answer == "" && m.live.thinking == "" {
 		return nil
 	}
-	var lines []string
-	if m.live.thinking != "" && !s.HideThinking && !s.SuppressThinking {
-		lines = styledRows(tui.TerminalText(m.live.thinking), l.width, chatThinkingStyle)
-	}
+	lines := m.thinkingLines(s, l, false)
 	if m.live.answer != "" {
 		text := tui.TerminalText(m.live.answer)
 		if s.WordWrap {
-			text = renderMarkdownForViewWithCodeCache(text, max(l.width-1, 12), &m.live.codeBlocks)
+			text = renderMarkdownForViewWithCodeCache(text, l.width-1, &m.live.codeBlocks)
 		}
 		lines = append(lines, strings.Split(ansi.Hardwrap(text, l.width, true), "\n")...)
 	}
@@ -185,14 +182,34 @@ func styledRows(text string, width int, style lipgloss.Style) []string {
 	return lines
 }
 
+func (m *transcript) thinkingLines(s State, l layout, scrollback bool) []string {
+	if m.live.thinking == "" || s.HideThinking || s.SuppressThinking {
+		return nil
+	}
+	text := tui.TerminalText(m.live.thinking)
+	if m.live.answer != "" {
+		text = strings.TrimRight(text, "\n")
+		if text == "" {
+			return nil
+		}
+	}
+	var lines []string
+	if s.WordWrap {
+		lines = styleLines(wrapPlainText(text, l.width-1, scrollback), chatThinkingStyle)
+	} else if scrollback {
+		lines = styleLines(strings.Split(text, "\n"), chatThinkingStyle)
+	} else {
+		lines = styledRows(text, l.width, chatThinkingStyle)
+	}
+	if m.live.answer != "" && !strings.HasPrefix(m.live.answer, "\n") {
+		lines = append(lines, "")
+	}
+	return lines
+}
+
 func (m *transcript) flush(s State, l layout) tea.Cmd {
 	m.live.activity = nil
-	// Committing the preview rows would turn every visual wrap into a newline
-	// when selecting text in the terminal. Let the terminal wrap logical lines.
-	var blocks []string
-	if m.live.thinking != "" && !s.HideThinking && !s.SuppressThinking {
-		blocks = styleLines(strings.Split(tui.TerminalText(m.live.thinking), "\n"), chatThinkingStyle)
-	}
+	blocks := m.thinkingLines(s, l, true)
 	m.live.lines = nil
 	if m.live.answer != "" {
 		answer := tui.TerminalText(m.live.answer)
