@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,8 +130,11 @@ func TestChatCutOffToolCall(t *testing.T) {
 		// that shows the start of a call. Only the token limit tells.
 		{"glimmer", " to=write<|message|>" + unfinished + call, llm.DoneReasonLength, http.StatusOK, 0},
 		{"glimmer", " to=write<|message|>" + unfinished + call, llm.DoneReasonStop, http.StatusOK, 1},
+		{"glimmer", " to=write<|message|>" + unfinished + strings.Replace(call, "/b", "<|eom|> to=user<|message|>/b", 1), llm.DoneReasonLength, http.StatusOK, 0},
+		{"glimmer", " to=write<|message|>" + strings.TrimSuffix(call, "</atem:function_calls>") + "<atem:invoke", llm.DoneReasonLength, http.StatusOK, 1},
 		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonStop, http.StatusInternalServerError, 0},
 		// The token limit doesn't excuse a call that isn't cut off.
+		{"glimmer", " to=write<|message|>" + strings.Replace(call, "/b", "</atem:parameter><atem:parameter name=\"path\">/b", 1), llm.DoneReasonLength, http.StatusInternalServerError, 0},
 		{"qwen3", malformedToolCall, llm.DoneReasonLength, http.StatusInternalServerError, 0},
 	} {
 		mock := mockRunner{
@@ -151,6 +155,9 @@ func TestChatCutOffToolCall(t *testing.T) {
 		})
 		if w.Code != tt.code {
 			t.Errorf("%s, done reason %s: got %d, want %d: %s", tt.parser, tt.reason, w.Code, tt.code, w.Body.String())
+		}
+		if tt.code != http.StatusOK {
+			continue
 		}
 		var resp api.ChatResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {

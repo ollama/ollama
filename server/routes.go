@@ -3477,18 +3477,21 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 				cutOff := r.Done && r.DoneReason == llm.DoneReasonLength
 				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done && !cutOff)
+				if err == nil && cutOff {
+					cutOffParser, ok := builtinParser.(parsers.CutOffParser)
+					if ok {
+						cutOffParser.CutOff()
+					}
+					moreContent, moreThinking, moreCalls, moreErr := builtinParser.Add("", true)
+					content, thinking, toolCalls = content+moreContent, thinking+moreThinking, append(toolCalls, moreCalls...)
+					if ok {
+						err = moreErr // from others, it can be about a call that's only unfinished
+					}
+				}
 				if err != nil {
 					parserErr = err
 					cancel()
 					return
-				}
-				if cutOff {
-					// A tool call that the token limit cuts off isn't an error.
-					if p, ok := builtinParser.(parsers.CutOffParser); ok {
-						p.CutOff()
-					}
-					moreContent, moreThinking, moreCalls, _ := builtinParser.Add("", true)
-					content, thinking, toolCalls = content+moreContent, thinking+moreThinking, append(toolCalls, moreCalls...)
 				}
 
 				res.Message.Content = content
