@@ -144,8 +144,15 @@ func (s *jsonScanner) skip() error {
 
 func (s *jsonScanner) int() (int, error) {
 	start := s.pos
-	for s.pos < len(s.data) && (s.data[s.pos] == '-' || s.data[s.pos]-'0' < 10) {
+	if s.pos < len(s.data) && s.data[s.pos] == '-' {
 		s.pos++
+	}
+	digits := s.pos
+	for s.pos < len(s.data) && s.data[s.pos]-'0' < 10 {
+		s.pos++
+	}
+	if s.pos-digits > 1 && s.data[digits] == '0' {
+		return 0, errMalformedJSON
 	}
 	n, err := strconv.ParseInt(string(s.data[start:s.pos]), 10, 32)
 	return int(n), err
@@ -170,20 +177,26 @@ func scanTekken(data []byte) (rest []byte, vocab []tekkenEntry, err error) {
 	s := jsonScanner{data: data}
 	last := 0
 	err = s.object(func(key string) error {
-		if key != "vocab" || s.next() != '[' {
+		if !strings.EqualFold(key, "vocab") || s.next() != '[' {
 			return s.skip()
 		}
 		rest = append(append(rest, data[last:s.pos]...), "null"...)
 		err := s.list('[', ']', func() error {
 			e := tekkenEntry{rank: -1}
 			err := s.object(func(key string) (err error) {
-				switch key {
-				case "rank":
+				switch {
+				case strings.EqualFold(key, "rank"):
 					e.rank, err = s.int()
-				case "token_bytes":
+				case strings.EqualFold(key, "token_bytes"):
 					e.token, err = s.string()
 				default:
+					// The vocabulary is replaced with null, so encoding/json
+					// won't otherwise validate these fields.
+					start := s.pos
 					err = s.skip()
+					if err == nil && !json.Valid(s.data[start:s.pos]) {
+						return errMalformedJSON
+					}
 				}
 				return err
 			})
@@ -230,15 +243,15 @@ func scanModel(data []byte) (rest []byte, vocab map[string]int32, merges [][2]st
 	s := jsonScanner{data: data}
 	last := 0
 	err = s.object(func(key string) error {
-		if key != "model" || s.next() != '{' {
+		if !strings.EqualFold(key, "model") || s.next() != '{' {
 			return s.skip()
 		}
 		return s.object(func(key string) (err error) {
 			start := s.pos
 			switch {
-			case key == "vocab" && s.next() == '{':
+			case strings.EqualFold(key, "vocab") && s.next() == '{':
 				vocab, err = s.vocab()
-			case key == "merges" && s.next() == '[':
+			case strings.EqualFold(key, "merges") && s.next() == '[':
 				merges, err = s.merges()
 			default:
 				return s.skip()

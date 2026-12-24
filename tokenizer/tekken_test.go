@@ -75,6 +75,26 @@ func TestTekken(t *testing.T) {
 	}
 }
 
+func TestTekkenVocabularyJSON(t *testing.T) {
+	fixture := string(tekkenFixture(t))
+	mixed := strings.NewReplacer(`"vocab"`, `"Vocab"`, `"rank"`, `"Rank"`, `"token_bytes"`, `"TOKEN_BYTES"`).Replace(fixture)
+	mixed = strings.Replace(mixed, `"Vocab":[{`, `"Vocab":[{"extra":[1,{"text":"\n"}],`, 1)
+	if _, err := LoadTekken([]byte(mixed)); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{
+		`"rank":00`,
+		`"rank":0,"token_str":"\q"`,
+		`"rank":0,"extra":oops`,
+		`"rank":0,"extra":[1,]`,
+	} {
+		data := strings.Replace(fixture, `"vocab":[{"rank":0`, `"vocab":[{`+field, 1)
+		if _, err := LoadTekken([]byte(data)); err == nil {
+			t.Errorf("accepted invalid vocabulary field %s", field)
+		}
+	}
+}
+
 func TestTekkenRejectsBadConfigs(t *testing.T) {
 	edit := func(f func(map[string]any)) []byte {
 		var src map[string]any

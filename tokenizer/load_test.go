@@ -128,6 +128,19 @@ func TestIgnoreMerges(t *testing.T) {
 	}
 }
 
+func TestLoadMixedCaseModelFields(t *testing.T) {
+	// encoding/json matched field names case-insensitively before the scanner.
+	for _, data := range []string{
+		`{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"Merges":[["a","b"]]}}`,
+		`{"Model":{"Type":"BPE","Vocab":{"a":0,"b":1,"ab":2},"MERGES":["a b"]}}`,
+	} {
+		tok := loadTestTokenizer(t, []byte(data))
+		if got := tok.Encode("ab", false); !slices.Equal(got, []int32{2}) {
+			t.Errorf("Encode(ab) = %v, want [2] for %s", got, data)
+		}
+	}
+}
+
 func TestInvalidTokenIDsAndMergePairs(t *testing.T) {
 	for _, data := range []string{
 		`{"model":{"type":"BPE","vocab":{"a":-1}}}`,

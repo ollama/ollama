@@ -12,6 +12,7 @@ func FuzzScanModel(f *testing.F) {
 		`{"model": {"type": "BPE", "vocab": {"a": 0, "\u00e9\"": 1, "é": 2}, "merges": ["a b", "c d"]}, "added_tokens": []}`,
 		`{"added_tokens": [{"id": 3, "content": "}]"}], "model": {"merges": [["a b", "c"], ["\\", "d"]], "vocab": {}}}`,
 		`{"model": {"vocab": {"a": 1.5}}}`,
+		`{"model": {"vocab": {"a": 01}}}`,
 		`{"model": {"merges": [["a"]]}}`,
 		`{"model": null}`,
 		`{"model": {"vocab": {"a": 1}`,
@@ -27,7 +28,13 @@ func FuzzScanModel(f *testing.F) {
 			} `json:"model"`
 		}
 		rest, vocab, merges, err := scanModel(data)
-		if err != nil || !json.Valid(rest) || json.Unmarshal(data, &want) != nil {
+		if err != nil || !json.Valid(rest) {
+			return
+		}
+		if !json.Valid(data) {
+			t.Fatal("scanning the vocabulary and merges hid invalid JSON")
+		}
+		if json.Unmarshal(data, &want) != nil {
 			return
 		}
 		var got struct {
@@ -62,6 +69,8 @@ func TestScanModel(t *testing.T) {
 	for _, s := range []string{
 		`{"model": {"vocab": {"a": 1`,
 		`{"model": {"vocab": {"a": 1.5}}}`,
+		`{"model": {"vocab": {"a": 01}}}`,
+		`{"model": {"vocab": {"a": -00}}}`,
 		`{"model": {"vocab": {"a": "1"}}}`,
 		`{"model": {"merges": [["a"]]}}`,
 		`{"model": {"merges": [["a", "b", "c"]]}}`,
