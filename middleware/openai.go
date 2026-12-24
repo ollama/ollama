@@ -1217,7 +1217,18 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 		} else if status == http.StatusUnauthorized {
 			errorCode = "authentication_error"
 			message = openai.ResponsesSignInMessage
+		} else if status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge {
+			if openai.IsContextLengthMessage(statusError.ErrorMessage) {
+				errorCode = openai.ContextLengthExceededCode
+				message = statusError.ErrorMessage
+			}
 		}
+	case openai.IsContextLengthMessage(message):
+		errorCode = openai.ContextLengthExceededCode
+	}
+	if errorCode == openai.ContextLengthExceededCode && !w.ResponseWriter.Written() {
+		w.done = true
+		return writeResponsesContextLengthError(w.ResponseWriter, message)
 	}
 	if !w.inner.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "application/json")

@@ -126,15 +126,16 @@ func TestResponsesMiddlewareDoesNotInferAuthenticationFromMessage(t *testing.T) 
 
 func TestResponsesMiddlewareContextLengthError(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		nativeStatus    int
-		message         string
-		stream, started bool
+		name                       string
+		nativeStatus               int
+		message                    string
+		stream, webSearch, started bool
 	}{
-		{"JSON", 400, "The prompt is too long: 301, model maximum context length: 300", false, false},
-		{"legacy runner JSON", 400, "request (301 tokens) exceeds the available context size (300 tokens), try increasing it", false, false},
-		{"before stream", 413, "The prompt is too long", true, false},
-		{"during stream", 200, "The prompt is too long", true, true},
+		{"JSON", 400, "The prompt is too long: 301, model maximum context length: 300", false, false, false},
+		{"legacy runner JSON", 400, "request (301 tokens) exceeds the available context size (300 tokens), try increasing it", false, false, false},
+		{"before stream", 413, "The prompt is too long", true, false, false},
+		{"before search stream", 413, "The prompt is too long", true, true, false},
+		{"during stream", 200, "The prompt is too long", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router := gin.New()
@@ -144,7 +145,11 @@ func TestResponsesMiddlewareContextLengthError(t *testing.T) {
 				}
 				c.JSON(tc.nativeStatus, gin.H{"error": tc.message})
 			})
-			body := fmt.Sprintf(`{"model":"test","input":"hello","stream":%t}`, tc.stream)
+			tools := "[]"
+			if tc.webSearch {
+				tools = `[{"type":"web_search"}]`
+			}
+			body := fmt.Sprintf(`{"model":"test","input":"hello","stream":%t,"tools":%s}`, tc.stream, tools)
 			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 			recorder := httptest.NewRecorder()
 			router.ServeHTTP(recorder, req)

@@ -248,7 +248,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 	c.Status(resp.StatusCode)
 
-	responsesError := path == "/v1/responses" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge)
+	isResponses := c.Request.URL.Path == "/v1/responses"
 	if transformChat && resp.StatusCode == http.StatusOK {
 		var request struct {
 			Stream *bool `json:"stream"`
@@ -256,13 +256,17 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		if err = json.Unmarshal(body, &request); err == nil {
 			err = copyCloudChatResponse(c.Writer, resp.Body, request.Stream == nil || *request.Stream)
 		}
-	} else if responsesError {
+		if isResponses && err != nil && openai.IsContextLengthMessage(err.Error()) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	} else if isResponses && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge) {
 		// Keep small errors together across short reads. Larger bodies still stream.
 		var errorBody []byte
 		if errorBody, err = io.ReadAll(io.LimitReader(resp.Body, maxCloudErrorBodySize+1)); err == nil {
 			if len(errorBody) > maxCloudErrorBodySize {
 				err = copyProxyResponseBody(c.Writer, io.MultiReader(bytes.NewReader(errorBody), resp.Body))
-			} else {
+			} else if !transformChat {
 				switch strings.ToLower(resp.Header.Get("Content-Encoding")) {
 				case "", "identity":
 					errorBody = withResponsesContextLengthCode(errorBody)
@@ -270,6 +274,8 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 					errorBody = withGzipResponsesContextLengthCode(errorBody)
 				}
 				err = copyProxyResponseBody(c.Writer, bytes.NewReader(errorBody))
+			} else if len(errorBody) > 0 {
+				_, err = c.Writer.Write(errorBody)
 			}
 		}
 	} else {
