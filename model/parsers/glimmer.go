@@ -208,7 +208,7 @@ func (p *GlimmerParser) follow(tag, after string, done bool) (wait bool) {
 	if !wraps && p.lines.inCode() || tag == glimmerParamOpen && !p.shows() {
 		return false
 	}
-	return p.nest.follow(tag, after, 0, done)
+	return p.nest.follow(tag, after, done)
 }
 
 // shows reports whether this is in a call that's only shown.

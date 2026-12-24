@@ -23,21 +23,17 @@ const (
 	glimmerParamClose  = "</atem:parameter>"
 )
 
-// glimmerNest is the tags that are open. Arguments and text can have calls too.
-type glimmerNest []glimmerOpenTag
-
-type glimmerOpenTag struct {
-	tag string
-	at  int
-}
+// glimmerNest is the opening tags of calls that aren't closed yet. Arguments and
+// text can have calls too.
+type glimmerNest []string
 
 func (n glimmerNest) has(tag string) bool {
-	return slices.ContainsFunc(n, func(open glimmerOpenTag) bool { return open.tag == tag })
+	return slices.Contains(n, tag)
 }
 
-// follow adds the tag that's at a position, or takes out the one it closes, with
-// what's open in that. It reports whether after needs more text to tell.
-func (n *glimmerNest) follow(tag, after string, at int, done bool) (wait bool) {
+// follow adds an opening tag, or takes out the one that a tag closes, with what's
+// open in that. It reports whether after, the text behind it, needs to go on.
+func (n *glimmerNest) follow(tag, after string, done bool) (wait bool) {
 	switch tag {
 	case glimmerCallsClose:
 		n.close(glimmerCallsOpen)
@@ -53,20 +49,20 @@ func (n *glimmerNest) follow(tag, after string, at int, done bool) (wait bool) {
 		fallthrough
 	case glimmerCallsOpen:
 		if len(*n) < 1000 {
-			*n = append(*n, glimmerOpenTag{tag, at})
+			*n = append(*n, tag)
 		}
 	}
 	return false
 }
 
-func (n *glimmerNest) close(tag string) (open glimmerOpenTag, ok bool) {
+func (n *glimmerNest) close(tag string) bool {
 	for i, open := range slices.Backward(*n) {
-		if open.tag == tag {
+		if open == tag {
 			*n = (*n)[:i]
-			return open, true
+			return true
 		}
 	}
-	return open, false
+	return false
 }
 
 // readCall reads a tool call once all of it is here:
@@ -94,7 +90,7 @@ func (p *GlimmerParser) readCall(text string, done bool) (bool, error) {
 		}
 		switch tag {
 		default:
-			if p.nest.follow(tag, rest[len(tag):], p.pos, done) {
+			if p.nest.follow(tag, rest[len(tag):], done) {
 				return false, nil
 			}
 		case glimmerEndMessageTag, glimmerEndTurnTag:
@@ -114,7 +110,7 @@ func (p *GlimmerParser) readCall(text string, done bool) (bool, error) {
 				return true, nil
 			}
 			p.tries++
-			p.nest = glimmerNest{{tag: glimmerCallsOpen}, {tag: glimmerInvokeOpen}, {tag: glimmerParamOpen}}
+			p.nest = glimmerNest{glimmerCallsOpen, glimmerInvokeOpen, glimmerParamOpen}
 		}
 		p.pos += max(1, len(tag))
 	}
@@ -280,13 +276,13 @@ func glimmerValueLen(s string, reading glimmerReading, expected func(string) boo
 		after := strings.TrimLeft(s[i+len(tag):], glimmerSpace)
 		switch tag {
 		default:
-			nest.follow(tag, after, i, true)
+			nest.follow(tag, after, true)
 		case glimmerEndMessageTag, glimmerEndTurnTag:
 			if _, n, _ := glimmerHeader(after, false); n > 0 && reading != glimmerNested {
 				nest = nil
 			}
 		case glimmerParamClose:
-			param, quoted := nest.close(glimmerParamOpen)
+			quoted := nest.close(glimmerParamOpen)
 			if next, ok := strings.CutPrefix(after, glimmerParamOpen); ok {
 				name, _, _ := glimmerAttribute(next, true)
 				if !quoted || reading == glimmerGuess && expected(name) {
@@ -294,14 +290,20 @@ func glimmerValueLen(s string, reading glimmerReading, expected func(string) boo
 				}
 			} else if after, ok := strings.CutPrefix(after, glimmerInvokeClose); ok {
 				after = strings.TrimPrefix(strings.TrimLeft(after, glimmerSpace), glimmerCallsClose)
-				ends := glimmerCallEnds(after)
-				// If a whole call was quoted last, the model stopped before the
-				// end of its own. But a file can also quote just the start of one.
-				inInvoke := len(nest) > 0 && nest[len(nest)-1].tag == glimmerInvokeOpen
-				if ends && (!quoted || reading == glimmerGuess && !(inInvoke && !strings.Contains(s[param.at:i], "\n"))) {
+				switch ends := glimmerCallEnds(after); {
+				case ends && !quoted:
 					return i
-				}
-				if reading == glimmerGuess && !quoted && early < 0 {
+				case reading != glimmerGuess:
+				case ends:
+					// If the call can have ended early, and the text after that
+					// has only whole calls, this is the end of one of those.
+					nest.close(glimmerInvokeOpen)
+					nest.close(glimmerCallsOpen)
+					if early >= 0 && len(nest) == 0 {
+						return early
+					}
+					return i
+				case !quoted && early < 0:
 					early = i
 				}
 			}
