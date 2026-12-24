@@ -2360,6 +2360,8 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 }
 
 func RunServer(_ *cobra.Command, _ []string) error {
+	envconfig.ApplyServerConfigEnv()
+
 	if err := initializeKeypair(); err != nil {
 		return err
 	}

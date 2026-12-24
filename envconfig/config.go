@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -393,13 +395,15 @@ func Var(key string) string {
 
 // serverConfigData holds the parsed fields from ~/.ollama/server.json.
 type serverConfigData struct {
-	DisableOllamaCloud bool `json:"disable_ollama_cloud,omitempty"`
+	DisableOllamaCloud bool           `json:"disable_ollama_cloud,omitempty"`
+	Env                map[string]any `json:"env,omitempty"`
 }
 
 var (
 	serverCfgMu     sync.RWMutex
 	serverCfgLoaded bool
 	serverCfg       serverConfigData
+	serverEnvKeys   []string
 )
 
 func loadServerConfig() {
@@ -447,6 +451,53 @@ func ReloadServerConfig() {
 	serverCfgMu.Unlock()
 
 	loadServerConfig()
+}
+
+// ApplyServerConfigEnv sets each variable in the env object of
+// ~/.ollama/server.json that is not already set in the process environment,
+// so the value reaches both envconfig and runner subprocesses. String,
+// number, and boolean values are accepted.
+func ApplyServerConfigEnv() {
+	loadServerConfig()
+	env := cachedServerConfig().Env
+
+	var applied []string
+	for _, key := range slices.Sorted(maps.Keys(env)) {
+		if _, ok := os.LookupEnv(key); ok {
+			continue
+		}
+
+		var value string
+		switch v := env[key].(type) {
+		case string:
+			value = v
+		case float64:
+			value = strconv.FormatFloat(v, 'f', -1, 64)
+		case bool:
+			value = strconv.FormatBool(v)
+		default:
+			slog.Warn("envconfig: ignoring non-scalar value in server config env", "key", key)
+			continue
+		}
+
+		if err := os.Setenv(key, value); err != nil {
+			slog.Warn("envconfig: could not set variable from server config env", "key", key, "error", err)
+			continue
+		}
+		applied = append(applied, key)
+	}
+
+	serverCfgMu.Lock()
+	serverEnvKeys = applied
+	serverCfgMu.Unlock()
+}
+
+// ServerConfigEnvKeys returns the names of the variables that the last call
+// to ApplyServerConfigEnv set, sorted.
+func ServerConfigEnvKeys() []string {
+	serverCfgMu.RLock()
+	defer serverCfgMu.RUnlock()
+	return slices.Clone(serverEnvKeys)
 }
 
 // NoCloud returns true if Ollama cloud features are disabled,

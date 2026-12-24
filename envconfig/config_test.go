@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -433,6 +434,93 @@ func TestNoCloud(t *testing.T) {
 
 			if got := NoCloudSource(); got != tt.wantSource {
 				t.Errorf("NoCloudSource() = %q, want %q", got, tt.wantSource)
+			}
+		})
+	}
+}
+
+func TestApplyServerConfigEnv(t *testing.T) {
+	tests := []struct {
+		name          string
+		env           map[string]string
+		configContent string
+		want          map[string]string
+		wantKeys      []string
+	}{
+		{
+			name:          "sets unset variables",
+			configContent: `{"env": {"OLLAMA_TEST_A": "10.3.0", "OLLAMA_TEST_B": 2, "OLLAMA_TEST_C": true}}`,
+			want:          map[string]string{"OLLAMA_TEST_A": "10.3.0", "OLLAMA_TEST_B": "2", "OLLAMA_TEST_C": "true"},
+			wantKeys:      []string{"OLLAMA_TEST_A", "OLLAMA_TEST_B", "OLLAMA_TEST_C"},
+		},
+		{
+			name:          "environment takes precedence",
+			env:           map[string]string{"OLLAMA_TEST_A": "from-env", "OLLAMA_TEST_B": ""},
+			configContent: `{"env": {"OLLAMA_TEST_A": "from-config", "OLLAMA_TEST_B": "from-config", "OLLAMA_TEST_C": "from-config"}}`,
+			want:          map[string]string{"OLLAMA_TEST_A": "from-env", "OLLAMA_TEST_B": "", "OLLAMA_TEST_C": "from-config"},
+			wantKeys:      []string{"OLLAMA_TEST_C"},
+		},
+		{
+			name:          "non-scalar values ignored",
+			configContent: `{"env": {"OLLAMA_TEST_A": ["x"], "OLLAMA_TEST_B": null, "OLLAMA_TEST_C": "ok"}}`,
+			want:          map[string]string{"OLLAMA_TEST_C": "ok"},
+			wantKeys:      []string{"OLLAMA_TEST_C"},
+		},
+		{
+			name:          "kept alongside other settings",
+			configContent: `{"disable_ollama_cloud": true, "env": {"OLLAMA_TEST_A": "x"}}`,
+			want:          map[string]string{"OLLAMA_TEST_A": "x"},
+			wantKeys:      []string{"OLLAMA_TEST_A"},
+		},
+		{
+			name:          "no env object",
+			configContent: `{"disable_ollama_cloud": true}`,
+		},
+		{
+			name:          "invalid config ignored",
+			configContent: `{invalid json`,
+		},
+		{
+			name: "no config file",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			if tt.configContent != "" {
+				configDir := filepath.Join(home, ".ollama")
+				if err := os.MkdirAll(configDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(configDir, "server.json"), []byte(tt.configContent), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setTestHome(t, home)
+
+			for _, key := range []string{"OLLAMA_TEST_A", "OLLAMA_TEST_B", "OLLAMA_TEST_C"} {
+				// t.Setenv restores the original state after the test
+				t.Setenv(key, "")
+				if v, ok := tt.env[key]; ok {
+					t.Setenv(key, v)
+				} else {
+					os.Unsetenv(key)
+				}
+			}
+
+			ApplyServerConfigEnv()
+
+			for _, key := range []string{"OLLAMA_TEST_A", "OLLAMA_TEST_B", "OLLAMA_TEST_C"} {
+				got, gotOK := os.LookupEnv(key)
+				want, wantOK := tt.want[key]
+				if got != want || gotOK != wantOK {
+					t.Errorf("%s = %q (set %v), want %q (set %v)", key, got, gotOK, want, wantOK)
+				}
+			}
+
+			if got := ServerConfigEnvKeys(); !slices.Equal(got, tt.wantKeys) {
+				t.Errorf("ServerConfigEnvKeys() = %v, want %v", got, tt.wantKeys)
 			}
 		})
 	}
