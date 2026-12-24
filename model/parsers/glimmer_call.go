@@ -136,8 +136,9 @@ func (p *GlimmerParser) finishCall(text string) (bool, error) {
 		return true, nil
 	}
 	p.calls = append(p.calls, whole...)
-	if p.cutOff && (len(p.nest) > 0 || !strings.HasSuffix(strings.TrimRight(text, glimmerSpace), glimmerCallsClose)) {
-		p.used, p.pos, err = p.used+len(text), 0, nil // it's only unfinished
+	closed := len(p.nest) == 0 && strings.HasSuffix(strings.TrimRight(text, glimmerSpace), glimmerCallsClose)
+	if p.cutOff && (!closed || errors.Is(err, errGlimmerUnfinished)) {
+		p.used, p.pos, err = p.used+len(text), 0, nil
 	}
 	return false, err
 }
@@ -222,6 +223,8 @@ func (p *GlimmerParser) parseCallsAs(s string, reading glimmerReading) (whole []
 	return nil, nil
 }
 
+var errGlimmerUnfinished = errors.New("unfinished parameter")
+
 func (p *GlimmerParser) parseCall(s string, reading glimmerReading) (call api.ToolCall, rest string, err error) {
 	name, rest := glimmerCallName(s)
 	if name == "" {
@@ -251,7 +254,7 @@ func (p *GlimmerParser) parseCall(s string, reading glimmerReading) (call api.To
 			return schema.has(next) && !used && next != key
 		})
 		if n < 0 {
-			return call, "", fmt.Errorf("unfinished parameter %q", key)
+			return call, "", fmt.Errorf("%w %q", errGlimmerUnfinished, key)
 		}
 		call.Function.Arguments.Set(key, schema.value(key, glimmerUnescape(value[:n])))
 		rest = value[n+len(glimmerParamClose):]

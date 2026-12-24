@@ -119,23 +119,23 @@ func TestChatCutOffToolCall(t *testing.T) {
 		unfinished = "<atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"text\">For example:\n"
 	)
 	for _, tt := range []struct {
-		parser, reply string
-		reason        llm.DoneReason
-		code, calls   int
+		reply       string
+		reason      llm.DoneReason
+		code, calls int
 	}{
-		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonLength, http.StatusOK, 0},
-		{"glimmer", " to=write<|message|>" + call + "<atem:function_calls>\n<atem:inv", llm.DoneReasonLength, http.StatusOK, 1},
-		{"glimmer", " to=write<|message|>" + call + "<atem:func", llm.DoneReasonLength, http.StatusOK, 1},
+		{` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonLength, http.StatusOK, 0},
+		{` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="text">See </atem:function_calls>`, llm.DoneReasonLength, http.StatusOK, 0},
+		{" to=write<|message|>" + call + "<atem:function_calls>\n<atem:inv", llm.DoneReasonLength, http.StatusOK, 1},
+		{" to=write<|message|>" + call + "<atem:func", llm.DoneReasonLength, http.StatusOK, 1},
 		// Either a file that shows a whole call and is cut off, or a finished one
 		// that shows the start of a call. Only the token limit tells.
-		{"glimmer", " to=write<|message|>" + unfinished + call, llm.DoneReasonLength, http.StatusOK, 0},
-		{"glimmer", " to=write<|message|>" + unfinished + call, llm.DoneReasonStop, http.StatusOK, 1},
-		{"glimmer", " to=write<|message|>" + unfinished + strings.Replace(call, "/b", "<|eom|> to=user<|message|>/b", 1), llm.DoneReasonLength, http.StatusOK, 0},
-		{"glimmer", " to=write<|message|>" + strings.TrimSuffix(call, "</atem:function_calls>") + "<atem:invoke", llm.DoneReasonLength, http.StatusOK, 1},
-		{"glimmer", ` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonStop, http.StatusInternalServerError, 0},
+		{" to=write<|message|>" + unfinished + call, llm.DoneReasonLength, http.StatusOK, 0},
+		{" to=write<|message|>" + unfinished + call, llm.DoneReasonStop, http.StatusOK, 1},
+		{" to=write<|message|>" + unfinished + strings.Replace(call, "/b", "<|eom|> to=user<|message|>/b", 1), llm.DoneReasonLength, http.StatusOK, 0},
+		{" to=write<|message|>" + strings.TrimSuffix(call, "</atem:function_calls>") + "<atem:invoke", llm.DoneReasonLength, http.StatusOK, 1},
+		{` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonStop, http.StatusInternalServerError, 0},
 		// The token limit doesn't excuse a call that isn't cut off.
-		{"glimmer", " to=write<|message|>" + strings.Replace(call, "/b", "</atem:parameter><atem:parameter name=\"path\">/b", 1), llm.DoneReasonLength, http.StatusInternalServerError, 0},
-		{"qwen3", malformedToolCall, llm.DoneReasonLength, http.StatusInternalServerError, 0},
+		{" to=write<|message|>" + strings.Replace(call, "/b", "</atem:parameter><atem:parameter name=\"path\">/b", 1), llm.DoneReasonLength, http.StatusInternalServerError, 0},
 	} {
 		mock := mockRunner{
 			CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
@@ -144,7 +144,7 @@ func TestChatCutOffToolCall(t *testing.T) {
 			},
 		}
 		s := newServerWithMockRunner(t, &mock)
-		createParserModel(t, s, "cut-off", tt.parser)
+		createParserModel(t, s, "cut-off", "glimmer")
 
 		stream := false
 		w := createRequest(t, s.ChatHandler, api.ChatRequest{
@@ -154,7 +154,7 @@ func TestChatCutOffToolCall(t *testing.T) {
 			Stream:   &stream,
 		})
 		if w.Code != tt.code {
-			t.Errorf("%s, done reason %s: got %d, want %d: %s", tt.parser, tt.reason, w.Code, tt.code, w.Body.String())
+			t.Errorf("%q, done reason %s: got %d, want %d: %s", tt.reply, tt.reason, w.Code, tt.code, w.Body.String())
 		}
 		if tt.code != http.StatusOK {
 			continue

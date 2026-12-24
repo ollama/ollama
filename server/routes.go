@@ -3475,19 +3475,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			if builtinParser != nil {
 				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
 
-				cutOff := r.Done && r.DoneReason == llm.DoneReasonLength
-				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done && !cutOff)
-				if err == nil && cutOff {
-					cutOffParser, ok := builtinParser.(parsers.CutOffParser)
-					if ok {
-						cutOffParser.CutOff()
-					}
-					moreContent, moreThinking, moreCalls, moreErr := builtinParser.Add("", true)
-					content, thinking, toolCalls = content+moreContent, thinking+moreThinking, append(toolCalls, moreCalls...)
-					if ok {
-						err = moreErr // from others, it can be about a call that's only unfinished
-					}
+				if p, ok := builtinParser.(parsers.CutOffParser); ok && r.Done && r.DoneReason == llm.DoneReasonLength {
+					p.CutOff()
 				}
+				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done)
 				if err != nil {
 					parserErr = err
 					cancel()
