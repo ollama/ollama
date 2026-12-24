@@ -15,29 +15,37 @@ import (
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/app/catalog"
 )
 
 // eachFetch asks about every web page: opening one can send data in its
 // address, so allowing one page doesn't allow the next.
-type eachFetch struct{ tools.WebFetch }
+type eachFetch struct {
+	tools.WebFetch
+	keeper
+}
 
 func (*eachFetch) ApprovalScopeIn(map[string]any, string) string { return "" }
+
+func (f *eachFetch) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
+	return f.reached(f.WebFetch.Execute(ctx, tc, args))
+}
 
 // seenFetch is for chats that aren't in agent mode. It doesn't ask, and opens
 // only addresses that are in the chat already, from the person or the web, so
 // none can carry what else is in it.
 type seenFetch struct {
 	tools.WebFetch
-	seen func(address string) bool
+	keeper
 }
 
 func (*seenFetch) RequiresApproval(map[string]any, string) bool { return false }
 
 func (f *seenFetch) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
-	if address, _ := args["url"].(string); !f.seen(address) {
+	if address, _ := args["url"].(string); !f.cs.seen(f.v, address) {
 		return agent.ToolResult{}, errors.New("only addresses the user gave or a web search found can be opened. Search for it first")
 	}
-	return f.WebFetch.Execute(ctx, tc, args)
+	return f.reached(f.WebFetch.Execute(ctx, tc, args))
 }
 
 // seen says a web address is in what the person said or what came from the web.
@@ -58,9 +66,53 @@ func (cs *chats) seen(v *view, address string) bool {
 
 // search searches without asking: the person turned web search on, and a
 // search goes only to ollama.com. What it finds is read like any page.
-type search struct{ tools.WebSearch }
+type search struct {
+	tools.WebSearch
+	keeper
+}
 
 func (*search) RequiresApproval(map[string]any, string) bool { return false }
+
+func (s *search) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
+	return s.reached(s.WebSearch.Execute(ctx, tc, args))
+}
+
+// webDown is all the model hears when the person's account can't use the web, as
+// a card says the rest (webProblem).
+const webDown = "the web isn't available right now. Don't try it again in this reply. Answer from what you know, and if that may be out of date, say so in a few words"
+
+// reached ends a call to the web. Why the person's account was turned down is
+// kept for the call's block.
+func (k keeper) reached(r agent.ToolResult, err error) (agent.ToolResult, error) {
+	if err == nil || webProblem(err.Error()) == nil {
+		return r, err
+	}
+	k.cs.mu.Lock()
+	k.v.refused = err.Error()
+	k.cs.mu.Unlock()
+	return r, errors.New(webDown)
+}
+
+// skipWeb has a chat, or all of them, go on without the web, or with it again.
+func (cs *chats) skipWeb(id string, skip bool) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	for _, v := range cs.views {
+		if id == "" || v.info.ID == id {
+			v.noWeb = skip
+		}
+	}
+}
+
+// webProblem is what's wrong with the person's account for using the web, if
+// that's why a call to it failed.
+func webProblem(text string) *Problem {
+	p := catalog.ProblemOf(text)
+	if p == nil || !slices.Contains([]string{"signin", "plan", "billing", "limit"}, p.Kind) {
+		return nil
+	}
+	return &Problem{Kind: p.Kind, Notice: p.Notice("Web search")}
+}
 
 // openFolder moves a chat to the folder the person wants the work in, which it
 // makes if it isn't there. Files can be read and changed only in the chat's

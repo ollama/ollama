@@ -262,6 +262,7 @@
   --animate-arrive: arrive 0.36s var(--ease-arrive);
   --animate-rise: rise 0.22s ease-out;
   --animate-grow: grow 0.3s var(--ease-card);
+  --animate-peek: peek 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) 0.2s backwards;
   --animate-pop: pop 0.5s var(--ease-press) backwards;
   --animate-fade: fade 0.2s;
   --animate-menu: menu 0.14s ease-out;
@@ -336,6 +337,11 @@
     from {
       opacity: 0;
       transform: translateY(6px);
+    }
+  }
+  @keyframes peek {
+    from {
+      transform: translateY(100%);
     }
   }
   @keyframes grow {

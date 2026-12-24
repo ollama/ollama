@@ -8,11 +8,10 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { call, windows } from "./bridge";
+import { call } from "./bridge";
 import { named } from "./Keys";
 import { Markdown, begun } from "./Markdown";
 import { changed } from "./motion";
-import { Ask, type Answer } from "./Ask";
 import { Counts, Diff, UndoButton, filesChanged } from "./Side";
 import {
   agentMode,
@@ -26,6 +25,7 @@ import {
   setPrefs,
   showPanel,
   signIn,
+  skipWeb,
   startEditing,
   unedit,
   useKept,
@@ -37,6 +37,7 @@ import {
   CopyButton,
   FileTile,
   Icon,
+  Mark,
   Pill,
   Switch,
   ago,
@@ -106,6 +107,16 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
     failed >= 0 &&
     blocks.slice(failed + 1).every((b) => b.kind === "end")
       ? blocks.findLast((b, i) => i < failed && b.kind === "user")?.id
+      : undefined;
+  // What the latest reply couldn't use the web for, unless it's been skipped.
+  const asked = blocks.findLast((b) => b.kind === "user");
+  const offline =
+    useStore((s) => s.app?.prefs.webSearch && !s.skipped.includes(id)) &&
+    !working &&
+    asked
+      ? blocks
+          .slice(blocks.indexOf(asked))
+          .findLast((b) => b.kind === "tool" && b.problem)?.problem
       : undefined;
   // What comes after a message being changed goes once it's sent.
   const going = editing ? blocks.findIndex((b) => b.id === editing) : -1;
@@ -199,6 +210,11 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
           </Fragment>
         );
       })}
+      {offline && !retry && (
+        <div className="mt-5">
+          <ProblemCard problem={offline} retry={asked!.id} web />
+        </div>
+      )}
       {working && !busy && <Typing note={chat.note} />}
     </div>
   );
@@ -887,67 +903,99 @@ function Approval({ chat, block: b }: { chat: string; block: Block }) {
   );
 }
 
-// ProblemCard is a turn that failed for a reason the person can fix, such
-// as signing in to use a cloud model, asked as Ask asks. On the latest
-// one, its answers fix it: sign in, or use a model here instead, and then
-// try the message again.
+// pictures are the icons of problems that aren't with Ollama's cloud.
+const pictures: Record<string, string> = {
+  missing: "arrow.down.circle",
+  server: "exclamationmark",
+  review: "lock.shield",
+};
+
+// ProblemCard is why a reply failed, or couldn't use the web, when it's
+// something the person can fix, such as needing a plan. On the latest one,
+// its buttons fix it, or go on without, with a model here. Once they've been to
+// ollama.com, trying again comes first. For Ollama's cloud, Ollama comes up over
+// its edge.
 function ProblemCard({
   problem,
   retry,
+  web,
 }: {
   problem: NonNullable<Block["problem"]>;
   // retry is the message to answer again.
   retry?: string;
+  web?: boolean;
 }) {
   const signedIn = useStore((s) => s.account?.signedIn);
   const model = useStore((s) => s.app?.prefs.model ?? "");
   const [models] = useKept("models");
-  const signin = problem.kind === "signin";
+  const [went, setWent] = useState(false);
+  const { kind, title, detail, link, url } = problem;
   const local = models?.models.find((m) => !m.cloud && m.installed);
-  const fixed = signin ? !!signedIn || !isCloud(model) : !isCloud(model);
-  const answers: Answer[] = [];
-  if (problem.kind === "review") {
-    // Auto review stopped a command: the card says why, and asks nothing.
-  } else if (retry && fixed) {
-    answers.push({
-      label: "Try again",
-      note: `With ${modelName(model)}`,
-      onPick: () => again(retry),
-    });
-  } else if (retry) {
-    if (signin) {
-      answers.push({
-        label: problem.link || "Sign in",
-        onPick: () => signIn(),
-      });
-    } else if (problem.url && problem.link) {
-      const url = problem.url;
-      answers.push({ label: problem.link, onPick: () => openURL(url) });
+  const fixed = (kind === "signin" && signedIn) || (!web && !isCloud(model));
+
+  type Button = { label: string; onClick(): void };
+  const buttons: Button[] = [];
+  // Auto review stopped a command: the card says why, and asks nothing.
+  if (retry && kind !== "review") {
+    if (!fixed) {
+      if (kind === "signin")
+        buttons.push({ label: link || "Sign in", onClick: () => signIn() });
+      else if (url && link)
+        buttons.push({
+          label: link,
+          onClick: () => {
+            openURL(url);
+            setWent(true);
+          },
+        });
     }
-    if (local) {
-      answers.push({
+    if (fixed || went || !buttons.length)
+      buttons.unshift({
+        label:
+          fixed && !web ? `Try again with ${modelName(model)}` : "Try again",
+        onClick: () => again(retry),
+      });
+    if (!fixed && web)
+      buttons.push({ label: "Skip for now", onClick: skipWeb });
+    else if (!fixed && local)
+      buttons.push({
         label: `Use ${modelName(local.name)}`,
-        note: `Runs on your ${windows ? "PC" : "Mac"}`,
-        onPick: () => setPrefs({ model: local.name, effort: "" }),
+        onClick: async () => {
+          if (await setPrefs({ model: local.name, effort: "" })) again(retry);
+        },
       });
-    }
-    if (!signin)
-      answers.push({ label: "Try again", onPick: () => again(retry) });
   }
   return (
-    <Ask
-      icon={
-        {
-          signin: "person.crop.circle",
-          missing: "arrow.down.circle",
-          server: "exclamationmark",
-          review: "lock.shield",
-        }[problem.kind] ?? "cloud"
-      }
-      title={problem.title}
-      detail={problem.detail}
-      answers={answers}
-    />
+    <div
+      className={`${askCard} flex origin-bottom-left animate-arrive items-center gap-5 overflow-hidden p-5`}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="text-[16px] leading-[22px] font-semibold">{title}</div>
+        {detail && (
+          <div className="mt-1 text-[14px] leading-[1.5] text-muted">
+            {detail}
+          </div>
+        )}
+        {buttons.length > 0 && (
+          <div className="mt-4 flex flex-wrap gap-2">
+            {buttons.map((b, i) => (
+              <Pill key={b.label} primary={i === 0} onClick={b.onClick}>
+                {b.label}
+              </Pill>
+            ))}
+          </div>
+        )}
+      </div>
+      {pictures[kind] ? (
+        <span className="mr-1 text-muted">
+          <Icon name={pictures[kind]} size={30} />
+        </span>
+      ) : (
+        <span className="mr-5 -mb-6 animate-peek self-end motion-reduce:animate-none">
+          <Mark size={82} alive />
+        </span>
+      )}
+    </div>
   );
 }
 
@@ -1361,14 +1409,20 @@ const host = (url: string) => {
 
 // summary says what calls did, by kind, in the order they first came, with
 // how many failed or were stopped, and then what didn't run: "Ran 4 commands
-// (1 failed), read 2 files; 1 command didn't run".
+// (1 failed), read 2 files; 1 command didn't run". A kind that only failed is
+// what it couldn't do, but a command that failed did run.
 function summary(blocks: Block[]): string {
   const kept = (b: Block) => b.state === "denied" || b.state === "skipped";
   const ran = blocks.filter((b) => !kept(b));
+  const failures = ran.filter((b) => b.state === "failed");
+  const count = byKind(failures);
+  const never = byKind(ran).filter(
+    ([k, n]) => fails[k] && count.some(([f, m]) => f === k && m === n),
+  );
   let text = byKind(ran)
-    .map(([k, n]) => says[k](n))
+    .map(([k, n]) => (never.some(([f]) => f === k) ? fails : says)[k](n))
     .join(", ");
-  const failed = ran.filter((b) => b.state === "failed").length;
+  const failed = never.reduce((left, [, n]) => left - n, failures.length);
   const stopped = ran.filter((b) => b.state === "stopped").length;
   const notes = [stopped && `${stopped} stopped`, failed && `${failed} failed`];
   if (notes.some(Boolean)) text += ` (${notes.filter(Boolean).join(", ")})`;
@@ -1398,6 +1452,19 @@ const says: Record<string, (n: number) => string> = {
   web: (n) => (n === 1 ? "searched the web" : `searched the web ${n} times`),
   page: (n) => `read ${plural(n, "web page")}`,
   other: (n) => `used ${plural(n, "tool")}`,
+};
+
+const some = (n: number, one: string) =>
+  n === 1 ? "a " + one : plural(n, one);
+
+const fails: Record<string, (n: number) => string> = {
+  read: (n) => `couldn't read ${some(n, "file")}`,
+  change: (n) => `couldn't change ${some(n, "file")}`,
+  skill: (n) => `couldn't use ${some(n, "skill")}`,
+  folder: () => "couldn't move to another folder",
+  web: () => "couldn't search the web",
+  page: (n) => `couldn't read ${some(n, "web page")}`,
+  other: (n) => `couldn't use ${some(n, "tool")}`,
 };
 
 const were = (n: number) => (n === 1 ? "wasn't" : "weren't");

@@ -49,7 +49,8 @@ type Block struct {
 	Patch  string         `json:"patch,omitempty"`
 	Model  string         `json:"model,omitempty"`
 	Local  bool           `json:"local,omitempty"`
-	// Problem is set on an error block the person can do something about.
+	// Problem is set on an error block, or a web call that failed, when the
+	// person can do something about it.
 	Problem *Problem `json:"problem,omitempty"`
 	// Files are what a user block's message came with.
 	Files []Attached `json:"files,omitempty"`
@@ -220,6 +221,9 @@ type view struct {
 	note    string
 	// incognito says the chat is never kept, and the lists leave it out.
 	incognito bool
+	// noWeb says the person skipped what using the web needs, so the chat goes
+	// on without it.
+	noWeb bool
 	// auto says its title isn't the person's, so its model may name it, titled
 	// that it has, and naming that its title is its first message's until the
 	// model has had a look.

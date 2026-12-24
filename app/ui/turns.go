@@ -54,6 +54,8 @@ type conversation struct {
 	// tokens, or 0 if that isn't known, and system and tools how much of it
 	// Ollama's instructions and tools do.
 	used, window, system, tools int
+	// refused is why the person's account last couldn't use the web.
+	refused string
 	// outputs are what commands printed that was too long for the model,
 	// which can read more of it.
 	outputs tools.ShellOutputs
@@ -922,7 +924,9 @@ func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session,
 	if p.Agent {
 		system += aboutWorktree(c.Folder)
 	}
-	web := p.WebSearch && online
+	cs.mu.Lock()
+	web := p.WebSearch && online && !k.v.noWeb
+	cs.mu.Unlock()
 	if !usesTools || (!p.Agent && !web) {
 		s.DisableTools = true
 		opts.SystemPrompt = system
@@ -935,11 +939,11 @@ func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session,
 		}
 	}
 	if web {
-		s.Tools.Register(&search{tools.WebSearch{Client: cs.client}})
+		s.Tools.Register(&search{tools.WebSearch{Client: cs.client}, k})
 		if fetch := (tools.WebFetch{Client: cs.client}); p.Agent {
-			s.Tools.Register(&eachFetch{fetch})
+			s.Tools.Register(&eachFetch{fetch, k})
 		} else {
-			s.Tools.Register(&seenFetch{fetch, func(address string) bool { return cs.seen(k.v, address) }})
+			s.Tools.Register(&seenFetch{fetch, k})
 		}
 	}
 	if !p.Agent {
@@ -1140,6 +1144,9 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 			b.State = "stopped"
 		}
 		b.Output, b.Patch = clip(plain(p.Content)), ""
+		if b.State == "failed" && strings.HasSuffix(p.Content, webDown) {
+			b.Output, b.Problem = "Error: "+v.refused, webProblem(v.refused)
+		}
 		if p.ToolName == "edit" && b.State == "done" {
 			// The edit tool says what it changed, then the diff.
 			if summary, diff, ok := strings.Cut(p.Content, "\n"); ok && strings.HasPrefix(diff, "--- ") {

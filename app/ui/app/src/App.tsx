@@ -171,7 +171,7 @@ function IncognitoBar() {
 // browser starts an element's animation over each time it shows, as the
 // chat does coming back from another page. What plays on hover can play
 // again.
-const arrivals = new Set(["arrive", "rise", "grow", "fade", "pop"]);
+const arrivals = new Set(["arrive", "rise", "grow", "peek", "fade", "pop"]);
 function settle(e: AnimationEvent<HTMLElement>) {
   if (arrivals.has(e.animationName)) {
     (e.target as HTMLElement).style.animation = "none";

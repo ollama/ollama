@@ -186,7 +186,7 @@ export function CloudAsk() {
   const answers: Answer[] = [
     {
       label: "Sign in to send",
-      note: "An account is free. Cloud models use credits or a paid plan.",
+      note: "An account is free. Cloud models require a plan or usage credits.",
       onPick: () => sendAsked(),
     },
   ];

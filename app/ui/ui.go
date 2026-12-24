@@ -103,6 +103,9 @@ type Server struct {
 	// signedOut is set while ollama.com last said the person isn't signed
 	// in, as the page last asked.
 	signedOut atomic.Bool
+	// plan is the person's plan on ollama.com as last heard. A new one may
+	// come with the web.
+	plan string
 	// deleted is the last chat deleted, until it can't be brought back.
 	deleted *view
 	// pulling is how big each model that's downloading is, as far as is known.
@@ -256,6 +259,9 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return s.chats.changesIn(ctx, a.ID, a.Block)
 	case "command.stop", "command.background":
 		return nil, s.chats.command(a.ID, a.Block, op == "command.stop")
+	case "chat.skipWeb":
+		s.chats.skipWeb(a.ID, true)
+		return nil, nil
 	case "chat.look":
 		s.chats.lookAt(a.ID)
 		return nil, nil
@@ -351,6 +357,15 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 	case "account":
 		a := account(ctx, s.Client)
 		s.signedOut.Store(a.SigninURL != "")
+		if a.Plan != "" {
+			s.mu.Lock()
+			changed := s.plan != "" && s.plan != a.Plan
+			s.plan = a.Plan
+			s.mu.Unlock()
+			if changed {
+				s.chats.skipWeb("", false)
+			}
+		}
 		return a, nil
 	case "account.signout":
 		err := s.Client.Signout(ctx)

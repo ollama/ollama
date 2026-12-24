@@ -110,6 +110,8 @@ func TestProblemOf(t *testing.T) {
 		{`404 Not Found: model "fake" not found`, &Problem{Kind: "missing"}},
 		{"dial tcp 127.0.0.1:11434: connect: connection refused", &Problem{Kind: "server"}},
 		{"took 401ms", nil},
+		{"Add usage credits to use web search, or subscribe and save up to 66%: https://ollama.com/plans", &Problem{Kind: "plan", Upgrade: true}},
+		{"you have reached your web search request limit, upgrade for higher limits: https://ollama.com/upgrade", &Problem{Kind: "limit", Upgrade: true}},
 	} {
 		got := ProblemOf(tt.message)
 		if (got == nil) != (tt.want == nil) || (got != nil && *got != *tt.want) {
@@ -123,7 +125,7 @@ func TestNotice(t *testing.T) {
 	if n.Title != "You've reached your weekly cloud limit" || n.URL != UpgradeURL {
 		t.Errorf("notice = %+v", n)
 	}
-	if n := (Problem{Kind: "plan", Upgrade: true}).Notice("kimi-k3.1-pro"); n.Title != "kimi-k3.1-pro isn't included in free use" || n.URL != PlansURL {
+	if n := (Problem{Kind: "plan", Upgrade: true}).Notice("kimi-k3.1-pro"); n.Title != "kimi-k3.1-pro requires a plan or usage credits" || n.URL != PlansURL {
 		t.Errorf("notice = %+v", n)
 	}
 }

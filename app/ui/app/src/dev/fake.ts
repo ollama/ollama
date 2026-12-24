@@ -552,6 +552,7 @@ export function fake(emit: (e: Event) => void) {
       chats.set(a.id, c);
       event({ type: "chat.changed", chat: c.chat });
     },
+    "chat.skipWeb": () => null,
     "model.warm": () => null,
     "chat.usage": (a) => {
       const c = chats.get(a.id)?.chat.context;
@@ -938,13 +939,47 @@ export function fake(emit: (e: Event) => void) {
     ) {
       add({
         kind: "error",
-        text: "Sign in to use GLM 5.3.",
+        text: "GLM 5.3 needs an Ollama account.",
         problem: {
           kind: "signin",
-          title: "Sign in to use GLM 5.3",
+          title: "GLM 5.3 needs an Ollama account",
           detail:
-            "GLM 5.3 runs in Ollama's cloud, which uses credits or a paid plan. An account is free.",
+            "An account is free. Ollama's cloud requires a plan or usage credits.",
           link: "Sign in",
+        },
+      });
+      return end("failed");
+    }
+    if (/credit/i.test(text)) {
+      if (!/cloud$/.test(state.prefs.model)) {
+        add({
+          kind: "tool",
+          name: "web_search",
+          args: { query: "tallest lighthouse" },
+          state: "failed",
+          output:
+            "Error: Add usage credits to use web search, or subscribe and save up to 66%: https://ollama.com/plans",
+          problem: {
+            kind: "plan",
+            title: "Web search requires a plan or usage credits",
+            link: "See plans",
+            url: "https://ollama.com/plans",
+          },
+        });
+        add({
+          kind: "text",
+          text: "The tallest lighthouse is in Jeddah, at about **133 meters**. I couldn't search, so that may be out of date.",
+        });
+        return end("done");
+      }
+      add({
+        kind: "error",
+        text: "GLM 5.3 requires a plan or usage credits.",
+        problem: {
+          kind: "plan",
+          title: "GLM 5.3 requires a plan or usage credits",
+          link: "See plans",
+          url: "https://ollama.com/plans",
         },
       });
       return end("failed");

@@ -27,7 +27,7 @@ type Problem struct {
 
 var (
 	limitReason  = regexp.MustCompile(`(session|weekly|monthly|team) usage limit`)
-	unauthorized = regexp.MustCompile(`\b401\b|(?i)\bunauthorized\b`)
+	unauthorized = regexp.MustCompile(`\b401\b|(?i)\b(unauthorized|not authenticated)\b`)
 )
 
 // ProblemOf reads an error as the agent passes it on, with the server's or
@@ -35,7 +35,7 @@ var (
 func ProblemOf(message string) *Problem {
 	m := strings.ToLower(message)
 	switch {
-	case strings.Contains(m, "usage limit"):
+	case strings.Contains(m, "usage limit"), strings.Contains(m, "request limit"):
 		p := &Problem{Kind: "limit", Upgrade: strings.Contains(m, "upgrade") || strings.Contains(m, "subscribe")}
 		if r := limitReason.FindStringSubmatch(m); r != nil {
 			p.Reason = r[1]
@@ -64,15 +64,15 @@ type Notice struct {
 	URL    string `json:"url,omitempty"`
 }
 
-// Notice words p for model.
-func (p Problem) Notice(model string) Notice {
+// Notice words p for a model, or for web search, by its name.
+func (p Problem) Notice(name string) Notice {
 	switch p.Kind {
 	case "signin":
-		return Notice{Title: "Sign in to use " + model, Detail: model + " runs in Ollama's cloud, which uses credits or a paid plan. An account is free.", Link: "Sign in"}
+		return Notice{Title: name + " needs an Ollama account", Detail: "An account is free. Ollama's cloud requires a plan or usage credits.", Link: "Sign in"}
 	case "plan":
-		return Notice{Title: model + " isn't included in free use", Detail: "Subscribe to use it, or add usage credits.", Link: "See plans", URL: PlansURL}
+		return Notice{Title: name + " requires a plan or usage credits", Link: "See plans", URL: PlansURL}
 	case "missing":
-		return Notice{Title: "Couldn't find " + model, Detail: "Choose another model below, or download it from More models."}
+		return Notice{Title: "Couldn't find " + name, Detail: "Choose another model below, or download it from More models."}
 	case "server":
 		return Notice{Title: "Ollama isn't running", Detail: "It may still be starting. Try again in a moment."}
 	case "billing":

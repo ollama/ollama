@@ -58,6 +58,8 @@ export type State = {
   pulls: Record<string, Pull>;
   // removing are models being taken off this computer, while it can be undone.
   removing: string[];
+  // skipped are the chats where the person skipped what using the web needs.
+  skipped: string[];
   // toast is a short message at the bottom of the window.
   toast: string;
   // undo undoes what the toast says was done, while it offers to.
@@ -123,6 +125,7 @@ let state: State = {
   at: -1,
   pulls: {},
   removing: [],
+  skipped: [],
   toast: "",
   undo: null,
   seen: JSON.parse(seenBefore || "{}"),
@@ -850,6 +853,15 @@ export async function setPrefs(prefs: Partial<Prefs>): Promise<boolean> {
     toast(err);
     return false;
   }
+}
+
+// skipWeb puts away what using the web needs in the chat that's open, which
+// goes on without the web until the person has another plan.
+export function skipWeb() {
+  const id = state.open?.chat.id;
+  if (!id) return;
+  set({ skipped: [...state.skipped, id] });
+  call("chat.skipWeb", { id }).catch(toast);
 }
 
 // removeModel takes a model off this computer, once there's been time to undo it. If

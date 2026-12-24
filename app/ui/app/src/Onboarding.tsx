@@ -90,7 +90,7 @@ export function Onboarding() {
             </h1>
             <p className="text-[15px] leading-normal text-text2">
               Run models too large for this {computer}, and search the web. An
-              account is free, and cloud models use credits or a paid plan.
+              account is free, and cloud models require a plan or usage credits.
               Ollama never keeps or trains on your messages.
             </p>
             {account?.signedIn && (
