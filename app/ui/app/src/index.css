@@ -728,7 +728,10 @@
 
 /* Markdown in a reply. */
 @layer components {
+  /* A formula can draw anywhere around itself, and shouldn't over what isn't
+     the reply's, such as a command waiting to be allowed. */
   .md {
+    overflow: clip;
     user-select: text;
   }
   .md > :first-child {

@@ -13,17 +13,13 @@ export function math(text: string, live: boolean): string {
   const out = parts.map((part, i) => {
     // Every other part is code.
     if (i % 2) return part;
+    part = between(between(part, "[", "]", block), "(", ")", line);
     part = part
       .replace(
         /^([ \t]*)\$\$([^$]+)\$\$[ \t]*$/gm,
         (all, indent: string, tex: string) =>
           /^\s*\n[\s\S]*\n\s*$/.test(tex) ? all : block(tex, indent),
       )
-      .replace(
-        /(^[ \t]*)?\\\[([\s\S]+?)\\\]/gm,
-        (_, indent: string | undefined, tex: string) => block(tex, indent),
-      )
-      .replace(/\\\(([\s\S]+?)\\\)/g, (_, tex: string) => line(tex))
       .replace(
         /(^|[^\\$\w])\$(?![\s$])((?:\\.|[^$\\\n])*?[^\s\\])\$(?![\w$])/gm,
         (_, before: string, tex: string) => before + line(tex),
@@ -38,6 +34,33 @@ export function math(text: string, live: boolean): string {
     return at < 0 ? part : part.slice(0, at);
   });
   return out.join("");
+}
+
+// between draws what's between each \[ and \], or \( and \). With nothing to
+// close one, there are no more to look for.
+function between(
+  text: string,
+  open: string,
+  close: string,
+  draw: (tex: string, indent?: string) => string,
+): string {
+  let out = "";
+  let from = 0;
+  for (let at = -2; ;) {
+    at = text.indexOf("\\" + open, at + 2);
+    const end = at < 0 ? -1 : text.indexOf("\\" + close, at + 2);
+    if (end < 0) return out + text.slice(from);
+    // The second of two backslashes is a new line in a formula.
+    if (text[at - 1] === "\\" || end === at + 2) continue;
+    let start = at;
+    while (start > from && /[ \t]/.test(text[start - 1])) start--;
+    const alone = open === "[" && (start === 0 || text[start - 1] === "\n");
+    out +=
+      text.slice(from, alone ? start : at) +
+      draw(text.slice(at + 2, end), alone ? text.slice(start, at) : undefined);
+    from = end + 2;
+    at = end;
+  }
 }
 
 // One in a list's step stays in it, by its indent.

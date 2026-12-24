@@ -4,6 +4,7 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
+import { Guard } from "./Guard";
 import { Highlight } from "./Highlight";
 import { apart, math } from "./math";
 import { CopyButton } from "./ui";
@@ -16,14 +17,15 @@ const plugins: Options["remarkPlugins"] = [
   [remarkMath, { singleDollarTextMath: false }],
 ];
 const formulas: Options["rehypePlugins"] = [
-  [rehypeKatex, { errorColor: "inherit", strict: false }],
+  [rehypeKatex, { errorColor: "inherit", strict: false, maxSize: 40 }],
 ];
 const components: Components = {
-  // A link whose address was taken out, such as a javascript: one, is
-  // only its words.
+  // A link says where it goes, which its words may not. One that isn't to a
+  // website, or whose address was taken out, such as a javascript: one, is only
+  // its words.
   a: ({ href, children }) =>
-    href ? (
-      <a href={href} target="_blank" rel="noreferrer">
+    /^(https?|mailto):/i.test(href ?? "") ? (
+      <a href={href} title={href} target="_blank" rel="noreferrer">
         {children}
       </a>
     ) : (
@@ -85,15 +87,17 @@ export const Markdown = memo(function Markdown({
   const [shown, moving] = useSteady(text, live);
   return (
     <div className="md">
-      <ReactMarkdown
-        remarkPlugins={plugins}
-        rehypePlugins={formulas}
-        components={components}
-      >
-        {moving
-          ? apart(math(shown, true), (t) => tidy(t))
-          : apart(math(text, false), (t) => tidy(t, true))}
-      </ReactMarkdown>
+      <Guard instead={<p className="whitespace-pre-wrap">{text}</p>}>
+        <ReactMarkdown
+          remarkPlugins={plugins}
+          rehypePlugins={formulas}
+          components={components}
+        >
+          {moving
+            ? apart(math(shown, true), (t) => tidy(t))
+            : apart(math(text, false), (t) => tidy(t, true))}
+        </ReactMarkdown>
+      </Guard>
     </div>
   );
 });
@@ -160,10 +164,7 @@ export function tidy(text: string, done = false): string {
   ) {
     return head.trimEnd();
   }
-  // A link or image as far as its text.
-  tail = tail
-    .replace(/!?\[([^\]\n]*)\]\([^)\n]*$/, "$1")
-    .replace(/!?\[([^\]\n]*)$/, "$1");
+  tail = unlinked(tail);
   // A last line that's only a mark, or one and the start of its box or of
   // bold text.
   if (!done) {
@@ -184,4 +185,22 @@ export function tidy(text: string, done = false): string {
     }
   }
   return head + tail;
+}
+
+// unlinked has a link or image that isn't finished as only its text.
+function unlinked(text: string): string {
+  const bare = (at: number, end: number) =>
+    text.slice(0, text[at - 1] === "!" ? at - 1 : at) + text.slice(at + 1, end);
+  const line = text.lastIndexOf("\n") + 1;
+  // The first with an address that's still open.
+  let to = text.indexOf("](", Math.max(line, text.lastIndexOf(")") + 1));
+  for (; to >= 0; to = text.indexOf("](", to + 2)) {
+    const from = Math.max(line, to && text.lastIndexOf("]", to - 1) + 1);
+    const at = text.slice(from, to).indexOf("[");
+    if (at < 0) continue;
+    text = bare(from + at, to);
+    break;
+  }
+  const at = text.indexOf("[", Math.max(line, text.lastIndexOf("]") + 1));
+  return at < 0 ? text : bare(at, text.length);
 }
