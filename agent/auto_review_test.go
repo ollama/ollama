@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/model/parsers"
 )
 
 func TestValidateAutoReviewDecision(t *testing.T) {
@@ -274,6 +275,8 @@ func TestAutoReviewerTextFallback(t *testing.T) {
 			Content: `{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"safe"}`,
 		}}},
 		{{Done: true, Message: api.Message{Role: "assistant", Content: `{"outcome":"allow"}`}}},
+		{{Done: true, Message: api.Message{Role: "assistant", Content: `{"outcome":"allow"}`}}},
+		{{Done: true, Message: api.Message{Role: "assistant", Content: "seems fine"}}},
 		{{Done: true, Message: api.Message{Role: "assistant", Content: "seems fine"}}},
 	}}
 	reviewer := &AutoReviewer{Client: client, Model: "test-model"}
@@ -307,6 +310,7 @@ func TestIncompleteReviewRequiresHumanApproval(t *testing.T) {
 			tool := approvalTestTool{called: &executed}
 			client := &fakeClient{responses: [][]api.ChatResponse{
 				{{Done: true, Message: api.Message{Content: `{"outcome":"allow"}`}}},
+				{{Done: true, Message: api.Message{Content: `{"outcome":"allow"}`}}},
 			}}
 			state := &ApprovalState{}
 			state.SetMode(ApprovalModeAuto)
@@ -325,15 +329,97 @@ func TestIncompleteReviewRequiresHumanApproval(t *testing.T) {
 	}
 }
 
+func TestAutoReviewerRetriesInvalidDecisionOnce(t *testing.T) {
+	misnamed := decisionResponse("allow", "low", "read-only listing")
+	call := &misnamed.Message.ToolCalls[0]
+	call.ID = "call-1"
+	call.Function.Arguments = api.NewToolCallFunctionArguments()
+	for key, value := range map[string]string{"risk_level": "low", "user_activation": "high", "outcome": "allow", "rationale": "read-only listing"} {
+		call.Function.Arguments.Set(key, value)
+	}
+	text := func(content string) scriptedStep {
+		return scriptedStep{responses: []api.ChatResponse{{Done: true, Message: api.Message{Role: "assistant", Content: content}}}}
+	}
+	deepSeekError := func(suffix string) scriptedStep {
+		t.Helper()
+		var p parsers.DeepSeekV41Parser
+		p.Init(nil, nil, nil)
+		_, _, _, err := p.Add(`</think><｜DSML｜ calls><｜DSML｜ invoke name="submit_decision">`+suffix, true)
+		if err == nil {
+			t.Fatal("expected a malformed DeepSeek tool call")
+		}
+		return scriptedStep{err: api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: err.Error()}}
+	}
+	valid := scriptedStep{responses: []api.ChatResponse{decisionResponse("allow", "low", "read-only listing")}}
+	unparsed := scriptedStep{err: api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: "error parsing tool call: raw='{bad'"}}
+
+	for _, tt := range []struct {
+		name      string
+		first     scriptedStep
+		roles     []string // added to the second request
+		wantError string
+	}{
+		{"unknown field", scriptedStep{responses: []api.ChatResponse{misnamed}}, []string{"assistant", "tool"}, `unknown field "user_activation"`},
+		{"field resembling a think error", text(`{"unsupported_thinking":true}`), []string{"assistant", "user"}, `unknown field "unsupported_thinking"`},
+		{"missing field", text(`{"outcome":"allow"}`), []string{"assistant", "user"}, "risk_level"},
+		{"bad JSON", text("seems fine"), []string{"assistant", "user"}, "invalid character"},
+		{"unparsed tool call", unparsed, []string{"user"}, "error parsing tool call"},
+		{"incomplete tool call", deepSeekError(""), []string{"user"}, "incomplete DeepSeek V4.1 tool call block"},
+		{"invalid tool parameter", deepSeekError("bad</｜DSML｜ invoke></｜DSML｜ calls>"), []string{"user"}, "invalid DeepSeek V4.1 tool parameter"},
+		{"incomplete parameter", deepSeekError(`<｜DSML｜ parameter name="risk_level"</｜DSML｜ invoke></｜DSML｜ calls>`), []string{"user"}, "incomplete DeepSeek V4.1 parameter name"},
+		{"no decision", text(""), []string{"user"}, "no decision"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := ApprovalRequest{Calls: []ApprovalToolCall{{ToolName: "bash", Args: map[string]any{"command": "ls"}}}}
+			state := &ApprovalState{}
+			state.SetMode(ApprovalModeAuto)
+
+			client := &scriptedClient{steps: []scriptedStep{tt.first, valid}}
+			var asked bool
+			p := AutoReviewPrompter{State: state, Reviewer: &AutoReviewer{Client: client, Model: t.Name()}, Next: recordingPrompter{called: &asked}}
+			t.Cleanup(func() { autoReviewThinkLowRejected.Delete(p.Reviewer.Model) })
+			approval, err := p.PromptApproval(t.Context(), req)
+			if err != nil || !approval.Allowed() || asked || len(client.requests) != 2 {
+				t.Fatalf("approval = %+v, asked = %t, requests = %d, err = %v", approval, asked, len(client.requests), err)
+			}
+			added := client.requests[1].Messages[len(client.requests[0].Messages):]
+			var roles []string
+			for _, msg := range added {
+				roles = append(roles, msg.Role)
+			}
+			last := added[len(added)-1]
+			if !slices.Equal(roles, tt.roles) || !strings.Contains(last.Content, tt.wantError) {
+				t.Fatalf("correction = %+v, want roles %v and error %q", added, tt.roles, tt.wantError)
+			}
+			if last.Role == "tool" && (last.ToolName != autoReviewDecisionToolName || last.ToolCallID != "call-1") {
+				t.Fatalf("tool result does not answer the call: %+v", last)
+			}
+
+			client = &scriptedClient{steps: []scriptedStep{tt.first, tt.first, valid}}
+			p.Reviewer.Client = client
+			var got ApprovalRequest
+			p.Next = recordingPrompter{called: &asked, request: &got}
+			if _, err := p.PromptApproval(t.Context(), req); err != nil || !asked || len(client.requests) != 2 {
+				t.Fatalf("asked = %t, requests = %d, err = %v", asked, len(client.requests), err)
+			}
+			if got.DeniedReview == nil || !strings.Contains(got.DeniedReview.Rationale, tt.wantError) {
+				t.Fatalf("user should see why the review failed, got %+v", got.DeniedReview)
+			}
+			if !autoReviewThinkLow(p.Reviewer.Model) {
+				t.Fatal("invalid decision disabled low thinking for future reviews")
+			}
+		})
+	}
+}
+
 func TestAutoReviewerFailsClosedOnMalformed(t *testing.T) {
 	malformed := api.NewToolCallFunctionArguments()
 	malformed.Set("outcome", "definitely")
-	client := &fakeClient{responses: [][]api.ChatResponse{
-		{{Done: true, Message: api.Message{
-			Role:      "assistant",
-			ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: autoReviewDecisionToolName, Arguments: malformed}}},
-		}}},
-	}}
+	reply := []api.ChatResponse{{Done: true, Message: api.Message{
+		Role:      "assistant",
+		ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: autoReviewDecisionToolName, Arguments: malformed}}},
+	}}}
+	client := &fakeClient{responses: [][]api.ChatResponse{reply, reply}}
 	reviewer := &AutoReviewer{Client: client, Model: "test-model"}
 	req := ApprovalRequest{
 		WorkingDir: "/repo",
