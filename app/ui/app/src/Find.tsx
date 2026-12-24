@@ -5,70 +5,68 @@ import { IconButton } from "./ui";
 // Find is find in the page: a glass box at the window's top right that
 // highlights each match of what's typed in what's showing, the chat and
 // the panel beside it alike, and steps through them. ⌘F opens it (Ctrl+F on
-// Windows), ⌘G and ⇧⌘G step through the matches, as do Return and Shift-Return in the box, and Escape closes
-// it. Every match is lightly highlighted and the current one strongly.
-// Nothing dims.
+// Windows), ⌘G and ⇧⌘G step through the matches, as do Return and
+// Shift-Return in the box, and Escape closes it. Every match is lightly
+// highlighted and the current one strongly. Nothing dims.
+//
+// Typing goes to the match closest to where the person was as they began, so
+// the page moves only when there's none on screen, once they pause, and not at
+// all as the box opens with what was last looked for still in it.
 
-let open = false;
-let request = { query: "", n: 0 };
+let box = { open: false, query: "", n: 0 };
 const subscribers = new Set<() => void>();
-function set(next: boolean) {
-  open = next;
-  request = { ...request, n: request.n + 1 };
+function set(next: Partial<typeof box>) {
+  box = { ...box, ...next };
   for (const s of subscribers) s();
 }
 
-export const findOpen = () => open;
+export const findOpen = () => box.open;
 
 export function openFind(query = "") {
-  request = { query, n: request.n };
-  set(true);
+  found.go = query ? "now" : "later";
+  forget();
+  set({ open: true, query: query || box.query, n: box.n + 1 });
 }
 
 export function closeFind() {
-  set(false);
+  set({ open: false });
   clear();
   if (!document.querySelector("[data-layer]")) focusComposer();
 }
 
 let stepper: (by: number) => void = () => openFind();
 export function findStep(by: number) {
-  if (!open) return openFind();
+  if (!box.open) return openFind();
   stepper(by);
 }
 
 export function Find() {
-  const shown = useSyncExternalStore(
+  const {
+    open: shown,
+    query,
+    n,
+  } = useSyncExternalStore(
     (s) => {
       subscribers.add(s);
       return () => subscribers.delete(s);
     },
-    () => open,
-  );
-  const n = useSyncExternalStore(
-    (s) => {
-      subscribers.add(s);
-      return () => subscribers.delete(s);
-    },
-    () => request.n,
+    () => box,
   );
   const input = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState("");
   const [count, setCount] = useState({ count: 0, index: 0 });
 
   // Opening the box, again or with a selection, selects what's in it.
   useEffect(() => {
     if (!shown) return;
-    if (request.query) setQuery(request.query);
     input.current?.focus();
     input.current?.select();
   }, [shown, n]);
 
   useEffect(() => {
     if (!shown) return;
-    stepper = (by) => setCount(find(query, by));
-    setCount(find(query, 0));
-    watch(query, setCount);
+    stepper = (by) => setCount(step(by));
+    setCount(find(query));
+    watch(setCount);
     return () => {
       found.observer?.disconnect();
       found.resizer?.disconnect();
@@ -90,7 +88,10 @@ export function Find() {
           aria-label="Find in page"
           autoComplete="off"
           spellCheck={false}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            found.go = "soon";
+            set({ query: e.target.value });
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
@@ -101,7 +102,7 @@ export function Find() {
               closeFind();
             }
           }}
-          className="h-[30px] w-[230px] rounded-[10px] border border-line2 bg-page pr-[70px] pl-3 text-[14px] text-ink outline-none transition-[border-color,box-shadow] duration-150 focus:border-blue focus:shadow-[0_0_0_3px_rgba(37,99,235,0.15)]"
+          className="h-[30px] w-[230px] rounded-[10px] border border-line2 bg-page pr-[84px] pl-3 text-[14px] text-ink outline-none transition-[border-color,box-shadow] duration-150 focus:border-blue focus:shadow-[0_0_0_3px_rgba(37,99,235,0.15)]"
         />
         <span
           aria-live="polite"
@@ -143,11 +144,28 @@ export function Find() {
   );
 }
 
-// What's been found: every match as a range, and the current one.
+// A Match is where one starts and ends. It's made a range only to measure it:
+// the browser keeps every range up to date, and there can be thousands.
+type Place = [Text, number];
+type Match = { start: Place; end: Place };
+
+// What's been found: every match, and the current one.
 const found = {
   query: "",
-  ranges: [] as Range[],
+  all: [] as Match[],
   index: -1,
+  // What's showing, with the matches in it, from first to before end.
+  parts: [] as { view: Element; first: number; end: number }[],
+  // Where each view was as the person began, and the match they stepped to.
+  from: new Map<Element, number>(),
+  at: undefined as Match | undefined,
+  // When the page goes to the match it's at: now, soon, when the person pauses,
+  // or later, when they step. And whether it has.
+  go: "later" as "now" | "soon" | "later",
+  went: false,
+  going: 0,
+  // Where each view was when the marks were made.
+  painted: new Map<Element, number>(),
   observer: null as MutationObserver | null,
   resizer: null as ResizeObserver | null,
   timer: 0,
@@ -161,43 +179,93 @@ function roots(): Element[] {
   return all.length ? all : [document.body];
 }
 
-function find(query: string, step: number) {
-  if (query !== found.query || step === 0) {
-    found.query = query;
-    found.ranges = query ? matches(roots(), query) : [];
-    found.index = firstOnScreen();
-  } else if (found.ranges.length) {
-    found.index =
-      (found.index + step + found.ranges.length) % found.ranges.length;
-  }
+function scan(query: string) {
+  found.query = query;
+  found.all = [];
+  found.parts = roots().map((root) => {
+    const first = found.all.length;
+    if (query) found.all.push(...matchesIn(root, query));
+    let view: Element | null = root;
+    while (view && !scrolls(view)) view = view.parentElement;
+    view ??= document.documentElement;
+    if (query && !found.from.has(view)) found.from.set(view, view.scrollTop);
+    return { view, first, end: found.all.length };
+  });
+}
+
+const total = () => ({ count: found.all.length, index: found.index + 1 });
+
+function find(query: string) {
+  scan(query);
+  const kept = same(found.at);
+  found.index = kept < 0 ? closest() : kept;
+  found.went = false;
+  clearTimeout(found.going);
+  if (found.go === "now") reveal();
+  if (found.go === "soon") found.going = window.setTimeout(reveal, 300);
   paint();
+  return total();
+}
+
+function step(by: number) {
+  const n = found.all.length;
+  if (!n) return total();
+  // If the page hasn't gone to the match it's at yet, that's the first step.
+  if (found.went || onScreen(found.index))
+    found.index = (found.index + by + n) % n;
+  clearTimeout(found.going);
+  forget();
+  found.at = found.all[found.index];
   reveal();
-  return { count: found.ranges.length, index: found.index + 1 };
+  paint();
+  return total();
 }
 
 function clear() {
-  found.query = "";
-  found.ranges = [];
-  found.index = -1;
+  clearTimeout(found.going);
   found.observer?.disconnect();
   found.resizer?.disconnect();
+  scan("");
+  forget();
+  found.index = -1;
   paint();
 }
 
-function matches(roots: Element[], query: string) {
-  const out: Range[] = [];
-  for (const root of roots) out.push(...matchesIn(root, query, out.length));
-  return out;
+// forget has the next letter start from what's showing then, as when the
+// person has scrolled or stepped there.
+function forget() {
+  found.from.clear();
+  found.at = undefined;
 }
+for (const moved of ["wheel", "pointerdown"])
+  document.addEventListener(
+    moved,
+    (e) => {
+      if (!(e.target as Element).closest?.("[role=search]")) forget();
+    },
+    { capture: true, passive: true },
+  );
 
-function matchesIn(root: Element, query: string, had: number) {
+// same is the match that starts where m does.
+const same = (m?: Match) =>
+  m
+    ? found.all.findIndex(
+        (o) => o.start[0] === m.start[0] && o.start[1] === m.start[1],
+      )
+    : -1;
+
+// What isn't looked in: what's typed, the box itself, what shows only under the
+// pointer, such as a reply's time, and a formula's copy for screen readers.
+const skipped =
+  "[hidden], textarea, input, select, [role=search], [data-aside], .katex-mathml";
+
+function matchesIn(root: Element, query: string): Match[] {
   const needle = query.toLocaleLowerCase();
-  const out: Range[] = [];
+  const out: Match[] = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: (n) => {
       const p = n.parentElement;
-      if (!p || p.closest("[hidden], textarea, input, select, [role=search]"))
-        return NodeFilter.FILTER_REJECT;
+      if (!p || p.closest(skipped)) return NodeFilter.FILTER_REJECT;
       return p.getClientRects().length
         ? NodeFilter.FILTER_ACCEPT
         : NodeFilter.FILTER_REJECT;
@@ -219,13 +287,13 @@ function matchesIn(root: Element, query: string, had: number) {
       .toLocaleLowerCase();
     for (
       let i = text.indexOf(needle);
-      i >= 0 && had + out.length < 1000;
+      i >= 0;
       i = text.indexOf(needle, i + needle.length)
     ) {
-      const r = document.createRange();
-      r.setStart(...place(run, i));
-      r.setEnd(...place(run, i + query.length - 1, 1));
-      out.push(r);
+      out.push({
+        start: place(run, i),
+        end: place(run, i + query.length - 1, 1),
+      });
     }
   }
   return out;
@@ -233,31 +301,82 @@ function matchesIn(root: Element, query: string, had: number) {
 
 // place is the piece of a run that has its character at i, and where in it,
 // or so much after.
-function place(run: Text[], i: number, after = 0): [Text, number] {
+function place(run: Text[], i: number, after = 0): Place {
   let n = 0;
   while (i >= run[n].length && n < run.length - 1) i -= run[n++].length;
   return [run[n], Math.min(i + after, run[n].length)];
 }
 
-// firstOnScreen is the first match below the top of what's showing, so a
-// search starts where the person is reading.
-function firstOnScreen() {
-  if (!found.ranges.length) return -1;
-  const i = found.ranges.findIndex((r) => r.getBoundingClientRect().top >= 110);
-  return i < 0 ? 0 : i;
+function range({ start, end }: Match) {
+  const r = document.createRange();
+  r.setStart(start[0], Math.min(start[1], start[0].length));
+  r.setEnd(end[0], Math.min(end[1], end[0].length));
+  return r;
 }
 
-// paint marks every match, and the current one more strongly, with boxes in
-// the match's scroller, so they scroll with the text and fade under the
-// window's top and the message box as it does. They multiply with dark
-// text, which stays black on yellow, and lighten what's under light text, in
-// dark mode, to white on amber. (CSS highlights would be simpler,
-// but WebKit doesn't reliably repaint them when they change.)
+const top = (i: number) => range(found.all[i]).getBoundingClientRect().top;
+
+// below is the first match from a, before b, that's at y in the window or
+// under it. They're in reading order, so only a few need measuring.
+function below(a: number, b: number, y: number) {
+  while (a < b) {
+    const mid = (a + b) >> 1;
+    if (top(mid) < y) a = mid + 1;
+    else b = mid;
+  }
+  return a;
+}
+
+// seen is where in the window a match can be seen: clear of its top, the box
+// and the message box.
+function seen(view: Element) {
+  const { top, bottom } = view.getBoundingClientRect();
+  const composer =
+    document.getElementById("composer")?.closest("form")?.offsetHeight ?? 0;
+  return { top: top + 100, bottom: bottom - composer - 40 };
+}
+
+function onScreen(i: number) {
+  const part = found.parts.find((p) => i >= p.first && i < p.end);
+  if (!part) return false;
+  const { top: from, bottom } = seen(part.view);
+  const y = top(i);
+  return y >= from && y < bottom;
+}
+
+// closest is the first match that was on screen as the person began, or else
+// the closest to it, above or below.
+function closest() {
+  let best = -1;
+  let least = Infinity;
+  for (const { view, first, end } of found.parts) {
+    const moved = view.scrollTop - (found.from.get(view) ?? view.scrollTop);
+    const { top: from, bottom } = seen(view);
+    const i = below(first, end, from - moved);
+    for (const k of [i, i - 1]) {
+      if (k < first || k >= end) continue;
+      const y = top(k) + moved;
+      const away = y < from ? from - y : Math.max(0, y - bottom);
+      if (away < least) [best, least] = [k, away];
+    }
+  }
+  return best;
+}
+
+// paint marks the matches on screen and for a window's height around it, and
+// the current one more strongly, with boxes in the match's scroller, so they
+// scroll with the text and fade under the window's top and the message box as
+// it does. They multiply with dark text, which stays black on yellow, and
+// lighten what's under light text, in dark mode, to white on amber. (CSS
+// highlights would be simpler, but WebKit doesn't reliably repaint them when
+// they change.)
 function paint() {
+  found.painted.clear();
   for (const layer of document.querySelectorAll("[data-find-marks]"))
     layer.remove();
   const layers = new Map<Element, { box: DOMRect; layer: HTMLElement }>();
-  found.ranges.forEach((r, i) => {
+  const mark = (i: number) => {
+    const r = range(found.all[i]);
     const host = scroller(r.startContainer.parentElement);
     if (!layers.has(host)) {
       if (getComputedStyle(host).position === "static")
@@ -277,17 +396,22 @@ function paint() {
       ? `mix-blend-lighten ${now ? "bg-[rgb(160,76,8)]" : "bg-[rgb(100,62,8)]"}`
       : `mix-blend-multiply ${now ? "bg-[rgb(250,204,21)]" : "bg-[rgba(250,204,21,0.4)]"}`;
     for (const rect of joined(r.getClientRects())) {
-      const mark = document.createElement("div");
-      mark.className = `absolute rounded-[3px] ${look} ${over ? "z-[2]" : ""}`;
-      Object.assign(mark.style, {
+      const spot = document.createElement("div");
+      spot.className = `absolute rounded-[3px] ${look} ${over ? "z-[2]" : ""}`;
+      Object.assign(spot.style, {
         left: `${rect.left + x}px`,
         top: `${rect.top + y}px`,
         width: `${rect.width}px`,
         height: `${rect.height}px`,
       });
-      layer.append(mark);
+      layer.append(spot);
     }
-  });
+  };
+  for (const { view, first, end } of found.parts) {
+    found.painted.set(view, view.scrollTop);
+    const last = below(first, end, 2 * innerHeight);
+    for (let i = below(first, end, -innerHeight); i < last; i++) mark(i);
+  }
   for (const [host, { layer }] of layers) host.append(layer);
 }
 
@@ -323,11 +447,16 @@ function scroller(e: Element | null): Element {
   return e?.closest("[data-find]") ?? document.body;
 }
 
+const scrolls = (e: Element) =>
+  e.scrollHeight > e.clientHeight &&
+  /(auto|scroll)/.test(getComputedStyle(e).overflowY);
+
 // The marks move when the text does: as the window or the chat column
-// resizes, and as a message finishes animating in.
+// resizes, and as a message finishes animating in. Scrolling comes to matches
+// that don't have theirs yet.
 let repaint = 0;
 function paintSoon() {
-  if (!found.ranges.length || repaint) return;
+  if (!found.all.length || repaint) return;
   repaint = requestAnimationFrame(() => {
     repaint = 0;
     paint();
@@ -335,60 +464,76 @@ function paintSoon() {
 }
 document.addEventListener("animationend", paintSoon, true);
 document.addEventListener("transitionend", paintSoon, true);
+document.addEventListener(
+  "scroll",
+  ({ target }) => {
+    const was = found.painted.get(target as Element);
+    if (was === undefined) return;
+    if (Math.abs((target as Element).scrollTop - was) > innerHeight / 2)
+      paintSoon();
+  },
+  { capture: true, passive: true },
+);
 
-// reveal scrolls the current match into the middle of what's showing,
-// unless it's already well inside it.
+// reveal brings the current match on screen, if it isn't: in what scrolls
+// around it, such as wide code, and then in the page. It glides to one that's
+// near and goes straight to one that's far.
 function reveal() {
-  const r = found.ranges[found.index];
-  if (!r) return;
-  let s = r.startContainer.parentElement;
-  while (
-    s &&
-    !(
-      s.scrollHeight > s.clientHeight &&
-      /(auto|scroll)/.test(getComputedStyle(s).overflowY)
-    )
-  )
-    s = s.parentElement;
-  if (!s) return;
-  const box = r.getBoundingClientRect();
-  const view = s.getBoundingClientRect();
-  const composer =
-    document.getElementById("composer")?.closest("form")?.offsetHeight ?? 0;
-  if (box.top > view.top + 120 && box.bottom < view.bottom - composer - 40)
-    return;
-  s.scrollBy({
-    top: box.top - (view.top + view.height / 2),
-    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
-      ? "auto"
-      : "smooth",
-  });
+  const m = found.all[found.index];
+  const part = found.parts.find(
+    (p) => found.index >= p.first && found.index < p.end,
+  );
+  if (!m || !part) return;
+  found.went = true;
+  const { view } = part;
+  for (
+    let s = m.start[0].parentElement;
+    s && s !== view && s !== document.body;
+    s = s.parentElement
+  ) {
+    if (!/(auto|scroll)/.test(getComputedStyle(s).overflow)) continue;
+    const at = range(m).getBoundingClientRect();
+    const v = s.getBoundingClientRect();
+    if (at.top < v.top || at.bottom > v.bottom)
+      s.scrollTop += at.top - (v.top + v.height / 2);
+    if (at.left < v.left || at.right > v.right)
+      s.scrollLeft += at.left - (v.left + v.width / 2);
+  }
+  if (onScreen(found.index)) return;
+  const v = view.getBoundingClientRect();
+  const by = top(found.index) - (v.top + v.height / 2);
+  const glide =
+    Math.abs(by) < v.height * 1.5 &&
+    !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  view.scrollBy({ top: by, behavior: glide ? "smooth" : "instant" });
 }
 
 // watch searches again as what's showing changes, such as while a reply
 // streams in, and shows the new count.
-function watch(
-  query: string,
-  show: (c: { count: number; index: number }) => void,
-) {
+function watch(show: (c: { count: number; index: number }) => void) {
   found.observer?.disconnect();
   found.resizer?.disconnect();
-  if (!query) return;
+  if (!found.query) return;
   found.resizer = new ResizeObserver(paintSoon);
   for (const root of roots()) found.resizer.observe(root);
   found.observer = new MutationObserver((records) => {
-    if (records.every(ownMarks)) return;
-    clearTimeout(found.timer);
+    if (found.timer || records.every(ownMarks)) return;
     found.timer = window.setTimeout(() => {
+      found.timer = 0;
       if (!found.query) return;
-      const at = found.index;
-      found.ranges = matches(roots(), found.query);
-      found.index = found.ranges.length
-        ? Math.min(Math.max(at, 0), found.ranges.length - 1)
-        : -1;
+      const was = found.index;
+      const m = found.all[was];
+      scan(found.query);
+      const kept = same(m);
+      found.index =
+        kept >= 0
+          ? kept
+          : was < 0
+            ? closest()
+            : Math.min(was, found.all.length - 1);
       paint();
-      show({ count: found.ranges.length, index: found.index + 1 });
-    }, 150);
+      show(total());
+    }, 300);
   });
   found.observer.observe(document.body, {
     childList: true,

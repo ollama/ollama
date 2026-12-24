@@ -289,7 +289,10 @@ const Said = memo(function Said({
       </div>
       <div className="relative h-0 self-stretch">
         <div className="absolute top-0 right-0 flex items-center pt-0.5 text-[12px] whitespace-nowrap text-muted">
-          <span className="flex items-center opacity-0 group-hover:opacity-100 has-[:focus-visible]:opacity-100">
+          <span
+            data-aside
+            className="flex items-center opacity-0 group-hover:opacity-100 has-[:focus-visible]:opacity-100"
+          >
             <span
               className="px-1.5"
               title={b.time ? new Date(b.time).toLocaleString() : undefined}
@@ -581,6 +584,7 @@ const BlockView = memo(function BlockView({
           )}
           <div className="relative h-0">
             <div
+              data-aside
               className={`absolute top-0.5 -left-1.5 flex items-center text-[12px] whitespace-nowrap text-muted has-[:focus-visible]:opacity-100 ${hot ? "" : "opacity-0"}`}
             >
               {said && <CopyButton text={said} />}
