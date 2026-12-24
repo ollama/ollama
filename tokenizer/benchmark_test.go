@@ -3,6 +3,7 @@ package tokenizer
 import (
 	"os"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -99,6 +100,28 @@ func BenchmarkTokenizerLlama32(b *testing.B) {
 				tok.Encode(input.text, false)
 			}
 		})
+	}
+}
+
+// Include the cost of an empty cache shared by four concurrent requests.
+func BenchmarkTokenizerColdChat(b *testing.B) {
+	tok := loadLlama32FromGGMLFixture(b)
+	prompts := []string{
+		"How do I handle a missing value in this Go expression?",
+		"Suggest a short name for the number of active threads.",
+		"Translate this sentence into Japanese and French.",
+		"What's the weather in São Paulo today?",
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		tok.pieces.tables.Store(newPieceTables())
+		var wg sync.WaitGroup
+		for _, prompt := range prompts {
+			wg.Go(func() {
+				tok.EncodeSegments([]Segment{{Text: "<|begin_of_text|>"}, {Text: prompt, Literal: true}}, false)
+			})
+		}
+		wg.Wait()
 	}
 }
 

@@ -2,6 +2,7 @@ package tokenizer
 
 import (
 	"encoding/binary"
+	"hash/maphash"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -153,6 +154,41 @@ func TestParallelPieces(t *testing.T) {
 	wg.Wait()
 }
 
+func TestPieceCachePages(t *testing.T) {
+	tables := newPieceTables()
+	// Race to populate the last page of each table. Every caller must
+	// get the published entries, even if it lost the race to install them.
+	const callers = 8
+	var pairs [callers]*[2]pieceEntry
+	var entries [callers]*longEntry
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() {
+			<-start
+			pairs[i] = tables.pair(^uint64(0))
+			entries[i] = tables.longEntry(longEntries - 1)
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i := range callers {
+		if pairs[i] != tables.pair(^uint64(0)) || entries[i] != tables.longEntry(longEntries-1) {
+			t.Fatal("concurrent lookups returned different cache entries")
+		}
+	}
+	for i := range len(tables.pairs) - 1 {
+		if tables.pairs[i].Load() != nil {
+			t.Fatal("allocated an unused short page")
+		}
+	}
+	for i := range len(tables.long) - 1 {
+		if tables.long[i].Load() != nil {
+			t.Fatal("allocated an unused long page")
+		}
+	}
+}
+
 func TestPieceCacheFull(t *testing.T) {
 	tok := loadLlama32FromGGMLFixture(t)
 	ref := *tok
@@ -162,12 +198,13 @@ func TestPieceCacheFull(t *testing.T) {
 	// A concurrent write or a hash collision can occupy every probe.
 	// A cache hit always needs the exact key, even for zero bytes.
 	full := tok.pieces.tables.Load()
-	for i := range full.pairs {
-		full.pairs[i][0].hi.Store(pieceWriting)
-		full.pairs[i][1].hi.Store(pieceWriting)
+	for i := range uint64(1 << pairBits) {
+		pair := full.pair(i << (64 - pairBits))
+		pair[0].hi.Store(pieceWriting)
+		pair[1].hi.Store(pieceWriting)
 	}
-	for i := range full.long {
-		full.long[i].ready.Store(pieceWriting)
+	for i := range uint64(longEntries) {
+		full.longEntry(i).ready.Store(pieceWriting)
 	}
 	var wg sync.WaitGroup
 	for range 8 {
@@ -363,13 +400,10 @@ func TestShortPieceOverflow(t *testing.T) {
 			t.Fatalf("got IDs %v for %q", got, word)
 		}
 	}
-	long := &tok.pieces.tables.Load().long
-	for i := range long {
-		if long[i].ready.Load() != 0 {
-			return
-		}
+	hash := maphash.String(tok.pieces.seed, word)
+	if tok.pieces.tables.Load().longEntry(hash).ready.Load() == 0 {
+		t.Fatal("word never reached the long cache")
 	}
-	t.Fatal("word never reached the long cache")
 }
 
 func TestAddedTokenWhitespace(t *testing.T) {

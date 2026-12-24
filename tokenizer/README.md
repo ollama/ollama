@@ -4,8 +4,9 @@ The Go package `github.com/ollama/ollama/tokenizer` supports byte-level and
 SentencePiece-style BPE. Pass the contents of `tokenizer.json` to `LoadFromBytes`
 once, then call `tok.Encode(text, false)` and `tok.Decode(ids)`. Concurrent
 callers can share a tokenizer. Each call to `Encode` returns its own token IDs.
-For supported models, loading the tokenizer allocates a 16 MiB cache of pieces of
-up to 40 bytes and their IDs. The cache starts over when it fills up.
+For supported models, the tokenizer caches pieces of up to 40 bytes and their
+IDs. It allocates up to 16 MiB of entries in small pages as needed. The cache
+starts over when it fills up.
 
 ## Reference tests
 

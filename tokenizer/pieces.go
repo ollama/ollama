@@ -43,21 +43,56 @@ type longEntry struct {
 	ids   [9]int32
 }
 
-const pairBits = 17 // hash bits that select a pair of short entries
+const (
+	pairBits     = 17           // hash bits that select a pair of short entries
+	longEntries  = 8 << 20 / 80 // 80 bytes per entry
+	pairsPerPage = 8
+	longPerPage  = 16
+)
 
-// The two tables total 16 MiB. Words up to 15 bytes use a packed key.
-// Longer words and collisions use the second table, with exact byte checks.
+type (
+	pairPage [pairsPerPage][2]pieceEntry
+	longPage [longPerPage]longEntry
+)
+
+// Allocate the 16 MiB of entries a page at a time. A cold chat touches
+// only a few dozen pages, even when a new cache replaces a full one.
+// Words up to 15 bytes use a packed key. Longer words and collisions
+// use the second table, with exact byte checks.
 type pieceTables struct {
-	pairs   [1 << pairBits][2]pieceEntry // a pair fits in one cache line
-	long    [8 << 20 / 80]longEntry      // 80 bytes each
-	mul     pieceKey                     // random hash multipliers
-	misfits atomic.Int32                 // lookups that found every slot taken
+	pairs   [1 << pairBits / pairsPerPage]atomic.Pointer[pairPage]
+	long    [(longEntries + longPerPage - 1) / longPerPage]atomic.Pointer[longPage]
+	mul     pieceKey     // random hash multipliers
+	misfits atomic.Int32 // lookups that found every slot taken
 }
 
 func newPieceTables() *pieceTables {
 	t := new(pieceTables)
 	t.mul = pieceKey{rand.Uint64() | 1, rand.Uint64() | 1}
 	return t
+}
+
+// Pages are never replaced within a table. Concurrent writers must all
+// populate the page that won the compare-and-swap.
+func piecePage[T any](slot *atomic.Pointer[T]) *T {
+	if p := slot.Load(); p != nil {
+		return p
+	}
+	p := new(T)
+	if slot.CompareAndSwap(nil, p) {
+		return p
+	}
+	return slot.Load()
+}
+
+func (t *pieceTables) pair(hash uint64) *[2]pieceEntry {
+	hash >>= 64 - pairBits
+	return &piecePage(&t.pairs[hash/pairsPerPage])[hash%pairsPerPage]
+}
+
+func (t *pieceTables) longEntry(hash uint64) *longEntry {
+	hash %= longEntries
+	return &piecePage(&t.long[hash/longPerPage])[hash%longPerPage]
 }
 
 type pieceCache struct {
@@ -414,7 +449,12 @@ func (t *pieceTables) hits(s string, from int, ends []uint32, ids []int32) ([]in
 		m := &keyMasks[n]
 		lo := binary.LittleEndian.Uint64(raw) & m.lo
 		hi := binary.LittleEndian.Uint64(raw[8:])&m.hi | uint64(n)<<56
-		pair := &t.pairs[(lo*mul.lo+hi*mul.hi)>>(64-pairBits)]
+		index := (lo*mul.lo + hi*mul.hi) >> (64 - pairBits)
+		page := t.pairs[index/pairsPerPage].Load()
+		if page == nil {
+			return out[:j], i
+		}
+		pair := &page[index%pairsPerPage]
 		c := &pair[0]
 		state := c.hi.Load()
 		if (state^hi)&^pieceIDs != 0 || c.lo != lo {
@@ -448,7 +488,7 @@ func (e *encoder) lookup(s string, n int, part uint64, ids []int32) []int32 {
 		return e.cachedPiece(s[:n], part, ids)
 	}
 	key, hash := e.tables.key(s, n, part)
-	if c := &e.tables.pairs[hash>>(64-pairBits)][0]; c.matches(key) {
+	if c := &e.tables.pair(hash)[0]; c.matches(key) {
 		return c.appendIDs(ids)
 	}
 	return e.cacheMiss(s[:n], key, hash, ids)
@@ -457,7 +497,7 @@ func (e *encoder) lookup(s string, n int, part uint64, ids []int32) []int32 {
 // cacheMiss tries two pairs of entries, and adds the word if there is room.
 func (e *encoder) cacheMiss(s string, key pieceKey, hash uint64, ids []int32) []int32 {
 	for range 2 {
-		pair := &e.tables.pairs[hash>>(64-pairBits)]
+		pair := e.tables.pair(hash)
 		for i := range pair {
 			c := &pair[i]
 			if c.matches(key) {
@@ -500,7 +540,7 @@ func (e *encoder) cachedPiece(s string, part uint64, ids []int32) []int32 {
 	// many identifiers share the same initial bucket.
 	step := hash>>32 | 1
 	for range 16 {
-		c := &e.tables.long[hash%uint64(len(e.tables.long))]
+		c := e.tables.longEntry(hash)
 		n := c.ready.Load()
 		if n == 0 {
 			old := len(ids)
