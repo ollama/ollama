@@ -94,12 +94,16 @@ func (p *GlimmerParser) readCall(text string, done bool) (bool, error) {
 				return false, nil
 			}
 		case glimmerEndMessageTag, glimmerEndTurnTag:
+			// Only look for a header if the call could be over. Otherwise
+			// each chunk rescans all the space after a quoted end tag.
+			if len(p.nest) > 0 || p.tries == 20 {
+				break
+			}
 			_, n, partial := glimmerHeader(strings.TrimLeft(rest[len(tag):], glimmerSpace), false)
 			if partial && !done {
 				return false, nil
 			}
-			// Some values look like the end of the call again and again.
-			if n == 0 && !partial || len(p.nest) > 0 || p.tries == 20 {
+			if n == 0 && !partial {
 				break
 			}
 			readings := []glimmerReading{glimmerNested, glimmerMessages}

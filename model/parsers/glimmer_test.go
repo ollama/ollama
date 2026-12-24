@@ -221,6 +221,30 @@ func TestGlimmerParserWithoutToolsOrThinking(t *testing.T) {
 	}
 }
 
+func TestGlimmerParserQuotedEndTag(t *testing.T) {
+	var p GlimmerParser
+	p.Init(glimmerTools(t, glimmerEdit), nil, nil)
+	text := "<|eom|>" + strings.Repeat(" ", 4096)
+	input := glimmerCall("edit", "old", text)
+	end := strings.Index(input, glimmerParamClose)
+	for i := 0; i < end; i += 4 {
+		if _, _, _, err := p.Add(input[i:min(i+4, end)], false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pending := p.buf.Len() - p.pos; pending != 0 {
+		t.Fatalf("%d bytes left to rescan before the parameter closes", pending)
+	}
+
+	_, _, calls, err := p.Add(input[end:], true)
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("got %d calls, error %v", len(calls), err)
+	}
+	if old, _ := calls[0].Function.Arguments.Get("old"); old != text {
+		t.Error("quoted end tag and trailing spaces were not preserved")
+	}
+}
+
 func TestGlimmerParserValues(t *testing.T) {
 	tools := glimmerTools(t, `{"function":{"name":"run","parameters":{
 		"type":"object",
