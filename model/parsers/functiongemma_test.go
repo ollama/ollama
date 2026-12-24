@@ -375,6 +375,66 @@ func TestFunctionGemmaParser(t *testing.T) {
 			expectedText: "",
 		},
 		{
+			name: "content_between_tool_calls_single_chunk",
+			chunks: []string{
+				"<start_function_call>call:first{}<end_function_call>Some call:prose here<start_function_call>call:second{}<end_function_call>",
+			},
+			expectedCalls: []api.ToolCall{
+				{Function: api.ToolCallFunction{
+					Index:     0,
+					Name:      "first",
+					Arguments: api.NewToolCallFunctionArguments(),
+				}},
+				{Function: api.ToolCallFunction{
+					Index:     1,
+					Name:      "second",
+					Arguments: api.NewToolCallFunctionArguments(),
+				}},
+			},
+			expectedText: "Some call:prose here",
+		},
+		{
+			name: "back_to_back_tool_calls_single_chunk",
+			chunks: []string{
+				"<start_function_call>call:first{}<end_function_call><start_function_call>call:second{}<end_function_call>",
+			},
+			expectedCalls: []api.ToolCall{
+				{Function: api.ToolCallFunction{
+					Index:     0,
+					Name:      "first",
+					Arguments: api.NewToolCallFunctionArguments(),
+				}},
+				{Function: api.ToolCallFunction{
+					Index:     1,
+					Name:      "second",
+					Arguments: api.NewToolCallFunctionArguments(),
+				}},
+			},
+			expectedText: "",
+		},
+		{
+			name: "content_between_tool_calls_split_tags",
+			chunks: []string{
+				"<start_function_call>call:first{}<end_function_",
+				"call>Some text here<start_function_",
+				"call>call:second{}<end_function_",
+				"call>",
+			},
+			expectedCalls: []api.ToolCall{
+				{Function: api.ToolCallFunction{
+					Index:     0,
+					Name:      "first",
+					Arguments: api.NewToolCallFunctionArguments(),
+				}},
+				{Function: api.ToolCallFunction{
+					Index:     1,
+					Name:      "second",
+					Arguments: api.NewToolCallFunctionArguments(),
+				}},
+			},
+			expectedText: "Some text here",
+		},
+		{
 			name: "content_between_tool_calls",
 			chunks: []string{
 				"<", "start", "_", "function", "_", "call", ">",
