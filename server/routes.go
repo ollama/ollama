@@ -2692,6 +2692,10 @@ func streamResponse(c *gin.Context, ch chan any) {
 		if !ok {
 			return false
 		}
+		if err, ok := val.(error); ok {
+			status := chatError(c.Writer, err)
+			val = gin.H{"error": status.ErrorMessage, "status": status.StatusCode}
+		}
 
 		// errors are provided as a gin.H with an "error" field and
 		// an optional "status" field.  For errors that are streamed
@@ -3042,6 +3046,20 @@ func shouldUseGoTemplate(m *Model) bool {
 	return !m.PreferChatTemplate && envconfig.GoTemplate(true)
 }
 
+const chatErrorKey = "chat_error"
+
+func chatError(w gin.ResponseWriter, err error) api.StatusError {
+	var serr api.StatusError
+	if !errors.As(err, &serr) {
+		return api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: err.Error()}
+	}
+	var tooLong errtypes.PromptTooLongError
+	if formatter, ok := w.(interface{ PromptTooLongMessage(int, int) string }); ok && errors.As(err, &tooLong) {
+		serr.ErrorMessage = formatter.PromptTooLongMessage(tooLong.PromptTokens, tooLong.ContextLength)
+	}
+	return serr
+}
+
 func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 	if req.Stream != nil && !*req.Stream {
 		var resp api.ChatResponse
@@ -3061,18 +3079,11 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 				if len(t.Logprobs) > 0 {
 					allLogprobs = append(allLogprobs, t.Logprobs...)
 				}
-			case gin.H:
-				msg, ok := t["error"].(string)
-				if !ok {
-					msg = "unexpected error format in response"
-				}
-
-				status, ok := t["status"].(int)
-				if !ok {
-					status = http.StatusInternalServerError
-				}
-
-				c.JSON(status, gin.H{"error": msg})
+			case error:
+				// Retain the original error for in-process chat callers.
+				c.Set(chatErrorKey, t)
+				status := chatError(c.Writer, t)
+				c.JSON(status.StatusCode, gin.H{"error": status.ErrorMessage})
 				return
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "unexpected response"})
@@ -3356,6 +3367,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if w, ok := c.Writer.(interface{ SetThinking(*api.ThinkValue) }); ok {
 		w.SetThinking(req.Think)
 	}
+	if w, ok := c.Writer.(interface{ SetContextLength(int) }); ok {
+		w.SetContextLength(r.ContextLength())
+	}
+	if w, ok := c.Writer.(*middleware.WebSearchAnthropicWriter); ok && w.LocalChat == nil {
+		w.LocalChat = s.chat
+	}
 
 	if chatModeForModel(m) == chatExecutionModeNative {
 		s.handleNativeChat(c, req, m, r, opts, msgs, checkpointStart, checkpointLoaded)
@@ -3541,17 +3558,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ch <- res
 		})
 		if parserErr != nil {
-			ch <- gin.H{"error": parserErr.Error()}
+			ch <- api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: parserErr.Error()}
 			return
 		}
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
-			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
-			} else {
-				ch <- gin.H{"error": err.Error()}
-			}
+			ch <- err
 		}
 	}()
 
@@ -3575,6 +3587,8 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		Shift:       req.Shift == nil || *req.Shift,
 		Logprobs:    req.Logprobs,
 		TopLogprobs: req.TopLogprobs,
+
+		DropIncompleteToolCalls: middleware.IsAnthropicRequest(c.Request.Context()),
 	}, truncate)
 	if err != nil {
 		slog.Error("chat template prompt error", "error", err)
@@ -3644,12 +3658,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		})
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
-			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
-			} else {
-				ch <- gin.H{"error": err.Error()}
-			}
+			ch <- err
 		}
 	}()
 

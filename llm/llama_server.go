@@ -49,6 +49,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/types/errtypes"
 )
 
 var grammarJSON = `
@@ -342,7 +343,7 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 
 	if !s.launch.config.ContextShift || !req.Shift {
-		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return nil, errtypes.PromptTooLongError{PromptTokens: len(tokens), ContextLength: s.options.NumCtx, Message: promptTooLongMessage}
 	}
 
 	nKeep := req.Options.NumKeep
@@ -450,7 +451,7 @@ func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
 func noShiftNumPredict(numPredict, numCtx, promptTokens int) (int, error) {
 	remaining := numCtx - promptTokens
 	if remaining <= 0 {
-		return 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return 0, errtypes.PromptTooLongError{PromptTokens: promptTokens, ContextLength: numCtx, Message: promptTooLongMessage}
 	}
 	if numPredict < 0 || numPredict > remaining {
 		return remaining, nil
@@ -1951,7 +1952,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationError(res.StatusCode, bodyBytes)
 	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
@@ -2097,6 +2098,23 @@ func llamaServerStreamLimitError(label string, err error) error {
 	}
 
 	return fmt.Errorf("llama-server %s stream event exceeded %d MB limit", label, llamaServerStreamMaxBufferSize/(1000*1000))
+}
+
+func (s *llamaServerRunner) generationError(code int, body []byte) error {
+	message := s.statusErrorMessage(body)
+	if code == http.StatusBadRequest {
+		var resp struct {
+			Error struct {
+				Type string `json:"type"`
+				errtypes.PromptTooLongError
+			} `json:"error"`
+		}
+		if json.Unmarshal(body, &resp) == nil && resp.Error.Type == "exceed_context_size_error" && resp.Error.Valid() {
+			resp.Error.Message = message
+			return resp.Error.PromptTooLongError
+		}
+	}
+	return api.StatusError{StatusCode: code, ErrorMessage: message}
 }
 
 func (s *llamaServerRunner) statusErrorMessage(body []byte) string {
@@ -2283,7 +2301,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationError(res.StatusCode, bodyBytes)
 	}
 
 	scanner := bufio.NewScanner(res.Body)
@@ -2362,7 +2380,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				resp.PromptEvalDuration = time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond))
 				resp.EvalCount = lsResp.Timings.PredictN
 				resp.EvalDuration = time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond))
-				toolCalls, err := accumulatedToolCalls(toolCalls)
+				toolCalls, err := accumulatedToolCalls(toolCalls, req.DropIncompleteToolCalls && doneReason == DoneReasonLength)
 				if err != nil {
 					return err
 				}
@@ -2421,7 +2439,7 @@ type llamaServerChatToolCall struct {
 	} `json:"function"`
 }
 
-func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator) ([]api.ToolCall, error) {
+func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, dropIncomplete bool) ([]api.ToolCall, error) {
 	if len(accs) == 0 {
 		return nil, nil
 	}
@@ -2436,6 +2454,13 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator) ([]api.T
 		acc := accs[index]
 		if acc == nil {
 			continue
+		}
+		if dropIncomplete {
+			// Decode distinguishes an unfinished value from malformed JSON.
+			err := json.NewDecoder(strings.NewReader(acc.arguments)).Decode(new(json.RawMessage))
+			if acc.name == "" || err == io.EOF || err == io.ErrUnexpectedEOF {
+				continue
+			}
 		}
 
 		var args api.ToolCallFunctionArguments

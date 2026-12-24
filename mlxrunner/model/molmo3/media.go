@@ -69,7 +69,7 @@ func (m *Model) PrepareMedia(segments []model.Segment) (*model.PreparedRequest, 
 			return nil, fmt.Errorf("molmo3: unsupported %s input", segment.Kind)
 		}
 		if totalTokens >= limit {
-			return nil, fmt.Errorf("molmo3: input length (%d tokens) exceeds the model's maximum context length (%d tokens)", totalTokens, limit)
+			return nil, fmt.Errorf("molmo3: %w", model.PromptTooLong(totalTokens, limit))
 		}
 	}
 

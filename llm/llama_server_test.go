@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/ml"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/errtypes"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -1052,6 +1053,23 @@ func TestLlamaServerCompletionLengthStop(t *testing.T) {
 	}
 	if lastResp.DoneReason != DoneReasonLength {
 		t.Errorf("DoneReason = %v, want %v", lastResp.DoneReason, DoneReasonLength)
+	}
+}
+
+func TestLlamaServerContextError(t *testing.T) {
+	runner := &llamaServerRunner{}
+	for _, kind := range []string{"exceed_context_size_error", "invalid_request_error"} {
+		body := fmt.Sprintf(`{"error":{"type":%q,"message":"runner rejection","n_prompt_tokens":5010,"n_ctx":4096}}`, kind)
+		err := runner.generationError(http.StatusBadRequest, []byte(body))
+		var status api.StatusError
+		if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "runner rejection" {
+			t.Fatalf("lost native error: %v", err)
+		}
+		var tooLong errtypes.PromptTooLongError
+		if ok := errors.As(err, &tooLong); ok != (kind == "exceed_context_size_error") ||
+			ok && (tooLong.PromptTokens != 5010 || tooLong.ContextLength != 4096) {
+			t.Fatalf("%s: unexpected overflow details: %+v", kind, tooLong)
+		}
 	}
 }
 
@@ -3912,12 +3930,29 @@ func TestAccumulatedToolCallsRejectsInvalidArguments(t *testing.T) {
 			name:      "weather",
 			arguments: `{"city":`,
 		},
-	})
+	}, false)
 	if err == nil {
 		t.Fatal("expected invalid tool call arguments to return an error")
 	}
 	if !strings.Contains(err.Error(), "weather") {
 		t.Fatalf("expected function name in error, got %v", err)
+	}
+}
+
+func TestAccumulatedToolCallsAtLimit(t *testing.T) {
+	calls := map[int]*llamaServerToolCallAccumulator{
+		0: {name: "first", arguments: `{}`},
+		1: {name: "weather", arguments: `{"city":"San Fran`},
+		2: {name: "web_search"},
+	}
+	got, err := accumulatedToolCalls(calls, true)
+	if err != nil || len(got) != 1 || got[0].Function.Name != "first" {
+		t.Fatalf("expected only the complete call, got %v, %v", got, err)
+	}
+
+	calls[1].arguments = `{"city":!}`
+	if _, err := accumulatedToolCalls(calls, true); err == nil {
+		t.Fatal("expected malformed arguments to remain an error")
 	}
 }
 
@@ -4232,9 +4267,13 @@ func TestNoShiftNumPredict(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := noShiftNumPredict(tt.numPredict, 8, tt.promptTokens)
 			if tt.wantErr {
+				var tooLong errtypes.PromptTooLongError
+				if !errors.As(err, &tooLong) || tooLong.PromptTokens != tt.promptTokens || tooLong.ContextLength != 8 {
+					t.Fatalf("expected overflow counts for %d tokens in an 8 token window, got %#v", tt.promptTokens, err)
+				}
 				var serr api.StatusError
-				if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest {
-					t.Fatalf("err = %v, want 400 status error", err)
+				if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest || serr.ErrorMessage != promptTooLongMessage {
+					t.Fatalf("err = %v, want 400 %q", err, promptTooLongMessage)
 				}
 				return
 			}

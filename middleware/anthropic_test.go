@@ -349,6 +349,12 @@ func TestAnthropicMessagesMiddleware(t *testing.T) {
 			if capturedRequest == nil {
 				t.Fatal("request was not captured")
 			}
+			if capturedRequest.Truncate == nil || *capturedRequest.Truncate {
+				t.Error("expected truncate=false")
+			}
+			if capturedRequest.Shift == nil || *capturedRequest.Shift {
+				t.Error("expected shift=false")
+			}
 
 			// Compare relevant fields
 			if capturedRequest.Model != tc.req.Model {
@@ -602,6 +608,14 @@ func TestAnthropicWriter_ErrorFromRoutes(t *testing.T) {
 			errorPayload:  gin.H{"error": "model is required"},
 			wantErrorType: "invalid_request_error",
 			wantMessage:   "model is required",
+		},
+		{
+			name:          "remote prompt overflow with web search",
+			statusCode:    http.StatusBadRequest,
+			errorPayload:  gin.H{"error": "The prompt is too long: 5010, model maximum context length: 4096 (ref: fixture)"},
+			wantErrorType: "invalid_request_error",
+			wantMessage:   "prompt is too long: 5010 tokens > 4096 maximum",
+			webSearch:     true,
 		},
 		{
 			name:          "500 with gin.H error (internal error)",
