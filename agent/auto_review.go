@@ -127,7 +127,7 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 			}
 			d, err := autoReviewDecisionFromMessage(resp.Message)
 			if err != nil {
-				return err
+				return invalidReviewError{error: err, reply: resp.Message}
 			}
 			decision = d
 			return nil
@@ -140,6 +140,11 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	var err error
 	for {
 		decision, err = grade(wantThinkLow)
+		if correction := autoReviewCorrection(err); correction != nil {
+			messages = append(messages, correction...)
+			decision, err = grade(wantThinkLow)
+			break
+		}
 		if err != nil && wantThinkLow && isUnsupportedThinkError(err) {
 			autoReviewThinkLowRejected.Store(r.Model, struct{}{})
 			wantThinkLow = false
@@ -176,6 +181,37 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	return approval, nil
 }
 
+// invalidReviewError reports a reply that does not contain a valid decision.
+type invalidReviewError struct {
+	error
+	reply api.Message
+}
+
+// autoReviewCorrection returns the messages that ask the reviewer to fix an
+// invalid decision, or nil if err is not about the reviewer's reply.
+func autoReviewCorrection(err error) []api.Message {
+	var invalid invalidReviewError
+	var status api.StatusError
+	if !errors.As(err, &invalid) && !(errors.As(err, &status) && isToolCallParseError(status)) {
+		return nil
+	}
+
+	// The reply is empty when the server could not parse the tool call.
+	reply := invalid.reply
+	content := fmt.Sprintf("Your decision was not accepted: %v\n\nReview the same actions and submit one complete decision that matches the schema.", err)
+	var messages []api.Message
+	if !messageEmpty(reply) {
+		messages = append(messages, reply)
+	}
+	if len(reply.ToolCalls) == 0 {
+		return append(messages, api.Message{Role: "user", Content: content})
+	}
+	for _, call := range reply.ToolCalls {
+		messages = append(messages, toolMessage(call.Function.Name, call.ID, content))
+	}
+	return messages
+}
+
 func autoReviewDecisionFromMessage(msg api.Message) (*autoReviewDecision, error) {
 	var found *autoReviewDecision
 	for _, call := range msg.ToolCalls {
@@ -201,7 +237,7 @@ func autoReviewDecisionFromMessage(msg api.Message) (*autoReviewDecision, error)
 	}
 	d, err := validateAutoReviewDecision([]byte(text))
 	if err != nil {
-		return nil, errors.New("review model returned an invalid decision")
+		return nil, fmt.Errorf("review model returned an invalid decision: %w", err)
 	}
 	return &d, nil
 }
