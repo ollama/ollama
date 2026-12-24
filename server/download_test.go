@@ -463,3 +463,85 @@ func TestDownloadBlobPreparePanicUnblocksWaiter(t *testing.T) {
 		t.Fatal("digest still registered after Prepare panicked")
 	}
 }
+
+func TestDownloadBlobWaiterTakesOverAfterLeaderCancelDuringPrepare(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	headStarted := make(chan struct{}, 2)
+	var headCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			call := headCalls.Add(1)
+			headStarted <- struct{}{}
+			if call == 1 {
+				<-r.Context().Done()
+				return
+			}
+			w.WriteHeader(http.StatusTeapot)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	n := model.ParseName(u.Host + "/library/m:latest")
+	n.ProtocolScheme = "http"
+	digest := "sha256:" + strings.Repeat("4", 64)
+	opts := downloadOpts{
+		n:       n,
+		digest:  digest,
+		regOpts: &registryOptions{Insecure: true},
+		fn:      func(api.ProgressResponse) {},
+	}
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel2()
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := downloadBlob(ctx1, opts)
+		err1Ch <- err
+	}()
+
+	<-headStarted
+	err2Ch := make(chan error, 1)
+	go func() {
+		_, err := downloadBlob(ctx2, opts)
+		err2Ch <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		v, ok := blobDownloadManager.Load(digest)
+		if ok && v.(*blobDownload).references.Load() == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel1()
+			t.Fatal("second caller did not join blobDownload.Wait during Prepare")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancel1()
+
+	err1 := <-err1Ch
+	err2 := <-err2Ch
+	if !errors.Is(err1, context.Canceled) {
+		t.Fatalf("first caller error = %v, want context.Canceled", err1)
+	}
+	if errors.Is(err2, context.Canceled) {
+		t.Fatalf("second caller inherited leader cancellation instead of taking over: %v", err2)
+	}
+	if err2 == nil || !strings.Contains(err2.Error(), "418") {
+		t.Fatalf("second caller error = %v, want retry response (418)", err2)
+	}
+	if got := headCalls.Load(); got != 2 {
+		t.Fatalf("HEAD calls = %d, want 2", got)
+	}
+	if _, ok := blobDownloadManager.Load(digest); ok {
+		t.Fatal("digest still registered after retry Prepare failed")
+	}
+}

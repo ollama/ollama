@@ -51,10 +51,11 @@ type blobDownload struct {
 
 	context.CancelFunc
 
-	ready      chan struct{}
-	done       chan struct{}
-	err        error
-	references atomic.Int32
+	ready           chan struct{}
+	done            chan struct{}
+	err             error
+	prepareCanceled bool
+	references      atomic.Int32
 }
 
 type blobDownloadPart struct {
@@ -545,40 +546,48 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 		return true, nil
 	}
 
-	data, ok := blobDownloadManager.LoadOrStore(opts.digest, &blobDownload{
-		Name:   fp,
-		Digest: opts.digest,
-		ready:  make(chan struct{}),
-		done:   make(chan struct{}),
-	})
-	download := data.(*blobDownload)
-	if !ok {
-		requestURL := opts.n.BaseURL()
-		requestURL = requestURL.JoinPath("v2", opts.n.DisplayNamespaceModel(), "blobs", opts.digest)
-		// Deferred so a failure or panic in Prepare doesn't leave the digest
-		// stuck or concurrent waiters blocked on an unclosed channel.
-		prepared := false
-		var prepareErr error
-		defer func() {
-			if !prepared {
-				if prepareErr == nil {
-					prepareErr = errPrepareAborted
+	for {
+		data, ok := blobDownloadManager.LoadOrStore(opts.digest, &blobDownload{
+			Name:   fp,
+			Digest: opts.digest,
+			ready:  make(chan struct{}),
+			done:   make(chan struct{}),
+		})
+		download := data.(*blobDownload)
+		if !ok {
+			requestURL := opts.n.BaseURL()
+			requestURL = requestURL.JoinPath("v2", opts.n.DisplayNamespaceModel(), "blobs", opts.digest)
+			// Deferred so a failure or panic in Prepare doesn't leave the digest
+			// stuck or concurrent waiters blocked on an unclosed channel.
+			prepared := false
+			var prepareErr error
+			defer func() {
+				if !prepared {
+					if prepareErr == nil {
+						prepareErr = errPrepareAborted
+					}
+					download.err = prepareErr
+					download.prepareCanceled = ctx.Err() != nil
+					blobDownloadManager.Delete(opts.digest)
+					close(download.done)
+					close(download.ready)
 				}
-				download.err = prepareErr
-				blobDownloadManager.Delete(opts.digest)
-				close(download.done)
-				close(download.ready)
+			}()
+			if prepareErr = download.Prepare(ctx, requestURL, opts.regOpts); prepareErr != nil {
+				return false, prepareErr
 			}
-		}()
-		if prepareErr = download.Prepare(ctx, requestURL, opts.regOpts); prepareErr != nil {
-			return false, prepareErr
+			prepared = true
+			close(download.ready)
+
+			//nolint:contextcheck
+			go download.Run(context.Background(), requestURL, opts.regOpts)
+			return false, download.Wait(ctx, opts.fn)
 		}
-		prepared = true
-		close(download.ready)
 
-		//nolint:contextcheck
-		go download.Run(context.Background(), requestURL, opts.regOpts)
+		err := download.Wait(ctx, opts.fn)
+		if ctx.Err() == nil && download.prepareCanceled {
+			continue
+		}
+		return false, err
 	}
-
-	return false, download.Wait(ctx, opts.fn)
 }
