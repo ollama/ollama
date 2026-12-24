@@ -3240,6 +3240,22 @@ func TestMemoryParsingWriter(t *testing.T) {
 		wantTotal float64 // MiB
 	}{
 		{
+			name: "MTP adds its cache but shares compute",
+			lines: []string{
+				"load_tensors: MTL0_Mapped model buffer size = 900 MiB\n",
+				"llama_context: CPU output buffer size = 1 MiB\n",
+				"llama_kv_cache: MTL0 KV buffer size = 100 MiB\n",
+				"sched_reserve: MTL0 compute buffer size = 50 MiB\n",
+				"common_speculative_init_result: creating MTP draft context against the target model 'model.gguf'\n",
+				"llama_context: CPU output buffer size = 1 MiB\n",
+				"llama_kv_cache: MTL0 KV buffer size = 20 MiB\n",
+				"sched_new: sharing the compute buffers of the parent context\n",
+				"sched_reserve: MTL0 compute buffer size = 55 MiB\n",
+			},
+			wantGPU:   1075,
+			wantTotal: 1077,
+		},
+		{
 			name: "Metal + CPU",
 			lines: []string{
 				"llama_model_load_from_file_impl:        Metal model buffer size =  1234.56 MiB\n",
@@ -3313,10 +3329,13 @@ func TestMemoryParsingWriter(t *testing.T) {
 			name: "fit probe buffers are replaced by final load",
 			lines: []string{
 				"load_tensors:        CUDA0 model buffer size =  1000.00 MiB\n",
+				"llama_context:         CPU output buffer size =     2.00 MiB\n",
 				"llama_kv_cache:      CUDA0 KV buffer size =  2000.00 MiB\n",
 				"sched_reserve:      CUDA0 compute buffer size =   300.00 MiB\n",
+				"sched_reserve:      CUDA1 compute buffer size =   500.00 MiB\n",
 				"sched_reserve:  CUDA_Host compute buffer size =   400.00 MiB\n",
 				"load_tensors:        CUDA0 model buffer size =  1100.00 MiB\n",
+				"llama_context:   CUDA_Host output buffer size =     1.00 MiB\n",
 				"llama_kv_cache:      CUDA0 KV buffer size =  2200.00 MiB\n",
 				"sched_reserve:      CUDA0 compute buffer size =   330.00 MiB\n",
 				"sched_reserve:  CUDA_Host compute buffer size =   440.00 MiB\n",
@@ -3324,7 +3343,7 @@ func TestMemoryParsingWriter(t *testing.T) {
 				"llama_memory_recurrent:      CUDA0 RS buffer size =    20.00 MiB\n",
 			},
 			wantGPU:   1100 + 2200 + 330 + 10 + 20,
-			wantTotal: 1100 + 2200 + 330 + 440 + 10 + 20,
+			wantTotal: 1100 + 1 + 2200 + 330 + 440 + 10 + 20,
 		},
 		{
 			name: "rc21 fit probe accounting",
@@ -3395,6 +3414,116 @@ func TestMemoryParsingWriter(t *testing.T) {
 				t.Errorf("MemorySize vram = %d, want %d", vram, expectedGPU)
 			}
 		})
+	}
+}
+
+func TestMemoryParsingDraft(t *testing.T) {
+	// The main model is partially offloaded. Both models have full and
+	// sliding-window KV buffers, but only the draft fits entirely on GPU.
+	const log = "using device CUDA0 (GPU) (pci) - 2000 MiB free\n" +
+		"using device CUDA1 (GPU) (pci) - 1500 MiB free\n" +
+		"load_tensors: offloaded 9/10 layers to GPU\n" +
+		"load_tensors: CPU_Mapped model buffer size = 10 MiB\n" +
+		"load_tensors: CUDA0 model buffer size = 800 MiB\n" +
+		"load_tensors: CUDA1 model buffer size = 500 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 60 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 20 MiB\n" +
+		"sched_reserve: CUDA0 compute buffer size = 50 MiB\n" +
+		"sched_reserve: CUDA1 compute buffer size = 25 MiB\n" +
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n" +
+		"using device CUDA0 (GPU) (pci) - 1070 MiB free\n" +
+		"using device CUDA1 (GPU) (pci) - 975 MiB free\n" +
+		"load_tensors: offloaded 3/3 layers to GPU\n" +
+		"load_tensors: CUDA0 model buffer size = 100 MiB\n" +
+		"load_tensors: CUDA1 model buffer size = 50 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 8 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 2 MiB\n" +
+		"sched_new: sharing the compute buffers of the parent context\n" +
+		"sched_reserve: CUDA0 compute buffer size = 50 MiB\n" +
+		"sched_reserve: CUDA1 compute buffer size = 25 MiB\n" +
+		"mtmd_backends: using CUDA1 backend\n" +
+		"mtmd_context: CUDA1 compute buffer size = 5 MiB\n"
+	for _, chunk := range []int{1, 37, len(log)} {
+		t.Run(fmt.Sprintf("chunk=%d", chunk), func(t *testing.T) {
+			var out bytes.Buffer
+			r := &llamaServerRunner{
+				systemFreeAtLoad: make(map[string]uint64),
+				launch:           llamaServerLaunchConfig{mmprojMemory: 20 << 20},
+				gpus: []ml.DeviceInfo{
+					{DeviceID: ml.DeviceID{ID: "0"}, Name: "CUDA0", TotalMemory: 4096 << 20},
+					{DeviceID: ml.DeviceID{ID: "1"}, Name: "CUDA1", TotalMemory: 4096 << 20},
+				},
+			}
+			w := &memoryParsingWriter{inner: &out, runner: r}
+			for i := 0; i < len(log); i += chunk {
+				_, _ = w.Write([]byte(log[i:min(i+chunk, len(log))]))
+			}
+			if out.String() != log {
+				t.Fatal("changed the output sent to the status writer")
+			}
+			if r.gpuLayers != 9 || r.totalLayers != 10 {
+				t.Fatalf("offloaded %d/%d layers, want 9/10", r.gpuLayers, r.totalLayers)
+			}
+			if total, vram := r.MemorySize(); total != 1650<<20 || vram != 1640<<20 {
+				t.Fatalf("got total %d, VRAM %d MiB, want 1650, 1640", total>>20, vram>>20)
+			}
+			infos := r.GetDeviceInfos(t.Context())
+			for i, want := range []struct{ used, free uint64 }{{1040, 960}, {600, 900}} {
+				gpu := infos[i]
+				used := r.VRAMByGPU(gpu.DeviceID)
+				if used != want.used<<20 || gpu.FreeMemory != want.free<<20 {
+					t.Errorf("%s used/free = %d/%d MiB, want %d/%d", gpu.Name, used>>20, gpu.FreeMemory>>20, want.used, want.free)
+				}
+			}
+		})
+	}
+}
+
+func TestMemoryParsingRetry(t *testing.T) {
+	r := &llamaServerRunner{launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20, modelLayers: 10}}
+	r.output = &memoryParsingWriter{inner: io.Discard, runner: r}
+	_, _ = io.WriteString(r.output, "load_tensors: offloaded 11/11 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 800 MiB\n"+
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n"+
+		"load_tensors: CUDA0 model buffer size = 100 MiB\n"+
+		"mtmd_backends: using CUDA1 backend\nmtmd_backends: using CUDA1 backend\n"+
+		"load_tensors: CUDA0 model buffer size = 999")
+	if got := r.vramByDevice["CUDA1"]; got != 20<<20 {
+		t.Fatalf("projector on GPU 1 = %d MiB, want 20", got>>20)
+	}
+	r.resetLoadAccounting()
+	if r.gpuLayers != 0 || r.totalLayers != 10 {
+		t.Fatalf("stale layer counts after retry: %d/%d", r.gpuLayers, r.totalLayers)
+	}
+	_, _ = io.WriteString(r.output, " MiB\nload_tensors: CUDA0 model buffer size = 700 MiB\n"+
+		"mtmd_backends: using CPU backend\n")
+	if total, vram := r.MemorySize(); total != 720<<20 || vram != 700<<20 {
+		t.Fatalf("after retry got total %d, VRAM %d MiB, want 720, 700", total>>20, vram>>20)
+	}
+}
+
+func TestMemoryParsingSeparateDraftBuffers(t *testing.T) {
+	// Only the draft's cache is recreated. Its independent compute pool
+	// remains in use when the main model reserves its buffers again.
+	r := &llamaServerRunner{}
+	w := &memoryParsingWriter{inner: io.Discard, runner: r}
+	_, _ = io.WriteString(w, "load_tensors: CUDA0 model buffer size = 0 MiB\n"+
+		"sched_new: sharing the compute buffers of the parent context\n"+
+		"sched_reserve: CUDA0 compute buffer size = 400 MiB\n"+
+		"load_tensors: CUDA0 model buffer size = 800 MiB\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 50 MiB\n"+
+		"sched_reserve: CUDA0 compute buffer size = 40 MiB\n"+
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n"+
+		"load_tensors: CUDA0 model buffer size = 100 MiB\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 40 MiB\n"+
+		"sched_reserve: flash attention disabled, recreating the memory with transposed V\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 35 MiB\n"+
+		"sched_reserve: CUDA0 compute buffer size = 10 MiB\n"+
+		"srv  server_run_i: model loaded\n"+
+		"sched_reserve: CUDA0 compute buffer size = 42 MiB\n"+
+		"memory_update: CUDA0 compute buffer size = 45 MiB\n")
+	if _, vram := r.MemorySize(); vram != 1040<<20 {
+		t.Fatalf("got %d MiB, want 1040", vram>>20)
 	}
 }
 
@@ -3638,6 +3767,19 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 		wantTotalMiB  float64
 		wantVRAMMiB   float64
 	}{
+		{
+			name:          "only the main model overlaps its mmap",
+			fileSizeBytes: 1000 << 20,
+			lines: []string{
+				"load_tensors: CPU_Mapped model buffer size = 800 MiB\n",
+				"load_tensors: CUDA0 model buffer size = 400 MiB\n",
+				"load_tensors: CUDA0 model buffer size = 300 MiB\n",
+				"common_speculative_init_result: loading draft model 'draft.gguf'\n",
+				"load_tensors: CUDA0 model buffer size = 100 MiB\n",
+			},
+			wantTotalMiB: 1100,
+			wantVRAMMiB:  800,
+		},
 		{
 			// Numbers from https://github.com/ollama/ollama/issues/16637: a
 			// 13.26 GiB MoE GGUF offloaded 48/49 layers with mmap on. The

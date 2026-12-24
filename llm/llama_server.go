@@ -1318,17 +1318,16 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memGPU = 0
 	s.memModelFileBacked = 0
 	s.memCPUMappedModel = 0
+	s.totalLayers = s.launch.modelLayers
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
-	for k := range s.vramByDevice {
-		delete(s.vramByDevice, k)
+	clear(s.vramByDevice)
+	clear(s.systemFreeAtLoad)
+	// The retry gets a fresh writer so neither buffers nor partial lines carry over.
+	if s.output != nil {
+		s.output = &memoryParsingWriter{inner: s.output.inner, runner: s}
 	}
-	for k := range s.systemFreeAtLoad {
-		delete(s.systemFreeAtLoad, k)
-	}
-	if s.status != nil {
-		s.status.SetLastError("")
-	}
+	s.status.SetLastError("")
 }
 
 func (s *llamaServerRunner) hasParsedVRAM() bool {
@@ -3110,8 +3109,10 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 	return weights + kvCache
 }
 
-// memoryParsingWriter wraps an io.Writer and parses llama-server log output
-// for buffer size lines. It updates the runner's per-device VRAM tracking.
+// memoryParsingWriter tracks allocations per device from llama-server logs.
+// The main model and draft have separate weights and caches, but their
+// schedulers can share compute buffers. An embedded draft reuses the main
+// weights and logs no additional model buffers.
 //
 // Parsed line formats (all backends):
 //
@@ -3126,19 +3127,20 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 //	init_rotation:         CUDA0 rotation buffer size =    23.04 MiB
 //	main: CUDA0 h_nextn buffer size =    32.00 MiB  (b12257: emitted as h_nextn_dev_alloc: MTL0 ... = 16.01 MiB)
 type memoryParsingWriter struct {
-	inner   io.Writer
-	runner  *llamaServerRunner
-	buffers map[memoryBufferKey]memoryBuffer
+	inner         io.Writer
+	runner        *llamaServerRunner
+	buffers       map[memoryBufferKey]uint64
+	partial       []byte
+	draft         bool
+	sawContext    bool
+	sharedCompute bool
 }
 
 type memoryBufferKey struct {
 	component string
 	backend   string
 	kind      string
-}
-
-type memoryBuffer struct {
-	bytes uint64
+	draft     bool
 }
 
 // deviceFreeRegex matches per-device free VRAM reported at model load time:
@@ -3148,9 +3150,11 @@ type memoryBuffer struct {
 //	using device ROCm0 (AMD Radeon RX 6800) (0000:06:00.0) - 16196 MiB free
 var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+)\s+MiB free`)
 
-// bufferSizeRegex matches llama-server buffer size lines and captures the
-// component so repeated fit/probe values can be replaced by the final load.
-var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+// Projector weights are reported separately from the compute buffers.
+var projectorBackendRegex = regexp.MustCompile(`mtmd_backends: using (\S+) backend`)
+
+// Different components (e.g. llama_context and mtmd) can own buffers of the same kind.
+var bufferSizeRegex = regexp.MustCompile(`^[^:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
@@ -3184,52 +3188,144 @@ func deviceName(backendName string) string {
 }
 
 func (w *memoryParsingWriter) Write(b []byte) (int, error) {
-	if w.runner != nil {
-		if len(b) > 0 && w.runner.loadTracking.Load() {
-			w.runner.noteLoadActivity(time.Now())
+	if r := w.runner; r != nil && len(b) > 0 {
+		if r.loadTracking.Load() {
+			r.noteLoadActivity(time.Now())
 		}
 
-		func() {
-			w.runner.memoryMu.Lock()
-			defer w.runner.memoryMu.Unlock()
-
-			for _, match := range deviceFreeRegex.FindAllSubmatch(b, -1) {
-				devName := string(match[1])
-				if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
-					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
+		// A pipe write can split any line, including the switch to the draft.
+		r.memoryMu.Lock()
+		for line := range bytes.Lines(b) {
+			if line[len(line)-1] != '\n' {
+				if len(w.partial)+len(line) <= bufio.MaxScanTokenSize {
+					w.partial = append(w.partial, line...)
+				} else {
+					w.partial = nil
 				}
+				break
 			}
-			for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
-				loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
-				total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-				if loadedErr == nil && totalErr == nil {
-					w.runner.gpuLayers = loaded
-					w.runner.totalLayers = total
-				}
+			if len(w.partial) > 0 {
+				line = append(w.partial, line...)
+				w.partial = w.partial[:0]
 			}
-			for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
-				overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
-				if err == nil && overflowing > 0 {
-					w.runner.gpuLayerOverflow += int(overflowing)
-				}
-			}
-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
-				backendName := string(match[2])
-				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-					if w.buffers == nil {
-						w.buffers = make(map[memoryBufferKey]memoryBuffer)
-					}
-					w.buffers[memoryBufferKey{
-						component: string(match[1]),
-						backend:   backendName,
-						kind:      string(match[3]),
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-					w.updateRunnerMemoryLocked()
-				}
-			}
-		}()
+			w.parseLineLocked(line)
+		}
+		r.memoryMu.Unlock()
 	}
 	return w.inner.Write(b)
+}
+
+func (w *memoryParsingWriter) parseLineLocked(line []byte) {
+	switch {
+	case bytes.Contains(line, []byte("common_speculative_init_result: loading draft model")),
+		bytes.Contains(line, []byte("common_speculative_init_result: creating MTP draft context")):
+		w.draft = true
+		w.sharedCompute = false
+		return
+	case bytes.Contains(line, []byte("sched_new: sharing the compute buffers")):
+		w.sharedCompute = true
+		return
+	case bytes.Contains(line, []byte("sched_reserve: flash attention disabled, recreating the memory")):
+		for k := range w.buffers {
+			if k.draft == w.draft && (k.kind == "KV" || k.kind == "RS" || k.kind == "rotation") {
+				delete(w.buffers, k)
+			}
+		}
+		w.updateRunnerMemoryLocked()
+		return
+	case bytes.HasSuffix(bytes.TrimSpace(line), []byte(": model loaded")):
+		// Later reservations on the first request belong to the main context.
+		w.draft = false
+		return
+	}
+
+	// The draft reports free memory after the main model has loaded.
+	// Keep the original baseline and the main model's layer placement.
+	r := w.runner
+	if !w.draft {
+		if match := deviceFreeRegex.FindSubmatch(line); match != nil {
+			if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
+				r.systemFreeAtLoad[string(match[1])] = mib * bytesPerMiB
+			}
+		}
+		if match := offloadedLayersRegex.FindSubmatch(line); match != nil {
+			loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
+			total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
+			if loadedErr == nil && totalErr == nil {
+				r.gpuLayers, r.totalLayers = loaded, total
+			}
+		}
+		if match := fitOverflowingLayersRegex.FindSubmatch(line); match != nil {
+			if overflowing, err := strconv.Atoi(string(match[1])); err == nil {
+				r.gpuLayerOverflow += overflowing
+			}
+		}
+	}
+
+	// Audio and vision can each log the projector size. Charge the tensor
+	// bytes read at launch once, on the backend actually selected by mtmd.
+	if r.launch.mmprojMemory > 0 && w.buffers != nil {
+		if m := projectorBackendRegex.FindSubmatch(line); m != nil {
+			w.buffers[memoryBufferKey{backend: string(m[1]), kind: "projector"}] = r.launch.mmprojMemory
+			w.updateRunnerMemoryLocked()
+		}
+	}
+	if !bytes.Contains(line, []byte("buffer size")) {
+		return
+	}
+	match := bufferSizeRegex.FindSubmatch(line)
+	if match == nil {
+		return
+	}
+	mib, err := strconv.ParseFloat(string(match[4]), 64)
+	if err != nil {
+		return
+	}
+	key := memoryBufferKey{
+		component: string(match[1]),
+		backend:   string(match[2]),
+		kind:      string(match[3]),
+		draft:     w.draft,
+	}
+	w.recordBufferLocked(key, uint64(mib*bytesPerMiB))
+}
+
+func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint64) {
+	// Weights are logged together, before the context. Another main model
+	// replaces a fit probe. Older servers log the host output only once.
+	if key.kind == "model" && !key.draft && w.sawContext {
+		for k := range w.buffers {
+			if k.kind != "output" || isGPUBuffer(k.backend) {
+				delete(w.buffers, k)
+			}
+		}
+	}
+	w.sawContext = key.kind != "model"
+	if w.buffers == nil {
+		w.buffers = make(map[memoryBufferKey]uint64)
+	}
+	switch key.kind {
+	case "model", "KV", "rotation", "RS":
+		// Weight shards and separate full and sliding-window caches coexist.
+		size += w.buffers[key]
+	case "output":
+		// Each context has one host output. A fit probe can use CPU and
+		// the final load can instead use pinned host memory.
+		if !isGPUBuffer(key.backend) {
+			key.backend = "CPU"
+		}
+	case "compute":
+		// A reservation reports the entire pool, including when it grows.
+		if key.component == "memory_update" {
+			key.component = "sched_reserve"
+		}
+		if w.sharedCompute && key.component == "sched_reserve" {
+			key.draft = false
+		}
+		size = max(size, w.buffers[key])
+	}
+	w.buffers[key] = size
+	w.updateRunnerMemoryLocked()
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
@@ -3237,8 +3333,8 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 	byDevice := make(map[string]uint64)
 
 	for key, buffer := range w.buffers {
-		total += buffer.bytes
-		if key.kind == "model" {
+		total += buffer
+		if key.kind == "model" && !key.draft {
 			onGPU := isGPUBuffer(key.backend)
 			mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
 			// Device copies and mmap views mirror the on-disk weights, so their
@@ -3246,15 +3342,15 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 			// host-pinned CPU copies (e.g. CPU_REPACK) are separate real
 			// allocations that never overlap the file, so keep them out of the base.
 			if onGPU || mmapBacked {
-				modelFileBacked += buffer.bytes
+				modelFileBacked += buffer
 			}
 			if !onGPU && mmapBacked {
-				cpuMappedModel += buffer.bytes
+				cpuMappedModel += buffer
 			}
 		}
 		if isGPUBuffer(key.backend) {
-			gpu += buffer.bytes
-			byDevice[deviceName(key.backend)] += buffer.bytes
+			gpu += buffer
+			byDevice[deviceName(key.backend)] += buffer
 		}
 	}
 
@@ -3266,8 +3362,7 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 }
 
 // VRAMByGPU returns the VRAM used by this runner on the specified device.
-// The values are parsed from llama-server's buffer size log output during model load
-// (model tensors + KV cache + compute buffers).
+// This includes the projector weights on the backend selected by llama-server.
 func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
