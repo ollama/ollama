@@ -3930,12 +3930,29 @@ func TestAccumulatedToolCallsRejectsInvalidArguments(t *testing.T) {
 			name:      "weather",
 			arguments: `{"city":`,
 		},
-	})
+	}, false)
 	if err == nil {
 		t.Fatal("expected invalid tool call arguments to return an error")
 	}
 	if !strings.Contains(err.Error(), "weather") {
 		t.Fatalf("expected function name in error, got %v", err)
+	}
+}
+
+func TestAccumulatedToolCallsAtLimit(t *testing.T) {
+	calls := map[int]*llamaServerToolCallAccumulator{
+		0: {name: "first", arguments: `{}`},
+		1: {name: "weather", arguments: `{"city":"San Fran`},
+		2: {name: "web_search"},
+	}
+	got, err := accumulatedToolCalls(calls, true)
+	if err != nil || len(got) != 1 || got[0].Function.Name != "first" {
+		t.Fatalf("expected only the complete call, got %v, %v", got, err)
+	}
+
+	calls[1].arguments = `{"city":!}`
+	if _, err := accumulatedToolCalls(calls, true); err == nil {
+		t.Fatal("expected malformed arguments to remain an error")
 	}
 }
 

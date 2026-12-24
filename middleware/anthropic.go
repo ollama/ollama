@@ -195,6 +195,9 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 		w.terminalSent = true
 		return w.inner.writeError(data)
 	}
+	if w.stream {
+		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+	}
 	w.recordObservedUsage(chatResponse.Metrics)
 
 	if w.stream && w.loopInFlight {
@@ -590,7 +593,6 @@ func (w *WebSearchAnthropicWriter) callFollowUpChat(ctx context.Context, message
 }
 
 func (w *WebSearchAnthropicWriter) writePassthroughStreamChunk(chatResponse api.ChatResponse) error {
-	w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 	events := w.inner.converter.Process(w.inner.withContextStopReason(chatResponse))
 	for _, event := range events {
 		switch e := event.Data.(type) {
@@ -813,11 +815,16 @@ func (w *WebSearchAnthropicWriter) sendError(errorCode, query string, usage anth
 	return w.writeTerminalResponse(response)
 }
 
+type anthropicRequestKey struct{}
+
+// IsAnthropicRequest also covers in-process web search follow-ups.
+func IsAnthropicRequest(ctx context.Context) bool {
+	return ctx.Value(anthropicRequestKey{}) != nil
+}
+
 // AnthropicMessagesMiddleware handles Anthropic Messages API requests
 func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		requestCtx := c.Request.Context()
-
 		var req anthropic.MessagesRequest
 		err := c.ShouldBindJSON(&req)
 		if err != nil {
@@ -857,6 +864,8 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 			return
 		}
 
+		requestCtx := context.WithValue(c.Request.Context(), anthropicRequestKey{}, true)
+		c.Request = c.Request.WithContext(requestCtx)
 		c.Request.Body = io.NopCloser(&b)
 
 		messageID := anthropic.GenerateMessageID()

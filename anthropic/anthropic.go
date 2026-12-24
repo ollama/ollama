@@ -776,7 +776,7 @@ func convertTool(t Tool) (api.Tool, bool, error) {
 
 // ToMessagesResponse converts an Ollama api.ChatResponse to an Anthropic MessagesResponse
 func ToMessagesResponse(id string, r api.ChatResponse) MessagesResponse {
-	var content []ContentBlock
+	content := []ContentBlock{}
 
 	if r.Message.Thinking != "" {
 		content = append(content, ContentBlock{

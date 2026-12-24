@@ -2380,7 +2380,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				resp.PromptEvalDuration = time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond))
 				resp.EvalCount = lsResp.Timings.PredictN
 				resp.EvalDuration = time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond))
-				toolCalls, err := accumulatedToolCalls(toolCalls)
+				toolCalls, err := accumulatedToolCalls(toolCalls, req.DropIncompleteToolCalls && doneReason == DoneReasonLength)
 				if err != nil {
 					return err
 				}
@@ -2439,7 +2439,7 @@ type llamaServerChatToolCall struct {
 	} `json:"function"`
 }
 
-func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator) ([]api.ToolCall, error) {
+func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator, dropIncomplete bool) ([]api.ToolCall, error) {
 	if len(accs) == 0 {
 		return nil, nil
 	}
@@ -2454,6 +2454,13 @@ func accumulatedToolCalls(accs map[int]*llamaServerToolCallAccumulator) ([]api.T
 		acc := accs[index]
 		if acc == nil {
 			continue
+		}
+		if dropIncomplete {
+			// Decode distinguishes an unfinished value from malformed JSON.
+			err := json.NewDecoder(strings.NewReader(acc.arguments)).Decode(new(json.RawMessage))
+			if acc.name == "" || err == io.EOF || err == io.ErrUnexpectedEOF {
+				continue
+			}
 		}
 
 		var args api.ToolCallFunctionArguments

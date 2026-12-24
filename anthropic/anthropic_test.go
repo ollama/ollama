@@ -1095,6 +1095,13 @@ func TestToMessagesResponse_WithThinking(t *testing.T) {
 	}
 }
 
+func TestToMessagesResponse_EmptyAtLimit(t *testing.T) {
+	result := ToMessagesResponse("msg_123", api.ChatResponse{DoneReason: "model_context_window_exceeded"})
+	if result.Content == nil || len(result.Content) != 0 {
+		t.Fatal("expected an empty content array")
+	}
+}
+
 func TestMapStopReason(t *testing.T) {
 	tests := []struct {
 		reason       string

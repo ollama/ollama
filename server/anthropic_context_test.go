@@ -47,6 +47,9 @@ func TestAnthropicContextWindow(t *testing.T) {
 			body := fmt.Sprintf(`{"model":"native","shift":false,"truncate":false,"stream":%t,"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"second"},{"role":"user","content":"third"}]}`, stream)
 			w := NewRecorder()
 			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body)))
+			if mock.ChatRequest.DropIncompleteToolCalls {
+				t.Fatal("native chat must still reject incomplete tool calls")
+			}
 			if w.Code != http.StatusBadRequest || w.Body.String() != `{"error":"runner rejected the prompt"}` {
 				t.Fatalf("unexpected native error: %d %s", w.Code, w.Body.String())
 			}
@@ -56,6 +59,9 @@ func TestAnthropicContextWindow(t *testing.T) {
 			body := fmt.Sprintf(`{"model":"native","max_tokens":16,"stream":%t,"messages":[{"role":"user","content":"one two three four five"},{"role":"assistant","content":"six seven"},{"role":"user","content":"eight nine"}]}`, stream)
 			w := NewRecorder()
 			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			if !mock.ChatRequest.DropIncompleteToolCalls {
+				t.Fatal("expected Anthropic requests to discard incomplete tool calls at the limit")
+			}
 			if w.Code != http.StatusBadRequest || w.Result().Header.Get("Content-Type") != "application/json" {
 				t.Fatalf("expected a JSON 400, got %d %s", w.Code, w.Body.String())
 			}
@@ -127,7 +133,7 @@ func TestAnthropicWebSearchContextWindow(t *testing.T) {
 
 	mock.ChatFn = func(_ context.Context, req llm.ChatRequest, yield func(llm.ChatResponse)) error {
 		if last := req.Messages[len(req.Messages)-1]; last.Role == "tool" {
-			if req.Shift || len(req.Messages) != 3 || !strings.Contains(last.Content, "search result") {
+			if req.Shift || !req.DropIncompleteToolCalls || len(req.Messages) != 3 || !strings.Contains(last.Content, "search result") {
 				t.Errorf("unexpected follow-up: %+v", req)
 			}
 			return errtypes.PromptTooLongError{PromptTokens: 5010, ContextLength: 4096, Message: "search results did not fit"}
@@ -149,6 +155,9 @@ func TestAnthropicWebSearchContextWindow(t *testing.T) {
 			got := w.Body.String()
 			if w.Code != http.StatusOK || strings.Contains(got, "api_error") {
 				t.Fatalf("expected completed search, got %d %s", w.Code, got)
+			}
+			if stream && w.Result().Header.Get("Content-Type") != "text/event-stream" {
+				t.Fatal("expected a web search event stream")
 			}
 			for _, want := range []string{
 				`"server_tool_use"`, `"web_search_tool_result"`, `"https://example.com"`,
