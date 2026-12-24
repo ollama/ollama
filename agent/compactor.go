@@ -28,12 +28,11 @@ const (
 	defaultCompactionThreshold           = 0.8
 	compactOnlySummaryContextTokens      = 16000
 
-	maxCompactionChopHistoryTokens = 300_000
+	defaultCompactionChopHistoryTokens = 300_000
 
 	compactionChoppedToolCallArgumentRunes = 200
-	compactionSmallResultRunes             = 1024
 
-	compactionChopNotice = "Some older tool results and long arguments were omitted. Use the remaining evidence to summarize outcomes. Do not infer success from an omission."
+	compactionChopNotice = "Note: tool outputs and long tool-call arguments in the archived messages were omitted to keep this prompt small. Markers show what was removed; tools are still identified by name and call ID. Summarize what each tool call aimed to do and accomplished rather than quoting raw output."
 
 	maxCompactionSummaryRunes = 16 * 1024
 
@@ -55,7 +54,7 @@ type CompactionOptions struct {
 	ContextWindowTokens int
 	KeepUserTurns       int
 	Threshold           float64
-	// Zero uses half the context window, capped at 300K tokens. A negative value disables chopping.
+	// Zero uses the default chop threshold. A negative value disables chopping.
 	ChopToolExchangeHistoryTokens int
 }
 
@@ -118,19 +117,9 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 		return result, nil
 	}
 
-	window := req.Budget.ContextWindow()
-	if window <= 0 {
-		window = c.ContextWindowTokens(req.Options)
-	}
 	var chopped bool
-	if limit := c.chopHistoryTokens(window); limit >= 0 && estimateMessagesTokens(req.Messages) > limit {
-		// Small windows archive even the current turn. Keep its latest results
-		// available to the summarizer when there is no verbatim suffix.
-		keepResults := 0
-		if len(suffix) == 0 {
-			keepResults = 2
-		}
-		archive, chopped = chopArchiveToolExchanges(archive, keepResults)
+	if limit := c.chopHistoryTokens(); limit >= 0 && estimateMessagesTokens(req.Messages) > limit {
+		archive, chopped = chopArchiveToolExchanges(archive)
 		result.Chopped = chopped
 	}
 
@@ -152,21 +141,6 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 		result.Reason = "summary was empty"
 		return result, nil
 	}
-	// A short summary can lose the exact diagnostic even when the model
-	// saw it. Keep one bounded excerpt with the archived work.
-	if chopped {
-		for _, msg := range slices.Backward(archive) {
-			if msg.Role != "tool" || !strings.HasPrefix(msg.Content, "Error:") {
-				continue
-			}
-			excerpt := truncateRunes(msg.Content, 512)
-			note := "\n\nEarlier tool error (may be resolved)\n" + excerpt
-			if !strings.Contains(summary, excerpt) && utf8.RuneCountInString(summary)+utf8.RuneCountInString(note) <= maxCompactionSummaryRunes {
-				summary += note
-			}
-			break
-		}
-	}
 
 	// When the whole active turn was summarized, retain its request before
 	// the summary so the model can see both the goal and the work already done.
@@ -182,6 +156,10 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 	}
 	compacted = append(compacted, CompactionSummaryMessages(summary, req.ContinueTask)...)
 	compacted = append(compacted, suffix...)
+	window := req.Budget.ContextWindow()
+	if window <= 0 {
+		window = c.ContextWindowTokens(req.Options)
+	}
 	before, after := req.Budget.Estimate(req.Messages), req.Budget.Estimate(compacted)
 	if after >= window || after >= before {
 		result.Reason = "compaction did not free enough context"
@@ -231,14 +209,14 @@ func (c *SimpleCompactor) Threshold() float64 {
 	return ResolveCompactionThreshold(c.Options.Threshold)
 }
 
-func (c *SimpleCompactor) chopHistoryTokens(window int) int {
+func (c *SimpleCompactor) chopHistoryTokens() int {
 	if c.Options.ChopToolExchangeHistoryTokens < 0 {
 		return -1
 	}
 	if c.Options.ChopToolExchangeHistoryTokens > 0 {
 		return c.Options.ChopToolExchangeHistoryTokens
 	}
-	return min(window/2, maxCompactionChopHistoryTokens)
+	return defaultCompactionChopHistoryTokens
 }
 
 func (c *SimpleCompactor) keepUserTurns(options map[string]any) int {
@@ -612,22 +590,15 @@ func chopToolArguments(calls []api.ToolCall) ([]api.ToolCall, bool) {
 }
 
 // Chop a copy for the summarizer so the caller retains the original tool exchanges.
-func chopArchiveToolExchanges(archive []api.Message, keepResults int) ([]api.Message, bool) {
-	chopped := slices.Clone(archive)
+func chopArchiveToolExchanges(archive []api.Message) ([]api.Message, bool) {
+	chopped := make([]api.Message, len(archive))
 	didChop := false
-	for i, msg := range slices.Backward(archive) {
+	for i, msg := range archive {
 		if IsCompactionToolResult(msg) || isCompactionToolCall(msg) {
+			chopped[i] = msg
 			continue
 		}
-		if msg.Role == "tool" {
-			if keepResults > 0 {
-				keepResults--
-				continue
-			}
-			// toolFailed puts the failure first, even if its output was truncated.
-			if strings.HasPrefix(msg.Content, "Error:") || utf8.RuneCountInString(msg.Content) <= compactionSmallResultRunes {
-				continue
-			}
+		if msg.Role == "tool" && strings.TrimSpace(msg.Content) != "" {
 			msg.Content = truncateToolResultContentTo(msg.Content, 0)
 			didChop = true
 		}
