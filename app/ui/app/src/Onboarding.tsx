@@ -9,6 +9,7 @@ import {
   useKept,
   useStore,
 } from "./store";
+import { Drawn } from "./icons";
 import { Icon, Mark, Pill, modelName } from "./ui";
 
 // Onboarding is the first run, over the whole window, in three steps: what
@@ -56,22 +57,15 @@ export function Onboarding() {
               {name ? `Welcome to Ollama, ${name}` : "Welcome to Ollama"}
             </h1>
             <div className="mt-2 flex flex-col gap-4">
-              <Point icon="laptopcomputer" title="Private by default">
-                Models run on your {computer}, so your chats and files stay on
-                it.
+              <Point icon="shield" title="Your data stays yours">
+                Your prompt data is never logged or trained on.
               </Point>
-              <Point icon="square.grid.2x2" title="Open models">
-                Chat with the newest open models, and switch any time.
+              <Point icon="swap" title="Easily switch models">
+                Swap between frontier models in one click.
               </Point>
-              {app.host.apps ? (
-                <Point icon="square.on.square" title="Works with your apps">
-                  Use Ollama's models in Claude and ChatGPT.
-                </Point>
-              ) : (
-                <Point icon="globe" title="Search the web">
-                  Look things up as you chat, with Ollama's cloud.
-                </Point>
-              )}
+              <Point icon="app.terminal" title="Connect your apps">
+                Power your existing coding apps with open models.
+              </Point>
             </div>
             <Buttons>
               <Pill primary onClick={next}>
@@ -85,14 +79,24 @@ export function Onboarding() {
             <span className="-ml-1 grid h-10 items-center">
               <Icon name="cloud" size={40} />
             </span>
-            <h1 className="mt-2 text-[26px] font-semibold">
-              Add Ollama's cloud
-            </h1>
+            <h1 className="mt-2 text-[26px] font-semibold">Add Cloud?</h1>
             <p className="text-[15px] leading-normal text-text2">
-              Run models too large for this {computer}, and search the web. An
-              account is free, and cloud models require a plan or usage credits.
-              Ollama never keeps or trains on your messages.
+              For models too large to run on this {computer}, offload them to
+              Ollama's Zero Data Retention cloud. An account is free. Then
+              upgrade to a plan or add usage credits.
             </p>
+            {!account?.signedIn && (
+              <p className="text-[14px] text-muted">
+                Already have an account?{" "}
+                <button
+                  type="button"
+                  onClick={() => signIn()}
+                  className="text-ink underline underline-offset-4"
+                >
+                  Sign in
+                </button>
+              </p>
+            )}
             {account?.signedIn && (
               <p className="flex items-center gap-2 text-[14px] text-ink">
                 <Icon name="checkmark" size={12} weight="semibold" />
@@ -109,7 +113,6 @@ export function Onboarding() {
               ) : (
                 <>
                   <Pill onClick={next}>Not now</Pill>
-                  <Pill onClick={() => signIn()}>Sign in</Pill>
                   <Pill primary onClick={() => signIn(true)}>
                     Create an account
                   </Pill>
@@ -124,10 +127,9 @@ export function Onboarding() {
             <h1 className="mt-2 text-[26px] font-semibold">You're ready</h1>
             <p className="text-[15px] leading-normal text-text2">
               {picked &&
-                `Ollama picked ${modelName(picked.name)} for this ${computer}. `}
-              {download &&
-                `The ${download} download starts with your first message. `}
-              You can change the model any time below the message box.
+                (download
+                  ? `Your first message downloads ${modelName(picked.name)}, a ${download} model picked for this ${computer}.`
+                  : `${modelName(picked.name)} is picked for this ${computer}.`)}
             </p>
             <Buttons>
               <Pill onClick={back}>Back</Pill>
@@ -163,8 +165,8 @@ function Point({
 }) {
   return (
     <div className="flex items-start gap-3.5">
-      <span className="mt-0.5 grid w-6 shrink-0 place-items-center text-ink">
-        <Icon name={icon} size={18} />
+      <span className="mt-0.5 shrink-0 text-ink">
+        <Drawn name={icon} size={26} />
       </span>
       <div className="min-w-0">
         <div className="text-[15px] font-semibold">{title}</div>
