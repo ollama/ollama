@@ -580,7 +580,7 @@ func diffLines(s string) []string {
 	if last := len(lines) - 1; lines[last] == "" {
 		return lines[:last]
 	} else if !strings.HasSuffix(lines[last], "\n") {
-		lines[last] += "\n"
+		lines[last] += "\n\\ No newline at end of file\n"
 	}
 	return lines
 }

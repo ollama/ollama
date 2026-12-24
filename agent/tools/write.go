@@ -1,11 +1,13 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
@@ -52,6 +54,7 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		return result, err
 	}
 	defer root.Close()
+	var diff string
 	info, err := regularRootFileInfo(root, rel, path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -60,10 +63,26 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		}
 	case err != nil:
 		return result, err
+	case !sensitivePath(rel) && info.Size() <= editDiffMaxBytes && len(content) <= editDiffMaxBytes:
+		file, err := root.Open(rel)
+		if err != nil {
+			return result, err
+		}
+		original, err := readAllWithinLimit(file, editDiffMaxBytes)
+		file.Close()
+		if err != nil {
+			return result, err
+		}
+		if utf8.Valid(original) && !bytes.ContainsRune(original, 0) {
+			diff = editUnifiedDiff(rel, string(original), content)
+		}
 	}
 	if err := writeRootFileAtomic(root, rel, []byte(content), info); err != nil {
 		return result, err
 	}
 	result.Content = fmt.Sprintf("Wrote %d bytes to %s", len(content), rel)
+	if diff != "" {
+		result.Content += "\n" + diff
+	}
 	return result, nil
 }

@@ -47,3 +47,38 @@ func TestShellStreamsBeforeReturning(t *testing.T) {
 		t.Fatalf("output %q, result %+v, error %v", chunks.String(), result, err)
 	}
 }
+
+func TestWriteReportsReplacementDiff(t *testing.T) {
+	tc := agent.ToolContext{WorkingDir: t.TempDir()}
+	write := func(name, content string) string {
+		t.Helper()
+		result, err := (&Write{}).Execute(t.Context(), tc, map[string]any{"path": name, "content": content})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Content
+	}
+	if got := write("note", "first\n"); got != "Wrote 6 bytes to note" {
+		t.Fatalf("creation = %q", got)
+	}
+	if got := write("note", "second\n"); !strings.Contains(got, "--- a/note\n+++ b/note\n") || !strings.Contains(got, "-first\n+second\n") {
+		t.Fatalf("replacement = %q", got)
+	}
+	if got := write("note", "second\n"); strings.Contains(got, "@@") {
+		t.Fatalf("unchanged diff = %q", got)
+	}
+	if got := write("note", "second"); !strings.Contains(got, "-second\n+second\n\\ No newline at end of file\n") {
+		t.Fatalf("missing newline-only change in %q", got)
+	}
+	if got := write("note", strings.Repeat("change\n", 500)); !strings.Contains(got, "diff lines elided") {
+		t.Fatal("expected a bounded diff")
+	}
+	for _, tt := range []struct{ name, old string }{
+		{".env", "private"}, {"binary", "a\x00b"}, {"large", strings.Repeat("x", editDiffMaxBytes+1)},
+	} {
+		write(tt.name, tt.old)
+		if got := write(tt.name, "new"); got != "Wrote 3 bytes to "+tt.name {
+			t.Errorf("unexpected diff for %s", tt.name)
+		}
+	}
+}
