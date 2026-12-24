@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -31,8 +32,34 @@ const (
 	editDiffMaxBytes = 1 << 20
 )
 
+// FileVersions is shared by one conversation's file tools across turns.
+// Like shell logs, track the file identity as well as in-place changes.
+type FileVersions map[string]os.FileInfo
+
+func sameVersion(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && a.Mode() == b.Mode()
+}
+
+func (v FileVersions) check(root *os.Root, rel string, current os.FileInfo) error {
+	if v == nil {
+		return nil
+	}
+	seen := v[filepath.Join(root.Name(), rel)]
+	if seen == nil && current == nil {
+		return nil
+	}
+	if seen == nil {
+		return fmt.Errorf("read %s before replacing it", rel)
+	}
+	if !sameVersion(seen, current) {
+		return fmt.Errorf("%s changed since it was read; read it again before replacing it", rel)
+	}
+	return nil
+}
+
 type Read struct {
-	Outputs *ShellOutputs
+	Versions FileVersions
+	Outputs  *ShellOutputs
 }
 
 func (r *Read) Name() string {
@@ -157,6 +184,9 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 	file, info, err := openRegularFile(root, rel, path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			delete(r.Versions, filepath.Join(root.Name(), rel))
+		}
 		return agent.ToolResult{}, err
 	}
 	defer file.Close()
@@ -168,7 +198,11 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if imageKind != "" {
 		return readImageResult(toolCtx, file, path, imageKind, info.Size(), args)
 	}
-	return readText(ctx, file, toolCtx.OutputLimit, args)
+	result, err := readText(ctx, file, toolCtx.OutputLimit, args)
+	if err == nil && r.Versions != nil {
+		r.Versions[filepath.Join(root.Name(), rel)] = info
+	}
+	return result, err
 }
 
 func readDirectory(ctx context.Context, root *os.Root, rel string, limit int, args map[string]any) (agent.ToolResult, error) {
@@ -278,7 +312,7 @@ func sniffImageKind(file *os.File) (string, error) {
 	return readImageKinds[http.DetectContentType(buf[:n])], nil
 }
 
-type Edit struct{}
+type Edit struct{ Versions FileVersions }
 
 func (e *Edit) Name() string {
 	return "edit"
@@ -315,7 +349,7 @@ func (e *Edit) Schema() api.ToolFunction {
 	})
 	props.Set("replace_all", api.ToolProperty{
 		Type:        api.PropertyType{"boolean"},
-		Description: "Replace every occurrence. Defaults to false; only applies when a single edit is provided.",
+		Description: "Replace every occurrence after reading the file. Defaults to false. Only for one edit.",
 	})
 	return api.ToolFunction{
 		Name:        e.Name(),
@@ -385,7 +419,13 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 
 	var updated string
 	replacements := 0
+	// A unique exact edit still matches against the current file, even if
+	// something else changed. A bulk replacement needs a current read.
+	stale := e.Versions.check(root, rel, info)
 	if replaceAll {
+		if stale != nil {
+			return agent.ToolResult{}, stale
+		}
 		matches := strings.Count(content, edits[0].OldText)
 		if matches == 0 {
 			return agent.ToolResult{}, fmt.Errorf("old_text was not found in %s", path)
@@ -436,10 +476,12 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, fmt.Errorf("edited content is too large (%d bytes)", len(updated))
 	}
 
-	if err := rejectRootFinalSymlink(root, rel, path); err != nil {
-		return agent.ToolResult{}, err
+	versions := e.Versions
+	if stale != nil {
+		// Don't let a targeted edit authorize a subsequent blind overwrite.
+		versions = nil
 	}
-	if err := writeRootFileAtomic(root, rel, []byte(updated), info); err != nil {
+	if err := versions.writeAtomic(root, rel, []byte(updated), info); err != nil {
 		return agent.ToolResult{}, err
 	}
 
@@ -858,7 +900,7 @@ func rejectNonRegularFile(path string, info os.FileInfo) error {
 	return nil
 }
 
-func writeRootFileAtomic(root *os.Root, rel string, data []byte, original os.FileInfo) error {
+func (v FileVersions) writeAtomic(root *os.Root, rel string, data []byte, original os.FileInfo) error {
 	perm := os.FileMode(0o666)
 	if original != nil {
 		perm = original.Mode().Perm()
@@ -888,6 +930,10 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, original os.Fil
 		if writeErr == nil {
 			writeErr = writeAllAndSync(file, data)
 		}
+		var saved os.FileInfo
+		if writeErr == nil && v != nil {
+			saved, writeErr = file.Stat()
+		}
 		closeErr := file.Close()
 		if writeErr != nil || closeErr != nil {
 			_ = root.Remove(candidate)
@@ -896,23 +942,21 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, original os.Fil
 			}
 			return closeErr
 		}
+		// Recheck after writing and syncing the temporary file.
+		current, err := root.Lstat(rel)
+		if !(original == nil && errors.Is(err, os.ErrNotExist)) && !sameVersion(original, current) {
+			_ = root.Remove(candidate)
+			return fmt.Errorf("%s changed during the write; read it again", rel)
+		}
 		if err := root.Rename(candidate, rel); err != nil {
 			_ = root.Remove(candidate)
 			return rootPathError(err)
 		}
+		if v != nil {
+			v[filepath.Join(root.Name(), rel)] = saved
+		}
 		return nil
 	}
-}
-
-func rejectRootFinalSymlink(root *os.Root, rel, path string) error {
-	info, err := root.Lstat(rel)
-	if err != nil {
-		return rootPathError(err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%s is a symlink; edit the target file directly", path)
-	}
-	return nil
 }
 
 func rootPathError(err error) error {

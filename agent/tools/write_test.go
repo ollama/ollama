@@ -82,3 +82,38 @@ func TestWriteReportsReplacementDiff(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteRechecksBeforeRename(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	path := filepath.Join(dir, "file")
+	if err := os.WriteFile(path, []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := root.Stat("file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	versions := make(FileVersions)
+	for _, original := range []os.FileInfo{nil, info} {
+		if err := versions.writeAtomic(root, "file", []byte("three"), original); err == nil || !strings.Contains(err.Error(), "changed") {
+			t.Fatalf("write error %v", err)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "two" {
+		t.Fatalf("concurrent change was lost: %q, %v", got, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Fatalf("unexpected files %v, %v", entries, err)
+	}
+}
