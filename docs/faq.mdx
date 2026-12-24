@@ -101,6 +101,22 @@ The `Processor` column will show which memory the model was loaded into:
 
 Ollama server can be configured with environment variables.
 
+### Setting environment variables in `~/.ollama/server.json`
+
+`ollama serve` also reads environment variables from the `env` object in `~/.ollama/server.json` of the user running it. Each variable applies only when it is not already set in the server's environment, and it reaches GPU runtimes started by the server as well as Ollama itself:
+
+```json
+{
+  "env": {
+    "OLLAMA_HOST": "0.0.0.0:11434",
+    "OLLAMA_KEEP_ALIVE": "1h",
+    "HSA_OVERRIDE_GFX_VERSION": "10.3.0"
+  }
+}
+```
+
+Restart Ollama after changing the file. The server log lists the variables it set from the file.
+
 ### Setting environment variables on Mac
 
 If Ollama is run as a macOS application, environment variables should be set using `launchctl`:

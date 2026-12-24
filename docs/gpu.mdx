@@ -92,8 +92,9 @@ however, ROCm does not currently support this target. The closest support is
 `gfx1030`. You can use the environment variable `HSA_OVERRIDE_GFX_VERSION` with
 `x.y.z` syntax. So for example, to force the system to run on the RX 5400, you
 would set `HSA_OVERRIDE_GFX_VERSION="10.3.0"` as an environment variable for the
-server. If you have an unsupported AMD GPU you can experiment using the list of
-supported types below.
+server, or in the `env` object of `~/.ollama/server.json` (see the
+[FAQ](/faq#how-do-i-configure-ollama-server)). If you have an unsupported AMD GPU
+you can experiment using the list of supported types below.
 
 If you have multiple GPUs with different GFX versions, append the numeric device
 number to the environment variable to set them individually. For example,
