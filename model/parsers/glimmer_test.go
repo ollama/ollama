@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ollama/ollama/api"
 )
@@ -283,23 +282,52 @@ func TestGlimmerParserValues(t *testing.T) {
 	}
 }
 
-// A call's cost must not grow with the square of its length.
 func TestGlimmerParserLongCall(t *testing.T) {
 	tools := glimmerTools(t, glimmerEdit)
-	for _, line := range []string{"if a < b {\n", "<|eom|>\n", glimmerBlock("read", "path", "a") + glimmerNext + " to=user<|message|>Hi\n", "</atem:parameter>\n"} {
-		text := strings.Repeat(line, 1<<20/len(line))
-		input := glimmerCall("edit", "old", text)
-		var chunks []string
-		for ; len(input) > 4; input = input[4:] {
-			chunks = append(chunks, input[:4])
-		}
-		start := time.Now()
-		if got := parseGlimmer(tools, nil, append(chunks, input)...); len(got.calls) != 1 || got.calls[0] != glimmerJSON("edit", "old", text) {
-			t.Errorf("%q: wrong call, error %q", line, got.err)
-		}
-		if d := time.Since(start); d > 5*time.Second {
-			t.Errorf("%q: took %v", line, d)
-		}
+	repeat := func(line string) string { return strings.Repeat(line, 1<<20/len(line)) }
+	for _, tt := range []struct{ name, text string }{
+		{"code", repeat("if a < b {\n")},
+		{"end tags", repeat("<|eom|>\n")},
+		{"nested calls", repeat(glimmerBlock("read", "path", "a") + glimmerNext + " to=user<|message|>Hi\n")},
+		{"closing tags", repeat("</atem:parameter>\n")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var p GlimmerParser
+			p.Init(tools, nil, nil)
+			input := glimmerCall("edit", "old", tt.text)
+			var calls []api.ToolCall
+			for len(input) > 0 {
+				n := min(4, len(input))
+				content, thinking, chunk, err := p.Add(input[:n], n == len(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if content != "" || thinking != "" {
+					t.Fatal("unexpected text outside the call")
+				}
+				calls = append(calls, chunk...)
+				input = input[n:]
+
+				// Add resumes at pos. Bound the work per chunk by the header
+				// lookahead limit so rescanning can't grow with the argument.
+				if pending := p.buf.Len() - p.pos; pending > 256 {
+					t.Fatalf("left %d bytes to rescan on the next chunk", pending)
+				}
+				if p.tries != 0 {
+					t.Fatal("reparsed the call before its argument was complete")
+				}
+			}
+			if len(calls) != 1 {
+				t.Fatalf("got %d calls, want 1", len(calls))
+			}
+			fn := calls[0].Function
+			if fn.Name != "edit" || fn.Index != 0 {
+				t.Fatalf("got call %d to %q, want call 0 to edit", fn.Index, fn.Name)
+			}
+			if old, _ := fn.Arguments.Get("old"); fn.Arguments.Len() != 1 || old != tt.text {
+				t.Error("edit call did not preserve the original argument")
+			}
+		})
 	}
 }
 
