@@ -1,6 +1,6 @@
-import { useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { windows } from "./bridge";
 import { Layer, Panel, Row } from "./Menu";
-import { named } from "./Keys";
 import { archive, pin, remove, rename, useStore } from "./store";
 import type { Summary } from "./types";
 import { Icon, useName, usePlace } from "./ui";
@@ -8,7 +8,8 @@ import { Icon, useName, usePlace } from "./ui";
 // What's done with a chat by its name, in the list and at the top of
 // the window: pin, rename, archive or delete it.
 
-// ChatMenu is the menu, by button, or at a point that was right-clicked.
+// ChatMenu is the menu, by button, or at a point that was right-clicked. Each
+// row's letter picks it, and ⇧⌘P and ⇧⌘A are for this chat while it's open.
 export function ChatMenu({
   chat,
   button,
@@ -25,6 +26,38 @@ export function ChatMenu({
   const box = useRef<HTMLDivElement>(null);
   const point = useRef<HTMLSpanElement>(null);
   usePlace(box, () => (at ? point.current : button.current), "below start");
+  const { pinned, archived } = chat;
+  const rows = [
+    {
+      key: "P",
+      icon: pinned ? "pin.slash" : "pin",
+      label: pinned ? "Unpin" : "Pin",
+      run: () => pin(chat),
+    },
+    { key: "R", icon: "pencil", label: "Rename", run: onRename },
+    {
+      key: "A",
+      icon: "archivebox",
+      label: archived ? "Unarchive" : "Archive",
+      run: () => archive(chat),
+    },
+    { key: "D", icon: "trash", label: "Delete", run: () => remove(chat.id) },
+  ].filter((row) => !archived || row.key !== "P");
+  useEffect(() => {
+    const keys = (e: KeyboardEvent) => {
+      const mod = windows ? e.ctrlKey : e.metaKey;
+      const bare = !(e.metaKey || e.ctrlKey || e.altKey);
+      const key = e.key.toUpperCase();
+      const row = rows.find((row) => row.key === key);
+      if (!row || !(bare || (mod && e.shiftKey && /[PA]/.test(key)))) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onClose();
+      row.run();
+    };
+    window.addEventListener("keydown", keys, true);
+    return () => window.removeEventListener("keydown", keys, true);
+  });
   return (
     <Layer onClose={onClose}>
       {at && (
@@ -35,43 +68,19 @@ export function ChatMenu({
         />
       )}
       <Panel ref={box} className="w-[200px]">
-        {!chat.archived && (
+        {rows.map(({ key, icon, label, run }) => (
           <Row
-            icon={chat.pinned ? "pin.slash" : "pin"}
-            label={chat.pinned ? "Unpin" : "Pin"}
-            hotkey={named("⇧⌘P")}
+            key={key}
+            icon={icon}
+            label={label}
+            hotkey={key}
+            danger={key === "D"}
             onClick={() => {
               onClose();
-              pin(chat);
+              run();
             }}
           />
-        )}
-        <Row
-          icon="pencil"
-          label="Rename"
-          onClick={() => {
-            onClose();
-            onRename();
-          }}
-        />
-        <Row
-          icon="archivebox"
-          label={chat.archived ? "Unarchive" : "Archive"}
-          hotkey={named("⇧⌘A")}
-          onClick={() => {
-            onClose();
-            archive(chat);
-          }}
-        />
-        <Row
-          icon="trash"
-          label="Delete"
-          danger
-          onClick={() => {
-            onClose();
-            remove(chat.id);
-          }}
-        />
+        ))}
       </Panel>
     </Layer>
   );
