@@ -501,63 +501,63 @@ func glimmerType(v any) string {
 	return "string"
 }
 
-var glimmerNumber = regexp.MustCompile(`^([+-]?)0*(\d*)(?:\.(\d*))?([eE][+-]?\d+)?$`)
+var (
+	glimmerNumber = regexp.MustCompile(`^([+-]?)0*(\d*)(?:\.(\d*))?([eE][+-]?\d+)?$`)
+	glimmerWhole  = regexp.MustCompile(`^(-?\d+)(?:\.0*)?([eE]\+?\d+)?$`)
+)
 
 // value reads a parameter the way Meta's server does. A value that doesn't fit
 // the schema is returned as is, so that the client can tell the model.
 func (g glimmerSchema) value(key, raw string) any {
 	types := g.types(key, raw)
 	is := func(name string) bool { return slices.Contains(types, name) }
-	integer, number, str := is("integer"), is("number"), is("string")
+	str, number := is("string"), is("number")
 	text := strings.Trim(raw, glimmerSpace)
+	switch {
+	case str:
+	case is("boolean") && (strings.EqualFold(text, "true") || strings.EqualFold(text, "false")):
+		text = strings.ToLower(text)
+	case number || is("integer"):
+		// The model also writes numbers that aren't JSON, like +5, 007, .5 and 5.
+		m := glimmerNumber.FindStringSubmatch(text)
+		if _, err := strconv.ParseFloat(text, 64); m == nil || err != nil {
+			break
+		}
+		text = strings.TrimPrefix(m[1], "+") + cmp.Or(m[2], "0")
+		if m[3] != "" {
+			text += "." + m[3]
+		}
+		text += m[4]
+	}
 	var v any
-	err := json.Unmarshal([]byte(text), &v)
-	if err != nil {
-		v = nil // it can still have a value, if a number in it is too large
+	if json.Unmarshal([]byte(text), &v) != nil {
+		return raw
 	}
 
 	// Meta's server always returns text if a parameter can be a string. But if it
 	// can also be a list, the model means one when it writes one.
-	t := glimmerType(v)
+	t, whole := glimmerType(v), glimmerWhole.FindStringSubmatch(text)
 	fits := len(types) == 0 || is(t) || t == "null" && !str ||
-		t == "number" && integer && (!str || !strings.ContainsAny(text, ".eE"))
-	if err != nil {
-		fits = !str
-	}
+		t == "number" && is("integer") && whole != nil && (!str || whole[1] == text)
 	if !fits {
 		return raw
 	}
 
-	if err != nil {
-		if is("boolean") && (strings.EqualFold(text, "true") || strings.EqualFold(text, "false")) {
-			return strings.EqualFold(text, "true")
-		}
-		// The model also writes numbers that aren't JSON, like +5, 007, .5 and 5.
-		if m := glimmerNumber.FindStringSubmatch(text); m != nil && (integer || number) {
-			if f, err := strconv.ParseFloat(text, 64); err == nil {
-				v, text = f, strings.TrimPrefix(m[1], "+")+cmp.Or(m[2], "0")
-				if m[3] != "" {
-					text += "." + m[3]
-				}
-				text += m[4]
-			}
-		}
-	}
 	switch v := v.(type) {
 	case nil:
-		if text == "null" {
-			return nil
-		}
-		return raw
+		return nil
 	case string:
 		return raw
 	case bool:
 		return v
 	case float64:
+		if is("integer") && !number && whole != nil && whole[2] == "" {
+			text = whole[1] // without the .0
+		}
 		if n, err := strconv.Atoi(text); err == nil {
 			return n
 		}
-		if integer && !number && v == math.Trunc(v) && math.Abs(v) < 1<<53 {
+		if is("integer") && !number && math.Abs(v) < 1<<53 {
 			return int(v)
 		}
 		return json.Number(text)
