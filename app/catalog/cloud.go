@@ -17,9 +17,10 @@ const (
 // something about it: sign in, wait for a limit or upgrade, or sort out
 // billing for Ollama's cloud, or here, download the model or start Ollama.
 type Problem struct {
-	// Kind is signin, limit, plan, billing, missing or server.
+	// Kind is signin, limit, plan, billing, team, missing or server.
 	Kind string `json:"kind"`
-	// Reason is the limit reached: session, weekly, monthly or team.
+	// Reason is the limit reached: session, weekly, monthly, team, or max, the
+	// most the person lets credits be bought for in a month.
 	Reason string `json:"reason,omitempty"`
 	// Upgrade is set when a plan would help.
 	Upgrade bool `json:"upgrade,omitempty"`
@@ -35,6 +36,12 @@ var (
 func ProblemOf(message string) *Problem {
 	m := strings.ToLower(message)
 	switch {
+	case strings.Contains(m, "team's usage credit"):
+		return &Problem{Kind: "limit", Reason: "team"}
+	case strings.Contains(m, "monthly max reached"):
+		return &Problem{Kind: "limit", Reason: "max"}
+	case strings.Contains(m, "not allowed by your team"), strings.Contains(m, "disabled by your team"):
+		return &Problem{Kind: "team"}
 	case strings.Contains(m, "usage limit"), strings.Contains(m, "request limit"):
 		p := &Problem{Kind: "limit", Upgrade: strings.Contains(m, "upgrade") || strings.Contains(m, "subscribe")}
 		if r := limitReason.FindStringSubmatch(m); r != nil {
@@ -43,7 +50,7 @@ func ProblemOf(message string) *Problem {
 		return p
 	case strings.Contains(m, "not included in your free usage"), strings.Contains(m, "subscribe and save"):
 		return &Problem{Kind: "plan", Upgrade: true}
-	case strings.Contains(m, "past due"), strings.Contains(m, "payment failed"), strings.Contains(m, "credit balance is empty"):
+	case strings.Contains(m, "past due"), strings.Contains(m, "payment failed"), strings.Contains(m, "no longer active"), strings.Contains(m, "credit balance is empty"):
 		return &Problem{Kind: "billing"}
 	case unauthorized.MatchString(message):
 		return &Problem{Kind: "signin"}
@@ -71,6 +78,8 @@ func (p Problem) Notice(name string) Notice {
 		return Notice{Title: name + " needs an Ollama account", Detail: "An account is free. Ollama's cloud requires a plan or usage credits.", Link: "Sign in"}
 	case "plan":
 		return Notice{Title: name + " requires a plan or usage credits", Link: "See plans", URL: PlansURL}
+	case "team":
+		return Notice{Title: "Your team doesn't allow " + name, Detail: "Ask a team admin for access."}
 	case "missing":
 		return Notice{Title: "Couldn't find " + name, Detail: "Choose another model below, or download it from More models."}
 	case "server":
@@ -81,6 +90,9 @@ func (p Problem) Notice(name string) Notice {
 
 	if p.Reason == "team" {
 		return Notice{Title: "Your team has reached its cloud limit", Detail: "Ask an admin to add usage credits."}
+	}
+	if p.Reason == "max" {
+		return Notice{Title: "You've reached your monthly max for usage credits", Link: "Raise your max", URL: CreditsURL}
 	}
 	n := Notice{Title: "You've reached your cloud limit"}
 	if period := map[string]string{"session": "session", "weekly": "weekly", "monthly": "monthly"}[p.Reason]; period != "" {

@@ -24,7 +24,8 @@ export type Block = {
   model?: string;
   local?: boolean;
   // problem is set on an error the person can do something about, such
-  // as signing in: kind is signin, plan, billing, limit, missing or server.
+  // as signing in: kind is signin, plan, billing, limit, team, missing
+  // or server.
   problem?: {
     kind: string;
     title: string;

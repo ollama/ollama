@@ -108,10 +108,14 @@ func (cs *chats) skipWeb(id string, skip bool) {
 // that's why a call to it failed.
 func webProblem(text string) *Problem {
 	p := catalog.ProblemOf(text)
-	if p == nil || !slices.Contains([]string{"signin", "plan", "billing", "limit"}, p.Kind) {
+	if p == nil || !slices.Contains([]string{"signin", "plan", "billing", "limit", "team"}, p.Kind) {
 		return nil
 	}
-	return &Problem{Kind: p.Kind, Notice: p.Notice("Web search")}
+	n := p.Notice("Web search")
+	if p.Kind == "team" {
+		n.Title = "Your team doesn't allow web search"
+	}
+	return &Problem{Kind: p.Kind, Notice: n}
 }
 
 // openFolder moves a chat to the folder the person wants the work in, which it
