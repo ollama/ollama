@@ -157,3 +157,32 @@ func TestFileToolsPreservePathWhitespace(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteFileModes(t *testing.T) {
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
+	tc := agent.ToolContext{WorkingDir: t.TempDir()}
+	write := func(name string, want os.FileMode) {
+		t.Helper()
+		if _, err := (&Write{}).Execute(t.Context(), tc, map[string]any{"path": name, "content": "example"}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(filepath.Join(tc.WorkingDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("mode for %s = %#o, want %#o", name, got, want)
+		}
+	}
+	write("code.go", 0o644)
+	write(".env.local", 0o600)
+	write("tls/private.key", 0o600)
+	write(".ssh/config", 0o600)
+	syscall.Umask(0o077)
+	write("private.go", 0o600)
+	if err := os.Chmod(filepath.Join(tc.WorkingDir, "code.go"), 0o751); err != nil {
+		t.Fatal(err)
+	}
+	write("code.go", 0o751)
+}

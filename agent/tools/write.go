@@ -52,7 +52,6 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		return result, err
 	}
 	defer root.Close()
-	mode := os.FileMode(0o600)
 	info, err := regularRootFileInfo(root, rel, path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -61,10 +60,8 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		}
 	case err != nil:
 		return result, err
-	default:
-		mode = info.Mode().Perm()
 	}
-	if err := writeRootFileAtomic(root, rel, []byte(content), mode); err != nil {
+	if err := writeRootFileAtomic(root, rel, []byte(content), info); err != nil {
 		return result, err
 	}
 	result.Content = fmt.Sprintf("Wrote %d bytes to %s", len(content), rel)

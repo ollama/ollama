@@ -439,7 +439,7 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if err := rejectRootFinalSymlink(root, rel, path); err != nil {
 		return agent.ToolResult{}, err
 	}
-	if err := writeRootFileAtomic(root, rel, []byte(updated), info.Mode().Perm()); err != nil {
+	if err := writeRootFileAtomic(root, rel, []byte(updated), info); err != nil {
 		return agent.ToolResult{}, err
 	}
 
@@ -858,7 +858,13 @@ func rejectNonRegularFile(path string, info os.FileInfo) error {
 	return nil
 }
 
-func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMode) error {
+func writeRootFileAtomic(root *os.Root, rel string, data []byte, original os.FileInfo) error {
+	perm := os.FileMode(0o666)
+	if original != nil {
+		perm = original.Mode().Perm()
+	} else if sensitivePath(rel) {
+		perm = 0o600
+	}
 	parent, name := filepath.Split(rel)
 	tmpBase := fmt.Sprintf(".%s.ollama-tmp-%d", name, os.Getpid())
 	for i := 0; ; i++ {
@@ -874,15 +880,14 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 		if err != nil {
 			return rootPathError(err)
 		}
-		if err := file.Chmod(perm); err != nil {
-			closeErr := file.Close()
-			_ = root.Remove(candidate)
-			if closeErr != nil {
-				return closeErr
-			}
-			return err
+		// Let the umask apply to new files. Restore the exact mode on replacement.
+		var writeErr error
+		if original != nil {
+			writeErr = file.Chmod(perm)
 		}
-		writeErr := writeAllAndSync(file, data)
+		if writeErr == nil {
+			writeErr = writeAllAndSync(file, data)
+		}
 		closeErr := file.Close()
 		if writeErr != nil || closeErr != nil {
 			_ = root.Remove(candidate)
