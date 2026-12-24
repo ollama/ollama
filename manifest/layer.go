@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"time"
 )
@@ -36,6 +37,40 @@ const (
 	MediaTypeImageConfig = "application/vnd.docker.container.image.v1+json"
 )
 
+var (
+	errReflinkUnavailable = errors.New("copy-on-write reflink unavailable")
+	errReflinkUnsupported = errors.New("copy-on-write reflink unsupported on this platform")
+	cloneFileToTemp       = platformCloneFileToTemp
+)
+
+func publishLayerBlob(tmpPath, digest, mediatype string, size int64) (Layer, error) {
+	blob, err := BlobsPath(digest)
+	if err != nil {
+		return Layer{}, err
+	}
+
+	status := "using existing layer"
+	if _, err := os.Stat(blob); err != nil {
+		status = "creating new layer"
+		if err := os.Chmod(tmpPath, 0o644); err != nil {
+			return Layer{}, err
+		}
+		if err := os.Rename(tmpPath, blob); err != nil {
+			return Layer{}, err
+		}
+	}
+	if err := touchLayer(blob); err != nil {
+		return Layer{}, err
+	}
+
+	return Layer{
+		MediaType: mediatype,
+		Digest:    digest,
+		Size:      size,
+		Status:    fmt.Sprintf("%s %s", status, digest),
+	}, nil
+}
+
 func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 	blobs, err := BlobsPath("")
 	if err != nil {
@@ -60,31 +95,62 @@ func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 	}
 
 	digest := fmt.Sprintf("sha256:%x", sha256sum.Sum(nil))
-	blob, err := BlobsPath(digest)
+	return publishLayerBlob(temp.Name(), digest, mediatype, n)
+}
+
+func NewLayerFromFileCopy(path, mediatype string, progress io.Writer) (Layer, error) {
+	srcFile, err := os.Open(path)
+	if err != nil {
+		return Layer{}, err
+	}
+	defer srcFile.Close()
+
+	info, err := srcFile.Stat()
 	if err != nil {
 		return Layer{}, err
 	}
 
-	status := "using existing layer"
-	if _, err := os.Stat(blob); err != nil {
-		status = "creating new layer"
-		if err := os.Rename(temp.Name(), blob); err != nil {
-			return Layer{}, err
-		}
-		if err := os.Chmod(blob, 0o644); err != nil {
-			return Layer{}, err
-		}
-	}
-	if err := touchLayer(blob); err != nil {
+	blobs, err := BlobsPath("")
+	if err != nil {
 		return Layer{}, err
 	}
 
-	return Layer{
-		MediaType: mediatype,
-		Digest:    digest,
-		Size:      n,
-		Status:    fmt.Sprintf("%s %s", status, digest),
-	}, nil
+	if info.Mode().IsRegular() {
+		tmpPath, err := cloneFileToTemp(srcFile, blobs)
+		if err == nil {
+			defer os.Remove(tmpPath)
+
+			f, err := os.Open(tmpPath)
+			if err != nil {
+				return Layer{}, err
+			}
+			defer f.Close()
+
+			sha256sum := sha256.New()
+			var dst io.Writer = sha256sum
+			if progress != nil {
+				dst = io.MultiWriter(sha256sum, progress)
+			}
+			n, err := io.Copy(dst, f)
+			if err != nil {
+				return Layer{}, err
+			}
+
+			digest := fmt.Sprintf("sha256:%x", sha256sum.Sum(nil))
+			return publishLayerBlob(tmpPath, digest, mediatype, n)
+		}
+		if errors.Is(err, errReflinkUnavailable) {
+			slog.Debug("copy-on-write reflink unavailable, falling back to copy", "path", path, "error", err)
+		} else if !errors.Is(err, errReflinkUnsupported) {
+			return Layer{}, err
+		}
+	}
+
+	var r io.Reader = srcFile
+	if progress != nil {
+		r = io.TeeReader(srcFile, progress)
+	}
+	return NewLayer(r, mediatype)
 }
 
 func NewLayerFromFile(path, mediatype string) (Layer, error) {

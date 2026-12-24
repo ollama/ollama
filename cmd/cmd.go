@@ -585,14 +585,7 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 		return "", err
 	}
 
-	bin, err := os.Open(realPath)
-	if err != nil {
-		return "", err
-	}
-	defer bin.Close()
-
-	// Get file info to retrieve the size
-	fileInfo, err := bin.Stat()
+	fileInfo, err := os.Stat(realPath)
 	if err != nil {
 		return "", err
 	}
@@ -613,7 +606,9 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 		for {
 			select {
 			case <-ticker.C:
-				spinner.SetMessage(fmt.Sprintf("copying file %s %d%%", digest, int(100*pw.n.Load()/fileSize)))
+				if fileSize > 0 {
+					spinner.SetMessage(fmt.Sprintf("copying file %s %d%%", digest, int(100*pw.n.Load()/fileSize)))
+				}
 			case <-done:
 				spinner.SetMessage(fmt.Sprintf("copying file %s 100%%", digest))
 				return
@@ -621,9 +616,8 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 		}
 	}()
 
-	reader := io.TeeReader(bin, &pw)
 	if local {
-		layer, err := manifest.NewLayer(reader, "")
+		layer, err := manifest.NewLayerFromFileCopy(realPath, "", &pw)
 		if err != nil {
 			return "", err
 		}
@@ -632,6 +626,14 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 		}
 		return digest, nil
 	}
+
+	bin, err := os.Open(realPath)
+	if err != nil {
+		return "", err
+	}
+	defer bin.Close()
+
+	reader := io.TeeReader(bin, &pw)
 	if err := client.CreateBlob(cmd.Context(), digest, reader); err != nil {
 		return "", err
 	}
