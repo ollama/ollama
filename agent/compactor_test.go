@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -937,7 +938,7 @@ func TestChopArchiveToolExchanges(t *testing.T) {
 		api.Message{Role: "user", Content: "plain user text"},
 	)
 
-	chopped, didChop := chopArchiveToolExchanges(archive)
+	chopped, didChop := chopArchiveToolExchanges(archive, 0)
 	if !didChop {
 		t.Fatal("expected chopping")
 	}
@@ -974,22 +975,24 @@ func TestChopArchiveToolExchanges(t *testing.T) {
 	}
 
 	plain := []api.Message{{Role: "user", Content: "hello"}}
-	if _, didChop := chopArchiveToolExchanges(plain); didChop {
+	if _, didChop := chopArchiveToolExchanges(plain, 0); didChop {
 		t.Fatal("archive without tool exchanges should not report chopping")
 	}
 }
 
 func TestChopHistoryTokensResolver(t *testing.T) {
 	c := &SimpleCompactor{}
-	if got := c.chopHistoryTokens(); got != defaultCompactionChopHistoryTokens {
-		t.Fatalf("default chop history tokens = %d, want %d", got, defaultCompactionChopHistoryTokens)
+	for window, want := range map[int]int{8192: 4096, 32768: 16384, 1_000_000: 300_000} {
+		if got := c.chopHistoryTokens(window); got != want {
+			t.Fatalf("chop history tokens for %d = %d, want %d", window, got, want)
+		}
 	}
 	c.Options.ChopToolExchangeHistoryTokens = 42
-	if got := c.chopHistoryTokens(); got != 42 {
+	if got := c.chopHistoryTokens(8192); got != 42 {
 		t.Fatalf("configured chop history tokens = %d, want 42", got)
 	}
 	c.Options.ChopToolExchangeHistoryTokens = -1
-	if got := c.chopHistoryTokens(); got != -1 {
+	if got := c.chopHistoryTokens(8192); got != -1 {
 		t.Fatalf("disabled chop history tokens = %d, want -1", got)
 	}
 }
@@ -1042,5 +1045,37 @@ func TestCompactionStopsBeforeSendingOversizedPrompt(t *testing.T) {
 	res, err := c.MaybeCompact(t.Context(), CompactionRequest{Messages: msgs, Force: true})
 	if err == nil || len(client.requests) != 0 || res.Compacted || len(res.Messages) != 1 || res.Messages[0].Content != msgs[0].Content {
 		t.Fatalf("result %+v, requests %d, err %v", res, len(client.requests), err)
+	}
+}
+
+func TestSmallWindowCompactionKeepsFailuresAndRecentResults(t *testing.T) {
+	old := strings.Repeat("old output ", 1100)
+	failure := "Error: exit status 1\nUpload failed, code E169\n" + strings.Repeat("failure ", 150)
+	recent := strings.Repeat("recent ", 250)
+	msgs := []api.Message{{Role: "user", Content: "find this failure"}}
+	for i, text := range []string{old, "Error: earlier failure", "small result", failure, recent + "first", recent + "second"} {
+		id := fmt.Sprintf("call-%d", i)
+		msgs = append(msgs, api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{ID: id, Function: api.ToolCallFunction{Name: "bash"}}}}, api.Message{Role: "tool", ToolName: "bash", ToolCallID: id, Content: text})
+	}
+	client := &fakeClient{responses: [][]api.ChatResponse{{{Done: true, Message: api.Message{Role: "assistant", Content: "summary"}}}}}
+	compactor := &SimpleCompactor{Client: client}
+	result, err := compactor.MaybeCompact(t.Context(), CompactionRequest{Model: "model", Options: map[string]any{"num_ctx": 8192}, Messages: msgs, Force: true})
+	if err != nil || !result.Compacted || !result.Chopped {
+		t.Fatalf("compacted %v, chopped %v, error %v", result.Compacted, result.Chopped, err)
+	}
+	body := client.requests[0].Messages[1].Content
+	if strings.Contains(body, old) || msgs[2].Content != old {
+		t.Fatal("old output survived or the transcript was mutated")
+	}
+	if !strings.Contains(result.Summary, "Upload failed, code E169") || strings.Contains(result.Summary, "earlier failure") || strings.Contains(result.Summary, failure) {
+		t.Fatalf("want a bounded excerpt of just the last failure, got %q", result.Summary)
+	}
+	if !strings.Contains(result.Messages[1].Content, result.Summary) {
+		t.Fatal("compacted history lost the diagnostic")
+	}
+	for _, want := range []string{"call-0", "small result", "Error: exit status 1", "failure failure", recent + "first", recent + "second"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q", want[:min(20, len(want))])
+		}
 	}
 }
