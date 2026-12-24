@@ -195,10 +195,13 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 	switch p.state {
 	case Gemma4CollectingContent:
-		// Check for thinking open tag
-		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ThinkingOpenTag):]
+		// A channel marker inside a tool argument belongs to the call.
+		const callOpen = gemma4ToolCallOpenTag + "call:"
+		callAt := strings.Index(bufStr, callOpen)
+		thoughtAt := strings.Index(bufStr, gemma4ThinkingOpenTag)
+		if thoughtAt >= 0 && (callAt < 0 || thoughtAt < callAt) {
+			contentBefore := bufStr[:thoughtAt]
+			remaining := bufStr[thoughtAt+len(gemma4ThinkingOpenTag):]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -211,10 +214,9 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			return events, true
 		}
 
-		// Check for tool call open tag
-		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ToolCallOpenTag):]
+		if callAt >= 0 {
+			contentBefore := bufStr[:callAt]
+			remaining := bufStr[callAt+len(gemma4ToolCallOpenTag):]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -228,7 +230,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// Check for partial tag overlap
 		if !done {
-			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag); overlapLen > 0 {
+			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, callOpen); overlapLen > 0 {
 				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
 				trailingLen := trailingWhitespaceLen(beforePartialTag)
 				ambiguousStart := len(beforePartialTag) - trailingLen
@@ -324,7 +326,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		return events, false
 
 	case Gemma4CollectingToolCall:
-		if idx := strings.Index(bufStr, gemma4ToolCallCloseTag); idx != -1 {
+		if idx := gemma4ToolCallEnd(bufStr, done); idx != -1 {
 			toolCallContent := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ToolCallCloseTag):]
 			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
@@ -396,6 +398,30 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	}
 
 	return events, false
+}
+
+// A tool can take its own closing tag as data. Skip to the end of the
+// quoted value before looking for the next tag. At EOF keep the existing
+// repair path for a missing string delimiter.
+func gemma4ToolCallEnd(s string, done bool) int {
+	for start := 0; ; {
+		i := strings.Index(s[start:], gemma4ToolCallCloseTag)
+		if i < 0 {
+			return -1
+		}
+		i += start
+		if strings.Count(s[start:i], gemma4StringDelimiter)%2 == 0 {
+			return i
+		}
+		end := strings.Index(s[i:], gemma4StringDelimiter)
+		if end < 0 {
+			if done {
+				return i
+			}
+			return -1
+		}
+		start = i + end + len(gemma4StringDelimiter)
+	}
 }
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
@@ -496,15 +522,20 @@ func quoteGemma4BareKeys(s string) string {
 }
 
 func gemma4BareKeyEnd(s string, start int) int {
-	i := start
-	for i < len(s) {
+	end := start
+	for i := start; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		if r == ' ' && i > start {
+			i += size
+			continue
+		}
+		if r <= ' ' || strings.ContainsRune(",:{}<>[]\"\\", r) {
 			break
 		}
 		i += size
+		end = i
 	}
-	return i
+	return end
 }
 
 // repairGemma4ToolCallArgs is a best-effort repair after strict parsing fails.
@@ -813,14 +844,7 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 		}
 
 		keyStart := gemma4SkipSpace(s, i+1)
-		keyEnd := keyStart
-		for keyEnd < len(s) {
-			r, size := utf8.DecodeRuneInString(s[keyEnd:])
-			if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
-				break
-			}
-			keyEnd += size
-		}
+		keyEnd := gemma4BareKeyEnd(s, keyStart)
 		if keyEnd == keyStart {
 			continue
 		}

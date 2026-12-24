@@ -2987,14 +2987,14 @@ func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Pa
 
 // grammarForCompletion returns the parser's tool call grammar, when it has
 // one. A format already constrains the response, so it wins.
-func grammarForCompletion(parser parsers.Parser, format json.RawMessage) string {
+func grammarForCompletion(parser parsers.Parser, format json.RawMessage, prompt string) string {
 	switch string(format) {
 	case "", `null`, `""`:
 	default:
 		return ""
 	}
-	if p, ok := parser.(interface{ ToolCallGrammar() string }); ok {
-		return p.ToolCallGrammar()
+	if p, ok := parser.(interface{ ToolCallGrammar(string) string }); ok {
+		return p.ToolCallGrammar(prompt)
 	}
 	return ""
 }
@@ -3478,7 +3478,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
-			Grammar:         grammarForCompletion(builtinParser, req.Format),
+			Grammar:         grammarForCompletion(builtinParser, req.Format, prompt),
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return

@@ -1,6 +1,7 @@
 package mlxrunner
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"path/filepath"
@@ -8,11 +9,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
 	"github.com/ollama/ollama/model/parsers"
+	"github.com/ollama/ollama/model/renderers"
 )
 
 var gemma4Specials = []string{"<|tool_call>", "<tool_call|>", `<|"|>`, "<|channel>", "<channel|>", "<eos>"}
@@ -48,7 +52,7 @@ func gemma4Tokenize(t *testing.T, vocab []string, s string) []int32 {
 	return ids
 }
 
-func gemma4ToolGrammarMatcher(t *testing.T) (*xgrammar.Matcher, []string) {
+func checkGemma4Grammar(t *testing.T, grammar, input string, valid bool) {
 	t.Helper()
 	path, err := mlx.LoadedLibraryPath()
 	if err != nil {
@@ -64,18 +68,36 @@ func gemma4ToolGrammarMatcher(t *testing.T) (*xgrammar.Matcher, []string) {
 	}
 	t.Cleanup(compiler.Close)
 
-	p := parsers.ParserForName("gemma4")
-	p.Init([]api.Tool{{Type: "function", Function: api.ToolFunction{Name: "get_weather"}}}, nil, nil)
-	grammar := p.(interface{ ToolCallGrammar() string }).ToolCallGrammar()
 	matcher, err := compiler.Compile(string(requestGrammar(llm.CompletionRequest{Grammar: grammar})))
 	if err != nil {
 		t.Fatalf("%v\n%s", err, grammar)
 	}
 	t.Cleanup(matcher.Close)
-	return matcher, vocab
+
+	ids := gemma4Tokenize(t, vocab, input)
+	mask := make([]int32, (len(vocab)+31)/32)
+	for i, id := range ids {
+		active, err := matcher.Fill(mask)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Invalid fixtures end on the first forbidden token.
+		want := valid || i < len(ids)-1
+		allowed := !active || mask[id/32]&(1<<uint(id%32)) != 0
+		if err := matcher.Accept(id); allowed != want || (err == nil) != want {
+			t.Fatalf("%q: token %d (%q) allowed=%v, accept error=%v, want allowed=%v", input, i, vocab[id], allowed, err, want)
+		}
+	}
+	if valid && !matcher.Terminated() {
+		t.Fatalf("%q: not terminated", input)
+	}
 }
 
 func TestGemma4ToolGrammar(t *testing.T) {
+	p := parsers.ParserForName("gemma4").(*parsers.Gemma4Parser)
+	p.Init(api.Tools{{Type: "function", Function: api.ToolFunction{Name: "get_weather"}}}, nil, nil)
+	grammar := p.ToolCallGrammar("")
+
 	// Text is free and calls only need the right format: any tool name,
 	// keys in any order and any well-formed values pass.
 	accepted := []string{
@@ -94,6 +116,9 @@ func TestGemma4ToolGrammar(t *testing.T) {
 		"<|tool_call>call:grep{glob:*",                         // unquoted string
 		"<|tool_call>call:get_weather{location:'",              // single quotes
 		"<|tool_call>call:f{\"",                                // quoted key
+		"<|tool_call>call:f{ ",                                 // leading space in a key
+		"<|tool_call>call:f{a :",                               // trailing space in a key
+		"<|tool_call>call:f{a\\",                               // unescaped backslash
 		"<|tool_call>call:f{a: ",                               // space after a key
 		"<|tool_call>call:f{a:1,}",                             // trailing comma
 		"<|tool_call>call:f{a:y",                               // not a value
@@ -102,27 +127,93 @@ func TestGemma4ToolGrammar(t *testing.T) {
 		"<|tool_call>call:f{a:1}<tool_call|><|tool_call><eos>", // call cut short
 	}
 	for _, s := range accepted {
-		matcher, vocab := gemma4ToolGrammarMatcher(t)
-		for i, id := range gemma4Tokenize(t, vocab, s) {
-			if err := matcher.Accept(id); err != nil {
-				t.Fatalf("%q: token %d (%q) rejected: %v", s, i, vocab[id], err)
-			}
-		}
-		if !matcher.Terminated() {
-			t.Fatalf("%q: not terminated", s)
-		}
+		checkGemma4Grammar(t, grammar, s, true)
 	}
 	for _, s := range rejected {
-		matcher, vocab := gemma4ToolGrammarMatcher(t)
-		ids := gemma4Tokenize(t, vocab, s)
-		for i, id := range ids {
-			err := matcher.Accept(id)
-			if err != nil && i == len(ids)-1 {
-				break
+		checkGemma4Grammar(t, grammar, s, false)
+	}
+}
+
+func TestGemma4ToolRoundTrip(t *testing.T) {
+	tools := api.Tools{{Type: "function", Function: api.ToolFunction{Name: "record"}}}
+	var calls []api.ToolCall
+	if err := json.Unmarshal([]byte(`[
+		{"function":{"name":"record","arguments":{"display name":"Ada","$filter":true,"x-y":[{"user.id":3},null]}}},
+		{"function":{"index":1,"name":"record","arguments":{"text":"before <tool_call|> <|channel> <|tool_call>call:f{}<tool_call|> after"}}}
+	]`), &calls); err != nil {
+		t.Fatal(err)
+	}
+	// The renderer sorts argument keys.
+	args := cmp.Transformer("Arguments", func(a api.ToolCallFunctionArguments) map[string]any { return a.ToMap() })
+
+	for _, tc := range []struct {
+		name, renderer, thought string
+		followup                bool
+	}{
+		{"plain", "gemma4-small", "", false},
+		{"thinking", "gemma4-large", "Checking <circle> <|chanx> <|tool_caller>.", false},
+		{"after tool result", "gemma4-large", "", true},
+		{"thinking after tool result", "gemma4-small", "Checking again.", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			think := &api.ThinkValue{Value: tc.thought != ""}
+			messages := []api.Message{{Role: "user", Content: "Record these."}}
+			if tc.followup {
+				messages = append(messages, api.Message{Role: "assistant", ToolCalls: calls[:1]}, api.Message{Role: "tool", Content: "ok"})
 			}
-			if err != nil || i == len(ids)-1 {
-				t.Fatalf("%q: token %d (%q) accept error %v; want only the last token rejected", s, i, vocab[id], err)
+			render := func(messages []api.Message) string {
+				t.Helper()
+				text, err := renderers.RenderWithRenderer(tc.renderer, messages, tools, think)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return text
 			}
-		}
+			prompt := render(messages)
+			want := api.Message{Role: "assistant", Thinking: tc.thought, ToolCalls: calls}
+			full := render(append(messages, want))
+
+			// Only the generated part of the turn goes through the grammar and parser.
+			reply, ok := strings.CutPrefix(full, prompt)
+			if !ok {
+				t.Fatalf("rendered turn does not start with the generation prompt: %q", full)
+			}
+			reply, ok = strings.CutSuffix(reply, "<|tool_response>")
+			if !ok {
+				t.Fatalf("missing tool response boundary in %q", reply)
+			}
+
+			newParser := func() (*parsers.Gemma4Parser, string) {
+				p := parsers.ParserForName("gemma4").(*parsers.Gemma4Parser)
+				p.Init(tools, &messages[len(messages)-1], think)
+				return p, p.ToolCallGrammar(prompt)
+			}
+			t.Run("grammar", func(t *testing.T) {
+				_, grammar := newParser()
+				checkGemma4Grammar(t, grammar, reply+"<eos>", true)
+				if think.Bool() {
+					prefix, _, _ := strings.Cut(reply, "<channel|>")
+					checkGemma4Grammar(t, grammar, prefix+"<|tool_call>", false)
+				}
+			})
+
+			for _, size := range []int{len(reply), 1} {
+				p, _ := newParser()
+				got := api.Message{Role: "assistant"}
+				for i := 0; i < len(reply); i += size {
+					end := min(i+size, len(reply))
+					text, reasoning, chunk, err := p.Add(reply[i:end], end == len(reply))
+					if err != nil {
+						t.Fatal(err)
+					}
+					got.Content += text
+					got.Thinking += reasoning
+					got.ToolCalls = append(got.ToolCalls, chunk...)
+				}
+				if diff := cmp.Diff(want, got, args); diff != "" {
+					t.Errorf("chunk size %d (-want +got):\n%s", size, diff)
+				}
+			}
+		})
 	}
 }

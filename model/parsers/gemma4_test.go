@@ -20,6 +20,29 @@ func TestGemma4Parser(t *testing.T) {
 		lastMessage       *api.Message
 	}{
 		{
+			name:            "literal_tool_opener",
+			input:           "The opener is <|tool_call>.",
+			expectedContent: "The opener is <|tool_call>.",
+		},
+		{
+			name:  "missing_string_delimiter_at_eof",
+			input: `<|tool_call>call:record{text:<|"|>unfinished}<tool_call|>`,
+			expectedToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "record",
+				Arguments: testArgs(map[string]any{"text": "unfinished"}),
+			}}},
+		},
+		{
+			name:  "bare_argument_keys",
+			input: `<|tool_call>call:record{display  name:<|"|>Ada<|"|>,$filter:true,x-y:{user.id:false,数量:2}}<tool_call|>`,
+			expectedToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name: "record",
+				Arguments: testArgs(map[string]any{
+					"display  name": "Ada", "$filter": true, "x-y": map[string]any{"user.id": false, "数量": float64(2)},
+				}),
+			}}},
+		},
+		{
 			name:            "simple_content",
 			input:           "This is a simple response.",
 			expectedContent: "This is a simple response.",
@@ -550,7 +573,9 @@ func TestGemma4Parser_StreamingToolCall(t *testing.T) {
 	parser.Init(nil, nil, nil)
 
 	chunks := []string{
-		`<|tool_call>call:get_`,
+		`<|tool_call>`,
+		`ca`,
+		`ll:get_`,
 		`weather{location:<|"|>Par`,
 		`is<|"|>}<tool_call|>`,
 	}
@@ -1438,6 +1463,15 @@ func TestParseGemma4ToolCall_RepairsMultipleProperties(t *testing.T) {
 					}),
 				},
 			},
+		},
+		{
+			name:    "raw_string_before_spaced_key",
+			content: `call:write{content:hello,display name:<|"|>Ada<|"|>}`,
+			tools:   []api.Tool{gemma4TestStringTool("write", "content", "display name")},
+			want: api.ToolCall{Function: api.ToolCallFunction{
+				Name:      "write",
+				Arguments: testArgs(map[string]any{"content": "hello", "display name": "Ada"}),
+			}},
 		},
 		{
 			name:    "raw_string_before_next_property",

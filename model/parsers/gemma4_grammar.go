@@ -1,26 +1,56 @@
 package parsers
 
-// ToolCallGrammar returns a GBNF grammar for the whole response that keeps
-// tool calls well formed. Text is free until the model starts a call; the
-// call must then be written the way the renderer writes it. It checks the
-// format, not which tool or arguments the model picks.
-func (p *Gemma4Parser) ToolCallGrammar() string {
+import "strings"
+
+// ToolCallGrammar checks the syntax of a call independently of which tool
+// or arguments the model picks. The prompt is the final, rendered prompt.
+func (p *Gemma4Parser) ToolCallGrammar(prompt string) string {
 	if len(p.tools) == 0 {
 		return ""
 	}
-	return gemma4ToolCallGrammar
+	if !p.thinkingEnabled {
+		return gemma4ToolCallGrammar
+	}
+	if p.state == Gemma4CollectingThinking {
+		if strings.HasSuffix(prompt, gemma4ThinkingOpenTag+"thought\n") {
+			return "root ::= t0 \"<channel|>\" response\n" + gemma4ThinkingRules
+		}
+		// Truncation can leave a tool result without the assistant turn
+		// that would have opened the next thought.
+		p.state = Gemma4CollectingContent
+	}
+	return "root ::= response\n" + gemma4ThinkingRules
 }
 
-// Calls are written as Gemma 4's chat template writes them: bare keys,
-// <|"|> strings and no spaces. Text outside a call never contains
-// <|tool_call> (rule tN has read its first N characters) and a string never
-// contains <|"|>. Both recurse rather than use ( … )? or ( … )* groups,
-// which XGrammar cannot follow at a constant cost per token.
 const gemma4ToolCallGrammar = `root ::= t0 (call t0)*
-call ::= "<|tool_call>call:" [^(){}<>"\n ]+ object "<tool_call|>"
+t2 ::= [^<t] t0 | "<" t1 | "t" t3 | ""
+` + gemma4ToolCallRules
+
+// Only thinking requests need to distinguish <|channel> from <|tool_call>.
+// A thought, including one opened by the renderer, must close before a call.
+const gemma4ThinkingRules = `response ::= t0 ((call | thought) t0)*
+thought ::= "<|channel>" t0 "<channel|>"
+t2 ::= [^<tc] t0 | "<" t1 | "t" t3 | "c" c3 | ""
+c3 ::= [^<h] t0 | "<" t1 | "h" c4 | ""
+c4 ::= [^<a] t0 | "<" t1 | "a" c5 | ""
+c5 ::= [^<n] t0 | "<" t1 | "n" c6 | ""
+c6 ::= [^<n] t0 | "<" t1 | "n" c7 | ""
+c7 ::= [^<e] t0 | "<" t1 | "e" c8 | ""
+c8 ::= [^<l] t0 | "<" t1 | "l" c9 | ""
+c9 ::= [^<>] t0 | "<" t1 | ""
+` + gemma4ToolCallRules
+
+// A bare key may contain spaces between its first and last characters.
+// Inline the class so XGrammar can precompute the mask after a key.
+const gemma4KeyChar = `[^:,{}<>"\\\x5B\x5D\x00-\x20]`
+
+// tN, cN and sN track prefixes of the tool opener, channel opener and
+// string delimiter. Keep mismatches directly tail recursive so XGrammar
+// can discard the previous state.
+const gemma4ToolCallRules = `call ::= "<|tool_call>call:" [^(){}<>"\n ]+ object "<tool_call|>"
 object ::= "{" (key value ("," key value)*)? "}"
 array ::= "[" (value ("," value)*)? "]"
-key ::= [^:,{}<>"\U0000005B\U0000005D\n]+ ":"
+key ::= ` + gemma4KeyChar + ` ([^:,{}<>"\\\x5B\x5D\x00-\x1F]* ` + gemma4KeyChar + `)? ":"
 value ::= string | number | object | array | "true" | "false" | "null"
 number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
 string ::= "<|\"|>" s0
@@ -31,7 +61,6 @@ s3 ::= [^<|] s0 | "<" s1 | "|" s4
 s4 ::= [^<>] s0 | "<" s1 | ">"
 t0 ::= [^<] t0 | "<" t1 | ""
 t1 ::= [^<|] t0 | "<" t1 | "|" t2 | ""
-t2 ::= [^<t] t0 | "<" t1 | "t" t3 | ""
 t3 ::= [^<o] t0 | "<" t1 | "o" t4 | ""
 t4 ::= [^<o] t0 | "<" t1 | "o" t5 | ""
 t5 ::= [^<l] t0 | "<" t1 | "l" t6 | ""
