@@ -717,6 +717,12 @@ func TestQwenToolCallValueParsing(t *testing.T) {
 			want:      -18446744073709551616.0,
 		},
 		{
+			desc:      "smallest int64 with a decimal point",
+			paramType: api.PropertyType{"number"},
+			raw:       "-9223372036854775808.0",
+			want:      int64(-1 << 63),
+		},
+		{
 			desc:      "scientific notation negative",
 			paramType: api.PropertyType{"number"},
 			raw:       "1.5e-3",

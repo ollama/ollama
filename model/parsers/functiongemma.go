@@ -329,7 +329,7 @@ func parseNumber(s string) (any, bool) {
 	}
 
 	// Try float
-	if floatVal, ok := parseFiniteFloat(s); ok {
+	if floatVal, ok := parseFiniteFloat(strings.TrimSpace(s)); ok {
 		return floatVal, true
 	}
 

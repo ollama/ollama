@@ -390,7 +390,7 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	if typeSet["number"] {
 		if f, ok := parseFiniteFloat(raw); ok {
 			// If the number has no decimal part, return as int (matching reference)
-			if f == math.Trunc(f) && math.Abs(f) < 1<<63 {
+			if f == math.Trunc(f) && f >= math.MinInt64 && f < 1<<63 {
 				i := int64(f)
 				if i >= math.MinInt32 && i <= math.MaxInt32 {
 					return int(i)
