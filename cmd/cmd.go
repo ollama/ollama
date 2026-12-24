@@ -2231,6 +2231,8 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		fmt.Println()
 	}
 
+	warnIfPromptTruncated(latest.PromptTruncated)
+
 	verbose, err := cmd.Flags().GetBool("verbose")
 	if err != nil {
 		return nil, err
@@ -2241,6 +2243,12 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	}
 
 	return &api.Message{Role: role, Thinking: thinkingContent.String(), Content: fullResponse.String()}, nil
+}
+
+func warnIfPromptTruncated(truncated bool) {
+	if truncated {
+		fmt.Fprintln(os.Stderr, "warning: input exceeded context length and was truncated")
+	}
 }
 
 func generate(cmd *cobra.Command, opts runOptions) error {
@@ -2343,6 +2351,8 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 	if !latest.Done {
 		return nil
 	}
+
+	warnIfPromptTruncated(latest.PromptTruncated)
 
 	verbose, err := cmd.Flags().GetBool("verbose")
 	if err != nil {

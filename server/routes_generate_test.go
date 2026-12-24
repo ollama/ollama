@@ -592,6 +592,14 @@ func TestChatHandlerChatTemplateRouteTruncatesMessages(t *testing.T) {
 	if !cmp.Equal(mock.ChatRequest.Messages[1], api.Message{Role: "user", Content: "new ask"}) {
 		t.Fatalf("second message = %#v", mock.ChatRequest.Messages[1])
 	}
+
+	var resp api.ChatResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if !resp.PromptTruncated {
+		t.Fatalf("expected prompt_truncated=true in response, got %s", w.Body.String())
+	}
 }
 
 func TestChatHandlerTemplateEnvUsesRenderedRoute(t *testing.T) {
