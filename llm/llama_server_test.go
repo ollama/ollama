@@ -986,9 +986,9 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 
 	opts := api.DefaultOptions()
 	err := runner.Completion(t.Context(), CompletionRequest{
-		Prompt:  "look [img-7] now",
+		Prompt:  "look [img-8] and [img-7] now",
 		Options: &opts,
-		Media:   []MediaData{NewMediaData(7, []byte("media-bytes"))},
+		Media:   []MediaData{NewMediaData(7, []byte("seven")), NewMediaData(8, []byte("eight"))},
 	}, func(cr CompletionResponse) {})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
@@ -998,18 +998,20 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 	if !ok {
 		t.Fatalf("prompt = %T, want multimodal prompt object", capturedReq.Prompt)
 	}
-	if got, want := promptObj["prompt_string"], "look "+mediaMarker+" now"; got != want {
+	if got, want := promptObj["prompt_string"], "look "+mediaMarker+" and "+mediaMarker+" now"; got != want {
 		t.Fatalf("prompt_string = %q, want %q", got, want)
 	}
 	data, ok := promptObj["multimodal_data"].([]any)
 	if !ok {
 		t.Fatalf("multimodal_data = %T, want array", promptObj["multimodal_data"])
 	}
-	if len(data) != 1 {
-		t.Fatalf("multimodal_data len = %d, want 1", len(data))
+	if len(data) != 2 {
+		t.Fatalf("multimodal_data len = %d, want 2", len(data))
 	}
-	if got, want := data[0], base64.StdEncoding.EncodeToString([]byte("media-bytes")); got != want {
-		t.Fatalf("multimodal_data[0] = %q, want %q", got, want)
+	for i, media := range []string{"eight", "seven"} {
+		if got, want := data[i], base64.StdEncoding.EncodeToString([]byte(media)); got != want {
+			t.Fatalf("multimodal_data[%d] = %q, want %q", i, got, want)
+		}
 	}
 }
 

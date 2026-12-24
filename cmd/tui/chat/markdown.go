@@ -5,10 +5,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/alecthomas/chroma/v2"
+	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/alecthomas/chroma/v2/quick"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
 )
 
@@ -34,7 +35,7 @@ type markdownRenderer struct {
 }
 
 func (r markdownRenderer) render(markdown string) string {
-	r.width = max(r.width, 20)
+	r.width = max(r.width, 1)
 	source := strings.Split(strings.TrimRight(markdown, "\n"), "\n")
 	var rendered []string
 	inCodeBlock := false
@@ -54,6 +55,7 @@ func (r markdownRenderer) render(markdown string) string {
 				inCodeBlock = true
 				codeLanguage = markdownCodeFenceLanguage(trimmed)
 			}
+			rendered = append(rendered, chatMetaStyle.Render(line))
 			continue
 		}
 		if inCodeBlock {
@@ -80,7 +82,10 @@ func (r markdownRenderer) render(markdown string) string {
 		}
 		if item, ok := markdownListItemMatch(line); ok {
 			if r.scrollback {
-				rendered = append(rendered, item.prefix()+renderMarkdownRunes(parseMarkdownInline(item.content)))
+				prefix := item.prefix()
+				body := wrapInlineRunes(parseMarkdownInline(item.content), max(1, r.width-ansi.StringWidth(prefix)), true)
+				body[0] = prefix + body[0]
+				rendered = append(rendered, body...)
 				continue
 			}
 			if listed, consumed := renderMarkdownList(source[i:], r.width); consumed > 0 {
@@ -91,7 +96,8 @@ func (r markdownRenderer) render(markdown string) string {
 		}
 
 		if heading, ok := markdownHeading(trimmed); ok {
-			rendered = append(rendered, chatHeaderStyle.Render(renderMarkdownRunes(parseMarkdownInline(heading))))
+			head := wrapInlineRunes(parseMarkdownInline(heading), r.width, r.scrollback)
+			rendered = append(rendered, styleLines(head, chatHeaderStyle)...)
 			continue
 		}
 
@@ -99,11 +105,14 @@ func (r markdownRenderer) render(markdown string) string {
 			rendered = append(rendered, "")
 			continue
 		}
-		if r.scrollback {
-			rendered = append(rendered, renderMarkdownRunes(parseMarkdownInline(line)))
-		} else {
-			rendered = append(rendered, wrapMarkdownInline(line, r.width)...)
+		if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+			if !r.scrollback {
+				line = ansi.Hardwrap(line, r.width, true)
+			}
+			rendered = append(rendered, line)
+			continue
 		}
+		rendered = append(rendered, wrapInlineRunes(parseMarkdownInline(line), r.width, r.scrollback)...)
 	}
 	if inCodeBlock {
 		// Avoid re-lexing the growing block on every streamed delta.
@@ -143,41 +152,39 @@ type markdownInlineRune struct {
 
 // Parse emphasis before wrapping so delimiters can span visual lines.
 func wrapMarkdownInline(line string, width int) []string {
-	return wrapInlineRunes(parseMarkdownInline(line), width)
+	return wrapInlineRunes(parseMarkdownInline(line), width, false)
 }
 
-func wrapInlineRunes(runes []markdownInlineRune, width int) []string {
-	if len(runes) == 0 {
-		return []string{""}
-	}
-
-	var rendered []string
-	for len(runes) > 0 {
-		hardCut, spaceCut, currentWidth := 0, 0, 0
-		for i, item := range runes {
-			nextWidth := currentWidth + runewidth.RuneWidth(item.r)
-			if nextWidth > width {
-				break
+// Replace only the separating space. Leave long tokens intact in scrollback
+// so the terminal can wrap them without adding newlines to copied text.
+func wrapInlineRunes(runes []markdownInlineRune, width int, scrollback bool) []string {
+	var lines []string
+	text := markdownText(runes)
+	start, columns := 0, 0
+	space, spaceColumn := -1, 0
+	for i := 0; len(text) > 0; {
+		cluster, rest, cells, _ := ansi.FirstGraphemeCluster(text, -1)
+		if cluster == "\t" {
+			cells = 4
+		}
+		columns += cells
+		if cluster == " " && runes[i].style != markdownCode && i > start && runes[i-1].r != ' ' && rest != "" {
+			space, spaceColumn = i, columns
+		}
+		if columns > width {
+			switch {
+			case space >= start:
+				lines = append(lines, renderMarkdownRunes(runes[start:space]))
+				start, columns = space+1, columns-spaceColumn
+			case !scrollback && i > start:
+				lines = append(lines, renderMarkdownRunes(runes[start:i]))
+				start, columns = i, cells
 			}
-			currentWidth = nextWidth
-			hardCut = i + 1
-			if unicode.IsSpace(item.r) && currentWidth > width/2 {
-				spaceCut = i
-			}
 		}
-		cut := hardCut
-		if hardCut < len(runes) && spaceCut > 0 {
-			cut = spaceCut
-		}
-		if cut == 0 {
-			cut = 1
-		}
-
-		lineRunes := trimMarkdownSpace(runes[:cut])
-		rendered = append(rendered, renderMarkdownRunes(lineRunes))
-		runes = trimMarkdownSpace(runes[cut:])
+		i += utf8.RuneCountInString(cluster)
+		text = rest
 	}
-	return rendered
+	return append(lines, renderMarkdownRunes(runes[start:]))
 }
 
 func parseMarkdownInline(line string) []markdownInlineRune {
@@ -293,15 +300,13 @@ func appendMarkdownRunes(out []markdownInlineRune, text string, style markdownIn
 	return out
 }
 
-func trimMarkdownSpace(runes []markdownInlineRune) []markdownInlineRune {
-	start, end := 0, len(runes)
-	for start < end && unicode.IsSpace(runes[start].r) {
-		start++
+func markdownText(runes []markdownInlineRune) string {
+	var b strings.Builder
+	b.Grow(len(runes))
+	for _, item := range runes {
+		b.WriteRune(item.r)
 	}
-	for end > start && unicode.IsSpace(runes[end-1].r) {
-		end--
-	}
-	return runes[start:end]
+	return b.String()
 }
 
 func renderMarkdownRunes(runes []markdownInlineRune) string {
@@ -311,21 +316,18 @@ func renderMarkdownRunes(runes []markdownInlineRune) string {
 		for end < len(runes) && runes[end].style == runes[start].style {
 			end++
 		}
-		var text strings.Builder
-		for _, item := range runes[start:end] {
-			text.WriteRune(item.r)
-		}
+		text := markdownText(runes[start:end])
 		switch runes[start].style {
 		case markdownStrong:
-			b.WriteString(chatStrongStyle.Render(text.String()))
+			b.WriteString(chatStrongStyle.Render(text))
 		case markdownCode:
-			b.WriteString(chatInlineCodeStyle.Render(text.String()))
+			b.WriteString(chatInlineCodeStyle.Render(text))
 		case markdownLink:
-			b.WriteString(chatLinkStyle.Render(text.String()))
+			b.WriteString(chatLinkStyle.Render(text))
 		case markdownImage:
-			b.WriteString(chatImageStyle.Render(text.String()))
+			b.WriteString(chatImageStyle.Render(text))
 		default:
-			b.WriteString(text.String())
+			b.WriteString(text)
 		}
 		start = end
 	}
@@ -613,25 +615,14 @@ func indentOf(line string) int {
 }
 
 func (r markdownRenderer) codeBlock(source []string, language string) []string {
-	code := strings.Join(source, "\n")
-	highlighted, ok := highlightMarkdownCodeBlock(language, code, r.codeCache)
+	if len(source) == 0 {
+		return nil
+	}
+	code := highlightMarkdownCodeBlock(language, strings.Join(source, "\n"), r.codeCache)
 	if r.scrollback {
-		if ok {
-			return []string{highlighted}
-		}
-		return source
+		return []string{code}
 	}
-	codeWidth := r.width - 2
-	var lines []string
-	if ok {
-		lines = wrapHighlightedMarkdownCode(highlighted, codeWidth)
-	} else {
-		lines = wrapChatText(code, codeWidth)
-	}
-	for i, wrapped := range lines {
-		lines[i] = "  " + chatCodeBlockStyle.Render(wrapped)
-	}
-	return lines
+	return wrapHighlightedMarkdownCode(strings.ReplaceAll(code, "\t", "    "), r.width)
 }
 
 func markdownCodeFenceLanguage(fence string) string {
@@ -642,9 +633,9 @@ func markdownCodeFenceLanguage(fence string) string {
 	return strings.Fields(info)[0]
 }
 
-func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdownCodeBlockCacheKey]string) (string, bool) {
+func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdownCodeBlockCacheKey]string) string {
 	if language == "" || source == "" || lipgloss.ColorProfile() == termenv.Ascii {
-		return source, false
+		return source
 	}
 
 	key := markdownCodeBlockCacheKey{
@@ -655,22 +646,60 @@ func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdown
 	}
 	if codeCache != nil {
 		if highlighted, ok := (*codeCache)[key]; ok {
-			return highlighted, true
+			return highlighted
 		}
 	}
 
 	var rendered strings.Builder
-	if err := quick.Highlight(&rendered, source, language, key.formatter, key.style); err != nil {
-		return source, false
+	if lexer := lexers.Get(language); lexer != nil && lexer.Config().Name == "Bash" {
+		if err := highlightShell(&rendered, lexer, source); err != nil {
+			return source
+		}
+	} else if err := quick.Highlight(&rendered, source, language, key.formatter, key.style); err != nil {
+		return source
 	}
-	highlighted := strings.TrimSuffix(rendered.String(), "\n")
+	highlighted := rendered.String()
+	if !strings.HasSuffix(source, "\n") {
+		highlighted = strings.TrimSuffix(highlighted, "\n")
+	}
 	if codeCache != nil {
 		if *codeCache == nil {
 			*codeCache = make(map[markdownCodeBlockCacheKey]string)
 		}
 		(*codeCache)[key] = highlighted
 	}
-	return highlighted, true
+	return highlighted
+}
+
+// Bash emits words, whitespace and flags as separate Text tokens. The quick
+// formatter coalesces them, losing the boundaries we need for coloring.
+func highlightShell(out *strings.Builder, lexer chroma.Lexer, source string) error {
+	next, err := lexer.Tokenise(nil, source)
+	if err != nil {
+		return err
+	}
+	for token := next(); token != chroma.EOF; token = next() {
+		value := token.Value
+		var style lipgloss.Style
+		switch {
+		case token.Type == chroma.NameBuiltin,
+			token.Type == chroma.Text && !strings.HasPrefix(value, "-") && strings.Trim(value, " \t\n<>$") != "":
+			style = chatShellWordStyle
+		case token.Type.InSubCategory(chroma.LiteralString):
+			style = chatShellStringStyle
+		case token.Type == chroma.NameVariable || token.Type == chroma.Keyword:
+			style = chatInlineCodeStyle
+		case token.Type.InCategory(chroma.Comment):
+			style = chatMetaStyle
+		default:
+			out.WriteString(value)
+			continue
+		}
+		// Rendering a multiline token as a single box would pad shorter lines.
+		lines := styleLines(strings.Split(value, "\n"), style.TabWidth(lipgloss.NoTabConversion))
+		out.WriteString(strings.Join(lines, "\n"))
+	}
+	return nil
 }
 
 func wrapHighlightedMarkdownCode(highlighted string, width int) []string {
@@ -869,7 +898,7 @@ func sumInts(values []int) int {
 }
 
 func wrapMarkdownTableCell(cell string, width int) []string {
-	lines := wrapInlineRunes(parseMarkdownInline(cell), max(1, width))
+	lines := wrapInlineRunes(parseMarkdownInline(cell), max(1, width), false)
 	if len(lines) == 0 {
 		return []string{""}
 	}
@@ -877,11 +906,7 @@ func wrapMarkdownTableCell(cell string, width int) []string {
 }
 
 func markdownInlineWidth(cell string) int {
-	width := 0
-	for _, item := range parseMarkdownInline(cell) {
-		width += runewidth.RuneWidth(item.r)
-	}
-	return width
+	return ansi.StringWidth(markdownText(parseMarkdownInline(cell)))
 }
 
 func looksLikeMarkdownTableRow(line string) bool {

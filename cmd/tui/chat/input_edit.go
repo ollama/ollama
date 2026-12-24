@@ -6,7 +6,6 @@ import (
 	"strings"
 	"unicode"
 
-	tea "github.com/charmbracelet/bubbletea"
 	coreagent "github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/internal/filedata"
@@ -543,15 +542,4 @@ func (m *composer) normalizedInputCursor() int {
 		return len(m.input)
 	}
 	return clamp(m.inputCursor, 0, len(m.input))
-}
-
-func isShiftEnterCSI(msg tea.Msg) bool {
-	switch fmt.Sprint(msg) {
-	case "?CSI[49 51 59 50 117]?", // \x1b[13;2u
-		"?CSI[49 51 59 50 126]?",          // \x1b[13;2~
-		"?CSI[50 55 59 50 59 49 51 126]?": // \x1b[27;2;13~
-		return true
-	default:
-		return false
-	}
 }

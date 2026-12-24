@@ -95,7 +95,7 @@ func (m *composer) submission(raw string) Input {
 func (m *composer) edit(k tea.KeyMsg, s State) error {
 	key := k.String()
 	switch key {
-	case "ctrl+j", "alt+enter", "shift+enter":
+	case "ctrl+j", "alt+enter":
 		m.insertInputNewline()
 	case "tab":
 		m.completeInput(s)
@@ -130,9 +130,7 @@ func (m *composer) edit(k tea.KeyMsg, s State) error {
 	case "delete":
 		m.deleteInputForward()
 	default:
-		if isShiftEnterCSI(k) {
-			m.insertInputNewline()
-		} else if k.Type == tea.KeyRunes || k.Type == tea.KeySpace {
+		if k.Type == tea.KeyRunes || k.Type == tea.KeySpace {
 			if !k.Alt || !m.handleInputAltRunes(k.Runes) {
 				return m.insertInputRunesFromKey(k.Runes, k.Paste, s.MultiModal)
 			}

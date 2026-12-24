@@ -1895,8 +1895,15 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		if !ok {
 			return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "model does not support media in tokenized prompts"}
 		}
-		var mediaData []string
+		// llama-server matches them by order, but a renderer can move messages.
+		at := make(map[int]int)
 		for _, media := range req.Media {
+			at[media.ID] = strings.Index(promptStr, fmt.Sprintf("[img-%d]", media.ID))
+		}
+		ordered := slices.Clone(req.Media)
+		slices.SortStableFunc(ordered, func(a, b MediaData) int { return at[a.ID] - at[b.ID] })
+		var mediaData []string
+		for _, media := range ordered {
 			marker := fmt.Sprintf("[img-%d]", media.ID)
 			promptStr = strings.Replace(promptStr, marker, s.llamaServerMediaMarker(), 1)
 			data, err := llamaServerMediaBytes(media.Data)

@@ -329,8 +329,7 @@ func parseNumber(s string) (any, bool) {
 	}
 
 	// Try float
-	var floatVal float64
-	if _, err := fmt.Sscanf(s, "%f", &floatVal); err == nil {
+	if floatVal, ok := parseFiniteFloat(strings.TrimSpace(s)); ok {
 		return floatVal, true
 	}
 

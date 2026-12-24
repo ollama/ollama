@@ -171,9 +171,5 @@ func (l layout) footer(s State, t *transcript, running, approving bool) string {
 	if space := width - lipgloss.Width(footer) - len(hint); hint != "" && space >= 2 {
 		footer += strings.Repeat(" ", space) + hint
 	}
-	footerStyle := chatFooterStyle
-	if mode == "full" {
-		footerStyle = chatFullAccessStyle
-	}
-	return footerStyle.Render(ansi.Truncate(tui.TerminalText(footer), width, "…"))
+	return chatFooterStyle.Render(ansi.Truncate(tui.TerminalText(footer), width, "…"))
 }

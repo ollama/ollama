@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -142,6 +143,58 @@ func TestComposerHistoryPasteAndCompletion(t *testing.T) {
 	}
 }
 
+func TestComposerShiftEnter(t *testing.T) {
+	// Exercise the terminal decoder. Bubble Tea v1 has no KeyShiftEnter.
+	const kitty, xterm = "\x1b[13;2u", "\x1b[27;2;13~"
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"idle", "first" + kitty + "second" + xterm + "third", "first\nsecond\nthird"},
+		{"kitty", "a\x1b[106;5ub\x1b[13;3uc\x1b[13;66ud", "a\nb\nc\nd"},
+		{"running", "a" + xterm + "b" + kitty + "c\nd\x1b\re", "a\nb\nc\nd\ne"},
+		{"paste", "\x1b[200~" + kitty + "\x1b[201~", kitty},
+		{"approval", kitty + xterm + "\x1b[13;3u", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			m := &chatModel{ctx: ctx, layout: newLayout(60, 14)}
+			if tc.name == "running" || tc.name == "approval" {
+				m.turn = testTurn(t)
+			}
+			if tc.name == "approval" {
+				m.overlay.approval = newApprovalPrompt(approvalMsg{answer: make(chan agent.Approval, 1)})
+			}
+			worker := m.turn
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			defer writer.Close()
+			if _, err := writer.WriteString(tc.input + "\x18"); err != nil {
+				t.Fatal(err)
+			}
+			program := tea.NewProgram(m, tea.WithContext(ctx), tea.WithoutRenderer(), tea.WithoutSignalHandler(),
+				tea.WithInput(&keyInput{File: reader, kitty: true}), tea.WithFilter(func(_ tea.Model, msg tea.Msg) tea.Msg {
+					if k, ok := msg.(tea.KeyMsg); ok && k.Type == tea.KeyCtrlX {
+						return tea.Quit()
+					}
+					return msg
+				}))
+			if _, err := program.Run(); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(m.composer.input); got != tc.want || m.turn != worker {
+				t.Fatalf("draft = %q, want %q with the original turn", got, tc.want)
+			}
+			if tc.name == "approval" && m.overlay.approval == nil {
+				t.Fatal("Shift+Enter approved a tool")
+			}
+		})
+	}
+}
+
 func TestPickerShowsOneSetOfShortcuts(t *testing.T) {
 	picker := tui.NewModelSelectorModel("Select a model", []tui.SelectItem{{Name: "writer:cloud"}}, "", "")
 	m := chatModel{layout: newLayout(80, 24), overlay: overlay{picker: &picker}}
@@ -204,6 +257,21 @@ func TestAutoFooterFollowsReviewerAvailability(t *testing.T) {
 	}
 }
 
+func TestPermissionFooterStyle(t *testing.T) {
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI)
+	defer lipgloss.SetColorProfile(profile)
+
+	s := State{SessionState: SessionState{Model: "writer", Permissions: &agent.ApprovalState{}, Reviewer: "reviewer"}}
+	for _, mode := range []agent.ApprovalMode{agent.ApprovalModeReview, agent.ApprovalModeAuto, agent.ApprovalModeFull} {
+		s.Permissions.SetMode(mode)
+		footer := newLayout(80, 24).footer(s, &transcript{}, false, false)
+		if !strings.HasPrefix(footer, "\x1b[2mwriter  ·  "+mode.String()) {
+			t.Errorf("expected a dim footer for %s, got %q", mode, footer)
+		}
+	}
+}
+
 func TestLoadEmptyModelResetsTranscript(t *testing.T) {
 	m := chatModel{layout: newLayout(100, 20), turn: testTurn(t)}
 	m.loadTranscript([]api.Message{{Role: "assistant", Content: "last answer"}})
@@ -252,7 +320,10 @@ func TestThinkingRowsAreStyledIndependently(t *testing.T) {
 	for _, width := range []int{24, 35} {
 		m.Update(tea.WindowSizeMsg{Width: width, Height: 12})
 		lines := m.transcript.live.lines
-		for _, line := range lines[:len(lines)-1] {
+		if len(lines) < 3 || lines[len(lines)-2] != "" {
+			t.Fatalf("missing blank line before the answer: %q", lines)
+		}
+		for _, line := range lines[:len(lines)-2] {
 			if line != chatThinkingStyle.Render(ansi.Strip(line)) {
 				t.Fatalf("thinking row depends on surrounding terminal style: %q", line)
 			}
@@ -349,7 +420,7 @@ func TestStreamingMarkdownAndComposerFitAfterResize(t *testing.T) {
 	for _, size := range []tea.WindowSizeMsg{{Width: 88, Height: 24}, {Width: 32, Height: 9}} {
 		m.Update(size)
 		view := stripChatANSI(m.View())
-		if strings.Contains(view, "```") || !strings.Contains(view, "package main") || !strings.Contains(view, "Live tail") ||
+		if !strings.Contains(view, "```go\npackage main\n```") || !strings.Contains(view, "Live tail") ||
 			!strings.Contains(view, "╭─") || !strings.Contains(view, "╰─") {
 			t.Fatalf("missing live output or composer:\n%s", view)
 		}

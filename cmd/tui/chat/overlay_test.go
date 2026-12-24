@@ -23,8 +23,8 @@ func TestPromptScreens(t *testing.T) {
 		t.Run(tc.title, func(t *testing.T) {
 			m := chatModel{layout: newLayout(50, 8)}
 			m.composer.insertInputRunes([]rune("draft"))
-			if tc.open(&m) == nil {
-				t.Fatal("screen did not enter alternate mode")
+			if cmd := tc.open(&m); cmd == nil || cmd() != tea.EnterAltScreen() {
+				t.Fatal("prompt should enter the alternate screen without capturing mouse drags")
 			}
 			view := stripChatANSI(m.View())
 			if !strings.Contains(view, tc.title) || !strings.Contains(view, "enter/esc close") {
@@ -45,6 +45,28 @@ func TestPromptScreens(t *testing.T) {
 			}
 			if cmd := m.key(tea.KeyMsg{Type: tea.KeyEsc}); cmd == nil || m.transcript.page != nil || string(m.composer.input) != "draft" {
 				t.Fatal("Escape did not leave the reader with the draft intact")
+			}
+		})
+	}
+}
+
+func TestReaderMouseCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(*chatModel) tea.Cmd
+	}{
+		{"prompt", Preview{}.apply},
+		{"tools", (*chatModel).openToolView},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := chatModel{layout: newLayout(80, 24)}
+			m.transcript.entries = []chatEntry{{role: "tool", detail: "read", content: "result"}}
+			m.transcript.live.screen = liveReader
+			if cmd := tc.open(&m); cmd == nil || cmd() != tea.DisableMouse() {
+				t.Fatal("opening over a long response should release mouse drags to the terminal")
+			}
+			if cmd := m.key(tea.KeyMsg{Type: tea.KeyEsc}); cmd == nil || cmd() != tea.EnableMouseCellMotion() {
+				t.Fatal("returning to the long response should restore wheel scrolling")
 			}
 		})
 	}

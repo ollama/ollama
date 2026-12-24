@@ -3,8 +3,10 @@ package chat
 import (
 	"bytes"
 	"os"
+	"runtime"
 
 	"github.com/charmbracelet/x/ansi"
+	"golang.org/x/term"
 )
 
 var (
@@ -21,6 +23,18 @@ var (
 type inlineOutput struct {
 	*os.File
 	rewind string
+	kitty  bool
+	keys   bool
+}
+
+func interactiveTerminal() bool {
+	return runtime.GOOS != "windows" && term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+func kittyTerminal() bool {
+	// Multiplexers inherit KITTY_WINDOW_ID but negotiate keys themselves.
+	return os.Getenv("TMUX") == "" && os.Getenv("STY") == "" &&
+		(os.Getenv("TERM") == "xterm-kitty" || os.Getenv("KITTY_WINDOW_ID") != "")
 }
 
 func (o *inlineOutput) Write(p []byte) (int, error) {
@@ -57,16 +71,42 @@ func (o *inlineOutput) Write(p []byte) (int, error) {
 }
 
 func (o *inlineOutput) WriteString(s string) (int, error) {
+	seq := s
 	if s == ansi.EraseEntireLine || s == ansi.SetAltScreenSaveCursorMode {
-		clean := ansi.EraseEntireLine
+		seq = ansi.EraseEntireLine
 		if o.rewind != "" {
-			clean = deleteView
+			seq = deleteView
 		}
 		if s == ansi.SetAltScreenSaveCursorMode {
-			clean += s
+			seq += s
 		}
-		_, err := o.File.WriteString(clean)
-		return len(s), err
 	}
-	return o.File.WriteString(s)
+	// Bracketed paste follows Bubble Tea's terminal ownership, including
+	// external editor handoffs. Kitty has a separate key stack per screen.
+	if o.kitty {
+		switch s {
+		case ansi.SetBracketedPasteMode:
+			if !o.keys {
+				seq += ansi.PushKittyKeyboard(ansi.KittyDisambiguateEscapeCodes)
+				o.keys = true
+			}
+		case ansi.ResetBracketedPasteMode:
+			if o.keys {
+				seq += ansi.PopKittyKeyboard(1)
+				o.keys = false
+			}
+		case ansi.SetAltScreenSaveCursorMode, ansi.ResetAltScreenSaveCursorMode:
+			if o.keys {
+				seq = ansi.PopKittyKeyboard(1) + seq + ansi.PushKittyKeyboard(ansi.KittyDisambiguateEscapeCodes)
+			}
+		}
+	} else if (s == ansi.SetBracketedPasteMode || s == ansi.ResetBracketedPasteMode) && interactiveTerminal() {
+		if s == ansi.SetBracketedPasteMode {
+			seq += ansi.SetModifyOtherKeys1
+		} else {
+			seq += ansi.ResetModifyOtherKeys
+		}
+	}
+	_, err := o.File.WriteString(seq)
+	return len(s), err
 }

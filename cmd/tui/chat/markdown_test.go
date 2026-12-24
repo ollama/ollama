@@ -5,12 +5,73 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 )
+
+func TestMarkdownCodeThemes(t *testing.T) {
+	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
+	defer lipgloss.SetHasDarkBackground(lipgloss.HasDarkBackground())
+	const source = "Run `go test` here.\n```sh\ngo test -run \"TestChat\" ./cmd && echo 'done'\n```\nNext"
+	var cache map[markdownCodeBlockCacheKey]string
+	for _, profile := range []termenv.Profile{termenv.TrueColor, termenv.ANSI256, termenv.ANSI, termenv.Ascii} {
+		lipgloss.SetColorProfile(profile)
+		for _, dark := range []bool{false, true} {
+			lipgloss.SetHasDarkBackground(dark)
+			got := renderMarkdownForViewWithCodeCache(source, 80, &cache)
+			want := "Run " + chatInlineCodeStyle.Render("go test") + " here.\n" +
+				chatMetaStyle.Render("```sh") + "\n" +
+				chatShellWordStyle.Render("go") + " " + chatShellWordStyle.Render("test") + " -run " +
+				chatShellStringStyle.Render(`"TestChat"`) + " " + chatShellWordStyle.Render("./cmd") + " && " +
+				chatShellWordStyle.Render("echo") + " " + chatShellStringStyle.Render("'done'") + "\n" +
+				chatMetaStyle.Render("```") + "\nNext"
+			if got != want {
+				t.Errorf("%v dark=%v: got %q, want %q", profile, dark, got, want)
+			}
+		}
+	}
+}
+
+func TestShellScrollbackPreservesWhitespace(t *testing.T) {
+	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	const source = "```bash\n\tprintf 'first line\nx'\t# keep\ttabs\n\n```"
+	got := (markdownRenderer{width: 15, scrollback: true}).render(source)
+	if stripChatANSI(got) != source {
+		t.Fatalf("shell highlighting changed the copied command: %q", got)
+	}
+}
 
 func TestRenderMarkdownKeepsLastWordWhenLineFits(t *testing.T) {
 	const line = "Oak trees have deeply furrowed bark."
 	if got := stripChatANSI(renderMarkdownForView(line, len(line))); got != line {
 		t.Fatalf("unexpected wrap: %q", got)
+	}
+}
+
+func TestProseWordWrap(t *testing.T) {
+	for _, tc := range []struct {
+		text, want string
+	}{
+		{"1234567890 next", "1234567890\nnext"},
+		{"  indented   text", "  indented\n  text"},
+		{"👩🏽‍💻 界界 **abc** next", "👩🏽‍💻 界界\nabc next"},
+		{"abcde👩🏽‍💻界e\u0301f", "abcde👩🏽‍💻界e\u0301\nf"},
+		{"# This heading", "This\nheading"},
+	} {
+		got := stripChatANSI(renderMarkdownForView(tc.text, 10))
+		if got != tc.want {
+			t.Errorf("%q wrapped to %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestScrollbackPreservesUnbrokenTokensAndInlineCode(t *testing.T) {
+	const url = "https://example.com/very-long-path"
+	const command = "go test -count=1 ./cmd/tui/chat"
+	src := "See " + url + " and run `" + command + "`\n    " + command
+	want := "See\n" + url + "\nand run\n" + command + "\n    " + command
+	if got := stripChatANSI((markdownRenderer{width: 20, scrollback: true}).render(src)); got != want {
+		t.Fatalf("scrollback = %q, want %q", got, want)
 	}
 }
 

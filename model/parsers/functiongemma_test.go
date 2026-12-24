@@ -162,6 +162,18 @@ func TestFunctionGemmaParser(t *testing.T) {
 			expectedText: "",
 		},
 		{
+			name:   "array_with_spaces",
+			chunks: []string{"<start_function_call>call:plot{points:[1.5, 2.5]}<end_function_call>"},
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "plot",
+						Arguments: testArgs(map[string]any{"points": []any{1.5, 2.5}}),
+					},
+				},
+			},
+		},
+		{
 			name: "object_argument",
 			chunks: []string{
 				"<", "start", "_", "function", "_", "call", ">",

@@ -23,21 +23,19 @@ func truncateRunes(value string, limit int) string {
 }
 
 func wrapChatText(text string, width int) []string {
-	if width < 20 {
-		width = 20
-	}
+	return wrapPlainText(text, width, false)
+}
+
+func wrapPlainText(text string, width int, scrollback bool) []string {
 	var out []string
-	for _, rawLine := range strings.Split(text, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		for runewidth.StringWidth(line) > width {
-			cut := chatDisplayWidthCut(line, width)
-			out = append(out, strings.TrimSpace(line[:cut]))
-			line = strings.TrimSpace(line[cut:])
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if len(line) <= width && !strings.ContainsRune(line, '\t') {
+			out = append(out, line)
+			continue
 		}
-		out = append(out, line)
-	}
-	if len(out) == 0 {
-		return []string{""}
+		runes := appendMarkdownRunes(nil, line, markdownPlain)
+		out = append(out, wrapInlineRunes(runes, width, scrollback)...)
 	}
 	return out
 }
