@@ -2910,6 +2910,15 @@ type memoryParsingWriter struct {
 	// target's, so the model line that follows continues the pass where
 	// it would otherwise start a new one and replace the target's values.
 	draftLoad bool
+
+	// llama.cpp b13665 and later create a context's memory before they
+	// know whether automatic flash attention holds. When it does not, they
+	// free that memory, say so, and create it again, so its KV, rotation
+	// and RS lines print a second time. contextMemory holds what those
+	// lines have added for the context being created, by key, so the
+	// second set replaces the first. A model or output line starts the
+	// next context and clears it.
+	contextMemory map[memoryBufferKey]uint64
 }
 
 type memoryBufferKey struct {
@@ -2934,20 +2943,26 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 // component so repeated fit/probe values can be replaced by the final load.
 var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
 
-// memoryLineRegex matches a buffer size line or one of two lines that say
-// how to count the buffer lines after it. A draft context prints the first
+// memoryLineRegex matches a buffer size line or one of three lines that say
+// how to count the buffer lines around it. A draft context prints the first
 // before its compute buffer lines when it allocates in its parent's compute
-// buffers (llama.cpp b13338 and later), and llama-server prints the second
-// before it loads a draft model from a file of its own:
+// buffers (llama.cpp b13338 and later), llama-server prints the second
+// before it loads a draft model from a file of its own, and a context
+// prints the third between freeing its memory and creating it again
+// (llama.cpp b13665 and later):
 //
 //	sched_new: sharing the compute buffers of the parent context
 //	common_speculative_init_result: loading draft model '/path/to/draft.gguf'
+//	sched_reserve: flash attention disabled, recreating the memory with transposed V
 //
-// One regex finds all three, so a write that holds many lines keeps their
-// order. The two markers are its last two capture groups.
+// One regex finds all four, so a write that holds many lines keeps their
+// order. The markers are its last memoryLineMarkers capture groups.
 var memoryLineRegex = regexp.MustCompile(bufferSizeRegex.String() +
 	`|(sched_new:\s+sharing the compute buffers of the parent context)` +
-	`|(common_speculative_init_result:\s+loading draft model)`)
+	`|(common_speculative_init_result:\s+loading draft model)` +
+	`|(sched_reserve:\s+flash attention disabled, recreating the memory)`)
+
+const memoryLineMarkers = 3
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
@@ -3012,12 +3027,15 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 			}
 			for _, match := range memoryLineRegex.FindAllSubmatch(b, -1) {
 				if match[1] == nil {
-					markers := match[len(match)-2:]
+					markers := match[len(match)-memoryLineMarkers:]
 					if markers[0] != nil {
 						w.sharedCompute = true
 					}
 					if markers[1] != nil {
 						w.draftLoad = true
+					}
+					if markers[2] != nil {
+						w.dropContextMemoryLocked()
 					}
 					continue
 				}
@@ -3041,9 +3059,16 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					// other buffers, mean what follows is a later context's.
 					if key.kind == "model" || key.kind == "output" {
 						w.sharedCompute = false
+						w.contextMemory = nil
 					}
 
 					bytes := uint64(mib * 1024 * 1024)
+					if key.kind == "KV" || key.kind == "rotation" || key.kind == "RS" {
+						if w.contextMemory == nil {
+							w.contextMemory = make(map[memoryBufferKey]uint64)
+						}
+						w.contextMemory[key] += bytes
+					}
 					if prev, ok := w.buffers[key]; ok && prev.pass == w.pass {
 						switch {
 						case key.component == "memory_update":
@@ -3063,6 +3088,26 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 		}()
 	}
 	return w.inner.Write(b)
+}
+
+// dropContextMemoryLocked takes back what the current context's KV, rotation
+// and RS lines have added. llama.cpp has freed those buffers and logs the
+// ones that replace them next.
+func (w *memoryParsingWriter) dropContextMemoryLocked() {
+	for key, bytes := range w.contextMemory {
+		buffer, ok := w.buffers[key]
+		if !ok || buffer.pass != w.pass {
+			continue
+		}
+		if buffer.bytes <= bytes {
+			delete(w.buffers, key)
+			continue
+		}
+		buffer.bytes -= bytes
+		w.buffers[key] = buffer
+	}
+	w.contextMemory = nil
+	w.updateRunnerMemoryLocked()
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {

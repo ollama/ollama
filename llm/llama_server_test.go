@@ -3421,6 +3421,64 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 2000 + 600,
 		},
 		{
+			// llama.cpp b13665 and later create a context's memory with V
+			// laid out for flash attention, and when automatic flash
+			// attention then resolves to off they free it and create it
+			// again with V transposed. Its lines print twice and only the
+			// second set is held. Written from llama_context::sched_reserve
+			// at b13665, not captured.
+			name: "memory created again without flash attention replaces the first",
+			lines: []string{
+				"load_tensors:      Vulkan0 model buffer size =  1819.41 MiB\n",
+				"llama_context:        CPU  output buffer size =     0.50 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =   510.00 MiB\n",
+				"llama_memory_recurrent:    Vulkan0 RS buffer size =    62.81 MiB\n",
+				"sched_reserve: flash attention disabled, recreating the memory with transposed V\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =   544.00 MiB\n",
+				"llama_memory_recurrent:    Vulkan0 RS buffer size =    62.81 MiB\n",
+				"sched_reserve:    Vulkan0 compute buffer size =   304.04 MiB\n",
+				"sched_reserve:        CPU compute buffer size =   152.07 MiB\n",
+			},
+			wantGPU:   1819.41 + 544 + 62.81 + 304.04,
+			wantTotal: 1819.41 + 544 + 62.81 + 304.04 + 0.5 + 152.07,
+		},
+		{
+			// An iSWA cache is two KV lines, and both are freed.
+			name: "memory created again replaces every line of the first",
+			lines: []string{
+				"load_tensors:      Vulkan0 model buffer size =  1000.00 MiB\n",
+				"llama_context:        CPU  output buffer size =     0.50 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =   400.00 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =    80.00 MiB\n",
+				"sched_reserve: flash attention disabled, recreating the memory with transposed V\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =   420.00 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =    90.00 MiB\n",
+				"sched_reserve:    Vulkan0 compute buffer size =   300.00 MiB\n",
+			},
+			wantGPU:   1000 + 420 + 90 + 300,
+			wantTotal: 1000 + 420 + 90 + 300 + 0.5,
+		},
+		{
+			// Only the context that prints the line freed its memory. A
+			// draft model's context that does so leaves the target's
+			// cache counted.
+			name: "draft memory created again leaves the target's counted",
+			lines: []string{
+				"load_tensors:      Vulkan0 model buffer size =  1000.00 MiB\n",
+				"llama_context:        CPU  output buffer size =     0.50 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =   500.00 MiB\n",
+				"sched_reserve:    Vulkan0 compute buffer size =   300.00 MiB\n",
+				"common_speculative_init_result: loading draft model '/models/draft.gguf'\n",
+				"load_tensors:      Vulkan0 model buffer size =   100.00 MiB\n",
+				"llama_context:        CPU  output buffer size =     0.50 MiB\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =    50.00 MiB\n",
+				"sched_reserve: flash attention disabled, recreating the memory with transposed V\n",
+				"llama_kv_cache:    Vulkan0 KV buffer size =    60.00 MiB\n",
+			},
+			wantGPU:   1000 + 500 + 300 + 100 + 60,
+			wantTotal: 1000 + 500 + 300 + 100 + 60 + 2*0.5,
+		},
+		{
 			// llama.cpp b13448 and later log a compute buffer again, at
 			// its full new size, each time the memory module grows it at
 			// run time. The latest line stands; summing them would raise
