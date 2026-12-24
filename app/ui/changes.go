@@ -129,7 +129,27 @@ func editScope(scope string, args map[string]any, folder string) string {
 	if scope == "" || !filepath.IsLocal(path) || private(path) {
 		return scope
 	}
+	// A link can lead to them by another name.
+	root := leadsTo(folder)
+	if rel, err := filepath.Rel(root, leadsTo(filepath.Join(folder, path))); err != nil || !filepath.IsLocal(rel) || private(rel) {
+		return scope
+	}
 	return editsScope + folder
+}
+
+// leadsTo is where a path leads, past any links in it, though what's at its
+// end may not be there yet.
+func leadsTo(path string) string {
+	for at, rest := filepath.Clean(path), ""; ; {
+		if real, err := filepath.EvalSymlinks(at); err == nil {
+			return filepath.Join(real, rest)
+		}
+		up := filepath.Dir(at)
+		if up == at {
+			return path
+		}
+		at, rest = up, filepath.Join(filepath.Base(at), rest)
+	}
 }
 
 var (

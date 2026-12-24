@@ -394,3 +394,26 @@ func TestOpenFolder(t *testing.T) {
 		t.Errorf("moved to %q, %q, %v", r.WorkingDir, v.info.Folder, err)
 	}
 }
+
+// TestEditScopeFollowsLinks checks always allowing edits doesn't cover Git's
+// files, secrets or other folders when a link leads to them.
+func TestEditScopeFollowsLinks(t *testing.T) {
+	folder := t.TempDir()
+	os.MkdirAll(filepath.Join(folder, ".git"), 0o755)
+	os.MkdirAll(filepath.Join(folder, "src"), 0o755)
+	for name, to := range map[string]string{"docs": ".git", "notes": ".env", "out": t.TempDir(), "lib": "src"} {
+		if err := os.Symlink(to, filepath.Join(folder, name)); err != nil {
+			t.Skip(err)
+		}
+	}
+	put(t, filepath.Join(folder, ".env"), "KEY=1\n")
+	for path, covered := range map[string]bool{
+		"a.txt": true, "src/new/b.go": true, "lib/c.go": true,
+		"docs/hooks/pre-commit": false, "notes": false, "out/x": false, ".git/config": false, "../x": false,
+	} {
+		scope := (&writeTool{}).ApprovalScopeIn(map[string]any{"path": path, "content": "x"}, folder)
+		if got := scope == editsScope+folder; got != covered {
+			t.Errorf("%s covered = %v, want %v", path, got, covered)
+		}
+	}
+}

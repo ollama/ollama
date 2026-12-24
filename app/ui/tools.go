@@ -157,15 +157,13 @@ func (o *openFolder) Execute(_ context.Context, tc agent.ToolContext, args map[s
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
+	// The person said yes to the folder they were shown, and a link can lead to
+	// another. The harness works in the one it leads to.
+	if real := leadsTo(folder); !strings.EqualFold(real, folder) {
+		return agent.ToolResult{}, fmt.Errorf("%s is a link to %s. If that's where the user wants to work, open it instead", folder, real)
+	}
 	if err := os.MkdirAll(folder, 0o755); err != nil {
 		return agent.ToolResult{}, err
-	}
-	// The harness works in the folder a link leads to.
-	if folder, err = filepath.EvalSymlinks(folder); err != nil {
-		return agent.ToolResult{}, err
-	}
-	if private(folder) {
-		return agent.ToolResult{}, errPrivate
 	}
 	o.cs.mu.Lock()
 	if o.v.turn == o.t {
