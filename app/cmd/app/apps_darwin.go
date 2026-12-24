@@ -32,7 +32,7 @@ func (desktop) State(ctx context.Context, app string, catalog bool) (any, error)
 		if catalog && status.Installed && status.Used {
 			status = claudeDesktopConnectionStatus(ctx)
 		}
-		return status, ctx.Err()
+		return status, late(ctx)
 	case "chatgpt":
 		settings := codexDesktopSettingsSummary()
 		result := codexDesktopModelsSettingsResult{Settings: settings}
@@ -44,9 +44,17 @@ func (desktop) State(ctx context.Context, app string, catalog bool) (any, error)
 				result.Warning = codexDesktopModelRefreshError(result.Settings)
 			}
 		}
-		return map[string]any{"status": getCodexDesktopStatus(), "models": result}, ctx.Err()
+		return map[string]any{"status": getCodexDesktopStatus(), "models": result}, late(ctx)
 	}
 	return nil, fmt.Errorf("no app %q", app)
+}
+
+// late says a state took too long to read, in words for the page.
+func late(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errors.New("Ollama is taking a while to answer. Try again in a moment")
+	}
+	return ctx.Err()
 }
 
 // Do runs an action on an app, such as connect, with its arguments.

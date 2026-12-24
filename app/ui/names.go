@@ -150,7 +150,7 @@ func cleanName(s string) string {
 	if label, rest, ok := strings.Cut(s, ":"); ok && strings.EqualFold(strings.TrimSpace(label), "title") {
 		s = strings.Trim(strings.TrimSpace(rest), marks)
 	}
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(strings.NewReplacer("**", "", "`", "").Replace(s))
 	if len([]rune(s)) > 48 {
 		s = string([]rune(s)[:48])
 	}

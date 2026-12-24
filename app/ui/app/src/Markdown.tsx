@@ -123,9 +123,15 @@ export const begun = (text = "") => !!tidy(text.trimStart()).trim();
 // line under it, waits. Inside an open code block, everything is code.
 // For a reply that's done, nothing waits: what's there shows.
 export function tidy(text: string, done = false): string {
-  if ((text.match(/^ {0,3}(```|~~~)/gm)?.length ?? 0) % 2) return text;
+  const fences = [...text.matchAll(/^ {0,3}(```|~~~).*/gm)];
+  if (fences.length % 2) return text;
+  // Only the last paragraph can be unfinished, and never code that's closed.
+  const last = fences.at(-1);
   const gap = text.lastIndexOf("\n\n");
-  const cut = gap < 0 ? 0 : gap + 2;
+  const cut = Math.max(
+    gap < 0 ? 0 : gap + 2,
+    last ? last.index + last[0].length : 0,
+  );
   const head = text.slice(0, cut);
   let tail = text.slice(cut);
 

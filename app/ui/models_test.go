@@ -149,10 +149,11 @@ func TestAuto(t *testing.T) {
 // A model's title for a session loses its quotes, label and period.
 func TestCleanName(t *testing.T) {
 	for in, want := range map[string]string{
-		"Planning a Lisbon trip":                          "Planning a Lisbon trip",
-		"\"Don Toliver's NITROUS.\"\nmore":                "Don Toliver's NITROUS",
-		"Title: **Fixing the checkout bug**":              "Fixing the checkout bug",
-		"  ":                                              "",
+		"Planning a Lisbon trip":                   "Planning a Lisbon trip",
+		"\"Don Toliver's NITROUS.\"\nmore":         "Don Toliver's NITROUS",
+		"Title: **Fixing the checkout bug**":       "Fixing the checkout bug",
+		"The newest is **v0.40.25**, with `tools`": "The newest is v0.40.25, with tools",
+		"  ": "",
 		"{\n  \"title\": \"Lisbon in spring\"\n}":         "Lisbon in spring",
 		"```json\n{\"title\": \"Lisbon in spring\"}\n```": "Lisbon in spring",
 		"{\"title\": \"A long weekend in Lisb":            "A long weekend in Lisb",
