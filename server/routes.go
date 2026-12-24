@@ -3133,6 +3133,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if modelRef.Source == modelSourceCloud {
 		req.Model = modelRef.Base
 		req.Runner = ""
+		middleware.KeepArgumentNumbers(req.Messages...)
 		if c.GetBool(cloudWebSearchOrchestrationKey) {
 			proxyCloudJSONRequestWithPath(c, req, "/api/chat", cloudErrRemoteInferenceUnavailable)
 			return
@@ -3214,6 +3215,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 
 		req.Messages = chatMessagesForRequest(m, req.Messages)
+		middleware.KeepArgumentNumbers(req.Messages...)
 
 		for k, v := range m.Options {
 			if _, ok := req.Options[k]; !ok {
@@ -3228,6 +3230,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		c.Header("Content-Type", contentType)
 
 		fn := func(resp api.ChatResponse) error {
+			middleware.KeepArgumentNumbers(resp.Message)
 			resp.Model = origModel
 			resp.RemoteModel = m.Config.RemoteModel
 			resp.RemoteHost = m.Config.RemoteHost
@@ -3363,7 +3366,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	processedTools := req.Tools
 
 	if parserName != "" {
-		builtinParser = parsers.ParserForRenderer(parserName, m.Config.Renderer)
+		builtinParser = parsers.ParserForName(parserName)
 		if builtinParser != nil {
 			// Determine last message for chat prefill
 			var lastMessage *api.Message
@@ -3472,6 +3475,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			if builtinParser != nil {
 				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
 
+				if p, ok := builtinParser.(parsers.CutOffParser); ok && r.Done && r.DoneReason == llm.DoneReasonLength {
+					p.CutOff()
+				}
 				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done)
 				if err != nil {
 					parserErr = err
