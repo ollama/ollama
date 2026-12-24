@@ -21,9 +21,14 @@ func TestOpenRegularFileRejectsFIFO(t *testing.T) {
 		t.Skipf("mkfifo unavailable: %v", err)
 	}
 
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	done := make(chan error, 1)
 	go func() {
-		file, _, err := openRegularFile(dir, "pipe", false)
+		file, _, err := openRegularFile(root, "pipe", "pipe")
 		if file != nil {
 			file.Close()
 		}
