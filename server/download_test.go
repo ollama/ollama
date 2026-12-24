@@ -321,3 +321,145 @@ func TestDownloadBlobPanicInPrepareReleasesDigest(t *testing.T) {
 		t.Fatal("digest still registered after Prepare panicked; later pulls of it would hang")
 	}
 }
+
+func TestDownloadBlobPrepareFailureUnblocksWaiter(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	headStarted := make(chan struct{})
+	releaseHead := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			close(headStarted)
+			<-releaseHead
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	n := model.ParseName(u.Host + "/library/m:latest")
+	n.ProtocolScheme = "http"
+	digest := "sha256:" + strings.Repeat("2", 64)
+	opts := downloadOpts{
+		n:       n,
+		digest:  digest,
+		regOpts: &registryOptions{Insecure: true},
+		fn:      func(api.ProgressResponse) {},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := downloadBlob(ctx, opts)
+		err1Ch <- err
+	}()
+
+	<-headStarted
+	err2Ch := make(chan error, 1)
+	go func() {
+		_, err := downloadBlob(ctx, opts)
+		err2Ch <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		v, ok := blobDownloadManager.Load(digest)
+		if ok && v.(*blobDownload).references.Load() == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseHead)
+			t.Fatal("second caller did not join blobDownload.Wait during Prepare")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseHead)
+
+	err1 := <-err1Ch
+	err2 := <-err2Ch
+	if err1 == nil {
+		t.Fatal("first caller error = nil, want Prepare error")
+	}
+	if err2 == nil {
+		t.Fatal("second caller error = nil, want Prepare error")
+	}
+	if errors.Is(err2, context.DeadlineExceeded) {
+		t.Fatalf("second caller hung waiting for failed Prepare: %v", err2)
+	}
+	if _, ok := blobDownloadManager.Load(digest); ok {
+		t.Fatal("digest still registered after Prepare failed")
+	}
+}
+
+func TestDownloadBlobPreparePanicUnblocksWaiter(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	headStarted := make(chan struct{})
+	releaseHead := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			close(headStarted)
+			<-releaseHead
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	n := model.ParseName(u.Host + "/library/m:latest")
+	n.ProtocolScheme = "http"
+	digest := "sha256:" + strings.Repeat("3", 64)
+	opts := downloadOpts{
+		n:      n,
+		digest: digest,
+		regOpts: &registryOptions{Insecure: true, CheckRedirect: func(*http.Request, []*http.Request) error {
+			panic("boom")
+		}},
+		fn: func(api.ProgressResponse) {},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	panicked := make(chan struct{})
+	go func() {
+		defer close(panicked)
+		defer func() { _ = recover() }()
+		_, _ = downloadBlob(ctx, opts)
+	}()
+
+	<-headStarted
+	err2Ch := make(chan error, 1)
+	go func() {
+		_, err := downloadBlob(ctx, opts)
+		err2Ch <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		v, ok := blobDownloadManager.Load(digest)
+		if ok && v.(*blobDownload).references.Load() == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseHead)
+			t.Fatal("second caller did not join blobDownload.Wait during Prepare")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseHead)
+	<-panicked
+	err2 := <-err2Ch
+	if !errors.Is(err2, errPrepareAborted) {
+		t.Fatalf("second caller error = %v, want %v", err2, errPrepareAborted)
+	}
+	if _, ok := blobDownloadManager.Load(digest); ok {
+		t.Fatal("digest still registered after Prepare panicked")
+	}
+}

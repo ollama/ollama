@@ -35,6 +35,7 @@ var (
 	errMaxRetriesExceeded   = errors.New("max retries exceeded")
 	errPartStalled          = errors.New("part stalled")
 	errMaxRedirectsExceeded = errors.New("maximum redirects exceeded (10) for directURL")
+	errPrepareAborted       = errors.New("blob download preparation aborted")
 )
 
 var blobDownloadManager sync.Map
@@ -50,6 +51,7 @@ type blobDownload struct {
 
 	context.CancelFunc
 
+	ready      chan struct{}
 	done       chan struct{}
 	err        error
 	references atomic.Int32
@@ -134,7 +136,9 @@ func (b *blobDownload) Prepare(ctx context.Context, requestURL *url.URL, opts *r
 		return err
 	}
 
-	b.done = make(chan struct{})
+	if b.done == nil {
+		b.done = make(chan struct{})
+	}
 
 	for _, partFilePath := range partFilePaths {
 		part, err := b.readPart(partFilePath)
@@ -481,6 +485,14 @@ func (b *blobDownload) Wait(ctx context.Context, fn func(api.ProgressResponse)) 
 	b.acquire()
 	defer b.release()
 
+	if b.ready != nil {
+		select {
+		case <-b.ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	ticker := time.NewTicker(60 * time.Millisecond)
 	for {
 		select {
@@ -533,22 +545,36 @@ func downloadBlob(ctx context.Context, opts downloadOpts) (cacheHit bool, _ erro
 		return true, nil
 	}
 
-	data, ok := blobDownloadManager.LoadOrStore(opts.digest, &blobDownload{Name: fp, Digest: opts.digest})
+	data, ok := blobDownloadManager.LoadOrStore(opts.digest, &blobDownload{
+		Name:   fp,
+		Digest: opts.digest,
+		ready:  make(chan struct{}),
+		done:   make(chan struct{}),
+	})
 	download := data.(*blobDownload)
 	if !ok {
 		requestURL := opts.n.BaseURL()
 		requestURL = requestURL.JoinPath("v2", opts.n.DisplayNamespaceModel(), "blobs", opts.digest)
-		// Deferred so a panic in Prepare doesn't leave the digest stuck.
+		// Deferred so a failure or panic in Prepare doesn't leave the digest
+		// stuck or concurrent waiters blocked on an unclosed channel.
 		prepared := false
+		var prepareErr error
 		defer func() {
 			if !prepared {
+				if prepareErr == nil {
+					prepareErr = errPrepareAborted
+				}
+				download.err = prepareErr
 				blobDownloadManager.Delete(opts.digest)
+				close(download.done)
+				close(download.ready)
 			}
 		}()
-		if err := download.Prepare(ctx, requestURL, opts.regOpts); err != nil {
-			return false, err
+		if prepareErr = download.Prepare(ctx, requestURL, opts.regOpts); prepareErr != nil {
+			return false, prepareErr
 		}
 		prepared = true
+		close(download.ready)
 
 		//nolint:contextcheck
 		go download.Run(context.Background(), requestURL, opts.regOpts)
