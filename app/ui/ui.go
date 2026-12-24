@@ -1758,13 +1758,21 @@ func (s *Server) modelUpstream(w http.ResponseWriter, r *http.Request) error {
 		return json.NewEncoder(w).Encode(response)
 	}
 
+	// Ask the server instead of reading manifests from disk, as it may use a
+	// different models folder than the app. A model it doesn't report is not
+	// stale.
 	n := model.ParseName(req.Model)
-	stale := true
-	if m, err := manifest.ParseNamedManifest(n); err == nil {
-		if m.Digest() == digest {
-			stale = false
-		} else if pushTime > 0 && m.FileInfo().ModTime().Unix() >= pushTime {
-			stale = false
+	var stale bool
+	if local, err := s.inferenceClient().List(r.Context()); err != nil {
+		s.log().Warn("failed to list local models", "error", err, "model", req.Model)
+	} else {
+		for _, m := range local.Models {
+			if model.ParseName(m.Model).EqualFold(n) {
+				// For a manifest list the server reports the child's digest, which
+				// doesn't match the registry's, so the date is checked too.
+				stale = m.Digest != digest && (pushTime <= 0 || m.ModifiedAt.Unix() < pushTime)
+				break
+			}
 		}
 	}
 

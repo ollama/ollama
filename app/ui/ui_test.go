@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/store"
@@ -1313,5 +1314,82 @@ func TestSettingsPreservesConcurrentCodexDesktopAcknowledgment(t *testing.T) {
 	}
 	if !response.Settings.CodexDesktopUsed {
 		t.Error("settings response returned a stale acknowledgment")
+	}
+}
+
+func TestModelUpstream(t *testing.T) {
+	const pushTime = 1700000000
+	older, newer := time.Unix(pushTime-60, 0), time.Unix(pushTime+60, 0)
+
+	tests := []struct {
+		name   string
+		local  []api.ListModelResponse
+		status int // of the local server
+		want   bool
+	}{
+		{
+			name:  "matching digest",
+			local: []api.ListModelResponse{{Model: "test-model:latest", Digest: "upstream", ModifiedAt: older}},
+		},
+		{
+			name:  "newer upstream",
+			local: []api.ListModelResponse{{Model: "test-model:latest", Digest: "local", ModifiedAt: older}},
+			want:  true,
+		},
+		{
+			// manifest lists are reported by their child's digest
+			name:  "different digest pulled after push",
+			local: []api.ListModelResponse{{Model: "test-model:latest", Digest: "local", ModifiedAt: newer}},
+		},
+		{
+			name:  "missing model",
+			local: []api.ListModelResponse{{Model: "other-model:latest", Digest: "local", ModifiedAt: older}},
+		},
+		{
+			name:   "server error",
+			status: http.StatusInternalServerError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The app does not see the server's models folder.
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home) // os.UserHomeDir uses USERPROFILE on Windows.
+			t.Setenv("OLLAMA_MODELS", "")
+
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("ollama-content-digest", "upstream")
+				w.Header().Set("ollama-push-time", fmt.Sprint(pushTime))
+			}))
+			defer registry.Close()
+			oldOllamaDotCom := OllamaDotCom
+			OllamaDotCom = registry.URL
+			defer func() { OllamaDotCom = oldOllamaDotCom }()
+
+			ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.status != 0 {
+					w.WriteHeader(tt.status)
+				}
+				json.NewEncoder(w).Encode(api.ListResponse{Models: tt.local})
+			}))
+			defer ollama.Close()
+			t.Setenv("OLLAMA_HOST", ollama.URL)
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/model/upstream", strings.NewReader(`{"model":"test-model"}`))
+			rr := httptest.NewRecorder()
+			if err := (&Server{}).modelUpstream(rr, req); err != nil {
+				t.Fatal(err)
+			}
+
+			var got responses.ModelUpstreamResponse
+			if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if want := (responses.ModelUpstreamResponse{Stale: tt.want}); got != want {
+				t.Errorf("modelUpstream() = %+v, want %+v", got, want)
+			}
+		})
 	}
 }
