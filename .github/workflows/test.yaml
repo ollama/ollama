@@ -465,7 +465,8 @@ jobs:
         if: always()
         # Smoke-run each benchmark once to catch panics and bit rot; this does
         # not assert timings. -benchtime without -bench is inert.
-        run: go test -count=1 -bench=. -benchtime=1x ./...
+        # PowerShell splits an unquoted -bench=. into -bench= and the root package.
+        run: go test ./... -count=1 '-bench=.' -benchtime=1x
 
       - name: go test app with live updater tag
         if: ${{ needs.changes.outputs.app_changed == 'True' && contains(fromJSON('["macos-latest","windows-latest"]'), matrix.os) }}

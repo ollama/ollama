@@ -98,10 +98,17 @@ func DiscoverSkills(dir string) (*SkillCatalog, error) {
 		return nil, err
 	}
 	catalog := &SkillCatalog{dir: dir, skills: make(map[string]Skill)}
-	entries, err := os.ReadDir(dir)
+	info, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return catalog, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("stat skills directory: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("skills path %s is not a directory", dir)
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("read skills directory: %w", err)
 	}
