@@ -175,6 +175,12 @@ func (c *Client) Close() error {
 	return nil
 }
 
+// maxJSONWhitespace bounds each run of whitespace between JSON tokens, so a
+// model cannot spend its output on blank lines that the schema would otherwise
+// allow forever. It leaves room for indented output, like llama.cpp's grammar,
+// which allows two newlines and 20 spaces or tabs.
+const maxJSONWhitespace = 22
+
 // requestGrammar returns the structural tag the runner decodes under: the
 // API's format as a json_schema tag, behind the free thinking the response
 // begins with when there is any.
@@ -190,7 +196,8 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 		// The API documents "json" as producing a JSON object.
 		schema = json.RawMessage(`{"type":"object"}`)
 	}
-	format := `{"type":"json_schema","json_schema":` + string(schema) + `}`
+	format := `{"type":"json_schema","max_whitespace_cnt":` + strconv.Itoa(maxJSONWhitespace) +
+		`,"json_schema":` + string(schema) + `}`
 	if frames := req.FormatFrames; frames != nil {
 		var elements []string
 		if frames.ThinkingClose != "" {
