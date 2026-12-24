@@ -2918,6 +2918,12 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 // an explicit num_batch, which appendBatchArgs passes through as -ub.
 const llamaServerMaxUbatch = 2048
 
+// llamaServerDraftCacheType is the cache type of a draft context, the MTP
+// draft context included. llama-server takes it from --cache-type-k-draft
+// and --cache-type-v-draft, which Ollama does not pass, so it stays at
+// llama.cpp's default whatever the main context's cache type is.
+const llamaServerDraftCacheType = "f16"
+
 // PredictServerVRAM estimates VRAM usage for a model without spawning llama-server.
 // Weights use the model file size, which also covers a projector stored in the
 // same file. The KV cache follows llama.cpp's per-layer allocation. The compute
@@ -2939,7 +2945,8 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx, numParallel int,
 // layers kvCacheLayers rules out. Layers marked in sliding_window_pattern
 // store only the window, and non-causal models (embedding encoders) keep no
 // cache at all. Context padding follows partitioned caches, conservatively
-// covering the unified caches used for decision requests.
+// covering the unified caches used for decision requests. MTP layers are
+// held by the draft context, in llamaServerDraftCacheType.
 func predictKVCache(kv *gguf.Metadata, numCtx, numParallel, numBatch int, mtpDraft bool, cacheType string) uint64 {
 	if !kv.Bool("attention.causal", true) {
 		return 0
@@ -2952,7 +2959,9 @@ func predictKVCache(kv *gguf.Metadata, numCtx, numParallel, numBatch int, mtpDra
 	}
 	headCountKV := layerValues(kv, "attention.head_count_kv", layers, headCount)
 	ownCache := kvCacheLayers(kv, layers, mtpDraft)
+	trunk := kvCacheTrunkLayers(kv, layers)
 	keysOnly := kvCacheKeysOnly(kv)
+	indexer := kvCacheIndexerWidth(kv)
 
 	headK := kv.Uint("attention.key_length", kv.EmbeddingLength()/headCount[0])
 	headV := kv.Uint("attention.value_length", kv.EmbeddingLength()/headCount[0])
@@ -2995,18 +3004,25 @@ func predictKVCache(kv *gguf.Metadata, numCtx, numParallel, numBatch int, mtpDra
 	// A quantized V cache requires flash attention, which stores V as is.
 	// Without flash attention llama.cpp transposes V and pads every layer to
 	// the widest one, counting layers with no cache of their own, so
-	// unquantized caches are sized that way.
-	bytesPer32 := kvCacheBytesPer32(cacheType)
-	quantized := bytesPer32 < kvCacheBytesPer32("f16")
+	// unquantized caches are sized that way. The indexer cache has no V.
+	mainBytesPer32 := kvCacheBytesPer32(cacheType)
+	draftBytesPer32 := kvCacheBytesPer32(llamaServerDraftCacheType)
+	unquantized := kvCacheBytesPer32("f16")
 
-	var values uint64
+	// Every cell count is a multiple of 256, so the division is exact.
+	var bytes uint64
 	for il := range layers {
 		if widthK[il] == 0 || !ownCache[il] {
 			continue
 		}
 
+		bytesPer32 := mainBytesPer32
+		if il >= trunk {
+			bytesPer32 = draftBytesPer32
+		}
+
 		v := widthV[il]
-		if !quantized {
+		if bytesPer32 >= unquantized {
 			v = widestV
 		}
 
@@ -3015,22 +3031,20 @@ func predictKVCache(kv *gguf.Metadata, numCtx, numParallel, numBatch int, mtpDra
 			layerCells = swaCells
 		}
 
-		values += (widthK[il] + v) * layerCells
+		bytes += (widthK[il] + v + indexer) * layerCells * bytesPer32 / 32
 	}
 
-	return values * bytesPer32 / 32
+	return bytes
 }
 
 // kvCacheLayers reports which layers get a KV cache of their own in the main
 // context. Beyond layers with no KV heads, llama.cpp gives none to:
 //
-//   - MTP layers, the last nextn_predict_layers blocks. Their cache lives in
-//     the MTP draft context, which exists only when drafting is on. A
-//     graniteswitch model reuses the key for a router layer the trunk
-//     attends, so it keeps its cache.
-//   - recurrent layers of qwen3next, qwen35 and qwen35moe, which are marked
-//     by attention.recurrent_layers, or else are every layer but each
-//     full_attention_interval-th (4 when the key is missing).
+//   - MTP layers, the layers from kvCacheTrunkLayers on. Their cache lives
+//     in the MTP draft context, which exists only when drafting is on.
+//   - recurrent layers of qwen3next, qwen35, qwen35moe and qwen4exp, which
+//     are marked by attention.recurrent_layers, or else are every layer but
+//     each full_attention_interval-th (4 when the key is missing).
 //   - the gemma layers that read an earlier layer's cache: the last
 //     attention.shared_kv_layers of gemma4, and layer 20 onward of gemma3n.
 //
@@ -3041,17 +3055,14 @@ func kvCacheLayers(kv *gguf.Metadata, layers int, mtpDraft bool) []bool {
 	own := slices.Repeat([]bool{true}, layers)
 	arch := kv.Architecture()
 
-	trunk := layers
-	if nextn := int(kv.Uint("nextn_predict_layers")); nextn > 0 && nextn < layers && arch != "graniteswitch" {
-		trunk = layers - nextn
-		for il := trunk; il < layers; il++ {
-			own[il] = mtpDraft
-		}
+	trunk := kvCacheTrunkLayers(kv, layers)
+	for il := trunk; il < layers; il++ {
+		own[il] = mtpDraft
 	}
 
 	shared := trunk
 	switch arch {
-	case "qwen3next", "qwen35", "qwen35moe":
+	case "qwen3next", "qwen35", "qwen35moe", "qwen4exp":
 		recurrent := kv.KeyValue("attention.recurrent_layers").Bools()
 		interval := int(kv.Uint("full_attention_interval", 4))
 		for il := range trunk {
@@ -3073,6 +3084,30 @@ func kvCacheLayers(kv *gguf.Metadata, layers int, mtpDraft bool) []bool {
 	}
 
 	return own
+}
+
+// kvCacheTrunkLayers returns how many of a model's layers the main context
+// runs. The rest, the last nextn_predict_layers blocks, are MTP layers. A
+// graniteswitch model reuses the key for a router layer the trunk attends,
+// so all of its layers are trunk layers.
+func kvCacheTrunkLayers(kv *gguf.Metadata, layers int) int {
+	nextn := int(kv.Uint("nextn_predict_layers"))
+	if nextn <= 0 || nextn >= layers || kv.Architecture() == "graniteswitch" {
+		return layers
+	}
+	return layers - nextn
+}
+
+// kvCacheIndexerWidth returns the values per cell of the indexer cache that
+// a qwen4exp layer holds beside its KV cache. Sparse attention picks the
+// cells to attend from it. It stores keys only, for one head, in the K cache
+// type: the raw key and the pooled key side by side, each
+// attention.indexer.key_length wide. The MTP layer has one too.
+func kvCacheIndexerWidth(kv *gguf.Metadata) uint64 {
+	if kv.Architecture() != "qwen4exp" {
+		return 0
+	}
+	return 2 * kv.Uint("attention.indexer.key_length")
 }
 
 // kvCacheKeysOnly reports a multi-head latent attention cache, which stores K

@@ -4441,6 +4441,36 @@ func TestPredictKVCacheLayers(t *testing.T) {
 			want: 6 * perLayer,
 		},
 		{
+			name: "qwen4exp follows the qwen35 rule and adds an indexer cache",
+			kv:   model("qwen4exp", 8, gguftest.KV{"attention.indexer.key_length": uint32(8)}),
+			want: 2 * (perLayer + 2*8*256*2),
+		},
+		{
+			name: "qwen4exp reads the recurrent_layers array",
+			kv: model("qwen4exp", 8, gguftest.KV{
+				"attention.indexer.key_length": uint32(8),
+				"attention.recurrent_layers":   []bool{true, false, true, false, true, false, true, false},
+			}),
+			want: 4 * (perLayer + 2*8*256*2),
+		},
+		{
+			name: "qwen4exp mtp layer has no cache without drafting",
+			kv: model("qwen4exp", 9, gguftest.KV{
+				"attention.indexer.key_length": uint32(8),
+				"nextn_predict_layers":         uint32(1),
+			}),
+			want: 2 * (perLayer + 2*8*256*2),
+		},
+		{
+			name: "qwen4exp mtp layer has a cache and an indexer when drafting",
+			kv: model("qwen4exp", 9, gguftest.KV{
+				"attention.indexer.key_length": uint32(8),
+				"nextn_predict_layers":         uint32(1),
+			}),
+			mtpDraft: true,
+			want:     3 * (perLayer + 2*8*256*2),
+		},
+		{
 			name: "deepseek2 mla stores keys only",
 			kv: model("deepseek2", 2, gguftest.KV{
 				"attention.key_length_mla":   uint32(8),
@@ -4462,6 +4492,90 @@ func TestPredictKVCacheLayers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			kv := loadTestGGUF(t, tc.kv).KV()
 			got := predictKVCache(kv, 100, 1, 0, tc.mtpDraft, "f16")
+			if got != tc.want {
+				t.Errorf("predictKVCache() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPredictKVCacheDraftCacheType checks that MTP layers are sized at f16
+// when the main cache is quantized. llama-server builds the draft context's
+// parameters in common_base_params_to_speculative, which takes the cache
+// type from --cache-type-k-draft and --cache-type-v-draft. Ollama passes
+// neither, so the draft context keeps llama.cpp's default.
+func TestPredictKVCacheDraftCacheType(t *testing.T) {
+	model := func(arch string, extra gguftest.KV) gguftest.KV {
+		kv := gguftest.KV{
+			"general.architecture":            arch,
+			arch + ".block_count":             uint32(9),
+			arch + ".embedding_length":        uint32(64),
+			arch + ".attention.head_count":    uint32(4),
+			arch + ".attention.head_count_kv": uint32(2),
+			arch + ".nextn_predict_layers":    uint32(1),
+		}
+		for k, v := range extra {
+			kv[arch+"."+k] = v
+		}
+		return kv
+	}
+
+	// Layers 3 and 7 of the trunk's 8 are not recurrent. Each holds 2 heads
+	// of 16 values for K and for V, over 256 cells.
+	const (
+		q8Layer  = (2*16 + 2*16) * 256 * 34 / 32
+		f16Layer = (2*16 + 2*16) * 256 * 2
+		q8Index  = 2 * 8 * 256 * 34 / 32
+		f16Index = 2 * 8 * 256 * 2
+	)
+
+	cases := []struct {
+		name      string
+		kv        gguftest.KV
+		mtpDraft  bool
+		cacheType string
+		want      uint64
+	}{
+		{
+			name:      "q8_0 trunk without drafting",
+			kv:        model("qwen35", nil),
+			cacheType: "q8_0",
+			want:      2 * q8Layer,
+		},
+		{
+			name:      "q8_0 trunk with an f16 mtp layer",
+			kv:        model("qwen35", nil),
+			mtpDraft:  true,
+			cacheType: "q8_0",
+			want:      2*q8Layer + f16Layer,
+		},
+		{
+			name:      "f16 trunk and mtp layer",
+			kv:        model("qwen35", nil),
+			mtpDraft:  true,
+			cacheType: "f16",
+			want:      3 * f16Layer,
+		},
+		{
+			name:      "f32 trunk with an f16 mtp layer",
+			kv:        model("qwen35", nil),
+			mtpDraft:  true,
+			cacheType: "f32",
+			want:      2*2*f16Layer + f16Layer,
+		},
+		{
+			name:      "qwen4exp indexers follow their layer's type",
+			kv:        model("qwen4exp", gguftest.KV{"attention.indexer.key_length": uint32(8)}),
+			mtpDraft:  true,
+			cacheType: "q8_0",
+			want:      2*(q8Layer+q8Index) + f16Layer + f16Index,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kv := loadTestGGUF(t, tc.kv).KV()
+			got := predictKVCache(kv, 100, 1, 0, tc.mtpDraft, tc.cacheType)
 			if got != tc.want {
 				t.Errorf("predictKVCache() = %d, want %d", got, tc.want)
 			}
