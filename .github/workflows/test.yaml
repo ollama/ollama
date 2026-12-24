@@ -1,21 +1,17 @@
 name: test
 
 concurrency:
-  # An unrelated label must never cancel the PR's test run.
-  group: >-
-    ${{ github.workflow }}-${{
-      (github.event.action != 'labeled' || github.event.label.name == 'pr full build')
-      && github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 on:
+  workflow_call:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
     paths:
       - '**/*'
       - '!docs/**'
       - '!README.md'
-  # Backstop the PR optimization with unfiltered Go tests after merge and nightly.
+  # Recheck paths eligible for the PR optimization with all Go packages.
   push:
     branches: [main]
     paths: ['agent/**', 'cmd/tui/**', 'cmd/task_*.go']
@@ -24,7 +20,6 @@ on:
 
 jobs:
   changes:
-    if: github.event.action != 'labeled' || github.event.label.name == 'pr full build'
     runs-on: ubuntu-latest
     outputs:
       skip_mlx: >-
@@ -78,7 +73,6 @@ jobs:
           echo enginehash=$(cat LLAMA_CPP_VERSION)-$(cat MLX_VERSION)-$(cat MLX_C_VERSION) | tee -a $GITHUB_OUTPUT
 
   patches:
-    needs: [changes]
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -400,7 +394,6 @@ jobs:
             throw "missing installed llama-quantize.exe"
           }
   go_mod_tidy:
-    needs: [changes]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -484,14 +477,17 @@ jobs:
       - name: Select macOS test packages
         if: runner.os == 'macOS' && needs.changes.outputs.skip_mlx == 'true'
         run: python3 .github/scripts/test_scope.py packages >> "$GITHUB_ENV"
-      - name: go test
-        if: always()
-        # Smoke-run each benchmark once to catch panics and bit rot; this does
-        # not assert timings. -benchtime without -bench is inert.
+      - name: go test (macOS)
+        if: always() && runner.os == 'macOS'
         shell: bash
         run: |
           read -r -a packages <<< "${GO_TEST_PACKAGES:-./...}"
           go test -count=1 -bench=. -benchtime=1x "${packages[@]}"
+      - name: go test
+        if: always() && runner.os != 'macOS'
+        # Smoke-run each benchmark once to catch panics and bit rot; this does
+        # not assert timings. -benchtime without -bench is inert.
+        run: go test -count=1 -bench=. -benchtime=1x ./...
 
       - name: Build CLI for terminal tests
         id: chat
