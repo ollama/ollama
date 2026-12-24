@@ -50,10 +50,12 @@ export function toggleSide() {
   togglePanel();
 }
 
-// hasPlaces says there's something to say of where a chat works: its
-// folder, the branch it's on, or files it changed.
+// hasPlaces says there's something to say of where a chat works: a folder
+// picked for it, the branch it's on, or files it changed.
 export const hasPlaces = (chat: Summary) =>
-  !!chat.folder || !!chat.branch || !!chat.changed;
+  (!!chat.folder && chat.folder !== get().app?.folder) ||
+  !!chat.branch ||
+  !!chat.changed;
 
 // Environment is where the chat works, in a card at the window's top right
 // while the panel's away. Its corner's button closes it, and opens it again
@@ -87,7 +89,7 @@ export function Environment() {
         />
       </div>
       <div
-        className={`float invisible absolute top-0 right-0 w-[228px] scale-90 rounded-[18px] py-0.5 pr-10 pl-2 text-[13px] opacity-0 ${moves} in-[[data-roomy]]:visible in-[[data-roomy]]:scale-100 in-[[data-roomy]]:opacity-100 in-[[data-roomy]]:duration-300 in-[[data-roomy]]:ease-arrive`}
+        className={`float invisible absolute top-0 right-0 w-[228px] scale-90 rounded-[18px] p-1 text-[13px] [&>button:first-of-type]:w-[calc(100%-36px)] opacity-0 ${moves} in-[[data-roomy]]:visible in-[[data-roomy]]:scale-100 in-[[data-roomy]]:opacity-100 in-[[data-roomy]]:duration-300 in-[[data-roomy]]:ease-arrive`}
       >
         <Places chat={chat} />
       </div>
@@ -183,7 +185,7 @@ function Place({
       title={title}
       disabled={!onClick}
       onClick={onClick}
-      className="flex h-8 w-full min-w-0 items-center gap-2.5 rounded-[12px] px-2.5 text-left hover:enabled:bg-hover disabled:opacity-100"
+      className="flex h-7 w-full min-w-0 items-center gap-2.5 rounded-[14px] px-3.5 text-left hover:enabled:bg-hover disabled:opacity-100"
     >
       <span className="grid w-4 shrink-0 place-items-center text-muted">
         <Icon name={icon} size={13} />
