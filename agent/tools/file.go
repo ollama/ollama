@@ -67,7 +67,7 @@ func (r *Read) Name() string {
 }
 
 func (r *Read) Description() string {
-	return "Use read for file contents and directory listings, including command logs. Prefer read over " + shellToolName() + ". Use . for the working directory. Follow continuation hints for more. Supports PNG, JPEG and WebP images."
+	return "Read a project file, list a directory (use . for the working directory), or read a session command log. Follow the continuation hint for long reads. Supports PNG, JPEG and WebP images."
 }
 
 func (r *Read) Schema() api.ToolFunction {

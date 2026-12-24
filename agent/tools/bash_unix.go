@@ -18,7 +18,7 @@ func shellToolName() string {
 }
 
 func shellToolDescription() string {
-	return "Run a bash command when read, edit, and write cannot do the job. Every command requires approval."
+	return "Execute a bash command on the system. Use this to inspect files, run tests, and perform development tasks."
 }
 
 func shellCommandDescription() string {
