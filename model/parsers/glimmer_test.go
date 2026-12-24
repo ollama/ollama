@@ -221,30 +221,6 @@ func TestGlimmerParserWithoutToolsOrThinking(t *testing.T) {
 	}
 }
 
-func TestGlimmerParserQuotedEndTag(t *testing.T) {
-	var p GlimmerParser
-	p.Init(glimmerTools(t, glimmerEdit), nil, nil)
-	text := "<|eom|>" + strings.Repeat(" ", 4096)
-	input := glimmerCall("edit", "old", text)
-	end := strings.Index(input, glimmerParamClose)
-	for i := 0; i < end; i += 4 {
-		if _, _, _, err := p.Add(input[i:min(i+4, end)], false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if pending := p.buf.Len() - p.pos; pending != 0 {
-		t.Fatalf("%d bytes left to rescan before the parameter closes", pending)
-	}
-
-	_, _, calls, err := p.Add(input[end:], true)
-	if err != nil || len(calls) != 1 {
-		t.Fatalf("got %d calls, error %v", len(calls), err)
-	}
-	if old, _ := calls[0].Function.Arguments.Get("old"); old != text {
-		t.Error("quoted end tag and trailing spaces were not preserved")
-	}
-}
-
 func TestGlimmerParserValues(t *testing.T) {
 	tools := glimmerTools(t, `{"function":{"name":"run","parameters":{
 		"type":"object",
@@ -310,7 +286,7 @@ func TestGlimmerParserValues(t *testing.T) {
 // A call's cost must not grow with the square of its length.
 func TestGlimmerParserLongCall(t *testing.T) {
 	tools := glimmerTools(t, glimmerEdit)
-	for _, line := range []string{"if a < b {\n", "<|eom|>\n", glimmerBlock("read", "path", "a") + glimmerNext + " to=user<|message|>Hi\n", "</atem:parameter>\n"} {
+	for _, line := range []string{"if a < b {\n", "<|eom|>\n", glimmerBlock("read", "path", "a") + glimmerNext + " to=user<|message|>Hi\n", "</atem:parameter>\n", "<|eom|>" + strings.Repeat(" ", 1<<19)} {
 		text := strings.Repeat(line, 1<<20/len(line))
 		input := glimmerCall("edit", "old", text)
 		var chunks []string
@@ -319,10 +295,10 @@ func TestGlimmerParserLongCall(t *testing.T) {
 		}
 		start := time.Now()
 		if got := parseGlimmer(tools, nil, append(chunks, input)...); len(got.calls) != 1 || got.calls[0] != glimmerJSON("edit", "old", text) {
-			t.Errorf("%q: wrong call, error %q", line, got.err)
+			t.Errorf("%.40q: wrong call, error %q", line, got.err)
 		}
 		if d := time.Since(start); d > 5*time.Second {
-			t.Errorf("%q: took %v", line, d)
+			t.Errorf("%.40q: took %v", line, d)
 		}
 	}
 }
