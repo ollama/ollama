@@ -3,13 +3,18 @@
 package ui
 
 import (
+	"context"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/agent/tools"
 )
 
 // TestLooksOnly checks the commands that run without asking are the ones
@@ -30,7 +35,7 @@ func TestLooksOnly(t *testing.T) {
 		"ls", "ls -la", "pwd", "cat a.txt", "head -n 5 a.txt", "wc -l a.txt", "rg TODO", "rg -n 'func main'",
 		`find . -name "*.go"`, "git status", "git diff --stat", "git log -3", "git show HEAD",
 	} {
-		if !looksOnly(command, folder) {
+		if _, ok := looking(t.Context(), command, folder); !ok {
 			t.Errorf("%q asks", command)
 		}
 	}
@@ -38,14 +43,39 @@ func TestLooksOnly(t *testing.T) {
 		"cat .env", "cat out", "cat /etc/passwd", "cat ../x", "ls ~", "rg --hidden x", "rg -uu x", "rg --pre=sh x",
 		"find . -delete", "find . -exec rm {} ;", "find -L .", "git push", "git -c x=y status", "git diff --output=x",
 		"echo hi > a.txt", "ls | sh", "cat $(x)", "rm a.txt", "cat *", "ls; rm a.txt", "npm test", "/bin/ls",
-		"cat 'a.txt", "",
+		"cat 'a.txt", "", "git log --outpu=x", "git diff --ext-d", "git show HEAD:.env", "git log --show-signature",
+		"rg --no-ignore-vcs x", "rg --hostname-bin id x", "rg -f .env x", "cat later.txt",
 	} {
-		if looksOnly(command, folder) {
+		if _, ok := looking(t.Context(), command, folder); ok {
 			t.Errorf("%q doesn't ask", command)
 		}
 	}
-	if looksOnly("ls", home) {
+	if _, ok := looking(t.Context(), "ls", home); ok {
 		t.Error("looking around the home folder doesn't ask")
+	}
+}
+
+// TestLookingSkipsSecrets checks rg leaves out the folder's secrets, though it's
+// told to look in hidden files by a glob.
+func TestLookingSkipsSecrets(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil || runtime.GOOS == "windows" {
+		t.Skip("rg isn't here")
+	}
+	folder := t.TempDir()
+	for _, name := range []string{"a.txt", ".env", "server.key", ".ssh/config"} {
+		os.MkdirAll(filepath.Dir(filepath.Join(folder, name)), 0o755)
+		put(t, filepath.Join(folder, name), "SECRET\n")
+	}
+	for _, command := range []string{"rg SECRET", "rg SECRET -g '*'", "rg SECRET --glob=.env", "rg -g '.en?' -g '*.txt' -- SECRET", "rg -g '**/config' SECRET -g a.txt"} {
+		run, ok := looking(t.Context(), command, folder)
+		if !ok {
+			t.Errorf("%q asks", command)
+			continue
+		}
+		r, _ := (&tools.Bash{}).Execute(context.Background(), agent.ToolContext{WorkingDir: folder}, map[string]any{"command": run})
+		if strings.Contains(strings.ReplaceAll(r.Content, "a.txt:SECRET\n", ""), "SECRET") {
+			t.Errorf("%q found %q", command, r.Content)
+		}
 	}
 }
 

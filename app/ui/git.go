@@ -65,13 +65,66 @@ func repoOf(dir string) string {
 // read.
 func inRepo(dir string) bool { return repoOf(dir) != "" && gitPath() != "" }
 
+// A repository's own settings can name programs for git to run, even to say
+// what's changed: to watch its files, to filter them, to check who signed a
+// commit, or to fetch what's missing. One that came from somebody else would
+// run theirs, and nobody has asked for that. So when git runs without the
+// person having said so, gitEnv and gitSettings turn those off, and it's told
+// which files are the repository's, as that's a setting too. The person's own
+// settings, outside the repository, stay.
+
+var gitEnv = []string{"GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none"}
+
+// gitSettings are the settings to run git with in a folder.
+func gitSettings(ctx context.Context, dir string) ([]string, error) {
+	settings := []string{
+		"core.fsmonitor=false", "core.hooksPath=" + os.DevNull, "safe.bareRepository=explicit",
+		"log.showSignature=false",
+	}
+	// The rest go by names the repository chose, so it's asked for them.
+	cmd := exec.CommandContext(ctx, gitPath(), "-C", dir, "config", "--show-scope", "--null", "--name-only", "--get-regexp", `^(filter|gpg)\.`)
+	cmd.Env = append(os.Environ(), gitEnv...)
+	quiet(cmd)
+	var out, said bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &said
+	// It fails, saying nothing, when there are none.
+	if err := cmd.Run(); err != nil && (said.Len() > 0 || ctx.Err() != nil) {
+		return nil, cmp.Or(ctx.Err(), errors.New(strings.TrimSpace(said.String())))
+	}
+	fields := strings.Split(out.String(), "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		scope, key := fields[i], fields[i+1]
+		if scope != "local" && scope != "worktree" {
+			continue
+		}
+		at := strings.LastIndexByte(key, '.')
+		switch name := key[:at]; {
+		case strings.HasPrefix(key, "filter."):
+			// One with neither leaves files as they are.
+			settings = append(settings, name+".process=", name+".clean=", name+".smudge=", name+".required=false")
+		case key[at+1:] == "program", key[at+1:] == "defaultkeycommand":
+			settings = append(settings, key+"=false")
+		}
+	}
+	return settings, nil
+}
+
 // git runs git in a folder, and returns what it printed. Its error is
 // what git said went wrong.
 func git(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, gitPath(), append([]string{
-		"-C", dir, "-c", "core.quotepath=off", "-c", "color.ui=false", "-c", "core.bigFileThreshold=1m",
-	}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	settings, err := gitSettings(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	all := []string{"-C", dir}
+	if repo := repoOf(dir); repo != "" && args[0] != "worktree" {
+		all = append(all, "--work-tree="+repo)
+	}
+	for _, s := range append(settings, "core.quotepath=off", "color.ui=false", "core.bigFileThreshold=1m") {
+		all = append(all, "-c", s)
+	}
+	cmd := exec.CommandContext(ctx, gitPath(), append(all, args...)...)
+	cmd.Env = append(os.Environ(), gitEnv...)
 	quiet(cmd)
 	var out, said bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &said
@@ -105,7 +158,7 @@ func uncommitted(ctx context.Context, folder string, patches bool) ([]Changed, i
 			}
 		}
 	}
-	cmd := []string{"diff", base, "--relative", "--no-renames", "--no-ext-diff", "--no-textconv"}
+	cmd := []string{"diff", base, "--relative", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"}
 	stat, err := git(ctx, folder, append(cmd, "--numstat", "-z", "--")...)
 	if err != nil {
 		return nil, 0, err

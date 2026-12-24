@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,6 +75,11 @@ func (c *commandTool) Execute(ctx context.Context, tc agent.ToolContext, args ma
 		defer cs.mu.Unlock()
 		cs.output(v, block, text)
 	}
+	// One that ran without asking runs as one that can only look.
+	if look, ok := looking(run, command, tc.WorkingDir); ok {
+		args = maps.Clone(args)
+		args["command"] = look
+	}
 	go func() {
 		defer close(j.ended)
 		r, err := c.Bash.Execute(run, tc, args)
@@ -130,7 +136,8 @@ func (c *commandTool) Execute(ctx context.Context, tc agent.ToolContext, args ma
 // chat's folder.
 func (c *commandTool) RequiresApproval(args map[string]any, folder string) bool {
 	command, _ := args["command"].(string)
-	return !looksOnly(command, folder)
+	_, ok := looking(context.Background(), command, folder)
+	return !ok
 }
 
 // finished tells of a command that ended in the background: where it shows in
@@ -261,56 +268,123 @@ var lookers = map[string][]string{
 	"ls": nil, "pwd": nil, "cat": nil, "head": nil, "tail": nil, "wc": nil,
 	"find": {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls", "-L", "-follow"},
 	// rg skips hidden and ignored files, unless it's told not to.
-	"rg": {"--pre", "--hidden", "--no-ignore", "--follow", "--search-zip", "--unrestricted", "-u", "-L", "-z", "-."},
+	"rg": {"--pre", "--hostname-bin", "--hidden", "--follow", "--search-zip", "--unrestricted", "--file", "-u", "-L", "-z", "-.", "-f"},
 }
 
-// gitLookers are the git commands that only look.
-var gitLookers = []string{"status", "diff", "log", "show"}
+// gitLookers are the git commands that only look, and what each needs so that
+// a repository can't have it run a program.
+var gitLookers = map[string][]string{
+	"status": {"--ignore-submodules=dirty"},
+	"diff":   {"--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"},
+	"log":    {"--no-ext-diff", "--no-textconv"},
+	"show":   {"--no-ext-diff", "--no-textconv"},
+}
 
-// looksOnly says a command only looks around a folder. A command for a
-// shell to work out, with variables, pipes, globs and the like, doesn't.
-func looksOnly(command, folder string) bool {
+var gitBanned = []string{"--output", "--ext-diff", "--textconv", "--show-signature", "--submodule", "--recurse-submodules"}
+
+// looking is what to run in place of a command that only looks around a folder.
+// It isn't ok if the command may do more. One for a shell to work out, with
+// variables, pipes, globs and the like, may.
+func looking(ctx context.Context, command, folder string) (run string, ok bool) {
 	if runtime.GOOS == "windows" || folder == "" {
-		return false
+		return "", false
 	}
 	// In the home folder, or one it's in, looking around is reading
 	// everything.
 	if home, _ := os.UserHomeDir(); home != "" {
 		if rel, err := filepath.Rel(folder, home); err == nil && filepath.IsLocal(rel) || rel == "." {
-			return false
+			return "", false
 		}
 	}
 	words, ok := shellWords(command)
 	if !ok || len(words) == 0 {
-		return false
+		return "", false
 	}
 	name, args := words[0], words[1:]
 	banned, known := lookers[name]
 	if name == "git" {
-		if len(args) == 0 || !slices.Contains(gitLookers, args[0]) {
-			return false
+		if len(args) == 0 {
+			return "", false
 		}
-		banned, known, args = []string{"--output", "--ext-diff", "--textconv"}, true, args[1:]
+		_, known = gitLookers[args[0]]
+		banned, args = gitBanned, args[1:]
 	}
 	if !known {
-		return false
+		return "", false
 	}
 	for _, a := range args {
 		if strings.HasPrefix(a, "/") || strings.Contains(a, "..") || strings.Contains(a, "=/") {
-			return false
+			return "", false
 		}
 		if strings.HasPrefix(a, "-") {
-			if strings.Contains(a, "/") || slices.ContainsFunc(banned, func(b string) bool { return flagIs(a, b) }) {
-				return false
+			if strings.Contains(a, "/") || slices.ContainsFunc(banned, func(b string) bool { return flagIs(a, b) }) ||
+				// It goes by the start of a flag too, if only one starts so.
+				name == "git" && slices.ContainsFunc(banned, func(b string) bool { return startsFlag(a, b) }) ||
+				name == "rg" && strings.HasPrefix(a, "--no-ignore") {
+				return "", false
 			}
 			continue
 		}
-		// What it names in the folder is read as the read tool reads it.
-		if _, err := os.Lstat(filepath.Join(folder, a)); err == nil && (&tools.Read{}).RequiresApproval(map[string]any{"path": a}, folder) {
-			return false
+		// What it names in the folder is read as the read tool reads it, and in
+		// a commit, as one of the same name in the folder.
+		if _, in, ok := strings.Cut(a, ":"); ok && name == "git" && private(in) {
+			return "", false
+		}
+		_, err := os.Lstat(filepath.Join(folder, a))
+		if err == nil && (&tools.Read{}).RequiresApproval(map[string]any{"path": a}, folder) {
+			return "", false
+		}
+		// What isn't there now may be by the time it runs.
+		if err != nil && slices.Contains([]string{"cat", "head", "tail", "wc"}, name) && strings.Trim(a, "0123456789") != "" {
+			return "", false
 		}
 	}
-	return true
+
+	var b strings.Builder
+	switch name {
+	case "git":
+		if gitPath() == "" {
+			return "", false
+		}
+		settings, err := gitSettings(ctx, folder)
+		if err != nil {
+			return "", false
+		}
+		b.WriteString(strings.Join(gitEnv, " ") + " " + quoted(gitPath()))
+		if repo := repoOf(folder); repo != "" {
+			b.WriteString(" " + quoted("--work-tree="+repo))
+		}
+		for _, s := range settings {
+			b.WriteString(" -c " + quoted(s))
+		}
+		words = slices.Concat(words[1:2], gitLookers[words[1]], args)
+	case "rg":
+		// Its secrets are left out, whatever it's told to look in.
+		var skip []string
+		for _, n := range privateNames {
+			skip = append(skip, "--iglob=!"+n)
+		}
+		for _, n := range privateFolders {
+			skip = append(skip, "--iglob=!"+n+"/**")
+		}
+		b.WriteString("rg")
+		end := slices.Index(args, "--")
+		if end < 0 {
+			end = len(args)
+		}
+		words = slices.Concat(args[:end], skip, args[end:])
+	default:
+		return command, true
+	}
+	for _, w := range words {
+		b.WriteString(" " + quoted(w))
+	}
+	return b.String(), true
+}
+
+// quoted is a word a shell takes just as it is.
+func quoted(word string) string {
+	return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
 }
 
 // flagIs says an argument is a flag: the same, a long one with its value,
@@ -323,6 +397,12 @@ func flagIs(arg, flag string) bool {
 		return strings.ContainsRune(arg[1:], rune(flag[1]))
 	}
 	return false
+}
+
+// startsFlag says an argument is the start of a long flag.
+func startsFlag(arg, flag string) bool {
+	arg, _, _ = strings.Cut(arg, "=")
+	return len(arg) > 2 && strings.HasPrefix(flag, arg)
 }
 
 // shellWords splits a command into its words as a shell would, if it's
