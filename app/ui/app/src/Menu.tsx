@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
+import { Drawn } from "./icons";
 import { Icon } from "./ui";
 
 // Menus are a white panel with soft rounded corners and a
@@ -93,15 +94,6 @@ export function Rule() {
   return <div className="mx-2.5 my-1 h-px shrink-0 bg-line" />;
 }
 
-// Label is a quiet heading over some rows.
-export function Label({ children }: { children: ReactNode }) {
-  return (
-    <div className="px-2.5 pt-1.5 pb-0.5 text-[12.5px] text-muted">
-      {children}
-    </div>
-  );
-}
-
 // Row is one row of a menu. A row with a submenu is open while its submenu
 // shows, by it. In a menu the keyboard goes through too, one row at a time is
 // selected, rather than the one under the pointer.
@@ -139,14 +131,10 @@ export function Row({
   // children go at the end, such as a switch.
   children?: ReactNode;
 }) {
-  const look = `flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-[5px] text-left text-[14px] leading-5 whitespace-nowrap ${danger ? "text-red" : "text-ink"} ${(onClick || href) && selected === undefined ? "hover:bg-hover dark:hover:bg-active" : ""} ${open || selected ? "bg-hover dark:bg-active" : ""}`;
+  const look = `flex w-full items-center gap-2.5 rounded-[10px] py-1 pr-2.5 ${icon ? "pl-2" : "pl-2.5"} text-left text-[14px] leading-5 whitespace-nowrap ${danger ? "text-red" : "text-ink"} ${(onClick || href) && selected === undefined ? "hover:bg-hover dark:hover:bg-active" : ""} ${open || selected ? "bg-hover dark:bg-active" : ""}`;
   const inner = (
     <>
-      {icon && (
-        <span className="grid w-4 shrink-0 place-items-center text-text2">
-          <Icon name={icon} size={14} />
-        </span>
-      )}
+      {icon && <Drawn name={icon} />}
       <span className="flex min-w-0 flex-col gap-px">
         <span className="flex items-center gap-2">
           <span className="truncate">{label}</span>

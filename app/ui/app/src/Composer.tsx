@@ -331,11 +331,11 @@ export function Composer({
           </div>
         </div>
         <div className="@container/row flex w-full max-w-[712px] items-center gap-0.5 px-2 pt-1.5">
+          {works && <ModeMenu />}
           {works && <FolderButton />}
           <span className="flex-1" />
           <RunsOn />
           <ModelMenu />
-          {works && <ModeMenu />}
           <ContextMenu />
         </div>
         {centered && <Newer under />}

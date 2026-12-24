@@ -35,11 +35,13 @@ export type State = {
   chats: Summary[];
   // open is the chat on screen, current to open.seq.
   open: Snapshot | null;
-  page: "chat" | "apps" | "settings";
+  page: "chat" | "settings" | "models" | "apps";
   // sidebar says the sidebar is open, and sidebarWidth how wide the person
   // dragged it.
   sidebar: boolean;
   sidebarWidth: number;
+  // full says the window fills the screen, without its buttons.
+  full: boolean;
   // environment says the card of where a chat works is open, at the right.
   // It starts closed, and stays as the person leaves it.
   environment: boolean;
@@ -54,6 +56,8 @@ export type State = {
   trail: string[];
   at: number;
   pulls: Record<string, Pull>;
+  // removing are models being taken off this computer, while it can be undone.
+  removing: string[];
   // toast is a short message at the bottom of the window.
   toast: string;
   // undo undoes what the toast says was done, while it offers to.
@@ -110,6 +114,7 @@ let state: State = {
   sidebar: localStorage.getItem(sidebarKey) !== "closed",
   sidebarWidth:
     Number(localStorage.getItem(sidebarWidthKey)) || sidebarSize.usual,
+  full: false,
   environment: localStorage.getItem(environmentKey) === "yes",
   search: null,
   said: {},
@@ -117,6 +122,7 @@ let state: State = {
   trail: [],
   at: -1,
   pulls: {},
+  removing: [],
   toast: "",
   undo: null,
   seen: JSON.parse(seenBefore || "{}"),
@@ -230,6 +236,7 @@ function apply(e: Event) {
       set({ pulls: { ...state.pulls, [e.model]: pull } });
       if (pull.done) {
         refresh("models").catch(() => {});
+        refresh("here").catch(() => {});
         // The message that waited for the model goes.
         const ask = state.ask;
         if (ask?.download && ask.model === e.model && !pull.error) release(ask);
@@ -246,6 +253,8 @@ function apply(e: Event) {
       if (e.name === "changes") togglePanel();
       if (e.name === "keys") showKeys(!state.keys);
       return;
+    case "window.full":
+      return set({ full: e.on });
   }
 }
 
@@ -353,6 +362,7 @@ export async function boot() {
 const loaders = {
   ollama: () => call<Ollama>("ollama.get"),
   models: () => call<Models>("model.list"),
+  here: () => call<Model[]>("model.here"),
   apps: () => call<AppList>("apps.list"),
   claude: () => call<Claude>("apps.state", { app: "claude", catalog: true }),
   chatgpt: () => call<ChatGPT>("apps.state", { app: "chatgpt", catalog: true }),
@@ -360,6 +370,7 @@ const loaders = {
 type Kept = {
   ollama: Ollama;
   models: Models;
+  here: Model[];
   apps: AppList;
   claude: Claude;
   chatgpt: ChatGPT;
@@ -562,8 +573,8 @@ const missing = (m: Model) => !m.cloud && !m.installed;
 
 // send sends a message in the chat open, and says whether it went. Signed
 // out, a message for a model in Ollama Cloud waits in the chat for the
-// person to sign in, and one for a model that isn't here waits for it to
-// download.
+// person to sign in, and one for a model that isn't here has it download, and
+// waits for that.
 export async function send(
   text: string,
   title?: string,
@@ -573,6 +584,8 @@ export async function send(
   if (!id || (!text.trim() && !files.length)) return false;
   const model = state.app?.prefs.model ?? "";
   if (kept.models?.models.some((m) => m.name === model && missing(m))) {
+    const now = state.pulls[model];
+    if (!now || now.done) pull(model);
     set({ ask: { chat: id, model, text, title, files, download: true } });
     return true;
   }
@@ -839,6 +852,39 @@ export async function setPrefs(prefs: Partial<Prefs>): Promise<boolean> {
   }
 }
 
+// removeModel takes a model off this computer, once there's been time to undo it. If
+// it's the one in use, another here takes its place.
+export function removeModel(m: Model) {
+  const back = (gone: boolean) =>
+    set({
+      removing: gone
+        ? [...state.removing, m.name]
+        : state.removing.filter((n) => n !== m.name),
+    });
+  back(true);
+  const timer = setTimeout(async () => {
+    try {
+      const names = [m.name, ...(m.also ?? [])];
+      for (const model of names) await call("model.delete", { model });
+      const next = kept.here?.find((o) => o.name !== m.name && listedHere(o));
+      if (names.includes(state.app?.prefs.model ?? "") && next)
+        await setPrefs({ model: next.name, effort: "" });
+    } catch (err) {
+      toast(err);
+    }
+    await Promise.allSettled([refresh("here"), refresh("models")]);
+    back(false);
+  }, 7000);
+  toast(`Removed ${m.name}`, async () => {
+    clearTimeout(timer);
+    back(false);
+  });
+}
+
+// listedHere says a model here can chat, as those listed to pick from can.
+const listedHere = (m: Model) =>
+  !!kept.models?.models.some((o) => o.name === m.name && o.installed);
+
 export function pull(model: string) {
   set({ pulls: { ...state.pulls, [model]: { model, completed: 0 } } });
   call("model.pull", { model }).catch(toast);
@@ -877,9 +923,11 @@ export function useDownload(m?: Model): string {
   return gigabytes(downloads.get(name));
 }
 
-// gigabytes is a size as people say it: "0.5 GB" or "18 GB".
-export const gigabytes = (n = 0) =>
-  n ? `${(n / 1e9).toFixed(n < 1e10 ? 1 : 0)} GB` : "";
+// gigabytes is a size as people say it: "523 MB", "6.6 GB" or "18 GB".
+export const gigabytes = (n = 0) => {
+  if (n < 1e9) return n ? `${Math.max(1, Math.round(n / 1e6))} MB` : "";
+  return `${(n / 1e9).toFixed(n < 1e10 ? 1 : 0)} GB`;
+};
 
 // sendAsked sends the message held back to Ollama Cloud, once the person's
 // signed in.
@@ -929,10 +977,11 @@ export function takeDraft() {
   set({ draft: null });
 }
 
-// show shows a page: the chat, one chat, a new one, an incognito one, Apps
-// or Settings.
+// show shows a page: the chat, one chat, a new one, an incognito one, Settings,
+// Models or Apps.
 export function show(page: Page) {
-  if (page === "apps" || page === "settings") return set({ page });
+  if (page === "settings" || page === "models" || page === "apps")
+    return set({ page });
   set({ page: "chat" });
   if (page.startsWith("chat/")) return void openChat(page.slice(5));
   if (page === "incognito") newIncognito();

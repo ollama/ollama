@@ -1,11 +1,8 @@
 package catalog
 
 import (
-	"strings"
 	"syscall"
 	"unsafe"
-
-	"golang.org/x/sys/windows/registry"
 )
 
 var globalMemoryStatusEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GlobalMemoryStatusEx")
@@ -25,15 +22,4 @@ func Memory() uint64 {
 		return 0
 	}
 	return status.total
-}
-
-// Machine names this computer's processor.
-func Machine() string {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `HARDWARE\DESCRIPTION\System\CentralProcessor\0`, registry.QUERY_VALUE)
-	if err != nil {
-		return ""
-	}
-	defer k.Close()
-	name, _, _ := k.GetStringValue("ProcessorNameString")
-	return strings.TrimSpace(name)
 }

@@ -52,10 +52,8 @@ type conversation struct {
 	news, heard []string
 	// used is how much of the model's window the conversation takes, in
 	// tokens, or 0 if that isn't known, and system and tools how much of it
-	// Ollama's instructions and tools do. speed is how many tokens a second
-	// the model wrote in its last reply.
+	// Ollama's instructions and tools do.
 	used, window, system, tools int
-	speed                       float64
 	// outputs are what commands printed that was too long for the model,
 	// which can read more of it.
 	outputs tools.ShellOutputs
@@ -1153,9 +1151,6 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 	case *agent.MetricsEvent:
 		if m := p.Metrics; m != nil {
 			v.used = m.PromptEvalCount + m.EvalCount
-			if m.EvalDuration > 0 {
-				v.speed = float64(m.EvalCount) / m.EvalDuration.Seconds()
-			}
 			cs.changed(v)
 		}
 	case *agent.CompactionStarted:

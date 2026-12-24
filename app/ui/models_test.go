@@ -3,12 +3,15 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/app/catalog"
 )
 
 // A model that isn't listed is found by its whole name, to download and in the
@@ -161,5 +164,38 @@ func TestCleanName(t *testing.T) {
 		if got := cleanName(in); got != want {
 			t.Errorf("cleanName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// The Models page has each model downloaded here once, also ones that can't
+// chat, and can remove them.
+func TestModelsHere(t *testing.T) {
+	deleted := make(chan string, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			fmt.Fprint(w, `{"models":[{"name":"small:latest","size":2000,"digest":"a"},{"name":"embed:latest","size":3000,"digest":"b","capabilities":["embedding"]},{"name":"small:4b","size":2000,"digest":"a"},{"name":"big:cloud","remote_host":"https://ollama.com","size":5,"digest":"c"}]}`)
+		case "/api/delete":
+			var req struct{ Model string }
+			json.NewDecoder(r.Body).Decode(&req)
+			deleted <- req.Model
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	var got []string
+	for _, m := range handle[[]catalog.Model](t, s, "model.here", nil) {
+		got = append(got, fmt.Sprintf("%s %d %v", m.Name, m.Size, m.Also))
+	}
+	if want := "embed 3000 [], small:4b 2000 [small]"; strings.Join(got, ", ") != want {
+		t.Errorf("here = %v, want %s", got, want)
+	}
+	handle[any](t, s, "model.delete", map[string]string{"model": "small"})
+	if name := <-deleted; name != "small" {
+		t.Errorf("deleted %q", name)
 	}
 }

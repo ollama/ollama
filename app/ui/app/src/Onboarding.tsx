@@ -1,5 +1,4 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { DesktopApps } from "./Apps";
 import { call, computer } from "./bridge";
 import {
   refreshAccount,
@@ -13,8 +12,8 @@ import {
 import { Icon, Mark, Pill, modelName } from "./ui";
 
 // Onboarding is the first run, over the whole window, in three steps: what
-// Ollama is, Ollama's cloud if the person wants it, and getting started
-// with the model picked for this computer and, on a Mac, their apps.
+// Ollama is, Ollama's cloud if the person wants it, and the model picked for
+// this computer, which downloads with their first message.
 export function Onboarding() {
   const app = useStore((s) => s.app);
   const account = useStore((s) => s.account);
@@ -90,9 +89,9 @@ export function Onboarding() {
               Add Ollama's cloud
             </h1>
             <p className="text-[15px] leading-normal text-text2">
-              Larger models that don't fit on this {computer}, and web search.
-              An account is free to start, and Ollama never keeps or trains on
-              your messages. It's optional.
+              Run models too large for this {computer}, and search the web. An
+              account is free, and cloud models use credits or a paid plan.
+              Ollama never keeps or trains on your messages.
             </p>
             {account?.signedIn && (
               <p className="flex items-center gap-2 text-[14px] text-ink">
@@ -130,16 +129,6 @@ export function Onboarding() {
                 `The ${download} download starts with your first message. `}
               You can change the model any time below the message box.
             </p>
-            {app.host.apps && (
-              <>
-                <div className="mt-3 text-[13px] text-muted">
-                  Use Ollama in your apps too, now or later from Apps.
-                </div>
-                <div className="flex flex-col gap-2.5">
-                  <DesktopApps />
-                </div>
-              </>
-            )}
             <Buttons>
               <Pill onClick={back}>Back</Pill>
               <span className="flex-1" />

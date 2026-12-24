@@ -15,7 +15,8 @@ import {
   autoWorks,
 } from "./store";
 import type { Ollama } from "./types";
-import { Avatar, Icon, Page, Pill, Switch } from "./ui";
+import { Avatar, Page, Pill, Switch } from "./ui";
+import { Drawn } from "./icons";
 
 // lengths are the context lengths to choose from. 0 is the server's own, by
 // how much memory the computer has.
@@ -364,9 +365,8 @@ function Row({
 }) {
   return (
     <div className="flex items-start gap-3">
-      {/* Icons are as wide as they're drawn, so a column keeps the text even. */}
-      <span className="mt-1 grid h-4 w-5 shrink-0 place-items-center text-ink">
-        <Icon name={icon} size={16} />
+      <span className="mt-0.5">
+        <Drawn name={icon} />
       </span>
       <div className="min-w-0 flex-1">
         <div className="text-[14px]/6 font-medium">{label}</div>

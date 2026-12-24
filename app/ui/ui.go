@@ -324,6 +324,10 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return nil, s.Host.Update()
 	case "model.list":
 		return s.models(ctx)
+	case "model.here":
+		return s.modelsHere(ctx)
+	case "model.delete":
+		return nil, s.Client.Delete(ctx, &api.DeleteRequest{Model: a.Model})
 	case "model.find":
 		return s.lookUp(ctx, a.Text)
 	case "model.efforts":
@@ -591,8 +595,6 @@ type State struct {
 	Host       Can    `json:"host"`
 	// Update says an update is ready to install.
 	Update bool `json:"update"`
-	// Here says models that aren't in the cloud run on this computer.
-	Here bool `json:"here"`
 }
 
 type User struct {
@@ -626,7 +628,6 @@ func (s *Server) state(ctx context.Context) State {
 		Page:       page,
 		Host:       Can{Folders: s.Host.PickFolder != nil, Files: s.Host.PickFiles != nil, Apps: s.Host.Apps != nil, Updates: s.Host.AutoUpdate != nil, Reveal: s.Host.Reveal != nil},
 		Update:     s.update,
-		Here:       here(),
 	}
 }
 
@@ -658,6 +659,8 @@ func (s *Server) pull(name string) {
 	if going {
 		return
 	}
+	// Its parts are named only as they begin, so all of it is asked for first.
+	size := downloadSize(name)
 	done := map[string]int64{}
 	total := map[string]int64{}
 	err := s.Client.Pull(context.Background(), &api.PullRequest{Model: name}, func(p api.ProgressResponse) error {
@@ -668,6 +671,7 @@ func (s *Server) pull(name string) {
 		for d := range total {
 			c, t = c+done[d], t+total[d]
 		}
+		t = max(t, size)
 		s.mu.Lock()
 		s.pulling[name] = t
 		s.mu.Unlock()

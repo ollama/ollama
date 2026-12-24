@@ -6,9 +6,10 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { call, computer, windows } from "./bridge";
+import { call, windows } from "./bridge";
 import { flushSync } from "react-dom";
-import { Label, Layer, Panel, Row, Rule, keepInView, panel } from "./Menu";
+import { Drawn } from "./icons";
+import { Layer, Panel, Row, Rule, keepInView, panel } from "./Menu";
 import { Letters, matched, plain } from "./match";
 import { useGlide } from "./motion";
 import {
@@ -45,7 +46,7 @@ import {
 
 // look is a picker's button.
 const look = (open: boolean) =>
-  `inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2.5 text-[13.5px] whitespace-nowrap text-ink transition-colors ${open ? "bg-active" : "hover:bg-hover"}`;
+  `inline-flex h-7 items-center rounded-[8px] px-2.5 text-[13.5px] whitespace-nowrap text-ink transition-colors ${open ? "bg-active" : "hover:bg-hover"}`;
 
 // efforts are what each model said last, so what shows them opens whole.
 const efforts = new Map<string, Efforts>();
@@ -80,10 +81,11 @@ export function useEfforts(): { levels: string[]; level: string } {
 export function useModels(): Model[] {
   const [o] = useKept("ollama");
   const [list] = useKept("models");
+  const gone = useStore((s) => s.removing);
   const all = list?.models ?? [];
   return byPower(
     all
-      .filter((m) => o?.cloud !== false || !m.cloud)
+      .filter((m) => (o?.cloud !== false || !m.cloud) && !gone.includes(m.name))
       .map((m) =>
         m.cloud && all.some((o) => o.name === m.label)
           ? { ...m, label: m.name }
@@ -95,15 +97,12 @@ export function useModels(): Model[] {
 // shortlist is how many models the model menu offers first.
 const shortlist = 4;
 
-// RunsOn says where the model in use runs, beside it: on this computer, or in
-// blue, in the cloud. It says nothing when Ollama is on some other computer.
-// Until the model's here, it says how far it's downloaded.
+// RunsOn says, beside the model in use, that it runs in the cloud, in blue, or
+// how far it's downloaded. One here needs nothing said.
 export function RunsOn() {
   const model = useStore((s) => s.app?.prefs.model);
-  const here = useStore((s) => s.app?.here);
   const pull = useStore((s) => s.pulls[model ?? ""]);
   const [list] = useKept("models");
-  const cloud = isCloud(model);
   if (
     pull &&
     !pull.done &&
@@ -115,12 +114,10 @@ export function RunsOn() {
       </span>
     );
   }
-  if (!model || (!cloud && !here)) return null;
+  if (!isCloud(model)) return null;
   return (
-    <span
-      className={`shrink-0 px-1 text-[13px] whitespace-nowrap ${cloud ? "text-blue" : "text-muted"}`}
-    >
-      {cloud ? "Cloud" : `On this ${computer}`}
+    <span className="shrink-0 px-1 text-[13px] whitespace-nowrap text-blue">
+      Cloud
     </span>
   );
 }
@@ -318,6 +315,38 @@ export function ModelMenu() {
   );
 }
 
+// useLookUp asks ollama.com for a model by its whole name as it's typed, and is
+// whether there's enough to ask, and what it said.
+export function useLookUp(query: string) {
+  const [asked, setAsked] = useState<{
+    q: string;
+    models: Model[];
+    failed?: string;
+  }>();
+  const q = query.trim();
+  const asks = plain(q).length > 1;
+  useEffect(() => {
+    if (!asks) return;
+    let live = true;
+    // It's asked once they stop typing.
+    const t = setTimeout(
+      () =>
+        lookUp(q)
+          .then((models) => live && setAsked({ q, models }))
+          .catch(
+            (err: Error) =>
+              live && setAsked({ q, models: [], failed: err.message }),
+          ),
+      200,
+    );
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [q, asks]);
+  return { asks, answer: asks && asked?.q === q ? asked : undefined };
+}
+
 // MoreModels is every model, under a search that has the cursor. The letters
 // that match stay dark as the rest go gray. One that isn't listed is found by
 // its whole name on ollama.com, to download or use in the cloud. Return picks
@@ -350,37 +379,11 @@ function MoreModels({
       }
       return [];
     });
-  // asked is what ollama.com last said, and of what.
-  const [asked, setAsked] = useState<{
-    q: string;
-    models: Model[];
-    failed?: string;
-  }>();
-  const q = query.trim();
-  const asks = plain(q).length > 1;
-  useEffect(() => {
-    if (!asks) return;
-    let live = true;
-    // It's asked once they stop typing.
-    const t = setTimeout(
-      () =>
-        lookUp(q)
-          .then((models) => live && setAsked({ q, models }))
-          .catch(
-            (err: Error) =>
-              live && setAsked({ q, models: [], failed: err.message }),
-          ),
-      200,
-    );
-    return () => {
-      live = false;
-      clearTimeout(t);
-    };
-  }, [q, asks]);
+  const { asks, answer } = useLookUp(query);
   const listed = find(query);
   const same = (a: Model) => (b: Model) =>
     a.name.toLowerCase() === b.name.toLowerCase();
-  const answer = asks && asked?.q === q ? asked : undefined;
+  const q = query.trim();
   const others = (answer?.models ?? []).filter(
     (m) => !listed.some((f) => same(m)(f.m)),
   );
@@ -411,7 +414,7 @@ function MoreModels({
 
   return (
     <>
-      <label className="flex shrink-0 items-center gap-2 px-2.5 py-[5px] text-muted">
+      <label className="flex shrink-0 items-center gap-2 px-2.5 py-1 text-muted">
         <Icon name="magnifyingglass" size={12.5} />
         <input
           ref={input}
@@ -479,7 +482,7 @@ function MoreModels({
           </div>
         ))}
         {models.length > 0 && !found.length && (
-          <div className="px-2.5 py-[5px] text-[14px] leading-5 text-muted first-letter:uppercase">
+          <div className="px-2.5 py-1 text-[14px] leading-5 text-muted first-letter:uppercase">
             {asks && !answer
               ? "Looking on ollama.com\u2026"
               : (answer?.failed ?? "Nothing found")}
@@ -492,11 +495,21 @@ function MoreModels({
 
 // modes are how Ollama runs commands and file changes.
 const modes = [
-  { id: "auto", label: "Auto", note: "Runs what a reviewer says is safe" },
-  { id: "ask", label: "Ask", note: "Asks before each action" },
+  {
+    id: "ask",
+    label: "Ask",
+    icon: "hand.raised",
+    note: "Asks before each action",
+  },
+  {
+    id: "auto",
+    label: "Auto",
+    icon: "forward",
+    note: "Runs what a reviewer says is safe",
+  },
 ] as const;
 
-// ModeMenu is the mode button beside the model's, and its menu. Auto's
+// ModeMenu is the mode button, first under the message box, and its menu. Auto's
 // reviewer is in Ollama Cloud for a model there. For one here it's the model
 // itself, if it has enough context (Server.auto in Go). If not, the button says
 // Ask, as that's how it runs. While the menu's open, a mode's number picks it.
@@ -506,7 +519,7 @@ export function ModeMenu() {
   const [open, setOpen] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const menuBox = useRef<HTMLDivElement>(null);
-  usePlace(menuBox, () => button.current, "above end", open);
+  usePlace(menuBox, () => button.current, "above start", open);
 
   const choose = (id: (typeof modes)[number]["id"]) => {
     if (id === "auto" && !works) return;
@@ -529,6 +542,7 @@ export function ModeMenu() {
 
   if (!mode) return null;
   const runs = mode === "auto" && works ? "auto" : "ask";
+  const now = modes.find((m) => m.id === runs)!;
   return (
     <>
       <button
@@ -539,19 +553,20 @@ export function ModeMenu() {
         aria-expanded={open}
         onClick={() => setOpen(!open)}
         // As wide for Ask as for Auto, so what's beside it stays.
-        className={`inline-flex h-7 min-w-[50px] items-center justify-center rounded-[8px] px-2.5 text-[13.5px] whitespace-nowrap text-ink transition-colors ${open ? "bg-active" : "hover:bg-hover"}`}
+        className={`${look(open)} min-w-[73px] shrink-0 gap-1.5 !pl-2`}
       >
-        {runs === "auto" ? "Auto" : "Ask"}
+        <Drawn name={now.icon} size={18} />
+        {now.label}
       </button>
       {open && (
         <Layer onClose={() => setOpen(false)}>
           <Panel ref={menuBox} className="w-[300px]">
-            <Label>Mode</Label>
             {modes.map((m, i) => {
               const off = m.id === "auto" && !works;
               return (
                 <Row
                   key={m.id}
+                  icon={m.icon}
                   label={
                     off ? (
                       <span className="text-muted">{m.label}</span>
@@ -601,9 +616,9 @@ export function FolderButton() {
         aria-label="Folder"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        className={`${look(open)} max-w-[320px] min-w-0`}
+        className={`${look(open)} max-w-[320px] min-w-0 gap-1.5 !pl-2`}
       >
-        <Icon name="folder" size={13} />
+        <Drawn name="folder" size={18} />
         <span
           className={`truncate ${chosen ? "" : "text-muted @max-[420px]/row:hidden"}`}
         >
@@ -703,10 +718,9 @@ function FolderMenu({
   );
 }
 
-// useUsage is how a chat and the model in use get on: how full its window is,
-// and what it takes of this computer. It's asked for as a reply begins and
-// ends, and every other second while it's on show; as a reply goes, the chat
-// itself says how full it gets.
+// useUsage is how full the window of the model in use is. It's asked for as a
+// reply begins and ends, and every other second while it's on show; as a reply
+// goes, the chat itself says how full it gets.
 function useUsage(chat: Summary | undefined, shown: boolean) {
   const model = useStore((s) => s.app?.prefs.model);
   const [last, setLast] = useState<Usage & { of: string }>();
@@ -732,8 +746,7 @@ function useUsage(chat: Summary | undefined, shown: boolean) {
 }
 
 // ContextMenu is how full the model's window is, once a chat has begun, as a
-// ring that fills, and darkens as it nears full. It opens to what fills it,
-// and how the model runs.
+// ring that fills, and darkens as it nears full. It opens to what fills it.
 export function ContextMenu() {
   const chat = useStore((s) => (blank(s) ? undefined : s.open?.chat));
   const model = useStore((s) => s.app?.prefs.model);
@@ -753,7 +766,7 @@ export function ContextMenu() {
         aria-label="Context"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        className={`${look(open)} shrink-0 !px-1.5`}
+        className={`${look(open)} shrink-0 gap-1.5 !px-1.5`}
       >
         <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden>
           <circle
@@ -784,8 +797,6 @@ export function ContextMenu() {
             className={`${panel} w-[300px] animate-menu !p-4 text-[13px] leading-5 tabular-nums`}
           >
             <Fill usage={usage} />
-            <div className="my-3.5 h-px bg-line" />
-            <Running model={model} usage={usage} />
           </div>
         </Layer>
       )}
@@ -800,9 +811,9 @@ function Fill({ usage: u }: { usage: Usage }) {
   const k = window % 1024 ? 1000 : 1024;
   const before = Math.min(system + tools, used);
   const parts = [
-    ["Messages", used - before, "bg-ink"],
-    ["Tools", Math.min(tools, before), "bg-ink/45"],
-    ["Instructions", before - Math.min(tools, before), "bg-ink/20"],
+    ["Messages", used - before, "bg-chart-blue"],
+    ["Tools", Math.min(tools, before), "bg-chart-green"],
+    ["Instructions", before - Math.min(tools, before), "bg-chart-purple"],
   ] as const;
   return (
     <>
@@ -810,14 +821,17 @@ function Fill({ usage: u }: { usage: Usage }) {
         {window ? `${tokens(used, k)} of ${tokens(window, k)}` : tokens(used)}
       </Fact>
       {!!window && (
-        <div className="mt-2 mb-2.5 flex h-2 overflow-hidden rounded-full bg-active">
-          {parts.map(([label, n, color]) => (
-            <div
-              key={label}
-              className={`transition-[width] duration-300 ${color}`}
-              style={{ width: `${(n / window) * 100}%` }}
-            />
-          ))}
+        <div className="mt-2 mb-2.5 flex h-1.5 gap-px overflow-hidden rounded-full bg-active">
+          {parts.map(
+            ([label, n, color]) =>
+              n > 0 && (
+                <div
+                  key={label}
+                  className={`min-w-1 rounded-[1.5px] transition-[width] duration-300 ${color}`}
+                  style={{ width: `${(n / window) * 100}%` }}
+                />
+              ),
+          )}
         </div>
       )}
       {before > 0 &&
@@ -843,40 +857,7 @@ function Fill({ usage: u }: { usage: Usage }) {
   );
 }
 
-// Running is how the model runs: where, how fast, and in how much of this
-// computer's memory.
-function Running({ model, usage: u }: { model: string; usage: Usage }) {
-  const { size = 0, gpu = 0, memory } = u;
-  const gb = (n: number) =>
-    (n / 2 ** 30).toFixed(n < 10 * 2 ** 30 ? 1 : 0).replace(/\.0$/, "");
-  const share = size && Math.round((gpu / size) * 100);
-  const on =
-    share >= 100 ? "GPU" : share ? `${share}% GPU, ${100 - share}% CPU` : "CPU";
-  return (
-    <>
-      <Fact
-        label={<b className="font-semibold text-ink">{modelName(model)}</b>}
-      >
-        {u.quantization}
-      </Fact>
-      {u.cloud && <Fact label="Runs on">Ollama Cloud</Fact>}
-      {!u.cloud && (
-        <>
-          <Fact label="Runs on">{size ? on : "Not loaded"}</Fact>
-          {!!size && (
-            <Fact label="Memory">
-              {memory ? `${gb(size)} of ${gb(memory)} GB` : `${gb(size)} GB`}
-            </Fact>
-          )}
-        </>
-      )}
-      {!!u.speed && <Fact label="Speed">{Math.round(u.speed)} tokens/s</Fact>}
-      {u.machine && <Fact label="Computer">{u.machine}</Fact>}
-    </>
-  );
-}
-
-// Fact is a line of either: what it is, and how much.
+// Fact is a line of it: what it is, and how much.
 function Fact({ label, children }: { label: ReactNode; children?: ReactNode }) {
   return (
     <div className="flex justify-between gap-4 py-0.5 text-muted">

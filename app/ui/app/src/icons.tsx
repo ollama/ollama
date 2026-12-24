@@ -12,16 +12,20 @@ export type Weight = "regular" | "medium" | "semibold" | "bold";
 
 const symbols = !!window.webkit?.messageHandlers?.ollama;
 
-// The stand-ins, on a 24-point grid, after the system icons.
+// The drawings, on the design guide's 24-point grid.
 const drawings: Record<string, string> = {
+  pencil:
+    '<path d="M15.9 4.1a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3L8.4 19.6l-5 1 1-5zM13.6 6.4l4 4"/>',
+  person:
+    '<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c.9-3.7 3.8-5.5 7.5-5.5s6.6 1.8 7.5 5.5"/>',
   "bubble.left":
     '<path d="M20 11.5a7.5 7.5 0 0 1-11.1 6.6L4 19.5l1.3-4.4A7.5 7.5 0 1 1 20 11.5z"/>',
   "square.grid.2x2":
-    '<rect x="4" y="4" width="6.6" height="6.6" rx="1.9"/><rect x="13.4" y="4" width="6.6" height="6.6" rx="1.9"/><rect x="4" y="13.4" width="6.6" height="6.6" rx="1.9"/><rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.9"/>',
+    '<rect x="3.6" y="3.6" width="6.9" height="6.9" rx="2"/><rect x="3.6" y="13.5" width="6.9" height="6.9" rx="2"/><rect x="13.5" y="3.6" width="6.9" height="6.9" rx="2"/><rect x="13.5" y="13.5" width="6.9" height="6.9" rx="2"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   doc: '<path d="M7 3.5h6.5L18 8v12.5H7z"/><path d="M13.5 3.5V8H18"/>',
   lightbulb:
-    '<path d="M9 17.5h6M10 20.5h4M12 3.5a6 6 0 0 0-3.6 10.8c.7.6 1.1 1.4 1.1 2.2h5c0-.8.4-1.6 1.1-2.2A6 6 0 0 0 12 3.5z"/>',
+    '<path d="M9.5 18h5M10.5 21h3"/><path d="M12 3.5a5.8 5.8 0 0 0-3.4 10.5c.6.5 1 1.2 1 2v.5h4.8V16c0-.8.4-1.5 1-2A5.8 5.8 0 0 0 12 3.5z"/>',
   "arrow.up": '<path d="M12 19V5.5M6.5 11 12 5.5l5.5 5.5"/>',
   "arrow.down": '<path d="M12 5v13.5M6.5 13l5.5 5.5 5.5-5.5"/>',
   "stop.fill":
@@ -31,39 +35,43 @@ const drawings: Record<string, string> = {
   "chevron.right": '<path d="M10 7l5 5-5 5"/>',
   "chevron.left": '<path d="M14 7l-5 5 5 5"/>',
   checkmark: '<path d="M5.5 12.5l4 4 9-9.5"/>',
+  forward:
+    '<path d="M3.6 7.1Q3.6 5.6 4.77 6.54L10.65 11.31Q11.5 12 10.65 12.69L4.77 17.46Q3.6 18.4 3.6 16.9zM12.7 7.1Q12.7 5.6 13.87 6.54L19.75 11.31Q20.6 12 19.75 12.69L13.87 17.46Q12.7 18.4 12.7 16.9z"/>',
   "hand.raised":
-    '<path d="M8.5 12.5V6.8a1.4 1.4 0 0 1 2.8 0v4.7M11.3 11V5.4a1.4 1.4 0 0 1 2.8 0V11M14.1 11V6.6a1.4 1.4 0 0 1 2.8 0v5.9M16.9 10a1.4 1.4 0 0 1 2.8 0v4.2a6.8 6.8 0 0 1-6.8 6.8h-1a6.3 6.3 0 0 1-5.3-2.9l-2.4-3.8a1.5 1.5 0 0 1 2.5-1.7l1.8 2.3"/>',
+    '<path d="M7.9 12.6V6.3a1.55 1.55 0 0 1 3.1 0v-1.5a1.55 1.55 0 0 1 3.1 0v1.5a1.55 1.55 0 0 1 3.1 0v2.4a1.55 1.55 0 0 1 3.1 0v5.6a7 7 0 0 1-7 7h-.9a6.6 6.6 0 0 1-5.4-2.8l-3-4.4a1.6 1.6 0 0 1 2.5-2z M11 6.3v5M14.1 6.3v5M17.2 8.7v3.2"/>',
   "hand.raised.slash":
     '<path d="M8.5 12.5V6.8a1.4 1.4 0 0 1 2.8 0v4.7M11.3 11V5.4a1.4 1.4 0 0 1 2.8 0V11M14.1 11V6.6a1.4 1.4 0 0 1 2.8 0v5.9M16.9 10a1.4 1.4 0 0 1 2.8 0v4.2a6.8 6.8 0 0 1-6.8 6.8h-1a6.3 6.3 0 0 1-5.3-2.9l-2.4-3.8a1.5 1.5 0 0 1 2.5-1.7l1.8 2.3M4 4l16 16"/>',
+  cube: '<path d="M10.35 3.75Q12 2.8 13.65 3.75L18.32 6.45Q19.97 7.4 19.97 9.3L19.97 14.7Q19.97 16.6 18.32 17.55L13.65 20.25Q12 21.2 10.35 20.25L5.68 17.55Q4.03 16.6 4.03 14.7L4.03 9.3Q4.03 7.4 5.68 6.45zM4.48 7.7L12 12l7.52 -4.3M12 12v8.8"/>',
   cpu: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M10 10h4v4h-4zM9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21"/>',
   cloud:
-    '<path d="M7.5 18.5a4.5 4.5 0 0 1-.4-9A5.8 5.8 0 0 1 18.2 9a4.75 4.75 0 0 1-.7 9.5z"/>',
+    '<path d="M7.5 19h9.5a4.5 4.5 0 0 0 .4-9 6 6 0 0 0-11.6 1.6A3.8 3.8 0 0 0 7.5 19z"/>',
   gearshape:
-    '<circle cx="12" cy="12" r="3"/><path d="M19.4 13.5a7.6 7.6 0 0 0 0-3l2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.4 2.5A7.6 7.6 0 0 0 7 6.5l-2.4-1-2 3.4 2 1.6a7.6 7.6 0 0 0 0 3l-2 1.6 2 3.4 2.4-1a7.6 7.6 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a7.6 7.6 0 0 0 2.6-1.5l2.4 1 2-3.4z"/>',
+    '<circle cx="12" cy="12" r="2.9"/><path d="M9.44 5.58Q10.37 5.19 10.46 4.2L10.48 4.01Q10.58 3.01 11.58 3.01L12.42 3.01Q13.42 3.01 13.52 4.01L13.54 4.2Q13.63 5.19 14.56 5.58L14.73 5.65Q15.66 6.03 16.43 5.4L16.58 5.27Q17.35 4.64 18.06 5.35L18.65 5.94Q19.36 6.65 18.73 7.42L18.6 7.57Q17.97 8.34 18.35 9.27L18.42 9.44Q18.81 10.37 19.8 10.46L19.99 10.48Q20.99 10.58 20.99 11.58L20.99 12.42Q20.99 13.42 19.99 13.52L19.8 13.54Q18.81 13.63 18.42 14.56L18.35 14.73Q17.97 15.66 18.6 16.43L18.73 16.58Q19.36 17.35 18.65 18.06L18.06 18.65Q17.35 19.36 16.58 18.73L16.43 18.6Q15.66 17.97 14.73 18.35L14.56 18.42Q13.63 18.81 13.54 19.8L13.52 19.99Q13.42 20.99 12.42 20.99L11.58 20.99Q10.58 20.99 10.48 19.99L10.46 19.8Q10.37 18.81 9.44 18.42L9.27 18.35Q8.34 17.97 7.57 18.6L7.42 18.73Q6.65 19.36 5.94 18.65L5.35 18.06Q4.64 17.35 5.27 16.58L5.4 16.43Q6.03 15.66 5.65 14.73L5.58 14.56Q5.19 13.63 4.2 13.54L4.01 13.52Q3.01 13.42 3.01 12.42L3.01 11.58Q3.01 10.58 4.01 10.48L4.2 10.46Q5.19 10.37 5.58 9.44L5.65 9.27Q6.03 8.34 5.4 7.57L5.27 7.42Q4.64 6.65 5.35 5.94L5.94 5.35Q6.65 4.64 7.42 5.27L7.57 5.4Q8.34 6.03 9.27 5.65z"/>',
   folder:
-    '<path d="M3.5 7.5a2 2 0 0 1 2-2h3.7l2 2.2h7.3a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+    '<path d="M3 7.3a2.5 2.5 0 0 1 2.5-2.5h3a2.5 2.5 0 0 1 1.9.9l.8.9a1.5 1.5 0 0 0 1.1.5h6.2A2.5 2.5 0 0 1 21 9.6v7.1a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.7z"/>',
   magnifyingglass: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.6-4.6"/>',
   globe:
-    '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c-2.8 2.6-2.8 14.4 0 17M12 3.5c2.8 2.6 2.8 14.4 0 17"/>',
+    '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 3.8 5.6 3.8 9s-1.3 6.5-3.8 9c-2.5-2.5-3.8-5.6-3.8-9S9.5 5.5 12 3z"/>',
   exclamationmark: '<path d="M12 6.5v8M12 18h.01"/>',
   "square.on.square":
     '<rect x="8.5" y="8.5" width="12" height="12" rx="2.6"/><path d="M15.5 8.5V6.1a2.6 2.6 0 0 0-2.6-2.6H6.1a2.6 2.6 0 0 0-2.6 2.6v6.8a2.6 2.6 0 0 0 2.6 2.6h2.4"/>',
   terminal:
-    '<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M7.5 10l2.5 2-2.5 2M12.5 14.5h4"/>',
-  pin: '<path d="M9 3.5h6l-.6 6.2 3.1 3.4v1.6h-11v-1.6l3.1-3.4zM12 14.7v6"/>',
+    '<rect x="3" y="4.4" width="18" height="15.2" rx="3"/><path d="M7.4 9.4l2.7 2.6-2.7 2.6M12.6 14.8h4"/>',
+  pin: '<path d="M9.2 3.2h5.6M10 3.2v6.2l-3 3.3a1 1 0 0 0-.2.6v1.2h10.4v-1.2a1 1 0 0 0-.2-.6l-3-3.3V3.2M12 14.5v6.3"/>',
   "pin.slash":
-    '<path d="M9 3.5h6l-.6 6.2 3.1 3.4v1.6h-11v-1.6l3.1-3.4zM12 14.7v6M4 4l16 16"/>',
+    '<path d="M9.2 3.2h5.6M10 3.2v6.2l-3 3.3a1 1 0 0 0-.2.6v1.2h10.4v-1.2a1 1 0 0 0-.2-.6l-3-3.3V3.2M12 14.5v6.3M3.8 3.8l16.4 16.4"/>',
   archivebox:
-    '<rect x="3.5" y="4.5" width="17" height="4.6" rx="1.4"/><path d="M5 9.1v8.4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9.1M10 13h4"/>',
-  trash: '<path d="M5 7h14M10 4h4M7 7l1 13h8l1-13M10 11v5M14 11v5"/>',
+    '<rect x="3" y="4" width="18" height="4.8" rx="1.5"/><path d="M4.7 8.8v8.7a2.5 2.5 0 0 0 2.5 2.5h9.6a2.5 2.5 0 0 0 2.5-2.5V8.8M9.8 12.8h4.4"/>',
+  trash:
+    '<path d="M3.8 6.6h16.4M9 6.6V4.9a1.6 1.6 0 0 1 1.6-1.6h2.8A1.6 1.6 0 0 1 15 4.9v1.7M5.6 6.6l.8 11.9a2.3 2.3 0 0 0 2.3 2.1h6.6a2.3 2.3 0 0 0 2.3-2.1l.8-11.9M10 10.8v5.6M14 10.8v5.6"/>',
   ellipsis: '<path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="2.6"/>',
   "lock.shield":
-    '<path d="M12 3.2l7 2.8v5.2c0 4.4-2.9 8.3-7 9.6-4.1-1.3-7-5.2-7-9.6V6z"/><path d="M9 12l2.2 2.2L15.5 10"/>',
+    '<path d="M12 3l7.4 2.7v5.5c0 4.5-3 8.4-7.4 9.8-4.4-1.4-7.4-5.3-7.4-9.8V5.7z"/><path d="M8.8 12l2.3 2.3 4.2-4.4"/>',
   "lock.shield.fill":
     '<path d="M12 3.2l7 2.8v5.2c0 4.4-2.9 8.3-7 9.6-4.1-1.3-7-5.2-7-9.6V6z" fill="currentColor"/><rect x="9.5" y="11" width="5" height="4" rx=".8" fill="var(--color-page)" stroke="none"/><path d="M10.6 11V9.8a1.4 1.4 0 0 1 2.8 0V11" stroke="var(--color-page)"/>',
-  wifi: '<path d="M2.5 9.5a13.5 13.5 0 0 1 19 0M5.5 13a9 9 0 0 1 13 0M8.6 16.4a4.8 4.8 0 0 1 6.8 0M12 19.8h.01"/>',
+  wifi: '<path d="M2.6 9.2a13.6 13.6 0 0 1 18.8 0M5.8 12.7a9 9 0 0 1 12.4 0M9 16.1a4.4 4.4 0 0 1 6 0"/><circle cx="12" cy="19.4" r="1.1" fill="currentColor" stroke="none"/>',
   "arrow.down.circle":
-    '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v9M8.5 13l3.5 3.5 3.5-3.5"/>',
+    '<circle cx="12" cy="12" r="9"/><path d="M12 7.6v8.6M8.4 12.7l3.6 3.6 3.6-3.6"/>',
   "slider.horizontal.3":
     '<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/>',
   sparkle:
@@ -220,6 +228,28 @@ export function Icon({
       aria-hidden
       className={`shrink-0 ${className}`}
       dangerouslySetInnerHTML={{ __html: drawings[name] ?? drawings.sparkle }}
+    />
+  );
+}
+
+// Drawn is an icon beside a label, in a menu or under the message box. It's
+// one of the drawings on a Mac too, as the design guide has them: they take
+// the same room, and the system's symbols don't. Its line is 1.25 points at any
+// size, about as thick as the text's.
+export function Drawn({ name, size = 20 }: { name: string; size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={30 / size}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+      dangerouslySetInnerHTML={{ __html: drawings[name] }}
     />
   );
 }

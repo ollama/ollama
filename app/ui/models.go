@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,9 +28,7 @@ import (
 // download, and what runs in the cloud, placed by what this computer can
 // run.
 type ModelList struct {
-	Models  []catalog.Model `json:"models"`
-	Machine string          `json:"machine,omitempty"`
-	Memory  uint64          `json:"memory,omitempty"`
+	Models []catalog.Model `json:"models"`
 }
 
 func (s *Server) models(ctx context.Context) (ModelList, error) {
@@ -65,7 +64,35 @@ func (s *Server) models(ctx context.Context) (ModelList, error) {
 		}
 		all = append(all, m)
 	}
-	return ModelList{Models: all, Machine: c.Machine, Memory: c.Memory}, nil
+	return ModelList{Models: all}, nil
+}
+
+// modelsHere are the models downloaded to this computer, the biggest first, with
+// those that can't chat, such as for embeddings, which take room too. One with
+// several names is there once, by its longest.
+func (s *Server) modelsHere(ctx context.Context) ([]catalog.Model, error) {
+	list, err := s.Client.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	all := []catalog.Model{}
+	at := map[string]int{}
+	slices.SortStableFunc(list.Models, func(a, b api.ListModelResponse) int {
+		return cmp.Or(cmp.Compare(b.Size, a.Size), cmp.Compare(len(catalog.Short(b.Name)), len(catalog.Short(a.Name))))
+	})
+	for _, m := range list.Models {
+		name := catalog.Short(m.Name)
+		if m.RemoteHost != "" || catalog.IsCloud(name) {
+			continue
+		}
+		if i, ok := at[m.Digest]; ok && m.Digest != "" {
+			all[i].Also = append(all[i].Also, name)
+			continue
+		}
+		at[m.Digest] = len(all)
+		all = append(all, catalog.Model{Name: name, Label: name, Installed: true, Size: m.Size})
+	}
+	return all, nil
 }
 
 // has says a model is here, unless Ollama says it isn't.
@@ -119,13 +146,25 @@ func (s *Server) lookUp(ctx context.Context, text string) ([]catalog.Model, erro
 	}
 	if size > 0 {
 		m := catalog.Model{Name: name, Label: name, Size: size}
-		if ref.Source == modelref.ModelSourceCloud || !catalog.Fits(size, catalog.Memory()) {
+		if ref.Source == modelref.ModelSourceCloud || !catalog.Fits(size, catalog.RoomFor(ctx, s.Client).Bytes) {
 			found = append(found, m)
 		} else {
 			found = slices.Insert(found, 0, m)
 		}
 	}
 	return found, nil
+}
+
+// downloadSize is how big a model's download is, or 0 if it isn't known.
+func downloadSize(name string) int64 {
+	n := modelname.ParseName(name)
+	if !n.IsValid() || catalog.IsCloud(name) {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	size, _ := download(ctx, n)
+	return size
 }
 
 // download is how big a model to download is, or 0 if there isn't one by that

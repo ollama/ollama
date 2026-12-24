@@ -13,6 +13,7 @@ import { ChatTitle } from "./ChatTitle";
 import { Find, closeFind, findOpen, findStep, openFind } from "./Find";
 import { Onboarding } from "./Onboarding";
 import { Keys, named } from "./Keys";
+import { Models } from "./Models";
 import { aside } from "./motion";
 import { Settings } from "./Settings";
 import { Environment, Side, begun, hasPlaces, toggleSide } from "./Side";
@@ -117,6 +118,7 @@ export default function App() {
             <Side />
           </section>
         </Activity>
+        {page === "models" && <Models />}
         {page === "apps" && <Apps />}
         {page === "settings" && <Settings />}
       </main>
@@ -426,6 +428,7 @@ function Room() {
   const wide = useStore((s) => s.wide);
   const page = useStore((s) => s.page);
   const incognito = useStore((s) => !!s.open?.chat.incognito);
+  const full = useStore((s) => s.full);
   const self = useRef<HTMLElement>(null);
   const middle = useRef(0);
   // The chat's refs go while another page shows, so it's looked up.
@@ -433,7 +436,8 @@ function Room() {
   const chat = () => root().querySelector("[data-chat]")!;
   const fit = () => {
     const el = root();
-    const tools = windows ? 16 : 88 / zoomed();
+    // Beside the window's buttons, or in full screen, in line with the chats.
+    const tools = full ? 14 : windows ? 16 : 88 / zoomed();
     const all = el.clientWidth;
     const width = chat().clientWidth;
     const room = width || all;
@@ -474,7 +478,7 @@ function Room() {
     const by = fit();
     const dragging = document.documentElement.hasAttribute("data-resizing");
     if (!dragging) aside(root(), by);
-  }, [shown, beside, panel, wide, page, incognito]);
+  }, [shown, beside, panel, wide, page, incognito, full]);
   const latest = useRef(fit);
   latest.current = fit;
   useLayoutEffect(() => {

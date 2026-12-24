@@ -159,7 +159,9 @@ func filesIn(ctx context.Context, folder string) []string {
 	until := time.Now().Add(maxLooking)
 	filepath.WalkDir(folder, func(p string, d fs.DirEntry, err error) error {
 		switch {
-		case err != nil || p == folder:
+		case err != nil:
+			return nil //nolint:nilerr // what can't be read isn't offered
+		case p == folder:
 			return nil
 		case len(files) >= maxLooked || time.Now().After(until) || ctx.Err() != nil:
 			return fs.SkipAll

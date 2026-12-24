@@ -113,18 +113,11 @@ export type Summary = {
   context?: { used: number; window: number; limit: number };
 };
 
-// Usage is how full a model's window is with a chat, in tokens, and how the
-// model runs. What isn't known is left out (ui.Usage).
+// Usage is how full a model's window is with a chat, in tokens, and with what.
+// What isn't known is left out (ui.Usage).
 export type Usage = NonNullable<Summary["context"]> & {
   system?: number;
   tools?: number;
-  speed?: number;
-  cloud?: boolean;
-  quantization?: string;
-  size?: number;
-  gpu?: number;
-  machine?: string;
-  memory?: number;
 };
 
 export type Transcript = {
@@ -147,7 +140,13 @@ export type Prefs = {
 };
 
 export type Page =
-  "chat" | `chat/${string}` | "new" | "incognito" | "settings" | "apps";
+  | "chat"
+  | `chat/${string}`
+  | "new"
+  | "incognito"
+  | "settings"
+  | "models"
+  | "apps";
 
 // AppState is app.state's result.
 export type AppState = {
@@ -165,8 +164,6 @@ export type AppState = {
     reveal: boolean;
   };
   update: boolean;
-  // here says models that aren't in the cloud run on this computer.
-  here: boolean;
 };
 
 // Ollama is how Ollama runs: today's settings.
@@ -192,6 +189,7 @@ export type Model = {
   context?: number;
   plan?: string;
   recommended?: boolean;
+  also?: string[];
 };
 
 // Efforts are how hard a model can think, and how hard it thinks unless
@@ -203,7 +201,7 @@ export type Efforts = { levels: string[]; default?: string; auto?: boolean };
 // Found is a chat where some text was said, and the line around it.
 export type Found = { id: string; text: string };
 
-export type Models = { models: Model[]; machine?: string; memory?: number };
+export type Models = { models: Model[] };
 
 export type Account = {
   signedIn: boolean;
@@ -242,7 +240,8 @@ export type Event =
   | ({ seq: number; type: "model.pull" } & Pull)
   | { seq: number; type: "app.update"; ready: boolean }
   | { seq: number; type: "app.show"; page: Page }
-  | { seq: number; type: "view.toggle"; name: string };
+  | { seq: number; type: "view.toggle"; name: string }
+  | { seq: number; type: "window.full"; on: boolean };
 
 // Apps: Claude Desktop and ChatGPT (app/cmd/app/apps_darwin.go), and the
 // apps started from a terminal (app/ui/apps.go).

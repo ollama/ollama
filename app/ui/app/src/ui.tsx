@@ -344,13 +344,13 @@ export function Veils() {
   );
 }
 
-// Page is Apps or Settings, which scroll under the window's top as a chat
-// does.
+// Page is Settings, Models or Apps, which scroll under the window's top as a
+// chat does. A pixel taller than the view, so a short one bounces too.
 export function Page({ children }: { children: ReactNode }) {
   return (
     <section data-find className="beside min-w-0 flex-1 overflow-y-auto">
       <Veils />
-      {children}
+      <div className="min-h-[calc(100%+1px)]">{children}</div>
     </section>
   );
 }

@@ -32,7 +32,7 @@ func TestBuild(t *testing.T) {
 		{Model: "qwen3.8:27b", VRAMBytes: 28e9},
 		{Model: "gpt-oss:120b", VRAMBytes: 70e9},
 	}
-	c := Build(installed, recommended, 16e9)
+	c := Build(installed, recommended, Room{Bytes: 12e9})
 
 	// The model here leads, then what fits here, then the cloud. A model
 	// too big for 16 GB runs in the cloud when it can, here gpt-oss:120b,
@@ -59,15 +59,30 @@ func TestBuild(t *testing.T) {
 
 	// With nothing here, the largest that fits leads, and on a big computer
 	// gpt-oss:120b runs here.
-	if got := names(Build(nil, recommended, 16e9).Recommended); got[0] != "gemma4:12b" {
+	if got := names(Build(nil, recommended, Room{Bytes: 12e9}).Recommended); got[0] != "gemma4:12b" {
 		t.Errorf("recommended with nothing here = %v", got)
 	}
-	if got := names(Build(nil, recommended, 128e9).Recommended); strings.Join(got, " ") != "gpt-oss:120b qwen3.8:27b gemma4:12b qwen3.5:4b glm-5.3-flash:cloud" {
+	if got := names(Build(nil, recommended, Room{Bytes: 96e9}).Recommended); strings.Join(got, " ") != "gpt-oss:120b qwen3.8:27b gemma4:12b qwen3.5:4b glm-5.3-flash:cloud" {
 		t.Errorf("recommended on 128 GB = %v", got)
 	}
 	// A small computer leads with the cloud.
-	if got := names(Build(nil, recommended, 4e9).Recommended); got[0] != "glm-5.3-flash:cloud" {
+	if got := names(Build(nil, recommended, Room{Bytes: 3e9}).Recommended); got[0] != "glm-5.3-flash:cloud" {
 		t.Errorf("recommended on 4 GB = %v", got)
+	}
+
+	// The one Ollama sized for the GPU leads, listed or not, and the rest are
+	// those that fit the GPU, however much memory the computer has.
+	pick := &api.LocalModelRecommendation{Model: "qwen3.5:9b-q4_K_M", ContextLength: 65536, VRAMBytes: 9e9}
+	if got := names(Build(nil, recommended, Room{Bytes: 12e9, Pick: pick}).Recommended); strings.Join(got, " ") != "qwen3.5:9b-q4_K_M gemma4:12b qwen3.5:4b glm-5.3-flash:cloud" {
+		t.Errorf("recommended on a 12 GB GPU = %v", got)
+	}
+	// One that's here is used first, rather than download another.
+	if s, _ := Build(installed, recommended, Room{Bytes: 12e9, Pick: pick}).Suggested(); s.Name != "gemma4:12b" {
+		t.Errorf("suggested with gemma4:12b here = %s", s.Name)
+	}
+	// Without a GPU the smallest leads.
+	if got := names(Build(nil, recommended, Room{Bytes: 48e9, CPU: true}).Recommended); got[0] != "qwen3.5:4b" {
+		t.Errorf("recommended without a GPU = %v", got)
 	}
 
 	glm, _ := c.Find("glm-5.3-flash:cloud")

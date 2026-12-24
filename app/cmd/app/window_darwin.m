@@ -150,6 +150,7 @@ static UNUserNotificationCenter *noticeCenter(void) {
 @property(retain) NSURL *dev;
 @property(assign) BOOL loaded;
 @property(assign) BOOL wantsShow;
+@property(assign) BOOL full;
 // replies holds each message's reply handler until Go answers it.
 @property(retain) NSMutableDictionary<NSNumber *, id> *replies;
 @property(assign) long calls;
@@ -294,8 +295,19 @@ static const CGFloat TrafficLightsX = 20, TrafficLightsY = 17;
     }
 }
 
+// In full screen the window's buttons are gone, and the page's take their room.
+- (void)sendFull {
+    [self event:self.full ? @"{\"type\":\"window.full\",\"on\":true}"
+                          : @"{\"type\":\"window.full\",\"on\":false}"];
+}
+
 - (void)windowChanged:(NSNotification *)notification {
     [self placeTrafficLights];
+    BOOL full = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    if (full != self.full) {
+        self.full = full;
+        [self sendFull];
+    }
     if ([notification.name isEqualToString:NSWindowDidBecomeKeyNotification]) {
         [noticeCenter() removeAllDeliveredNotifications];
     }
@@ -490,6 +502,7 @@ static const CGFloat TrafficLightsX = 20, TrafficLightsY = 17;
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     self.loaded = YES;
+    [self sendFull];
     if (self.wantsShow) {
         [self show];
     }

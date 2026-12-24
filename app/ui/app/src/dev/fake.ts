@@ -458,10 +458,25 @@ export function fake(emit: (e: Event) => void) {
     ["reply", every],
     ...talks.map((t): [string, Snapshot] => [t.chat.id, t]),
   ]);
+  // The first run has no chats, and none of the models it offers.
+  if (q.has("onboarding")) {
+    const [pick, , , ...rest] = models;
+    const cloud = rest.filter((m) => /glm-5.3-flash|kimi|v4.1/.test(m.name));
+    models.splice(0, models.length, pick, ...cloud);
+    Object.assign(pick, {
+      name: "qwen3.5:9b-q4_K_M",
+      label: "qwen3.5:9b-q4_K_M",
+      installed: false,
+      size: 6.6e9,
+    });
+    for (const m of cloud) m.recommended = true;
+  }
   const state: AppState = {
     user: { name: "Alex Rivera", firstName: "Alex", home: "/Users/alex" },
     prefs: {
-      model: q.get("model") ?? "gemma4:12b",
+      model:
+        q.get("model") ??
+        (q.has("onboarding") ? "qwen3.5:9b-q4_K_M" : "gemma4:12b"),
       effort: "medium",
       mode: "ask",
       webSearch: true,
@@ -478,7 +493,6 @@ export function fake(emit: (e: Event) => void) {
       reveal: true,
     },
     update: false,
-    here: true,
   };
   const settings = {
     cloud: true,
@@ -491,15 +505,18 @@ export function fake(emit: (e: Event) => void) {
 
   const ops: Record<string, (a: Record<string, any>) => unknown> = {
     "app.state": () => state,
-    "chat.list": () => [
-      sample.chat,
-      chat("w1", "Review the checkout code", 4e4, {
-        status: "working",
-        note: "Reading cart.js",
-      }),
-      cart.chat,
-      ...talks.map((t) => t.chat),
-    ],
+    "chat.list": () =>
+      q.has("onboarding")
+        ? []
+        : [
+            sample.chat,
+            chat("w1", "Review the checkout code", 4e4, {
+              status: "working",
+              note: "Reading cart.js",
+            }),
+            cart.chat,
+            ...talks.map((t) => t.chat),
+          ],
     "chat.new": ({ incognito }) => {
       const empty = [...chats.values()].find(
         (c) => !c.blocks.length && c.chat.incognito === incognito,
@@ -544,16 +561,7 @@ export function fake(emit: (e: Event) => void) {
         used: c?.used ?? 0,
         window,
         limit: window * 0.8,
-        ...(c && { system: 1650, tools: 2400, speed: cloud ? 92 : 41.3 }),
-        ...(cloud
-          ? { cloud }
-          : {
-              quantization: "Q4_K_M",
-              size: 8.6 * 2 ** 30,
-              gpu: 8.6 * 2 ** 30,
-              machine: "Apple M3",
-              memory: 16 * 2 ** 30,
-            }),
+        ...(c && { system: 1650, tools: 2400 }),
       };
     },
     // A download takes a few seconds, and the model is here after.
@@ -708,16 +716,25 @@ export function fake(emit: (e: Event) => void) {
     "ollama.reset": () => Object.assign(settings, { contextLength: 0 }),
     "folder.pick": () => ({ path: "/Users/alex/Documents" }),
     "onboarding.finish": () => (state.onboarding = false),
-    "model.list": () => ({ models, machine: "Apple M3", memory: 16 * 2 ** 30 }),
+    "model.list": () => ({ models }),
+    "model.here": () =>
+      models
+        .filter((m) => m.installed)
+        .sort((a, b) => (b.size ?? 0) - (a.size ?? 0)),
+    "model.delete": (a) => {
+      const m = models.find((m) => m.name === a.model);
+      if (m) m.installed = false;
+    },
     "model.find": async (a) => {
       await new Promise((r) => setTimeout(r, 300));
       const [, name = "", tag = ""] =
-        /^(gemma4|qwen4|glm-5\.3)(?::([\w.-]+?))?(?:[:-]cloud)?$/.exec(
+        /^(gemma4|qwen3\.5|qwen4|glm-5\.3)(?::([\w.-]+?))?(?:[:-]cloud)?$/.exec(
           a.text.trim(),
         ) ?? [];
       if (!name) return [];
       const base = name + (tag && tag !== "cloud" ? `:${tag}` : "");
-      const here = { name: base, label: base, cloud: false, size: 20.4e9 };
+      const size = tag.startsWith("9b") ? 6.6e9 : 20.4e9;
+      const here = { name: base, label: base, cloud: false, size };
       const cloud = { name: `${base}-cloud`, label: base, cloud: true };
       return a.text.includes("cloud") ? [cloud, here] : [here, cloud];
     },
@@ -925,7 +942,8 @@ export function fake(emit: (e: Event) => void) {
         problem: {
           kind: "signin",
           title: "Sign in to use GLM 5.3",
-          detail: "GLM 5.3 runs in Ollama's cloud. An account is free.",
+          detail:
+            "GLM 5.3 runs in Ollama's cloud, which uses credits or a paid plan. An account is free.",
           link: "Sign in",
         },
       });
@@ -973,7 +991,7 @@ export function fake(emit: (e: Event) => void) {
             : JSON.stringify({ title: `${site} — Home`, content: "…" });
         emitBlock(f);
       }
-    } else {
+    } else if (state.prefs.agent || !q.has("onboarding")) {
       const long = /build/i.test(text);
       const c = add({
         kind: "tool",
@@ -1017,7 +1035,7 @@ export function fake(emit: (e: Event) => void) {
       event({ type: "chat.queued", id, queued: [] });
     }
     // A model that thinks thinks next, for a couple of seconds.
-    if (state.prefs.effort !== "off") {
+    if (state.prefs.effort !== "off" && !q.has("onboarding")) {
       const t = add({ kind: "thinking", text: "" });
       for (let i = 0; i < thought.length; i += 12) {
         const delta = thought.slice(i, i + 12);
@@ -1053,7 +1071,9 @@ export function fake(emit: (e: Event) => void) {
     await write(
       /table/i.test(text)
         ? "| What's in Downloads | How much it takes | How many files there are |\n|---|---|---|\n| Installers | 31 GB | 12 |\n| Videos | 8 GB | 40 |\n\nWant me to clear out the installers?"
-        : reply,
+        : q.has("onboarding")
+          ? "I can help with:\n\n- **Writing**, such as emails, notes and summaries\n- **Questions**, and explaining things step by step\n- **Code**, from a quick script to finding a bug\n\nWhat are you working on?"
+          : reply,
     );
     s.chat.context = { used: 9200, window: 32768, limit: 26214 };
     end("done");
@@ -1065,6 +1085,6 @@ export function fake(emit: (e: Event) => void) {
     const f = ops[op];
     if (!f)
       throw new Error(`The fake can't ${op} yet: add it to src/dev/fake.ts`);
-    return structuredClone(f(args as Record<string, any>) ?? null);
+    return structuredClone((await f(args as Record<string, any>)) ?? null);
   };
 }

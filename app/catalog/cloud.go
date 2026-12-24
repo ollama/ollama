@@ -68,7 +68,7 @@ type Notice struct {
 func (p Problem) Notice(model string) Notice {
 	switch p.Kind {
 	case "signin":
-		return Notice{Title: "Sign in to use " + model, Detail: model + " runs in Ollama's cloud. An account is free.", Link: "Sign in"}
+		return Notice{Title: "Sign in to use " + model, Detail: model + " runs in Ollama's cloud, which uses credits or a paid plan. An account is free.", Link: "Sign in"}
 	case "plan":
 		return Notice{Title: model + " isn't included in free use", Detail: "Subscribe to use it, or add usage credits.", Link: "See plans", URL: PlansURL}
 	case "missing":

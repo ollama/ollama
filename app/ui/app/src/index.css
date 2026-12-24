@@ -77,6 +77,10 @@
   --color-green-bg: rgb(235, 250, 240);
   --color-red: rgb(185, 28, 28);
   --color-red-bg: rgb(254, 241, 241);
+  /* The parts of a chart. */
+  --color-chart-blue: #1a6dff;
+  --color-chart-green: #34c274;
+  --color-chart-purple: #b795f7;
 
   /* Springs as SwiftUI's spring(response:dampingFraction:)
      moves: press (0.22, 0.5), arrive (0.35, 0.75), card (0.35, 0.86),
@@ -386,6 +390,9 @@
     --color-green-bg: rgba(74, 222, 128, 0.12);
     --color-red: rgb(248, 113, 113);
     --color-red-bg: rgba(248, 113, 113, 0.14);
+    --color-chart-blue: #4a8bff;
+    --color-chart-green: #21ad60;
+    --color-chart-purple: #8a45e0;
   }
 }
 

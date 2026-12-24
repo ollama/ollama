@@ -9,7 +9,7 @@ import {
 import { windows } from "./bridge";
 import { ChatMenu, RenameBox } from "./ChatTitle";
 import { named } from "./Keys";
-import { Layer, Panel, Row as Item } from "./Menu";
+import { Layer, Panel, Row as Item, Rule } from "./Menu";
 import { useStretch } from "./motion";
 import { openFind } from "./Find";
 import {
@@ -19,6 +19,7 @@ import {
   saidIn,
   search as setSearch,
   show,
+  signIn,
   sidebarSize,
   sizeSidebar,
   toggleSidebar,
@@ -65,6 +66,21 @@ export function Sidebar() {
   );
   searched.current = search;
 
+  // A line under the top, once it's scrolled, and over the foot while there's
+  // more below, say the list goes on. Its extra pixel doesn't count.
+  const edges = () => {
+    const el = list.current!;
+    const left = el.scrollHeight - el.clientHeight - el.scrollTop;
+    el.toggleAttribute("data-above", el.scrollTop > 1);
+    el.toggleAttribute("data-below", left > 2);
+  };
+  useLayoutEffect(edges);
+  useEffect(() => {
+    const sized = new ResizeObserver(edges);
+    sized.observe(list.current!);
+    return () => sized.disconnect();
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     const away = (e: PointerEvent) => {
@@ -104,7 +120,8 @@ export function Sidebar() {
           bounces too. */}
       <div
         ref={list}
-        className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+        onScroll={edges}
+        className="min-h-0 flex-1 overflow-y-auto border-y border-transparent transition-[border-color] duration-150 [scrollbar-gutter:stable] data-above:border-t-line2 data-below:border-b-line2"
       >
         <div className="relative flex min-h-[calc(100%+1px)] flex-col gap-px pt-2 pb-2 pl-2.5">
           <div
@@ -165,10 +182,10 @@ export function Sidebar() {
 }
 
 // Account is the person at the sidebar's foot: their picture, or their
-// initial, their name and their plan while they're signed in to ollama.com,
-// and a gear while they aren't. It opens a menu of Settings, where their
-// account is, and Apps. Until the app has heard who's signed in, it shows as
-// if someone is, so it doesn't flicker.
+// initial, their name and their plan while they're signed in to ollama.com, and
+// their name on this computer while they aren't. It opens a menu of Settings,
+// Models and Apps, under Sign in if they can. Until the app has heard who's
+// signed in, it shows as if someone is, so it doesn't flicker.
 function Account({ active }: { active: boolean }) {
   const account = useStore((s) => s.account);
   const user = useStore((s) => s.app?.user);
@@ -179,7 +196,7 @@ function Account({ active }: { active: boolean }) {
   const signedIn = account?.signedIn ?? true;
   const name = user?.firstName || user?.name || account?.name;
   const plan = account?.signedIn ? account.plan : "";
-  const go = (page: "settings" | "apps") => () => {
+  const go = (page: "settings" | "models" | "apps") => () => {
     setOpen(false);
     show(page);
   };
@@ -191,29 +208,43 @@ function Account({ active }: { active: boolean }) {
         aria-label="Account"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        className={`flex h-9 w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13.5px] ${active || open ? "bg-glass-active" : "hover:bg-glass-hover"}`}
+        className={`flex h-9 w-full min-w-0 items-center gap-2 rounded-[10px] px-2.5 text-left text-[13.5px] ${active || open ? "bg-glass-active" : "hover:bg-glass-hover"}`}
       >
         {signedIn ? (
           <Avatar src={account?.avatar} name={name} size={24} />
         ) : (
           <span className="grid size-6 place-items-center text-muted">
-            <Icon name="gearshape" size={16} />
+            <Icon name="person.crop.circle" size={22} />
           </span>
         )}
         <span className="truncate">
-          {signedIn && name ? name : "Settings"}
+          {name || "Account"}
           {plan && <span className="text-muted capitalize"> · {plan}</span>}
         </span>
       </button>
       {open && (
         <Layer onClose={() => setOpen(false)}>
           <Panel ref={menu} className="w-[220px]">
+            {account?.signinUrl && (
+              <>
+                <Item
+                  icon="person"
+                  label="Sign in"
+                  onClick={() => {
+                    setOpen(false);
+                    signIn();
+                  }}
+                />
+                <Rule />
+              </>
+            )}
             <Item
               icon="gearshape"
               label="Settings"
               hotkey={named("⌘,")}
               onClick={go("settings")}
             />
+            <Item icon="cube" label="Models" onClick={go("models")} />
             <Item icon="square.grid.2x2" label="Apps" onClick={go("apps")} />
           </Panel>
         </Layer>

@@ -32,19 +32,16 @@ func TestUsageWindow(t *testing.T) {
 		if u.Window != tt.want {
 			t.Errorf("%s with %d: window %d, want %d", tt.model, tt.length, u.Window, tt.want)
 		}
-		if cloud := tt.model == "fake:cloud"; u.Cloud != cloud || cloud && u.Memory != 0 {
-			t.Errorf("%s: %+v", tt.model, u)
-		}
 	}
 }
 
-// TestUsage checks a chat's context is told by what's in it, with the memory
-// its model takes, and that an older chat's is estimated.
+// TestUsage checks a chat's context is told by what's in it, and that an older
+// chat's is estimated.
 func TestUsage(t *testing.T) {
 	fake := &model{}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/ps" {
-			fmt.Fprint(w, `{"models":[{"name":"other:latest","size":9,"context_length":9},{"name":"fake:latest","size":4000,"size_vram":3000,"context_length":2048,"details":{"quantization_level":"Q4_K_M"}}]}`)
+			fmt.Fprint(w, `{"models":[{"name":"other:latest","size":9,"context_length":9},{"name":"fake:latest","size":4000,"context_length":2048}]}`)
 			return
 		}
 		fake.ServeHTTP(w, r)
@@ -68,9 +65,6 @@ func TestUsage(t *testing.T) {
 	u := ask()
 	if u.Used != 120 || u.Window != 2048 || u.Limit <= 0 || u.Limit > 2048 || u.System <= 0 || u.Tools <= 0 {
 		t.Errorf("the context = %+v", u)
-	}
-	if u.Size != 4000 || u.GPU != 3000 || u.Quantization != "Q4_K_M" {
-		t.Errorf("the model = %+v", u)
 	}
 
 	s.chats.mu.Lock()

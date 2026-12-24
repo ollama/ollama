@@ -31,6 +31,8 @@ type Model struct {
 	// Plan is the plan a cloud model needs past free use, such as "pro".
 	Plan        string `json:"plan,omitempty"`
 	Recommended bool   `json:"recommended,omitempty"`
+	// Also are other names the same model has here.
+	Also []string `json:"also,omitempty"`
 }
 
 // maxRecommended is how many models the list recommends.
@@ -47,9 +49,6 @@ type Catalog struct {
 	// Larger is set when recommended models are too big to run here and
 	// have no cloud version, so they're left out.
 	Larger bool `json:"larger,omitempty"`
-	// Memory and Machine describe this computer, when known.
-	Memory  uint64 `json:"memory,omitempty"`
-	Machine string `json:"machine,omitempty"`
 
 	// more are recommended models past the few shown, which Find still
 	// finds.
@@ -60,6 +59,32 @@ type Catalog struct {
 type Client interface {
 	List(context.Context) (*api.ListResponse, error)
 	ModelRecommendationsExperimental(context.Context) (*api.ModelRecommendationsResponse, error)
+	RunPickerExperimental(context.Context) (*api.RunPickerResponse, error)
+}
+
+// Room is what a computer has to run models with.
+type Room struct {
+	// Bytes is how big a model can be: the GPU's memory, or without one,
+	// what the computer's own leaves for it. 0 is unknown.
+	Bytes uint64
+	// CPU says there's no GPU, so big models are slow even if they fit.
+	CPU bool
+	// Pick is the model Ollama sized for the GPU, as ollama run offers.
+	Pick *api.LocalModelRecommendation
+}
+
+// RoomFor asks the server, which knows the GPU.
+func RoomFor(ctx context.Context, client Client) Room {
+	spare := Memory() / 4 * 3
+	r, err := client.RunPickerExperimental(ctx)
+	switch {
+	case err != nil:
+		// An older server doesn't say.
+		return Room{Bytes: spare}
+	case r.VRAM == 0:
+		return Room{Bytes: spare, CPU: true}
+	}
+	return Room{Bytes: r.VRAM, Pick: r.Local}
 }
 
 // Load builds the catalog from what the server has and recommends.
@@ -72,15 +97,17 @@ func Load(ctx context.Context, client Client) (Catalog, error) {
 	if r, err := client.ModelRecommendationsExperimental(ctx); err == nil {
 		recommended = r.Recommendations
 	}
-	c := Build(list.Models, recommended, Memory())
-	c.Machine = Machine()
-	return c, nil
+	return Build(list.Models, recommended, RoomFor(ctx, client)), nil
 }
 
 // Build lists the recommended models, placed by what this computer has and
 // can run, and the other models here.
-func Build(installed []api.ListModelResponse, recommended []api.ModelRecommendation, memory uint64) Catalog {
-	c := Catalog{Memory: memory}
+func Build(installed []api.ListModelResponse, recommended []api.ModelRecommendation, room Room) Catalog {
+	var c Catalog
+	if p := room.Pick; p != nil {
+		recommended = slices.DeleteFunc(slices.Clone(recommended), func(r api.ModelRecommendation) bool { return Short(r.Model) == Short(p.Model) })
+		recommended = append(recommended, api.ModelRecommendation{Model: p.Model, ContextLength: p.ContextLength, VRAMBytes: p.VRAMBytes})
+	}
 	have := make(map[string]api.ListModelResponse)
 	for _, m := range installed {
 		if len(m.Capabilities) > 0 && !slices.Contains(m.Capabilities, model.CapabilityCompletion) {
@@ -113,7 +140,7 @@ func Build(installed []api.ListModelResponse, recommended []api.ModelRecommendat
 			m.Name, m.Cloud, m.Plan, m.Installed, m.Size = Label(name), false, "", true, h.Size
 		case m.Cloud:
 			m.Installed = here
-		case !Fits(m.Size, memory):
+		case !Fits(m.Size, room.Bytes):
 			// Too big here: its cloud version, if it has one.
 			c.Larger = true
 			cloudName, ok := cloud[name]
@@ -136,7 +163,7 @@ func Build(installed []api.ListModelResponse, recommended []api.ModelRecommendat
 	// the suggested one leads.
 	slices.SortStableFunc(local, func(a, b Model) int { return cmp.Compare(b.Size, a.Size) })
 	c.Recommended = slices.Concat(local, remote)
-	if s, ok := c.suggest(); ok {
+	if s, ok := c.suggest(room); ok {
 		i := slices.IndexFunc(c.Recommended, func(m Model) bool { return m.Name == s.Name })
 		c.Recommended = slices.Insert(slices.Delete(c.Recommended, i, i+1), 0, s)
 	}
@@ -176,10 +203,10 @@ func Short(name string) string {
 	return strings.TrimSuffix(name, ":latest")
 }
 
-// Fits reports whether a model needing size bytes runs well with memory,
-// leaving room for everything else. Unknown sizes and memory fit.
-func Fits(size int64, memory uint64) bool {
-	return size <= 0 || memory == 0 || uint64(size) <= memory/4*3
+// Fits reports whether a model needing size bytes runs well in room bytes.
+// Unknown sizes and room fit.
+func Fits(size int64, room uint64) bool {
+	return size <= 0 || room == 0 || uint64(size) <= room
 }
 
 // All lists every model, recommended first.
@@ -228,26 +255,28 @@ func (c Catalog) Suggested() (Model, bool) {
 }
 
 // suggest picks the model to start with, which runs privately and needs no
-// account where it can: the largest recommended model already here, or
-// else the largest that fits, or else the first in the cloud.
-func (c Catalog) suggest() (Model, bool) {
-	var installed, fits Model
+// account where it can: the largest recommended model already here, or else the
+// one Ollama sized for the GPU, or the largest that fits, or without a GPU, the
+// smallest, or else the first in the cloud.
+func (c Catalog) suggest(room Room) (Model, bool) {
+	var here, pick, fits Model
 	for _, m := range c.Recommended {
 		switch {
 		case m.Cloud:
-		case m.Installed && m.Size > installed.Size:
-			installed = m
-		case !m.Installed && m.Size > fits.Size:
+		case m.Installed:
+			if m.Size > here.Size && Fits(m.Size, room.Bytes) {
+				here = m
+			}
+		case room.Pick != nil && m.Name == Short(room.Pick.Model):
+			pick = m
+		case fits.Name == "" || (m.Size > fits.Size) != room.CPU:
 			fits = m
 		}
 	}
-	switch {
-	case installed.Name != "":
-		return installed, true
-	case fits.Name != "":
-		return fits, true
-	case len(c.Recommended) > 0:
-		return c.Recommended[0], true
+	for _, m := range append([]Model{here, pick, fits}, c.Recommended...) {
+		if m.Name != "" {
+			return m, true
+		}
 	}
 	return Model{}, false
 }

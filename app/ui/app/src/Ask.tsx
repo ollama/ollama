@@ -186,7 +186,7 @@ export function CloudAsk() {
   const answers: Answer[] = [
     {
       label: "Sign in to send",
-      note: "An Ollama account is free. Your message goes once you're back.",
+      note: "An account is free. Cloud models use credits or a paid plan.",
       onPick: () => sendAsked(),
     },
   ];
@@ -271,7 +271,7 @@ export function DownloadAsk() {
           detail={
             now?.error
               ? `The download stopped: ${now.error}`
-              : `Your message goes once it's here. Then it runs on your ${computer}, offline too.`
+              : "Your message will be sent once the model is downloaded."
           }
           answers={answers}
           onClose={dropAsk}
