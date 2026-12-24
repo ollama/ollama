@@ -40,17 +40,21 @@ func TestDefaultReviewerUsesActiveAllocation(t *testing.T) {
 }
 
 func TestReviewUnsupportedToolsRequiresCompleteJSON(t *testing.T) {
-	for _, text := range []string{`{"outcome":"allow"}`, `{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"test run"}`} {
+	for text, requests := range map[string]int{
+		`{"outcome":"allow"}`: 3,
+		`{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"test run"}`: 2,
+	} {
 		client := &scriptedClient{steps: []scriptedStep{
 			{err: api.StatusError{StatusCode: 400, ErrorMessage: "tools are not supported"}},
+			{responses: []api.ChatResponse{{Done: true, Message: api.Message{Content: text}}}},
 			{responses: []api.ChatResponse{{Done: true, Message: api.Message{Content: text}}}},
 		}}
 		req := ApprovalRequest{Task: "test"}
 		req.AddToolCall("1", "bash", "", map[string]any{"command": strings.Repeat("a", 8000) + " end"})
 		reviewer := AutoReviewer{Client: client, Model: "reviewer:local"}
 		approval, err := reviewer.Review(context.Background(), req)
-		if len(client.requests) != 2 {
-			t.Fatalf("requests %d, error %v", len(client.requests), err)
+		if len(client.requests) != requests {
+			t.Fatalf("requests %d, want %d, error %v", len(client.requests), requests, err)
 		}
 		next := client.requests[1]
 		if len(next.Tools) > 0 || !strings.Contains(next.Messages[1].Content, " end") || next.Truncate == nil || *next.Truncate || next.Shift == nil || *next.Shift {
