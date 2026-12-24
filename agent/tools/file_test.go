@@ -933,28 +933,57 @@ func TestReadSelectionCanceledWhileSkippingLongLine(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	src := strings.NewReader(strings.Repeat("x", maxReadBytes+1) + "\ntarget\n")
-	got, err := readLineSelection(ctx, cancelOnRead{src, cancel}, readSelection{start: 2, end: 2})
+	got, err := readLineSelection(ctx, cancelOnRead{src, cancel}, readSelection{start: 2, end: 2}, 0)
 	if !errors.Is(err, context.Canceled) || got != "" || src.Len() == 0 {
 		t.Fatalf("read returned %q, %v with %d bytes left, want cancellation before EOF", got, err, src.Len())
 	}
 }
 
-func TestReadSelectionRejectsHugeSingleLine(t *testing.T) {
+func TestReadPages(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte(strings.Repeat("x", maxReadBytes+1)), 0o644); err != nil {
+	line := strings.Repeat("世界", 20) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "note"), []byte(strings.Repeat(line, 2000)+"last"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	_, err := (&Read{}).Execute(context.Background(), agent.ToolContext{WorkingDir: dir}, map[string]any{
-		"path":  "note.txt",
-		"start": 1,
-		"end":   1,
-	})
-	if err == nil {
-		t.Fatal("expected huge selected line to fail")
+	for _, start := range []int{1, 200} {
+		args := map[string]any{"path": "note"}
+		if start != 1 {
+			args["start"], args["end"] = start, 2000
+		}
+		tc := agent.ToolContext{WorkingDir: dir, OutputLimit: 145}
+		got, err := (&Read{}).Execute(t.Context(), tc, args)
+		want := line + line + fmt.Sprintf("[Output truncated. Call read again with start=%d for more.]", start+2)
+		if err != nil || got.Content != want {
+			t.Fatalf("page = %q, %v, want %q", got.Content, err, want)
+		}
+		args["start"], args["end"] = 1999, 2001
+		got, err = (&Read{}).Execute(t.Context(), tc, args)
+		if err != nil || got.Content != line+line+"last" {
+			t.Fatalf("last page = %q, %v", got.Content, err)
+		}
 	}
-	if !strings.Contains(err.Error(), "selected content is too large") {
-		t.Fatalf("err = %v", err)
+}
+
+func TestReadContinuesLongLine(t *testing.T) {
+	line := strings.Repeat("界", maxReadBytes/3+10)
+	for _, limit := range []int{0, 80, 160} {
+		args := map[string]any{"start": 2, "end": 2}
+		read := func() string {
+			got, err := readText(t.Context(), strings.NewReader("x\n"+line+"\nafter"), limit, args)
+			if err != nil || len(got.Content) > maxReadBytes || limit > 0 && len([]rune(got.Content)) > limit {
+				t.Fatalf("page size = %d, %v", len(got.Content), err)
+			}
+			return got.Content
+		}
+		prefix, hint, ok := strings.Cut(read(), "\n")
+		want := fmt.Sprintf("start=2 column=%d", len([]rune(prefix))+1)
+		if !ok || prefix == "" || !strings.Contains(hint, want) {
+			t.Fatalf("prefix %d, hint %q", len(prefix), hint)
+		}
+		args["column"] = len([]rune(prefix)) + 1
+		if next := read(); !strings.HasPrefix(next, "界") || limit == 0 && prefix+next != line+"\n" {
+			t.Fatalf("incorrect continuation of %d bytes", len(next))
+		}
 	}
 }
 

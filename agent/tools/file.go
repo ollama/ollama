@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
@@ -37,7 +38,7 @@ func (r *Read) Name() string {
 }
 
 func (r *Read) Description() string {
-	return "Read a text file in the working directory or a command output log from this session. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
+	return "Read a text file in the working directory or a command output log from this session. Follow the continuation hint for long reads. Supported images (png, jpeg, webp) are returned as image data."
 }
 
 func (r *Read) Schema() api.ToolFunction {
@@ -53,6 +54,10 @@ func (r *Read) Schema() api.ToolFunction {
 	props.Set("end", api.ToolProperty{
 		Type:        api.PropertyType{"integer"},
 		Description: "Optional 1-based inclusive line to stop reading at.",
+	})
+	props.Set("column", api.ToolProperty{
+		Type:        api.PropertyType{"integer"},
+		Description: "1-based character in the first line, only for continuing a long line.",
 	})
 	return api.ToolFunction{
 		Name:        r.Name(),
@@ -134,7 +139,7 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 	if log != nil {
-		return readText(ctx, log, path, log.Size(), args)
+		return readText(ctx, log, toolCtx.OutputLimit, args)
 	}
 	file, info, err := openRegularFile(toolCtx.WorkingDir, path, true)
 	if err != nil {
@@ -149,36 +154,16 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if imageKind != "" {
 		return readImageResult(toolCtx, file, path, imageKind, info.Size(), args)
 	}
-	return readText(ctx, file, path, info.Size(), args)
+	return readText(ctx, file, toolCtx.OutputLimit, args)
 }
 
-func readText(ctx context.Context, file io.Reader, path string, size int64, args map[string]any) (agent.ToolResult, error) {
+func readText(ctx context.Context, file io.Reader, limit int, args map[string]any) (agent.ToolResult, error) {
 	selection, err := readSelectionFromArgs(args)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
-	if !selection.enabled && size > maxReadBytes {
-		return agent.ToolResult{}, fmt.Errorf("%s is too large to read (%d bytes)", path, size)
-	}
-
-	select {
-	case <-ctx.Done():
-		return agent.ToolResult{}, ctx.Err()
-	default:
-	}
-
-	var content string
-	if selection.enabled {
-		content, err = readLineSelection(ctx, file, selection)
-	} else {
-		var contentBytes []byte
-		contentBytes, err = readAllWithinLimit(file, maxReadBytes)
-		content = string(contentBytes)
-	}
-	if err != nil {
-		return agent.ToolResult{}, err
-	}
-	return agent.ToolResult{Content: content}, nil
+	content, err := readLineSelection(ctx, file, selection, limit)
+	return agent.ToolResult{Content: content}, err
 }
 
 func readImageResult(toolCtx agent.ToolContext, file *os.File, path, kind string, size int64, args map[string]any) (agent.ToolResult, error) {
@@ -947,10 +932,20 @@ type readSelection struct {
 	enabled bool
 	start   int
 	end     int
+	column  int
 }
 
 func readSelectionFromArgs(args map[string]any) (readSelection, error) {
-	selection := readSelection{start: 1}
+	selection := readSelection{start: 1, column: 1}
+	if column, ok, err := agent.OptionalIntArg(args, "column"); err != nil {
+		return readSelection{}, err
+	} else if ok {
+		if column < 1 {
+			return readSelection{}, fmt.Errorf("column must be greater than 0")
+		}
+		selection.enabled = true
+		selection.column = column
+	}
 
 	if start, ok, err := agent.OptionalIntArg(args, "start"); err != nil {
 		return readSelection{}, err
@@ -980,35 +975,80 @@ func readSelectionFromArgs(args map[string]any) (readSelection, error) {
 	return selection, nil
 }
 
-func readLineSelection(ctx context.Context, r io.Reader, selection readSelection) (string, error) {
+func readLineSelection(ctx context.Context, r io.Reader, selection readSelection, limit int) (string, error) {
 	reader := bufio.NewReader(r)
-	var b strings.Builder
-	for lineNo := 1; ; {
+	for line := 1; line < selection.start; {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		line, err := reader.ReadSlice('\n')
-		if lineNo >= selection.start && (selection.end == 0 || lineNo <= selection.end) {
-			if b.Len()+len(line) > maxReadBytes {
-				return "", fmt.Errorf("selected content is too large (%d byte limit)", maxReadBytes)
-			}
-			b.Write(line)
-		}
-		if err != nil {
-			if err == bufio.ErrBufferFull {
-				continue
-			}
-			if err == io.EOF {
-				break
-			}
+		_, err := reader.ReadSlice('\n')
+		switch err {
+		case nil:
+			line++
+		case bufio.ErrBufferFull:
+		case io.EOF:
+			return "", nil
+		default:
 			return "", err
 		}
-		if selection.end > 0 && lineNo >= selection.end {
+	}
+	if limit <= 0 {
+		limit = maxReadBytes
+	}
+	var b strings.Builder
+	line := selection.start
+	for n := 1 - selection.column; selection.end == 0 || line <= selection.end; n++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		ch, _, err := reader.ReadRune()
+		if n < 0 && (err == io.EOF || ch == '\n') {
+			return "", fmt.Errorf("column is past the end of line %d", selection.start)
+		}
+		if err == io.EOF {
 			break
 		}
-		lineNo++
+		if err != nil {
+			return "", err
+		}
+		if n < 0 {
+			continue
+		}
+		if n == limit || b.Len()+utf8.RuneLen(ch) > maxReadBytes {
+			return readPage(b.String(), selection), nil
+		}
+		b.WriteRune(ch)
+		if ch == '\n' {
+			line++
+		}
 	}
 	return b.String(), nil
+}
+
+// Keep the hint inside both limits so the session won't truncate the page a second time.
+func readPage(text string, selection readSelection) string {
+	runes := []rune(text)
+	nextLine := "[Output truncated. Call read again with start=%d for more.]"
+	nextColumn := "\n[Output truncated. Call read again with start=%d column=%d for more.]"
+	// Keep room for content when the remaining budget is tiny.
+	if len(runes) < 2*len(nextColumn) {
+		nextLine = "[Continue with start=%d]"
+		nextColumn = "\n[Continue with start=%d column=%d]"
+	}
+	// Reserve the longest possible line hint, then back up to a complete line.
+	reserve := len(fmt.Sprintf(nextLine, selection.start+strings.Count(text, "\n")))
+	for i := len(runes) - reserve; i > 0; i-- {
+		if runes[i-1] == '\n' {
+			page := string(runes[:i])
+			return page + fmt.Sprintf(nextLine, selection.start+strings.Count(page, "\n"))
+		}
+	}
+	// Even one line doesn't fit. Resume at a character boundary.
+	keep := len(runes) - len(fmt.Sprintf(nextColumn, selection.start, selection.column+len(runes)))
+	if keep < 1 {
+		return string(runes[:max(0, len(runes)-1)]) + "…"
+	}
+	return string(runes[:keep]) + fmt.Sprintf(nextColumn, selection.start, selection.column+keep)
 }
 
 func plural(n int) string {

@@ -32,6 +32,7 @@ func TestShellLogAccess(t *testing.T) {
 	if read.RequiresApproval(args, ctx.WorkingDir) {
 		t.Fatal("read of this session's own log needed approval")
 	}
+	ctx.OutputLimit = 0
 	got, err := read.Execute(t.Context(), ctx, args)
 	if err != nil || !strings.Contains(got.Content, "first") || !strings.Contains(got.Content, "failed check") {
 		t.Fatalf("expected stdout and stderr, got %q, %v", got.Content, err)
@@ -260,8 +261,8 @@ func TestShellOutputLargeLog(t *testing.T) {
 	}
 	read := &Read{Outputs: &outputs}
 	args := map[string]any{"path": got.path}
-	if _, err := read.Execute(t.Context(), agent.ToolContext{}, args); err == nil {
-		t.Fatal("reading the entire large log bypassed read limits")
+	if page, err := read.Execute(t.Context(), agent.ToolContext{OutputLimit: 1100}, args); err != nil || !strings.HasSuffix(page.Content, "[Output truncated. Call read again with start=2 for more.]") {
+		t.Fatalf("large log page = %q, %v", page.Content, err)
 	}
 	args["start"] = got.saved.lines
 	line, err := read.Execute(t.Context(), agent.ToolContext{}, args)
