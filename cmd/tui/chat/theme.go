@@ -104,9 +104,6 @@ var (
 	chatErrorStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color(chatAnsiRed))
 
-	chatFullAccessStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.AdaptiveColor{Light: "#906619", Dark: "#d6ae63"})
-
 	chatCommandNameStyle = lipgloss.NewStyle()
 
 	chatPickerTitleStyle = lipgloss.NewStyle().

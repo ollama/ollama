@@ -257,16 +257,18 @@ func TestAutoFooterFollowsReviewerAvailability(t *testing.T) {
 	}
 }
 
-func TestFullFooterUsesYellowInBasicANSI(t *testing.T) {
+func TestPermissionFooterStyle(t *testing.T) {
 	profile := lipgloss.ColorProfile()
 	lipgloss.SetColorProfile(termenv.ANSI)
 	defer lipgloss.SetColorProfile(profile)
 
-	s := State{SessionState: SessionState{Model: "writer", Permissions: &agent.ApprovalState{}}}
-	s.Permissions.SetMode(agent.ApprovalModeFull)
-	footer := newLayout(80, 24).footer(s, &transcript{}, false, false)
-	if !strings.HasPrefix(footer, "\x1b[33mwriter  ·  full") {
-		t.Fatalf("expected yellow full-access footer, got %q", footer)
+	s := State{SessionState: SessionState{Model: "writer", Permissions: &agent.ApprovalState{}, Reviewer: "reviewer"}}
+	for _, mode := range []agent.ApprovalMode{agent.ApprovalModeReview, agent.ApprovalModeAuto, agent.ApprovalModeFull} {
+		s.Permissions.SetMode(mode)
+		footer := newLayout(80, 24).footer(s, &transcript{}, false, false)
+		if !strings.HasPrefix(footer, "\x1b[2mwriter  ·  "+mode.String()) {
+			t.Errorf("expected a dim footer for %s, got %q", mode, footer)
+		}
 	}
 }
 

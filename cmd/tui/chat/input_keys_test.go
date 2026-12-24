@@ -2,11 +2,56 @@ package chat
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 )
+
+func TestSplitEscapeInput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows uses console input events")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	in := keyInput{File: r}
+	buf := make([]byte, 256)
+	for _, tc := range []struct{ input, want string }{
+		{"\x1b[27;2;13~", "\n"},
+		{"\x1b[B", "\x1b[B"},
+	} {
+		if _, err := w.WriteString("draft" + tc.input); err != nil {
+			t.Fatal(err)
+		}
+		// Force the first read to stop at ESC, with the rest already available.
+		n, err := in.Read(buf[:len("draft\x1b")])
+		if err != nil || string(buf[:n]) != "draft" {
+			t.Fatalf("first read for %q = %q, %v", tc.input, buf[:n], err)
+		}
+		n, err = in.Read(buf)
+		if err != nil || string(buf[:n]) != tc.want {
+			t.Fatalf("second read for %q = %q, %v", tc.input, buf[:n], err)
+		}
+	}
+
+	if _, err := w.WriteString("\x1b"); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.AfterFunc(time.Second, func() { w.Close() })
+	n, err := in.Read(buf)
+	if !timeout.Stop() {
+		t.Fatal("standalone Escape waited for more input")
+	}
+	if err != nil || string(buf[:n]) != "\x1b" {
+		t.Fatalf("standalone Escape = %q, %v", buf[:n], err)
+	}
+}
 
 func TestKittyKeyInput(t *testing.T) {
 	const paste = ansi.BracketedPasteStart + "do not submit\x1b[13;2u\x1b[99;5u" + ansi.BracketedPasteEnd
