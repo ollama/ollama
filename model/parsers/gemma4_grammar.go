@@ -4,23 +4,31 @@ import "strings"
 
 // ToolCallGrammar checks the syntax of a call independently of which tool
 // or arguments the model picks. The prompt is the final, rendered prompt.
-func (p *Gemma4Parser) ToolCallGrammar(prompt string) string {
+// A runner that accepts a prefix can reuse the compiled grammar when the
+// renderer has already opened the thought in the prompt.
+func (p *Gemma4Parser) ToolCallGrammar(prompt string, canPrefill bool) (grammar, prefix string) {
 	if len(p.tools) == 0 {
-		return ""
+		return "", ""
 	}
 	if !p.thinkingEnabled {
-		return gemma4ToolCallGrammar
+		return gemma4ToolCallGrammar, ""
 	}
 	if p.state == Gemma4CollectingThinking {
-		if strings.HasSuffix(prompt, gemma4ThinkingOpenTag+"thought\n") {
-			return "root ::= t0 \"<channel|>\" response\n" + gemma4ThinkingRules
+		const open = gemma4ThinkingOpenTag + "thought\n"
+		if strings.HasSuffix(prompt, open) {
+			if canPrefill {
+				return gemma4ThinkingGrammar, open
+			}
+			return "root ::= t0 \"<channel|>\" response\n" + gemma4ThinkingRules, ""
 		}
 		// Truncation can leave a tool result without the assistant turn
 		// that would have opened the next thought.
 		p.state = Gemma4CollectingContent
 	}
-	return "root ::= response\n" + gemma4ThinkingRules
+	return gemma4ThinkingGrammar, ""
 }
+
+const gemma4ThinkingGrammar = "root ::= response\n" + gemma4ThinkingRules
 
 const gemma4ToolCallGrammar = `root ::= t0 (call t0)*
 t2 ::= [^<t] t0 | "<" t1 | "t" t3 | ""

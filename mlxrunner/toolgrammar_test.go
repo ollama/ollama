@@ -1,6 +1,7 @@
 package mlxrunner
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -52,7 +53,7 @@ func gemma4Tokenize(t *testing.T, vocab []string, s string) []int32 {
 	return ids
 }
 
-func checkGemma4Grammar(t *testing.T, grammar, input string, valid bool) {
+func checkGemma4Grammar(t *testing.T, req llm.CompletionRequest, input string, valid bool) {
 	t.Helper()
 	path, err := mlx.LoadedLibraryPath()
 	if err != nil {
@@ -68,11 +69,20 @@ func checkGemma4Grammar(t *testing.T, grammar, input string, valid bool) {
 	}
 	t.Cleanup(compiler.Close)
 
-	matcher, err := compiler.Compile(string(requestGrammar(llm.CompletionRequest{Grammar: grammar})))
+	engine := &grammarEngine{compiler: compiler}
+	compilation, err := engine.prepare(requestGrammar(req), gemma4Tokenize(t, vocab, req.GrammarPrefix))
 	if err != nil {
-		t.Fatalf("%v\n%s", err, grammar)
+		t.Fatal(err)
 	}
-	t.Cleanup(matcher.Close)
+	t.Cleanup(compilation.close)
+	g, err := compilation.resolve(t.Context())
+	if err != nil {
+		t.Fatalf("%v\n%s", err, req.Grammar)
+	}
+	if g == nil {
+		t.Fatal("missing tool grammar")
+	}
+	matcher := g.m
 
 	ids := gemma4Tokenize(t, vocab, input)
 	mask := make([]int32, (len(vocab)+31)/32)
@@ -96,7 +106,8 @@ func checkGemma4Grammar(t *testing.T, grammar, input string, valid bool) {
 func TestGemma4ToolGrammar(t *testing.T) {
 	p := parsers.ParserForName("gemma4").(*parsers.Gemma4Parser)
 	p.Init(api.Tools{{Type: "function", Function: api.ToolFunction{Name: "get_weather"}}}, nil, nil)
-	grammar := p.ToolCallGrammar("")
+	var req llm.CompletionRequest
+	req.Grammar, req.GrammarPrefix = p.ToolCallGrammar("", true)
 
 	// Text is free and calls only need the right format: any tool name,
 	// keys in any order and any well-formed values pass.
@@ -127,11 +138,36 @@ func TestGemma4ToolGrammar(t *testing.T) {
 		"<|tool_call>call:f{a:1}<tool_call|><|tool_call><eos>", // call cut short
 	}
 	for _, s := range accepted {
-		checkGemma4Grammar(t, grammar, s, true)
+		checkGemma4Grammar(t, req, s, true)
 	}
 	for _, s := range rejected {
-		checkGemma4Grammar(t, grammar, s, false)
+		checkGemma4Grammar(t, req, s, false)
 	}
+}
+
+func TestGemma4ToolGrammarReuse(t *testing.T) {
+	const open = "<|channel>thought\n"
+	tools := api.Tools{{Type: "function", Function: api.ToolFunction{Name: "record"}}}
+	think := &api.ThinkValue{Value: true}
+	p := parsers.ParserForName("gemma4").(*parsers.Gemma4Parser)
+	var first, followup llm.CompletionRequest
+	p.Init(tools, &api.Message{Role: "user"}, think)
+	first.Grammar, first.GrammarPrefix = p.ToolCallGrammar("<|turn>model\n", true)
+	p.Init(tools, &api.Message{Role: "tool"}, think)
+	followup.Grammar, followup.GrammarPrefix = p.ToolCallGrammar("<tool_response|>"+open, true)
+
+	// XGrammar caches the serialized structural tag.
+	if first.Grammar == "" || !bytes.Equal(requestGrammar(first), requestGrammar(followup)) {
+		t.Fatal("tool result changed the MLX grammar cache key")
+	}
+	if first.GrammarPrefix != "" || followup.GrammarPrefix != open {
+		t.Fatalf("unexpected grammar prefixes %q and %q", first.GrammarPrefix, followup.GrammarPrefix)
+	}
+	t.Run("prefilled matcher", func(t *testing.T) {
+		checkGemma4Grammar(t, followup, "<|tool_call>", false)
+		checkGemma4Grammar(t, followup, "<eos>", false)
+		checkGemma4Grammar(t, followup, "<channel|><|tool_call>call:record{}<tool_call|><eos>", true)
+	})
 }
 
 func TestGemma4ToolRoundTrip(t *testing.T) {
@@ -173,7 +209,7 @@ func TestGemma4ToolRoundTrip(t *testing.T) {
 			want := api.Message{Role: "assistant", Thinking: tc.thought, ToolCalls: calls}
 			full := render(append(messages, want))
 
-			// Only the generated part of the turn goes through the grammar and parser.
+			// Only the generated part of the turn goes through the parser.
 			reply, ok := strings.CutPrefix(full, prompt)
 			if !ok {
 				t.Fatalf("rendered turn does not start with the generation prompt: %q", full)
@@ -183,22 +219,25 @@ func TestGemma4ToolRoundTrip(t *testing.T) {
 				t.Fatalf("missing tool response boundary in %q", reply)
 			}
 
-			newParser := func() (*parsers.Gemma4Parser, string) {
+			newParser := func() *parsers.Gemma4Parser {
 				p := parsers.ParserForName("gemma4").(*parsers.Gemma4Parser)
 				p.Init(tools, &messages[len(messages)-1], think)
-				return p, p.ToolCallGrammar(prompt)
+				return p
 			}
 			t.Run("grammar", func(t *testing.T) {
-				_, grammar := newParser()
-				checkGemma4Grammar(t, grammar, reply+"<eos>", true)
-				if think.Bool() {
-					prefix, _, _ := strings.Cut(reply, "<channel|>")
-					checkGemma4Grammar(t, grammar, prefix+"<|tool_call>", false)
+				for _, canPrefill := range []bool{false, true} {
+					var req llm.CompletionRequest
+					req.Grammar, req.GrammarPrefix = newParser().ToolCallGrammar(prompt, canPrefill)
+					checkGemma4Grammar(t, req, reply+"<eos>", true)
+					if think.Bool() {
+						prefix, _, _ := strings.Cut(reply, "<channel|>")
+						checkGemma4Grammar(t, req, prefix+"<|tool_call>", false)
+					}
 				}
 			})
 
 			for _, size := range []int{len(reply), 1} {
-				p, _ := newParser()
+				p := newParser()
 				got := api.Message{Role: "assistant"}
 				for i := 0; i < len(reply); i += size {
 					end := min(i+size, len(reply))

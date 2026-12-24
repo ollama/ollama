@@ -2987,16 +2987,18 @@ func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Pa
 
 // grammarForCompletion returns the parser's tool call grammar, when it has
 // one. A format already constrains the response, so it wins.
-func grammarForCompletion(parser parsers.Parser, format json.RawMessage, prompt string) string {
+func grammarForCompletion(parser parsers.Parser, format json.RawMessage, prompt string, canPrefill bool) (grammar, prefix string) {
 	switch string(format) {
 	case "", `null`, `""`:
 	default:
-		return ""
+		return "", ""
 	}
-	if p, ok := parser.(interface{ ToolCallGrammar(string) string }); ok {
-		return p.ToolCallGrammar(prompt)
+	if p, ok := parser.(interface {
+		ToolCallGrammar(string, bool) (string, string)
+	}); ok {
+		return p.ToolCallGrammar(prompt, canPrefill)
 	}
-	return ""
+	return "", ""
 }
 
 func leadingBOSForModel(m *Model) string {
@@ -3462,6 +3464,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		var parserErr error
 
 		thinkingClose, formatFrames := prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
+		grammar, prefix := grammarForCompletion(builtinParser, req.Format, prompt, m.IsMLX())
 		err := r.Completion(ctx, llm.CompletionRequest{
 			Prompt:          prompt,
 			Segments:        segments,
@@ -3478,7 +3481,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
-			Grammar:         grammarForCompletion(builtinParser, req.Format, prompt),
+			Grammar:         grammar,
+			GrammarPrefix:   prefix,
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return

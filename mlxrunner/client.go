@@ -124,14 +124,15 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 }
 
 type CompletionRequest struct {
-	Prompt       string
-	Segments     []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
-	Media        []llm.MediaData
-	Format       json.RawMessage
-	Options      api.Options
-	Logprobs     bool
-	TopLogprobs  int
-	JSONDocument bool
+	Prompt        string
+	Segments      []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
+	Media         []llm.MediaData
+	Format        json.RawMessage
+	GrammarPrefix string `json:",omitempty"`
+	Options       api.Options
+	Logprobs      bool
+	TopLogprobs   int
+	JSONDocument  bool
 }
 
 type CompletionResponse struct {
@@ -253,13 +254,14 @@ func jsonString(s string) string {
 // Completion implements llm.LlamaServer.
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
-		Prompt:       req.Prompt,
-		Segments:     req.Segments,
-		Media:        req.Media,
-		Format:       requestGrammar(req),
-		Logprobs:     req.Logprobs,
-		TopLogprobs:  req.TopLogprobs,
-		JSONDocument: req.JSONDocument,
+		Prompt:        req.Prompt,
+		Segments:      req.Segments,
+		Media:         req.Media,
+		Format:        requestGrammar(req),
+		GrammarPrefix: req.GrammarPrefix,
+		Logprobs:      req.Logprobs,
+		TopLogprobs:   req.TopLogprobs,
+		JSONDocument:  req.JSONDocument,
 	}
 	if req.Options != nil {
 		creq.Options = *req.Options

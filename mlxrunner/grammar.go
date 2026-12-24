@@ -130,7 +130,7 @@ func (e *grammarEngine) close() {
 // launches and returns the grammar compilation; a format that asks for none
 // returns nil. Safe on a nil subsystem, which reports structured output
 // unavailable.
-func (e *grammarEngine) prepare(format json.RawMessage) (*grammarCompilation, error) {
+func (e *grammarEngine) prepare(format json.RawMessage, prefix []int32) (*grammarCompilation, error) {
 	source, err := parseGrammar(format)
 	if err != nil || source == "" {
 		return nil, err
@@ -138,7 +138,7 @@ func (e *grammarEngine) prepare(format json.RawMessage) (*grammarCompilation, er
 	if e == nil {
 		return nil, api.StatusError{StatusCode: http.StatusNotImplemented, ErrorMessage: "structured output is unavailable"}
 	}
-	return e.compile(source), nil
+	return e.compile(source, prefix), nil
 }
 
 // parseGrammar returns the format's structural tag, or "" when the format
@@ -208,7 +208,7 @@ func parseGrammar(format json.RawMessage) (string, error) {
 	return string(format), nil
 }
 
-func (e *grammarEngine) compile(source string) *grammarCompilation {
+func (e *grammarEngine) compile(source string, prefix []int32) *grammarCompilation {
 	c := &grammarCompilation{done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
@@ -235,6 +235,14 @@ func (e *grammarEngine) compile(source string) *grammarCompilation {
 				ErrorMessage: fmt.Sprintf("invalid structured output grammar: %v", err),
 			}
 			return
+		}
+		// Prime only this request's matcher, keeping the compiled grammar reusable.
+		for _, id := range prefix {
+			if err := matcher.Accept(id); err != nil {
+				matcher.Close()
+				c.err = fmt.Errorf("invalid grammar prefix: %w", err)
+				return
+			}
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()

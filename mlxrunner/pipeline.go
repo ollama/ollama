@@ -115,7 +115,11 @@ func (r *Runner) Prepare(request *request) (err error) {
 
 	// Launched first so the compile overlaps tokenization and media
 	// preparation as well as prefill.
-	grammar, err := r.grammarEngine.prepare(request.Format)
+	var prefix []int32
+	if request.GrammarPrefix != "" {
+		prefix = r.Tokenizer.Encode(request.GrammarPrefix, false)
+	}
+	grammar, err := r.grammarEngine.prepare(request.Format, prefix)
 	if err != nil {
 		return err
 	}
