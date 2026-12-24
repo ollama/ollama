@@ -1098,6 +1098,31 @@ func TestSnapshotBeyondPrefillSkipped(t *testing.T) {
 	})
 }
 
+// TestCausalMediaPrefixReuseStopsBeforeExpansion verifies that repeated
+// requests with causal media do not restore cache history past an encoded
+// vision expansion. The text prefix before the media remains reusable.
+func TestCausalMediaPrefixReuseStopsBeforeExpansion(t *testing.T) {
+	forEachEnv(t, func(t *testing.T, env *testEnv) {
+		pc := env.pc
+		inputs := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+		items := []mediaItem{{pos: 3, length: 4, fold: 1 << 31, item: &model.PreparedItem{Causal: true}}}
+
+		first := pc.begin(inputs, items)
+		first.schedulePrefillSnapshots([]int{items[0].pos})
+		base := pc.minCacheOffset()
+		if base < len(inputs)-1 {
+			feedAll(pc.caches, inputs[base:len(inputs)-1])
+		}
+		first.close()
+
+		second := pc.begin(inputs, items)
+		if got := len(inputs) - len(second.remaining); got > items[0].pos {
+			t.Fatalf("causal media prefix reused %d tokens, crossed media at %d", got, items[0].pos)
+		}
+		second.close()
+	})
+}
+
 // TestAtomicMediaBoundaries verifies that a non-causal media item is never
 // split by the cache: a capture scheduled inside its tokens lands at their
 // end, and a prompt whose match ends inside them resumes before them.

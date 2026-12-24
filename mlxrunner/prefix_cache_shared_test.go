@@ -49,6 +49,26 @@ func TestPrefixCacheSharesSavedPrefix(t *testing.T) {
 	}
 }
 
+func TestPrefixCachePeerReuseStopsBeforeCausalMedia(t *testing.T) {
+	source, destination := newRecurrentEnv(), newRecurrentEnv()
+	defer source.pc.close()
+	defer destination.pc.close()
+
+	inputs := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9}
+	items := []mediaItem{{pos: 3, length: 4, fold: 1 << 31, item: &model.PreparedItem{Causal: true}}}
+	active := source.pc.begin(inputs, items)
+	active.schedulePrefillSnapshots([]int{items[0].pos})
+	feedAll(source.caches, inputs[:len(inputs)-1])
+	active.attachPrefillSnapshots()
+
+	fork := destination.pc.begin(inputs, items, source.pc)
+	if got := len(inputs) - len(fork.remaining); got > items[0].pos {
+		t.Fatalf("peer reused %d tokens past causal media at %d", got, items[0].pos)
+	}
+	active.close()
+	fork.close()
+}
+
 func TestPrefixCacheSharedPrefixSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string

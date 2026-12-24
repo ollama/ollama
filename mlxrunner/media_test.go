@@ -27,6 +27,26 @@ func TestEffectiveKeyTokens(t *testing.T) {
 	}
 }
 
+func TestMediaPrefixLimitStopsBeforeMedia(t *testing.T) {
+	items := []mediaItem{
+		{pos: 10, length: 4, item: &model.PreparedItem{Causal: true}},
+		{pos: 40, length: 8, item: &model.PreparedItem{Causal: true}},
+	}
+	for _, tc := range []struct {
+		reuse, want int
+	}{
+		{5, 5},
+		{10, 10},
+		{12, 10},
+		{44, 10},
+		{100, 10},
+	} {
+		if got := mediaPrefixLimit(items, tc.reuse); got != tc.want {
+			t.Errorf("mediaPrefixLimit(reuse=%d) = %d, want %d", tc.reuse, got, tc.want)
+		}
+	}
+}
+
 func TestExtendChunk(t *testing.T) {
 	m := &requestMedia{
 		items: []mediaItem{
