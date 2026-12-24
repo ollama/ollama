@@ -275,7 +275,6 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 	followUpMessages = append(followUpMessages, w.chatReq.Messages...)
 
 	followUpTools := append(api.Tools(nil), w.chatReq.Tools...)
-	usage := initialUsage
 	logutil.TraceContext(ctx, "anthropic middleware: web_search loop init",
 		"model", w.req.Model,
 		"tool_call", anthropic.TraceToolCall(initialToolCall),
@@ -287,7 +286,13 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 	currentResponse := initialResponse
 	currentToolCall := initialToolCall
 
-	var serverContent []anthropic.ContentBlock
+	response := anthropic.MessagesResponse{
+		ID:    w.inner.id,
+		Type:  "message",
+		Role:  "assistant",
+		Model: w.req.Model,
+		Usage: initialUsage,
+	}
 
 	for loop := 1; loop <= maxLoops; loop++ {
 		query := extractQueryFromToolCall(&currentToolCall)
@@ -300,7 +305,7 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 			return anthropic.MessagesResponse{}, &webSearchLoopError{
 				code:  "invalid_request",
 				query: "",
-				usage: usage,
+				usage: response.Usage,
 			}
 		}
 
@@ -315,7 +320,7 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 			return anthropic.MessagesResponse{}, &webSearchLoopError{
 				code:  "unavailable",
 				query: query,
-				usage: usage,
+				usage: response.Usage,
 				err:   err,
 			}
 		}
@@ -326,7 +331,7 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 
 		toolUseID := loopServerToolUseID(w.inner.id, loop)
 		searchResults := anthropic.ConvertOllamaToAnthropicResults(searchResp)
-		serverContent = append(serverContent,
+		response.Content = append(response.Content,
 			anthropic.ContentBlock{
 				Type:  "server_tool_use",
 				ID:    toolUseID,
@@ -350,6 +355,12 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 
 		followUpResponse, err := w.callFollowUpChat(ctx, followUpMessages, followUpTools)
 		if err != nil {
+			if anthropic.IsPromptTooLong(err) {
+				// The original prompt fit and the search succeeded. Keep the
+				// results so the client can compact and continue the turn.
+				response.StopReason = "model_context_window_exceeded"
+				return response, nil
+			}
 			logutil.TraceContext(ctx, "anthropic middleware: followup /api/chat failed",
 				"loop", loop,
 				"query", query,
@@ -358,7 +369,7 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 			return anthropic.MessagesResponse{}, &webSearchLoopError{
 				code:  "api_error",
 				query: query,
-				usage: usage,
+				usage: response.Usage,
 				err:   err,
 			}
 		}
@@ -368,9 +379,9 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 		)
 
 		followUpUsage := anthropic.UsageFromMetrics(followUpResponse.Metrics)
-		usage.InputTokens += followUpUsage.InputTokens
-		usage.CacheReadInputTokens = addOptionalInts(usage.CacheReadInputTokens, followUpUsage.CacheReadInputTokens)
-		usage.OutputTokens += followUpUsage.OutputTokens
+		response.Usage.InputTokens += followUpUsage.InputTokens
+		response.Usage.CacheReadInputTokens = addOptionalInts(response.Usage.CacheReadInputTokens, followUpUsage.CacheReadInputTokens)
+		response.Usage.OutputTokens += followUpUsage.OutputTokens
 
 		nextToolCall, hasWebSearch, hasOtherTools := findWebSearchToolCall(followUpResponse.Message.ToolCalls)
 		if hasWebSearch && hasOtherTools {
@@ -379,12 +390,15 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 		}
 
 		if !hasWebSearch {
-			finalResponse := w.combineServerAndFinalContent(serverContent, followUpResponse, usage)
+			final := anthropic.ToMessagesResponse(w.inner.id, w.inner.withContextStopReason(followUpResponse))
+			response.Content = append(response.Content, final.Content...)
+			response.StopReason = final.StopReason
+			response.StopSequence = final.StopSequence
 			logutil.TraceContext(ctx, "anthropic middleware: web_search loop complete",
 				"loop", loop,
-				"resp", anthropic.TraceMessagesResponse(finalResponse),
+				"resp", anthropic.TraceMessagesResponse(response),
 			)
-			return finalResponse, nil
+			return response, nil
 		}
 
 		currentResponse = followUpResponse
@@ -393,7 +407,7 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 
 	maxLoopQuery := extractQueryFromToolCall(&currentToolCall)
 	maxLoopToolUseID := loopServerToolUseID(w.inner.id, maxLoops+1)
-	serverContent = append(serverContent,
+	response.Content = append(response.Content,
 		anthropic.ContentBlock{
 			Type:  "server_tool_use",
 			ID:    maxLoopToolUseID,
@@ -410,19 +424,11 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 		},
 	)
 
-	maxResponse := anthropic.MessagesResponse{
-		ID:         w.inner.id,
-		Type:       "message",
-		Role:       "assistant",
-		Model:      w.req.Model,
-		Content:    serverContent,
-		StopReason: "end_turn",
-		Usage:      usage,
-	}
+	response.StopReason = "end_turn"
 	logutil.TraceContext(ctx, "anthropic middleware: web_search loop max reached",
-		"resp", anthropic.TraceMessagesResponse(maxResponse),
+		"resp", anthropic.TraceMessagesResponse(response),
 	)
-	return maxResponse, nil
+	return response, nil
 }
 
 func (w *WebSearchAnthropicWriter) startLoopWorker(initialResponse api.ChatResponse, initialToolCall api.ToolCall) {
@@ -526,25 +532,6 @@ func (w *WebSearchAnthropicWriter) startLoopContext() (context.Context, context.
 		return w.newLoopContext()
 	}
 	return context.WithTimeout(context.Background(), 5*time.Minute)
-}
-
-func (w *WebSearchAnthropicWriter) combineServerAndFinalContent(serverContent []anthropic.ContentBlock, finalResponse api.ChatResponse, usage anthropic.Usage) anthropic.MessagesResponse {
-	converted := anthropic.ToMessagesResponse(w.inner.id, w.inner.withContextStopReason(finalResponse))
-
-	content := make([]anthropic.ContentBlock, 0, len(serverContent)+len(converted.Content))
-	content = append(content, serverContent...)
-	content = append(content, converted.Content...)
-
-	return anthropic.MessagesResponse{
-		ID:           w.inner.id,
-		Type:         "message",
-		Role:         "assistant",
-		Model:        w.req.Model,
-		Content:      content,
-		StopReason:   converted.StopReason,
-		StopSequence: converted.StopSequence,
-		Usage:        usage,
-	}
 }
 
 func formatWebSearchResultsForToolMessage(results []anthropic.OllamaWebSearchResult) string {

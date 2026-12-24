@@ -326,6 +326,8 @@ For local models, `/v1/messages` keeps the full conversation. If the prompt leav
 
 If the prompt fits, generation can start even when `max_tokens` exceeds the remaining space. If the window fills first, Ollama returns the partial response with `stop_reason` set to `model_context_window_exceeded`. Reaching the requested output limit returns `max_tokens`. In a stream, the final `message_delta` event carries the stop reason.
 
+If web search results leave no room to continue, Ollama returns the completed search results with `stop_reason` set to `model_context_window_exceeded`. The client can compact the conversation and retry.
+
 #### Streaming events
 
 - [x] `message_start`

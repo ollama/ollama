@@ -9,6 +9,7 @@ import (
 const (
 	UnknownOllamaKeyErrMsg = "unknown ollama key"
 	InvalidModelNameErrMsg = "invalid model name"
+	PromptTooLongErrMsg    = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
 )
 
 // TODO: This should have a structured response from the API

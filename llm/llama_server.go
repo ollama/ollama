@@ -49,6 +49,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/types/errtypes"
 )
 
 var grammarJSON = `
@@ -2824,7 +2825,7 @@ func extractLlamaServerErrorMessage(body []byte) string {
 	return ""
 }
 
-const promptTooLongMessage = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
+const promptTooLongMessage = errtypes.PromptTooLongErrMsg
 
 func isEmbeddingInputLimitError(errMsg string) bool {
 	msg := strings.ToLower(errMsg)

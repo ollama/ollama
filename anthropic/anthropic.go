@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/auth"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -45,6 +46,31 @@ var promptTooLongPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^The prompt is too long: ([0-9]+), model maximum context length: ([0-9]+)(?: \(ref: [^()]+\))?$`),
 }
 
+func promptTooLongCounts(message string) (tokens, limit int, ok bool) {
+	for _, pattern := range promptTooLongPatterns {
+		if m := pattern.FindStringSubmatch(message); m != nil {
+			tokens, err := strconv.Atoi(m[1])
+			limit, limitErr := strconv.Atoi(m[2])
+			return tokens, limit, err == nil && limitErr == nil && limit > 0 && tokens >= limit
+		}
+	}
+	return 0, 0, false
+}
+
+// IsPromptTooLong recognizes context overflow from a follow-up /api/chat request.
+func IsPromptTooLong(err error) bool {
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	// The native endpoint omits token counts when Ollama checks the prompt itself.
+	if status.ErrorMessage == errtypes.PromptTooLongErrMsg {
+		return true
+	}
+	_, _, ok := promptTooLongCounts(status.ErrorMessage)
+	return ok
+}
+
 // PromptTooLongMessage includes the counts used by clients to compact history.
 func PromptTooLongMessage(tokens, limit int) string {
 	// A prompt that fills the window must leave at least one generation slot.
@@ -60,15 +86,8 @@ func NewError(code int, message string) ErrorResponse {
 	switch code {
 	case http.StatusBadRequest:
 		etype = "invalid_request_error"
-		for _, pattern := range promptTooLongPatterns {
-			if m := pattern.FindStringSubmatch(message); m != nil {
-				tokens, err := strconv.Atoi(m[1])
-				limit, limitErr := strconv.Atoi(m[2])
-				if err == nil && limitErr == nil && limit > 0 && tokens >= limit {
-					message = PromptTooLongMessage(tokens, limit)
-				}
-				break
-			}
+		if tokens, limit, ok := promptTooLongCounts(message); ok {
+			message = PromptTooLongMessage(tokens, limit)
 		}
 	case http.StatusUnauthorized:
 		etype = "authentication_error"

@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ollama/ollama/anthropic"
+	"github.com/ollama/ollama/api"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/middleware"
@@ -85,5 +86,72 @@ func TestAnthropicContextWindow(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestAnthropicWebSearchContextWindow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+	t.Setenv("OLLAMA_NO_CLOUD", "")
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+	t.Setenv("OLLAMA_GO_TEMPLATE", "")
+
+	mock := mockRunner{contextLength: 4096}
+	s := newServerWithMockRunner(t, &mock)
+	createMinimalGGUFModel(t, s, "native", gguftest.KV{"tokenizer.chat_template": "{{ tools }} {{ messages }}"}, "", nil)
+	router := gin.New()
+	router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(), s.ChatHandler)
+	router.POST("/api/chat", s.ChatHandler)
+	router.POST("/web_search", func(c *gin.Context) {
+		c.JSON(http.StatusOK, api.WebSearchResponse{Results: []api.WebSearchResult{{
+			Title: "Test", URL: "https://example.com", Content: "search result",
+		}}})
+	})
+	backend := httptest.NewServer(router)
+	defer backend.Close()
+	t.Setenv("OLLAMA_HOST", backend.URL)
+	originalEndpoint := anthropic.WebSearchEndpoint
+	anthropic.WebSearchEndpoint = backend.URL + "/web_search"
+	t.Cleanup(func() { anthropic.WebSearchEndpoint = originalEndpoint })
+
+	mock.ChatFn = func(_ context.Context, req llm.ChatRequest, yield func(llm.ChatResponse)) error {
+		if last := req.Messages[len(req.Messages)-1]; last.Role == "tool" {
+			if req.Shift || len(req.Messages) != 3 || !strings.Contains(last.Content, "search result") {
+				t.Errorf("unexpected follow-up: %+v", req)
+			}
+			return llm.PromptTooLongError{PromptTokens: 5010, ContextLength: 4096}
+		}
+		args := api.NewToolCallFunctionArguments()
+		args.Set("query", "test")
+		yield(llm.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{{
+			ID: "call_1", Function: api.ToolCallFunction{Name: "web_search", Arguments: args},
+		}}}})
+		yield(llm.ChatResponse{Done: true, DoneReason: llm.DoneReasonStop, PromptEvalCount: 12, EvalCount: 3})
+		return nil
+	}
+
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"native","max_tokens":100,"stream":%t,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`, stream)
+			w := NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			got := w.Body.String()
+			if w.Code != http.StatusOK || strings.Contains(got, "api_error") {
+				t.Fatalf("expected completed search, got %d %s", w.Code, got)
+			}
+			for _, want := range []string{
+				`"server_tool_use"`, `"web_search_tool_result"`, `"https://example.com"`,
+				`"stop_reason":"model_context_window_exceeded"`,
+				`"input_tokens":12`, `"output_tokens":3`,
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %s in %s", want, got)
+				}
+			}
+			if stream && (strings.Count(got, "event: message_delta") != 1 || strings.Count(got, "event: message_stop") != 1) {
+				t.Fatalf("expected one final delta and stop event, got %s", got)
+			}
+		})
 	}
 }
