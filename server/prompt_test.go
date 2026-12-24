@@ -621,7 +621,7 @@ func TestChatPromptGlimmer15ImageLookalikes(t *testing.T) {
 	if err != nil || len(media) != 3 {
 		t.Fatalf("media = %v, err = %v", media, err)
 	}
-	for i, marker := range []string{"[img-0]", "[img-1] explain [img-file]", "[img-2]"} {
+	for i, marker := range []string{"[img-0]", "[img-1]explain [img-file]", "[img-2]"} {
 		if start := strings.Index(prompt, marker); start < 0 || !slices.Equal(media[i].TagOffsets, []int{start}) {
 			t.Errorf("image %d offsets %v, want [%d] in %q", i, media[i].TagOffsets, start, prompt)
 		}
@@ -891,5 +891,24 @@ func TestChatPromptSegmentsFitAtNumCtx(t *testing.T) {
 		if kept := strings.Contains(prompt, "first"); kept != keep {
 			t.Errorf("NumCtx %d for a %d-token prompt: first message kept %v, want %v", numCtx, len(full), kept, keep)
 		}
+	}
+}
+
+// A developer message replaces the model's default system prompt, as a system
+// message does.
+func TestChatPromptNemoChonkDeveloperIsSystem(t *testing.T) {
+	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "nemochonk"}, System: "Model default."}
+	opts := api.DefaultOptions()
+	render := func(role string) string {
+		messages := []api.Message{{Role: role, Content: "Be brief."}, {Role: "user", Content: "Hi"}}
+		prompt, _, _, err := chatPrompt(t.Context(), &m, nil, &opts, chatMessagesForRequest(&m, messages), nil, nil, false)
+		if err != nil {
+			t.Fatalf("%s: %v", role, err)
+		}
+		return prompt
+	}
+	dev, sys := render("developer"), render("system")
+	if dev != sys || strings.Contains(dev, "Model default.") {
+		t.Errorf("developer prompt %q, system prompt %q", dev, sys)
 	}
 }

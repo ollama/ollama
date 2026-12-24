@@ -1,26 +1,31 @@
 name: test
 
 concurrency:
-  # For PRs, later CI runs preempt previous ones. e.g. a force push on a PR
-  # cancels running CI jobs and starts all new ones.
-  #
-  # For non-PR pushes, concurrency.group needs to be unique for every distinct
-  # CI run we want to have happen. Use run_id, which in practice means all
-  # non-PR CI runs will be allowed to run without preempting each other.
-  group: ${{ github.workflow }}-$${{ github.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 on:
+  workflow_call:
   pull_request:
     paths:
       - '**/*'
       - '!docs/**'
       - '!README.md'
+  # Recheck paths eligible for the PR optimization with all Go packages.
+  push:
+    branches: [main]
+    paths: ['agent/**', 'cmd/tui/**', 'cmd/task_*.go']
+  schedule:
+    - cron: '23 7 * * *'
 
 jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
+      skip_mlx: >-
+        ${{ steps.scope.outputs.cli_only == 'true' && github.event.action != 'labeled'
+          && !contains(github.event.pull_request.labels.*.name, 'pr full build') }}
+      chat_changed: ${{ steps.scope.outputs.chat_changed }}
       changed: ${{ steps.changes.outputs.changed }}
       app_changed: ${{ steps.changes.outputs.app_changed }}
       go_mod_changed: ${{ steps.changes.outputs.go_mod_changed }}
@@ -29,7 +34,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Test package selection
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_scope_test.py'
+      - id: scope
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 .github/scripts/test_scope.py changes \
+            "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
       - id: changes
+        if: github.event_name == 'pull_request'
         run: |
           changed() {
             local BASE=${{ github.event.pull_request.base.sha }}
@@ -461,11 +474,36 @@ jobs:
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
+      - name: Select macOS test packages
+        if: runner.os == 'macOS' && needs.changes.outputs.skip_mlx == 'true'
+        run: python3 .github/scripts/test_scope.py packages >> "$GITHUB_ENV"
+      - name: go test (macOS)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          read -r -a packages <<< "${GO_TEST_PACKAGES:-./...}"
+          go test -count=1 -bench=. -benchtime=1x "${packages[@]}"
       - name: go test
-        if: always()
+        if: always() && runner.os != 'macOS'
         # Smoke-run each benchmark once to catch panics and bit rot; this does
         # not assert timings. -benchtime without -bench is inert.
         run: go test -count=1 -bench=. -benchtime=1x ./...
+
+      - name: Build CLI for terminal tests
+        id: chat
+        if: runner.os == 'Linux' && (needs.changes.outputs.chat_changed == 'true' || github.event_name != 'pull_request')
+        run: go build -mod=readonly -buildvcs=false -o "$RUNNER_TEMP/ollama" .
+      - name: Exercise the chat terminal
+        if: steps.chat.outcome == 'success'
+        # Keep the pane-split timing check diagnostic until it is deterministic.
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          if ! command -v tmux; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+          python3 -I -B cmd/tui/chat/testdata/streaming "$RUNNER_TEMP/ollama" "$RUNNER_TEMP/screens"
 
       - name: go test app with live updater tag
         if: ${{ needs.changes.outputs.app_changed == 'True' && contains(fromJSON('["macos-latest","windows-latest"]'), matrix.os) }}
@@ -474,6 +512,7 @@ jobs:
       - uses: golangci/golangci-lint-action@v9
 
   race:
+    needs: [changes]
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -510,5 +549,11 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Select macOS race test packages
+        if: runner.os == 'macOS' && needs.changes.outputs.skip_mlx == 'true'
+        run: python3 .github/scripts/test_scope.py packages -race >> "$GITHUB_ENV"
       - name: go test -race
-        run: go test -race -count=1 ./...
+        shell: bash
+        run: |
+          read -r -a packages <<< "${GO_TEST_PACKAGES:-./...}"
+          go test -race -count=1 "${packages[@]}"

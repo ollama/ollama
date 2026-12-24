@@ -1891,9 +1891,19 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	// Convert media: replace Ollama's stable [img-N] markers with the per-process
 	// llama-server media marker and package the matching payloads as base64.
 	if len(req.Media) > 0 {
-		promptStr := lsReq.Prompt.(string)
-		var mediaData []string
+		promptStr, ok := lsReq.Prompt.(string)
+		if !ok {
+			return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "model does not support media in tokenized prompts"}
+		}
+		// llama-server matches them by order, but a renderer can move messages.
+		at := make(map[int]int)
 		for _, media := range req.Media {
+			at[media.ID] = strings.Index(promptStr, fmt.Sprintf("[img-%d]", media.ID))
+		}
+		ordered := slices.Clone(req.Media)
+		slices.SortStableFunc(ordered, func(a, b MediaData) int { return at[a.ID] - at[b.ID] })
+		var mediaData []string
+		for _, media := range ordered {
 			marker := fmt.Sprintf("[img-%d]", media.ID)
 			promptStr = strings.Replace(promptStr, marker, s.llamaServerMediaMarker(), 1)
 			data, err := llamaServerMediaBytes(media.Data)
