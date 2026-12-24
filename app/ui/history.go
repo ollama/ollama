@@ -117,7 +117,7 @@ func (h *history) list() []Summary {
 		}
 		if len(c.Messages) > 0 {
 			if s.Title == "" {
-				s.Title = firstLine(c.Messages[0].Content)
+				s.Title = gist(c.Messages[0].Content)
 			}
 			if !c.Messages[0].UpdatedAt.IsZero() {
 				s.Updated = c.Messages[0].UpdatedAt
@@ -143,6 +143,9 @@ func (h *history) read(id string) (chat, []Block, []api.Message, []store.Change,
 		slog.Warn("couldn't read the files a chat changed", "chat", id, "error", err)
 	}
 	info := chat{ID: c.ID, Title: c.Title, Folder: c.Folder, Created: c.CreatedAt, Updated: c.CreatedAt, Pinned: c.Pinned, Archived: c.Archived}
+	if len(c.Messages) > 0 {
+		info.First = gist(c.Messages[0].Content)
+	}
 	for _, m := range c.Messages {
 		if m.Model != "" {
 			info.Model = m.Model

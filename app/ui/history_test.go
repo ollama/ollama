@@ -156,6 +156,24 @@ func TestHistoryReadsOldChats(t *testing.T) {
 	}
 }
 
+// TestHistoryNamesOldChats checks a chat that was kept without a name has the
+// same one in the list and once it's open: its first message.
+func TestHistoryNamesOldChats(t *testing.T) {
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	if err := st.SetChat(store.Chat{ID: "old", CreatedAt: time.Now(), Messages: []store.Message{{Role: "user", Content: "What is **pi**?\nBriefly."}}}); err != nil {
+		t.Fatal(err)
+	}
+	h := newHistory(st)
+	c, _, _, _, err := h.read("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list := h.list(); len(list) != 1 || list[0].Title != "What is pi?" || title(c) != list[0].Title {
+		t.Errorf("listed as %+v, open as %q", list, title(c))
+	}
+}
+
 // TestEarlierSummarized checks a chat that was summarized carries on from the
 // summary and the messages kept beside it, rather than from all of it.
 func TestEarlierSummarized(t *testing.T) {
