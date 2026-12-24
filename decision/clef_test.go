@@ -74,6 +74,25 @@ func TestCompileClefImages(t *testing.T) {
 	}
 }
 
+func TestCompileClefEmptyState(t *testing.T) {
+	for _, state := range []string{"", " ", "\n"} {
+		req := testRequest(t)
+		req.State, _ = json.Marshal(state)
+		c, err := Compile(req, "clef")
+		if err != nil {
+			t.Fatalf("state %q: %v", state, err)
+		}
+		if prompt := strings.Join(c.Request.Segments, ""); !strings.Contains(prompt, "STATE:\n"+state+"\n\nSCHEMA FIELDS:\n") {
+			t.Fatalf("state %q changed in prompt: %q", state, prompt)
+		}
+		for _, encoding := range []string{"", "tev1", "strands", "pplx"} {
+			if _, err := Compile(req, encoding); err == nil || err.Error() != "state must not be empty" {
+				t.Fatalf("encoding %q accepted state %q: %v", encoding, state, err)
+			}
+		}
+	}
+}
+
 func TestClefCanonicalJSON(t *testing.T) {
 	for _, tt := range []struct{ input, want string }{
 		{`{"v":1e6}`, `{"v":1000000.0}`},
@@ -269,10 +288,6 @@ func TestCompileClefImageOnlyState(t *testing.T) {
 	compiled, err := Compile(req, "clef")
 	if err != nil || compiled.Request.Segments[1] != "" || len(compiled.Request.Images) != 1 {
 		t.Fatalf("image-only request = %+v, error = %v", compiled, err)
-	}
-	req.Images = nil
-	if _, err := Compile(req, "clef"); err == nil {
-		t.Fatal("accepted empty state without an image")
 	}
 }
 
