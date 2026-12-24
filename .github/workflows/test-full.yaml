@@ -1,0 +1,11 @@
+name: Full build
+
+# A skipped run for another label must not replace the normal PR check suite.
+on:
+  pull_request:
+    types: [labeled]
+
+jobs:
+  full:
+    if: github.event.label.name == 'pr full build'
+    uses: ./.github/workflows/test.yaml
