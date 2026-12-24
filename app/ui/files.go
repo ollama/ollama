@@ -279,10 +279,26 @@ func isImage(data []byte) bool {
 	return err == nil
 }
 
+// maxPixels is as big an image as is opened: a small file can hold one that
+// takes all of the computer's memory.
+const maxPixels = 200_000_000
+
+func openImage(data []byte) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width > maxPixels/max(cfg.Height, 1) {
+		return nil, errors.New("the image is too big")
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	return img, err
+}
+
 // thumbnail is a small copy of an image, as a data URL, on white for
 // what's see-through, or "" if it isn't an image.
 func thumbnail(data []byte) string {
-	src, _, err := image.Decode(bytes.NewReader(data))
+	src, err := openImage(data)
 	if err != nil {
 		return ""
 	}
@@ -320,7 +336,7 @@ func onWhite(images []api.ImageData) []api.ImageData {
 		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err != nil || cfg.ColorModel == color.YCbCrModel {
 			continue
 		}
-		src, _, err := image.Decode(bytes.NewReader(data))
+		src, err := openImage(data)
 		if err != nil {
 			continue
 		}

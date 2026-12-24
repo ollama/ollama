@@ -352,7 +352,7 @@ static const CGFloat TrafficLightsX = 20, TrafficLightsY = 17;
         return [url.scheme isEqualToString:self.dev.scheme] && [url.host isEqualToString:self.dev.host] &&
                [url.port isEqual:self.dev.port];
     }
-    return [url.scheme isEqualToString:PageScheme];
+    return [url.scheme isEqualToString:PageScheme] && [url.host isEqualToString:PageHost];
 }
 
 // Messages from the page are operations, answered through replyHandler.
@@ -478,7 +478,7 @@ static const CGFloat TrafficLightsX = 20, TrafficLightsY = 17;
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSURL *url = action.request.URL;
-    if ([self isPageURL:url] || [url.scheme isEqualToString:@"about"]) {
+    if ([self isPageURL:url]) {
         decisionHandler(WKNavigationActionPolicyAllow);
         return;
     }
