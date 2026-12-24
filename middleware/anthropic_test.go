@@ -488,6 +488,7 @@ func TestFollowUpChatKeepsArgumentNumbers(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OLLAMA_HOST", server.URL)
+	t.Setenv("OLLAMA_AUTH", "")
 
 	check := func(response api.ChatResponse) error {
 		call := response.Message.ToolCalls[0]
