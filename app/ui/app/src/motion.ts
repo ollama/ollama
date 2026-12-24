@@ -60,6 +60,15 @@ export function glide(thread: HTMLElement, message: HTMLElement) {
   gliding.run.currentTime = sofar;
 }
 
+// held is the first line of a reply in view, and where, as thinking is about to
+// show or hide, which mustn't move what's being read.
+export const held: { line?: HTMLElement; top: number } = { top: 0 };
+export function hold() {
+  const lines = document.querySelectorAll<HTMLElement>("[data-thread] .md > *");
+  held.line = [...lines].find((e) => e.getBoundingClientRect().bottom > 64);
+  held.top = held.line?.getBoundingClientRect().top ?? 0;
+}
+
 // aside slides what's in the middle of the window over from where it was,
 // as something opens or closes beside it.
 export function aside(root: HTMLElement, by: number) {

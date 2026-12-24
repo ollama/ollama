@@ -41,6 +41,7 @@ const keys: [string, [string, string, "agent"?][]][] = [
     [
       ["Show or hide the sidebar", "⌘B"],
       ["Show or hide the environment", "⌥⌘B", "agent"],
+      ["Show or hide thinking", "⌃T"],
       ["Find", "⌘F"],
       ["Settings", "⌘,"],
       ["These keys", "⌘/"],
@@ -54,7 +55,7 @@ export const named = (key: string) =>
     ? key
         .replace(/⇧⌘/g, "Ctrl+Shift+")
         .replace(/⌥⌘/g, "Ctrl+Alt+")
-        .replace(/⌘/g, "Ctrl+")
+        .replace(/[⌘⌃]/g, "Ctrl+")
         .replace(/⇧/g, "Shift+")
         .replace(/↩/g, "Enter")
     : key;

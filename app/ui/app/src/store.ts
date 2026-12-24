@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { call, on } from "./bridge";
+import { hold } from "./motion";
 import type {
   Found,
   Account,
@@ -324,6 +325,7 @@ function upsert(blocks: Block[], block: Block): Block[] {
 // tick it.
 export function showThinking(on: boolean) {
   localStorage.setItem(thinkingKey, on ? "shown" : "hidden");
+  hold();
   set({ thinking: on });
   call("window.view", { thinking: on }).catch(() => {});
 }

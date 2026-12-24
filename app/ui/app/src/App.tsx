@@ -33,6 +33,7 @@ import {
   pickFolder,
   search,
   show,
+  showThinking,
   showKeys,
   sidebarSize,
   squeeze,
@@ -187,7 +188,8 @@ function onChat(f: (chat: Summary) => void) {
 
 // useWindowKeys gives the window a Mac app's keys and mouse (Ctrl in place
 // of ⌘ on Windows). Keys.tsx lists the keys for the person; ⌃⌘S, ⌘G, ⇧⌘G,
-// ⌘E, ⌘+, ⌘- and ⌘0 also do what they do in other Mac apps.
+// ⌘E, ⌘+, ⌘- and ⌘0 also do what they do in other Mac apps. ⌃T, for thinking,
+// is with Control on a Mac too.
 //
 // Escape closes what's open, or else declines the call that waits, or stops
 // the reply. As in a Mac app, only text that can be read or edited has a
@@ -219,7 +221,17 @@ function useWindowKeys() {
         e.preventDefault();
         return switchMode();
       }
-      if (!mod || get().app?.onboarding) return;
+      if (get().app?.onboarding) return;
+      if (
+        e.key.toLowerCase() === "t" &&
+        e.ctrlKey &&
+        !(e.metaKey || e.altKey || e.shiftKey)
+      ) {
+        e.preventDefault();
+        if (!e.repeat) showThinking(!get().thinking);
+        return;
+      }
+      if (!mod) return;
       // ⌥ changes the letter a key types, so it's told by the key.
       if (e.altKey) {
         if (e.code !== "KeyB" || !agentMode(get())) return;

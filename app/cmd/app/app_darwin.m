@@ -300,7 +300,8 @@ static NSImage *ollamaApplicationIcon(void) {
     [viewMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *thinkingItem = [[NSMenuItem alloc] initWithTitle:@"Show Thinking"
                                                          action:@selector(toggleThinking)
-                                                  keyEquivalent:@""];
+                                                  keyEquivalent:@"t"];
+    thinkingItem.keyEquivalentModifierMask = NSEventModifierFlagControl;
     [thinkingItem setTarget:self];
     thinkingItem.tag = ShowThinkingMenuTag;
     [viewMenu addItem:thinkingItem];

@@ -3,7 +3,7 @@ import { CloudAsk, DownloadAsk } from "./Ask";
 import { Thread } from "./Blocks";
 import { Composer } from "./Composer";
 import { computer } from "./bridge";
-import { changed, glide, glideDown, lift, lowest, still } from "./motion";
+import { changed, glide, glideDown, held, lift, lowest, still } from "./motion";
 import { Hello } from "./Start";
 import { blank, landed, useStore } from "./store";
 import { Icon, Veils } from "./ui";
@@ -100,9 +100,16 @@ export function Chat() {
 
   // Back from another page, the chat is where it was. Effects start again
   // then, so a new chat or question is told by what the chat last showed.
-  const was = useRef<{ chat?: string; ask: typeof ask; said?: string }>({
+  const thinking = useStore((s) => s.thinking);
+  const was = useRef<{
+    chat?: string;
+    ask: typeof ask;
+    said?: string;
+    thinking: boolean;
+  }>({
     chat: open?.chat.id,
     ask,
+    thinking,
   });
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -111,11 +118,15 @@ export function Chat() {
   const said = open?.blocks.findLast((b) => b.kind === "user");
   useLayoutEffect(() => {
     const w = was.current;
-    const now = { chat: open?.chat.id, ask, said: said?.id };
+    const now = { chat: open?.chat.id, ask, said: said?.id, thinking };
     const fresh = w.chat !== now.chat || w.ask !== ask;
     if (fresh) follow.current.on = true;
     was.current = now;
-    stick(fresh || w.said !== now.said);
+    const flipped = w.thinking !== thinking;
+    if (flipped && !follow.current.on && held.line?.isConnected)
+      scroller.current!.scrollTop +=
+        held.line.getBoundingClientRect().top - held.top;
+    stick(fresh || flipped || w.said !== now.said);
   });
 
   // A message the person sends lifts out of the message box, and what's
