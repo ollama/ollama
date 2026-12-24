@@ -197,10 +197,20 @@ func glimmerSortResults(messages []glimmerMessage) {
 		if n := slices.IndexFunc(results, func(m glimmerMessage) bool { return m.Role != "tool" }); n >= 0 {
 			results = results[:n]
 		}
-		order := func(m glimmerMessage) int {
-			return slices.IndexFunc(calls, func(call api.ToolCall) bool {
-				return call.ID == m.ToolCallID && call.Function.Name == m.ToolName
-			})
+		// An ID that comes up twice doesn't tell which call a result is for.
+		order := make(map[string]int)
+		for i, call := range calls {
+			if _, again := order[call.ID]; again {
+				i = -1
+			}
+			order[call.ID] = i
+		}
+		seen := make(map[string]bool)
+		for _, m := range results {
+			if seen[m.ToolCallID] {
+				order[m.ToolCallID] = -1
+			}
+			seen[m.ToolCallID] = true
 		}
 		same := make(map[string][]int)
 		for i := range results {
@@ -211,7 +221,7 @@ func glimmerSortResults(messages []glimmerMessage) {
 					m.ToolName = name
 				}
 			}
-			if order(*m) >= 0 {
+			if call, ok := order[m.ToolCallID]; ok && call >= 0 && calls[call].Function.Name == m.ToolName {
 				same[m.ToolName] = append(same[m.ToolName], i)
 			}
 		}
@@ -220,7 +230,7 @@ func glimmerSortResults(messages []glimmerMessage) {
 			for i, place := range places {
 				sorted[i] = results[place]
 			}
-			slices.SortStableFunc(sorted, func(a, b glimmerMessage) int { return order(a) - order(b) })
+			slices.SortFunc(sorted, func(a, b glimmerMessage) int { return order[a.ToolCallID] - order[b.ToolCallID] })
 			for i, place := range places {
 				results[place] = sorted[i]
 			}

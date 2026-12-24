@@ -132,6 +132,25 @@ unknown
 	if !strings.HasSuffix(got, want) {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
+
+	// One that has several results in between others stays where it is.
+	got, err = RenderWithRenderer("glimmer-1.5", []api.Message{
+		{Role: "assistant", ToolCalls: []api.ToolCall{call("1", "read"), call("2", "read"), call("3", "read")}},
+		{Role: "tool", ToolCallID: "3", Content: "third"},
+		{Role: "tool", ToolCallID: "1", Content: "first"},
+		{Role: "tool", ToolCallID: "2", Content: "second"},
+		{Role: "tool", ToolCallID: "1", Content: "more"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for _, m := range regexp.MustCompile(`(\w+)\n</tool_output>`).FindAllStringSubmatch(got, -1) {
+		order = append(order, m[1])
+	}
+	if want := []string{"second", "first", "third", "more"}; !slices.Equal(order, want) {
+		t.Errorf("got %v, want %v", order, want)
+	}
 }
 
 // A tool can have the name of one of the model's other recipients, and another
