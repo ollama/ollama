@@ -52,6 +52,46 @@ func FuzzScanModel(f *testing.F) {
 	})
 }
 
+func FuzzScanTekken(f *testing.F) {
+	f.Add(``)
+	f.Add(`{"rank":0,"token_bytes":"YQ=="},{"token_bytes":"Yg==","rank":1}`)
+	f.Add(`{"RANK":-1,"extra":[{"text":"}]\""}],"Token_Bytes":"\u0059Q=="}`)
+	f.Add(`{"rank":01,"token_bytes":"YQ=="}`)
+	f.Add(`{"rank":0,"token_bytes":"YQ==","token_str":"\q"}`)
+	f.Add(`{"rank":0,"token_bytes":"YQ==","extra":[1,]}`)
+	f.Fuzz(func(t *testing.T, entries string) {
+		// Keep the enclosing object intact as the fuzzer mutates the
+		// vocabulary. Only the array should disappear from the result.
+		const prefix, suffix = `{"config":{},"Vocab":`, `,"special_tokens":[]}`
+		array := "[" + entries + "]"
+		data := []byte(prefix + array + suffix)
+		rest, got, err := scanTekken(data)
+		if err == nil && json.Valid(rest) && !json.Valid(data) {
+			t.Fatal("scanning the Tekken vocabulary hid invalid JSON")
+		}
+		var want []struct {
+			Rank  *int32  `json:"rank"`
+			Token *string `json:"token_bytes"`
+		}
+		if json.Unmarshal([]byte(array), &want) != nil {
+			return
+		}
+		for _, entry := range want {
+			if entry.Rank == nil || entry.Token == nil {
+				return // Missing or null fields aren't complete vocabulary entries.
+			}
+		}
+		if err != nil || string(rest) != prefix+"null"+suffix || len(got) != len(want) {
+			t.Fatalf("scanTekken returned %d entries, rest %s, err %v", len(got), rest, err)
+		}
+		for i, entry := range want {
+			if got[i].rank != int(*entry.Rank) || got[i].token != *entry.Token {
+				t.Fatalf("entry %d = %v, want rank %d and token %q", i, got[i], *entry.Rank, *entry.Token)
+			}
+		}
+	})
+}
+
 func TestScanModel(t *testing.T) {
 	rest, vocab, merges, err := scanModel([]byte(`{"model": {"type": "BPE", "vocab": {"a": 0, "\u00e9\"": 1}, "merges": ["a b", ["c d", "\\"]]}, "x": [1, {"y": "]"}]}`))
 	if err != nil {

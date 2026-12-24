@@ -86,8 +86,9 @@ func TestEncodeSegmentsMatchesEncode(t *testing.T) {
 	}
 }
 
-func TestEncodeSegmentsAddedTokenOptions(t *testing.T) {
-	tok := loadTestTokenizer(t, []byte(`{
+func segmentOptionsTokenizer(t testing.TB) *Tokenizer {
+	t.Helper()
+	return loadTestTokenizer(t, []byte(`{
 		"model":{"type":"BPE","vocab":{"a":0,"b":1,"Ġ":2},"merges":[]},
 		"normalizer":{"type":"NFC"},
 		"added_tokens":[
@@ -97,6 +98,10 @@ func TestEncodeSegmentsAddedTokenOptions(t *testing.T) {
 			{"id":6,"content":"ba","normalized":true,"single_word":true}
 		]
 	}`))
+}
+
+func TestEncodeSegmentsAddedTokenOptions(t *testing.T) {
+	tok := segmentOptionsTokenizer(t)
 	for _, tc := range []struct {
 		name     string
 		segments []Segment
@@ -121,6 +126,49 @@ func TestEncodeSegmentsAddedTokenOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzEncodeSegments(f *testing.F) {
+	models := []*Tokenizer{segmentOptionsTokenizer(f), loadTestTokenizer(f, miniLlamaBytes(f))}
+	f.Add("a", "ab")
+	f.Add("a  <x", ">  b")
+	f.Add("a  [e", "\u0301] b")
+	f.Add("ba", "\u200db")
+	f.Add("hello <|end_of_", "text|>世界")
+	f.Add("\xc3", "\xa9")
+	f.Fuzz(func(t *testing.T, left, right string) {
+		if len(left)+len(right) > 8192 {
+			return
+		}
+		for _, tok := range models {
+			// None of these separators can be part of a marker. They can
+			// still affect word boundaries, stripping and ordinary merges.
+			for _, sep := range []string{"", "c", "\u2003", "\u200d"} {
+				segs := []Segment{{Text: left}, {Text: sep, Literal: true}, {Text: right}}
+				want := tok.Encode(left+sep+right, false)
+				if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
+					t.Fatalf("encoding %q | %q | %q changed token IDs", left, sep, right)
+				}
+			}
+
+			// Literal text should encode as if neither matcher existed.
+			plain := *tok
+			plain.specialTokenMatcher = addedTokenMatcher{}
+			plain.normalizedTokenMatcher = addedTokenMatcher{}
+			literal := []Segment{{Text: left, Literal: true}, {Text: right, Literal: true}}
+			if !slices.Equal(tok.EncodeSegments(literal, false), plain.Encode(left+right, false)) {
+				t.Fatalf("literal segments %q and %q changed token IDs", left, right)
+			}
+
+			// Provided IDs end both matching and merging across the join.
+			ids := []int32{1, 2}
+			segs := []Segment{{Text: left}, {Text: "<x>", Tokens: ids}, {Text: right}}
+			want := slices.Concat(tok.Encode(left, false), ids, tok.Encode(right, false))
+			if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
+				t.Fatalf("given tokens between %q and %q changed token IDs", left, right)
+			}
+		}
+	})
 }
 
 func TestEncodeSegmentsNFC(t *testing.T) {
