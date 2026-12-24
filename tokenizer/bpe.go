@@ -48,6 +48,9 @@ func (t *Tokenizer) newEncoder() *encoder {
 
 // release drops references to the model.
 func (e *encoder) release() {
+	if e.tables != nil {
+		e.tables.release()
+	}
 	e.Tokenizer, e.tables = nil, nil
 	encoders.Put(e)
 }

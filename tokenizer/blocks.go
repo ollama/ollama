@@ -495,7 +495,9 @@ func padding(s string) [64 + wordStride]byte {
 
 func (e *encoder) words(s string, ids []int32) []int32 {
 	pc := e.pieces
-	e.tables = pc.tables.Load()
+	if e.tables == nil {
+		e.tables = pc.acquire()
+	}
 	if len(s) > math.MaxInt32 { // positions use 32 bits
 		return e.generalWords(s, ids)
 	}

@@ -44,55 +44,86 @@ type longEntry struct {
 }
 
 const (
-	pairBits     = 17           // hash bits that select a pair of short entries
-	longEntries  = 8 << 20 / 80 // 80 bytes per entry
-	pairsPerPage = 8
-	longPerPage  = 16
+	initialPairs = 1 << 12 // 512 KiB across both tables
+	fullPairs    = 1 << 17 // 16 MiB
 )
 
-type (
-	pairPage [pairsPerPage][2]pieceEntry
-	longPage [longPerPage]longEntry
-)
+type piecePairs [][2]pieceEntry // a pair fits in one cache line
 
-// Allocate the 16 MiB of entries a page at a time. A cold chat touches
-// only a few dozen pages, even when a new cache replaces a full one.
+func (p piecePairs) at(hash uint64) *[2]pieceEntry {
+	// Take the high bits of the hash for either table size.
+	i, _ := bits.Mul64(hash, uint64(len(p)))
+	return &p[i]
+}
+
 // Words up to 15 bytes use a packed key. Longer words and collisions
-// use the second table, with exact byte checks.
+// use the second table, with exact byte checks. Both arrays are pointer-free.
 type pieceTables struct {
-	pairs   [1 << pairBits / pairsPerPage]atomic.Pointer[pairPage]
-	long    [(longEntries + longPerPage - 1) / longPerPage]atomic.Pointer[longPage]
+	pairs   piecePairs
+	long    []longEntry
 	mul     pieceKey     // random hash multipliers
-	misfits atomic.Int32 // lookups that found every slot taken
+	misfits atomic.Int64 // lookups that found every slot taken
+	users   atomic.Int64
+	spare   *pieceTables // previous full-size tables, possibly still in use
 }
 
 func newPieceTables() *pieceTables {
-	t := new(pieceTables)
-	t.mul = pieceKey{rand.Uint64() | 1, rand.Uint64() | 1}
-	return t
+	return makePieceTables(initialPairs)
 }
 
-// Pages are never replaced within a table. Concurrent writers must all
-// populate the page that won the compare-and-swap.
-func piecePage[T any](slot *atomic.Pointer[T]) *T {
-	if p := slot.Load(); p != nil {
-		return p
+func makePieceTables(n int) *pieceTables {
+	return &pieceTables{
+		pairs: make(piecePairs, n),
+		long:  make([]longEntry, n*64/80), // same byte budget as the pairs
+		mul:   pieceKey{rand.Uint64() | 1, rand.Uint64() | 1},
 	}
-	p := new(T)
-	if slot.CompareAndSwap(nil, p) {
-		return p
+}
+
+// Only full-size tables are reused. A replacement can race the first
+// load, so check again after pinning them, before touching any entries.
+func (pc *pieceCache) acquire() *pieceTables {
+	for {
+		t := pc.tables.Load()
+		if len(t.pairs) == initialPairs {
+			return t
+		}
+		t.users.Add(1)
+		if t == pc.tables.Load() {
+			return t
+		}
+		t.users.Add(-1)
 	}
-	return slot.Load()
 }
 
-func (t *pieceTables) pair(hash uint64) *[2]pieceEntry {
-	hash >>= 64 - pairBits
-	return &piecePage(&t.pairs[hash/pairsPerPage])[hash%pairsPerPage]
+func (t *pieceTables) release() {
+	if len(t.pairs) == fullPairs {
+		t.users.Add(-1)
+	}
 }
 
-func (t *pieceTables) longEntry(hash uint64) *longEntry {
-	hash %= longEntries
-	return &piecePage(&t.long[hash/longPerPage])[hash%longPerPage]
+// Only the caller that reaches the misfit threshold replaces the tables.
+// Start small again after filling the large arrays. This lets other
+// encoders finish with them before we need to clear them for reuse.
+func (pc *pieceCache) replace(t *pieceTables) {
+	var next *pieceTables
+	switch {
+	case len(t.pairs) == fullPairs:
+		next = newPieceTables()
+		next.spare = t
+	case t.spare == nil:
+		next = makePieceTables(fullPairs)
+	case t.spare.users.Load() != 0:
+		// Keep encoding with the small tables and retry on further pressure.
+		t.misfits.Store(0)
+		return
+	default:
+		next = t.spare
+		clear(next.pairs)
+		clear(next.long)
+		next.misfits.Store(0)
+		next.mul = pieceKey{rand.Uint64() | 1, rand.Uint64() | 1}
+	}
+	pc.tables.Store(next)
 }
 
 type pieceCache struct {
@@ -438,7 +469,7 @@ func (c *pieceEntry) appendIDs(ids []int32) []int32 {
 // keeps its state in registers.
 func (t *pieceTables) hits(s string, from int, ends []uint32, ids []int32) ([]int32, int) {
 	j, out := len(ids), ids[:cap(ids)]
-	mul := t.mul
+	mul, pairs := t.mul, t.pairs
 	start := uint32(from)
 	for i, end := range ends {
 		n, at := end-start, int(start)
@@ -449,12 +480,7 @@ func (t *pieceTables) hits(s string, from int, ends []uint32, ids []int32) ([]in
 		m := &keyMasks[n]
 		lo := binary.LittleEndian.Uint64(raw) & m.lo
 		hi := binary.LittleEndian.Uint64(raw[8:])&m.hi | uint64(n)<<56
-		index := (lo*mul.lo + hi*mul.hi) >> (64 - pairBits)
-		page := t.pairs[index/pairsPerPage].Load()
-		if page == nil {
-			return out[:j], i
-		}
-		pair := &page[index%pairsPerPage]
+		pair := pairs.at(lo*mul.lo + hi*mul.hi)
 		c := &pair[0]
 		state := c.hi.Load()
 		if (state^hi)&^pieceIDs != 0 || c.lo != lo {
@@ -488,7 +514,7 @@ func (e *encoder) lookup(s string, n int, part uint64, ids []int32) []int32 {
 		return e.cachedPiece(s[:n], part, ids)
 	}
 	key, hash := e.tables.key(s, n, part)
-	if c := &e.tables.pair(hash)[0]; c.matches(key) {
+	if c := &e.tables.pairs.at(hash)[0]; c.matches(key) {
 		return c.appendIDs(ids)
 	}
 	return e.cacheMiss(s[:n], key, hash, ids)
@@ -497,7 +523,7 @@ func (e *encoder) lookup(s string, n int, part uint64, ids []int32) []int32 {
 // cacheMiss tries two pairs of entries, and adds the word if there is room.
 func (e *encoder) cacheMiss(s string, key pieceKey, hash uint64, ids []int32) []int32 {
 	for range 2 {
-		pair := e.tables.pair(hash)
+		pair := e.tables.pairs.at(hash)
 		for i := range pair {
 			c := &pair[i]
 			if c.matches(key) {
@@ -540,7 +566,7 @@ func (e *encoder) cachedPiece(s string, part uint64, ids []int32) []int32 {
 	// many identifiers share the same initial bucket.
 	step := hash>>32 | 1
 	for range 16 {
-		c := e.tables.longEntry(hash)
+		c := &e.tables.long[hash%uint64(len(e.tables.long))]
 		n := c.ready.Load()
 		if n == 0 {
 			old := len(ids)
@@ -557,10 +583,8 @@ func (e *encoder) cachedPiece(s string, part uint64, ids []int32) []int32 {
 		}
 		hash += step
 	}
-	// Start over once this keeps happening, so new words can be cached again.
-	// Encoders already using the old tables finish with them.
-	if e.tables.misfits.Add(1) == 1<<13 {
-		e.pieces.tables.Store(newPieceTables())
+	if e.tables.misfits.Add(1) == int64(len(e.tables.pairs)/16) {
+		e.pieces.replace(e.tables)
 	}
 	return e.encodeUncached(s, part, ids)
 }

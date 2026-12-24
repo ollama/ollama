@@ -154,38 +154,39 @@ func TestParallelPieces(t *testing.T) {
 	wg.Wait()
 }
 
-func TestPieceCachePages(t *testing.T) {
-	tables := newPieceTables()
-	// Race to populate the last page of each table. Every caller must
-	// get the published entries, even if it lost the race to install them.
-	const callers = 8
-	var pairs [callers]*[2]pieceEntry
-	var entries [callers]*longEntry
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range callers {
-		wg.Go(func() {
-			<-start
-			pairs[i] = tables.pair(^uint64(0))
-			entries[i] = tables.longEntry(longEntries - 1)
-		})
+func TestPieceCacheReuse(t *testing.T) {
+	var pc pieceCache
+	pc.tables.Store(newPieceTables())
+	pc.replace(pc.tables.Load())
+	large := pc.acquire()
+	if len(large.pairs) != fullPairs {
+		t.Fatal("cache did not grow")
 	}
-	close(start)
-	wg.Wait()
-	for i := range callers {
-		if pairs[i] != tables.pair(^uint64(0)) || entries[i] != tables.longEntry(longEntries-1) {
-			t.Fatal("concurrent lookups returned different cache entries")
-		}
+	short := &large.pairs.at(^uint64(0))[1]
+	long := &large.long[len(large.long)-1]
+	short.hi.Store(pieceWriting)
+	long.ready.Store(pieceWriting)
+	large.misfits.Store(1)
+
+	// A slow encoder is still writing when even the replacement fills up.
+	pc.replace(large)
+	small := pc.tables.Load()
+	if len(small.pairs) != initialPairs {
+		t.Fatal("cache did not start small after a reset")
 	}
-	for i := range len(tables.pairs) - 1 {
-		if tables.pairs[i].Load() != nil {
-			t.Fatal("allocated an unused short page")
-		}
+	small.misfits.Store(1)
+	pc.replace(small)
+	if pc.tables.Load() != small || small.misfits.Load() != 0 {
+		t.Fatal("expected to retry growth later")
 	}
-	for i := range len(tables.long) - 1 {
-		if tables.long[i].Load() != nil {
-			t.Fatal("allocated an unused long page")
-		}
+	if short.hi.Load() != pieceWriting || long.ready.Load() != pieceWriting {
+		t.Fatal("cleared entries still in use")
+	}
+
+	large.release()
+	pc.replace(small)
+	if pc.tables.Load() != large || short.hi.Load() != 0 || long.ready.Load() != 0 || large.misfits.Load() != 0 {
+		t.Fatal("expected clean, reused tables")
 	}
 }
 
@@ -197,26 +198,30 @@ func TestPieceCacheFull(t *testing.T) {
 	want := ref.Encode(text, false)
 	// A concurrent write or a hash collision can occupy every probe.
 	// A cache hit always needs the exact key, even for zero bytes.
-	full := tok.pieces.tables.Load()
-	for i := range uint64(1 << pairBits) {
-		pair := full.pair(i << (64 - pairBits))
-		pair[0].hi.Store(pieceWriting)
-		pair[1].hi.Store(pieceWriting)
-	}
-	for i := range uint64(longEntries) {
-		full.longEntry(i).ready.Store(pieceWriting)
-	}
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			if got := tok.Encode(text, false); !slices.Equal(got, want) {
-				t.Error("unavailable cache slots changed token IDs")
-			}
-		})
-	}
-	wg.Wait()
-	if tok.pieces.tables.Load() == full {
-		t.Fatal("full cache did not start over")
+	for _, size := range []int{fullPairs, initialPairs, fullPairs} {
+		full := tok.pieces.tables.Load()
+		for i := range full.pairs {
+			full.pairs[i][0].hi.Store(pieceWriting)
+			full.pairs[i][1].hi.Store(pieceWriting)
+		}
+		for i := range full.long {
+			full.long[i].ready.Store(pieceWriting)
+		}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				if got := tok.Encode(text, false); !slices.Equal(got, want) {
+					t.Error("unavailable cache slots changed token IDs")
+				}
+			})
+		}
+		wg.Wait()
+		if got := len(tok.pieces.tables.Load().pairs); got != size {
+			t.Fatalf("got %d pairs after replacement, want %d", got, size)
+		}
+		if full.users.Load() != 0 {
+			t.Fatal("encoder did not release the old tables")
+		}
 	}
 }
 
@@ -401,7 +406,8 @@ func TestShortPieceOverflow(t *testing.T) {
 		}
 	}
 	hash := maphash.String(tok.pieces.seed, word)
-	if tok.pieces.tables.Load().longEntry(hash).ready.Load() == 0 {
+	long := tok.pieces.tables.Load().long
+	if long[hash%uint64(len(long))].ready.Load() == 0 {
 		t.Fatal("word never reached the long cache")
 	}
 }

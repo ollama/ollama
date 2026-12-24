@@ -5,8 +5,9 @@ SentencePiece-style BPE. Pass the contents of `tokenizer.json` to `LoadFromBytes
 once, then call `tok.Encode(text, false)` and `tok.Decode(ids)`. Concurrent
 callers can share a tokenizer. Each call to `Encode` returns its own token IDs.
 For supported models, the tokenizer caches pieces of up to 40 bytes and their
-IDs. It allocates up to 16 MiB of entries in small pages as needed. The cache
-starts over when it fills up.
+IDs. It starts with 512 KiB of entries and grows to 16 MiB under sustained
+cache pressure. When the large cache fills, new requests use a small cache
+again. The tokenizer reuses the large arrays once earlier callers finish.
 
 ## Reference tests
 

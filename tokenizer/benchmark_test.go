@@ -125,6 +125,26 @@ func BenchmarkTokenizerColdChat(b *testing.B) {
 	}
 }
 
+// Measure concurrent lookups in a populated cache without model downloads.
+func BenchmarkTokenizerWarmCode(b *testing.B) {
+	tok := loadLlama32FromGGMLFixture(b)
+	source, err := os.ReadFile("../server/routes.go")
+	if err != nil {
+		b.Fatal(err)
+	}
+	text := string(source)
+	tok.pieces.tables.Store(makePieceTables(fullPairs))
+	tok.Encode(text, false)
+	b.SetBytes(int64(len(text)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			tok.Encode(text, false)
+		}
+	})
+}
+
 func BenchmarkTokenizerDecodeBPE(b *testing.B) {
 	tok := loadTestTokenizer(b, miniLlamaBytes(b))
 
