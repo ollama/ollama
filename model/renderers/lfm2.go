@@ -3,10 +3,10 @@ package renderers
 import (
 	"bytes"
 	"encoding/json"
-	"sort"
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 )
 
 type LFM2Renderer struct {
@@ -174,17 +174,12 @@ func lfm2RenderToolCalls(calls []api.ToolCall) string {
 		sb.WriteString(tc.Function.Name)
 		sb.WriteString("(")
 
-		keys := make([]string, 0, tc.Function.Arguments.Len())
-		for key := range tc.Function.Arguments.All() {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-
-		for j, key := range keys {
-			if j > 0 {
+		first := true
+		for key, value := range sortedToolCallArgumentValues(tc.Function.Arguments) {
+			if !first {
 				sb.WriteString(",")
 			}
-			value, _ := tc.Function.Arguments.Get(key)
+			first = false
 			sb.WriteString(key)
 			sb.WriteString("=")
 			sb.WriteString(lfm2ToolCallArgument(value))
@@ -333,4 +328,8 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 	}
 
 	return sb.String(), nil
+}
+
+func (r *LFM2Renderer) Thinking() *model.Thinking {
+	return &model.Thinking{Values: []any{r.IsThinking}, Default: r.IsThinking}
 }

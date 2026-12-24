@@ -1,0 +1,254 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ollama/ollama/api"
+)
+
+func verifyToolCalls(name string, n int) api.ChatResponse {
+	var calls []api.ToolCall
+	for i := range n {
+		calls = append(calls, api.ToolCall{ID: fmt.Sprintf("%s-%d", name, i), Function: api.ToolCallFunction{Name: name}})
+	}
+	return api.ChatResponse{Done: true, DoneReason: "stop", Message: api.Message{Role: "assistant", ToolCalls: calls}}
+}
+
+func verifyAnswer(text string) api.ChatResponse {
+	return api.ChatResponse{Done: true, DoneReason: "stop", Message: api.Message{Role: "assistant", Content: text}}
+}
+
+func TestAutoVerifyThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		calls   int
+		done    bool
+		reason  string
+		want    bool
+	}{
+		{"disabled", false, 6, true, "stop", false},
+		{"below", true, 4, true, "stop", false},
+		{"five in one round", true, 5, true, "stop", true},
+		{"legacy stop", true, 6, true, "", true},
+		{"incomplete", true, 5, false, "", false},
+		{"length", true, 5, true, "length", false},
+		{"other stop", true, 5, true, "load", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := verifyAnswer("answer")
+			end.Done, end.DoneReason = tc.done, tc.reason
+			calls := verifyToolCalls("echo_tool", tc.calls)
+			calls.Message.ToolCalls = append(calls.Message.ToolCalls, verifyToolCalls("unknown", 1).Message.ToolCalls...)
+			client := &fakeClient{responses: [][]api.ChatResponse{
+				{calls},
+				{end},
+				{{Message: api.Message{Content: "Verifica"}}, verifyAnswer("tion complete.")},
+			}}
+			sink := &recordingEventSink{}
+			s := Session{Client: client, Tools: &Registry{}, EventSinks: []EventSink{sink}}
+			s.Tools.Register(staticTool{})
+			result, err := s.Run(t.Context(), RunOptions{Model: "writer", AutoVerify: tc.enabled, NewMessages: []api.Message{{Role: "user", Content: "check"}}})
+			if err != nil || result.Status != RunStatusDone {
+				t.Fatalf("result %v, err %v", result, err)
+			}
+			n := 0
+			if tc.want {
+				n = 1
+			}
+			if len(client.requests) != 2+n || countEvents(sink.events, EventVerificationStarted) != n || countEvents(sink.events, EventVerificationComplete) != n {
+				t.Fatalf("unexpected verification: %d requests, events %+v", len(client.requests), sink.events)
+			}
+			if countEvents(sink.events, EventMessageDelta) != 1 || result.Messages[len(result.Messages)-1].Content != "answer" {
+				t.Fatal("acknowledgement replaced or repeated the answer")
+			}
+		})
+	}
+}
+
+func TestAutoVerifyContinuation(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{verifyToolCalls("echo_tool", 2)},
+		{verifyToolCalls("echo_tool", 3)},
+		{verifyAnswer("First answer.")},
+		{verifyToolCalls("approval_tool", 1)},
+		{{Message: api.Message{Content: "Verifi"}}, verifyAnswer("ed a missing case and corrected it.")},
+		{verifyAnswer("Next answer.")},
+	}}
+	var previews []api.ChatRequest
+	sink := &recordingEventSink{}
+	p := &recordingApprovalPrompter{}
+	s := Session{
+		Client: client, Tools: &Registry{}, ApprovalPrompter: p, EventSinks: []EventSink{sink},
+		ReportRequest: func(_ context.Context, req api.ChatRequest) error { previews = append(previews, req); return nil },
+	}
+	called := false
+	s.Tools.Register(staticTool{})
+	s.Tools.Register(approvalTestTool{called: &called})
+	opts := RunOptions{
+		Model: "writer", AutoVerify: true, SystemPrompt: "original system", Think: &api.ThinkValue{Value: "high"},
+		NewMessages: []api.Message{{Role: "user", Content: "Original task"}},
+	}
+	result, err := s.Run(t.Context(), opts)
+	if err != nil || !called || result.Status != RunStatusDone || len(client.requests) != 5 || len(previews) != 5 {
+		t.Fatalf("called=%v requests=%d previews=%d err=%v", called, len(client.requests), len(previews), err)
+	}
+	if len(p.requests) != 1 || p.requests[0].Task != "Original task" {
+		t.Fatalf("reviewer received %+v", p.requests)
+	}
+	check := *client.requests[3]
+	last := check.Messages[len(check.Messages)-1]
+	if last.Role != "user" || last.Content != verificationReminder || check.Messages[len(check.Messages)-2].Content != "First answer." {
+		t.Fatalf("wrong reminder placement: %+v", check.Messages)
+	}
+	check.Messages = check.Messages[:len(check.Messages)-1]
+	if !reflect.DeepEqual(check, previews[3]) || check.Model != "writer" || check.Think.String() != "high" || check.Messages[0].Content != "original system" {
+		t.Fatalf("model, settings or preview changed: %+v", check)
+	}
+	var answer strings.Builder
+	for _, e := range sink.events {
+		if delta, ok := e.Payload.(*MessageDelta); ok {
+			answer.WriteString(delta.Content)
+		}
+	}
+	if answer.String() != "First answer.Verified a missing case and corrected it." || countEvents(sink.events, EventVerificationStarted) != 1 || countEvents(sink.events, EventVerificationComplete) != 0 {
+		t.Fatalf("lost correction or repeated verification: %q", answer.String())
+	}
+	opts.Messages = result.Messages
+	opts.NewMessages = []api.Message{{Role: "user", Content: "Next"}}
+	if _, err := s.Run(t.Context(), opts); err != nil || len(client.requests) != 6 {
+		t.Fatalf("next turn: %v", err)
+	}
+	for i, req := range client.requests {
+		reminders := 0
+		for _, msg := range req.Messages {
+			if msg.Content == verificationReminder {
+				reminders++
+			}
+		}
+		want := 0
+		if i == 3 || i == 4 {
+			want = 1
+		}
+		if reminders != want {
+			t.Fatalf("request %d has %d reminders, want %d", i, reminders, want)
+		}
+		for _, msg := range previews[i].Messages {
+			if msg.Content == verificationReminder {
+				t.Fatalf("preview %d contains a reminder", i)
+			}
+		}
+	}
+}
+
+func TestAutoVerifyRespectsLimits(t *testing.T) {
+	for _, denied := range []bool{false, true} {
+		client := &fakeClient{responses: [][]api.ChatResponse{{verifyToolCalls("echo_tool", 5)}}}
+		opts := RunOptions{Model: "writer", AutoVerify: true, MaxToolRounds: 1, NewMessages: []api.Message{{Role: "user", Content: "check"}}}
+		s := Session{Client: client, Tools: &Registry{}}
+		s.Tools.Register(staticTool{})
+		if denied {
+			opts.MaxToolRounds = 0
+			s.Tools.Register(approvalTestTool{})
+			s.ApprovalPrompter = &recordingApprovalPrompter{results: []Approval{{Decision: DenyAndContinue}}}
+			client.responses = append(client.responses, []api.ChatResponse{verifyToolCalls("approval_tool", 1)})
+		}
+		client.responses = append(client.responses, []api.ChatResponse{verifyAnswer("answer")})
+		result, err := s.Run(t.Context(), opts)
+		if err != nil || result.Status != RunStatusDone || len(client.requests) != len(client.responses) {
+			t.Fatalf("denied=%t, requests=%d, result=%v, error %v", denied, len(client.requests), result, err)
+		}
+	}
+}
+
+func TestAutoVerifyAcrossCompaction(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{verifyToolCalls("echo_tool", 5)},
+		{verifyAnswer("First answer.")},
+		{verifyToolCalls("echo_tool", 1)},
+		{verifyAnswer(verificationAck)},
+	}}
+	compactor := &recordingCompactor{}
+	s := Session{Client: client, Tools: &Registry{}, Compactor: compactor}
+	s.Tools.Register(staticTool{})
+	result, err := s.Run(t.Context(), RunOptions{Model: "writer", AutoVerify: true, NewMessages: []api.Message{{Role: "user", Content: "check"}}})
+	if err != nil || result.Status != RunStatusDone || len(client.requests) != 4 {
+		t.Fatalf("result %v, requests %d, error %v", result, len(client.requests), err)
+	}
+	messages := client.requests[3].Messages
+	if messages[len(messages)-1].Content != verificationReminder {
+		t.Fatalf("lost verification after compaction: %+v", messages)
+	}
+	for _, req := range compactor.requests {
+		for _, msg := range req.Messages {
+			if msg.Content == verificationReminder {
+				t.Fatal("reminder leaked into compaction")
+			}
+		}
+	}
+}
+
+func TestAutoVerifyNeedsContext(t *testing.T) {
+	r := run{
+		opts: RunOptions{AutoVerify: true}, executedTools: 5, latest: verifyAnswer("done"),
+		assistant:     api.Message{Role: "assistant", Content: "done"},
+		messages:      []api.Message{{Role: "user", Content: "task"}, {Role: "assistant", Content: "done"}},
+		maxToolRounds: -1,
+	}
+	needed := r.budget.Estimate(append(slices.Clip(r.messages), api.Message{Role: "user", Content: verificationReminder})) + promptReserveTokens
+	r.budget = NewPromptBudget(needed, 0.9, "", nil, "")
+	if r.shouldVerify() {
+		t.Fatal("started verification without space for output")
+	}
+	r.budget = NewPromptBudget(needed+1, 0.9, "", nil, "")
+	if !r.shouldVerify() {
+		t.Fatal("skipped verification with space for output")
+	}
+}
+
+func TestAutoVerifyInterrupted(t *testing.T) {
+	client := &scriptedClient{steps: []scriptedStep{
+		{responses: []api.ChatResponse{verifyToolCalls("echo_tool", 5)}},
+		{responses: []api.ChatResponse{verifyAnswer("answer")}},
+		{responses: []api.ChatResponse{{Message: api.Message{Content: "Verification "}}}, err: context.Canceled},
+	}}
+	sink := &recordingEventSink{}
+	s := Session{Client: client, Tools: &Registry{}, EventSinks: []EventSink{sink}}
+	s.Tools.Register(staticTool{})
+	result, err := s.Run(t.Context(), RunOptions{Model: "writer", AutoVerify: true, NewMessages: []api.Message{{Role: "user", Content: "check"}}})
+	if err != nil || result.Status != RunStatusCanceled || result.Messages[len(result.Messages)-1].Content != "answer" {
+		t.Fatalf("lost initial answer after cancellation: %+v, %v", result, err)
+	}
+	if countEvents(sink.events, EventMessageDelta) != 1 || countEvents(sink.events, EventVerificationComplete) != 0 {
+		t.Fatal("interrupted verification emitted an acknowledgement")
+	}
+}
+
+func TestAutoVerifyStops(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop scriptedStep
+		want RunStatus
+	}{
+		{"cancel", scriptedStep{err: context.Canceled}, RunStatusCanceled},
+		{"error", scriptedStep{err: errors.New("bad request")}, ""},
+		{"denial", scriptedStep{responses: []api.ChatResponse{verifyToolCalls("approval_tool", 1)}}, RunStatusDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &scriptedClient{steps: []scriptedStep{{responses: []api.ChatResponse{verifyToolCalls("echo_tool", 5)}}, tc.stop}}
+			s := Session{Client: client, Tools: &Registry{}}
+			s.Tools.Register(staticTool{})
+			s.Tools.Register(approvalTestTool{})
+			result, err := s.Run(t.Context(), RunOptions{Model: "writer", AutoVerify: true, NewMessages: []api.Message{{Role: "user", Content: "check"}}})
+			if result.Status != tc.want || len(client.requests) != 2 || (err != nil) != (tc.want == "") {
+				t.Fatalf("status=%s requests=%d err=%v", result.Status, len(client.requests), err)
+			}
+		})
+	}
+}

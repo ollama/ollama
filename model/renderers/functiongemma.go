@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 )
 
 type FunctionGemmaRenderer struct{}
@@ -207,15 +208,8 @@ func (r *FunctionGemmaRenderer) formatToolCall(tc api.ToolCall) string {
 	var sb strings.Builder
 	sb.WriteString("<start_function_call>call:" + tc.Function.Name + "{")
 
-	keys := make([]string, 0, tc.Function.Arguments.Len())
-	for k := range tc.Function.Arguments.All() {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
 	first := true
-	for _, key := range keys {
-		value, _ := tc.Function.Arguments.Get(key)
+	for key, value := range sortedToolCallArgumentValues(tc.Function.Arguments) {
 		if !first {
 			sb.WriteString(",")
 		}
@@ -288,4 +282,8 @@ func (r *FunctionGemmaRenderer) formatArrayValue(arr []any) string {
 
 	sb.WriteString("]")
 	return sb.String()
+}
+
+func (r *FunctionGemmaRenderer) Thinking() *model.Thinking {
+	return &model.Thinking{Values: []any{false}, Default: false}
 }

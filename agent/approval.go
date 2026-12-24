@@ -4,11 +4,18 @@ import (
 	"context"
 	"strings"
 	"sync"
+
+	"github.com/ollama/ollama/api"
 )
 
 type ApprovalRequest struct {
+	RunID      string
 	WorkingDir string
-	Calls      []ApprovalToolCall
+	// Task is the latest user message.
+	Task  string
+	Calls []ApprovalToolCall
+	// DeniedReview explains why Auto escalated to a human.
+	DeniedReview *ReviewDecision
 }
 
 func (r *ApprovalRequest) AddToolCall(id, name, scope string, args map[string]any) {
@@ -27,21 +34,106 @@ type ApprovalToolCall struct {
 	ApprovalScope string
 }
 
+type ApprovalDecision interface{ approvalDecision() }
+
+type approvalAction uint8
+
+const (
+	// Deny ends the turn. DenyAndContinue returns a refusal to the model.
+	Deny approvalAction = iota
+	DenyAndContinue
+	ApproveOnce
+	ApproveAll
+)
+
+func (approvalAction) approvalDecision() {}
+
+// ApproveScopes permits the requested batch and remembers these exact scopes.
+type ApproveScopes []string
+
+func (ApproveScopes) approvalDecision() {}
+
+func (scopes ApproveScopes) valid() bool {
+	if len(scopes) == 0 {
+		return false
+	}
+	for _, scope := range scopes {
+		if strings.TrimSpace(scope) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// A scoped grant must cover the entire batch without granting unrelated scopes.
+func (scopes ApproveScopes) matches(calls []ApprovalToolCall) bool {
+	if !scopes.valid() {
+		return false
+	}
+	pending := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		pending[call.ApprovalScope] = true
+	}
+	for _, scope := range scopes {
+		if _, requested := pending[scope]; !requested {
+			return false
+		}
+		pending[scope] = false
+	}
+	for _, missing := range pending {
+		if missing {
+			return false
+		}
+	}
+	return true
+}
+
+// A zero Approval denies the batch and ends the turn.
 type Approval struct {
-	Allow       bool
-	AllowAll    bool
-	AllowScopes []string
-	Reason      string
+	Decision ApprovalDecision
+	Reason   string
+	// Review carries the model verdict, including after escalation to a human.
+	Review *ReviewDecision
+}
+
+func (a Approval) Allowed() bool {
+	switch decision := a.Decision.(type) {
+	case approvalAction:
+		return decision == ApproveOnce || decision == ApproveAll
+	case ApproveScopes:
+		return decision.valid()
+	default:
+		return false
+	}
 }
 
 type ApprovalPrompter interface {
 	PromptApproval(context.Context, ApprovalRequest) (Approval, error)
 }
 
+type ApprovalMode int
+
+const (
+	ApprovalModeReview ApprovalMode = iota
+	ApprovalModeAuto
+	ApprovalModeFull
+)
+
+func (mode ApprovalMode) String() string {
+	switch mode {
+	case ApprovalModeAuto:
+		return "auto"
+	case ApprovalModeFull:
+		return "full"
+	default:
+		return "ask"
+	}
+}
+
 type ApprovalState struct {
-	mu       sync.RWMutex
-	allowAll bool
-	scopes   map[string]bool
+	mu     sync.RWMutex
+	mode   ApprovalMode
+	scopes map[string]bool
 }
 
 func (s *ApprovalState) Set(allowAll bool, scopes map[string]bool) {
@@ -50,28 +142,77 @@ func (s *ApprovalState) Set(allowAll bool, scopes map[string]bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.allowAll = allowAll
+	s.mode = ApprovalModeReview
+	if allowAll {
+		s.mode = ApprovalModeFull
+	}
 	s.scopes = cloneApprovalScopes(scopes)
 }
 
-// GrantAll grants blanket approval for all future tool calls.
-func (s *ApprovalState) GrantAll() {
+// ClearScopes forgets remembered actions without changing the permission mode.
+func (s *ApprovalState) ClearScopes() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scopes = nil
+}
+
+// Cycle changes permissions for subsequent approvals, even during a turn.
+func (s *ApprovalState) Cycle(hasReviewer bool) ApprovalMode {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.mode == ApprovalModeFull:
+		s.mode = ApprovalModeReview
+	case s.mode == ApprovalModeAuto || !hasReviewer:
+		s.mode = ApprovalModeFull
+	default:
+		s.mode = ApprovalModeAuto
+	}
+	return s.mode
+}
+
+func (s *ApprovalState) SetMode(mode ApprovalMode) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.allowAll = true
+	switch mode {
+	case ApprovalModeAuto, ApprovalModeFull:
+		s.mode = mode
+	default:
+		s.mode = ApprovalModeReview
+	}
 }
 
-// AllGranted reports whether blanket approval has been granted.
-func (s *ApprovalState) AllGranted() bool {
+func (s *ApprovalState) Mode() ApprovalMode {
 	if s == nil {
-		return false
+		return ApprovalModeReview
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.allowAll
+	return s.mode
+}
+
+// EffectiveMode reports how the next approval will be handled. An Auto
+// preference resumes automatically when a reviewer becomes available.
+func (s *ApprovalState) EffectiveMode(hasReviewer bool) ApprovalMode {
+	return s.Mode().effective(hasReviewer)
+}
+
+func (mode ApprovalMode) effective(hasReviewer bool) ApprovalMode {
+	if mode == ApprovalModeAuto && !hasReviewer {
+		return ApprovalModeReview
+	}
+	return mode
+}
+
+func (s *ApprovalState) GrantAll() {
+	s.SetMode(ApprovalModeFull)
+}
+
+func (s *ApprovalState) AllGranted() bool {
+	return s.Mode() == ApprovalModeFull
 }
 
 func (s *ApprovalState) Allows(scope string) bool {
@@ -80,52 +221,39 @@ func (s *ApprovalState) Allows(scope string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.allowAll || s.scopes[scope]
+	return s.mode == ApprovalModeFull || (scope != "" && s.scopes[scope])
 }
 
-// Apply merges an approval's scopes and allow-all flag into the state. It
-// returns true if the approval grants permission (allow-all or at least one
-// scope). It does not mutate the approval; the caller sets Allow based on the
-// returned value.
-func (s *ApprovalState) Apply(result *Approval) bool {
-	if s == nil || result == nil {
-		return false
+func (s *ApprovalState) Apply(result Approval) {
+	if s == nil {
+		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	granted := false
-	if result.AllowAll {
-		s.allowAll = true
-		granted = true
+	switch decision := result.Decision.(type) {
+	case approvalAction:
+		if decision == ApproveAll {
+			s.GrantAll()
+		}
+	case ApproveScopes:
+		if decision.valid() {
+			s.GrantScopes(decision)
+		}
 	}
-	if len(result.AllowScopes) > 0 {
-		granted = true
-		s.grantScopesLocked(result.AllowScopes)
-	}
-	return granted
 }
 
-// GrantScopes merges the given scopes into the state.
 func (s *ApprovalState) GrantScopes(scopes []string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.grantScopesLocked(scopes)
-}
-
-// grantScopesLocked adds trimmed, non-empty scopes to the state. Caller must
-// hold s.mu.
-func (s *ApprovalState) grantScopesLocked(scopes []string) {
-	if s.scopes == nil {
-		s.scopes = make(map[string]bool, len(scopes))
-	}
 	for _, scope := range scopes {
-		scope = strings.TrimSpace(scope)
-		if scope != "" {
-			s.scopes[scope] = true
+		if strings.TrimSpace(scope) == "" {
+			continue
 		}
+		if s.scopes == nil {
+			s.scopes = make(map[string]bool, len(scopes))
+		}
+		s.scopes[scope] = true
 	}
 }
 
@@ -142,11 +270,15 @@ func cloneApprovalScopes(src map[string]bool) map[string]bool {
 	return dst
 }
 
-func (s *Session) needsApproval(tool Tool, name string, args map[string]any) bool {
-	return ToolRequiresApproval(tool, args) && !s.allows(toolApprovalScope(tool, name, args))
+func latestUserMessageContent(messages []api.Message) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			return messages[i].Content
+		}
+	}
+	return ""
 }
 
-// allows reports whether scope is permitted by the session's accumulated approval state.
 func (s *Session) allows(scope string) bool {
 	if s == nil || s.ApprovalState == nil {
 		return false
@@ -154,45 +286,22 @@ func (s *Session) allows(scope string) bool {
 	return s.ApprovalState.Allows(scope)
 }
 
-// applyApproval merges an approval result into the session's state and marks
-// the result as allowed when scopes or allow-all were granted.
-func (s *Session) applyApproval(result *Approval) {
-	if s == nil || result == nil {
-		return
-	}
-	if s.ApprovalState == nil {
-		s.ApprovalState = &ApprovalState{}
-	}
-	if s.ApprovalState.Apply(result) {
-		result.Allow = true
-	}
-}
-
 func (s *Session) authorizeToolCalls(ctx context.Context, req ApprovalRequest) (Approval, error) {
 	if s == nil || len(req.Calls) == 0 || (s.ApprovalState != nil && s.ApprovalState.AllGranted()) {
-		return Approval{Allow: true}, nil
+		return Approval{Decision: ApproveOnce}, nil
 	}
 	if s.ApprovalPrompter == nil {
-		return Approval{
-			Reason: "Tool execution requires approval, but no approval prompter is available.",
-		}, nil
+		return Approval{Decision: Deny, Reason: "Tool execution requires approval, but no approval prompter is available."}, nil
 	}
 
 	result, err := s.ApprovalPrompter.PromptApproval(ctx, req)
 	if err != nil {
 		return Approval{}, err
 	}
-	s.applyApproval(&result)
-	return result, nil
-}
-
-// toolApprovalScope returns the approval scope key for a tool invocation.
-// If the tool implements ScopedTool, its ApprovalScope method determines the
-// scope (e.g. shell tools scope to "<tool>\x00<command>"). Otherwise the scope
-// is the trimmed tool name.
-func toolApprovalScope(tool Tool, toolName string, args map[string]any) string {
-	if scoped, ok := tool.(ScopedTool); ok {
-		return scoped.ApprovalScope(args)
+	if scopes, ok := result.Decision.(ApproveScopes); ok && !scopes.matches(req.Calls) {
+		result.Decision, result.Reason = Deny, "Invalid scoped approval."
+		return result, nil
 	}
-	return strings.TrimSpace(toolName)
+	s.ApprovalState.Apply(result)
+	return result, nil
 }

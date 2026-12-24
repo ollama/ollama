@@ -1,0 +1,13 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 6a41b8ac1..5901da25f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1399,6 +1399,8 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
+         device->subgroup_size_control && device->subgroup_min_size <= 32 &&
+         n_rows >= 64 && (hsk == 64 || hsk == 128) && hsv == hsk &&
++        // Ollama: slower at head size 64 on RDNA2 with AMD's Windows driver.
++        !(hsk == 64 && device->architecture == AMD_RDNA2 && device->driver_id == vk::DriverId::eAmdProprietary) &&
+         ((k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16) ||
+          (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q8_0))) {
+         result.subgroup_size = 32;

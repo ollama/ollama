@@ -30,6 +30,7 @@ type FunctionGemmaParser struct {
 
 func (p *FunctionGemmaParser) HasToolSupport() bool     { return true }
 func (p *FunctionGemmaParser) HasThinkingSupport() bool { return false }
+func (p *FunctionGemmaParser) ThinkingClose() []string  { return nil }
 
 func (p *FunctionGemmaParser) PreservedTokens() []string {
 	return []string{
@@ -328,8 +329,7 @@ func parseNumber(s string) (any, bool) {
 	}
 
 	// Try float
-	var floatVal float64
-	if _, err := fmt.Sscanf(s, "%f", &floatVal); err == nil {
+	if floatVal, ok := parseFiniteFloat(strings.TrimSpace(s)); ok {
 		return floatVal, true
 	}
 

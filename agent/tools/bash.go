@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -17,12 +16,15 @@ import (
 )
 
 const (
-	bashTimeout        = 3 * time.Minute
+	defaultBashTimeout = 3 * time.Minute
+	maxBashTimeout     = 15 * time.Minute
 	bashWaitDelay      = 1 * time.Second
 	maxBashOutputBytes = 60_000
 )
 
-type Bash struct{}
+type Bash struct {
+	Outputs *ShellOutputs
+}
 
 func (b *Bash) Name() string {
 	return shellToolName()
@@ -38,6 +40,10 @@ func (b *Bash) Schema() api.ToolFunction {
 		Type:        api.PropertyType{"string"},
 		Description: shellCommandDescription(),
 	})
+	props.Set("timeout", api.ToolProperty{
+		Type:        api.PropertyType{"integer"},
+		Description: fmt.Sprintf("Time limit in seconds (1–%d, default %d). Increase for long builds and tests.", maxBashTimeout/time.Second, defaultBashTimeout/time.Second),
+	})
 	return api.ToolFunction{
 		Name:        b.Name(),
 		Description: b.Description(),
@@ -49,48 +55,59 @@ func (b *Bash) Schema() api.ToolFunction {
 	}
 }
 
-func (b *Bash) RequiresApproval(map[string]any) bool {
+func (b *Bash) RequiresApproval(map[string]any, string) bool {
 	return true
 }
 
-// ApprovalScope scopes shell approval to the exact, trimmed command string
-// using a NUL separator: "<tool>\x00<command>". "Always allow this command"
-// matches ONLY that precise string — any whitespace, quoting, or casing
-// variant re-prompts. The NUL separator is safe because a shell command
-// string cannot contain a literal NUL.
-func (b *Bash) ApprovalScope(args map[string]any) string {
-	name := b.Name()
-	if command, ok := args["command"].(string); ok {
-		command = strings.TrimSpace(command)
-		if command != "" {
-			return name + "\x00" + command
-		}
+func bashTimeout(args map[string]any) (time.Duration, error) {
+	if _, ok := args["timeout"]; !ok {
+		return defaultBashTimeout, nil
 	}
-	return name
+	seconds, _, err := agent.OptionalIntArg(args, "timeout")
+	if err != nil || seconds < 1 || seconds > int(maxBashTimeout/time.Second) {
+		return 0, fmt.Errorf("timeout must be a whole number of seconds from 1 to %d", maxBashTimeout/time.Second)
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+func (b *Bash) ApprovalScopeIn(args map[string]any, workingDir string) string {
+	name := b.Name()
+	command, _ := args["command"].(string)
+	command = strings.TrimSpace(command)
+	if command == "" || strings.ContainsRune(command, '\x00') {
+		return ""
+	}
+	wd, err := workingDirAbs(workingDir)
+	if err != nil {
+		return ""
+	}
+	timeout, err := bashTimeout(args)
+	if err != nil {
+		return ""
+	}
+	scope := name + "\x00" + wd + "\x00" + command
+	if timeout != defaultBashTimeout {
+		scope += "\x00" + timeout.String()
+	}
+	return scope
 }
 
 func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
-	// TODO: use shared agent.RequiredStringArg for the "command" parameter (see agent package cleanup plan).
-	command, ok := args["command"].(string)
-	if !ok || strings.TrimSpace(command) == "" {
-		return agent.ToolResult{}, fmt.Errorf("command parameter is required")
+	command, err := agent.RequiredStringArg(args, "command")
+	if err != nil {
+		return agent.ToolResult{}, err
 	}
 	if err := rejectUnsafeShellCommand(command); err != nil {
 		return agent.ToolResult{}, err
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, bashTimeout)
-	defer cancel()
-
-	cwdFile, err := os.CreateTemp("", "ollama-agent-cwd-*")
+	timeout, err := bashTimeout(args)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
-	cwdPath := cwdFile.Name()
-	_ = cwdFile.Close()
-	defer os.Remove(cwdPath)
+	commandCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-	cmd := newBashCommand(ctx, command, cwdPath)
+	cmd := newBashCommand(commandCtx, command)
 	cmd.WaitDelay = bashWaitDelay
 	cmd.Cancel = func() error {
 		return killBashCommand(cmd)
@@ -102,13 +119,25 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	var stdout, stderr boundedOutput
 	stdout.Limit = maxBashOutputBytes
 	stderr.Limit = maxBashOutputBytes
+	if toolCtx.Output != nil {
+		var mu sync.Mutex
+		emit := func(text string) { mu.Lock(); defer mu.Unlock(); toolCtx.Output(text) }
+		stdout.emit, stderr.emit = emit, emit
+	}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	log := shellLog{outputs: b.Outputs, threshold: maxBashOutputBytes}
+	if b.Outputs != nil {
+		if toolCtx.OutputLimit > 0 {
+			log.threshold = min(log.threshold, toolCtx.OutputLimit)
+		}
+		cmd.Stdout = io.MultiWriter(&log, &stdout)
+		cmd.Stderr = io.MultiWriter(&log, &stderr)
+	}
 
 	err = runBashCommand(cmd)
-	finalWorkingDir := readFinalWorkingDir(cwdPath)
-
 	var sb strings.Builder
+	sb.WriteString(log.finish().notice())
 	if stdout.Len() > 0 {
 		sb.WriteString(stdout.String("stdout"))
 	}
@@ -121,42 +150,25 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return agent.ToolResult{Content: bashContentWithError(sb.String(), "Error: command timed out after "+bashTimeout.String()), WorkingDir: finalWorkingDir}, nil
-		}
-		if ctx.Err() == context.Canceled {
-			return agent.ToolResult{Content: bashContentWithError(sb.String(), "Error: command was canceled"), WorkingDir: finalWorkingDir}, nil
-		}
-		if errors.Is(err, exec.ErrWaitDelay) {
+		switch {
+		case errors.Is(err, exec.ErrWaitDelay):
 			_ = killBashCommand(cmd)
-			return agent.ToolResult{Content: bashContentWithError(sb.String(), "Error: command output pipes did not close after "+bashWaitDelay.String()), WorkingDir: finalWorkingDir}, nil
+			err = fmt.Errorf("command output pipes did not close after %s: %w", bashWaitDelay, err)
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case commandCtx.Err() == context.DeadlineExceeded:
+			err = fmt.Errorf("command timed out after %s: %w", timeout, commandCtx.Err())
 		}
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return agent.ToolResult{Content: bashContentWithError(sb.String(), fmt.Sprintf("Exit code: %d", exitErr.ExitCode())), WorkingDir: finalWorkingDir}, nil
-		}
-		return agent.ToolResult{Content: sb.String(), WorkingDir: finalWorkingDir}, fmt.Errorf("executing command: %w", err)
+		return agent.ToolResult{Content: sb.String()}, err
 	}
 
 	if sb.Len() == 0 {
-		return agent.ToolResult{Content: "(no output)", WorkingDir: finalWorkingDir}, nil
+		return agent.ToolResult{Content: "(no output)"}, nil
 	}
-	return agent.ToolResult{Content: sb.String(), WorkingDir: finalWorkingDir}, nil
+	return agent.ToolResult{Content: sb.String()}, nil
 }
 
-func bashContentWithError(content, msg string) string {
-	if content == "" {
-		return msg
-	}
-	return content + "\n\n" + msg
-}
-
-// rejectUnsafeShellCommand applies a best-effort blocklist for obviously
-// destructive or credential-exfiltrating commands. It is defense-in-depth
-// ONLY: the interactive approval prompt is the real security control, and
-// this check must not be relied upon as a sandbox. Sophisticated or novel
-// dangerous commands (e.g. find / -delete, dd, fork bombs, custom binaries)
-// are NOT caught here and will simply be routed through approval like any
-// other command. Keep the approval prompt as the gate.
+// This blocklist catches common dangerous commands. Tool approval remains the permission boundary.
 func rejectUnsafeShellCommand(command string) error {
 	switch {
 	case hasUnsafeRecursiveDelete(command):
@@ -169,14 +181,7 @@ func rejectUnsafeShellCommand(command string) error {
 }
 
 func hasUnsafeRecursiveDelete(command string) bool {
-	// Check each command segment independently. shellSafetyText flattens
-	// separators (; & | newlines) to spaces, which would otherwise let the
-	// rm target scan bleed across command boundaries — e.g.
-	// "rm -rf build && echo ~/.ssh/config" flattened to one token stream
-	// would treat the unrelated ~/.ssh/config (a ~/-prefixed "unsafe
-	// target") as an rm argument. Splitting on separators first restores
-	// command boundaries while still catching multi-target single commands
-	// like "rm -rf build /etc".
+	// Scan segments separately to keep later commands' arguments out of the deletion targets.
 	for _, segment := range shellSegments(command) {
 		fields := shellSafetyFields(segment)
 		for i, field := range fields {
@@ -191,14 +196,7 @@ func hasUnsafeRecursiveDelete(command string) bool {
 	return false
 }
 
-// shellSegments splits a command on shell control operators (;, &, |, &&,
-// ||) and newlines, returning the individual command segments. It operates on
-// the lowercased raw command before quote/separator normalization so that
-// command boundaries are preserved for per-segment checks. Subshell parens are
-// intentionally NOT treated as separators: splitting on them would fragment
-// command substitutions like "rm -rf $(echo /)" into "rm -rf $" and "echo /",
-// hiding the destructive "/" target from the per-segment scan. Empty segments
-// are dropped.
+// Keep parentheses in the segment so a command substitution remains part of the target being checked.
 func shellSegments(command string) []string {
 	command = strings.ToLower(command)
 	var segments []string
@@ -362,63 +360,31 @@ func shellSafetyText(command string) string {
 	).Replace(command)
 }
 
-func readFinalWorkingDir(path string) string {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	workingDir := strings.TrimPrefix(string(content), "\ufeff")
-	workingDir = strings.TrimSpace(workingDir)
-	if workingDir == "" {
-		return ""
-	}
-	workingDir = normalizeBashWorkingDir(workingDir)
-	info, err := os.Stat(workingDir)
-	if err != nil || !info.IsDir() {
-		return ""
-	}
-	return workingDir
-}
-
-func normalizeBashWorkingDir(workingDir string) string {
-	if runtime.GOOS == "windows" && len(workingDir) >= 3 && workingDir[0] == '/' && workingDir[2] == '/' && isASCIIAlpha(workingDir[1]) {
-		workingDir = strings.ToUpper(string(workingDir[1])) + ":" + workingDir[2:]
-	}
-	workingDir = filepath.Clean(filepath.FromSlash(workingDir))
-	if runtime.GOOS == "windows" && len(workingDir) >= 2 && workingDir[1] == ':' && isASCIIAlpha(workingDir[0]) {
-		workingDir = strings.ToUpper(string(workingDir[0])) + workingDir[1:]
-	}
-	return workingDir
-}
-
-func isASCIIAlpha(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
 type boundedOutput struct {
+	emit    func(string)
 	Limit   int
 	buf     []byte
 	omitted int
 }
 
 func (b *boundedOutput) Write(p []byte) (int, error) {
-	if b.Limit <= 0 {
-		b.omitted += len(p)
-		return len(p), nil
+	n := len(p)
+	if keep := min(n, b.Limit-len(b.buf)); keep > 0 {
+		if b.emit != nil {
+			b.emit(string(p[:keep]))
+		}
+		b.buf = append(b.buf, p[:keep]...)
+		p = p[keep:]
 	}
-	remaining := b.Limit - len(b.buf)
-	if remaining <= 0 {
-		b.omitted += len(p)
-		return len(p), nil
+	// Once full, the last quarter is a ring of the most recent bytes.
+	tail := b.buf[len(b.buf)-len(b.buf)/4:]
+	for len(p) > 0 && len(tail) > 0 {
+		written := copy(tail[b.omitted%len(tail):], p)
+		b.omitted += written
+		p = p[written:]
 	}
-	if len(p) <= remaining {
-		b.buf = append(b.buf, p...)
-		return len(p), nil
-	}
-	writeLen := utf8SafePrefixLen(p[:remaining])
-	b.buf = append(b.buf, p[:writeLen]...)
-	b.omitted += len(p) - writeLen
-	return len(p), nil
+	b.omitted += len(p)
+	return n, nil
 }
 
 func (b *boundedOutput) Len() int {
@@ -426,13 +392,25 @@ func (b *boundedOutput) Len() int {
 }
 
 func (b *boundedOutput) String(label string) string {
-	safeLen := utf8SafePrefixLen(b.buf)
-	content := string(b.buf[:safeLen])
-	omitted := b.omitted + len(b.buf) - safeLen
-	if omitted == 0 {
-		return content
+	head := b.buf
+	var tail []byte
+	if b.omitted > 0 && len(head) >= 4 {
+		head = head[:len(head)-len(head)/4]
+		ring := b.buf[len(head):]
+		start := b.omitted % len(ring)
+		tail = append(tail, ring[start:]...)
+		tail = append(tail, ring[:start]...)
+		for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+			tail = tail[1:]
+		}
+		tail = tail[:utf8SafePrefixLen(tail)]
 	}
-	return content + agent.TruncMarker(label, safeLen, 0, omitted, false, "")
+	head = head[:utf8SafePrefixLen(head)]
+	omitted := b.Len() - len(head) - len(tail)
+	if omitted == 0 {
+		return string(head)
+	}
+	return string(head) + agent.TruncMarker(label, len(head), len(tail), omitted, len(tail) > 0, "") + string(tail)
 }
 
 func utf8SafePrefixLen(p []byte) int {

@@ -33,6 +33,10 @@ import (
 const (
 	gemma4E2BTemplate = "testdata/gemma4_e2b_chat_template.jinja2"
 	gemma431BTemplate = "testdata/gemma4_31b_chat_template.jinja2"
+	// chat_template.jinja from nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16
+	// at a72c56a64fbff24246ca8ffb44e7e445c1d08631, copied byte-for-byte.
+	// SHA-256: eb6e372b1e1dbdb3782d3c264a292afb446df162d3afaed6a8d7052c570fb571.
+	gemma4NemotronTemplate = "testdata/gemma4_nemotron_chat_template.jinja2"
 )
 
 // The upstream Gemma 4 chat templates are committed by size under testdata/.
@@ -1581,6 +1585,12 @@ Hi<turn|>
 					"hardcoded expected value doesn't match Jinja2 template output")
 				assert.Equal(t, jinja2Output, got,
 					"renderer output doesn't match Jinja2 template output")
+
+				nemotron := &Gemma4Renderer{useImgTags: RenderImgTags, contentBeforeToolCalls: true}
+				nemotronGot, err := nemotron.Render(tt.messages, tt.tools, tt.think)
+				assert.NoError(t, err)
+				assert.Equal(t, renderWithJinja2Template(t, gemma4NemotronTemplate, tt.messages, tt.tools, tt.think), nemotronGot,
+					"nemotron renderer output doesn't match Jinja2 template output")
 			}
 		})
 	}
@@ -1608,6 +1618,11 @@ func TestGemma4RendererVariantsMatchExpectedGenerationPrompt(t *testing.T) {
 			name:         "large",
 			rendererName: "gemma4-large",
 			expected:     "<bos><|turn>user\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+		},
+		{
+			name:         "nemotron",
+			rendererName: "gemma4-nemotron",
+			expected:     "<bos><|turn>user\nHello<turn|>\n<|turn>model\n",
 		},
 	}
 
@@ -1658,6 +1673,13 @@ func TestGemma4RendererCanonicalToolContinuations(t *testing.T) {
 	}{
 		{name: "small", renderer: &Gemma4Renderer{}, want: base},
 		{name: "31b", renderer: &Gemma4Renderer{emptyBlockOnNothink: true}, want: base + "<|channel>thought\n<channel|>"},
+		{name: "nemotron", renderer: &Gemma4Renderer{contentBeforeToolCalls: true}, want: "<bos><|turn>system\n" + bashSmallDeclRef + "<turn|>\n" +
+			"<|turn>user\nUse the tool<turn|>\n" +
+			"<|turn>model\nFirst.Checking." +
+			"<|tool_call>call:bash{command:null}<tool_call|>" +
+			"<|tool_response>response:bash{value:" + q + "done" + q + "}<tool_response|>" +
+			"Done.<turn|>\n" +
+			"<|turn>user\nNext<turn|>\n<|turn>model\n"},
 	}
 
 	for _, tt := range tests {
@@ -1668,6 +1690,32 @@ func TestGemma4RendererCanonicalToolContinuations(t *testing.T) {
 			assert.NotContains(t, got, "First.<turn|>\n<|tool_call>")
 			assert.NotContains(t, got, "Checking.<turn|>\nDone.")
 		})
+	}
+}
+
+func TestGemma4NemotronMixedToolResult(t *testing.T) {
+	messages := []api.Message{
+		{Role: "user", Content: "List files"},
+		{Role: "assistant", Content: "Checking.", ToolCalls: []api.ToolCall{{
+			ID: "call1", Function: api.ToolCallFunction{Name: "bash", Arguments: testArgs(map[string]any{"command": "ls"})},
+		}}},
+		{Role: "tool", ToolCallID: "call1", Content: "file1.txt"},
+	}
+	// The text precedes the call. It must not close the turn after the result.
+	const suffix = `<|turn>model` + "\nChecking." +
+		`<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>` +
+		`<|tool_response>response:bash{value:<|"|>file1.txt<|"|>}<tool_response|>`
+	for _, think := range []*api.ThinkValue{thinkFalse(), thinkTrue()} {
+		got, err := RenderWithRenderer("gemma4-nemotron", messages, bashSmallTool(), think)
+		assert.NoError(t, err)
+		want := suffix
+		if think.Bool() {
+			want += "<|channel>thought\n"
+		}
+		assert.True(t, strings.HasSuffix(got, want), "want suffix %q, got %q", want, got)
+		if os.Getenv("VERIFY_JINJA2") != "" {
+			assert.Equal(t, renderWithJinja2Template(t, gemma4NemotronTemplate, messages, bashSmallTool(), think), got)
+		}
 	}
 }
 
@@ -1763,6 +1811,25 @@ func TestGemma4RendererMatchesJinja2ExpandedParity(t *testing.T) {
 			think: thinkTrue(),
 		},
 		{
+			name:     "schema_keywords_as_property_names",
+			messages: []api.Message{{Role: "user", Content: "Define fields"}},
+			tools: []api.Tool{{Type: "function", Function: api.ToolFunction{
+				Name:        "define",
+				Description: "Define fields",
+				Parameters: api.ToolFunctionParameters{
+					Type:     "object",
+					Required: []string{"type"},
+					Properties: propsMap(`{
+						"type": {"type": "string"},
+						"properties": {"type": "object", "properties": {"description": {"type": "string"}}},
+						"fields": {"type": "array", "items": {"type": "object", "properties": {
+							"required": {"type": "boolean"}, "nullable": {"type": "boolean"}
+						}}}
+					}`),
+				},
+			}}},
+		},
+		{
 			name: "array_items_object_with_required",
 			messages: []api.Message{
 				{Role: "user", Content: "Upsert entries"},
@@ -1827,6 +1894,11 @@ func TestGemma4RendererMatchesJinja2ExpandedParity(t *testing.T) {
 			name:        "large",
 			renderer:    &Gemma4Renderer{useImgTags: RenderImgTags, emptyBlockOnNothink: true},
 			templateRel: gemma431BTemplate,
+		},
+		{
+			name:        "nemotron",
+			renderer:    &Gemma4Renderer{useImgTags: RenderImgTags, contentBeforeToolCalls: true},
+			templateRel: gemma4NemotronTemplate,
 		},
 	}
 
@@ -2071,4 +2143,21 @@ func thinkTrue() *api.ThinkValue {
 
 func thinkFalse() *api.ThinkValue {
 	return &api.ThinkValue{Value: false}
+}
+
+func TestGemma4RendererNullable(t *testing.T) {
+	var tool api.Tool
+	if err := json.Unmarshal([]byte(`{"type":"function","function":{"name":"find","parameters":{"type":"object","properties":{
+		"note":{"type":"string","nullable":true},
+		"nullable":{"type":"boolean"},
+		"venue":{"type":"object","properties":{"city":{"type":"string","nullable":true}}}
+	}}}}`), &tool); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := RenderWithRenderer("gemma4-large", []api.Message{{Role: "user", Content: "go"}}, []api.Tool{tool}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, rendered, `properties:{note:{nullable:true,type:<|"|>STRING<|"|>},nullable:{type:<|"|>BOOLEAN<|"|>},venue:{properties:{city:{nullable:true,type:<|"|>STRING<|"|>}},type:<|"|>OBJECT<|"|>}}`)
 }

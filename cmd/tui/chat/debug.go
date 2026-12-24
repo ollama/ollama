@@ -1,254 +1,49 @@
 package chat
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
-	coreagent "github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 type chatPromptDebug struct {
-	request    api.ChatRequest
-	tokens     int
-	scroll     int
-	lines      []string
-	linesWidth int
+	request        api.ChatRequest
+	tokens, window int
+	lines          []string
+	linesWidth     int
 }
 
 const maxPromptDebugToolResultRunes = 400
 
-func (m *chatModel) handleSaveCommand(args string) (tea.Model, tea.Cmd) {
-	filename, err := saveRequestFilename(args)
-	if err != nil {
-		return m.addDebugError(err)
+func (m *chatPromptDebug) promptDebugLines(width int) []string {
+	if m.lines != nil && m.linesWidth == width {
+		return m.lines
 	}
-	raw, err := m.rawRequestJSON()
-	if err != nil {
-		return m.addDebugError(err)
-	}
-
-	dir, err := m.debugWorkingDir()
-	if err != nil {
-		return m.addDebugError(err)
-	}
-	path := filepath.Join(dir, filename)
-	if err := os.WriteFile(path, []byte(raw+"\n"), 0o644); err != nil {
-		return m.addDebugError(err)
-	}
-	m.entries = append(m.entries, newSlashEntry(fmt.Sprintf("saved as %s", filename)))
-	m.status = "saved"
-	return *m, nil
-}
-
-func (m *chatModel) handlePromptCommand(args string) (tea.Model, tea.Cmd) {
-	if strings.TrimSpace(args) != "" {
-		return m.addDebugError(fmt.Errorf("usage: /prompt"))
-	}
-	req, tokens := m.requestPreview()
-	m.promptDebug = &chatPromptDebug{
-		request: req,
-		tokens:  tokens,
-	}
-	m.flowPrintedLines = 0
-	m.selection = chatSelection{}
-	m.status = "prompt"
-	return *m, tea.Batch(tea.ClearScreen, tea.EnableMouseCellMotion)
-}
-
-func (m chatModel) updatePromptDebug(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.promptDebug == nil {
-		return m, nil
-	}
-	switch msg.Type {
-	case tea.KeyEsc, tea.KeyCtrlC, tea.KeyEnter:
-		return m.closePromptDebug()
-	case tea.KeyUp, tea.KeyCtrlP:
-		m.promptDebug.scroll--
-	case tea.KeyDown, tea.KeyCtrlN:
-		m.promptDebug.scroll++
-	case tea.KeyPgUp:
-		m.promptDebug.scroll -= max(1, m.promptDebugPageSize())
-	case tea.KeyPgDown:
-		m.promptDebug.scroll += max(1, m.promptDebugPageSize())
-	case tea.KeyHome, tea.KeyCtrlHome:
-		m.promptDebug.scroll = 0
-	case tea.KeyEnd, tea.KeyCtrlEnd:
-		m.promptDebug.scroll = m.promptDebugMaxScroll()
-	}
-	if m.promptDebug != nil {
-		m.promptDebug.scroll = clamp(m.promptDebug.scroll, 0, m.promptDebugMaxScroll())
-	}
-	return m, nil
-}
-
-func (m chatModel) closePromptDebug() (tea.Model, tea.Cmd) {
-	m.promptDebug = nil
-	m.status = "ready"
-	m.flowPrintedLines = 0
-	next, printCmd := m.flowTranscriptFlushCmd()
-	return next, tea.Sequence(tea.DisableMouse, tea.ClearScreen, printCmd)
-}
-
-func (m chatModel) renderPromptDebug(width, height int) string {
-	if width <= 0 {
-		width = 80
-	}
-	if height <= 0 {
-		height = 24
-	}
-	if m.promptDebug == nil {
-		return renderFullFrame("", width, height)
-	}
-
-	header := []string{
-		chatPickerTitleStyle.Render("Prompt"),
-		chatPickerMetaStyle.Render("full request preview • /save <filename> saved as <filename>.json"),
-		"",
-	}
-	footer := chatPickerMetaStyle.Render("↑/↓ scroll • pgup/pgdn page • enter/esc close")
-	bodyHeight := max(0, height-len(header)-1)
-	body := m.promptDebugLines(width)
-	maxScroll := max(0, len(body)-bodyHeight)
-	scroll := clamp(m.promptDebug.scroll, 0, maxScroll)
-	if bodyHeight < len(body) {
-		body = body[scroll:min(len(body), scroll+bodyHeight)]
-	}
-
-	lines := slices.Clone(header)
-	lines = append(lines, body...)
-	for len(lines) < height-1 {
-		lines = append(lines, "")
-	}
-	lines = append(lines, footer)
-	return renderFrameLines(lines, width, height)
-}
-
-func (m chatModel) promptDebugPageSize() int {
-	height := m.height
-	if height <= 0 {
-		height = 24
-	}
-	return max(1, height-5)
-}
-
-func (m chatModel) promptDebugMaxScroll() int {
-	if m.promptDebug == nil {
-		return 0
-	}
-	width := m.viewWidth()
-	height := m.height
-	if height <= 0 {
-		height = 24
-	}
-	bodyHeight := max(0, height-4)
-	return max(0, len(m.promptDebugLines(width))-bodyHeight)
-}
-
-func (m *chatModel) addDebugError(err error) (tea.Model, tea.Cmd) {
-	m.entries = append(m.entries, newChatEntry(chatEntry{role: "error", content: err.Error(), err: err.Error()}))
-	m.status = "error"
-	return *m, nil
-}
-
-func (m chatModel) rawRequestJSON() (string, error) {
-	req, _ := m.requestPreview()
-	data, err := json.MarshalIndent(req, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-func (m chatModel) requestPreview() (api.ChatRequest, int) {
-	opts := m.previewRunOptions()
-	messages := m.previewMessages()
-	req := m.previewChatRequest(opts, messages)
-	return req, m.estimatePromptTokens(messages, opts.SystemPrompt)
-}
-
-func (m chatModel) previewRunOptions() coreagent.RunOptions {
-	return coreagent.RunOptions{
-		ChatID:       m.chatID,
-		Model:        m.opts.Model,
-		SystemPrompt: m.systemPrompt(""),
-		Format:       m.opts.Format,
-		Options:      m.opts.Options,
-		Think:        m.opts.Think,
-		KeepAlive:    m.opts.KeepAlive,
-	}
-}
-
-func (m chatModel) previewMessages() []api.Message {
-	if len(m.liveMessages) > 0 {
-		return slices.Clone(m.liveMessages)
-	}
-	return slices.Clone(m.messages)
-}
-
-func (m chatModel) previewChatRequest(opts coreagent.RunOptions, messages []api.Message) api.ChatRequest {
-	requestMessages := slices.Clone(messages)
-	if strings.TrimSpace(opts.SystemPrompt) != "" {
-		withSystem := make([]api.Message, 0, len(requestMessages)+1)
-		withSystem = append(withSystem, api.Message{Role: "system", Content: opts.SystemPrompt})
-		requestMessages = append(withSystem, requestMessages...)
-	}
-
-	format := opts.Format
-	if format == "json" {
-		format = `"` + format + `"`
-	}
-
-	req := api.ChatRequest{
-		Model:    opts.Model,
-		Messages: requestMessages,
-		Format:   json.RawMessage(format),
-		Options:  opts.Options,
-		Think:    opts.Think,
-	}
-	if opts.KeepAlive != nil {
-		req.KeepAlive = opts.KeepAlive
-	}
-	if m.opts.Tools != nil && !m.opts.ToolsDisabled {
-		req.Tools = m.opts.Tools.Tools()
-	}
-	return req
-}
-
-func (m *chatModel) promptDebugLines(width int) []string {
-	if m.promptDebug == nil {
-		return nil
-	}
-	if m.promptDebug.lines != nil && m.promptDebug.linesWidth == width {
-		return m.promptDebug.lines
-	}
-	req := m.promptDebug.request
-	innerWidth := max(20, width-2)
+	req := m.request
 	lines := []string{
 		chatHeaderStyle.Render("Request"),
-		promptDebugFieldLine("model", req.Model, innerWidth),
-		promptDebugFieldLine("estimated prompt", m.promptTokenText(m.promptDebug.tokens), innerWidth),
-		promptDebugFieldLine("messages", fmt.Sprint(len(req.Messages)), innerWidth),
-		promptDebugFieldLine("tools", fmt.Sprint(len(req.Tools)), innerWidth),
+		promptDebugFieldLine("model", req.Model),
+		promptDebugFieldLine("estimated prompt", m.promptTokenText(m.tokens)),
+		promptDebugFieldLine("messages", fmt.Sprint(len(req.Messages))),
+		promptDebugFieldLine("tools", fmt.Sprint(len(req.Tools))),
 	}
 	if len(req.Format) > 0 {
-		lines = append(lines, promptDebugFieldLine("format", strings.TrimSpace(string(req.Format)), innerWidth))
+		lines = append(lines, promptDebugFieldLine("format", strings.TrimSpace(string(req.Format))))
 	}
 	if req.Options != nil {
-		lines = append(lines, promptDebugMapLines("options", req.Options, innerWidth)...)
+		lines = append(lines, promptDebugMapLines("options", req.Options, width)...)
 	}
 	if req.Think != nil {
-		lines = append(lines, promptDebugBlockLines("think", req.Think.String(), innerWidth, chatHistoryTextStyle)...)
+		lines = append(lines, promptDebugBlockLines("think", fmt.Sprint(req.Think.Value), width, chatHistoryTextStyle)...)
 	}
 	if req.KeepAlive != nil {
-		lines = append(lines, promptDebugFieldLine("keep_alive", req.KeepAlive.String(), innerWidth))
+		lines = append(lines, promptDebugFieldLine("keep_alive", fmt.Sprint(req.KeepAlive.Duration)))
 	}
 	lines = append(lines, "", chatHeaderStyle.Render("Messages"))
 	if len(req.Messages) == 0 {
@@ -258,7 +53,7 @@ func (m *chatModel) promptDebugLines(width int) []string {
 			if i > 0 {
 				lines = append(lines, "")
 			}
-			lines = append(lines, promptDebugMessageLines(i+1, msg, innerWidth)...)
+			lines = append(lines, promptDebugMessageLines(i+1, msg, width)...)
 		}
 	}
 	lines = append(lines, "", chatHeaderStyle.Render("Tools"))
@@ -269,26 +64,26 @@ func (m *chatModel) promptDebugLines(width int) []string {
 			if i > 0 {
 				lines = append(lines, "")
 			}
-			lines = append(lines, promptDebugToolLines(i+1, tool, innerWidth)...)
+			lines = append(lines, promptDebugToolLines(i+1, tool, width)...)
 		}
 	}
-	m.promptDebug.lines = lines
-	m.promptDebug.linesWidth = width
-	return m.promptDebug.lines
+	// Fold full styled rows so long labels and values remain readable in narrow panes.
+	m.lines = strings.Split(ansi.Hardwrap(strings.Join(lines, "\n"), width, true), "\n")
+	m.linesWidth = width
+	return m.lines
 }
 
-func promptDebugFieldLine(label, value string, width int) string {
+func promptDebugFieldLine(label, value string) string {
 	labelText := label + ":"
-	value = strings.TrimSpace(value)
+	value = strings.TrimSpace(tui.TerminalText(value))
 	if value == "" {
 		value = "_empty_"
 	}
-	line := chatHistoryLabelStyle.Render(labelText) + " " + chatHistoryTextStyle.Render(value)
-	return truncateRenderedLine(line, width)
+	return chatHistoryLabelStyle.Render(labelText) + " " + chatHistoryTextStyle.Render(value)
 }
 
 func promptDebugMessageLines(index int, msg api.Message, width int) []string {
-	role := promptMessageLabel(msg)
+	role := tui.TerminalText(promptMessageLabel(msg))
 	header := fmt.Sprintf("%d. %s", index, role)
 	lines := []string{historyRoleStyle(msg.Role).Render(header)}
 
@@ -305,10 +100,10 @@ func promptDebugMessageLines(index int, msg api.Message, width int) []string {
 	}
 	if msg.Role == "tool" {
 		if msg.ToolName != "" {
-			lines = append(lines, "  "+chatHistoryLabelStyle.Render("tool_name:")+" "+chatHistoryTextStyle.Render(msg.ToolName))
+			lines = append(lines, "  "+chatHistoryLabelStyle.Render("tool_name:")+" "+chatHistoryTextStyle.Render(tui.TerminalText(msg.ToolName)))
 		}
 		if msg.ToolCallID != "" {
-			lines = append(lines, "  "+chatHistoryLabelStyle.Render("tool_call_id:")+" "+chatHistoryTextStyle.Render(msg.ToolCallID))
+			lines = append(lines, "  "+chatHistoryLabelStyle.Render("tool_call_id:")+" "+chatHistoryTextStyle.Render(tui.TerminalText(msg.ToolCallID)))
 		}
 		lines = append(lines, promptDebugBlockLines("tool result", promptDebugToolResult(msg.Content), width, chatHistoryTextStyle)...)
 	}
@@ -343,7 +138,7 @@ func promptDebugMapLines(label string, values map[string]any, width int) []strin
 }
 
 func promptDebugToolLines(index int, tool api.Tool, width int) []string {
-	name := strings.TrimSpace(tool.Function.Name)
+	name := strings.TrimSpace(tui.TerminalText(tool.Function.Name))
 	if name == "" {
 		name = "_unnamed_"
 	}
@@ -354,7 +149,7 @@ func promptDebugToolLines(index int, tool api.Tool, width int) []string {
 
 	params := tool.Function.Parameters
 	if params.Type != "" || params.Properties != nil {
-		kind := params.Type
+		kind := tui.TerminalText(params.Type)
 		if kind == "" {
 			kind = "object"
 		}
@@ -390,7 +185,7 @@ func promptDebugToolLines(index int, tool api.Tool, width int) []string {
 }
 
 func promptDebugToolCallLines(index int, call api.ToolCall, width int) []string {
-	name := strings.TrimSpace(call.Function.Name)
+	name := strings.TrimSpace(tui.TerminalText(call.Function.Name))
 	if name == "" {
 		name = "_unnamed_"
 	}
@@ -440,8 +235,9 @@ func promptDebugValueLine(indent int, label string, value any, width int) []stri
 }
 
 func promptDebugTextLine(indent int, label, value string, width int) []string {
+	label = tui.TerminalText(label)
 	prefix := strings.Repeat(" ", indent) + chatHistoryLabelStyle.Render(label+":")
-	value = strings.TrimSpace(value)
+	value = strings.TrimSpace(tui.TerminalText(value))
 	if value == "" {
 		value = "_empty_"
 	}
@@ -488,6 +284,7 @@ func promptDebugValueText(value any) string {
 }
 
 func promptDebugBlockLines(label, value string, width int, style lipgloss.Style) []string {
+	value = tui.TerminalText(value)
 	lines := []string{"  " + chatHistoryLabelStyle.Render(label+":")}
 	if value == "" {
 		return append(lines, "    "+chatMetaStyle.Render("_empty_"))
@@ -504,8 +301,8 @@ func promptDebugBlockLines(label, value string, width int, style lipgloss.Style)
 	return lines
 }
 
-func (m chatModel) promptTokenText(tokens int) string {
-	window := m.displayContextWindowTokens()
+func (m *chatPromptDebug) promptTokenText(tokens int) string {
+	window := m.window
 	if window > 0 {
 		return fmt.Sprintf("%s / %s tokens", formatPromptTokenCount(max(tokens, 0)), formatPromptTokenCount(window))
 	}
@@ -532,34 +329,4 @@ func promptMessageLabel(msg api.Message) string {
 		return msg.Role + ":" + msg.ToolName
 	}
 	return msg.Role
-}
-
-func saveRequestFilename(args string) (string, error) {
-	args = strings.TrimSpace(args)
-	if args == "" {
-		return "", fmt.Errorf("usage: /save <filename>")
-	}
-	if strings.HasPrefix(args, ">") {
-		args = strings.TrimSpace(strings.TrimPrefix(args, ">"))
-	}
-	fields := strings.Fields(args)
-	if len(fields) != 1 {
-		return "", fmt.Errorf("usage: /save <filename>")
-	}
-	filename := strings.TrimSpace(fields[0])
-	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, `/\`) || filepath.IsAbs(filename) {
-		return "", fmt.Errorf("save filename must be a file name, not a path")
-	}
-	if !strings.HasSuffix(strings.ToLower(filename), ".json") {
-		filename += ".json"
-	}
-	return filename, nil
-}
-
-func (m chatModel) debugWorkingDir() (string, error) {
-	dir := strings.TrimSpace(m.currentWorkingDir())
-	if dir != "" {
-		return dir, nil
-	}
-	return os.Getwd()
 }
