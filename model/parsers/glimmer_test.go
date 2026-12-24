@@ -179,7 +179,7 @@ func TestGlimmerParser(t *testing.T) {
 		},
 		{"text after the call", glimmerCall("read") + "\nWaiting.", glimmerResult{calls: []string{`read {}`}, content: "Waiting."}},
 		{"example after the call", readA + "\nLike " + glimmerBlock("read", "path", "b"), glimmerResult{calls: []string{`read {"path":"a"}`}, content: "Like " + glimmerBlock("read", "path", "b")}},
-		{"no end tag after the call", readA + "<|start|>assistant to=user<|message|>Waiting.", glimmerResult{calls: []string{`read {"path":"a"}`}, content: "Waiting."}},
+		{"no end tag after the call", " to=read<|message|>Reading.\n" + glimmerBlock("read", "path", "a") + "<|start|>assistant to=user<|message|>Waiting.", glimmerResult{calls: []string{`read {"path":"a"}`}, content: "Reading.\n\nWaiting."}},
 
 		// Calls that the model didn't finish.
 		{"cut-off argument", " to=read<|message|>" + unfinished, glimmerResult{err: `parse Glimmer call to "read": unfinished parameter "path"`}},

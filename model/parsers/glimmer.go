@@ -118,7 +118,9 @@ func (p *GlimmerParser) readHeader(text string, done bool) bool {
 	if partial {
 		n = len(text) // the response ends inside the header
 	}
-	if n == 0 {
+	if n > 0 {
+		p.endMessage()
+	} else {
 		to = p.to // this is the rest of a message that had a call
 	}
 	p.started = true
