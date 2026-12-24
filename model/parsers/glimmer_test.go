@@ -79,6 +79,7 @@ func parseGlimmer(tools []api.Tool, think *api.ThinkValue, chunks ...string) (r 
 func TestGlimmerParser(t *testing.T) {
 	readA := glimmerCall("read", "path", "a")
 	nested := glimmerBlock("edit", "old", glimmerBlock("status")+"\n"+glimmerBlock("read", "path", "a"), "new", "x"+glimmerNext+readA+glimmerNext+" to=user<|message|>y")
+	shown := `<atem:invoke name="read"><atem:parameter name="path">a ` + "`" + ` b</atem:parameter></atem:invoke>`
 	unfinished := `<atem:function_calls><atem:invoke name="read"><atem:parameter name="path">a`
 	transcript := "<|start|>assistant to=self<|message|>Hm.<|eom|><|start|>assistant" + readA + "<|eot|>"
 
@@ -102,6 +103,7 @@ func TestGlimmerParser(t *testing.T) {
 			"no end tags", " to=commentary<|message|>Looking.<|start|>assistant to=self<|message|>Hm.<|start|>assistant" + readA + "<|start|>assistant to=user<|message|>Done.",
 			glimmerResult{content: "Looking.\n\nDone.", thinking: "Hm.", calls: []string{`read {"path":"a"}`}},
 		},
+		{"no end tag before an answer without a recipient", " to=self<|message|>Hm.<|start|>assistant<|message|>Done.", glimmerResult{thinking: "Hm.", content: "Done."}},
 		{"escaped tokens", " to=user<|message|>`< |eom|>` or `< \\|eo[mt]\\|>`, a < |b| and <|> too", glimmerResult{content: "`<|eom|>` or `<\\|eo[mt]\\|>`, a < |b| and <|> too"}},
 
 		// Names and recipients.
@@ -123,11 +125,14 @@ func TestGlimmerParser(t *testing.T) {
 		{"call shown in an answer", " to=user<|message|>" + glimmerBlock("read") + "<|eot|>", glimmerResult{content: glimmerBlock("read")}},
 		{"call in a code block", " to=read<|message|>```\n" + glimmerBlock("read") + "\n```", glimmerResult{content: "```\n" + glimmerBlock("read") + "\n```"}},
 		{"transcript in a code block", " to=user<|message|>```\n" + transcript + "\n```\nDone.<|eot|>", glimmerResult{content: "```\n" + transcript + "\n```\nDone."}},
+		{"transcript in an update's code block", " to=commentary<|message|>```\n" + transcript + glimmerNext + " to=user<|message|>\n```" + glimmerNext + readA, glimmerResult{content: "```\n" + transcript + glimmerNext + " to=user<|message|>\n```", calls: []string{`read {"path":"a"}`}}},
 		{"header in an answer", " to=user<|message|>See <|start|>assistant" + readA, glimmerResult{content: "See <|start|>assistant" + readA}},
-		{"header in inline code", " to=self<|message|>It's `<|start|>assistant to=user<|message|>`." + glimmerNext + " to=user<|message|>Hi", glimmerResult{thinking: "It's `<|start|>assistant to=user<|message|>`.", content: "Hi"}},
+		{"call in inline code", " to=self<|message|>It's `<|start|>assistant" + readA + "`." + glimmerNext + " to=user<|message|>Hi", glimmerResult{thinking: "It's `<|start|>assistant" + readA + "`.", content: "Hi"}},
+		{"no end tag after a code block", " to=commentary<|message|>```\na\n```<|start|>assistant" + readA, glimmerResult{content: "```\na\n```", calls: []string{`read {"path":"a"}`}}},
 		{"messages in inline code", " to=user<|message|>See `<|eom|> to=user<|message|>`.", glimmerResult{content: "See `<|eom|> to=user<|message|>`."}},
 		{"a ` before a call", " to=user<|message|>The ` isn't escaped." + glimmerNext + readA, glimmerResult{content: "The ` isn't escaped.", calls: []string{`read {"path":"a"}`}}},
 		{"messages in a call that an update shows", " to=commentary<|message|>" + nested + glimmerNext + readA, glimmerResult{content: nested, calls: []string{`read {"path":"a"}`}}},
+		{"a ` in a call that an update shows", " to=commentary<|message|>" + shown + glimmerNext + " to=self<|message|>Hm." + glimmerNext + readA, glimmerResult{content: shown, thinking: "Hm.", calls: []string{`read {"path":"a"}`}}},
 		{"half-written call in thinking", " to=self<|message|>" + glimmerBlock("read", "path", "a")[:75] + glimmerNext + " to=user<|message|>Hi", glimmerResult{thinking: glimmerBlock("read", "path", "a")[:75], content: "Hi"}},
 		{"messages in a call that's shown", " to=user<|message|>" + nested, glimmerResult{content: nested}},
 		{"tags mentioned before a call", " to=user<|message|><atem:invoke name=\"x\"> is missing." + glimmerNext + readA, glimmerResult{content: "<atem:invoke name=\"x\"> is missing.", calls: []string{`read {"path":"a"}`}}},
