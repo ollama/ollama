@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [Tundra Mail](https://tundra-mail.com) - Desktop email and calendar client that can [use your Ollama models](https://tundra-mail.com/workflows/local-model) to summarize mail and draft replies
 
 ### Observability & Monitoring
 
