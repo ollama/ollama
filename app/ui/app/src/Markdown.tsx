@@ -1,12 +1,23 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { type Components, type Options } from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import "katex/dist/katex.min.css";
 import { Highlight } from "./Highlight";
+import { apart, math } from "./math";
 import { CopyButton } from "./ui";
 
 // These stay the same from one drawing to the next, so a reply streaming in
-// keeps the links and code it has rather than making them again.
-const plugins = [remarkGfm];
+// keeps the links and code it has rather than making them again. A formula
+// that can't be drawn shows as it was written.
+const plugins: Options["remarkPlugins"] = [
+  remarkGfm,
+  [remarkMath, { singleDollarTextMath: false }],
+];
+const formulas: Options["rehypePlugins"] = [
+  [rehypeKatex, { errorColor: "inherit", strict: false }],
+];
 const components: Components = {
   // A link whose address was taken out, such as a javascript: one, is
   // only its words.
@@ -74,8 +85,14 @@ export const Markdown = memo(function Markdown({
   const [shown, moving] = useSteady(text, live);
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={plugins} components={components}>
-        {moving ? tidy(shown) : tidy(text, true)}
+      <ReactMarkdown
+        remarkPlugins={plugins}
+        rehypePlugins={formulas}
+        components={components}
+      >
+        {moving
+          ? apart(math(shown, true), (t) => tidy(t))
+          : apart(math(text, false), (t) => tidy(t, true))}
       </ReactMarkdown>
     </div>
   );

@@ -850,6 +850,11 @@
   .md .hljs-deletion {
     color: var(--color-red);
   }
+  /* A formula too wide for the chat scrolls by itself, as a table does. */
+  .md .katex-display {
+    overflow: auto hidden;
+    padding: 3px 0;
+  }
   .md blockquote {
     margin: 0 0 12px;
     border-left: 3px solid var(--color-line2);
@@ -878,6 +883,7 @@
     border-bottom: 1px solid var(--color-line);
     padding: 8px 24px 8px 0;
     text-align: left;
+    vertical-align: baseline;
   }
   .md :is(th, td):last-child {
     padding-right: 0;
