@@ -16,6 +16,7 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/middleware"
+	"github.com/ollama/ollama/types/errtypes"
 )
 
 func TestAnthropicContextWindow(t *testing.T) {
@@ -30,6 +31,7 @@ func TestAnthropicContextWindow(t *testing.T) {
 	createMinimalGGUFModel(t, s, "native", gguftest.KV{"tokenizer.chat_template": "{{ messages }}"}, "", nil)
 	createMinimalGGUFModel(t, s, "rendered", nil, `{{ range .Messages }}{{ .Content }} {{ end }}`, nil)
 	router := gin.New()
+	router.POST("/api/chat", s.ChatHandler)
 	router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(), s.ChatHandler)
 
 	mock.Template = "one two three four five six seven eight nine"
@@ -37,10 +39,19 @@ func TestAnthropicContextWindow(t *testing.T) {
 		if req.Shift || len(req.Messages) != 3 {
 			t.Errorf("expected the full history without shifting, got %+v", req)
 		}
-		return llm.PromptTooLongError{PromptTokens: 9, ContextLength: 8}
+		return errtypes.PromptTooLongError{PromptTokens: 9, ContextLength: 8, Message: "runner rejected the prompt"}
 	}
 
 	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("native/stream=%t", stream), func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"native","shift":false,"truncate":false,"stream":%t,"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"second"},{"role":"user","content":"third"}]}`, stream)
+			w := NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body)))
+			if w.Code != http.StatusBadRequest || w.Body.String() != `{"error":"runner rejected the prompt"}` {
+				t.Fatalf("unexpected native error: %d %s", w.Code, w.Body.String())
+			}
+		})
+
 		t.Run(fmt.Sprintf("input/stream=%t", stream), func(t *testing.T) {
 			body := fmt.Sprintf(`{"model":"native","max_tokens":16,"stream":%t,"messages":[{"role":"user","content":"one two three four five"},{"role":"assistant","content":"six seven"},{"role":"user","content":"eight nine"}]}`, stream)
 			w := NewRecorder()
@@ -102,7 +113,6 @@ func TestAnthropicWebSearchContextWindow(t *testing.T) {
 	createMinimalGGUFModel(t, s, "native", gguftest.KV{"tokenizer.chat_template": "{{ tools }} {{ messages }}"}, "", nil)
 	router := gin.New()
 	router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(), s.ChatHandler)
-	router.POST("/api/chat", s.ChatHandler)
 	router.POST("/web_search", func(c *gin.Context) {
 		c.JSON(http.StatusOK, api.WebSearchResponse{Results: []api.WebSearchResult{{
 			Title: "Test", URL: "https://example.com", Content: "search result",
@@ -120,7 +130,7 @@ func TestAnthropicWebSearchContextWindow(t *testing.T) {
 			if req.Shift || len(req.Messages) != 3 || !strings.Contains(last.Content, "search result") {
 				t.Errorf("unexpected follow-up: %+v", req)
 			}
-			return llm.PromptTooLongError{PromptTokens: 5010, ContextLength: 4096}
+			return errtypes.PromptTooLongError{PromptTokens: 5010, ContextLength: 4096, Message: "search results did not fit"}
 		}
 		args := api.NewToolCallFunctionArguments()
 		args.Set("query", "test")

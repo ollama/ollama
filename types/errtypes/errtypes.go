@@ -3,14 +3,33 @@ package errtypes
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
+
+	"github.com/ollama/ollama/api"
 )
 
 const (
 	UnknownOllamaKeyErrMsg = "unknown ollama key"
 	InvalidModelNameErrMsg = "invalid model name"
-	PromptTooLongErrMsg    = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
 )
+
+// PromptTooLongError keeps the runner's counts alongside its native error message.
+type PromptTooLongError struct {
+	PromptTokens  int    `json:"n_prompt_tokens"`
+	ContextLength int    `json:"n_ctx"`
+	Message       string `json:"message"`
+}
+
+func (e PromptTooLongError) Error() string { return e.Message }
+
+func (e PromptTooLongError) Valid() bool {
+	return e.ContextLength > 0 && e.PromptTokens >= e.ContextLength
+}
+
+func (e PromptTooLongError) Unwrap() error {
+	return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: e.Error()}
+}
 
 // TODO: This should have a structured response from the API
 type UnknownOllamaKey struct {

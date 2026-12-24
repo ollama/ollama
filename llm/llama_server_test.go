@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/ml"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/errtypes"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -1052,6 +1053,23 @@ func TestLlamaServerCompletionLengthStop(t *testing.T) {
 	}
 	if lastResp.DoneReason != DoneReasonLength {
 		t.Errorf("DoneReason = %v, want %v", lastResp.DoneReason, DoneReasonLength)
+	}
+}
+
+func TestLlamaServerContextError(t *testing.T) {
+	runner := &llamaServerRunner{}
+	for _, kind := range []string{"exceed_context_size_error", "invalid_request_error"} {
+		body := fmt.Sprintf(`{"error":{"type":%q,"message":"runner rejection","n_prompt_tokens":5010,"n_ctx":4096}}`, kind)
+		err := runner.generationError(http.StatusBadRequest, []byte(body))
+		var status api.StatusError
+		if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "runner rejection" {
+			t.Fatalf("lost native error: %v", err)
+		}
+		var tooLong errtypes.PromptTooLongError
+		if ok := errors.As(err, &tooLong); ok != (kind == "exceed_context_size_error") ||
+			ok && (tooLong.PromptTokens != 5010 || tooLong.ContextLength != 4096) {
+			t.Fatalf("%s: unexpected overflow details: %+v", kind, tooLong)
+		}
 	}
 }
 
@@ -4232,7 +4250,7 @@ func TestNoShiftNumPredict(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := noShiftNumPredict(tt.numPredict, 8, tt.promptTokens)
 			if tt.wantErr {
-				var tooLong PromptTooLongError
+				var tooLong errtypes.PromptTooLongError
 				if !errors.As(err, &tooLong) || tooLong.PromptTokens != tt.promptTokens || tooLong.ContextLength != 8 {
 					t.Fatalf("expected overflow counts for %d tokens in an 8 token window, got %#v", tt.promptTokens, err)
 				}

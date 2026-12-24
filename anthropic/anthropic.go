@@ -38,36 +38,30 @@ type ErrorResponse struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
-// Runners that enforce the window themselves report overflow in their own
-// error messages. Keep the actual counts for clients that compact and retry.
-var promptTooLongPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`^request \(([0-9]+) tokens\) exceeds the available context size \(([0-9]+) tokens\), try increasing it$`),
-	regexp.MustCompile(`^(?:[\w.-]+: )?input length \(([0-9]+) tokens\) exceeds the model's maximum context length \(([0-9]+) tokens\)$`),
-	regexp.MustCompile(`^The prompt is too long: ([0-9]+), model maximum context length: ([0-9]+)(?: \(ref: [^()]+\))?$`),
-}
+// Cloud returns token counts only in the error message.
+var cloudPromptTooLong = regexp.MustCompile(`^The prompt is too long: ([0-9]+), model maximum context length: ([0-9]+)(?: \(ref: [^()]+\))?$`)
 
-func promptTooLongCounts(message string) (tokens, limit int, ok bool) {
-	for _, pattern := range promptTooLongPatterns {
-		if m := pattern.FindStringSubmatch(message); m != nil {
-			tokens, err := strconv.Atoi(m[1])
-			limit, limitErr := strconv.Atoi(m[2])
-			return tokens, limit, err == nil && limitErr == nil && limit > 0 && tokens >= limit
-		}
+func cloudPromptCounts(message string) (tokens, limit int, ok bool) {
+	m := cloudPromptTooLong.FindStringSubmatch(message)
+	if m == nil {
+		return 0, 0, false
 	}
-	return 0, 0, false
+	tokens, err := strconv.Atoi(m[1])
+	limit, limitErr := strconv.Atoi(m[2])
+	return tokens, limit, err == nil && limitErr == nil && limit > 0 && tokens >= limit
 }
 
-// IsPromptTooLong recognizes context overflow from a follow-up /api/chat request.
+// IsPromptTooLong recognizes context overflow from a web search follow-up.
 func IsPromptTooLong(err error) bool {
+	var tooLong errtypes.PromptTooLongError
+	if errors.As(err, &tooLong) {
+		return true
+	}
 	var status api.StatusError
 	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest {
 		return false
 	}
-	// The native endpoint omits token counts when Ollama checks the prompt itself.
-	if status.ErrorMessage == errtypes.PromptTooLongErrMsg {
-		return true
-	}
-	_, _, ok := promptTooLongCounts(status.ErrorMessage)
+	_, _, ok := cloudPromptCounts(status.ErrorMessage)
 	return ok
 }
 
@@ -86,7 +80,7 @@ func NewError(code int, message string) ErrorResponse {
 	switch code {
 	case http.StatusBadRequest:
 		etype = "invalid_request_error"
-		if tokens, limit, ok := promptTooLongCounts(message); ok {
+		if tokens, limit, ok := cloudPromptCounts(message); ok {
 			message = PromptTooLongMessage(tokens, limit)
 		}
 	case http.StatusUnauthorized:

@@ -343,7 +343,7 @@ func (s *llamaServerRunner) completionPromptForRequest(ctx context.Context, req 
 	}
 
 	if !s.launch.config.ContextShift || !req.Shift {
-		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: promptTooLongMessage}
+		return nil, errtypes.PromptTooLongError{PromptTokens: len(tokens), ContextLength: s.options.NumCtx, Message: promptTooLongMessage}
 	}
 
 	nKeep := req.Options.NumKeep
@@ -446,24 +446,12 @@ func (s *llamaServerRunner) requestDisablesShift(shift bool) bool {
 	return s.launch.config.ContextShift && len(s.launch.projectors) == 0 && !shift && s.options.NumCtx > 1
 }
 
-// PromptTooLongError preserves the counts from the runner's prompt check.
-type PromptTooLongError struct {
-	PromptTokens  int
-	ContextLength int
-}
-
-func (e PromptTooLongError) Error() string { return promptTooLongMessage }
-
-func (e PromptTooLongError) Unwrap() error {
-	return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: e.Error()}
-}
-
 // noShiftNumPredict caps numPredict so generation stops when the context is
 // full, before llama-server would shift.
 func noShiftNumPredict(numPredict, numCtx, promptTokens int) (int, error) {
 	remaining := numCtx - promptTokens
 	if remaining <= 0 {
-		return 0, PromptTooLongError{PromptTokens: promptTokens, ContextLength: numCtx}
+		return 0, errtypes.PromptTooLongError{PromptTokens: promptTokens, ContextLength: numCtx, Message: promptTooLongMessage}
 	}
 	if numPredict < 0 || numPredict > remaining {
 		return remaining, nil
@@ -1964,7 +1952,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationError(res.StatusCode, bodyBytes)
 	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
@@ -2110,6 +2098,23 @@ func llamaServerStreamLimitError(label string, err error) error {
 	}
 
 	return fmt.Errorf("llama-server %s stream event exceeded %d MB limit", label, llamaServerStreamMaxBufferSize/(1000*1000))
+}
+
+func (s *llamaServerRunner) generationError(code int, body []byte) error {
+	message := s.statusErrorMessage(body)
+	if code == http.StatusBadRequest {
+		var resp struct {
+			Error struct {
+				Type string `json:"type"`
+				errtypes.PromptTooLongError
+			} `json:"error"`
+		}
+		if json.Unmarshal(body, &resp) == nil && resp.Error.Type == "exceed_context_size_error" && resp.Error.Valid() {
+			resp.Error.Message = message
+			return resp.Error.PromptTooLongError
+		}
+	}
+	return api.StatusError{StatusCode: code, ErrorMessage: message}
 }
 
 func (s *llamaServerRunner) statusErrorMessage(body []byte) string {
@@ -2296,7 +2301,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 			return fmt.Errorf("failed reading llama-server error response: %w", err)
 		}
 
-		return api.StatusError{StatusCode: res.StatusCode, ErrorMessage: s.statusErrorMessage(bodyBytes)}
+		return s.generationError(res.StatusCode, bodyBytes)
 	}
 
 	scanner := bufio.NewScanner(res.Body)
@@ -2825,7 +2830,7 @@ func extractLlamaServerErrorMessage(body []byte) string {
 	return ""
 }
 
-const promptTooLongMessage = errtypes.PromptTooLongErrMsg
+const promptTooLongMessage = "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"
 
 func isEmbeddingInputLimitError(errMsg string) bool {
 	msg := strings.ToLower(errMsg)

@@ -1119,6 +1119,12 @@ func TestMapStopReason(t *testing.T) {
 	}
 }
 
+func TestPromptTooLongMessageFullWindow(t *testing.T) {
+	if got := PromptTooLongMessage(16, 16); got != "prompt is too long: 16 tokens > 15 maximum" {
+		t.Fatal(got)
+	}
+}
+
 func TestIsPromptTooLong(t *testing.T) {
 	const remote = "The prompt is too long: 5010, model maximum context length: 4096 (ref: fixture)"
 	for _, tt := range []struct {
@@ -1127,8 +1133,8 @@ func TestIsPromptTooLong(t *testing.T) {
 		want    bool
 	}{
 		{400, remote, true},
-		{400, "request (5010 tokens) exceeds the available context size (4096 tokens), try increasing it", true},
-		{400, "encoder: input length (4096 tokens) exceeds the model's maximum context length (4096 tokens)", true},
+		{400, "request (5010 tokens) exceeds the available context size (4096 tokens), try increasing it", false},
+		{400, "encoder: input length (4096 tokens) exceeds the model's maximum context length (4096 tokens)", false},
 		{400, "The prompt is too long: 42, model maximum context length: 4096", false},
 		{400, "invalid model: " + remote, false},
 		{400, "invalid tool arguments", false},
