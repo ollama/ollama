@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1205,80 +1206,54 @@ fi
 	}
 }
 
-func TestHermesRefreshRuntimeAfterConfigure_RestartsRunningGateway(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses a POSIX shell test binary")
+func TestHermesRefreshRuntimeAfterConfigure(t *testing.T) {
+	if output, ok := os.LookupEnv("OLLAMA_TEST_HERMES_OUTPUT"); ok {
+		fmt.Print(output)
+		return
 	}
 
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withHermesPlatform(t, runtime.GOOS)
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const manual = "Gateway is running (PID: 123)"
+	for _, tt := range []struct {
+		name   string
+		status string
+		help   string
+		want   []string
+	}{
+		{"manual", manual, "  --detach  start in the background", []string{"gateway status", "gateway restart --help", "gateway restart --detach"}},
+		{"legacy manual", manual, "  --force", []string{"gateway status", "gateway restart --help"}},
+		{"similarly named flag", manual, "  --detached-run", []string{"gateway status", "gateway restart --help"}},
+		{"systemd", "User gateway service is running", "", []string{"gateway status", "gateway restart"}},
+		{"launchd", "Gateway service is loaded", "", []string{"gateway status", "gateway restart"}},
+		{"stopped", "Gateway is not running", "", []string{"gateway status"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oldLookPath, oldCommand := hermesLookPath, hermesCommand
+			t.Cleanup(func() { hermesLookPath, hermesCommand = oldLookPath, oldCommand })
+			hermesLookPath = func(string) (string, error) { return os.Args[0], nil }
 
-	bin := filepath.Join(tmpDir, "hermes")
-	script := `#!/bin/sh
-printf '[%s]\n' "$*" >> "$HOME/hermes-invocations.log"
-if [ "$1" = "gateway" ] && [ "$2" = "status" ]; then
-  printf '✓ Gateway is running (PID: 123)\n'
-fi
-`
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+			var calls []string
+			hermesCommand = func(bin string, args ...string) *exec.Cmd {
+				call := strings.Join(args, " ")
+				calls = append(calls, call)
+				var output string
+				switch call {
+				case "gateway status":
+					output = tt.status
+				case "gateway restart --help":
+					output = tt.help
+				}
+				cmd := exec.Command(bin, "-test.run=^TestHermesRefreshRuntimeAfterConfigure$")
+				cmd.Env = append(os.Environ(), "OLLAMA_TEST_HERMES_OUTPUT="+output)
+				return cmd
+			}
 
-	h := &Hermes{}
-	if err := h.RefreshRuntimeAfterConfigure(); err != nil {
-		t.Fatalf("RefreshRuntimeAfterConfigure returned error: %v", err)
-	}
-
-	data, err := os.ReadFile(filepath.Join(tmpDir, "hermes-invocations.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected status then restart invocations, got %v", lines)
-	}
-	if lines[0] != "[gateway status]" {
-		t.Fatalf("expected gateway status first, got %q", lines[0])
-	}
-	if lines[1] != "[gateway restart]" {
-		t.Fatalf("expected gateway restart second, got %q", lines[1])
-	}
-}
-
-func TestHermesRefreshRuntimeAfterConfigure_SkipsRestartWhenGatewayStopped(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses a POSIX shell test binary")
-	}
-
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withHermesPlatform(t, runtime.GOOS)
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	bin := filepath.Join(tmpDir, "hermes")
-	script := `#!/bin/sh
-printf '[%s]\n' "$*" >> "$HOME/hermes-invocations.log"
-if [ "$1" = "gateway" ] && [ "$2" = "status" ]; then
-  printf '✗ Gateway is not running\n'
-fi
-`
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	h := &Hermes{}
-	if err := h.RefreshRuntimeAfterConfigure(); err != nil {
-		t.Fatalf("RefreshRuntimeAfterConfigure returned error: %v", err)
-	}
-
-	data, err := os.ReadFile(filepath.Join(tmpDir, "hermes-invocations.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.TrimSpace(string(data)); got != "[gateway status]" {
-		t.Fatalf("expected only gateway status invocation, got %q", got)
+			if err := (&Hermes{}).RefreshRuntimeAfterConfigure(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(calls, tt.want) {
+				t.Fatalf("Hermes commands = %q, want %q", calls, tt.want)
+			}
+		})
 	}
 }
 
