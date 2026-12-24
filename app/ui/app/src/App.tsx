@@ -273,8 +273,9 @@ function useWindowKeys() {
           document
             .querySelector<HTMLElement>("form [aria-label=Model]")
             ?.click(),
-        enter: () => answer(true),
-        "shift+enter": () => answer(true, true),
+        // Holding them doesn't allow the next call too.
+        enter: () => !e.repeat && answer(true),
+        "shift+enter": () => !e.repeat && answer(true, true),
         "/": () => showKeys(!get().keys),
       };
       const nth = /^[1-9]$/.test(combo) && listed()[Number(combo) - 1];

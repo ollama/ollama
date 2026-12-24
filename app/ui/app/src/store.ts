@@ -788,7 +788,16 @@ export function approve(
   allow: boolean,
   always = false,
 ) {
+  if (allow && !(performance.now() - asked.get(block)! > 500)) return;
   call("chat.approve", { id, block, allow, always }).catch(toast);
+}
+
+// A call can be allowed once its card has been up for a moment, so a key or a
+// click meant for what was there before doesn't allow it.
+const asked = new Map<string, number>();
+export function asks(block: string) {
+  asked.set(block, performance.now());
+  return () => void asked.delete(block);
 }
 
 // rename and remove change the list when Go says the chat changed.
@@ -1057,10 +1066,23 @@ export function waiting(s: State = state): Block | undefined {
   return s.open?.blocks.find((b) => b.kind === "tool" && b.state === "waiting");
 }
 
-// answer answers that call.
+// answer answers that call, by its keys. It has to be on screen to be allowed,
+// with nothing over it: if it isn't, the chat goes to it.
 export function answer(allow: boolean, always = false) {
   const b = waiting();
-  if (b) approve(state.open!.chat.id, b.id, allow, always && !!b.always);
+  if (!b) return;
+  const card = document.querySelector(`[data-approval="${CSS.escape(b.id)}"]`);
+  const seen = [card?.firstElementChild, card?.querySelector("button")].every(
+    (e) => {
+      const { left, top, height } = e?.getBoundingClientRect() ?? new DOMRect();
+      const on = document.elementFromPoint(left + 8, top + height / 2);
+      return !!e && !!on && e.contains(on);
+    },
+  );
+  if (allow && !seen) {
+    return card?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  approve(state.open!.chat.id, b.id, allow, always && !!b.always);
 }
 
 // autoWorks says whether Auto runs with the model in use: one in Ollama Cloud,

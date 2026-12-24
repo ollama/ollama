@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { call } from "./bridge";
+import { Guard } from "./Guard";
 import { named } from "./Keys";
 import { Markdown, begun } from "./Markdown";
 import { changed } from "./motion";
@@ -18,6 +19,7 @@ import {
   commandTo,
   again,
   approve,
+  asks,
   editMessage,
   get,
   landed,
@@ -185,27 +187,29 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
               data-block={b.id}
               className={`contents ${b.kind === "user" ? `[&>*]:mb-3 ${at > 0 && !time ? "[&>*]:mt-6" : ""}` : ""} ${going >= 0 && at > going ? "[&>*]:opacity-40" : ""} ${shown.current.ids.has(b.id) ? "" : b.kind === "user" ? "" : "[&>*]:animate-rise"}`}
             >
-              {steps ? (
-                calls.length ? (
-                  <Steps blocks={calls} />
-                ) : null
-              ) : b.kind === "user" ? (
-                editing === b.id ? (
-                  <EditBox chat={id} block={b} />
+              <Guard instead={<Undrawn chat={id} block={b} />}>
+                {steps ? (
+                  calls.length ? (
+                    <Steps blocks={calls} />
+                  ) : null
+                ) : b.kind === "user" ? (
+                  editing === b.id ? (
+                    <EditBox chat={id} block={b} />
+                  ) : (
+                    <Said block={b} chat={id} edited={chat.edited === b.id} />
+                  )
                 ) : (
-                  <Said block={b} chat={id} edited={chat.edited === b.id} />
-                )
-              ) : (
-                <BlockView
-                  chat={b.kind === "end" && b.changes ? chat : id}
-                  block={b}
-                  said={said.get(b.id)}
-                  live={working && b === last}
-                  until={blocks[at + 1]?.time}
-                  hot={hot === b.id}
-                  retry={b === blocks[failed] ? retry : undefined}
-                />
-              )}
+                  <BlockView
+                    chat={b.kind === "end" && b.changes ? chat : id}
+                    block={b}
+                    said={said.get(b.id)}
+                    live={working && b === last}
+                    until={blocks[at + 1]?.time}
+                    hot={hot === b.id}
+                    retry={b === blocks[failed] ? retry : undefined}
+                  />
+                )}
+              </Guard>
             </div>
           </Fragment>
         );
@@ -789,7 +793,10 @@ export function action(b: Block): ReactNode {
   );
 }
 
+// askTitle says what a call that waits would do, with a file's whole path: its
+// name alone doesn't say it's one of Git's own, say.
 function askTitle(b: Block): string {
+  const file = tilde(arg(b, "path"), get().app?.user.home);
   switch (toolOf(b.name)) {
     case "web_search":
       return "Search the web";
@@ -798,11 +805,13 @@ function askTitle(b: Block): string {
     case "bash":
       return "Run a command";
     case "read":
-      return "Read " + fileOf(b);
+      return "Read " + file;
     case "write":
-      return "Save " + fileOf(b);
+      return "Save " + file;
     case "edit":
-      return "Change " + fileOf(b);
+      return b.args?.replace_all
+        ? "Change every match in " + file
+        : "Change " + file;
     case "open_folder":
       return "Work in another folder";
     case "skill":
@@ -811,35 +820,73 @@ function askTitle(b: Block): string {
   return "Use " + b.name;
 }
 
-export function askDetail(b: Block): string {
+// askDetail is all of what the call would do.
+function askDetail(b: Block): string {
+  const all = JSON.stringify(b.args ?? {}, null, 2);
   switch (toolOf(b.name)) {
     case "web_search":
-      return arg(b, "query");
+      return arg(b, "query") || all;
     case "web_fetch":
-      return arg(b, "url");
+      return arg(b, "url") || all;
     case "bash":
-      return arg(b, "command");
+      return arg(b, "command") || all;
     case "read":
     case "open_folder":
-      return arg(b, "path");
+      return arg(b, "path") || all;
     case "skill":
-      return arg(b, "name");
+      return arg(b, "name") || all;
     case "write":
-      return excerpt(arg(b, "content"));
+      return typeof b.args?.content === "string" ? b.args.content : all;
     case "edit": {
-      const edits = (b.args?.edits as Record<string, string>[]) ?? [];
-      const lines = (s = "", mark: string) =>
-        s.split("\n").map((l) => mark + l);
-      return excerpt(
-        edits
-          .map((e) =>
-            [...lines(e.old_text, "- "), ...lines(e.new_text, "+ ")].join("\n"),
-          )
-          .join("\n\n"),
-      );
+      const edits = b.args?.edits as Record<string, unknown>[];
+      const right =
+        Array.isArray(edits) &&
+        edits.every(
+          (e) =>
+            typeof e?.old_text === "string" && typeof e.new_text === "string",
+        );
+      if (!right) return all;
+      const lines = (s: unknown, mark: string) =>
+        String(s)
+          .split("\n")
+          .map((l) => mark + l);
+      return edits
+        .map((e) =>
+          [...lines(e.old_text, "- "), ...lines(e.new_text, "+ ")].join("\n"),
+        )
+        .join("\n\n");
     }
   }
-  return excerpt(JSON.stringify(b.args ?? {}, null, 2));
+  return all;
+}
+
+// shown is text with nothing in it out of sight: characters that take no room,
+// or turn the text around them, are named, and a run of empty lines, which
+// could push the rest away, is counted.
+const unseen =
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u115f\u1160\u2800\u3164\uffa0]/gu;
+const emoji = /\p{Extended_Pictographic}[\ufe0f\u{1f3fb}-\u{1f3ff}]?$/u;
+const maxShown = 100_000;
+export function shown(text: string): string {
+  const rest = text.length - maxShown;
+  const lines = text
+    .slice(0, maxShown)
+    .replace(/\r\n/g, "\n")
+    .replace(unseen, (c: string, at: number, all: string) =>
+      c === "\n" ||
+      c === "\t" ||
+      // It joins two emoji into one.
+      (c === "\u200d" && emoji.test(all.slice(Math.max(0, at - 4), at)))
+        ? c
+        : `‹U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}›`,
+    )
+    .replace(
+      /\n(?:[^\S\n]*\n){3,}/g,
+      (run) => `\n‹${run.split("\n").length - 2} empty lines›\n`,
+    );
+  return rest > 0
+    ? `${lines}\n‹${rest.toLocaleString()} more characters that aren't shown›`
+    : lines;
 }
 
 export function reviewText(r: Review): string {
@@ -861,7 +908,6 @@ const arg = (b: Block, k: string) =>
 const fileOf = (b: Block) => base(arg(b, "path"));
 // site is the site a web_fetch call reads, by its name: "ollama.com".
 const site = (b: Block) => host(arg(b, "url")) || "a web page";
-const excerpt = (s: string) => (s.length > 2000 ? s.slice(0, 2000) + "\n…" : s);
 
 // Approval asks the person about a call that waits: a command or a file
 // change, and why auto review left it to them.
@@ -875,17 +921,18 @@ function Approval({ chat, block: b }: { chat: string; block: Block }) {
         {named(k)}
       </span>
     );
+  useEffect(() => asks(b.id), [b.id]);
   return (
     <div data-approval={b.id} className={`${askCard} p-4`}>
-      <div className="text-[15px] font-semibold">{askTitle(b)}</div>
+      <div className="text-[15px] font-semibold [overflow-wrap:anywhere]">
+        {shown(askTitle(b))}
+      </div>
       {b.review?.rationale && (
         <div className="mt-0.5 text-[13.5px] text-muted">
           {b.review.rationale}
         </div>
       )}
-      <div className="mt-2.5 max-h-[240px] overflow-y-auto font-mono text-[12.5px] leading-[1.6] [overflow-wrap:anywhere] whitespace-pre-wrap select-text">
-        {askDetail(b)}
-      </div>
+      <Detail text={shown(askDetail(b))} />
       <div className="mt-4 flex justify-end gap-2 @max-[400px]:flex-col-reverse">
         <Pill
           className="mr-auto @max-[400px]:mr-0"
@@ -903,6 +950,73 @@ function Approval({ chat, block: b }: { chat: string; block: Block }) {
           Allow{key("⌘↩")}
         </Pill>
       </div>
+    </div>
+  );
+}
+
+// Detail is all of what a call would do. When it doesn't fit, how much more
+// there is shows over its end, until the person gets there.
+function Detail({ text }: { text: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState(0);
+  const look = () => {
+    const { scrollHeight, clientHeight, scrollTop } = box.current!;
+    const left = scrollHeight - clientHeight - scrollTop;
+    setMore(left > 4 ? Math.ceil(left / 20) : 0);
+  };
+  useLayoutEffect(() => {
+    look();
+    const watch = new ResizeObserver(look);
+    watch.observe(box.current!);
+    return () => watch.disconnect();
+  }, [text]);
+  return (
+    <div className="relative mt-2.5">
+      <div
+        ref={box}
+        onScroll={look}
+        className="max-h-[260px] overflow-y-auto font-mono text-[12.5px] leading-5 [overflow-wrap:anywhere] whitespace-pre-wrap select-text"
+      >
+        {text}
+      </div>
+      {more > 0 && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 flex h-14 items-end justify-center bg-linear-to-t from-page from-40% to-transparent">
+          <button
+            type="button"
+            onClick={() =>
+              box.current!.scrollTo({
+                top: box.current!.scrollHeight,
+                behavior: "smooth",
+              })
+            }
+            className="pointer-events-auto text-[12.5px] font-medium text-ink underline underline-offset-4"
+          >
+            {more} more {more === 1 ? "line" : "lines"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Undrawn is a block that can't be drawn: its words, or for a call that waits,
+// only a way to turn it down, as nobody can tell what it would do.
+function Undrawn({ chat, block: b }: { chat: string; block: Block }) {
+  if (b.state !== "waiting") {
+    return (
+      <div className="text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap">
+        {b.text ?? "This can't be shown."}
+      </div>
+    );
+  }
+  return (
+    <div className={`${askCard} p-4`}>
+      <div className="text-[15px] font-semibold">
+        What this would do can't be shown
+      </div>
+      <Pill className="mt-4" onClick={() => approve(chat, b.id, false)}>
+        Don't allow
+      </Pill>
     </div>
   );
 }
