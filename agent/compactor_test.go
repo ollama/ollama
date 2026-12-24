@@ -1044,3 +1044,55 @@ func TestCompactionStopsBeforeSendingOversizedPrompt(t *testing.T) {
 		t.Fatalf("result %+v, requests %d, err %v", res, len(client.requests), err)
 	}
 }
+
+func TestCompactionRestoresOnlyBoundedSkillHints(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv(SkillsDirEnv, t.TempDir())
+	catalog, err := LoadDefaultSkills(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	skill, err := catalog.Load("setup-mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, window := range []int{8192, 65536} {
+		client := &fakeClient{responses: [][]api.ChatResponse{
+			{{Done: true, Message: api.Message{Content: "A tool has been found."}}},
+			{{Done: true, Message: api.Message{Content: "Another turn."}}},
+		}}
+		c := &SimpleCompactor{Client: client, Skills: catalog, Options: CompactionOptions{ContextWindowTokens: window}}
+		req := CompactionRequest{Force: true, ContinueTask: true, Budget: NewPromptBudget(window, .8, "", nil, ""), Messages: []api.Message{
+			{Role: "user", Content: "Find a ticket"},
+			{Role: "tool", ToolName: "skill", Content: skill.Content()},
+			{Role: "tool", ToolName: "bash", Content: strings.Repeat("Archived schema. ", 120)},
+		}}
+		for range 2 {
+			out, err := c.MaybeCompact(t.Context(), req)
+			if err != nil || !out.Compacted || out.AfterTokens >= out.BeforeTokens || out.AfterTokens != req.Budget.Estimate(out.Messages) {
+				t.Fatalf("compaction at %d: %+v %v", window, out, err)
+			}
+			text := out.Messages[len(out.Messages)-1].Content
+			if strings.Count(text, "Active skills: setup-mcp") != 1 || !strings.Contains(text, "mcp call SERVER TOOL") || strings.Contains(text, "Archived schema") || strings.Contains(text, "--command") || len(text) > 400 {
+				t.Fatalf("incorrect restored context: %q", text)
+			}
+			req.Messages = append(out.Messages, api.Message{Role: "assistant", Content: strings.Repeat("old data ", 200)})
+		}
+	}
+}
+
+func TestCompactionDoesNotDoubleLoadSkillsOrGrowPrompt(t *testing.T) {
+	cat := &SkillCatalog{skills: map[string]Skill{"setup-mcp": {Name: "setup-mcp"}}}
+	load := []api.Message{{Role: "tool", ToolName: "skill", Content: cat.skills["setup-mcp"].Content()}}
+	if hint := cat.continuation(load, load, ""); hint != "" {
+		t.Fatalf("skill already retained, got %q", hint)
+	}
+	client := &fakeClient{responses: [][]api.ChatResponse{{{Done: true, Message: api.Message{Content: "short"}}}}}
+	c := SimpleCompactor{Client: client, Skills: cat}
+	req := CompactionRequest{Force: true, Messages: append([]api.Message{{Role: "user", Content: "task"}}, load...)}
+	out, err := c.MaybeCompact(t.Context(), req)
+	if err != nil || out.Compacted || out.Reason != "compaction did not free enough context" {
+		t.Fatalf("accepted a larger summary: %+v %v", out, err)
+	}
+}

@@ -117,6 +117,19 @@ func TestApprovalSelector(t *testing.T) {
 	}
 }
 
+func TestComposerKeepsKeyNamesInTypedText(t *testing.T) {
+	m := chatModel{ctx: t.Context(), layout: newLayout(80, 24)}
+	m.composer.addPromptHistory("prior request")
+	for _, text := range []string{"/setup-mcp Set ", "up", " a server and ", "enter", " the name"} {
+		if cmd := m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text)}); cmd != nil {
+			t.Fatalf("typed %q triggered a command", text)
+		}
+	}
+	if got := string(m.composer.input); got != "/setup-mcp Set up a server and enter the name" {
+		t.Fatalf("typed text changed to %q", got)
+	}
+}
+
 func TestComposerHistoryPasteAndCompletion(t *testing.T) {
 	m := chatModel{state: State{SessionState: SessionState{Commands: Catalog{{Name: "/help"}, {Name: "/model"}, {Name: "/reviewer"}}}}, layout: newLayout(40, 12)}
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/rev")})

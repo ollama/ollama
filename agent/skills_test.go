@@ -272,7 +272,7 @@ func TestBundledSkillsUseTheExistingCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"setup-acp"} {
+	for _, name := range []string{"setup-acp", "setup-mcp", "skill-creator"} {
 		skill, err := c.Load(name)
 		if err != nil || skill.Instructions == "" || strings.Count(c.SystemContext(), "- "+name+":") != 1 {
 			t.Fatalf("load %s: %v, %v", name, skill, err)

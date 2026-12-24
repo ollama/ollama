@@ -92,8 +92,16 @@ func (m *composer) submission(raw string) Input {
 	return in
 }
 
+// Bubble Tea can deliver a whole word like "up" or "enter" as a single text event.
+func shortcut(k tea.KeyMsg) string {
+	if k.Type == tea.KeyRunes {
+		return ""
+	}
+	return k.String()
+}
+
 func (m *composer) edit(k tea.KeyMsg, s State) error {
-	key := k.String()
+	key := shortcut(k)
 	switch key {
 	case "ctrl+j", "alt+enter":
 		m.insertInputNewline()

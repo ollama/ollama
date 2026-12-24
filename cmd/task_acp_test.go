@@ -123,6 +123,7 @@ func TestACPFlags(t *testing.T) {
 		{"model", "prompt"},
 		{"model", "--permission-mode=bad"},
 		{"model", "--x-auto-verify"},
+		{"model", "--mcp-config=servers.json"},
 		{"model", "--ask=ready?"},
 		{"model", "--format=json"},
 		{"model", "--think=false"},

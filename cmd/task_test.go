@@ -50,7 +50,7 @@ func TestRunRequiresExperimentalChat(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OLLAMA_HOST", server.URL)
-	for _, flag := range []string{"--auto", "--auto=false", "--yolo", "--permission-mode=full", "--review-model=reader", "--x-auto-verify", "--acp"} {
+	for _, flag := range []string{"--auto", "--auto=false", "--yolo", "--permission-mode=full", "--review-model=reader", "--x-auto-verify", "--acp", "--mcp-config=servers.json"} {
 		root := NewCLI()
 		root.SetArgs([]string{"run", "writer", flag, "hello"})
 		name, _, _ := strings.Cut(flag, "=")

@@ -55,7 +55,7 @@ func (t *acpTurn) run(ctx context.Context, text string) (string, error) {
 		task.checkAllocation(lookup)
 		cancel()
 	}
-	core, opts := task.core(t.session.mcp.tools...)
+	core, opts := task.core()
 	if strings.HasPrefix(text, "/") {
 		if handled, err := t.command(ctx, text, core, opts); handled {
 			if ctx.Err() == nil {

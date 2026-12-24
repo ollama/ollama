@@ -54,6 +54,9 @@ func approvalScopeLabel(req agent.ApprovalRequest) string {
 	if len(req.Calls) != 1 {
 		return "Always allow these requests"
 	}
+	if strings.HasPrefix(req.Calls[0].ApprovalScope, "mcp-trust\x00") {
+		return "Allow and remember this server"
+	}
 	switch name := req.Calls[0].ToolName; name {
 	case "bash", "powershell":
 		return "Always allow this command"

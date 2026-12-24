@@ -349,7 +349,7 @@ func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
 }
 
 func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
-	key := k.String()
+	key := shortcut(k)
 	if key == "tab" && !k.Paste && m.composer.suggestion != "" && m.canSuggest() {
 		m.composer.insertInputRunes([]rune(m.composer.suggestion))
 		m.dismissSuggestion()

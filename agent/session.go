@@ -27,6 +27,7 @@ type Session struct {
 	ReportRequest    func(context.Context, api.ChatRequest) error
 	EventSinks       []EventSink
 	Tools            *Registry
+	ResolveCommand   CommandResolver
 	Skills           *SkillCatalog
 	DisableTools     bool
 	ApprovalPrompter ApprovalPrompter

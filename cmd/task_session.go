@@ -16,6 +16,7 @@ import (
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/agent/tools"
+	"github.com/ollama/ollama/agent/tools/mcpclient"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/internal/filedata"
 	"github.com/ollama/ollama/cmd/tui"
@@ -27,7 +28,7 @@ import (
 
 const experimentalChatFlag = "experimental-chat"
 
-var taskFlags = []string{"auto", "yolo", "review-model", "permission-mode", "x-auto-verify", "acp"}
+var taskFlags = []string{"auto", "yolo", "review-model", "permission-mode", "x-auto-verify", "acp", "mcp-config"}
 
 func addTaskFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
@@ -38,6 +39,7 @@ func addTaskFlags(cmd *cobra.Command) {
 	flags.Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
 	flags.Bool("yolo", false, "Enable tools and run them without approval")
 	flags.Bool("acp", false, "Serve a trusted Agent Client Protocol client over stdio")
+	flags.String("mcp-config", "", "Use a trusted MCP configuration instead of ~/.ollama/mcp.json (starts commands on demand)")
 	cmd.MarkFlagsMutuallyExclusive("auto", "yolo", "permission-mode")
 	for _, name := range taskFlags {
 		flags.MarkHidden(name)
@@ -173,6 +175,8 @@ type taskSession struct {
 	systemSet, autoVerify                              bool
 	allocated, window                                  int
 	skills                                             *agent.SkillCatalog
+	mcp                                                *mcpclient.Servers // Provided by the ACP client.
+	mcpManager                                         *mcpclient.Manager
 	conversation                                       taskConversation
 	outputs                                            tools.ShellOutputs
 	approvals                                          agent.ApprovalState
@@ -216,6 +220,17 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		if err := t.setReviewer(ctx, raw); err != nil {
 			return err
 		}
+	}
+	if opts.Format == "" && (mode != "off" || opts.Prompt == "") {
+		path, _ := cmd.Flags().GetString("mcp-config")
+		if cmd.Flags().Changed("mcp-config") && path == "" {
+			return errors.New("--mcp-config requires a path")
+		}
+		t.mcpManager, err = mcpclient.NewManager(path)
+		if err != nil {
+			return fmt.Errorf("load MCP configuration: %w", err)
+		}
+		defer t.mcpManager.Close()
 	}
 	if opts.Prompt == "" {
 		ctx, cancel := context.WithCancel(ctx)
@@ -535,10 +550,10 @@ func (t *taskSession) state() chatui.SessionState {
 const cloudReviewNotice = "Cloud review sends your request and proposed actions, including tool arguments, to Ollama Cloud."
 
 func (t *taskSession) privacy() string {
-	return taskPrivacy(t.cloud, t.enabled(), t.approvals.Mode() == agent.ApprovalModeAuto && t.cloudReviewer(), t.web && t.cloudEnabled)
+	return taskPrivacy(t.cloud, t.enabled(), t.approvals.Mode() == agent.ApprovalModeAuto && t.cloudReviewer(), t.web && t.cloudEnabled, t.hasMCP())
 }
 
-func taskPrivacy(cloud, tools, review, web bool) string {
+func taskPrivacy(cloud, tools, review, web, mcp bool) string {
 	var lines []string
 	if cloud {
 		lines = append(lines, "Cloud chat sends the conversation, attachments and tool results to Ollama Cloud.")
@@ -552,6 +567,9 @@ func taskPrivacy(cloud, tools, review, web bool) string {
 	if tools && web {
 		lines = append(lines, "Web tools send queries and URLs to Ollama Cloud when used.")
 	}
+	if tools && mcp {
+		lines = append(lines, "MCP servers receive arguments for approved calls. The model receives tool definitions and results.")
+	}
 	if len(lines) == 0 {
 		return "Cloud chat, cloud review and web tools are off."
 	}
@@ -559,10 +577,10 @@ func taskPrivacy(cloud, tools, review, web bool) string {
 }
 
 func (t *taskSession) compactor() *agent.SimpleCompactor {
-	return &agent.SimpleCompactor{Client: t.client, Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
+	return &agent.SimpleCompactor{Client: t.client, Skills: t.skills, Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
 }
 
-func (t *taskSession) core(extra ...agent.Tool) (*agent.Session, agent.RunOptions) {
+func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 	s := &agent.Session{
 		Client: t.client, WorkingDir: t.dir, DisableTools: !t.enabled(),
 		SupportsImages: t.opts.MultiModal, ApprovalState: &t.approvals,
@@ -581,12 +599,14 @@ func (t *taskSession) core(extra ...agent.Tool) (*agent.Session, agent.RunOption
 		s.Tools.Register(&tools.Edit{})
 		s.Tools.Register(&tools.Write{})
 		s.Tools.Register(&tools.Bash{Outputs: &t.outputs})
-		for _, tool := range extra {
-			s.Tools.Register(tool)
-		}
 		if t.web && t.cloudEnabled {
 			s.Tools.Register(&tools.WebSearch{Client: t.client})
 			s.Tools.Register(&tools.WebFetch{Client: t.client})
+		}
+		if t.mcp != nil {
+			for _, tool := range t.mcp.Tools {
+				s.Tools.Register(tool)
+			}
 		}
 		s.Skills = t.skills
 		if t.skills != nil && len(t.skills.List()) > 0 {
@@ -594,6 +614,9 @@ func (t *taskSession) core(extra ...agent.Tool) (*agent.Session, agent.RunOption
 		}
 		if !t.systemOff && !t.homePending {
 			opts.SystemPrompt = agent.TaskPrompt(t.opts.System, t.dir, s.Tools, s.Skills, t.window)
+			if t.mcpManager != nil {
+				opts.SystemPrompt += t.mcpManager.SystemContext()
+			}
 		}
 	}
 	// A leading empty system message prevents the server from restoring the Modelfile SYSTEM.
@@ -665,6 +688,9 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 	options.SkillName = skill
 	options.NewMessages = []api.Message{{Role: "user", Content: in.Text, Images: in.Images}}
 	s.EventSinks = []agent.EventSink{sink}
+	if t.mcpManager != nil && t.enabled() {
+		s.ResolveCommand = t.mcpManager.Resolver(human)
+	}
 	s.ApprovalPrompter = taskApproval{session: t, next: human}
 	result, err := s.Run(ctx, options)
 	if result != nil {

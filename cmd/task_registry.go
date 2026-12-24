@@ -53,7 +53,7 @@ func (t *taskSession) commands() chatui.Catalog {
 		}
 		return work(t.commandModel)(name, arg)
 	}
-	return chatui.Catalog{
+	commands := chatui.Catalog{
 		{Name: "/help", Aliases: []string{"/?"}, Description: "Show commands", Resolve: helpRoute(setUsage)},
 		{Name: "/model", Description: "Switch models and keep the conversation", Resolve: model},
 		{
@@ -84,6 +84,13 @@ func (t *taskSession) commands() chatui.Catalog {
 			return chatui.Local{IdleOnly: true, Run: func(chatui.Snapshot) chatui.Result { return chatui.Result{Action: chatui.Exit{}} }}
 		})},
 	}
+	if t.mcpManager != nil {
+		commands = append(commands, chatui.Command{Name: "/mcp", Description: "Manage MCP servers", Arguments: []string{"add", "list", "reload", "enable", "disable", "remove", "reconnect"}, Resolve: t.mcpRoute})
+	} else if t.mcp != nil {
+		list := textResult(t.mcpList())
+		commands = append(commands, chatui.Command{Name: "/mcp", Description: "List MCP tools", Resolve: withoutArgs(func(_, _ string) chatui.Invocation { return list })})
+	}
+	return commands
 }
 
 func inspectRequest(handler taskHandler) taskResolver {
@@ -213,7 +220,7 @@ func (t *taskSession) reviewerRoute() taskResolver {
 func (t *taskSession) showRoute() taskResolver {
 	fields := t.modelFields()
 	cloud, enabled, web := t.cloud, t.enabled(), t.web && t.cloudEnabled
-	remoteReviewer := t.overrideRemote
+	remoteReviewer, mcp := t.overrideRemote, t.hasMCP()
 
 	return func(name, arg string) chatui.Invocation {
 		switch arg {
@@ -222,7 +229,7 @@ func (t *taskSession) showRoute() taskResolver {
 		case "privacy":
 			return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
 				review := s.Mode == agent.ApprovalModeAuto && s.Reviewer != "" && (remoteReviewer || modelref.HasExplicitCloudSource(s.Reviewer))
-				return chatui.Result{Text: taskPrivacy(cloud, enabled, review, web)}
+				return chatui.Result{Text: taskPrivacy(cloud, enabled, review, web, mcp)}
 			}}
 		}
 		if result, ok := fields[arg]; ok {

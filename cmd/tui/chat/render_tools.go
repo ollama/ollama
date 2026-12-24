@@ -18,6 +18,9 @@ func toolPreview(entry chatEntry, width int) []string {
 	prefix, label := renderEntry(entry)
 	indent := strings.Repeat(" ", lipgloss.Width(prefix))
 	width = max(1, width-len(indent))
+	if entry.status == agent.ToolStatusDenied || entry.status == agent.ToolStatusDone && (entry.detail == "skill" || strings.HasPrefix(entry.detail, "mcp ")) {
+		return []string{prefix + ansi.Truncate(label, width, "…")}
+	}
 	output := strings.TrimSpace(entry.content)
 	if entry.status != agent.ToolStatusRunning {
 		output = stripInternalToolTruncationMarkers(output)
@@ -162,6 +165,24 @@ func isToolResultStatus(status agent.ToolStatus) bool {
 }
 
 func toolStatusLine(entry chatEntry) string {
+	if entry.status == agent.ToolStatusDone {
+		switch entry.detail {
+		case "skill":
+			name, _ := rawStringArg(entry.args, "name")
+			return chatToolOutputStyle.Render("Loaded /" + tui.TerminalText(name))
+		case "mcp search":
+			server, _ := rawStringArg(entry.args, "server")
+			text := "Searched " + tui.TerminalText(server)
+			if query, ok := rawStringArg(entry.args, "query"); ok {
+				text += " for " + strconv.Quote(query)
+			}
+			return chatToolOutputStyle.Render(text)
+		case "mcp list":
+			return chatToolOutputStyle.Render("Listed MCP servers")
+		case "mcp add", "mcp reload", "mcp enable", "mcp disable", "mcp remove", "mcp reconnect":
+			return chatToolOutputStyle.Render(entry.content)
+		}
+	}
 	label := chatToolOutputStyle.Render(toolInvocationLabel(entry.detail, entry.args))
 	style := toolStatusStyle(entry.status).Bold(true)
 	switch entry.status {
@@ -390,6 +411,14 @@ func toolInvocationLabel(name string, args map[string]any) string {
 }
 
 func toolDisplayName(name string) string {
+	if action, ok := strings.CutPrefix(name, "mcp "); ok {
+		return "MCP · " + action
+	}
+	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
+		if server, action, ok := strings.Cut(rest, "__"); ok {
+			return server + " · " + action
+		}
+	}
 	switch name {
 	case "web_search":
 		return "Web Search"

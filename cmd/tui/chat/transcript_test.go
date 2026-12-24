@@ -483,6 +483,20 @@ func TestSlashCompletionByWord(t *testing.T) {
 	}
 }
 
+func TestToolPreviewKeepsModelGuidanceOutOfChat(t *testing.T) {
+	for _, entry := range []chatEntry{
+		{detail: "mcp search", args: map[string]any{"server": "shop", "query": "quote"}, status: agent.ToolStatusDone, content: "mcp call shop quote quantity=integer"},
+		{detail: "skill", args: map[string]any{"name": "setup-mcp"}, status: agent.ToolStatusDone, content: "<skill>internal instructions</skill>"},
+		{detail: "mcp__shop__quote", status: agent.ToolStatusDenied, content: "Do not retry this call."},
+	} {
+		entry.role = "tool"
+		got := stripChatANSI(strings.Join(toolPreview(entry, 100), "\n"))
+		if strings.Contains(got, entry.content) || strings.TrimSpace(got) == "" {
+			t.Fatalf("unexpected chat preview: %q", got)
+		}
+	}
+}
+
 func TestMidLineSlashCompletionShowsOnMatchOnly(t *testing.T) {
 	s := State{SessionState: SessionState{Commands: Catalog{{Name: "/release-notes"}}}}
 	m := composer{draft: draft{input: []rune("draft notes with /rel")}}
