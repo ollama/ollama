@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -60,6 +61,17 @@ export function Sidebar() {
   const [old, setOld] = useState(false);
   const archived = search ? [] : chats.filter((c) => c.archived);
   const some = all || search ? found : found.slice(0, few);
+  // A new chat has a place in the list from the start, under those pinned: the
+  // one it keeps once something's said in it.
+  const fresh = useStore((s) =>
+    !s.search &&
+    s.open &&
+    !s.open.chat.incognito &&
+    !s.chats.some((c) => c.id === s.open!.chat.id)
+      ? s.open.chat.id
+      : undefined,
+  );
+  const pins = some.filter((c) => c.pinned).length;
   useListMotion(list, searched.current !== search);
   useStretch(selection, () =>
     list.current?.querySelector<HTMLElement>(`[data-row="${selected}"]`),
@@ -129,13 +141,16 @@ export function Sidebar() {
             className="pointer-events-none absolute top-0 right-0 left-2.5 rounded-[10px] bg-glass-active"
           />
           {some.map((chat, i) => (
-            <Row
-              key={chat.id}
-              chat={chat}
-              shortcut={keys && i < 9 ? i + 1 : undefined}
-              selected={chat.id === selected}
-            />
+            <Fragment key={chat.id}>
+              {fresh && i === pins && <Fresh id={fresh} />}
+              <Row
+                chat={chat}
+                shortcut={keys && i < 9 ? i + 1 : undefined}
+                selected={chat.id === selected}
+              />
+            </Fragment>
           ))}
+          {fresh && pins === some.length && <Fresh id={fresh} />}
           {some.length < found.length && (
             <button
               type="button"
@@ -166,9 +181,9 @@ export function Sidebar() {
             archived.map((chat) => (
               <Row key={chat.id} chat={chat} selected={chat.id === selected} />
             ))}
-          {found.length === 0 && !archived.length && (
+          {search && found.length === 0 && !archived.length && (
             <div className="px-2.5 py-1.5 text-[13px] leading-[18px] text-muted">
-              {search ? "Nothing found" : "Your chats show here."}
+              Nothing found
             </div>
           )}
         </div>
@@ -342,6 +357,20 @@ function Search({ query }: { query: string | null }) {
         </label>
       </div>
     </div>
+  );
+}
+
+// Fresh is the new chat's row, until something's said in it.
+function Fresh({ id }: { id: string }) {
+  return (
+    <button
+      type="button"
+      data-row={id}
+      onClick={() => show("chat")}
+      className="relative flex h-8 w-full shrink-0 items-center rounded-[10px] px-2.5 text-left text-[13.5px] leading-[18px]"
+    >
+      New chat
+    </button>
   );
 }
 
