@@ -275,7 +275,6 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 				}
 				err = copyProxyResponseBody(c.Writer, bytes.NewReader(errorBody))
 			} else if len(errorBody) > 0 {
-				// The web-search writer decodes each Write as a complete native chat error.
 				_, err = c.Writer.Write(errorBody)
 			}
 		}

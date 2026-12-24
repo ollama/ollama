@@ -1224,7 +1224,6 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 			}
 		}
 	case openai.IsContextLengthMessage(message):
-		// Once the chat stream starts, errors arrive as plain messages.
 		errorCode = openai.ContextLengthExceededCode
 	}
 	if errorCode == openai.ContextLengthExceededCode && !w.ResponseWriter.Written() {
