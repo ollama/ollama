@@ -851,6 +851,9 @@ func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string
 }
 
 func RunHandler(cmd *cobra.Command, args []string) error {
+	if acpEnabled(cmd) {
+		return runACP(cmd, args[0])
+	}
 	if len(args) == 0 {
 		if !experimentalChat(cmd) || !isInteractiveTerminal() {
 			return errors.New("ollama run needs a model, like: ollama run gemma4")
@@ -2692,9 +2695,14 @@ func NewCLI() *cobra.Command {
     --level "Routine" \
     --level "Soon" \
     --level "Immediate" < ticket.txt`,
-		Args:    validateRunArgs,
-		PreRunE: checkServerHeartbeat,
-		RunE:    RunHandler,
+		Args: validateRunArgs,
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			if acpEnabled(cmd) {
+				return nil
+			}
+			return checkServerHeartbeat(cmd, args)
+		},
+		RunE: RunHandler,
 	}
 
 	runCmd.Flags().String("keepalive", "", "Duration to keep a model loaded (e.g. 5m)")

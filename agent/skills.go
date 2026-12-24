@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -136,6 +137,9 @@ func DiscoverSkills(dir string) (*SkillCatalog, error) {
 	return catalog, nil
 }
 
+//go:embed skills/*/SKILL.md
+var bundledSkills embed.FS
+
 // LoadDefaultSkills gives project skills precedence over user skills. Within each scope,
 // Ollama skills override .agents/skills entries with the same name.
 func LoadDefaultSkills(projectDir string) (*SkillCatalog, error) {
@@ -144,6 +148,22 @@ func LoadDefaultSkills(projectDir string) (*SkillCatalog, error) {
 		return nil, err
 	}
 	catalog := &SkillCatalog{skills: make(map[string]Skill)}
+	entries, err := bundledSkills.ReadDir("skills")
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		body, err := bundledSkills.ReadFile("skills/" + name + "/SKILL.md")
+		if err != nil {
+			return nil, err
+		}
+		skill, err := parseSkillContent("", name, string(body))
+		if err != nil {
+			return nil, err
+		}
+		catalog.skills[name] = skill
+	}
 	for _, root := range roots {
 		sub, err := DiscoverSkills(root.path)
 		if err != nil {

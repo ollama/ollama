@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+"""Exercise ollama run -x --acp over stdio with a loopback model.
+
+Run from the repository root on macOS or Linux with Bash installed.
+
+    go test -mod=readonly -race -count=1 ./cmd -run '^Test(ACP|RunRequiresExperimentalChat|RunExperimental)'
+    bin="$(mktemp -d)/ollama"
+    go build -mod=readonly -race -o "$bin" .
+    python3 -IB scripts/check_acp "$bin"
+
+To include the official Python client, run
+
+    uv run --no-project --with agent-client-protocol==1.1.0 python -IB scripts/check_acp "$bin" --sdk
+
+For a two-turn memory check, substitute an installed local model on 127.0.0.1:11434.
+
+    python3 -IB scripts/check_acp "$bin" --live llama3.2:latest
+"""
+
+import argparse
+import asyncio
+import contextlib
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def call(name, **args):
+    return {"function": {"name": name, "arguments": args}}
+
+
+WRITE = {"id": "reused-model-id", **call("write", path="note.txt", content="red\n")}
+CALLS = {
+    "create": [WRITE],
+    "read": [call("read", path="note.txt")],
+    "sensitive": [call("read", path=".env")],
+    "edit": [call("edit", path="note.txt", edits=[{"old_text": "red", "new_text": "blue"}])],
+    "check": [call("bash", command="cat note.txt")],
+    "batch": [WRITE, call("write", path="second", content="two")],
+    "shell": [call("bash", command="echo started > marker; sleep 30; echo late > late")],
+    "outside": [call("write", path="../escape", content="no")],
+    "mcp": [call("mcp__demo__label", value="blue")],
+}
+
+
+class Model(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            # Ending a turn cancels any outstanding runner lookup.
+            if getattr(self, "path", None) != "/api/ps":
+                raise
+
+    def do_GET(self):
+        if self.path == "/api/ps":
+            self.server.ps_seen.set()
+            if self.server.stall_ps:
+                self.server.resume.wait(5)
+                self.close_connection = True
+                return
+            return self.reply({"models": [{"name": "fixture:latest", "context_length": self.server.allocation}]})
+        if self.path == "/api/tags":
+            return self.reply({"models": [{"name": "fixture:latest"}, {"name": "judge:latest"}, {"name": "plain"},
+                                          {"name": "embed", "capabilities": ["embedding"]},
+                                          {"name": "alias", "remote_host": "example.invalid"}]})
+        if self.path == "/api/status":
+            return self.reply({"cloud": {"disabled": False}})
+        if self.path == "/api/experimental/model-recommendations":
+            return self.reply({"recommendations": [{"model": "other:cloud"}]})
+        return self.reply({"error": self.path}, 404)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append((self.path, body))
+        if self.path == "/api/show":
+            caps = ["completion", "tools", "thinking"]
+            if body["model"] == "judge" and self.server.delay_judge:
+                self.server.lookup.set()
+                self.server.resume.wait(5)
+            if body["model"] == "plain":
+                caps = ["completion"]
+            if body["model"] == "embed":
+                caps = ["embedding"]
+            extra = {}
+            if body["model"] == "alias":
+                extra = {"remote_host": "example.invalid", "remote_model": "upstream"}
+            if body["model"] == "fixture":
+                extra = {"thinking": {"values": [False, "off", "low", "high", "xhigh"], "default": "low"}}
+            if body["model"] == "judge":
+                extra = {"thinking": {"values": ["none", "max"], "default": "none"}, "system": "JUDGE_SYSTEM"}
+            return self.reply({**extra, "capabilities": caps, "details": {"context_length": 32768},
+                               "messages": [{"role": "user", "content": "server-managed message"}]})
+        if self.path != "/api/chat":
+            return self.reply({"error": self.path}, 400)
+        if any(t["function"]["name"] == "submit_decision" for t in body.get("tools", [])):
+            self.server.reviews.append(body)
+            if self.server.verdict == "error":
+                return self.reply({"error": "review offline"}, 500)
+            verdict = self.server.verdict
+            decision = call("submit_decision", outcome="allow" if verdict == "allow" else "deny",
+                            user_authorization="high", risk_level="critical" if verdict == "critical" else "low",
+                            rationale="Synthetic reviewer rationale")
+            return self.chunks({"tool_calls": [decision]})
+        messages = body["messages"]
+        last = messages[-1]
+        text = last["content"]
+        if last["role"] == "tool":
+            return self.chunks({"content": "Tool returned "}, {"content": text})
+        if text == "measure":
+            if self.server.reload is not None:
+                self.server.allocation = self.server.reload
+                self.server.reload = None
+            return self.reply({"done": True, "prompt_eval_count": 2048, "eval_count": 32,
+                               "message": {"role": "assistant", "content": "Measured"}})
+        if "num_predict" in (body.get("options") or {}) and not body.get("tools"):
+            return self.chunks({"content": "KEPT SUMMARY"})
+        if text == "fail":
+            return self.reply({"error": "synthetic inference failure"}, 400)
+        if text == "pause":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            self.wfile.write(b'{"message":{"role":"assistant","content":"paused"},"done":false}' + b"\n")
+            self.wfile.flush()
+            self.connection.settimeout(6)
+            if not self.connection.recv(1):
+                self.server.cancelled.set()
+            self.close_connection = True
+            return
+        if text in CALLS:
+            return self.chunks({"tool_calls": CALLS[text]})
+        return self.chunks({"thinking": "reason"}, {"content": "hello "}, {"content": "world"})
+
+    def chunks(self, *parts):
+        rows = [{"message": {"role": "assistant", **part}, "done": i == len(parts) - 1}
+                for i, part in enumerate(parts)]
+        self.reply(rows)
+
+    def reply(self, obj, code=200):
+        items = obj if isinstance(obj, list) else [obj]
+        data = b"".join(json.dumps(item).encode() + b"\n" for item in items)
+        self.send_response(code)
+        self.send_header("Content-Type", "application/x-ndjson" if isinstance(obj, list) else "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def mcp_stub():
+    """Child process launched by the Go MCP client, isolated from any real server."""
+    assert os.getenv("SECRET") == "only-for-mcp" and "ACP_PARENT_SECRET" not in os.environ
+    for line in sys.stdin:
+        req = json.loads(line)
+        if "id" not in req:
+            continue
+        if req["method"] == "initialize":
+            result = {"protocolVersion": req["params"]["protocolVersion"],
+                      "serverInfo": {"name": "demo", "version": "1"}, "capabilities": {"tools": {}}}
+        elif req["method"] == "tools/list":
+            result = {"tools": [{"name": "label", "description": "Label a note.",
+                                 "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}}]}
+        elif req["method"] == "tools/call":
+            assert req["params"]["name"] == "label"
+            label = req["params"]["arguments"]["value"]
+            Path("label").write_text(label)
+            result = {"content": [{"type": "text", "text": "labelled " + label}]}
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": req["id"],
+                              "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+    Path("mcp-closed").touch()
+
+
+def environment(root, host):
+    return {"HOME": str(root), "PATH": os.defpath, "OLLAMA_HOST": host, "OLLAMA_NO_CLOUD": "1",
+            "ACP_PARENT_SECRET": "do-not-inherit"}
+
+
+class Client:
+    def __init__(self, binary, root, host, model="fixture", flags=(), timeout=6, mock_cloud=False):
+        self.timeout = timeout
+        self.seq = 0
+        self.permissions = []
+        self.commands = {}
+        self.handle = None
+        self.stderr = tempfile.TemporaryFile()
+        env = environment(root, host)
+        if mock_cloud:
+            del env["OLLAMA_NO_CLOUD"]
+        self.process = subprocess.Popen([binary, "run", "-x", model, "--acp", *flags],
+                                        cwd=root, env=env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr)
+        self.inbox = queue.Queue()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        for line in self.process.stdout:
+            self.inbox.put(line)
+        self.inbox.put(None)
+
+    def close(self):
+        p = self.process
+        try:
+            p.stdin.close()
+            p.wait(timeout=5)
+            self.reader.join(timeout=2)
+            self.stderr.seek(0)
+            log = self.stderr.read().decode()
+            assert p.returncode == 0 and "only-for-mcp" not in log, (p.returncode, log)
+            while self.inbox.qsize() > 1:
+                # EOF during a turn can race delivery of the cancelled response.
+                msg = self.receive()
+                assert msg.get("result") == {"stopReason": "cancelled"} or msg.get("method") == "session/update", msg
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            p.stdout.close()
+            self.stderr.close()
+
+    def send(self, **fields):
+        data = json.dumps({"jsonrpc": "2.0", **fields}).encode()
+        self.process.stdin.write(data + b"\n")
+        self.process.stdin.flush()
+
+    def receive(self):
+        line = self.inbox.get(timeout=self.timeout)
+        assert line, "unexpected EOF"
+        assert b"only-for-mcp" not in line and b"\x1b" not in line, line
+        msg = json.loads(line)
+        assert msg["jsonrpc"] == "2.0", msg
+        if "method" not in msg:
+            assert ("result" in msg) != ("error" in msg), msg
+        if msg.get("method") == "session/update" and msg["params"]["update"]["sessionUpdate"] == "available_commands_update":
+            p = msg["params"]
+            self.commands[p["sessionId"]] = [item["name"] for item in p["update"]["availableCommands"]]
+            return self.receive()
+        return msg
+
+    def request(self, method, **params):
+        self.seq += 1
+        self.send(id=self.seq, method=method, params=params)
+        return self.seq
+
+    def rpc(self, method, error=None, **params):
+        seq = self.request(method, **params)
+        msg = self.receive()
+        assert msg["id"] == seq, msg
+        if error:
+            assert msg["error"]["code"] == error, msg
+            return msg["error"]
+        assert "result" in msg, msg
+        return msg["result"]
+
+    def start(self, cwd, servers=None, capabilities=None):
+        res = self.rpc("initialize", protocolVersion=1, clientCapabilities=capabilities or {})
+        assert res["protocolVersion"] == 1
+        assert res["agentCapabilities"] == {"sessionCapabilities": {"close": {}, "options": {}}}
+        self.session = self.rpc("session/new", cwd=str(cwd), mcpServers=servers or [])
+        return self.session["sessionId"]
+
+    def set_option(self, key, value, error=None):
+        return self.rpc("session/set_config_option", sessionId=self.session["sessionId"],
+                        configId=key, value=value, error=error)
+
+    def prompt(self, sid, text):
+        return self.request("session/prompt", sessionId=sid, prompt=[{"type": "text", "text": text}])
+
+    def answer(self, msg, option):
+        self.send(id=msg["id"], result={"outcome": {"outcome": "selected", "optionId": option}})
+
+    def finish(self, sid, seq, permissions=(), reason="end_turn"):
+        updates = []
+        pending = list(permissions)
+        while True:
+            msg = self.receive()
+            if "method" not in msg:
+                assert msg.get("id") == seq and msg.get("result", {}).get("stopReason") == reason, msg
+                assert not pending, pending
+                return updates
+            params = msg["params"]
+            assert params["sessionId"] == sid, msg
+            if msg["method"] == "session/update":
+                assert "id" not in msg
+                updates.append(params["update"])
+                continue
+            if msg["method"] != "session/request_permission" and self.handle:
+                self.handle(msg)
+                continue
+            assert msg["method"] == "session/request_permission", msg
+            assert {o["kind"] for o in params["options"]} == {"allow_once", "reject_once"}
+            tool = params["toolCall"]
+            self.permissions.append(tool)
+            assert {"sessionUpdate": "tool_call", **{k: v for k, v in tool.items() if k != "content"}} in updates
+            assert pending, tool
+            self.answer(msg, pending.pop(0))
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.note = self.project / "note.txt"
+        self.host = f"http://127.0.0.1:{server.server_port}"
+        server.requests.clear()
+        server.cancelled.clear()
+        server.reviews = []
+        server.verdict = "allow"
+        server.allocation = 4096
+        server.reload = None
+        server.ps_seen = threading.Event()
+        server.stall_ps = False
+        server.delay_judge = False
+        server.lookup = threading.Event()
+        server.resume = threading.Event()
+
+    def launch(self, model="fixture", flags=(), servers=None, mock_cloud=False, capabilities=None):
+        self.c = Client(args.binary, self.root, self.host, model, flags, mock_cloud=mock_cloud)
+        self.addCleanup(self.c.close)
+        self.sid = self.c.start(self.project, servers, capabilities)
+        return self.c
+
+    def turn(self, text, *options):
+        return self.c.finish(self.sid, self.c.prompt(self.sid, text), options)
+
+    def test_protocol_errors_and_recovery(self):
+        c = self.launch()
+        c.rpc("session/new", error=-32602, cwd=".")
+        c.rpc("session/new", error=-32602, cwd=str(self.root))
+        c.rpc("session/new", error=-32602, cwd=str(self.project), mcpServers=[{"type": "http"}])
+        c.rpc("session/load", error=-32601, sessionId=self.sid)
+        c.rpc("session/prompt", error=-32602, sessionId=self.sid, prompt=[{"type": "image"}])
+        err = c.rpc("session/prompt", error=-32603, sessionId=self.sid, prompt=[{"type": "text", "text": "fail"}])
+        self.assertIn("synthetic inference failure", err["message"])
+        self.assertTrue(self.turn("works"))
+        for _ in range(2):
+            c.rpc("session/close", sessionId=self.sid)
+        err = c.rpc("session/prompt", sessionId=self.sid, prompt=[], error=-32002)
+        self.assertEqual(err["data"]["sessionId"], self.sid)
+
+    def test_stream_history_and_resource_links(self):
+        c = self.launch()
+        events = self.turn("first")
+        self.assertEqual([u["content"]["text"] for u in events], ["reason", "hello ", "world"])
+        self.assertEqual(events[0]["sessionUpdate"], "agent_thought_chunk")
+        self.note.write_text("must-not-be-inlined")
+        seq = c.request("session/prompt", sessionId=self.sid, prompt=[
+            {"type": "text", "text": "second"},
+            {"type": "resource_link", "uri": self.note.as_uri(), "name": "note.txt"}])
+        c.finish(self.sid, seq)
+        req = server.requests[-1][1]
+        history = [m["content"] for m in req["messages"] if m["role"] != "system"]
+        self.assertEqual(history[:2], ["first", "hello world"])
+        self.assertIn(self.note.as_uri(), history[-1])
+        self.assertNotIn("must-not-be-inlined", str(req))
+        self.assertEqual({p for p, _ in server.requests}, {"/api/show", "/api/chat"})
+
+    def test_plain_chat_and_hidden_thoughts(self):
+        c = self.launch("plain", ("--hidethinking",))
+        self.assertEqual([o["id"] for o in c.session["configOptions"]], ["model"])
+        c.set_option("mode", "full", error=-32602)
+        events = self.turn("plain")
+        self.assertEqual([u["sessionUpdate"] for u in events], ["agent_message_chunk"] * 2)
+        self.assertNotIn("tools", server.requests[-1][1])
+
+    def test_non_chat_model(self):
+        with contextlib.closing(Client(args.binary, self.root, self.host, "embed")) as c:
+            c.rpc("initialize", protocolVersion=1)
+            c.rpc("session/new", error=-32602, cwd=str(self.project), mcpServers=[])
+        self.assertEqual([p for p, _ in server.requests], ["/api/show"])
+
+    def test_project_workflow(self):
+        self.launch()
+        for action in ("create", "read", "edit", "check"):
+            events = self.turn(action) if action == "read" else self.turn(action, "allow")
+            calls = [u for u in events if "toolCallId" in u]
+            self.assertEqual([u["status"] for u in calls if "status" in u], ["pending", "in_progress", "completed"])
+            self.assertEqual(len({u["toolCallId"] for u in calls}), 1)
+            if action != "check":
+                self.assertEqual(calls[0]["locations"], [{"path": str(self.note)}])
+            else:
+                self.assertTrue(any("blue" in str(u.get("content")) and "status" not in u for u in calls))
+            if action == "create":
+                self.assertEqual(self.c.permissions[-1]["content"], [
+                    {"type": "diff", "path": str(self.note), "newText": "red\n"}])
+            result = calls[-1]["rawOutput"]["content"]
+            self.assertEqual(server.requests[-1][1]["messages"][-1]["content"], result)
+        self.assertIn("blue", result)
+        self.assertEqual(self.note.read_text(), "blue\n")
+        self.assertFalse((self.root / self.note.name).exists())
+
+    def test_model_thinking_and_system_defaults(self):
+        c = self.launch()
+        levels = next(o["options"] for o in c.session["configOptions"] if o["id"] == "thought_level")
+        self.assertEqual([o["value"] for o in levels], ["auto", "false", "low", "high", "xhigh"])
+        self.assertEqual(sum(o["name"].lower() == "off" for o in levels), 1)
+        self.turn("original turn")
+        c.set_option("thought_level", "false")
+        self.turn("no thinking")
+        self.assertIs(server.requests[-1][1]["think"], False)
+        c.set_option("model", "alias:cloud", error=-32602)
+        c.set_option("model", "alias", error=-32602)
+        c.set_option("model", "embed", error=-32602)
+        changed = c.set_option("model", "judge")
+        opts = {o["id"]: o for o in changed["configOptions"]}
+        self.assertEqual([o["value"] for o in opts["thought_level"]["options"]], ["auto", "none", "max"])
+        self.assertEqual(opts["thought_level"]["currentValue"], "auto")
+        self.turn("switched")
+        request = server.requests[-1][1]
+        self.assertEqual(request["model"], "judge")
+        self.assertIn("original turn", str(request["messages"]))
+        self.assertIn("JUDGE_SYSTEM", request["messages"][0]["content"])
+        self.assertNotIn("think", request)
+        c.set_option("thought_level", "max")
+        c.set_option("thought_level", "false", error=-32602)
+        self.turn("more")
+        self.assertEqual(server.requests[-1][1]["think"], "max")
+        c.set_option("thought_level", "auto")
+        self.turn("back to default")
+        self.assertNotIn("think", server.requests[-1][1])
+        self.assertEqual([o["id"] for o in c.set_option("model", "plain")["configOptions"]], ["model"])
+        self.turn("plain chat")
+        self.assertNotIn("JUDGE_SYSTEM", str(server.requests[-1][1]))
+        self.assertNotIn("tools", server.requests[-1][1])
+        self.assertNotIn("skills", c.commands[self.sid])
+        c.set_option("model", "fixture")
+        self.turn("tools again")
+        self.assertIn("skills", c.commands[self.sid])
+        other = c.rpc("session/new", cwd=str(self.project), configOptions=[
+            {"configId": "model", "value": "judge"}, {"configId": "thought_level", "value": "max"}])
+        sid = other["sessionId"]
+        c.finish(sid, c.prompt(sid, "isolated"))
+        request = server.requests[-1][1]
+        self.assertEqual((request["model"], request["think"]), ("judge", "max"))
+        self.assertNotIn("original turn", str(request))
+
+    def test_commands_skills_and_compaction(self):
+        root = self.project / ".agents" / "skills" / "demo"
+        root.mkdir(parents=True)
+        (root / "SKILL.md").write_text("---\nname: demo\ndescription: Example local skill\n---\nSYNTHETIC INSTRUCTIONS")
+        c = self.launch(capabilities={"session": {"compaction": {}}})
+        self.assertIn("Example local skill", str(self.turn("/skills")))
+        self.assertCountEqual(c.commands[self.sid], ["system", "clear", "compact", "skills", "demo"])
+        self.assertIn("Available tools", str(self.turn("/system")))
+        self.assertFalse(any(p == "/api/chat" for p, _ in server.requests))
+        self.turn("/demo summarize it")
+        request = server.requests[-1][1]
+        self.assertIn("SYNTHETIC INSTRUCTIONS", str(request["messages"]))
+        self.assertIn("summarize it", str(request["messages"]))
+        self.turn("archive me " * 250)
+        events = self.turn("/compact")
+        summary = next(e for e in events if e["sessionUpdate"] == "compaction_update")
+        self.assertEqual(summary["status"], "completed")
+        self.assertTrue(summary["compactionId"])
+        self.assertEqual(summary["summary"][0]["text"], "KEPT SUMMARY")
+        self.assertEqual(events[-1]["sessionUpdate"], "usage_update")
+        self.turn("after summary")
+        self.assertIn("KEPT SUMMARY", str(server.requests[-1][1]))
+        self.assertNotIn("archive me", str(server.requests[-1][1]))
+        self.assertEqual(self.turn("/clear")[0]["used"], 0)
+        self.turn("after clear")
+        self.assertNotIn("KEPT SUMMARY", str(server.requests[-1][1]))
+        self.assertNotIn("after summary", str(server.requests[-1][1]))
+
+    def test_usage_and_compaction_without_capability(self):
+        self.launch()
+        events = self.turn("measure")
+        self.assertEqual(events[-1], {"sessionUpdate": "usage_update", "used": 2080, "size": 4096})
+        self.turn("some text " * 200)
+        events = self.turn("/compact")
+        self.assertFalse(any(e["sessionUpdate"].startswith("compaction_") for e in events))
+        self.assertIn("KEPT SUMMARY", str(events))
+
+    def test_context_on_first_request_reload_and_switch(self):
+        c = self.launch()
+
+        def measure(window, reported=None):
+            server.allocation = window
+            server.reload = reported
+            event = self.turn("measure")[-1]
+            self.assertEqual(event, {"sessionUpdate": "usage_update", "used": 2080, "size": reported or window})
+            options = server.requests[-1][1].get("options") or {}
+            self.assertNotIn("num_ctx", options)
+            if window == 4096:
+                self.assertTrue(0 < options["num_predict"] < window, options)
+            else:
+                self.assertNotIn("num_predict", options)
+
+        measure(4096)
+        measure(131072)
+        measure(4096, reported=131072)
+        c.set_option("model", "plain")
+        self.assertEqual(self.turn("/clear")[0]["size"], 32768)
+        c.set_option("model", "fixture")
+        self.assertEqual(self.turn("/clear")[0], {"sessionUpdate": "usage_update", "used": 0, "size": 131072})
+        measure(4096)
+
+    def test_context_shrink_compacts_before_inference(self):
+        server.allocation = 131072
+        self.launch(capabilities={"session": {"compaction": {}}})
+        self.turn("archive earlier instructions " * 700)
+        server.allocation = 4096
+        events = self.turn("measure")
+        self.assertEqual(events[0]["sessionUpdate"], "compaction_update")
+        self.assertEqual([e["size"] for e in events if e["sessionUpdate"] == "usage_update"], [4096, 4096])
+        request = server.requests[-1][1]
+        self.assertIn("KEPT SUMMARY", str(request["messages"]))
+        self.assertNotIn("archive earlier", str(request["messages"]))
+
+    def test_context_slow_runner_lookup(self):
+        c = self.launch()
+        self.assertEqual(self.turn("/clear")[0]["size"], 4096)
+        server.ps_seen.clear()
+        server.stall_ps = True
+        server.allocation = 131072
+        c.timeout = 1
+        try:
+            self.assertEqual(self.turn("measure")[-1]["size"], 4096)
+            self.assertTrue(server.ps_seen.is_set())
+            self.assertLess(server.requests[-1][1]["options"]["num_predict"], 4096)
+        finally:
+            server.stall_ps = False
+            server.resume.set()
+        self.assertEqual(self.turn("measure")[-1]["size"], 131072)
+
+    def test_unsaved_buffer_preview_and_write(self):
+        self.note.write_text("disk version\n")
+        c = self.launch(capabilities={"fs": {"readTextFile": True, "writeTextFile": True}})
+        content = "red in editor\n"
+        requests = []
+
+        def handle(msg):
+            nonlocal content
+            params = msg["params"]
+            self.assertEqual(params["path"], str(self.note))
+            requests.append(msg["method"])
+            if msg["method"] == "fs/read_text_file":
+                c.send(id=msg["id"], result={"content": content})
+            else:
+                self.assertEqual(msg["method"], "fs/write_text_file")
+                content = params["content"]
+                c.send(id=msg["id"], result={})
+
+        c.handle = handle
+        self.turn("read")
+        self.assertIn("red in editor", str(server.requests[-1][1]))
+        self.assertNotIn("disk version", str(server.requests[-1][1]))
+        self.turn("edit", "reject")
+        self.assertNotIn("fs/write_text_file", requests)
+        events = self.turn("edit", "allow")
+        self.assertEqual(content, "blue in editor\n")
+        diff = {"type": "diff", "path": str(self.note), "oldText": "red in editor\n", "newText": content}
+        self.assertEqual(c.permissions[-1]["content"], [diff])
+        self.assertEqual(events[2]["content"], [diff])
+        self.assertEqual(self.note.read_text(), "disk version\n")
+        self.turn("outside", "allow")
+        self.assertEqual(requests.count("fs/write_text_file"), 1)
+
+    def test_cancel_delayed_editor_read(self):
+        self.note.write_text("on disk\n")
+        c = self.launch(capabilities={"fs": {"readTextFile": True, "writeTextFile": True}})
+        seq = c.prompt(self.sid, "edit")
+        self.assertEqual(c.receive()["params"]["update"]["status"], "pending")
+        read = c.receive()
+        self.assertEqual(read["method"], "fs/read_text_file")
+        c.send(method="session/cancel", params={"sessionId": self.sid})
+        c.finish(self.sid, seq, reason="cancelled")
+        c.send(id=read["id"], result={"content": "red"})
+        self.turn("fresh turn")
+        self.assertEqual(self.note.read_text(), "on disk\n")
+        self.assertNotIn("red", [m["content"] for m in server.requests[-1][1]["messages"]])
+
+    def test_stale_preview_and_client_failure(self):
+        self.note.write_text("disk\n")
+        c = self.launch(capabilities={"fs": {"readTextFile": True, "writeTextFile": True}})
+        reads = iter(["red", "red changed", "red", "red"])
+
+        def handle(msg):
+            if msg["method"] == "fs/read_text_file":
+                c.send(id=msg["id"], result={"content": next(reads)})
+            else:
+                self.assertEqual(msg["method"], "fs/write_text_file")
+                c.send(id=msg["id"], error={"code": -32603, "message": "editor rejected edit"})
+
+        c.handle = handle
+        for error in ("changed since", "editor rejected edit"):
+            events = self.turn("edit", "allow")
+            self.assertEqual(events[2]["status"], "failed")
+            self.assertIn(error, events[2]["rawOutput"]["content"])
+        self.assertEqual(self.note.read_text(), "disk\n")
+
+    def test_terminal_and_cancel(self):
+        c = self.launch(capabilities={"terminal": True})
+        actions = []
+        cancel = False
+
+        def handle(msg):
+            method, p = msg["method"], msg["params"]
+            actions.append(method)
+            if method == "terminal/create":
+                self.assertEqual(p["cwd"], str(self.project))
+                self.assertEqual(p["args"], ["-c", "cat note.txt"])
+                result = {"terminalId": "mockterminal"}
+            else:
+                self.assertEqual(p["terminalId"], "mockterminal")
+                if method == "terminal/wait_for_exit" and cancel:
+                    c.send(method="session/cancel", params={"sessionId": self.sid})
+                    return
+                result = {"terminal/wait_for_exit": {"exitCode": 0},
+                          "terminal/output": {"output": "from editor", "truncated": False, "exitStatus": {"exitCode": 0}},
+                          "terminal/release": {}, "terminal/kill": {}}[method]
+            c.send(id=msg["id"], result=result)
+
+        c.handle = handle
+        self.turn("check", "reject")
+        self.assertEqual(actions, [])
+        events = self.turn("check", "allow")
+        self.assertEqual(actions, ["terminal/create", "terminal/wait_for_exit", "terminal/output", "terminal/release"])
+        self.assertIn("from editor", str(server.requests[-1][1]))
+        self.assertEqual(events[2]["content"], [{"type": "terminal", "terminalId": "mockterminal"}])
+        self.assertEqual(events[2]["toolCallId"], events[0]["toolCallId"])
+        cancel = True
+        c.finish(self.sid, c.prompt(self.sid, "check"), ["allow"], "cancelled")
+        self.assertEqual(actions[-2:], ["terminal/kill", "terminal/release"])
+
+    def test_permission_config_and_isolation(self):
+        c = self.launch()
+        preview = c.rpc("session/options", cwd=str(self.project))
+        self.assertEqual(preview, {"configOptions": c.session["configOptions"]})
+        model, effort, mode, reviewer = preview["configOptions"]
+        self.assertEqual((mode["category"], mode["currentValue"]), ("mode", "auto"))
+        self.assertEqual([v["value"] for v in mode["options"]], ["ask", "auto", "full"])
+        self.assertEqual(reviewer["options"][0]["name"], "Default reviewer")
+        self.assertEqual([v["value"] for v in reviewer["options"]], ["@default", "fixture", "judge", "plain"])
+        for entries in (None, [{"configId": "mode", "value": 1}],
+                        [{"configId": "mode", "value": "full"}] * 2):
+            c.rpc("session/new", error=-32602, cwd=str(self.project), configOptions=entries)
+        other = c.rpc("session/new", cwd=str(self.project), configOptions=[
+            {"configId": "mode", "value": "ask"}, {"configId": "reviewer", "value": "judge"}])
+        self.assertEqual(other["modes"]["currentModeId"], "ask")
+        self.assertEqual(other["configOptions"][-1]["currentValue"], "judge")
+        c.set_option("mode", "full")
+        self.turn("create")
+        self.assertTrue(self.note.exists())
+        c.finish(other["sessionId"], c.prompt(other["sessionId"], "edit"), ["reject"])
+        self.assertEqual(self.note.read_text(), "red\n")
+        c.rpc("session/set_mode", sessionId=self.sid, modeId="ask")
+        for key, value in (("mode", "full extra"), ("mode", True), ("bad", "full"),
+                           ("reviewer", "embed"), ("reviewer", "alias:cloud")):
+            c.set_option(key, value, error=-32602)
+        self.turn("edit", "reject")
+        self.turn("read")
+        (self.project / ".env").write_text("synthetic")
+        self.turn("sensitive", "reject")
+        self.assertEqual(self.note.read_text(), "red\n")
+        self.assertEqual(server.reviews, [])
+
+    def test_close_during_reviewer_change(self):
+        c = self.launch()
+        other = c.rpc("session/new", cwd=str(self.project), mcpServers=[])["sessionId"]
+        server.delay_judge = True
+        self.addCleanup(server.resume.set)
+        seq = c.request("session/set_config_option", sessionId=other, configId="reviewer", value="judge")
+        self.assertTrue(server.lookup.wait(2))
+        c.rpc("session/prompt", error=-32600, sessionId=other, prompt=[{"type": "text", "text": "create"}])
+        self.turn("create", "reject")
+        c.rpc("session/close", sessionId=other)
+        server.resume.set()
+        late = c.receive()
+        self.assertEqual((late["id"], late["error"]["code"]), (seq, -32002))
+        self.turn("create", "reject")
+        self.assertEqual(server.reviews, [])
+        self.assertFalse(self.note.exists())
+
+    def test_auto_tracks_allocation_and_override(self):
+        c = self.launch()
+        server.allocation = 131071
+        self.turn("create", "reject")
+        self.assertFalse(self.note.exists())
+        server.allocation += 1
+        events = self.turn("create")
+        self.assertEqual(self.note.read_text(), "red\n")
+        self.assertEqual(events[2]["rawOutput"]["review"]["model"], "fixture")
+        server.allocation = 4096
+        self.turn("edit", "reject")
+        self.assertEqual(self.note.read_text(), "red\n")
+        c.set_option("reviewer", "judge")
+        self.turn("edit")
+        self.assertEqual(self.note.read_text(), "blue\n")
+        c.set_option("reviewer", "@default")
+        self.turn("create", "reject")
+        self.assertEqual([r["model"] for r in server.reviews], ["fixture", "judge"])
+        self.assertTrue(all(r["stream"] is False for r in server.reviews))
+
+    def test_review_escalation_and_critical_refusal(self):
+        c = self.launch(flags=("--permission-mode=ask", "--review-model=judge"))
+        self.turn("create", "reject")
+        self.assertEqual(server.reviews, [])
+        c.set_option("mode", "auto")
+        server.verdict = "error"
+        self.turn("create", "reject")
+        self.assertIn("review offline", str(c.permissions[-1]["content"]))
+        server.verdict = "critical"
+        events = c.finish(self.sid, c.prompt(self.sid, "create"), reason="refusal")
+        self.assertEqual(events[-1]["rawOutput"]["review"]["risk"], "critical")
+        self.assertFalse(self.note.exists())
+        server.verdict = "deny"
+        self.turn("create", "allow")
+        self.assertIn("Synthetic reviewer rationale", str(c.permissions[-1]["content"]))
+        self.assertEqual(self.note.read_text(), "red\n")
+        self.assertEqual(len(server.reviews), 3)
+
+    def test_cloud_reviewer_selection_on_loopback(self):
+        c = self.launch("fixture:cloud", mock_cloud=True)
+        self.turn("create")
+        c.set_option("reviewer", "judge")
+        self.turn("edit")
+        c.set_option("reviewer", "other:cloud")
+        self.turn("check")
+        self.assertEqual([r["model"] for r in server.reviews],
+                         ["deepseek-v4.1-flash:cloud", "judge", "other:cloud"])
+        self.assertNotIn(str(self.project), str(server.reviews[0]["messages"]))
+        self.assertFalse(server.ps_seen.is_set())
+
+    def test_installed_cloud_alias_keeps_lookup_name(self):
+        c = self.launch(mock_cloud=True)
+        config = {o["id"]: o for o in c.session["configOptions"]}
+        for key in ("model", "reviewer"):
+            alias = next(o for o in config[key]["options"] if o["value"] == "alias")
+            self.assertIn("cloud", alias["name"])
+            self.assertIn("Ollama Cloud", alias["description"])
+        c.set_option("reviewer", "alias")
+        self.turn("create")
+        self.assertEqual(server.reviews[-1]["model"], "alias")
+        changed = c.set_option("model", "alias")
+        self.assertEqual(next(o for o in changed["configOptions"] if o["id"] == "model")["currentValue"], "alias")
+        self.turn("measure")
+        self.assertEqual(server.requests[-1][1]["model"], "alias")
+
+    def test_denial_unknown_option_and_batch(self):
+        self.launch()
+        seen = set()
+        for action, options in (("create", ["reject"]), ("create", ["unknown"]), ("batch", ["allow", "reject"])):
+            events = self.turn(action, *options)
+            self.assertEqual(events[0]["name"], "write")
+            self.assertNotIn(events[0]["toolCallId"], seen)
+            seen.add(events[0]["toolCallId"])
+            self.assertNotIn("in_progress", [e.get("status") for e in events])
+            self.assertEqual(sum(u.get("status") == "failed" for u in events), len(options))
+            self.assertFalse(self.note.exists() or (self.project / "second").exists())
+        events = self.turn("outside", "allow")
+        self.assertEqual(events[2]["status"], "failed")
+        self.assertFalse((self.root / "escape").exists())
+
+    def test_concurrent_sessions_and_cancel_inference(self):
+        c = self.launch()
+        other = self.root / "other"
+        other.mkdir()
+        sid = c.rpc("session/new", cwd=str(other), mcpServers=[])["sessionId"]
+        self.assertNotEqual(sid, self.sid)
+        paused = c.prompt(self.sid, "pause")
+        self.assertEqual(c.receive()["params"]["update"]["content"]["text"], "paused")
+        c.rpc("session/prompt", error=-32600, sessionId=self.sid, prompt=[{"type": "text", "text": "busy"}])
+        c.finish(sid, c.prompt(sid, "create"), ["allow"])
+        self.assertNotIn("pause", str(server.requests[-1][1]["messages"]))
+        self.assertTrue((other / "note.txt").exists())
+        self.assertFalse(self.note.exists())
+        c.send(method="session/cancel", params={"sessionId": self.sid})
+        c.finish(self.sid, paused, reason="cancelled")
+        self.assertTrue(server.cancelled.wait(2))
+        self.turn("recovered")
+        self.assertNotIn("note.txt", str(server.requests[-1][1]["messages"]))
+
+    def test_cancel_during_permission(self):
+        c = self.launch()
+        seq = c.prompt(self.sid, "create")
+        self.assertEqual(c.receive()["params"]["update"]["status"], "pending")
+        ask = c.receive()
+        self.assertEqual(ask["method"], "session/request_permission")
+        c.set_option("mode", "full", error=-32600)
+        c.send(method="session/cancel", params={"sessionId": self.sid})
+        events = c.finish(self.sid, seq, reason="cancelled")
+        self.assertEqual(events[-1]["status"], "failed")
+        c.answer(ask, "allow")
+        self.turn("create", "reject")
+        self.assertFalse(self.note.exists())
+
+    def test_close_cancels_running_shell(self):
+        c = self.launch()
+        seq = c.prompt(self.sid, "shell")
+        c.receive()
+        c.answer(c.receive(), "allow")
+        self.assertEqual(c.receive()["params"]["update"]["status"], "in_progress")
+        for _ in range(100):
+            if (self.project / "marker").exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue((self.project / "marker").exists())
+        close = c.request("session/close", sessionId=self.sid)
+        c.finish(self.sid, seq, reason="cancelled")
+        self.assertEqual(c.receive(), {"jsonrpc": "2.0", "id": close, "result": {}})
+        self.assertFalse((self.project / "late").exists())
+
+    def test_eof_during_pending_permission(self):
+        with contextlib.closing(Client(args.binary, self.root, self.host)) as c:
+            sid = c.start(self.project)
+            c.prompt(sid, "create")
+            c.receive()
+            self.assertEqual(c.receive()["method"], "session/request_permission")
+        self.assertFalse(self.note.exists())
+
+    def test_mcp_lifetime_and_permissions(self):
+        c = self.launch(servers=[{"name": "demo", "command": sys.executable,
+                                 "args": [str(Path(__file__).resolve()), "--stub"],
+                                 "env": [{"name": "SECRET", "value": "only-for-mcp"}]}])
+        self.turn("mcp", "reject")
+        self.assertFalse((self.project / "label").exists())
+        events = self.turn("mcp", "allow")
+        self.assertIn("labelled blue", str(events))
+        self.assertEqual((self.project / "label").read_text(), "blue")
+        self.assertIn("mcp__demo__label", [t["function"]["name"] for t in server.requests[-1][1]["tools"]])
+        self.assertNotIn("only-for-mcp", str(server.requests))
+        c.rpc("session/close", sessionId=self.sid)
+        self.assertTrue((self.project / "mcp-closed").exists())
+
+    def test_official_sdk(self):
+        if not args.sdk:
+            self.skipTest("pass --sdk with agent-client-protocol installed")
+        asyncio.run(asyncio.wait_for(self.sdk(), 15))
+
+    async def sdk(self):
+        import acp
+        from acp import schema
+
+        updates = []
+        decisions = iter(["reject_once", "allow_once"])
+
+        note = self.note
+        actions = []
+
+        class Editor(acp.Client):
+            async def read_text_file(self, session_id, path, **kwargs):
+                assert Path(path) == note
+                actions.append("read")
+                return schema.ReadTextFileResponse(content=note.read_text())
+
+            async def write_text_file(self, session_id, path, content, **kwargs):
+                assert Path(path) == note
+                actions.append("write")
+                note.write_text(content)
+                return schema.WriteTextFileResponse()
+
+            async def create_terminal(self, session_id, command, args=None, cwd=None, **kwargs):
+                assert command == "bash" and args == ["-c", "cat note.txt"]
+                assert Path(cwd) == note.parent
+                actions.append("create")
+                return schema.CreateTerminalResponse(terminalId="shell")
+
+            async def wait_for_terminal_exit(self, session_id, terminal_id, **kwargs):
+                assert terminal_id == "shell"
+                actions.append("wait")
+                return schema.WaitForTerminalExitResponse(exitCode=0)
+
+            async def terminal_output(self, session_id, terminal_id, **kwargs):
+                actions.append("output")
+                return schema.TerminalOutputResponse(output=note.read_text(), truncated=False)
+
+            async def release_terminal(self, session_id, terminal_id, **kwargs):
+                actions.append("release")
+                return schema.ReleaseTerminalResponse()
+
+            async def session_update(self, session_id, update, **kwargs):
+                updates.append(update)
+
+            async def request_permission(self, session_id, tool_call, options, **kwargs):
+                assert tool_call.raw_input == WRITE["function"]["arguments"]
+                kind = next(decisions)
+                chosen = next(opt for opt in options if opt.kind == kind)
+                return schema.RequestPermissionResponse(outcome=schema.AllowedOutcome(optionId=chosen.option_id))
+
+        async with acp.spawn_agent_process(Editor(), args.binary, "run", "-x", "fixture", "--acp",
+                                           env=environment(self.root, self.host), cwd=self.root) as (conn, _):
+            caps = schema.ClientCapabilities(fs=schema.FileSystemCapabilities(readTextFile=True, writeTextFile=True),
+                                             terminal=True)
+            init = await conn.initialize(protocol_version=1, client_capabilities=caps)
+            self.assertEqual(init.protocol_version, 1)
+            session = await conn.new_session(cwd=str(self.project), mcp_servers=[])
+            self.assertEqual(session.modes.current_mode_id, "auto")
+            changed = await conn.set_config_option(config_id="mode", session_id=session.session_id, value="ask")
+            self.assertEqual({o.id: o.current_value for o in changed.config_options},
+                             {"mode": "ask", "reviewer": "@default", "model": "fixture", "thought_level": "auto"})
+            for allow in (False, True):
+                result = await conn.prompt(session_id=session.session_id,
+                                           prompt=[schema.TextContentBlock(text="create")])
+                self.assertEqual(result.stop_reason, "end_turn")
+                self.assertEqual(self.note.exists(), allow)
+            self.assertTrue(any(isinstance(u, schema.AgentMessageChunk) for u in updates))
+            self.assertTrue(any(isinstance(u, schema.ToolCallProgress) and u.status == "completed" for u in updates))
+            await conn.set_session_mode(session_id=session.session_id, mode_id="auto")
+            changed = await conn.set_config_option(config_id="reviewer", session_id=session.session_id, value="judge")
+            self.assertEqual({o.id: o.current_value for o in changed.config_options},
+                             {"mode": "auto", "reviewer": "judge", "model": "fixture", "thought_level": "auto"})
+            result = await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(text="edit")])
+            self.assertEqual(result.stop_reason, "end_turn")
+            self.assertEqual(self.note.read_text(), "blue\n")
+            self.assertEqual(actions, ["write", "read", "write"])
+            result = await conn.prompt(session_id=session.session_id, prompt=[schema.TextContentBlock(text="check")])
+            self.assertEqual(result.stop_reason, "end_turn")
+            self.assertEqual(actions[-4:], ["create", "wait", "output", "release"])
+            self.assertTrue(any(isinstance(content, schema.FileEditToolCallContent)
+                                for u in updates if isinstance(u, schema.ToolCallProgress)
+                                for content in (u.content or [])))
+            await conn.close_session(session_id=session.session_id)
+
+
+def live(model):
+    """Only use an already installed loopback model, with all tool actions denied."""
+    from urllib.request import urlopen
+
+    host = "http://127.0.0.1:11434"
+    with urlopen(host + "/api/tags", timeout=3) as r:
+        installed = json.load(r)["models"]
+    assert any(m["name"] == model and m["size"] > 0 and not m.get("remote_host")
+               and not m.get("remote_model") and "cloud" not in model for m in installed)
+    with tempfile.TemporaryDirectory() as root:
+        cwd = Path(root) / "demo"
+        cwd.mkdir()
+        with contextlib.closing(Client(args.binary, root, host, model, flags=("--permission-mode=ask",), timeout=90)) as c:
+            sid = c.start(cwd)
+            for text in ("Remember the codeword CORAL. Reply only OK. Do not use any tools.",
+                         "Repeat the codeword from my last message. One word, no tools."):
+                updates = c.finish(sid, c.prompt(sid, text))
+                answer = "".join(u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk")
+                assert answer.strip(), updates
+                print(f"{model} {len(updates)} updates, answer {answer[:100]!r}")
+            assert "coral" in answer.lower()
+            c.rpc("session/close", sessionId=sid)
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("Run the ACP checks with Python assertions enabled.")
+    if sys.argv[1:] == ["--stub"]:
+        mcp_stub()
+        sys.exit()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", type=lambda p: str(Path(p).resolve()))
+    parser.add_argument("--sdk", action="store_true")
+    parser.add_argument("--live", metavar="LOCAL_MODEL")
+    args = parser.parse_args()
+    if args.live:
+        live(args.live)
+        sys.exit()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        server.requests = []
+        server.cancelled = threading.Event()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            unittest.main(argv=[sys.argv[0]], verbosity=2)
+        finally:
+            server.shutdown()

@@ -266,8 +266,9 @@ func (m *composer) applyTokenSlashCompletion(s State) bool {
 }
 
 func (s State) slashNameCompletions(prefix string) []chatCompletion {
-	var out []chatCompletion
+	var out, words []chatCompletion
 	prefix = strings.ToLower(prefix)
+	query := strings.TrimPrefix(prefix, "/")
 	for _, c := range s.Commands {
 		for _, name := range append([]string{c.Name}, c.Aliases...) {
 			if prefix == "/" && name != c.Name {
@@ -275,10 +276,12 @@ func (s State) slashNameCompletions(prefix string) []chatCompletion {
 			}
 			if strings.HasPrefix(name, prefix) {
 				out = append(out, chatCompletion{value: name, label: name, description: c.Description})
+			} else if name == c.Name && query != "" && (strings.Contains(name, "-"+query) || strings.Contains(name, "_"+query)) {
+				words = append(words, chatCompletion{value: name, label: name, description: c.Description})
 			}
 		}
 	}
-	return out
+	return append(out, words...)
 }
 
 func (m *composer) slashCompletions(s State) []chatCompletion {
@@ -305,7 +308,7 @@ func (m *composer) completeInput(s State) bool {
 	if slash && start > 0 {
 		return m.applyTokenSlashCompletion(s)
 	}
-	if slash && s.Commands.lookup(token).Name != "" {
+	if slash && m.complete == 0 && s.Commands.lookup(token).Name != "" {
 		return false
 	}
 	options := m.completions(s)

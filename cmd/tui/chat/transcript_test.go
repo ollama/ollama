@@ -461,6 +461,28 @@ func TestActiveSlashToken(t *testing.T) {
 	}
 }
 
+func TestSlashCompletionByWord(t *testing.T) {
+	s := State{SessionState: SessionState{Commands: Catalog{
+		{Name: "/notes"}, {Name: "/setup-acp"}, {Name: "/release-notes"}, {Name: "/backup"},
+	}}}
+	m := composer{draft: draft{input: []rune("/acp")}}
+	if !m.completeInput(s) || string(m.input) != "/setup-acp" {
+		t.Fatalf("completed /acp as %q", m.input)
+	}
+	if got := s.slashNameCompletions("/ac"); len(got) != 1 || got[0].value != "/setup-acp" {
+		t.Fatalf("expected word prefixes only, got %+v", got)
+	}
+	m = composer{draft: draft{input: []rune("/notes")}}
+	got := m.completions(s)
+	if len(got) != 2 || got[0].value != "/notes" || got[1].value != "/release-notes" || m.completeInput(s) {
+		t.Fatalf("exact command must win: %+v", got)
+	}
+	m.moveCompletion(s, 1)
+	if !m.completeInput(s) || string(m.input) != "/release-notes" {
+		t.Fatalf("selected skill was ignored: %q", m.input)
+	}
+}
+
 func TestMidLineSlashCompletionShowsOnMatchOnly(t *testing.T) {
 	s := State{SessionState: SessionState{Commands: Catalog{{Name: "/release-notes"}}}}
 	m := composer{draft: draft{input: []rune("draft notes with /rel")}}
