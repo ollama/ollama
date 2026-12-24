@@ -35,6 +35,7 @@ func TestAddedTokenOptions(t *testing.T) {
 	}
 	cases := []tokenizerReferenceCase{
 		{"whole word", "ab abb!ab", []int32{10, 3, 11, 5, 10}},
+		{"left word boundary", "aab", []int32{0, 0, 1}},
 		{"inside word", "xab ab_ abbx", []int32{2, 0, 1, 3, 0, 1, 4, 3, 0, 1, 16}},
 		{"later normalized match", "abx", []int32{0, 16}},
 		{"rejected longest match", "ab!x", []int32{0, 1, 5, 2}},
@@ -57,6 +58,14 @@ func TestAddedTokenOptions(t *testing.T) {
 			}
 			if ref != nil {
 				ref[i].check(t, tok, got)
+			}
+			// A markup boundary can fall inside a token, next to a word
+			// character, or anywhere in the whitespace a token strips.
+			for cut := range tc.input {
+				segments := []tokenizer.Segment{{Text: tc.input[:cut]}, {Text: tc.input[cut:]}}
+				if ids := tok.EncodeSegments(segments, false); !slices.Equal(ids, tc.want) {
+					t.Errorf("split at byte %d: got %v, want %v", cut, ids, tc.want)
+				}
 			}
 		})
 	}

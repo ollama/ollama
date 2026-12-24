@@ -86,6 +86,43 @@ func TestEncodeSegmentsMatchesEncode(t *testing.T) {
 	}
 }
 
+func TestEncodeSegmentsAddedTokenOptions(t *testing.T) {
+	tok := loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{"a":0,"b":1,"Ġ":2},"merges":[]},
+		"normalizer":{"type":"NFC"},
+		"added_tokens":[
+			{"id":3,"content":"ab","single_word":true},
+			{"id":4,"content":"<x>","lstrip":true,"rstrip":true},
+			{"id":5,"content":"[é]","normalized":true,"lstrip":true,"rstrip":true},
+			{"id":6,"content":"ba","normalized":true,"single_word":true}
+		]
+	}`))
+	for _, tc := range []struct {
+		name     string
+		segments []Segment
+		want     []int32
+	}{
+		{"strip markup", []Segment{{Text: "a  "}, {Text: "<x>"}, {Text: "  b"}}, []int32{0, 4, 1}},
+		{"strip across literal", []Segment{{Text: "a "}, {Text: " ", Literal: true}, {Text: "<x>"}, {Text: "\u2003", Literal: true}, {Text: " b"}}, []int32{0, 4, 1}},
+		{"normalized strip", []Segment{{Text: "a  ", Literal: true}, {Text: "[e"}, {Text: "\u0301] "}, {Text: " b", Literal: true}}, []int32{0, 5, 1}},
+		{"literal on left", []Segment{{Text: "a", Literal: true}, {Text: "ab"}}, []int32{0, 0, 1}},
+		{"literal on right", []Segment{{Text: "ba"}, {Text: "b", Literal: true}}, []int32{1, 0, 1}},
+		{"literal inside token", []Segment{{Text: "a"}, {Text: "b", Literal: true}}, []int32{0, 1}},
+		{"literal inside normalized token", []Segment{{Text: "b"}, {Text: "a", Literal: true}}, []int32{1, 0}},
+		{"literal spelling", []Segment{{Text: " "}, {Text: "ab", Literal: true}, {Text: " "}}, []int32{2, 0, 1, 2}},
+		{"empty literal", []Segment{{Text: "a"}, {Literal: true}, {Text: "b"}}, []int32{3}},
+		{"given tokens", []Segment{{Text: "a "}, {Tokens: []int32{7}}, {Text: "<x>"}}, []int32{0, 2, 7, 4}},
+		{"empty token list", []Segment{{Text: "a"}, {Tokens: []int32{}}, {Text: "b"}}, []int32{0, 1}},
+		{"parallel", slices.Repeat([]Segment{{Text: "a "}, {Text: "<"}, {Text: "x>"}, {Text: " b", Literal: true}}, 1024), slices.Repeat([]int32{0, 4, 1}, 1024)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tok.EncodeSegments(tc.segments, false); !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestEncodeSegmentsNFC(t *testing.T) {
 	tok := loadTestTokenizer(t, miniLlamaBytes(t))
 	tok.normalizeNFC = true

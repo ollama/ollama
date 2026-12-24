@@ -15,8 +15,9 @@ const (
 )
 
 type encodeChunk struct {
-	text      string
-	isSpecial bool
+	text           string
+	isSpecial      bool
+	lstrip, rstrip bool // stripping may extend into an adjacent segment
 }
 
 func (t *Tokenizer) normalize(s string) string {
@@ -131,7 +132,7 @@ func (t *Tokenizer) forEachPart(input encodeInput, emit func(encodeChunk)) {
 	if input.segments == nil {
 		t.forEachAddedToken(input.text, input.literal, emitPart)
 	} else {
-		t.forEachSegmentPart(input.segments, emitPart)
+		t.splitSegments(input.segments, false, emitPart)
 	}
 }
 

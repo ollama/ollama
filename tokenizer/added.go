@@ -1,6 +1,7 @@
 package tokenizer
 
 import (
+	"cmp"
 	"iter"
 	"strings"
 	"unicode"
@@ -73,14 +74,19 @@ func (m *addedTokenMatcher) add(pattern, token string, options addedTokenOptions
 
 // AddedToken uses Unicode word characters, including join controls, on
 // either side of the match, even for a token that starts with punctuation.
-func wholeWord(s string, start, end int) bool {
-	left, _ := utf8.DecodeLastRuneInString(s[:start])
-	right, _ := utf8.DecodeRuneInString(s[end:])
+func wholeWord(before, after string) bool {
+	left, _ := utf8.DecodeLastRuneInString(before)
+	right, _ := utf8.DecodeRuneInString(after)
 	return (properties(left)|properties(right))&isWord == 0 &&
 		!unicode.Is(unicode.Join_Control, left) && !unicode.Is(unicode.Join_Control, right)
 }
 
 func (m *addedTokenMatcher) split(s string, literal bool) iter.Seq[encodeChunk] {
+	return m.splitBetween(s, "", "", literal)
+}
+
+// Only s can match a token. The adjacent text still counts for single_word.
+func (m *addedTokenMatcher) splitBetween(s, before, after string, preserveSpace bool) iter.Seq[encodeChunk] {
 	return func(yield func(encodeChunk) bool) {
 		i := 0
 		if len(m.starts) == 1 {
@@ -150,28 +156,28 @@ func (m *addedTokenMatcher) split(s string, literal bool) iter.Seq[encodeChunk] 
 			}
 			// Hugging Face applies single_word after choosing the longest
 			// match. A rejected match stays in the ordinary text.
-			if match.SingleWord && !wholeWord(s, i, end) {
+			if match.SingleWord && !wholeWord(cmp.Or(s[:i], before), cmp.Or(s[end:], after)) {
 				i = end
 				continue
 			}
-			// Only trim the gap between matches. EncodeLiteral keeps the
-			// original whitespace as well as the spelling of the marker.
+			// EncodeLiteral keeps whitespace. Segmented encoding trims
+			// the entire gap, which can span several segments.
 			if start < i {
 				gap := s[start:i]
 				if stripLeft {
 					gap = strings.TrimLeftFunc(gap, unicode.IsSpace)
 				}
-				if match.LStrip && !literal {
+				if match.LStrip && !preserveSpace {
 					gap = strings.TrimRightFunc(gap, unicode.IsSpace)
 				}
 				if gap != "" && !yield(encodeChunk{text: gap}) {
 					return
 				}
 			}
-			if !yield(encodeChunk{text: match.token, isSpecial: true}) {
+			if !yield(encodeChunk{text: match.token, isSpecial: true, lstrip: match.LStrip, rstrip: match.RStrip}) {
 				return
 			}
-			stripLeft = match.RStrip && !literal
+			stripLeft = match.RStrip && !preserveSpace
 			i, start = end, end
 		}
 		tail := s[start:]

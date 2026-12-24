@@ -2,9 +2,7 @@ package tokenizer
 
 import (
 	"strings"
-	"unicode/utf8"
-
-	"golang.org/x/text/unicode/norm"
+	"unicode"
 )
 
 // EncodeLiteral preserves added-token boundaries but uses ordinary BPE
@@ -42,50 +40,102 @@ func (t *Tokenizer) EncodeSegments(segments []Segment, addBOS bool) []int32 {
 	return append(ids, tail...)
 }
 
-// Only match added tokens inside markup. Join adjacent ordinary spans so
-// BPE can still merge across a boundary between markup and user content.
-func (t *Tokenizer) forEachSegmentPart(segments []Segment, emit func(encodeChunk)) {
-	var pending string
-	var joined strings.Builder
-	var recompose bool
-	flush := func() {
-		if joined.Len() != 0 {
-			pending = joined.String()
-			joined.Reset()
-			if recompose {
-				pending = normalizeNFC(pending)
-				recompose = false
-			}
-		}
-		if pending != "" {
-			emit(encodeChunk{text: pending})
-			pending = ""
-		}
+func joinSegmentText(segments []Segment) string {
+	if len(segments) == 1 {
+		return segments[0].Text
 	}
-	add := func(part encodeChunk) {
-		if part.isSpecial {
-			flush()
-			emit(part)
-		} else if pending == "" {
-			pending = part.text
-		} else {
-			// Two NFC strings can compose across their join. Recheck only
-			// joins that can interact, after matching markup separately.
-			if t.normalizeNFC && len(part.text) > 0 && part.text[0] >= utf8.RuneSelf && !norm.NFC.PropertiesString(part.text).BoundaryBefore() {
-				recompose = true
-			}
-			if joined.Len() == 0 {
-				joined.WriteString(pending)
-			}
-			joined.WriteString(part.text)
-		}
-	}
+	var b strings.Builder
+	n := 0
 	for _, seg := range segments {
-		if seg.Literal {
-			add(encodeChunk{text: t.normalize(seg.Text)})
+		n += len(seg.Text)
+	}
+	b.Grow(n)
+	for _, seg := range segments {
+		b.WriteString(seg.Text)
+	}
+	return b.String()
+}
+
+// Match across adjacent markup segments, even if an empty literal falls
+// inside the marker. A nonempty literal always ends the run.
+func cutSegmentRun(segments []Segment) (Segment, []Segment) {
+	run := segments[0]
+	i := 1
+	for i < len(segments) && (segments[i].Text == "" || segments[i].Literal == run.Literal) {
+		i++
+	}
+	run.Text = joinSegmentText(segments[:i])
+	return run, segments[i:]
+}
+
+// Keep literal spans out of both matchers. Each pass can strip whitespace
+// across segment boundaries, but must stop at the previous or next token.
+func (t *Tokenizer) splitSegments(segments []Segment, normalized bool, emit func(encodeChunk)) {
+	m := &t.specialTokenMatcher
+	if normalized {
+		m = &t.normalizedTokenMatcher
+	}
+
+	pending := make([]Segment, 0, 4)
+	flush := func(stripRight bool) {
+		for stripRight && len(pending) > 0 {
+			last := &pending[len(pending)-1]
+			last.Text = strings.TrimRightFunc(last.Text, unicode.IsSpace)
+			if last.Text != "" {
+				break
+			}
+			pending = pending[:len(pending)-1]
+		}
+		if len(pending) == 0 {
+			return
+		}
+		if !normalized && t.normalizedTokenMatcher.first != nil {
+			for i := range pending {
+				pending[i].Text = t.normalize(pending[i].Text)
+			}
+			t.splitSegments(pending, true, emit)
 		} else {
-			t.forEachAddedToken(seg.Text, false, add)
+			// Recompose across literal boundaries only after matching.
+			text := joinSegmentText(pending)
+			if !normalized || len(pending) > 1 {
+				text = t.normalize(text)
+			}
+			emit(encodeChunk{text: text})
+		}
+		pending = pending[:0]
+	}
+	stripLeft := false
+	add := func(seg Segment) {
+		if stripLeft {
+			seg.Text = strings.TrimLeftFunc(seg.Text, unicode.IsSpace)
+		}
+		if seg.Text != "" {
+			stripLeft = false
+			pending = append(pending, seg)
 		}
 	}
-	flush()
+	var before string
+	for len(segments) > 0 {
+		var run Segment
+		run, segments = cutSegmentRun(segments)
+		if run.Literal {
+			before = run.Text
+			add(run)
+			continue
+		}
+		var after string
+		if len(segments) > 0 {
+			after = segments[0].Text
+		}
+		for part := range m.splitBetween(run.Text, before, after, true) {
+			if !part.isSpecial {
+				add(Segment{Text: part.text})
+				continue
+			}
+			flush(part.lstrip)
+			emit(part)
+			stripLeft = part.rstrip
+		}
+	}
+	flush(false)
 }
