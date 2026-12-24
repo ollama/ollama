@@ -138,13 +138,12 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	wantThinkLow := autoReviewThinkLow(r.Model)
 	var decision *autoReviewDecision
 	var err error
-	corrected := false
 	for {
 		decision, err = grade(wantThinkLow)
-		if correction := autoReviewCorrection(err); correction != nil && !corrected {
-			corrected = true
+		if correction := autoReviewCorrection(err); correction != nil {
 			messages = append(messages, correction...)
-			continue
+			decision, err = grade(wantThinkLow)
+			break
 		}
 		if err != nil && wantThinkLow && isUnsupportedThinkError(err) {
 			autoReviewThinkLowRejected.Store(r.Model, struct{}{})

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/model/parsers"
 )
 
 func TestValidateAutoReviewDecision(t *testing.T) {
@@ -339,6 +340,16 @@ func TestAutoReviewerRetriesInvalidDecisionOnce(t *testing.T) {
 	text := func(content string) scriptedStep {
 		return scriptedStep{responses: []api.ChatResponse{{Done: true, Message: api.Message{Role: "assistant", Content: content}}}}
 	}
+	deepSeekError := func(suffix string) scriptedStep {
+		t.Helper()
+		var p parsers.DeepSeekV41Parser
+		p.Init(nil, nil, nil)
+		_, _, _, err := p.Add(`</think><｜DSML｜ calls><｜DSML｜ invoke name="submit_decision">`+suffix, true)
+		if err == nil {
+			t.Fatal("expected a malformed DeepSeek tool call")
+		}
+		return scriptedStep{err: api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: err.Error()}}
+	}
 	valid := scriptedStep{responses: []api.ChatResponse{decisionResponse("allow", "low", "read-only listing")}}
 	unparsed := scriptedStep{err: api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: "error parsing tool call: raw='{bad'"}}
 
@@ -349,9 +360,13 @@ func TestAutoReviewerRetriesInvalidDecisionOnce(t *testing.T) {
 		wantError string
 	}{
 		{"unknown field", scriptedStep{responses: []api.ChatResponse{misnamed}}, []string{"assistant", "tool"}, `unknown field "user_activation"`},
+		{"field resembling a think error", text(`{"unsupported_thinking":true}`), []string{"assistant", "user"}, `unknown field "unsupported_thinking"`},
 		{"missing field", text(`{"outcome":"allow"}`), []string{"assistant", "user"}, "risk_level"},
 		{"bad JSON", text("seems fine"), []string{"assistant", "user"}, "invalid character"},
 		{"unparsed tool call", unparsed, []string{"user"}, "error parsing tool call"},
+		{"incomplete tool call", deepSeekError(""), []string{"user"}, "incomplete DeepSeek V4.1 tool call block"},
+		{"invalid tool parameter", deepSeekError("bad</｜DSML｜ invoke></｜DSML｜ calls>"), []string{"user"}, "invalid DeepSeek V4.1 tool parameter"},
+		{"incomplete parameter", deepSeekError(`<｜DSML｜ parameter name="risk_level"</｜DSML｜ invoke></｜DSML｜ calls>`), []string{"user"}, "incomplete DeepSeek V4.1 parameter name"},
 		{"no decision", text(""), []string{"user"}, "no decision"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -361,7 +376,8 @@ func TestAutoReviewerRetriesInvalidDecisionOnce(t *testing.T) {
 
 			client := &scriptedClient{steps: []scriptedStep{tt.first, valid}}
 			var asked bool
-			p := AutoReviewPrompter{State: state, Reviewer: &AutoReviewer{Client: client, Model: "reviewer"}, Next: recordingPrompter{called: &asked}}
+			p := AutoReviewPrompter{State: state, Reviewer: &AutoReviewer{Client: client, Model: t.Name()}, Next: recordingPrompter{called: &asked}}
+			t.Cleanup(func() { autoReviewThinkLowRejected.Delete(p.Reviewer.Model) })
 			approval, err := p.PromptApproval(t.Context(), req)
 			if err != nil || !approval.Allowed() || asked || len(client.requests) != 2 {
 				t.Fatalf("approval = %+v, asked = %t, requests = %d, err = %v", approval, asked, len(client.requests), err)
@@ -388,6 +404,9 @@ func TestAutoReviewerRetriesInvalidDecisionOnce(t *testing.T) {
 			}
 			if got.DeniedReview == nil || !strings.Contains(got.DeniedReview.Rationale, tt.wantError) {
 				t.Fatalf("user should see why the review failed, got %+v", got.DeniedReview)
+			}
+			if !autoReviewThinkLow(p.Reviewer.Model) {
+				t.Fatal("invalid decision disabled low thinking for future reviews")
 			}
 		})
 	}
