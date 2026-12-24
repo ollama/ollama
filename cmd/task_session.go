@@ -569,13 +569,9 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 	if t.enabled() {
 		opts.AutoVerify = t.autoVerify
 		s.Tools = &agent.Registry{}
-		if t.conversation.files == nil {
-			t.conversation.files = make(tools.FileVersions)
+		for _, tool := range []agent.Tool{&tools.Read{Outputs: &t.outputs}, &tools.Edit{}, &tools.Write{}, &tools.Bash{Outputs: &t.outputs}} {
+			s.Tools.Register(tool)
 		}
-		s.Tools.Register(&tools.Read{Outputs: &t.outputs, Versions: t.conversation.files})
-		s.Tools.Register(&tools.Edit{Versions: t.conversation.files})
-		s.Tools.Register(&tools.Write{Versions: t.conversation.files})
-		s.Tools.Register(&tools.Bash{Outputs: &t.outputs})
 		if t.web && t.cloudEnabled {
 			s.Tools.Register(&tools.WebSearch{Client: t.client})
 			s.Tools.Register(&tools.WebFetch{Client: t.client})

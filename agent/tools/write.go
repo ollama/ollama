@@ -13,12 +13,12 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-type Write struct{ Versions FileVersions }
+type Write struct{}
 
 func (*Write) Name() string { return "write" }
 
 func (*Write) Description() string {
-	return "Create or replace a text file in the working directory. Read existing files first. Supply the complete content. Prefer edit for small changes."
+	return "Create or replace a text file in the working directory. Supply the complete content. Prefer edit for small changes."
 }
 
 func (w *Write) Schema() api.ToolFunction {
@@ -63,11 +63,7 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		}
 	case err != nil:
 		return result, err
-	}
-	if err := w.Versions.check(root, rel, info); err != nil {
-		return result, err
-	}
-	if info != nil && !sensitivePath(rel) && info.Size() <= editDiffMaxBytes && len(content) <= editDiffMaxBytes {
+	case !sensitivePath(rel) && info.Size() <= editDiffMaxBytes && len(content) <= editDiffMaxBytes:
 		file, err := root.Open(rel)
 		if err != nil {
 			return result, err
@@ -81,7 +77,7 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 			diff = editUnifiedDiff(rel, string(original), content)
 		}
 	}
-	if err := w.Versions.writeAtomic(root, rel, []byte(content), info); err != nil {
+	if err := writeRootFileAtomic(root, rel, []byte(content), info); err != nil {
 		return result, err
 	}
 	result.Content = fmt.Sprintf("Wrote %d bytes to %s", len(content), rel)
