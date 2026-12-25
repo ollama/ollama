@@ -288,6 +288,15 @@ func (s *Session) allows(scope string) bool {
 	return s.ApprovalState.Allows(scope)
 }
 
+func (s *Session) effectiveApprovalMode(ctx context.Context) ApprovalMode {
+	if p, ok := s.ApprovalPrompter.(interface {
+		EffectiveMode(ctx context.Context) ApprovalMode
+	}); ok {
+		return p.EffectiveMode(ctx)
+	}
+	return s.ApprovalState.Mode()
+}
+
 func (s *Session) authorizeToolCalls(ctx context.Context, req ApprovalRequest) (Approval, error) {
 	if s == nil || len(req.Calls) == 0 || (s.ApprovalState != nil && s.ApprovalState.AllGranted()) {
 		return Approval{Decision: ApproveOnce}, nil

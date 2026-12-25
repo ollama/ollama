@@ -117,6 +117,39 @@ func TestTaskAskProjectFiles(t *testing.T) {
 	}
 }
 
+func TestTaskAutoProjectEdits(t *testing.T) {
+	const threshold = 128 * 1024
+	for _, tc := range []struct{ allocation, prompts int }{{threshold - 1, 0}, {threshold, 1}} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/ps" {
+				http.Error(w, "reviewer unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			json.NewEncoder(w).Encode(api.ProcessResponse{Models: []api.ProcessModelResponse{{Name: "writer:latest", ContextLength: tc.allocation}}})
+		}))
+		base, _ := url.Parse(server.URL)
+		s := taskSession{client: api.NewClient(base, server.Client()), dir: t.TempDir(), opts: runOptions{Model: "writer"}, info: &api.ShowResponse{
+			Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+		}}
+		s.setMode("auto")
+		core, opts := s.core()
+		opts.NewMessages = []api.Message{{Role: "user", Content: "write a note"}}
+		write := api.ToolCall{ID: "write", Function: api.ToolCallFunction{Name: "write"}}
+		write.Function.Arguments.Set("path", "note.txt")
+		write.Function.Arguments.Set("content", "text")
+		human := &taskApprovalPrompt{decision: agent.ApproveOnce}
+		core.Client, core.ApprovalPrompter = taskToolBatch{write}, taskApproval{session: &s, next: human}
+		_, err := core.Run(t.Context(), opts)
+		server.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(s.dir, "note.txt")); err != nil || len(human.requests) != tc.prompts {
+			t.Errorf("allocation %d: %d prompts, want %d, %v", tc.allocation, len(human.requests), tc.prompts, err)
+		}
+	}
+}
+
 func TestProjectSkillTrust(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)

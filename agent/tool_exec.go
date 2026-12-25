@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/ollama/ollama/api"
 )
@@ -142,6 +143,7 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 	if approvalReq.Task == "" {
 		approvalReq.Task = latestUserMessageContent(messages)
 	}
+	mode := sync.OnceValue(func() ApprovalMode { return s.effectiveApprovalMode(ctx) })
 	for i, call := range calls {
 		plan := s.planToolCall(call, workingDir)
 		plans = append(plans, plan)
@@ -149,7 +151,7 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 		if wasDenied || plan.tool == nil || !plan.tool.RequiresApproval(plan.args, workingDir) {
 			continue
 		}
-		if editor, ok := plan.tool.(projectEditor); ok && s.ApprovalState.Mode() == ApprovalModeReview && editor.IsProjectEdit(plan.args, workingDir) {
+		if editor, ok := plan.tool.(projectEditor); ok && editor.IsProjectEdit(plan.args, workingDir) && mode() == ApprovalModeReview {
 			plans[i].projectEdit = editor
 			continue
 		}
