@@ -66,6 +66,13 @@ export default function App() {
   const panel = useStore((s) => !!s.panel && !!begun(s));
   const wide = useStore((s) => s.wide) && panel;
   useWindowKeys();
+  // What the window opens with is just there: what would slide or fade into
+  // place is in it already.
+  const opened = useStore((s) => !!s.open);
+  useLayoutEffect(() => {
+    for (const a of document.getAnimations())
+      if (a.effect?.getComputedTiming().endTime !== Infinity) a.finish();
+  }, [opened]);
   // On Windows the title bar is the window's own, so it's told to go black.
   useEffect(() => {
     if (windows) call("window.view", { incognito }).catch(() => {});
@@ -107,7 +114,7 @@ export default function App() {
         <Activity mode={page === "chat" ? "visible" : "hidden"}>
           <section
             onAnimationEnd={settle}
-            className="relative flex min-w-0 flex-1"
+            className={`relative flex min-w-0 flex-1 ${opened ? "" : "invisible"}`}
           >
             {/* With no room for both, the panel is in the chat's place. */}
             <div

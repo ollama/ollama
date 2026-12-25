@@ -34,6 +34,11 @@ import {
 import type { Attached, Outgoing, Queued } from "./types";
 import { FileTile, Icon, isCloud, modelName } from "./ui";
 
+// drafts are what's typed in each chat and not sent, while another's open. They
+// go when the app quits, and an incognito chat's when it does.
+type Draft = { text: string; files: Outgoing[] };
+const drafts = new Map<string, Draft>();
+
 // focusComposer puts the cursor in the message box.
 export function focusComposer() {
   document.getElementById("composer")?.focus();
@@ -71,6 +76,21 @@ export function Composer({
   const draft = useStore((s) => s.draft);
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Outgoing[]>([]);
+  const chat = open?.chat.id ?? "";
+  const typing = useRef({ text, files, incognito: false });
+  typing.current = { text, files, incognito: !!open?.chat.incognito };
+  useLayoutEffect(() => {
+    const was = drafts.get(chat);
+    setText(was?.text ?? "");
+    setFiles(was?.files ?? []);
+    const { incognito } = typing.current;
+    return () => {
+      const { text, files } = typing.current;
+      if (!incognito && (text || files.length))
+        drafts.set(chat, { text, files });
+      else drafts.delete(chat);
+    };
+  }, [chat]);
   const canAdd = useStore((s) => s.app?.host.files);
   const works = useStore(agentMode);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -138,12 +158,21 @@ export function Composer({
   // ahead of what's typed since.
   useEffect(() => {
     if (!draft) return;
-    setText((now) =>
-      blank() || !now.trim() ? draft.text : `${draft.text}\n\n${now}`,
-    );
-    if (draft.files?.length) add(draft.files);
+    const { text, files = [] } = draft;
+    const before = (now: string) => (now.trim() ? `${text}\n\n${now}` : text);
+    if (draft.chat && draft.chat !== chat) {
+      // It's for when that chat is open again.
+      const was = drafts.get(draft.chat) ?? { text: "", files: [] };
+      drafts.set(draft.chat, {
+        text: before(was.text),
+        files: [...files, ...was.files],
+      });
+    } else {
+      setText((now) => (blank() ? text : before(now)));
+      if (files.length) add(files);
+      box.current?.focus();
+    }
     takeDraft();
-    box.current?.focus();
   }, [draft]);
 
   const { id, folder } = open?.chat ?? {};
@@ -153,10 +182,10 @@ export function Composer({
 
   // The model starts loading as the person starts to type, so its reply
   // comes sooner.
-  const typing = text !== "";
+  const begun = text !== "";
   useEffect(() => {
-    if (typing) call("model.warm").catch(() => {});
-  }, [typing]);
+    if (begun) call("model.warm").catch(() => {});
+  }, [begun]);
 
   useLayoutEffect(() => {
     const el = box.current;
@@ -340,7 +369,12 @@ export function Composer({
           <ModelMenu />
           <ContextMenu />
         </div>
-        {centered && <Newer under />}
+        {/* It comes a moment later, so it takes no room. */}
+        {centered && (
+          <div className="flex h-0 w-full items-start justify-center">
+            <Newer under />
+          </div>
+        )}
         {outro}
       </form>
     </>

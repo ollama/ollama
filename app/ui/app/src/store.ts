@@ -82,8 +82,8 @@ export type State = {
     // download says it waits for its model to download.
     download?: boolean;
   } | null;
-  // draft is a message to put back in the message box.
-  draft: { text: string; files?: Outgoing[] } | null;
+  // draft is a message to put back in a chat's message box.
+  draft: { chat?: string; text: string; files?: Outgoing[] } | null;
   // editing is the block of the message being changed, if one is.
   editing: string | null;
   // panel is what the panel beside a chat shows, or null while it's away,
@@ -105,6 +105,7 @@ const environmentKey = "environment-open";
 export const sidebarSize = { usual: 256, min: 240, max: 400 };
 const seenKey = "seen";
 const thinkingKey = "thinking";
+const accountKey = "account";
 const seenBefore = localStorage.getItem(seenKey);
 
 let state: State = {
@@ -456,11 +457,23 @@ export async function refreshState() {
   set({ app: await call<AppState>("app.state") });
 }
 
+// lastAccount is who was signed in when the app last asked, to show until it
+// hears.
+export const lastAccount = JSON.parse(
+  localStorage.getItem(accountKey) || "null",
+) as Account | null;
+
 // refreshAccount looks again at who's signed in. Signing in happens in the
 // browser, so the app looks again when its window comes back.
 export async function refreshAccount() {
   try {
-    set({ account: await call<Account>("account"), asked: true });
+    const account = await call<Account>("account");
+    set({ account, asked: true });
+    const { signedIn, name, plan, avatar } = account;
+    localStorage.setItem(
+      accountKey,
+      JSON.stringify({ signedIn, name, plan, avatar }),
+    );
   } catch {
     // The account stays as it was last seen.
     set({ asked: true });
@@ -1028,9 +1041,9 @@ export function blank({ open, ask }: State = state): boolean {
   return !!open && !open.blocks.length && ask?.chat !== open.chat.id;
 }
 
-// draft puts text in the message box.
+// draft puts text in the message box of the chat that's open.
 export function draft(text: string, files?: Outgoing[]) {
-  set({ draft: { text, files } });
+  set({ draft: { chat: state.open?.chat.id, text, files } });
 }
 
 export function toggleSidebar() {

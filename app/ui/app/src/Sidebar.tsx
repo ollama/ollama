@@ -16,6 +16,7 @@ import { useStretch } from "./motion";
 import { openFind } from "./Find";
 import {
   get,
+  lastAccount,
   listed,
   openChat,
   saidIn,
@@ -72,6 +73,7 @@ export function Sidebar() {
       ? s.open.chat.id
       : undefined,
   );
+  const opened = useStore((s) => !!s.open);
   const pins = some.filter((c) => c.pinned).length;
   useListMotion(list, searched.current !== search);
   useStretch(selection, () =>
@@ -134,7 +136,8 @@ export function Sidebar() {
       <div
         ref={list}
         onScroll={edges}
-        className="min-h-0 flex-1 overflow-y-auto border-y border-transparent transition-[border-color] duration-150 [scrollbar-gutter:stable] data-above:border-t-line2 data-below:border-b-line2"
+        // The list and the new chat in it come at once.
+        className={`${opened ? "" : "invisible"} min-h-0 flex-1 overflow-y-auto border-y border-transparent transition-[border-color] duration-150 [scrollbar-gutter:stable] data-above:border-t-line2 data-below:border-b-line2`}
       >
         <div className="relative flex min-h-[calc(100%+1px)] flex-col gap-px pt-2 pb-2 pl-2.5">
           <div
@@ -201,9 +204,9 @@ export function Sidebar() {
 // initial, their name and their plan while they're signed in to ollama.com, and
 // their name on this computer while they aren't. It opens a menu of Settings,
 // Models and Apps, under Sign in if they can. Until the app has heard who's
-// signed in, it shows as if someone is, so it doesn't flicker.
+// signed in, it shows as it did last, so it doesn't flicker.
 function Account({ active }: { active: boolean }) {
-  const account = useStore((s) => s.account);
+  const account = useStore((s) => s.account) ?? lastAccount;
   const user = useStore((s) => s.app?.user);
   const [open, setOpen] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
@@ -536,11 +539,10 @@ function useHeld() {
   return held;
 }
 
-// useListMotion moves the rows as the list changes, as a Mac's lists do: the
-// first to show rise in one after another, a new chat springs in where it
-// lands, and a row that moves, as a chat that changes goes to the top or the
-// rows under a deleted one close up, slides to its new place. Rows don't move
-// while the list is searched, or with Reduce Motion on.
+// useListMotion moves the rows as the list changes, as a Mac's lists do: a new
+// chat springs in where it lands, and a row that moves, as a chat that changes
+// goes to the top or the rows under a deleted one close up, slides to its new
+// place. Rows don't move while the list is searched, or with Reduce Motion on.
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 function useListMotion(list: RefObject<HTMLElement | null>, quiet: boolean) {
@@ -553,27 +555,14 @@ function useListMotion(list: RefObject<HTMLElement | null>, quiet: boolean) {
     const now = new Map(rows.map((r) => [r.dataset.row!, r.offsetTop]));
     const was = tops.current;
     tops.current = now;
-    if (quiet || reduceMotion.matches) return;
+    if (!was || quiet || reduceMotion.matches) return;
     const style = getComputedStyle(el);
     const pane = style.getPropertyValue("--ease-pane") || "ease-out";
     const arrive = style.getPropertyValue("--ease-arrive") || "ease-out";
-    rows.forEach((row, i) => {
+    rows.forEach((row) => {
       const id = row.dataset.row!;
-      const before = was?.get(id);
-      if (!was) {
-        row.animate(
-          [
-            { opacity: 0, transform: "translateY(6px)" },
-            { opacity: 1, transform: "none" },
-          ],
-          {
-            duration: 220,
-            delay: Math.min(i, 14) * 12,
-            easing: "ease-out",
-            fill: "backwards",
-          },
-        );
-      } else if (before === undefined) {
+      const before = was.get(id);
+      if (before === undefined) {
         row.animate(
           [
             { opacity: 0, transform: "scale(0.96)" },
