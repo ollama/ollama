@@ -125,7 +125,11 @@ export default function Chat({ chatId }: { chatId: string }) {
   const handleChatFormSubmit = (
     message: string,
     options: {
-      attachments?: Array<{ filename: string; data: Uint8Array }>;
+      attachments?: Array<{
+        filename: string;
+        data: Uint8Array;
+        index?: number;
+      }>;
       index?: number;
       webSearch?: boolean;
       fileTools?: boolean;
@@ -142,6 +146,7 @@ export default function Chat({ chatId }: { chatId: string }) {
     const allAttachments = (options.attachments || []).map((att) => ({
       filename: att.filename,
       data: att.data.length === 0 ? new Uint8Array(0) : att.data,
+      index: att.index,
     }));
 
     sendMessageMutation.mutate({

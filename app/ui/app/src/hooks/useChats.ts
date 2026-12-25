@@ -244,7 +244,11 @@ export const useSendMessage = (chatId: string) => {
       onChatEvent,
     }: {
       message: string;
-      attachments?: Array<{ filename: string; data: Uint8Array }>;
+      attachments?: Array<{
+        filename: string;
+        data: Uint8Array;
+        index?: number;
+      }>;
       index?: number;
       webSearch?: boolean;
       fileTools?: boolean;

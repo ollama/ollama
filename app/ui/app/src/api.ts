@@ -342,7 +342,11 @@ export async function* sendMessage(
   chatId: string,
   message: string,
   model: Model,
-  attachments?: Array<{ filename: string; data: Uint8Array }>,
+  attachments?: Array<{
+    filename: string;
+    data: Uint8Array;
+    index?: number;
+  }>,
   signal?: AbortSignal,
   index?: number,
   webSearch?: boolean,
@@ -354,6 +358,7 @@ export async function* sendMessage(
   const serializedAttachments = attachments?.map((att) => ({
     filename: att.filename,
     data: uint8ArrayToBase64(att.data),
+    ...(att.index !== undefined ? { index: att.index } : {}),
   }));
 
   // Send think parameter when it's explicitly set (true, false, or a non-empty string).
