@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/middleware"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/openai"
 	ollamatemplate "github.com/ollama/ollama/template"
@@ -3110,5 +3112,81 @@ func TestGenerateWithInheritedAdapter(t *testing.T) {
 	w = createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "derived", Prompt: "hi", Stream: new(false)})
 	if w.Code != http.StatusOK {
 		t.Fatalf("generate: %d %s", w.Code, w.Body)
+	}
+}
+
+// Clients may send parallel tool results in any order. Whichever API they use,
+// the model must see them in the order of the calls.
+func TestChatEndpointsToolResultOrder(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+
+	mock := mockRunner{
+		CompletionResponse: llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonStop},
+		ChatResponse:       llm.ChatResponse{Done: true, DoneReason: llm.DoneReasonStop},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createMinimalGGUFModel(t, s, "rendered", nil, "{{ range .Messages }}{{ .Role }}: {{ .Content }}\n{{ end }}", nil)
+	createMinimalGGUFModel(t, s, "native", gguftest.KV{"tokenizer.chat_template": "{{ messages }}"}, "", nil)
+
+	router := gin.New()
+	router.POST("/api/chat", s.ChatHandler)
+	router.POST("/v1/chat/completions", middleware.ChatMiddleware(lookupThinking), s.ChatHandler)
+	router.POST("/v1/responses", middleware.ResponsesMiddleware(lookupThinking), s.ChatHandler)
+	router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)
+
+	for _, tt := range []struct {
+		path, body string
+	}{
+		{"/api/chat", `{"model":%q,"stream":false,"messages":[
+			{"role":"user","content":"Weather?"},
+			{"role":"assistant","tool_calls":[
+				{"id":"a","function":{"name":"get_weather","arguments":{"city":"Tokyo"}}},
+				{"id":"b","function":{"name":"get_weather","arguments":{"city":"Toronto"}}}]},
+			{"role":"tool","tool_call_id":"b","content":"rain"},
+			{"role":"tool","tool_call_id":"a","content":"sunny"}]}`},
+		{"/v1/chat/completions", `{"model":%q,"messages":[
+			{"role":"user","content":"Weather?"},
+			{"role":"assistant","tool_calls":[
+				{"id":"a","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"}},
+				{"id":"b","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Toronto\"}"}}]},
+			{"role":"tool","tool_call_id":"b","content":"rain"},
+			{"role":"tool","tool_call_id":"a","content":"sunny"}]}`},
+		{"/v1/responses", `{"model":%q,"input":[
+			{"role":"user","content":"Weather?"},
+			{"type":"function_call","call_id":"a","name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"},
+			{"type":"function_call","call_id":"b","name":"get_weather","arguments":"{\"city\":\"Toronto\"}"},
+			{"type":"function_call_output","call_id":"b","output":"rain"},
+			{"type":"function_call_output","call_id":"a","output":"sunny"}]}`},
+		{"/v1/messages", `{"model":%q,"max_tokens":16,"messages":[
+			{"role":"user","content":"Weather?"},
+			{"role":"assistant","content":[
+				{"type":"tool_use","id":"a","name":"get_weather","input":{"city":"Tokyo"}},
+				{"type":"tool_use","id":"b","name":"get_weather","input":{"city":"Toronto"}}]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"b","content":"rain"},
+				{"type":"tool_result","tool_use_id":"a","content":"sunny"}]}]}`},
+	} {
+		for _, name := range []string{"rendered", "native"} {
+			t.Run(name+tt.path, func(t *testing.T) {
+				mock.CompletionRequest, mock.ChatRequest = llm.CompletionRequest{}, llm.ChatRequest{}
+				w := NewRecorder()
+				router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(fmt.Sprintf(tt.body, name))))
+				if w.Code != http.StatusOK {
+					t.Fatalf("status %d: %s", w.Code, w.Body.String())
+				}
+
+				got := mock.CompletionRequest.Prompt
+				if name == "native" {
+					for _, msg := range mock.ChatRequest.Messages {
+						got += msg.Role + ": " + msg.Content + "\n"
+					}
+				}
+				if want := "tool: sunny\ntool: rain\n"; !strings.HasSuffix(got, want) {
+					t.Errorf("prompt = %q, want suffix %q", got, want)
+				}
+			})
+		}
 	}
 }
