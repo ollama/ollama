@@ -327,6 +327,22 @@ func cleanupOldDownloads(stageDir string) {
 	}
 }
 
+// cleanupPartialDownloads removes downloads left behind when the app was killed
+// before they finished. No download may be running.
+func cleanupPartialDownloads(stageDir string) {
+	files, err := filepath.Glob(filepath.Join(stageDir, "*", "*.partial"))
+	if err != nil {
+		slog.Warn("failed to look up partial update downloads", "error", err)
+		return
+	}
+	for _, file := range files {
+		slog.Debug("removing partial update download", "file", file)
+		if err := os.Remove(file); err != nil {
+			slog.Warn("failed to remove partial update download", "error", err)
+		}
+	}
+}
+
 type Updater struct {
 	Store              *store.Store
 	cancelDownload     context.CancelFunc
@@ -366,6 +382,7 @@ func (u *Updater) startBackgroundUpdaterChecker(ctx context.Context, cb func(str
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		cleanupPartialDownloads(UpdateStageDir)
 		// Don't blast an update message immediately after startup
 		initialDelay := time.NewTimer(UpdateCheckInitialDelay)
 		defer initialDelay.Stop()
