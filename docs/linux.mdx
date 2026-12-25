@@ -10,6 +10,14 @@ To install Ollama, run the following command:
 curl -fsSL https://ollama.com/install.sh | sh
 ```
 
+The script starts Ollama and enables it at boot. To install the systemd service without enabling or starting it, set `OLLAMA_NO_START`:
+
+```shell
+curl -fsSL https://ollama.com/install.sh | OLLAMA_NO_START=1 sh
+```
+
+Set it each time you run the script, including when updating. Otherwise, the script enables and starts the service.
+
 ## Manual install
 
 <Note>

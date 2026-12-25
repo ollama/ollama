@@ -193,7 +193,9 @@ if [ -f /etc/nv_tegra_release ] ; then
 fi
 
 install_success() {
-    status 'The Ollama API is now available at 127.0.0.1:11434.'
+    if [ -z "${OLLAMA_NO_START:-}" ]; then
+        status 'The Ollama API is now available at 127.0.0.1:11434.'
+    fi
     status 'Install complete. Run "ollama" from the command line.'
 }
 trap install_success EXIT
@@ -237,11 +239,19 @@ EOF
     SYSTEMCTL_RUNNING="$(systemctl is-system-running || true)"
     case $SYSTEMCTL_RUNNING in
         running|degraded)
-            status "Enabling and starting ollama service..."
             $SUDO systemctl daemon-reload
-            $SUDO systemctl enable ollama
+            if [ -n "${OLLAMA_NO_START:-}" ]; then
+                status "OLLAMA_NO_START is set, not enabling ollama service or starting it if stopped."
+                status 'To start it now and at boot, run "sudo systemctl enable --now ollama".'
 
-            start_service() { $SUDO systemctl restart ollama; }
+                # Only restarts a service that is already running, so upgrades use the new binary
+                start_service() { $SUDO systemctl try-restart ollama; }
+            else
+                status "Enabling and starting ollama service..."
+                $SUDO systemctl enable ollama
+
+                start_service() { $SUDO systemctl restart ollama; }
+            fi
             trap start_service EXIT
             ;;
         *)
