@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -128,6 +129,10 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 		case glm46EventRawToolCall:
 			toolCall, err := parseGLM46ToolCall(event, p.tools, p.preserveHistory)
 			if err != nil {
+				if errors.Is(err, errUndeclaredGLMTool) {
+					contentSb.WriteString(glm46ToolOpenTag + event.raw + glm46ToolCloseTag)
+					continue
+				}
 				slog.Warn("glm-4.6 tool call parsing failed", "error", err)
 				return "", "", nil, err
 			}
@@ -625,6 +630,8 @@ func repairGLM46XML(s string) string {
 	return result.String()
 }
 
+var errUndeclaredGLMTool = errors.New("undeclared GLM tool call")
+
 func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHistory bool) (api.ToolCall, error) {
 	// Escape any unescaped entities in text content
 	// We need to escape text between tags, but not the tags themselves
@@ -664,6 +671,9 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHis
 			matchedTool = &tools[i]
 			break
 		}
+	}
+	if len(tools) > 0 && matchedTool == nil {
+		return api.ToolCall{}, fmt.Errorf("%w: %q", errUndeclaredGLMTool, functionName)
 	}
 
 	// Build arguments map by pairing keys and values
