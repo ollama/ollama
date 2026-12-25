@@ -6,10 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/types/model"
@@ -23,6 +27,122 @@ type taskApprovalPrompt struct {
 func (p *taskApprovalPrompt) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
 	p.requests = append(p.requests, req)
 	return agent.Approval{Decision: p.decision}, nil
+}
+
+type taskToolBatch []api.ToolCall
+
+func (calls taskToolBatch) Chat(_ context.Context, req *api.ChatRequest, send api.ChatResponseFunc) error {
+	reply := api.Message{Role: "assistant"}
+	if req.Messages[len(req.Messages)-1].Role == "tool" {
+		reply.Content = "done"
+	} else {
+		reply.ToolCalls = calls
+	}
+	return send(api.ChatResponse{Message: reply, Done: true})
+}
+
+func TestTaskAskProjectFiles(t *testing.T) {
+	s := taskSession{dir: t.TempDir(), opts: runOptions{Model: "writer"}, info: &api.ShowResponse{
+		Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+	}}
+	core, opts := s.core()
+	opts.NewMessages = []api.Message{{Role: "user", Content: "update note"}}
+	call := func(name, key, value string) api.ToolCall {
+		c := api.ToolCall{ID: name + " " + value, Function: api.ToolCallFunction{Name: name}}
+		c.Function.Arguments.Set(key, value)
+		return c
+	}
+	write := call("write", "path", "docs/note.txt")
+	write.Function.Arguments.Set("content", "original")
+	edit := call("edit", "path", "docs/note.txt")
+	edit.Function.Arguments.Set("edits", []any{map[string]any{"old_text": "original", "new_text": "edited"}})
+
+	// Explicit Ask can finish ordinary file changes even without a terminal.
+	s.setMode("ask")
+	core.Client, core.ApprovalPrompter = taskToolBatch{write, edit}, taskApproval{session: &s}
+	if _, err := core.Run(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.dir, "docs/note.txt")); err != nil || string(got) != "edited" {
+		t.Fatalf("project edit = %q, %v", got, err)
+	}
+
+	shell := (&tools.Bash{}).Name()
+	secret := call("write", "path", ".env")
+	search := call(shell, "command", "git grep edited")
+	core.Client = taskToolBatch{write, edit, secret, search}
+	for _, tc := range []struct {
+		mode string
+		want []string
+	}{
+		{"auto", []string{write.ID, edit.ID, secret.ID, search.ID}},
+		{"ask", []string{secret.ID, search.ID}},
+	} {
+		s.setMode(tc.mode)
+		human := &taskApprovalPrompt{decision: agent.Deny}
+		core.ApprovalPrompter = human
+		if result, err := core.Run(t.Context(), opts); err != nil || result.Status != agent.RunStatusDenied {
+			t.Fatalf("%s: expected denied batch, got %v, %v", tc.mode, result, err)
+		}
+		var got []string
+		for _, req := range human.requests {
+			for _, c := range req.Calls {
+				got = append(got, c.ToolCallID)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s prompted for %v, want %v", tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestProjectSkillTrust(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	other := filepath.Join(project, "other")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("OLLAMA_SKILLS", filepath.Join(home, ".ollama", "skills"))
+	skill := func(dir, root, description string) {
+		t.Helper()
+		path := filepath.Join(dir, root, "skills", "review")
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		content := "---\nname: review\ndescription: " + description + "\n---\nReview changes."
+		if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(dir string, human agent.ApprovalPrompter, want string) {
+		t.Helper()
+		s := taskSession{dir: dir, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+		s.loadSkills()
+		if err := s.confirmProjectSkills(t.Context(), human); err != nil {
+			t.Fatal(err)
+		}
+		_, opts := s.core()
+		if got, err := s.skills.Load("review"); err != nil || got.Description != want || !strings.Contains(opts.SystemPrompt, want) {
+			t.Fatalf("%s: got %q, %v, want %q in catalog and prompt", dir, got.Description, err, want)
+		}
+	}
+
+	human := &taskApprovalPrompt{decision: agent.ApproveOnce}
+	skill(home, ".ollama", "Personal review")
+	check(home, human, "Personal review")
+	check(project, human, "Personal review")
+	skill(project, ".agents", "Project review")
+	check(project, nil, "Personal review")
+	check(project, human, "Project review")
+	check(project, nil, "Project review")
+
+	human.decision = agent.DenyAndContinue
+	skill(other, ".ollama", "Other review")
+	check(other, human, "Personal review")
+	check(other, human, "Personal review")
+	check(project, human, "Project review")
+	if len(human.requests) != 2 || !human.requests[0].ProjectSkillTrust || !human.requests[1].ProjectSkillTrust {
+		t.Fatalf("expected one question per project with skills, got %+v", human.requests)
+	}
 }
 
 func TestHomeConfirmationRejectsToolGrant(t *testing.T) {

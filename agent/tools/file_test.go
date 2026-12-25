@@ -630,9 +630,12 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("text"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		ask := tool.RequiresApproval(map[string]any{"path": name}, dir)
-		if ask != (name != "README.md") {
-			t.Errorf("%q prompted = %t", name, ask)
+		args := map[string]any{"path": name}
+		if tool.RequiresApproval(args, dir) != (name != "README.md") {
+			t.Errorf("unexpected read policy for %q", name)
+		}
+		if (&Edit{}).IsProjectEdit(args, dir) != (name == "README.md") {
+			t.Errorf("unexpected edit policy for %q", name)
 		}
 	}
 	outside := filepath.Join(t.TempDir(), "README.md")
@@ -642,6 +645,16 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 	for _, path := range []string{"", "missing", outside} {
 		if !tool.RequiresApproval(map[string]any{"path": path}, dir) {
 			t.Errorf("read %q bypassed approval", path)
+		}
+	}
+
+	protected := []string{outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md"}
+	if err := os.Symlink(".", filepath.Join(dir, "alias")); err == nil {
+		protected = append(protected, "alias/new.txt")
+	}
+	for _, name := range protected {
+		if (&Write{}).IsProjectEdit(map[string]any{"path": name}, dir) {
+			t.Errorf("expected approval for %q", name)
 		}
 	}
 }

@@ -223,7 +223,53 @@ func sniffImageKind(file *os.File) (string, error) {
 	return readImageKinds[http.DetectContentType(buf[:n])], nil
 }
 
-type Edit struct{}
+// projectEdit keeps the normal review policy unless Ask can verify that the
+// entire path is an ordinary file in the project, including for new files.
+type projectEdit struct{}
+
+func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
+
+func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
+	path, _ := args["path"].(string)
+	rel, err := cleanRelativePath(path)
+	if err != nil || !filepath.IsLocal(rel) || strings.EqualFold(filepath.Base(rel), "AGENTS.md") {
+		return false
+	}
+	root, err := openWorkingRoot(workingDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	if sensitivePath(filepath.Join(root.Name(), rel)) {
+		return false
+	}
+
+	// Check existing components without following links. A write can create
+	// missing directories, so check the names of the entire suffix too.
+	var current string
+	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if strings.HasPrefix(part, ".") {
+			return false
+		}
+		current = filepath.Join(current, part)
+		info, err := root.Lstat(current)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if current == rel {
+			return info.Mode().IsRegular()
+		}
+		if !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+type Edit struct{ projectEdit }
 
 func (e *Edit) Name() string {
 	return "edit"
@@ -271,10 +317,6 @@ func (e *Edit) Schema() api.ToolFunction {
 			Required:   []string{"path", "edits"},
 		},
 	}
-}
-
-func (e *Edit) RequiresApproval(map[string]any, string) bool {
-	return true
 }
 
 func (e *Edit) ApprovalScopeIn(args map[string]any, workingDir string) string {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -42,6 +43,14 @@ type approvalPrompt struct {
 
 func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
 	p := &approvalPrompt{approvalMsg: msg}
+	if msg.req.ProjectSkillTrust {
+		p.choices = []approvalChoice{
+			{"Trust project skills", agent.Approval{Decision: agent.ApproveOnce}},
+			{"Continue without project skills", agent.Approval{Decision: agent.DenyAndContinue}},
+		}
+		p.cursor = 1
+		return p
+	}
 	p.choices = append(p.choices, approvalChoice{"Approve once", agent.Approval{Decision: agent.ApproveOnce}})
 	if scopes := approvalScopes(msg.req); len(scopes) > 0 {
 		p.choices = append(p.choices, approvalChoice{approvalScopeLabel(msg.req), agent.Approval{Decision: agent.ApproveScopes(scopes)}})
@@ -227,15 +236,21 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 }
 
 func (p *approvalPrompt) lines(width, height int) []string {
+	title := "Allow this action?"
 	detail := approvalLines(p.req, width)
+	if p.req.ProjectSkillTrust {
+		title = "Trust skills from this project?"
+		detail = strings.Split(ansi.Hardwrap(strconv.Quote(p.req.WorkingDir), width, true), "\n")
+		const notice = "Project skills can guide the model and override personal skills. Ollama will remember your choice."
+		detail = append(detail, strings.Split(ansi.Wrap(notice, width, ""), "\n")...)
+	}
 	room := height - len(p.choices)
 	p.page = max(1, room-2)
 	p.maxOffset = max(0, len(detail)-p.page)
 	p.offset = min(p.offset, p.maxOffset)
 	var lines []string
 	if room >= 2 {
-		title := "Allow this action?"
-		if room == 2 && p.maxOffset > 0 {
+		if room == 2 && p.maxOffset > 0 && !p.req.ProjectSkillTrust {
 			title = "Allow?  pgup/pgdn"
 		}
 		lines = append(lines, chatHeaderStyle.Render(ansi.Truncate(title, width, "…")))

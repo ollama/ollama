@@ -21,7 +21,14 @@ type toolCallPlan struct {
 	toolName string
 	args     map[string]any
 	// Snapshot the directory at the start of the batch.
-	workingDir string
+	workingDir  string
+	projectEdit projectEditor
+}
+
+// Ask permits ordinary edits directly. Auto still reviews changes, and tools
+// that don't explicitly identify project edits keep their usual policy.
+type projectEditor interface {
+	IsProjectEdit(args map[string]any, workingDir string) bool
 }
 
 func (s *Session) planToolCall(call api.ToolCall, workingDir string) toolCallPlan {
@@ -144,6 +151,10 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 		if wasDenied || plan.tool == nil || !plan.tool.RequiresApproval(plan.args, workingDir) {
 			continue
 		}
+		if editor, ok := plan.tool.(projectEditor); ok && s.ApprovalState.Mode() == ApprovalModeReview && editor.IsProjectEdit(plan.args, workingDir) {
+			plans[i].projectEdit = editor
+			continue
+		}
 		scope := plan.tool.ApprovalScopeIn(plan.args, workingDir)
 		if !s.allows(scope) {
 			prompted[i] = true
@@ -223,6 +234,10 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 	key := toolArgsKey(plan.toolName, plan.args)
 	if reason, ok := denied[key]; ok {
 		return b.settle(ctx, plan, toolDenied(reason))
+	}
+	// An earlier command in this batch may have changed a parent directory.
+	if plan.projectEdit != nil && !plan.projectEdit.IsProjectEdit(plan.args, plan.workingDir) {
+		return b.settle(ctx, plan, toolSkipped("File path changed and now requires approval."))
 	}
 	if err := s.emit(b.meta.event(&ToolStarted{
 		ToolCallID: plan.call.ID,

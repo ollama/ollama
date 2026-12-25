@@ -136,8 +136,9 @@ func DiscoverSkills(dir string) (*SkillCatalog, error) {
 	return catalog, nil
 }
 
-// LoadDefaultSkills gives project skills precedence over user skills. Within each scope,
-// Ollama skills override .agents/skills entries with the same name.
+// LoadDefaultSkills gives project skills precedence over user skills. Pass an
+// empty projectDir to load only user skills. Within each scope, Ollama skills
+// override .agents/skills entries with the same name.
 func LoadDefaultSkills(projectDir string) (*SkillCatalog, error) {
 	roots, err := defaultSkillRoots(projectDir)
 	if err != nil {
@@ -162,6 +163,34 @@ type skillRoot struct {
 	path string
 }
 
+func projectSkillRoots(dir string) []skillRoot {
+	return []skillRoot{
+		{path: filepath.Join(dir, ".agents", "skills")},
+		{path: filepath.Join(dir, ".ollama", "skills")},
+	}
+}
+
+// HasProjectSkills checks for manifests without reading project-supplied
+// descriptions or instructions before the user has made a trust decision.
+func HasProjectSkills(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, root := range projectSkillRoots(dir) {
+		entries, _ := os.ReadDir(root.path)
+		for _, entry := range entries {
+			if !skillName.MatchString(entry.Name()) {
+				continue
+			}
+			info, err := os.Stat(filepath.Join(root.path, entry.Name(), skillFilename))
+			if err == nil && info.Mode().IsRegular() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func defaultSkillRoots(projectDir string) ([]skillRoot, error) {
 	var roots []skillRoot
 
@@ -175,13 +204,9 @@ func defaultSkillRoots(projectDir string) ([]skillRoot, error) {
 	}
 	roots = append(roots, skillRoot{path: userOllama})
 
-	projectDir = strings.TrimSpace(projectDir)
 	if projectDir != "" {
 		if abs, err := filepath.Abs(projectDir); err == nil {
-			roots = append(roots,
-				skillRoot{path: filepath.Join(abs, ".agents", "skills")},
-				skillRoot{path: filepath.Join(abs, ".ollama", "skills")},
-			)
+			roots = append(roots, projectSkillRoots(abs)...)
 		}
 	}
 	return roots, nil

@@ -1005,6 +1005,10 @@ def run(server, root, binary, screens, compaction_only):
             "  pull requests for this release. Include migration steps.\n---\nRead the changes.")
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
         tm("resize-window", "-x", "120", "-y", "18")
+        screen("53-skill-trust", "Trust skills from this project?", "1. Trust project skills",
+               "› 2. Continue without project skills", "remember your choice", editor=False,
+               absent=("release-notes", "Draft release notes"))
+        tm("send-keys", "1")
         resized("53-ready", 120, "writer:cloud")
         send("Check this release")
         screen("53-footer", "Finished Check this release", "100 in · 30 out · 40% cached · 100 tok/s", "shift+tab permissions")

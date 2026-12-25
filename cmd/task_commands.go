@@ -33,6 +33,11 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 	switch command := in.Command.(type) {
 	case chatui.Work:
 		reply.Result, err = command.Run(ctx)
+		// Switching models, enabling tools, or importing skills can make a
+		// catalog available for the first time during a chat.
+		if err == nil {
+			err = t.confirmProjectSkills(ctx, human)
+		}
 		return reply, err
 	case chatui.Skill:
 		skill, in.Text = command.Name, command.Prompt
@@ -293,9 +298,7 @@ func (t *taskSession) commandSkills(_ context.Context, _, arg string) (reply cha
 		return reply, err
 	}
 	t.skills = nil
-	if t.enabled() && !t.homePending {
-		t.loadSkills()
-	}
+	t.loadSkills()
 	reply.Text = fmt.Sprintf("Imported %d skills · %d already present", len(result.Imported), len(result.Existing))
 	for _, failure := range result.Failures {
 		reply.Text += fmt.Sprintf("\nSkipped %s · %v", failure.Name, failure.Err)
@@ -392,9 +395,7 @@ func (t *taskSession) set(arg string) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown setting %q", key)
 	}
-	if t.enabled() && !t.homePending {
-		t.loadSkills()
-	}
+	t.loadSkills()
 	return "Updated " + key, nil
 }
 
