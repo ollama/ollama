@@ -337,7 +337,7 @@ function Files({ chat }: { chat: Summary }) {
       {reply ? (
         <div className="flex h-8 shrink-0 items-center gap-2 px-4 pb-1 text-[13px]">
           <span className="font-medium">
-            {undone ? "Put back" : filesChanged(files.length)}
+            {undone ? "Restored" : filesChanged(files.length)}
           </span>
           <Total files={files} />
           <span className="flex-1" />

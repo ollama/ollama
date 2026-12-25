@@ -8,7 +8,7 @@ const keys: [string, [string, string, "agent"?][]][] = [
     "Chats",
     [
       ["New chat", "⌘N"],
-      ["Chats, down the list", "⌘1–9"],
+      ["Open chat 1–9", "⌘1–9"],
       ["Incognito chat", "⇧⌘N"],
       ["Search", "⌘K"],
       ["Pin", "⇧⌘P"],
@@ -22,13 +22,13 @@ const keys: [string, [string, string, "agent"?][]][] = [
       ["Stop", "Esc"],
       ["Allow", "⌘↩", "agent"],
       ["Always allow", "⇧⌘↩", "agent"],
-      ["Change your last message", "↑"],
+      ["Edit your last message", "↑"],
       ["Commands", "/"],
       ["Mention a file", "@", "agent"],
     ],
   ],
   [
-    "Working",
+    "Model and folder",
     [
       ["Choose the model", "⇧⌘M"],
       ["Switch between Ask and Auto", "⇧Tab", "agent"],
@@ -44,7 +44,7 @@ const keys: [string, [string, string, "agent"?][]][] = [
       ["Show or hide thinking", "⌃T"],
       ["Find", "⌘F"],
       ["Settings", "⌘,"],
-      ["These keys", "⌘/"],
+      ["Keyboard shortcuts", "⌘/"],
     ],
   ],
 ];
@@ -70,13 +70,14 @@ export function Keys() {
     <Layer onClose={() => showKeys(false)}>
       <div
         role="dialog"
-        aria-label="Hotkeys"
+        aria-label="Keyboard shortcuts"
         className={`${panel} top-1/2 left-1/2 grid max-h-[85vh] w-[620px] max-w-[calc(100vw-48px)] win:w-[700px] -translate-1/2 animate-grow grid-cols-2 gap-x-10 gap-y-5 !p-6`}
       >
         {keys.map(([title, rows]) => (
           <section key={title}>
             <h2 className="m-0 mb-1.5 text-[12.5px] font-normal text-muted">
-              {title}
+              {/* Folders are agent mode's. */}
+              {works ? title : title.replace(" and folder", "")}
             </h2>
             {rows
               .filter(([, , only]) => works || !only)

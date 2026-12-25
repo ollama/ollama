@@ -336,8 +336,8 @@ const Said = memo(function Said({
             </span>
             <button
               type="button"
-              title="Change this message"
-              aria-label="Change this message"
+              title="Edit message"
+              aria-label="Edit message"
               onClick={() => startEditing(b.id)}
               className="grid size-6 place-items-center rounded-[6px] hover:bg-hover hover:text-ink"
             >
@@ -350,7 +350,7 @@ const Said = memo(function Said({
               Edited ·
               <button
                 type="button"
-                title="Go back to how the chat was before"
+                title="Undo edit"
                 onClick={() => unedit(chat)}
                 className="ml-0.5 rounded-[6px] px-1 py-0.5 font-medium text-text2 hover:bg-hover hover:text-ink"
               >
@@ -461,11 +461,11 @@ function EditBox({ chat, block: b }: { chat: string; block: Block }) {
               title="Changes made by commands stay as they are"
               className="mr-2 flex items-center gap-2"
             >
-              Put back {since} changed {since === 1 ? "file" : "files"}
+              Restore {since} changed {since === 1 ? "file" : "files"}
               <Switch
                 checked={restore}
                 onChange={setRestore}
-                label="Put files back"
+                label="Restore files"
               />
             </label>
           )}
@@ -671,7 +671,7 @@ function ChangedLine({ chat, block: b }: { chat: Summary; block: Block }) {
       >
         <Icon name="changes" size={13} />
         <span className="truncate">
-          {undone ? `${what}, then put back` : what}
+          {undone ? `${what}, then restored` : what}
         </span>
         {!undone && <Counts added={sum("added")} removed={sum("removed")} />}
       </button>
@@ -1074,9 +1074,7 @@ function Undrawn({ chat, block: b }: { chat: string; block: Block }) {
   }
   return (
     <div className={`${askCard} p-4`}>
-      <div className="text-[15px] font-semibold">
-        What this would do can't be shown
-      </div>
+      <div className="text-[15px] font-semibold">Can't show a preview</div>
       <Pill className="mt-4" onClick={() => approve(chat, b.id, false)}>
         Don't allow
       </Pill>

@@ -254,7 +254,7 @@ export function DownloadAsk() {
   if (here) {
     answers.push({
       label: `Send to ${modelName(here.name)} instead`,
-      note: "It's here already",
+      note: "Already downloaded",
       onPick: () => sendHere(here.name),
     });
   }

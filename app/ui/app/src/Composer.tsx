@@ -551,8 +551,8 @@ function Waiting({ chat, queued }: { chat: string; queued: Queued[] }) {
           </span>
           <button
             type="button"
-            title="Change it"
-            aria-label="Change it"
+            title="Edit"
+            aria-label="Edit"
             onClick={() => unqueue(chat, q.id)}
             className={button}
           >
@@ -560,8 +560,8 @@ function Waiting({ chat, queued }: { chat: string; queued: Queued[] }) {
           </button>
           <button
             type="button"
-            title="Remove it"
-            aria-label="Remove it"
+            title="Remove"
+            aria-label="Remove"
             onClick={() => discard(chat, q.id)}
             className={`${button} -ml-2.5`}
           >

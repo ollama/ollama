@@ -106,7 +106,7 @@ func (p Problem) Notice(name string) Notice {
 		return Notice{Title: "Your team has reached its cloud limit", Detail: "Ask an admin to add usage credits."}
 	}
 	if p.Reason == "max" {
-		return Notice{Title: "You've reached your monthly max for usage credits", Link: "Raise your max", URL: CreditsURL}
+		return Notice{Title: "You've reached your monthly limit for usage credits", Link: "Raise limit", URL: CreditsURL}
 	}
 	n := Notice{Title: "You've reached your cloud limit"}
 	if period := map[string]string{"session": "session", "weekly": "weekly", "monthly": "monthly"}[p.Reason]; period != "" {

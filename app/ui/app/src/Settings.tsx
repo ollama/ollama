@@ -188,17 +188,15 @@ export function Settings() {
             )}
             <Row
               icon="folder"
-              label="Where models are kept"
-              detail="They can be large. Pick a disk with room."
+              label="Model location"
+              detail="Models can be large. Pick a disk with room."
             >
               <Path
                 value={o.models}
                 browse={
                   app?.host.folders &&
                   (() =>
-                    browse("Where models are kept", (models) =>
-                      change({ models }),
-                    ))
+                    browse("Model location", (models) => change({ models })))
                 }
               />
             </Row>

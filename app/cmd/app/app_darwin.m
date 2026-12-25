@@ -329,7 +329,7 @@ static NSImage *ollamaApplicationIcon(void) {
     [helpMenu addItemWithTitle:[NSString stringWithFormat:@"%@ Help", appName]
                         action:@selector(openHelp:)
                  keyEquivalent:@"?"];
-    NSMenuItem *keysItem = [[NSMenuItem alloc] initWithTitle:@"Hotkeys"
+    NSMenuItem *keysItem = [[NSMenuItem alloc] initWithTitle:@"Keyboard Shortcuts"
                                                      action:@selector(toggleKeys)
                                               keyEquivalent:@"/"];
     [keysItem setTarget:self];
