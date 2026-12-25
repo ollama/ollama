@@ -55,6 +55,7 @@ const (
 	CursorShow = Esc + "[?25h"
 
 	ClearToEOL  = Esc + "[K"
+	ClearToEOS  = Esc + "[J"
 	ClearLine   = Esc + "[2K"
 	ClearScreen = Esc + "[2J"
 	CursorReset = Esc + "[0;0f"
