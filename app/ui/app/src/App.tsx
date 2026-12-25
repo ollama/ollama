@@ -134,18 +134,24 @@ export default function App() {
       {onboarding && <Onboarding />}
       <Find />
       <Keys />
+      {/* It shows over the middle of the chat, in line with the message box. */}
       {toastText && (
-        <p
-          role="status"
-          className="toast fixed top-3 left-1/2 z-[70] m-0 flex max-w-[calc(100vw-48px)] -translate-x-1/2 animate-rise items-center gap-3 rounded-full px-4 py-2 text-[13px]"
+        <div
+          data-beside
+          className="beside pointer-events-none fixed top-3 right-(--panel) left-0 z-[70] flex justify-center"
         >
-          {toastText}
-          {canUndo && (
-            <button type="button" onClick={undo} className="font-semibold">
-              Undo
-            </button>
-          )}
-        </p>
+          <p
+            role="status"
+            className="toast pointer-events-auto m-0 flex animate-rise items-center gap-3 rounded-full px-4 py-2 text-[13px]"
+          >
+            {toastText}
+            {canUndo && (
+              <button type="button" onClick={undo} className="font-semibold">
+                Undo
+              </button>
+            )}
+          </p>
+        </div>
       )}
     </div>
   );
@@ -482,7 +488,7 @@ function Room() {
     set("--edge", edge - 24);
     set("--left", bare ? 0 : at - half);
     set("--right", bare ? 0 : room - at - half);
-    set("--panel", width ? all - width : 0);
+    set("--panel", width && !bare ? all - width : 0);
     set("--new", sidebar ? sidebar - 38 : tools + 84);
     set("--title", sidebar ? sidebar + 12 : tools + 120);
     el.toggleAttribute("data-over", !fits && sidebar > 0);
