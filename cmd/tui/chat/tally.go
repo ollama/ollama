@@ -13,15 +13,15 @@ import (
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-const tokensAfter = 3 * time.Second // A short wait needs no numbers.
+const tokensAfter = 3 * time.Second // A short answer needs no numbers.
 
-// tally counts the tokens one turn has moved: what the model newly read plus
+// tally counts the tokens one turn has moved: what the model newly read and
 // what it wrote. The step in progress is an estimate from its text until the
 // final counts arrive.
 type tally struct {
-	settled        int
+	read, wrote    int
 	reading, runes int
-	shown          int
+	up, down       int // as shown
 }
 
 func (t *tally) settle(metrics *api.Metrics, context int) {
@@ -31,29 +31,30 @@ func (t *tally) settle(metrics *api.Metrics, context int) {
 	} else {
 		read -= context // Without a cached count, leave out what it had already seen.
 	}
-	t.settled += max(0, read) + metrics.EvalCount
+	t.read += max(0, read)
+	t.wrote += metrics.EvalCount
 	t.reading, t.runes = 0, 0
 }
 
-// roll moves the shown count toward the real one, so it climbs and never drops.
+// roll moves the shown counts toward the real ones, so they climb and never drop.
 func (t *tally) roll() {
-	if to := t.settled + t.reading + agent.ApproximateTokens(t.runes); to > t.shown {
-		t.shown += max(1, (to-t.shown)/8)
+	climb := func(shown *int, to int) {
+		if to > *shown {
+			*shown += (to - *shown + 5) / 6
+		}
 	}
+	climb(&t.up, t.read+t.reading)
+	climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes))
 }
 
-// tokens is one number with the direction it's moving: up while the model
-// reads, down while it writes. It shows only on longer waits for the model.
+// tokens is what went up to the model and came back down. Once it shows, it
+// stays until the turn ends.
 func (m *chatModel) tokens() string {
-	t, live := m.transcript.tally, &m.transcript.live
-	if live.activity == nil && live.answer == "" || live.tool != nil || t.shown == 0 {
+	t := m.transcript.tally
+	if m.turn.elapsed < tokensAfter || t.up+t.down == 0 {
 		return ""
 	}
-	arrow := "↑"
-	if t.runes > 0 {
-		arrow = "↓"
-	}
-	return "  " + arrow + " " + formatInteger(t.shown) + " tokens"
+	return "  ↑ " + formatInteger(t.up) + "  ↓ " + formatInteger(t.down) + " tokens"
 }
 
 func tookText(took time.Duration) string {

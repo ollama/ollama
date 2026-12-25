@@ -428,15 +428,14 @@ func (m *chatModel) statusLine(width int) string {
 		return gray.Render(strings.TrimSuffix(live.status, "…"))
 	case strings.HasPrefix(live.status, "Compacting"):
 		words = gray.Render("Compacting")
+	case live.writing():
+		words = gray.Render("Writing")
 	}
 	after := ""
 	if elapsed >= time.Second {
 		after = " " + tookText(elapsed)
 	}
-	if elapsed >= tokensAfter {
-		after += m.tokens()
-	}
-	after = gray.Render(after)
+	after = gray.Render(after + m.tokens())
 	room := width - lipgloss.Width(after)
 	line := ansi.Truncate(words+target, room, "…")
 	if left := room - lipgloss.Width(line); command != "" && left > 12 {

@@ -3,9 +3,11 @@ package chat
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 )
@@ -105,5 +107,21 @@ func TestStepsFold(t *testing.T) {
 	}
 	if got := rows(false, true, many...); strings.Count(got, "output of ") != 3 {
 		t.Errorf("four steps opened = %q", got)
+	}
+}
+
+func TestCountStaysWhileWordsArrive(t *testing.T) {
+	m := chatModel{layout: newLayout(80, 24), state: State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, turn: testTurn(t)}
+	m.turn.elapsed = 5 * time.Second
+	m.transcript.tally = tally{up: 1200, down: 30}
+	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "Hm."}})
+	thinking := ansi.Strip(m.View())
+	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "Hello"}})
+	writing := ansi.Strip(m.View())
+	if !strings.Contains(thinking, "Thinking 5s  ↑ 1,200  ↓ 30 tokens") || !strings.Contains(writing, "Writing 5s  ↑ 1,200  ↓ 30 tokens") {
+		t.Fatalf("count missing:\n%s\n%s", thinking, writing)
+	}
+	if strings.Count(thinking, "\n") != strings.Count(writing, "\n") {
+		t.Fatalf("the prompt moved:\n%s\n%s", thinking, writing)
 	}
 }

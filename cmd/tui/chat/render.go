@@ -3,7 +3,6 @@ package chat
 import (
 	"fmt"
 	"strings"
-	"time"
 )
 
 type layout struct {
@@ -66,6 +65,11 @@ func (m *chatModel) view() string {
 			lines = append(lines, "")
 		}
 		lines = append(lines, controls...)
+		// Words take the status line's place, so it waits in the blank row above
+		// the prompt and nothing moves.
+		if m.transcript.live.writing() && l.height >= 16 {
+			box[0] = hang([]string{m.statusLine(l.width - gutter)})[0]
+		}
 	}
 	lines = lines[max(0, len(lines)-available):]
 	lines = append(lines, box...)
@@ -83,8 +87,7 @@ func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	l := m.layout
 	available := l.contentRows(boxHeight + 1)
 	controls := m.queuedRows(l.width)
-	// Words arriving speak for themselves. When they stop, say it's still going.
-	if live := &m.transcript.live; !live.speaking || time.Since(live.heard) >= time.Second {
+	if !m.transcript.live.writing() {
 		status := append([]string{m.statusLine(l.width - gutter)}, m.transcript.outputTail(l.width-gutter)...)
 		controls = append(append(hang(status), ""), controls...)
 	}
