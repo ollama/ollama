@@ -3326,6 +3326,19 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 16.01,
 		},
 		{
+			name: "LoRA adapters",
+			lines: []string{
+				"load_tensors:   CPU_Mapped model buffer size =   100.00 MiB\n",
+				"load_tensors:        CUDA0 model buffer size =   900.00 MiB\n",
+				"llama_adapter_lora_init_impl:        CPU LoRA buffer size =     2.00 MiB\n",
+				"llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =    30.00 MiB\n",
+				"llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =    20.00 MiB\n",
+				"llama_kv_cache:      CUDA0 KV buffer size =    50.00 MiB\n",
+			},
+			wantGPU:   900 + 30 + 20 + 50,
+			wantTotal: 100 + 900 + 2 + 30 + 20 + 50,
+		},
+		{
 			name: "dual CUDA with recurrent state",
 			lines: []string{
 				"load_tensors:          CPU model buffer size =   682.03 MiB\n",

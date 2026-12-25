@@ -3139,7 +3139,7 @@ var projectorBackendRegex = regexp.MustCompile(`mtmd_backends: using (\S+) backe
 
 // Different components (e.g. llama_context and mtmd) can own buffers of the same kind.
 var bufferSizeRegex = regexp.MustCompile(`^[^:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+` +
-	`(layer input|rotation|h_nextn|model|KV|compute|output|RS|DSV4 (?:csa|hca|lid) state|MoE cache)(?:\s+buffer)? size\s*=\s*([\d.]+)\s*MiB`)
+	`(layer input|rotation|h_nextn|model|LoRA|KV|compute|output|RS|DSV4 (?:csa|hca|lid) state|MoE cache)(?:\s+buffer)? size\s*=\s*([\d.]+)\s*MiB`)
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
@@ -3277,8 +3277,8 @@ func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint6
 		key.kind = "KV"
 	}
 	switch key.kind {
-	case "model", "KV", "rotation", "RS":
-		// Weight shards and separate full and sliding-window caches coexist.
+	case "model", "LoRA", "KV", "rotation", "RS":
+		// Weight shards, adapters, and separate full and sliding-window caches coexist.
 		key.draft = w.loadingDraft
 		size += w.buffers[key]
 	case "output":
