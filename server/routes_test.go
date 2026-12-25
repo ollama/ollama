@@ -32,6 +32,7 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/types/model"
@@ -123,7 +124,7 @@ func TestLoadedModelLookupTracksSymlinkTag(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := &Server{sched: &Scheduler{loaded: make(map[string]*runnerRef)}}
+	s := &Server{sched: testScheduler(t, nil)}
 	initial, err := s.getExistingModelForRunner("warm-model", "")
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +132,7 @@ func TestLoadedModelLookupTracksSymlinkTag(t *testing.T) {
 	if !manifest.NamedManifestPointsToDigest(name, initial.Digest) {
 		t.Skip("v2 tag is a regular file on this platform or filesystem")
 	}
-	s.sched.loaded["initial"] = withModel(&runnerRef{}, initial)
+	s.sched.do(func() { s.sched.loaded["initial"] = &runnerRef{model: initial} })
 
 	warm, err := s.getExistingModelForRunner("WARM-MODEL", "")
 	if err != nil || warm != initial {
@@ -147,11 +148,11 @@ func TestLoadedModelLookupTracksSymlinkTag(t *testing.T) {
 	if cached, err := s.getExistingModelForRunner("warm-model", ""); err != nil || cached != initial {
 		t.Fatalf("warm lookup reread manifest blob: %p, %v", cached, err)
 	}
-	delete(s.sched.loaded, "initial")
+	s.sched.do(func() { delete(s.sched.loaded, "initial") })
 	if _, err := s.getExistingModelForRunner("warm-model", ""); err == nil {
 		t.Fatal("cold lookup accepted a corrupt manifest blob")
 	}
-	s.sched.loaded["initial"] = withModel(&runnerRef{}, initial)
+	s.sched.do(func() { s.sched.loaded["initial"] = &runnerRef{model: initial} })
 	if err := manifest.WriteManifestData(name, []byte(`{"schemaVersion":2,"layers":[]}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -162,12 +163,12 @@ func TestLoadedModelLookupTracksSymlinkTag(t *testing.T) {
 	if updated == initial || updated.Digest == initial.Digest {
 		t.Fatal("repointed tag reused the old model")
 	}
-	s.sched.loaded["updated"] = withModel(&runnerRef{}, updated)
+	s.sched.do(func() { s.sched.loaded["updated"] = &runnerRef{model: updated} })
 	if current, err := s.getExistingModelForRunner("warm-model", ""); err != nil || current != updated {
 		t.Fatalf("current tag lookup = %p, %v; want %p", current, err, updated)
 	}
 
-	delete(s.sched.loaded, "updated")
+	s.sched.do(func() { delete(s.sched.loaded, "updated") })
 	if unloaded, err := s.getExistingModelForRunner("warm-model", ""); err != nil || unloaded == updated {
 		t.Fatalf("lookup after unload = %p, %v; want a fresh model", unloaded, err)
 	}
@@ -179,7 +180,7 @@ func TestLoadedModelLookupConcurrent(t *testing.T) {
 	if err := manifest.WriteManifestData(name, []byte(`{"schemaVersion":2}`)); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{sched: &Scheduler{loaded: make(map[string]*runnerRef)}}
+	s := &Server{sched: testScheduler(t, nil)}
 	cached, err := s.getExistingModelForRunner(name.String(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +188,7 @@ func TestLoadedModelLookupConcurrent(t *testing.T) {
 	if !manifest.NamedManifestPointsToDigest(name, cached.Digest) {
 		t.Skip("v2 tag is a regular file on this platform or filesystem")
 	}
-	s.sched.loaded["cached"] = withModel(&runnerRef{}, cached)
+	s.sched.do(func() { s.sched.loaded["cached"] = &runnerRef{model: cached} })
 
 	var wg sync.WaitGroup
 	for range 8 {
@@ -196,7 +197,6 @@ func TestLoadedModelLookupConcurrent(t *testing.T) {
 			defer wg.Done()
 			for range 20 {
 				got, err := s.getExistingModelForRunner(name.String(), "")
-				// Lock contention can fall back to loading an equivalent model.
 				if err != nil || got == nil || got.Name != cached.Name || got.Digest != cached.Digest {
 					t.Errorf("concurrent warm lookup = %+v, %v; want model %q with digest %q", got, err, cached.Name, cached.Digest)
 					return
@@ -206,10 +206,8 @@ func TestLoadedModelLookupConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Unloading clears runner.model under refMu while lookups still inspect
-	// the loaded runner snapshot. A lookup may use the old model or load a new
-	// one, but it must remain safe in either case.
-	runner := s.sched.loaded["cached"]
+	// Snapshots may outlive their runner. Concurrent lookup can use the
+	// immutable model or read the manifest again.
 	start := make(chan struct{})
 	wg.Add(2)
 	go func() {
@@ -225,9 +223,7 @@ func TestLoadedModelLookupConcurrent(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		runner.refMu.Lock()
-		runner.unload()
-		runner.refMu.Unlock()
+		s.sched.do(func() { delete(s.sched.loaded, "cached") })
 	}()
 	close(start)
 	wg.Wait()
@@ -236,14 +232,20 @@ func TestLoadedModelLookupConcurrent(t *testing.T) {
 func TestLoadedModelLookupDoesNotWaitForUnrelatedRunner(t *testing.T) {
 	name := model.ParseName("ready-model")
 	ready := &Model{Name: name.String()}
-	loading := withModel(&runnerRef{loading: true}, &Model{Name: "loading-model"})
-	s := &Scheduler{loaded: map[string]*runnerRef{
-		"ready":   withModel(&runnerRef{}, ready),
-		"loading": loading,
-	}}
-
-	loading.refMu.Lock()
-	defer loading.refMu.Unlock()
+	s := testScheduler(t, map[string]*runnerRef{
+		"ready": {model: ready},
+	})
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	s.do(func() {
+		s.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ []*runnerRef) (*runnerRef, error) {
+			close(started)
+			<-release
+			return nil, context.Canceled
+		}
+	})
+	go s.request(&LlmRequest{ctx: t.Context(), model: &Model{ModelPath: "loading-model"}})
+	<-started
 	result := make(chan []*Model, 1)
 	go func() {
 		result <- s.loadedModelsForName(name, "")
@@ -372,12 +374,12 @@ func TestLoadedModelLookupVerifiesRegularManifest(t *testing.T) {
 			if err := manifest.WriteManifestData(name, tc.data); err != nil {
 				t.Fatal(err)
 			}
-			s := &Server{sched: &Scheduler{loaded: make(map[string]*runnerRef)}}
+			s := &Server{sched: testScheduler(t, nil)}
 			initial, err := s.getExistingModelForRunner(name.String(), "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.sched.loaded["initial"] = withModel(&runnerRef{}, initial)
+			s.sched.do(func() { s.sched.loaded["initial"] = &runnerRef{model: initial} })
 
 			path, err := manifest.V2PathForName(name)
 			if err != nil {
@@ -429,10 +431,10 @@ func TestLoadedModelLookupRunnerSelection(t *testing.T) {
 	name := model.ParseName("runner-selection")
 	defaultModel := &Model{Name: name.String(), Runner: manifest.RunnerMLX}
 	explicitModel := &Model{Name: name.String(), Runner: manifest.RunnerGGML, runnerSelection: manifest.RunnerGGML}
-	s := &Scheduler{loaded: map[string]*runnerRef{
-		"default":  withModel(&runnerRef{}, defaultModel),
-		"explicit": withModel(&runnerRef{}, explicitModel),
-	}}
+	s := testScheduler(t, map[string]*runnerRef{
+		"default":  {model: defaultModel},
+		"explicit": {model: explicitModel},
+	})
 	if got := s.loadedModelsForName(name, manifest.RunnerGGML); len(got) != 1 || got[0] != explicitModel {
 		t.Fatalf("explicit runner lookup = %v; want GGML model", got)
 	}
@@ -445,7 +447,7 @@ func TestLoadedModelLookupRunnerSelection(t *testing.T) {
 		topRunner = manifest.RunnerMLX
 	}
 	topModel := &Model{Name: name.String(), Runner: topRunner, runnerSelection: topRunner}
-	s.loaded = map[string]*runnerRef{"top": withModel(&runnerRef{}, topModel)}
+	s.do(func() { s.loaded = map[string]*runnerRef{"top": {model: topModel}} })
 	if got := s.loadedModelsForName(name, ""); len(got) != 1 || got[0] != topModel {
 		t.Fatalf("default lookup after explicit preferred runner = %v; want loaded model", got)
 	}
@@ -454,7 +456,7 @@ func TestLoadedModelLookupRunnerSelection(t *testing.T) {
 		Name: name.String(), Runner: manifest.RunnerGGML,
 		Digest: "single-digest", ManifestDigest: "single-digest", runnerSelection: manifest.RunnerGGML,
 	}
-	s.loaded = map[string]*runnerRef{"single": withModel(&runnerRef{}, singleManifest)}
+	s.do(func() { s.loaded = map[string]*runnerRef{"single": {model: singleManifest}} })
 	if got := s.loadedModelsForName(name, ""); len(got) != 1 || got[0] != singleManifest {
 		t.Fatalf("default lookup after explicit single-manifest runner = %v; want loaded model", got)
 	}
@@ -477,12 +479,12 @@ func TestLoadedExplicitRunnerDoesNotChangeDefaultSelection(t *testing.T) {
 	if err := manifest.WriteManifestData(name, data); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{sched: &Scheduler{loaded: make(map[string]*runnerRef)}}
+	s := &Server{sched: testScheduler(t, nil)}
 	explicit, err := s.getExistingModelForRunner(name.String(), manifest.RunnerGGML)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.sched.loaded["explicit"] = withModel(&runnerRef{}, explicit)
+	s.sched.do(func() { s.sched.loaded["explicit"] = &runnerRef{model: explicit} })
 
 	selected, err := s.getExistingModelForRunner(name.String(), "")
 	if err != nil {
@@ -553,9 +555,9 @@ func BenchmarkModelLookup(b *testing.B) {
 				if !manifest.NamedManifestPointsToDigest(model.ParseName(cached.Name), cached.Digest) {
 					b.Skip("v2 tag is a regular file on this platform or filesystem")
 				}
-				s := &Server{sched: &Scheduler{loaded: map[string]*runnerRef{
-					"cached": withModel(&runnerRef{}, cached),
-				}}}
+				s := &Server{sched: testScheduler(b, map[string]*runnerRef{
+					"cached": {model: cached},
+				})}
 				b.ReportAllocs()
 				for b.Loop() {
 					if _, err := s.getExistingModelForRunner(name.String(), ""); err != nil {
@@ -572,15 +574,14 @@ func TestPsHandlerUsesRunningManifestAndRunner(t *testing.T) {
 
 	childDigest := strings.Repeat("a", 64)
 	s := Server{
-		sched: &Scheduler{
-			loaded: map[string]*runnerRef{
-				"test": withModel(&runnerRef{
-					runner:          manifest.RunnerMLX,
-					totalSize:       1024,
-					vramSize:        1024,
-					expiresAt:       time.Now().Add(time.Hour),
-					sessionDuration: time.Hour,
-				}, &Model{
+		sched: testScheduler(t, map[string]*runnerRef{
+			"test": {
+				runner:          manifest.RunnerMLX,
+				totalSize:       1024,
+				vramSize:        1024,
+				expiresAt:       time.Now().Add(time.Hour),
+				sessionDuration: time.Hour,
+				model: &Model{
 					ShortName:      "test-model:latest",
 					Digest:         strings.Repeat("b", 64),
 					ManifestDigest: childDigest,
@@ -588,9 +589,9 @@ func TestPsHandlerUsesRunningManifestAndRunner(t *testing.T) {
 					Config: model.ConfigV2{
 						ModelFormat: manifest.FormatSafetensors,
 					},
-				}),
+				},
 			},
-		},
+		}),
 	}
 
 	w := httptest.NewRecorder()

@@ -284,15 +284,11 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
-	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
-	var runner *runnerRef
-	select {
-	case runner = <-runnerCh:
-	case err = <-errCh:
+	runner, err := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+	if err != nil {
 		return nil, nil, nil, err
 	}
-
-	return runner.llama, m, &opts, nil
+	return runner, m, &opts, nil
 }
 
 func signinURL() (string, error) {
@@ -2610,7 +2606,7 @@ func Serve(ln net.Listener) error {
 		<-signals
 		srvr.Close()
 		schedDone()
-		sched.unloadAllRunners()
+		<-sched.done
 		done()
 	}()
 

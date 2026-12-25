@@ -368,7 +368,9 @@ func goTemplateEnvSet() bool {
 func capabilityNames(capabilities []model.Capability) []string {
 	names := make([]string, 0, len(capabilities))
 	for _, capability := range capabilities {
-		names = append(names, string(capability))
+		if capability.IsValid() {
+			names = append(names, string(capability))
+		}
 	}
 
 	return names
@@ -429,10 +431,7 @@ func logTemplateSelection(m *Model) {
 	goTemplateCapabilities, chatTemplateCapabilities, harmonyCapabilities, rendererParserCapabilities := m.templateSelectionCapabilities(usesHarmony)
 
 	slog.Info("template selection",
-		"model", m.Name,
 		"selected", m.templateSource(),
-		"renderer", m.Config.Renderer,
-		"parser", m.Config.Parser,
 		"go_template", capabilityLogValue(m.HasGoTemplate, goTemplateCapabilities),
 		"chat_template", capabilityLogValue(m.HasChatTemplate, chatTemplateCapabilities),
 		"harmony", capabilityLogValue(usesHarmony, harmonyCapabilities),

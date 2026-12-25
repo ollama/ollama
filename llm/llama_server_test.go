@@ -31,6 +31,29 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+func TestLlamaServerStopProcess(t *testing.T) {
+	// Run the test binary without any tests to exercise a real Cmd.Wait
+	// racing with shutdown, without depending on a llama-server binary.
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &llamaServerRunner{cmd: cmd, done: make(chan struct{})}
+	go func() {
+		s.doneErr = cmd.Wait()
+		close(s.done)
+	}()
+	if err := s.stopProcess(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.HasExited() || cmd.ProcessState == nil {
+		t.Fatal("stopProcess returned before the process was reaped")
+	}
+	if err := s.stopProcess(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLlamaServerHealthParsing(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -91,7 +114,6 @@ func TestLlamaServerHealthParsing(t *testing.T) {
 
 			runner := &llamaServerRunner{
 				port: portInt,
-				cmd:  fakeRunningCmd(),
 			}
 
 			status, err := runner.getServerStatus(t.Context())
@@ -202,7 +224,6 @@ func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -307,7 +328,6 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 				status.SetLastError("out of memory")
 				runner := &llamaServerRunner{
 					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
-					cmd:     fakeRunningCmd(),
 					sem:     semaphore.NewWeighted(1),
 					status:  status,
 					options: api.Options{Runner: api.Runner{NumCtx: 2048}},
@@ -373,7 +393,6 @@ func TestLlamaServerCompletionPromptEvalCountIncludesCache(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -426,7 +445,6 @@ func TestLlamaServerChatPromptEvalCountIncludesCache(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -503,7 +521,6 @@ func TestLlamaServerStreamsHandleLargeSSELines(t *testing.T) {
 
 			runner := &llamaServerRunner{
 				port:    portInt,
-				cmd:     fakeRunningCmd(),
 				sem:     semaphore.NewWeighted(1),
 				options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 			}
@@ -602,7 +619,6 @@ func TestLlamaServerForwardsRepeatLastN(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -667,7 +683,6 @@ func TestLlamaServerCompletionRejectsPromptOverContext(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 8}},
 	}
@@ -738,7 +753,6 @@ func TestLlamaServerCompletionContextShiftAllowsPromptWithHeadroom(t *testing.T)
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 8}},
 		launch: llamaServerLaunchConfig{
@@ -810,7 +824,6 @@ func TestLlamaServerCompletionContextShiftTruncatesPromptOverContext(t *testing.
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 8}},
 		launch: llamaServerLaunchConfig{
@@ -900,7 +913,6 @@ func TestLlamaServerCompletionContextShiftAvoidsOneTokenHeadroomRegression(t *te
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 4096}},
 		metadata: loadTestGGUF(t, gguftest.KV{
@@ -979,7 +991,6 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 	const mediaMarker = "<__ollama_media_test__>"
 	runner := &llamaServerRunner{
 		port:        portInt,
-		cmd:         fakeRunningCmd(),
 		sem:         semaphore.NewWeighted(1),
 		options:     api.Options{Runner: api.Runner{NumCtx: 2048}},
 		mediaMarker: mediaMarker,
@@ -1035,7 +1046,6 @@ func TestLlamaServerCompletionLengthStop(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -1132,7 +1142,6 @@ func TestLlamaServerWaitUntilRunningIgnoresStaleStartupOOMWhenReady(t *testing.T
 
 	runner := &llamaServerRunner{
 		port:   portInt,
-		cmd:    fakeRunningCmd(),
 		status: status,
 	}
 
@@ -1162,7 +1171,6 @@ func TestLlamaServerWaitUntilRunningFailsOnHealthOOM(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port: portInt,
-		cmd:  fakeRunningCmd(),
 	}
 
 	err := runner.WaitUntilRunning(t.Context())
@@ -1199,7 +1207,6 @@ func TestLlamaServerWaitUntilRunningWaitsOnRecoverableStartupOOM(t *testing.T) {
 	status.SetLastError("ggml_backend_sched_reserve: compute buffer allocation failed, retrying without pipeline parallelism")
 	runner := &llamaServerRunner{
 		port:   portInt,
-		cmd:    fakeRunningCmd(),
 		status: status,
 	}
 
@@ -1231,7 +1238,6 @@ func TestLlamaServerWaitUntilRunningTimesOutWhenLoadStalls(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port: portInt,
-		cmd:  fakeRunningCmd(),
 	}
 
 	err := runner.WaitUntilRunning(t.Context())
@@ -1287,7 +1293,6 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 
 	runner = &llamaServerRunner{
 		port: portInt,
-		cmd:  fakeRunningCmd(),
 	}
 	runner.output = &memoryParsingWriter{inner: io.Discard, runner: runner}
 
@@ -1353,7 +1358,6 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 
 			runner := &llamaServerRunner{
 				port:    portInt,
-				cmd:     fakeRunningCmd(),
 				sem:     semaphore.NewWeighted(1),
 				options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 			}
@@ -1675,7 +1679,6 @@ func TestLlamaServerCompletionBOSOwnership(t *testing.T) {
 
 			runner := &llamaServerRunner{
 				port:    portInt,
-				cmd:     fakeRunningCmd(),
 				sem:     semaphore.NewWeighted(1),
 				options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 			}
@@ -1771,7 +1774,7 @@ func TestLlamaServerTokenize(t *testing.T) {
 	var portInt int
 	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
 
-	runner := &llamaServerRunner{port: portInt, cmd: fakeRunningCmd()}
+	runner := &llamaServerRunner{port: portInt}
 	tokens, err := runner.Tokenize(t.Context(), "hello world")
 	if err != nil {
 		t.Fatalf("Tokenize error: %v", err)
@@ -1803,7 +1806,7 @@ func TestLlamaServerTokenizeDoesNotReuseIdleConnections(t *testing.T) {
 	var portInt int
 	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
 
-	runner := &llamaServerRunner{port: portInt, cmd: fakeRunningCmd()}
+	runner := &llamaServerRunner{port: portInt}
 	for range 2 {
 		if _, err := runner.Tokenize(t.Context(), "hello world"); err != nil {
 			t.Fatalf("Tokenize error: %v", err)
@@ -1828,7 +1831,7 @@ func TestLlamaServerDetokenize(t *testing.T) {
 	var portInt int
 	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
 
-	runner := &llamaServerRunner{port: portInt, cmd: fakeRunningCmd()}
+	runner := &llamaServerRunner{port: portInt}
 	content, err := runner.Detokenize(t.Context(), []int{1, 2, 3})
 	if err != nil {
 		t.Fatalf("Detokenize error: %v", err)
@@ -1859,7 +1862,6 @@ func TestLlamaServerEmbedding(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port: portInt,
-		cmd:  fakeRunningCmd(),
 		sem:  semaphore.NewWeighted(1),
 	}
 
@@ -1881,7 +1883,7 @@ func TestLlamaServerSystemOnePromptOverContext(t *testing.T) {
 		fmt.Fprint(w, `{"error":{"code":500,"message":"input (9000 tokens) is too large to process. increase the physical batch size (current batch size: 8192)","type":"server_error"}}`)
 	}))
 	defer srv.Close()
-	runner := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client(), cmd: fakeRunningCmd(), sem: semaphore.NewWeighted(1)}
+	runner := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client(), sem: semaphore.NewWeighted(1)}
 
 	_, _, err := runner.SystemOne(t.Context(), json.RawMessage(`"x"`), json.RawMessage(`{"q":{"type":"noul","instructions":"q"}}`), nil)
 	var serr api.StatusError
@@ -1948,7 +1950,6 @@ func TestLlamaServerEmbeddingFallbackFormat(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port: portInt,
-		cmd:  fakeRunningCmd(),
 		sem:  semaphore.NewWeighted(1),
 	}
 
@@ -1981,7 +1982,6 @@ func TestLlamaServerEmbeddingFlatArrayFallback(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port: portInt,
-		cmd:  fakeRunningCmd(),
 		sem:  semaphore.NewWeighted(1),
 	}
 
@@ -2012,7 +2012,6 @@ func TestLlamaServerEmbeddingTooLargeError(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port: portInt,
-		cmd:  fakeRunningCmd(),
 		sem:  semaphore.NewWeighted(1),
 	}
 
@@ -3035,7 +3034,6 @@ func TestLlamaServerCompletionWithLogprobs(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -3105,7 +3103,6 @@ func TestLlamaServerCompletionDoneCallbackAfterStreamClosed(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -3149,7 +3146,6 @@ func TestLlamaServerCompletionSamplingParams(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -3218,7 +3214,6 @@ func TestLlamaServerWaitUntilRunning(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:      portInt,
-		cmd:       fakeRunningCmd(),
 		done:      make(chan struct{}),
 		loadStart: time.Now(),
 	}
@@ -4122,18 +4117,6 @@ func testGGUFTensor(name string, kind gguf.TensorType, shape []uint64) *gguftest
 	return tensor
 }
 
-// fakeRunningCmd returns an exec.Cmd that looks like it's still running
-// (ProcessState is nil, which is the case before Wait() completes).
-// Registers cleanup via t.Cleanup to prevent zombie processes.
-func fakeRunningCmd() *exec.Cmd {
-	cmd := exec.Command("sleep", "3600")
-	cmd.Start()
-	// Note: cleanup happens when the test binary exits since we can't
-	// pass *testing.T here without changing all call sites. The OS will
-	// SIGKILL children when the test process exits.
-	return cmd
-}
-
 // TestLlamaServerCompletionThinkingFormat checks that a format on a thinking
 // response is one request carrying a grammar: a schema is converted by an
 // empty completion once per schema, "json" needs no conversion, the grammar
@@ -4195,7 +4178,6 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
 
 	runner := &llamaServerRunner{
 		port:    portInt,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 	}
@@ -4330,7 +4312,6 @@ func noShiftTestServer(t *testing.T, promptTokens int) (*llamaServerRunner, *int
 
 	runner := &llamaServerRunner{
 		port:    srv.Listener.Addr().(*net.TCPAddr).Port,
-		cmd:     fakeRunningCmd(),
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 8}},
 		launch: llamaServerLaunchConfig{

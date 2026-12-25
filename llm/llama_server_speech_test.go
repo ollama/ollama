@@ -70,7 +70,6 @@ func newSpeechRunnerTokenize(t *testing.T, projectors []string, tokenize, tts ht
 	return &llamaServerRunner{
 		port:   srv.Listener.Addr().(*net.TCPAddr).Port,
 		client: srv.Client(),
-		cmd:    fakeRunningCmd(),
 		sem:    semaphore.NewWeighted(1),
 		launch: llamaServerLaunchConfig{projectors: projectors},
 	}

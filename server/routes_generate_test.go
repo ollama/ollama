@@ -20,7 +20,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
@@ -120,9 +119,13 @@ func (mockRunner) Tokenize(_ context.Context, s string) (tokens []int, err error
 	return
 }
 
-func (mockRunner) Ping(_ context.Context) error { return nil }
+func (*mockRunner) Close() error                 { return nil }
+func (*mockRunner) MemorySize() (uint64, uint64) { return 0, 0 }
+func (*mockRunner) VRAMByGPU(ml.DeviceID) uint64 { return 0 }
 
-func (m mockRunner) ContextLength() int { return m.contextLength }
+func (*mockRunner) Ping(_ context.Context) error { return nil }
+
+func (m *mockRunner) ContextLength() int { return m.contextLength }
 
 func TestLlamaServerConfigForModelSplitPaths(t *testing.T) {
 	m := &Model{
@@ -172,35 +175,22 @@ func TestOptionsForPromptLeavesLargerRunnerContext(t *testing.T) {
 	}
 }
 
-func newMockServer(mock *mockRunner) func(ml.SystemInfo, []ml.DeviceInfo, string, *gguf.Model, []string, []string, api.Options, int, llm.LlamaServerConfig) (llm.LlamaServer, error) {
-	return func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
-		return mock, nil
-	}
+func newServerWithMockRunner(t *testing.T, mock llm.LlamaServer) *Server {
+	t.Helper()
+	return newServerWithTestLoad(t, func(*LlmRequest) llm.LlamaServer { return mock })
 }
 
-func newServerWithMockRunner(t *testing.T, mock *mockRunner) *Server {
+func newServerWithTestLoad(t *testing.T, load func(*LlmRequest) llm.LlamaServer) *Server {
 	t.Helper()
-
-	s := &Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				req.successCh <- &runnerRef{llama: mock}
-				return false
-			},
-		},
+	s := InitScheduler(t.Context())
+	s.getGpuFn = getGpuFn
+	s.getSystemInfoFn = getSystemInfoFn
+	s.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ []*runnerRef) (*runnerRef, error) {
+		return &runnerRef{llama: load(req), Options: &req.opts, contextShift: launchContextShift(req.shift, req.model)}, nil
 	}
-	go s.sched.Run(t.Context())
-
-	return s
+	s.Run(t.Context())
+	t.Cleanup(func() { <-s.done })
+	return &Server{sched: s}
 }
 
 func TestOpenAICompletionsStreamRunnerError(t *testing.T) {
@@ -336,25 +326,10 @@ func TestEmbeddingHandlersUseRunnerSelection(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			selectedRunner := make(chan string, 1)
 			mock := &mockRunner{}
-			s := &Server{
-				sched: &Scheduler{
-					pendingReqCh:    make(chan *LlmRequest, 1),
-					finishedReqCh:   make(chan *LlmRequest, 1),
-					expiredCh:       make(chan *runnerRef, 1),
-					unloadedCh:      make(chan any, 1),
-					loaded:          make(map[string]*runnerRef),
-					newServerFn:     newMockServer(mock),
-					getGpuFn:        getGpuFn,
-					getSystemInfoFn: getSystemInfoFn,
-					waitForRecovery: 250 * time.Millisecond,
-					loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-						selectedRunner <- req.model.Runner
-						req.successCh <- &runnerRef{llama: mock}
-						return false
-					},
-				},
-			}
-			go s.sched.Run(t.Context())
+			s := newServerWithTestLoad(t, func(req *LlmRequest) llm.LlamaServer {
+				selectedRunner <- req.model.Runner
+				return mock
+			})
 
 			w := createRequest(t, tt.handler(s), tt.body)
 			if w.Code != http.StatusOK {
@@ -1066,29 +1041,7 @@ func TestGenerateChat(t *testing.T) {
 		},
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				// add small delay to simulate loading
-				time.Sleep(time.Millisecond)
-				req.successCh <- &runnerRef{
-					llama: &mock,
-				}
-				return false
-			},
-		},
-	}
-
-	go s.sched.Run(t.Context())
+	s := newServerWithMockRunner(t, &mock)
 
 	_, digest := createBinFile(t, gguftest.KV{
 		"general.architecture":          "llama",
@@ -1786,29 +1739,7 @@ func TestGenerate(t *testing.T) {
 		},
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				// add small delay to simulate loading
-				time.Sleep(time.Millisecond)
-				req.successCh <- &runnerRef{
-					llama: &mock,
-				}
-				return false
-			},
-		},
-	}
-
-	go s.sched.Run(t.Context())
+	s := newServerWithMockRunner(t, &mock)
 
 	_, digest := createBinFile(t, gguftest.KV{
 		"general.architecture":          "llama",
@@ -2286,25 +2217,7 @@ func TestGenerateLogprobs(t *testing.T) {
 			return nil
 		}
 
-		s := &Server{
-			sched: &Scheduler{
-				pendingReqCh:    make(chan *LlmRequest, 1),
-				finishedReqCh:   make(chan *LlmRequest, 1),
-				expiredCh:       make(chan *runnerRef, 1),
-				unloadedCh:      make(chan any, 1),
-				loaded:          make(map[string]*runnerRef),
-				newServerFn:     newMockServer(mock),
-				getGpuFn:        getGpuFn,
-				getSystemInfoFn: getSystemInfoFn,
-				waitForRecovery: 250 * time.Millisecond,
-				loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-					req.successCh <- &runnerRef{llama: mock}
-					return false
-				},
-			},
-		}
-
-		go s.sched.Run(t.Context())
+		s := newServerWithMockRunner(t, mock)
 
 		_, digest := createBinFile(t, gguftest.KV{
 			"general.architecture":          "llama",
@@ -2416,25 +2329,7 @@ func TestGenerateLogprobsWithBuiltinParser(t *testing.T) {
 		return nil
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				req.successCh <- &runnerRef{llama: &mock}
-				return false
-			},
-		},
-	}
-
-	go s.sched.Run(t.Context())
+	s := newServerWithMockRunner(t, &mock)
 
 	_, digest := createBinFile(t, gguftest.KV{
 		"general.architecture":          "llama",
@@ -2580,25 +2475,7 @@ func TestChatLogprobs(t *testing.T) {
 			return nil
 		}
 
-		s := &Server{
-			sched: &Scheduler{
-				pendingReqCh:    make(chan *LlmRequest, 1),
-				finishedReqCh:   make(chan *LlmRequest, 1),
-				expiredCh:       make(chan *runnerRef, 1),
-				unloadedCh:      make(chan any, 1),
-				loaded:          make(map[string]*runnerRef),
-				newServerFn:     newMockServer(mock),
-				getGpuFn:        getGpuFn,
-				getSystemInfoFn: getSystemInfoFn,
-				waitForRecovery: 250 * time.Millisecond,
-				loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-					req.successCh <- &runnerRef{llama: mock}
-					return false
-				},
-			},
-		}
-
-		go s.sched.Run(t.Context())
+		s := newServerWithMockRunner(t, mock)
 
 		_, digest := createBinFile(t, gguftest.KV{
 			"general.architecture":          "llama",
@@ -2691,26 +2568,7 @@ func TestChatWithPromptEndingInThinkTag(t *testing.T) {
 			},
 		}
 
-		s := &Server{
-			sched: &Scheduler{
-				pendingReqCh:    make(chan *LlmRequest, 1),
-				finishedReqCh:   make(chan *LlmRequest, 1),
-				expiredCh:       make(chan *runnerRef, 1),
-				unloadedCh:      make(chan any, 1),
-				loaded:          make(map[string]*runnerRef),
-				newServerFn:     newMockServer(mock),
-				getGpuFn:        getGpuFn,
-				getSystemInfoFn: getSystemInfoFn,
-				waitForRecovery: 250 * time.Millisecond,
-				loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-					time.Sleep(time.Millisecond)
-					req.successCh <- &runnerRef{llama: mock}
-					return false
-				},
-			},
-		}
-
-		go s.sched.Run(t.Context())
+		s := newServerWithMockRunner(t, mock)
 
 		// Create a model with thinking support
 		_, digest := createBinFile(t, gguftest.KV{
@@ -2922,26 +2780,7 @@ func TestChatFormatWithThinkFalse(t *testing.T) {
 				},
 			}
 
-			s := &Server{
-				sched: &Scheduler{
-					pendingReqCh:    make(chan *LlmRequest, 1),
-					finishedReqCh:   make(chan *LlmRequest, 1),
-					expiredCh:       make(chan *runnerRef, 1),
-					unloadedCh:      make(chan any, 1),
-					loaded:          make(map[string]*runnerRef),
-					newServerFn:     newMockServer(mock),
-					getGpuFn:        getGpuFn,
-					getSystemInfoFn: getSystemInfoFn,
-					waitForRecovery: 250 * time.Millisecond,
-					loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-						time.Sleep(time.Millisecond)
-						req.successCh <- &runnerRef{llama: mock}
-						return false
-					},
-				},
-			}
-
-			go s.sched.Run(t.Context())
+			s := newServerWithMockRunner(t, mock)
 
 			_, digest := createBinFile(t, gguftest.KV{
 				"general.architecture":          "llama",
@@ -3032,25 +2871,10 @@ func TestGenerateUnload(t *testing.T) {
 
 	var loadFnCalled bool
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mockRunner{}),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				loadFnCalled = true
-				req.successCh <- &runnerRef{llama: &mockRunner{}}
-				return false
-			},
-		},
-	}
-
-	go s.sched.Run(t.Context())
+	s := newServerWithTestLoad(t, func(*LlmRequest) llm.LlamaServer {
+		loadFnCalled = true
+		return &mockRunner{}
+	})
 
 	_, digest := createBinFile(t, gguftest.KV{
 		"general.architecture":          "llama",
@@ -3133,28 +2957,7 @@ func TestGenerateWithImages(t *testing.T) {
 		},
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				time.Sleep(time.Millisecond)
-				req.successCh <- &runnerRef{
-					llama: &mock,
-				}
-				return false
-			},
-		},
-	}
-
-	go s.sched.Run(t.Context())
+	s := newServerWithMockRunner(t, &mock)
 
 	_, digest := createBinFile(t, gguftest.KV{
 		"general.architecture":          "llama",

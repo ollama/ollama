@@ -9,14 +9,12 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/ollama/ollama/api"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
-	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/model/renderers"
 )
 
@@ -45,22 +43,7 @@ func TestSpeechHandlerPassesSpeechPrompter(t *testing.T) {
 		t.Run(tt.renderer, func(t *testing.T) {
 			t.Setenv("OLLAMA_MODELS", t.TempDir())
 			runner := &speakingRunner{}
-			s := &Server{sched: &Scheduler{
-				pendingReqCh:    make(chan *LlmRequest, 1),
-				finishedReqCh:   make(chan *LlmRequest, 1),
-				expiredCh:       make(chan *runnerRef, 1),
-				unloadedCh:      make(chan any, 1),
-				loaded:          make(map[string]*runnerRef),
-				newServerFn:     newMockServer(&runner.mockRunner),
-				getGpuFn:        getGpuFn,
-				getSystemInfoFn: getSystemInfoFn,
-				waitForRecovery: 250 * time.Millisecond,
-				loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-					req.successCh <- &runnerRef{llama: runner}
-					return false
-				},
-			}}
-			go s.sched.Run(t.Context())
+			s := newServerWithMockRunner(t, runner)
 
 			// A loadable GGUF; the renderer, not the architecture, selects speech.
 			_, digest := createBinFile(t, gguftest.KV{
