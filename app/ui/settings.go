@@ -253,7 +253,7 @@ func (s *Server) setOllama(o Ollama) error {
 		}
 	}
 	if o.ContextLength < 0 {
-		return errors.New("the context length can't be negative")
+		return errors.New("the context window can't be negative")
 	}
 	n := old
 	n.Expose, n.Models, n.ContextLength, n.AutoUpdateEnabled = o.Expose, o.Models, o.ContextLength, o.AutoUpdate

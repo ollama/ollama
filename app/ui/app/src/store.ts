@@ -1159,7 +1159,7 @@ export function switchMode() {
   const prefs = state.app?.prefs;
   if (!prefs?.agent) return;
   if (!autoWorks(state))
-    return toast("With a model here, Auto needs a context length of 128k");
+    return toast("With a model here, Auto needs a context window of 128k");
   setPrefs({ mode: prefs.mode === "auto" ? "ask" : "auto" });
 }
 

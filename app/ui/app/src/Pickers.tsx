@@ -583,7 +583,7 @@ export function ModeMenu() {
                       m.label
                     )
                   }
-                  note={off ? "Needs a context length of 128k" : m.note}
+                  note={off ? "Needs a context window of 128k" : m.note}
                   checked={runs === m.id}
                   hotkey={off ? undefined : String(i + 1)}
                   onClick={off ? undefined : () => choose(m.id)}

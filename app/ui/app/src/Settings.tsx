@@ -96,7 +96,7 @@ export function Settings() {
 
   const reviewer = auto
     ? `A model on this ${computer} reviews its own, so nothing leaves it.`
-    : `A model on this ${computer} reviews its own, which takes a context length of 128k.`;
+    : `A model on this ${computer} reviews its own, which takes a context window of 128k.`;
   return (
     <Page>
       <fieldset
@@ -204,8 +204,8 @@ export function Settings() {
             </Row>
             <Row
               icon="gearshape"
-              label="How much models remember"
-              detail="The context length. More lets a model use longer chats and bigger files, and takes more memory."
+              label="Context window"
+              detail="More lets a model use longer chats and bigger files, and takes more memory."
             >
               <Stops
                 value={o.contextLength}
@@ -488,7 +488,7 @@ function Stops({
       <div
         ref={track}
         role="slider"
-        aria-label="Context length"
+        aria-label="Context window"
         aria-valuemin={lengths[0]}
         aria-valuemax={lengths[lengths.length - 1]}
         aria-valuenow={at}

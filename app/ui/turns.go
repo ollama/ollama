@@ -1276,7 +1276,7 @@ func silent(blocks []Block) bool {
 func unanswered(model string, full bool) Block {
 	n := catalog.Notice{Title: modelName(model) + " didn't answer"}
 	if full {
-		n.Detail = "It ran out of room while thinking. Start a new chat, or let models remember more in Settings."
+		n.Detail = "It ran out of room while thinking. Start a new chat, or choose a bigger context window in Settings."
 	}
 	return problem("stopped", model, n)
 }
