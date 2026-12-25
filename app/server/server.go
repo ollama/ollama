@@ -42,8 +42,7 @@ type InferenceCompute struct {
 }
 
 type InferenceInfo struct {
-	Computes             []InferenceCompute
-	DefaultContextLength int
+	Computes []InferenceCompute
 }
 
 func New(s *store.Store, devMode bool) *Server {
@@ -303,8 +302,6 @@ func openRotatingLog() (io.WriteCloser, error) {
 func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
 	info := &InferenceInfo{}
 	computeMarker := regexp.MustCompile(`inference compute.*library=`)
-	defaultCtxMarker := regexp.MustCompile(`vram-based default context`)
-	defaultCtxRegex := regexp.MustCompile(`default_num_ctx=(\d+)`)
 
 	q := `inference compute.*%s=["]([^"]*)["]`
 	nq := `inference compute.*%s=(\S+)\s`
@@ -386,23 +383,12 @@ func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
 				info.Computes = append(info.Computes, ic)
 				continue
 			}
-			// Check for default context length line
-			if defaultCtxMarker.MatchString(line) {
-				match := defaultCtxRegex.FindStringSubmatch(line)
-				if len(match) > 1 {
-					numCtx, err := strconv.Atoi(match[1])
-					if err == nil {
-						info.DefaultContextLength = numCtx
-						slog.Info("Matched default context length", "default_num_ctx", numCtx)
-					}
-				}
-				return info, nil
-			}
-			// If we've found compute info but hit a non-matching line, return what we have
-			// This handles older server versions that don't log the default context line
 			if len(info.Computes) > 0 {
 				return info, nil
 			}
+		}
+		if len(info.Computes) > 0 {
+			return info, nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

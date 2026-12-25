@@ -90,7 +90,7 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
         error: null,
       };
     }
-    return { data: { defaultContextLength: 65_536 } };
+    return {};
   },
   useMutation: ({
     mutationFn,

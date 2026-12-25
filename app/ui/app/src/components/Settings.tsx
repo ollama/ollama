@@ -38,7 +38,6 @@ import {
   type CloudStatusResponse,
   updateCloudSetting,
   updateSettings,
-  getInferenceCompute,
 } from "@/api";
 
 function AnimatedDots() {
@@ -197,13 +196,6 @@ export default function Settings() {
   });
 
   const settings = settingsData?.settings || null;
-
-  const { data: inferenceComputeResponse } = useQuery({
-    queryKey: ["inferenceCompute"],
-    queryFn: getInferenceCompute,
-  });
-
-  const defaultContextLength = inferenceComputeResponse?.defaultContextLength;
 
   const updateSettingsMutation = useMutation({
     scope: settingsMutationScope,
@@ -686,14 +678,12 @@ export default function Settings() {
                     </Description>
                     <div className="mt-3">
                       <Slider
-                        value={
-                          settings.ContextLength || defaultContextLength || 0
-                        }
+                        value={settings.ContextLength}
                         onChange={(value) => {
                           handleChange("ContextLength", value);
                         }}
-                        disabled={!defaultContextLength}
                         options={[
+                          { value: 0, label: "Auto" },
                           { value: 4096, label: "4k" },
                           { value: 8192, label: "8k" },
                           { value: 16384, label: "16k" },
