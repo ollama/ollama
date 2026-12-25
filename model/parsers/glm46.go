@@ -46,6 +46,7 @@ type GLM46Parser struct {
 	callIndex       int
 	thinkingEnabled bool
 	preserveHistory bool
+	done            bool // no more input is coming
 }
 
 func (p *GLM46Parser) HasToolSupport() bool {
@@ -109,6 +110,7 @@ func (glm46EventThinkingContent) isGLM46Event() {}
 
 func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
+	p.done = done
 	events := p.parseEvents()
 
 	if done && (p.state == glm46ParserState_ToolStartedEatingWhitespace || p.state == glm46ParserState_CollectingToolContent) {
@@ -257,6 +259,66 @@ func glm46SplitAtTag(p *GLM46Parser, tag string, trimBefore, trimAfter bool) (st
 	return before, after
 }
 
+// glm46ArgValueEnd returns the index of the </arg_value> that closes the value
+// at the start of s, or -1 if it is missing. String values are written verbatim,
+// so a value that quotes the format can contain whole arguments of its own.
+func glm46ArgValueEnd(s string) int {
+	depth := 1
+	for i := range len(s) {
+		if s[i] != '<' {
+			continue
+		}
+		if strings.HasPrefix(s[i:], glm46ArgValueCloseTag) {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		} else if strings.HasPrefix(s[i:], glm46ArgValueOpenTag) &&
+			strings.HasSuffix(strings.TrimRightFunc(s[:i], unicode.IsSpace), glm46ArgKeyCloseTag) {
+			depth++
+		}
+	}
+	return -1
+}
+
+// glm46ToolCallEnd returns the index of the </tool_call> that ends the call at
+// the start of s, or -1 if there is none. A </tool_call> inside a value is part
+// of the argument. If the output is done and a value never closed, the next
+// </tool_call> ends the call.
+func glm46ToolCallEnd(s string, done bool) int {
+	pos := 0
+	for {
+		end := strings.Index(s[pos:], glm46ToolCloseTag)
+		if end == -1 {
+			return -1
+		}
+		end += pos
+
+		value := strings.Index(s[pos:end], glm46ArgValueOpenTag)
+		if value == -1 {
+			return end
+		}
+		pos += value + len(glm46ArgValueOpenTag)
+
+		valueEnd := glm46ArgValueEnd(s[pos:])
+		if valueEnd == -1 {
+			if !done {
+				return -1
+			}
+			// If it closes a <tool_call> quoted in the value and text follows, the
+			// value may have been cut off, so leave the call incomplete.
+			before := strings.TrimRightFunc(s[pos:end], unicode.IsSpace)
+			rest := strings.TrimLeftFunc(s[end+len(glm46ToolCloseTag):], unicode.IsSpace)
+			if strings.Contains(before, glm46ToolOpenTag) && !strings.HasSuffix(before, glm46ArgValueCloseTag) &&
+				rest != "" && !strings.HasPrefix(rest, glm46ToolOpenTag) {
+				return -1
+			}
+			return end
+		}
+		pos += valueEnd + len(glm46ArgValueCloseTag)
+	}
+}
+
 func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 	var events []glm46Event
 
@@ -380,8 +442,10 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 
 	case glm46ParserState_CollectingToolContent:
 		acc := p.buffer.String()
-		if strings.Contains(acc, glm46ToolCloseTag) {
-			toolContent, _ := glm46SplitAtTag(p, glm46ToolCloseTag, true, true)
+		if end := glm46ToolCallEnd(acc, p.done); end != -1 {
+			toolContent := strings.TrimRightFunc(acc[:end], unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(strings.TrimLeftFunc(acc[end+len(glm46ToolCloseTag):], unicode.IsSpace))
 			if len(toolContent) == 0 {
 				slog.Warn("glm46 tool call closing tag found but no content before it")
 			}
@@ -407,16 +471,25 @@ type GLMToolCallXML struct {
 	Values  []string `xml:"arg_value"` // All arg_value elements in document order
 }
 
-// escapeGLM46Content escapes XML entities in text content while preserving arg_key/arg_value tags
+// escapeGLM46Content escapes XML entities in text content while preserving arg_key/arg_value tags.
+// Tags inside a closed value are part of the argument, so they are escaped too.
 func escapeGLM46Content(s string, preserveHistory bool) string {
 	var result strings.Builder
 	inTag := false
+	valueEnd := 0
 	var closing string
 
 	for i := range len(s) {
 		ch := s[i]
 
-		if ch == '<' {
+		if ch == '<' && i >= valueEnd {
+			if closing == "" && strings.HasPrefix(s[i:], glm46ArgValueOpenTag) {
+				start := i + len(glm46ArgValueOpenTag)
+				if end := glm46ArgValueEnd(s[start:]); end != -1 {
+					valueEnd = start + end
+				}
+			}
+
 			switch {
 			case preserveHistory && closing != "":
 				// The publisher writes string arguments verbatim.
