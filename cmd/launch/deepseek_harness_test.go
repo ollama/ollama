@@ -299,9 +299,7 @@ func TestDeepSeekHarnessRunUsesManagedPatchAndCredential(t *testing.T) {
 	logPath := filepath.Join(home, "dsh-invocation")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$DSH_TEST_LOG\"\nprintf '%s\\n' \"$OLLAMA_LAUNCH_DSH_API_KEY\" >> \"$DSH_TEST_LOG\"\n"
 	bin := filepath.Join(binDir, "dsh")
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, script)
 	t.Setenv("PATH", strings.Join([]string{binDir, "/bin", "/usr/bin"}, string(os.PathListSeparator)))
 	t.Setenv("DSH_TEST_LOG", logPath)
 	t.Setenv(deepSeekHarnessAPIKeyEnv, "do-not-keep")
@@ -342,9 +340,7 @@ func TestEnsureDeepSeekHarnessInstalledUsesPublicNpmPackage(t *testing.T) {
 	logPath := filepath.Join(home, "npm-invocation")
 	npm := filepath.Join(binDir, "npm")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$DSH_NPM_LOG\"\nprintf '#!/bin/sh\\nexit 0\\n' > \"$DSH_INSTALLED_BIN\"\nchmod +x \"$DSH_INSTALLED_BIN\"\n"
-	if err := os.WriteFile(npm, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, npm, script)
 	dshBin := filepath.Join(binDir, "dsh")
 	t.Setenv("PATH", strings.Join([]string{binDir, "/bin", "/usr/bin"}, string(os.PathListSeparator)))
 	t.Setenv("DSH_NPM_LOG", logPath)
@@ -381,9 +377,7 @@ func TestDeepSeekHarnessFallsBackToNpxAfterGlobalInstallFailure(t *testing.T) {
 		"npm": "#!/bin/sh\nexit 1\n",
 		"npx": "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$DSH_NPX_LOG\"\nprintf '%s\\n' \"$OLLAMA_LAUNCH_DSH_API_KEY\" >> \"$DSH_NPX_LOG\"\n",
 	} {
-		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, filepath.Join(binDir, name), script)
 	}
 	t.Setenv("PATH", strings.Join([]string{binDir, "/bin", "/usr/bin"}, string(os.PathListSeparator)))
 	t.Setenv("DSH_NPX_LOG", logPath)
@@ -423,9 +417,7 @@ func TestEnsureDeepSeekHarnessInstalledPreservesGlobalFailureWhenNpxIsUnavailabl
 
 	binDir := t.TempDir()
 	npm := filepath.Join(binDir, "npm")
-	if err := os.WriteFile(npm, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, npm, "#!/bin/sh\nexit 1\n")
 
 	originalLookPath := deepSeekHarnessLookPath
 	deepSeekHarnessLookPath = func(file string) (string, error) {

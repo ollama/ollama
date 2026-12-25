@@ -162,11 +162,16 @@ func TestServerModelMetadataStopsAfterUnreachableServer(t *testing.T) {
 	useServerContextLookup(t)
 
 	var hits atomic.Int32
+	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
 	}))
 	defer srv.Close()
+	defer close(release)
 	t.Setenv("OLLAMA_HOST", srv.URL)
 
 	oldTimeout := modelShowTimeout
