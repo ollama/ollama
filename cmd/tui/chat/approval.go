@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -240,7 +239,7 @@ func (p *approvalPrompt) lines(width, height int) []string {
 	detail := approvalLines(p.req, width)
 	if p.req.ProjectSkillTrust {
 		title = "Trust skills from this project?"
-		detail = strings.Split(ansi.Hardwrap(strconv.Quote(p.req.WorkingDir), width, true), "\n")
+		detail = strings.Split(ansi.Hardwrap(tui.TerminalText(p.req.WorkingDir), width, true), "\n")
 		const notice = "Project skills can guide the model and override personal skills."
 		detail = append(detail, strings.Split(ansi.Wrap(notice, width, ""), "\n")...)
 	}

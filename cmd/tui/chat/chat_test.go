@@ -78,6 +78,13 @@ func TestApprovalStopsOrDeniesWithoutRunning(t *testing.T) {
 	}
 }
 
+func TestSkillTrustShowsWindowsPath(t *testing.T) {
+	p := newApprovalPrompt(approvalMsg{req: agent.ApprovalRequest{ProjectSkillTrust: true, WorkingDir: `C:\new\project`}})
+	if view := strings.Join(p.lines(80, 24), "\n"); !strings.Contains(view, `C:\new\project`) {
+		t.Fatalf("unexpected prompt:\n%s", view)
+	}
+}
+
 func TestApprovalSelector(t *testing.T) {
 	const scope = "bash\x00/project\x00go test"
 	for _, tc := range []struct {
