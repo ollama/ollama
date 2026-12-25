@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/ledongthuc/pdf"
 	"golang.org/x/image/draw"
+	"golang.org/x/image/math/f64"
 	_ "golang.org/x/image/webp"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/encoding/unicode"
@@ -87,8 +89,39 @@ func (s *Server) pickFiles() ([]Attached, error) {
 			f.Thumb = thumbnail(data)
 		}
 		files = append(files, f)
+		s.mu.Lock()
+		s.chosen[p] = true
+		s.mu.Unlock()
 	}
 	return files, nil
+}
+
+// picture is a picture all of its size, as a data URL: the nth file a message
+// came with, or with no message, one the person chose, by its path. It's "" if
+// it isn't there anymore.
+func (s *Server) picture(id, block string, n int, path string) (string, error) {
+	var f Attached
+	if block != "" {
+		files, err := s.chats.sentFiles(id, block)
+		if err != nil || n < 0 || n >= len(files) {
+			return "", err
+		}
+		f = files[n]
+	} else {
+		s.mu.Lock()
+		if s.chosen[path] {
+			f.Path = path
+		}
+		s.mu.Unlock()
+	}
+	data := f.data
+	if f.Path != "" {
+		data, _ = readFile(f.Path)
+	}
+	if !isImage(data) {
+		return "", nil
+	}
+	return "data:" + http.DetectContentType(data) + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
 // attach turns what the page sent with a message into what the chat
@@ -448,34 +481,94 @@ func thumbnail(data []byte) string {
 	draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
 	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
 	var out bytes.Buffer
-	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 82}); err != nil {
+	if err := jpeg.Encode(&out, upright(dst, turned(data)), &jpeg.Options{Quality: 82}); err != nil {
 		return ""
 	}
 	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(out.Bytes())
 }
 
-// onWhite puts images that are clear in places on white, as the page shows
-// them. Models see what's clear as black, and a black drawing on it not at
-// all.
+// turned is how a photo is turned, as a phone notes it in the photo rather than
+// turning it: 1 is upright, and 2 to 8 are Exif's other ways.
+func turned(photo []byte) int {
+	const start, segment = "\xff\xd8", "Exif\x00\x00"
+	if !bytes.HasPrefix(photo, []byte(start)) {
+		return 1
+	}
+	for b := photo[2:]; len(b) > 4 && b[0] == 0xff && b[1] != 0xda; {
+		n := 2 + int(binary.BigEndian.Uint16(b[2:]))
+		if n > len(b) {
+			break
+		}
+		exif, ok := bytes.CutPrefix(b[4:n], []byte(segment))
+		b = b[n:]
+		if !ok || len(exif) < 8 {
+			continue
+		}
+		var order binary.ByteOrder = binary.BigEndian
+		if exif[0] == 'I' {
+			order = binary.LittleEndian
+		}
+		at := int(order.Uint32(exif[4:]))
+		if at < 8 || at+2 > len(exif) {
+			break
+		}
+		for tag := exif[at+2:]; len(tag) >= 12; tag = tag[12:] {
+			if way := int(order.Uint16(tag[8:])); order.Uint16(tag) == 0x0112 && way >= 1 && way <= 8 {
+				return way
+			}
+		}
+		break
+	}
+	return 1
+}
+
+// upright turns a photo the right way up.
+func upright(img *image.RGBA, way int) *image.RGBA {
+	w, h := float64(img.Rect.Dx()), float64(img.Rect.Dy())
+	turn, ok := map[int]f64.Aff3{
+		2: {-1, 0, w, 0, 1, 0},
+		3: {-1, 0, w, 0, -1, h},
+		4: {1, 0, 0, 0, -1, h},
+		5: {0, 1, 0, 1, 0, 0},
+		6: {0, -1, h, 1, 0, 0},
+		7: {0, -1, h, -1, 0, w},
+		8: {0, 1, 0, -1, 0, w},
+	}[way]
+	if !ok {
+		return img
+	}
+	size := img.Rect.Size()
+	if way > 4 {
+		size.X, size.Y = size.Y, size.X
+	}
+	dst := image.NewRGBA(image.Rectangle{Max: size})
+	draw.NearestNeighbor.Transform(dst, turn, img, img.Rect, draw.Src, nil)
+	return dst
+}
+
+// onWhite puts images that are clear in places on white, and turned photos
+// upright, as the page shows them. Models see what's clear as black, and a
+// black drawing on it not at all.
 func onWhite(images []api.ImageData) []api.ImageData {
 	out := slices.Clone(images)
 	for i, data := range images {
+		way := turned(data)
 		// Most images are photos, which are never clear.
-		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err != nil || cfg.ColorModel == color.YCbCrModel {
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err != nil || way == 1 && cfg.ColorModel == color.YCbCrModel {
 			continue
 		}
 		src, err := openImage(data)
 		if err != nil {
 			continue
 		}
-		if o, ok := src.(interface{ Opaque() bool }); ok && o.Opaque() {
+		if o, ok := src.(interface{ Opaque() bool }); ok && o.Opaque() && way == 1 {
 			continue
 		}
 		dst := image.NewRGBA(src.Bounds())
 		draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
 		draw.Draw(dst, dst.Bounds(), src, src.Bounds().Min, draw.Over)
 		var b bytes.Buffer
-		if jpeg.Encode(&b, dst, &jpeg.Options{Quality: 95}) == nil {
+		if jpeg.Encode(&b, upright(dst, way), &jpeg.Options{Quality: 95}) == nil {
 			out[i] = b.Bytes()
 		}
 	}

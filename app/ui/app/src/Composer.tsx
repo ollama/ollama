@@ -17,6 +17,7 @@ import {
   ModelMenu,
   RunsOn,
 } from "./Pickers";
+import { Picture } from "./Picture";
 import {
   agentMode,
   blank,
@@ -450,7 +451,11 @@ async function dropped(list: File[]): Promise<Outgoing[]> {
 function FileChip({ file, onRemove }: { file: Outgoing; onRemove(): void }) {
   return (
     <div className="group relative">
-      <FileTile file={file} />
+      {file.thumb ? (
+        <Picture file={file} className="size-14 rounded-[12px]" />
+      ) : (
+        <FileTile file={file} />
+      )}
       <button
         type="button"
         title={`Remove ${file.name}`}

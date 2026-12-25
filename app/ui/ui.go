@@ -115,11 +115,13 @@ type Server struct {
 	deleted *view
 	// pulling is how big each model that's downloading is, as far as is known.
 	pulling map[string]int64
+	// chosen are the files the person chose to add, by their paths.
+	chosen map[string]bool
 }
 
 // New starts the chats with the saved prefs.
 func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*Server, error) {
-	s := &Server{Client: client, Events: &Events{}, Store: st, Host: host, history: newHistory(st), pulling: map[string]int64{}}
+	s := &Server{Client: client, Events: &Events{}, Store: st, Host: host, history: newHistory(st), pulling: map[string]int64{}, chosen: map[string]bool{}}
 	if u, err := user.Current(); err == nil {
 		// An account may have only a username, which isn't what to call someone.
 		if name := strings.TrimSpace(u.Name); !strings.EqualFold(name, u.Username) {
@@ -218,6 +220,8 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		Model    string  `json:"model"`
 		Prefs    *Prefs  `json:"prefs"`
 		Ollama   *Ollama `json:"ollama"`
+		// N is which of a message's files.
+		N int `json:"n"`
 		// Files come with a message.
 		Files []upload `json:"files"`
 		// Language is the person's.
@@ -245,6 +249,8 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return nil, s.send(ctx, a.ID, a.Text, a.Files)
 	case "files.pick":
 		return s.pickFiles()
+	case "files.picture":
+		return s.picture(a.ID, a.Block, a.N, a.Path)
 	case "chat.approve":
 		return nil, s.chats.approve(a.ID, a.Block, a.Allow, a.Always)
 	case "chat.stop":

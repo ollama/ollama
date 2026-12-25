@@ -11,11 +11,14 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -149,6 +152,16 @@ func TestFiles(t *testing.T) {
 		t.Errorf("thumbnail = %dx%d, %v; want %dx%d", thumb.Width, thumb.Height, err, thumbSize, thumbSize/2)
 	}
 
+	// One the person chose opens whole, and nothing else does.
+	whole := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pic.Bytes())
+	other := filepath.Join(dir, "other.png")
+	os.WriteFile(other, pic.Bytes(), 0o644)
+	for path, want := range map[string]string{photo: whole, notes: "", other: ""} {
+		if got := handle[string](t, s, "files.picture", map[string]any{"path": path}); got != want {
+			t.Errorf("the picture at %s is %d bytes, want %d", filepath.Base(path), len(got), len(want))
+		}
+	}
+
 	chat := handle[Summary](t, s, "chat.new", nil)
 	files := []upload{
 		{Path: photo},
@@ -241,5 +254,41 @@ func TestOnWhite(t *testing.T) {
 	}
 	if !bytes.Equal(got[1], b.Bytes()) || string(got[2]) != "not an image" {
 		t.Error("an image with nothing clear changed")
+	}
+}
+
+// A phone's photo is upright, whichever way it was held.
+func TestTurned(t *testing.T) {
+	// The photo has red in its top left corner, and is wider than it's tall.
+	red := image.Pt(4, 4)
+	for way, at := range map[int]image.Point{1: red, 2: {60, 4}, 3: {60, 28}, 4: {4, 28}, 5: red, 6: {4, 60}, 7: {28, 60}, 8: {28, 4}} {
+		// Kept as the phone keeps it: the corner is where turning it brings it back.
+		w, h := 64, 32
+		if way > 4 {
+			w, h = h, w
+		}
+		kept := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(kept, kept.Bounds(), image.White, image.Point{}, draw.Src)
+		draw.Draw(kept, image.Rectangle{Min: at.Sub(red), Max: at.Add(red)}, image.NewUniform(color.RGBA{R: 255, A: 255}), image.Point{}, draw.Src)
+		var b bytes.Buffer
+		jpeg.Encode(&b, kept, &jpeg.Options{Quality: 100})
+		exif := "\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00" + string(rune(way)) + "\x00\x00\x00\x00\x00\x00"
+		photo := slices.Concat(b.Bytes()[:2], []byte(exif), b.Bytes()[2:])
+
+		for name, data := range map[string][]byte{"small copy": thumbData(thumbnail(photo)), "what the model sees": onWhite([]api.ImageData{photo})[0]} {
+			img, err := openImage(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, g, _, _ := img.At(red.X, red.Y).RGBA()
+			if img.Bounds().Dx() != 64 || r < 0xc000 || g > 0x4000 {
+				t.Errorf("turned %d: the %s is %v, with %x %x in its corner", way, name, img.Bounds(), r, g)
+			}
+		}
+	}
+	for _, bad := range []string{"", "\xff\xd8", "\xff\xd8\xff\xe1\xff\xff", "\xff\xd8\xff\xe1\x00\x10Exif\x00\x00MM\x00\x2a\xff\xff\xff\xff", "not a photo"} {
+		if way := turned([]byte(bad)); way != 1 {
+			t.Errorf("turned(%q) = %d", bad, way)
+		}
 	}
 }

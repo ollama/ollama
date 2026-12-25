@@ -506,19 +506,8 @@ export function byPower(models: Model[]): Model[] {
     .map(({ m }) => m);
 }
 
-// FileTile is a file as a tile: an image's small copy, or a card that
-// says what the file is.
+// FileTile is a file that isn't a picture, as a card that says what it is.
 export function FileTile({ file }: { file: Attached }) {
-  if (file.thumb) {
-    return (
-      <img
-        src={file.thumb}
-        alt={file.name}
-        title={file.name}
-        className="size-14 rounded-[12px] border border-line object-cover"
-      />
-    );
-  }
   const dot = file.name.lastIndexOf(".");
   const kind = dot > 0 ? file.name.slice(dot + 1).toUpperCase() : "File";
   return (

@@ -12,6 +12,7 @@ import { call } from "./bridge";
 import { Guard } from "./Guard";
 import { named } from "./Keys";
 import { Markdown, begun } from "./Markdown";
+import { Picture } from "./Picture";
 import { changed } from "./motion";
 import { Counts, Diff, UndoButton, filesChanged } from "./Side";
 import {
@@ -243,10 +244,13 @@ function apart(before?: number, at?: number): boolean {
 export function Sent({
   text,
   files = [],
+  at,
   field,
 }: {
   text?: string;
   files?: Attached[];
+  // at is the message's chat and block, once it's sent.
+  at?: { id: string; block: string };
   field?: ReactNode;
 }) {
   const images = files.filter((f) => f.thumb);
@@ -256,12 +260,11 @@ export function Sent({
       {images.length > 0 && (
         <div className="flex max-w-[560px] flex-wrap justify-end gap-1.5">
           {images.map((f, i) => (
-            <img
+            <Picture
               key={i}
-              src={f.thumb}
-              alt={f.name}
-              title={f.name}
-              className={`rounded-[18px] border border-line object-cover ${images.length === 1 ? "max-h-[260px] max-w-[300px]" : "size-[132px]"}`}
+              file={f}
+              from={at && { ...at, n: files.indexOf(f) }}
+              className={`rounded-[18px] ${images.length === 1 ? "max-h-[260px] max-w-[300px]" : "size-[132px]"}`}
             />
           ))}
         </div>
@@ -317,7 +320,7 @@ const Said = memo(function Said({
   return (
     <div ref={box} className="dissolves group flex flex-col items-end">
       <div className="max-w-[calc(100%-56px)]">
-        <Sent text={b.text} files={b.files} />
+        <Sent text={b.text} files={b.files} at={{ id: chat, block: b.id }} />
       </div>
       <div className="relative h-0 self-stretch">
         <div className="absolute top-0 right-0 flex items-center pt-0.5 text-[12px] whitespace-nowrap text-muted">
@@ -410,6 +413,7 @@ function EditBox({ chat, block: b }: { chat: string; block: Block }) {
       <div className="max-w-[calc(100%-56px)]">
         <Sent
           files={b.files}
+          at={{ id: chat, block: b.id }}
           field={
             <div
               ref={bubble}
