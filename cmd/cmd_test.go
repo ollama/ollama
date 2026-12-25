@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1318,6 +1320,65 @@ func TestRunEmbeddingModelNoInput(t *testing.T) {
 	err := RunHandler(cmd, []string{"test-embedding-model"})
 	if err == nil || !strings.Contains(err.Error(), "embedding models require input text") {
 		t.Fatalf("expected error about missing input, got %v", err)
+	}
+}
+
+func TestSigninHandlerBrowser(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux browser selection depends on the display environment")
+	}
+
+	const signinURL = "https://ollama.com/connect?name=test&key=example"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized", "signin_url": signinURL})
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	// Skip request signing so the test does not depend on a local keypair.
+	t.Setenv("OLLAMA_AUTH", "0")
+
+	for _, tt := range []struct {
+		name, display, wayland string
+		wantOpen               bool
+	}{
+		{name: "headless"},
+		{name: "X11", display: ":0", wantOpen: true},
+		{name: "Wayland", wayland: "wayland-0", wantOpen: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DISPLAY", tt.display)
+			t.Setenv("WAYLAND_DISPLAY", tt.wayland)
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			// Exercise the fallback that can launch a text browser.
+			opener := filepath.Join(dir, "www-browser")
+			if err := os.WriteFile(opener, []byte("#!/bin/sh\necho \"$1\" > \"$0.log\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			var err error
+			out := captureStdout(t, func() {
+				err = SigninHandler(cmd, nil)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out, fmt.Sprintf(ConnectInstructions, signinURL)) {
+				t.Errorf("missing sign-in instructions in %q", out)
+			}
+
+			got, err := os.ReadFile(opener + ".log")
+			if !tt.wantOpen {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected no browser invocation, got %q, err %v", got, err)
+				}
+			} else if err != nil || string(got) != signinURL+"\n" {
+				t.Fatalf("browser received %q, err %v, want %q", got, err, signinURL)
+			}
+		})
 	}
 }
 
@@ -3615,6 +3676,54 @@ func TestFormerAgentEntryPointsAreRejected(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "unknown") {
 				t.Fatalf("former agent entry point %q returned %v, want unknown command or flag", args, err)
+			}
+		})
+	}
+}
+
+func TestShowOrPullCloudNamespace(t *testing.T) {
+	for _, experimental := range []bool{false, true} {
+		t.Run(fmt.Sprint(experimental), func(t *testing.T) {
+			var installed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Model, Name string }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/show":
+					if req.Model == "cloud/writer" && !installed.Load() {
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprint(w, `{}`)
+				case "/api/pull":
+					if req.Name != "cloud/writer" && req.Model != "cloud/writer" {
+						t.Errorf("unexpected pull: %+v", req)
+					}
+					installed.Store(true)
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			client, err := api.ClientFromEnvironment()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			cmd.Flags().Bool(experimentalChatFlag, experimental, "")
+			_, got, err := showOrPullModel(cmd, client, "cloud/writer", "", false, "run")
+			want := "cloud/writer"
+			if experimental {
+				want = "writer:cloud"
+			}
+			if err != nil || got != want || installed.Load() == experimental {
+				t.Fatalf("resolved %q, pulled %v, err %v", got, installed.Load(), err)
 			}
 		})
 	}

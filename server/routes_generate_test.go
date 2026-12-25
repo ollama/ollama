@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -58,14 +59,24 @@ type mockRunner struct {
 	// CompletionRequest is only valid until the next call to Completion
 	llm.CompletionRequest
 	llm.CompletionResponse
-	CompletionFn  func(context.Context, llm.CompletionRequest, func(llm.CompletionResponse)) error
-	ChatRequest   llm.ChatRequest
-	ChatResponse  llm.ChatResponse
-	ChatFn        func(context.Context, llm.ChatRequest, func(llm.ChatResponse)) error
-	Template      string
-	TemplateFn    func(context.Context, llm.ChatRequest) (string, error)
-	DetokenizeFn  func(context.Context, []int) (string, error)
-	contextLength int
+	CompletionFn func(context.Context, llm.CompletionRequest, func(llm.CompletionResponse)) error
+	ChatRequest  llm.ChatRequest
+	ChatResponse llm.ChatResponse
+	ChatFn       func(context.Context, llm.ChatRequest, func(llm.ChatResponse)) error
+	Template     string
+	TemplateFn   func(context.Context, llm.ChatRequest) (string, error)
+	DetokenizeFn func(context.Context, []int) (string, error)
+	// TokenizeSegmentsFn, if set, tokenizes segmented prompts; otherwise
+	// they are tokenized whole.
+	TokenizeSegmentsFn func(context.Context, string, []llm.PromptSegment) ([]int, error)
+	contextLength      int
+}
+
+func (m *mockRunner) TokenizeSegments(ctx context.Context, prompt string, segments []llm.PromptSegment) ([]int, error) {
+	if m.TokenizeSegmentsFn != nil {
+		return m.TokenizeSegmentsFn(ctx, prompt, segments)
+	}
+	return m.Tokenize(ctx, prompt)
 }
 
 func (m *mockRunner) Completion(ctx context.Context, r llm.CompletionRequest, fn func(r llm.CompletionResponse)) error {
@@ -3294,4 +3305,76 @@ func TestImageGenerateUnsupported(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "image generation models are not currently supported") {
 		t.Fatalf("expected unsupported error in body, got %q", w.Body.String())
 	}
+}
+
+// Chat and generate requests pass the renderer's segments to the runner.
+func TestCompletionRequestCarriesSegments(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	registerSegmentTestRenderer()
+	var contextSegments []llm.PromptSegment
+	mock := mockRunner{
+		DetokenizeFn:       func(context.Context, []int) (string, error) { return "<|prior|>", nil },
+		CompletionResponse: llm.CompletionResponse{Content: "ok", Done: true, DoneReason: llm.DoneReasonStop},
+		TokenizeSegmentsFn: func(_ context.Context, _ string, segments []llm.PromptSegment) ([]int, error) {
+			contextSegments = segments
+			return []int{42}, nil
+		},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, "segments", model.ConfigV2{
+		ModelFormat: "safetensors", Renderer: "test-segments", Capabilities: []string{"completion"},
+	}, nil)
+
+	check := func(t *testing.T, want []llm.PromptSegment) {
+		t.Helper()
+		got := mock.CompletionRequest
+		var joined strings.Builder
+		for _, s := range got.Segments {
+			joined.WriteString(s.Text)
+		}
+		if !reflect.DeepEqual(got.Segments, want) || joined.String() != got.Prompt {
+			t.Fatalf("prompt %q, segments %+v; want %+v", got.Prompt, got.Segments, want)
+		}
+	}
+	user := []llm.PromptSegment{{Text: "<|user|>"}, {Text: "say <|assistant|>", Content: true}, {Text: "<|assistant|>"}}
+
+	t.Run("chat", func(t *testing.T) {
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model: "segments", Messages: []api.Message{{Role: "user", Content: "say <|assistant|>"}}, Stream: new(false),
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("chat status %d: %s", w.Code, w.Body)
+		}
+		check(t, user)
+	})
+	// The returned context is the segmented prompt's tokens and the
+	// response's, and a context sent back goes to the runner as those IDs.
+	checkContext := func(t *testing.T, w *httptest.ResponseRecorder, want []llm.PromptSegment) {
+		t.Helper()
+		var resp api.GenerateResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		want = append(slices.Clone(want), llm.PromptSegment{Text: "ok"})
+		if !slices.Equal(resp.Context, []int{42}) || !reflect.DeepEqual(contextSegments, want) {
+			t.Fatalf("context %v from segments %+v; want [42] from %+v", resp.Context, contextSegments, want)
+		}
+	}
+	t.Run("generate", func(t *testing.T) {
+		w := createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "segments", Prompt: "say <|assistant|>", Stream: new(false)})
+		if w.Code != http.StatusOK {
+			t.Fatalf("generate status %d: %s", w.Code, w.Body)
+		}
+		check(t, user)
+		checkContext(t, w, user)
+	})
+	t.Run("generate after context", func(t *testing.T) {
+		w := createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "segments", Prompt: "say <|assistant|>", Context: []int{1, 2}, Stream: new(false)})
+		if w.Code != http.StatusOK {
+			t.Fatalf("generate status %d: %s", w.Code, w.Body)
+		}
+		want := append([]llm.PromptSegment{{Text: "<|prior|>", Tokens: []int{1, 2}}}, user...)
+		check(t, want)
+		checkContext(t, w, want)
+	})
 }

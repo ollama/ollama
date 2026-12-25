@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/ollama/ollama/auth"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -36,12 +38,51 @@ type ErrorResponse struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
+// Cloud returns token counts only in the error message.
+var cloudPromptTooLong = regexp.MustCompile(`^The prompt is too long: ([0-9]+), model maximum context length: ([0-9]+)(?: \(ref: [^()]+\))?$`)
+
+func cloudPromptCounts(message string) (tokens, limit int, ok bool) {
+	m := cloudPromptTooLong.FindStringSubmatch(message)
+	if m == nil {
+		return 0, 0, false
+	}
+	tokens, err := strconv.Atoi(m[1])
+	limit, limitErr := strconv.Atoi(m[2])
+	return tokens, limit, err == nil && limitErr == nil && limit > 0 && tokens >= limit
+}
+
+// IsPromptTooLong recognizes context overflow from a web search follow-up.
+func IsPromptTooLong(err error) bool {
+	var tooLong errtypes.PromptTooLongError
+	if errors.As(err, &tooLong) {
+		return true
+	}
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	_, _, ok := cloudPromptCounts(status.ErrorMessage)
+	return ok
+}
+
+// PromptTooLongMessage includes the counts used by clients to compact history.
+func PromptTooLongMessage(tokens, limit int) string {
+	// A prompt that fills the window must leave at least one generation slot.
+	if tokens == limit {
+		limit--
+	}
+	return fmt.Sprintf("prompt is too long: %d tokens > %d maximum", tokens, limit)
+}
+
 // NewError creates a new ErrorResponse with the appropriate error type based on HTTP status code
 func NewError(code int, message string) ErrorResponse {
 	var etype string
 	switch code {
 	case http.StatusBadRequest:
 		etype = "invalid_request_error"
+		if tokens, limit, ok := cloudPromptCounts(message); ok {
+			message = PromptTooLongMessage(tokens, limit)
+		}
 	case http.StatusUnauthorized:
 		etype = "authentication_error"
 	case http.StatusForbidden:
@@ -446,6 +487,9 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 		Stream:   &stream,
 		Tools:    tools,
 		Think:    think,
+		// Keep the entire prompt and stop generation when the context fills.
+		Truncate: new(false),
+		Shift:    new(false),
 	}
 	logutil.Trace("anthropic: converted request", "req", TraceChatRequest(convertedRequest))
 
@@ -732,7 +776,7 @@ func convertTool(t Tool) (api.Tool, bool, error) {
 
 // ToMessagesResponse converts an Ollama api.ChatResponse to an Anthropic MessagesResponse
 func ToMessagesResponse(id string, r api.ChatResponse) MessagesResponse {
-	var content []ContentBlock
+	content := []ContentBlock{}
 
 	if r.Message.Thinking != "" {
 		content = append(content, ContentBlock{
@@ -774,6 +818,9 @@ func ToMessagesResponse(id string, r api.ChatResponse) MessagesResponse {
 func mapStopReason(reason string, hasToolCalls bool) string {
 	if reason == "length" {
 		return "max_tokens"
+	}
+	if reason == "model_context_window_exceeded" {
+		return reason
 	}
 	if hasToolCalls {
 		return "tool_use"

@@ -28,6 +28,15 @@ type Parser interface {
 	HasThinkingSupport() bool
 }
 
+// CutOffParser is a Parser that needs to know if the token limit ended the
+// response. What it has by then can look like a whole tool call.
+type CutOffParser interface {
+	Parser
+	// CutOff is called before the last Add, which then leaves out an unfinished
+	// call instead of returning an error for it.
+	CutOff()
+}
+
 type ParserConstructor func() Parser
 
 type ParserRegistry struct {
@@ -76,6 +85,8 @@ func ParserForName(name string) Parser {
 		p = &Qwen3VLParser{hasThinkingSupport: true}
 	case "ministral":
 		p = &MinistralParser{hasThinkingSupport: false}
+	case "nemochonk":
+		p = &NemoChonkParser{}
 	case "passthrough":
 		return &PassthroughParser{}
 	case "harmony":

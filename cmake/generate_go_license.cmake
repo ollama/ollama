@@ -36,6 +36,16 @@ endif()
 set(_staging_dir "${BINARY_DIR}/go-license-files")
 file(REMOVE_RECURSE "${_staging_dir}")
 
+# go-licenses can't classify Chroma's combined MIT and OFL-1.1 notices.
+set(_chroma "github.com/alecthomas/chroma/v2")
+execute_process(
+    COMMAND "${GO_EXECUTABLE}" list -mod=readonly -find -f "{{.Dir}}" "${_chroma}"
+    WORKING_DIRECTORY "${SOURCE_DIR}"
+    OUTPUT_VARIABLE _chroma_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+file(COPY "${_chroma_dir}/COPYING" DESTINATION "${_staging_dir}/${_chroma}")
+
 foreach(_target IN LISTS TARGETS)
     list(FIND _supported_targets "${_target}" _target_index)
     if(_target_index EQUAL -1)
@@ -55,7 +65,7 @@ foreach(_target IN LISTS TARGETS)
     execute_process(
         COMMAND "${CMAKE_COMMAND}" -E env
             "GOOS=${_goos}" "GOARCH=${_goarch}" "CGO_ENABLED=1"
-            "${_tool}" save ${_packages}
+            "${_tool}" save ${_packages} --ignore "${_chroma}"
             --save_path "${_target_staging_dir}" --force
         WORKING_DIRECTORY "${SOURCE_DIR}"
         COMMAND_ERROR_IS_FATAL ANY)

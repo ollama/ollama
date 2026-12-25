@@ -1,11 +1,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -61,19 +58,14 @@ func TestAnthropicWebSearchThinking(t *testing.T) {
 {{ range .Messages }}{{ .Role }}: {{ .Content }}
 {{ range .ToolCalls }}{"name":"{{ .Function.Name }}","arguments":{{ .Function.Arguments }}}{{ end }}
 {{ end }}`, info)
-				followUps := make(chan api.ChatRequest, 1)
+				var followUp api.ChatRequest
 				router := gin.New()
-				router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)
-				router.POST("/api/chat", func(c *gin.Context) {
-					var body bytes.Buffer
-					var req api.ChatRequest
-					if err := json.NewDecoder(io.TeeReader(c.Request.Body, &body)).Decode(&req); err != nil {
-						t.Errorf("decode follow-up: %v", err)
-						c.AbortWithStatus(http.StatusBadRequest)
-						return
+				router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(lookupThinking), func(c *gin.Context) {
+					w := c.Writer.(*middleware.WebSearchAnthropicWriter)
+					w.LocalChat = func(ctx context.Context, req api.ChatRequest, yield func(api.ChatResponse) error) error {
+						followUp = req
+						return s.chat(ctx, req, yield)
 					}
-					c.Request.Body = io.NopCloser(&body)
-					followUps <- req
 					s.ChatHandler(c)
 				})
 				router.POST("/web_search", func(c *gin.Context) {
@@ -84,7 +76,6 @@ func TestAnthropicWebSearchThinking(t *testing.T) {
 				})
 				backend := httptest.NewServer(router)
 				defer backend.Close()
-				t.Setenv("OLLAMA_HOST", backend.URL)
 				originalEndpoint := anthropic.WebSearchEndpoint
 				anthropic.WebSearchEndpoint = backend.URL + "/web_search"
 				t.Cleanup(func() { anthropic.WebSearchEndpoint = originalEndpoint })
@@ -101,7 +92,6 @@ func TestAnthropicWebSearchThinking(t *testing.T) {
 				if searches.Load() != 1 || completions.Load() != 2 {
 					t.Fatalf("searches=%d completions=%d, want 1 search and 2 completions", searches.Load(), completions.Load())
 				}
-				followUp := <-followUps
 				var gotThink any
 				if followUp.Think != nil {
 					gotThink = followUp.Think.Value
