@@ -1363,6 +1363,21 @@ func TestChatEditKeepsAttachmentsWithSameName(t *testing.T) {
 			attachments: `[{"filename":"other.txt","index":3}]`,
 			want:        []store.File{other},
 		},
+		{
+			name:        "index out of range with a repeated name",
+			attachments: `[{"filename":"notes.txt","index":3},{"filename":"other.txt","index":2}]`,
+			want:        []store.File{other},
+		},
+		{
+			name:        "index of another file with a repeated name",
+			attachments: `[{"filename":"notes.txt","index":2},{"filename":"other.txt","index":2}]`,
+			want:        []store.File{other},
+		},
+		{
+			name:        "no index with a repeated name",
+			attachments: `[{"filename":"notes.txt"}]`,
+			want:        []store.File{first},
+		},
 	}
 
 	for _, tt := range tests {

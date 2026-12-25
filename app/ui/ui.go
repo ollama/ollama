@@ -708,20 +708,24 @@ func reconstructBrowserState(messages []store.Message, defaultViewTokens int) *r
 }
 
 // findAttachment returns the stored file that ref points to. File names are not
-// unique within a message, so the position in ref is preferred, and the name is
-// used only when there is no file with that name at that position.
+// unique within a message, so the position in ref is preferred. When the file at
+// that position does not match, the name is used only if a single file has it.
+// References without a position get the first file with that name.
 func findAttachment(files []store.File, ref responses.Attachment) (store.File, bool) {
-	if ref.Index != nil {
-		if i := *ref.Index; i >= 0 && i < len(files) && files[i].Filename == ref.Filename {
-			return files[i], true
+	var matches []store.File
+	for i, file := range files {
+		if file.Filename != ref.Filename {
+			continue
 		}
-	}
-	for _, file := range files {
-		if file.Filename == ref.Filename {
+		if ref.Index != nil && *ref.Index == i {
 			return file, true
 		}
+		matches = append(matches, file)
 	}
-	return store.File{}, false
+	if len(matches) == 0 || (ref.Index != nil && len(matches) > 1) {
+		return store.File{}, false
+	}
+	return matches[0], true
 }
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
