@@ -193,6 +193,7 @@ console.log(response.message.content);
 - [AI Studio](https://github.com/MindWorkAI/AI-Studio) - Multi-provider desktop IDE
 - [Reins](https://github.com/ibrahimcetin/reins) - Parameter tuning and reasoning model support
 - [ConfiChat](https://github.com/1runeberg/confichat) - Privacy-focused with optional encryption
+- [MU-TH-UR](https://github.com/thearmaguedon84-alt/MU-TH-UR) - Offline French voice assistant for Windows with an Alien-inspired interface
 - [LLocal.in](https://github.com/kartikm7/llocal) - Electron desktop client
 - [MindMac](https://mindmac.app) - AI chat client for Mac
 - [Msty](https://msty.app) - Multi-model desktop client
