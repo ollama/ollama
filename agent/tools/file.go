@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -223,6 +224,8 @@ func sniffImageKind(file *os.File) (string, error) {
 	return readImageKinds[http.DetectContentType(buf[:n])], nil
 }
 
+var windowsAlias = regexp.MustCompile(`[. ]$|~[0-9]`)
+
 // projectEdit keeps the normal review policy unless Ask can verify that the
 // entire path is an ordinary file in the project, including for new files.
 type projectEdit struct{}
@@ -248,7 +251,7 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 	// missing directories, so check the names of the entire suffix too.
 	var current string
 	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
-		if strings.HasPrefix(part, ".") {
+		if strings.HasPrefix(part, ".") || windowsAlias.MatchString(part) {
 			return false
 		}
 		current = filepath.Join(current, part)

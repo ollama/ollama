@@ -648,7 +648,10 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 		}
 	}
 
-	protected := []string{outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md"}
+	protected := []string{
+		outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md",
+		"AGENTS.md.", "AGENTS.md ", "server.key.", "GIT~1/hooks/pre-commit",
+	}
 	if err := os.Symlink(".", filepath.Join(dir, "alias")); err == nil {
 		protected = append(protected, "alias/new.txt")
 	}
