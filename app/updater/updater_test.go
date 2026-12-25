@@ -526,6 +526,56 @@ func TestAutoUpdateDisabledSkipsDownload(t *testing.T) {
 	}
 }
 
+func TestBackgroundCheckerRemovesPartialDownloads(t *testing.T) {
+	UpdateStageDir = t.TempDir()
+	UpdateCheckInitialDelay = 5 * time.Millisecond
+	UpdateCheckInterval = 5 * time.Millisecond
+
+	staged := filepath.Join(UpdateStageDir, "etag", Installer)
+	partial := staged + ".partial"
+	if err := os.MkdirAll(filepath.Dir(staged), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{staged, partial} {
+		if err := os.WriteFile(name, []byte("installer"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No update is offered, so no download runs to clear the stage dir.
+	checked := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+	}))
+	defer server.Close()
+	UpdateCheckURLBase = server.URL + "/update.json"
+
+	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
+	defer updater.Store.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checkerDone := updater.startBackgroundUpdaterChecker(ctx, func(string) error { return nil })
+	defer stopChecker(t, cancel, checkerDone)
+
+	select {
+	case <-checked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no update check ran")
+	}
+
+	if _, err := os.Stat(partial); !os.IsNotExist(err) {
+		t.Errorf("partial download was not removed: %v", err)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("finished download should be kept: %v", err)
+	}
+}
+
 func TestAutoUpdateReenabledDownloadsUpdate(t *testing.T) {
 	UpdateStageDir = t.TempDir()
 	var downloadAttempted atomic.Bool
