@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -187,6 +188,52 @@ func TestDownloadNewReleaseDoesNotUseRawETagAsPathComponent(t *testing.T) {
 	}
 	if string(got) != string(payload) {
 		t.Fatalf("unexpected staged payload %q", got)
+	}
+}
+
+func TestDownloadNewReleaseRemovesInterruptedDownload(t *testing.T) {
+	oldStageDir := UpdateStageDir
+	oldInstaller := Installer
+	oldVerifyDownload := VerifyDownload
+	oldUpdateDownloaded := UpdateDownloaded
+	defer func() {
+		UpdateStageDir = oldStageDir
+		Installer = oldInstaller
+		VerifyDownload = oldVerifyDownload
+		UpdateDownloaded = oldUpdateDownloaded
+	}()
+	UpdateStageDir = t.TempDir()
+	Installer = "OllamaSetup.exe"
+	UpdateDownloaded = false
+	VerifyDownload = func() error {
+		t.Error("an interrupted download should not be verified")
+		return nil
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			// Promise more than is sent, so the connection drops mid-body.
+			w.Header().Set("Content-Length", "1024")
+			_, _ = w.Write([]byte("partial"))
+		}
+	}))
+	defer server.Close()
+
+	updater := &Updater{}
+	err := updater.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: server.URL + "/" + Installer})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("DownloadNewRelease error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	if UpdateDownloaded {
+		t.Fatal("UpdateDownloaded should be false after an interrupted download")
+	}
+
+	files, err := filepath.Glob(filepath.Join(UpdateStageDir, "*", "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("interrupted download left files behind: %v", files)
 	}
 }
 
