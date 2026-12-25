@@ -1275,15 +1275,18 @@ func TestLFM2Parser_ImagePlaceholdersPreserved(t *testing.T) {
 func TestLFM2JSONToolCall(t *testing.T) {
 	const call = "<tool_call>\n" + `{"name": "get_weather", "arguments": {"location": "Boston"}}` + "\n</tool_call>"
 	const reasoning = "<think>Checking the city.</think>"
+	const boston = `{"location":"Boston"}`
+	const largeIDs = `{"id":9007199254740993,"items":[{"id":9007199254740995}]}`
 	tools := []api.Tool{{Function: api.ToolFunction{Name: "get_weather"}}}
 	for _, tc := range []struct {
-		name, input, content, thinking string
-		think                          bool
+		name, input, content, thinking, args string
+		think                                bool
 	}{
-		{"direct", call, "", "", false},
-		{"inline reasoning", reasoning + "\n" + call, reasoning, "", false},
-		{"separate reasoning", reasoning + call, "", "Checking the city.", true},
-		{"arguments first", `<tool_call>{"arguments":{"location":"Boston"},"name":"get_weather"}</tool_call>`, "", "", false},
+		{"exact integer IDs", `<tool_call>{"name":"get_weather","arguments":` + largeIDs + `}</tool_call>`, "", "", largeIDs, false},
+		{"direct", call, "", "", boston, false},
+		{"inline reasoning", reasoning + "\n" + call, reasoning, "", boston, false},
+		{"separate reasoning", reasoning + call, "", "Checking the city.", boston, true},
+		{"arguments first", `<tool_call>{"arguments":{"location":"Boston"},"name":"get_weather"}</tool_call>`, "", "", boston, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for split := 0; split <= len(tc.input); split++ {
@@ -1298,8 +1301,8 @@ func TestLFM2JSONToolCall(t *testing.T) {
 					t.Fatalf("split %d: text=%q thinking=%q calls=%v err=%v", split, text+end, thinking+thought, calls, err)
 				}
 				f := calls[0].Function
-				if f.Index != 0 || f.Name != "get_weather" || f.Arguments.String() != `{"location":"Boston"}` {
-					t.Fatalf("split %d: got %v", split, f)
+				if f.Index != 0 || f.Name != "get_weather" || f.Arguments.String() != tc.args {
+					t.Fatalf("split %d: got call %d %s(%s), want get_weather(%s)", split, f.Index, f.Name, f.Arguments.String(), tc.args)
 				}
 			}
 		})
@@ -1322,6 +1325,7 @@ func TestLFM2JSONToolCallPreservesText(t *testing.T) {
 		{"reasoning", "<think>" + call + "</think>", tools, nil},
 		{"truncated", call[:len(call)-1], tools, nil},
 		{"partial tag", "<tool_", tools, nil},
+		{"partial thinking close", "<think>Checking</thi", tools, nil},
 		{"malformed", `<tool_call>{"name":"get_weather","arguments":{,}}</tool_call>`, tools, nil},
 		{"missing", `<tool_call>{"name":"get_weather"}</tool_call>`, tools, nil},
 		{"null", `<tool_call>{"name":"get_weather","arguments":null}</tool_call>`, tools, nil},

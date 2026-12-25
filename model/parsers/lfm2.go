@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/logutil"
 )
 
@@ -144,7 +145,7 @@ func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, 
 		}
 	}
 
-	events := p.parseEvents(done)
+	events := p.parseEvents()
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -157,6 +158,18 @@ func (p *LFM2Parser) Add(s string, done bool) (content string, thinking string, 
 			thinkingSb.WriteString(event.content)
 		case lfm2EventContent:
 			contentSb.WriteString(event.content)
+		}
+	}
+
+	// A standalone JSON call is only unambiguous at the end of the turn.
+	// Flush partial tags and examples followed by prose as ordinary content.
+	if done && p.allowJSON && p.state == LFM2CollectingContent && p.buffer.Len() > 0 {
+		raw := p.buffer.String()
+		p.buffer.Reset()
+		if call, ok := p.decodeJSONCall(strings.TrimSpace(raw)); ok {
+			toolCalls = append(toolCalls, call)
+		} else {
+			contentSb.WriteString(raw)
 		}
 	}
 
@@ -194,66 +207,61 @@ func (p *LFM2Parser) toolCallsAllowed(calls []api.ToolCall) bool {
 
 // With thinking disabled LFM2.5 may still return a leading <think> block.
 // Stream it verbatim, keeping just enough to recognize a split closing tag.
-func (p *LFM2Parser) inlineThought(s string, done bool) ([]lfm2Event, bool) {
-	before, after, closed := strings.Cut(s, lfm2ThinkingCloseTag)
-	p.inlineThinking = !closed
-	if closed {
-		before = s[:len(before)+len(lfm2ThinkingCloseTag)]
-	} else if !done {
-		n := len(s) - overlap(s, lfm2ThinkingCloseTag)
-		before, after = s[:n], s[n:]
+func (p *LFM2Parser) inlineThought(s string) ([]lfm2Event, bool) {
+	end := strings.Index(s, lfm2ThinkingCloseTag)
+	p.inlineThinking = end < 0
+	if p.inlineThinking {
+		end = len(s) - overlap(s, lfm2ThinkingCloseTag)
+	} else {
+		end += len(lfm2ThinkingCloseTag)
 	}
 	p.buffer.Reset()
-	p.buffer.WriteString(after)
-	return []lfm2Event{lfm2EventContent{before}}, closed
+	p.buffer.WriteString(s[end:])
+	return []lfm2Event{lfm2EventContent{s[:end]}}, !p.inlineThinking
 }
 
 // Require exactly one name and one arguments object, in either order.
-func (p *LFM2Parser) decodeJSONCall(body string) (api.ToolCall, bool) {
-	var call api.ToolCall
+func (p *LFM2Parser) decodeJSONCall(raw string) (api.ToolCall, bool) {
+	body, open := strings.CutPrefix(raw, lfm2JSONOpen)
+	body, close := strings.CutSuffix(body, lfm2JSONClose)
+	if !open || !close {
+		return api.ToolCall{}, false
+	}
+
 	dec := json.NewDecoder(strings.NewReader(body))
 	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
-		return call, false
+		return api.ToolCall{}, false
 	}
+	var name string
 	var args *api.ToolCallFunctionArguments
+	// Consume each field once so duplicate keys cannot override a call.
+	fields := map[string]any{"name": &name, "arguments": &args}
 	for dec.More() {
-		key, err := dec.Token()
-		if err != nil {
-			return call, false
+		token, err := dec.Token()
+		key, _ := token.(string)
+		dst, ok := fields[key]
+		if err != nil || !ok || dec.Decode(dst) != nil {
+			return api.ToolCall{}, false
 		}
-		switch key {
-		case "name":
-			if call.Function.Name != "" || dec.Decode(&call.Function.Name) != nil {
-				return call, false
-			}
-			if _, ok := p.toolNames[call.Function.Name]; !ok {
-				return call, false
-			}
-		case "arguments":
-			if args != nil || dec.Decode(&args) != nil || args == nil {
-				return call, false
-			}
-		default:
-			return call, false
-		}
+		delete(fields, key)
 	}
-	if args == nil || call.Function.Name == "" {
-		return call, false
+	if _, ok := p.toolNames[name]; !ok || args == nil {
+		return api.ToolCall{}, false
 	}
 	if end, err := dec.Token(); err != nil || end != json.Delim('}') || strings.TrimSpace(body[dec.InputOffset():]) != "" {
-		return call, false
+		return api.ToolCall{}, false
 	}
-	call.Function.Arguments = *args
-	return call, true
+	toolargs.KeepNumbers(args)
+	return api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: *args}}, true
 }
 
-func (p *LFM2Parser) parseEvents(done bool) []lfm2Event {
+func (p *LFM2Parser) parseEvents() []lfm2Event {
 	var all []lfm2Event
 
 	keepLooping := true
 	for keepLooping {
 		var events []lfm2Event
-		events, keepLooping = p.eat(done)
+		events, keepLooping = p.eat()
 		if len(events) > 0 {
 			all = append(all, events...)
 		}
@@ -262,7 +270,7 @@ func (p *LFM2Parser) parseEvents(done bool) []lfm2Event {
 	return all
 }
 
-func (p *LFM2Parser) eat(done bool) ([]lfm2Event, bool) {
+func (p *LFM2Parser) eat() ([]lfm2Event, bool) {
 	var events []lfm2Event
 	bufStr := p.buffer.String()
 	if bufStr == "" {
@@ -374,27 +382,14 @@ func (p *LFM2Parser) eat(done bool) ([]lfm2Event, bool) {
 			}
 		}
 
-		// Only accept a standalone JSON call at the start of the answer.
-		// Wait for the final chunk so trailing prose disqualifies examples.
+		// Buffer only a leading JSON call or a possible opening tag.
 		if p.allowJSON {
 			trimmed := strings.TrimLeftFunc(bufStr, unicode.IsSpace)
 			if p.inlineThinking || strings.HasPrefix(trimmed, lfm2ThinkingOpenTag) {
-				return p.inlineThought(bufStr, done)
+				return p.inlineThought(bufStr)
 			}
-			if !done && (strings.HasPrefix(lfm2ThinkingOpenTag, trimmed) || strings.HasPrefix(lfm2JSONOpen, trimmed)) {
+			if strings.HasPrefix(lfm2ThinkingOpenTag, trimmed) || strings.HasPrefix(lfm2JSONOpen, trimmed) || strings.HasPrefix(trimmed, lfm2JSONOpen) {
 				return nil, false
-			}
-			if body, ok := strings.CutPrefix(trimmed, lfm2JSONOpen); ok {
-				if !done {
-					return nil, false
-				}
-				p.buffer.Reset()
-				if body, ok = strings.CutSuffix(strings.TrimSpace(body), lfm2JSONClose); ok {
-					if call, valid := p.decodeJSONCall(body); valid {
-						return []lfm2Event{lfm2EventToolCall{call}}, false
-					}
-				}
-				return []lfm2Event{lfm2EventContent{bufStr}}, false
 			}
 			p.allowJSON = false
 		}
