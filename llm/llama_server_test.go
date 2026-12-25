@@ -3247,10 +3247,13 @@ func TestMemoryParsingWriter(t *testing.T) {
 				"llama_context: CPU output buffer size = 1 MiB\n",
 				"llama_kv_cache: MTL0 KV buffer size = 20 MiB\n",
 				"sched_new: sharing the compute buffers of the parent context\n",
-				"sched_reserve: MTL0 compute buffer size = 55 MiB\n",
+				"draft_sched_reserve: MTL0 compute buffer size = 55 MiB\n",
+				"srv    load_model: speculative decoding context initialized\n",
+				"srv  server_run_i: model loaded\n",
+				"draft_memory_update: MTL0 compute buffer size = 60 MiB\n",
 			},
-			wantGPU:   1075,
-			wantTotal: 1077,
+			wantGPU:   1080,
+			wantTotal: 1082,
 		},
 		{
 			name: "Metal + CPU",
@@ -3536,10 +3539,43 @@ func TestMemoryParsingRetry(t *testing.T) {
 	if r.gpuLayers != 0 || r.totalLayers != 10 {
 		t.Fatalf("stale layer counts after retry: %d/%d", r.gpuLayers, r.totalLayers)
 	}
-	_, _ = io.WriteString(retry, " MiB\nload_tensors: CUDA0 model buffer size = 700 MiB\n"+
+	_, _ = io.WriteString(retry, " MiB\nload_tensors: offloaded 10/10 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 700 MiB\n"+
+		"sched_reserve: CUDA_Host compute buffer size = 12 MiB\n"+
 		"mtmd_backends: using CPU backend\n")
+	if r.gpuLayers != 10 || r.totalLayers != 10 {
+		t.Fatalf("after retry offloaded %d/%d layers, want 10/10", r.gpuLayers, r.totalLayers)
+	}
 	if total, vram := r.MemorySize(); total != 720<<20 || vram != 700<<20 {
 		t.Fatalf("after retry got total %d, VRAM %d MiB, want 720, 700", total>>20, vram>>20)
+	}
+}
+
+func TestMemoryParsingReleasedDraft(t *testing.T) {
+	// llama-server loads the projector before deciding whether it can keep the draft.
+	const log = "load_tensors: CUDA0 model buffer size = 700 MiB\n" +
+		"sched_reserve: CUDA0 compute buffer size = 40 MiB\n" +
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n" +
+		"load_tensors: CUDA0 model buffer size = 350 MiB\n" +
+		"llama_context: CPU output buffer size = 1 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 30 MiB\n" +
+		"draft_sched_reserve: CUDA0 compute buffer size = 10 MiB\n" +
+		"mtmd_backends: using CUDA0 backend\n" +
+		"mtmd_context: CUDA0 compute buffer size = 15 MiB\n" +
+		"reserve_output: CUDA0 output buffer size = 5 MiB\n"
+	for _, reason := range []string{
+		"spec common_specu: no implementations specified for speculative decoding",
+		"srv    load_model: speculative decoding not supported by this context",
+		"srv    load_model: failed to initialize speculative decoding context: incompatible models",
+	} {
+		r := &llamaServerRunner{
+			status: NewStatusWriter(io.Discard),
+			launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20},
+		}
+		_, _ = io.WriteString(r.newLoadWriter(), log+reason+"\nsrv  server_run_i: model loaded\n")
+		if total, vram := r.MemorySize(); total != 780<<20 || vram != 780<<20 || r.vramByDevice["CUDA0"] != 780<<20 {
+			t.Errorf("%s: total/VRAM/CUDA0 = %d/%d/%d MiB, want 780 each", reason, total>>20, vram>>20, r.vramByDevice["CUDA0"]>>20)
+		}
 	}
 }
 
@@ -3559,12 +3595,21 @@ func TestMemoryParsingSeparateDraftBuffers(t *testing.T) {
 		"llama_kv_cache: CUDA0 KV buffer size = 40 MiB\n"+
 		"sched_reserve: flash attention disabled, recreating the memory with transposed V\n"+
 		"llama_kv_cache: CUDA0 KV buffer size = 35 MiB\n"+
-		"sched_reserve: CUDA0 compute buffer size = 10 MiB\n"+
+		"draft_sched_reserve: CUDA0 compute buffer size = 10 MiB\n"+
+		"srv    load_model: speculative decoding context initialized\n"+
 		"srv  server_run_i: model loaded\n"+
 		"sched_reserve: CUDA0 compute buffer size = 42 MiB\n"+
 		"memory_update: CUDA0 compute buffer size = 45 MiB\n")
 	if _, vram := r.MemorySize(); vram != 1040<<20 {
 		t.Fatalf("got %d MiB, want 1040", vram>>20)
+	}
+	_, _ = io.WriteString(w, "draft_sched_reserve: CUDA0 compute buffer size = 12 MiB\n")
+	if _, vram := r.MemorySize(); vram != 1042<<20 {
+		t.Fatalf("after draft reservation got %d MiB, want 1042", vram>>20)
+	}
+	_, _ = io.WriteString(w, "draft_memory_update: CUDA0 compute buffer size = 15 MiB\n")
+	if _, vram := r.MemorySize(); vram != 1045<<20 {
+		t.Fatalf("after draft growth got %d MiB, want 1045", vram>>20)
 	}
 }
 

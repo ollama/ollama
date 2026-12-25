@@ -156,6 +156,7 @@ type llamaServerRunner struct {
 	memoryMu           sync.RWMutex
 	memTotal           uint64 // actual total buffer size parsed from llama-server logs (bytes)
 	memGPU             uint64 // actual GPU buffer size parsed from llama-server logs (bytes)
+	memCPUProjector    uint64 // projector weights on CPU, independent of text layer placement
 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
@@ -1302,6 +1303,7 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	defer s.memoryMu.Unlock()
 
 	s.memTotal, s.memGPU = 0, 0
+	s.memCPUProjector = 0
 	s.memModelFileBacked, s.memCPUMappedModel = 0, 0
 	s.totalLayers = s.launch.modelLayers
 	s.gpuLayers, s.gpuLayerOverflow = 0, 0
@@ -3028,11 +3030,12 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 }
 
 // MemorySize returns total and GPU memory usage parsed from llama-server's
-// post-load log output. Full model-layer offload is reported as 100% GPU.
+// post-load log output. A CPU projector can remain even with all text layers on GPU.
 func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	s.memoryMu.RLock()
 	memTotal := s.memTotal
 	memGPU := s.memGPU
+	memCPUProjector := s.memCPUProjector
 	memModelFileBacked := s.memModelFileBacked
 	memCPUMappedModel := s.memCPUMappedModel
 	totalLayers := s.totalLayers
@@ -3056,7 +3059,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 			}
 		}
 		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 {
-			total = vram
+			total = vram + memCPUProjector
 		}
 		return total, vram
 	}
@@ -3112,7 +3115,7 @@ type memoryParsingWriter struct {
 	runner        *llamaServerRunner
 	buffers       map[memoryBufferKey]uint64
 	partial       strings.Builder
-	draft         bool
+	loadingDraft  bool
 	sawContext    bool
 	sharedCompute bool
 }
@@ -3193,15 +3196,25 @@ func (w *memoryParsingWriter) parseLineLocked(line string) {
 	switch {
 	case strings.Contains(line, "common_speculative_init_result: loading draft model"),
 		strings.Contains(line, "common_speculative_init_result: creating MTP draft context"):
-		w.draft, w.sharedCompute = true, false
+		w.loadingDraft, w.sharedCompute = true, false
+	case w.loadingDraft && (strings.Contains(line, "no implementations specified for speculative decoding") ||
+		strings.Contains(line, "speculative decoding not supported by this context") ||
+		strings.Contains(line, "failed to initialize speculative decoding context")):
+		// llama-server frees the draft if speculation cannot start.
+		for k := range w.buffers {
+			if k.draft {
+				delete(w.buffers, k)
+			}
+		}
+		w.loadingDraft = false
+		w.updateRunnerMemoryLocked()
 	case strings.HasSuffix(strings.TrimSpace(line), ": model loaded"):
-		// Later reservations on the first request belong to the main context.
-		w.draft = false
+		w.loadingDraft = false
 	case strings.Contains(line, "sched_new: sharing the compute buffers"):
 		w.sharedCompute = true
 	case strings.Contains(line, "sched_reserve: flash attention disabled, recreating the memory"):
 		for k := range w.buffers {
-			if k.draft == w.draft && (k.kind == "KV" || k.kind == "RS" || k.kind == "rotation") {
+			if k.draft == w.loadingDraft && (k.kind == "KV" || k.kind == "RS" || k.kind == "rotation") {
 				delete(w.buffers, k)
 			}
 		}
@@ -3212,7 +3225,7 @@ func (w *memoryParsingWriter) parseLineLocked(line string) {
 			return
 		}
 		if mib, err := strconv.ParseFloat(m[4], 64); err == nil {
-			key := memoryBufferKey{component: m[1], backend: m[2], kind: m[3], draft: w.draft}
+			key := memoryBufferKey{component: m[1], backend: m[2], kind: m[3]}
 			w.recordBufferLocked(key, uint64(mib*bytesPerMiB))
 		}
 	case r.launch.mmprojMemory > 0 && len(w.buffers) > 0 && strings.Contains(line, "mtmd_backends:"):
@@ -3220,7 +3233,7 @@ func (w *memoryParsingWriter) parseLineLocked(line string) {
 		if m := projectorBackendRegex.FindStringSubmatch(line); m != nil {
 			w.recordBufferLocked(memoryBufferKey{backend: m[1], kind: "projector"}, r.launch.mmprojMemory)
 		}
-	case !w.draft:
+	case !w.loadingDraft:
 		// The draft reports free memory after the main model has loaded.
 		r.parsePlacementLocked(line)
 	}
@@ -3249,7 +3262,7 @@ func (s *llamaServerRunner) parsePlacementLocked(line string) {
 func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint64) {
 	// Weights are logged together, before the context. Another main model
 	// replaces a fit probe. Older servers log the host output only once.
-	if key.kind == "model" && !key.draft && w.sawContext {
+	if key.kind == "model" && !w.loadingDraft && w.sawContext {
 		for k := range w.buffers {
 			if k.kind != "output" || isGPUBuffer(k.backend) {
 				delete(w.buffers, k)
@@ -3263,18 +3276,23 @@ func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint6
 	switch key.kind {
 	case "model", "KV", "rotation", "RS":
 		// Weight shards and separate full and sliding-window caches coexist.
+		key.draft = w.loadingDraft
 		size += w.buffers[key]
 	case "output":
+		// The projector's reserve_output can run during draft initialization.
+		key.draft = w.loadingDraft && key.component == "llama_context"
 		// Each context has one host output. A fit probe can use CPU and
 		// the final load can instead use pinned host memory.
 		if !isGPUBuffer(key.backend) {
 			key.backend = "CPU"
 		}
 	case "compute":
-		// A reservation reports the entire pool, including when it grows.
-		if key.component == "sched_reserve" || key.component == "memory_update" {
+		// Either context can grow its pool after startup. Older servers
+		// only identify the draft by the order of the load messages.
+		component, draft := strings.CutPrefix(key.component, "draft_")
+		if component == "sched_reserve" || component == "memory_update" {
 			key.component = "sched_reserve"
-			key.draft = w.draft && !w.sharedCompute
+			key.draft = (draft || w.loadingDraft) && !w.sharedCompute
 		}
 		size = max(size, w.buffers[key])
 	}
@@ -3283,7 +3301,7 @@ func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint6
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
-	var total, gpu, modelFileBacked, cpuMappedModel uint64
+	var total, gpu, modelFileBacked, cpuMappedModel, cpuProjector uint64
 	byDevice := make(map[string]uint64)
 
 	for key, buffer := range w.buffers {
@@ -3305,11 +3323,14 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 		if onGPU {
 			gpu += buffer
 			byDevice[deviceName(key.backend)] += buffer
+		} else if key.kind == "projector" {
+			cpuProjector += buffer
 		}
 	}
 
 	w.runner.memTotal = total
 	w.runner.memGPU = gpu
+	w.runner.memCPUProjector = cpuProjector
 	w.runner.memModelFileBacked = modelFileBacked
 	w.runner.memCPUMappedModel = cpuMappedModel
 	w.runner.vramByDevice = byDevice
