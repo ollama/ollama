@@ -57,6 +57,9 @@ export type State = {
   trail: string[];
   at: number;
   pulls: Record<string, Pull>;
+  // updates are the models updated from each chat, by its ID, each a line in
+  // it after what was said by then.
+  updates: Record<string, { model: string; after?: Block }>;
   // removing are models being taken off this computer, while it can be undone.
   removing: string[];
   // skipped are the chats where the person skipped what using the web needs.
@@ -126,6 +129,7 @@ let state: State = {
   trail: [],
   at: -1,
   pulls: {},
+  updates: {},
   removing: [],
   skipped: [],
   toast: "",
@@ -567,6 +571,9 @@ export async function newChat() {
     // A chat whose message is held is still empty, so it's the new one:
     // the message goes back in the box.
     if (state.ask?.chat === chat.id) dropAsk();
+    // Nor does it still say a model was updated.
+    const { [chat.id]: was, ...updates } = state.updates;
+    if (was && state.pulls[was.model]?.done) set({ updates });
     await openChat(chat.id);
   } catch (err) {
     toast(err);
@@ -949,6 +956,18 @@ export function pull(model: string) {
   call("model.pull", { model }).catch(toast);
 }
 
+// update downloads a model's newer version, which the chat open shows.
+export function update(model: string) {
+  const open = state.open;
+  if (open) {
+    const after = open.blocks[open.blocks.length - 1];
+    set({
+      updates: { ...state.updates, [open.chat.id]: { model, after } },
+    });
+  }
+  pull(model);
+}
+
 // pickModel uses a model picked in the model menu, one to download as it
 // downloads. One found on ollama.com is listed from then on, which for one in
 // the cloud takes a download too, of next to nothing.
@@ -1048,8 +1067,9 @@ export function show(page: Page) {
 }
 
 // blank says the chat open has nothing said in it yet.
-export function blank({ open, ask }: State = state): boolean {
-  return !!open && !open.blocks.length && ask?.chat !== open.chat.id;
+export function blank({ open, ask, updates }: State = state): boolean {
+  const id = open?.chat.id;
+  return !!id && !open!.blocks.length && ask?.chat !== id && !updates[id];
 }
 
 // draft puts text in the message box of the chat that's open.

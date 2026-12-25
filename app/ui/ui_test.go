@@ -776,3 +776,16 @@ func TestSearch(t *testing.T) {
 		}
 	}
 }
+
+func TestPullError(t *testing.T) {
+	for text, want := range map[string]string{
+		"max retries exceeded: dial tcp: lookup registry.ollama.ai: no such host":             "check your internet connection",
+		"max retries exceeded: write /models/blobs/sha256-1-partial: no space left on device": "there isn't enough room on the disk",
+		"write C:\\models\\blobs\\1: There is not enough space on the disk.":                  "there isn't enough room on the disk",
+		"digest mismatch, file must be downloaded again":                                      "digest mismatch, file must be downloaded again",
+	} {
+		if got := pullError(text); got != want {
+			t.Errorf("pullError(%q) = %q, want %q", text, got, want)
+		}
+	}
+}

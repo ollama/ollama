@@ -23,12 +23,12 @@ import {
   changeLast,
   discard,
   get,
-  pull as startPull,
   send,
   stop,
   takeDraft,
   toast,
   unqueue,
+  update,
   useStore,
 } from "./store";
 import type { Attached, Outgoing, Queued } from "./types";
@@ -244,7 +244,6 @@ export function Composer({
       >
         {intro}
         <WaitingPill scroller={scroller} />
-        {!centered && <Newer />}
         {!!open?.queued?.length && (
           <Waiting chat={open.chat.id} queued={open.queued} />
         )}
@@ -260,6 +259,7 @@ export function Composer({
           data-fills
           className={`raised relative flex w-full max-w-[712px] cursor-text flex-col rounded-[28px] p-[10px] ${canAdd ? "" : "pl-5"}`}
         >
+          {!busy && !open?.chat.incognito && <Newer />}
           {(text.startsWith("/") || word(text, cursor)) && (
             <Commands
               ref={commands}
@@ -369,12 +369,6 @@ export function Composer({
           <ModelMenu />
           <ContextMenu />
         </div>
-        {/* It comes a moment later, so it takes no room. */}
-        {centered && (
-          <div className="flex h-0 w-full items-start justify-center">
-            <Newer under />
-          </div>
-        )}
         {outro}
       </form>
     </>
@@ -472,15 +466,12 @@ function FileChip({ file, onRemove }: { file: Outgoing; onRemove(): void }) {
 // looked is what ollama.com said of each model this run: whether it has a
 // newer version. A notice closed, or a model updated, is as if it hadn't.
 const looked = new Map<string, boolean>();
-// updating are the models updating from the notice, which shows how far.
-const updating = new Set<string>();
 
-// Newer says that ollama.com has a newer version of the model in use, as the
-// Ollama app always did, and updates it: above the message box in a chat, or
-// under it on a new chat's page, where the greeting is above it.
-function Newer({ under }: { under?: boolean }) {
+// Newer floats over the message box while ollama.com has a newer version of the
+// model in use, as the Ollama app always said, and downloads it in the chat.
+// It waits for a reply to finish.
+function Newer() {
   const model = useStore((s) => s.app?.prefs.model ?? "");
-  const pull = useStore((s) => s.pulls[model]);
   const [newer, setNewer] = useState(false);
 
   useEffect(() => {
@@ -498,48 +489,34 @@ function Newer({ under }: { under?: boolean }) {
     };
   }, [model]);
 
-  const pulling = updating.has(model) && pull && !pull.done && !pull.error;
-  if (!newer && !pulling) return null;
+  if (!newer) return null;
   const close = () => {
     looked.set(model, false);
     setNewer(false);
+    focusComposer();
   };
   return (
-    <div
-      className={`${under ? "mt-4" : "absolute bottom-[calc(100%+8px)] left-1/2 -translate-x-1/2"} inline-flex items-center gap-2 float rounded-full py-1 pr-1.5 pl-3 text-[12.5px] whitespace-nowrap text-text2`}
-    >
-      {pulling ? (
-        <span className="py-0.5 pr-1.5">
-          Updating {modelName(model)}
-          {pull.total
-            ? ` · ${Math.round((100 * (pull.completed ?? 0)) / pull.total)}%`
-            : "…"}
-        </span>
-      ) : (
-        <>
-          A newer version of {modelName(model)} is available
-          <button
-            type="button"
-            onClick={() => {
-              close();
-              updating.add(model);
-              startPull(model);
-            }}
-            className="rounded-full px-2 py-0.5 font-medium text-ink hover:bg-hover"
-          >
-            Update
-          </button>
-          <button
-            type="button"
-            title="Close"
-            aria-label="Close"
-            onClick={close}
-            className="grid size-5 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink"
-          >
-            <Icon name="xmark" size={9} weight="semibold" />
-          </button>
-        </>
-      )}
+    <div className="absolute bottom-[calc(100%+8px)] left-1/2 flex max-w-full -translate-x-1/2 animate-rise cursor-default items-center gap-2 float rounded-full py-1 pr-1.5 pl-3 text-[12.5px] whitespace-nowrap text-text2">
+      <span className="truncate">A newer {modelName(model)} is available</span>
+      <button
+        type="button"
+        onClick={() => {
+          close();
+          update(model);
+        }}
+        className="rounded-full px-2 py-0.5 font-medium text-ink hover:bg-hover"
+      >
+        Update
+      </button>
+      <button
+        type="button"
+        title="Close"
+        aria-label="Close"
+        onClick={close}
+        className="grid size-5 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink"
+      >
+        <Icon name="xmark" size={9} weight="semibold" />
+      </button>
     </div>
   );
 }
@@ -629,7 +606,7 @@ function WaitingPill({
           ?.querySelector("[data-approval]")
           ?.scrollIntoView({ behavior: "smooth", block: "center" })
       }
-      className="float absolute bottom-[calc(100%+8px)] left-1/2 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] text-text2 hover:text-ink active:-translate-x-1/2"
+      className="float absolute bottom-[calc(100%+8px)] inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] text-text2 hover:text-ink"
     >
       Waiting for your answer
       <Icon name="arrow.down" size={10} weight="semibold" />

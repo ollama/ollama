@@ -4,7 +4,16 @@
 // Block is one part of a transcript (app/ui/chats.go).
 export type Block = {
   id: string;
-  kind: "user" | "text" | "thinking" | "tool" | "error" | "notice" | "end";
+  // An update is only the page's: a model updated from the chat.
+  kind:
+    | "user"
+    | "text"
+    | "thinking"
+    | "tool"
+    | "error"
+    | "notice"
+    | "end"
+    | "update";
   // Unix milliseconds.
   time?: number;
   text?: string;

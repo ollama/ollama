@@ -24,6 +24,7 @@ import {
   get,
   landed,
   openURL,
+  pull,
   setPrefs,
   showPanel,
   signIn,
@@ -41,6 +42,7 @@ import {
   Icon,
   Mark,
   Pill,
+  Progress,
   Switch,
   ago,
   askCard,
@@ -107,7 +109,9 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
   const retry =
     !working &&
     failed >= 0 &&
-    blocks.slice(failed + 1).every((b) => b.kind === "end")
+    blocks
+      .slice(failed + 1)
+      .every((b) => b.kind === "end" || b.kind === "update")
       ? blocks.findLast((b, i) => i < failed && b.kind === "user")?.id
       : undefined;
   // What the latest reply couldn't use the web for, unless it's been skipped.
@@ -185,7 +189,7 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
             {time && <Separator>{when(b.time!)}</Separator>}
             <div
               data-block={b.id}
-              className={`contents ${b.kind === "user" ? `[&>*]:mb-3 ${at > 0 && !time ? "[&>*]:mt-6" : ""}` : ""} ${going >= 0 && at > going ? "[&>*]:opacity-40" : ""} ${shown.current.ids.has(b.id) ? "" : b.kind === "user" ? "" : "[&>*]:animate-rise"}`}
+              className={`contents ${b.kind === "user" ? `[&>*]:mb-3 ${at > 0 && !time ? "[&>*]:mt-6" : ""}` : ""} ${going >= 0 && at > going ? "[&>*]:opacity-40" : ""} ${b.kind === "update" && at > 0 ? "[&>*]:mt-6" : ""} ${shown.current.ids.has(b.id) || b.kind === "user" ? "" : "[&>*]:animate-rise"}`}
             >
               <Guard instead={<Undrawn chat={id} block={b} />}>
                 {steps ? (
@@ -603,6 +607,8 @@ const BlockView = memo(function BlockView({
       );
     case "notice":
       return <Notice block={b} />;
+    case "update":
+      return <Updating model={b.model!} />;
     case "end":
       // What it changed is a line of its own. Copying the reply, and when it
       // was, take no room: they show in the gap under it, the time as long
@@ -718,6 +724,33 @@ function Notice({ block: b }: { block: Block }) {
           <Markdown text={readable(b.output!)} />
         </div>
       )}
+    </div>
+  );
+}
+
+// Updating is a model's newer version, as it downloads and once it's here. The
+// one before it answers meanwhile.
+function Updating({ model }: { model: string }) {
+  const now = useStore((s) => s.pulls[model]);
+  const name = modelName(model);
+  if (now?.error)
+    return (
+      <div className="text-[15px] leading-6 text-muted">
+        <div className="[overflow-wrap:anywhere]">
+          {`Couldn't update ${name}: ${now.error}`}
+        </div>
+        <Pill onClick={() => pull(model)} className="mt-2.5">
+          Try again
+        </Pill>
+      </div>
+    );
+  const going = now && !now.done;
+  return (
+    <div className="flex items-center gap-4 text-[15px] leading-6 text-muted">
+      <span className="truncate">
+        {going ? "Updating" : "Updated"} {name}
+      </span>
+      {going && <Progress pull={now} />}
     </div>
   );
 }

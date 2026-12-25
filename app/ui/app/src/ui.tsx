@@ -11,7 +11,7 @@ import {
 } from "react";
 import { call } from "./bridge";
 import { Icon, type Weight } from "./icons";
-import type { Attached, Model, Summary } from "./types";
+import type { Attached, Model, Pull, Summary } from "./types";
 
 // The pieces every screen is made of: icons, pills and
 // switches. Anything drawn the same way in two places belongs here.
@@ -229,6 +229,24 @@ export function Spinner({ small }: { small?: boolean }) {
     <span
       className={`inline-block animate-spin rounded-full border-line2 border-t-text2 ${small ? "size-[11px] border-[1.5px]" : "size-3.5 border-2"}`}
     />
+  );
+}
+
+// Progress is how far a download has got: a bar, and how much of it.
+export function Progress({ pull: { completed = 0, total } }: { pull: Pull }) {
+  const gb = (n: number) => (n / 1e9).toFixed(1);
+  return (
+    <div className="flex min-w-0 flex-1 items-center gap-3 text-[13px] whitespace-nowrap text-muted tabular-nums">
+      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-active">
+        <div
+          className="h-full rounded-full bg-ink transition-[width] duration-300"
+          style={{ width: `${total ? (100 * completed) / total : 0}%` }}
+        />
+      </div>
+      <span className="@max-[400px]:hidden">
+        {total ? `${gb(completed)} of ${gb(total)} GB` : "Starting\u2026"}
+      </span>
+    </div>
   );
 }
 

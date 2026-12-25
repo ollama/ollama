@@ -715,9 +715,21 @@ func (s *Server) pull(name string) {
 	s.mu.Unlock()
 	fields := map[string]any{"model": name, "done": true}
 	if err != nil {
-		fields["error"] = err.Error()
+		fields["error"] = pullError(err.Error())
 	}
 	s.Events.Emit("model.pull", fields)
+}
+
+// pullError is why a download stopped, in plain words if it's something the
+// person can do something about.
+func pullError(text string) string {
+	if p := catalog.ProblemOf(text); p != nil && p.Kind == "offline" {
+		return "check your internet connection"
+	}
+	if strings.Contains(text, "no space left") || strings.Contains(text, "not enough space") {
+		return "there isn't enough room on the disk"
+	}
+	return text
 }
 
 // Close saves what's left and stops every chat.

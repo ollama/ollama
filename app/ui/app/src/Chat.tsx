@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, type MouseEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type MouseEvent,
+} from "react";
 import { CloudAsk, DownloadAsk } from "./Ask";
 import { Thread } from "./Blocks";
 import { Composer } from "./Composer";
@@ -42,6 +48,19 @@ export function Chat() {
     sent: false,
     frame: 0,
   });
+  // A model updated from the chat is a line in it, after what was said by
+  // then, and goes if that does.
+  const update = useStore((s) => s.updates[s.open?.chat.id ?? ""]);
+  const blocks = useMemo(() => {
+    const all = open?.blocks ?? [];
+    if (!update) return all;
+    const { model, after } = update;
+    const at = after ? all.findIndex((b) => b.id === after.id) + 1 : 0;
+    if (after && !at) return all;
+    const id = "update:" + model;
+    const line = { id, kind: "update" as const, model, time: after?.time };
+    return [...all.slice(0, at), line, ...all.slice(at)];
+  }, [open?.blocks, update]);
   const incognito = !!open?.chat.incognito;
   const working = open?.chat.status === "working";
 
@@ -104,11 +123,13 @@ export function Chat() {
   const was = useRef<{
     chat?: string;
     ask: typeof ask;
+    update: typeof update;
     said?: string;
     thinking: boolean;
   }>({
     chat: open?.chat.id,
     ask,
+    update,
     thinking,
   });
   useLayoutEffect(() => {
@@ -118,9 +139,9 @@ export function Chat() {
   const said = open?.blocks.findLast((b) => b.kind === "user");
   useLayoutEffect(() => {
     const w = was.current;
-    const now = { chat: open?.chat.id, ask, said: said?.id, thinking };
+    const now = { chat: open?.chat.id, ask, update, said: said?.id, thinking };
     const fresh = w.chat !== now.chat || w.ask !== ask;
-    if (fresh) follow.current.on = true;
+    if (fresh || w.update !== update) follow.current.on = true;
     was.current = now;
     const flipped = w.thinking !== thinking;
     if (flipped && !follow.current.on && held.line?.isConnected)
@@ -223,13 +244,13 @@ export function Chat() {
           data-beside
           className={`mx-auto flex min-h-[calc(100%+1px)] max-w-[760px] flex-col gap-4 px-6 ${incognito ? "pt-10" : "pt-[calc(var(--bar)+28px)]"}`}
         >
-          {open && open.blocks.length > 0 && (
+          {open && blocks.length > 0 && (
             <div
               key={`thread:${open.chat.id}`}
               data-thread
               onClickCapture={opens}
             >
-              <Thread chat={open.chat} blocks={open.blocks} />
+              <Thread chat={open.chat} blocks={blocks} />
             </div>
           )}
           <CloudAsk />

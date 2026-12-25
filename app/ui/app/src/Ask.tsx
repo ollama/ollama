@@ -17,7 +17,7 @@ import {
   useStore,
 } from "./store";
 import { Sent } from "./Blocks";
-import { Icon, Spinner, askCard, byPower, modelName } from "./ui";
+import { Icon, Progress, Spinner, askCard, byPower, modelName } from "./ui";
 
 // Answer is one of a question's answers: what it does, and a word on it.
 type Answer = { label: string; note?: string; onPick(): void };
@@ -240,7 +240,6 @@ export function DownloadAsk() {
   const name = modelName(ask.model);
   const now = pulls[ask.model];
   const going = !!now && !now.done;
-  const gb = (n: number) => (n / 1e9).toFixed(1);
   const here = byPower(models?.models ?? []).find(
     (m) => !m.cloud && m.installed,
   );
@@ -276,21 +275,7 @@ export function DownloadAsk() {
           answers={answers}
           onClose={dropAsk}
         >
-          {going && (
-            <div className="flex items-center gap-3 text-[13px] text-muted tabular-nums">
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-active">
-                <div
-                  className="h-full rounded-full bg-ink transition-[width] duration-300"
-                  style={{
-                    width: `${now.total ? (100 * (now.completed ?? 0)) / now.total : 0}%`,
-                  }}
-                />
-              </div>
-              {now.total
-                ? `${gb(now.completed ?? 0)} of ${gb(now.total)} GB`
-                : "Starting\u2026"}
-            </div>
-          )}
+          {going && <Progress pull={now} />}
         </Ask>
       )}
     </>
