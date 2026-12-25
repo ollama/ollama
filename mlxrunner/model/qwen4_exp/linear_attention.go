@@ -92,11 +92,14 @@ func (a *linearAttention) perWeightProject(x *mlx.Array) (qkv, z, ba *mlx.Array)
 }
 
 func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, cfg *Config) *mlx.Array {
-	if rows, ok := c.(cache.RowCaches); ok && b.Packed() {
-		return a.forwardRagged(x, b, c, rows.RowCaches(), cfg)
-	}
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
+	// Multi-request verifies (packed or equal-length rectangular) must scan
+	// each request from its own recurrent state. A shared [B, L>1] gated-delta
+	// window mixes conv/delta history across requests (#20402).
+	if rows, ok := c.(cache.RowCaches); ok && (b.Packed() || (len(rows.RowCaches()) > 1 && L > 1)) {
+		return a.forwardRagged(x, b, c, rows.RowCaches(), cfg)
+	}
 	valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
 
 	qkv, z, ba := a.project(x)
@@ -208,7 +211,7 @@ func (a *linearAttention) forwardRagged(x *mlx.Array, b *batch.Batch, layer cach
 	if canDefer {
 		deferred.PutReplayRows(b, rowWindow, rowEnd, replays)
 	}
-	out := mlx.Concatenate(outs, 1)
+	out := mlx.Concatenate(outs, b.RowConcatenateAxis(1))
 	outType := out.DType()
 	out = mlx.RMSNormFn(out, a.NormWeight, cfg.RMSNormEps)
 	out = linearAttentionOutputGate(out.AsType(outType), z)
