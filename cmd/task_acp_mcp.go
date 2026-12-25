@@ -4,16 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
@@ -42,8 +44,8 @@ func (m *acpMCP) close() {
 var acpNameChars = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
 
 func (m *acpMCP) connect(ctx context.Context, cwd string, servers []acpMCPServer) error {
-	seen := make(map[string]bool)
-	for _, cfg := range servers {
+	commands := make([]*exec.Cmd, len(servers))
+	for i, cfg := range servers {
 		if (cfg.Type != "" && cfg.Type != "stdio") || !filepath.IsAbs(cfg.Command) || cfg.Name == "" {
 			return errors.New("expected a named stdio MCP server with an absolute command")
 		}
@@ -58,37 +60,83 @@ func (m *acpMCP) connect(ctx context.Context, cwd string, servers []acpMCPServer
 			}
 			cmd.Env = append(cmd.Env, env.Name+"="+env.Value)
 		}
-		client := mcp.NewClient(&mcp.Implementation{Name: "ollama", Version: version.Version}, &mcp.ClientOptions{Logger: slog.New(slog.DiscardHandler)})
-		cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd, TerminateDuration: time.Second}, nil)
-		if err != nil {
-			return fmt.Errorf("cannot connect to stdio MCP server %q", cfg.Name)
+		commands[i] = cmd
+	}
+
+	// Discover in parallel under the session deadline. Only publish complete
+	// catalogs, in editor order, to keep the model's tool list stable.
+	results := make([]struct {
+		client *mcp.ClientSession
+		tools  []agent.Tool
+	}, len(servers))
+	var wg sync.WaitGroup
+	slots := semaphore.NewWeighted(8)
+	for i, cmd := range commands {
+		if err := slots.Acquire(ctx, 1); err != nil {
+			break
 		}
-		m.clients = append(m.clients, cs)
-		caps := cs.InitializeResult().Capabilities
-		if caps == nil || caps.Tools == nil {
-			continue
-		}
-		for tool, err := range cs.Tools(ctx, nil) {
-			if err != nil || tool == nil || tool.Name == "" {
-				return fmt.Errorf("cannot list tools from MCP server %q", cfg.Name)
+		wg.Go(func() {
+			defer slots.Release(1)
+			client := mcp.NewClient(&mcp.Implementation{Name: "ollama", Version: version.Version}, &mcp.ClientOptions{Logger: slog.New(slog.DiscardHandler)})
+			cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd, TerminateDuration: time.Second}, nil)
+			if err != nil {
+				slog.Warn("Could not start MCP server", "server", servers[i].Name)
+				return
 			}
-			name := acpNameChars.ReplaceAllString("mcp__"+cfg.Name+"__"+tool.Name, "_")
-			if seen[name] {
-				return fmt.Errorf("duplicate MCP tool %q", name)
+			tools, err := acpMCPTools(ctx, cs, servers[i].Name)
+			if err != nil {
+				cs.Close()
+				slog.Warn("Could not load MCP tools", "server", servers[i].Name, "error", err)
+				return
 			}
-			seen[name] = true
-			fn := api.ToolFunction{Name: name, Description: tool.Description}
-			data, err := json.Marshal(tool.InputSchema)
-			if err != nil || json.Unmarshal(data, &fn.Parameters) != nil || fn.Parameters.Type != "object" {
-				return fmt.Errorf("unsupported input schema for MCP tool %q", name)
-			}
-			if fn.Parameters.Properties == nil {
-				fn.Parameters.Properties = api.NewToolPropertiesMap()
-			}
-			m.tools = append(m.tools, &acpMCPTool{cs, tool.Name, fn})
+			results[i].client, results[i].tools = cs, tools
+		})
+	}
+	wg.Wait()
+
+	// Never route an ambiguous name to whichever server answered first.
+	counts := make(map[string]int)
+	for _, result := range results {
+		for _, tool := range result.tools {
+			counts[tool.Name()]++
 		}
 	}
+	for i, result := range results {
+		if result.client == nil {
+			continue
+		}
+		if slices.ContainsFunc(result.tools, func(tool agent.Tool) bool { return counts[tool.Name()] > 1 }) {
+			result.client.Close()
+			slog.Warn("Duplicate MCP tool name", "server", servers[i].Name)
+			continue
+		}
+		m.clients = append(m.clients, result.client)
+		m.tools = append(m.tools, result.tools...)
+	}
 	return nil
+}
+
+func acpMCPTools(ctx context.Context, cs *mcp.ClientSession, server string) ([]agent.Tool, error) {
+	if caps := cs.InitializeResult().Capabilities; caps == nil || caps.Tools == nil {
+		return nil, nil
+	}
+	var tools []agent.Tool
+	for tool, err := range cs.Tools(ctx, nil) {
+		if err != nil || tool == nil || tool.Name == "" {
+			return nil, errors.New("invalid tool list")
+		}
+		name := acpNameChars.ReplaceAllString("mcp__"+server+"__"+tool.Name, "_")
+		fn := api.ToolFunction{Name: name, Description: tool.Description}
+		data, err := json.Marshal(tool.InputSchema)
+		if err != nil || json.Unmarshal(data, &fn.Parameters) != nil || fn.Parameters.Type != "object" {
+			return nil, errors.New("unsupported input schema")
+		}
+		if fn.Parameters.Properties == nil {
+			fn.Parameters.Properties = api.NewToolPropertiesMap()
+		}
+		tools = append(tools, &acpMCPTool{cs, tool.Name, fn})
+	}
+	return tools, nil
 }
 
 type acpMCPTool struct {
@@ -113,9 +161,11 @@ func (t *acpMCPTool) Execute(ctx context.Context, _ agent.ToolContext, args map[
 	}
 	var parts []string
 	for _, c := range result.Content {
-		if text, ok := c.(*mcp.TextContent); ok {
-			parts = append(parts, text.Text)
+		text, ok := c.(*mcp.TextContent)
+		if !ok {
+			return agent.ToolResult{}, errors.New("unsupported MCP result content")
 		}
+		parts = append(parts, text.Text)
 	}
 	if len(parts) == 0 && result.StructuredContent != nil {
 		data, err := json.Marshal(result.StructuredContent)
@@ -127,9 +177,6 @@ func (t *acpMCPTool) Execute(ctx context.Context, _ agent.ToolContext, args map[
 	out := agent.ToolResult{Content: strings.Join(parts, "\n")}
 	if result.IsError {
 		return out, errors.New("MCP tool returned an error")
-	}
-	if len(parts) == 0 && len(result.Content) != 0 {
-		return out, errors.New("unsupported MCP result content")
 	}
 	return out, nil
 }

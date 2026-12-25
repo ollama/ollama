@@ -14,7 +14,7 @@ import (
 )
 
 func TestACPTerminalCreation(t *testing.T) {
-	for _, mode := range []string{"slow approval", "cancel", "timeout", "client error"} {
+	for _, mode := range []string{"slow approval", "cancel", "timeout", "client error", "kill rejected", "release retry", "cleanup failed"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var out bytes.Buffer
@@ -91,6 +91,30 @@ func TestACPTerminalCreation(t *testing.T) {
 					server.resolveRequest(acpMessage{ID: create.ID, Error: json.RawMessage(`{"message":"refused"}`)})
 					if err := <-done; err == nil || !strings.Contains(err.Error(), "refused") {
 						t.Fatalf("terminal/create: %v", err)
+					}
+				case "kill rejected", "release retry", "cleanup failed":
+					reject := func(method string) {
+						server.resolveRequest(acpMessage{ID: next(method).ID, Error: json.RawMessage(`{"message":"refused"}`)})
+					}
+					respond(create, `{"terminalId":"running"}`)
+					next("session/update")
+					reject("terminal/wait_for_exit")
+					reject("terminal/kill")
+					if mode != "kill rejected" {
+						msg := next("terminal/release")
+						time.Sleep(time.Second + time.Millisecond)
+						respond(msg, `{}`)
+					}
+					if mode == "cleanup failed" {
+						reject("terminal/release")
+					} else {
+						respond(next("terminal/release"), `{}`)
+					}
+					if err := <-done; err == nil || !strings.Contains(err.Error(), "terminal/wait_for_exit") {
+						t.Fatalf("lost original failure: %v", err)
+					}
+					if (ctx.Err() != nil) != (mode == "cleanup failed") {
+						t.Fatalf("unexpected turn cancellation: %v", ctx.Err())
 					}
 				}
 				synctest.Wait()

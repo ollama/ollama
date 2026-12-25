@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/ollama/ollama/agent"
@@ -79,16 +80,26 @@ func (c *acpCall) content(text string, success bool) []acpObject {
 	return []acpObject{{"type": "content", "content": acpText(text)}}
 }
 
-func (a *acpServer) releaseTerminal(sessionID, id string, exited bool) {
+func (a *acpServer) releaseTerminal(sessionID, id string, exited bool) (stopped bool) {
 	params := acpObject{"terminalId": id}
-	if !exited {
-		stop, cancel := context.WithTimeout(context.Background(), time.Second)
-		a.request(stop, sessionID, "terminal/kill", params, &struct{}{})
-		cancel()
+	cleanup := func(method string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return a.request(ctx, sessionID, method, params, &struct{}{})
 	}
-	release, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	a.request(release, sessionID, "terminal/release", params, &struct{}{})
+	stopped = exited || cleanup("terminal/kill") == nil
+	// ACP release also stops a running command, even if kill was rejected.
+	for range 2 {
+		if cleanup("terminal/release") == nil {
+			return true
+		}
+	}
+	if stopped {
+		slog.Warn("ACP client did not confirm terminal release")
+	} else {
+		slog.Warn("ACP client did not confirm terminal cleanup, the command may still be running")
+	}
+	return stopped
 }
 
 func (t *acpTurn) terminal(ctx context.Context, tc agent.ToolContext, args []string) (string, error) {
@@ -109,7 +120,11 @@ func (t *acpTurn) terminal(ctx context.Context, tc agent.ToolContext, args []str
 	}
 	params := acpObject{"terminalId": id}
 	exited := false
-	defer func() { t.server.releaseTerminal(t.session.id, id, exited) }()
+	defer func() {
+		if !t.server.releaseTerminal(t.session.id, id, exited) {
+			t.cancel()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

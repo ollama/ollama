@@ -48,6 +48,7 @@ CALLS = {
     "shell": [call("bash", command="echo started > marker; sleep 30; echo late > late")],
     "outside": [call("write", path="../escape", content="no")],
     "mcp": [call("mcp__demo__label", value="blue")],
+    "mixed": [call("mcp__demo__label", value="mixed")],
 }
 
 
@@ -163,6 +164,7 @@ class Model(BaseHTTPRequestHandler):
 def mcp_stub():
     """Child process launched by the Go MCP client, isolated from any real server."""
     assert os.getenv("SECRET") == "only-for-mcp" and "ACP_PARENT_SECRET" not in os.environ
+    broken = os.getenv("BROKEN") == "1"
     for line in sys.stdin:
         req = json.loads(line)
         if "id" not in req:
@@ -173,17 +175,22 @@ def mcp_stub():
         elif req["method"] == "tools/list":
             result = {"tools": [{"name": "label", "description": "Label a note.",
                                  "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}}]}
+            if broken:
+                result["tools"].append(result["tools"][0])
         elif req["method"] == "tools/call":
             assert req["params"]["name"] == "label"
             label = req["params"]["arguments"]["value"]
             Path("label").write_text(label)
             result = {"content": [{"type": "text", "text": "labelled " + label}]}
+            if label == "mixed":
+                result["content"].append({"type": "image", "mimeType": "image/png", "data": "AA=="})
+                result["structuredContent"] = {"status": "partial"}
         else:
             print(json.dumps({"jsonrpc": "2.0", "id": req["id"],
                               "error": {"code": -32601, "message": "Method not found"}}), flush=True)
             continue
         print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
-    Path("mcp-closed").touch()
+    Path("broken-closed" if broken else "mcp-closed").touch()
 
 
 def environment(root, host):
@@ -642,6 +649,25 @@ class Checks(unittest.TestCase):
         c.finish(self.sid, c.prompt(self.sid, "check"), ["allow"], "cancelled")
         self.assertEqual(actions[-2:], ["terminal/kill", "terminal/release"])
 
+    def test_unconfirmed_terminal_stop_cancels_turn(self):
+        c = self.launch(capabilities={"terminal": True})
+        actions = []
+
+        def handle(msg):
+            actions.append(msg["method"])
+            if msg["method"] == "terminal/create":
+                c.send(id=msg["id"], result={"terminalId": "running"})
+            else:
+                c.send(id=msg["id"], error={"code": -32603, "message": "unavailable"})
+
+        c.handle = handle
+        c.finish(self.sid, c.prompt(self.sid, "check"), ["allow"], "cancelled")
+        self.assertEqual(actions, ["terminal/create", "terminal/wait_for_exit", "terminal/kill",
+                                   "terminal/release", "terminal/release"])
+        self.assertEqual(sum(path == "/api/chat" for path, _ in server.requests), 1)
+        self.assertIn("may still be running", os.pread(c.stderr.fileno(), 4096, 0).decode())
+        self.assertIn("hello", str(self.turn("hello")))
+
     def test_cancel_pending_terminal_creation(self):
         c = self.launch(capabilities={"terminal": True})
         seq = c.prompt(self.sid, "check")
@@ -851,10 +877,36 @@ class Checks(unittest.TestCase):
             self.assertEqual(c.receive()["method"], "session/request_permission")
         self.assertFalse(self.note.exists())
 
+    def mcp_server(self, name="demo"):
+        return {"name": name, "command": sys.executable, "args": [str(Path(__file__).resolve()), "--stub"],
+                "env": [{"name": "SECRET", "value": "only-for-mcp"}]}
+
+    def test_mcp_startup_isolation(self):
+        broken = self.mcp_server("broken")
+        broken["env"].append({"name": "BROKEN", "value": "1"})
+        missing = {"name": "missing", "command": str(self.project / "only-for-mcp")}
+        c = self.launch(servers=[missing, self.mcp_server(), broken])
+        self.assertTrue((self.project / "broken-closed").exists())
+        self.assertFalse((self.project / "mcp-closed").exists())
+        self.assertIn("labelled blue", str(self.turn("mcp", "allow")))
+        tools = [t["function"]["name"] for t in server.requests[-1][1]["tools"]]
+        self.assertEqual([name for name in tools if name.startswith("mcp__")], ["mcp__demo__label"])
+        c.rpc("session/close", sessionId=self.sid)
+        self.assertTrue((self.project / "mcp-closed").exists())
+        self.sid = c.rpc("session/new", cwd=str(self.project), mcpServers=[missing])["sessionId"]
+        self.assertIn("hello", str(self.turn("hello")))
+
+    def test_mcp_mixed_result(self):
+        self.launch(servers=[self.mcp_server()])
+        events = self.turn("mixed", "allow")
+        self.assertEqual(events[2]["status"], "failed")
+        self.assertIn("unsupported MCP result content", events[2]["rawOutput"]["content"])
+        result = server.requests[-1][1]["messages"][-1]["content"]
+        self.assertIn("unsupported MCP result content", result)
+        self.assertNotIn("labelled mixed", result)
+
     def test_mcp_lifetime_and_permissions(self):
-        c = self.launch(servers=[{"name": "demo", "command": sys.executable,
-                                 "args": [str(Path(__file__).resolve()), "--stub"],
-                                 "env": [{"name": "SECRET", "value": "only-for-mcp"}]}])
+        c = self.launch(servers=[self.mcp_server()])
         self.turn("mcp", "reject")
         self.assertFalse((self.project / "label").exists())
         events = self.turn("mcp", "allow")
