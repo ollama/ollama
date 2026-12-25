@@ -65,7 +65,6 @@ func TestTaskAskProjectFiles(t *testing.T) {
 	edit := call("edit", "path", "docs/note.txt")
 	edit.Function.Arguments.Set("edits", []any{map[string]any{"old_text": "original", "new_text": "edited"}})
 
-	// Explicit Ask can finish ordinary file changes even without a terminal.
 	s.setMode("ask")
 	core.Client, core.ApprovalPrompter = taskToolBatch{write, edit}, taskApproval{session: &s}
 	if _, err := core.Run(t.Context(), opts); err != nil {

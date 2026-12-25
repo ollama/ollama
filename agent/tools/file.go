@@ -226,8 +226,6 @@ func sniffImageKind(file *os.File) (string, error) {
 
 var windowsAlias = regexp.MustCompile(`[. ]$|~[0-9]`)
 
-// projectEdit keeps the normal review policy unless Ask can verify that the
-// entire path is an ordinary file in the project, including for new files.
 type projectEdit struct{}
 
 func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
@@ -247,8 +245,6 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 		return false
 	}
 
-	// Check existing components without following links. A write can create
-	// missing directories, so check the names of the entire suffix too.
 	var current string
 	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
 		if strings.HasPrefix(part, ".") || windowsAlias.MatchString(part) {

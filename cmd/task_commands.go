@@ -34,7 +34,6 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 	case chatui.Work:
 		enabled, skills := t.enabled(), t.skills
 		reply.Result, err = command.Run(ctx)
-		// Load skills when tools become available or an import clears the catalog.
 		if err == nil && (enabled != t.enabled() || skills != t.skills) {
 			err = t.loadSkills(ctx, human)
 		}

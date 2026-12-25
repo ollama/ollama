@@ -136,9 +136,8 @@ func DiscoverSkills(dir string) (*SkillCatalog, error) {
 	return catalog, nil
 }
 
-// LoadDefaultSkills gives project skills precedence over user skills. Pass an
-// empty projectDir to load only user skills. Within each scope, Ollama skills
-// override .agents/skills entries with the same name.
+// LoadDefaultSkills gives project skills precedence over user skills. Within each scope,
+// Ollama skills override .agents/skills entries with the same name.
 func LoadDefaultSkills(projectDir string) (*SkillCatalog, error) {
 	roots, err := defaultSkillRoots(projectDir)
 	if err != nil {
@@ -170,8 +169,6 @@ func projectSkillRoots(dir string) []skillRoot {
 	}
 }
 
-// HasProjectSkills checks for manifests without reading project-supplied
-// descriptions or instructions before the user has made a trust decision.
 func HasProjectSkills(dir string) bool {
 	if dir == "" {
 		return false
