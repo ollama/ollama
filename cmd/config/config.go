@@ -28,7 +28,6 @@ type IntegrationConfig = integration
 
 type config struct {
 	Integrations      map[string]*integration `json:"integrations"`
-	ProjectSkills     map[string]bool         `json:"project_skills,omitempty"`
 	LastModel         string                  `json:"last_model,omitempty"`
 	LastSelection     string                  `json:"last_selection,omitempty"` // "run" or integration name
 	OnboardingVersion int                     `json:"onboarding_version,omitempty"`
@@ -268,28 +267,6 @@ func IntegrationModels(appName string) []string {
 		return nil
 	}
 	return integrationConfig.Models
-}
-
-// ProjectSkillTrust looks up an explicit decision for this exact project.
-func ProjectSkillTrust(dir string) (trusted, decided bool) {
-	cfg, err := load()
-	if err != nil {
-		return false, false
-	}
-	trusted, decided = cfg.ProjectSkills[dir]
-	return trusted, decided
-}
-
-func SetProjectSkillTrust(dir string, trusted bool) error {
-	cfg, err := load()
-	if err != nil {
-		return err
-	}
-	if cfg.ProjectSkills == nil {
-		cfg.ProjectSkills = make(map[string]bool)
-	}
-	cfg.ProjectSkills[dir] = trusted
-	return save(cfg)
 }
 
 // LastModel returns the last model that was run, or empty string if none.

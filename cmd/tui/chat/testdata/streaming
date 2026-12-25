@@ -1005,8 +1005,8 @@ def run(server, root, binary, screens, compaction_only):
             "  pull requests for this release. Include migration steps.\n---\nRead the changes.")
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
         tm("resize-window", "-x", "120", "-y", "18")
-        screen("53-skill-trust", "Trust skills from this project?", "1. Trust project skills",
-               "› 2. Continue without project skills", "remember your choice", editor=False,
+        screen("53-skill-trust", "Trust skills from this project?", "1. Trust project skills for this session",
+               "› 2. Continue without project skills", editor=False,
                absent=("release-notes", "Draft release notes"))
         tm("send-keys", "1")
         resized("53-ready", 120, "writer:cloud")
@@ -1050,7 +1050,10 @@ def run(server, root, binary, screens, compaction_only):
         (project / "AGENTS.md").write_text("Use the instructions from launch.")
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--hidethinking", "--permission-mode", "ask"]))
         tm("resize-window", "-x", "124", "-y", "54")
+        screen("54-skill-trust", "Trust skills from this project?", "› 2. Continue without project skills", editor=False)
+        tm("send-keys", "Enter")
         resized("54-ready", 124, "writer:cloud")
+        (skill / "SKILL.md").unlink()
         send("Inspect the active request")
         screen("54-live", "Checking the project.", "esc stop")
         send("/think show")
@@ -1093,7 +1096,7 @@ def run(server, root, binary, screens, compaction_only):
         assert "PRIVATE-REASONING" not in history and "Request preview" not in history, history
         assert tm("display-message", "-p", "#{alternate_on}").strip() == "0"
         send("/system")
-        screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
+        screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch", "release-notes"))
         tm("send-keys", "Escape")
         screen("54-idle-closed", "Done inspecting.", "shift+tab permissions")
         send("/save trace")

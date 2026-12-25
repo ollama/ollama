@@ -45,7 +45,7 @@ func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
 	p := &approvalPrompt{approvalMsg: msg}
 	if msg.req.ProjectSkillTrust {
 		p.choices = []approvalChoice{
-			{"Trust project skills", agent.Approval{Decision: agent.ApproveOnce}},
+			{"Trust project skills for this session", agent.Approval{Decision: agent.ApproveOnce}},
 			{"Continue without project skills", agent.Approval{Decision: agent.DenyAndContinue}},
 		}
 		p.cursor = 1
@@ -241,7 +241,7 @@ func (p *approvalPrompt) lines(width, height int) []string {
 	if p.req.ProjectSkillTrust {
 		title = "Trust skills from this project?"
 		detail = strings.Split(ansi.Hardwrap(strconv.Quote(p.req.WorkingDir), width, true), "\n")
-		const notice = "Project skills can guide the model and override personal skills. Ollama will remember your choice."
+		const notice = "Project skills can guide the model and override personal skills."
 		detail = append(detail, strings.Split(ansi.Wrap(notice, width, ""), "\n")...)
 	}
 	room := height - len(p.choices)

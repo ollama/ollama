@@ -98,7 +98,6 @@ func TestTaskAskProjectFiles(t *testing.T) {
 
 func TestProjectSkillTrust(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
-	other := filepath.Join(project, "other")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("OLLAMA_SKILLS", filepath.Join(home, ".ollama", "skills"))
@@ -116,8 +115,7 @@ func TestProjectSkillTrust(t *testing.T) {
 	check := func(dir string, human agent.ApprovalPrompter, want string) {
 		t.Helper()
 		s := taskSession{dir: dir, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
-		s.loadSkills()
-		if err := s.confirmProjectSkills(t.Context(), human); err != nil {
+		if err := s.loadSkills(t.Context(), human); err != nil {
 			t.Fatal(err)
 		}
 		_, opts := s.core()
@@ -131,17 +129,12 @@ func TestProjectSkillTrust(t *testing.T) {
 	check(home, human, "Personal review")
 	check(project, human, "Personal review")
 	skill(project, ".agents", "Project review")
+	check(project, human, "Project review")
 	check(project, nil, "Personal review")
-	check(project, human, "Project review")
-	check(project, nil, "Project review")
-
 	human.decision = agent.DenyAndContinue
-	skill(other, ".ollama", "Other review")
-	check(other, human, "Personal review")
-	check(other, human, "Personal review")
-	check(project, human, "Project review")
+	check(project, human, "Personal review")
 	if len(human.requests) != 2 || !human.requests[0].ProjectSkillTrust || !human.requests[1].ProjectSkillTrust {
-		t.Fatalf("expected one question per project with skills, got %+v", human.requests)
+		t.Fatalf("expected a prompt each time the project had skills, got %+v", human.requests)
 	}
 }
 

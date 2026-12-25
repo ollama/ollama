@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,7 +17,6 @@ import (
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/cmd/internal/filedata"
 	"github.com/ollama/ollama/cmd/tui"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
@@ -171,7 +169,6 @@ type taskSession struct {
 	systemSet, autoVerify                              bool
 	allocated, window                                  int
 	skills                                             *agent.SkillCatalog
-	pendingSkillProject                                string
 	conversation                                       taskConversation
 	outputs                                            tools.ShellOutputs
 	approvals                                          agent.ApprovalState
@@ -225,7 +222,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		defer cancel()
 		t.sessionCtx = ctx
 		t.selectModel(ctx, opts.Model, info, true)
-		if err := t.confirmProjectSkills(ctx, prompt); err != nil {
+		if err := t.loadSkills(ctx, prompt); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil
 			}
@@ -391,57 +388,24 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	if t.window == 0 && !t.cloud {
 		t.window = 8192
 	}
-	t.loadSkills()
 }
 
-// Defer project skills until the caller can ask the user. Neither command
-// names nor model-visible descriptions should load before then.
-func (t *taskSession) loadSkills() {
-	if !t.enabled() || t.homePending || t.skills != nil || t.pendingSkillProject != "" {
-		return
-	}
-	project, err := filepath.EvalSymlinks(t.dir)
-	if err == nil && filepath.IsAbs(project) && !inHome(project) && agent.HasProjectSkills(project) {
-		t.pendingSkillProject = project
-		return
-	}
-	t.loadSkillCatalog("")
-}
-
-// Project trust is always a human decision, independent of the approval mode.
-// Without a terminal or a saved choice, use personal skills only.
-func (t *taskSession) confirmProjectSkills(ctx context.Context, human agent.ApprovalPrompter) error {
-	project := t.pendingSkillProject
-	if project == "" || !t.enabled() || t.homePending {
+// Ask before loading project-provided commands or descriptions. Without an
+// explicit answer, only personal skills are available.
+func (t *taskSession) loadSkills(ctx context.Context, human agent.ApprovalPrompter) error {
+	if t.skills != nil || !t.enabled() || t.homePending {
 		return nil
 	}
-	trusted, decided := config.ProjectSkillTrust(project)
-	if !decided && human != nil {
-		answer, err := human.PromptApproval(ctx, agent.ApprovalRequest{WorkingDir: project, ProjectSkillTrust: true})
+	project := ""
+	if human != nil && !inHome(t.dir) && agent.HasProjectSkills(t.dir) {
+		answer, err := human.PromptApproval(ctx, agent.ApprovalRequest{WorkingDir: t.dir, ProjectSkillTrust: true})
 		if err != nil {
 			return err
 		}
-		switch answer.Decision {
-		case agent.ApproveOnce:
-			trusted = true
-		case agent.Deny, agent.DenyAndContinue:
-			trusted = false
-		default:
-			return context.Canceled
-		}
-		if err := config.SetProjectSkillTrust(project, trusted); err != nil {
-			slog.Warn("Could not remember project skill preference", "error", err)
+		if answer.Decision == agent.ApproveOnce {
+			project = t.dir
 		}
 	}
-	t.pendingSkillProject = ""
-	if !trusted {
-		project = ""
-	}
-	t.loadSkillCatalog(project)
-	return nil
-}
-
-func (t *taskSession) loadSkillCatalog(project string) {
 	t.skills, _ = agent.LoadDefaultSkills(project)
 	if t.skills != nil {
 		var reserved []string
@@ -452,6 +416,7 @@ func (t *taskSession) loadSkillCatalog(project string) {
 		}
 		t.skills.ExcludeNames(reserved)
 	}
+	return nil
 }
 
 func (t *taskSession) allocationRefresh() chatui.SessionRefresh {
@@ -686,9 +651,8 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 			return errors.New("home folder access declined")
 		}
 		t.homePending = false
-		t.loadSkills()
 	}
-	if err := t.confirmProjectSkills(ctx, human); err != nil {
+	if err := t.loadSkills(ctx, human); err != nil {
 		return err
 	}
 	if t.opts.MultiModal {
