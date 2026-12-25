@@ -25,8 +25,11 @@ func patternArray(dtype DType, shape []int, bias, scale float32, stride, modulus
 	}
 	values := make([]float32, size)
 	center := modulus / 2
-	for i := range values {
+	for i := range min(size, modulus) {
 		values[i] = bias + float32((i*stride)%modulus-center)*scale
+	}
+	for n := modulus; n < size; n *= 2 {
+		copy(values[n:], values[:n])
 	}
 	return FromValues(values, shape...).AsType(dtype)
 }

@@ -912,12 +912,13 @@ func TestSDPANativeWindowDispatch(t *testing.T) {
 	const L, K, W = 4, 6, 3
 
 	cases := []struct {
-		name     string
-		L        int
-		qLens    []int32
-		mask     AttentionMask
-		w        int
-		collapse bool
+		name      string
+		L         int
+		qLens     []int32
+		mask      AttentionMask
+		arrayMask bool
+		w         int
+		collapse  bool
 
 		wantMode    string
 		wantWindow  int
@@ -945,7 +946,7 @@ func TestSDPANativeWindowDispatch(t *testing.T) {
 			wantMode: "array", wantArr: true, wantApplied: true,
 		},
 		{
-			name: "array-model-mask-keeps-array", L: L, mask: ArrayMask(mlx.Zeros(mlx.DTypeFloat32, 1, 1, L, K)), w: W,
+			name: "array-model-mask-keeps-array", L: L, arrayMask: true, w: W,
 			wantMode: "array", wantArr: true, wantApplied: true,
 		},
 		{
@@ -964,6 +965,9 @@ func TestSDPANativeWindowDispatch(t *testing.T) {
 
 	for _, tc := range cases {
 		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
+			if tc.arrayMask {
+				tc.mask = ArrayMask(mlx.Zeros(mlx.DTypeFloat32, 1, 1, tc.L, K))
+			}
 			q, k, v := sdpaInputs(tc.L, K)
 			b := newBatch([]int32{int32(K - tc.L)}, tc.L, tc.qLens)
 			calls := 0
