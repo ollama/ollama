@@ -4055,7 +4055,7 @@ func TestIsGPUBuffer(t *testing.T) {
 		}
 	}
 	notGPU := []string{
-		"CPU", "BLAS", "CUDA_Host", "ROCm_Host", "Vulkan_Host",
+		"CPU", "BLAS", "AMX", "CUDA_Host", "ROCm_Host", "Vulkan_Host",
 		"CPU_Mapped", "CPU_REPACK",
 	}
 	for _, name := range notGPU {

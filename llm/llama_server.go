@@ -3143,11 +3143,11 @@ var (
 )
 
 // isGPUBuffer returns true if the backend buffer name represents GPU memory.
-// CPU, BLAS, and host-pinned buffers (*_Host) are not GPU memory.
+// CPU, BLAS, AMX, and host-pinned buffers (*_Host) are not GPU memory.
 // Device-mapped buffers (e.g., MTL0_Mapped) ARE GPU memory — they're model
 // weights in device-accessible memory. Only CPU_Mapped is CPU memory.
 func isGPUBuffer(name string) bool {
-	if name == "CPU" || name == "BLAS" || strings.HasPrefix(name, "CPU_") {
+	if name == "CPU" || name == "BLAS" || name == "AMX" || strings.HasPrefix(name, "CPU_") {
 		return false
 	}
 	if strings.HasSuffix(name, "_Host") {
