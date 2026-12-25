@@ -389,6 +389,35 @@ func TestOlmo3Parser_QuotedKeyWithColon(t *testing.T) {
 	}
 }
 
+func TestOlmo3Parser_UnescapesQuotedObjectKeys(t *testing.T) {
+	p := &Olmo3Parser{}
+	p.Init(nil, nil, nil)
+
+	_, _, calls, err := p.Add(`<function_calls>inspect(headers={"a\"b":1})</function_calls>`, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	_, _, finalCalls, err := p.Add("", true)
+	if err != nil {
+		t.Fatalf("unexpected error on done: %v", err)
+	}
+	calls = append(calls, finalCalls...)
+
+	want := []api.ToolCall{
+		{
+			Function: api.ToolCallFunction{
+				Name: "inspect",
+				Arguments: testArgs(map[string]any{
+					"headers": map[string]any{"a\"b": int64(1)},
+				}),
+			},
+		},
+	}
+	if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+		t.Errorf("calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestOlmo3Parser_HasToolSupport(t *testing.T) {
 	p := &Olmo3Parser{}
 	if !p.HasToolSupport() {

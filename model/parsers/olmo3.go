@@ -464,7 +464,7 @@ func parseOlmo3Object(s string) (map[string]any, error) {
 		// Remove quotes from key if present
 		if (strings.HasPrefix(keyStr, `"`) && strings.HasSuffix(keyStr, `"`)) ||
 			(strings.HasPrefix(keyStr, `'`) && strings.HasSuffix(keyStr, `'`)) {
-			keyStr = keyStr[1 : len(keyStr)-1]
+			keyStr = unescapeString(keyStr[1 : len(keyStr)-1])
 		}
 
 		val, err := parseOlmo3Value(valueStr)
