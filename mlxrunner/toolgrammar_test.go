@@ -1,10 +1,10 @@
 package mlxrunner
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,13 +20,12 @@ import (
 	"github.com/ollama/ollama/model/renderers"
 )
 
-var gemma4Specials = []string{"<|tool_call>", "<tool_call|>", `<|"|>`, "<|channel>", "<channel|>", "<eos>"}
+var gemma4TestTokens = []string{"<|tool_call>", "<tool_call|>", `<|"|>`, "<|channel>", "<channel|>", "<eos>", "\n", "\t", "é", "数", "量", "☃"}
 
 // gemma4TestVocab has Gemma 4's markers as single tokens and every
-// printable ASCII character, so any test text tokenizes.
+// printable ASCII character so the matcher sees partial markers too.
 func gemma4TestVocab() []string {
-	vocab := slices.Clone(gemma4Specials)
-	vocab = append(vocab, "\n")
+	vocab := slices.Clone(gemma4TestTokens)
 	for c := byte(' '); c <= '~'; c++ {
 		vocab = append(vocab, string(c))
 	}
@@ -38,7 +37,7 @@ func gemma4Tokenize(t *testing.T, vocab []string, s string) []int32 {
 	var ids []int32
 	for s != "" {
 		n := 1
-		for _, special := range gemma4Specials {
+		for _, special := range gemma4TestTokens {
 			if strings.HasPrefix(s, special) {
 				n = len(special)
 			}
@@ -53,7 +52,7 @@ func gemma4Tokenize(t *testing.T, vocab []string, s string) []int32 {
 	return ids
 }
 
-func checkGemma4Grammar(t *testing.T, req llm.CompletionRequest, input string, valid bool) {
+func gemma4TestEngine(t *testing.T) (*grammarEngine, []string) {
 	t.Helper()
 	path, err := mlx.LoadedLibraryPath()
 	if err != nil {
@@ -69,8 +68,13 @@ func checkGemma4Grammar(t *testing.T, req llm.CompletionRequest, input string, v
 	}
 	t.Cleanup(compiler.Close)
 
-	engine := &grammarEngine{compiler: compiler}
-	compilation, err := engine.prepare(requestGrammar(req), gemma4Tokenize(t, vocab, req.GrammarPrefix))
+	return &grammarEngine{compiler: compiler, words: (len(vocab) + 31) / 32}, vocab
+}
+
+func checkGemma4Grammar(t *testing.T, req llm.CompletionRequest, input string, valid bool) {
+	t.Helper()
+	engine, vocab := gemma4TestEngine(t)
+	compilation, err := engine.prepare(nil, req.Grammar, gemma4Tokenize(t, vocab, req.GrammarPrefix))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,11 +89,19 @@ func checkGemma4Grammar(t *testing.T, req llm.CompletionRequest, input string, v
 	matcher := g.m
 
 	ids := gemma4Tokenize(t, vocab, input)
-	mask := make([]int32, (len(vocab)+31)/32)
+	// A speculative pass must roll back and agree with one token at a time.
+	draft := make([]int32, (len(ids)+1)*engine.words)
+	if _, err := engine.fill(g, draft, ids); err != nil {
+		t.Fatal(err)
+	}
+	mask := make([]int32, engine.words)
 	for i, id := range ids {
 		active, err := matcher.Fill(mask)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if !slices.Equal(mask, draft[i*engine.words:(i+1)*engine.words]) {
+			t.Fatalf("%q: draft mask differs before token %d (%q)", input, i, vocab[id])
 		}
 		// Invalid fixtures end on the first forbidden token.
 		want := valid || i < len(ids)-1
@@ -100,6 +112,37 @@ func checkGemma4Grammar(t *testing.T, req llm.CompletionRequest, input string, v
 	}
 	if valid && !matcher.Terminated() {
 		t.Fatalf("%q: not terminated", input)
+	}
+}
+
+func TestToolGrammarFallback(t *testing.T) {
+	engine, vocab := gemma4TestEngine(t)
+	const invalid = "root ::= missing"
+	for _, tc := range []struct{ name, grammar, prefix string }{
+		{"compile error", invalid, ""},
+		{"invalid prefix", `root ::= "ok"`, "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := engine.prepare(nil, tc.grammar, gemma4Tokenize(t, vocab, tc.prefix))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.close()
+			if g, err := c.resolve(t.Context()); err != nil || g != nil {
+				t.Fatalf("expected unconstrained fallback, got grammar %v, error %v", g, err)
+			}
+		})
+	}
+
+	// The same failure in an explicit format is still a request error.
+	c, err := engine.prepare(json.RawMessage(toolGrammarTag(invalid)), `root ::= "ok"`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.close()
+	var status api.StatusError
+	if _, err := c.resolve(t.Context()); !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected bad request, got %v", err)
 	}
 }
 
@@ -118,24 +161,36 @@ func TestGemma4ToolGrammar(t *testing.T) {
 			"<|tool_call>call:search{filters:{tags:[<|\"|>x<|\"|>,<|\"|>y<|\"|>]},limit:null,query:<|\"|>q<|\"|>}<tool_call|><eos>",
 		"<|tool_call>call:mcp.other-tool{zeta:-1.5e-3,my key:true,o:{},a:[],unit:<|\"|>kelvin<|\"|>}<tool_call|>done<eos>",
 		"<|tool_call>call:now{}<tool_call|><eos>",
+		"Literal <|tool_call>. Also <|tool_call>caller and <|tool_call><eos>",
+		`<|tool_call>call:record  card{"a:b":"say \"hi\" \u2603","":"<tool_call|>",x:["true",null]}<tool_call|><eos>`,
+		`<|tool_call>call<|tool_call>call:record{"a\"b":"c\\d"}<tool_call|><eos>`,
+		`<é<|tool_call>call:数量{é:"☃",rows:[1,{数量:true}]}<tool_call|><eos>`,
 	}
 	// Each ends at the first token the grammar must refuse.
 	rejected := []string{
-		"<|tool_call>call:{",                                   // no name
-		"<|tool_call>call:get_weather(",                        // name with a parenthesis (#20022)
-		"<|tool_call>call:get_weather{location:\"",             // JSON quotes
-		"<|tool_call>call:grep{glob:*",                         // unquoted string
-		"<|tool_call>call:get_weather{location:'",              // single quotes
-		"<|tool_call>call:f{\"",                                // quoted key
-		"<|tool_call>call:f{ ",                                 // leading space in a key
-		"<|tool_call>call:f{a :",                               // trailing space in a key
-		"<|tool_call>call:f{a\\",                               // unescaped backslash
-		"<|tool_call>call:f{a: ",                               // space after a key
-		"<|tool_call>call:f{a:1,}",                             // trailing comma
-		"<|tool_call>call:f{a:y",                               // not a value
-		"<|tool_call>call:f{a:1} ",                             // text before the close
-		"<|tool_call>call:f{a:<|\"|>b}<tool_call|><eos>",       // unclosed string
-		"<|tool_call>call:f{a:1}<tool_call|><|tool_call><eos>", // call cut short
+		"<|tool_call>call:{",                                        // no name
+		"<|tool_call>call:get_weather(",                             // name with a parenthesis (#20022)
+		"<|tool_call>call: ",                                        // leading space in a name
+		"<|tool_call>call:f {",                                      // trailing space in a name
+		`<|tool_call>call:f{a:"\q`,                                  // invalid escape
+		`<|tool_call>call:f{a:"\u12x`,                               // invalid Unicode escape
+		`<|tool_call>call:f{a:"open<eos>`,                           // unclosed JSON string
+		"<|tool_call>call:grep{glob:*",                              // unquoted string
+		"<|tool_call>call:get_weather{location:'",                   // single quotes
+		`<|tool_call>call:f{"bad\x`,                                 // invalid escape in a quoted key
+		"<|tool_call>call:f{ ",                                      // leading space in a key
+		"<|tool_call>call:f{a :",                                    // trailing space in a key
+		"<|tool_call>call:f{a\\",                                    // unescaped backslash
+		"<|tool_call>call:f{a: ",                                    // space after a key
+		"<|tool_call>call:f{a:1,}",                                  // trailing comma
+		"<|tool_call>call:f{rows:[1,]",                              // nested trailing comma
+		"<|tool_call>call:f{a:\"a\n",                                // unescaped newline
+		"<|tool_call>call:f\t",                                      // control character in name
+		"<|tool_call>call:f{}<eos>",                                 // missing close tag
+		"<|tool_call>call:f{a:y",                                    // not a value
+		"<|tool_call>call:f{a:1} ",                                  // text before the close
+		"<|tool_call>call:f{a:<|\"|>b}<tool_call|><eos>",            // unclosed string
+		"<|tool_call>call:f{a:1}<tool_call|><|tool_call>call:<eos>", // call cut short
 	}
 	for _, s := range accepted {
 		checkGemma4Grammar(t, req, s, true)
@@ -157,14 +212,14 @@ func TestGemma4ToolGrammarReuse(t *testing.T) {
 	followup.Grammar, followup.GrammarPrefix = p.ToolCallGrammar("<tool_response|>"+open, true)
 
 	// XGrammar caches the serialized structural tag.
-	if first.Grammar == "" || !bytes.Equal(requestGrammar(first), requestGrammar(followup)) {
+	if first.Grammar == "" || toolGrammarTag(first.Grammar) != toolGrammarTag(followup.Grammar) {
 		t.Fatal("tool result changed the MLX grammar cache key")
 	}
 	if first.GrammarPrefix != "" || followup.GrammarPrefix != open {
 		t.Fatalf("unexpected grammar prefixes %q and %q", first.GrammarPrefix, followup.GrammarPrefix)
 	}
 	t.Run("prefilled matcher", func(t *testing.T) {
-		checkGemma4Grammar(t, followup, "<|tool_call>", false)
+		checkGemma4Grammar(t, followup, "<|tool_call>call:", false)
 		checkGemma4Grammar(t, followup, "<eos>", false)
 		checkGemma4Grammar(t, followup, "<channel|><|tool_call>call:record{}<tool_call|><eos>", true)
 	})
@@ -175,7 +230,8 @@ func TestGemma4ToolRoundTrip(t *testing.T) {
 	var calls []api.ToolCall
 	if err := json.Unmarshal([]byte(`[
 		{"function":{"name":"record","arguments":{"display name":"Ada","$filter":true,"x-y":[{"user.id":3},null]}}},
-		{"function":{"index":1,"name":"record","arguments":{"text":"before <tool_call|> <|channel> <|tool_call>call:f{}<tool_call|> after"}}}
+		{"function":{"index":1,"name":"record","arguments":{"text":"before <tool_call|> <|channel> <|tool_call>call:f{}<tool_call|> after"}}},
+		{"function":{"index":2,"name":"record card","arguments":{"a:b":"<|\"|>","数量":"☃","nested":[{"":"empty key"," x ":"spaced","a\\b":"path","\"":"quote","x,y":"comma","a<b":"bracket","type":"string"}]}}}
 	]`), &calls); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +243,7 @@ func TestGemma4ToolRoundTrip(t *testing.T) {
 		followup                bool
 	}{
 		{"plain", "gemma4-small", "", false},
-		{"thinking", "gemma4-large", "Checking <circle> <|chanx> <|tool_caller>.", false},
+		{"thinking", "gemma4-large", "Checking <circle> <|chanx> <|tool_caller> and <|tool_call>.", false},
 		{"after tool result", "gemma4-large", "", true},
 		{"thinking after tool result", "gemma4-small", "Checking again.", true},
 	} {
@@ -231,7 +287,7 @@ func TestGemma4ToolRoundTrip(t *testing.T) {
 					checkGemma4Grammar(t, req, reply+"<eos>", true)
 					if think.Bool() {
 						prefix, _, _ := strings.Cut(reply, "<channel|>")
-						checkGemma4Grammar(t, req, prefix+"<|tool_call>", false)
+						checkGemma4Grammar(t, req, prefix+"<|tool_call>call:", false)
 					}
 				}
 			})

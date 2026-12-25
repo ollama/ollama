@@ -1889,7 +1889,8 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		lsReq.Grammar = thinkingGrammar(req.ThinkingClose, lsReq.Grammar)
 	}
 
-	if lsReq.Grammar == "" && lsReq.JsonSchema == nil {
+	autoGrammar := req.Grammar != "" && lsReq.Grammar == "" && lsReq.JsonSchema == nil
+	if autoGrammar {
 		lsReq.Grammar = req.Grammar
 	}
 
@@ -1923,41 +1924,18 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		}
 	}
 
-	buffer := &bytes.Buffer{}
-	enc := json.NewEncoder(buffer)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(lsReq); err != nil {
-		return fmt.Errorf("failed to marshal completion request: %v", err)
+	res, err := s.postCompletion(ctx, lsReq)
+	// Only retry a rejected automatic grammar before the stream has started.
+	if statusErr, ok := err.(api.StatusError); autoGrammar && ok && statusErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(statusErr.ErrorMessage), "failed to parse grammar") {
+		slog.Warn("Failed to parse tool grammar, continuing without tool constraints", "error", err)
+		lsReq.Grammar = ""
+		res, err = s.postCompletion(ctx, lsReq)
 	}
-
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
-	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
 	if err != nil {
-		return fmt.Errorf("error creating completion request: %v", err)
-	}
-	serverReq.Header.Set("Content-Type", "application/json")
-
-	res, err := s.httpClient().Do(serverReq)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return err
-		}
-		slog.Error("llama-server completion error", "error", err)
-		if msg := s.lastErrMsg(); msg != "" {
-			return fmt.Errorf("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details: %s", msg)
-		}
-		return errors.New("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details")
+		return err
 	}
 	defer res.Body.Close()
-
-	if res.StatusCode >= 400 {
-		bodyBytes, err := io.ReadAll(res.Body)
-		if err != nil {
-			return fmt.Errorf("failed reading llama-server error response: %w", err)
-		}
-
-		return s.generationError(res.StatusCode, bodyBytes)
-	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
 	// after the response body is closed because routes may tokenize from that
@@ -2094,6 +2072,46 @@ func llamaServerStreamEventError(operation string, event []byte) error {
 		msg = string(event)
 	}
 	return fmt.Errorf("llama-server %s error: %s", operation, msg)
+}
+
+func (s *llamaServerRunner) postCompletion(ctx context.Context, lsReq llamaServerCompletionRequest) (*http.Response, error) {
+	buffer := &bytes.Buffer{}
+	enc := json.NewEncoder(buffer)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(lsReq); err != nil {
+		return nil, fmt.Errorf("failed to marshal completion request: %v", err)
+	}
+
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
+	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
+	if err != nil {
+		return nil, fmt.Errorf("error creating completion request: %v", err)
+	}
+	serverReq.Header.Set("Content-Type", "application/json")
+
+	res, err := s.httpClient().Do(serverReq)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		slog.Error("llama-server completion error", "error", err)
+		if msg := s.lastErrMsg(); msg != "" {
+			return nil, fmt.Errorf("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details: %s", msg)
+		}
+		return nil, errors.New("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details")
+	}
+
+	if res.StatusCode >= 400 {
+		defer res.Body.Close()
+		bodyBytes, err := io.ReadAll(res.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed reading llama-server error response: %w", err)
+		}
+
+		return nil, s.generationError(res.StatusCode, bodyBytes)
+	}
+
+	return res, nil
 }
 
 func llamaServerStreamLimitError(label string, err error) error {

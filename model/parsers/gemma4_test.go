@@ -614,6 +614,39 @@ func TestGemma4Parser_StreamingToolCall(t *testing.T) {
 	}
 }
 
+func TestGemma4ParserQuotedMarkers(t *testing.T) {
+	const prose = "A literal <|tool_call>."
+	const input = prose + `<|tool_call>call:record card{"a<tool_call|>b":"say \"hi\" <tool_call|> \\ \u2603",data:[{"a:b":"true"},<|"|>x<tool_call|>y<|"|>]}<tool_call|>`
+	want := []api.ToolCall{{Function: api.ToolCallFunction{
+		Name: "record card",
+		Arguments: testArgs(map[string]any{
+			"a<tool_call|>b": `say "hi" <tool_call|> \ ☃`,
+			"data":           []any{map[string]any{"a:b": "true"}, "x<tool_call|>y"},
+		}),
+	}}}
+	for _, size := range []int{len(input), 1} {
+		p := &Gemma4Parser{}
+		p.Init(nil, nil, nil)
+		var text strings.Builder
+		var calls []api.ToolCall
+		for i := 0; i < len(input); i += size {
+			end := min(i+size, len(input))
+			content, _, chunk, err := p.Add(input[i:end], end == len(input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			text.WriteString(content)
+			calls = append(calls, chunk...)
+		}
+		if text.String() != prose {
+			t.Errorf("chunk size %d: content = %q", size, text.String())
+		}
+		if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+			t.Errorf("chunk size %d (-want +got):\n%s", size, diff)
+		}
+	}
+}
+
 func TestGemma4Parser_IgnoresExtraToolCallCloseTags(t *testing.T) {
 	tests := []struct {
 		name            string

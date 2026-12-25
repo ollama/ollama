@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,8 +30,6 @@ const (
 	gemma4ToolResponseTag  = "<|tool_response>"
 	gemma4StringDelimiter  = `<|"|>`
 )
-
-var gemma4QuotedStringRe = regexp.MustCompile(`(?s)<\|"\|>(.*?)<\|"\|>`)
 
 type Gemma4Parser struct {
 	state                 Gemma4ParserState
@@ -404,24 +401,29 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 // quoted value before looking for the next tag. At EOF keep the existing
 // repair path for a missing string delimiter.
 func gemma4ToolCallEnd(s string, done bool) int {
-	for start := 0; ; {
-		i := strings.Index(s[start:], gemma4ToolCallCloseTag)
+	// Most chunks have no closer yet. Only scan strings once we see one.
+	closeAt := strings.Index(s, gemma4ToolCallCloseTag)
+	for i := 0; i < closeAt; {
+		if s[i] != '"' && !strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+			i++
+			continue
+		}
+		i = gemma4StringEnd(s, i)
 		if i < 0 {
-			return -1
-		}
-		i += start
-		if strings.Count(s[start:i], gemma4StringDelimiter)%2 == 0 {
-			return i
-		}
-		end := strings.Index(s[i:], gemma4StringDelimiter)
-		if end < 0 {
 			if done {
-				return i
+				return closeAt
 			}
 			return -1
 		}
-		start = i + end + len(gemma4StringDelimiter)
+		if i > closeAt {
+			next := strings.Index(s[i:], gemma4ToolCallCloseTag)
+			if next < 0 {
+				return -1
+			}
+			closeAt = i + next
+		}
 	}
+	return closeAt
 }
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
@@ -464,34 +466,19 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 
 // gemma4ArgsToJSON converts Gemma 4's custom argument format to valid JSON.
 func gemma4ArgsToJSON(s string) string {
-	var quotedStrings []string
-	text := gemma4QuotedStringRe.ReplaceAllStringFunc(s, func(match string) string {
-		submatches := gemma4QuotedStringRe.FindStringSubmatch(match)
-		quotedStrings = append(quotedStrings, submatches[1])
-		return "\x00" + string(rune(len(quotedStrings)-1)) + "\x00"
-	})
-
-	text = quoteGemma4BareKeys(text)
-
-	for i, value := range quotedStrings {
-		escaped, _ := json.Marshal(value)
-		text = strings.ReplaceAll(text, "\x00"+string(rune(i))+"\x00", string(escaped))
-	}
-
-	return text
-}
-
-func quoteGemma4BareKeys(s string) string {
 	var sb strings.Builder
 	sb.Grow(len(s) + 16)
 
 	for i := 0; i < len(s); {
-		if s[i] == '"' {
-			if end := gemma4JSONQuotedStringEnd(s, i); end != -1 {
+		if end := gemma4StringEnd(s, i); end != -1 {
+			if s[i] == '"' {
 				sb.WriteString(s[i:end])
-				i = end
-				continue
+			} else {
+				quoted, _ := json.Marshal(s[i+len(gemma4StringDelimiter) : end-len(gemma4StringDelimiter)])
+				sb.Write(quoted)
 			}
+			i = end
+			continue
 		}
 
 		if s[i] != '{' && s[i] != ',' {

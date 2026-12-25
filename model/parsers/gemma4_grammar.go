@@ -48,19 +48,24 @@ c8 ::= [^<l] t0 | "<" t1 | "l" c9 | ""
 c9 ::= [^<>] t0 | "<" t1 | ""
 ` + gemma4ToolCallRules
 
-// A bare key may contain spaces between its first and last characters.
-// Inline the class so XGrammar can precompute the mask after a key.
+// Keep the name, bare key and hex classes inline so their masks can be
+// precomputed. Names and bare keys allow spaces only between characters.
+const gemma4NameChar = `[^(){}<>"\x00-\x20\x7f]`
+const gemma4Name = gemma4NameChar + ` ([^(){}<>"\x00-\x1f\x7f]* ` + gemma4NameChar + `)?`
 const gemma4KeyChar = `[^:,{}<>"\\\x5B\x5D\x00-\x20]`
 
+// Match the entire "<|tool_call>call:" opener so a bare tag can appear in prose.
 // tN, cN and sN track prefixes of the tool opener, channel opener and
-// string delimiter. Keep mismatches directly tail recursive so XGrammar
-// can discard the previous state.
-const gemma4ToolCallRules = `call ::= "<|tool_call>call:" [^(){}<>"\n ]+ object "<tool_call|>"
+// string delimiter. Keep mismatches directly tail recursive so the previous
+// state can be discarded.
+const gemma4ToolCallRules = `call ::= "<|tool_call>call:" ` + gemma4Name + ` object "<tool_call|>"
 object ::= "{" (key value ("," key value)*)? "}"
 array ::= "[" (value ("," value)*)? "]"
-key ::= ` + gemma4KeyChar + ` ([^:,{}<>"\\\x5B\x5D\x00-\x1F]* ` + gemma4KeyChar + `)? ":"
-value ::= string | number | object | array | "true" | "false" | "null"
+key ::= json-string ":" | ` + gemma4KeyChar + ` ([^:,{}<>"\\\x5B\x5D\x00-\x1F]* ` + gemma4KeyChar + `)? ":"
+value ::= string | json-string | number | object | array | "true" | "false" | "null"
 number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
+json-string ::= "\"" json-text
+json-text ::= [^"\\\x00-\x1f] json-text | "\\" ["\\/bfnrt] json-text | "\\u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] json-text | "\""
 string ::= "<|\"|>" s0
 s0 ::= [^<] s0 | "<" s1
 s1 ::= [^<|] s0 | "<" s1 | "|" s2
@@ -77,5 +82,10 @@ t7 ::= [^<c] t0 | "<" t1 | "c" t8 | ""
 t8 ::= [^<a] t0 | "<" t1 | "a" t9 | ""
 t9 ::= [^<l] t0 | "<" t1 | "l" t10 | ""
 t10 ::= [^<l] t0 | "<" t1 | "l" t11 | ""
-t11 ::= [^<>] t0 | "<" t1 | ""
+t11 ::= [^<>] t0 | "<" t1 | ">" t12 | ""
+t12 ::= [^<c] t0 | "<" t1 | "c" t13 | ""
+t13 ::= [^<a] t0 | "<" t1 | "a" t14 | ""
+t14 ::= [^<l] t0 | "<" t1 | "l" t15 | ""
+t15 ::= [^<l] t0 | "<" t1 | "l" t16 | ""
+t16 ::= [^<:] t0 | "<" t1 | ""
 `

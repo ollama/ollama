@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
@@ -126,19 +127,30 @@ func (e *grammarEngine) close() {
 	e.maskTable, e.byteShifts = nil, nil
 }
 
-// prepare parses a request format and, when it asks for structured output,
-// launches and returns the grammar compilation; a format that asks for none
-// returns nil. Safe on a nil subsystem, which reports structured output
-// unavailable.
-func (e *grammarEngine) prepare(format json.RawMessage, prefix []int32) (*grammarCompilation, error) {
+// Explicit formats are required. Automatic tool grammars are best effort.
+func (e *grammarEngine) prepare(format json.RawMessage, toolGrammar string, prefix []int32) (*grammarCompilation, error) {
 	source, err := parseGrammar(format)
-	if err != nil || source == "" {
+	if err != nil {
 		return nil, err
+	}
+	if source == "" {
+		if toolGrammar == "" {
+			return nil, nil
+		}
+		if e == nil {
+			slog.Warn("Grammar engine unavailable, continuing without tool constraints")
+			return nil, nil
+		}
+		return e.compile(toolGrammarTag(toolGrammar), prefix, true), nil
 	}
 	if e == nil {
 		return nil, api.StatusError{StatusCode: http.StatusNotImplemented, ErrorMessage: "structured output is unavailable"}
 	}
-	return e.compile(source, prefix), nil
+	return e.compile(source, nil, false), nil
+}
+
+func toolGrammarTag(grammar string) string {
+	return `{"type":"structural_tag","format":{"type":"grammar","grammar":` + jsonString(grammar) + `}}`
 }
 
 // parseGrammar returns the format's structural tag, or "" when the format
@@ -208,7 +220,7 @@ func parseGrammar(format json.RawMessage) (string, error) {
 	return string(format), nil
 }
 
-func (e *grammarEngine) compile(source string, prefix []int32) *grammarCompilation {
+func (e *grammarEngine) compile(source string, prefix []int32, optional bool) *grammarCompilation {
 	c := &grammarCompilation{done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
@@ -226,8 +238,13 @@ func (e *grammarEngine) compile(source string, prefix []int32) *grammarCompilati
 			c.err = errors.New("grammar engine closed")
 			return
 		}
+		start := time.Now()
 		matcher, err := e.compiler.Compile(source)
 		if err != nil {
+			if optional {
+				slog.Warn("Failed to compile tool grammar, continuing without tool constraints", "error", err)
+				return
+			}
 			// A grammar can pass parseGrammar yet be rejected by the engine
 			// (e.g. an empty enum); that is still a request error.
 			c.err = api.StatusError{
@@ -236,11 +253,14 @@ func (e *grammarEngine) compile(source string, prefix []int32) *grammarCompilati
 			}
 			return
 		}
+		if optional {
+			slog.Debug("tool call format grammar", "compile", time.Since(start))
+		}
 		// Prime only this request's matcher, keeping the compiled grammar reusable.
 		for _, id := range prefix {
 			if err := matcher.Accept(id); err != nil {
 				matcher.Close()
-				c.err = fmt.Errorf("invalid grammar prefix: %w", err)
+				slog.Warn("Invalid tool grammar prefix, continuing without tool constraints", "error", err)
 				return
 			}
 		}

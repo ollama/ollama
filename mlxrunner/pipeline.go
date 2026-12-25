@@ -119,7 +119,7 @@ func (r *Runner) Prepare(request *request) (err error) {
 	if request.GrammarPrefix != "" {
 		prefix = r.Tokenizer.Encode(request.GrammarPrefix, false)
 	}
-	grammar, err := r.grammarEngine.prepare(request.Format, prefix)
+	grammar, err := r.grammarEngine.prepare(request.Format, request.ToolGrammar, prefix)
 	if err != nil {
 		return err
 	}

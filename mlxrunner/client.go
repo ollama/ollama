@@ -128,6 +128,7 @@ type CompletionRequest struct {
 	Segments      []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
 	Media         []llm.MediaData
 	Format        json.RawMessage
+	ToolGrammar   string `json:",omitempty"`
 	GrammarPrefix string `json:",omitempty"`
 	Options       api.Options
 	Logprobs      bool
@@ -187,10 +188,7 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 	schema := req.Format
 	switch string(schema) {
 	case ``, `null`, `""`:
-		if req.Grammar == "" {
-			return nil
-		}
-		return json.RawMessage(`{"type":"structural_tag","format":{"type":"grammar","grammar":` + jsonString(req.Grammar) + `}}`)
+		return nil
 	case `"json"`:
 		// The API documents "json" as producing a JSON object.
 		schema = json.RawMessage(`{"type":"object"}`)
@@ -254,14 +252,17 @@ func jsonString(s string) string {
 // Completion implements llm.LlamaServer.
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
-		Prompt:        req.Prompt,
-		Segments:      req.Segments,
-		Media:         req.Media,
-		Format:        requestGrammar(req),
-		GrammarPrefix: req.GrammarPrefix,
-		Logprobs:      req.Logprobs,
-		TopLogprobs:   req.TopLogprobs,
-		JSONDocument:  req.JSONDocument,
+		Prompt:       req.Prompt,
+		Segments:     req.Segments,
+		Media:        req.Media,
+		Format:       requestGrammar(req),
+		Logprobs:     req.Logprobs,
+		TopLogprobs:  req.TopLogprobs,
+		JSONDocument: req.JSONDocument,
+	}
+	if creq.Format == nil && !req.JSONDocument {
+		creq.ToolGrammar = req.Grammar
+		creq.GrammarPrefix = req.GrammarPrefix
 	}
 	if req.Options != nil {
 		creq.Options = *req.Options

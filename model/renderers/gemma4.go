@@ -1,9 +1,11 @@
 package renderers
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
@@ -244,7 +246,7 @@ func (r *Gemma4Renderer) renderToolDeclaration(tool api.Tool) string {
 	fn := tool.Function
 
 	sb.WriteString("<|tool>declaration:" + fn.Name + "{")
-	sb.WriteString("description:" + g4Q + fn.Description + g4Q)
+	sb.WriteString("description:" + gemma4String(fn.Description))
 
 	if fn.Parameters.Properties != nil || fn.Parameters.Type != "" {
 		sb.WriteString(",parameters:{")
@@ -267,7 +269,7 @@ func (r *Gemma4Renderer) renderToolDeclaration(tool api.Tool) string {
 				if i > 0 {
 					sb.WriteString(",")
 				}
-				sb.WriteString(g4Q + req + g4Q)
+				sb.WriteString(gemma4String(req))
 			}
 			sb.WriteString("]")
 			needsComma = true
@@ -336,7 +338,7 @@ func (r *Gemma4Renderer) writeSchemaItemsSpec(sb *strings.Builder, items map[str
 				if i > 0 {
 					sb.WriteString(",")
 				}
-				sb.WriteString(g4Q + req + g4Q)
+				sb.WriteString(gemma4String(req))
 			}
 			sb.WriteString("]")
 		case "type":
@@ -377,11 +379,11 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 		}
 		first = false
 
-		sb.WriteString(name + ":{")
+		sb.WriteString(gemma4ArgKey(name) + ":{")
 
 		addComma := false
 		if description, ok := prop["description"].(string); ok && description != "" {
-			sb.WriteString("description:" + g4Q + description + g4Q)
+			sb.WriteString("description:" + gemma4String(description))
 			addComma = true
 		}
 
@@ -404,7 +406,7 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 					if i > 0 {
 						sb.WriteString(",")
 					}
-					sb.WriteString(g4Q + fmt.Sprintf("%v", value) + g4Q)
+					sb.WriteString(gemma4String(fmt.Sprintf("%v", value)))
 				}
 				sb.WriteString("]")
 			}
@@ -463,7 +465,7 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 					if i > 0 {
 						sb.WriteString(",")
 					}
-					sb.WriteString(g4Q + req + g4Q)
+					sb.WriteString(gemma4String(req))
 				}
 				sb.WriteString("]")
 			}
@@ -688,6 +690,24 @@ func normalizeSlice(value any) []any {
 	}
 }
 
+// Gemma has no escape for its string delimiter. JSON quoting also keeps
+// ambiguous keys intact in tool declarations and replayed calls.
+func gemma4String(s string) string {
+	if strings.Contains(s, g4Q) {
+		b, _ := json.Marshal(s)
+		return string(b)
+	}
+	return g4Q + s + g4Q
+}
+
+func gemma4ArgKey(key string) string {
+	if key == "" || strings.TrimSpace(key) != key || strings.ContainsAny(key, ",:{}<>[]\"\\") || strings.IndexFunc(key, unicode.IsControl) >= 0 {
+		b, _ := json.Marshal(key)
+		return string(b)
+	}
+	return key
+}
+
 func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 	var sb strings.Builder
 	sb.WriteString("<|tool_call>call:" + tc.Function.Name + "{")
@@ -698,7 +718,7 @@ func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 			sb.WriteString(",")
 		}
 		first = false
-		sb.WriteString(key + ":" + r.formatArgValue(value))
+		sb.WriteString(gemma4ArgKey(key) + ":" + r.formatArgValue(value))
 	}
 
 	sb.WriteString("}<tool_call|>")
@@ -714,7 +734,7 @@ func (r *Gemma4Renderer) formatArgValue(value any) string {
 	case nil:
 		return "null"
 	case string:
-		return g4Q + v + g4Q
+		return gemma4String(v)
 	case bool:
 		if v {
 			return "true"
@@ -752,7 +772,7 @@ func (r *Gemma4Renderer) formatMapValue(m map[string]any) string {
 			sb.WriteString(",")
 		}
 		first = false
-		sb.WriteString(key + ":" + r.formatArgValue(m[key]))
+		sb.WriteString(gemma4ArgKey(key) + ":" + r.formatArgValue(m[key]))
 	}
 
 	sb.WriteString("}")
@@ -764,7 +784,7 @@ func (r *Gemma4Renderer) formatSchemaValue(value any) string {
 	case nil:
 		return "null"
 	case string:
-		return g4Q + v + g4Q
+		return gemma4String(v)
 	case bool:
 		if v {
 			return "true"
@@ -808,7 +828,7 @@ func (r *Gemma4Renderer) formatSchemaMapValue(m map[string]any) string {
 			sb.WriteString(",")
 		}
 		first = false
-		sb.WriteString(g4Q + key + g4Q + ":" + r.formatSchemaValue(m[key]))
+		sb.WriteString(gemma4String(key) + ":" + r.formatSchemaValue(m[key]))
 	}
 
 	sb.WriteString("}")
