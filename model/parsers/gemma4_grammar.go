@@ -50,9 +50,11 @@ c9 ::= [^<>] t0 | "<" t1 | ""
 
 // Keep the name, bare key and hex classes inline so their masks can be
 // precomputed. Names and bare keys allow spaces only between characters.
-const gemma4NameChar = `[^(){}<>"\x00-\x20\x7f]`
-const gemma4Name = gemma4NameChar + ` ([^(){}<>"\x00-\x1f\x7f]* ` + gemma4NameChar + `)?`
-const gemma4KeyChar = `[^:,{}<>"\\\x5B\x5D\x00-\x20]`
+const (
+	gemma4NameChar = `[^(){}<>"\x00-\x20\x7f]`
+	gemma4Name     = gemma4NameChar + ` ([^(){}<>"\x00-\x1f\x7f]* ` + gemma4NameChar + `)?`
+	gemma4KeyChar  = `[^:,{}<>"\\\x5B\x5D\x00-\x20]`
+)
 
 // Match the entire "<|tool_call>call:" opener so a bare tag can appear in prose.
 // tN, cN and sN track prefixes of the tool opener, channel opener and
