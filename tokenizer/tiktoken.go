@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"slices"
 	"strconv"
 	"sync"
 )
@@ -118,22 +117,26 @@ func (t *Tokenizer) compileRanks() error {
 	var wg sync.WaitGroup
 	for w := range rules {
 		wg.Go(func() {
+			batch := make([][3]int32, 0, 2*len(v.Reverse)/len(rules))
 			for id := w; id < len(v.Values); id += len(rules) {
 				token := v.Values[id]
 				for i := 1; i < len(token); i++ {
 					if left, ok := v.Reverse[token[:i]]; ok {
 						if right, ok := v.Reverse[token[i:]]; ok {
-							rules[w] = append(rules[w], [3]int32{left, right, int32(id)})
+							batch = append(batch, [3]int32{left, right, int32(id)})
 						}
 					}
 				}
 			}
+			rules[w] = batch
 		})
 	}
 	wg.Wait()
 	v.mergeRules = make(map[[2]int32]bpeMerge, 2*len(v.Reverse))
-	for _, r := range slices.Concat(rules...) {
-		v.mergeRules[[2]int32{r[0], r[1]}] = bpeMerge{rank: r[2], id: r[2]}
+	for _, batch := range rules {
+		for _, r := range batch {
+			v.mergeRules[[2]int32{r[0], r[1]}] = bpeMerge{rank: r[2], id: r[2]}
+		}
 	}
 	return nil
 }

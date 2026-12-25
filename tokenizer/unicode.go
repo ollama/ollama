@@ -12,100 +12,38 @@ import (
 // Changes to the word categories between Go's Unicode 15.0 tables and
 // Unicode 16.0 in tokenizers 0.22.2. Both scanners and the regexp fallback
 // use these ranges. Remove the supplement once the Go tables catch up.
-var unicodeAdditions = map[string][][2]rune{
-	"Lu": {
-		{0x1c89, 0x1c89},
-		{0xa7cb, 0xa7cc},
-		{0xa7da, 0xa7da},
-		{0xa7dc, 0xa7dc},
-		{0x10d50, 0x10d65},
-	},
-	"Ll": {{0x1c8a, 0x1c8a}, {0xa7cd, 0xa7cd}, {0xa7db, 0xa7db}, {0x10d70, 0x10d85}},
-	"Lm": {{0x10d4e, 0x10d4e}, {0x10d6f, 0x10d6f}, {0x16d40, 0x16d42}, {0x16d6b, 0x16d6c}},
-	"Lo": {
-		{0x105c0, 0x105f3},
-		{0x10d4a, 0x10d4d},
-		{0x10d4f, 0x10d4f},
-		{0x10ec2, 0x10ec4},
-		{0x11380, 0x11389},
-		{0x1138b, 0x1138b},
-		{0x1138e, 0x1138e},
-		{0x11390, 0x113b5},
-		{0x113b7, 0x113b7},
-		{0x113d1, 0x113d1},
-		{0x113d3, 0x113d3},
-		{0x11bc0, 0x11be0},
-		{0x13460, 0x143fa},
-		{0x16100, 0x1611d},
-		{0x16d43, 0x16d6a},
-		{0x18cff, 0x18cff},
-		{0x1e5d0, 0x1e5ed},
-		{0x1e5f0, 0x1e5f0},
-		{0x2ebf0, 0x2ee5d},
-	},
-	"Mc": {
-		{0x113b8, 0x113ba},
-		{0x113c2, 0x113c2},
-		{0x113c5, 0x113c5},
-		{0x113c7, 0x113ca},
-		{0x113cc, 0x113cd},
-		{0x113cf, 0x113cf},
-		{0x1171e, 0x1171e},
-		{0x1612a, 0x1612c},
-	},
-	"Mn": {
-		{0x0897, 0x0897},
-		{0x10d69, 0x10d6d},
-		{0x10efc, 0x10efc},
-		{0x113bb, 0x113c0},
-		{0x113ce, 0x113ce},
-		{0x113d0, 0x113d0},
-		{0x113d2, 0x113d2},
-		{0x113e1, 0x113e2},
-		{0x11f5a, 0x11f5a},
-		{0x1611e, 0x16129},
-		{0x1612d, 0x1612f},
-		{0x1e5ee, 0x1e5ef},
-	},
-	"Nd": {
-		{0x10d40, 0x10d49},
-		{0x116d0, 0x116e3},
-		{0x11bf0, 0x11bf9},
-		{0x16130, 0x16139},
-		{0x16d70, 0x16d79},
-		{0x1ccf0, 0x1ccf9},
-		{0x1e5f1, 0x1e5fa},
-	},
-	"Pd": {{0x10d6e, 0x10d6e}},
-	"Po": {
-		{0x1b4e, 0x1b4f},
-		{0x1b7f, 0x1b7f},
-		{0x113d4, 0x113d5},
-		{0x113d7, 0x113d8},
-		{0x11be1, 0x11be1},
-		{0x16d6d, 0x16d6f},
-		{0x1e5ff, 0x1e5ff},
-	},
-	"Sm": {{0x10d8e, 0x10d8f}},
-	"So": {
-		{0x2427, 0x2429},
-		{0x2ffc, 0x2fff},
-		{0x31e4, 0x31e5},
-		{0x31ef, 0x31ef},
-		{0x1cc00, 0x1ccef},
-		{0x1cd00, 0x1ceb3},
-		{0x1f8b2, 0x1f8bb},
-		{0x1f8c0, 0x1f8c1},
-		{0x1fa89, 0x1fa89},
-		{0x1fa8f, 0x1fa8f},
-		{0x1fabe, 0x1fabe},
-		{0x1fac6, 0x1fac6},
-		{0x1fadc, 0x1fadc},
-		{0x1fadf, 0x1fadf},
-		{0x1fae9, 0x1fae9},
-		{0x1fbcb, 0x1fbef},
-	},
-}
+var extraRanges = func() map[string]string {
+	r := map[string]string{
+		"Lu": "\u1c89\ua7cb-\ua7cc\ua7da\ua7dc\U00010d50-\U00010d65",
+		"Ll": "\u1c8a\ua7cd\ua7db\U00010d70-\U00010d85",
+		"Lm": "\U00010d4e\U00010d6f\U00016d40-\U00016d42\U00016d6b-\U00016d6c",
+		"Lo": "\U000105c0-\U000105f3\U00010d4a-\U00010d4d\U00010d4f\U00010ec2-\U00010ec4" +
+			"\U00011380-\U00011389\U0001138b\U0001138e\U00011390-\U000113b5\U000113b7\U000113d1" +
+			"\U000113d3\U00011bc0-\U00011be0\U00013460-\U000143fa\U00016100-\U0001611d" +
+			"\U00016d43-\U00016d6a\U00018cff\U0001e5d0-\U0001e5ed\U0001e5f0\U0002ebf0-\U0002ee5d",
+		"Mc": "\U000113b8-\U000113ba\U000113c2\U000113c5\U000113c7-\U000113ca\U000113cc-\U000113cd" +
+			"\U000113cf\U0001171e\U0001612a-\U0001612c",
+		"Mn": "\u0897\U00010d69-\U00010d6d\U00010efc\U000113bb-\U000113c0\U000113ce\U000113d0" +
+			"\U000113d2\U000113e1-\U000113e2\U00011f5a\U0001611e-\U00016129\U0001612d-\U0001612f" +
+			"\U0001e5ee-\U0001e5ef",
+		"Nd": "\U00010d40-\U00010d49\U000116d0-\U000116e3\U00011bf0-\U00011bf9" +
+			"\U00016130-\U00016139\U00016d70-\U00016d79\U0001ccf0-\U0001ccf9" +
+			"\U0001e5f1-\U0001e5fa",
+		"Pd": "\U00010d6e",
+		"Po": "\u1b4e-\u1b4f\u1b7f\U000113d4-\U000113d5\U000113d7-\U000113d8\U00011be1" +
+			"\U00016d6d-\U00016d6f\U0001e5ff",
+		"Sm": "\U00010d8e-\U00010d8f",
+		"So": "\u2427-\u2429\u2ffc-\u2fff\u31e4-\u31e5\u31ef\U0001cc00-\U0001ccef" +
+			"\U0001cd00-\U0001ceb3\U0001f8b2-\U0001f8bb\U0001f8c0-\U0001f8c1\U0001fa89\U0001fa8f" +
+			"\U0001fabe\U0001fac6\U0001fadc\U0001fadf\U0001fae9\U0001fbcb-\U0001fbef",
+	}
+	for name, extra := range r {
+		if len(name) == 2 {
+			r[name[:1]] += extra
+		}
+	}
+	return r
+}()
 
 // A single lookup supplies all the properties used by the word scanners.
 // Allocate pages only for ranges that occur, shared by all tokenizers.
@@ -141,13 +79,15 @@ var runePages = func() (pages [unicode.MaxRune/256 + 1]*[256]runeFlags) {
 			table = unicode.Properties[category]
 		}
 		rangetable.Visit(table, set)
-		for name, ranges := range unicodeAdditions {
-			if strings.HasPrefix(name, category) {
-				for _, span := range ranges {
-					for r := span[0]; r <= span[1]; r++ {
-						set(r)
-					}
-				}
+		// The supplement contains only individual runes and inclusive a-b ranges.
+		for extra := []rune(extraRanges[category]); len(extra) > 0; {
+			lo, hi := extra[0], extra[0]
+			extra = extra[1:]
+			if len(extra) >= 2 && extra[0] == '-' {
+				hi, extra = extra[1], extra[2:]
+			}
+			for r := lo; r <= hi; r++ {
+				set(r)
 			}
 		}
 	}
@@ -160,24 +100,6 @@ func properties(r rune) runeFlags {
 	}
 	return 0
 }
-
-// Format only the added ranges for inclusion in RE2 character classes.
-var extraRanges = func() map[string]string {
-	extra := make(map[string]string)
-	for category, ranges := range unicodeAdditions {
-		var b strings.Builder
-		for _, span := range ranges {
-			b.WriteRune(span[0])
-			if span[0] != span[1] {
-				b.WriteByte('-')
-				b.WriteRune(span[1])
-			}
-		}
-		extra[category] = b.String()
-		extra[category[:1]] += b.String()
-	}
-	return extra
-}()
 
 // propertyClass extends \pL or \p{Lu} with the same categories as the
 // scanners. Leave properties without changes to the regexp parser.
