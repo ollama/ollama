@@ -1,10 +1,11 @@
 //go:build windows || darwin
 
-// Package dialog asks the person to choose a folder or files, with the
-// system's own dialog:
+// Package dialog asks the person to choose a folder or files, or where to save
+// one, with the system's own dialog:
 //
 //	dir, err := dialog.Directory().Title("Where models are kept").Browse()
 //	paths, err := dialog.Files().Title("Add files").Browse()
+//	path, err := dialog.Save("notes.md").Browse()
 package dialog
 
 import "errors"
@@ -54,6 +55,22 @@ func Files() *FilesBuilder {
 func (b *FilesBuilder) Title(title string) *FilesBuilder {
 	b.title = title
 	return b
+}
+
+// SaveBuilder sets up a dialog for where to save a file.
+type SaveBuilder struct {
+	name string
+}
+
+// Save begins a dialog for where to save a file, called name to start with.
+func Save(name string) *SaveBuilder {
+	return &SaveBuilder{name: name}
+}
+
+// Browse shows the dialog and returns where to save the file, or ErrCancelled.
+// The dialog has asked about a file that's already there.
+func (b *SaveBuilder) Browse() (string, error) {
+	return b.browse()
 }
 
 // Browse shows the dialog and returns the files chosen, or ErrCancelled.

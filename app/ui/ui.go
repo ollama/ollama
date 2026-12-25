@@ -61,6 +61,11 @@ type Host struct {
 	// PickFiles asks the person to choose files, titled title. It returns
 	// none if they cancel.
 	PickFiles func(title string) ([]string, error)
+	// SaveFile asks the person where to save a file, called name unless they
+	// call it something else. It returns "" if they cancel.
+	SaveFile func(name string) (string, error)
+	// Appearance has the window light or dark, or with "", as the computer is.
+	Appearance func(look string)
 	// RestartServer starts the Ollama server again, for the settings it
 	// reads only when it starts.
 	RestartServer func()
@@ -134,6 +139,9 @@ func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*
 		s.chats.tell = host.Notify
 	}
 	s.chats.awake = host.Awake
+	if host.Appearance != nil {
+		host.Appearance(s.saved().Appearance)
+	}
 	s.history.chats = s.chats
 	go sweep(ctx, func() ([]string, error) {
 		kept, err := st.Chats()
@@ -290,6 +298,8 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		}
 		s.chats.rename(a.ID, t, true)
 		return nil, nil
+	case "chat.export":
+		return s.export(a.ID)
 	case "chat.mark":
 		if _, err := s.open(a.ID); err != nil {
 			return nil, err

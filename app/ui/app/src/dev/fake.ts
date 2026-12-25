@@ -480,6 +480,7 @@ export function fake(emit: (e: Event) => void) {
       effort: "medium",
       mode: "ask",
       webSearch: true,
+      appearance: "",
       agent: q.has("agent"),
     },
     folder: "/Users/alex/Ollama",

@@ -6,6 +6,7 @@ package dialog
 // #include <stdlib.h>
 // char *chooseFolder(const char *title, bool hidden);
 // char *chooseFiles(const char *title);
+// char *chooseSave(const char *name);
 import "C"
 
 import (
@@ -17,6 +18,17 @@ func (b *DirectoryBuilder) browse() (string, error) {
 	title := C.CString(b.title)
 	defer C.free(unsafe.Pointer(title))
 	path := C.chooseFolder(title, C.bool(b.hidden))
+	if path == nil {
+		return "", ErrCancelled
+	}
+	defer C.free(unsafe.Pointer(path))
+	return C.GoString(path), nil
+}
+
+func (b *SaveBuilder) browse() (string, error) {
+	name := C.CString(b.name)
+	defer C.free(unsafe.Pointer(name))
+	path := C.chooseSave(name)
 	if path == nil {
 		return "", ErrCancelled
 	}

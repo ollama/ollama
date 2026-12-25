@@ -75,6 +75,15 @@ func pickFiles(title string) ([]string, error) {
 	return paths, err
 }
 
+// saveFile asks the person where to save a file called name.
+func saveFile(name string) (string, error) {
+	path, err := dialog.Save(name).Browse()
+	if errors.Is(err, dialog.ErrCancelled) {
+		return "", nil
+	}
+	return path, err
+}
+
 // pickFolder asks the person to choose a folder.
 func pickFolder(title string) (string, error) {
 	dir, err := dialog.Directory().Title(title).ShowHidden(true).Browse()

@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { windows } from "./bridge";
 import { Layer, Panel, Row } from "./Menu";
-import { archive, pin, remove, rename, useStore } from "./store";
+import { archive, exportChat, pin, remove, rename, useStore } from "./store";
 import type { Summary } from "./types";
 import { Icon, useName, usePlace } from "./ui";
 
 // What's done with a chat by its name, in the list and at the top of
-// the window: pin, rename, archive or delete it.
+// the window: pin, rename, export, archive or delete it.
 
 // ChatMenu is the menu, by button, or at a point that was right-clicked. Each
 // row's letter picks it, and ⇧⌘P and ⇧⌘A are for this chat while it's open.
@@ -35,6 +35,12 @@ export function ChatMenu({
       run: () => pin(chat),
     },
     { key: "R", icon: "pencil", label: "Rename", run: onRename },
+    {
+      key: "E",
+      icon: "square.and.arrow.up",
+      label: "Export",
+      run: () => exportChat(chat.id),
+    },
     {
       key: "A",
       icon: "archivebox",

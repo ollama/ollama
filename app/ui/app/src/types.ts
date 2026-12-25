@@ -138,6 +138,8 @@ export type Prefs = {
   mode: "ask" | "auto";
   webSearch: boolean;
   agent: boolean;
+  // appearance is light or dark, or "" for the computer's own.
+  appearance: "" | "light" | "dark";
 };
 
 export type Page =

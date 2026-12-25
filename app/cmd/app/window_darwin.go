@@ -41,6 +41,13 @@ func openUI(p string) {
 	C.openWindow(dev, C.bool(debug || devMode))
 }
 
+// setAppearance has the window light or dark, or with "", as the Mac is.
+func setAppearance(look string) {
+	l := C.CString(look)
+	defer C.free(unsafe.Pointer(l))
+	C.setAppearance(l)
+}
+
 func openAppsUI() {
 	openUI("/connect")
 }

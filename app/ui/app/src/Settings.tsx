@@ -74,8 +74,8 @@ export function Settings() {
     try {
       keep("ollama", await call<Ollama>("ollama.reset"));
       showThinking(false);
-      if (await setPrefs({ agent: false, mode: "ask", webSearch: false }))
-        flash();
+      const first = { agent: false, mode: "ask", webSearch: false } as const;
+      if (await setPrefs({ ...first, appearance: "" })) flash();
     } catch (err) {
       toast(err);
     }
@@ -171,6 +171,21 @@ export function Settings() {
               }
             />
             <ThinkingRow />
+            {app && (
+              <Row
+                icon="circle.lefthalf"
+                label="Appearance"
+                detail={`Light, dark, or the same as this ${computer}.`}
+                control={
+                  <Choice
+                    label="Appearance"
+                    options={{ "": "Auto", light: "Light", dark: "Dark" }}
+                    value={app.prefs.appearance}
+                    onChange={(appearance) => prefs({ appearance })}
+                  />
+                }
+              />
+            )}
             <Row
               icon="folder"
               label="Where models are kept"
@@ -374,6 +389,40 @@ function Row({
         {children && <div className="mt-2">{children}</div>}
       </div>
       {control && <div className="shrink-0 pt-0.5">{control}</div>}
+    </div>
+  );
+}
+
+// Choice is a few options side by side, with the one chosen in grey.
+function Choice<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: Record<T, string>;
+  value: T;
+  onChange(v: T): void;
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label={label}
+      className="flex rounded-full border border-line2 p-[2px] text-[13px]/[22px]"
+    >
+      {(Object.keys(options) as T[]).map((v) => (
+        <button
+          key={v}
+          type="button"
+          role="radio"
+          aria-checked={v === value}
+          onClick={() => v !== value && onChange(v)}
+          className={`rounded-full px-3 ${v === value ? "bg-active text-ink" : "text-muted hover:text-ink"}`}
+        >
+          {options[v]}
+        </button>
+      ))}
     </div>
   );
 }

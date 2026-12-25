@@ -175,6 +175,10 @@ static NSColor *pageColor(void) {
 // and kept for the app's life.
 static PageWindow *pageWindow;
 
+// pageAppearance is the window's, light or dark, if it isn't the Mac's own. The
+// page takes its colors from the window.
+static NSAppearance *pageAppearance;
+
 @implementation PageWindow
 
 - (instancetype)initWithDev:(NSURL *)dev inspectable:(BOOL)inspectable {
@@ -194,6 +198,7 @@ static PageWindow *pageWindow;
     window.title = @"Ollama";
     window.titleVisibility = NSWindowTitleHidden;
     window.titlebarAppearsTransparent = YES;
+    window.appearance = pageAppearance;
     window.backgroundColor = pageColor();
     window.releasedWhenClosed = NO;
     window.minSize = NSMakeSize(720, 520);
@@ -605,6 +610,16 @@ void openWindow(const char *devURL, bool inspectable) {
           [pageWindow show];
         });
     }
+}
+
+void setAppearance(const char *look) {
+    NSString *name = [NSString stringWithUTF8String:look];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSString *is = @{@"light" : NSAppearanceNameAqua, @"dark" : NSAppearanceNameDarkAqua}[name];
+      [pageAppearance release];
+      pageAppearance = is != nil ? [[NSAppearance appearanceNamed:is] retain] : nil;
+      pageWindow.window.appearance = pageAppearance;
+    });
 }
 
 void closeWindow(void) {

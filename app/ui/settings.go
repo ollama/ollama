@@ -22,15 +22,17 @@ import (
 
 // Prefs are what new messages run with: the model and how hard it thinks,
 // whether it searches the web, whether it can work with files and commands
-// (agent mode), and when those ask (ask or auto). They're kept where the Ollama
-// app kept the model, thinking level, web search and agent mode; the mode is
-// kept with the app's chat settings.
+// (agent mode), when those ask (ask or auto), and how the window looks. They're
+// kept where the Ollama app kept the model, thinking level, web search and agent
+// mode; the rest are kept with the app's chat settings.
 type Prefs struct {
 	Model     string `json:"model"`
 	Effort    string `json:"effort"`
 	Mode      string `json:"mode"`
 	WebSearch bool   `json:"webSearch"`
 	Agent     bool   `json:"agent"`
+	// Appearance is light or dark, or empty for the computer's own.
+	Appearance string `json:"appearance"`
 }
 
 // auto says whether Auto works with a model. What one in the cloud does is
@@ -113,10 +115,16 @@ func (s *Server) saved() Prefs {
 	p := Prefs{Model: settings.SelectedModel, Effort: settings.ThinkLevel, Mode: "ask", WebSearch: settings.WebSearchEnabled, Agent: settings.Agent}
 	if data, err := s.Store.ChatSettings(); err == nil && len(data) > 0 {
 		var saved struct {
-			Mode string `json:"mode"`
+			Mode       string `json:"mode"`
+			Appearance string `json:"appearance"`
 		}
-		if json.Unmarshal(data, &saved) == nil && (saved.Mode == "ask" || saved.Mode == "auto") {
-			p.Mode = saved.Mode
+		if json.Unmarshal(data, &saved) == nil {
+			if saved.Mode == "ask" || saved.Mode == "auto" {
+				p.Mode = saved.Mode
+			}
+			if saved.Appearance == "light" || saved.Appearance == "dark" {
+				p.Appearance = saved.Appearance
+			}
 		}
 	}
 	return p
@@ -143,6 +151,10 @@ func (s *Server) setPrefs(p Prefs) error {
 	if p.Mode != "ask" && p.Mode != "auto" {
 		return errors.New("choose Ask or Auto")
 	}
+	if p.Appearance != "" && p.Appearance != "light" && p.Appearance != "dark" {
+		return errors.New("choose light or dark")
+	}
+	old := s.saved()
 	settings, err := s.Store.Settings()
 	if err != nil {
 		return err
@@ -152,13 +164,13 @@ func (s *Server) setPrefs(p Prefs) error {
 	if err := s.Store.SetSettings(settings); err != nil {
 		return err
 	}
-	// The chat settings may hold other apps' settings too, so only the mode
-	// changes.
+	// The chat settings may hold other apps' settings too, so only these
+	// change.
 	saved := map[string]any{}
 	if data, err := s.Store.ChatSettings(); err == nil && len(data) > 0 {
 		json.Unmarshal(data, &saved)
 	}
-	saved["mode"] = p.Mode
+	saved["mode"], saved["appearance"] = p.Mode, p.Appearance
 	data, err := json.Marshal(saved)
 	if err != nil {
 		return err
@@ -167,6 +179,9 @@ func (s *Server) setPrefs(p Prefs) error {
 		return err
 	}
 	s.chats.setMode(p.Mode)
+	if p.Appearance != old.Appearance && s.Host.Appearance != nil {
+		s.Host.Appearance(p.Appearance)
+	}
 	return nil
 }
 

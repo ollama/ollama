@@ -853,6 +853,16 @@ export async function archive({ id, pinned, archived }: Summary) {
   }
 }
 
+// exportChat saves a chat as a Markdown file, where the person says.
+export async function exportChat(id: string) {
+  try {
+    const name = await call<string>("chat.export", { id });
+    if (name) toast(`Saved ${name}`);
+  } catch (err) {
+    toast(err);
+  }
+}
+
 // remove deletes a chat, and offers it back for a moment.
 export async function remove(id: string) {
   try {

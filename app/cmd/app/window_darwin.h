@@ -8,6 +8,9 @@
 void openWindow(const char *devURL, bool inspectable);
 // closeWindow hides the window, keeping the page.
 void closeWindow(void);
+// setAppearance has the window light or dark, or with any other look, as the
+// Mac is.
+void setAppearance(const char *look);
 // sendEvent passes an event to the page as an argument, never as script.
 void sendEvent(const char *json);
 // replyToPage answers the page's message call with a JSON result, or with

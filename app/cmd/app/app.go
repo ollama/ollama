@@ -225,6 +225,8 @@ func main() {
 	page, err = ui.New(ctx, client, st, ui.Host{
 		PickFolder: pickFolder,
 		PickFiles:  pickFiles,
+		SaveFile:   saveFile,
+		Appearance: setAppearance,
 		RestartServer: func() {
 			ocancel()
 			<-done

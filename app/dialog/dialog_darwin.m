@@ -65,3 +65,24 @@ char *chooseFiles(const char *title) {
     }
     return paths;
 }
+
+// chooseSave shows a save panel for a file called name, on the main thread,
+// and returns the path chosen, which the caller frees, or NULL.
+char *chooseSave(const char *name) {
+    __block char *path = NULL;
+    NSString *n = [NSString stringWithUTF8String:name];
+    void (^run)(void) = ^{
+      NSSavePanel *panel = [NSSavePanel savePanel];
+      panel.canCreateDirectories = YES;
+      panel.nameFieldStringValue = n;
+      if ([panel runModal] == NSModalResponseOK && panel.URL.path != nil) {
+          path = strdup(panel.URL.path.fileSystemRepresentation);
+      }
+    };
+    if ([NSThread isMainThread]) {
+        run();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), run);
+    }
+    return path;
+}

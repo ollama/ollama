@@ -86,6 +86,15 @@ func openUI(p string) {
 	onUI(true, func(w *pageWindow) { w.show() })
 }
 
+// look is light or dark, or empty for Windows' own.
+var look atomic.Value
+
+// setAppearance has the window light or dark, or with "", as Windows is.
+func setAppearance(l string) {
+	look.Store(l)
+	onUI(false, func(w *pageWindow) { w.applyTheme() })
+}
+
 func openAppsUI() {
 	openUI("/connect")
 }
@@ -476,8 +485,8 @@ func (w *pageWindow) saveSize() {
 	}()
 }
 
-// applyTheme matches the frame and the page's background to the system's
-// light or dark mode. The title bar takes the page's color, so the two are
+// applyTheme matches the frame, the page and its background to light or dark
+// mode: the system's, unless the person chose. The title bar takes the page's color, so the two are
 // one surface; Windows 10 ignores the attributes it doesn't know.
 func (w *pageWindow) applyTheme() {
 	w.dark = darkMode()
@@ -503,6 +512,18 @@ func (w *pageWindow) applyTheme() {
 		}
 		comRelease(unsafe.Pointer(c2))
 	}
+	if w.webview == nil {
+		return
+	}
+	if wv13 := comQueryInterface(w.webview, iidICoreWebView2_13); wv13 != nil {
+		var profile unsafe.Pointer
+		if comCall(wv13, webview13GetProfile, uintptr(unsafe.Pointer(&profile))) >= 0 && profile != nil {
+			l, _ := look.Load().(string)
+			comCall(profile, profilePutPreferredColorScheme, map[string]uintptr{"light": 1, "dark": 2}[l])
+			comRelease(profile)
+		}
+		comRelease(wv13)
+	}
 }
 
 // setCaptionText colors the title, dimmed while the window is inactive.
@@ -525,8 +546,12 @@ func (w *pageWindow) setAttribute(attribute, value uint32) {
 	windows.DwmSetWindowAttribute(w.hwnd, attribute, unsafe.Pointer(&value), 4)
 }
 
-// darkMode reports whether apps are in dark mode.
+// darkMode reports whether the window is in dark mode: as the person chose, or
+// as apps are.
 func darkMode() bool {
+	if l, _ := look.Load().(string); l != "" {
+		return l == "dark"
+	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
 	if err != nil {
 		return false
@@ -1198,6 +1223,8 @@ func pointerAt[T any](p uintptr) *T {
 
 var iidICoreWebView2_11 = &windows.GUID{Data1: 0x0be78e56, Data2: 0xc193, Data3: 0x4051, Data4: [8]byte{0xb9, 0x43, 0x23, 0xb4, 0x60, 0xc0, 0x8b, 0xdb}}
 
+var iidICoreWebView2_13 = &windows.GUID{Data1: 0xf75f09a8, Data2: 0x667e, Data3: 0x4983, Data4: [8]byte{0x88, 0xd6, 0xc8, 0x77, 0x3f, 0x31, 0x5e, 0x84}}
+
 // Indexes of the WebView2 methods called by vtable, from WebView2.h. Index
 // 0, 1 and 2 are IUnknown's.
 const (
@@ -1216,6 +1243,9 @@ const (
 	webviewAddWebResourceRequested = 55
 
 	webview11AddContextMenuRequested = 100 // ICoreWebView2_11
+	webview13GetProfile              = 105 // ICoreWebView2_13
+
+	profilePutPreferredColorScheme = 9 // ICoreWebView2Profile
 
 	messageArgsGetWebMessageAsJSON = 4 // ICoreWebView2WebMessageReceivedEventArgs
 
