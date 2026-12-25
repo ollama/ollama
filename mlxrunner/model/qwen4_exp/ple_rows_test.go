@@ -191,6 +191,39 @@ func TestPleStageRejectsOutOfRangeIDs(t *testing.T) {
 	stageAndWait(table, []int32{60})
 }
 
+func TestPleStageAcceptsFullInt32RowRange(t *testing.T) {
+	const (
+		shards       = 128
+		rowsPerShard = 1 << 24
+		rowBytes     = 9
+	)
+	// Use only cached rows so the table needs no shard files or weight data.
+	table := &hostPLETable{
+		shards:        make([]*hostPLEShard, shards),
+		rows:          rowsPerShard,
+		weightColumns: 2,
+		scaleColumns:  1,
+		rowBytes:      rowBytes,
+		cache:         newPleRowCache(2, rowBytes),
+	}
+	table.cache.put(0, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0x40})
+	table.cache.put(math.MaxInt32, []byte{2, 0, 0, 0, 0, 0, 0, 0, 0x41})
+
+	staged, err := table.stageIDs([]int32{0, math.MaxInt32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(staged.weights, []uint32{1, 0, 2, 0}) || !slices.Equal(staged.scales, []uint8{0x40, 0x41}) {
+		t.Fatalf("staged weights %v and scales %v, want both cached endpoint rows", staged.weights, staged.scales)
+	}
+
+	_, err = table.stageIDs([]int32{-1})
+	want := fmt.Sprintf("Qwen PLE row ID -1 outside [0,%d)", int64(shards)*rowsPerShard)
+	if err == nil || err.Error() != want {
+		t.Fatalf("invalid row error = %v, want %s", err, want)
+	}
+}
+
 // TestPleStageRunsOffTheMLXThread stages a batch whose rows must be read and
 // checks a second stage of the same rows finds them cached: the reads the
 // first ticket queued landed, so the second waits on nothing.
