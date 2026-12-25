@@ -1248,7 +1248,8 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 
 	var activityCount atomic.Int32
 	var activityStarted atomic.Bool
-	var runner *llamaServerRunner
+	runner := &llamaServerRunner{cmd: fakeRunningCmd(), status: NewStatusWriter(io.Discard)}
+	output := runner.newLoadWriter()
 	done := make(chan struct{})
 	defer close(done)
 
@@ -1267,7 +1268,7 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 						return
 					case <-ticker.C:
 						activityCount.Add(1)
-						_, _ = runner.output.Write([]byte("."))
+						_, _ = output.Write([]byte("."))
 					}
 				}
 			}()
@@ -1285,11 +1286,7 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 	var portInt int
 	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
 
-	runner = &llamaServerRunner{
-		port: portInt,
-		cmd:  fakeRunningCmd(),
-	}
-	runner.output = &memoryParsingWriter{inner: io.Discard, runner: runner}
+	runner.port = portInt
 
 	if err := runner.WaitUntilRunning(t.Context()); err != nil {
 		t.Fatalf("WaitUntilRunning error: %v", err)
@@ -3447,14 +3444,14 @@ func TestMemoryParsingDraft(t *testing.T) {
 		t.Run(fmt.Sprintf("chunk=%d", chunk), func(t *testing.T) {
 			var out bytes.Buffer
 			r := &llamaServerRunner{
-				systemFreeAtLoad: make(map[string]uint64),
-				launch:           llamaServerLaunchConfig{mmprojMemory: 20 << 20},
+				status: NewStatusWriter(&out),
+				launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20},
 				gpus: []ml.DeviceInfo{
 					{DeviceID: ml.DeviceID{ID: "0"}, Name: "CUDA0", TotalMemory: 4096 << 20},
 					{DeviceID: ml.DeviceID{ID: "1"}, Name: "CUDA1", TotalMemory: 4096 << 20},
 				},
 			}
-			w := &memoryParsingWriter{inner: &out, runner: r}
+			w := r.newLoadWriter()
 			for i := 0; i < len(log); i += chunk {
 				_, _ = w.Write([]byte(log[i:min(i+chunk, len(log))]))
 			}
@@ -3480,9 +3477,11 @@ func TestMemoryParsingDraft(t *testing.T) {
 }
 
 func TestMemoryParsingRetry(t *testing.T) {
-	r := &llamaServerRunner{launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20, modelLayers: 10}}
-	r.output = &memoryParsingWriter{inner: io.Discard, runner: r}
-	_, _ = io.WriteString(r.output, "load_tensors: offloaded 11/11 layers to GPU\n"+
+	r := &llamaServerRunner{
+		status: NewStatusWriter(io.Discard),
+		launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20, modelLayers: 10},
+	}
+	_, _ = io.WriteString(r.newLoadWriter(), "load_tensors: offloaded 11/11 layers to GPU\n"+
 		"load_tensors: CUDA0 model buffer size = 800 MiB\n"+
 		"common_speculative_init_result: loading draft model 'draft.gguf'\n"+
 		"load_tensors: CUDA0 model buffer size = 100 MiB\n"+
@@ -3491,11 +3490,11 @@ func TestMemoryParsingRetry(t *testing.T) {
 	if got := r.vramByDevice["CUDA1"]; got != 20<<20 {
 		t.Fatalf("projector on GPU 1 = %d MiB, want 20", got>>20)
 	}
-	r.resetLoadAccounting()
+	retry := r.newLoadWriter()
 	if r.gpuLayers != 0 || r.totalLayers != 10 {
 		t.Fatalf("stale layer counts after retry: %d/%d", r.gpuLayers, r.totalLayers)
 	}
-	_, _ = io.WriteString(r.output, " MiB\nload_tensors: CUDA0 model buffer size = 700 MiB\n"+
+	_, _ = io.WriteString(retry, " MiB\nload_tensors: CUDA0 model buffer size = 700 MiB\n"+
 		"mtmd_backends: using CPU backend\n")
 	if total, vram := r.MemorySize(); total != 720<<20 || vram != 700<<20 {
 		t.Fatalf("after retry got total %d, VRAM %d MiB, want 720, 700", total>>20, vram>>20)

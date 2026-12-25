@@ -193,7 +193,6 @@ type llamaServerRunner struct {
 	sem *semaphore.Weighted
 
 	launch                  llamaServerLaunchConfig
-	output                  *memoryParsingWriter
 	mmprojOffloadOOMRetried bool
 
 	specialOnce sync.Once
@@ -1097,11 +1096,6 @@ func NewLlamaServerRunner(
 	config.DraftModelPath = splitModel.draftModelPath
 
 	gpuLibs := ml.LibraryPaths(gpus)
-	status := NewStatusWriter(os.Stderr)
-
-	// memWriter wraps the status writer and parses buffer size lines from llama-server logs
-	memWriter := &memoryParsingWriter{inner: status}
-
 	mediaMarker := newLlamaServerMediaMarker()
 	extraEnvs := ml.GetDevicesEnv(gpus)
 	serverEnvs := make(map[string]string, len(extraEnvs)+1)
@@ -1130,24 +1124,18 @@ func NewLlamaServerRunner(
 	}
 
 	s := &llamaServerRunner{
-		client:           newLlamaServerHTTPClient(),
-		status:           status,
-		options:          opts,
-		modelPath:        modelPath,
-		splitDirs:        splitModel.dirs,
-		mediaMarker:      mediaMarker,
-		vramByDevice:     make(map[string]uint64),
-		systemFreeAtLoad: make(map[string]uint64),
-		gpus:             gpus,
-		metadata:         f,
-		totalLayers:      f.KV().BlockCount() + 1,
-		rawEmbeddings:    legacyEmbeddingsWereRaw(f.KV()),
-		sem:              semaphore.NewWeighted(int64(numParallel)),
-		launch:           launch,
-		output:           memWriter,
+		client:        newLlamaServerHTTPClient(),
+		status:        NewStatusWriter(os.Stderr),
+		options:       opts,
+		modelPath:     modelPath,
+		splitDirs:     splitModel.dirs,
+		mediaMarker:   mediaMarker,
+		gpus:          gpus,
+		metadata:      f,
+		rawEmbeddings: legacyEmbeddingsWereRaw(f.KV()),
+		sem:           semaphore.NewWeighted(int64(numParallel)),
+		launch:        launch,
 	}
-	// Point the memory parsing writer at this runner so values are updated as logs stream in
-	memWriter.runner = s
 
 	if err := s.startProcess(); err != nil {
 		_ = s.removeSplitDirs()
@@ -1189,7 +1177,7 @@ func legacyEmbeddingsWereRaw(kv *gguf.Metadata) bool {
 }
 
 func (s *llamaServerRunner) startProcess() error {
-	cmd, port, err := startLlamaServer(s.launch, s.output)
+	cmd, port, err := startLlamaServer(s.launch, s.newLoadWriter())
 	if err != nil {
 		return err
 	}
@@ -1288,8 +1276,6 @@ func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, erro
 	if err := s.stopProcess(); err != nil {
 		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error stopping failed process: %v", loadErr, err)
 	}
-	s.resetLoadAccounting()
-
 	if err := s.startProcess(); err != nil {
 		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error starting retry: %v", loadErr, err)
 	}
@@ -1310,24 +1296,19 @@ func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
 	return !disabled
 }
 
-func (s *llamaServerRunner) resetLoadAccounting() {
+// Each process starts with fresh accounting, including a retry with the projector on CPU.
+func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.memoryMu.Lock()
 	defer s.memoryMu.Unlock()
 
-	s.memTotal = 0
-	s.memGPU = 0
-	s.memModelFileBacked = 0
-	s.memCPUMappedModel = 0
+	s.memTotal, s.memGPU = 0, 0
+	s.memModelFileBacked, s.memCPUMappedModel = 0, 0
 	s.totalLayers = s.launch.modelLayers
-	s.gpuLayers = 0
-	s.gpuLayerOverflow = 0
-	clear(s.vramByDevice)
-	clear(s.systemFreeAtLoad)
-	// The retry gets a fresh writer so neither buffers nor partial lines carry over.
-	if s.output != nil {
-		s.output = &memoryParsingWriter{inner: s.output.inner, runner: s}
-	}
+	s.gpuLayers, s.gpuLayerOverflow = 0, 0
+	s.vramByDevice = nil
+	s.systemFreeAtLoad = make(map[string]uint64)
 	s.status.SetLastError("")
+	return &memoryParsingWriter{inner: s.status, runner: s}
 }
 
 func (s *llamaServerRunner) hasParsedVRAM() bool {
@@ -3130,7 +3111,7 @@ type memoryParsingWriter struct {
 	inner         io.Writer
 	runner        *llamaServerRunner
 	buffers       map[memoryBufferKey]uint64
-	partial       []byte
+	partial       strings.Builder
 	draft         bool
 	sawContext    bool
 	sharedCompute bool
@@ -3189,105 +3170,80 @@ func deviceName(backendName string) string {
 
 func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 	if r := w.runner; r != nil && len(b) > 0 {
-		if r.loadTracking.Load() {
-			r.noteLoadActivity(time.Now())
-		}
+		r.noteLoadActivity(time.Now())
 
 		// A pipe write can split any line, including the switch to the draft.
 		r.memoryMu.Lock()
 		for line := range bytes.Lines(b) {
-			if line[len(line)-1] != '\n' {
-				if len(w.partial)+len(line) <= bufio.MaxScanTokenSize {
-					w.partial = append(w.partial, line...)
-				} else {
-					w.partial = nil
-				}
-				break
+			w.partial.Write(line)
+			if line[len(line)-1] == '\n' {
+				w.parseLineLocked(w.partial.String())
+				w.partial.Reset()
+			} else if w.partial.Len() > bufio.MaxScanTokenSize {
+				w.partial.Reset()
 			}
-			if len(w.partial) > 0 {
-				line = append(w.partial, line...)
-				w.partial = w.partial[:0]
-			}
-			w.parseLineLocked(line)
 		}
 		r.memoryMu.Unlock()
 	}
 	return w.inner.Write(b)
 }
 
-func (w *memoryParsingWriter) parseLineLocked(line []byte) {
+func (w *memoryParsingWriter) parseLineLocked(line string) {
+	r := w.runner
 	switch {
-	case bytes.Contains(line, []byte("common_speculative_init_result: loading draft model")),
-		bytes.Contains(line, []byte("common_speculative_init_result: creating MTP draft context")):
-		w.draft = true
-		w.sharedCompute = false
-		return
-	case bytes.Contains(line, []byte("sched_new: sharing the compute buffers")):
+	case strings.Contains(line, "common_speculative_init_result: loading draft model"),
+		strings.Contains(line, "common_speculative_init_result: creating MTP draft context"):
+		w.draft, w.sharedCompute = true, false
+	case strings.HasSuffix(strings.TrimSpace(line), ": model loaded"):
+		// Later reservations on the first request belong to the main context.
+		w.draft = false
+	case strings.Contains(line, "sched_new: sharing the compute buffers"):
 		w.sharedCompute = true
-		return
-	case bytes.Contains(line, []byte("sched_reserve: flash attention disabled, recreating the memory")):
+	case strings.Contains(line, "sched_reserve: flash attention disabled, recreating the memory"):
 		for k := range w.buffers {
 			if k.draft == w.draft && (k.kind == "KV" || k.kind == "RS" || k.kind == "rotation") {
 				delete(w.buffers, k)
 			}
 		}
 		w.updateRunnerMemoryLocked()
-		return
-	case bytes.HasSuffix(bytes.TrimSpace(line), []byte(": model loaded")):
-		// Later reservations on the first request belong to the main context.
-		w.draft = false
-		return
+	case strings.Contains(line, "buffer size"):
+		m := bufferSizeRegex.FindStringSubmatch(line)
+		if m == nil {
+			return
+		}
+		if mib, err := strconv.ParseFloat(m[4], 64); err == nil {
+			key := memoryBufferKey{component: m[1], backend: m[2], kind: m[3], draft: w.draft}
+			w.recordBufferLocked(key, uint64(mib*bytesPerMiB))
+		}
+	case r.launch.mmprojMemory > 0 && len(w.buffers) > 0 && strings.Contains(line, "mtmd_backends:"):
+		// Audio and vision can report the same projector. Count its weights once.
+		if m := projectorBackendRegex.FindStringSubmatch(line); m != nil {
+			w.recordBufferLocked(memoryBufferKey{backend: m[1], kind: "projector"}, r.launch.mmprojMemory)
+		}
+	case !w.draft:
+		// The draft reports free memory after the main model has loaded.
+		r.parsePlacementLocked(line)
 	}
+}
 
-	// The draft reports free memory after the main model has loaded.
-	// Keep the original baseline and the main model's layer placement.
-	r := w.runner
-	if !w.draft {
-		if match := deviceFreeRegex.FindSubmatch(line); match != nil {
-			if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
-				r.systemFreeAtLoad[string(match[1])] = mib * bytesPerMiB
-			}
-		}
-		if match := offloadedLayersRegex.FindSubmatch(line); match != nil {
-			loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
-			total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-			if loadedErr == nil && totalErr == nil {
-				r.gpuLayers, r.totalLayers = loaded, total
-			}
-		}
-		if match := fitOverflowingLayersRegex.FindSubmatch(line); match != nil {
-			if overflowing, err := strconv.Atoi(string(match[1])); err == nil {
-				r.gpuLayerOverflow += overflowing
-			}
+func (s *llamaServerRunner) parsePlacementLocked(line string) {
+	if m := deviceFreeRegex.FindStringSubmatch(line); m != nil {
+		if mib, err := strconv.ParseUint(m[2], 10, 64); err == nil {
+			s.systemFreeAtLoad[m[1]] = mib * bytesPerMiB
 		}
 	}
-
-	// Audio and vision can each log the projector size. Charge the tensor
-	// bytes read at launch once, on the backend actually selected by mtmd.
-	if r.launch.mmprojMemory > 0 && w.buffers != nil {
-		if m := projectorBackendRegex.FindSubmatch(line); m != nil {
-			w.buffers[memoryBufferKey{backend: string(m[1]), kind: "projector"}] = r.launch.mmprojMemory
-			w.updateRunnerMemoryLocked()
+	if m := offloadedLayersRegex.FindStringSubmatch(line); m != nil {
+		loaded, loadedErr := strconv.ParseUint(m[1], 10, 64)
+		total, totalErr := strconv.ParseUint(m[2], 10, 64)
+		if loadedErr == nil && totalErr == nil {
+			s.gpuLayers, s.totalLayers = loaded, total
 		}
 	}
-	if !bytes.Contains(line, []byte("buffer size")) {
-		return
+	if m := fitOverflowingLayersRegex.FindStringSubmatch(line); m != nil {
+		if overflowing, err := strconv.Atoi(m[1]); err == nil {
+			s.gpuLayerOverflow += overflowing
+		}
 	}
-	match := bufferSizeRegex.FindSubmatch(line)
-	if match == nil {
-		return
-	}
-	mib, err := strconv.ParseFloat(string(match[4]), 64)
-	if err != nil {
-		return
-	}
-	key := memoryBufferKey{
-		component: string(match[1]),
-		backend:   string(match[2]),
-		kind:      string(match[3]),
-		draft:     w.draft,
-	}
-	w.recordBufferLocked(key, uint64(mib*bytesPerMiB))
 }
 
 func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint64) {
@@ -3316,11 +3272,9 @@ func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint6
 		}
 	case "compute":
 		// A reservation reports the entire pool, including when it grows.
-		if key.component == "memory_update" {
+		if key.component == "sched_reserve" || key.component == "memory_update" {
 			key.component = "sched_reserve"
-		}
-		if w.sharedCompute && key.component == "sched_reserve" {
-			key.draft = false
+			key.draft = w.draft && !w.sharedCompute
 		}
 		size = max(size, w.buffers[key])
 	}
@@ -3334,8 +3288,8 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 
 	for key, buffer := range w.buffers {
 		total += buffer
+		onGPU := isGPUBuffer(key.backend)
 		if key.kind == "model" && !key.draft {
-			onGPU := isGPUBuffer(key.backend)
 			mmapBacked := strings.HasSuffix(key.backend, "_Mapped")
 			// Device copies and mmap views mirror the on-disk weights, so their
 			// spans can overlap and double-count on partial offload. Repacked or
@@ -3348,7 +3302,7 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 				cpuMappedModel += buffer
 			}
 		}
-		if isGPUBuffer(key.backend) {
+		if onGPU {
 			gpu += buffer
 			byDevice[deviceName(key.backend)] += buffer
 		}
