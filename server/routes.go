@@ -2530,6 +2530,9 @@ func (s *Server) ModelRecommendationsExperimentalHandler(c *gin.Context) {
 
 func Serve(ln net.Listener) error {
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
+	if keys := envconfig.ServerConfigEnvKeys(); len(keys) > 0 {
+		slog.Info("environment variables set from ~/.ollama/server.json", "keys", keys)
+	}
 	slog.Info("server config", "env", envconfig.Values())
 	cloudDisabled, _ := internalcloud.Status()
 	slog.Info(fmt.Sprintf("Ollama cloud disabled: %t", cloudDisabled))
