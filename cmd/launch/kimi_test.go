@@ -106,9 +106,7 @@ func TestFindKimiBinaryFallbacks(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			t.Fatalf("failed to create candidate dir: %v", err)
 		}
-		if err := os.WriteFile(target, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatalf("failed to write kimi candidate: %v", err)
-		}
+		linkScript(t, target, "#!/bin/sh\nexit 0\n")
 
 		got, err := findKimiBinary()
 		if err != nil {
@@ -331,9 +329,7 @@ for arg in "$@"; do
 done
 exit 0
 `, logPath)
-	if err := os.WriteFile(filepath.Join(tmpDir, "kimi"), []byte(script), 0o755); err != nil {
-		t.Fatalf("failed to write fake kimi: %v", err)
-	}
+	linkScript(t, filepath.Join(tmpDir, "kimi"), script)
 	writeFakeBinary(t, tmpDir, "curl")
 	writeFakeBinary(t, tmpDir, "bash")
 	t.Setenv("PATH", tmpDir)
@@ -479,9 +475,7 @@ EOS
 fi
 exit 0
 `, installLog, kimiPath, kimiPath)
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte(bashScript), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), bashScript)
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -527,9 +521,7 @@ EOS
 fi
 exit 0
 `, filepath.Dir(installedKimi), installedKimi, installedKimi)
-		if err := os.WriteFile(filepath.Join(tmpBin, "bash"), []byte(bashScript), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpBin, "bash"), bashScript)
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -554,9 +546,7 @@ exit 0
 		t.Setenv("PATH", tmpDir)
 		kimiGOOS = "linux"
 		writeFakeBinary(t, tmpDir, "curl")
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), "#!/bin/sh\nexit 1\n")
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -578,9 +568,7 @@ exit 0
 		t.Setenv("PATH", tmpDir)
 		kimiGOOS = "linux"
 		writeFakeBinary(t, tmpDir, "curl")
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), "#!/bin/sh\nexit 0\n")
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -674,9 +662,7 @@ func TestKimiIntegrationInstallSpec(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, binPath, "#!/bin/sh\nexit 0\n")
 	if !spec.Install.CheckInstalled() {
 		t.Fatal("CheckInstalled() = false, want true for a ~/.kimi-code/bin install")
 	}
