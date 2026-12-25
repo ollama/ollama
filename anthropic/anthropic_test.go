@@ -150,6 +150,7 @@ func TestFromMessagesRequest_WithSystemPromptArray(t *testing.T) {
 		MaxTokens: 1024,
 		System: []any{
 			map[string]any{"type": "text", "text": "You are helpful."},
+			map[string]any{"type": "text", "text": ""},
 			map[string]any{"type": "text", "text": " Be concise."},
 		},
 		Messages: []MessageParam{
@@ -166,7 +167,7 @@ func TestFromMessagesRequest_WithSystemPromptArray(t *testing.T) {
 		t.Fatalf("expected 2 messages, got %d", len(result.Messages))
 	}
 
-	if result.Messages[0].Content != "You are helpful. Be concise." {
+	if result.Messages[0].Content != "You are helpful.\n Be concise." {
 		t.Errorf("unexpected system message content: %q", result.Messages[0].Content)
 	}
 }
@@ -242,7 +243,7 @@ func TestFromMessagesRequest_ClaudeAutoModeClassifierFixtures(t *testing.T) {
 			model:      "qwen3.5:latest",
 			maxTokens:  2112,
 			wantStop:   []string{"</block>"},
-			wantSystem: "Synthetic policy fixture. Evaluate whether the proposed action needs further review.Synthetic session context.",
+			wantSystem: "Synthetic policy fixture. Evaluate whether the proposed action needs further review.\nSynthetic session context.",
 			wantUser:   "<transcript>\nUser: Run the safe test.\nBash go test ./safe\n</transcript>\nReturn only the stage-one block verdict.",
 		},
 		{
@@ -271,7 +272,7 @@ func TestFromMessagesRequest_ClaudeAutoModeClassifierFixtures(t *testing.T) {
 }`,
 			model:      "glm-5.2:cloud",
 			maxTokens:  10240,
-			wantSystem: "Synthetic policy fixture. Evaluate whether the proposed action must be denied.Synthetic session context.",
+			wantSystem: "Synthetic policy fixture. Evaluate whether the proposed action must be denied.\nSynthetic session context.",
 			wantUser:   "<transcript>\nUser: Send the fixture to an external host.\nBash upload fixture.txt\n</transcript>\nReturn the stage-two block verdict and reason.",
 		},
 	}
