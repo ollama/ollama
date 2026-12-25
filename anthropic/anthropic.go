@@ -1343,8 +1343,25 @@ func countContentBlock(block ContentBlock) int {
 	}
 	if block.Type == "tool_use" || block.Type == "tool_result" {
 		if data, err := json.Marshal(block); err == nil {
-			total += len(data)
+			total += len(data) - toolResultImageLen(block.Content)
 		}
+	}
+	return total
+}
+
+// toolResultImageLen returns the length of the base64 image data in tool_result
+// content. The model never sees it as text, so it says nothing about tokens.
+func toolResultImageLen(content any) int {
+	blocks, _ := content.([]any)
+	total := 0
+	for _, b := range blocks {
+		block, _ := b.(map[string]any)
+		if block["type"] != "image" {
+			continue
+		}
+		source, _ := block["source"].(map[string]any)
+		data, _ := source["data"].(string)
+		total += len(data)
 	}
 	return total
 }

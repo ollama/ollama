@@ -1915,6 +1915,32 @@ func TestEstimateTokens_WithThinking(t *testing.T) {
 	}
 }
 
+func TestEstimateTokens_ToolResultImage(t *testing.T) {
+	estimate := func(t *testing.T, imageData string) int {
+		t.Helper()
+		var req CountTokensRequest
+		body := `{"model":"test-model","messages":[{"role":"user","content":[{
+			"type":"tool_result","tool_use_id":"call_1","content":[
+				{"type":"text","text":"Here is the screenshot."},
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + imageData + `"}}
+			]}]}]}`
+		if err := json.Unmarshal([]byte(body), &req); err != nil {
+			t.Fatal(err)
+		}
+		return EstimateCountTokens(req)
+	}
+
+	small := estimate(t, testImage)
+	large := estimate(t, strings.Repeat("A", 1<<20))
+	if small != large {
+		t.Errorf("estimate depends on image data size: got %d for a small image, %d for a large one", small, large)
+	}
+	// The text next to the image still counts.
+	if minimum := len("Here is the screenshot.") / 4; large < minimum {
+		t.Errorf("expected at least %d tokens, got %d", minimum, large)
+	}
+}
+
 func TestEstimateTokens_EmptyContent(t *testing.T) {
 	req := CountTokensRequest{
 		Model:    "test-model",
