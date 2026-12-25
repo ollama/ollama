@@ -662,6 +662,10 @@
     cursor: default;
     transition: transform 0.3s var(--ease-press);
   }
+  /* What's underlined is a link, so it has the hand. */
+  .underline {
+    cursor: pointer;
+  }
   /* A switch only slides, and rows of a list only change color (data-row),
      as a Mac's do. */
   button:active:not(:disabled, [role="switch"], [data-row], [data-row] *) {
@@ -846,7 +850,10 @@
     border-inline-start: 3px solid var(--color-line2);
     padding-inline-start: 12px;
   }
+  /* A link is as tall as its line, so its underline is part of it. */
   .md a {
+    padding-block: 3px;
+    cursor: pointer;
     text-decoration: underline;
     text-decoration-color: var(--color-subtle);
     text-underline-offset: 3px;
