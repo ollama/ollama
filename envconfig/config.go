@@ -85,7 +85,7 @@ func ConnectableHost() *url.URL {
 // AllowedOrigins returns a list of allowed origins. AllowedOrigins can be configured via the OLLAMA_ORIGINS environment variable.
 func AllowedOrigins() (origins []string) {
 	if s := Var("OLLAMA_ORIGINS"); s != "" {
-		origins = strings.Split(s, ",")
+		origins = splitList(s)
 	}
 
 	for _, origin := range []string{"localhost", "127.0.0.1", "0.0.0.0"} {
@@ -169,9 +169,19 @@ func Remotes() []string {
 	if raw == "" {
 		r = []string{"ollama.com"}
 	} else {
-		r = strings.Split(raw, ",")
+		r = splitList(raw)
 	}
 	return r
+}
+
+// splitList splits a comma separated list and trims spaces around each
+// entry, so "a, b" is read the same as "a,b".
+func splitList(s string) []string {
+	parts := strings.Split(s, ",")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return parts
 }
 
 func BoolWithDefault(k string) func(defaultValue bool) bool {
