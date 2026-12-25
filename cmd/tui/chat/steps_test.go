@@ -128,3 +128,24 @@ func TestCountGivesWayToWords(t *testing.T) {
 		t.Fatalf("the prompt moved:\n%s\n%s\n%s", waiting, talking, quiet)
 	}
 }
+
+func TestCountsTakeTurns(t *testing.T) {
+	c := tally{reading: 1000}
+	for _, step := range []func(){
+		func() {},
+		func() { c.runes = 400 },
+		func() { c.settle(&api.Metrics{PromptEvalCount: 1200, EvalCount: 150}, 0) },
+		func() { c.reading = 500 },
+	} {
+		step()
+		for range 100 {
+			before := c
+			if c.roll(); c.up < before.up || c.down < before.down || c.up > before.up && c.down > before.down {
+				t.Fatalf("one count at a time, never down: %+v then %+v", before, c)
+			}
+		}
+	}
+	if c.up != 1700 || c.down != 150 {
+		t.Fatalf("got ↑ %d ↓ %d", c.up, c.down)
+	}
+}

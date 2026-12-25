@@ -37,15 +37,23 @@ func (t *tally) settle(metrics *api.Metrics, context int) {
 }
 
 // roll moves the shown counts toward the real ones, so they climb and never
-// drop. What was read is known at once, so it climbs slowly enough to watch.
+// drop. They take turns, as the model does: it reads, then it writes.
 func (t *tally) roll() {
 	climb := func(shown *int, to, ease int) {
 		if to > *shown {
 			*shown += (to - *shown + ease - 1) / ease
 		}
 	}
-	climb(&t.up, t.read+t.reading, 16)
-	climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes), 6)
+	switch reading := t.reading > 0 && t.runes == 0; {
+	case reading && t.down < t.wrote:
+		t.down = t.wrote
+	case reading:
+		climb(&t.up, t.read+t.reading, 12)
+	case t.runes > 0 && t.up < t.read+t.reading:
+		t.up = t.read + t.reading
+	default:
+		climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes), 6)
+	}
 }
 
 // tokens is what went up to the model and came back down this turn.
