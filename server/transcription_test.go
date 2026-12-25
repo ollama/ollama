@@ -178,6 +178,14 @@ func TestNeedsSpace(t *testing.T) {
 		{"今日は", "いい天気", false},
 		{"hello.", "然後", true},
 		{"hello", ", world", false},
+		{"hello", "。", false},
+		{"hello", "…", false},
+		{"hello", "”", false},
+		{"hello", "(world)", true},
+		{"hello", "“world”", true},
+		{"hello", "#topic", true},
+		{"hello ", "world", false},
+		{"hello", "\u00a0world", false},
 		{"안녕하세요.", "반갑습니다", true},
 	} {
 		if got := needsSpace(tt.prev, tt.next); got != tt.want {

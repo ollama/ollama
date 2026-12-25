@@ -359,7 +359,11 @@ func (w *audioTextWriter) event(v any) error {
 func needsSpace(prev, next string) bool {
 	last, _ := utf8.DecodeLastRuneInString(prev)
 	first, _ := utf8.DecodeRuneInString(next)
-	if unicode.IsPunct(first) {
+	if unicode.IsSpace(last) || unicode.IsSpace(first) {
+		return false
+	}
+	// Opening punctuation and prefixes like # can start a new word.
+	if unicode.In(first, unicode.Pe, unicode.Pf) || strings.ContainsRune(".,!?;:%…，。！？：；、％،؛؟", first) {
 		return false
 	}
 	return !unspacedScript(last) || !unspacedScript(first)
