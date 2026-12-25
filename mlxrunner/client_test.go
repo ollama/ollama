@@ -24,8 +24,34 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
 	"github.com/ollama/ollama/model/parsers"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestClientCompletionContextError(t *testing.T) {
+	runner := Runner{Model: textOnlyModel{}, Tokenizer: newTestTokenizer(t, nil), contextLength: 4}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req.CompletionRequest); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := runner.Prepare(&req); err != nil {
+			writePrepareError(w, err)
+		}
+	}))
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	err := client.Completion(t.Context(), llm.CompletionRequest{Prompt: "0123"}, nil)
+	var tooLong errtypes.PromptTooLongError
+	if !errors.As(err, &tooLong) || tooLong.PromptTokens != 4 || tooLong.ContextLength != 4 {
+		t.Fatalf("unexpected context error: %v", err)
+	}
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "input length (4 tokens) exceeds the model's maximum context length (4 tokens)" {
+		t.Fatalf("lost native error: %v", err)
+	}
+}
 
 func TestClientCompletionTerminalRecord(t *testing.T) {
 	for _, tc := range []struct {

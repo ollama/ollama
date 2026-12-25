@@ -301,7 +301,13 @@ func New(name string, ending Ending, kinds ...Kind) Scenario {
 
 // Named returns hand-picked scenarios, mostly sequences that broke a converter before.
 func Named() []Scenario {
+	numbers := New("tool_argument_numbers", Stop, ToolCall)
+	args := &numbers.Segments[0].Call.Function.Arguments
+	args.Set("limit", json.Number("1e400"))
+	args.Set("items", []any{map[string]any{"id": json.Number("9007199254740993"), "weight": json.Number("-1e400")}})
+
 	return []Scenario{
+		numbers,
 		New("empty", Stop),
 		New("text", Stop, Text),
 		New("thinking_text", Stop, Thinking, Text),

@@ -170,7 +170,7 @@ func (r *Runner) Prepare(request *request) (err error) {
 	}
 
 	if len(tokens) >= r.contextLength {
-		return fmt.Errorf("input length (%d tokens) exceeds the model's maximum context length (%d tokens)", len(tokens), r.contextLength)
+		return model.PromptTooLong(len(tokens), r.contextLength)
 	}
 
 	// Cap generation to stay within the model's context length

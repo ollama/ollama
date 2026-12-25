@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxthread"
 	"github.com/ollama/ollama/mlxrunner/sample"
+	"github.com/ollama/ollama/types/errtypes"
 )
 
 func Execute(args []string) error {
@@ -199,12 +200,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 		}
 
 		if err := runner.Prepare(&request); err != nil {
-			var statusErr api.StatusError
-			if errors.As(err, &statusErr) {
-				http.Error(w, statusErr.ErrorMessage, statusErr.StatusCode)
-			} else {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-			}
+			writePrepareError(w, err)
 			return
 		}
 
@@ -294,6 +290,23 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 
 		slog.Log(r.Context(), level, "ServeHTTP", "method", r.Method, "path", r.URL.Path, "took", time.Since(t), "status", recorder.Status())
 	}))
+}
+
+func writePrepareError(w http.ResponseWriter, err error) {
+	var tooLong errtypes.PromptTooLongError
+	var status api.StatusError
+	switch {
+	case errors.As(err, &tooLong) && tooLong.Valid():
+		// Keep any model-specific prefix on the native message.
+		tooLong.Message = err.Error()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(tooLong)
+	case errors.As(err, &status):
+		http.Error(w, status.ErrorMessage, status.StatusCode)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
 }
 
 type statusRecorder struct {

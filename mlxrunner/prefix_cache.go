@@ -305,6 +305,13 @@ func (c *prefixCache) switchToPath(newPath []*trieNode, matched int) {
 	rewindTarget := min(ancestorOffset, matched)
 	c.rewind(rewindTarget)
 	pageInCount := c.restoreSnapshots(newPath, matched, ancestorOffset)
+	// A cache that had to go back to a snapshot can end up behind the others.
+	// They may not be able to rewind that far either, and need theirs too.
+	for target := matched; c.minCacheOffset() < target; {
+		target = c.minCacheOffset()
+		c.rewind(target)
+		pageInCount += c.restoreSnapshots(newPath, target, ancestorOffset)
+	}
 	c.activePath = newPath
 	minOff := c.alignCaches()
 

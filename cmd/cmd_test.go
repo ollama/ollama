@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3675,6 +3676,54 @@ func TestFormerAgentEntryPointsAreRejected(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "unknown") {
 				t.Fatalf("former agent entry point %q returned %v, want unknown command or flag", args, err)
+			}
+		})
+	}
+}
+
+func TestShowOrPullCloudNamespace(t *testing.T) {
+	for _, experimental := range []bool{false, true} {
+		t.Run(fmt.Sprint(experimental), func(t *testing.T) {
+			var installed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Model, Name string }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/show":
+					if req.Model == "cloud/writer" && !installed.Load() {
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprint(w, `{}`)
+				case "/api/pull":
+					if req.Name != "cloud/writer" && req.Model != "cloud/writer" {
+						t.Errorf("unexpected pull: %+v", req)
+					}
+					installed.Store(true)
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			client, err := api.ClientFromEnvironment()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			cmd.Flags().Bool(experimentalChatFlag, experimental, "")
+			_, got, err := showOrPullModel(cmd, client, "cloud/writer", "", false, "run")
+			want := "cloud/writer"
+			if experimental {
+				want = "writer:cloud"
+			}
+			if err != nil || got != want || installed.Load() == experimental {
+				t.Fatalf("resolved %q, pulled %v, err %v", got, installed.Load(), err)
 			}
 		})
 	}
