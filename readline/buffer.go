@@ -487,19 +487,12 @@ func (b *Buffer) IsEmpty() bool {
 }
 
 func (b *Buffer) Replace(r []rune) {
-	b.DisplayPos = 0
-	b.Pos = 0
-	lineNums := b.DisplaySize() / b.LineWidth
-
+	// the cursor can be on any line of wrapped input, so return to the first
+	// line and clear everything below it
+	b.MoveToStart()
 	b.Buf.Clear()
 
-	fmt.Print(CursorBOL + ClearToEOL)
-
-	for range lineNums {
-		fmt.Print(CursorUp + CursorBOL + ClearToEOL)
-	}
-
-	fmt.Print(CursorBOL + b.Prompt.prompt())
+	fmt.Print(CursorBOL + ClearToEOS + b.Prompt.prompt())
 
 	for _, c := range r {
 		b.Add(c)
