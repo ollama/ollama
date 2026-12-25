@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -28,6 +30,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/errtypes"
+	"golang.org/x/image/webp"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -4072,6 +4075,61 @@ func TestLlamaServerChatMessageConvertsMediaParts(t *testing.T) {
 		if audio["data"] == "" {
 			t.Fatalf("expected base64 audio data for %s", want)
 		}
+	}
+}
+
+func TestLlamaServerMediaBytesWebP(t *testing.T) {
+	tests := []struct {
+		name string
+		webp string
+	}{
+		{
+			// 9x7, so the last row and column of chroma samples cover a single pixel
+			name: "lossy",
+			webp: "UklGRkgAAABXRUJQVlA4IDwAAAAwAgCdASoJAAcAAsBMJbACdLoBQAAKTzeKgAD+7OF4wNyChpSZdtDQbRnyIIU/q7ab/add1q7zTqBAAAA=",
+		},
+		{
+			name: "lossless",
+			webp: "UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := base64.StdEncoding.DecodeString(tt.webp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := webp.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := llamaServerMediaBytes(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := png.Decode(bytes.NewReader(out))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// the bit depth follows the signature and the IHDR length, type, width and height
+			if depth := out[24]; depth != 8 {
+				t.Fatalf("expected an 8-bit PNG, got %d-bit", depth)
+			}
+			if got.Bounds() != want.Bounds() {
+				t.Fatalf("expected bounds %v, got %v", want.Bounds(), got.Bounds())
+			}
+			for y := want.Bounds().Min.Y; y < want.Bounds().Max.Y; y++ {
+				for x := want.Bounds().Min.X; x < want.Bounds().Max.X; x++ {
+					g := color.NRGBAModel.Convert(got.At(x, y))
+					w := color.NRGBAModel.Convert(want.At(x, y))
+					if g != w {
+						t.Fatalf("pixel (%d,%d): expected %v, got %v", x, y, w, g)
+					}
+				}
+			}
+		})
 	}
 }
 
