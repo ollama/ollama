@@ -288,6 +288,19 @@ func TestOpenAICompletionsStreamRunnerError(t *testing.T) {
 	}
 }
 
+func TestEmbedHandlerRejectsNegativeDimensions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	mock := &mockLlm{embeddingResp: []float32{1, 2}}
+	s := newServerWithMockRunner(t, &mockRunner{LlamaServer: mock})
+	createMinimalGGUFModel(t, s, "embed", nil, "", nil)
+
+	w := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: "embed", Input: "hello", Dimensions: -1})
+	if w.Code != http.StatusBadRequest || w.Body.String() != `{"error":"dimensions must not be negative"}` {
+		t.Fatalf("status %d, body %s", w.Code, w.Body)
+	}
+}
+
 func TestEmbeddingHandlersUseRunnerSelection(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
