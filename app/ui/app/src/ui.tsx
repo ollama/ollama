@@ -38,23 +38,20 @@ export function useName(chat?: Summary) {
 }
 
 // Mark is Ollama's logo, size tall: a black line with a white fill, in dark
-// mode too, in no container and with nothing within half its width. Its head
-// wiggles and its eyes blink when the pointer comes to it, and alive, it
-// blinks now and then.
+// mode too, in no container and with nothing within half its width. It blinks
+// when the pointer comes to it, and alive, now and then too.
 export function Mark({ size, alive }: { size: number; alive?: boolean }) {
   return (
-    <span className="group/mark block w-fit shrink-0">
-      <span
-        className="relative block origin-bottom group-hover/mark:animate-wiggle"
-        style={{ height: size }}
-      >
-        <img src="/ollama-head.svg" alt="" className="block h-full" />
-        <img
-          src="/ollama-eyes.svg"
-          alt=""
-          className={`absolute inset-0 h-full origin-[50%_44%] group-hover/mark:animate-blink ${alive ? "animate-blinks motion-reduce:animate-none" : ""}`}
-        />
-      </span>
+    <span
+      className="group/mark relative block w-fit shrink-0"
+      style={{ height: size }}
+    >
+      <img src="/ollama-head.svg" alt="" className="block h-full" />
+      <img
+        src="/ollama-eyes.svg"
+        alt=""
+        className={`absolute inset-0 h-full origin-[50%_44%] group-hover/mark:animate-blink ${alive ? "animate-blinks motion-reduce:animate-none" : ""}`}
+      />
     </span>
   );
 }

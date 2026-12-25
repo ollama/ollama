@@ -268,24 +268,9 @@
   --animate-menu: menu 0.14s ease-out;
   --animate-spin: spin 0.8s linear infinite;
   --animate-typing: typing 1.3s cubic-bezier(0.4, 0, 0.5, 1) infinite both;
-  --animate-wiggle: wiggle 0.64s ease-out;
   --animate-blink: blink 0.4s ease-in-out;
   --animate-blinks: blinks 6s ease-in-out infinite;
 
-  @keyframes wiggle {
-    20% {
-      transform: rotate(-10deg);
-    }
-    45% {
-      transform: rotate(7deg);
-    }
-    70% {
-      transform: rotate(-3deg);
-    }
-    to {
-      transform: rotate(0);
-    }
-  }
   @keyframes blinks {
     0%,
     95%,
