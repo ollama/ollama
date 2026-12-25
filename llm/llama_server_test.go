@@ -1087,6 +1087,9 @@ func TestLlamaServerStatusErrorMessageIncludesOOMStatus(t *testing.T) {
 	if !IsOutOfMemoryMessage(got) {
 		t.Fatalf("expected OOM status detail to be detectable, got %q", got)
 	}
+	if err := runner.streamEventError("chat", []byte(`{"error":{"message":"Compute error."}}`)); !IsOutOfMemory(err) {
+		t.Fatalf("expected OOM to be detectable in a streamed error, got %q", err)
+	}
 }
 
 func TestLlamaServerWaitUntilRunningUsesStatusWhenDoneErrIsNil(t *testing.T) {
@@ -1113,35 +1116,28 @@ func TestLlamaServerWaitUntilRunningUsesStatusWhenDoneErrIsNil(t *testing.T) {
 	}
 }
 
-func TestLlamaServerWaitUntilRunningIgnoresStaleStartupOOMWhenReady(t *testing.T) {
+func TestLlamaServerWaitUntilRunningOOMWhenReady(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health" {
-			t.Errorf("unexpected path: %s", r.URL.Path)
-			return
-		}
 		fmt.Fprint(w, `{"status":"ok"}`)
 	}))
 	defer srv.Close()
 
-	parts := strings.Split(srv.URL, ":")
-	var portInt int
-	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
-
-	status := &StatusWriter{}
-	status.SetLastError("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
-
-	runner := &llamaServerRunner{
-		port:   portInt,
-		cmd:    fakeRunningCmd(),
-		status: status,
-	}
-
-	err := runner.WaitUntilRunning(t.Context())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got := status.LastError(); got != "" {
-		t.Fatalf("expected stale startup status to be cleared, got %q", got)
+	for _, tt := range []struct {
+		msg     string
+		wantOOM bool
+	}{
+		{"error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", true},
+		{"ggml_cuda_host_malloc: failed to allocate 1024.00 MiB of pinned memory", false},
+	} {
+		status := &StatusWriter{}
+		status.SetLastError(tt.msg)
+		runner := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd(), status: status}
+		if err := runner.WaitUntilRunning(t.Context()); IsOutOfMemory(err) != tt.wantOOM {
+			t.Errorf("%q: got error %v, want out of memory: %t", tt.msg, err, tt.wantOOM)
+		}
+		if !tt.wantOOM && status.LastError() != "" {
+			t.Errorf("%q: startup status was not cleared", tt.msg)
+		}
 	}
 }
 
@@ -2082,18 +2078,13 @@ func TestLlamaServerBatch(t *testing.T) {
 		name                 string
 		headBlocks, trainCtx uint64
 		numCtx, numBatch     int
-		completion           bool
-		wantBatch            int
-		wantMemory           uint64
+		want                 int
 	}{
-		{"default generation", 0, 8192, 8192, 512, true, 512, 0},
-		{"medium generation", 0, 8192, 8192, 1024, true, 1024, 768 << 20},
-		{"large generation", 0, 8192, 8192, 2048, true, 2048, 2 << 30},
-		{"other non-completion models", 0, 8192, 8192, 2048, false, 2048, 0},
-		{"decision uses requested context", 4, 32768, 8192, 512, false, 8192, 2 << 30},
-		{"decision caps at trained context", 4, 1024, 8192, 512, false, 1024, 768 << 20},
-		{"decision without trained context", 4, 0, 8192, 512, false, 8192, 2 << 30},
-		{"decision with an already matching batch", 4, 8192, 8192, 8192, false, 8192, 2 << 30},
+		{"generation", 0, 8192, 8192, 1024, 1024},
+		{"generation uses llama-server's default", 0, 8192, 8192, 0, 0},
+		{"decision uses requested context", 4, 32768, 8192, 512, 8192},
+		{"decision caps at trained context", 4, 1024, 8192, 512, 1024},
+		{"decision without trained context", 4, 0, 8192, 512, 8192},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2103,9 +2094,8 @@ func TestLlamaServerBatch(t *testing.T) {
 				"clef.decision.block_count": tt.headBlocks,
 			})
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.numCtx, NumBatch: tt.numBatch}}
-			batch, memory := LlamaServerBatch(f, opts, tt.completion)
-			if batch != tt.wantBatch || memory != tt.wantMemory {
-				t.Fatalf("batch=%d memory=%d, want batch=%d memory=%d", batch, memory, tt.wantBatch, tt.wantMemory)
+			if got := LlamaServerBatch(f, opts); got != tt.want {
+				t.Fatalf("batch = %d, want %d", got, tt.want)
 			}
 		})
 	}
@@ -4705,5 +4695,58 @@ func TestLlamaServerRejectsMediaWithTokenizedPrompt(t *testing.T) {
 	var status api.StatusError
 	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest || *generated {
 		t.Fatalf("generated %v, error %v", *generated, err)
+	}
+}
+
+func TestLoadStopsWhenContextDoesNotFit(t *testing.T) {
+	for _, line := range []string{
+		"common_params_fit_impl: cannot meet free memory target of 1024 MiB, need to reduce device memory by 3852 MiB\n",
+		"common_params_fit_impl: cannot meet free memory targets on all devices, need to use 3852 MiB less in total\n",
+	} {
+		s := &llamaServerRunner{cmd: fakeRunningCmd()}
+		fmt.Fprint(&memoryParsingWriter{inner: io.Discard, runner: s}, line)
+		if _, err := s.Load(t.Context(), ml.SystemInfo{}, nil, true); !errors.Is(err, ErrLoadRequiredFull) {
+			t.Errorf("%q: got %v, want ErrLoadRequiredFull", line, err)
+		}
+	}
+}
+
+func TestLoadReportsFittedContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"ok","default_generation_settings":{"n_ctx":58368}}`)
+	}))
+	defer srv.Close()
+
+	s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd()}
+	s.launch.config.FitContext = true
+	if _, err := s.Load(t.Context(), ml.SystemInfo{}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ContextLength(); got != 58368 {
+		t.Errorf("context length = %d, want 58368", got)
+	}
+}
+
+func TestFitTargetLeavesReservedMemory(t *testing.T) {
+	t.Setenv(llamaArgFitTargetEnv, "")
+	os.Unsetenv(llamaArgFitTargetEnv)
+	gpus := func(reservedMiB ...uint64) (gpus []ml.DeviceInfo) {
+		for _, mib := range reservedMiB {
+			gpus = append(gpus, ml.DeviceInfo{ReservedMemory: mib * bytesPerMiB})
+		}
+		return gpus
+	}
+	for _, tt := range []struct {
+		name   string
+		launch llamaServerLaunchConfig
+		want   string
+	}{
+		{"nothing reserved", llamaServerLaunchConfig{gpus: gpus(0)}, ""},
+		{"other models loaded", llamaServerLaunchConfig{gpus: gpus(2048)}, "3072"},
+		{"on one of two GPUs", llamaServerLaunchConfig{gpus: gpus(0, 2048)}, "1024,3072"},
+	} {
+		if got := tt.launch.extraEnvsForStart()[llamaArgFitTargetEnv]; got != tt.want {
+			t.Errorf("%s: fit target = %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }

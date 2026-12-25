@@ -84,42 +84,28 @@ const (
 
 const (
 	llamaArgFitTargetEnv = "LLAMA_ARG_FIT_TARGET"
+	defaultFitTargetMiB  = 1024 // what llama-server leaves free unless told otherwise
 	bytesPerMiB          = 1 << 20
+
+	// metalOutOfMemory is logged when a GPU command runs out of memory. Every
+	// later request to that llama-server fails too.
+	metalOutOfMemory = "kIOGPUCommandBufferCallbackErrorOutOfMemory"
 
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
 	mmprojOffloadHeadroom = 1 << 30
 )
 
-// LlamaServerBatch resolves the batch size and extra memory allowance used
-// when deciding whether to load a model alongside other models.
-func LlamaServerBatch(f *gguf.Model, opts api.Options, completion bool) (int, uint64) {
-	batch := opts.NumBatch
+// LlamaServerBatch returns the batch size to launch with.
+func LlamaServerBatch(f *gguf.Model, opts api.Options) int {
+	if f.KV().Uint("decision.block_count") == 0 {
+		return opts.NumBatch
+	}
 	// These decision heads read the whole prompt without a KV cache, so the
 	// physical batch must hold the entire effective context.
-	wholePrompt := f.KV().Uint("decision.block_count") > 0
-	if wholePrompt {
-		batch = opts.NumCtx
-		if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 {
-			batch = min(batch, trainCtx)
-		}
+	if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 {
+		return min(opts.NumCtx, trainCtx)
 	}
-	if !completion && !wholePrompt {
-		return batch, 0
-	}
-	return batch, LlamaServerBatchMemory(batch)
-}
-
-// LlamaServerBatchMemory is the conservative extra memory allowance for a
-// generation or whole-prompt decision batch above the default batch size.
-func LlamaServerBatchMemory(batch int) uint64 {
-	switch {
-	case batch >= 2048:
-		return 2 << 30
-	case batch >= 1024:
-		return 768 << 20
-	default:
-		return 0
-	}
+	return opts.NumCtx
 }
 
 func boundedNumPredict(numPredict, numCtx int) int {
@@ -161,6 +147,8 @@ type llamaServerRunner struct {
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
+	requireFull        bool   // stop loading when doesNotFit is set
+	doesNotFit         atomic.Bool
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -513,7 +501,11 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		"--host", "127.0.0.1",
 		"--no-webui",
 		"--offline",
-		"-c", strconv.Itoa(launch.opts.NumCtx * launch.numParallel),
+	}
+	if launch.config.FitContext {
+		params = append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
+	} else {
+		params = append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
 	}
 	// The questions of a decision request share their prompt only while they
 	// run in parallel slots. Their prompts rarely repeat across requests, and
@@ -879,7 +871,21 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	pad, ok := launch.mmprojFitTargetMiB()
 	if !ok {
+		pad = defaultFitTargetMiB
+	}
+	reserved := make([]uint64, max(len(launch.gpus), 1))
+	for i, gpu := range launch.gpus {
+		reserved[i] = (gpu.ReservedMemory + bytesPerMiB - 1) / bytesPerMiB
+	}
+	if !ok && slices.Max(reserved) == 0 {
 		return launch.extraEnvs
+	}
+	fitTarget := func(base uint64) string {
+		var targets []string
+		for _, mib := range reserved {
+			targets = append(targets, strconv.FormatUint(base+pad+mib, 10))
+		}
+		return strings.Join(targets, ",")
 	}
 
 	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
@@ -890,7 +896,7 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 		}
 
 		envs := cloneStringMap(launch.extraEnvs)
-		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
+		envs[llamaArgFitTargetEnv] = fitTarget(existingTarget)
 		return envs
 	}
 
@@ -901,7 +907,7 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	}
 
 	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
+	envs[llamaArgFitTargetEnv] = fitTarget(0)
 	return envs
 }
 
@@ -1221,10 +1227,11 @@ func imageTokenServerArgs(modelArch string) []string {
 
 // Load waits for llama-server to finish loading the model. llama-server loads
 // the model at startup and auto-detects GPU layers, so this just waits for
-// health to report ready. The scheduler handles full-fit preflight for
-// llama-server before this point.
-func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) ([]ml.DeviceID, error) {
+// health to report ready. With requireFull it returns ErrLoadRequiredFull before
+// loading weights if the context doesn't fit in free GPU memory.
+func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
 	slog.Info("loading model via llama-server", "model", s.modelPath)
+	s.requireFull = requireFull
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
 		retried, retryErr := s.retryWithMMProjCPUOffload(err)
@@ -1240,6 +1247,19 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	}
 	if err := s.removeSplitDirs(); err != nil {
 		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
+	}
+
+	if s.launch.config.FitContext {
+		numCtx, err := s.fittedContextLength(ctx)
+		if err != nil {
+			slog.Warn("could not read the fitted context length, using the minimum", "num_ctx", s.options.NumCtx, "error", err)
+		} else {
+			slog.Info("fitted context to free memory", "num_ctx", numCtx)
+			if requireFull && numCtx < int(s.metadata.KV().ContextLength()) {
+				return nil, errors.Join(ErrLoadRequiredFull, s.stopProcess())
+			}
+			s.options.NumCtx = numCtx
+		}
 	}
 
 	// Verify that buffer size parsing captured GPU allocations.
@@ -1265,6 +1285,34 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	return deviceIDs, nil
 }
 
+// fittedContextLength returns the context llama-server chose for each request.
+func (s *llamaServerRunner) fittedContextLength(ctx context.Context) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/props", s.port), nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	var props struct {
+		Settings struct {
+			NumCtx int `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&props); err != nil {
+		return 0, err
+	}
+	if props.Settings.NumCtx <= 0 {
+		return 0, fmt.Errorf("no context length in /props: %s", resp.Status)
+	}
+	return props.Settings.NumCtx, nil
+}
+
 func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, error) {
 	if !s.shouldRetryMMProjCPUOffload(loadErr) {
 		return false, nil
@@ -1287,7 +1335,8 @@ func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
 	if err == nil || s.mmprojOffloadOOMRetried || !IsOutOfMemory(err) || len(s.launch.projectors) == 0 {
 		return false
 	}
-	if s.launch.requiresMMProjGPUOffload() {
+	if s.launch.requiresMMProjGPUOffload() || s.launch.config.FitContext {
+		// With the projector on the CPU, fit would only pick a larger context.
 		return false
 	}
 	// llama-server --fit can select a text-layer placement that fits before
@@ -1307,6 +1356,7 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.memModelFileBacked, s.memCPUMappedModel = 0, 0
 	s.totalLayers = s.launch.modelLayers
 	s.gpuLayers, s.gpuLayerOverflow = 0, 0
+	s.doesNotFit.Store(false)
 	s.vramByDevice = nil
 	s.systemFreeAtLoad = make(map[string]uint64)
 	s.status.SetLastError("")
@@ -1474,6 +1524,11 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 	var lastStatus ServerStatus = -1
 
 	for {
+		if s.requireFull && s.doesNotFit.Load() {
+			slog.Info("context does not fit in free memory", "elapsed", time.Since(s.loadStart))
+			return errors.Join(ErrLoadRequiredFull, s.stopProcess())
+		}
+
 		select {
 		case <-ctx.Done():
 			slog.Warn("client connection closed before llama-server finished loading, aborting load")
@@ -1534,6 +1589,10 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 
 		switch status {
 		case ServerStatusReady:
+			// The warmup run can be the first to need all the memory.
+			if msg := s.lastErrMsg(); strings.Contains(msg, metalOutOfMemory) {
+				return fmt.Errorf("llama-server reported out-of-memory during startup: %s", msg)
+			}
 			if s.status != nil {
 				s.status.SetLastError("")
 			}
@@ -1972,7 +2031,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return llamaServerStreamEventError("completion", evt)
+				return s.streamEventError("completion", evt)
 			}
 
 			// Token repeat detection
@@ -2066,10 +2125,13 @@ func (s *llamaServerRunner) streamIncompleteError(ctx context.Context, label str
 	return errors.New("llama-server stream ended without a final response")
 }
 
-func llamaServerStreamEventError(operation string, event []byte) error {
+func (s *llamaServerRunner) streamEventError(operation string, event []byte) error {
 	msg := extractLlamaServerErrorMessage(event)
 	if msg == "" {
 		msg = string(event)
+	}
+	if strings.Contains(s.lastErrMsg(), metalOutOfMemory) {
+		msg = s.statusErrorMessage(event)
 	}
 	return fmt.Errorf("llama-server %s error: %s", operation, msg)
 }
@@ -2320,7 +2382,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return llamaServerStreamEventError("chat", evt)
+				return s.streamEventError("chat", evt)
 			}
 			if len(lsResp.Choices) == 0 {
 				continue
@@ -3260,6 +3322,10 @@ func (w *memoryParsingWriter) parsePlacementLocked(line string) {
 		if mib, err := strconv.ParseUint(m[2], 10, 64); err == nil {
 			s.systemFreeAtLoad[m[1]] = mib * bytesPerMiB
 		}
+	}
+	// Logged before weights load, for one GPU ("target of 1024 MiB") or several ("targets on all devices").
+	if strings.Contains(line, "cannot meet free memory target") {
+		s.doesNotFit.Store(true)
 	}
 	if m := fitOverflowingLayersRegex.FindStringSubmatch(line); m != nil {
 		if overflowing, err := strconv.Atoi(m[1]); err == nil {
