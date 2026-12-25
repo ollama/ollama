@@ -3326,42 +3326,12 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 16.01,
 		},
 		{
-			name: "fit probe buffers are replaced by final load",
+			name: "dual CUDA with recurrent state",
 			lines: []string{
-				"load_tensors:        CUDA0 model buffer size =  1000.00 MiB\n",
-				"llama_context:         CPU output buffer size =     2.00 MiB\n",
-				"llama_kv_cache:      CUDA0 KV buffer size =  2000.00 MiB\n",
-				"sched_reserve:      CUDA0 compute buffer size =   300.00 MiB\n",
-				"sched_reserve:      CUDA1 compute buffer size =   500.00 MiB\n",
-				"sched_reserve:  CUDA_Host compute buffer size =   400.00 MiB\n",
-				"load_tensors:        CUDA0 model buffer size =  1100.00 MiB\n",
-				"llama_context:   CUDA_Host output buffer size =     1.00 MiB\n",
-				"llama_kv_cache:      CUDA0 KV buffer size =  2200.00 MiB\n",
-				"sched_reserve:      CUDA0 compute buffer size =   330.00 MiB\n",
-				"sched_reserve:  CUDA_Host compute buffer size =   440.00 MiB\n",
-				"alloc_compute_meta:  CUDA0 compute buffer size =    10.00 MiB\n",
-				"llama_memory_recurrent:      CUDA0 RS buffer size =    20.00 MiB\n",
-			},
-			wantGPU:   1100 + 2200 + 330 + 10 + 20,
-			wantTotal: 1100 + 1 + 2200 + 330 + 440 + 10 + 20,
-		},
-		{
-			name: "rc21 fit probe accounting",
-			lines: []string{
-				"load_tensors:          CPU model buffer size =     0.00 MiB\n",
-				"load_tensors:        CUDA0 model buffer size =     0.00 MiB\n",
-				"load_tensors:        CUDA1 model buffer size =     0.00 MiB\n",
-				"llama_context:  CUDA_Host  output buffer size =     0.95 MiB\n",
-				"llama_kv_cache:      CUDA0 KV buffer size =     0.00 MiB\n",
-				"llama_kv_cache:      CUDA1 KV buffer size =     0.00 MiB\n",
-				"llama_memory_recurrent:      CUDA0 RS buffer size =    90.40 MiB\n",
-				"llama_memory_recurrent:      CUDA1 RS buffer size =    59.23 MiB\n",
-				"sched_reserve:      CUDA0 compute buffer size =  9952.25 MiB\n",
-				"sched_reserve:      CUDA1 compute buffer size =  6436.28 MiB\n",
-				"sched_reserve:  CUDA_Host compute buffer size =  8272.31 MiB\n",
 				"load_tensors:          CPU model buffer size =   682.03 MiB\n",
 				"load_tensors:        CUDA0 model buffer size =  8171.01 MiB\n",
 				"load_tensors:        CUDA1 model buffer size =  6618.25 MiB\n",
+				"llama_context:  CUDA_Host  output buffer size =     0.95 MiB\n",
 				"llama_kv_cache:      CUDA0 KV buffer size =  9216.00 MiB\n",
 				"llama_kv_cache:      CUDA1 KV buffer size =  7168.00 MiB\n",
 				"llama_memory_recurrent:      CUDA0 RS buffer size =    90.40 MiB\n",
@@ -3641,10 +3611,7 @@ func TestMemoryParsingSeparateDraftBuffers(t *testing.T) {
 	// remains in use when the main model reserves its buffers again.
 	r := &llamaServerRunner{}
 	w := &memoryParsingWriter{inner: io.Discard, runner: r}
-	_, _ = io.WriteString(w, "load_tensors: CUDA0 model buffer size = 0 MiB\n"+
-		"sched_new: sharing the compute buffers of the parent context\n"+
-		"sched_reserve: CUDA0 compute buffer size = 400 MiB\n"+
-		"load_tensors: CUDA0 model buffer size = 800 MiB\n"+
+	_, _ = io.WriteString(w, "load_tensors: CUDA0 model buffer size = 800 MiB\n"+
 		"llama_kv_cache: CUDA0 KV buffer size = 50 MiB\n"+
 		"sched_reserve: CUDA0 compute buffer size = 40 MiB\n"+
 		"common_speculative_init_result: loading draft model 'draft.gguf'\n"+

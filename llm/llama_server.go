@@ -3117,7 +3117,6 @@ type memoryParsingWriter struct {
 	partial       strings.Builder
 	loadingDraft  bool
 	draftOnCPU    bool
-	sawContext    bool
 	sharedCompute bool
 }
 
@@ -3230,7 +3229,7 @@ func (w *memoryParsingWriter) parseLineLocked(line string) {
 			key := memoryBufferKey{component: m[1], backend: m[2], kind: m[3]}
 			w.recordBufferLocked(key, uint64(mib*bytesPerMiB))
 		}
-	case r.launch.mmprojMemory > 0 && len(w.buffers) > 0 && strings.Contains(line, "mtmd_backends:"):
+	case r.launch.mmprojMemory > 0 && strings.Contains(line, "mtmd_backends:"):
 		// Audio and vision can report the same projector. Count its weights once.
 		if m := projectorBackendRegex.FindStringSubmatch(line); m != nil {
 			w.recordBufferLocked(memoryBufferKey{backend: m[1], kind: "projector"}, r.launch.mmprojMemory)
@@ -3270,16 +3269,6 @@ func (w *memoryParsingWriter) parsePlacementLocked(line string) {
 }
 
 func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint64) {
-	// Weights are logged together, before the context. Another main model
-	// replaces a fit probe. Older servers log the host output only once.
-	if key.kind == "model" && !w.loadingDraft && w.sawContext {
-		for k := range w.buffers {
-			if k.kind != "output" || isGPUBuffer(k.backend) {
-				delete(w.buffers, k)
-			}
-		}
-	}
-	w.sawContext = key.kind != "model"
 	if w.buffers == nil {
 		w.buffers = make(map[memoryBufferKey]uint64)
 	}
@@ -3295,11 +3284,6 @@ func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint6
 	case "output":
 		// The projector's reserve_output can run during draft initialization.
 		key.draft = w.loadingDraft && key.component == "llama_context"
-		// Each context has one host output. A fit probe can use CPU and
-		// the final load can instead use pinned host memory.
-		if !isGPUBuffer(key.backend) {
-			key.backend = "CPU"
-		}
 	case "compute":
 		// Either context can grow its pool after startup. Older servers
 		// only identify the draft by the order of the load messages.
