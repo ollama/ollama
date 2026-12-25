@@ -13,6 +13,7 @@ A Modelfile is the blueprint to create and share customized models using Ollama.
     - [Build from existing model](#build-from-existing-model)
     - [Build from a Safetensors model](#build-from-a-safetensors-model)
     - [Build from a GGUF model](#build-from-a-gguf-model)
+  - [DRAFT](#draft)
   - [PARAMETER](#parameter)
     - [Valid Parameters and Values](#valid-parameters-and-values)
   - [TEMPLATE](#template)
@@ -35,6 +36,7 @@ INSTRUCTION arguments
 | Instruction                         | Description                                                    |
 | ----------------------------------- | -------------------------------------------------------------- |
 | [`FROM`](#from-required) (required) | Defines the base model to use.                                 |
+| [`DRAFT`](#draft)                   | Specifies a local draft model for speculative decoding.        |
 | [`PARAMETER`](#parameter)           | Sets the parameters for how Ollama will run the model.         |
 | [`TEMPLATE`](#template)             | The full prompt template to be sent to the model.              |
 | [`SYSTEM`](#system)                 | Specifies the system message that will be set in the template. |
@@ -132,6 +134,19 @@ For a split GGUF model, keep the original split filenames and use a wildcard tha
 ```
 FROM ./model-*.gguf
 ```
+
+### DRAFT
+
+Use `DRAFT` to attach a compatible draft model for speculative decoding. For a GGUF model, point `DRAFT` to a separate local GGUF file:
+
+```
+FROM ./target.gguf
+DRAFT ./draft.gguf
+```
+
+Use an absolute path or a path relative to the Modelfile. When importing a Safetensors model directory, use a separate, compatible Safetensors directory for `DRAFT`.
+
+Ollama treats the argument to `DRAFT` as a local path. A model name or an `hf.co/...` reference will be looked up on disk instead of being pulled.
 
 ### PARAMETER
 
