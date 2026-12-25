@@ -79,18 +79,28 @@ func (c *acpCall) content(text string, success bool) []acpObject {
 	return []acpObject{{"type": "content", "content": acpText(text)}}
 }
 
-func (t *acpTurn) terminal(ctx context.Context, tc agent.ToolContext, args []string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
+func (a *acpServer) releaseTerminal(sessionID, id string, exited bool) {
+	params := acpObject{"terminalId": id}
+	if !exited {
+		stop, cancel := context.WithTimeout(context.Background(), time.Second)
+		a.request(stop, sessionID, "terminal/kill", params, &struct{}{})
+		cancel()
 	}
-	// Keep the create reply reachable briefly after cancellation so we can
-	// kill and release a terminal the client has already started.
-	start, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	release, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	a.request(release, sessionID, "terminal/release", params, &struct{}{})
+}
+
+func (t *acpTurn) terminal(ctx context.Context, tc agent.ToolContext, args []string) (string, error) {
+	// The client may wait for user confirmation before returning a terminal ID.
 	var created struct{ TerminalID string }
-	if err := t.request(start, "terminal/create", acpObject{
+	if err := t.request(ctx, "terminal/create", acpObject{
 		"command": args[0], "args": args[1:], "cwd": tc.WorkingDir, "outputByteLimit": 60000,
 	}, &created); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// Execution is uncertain. Don't let the model retry this command.
+			t.cancel()
+		}
 		return "", err
 	}
 	id := created.TerminalID
@@ -99,16 +109,7 @@ func (t *acpTurn) terminal(ctx context.Context, tc agent.ToolContext, args []str
 	}
 	params := acpObject{"terminalId": id}
 	exited := false
-	defer func() {
-		if !exited {
-			stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-			defer cancel()
-			t.request(stop, "terminal/kill", params, &struct{}{})
-		}
-		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		t.request(release, "terminal/release", params, &struct{}{})
-	}()
+	defer func() { t.server.releaseTerminal(t.session.id, id, exited) }()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

@@ -61,7 +61,7 @@ func runACP(cmd *cobra.Command, name string) error {
 		mode: runPermissionMode(cmd, true), reviewer: reviewer,
 		out:      json.NewEncoder(cmd.OutOrStdout()),
 		sessions: make(map[string]*acpSession),
-		pending:  make(map[string]chan acpMessage),
+		pending:  make(map[string]acpPending),
 	}
 	return a.serve(cmd.Context(), cmd.InOrStdin())
 }
@@ -75,6 +75,13 @@ type acpMessage struct {
 	Params  json.RawMessage `json:"params"`
 	Result  json.RawMessage `json:"result"`
 	Error   json.RawMessage `json:"error"`
+}
+
+type acpPending struct {
+	reply chan acpMessage
+	// A cancelled create can still return a live terminal. Keep only its session
+	// ID until the client replies, without holding the turn or a waiting worker.
+	cancelledTerminalSession string
 }
 
 type acpClientCapabilities struct {
@@ -98,7 +105,7 @@ type acpServer struct {
 	workers  sync.WaitGroup
 	mu       sync.Mutex
 	sessions map[string]*acpSession
-	pending  map[string]chan acpMessage
+	pending  map[string]acpPending
 }
 
 type acpSession struct {
@@ -402,41 +409,63 @@ func (a *acpServer) prompt(ctx context.Context, id json.RawMessage, sessionID st
 }
 
 func (t *acpTurn) request(ctx context.Context, method string, params acpObject, result any) error {
+	return t.server.request(ctx, t.session.id, method, params, result)
+}
+
+func (a *acpServer) request(ctx context.Context, sessionID, method string, params acpObject, result any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	a := t.server
 	id := uuid.NewString()
 	reply := make(chan acpMessage, 1)
 	a.mu.Lock()
-	a.pending[id] = reply
+	a.pending[id] = acpPending{reply: reply}
 	a.mu.Unlock()
-	defer func() { a.mu.Lock(); delete(a.pending, id); a.mu.Unlock() }()
-	params["sessionId"] = t.session.id
+	params["sessionId"] = sessionID
 	if err := a.send(acpObject{"id": id, "method": method, "params": params}); err != nil {
+		a.mu.Lock()
+		delete(a.pending, id)
+		a.mu.Unlock()
 		return err
 	}
+	var msg acpMessage
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		a.mu.Lock()
+		_, pending := a.pending[id]
+		if method == "terminal/create" && pending {
+			a.pending[id] = acpPending{cancelledTerminalSession: sessionID}
+		} else {
+			delete(a.pending, id)
+		}
+		a.mu.Unlock()
+		if method != "terminal/create" {
+			return ctx.Err()
+		}
+		if pending {
+			a.send(acpObject{"method": "$/cancel_request", "params": acpObject{"requestId": id}})
+			return ctx.Err()
+		}
+		// The reply won the race. The caller still needs the ID for cleanup.
+		msg = <-reply
 	case <-a.closed:
 		return context.Canceled
-	case msg := <-reply:
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if msg.Error != nil {
-			var e struct{ Message string }
-			if json.Unmarshal(msg.Error, &e) == nil && e.Message != "" {
-				return fmt.Errorf("%s: %s", method, e.Message)
-			}
-			return fmt.Errorf("%s failed", method)
-		}
-		if len(msg.Result) == 0 || msg.Result[0] != '{' || json.Unmarshal(msg.Result, result) != nil {
-			return fmt.Errorf("invalid %s response", method)
-		}
-		return nil
+	case msg = <-reply:
 	}
+	if err := ctx.Err(); err != nil && method != "terminal/create" {
+		return err
+	}
+	if msg.Error != nil {
+		var e struct{ Message string }
+		if json.Unmarshal(msg.Error, &e) == nil && e.Message != "" {
+			return fmt.Errorf("%s: %s", method, e.Message)
+		}
+		return fmt.Errorf("%s failed", method)
+	}
+	if len(msg.Result) == 0 || msg.Result[0] != '{' || json.Unmarshal(msg.Result, result) != nil {
+		return fmt.Errorf("invalid %s response", method)
+	}
+	return nil
 }
 
 func (a *acpServer) resolveRequest(msg acpMessage) {
@@ -445,9 +474,15 @@ func (a *acpServer) resolveRequest(msg acpMessage) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if reply := a.pending[id]; reply != nil {
-		delete(a.pending, id)
-		reply <- msg
+	p := a.pending[id]
+	delete(a.pending, id)
+	a.mu.Unlock()
+	if p.reply != nil {
+		p.reply <- msg
+	} else if p.cancelledTerminalSession != "" && msg.Error == nil {
+		var created struct{ TerminalID string }
+		if json.Unmarshal(msg.Result, &created) == nil && created.TerminalID != "" {
+			a.workers.Go(func() { a.releaseTerminal(p.cancelledTerminalSession, created.TerminalID, false) })
+		}
 	}
 }
