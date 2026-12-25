@@ -2664,6 +2664,8 @@ func NewCLI() *cobra.Command {
 	createCmd.Flags().Bool("experimental", false, "Deprecated no-op")
 	createCmd.Flags().MarkHidden("experimental")
 
+	trainCmd := newTrainCommand()
+
 	showCmd := &cobra.Command{
 		Use:     "show MODEL",
 		Short:   "Show information for a model",
@@ -2846,6 +2848,7 @@ func NewCLI() *cobra.Command {
 
 	for _, cmd := range []*cobra.Command{
 		createCmd,
+		trainCmd,
 		showCmd,
 		runCmd,
 		stopCmd,
@@ -2860,6 +2863,8 @@ func NewCLI() *cobra.Command {
 		switch cmd {
 		case runCmd:
 			appendEnvDocs(cmd, []envconfig.EnvVar{envVars["OLLAMA_EDITOR"], envVars["OLLAMA_HOST"], envVars["OLLAMA_NOHISTORY"]})
+		case trainCmd:
+			appendEnvDocs(cmd, []envconfig.EnvVar{envVars["OLLAMA_HOST"], envVars["OLLAMA_MODELS"]})
 		case serveCmd:
 			appendEnvDocs(cmd, []envconfig.EnvVar{
 				envVars["OLLAMA_DEBUG"],
@@ -2892,6 +2897,7 @@ func NewCLI() *cobra.Command {
 	rootCmd.AddCommand(
 		serveCmd,
 		createCmd,
+		trainCmd,
 		showCmd,
 		runCmd,
 		stopCmd,

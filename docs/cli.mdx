@@ -153,6 +153,46 @@ Then run `ollama create`:
 ollama create -f Modelfile
 ```
 
+### Train a local model (experimental)
+
+Use a larger model as a teacher for a short text task. For example, train a small model to route support tickets.
+
+```shell
+ollama signin
+ollama train triage "Classify a support ticket as billing, access, or bug. Reply with one lowercase label." \
+  --teacher kimi-k3.1-pro:cloud --save-data tickets.jsonl
+ollama run triage "I was charged twice"
+```
+
+The teacher generates 32 examples by default. Ollama pulls the MLX version of `qwen3.5:4b` if needed, sets aside a fifth of the examples (at least one), and fine-tunes the student locally for two epochs. Use `--examples`, `--from`, and `--epochs` to change these defaults.
+
+<Note>
+  A cloud teacher receives the task and any unlabeled prompts and uses your Ollama Cloud allowance. You can also use a locally installed teacher. Only the final answers become training targets.
+</Note>
+
+#### Use your own examples
+
+Pass a JSONL file with one prompt per line. The teacher only answers prompts that lack a response.
+
+```jsonl
+{"prompt":"I need a copy of my invoice.","response":"billing"}
+{"prompt":"The app crashes when I click Save.","response":"bug"}
+{"prompt":"I forgot my password."}
+```
+
+```shell
+ollama train support "Classify a support ticket as billing, access, or bug. Reply with one lowercase label." \
+  --data prompts.jsonl --teacher kimi-k3.1-pro:cloud
+```
+
+The optional `--save-data` flag writes the labeled examples to a new file. Review and correct the answers, then reuse them with the same task and a new model name. Once every prompt has a response, omit `--teacher` to train without teacher calls.
+
+#### Check the result
+
+Compare the base and trained models on the held-out examples. Lower loss means the model assigned higher probability to the reference answers. Exact matches count complete answers under greedy decoding. Teacher-generated answers can be wrong, so test the model on fresh inputs with known answers before relying on it.
+
+Training requires a local Ollama model store, an MLX GPU, and a dense Qwen3.5 Safetensors student. Each example can have up to 2,048 tokens including the rendered prompt and up to 256 answer tokens. Ollama trains a rank-16 LoRA on the final feed-forward down projection and merges it into that weight at BF16 precision. The new text model shares the remaining weights with the original, uses the task as its system prompt, and runs without the teacher.
+
 ### List running models
 
 ```

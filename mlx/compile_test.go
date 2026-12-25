@@ -1,10 +1,27 @@
 package mlx
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
 )
+
+func TestValueAndGrad(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		x := FromValues([]float32{2, -3}, 2)
+		a := FromValues([]float32{1, 2}, 2)
+		b := FromValue(float32(1))
+		loss, grads := ValueAndGrad(func(args ...*Array) *Array {
+			y := x.Multiply(args[0]).Add(args[1])
+			return Sum(y.Multiply(y), 0, false)
+		}, a, b)
+		Eval(loss, grads[0], grads[1])
+		if loss.Float() != 34 || !slices.Equal(grads[0].Floats(), []float32{12, 30}) || grads[1].Float() != -4 {
+			t.Fatalf("loss %v, gradients %v and %v", loss.Float(), grads[0].Floats(), grads[1].Float())
+		}
+	})
+}
 
 func TestCompileFusion(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {

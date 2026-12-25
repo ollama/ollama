@@ -53,13 +53,7 @@ func Compile(name string, fn CompileFunc, opts ...CompileOption) CompileFunc {
 		}
 
 		once.Do(func() {
-			payload := (*cgo.Handle)(C.malloc(C.size_t(unsafe.Sizeof(cgo.Handle(0)))))
-			*payload = cgo.NewHandle(fn)
-			src := mlxCheck(C.mlx_closure_new_func_payload(
-				(*[0]byte)(C.closureCallback),
-				unsafe.Pointer(payload),
-				(*[0]byte)(C.closureDestructor),
-			))
+			src := newClosure(fn)
 			defer freeClosure(src)
 
 			closure = mlxCheck(C.mlx_closure_new())
@@ -76,14 +70,50 @@ func Compile(name string, fn CompileFunc, opts ...CompileOption) CompileFunc {
 		defer freeVectorArray(outVec)
 		mlxCheck(C.mlx_closure_apply(&outVec, closure, inVec))
 
-		n := int(mlxCheck(C.mlx_vector_array_size(outVec)))
-		outputs := make([]*Array, n)
-		for i := range n {
-			outputs[i] = New(name)
-			mlxCheck(C.mlx_vector_array_get(&outputs[i].ctx, outVec, C.size_t(i)))
-		}
-		return outputs
+		return vectorArrays(name, outVec)
 	}
+}
+
+func newClosure(fn CompileFunc) C.mlx_closure {
+	payload := (*cgo.Handle)(C.malloc(C.size_t(unsafe.Sizeof(cgo.Handle(0)))))
+	*payload = cgo.NewHandle(fn)
+	return mlxCheck(C.mlx_closure_new_func_payload(
+		(*[0]byte)(C.closureCallback),
+		unsafe.Pointer(payload),
+		(*[0]byte)(C.closureDestructor),
+	))
+}
+
+func vectorArrays(name string, v C.mlx_vector_array) []*Array {
+	outputs := make([]*Array, int(mlxCheck(C.mlx_vector_array_size(v))))
+	for i := range outputs {
+		outputs[i] = New(name)
+		mlxCheck(C.mlx_vector_array_get(&outputs[i].ctx, v, C.size_t(i)))
+	}
+	return outputs
+}
+
+// ValueAndGrad returns a scalar loss and its gradients with respect to each
+// argument. Arrays captured by loss (such as frozen weights) are constants.
+func ValueAndGrad(loss func(...*Array) *Array, params ...*Array) (*Array, []*Array) {
+	fn := newClosure(func(args ...*Array) []*Array { return []*Array{loss(args...)} })
+	defer freeClosure(fn)
+	inputs := mlxCheck(C.mlx_vector_array_new())
+	defer freeVectorArray(inputs)
+	indices := make([]C.int, len(params))
+	for i, param := range params {
+		indices[i] = C.int(i)
+		mlxCheck(C.mlx_vector_array_append_value(inputs, param.ctx))
+	}
+	grad := mlxCheck(C.mlx_closure_value_and_grad_new())
+	defer func() { mlxCheck(C.mlx_closure_value_and_grad_free(grad)) }()
+	mlxCheck(C.mlx_value_and_grad(&grad, fn, unsafe.SliceData(indices), C.size_t(len(indices))))
+	values := mlxCheck(C.mlx_vector_array_new())
+	defer freeVectorArray(values)
+	grads := mlxCheck(C.mlx_vector_array_new())
+	defer freeVectorArray(grads)
+	mlxCheck(C.mlx_closure_value_and_grad_apply(&values, &grads, grad, inputs))
+	return vectorArrays("LOSS", values)[0], vectorArrays("GRAD", grads)
 }
 
 // Compile1 compiles a unary function. See Compile.
