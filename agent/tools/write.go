@@ -63,7 +63,7 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		}
 	case err != nil:
 		return result, err
-	case !sensitivePath(rel) && info.Size() <= editDiffMaxBytes && len(content) <= editDiffMaxBytes:
+	case !privateWritePath(rel) && info.Size() <= editDiffMaxBytes && len(content) <= editDiffMaxBytes:
 		file, err := root.Open(rel)
 		if err != nil {
 			return result, err

@@ -870,11 +870,24 @@ func rejectNonRegularFile(path string, info os.FileInfo) error {
 	return nil
 }
 
+// Check both the read approval rules and the credential names hidden from listings.
+func privateWritePath(rel string) bool {
+	if sensitivePath(rel) {
+		return true
+	}
+	for name := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if filelist.SensitiveName(name) {
+			return true
+		}
+	}
+	return false
+}
+
 func writeRootFileAtomic(root *os.Root, rel string, data []byte, original os.FileInfo) error {
 	perm := os.FileMode(0o666)
 	if original != nil {
 		perm = original.Mode().Perm()
-	} else if sensitivePath(rel) {
+	} else if privateWritePath(rel) {
 		perm = 0o600
 	}
 	parent, name := filepath.Split(rel)

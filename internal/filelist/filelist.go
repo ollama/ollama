@@ -137,20 +137,26 @@ func matchPath(pattern, name string) bool {
 
 var sensitiveName = regexp.MustCompile(`(^|[^a-z])(secrets?|credentials?|passwords?|tokens?|(api|private)[_ -]?keys?|service[_ -]?account)([^a-z]|$)`)
 
-func (rules Rules) Skip(entry os.DirEntry, path string) bool {
-	name := strings.ToLower(entry.Name())
-	if strings.HasPrefix(name, ".") || !entry.IsDir() && !entry.Type().IsRegular() {
-		return true
-	}
+// SensitiveName reports whether a single file or directory name suggests credentials.
+func SensitiveName(name string) bool {
+	name = strings.ToLower(name)
 	switch name {
-	case "node_modules", "__pycache__", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa":
+	case "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa":
 		return true
 	}
 	switch filepath.Ext(name) {
 	case ".env", ".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx":
 		return true
 	}
-	if sensitiveName.MatchString(name) {
+	return sensitiveName.MatchString(name)
+}
+
+func (rules Rules) Skip(entry os.DirEntry, path string) bool {
+	name := strings.ToLower(entry.Name())
+	if strings.HasPrefix(name, ".") || !entry.IsDir() && !entry.Type().IsRegular() {
+		return true
+	}
+	if name == "node_modules" || name == "__pycache__" || SensitiveName(name) {
 		return true
 	}
 	for _, rule := range slices.Backward(rules) {

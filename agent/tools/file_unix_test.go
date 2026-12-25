@@ -177,6 +177,9 @@ func TestWriteFileModes(t *testing.T) {
 	}
 	write("code.go", 0o644)
 	write(".env.local", 0o600)
+	write("secrets.json", 0o600)
+	write("secrets/config.json", 0o600)
+	write("config/app.env", 0o600)
 	write("tls/private.key", 0o600)
 	write(".ssh/config", 0o600)
 	syscall.Umask(0o077)
