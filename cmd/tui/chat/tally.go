@@ -13,7 +13,7 @@ import (
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-const tokensAfter = 3 * time.Second // A short answer needs no numbers.
+const tokensAfter = 2 * time.Second // A short wait needs no numbers.
 
 // tally counts the tokens one turn has moved: what the model newly read and
 // what it wrote. The step in progress is an estimate from its text until the
@@ -36,22 +36,22 @@ func (t *tally) settle(metrics *api.Metrics, context int) {
 	t.reading, t.runes = 0, 0
 }
 
-// roll moves the shown counts toward the real ones, so they climb and never drop.
+// roll moves the shown counts toward the real ones, so they climb and never
+// drop. What was read is known at once, so it climbs slowly enough to watch.
 func (t *tally) roll() {
-	climb := func(shown *int, to int) {
+	climb := func(shown *int, to, ease int) {
 		if to > *shown {
-			*shown += (to - *shown + 5) / 6
+			*shown += (to - *shown + ease - 1) / ease
 		}
 	}
-	climb(&t.up, t.read+t.reading)
-	climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes))
+	climb(&t.up, t.read+t.reading, 16)
+	climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes), 6)
 }
 
-// tokens is what went up to the model and came back down. Once it shows, it
-// stays until the turn ends.
+// tokens is what went up to the model and came back down this turn.
 func (m *chatModel) tokens() string {
 	t := m.transcript.tally
-	if m.turn.elapsed < tokensAfter || t.up+t.down == 0 {
+	if t.up+t.down == 0 {
 		return ""
 	}
 	return "  ↑ " + formatInteger(t.up) + "  ↓ " + formatInteger(t.down) + " tokens"

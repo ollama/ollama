@@ -50,8 +50,9 @@ type liveResponse struct {
 	tool             *agent.ToolStarted
 	ran              time.Time // when tool started
 	thinking, answer string
-	printed          int  // how much of answer is in the scrollback
-	speaking         bool // answer has something to show, not just "**"
+	printed          int       // how much of answer is in the scrollback
+	heard            time.Time // when answer last grew
+	speaking         bool      // answer has something to show, not just "**"
 	pending          []api.ToolCall
 	approvals        map[string]toolApproval
 	lines            []string
@@ -143,8 +144,13 @@ func (m *transcript) finish(text string, err error, s State, l layout) tea.Cmd {
 	return tea.Sequence(cmds...)
 }
 
-// writing reports whether words of an answer are on screen.
-func (l *liveResponse) writing() bool { return l.speaking || l.printed > 0 }
+// answering reports whether words of an answer are on screen, and talking
+// whether more are arriving.
+func (l *liveResponse) answering() bool { return l.speaking || l.printed > 0 }
+
+func (l *liveResponse) talking() bool {
+	return l.answering() && time.Since(l.heard) < time.Second
+}
 
 func (m *transcript) reflow(s State, l layout) tea.Cmd {
 	l.width -= gutter
@@ -292,6 +298,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 			print = m.print()
 		}
 		m.live.answer += data.Content
+		m.live.heard = time.Now()
 		m.tally.runes += utf8.RuneCountInString(data.Content)
 		return tea.Sequence(print, m.commit(s), m.reflow(s, l))
 	case *agent.MetricsEvent:

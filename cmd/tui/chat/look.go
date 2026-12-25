@@ -428,8 +428,6 @@ func (m *chatModel) statusLine(width int) string {
 		return gray.Render(strings.TrimSuffix(live.status, "…"))
 	case strings.HasPrefix(live.status, "Compacting"):
 		words = gray.Render("Compacting")
-	case live.writing():
-		words = gray.Render("Writing")
 	}
 	after := ""
 	if elapsed >= time.Second {

@@ -289,7 +289,9 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case turnTick:
 		if v.turn == m.turn && m.turn != nil {
 			m.turn.elapsed = v.at.Sub(m.turn.started)
-			m.transcript.tally.roll()
+			if m.turn.elapsed >= tokensAfter && !m.transcript.live.talking() {
+				m.transcript.tally.roll() // Only in sight, from zero.
+			}
 			return m, m.turn.tick()
 		}
 	case activityTick:

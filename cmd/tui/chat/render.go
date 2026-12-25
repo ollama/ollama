@@ -65,9 +65,9 @@ func (m *chatModel) view() string {
 			lines = append(lines, "")
 		}
 		lines = append(lines, controls...)
-		// Words take the status line's place, so it waits in the blank row above
-		// the prompt and nothing moves.
-		if m.transcript.live.writing() && l.height >= 16 {
+		// When words stop for a while, the status line fits in the blank row
+		// above the prompt, so nothing moves.
+		if live := &m.transcript.live; live.answering() && !live.talking() && l.height >= 16 {
 			box[0] = hang([]string{m.statusLine(l.width - gutter)})[0]
 		}
 	}
@@ -87,7 +87,7 @@ func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	l := m.layout
 	available := l.contentRows(boxHeight + 1)
 	controls := m.queuedRows(l.width)
-	if !m.transcript.live.writing() {
+	if !m.transcript.live.answering() {
 		status := append([]string{m.statusLine(l.width - gutter)}, m.transcript.outputTail(l.width-gutter)...)
 		controls = append(append(hang(status), ""), controls...)
 	}
