@@ -3014,13 +3014,20 @@ func (s *llamaServerRunner) stopProcess() error {
 	return nil
 }
 
-// GetDeviceInfos returns device info for GPUs used by this runner, with FreeMemory
-// updated to reflect actual usage. Uses the minimum of:
-//   - Our accounting: TotalMemory minus tracked VRAM allocations
-//   - System-reported: free VRAM from llama-server at load time minus our allocations
-//
-// The min-of-two approach handles both our own usage (accurate) and external
-// consumers (system-reported, may be optimistic on some platforms).
+// llama-server numbers GPUs from zero in the order GetDevicesEnv exposes them.
+// The scheduler picks one backend, and Vulkan only filters single-GPU loads.
+func (s *llamaServerRunner) logDeviceName(i int) string {
+	gpu := s.gpus[i]
+	if gpu.Library == "CUDA" || gpu.Library == "ROCm" || (gpu.Library == "Vulkan" && len(s.gpus) == 1) {
+		if prefix := strings.TrimRight(gpu.Name, "0123456789"); prefix != gpu.Name {
+			return prefix + strconv.Itoa(i)
+		}
+	}
+	return gpu.Name
+}
+
+// GetDeviceInfos subtracts this runner's allocations from the smaller of
+// total VRAM and the free VRAM reported at load time.
 func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo {
 	if len(s.gpus) == 0 {
 		return nil
@@ -3028,31 +3035,14 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
 
-	infos := make([]ml.DeviceInfo, len(s.gpus))
+	infos := slices.Clone(s.gpus)
 	for i, gpu := range s.gpus {
-		infos[i] = gpu
-		used := s.vramByDevice[gpu.Name]
-
-		// Our accounting: total minus what we allocated
-		var accountedFree uint64
-		if used < gpu.TotalMemory {
-			accountedFree = gpu.TotalMemory - used
+		name := s.logDeviceName(i)
+		free := gpu.TotalMemory
+		if reported, ok := s.systemFreeAtLoad[name]; ok {
+			free = min(free, reported)
 		}
-
-		// System-reported: what the GPU said was free at load time, minus what
-		// we've allocated since. This captures external consumers on platforms
-		// where the driver reports accurately.
-		systemFree := accountedFree // default to our accounting
-		if sysFree, ok := s.systemFreeAtLoad[gpu.Name]; ok {
-			if used < sysFree {
-				systemFree = sysFree - used
-			} else {
-				systemFree = 0
-			}
-		}
-
-		// Take the minimum — never optimistic
-		infos[i].FreeMemory = min(accountedFree, systemFree)
+		infos[i].FreeMemory = free - min(free, s.vramByDevice[name])
 	}
 	return infos
 }
@@ -3203,7 +3193,7 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 			w.runner.memoryMu.Lock()
 			defer w.runner.memoryMu.Unlock()
 
-			if match := deviceFreeRegex.FindSubmatch(b); match != nil {
+			for _, match := range deviceFreeRegex.FindAllSubmatch(b, -1) {
 				devName := string(match[1])
 				if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
 					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
@@ -3282,12 +3272,9 @@ func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	s.memoryMu.RLock()
 	defer s.memoryMu.RUnlock()
 
-	// Map DeviceID to the log device name used by llama-server.
-	// Discovery stores the device name (e.g., "CUDA0", "ROCm0", "MTL0") from
-	// --list-devices stdout, which matches the buffer log prefix.
-	for _, gpu := range s.gpus {
+	for i, gpu := range s.gpus {
 		if gpu.DeviceID == id {
-			return s.vramByDevice[gpu.Name]
+			return s.vramByDevice[s.logDeviceName(i)]
 		}
 	}
 	return 0

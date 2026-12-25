@@ -3797,8 +3797,8 @@ func TestVRAMByGPU(t *testing.T) {
 			"CUDA1": 2000 * 1024 * 1024,
 		},
 		gpus: []ml.DeviceInfo{
-			{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA0"},
-			{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, Name: "CUDA1"},
+			{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA1", FilterID: "1"},
+			{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, Name: "CUDA3", FilterID: "3"},
 		},
 	}
 
@@ -3856,8 +3856,8 @@ func TestGetDeviceInfosMinOfTwo(t *testing.T) {
 		},
 		gpus: []ml.DeviceInfo{
 			{
-				DeviceID:    ml.DeviceID{ID: "0", Library: "CUDA"},
-				Name:        "CUDA0",
+				DeviceID:    ml.DeviceID{ID: "1", Library: "CUDA"},
+				Name:        "CUDA1",             // The only visible GPU is CUDA0 in llama-server.
 				TotalMemory: 16000 * 1024 * 1024, // 16GB total
 			},
 		},
