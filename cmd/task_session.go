@@ -427,14 +427,14 @@ func (t *taskSession) trustProjectSkills(ctx context.Context, human agent.Approv
 	if t.approvals.Mode() == agent.ApprovalModeFull {
 		return true, nil
 	}
-	if human == nil {
+	prompter, ok := human.(chatui.SkillPrompter)
+	if !ok {
 		return false, nil
 	}
-	answer, err := human.PromptApproval(ctx, agent.ApprovalRequest{WorkingDir: t.dir, ProjectSkillTrust: true})
+	trusted, err := prompter.TrustSkills(ctx, t.dir)
 	if err != nil {
 		return false, err
 	}
-	trusted := answer.Decision == agent.ApproveOnce
 	t.trustSkills = &trusted
 	return trusted, nil
 }

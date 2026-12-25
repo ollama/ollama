@@ -11,9 +11,6 @@ import (
 type ApprovalRequest struct {
 	RunID      string
 	WorkingDir string
-	// ProjectSkillTrust is a user decision about discovery, separate from
-	// authorization to invoke a skill or run a tool.
-	ProjectSkillTrust bool
 	// Task is the latest user message.
 	Task  string
 	Calls []ApprovalToolCall

@@ -79,7 +79,7 @@ func TestApprovalStopsOrDeniesWithoutRunning(t *testing.T) {
 }
 
 func TestSkillTrustShowsWindowsPath(t *testing.T) {
-	p := newApprovalPrompt(approvalMsg{req: agent.ApprovalRequest{ProjectSkillTrust: true, WorkingDir: `C:\new\project`}})
+	p := newApprovalPrompt(approvalMsg{skillsDir: `C:\new\project`})
 	if view := strings.Join(p.lines(80, 24), "\n"); !strings.Contains(view, `C:\new\project`) {
 		t.Fatalf("unexpected prompt:\n%s", view)
 	}

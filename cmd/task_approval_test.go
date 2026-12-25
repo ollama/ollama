@@ -22,6 +22,14 @@ import (
 type taskApprovalPrompt struct {
 	requests []agent.ApprovalRequest
 	decision agent.ApprovalDecision
+
+	trust        bool
+	trustPrompts int
+}
+
+func (p *taskApprovalPrompt) TrustSkills(context.Context, string) (bool, error) {
+	p.trustPrompts++
+	return p.trust, nil
 }
 
 func (p *taskApprovalPrompt) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
@@ -129,20 +137,20 @@ func TestProjectSkillTrust(t *testing.T) {
 		}
 	}
 
-	human := &taskApprovalPrompt{decision: agent.ApproveOnce}
+	human := &taskApprovalPrompt{trust: true}
 	skill(home, ".ollama", "Personal review")
 	check(home, human, "Personal review")
 	check(project, human, "Personal review")
 	skill(project, ".agents", "Project review")
 	check(project, human, "Project review")
 	check(project, nil, "Personal review")
-	human.decision = agent.DenyAndContinue
+	human.trust = false
 	check(project, human, "Personal review")
 	mode = "full"
 	check(project, human, "Project review")
 	check(project, nil, "Project review")
-	if len(human.requests) != 2 || !human.requests[0].ProjectSkillTrust || !human.requests[1].ProjectSkillTrust {
-		t.Fatalf("expected one prompt per session with project skills, got %+v", human.requests)
+	if human.trustPrompts != 2 || len(human.requests) != 0 {
+		t.Fatalf("skill prompts = %d, want 2; approvals = %+v", human.trustPrompts, human.requests)
 	}
 }
 

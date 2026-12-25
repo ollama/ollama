@@ -11,9 +11,16 @@ import (
 )
 
 type approvalMsg struct {
-	req    agent.ApprovalRequest
-	answer chan agent.Approval
+	req       agent.ApprovalRequest
+	skillsDir string
+	answer    chan agent.Approval
 }
+
+type SkillPrompter interface {
+	TrustSkills(ctx context.Context, dir string) (bool, error)
+}
+
+var _, _ SkillPrompter = (*turn)(nil), TerminalApproval{}
 
 type reviewerMsg struct {
 	reviewer string
@@ -52,7 +59,16 @@ func (t *turn) Emit(event agent.Event) error {
 }
 
 func (t *turn) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
-	msg := approvalMsg{req, make(chan agent.Approval, 1)}
+	return t.prompt(ctx, approvalMsg{req: req})
+}
+
+func (t *turn) TrustSkills(ctx context.Context, dir string) (bool, error) {
+	answer, err := t.prompt(ctx, approvalMsg{skillsDir: dir})
+	return answer.Allowed(), err
+}
+
+func (t *turn) prompt(ctx context.Context, msg approvalMsg) (agent.Approval, error) {
+	msg.answer = make(chan agent.Approval, 1)
 	if err := t.send(ctx, msg); err != nil {
 		return agent.Approval{}, err
 	}

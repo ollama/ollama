@@ -42,7 +42,7 @@ type approvalPrompt struct {
 
 func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
 	p := &approvalPrompt{approvalMsg: msg}
-	if msg.req.ProjectSkillTrust {
+	if msg.skillsDir != "" {
 		p.choices = []approvalChoice{
 			{"Trust project skills for this session", agent.Approval{Decision: agent.ApproveOnce}},
 			{"Continue without project skills", agent.Approval{Decision: agent.DenyAndContinue}},
@@ -237,9 +237,9 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 func (p *approvalPrompt) lines(width, height int) []string {
 	title := "Allow this action?"
 	detail := approvalLines(p.req, width)
-	if p.req.ProjectSkillTrust {
+	if p.skillsDir != "" {
 		title = "Trust skills from this project?"
-		detail = strings.Split(ansi.Hardwrap(tui.TerminalText(p.req.WorkingDir), width, true), "\n")
+		detail = strings.Split(ansi.Hardwrap(tui.TerminalText(p.skillsDir), width, true), "\n")
 		const notice = "Project skills can guide the model and override personal skills."
 		detail = append(detail, strings.Split(ansi.Wrap(notice, width, ""), "\n")...)
 	}
@@ -249,7 +249,7 @@ func (p *approvalPrompt) lines(width, height int) []string {
 	p.offset = min(p.offset, p.maxOffset)
 	var lines []string
 	if room >= 2 {
-		if room == 2 && p.maxOffset > 0 && !p.req.ProjectSkillTrust {
+		if room == 2 && p.maxOffset > 0 && p.skillsDir == "" {
 			title = "Allow?  pgup/pgdn"
 		}
 		lines = append(lines, chatHeaderStyle.Render(ansi.Truncate(title, width, "…")))
@@ -283,7 +283,16 @@ func (p *approvalPrompt) lines(width, height int) []string {
 type TerminalApproval struct{}
 
 func (TerminalApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
-	m := &approvalModel{approvalPrompt: newApprovalPrompt(approvalMsg{req: req}), width: 80, height: 24}
+	return promptTerminal(ctx, approvalMsg{req: req})
+}
+
+func (TerminalApproval) TrustSkills(ctx context.Context, dir string) (bool, error) {
+	answer, err := promptTerminal(ctx, approvalMsg{skillsDir: dir})
+	return answer.Allowed(), err
+}
+
+func promptTerminal(ctx context.Context, msg approvalMsg) (agent.Approval, error) {
+	m := &approvalModel{approvalPrompt: newApprovalPrompt(msg), width: 80, height: 24}
 	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithOutput(os.Stderr), tea.WithoutSignalHandler()).Run()
 	if ctx.Err() != nil {
 		return agent.Approval{}, ctx.Err()
