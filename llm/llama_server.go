@@ -24,6 +24,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
 	"image/png"
 	"io"
 	"log/slog"
@@ -2627,6 +2629,15 @@ func llamaServerMediaBytes(data []byte) ([]byte, error) {
 	img, err := webp.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("decode WebP image: %w", err)
+	}
+
+	// Lossy WebP without alpha decodes to YCbCr, which image/png writes as a
+	// 16-bit PNG one pixel at a time. RGBA holds the same 8-bit pixels and
+	// takes the encoder's fast path.
+	if ycbcr, ok := img.(*image.YCbCr); ok {
+		rgba := image.NewRGBA(ycbcr.Bounds())
+		draw.Draw(rgba, rgba.Bounds(), ycbcr, ycbcr.Bounds().Min, draw.Src)
+		img = rgba
 	}
 
 	var buf bytes.Buffer
