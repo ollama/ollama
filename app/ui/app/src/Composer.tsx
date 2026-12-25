@@ -232,7 +232,7 @@ export function Composer({
 
   return (
     <>
-      {over && <DropView />}
+      {over && <DropView high={centered} />}
       <form
         ref={ref}
         onSubmit={(e) => {
@@ -375,13 +375,14 @@ export function Composer({
   );
 }
 
-// DropView outlines the chat in blue while files are dragged over the
-// window, and says to drop them. It starts where the sidebar ends (--edge).
-function DropView() {
+// DropView outlines and tints the chat in blue while files are dragged over
+// the window, and says to drop them: high up while the message box is in the
+// middle. It starts where the sidebar ends (--edge).
+function DropView({ high }: { high?: boolean }) {
   const incognito = useStore((s) => !!s.open?.chat.incognito);
   return (
     <div
-      className={`pointer-events-none absolute inset-y-1.5 right-1.5 z-30 grid place-items-center rounded-[14px] border-2 border-accent ${incognito ? "left-1.5" : "left-[calc(var(--edge,0px)+6px)]"}`}
+      className={`pointer-events-none absolute inset-y-1.5 right-1.5 z-30 grid animate-fade justify-items-center rounded-[14px] border-2 border-accent bg-accent-tint ${high ? "items-start pt-[16vh]" : "items-center"} ${incognito ? "left-1.5" : "left-[calc(var(--edge,0px)+6px)]"}`}
     >
       <span className="rounded-full bg-accent px-3.5 py-1.5 text-[13px] font-medium text-white shadow-[0_4px_14px_rgba(0,0,0,0.12)]">
         Drop files here

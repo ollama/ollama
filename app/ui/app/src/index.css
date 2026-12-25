@@ -494,6 +494,12 @@
   border-color: AccentColor;
 }
 
+/* A light tint of it, over what's under. */
+@utility bg-accent-tint {
+  background: color-mix(in srgb, #007aff 9%, transparent);
+  background: color-mix(in srgb, AccentColor 9%, transparent);
+}
+
 /* Where the find box goes: the window's top right corner, or the chat's with
    the panel open. Under what's in the corner, if something is, and under the
    chat's name where the two would meet; beside the chat's environment; and
@@ -661,6 +667,11 @@
   button {
     cursor: default;
     transition: transform 0.3s var(--ease-press);
+  }
+  /* Text that can be selected has the text cursor. */
+  .select-text,
+  .md {
+    cursor: auto;
   }
   /* What's underlined is a link, so it has the hand. */
   .underline {
