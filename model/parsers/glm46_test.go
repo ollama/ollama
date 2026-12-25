@@ -1130,3 +1130,35 @@ func TestRepairGLM46XML(t *testing.T) {
 		})
 	}
 }
+
+func TestGLMClosedUndeclaredTool(t *testing.T) {
+	input := `Audit complete.</think>Rejected foreign tag: <tool_call>{"name": "demo_fn", "arguments": {"id": "1"}}</tool_call> in ticket.`
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "get_weather"}}}
+	tv := &api.ThinkValue{Value: true}
+
+	cases := []struct {
+		name   string
+		parser Parser
+	}{
+		{"glm-4.6", &GLM46Parser{}},
+		{"glm-4.7", ParserForName("glm-4.7")},
+		{"glm-5.3", ParserForName("glm-5.3")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.parser.Init(tools, nil, tv)
+			content, _, calls, err := tc.parser.Add(input, true)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(calls) != 0 {
+				t.Fatalf("expected 0 tool calls, got %d (%#v)", len(calls), calls)
+			}
+			wantTag := `<tool_call>{"name": "demo_fn", "arguments": {"id": "1"}}</tool_call>`
+			if !strings.Contains(content, wantTag) {
+				t.Errorf("got content %q, expected it to contain %q", content, wantTag)
+			}
+		})
+	}
+}
