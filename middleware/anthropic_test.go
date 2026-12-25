@@ -36,6 +36,48 @@ func testProps(m map[string]api.ToolProperty) *api.ToolPropertiesMap {
 	return props
 }
 
+func TestAnthropicMessagesDeferredToolEstimate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/v1/messages", AnthropicMessagesMiddleware(), func(c *gin.Context) {
+		// The first chunk has no prompt metrics, so message_start uses the estimate.
+		c.JSON(http.StatusOK, api.ChatResponse{Message: api.Message{Role: "assistant", Content: "Hi"}})
+	})
+
+	const user = `{"role":"user","content":"Find a city"}`
+	const search = `{"name":"ToolSearch","input_schema":{"type":"object"}}`
+	const lookup = `{"name":"lookup","defer_loading":true,"input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}`
+	const other = `{"name":"other","defer_loading":true,"input_schema":{"type":"object"}}`
+	const loaded = user + `,{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"ToolSearch","input":{"query":"lookup"}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"tool_reference","tool_name":"lookup"}]}]}`
+
+	estimate := func(messages, tools string) int {
+		t.Helper()
+		body := fmt.Sprintf(`{"model":"test","max_tokens":10,"stream":true,"messages":[%s],"tools":[%s]}`, messages, tools)
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		events := parseSSEEvents(t, resp.Body.String())
+		if len(events) == 0 || events[0].event != "message_start" {
+			t.Fatalf("expected message_start, got %s", resp.Body)
+		}
+		var start anthropic.MessageStartEvent
+		if err := json.Unmarshal([]byte(events[0].data), &start); err != nil {
+			t.Fatal(err)
+		}
+		return start.Message.Usage.InputTokens
+	}
+
+	if got, want := estimate(user, search+","+lookup), estimate(user, search); got != want {
+		t.Errorf("unloaded tool changed the input estimate from %d to %d", want, got)
+	}
+	// Once referenced, lookup should count just like a tool supplied up front.
+	eagerLookup := strings.Replace(lookup, `"defer_loading":true,`, "", 1)
+	if got, want := estimate(loaded, search+","+lookup+","+other), estimate(loaded, search+","+eagerLookup); got != want {
+		t.Errorf("expected to count the referenced tool only, got %d, want %d", got, want)
+	}
+}
+
 func TestAnthropicMessagesMiddleware(t *testing.T) {
 	type testCase struct {
 		name string
