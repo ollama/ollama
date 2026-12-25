@@ -1003,6 +1003,9 @@ def run(server, root, binary, screens, compaction_only):
         (skill / "SKILL.md").write_text(
             "---\nname: release-notes\ndescription: |\n  Draft release notes from commits and\n"
             "  pull requests for this release. Include migration steps.\n---\nRead the changes.")
+        tm("new-window", "-c", str(project), shlex.join(
+            [*agent_run, "writer", "--permission-mode", "ask", "Check skills once"]) + "; read hold")
+        screen("53-single", "Finished Check skills once", editor=False, absent=("Trust skills",))
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
         tm("resize-window", "-x", "120", "-y", "18")
         screen("53-skill-trust", "Trust skills from this project?", "1. Trust project skills for this session",

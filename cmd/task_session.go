@@ -243,6 +243,8 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		state.InitialAllocation = t.allocationRefresh()
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
+	trustSkills := mode == "full"
+	t.trustSkills = &trustSkills
 	t.selectModel(ctx, opts.Model, info, true)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
