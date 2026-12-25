@@ -201,7 +201,7 @@ func TestRunChatRequestsElapsedUsesLatestMeasuredFinish(t *testing.T) {
 
 func TestRunChatRequestsBoundedClosedLoop(t *testing.T) {
 	for _, concurrency := range []int{1, 2, 3, 4} {
-		t.Run(fmt.Sprintf("C%d", concurrency), func(t *testing.T) {
+		runClosedLoop := func(t *testing.T) {
 			const total = 9
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -252,6 +252,7 @@ func TestRunChatRequestsBoundedClosedLoop(t *testing.T) {
 				seen[request] = true
 				pending = append(pending, request)
 			}
+			time.Sleep(time.Millisecond)
 			// Hold all but one initial callback while that slot processes the
 			// rest of the queue: fixed waves cannot satisfy this handshake.
 			for range total - concurrency {
@@ -289,9 +290,12 @@ func TestRunChatRequestsBoundedClosedLoop(t *testing.T) {
 					t.Errorf("sample %d has invalid fallback clocks: %+v", request, sample)
 				}
 			}
-			if run.Elapsed <= 0 {
-				t.Errorf("elapsed = %v, want positive", run.Elapsed)
+			if run.Elapsed != time.Millisecond {
+				t.Errorf("elapsed = %v, want 1ms", run.Elapsed)
 			}
+		}
+		t.Run(fmt.Sprintf("C%d", concurrency), func(t *testing.T) {
+			synctest.Test(t, runClosedLoop)
 		})
 	}
 }
