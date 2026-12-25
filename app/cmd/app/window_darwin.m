@@ -248,6 +248,12 @@ static NSAppearance *pageAppearance;
                                                      name:name
                                                    object:window];
     }
+    NSView *bar = [window standardWindowButton:NSWindowCloseButton].superview.superview;
+    bar.postsFrameChangedNotifications = YES;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(placeTrafficLights)
+                                                 name:NSViewFrameDidChangeNotification
+                                               object:bar];
 
     NSURL *url = dev;
     if (url == nil) {
@@ -273,7 +279,7 @@ static NSAppearance *pageAppearance;
 
 // The window's buttons sit lower than a plain title bar's, level with the
 // page's buttons at the window's top. AppKit lays them out again as
-// the window changes, so this runs again each time.
+// the window changes, or goes light or dark, so this runs again each time.
 static const CGFloat TrafficLightsX = 20, TrafficLightsY = 17;
 
 - (void)placeTrafficLights {
