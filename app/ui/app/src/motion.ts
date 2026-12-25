@@ -109,7 +109,8 @@ export const lowest = (el: HTMLElement, all: HTMLElement) =>
   Math.max(0, all.offsetHeight - el.clientHeight);
 
 // glideDown takes a chat to its bottom as a reply comes in, however far that
-// moves on the way, until they scroll away.
+// moves on the way, until they scroll away. If they get there first, it leaves
+// them to it: setting where it's scrolled would stop the bounce.
 export function glideDown(
   el: HTMLElement,
   all: HTMLElement,
@@ -119,6 +120,12 @@ export function glideDown(
   let [y, v, last] = [el.scrollTop, 0, performance.now()];
   const step = (now: number) => {
     const bottom = lowest(el, all);
+    if (el.scrollTop >= bottom) {
+      f.top = el.scrollTop;
+      f.frame = 0;
+      return;
+    }
+    y = Math.max(y, el.scrollTop);
     const dt = Math.min(0.05, (now - last) / 1000) / 4;
     last = now;
     for (let i = 0; i < 4; i++) {

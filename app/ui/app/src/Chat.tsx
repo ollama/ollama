@@ -100,12 +100,13 @@ export function Chat() {
     f.foot = foot;
     f.line = line;
     f.wide = room.offsetWidth;
-    // As something goes, the browser scrolls up to what's left.
-    const cut = el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
-    room.style.height = foot + f.tall - tall + "px";
+    // It's the least the chat is tall, so as something goes, it isn't shorter
+    // for even a moment, which would stop the bounce too.
+    all.style.minHeight = `max(100% + 1px, ${foot + f.tall}px)`;
     const bottom = lowest(el, all);
-    if (cut && el.scrollTop < f.top) el.scrollTop = Math.min(f.top, bottom);
-    if (f.on && !editing.current && el.scrollTop < bottom - 1) {
+    // Past the top, it's bouncing.
+    const at = el.scrollTop;
+    if (f.on && !editing.current && at >= 0 && at < bottom - 1) {
       if (!fresh && !typed && !still()) {
         f.frame ||= glideDown(el, all, f);
         return;
@@ -237,7 +238,8 @@ export function Chat() {
         className="edges beside absolute inset-0 overflow-y-auto [scrollbar-gutter:stable_both-edges]"
       >
         {!incognito && <Veils />}
-        {/* A pixel taller than the view, so a short chat bounces too. */}
+        {/* A pixel taller than the view, so a short chat bounces too. stick
+            makes room for the message box. */}
         <div
           ref={content}
           data-find
