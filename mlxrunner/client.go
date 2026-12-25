@@ -39,6 +39,7 @@ import (
 type Client struct {
 	port                int
 	modelName           string
+	manifestDigest      string
 	contextLength       atomic.Int64
 	softContextLength   int // recommended limit to avoid poor performance
 	numCtxAuto          bool
@@ -61,6 +62,12 @@ var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 // NewClient prepares a new MLX runner client for LLM models.
 // The subprocess is not started until Load() is called.
 func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Client, error) {
+	return NewClientForManifest(modelName, "", softContextLength, numCtxAuto)
+}
+
+// NewClientForManifest starts the runner only if the selected tag still resolves
+// to the manifest used by the scheduler to identify the resident base.
+func NewClientForManifest(modelName, digest string, softContextLength int, numCtxAuto bool) (*Client, error) {
 	if err := CheckRuntime(); err != nil {
 		return nil, err
 	}
@@ -73,15 +80,19 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 		client:            http.DefaultClient,
 	}
 
-	modelManifest, err := manifest.ParseNamedManifest(model.ParseName(modelName))
+	modelManifest, err := manifest.ParseNamedManifestForRunner(model.ParseName(modelName), manifest.RunnerMLX)
 	if err != nil {
 		return nil, err
 	}
+	if digest != "" && modelManifest.SelectedDigest() != digest {
+		return nil, fmt.Errorf("model %q changed before loading. Retry the request", modelName)
+	}
+	c.manifestDigest = modelManifest.SelectedDigest()
 	tensorBytes, err := modelGPUBytes(modelManifest)
 	if err != nil {
 		return nil, err
 	}
-	c.memory.Store(tensorBytes)
+	c.memory.Store(tensorBytes + uint64(modelManifest.AdapterSize()))
 
 	return c, nil
 }
@@ -124,6 +135,7 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 }
 
 type CompletionRequest struct {
+	Adapter      manifest.AdapterRef `json:"adapter,omitzero"`
 	Prompt       string
 	Segments     []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
 	Media        []llm.MediaData
@@ -250,6 +262,7 @@ func jsonString(s string) string {
 // Completion implements llm.LlamaServer.
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
+		Adapter:      req.Adapter,
 		Prompt:       req.Prompt,
 		Segments:     req.Segments,
 		Media:        req.Media,
@@ -506,7 +519,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	}
 
 	// Spawn subprocess: ollama runner --model <name> --port <port>
-	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
+	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--manifest-digest", c.manifestDigest, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
 	cmd.Env = os.Environ()
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {

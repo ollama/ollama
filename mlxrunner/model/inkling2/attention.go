@@ -7,10 +7,13 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/model/lora"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
 type selfAttention struct {
+	lora       *attentionLoRA
+	outputLoRA *lora.Factors
 	// Projection stacks the rows that read the query input (query, relative,
 	// gate, sink), then the key rows and the value rows, each followed by
 	// its dynamic convolution rows. The three groups are views of it.
@@ -126,7 +129,7 @@ func (a selfAttention) output(gated *mlx.Array, deferOutput bool) *mlx.Array {
 	if deferOutput {
 		return gated
 	}
-	return projectTargetQ8(a.Output, a.OutputQ8, gated)
+	return addLoRA(a.outputLoRA, projectTargetQ8(a.Output, a.OutputQ8, gated), gated)
 }
 
 // inlineBias hands the visit's relative profile from attend to the attention
@@ -268,9 +271,9 @@ func gatedShortAttention(b *batch.Batch, q, table, sink, gate *mlx.Array, histor
 	return relativePositionAttentionGated(qs, ks, vs, tables, sinks, gate, window, scale)
 }
 
-// project applies the three row groups to their inputs. Inputs shared by all
+// projectBase applies the three row groups to their inputs. Inputs shared by all
 // groups take one product over the whole stack, and q then holds every column.
-func (a selfAttention) project(qInput, kInput, vInput *mlx.Array) (q, k, v *mlx.Array) {
+func (a selfAttention) projectBase(qInput, kInput, vInput *mlx.Array) (q, k, v *mlx.Array) {
 	if qInput == kInput && kInput == vInput {
 		all := projectTargetQ8(a.Projection, a.ProjectionQ8, qInput)
 		qRows, kRows := a.QueryRows.Weight.Dim(0), a.KeyRows.Weight.Dim(0)

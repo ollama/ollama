@@ -578,7 +578,7 @@ func TestPruneCacheDisabled(t *testing.T) {
 			t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "0")
 			t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", ttl)
 			t.Setenv("OLLAMA_KV_CACHE_POLICY", "balanced")
-			if newRunnerCheckpoints(nil) != nil {
+			if newRunnerCheckpoints("test") != nil {
 				t.Fatal("disk caching must remain disabled")
 			}
 			dir := filepath.Join(root, cacheTestNamespace("disabled"))

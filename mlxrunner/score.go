@@ -10,6 +10,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/model"
 )
@@ -50,7 +51,9 @@ func (r *Runner) scoreHandler(w http.ResponseWriter, req *http.Request) {
 
 func (r *Runner) score(ctx context.Context, input llm.ScoreRequest) (llm.ScoreResponse, error) {
 	if scorer, ok := r.Model.(model.Scorer); ok {
-		return scorer.Score(ctx, input, r.forwardHidden)
+		return scorer.Score(ctx, input, func(ctx context.Context, p *model.PreparedRequest, segments []model.Segment, consume func(*mlx.Array) error) (int, error) {
+			return r.forwardHidden(ctx, input.Adapter, p, segments, func(_ model.Model, h *mlx.Array) error { return consume(h) })
+		})
 	}
 	var result llm.ScoreResponse
 	badRequest := func(format string, args ...any) (llm.ScoreResponse, error) {
@@ -89,7 +92,7 @@ func (r *Runner) score(ctx context.Context, input llm.ScoreRequest) (llm.ScoreRe
 			rows[i].candidates = append(rows[i].candidates, id)
 		}
 	}
-	logits, cached, err := r.scoreRows(ctx, rows, scorePrefixLength(rows))
+	logits, cached, err := r.scoreRows(ctx, input.Adapter, rows, scorePrefixLength(rows))
 	result.CachedTokens = &cached
 	result.Logits = logits
 	return result, err
@@ -114,21 +117,22 @@ func scorePrefixLength(rows []scoreRow) int {
 	return max(0, n)
 }
 
-func (r *Runner) scoreRows(ctx context.Context, rows []scoreRow, prefix int) ([][]float32, int, error) {
+func (r *Runner) scoreRows(ctx context.Context, ref manifest.AdapterRef, rows []scoreRow, prefix int) ([][]float32, int, error) {
 	result := make([][]float32, len(rows))
 	cached := 0
 	for i, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		restored, err := r.forwardHidden(ctx, &model.PreparedRequest{Tokens: row.tokens, ScorePrefix: prefix}, nil, func(hidden *mlx.Array) error {
+		input := &model.PreparedRequest{Tokens: row.tokens, ScorePrefix: prefix}
+		restored, err := r.forwardHidden(ctx, ref, input, nil, func(target model.Model, hidden *mlx.Array) error {
 			last := hidden.Slice(mlx.Slice(), mlx.Slice(len(row.tokens)-1, len(row.tokens)), mlx.Slice())
 			ids := mlx.FromValues(row.candidates, len(row.candidates))
 			var selected *mlx.Array
-			if m, ok := r.Model.(candidateUnembedder); ok {
+			if m, ok := target.(candidateUnembedder); ok {
 				selected = m.UnembedCandidates(last, ids)
 			} else {
-				selected = r.Model.Unembed(last).Reshape(-1).TakeAxis(ids, 0)
+				selected = target.Unembed(last).Reshape(-1).TakeAxis(ids, 0)
 			}
 			result[i] = selected.AsType(mlx.DTypeFloat32).Floats()
 			return nil

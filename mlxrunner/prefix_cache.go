@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/cache"
 )
@@ -45,8 +46,9 @@ const prefillSnapshotInterval = 8192
 const maxPagedOutBytes int64 = 8 << 30 // 8 GiB eviction threshold for paged-out snapshot memory
 
 type prefixCache struct {
-	root          *trieNode   // root of the prefix trie
-	activePath    []*trieNode // current root→leaf path with live MLX arrays
+	adapter       manifest.AdapterRef // factors and scaling used to produce this state
+	root          *trieNode           // root of the prefix trie
+	activePath    []*trieNode         // current root→leaf path with live MLX arrays
 	caches        []cache.Cache
 	limitBytes    int64  // zero uses the default snapshot budget
 	pagedOutBytes int64  // total bytes in paged-out snapshots across the trie

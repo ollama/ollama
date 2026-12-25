@@ -7,7 +7,6 @@ import (
 	"debug/macho"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -151,18 +150,18 @@ func (l cacheLayout) writeTo(w io.Writer) {
 	}
 }
 
-func cacheIdentity(m *manifest.Manifest, c *prefixCache, layout cacheLayout) (string, string, error) {
+func cacheIdentity(baseKey string, c *prefixCache, layout cacheLayout) (string, string, error) {
 	runtimeID, err := nativeCacheIdentity()
 	if err != nil {
 		return "", "", err
 	}
 	h := sha256.New()
-	// The manifest includes content digests for weights, tokenizer, configuration
-	// and draft, so replacing a model under the same tag changes this identity.
-	if err := json.NewEncoder(h).Encode(m); err != nil {
-		return "", "", err
-	}
+	// The launch tag may belong to a different adapter than this slot.
+	fmt.Fprintln(h, baseKey)
 	fmt.Fprintln(h, c.draftLookahead, mlx.GPUIsAvailable(), envconfig.Var("MLX_ENABLE_TF32"))
+	if a := c.adapter; a != (manifest.AdapterRef{}) {
+		fmt.Fprintf(h, "adapter %q %q\n", a.Config, a.Weights)
+	}
 	layout.writeTo(h)
 	for _, layer := range c.caches {
 		fmt.Fprintf(h, "%T\n", layer)

@@ -90,6 +90,7 @@ func routeExperts(logits, bias *mlx.Array, topK int, scale float32) (indices, we
 }
 
 type routedExperts struct {
+	lora       *expertLoRA
 	Router     *mlx.Array
 	Bias       *mlx.Array
 	GateUp     expertBank
@@ -136,15 +137,18 @@ func (e routedExperts) combine(flat, indices, weights *mlx.Array, batch int, gro
 		return out
 	}
 	weighted := e.gateUpInput(flat, indices, weights)
-	down := e.Down.project(weighted, indices).Squeeze(2).AsType(mlx.DTypeFloat32)
-	return mlx.Sum(down, 1, false).AsType(flat.DType())
+	down := e.Down.project(weighted, indices).AsType(mlx.DTypeFloat32)
+	if e.lora != nil {
+		down = addExpert(down, weighted, indices, e.lora.down)
+	}
+	return mlx.Sum(down.Squeeze(2), 1, false).AsType(flat.DType())
 }
 
 // combineQuantized runs NVFP4 or MXFP8 experts with fused Metal epilogues:
 // the gate/up scaling, SwiGLU and down quantization, then the down scaling
 // and the sum over routes. It returns nil where those kernels cannot run.
 func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch int, grouped bool) *mlx.Array {
-	if !mlx.MetalIsAvailable() || e.GateUp.BlockScales == nil || e.Down.BlockScales == nil ||
+	if e.lora != nil || !mlx.MetalIsAvailable() || e.GateUp.BlockScales == nil || e.Down.BlockScales == nil ||
 		(e.GateUp.Maxima == nil) != (e.Down.Maxima == nil) || flat.DType() != mlx.DTypeBFloat16 {
 		return nil
 	}
@@ -243,7 +247,7 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 func (e routedExperts) expertTail(x, residual *mlx.Array, dtype mlx.DType, conv shortConv, b *batch.Batch, layerCache cache.Layer) *mlx.Array {
 	batchSize, tokens, width := x.Dim(0), x.Dim(1), x.Dim(2)
 	recurrent, ok := layerCache.(cache.Recurrent)
-	if !ok || batchSize != 1 || tokens > 8 || e.GateUp.Maxima == nil || e.Down.Maxima == nil ||
+	if !ok || batchSize != 1 || tokens > 8 || e.lora != nil || e.GateUp.Maxima == nil || e.Down.Maxima == nil ||
 		x.DType() != mlx.DTypeBFloat16 || !mlx.MetalIsAvailable() ||
 		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
 		return nil
@@ -273,8 +277,12 @@ func (e routedExperts) expertTail(x, residual *mlx.Array, dtype mlx.DType, conv 
 }
 
 func (e routedExperts) gateUpInput(flat, indices, scores *mlx.Array) *mlx.Array {
-	paired := e.GateUp.project(flat.ExpandDims(1).ExpandDims(1), indices).AsType(mlx.DTypeFloat32)
-	gate, up := splitGateUp(paired)
+	x := flat.ExpandDims(1).ExpandDims(1)
+	gate, up := splitGateUp(e.GateUp.project(x, indices).AsType(mlx.DTypeFloat32))
+	if e.lora != nil {
+		gate = addExpert(gate, x, indices, e.lora.gate)
+		up = addExpert(up, x, indices, e.lora.up)
+	}
 	return weightedSwiGLU(gate, up, scores, e.gateCap, e.upCap, flat.DType())
 }
 

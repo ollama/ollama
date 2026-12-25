@@ -13,6 +13,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/model"
 )
@@ -221,7 +222,8 @@ type SegmentTokenizer interface {
 }
 
 type CompletionRequest struct {
-	Prompt string
+	Adapter manifest.AdapterRef `json:"adapter,omitzero"`
+	Prompt  string
 	// Segments, if set, splits Prompt into markup and content.
 	Segments []PromptSegment
 	Format   json.RawMessage

@@ -39,7 +39,7 @@ import (
 
 var (
 	errNoFilesProvided        = errors.New("no files provided to convert")
-	errAdaptersUnsupported    = errors.New("LoRA adapters are no longer supported")
+	errAdaptersUnsupported    = errors.New("ADAPTER requires a PEFT safetensors directory and an Inkling 2 Mini MLX base tag")
 	errOnlyGGUFSupported      = errors.New("supplied file was not in GGUF format")
 	errUnknownType            = errors.New("unknown type")
 	errNeitherFromOrFiles     = errors.New("neither 'from' or 'files' was specified")
@@ -105,8 +105,16 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		return
 	}
 	if len(r.Adapters) > 0 {
-		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": errAdaptersUnsupported.Error()})
-		return
+		fromTag := r.From != "" && r.RemoteHost == "" && len(r.Files)+len(r.List)+len(r.DraftFiles) == 0
+		peft := len(r.Adapters) == 2 && r.Adapters[manifest.AdapterConfigName] != "" && r.Adapters[manifest.AdapterWeightsName] != ""
+		if !fromTag || !peft {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": errAdaptersUnsupported.Error()})
+			return
+		}
+		if err := validateCreateFiles(r.Adapters); err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 	}
 	if _, err := create.LicenseStrings(r.License); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -239,8 +247,16 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				defer cancel()
 
 				var baseConfig model.ConfigV2
-				baseLayers, baseConfig, err = parseFromModel(ctx, fromName, fn)
+				runner := ""
+				if len(r.Adapters) > 0 {
+					runner = manifest.RunnerMLX
+				}
+				baseLayers, baseConfig, err = parseFromModel(ctx, fromName, runner, fn)
 				if err != nil {
+					if len(r.Adapters) > 0 && errors.Is(err, manifest.ErrNoCompatibleManifest) {
+						send(gin.H{"error": errAdaptersUnsupported.Error(), "status": http.StatusBadRequest})
+						return
+					}
 					send(gin.H{"error": err.Error()})
 					return
 				}
@@ -278,6 +294,15 @@ func (s *Server) CreateHandler(c *gin.Context) {
 		} else {
 			send(gin.H{"error": errNeitherFromOrFiles.Error(), "status": http.StatusBadRequest})
 			return
+		}
+
+		if len(r.Adapters) > 0 {
+			layers, err := peftLayers(baseLayers, *config, r.Adapters)
+			if err != nil {
+				send(gin.H{"error": err.Error(), "status": http.StatusBadRequest})
+				return
+			}
+			baseLayers = append(baseLayers, layers...)
 		}
 
 		if remote && len(r.DraftFiles) > 0 {
