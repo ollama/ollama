@@ -206,16 +206,21 @@ export function ModelMenu() {
 
   if (!prefs) return null;
   const thinks = levels.some((e) => e !== "off");
+  // Some only think or don't, which has no name to show by the model's.
+  const switches = levels.includes("on");
   // mark is a model's download or cloud mark, or how far it's downloaded.
   const progress = (m: Model) => {
     const p = pulls[m.name];
     if (!p || p.done) return undefined;
     return percent(p);
   };
-  // twin says a model here has the name that one in the cloud goes by.
-  const twin = (m: Model) =>
-    m.cloud &&
-    all.some((o) => !o.cloud && modelName(o.name) === modelName(m.name));
+  // which tells a model from another that goes by the same name.
+  const which = (m: Model) =>
+    all.some((o) => o !== m && modelName(o.name) === modelName(m.name))
+      ? m.cloud
+        ? "Cloud"
+        : (m.name.split(":")[1] ?? "latest")
+      : undefined;
   const mark = (m: Model) =>
     !m.cloud &&
     !m.installed &&
@@ -237,8 +242,8 @@ export function ModelMenu() {
         className={`inline-flex h-7 max-w-[280px] items-center gap-1.5 rounded-[8px] px-2.5 text-[13.5px] whitespace-nowrap text-ink transition-colors ${open ? "bg-active" : "hover:bg-hover"}`}
       >
         <span className="truncate">{modelName(prefs.model)}</span>
-        {thinks && level && level !== "off" && (
-          <span className="truncate text-muted @max-[420px]/row:in-[:has(>[aria-label=Folder])]:hidden">
+        {thinks && !switches && level && level !== "off" && (
+          <span className="shrink-0 text-muted @max-[420px]/row:in-[:has(>[aria-label=Folder])]:hidden">
             {effortName(level)}
           </span>
         )}
@@ -252,7 +257,7 @@ export function ModelMenu() {
                 key={m.name}
                 label={modelName(m.name)}
                 tag={mark(m)}
-                value={progress(m) ?? (twin(m) ? "Cloud" : undefined)}
+                value={progress(m) ?? which(m)}
                 checked={m.name === prefs.model}
                 hotkey={String(i + 1)}
                 onHover={show("")}
@@ -260,15 +265,19 @@ export function ModelMenu() {
               />
             ))}
             <Rule />
-            <Row
-              label="Effort"
-              value={effortName(level || "off")}
-              more
-              open={sub === "effort"}
-              onHover={show("effort")}
-              onClick={show("effort")}
-            />
-            <Rule />
+            {thinks && levels.length > 1 && (
+              <>
+                <Row
+                  label={switches ? "Thinking" : "Effort"}
+                  value={effortName(level || "off")}
+                  more
+                  open={sub === "effort"}
+                  onHover={show("effort")}
+                  onClick={show("effort")}
+                />
+                <Rule />
+              </>
+            )}
             <Row
               label="More models"
               more
@@ -283,7 +292,7 @@ export function ModelMenu() {
               className="flex max-w-[320px] min-w-[200px] flex-col"
             >
               {sub === "effort" &&
-                (levels.length ? levels : ["off"]).map((e) => (
+                levels.map((e) => (
                   <Row
                     key={e}
                     label={effortName(e)}
@@ -835,19 +844,21 @@ function Fill({ usage: u }: { usage: Usage }) {
         </div>
       )}
       {before > 0 &&
-        parts.map(([label, n, color]) => (
-          <Fact
-            key={label}
-            label={
-              <span className="flex items-center gap-2">
-                <span className={`size-2 rounded-[2.5px] ${color}`} />
-                {label}
-              </span>
-            }
-          >
-            {tokens(n, k)}
-          </Fact>
-        ))}
+        parts
+          .filter(([, n]) => n > 0)
+          .map(([label, n, color]) => (
+            <Fact
+              key={label}
+              label={
+                <span className="flex items-center gap-2">
+                  <span className={`size-2 rounded-[2.5px] ${color}`} />
+                  {label}
+                </span>
+              }
+            >
+              {tokens(n, k)}
+            </Fact>
+          ))}
       <p className="m-0 mt-2 text-[12px] leading-4 text-muted">
         {window
           ? `Earlier messages are summarized at ${tokens(limit, k)}.`

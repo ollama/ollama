@@ -143,7 +143,7 @@ export function Settings() {
             {app?.host.updates && (
               <Row
                 icon="arrow.down.circle"
-                label="Update by itself"
+                label="Update automatically"
                 detail={
                   o.autoUpdate
                     ? "New versions download, then wait for you to restart."
@@ -151,7 +151,7 @@ export function Settings() {
                 }
                 control={
                   <Switch
-                    label="Update by itself"
+                    label="Update automatically"
                     checked={o.autoUpdate}
                     onChange={(autoUpdate) => change({ autoUpdate })}
                   />

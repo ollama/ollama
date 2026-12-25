@@ -275,8 +275,9 @@ export function Sent({
 }
 
 // Said is a message in the transcript. Under it, while the pointer's there,
-// are when it was, and buttons to change it and to copy it. The one last changed says so there, and can be as it was. They take
-// no room, so nothing moves as they come and go.
+// are when it was, and buttons to change it and to copy it. The one last
+// changed says so there, and can be as it was. They take no room, so nothing
+// moves as they come and go.
 const Said = memo(function Said({
   block: b,
   chat,
@@ -385,6 +386,7 @@ function EditBox({ chat, block: b }: { chat: string; block: Block }) {
           field={
             <div
               ref={bubble}
+              dir="auto"
               className="raised grid max-w-[560px] min-w-24 rounded-[20px] px-[15px] py-[7px] text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-ink"
             >
               {/* The text, unseen, gives the bubble its size. */}
@@ -460,11 +462,12 @@ function EditBox({ chat, block: b }: { chat: string; block: Block }) {
 
 // UserBubble is the person's message, in a gray bubble on the right. A
 // bubble's corners are half a line's height, so one of a line is a pill.
-export function UserBubble({ children }: { children: string }) {
+function UserBubble({ children }: { children: string }) {
   const bubble = useSnug(children);
   return (
     <div
       ref={bubble}
+      dir="auto"
       className="max-w-[560px] rounded-[20px] bg-bubble px-4 py-2 text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-ink select-text"
     >
       {children}
@@ -889,7 +892,7 @@ export function shown(text: string): string {
     : lines;
 }
 
-export function reviewText(r: Review): string {
+function reviewText(r: Review): string {
   const outcome: Record<string, string> = {
     allow: "Allowed",
     deny: "Denied",
@@ -1024,7 +1027,10 @@ function Undrawn({ chat, block: b }: { chat: string; block: Block }) {
 // pictures are the icons of problems that aren't with Ollama's cloud.
 const pictures: Record<string, string> = {
   missing: "arrow.down.circle",
-  server: "exclamationmark",
+  server: "exclamationmark.triangle",
+  offline: "wifi",
+  memory: "exclamationmark.triangle",
+  stopped: "exclamationmark.triangle",
   review: "lock.shield",
 };
 
@@ -1048,6 +1054,7 @@ function ProblemCard({
   const [models] = useKept("models");
   const [went, setWent] = useState(false);
   const { kind, title, detail, link, url } = problem;
+  const other = problem.model && problem.model !== model;
   const local = models?.models.find((m) => !m.cloud && m.installed);
   const fixed = (kind === "signin" && signedIn) || (!web && !isCloud(model));
 
@@ -1069,8 +1076,7 @@ function ProblemCard({
     }
     if (fixed || went || !buttons.length)
       buttons.unshift({
-        label:
-          fixed && !web ? `Try again with ${modelName(model)}` : "Try again",
+        label: other ? `Try again with ${modelName(model)}` : "Try again",
         onClick: () => again(retry),
       });
     if (!fixed && web)

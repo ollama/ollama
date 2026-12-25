@@ -450,8 +450,9 @@ func (cs *chats) sentFiles(id, block string) ([]Attached, error) {
 
 // edit goes back to one of the person's messages, by its block, and has the
 // chat carry on from there with m in its place. With restore, the files
-// changed since are put back too.
-func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs, restore bool) (PutBack, error) {
+// changed since are put back too. With again, it's only a message whose reply
+// went wrong, sent once more, so there's no edit to undo.
+func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs, restore, again bool) (PutBack, error) {
 	m.text = strings.TrimSpace(m.text)
 	if m.text == "" && len(m.shown) == 0 {
 		return PutBack{}, errors.New("the message is empty")
@@ -501,8 +502,10 @@ func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs,
 	v.used, v.news, v.unsaved, v.past = 0, nil, true, nil
 	cs.replaced(v)
 	cs.start(v, m, p)
-	old.block = v.blocks[from].ID
-	v.past = old
+	if !again {
+		old.block = v.blocks[from].ID
+		v.past = old
+	}
 	cs.changed(v)
 	return put, nil
 }
@@ -738,6 +741,15 @@ func (cs *chats) run(ctx context.Context, v *view, t *turn, c chat, user api.Mes
 		t.failed = true
 		cs.add(v, refusal(t.blocked, t.refused))
 	}
+	if result != nil && !t.stopped && !t.failed {
+		full := result.Latest.DoneReason == "length"
+		if silent(v.blocks) {
+			t.failed = true
+			cs.add(v, unanswered(c.Model, full))
+		} else if full {
+			cs.add(v, Block{Kind: "notice", State: "done", Text: "The reply ran out of room. Ask it to go on."})
+		}
+	}
 	v.turn = nil
 	v.news, v.heard = append(v.news, v.heard...), nil
 	v.info.Status = "done"
@@ -749,7 +761,7 @@ func (cs *chats) run(ctx context.Context, v *view, t *turn, c chat, user api.Mes
 	}
 	v.info.Answer = strings.TrimSpace(t.answer.String())
 	v.info.Updated = time.Now()
-	cs.end(v, t)
+	cs.end(v)
 	cs.changed(v)
 	cs.goOn(v)
 }
@@ -1132,6 +1144,13 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		}
 		j := v.jobs[b.ID]
 		delete(v.jobs, b.ID)
+		if t.stopped && b.State == "running" {
+			// It ends with the turn, and keeps what it printed.
+			if j != nil {
+				b.Output = printed(j.output)
+			}
+			break
+		}
 		b.State = map[agent.ToolStatus]string{
 			agent.ToolStatusDone:    "done",
 			agent.ToolStatusDenied:  "denied",
@@ -1143,7 +1162,7 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		if j != nil && j.stopped {
 			b.State = "stopped"
 		}
-		b.Output, b.Patch = clip(plain(p.Content)), ""
+		b.Output, b.Patch = printed(p.Content), ""
 		if b.State == "failed" && strings.HasSuffix(p.Content, webDown) {
 			b.Output, b.Problem = "Error: "+v.refused, webProblem(v.refused)
 		}
@@ -1214,16 +1233,52 @@ func plain(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-// failure is an error block for what went wrong, in the cloud's own words
-// when it's something the person can do something about.
+// notes are what the agent tells the model about a command's output, around
+// it: where all of it is, and that it was stopped.
+var notes = regexp.MustCompile(`^\[[^\n]* (?:saved to [^\n]*|log unavailable)\]\n(?:\[read start=[^\n]*\]\n)?|\s*\[The user stopped this command\.\]$`)
+
+// printed is what a call printed, as the page shows it.
+func printed(s string) string {
+	return clip(plain(notes.ReplaceAllString(s, "")))
+}
+
+// statusLine is an HTTP status before what went wrong.
+var statusLine = regexp.MustCompile(`^[45]\d\d [A-Z][A-Za-z' -]*: `)
+
+// failure is an error block for what went wrong, in plain words when it's
+// something the person can do something about.
 func failure(text, model string) Block {
-	b := Block{Kind: "error", Text: text}
 	if p := catalog.ProblemOf(text); p != nil {
-		n := p.Notice(modelName(model))
-		b.Text = strings.TrimSpace(n.Title + ". " + n.Detail)
-		b.Problem = &Problem{Kind: p.Kind, Notice: n}
+		return problem(p.Kind, model, p.Notice(modelName(model)))
 	}
-	return b
+	return Block{Kind: "error", Text: statusLine.ReplaceAllString(text, "")}
+}
+
+func problem(kind, model string, n catalog.Notice) Block {
+	return Block{Kind: "error", Text: strings.TrimSpace(n.Title + ". " + n.Detail), Problem: &Problem{Kind: kind, Model: model, Notice: n}}
+}
+
+// silent says the model wrote nothing since the person's last message.
+func silent(blocks []Block) bool {
+	for _, b := range slices.Backward(blocks) {
+		switch {
+		case b.Kind == "user":
+			return true
+		case b.Kind == "text" && strings.TrimSpace(b.Text) != "":
+			return false
+		}
+	}
+	return true
+}
+
+// unanswered is a reply with nothing in it. full says it's because thinking
+// took all the room there was.
+func unanswered(model string, full bool) Block {
+	n := catalog.Notice{Title: modelName(model) + " didn't answer"}
+	if full {
+		n.Detail = "It ran out of room while thinking. Start a new chat, or let models remember more in Settings."
+	}
+	return problem("stopped", model, n)
 }
 
 // asker asks the person about the calls the agent wants to make, on the
@@ -1332,8 +1387,7 @@ func refusal(tool, why string) Block {
 	case "write", "edit":
 		what = "a change"
 	}
-	n := catalog.Notice{Title: "Auto review stopped " + what, Detail: cmp.Or(why, "It didn't look like something you asked for.")}
-	return Block{Kind: "error", Text: n.Title + ". " + n.Detail, Problem: &Problem{Kind: "review", Notice: n}}
+	return problem("review", "", catalog.Notice{Title: "Auto review stopped " + what, Detail: cmp.Or(why, "It didn't look like something you asked for.")})
 }
 
 func review(d *agent.ReviewDecision) *Review {

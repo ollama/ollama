@@ -24,9 +24,10 @@ export type Block = {
   model?: string;
   local?: boolean;
   // problem is set on an error the person can do something about, such
-  // as signing in: kind is signin, plan, billing, limit, team, missing
-  // or server.
+  // as signing in: kind is one of catalog.Problem's, or review, and model
+  // the one that failed.
   problem?: {
+    model?: string;
     kind: string;
     title: string;
     detail?: string;
@@ -39,10 +40,9 @@ export type Block = {
   changes?: Changes;
 };
 
-// Changes are files a reply, or a whole chat, changed
-// (app/ui/changes.go). undone says they were put back.
 // Changes are what a reply changed, or what the chat's folder has, which
-// in a Git repository (repo) is what changed since the last commit.
+// in a Git repository (repo) is what changed since the last commit
+// (ui.Changes). undone says they were put back.
 export type Changes = { files: Changed[]; undone?: boolean; repo?: boolean };
 
 export type Changed = {
@@ -121,7 +121,7 @@ export type Usage = NonNullable<Summary["context"]> & {
   tools?: number;
 };
 
-export type Transcript = {
+type Transcript = {
   chat: Summary;
   blocks: Block[];
   queued?: Queued[];
@@ -194,9 +194,7 @@ export type Model = {
 };
 
 // Efforts are how hard a model can think, and how hard it thinks unless
-// told (ui.Efforts).
-// Efforts are how hard a model can think. auto says Auto works with it
-// (ui.Efforts).
+// told. auto says Auto works with it (ui.Efforts).
 export type Efforts = { levels: string[]; default?: string; auto?: boolean };
 
 // Found is a chat where some text was said, and the line around it.

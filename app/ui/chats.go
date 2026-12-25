@@ -79,6 +79,8 @@ type Review struct {
 // link to fix it if there is one.
 type Problem struct {
 	Kind string `json:"kind"`
+	// Model is the one that failed.
+	Model string `json:"model,omitempty"`
 	catalog.Notice
 }
 
@@ -258,7 +260,12 @@ func (cs *chats) finish(v *view) {
 	v.writing = ""
 	for i := range v.blocks {
 		if b := &v.blocks[i]; (b.Kind == "tool" || b.Kind == "notice") && (b.State == "running" || b.State == "waiting") && !v.away(b.ID) {
+			// One the person stopped, with the reply, did run.
+			stopped := b.Kind == "tool" && b.State == "running" && v.info.Status == "stopped"
 			b.State = "skipped"
+			if stopped {
+				b.State = "stopped"
+			}
 			cs.emit(v, b)
 		}
 	}
@@ -275,7 +282,7 @@ func (cs *chats) finish(v *view) {
 
 // end closes a turn, and notes how it went for the list: the start of
 // the answer, that it stopped, or what went wrong. The person hears.
-func (cs *chats) end(v *view, t *turn) {
+func (cs *chats) end(v *view) {
 	cs.finish(v)
 	cs.look(v)
 	switch v.info.Status {

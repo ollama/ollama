@@ -1,5 +1,9 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
-import ReactMarkdown, { type Components, type Options } from "react-markdown";
+import ReactMarkdown, {
+  type Components,
+  type ExtraProps,
+  type Options,
+} from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -19,7 +23,22 @@ const plugins: Options["remarkPlugins"] = [
 const formulas: Options["rehypePlugins"] = [
   [rehypeKatex, { errorColor: "inherit", strict: false, maxSize: 40 }],
 ];
+// block is a part of a reply that goes the way its words do: from the right in
+// Arabic or Hebrew.
+const block =
+  (Tag: "p" | "ul" | "ol" | "blockquote" | "h1" | "h2" | "h3" | "h4") =>
+  ({ node: _, ...props }: { node?: unknown; children?: ReactNode }) => (
+    <Tag dir="auto" {...props} />
+  );
 const components: Components = {
+  p: block("p"),
+  ul: block("ul"),
+  ol: block("ol"),
+  blockquote: block("blockquote"),
+  h1: block("h1"),
+  h2: block("h2"),
+  h3: block("h3"),
+  h4: block("h4"),
   // A link says where it goes, which its words may not. One that isn't to a
   // website, or whose address was taken out, such as a javascript: one, is only
   // its words.
@@ -34,9 +53,11 @@ const components: Components = {
   img: ({ alt }) => (alt ? <span>{alt}</span> : null),
   pre: ({ children }) => <Code>{children}</Code>,
   // A table too wide for the chat scrolls by itself.
-  table: ({ children }) => (
+  table: ({ node, children }) => (
     <div className="table">
-      <table>{children}</table>
+      <table className={columns(node) > 5 ? "many" : undefined}>
+        {children}
+      </table>
     </div>
   ),
   code: ({ className, children }) => {
@@ -52,6 +73,15 @@ const components: Components = {
     );
   },
 };
+
+// columns is how many columns a table has.
+type Element = ExtraProps["node"];
+function columns(table: Element): number {
+  const first = (e: Element) =>
+    e?.children.find((c) => c.type === "element") as Element;
+  const row = first(first(table));
+  return row?.children.filter((c) => c.type === "element").length ?? 0;
+}
 
 // Code is a block of code, with a button that copies it.
 function Code({ children }: { children?: ReactNode }) {
@@ -87,7 +117,13 @@ export const Markdown = memo(function Markdown({
   const [shown, moving] = useSteady(text, live);
   return (
     <div className="md">
-      <Guard instead={<p className="whitespace-pre-wrap">{text}</p>}>
+      <Guard
+        instead={
+          <p dir="auto" className="whitespace-pre-wrap">
+            {text}
+          </p>
+        }
+      >
         <ReactMarkdown
           remarkPlugins={plugins}
           rehypePlugins={formulas}
@@ -143,7 +179,7 @@ export const begun = (text = "") => !!tidy(text.trimStart()).trim();
 // line that's only a list or heading mark, or a table's top before the
 // line under it, waits. Inside an open code block, everything is code.
 // For a reply that's done, nothing waits: what's there shows.
-export function tidy(text: string, done = false): string {
+function tidy(text: string, done = false): string {
   const fences = [...text.matchAll(/^ {0,3}(```|~~~).*/gm)];
   if (fences.length % 2) return text;
   // Only the last paragraph can be unfinished, and never code that's closed.

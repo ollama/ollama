@@ -380,13 +380,15 @@ const special: Record<string, string> = {
 };
 const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-// modelName is how a model is named: "gemma4:12b" is
-// "Gemma 4 (12B)", and "glm-5.3:cloud" is "GLM 5.3".
 // isCloud says whether a model runs in Ollama Cloud, by its name.
 export const isCloud = (name = "") => /(:cloud|-cloud)$/.test(name);
 
+// modelName is how a model is named: "gemma4:12b" is "Gemma 4 (12B)",
+// "glm-5.4:cloud" is "GLM 5.4", and "hf.co/someone/Tuned-8B-GGUF:Q4_K_M" is
+// "Tuned 8B".
 export function modelName(raw = ""): string {
-  const [base, tag = ""] = raw.replace(/(:cloud|-cloud)$/, "").split(":");
+  const [name, tag = ""] = raw.replace(/(:cloud|-cloud)$/, "").split(":");
+  const base = name.replace(/^.*\/|-gguf$/gi, "");
   let family = base
     .split("-")
     .map((t) => {
@@ -447,7 +449,7 @@ export function when(at: number): string {
   return `${name} ${shortTime(at)}`;
 }
 
-export function shortTime(at?: number | string): string {
+function shortTime(at?: number | string): string {
   if (!at) return "";
   return new Date(at).toLocaleTimeString([], {
     hour: "numeric",

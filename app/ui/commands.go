@@ -158,7 +158,7 @@ func (cs *chats) finished(v *view, block string, j *job, r ran) {
 		state, how = "failed", "failed: "+r.err.Error()
 	}
 	if b := v.block(block); b != nil {
-		b.State, b.Output = state, clip(plain(r.r.Content))
+		b.State, b.Output = state, printed(r.r.Content)
 		cs.emit(v, b)
 	}
 	note := fmt.Sprintf("The command `%s`, which ran in the background, %s.", j.command, how)

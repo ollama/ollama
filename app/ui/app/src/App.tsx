@@ -207,7 +207,8 @@ function useWindowKeys() {
         if (findOpen()) return closeFind();
         if (t.tagName === "INPUT") return;
         const { open, page } = get();
-        if (!open || page !== "chat") return;
+        if (page !== "chat") return go(-1);
+        if (!open) return;
         if (waiting()) answer(false);
         else if (open.chat.status === "working") stop(open.chat.id);
         return;
@@ -350,7 +351,7 @@ function Toolbar() {
     if (others.some((c) => c.status === "waiting")) return "bg-orange";
     return others.some((c) => unread(c, s)) ? "bg-blue" : "";
   });
-  const back = useStore((s) => s.at > 0);
+  const back = useStore((s) => s.at > 0 || s.page !== "chat");
   const forward = useStore((s) => s.at < s.trail.length - 1);
   return (
     <div data-toolbar>

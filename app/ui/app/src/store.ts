@@ -470,9 +470,11 @@ export async function refreshAccount() {
 }
 
 // Coming back to the window, what changed in the open chat's folder is
-// counted again, as something else may have changed it.
+// counted again, and the models are looked at again, as something else may
+// have changed them.
 window.addEventListener("focus", () => {
   refreshAccount();
+  refresh("models").catch(() => {});
   if (state.page === "chat" && state.open?.blocks.length)
     call("chat.look", { id: state.open.chat.id }).catch(() => {});
 });
@@ -534,7 +536,10 @@ export async function openChat(id: string, fromTrail = false) {
   }
 }
 
+// go goes back or forward. Back from Settings, Models or Apps is the chat that
+// was open.
 export function go(by: number) {
+  if (state.page !== "chat" && by < 0) return set({ page: "chat" });
   const at = state.at + by;
   if (at < 0 || at >= state.trail.length) return;
   set({ at });
@@ -665,19 +670,26 @@ export function startEditing(block: string | null) {
 }
 
 // editMessage changes a message, and the chat carries on from there.
-// With restore, the files changed since are put back. It says whether it
-// did.
+// With restore, the files changed since are put back. With again, it's as it
+// was, only to be answered again. It says whether it did.
 export async function editMessage(
   block: string,
   text: string,
   restore = false,
+  again = false,
 ): Promise<boolean> {
   const open = state.open;
   if (!open) return false;
   const id = open.chat.id;
   try {
     if (open.queued?.length) putBack(await call("chat.unqueue", { id }));
-    const r = await call<PutBack>("chat.edit", { id, block, text, restore });
+    const r = await call<PutBack>("chat.edit", {
+      id,
+      block,
+      text,
+      restore,
+      again,
+    });
     set({ editing: null, reply: null });
     leftAlone(r);
     return true;
@@ -695,7 +707,7 @@ export async function again(block: string) {
   try {
     const id = state.open!.chat.id;
     if (await call<number>("chat.since", { id, block })) startEditing(block);
-    else await editMessage(block, b.text ?? "");
+    else await editMessage(block, b.text ?? "", false, true);
   } catch (err) {
     toast(err);
   }

@@ -193,10 +193,12 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		Item string `json:"item"`
 		// Restore puts back the files changed since an edited message, and
 		// Redo changes files again that were put back.
-		Restore bool   `json:"restore"`
-		Redo    bool   `json:"redo"`
-		Folder  string `json:"folder"`
-		Path    string `json:"path"`
+		Restore bool `json:"restore"`
+		Redo    bool `json:"redo"`
+		// Again sends a message as it was, to have it answered again.
+		Again  bool   `json:"again"`
+		Folder string `json:"folder"`
+		Path   string `json:"path"`
 		// Pinned and Archived mark a chat.
 		Pinned   bool `json:"pinned"`
 		Archived bool `json:"archived"`
@@ -239,7 +241,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 	case "chat.unqueue":
 		return s.chats.takeBack(a.ID, a.Item), nil
 	case "chat.edit":
-		return s.edit(ctx, a.ID, a.Block, a.Text, a.Restore)
+		return s.edit(ctx, a.ID, a.Block, a.Text, a.Restore, a.Again)
 	case "chat.unedit":
 		return nil, s.chats.unedit(ctx, a.ID)
 	case "chat.since":
@@ -577,7 +579,7 @@ func (s *Server) folderOf(id string) string {
 
 // edit changes a message, with the files it came with, and has the chat
 // carry on from there.
-func (s *Server) edit(ctx context.Context, id, block, text string, restore bool) (PutBack, error) {
+func (s *Server) edit(ctx context.Context, id, block, text string, restore, again bool) (PutBack, error) {
 	p := s.prefs(ctx)
 	if _, err := s.open(id); err != nil {
 		return PutBack{}, err
@@ -594,7 +596,7 @@ func (s *Server) edit(ctx context.Context, id, block, text string, restore bool)
 	if p.Agent {
 		m.skill = skillIn(s.folderOf(id), text)
 	}
-	return s.chats.edit(ctx, id, block, m, p, restore)
+	return s.chats.edit(ctx, id, block, m, p, restore, again)
 }
 
 // State is what the page needs besides the chats: who the person is, the

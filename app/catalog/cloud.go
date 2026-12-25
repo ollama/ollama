@@ -15,9 +15,11 @@ const (
 
 // Problem is why a request was turned down, when the person can do
 // something about it: sign in, wait for a limit or upgrade, or sort out
-// billing for Ollama's cloud, or here, download the model or start Ollama.
+// billing for Ollama's cloud, or here, download the model, start Ollama, get
+// back online, or choose a smaller model.
 type Problem struct {
-	// Kind is signin, limit, plan, billing, team, missing or server.
+	// Kind is signin, limit, plan, billing, team, missing, server, offline,
+	// memory or stopped.
 	Kind string `json:"kind"`
 	// Reason is the limit reached: session, weekly, monthly, team, or max, the
 	// most the person lets credits be bought for in a month.
@@ -58,6 +60,12 @@ func ProblemOf(message string) *Problem {
 		return &Problem{Kind: "missing"}
 	case strings.Contains(m, "connection refused"), strings.Contains(m, "actively refused"):
 		return &Problem{Kind: "server"}
+	case strings.Contains(m, "no such host"), strings.Contains(m, "network is unreachable"), strings.Contains(m, "no route to host"):
+		return &Problem{Kind: "offline"}
+	case strings.Contains(m, "out of memory"), strings.Contains(m, "out-of-memory"), strings.Contains(m, "insufficient memory"), strings.Contains(m, "more system memory"):
+		return &Problem{Kind: "memory"}
+	case strings.Contains(m, "unexpectedly stopped"), strings.Contains(m, "unexpected eof"):
+		return &Problem{Kind: "stopped"}
 	}
 	return nil
 }
@@ -84,6 +92,12 @@ func (p Problem) Notice(name string) Notice {
 		return Notice{Title: "Couldn't find " + name, Detail: "Choose another model below, or download it from More models."}
 	case "server":
 		return Notice{Title: "Ollama isn't running", Detail: "It may still be starting. Try again in a moment."}
+	case "offline":
+		return Notice{Title: "Couldn't reach Ollama's cloud", Detail: "Check your internet connection, then try again."}
+	case "memory":
+		return Notice{Title: name + " ran out of memory", Detail: "Close other apps, or choose a smaller model."}
+	case "stopped":
+		return Notice{Title: name + " stopped unexpectedly", Detail: "Try again. If it keeps happening, choose another model."}
 	case "billing":
 		return Notice{Title: "Your Ollama payment needs attention", Detail: "Update your payment method to keep using cloud models.", Link: "Update billing", URL: BillingURL}
 	}
@@ -104,13 +118,4 @@ func (p Problem) Notice(name string) Notice {
 		n.Link, n.URL = "Add usage credits", CreditsURL
 	}
 	return n
-}
-
-// PlanName names a plan for people, such as "Pro".
-func PlanName(plan string) string {
-	plan = strings.TrimSpace(plan)
-	if plan == "" {
-		return "Free"
-	}
-	return strings.ToUpper(plan[:1]) + strings.ToLower(plan[1:])
 }

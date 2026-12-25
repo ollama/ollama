@@ -9,6 +9,7 @@ import {
 } from "react";
 import { windows } from "./bridge";
 import { ChatMenu, RenameBox } from "./ChatTitle";
+import { focusComposer } from "./Composer";
 import { named } from "./Keys";
 import { Layer, Panel, Row as Item, Rule } from "./Menu";
 import { useStretch } from "./motion";
@@ -209,7 +210,7 @@ function Account({ active }: { active: boolean }) {
   const menu = useRef<HTMLDivElement>(null);
   usePlace(menu, () => button.current, "above start", open);
   const signedIn = account?.signedIn ?? true;
-  const name = user?.firstName || user?.name || account?.name;
+  const name = account?.signedIn ? account.name : user?.firstName || user?.name;
   const plan = account?.signedIn ? account.plan : "";
   const go = (page: "settings" | "models" | "apps") => () => {
     setOpen(false);
@@ -344,7 +345,10 @@ function Search({ query }: { query: string | null }) {
             onFocus={() => !on && setSearch("")}
             onBlur={() => !query?.trim() && on && setSearch(null)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setSearch(null);
+              if (e.key === "Escape") {
+                setSearch(null);
+                focusComposer();
+              }
               const [first] = listed();
               if (e.key === "Enter" && first) pick(first);
             }}

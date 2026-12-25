@@ -30,7 +30,8 @@ import (
 // Saying hello.", or "None." before anyone has said "again". With command
 // set, asked to "run it", it first asks to run the command, then says hello.
 // Asked to "read" files, it first asks to read them all at once, and asked to
-// "write" a file, to write what follows its name in it.
+// "write" a file, to write what follows its name in it. Told to "say nothing", it
+// does, and told to "stop short", it runs out of room.
 type model struct {
 	mu       sync.Mutex
 	requests []string
@@ -105,6 +106,14 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		data, _ := json.Marshal(calls)
 		fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":%s},"done":true,"done_reason":"stop"}`+"\n", data)
+		return
+	}
+	switch last := req.Messages[len(req.Messages)-1].Content; {
+	case strings.Contains(last, "say nothing"):
+		fmt.Fprintln(w, `{"model":"fake","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}`)
+		return
+	case strings.Contains(last, "stop short"):
+		fmt.Fprintln(w, `{"model":"fake","message":{"role":"assistant","content":"And then"},"done":true,"done_reason":"length"}`)
 		return
 	}
 	fmt.Fprintln(w, `{"model":"fake","message":{"role":"assistant","content":"Hello from the model."},"done":false}`)
@@ -291,6 +300,33 @@ func TestChatRoundTrip(t *testing.T) {
 	handle[any](t, s, "chat.delete", map[string]string{"id": chat.ID})
 	if list := handle[[]Summary](t, s, "chat.list", nil); len(list) != 0 {
 		t.Errorf("after deleting, list = %+v", list)
+	}
+}
+
+// TestUnfinished checks a reply with nothing in it, or that stopped for want of
+// room, says so, and that asking for it again isn't an edit to undo.
+func TestUnfinished(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	id := handle[Summary](t, s, "chat.new", nil).ID
+	ended := func(b Block) bool { return b.Kind == "end" }
+
+	handle[any](t, s, "chat.send", map[string]any{"id": id, "text": "say nothing"})
+	waitFor(t, s, id, ended)
+	snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": id})
+	if b := snap.Blocks[1]; blockKinds(snap.Blocks) != "user error end" || b.Problem == nil || b.Problem.Title != "Fake didn't answer" {
+		t.Fatalf("a reply with nothing in it is %+v", snap.Blocks)
+	}
+	handle[PutBack](t, s, "chat.edit", map[string]any{"id": id, "block": snap.Blocks[0].ID, "text": "stop short", "again": true})
+	snap = waitDone(t, s, id)
+	if snap.Chat.Edited != "" {
+		t.Error("asked for again, a message counts as edited")
+	}
+	if b := snap.Blocks[len(snap.Blocks)-2]; b.Kind != "notice" || !strings.Contains(b.Text, "ran out of room") {
+		t.Errorf("a reply that ran out of room ends with %+v", snap.Blocks)
 	}
 }
 
@@ -590,7 +626,7 @@ func TestOldAppChats(t *testing.T) {
 		}
 	}
 	s.history.flush()
-	kept, err := s.Store.ChatWithOptions("old", true)
+	kept, err := s.Store.Chat("old")
 	if err != nil {
 		t.Fatal(err)
 	}

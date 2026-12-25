@@ -636,7 +636,7 @@ export function fake(emit: (e: Event) => void) {
       c.blocks = c.blocks.slice(0, at);
       event({ type: "chat.replaced", id: a.id, blocks: c.blocks });
       void stream(c, a.text, files);
-      const edited = c.blocks[at].id;
+      const edited = a.again ? undefined : c.blocks[at].id;
       c.chat = { ...c.chat, edited, changed: a.restore ? 0 : c.chat.changed };
       event({ type: "chat.changed", chat: c.chat });
       return { files: a.restore ? 2 : 0 };

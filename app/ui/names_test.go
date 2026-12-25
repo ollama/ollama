@@ -30,6 +30,20 @@ func TestInstructions(t *testing.T) {
 	}
 }
 
+func TestModelName(t *testing.T) {
+	for raw, want := range map[string]string{
+		"gemma4:12b":           "Gemma 4 (12B)",
+		"glm-5.4:cloud":        "GLM 5.4",
+		"gemma4:31b-cloud":     "Gemma 4 (31B)",
+		"someone/tuned:latest": "Tuned",
+		"hf.co/someone/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M": "Meta Llama 3.1 8B Instruct",
+	} {
+		if got := modelName(raw); got != want {
+			t.Errorf("modelName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
 // TestSentenceCase checks a model's Title Case title is written as the
 // app's titles are, keeping names.
 func TestSentenceCase(t *testing.T) {

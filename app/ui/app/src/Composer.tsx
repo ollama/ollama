@@ -22,6 +22,7 @@ import {
   blank,
   changeLast,
   discard,
+  get,
   pull as startPull,
   send,
   stop,
@@ -272,6 +273,7 @@ export function Composer({
             <textarea
               ref={box}
               id="composer"
+              dir="auto"
               rows={1}
               value={text}
               placeholder={
@@ -367,20 +369,33 @@ const maxFiles = 10;
 const maxData = 20 << 20;
 
 // readable says a file pasted or dropped is one Ollama can read without its
-// path: an image, a PDF or text.
-const readable = (f: File) =>
-  /^(image\/|text\/)/.test(f.type) ||
-  ["application/pdf", "application/json"].includes(f.type);
+// path: an image, a PDF or text. What kind it's said to be isn't enough: code
+// is often of none.
+async function readable(f: File): Promise<boolean> {
+  if (/^image\/|^application\/pdf$/.test(f.type)) return true;
+  try {
+    const bytes = await f.arrayBuffer();
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return !!text && !text.includes("\0");
+  } catch {
+    return false;
+  }
+}
 
 // dropped reads the images, PDFs and text files pasted or dropped, to send
-// as data. Other files have no path here, so they're added with +.
+// as data. Other files have no path here, so for agent mode to work on them,
+// they're added with +.
 async function dropped(list: File[]): Promise<Outgoing[]> {
-  const files = list.filter((f) => readable(f) && f.size <= maxData);
-  if (files.length < list.length)
+  const small = list.filter((f) => f.size <= maxData);
+  const can = await Promise.all(small.map(readable));
+  const files = small.filter((_, i) => can[i]);
+  const not = small.find((_, i) => !can[i]);
+  if (small.length < list.length) toast("Files can be up to 20 MB.");
+  else if (not)
     toast(
-      list.some((f) => f.size > maxData)
-        ? "Files can be up to 20 MB."
-        : "Add files other than images, PDFs and text with +.",
+      agentMode(get())
+        ? `Add ${not.name} with + instead.`
+        : `${not.name} isn't a photo, PDF or text file.`,
     );
   return Promise.all(
     files.map(

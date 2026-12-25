@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode, type Ref } from "react";
+import { useEffect, useRef, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { Drawn } from "./icons";
 import { Icon } from "./ui";
@@ -7,7 +7,8 @@ import { Icon } from "./ui";
 // shadow, compact rows with an icon and the label, and at the end a value,
 // a key, a check, or a chevron to a submenu. They float over the window by
 // what opened them (usePlace puts them there), over a backdrop that closes them,
-// as do Escape and choosing a row. They open from what opened them, quickly,
+// as do Escape, a hotkey for something else and choosing a row. The up and down
+// arrows go through the rows. They open from what opened them, quickly,
 // and don't move once open. One that scrolls has no scroll bar, which would
 // push its rows over.
 
@@ -24,17 +25,49 @@ export function Layer({
   onClose(): void;
   children: ReactNode;
 }) {
+  const layer = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const esc = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+    const close = (e: KeyboardEvent) => {
+      // The window has done what a hotkey does by now (useWindowKeys).
+      const hotkey = e.defaultPrevented && (e.metaKey || e.ctrlKey);
+      if (e.key !== "Escape" && !hotkey) return;
       e.preventDefault();
       onClose();
     };
-    window.addEventListener("keydown", esc);
-    return () => window.removeEventListener("keydown", esc);
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
   }, [onClose]);
+  useEffect(() => {
+    const was = document.activeElement as HTMLElement | null;
+    const arrows = (e: KeyboardEvent) => {
+      const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+      if (!by || e.metaKey || e.ctrlKey || e.altKey) return;
+      // A search in a menu goes through what it found by itself.
+      const at = document.activeElement;
+      if (layer.current!.contains(at) && at?.matches("input, textarea")) return;
+      const menu = [...layer.current!.querySelectorAll("[role=menu]")].pop();
+      const rows = [
+        ...(menu?.querySelectorAll<HTMLElement>(
+          "[role=menuitem]:not([disabled])",
+        ) ?? []),
+      ];
+      if (!rows.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const i = rows.indexOf(at as HTMLElement);
+      const next = i < 0 ? (by > 0 ? 0 : -1) : (i + by) % rows.length;
+      rows.at(next)!.focus();
+    };
+    window.addEventListener("keydown", arrows, true);
+    return () => {
+      window.removeEventListener("keydown", arrows, true);
+      // The cursor goes back where it was, unless it's somewhere new.
+      if (document.activeElement === document.body)
+        was?.focus({ preventScroll: true });
+    };
+  }, []);
   return createPortal(
-    <div data-layer className="fixed inset-0 z-[60]">
+    <div ref={layer} data-layer className="fixed inset-0 z-[60]">
       <div
         className="absolute inset-0"
         onClick={onClose}
@@ -131,7 +164,7 @@ export function Row({
   // children go at the end, such as a switch.
   children?: ReactNode;
 }) {
-  const look = `flex w-full items-center gap-2.5 rounded-[10px] py-1 pr-2.5 ${icon ? "pl-2" : "pl-2.5"} text-left text-[14px] leading-5 whitespace-nowrap ${danger ? "text-red" : "text-ink"} ${(onClick || href) && selected === undefined ? "hover:bg-hover dark:hover:bg-active" : ""} ${open || selected ? "bg-hover dark:bg-active" : ""}`;
+  const look = `flex w-full items-center gap-2.5 rounded-[10px] py-1 pr-2.5 ${icon ? "pl-2" : "pl-2.5"} text-left text-[14px] leading-5 whitespace-nowrap !outline-none focus-visible:bg-hover dark:focus-visible:bg-active ${danger ? "text-red" : "text-ink"} ${(onClick || href) && selected === undefined ? "hover:bg-hover dark:hover:bg-active" : ""} ${open || selected ? "bg-hover dark:bg-active" : ""}`;
   const inner = (
     <>
       {icon && <Drawn name={icon} />}
