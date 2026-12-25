@@ -678,6 +678,41 @@ func TestFromMessagesRequest_ThinkingAdaptiveUsesOutputConfigEffort(t *testing.T
 	}
 }
 
+func TestFromMessagesRequest_WithOutputConfigFormat(t *testing.T) {
+	const schema = `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}`
+	const format = `"format":{"type":"json_schema","schema":` + schema + `}`
+
+	tests := []struct {
+		name  string
+		extra string
+		want  string
+	}{
+		{"schema", `,"output_config":{` + format + `}`, schema},
+		{"schema with effort", `,"output_config":{"effort":"high",` + format + `}`, schema},
+		{"effort only", `,"output_config":{"effort":"high"}`, ""},
+		{"unknown type", `,"output_config":{"format":{"type":"text"}}`, ""},
+		{"with tools", `,"tools":[{"name":"get_weather","input_schema":{"type":"object"}}],"output_config":{` + format + `}`, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req MessagesRequest
+			body := `{"model":"test-model","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}]` + tt.extra + `}`
+			if err := json.Unmarshal([]byte(body), &req); err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := FromMessagesRequest(req)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := string(result.Format); got != tt.want {
+				t.Errorf("format = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFromMessagesRequest_WithTools(t *testing.T) {
 	req := MessagesRequest{
 		Model:     "test-model",

@@ -2226,11 +2226,22 @@ components:
               description: Accepted for compatibility. The local server does not enforce this budget.
         output_config:
           type: object
-          description: "Set the model's reasoning effort through `effort`."
+          description: "Set the model's reasoning effort through `effort` and constrain the response to a JSON schema through `format`."
           properties:
             effort:
               type: string
               description: "Model-defined reasoning level. The local server can also recognize legacy effort names for models without level metadata."
+            format:
+              type: object
+              description: "JSON schema that the response text must match. The local server ignores it when the request includes `tools`."
+              required: [type, schema]
+              properties:
+                type:
+                  type: string
+                  enum: [json_schema]
+                schema:
+                  type: object
+                  description: JSON Schema for the response
     AnthropicMessageInputBlock:
       type: object
       required: [type]

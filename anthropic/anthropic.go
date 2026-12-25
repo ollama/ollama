@@ -125,7 +125,14 @@ type MessagesRequest struct {
 }
 
 type OutputConfig struct {
-	Effort string `json:"effort,omitempty"`
+	Effort string        `json:"effort,omitempty"`
+	Format *OutputFormat `json:"format,omitempty"`
+}
+
+// OutputFormat constrains the response text to a JSON schema
+type OutputFormat struct {
+	Type   string          `json:"type"` // "json_schema"
+	Schema json.RawMessage `json:"schema,omitempty"`
 }
 
 // MessageParam represents a message in the request
@@ -479,6 +486,13 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 		}
 	}
 
+	// A format constrains the whole response, which would prevent the model from
+	// calling tools, so it only applies to requests without tools.
+	var format json.RawMessage
+	if r.OutputConfig != nil && r.OutputConfig.Format != nil && r.OutputConfig.Format.Type == "json_schema" && len(tools) == 0 {
+		format = r.OutputConfig.Format.Schema
+	}
+
 	stream := r.Stream
 	convertedRequest := &api.ChatRequest{
 		Model:    r.Model,
@@ -486,6 +500,7 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 		Options:  options,
 		Stream:   &stream,
 		Tools:    tools,
+		Format:   format,
 		Think:    think,
 		// Keep the entire prompt and stop generation when the context fills.
 		Truncate: new(false),
