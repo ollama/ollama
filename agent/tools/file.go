@@ -241,7 +241,7 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 		return false
 	}
 	defer root.Close()
-	if containsHome(root.Name()) || sensitivePath(filepath.Join(root.Name(), rel)) {
+	if mayContainHome(root.Name()) || sensitivePath(filepath.Join(root.Name(), rel)) {
 		return false
 	}
 
@@ -268,17 +268,17 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 	return true
 }
 
-func containsHome(dir string) bool {
+func mayContainHome(dir string) bool {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return false
+		return true
 	}
 	info, err := os.Stat(dir)
 	if err != nil {
-		return false
+		return true
 	}
 	if home, err = canonicalPath(home); err != nil {
-		return false
+		return true
 	}
 	for {
 		if parent, err := os.Stat(home); err == nil && os.SameFile(info, parent) {

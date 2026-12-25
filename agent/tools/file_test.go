@@ -677,6 +677,11 @@ func TestHomeFolderIsNotAProject(t *testing.T) {
 			t.Errorf("project edit in %s = %t, want %t", dir, got, want)
 		}
 	}
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	if (&Write{}).IsProjectEdit(map[string]any{"path": "note.txt"}, project) {
+		t.Error("allowed an edit with an unknown home folder")
+	}
 }
 
 func TestReadDefaultsToEntireFile(t *testing.T) {
