@@ -392,7 +392,7 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 }
 
 // Ask before loading project-provided commands or descriptions. Without an
-// explicit answer, only personal skills are available.
+// explicit answer, only Full loads them.
 func (t *taskSession) loadSkills(ctx context.Context, human agent.ApprovalPrompter) error {
 	if t.skills != nil || !t.enabled() || t.homePending {
 		return nil
@@ -423,6 +423,9 @@ func (t *taskSession) loadSkills(ctx context.Context, human agent.ApprovalPrompt
 func (t *taskSession) trustProjectSkills(ctx context.Context, human agent.ApprovalPrompter) (bool, error) {
 	if t.trustSkills != nil {
 		return *t.trustSkills, nil
+	}
+	if t.approvals.Mode() == agent.ApprovalModeFull {
+		return true, nil
 	}
 	if human == nil {
 		return false, nil

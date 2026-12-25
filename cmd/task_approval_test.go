@@ -112,9 +112,11 @@ func TestProjectSkillTrust(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	mode := "ask"
 	check := func(dir string, human agent.ApprovalPrompter, want string) {
 		t.Helper()
 		s := taskSession{dir: dir, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+		s.setMode(mode)
 		for range 2 {
 			s.skills = nil
 			if err := s.loadSkills(t.Context(), human); err != nil {
@@ -136,6 +138,9 @@ func TestProjectSkillTrust(t *testing.T) {
 	check(project, nil, "Personal review")
 	human.decision = agent.DenyAndContinue
 	check(project, human, "Personal review")
+	mode = "full"
+	check(project, human, "Project review")
+	check(project, nil, "Project review")
 	if len(human.requests) != 2 || !human.requests[0].ProjectSkillTrust || !human.requests[1].ProjectSkillTrust {
 		t.Fatalf("expected one prompt per session with project skills, got %+v", human.requests)
 	}
