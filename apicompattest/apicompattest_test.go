@@ -193,6 +193,17 @@ func chatChunk(delta m, finish any) m {
 	return m{"id": "chatcmpl_1", "object": "chat.completion.chunk", "created": 1, "choices": []any{m{"index": 0, "delta": delta, "finish_reason": finish}}}
 }
 
+func TestChatStreamJoinedChunks(t *testing.T) {
+	s := New("empty", Stop)
+	chunk := string(sse("", chatChunk(m{}, "stop")))
+	// A missing blank line puts both JSON objects in the same SSE event.
+	body := strings.TrimSuffix(chunk, "\n") + chunk + "data: [DONE]\n\n"
+	err := ChatCompletions.Check(s, true, stream([]byte(body)))
+	if err == nil || !strings.Contains(err.Error(), "chunk 0: trailing data") {
+		t.Errorf("joined chunks not reported, got: %v", err)
+	}
+}
+
 func TestChatStreamToolCallIndexes(t *testing.T) {
 	s := New("two_tools", Stop, ToolCall, ToolCall)
 	toolCall := func(index int, id, name, args string) m {
