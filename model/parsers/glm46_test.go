@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"encoding/xml"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -533,6 +534,14 @@ func TestGLM46ParserRejectsIncompleteToolCallOnDone(t *testing.T) {
 <arg_value>partial`,
 		},
 		{
+			name: "argument value cut off after a quoted tool call end",
+			input: `<tool_call>write
+<arg_key>path</arg_key>
+<arg_value>out.txt</arg_value>
+<arg_key>content</arg_key>
+<arg_value>Wrap each call in <tool_call> and </tool_call>; part`,
+		},
+		{
 			name: "undeclared tool",
 			input: `<tool_call>shell
 <arg_key>command</arg_key>
@@ -561,6 +570,96 @@ func TestGLM46ParserRejectsIncompleteToolCallOnDone(t *testing.T) {
 				t.Fatalf("content=%q thinking=%q calls=%v, want no output", content, thinking, calls)
 			}
 		})
+	}
+}
+
+func TestGLM46ParserToolCallEnd(t *testing.T) {
+	write := func(content string) string {
+		return "<tool_call>write\n<arg_key>path</arg_key>\n<arg_value>out.txt</arg_value>\n<arg_key>content</arg_key>\n<arg_value>" + content + "</arg_value>\n</tool_call>"
+	}
+	const grep = "<tool_call>grep\n<arg_key>pattern</arg_key>\n<arg_value>needle</arg_value>\n<arg_key>path</arg_key>\n<arg_value>.</arg_value>\n</tool_call>"
+
+	writeCall := func(content string) api.ToolCall {
+		return api.ToolCall{Function: api.ToolCallFunction{Name: "write", Arguments: testArgs(map[string]any{"path": "out.txt", "content": content})}}
+	}
+	grepCall := api.ToolCall{Function: api.ToolCallFunction{Name: "grep", Arguments: testArgs(map[string]any{"pattern": "needle", "path": "."})}}
+
+	tests := []struct {
+		name        string
+		input       string
+		wantCalls   []api.ToolCall
+		wantContent string
+	}{
+		{
+			name:      "tool call tags in a value",
+			input:     write("Wrap each call in <tool_call> and </tool_call>."),
+			wantCalls: []api.ToolCall{writeCall("Wrap each call in <tool_call> and </tool_call>.")},
+		},
+		{
+			name:      "whole tool call in a value",
+			input:     write("Example:\n" + grep + "\nEnd."),
+			wantCalls: []api.ToolCall{writeCall("Example:\n" + grep + "\nEnd.")},
+		},
+		{
+			name:      "opening argument tags in a value",
+			input:     write("Keys go in <arg_key> and values in <arg_value>."),
+			wantCalls: []api.ToolCall{writeCall("Keys go in <arg_key> and values in <arg_value>.")},
+		},
+		{
+			name:        "calls and content after a value with a tool call end",
+			input:       write("a </tool_call> b") + "\n" + grep + "Done.",
+			wantCalls:   []api.ToolCall{writeCall("a </tool_call> b"), grepCall},
+			wantContent: "Done.",
+		},
+		{
+			name:      "unclosed value before another call",
+			input:     strings.Replace(write("text"), "text</arg_value>", "text", 1) + "\n" + grep,
+			wantCalls: []api.ToolCall{writeCall("text"), grepCall},
+		},
+		{
+			name:      "unclosed value in the last call",
+			input:     grep + "\n" + strings.Replace(write("text"), "text</arg_value>", "text", 1),
+			wantCalls: []api.ToolCall{grepCall, writeCall("text")},
+		},
+		{
+			name:        "unclosed value before content",
+			input:       strings.Replace(write("text"), "text</arg_value>", "text", 1) + "Done.",
+			wantCalls:   []api.ToolCall{writeCall("text")},
+			wantContent: "Done.",
+		},
+	}
+
+	for _, tt := range tests {
+		for _, chunks := range [][]string{{tt.input}, strings.Split(tt.input, "")} {
+			t.Run(fmt.Sprintf("%s in %d chunks", tt.name, len(chunks)), func(t *testing.T) {
+				parser := GLM46Parser{}
+				parser.Init(glm46FinalizationTestTools(), nil, nil)
+
+				var content strings.Builder
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					gotContent, _, got, err := parser.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					content.WriteString(gotContent)
+					calls = append(calls, got...)
+				}
+
+				if content.String() != tt.wantContent {
+					t.Errorf("content=%q, want %q", content.String(), tt.wantContent)
+				}
+				if len(calls) != len(tt.wantCalls) {
+					t.Fatalf("got %d tool calls, want %d: %v", len(calls), len(tt.wantCalls), calls)
+				}
+				for i, want := range tt.wantCalls {
+					want.Function.Index = i
+					if !toolCallEqual(calls[i], want) {
+						t.Errorf("call %d = %v, want %v", i, calls[i], want)
+					}
+				}
+			})
+		}
 	}
 }
 
