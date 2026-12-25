@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ollama/ollama/envconfig"
 )
 
 type codexAppRequestCursor struct {
@@ -79,11 +81,11 @@ func codexAppRegularProfileRequestCount() uint64 {
 }
 
 func codexAppRegularProfileSessionStartPath() (string, error) {
-	home, err := os.UserHomeDir()
+	home, err := envconfig.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".ollama", "launch", "chatgpt-session-start"), nil
+	return filepath.Join(home, "launch", "chatgpt-session-start"), nil
 }
 
 func codexAppRegularProfileRoutingModels(configPath string) map[string]struct{} {

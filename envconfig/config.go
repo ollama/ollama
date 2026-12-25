@@ -108,19 +108,49 @@ func AllowedOrigins() (origins []string) {
 	return origins
 }
 
-// Models returns the path to the models directory. Models directory can be configured via the OLLAMA_MODELS environment variable.
-// Default is $HOME/.ollama/models
-func Models() string {
-	if s := Var("OLLAMA_MODELS"); s != "" {
-		return s
-	}
-
-	home, err := os.UserHomeDir()
+// Home returns the path to the Ollama home directory. Home can be configured via the OLLAMA_HOME environment variable.
+// Default is $HOME/.ollama
+func Home() string {
+	dir, err := HomeDir()
 	if err != nil {
 		panic(err)
 	}
+	return dir
+}
 
-	return filepath.Join(home, ".ollama", "models")
+// HomeDir is Home with an error return for callers that can report or recover
+// when the operating system cannot resolve the user's home directory.
+func HomeDir() (string, error) {
+	if dir := Var("OLLAMA_HOME"); dir != "" {
+		return dir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".ollama"), nil
+}
+
+// Models returns the path to the models directory. Models directory can be configured via the OLLAMA_MODELS environment variable.
+// Default is $OLLAMA_HOME/models
+func Models() string {
+	dir, err := ModelsDir()
+	if err != nil {
+		panic(err)
+	}
+	return dir
+}
+
+// ModelsDir is Models with an error return for callers that can recover.
+func ModelsDir() (string, error) {
+	if dir := Var("OLLAMA_MODELS"); dir != "" {
+		return dir, nil
+	}
+	home, err := HomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "models"), nil
 }
 
 // KeepAlive returns the duration that models stay loaded in memory. KeepAlive can be configured via the OLLAMA_KEEP_ALIVE environment variable.
@@ -319,6 +349,7 @@ type EnvVar struct {
 }
 
 func AsMap() map[string]EnvVar {
+	home, _ := HomeDir()
 	ret := map[string]EnvVar{
 		"OLLAMA_DEBUG":                {"OLLAMA_DEBUG", LogLevel(), "Show additional debug information (e.g. OLLAMA_DEBUG=1)"},
 		"OLLAMA_DEBUG_LOG_REQUESTS":   {"OLLAMA_DEBUG_LOG_REQUESTS", DebugLogRequests(), "Log inference request bodies and replay curl commands to a temp directory"},
@@ -333,6 +364,7 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_IGPU_ENABLE":          {"OLLAMA_IGPU_ENABLE", String("OLLAMA_IGPU_ENABLE")(), "Enable integrated GPUs"},
 		"LLAMA_ARG_FIT":               {"LLAMA_ARG_FIT", String("LLAMA_ARG_FIT")(), "Enable llama.cpp automatic fit of unset memory options (default \"on\")"},
 		"LLAMA_ARG_FIT_TARGET":        {"LLAMA_ARG_FIT_TARGET", String("LLAMA_ARG_FIT_TARGET")(), "Target free VRAM margin per device for llama.cpp fit (MiB)"},
+		"OLLAMA_HOME":                 {"OLLAMA_HOME", home, "The path to the Ollama home directory (default \"~/.ollama\")"},
 		"OLLAMA_HOST":                 {"OLLAMA_HOST", Host(), "IP Address for the ollama server (default 127.0.0.1:11434)"},
 		"OLLAMA_KEEP_ALIVE":           {"OLLAMA_KEEP_ALIVE", KeepAlive(), "The duration that models stay loaded in memory (default \"5m\")"},
 		"OLLAMA_LLM_LIBRARY":          {"OLLAMA_LLM_LIBRARY", LLMLibrary(), "Set LLM library to bypass autodetection"},
@@ -411,10 +443,8 @@ func loadServerConfig() {
 	serverCfgMu.RUnlock()
 
 	cfg := serverConfigData{}
-	home, err := os.UserHomeDir()
-	if err == nil {
-		path := filepath.Join(home, ".ollama", "server.json")
-		data, err := os.ReadFile(path)
+	if dir, err := HomeDir(); err == nil {
+		data, err := os.ReadFile(filepath.Join(dir, "server.json"))
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				slog.Debug("envconfig: could not read server config", "error", err)

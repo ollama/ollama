@@ -211,11 +211,11 @@ func findMuse() (string, error) {
 // museConfigHome is the XDG_CONFIG_HOME handed to muse at launch. Muse reads
 // settings.json from $XDG_CONFIG_HOME/muse, so the file sits one level deeper.
 func museConfigHome() (string, error) {
-	home, err := os.UserHomeDir()
+	home, err := envconfig.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".ollama", "launch", "muse-config"), nil
+	return filepath.Join(home, "launch", "muse-config"), nil
 }
 
 func museSettingsPath() (string, error) {

@@ -23,12 +23,17 @@ func newCodexDesktopProxy() (http.Handler, error) {
 		home = os.TempDir()
 	}
 
+	ollamaHome, err := envconfig.HomeDir()
+	if err != nil {
+		ollamaHome = filepath.Join(home, ".ollama")
+	}
+
 	return proxy.NewCodexDesktop(proxy.CodexDesktopConfig{
 		OllamaURL:          envconfig.ConnectableHost().String(),
 		ChatGPTURL:         codexDesktopChatGPTURL,
 		OpenAIURL:          codexDesktopOpenAIURL,
 		RoutingCatalogPath: filepath.Join(home, ".codex", proxy.CodexDesktopRoutingCatalogFilename),
-		ActivityLogPath:    filepath.Join(home, ".ollama", "logs", codexDesktopLogFilename),
+		ActivityLogPath:    filepath.Join(ollamaHome, "logs", codexDesktopLogFilename),
 		Logger:             slog.Default(),
 	})
 }
