@@ -206,6 +206,10 @@ func expandPaths(path, relativeDir string) ([]string, error) {
 func fileDigestMapForPaths(paths []string) (map[string]string, error) {
 	files := make(map[string]string)
 	for _, path := range paths {
+		// Windows rejects unmatched wildcards before Stat can report a missing file.
+		if runtime.GOOS == "windows" && strings.ContainsAny(strings.TrimPrefix(path, filepath.VolumeName(path)), "*?") {
+			return nil, &os.PathError{Op: "glob", Path: path, Err: os.ErrNotExist}
+		}
 		digests, err := fileDigestMap(path)
 		if err != nil {
 			return nil, err

@@ -13,4 +13,5 @@ llama/build-info.cpp linguist-generated
 
 * text=auto
 *.go text eol=lf
-model/renderers/testdata/inkling2_chat_template.jinja text eol=lf
+model/renderers/testdata/*.jinja text eol=lf
+model/renderers/testdata/*.jinja2 text eol=lf

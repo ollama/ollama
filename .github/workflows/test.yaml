@@ -487,7 +487,8 @@ jobs:
         if: always() && runner.os != 'macOS'
         # Smoke-run each benchmark once to catch panics and bit rot; this does
         # not assert timings. -benchtime without -bench is inert.
-        run: go test -count=1 -bench=. -benchtime=1x ./...
+        # PowerShell splits an unquoted -bench=. into -bench= and the root package.
+        run: go test ./... -count=1 '-bench=.' -benchtime=1x
 
       - name: Build CLI for terminal tests
         id: chat

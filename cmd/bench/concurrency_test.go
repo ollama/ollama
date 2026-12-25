@@ -201,8 +201,9 @@ func TestRunChatRequestsElapsedUsesLatestMeasuredFinish(t *testing.T) {
 
 func TestRunChatRequestsBoundedClosedLoop(t *testing.T) {
 	for _, concurrency := range []int{1, 2, 3, 4} {
-		t.Run(fmt.Sprintf("C%d", concurrency), func(t *testing.T) {
+		check := func(t *testing.T) {
 			const total = 9
+			const latency = 10 * time.Millisecond
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			entered := make(chan int, total)
@@ -227,6 +228,7 @@ func TestRunChatRequestsBoundedClosedLoop(t *testing.T) {
 					entered <- request
 					select {
 					case <-release[request]:
+						time.Sleep(latency)
 					case <-ctx.Done():
 						return chatSample{Err: ctx.Err()}
 					}
@@ -289,9 +291,13 @@ func TestRunChatRequestsBoundedClosedLoop(t *testing.T) {
 					t.Errorf("sample %d has invalid fallback clocks: %+v", request, sample)
 				}
 			}
-			if run.Elapsed <= 0 {
-				t.Errorf("elapsed = %v, want positive", run.Elapsed)
+			// One slot drains the queue, then the final callbacks finish together.
+			if want := time.Duration(total-concurrency+1) * latency; run.Elapsed != want {
+				t.Errorf("elapsed = %v, want %v", run.Elapsed, want)
 			}
+		}
+		t.Run(fmt.Sprintf("C%d", concurrency), func(t *testing.T) {
+			synctest.Test(t, check)
 		})
 	}
 }

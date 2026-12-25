@@ -1005,6 +1005,16 @@ func TestCreateRequestFileGlobNoMatchUsesModelName(t *testing.T) {
 	}
 }
 
+func TestCreateRequestDraftFileGlobNoMatch(t *testing.T) {
+	modelfile, err := ParseFile(strings.NewReader("FROM base\nDRAFT ./draft-?.gguf\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := modelfile.CreateRequest(t.TempDir()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CreateRequest() error = %v, want missing draft file", err)
+	}
+}
+
 func TestCreateRequestFileGlobRejectsBadPattern(t *testing.T) {
 	modelfile, err := ParseFile(strings.NewReader("FROM [\n"))
 	if err != nil {

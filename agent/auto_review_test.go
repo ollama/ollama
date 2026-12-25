@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/model/parsers"
@@ -634,7 +636,7 @@ func TestEffectiveModeTracksReviewerAvailability(t *testing.T) {
 }
 
 func TestAutoReviewerReviewPopulatesDecision(t *testing.T) {
-	client := &fakeClient{responses: [][]api.ChatResponse{
+	client := &fakeClient{delay: time.Second, responses: [][]api.ChatResponse{
 		{decisionResponse("deny", "high", "the command deletes user files")},
 	}}
 	reviewer := &AutoReviewer{Client: client, Model: "grader-model"}
@@ -646,22 +648,16 @@ func TestAutoReviewerReviewPopulatesDecision(t *testing.T) {
 		},
 	}
 
-	approval, err := reviewer.Review(context.Background(), req)
-	if err != nil {
-		t.Fatalf("review should not error: %v", err)
-	}
-	if approval.Review == nil {
-		t.Fatal("graded approval should carry the review decision")
-	}
-	want := ReviewDecision{Model: "grader-model", Outcome: "deny", Risk: "high", Rationale: "the command deletes user files", Calls: 2}
-	got := *approval.Review
-	got.Duration = 0
-	if got != want {
-		t.Fatalf("review = %+v, want %+v", got, want)
-	}
-	if approval.Review.Duration <= 0 {
-		t.Fatal("review should record the grading duration")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		approval, err := reviewer.Review(t.Context(), req)
+		if err != nil {
+			t.Fatalf("review should not error: %v", err)
+		}
+		want := ReviewDecision{Model: "grader-model", Outcome: "deny", Risk: "high", Rationale: "the command deletes user files", Calls: 2, Duration: client.delay}
+		if approval.Review == nil || *approval.Review != want {
+			t.Fatalf("review = %+v, want %+v", approval.Review, want)
+		}
+	})
 }
 
 func TestSessionEmitsApprovalReviewedEvent(t *testing.T) {
