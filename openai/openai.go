@@ -311,8 +311,8 @@ func ToTimings(m api.Metrics) *Timings {
 		return nil
 	}
 
-	promptMS := float64(m.PromptEvalDuration.Milliseconds())
-	predictedMS := float64(m.EvalDuration.Milliseconds())
+	promptMS := float64(m.PromptEvalDuration) / float64(time.Millisecond)
+	predictedMS := float64(m.EvalDuration) / float64(time.Millisecond)
 	return &Timings{
 		PromptN:             m.PromptEvalCount,
 		PromptMS:            promptMS,

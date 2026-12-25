@@ -1514,6 +1514,19 @@ func TestToTimings(t *testing.T) {
 	if got.PredictedN != 10 || got.PredictedMS != 1000 || got.PredictedPerSecond != 10 {
 		t.Errorf("unexpected generation timings: %+v", got)
 	}
+
+	got = ToTimings(api.Metrics{
+		PromptEvalCount:    2,
+		PromptEvalDuration: 500 * time.Microsecond,
+		EvalCount:          2,
+		EvalDuration:       12500 * time.Microsecond,
+	})
+	if got.PromptMS != 0.5 || got.PromptPerSecond != 4000 {
+		t.Errorf("unexpected sub millisecond prompt timings: %+v", got)
+	}
+	if got.PredictedMS != 12.5 || got.PredictedPerSecond != 160 {
+		t.Errorf("unexpected fractional generation timings: %+v", got)
+	}
 }
 
 func TestNonStreamingResponsesOmitTimings(t *testing.T) {
